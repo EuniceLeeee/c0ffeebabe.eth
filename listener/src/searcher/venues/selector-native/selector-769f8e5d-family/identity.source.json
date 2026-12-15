@@ -1,0 +1,26 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0x769f8e5d",
+  "signature": "function redeem(address, uint256, address, uint256, bool) returns (uint256)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_769F8E5D_ENABLED"
+  },
+  "allowNativeToken": true,
+  "options": [
+    {
+      "id": "pendle-sy-redeem",
+      "tokenIn": "$target",
+      "tokenOut": "$scope.tokenOut",
+      "checks": [
+        {
+          "call": "function isValidTokenOut(address) view returns (bool)",
+          "args": [
+            "$scope.tokenOut"
+          ],
+          "equals": true
+        }
+      ]
+    }
+  ]
+}

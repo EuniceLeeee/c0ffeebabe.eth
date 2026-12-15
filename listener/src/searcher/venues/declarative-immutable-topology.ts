@@ -39,6 +39,7 @@ const IMMUTABLE_POOL_SIGNATURES = new Set([
   "base_pool()",
   "to18ConversionFactor()",
   "constantsView()",
+  "getImmutables()",
 ]);
 
 const IMMUTABLE_METAREGISTRY_SIGNATURES = new Set([

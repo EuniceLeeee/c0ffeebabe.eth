@@ -1,0 +1,79 @@
+{
+  "type": "eventSwap",
+  "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "inputs": [
+      "0xf45346dc",
+      "0x23b872dd",
+      "0xa9059cbb"
+    ],
+    "outputs": [
+      "0xf45346dc"
+    ],
+    "call": {
+      "exactArgs": 3,
+      "nonZeroSender": true,
+      "senderNotTarget": true,
+      "noValue": true,
+      "addrArgs": {
+        "assetIn": {
+          "index": 0,
+          "notTarget": true
+        },
+        "receiver": {
+          "index": 2,
+          "notTarget": true
+        }
+      },
+      "uintArgs": {
+        "amtIn": 1
+      }
+    },
+    "event": {
+      "topic0": "0xc436f473cd90c9b4dd731856a14b80f713d384a1688a506d4230140c5b36d5cd",
+      "topicCount": 3,
+      "dataWords": 3,
+      "matchAddr": {
+        "topic1": "$sender",
+        "topic2": "$receiver",
+        "data0": "$assetIn"
+      },
+      "matchUint": {
+        "data1": "$amtIn"
+      },
+      "uintFields": {
+        "amountIn": "data1",
+        "amountOut": "data2"
+      }
+    },
+    "settlement": {
+      "order": "inBeforeOut",
+      "in": {
+        "scope": "subtree",
+        "afterEvent": true,
+        "token": "$assetIn",
+        "from": "$sender",
+        "to": "$target",
+        "amount": "$amountIn"
+      },
+      "out": {
+        "scope": "subtree",
+        "afterEvent": true,
+        "notTokens": [
+          "$target"
+        ],
+        "notOtherToken": true,
+        "from": [
+          "$zero",
+          "$target"
+        ],
+        "to": "$receiver",
+        "amount": "$amountOut"
+      }
+    },
+    "outputCheck": {
+      "equals": "$settledOut"
+    },
+    "evidence": "upshift-vault-deposit"
+  }
+}

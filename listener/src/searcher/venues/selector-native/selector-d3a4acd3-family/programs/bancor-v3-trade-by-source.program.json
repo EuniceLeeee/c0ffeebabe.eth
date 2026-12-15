@@ -1,0 +1,143 @@
+{
+  "format": "selector-program/v1",
+  "id": "bancor-v3-trade-by-source",
+  "allowNativeToken": true,
+  "directOutput": true,
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenIn",
+    "$route.tokenOut"
+  ],
+  "debitMaximum": {
+    "runtime": "amountIn"
+  },
+  "unchangedExternalTokens": true,
+  "steps": [
+    {
+      "id": "tradeNativeIn",
+      "when": {
+        "op": "sameAddress",
+        "args": [
+          "$route.tokenIn",
+          "0x0000000000000000000000000000000000000000"
+        ]
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function tradeBySourceAmount(address, address, uint256, uint256, uint256, address) payable returns (uint256)",
+        "args": [
+          "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE",
+          "$route.tokenOut",
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut",
+          "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+          "$recipient"
+        ],
+        "value": {
+          "runtime": "amountIn"
+        }
+      }
+    },
+    {
+      "id": "tradeNativeOut",
+      "when": {
+        "op": "and",
+        "args": [
+          {
+            "op": "not",
+            "args": [
+              {
+                "op": "sameAddress",
+                "args": [
+                  "$route.tokenIn",
+                  "0x0000000000000000000000000000000000000000"
+                ]
+              }
+            ]
+          },
+          {
+            "op": "sameAddress",
+            "args": [
+              "$route.tokenOut",
+              "0x0000000000000000000000000000000000000000"
+            ]
+          }
+        ]
+      },
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function tradeBySourceAmount(address, address, uint256, uint256, uint256, address) returns (uint256)",
+        "args": [
+          "$route.tokenIn",
+          "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE",
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut",
+          "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+          "$recipient"
+        ]
+      }
+    },
+    {
+      "id": "tradeErc20",
+      "when": {
+        "op": "and",
+        "args": [
+          {
+            "op": "not",
+            "args": [
+              {
+                "op": "sameAddress",
+                "args": [
+                  "$route.tokenIn",
+                  "0x0000000000000000000000000000000000000000"
+                ]
+              }
+            ]
+          },
+          {
+            "op": "not",
+            "args": [
+              {
+                "op": "sameAddress",
+                "args": [
+                  "$route.tokenOut",
+                  "0x0000000000000000000000000000000000000000"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function tradeBySourceAmount(address, address, uint256, uint256, uint256, address) returns (uint256)",
+        "args": [
+          "$route.tokenIn",
+          "$route.tokenOut",
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut",
+          "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+          "$recipient"
+        ]
+      }
+    }
+  ]
+}

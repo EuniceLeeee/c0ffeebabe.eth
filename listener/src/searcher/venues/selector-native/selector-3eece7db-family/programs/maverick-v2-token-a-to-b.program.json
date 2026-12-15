@@ -1,0 +1,117 @@
+{
+  "format": "selector-program/v1",
+  "id": "maverick-v2-token-a-to-b",
+  "route": {
+    "id": "token-a-to-b"
+  },
+  "directOutput": true,
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenIn",
+    "$route.tokenOut"
+  ],
+  "debitMaximum": {
+    "runtime": "amountIn"
+  },
+  "creditReturn": "amountOut",
+  "unchangedExternalTokens": true,
+  "unchangedNative": true,
+  "steps": [
+    {
+      "id": "checkTokenA",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function tokenA() view returns (address)",
+        "args": [],
+        "save": {
+          "tokA": 0
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "tokA"
+            },
+            "operator": "eq",
+            "right": {
+              "op": "uint",
+              "args": [
+                "$route.tokenIn"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "checkTokenB",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function tokenB() view returns (address)",
+        "args": [],
+        "save": {
+          "tokB": 0
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "tokB"
+            },
+            "operator": "eq",
+            "right": {
+              "op": "uint",
+              "args": [
+                "$route.tokenOut"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "transferInput",
+      "call": {
+        "target": "$route.tokenIn",
+        "signature": "function transfer(address, uint256) returns (bool)",
+        "args": [
+          "$target",
+          {
+            "runtime": "amountIn"
+          }
+        ]
+      }
+    },
+    {
+      "id": "swap",
+      "call": {
+        "target": "$target",
+        "signature": "function swap(address recipient, (uint256 amount, bool tokenAIn, bool exactOutput, int32 tickLimit) params, bytes data) returns (uint256 amountIn, uint256 amountOut)",
+        "args": [
+          "$recipient",
+          {
+            "amount": {
+              "runtime": "amountIn"
+            },
+            "tokenAIn": true,
+            "exactOutput": false,
+            "tickLimit": 2147483647
+          },
+          "0x"
+        ],
+        "save": {
+          "amountOut": 1
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "amountOut"
+            },
+            "operator": "gte",
+            "right": 1
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0x29910b11",
+  "signature": "function swapExactPtForSy(address, uint256, bytes) returns (uint256, uint256)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_29910B11_ENABLED"
+  },
+  "options": [
+    {
+      "id": "pt-to-sy",
+      "tokenIn": {
+        "call": "function readTokens() view returns (address, address, address)",
+        "output": 1
+      },
+      "tokenOut": {
+        "call": "function readTokens() view returns (address, address, address)",
+        "output": 0
+      },
+      "checks": [
+        {
+          "call": "function isExpired() view returns (bool)",
+          "equals": false
+        }
+      ]
+    }
+  ]
+}

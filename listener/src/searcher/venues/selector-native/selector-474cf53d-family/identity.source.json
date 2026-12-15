@@ -1,0 +1,23 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0x474cf53d",
+  "signature": "function depositETH(address, address, uint16) payable",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_474CF53D_ENABLED"
+  },
+  "allowNativeToken": true,
+  "options": [
+    {
+      "id": "aave-v3-deposit-eth",
+      "tokenIn": "$native",
+      "tokenOut": "$scope.tokenOut",
+      "checks": [
+        {
+          "call": "function getWETHAddress() view returns (address)",
+          "equals": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+        }
+      ]
+    }
+  ]
+}

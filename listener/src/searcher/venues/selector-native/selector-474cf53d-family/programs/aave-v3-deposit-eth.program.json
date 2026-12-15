@@ -1,0 +1,61 @@
+{
+  "format": "selector-program/v1",
+  "id": "aave-v3-deposit-eth",
+  "allowNativeToken": true,
+  "route": {
+    "id": "aave-v3-deposit-eth",
+    "protocolAction": "wrap"
+  },
+  "directOutput": true,
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenOut"
+  ],
+  "debitMaximum": {
+    "runtime": "amountIn"
+  },
+  "unchangedExternalTokens": true,
+  "steps": [
+    {
+      "id": "checkUnderlying",
+      "static": true,
+      "call": {
+        "target": "$route.tokenOut",
+        "signature": "function UNDERLYING_ASSET_ADDRESS() view returns (address)",
+        "args": [],
+        "save": {
+          "underlyingAddr": 0
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "underlyingAddr"
+            },
+            "operator": "eq",
+            "right": {
+              "op": "uint",
+              "args": [
+                "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "depositEth",
+      "call": {
+        "target": "$target",
+        "signature": "function depositETH(address, address, uint16) payable",
+        "args": [
+          "0x0000000000000000000000000000000000000000",
+          "$recipient",
+          0
+        ],
+        "value": {
+          "runtime": "amountIn"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,88 @@
+{
+  "type": "vaultMintBurn",
+  "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "inputs": [
+      "0x769f8e5d",
+      "0x23b872dd",
+      "0xa9059cbb"
+    ],
+    "outputs": [
+      "0x769f8e5d"
+    ],
+    "call": {
+      "exactArgs": 5,
+      "nonZeroSender": true,
+      "noValue": true,
+      "addrArgs": {
+        "receiver": {
+          "index": 0,
+          "notTarget": true
+        },
+        "tokOut": {
+          "index": 2,
+          "allowZero": true,
+          "notTarget": true
+        }
+      },
+      "uintArgs": {
+        "shares": 1,
+        "minOut": {
+          "index": 3,
+          "allowZero": true
+        },
+        "burnFromInternal": {
+          "index": 4,
+          "allowZero": true,
+          "oneOf": [
+            0
+          ]
+        }
+      }
+    },
+    "event": {
+      "topic0": "0xaee47cdf925cf525fdae94f9777ee5a06cac37e1c41220d0a8a89ed154f62d1c",
+      "topicCount": 4,
+      "dataWords": 2,
+      "matchAddr": {
+        "topic1": "$sender",
+        "topic2": "$receiver",
+        "topic3": "$tokOut"
+      },
+      "matchUint": {
+        "data0": "$shares"
+      },
+      "uintFields": {
+        "amountIn": "data0",
+        "amountOut": "data1"
+      }
+    },
+    "settlement": {
+      "order": "inBeforeOutBeforeEvent",
+      "afterPrevEvent": true,
+      "in": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "token": "$target",
+        "from": "$sender",
+        "to": "$zero",
+        "amount": "$amountIn",
+        "pick": "last"
+      },
+      "out": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "token": "$tokOut",
+        "to": "$receiver",
+        "amount": "$amountOut",
+        "pick": "last",
+        "allowNativeEth": true,
+        "ethOutMode": "descendantExact"
+      }
+    },
+    "outputCheck": {
+      "equals": "$settledOut"
+    },
+    "evidence": "pendle-sy-redeem"
+  }
+}

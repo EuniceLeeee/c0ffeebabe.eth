@@ -1,0 +1,64 @@
+{
+  "type": "eventSwap",
+  "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "inputs": [
+      "0x3eece7db",
+      "0x23b872dd",
+      "0xa9059cbb"
+    ],
+    "outputs": [
+      "0x3eece7db"
+    ],
+    "event": {
+      "topic0": "0x103ed084e94a44c8f5f6ba8e3011507c41063177e29949083c439777d8d63f60",
+      "topicCount": 1,
+      "dataWords": 8,
+      "strictOrderedEvent": true,
+      "addrFields": {
+        "evSender": "data0",
+        "evRecipient": "data1"
+      },
+      "uintFields": {
+        "amountIn": "data6",
+        "amountOut": "data7"
+      }
+    },
+    "settlement": {
+      "order": "inBeforeOutBeforeEvent",
+      "afterPrevEvent": true,
+      "in": {
+        "scope": "tx",
+        "beforeEvent": true,
+        "to": "$target",
+        "amount": "$amountIn",
+        "pick": "last"
+      },
+      "out": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "from": "$target",
+        "to": "$evRecipient",
+        "amount": "$amountOut"
+      }
+    },
+    "settlementFallback": {
+      "order": "outBeforeInBeforeEvent",
+      "afterPrevEvent": true,
+      "in": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "to": "$target",
+        "amount": "$amountIn"
+      },
+      "out": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "from": "$target",
+        "to": "$evRecipient",
+        "amount": "$amountOut"
+      }
+    },
+    "evidence": "maverick-v2-pool-swap"
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0xb77d239b",
+  "signature": "function convertByPath(address[], uint256, uint256, address, address, uint256) payable returns (uint256)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_B77D239B_ENABLED"
+  },
+  "allowNativeToken": true,
+  "options": [
+    {
+      "id": "bancor-v2-network",
+      "tokenIn": "$scope.tokenIn",
+      "tokenOut": "$scope.tokenOut",
+      "checks": [
+        {
+          "call": "function registry() view returns (address)",
+          "equals": "0x52ae12abe5d8bd778bd5397f99ca900624cfadd4"
+        }
+      ]
+    }
+  ]
+}

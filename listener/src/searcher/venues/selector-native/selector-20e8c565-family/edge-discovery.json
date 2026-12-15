@@ -1,0 +1,92 @@
+{
+  "type": "vaultMintBurn",
+  "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "inputs": [
+      "0x20e8c565",
+      "0x23b872dd",
+      "0xa9059cbb"
+    ],
+    "outputs": [
+      "0x20e8c565"
+    ],
+    "call": {
+      "exactArgs": 4,
+      "nonZeroSender": true,
+      "addrArgs": {
+        "receiver": {
+          "index": 0,
+          "notTarget": true
+        },
+        "tokIn": {
+          "index": 1,
+          "allowZero": true,
+          "notTarget": true
+        }
+      },
+      "uintArgs": {
+        "amtIn": 2,
+        "minOut": {
+          "index": 3,
+          "allowZero": true
+        }
+      }
+    },
+    "event": {
+      "topic0": "0x5fe47ed6d4225326d3303476197d782ded5a4e9c14f479dc9ec4992af4e85d59",
+      "topicCount": 4,
+      "dataWords": 2,
+      "matchAddr": {
+        "topic1": "$sender",
+        "topic2": "$receiver",
+        "topic3": "$tokIn"
+      },
+      "matchUint": {
+        "data0": "$amtIn"
+      },
+      "uintFields": {
+        "amountIn": "data0",
+        "amountOut": "data1"
+      }
+    },
+    "settlement": {
+      "order": "inBeforeOutBeforeEvent",
+      "afterPrevEvent": true,
+      "in": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "token": "$tokIn",
+        "allowNativeEth": true,
+        "tiers": [
+          {
+            "token": "$tokIn",
+            "from": "$sender",
+            "to": "$target",
+            "amount": "$amountIn",
+            "pick": "first"
+          },
+          {
+            "token": "$tokIn",
+            "from": "$sender",
+            "notTo": "$zero",
+            "amount": "$amountIn",
+            "pick": "first"
+          }
+        ]
+      },
+      "out": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "token": "$target",
+        "from": "$zero",
+        "to": "$receiver",
+        "amount": "$amountOut",
+        "pick": "last"
+      }
+    },
+    "outputCheck": {
+      "equals": "$settledOut"
+    },
+    "evidence": "pendle-sy-deposit"
+  }
+}

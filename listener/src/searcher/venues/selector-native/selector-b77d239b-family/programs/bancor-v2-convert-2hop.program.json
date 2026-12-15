@@ -1,0 +1,417 @@
+{
+  "format": "selector-program/v1",
+  "id": "bancor-v2-convert-2hop",
+  "refreshPolicy": "on-touch",
+  "sourceRefreshPolicy": "on-touch",
+  "resourceValues": {
+    "inputs": [
+      "sqlEdge"
+    ]
+  },
+  "values": {
+    "constants": {
+      "zero": "0x0000000000000000000000000000000000000000",
+      "ethSentinel": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "zeroPad12": "0x000000000000000000000000"
+    },
+    "expressions": {
+      "padOk": {
+        "op": "eq",
+        "args": [
+          {
+            "op": "bytes",
+            "args": [
+              "$descriptor.hookData",
+              "$byteOffset",
+              12
+            ]
+          },
+          "$constants.zeroPad12"
+        ]
+      },
+      "addrAt": {
+        "op": "address",
+        "args": [
+          {
+            "op": "bytes",
+            "args": [
+              "$descriptor.hookData",
+              {
+                "op": "add",
+                "args": [
+                  "$byteOffset",
+                  12
+                ]
+              },
+              20
+            ]
+          }
+        ]
+      },
+      "normToken": {
+        "op": "if",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$tok",
+              "$constants.ethSentinel"
+            ]
+          },
+          "$constants.zero",
+          "$tok"
+        ]
+      },
+      "nonZeroAddr": {
+        "op": "not",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              {
+                "op": "expression",
+                "args": [
+                  "addrAt",
+                  {
+                    "byteOffset": "$byteOffset"
+                  }
+                ]
+              },
+              "$constants.zero"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "projection": {
+    "descriptor": {
+      "allowNativeToken": true,
+      "router": {
+        "op": "lower",
+        "args": [
+          {
+            "op": "address",
+            "args": [
+              "$target"
+            ]
+          }
+        ]
+      },
+      "poolId": {
+        "op": "lower",
+        "args": [
+          "$scope.poolId"
+        ]
+      },
+      "tokenIn": {
+        "op": "address",
+        "args": [
+          "$sqlEdge.tokenIn"
+        ]
+      },
+      "tokenOut": {
+        "op": "address",
+        "args": [
+          "$sqlEdge.tokenOut"
+        ]
+      },
+      "hookData": {
+        "op": "coalesce",
+        "args": [
+          "$sqlEdge.hookData",
+          "0x"
+        ]
+      }
+    },
+    "stateBinding": {
+      "poolNamespace": "contract-pool-id",
+      "candidate": {
+        "manager": "$target",
+        "poolId": "$scope.poolId"
+      }
+    }
+  },
+  "routes": {
+    "target": "$descriptor.router",
+    "directions": [
+      {
+        "id": "bancor-v2-convert-2hop",
+        "enabled": true,
+        "tokenIn": {
+          "op": "address",
+          "args": [
+            "$descriptor.tokenIn"
+          ]
+        },
+        "tokenOut": {
+          "op": "address",
+          "args": [
+            "$descriptor.tokenOut"
+          ]
+        },
+        "taxonomy": {
+          "slotKind": "swap"
+        },
+        "fields": {
+          "poolId": "$descriptor.poolId"
+        }
+      }
+    ],
+    "venue": {
+      "kind": "manager-pool-id",
+      "manager": "$descriptor.router",
+      "poolId": "$descriptor.poolId"
+    },
+    "checks": [
+      {
+        "assert": {
+          "op": "sameAddress",
+          "args": [
+            "$descriptor.router",
+            "0x2f9ec37d6ccfff1cab21733bdadede11c823ccb0"
+          ]
+        },
+        "error": "bancor-v2 descriptor requires canonical BancorNetwork"
+      },
+      {
+        "assert": {
+          "op": "not",
+          "args": [
+            {
+              "op": "sameAddress",
+              "args": [
+                "$descriptor.tokenIn",
+                "$descriptor.tokenOut"
+              ]
+            }
+          ]
+        },
+        "error": "bancor-v2 requires distinct tokens"
+      }
+    ],
+    "resource": {
+      "target": "$descriptor.router",
+      "poolId": "$descriptor.poolId",
+      "poolNamespace": "contract-pool-id"
+    }
+  },
+  "checks": [
+    {
+      "assert": {
+        "op": "eq",
+        "args": [
+          {
+            "op": "length",
+            "args": [
+              "$descriptor.hookData"
+            ]
+          },
+          322
+        ]
+      },
+      "error": "bancor-v2 2-hop requires 5-word hookData"
+    },
+    {
+      "assert": {
+        "op": "eq",
+        "args": [
+          {
+            "op": "lower",
+            "args": [
+              {
+                "op": "codeHash",
+                "args": [
+                  "$descriptor.hookData"
+                ]
+              }
+            ]
+          },
+          {
+            "op": "lower",
+            "args": [
+              "$descriptor.poolId"
+            ]
+          }
+        ]
+      },
+      "error": "bancor-v2 hookData preimage must match poolId"
+    },
+    {
+      "assert": {
+        "op": "and",
+        "args": [
+          { "op": "expression", "args": ["padOk", { "byteOffset": 0 }] },
+          { "op": "expression", "args": ["padOk", { "byteOffset": 32 }] },
+          { "op": "expression", "args": ["padOk", { "byteOffset": 64 }] },
+          { "op": "expression", "args": ["padOk", { "byteOffset": 96 }] },
+          { "op": "expression", "args": ["padOk", { "byteOffset": 128 }] },
+          { "op": "expression", "args": ["nonZeroAddr", { "byteOffset": 0 }] },
+          { "op": "expression", "args": ["nonZeroAddr", { "byteOffset": 32 }] },
+          { "op": "expression", "args": ["nonZeroAddr", { "byteOffset": 64 }] },
+          { "op": "expression", "args": ["nonZeroAddr", { "byteOffset": 96 }] },
+          { "op": "expression", "args": ["nonZeroAddr", { "byteOffset": 128 }] }
+        ]
+      },
+      "error": "bancor-v2 2-hop path addresses must be cleanly padded non-zero"
+    },
+    {
+      "assert": {
+        "op": "sameAddress",
+        "args": [
+          {
+            "op": "expression",
+            "args": [
+              "normToken",
+              {
+                "tok": {
+                  "op": "expression",
+                  "args": [
+                    "addrAt",
+                    { "byteOffset": 0 }
+                  ]
+                }
+              }
+            ]
+          },
+          "$descriptor.tokenIn"
+        ]
+      },
+      "error": "bancor-v2 path[0] must match tokenIn"
+    },
+    {
+      "assert": {
+        "op": "sameAddress",
+        "args": [
+          {
+            "op": "expression",
+            "args": [
+              "normToken",
+              {
+                "tok": {
+                  "op": "expression",
+                  "args": [
+                    "addrAt",
+                    { "byteOffset": 128 }
+                  ]
+                }
+              }
+            ]
+          },
+          "$descriptor.tokenOut"
+        ]
+      },
+      "error": "bancor-v2 path[4] must match tokenOut"
+    }
+  ],
+  "directOutput": true,
+  "rejectRuntimeEvidence": true,
+  "protectedAddresses": [
+    "$target"
+  ],
+  "debitMaximum": {
+    "runtime": "amountIn"
+  },
+  "creditReturn": "amountOut",
+  "unchangedExternalTokens": true,
+  "steps": [
+    {
+      "id": "convertNative",
+      "when": {
+        "op": "sameAddress",
+        "args": [
+          "$route.tokenIn",
+          "0x0000000000000000000000000000000000000000"
+        ]
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function convertByPath(address[], uint256, uint256, address, address, uint256) payable returns (uint256)",
+        "args": [
+          [
+            { "op": "expression", "args": ["addrAt", { "byteOffset": 0 }] },
+            { "op": "expression", "args": ["addrAt", { "byteOffset": 32 }] },
+            { "op": "expression", "args": ["addrAt", { "byteOffset": 64 }] },
+            { "op": "expression", "args": ["addrAt", { "byteOffset": 96 }] },
+            { "op": "expression", "args": ["addrAt", { "byteOffset": 128 }] }
+          ],
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut",
+          "$recipient",
+          "0x0000000000000000000000000000000000000000",
+          0
+        ],
+        "value": {
+          "runtime": "amountIn"
+        },
+        "save": {
+          "amountOut": 0
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "amountOut"
+            },
+            "operator": "gte",
+            "right": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "convertErc20",
+      "when": {
+        "op": "not",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$route.tokenIn",
+              "0x0000000000000000000000000000000000000000"
+            ]
+          }
+        ]
+      },
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function convertByPath(address[], uint256, uint256, address, address, uint256) payable returns (uint256)",
+        "args": [
+          [
+            { "op": "expression", "args": ["addrAt", { "byteOffset": 0 }] },
+            { "op": "expression", "args": ["addrAt", { "byteOffset": 32 }] },
+            { "op": "expression", "args": ["addrAt", { "byteOffset": 64 }] },
+            { "op": "expression", "args": ["addrAt", { "byteOffset": 96 }] },
+            { "op": "expression", "args": ["addrAt", { "byteOffset": 128 }] }
+          ],
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut",
+          "$recipient",
+          "0x0000000000000000000000000000000000000000",
+          0
+        ],
+        "save": {
+          "amountOut": 0
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "amountOut"
+            },
+            "operator": "gte",
+            "right": 1
+          }
+        ]
+      }
+    }
+  ]
+}

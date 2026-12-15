@@ -1,0 +1,99 @@
+{
+  "format": "selector-program/v1",
+  "id": "pendle-market-pt-to-sy",
+  "route": {
+    "id": "pt-to-sy"
+  },
+  "directOutput": true,
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenIn",
+    "$route.tokenOut"
+  ],
+  "debitMaximum": {
+    "runtime": "amountIn"
+  },
+  "creditReturn": "amountOut",
+  "unchangedExternalTokens": true,
+  "unchangedNative": true,
+  "steps": [
+    {
+      "id": "checkTokens",
+      "static": true,
+      "call": {
+        "target": "$target",
+        "signature": "function readTokens() view returns (address, address, address)",
+        "args": [],
+        "save": {
+          "syAddr": 0,
+          "ptAddr": 1
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "ptAddr"
+            },
+            "operator": "eq",
+            "right": {
+              "op": "uint",
+              "args": [
+                "$route.tokenIn"
+              ]
+            }
+          },
+          {
+            "left": {
+              "runtime": "syAddr"
+            },
+            "operator": "eq",
+            "right": {
+              "op": "uint",
+              "args": [
+                "$route.tokenOut"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "transferInput",
+      "call": {
+        "target": "$route.tokenIn",
+        "signature": "function transfer(address, uint256) returns (bool)",
+        "args": [
+          "$target",
+          {
+            "runtime": "amountIn"
+          }
+        ]
+      }
+    },
+    {
+      "id": "swap",
+      "call": {
+        "target": "$target",
+        "signature": "function swapExactPtForSy(address, uint256, bytes) returns (uint256, uint256)",
+        "args": [
+          "$recipient",
+          {
+            "runtime": "amountIn"
+          },
+          "0x"
+        ],
+        "save": {
+          "amountOut": 0
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "amountOut"
+            },
+            "operator": "gte",
+            "right": 1
+          }
+        ]
+      }
+    }
+  ]
+}

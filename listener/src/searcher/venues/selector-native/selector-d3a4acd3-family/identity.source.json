@@ -1,0 +1,94 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0xd3a4acd3",
+  "signature": "function tradeBySourceAmount(address, address, uint256, uint256, uint256, address) returns (uint256)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_D3A4ACD3_ENABLED"
+  },
+  "allowNativeToken": true,
+  "options": [
+    {
+      "id": "pool-to-pool",
+      "tokenList": "function liquidityPools() view returns (address[])"
+    },
+    {
+      "id": "bnt-to-pool",
+      "tokenIn": "0x1f573d6fb3f13d689ff844b4ce37794d79a7ff1c",
+      "tokenOut": "$scope.tokenOut",
+      "checks": [
+        {
+          "call": "function collectionByPool(address) view returns (address)",
+          "args": [
+            "$scope.tokenOut"
+          ],
+          "equals": "0xde1b3ccfc45e3f5bff7f43516f2cd43364d883e4"
+        }
+      ]
+    },
+    {
+      "id": "pool-to-bnt",
+      "tokenIn": "$scope.tokenIn",
+      "tokenOut": "0x1f573d6fb3f13d689ff844b4ce37794d79a7ff1c",
+      "checks": [
+        {
+          "call": "function collectionByPool(address) view returns (address)",
+          "args": [
+            "$scope.tokenIn"
+          ],
+          "equals": "0xde1b3ccfc45e3f5bff7f43516f2cd43364d883e4"
+        }
+      ]
+    },
+    {
+      "id": "pool-to-native",
+      "tokenIn": "$scope.tokenIn",
+      "tokenOut": "$native",
+      "checks": [
+        {
+          "call": "function collectionByPool(address) view returns (address)",
+          "args": [
+            "$scope.tokenIn"
+          ],
+          "equals": "0xde1b3ccfc45e3f5bff7f43516f2cd43364d883e4"
+        }
+      ]
+    },
+    {
+      "id": "native-to-pool",
+      "tokenIn": "$native",
+      "tokenOut": "$scope.tokenOut",
+      "checks": [
+        {
+          "call": "function collectionByPool(address) view returns (address)",
+          "args": [
+            "$scope.tokenOut"
+          ],
+          "equals": "0xde1b3ccfc45e3f5bff7f43516f2cd43364d883e4"
+        }
+      ]
+    },
+    {
+      "id": "bnt-to-native",
+      "tokenIn": "0x1f573d6fb3f13d689ff844b4ce37794d79a7ff1c",
+      "tokenOut": "$native",
+      "checks": [
+        {
+          "call": "function version() view returns (uint16)",
+          "equals": 11
+        }
+      ]
+    },
+    {
+      "id": "native-to-bnt",
+      "tokenIn": "$native",
+      "tokenOut": "0x1f573d6fb3f13d689ff844b4ce37794d79a7ff1c",
+      "checks": [
+        {
+          "call": "function version() view returns (uint16)",
+          "equals": 11
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,95 @@
+{
+  "type": "eventSwap",
+  "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "inputs": [
+      "0x29910b11",
+      "0x23b872dd",
+      "0xa9059cbb"
+    ],
+    "outputs": [
+      "0x29910b11"
+    ],
+    "call": {
+      "minArgs": 3,
+      "nonZeroSender": true,
+      "noValue": true,
+      "addrArgs": {
+        "receiver": {
+          "index": 0,
+          "notTarget": true
+        }
+      },
+      "uintArgs": {
+        "amountIn": 1
+      }
+    },
+    "event": {
+      "topic0": "0x829000a5bc6a12d46e30cdcecd7c56b1efd88f6d7d059da6734a04f3764557c4",
+      "topicCount": 3,
+      "dataWords": 4,
+      "matchAddr": {
+        "topic1": "$sender",
+        "topic2": "$receiver"
+      },
+      "uintFields": {
+        "amountOut": "data1"
+      }
+    },
+    "settlement": {
+      "order": "inBeforeOutBeforeEvent",
+      "afterPrevEvent": true,
+      "in": {
+        "scope": "tx",
+        "beforeEvent": true,
+        "notTokens": [
+          "$target"
+        ],
+        "notFrom": "$zero",
+        "to": "$target",
+        "amount": "$amountIn",
+        "pick": "last"
+      },
+      "out": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "notTokens": [
+          "$target"
+        ],
+        "notOtherToken": true,
+        "from": "$target",
+        "to": "$receiver",
+        "amount": "$amountOut",
+        "pick": "last"
+      }
+    },
+    "settlementFallback": {
+      "resolveOrder": "outFirst",
+      "order": "outBeforeInBeforeEvent",
+      "afterPrevEvent": true,
+      "in": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "notTokens": [
+          "$target"
+        ],
+        "notOtherToken": true,
+        "to": "$target",
+        "minAmount": "$amountIn",
+        "pick": "last"
+      },
+      "out": {
+        "scope": "subtree",
+        "beforeEvent": true,
+        "notTokens": [
+          "$target"
+        ],
+        "from": "$target",
+        "to": "$receiver",
+        "amount": "$amountOut",
+        "pick": "last"
+      }
+    },
+    "evidence": "pendle-market-swap-exact-pt-for-sy"
+  }
+}

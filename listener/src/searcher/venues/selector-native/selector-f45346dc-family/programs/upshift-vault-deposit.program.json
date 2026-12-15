@@ -1,0 +1,52 @@
+{
+  "format": "selector-program/v1",
+  "id": "upshift-vault-deposit",
+  "route": {
+    "id": "upshift-vault-deposit",
+    "protocolAction": "convert"
+  },
+  "directOutput": true,
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenOut"
+  ],
+  "debitMaximum": {
+    "runtime": "amountIn"
+  },
+  "creditReturn": "sharesOut",
+  "unchangedExternalTokens": true,
+  "steps": [
+    {
+      "id": "depositAsset",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function deposit(address, uint256, address) returns (uint256)",
+        "args": [
+          "$route.tokenIn",
+          {
+            "runtime": "amountIn"
+          },
+          "$recipient"
+        ],
+        "save": {
+          "sharesOut": 0
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "sharesOut"
+            },
+            "operator": "gte",
+            "right": 1
+          }
+        ]
+      }
+    }
+  ]
+}

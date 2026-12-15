@@ -1,0 +1,103 @@
+{
+  "format": "selector-program/v1",
+  "id": "pendle-sy-deposit",
+  "allowNativeToken": true,
+  "route": {
+    "id": "pendle-sy-deposit",
+    "protocolAction": "convert"
+  },
+  "directOutput": true,
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenOut"
+  ],
+  "debitMaximum": {
+    "runtime": "amountIn"
+  },
+  "creditReturn": "sharesOut",
+  "unchangedExternalTokens": true,
+  "steps": [
+    {
+      "id": "depositNative",
+      "when": {
+        "op": "sameAddress",
+        "args": [
+          "$route.tokenIn",
+          "0x0000000000000000000000000000000000000000"
+        ]
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function deposit(address, address, uint256, uint256) payable returns (uint256)",
+        "args": [
+          "$recipient",
+          "0x0000000000000000000000000000000000000000",
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut"
+        ],
+        "value": {
+          "runtime": "amountIn"
+        },
+        "save": {
+          "sharesOut": 0
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "sharesOut"
+            },
+            "operator": "gte",
+            "right": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "depositErc20",
+      "when": {
+        "op": "not",
+        "args": [
+          {
+            "op": "sameAddress",
+            "args": [
+              "$route.tokenIn",
+              "0x0000000000000000000000000000000000000000"
+            ]
+          }
+        ]
+      },
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function deposit(address, address, uint256, uint256) payable returns (uint256)",
+        "args": [
+          "$recipient",
+          "$route.tokenIn",
+          {
+            "runtime": "amountIn"
+          },
+          "$minAmountOut"
+        ],
+        "save": {
+          "sharesOut": 0
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "sharesOut"
+            },
+            "operator": "gte",
+            "right": 1
+          }
+        ]
+      }
+    }
+  ]
+}

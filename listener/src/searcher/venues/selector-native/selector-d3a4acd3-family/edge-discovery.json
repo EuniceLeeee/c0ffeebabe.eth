@@ -1,0 +1,84 @@
+{
+  "type": "eventSwap",
+  "source": {
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "inputs": [
+      "0xd3a4acd3",
+      "0x23b872dd",
+      "0xa9059cbb"
+    ],
+    "outputs": [
+      "0xd3a4acd3"
+    ],
+    "call": {
+      "exactArgs": 6,
+      "nonZeroSender": true,
+      "senderNotTarget": true,
+      "addrArgs": {
+        "srcTok": {
+          "index": 0,
+          "notTarget": true
+        },
+        "tgtTok": {
+          "index": 1,
+          "notTarget": true
+        },
+        "beneficiary": {
+          "index": 5,
+          "zeroFallbackToSender": true
+        }
+      },
+      "uintArgs": {
+        "amtIn": 2,
+        "minOut": {
+          "index": 3,
+          "allowZero": true
+        }
+      }
+    },
+    "event": {
+      "topic0": "0x5c02c2bb2d1d082317eb23916ca27b3e7c294398b60061a2ad54f1c3c018c318",
+      "topicCount": 4,
+      "dataWords": 6,
+      "strictOrderedEvent": true,
+      "matchAddr": {
+        "topic2": "$srcTok",
+        "topic3": "$tgtTok",
+        "data5": "$sender"
+      },
+      "matchUint": {
+        "data0": "$amtIn"
+      },
+      "uintFields": {
+        "amountIn": "data0",
+        "amountOut": "data1"
+      }
+    },
+    "settlement": {
+      "order": "inBeforeOut",
+      "in": {
+        "scope": "subtree",
+        "afterEvent": true,
+        "token": "$srcTok",
+        "from": "$sender",
+        "notTo": "$zero",
+        "amount": "$amountIn",
+        "allowNativeEth": true
+      },
+      "out": {
+        "scope": "subtree",
+        "afterEvent": true,
+        "token": "$tgtTok",
+        "notFrom": "$zero",
+        "to": "$beneficiary",
+        "amount": "$amountOut",
+        "allowNativeEth": true,
+        "ethOutMode": "implicit"
+      }
+    },
+    "outputCheck": {
+      "equals": "$settledOut"
+    },
+    "evidence": "bancor-v3-trade-by-source-amount"
+  }
+}

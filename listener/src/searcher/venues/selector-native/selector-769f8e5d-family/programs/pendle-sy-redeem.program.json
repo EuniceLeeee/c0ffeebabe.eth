@@ -1,0 +1,49 @@
+{
+  "format": "selector-program/v1",
+  "id": "pendle-sy-redeem",
+  "allowNativeToken": true,
+  "route": {
+    "id": "pendle-sy-redeem",
+    "protocolAction": "redeem"
+  },
+  "directOutput": true,
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenIn"
+  ],
+  "debitMaximum": {
+    "runtime": "amountIn"
+  },
+  "creditReturn": "amountOut",
+  "unchangedExternalTokens": true,
+  "steps": [
+    {
+      "id": "redeem",
+      "call": {
+        "target": "$target",
+        "signature": "function redeem(address, uint256, address, uint256, bool) returns (uint256)",
+        "args": [
+          "$recipient",
+          {
+            "runtime": "amountIn"
+          },
+          "$route.tokenOut",
+          "$minAmountOut",
+          false
+        ],
+        "save": {
+          "amountOut": 0
+        },
+        "checks": [
+          {
+            "left": {
+              "runtime": "amountOut"
+            },
+            "operator": "gte",
+            "right": 1
+          }
+        ]
+      }
+    }
+  ]
+}

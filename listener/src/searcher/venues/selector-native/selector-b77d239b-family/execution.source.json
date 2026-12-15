@@ -1,0 +1,37 @@
+{
+  "format": "selector-execution-template/v1",
+  "selector": "0xb77d239b",
+  "signature": "function convertByPath(address[], uint256, uint256, address, address, uint256) payable returns (uint256)",
+  "domain": "swap",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_B77D239B_ENABLED"
+  },
+  "state": {
+    "pool": "edge.poolAddress",
+    "poolId": "edge.poolId",
+    "poolNamespace": "contract-pool-id",
+    "assets": [
+      "edge.tokenIn",
+      "edge.tokenOut"
+    ],
+    "watch": "pool-touch",
+    "on": [
+      "pool-id-event"
+    ],
+    "unclassifiedWatch": "each-block"
+  },
+  "managerCustody": {
+    "manager": "0x2f9ec37d6ccfff1cab21733bdadede11c823ccb0",
+    "erc20Transfers": "settlement-only",
+    "physicalPoolEvents": [
+      {
+        "signature": "event PathRegistered(bytes32 indexed pathId)",
+        "indexedPoolId": "pathId"
+      }
+    ],
+    "ledgerEvents": [
+      "event Conversion(address indexed _smartToken,address indexed _fromToken,address indexed _toToken,uint256 _fromAmount,uint256 _toAmount,address _trader)"
+    ]
+  }
+}
