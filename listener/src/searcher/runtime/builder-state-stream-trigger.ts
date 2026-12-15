@@ -799,7 +799,9 @@ export async function startBuilderStateStreamTrigger(input: {
       ownerAddress,
       dryRun: input.dryRun,
       minNetProfitWei: settings.minNetProfitWei,
-      ...(env.SEARCHER_BACKRUN_BRIBE_BPS ? { bribeBps: positiveInt(env.SEARCHER_BACKRUN_BRIBE_BPS, 9500) } : {}),
+      ...((env.SEARCHER_BACKRUN_BRIBE_BPS ?? env.SEARCHER_BRIBE_BPS)
+        ? { bribeBps: positiveInt(env.SEARCHER_BACKRUN_BRIBE_BPS ?? env.SEARCHER_BRIBE_BPS, 9900) }
+        : {}),
       evalBudgetMs: settings.evalTimeoutMs,
       getOwnerAvailableEthWei: () => ownerStateReader.latestCachedBalanceWei(),
       log,

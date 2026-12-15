@@ -1075,7 +1075,8 @@ export function reconcileEffectiveMidSnapshotToReady(input: {
         priorEdge.executionVerification === edge.executionVerification &&
         edgeDigestMatches(id) &&
         retainUnquotedCheck(edge);
-      if (!unchangedMeta || (rawRow?.status === "quoted" && !stepRemainsBound(rawRow))) {
+      const priorCandidate = rawRow?.status === "quoted" ? rawRow : priorReplayOrigins?.get(id);
+      if (!unchangedMeta || (priorCandidate?.status === "quoted" && !stepRemainsBound(priorCandidate))) {
         changedOrAddedOutputTokens.add(tokenOut);
       }
     }
@@ -1119,9 +1120,11 @@ export function reconcileEffectiveMidSnapshotToReady(input: {
       const tokenInValuationPathChanged =
         (priorState.references.has(tokenIn) && !nextTokens.has(tokenIn)) ||
         (!priorState.references.has(tokenIn) && changedOrAddedOutputTokens.has(tokenIn));
+      const wasPriorQuoted = candidate?.status === "quoted";
       const keepUnquotedUnchanged =
         retainUnquotedCheck !== undefined &&
         !tokenInValuationPathChanged &&
+        !wasPriorQuoted &&
         rawRow !== undefined &&
         rawRow.status !== "quoted" &&
         priorEdge !== undefined &&

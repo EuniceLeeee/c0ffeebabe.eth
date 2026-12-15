@@ -177,6 +177,7 @@ test('positive-gross-profit is explicit per run, keeps 99%, and binds the permit
   const config = makeRunConfig(baseConfig, profile, '/runs/test', undefined, 'positive-gross-profit');
   assert.equal(config.SEARCHER_BLOCKSCAN_PROFIT_MODE, 'positive-gross-profit');
   assert.equal(config.SEARCHER_BRIBE_BPS, '9900');
+  assert.equal(config.SEARCHER_BACKRUN_BRIBE_BPS, '9900');
   assert.equal(config.SEARCHER_BRIBE_ALL_ABOVE_GAS, '0');
   assert.equal(config.SEARCHER_EV_GATE, '1');
   assert.equal(config.SEARCHER_PROFIT_HAIRCUT_BPS, '0');
@@ -226,6 +227,7 @@ test('second run has independent baseline, permit and counter; no cross-run blac
   assert.equal(b.SEARCHER_DRY_RUN_USE_READY_GENERATION, '0');
   assert.equal(b.SEARCHER_USE_READY_GENERATION, '1');
   assert.equal(b.SEARCHER_BRIBE_BPS, '9900');
+  assert.equal(b.SEARCHER_BACKRUN_BRIBE_BPS, '9900');
   assert.equal(b.SEARCHER_BRIBE_ALL_ABOVE_GAS, '0');
   assert.equal(b.SEARCHER_BRIBE_GAS_BASIS, 'measured-gas');
   assert.equal(b.SEARCHER_BLOCKSCAN_MIN_SPREAD_BPS, '10');
@@ -602,7 +604,7 @@ test('strategy is explicit per run: backrun reuses the guarded runtime and binds
   assert.equal(backrunShadowB.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM, '0');
   // Every BlockScan guard is unchanged: EV gate, permit and credit marker.
   for (const key of ['SEARCHER_EV_GATE', 'SEARCHER_LIVE_SESSION_PATH',
-    'SEARCHER_CREDIT_LIVE_MARKER_PATH', 'SEARCHER_BRIBE_BPS', 'SEARCHER_BLOCKSCAN_PROFIT_MODE']) {
+    'SEARCHER_CREDIT_LIVE_MARKER_PATH', 'SEARCHER_BRIBE_BPS', 'SEARCHER_BACKRUN_BRIBE_BPS', 'SEARCHER_BLOCKSCAN_PROFIT_MODE']) {
     assert.equal(backrun[key], blockscan[key], key);
   }
   for (const removed of ['SEARCHER_ENABLE_BACKRUN', 'SEARCHER_ENABLE_MEMPOOL', 'SEARCHER_ENABLE_MEV_SHARE', 'SEARCHER_ENABLE_HASH_ONLY']) {

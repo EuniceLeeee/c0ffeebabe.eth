@@ -1449,7 +1449,7 @@ test("v3.1 Gate 2-1: Multi-candidate Top-4 selection evaluates deeper Cycle #2 i
       const gasUsed = 195_000n;
       const baseFee = SAMPLE_HEAD.baseFeePerGas;
       const estBaseCost = (180_000n + 15_000n + 21_000n) * baseFee;
-      const bidWei = ((gross - estBaseCost) * 9500n) / 10_000n;
+      const bidWei = ((gross - estBaseCost) * 9900n) / 10_000n;
       const expected0x12 = buildFastWethSweepCalldata({
         executeCalldataHex: deepExec,
         preWethBalance: 500n,
@@ -4871,4 +4871,127 @@ test("BackrunOverlayGraph permits Curve multi-coin LP add_liquidity -> remove_li
   const expanded = graph.expandRelatedEdgeIds(["curve-mint-weth"]);
   assert(expanded.has("curve-burn-frx"));
   assert(expanded.has("curve-swap-frx-weth"));
+});
+
+test("VictimOverlayEvaluator defaults to 9900 bps (99%) bribe and safely caps thin +EV deals at distributable - minNetProfitWei", async () => {
+  const E18 = 10n ** 18n;
+  const graph = new BackrunOverlayGraph();
+  const pub = testPublication([
+    {
+      edge: { edgeId: "e-a-weth-usdc", selector: "0x128acb08", poolAddress: POOL_A, instanceKey: POOL_A, tokenIn: WETH, tokenOut: USDC, leavesStandingPosition: false },
+      quote: { amountIn: E18, amountOut: 3000n * 10n ** 6n },
+    },
+    {
+      edge: { edgeId: "e-b-usdc-weth", selector: "0x128acb08", poolAddress: POOL_B, instanceKey: POOL_B, tokenIn: USDC, tokenOut: WETH, leavesStandingPosition: false },
+      quote: { amountIn: 3000n * 10n ** 6n, amountOut: (E18 * 102n) / 100n },
+    },
+  ]);
+  graph.applyPricing(pub);
+
+  const runCase = async (grossWei: bigint, expectedBidWei: bigint) => {
+    const baseFee = 100_000_000n; // 0.1 gwei
+    const coarseGas = 180_000n;
+    const finalGas = 195_000n;
+    const head = { ...SAMPLE_HEAD, baseFeePerGas: baseFee };
+    const v3DummyCode = "0x6000" + BOTVM_V2_NATIVE_SWEEP_MAGIC_HEX + BOTVM_V3_FAST_OPCODES_MAGIC_HEX;
+    const validExec = buildExecuteCalldata(new Uint8Array([0x01, 0x22]));
+    let simCall = 0;
+    const rpc: BackrunRpcTransport = {
+      async postSingle(req) {
+        simCall++;
+        if (simCall === 1) {
+          // Round 3a coarse solver batch
+          return {
+            id: req.id,
+            result: [
+              {
+                calls: [
+                  {
+                    status: "0x1",
+                    returnData: encodeMockSolverBatchResults([
+                      { ok: true, gasUsed: coarseGas, preBal: 500n, postBal: 500n + grossWei },
+                      { ok: false, gasUsed: 120_000n, preBal: 500n, postBal: 500n },
+                    ]),
+                  },
+                ],
+              },
+            ],
+          };
+        }
+        // Round 3b final verification
+        const preOwner = 10_000n * 10n ** 18n;
+        const pack = (x: bigint) => x.toString(16).padStart(64, "0");
+        return {
+          id: req.id,
+          result: [
+            {
+              calls: [
+                { status: "0x1", returnData: "0x" + pack(preOwner) + pack(0n) },
+                { status: "0x1", gasUsed: "0x" + finalGas.toString(16), returnData: "0x" },
+                { status: "0x1", returnData: "0x" + pack(preOwner + (grossWei - expectedBidWei) - finalGas * baseFee) + pack(expectedBidWei) },
+              ],
+            },
+          ],
+        };
+      },
+      async postBatch(reqs) {
+        return reqs.map((req) => ({ id: req.id, result: "0x0" }));
+      },
+    };
+    const compiler: BackrunRouteCompiler = {
+      executorAddress: EXECUTOR,
+      ownerAddress: OWNER,
+      executorRuntimeCode: v3DummyCode,
+      preferRawEntry: true,
+      compileQuoteProbeItem: () => null,
+      compileCycleExecution: ({ edgeIds }) => ({
+        executeCalldataHex: validExec,
+        profitToken: ADDR.WETH,
+        rotatedEdgeIds: edgeIds,
+      }),
+    };
+    const evaluator = newEvaluator({
+      rpc,
+      graph,
+      routeCompiler: compiler,
+      coarseGridWeth: [10n ** 17n, 10n ** 18n],
+      minNetProfitWei: 1_000_000_000_000n, // 0.000001 ETH
+      enableWave2Refine: false,
+      builderChannelLowerFirst: false,
+    });
+    const waves: BackrunEvaluatedWave[] = [];
+    const report = await evaluator.evaluateStateOverride({
+      streamName: "bombora",
+      snapshotSeq: 1,
+      head,
+      stateDiff: { ["0x9999999999999999999999999999999999999999"]: { ["0x" + "01".padStart(64, "0")]: "0x" + "01".padStart(64, "0") } },
+      pricedEdgeIds: [],
+      preCachedQuotes: [{ edgeId: "e-a-weth-usdc", amountIn: E18, amountOut: 3100n * 10n ** 6n }],
+      onWaveReady: (w) => { waves.push(w); },
+    });
+    return { report, waves };
+  };
+
+  const baseFee = 100_000_000n;
+  const estBaseGas = (180_000n + 15_000n + 21_000n) * baseFee; // 216,000 * 0.1 gwei
+  const finalBaseGas = 195_000n * baseFee;
+
+  // 1. Thick deal: distributable = 0.001 ETH -> exact 99.0% bribe
+  const thickDistributable = 1_000_000_000_000_000n; // 0.001 ETH
+  const thickExpectedBid = (thickDistributable * 9900n) / 10_000n;
+  const thick = await runCase(estBaseGas + thickDistributable, thickExpectedBid);
+  assert.equal(thick.report.outcome, "profitable_opportunity", `thick=${thick.report.outcome} err=${thick.report.errorMessage ?? "none"}`);
+  assert.equal(thick.waves.length, 1);
+  assert.equal(thick.waves[0]!.coinbaseBidWei, thickExpectedBid);
+  assert.equal(thick.waves[0]!.expectedNetProfitWei, estBaseGas + thickDistributable - finalBaseGas - thickExpectedBid);
+
+  // 2. Thin +EV deal: distributable = 0.000031 ETH (1% would be 0.31e12 < 1e12 minNetProfitWei);
+  //    MUST cap bid at distributable - minNetProfitWei = 0.000030 ETH (~96.8%) instead of dropping!
+  const thinDistributable = 31_000_000_000_000n; // 0.000031 ETH
+  const thinExpectedBid = 30_000_000_000_000n; // distributable - 1e12
+  const thin = await runCase(estBaseGas + thinDistributable, thinExpectedBid);
+  assert.equal(thin.report.outcome, "profitable_opportunity");
+  assert.equal(thin.waves.length, 1);
+  assert.equal(thin.waves[0]!.coinbaseBidWei, thinExpectedBid);
+  assert(thin.waves[0]!.expectedNetProfitWei >= 1_000_000_000_000n);
 });

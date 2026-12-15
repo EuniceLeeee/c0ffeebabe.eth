@@ -897,3 +897,124 @@ test("reconcileEffectiveMidSnapshotToReady retainUnquotedUnchangedEdge keeps sta
   assert.equal(reconciled.unboundEdgeIds.has("dead-unval-unlocked"), true);
   assert.equal(reconciled.unboundEdgeIds.has("new-weth-tokUnval"), true);
 });
+
+test("reconcileEffectiveMidSnapshotToReady unbinds historical quoted edges whose ref.path broke even when tokenInValuationPathChanged is false", async () => {
+  const tokMid = "0x000000000000000000000000000000000000b001";
+  const tokLeaf = "0x000000000000000000000000000000000000b002";
+  const tokDead = "0x000000000000000000000000000000000000b003";
+  const vStable = "sql-source-template:v1:" + "1".repeat(64);
+  const vOldHub = "sql-source-template:v1:" + "2".repeat(64);
+  const vNewHub = "sql-source-template:v1:" + "3".repeat(64);
+
+  // `hub-old` (WETH -> USDC) feeds `usdc-mid` (USDC -> tokMid) -> `hist-mid-leaf` (tokMid -> tokLeaf).
+  // When `hub-old` unbinds on an incremental delta snapshot `s2`, `changedOrAddedOutputTokens` contains
+  // only `USDC` (NOT `tokMid`), and `s2`'s `references` only has `WETH` -> `tokenInValuationPathChanged`
+  // is FALSE for `hist-mid-leaf`! Without `!wasPriorQuoted`, `hist-mid-leaf` would be silently erased
+  // into `retainedBoundEdgeIds` as `missing-valuation` instead of entering `unboundEdgeIds` for re-quoting.
+  const edges = Object.freeze([
+    makeEdge("hub-old", WETH, USDC, "pool:hub-old"),
+    makeEdge("hub-keep", WETH, USDC, "pool:hub-keep"),
+    makeEdge("usdc-mid", USDC, tokMid, "pool:usdc-mid"),
+    makeEdge("hist-mid-leaf", tokMid, tokLeaf, "pool:hist-mid-leaf"),
+    makeEdge("dead-weth-fail", WETH, tokDead, "pool:dead-weth-fail"),
+  ]);
+
+  const src1 = sourceAt(800);
+  const src2 = sourceAt(801);
+  const entryTokens = new Set([USDC]);
+  const h = createSimHarness(
+    edges,
+    {
+      "hub-old": () => 68_000_000n,
+      "hub-keep": () => 66_000_000n,
+      "usdc-mid": (amt) => amt * 2n,
+      "hist-mid-leaf": (amt) => amt * 3n,
+      "dead-weth-fail": () => "revert",
+    },
+    {
+      "hub-old": vOldHub,
+      "hub-keep": vStable,
+      "usdc-mid": vStable,
+      "hist-mid-leaf": vStable,
+      "dead-weth-fail": vStable,
+    },
+  );
+  const s1 = await buildEffectiveMids({
+    pricing: pricingFor(edges, src1),
+    weth: WETH,
+    entryTokens,
+    fixedWethInput: 20_000_000_000_000_000n,
+    maxInputPathHops: 4,
+    gasCostWei: null,
+    enumerationSpreadBps: 10,
+    control: { signal: new AbortController().signal, deadlineAtMs: Date.now() + 30_000 },
+    concurrency: 4,
+    prepareQuote: h.prepareQuote,
+    quote: async (req) =>
+      (await h.preflight.quoteEffective({
+        ...req,
+        entryTokens,
+        edges,
+        control: { signal: new AbortController().signal, deadlineAtMs: Date.now() + 30_000 },
+        prepareQuote: h.prepareQuote,
+        sessionFor: h.sessionFor,
+      }))!,
+  });
+  assert.equal(s1.rows.get("hist-mid-leaf")?.status, "quoted");
+  assert.deepEqual(
+    effectiveRowAmountReference(s1.rows.get("hist-mid-leaf")!)?.path.map((r) => r.edgeId),
+    ["hub-old", "usdc-mid"],
+  );
+
+  // Quiet incremental delta block: refresh ONLY `hub-keep`, leaving `usdc-mid` and `hist-mid-leaf`
+  // demoted in `s2.rows` to `"missing-valuation"` with their real quotes in replay origins.
+  const s2 = await buildEffectiveMids({
+    pricing: pricingFor(edges, src2),
+    previous: s1,
+    touchedStateKeys: new Set(["pool:hub-keep"]),
+    cascadeAmountChanges: false,
+    poolPriceRefreshPlan: { shouldRefresh: (e) => String(e.canonicalEdgeId) === "hub-keep" },
+    weth: WETH,
+    entryTokens,
+    fixedWethInput: 20_000_000_000_000_000n,
+    maxInputPathHops: 4,
+    gasCostWei: null,
+    enumerationSpreadBps: 10,
+    control: { signal: new AbortController().signal, deadlineAtMs: Date.now() + 30_000 },
+    concurrency: 4,
+    prepareQuote: h.prepareQuote,
+    quote: async (req) =>
+      (await h.preflight.quoteEffective({
+        ...req,
+        entryTokens,
+        edges,
+        control: { signal: new AbortController().signal, deadlineAtMs: Date.now() + 30_000 },
+        prepareQuote: h.prepareQuote,
+        sessionFor: h.sessionFor,
+      }))!,
+  });
+  assert.equal(s2.rows.get("hist-mid-leaf")?.status, "missing-valuation", "untouched historical edge lives in replay origins");
+
+  const lineage2 = exportEffectiveMidReplayState(s2);
+  const reconciled = reconcileEffectiveMidSnapshotToReady({
+    priorSnapshot: s2,
+    priorLineage: lineage2,
+    priorEdges: edges,
+    nextEdges: edges,
+    weth: WETH,
+    entryTokens,
+    ownsPaidVariant: (edge, variantId) =>
+      edge.canonicalEdgeId === "hub-old" ? variantId === vNewHub : variantId === vStable,
+    retainUnquotedUnchangedEdge: (edge) => edge.canonicalEdgeId !== "hub-old",
+  });
+
+  // Regression: `hist-mid-leaf` (and `usdc-mid`) WERE previously quoted historically and lost their
+  // `ref.path` (`hub-old`); they MUST enter `unboundEdgeIds` instead of being silently trapped in `retainedBoundEdgeIds`!
+  assert.equal(reconciled.unboundEdgeIds.has("hub-old"), true);
+  assert.equal(reconciled.unboundEdgeIds.has("usdc-mid"), true);
+  assert.equal(reconciled.unboundEdgeIds.has("hist-mid-leaf"), true);
+  assert.equal(reconciled.retainedBoundEdgeIds.has("hist-mid-leaf"), false);
+  // Meanwhile `hub-keep` (bound) and `dead-weth-fail` (genuinely never quoted, stable WETH root) stay retained.
+  assert.equal(reconciled.retainedBoundEdgeIds.has("hub-keep"), true);
+  assert.equal(reconciled.retainedBoundEdgeIds.has("dead-weth-fail"), true);
+});

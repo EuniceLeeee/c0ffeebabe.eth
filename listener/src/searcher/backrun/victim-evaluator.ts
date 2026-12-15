@@ -568,8 +568,15 @@ export class VictimOverlayEvaluator {
   private lastRejectCacheHash = "";
   private activeBucketBCount = 0;
 
+  private computeCappedBribeWei(distributable: bigint): bigint {
+    if (distributable <= this.minNetProfitWei) return 0n;
+    const maxAllowed = distributable - this.minNetProfitWei;
+    const rawBid = (distributable * this.bribeBps) / 10_000n;
+    return rawBid > maxAllowed ? maxAllowed : rawBid;
+  }
+
   constructor(private readonly opts: VictimOverlayEvaluatorOptions) {
-    const bps = opts.bribeBps ?? 9500;
+    const bps = opts.bribeBps ?? 9900;
     if (!Number.isInteger(bps) || bps < 0 || bps > 9999) {
       throw new Error(`backrun bribeBps must be an integer in [0, 9999], got ${bps}`);
     }
@@ -2096,7 +2103,7 @@ export class VictimOverlayEvaluator {
                 return { failedOutcome: "net_profit_below_threshold" };
               }
               const distributable = grossWeth - baseGasCost;
-              const coinbaseBidWei = (distributable * this.bribeBps) / 10_000n;
+              const coinbaseBidWei = this.computeCappedBribeWei(distributable);
               const netProfitWei = grossWeth - baseGasCost - coinbaseBidWei;
               if (netProfitWei < this.minNetProfitWei) {
                 return { failedOutcome: "net_profit_below_threshold" };
@@ -2164,7 +2171,7 @@ export class VictimOverlayEvaluator {
               return { failedOutcome: "net_profit_below_threshold" };
             }
             const distributable = grossWeth - baseGasCost;
-            const desiredBidWei = (distributable * this.bribeBps) / 10_000n;
+            const desiredBidWei = this.computeCappedBribeWei(distributable);
             let fees: ReturnType<typeof computeSubmissionFees>;
             try {
               fees = computeSubmissionFees({
@@ -2230,7 +2237,7 @@ export class VictimOverlayEvaluator {
               return { failedOutcome: "net_profit_below_threshold" };
             }
             const distributable = candidate.grossProfitWeth - estBaseCost;
-            let coinbaseBidWei = (distributable * this.bribeBps) / 10_000n;
+            let coinbaseBidWei = this.computeCappedBribeWei(distributable);
 
             const mockCoinbase = bucketCfg.feeRecipient ?? BACKRUN_COINBASE_SENTINEL;
             const observerCode = buildBalancePairObserverCode(compiler.ownerAddress, mockCoinbase);
@@ -2508,12 +2515,15 @@ export class VictimOverlayEvaluator {
             const actualGrossWeth =
               this.opts.graph.valueTokenInWeth(profitToken, actualTokenProfit) ?? candidate.grossProfitWeth;
             const actualBaseGasCost = actualGasUsed * nextBaseFee;
+            if (actualGrossWeth <= actualBaseGasCost + this.minNetProfitWei) {
+              return { failedOutcome: "net_profit_below_threshold" };
+            }
             let actualFees: ReturnType<typeof computeSubmissionFees>;
             try {
               actualFees = computeSubmissionFees({
                 measuredGasUsed: actualGasUsed,
                 targetBaseFee: nextBaseFee,
-                bribeWei: ((actualGrossWeth - actualBaseGasCost) * this.bribeBps) / 10_000n,
+                bribeWei: this.computeCappedBribeWei(actualGrossWeth - actualBaseGasCost),
                 walletBalance: effectiveWalletBalance,
                 basis: "measured-gas",
                 paymentMode: "gas-priority-fee",

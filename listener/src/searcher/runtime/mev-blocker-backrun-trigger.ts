@@ -175,7 +175,9 @@ export async function startMevBlockerBackrunTrigger(input: {
     dryRun: input.dryRun,
     collector,
     minNetProfitWei,
-    ...(env.SEARCHER_BACKRUN_BRIBE_BPS ? { bribeBps: positiveInt(env.SEARCHER_BACKRUN_BRIBE_BPS, 9500) } : {}),
+    ...((env.SEARCHER_BACKRUN_BRIBE_BPS ?? env.SEARCHER_BRIBE_BPS)
+      ? { bribeBps: positiveInt(env.SEARCHER_BACKRUN_BRIBE_BPS ?? env.SEARCHER_BRIBE_BPS, 9900) }
+      : {}),
     ...(env.SEARCHER_BACKRUN_EVAL_BUDGET_MS
       ? { evalBudgetMs: positiveInt(env.SEARCHER_BACKRUN_EVAL_BUDGET_MS, 450) }
       : {}),
