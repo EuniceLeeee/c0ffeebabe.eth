@@ -550,9 +550,13 @@ test("F02 + F03 + F04: strict non-Titan JSON-RPC receipts, per-endpoint sendStar
     origExpiry,
     "Quote Y keepalive must NEVER extend Quote X's cached overlay TTL",
   );
-  // Also checkSnapshotQuotesStillActive catches Quote X superseded by Quote Y on required venueKey!
+  // Same-target updates may race atomic waves, but never extend their original deadline.
   const reqVks = cache.resolveVenueKeysForEdges(["edge-a"]);
-  assert.equal(src.checkSnapshotQuotesStillActive(snapX, reqVks, t0Ms + 400), "quote_superseded");
+  assert.equal(src.checkSnapshotQuotesStillActive(snapX, reqVks, t0Ms + 400), null);
+  assert.equal(src.checkSnapshotQuotesStillActive(snapX, reqVks, origExpiry), "quote_expired");
+  assert.equal(src.checkSnapshotQuotesStillActive({ ...snapX, targetBlock: 500 }, reqVks, t0Ms + 400), "stale_target_block");
+  assert.equal(src.checkSnapshotQuotesStillActive({ ...snapX, targetSlot: 9000 }, reqVks, t0Ms + 400), "stale_target_slot");
+  assert.equal(src.checkSnapshotQuotesStillActive({ ...snapX, connectionEpoch: -1 }, reqVks, t0Ms + 400), "stale_connection_epoch");
 
   // 5. F03: Wave terminal disposition tracking on BuilderBundleExecutor
   const dispositions: StateStreamWaveDispositionEvent[] = [];
@@ -579,11 +583,70 @@ test("F02 + F03 + F04: strict non-Titan JSON-RPC receipts, per-endpoint sendStar
     nextBaseFeePerGas: 100_000_000n,
     evalMs: 4,
   };
-  await exec.enqueueStateStreamWave(sampleWave, { streamName: "bombora", snapshotSeq: 1 });
+  const queuedGuards: Array<() => string | null> = [];
+  const runner = new LatestWinsStateStreamRunner({
+    victimRuntime: {
+      currentHead: () => head,
+      graph: { currentSourceBlock: head.number, quotedEdgeCount: 1, standbyEdgeCount: 0 },
+      resolveStateStreamEdges: () => ({ pricedEdgeIds: ["edge-a"], stateDiffEdgeIds: [], skippedBlockMismatch: false }),
+      resolvePropAmmVenueKeysForEdges: (_stream, ids) => cache.resolveVenueKeysForEdges(ids),
+      evaluateStateOverride: async (inp) => {
+        await inp.onWaveReady?.(sampleWave);
+        return { victimTxHash: sampleWave.victimTxHash, outcome: "profitable_opportunity", targetBlock: 501, timingsMs: { total: 400 } };
+      },
+    },
+    evalTimeoutMs: 500,
+    maxProbeEdges: 60,
+    nowMs: () => t0Ms + 400,
+    requireTrustedMetadataForWave: true,
+    checkQuoteSourceValid: (snap, _edges, now, owners) => src.checkSnapshotQuotesStillActive(snap, owners, now),
+    onWave: async (wave, ctx) => {
+      queuedGuards.push(ctx.checkStillValid);
+      await exec.enqueueStateStreamWave(wave, {
+        streamName: ctx.snapshot.streamName, snapshotSeq: ctx.snapshot.seq, dequeueGuard: ctx.checkStillValid,
+      });
+    },
+  });
+  runner.enqueue(snapX);
+  assert.equal(runner.wavesDispatched, 1);
+  assert.equal(queuedGuards[0]!(), null);
   await exec.enqueueStateStreamWave(sampleWave, { streamName: "bombora", snapshotSeq: 2 }); // non-improving bid!
   assert.equal(dispositions.length, 2);
   assert.equal(dispositions[0]!.disposition, "dry_run_logged");
   assert.equal(dispositions[1]!.disposition, "dropped_bid_step");
+
+  // A newer overlay cannot make a queued wave forget that its original owner withdrew.
+  const poolB = "0x222222222222222222222222222222222222222b";
+  const refresh = (pool: string, maker: string) => ({
+    maker, quoteAddress: pool, blockNumber: 501, slot: 9001, timestamp: t0Ms + 400,
+    pricedAddresses: [pool],
+    stateOverride: { [oracleA]: { stateDiff: { [slotA]: "0x20" } } },
+  });
+  src.ingestMessage({ venues: [
+    { maker: null, quoteAddress: poolA, blockNumber: 501 },
+    refresh(poolB, "MakerB"),
+  ] }, t0Ms + 400);
+  cache.clear();
+  assert.equal(queuedGuards[0]!(), "quote_withdrawn");
+  const repost = src.ingestMessage({ venues: [refresh(poolA, "MakerA")] }, t0Ms + 400)!;
+  assert.equal(queuedGuards[0]!(), "quote_withdrawn", "reposting cannot revive a withdrawn wave");
+  assert.equal(src.checkSnapshotQuotesStillActive(repost, reqVks, t0Ms + 400), null);
+  assert.equal(
+    src.checkSnapshotQuotesStillActive(snapX, cache.resolveVenueKeysForEdges(sampleWave.edgeIds), t0Ms + 400),
+    "quote_withdrawn",
+    "cleared owner mapping must fail closed even before enqueue",
+  );
+  src.ingestMessage({ venues: [{
+    ...refresh(poolB, "MakerB"),
+    stateOverride: { [oracleA]: { stateDiff: { [slotA]: "0x30" } } },
+  }] }, t0Ms + 400);
+  assert.equal(src.checkSnapshotQuotesStillActive(repost, reqVks, t0Ms + 400), "quote_withdrawn");
+  src.ingestMessage({ venues: [refresh(poolB, "MakerB")] }, t0Ms + 400);
+  assert.equal(src.checkSnapshotQuotesStillActive(repost, reqVks, t0Ms + 400), "quote_withdrawn",
+    "conflict recovery must require a new wave");
+  await src.stop();
+  assert.equal(queuedGuards[0]!(), "stream_disconnected");
+  runner.stop();
 
   // 6. F04: Runner drops wave when slot deadline exceeded via injected clock (zero 60s heuristic)
   let fakeClock = head.timestamp * 1_000 + 5_000;

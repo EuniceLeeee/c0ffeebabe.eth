@@ -1575,6 +1575,71 @@ test("Commit 2: Bombora v2 protocol (1,1,0,1 sequence, lossless 27-digit pairSeq
   assert.equal(deferRunner.expiredDeferredDropped, 1);
 });
 
+test("priced edges use their own venue slots on a shared registry while diff-only edges track all writers", () => {
+  const now = SAMPLE_HEAD.timestamp * 1_000;
+  const blockNumber = SAMPLE_HEAD.number + 1;
+  const src = new BuilderStateStreamSource({ strictWireProtocol: true });
+  const cache = new PropAmmBlockQuoteCache();
+  const expand = (ids: Iterable<string>) => new Set(ids);
+  const edges = new Map([
+    [POOL_TEMPEST, ["a", "both"]],
+    [POOL_STELAXIS, ["b", "both"]],
+    [POOL_UNI, ["direct"]],
+    [ORACLE_DA7, ["a", "b", "fallback"]],
+  ]);
+  const prepare = (snapshot: BuilderStateStreamSnapshot) => {
+    const plan = cache.prepareSnapshot({
+      snapshot,
+      head: SAMPLE_HEAD,
+      graphGeneration: 1,
+      expandRelatedEdgeIds: expand,
+      resolveEdgesForAddresses: (addresses) => ({
+        edgeIds: addresses.flatMap((a) => edges.get(a) ?? []),
+        skippedBlockMismatch: false,
+      }),
+    });
+    assert.equal(plan.status, "ready");
+    return plan;
+  };
+  const a = {
+    maker: "A", quoteAddress: POOL_TEMPEST, blockNumber, timestamp: now,
+    pricedAddresses: [POOL_TEMPEST, POOL_UNI],
+    stateOverride: { [ORACLE_DA7]: { stateDiff: { "0x01": "0x10" } } },
+  };
+  const b = (value: string) => ({
+    maker: "B", quoteAddress: POOL_STELAXIS, blockNumber, timestamp: now,
+    pricedAddresses: [POOL_STELAXIS],
+    stateOverride: {
+      [ORACLE_DA7]: { stateDiff: { "0x02": value } },
+      // A direct pool write must invalidate its probe without changing its owner.
+      [POOL_UNI]: { stateDiff: { "0x03": value } },
+    },
+  });
+  const first = prepare(src.ingestMessage({ venues: [a, b("0x20")] }, now)!);
+  const keyA = `quote:${POOL_TEMPEST}`;
+  const keyB = `quote:${POOL_STELAXIS}`;
+  assert.deepEqual(first.venueKeysByEdgeId.get("a"), new Set([keyA]));
+  assert.deepEqual(first.venueKeysByEdgeId.get("b"), new Set([keyB]));
+  assert.deepEqual(first.venueKeysByEdgeId.get("direct"), new Set([keyA]));
+  assert.deepEqual(first.venueKeysByEdgeId.get("both"), new Set([keyA, keyB]));
+  assert.deepEqual(first.venueKeysByEdgeId.get("fallback"), new Set([keyA, keyB]));
+  const ids = [...first.dirtyPricedEdgeIds, ...first.dirtyStateDiffEdgeIds];
+  cache.commitMeasurement(first, {
+    quotes: ids.map((edgeId) => ({ edgeId, amountIn: 10n, amountOut: 20n })),
+    attemptedEdgeIds: ids, failedEdgeIds: [], deferredEdgeIds: [], cappedEdgeIds: [], round2Ms: 1,
+  }, expand, now);
+  const next = prepare(src.ingestMessage({ venues: [b("0x21")] }, now + 100)!);
+  assert.deepEqual(next.preCachedQuotes.map((q) => q.edgeId), ["a"]);
+  assert.deepEqual(next.dirtyPricedEdgeIds, ["b", "both", "direct"]);
+  assert.deepEqual(next.dirtyStateDiffEdgeIds, ["fallback"]);
+  const withdrawal = src.ingestMessage({
+    venues: [{ maker: null, quoteAddress: POOL_STELAXIS, blockNumber }],
+  }, now + 200)!;
+  const after = prepare(withdrawal);
+  assert.deepEqual(after.preCachedQuotes.map((q) => q.edgeId), ["a"]);
+  assert.ok(after.disabledEdgeIds.includes("b"));
+});
+
 test("Commit 2: PropAmmBlockQuoteCache incremental R2 (X->Y coalesced, last withdraw clear, cap retry, 0-probe unchanged, disabled base-quote mask, and batch getSavedInput evidence)", async () => {
   const nowMs = 1_797_217_500_000;
   const cache = new PropAmmBlockQuoteCache();

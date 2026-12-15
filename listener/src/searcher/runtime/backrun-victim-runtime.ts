@@ -223,6 +223,7 @@ export class PropAmmBlockQuoteCache {
     | { readonly depDigest: string; readonly status: "failed" }
   >();
   private readonly everActiveEdgeIds = new Set<string>();
+  private readonly everPricedEdgeIds = new Set<string>();
   private lastVenueKeysByEdgeId: ReadonlyMap<string, ReadonlySet<string>> = new Map();
   private publishedOverlay: PropAmmPublishedOverlay | null = null;
 
@@ -236,6 +237,7 @@ export class PropAmmBlockQuoteCache {
     this.currentScopeKey = "";
     this.measuredByEdgeId.clear();
     this.everActiveEdgeIds.clear();
+    this.everPricedEdgeIds.clear();
     this.lastVenueKeysByEdgeId = new Map();
     this.publishedOverlay = null;
   }
@@ -306,88 +308,68 @@ export class PropAmmBlockQuoteCache {
       });
       if (wRes.skippedBlockMismatch) return { status: "block_mismatch" };
       for (const eid of input.expandRelatedEdgeIds(wRes.edgeIds)) {
-        this.measuredByEdgeId.delete(eid);
         disabledRaw.add(eid);
       }
     }
 
-    // Link each advertised pricedAddress / stateDiffAddress to the venueKeys & stateDiff addresses advertising it
-    const venueDiffAddrsByPriced = new Map<string, Set<string>>();
-    const venueKeysByAddr = new Map<string, Set<string>>();
+    // A storage writer need not price the address it writes. Keep these two indexes separate.
+    const pricedOwners = new Map<string, Set<string>>();
+    const diffWriters = new Map<string, Set<string>>();
+    const add = (index: Map<string, Set<string>>, id: string, value: string) => {
+      let values = index.get(id);
+      if (!values) index.set(id, (values = new Set()));
+      values.add(value);
+    };
+    const venueDigests = new Map<string, string>();
     for (const v of snapshot.venues) {
-      for (const pAddr of v.pricedAddresses) {
-        let s = venueDiffAddrsByPriced.get(pAddr);
-        if (!s) venueDiffAddrsByPriced.set(pAddr, (s = new Set()));
-        for (const dAddr of v.stateDiffAddresses) s.add(dAddr);
-        let vkSet = venueKeysByAddr.get(pAddr);
-        if (!vkSet) venueKeysByAddr.set(pAddr, (vkSet = new Set()));
-        vkSet.add(v.venueKey);
-      }
-      for (const dAddr of v.stateDiffAddresses) {
-        let vkSet = venueKeysByAddr.get(dAddr);
-        if (!vkSet) venueKeysByAddr.set(dAddr, (vkSet = new Set()));
-        vkSet.add(v.venueKey);
-      }
+      venueDigests.set(v.venueKey, v.inputDigest);
+      for (const addr of v.pricedAddresses) add(pricedOwners, addr, v.venueKey);
+      for (const addr of v.stateDiffAddresses) add(diffWriters, addr, v.venueKey);
     }
 
-    const slotDigestByAddr = new Map<string, string>();
-    for (const [addr, slots] of Object.entries(snapshot.mergedStateDiff)) {
-      slotDigestByAddr.set(addr, computeStateDiffDigest({ [addr]: slots }));
-    }
-
-    const depAddrsByEdge = new Map<string, Set<string>>();
+    const dependencies = new Map<string, Set<string>>();
     const venueKeysByEdge = new Map<string, Set<string>>();
-    const pricedEdgeOrder: string[] = [];
-    const pricedEdgeSet = new Set<string>();
+    const pricedEdges = new Set<string>();
     const diffEdgeOrder: string[] = [];
-    const activeCandidateSet = new Set<string>();
 
     for (const pAddr of snapshot.pricedAddresses) {
       const res = input.resolveEdgesForAddresses([pAddr], { excludeFallbackOnly: true });
       if (res.skippedBlockMismatch) return { status: "block_mismatch" };
-      const linkedDiffs = venueDiffAddrsByPriced.get(pAddr);
-      const addrVks = venueKeysByAddr.get(pAddr);
+      // Direct writes to the priced contract can affect the probe regardless of who wrote them.
+      const slots = snapshot.mergedStateDiff[pAddr];
+      const directDigest = slots && computeStateDiffDigest({ [pAddr]: slots });
       for (const eid of res.edgeIds) {
-        activeCandidateSet.add(eid);
-        if (!pricedEdgeSet.has(eid)) {
-          pricedEdgeSet.add(eid);
-          pricedEdgeOrder.push(eid);
-        }
-        if (addrVks) {
-          let evks = venueKeysByEdge.get(eid);
-          if (!evks) venueKeysByEdge.set(eid, (evks = new Set()));
-          for (const vk of addrVks) evks.add(vk);
-        }
-        let deps = depAddrsByEdge.get(eid);
-        if (!deps) depAddrsByEdge.set(eid, (deps = new Set()));
-        if (slotDigestByAddr.has(pAddr)) deps.add(pAddr);
-        if (linkedDiffs) {
-          for (const da of linkedDiffs) {
-            if (slotDigestByAddr.has(da)) deps.add(da);
-          }
+        pricedEdges.add(eid);
+        if (directDigest) add(dependencies, eid, `pool:${pAddr}:${directDigest}`);
+        // inputDigest covers this owner's slots, even on contracts shared with other makers.
+        for (const vk of pricedOwners.get(pAddr) ?? []) {
+          add(venueKeysByEdge, eid, vk);
+          add(dependencies, eid, `venue:${vk}:${venueDigests.get(vk)}`);
         }
       }
     }
 
+    const activeCandidateSet = new Set(pricedEdges);
     for (const dAddr of snapshot.stateDiffAddresses) {
       const res = input.resolveEdgesForAddresses([dAddr], { excludeFallbackOnly: true });
       if (res.skippedBlockMismatch) return { status: "block_mismatch" };
-      const addrVks = venueKeysByAddr.get(dAddr);
+      let digest: string | undefined;
       for (const eid of res.edgeIds) {
-        activeCandidateSet.add(eid);
-        if (!pricedEdgeSet.has(eid) && !diffEdgeOrder.includes(eid)) {
+        // A shared writer cannot take over a priced edge, even after its owner withdraws.
+        if (pricedEdges.has(eid) || this.everPricedEdgeIds.has(eid)) continue;
+        if (!activeCandidateSet.has(eid)) {
+          activeCandidateSet.add(eid);
           diffEdgeOrder.push(eid);
         }
-        if (addrVks) {
-          let evks = venueKeysByEdge.get(eid);
-          if (!evks) venueKeysByEdge.set(eid, (evks = new Set()));
-          for (const vk of addrVks) evks.add(vk);
+        for (const vk of diffWriters.get(dAddr) ?? []) add(venueKeysByEdge, eid, vk);
+        const slots = snapshot.mergedStateDiff[dAddr];
+        if (slots) {
+          digest ??= computeStateDiffDigest({ [dAddr]: slots });
+          add(dependencies, eid, `diff:${dAddr}:${digest}`);
         }
-        let deps = depAddrsByEdge.get(eid);
-        if (!deps) depAddrsByEdge.set(eid, (deps = new Set()));
-        if (slotDigestByAddr.has(dAddr)) deps.add(dAddr);
       }
     }
+    for (const eid of pricedEdges) this.everPricedEdgeIds.add(eid);
 
     // Any edge previously active in this block that is no longer in the active candidate set was withdrawn/dropped
     for (const prevId of this.everActiveEdgeIds) {
@@ -407,6 +389,9 @@ export class PropAmmBlockQuoteCache {
 
     const classifyCandidate = (eid: string, isPriced: boolean): void => {
       if (disabledRaw.has(eid)) {
+        // A withdrawal on shared storage can also resolve to unaffected priced edges.
+        // Their owner digest below decides reuse. Diff-only edges must be measured again.
+        if (!isPriced) this.measuredByEdgeId.delete(eid);
         // If this edge is actively re-supplied by a non-conflicting venue, allow re-probe unless conflicting!
         if (snapshot.conflictingAddresses.length > 0) {
           const confRes = input.resolveEdgesForAddresses(snapshot.conflictingAddresses, {
@@ -419,13 +404,10 @@ export class PropAmmBlockQuoteCache {
         }
         disabledRaw.delete(eid);
       }
-      const deps = depAddrsByEdge.get(eid);
+      const deps = dependencies.get(eid);
       const depParts =
         deps && deps.size > 0
-          ? [...deps]
-              .sort()
-              .map((a) => `${a}:${slotDigestByAddr.get(a) ?? "none"}`)
-              .join(",")
+          ? [...deps].sort().join(",")
           : `full:${snapshot.stateDiffDigest}`;
       const depDigest = `${eid}|${snapshot.feeRecipient ?? "none"}|${depParts}`;
       depDigestByEdgeId.set(eid, depDigest);
@@ -445,7 +427,7 @@ export class PropAmmBlockQuoteCache {
       else dirtyStateDiffEdgeIds.push(eid);
     };
 
-    for (const eid of pricedEdgeOrder) classifyCandidate(eid, true);
+    for (const eid of pricedEdges) classifyCandidate(eid, true);
     for (const eid of diffEdgeOrder) classifyCandidate(eid, false);
 
     // Expand disabled set across reverse/sibling/shared-resource edges, minus any valid preCached or dirty candidates

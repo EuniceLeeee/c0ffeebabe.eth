@@ -357,6 +357,7 @@ export class LatestWinsStateStreamRunner {
         snapshot: BuilderStateStreamSnapshot,
         edgeIds?: readonly string[],
         nowMs?: number,
+        requiredVenueKeys?: ReadonlySet<string>,
       ) => string | null;
       readonly onWaveDropped?: (
         wave: BackrunEvaluatedWave,
@@ -608,7 +609,7 @@ export class LatestWinsStateStreamRunner {
           this.evaluatedCount++;
           this.lastEvaluatedKey = evalDedupKey;
           const expectedGraphGen = this.opts.victimRuntime.graph.currentSourceGeneration ?? head.number;
-          const checkWaveStillValid = (waveGen?: number, waveEdgeIds?: readonly string[]): string | null => {
+          const checkWaveStillValid = (wave: BackrunEvaluatedWave, owners?: ReadonlySet<string>): string | null => {
             if (this.stopped) return "runner_stopped";
             if (this.opts.requireTrustedMetadataForWave && !currentSnap.hasTrustedMetadata) {
               return "untrusted_live_metadata";
@@ -629,18 +630,19 @@ export class LatestWinsStateStreamRunner {
               return "stale_canonical_head";
             }
             const curGen = this.opts.victimRuntime.graph.currentSourceGeneration ?? liveHead.number;
-            if (curGen !== (waveGen ?? expectedGraphGen)) {
+            if (curGen !== (wave.sourceGeneration ?? expectedGraphGen)) {
               return "stale_graph_generation";
             }
-            const quoteSourceErr = this.opts.checkQuoteSourceValid?.(currentSnap, waveEdgeIds, nowWall) ?? null;
-            if (quoteSourceErr !== null) {
-              return quoteSourceErr;
-            }
-            return null;
+            return this.opts.checkQuoteSourceValid?.(currentSnap, wave.edgeIds, nowWall, owners) ?? null;
           };
           const onWaveReady = async (wave: BackrunEvaluatedWave): Promise<void> => {
             if (this.stopped) return;
-            const err = checkWaveStillValid(wave.sourceGeneration, wave.edgeIds);
+            // Pin the measured owners. The overlay may be replaced or cleared before dequeue.
+            const owners = this.opts.victimRuntime.resolvePropAmmVenueKeysForEdges?.(
+              currentSnap.streamName, wave.edgeIds,
+            );
+            const checkStillValid = () => checkWaveStillValid(wave, owners);
+            const err = checkStillValid();
             if (err !== null) {
               this.waveDropCounts.set(err, (this.waveDropCounts.get(err) ?? 0) + 1);
               if (err === "untrusted_live_metadata") {
@@ -654,10 +656,7 @@ export class LatestWinsStateStreamRunner {
               return;
             }
             this.wavesDispatched++;
-            await this.opts.onWave(wave, {
-              snapshot: currentSnap,
-              checkStillValid: () => checkWaveStillValid(wave.sourceGeneration, wave.edgeIds),
-            });
+            await this.opts.onWave(wave, { snapshot: currentSnap, checkStillValid });
           };
 
           const report = this.opts.victimRuntime.evaluateStateStreamSnapshot
@@ -892,13 +891,8 @@ export async function startBuilderStateStreamTrigger(input: {
       slotCutoffGraceMs: settings.slotCutoffGraceMs,
       nowMs: () => Date.now(),
       requireTrustedMetadataForWave: !effectiveDryRun,
-      checkQuoteSourceValid: (snap, edgeIds, nowWall) => {
-        const reqVks =
-          edgeIds && edgeIds.length > 0
-            ? activeRuntime.resolvePropAmmVenueKeysForEdges?.(snap.streamName, edgeIds)
-            : undefined;
-        return streamSource.checkSnapshotQuotesStillActive(snap, reqVks, nowWall);
-      },
+      checkQuoteSourceValid: (snap, _edgeIds, nowWall, owners) =>
+        streamSource.checkSnapshotQuotesStillActive(snap, owners, nowWall),
       onWaveDropped: (wave, snap, reason) => {
         log(
           `wave_disposition stream=${snap.streamName} seq=${snap.seq} target=${wave.targetBlock} ` +

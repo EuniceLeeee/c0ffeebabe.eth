@@ -116,6 +116,8 @@ export interface BuilderStateStreamSourceOptions {
 
 interface StoredVenueEntry {
   readonly venueKey: string;
+  /** First snapshot in the current uninterrupted advertisement, independent of price changes. */
+  readonly activeSinceSeq: number;
   readonly quoteAddress: string | null;
   readonly maker: string | null;
   readonly hasTrustedVenueMeta: boolean;
@@ -809,15 +811,24 @@ export class BuilderStateStreamSource {
         quoteAddress !== null && parsedBlock !== null && hasExplicitTimestamp && timestampNs !== null,
       );
 
-      // Track addresses removed when the same quoteAddress shrinks its pricedAddresses or stateDiff
+      // A new advertisement under a reused key must not revive a previously withdrawn wave.
+      let activeSinceSeq = prior && prior.maker === makerName && nowMs < prior.expiresAtMs
+        ? prior.activeSinceSeq
+        : this.seq + 1;
       if (prior) {
         const nextPricedSet = new Set(pricedAddresses);
         for (const oldP of prior.pricedAddresses) {
-          if (!nextPricedSet.has(oldP)) withdrawnAddressSet.add(oldP);
+          if (!nextPricedSet.has(oldP)) {
+            withdrawnAddressSet.add(oldP);
+            activeSinceSeq = this.seq + 1;
+          }
         }
         const nextDiffSet = new Set(stateDiffAddresses);
         for (const oldD of prior.stateDiffAddresses) {
-          if (!nextDiffSet.has(oldD)) withdrawnAddressSet.add(oldD);
+          if (!nextDiffSet.has(oldD)) {
+            withdrawnAddressSet.add(oldD);
+            activeSinceSeq = this.seq + 1;
+          }
         }
       }
 
@@ -826,6 +837,7 @@ export class BuilderStateStreamSource {
 
       this.venuesByKey.set(venueKey, {
         venueKey,
+        activeSinceSeq,
         quoteAddress,
         maker: makerName,
         hasTrustedVenueMeta,
@@ -839,7 +851,7 @@ export class BuilderStateStreamSource {
         expiresAtMs,
       });
 
-      if (!prior || prior.inputDigest !== inputDigest) {
+      if (!prior || prior.inputDigest !== inputDigest || prior.activeSinceSeq !== activeSinceSeq) {
         anyVenueMutated = true;
         updatedVenueKeys.add(venueKey);
       } else if (expiresAtMs > prior.expiresAtMs) {
@@ -930,6 +942,8 @@ export class BuilderStateStreamSource {
       for (const vk of conflictingVenueKeys) {
         const entry = this.venuesByKey.get(vk);
         if (!entry) continue;
+        // Quarantined entries stay in venuesByKey for conflict resolution, but lose continuity.
+        this.venuesByKey.set(vk, { ...entry, activeSinceSeq: this.seq + 1 });
         if (entry.quoteAddress) {
           conflictingAddressSet.add(entry.quoteAddress);
           withdrawnAddressSet.add(entry.quoteAddress);
@@ -1022,6 +1036,7 @@ export class BuilderStateStreamSource {
       this.currentTargetBlock ?? "none",
       this.currentTargetSlot ?? "none",
       stateDiffDigest,
+      orderedVenues.map((v) => `${v.venueKey}:${v.activeSinceSeq}`).sort().join(","),
       pricedOrdered.join(","),
       [...withdrawnAddressSet].sort().join(","),
     ].join("|");
@@ -1087,13 +1102,7 @@ export class BuilderStateStreamSource {
     return snapshot;
   }
 
-  /**
-   * Verifies that a previously emitted snapshot's stream epoch, target block/slot, and dependent
-   * PropAMM venue quote versions are still live and un-withdrawn right now.
-   *
-   * Note: Unrelated venue mutations do NOT invalidate a wave whose `requiredVenueKeys` remain active
-   * at the exact `inputDigest` from `snapshot` (preventing cross-venue starvation).
-   */
+  /** Atomic waves tolerate same-target price refreshes only within the original quote lifetime. */
   checkSnapshotQuotesStillActive(
     snapshot: BuilderStateStreamSnapshot,
     requiredVenueKeys?: ReadonlySet<string>,
@@ -1115,17 +1124,16 @@ export class BuilderStateStreamSource {
     ) {
       return "stale_target_slot";
     }
-    if (this.venuesByKey.size === 0) return "quote_withdrawn";
-    if (requiredVenueKeys && requiredVenueKeys.size > 0) {
-      for (const vk of requiredVenueKeys) {
-        const cur = this.venuesByKey.get(vk);
-        if (!cur) return "quote_withdrawn";
-        if (nowMs >= cur.expiresAtMs) return "quote_expired";
-        const expectedDigest = snapshot.venueInputDigests?.[vk];
-        if (expectedDigest !== undefined && cur.inputDigest !== expectedDigest) {
-          return "quote_superseded";
-        }
-      }
+    if (!this.currentSnapshot || this.venuesByKey.size === 0) return "quote_withdrawn";
+    // Pre-evaluation has no route yet. An evaluated wave can lose its owners during a cache clear.
+    if (!requiredVenueKeys) return null;
+    if (requiredVenueKeys.size === 0) return "quote_withdrawn";
+    for (const vk of requiredVenueKeys) {
+      const cur = this.venuesByKey.get(vk);
+      const original = snapshot.venues.find((v) => v.venueKey === vk);
+      if (!original || !cur || cur.activeSinceSeq > snapshot.seq) return "quote_withdrawn";
+      if (nowMs >= original.expiresAtMs || nowMs >= cur.expiresAtMs) return "quote_expired";
+      if (snapshot.hasTrustedMetadata && !cur.hasTrustedVenueMeta) return "untrusted_live_metadata";
     }
     return null;
   }
