@@ -846,8 +846,6 @@ export async function startPublicMempoolBackrunTrigger(input: {
     if (headNumber === lastHeadNumber && hashLower === lastHeadHash) return;
     lastHeadNumber = headNumber;
     lastHeadHash = hashLower;
-    // Public, MEV Blocker and both state streams share this reader and the same parent.
-    if (!input.dryRun) ownerStateReader.prefetch(hashLower);
     void builderExecutor.cancelExpiredBundles(headNumber, hashLower).catch(() => {});
     if (pammOverlayBuilderExecutor) {
       void pammOverlayBuilderExecutor.cancelExpiredBundles(headNumber, hashLower).catch(() => {});
@@ -992,7 +990,6 @@ export async function startPublicMempoolBackrunTrigger(input: {
     : undefined;
   const currentAfterStart = victimRuntime.currentHead();
   if (currentAfterStart) {
-    onCanonicalHeadTransition(currentAfterStart.number, currentAfterStart.hash);
     recordHeadForJournal(currentAfterStart.number, currentAfterStart.hash);
   }
   log(
