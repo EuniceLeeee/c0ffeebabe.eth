@@ -1,0 +1,84 @@
+{
+  "type": "eventSwap",
+  "source": {
+    "eventTopic0": "0x9c7bd3b60b7e46fc1d7a38d88b7dd4be0e028b80b706848fc3c065eabc8e6a9b",
+    "eventTopics": [
+      "0x9c7bd3b60b7e46fc1d7a38d88b7dd4be0e028b80b706848fc3c065eabc8e6a9b",
+      "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925"
+    ],
+    "transferTopic": "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+    "call": {
+      "minArgs": 2,
+      "addrArgs": {
+        "usr": 0
+      },
+      "uintArgs": {
+        "wad": 1
+      }
+    },
+    "event": {
+      "topic0": "0x9c7bd3b60b7e46fc1d7a38d88b7dd4be0e028b80b706848fc3c065eabc8e6a9b",
+      "topicCount": 3,
+      "dataWords": 1,
+      "matchAddr": {
+        "topic1": "$sender",
+        "topic2": "$usr"
+      },
+      "matchUint": {
+        "data0": "$wad"
+      }
+    },
+    "settlement": {
+      "order": "inBeforeOutBeforeEvent",
+      "in": {
+        "scope": "subtree",
+        "tiers": [
+          {
+            "from": "$sender",
+            "to": "$target",
+            "amount": "$wad",
+            "pick": "first"
+          },
+          {
+            "from": "$sender",
+            "notFrom": "$zero",
+            "amount": "$wad",
+            "pick": "first"
+          }
+        ]
+      },
+      "out": {
+        "scope": "subtree",
+        "tiers": [
+          {
+            "from": "$zero",
+            "to": "$usr",
+            "amount": "$wad",
+            "pick": "last"
+          },
+          {
+            "from": "$target",
+            "to": "$usr",
+            "amount": "$wad",
+            "pick": "last"
+          }
+        ]
+      }
+    },
+    "outputCheck": {
+      "equals": "$settledOut"
+    },
+    "evidence": "sky-usds-to-dai",
+    "inputs": [
+      "0x68f30150",
+      "0x23b872dd",
+      "0xa9059cbb",
+      "0x095ea7b3",
+      "0x40c10f19",
+      "0x9dc29fac"
+    ],
+    "outputs": [
+      "0x68f30150"
+    ]
+  }
+}
