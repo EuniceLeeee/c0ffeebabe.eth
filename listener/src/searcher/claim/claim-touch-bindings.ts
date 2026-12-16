@@ -6,8 +6,14 @@ import {
   PoolLegRefreshIndex,
   observePoolLegRefresh,
   type PoolLegBinding,
+  type PoolLogScopes,
 } from "../pool-leg-refresh.js";
+import {
+  productionLogScopeRegistry,
+  productionPoolLogScopes,
+} from "../venues/production-pool-log-scopes.js";
 import type { BlockTouchedObservation } from "../blockscan-touched-state.js";
+import type { Rule43OutcomeStatus } from "../parquet-edge-touch-bindings.js";
 import type { SqlExtraPoolTouch } from "../strict-production-runtime-session.js";
 import type {
   ClaimBindingEntry,
@@ -131,6 +137,7 @@ export interface ClaimCallSubtreeTrace {
   readonly externalTargets: readonly string[];
   readonly staticCallTargets: readonly string[];
   readonly writeCallTargets: readonly string[];
+  readonly callInputsByTarget: ReadonlyMap<string, readonly string[]>;
 }
 
 interface ParityTraceEntry {
@@ -150,6 +157,7 @@ function collectParityTraceTargets(
 ): ClaimCallSubtreeTrace {
   const staticSet = new Set<string>();
   const writeSet = new Set<string>();
+  const callInputsByTarget = new Map<string, string[]>();
   for (const t of traces) {
     if (t.error) continue;
     const to = normAddr(t.action?.to);
@@ -161,6 +169,16 @@ function collectParityTraceTargets(
       staticSet.add(to);
     } else if (ct === "call") {
       writeSet.add(to);
+    } else {
+      continue;
+    }
+    if (typeof t.action?.input === "string" && t.action.input.startsWith("0x") && t.action.input.length >= 10) {
+      let arr = callInputsByTarget.get(to);
+      if (!arr) {
+        arr = [];
+        callInputsByTarget.set(to, arr);
+      }
+      arr.push(t.action.input.toLowerCase());
     }
   }
   const all = new Set<string>([...staticSet, ...writeSet]);
@@ -168,7 +186,28 @@ function collectParityTraceTargets(
     externalTargets: [...all].sort(),
     staticCallTargets: [...staticSet].sort(),
     writeCallTargets: [...writeSet].sort(),
+    callInputsByTarget,
   };
+}
+
+function extractScopedAssetWordsFromInputs(
+  inputs: readonly string[],
+  excluded: ReadonlySet<string>,
+): string[] {
+  const out = new Set<string>();
+  for (const hex of inputs) {
+    if (!hex.startsWith("0x") || hex.length < 10 + 64) continue;
+    for (let pos = 10; pos + 64 <= hex.length; pos += 64) {
+      const word = hex.slice(pos, pos + 64);
+      if (/^0{24}[0-9a-f]{40}$/i.test(word)) {
+        const addr = `0x${word.slice(24).toLowerCase()}`;
+        if (addr !== ZERO_ADDR && !excluded.has(addr)) {
+          out.add(addr);
+        }
+      }
+    }
+  }
+  return [...out].sort();
 }
 
 export type ClaimTraceCallFn = (input: {
@@ -294,8 +333,14 @@ export async function extractClaimTouchBindings(
 
   // Cache per-token balanceOf(holder) staticcall dependencies (deduped per tokenOut across all Claim instances)
   // and per-(to, data) surplusFlow read traces.
-  const tokenDepsCache = new Map<string, readonly string[]>();
-  const readCallDepsCache = new Map<string, readonly string[]>();
+  const tokenDepsCache = new Map<
+    string,
+    { readonly targets: readonly string[]; readonly callInputsByTarget: ReadonlyMap<string, readonly string[]> }
+  >();
+  const readCallDepsCache = new Map<
+    string,
+    { readonly targets: readonly string[]; readonly callInputsByTarget: ReadonlyMap<string, readonly string[]> }
+  >();
   const obsCache = new Map<string, { readonly observable: boolean; readonly nonErc20LogCount: number }>();
 
   const checkObservable = async (addr: string) => {
@@ -349,6 +394,16 @@ export async function extractClaimTouchBindings(
     }
 
     const candidateExternalAddrs = new Set<string>();
+    const candidateInputsByAddr = new Map<string, string[]>();
+    const recordDepInputs = (addr: string, inputs: readonly string[] | undefined) => {
+      if (!inputs || inputs.length === 0) return;
+      let arr = candidateInputsByAddr.get(addr);
+      if (!arr) {
+        arr = [];
+        candidateInputsByAddr.set(addr, arr);
+      }
+      for (const h of inputs) arr.push(h);
+    };
     const excludedSelf = new Set<string>([targetLow, tokenOutLow, ZERO_ADDR, WETH_LOWER, PERMIT2_LOWER]);
 
     // 1. Trace `tokenOut.balanceOf(target)` at anchorBlock to catch share-scaled / rebase external storage
@@ -360,14 +415,20 @@ export async function extractClaimTouchBindings(
           const balData = ERC20_BAL_IFACE.encodeFunctionData("balanceOf", [getAddress(targetLow)]);
           const traces = await traceCall({ to: tokenOutLow, data: balData, blockTag });
           const collected = collectParityTraceTargets(traces, excludedSelf);
-          cachedTokenDeps = Object.freeze(collected.externalTargets);
+          cachedTokenDeps = {
+            targets: Object.freeze(collected.externalTargets),
+            callInputsByTarget: collected.callInputsByTarget,
+          };
         } catch {
-          cachedTokenDeps = Object.freeze([]);
+          cachedTokenDeps = { targets: Object.freeze([]), callInputsByTarget: new Map() };
         }
         tokenDepsCache.set(tokenOutLow, cachedTokenDeps);
       }
-      for (const dep of cachedTokenDeps) {
-        if (!excludedSelf.has(dep)) candidateExternalAddrs.add(dep);
+      for (const dep of cachedTokenDeps.targets) {
+        if (!excludedSelf.has(dep)) {
+          candidateExternalAddrs.add(dep);
+          recordDepInputs(dep, cachedTokenDeps.callInputsByTarget.get(dep));
+        }
       }
     }
 
@@ -394,14 +455,20 @@ export async function extractClaimTouchBindings(
             try {
               const traces = await traceCall({ to: reqTo, data: reqData, blockTag });
               const collected = collectParityTraceTargets(traces, excludedSelf);
-              cachedDeps = Object.freeze(collected.externalTargets);
+              cachedDeps = {
+                targets: Object.freeze(collected.externalTargets),
+                callInputsByTarget: collected.callInputsByTarget,
+              };
             } catch {
-              cachedDeps = Object.freeze([]);
+              cachedDeps = { targets: Object.freeze([]), callInputsByTarget: new Map() };
             }
             readCallDepsCache.set(cacheKey, cachedDeps);
           }
-          for (const dep of cachedDeps) {
-            if (!excludedSelf.has(dep)) candidateExternalAddrs.add(dep);
+          for (const dep of cachedDeps.targets) {
+            if (!excludedSelf.has(dep)) {
+              candidateExternalAddrs.add(dep);
+              recordDepInputs(dep, cachedDeps.callInputsByTarget.get(dep));
+            }
           }
         }
       } catch {
@@ -415,6 +482,32 @@ export async function extractClaimTouchBindings(
     for (const depAddr of [...candidateExternalAddrs].sort()) {
       const obs = await checkObservable(depAddr);
       if (obs.observable) {
+        if (productionLogScopeRegistry().knownAssetScopedPools.has(depAddr)) {
+          // Extract underlying reserve asset(s) from staticcall calldata (e.g. Aave V3 `getReserveNormalizedIncome(WETH)`)
+          // so unrelated reserve events on Aave/Spark/Compound never false-wake this claim target.
+          const extractedAssets = extractScopedAssetWordsFromInputs(
+            candidateInputsByAddr.get(depAddr) ?? [],
+            new Set([targetLow, depAddr, ZERO_ADDR]),
+          );
+          const scopedAssets =
+            extractedAssets.length > 0
+              ? extractedAssets
+              : tokenOutLow !== ZERO_ADDR
+                ? [tokenOutLow]
+                : [];
+          if (scopedAssets.length > 0) {
+            touches.push(
+              Object.freeze({
+                poolAddress: depAddr,
+                activity: {
+                  on: ["asset-scoped-pool"] as const,
+                  assets: Object.freeze(scopedAssets),
+                },
+              }),
+            );
+            continue;
+          }
+        }
         touches.push(
           Object.freeze({
             poolAddress: depAddr,
@@ -574,18 +667,58 @@ export function isOrdinaryNonTargetTokenLog(
 export function evaluateClaimRefreshObservations(
   indices: ReturnType<typeof buildClaimRefreshIndicesFromTables>,
   observations: readonly BlockTouchedObservation[],
+  poolLogScopes: PoolLogScopes = productionPoolLogScopes(),
 ): ReadonlySet<string> {
   const hits = new Set<string>();
   for (const obs of observations) {
-    const direct = observePoolLegRefresh(indices.pairAndDependencyIndex, obs);
+    const direct = observePoolLegRefresh(indices.pairAndDependencyIndex, obs, poolLogScopes);
     for (const id of direct.legIds) hits.add(id);
     if (obs.kind === "call" || !isOrdinaryNonTargetTokenLog(obs, indices.knownTargets)) {
-      const tokHits = observePoolLegRefresh(indices.tokenContractIndex, obs);
+      const tokHits = observePoolLegRefresh(indices.tokenContractIndex, obs, poolLogScopes);
       for (const id of tokHits.legIds) hits.add(id);
     }
   }
   return hits;
 }
+
+export interface ClaimRule43CausalTarget {
+  readonly contractAddress: string;
+  readonly selector: string;
+  readonly totalTargets: number;
+  readonly boundInstances: readonly ClaimInstanceRow[];
+  readonly bindingFingerprint: string;
+}
+
+export type ClaimRule43ProbeOutcome =
+  | { readonly kind: "read"; readonly signature: string }
+  | { readonly kind: "unprobeable" };
+
+export interface ClaimRule43CausalScore {
+  readonly evaluated: number;
+  readonly changed: number;
+  readonly changeRatio: number | null;
+  readonly passed: boolean | null;
+}
+
+export interface ClaimRule43ContractOutcome {
+  readonly contractAddress: string;
+  readonly selector: string;
+  readonly totalTargets: number;
+  readonly evaluatedTargets: number;
+  readonly changedTargets: number;
+  readonly changeRatio: number | null;
+  readonly sampledTxCount: number;
+  readonly bestTxHash: string | null;
+  readonly status: Rule43OutcomeStatus;
+  /** True strictly when `status === "PASS"` (NEVER true for `INCONCLUSIVE` or `FAIL`). */
+  readonly passed: boolean;
+  readonly cached?: boolean;
+  readonly failureReason?: string;
+}
+
+export const CLAIM_RULE43_MIN_CHANGE_RATIO = 0.25;
+export const CLAIM_RULE43_MAX_SAMPLED_TARGETS = 16;
+export const CLAIM_RULE43_MAX_WITNESS_TXS_PER_CONTRACT = 2;
 
 export interface ClaimRule4AuditResult {
   readonly passed: boolean;
@@ -595,14 +728,22 @@ export interface ClaimRule4AuditResult {
   readonly trackablePct: number;
   readonly precursorFixtureVerified: boolean;
   readonly failureReasons: readonly string[];
+  readonly causalPrecisionOutcomes?: readonly ClaimRule43ContractOutcome[];
 }
 
+const AAVE_RESERVE_DATA_UPDATED_TOPIC0 =
+  "0x804c9b842b2748a22bb64b345458a3de7a34a0012df29265c1090ceb892ed92e";
+
 /**
- * Independent Claim Gate 4 (Rule 4) refresh-completeness & precursor-event audit:
- * - Verifies direct token inflow, target reserve event, witness Transfer(target -> to) preservation,
- *   and every extracted external dependency wakes the instance's `actionGroupKey`.
- * - Enforces fixed Block 26591514 tx 244 eETH LiquidityPool precursor fixture (without tx 245 skim logs).
- * - Quarantines untrackable silent external state; requires `trackablePct >= 85%`.
+ * Independent Claim Gate 4 (Streamlined 3-Rule Architecture matching Swap/Protocol/Credit):
+ *   - Rule 4.1 (Completeness / 必达, 0-RPC): direct inflow, outflow Transfer preservation, target event,
+ *     every extracted external dependency event (including asset-scoped events), and the Block 26591514 tx 244
+ *     eETH LiquidityPool precursor fixture must wake `actionGroupKey`.
+ *   - Rule 4.2 (Zero Blind Spots & 0ms Structural Scope Invariants / 零盲区, 0-RPC):
+ *     quarantine untrackable silent external state (`trackablePct >= 85%`) and reject any unscoped binding
+ *     on a known scoped singleton / asset-scoped pool (`KNOWN_SCOPED_SINGLETON_ADDRESSES` / `KNOWN_ASSET_SCOPED_POOL_ADDRESSES`).
+ *   - Rule 4.3 (Causal Precision Replay / 因果变值回放, executed asynchronously via `collectClaimRule43CausalTargets` +
+ *     same-block/same-timestamp pre-tx vs post-tx `surplusRead` replay with permanent disk cache).
  */
 export function evaluateClaimRule4(input: {
   readonly selector: string;
@@ -610,8 +751,10 @@ export function evaluateClaimRule4(input: {
   readonly bindings: Readonly<Record<string, ClaimBindingEntry>>;
   readonly touchRows: readonly ClaimTouchBindingRow[];
   readonly minTrackablePct?: number;
+  readonly poolLogScopes?: PoolLogScopes;
 }): ClaimRule4AuditResult {
   const minTrackablePct = input.minTrackablePct ?? 85;
+  const poolLogScopes = input.poolLogScopes ?? productionPoolLogScopes();
   const selLow = input.selector.toLowerCase();
   const touchByKey = new Map(input.touchRows.map((r) => [r.claimInstanceKey, r]));
   const failureReasons: string[] = [];
@@ -649,31 +792,39 @@ export function evaluateClaimRule4(input: {
     const tokenOutLow = inst.tokenOut.toLowerCase();
     const groupKey = binding.actionGroupKey;
 
-    // 4.1a Direct token inflow to target must wake actionGroupKey.
+    // Rule 4.1a Direct token inflow to target must wake actionGroupKey.
     if (tokenOutLow !== ZERO_ADDR) {
-      const inflowHits = evaluateClaimRefreshObservations(indices, [
-        {
-          kind: "log",
-          address: tokenOutLow,
-          topics: [ERC20_TRANSFER_TOPIC0, padAddr(externalSender), padAddr(targetLow)],
-          data: "0x" + "0".repeat(63) + "1",
-        },
-      ]);
+      const inflowHits = evaluateClaimRefreshObservations(
+        indices,
+        [
+          {
+            kind: "log",
+            address: tokenOutLow,
+            topics: [ERC20_TRANSFER_TOPIC0, padAddr(externalSender), padAddr(targetLow)],
+            data: "0x" + "0".repeat(63) + "1",
+          },
+        ],
+        poolLogScopes,
+      );
       if (!inflowHits.has(groupKey)) {
         failureReasons.push(
           `Rule 4.1 FAIL: direct Transfer(${tokenOutLow} -> ${targetLow}) did not wake ${groupKey}`,
         );
       }
 
-      // 4.1b Witness outflow Transfer(target -> recipient) must NOT be stripped (preserves skim logs).
-      const outflowHits = evaluateClaimRefreshObservations(indices, [
-        {
-          kind: "log",
-          address: tokenOutLow,
-          topics: [ERC20_TRANSFER_TOPIC0, padAddr(targetLow), padAddr(externalSender)],
-          data: "0x" + "0".repeat(63) + "1",
-        },
-      ]);
+      // Rule 4.1b Witness outflow Transfer(target -> recipient) must NOT be stripped (preserves skim logs).
+      const outflowHits = evaluateClaimRefreshObservations(
+        indices,
+        [
+          {
+            kind: "log",
+            address: tokenOutLow,
+            topics: [ERC20_TRANSFER_TOPIC0, padAddr(targetLow), padAddr(externalSender)],
+            data: "0x" + "0".repeat(63) + "1",
+          },
+        ],
+        poolLogScopes,
+      );
       if (!outflowHits.has(groupKey)) {
         failureReasons.push(
           `Rule 4.1 FAIL: outflow Transfer(${targetLow} -> recipient) did not wake ${groupKey}`,
@@ -681,41 +832,90 @@ export function evaluateClaimRule4(input: {
       }
     }
 
-    // 4.1c Target reserve/state event must wake actionGroupKey.
-    const targetEventHits = evaluateClaimRefreshObservations(indices, [
-      {
-        kind: "log",
-        address: targetLow,
-        topics: ["0x1c411e9a96e071241c2f21f7726b17ae89e3cab4c78be50e06c903a9fbacbb13"],
-        data: "0x",
-      },
-    ]);
+    // Rule 4.1c Target reserve/state event must wake actionGroupKey.
+    const targetEventHits = evaluateClaimRefreshObservations(
+      indices,
+      [
+        {
+          kind: "log",
+          address: targetLow,
+          topics: ["0x1c411e9a96e071241c2f21f7726b17ae89e3cab4c78be50e06c903a9fbacbb13"],
+          data: "0x",
+        },
+      ],
+      poolLogScopes,
+    );
     if (!targetEventHits.has(groupKey)) {
       failureReasons.push(`Rule 4.1 FAIL: target state event on ${targetLow} did not wake ${groupKey}`);
     }
 
-    // 4.2 Every extracted external state dependency must individually wake actionGroupKey.
+    // Rule 4.1d External dependency completeness + Rule 4.2 0ms known-singleton/asset-vault scoping invariant.
     for (const dep of touchRow.touches) {
       const depAddr = dep.poolAddress.toLowerCase();
-      if (depAddr === WETH_LOWER || depAddr === PERMIT2_LOWER) {
-        failureReasons.push(`Rule 4.3 FAIL: misbound pure infra contract ${depAddr} on ${inst.claimInstanceKey}`);
+      const isAssetScoped = Boolean(dep.activity?.on.includes("asset-scoped-pool"));
+      const isPoolIdScoped = dep.poolId != null;
+
+      if (
+        !isAssetScoped &&
+        !isPoolIdScoped &&
+        (productionLogScopeRegistry().knownScopedSingletons.has(depAddr) ||
+          productionLogScopeRegistry().knownAssetScopedPools.has(depAddr))
+      ) {
+        failureReasons.push(
+          `Rule 4.2 FAIL: known scoped singleton/asset vault ${depAddr} was bound unscoped on ${inst.claimInstanceKey}`,
+        );
         continue;
       }
-      const depHits = evaluateClaimRefreshObservations(indices, [
-        {
-          kind: "log",
-          address: depAddr,
-          topics: ["0x27083892381d3110c0a57f9972882f96387675f848292761d98681f38c2544f0"],
-          data: "0x",
-        },
-      ]);
+
+      if (isAssetScoped && (dep.activity?.assets.length ?? 0) > 0) {
+        const assetWord = padAddr(dep.activity!.assets[0]!);
+        const assetScopedCandidates: BlockTouchedObservation[] = [
+          {
+            kind: "log",
+            address: depAddr,
+            topics: [AAVE_RESERVE_DATA_UPDATED_TOPIC0, assetWord],
+            data: "0x",
+          },
+          {
+            kind: "log",
+            address: depAddr,
+            topics: [
+              "0xfa56f7b24f17183d81894d3ac2ee654e3c26388d17a28dbd9549b8114304e1f4",
+              padAddr(externalSender),
+              padAddr(externalSender),
+              assetWord,
+            ],
+            data: "0x",
+          },
+        ];
+        const depHits = evaluateClaimRefreshObservations(indices, assetScopedCandidates, poolLogScopes);
+        if (!depHits.has(groupKey)) {
+          failureReasons.push(
+            `Rule 4.1 FAIL: asset-scoped external dependency ${depAddr} (${dep.activity!.assets[0]}) did not wake ${groupKey}`,
+          );
+        }
+        continue;
+      }
+
+      const depHits = evaluateClaimRefreshObservations(
+        indices,
+        [
+          {
+            kind: "log",
+            address: depAddr,
+            topics: ["0x27083892381d3110c0a57f9972882f96387675f848292761d98681f38c2544f0"],
+            data: "0x",
+          },
+        ],
+        poolLogScopes,
+      );
       if (!depHits.has(groupKey)) {
-        failureReasons.push(`Rule 4.2 FAIL: external dependency ${depAddr} event did not wake ${groupKey}`);
+        failureReasons.push(`Rule 4.1 FAIL: external dependency ${depAddr} event did not wake ${groupKey}`);
       }
     }
   }
 
-  // 4.3 Fixed Block 26591514 tx 244 eETH rebase precursor regression fixture.
+  // Rule 4.1e Fixed Block 26591514 tx 244 eETH rebase precursor regression fixture.
   let precursorFixtureVerified = true;
   const fixture = EETH_REBASE_BLOCK_26591514_TX244_PRECURSOR_FIXTURE;
   const precursorObs: BlockTouchedObservation[] = fixture.logs.map((l) => ({
@@ -733,13 +933,13 @@ export function evaluateClaimRule4(input: {
       !touchByKey.get(inst.claimInstanceKey)?.quarantined,
   );
   if (matchingEethInstances.length > 0) {
-    const precursorHits = evaluateClaimRefreshObservations(indices, precursorObs);
+    const precursorHits = evaluateClaimRefreshObservations(indices, precursorObs, poolLogScopes);
     for (const inst of matchingEethInstances) {
       const groupKey = input.bindings[inst.claimInstanceKey]!.actionGroupKey;
       if (!precursorHits.has(groupKey)) {
         precursorFixtureVerified = false;
         failureReasons.push(
-          `Rule 4.3 FAIL: block 26591514 tx 244 eETH LiquidityPool precursor logs (without tx 245 skim logs) failed to wake ${groupKey}`,
+          `Rule 4.1 FAIL: block 26591514 tx 244 eETH LiquidityPool precursor logs (without tx 245 skim logs) failed to wake ${groupKey}`,
         );
       }
     }
@@ -799,19 +999,20 @@ export function evaluateClaimRule4(input: {
         ],
       ]),
     });
-    const synthHits = evaluateClaimRefreshObservations(synthIndices, precursorObs);
+    const synthHits = evaluateClaimRefreshObservations(synthIndices, precursorObs, poolLogScopes);
     if (!synthHits.has(synthGroup)) {
       precursorFixtureVerified = false;
       failureReasons.push(
-        `Rule 4.3 FAIL: standalone block 26591514 tx 244 eETH precursor regression fixture failed`,
+        `Rule 4.1 FAIL: standalone block 26591514 tx 244 eETH precursor regression fixture failed`,
       );
     }
   }
 
+  // Rule 4.2 Zero silent untrackable external state threshold.
   const trackablePct = auditedInstances > 0 ? (trackableInstances / auditedInstances) * 100 : 100;
   if (auditedInstances > 0 && trackablePct < minTrackablePct) {
     failureReasons.push(
-      `Rule 4.4 FAIL: claim trackable rate ${trackablePct.toFixed(2)}% (${trackableInstances}/${auditedInstances}) < ${minTrackablePct}%`,
+      `Rule 4.2 FAIL: claim trackable rate ${trackablePct.toFixed(2)}% (${trackableInstances}/${auditedInstances}) < ${minTrackablePct}%`,
     );
   }
 
@@ -824,6 +1025,167 @@ export function evaluateClaimRule4(input: {
     trackablePct,
     precursorFixtureVerified,
     failureReasons: Object.freeze(failureReasons),
+  });
+}
+
+/**
+ * Claim Rule 4.3 Target Planner (0-RPC, deterministic):
+ * Identifies every unscoped (`poolId: null`, non-`asset-scoped-pool`) external dependency contract `c`
+ * waking `>= 2` distinct Claim targets within a selector family, producing a deterministic `bindingFingerprint`
+ * for permanent disk caching.
+ */
+export function collectClaimRule43CausalTargets(input: {
+  readonly selector: string;
+  readonly instances: readonly ClaimInstanceRow[];
+  readonly bindings: Readonly<Record<string, ClaimBindingEntry>>;
+  readonly touchRows: readonly ClaimTouchBindingRow[];
+}): readonly ClaimRule43CausalTarget[] {
+  const selLow = input.selector.toLowerCase();
+  const touchByKey = new Map(input.touchRows.map((r) => [r.claimInstanceKey, r]));
+  type Acc = {
+    readonly targets: Set<string>;
+    readonly instancesByKey: Map<string, ClaimInstanceRow>;
+    readonly fpLines: Set<string>;
+  };
+  const byContract = new Map<string, Acc>();
+
+  for (const inst of input.instances) {
+    if (inst.selector.toLowerCase() !== selLow) continue;
+    if (!Object.hasOwn(input.bindings, inst.claimInstanceKey)) continue;
+    const row = touchByKey.get(inst.claimInstanceKey);
+    if (!row || row.quarantined) continue;
+    const targetLow = inst.target.toLowerCase();
+    const seenForInst = new Set<string>();
+
+    for (const dep of row.touches) {
+      if (dep.poolId != null) continue;
+      if (dep.activity?.on.includes("asset-scoped-pool")) continue;
+      const depAddr = normAddr(dep.poolAddress);
+      if (!depAddr || depAddr === targetLow) continue;
+      if (
+        productionLogScopeRegistry().knownScopedSingletons.has(depAddr) ||
+        productionLogScopeRegistry().knownAssetScopedPools.has(depAddr)
+      ) {
+        continue;
+      }
+      if (seenForInst.has(depAddr)) continue;
+      seenForInst.add(depAddr);
+
+      let acc = byContract.get(depAddr);
+      if (!acc) {
+        acc = { targets: new Set<string>(), instancesByKey: new Map(), fpLines: new Set<string>() };
+        byContract.set(depAddr, acc);
+      }
+      acc.targets.add(targetLow);
+      acc.instancesByKey.set(inst.claimInstanceKey, inst);
+      const onList = [...(dep.activity?.on ?? ["call-target", "log-emitter"])].sort().join(",");
+      acc.fpLines.add(`${inst.claimInstanceKey}|${targetLow}|${inst.tokenOut.toLowerCase()}|${onList}`);
+    }
+  }
+
+  const out: ClaimRule43CausalTarget[] = [];
+  for (const contractAddress of [...byContract.keys()].sort()) {
+    const acc = byContract.get(contractAddress)!;
+    if (acc.targets.size < 2) continue;
+    const boundInstances = [...acc.instancesByKey.values()].sort((a, b) =>
+      a.claimInstanceKey.localeCompare(b.claimInstanceKey),
+    );
+    const bindingFingerprint = sha256Hex([...acc.fpLines].sort().join("\n"));
+    out.push(
+      Object.freeze({
+        contractAddress,
+        selector: selLow,
+        totalTargets: acc.targets.size,
+        boundInstances: Object.freeze(boundInstances),
+        bindingFingerprint,
+      }),
+    );
+  }
+  return Object.freeze(out);
+}
+
+/**
+ * Samples up to `maxTargets` indirect Claim instances on distinct targets (excluding targets that
+ * directly emitted a log in `tx_k.receipt.logs` or match `excludedContractAddress`).
+ */
+export function sampleIndirectClaimInstancesForRule43(
+  boundInstances: readonly ClaimInstanceRow[],
+  directLogAddresses: ReadonlySet<string>,
+  excludedContractAddress: string,
+  maxTargets = CLAIM_RULE43_MAX_SAMPLED_TARGETS,
+): readonly ClaimInstanceRow[] {
+  const excludedLow = excludedContractAddress.toLowerCase();
+  const repByTarget = new Map<string, ClaimInstanceRow>();
+  for (const inst of boundInstances) {
+    const tLow = inst.target.toLowerCase();
+    if (tLow === excludedLow || directLogAddresses.has(tLow)) continue;
+    if (!repByTarget.has(tLow)) repByTarget.set(tLow, inst);
+  }
+  const sortedTargets = [...repByTarget.keys()].sort();
+  if (sortedTargets.length <= maxTargets) {
+    return sortedTargets.map((t) => repByTarget.get(t)!);
+  }
+  const picked: ClaimInstanceRow[] = [];
+  for (let i = 0; i < maxTargets; i++) {
+    const idx = Math.floor((i * sortedTargets.length) / maxTargets);
+    picked.push(repByTarget.get(sortedTargets[idx]!)!);
+  }
+  return picked;
+}
+
+/**
+ * Scores paired same-block, same-timestamp `Pre-tx_k` vs `Post-tx_k` Claim `surplusRead` outcomes.
+ */
+export function scoreClaimRule43CausalOutcomes(
+  preOutcomes: readonly ClaimRule43ProbeOutcome[],
+  postOutcomes: readonly ClaimRule43ProbeOutcome[],
+  minChangeRatio = CLAIM_RULE43_MIN_CHANGE_RATIO,
+): ClaimRule43CausalScore {
+  const n = Math.min(preOutcomes.length, postOutcomes.length);
+  let evaluated = 0;
+  let changed = 0;
+  for (let i = 0; i < n; i++) {
+    const pre = preOutcomes[i]!;
+    const post = postOutcomes[i]!;
+    if (pre.kind === "unprobeable" || post.kind === "unprobeable") continue;
+    evaluated += 1;
+    if (pre.signature !== post.signature) changed += 1;
+  }
+  if (evaluated === 0) {
+    return { evaluated: 0, changed: 0, changeRatio: null, passed: null };
+  }
+  const changeRatio = changed / evaluated;
+  return {
+    evaluated,
+    changed,
+    changeRatio,
+    passed: changeRatio >= minChangeRatio,
+  };
+}
+
+export function mergeClaimRule43IntoAuditResult(
+  base: ClaimRule4AuditResult,
+  outcomes: readonly ClaimRule43ContractOutcome[],
+): ClaimRule4AuditResult {
+  if (outcomes.length === 0) {
+    return Object.freeze({ ...base, causalPrecisionOutcomes: Object.freeze([]) });
+  }
+  const reasons = [...base.failureReasons];
+  let passed = base.passed;
+  for (const o of outcomes) {
+    const isFail = o.status ? o.status === "FAIL" : !o.passed;
+    if (!isFail) continue;
+    passed = false;
+    const reason =
+      o.failureReason ??
+      `Rule 4.3 FAIL (CAUSAL_TOUCH_NO_OP_FANOUT): unscoped shared contract ${o.contractAddress} woke ${o.totalTargets} claim targets in ${o.selector}, but only ${o.changedTargets}/${o.evaluatedTargets} (${((o.changeRatio ?? 0) * 100).toFixed(1)}%) sampled indirect targets changed surplus/read state across ${o.sampledTxCount} tx(s) (tx=${o.bestTxHash?.slice(0, 14) ?? "n/a"}...)`;
+    if (!reasons.includes(reason)) reasons.push(reason);
+  }
+  return Object.freeze({
+    ...base,
+    passed,
+    failureReasons: Object.freeze(reasons),
+    causalPrecisionOutcomes: Object.freeze([...outcomes]),
   });
 }
 

@@ -22,6 +22,17 @@
     "unclassifiedWatch": "each-block",
     "discoveryRuleHash": "286105e26f1926205e910ce174a27b591ad10b43900c53d6678644b623fda5c9"
   },
+  "touchedScopes": {
+    "format": "selector-touched/v1",
+    "logScopes": [
+      {
+        "address": "0x45312ea0eff7e09c83cbe249fa1d7598c4c8cd4e",
+        "scopeKind": "stateless-router",
+        "settlementBalanceOnly": true,
+        "unknownTopicBehavior": "ignore"
+      }
+    ]
+  },
   "programs": [
     {
       "type": "independentIdentity",

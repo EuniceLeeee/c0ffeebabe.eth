@@ -37,13 +37,22 @@ import type { AdapterRequest, AdapterRequestResult, CanonicalSource } from "../v
 import type { CanonicalValue } from "../venues/canonical-value.js";
 import { postEthSimulateV1 } from "../venues/declarative-claim-proof.js";
 import {
+  collectClaimRule43CausalTargets,
   computeTemplateCodeHash,
   evaluateClaimRule4,
   extractClaimTouchBindings,
+  mergeClaimRule43IntoAuditResult,
   type ClaimExternalObservabilityProbeFn,
   type ClaimRule4AuditResult,
   type ClaimTraceCallFn,
 } from "./claim-touch-bindings.js";
+import {
+  createJsonRpcClaimRule43Probers,
+  runClaimRule43CausalPrecisionGate,
+  type ClaimRule43CandidateTxResolverFn,
+  type ClaimRule43TxProbeFn,
+} from "./claim-rule4-causal-replay.js";
+import type { WitnessSourceStore } from "../witness-replay/witness-source-store.js";
 
 const ZERO_ADDR = ZeroAddress.toLowerCase();
 const ERC20_BAL_IFACE = new Interface(["function balanceOf(address) view returns (uint256)"]);
@@ -1469,6 +1478,15 @@ export interface RunClaimFourGateAcceptanceInput {
     }
   >;
   readonly shareScaledTokens?: ReadonlySet<string>;
+  readonly familySemanticDigest?: string;
+  readonly rule43CacheFilePath?: string;
+  readonly sourceStore?: WitnessSourceStore;
+  readonly txIndexCache?: Map<string, number>;
+  readonly lookupTxIndices?: (txHashes: readonly string[]) => Promise<ReadonlyMap<string, number>>;
+  readonly claimRule43Probers?: {
+    readonly resolveCandidateTxs: ClaimRule43CandidateTxResolverFn;
+    readonly probeTx: ClaimRule43TxProbeFn;
+  };
 }
 
 export interface ClaimFourGateFamilyReport {
@@ -1595,12 +1613,42 @@ export async function runClaimFourGateAcceptance(
   // Keep touch rows strictly scoped to Gate-3-surviving instances before running Gate 4.
   const survivingSet = new Set(Object.keys(gate3.survivingBindings));
   const survivingTouchRows = preGate4Touches.filter((r) => survivingSet.has(r.claimInstanceKey));
-  const gate4 = evaluateClaimRule4({
+  const baseGate4 = evaluateClaimRule4({
     selector: sel,
     instances: input.instances,
     bindings: gate3.survivingBindings,
     touchRows: survivingTouchRows,
   });
+
+  const claimRule43Targets = collectClaimRule43CausalTargets({
+    selector: sel,
+    instances: input.instances,
+    bindings: gate3.survivingBindings,
+    touchRows: survivingTouchRows,
+  });
+  let gate4 = baseGate4;
+  if (claimRule43Targets.length > 0 && (input.claimRule43Probers || input.rpcUrl)) {
+    const probers =
+      input.claimRule43Probers ??
+      createJsonRpcClaimRule43Probers({
+        rpcUrl: input.rpcUrl!,
+        anchorBlock: input.anchorSource.number,
+        claimPlugin: input.claimPlugin,
+        bindings: gate3.survivingBindings,
+        sourceStore: input.sourceStore,
+        txIndexCache: input.txIndexCache,
+        lookupTxIndices: input.lookupTxIndices,
+      });
+    const causalOutcomes = await runClaimRule43CausalPrecisionGate({
+      targets: claimRule43Targets,
+      familySemanticDigest: input.familySemanticDigest ?? "",
+      cacheFilePath: input.rule43CacheFilePath,
+      resolveCandidateTxs: probers.resolveCandidateTxs,
+      probeTx: probers.probeTx,
+      log: (line) => console.error(line),
+    });
+    gate4 = mergeClaimRule43IntoAuditResult(baseGate4, causalOutcomes);
+  }
 
   // Prune Gate-4 quarantined keys from approvedBindings so approved key set strictly equals
   // non-quarantined rows in claim-touch-bindings.ndjson.gz!

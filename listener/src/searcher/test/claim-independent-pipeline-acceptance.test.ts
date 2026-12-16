@@ -42,11 +42,20 @@ import {
   type ClaimProgramDescriptor,
 } from "../claim/claim-acceptance-gates.js";
 import {
+  buildClaimRefreshIndicesFromTables,
+  collectClaimRule43CausalTargets,
   computeTemplateCodeHash,
   EETH_REBASE_BLOCK_26591514_TX244_PRECURSOR_FIXTURE,
+  evaluateClaimRefreshObservations,
   evaluateClaimRule4,
   extractClaimTouchBindings,
+  mergeClaimRule43IntoAuditResult,
 } from "../claim/claim-touch-bindings.js";
+import {
+  claimRule43CacheKey,
+  readClaimRule43CausalCache,
+  runClaimRule43CausalPrecisionGate,
+} from "../claim/claim-rule4-causal-replay.js";
 import { ClaimRegistry, loadRegisteredClaimFamiliesFromCatalog } from "../claim/claim-registry.js";
 import { PRODUCTION_STARTUP_PIPELINE_SETTINGS } from "../production-startup-package.mjs";
 import { readClaimSurplus } from "../claim/claim-surplus-reader.js";
@@ -864,4 +873,232 @@ test("ClaimSurplusReader skips entire actionGroupKey on any side deficit and fil
 
   assert.deepEqual(snap.skippedDeficitGroups, [`v2-skim:${PAIR_1}`]);
   assert.equal(snap.quotes.length, 0, "deficit group and 1-wei dust must both produce 0 quotes");
+});
+
+test("Claim Gate 4: Aave V3 asset-scoped extraction + Rule 4.2 unscoped rejection + Rule 4.3 causal precision & permanent cache", async () => {
+  const AAVE_V3_POOL = "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2";
+  const A_ETH_WETH = "0x4d5f47fa6a74757f35c14fd3a6ef8e3c9bc514e8";
+  const WETH = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+  const USDT = "0xdac17f958d2ee523a2206206994597c13d831ec7";
+  const SHARED_CONTROLLER = "0x000000000000000000000000000000000000c011";
+  const AAVE_RESERVE_UPDATED = ethers.EventFragment.from(
+    "event ReserveDataUpdated(address indexed reserve, uint256 liquidityRate, uint256 stableBorrowRate, uint256 variableBorrowRate, uint256 liquidityIndex, uint256 variableBorrowIndex)",
+  ).topicHash.toLowerCase();
+  const pad = (a: string) => `0x000000000000000000000000${a.slice(2).toLowerCase()}`;
+
+  const k1 = claimInstanceKey({ chainId: 1, selector: SKIM_SEL, target: PAIR_1, poolNamespace: null, poolId: null, tokenOut: A_ETH_WETH });
+  const k2 = claimInstanceKey({ chainId: 1, selector: SKIM_SEL, target: PAIR_2, poolNamespace: null, poolId: null, tokenOut: A_ETH_WETH });
+  const inst1 = { claimInstanceKey: k1, familyId: "selector-native-0xbc25cf77", chainId: 1, selector: SKIM_SEL, target: PAIR_1, poolNamespace: null, poolId: null, tokenOut: A_ETH_WETH, observations: 1, witnesses: [] };
+  const inst2 = { claimInstanceKey: k2, familyId: "selector-native-0xbc25cf77", chainId: 1, selector: SKIM_SEL, target: PAIR_2, poolNamespace: null, poolId: null, tokenOut: A_ETH_WETH, observations: 1, witnesses: [] };
+  const bindings = {
+    [k1]: { claimInstanceKey: k1, selector: SKIM_SEL, target: PAIR_1, tokenOut: A_ETH_WETH, programKey: "parameters:" + "1".repeat(64), programId: "v2-skim", programHash: "2".repeat(64), sideKey: "token0", otherTokens: [TOK_B], metadata: { reserveIndex: 0, programId: "v2-skim" }, actionGroupKey: `v2-skim:${PAIR_1}`, anchorBlockHash: "0x" + "11".repeat(32) },
+    [k2]: { claimInstanceKey: k2, selector: SKIM_SEL, target: PAIR_2, tokenOut: A_ETH_WETH, programKey: "parameters:" + "1".repeat(64), programId: "v2-skim", programHash: "2".repeat(64), sideKey: "token0", otherTokens: [TOK_B], metadata: { reserveIndex: 0, programId: "v2-skim" }, actionGroupKey: `v2-skim:${PAIR_2}`, anchorBlockHash: "0x" + "11".repeat(32) },
+  };
+
+  // 1. Extractor automatically scopes Aave V3 Core Pool by underlying asset (WETH) read from trace calldata!
+  const getNormIncomeWeth = `0xd15e0053${pad(WETH).slice(2)}`;
+  const extracted = await extractClaimTouchBindings({
+    instances: [inst1, inst2],
+    bindings,
+    anchorBlock: 26_637_000,
+    fromBlock: 26_630_000,
+    toBlock: 26_637_000,
+    traceCall: async () => [
+      { type: "call", action: { callType: "staticcall", to: AAVE_V3_POOL, input: getNormIncomeWeth } },
+    ],
+    probeObservability: async () => ({ observable: true, nonErc20LogCount: 100 }),
+  });
+  assert.equal(extracted.length, 2);
+  assert.deepEqual(extracted[0]!.touches[0]!.activity, { on: ["asset-scoped-pool"], assets: [WETH] });
+
+  // Verify live refresh index: WETH event wakes both groups, unrelated USDT event wakes 0!
+  const indices = buildClaimRefreshIndicesFromTables({
+    instances: [inst1, inst2],
+    bindings,
+    touchBindingsByKey: new Map(extracted.map((r) => [r.claimInstanceKey, r])),
+  });
+  const wethHits = evaluateClaimRefreshObservations(indices, [
+    { kind: "log", address: AAVE_V3_POOL, topics: [AAVE_RESERVE_UPDATED, pad(WETH)], data: "0x" },
+  ]);
+  assert.equal(wethHits.has(`v2-skim:${PAIR_1}`), true);
+  assert.equal(wethHits.has(`v2-skim:${PAIR_2}`), true);
+  const usdtHits = evaluateClaimRefreshObservations(indices, [
+    { kind: "log", address: AAVE_V3_POOL, topics: [AAVE_RESERVE_UPDATED, pad(USDT)], data: "0x" },
+  ]);
+  assert.equal(usdtHits.size, 0, "unrelated USDT event on Aave V3 Pool must NOT wake aEthWETH claim targets");
+
+  // Passing Gate 4 with asset-scoped Aave V3 Pool:
+  const scopedAudit = evaluateClaimRule4({
+    selector: SKIM_SEL,
+    instances: [inst1, inst2],
+    bindings,
+    touchRows: extracted,
+  });
+  assert.equal(scopedAudit.passed, true, scopedAudit.failureReasons.join("; "));
+
+  // 2. Rule 4.2 0ms invariant MUST reject unscoped Aave V3 Pool binding:
+  const unscopedRows = extracted.map((r) => ({
+    ...r,
+    touches: [{ poolAddress: AAVE_V3_POOL, activity: { on: ["call-target", "log-emitter"] as const, assets: [] as const } }],
+  }));
+  const unscopedAudit = evaluateClaimRule4({
+    selector: SKIM_SEL,
+    instances: [inst1, inst2],
+    bindings,
+    touchRows: unscopedRows,
+  });
+  assert.equal(unscopedAudit.passed, false);
+  assert.match(unscopedAudit.failureReasons.join("\n"), /Rule 4\.2 FAIL: known scoped singleton\/asset vault/);
+
+  // 3. Rule 4.3 causal precision + permanent cache on an unscoped unknown shared contract across 2 targets:
+  const sharedRows = extracted.map((r) => ({
+    ...r,
+    touches: [{ poolAddress: SHARED_CONTROLLER, activity: { on: ["call-target", "log-emitter"] as const, assets: [] as const } }],
+  }));
+  const targets43 = collectClaimRule43CausalTargets({
+    selector: SKIM_SEL,
+    instances: [inst1, inst2],
+    bindings,
+    touchRows: sharedRows,
+  });
+  assert.equal(targets43.length, 1);
+  assert.equal(targets43[0]!.contractAddress, SHARED_CONTROLLER);
+  assert.equal(targets43[0]!.totalTargets, 2);
+
+  const tmpDir = mkdtempSync(join(tmpdir(), "claim-rule43-cache-"));
+  try {
+    const cachePath = join(tmpDir, "claim-rule4-causal-replay-cache.json");
+    const txA = "0x" + "aa".repeat(32);
+    const txB = "0x" + "bb".repeat(32);
+
+    // 3a-0. No candidate txs & 0/1 indirect sample -> INCONCLUSIVE (passed=false, NEVER cached!)
+    const noTxClaimOutcomes = await runClaimRule43CausalPrecisionGate({
+      targets: targets43,
+      familySemanticDigest: "claim-sem-v1",
+      cacheFilePath: cachePath,
+      resolveCandidateTxs: async () => [],
+      probeTx: async () => {
+        throw new Error("must not probe when 0 candidate txs");
+      },
+    });
+    assert.equal(noTxClaimOutcomes[0]!.status, "INCONCLUSIVE");
+    assert.equal(noTxClaimOutcomes[0]!.passed, false);
+    assert.equal(readClaimRule43CausalCache(cachePath)[claimRule43CacheKey(SHARED_CONTROLLER, SKIM_SEL)], undefined);
+
+    const zeroOfOneClaimOutcomes = await runClaimRule43CausalPrecisionGate({
+      targets: targets43,
+      familySemanticDigest: "claim-sem-v1",
+      cacheFilePath: cachePath,
+      resolveCandidateTxs: async () => [txA],
+      probeTx: async ({ txHash }) => ({
+        validTx: true,
+        txHash,
+        pre: [{ kind: "read", signature: "same-1" }],
+        post: [{ kind: "read", signature: "same-1" }],
+      }),
+    });
+    assert.equal(zeroOfOneClaimOutcomes[0]!.status, "INCONCLUSIVE");
+    assert.equal(zeroOfOneClaimOutcomes[0]!.passed, false);
+    assert.equal(readClaimRule43CausalCache(cachePath)[claimRule43CacheKey(SHARED_CONTROLLER, SKIM_SEL)], undefined);
+
+    // 3a. No-op fan-out (0/2) -> FAIL (not cached!)
+    const failOutcomes = await runClaimRule43CausalPrecisionGate({
+      targets: targets43,
+      familySemanticDigest: "claim-sem-v1",
+      cacheFilePath: cachePath,
+      resolveCandidateTxs: async () => [txA, txB],
+      probeTx: async ({ txHash }) => ({
+        validTx: true,
+        txHash,
+        pre: [{ kind: "read", signature: "same-1" }, { kind: "read", signature: "same-2" }],
+        post: [{ kind: "read", signature: "same-1" }, { kind: "read", signature: "same-2" }],
+      }),
+    });
+    assert.equal(failOutcomes[0]!.status, "FAIL");
+    assert.equal(failOutcomes[0]!.passed, false);
+    const mergedFail = mergeClaimRule43IntoAuditResult(scopedAudit, failOutcomes);
+    assert.equal(mergedFail.passed, false);
+    assert.match(mergedFail.failureReasons.join("\n"), /Rule 4\.3 FAIL/);
+    assert.equal(readClaimRule43CausalCache(cachePath)[claimRule43CacheKey(SHARED_CONTROLLER, SKIM_SEL)], undefined);
+
+    // 3b. Real causal rebase change -> PASS + permanently cached!
+    let calls = 0;
+    const passOutcomes = await runClaimRule43CausalPrecisionGate({
+      targets: targets43,
+      familySemanticDigest: "claim-sem-v1",
+      cacheFilePath: cachePath,
+      resolveCandidateTxs: async () => [txA],
+      probeTx: async ({ txHash }) => {
+        calls += 1;
+        return {
+          validTx: true,
+          txHash,
+          pre: [{ kind: "read", signature: "pre-1" }, { kind: "read", signature: "pre-2" }],
+          post: [{ kind: "read", signature: "post-1" }, { kind: "read", signature: "post-2" }],
+        };
+      },
+    });
+    assert.equal(calls, 1);
+    assert.equal(passOutcomes[0]!.status, "PASS");
+    assert.equal(passOutcomes[0]!.passed, true);
+
+    // 3c. Re-run with unchanged familySemanticDigest -> 0 RPC permanent cache hit!
+    const cachedOutcomes = await runClaimRule43CausalPrecisionGate({
+      targets: targets43,
+      familySemanticDigest: "claim-sem-v1",
+      cacheFilePath: cachePath,
+      resolveCandidateTxs: async () => {
+        throw new Error("must not resolve txs on cache hit");
+      },
+      probeTx: async () => {
+        throw new Error("must not probe on cache hit");
+      },
+    });
+    assert.equal(cachedOutcomes[0]!.cached, true);
+    assert.equal(cachedOutcomes[0]!.status, "PASS");
+    assert.equal(cachedOutcomes[0]!.passed, true);
+
+    // 3d. Re-run after editing any file in selector-bc25cf77-family/ (digest changes) -> invalidates & re-probes!
+    let callsAfterEdit = 0;
+    await runClaimRule43CausalPrecisionGate({
+      targets: targets43,
+      familySemanticDigest: "claim-sem-v2",
+      cacheFilePath: cachePath,
+      resolveCandidateTxs: async () => [txB],
+      probeTx: async ({ txHash }) => {
+        callsAfterEdit += 1;
+        return {
+          validTx: true,
+          txHash,
+          pre: [{ kind: "read", signature: "pre-1" }],
+          post: [{ kind: "read", signature: "post-1" }],
+        };
+      },
+    });
+    assert.equal(callsAfterEdit, 1);
+
+    // 3e. Changing sharedTouchedFingerprint MUST invalidate Claim Rule 4.3 v2 cache!
+    let callsAfterSharedChange = 0;
+    const sharedChangeOutcomes = await runClaimRule43CausalPrecisionGate({
+      targets: targets43,
+      familySemanticDigest: "claim-sem-v2",
+      sharedTouchedFingerprint: "claim-shared-touched-v-next",
+      cacheFilePath: cachePath,
+      resolveCandidateTxs: async () => [txB],
+      probeTx: async ({ txHash }) => {
+        callsAfterSharedChange += 1;
+        return {
+          validTx: true,
+          txHash,
+          pre: [{ kind: "read", signature: "pre-1" }],
+          post: [{ kind: "read", signature: "post-1" }],
+        };
+      },
+    });
+    assert.equal(callsAfterSharedChange, 1);
+    assert.equal(sharedChangeOutcomes[0]!.status, "PASS");
+    assert.equal(sharedChangeOutcomes[0]!.cached, undefined);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

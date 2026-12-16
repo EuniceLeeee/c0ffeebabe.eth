@@ -1,0 +1,64 @@
+{
+  "format": "selector-touched/v1",
+  "selector": "0xe24f0884",
+  "probes": [
+    {
+      "id": "metric-omm-oracle-and-hooks",
+      "kind": "oracle-getters",
+      "rootCalls": [
+        {
+          "to": "$pool",
+          "selector": "0xd8306786"
+        }
+      ],
+      "traceCalls": [
+        {
+          "to": "$pool",
+          "selector": "0xec069057"
+        }
+      ]
+    }
+  ],
+  "logScopes": [
+    {
+      "address": "0xe4038fa09f0bb9963068afaf97be0c045155090d",
+      "scopeKind": "pool-id-address",
+      "idFormat": "address-word",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "topic-address-word",
+          "topicIndex": 1,
+          "topics": [
+            "0x8942aa69c176af7d7f2e28df8e89991cf1f27e8896932450f634aeb6bb2dc023",
+            "0x078e09a5b4e124dd27f7d30d976b11b2181c0a5a62dc4d726f6787589aac6d9c",
+            "0x7bcc930436e7b5dad5fdda2e4775dee0f8650a8fcf4fd63dd19b29d025fc1926",
+            "0xacd978c787959c14101e7bff9cce8080e636354a32c4af0b81445774c6bc5a43",
+            "0xaf8eb7a2e1d3ad13311d944f68d4d4a6511a1d0b5c40235618264c03f2b47c4d"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0xad75dfdc62d65ad8416e510b6764bd165903bbad",
+      "scopeKind": "pool-id-address",
+      "idFormat": "address-word",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "topic-address-word",
+          "topicIndex": 1,
+          "topics": [
+            "0x2c55053c6105adc6e7afc2d71d69e916c73f8ba3371cf2b149b35b233f875284",
+            "0x0987b270a2791d070b8eec093a272a46489de5d7bb6d46ab2acd49bf25218e37",
+            "0x95aa888099e4ef801e888ea3db915830fc27a5d155db0c7afb407377b60bf4dd",
+            "0x3b7b9ed017b81aa8beeee2350bdc8e8b31e86858e82c7c08f003366a37cf01ed",
+            "0x491dc5b087b703676782d64598bc89ed6605026b7602a7c6d73837afd960e6d9",
+            "0x57e2b71acc2c523e496e1632de949ab899b236a92d7b884de8ea01dddd59b58c",
+            "0xfc5661c5cae6574580d2c93bb1364335f9b64672c1429d7144045d5f3e8ecfad"
+          ]
+        }
+      ]
+    }
+  ]
+}

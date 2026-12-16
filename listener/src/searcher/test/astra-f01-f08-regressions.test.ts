@@ -1342,7 +1342,7 @@ test("BackrunRouteCompilerImpl & compileClaimExitRuntimeLeg preserve inputMode=m
   assert.equal(claimExit.inputMode, "maximum");
 });
 
-test("F09: 0x9908fc8b oracle.json discovers Goliath pair-vault + 0x5f16633c storage via 0xbbd7edc5 & swap(6-arg) trace, persists BOTH storage target and top-level feeder in touch bindings, and passes Rule 4 + passiveStateKeys", async () => {
+test("F09: 0x9908fc8b touched.json discovers Goliath pair-vault + 0x5f16633c storage via 0xbbd7edc5 & swap(6-arg) trace, persists BOTH storage target and top-level feeder in touch bindings, and passes Rule 4 + passiveStateKeys", async () => {
   const { resolveSqlOracleTouchDependencies } = await import("../sql-oracle-touch-dependencies.js");
   const { buildSqlPoolLegResolverFromActivity } = await import("../sql-pool-leg-resolver.js");
   const { observePoolBalanceRefresh } = await import("../pool-leg-refresh.js");
@@ -1351,7 +1351,7 @@ test("F09: 0x9908fc8b oracle.json discovers Goliath pair-vault + 0x5f16633c stor
     readFileSync(
       join(
         process.cwd(),
-        "src/searcher/venues/selector-native/selector-9908fc8b-family/oracle.json",
+        "src/searcher/venues/selector-native/selector-9908fc8b-family/touched.json",
       ),
       "utf8",
     ),

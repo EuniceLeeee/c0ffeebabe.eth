@@ -858,6 +858,77 @@ function main(): void {
     if (rel.endsWith("src/searcher/hot-path.ts") && text.includes(".forkAt(")) {
       failures.push(`${rel}: hot path must use prepareVictimPostState, not forkAt`);
     }
+
+    // Unified declarative touched.json / shared-touched.json architectural guards (build/lint time only, zero Live overhead):
+    const CENTRAL_ZERO_HARDCODE_TOUCH_FILES = new Set([
+      "src/searcher/venues/production-pool-log-scopes.ts",
+      "src/searcher/pool-leg-refresh.ts",
+      "src/searcher/sql-edge-live-producer.ts",
+      "src/searcher/parquet-edge-touch-bindings.ts",
+      "src/searcher/rule4-causal-precision-replay.ts",
+    ]);
+    const ALLOWED_UNIVERSAL_ADDRESSES = new Set([
+      "0x0000000000000000000000000000000000000000",
+      "0x0000000000000000000000000000000000000001",
+      "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", // WETH
+      "0x000000000022d473030f116ddee9f6b43ac78ba3", // Permit2
+      "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", // Native ETH sentinel
+    ]);
+    const ALLOWED_UNIVERSAL_TOPICS = new Set([
+      "0x0000000000000000000000000000000000000000000000000000000000000000",
+      "0x0000000000000000000000000000000000000000000000000000000000000001",
+      "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef", // ERC-20 Transfer
+      "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925", // ERC-20 Approval
+      "0xe1fffcc4923d04b559f4d29a8bfc6cda04eb5b0d3c460751c2402c5c5cc9109c", // WETH Deposit
+      "0x7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65", // WETH Withdrawal
+    ]);
+    if (CENTRAL_ZERO_HARDCODE_TOUCH_FILES.has(rel)) {
+      for (const m of text.matchAll(/\b0x[0-9a-fA-F]{40}\b/g)) {
+        const addr = m[0].toLowerCase();
+        if (!ALLOWED_UNIVERSAL_ADDRESSES.has(addr)) {
+          failures.push(
+            `[touched-declarative-only] ${rel}: hardcoded protocol address ${addr} is forbidden in central touch/refresh engine; declare in family touched.json or venues/shared-touched.json`,
+          );
+        }
+      }
+      for (const m of text.matchAll(/\b0x[0-9a-fA-F]{64}\b/g)) {
+        const topic = m[0].toLowerCase();
+        if (!ALLOWED_UNIVERSAL_TOPICS.has(topic)) {
+          failures.push(
+            `[touched-declarative-only] ${rel}: hardcoded protocol topic ${topic} is forbidden in central touch/refresh engine; declare in family touched.json or venues/shared-touched.json`,
+          );
+        }
+      }
+    }
+
+    // Forbid independent touched.json / retired oracle.json disk reads outside the unified compiler:
+    const ALLOWED_TOUCHED_DISK_READERS = new Set([
+      "src/searcher/build-selector-execution-source.ts",
+      "src/searcher/build-declarative-production.ts",
+      "src/searcher/test/boundary.ts",
+    ]);
+    if (
+      !ALLOWED_TOUCHED_DISK_READERS.has(rel) &&
+      (!rel.startsWith("src/searcher/test/") || rel === "src/searcher/test/protocol-acceptance-test.ts")
+    ) {
+      if (/(?:readFile|readFileSync|existsSync|join|resolve)\s*\([^)]*["'](?:oracle|touched)\.json["']/.test(text)) {
+        failures.push(
+          `[touched-single-loader] ${rel}: must not independently read oracle.json or touched.json from disk; consume compiled catalog or compileSelectorFamilyDirectorySync`,
+        );
+      }
+    }
+  }
+
+  // Forbid any retired oracle.json files under selector-native/
+  for (const entry of readdirSync(VENUES_ROOT, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const retiredOracle = join(VENUES_ROOT, entry.name, "oracle.json");
+    if (existsSync(retiredOracle)) {
+      failures.push(
+        `[touched-migration] retired oracle.json found at ${relative(process.cwd(), retiredOracle)}; migrate to touched.json`,
+      );
+    }
   }
 
   if (failures.length > 0) {

@@ -1,4 +1,5 @@
 import { blockTransferEndpoints, type BlockTouchedObservation } from "./blockscan-touched-state.js";
+import { sharedP2pShareTransferTopics, sharedRateConservingVaultTopics } from "./venues/production-pool-log-scopes.js";
 
 export interface PoolLegBinding {
   readonly poolAddress: string; readonly poolId?: string|null; readonly poolNamespace?: string|null;
@@ -7,7 +8,7 @@ export interface PoolLegBinding {
 }
 /** A Family's state declaration, not a token-to-all-pools dependency. */
 export interface PoolActivityRule {
-  readonly on: readonly ("call-target"|"log-emitter"|"asset-transfer-endpoint"|"pool-id-event"|"asset-scoped-pool"|"oracle")[];
+  readonly on: readonly ("call-target"|"log-emitter"|"rate-oracle-emitter"|"asset-transfer-endpoint"|"pool-id-event"|"asset-scoped-pool"|"oracle")[];
   readonly assets: readonly string[];
 }
 export interface PoolLegSelection { readonly legIds: readonly string[]; readonly stateKeys: readonly string[] }
@@ -59,12 +60,14 @@ const KIND_MASK_LOG_EMITTER = 2;
 const KIND_MASK_POOL_ID_EVENT = 4;
 const KIND_MASK_ORACLE = 8;
 const KIND_MASK_ASSET_SCOPED = 16;
+const KIND_MASK_RATE_ORACLE_EMITTER = 32;
 function activityKindBit(kind:PoolActivityRule["on"][number]):number{
   if(kind==="call-target")return KIND_MASK_CALL_TARGET;
   if(kind==="log-emitter")return KIND_MASK_LOG_EMITTER;
   if(kind==="pool-id-event")return KIND_MASK_POOL_ID_EVENT;
   if(kind==="oracle")return KIND_MASK_ORACLE;
   if(kind==="asset-scoped-pool")return KIND_MASK_ASSET_SCOPED;
+  if(kind==="rate-oracle-emitter")return KIND_MASK_RATE_ORACLE_EMITTER;
   return 0;
 }
 /** One immutable index per topology. The leg and its local pricing owner are
@@ -72,6 +75,7 @@ function activityKindBit(kind:PoolActivityRule["on"][number]):number{
 export class PoolLegRefreshIndex {
   readonly #entries:Map<string,PoolLegSelection>;
   readonly #singleAddrEntries=new Map<string,PoolLegSelection>();
+  readonly #rateOracleEntries=new Map<string,PoolLegSelection>();
   readonly #managerPoolEntries=new Map<string,Map<string,PoolLegSelection>>();
   readonly #unscopedManagerEntries=new Map<string,PoolLegSelection>();
   readonly #assetEntriesByAddr=new Map<string,Map<string,PoolLegSelection>>();
@@ -87,6 +91,7 @@ export class PoolLegRefreshIndex {
   constructor(input:Iterable<PoolLegBinding>,readonly publishedPoolResources=false){
     const groups=new Map<string,Builder>(),assetGroups=new Map<string,Map<string,Builder>>(),assetIds=new Map<string,Set<string>>(),addresses=new Set<string>();
     const singleAddrGroups=new Map<string,Builder>();
+    const rateOracleGroups=new Map<string,Builder>();
     const managerIdGroups=new Map<string,Map<string,Builder>>();
     const unscopedManagerGroups=new Map<string,Builder>();
     const add=(map:Map<string,Builder>,key:string,r:PoolLegBinding)=>{let b=map.get(key);if(!b){b=build();map.set(key,b);}
@@ -101,13 +106,15 @@ export class PoolLegRefreshIndex {
       addresses.add(addr);
       const directOn=row.activity?.on.filter(k=>k!=="oracle");
       const isAssetScoped=directOn?.length===1&&directOn[0]==="asset-scoped-pool";
+      const hasRateOracle=directOn?.includes("rate-oracle-emitter")===true;
+      const isRateOracleOnly=hasRateOracle&&directOn?.every(k=>k==="rate-oracle-emitter")===true;
       if(row.activity&&(
         new Set(row.activity.on).size!==row.activity.on.length||
         !directOn?.length||
         (isAssetScoped
           ? row.activity.assets.length===0||row.activity.assets.some(t=>!address(t))
           : (id!==null? directOn.length!==1||directOn[0]!=="pool-id-event":
-              directOn.some(k=>!["call-target","log-emitter","asset-transfer-endpoint"].includes(k)))||
+              directOn.some(k=>!["call-target","log-emitter","rate-oracle-emitter","asset-transfer-endpoint"].includes(k)))||
             row.activity.assets.some(t=>!/^0x[0-9a-f]{40}$/i.test(t)))))throw Error("invalid declared pool activity");
       if(isAssetScoped){
         this.#assetScoped.add(addr);
@@ -119,8 +126,13 @@ export class PoolLegRefreshIndex {
         }
         continue;
       }
-      add(groups,JSON.stringify([addr,id,ns]),row);
-      if(id===null&&ns===null)add(singleAddrGroups,addr,row);
+      if(hasRateOracle&&id===null&&ns===null){
+        add(rateOracleGroups,addr,row);
+      }
+      if(!isRateOracleOnly){
+        add(groups,JSON.stringify([addr,id,ns]),row);
+        if(id===null&&ns===null)add(singleAddrGroups,addr,row);
+      }
       this.#activityAddrs.add(addr);
       if(!row.activity){
         this.#undeclaredActivityAddrs.add(addr);
@@ -151,6 +163,7 @@ export class PoolLegRefreshIndex {
     this.addresses=Object.freeze([...addresses]);
     this.#entries=new Map(Array.from(groups,([key,b])=>[key,freeze(b)]));
     for(const [addr,b] of singleAddrGroups)this.#singleAddrEntries.set(addr,freeze(b));
+    for(const [addr,b] of rateOracleGroups)this.#rateOracleEntries.set(addr,freeze(b));
     for(const [addr,inner] of managerIdGroups){
       const frozenInner=new Map<string,PoolLegSelection>();
       for(const [pid,b] of inner)frozenInner.set(pid,freeze(b));
@@ -194,6 +207,7 @@ export class PoolLegRefreshIndex {
     return this.#entries.get(JSON.stringify([low,canonical,ns??null]))??empty;
   }
   forUnscopedManager(addr:string):PoolLegSelection{return this.#unscopedManagerEntries.get(addr.toLowerCase())??empty;}
+  forRateOracle(addr:string):PoolLegSelection{return this.#rateOracleEntries.get(addr.toLowerCase())??empty;}
 }
 /** SQL pool identity is an observed address (plus optional manager pool ID).
  * Resource identity is opaque and comes from the startup Graph. A physical
@@ -217,12 +231,20 @@ export function publishedPoolLegIndex(rows:Iterable<PoolLegBinding>):PoolLegRefr
 }
 function collect(
   index:PoolLegRefreshIndex,
-  inputs:readonly {address:string;ids?:readonly string[]|null;assetIds?:readonly string[]}[],
+  inputs:readonly {address:string;ids?:readonly string[]|null;assetIds?:readonly string[];rateOracle?:boolean}[],
 ){
   const direct=new Map<string,{poolAddress:string;poolId?:string}>(),fallback=new Set<string>();
   const groups:PoolLegSelection[]=[],unknown:PoolLegSelection[]=[];
   for(const v of inputs){
     const a=v.address.toLowerCase();
+    if(v.rateOracle===true){
+      const ro=index.forRateOracle(a);
+      if(ro.legIds.length){
+        direct.set(touchedPoolKey(a),{poolAddress:a});
+        groups.push(ro);
+      }
+      continue;
+    }
     if(v.assetIds!==undefined){
       for(const pid of v.assetIds){
         const canonical=canonicalPhysicalPoolId(pid)!;
@@ -251,10 +273,11 @@ function collect(
   return {...combined([known,other]),directLegIds:known.legIds,directStateKeys:known.stateKeys,directPools:[...direct.values()],touchedPoolKeys:[...direct.keys()],fallbackLegIds:other.legIds,fallbackManagers:[...fallback]};
 }
 export function observePoolBalanceRefresh(index:PoolLegRefreshIndex,addresses:readonly string[]){
-  const items:{address:string;assetIds?:readonly string[]}[]=[];
+  const items:{address:string;assetIds?:readonly string[];rateOracle?:boolean}[]=[];
   for(const addr of addresses){
     items.push({address:addr});
     if(index.isAssetScoped(addr))items.push({address:addr,assetIds:index.assetPoolIdsFor(addr)});
+    if(index.acceptsActivity(addr,"rate-oracle-emitter"))items.push({address:addr,rateOracle:true});
   }
   return collect(index,items);
 }
@@ -274,20 +297,20 @@ const EMPTY_OBSERVED_REFRESH = Object.freeze({
 
 const ERC20_TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 const ERC20_APPROVAL_TOPIC = "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925";
-const STETH_TRANSFER_SHARES_TOPIC = "0x9d9c909296d9c674451c0c24f02cb64981eb3b727f99865939192f880a755dcb";
 const ZERO_TOPIC_WORD = "0x0000000000000000000000000000000000000000000000000000000000000000";
 
 /**
  * Pure peer-to-peer ERC-20 `Transfer(from != 0, to != 0, from != self, to != self)`,
- * `Approval`, and Lido `TransferShares` logs emitted by a vault/share-token contract
+ * `Approval`, and declared p2p share-transfer logs emitted by a vault/share-token contract
  * do not alter its supply or share-to-underlying conversion rate (mint/burn, self-transfers,
  * and `asset-transfer-endpoint` balance hits on pools holding the token remain unaffected).
  */
-function isNonPriceErc20EmitterLog(obs: { readonly address: string; readonly topics: readonly string[] }): boolean {
+export function isNonPriceErc20EmitterLog(obs: { readonly address: string; readonly topics: readonly string[] }): boolean {
   if (obs.topics.length !== 3) return false;
   const t0 = obs.topics[0]?.toLowerCase();
+  if (!t0) return false;
   if (t0 === ERC20_APPROVAL_TOPIC) return true;
-  if (t0 !== ERC20_TRANSFER_TOPIC && t0 !== STETH_TRANSFER_SHARES_TOPIC) return false;
+  if (t0 !== ERC20_TRANSFER_TOPIC && !sharedP2pShareTransferTopics().has(t0)) return false;
   const t1 = obs.topics[1]?.toLowerCase();
   const t2 = obs.topics[2]?.toLowerCase();
   if (!t1 || !t2 || t1 === ZERO_TOPIC_WORD || t2 === ZERO_TOPIC_WORD) return false;
@@ -295,10 +318,30 @@ function isNonPriceErc20EmitterLog(obs: { readonly address: string; readonly top
   return t1 !== selfWord && t2 !== selfWord;
 }
 
+/**
+ * Standard share-token / yield-vault / aToken events declared in `shared-touched.json`
+ * (`rateConservingVaultEvents`) that strictly conserve share-to-underlying conversion rate
+ * inside the same block. Used ONLY for downstream `"rate-oracle-emitter"` extra-touch legs
+ * (primary `"log-emitter"` legs on the vault itself remain unaffected).
+ */
+export function isNonRateChangeVaultEmitterLog(obs: { readonly address: string; readonly topics: readonly string[] }): boolean {
+  if (isNonPriceErc20EmitterLog(obs)) return true;
+  const t0 = obs.topics[0]?.toLowerCase();
+  if (!t0) return false;
+  if (sharedRateConservingVaultTopics().has(t0)) return true;
+  // Mint (from == 0) / Burn (to == 0) ERC-20 Transfers paired with share Deposit/Withdraw are rate-conserving.
+  if (t0 === ERC20_TRANSFER_TOPIC && obs.topics.length === 3) {
+    const t1 = obs.topics[1]?.toLowerCase();
+    const t2 = obs.topics[2]?.toLowerCase();
+    if (t1 === ZERO_TOPIC_WORD || t2 === ZERO_TOPIC_WORD) return true;
+  }
+  return false;
+}
+
 export function observePoolLegRefresh(index:PoolLegRefreshIndex,obs:BlockTouchedObservation,readIds?:PoolLogScopes){
   if(obs.kind==="call"){
     if(!index.hasAddress(obs.target))return EMPTY_OBSERVED_REFRESH;
-    const items:{address:string;assetIds?:readonly string[]}[]=[];
+    const items:{address:string;assetIds?:readonly string[];rateOracle?:boolean}[]=[];
     if(index.acceptsActivity(obs.target,"call-target"))items.push({address:obs.target});
     if(index.isAssetScoped(obs.target))items.push({address:obs.target,assetIds:index.assetPoolIdsFor(obs.target)});
     return items.length?collect(index,items):EMPTY_OBSERVED_REFRESH;
@@ -313,9 +356,10 @@ export function observePoolLegRefresh(index:PoolLegRefreshIndex,obs:BlockTouched
   const isMgr=hasEmitter&&index.isManager(obs.address);
   const ids=isMgr&&readIds?readIds({address:obs.address,topics:obs.topics,data:obs.data}):undefined;
   const canonicalAmount=anyEndpointKnown&&endpoints.length===2&&obs.data.length===66&&/^0x[0-9a-f]{64}$/i.test(obs.data);
-  const items:{address:string;ids?:readonly string[]|null;assetIds?:readonly string[]}[]=[];
+  const items:{address:string;ids?:readonly string[]|null;assetIds?:readonly string[];rateOracle?:boolean}[]=[];
   if(hasEmitter){
     const acceptsEmitter=index.acceptsActivity(obs.address,"log-emitter");
+    const acceptsRateOracle=index.acceptsActivity(obs.address,"rate-oracle-emitter");
     const acceptsPoolId=ids!=null&&ids.length>0&&index.acceptsActivity(obs.address,"pool-id-event");
     if(acceptsPoolId){
       items.push({address:obs.address,ids});
@@ -327,6 +371,12 @@ export function observePoolLegRefresh(index:PoolLegRefreshIndex,obs:BlockTouched
         if(!Array.isArray(nonMgrScope)||nonMgrScope.length>0){
           items.push({address:obs.address,ids});
         }
+      }
+    }
+    if(acceptsRateOracle&&!isNonRateChangeVaultEmitterLog(obs)){
+      const roScope=readIds?readIds({address:obs.address,topics:obs.topics,data:obs.data}):null;
+      if(!Array.isArray(roScope)||roScope.length>0){
+        items.push({address:obs.address,rateOracle:true});
       }
     }
   }

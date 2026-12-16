@@ -24,7 +24,7 @@
     "discoveryRuleHash": "3d0277666530f0d7877768b18ed12f4f0da7eec4978b289608cadd1b7bf06f86"
   },
   "oracleTouch": {
-    "format": "selector-oracle-touch/v1",
+    "format": "selector-touched/v1",
     "probes": [
       {
         "id": "prop-amm-oracle-and-vault",

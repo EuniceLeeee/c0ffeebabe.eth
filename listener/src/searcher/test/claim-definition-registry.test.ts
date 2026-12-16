@@ -145,7 +145,7 @@ test("selector-native-claim unified 4-file source compiles, isolates meta, suppo
   const mod = defineSelectorFamilyModule(raw);
   assert.equal(mod.definition.domain, "claim");
 
-  // Multi-program variant + oracle.json compilation works cleanly through the unified compiler.
+  // Multi-program variant + touched.json compilation works cleanly through the unified compiler.
   const altProgram = {
     ...programSources[0],
     id: "v2-skim-alt",
@@ -157,7 +157,7 @@ test("selector-native-claim unified 4-file source compiles, isolates meta, suppo
     idSrc,
     [programSources[0], altProgram],
     {
-      format: "selector-oracle-touch/v1",
+      format: "selector-touched/v1",
       selector: "0xbc25cf77",
       probes: [
         {

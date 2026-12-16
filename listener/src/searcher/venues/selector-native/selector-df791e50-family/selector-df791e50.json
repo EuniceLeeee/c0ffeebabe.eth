@@ -24,7 +24,7 @@
     "discoveryRuleHash": "13c51ab88d55955491bce903c753b02099e04d89f9ca3648a8c134ace8588a79"
   },
   "oracleTouch": {
-    "format": "selector-oracle-touch/v1",
+    "format": "selector-touched/v1",
     "statelessRouters": [
       "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",
       "0xe592427a0aece92de3edee1f18e0157c05861564",

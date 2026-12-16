@@ -10,7 +10,7 @@ import type { EffectivePricingInput } from "../blockscan-effective-mid.js";
 import type { StartupNodeInvocation, StartupNodeSimulation } from "../blockscan-startup-node-simulation.js";
 
 const [
-  { compileSelectorExecutionSource, readSelectorOracleSourceSync, readSelectorProgramSourcesSync },
+  { compileSelectorExecutionSource, readSelectorTouchedSourceSync, readSelectorProgramSourcesSync },
   { readBlockTouchedStateKeys },
   { buildEffectiveMids, effectiveRowExecutionVerified },
   { createBlockScanStartupExecutionPreflight },
@@ -52,42 +52,87 @@ const addr = (n: number) => "0x" + n.toString(16).padStart(40, "0");
 const b32 = (n: number) => "0x" + n.toString(16).padStart(64, "0");
 const padAddr = (a: string) => "0x" + "0".repeat(24) + a.slice(2).toLowerCase();
 
-test("selector directory header 'oracle' method in execution.source.json pairs 1-to-1 with oracle.json in main compiler", async () => {
+test("selector directory header 'oracle' method in execution.source.json pairs 1-to-1 with touched.json probes and supports logScopes-only touched.json", async () => {
   const dirUrl = new URL("../venues/selector-native/selector-df791e50-family/", import.meta.url);
   const scriptsUrl = new URL("../../../../scripts/", import.meta.url);
   const execSrc = JSON.parse(readFileSync(new URL("execution.source.json", dirUrl), "utf8"));
   const idSrc = JSON.parse(readFileSync(new URL("identity.source.json", dirUrl), "utf8"));
-  const oracleSrc = readSelectorOracleSourceSync(dirUrl);
+  const touchedSrc = readSelectorTouchedSourceSync(dirUrl);
   const programSources = readSelectorProgramSourcesSync(dirUrl);
   const generated = JSON.parse(readFileSync(new URL("selector-df791e50.json", dirUrl), "utf8"));
   const ruleHash = await readSelectorDiscoveryRuleHash(dirUrl, scriptsUrl);
 
-  assert(oracleSrc, "selector-df791e50-family must own oracle.json");
+  assert(touchedSrc, "selector-df791e50-family must own touched.json");
   assert.deepEqual(execSrc.state.on, ["call-target", "log-emitter", "asset-transfer-endpoint", "oracle"]);
 
-  // 4-arg compilation auto-loads oracle.json when state.on includes 'oracle'
+  // 4-arg compilation auto-loads touched.json
   const compiledAuto = compileSelectorExecutionSource(execSrc, ruleHash, idSrc, programSources);
   assert.deepEqual(generated, compiledAuto);
 
   const normalized = normalizeSelectorNativeExecutionDefinition(compiledAuto);
   assert.deepEqual(normalized.directState?.on, ["call-target", "log-emitter", "asset-transfer-endpoint", "oracle"]);
-  assert.equal(normalized.oracleTouch?.format, "selector-oracle-touch/v1");
+  assert.equal(normalized.oracleTouch?.format, "selector-touched/v1");
 
-  // Header declares 'oracle' without oracle.json -> rejected
+  // Header declares 'oracle' without touched.json probes -> rejected
   assert.throws(
     () => compileSelectorExecutionSource(execSrc, ruleHash, idSrc, programSources, null),
     /oracle/,
   );
 
-  // oracle.json supplied when header omits 'oracle' -> rejected
+  // touched.json probes supplied when header omits 'oracle' -> rejected
   const execWithoutOracle = {
     ...execSrc,
     state: { ...execSrc.state, on: ["call-target", "log-emitter", "asset-transfer-endpoint"] },
   };
   assert.throws(
-    () => compileSelectorExecutionSource(execWithoutOracle, ruleHash, idSrc, programSources, oracleSrc),
+    () => compileSelectorExecutionSource(execWithoutOracle, ruleHash, idSrc, programSources, touchedSrc),
     /oracle/,
   );
+
+  // logScopes-only touched.json (WITHOUT probes and WITHOUT state.on 'oracle') MUST compile cleanly
+  // into `touchedScopes` while leaving `oracleTouch === undefined`!
+  const logScopesOnlyCompiled = compileSelectorExecutionSource(
+    execWithoutOracle,
+    ruleHash,
+    idSrc,
+    programSources,
+    {
+      format: "selector-touched/v1",
+      selector: "0xdf791e50",
+      logScopes: [
+        {
+          address: "0x00000000000000000000000000000000000000aa",
+          scopeKind: "pool-id-address",
+          idFormat: "address-word",
+          settlementBalanceOnly: true,
+          rules: [{ kind: "topic-address-word", topicIndex: 1, topics: ["0x" + "12".repeat(32)] }],
+        },
+      ],
+    },
+  );
+  const logScopesOnlyNorm = normalizeSelectorNativeExecutionDefinition(logScopesOnlyCompiled);
+  assert.equal(logScopesOnlyNorm.oracleTouch, undefined, "logScopes-only family must NOT be marked oracleTouch");
+  assert.equal(logScopesOnlyNorm.touchedScopes?.logScopes?.length, 1);
+
+  // Legacy format selector-oracle-touch/v1 is strictly rejected (no legacy compat)
+  assert.throws(
+    () =>
+      compileSelectorExecutionSource(execSrc, ruleHash, idSrc, programSources, {
+        ...touchedSrc,
+        format: "selector-oracle-touch/v1",
+      }),
+    /selector-touched\/v1/,
+  );
+
+  // Real logScopes-only family (e.g. UniV4 0x48c89491 without 'oracle' in state.on) auto-loads touched.json cleanly
+  const v4DirUrl = new URL("../venues/selector-native/selector-48c89491-family/", import.meta.url);
+  const v4Exec = JSON.parse(readFileSync(new URL("execution.source.json", v4DirUrl), "utf8"));
+  const v4Id = JSON.parse(readFileSync(new URL("identity.source.json", v4DirUrl), "utf8"));
+  const v4Progs = readSelectorProgramSourcesSync(v4DirUrl);
+  const v4RuleHash = await readSelectorDiscoveryRuleHash(v4DirUrl, scriptsUrl);
+  const v4Compiled = compileSelectorExecutionSource(v4Exec, v4RuleHash, v4Id, v4Progs);
+  assert.equal(v4Compiled.oracleTouch, undefined);
+  assert.ok(Array.isArray(v4Compiled.touchedScopes?.logScopes) && v4Compiled.touchedScopes.logScopes.length >= 10);
 
   // Direct IR normalization also enforces 1-to-1 pairing
   const { oracleTouch: _omit, ...withoutOracleIr } = generated;

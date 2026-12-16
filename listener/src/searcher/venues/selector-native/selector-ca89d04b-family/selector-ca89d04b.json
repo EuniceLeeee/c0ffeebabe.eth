@@ -24,7 +24,7 @@
     "discoveryRuleHash": "f4000d26ff3236957482c16f4c77fec53ab96ab8d424e8ad2bb6f358c8fac0d8"
   },
   "oracleTouch": {
-    "format": "selector-oracle-touch/v1",
+    "format": "selector-touched/v1",
     "probes": [
       {
         "id": "fermi-oracle-and-vault",

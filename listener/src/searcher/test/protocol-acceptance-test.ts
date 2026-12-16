@@ -39,7 +39,7 @@ import {
 import { AnvilStateBackend } from "../../shared/state/state-backend.js";
 import { RuntimeAmountProgram, runtimeProgramScript, withRuntimeHopContext } from "../../adapters/runtime-amount-program.js";
 import { compileStartupPrefix, startupPrefixReceipts, type StartupPrefixLeg } from "../simulator/startup-prefix-program.js";
-import { compileSelectorExecutionSource, readSelectorProgramSourcesSync } from "../build-selector-execution-source.js";
+import { compileSelectorFamilyDirectorySync } from "../build-selector-execution-source.js";
 import {
   restoreEffectiveMidReplayState,
   type EffectiveMidReplayState,
@@ -393,15 +393,6 @@ export function loadFamilyDefinitionFromDisk(family: AdaptedSelectorFamilyInfo):
   }
   const execSrcPath = join(family.familyDir, "execution.source.json");
   if (existsSync(execSrcPath)) {
-    const execSrc = JSON.parse(readFileSync(execSrcPath, "utf8"));
-    const identitySrcPath = join(family.familyDir, "identity.source.json");
-    const identitySrc = existsSync(identitySrcPath)
-      ? JSON.parse(readFileSync(identitySrcPath, "utf8"))
-      : undefined;
-    const oraclePath = join(family.familyDir, "oracle.json");
-    const oracleSrc = existsSync(oraclePath)
-      ? JSON.parse(readFileSync(oraclePath, "utf8"))
-      : null;
     const discoveryRulePath = join(family.familyDir, "edge-discovery.json");
     const directStateHash = (parsed.directState as { discoveryRuleHash?: unknown } | undefined)?.discoveryRuleHash;
     const discoveryRuleHash =
@@ -410,10 +401,12 @@ export function loadFamilyDefinitionFromDisk(family: AdaptedSelectorFamilyInfo):
         : existsSync(discoveryRulePath)
           ? sha256Hex(readFileSync(discoveryRulePath))
           : "a".repeat(64);
-    const programSources = readSelectorProgramSourcesSync(family.familyDir);
-    const compiled = compileSelectorExecutionSource(execSrc, discoveryRuleHash, identitySrc, programSources, oracleSrc);
+    const compiled = compileSelectorFamilyDirectorySync(family.familyDir, discoveryRuleHash);
+    const hasCompiledIdentity =
+      Array.isArray(compiled.programs) &&
+      (compiled.programs as Array<Record<string, unknown>>).some((p) => p?.type === "independentIdentity");
     const fallbackIdentities =
-      !identitySrc && Array.isArray(parsed.programs)
+      !hasCompiledIdentity && Array.isArray(parsed.programs)
         ? (parsed.programs as Array<Record<string, unknown>>).filter((p) => p?.type === "independentIdentity")
         : [];
     return normalizeSelectorNativeExecutionDefinition({
@@ -432,16 +425,14 @@ function loadAdaptedDefinitionsMap(
   const out = new Map<string, SelectorNativeExecutionDefinition>();
   for (const family of families) {
     const mod = loadedSelectorModules?.get(family.selector);
-    if (mod?.definition && "directState" in mod.definition && mod.definition.directState) {
-      try {
-        // Prefer compiled on-disk execution sources so local edits take effect immediately even if generated entries are stale.
-        out.set(family.selector, loadFamilyDefinitionFromDisk(family));
+    if (mod?.definition) {
+      if (mod.definition.domain === "credit") {
+        out.set(family.selector, sqlExecutionDefinitionForModule(mod.definition));
         continue;
-      } catch {
-        if ("programs" in mod.definition) {
-          out.set(family.selector, mod.definition as unknown as SelectorNativeExecutionDefinition);
-          continue;
-        }
+      }
+      if ("programs" in mod.definition) {
+        out.set(family.selector, mod.definition as unknown as SelectorNativeExecutionDefinition);
+        continue;
       }
     }
     out.set(family.selector, loadFamilyDefinitionFromDisk(family));
@@ -5326,6 +5317,7 @@ export async function runUnifiedProtocolAcceptance(
         singletonTopicFacts: gate4Extracted.singletonTopicFacts,
       });
 
+      const gate4WindowBlocks = Math.max(1, gate4Extracted.header.toBlock - gate4Extracted.header.fromBlock + 1);
       const rule43Targets = collectRule43CausalTargets({
         activeEdges: activeAllQuotedEdges,
         runtimeExtraPoolTouches: runtimeRefresh.finalExtraPoolTouches,
@@ -5333,6 +5325,7 @@ export async function runUnifiedProtocolAcceptance(
         assetScopedAddresses,
         edgeFacts: gate4Extracted.edgeFacts,
         externalContractFacts: gate4Extracted.externalContractFacts,
+        windowBlocks: gate4WindowBlocks,
       });
 
       if (rule43Targets.length > 0 && (options.rule43CausalProbers || options.rpcUrl)) {
@@ -5350,6 +5343,7 @@ export async function runUnifiedProtocolAcceptance(
               activeEdges: activeAllQuotedEdges,
               edgeProgramKeyByEdgeId,
               primaryPoolActivity: runtimeRefresh.sqlPoolActivity,
+              runtimeExtraPoolTouches: runtimeRefresh.finalExtraPoolTouches,
               poolLogScopes,
               selectorDefinitions: bundle.selectorDefinitions,
               continuation: bundle.continuation,
@@ -5373,7 +5367,7 @@ export async function runUnifiedProtocolAcceptance(
                 cacheFilePath: rule43CacheFile,
                 resolveCandidateTxs: probers.resolveCandidateTxs,
                 probeTx: probers.probeTx,
-                maxConcurrency: Math.min(3, maxReplayConcurrency),
+                maxConcurrency: Math.min(4, Math.max(3, maxReplayConcurrency)),
                 log: (line) => console.error(line),
               }),
             );
@@ -5402,9 +5396,12 @@ export async function runUnifiedProtocolAcceptance(
       }
       const causalOutcomesCount = rule4Report.causalPrecisionOutcomes?.length ?? 0;
       const causalCachedCount = rule4Report.causalPrecisionOutcomes?.filter((o) => o.cached).length ?? 0;
-      const causalFailedCount = rule4Report.causalPrecisionOutcomes?.filter((o) => !o.passed).length ?? 0;
+      const causalPassedCount = rule4Report.causalPrecisionOutcomes?.filter((o) => o.status === "PASS").length ?? 0;
+      const causalInconclusiveCount =
+        rule4Report.causalPrecisionOutcomes?.filter((o) => o.status === "INCONCLUSIVE").length ?? 0;
+      const causalFailedCount = rule4Report.causalPrecisionOutcomes?.filter((o) => o.status === "FAIL").length ?? 0;
       console.error(
-        `[accept/gate4] Rule 4 refresh audit complete: auditedQuotedEdges=${activeAllQuotedEdges.length}, boundEdges=${gate4Extracted.header.boundEdgeCount}/${gate4Extracted.header.rowCount}, extraTouches=${gate4Extracted.header.totalExtraTouches}, rule43Targets=${rule43Targets.length}(checked=${causalOutcomesCount},cached=${causalCachedCount},failed=${causalFailedCount}), passed=${rule4Report.passed}, failedFamilies=${failedRule4Count}, globalSingletonViolations=${rule4Report.globalSingletonViolations.length}`,
+        `[accept/gate4] Rule 4 refresh audit complete: auditedQuotedEdges=${activeAllQuotedEdges.length}, boundEdges=${gate4Extracted.header.boundEdgeCount}/${gate4Extracted.header.rowCount}, extraTouches=${gate4Extracted.header.totalExtraTouches}, rule43Targets=${rule43Targets.length}(checked=${causalOutcomesCount},passed=${causalPassedCount},inconclusive=${causalInconclusiveCount},failed=${causalFailedCount},cached=${causalCachedCount}), passed=${rule4Report.passed}, failedFamilies=${failedRule4Count}, globalSingletonViolations=${rule4Report.globalSingletonViolations.length}`,
       );
       for (const v of rule4Report.globalSingletonViolations) {
         console.error(`[accept/gate4] ! ${v}`);
@@ -5683,6 +5680,11 @@ export async function runUnifiedProtocolAcceptance(
               rpcUrl: rpcUrlForClaim,
               traceCall: options.claimTraceCall,
               probeObservability: options.claimProbeObservability,
+              familySemanticDigest: claimFamily.semanticDigest,
+              rule43CacheFilePath: join(layout.root, "claim-rule4-causal-replay-cache.json"),
+              sourceStore: bundle.witnessSourceStore,
+              txIndexCache,
+              lookupTxIndices,
             });
 
             failureReasons.push(...report.failureReasons);

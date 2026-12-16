@@ -1613,6 +1613,56 @@ test("standalone us-east4 CPU-HM warm pool cleans [?]/non-use4 draws, reaps idle
         });
         assert.equal(dispatchedBySession.get("mev-pool-use4-1"), undefined, "slot 1 must NOT steal single odd stage_1");
         assert.deepEqual(dispatchedBySession.get("mev-pool-use4-2"), ["1"], "stage_1 stays pinned to slot 2 despite stage_0 cache skip");
+
+        // Regression test: when slot 1 finishes early and becomes idle while slot 2 is running
+        // the final stage, and slot 2 then fails (e.g. download failure), slot 1 MUST wake up
+        // and execute the requeued final stage instead of exiting early with missing stage envelope.
+        let failSlot2Once = true;
+        const requeueDispatched: string[] = [];
+        setColabCliTransportForTest({
+          ...jobTransport,
+          async execCli(req) {
+            const { args } = req;
+            if (args.includes("exec")) {
+              const sName = args[args.indexOf("-s") + 1]!;
+              const launcherFile = args[args.indexOf("-f") + 1]!;
+              const src = await fsp.readFile(launcherFile, "utf8");
+              const stMatch = /STAGE_IDX = (\d+)/.exec(src);
+              const stageIdx = stMatch?.[1] ?? "?";
+              requeueDispatched.push(`${sName}:${stageIdx}`);
+              if (sName === "mev-pool-use4-2" && stageIdx === "1") {
+                await new Promise((r) => setTimeout(r, 30));
+              }
+              return { exitCode: 0, stdout: `__MEV_COLAB_EXIT__=0 stage=${stageIdx}\n`, stderr: "" };
+            }
+            if (args.includes("download")) {
+              const sName = args[args.indexOf("-s") + 1]!;
+              if (sName === "mev-pool-use4-2" && failSlot2Once) {
+                failSlot2Once = false;
+                return { exitCode: 1, stdout: "", stderr: "transient download reset" };
+              }
+              return jobTransport.execCli(req);
+            }
+            return jobTransport.execCli(req);
+          },
+        });
+        const requeueRes = await runColabA100DqlJob({
+          payload: {
+            kind: "worker-batches",
+            name: "warm-pool-final-unit-requeue",
+            workerInit: {},
+            tasks: Array.from({ length: 2 * 16 }, (_, idx) => ({ id: idx })),
+            stageBatchLimit: 16,
+          },
+          getGcsToken: () => "tok-secret-warm-pool-test",
+          config: { warmPoolStatePath: stateFile, minWarmPoolReady: 2 },
+        });
+        assert.equal(requeueRes.stages.length, 2, "both stages must finish cleanly after final-unit requeue");
+        assert.deepEqual(
+          requeueDispatched,
+          ["mev-pool-use4-1:0", "mev-pool-use4-2:1", "mev-pool-use4-1:1"],
+          "idle slot 1 must wake up and finish stage 1 requeued by retired slot 2",
+        );
       } finally {
         if (prevCacheEnv === undefined) delete process.env.MEV_COLAB_STAGE_CACHE_DIR;
         else process.env.MEV_COLAB_STAGE_CACHE_DIR = prevCacheEnv;

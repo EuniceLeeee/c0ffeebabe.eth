@@ -116,8 +116,105 @@ export type SelectorOracleTouchProbe =
       readonly v3GetPoolCall?: string;
       readonly v2GetPairCall?: string;
     };
+export type DeclarativeLogScopeKind =
+  | "pool-id-bytes32"
+  | "pool-id-address"
+  | "asset-scoped"
+  | "non-price-external"
+  | "constant-rate-rail"
+  | "immutable-zero-log-adapter"
+  | "stateless-router";
+
+export type DeclarativeLogScopeRule =
+  | {
+      readonly kind: "topic-bytes32";
+      readonly topicIndex: number;
+      readonly events?: readonly string[];
+      readonly topics?: readonly string[];
+    }
+  | {
+      readonly kind: "topic-bytes32-pair";
+      readonly topicIndices: readonly [number, number];
+      readonly events?: readonly string[];
+      readonly topics?: readonly string[];
+    }
+  | {
+      readonly kind: "topic-address-word";
+      readonly topicIndex: number;
+      readonly events?: readonly string[];
+      readonly topics?: readonly string[];
+    }
+  | {
+      readonly kind: "topic-address";
+      readonly topicIndex: number;
+      readonly events?: readonly string[];
+      readonly topics?: readonly string[];
+    }
+  | {
+      readonly kind: "topic-addresses";
+      readonly topicIndices: readonly number[];
+      readonly allowPartial?: boolean;
+      readonly events?: readonly string[];
+      readonly topics?: readonly string[];
+    }
+  | {
+      readonly kind: "data-word-bytes32";
+      readonly wordIndex: number;
+      readonly events?: readonly string[];
+      readonly topics?: readonly string[];
+    }
+  | {
+      readonly kind: "anonymous-hex-slice";
+      readonly dataHexLength: number;
+      readonly startHex: number;
+      readonly endHex: number;
+    }
+  | {
+      readonly kind: "all-assets";
+      readonly events?: readonly string[];
+      readonly topics?: readonly string[];
+    }
+  | {
+      readonly kind: "erc20-mint-burn-all-assets";
+      readonly topics: readonly string[];
+    }
+  | {
+      readonly kind: "ignore";
+      readonly events?: readonly string[];
+      readonly topics?: readonly string[];
+    };
+
+export interface DeclarativeLogScopeContract {
+  readonly address: string;
+  readonly scopeKind: DeclarativeLogScopeKind;
+  readonly idFormat?: "keccak-bytes32" | "address-word" | "any-bytes32";
+  readonly settlementBalanceOnly?: boolean;
+  readonly unknownTopicBehavior?: "fail-closed" | "ignore";
+  readonly rules?: readonly DeclarativeLogScopeRule[];
+}
+
+export interface SelectorTouchedScopesDeclaration {
+  readonly format: "selector-touched/v1";
+  readonly statelessRouters?: readonly string[];
+  readonly logScopes?: readonly DeclarativeLogScopeContract[];
+}
+
+export interface SharedTouchedDocument {
+  readonly format: "shared-touched/v1";
+  readonly logScopes: readonly DeclarativeLogScopeContract[];
+  readonly assetEventRules: readonly DeclarativeLogScopeRule[];
+  readonly p2pShareTransferEvents?: readonly {
+    readonly events?: readonly string[];
+    readonly topics?: readonly string[];
+  }[];
+  readonly rateConservingVaultEvents: readonly {
+    readonly events?: readonly string[];
+    readonly topics?: readonly string[];
+  }[];
+}
+
 export interface SelectorOracleTouchDeclaration {
-  readonly format: "selector-oracle-touch/v1";
+  readonly format: "selector-touched/v1";
   readonly statelessRouters?: readonly string[];
   readonly probes: readonly SelectorOracleTouchProbe[];
 }
@@ -130,6 +227,7 @@ export interface SelectorNativeExecutionDefinition {
   readonly targetSource?: ClaimTargetSource;
   readonly directState?:SelectorDirectState;
   readonly oracleTouch?: SelectorOracleTouchDeclaration;
+  readonly touchedScopes?: SelectorTouchedScopesDeclaration;
   /** Physical manager custody, not an admission rule or a leg program. These
    * events and ERC20 transfers to/from this owner do not change logical pool
    * pricing state. Independent hook/oracle/dependency invalidation still runs. */
@@ -182,10 +280,224 @@ function shape(value: any, required: readonly string[], optional: readonly strin
   if (!value || typeof value !== "object" || Array.isArray(value) || required.some(key => !Object.hasOwn(value,key)) ||
       Object.keys(value).some(key => !required.includes(key) && !optional.includes(key))) throw new Error(`selector-native ${label} fields`);
 }
+const LOG_SCOPE_KINDS = new Set<string>([
+  "pool-id-bytes32",
+  "pool-id-address",
+  "asset-scoped",
+  "non-price-external",
+  "constant-rate-rail",
+  "immutable-zero-log-adapter",
+  "stateless-router",
+]);
+
+function validateEventAndTopicRefs(r: Record<string, any>, label: string): void {
+  const hasEvents = r.events !== undefined;
+  const hasTopics = r.topics !== undefined;
+  if (!hasEvents && !hasTopics) throw new Error(`${label} requires events or topics`);
+  if (hasEvents) {
+    if (!Array.isArray(r.events) || r.events.length === 0 || r.events.length > 128) {
+      throw new Error(`invalid ${label} events`);
+    }
+    for (const sig of r.events) {
+      if (typeof sig !== "string" || sig.length > 512 || EventFragment.from(sig).anonymous) {
+        throw new Error(`invalid ${label} event signature`);
+      }
+    }
+  }
+  if (hasTopics) {
+    if (!Array.isArray(r.topics) || r.topics.length === 0 || r.topics.length > 128) {
+      throw new Error(`invalid ${label} topics`);
+    }
+    for (const t of r.topics) {
+      if (typeof t !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(t)) {
+        throw new Error(`invalid ${label} topic hash`);
+      }
+    }
+  }
+}
+
+export function validateDeclarativeLogScopeRule(value: unknown): asserts value is DeclarativeLogScopeRule {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("invalid declarative log scope rule");
+  }
+  const r = value as Record<string, any>;
+  switch (r.kind) {
+    case "topic-bytes32":
+    case "topic-address-word":
+    case "topic-address":
+      shape(r, ["kind", "topicIndex"], ["events", "topics"], `log scope ${r.kind}`);
+      if (!Number.isSafeInteger(r.topicIndex) || r.topicIndex < 1 || r.topicIndex > 3) {
+        throw new Error(`invalid log scope ${r.kind} topicIndex`);
+      }
+      validateEventAndTopicRefs(r, `log scope ${r.kind}`);
+      return;
+    case "topic-bytes32-pair":
+      shape(r, ["kind", "topicIndices"], ["events", "topics"], "log scope topic-bytes32-pair");
+      if (
+        !Array.isArray(r.topicIndices) ||
+        r.topicIndices.length !== 2 ||
+        r.topicIndices.some((i: unknown) => !Number.isSafeInteger(i) || (i as number) < 1 || (i as number) > 3)
+      ) {
+        throw new Error("invalid log scope topic-bytes32-pair topicIndices");
+      }
+      validateEventAndTopicRefs(r, "log scope topic-bytes32-pair");
+      return;
+    case "topic-addresses":
+      shape(r, ["kind", "topicIndices"], ["allowPartial", "events", "topics"], "log scope topic-addresses");
+      if (
+        !Array.isArray(r.topicIndices) ||
+        r.topicIndices.length < 2 ||
+        r.topicIndices.length > 3 ||
+        r.topicIndices.some((i: unknown) => !Number.isSafeInteger(i) || (i as number) < 1 || (i as number) > 3)
+      ) {
+        throw new Error("invalid log scope topic-addresses topicIndices");
+      }
+      if (r.allowPartial !== undefined && typeof r.allowPartial !== "boolean") {
+        throw new Error("invalid log scope topic-addresses allowPartial");
+      }
+      validateEventAndTopicRefs(r, "log scope topic-addresses");
+      return;
+    case "data-word-bytes32":
+      shape(r, ["kind", "wordIndex"], ["events", "topics"], "log scope data-word-bytes32");
+      if (!Number.isSafeInteger(r.wordIndex) || r.wordIndex < 0 || r.wordIndex > 16) {
+        throw new Error("invalid log scope data-word-bytes32 wordIndex");
+      }
+      validateEventAndTopicRefs(r, "log scope data-word-bytes32");
+      return;
+    case "anonymous-hex-slice":
+      shape(r, ["kind", "dataHexLength", "startHex", "endHex"], [], "log scope anonymous-hex-slice");
+      if (
+        !Number.isSafeInteger(r.dataHexLength) ||
+        !Number.isSafeInteger(r.startHex) ||
+        !Number.isSafeInteger(r.endHex) ||
+        r.startHex < 2 ||
+        r.endHex - r.startHex !== 64 ||
+        r.endHex > r.dataHexLength
+      ) {
+        throw new Error("invalid log scope anonymous-hex-slice bounds");
+      }
+      return;
+    case "all-assets":
+    case "ignore":
+      shape(r, ["kind"], ["events", "topics"], `log scope ${r.kind}`);
+      validateEventAndTopicRefs(r, `log scope ${r.kind}`);
+      return;
+    case "erc20-mint-burn-all-assets":
+      shape(r, ["kind", "topics"], [], "log scope erc20-mint-burn-all-assets");
+      validateEventAndTopicRefs(r, "log scope erc20-mint-burn-all-assets");
+      return;
+    default:
+      throw new Error(`unsupported declarative log scope rule kind: ${String(r.kind)}`);
+  }
+}
+
+export function validateDeclarativeLogScopeContract(value: unknown): asserts value is DeclarativeLogScopeContract {
+  shape(
+    value,
+    ["address", "scopeKind"],
+    ["idFormat", "settlementBalanceOnly", "unknownTopicBehavior", "rules"],
+    "declarative log scope contract",
+  );
+  const c = value as Record<string, any>;
+  if (typeof c.address !== "string" || getAddress(c.address) === ZeroAddress) {
+    throw new Error("invalid declarative log scope contract address");
+  }
+  if (typeof c.scopeKind !== "string" || !LOG_SCOPE_KINDS.has(c.scopeKind)) {
+    throw new Error(`invalid declarative log scopeKind: ${String(c.scopeKind)}`);
+  }
+  if (c.idFormat !== undefined && !["keccak-bytes32", "address-word", "any-bytes32"].includes(c.idFormat)) {
+    throw new Error("invalid declarative log scope idFormat");
+  }
+  if (c.settlementBalanceOnly !== undefined && typeof c.settlementBalanceOnly !== "boolean") {
+    throw new Error("invalid declarative log scope settlementBalanceOnly");
+  }
+  if (c.unknownTopicBehavior !== undefined && !["fail-closed", "ignore"].includes(c.unknownTopicBehavior)) {
+    throw new Error("invalid declarative log scope unknownTopicBehavior");
+  }
+  if (c.rules !== undefined) {
+    if (!Array.isArray(c.rules) || c.rules.length > 64) {
+      throw new Error("invalid declarative log scope rules");
+    }
+    for (const rule of c.rules) validateDeclarativeLogScopeRule(rule);
+  }
+}
+
+export function validateSelectorTouchedScopes(value: unknown): asserts value is SelectorTouchedScopesDeclaration {
+  shape(value, ["format"], ["statelessRouters", "logScopes"], "selector touched scopes declaration");
+  const d = value as Record<string, any>;
+  if (d.format !== "selector-touched/v1") throw new Error("invalid selector touched scopes format");
+  if (d.statelessRouters !== undefined) {
+    if (!Array.isArray(d.statelessRouters) || d.statelessRouters.length > 64) {
+      throw new Error("invalid selector touched statelessRouters");
+    }
+    for (const r of d.statelessRouters) {
+      if (typeof r !== "string" || getAddress(r) === ZeroAddress) {
+        throw new Error("invalid selector touched statelessRouter address");
+      }
+    }
+  }
+  if (d.logScopes !== undefined) {
+    if (!Array.isArray(d.logScopes) || d.logScopes.length > 128) {
+      throw new Error("invalid selector touched logScopes");
+    }
+    const seen = new Set<string>();
+    for (const c of d.logScopes) {
+      validateDeclarativeLogScopeContract(c);
+      const low = c.address.toLowerCase();
+      if (seen.has(low)) throw new Error(`duplicate logScopes address in touched declaration: ${low}`);
+      seen.add(low);
+    }
+  }
+  if ((d.logScopes?.length ?? 0) === 0 && (d.statelessRouters?.length ?? 0) === 0) {
+    throw new Error("selector touchedScopes must declare at least one logScope or statelessRouter");
+  }
+}
+
+export function validateSharedTouchedDocument(value: unknown): asserts value is SharedTouchedDocument {
+  shape(
+    value,
+    ["format", "logScopes", "assetEventRules", "rateConservingVaultEvents"],
+    ["p2pShareTransferEvents"],
+    "shared touched document",
+  );
+  const d = value as Record<string, any>;
+  if (d.format !== "shared-touched/v1") throw new Error("invalid shared-touched.json format");
+  if (!Array.isArray(d.logScopes) || d.logScopes.length > 256) {
+    throw new Error("invalid shared-touched.json logScopes");
+  }
+  const seen = new Set<string>();
+  for (const c of d.logScopes) {
+    validateDeclarativeLogScopeContract(c);
+    const low = c.address.toLowerCase();
+    if (seen.has(low)) throw new Error(`duplicate address in shared-touched.json: ${low}`);
+    seen.add(low);
+  }
+  if (!Array.isArray(d.assetEventRules) || d.assetEventRules.length > 64) {
+    throw new Error("invalid shared-touched.json assetEventRules");
+  }
+  for (const rule of d.assetEventRules) validateDeclarativeLogScopeRule(rule);
+  if (d.p2pShareTransferEvents !== undefined) {
+    if (!Array.isArray(d.p2pShareTransferEvents) || d.p2pShareTransferEvents.length > 16) {
+      throw new Error("invalid shared-touched.json p2pShareTransferEvents");
+    }
+    for (const entry of d.p2pShareTransferEvents) {
+      shape(entry, [], ["events", "topics"], "p2pShareTransferEvents entry");
+      validateEventAndTopicRefs(entry as Record<string, any>, "p2pShareTransferEvents entry");
+    }
+  }
+  if (!Array.isArray(d.rateConservingVaultEvents) || d.rateConservingVaultEvents.length > 64) {
+    throw new Error("invalid shared-touched.json rateConservingVaultEvents");
+  }
+  for (const entry of d.rateConservingVaultEvents) {
+    shape(entry, [], ["events", "topics"], "rateConservingVaultEvents entry");
+    validateEventAndTopicRefs(entry as Record<string, any>, "rateConservingVaultEvents entry");
+  }
+}
+
 export function validateSelectorOracleTouch(value: unknown): asserts value is SelectorOracleTouchDeclaration {
   shape(value, ["format", "probes"], ["statelessRouters"], "oracle touch declaration");
   const d = value as Record<string, any>;
-  if (d.format !== "selector-oracle-touch/v1") throw new Error("invalid selector oracle touch format");
+  if (d.format !== "selector-touched/v1") throw new Error("invalid selector touched format");
   if (d.statelessRouters !== undefined) {
     if (!Array.isArray(d.statelessRouters) || d.statelessRouters.length > 64) {
       throw new Error("invalid selector oracle statelessRouters");
@@ -377,10 +689,11 @@ export function normalizeSelectorNativeExecutionDefinition(raw: unknown): Select
     if (hit !== undefined) return hit;
   }
   assertModuleData(raw);
-  shape(raw,["selector","signature"],["format","domain","programs","activation","targetSource","managerCustody","physicalPoolActivity","unsupportedReason","meta","directionSupport","directState","oracleTouch",...PROGRAM_FIELDS],"definition");
+  shape(raw,["selector","signature"],["format","domain","programs","activation","targetSource","managerCustody","physicalPoolActivity","unsupportedReason","meta","directionSupport","directState","oracleTouch","touchedScopes",...PROGRAM_FIELDS],"definition");
   const author=raw as Record<string,any>;
   if(Object.hasOwn(author,"directState"))validateSelectorDirectState(author.directState);
   if(Object.hasOwn(author,"oracleTouch")&&author.oracleTouch!==undefined)validateSelectorOracleTouch(author.oracleTouch);
+  if(Object.hasOwn(author,"touchedScopes")&&author.touchedScopes!==undefined)validateSelectorTouchedScopes(author.touchedScopes);
   if(author.format!==undefined&&author.format!=="selector-family/v2")throw new Error("selector-family requires v2; legacy execution formats are not supported");
   const inline=PROGRAM_FIELDS.filter(field=>Object.hasOwn(author,field));
   if(Object.hasOwn(author,'programs')&&inline.length)throw new Error('selector-family cannot mix top-level execution fields with programs');
@@ -394,6 +707,7 @@ export function normalizeSelectorNativeExecutionDefinition(raw: unknown): Select
     ...(author.directionSupport===undefined?{}:{directionSupport:author.directionSupport}),
     ...(author.directState===undefined?{}:{directState:author.directState}),
     ...(author.oracleTouch===undefined?{}:{oracleTouch:author.oracleTouch}),
+    ...(author.touchedScopes===undefined?{}:{touchedScopes:author.touchedScopes}),
     programs:programs.map((program:unknown)=>{
       shape(program,[],[...PROGRAM_FIELDS,'meta'],'program');
       const {meta:_meta,...semantic}=program as Record<string,any>;
@@ -458,7 +772,7 @@ export function normalizeSelectorNativeExecutionDefinition(raw: unknown): Select
       throw Error('selector source definition requires 1..16 execution programs');
   }
   if(Boolean(value.directState?.on.includes("oracle"))!==(value.oracleTouch!==undefined))
-    throw Error("selector directState 'oracle' method must pair with oracle.json");
+    throw Error("selector directState 'oracle' method must pair with touched.json probes");
   if(value.directState){
     const state=value.directState;
     const executable=selectorExecutionPrograms(value);

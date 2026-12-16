@@ -1,5 +1,5 @@
 {
-  "format": "selector-oracle-touch/v1",
+  "format": "selector-touched/v1",
   "selector": "0xdf791e50",
   "statelessRouters": [
     "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",

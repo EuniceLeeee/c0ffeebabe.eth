@@ -760,7 +760,133 @@ test("Gate 4.3 causal precision: self-pool exclusion, per-(c,family) attribution
     });
     assert.equal(probeCallsRun3, 1);
     assert.equal(run3[0]!.cached, undefined);
+    assert.equal(run3[0]!.status, "PASS");
     assert.equal(run3[0]!.passed, true);
+
+    // Run 4: changing sharedTouchedFingerprint MUST invalidate v2 cache and re-probe!
+    let probeCallsRun4 = 0;
+    const run4 = await runRule43CausalPrecisionGate({
+      targets: vaultOnlyTarget,
+      familySemanticDigestBySelector: new Map([["0x6e553f65", "digest-vault-v2"]]),
+      sharedTouchedFingerprint: "shared-touched-v-next",
+      cacheFilePath: cacheFile,
+      resolveCandidateTxs: async () => [tx2],
+      probeTx: async ({ txHash }) => {
+        probeCallsRun4 += 1;
+        return {
+          validTx: true,
+          txHash,
+          outcomesBySelector: new Map([
+            ["0x6e553f65", { pre: [{ kind: "quoted", amountOut: 100n }], post: [{ kind: "quoted", amountOut: 102n }] }],
+          ]),
+        };
+      },
+    });
+    assert.equal(probeCallsRun4, 1);
+    assert.equal(run4[0]!.cached, undefined);
+    assert.equal(run4[0]!.status, "PASS");
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Gate 4.3 strict counterexamples: no-tx & 0/1 -> INCONCLUSIVE (never PASS/cached); 0/2 & 0/10 with sibling PASS -> FAIL (no cross-family borrow)", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "rule43-counterexamples-"));
+  try {
+    const cacheFile = path.join(tmpDir, "rule4-causal-replay-cache.json");
+    const contractA = "0x3333333333333333333333333333333333333333";
+    const contractB = "0x4444444444444444444444444444444444444444";
+    const txHash = "0x" + "cc".repeat(32);
+
+    const mkSlice = (selector: string, totalPhysicalPools: number) => ({
+      selector,
+      totalPhysicalPools,
+      boundEdges: [],
+      bindingFingerprint: `fp-${selector}-${totalPhysicalPools}`,
+    });
+
+    // Case 1: No usable tx sample -> INCONCLUSIVE (passed=false, never cached!)
+    const noTxOutcomes = await runRule43CausalPrecisionGate({
+      targets: [{ contractAddress: contractA, totalPhysicalPools: 4, candidateTxHashes: [], families: [mkSlice("0x11111111", 2)] }],
+      familySemanticDigestBySelector: new Map([["0x11111111", "sem-1"]]),
+      cacheFilePath: cacheFile,
+      resolveCandidateTxs: async () => [],
+      probeTx: async () => {
+        throw new Error("should not probe with 0 candidate txs");
+      },
+    });
+    assert.equal(noTxOutcomes[0]!.status, "INCONCLUSIVE");
+    assert.equal(noTxOutcomes[0]!.passed, false);
+    assert.equal(readRule43CausalCache(cacheFile)[rule43CacheKey(contractA, "0x11111111")], undefined);
+
+    // Case 2: 0/1 evaluated indirect pool -> INCONCLUSIVE (passed=false, never cached!)
+    const zeroOfOneOutcomes = await runRule43CausalPrecisionGate({
+      targets: [{ contractAddress: contractA, totalPhysicalPools: 2, candidateTxHashes: [txHash], families: [mkSlice("0x22222222", 2)] }],
+      familySemanticDigestBySelector: new Map([["0x22222222", "sem-2"]]),
+      cacheFilePath: cacheFile,
+      resolveCandidateTxs: async () => [txHash],
+      probeTx: async () => ({
+        validTx: true,
+        txHash,
+        outcomesBySelector: new Map([
+          ["0x22222222", { pre: [{ kind: "quoted", amountOut: 100n }], post: [{ kind: "quoted", amountOut: 100n }] }],
+        ]),
+      }),
+    });
+    assert.equal(zeroOfOneOutcomes[0]!.status, "INCONCLUSIVE");
+    assert.equal(zeroOfOneOutcomes[0]!.passed, false);
+    assert.equal(readRule43CausalCache(cacheFile)[rule43CacheKey(contractA, "0x22222222")], undefined);
+
+    // Case 3, 4, 5:
+    // - 0xaaaaaaaa PASSES (2/2 changed) on contractB
+    // - 0xbbbbbbbb gets 0/2 on same contractB -> MUST FAIL (no cross-family borrow!)
+    // - 0xcccccccc gets 0/10 on same contractB (even with mutating calls) -> MUST FAIL (no cross-family borrow!)
+    const tenSamePre = Array.from({ length: 10 }, (_, i) => ({ kind: "quoted" as const, amountOut: BigInt(1000 + i) }));
+    const multiOutcomes = await runRule43CausalPrecisionGate({
+      targets: [
+        {
+          contractAddress: contractB,
+          totalPhysicalPools: 16,
+          candidateTxHashes: [txHash],
+          families: [
+            mkSlice("0xaaaaaaaa", 4),
+            mkSlice("0xbbbbbbbb", 2),
+            mkSlice("0xcccccccc", 10),
+          ],
+        },
+      ],
+      familySemanticDigestBySelector: new Map([
+        ["0xaaaaaaaa", "sem-a"],
+        ["0xbbbbbbbb", "sem-b"],
+        ["0xcccccccc", "sem-c"],
+      ]),
+      cacheFilePath: cacheFile,
+      resolveCandidateTxs: async () => [txHash],
+      probeTx: async () => ({
+        validTx: true,
+        txHash,
+        outcomesBySelector: new Map([
+          ["0xaaaaaaaa", { pre: [{ kind: "quoted", amountOut: 100n }, { kind: "quoted", amountOut: 200n }], post: [{ kind: "quoted", amountOut: 110n }, { kind: "quoted", amountOut: 220n }] }],
+          ["0xbbbbbbbb", { pre: [{ kind: "quoted", amountOut: 100n }, { kind: "quoted", amountOut: 200n }], post: [{ kind: "quoted", amountOut: 100n }, { kind: "quoted", amountOut: 200n }] }],
+          ["0xcccccccc", { pre: tenSamePre, post: tenSamePre }],
+        ]),
+      }),
+    });
+    const outA = multiOutcomes.find((o) => o.selector === "0xaaaaaaaa")!;
+    const outB = multiOutcomes.find((o) => o.selector === "0xbbbbbbbb")!;
+    const outC = multiOutcomes.find((o) => o.selector === "0xcccccccc")!;
+    assert.equal(outA.status, "PASS");
+    assert.equal(outA.passed, true);
+    assert.equal(outB.status, "FAIL", "0/2 with sibling PASS must FAIL");
+    assert.equal(outB.passed, false);
+    assert.equal(outC.status, "FAIL", "0/10 with sibling PASS must FAIL");
+    assert.equal(outC.passed, false);
+
+    // Only PASS is cached; INCONCLUSIVE and FAIL are never cached
+    const cacheAfter = readRule43CausalCache(cacheFile);
+    assert.equal(cacheAfter[rule43CacheKey(contractB, "0xaaaaaaaa")]?.status, "PASS");
+    assert.equal(cacheAfter[rule43CacheKey(contractB, "0xbbbbbbbb")], undefined);
+    assert.equal(cacheAfter[rule43CacheKey(contractB, "0xcccccccc")], undefined);
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }

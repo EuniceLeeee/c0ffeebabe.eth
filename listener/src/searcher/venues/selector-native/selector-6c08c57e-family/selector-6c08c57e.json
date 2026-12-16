@@ -24,7 +24,7 @@
     "discoveryRuleHash": "3f27cf6872aa0ded2e34f2cbc8256dcd2c9732bd282486da44f48046272fd325"
   },
   "oracleTouch": {
-    "format": "selector-oracle-touch/v1",
+    "format": "selector-touched/v1",
     "probes": [
       {
         "id": "origin-arm-market-and-underlying",

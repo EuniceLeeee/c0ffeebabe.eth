@@ -5,7 +5,7 @@ import { types as nodeTypes } from "node:util";
 import type { BlockTouchedStateKeyResolver } from "./blockscan-touched-state.js";
 import { physicalRankingScope, sqlPoolPriceActivityScope } from "./blockscan-touched-state.js";
 import { canonicalPhysicalPoolId, observePoolBalanceRefresh, observePoolLegRefresh, padAssetPoolId, PoolLegRefreshIndex, publishedPoolLegIndex, touchedPoolKey, type PoolLegBinding, type PoolLogScopes, type PoolActivityRule } from "./pool-leg-refresh.js";
-import { KNOWN_SCOPED_SINGLETON_ADDRESSES } from "./venues/production-pool-log-scopes.js";
+import { productionLogScopeRegistry } from "./venues/production-pool-log-scopes.js";
 import { PoolTouchCounts, type PhysicalHit } from "./sql-pool-touch-counts.js";
 import { UnadaptedActivityRadar } from "./unadapted-activity-radar.js";
 import type {
@@ -635,7 +635,7 @@ export class StrictProductionRuntimeRoot {
             const addr=extra.poolAddress?.toLowerCase();
             if(!addr||!/^0x[0-9a-f]{40}$/.test(addr)||/^0x0{40}$/.test(addr))continue;
             const isExtraAssetScoped=extra.poolId==null&&extra.activity?.on.includes("asset-scoped-pool")===true&&extra.activity.assets.length>0;
-            if(KNOWN_SCOPED_SINGLETON_ADDRESSES.has(addr)){
+            if(productionLogScopeRegistry().knownScopedSingletons.has(addr)){
               assert(extra.poolId!=null||isExtraAssetScoped,`unscoped sqlExtraPoolTouch forbidden on singleton manager ${addr} (leg=${id})`);
             }
             const extraKeysForTouch=isExtraAssetScoped

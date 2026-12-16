@@ -270,7 +270,7 @@ test("Test 1: L0 pricing kernel identity subtraction gate, spreadBps rule, and e
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test("Test 2 & 3: L1 family bundle hash (v2 single-file JSON, oracle.json, .production.ts), TouchBindings, and zero digests in delta-*.bin", async () => {
+test("Test 2 & 3: L1 family bundle hash (v2 single-file JSON, touched.json, .production.ts), TouchBindings, and zero digests in delta-*.bin", async () => {
   const root = await mkdtemp(join(tmpdir(), "continuation-l1-delta-"));
   try {
     const selDir = join(root, "searcher/venues/selector-native/selector-12345678-family");
@@ -279,7 +279,7 @@ test("Test 2 & 3: L1 family bundle hash (v2 single-file JSON, oracle.json, .prod
     await mkdir(prodDir, { recursive: true });
 
     const specPath = join(selDir, "selector-12345678.json");
-    const oraclePath = join(selDir, "oracle.json");
+    const touchedPath = join(selDir, "touched.json");
     const prodPath = join(prodDir, "selector-12345678.production.ts");
     const writeSpec = (obj: unknown) => writeFile(specPath, JSON.stringify(obj, null, 2) + "\n");
 
@@ -290,7 +290,7 @@ test("Test 2 & 3: L1 family bundle hash (v2 single-file JSON, oracle.json, .prod
       meta: { note: "v1" },
       directState: { mode: "pool-logs" },
     });
-    await writeFile(oraclePath, '{"oracle":"v1"}\n');
+    await writeFile(touchedPath, '{"format":"selector-touched/v1","logScopes":[]}\n');
     await writeFile(prodPath, "export const FAMILY_V = 1;\n");
 
     const h0 = computeFamilyBundleSha256("0x12345678", root);
@@ -314,10 +314,13 @@ test("Test 2 & 3: L1 family bundle hash (v2 single-file JSON, oracle.json, .prod
     const h1 = computeFamilyBundleSha256("0x12345678", root);
     assert.notEqual(h1, h0, "directState change must invalidate L1");
 
-    // Changing companion oracle.json MUST change L1.
-    await writeFile(oraclePath, '{"oracle":"v2"}\n');
+    // Changing companion touched.json MUST change L1.
+    await writeFile(
+      touchedPath,
+      '{"format":"selector-touched/v1","logScopes":[{"address":"0x0000000000000000000000000000000000000001"}]}\n',
+    );
     const h2 = computeFamilyBundleSha256("0x12345678", root);
-    assert.notEqual(h2, h1, "oracle.json change must invalidate L1");
+    assert.notEqual(h2, h1, "touched.json change must invalidate L1");
 
     // Changing selector-<hex>.production.ts MUST change L1.
     await writeFile(prodPath, "export const FAMILY_V = 2;\n");

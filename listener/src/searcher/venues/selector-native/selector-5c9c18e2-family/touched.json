@@ -1,0 +1,12 @@
+{
+  "format": "selector-touched/v1",
+  "selector": "0x5c9c18e2",
+  "logScopes": [
+    {
+      "address": "0x45312ea0eff7e09c83cbe249fa1d7598c4c8cd4e",
+      "scopeKind": "stateless-router",
+      "settlementBalanceOnly": true,
+      "unknownTopicBehavior": "ignore"
+    }
+  ]
+}

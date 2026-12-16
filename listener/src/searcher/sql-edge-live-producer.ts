@@ -11,16 +11,7 @@ import { StrictReadyGraphViewCoordinator } from "./strict-ready-graph-view.js";
 import { assertIssuedPreparedFamilyInstance, type PreparedFamilyInstance } from "./venues/adapter-family-runtime.js";
 import { hashCanonical, type CanonicalValue } from "./venues/canonical-value.js";
 import {
-  BANCOR_V3_NETWORK,
-  ETHEREX_V3_POOL_SCOPED_CONTRACTS,
-  EXTRA_TOUCH_CONSTANT_RATE_RAIL_ADDRESSES,
-  KNOWN_ASSET_SCOPED_POOL_ADDRESSES,
-  KNOWN_SCOPED_SINGLETON_ADDRESSES,
-  MORPHO_ADAPTIVE_CURVE_IRM,
-  NON_PRICE_EXTERNAL_DEPENDENCY_ADDRESSES,
-  STAKEDAO_VAULT_MANAGER,
-  UNISWAP_V4_ASSET_SCOPED_HOOK_ADDRESSES,
-  UNISWAP_V4_POOL_ID_SCOPED_HOOK_ADDRESSES,
+  productionLogScopeRegistry,
   productionPoolLogScopes,
 } from "./venues/production-pool-log-scopes.js";
 import type { LoadedTouchBindingsTable } from "./parquet-edge-touch-bindings.js";
@@ -70,7 +61,7 @@ function sqlGraphDirection(
   const poolAddrLower=sql.poolAddress.toLowerCase();
   const isStatelessRouter=
     poolLogScopes?.settlementBalanceOnly?.(poolAddrLower)===true&&
-    !KNOWN_SCOPED_SINGLETON_ADDRESSES.has(poolAddrLower);
+    !productionLogScopeRegistry().knownScopedSingletons.has(poolAddrLower);
   const filteredExtraKeys=extraResourceKeys?.filter(k=>k!==stateResourceKey)??[];
   const combinedResourceKeys=filteredExtraKeys.length>0
     ?(isStatelessRouter?filteredExtraKeys:[stateResourceKey,...filteredExtraKeys])
@@ -302,198 +293,11 @@ export function buildSqlEdgeLiveProducer(input: {
     baselineSummary:Object.freeze({generation:source.generation,cutoffNumber:source.number,activeInstanceCount:frozenGraph.length,observationScanFrom:source.number}) };
 }
 
-const MORPHO_BLUE_SINGLETON = "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb";
-const UNISWAP_V4_POOL_MANAGER = "0x000000000004444c5dc75cb358380d2e3de08a90";
-const KECCAK_POOL_ID_SINGLETONS: ReadonlySet<string> = new Set([
-  UNISWAP_V4_POOL_MANAGER,
-  "0xba12222222228d8ba445958a75a0704d566bf2c8", // Balancer V2 Vault
-  "0x00000000000014aa86c5d3c41765bb24e11bd701", // Ekubo Core v3
-  "0xe0e0e08a6a4b9dc7bd67bcb7aade5cf48157d444", // Ekubo Core v2
-  MORPHO_BLUE_SINGLETON,
-  MORPHO_ADAPTIVE_CURVE_IRM,
-  ...UNISWAP_V4_POOL_ID_SCOPED_HOOK_ADDRESSES,
-]);
-const TRIVIAL_SMALL_UINT_WORD_RE = /^0x0{56}[0-9a-f]{8}$/i;
-/** Legacy cross-tx 0-log FeeRateModel co-emitter ghosts observed across all DODO V2 pools before ancestor-chain scoping. */
-const DODO_V2_LEGACY_LEAF_WRITE_GHOSTS: ReadonlySet<string> = new Set([
-  "0x03d041bea53ec21b021d594771cc44bae090c526",
-  "0x46cf01f14ff6f8c7ef4d6a6b139b1c3d45af9289",
-  "0x60031819a16266d896268cfea5d5be0b6c2b5d75",
-  "0x6b549bb2c5ca12c93240c1e08ece639fd7ea8f29",
-  "0xa29d18f6a73f6f65c9f0eeae2dd0563d6f615c0f",
-  "0xb66c84d0d208f2fe593374d1447fdfb146b2d99d",
-  "0xf411903cbc70a74d22900a5de66a2dda66507255",
-]);
-const POOL_ID_EVENT_ACTIVITY: PoolActivityRule = Object.freeze({
-  on: Object.freeze(["pool-id-event"] as const),
-  assets: Object.freeze([] as const),
-});
-
-function normalizeExtraPoolTouchesForEdge(
-  edge: SqlPriceEdge,
-  touches: readonly SqlExtraPoolTouch[],
-): readonly SqlExtraPoolTouch[] | null {
-  const nonZeroAddr = (a: string) => /^0x[0-9a-f]{40}$/i.test(a) && !/^0x0{40}$/i.test(a);
-  const selfAddr = edge.poolAddress.toLowerCase();
-  const sel = edge.selector.toLowerCase();
-  const tIn = edge.tokenIn.toLowerCase();
-  const tOut = edge.tokenOut.toLowerCase();
-  const isDodoV2 = sel === "0xdd93f59a" || sel === "0xbd6015b4";
-
-  let needsTransform = false;
-  for (const t of touches) {
-    const addr = t.poolAddress.toLowerCase();
-    const pid = t.poolId ?? null;
-    if (EXTRA_TOUCH_CONSTANT_RATE_RAIL_ADDRESSES.has(addr) && addr !== selfAddr) {
-      needsTransform = true;
-      break;
-    }
-    if (isDodoV2 && pid === null && DODO_V2_LEGACY_LEAF_WRITE_GHOSTS.has(addr) && addr !== selfAddr && addr !== tIn && addr !== tOut) {
-      needsTransform = true;
-      break;
-    }
-    if (pid !== null && KECCAK_POOL_ID_SINGLETONS.has(addr) && TRIVIAL_SMALL_UINT_WORD_RE.test(pid)) {
-      needsTransform = true;
-      break;
-    }
-    if (pid === null) {
-      const isAssetScoped = t.activity?.on.includes("asset-scoped-pool") === true && (t.activity.assets.length > 0);
-      if (
-        addr === MORPHO_ADAPTIVE_CURVE_IRM ||
-        UNISWAP_V4_POOL_ID_SCOPED_HOOK_ADDRESSES.has(addr) ||
-        ETHEREX_V3_POOL_SCOPED_CONTRACTS.has(addr) ||
-        addr === STAKEDAO_VAULT_MANAGER ||
-        (!isAssetScoped && (addr === BANCOR_V3_NETWORK || UNISWAP_V4_ASSET_SCOPED_HOOK_ADDRESSES.has(addr)))
-      ) {
-        needsTransform = true;
-        break;
-      }
-    }
-  }
-  if (!needsTransform) return null;
-
-  const morphoMarketIds = new Set<string>();
-  if (selfAddr === MORPHO_BLUE_SINGLETON && edge.poolId !== null && !TRIVIAL_SMALL_UINT_WORD_RE.test(edge.poolId)) {
-    morphoMarketIds.add(edge.poolId.toLowerCase());
-  }
-  const v4PoolIds = new Set<string>();
-  if (selfAddr === UNISWAP_V4_POOL_MANAGER && edge.poolId !== null && !TRIVIAL_SMALL_UINT_WORD_RE.test(edge.poolId)) {
-    v4PoolIds.add(edge.poolId.toLowerCase());
-  }
-  const siblingVaultAddrs = new Set<string>();
-  if (nonZeroAddr(selfAddr)) siblingVaultAddrs.add(selfAddr);
-
-  for (const t of touches) {
-    const addr = t.poolAddress.toLowerCase();
-    const pid = t.poolId ?? null;
-    if (addr === MORPHO_BLUE_SINGLETON && pid !== null && !TRIVIAL_SMALL_UINT_WORD_RE.test(pid)) {
-      morphoMarketIds.add(pid.toLowerCase());
-    }
-    if (addr === UNISWAP_V4_POOL_MANAGER && pid !== null && !TRIVIAL_SMALL_UINT_WORD_RE.test(pid)) {
-      v4PoolIds.add(pid.toLowerCase());
-    }
-    if (
-      pid === null &&
-      nonZeroAddr(addr) &&
-      !KNOWN_SCOPED_SINGLETON_ADDRESSES.has(addr) &&
-      !KNOWN_ASSET_SCOPED_POOL_ADDRESSES.has(addr) &&
-      !NON_PRICE_EXTERNAL_DEPENDENCY_ADDRESSES.has(addr) &&
-      !EXTRA_TOUCH_CONSTANT_RATE_RAIL_ADDRESSES.has(addr)
-    ) {
-      siblingVaultAddrs.add(addr);
-    }
-  }
-
-  const out: SqlExtraPoolTouch[] = [];
-  const seen = new Set<string>();
-  const pushUnique = (entry: SqlExtraPoolTouch) => {
-    const k = `${entry.poolAddress.toLowerCase()}|${(entry.poolId ?? "").toLowerCase()}|${entry.activity?.on.join(",") ?? ""}`;
-    if (seen.has(k)) return;
-    seen.add(k);
-    out.push(entry);
-  };
-
-  for (const t of touches) {
-    const addr = t.poolAddress.toLowerCase();
-    const pid = t.poolId ?? null;
-    if (EXTRA_TOUCH_CONSTANT_RATE_RAIL_ADDRESSES.has(addr) && addr !== selfAddr) continue;
-    if (isDodoV2 && pid === null && DODO_V2_LEGACY_LEAF_WRITE_GHOSTS.has(addr) && addr !== selfAddr && addr !== tIn && addr !== tOut) {
-      continue;
-    }
-    if (pid !== null && KECCAK_POOL_ID_SINGLETONS.has(addr) && TRIVIAL_SMALL_UINT_WORD_RE.test(pid)) {
-      continue;
-    }
-    if (pid === null && addr === MORPHO_ADAPTIVE_CURVE_IRM) {
-      for (const mid of morphoMarketIds) {
-        pushUnique(Object.freeze({
-          poolAddress: MORPHO_ADAPTIVE_CURVE_IRM,
-          poolId: mid,
-          poolNamespace: "contract-pool-id",
-          activity: POOL_ID_EVENT_ACTIVITY,
-        }));
-      }
-      continue;
-    }
-    if (pid === null && UNISWAP_V4_POOL_ID_SCOPED_HOOK_ADDRESSES.has(addr)) {
-      for (const vpid of v4PoolIds) {
-        pushUnique(Object.freeze({
-          poolAddress: addr,
-          poolId: vpid,
-          poolNamespace: "contract-pool-id",
-          activity: POOL_ID_EVENT_ACTIVITY,
-        }));
-      }
-      continue;
-    }
-    if (pid === null && ETHEREX_V3_POOL_SCOPED_CONTRACTS.has(addr)) {
-      if (sel === "0x128acb08" && nonZeroAddr(selfAddr)) {
-        pushUnique(Object.freeze({
-          poolAddress: addr,
-          poolId: padAssetPoolId(selfAddr),
-          poolNamespace: "contract-pool-id",
-          activity: POOL_ID_EVENT_ACTIVITY,
-        }));
-      }
-      continue;
-    }
-    if (pid === null && addr === STAKEDAO_VAULT_MANAGER) {
-      for (const vault of siblingVaultAddrs) {
-        pushUnique(Object.freeze({
-          poolAddress: STAKEDAO_VAULT_MANAGER,
-          poolId: padAssetPoolId(vault),
-          poolNamespace: "contract-pool-id",
-          activity: POOL_ID_EVENT_ACTIVITY,
-        }));
-      }
-      continue;
-    }
-    if (
-      pid === null &&
-      !(t.activity?.on.includes("asset-scoped-pool") === true && t.activity.assets.length > 0) &&
-      (addr === BANCOR_V3_NETWORK || UNISWAP_V4_ASSET_SCOPED_HOOK_ADDRESSES.has(addr))
-    ) {
-      const NATIVE_ETH = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
-      const mapped = [tIn, tOut]
-        .map((tok) => (addr === BANCOR_V3_NETWORK && /^0x0{40}$/i.test(tok) ? NATIVE_ETH : tok))
-        .filter(nonZeroAddr);
-      const uniqAssets = [...new Set(mapped)].sort();
-      if (uniqAssets.length > 0) {
-        pushUnique(Object.freeze({
-          poolAddress: addr,
-          poolId: null,
-          activity: Object.freeze({
-            on: Object.freeze(["asset-scoped-pool"] as const),
-            assets: Object.freeze(uniqAssets),
-          }),
-        }));
-      }
-      continue;
-    }
-    pushUnique(t);
-  }
-  return Object.freeze(out);
-}
-
+/**
+ * Single source of truth for SQL pool refresh activity & extra pool touches,
+ * shared identically by Live (`buildSqlEdgeLiveProducer`) and Gate 4 acceptance tests.
+ * Consumes verified `edge-touch-bindings` directly without legacy touch-table rewrites.
+ */
 export function buildSqlRuntimeRefreshBindings(options: {
   readonly edges: readonly SqlPriceEdge[];
   readonly admittedEdgeIds?: { has(id: string): boolean };
@@ -535,7 +339,7 @@ export function buildSqlRuntimeRefreshBindings(options: {
     list.push(touch);
     m.set(id, list);
   };
-  const FLUID_LIQUIDITY = "0x52aa899454998be5b000ad077a46bbe360f4e497";
+  const registry = productionLogScopeRegistry();
   const NATIVE_ETH = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
   const nonZeroAddr = (a: string) => /^0x[0-9a-f]{40}$/i.test(a) && !/^0x0{40}$/i.test(a);
 
@@ -544,7 +348,10 @@ export function buildSqlRuntimeRefreshBindings(options: {
     const module = sqlSelectorModules.get(edge.selector);
     const overrideDef = options.selectorDefinitionsOverride?.get(edge.selector.toLowerCase());
     if (!overrideDef && (!module || !checkLeg(module))) continue;
-    const domain = overrideDef?.domain ?? module?.definition.domain;
+    const domain =
+      module?.definition.domain === "credit"
+        ? "credit"
+        : (overrideDef?.domain ?? module?.definition.domain);
     if (domain === "credit") {
       const id = edge.candidateInstanceKey;
       const sel = edge.selector.toLowerCase();
@@ -580,13 +387,15 @@ export function buildSqlRuntimeRefreshBindings(options: {
           on: Object.freeze(["call-target", "log-emitter", "asset-transfer-endpoint"] as const),
           assets: Object.freeze([tIn, tOut]),
         }));
-        if (nonZeroAddr(edge.poolAddress)) {
-          pushExtraTouch(id, { poolAddress: FLUID_LIQUIDITY, poolId: padAssetPoolId(edge.poolAddress) });
-        }
-        for (const tok of [tIn, tOut]) {
-          const fluidTok = /^0x0{40}$/i.test(tok) ? NATIVE_ETH : tok;
-          if (nonZeroAddr(fluidTok)) {
-            pushExtraTouch(id, { poolAddress: FLUID_LIQUIDITY, poolId: padAssetPoolId(fluidTok) });
+        for (const pairSingleton of registry.pairScopedSingletons) {
+          if (nonZeroAddr(edge.poolAddress)) {
+            pushExtraTouch(id, { poolAddress: pairSingleton, poolId: padAssetPoolId(edge.poolAddress) });
+          }
+          for (const tok of [tIn, tOut]) {
+            const fluidTok = /^0x0{40}$/i.test(tok) ? NATIVE_ETH : tok;
+            if (nonZeroAddr(fluidTok)) {
+              pushExtraTouch(id, { poolAddress: pairSingleton, poolId: padAssetPoolId(fluidTok) });
+            }
           }
         }
       }
@@ -600,7 +409,7 @@ export function buildSqlRuntimeRefreshBindings(options: {
         : edge.poolId === null && edge.poolNamespace === null,
       "source state differs from the SQL physical pool scope",
     );
-    if (edge.poolId === null && KNOWN_ASSET_SCOPED_POOL_ADDRESSES.has(edge.poolAddress.toLowerCase())) {
+    if (edge.poolId === null && registry.knownAssetScopedPools.has(edge.poolAddress.toLowerCase())) {
       const pairAssets = [edge.tokenIn.toLowerCase(), edge.tokenOut.toLowerCase()].filter(nonZeroAddr);
       if (pairAssets.length > 0) {
         sqlPoolActivity.set(
@@ -615,24 +424,7 @@ export function buildSqlRuntimeRefreshBindings(options: {
     }
     sqlPoolActivity.set(edge.candidateInstanceKey, Object.freeze({ on: state.on, assets: Object.freeze([edge.tokenIn, edge.tokenOut]) }));
   }
-  const baseExtraTouches = mergedExtraTouches ?? options.touchBindings?.sqlExtraPoolTouches ?? options.sqlExtraPoolTouches;
-  let finalExtraPoolTouches: ReadonlyMap<string, readonly SqlExtraPoolTouch[]> | undefined = baseExtraTouches;
-  if (baseExtraTouches && baseExtraTouches.size > 0) {
-    let normalizedMap: Map<string, readonly SqlExtraPoolTouch[]> | undefined;
-    for (const edge of options.edges) {
-      const k = edge.candidateInstanceKey;
-      if (options.admittedEdgeIds && !options.admittedEdgeIds.has(k)) continue;
-      const raw = baseExtraTouches.get(k);
-      if (!raw || raw.length === 0) continue;
-      const upgraded = normalizeExtraPoolTouchesForEdge(edge, raw);
-      if (upgraded !== null) {
-        if (!normalizedMap) normalizedMap = new Map(baseExtraTouches);
-        if (upgraded.length > 0) normalizedMap.set(k, upgraded);
-        else normalizedMap.delete(k);
-      }
-    }
-    if (normalizedMap) finalExtraPoolTouches = normalizedMap;
-  }
+  const finalExtraPoolTouches = mergedExtraTouches ?? options.touchBindings?.sqlExtraPoolTouches ?? options.sqlExtraPoolTouches;
   return {
     sqlPoolActivity,
     finalExtraPoolTouches,

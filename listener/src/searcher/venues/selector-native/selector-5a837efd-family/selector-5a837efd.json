@@ -24,7 +24,7 @@
     "discoveryRuleHash": "9b18d9b48e0c181b1fe31c318b6cfe6e8e3cc17621034bdf425e762951a9f7e1"
   },
   "oracleTouch": {
-    "format": "selector-oracle-touch/v1",
+    "format": "selector-touched/v1",
     "probes": [
       {
         "id": "kipseli-oracle-wallet-and-impl",

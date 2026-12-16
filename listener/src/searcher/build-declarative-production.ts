@@ -5,7 +5,11 @@ import { readSelectorDiscoveryRuleHash } from "./venues/selector-discovery-rule-
 import { isDeepStrictEqual } from "node:util";
 import { compileSelectorExecutionSource } from "./build-selector-execution-source.js";
 import type { FamilyDomain } from "./venues/adapter-family-plugin.js";
-import { selectorNativeFamilyId } from "./venues/selector-native-definition.js";
+import {
+  selectorNativeFamilyId,
+  validateSharedTouchedDocument,
+  type DeclarativeLogScopeContract,
+} from "./venues/selector-native-definition.js";
 import { selectorNativeFundingFamilyId } from "./venues/selector-native-funding-definition.js";
 import { selectorNativeCreditFamilyId } from "./venues/selector-native-credit-definition.js";
 import { normalizeSelectorFamilyDefinition } from "./venues/selector-family-definition.js";
@@ -178,6 +182,15 @@ export async function syncDeclarativeProductionEntries(input: {
   }
   const directories = await readdir(registry, { withFileTypes: true });
   const pendingIr=new Map<string,{bytes:string;missing:boolean}>();
+  const seenLogScopeOwners = new Map<string, string>();
+  const sharedTouchedPath = resolve(sourceRoot, "searcher/venues/shared-touched.json");
+  if (await regularIfPresent(sharedTouchedPath)) {
+    const sharedDoc = JSON.parse(await readFile(sharedTouchedPath, "utf8")) as unknown;
+    validateSharedTouchedDocument(sharedDoc);
+    for (const c of sharedDoc.logScopes) {
+      seenLogScopeOwners.set(c.address.toLowerCase(), "shared-touched.json");
+    }
+  }
   async function regularIfPresent(path:string) {
     try{await regular(path);return true;}
     catch(e){if((e as NodeJS.ErrnoException).code==="ENOENT")return false;throw e;}
@@ -187,9 +200,12 @@ export async function syncDeclarativeProductionEntries(input: {
     const definitionFile = resolve(registry, item.name, `${item.name.slice(0,-7)}.json`);
     const authorFile=resolve(dirname(definitionFile),"execution.source.json");
     const identityFile=resolve(dirname(definitionFile),"identity.source.json");
-    const oracleFile=resolve(dirname(definitionFile),"oracle.json");
+    const retiredOracleFile=resolve(dirname(definitionFile),"oracle.json");
+    const touchedFile=resolve(dirname(definitionFile),"touched.json");
+    if(await regularIfPresent(retiredOracleFile))
+      throw Error("retired oracle.json is forbidden; migrate to touched.json: "+retiredOracleFile);
     const hasIdentity=await regularIfPresent(identityFile);
-    const hasOracle=await regularIfPresent(oracleFile);
+    const hasTouched=await regularIfPresent(touchedFile);
     let document:unknown;
     if(await regularIfPresent(authorFile)){
       if(await regularIfPresent(resolve(dirname(definitionFile),"execution.binding.json")))
@@ -220,13 +236,15 @@ export async function syncDeclarativeProductionEntries(input: {
       }
       const ruleHash=await readSelectorDiscoveryRuleHash(pathToFileURL(dir+sep),pathToFileURL(resolve(root,"../scripts")+sep));
       const execSrc=JSON.parse(await readFile(authorFile,"utf8"));
+      const touchedSrc=hasTouched?JSON.parse(await readFile(touchedFile,"utf8")):null;
       const declaresOracle=Array.isArray(execSrc?.state?.on)&&execSrc.state.on.includes("oracle");
-      if(hasOracle!==declaresOracle)
-        throw Error("selector oracle.json presence differs from execution.source.json state.on 'oracle': "+dir);
+      const hasProbes=Boolean(touchedSrc&&typeof touchedSrc==="object"&&Array.isArray(touchedSrc.probes)&&touchedSrc.probes.length>0);
+      if(hasProbes!==declaresOracle)
+        throw Error("selector touched.json probes presence differs from execution.source.json state.on 'oracle': "+dir);
       const built=compileSelectorExecutionSource(execSrc,ruleHash,
         hasIdentity?JSON.parse(await readFile(identityFile,"utf8")):undefined,
         programSources,
-        hasOracle?JSON.parse(await readFile(oracleFile,"utf8")):null);
+        touchedSrc);
       if(item.name!=="selector-"+built.selector.slice(2)+"-family")throw Error("selector execution.source.json directory differs from selector");
       const present=await regularIfPresent(definitionFile);
       const existing=present?JSON.parse(await readFile(definitionFile,"utf8")):undefined;
@@ -245,7 +263,7 @@ export async function syncDeclarativeProductionEntries(input: {
       document=built;
     }else{
       if(hasIdentity)throw Error("identity.source.json requires its matching execution.source.json");
-      if(hasOracle)throw Error("oracle.json requires its matching execution.source.json with state.on 'oracle'");
+      if(hasTouched)throw Error("touched.json requires its matching execution.source.json");
       await regular(definitionFile);
       const rawDoc=JSON.parse(await readFile(definitionFile,"utf8"));
       if((rawDoc as any)?.domain==="claim"||Object.hasOwn((rawDoc??{}) as object,"claim"))
@@ -257,6 +275,17 @@ export async function syncDeclarativeProductionEntries(input: {
       if((rawDoc as any)?.directState||(rawDoc as any)?.programs?.some((p:any)=>p.type!==undefined))
         throw Error('source-owned generated programs cannot replace missing authored source files');
       document=rawDoc;
+    }
+    const docTouchedScopes = (document as { readonly touchedScopes?: { readonly logScopes?: readonly DeclarativeLogScopeContract[] } } | null)?.touchedScopes;
+    if (docTouchedScopes?.logScopes) {
+      for (const c of docTouchedScopes.logScopes) {
+        const addr = c.address.toLowerCase();
+        const prior = seenLogScopeOwners.get(addr);
+        if (prior) {
+          throw new Error(`duplicate declarative log-scope contract ${addr} across ${prior} and ${item.name}/touched.json`);
+        }
+        seenLogScopeOwners.set(addr, `${item.name}/touched.json`);
+      }
     }
     const entry = renderDeclarativeProductionEntry({ rootDirectory: root, productionDirectory: production,
       definitionFile, document });

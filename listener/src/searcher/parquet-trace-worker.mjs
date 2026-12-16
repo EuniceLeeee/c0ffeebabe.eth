@@ -1408,6 +1408,38 @@ export async function runTouchBindingsLeafWritesTask(task, workerInit = {}) {
     : new Set(String(compactTargets).split("\n").map((a) => a.trim().toLowerCase()).filter(Boolean));
   if (targets.size === 0) return { leafWrites: [] };
 
+  // EVM immutability proof: any `(target, selector)` already observed executing cleanly under `STATICCALL`
+  // (plus canonical read-only view selectors) cannot perform SSTORE/state mutation even when invoked via legacy `CALL`.
+  const CANONICAL_READ_ONLY_VIEW_SELECTORS = new Set([
+    "0x313ce567", // decimals()
+    "0x7284e416", // description()
+    "0x50d25bcd", // latestAnswer()
+    "0xfeaf968c", // latestRoundData()
+    "0x4c7afe60", // getPriceCap()
+    "0x671528d4", // isCapped()
+    "0x8198edbf", // getFeeRate(address)
+    "0x848cc303", // getFeeRate(address,address)
+  ]);
+  const provenStaticByTarget = new Map();
+  const rawStaticCompact = String(task.provenStaticSelectorsCompact ?? workerInit.provenStaticSelectorsCompact ?? "");
+  if (rawStaticCompact.length > 0) {
+    for (const line of rawStaticCompact.split("\n")) {
+      const colon = line.indexOf(":");
+      if (colon <= 0) continue;
+      const addr = line.slice(0, colon).trim().toLowerCase();
+      if (!addr) continue;
+      let selSet = provenStaticByTarget.get(addr);
+      if (!selSet) {
+        selSet = new Set();
+        provenStaticByTarget.set(addr, selSet);
+      }
+      for (const s of line.slice(colon + 1).split(",")) {
+        const clean = s.trim().toLowerCase();
+        if (clean.length === 10 && clean.startsWith("0x")) selSet.add(clean);
+      }
+    }
+  }
+
   const sql = expandExtAddrTableSql(task.duckdbSql, task, workerInit);
   const byTarget = new Map();
   await streamDuckDbJsonLines(duckdbBin, sql, (tx) => {
@@ -1427,6 +1459,8 @@ export async function runTouchBindingsLeafWritesTask(task, workerInit = {}) {
       if (inp.length < 10) continue;
       const to = String(f.to_address ?? "").toLowerCase();
       if (targets.has(to)) {
+        const callSel = inp.slice(0, 10).toLowerCase();
+        if (CANONICAL_READ_ONLY_VIEW_SELECTORS.has(callSel) || provenStaticByTarget.get(to)?.has(callSel)) continue;
         let paths = hitTargetPaths.get(to);
         if (!paths) {
           paths = [];

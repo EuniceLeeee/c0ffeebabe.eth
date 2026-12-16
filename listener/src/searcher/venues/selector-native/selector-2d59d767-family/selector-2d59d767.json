@@ -24,7 +24,7 @@
     "discoveryRuleHash": "7cd45664b2cda7baf01e80b123c57139804bf9108ccdcb78caed2e6c50676497"
   },
   "oracleTouch": {
-    "format": "selector-oracle-touch/v1",
+    "format": "selector-touched/v1",
     "probes": [
       {
         "id": "tectonic-pool-oracle-and-vaults",

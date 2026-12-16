@@ -2342,7 +2342,7 @@ test("Module 1: manifest input fingerprint skips unchanged rebuilds and detects 
   }
 });
 
-test("Module 2: loadUpstreamWitnessMap caches witness-index.ndjson.gz and oracle.json / single-file v2 families propagate through unified computeFamilyBundleSha256", async () => {
+test("Module 2: loadUpstreamWitnessMap caches witness-index.ndjson.gz and touched.json / single-file v2 families propagate through unified computeFamilyBundleSha256", async () => {
   const { computeFamilyBundleSha256 } = await import("../protocol-acceptance-guard-core.mjs");
   const { computeSelectorIncrementalFingerprints } = await import("../sql-incremental-merge.js");
   const dir = mkdtempSync(join(tmpdir(), "acc-mod2-"));
@@ -2418,7 +2418,7 @@ test("Module 2: loadUpstreamWitnessMap caches witness-index.ndjson.gz and oracle
     assert.equal(third.get(expectedKey)?.txHash, "0x" + "2".repeat(64));
     assert.equal(third.get(expectedKey)?.callPath, "0.2");
 
-    // Unified computeFamilyBundleSha256 covers single-file v2 families (no programs/ dir) AND oracle.json across all 3 callers.
+    // Unified computeFamilyBundleSha256 covers single-file v2 families (no programs/ dir) AND touched.json across all 3 callers.
     const fakeRepo = join(dir, "repo");
     const venuesDir = join(fakeRepo, "listener/src/searcher/venues/selector-native");
     const singleV2Dir = join(venuesDir, "selector-04e45aaf-family");
@@ -2427,15 +2427,15 @@ test("Module 2: loadUpstreamWitnessMap caches witness-index.ndjson.gz and oracle
       join(singleV2Dir, "selector-04e45aaf.json"),
       JSON.stringify({ format: "selector-family/v2", selector: "0x04e45aaf", domain: "swap", activation: { enabled: true, envKey: "ENV_04E45AAF" } }),
     );
-    writeFileSync(join(singleV2Dir, "oracle.json"), '{"format":"selector-oracle-touch/v1","probes":[]}\n');
+    writeFileSync(join(singleV2Dir, "touched.json"), '{"format":"selector-touched/v1","probes":[]}\n');
     const b0 = computeFamilyBundleSha256("0x04e45aaf", venuesDir);
     assert.equal(computeFamilySemanticDigest(singleV2Dir), b0);
     const p0 = computeFamilyPricingHash(singleV2Dir);
     const mockDef = { selector: "0x04e45aaf", signature: "function exactInputSingle(address)", domain: "swap", programs: [] } as any;
     const fp0 = computeSelectorIncrementalFingerprints([mockDef], fakeRepo).get("0x04e45aaf")!;
 
-    // Mutating oracle.json invalidates bundle hash, pricingHash, semanticDigest, AND incremental ledger discoverySha256!
-    writeFileSync(join(singleV2Dir, "oracle.json"), '{"format":"selector-oracle-touch/v1","probes":[{"id":"p1"}]}\n');
+    // Mutating touched.json invalidates bundle hash, pricingHash, semanticDigest, AND incremental ledger discoverySha256!
+    writeFileSync(join(singleV2Dir, "touched.json"), '{"format":"selector-touched/v1","probes":[{"id":"p1"}]}\n');
     const b1 = computeFamilyBundleSha256("0x04e45aaf", venuesDir);
     assert.notEqual(b1, b0);
     assert.equal(computeFamilySemanticDigest(singleV2Dir), b1);

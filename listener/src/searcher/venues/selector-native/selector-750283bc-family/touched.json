@@ -1,0 +1,190 @@
+{
+  "format": "selector-touched/v1",
+  "selector": "0x750283bc",
+  "logScopes": [
+    {
+      "address": "0xba1333333333a1ba1108e8412f11850a5c319ba9",
+      "scopeKind": "pool-id-address",
+      "idFormat": "address-word",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "topic-address-word",
+          "topicIndex": 1,
+          "events": [
+            "event Swap(address indexed pool, address indexed tokenIn, address indexed tokenOut, uint256 amountIn, uint256 amountOut, uint256 swapFeePercentage, uint256 swapFeeAmount)",
+            "event LiquidityAdded(address indexed pool, address indexed liquidityProvider, uint8 indexed kind, uint256 totalSupply, uint256[] amountsAddedRaw, uint256[] swapFeeAmountsRaw)",
+            "event LiquidityRemoved(address indexed pool, address indexed liquidityProvider, uint8 indexed kind, uint256 totalSupply, uint256[] amountsRemovedRaw, uint256[] swapFeeAmountsRaw)",
+            "event PoolInitialized(address indexed pool)",
+            "event PoolPausedStateChanged(address indexed pool, bool paused)",
+            "event PoolRecoveryModeStateChanged(address indexed pool, bool recoveryMode)",
+            "event SwapFeePercentageChanged(address indexed pool, uint256 swapFeePercentage)",
+            "event AggregateSwapFeePercentageChanged(address indexed pool, uint256 aggregateSwapFeePercentage)",
+            "event AggregateYieldFeePercentageChanged(address indexed pool, uint256 aggregateYieldFeePercentage)",
+            "event VaultAuxiliary(address indexed pool, bytes32 indexed label, bytes auxData)"
+          ],
+          "topics": [
+            "0xbc1561eeab9f40962e2fb827a7ff9c7cdb47a9d7c84caeefa4ed90e043842dad",
+            "0x94b979b6831a51293e2641426f97747feed46f17779fed9cd18d1ecefcfe92ef"
+          ]
+        },
+        {
+          "kind": "ignore",
+          "events": [
+            "event VaultBuffersInvested(address indexed wrappedToken, uint256 amountUnderlying, uint256 amountWrapped)",
+            "event LiquidityAddedToBuffer(address indexed wrappedToken, uint256 amountUnderlying, uint256 amountWrapped, bytes32 bufferBalances)",
+            "event LiquidityRemovedFromBuffer(address indexed wrappedToken, uint256 amountUnderlying, uint256 amountWrapped, bytes32 bufferBalances)",
+            "event Wrap(address indexed wrappedToken, uint256 depositedUnderlying, uint256 mintedShares, bytes32 bufferBalances)",
+            "event Unwrap(address indexed wrappedToken, uint256 burnedShares, uint256 withdrawnUnderlying, bytes32 bufferBalances)",
+            "event BufferSharesMinted(address indexed wrappedToken, address indexed to, uint256 issuedShares)",
+            "event BufferSharesBurned(address indexed wrappedToken, address indexed from, uint256 burnedShares)"
+          ],
+          "topics": [
+            "0xd1398bee19313d6bf672ccb116e51f4a1a947e91c757907f51fbb5b5e56c698f",
+            "0xa0175360a15bca328baf7ea85c7b784d58b222a50d0ce760b10dba336d226a61",
+            "0xe0629fe656e45ad7fd63a24b899da368690024c07043b88e57aee5095b1d3d02",
+            "0x300c7ca619eb846386aa0a6e5916ac2a41406448b0a2e99ba9ccafeb899015a5"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0xff00009c1a83ec25434522ef355b99e9a70000ff",
+      "scopeKind": "pool-id-address",
+      "idFormat": "address-word",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "topic-address-word",
+          "topicIndex": 1,
+          "events": [
+            "event Swap(address indexed pool, address indexed tokenIn, address indexed tokenOut, uint256 amountIn, uint256 amountOut, uint256 swapFeePercentage, uint256 swapFeeAmount)",
+            "event LiquidityAdded(address indexed pool, address indexed liquidityProvider, uint8 indexed kind, uint256 totalSupply, uint256[] amountsAddedRaw, uint256[] swapFeeAmountsRaw)",
+            "event LiquidityRemoved(address indexed pool, address indexed liquidityProvider, uint8 indexed kind, uint256 totalSupply, uint256[] amountsRemovedRaw, uint256[] swapFeeAmountsRaw)",
+            "event PoolInitialized(address indexed pool)",
+            "event PoolPausedStateChanged(address indexed pool, bool paused)",
+            "event PoolRecoveryModeStateChanged(address indexed pool, bool recoveryMode)",
+            "event SwapFeePercentageChanged(address indexed pool, uint256 swapFeePercentage)",
+            "event AggregateSwapFeePercentageChanged(address indexed pool, uint256 aggregateSwapFeePercentage)",
+            "event AggregateYieldFeePercentageChanged(address indexed pool, uint256 aggregateYieldFeePercentage)",
+            "event VaultAuxiliary(address indexed pool, bytes32 indexed label, bytes auxData)"
+          ],
+          "topics": [
+            "0xbc1561eeab9f40962e2fb827a7ff9c7cdb47a9d7c84caeefa4ed90e043842dad",
+            "0x94b979b6831a51293e2641426f97747feed46f17779fed9cd18d1ecefcfe92ef"
+          ]
+        },
+        {
+          "kind": "ignore",
+          "events": [
+            "event VaultBuffersInvested(address indexed wrappedToken, uint256 amountUnderlying, uint256 amountWrapped)",
+            "event LiquidityAddedToBuffer(address indexed wrappedToken, uint256 amountUnderlying, uint256 amountWrapped, bytes32 bufferBalances)",
+            "event LiquidityRemovedFromBuffer(address indexed wrappedToken, uint256 amountUnderlying, uint256 amountWrapped, bytes32 bufferBalances)",
+            "event Wrap(address indexed wrappedToken, uint256 depositedUnderlying, uint256 mintedShares, bytes32 bufferBalances)",
+            "event Unwrap(address indexed wrappedToken, uint256 burnedShares, uint256 withdrawnUnderlying, bytes32 bufferBalances)",
+            "event BufferSharesMinted(address indexed wrappedToken, address indexed to, uint256 issuedShares)",
+            "event BufferSharesBurned(address indexed wrappedToken, address indexed from, uint256 burnedShares)"
+          ],
+          "topics": [
+            "0xd1398bee19313d6bf672ccb116e51f4a1a947e91c757907f51fbb5b5e56c698f",
+            "0xa0175360a15bca328baf7ea85c7b784d58b222a50d0ce760b10dba336d226a61",
+            "0xe0629fe656e45ad7fd63a24b899da368690024c07043b88e57aee5095b1d3d02",
+            "0x300c7ca619eb846386aa0a6e5916ac2a41406448b0a2e99ba9ccafeb899015a5"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x955244edc797a1c1b04134b600f819ac23c76081",
+      "scopeKind": "pool-id-address",
+      "idFormat": "address-word",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "topic-address-word",
+          "topicIndex": 1,
+          "events": [
+            "event Swap(address indexed pool, address indexed tokenIn, address indexed tokenOut, uint256 amountIn, uint256 amountOut, uint256 swapFeePercentage, uint256 swapFeeAmount)",
+            "event LiquidityAdded(address indexed pool, address indexed liquidityProvider, uint8 indexed kind, uint256 totalSupply, uint256[] amountsAddedRaw, uint256[] swapFeeAmountsRaw)",
+            "event LiquidityRemoved(address indexed pool, address indexed liquidityProvider, uint8 indexed kind, uint256 totalSupply, uint256[] amountsRemovedRaw, uint256[] swapFeeAmountsRaw)",
+            "event PoolInitialized(address indexed pool)",
+            "event PoolPausedStateChanged(address indexed pool, bool paused)",
+            "event PoolRecoveryModeStateChanged(address indexed pool, bool recoveryMode)",
+            "event SwapFeePercentageChanged(address indexed pool, uint256 swapFeePercentage)",
+            "event AggregateSwapFeePercentageChanged(address indexed pool, uint256 aggregateSwapFeePercentage)",
+            "event AggregateYieldFeePercentageChanged(address indexed pool, uint256 aggregateYieldFeePercentage)",
+            "event VaultAuxiliary(address indexed pool, bytes32 indexed label, bytes auxData)"
+          ],
+          "topics": [
+            "0xbc1561eeab9f40962e2fb827a7ff9c7cdb47a9d7c84caeefa4ed90e043842dad",
+            "0x94b979b6831a51293e2641426f97747feed46f17779fed9cd18d1ecefcfe92ef"
+          ]
+        },
+        {
+          "kind": "ignore",
+          "events": [
+            "event VaultBuffersInvested(address indexed wrappedToken, uint256 amountUnderlying, uint256 amountWrapped)",
+            "event LiquidityAddedToBuffer(address indexed wrappedToken, uint256 amountUnderlying, uint256 amountWrapped, bytes32 bufferBalances)",
+            "event LiquidityRemovedFromBuffer(address indexed wrappedToken, uint256 amountUnderlying, uint256 amountWrapped, bytes32 bufferBalances)",
+            "event Wrap(address indexed wrappedToken, uint256 depositedUnderlying, uint256 mintedShares, bytes32 bufferBalances)",
+            "event Unwrap(address indexed wrappedToken, uint256 burnedShares, uint256 withdrawnUnderlying, bytes32 bufferBalances)",
+            "event BufferSharesMinted(address indexed wrappedToken, address indexed to, uint256 issuedShares)",
+            "event BufferSharesBurned(address indexed wrappedToken, address indexed from, uint256 burnedShares)"
+          ],
+          "topics": [
+            "0xd1398bee19313d6bf672ccb116e51f4a1a947e91c757907f51fbb5b5e56c698f",
+            "0xa0175360a15bca328baf7ea85c7b784d58b222a50d0ce760b10dba336d226a61",
+            "0xe0629fe656e45ad7fd63a24b899da368690024c07043b88e57aee5095b1d3d02",
+            "0x300c7ca619eb846386aa0a6e5916ac2a41406448b0a2e99ba9ccafeb899015a5"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x975435d633df71340d44df31563911d26592fad4",
+      "scopeKind": "pool-id-address",
+      "idFormat": "address-word",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "topic-address-word",
+          "topicIndex": 1,
+          "events": [
+            "event Swap(address indexed pool, address indexed tokenIn, address indexed tokenOut, uint256 amountIn, uint256 amountOut, uint256 swapFeePercentage, uint256 swapFeeAmount)",
+            "event LiquidityAdded(address indexed pool, address indexed liquidityProvider, uint8 indexed kind, uint256 totalSupply, uint256[] amountsAddedRaw, uint256[] swapFeeAmountsRaw)",
+            "event LiquidityRemoved(address indexed pool, address indexed liquidityProvider, uint8 indexed kind, uint256 totalSupply, uint256[] amountsRemovedRaw, uint256[] swapFeeAmountsRaw)",
+            "event PoolInitialized(address indexed pool)",
+            "event PoolPausedStateChanged(address indexed pool, bool paused)",
+            "event PoolRecoveryModeStateChanged(address indexed pool, bool recoveryMode)",
+            "event SwapFeePercentageChanged(address indexed pool, uint256 swapFeePercentage)",
+            "event AggregateSwapFeePercentageChanged(address indexed pool, uint256 aggregateSwapFeePercentage)",
+            "event AggregateYieldFeePercentageChanged(address indexed pool, uint256 aggregateYieldFeePercentage)",
+            "event VaultAuxiliary(address indexed pool, bytes32 indexed label, bytes auxData)"
+          ],
+          "topics": [
+            "0xbc1561eeab9f40962e2fb827a7ff9c7cdb47a9d7c84caeefa4ed90e043842dad",
+            "0x94b979b6831a51293e2641426f97747feed46f17779fed9cd18d1ecefcfe92ef"
+          ]
+        },
+        {
+          "kind": "ignore",
+          "events": [
+            "event VaultBuffersInvested(address indexed wrappedToken, uint256 amountUnderlying, uint256 amountWrapped)",
+            "event LiquidityAddedToBuffer(address indexed wrappedToken, uint256 amountUnderlying, uint256 amountWrapped, bytes32 bufferBalances)",
+            "event LiquidityRemovedFromBuffer(address indexed wrappedToken, uint256 amountUnderlying, uint256 amountWrapped, bytes32 bufferBalances)",
+            "event Wrap(address indexed wrappedToken, uint256 depositedUnderlying, uint256 mintedShares, bytes32 bufferBalances)",
+            "event Unwrap(address indexed wrappedToken, uint256 burnedShares, uint256 withdrawnUnderlying, bytes32 bufferBalances)",
+            "event BufferSharesMinted(address indexed wrappedToken, address indexed to, uint256 issuedShares)",
+            "event BufferSharesBurned(address indexed wrappedToken, address indexed from, uint256 burnedShares)"
+          ],
+          "topics": [
+            "0xd1398bee19313d6bf672ccb116e51f4a1a947e91c757907f51fbb5b5e56c698f",
+            "0xa0175360a15bca328baf7ea85c7b784d58b222a50d0ce760b10dba336d226a61",
+            "0xe0629fe656e45ad7fd63a24b899da368690024c07043b88e57aee5095b1d3d02",
+            "0x300c7ca619eb846386aa0a6e5916ac2a41406448b0a2e99ba9ccafeb899015a5"
+          ]
+        }
+      ]
+    }
+  ]
+}

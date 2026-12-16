@@ -9,6 +9,7 @@ import {
   type BotVmRuntimeCode,
 } from "../shared/executor/botvm-executor.js";
 import {
+  classifyRule43SliceOutcome,
   extractTxDirectHitPoolKeys,
   RULE43_MAX_SAMPLED_POOLS_PER_FAMILY,
   RULE43_MAX_WITNESS_TXS_PER_CONTRACT,
@@ -19,9 +20,17 @@ import {
   type Rule43CausalContractTarget,
   type Rule43CausalTargetFamilySlice,
   type Rule43FamilyContractOutcome,
+  type Rule43OutcomeStatus,
   type Rule43ProbeOutcome,
 } from "./parquet-edge-touch-bindings.js";
-import type { PoolActivityRule, PoolLogScopes } from "./pool-leg-refresh.js";
+import {
+  observePoolLegRefresh,
+  PoolLegRefreshIndex,
+  type PoolActivityRule,
+  type PoolLegBinding,
+  type PoolLogScopes,
+} from "./pool-leg-refresh.js";
+import type { SqlExtraPoolTouch } from "./sql-edge-live-producer.js";
 import type { OfflineContinuationSnapshot } from "./quoted-edge-funnel-gate.js";
 import { NodeInputFunding, type NodeFundingCache } from "./simulator/node-input-funding.js";
 import {
@@ -31,6 +40,7 @@ import {
 } from "./simulator/startup-prefix-batch-probe.js";
 import type { SqlPriceEdge } from "./sql-edge-price-index.js";
 import type { CanonicalSource } from "./venues/adapter-request-program.js";
+import { computeSharedTouchedEngineFingerprint } from "./venues/production-pool-log-scopes.js";
 import { RUNTIME_ERC20 } from "./venues/runtime-execution.js";
 import type { SelectorNativeExecutionDefinition } from "./venues/selector-native-definition.js";
 import { compileSqlTrialLegs } from "./venues/selector-native-sql-trial.js";
@@ -47,19 +57,22 @@ const RECORD_IFACE = new Interface([
 ]);
 const RECORD_HOP0_CALLDATA = getBytes(RECORD_IFACE.encodeFunctionData("record", [0n, 0n, 0n, 0n]));
 
-export const RULE43_CACHE_FORMAT = "rule4-causal-replay-cache/v1" as const;
-export const RULE43_CACHE_SCHEMA_VERSION = 1 as const;
+export const RULE43_CACHE_FORMAT = "rule4-causal-replay-cache/v2" as const;
+export const RULE43_CACHE_SCHEMA_VERSION = 2 as const;
 export const RULE43_ITEMS_PER_BATCH_CALL = 12;
 
 export interface CachedRule43Proof {
   readonly schemaVersion: typeof RULE43_CACHE_SCHEMA_VERSION;
   readonly contractAddress: string;
   readonly selector: string;
+  /** Covers `shared-touched.json` + generic log-scope & Rule 4.3 engine sources. */
+  readonly sharedTouchedFingerprint: string;
   /** Covers all semantic files under `selector-<hex>-family/` (invalidates when any family file changes). */
   readonly familySemanticDigest: string;
   /** Covers bound active edges, physical pool keys, and touch activity modes on `(contract, selector)`. */
   readonly bindingFingerprint: string;
-  readonly passed: boolean;
+  readonly status: "PASS";
+  readonly passed: true;
   readonly bestTxHash: string | null;
   readonly changedPools: number;
   readonly evaluatedPools: number;
@@ -392,6 +405,7 @@ function mergeStateOverrideRecords(
 export async function runRule43CausalPrecisionGate(input: {
   readonly targets: readonly Rule43CausalContractTarget[];
   readonly familySemanticDigestBySelector: ReadonlyMap<string, string>;
+  readonly sharedTouchedFingerprint?: string;
   readonly cacheFilePath?: string;
   readonly resolveCandidateTxs: Rule43CandidateTxResolverFn;
   readonly probeTx: Rule43ContractTxProbeFn;
@@ -402,6 +416,7 @@ export async function runRule43CausalPrecisionGate(input: {
 }): Promise<readonly Rule43FamilyContractOutcome[]> {
   const minChangeRatio = input.minChangeRatio ?? RULE43_MIN_CHANGE_RATIO;
   const maxValidTxs = input.maxWitnessTxsPerContract ?? RULE43_MAX_WITNESS_TXS_PER_CONTRACT;
+  const sharedTouchedFingerprint = input.sharedTouchedFingerprint ?? computeSharedTouchedEngineFingerprint();
   const cache: Record<string, CachedRule43Proof> = input.cacheFilePath
     ? readRule43CausalCache(input.cacheFilePath)
     : {};
@@ -424,7 +439,10 @@ export async function runRule43CausalPrecisionGate(input: {
       if (
         cached &&
         cached.schemaVersion === RULE43_CACHE_SCHEMA_VERSION &&
+        cached.status === "PASS" &&
         cached.passed === true &&
+        sharedTouchedFingerprint.length > 0 &&
+        cached.sharedTouchedFingerprint === sharedTouchedFingerprint &&
         semDigest.length > 0 &&
         cached.familySemanticDigest === semDigest &&
         cached.bindingFingerprint === slice.bindingFingerprint
@@ -438,6 +456,7 @@ export async function runRule43CausalPrecisionGate(input: {
           changeRatio: cached.evaluatedPools > 0 ? cached.changedPools / cached.evaluatedPools : null,
           sampledTxCount: cached.sampledTxCount,
           bestTxHash: cached.bestTxHash,
+          status: "PASS",
           passed: true,
           cached: true,
         });
@@ -461,8 +480,8 @@ export async function runRule43CausalPrecisionGate(input: {
     const { target, uncachedFamilies } = job;
     const txCandidates = await input.resolveCandidateTxs({ target });
     if (txCandidates.length === 0) {
-      // No observable witness tx for this contract: do not false-fail.
-      return uncachedFamilies.map((slice) => ({
+      // No observable witness tx for this contract: INCONCLUSIVE (NOT formal PASS, never cached).
+      const inconclusiveOutcomes: Rule43FamilyContractOutcome[] = uncachedFamilies.map((slice) => ({
         contractAddress: target.contractAddress,
         selector: slice.selector,
         totalPhysicalPools: slice.totalPhysicalPools,
@@ -471,8 +490,17 @@ export async function runRule43CausalPrecisionGate(input: {
         changeRatio: null,
         sampledTxCount: 0,
         bestTxHash: null,
-        passed: true,
+        status: "INCONCLUSIVE",
+        passed: false,
       }));
+      if (input.log) {
+        for (const o of inconclusiveOutcomes) {
+          input.log(
+            `[accept/gate4.3] ${o.selector} contract=${o.contractAddress} pools=${o.totalPhysicalPools} changed=0/0 (n/a) txs=0 status=INCONCLUSIVE tx=n/a`,
+          );
+        }
+      }
+      return inconclusiveOutcomes;
     }
 
     type BestFamilyTrack = {
@@ -482,7 +510,7 @@ export async function runRule43CausalPrecisionGate(input: {
       changeRatio: number | null;
       bestTxHash: string | null;
       validTxCount: number;
-      passed: boolean | null;
+      status: Rule43OutcomeStatus;
     };
     const trackBySelector = new Map<string, BestFamilyTrack>();
     for (const slice of uncachedFamilies) {
@@ -493,14 +521,14 @@ export async function runRule43CausalPrecisionGate(input: {
         changeRatio: null,
         bestTxHash: null,
         validTxCount: 0,
-        passed: null,
+        status: "INCONCLUSIVE",
       });
     }
 
     let validEvaluatedTxs = 0;
     for (const txHash of txCandidates) {
       const stillPending = [...trackBySelector.values()]
-        .filter((t) => t.passed !== true)
+        .filter((t) => t.status !== "PASS")
         .map((t) => t.slice);
       if (stillPending.length === 0 || validEvaluatedTxs >= maxValidTxs) break;
 
@@ -520,6 +548,12 @@ export async function runRule43CausalPrecisionGate(input: {
         anyFamilyEvaluated = true;
         const track = trackBySelector.get(slice.selector)!;
         track.validTxCount += 1;
+        const classified = classifyRule43SliceOutcome({
+          evaluated: score.evaluated,
+          changed: score.changed,
+          sampledTxCount: track.validTxCount,
+          minChangeRatio,
+        });
         if (
           track.changeRatio === null ||
           score.changeRatio > track.changeRatio ||
@@ -529,7 +563,7 @@ export async function runRule43CausalPrecisionGate(input: {
           track.changedPools = score.changed;
           track.changeRatio = score.changeRatio;
           track.bestTxHash = probeRes.txHash;
-          track.passed = score.passed;
+          track.status = classified.status;
         }
       }
       if (anyFamilyEvaluated) {
@@ -542,13 +576,19 @@ export async function runRule43CausalPrecisionGate(input: {
       const sel = track.slice.selector;
       const semDigest = input.familySemanticDigestBySelector.get(sel) ?? "";
       const cKey = rule43CacheKey(target.contractAddress, sel);
-      if (track.passed === false) {
+      const finalClassification = classifyRule43SliceOutcome({
+        evaluated: track.evaluatedPools,
+        changed: track.changedPools,
+        sampledTxCount: track.validTxCount,
+        minChangeRatio,
+      });
+      if (finalClassification.status === "FAIL") {
         // Delete any stale passing entry so failing families always re-test until fixed.
         if (cache[cKey]) {
           delete cache[cKey];
           cacheDirty = true;
         }
-        const pct = ((track.changeRatio ?? 0) * 100).toFixed(1);
+        const pct = ((finalClassification.changeRatio ?? 0) * 100).toFixed(1);
         const failureReason = `Rule 4.3 FAIL (CAUSAL_TOUCH_NO_OP_FANOUT): unscoped shared contract ${target.contractAddress} woke ${track.slice.totalPhysicalPools} physical pools in ${sel}, but only ${track.changedPools}/${track.evaluatedPools} (${pct}%) sampled indirect pools changed quote across ${track.validTxCount} tx(s) (tx=${track.bestTxHash?.slice(0, 14) ?? "n/a"}...)`;
         jobOutcomes.push({
           contractAddress: target.contractAddress,
@@ -556,21 +596,24 @@ export async function runRule43CausalPrecisionGate(input: {
           totalPhysicalPools: track.slice.totalPhysicalPools,
           evaluatedPools: track.evaluatedPools,
           changedPools: track.changedPools,
-          changeRatio: track.changeRatio,
+          changeRatio: finalClassification.changeRatio,
           sampledTxCount: track.validTxCount,
           bestTxHash: track.bestTxHash,
+          status: "FAIL",
           passed: false,
           failureReason,
         });
-      } else {
-        // Passed (or inconclusive with 0 probeable indirect pools): only cache proven passing evaluations!
-        if (track.passed === true && track.evaluatedPools > 0 && semDigest.length > 0) {
+      } else if (finalClassification.status === "PASS") {
+        // Only proven PASS outcomes are eligible for permanent disk cache.
+        if (track.evaluatedPools > 0 && semDigest.length > 0 && sharedTouchedFingerprint.length > 0) {
           cache[cKey] = {
             schemaVersion: RULE43_CACHE_SCHEMA_VERSION,
             contractAddress: target.contractAddress,
             selector: sel,
+            sharedTouchedFingerprint,
             familySemanticDigest: semDigest,
             bindingFingerprint: track.slice.bindingFingerprint,
+            status: "PASS",
             passed: true,
             bestTxHash: track.bestTxHash,
             changedPools: track.changedPools,
@@ -586,10 +629,29 @@ export async function runRule43CausalPrecisionGate(input: {
           totalPhysicalPools: track.slice.totalPhysicalPools,
           evaluatedPools: track.evaluatedPools,
           changedPools: track.changedPools,
-          changeRatio: track.changeRatio,
+          changeRatio: finalClassification.changeRatio,
           sampledTxCount: track.validTxCount,
           bestTxHash: track.bestTxHash,
+          status: "PASS",
           passed: true,
+        });
+      } else {
+        // INCONCLUSIVE (0 usable txs or 0/1 indirect sample): NOT formal PASS, NEVER cached!
+        if (cache[cKey]) {
+          delete cache[cKey];
+          cacheDirty = true;
+        }
+        jobOutcomes.push({
+          contractAddress: target.contractAddress,
+          selector: sel,
+          totalPhysicalPools: track.slice.totalPhysicalPools,
+          evaluatedPools: track.evaluatedPools,
+          changedPools: track.changedPools,
+          changeRatio: finalClassification.changeRatio,
+          sampledTxCount: track.validTxCount,
+          bestTxHash: track.bestTxHash,
+          status: "INCONCLUSIVE",
+          passed: false,
         });
       }
     }
@@ -598,12 +660,18 @@ export async function runRule43CausalPrecisionGate(input: {
       for (const o of jobOutcomes) {
         const pctStr = o.changeRatio === null ? "n/a" : `${(o.changeRatio * 100).toFixed(1)}%`;
         input.log(
-          `[accept/gate4.3] ${o.selector} contract=${o.contractAddress} pools=${o.totalPhysicalPools} changed=${o.changedPools}/${o.evaluatedPools} (${pctStr}) txs=${o.sampledTxCount} status=${o.passed ? "PASS" : "FAIL"} tx=${o.bestTxHash?.slice(0, 14) ?? "n/a"}`,
+          `[accept/gate4.3] ${o.selector} contract=${o.contractAddress} pools=${o.totalPhysicalPools} changed=${o.changedPools}/${o.evaluatedPools} (${pctStr}) txs=${o.sampledTxCount} status=${o.status} tx=${o.bestTxHash?.slice(0, 14) ?? "n/a"}`,
         );
       }
     }
     return jobOutcomes;
   };
+
+  if (input.log && (pendingJobs.length > 0 || outcomes.length > 0)) {
+    input.log(
+      `[accept/gate4.3] Evaluating ${pendingJobs.length} uncached shared-contract target(s) (${outcomes.length} family proof(s) hit permanent cache)...`,
+    );
+  }
 
   const maxConcurrency = Math.max(1, input.maxConcurrency ?? 3);
   let nextIdx = 0;
@@ -640,6 +708,7 @@ export function createRpcRule43CausalProbers(input: {
   readonly activeEdges: readonly SqlPriceEdge[];
   readonly edgeProgramKeyByEdgeId: ReadonlyMap<string, string | undefined>;
   readonly primaryPoolActivity: ReadonlyMap<string, PoolActivityRule>;
+  readonly runtimeExtraPoolTouches?: ReadonlyMap<string, readonly SqlExtraPoolTouch[]>;
   readonly poolLogScopes: PoolLogScopes;
   readonly selectorDefinitions: ReadonlyMap<string, SelectorNativeExecutionDefinition>;
   readonly continuation: OfflineContinuationSnapshot;
@@ -736,7 +805,7 @@ export function createRpcRule43CausalProbers(input: {
       }
     }
     if (pool.length === 0) return [];
-    const recentPool = pool.slice(0, 12);
+    const recentPool = pool.slice(0, 16);
     return selectWitnessCandidates({
       candidates: recentPool,
       getTxHash: (h) => h,
@@ -745,8 +814,8 @@ export function createRpcRule43CausalProbers(input: {
       txIndexCache: input.txIndexCache,
       lookupTxIndices: input.lookupTxIndices,
       isRateLimitError: input.isRateLimitError,
-      poolSize: 12,
-      maxCandidates: 4,
+      poolSize: 16,
+      maxCandidates: 8,
     });
   };
 
@@ -769,10 +838,58 @@ export function createRpcRule43CausalProbers(input: {
     if (!loaded.ok) return emptyRes(loaded.reason);
     const { tx, receipt } = loaded;
     const cLower = target.contractAddress.toLowerCase();
-    const contractTouchedInTx =
-      tx.to?.toLowerCase() === cLower ||
-      receipt.logs.some((l) => l.address.toLowerCase() === cLower);
-    if (!contractTouchedInTx) return emptyRes("contract not touched in tx_k receipt");
+    const contractLogs = receipt.logs.filter((l) => l.address.toLowerCase() === cLower);
+    const contractIsTxTo = tx.to?.toLowerCase() === cLower;
+    if (!contractIsTxTo && contractLogs.length === 0) {
+      return emptyRes("contract not touched in tx_k receipt");
+    }
+
+    // Live-parity wake filter: evaluate `tx_k` through the exact production `observePoolLegRefresh`
+    // (`poolLogScopes` + `isNonPriceErc20EmitterLog`) for `cLower`'s bindings. If Live itself suppresses
+    // every log emitted by `cLower` in `tx_k` (e.g. peer-to-peer ERC-20 Transfer/Approval or a registered
+    // non-price routine event returning `[]`), `tx_k` causes 0 wakes in Live and must be skipped.
+    const cBindings: PoolLegBinding[] = [];
+    for (const slice of pendingFamilies) {
+      for (const edge of slice.boundEdges) {
+        const extras = input.runtimeExtraPoolTouches?.get(edge.candidateInstanceKey) ?? [];
+        const matchingExtra = extras.find(
+          (ex) =>
+            ex.poolAddress.toLowerCase() === cLower &&
+            ex.poolId == null &&
+            !ex.activity?.on.includes("asset-scoped-pool"),
+        );
+        cBindings.push({
+          legId: edge.candidateInstanceKey,
+          stateKey: edge.candidateInstanceKey,
+          poolAddress: cLower,
+          poolId: null,
+          poolNamespace: null,
+          activity: matchingExtra?.activity ?? { on: ["call-target", "log-emitter"], assets: [] },
+        });
+      }
+    }
+    const cRefreshIndex = new PoolLegRefreshIndex(cBindings);
+    const wokenByContractEdgeIds = new Set<string>();
+    if (contractIsTxTo) {
+      const hit = observePoolLegRefresh(cRefreshIndex, { kind: "call", target: cLower }, input.poolLogScopes);
+      for (const id of hit.legIds) wokenByContractEdgeIds.add(id);
+    }
+    for (const l of contractLogs) {
+      const hit = observePoolLegRefresh(
+        cRefreshIndex,
+        {
+          kind: "log",
+          address: cLower,
+          topics: l.topics.map((t) => t.toLowerCase()),
+          data: l.data,
+        },
+        input.poolLogScopes,
+      );
+      for (const id of hit.legIds) wokenByContractEdgeIds.add(id);
+    }
+    if (wokenByContractEdgeIds.size === 0) {
+      return emptyRes("tx_k did not wake any bound edges under live observePoolLegRefresh");
+    }
 
     const blk = await getFullBlockCached(receipt.blockNumber);
     if (!blk || typeof blk.parentHash !== "string" || !/^0x[0-9a-f]{64}$/i.test(blk.parentHash)) {
@@ -807,8 +924,9 @@ export function createRpcRule43CausalProbers(input: {
     const uniqueEdges: SqlPriceEdge[] = [];
     const seenEdgeIds = new Set<string>();
     for (const slice of pendingFamilies) {
+      const wokenSliceEdges = slice.boundEdges.filter((e) => wokenByContractEdgeIds.has(e.candidateInstanceKey));
       const sampled = sampleIndirectEdgesForRule43(
-        slice.boundEdges,
+        wokenSliceEdges,
         directHitPoolKeys,
         RULE43_MAX_SAMPLED_POOLS_PER_FAMILY,
       );

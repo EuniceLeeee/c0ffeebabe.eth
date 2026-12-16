@@ -24,7 +24,7 @@
     "discoveryRuleHash": "15a5406ba4869b46be6b444b01662a9b678f2727c768c8cf238fe3f9ca8ab437"
   },
   "oracleTouch": {
-    "format": "selector-oracle-touch/v1",
+    "format": "selector-touched/v1",
     "probes": [
       {
         "id": "clear-reserve-oracle-and-base",

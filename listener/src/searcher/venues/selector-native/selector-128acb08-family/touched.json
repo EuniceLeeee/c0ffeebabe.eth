@@ -1,0 +1,118 @@
+{
+  "format": "selector-touched/v1",
+  "selector": "0x128acb08",
+  "logScopes": [
+    {
+      "address": "0x27d5eb73e7406675f6b0cbd037490ec3dba935a4",
+      "scopeKind": "pool-id-address",
+      "idFormat": "address-word",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "topic-address-word",
+          "topicIndex": 1,
+          "topics": [
+            "0x5c73ddc351c7ef1a1d2bbdfe988e7d72c92a8d41570c1803a0fe5ca2318de58d",
+            "0x292fe97c765af1c3b9ce9afa48b03f9bfe66dd74f32779dd2bf9117db8ba4e10",
+            "0x355534dda67cb84d3c4faf04c597661ca0b35490f4b43ca03a494d76413eae81",
+            "0x8ea8810df67e8c73157864f9f1d80dc5c4aa7939eb2020b37a71bc3bdee0c8aa",
+            "0xdd89926a8519f6ee27cba95431b9172e51626a81c88ddf3b4bca4e9f6c407ec2"
+          ]
+        },
+        {
+          "kind": "ignore",
+          "topics": [
+            "0x8be0079c531659141344cd1fd0a4f28419497f9722a3daafe3b4186f6b6457e0",
+            "0x38d16b8cac22d99fc7c124b9cd0de2d3fa1faef420bfe791d8c362d765e22700",
+            "0x9c568957dcf4c1c78cb0147ff9622149fbe927e299c00143564a49089d4758bf"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x382409fad8503fbcdbb27a4211551fa03e884078",
+      "scopeKind": "pool-id-address",
+      "idFormat": "address-word",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "topic-address-word",
+          "topicIndex": 1,
+          "topics": [
+            "0x2fc4875070bf2f61f7192e9e3710c8c8e3738c1a7ec632e3cbc591fc1242051a",
+            "0x9acaadd0523552411c0e34a0160b98573211a163d69962b54a3786be27542f7a",
+            "0x71f7a61470b5fb5936902836e43304ff5f9381c50b7225094c3769cd266f528d",
+            "0x200f3718e1e8084712cc23b019926e472f5641917142a11a3a352198faab68af"
+          ]
+        },
+        {
+          "kind": "ignore",
+          "topics": [
+            "0x967eb0f3f796dd1b987421dfd51e07249e14d56147fbfd82c2642dda0441d6ec",
+            "0x9712a51ea526989599b0bcba7b8c63cf1344563bbb680b8dc5f7b8df23e032e9",
+            "0x27d4634c833b7622a0acddbf7f746183625f105945e95c723ad1d5a9f2a0b6fc",
+            "0xb13b0fcaf992c63a38992e4eeb65a542452c8366b7d9d8d7ca306ee1293dc2ba",
+            "0x18e2dd8d16e554867bd95c7360ff8bf0621600fd675cdce260e331d6cc0c3714",
+            "0x7f0f724aaa703a548d200d972bf68c87be6aed220b3908c5be06319e701d1676",
+            "0x3eceb37bbbe991496152525e63e7675c6236780f8d32daa08c50b80f7c49b5c8",
+            "0x712369dba77e7931b9ec3bd57319108256b9f79ea5b5255122e3c06117421593",
+            "0x2f8788117e7eff1d82e926ec794901d17c78024a50270940304540a733656f0d",
+            "0xbd79b86ffe0ab8e8776151514217cd7cacd52c909f66475c3af44e129f0b00ff",
+            "0xf6391f5c32d9c69d2a47ea670b442974b53935d1edc7fd64eb21e047a839171b",
+            "0x2cc9c94d57cce6a79bc4bc58b8bd2991afe7a0a59d4a8639d917c73486f5c98d"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0xf437f62053acb121665b8fdbfea8f214fb8e589d",
+      "scopeKind": "pool-id-address",
+      "idFormat": "address-word",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "topic-address-word",
+          "topicIndex": 1,
+          "topics": [
+            "0x0548dd0ba0714e5cad33d9c2aa99abc34a04416dc8cc7ae145c7bd7bdca6a117"
+          ]
+        },
+        {
+          "kind": "ignore",
+          "topics": [
+            "0x8be0079c531659141344cd1fd0a4f28419497f9722a3daafe3b4186f6b6457e0",
+            "0x2f8788117e7eff1d82e926ec794901d17c78024a50270940304540a733656f0d",
+            "0xf6391f5c32d9c69d2a47ea670b442974b53935d1edc7fd64eb21e047a839171b",
+            "0xbd79b86ffe0ab8e8776151514217cd7cacd52c909f66475c3af44e129f0b00ff",
+            "0x48d76a000cfbee1d96fdf362529f4acd7df000e201319bab27f019ec504f80b6",
+            "0x750db49b6ea7a6484614ced5ba6432c72df3023ac183fc9b92c3111a6dd559f9",
+            "0xe6024c43b25f4d45650ee10add05ca5b4c6c58717f34d0e006c28a87b9daa1a5",
+            "0xf3573e16523a33a64cb285ceccfdd62d1097390275c513bb31ca3fe1123577c5"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x0575b823c22585f1828bbc133d5e522a8499165c",
+      "scopeKind": "pool-id-address",
+      "idFormat": "address-word",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "topic-address-word",
+          "topicIndex": 1,
+          "topics": [
+            "0x4859474e3da3615295b4d1f6e4bee400f37c5c8b1c289fc230e1604a7c81220a"
+          ]
+        },
+        {
+          "kind": "ignore",
+          "topics": [
+            "0x8be0079c531659141344cd1fd0a4f28419497f9722a3daafe3b4186f6b6457e0",
+            "0x3d6d689a4f8f888adb43e38b2097e7bf428cec3a2ab972aca652327c1ba461a3"
+          ]
+        }
+      ]
+    }
+  ]
+}

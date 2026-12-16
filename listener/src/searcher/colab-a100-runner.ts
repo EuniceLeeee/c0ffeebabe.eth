@@ -1964,6 +1964,27 @@ async function executeDqlJobOnActiveState(
           const jobAbort = new AbortController();
           let wakeReplenisher: (() => void) | null = null;
           const dynamicWorkerPromises: Promise<void>[] = [];
+          const idleWorkerWaiters = new Set<() => void>();
+          const wakeIdleWorkers = () => {
+            if (idleWorkerWaiters.size === 0) return;
+            const waiters = [...idleWorkerWaiters];
+            idleWorkerWaiters.clear();
+            for (const w of waiters) w();
+          };
+          const waitForWorkOrDone = (): Promise<void> =>
+            new Promise<void>((resolve) => {
+              if (remainingUnits <= 0 || fatalError !== null || jobAbort.signal.aborted) {
+                resolve();
+                return;
+              }
+              const done = () => {
+                idleWorkerWaiters.delete(done);
+                jobAbort.signal.removeEventListener("abort", done);
+                resolve();
+              };
+              idleWorkerWaiters.add(done);
+              jobAbort.signal.addEventListener("abort", done, { once: true });
+            });
 
           const popOwnUnit = (slotIdx: number): { unit: WorkUnit; uIdx: number } | null => {
             if (slotIdx >= 0 && slotIdx < slotQueues.length && slotQueues[slotIdx]!.length > 0) {
@@ -1994,15 +2015,21 @@ async function executeDqlJobOnActiveState(
           };
 
           const consumeQueueOnSession = async (sessName: string, affinitySlot = -1): Promise<void> => {
-            while (remainingUnits > 0 && fatalError === null) {
+            while (remainingUnits > 0 && fatalError === null && !jobAbort.signal.aborted) {
               let claimed = popOwnUnit(affinitySlot);
               if (!claimed) {
                 // Yield one microtask so every peer slot claims its own head unit first before any work-stealing
                 await Promise.resolve();
-                if (remainingUnits <= 0 || fatalError !== null) break;
+                if (remainingUnits <= 0 || fatalError !== null || jobAbort.signal.aborted) break;
                 claimed = popOwnUnit(affinitySlot) ?? stealWaitingUnit();
               }
-              if (!claimed) break;
+              if (!claimed) {
+                // Keep healthy idle workers alive while peers still have in-flight units:
+                // if a peer fails and requeues the final unit onto overflowQueue, an idle
+                // healthy worker must wake up and run it instead of all workers exiting early.
+                await waitForWorkOrDone();
+                continue;
+              }
               const { unit, uIdx } = claimed;
               const attempt = (unitAttempts.get(unit.unitKey) ?? 0) + 1;
               unitAttempts.set(unit.unitKey, attempt);
@@ -2036,6 +2063,10 @@ async function executeDqlJobOnActiveState(
                 } else {
                   commitStageResult(unit.stageIdx, resEnv);
                 }
+                if (remainingUnits === 0) {
+                  jobAbort.abort();
+                  wakeIdleWorkers();
+                }
               } catch (err) {
                 if (attempt < 2 && activeHealthySet.size > 1) {
                   activeHealthySet.delete(sessName);
@@ -2049,16 +2080,19 @@ async function executeDqlJobOnActiveState(
                   console.error(
                     `[colab-a100] session '${sessName}' failed unit=${unit.unitKey}; retiring session and requeueing onto remaining ${activeHealthySet.size} session(s)...`,
                   );
+                  wakeIdleWorkers();
                   wakeReplenisher?.();
                   break;
                 }
                 fatalError = err;
                 jobAbort.abort();
+                wakeIdleWorkers();
                 break;
               }
             }
             if (remainingUnits === 0) {
               jobAbort.abort();
+              wakeIdleWorkers();
             }
           };
 

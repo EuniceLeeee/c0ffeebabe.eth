@@ -24,7 +24,7 @@
     "discoveryRuleHash": "a1135d7566540db842390969bc4b89c6628c7747a1aba33206ebf00f66861028"
   },
   "oracleTouch": {
-    "format": "selector-oracle-touch/v1",
+    "format": "selector-touched/v1",
     "probes": [
       {
         "id": "dollar-store-price-feeds",

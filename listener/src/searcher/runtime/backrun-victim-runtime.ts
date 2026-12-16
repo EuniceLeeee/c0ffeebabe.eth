@@ -837,13 +837,12 @@ export function buildVerifiedCallTargetIndex(
     }
   }
   for (const [id, touches] of producer.touchBindings?.sqlExtraPoolTouches ?? []) {
-    const isOracleEdge = oracleEdgeIds.has(id);
     for (const t of touches) {
       const on = t.activity?.on;
       if (
         t.poolId == null &&
         on?.includes("call-target") &&
-        (on.includes("oracle") || on.every((k) => k === "call-target") || isOracleEdge)
+        (on.includes("oracle") || on.every((k) => k === "call-target"))
       ) {
         add(t.poolAddress, id);
       }
