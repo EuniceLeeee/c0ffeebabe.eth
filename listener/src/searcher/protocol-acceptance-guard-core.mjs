@@ -13,6 +13,7 @@ export const ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT = 85;
 export const CLAIM_ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT = 75;
 export const ACCEPTANCE_GATE2_MIN_QUOTED_PCT = 85;
 export const CLAIM_ACCEPTANCE_SCHEMA_VERSION = 2;
+export const ACCEPTANCE_CAPABILITY_MANIFEST_VERSION = 1;
 
 const sha256Bytes = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const sha256Json = (value) => sha256Bytes(Buffer.from(JSON.stringify(value), "utf8"));
@@ -920,5 +921,260 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
     infraSelectors: Object.freeze(infraSelectors),
     activeProgramsBySelector: Object.freeze(activeProgramsBySelector),
     standbyProgramsBySelector: Object.freeze(standbyProgramsBySelector),
+  });
+}
+
+const CAPABILITY_RELATIVE_IMPORT_RE =
+  /(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["'](\.[^"']+)["']|import\(\s*["'](\.[^"']+)["']\s*\)/g;
+
+const CAPABILITY_SEED_FILES = Object.freeze({
+  compiler: Object.freeze([
+    "searcher/venues/declarative-execution.ts",
+    "searcher/venues/declarative-immutable-topology.ts",
+    "searcher/venues/selector-source-issued-route.ts",
+    "searcher/execution/execution-leg-session.ts",
+    "adapters/runtime-amount-program.ts",
+  ]),
+  optimizationPolicy: Object.freeze([
+    "searcher/execution/execution-leg-policy.ts",
+  ]),
+  lowering: Object.freeze([
+    "searcher/simulator/final-sim-lowering.ts",
+    "shared/executor/botvm-static-lowering.ts",
+    "shared/executor/botvm-execution-optimizer.ts",
+  ]),
+  settlement: Object.freeze([
+    "searcher/execution/execution-settlement.ts",
+    "shared/submission-fees.ts",
+    "shared/coinbase-bribe.ts",
+  ]),
+  sizing: Object.freeze([
+    "searcher/simulator/sim-amount-search.ts",
+    "searcher/simulator/solver-batch-probe.ts",
+    "searcher/solver/solver.ts",
+  ]),
+  touch: Object.freeze([
+    "searcher/blockscan-touched-state.ts",
+    "searcher/backrun/victim-touch.ts",
+    "searcher/parquet-edge-touch-bindings.ts",
+  ]),
+  pricing: Object.freeze([
+    "searcher/live-sql-pricing-admission.ts",
+    "searcher/blockscan-effective-mid.ts",
+    "searcher/sql-startup-price-input.ts",
+    "searcher/sql-startup-price-sessions.ts",
+  ]),
+});
+
+const CAPABILITY_ALLOWED_TRANSITIVE_PREFIXES = Object.freeze({
+  compiler: Object.freeze([
+    "searcher/venues/declarative-",
+    "searcher/venues/selector-source-issued-route",
+    "searcher/execution/execution-leg-",
+    "adapters/runtime-amount-",
+  ]),
+  optimizationPolicy: Object.freeze([
+    "searcher/execution/execution-leg-policy",
+  ]),
+  lowering: Object.freeze([
+    "searcher/simulator/final-sim-lowering",
+    "shared/executor/botvm-static-lowering",
+    "shared/executor/botvm-execution-optimizer",
+  ]),
+  settlement: Object.freeze([
+    "searcher/execution/execution-settlement",
+    "shared/submission-fees",
+    "shared/coinbase-bribe",
+  ]),
+  sizing: Object.freeze([
+    "searcher/simulator/sim-amount-",
+    "searcher/simulator/solver-batch-probe",
+    "searcher/solver/",
+  ]),
+  touch: Object.freeze([
+    "searcher/blockscan-touched-state",
+    "searcher/backrun/victim-touch",
+    "searcher/parquet-edge-touch-bindings",
+  ]),
+  pricing: Object.freeze([
+    "searcher/live-sql-pricing-admission",
+    "searcher/blockscan-effective-mid",
+    "searcher/sql-startup-price-",
+  ]),
+});
+
+function resolveRelativeSourceImport(fromFile, specifier, srcRoot) {
+  const base = resolve(dirname(fromFile), specifier);
+  const candidates = [];
+  if (/\.(?:js|mjs|cjs)$/i.test(base)) {
+    const stem = base.replace(/\.(?:js|mjs|cjs)$/i, "");
+    candidates.push(`${stem}.ts`, `${stem}.mts`, `${stem}.mjs`, `${stem}.js`);
+  } else {
+    candidates.push(`${base}.ts`, `${base}.mts`, `${base}.mjs`, `${base}.js`, base);
+  }
+  for (const cand of candidates) {
+    if (!existsSync(cand)) continue;
+    const rel = relative(srcRoot, cand).replace(/\\/g, "/");
+    if (!rel.startsWith("..") && !rel.includes("/test/") && !/\.(?:test|spec)\./.test(rel)) {
+      return { abs: cand, rel };
+    }
+  }
+  return null;
+}
+
+function collectCapabilityClosure(srcRoot, capabilityName) {
+  const seeds = CAPABILITY_SEED_FILES[capabilityName] ?? [];
+  const allowedPrefixes = CAPABILITY_ALLOWED_TRANSITIVE_PREFIXES[capabilityName] ?? [];
+  const visited = new Map();
+  const queue = [];
+
+  for (const rel of seeds) {
+    const abs = resolve(srcRoot, rel);
+    if (existsSync(abs)) {
+      visited.set(rel, abs);
+      queue.push({ abs, rel });
+    }
+  }
+
+  while (queue.length > 0) {
+    const { abs } = queue.shift();
+    let content;
+    try {
+      content = readFileSync(abs, "utf8");
+    } catch {
+      continue;
+    }
+    CAPABILITY_RELATIVE_IMPORT_RE.lastIndex = 0;
+    let m;
+    while ((m = CAPABILITY_RELATIVE_IMPORT_RE.exec(content)) !== null) {
+      const spec = m[1] || m[2];
+      if (!spec) continue;
+      const target = resolveRelativeSourceImport(abs, spec, srcRoot);
+      if (!target || visited.has(target.rel)) continue;
+      if (!allowedPrefixes.some((prefix) => target.rel.startsWith(prefix))) continue;
+      visited.set(target.rel, target.abs);
+      queue.push(target);
+    }
+  }
+
+  const entries = [...visited.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([rel, abs]) => [rel, sha256Bytes(readFileSync(abs))]);
+  return {
+    files: Object.freeze(entries.map(([rel]) => rel)),
+    sha256: sha256Json(["acceptance-capability-v1", capabilityName, entries]),
+  };
+}
+
+/**
+ * Computes deterministic SHA-256 dependency fingerprints for each shared production capability
+ * (`compiler`, `optimizationPolicy`, `lowering`, `settlement`, `sizing`, `touch`, `pricing`)
+ * via seed files + scoped relative import closure. Changes to unrelated CLI/logging files do
+ * not alter any capability fingerprint.
+ */
+export function computeAcceptanceCapabilityFingerprints(
+  listenerSrcRoot = fileURLToPath(new URL("../", import.meta.url)),
+) {
+  const srcRoot = resolve(listenerSrcRoot);
+  const capabilities = {};
+  const fileCounts = {};
+  const trackedFiles = {};
+  for (const capName of Object.keys(CAPABILITY_SEED_FILES)) {
+    const closure = collectCapabilityClosure(srcRoot, capName);
+    capabilities[capName] = closure.sha256;
+    fileCounts[capName] = closure.files.length;
+    trackedFiles[capName] = closure.files;
+  }
+  const overallSha256 = sha256Json([
+    "acceptance-capability-manifest",
+    ACCEPTANCE_CAPABILITY_MANIFEST_VERSION,
+    capabilities,
+  ]);
+  return Object.freeze({
+    schemaVersion: ACCEPTANCE_CAPABILITY_MANIFEST_VERSION,
+    capabilities: Object.freeze(capabilities),
+    fileCounts: Object.freeze(fileCounts),
+    trackedFiles: Object.freeze(trackedFiles),
+    overallSha256,
+  });
+}
+
+const CAPABILITY_INVALIDATION_RULES = Object.freeze({
+  compiler: Object.freeze({
+    gates: Object.freeze(["gate2-pricing", "gate3-execution", "execution-parity"]),
+    tests: Object.freeze(["src/searcher/test/execution-lane-parity.test.ts", "src/searcher/test/protocol-acceptance-test.ts"]),
+    fullFamilyReacceptance: true,
+  }),
+  optimizationPolicy: Object.freeze({
+    gates: Object.freeze(["execution-parity", "gate3-execution"]),
+    tests: Object.freeze(["src/searcher/test/execution-lane-parity.test.ts", "src/searcher/test/production-foundation-phase-d.test.ts"]),
+    fullFamilyReacceptance: false,
+  }),
+  lowering: Object.freeze({
+    gates: Object.freeze(["lowering-parity", "execution-parity"]),
+    tests: Object.freeze(["src/searcher/test/botvm-static-lowering.test.ts", "src/searcher/test/execution-lane-parity.test.ts"]),
+    fullFamilyReacceptance: false,
+  }),
+  settlement: Object.freeze({
+    gates: Object.freeze(["settlement-parity", "execution-parity"]),
+    tests: Object.freeze([
+      "src/searcher/test/priority-fee-guard-and-parabolic-sizing.test.ts",
+      "src/searcher/test/claim-proof-execution-ev.test.ts",
+      "src/searcher/test/execution-lane-parity.test.ts",
+    ]),
+    fullFamilyReacceptance: false,
+  }),
+  sizing: Object.freeze({
+    gates: Object.freeze(["sizing-parity"]),
+    tests: Object.freeze(["src/searcher/test/priority-fee-guard-and-parabolic-sizing.test.ts"]),
+    fullFamilyReacceptance: false,
+  }),
+  touch: Object.freeze({
+    gates: Object.freeze(["gate4-touch"]),
+    tests: Object.freeze(["src/searcher/test/astra-f01-f08-regressions.test.ts"]),
+    fullFamilyReacceptance: false,
+  }),
+  pricing: Object.freeze({
+    gates: Object.freeze(["gate2-pricing"]),
+    tests: Object.freeze(["src/searcher/test/protocol-acceptance-test.ts"]),
+    fullFamilyReacceptance: true,
+  }),
+});
+
+/**
+ * Classifies the exact verification / re-acceptance scope invalidated between two
+ * `AcceptanceCapabilityFingerprints` snapshots so shared compiler/lowering/settlement
+ * changes trigger targeted verification automatically without stale bypasses or needless full re-runs.
+ */
+export function classifyAcceptanceInvalidationScope(prevFingerprints, nextFingerprints) {
+  assert(
+    nextFingerprints && typeof nextFingerprints === "object" && nextFingerprints.capabilities,
+    "nextFingerprints must be a valid AcceptanceCapabilityFingerprints object",
+  );
+  const prevCaps = prevFingerprints?.capabilities ?? null;
+  const nextCaps = nextFingerprints.capabilities;
+  const changedCapabilities = [];
+  const gates = new Set();
+  const tests = new Set();
+  let requiresFullFamilyReacceptance = false;
+
+  for (const capName of Object.keys(CAPABILITY_SEED_FILES)) {
+    if (!prevCaps || prevCaps[capName] !== nextCaps[capName]) {
+      changedCapabilities.push(capName);
+      const rule = CAPABILITY_INVALIDATION_RULES[capName];
+      if (rule) {
+        for (const g of rule.gates) gates.add(g);
+        for (const t of rule.tests) tests.add(t);
+        if (rule.fullFamilyReacceptance) requiresFullFamilyReacceptance = true;
+      }
+    }
+  }
+
+  return Object.freeze({
+    coldStart: prevCaps === null,
+    changedCapabilities: Object.freeze(changedCapabilities),
+    invalidatedGates: Object.freeze([...gates].sort()),
+    recommendedTestTargets: Object.freeze([...tests].sort()),
+    requiresFullFamilyReacceptance,
   });
 }

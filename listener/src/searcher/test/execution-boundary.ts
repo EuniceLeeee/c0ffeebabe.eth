@@ -24,7 +24,8 @@ export function executionBoundaryViolations(file: string, text: string): string[
   if (path.startsWith("test/")) return [];
   const channel = /-channel\.ts$/.test(path);
   const runtime = path.startsWith("runtime/") || path.startsWith("backrun/") ||
-    path === "blockscan-at-block-cli.ts" || path === "live-dryrun-replay-cli.ts";
+    path === "blockscan-at-block-cli.ts" || path === "live-dryrun-replay-cli.ts" ||
+    path === "production-runtime.ts";
   const tradeCompilerOrTrigger =
     path === "runtime/backrun-victim-runtime.ts" ||
     path.startsWith("backrun/") ||
@@ -38,6 +39,20 @@ export function executionBoundaryViolations(file: string, text: string): string[
       "planExecutionPayment",
       "blockScan",
       "runFinalSimWithLowering",
+    ],
+    "production-runtime.ts": [
+      "createExecutionCore",
+      "assembleLiveBlockScanRuntime",
+      "createBackrunVictimRuntime",
+      "replayHistoricalStateStream",
+    ],
+    "backrun/state-stream-historical-replay.ts": [
+      "LatestWinsStateStreamRunner",
+      "BuilderBundleExecutor",
+    ],
+    "live-dryrun-replay-cli.ts": [
+      "collectAndValidateReplayOverrides",
+      "resolveRuntimeCodeRoot",
     ],
     "blockscan-at-block-cli.ts": ["createExecutionCore", "blockScan", "maybeSubmitBlockScanAtomic"],
     "runtime/backrun-victim-runtime.ts": ["createSimulator", "openExecutionLegSession"],

@@ -7,6 +7,7 @@ export declare const ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT: 85;
 export declare const CLAIM_ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT: 75;
 export declare const ACCEPTANCE_GATE2_MIN_QUOTED_PCT: 85;
 export declare const CLAIM_ACCEPTANCE_SCHEMA_VERSION: 2;
+export declare const ACCEPTANCE_CAPABILITY_MANIFEST_VERSION: 1;
 
 export interface AcceptanceLayout {
   readonly root: string;
@@ -211,3 +212,46 @@ export function resolveUnifiedAcceptanceRuntimeInputs(input: {
   readonly enforcement?: AcceptanceEnforcement;
   readonly environment?: Readonly<Record<string, string | undefined>>;
 }): UnifiedAcceptanceRuntimeInputs;
+
+export type AcceptanceCapabilityName =
+  | "compiler"
+  | "optimizationPolicy"
+  | "lowering"
+  | "settlement"
+  | "sizing"
+  | "touch"
+  | "pricing";
+
+export type AcceptanceInvalidatedGate =
+  | "gate2-pricing"
+  | "gate3-execution"
+  | "gate4-touch"
+  | "execution-parity"
+  | "lowering-parity"
+  | "settlement-parity"
+  | "sizing-parity";
+
+export interface AcceptanceCapabilityFingerprints {
+  readonly schemaVersion: 1;
+  readonly capabilities: Readonly<Record<AcceptanceCapabilityName, string>>;
+  readonly fileCounts: Readonly<Record<AcceptanceCapabilityName, number>>;
+  readonly trackedFiles: Readonly<Record<AcceptanceCapabilityName, readonly string[]>>;
+  readonly overallSha256: string;
+}
+
+export interface AcceptanceInvalidationScope {
+  readonly coldStart: boolean;
+  readonly changedCapabilities: readonly AcceptanceCapabilityName[];
+  readonly invalidatedGates: readonly AcceptanceInvalidatedGate[];
+  readonly recommendedTestTargets: readonly string[];
+  readonly requiresFullFamilyReacceptance: boolean;
+}
+
+export function computeAcceptanceCapabilityFingerprints(
+  listenerSrcRoot?: string,
+): AcceptanceCapabilityFingerprints;
+
+export function classifyAcceptanceInvalidationScope(
+  prevFingerprints: AcceptanceCapabilityFingerprints | null | undefined,
+  nextFingerprints: AcceptanceCapabilityFingerprints,
+): AcceptanceInvalidationScope;
