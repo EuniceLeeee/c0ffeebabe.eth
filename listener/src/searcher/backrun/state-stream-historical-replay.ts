@@ -1,0 +1,546 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import {
+  DEFAULT_BOMBORA_FEE_RECIPIENT,
+  DEFAULT_BUILDER_STATE_STREAM_URL,
+  DEFAULT_TITAN_EU_STATE_STREAM_URL,
+  DEFAULT_TITAN_FEE_RECIPIENT,
+  type BuilderStateStreamSnapshot,
+  type BuilderStateStreamVenueSnapshot,
+} from "../orderflow/builder-state-stream-source.js";
+import {
+  computeStateDiffDigest,
+  sanitizeExternalStateOverrides,
+  type SanitizedStateDiffOverrides,
+} from "../simulator/state-diff-override.js";
+import {
+  DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS,
+  DEFAULT_STATE_STREAM_MAX_PROBE_EDGES,
+  DEFAULT_STATE_STREAM_SLOT_CUTOFF_GRACE_MS,
+  LatestWinsStateStreamRunner,
+  type StateStreamRunnerRuntimeLike,
+} from "../runtime/builder-state-stream-trigger.js";
+import {
+  BuilderBundleExecutor,
+  type StateStreamWaveDispositionEvent,
+} from "../execution/builder-bundle-channel.js";
+import type { StandingGuardEdge } from "../standing-guard.js";
+import type { BackrunEvaluatedWave, BackrunEvaluationReport } from "./victim-evaluator.js";
+
+export interface HistoricalStateStreamFrameInput {
+  readonly streamName?: string;
+  readonly wsUrl?: string;
+  readonly connectionEpoch?: number;
+  readonly seq: number;
+  readonly targetBlock: number;
+  readonly targetSlot?: number | null;
+  readonly feeRecipient?: string;
+  readonly hasTrustedMetadata?: boolean;
+  readonly receivedAtMs: number;
+  readonly earliestExpiresAtMs: number;
+  readonly venues?: readonly BuilderStateStreamVenueSnapshot[];
+  readonly pricedAddresses?: readonly string[];
+  readonly stateDiffAddresses?: readonly string[];
+  readonly withdrawnAddresses?: readonly string[];
+  readonly conflictingAddresses?: readonly string[];
+  readonly mergedStateDiff?: SanitizedStateDiffOverrides | Record<string, unknown>;
+  readonly stateDiff?: SanitizedStateDiffOverrides | Record<string, unknown>;
+  readonly stateDiffDigest?: string;
+  readonly venueInputDigests?: Readonly<Record<string, string>>;
+  /** Optional simulated evaluation clock delta (ms) applied before wave dispatch check. */
+  readonly simulatedEvalAdvanceMs?: number;
+  /** Optional wait before enqueueing next frame (if <= 0, coalesces back-to-back into Latest-Wins). */
+  readonly waitForDrain?: boolean;
+}
+
+export interface HistoricalStateStreamReplayBundle {
+  readonly schema: "state-stream-replay-bundle/v1";
+  readonly parentBlock: number;
+  readonly parentBlockHash: string;
+  readonly parentTimestampSec?: number;
+  readonly streamName: string;
+  readonly frames: readonly HistoricalStateStreamFrameInput[];
+}
+
+export interface StateStreamHistoricalWaveRecord {
+  readonly seq: number;
+  readonly wave: number;
+  readonly targetBlock: number;
+  readonly grossProfitWei: string;
+  readonly coinbaseBidWei: string;
+  readonly netProfitWei: string;
+  readonly gasUsed: string;
+  readonly paymentMode: string;
+  readonly edgeIds: readonly string[];
+}
+
+export interface StateStreamHistoricalReplayResult {
+  readonly schema: "state-stream-historical-replay-summary/v1";
+  readonly replayable: boolean;
+  readonly refusalReason: string | null;
+  readonly streamName: string;
+  readonly parentBlock: number;
+  readonly targetBlock: number;
+  readonly framesInput: number;
+  readonly framesEvaluated: number;
+  readonly withdrawnFrameCount: number;
+  readonly wavesDispatched: number;
+  readonly wavesDropped: readonly { readonly seq: number; readonly reason: string }[];
+  readonly waveDispositions: readonly StateStreamWaveDispositionEvent[];
+  readonly waves: readonly StateStreamHistoricalWaveRecord[];
+  readonly reports: readonly {
+    readonly seq: number;
+    readonly outcome: BackrunEvaluationReport["outcome"];
+    readonly overlayCandidates: number;
+    readonly probedEdges: number;
+    readonly bestGrossWeth: string;
+  }[];
+  readonly bestGrossWei: string;
+  readonly bestNetWei: string;
+  readonly runnerMetrics: Record<string, unknown>;
+}
+
+function normalizeRawStateDiffInput(
+  rawDiff: SanitizedStateDiffOverrides | Record<string, unknown>,
+  protectedAddresses?: readonly string[],
+): { readonly stateDiff: SanitizedStateDiffOverrides; readonly slotCount: number } {
+  const entries = Object.entries(rawDiff as Record<string, unknown>);
+  if (entries.length === 0) {
+    return { stateDiff: Object.freeze({}), slotCount: 0 };
+  }
+  const wrapped: Record<string, { readonly stateDiff: Record<string, unknown> }> = {};
+  for (const [addr, val] of entries) {
+    if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+    const rec = val as Record<string, unknown>;
+    if (rec.stateDiff && typeof rec.stateDiff === "object" && !Array.isArray(rec.stateDiff)) {
+      wrapped[addr] = { stateDiff: rec.stateDiff as Record<string, unknown> };
+    } else {
+      wrapped[addr] = { stateDiff: rec };
+    }
+  }
+  const sanitized = sanitizeExternalStateOverrides(wrapped, protectedAddresses);
+  return { stateDiff: sanitized.stateDiff, slotCount: sanitized.slotCount };
+}
+
+/**
+ * Normalizes a recorded historical state-stream frame into an exact `BuilderStateStreamSnapshot`
+ * accepted by the production `LatestWinsStateStreamRunner`.
+ */
+export function normalizeHistoricalStateStreamSnapshot(
+  frame: HistoricalStateStreamFrameInput,
+  defaults: {
+    readonly streamName: string;
+    readonly protectedAddresses?: readonly string[];
+  },
+): BuilderStateStreamSnapshot {
+  const streamName = (frame.streamName ?? defaults.streamName).trim() || "bombora";
+  const wsUrl =
+    frame.wsUrl ??
+    (streamName.startsWith("titan") ? DEFAULT_TITAN_EU_STATE_STREAM_URL : DEFAULT_BUILDER_STATE_STREAM_URL);
+  const feeRecipient =
+    frame.feeRecipient ??
+    (streamName.startsWith("titan") ? DEFAULT_TITAN_FEE_RECIPIENT : DEFAULT_BOMBORA_FEE_RECIPIENT);
+  const rawDiff = frame.mergedStateDiff ?? frame.stateDiff ?? {};
+  const { stateDiff: mergedStateDiff, slotCount } = normalizeRawStateDiffInput(
+    rawDiff,
+    defaults.protectedAddresses,
+  );
+  const stateDiffAddresses = Object.freeze(
+    (frame.stateDiffAddresses && frame.stateDiffAddresses.length > 0
+      ? frame.stateDiffAddresses
+      : Object.keys(mergedStateDiff)
+    ).map((a) => a.toLowerCase()),
+  );
+  const pricedAddresses = Object.freeze(
+    (frame.pricedAddresses && frame.pricedAddresses.length > 0
+      ? frame.pricedAddresses
+      : stateDiffAddresses
+    ).map((a) => a.toLowerCase()),
+  );
+  const withdrawnAddresses = Object.freeze((frame.withdrawnAddresses ?? []).map((a) => a.toLowerCase()));
+  const conflictingAddresses = Object.freeze((frame.conflictingAddresses ?? []).map((a) => a.toLowerCase()));
+  const stateDiffDigest = frame.stateDiffDigest ?? computeStateDiffDigest(mergedStateDiff);
+
+  const venues: readonly BuilderStateStreamVenueSnapshot[] =
+    frame.venues && frame.venues.length > 0
+      ? frame.venues
+      : slotCount > 0
+        ? [
+            Object.freeze({
+              venueKey: `${streamName}:historical-venue`,
+              quoteAddress: pricedAddresses[0] ?? stateDiffAddresses[0] ?? null,
+              maker: "historical-recorded",
+              pricedAddresses,
+              stateDiffAddresses,
+              stateDiff: mergedStateDiff,
+              inputDigest: stateDiffDigest,
+              updatedAtMs: frame.receivedAtMs,
+              expiresAtMs: frame.earliestExpiresAtMs,
+            }),
+          ]
+        : [];
+
+  const venueInputDigests: Readonly<Record<string, string>> =
+    frame.venueInputDigests ??
+    Object.freeze(
+      Object.fromEntries(venues.map((v) => [v.venueKey, v.inputDigest])),
+    );
+
+  return Object.freeze({
+    streamName,
+    wsUrl,
+    connectionEpoch: frame.connectionEpoch ?? 1,
+    seq: frame.seq,
+    targetBlock: frame.targetBlock,
+    targetSlot: frame.targetSlot ?? null,
+    feeRecipient,
+    hasTrustedMetadata: frame.hasTrustedMetadata ?? (venues.length > 0 && slotCount > 0),
+    receivedAtMs: frame.receivedAtMs,
+    earliestExpiresAtMs: frame.earliestExpiresAtMs,
+    activeVenueCount: venues.length,
+    venues,
+    pricedAddresses,
+    stateDiffAddresses,
+    withdrawnAddresses,
+    conflictingAddresses,
+    mergedStateDiff,
+    stateDiffDigest,
+    slotCount,
+    venueInputDigests,
+  });
+}
+
+/**
+ * Loads a recorded State-Stream snapshot replay file (JSON bundle or JSONL lines).
+ * Fails closed on missing files or malformed frames so replay never claims State-Stream
+ * reproduction without genuine snapshot evidence.
+ */
+export function parseHistoricalStateStreamReplayFile(filePath: string): HistoricalStateStreamReplayBundle {
+  const resolved = resolve(filePath);
+  assert(existsSync(resolved), `State-Stream replay file not found: ${resolved}`);
+  const raw = readFileSync(resolved, "utf8").trim();
+  assert(raw.length > 0, `State-Stream replay file is empty: ${resolved}`);
+
+  if (raw.startsWith("{")) {
+    const parsed = JSON.parse(raw) as Partial<HistoricalStateStreamReplayBundle>;
+    assert(
+      Number.isSafeInteger(parsed.parentBlock) && (parsed.parentBlock as number) > 0,
+      `State-Stream replay bundle missing valid parentBlock: ${resolved}`,
+    );
+    assert(
+      typeof parsed.parentBlockHash === "string" && /^0x[0-9a-fA-F]{64}$/.test(parsed.parentBlockHash),
+      `State-Stream replay bundle missing valid parentBlockHash: ${resolved}`,
+    );
+    assert(
+      Array.isArray(parsed.frames),
+      `State-Stream replay bundle missing frames array: ${resolved}`,
+    );
+    return Object.freeze({
+      schema: "state-stream-replay-bundle/v1",
+      parentBlock: parsed.parentBlock as number,
+      parentBlockHash: parsed.parentBlockHash.toLowerCase(),
+      ...(parsed.parentTimestampSec !== undefined ? { parentTimestampSec: parsed.parentTimestampSec } : {}),
+      streamName: typeof parsed.streamName === "string" && parsed.streamName.trim() ? parsed.streamName.trim() : "bombora",
+      frames: Object.freeze(parsed.frames),
+    });
+  }
+
+  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const frames: HistoricalStateStreamFrameInput[] = [];
+  let parentBlock = 0;
+  let parentBlockHash = "";
+  let parentTimestampSec: number | undefined;
+  let streamName = "bombora";
+  for (const line of lines) {
+    const obj = JSON.parse(line) as Record<string, unknown>;
+    if (typeof obj.parentBlock === "number" && parentBlock === 0) parentBlock = obj.parentBlock;
+    if (typeof obj.parentBlockHash === "string" && !parentBlockHash) parentBlockHash = obj.parentBlockHash.toLowerCase();
+    if (typeof obj.parentTimestampSec === "number" && parentTimestampSec === undefined) {
+      parentTimestampSec = obj.parentTimestampSec;
+    }
+    if (typeof obj.streamName === "string" && obj.streamName.trim()) streamName = obj.streamName.trim();
+    if (typeof obj.seq === "number" && typeof obj.targetBlock === "number") {
+      frames.push(obj as unknown as HistoricalStateStreamFrameInput);
+    }
+  }
+  assert(parentBlock > 0 && /^0x[0-9a-fA-F]{64}$/.test(parentBlockHash), `State-Stream JSONL missing parentBlock/parentBlockHash: ${resolved}`);
+  return Object.freeze({
+    schema: "state-stream-replay-bundle/v1",
+    parentBlock,
+    parentBlockHash,
+    ...(parentTimestampSec !== undefined ? { parentTimestampSec } : {}),
+    streamName,
+    frames: Object.freeze(frames),
+  });
+}
+
+async function waitForRunnerIdle(runner: LatestWinsStateStreamRunner, maxSpins = 200): Promise<void> {
+  for (let i = 0; i < maxSpins; i++) {
+    const m = runner.metrics();
+    if (!m.inFlight && !m.hasPending) return;
+    await new Promise((r) => setTimeout(r, 2));
+  }
+}
+
+/**
+ * Deterministic historical replay of recorded State-Stream snapshots through the EXACT production
+ * `LatestWinsStateStreamRunner`, `StateStreamRunnerRuntimeLike`, and `BuilderBundleExecutor` (dryRun).
+ *
+ * Refuses (fails closed with `replayable: false`) whenever snapshot evidence is missing or does
+ * not match the warmed parent block.
+ */
+export async function replayHistoricalStateStream(input: {
+  readonly bundle: HistoricalStateStreamReplayBundle | null | undefined;
+  readonly victimRuntime: StateStreamRunnerRuntimeLike;
+  readonly evalTimeoutMs?: number;
+  readonly maxProbeEdges?: number;
+  readonly slotCutoffGraceMs?: number;
+  readonly minNetProfitWei?: bigint;
+  readonly minBidStepBps?: number;
+  readonly minBidStepWei?: bigint;
+  readonly maxReplacementsPerBlock?: number;
+  readonly requireTrustedMetadataForWave?: boolean;
+  readonly protectedAddresses?: readonly string[];
+  readonly resolveEdgeForStandingGuard?: (edgeId: string) => StandingGuardEdge | undefined;
+  readonly shadowLogPath?: string;
+  readonly onLog?: (msg: string) => void;
+}): Promise<StateStreamHistoricalReplayResult> {
+  const head = input.victimRuntime.currentHead();
+  const baseStreamName = input.bundle?.streamName ?? "bombora";
+  const parentBlock = input.bundle?.parentBlock ?? head?.number ?? 0;
+  const targetBlock = parentBlock > 0 ? parentBlock + 1 : 0;
+
+  const emptyRefusal = (reason: string): StateStreamHistoricalReplayResult =>
+    Object.freeze({
+      schema: "state-stream-historical-replay-summary/v1",
+      replayable: false,
+      refusalReason: reason,
+      streamName: baseStreamName,
+      parentBlock,
+      targetBlock,
+      framesInput: input.bundle?.frames.length ?? 0,
+      framesEvaluated: 0,
+      withdrawnFrameCount: 0,
+      wavesDispatched: 0,
+      wavesDropped: [],
+      waveDispositions: [],
+      waves: [],
+      reports: [],
+      bestGrossWei: "0",
+      bestNetWei: "0",
+      runnerMetrics: {},
+    });
+
+  if (!input.bundle || !Array.isArray(input.bundle.frames) || input.bundle.frames.length === 0) {
+    return emptyRefusal("missing_state_stream_snapshots");
+  }
+  if (!head) {
+    return emptyRefusal("runtime_head_unavailable");
+  }
+  if (
+    head.number !== input.bundle.parentBlock ||
+    head.hash.toLowerCase() !== input.bundle.parentBlockHash.toLowerCase()
+  ) {
+    return emptyRefusal(
+      `parent_block_mismatch(expected=${input.bundle.parentBlock}:${input.bundle.parentBlockHash.slice(0, 10)},actual=${head.number}:${head.hash.slice(0, 10)})`,
+    );
+  }
+
+  let virtualNowMs = input.bundle.frames[0]!.receivedAtMs;
+  const latestVenueDigests = new Map<string, { readonly digest: string; readonly expiresAtMs: number }>();
+  let latestActiveSeq = -1;
+  let latestWithdrawn = false;
+
+  const wavesDropped: Array<{ readonly seq: number; readonly reason: string }> = [];
+  const waveDispositions: StateStreamWaveDispositionEvent[] = [];
+  const waves: StateStreamHistoricalWaveRecord[] = [];
+  const reports: Array<{
+    readonly seq: number;
+    readonly outcome: BackrunEvaluationReport["outcome"];
+    readonly overlayCandidates: number;
+    readonly probedEdges: number;
+    readonly bestGrossWeth: string;
+  }> = [];
+
+  const builderExecutor = new BuilderBundleExecutor({
+    bundleMode: "state-stream-atomic",
+    dryRun: true,
+    allowLiveSubmission: false,
+    allowOurTxRevert: false,
+    minNetProfitWei: input.minNetProfitWei ?? 1_000_000_000_000n,
+    stateStreamMinBidStepBps: input.minBidStepBps ?? 500,
+    stateStreamMinBidStepWei: input.minBidStepWei ?? 5_000_000_000_000n,
+    stateStreamMaxReplacementsPerBlock: input.maxReplacementsPerBlock ?? 24,
+    stateStreamMaxSameSnapshotUpgrades: 1,
+    ...(input.shadowLogPath ? { shadowLogPath: input.shadowLogPath } : {}),
+    resolveEdgeForStandingGuard:
+      input.resolveEdgeForStandingGuard ?? (() => ({ leavesStandingPosition: false })),
+    getCurrentHead: () => input.victimRuntime.currentHead(),
+    onWaveDisposition: (ev) => {
+      waveDispositions.push(ev);
+    },
+    onLog: (_lvl, msg) => input.onLog?.(msg),
+  });
+
+  const checkQuoteSourceValid = (
+    snap: BuilderStateStreamSnapshot,
+    _edgeIds?: readonly string[],
+    nowWall = virtualNowMs,
+    owners?: ReadonlySet<string>,
+  ): string | null => {
+    if (latestWithdrawn || latestVenueDigests.size === 0) return "quote_withdrawn";
+    if (nowWall >= snap.earliestExpiresAtMs) return "quote_expired";
+    if (owners && owners.size > 0 && snap.venueInputDigests) {
+      for (const vk of owners) {
+        const expected = snap.venueInputDigests[vk];
+        const live = latestVenueDigests.get(vk);
+        if (!live) return "quote_withdrawn";
+        if (nowWall >= live.expiresAtMs) return "quote_expired";
+        if (expected !== undefined && live.digest !== expected) return "quote_superseded";
+      }
+    } else if (snap.venueInputDigests) {
+      for (const [vk, expected] of Object.entries(snap.venueInputDigests)) {
+        const live = latestVenueDigests.get(vk);
+        if (!live) return "quote_withdrawn";
+        if (nowWall >= live.expiresAtMs) return "quote_expired";
+        if (live.digest !== expected && latestActiveSeq > snap.seq) return "quote_superseded";
+      }
+    }
+    return null;
+  };
+
+  let bestGrossWei = 0n;
+  let bestNetWei = 0n;
+
+  const runner = new LatestWinsStateStreamRunner({
+    victimRuntime: input.victimRuntime,
+    evalTimeoutMs: input.evalTimeoutMs ?? DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS,
+    maxProbeEdges: input.maxProbeEdges ?? DEFAULT_STATE_STREAM_MAX_PROBE_EDGES,
+    slotCutoffGraceMs: input.slotCutoffGraceMs ?? DEFAULT_STATE_STREAM_SLOT_CUTOFF_GRACE_MS,
+    nowMs: () => virtualNowMs,
+    requireTrustedMetadataForWave: input.requireTrustedMetadataForWave ?? false,
+    checkQuoteSourceValid,
+    onWaveDropped: (_wave, snap, reason) => {
+      wavesDropped.push({ seq: snap.seq, reason });
+    },
+    onWave: async (wave: BackrunEvaluatedWave, ctx) => {
+      if (wave.expectedGrossProfitWeth > bestGrossWei) bestGrossWei = wave.expectedGrossProfitWeth;
+      if (wave.expectedNetProfitWei > bestNetWei) bestNetWei = wave.expectedNetProfitWei;
+      waves.push({
+        seq: ctx.snapshot.seq,
+        wave: wave.wave,
+        targetBlock: wave.targetBlock,
+        grossProfitWei: wave.expectedGrossProfitWeth.toString(),
+        coinbaseBidWei: wave.coinbaseBidWei.toString(),
+        netProfitWei: wave.expectedNetProfitWei.toString(),
+        gasUsed: wave.gasUsed.toString(),
+        paymentMode: wave.bribeMode ?? "coinbase-transfer",
+        edgeIds: wave.edgeIds,
+      });
+      const currentVenueDigests = ctx.snapshot.venueInputDigests;
+      let pinnedVenueDigests: Record<string, string> | undefined;
+      if (ctx.pinnedVenueKeys && ctx.pinnedVenueKeys.size > 0 && currentVenueDigests) {
+        pinnedVenueDigests = {};
+        for (const vk of ctx.pinnedVenueKeys) {
+          const digest = currentVenueDigests[vk];
+          if (digest !== undefined) pinnedVenueDigests[vk] = digest;
+        }
+        if (Object.keys(pinnedVenueDigests).length === 0) pinnedVenueDigests = undefined;
+      }
+      await builderExecutor.enqueueStateStreamWave(wave, {
+        streamName: ctx.snapshot.streamName,
+        connectionEpoch: ctx.snapshot.connectionEpoch,
+        snapshotSeq: ctx.snapshot.seq,
+        earliestExpiresAtMs: ctx.snapshot.earliestExpiresAtMs,
+        ...(pinnedVenueDigests ? { pinnedVenueDigests: Object.freeze(pinnedVenueDigests) } : {}),
+        ...(currentVenueDigests ? { currentVenueDigests } : {}),
+        dequeueGuard: () => ctx.checkStillValid(),
+      });
+    },
+    onReport: (snap, report) => {
+      reports.push({
+        seq: snap.seq,
+        outcome: report.outcome,
+        overlayCandidates: report.overlayCandidatesCount ?? 0,
+        probedEdges: report.probedEdgesCount ?? 0,
+        bestGrossWeth: (report.diagnostics?.bestGrossWeth ?? 0n).toString(),
+      });
+    },
+    onLog: input.onLog,
+  });
+
+  let withdrawnFrameCount = 0;
+  try {
+    for (const rawFrame of input.bundle.frames) {
+      const snap = normalizeHistoricalStateStreamSnapshot(rawFrame, {
+        streamName: baseStreamName,
+        protectedAddresses: input.protectedAddresses,
+      });
+      virtualNowMs = Math.max(virtualNowMs, snap.receivedAtMs);
+      latestActiveSeq = snap.seq;
+
+      if (snap.activeVenueCount === 0 || snap.slotCount === 0) {
+        withdrawnFrameCount++;
+        latestWithdrawn = true;
+        latestVenueDigests.clear();
+        await builderExecutor.invalidateActiveStateStreamBundleIfNeeded(() => "quote_withdrawn");
+      } else {
+        latestWithdrawn = false;
+        latestVenueDigests.clear();
+        for (const v of snap.venues) {
+          latestVenueDigests.set(v.venueKey, { digest: v.inputDigest, expiresAtMs: v.expiresAtMs });
+        }
+        await builderExecutor.invalidateActiveStateStreamBundleIfNeeded((active) => {
+          if (active.connectionEpoch !== undefined && snap.connectionEpoch > active.connectionEpoch) {
+            return "stale_connection_epoch";
+          }
+          if (snap.targetBlock !== null && snap.targetBlock !== active.targetBlock) {
+            return "stale_target_block";
+          }
+          if (active.pinnedVenueDigests) {
+            const curDigests = snap.venueInputDigests ?? {};
+            for (const vk of Object.keys(active.pinnedVenueDigests)) {
+              if (curDigests[vk] === undefined) return "quote_withdrawn";
+            }
+          }
+          return null;
+        });
+      }
+
+      if (rawFrame.simulatedEvalAdvanceMs && rawFrame.simulatedEvalAdvanceMs > 0) {
+        virtualNowMs += rawFrame.simulatedEvalAdvanceMs;
+      }
+
+      runner.enqueue(snap);
+      if (rawFrame.waitForDrain !== false) {
+        await waitForRunnerIdle(runner);
+      }
+    }
+    await waitForRunnerIdle(runner);
+    await builderExecutor.flushDeliveries();
+  } finally {
+    runner.stop();
+    builderExecutor.close();
+  }
+
+  return Object.freeze({
+    schema: "state-stream-historical-replay-summary/v1",
+    replayable: true,
+    refusalReason: null,
+    streamName: baseStreamName,
+    parentBlock,
+    targetBlock,
+    framesInput: input.bundle.frames.length,
+    framesEvaluated: runner.evaluatedCount,
+    withdrawnFrameCount,
+    wavesDispatched: runner.wavesDispatched,
+    wavesDropped: Object.freeze(wavesDropped),
+    waveDispositions: Object.freeze(waveDispositions),
+    waves: Object.freeze(waves),
+    reports: Object.freeze(reports),
+    bestGrossWei: bestGrossWei.toString(),
+    bestNetWei: bestNetWei.toString(),
+    runnerMetrics: runner.metrics(),
+  });
+}

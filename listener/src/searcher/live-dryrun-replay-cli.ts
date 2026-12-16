@@ -55,6 +55,14 @@ import {
   type OrderflowTxSource,
   type OrderflowVisibilityStatus,
 } from "./orderflow/observed-orderflow-journal.js";
+import {
+  collectAndValidateReplayOverrides,
+  parseReplayExecutionMode,
+  parseRuntimeCodeSourceMode,
+  resolveRuntimeCodeRoot,
+  type ReplayExecutionMode,
+  type RuntimeCodeSourceMode,
+} from "./runtime/runtime-environment.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const listenerRoot = resolve(__dirname, "../..");
@@ -742,6 +750,11 @@ const HELP_TEXT = [
   "  --botvm-code-override <0|1> Force local (1) or deployed (0) code. Defaults to deployed for live runs, otherwise matches epochs.",
   "  --profit-mode <MODE>        positive-ev (default) or positive-gross-profit.",
   "  --weth-input <ETH>          Fixed effective WETH sampling input (default 0.02).",
+  "  --replay-mode <MODE>        production | adapter | diagnostic (default) | benchmark.",
+  "                              production forbids diagnostic overrides and uses production budgets.",
+  "  --runtime-source <SRC>      workspace (default) | release (executes sealed --release-dir runtime code).",
+  "  --release-dir <DIR>         Sealed release root directory required when --runtime-source=release.",
+  "  --state-stream-replay-file <FILE> Replay recorded historical State-Stream snapshots against --target-block N.",
 ].join("\n");
 
 async function allocateFreeLocalPort(): Promise<number> {
@@ -1542,6 +1555,34 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
 
   const maxHopsRaw = typeof values["max-hops"] === "string" ? values["max-hops"] : undefined;
   if (maxHopsRaw !== undefined) parseSafeBlock(maxHopsRaw, "--max-hops", 2);
+  const batchReplayMode = parseReplayExecutionMode(
+    typeof values["replay-mode"] === "string" ? values["replay-mode"] : undefined,
+    "diagnostic",
+  );
+  const batchRuntimeSourceMode = parseRuntimeCodeSourceMode(
+    typeof values["runtime-source"] === "string" ? values["runtime-source"] : undefined,
+    "workspace",
+  );
+  const batchCodeRoot = resolveRuntimeCodeRoot({
+    mode: batchRuntimeSourceMode,
+    workspaceListenerRoot: listenerRoot,
+    releaseDir: typeof values["release-dir"] === "string" ? values["release-dir"] : undefined,
+  });
+  const batchDiagnosticOverrides = collectAndValidateReplayOverrides({
+    replayMode: batchReplayMode,
+    profitMode,
+    maxHopsOverride: maxHopsRaw !== undefined ? Number(maxHopsRaw) : undefined,
+    codeOverrideExplicit,
+    codeOverride,
+  });
+  const batchReplayProvenance = Object.freeze({
+    replayMode: batchReplayMode,
+    sourceMode: batchCodeRoot.sourceMode,
+    codeRoot: batchCodeRoot.codeRoot,
+    ...(batchCodeRoot.releaseDir ? { releaseDir: batchCodeRoot.releaseDir } : {}),
+    ...(batchCodeRoot.releaseCommit ? { releaseCommit: batchCodeRoot.releaseCommit } : {}),
+    diagnosticOverrides: batchDiagnosticOverrides,
+  });
 
   const extraReadyDir =
     typeof values["ready-dir"] === "string" ? resolve(values["ready-dir"]) : undefined;
@@ -2110,6 +2151,11 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           botvmOwner,
           "--botvm-code-override",
           epochCodeByBlock.get(grp.targetBlock)?.override ?? codeOverride,
+          "--replay-mode",
+          grp.ignoreBlockPrefix ? "diagnostic" : batchReplayMode,
+          "--runtime-source",
+          batchCodeRoot.sourceMode,
+          ...(batchCodeRoot.releaseDir ? ["--release-dir", batchCodeRoot.releaseDir] : []),
         ];
         if (grp.backrunVictimTx !== null) {
           childArgs.push("--backrun-victim-tx", grp.backrunVictimTx);
@@ -2853,6 +2899,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
 
       const summary = {
         schema: "competitor-gap-summary/v1",
+        replayProvenance: batchReplayProvenance,
         outDir,
         shadowLogFile: resolvedShadowPath,
         ...(liveRunLoaded
@@ -3242,6 +3289,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
 
     const summary = {
       schema: "competitor-gap-summary/v1",
+      replayProvenance: batchReplayProvenance,
       outDir,
       totalTxs: details.length,
       noReplay,
@@ -3348,6 +3396,10 @@ async function main(): Promise<void> {
       "botvm-code-override": { type: "string" },
       "profit-mode": { type: "string" },
       "weth-input": { type: "string" },
+      "replay-mode": { type: "string" },
+      "runtime-source": { type: "string" },
+      "release-dir": { type: "string" },
+      "state-stream-replay-file": { type: "string" },
       tx: { type: "string" },
       "tx-file": { type: "string" },
       address: { type: "string" },
@@ -3376,6 +3428,44 @@ async function main(): Promise<void> {
     return;
   }
 
+  const replayMode: ReplayExecutionMode = parseReplayExecutionMode(values["replay-mode"], "diagnostic");
+  const runtimeSourceMode: RuntimeCodeSourceMode = parseRuntimeCodeSourceMode(
+    values["runtime-source"],
+    "workspace",
+  );
+  const resolvedCodeRoot = resolveRuntimeCodeRoot({
+    mode: runtimeSourceMode,
+    workspaceListenerRoot: listenerRoot,
+    releaseDir: values["release-dir"],
+  });
+  // When --runtime-source=release targets a sealed release outside the currently running
+  // listener tree, hand off execution to the sealed release's own CLI so release replay
+  // genuinely runs the release's code, native binary, and family specs.
+  if (
+    runtimeSourceMode === "release" &&
+    resolve(resolvedCodeRoot.listenerRoot) !== resolve(listenerRoot) &&
+    process.env.SEARCHER_RELEASE_RUNTIME_DELEGATED !== "1"
+  ) {
+    const child = spawn(
+      process.execPath,
+      ["--import", "tsx", resolvedCodeRoot.replayCliPath, ...process.argv.slice(2)],
+      {
+        cwd: resolvedCodeRoot.listenerRoot,
+        stdio: "inherit",
+        env: {
+          ...process.env,
+          SEARCHER_RELEASE_RUNTIME_DELEGATED: "1",
+        },
+      },
+    );
+    const exitCode = await new Promise<number>((resolveExit, rejectExit) => {
+      child.once("error", rejectExit);
+      child.once("exit", (code, sig) => resolveExit(code ?? (sig ? 1 : 0)));
+    });
+    process.exitCode = exitCode;
+    return;
+  }
+
   if (
     values.tx !== undefined ||
     values["tx-file"] !== undefined ||
@@ -3398,7 +3488,16 @@ async function main(): Promise<void> {
   const backrunVictimTx = values["backrun-victim-tx"];
   const backrunIgnoreBlockPrefix = values["backrun-ignore-block-prefix"] === true;
   const replayObservedVictims = values["replay-observed-victims"] === true;
+  const stateStreamReplayFile = values["state-stream-replay-file"]
+    ? resolve(values["state-stream-replay-file"])
+    : undefined;
   const backrunChannelRaw = values["backrun-channel"];
+  if (stateStreamReplayFile !== undefined) {
+    assert(
+      backrunVictimTx === undefined && !isPrefixReplay && !warmOnly && !replayObservedVictims && values["through-block"] === undefined,
+      "--state-stream-replay-file requires single-block --target-block without prefix, --backrun-victim-tx, --replay-observed-victims, or --warm-only",
+    );
+  }
   if (backrunIgnoreBlockPrefix) {
     assert(backrunVictimTx !== undefined, "--backrun-ignore-block-prefix requires --backrun-victim-tx");
   }
@@ -3442,7 +3541,7 @@ async function main(): Promise<void> {
     );
   }
   const anchorBlock =
-    isPrefixReplay || backrunVictimTx !== undefined || replayObservedVictims
+    isPrefixReplay || backrunVictimTx !== undefined || replayObservedVictims || stateStreamReplayFile !== undefined
       ? targetBlock - 1
       : targetBlock - 2;
   const strictCutoff = values["strict-cutoff"] === true;
@@ -3527,6 +3626,29 @@ async function main(): Promise<void> {
   };
   const maxHopsOverride =
     values["max-hops"] !== undefined ? parseSafeBlock(values["max-hops"], "--max-hops", 2) : undefined;
+  const explicitBackrunEvalBudgetMs =
+    values["backrun-eval-budget-ms"] !== undefined
+      ? parseSafeBlock(values["backrun-eval-budget-ms"], "--backrun-eval-budget-ms", 1)
+      : undefined;
+  const diagnosticOverrides = collectAndValidateReplayOverrides({
+    replayMode,
+    profitMode,
+    explicitBackrunEvalBudgetMs,
+    backrunIgnoreBlockPrefix,
+    maxHopsOverride,
+    disabledSelectors,
+    refreshSelectors,
+    codeOverrideExplicit: singleCodeOverrideExplicit,
+    codeOverride,
+  });
+  const replayProvenance = Object.freeze({
+    replayMode,
+    sourceMode: resolvedCodeRoot.sourceMode,
+    codeRoot: resolvedCodeRoot.codeRoot,
+    ...(resolvedCodeRoot.releaseDir ? { releaseDir: resolvedCodeRoot.releaseDir } : {}),
+    ...(resolvedCodeRoot.releaseCommit ? { releaseCommit: resolvedCodeRoot.releaseCommit } : {}),
+    diagnosticOverrides,
+  });
 
   // Prevent .env loading and strip all signing keys and production mutable paths.
   isolateReplayProcessEnv();
@@ -4518,6 +4640,7 @@ async function main(): Promise<void> {
         const summary = {
           schema: "live-dryrun-replay-summary/v1",
           warmOnly: true,
+          replayProvenance,
           runDir,
           dirs,
           canonicalWarmStateDir: stateDir,
@@ -4564,9 +4687,87 @@ async function main(): Promise<void> {
         return;
       }
 
+      if (stateStreamReplayFile !== undefined) {
+        assert(runtime, "state-stream replay requires a warmed runtime");
+        const {
+          parseHistoricalStateStreamReplayFile,
+          replayHistoricalStateStream,
+        } = await import("./backrun/state-stream-historical-replay.js");
+        const { createBackrunVictimRuntime } = await import("./runtime/backrun-victim-runtime.js");
+        const bundle = parseHistoricalStateStreamReplayFile(stateStreamReplayFile);
+        const evalBudgetMs =
+          replayMode === "production"
+            ? runtime.executionCore.backrun.evalBudgetMs
+            : explicitBackrunEvalBudgetMs ?? runtime.executionCore.backrun.evalBudgetMs;
+        const victimRuntime = await createBackrunVictimRuntime({
+          runtime,
+          provider,
+          rpcUrl,
+          executorAddress: botvmAddress,
+          ownerAddress: wallet.address,
+          dryRun: true,
+          evalBudgetMs,
+          log: (line) => console.log(`[searcher/replay-live] state-stream ${redactSecrets(line, rpcUrl)}`),
+        });
+        try {
+          await victimRuntime.ready();
+          await victimRuntime.settled();
+          const stateStreamShadowLogPath = join(logsDir, "state-stream-replay-shadow.jsonl");
+          const result = await replayHistoricalStateStream({
+            bundle,
+            victimRuntime,
+            evalTimeoutMs: evalBudgetMs,
+            minNetProfitWei: runtime.executionCore.backrun.minNetProfitWei,
+            protectedAddresses: [wallet.address, botvmAddress],
+            resolveEdgeForStandingGuard: (id) => {
+              const te = victimRuntime.graph.getEdge(id)?.tokenEdge;
+              return te
+                ? {
+                    leavesStandingPosition: te.leavesStandingPosition,
+                    slotKind: te.slotKind,
+                    protocolAction: te.protocolAction,
+                  }
+                : { leavesStandingPosition: true };
+            },
+            shadowLogPath: stateStreamShadowLogPath,
+            onLog: (line) => console.log(`[searcher/replay-live] state-stream ${redactSecrets(line, rpcUrl)}`),
+          });
+          const summary = {
+            ...result,
+            replayProvenance,
+            runDir,
+            anchorBlock,
+            stateStreamReplayFile,
+            stateStreamShadowLogPath,
+          };
+          const summaryPath = join(logsDir, "state-stream-replay-summary.json");
+          await writeFile(summaryPath, serializeBigIntJson(summary, 2) + "\n", { mode: 0o600 });
+          console.log(
+            `[searcher/replay-live] ${serializeBigIntJson({
+              phase: "finished",
+              mode: "state-stream",
+              replayMode,
+              summaryPath,
+              replayable: result.replayable,
+              refusalReason: result.refusalReason,
+              framesEvaluated: result.framesEvaluated,
+              wavesDispatched: result.wavesDispatched,
+              bestGrossWei: result.bestGrossWei,
+              bestNetWei: result.bestNetWei,
+            })}`,
+          );
+        } finally {
+          await victimRuntime.shutdown();
+        }
+        return;
+      }
+
       if (backrunVictimTx !== undefined) {
         const waves: BackrunEvaluatedWave[] = [];
-        const evalBudgetMs = Number(values["backrun-eval-budget-ms"] ?? "20000");
+        const evalBudgetMs =
+          replayMode === "production"
+            ? runtime!.executionCore.backrun.evalBudgetMs
+            : explicitBackrunEvalBudgetMs ?? 20000;
         assert(Number.isSafeInteger(evalBudgetMs) && evalBudgetMs > 0, "--backrun-eval-budget-ms must be a positive integer");
         assert(runtime, "backrun replay requires a warmed runtime");
         // Dynamic import: like every runtime module here, only after env isolation is sealed.
@@ -4662,6 +4863,7 @@ async function main(): Promise<void> {
           const builderBundles = failed ? [] : builderExecutor?.dryRunBundles ?? [];
           const summary = {
             schema: "backrun-replay-summary/v1",
+            replayProvenance,
             runDir,
             targetBlock,
             anchorBlock,
@@ -4812,6 +5014,7 @@ async function main(): Promise<void> {
 
           const summary = {
             schema: "observed-victims-replay-summary/v1",
+            replayProvenance,
             runDir,
             targetBlock,
             anchorBlock,
@@ -4894,6 +5097,7 @@ async function main(): Promise<void> {
       const simMetrics = summarizeReplayEvents(process.env.SEARCHER_EVENTS_PATH!, allRecorded);
       const summary = {
         schema: "live-dryrun-replay-summary/v1",
+        replayProvenance,
         runDir,
         dirs,
         canonicalWarmStateDir,
