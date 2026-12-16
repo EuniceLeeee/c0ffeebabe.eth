@@ -3694,12 +3694,12 @@ test("oracleTouch PropAMM family with 100% pool-inactive-at-anchor edges passes 
     writeSyntheticFamily(venuesRoot, sigStatic, { enabled: true, programIds: ["s0"] });
     const fOracle = writeSyntheticFamily(venuesRoot, sigOracle, { enabled: true, programIds: ["prop0"] });
 
-    // Add declarative oracleTouch metadata to the PropAMM family definition (matching compiled oracle.json output)
+    // Add declarative oracleTouch metadata to the PropAMM family definition (matching compiled touched.json output)
     const oracleDefPath = join(fOracle.familyDir, `selector-${selOracle.slice(2)}.json`);
     const oracleDefRaw = JSON.parse(readFileSync(oracleDefPath, "utf8"));
     oracleDefRaw.directState.on = ["call-target", "log-emitter", "asset-transfer-endpoint", "oracle"];
     oracleDefRaw.oracleTouch = {
-      format: "selector-oracle-touch/v1",
+      format: "selector-touched/v1",
       probes: [
         {
           id: "prop-amm-oracle",
@@ -3769,6 +3769,16 @@ test("oracleTouch PropAMM family with 100% pool-inactive-at-anchor edges passes 
       }),
     });
     assert.equal(res.receipt.families[selOracle]?.status, "PASS");
+    assert.ok(
+      res.receipt.capabilityFingerprints?.capabilities.compiler &&
+        res.receipt.capabilityFingerprints?.capabilities.pricing,
+      "runUnifiedProtocolAcceptance must natively stamp verified compiler & pricing capabilityFingerprints onto receipt",
+    );
+    assert.equal(
+      res.receipt.capabilityFingerprints?.capabilities.sizing,
+      undefined,
+      "cold-start protocol acceptance must NOT falsely stamp unverified sizing capability",
+    );
     assert.equal(res.receipt.families[selOracle]?.metrics.depletedNoViableDepth, true);
     assert.equal(res.receipt.families[SEL_1]?.status, "PASS");
     assert.equal(

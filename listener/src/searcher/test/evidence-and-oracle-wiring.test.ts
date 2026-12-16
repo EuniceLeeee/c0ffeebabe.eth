@@ -48,6 +48,12 @@ import {
 } from "../orderflow/observed-orderflow-journal.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import {
+  loadVerifiedTouchBindingsTableSync,
+  resolveEdgeGroundTruthFromSubtrees,
+  writeTouchBindingsTableAtomic,
+} from "../parquet-edge-touch-bindings.js";
+import { productionPoolLogScopes } from "../venues/production-pool-log-scopes.js";
+import {
   buildVerifiedCallTargetIndex,
   createPinnedOwnerStateReader,
   DEFAULT_MAX_PROPAMM_PREWARM_SEEDS,
@@ -860,10 +866,11 @@ test("startBuilderStateStreamTrigger writes per-block deduplicated kind=4 record
   }
 });
 
-test("Surgical oracle call-target index recovers 0xda7afeed/0x10e1a2b6 while excluding non-oracle AMMs & decoupling prewarm budget", () => {
+test("Strict new-table oracle call-target index admits verified oracle targets, rejects same-edge unverified neighbors, and decouples prewarm budget", () => {
   const oracleDa7 = "0xda7afeed021eafc1c1af9c362de477dad0396b81";
   const oracleDa7Sibling = "0xda7afeed01000000000000000000000000008c5f";
   const oracle10e = "0x10e1a2b624e14ac59426199e520320313a98b0be";
+  const sameEdgeUnverifiedHelper = "0x9c41663bb8d6800c8050e2fbf98e86ad01c973e3";
   const curve3Pool = "0xbebc44782c7db0a1a60cb6fe97d0b483032ff1c7";
   const precompile = "0x0000000000000000000000000000000000000001";
 
@@ -879,16 +886,19 @@ test("Surgical oracle call-target index recovers 0xda7afeed/0x10e1a2b6 while exc
   // Add 350 synthetic oracleTouch edges to verify trigger index vs prewarm budget decoupling!
   const extraTouches = new Map<string, Array<{ poolAddress: string; poolId: string | null; activity: { on: string[]; assets: string[] } }>>();
   extraTouches.set("propamm-goliath-1", [
-    { poolAddress: oracleDa7, poolId: null, activity: { on: ["call-target", "log-emitter"], assets: [] } },
-    { poolAddress: oracle10e, poolId: null, activity: { on: ["asset-transfer-endpoint", "call-target", "log-emitter"], assets: [] } },
+    // Verified per-(edge, address) oracle tags from new touch-bindings table
+    { poolAddress: oracleDa7, poolId: null, activity: { on: ["call-target", "oracle", "log-emitter"], assets: [] } },
+    { poolAddress: oracle10e, poolId: null, activity: { on: ["call-target", "oracle", "log-emitter", "asset-transfer-endpoint"], assets: [] } },
+    // Same-edge unverified neighbor without "oracle" MUST be strictly excluded (no legacy isOracleEdge widening!)
+    { poolAddress: sameEdgeUnverifiedHelper, poolId: null, activity: { on: ["call-target", "log-emitter"], assets: [] } },
     { poolAddress: WETH, poolId: null, activity: { on: ["call-target", "oracle"], assets: [] } },
     { poolAddress: precompile, poolId: null, activity: { on: ["call-target", "oracle"], assets: [] } },
   ]);
   extraTouches.set("propamm-goliath-2", [
-    { poolAddress: oracleDa7Sibling, poolId: null, activity: { on: ["call-target", "log-emitter"], assets: [] } },
+    { poolAddress: oracleDa7Sibling, poolId: null, activity: { on: ["call-target", "oracle", "log-emitter"], assets: [] } },
   ]);
   extraTouches.set("propamm-quarantined", [
-    { poolAddress: oracleDa7, poolId: null, activity: { on: ["call-target", "log-emitter"], assets: [] } },
+    { poolAddress: oracleDa7, poolId: null, activity: { on: ["call-target", "oracle", "log-emitter"], assets: [] } },
   ]);
   // Regular AMM with ["call-target", "log-emitter"] on Curve 3Pool MUST NOT enter verifiedCallTargetIndex!
   extraTouches.set("univ3-regular-1", [
@@ -899,7 +909,7 @@ test("Surgical oracle call-target index recovers 0xda7afeed/0x10e1a2b6 while exc
     const id = `propamm-bulk-${i}`;
     sqlEdges.push(mkSqlEdge({ id, poolAddress: addr20(0x20000 + i), selector: "0x9908fc8b" }));
     extraTouches.set(id, [
-      { poolAddress: oracleDa7, poolId: null, activity: { on: ["call-target", "log-emitter"], assets: [] } },
+      { poolAddress: oracleDa7, poolId: null, activity: { on: ["call-target", "oracle", "log-emitter"], assets: [] } },
     ]);
   }
 
@@ -913,10 +923,17 @@ test("Surgical oracle call-target index recovers 0xda7afeed/0x10e1a2b6 while exc
 
   const index = buildVerifiedCallTargetIndex(producer);
 
-  // Positive: 0xda7afeed & 0x10e1a2b6 recovered!
+  // Positive: verified "oracle"-tagged 0xda7afeed & 0x10e1a2b6 admitted!
   assert.ok(index.get(oracleDa7)?.includes("propamm-goliath-1"), "0xda7afeed must wake propamm-goliath-1");
   assert.equal(index.get(oracleDa7)?.length, 351, "0xda7afeed must cover propamm-goliath-1 + 350 bulk oracle edges (excluding quarantined)");
   assert.deepEqual(index.get(oracle10e), ["propamm-goliath-1"], "0x10e1a2b6 must wake propamm-goliath-1");
+
+  // Strict per-(edge, address) admission: same-edge unverified helper without "oracle" is strictly EXCLUDED!
+  assert.equal(
+    index.has(sameEdgeUnverifiedHelper),
+    false,
+    "unverified same-edge neighbor without 'oracle' must NEVER enter verifiedCallTargetIndex",
+  );
 
   // Strict address isolation: sibling prefix 0xda7afeed01... only wakes goliath-2, never goliath-1!
   assert.deepEqual(index.get(oracleDa7Sibling), ["propamm-goliath-2"]);
@@ -940,6 +957,122 @@ test("Surgical oracle call-target index recovers 0xda7afeed/0x10e1a2b6 while exc
 
   const tightSeeds = selectBoundedPropAmmPrewarmSeeds(producer, index, 32);
   assert.equal(tightSeeds.size, 32, "prewarm seeds must obey explicit cap independent of trigger index size");
+});
+
+test("Batch C T1+T2 exporter round-trip: logged verified oracle targets preserve 'oracle' tag while same-edge unverified neighbors stay excluded", async () => {
+  const goliathPool = "0x4367985a63063fc970b009c6e599e9225181f551";
+  const oracleStatic = "0xda7afeed021eafc1c1af9c362de477dad0396b81";
+  const oracleCall = "0x10e1a2b624e14ac59426199e520320313a98b0be";
+  const unverifiedNeighbor = "0x9c41663bb8d6800c8050e2fbf98e86ad01c973e3";
+  const sampleBizTopic = "0x1111111111111111111111111111111111111111111111111111111111111111";
+
+  const edge = mkSqlEdge({
+    id: "propamm-logged-oracle-roundtrip",
+    poolAddress: goliathPool,
+    selector: "0x9908fc8b",
+    tokenIn: WETH,
+    tokenOut: USDC,
+  });
+
+  const derived = resolveEdgeGroundTruthFromSubtrees({
+    edge,
+    subtrees: [
+      {
+        txHash: hash32(0xbac0),
+        blockNumber: 26_641_000,
+        rootPath: "0",
+        settledTokens: [WETH, USDC],
+        subtreeLogs: [],
+        externalCalls: [
+          { kind: "staticcall", sender: goliathPool, target: oracleStatic, sel: "0xfeaf968c", input: "0xfeaf968c" },
+          { kind: "call", sender: goliathPool, target: oracleCall, sel: "0x12345678", input: "0x12345678" },
+          { kind: "staticcall", sender: goliathPool, target: unverifiedNeighbor, sel: "0xabcdef01", input: "0xabcdef01" },
+        ],
+      },
+    ],
+    externalContractFacts: new Map([
+      [
+        oracleStatic,
+        {
+          address: oracleStatic,
+          logCount: 120,
+          nonErc20LogCount: 120,
+          distinctTransferTokens: 0,
+          sampleLog: { address: oracleStatic, topics: [sampleBizTopic], data: "0x" },
+        },
+      ],
+      [
+        oracleCall,
+        {
+          address: oracleCall,
+          logCount: 64,
+          nonErc20LogCount: 64,
+          distinctTransferTokens: 4,
+          sampleLog: { address: oracleCall, topics: [sampleBizTopic], data: "0x" },
+        },
+      ],
+      [
+        unverifiedNeighbor,
+        {
+          address: unverifiedNeighbor,
+          logCount: 50,
+          nonErc20LogCount: 50,
+          distinctTransferTokens: 2,
+          sampleLog: { address: unverifiedNeighbor, topics: [sampleBizTopic], data: "0x" },
+        },
+      ],
+    ]),
+    leafWriteFacts: new Map(),
+    poolLogScopes: productionPoolLogScopes(),
+    scopedSingletonAddresses: new Set(),
+    assetScopedAddresses: new Set(),
+    // Only oracleStatic, oracleCall (and mistakenly WETH, which must be rejected as settlement asset!)
+    verifiedOracleTouchTargets: new Set([oracleStatic, oracleCall, WETH]),
+  });
+
+  const byAddr = new Map(derived.touches.map((t) => [t.poolAddress.toLowerCase(), t]));
+  assert.deepEqual(
+    byAddr.get(oracleStatic)?.activity?.on,
+    ["call-target", "oracle", "log-emitter"],
+    "logged staticcall verified oracle target must preserve 'oracle' tag",
+  );
+  assert.deepEqual(
+    byAddr.get(oracleCall)?.activity?.on,
+    ["call-target", "oracle", "log-emitter", "asset-transfer-endpoint"],
+    "logged call verified oracle target must preserve 'oracle' tag alongside call-target/log-emitter/asset-transfer-endpoint",
+  );
+  assert.deepEqual(
+    byAddr.get(unverifiedNeighbor)?.activity?.on,
+    ["call-target", "log-emitter"],
+    "same-edge unverified neighbor must NOT receive 'oracle' tag",
+  );
+  assert.equal(byAddr.has(WETH), false, "settlement asset must never be emitted as oracle touch");
+
+  // Full atomic table write -> load -> buildVerifiedCallTargetIndex round-trip!
+  const tmpDir = await mkdtemp(join(tmpdir(), "batch-c-oracle-table-"));
+  try {
+    const filePath = join(tmpDir, "edge-touch-bindings.ndjson.gz");
+    const sealed = writeTouchBindingsTableAtomic({
+      filePath,
+      sourceEdgesSha256: "b".repeat(64),
+      fromBlock: 26_640_000,
+      toBlock: 26_641_000,
+      edges: [edge],
+      touchesByEdgeKey: new Map([[edge.candidateInstanceKey, derived.touches]]),
+      resourceKeysByEdgeKey: new Map([[edge.candidateInstanceKey, derived.resourceKeys]]),
+    });
+    const loaded = loadVerifiedTouchBindingsTableSync(filePath, sealed.sha256);
+    const idx = buildVerifiedCallTargetIndex({ sqlEdges: [edge], touchBindings: loaded });
+    assert.deepEqual(idx.get(oracleStatic), [edge.candidateInstanceKey]);
+    assert.deepEqual(idx.get(oracleCall), [edge.candidateInstanceKey]);
+    assert.equal(
+      idx.has(unverifiedNeighbor),
+      false,
+      "strict new-table call-target index must reject same-edge unverified neighbor after table round-trip",
+    );
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test("AST boundary guard catches omitted journal wiring in builder-state-stream-trigger, public-mempool-backrun-trigger, and main.ts", () => {

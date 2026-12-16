@@ -284,6 +284,11 @@ export interface AcceptanceInvalidationScope {
 export function computeAcceptanceCapabilityFingerprints(
   listenerSrcRoot?: string,
 ): AcceptanceCapabilityFingerprints;
+export function mergeVerifiedCapabilityFingerprints(
+  previousFingerprints: AcceptanceCapabilityFingerprints | null | undefined,
+  currentFingerprints: AcceptanceCapabilityFingerprints,
+  verifiedCapabilities: readonly AcceptanceCapabilityName[],
+): AcceptanceCapabilityFingerprints;
 
 export function classifyAcceptanceInvalidationScope(
   prevFingerprints: AcceptanceCapabilityFingerprints | null | undefined,

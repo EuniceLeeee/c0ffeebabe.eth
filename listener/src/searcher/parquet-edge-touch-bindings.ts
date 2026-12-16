@@ -1133,11 +1133,21 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
             const tKey = touchedPoolKey(w, null);
             if (seenTouchKey.has(tKey)) continue;
             seenTouchKey.add(tKey);
+            const wIsSettlementAsset =
+              w === edge.tokenIn.toLowerCase() ||
+              w === edge.tokenOut.toLowerCase() ||
+              allSettledTokens.has(w);
+            const wVerifiedOracle =
+              Boolean(input.verifiedOracleTouchTargets?.has(w)) &&
+              !wIsSettlementAsset &&
+              (input.externalContractFacts.get(w)?.distinctTransferTokens ?? 0) <= 12;
             const touch: SqlExtraPoolTouch = Object.freeze({
               poolAddress: w,
               poolId: null,
               activity: Object.freeze({
-                on: Object.freeze(["call-target", "log-emitter"] as const),
+                on: wVerifiedOracle
+                  ? Object.freeze(["call-target", "oracle", "log-emitter"] as const)
+                  : Object.freeze(["call-target", "log-emitter"] as const),
                 assets: Object.freeze([] as const),
               }),
             });
@@ -1234,6 +1244,14 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
       });
       continue;
     }
+    const isSettlementAssetTarget =
+      target === edge.tokenIn.toLowerCase() ||
+      target === edge.tokenOut.toLowerCase() ||
+      allSettledTokens.has(target);
+    const isVerifiedOracleTarget =
+      Boolean(input.verifiedOracleTouchTargets?.has(target)) &&
+      !isSettlementAssetTarget &&
+      (extFact?.distinctTransferTokens ?? 0) <= 12;
     if (kind === "call") {
       const relevantAssets = Object.freeze(
         [...new Set([edge.tokenIn.toLowerCase(), edge.tokenOut.toLowerCase(), ...allSettledTokens])]
@@ -1244,7 +1262,9 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
         poolAddress: target,
         poolId: null,
         activity: Object.freeze({
-          on: Object.freeze(["call-target", "log-emitter", "asset-transfer-endpoint"] as const),
+          on: isVerifiedOracleTarget
+            ? Object.freeze(["call-target", "oracle", "log-emitter", "asset-transfer-endpoint"] as const)
+            : Object.freeze(["call-target", "log-emitter", "asset-transfer-endpoint"] as const),
           assets: relevantAssets,
         }),
       });
@@ -1263,7 +1283,9 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
         poolAddress: target,
         poolId: null,
         activity: Object.freeze({
-          on: Object.freeze(["call-target", "log-emitter"] as const),
+          on: isVerifiedOracleTarget
+            ? Object.freeze(["call-target", "oracle", "log-emitter"] as const)
+            : Object.freeze(["call-target", "log-emitter"] as const),
           assets: Object.freeze([] as const),
         }),
       });

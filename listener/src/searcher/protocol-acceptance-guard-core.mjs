@@ -1036,7 +1036,10 @@ const CAPABILITY_SEED_FILES = Object.freeze({
     "searcher/backrun/victim-touch.ts",
     "searcher/parquet-edge-touch-bindings.ts",
     "searcher/pool-leg-refresh.ts",
+    "searcher/rule4-causal-precision-replay.ts",
     "searcher/runtime/backrun-victim-runtime.ts",
+    "searcher/venues/production-pool-log-scopes.ts",
+    "searcher/venues/shared-touched.json",
   ]),
   pricing: Object.freeze([
     "searcher/live-sql-pricing-admission.ts",
@@ -1096,7 +1099,9 @@ const CAPABILITY_ALLOWED_TRANSITIVE_PREFIXES = Object.freeze({
     "searcher/backrun/victim-touch",
     "searcher/parquet-edge-touch-bindings",
     "searcher/pool-leg-refresh",
+    "searcher/rule4-causal-precision-replay",
     "searcher/runtime/backrun-victim-runtime",
+    "searcher/venues/production-pool-log-scopes",
   ]),
   pricing: Object.freeze([
     "searcher/live-sql-pricing-admission",
@@ -1204,6 +1209,50 @@ export function computeAcceptanceCapabilityFingerprints(
     capabilities[capName] = closure.sha256;
     fileCounts[capName] = closure.files.length;
     trackedFiles[capName] = closure.files;
+  }
+  const overallSha256 = sha256Json([
+    "acceptance-capability-manifest",
+    ACCEPTANCE_CAPABILITY_MANIFEST_VERSION,
+    capabilities,
+  ]);
+  return Object.freeze({
+    schemaVersion: ACCEPTANCE_CAPABILITY_MANIFEST_VERSION,
+    capabilities: Object.freeze(capabilities),
+    fileCounts: Object.freeze(fileCounts),
+    trackedFiles: Object.freeze(trackedFiles),
+    overallSha256,
+  });
+}
+
+/**
+ * Merges newly verified capability digests into any prior receipt capability snapshot
+ * without silently stamping capabilities that the current verification pass did NOT run.
+ */
+export function mergeVerifiedCapabilityFingerprints(
+  previousFingerprints,
+  currentFingerprints,
+  verifiedCapabilities,
+) {
+  assert(
+    currentFingerprints &&
+      typeof currentFingerprints === "object" &&
+      currentFingerprints.capabilities,
+    "mergeVerifiedCapabilityFingerprints requires a valid current AcceptanceCapabilityFingerprints object",
+  );
+  const verifiedSet = new Set(verifiedCapabilities ?? []);
+  const capabilities = {};
+  const fileCounts = {};
+  const trackedFiles = {};
+  for (const capName of Object.keys(CAPABILITY_SEED_FILES)) {
+    if (verifiedSet.has(capName)) {
+      capabilities[capName] = currentFingerprints.capabilities[capName];
+      fileCounts[capName] = currentFingerprints.fileCounts?.[capName] ?? 0;
+      trackedFiles[capName] = Object.freeze([...(currentFingerprints.trackedFiles?.[capName] ?? [])]);
+    } else if (previousFingerprints?.capabilities && previousFingerprints.capabilities[capName] !== undefined) {
+      capabilities[capName] = previousFingerprints.capabilities[capName];
+      fileCounts[capName] = previousFingerprints.fileCounts?.[capName] ?? 0;
+      trackedFiles[capName] = Object.freeze([...(previousFingerprints.trackedFiles?.[capName] ?? [])]);
+    }
   }
   const overallSha256 = sha256Json([
     "acceptance-capability-manifest",

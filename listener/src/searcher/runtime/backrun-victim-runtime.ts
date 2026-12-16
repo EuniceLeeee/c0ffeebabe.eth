@@ -826,14 +826,10 @@ export function buildVerifiedCallTargetIndex(
   };
   const edges = producer.sqlEdges ?? [];
   const { sqlPoolActivity } = buildSqlRuntimeRefreshBindings({ edges });
-  const oracleEdgeIds = new Set<string>();
   for (const edge of edges) {
     const on = sqlPoolActivity.get(edge.candidateInstanceKey)?.on;
-    if (on?.includes("oracle")) {
-      oracleEdgeIds.add(edge.candidateInstanceKey);
-      if (edge.poolId === null && on.includes("call-target")) {
-        add(edge.poolAddress, edge.candidateInstanceKey);
-      }
+    if (on?.includes("oracle") && edge.poolId === null && on.includes("call-target")) {
+      add(edge.poolAddress, edge.candidateInstanceKey);
     }
   }
   for (const [id, touches] of producer.touchBindings?.sqlExtraPoolTouches ?? []) {

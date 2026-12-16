@@ -80,14 +80,18 @@ import {
   ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
   CLAIM_ACCEPTANCE_SCHEMA_VERSION,
   PRICING_HASH_SCHEMA_VERSION,
+  computeAcceptanceCapabilityFingerprints,
   computeIndependentProgramHash,
   DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
   discoverAdaptedSelectorFamilies,
+  mergeVerifiedCapabilityFingerprints,
   readAcceptanceReceipt,
   resolveAcceptanceLayout,
   writeAcceptanceReceiptAtomic,
+  type AcceptanceCapabilityName,
   type AcceptanceLayout,
   type AdaptedSelectorFamilyInfo,
+  type CapabilityVerificationRecord,
   type ClaimBindingsReceiptEntry,
   type ClaimTouchBindingsReceiptEntry,
   type FamilyAcceptanceRecord,
@@ -5804,12 +5808,34 @@ export async function runUnifiedProtocolAcceptance(
       } satisfies BackrunReplayCacheFile);
     }
 
+    const priorReceipt = readAcceptanceReceipt(layout.receiptFile);
+    const verifiedCapabilities: AcceptanceCapabilityName[] = [
+      "compiler",
+      "pricing",
+      ...(shouldRunGate4 && gate4Extracted && rule4Report ? (["touch"] as const) : []),
+    ];
+    const currentCapabilityFingerprints = computeAcceptanceCapabilityFingerprints();
+    const mergedCapabilityFingerprints = mergeVerifiedCapabilityFingerprints(
+      priorReceipt?.capabilityFingerprints ?? null,
+      currentCapabilityFingerprints,
+      verifiedCapabilities,
+    );
+    const capabilityVerification: CapabilityVerificationRecord = {
+      verifiedAt: new Date(nowMs).toISOString(),
+      overallSha256: mergedCapabilityFingerprints.overallSha256,
+      changedCapabilities: verifiedCapabilities,
+      verifiedTargets: ["src/searcher/test/protocol-acceptance-test.ts"],
+      fullAcceptanceReran: true,
+    };
+
     const receipt: ProtocolAcceptanceReceipt = {
       schemaVersion: 1,
       tableAnchorBlock: bundle.anchorBlock,
       tableAnchorBlockHash: bundle.anchorBlockHash,
       tableUpdatedAtMs: bundle.updatedAtMs,
       refreshIntervalBlocks: ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
+      capabilityFingerprints: mergedCapabilityFingerprints,
+      capabilityVerification,
       ...(touchBindingsReceipt ? { touchBindings: touchBindingsReceipt } : {}),
       ...(claimBindingsReceipt ? { claimBindings: claimBindingsReceipt } : {}),
       ...(claimTouchBindingsReceipt ? { claimTouchBindings: claimTouchBindingsReceipt } : {}),

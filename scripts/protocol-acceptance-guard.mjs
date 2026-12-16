@@ -26,6 +26,7 @@ export const {
   computeIndependentProgramHash,
   diffAcceptanceWork,
   discoverAdaptedSelectorFamilies,
+  mergeVerifiedCapabilityFingerprints,
   readAcceptanceReceipt,
   resolveAcceptanceLayout,
   resolveUnifiedAcceptanceRuntimeInputs,

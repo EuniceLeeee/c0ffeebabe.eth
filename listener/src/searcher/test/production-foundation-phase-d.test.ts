@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -11,6 +11,7 @@ import {
   computeAcceptanceCapabilityFingerprints,
   computeFamilySemanticDigest,
   diffAcceptanceWork,
+  mergeVerifiedCapabilityFingerprints,
   readAcceptanceReceipt,
   writeAcceptanceReceiptAtomic,
 } from "../protocol-acceptance-guard-core.mjs";
@@ -300,6 +301,18 @@ test("Phase D: Acceptance Dependency Fingerprints track real repo capabilities a
   assert(
     realFp.trackedFiles.touch.includes("searcher/runtime/backrun-victim-runtime.ts"),
     "touch capability fingerprint must track runtime/backrun-victim-runtime.ts",
+  );
+  assert(
+    realFp.trackedFiles.touch.includes("searcher/venues/shared-touched.json"),
+    "touch capability fingerprint must track venues/shared-touched.json",
+  );
+  assert(
+    realFp.trackedFiles.touch.includes("searcher/venues/production-pool-log-scopes.ts"),
+    "touch capability fingerprint must track venues/production-pool-log-scopes.ts",
+  );
+  assert(
+    realFp.trackedFiles.touch.includes("searcher/rule4-causal-precision-replay.ts"),
+    "touch capability fingerprint must track rule4-causal-precision-replay.ts",
   );
   assert(
     realFp.trackedFiles.sizing.includes("searcher/backrun/victim-evaluator.ts"),
@@ -610,6 +623,42 @@ test("Batch A D2 closed-loop: mutating Sizing or Compiler capability fingerprint
     assert.equal(res3.reran, true);
     assert.equal(res3.capabilityVerified, true);
     assert.equal(res3.readiness.passed, true);
+
+    // 5. Batch C: mergeVerifiedCapabilityFingerprints updates ONLY verified capabilities and NEVER
+    // silently stamps over unverified drift (e.g. sizing drift remains detected if only acceptance ran)!
+    const staleSizingPrior = {
+      ...currentFp,
+      capabilities: {
+        ...currentFp.capabilities,
+        pricing: "1".repeat(64),
+        sizing: "2".repeat(64),
+      },
+    };
+    const mergedAfterAcceptanceOnly = mergeVerifiedCapabilityFingerprints(
+      staleSizingPrior,
+      currentFp,
+      ["compiler", "pricing", "touch"],
+    );
+    assert.equal(mergedAfterAcceptanceOnly.capabilities.pricing, currentFp.capabilities.pricing);
+    assert.equal(mergedAfterAcceptanceOnly.capabilities.touch, currentFp.capabilities.touch);
+    assert.equal(
+      mergedAfterAcceptanceOnly.capabilities.sizing,
+      "2".repeat(64),
+      "unverified sizing drift MUST stay preserved rather than being falsely stamped",
+    );
+    const postMergeScope = classifyAcceptanceInvalidationScope(mergedAfterAcceptanceOnly, currentFp);
+    assert.deepEqual(postMergeScope.changedCapabilities, ["sizing"]);
+
+    // Confirm protocol-acceptance-test.ts natively wires mergeVerifiedCapabilityFingerprints on receipt write
+    const acceptanceSrc = readFileSync(
+      join(LISTENER_SRC_ROOT, "searcher/test/protocol-acceptance-test.ts"),
+      "utf8",
+    );
+    assert(
+      acceptanceSrc.includes("mergeVerifiedCapabilityFingerprints") &&
+        acceptanceSrc.includes("capabilityFingerprints: mergedCapabilityFingerprints"),
+      "protocol-acceptance-test.ts must natively stamp capabilityFingerprints onto acceptance receipts",
+    );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
