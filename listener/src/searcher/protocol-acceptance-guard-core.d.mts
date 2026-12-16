@@ -119,6 +119,14 @@ export interface ClaimTouchBindingsReceiptEntry {
   readonly quarantinedClaimCount: number;
 }
 
+export interface CapabilityVerificationRecord {
+  readonly verifiedAt: string;
+  readonly overallSha256: string;
+  readonly changedCapabilities: readonly AcceptanceCapabilityName[];
+  readonly verifiedTargets: readonly string[];
+  readonly fullAcceptanceReran: boolean;
+}
+
 export interface ProtocolAcceptanceReceipt {
   readonly schemaVersion: 1;
   readonly tableAnchorBlock: number;
@@ -129,6 +137,7 @@ export interface ProtocolAcceptanceReceipt {
   readonly claimBindings?: ClaimBindingsReceiptEntry;
   readonly claimTouchBindings?: ClaimTouchBindingsReceiptEntry;
   readonly capabilityFingerprints?: AcceptanceCapabilityFingerprints;
+  readonly capabilityVerification?: CapabilityVerificationRecord;
   readonly families: Readonly<Record<string, FamilyAcceptanceRecord>>;
 }
 
@@ -173,10 +182,29 @@ export function assertProtocolAcceptanceLaunchReady(input: {
   readonly environment?: Readonly<Record<string, string | undefined>>;
   /** "advisory" (dry-run only) reports violations instead of throwing. */
   readonly enforcement?: AcceptanceEnforcement;
+  readonly listenerSrcRoot?: string;
+  readonly requireCapabilityFingerprints?: boolean;
 }): {
-  readonly passed: boolean; readonly enforcement: AcceptanceEnforcement; readonly violations: readonly string[];
-  readonly activeCount: number; readonly tableAnchorBlock: number; readonly ageBlocks: number;
+  readonly passed: boolean;
+  readonly enforcement: AcceptanceEnforcement;
+  readonly violations: readonly string[];
+  readonly activeCount: number;
+  readonly tableAnchorBlock: number;
+  readonly ageBlocks: number;
+  readonly capabilityFingerprintsChecked: boolean;
+  readonly changedCapabilities: readonly AcceptanceCapabilityName[];
 };
+
+export function stampReceiptCapabilityFingerprints(
+  receiptPath: string,
+  capabilityFingerprints: AcceptanceCapabilityFingerprints,
+  verificationMeta?: {
+    readonly verifiedAt?: string;
+    readonly changedCapabilities?: readonly AcceptanceCapabilityName[];
+    readonly verifiedTargets?: readonly string[];
+    readonly fullAcceptanceReran?: boolean;
+  },
+): ProtocolAcceptanceReceipt;
 export type AcceptanceEnforcement = "enforce" | "advisory";
 
 export interface UnifiedAcceptanceRuntimeInputs {

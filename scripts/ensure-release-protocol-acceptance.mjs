@@ -11,10 +11,12 @@ import {
   diffAcceptanceWork,
   readAcceptanceReceipt,
   resolveAcceptanceLayout,
+  stampReceiptCapabilityFingerprints,
 } from './protocol-acceptance-guard.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '..');
+const defaultListenerSrcRoot = resolve(repoRoot, 'listener/src');
 const defaultVenuesRoot = resolve(repoRoot, 'listener/src/searcher/venues/selector-native');
 const acceptanceRunnerPath = resolve(repoRoot, 'listener/src/searcher/test/protocol-acceptance-test.ts');
 const tsxLoaderPath = resolve(repoRoot, 'listener/node_modules/tsx/dist/loader.mjs');
@@ -101,13 +103,41 @@ async function defaultRunAcceptance({
   }
 }
 
+async function defaultRunCapabilityChecks({
+  recommendedTestTargets,
+  environment,
+}) {
+  const targets = recommendedTestTargets.filter((t) => !t.endsWith('protocol-acceptance-test.ts'));
+  assert(targets.length > 0, 'capability verification requires >= 1 concrete test target');
+  const res = spawnSync(
+    process.execPath,
+    ['--import', tsxLoaderPath, '--test', ...targets],
+    {
+      cwd: join(repoRoot, 'listener'),
+      env: { ...environment, SEARCHER_DRY_RUN: '1' },
+      encoding: 'utf8',
+      stdio: 'inherit',
+    },
+  );
+  if (res.error) throw res.error;
+  if (res.status !== 0) {
+    throw new Error(
+      `targeted capability verification failed with code ${res.status} for targets: ${targets.join(', ')}`,
+    );
+  }
+  return Object.freeze({ passed: true, targets: Object.freeze(targets) });
+}
+
 /**
- * Release preflight gate: checks whether any active family's semanticDigest
- * changed or the isolated 7200-block tables expired, automatically re-running
- * unified protocol acceptance when needed, then asserts PASS readiness.
+ * Release preflight gate: checks whether any active family's semanticDigest,
+ * shared capability fingerprints, or isolated 7200-block tables are stale,
+ * automatically executes the exact invalidated full-acceptance and/or targeted
+ * capability verification suites, stamps verified capability fingerprints onto
+ * the receipt ONLY after tests pass, and asserts launch readiness fail-closed.
  */
 export async function ensureReleaseProtocolAcceptance({
   venuesRoot = defaultVenuesRoot,
+  listenerSrcRoot = defaultListenerSrcRoot,
   acceptanceRoot = DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
   currentHead,
   refreshIntervalBlocks = ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
@@ -117,8 +147,11 @@ export async function ensureReleaseProtocolAcceptance({
   seedExportDir,
   seedContinuationDir,
   runAcceptance,
+  runCapabilityChecks,
+  requireCapabilityFingerprints = false,
 }) {
   const resolvedVenuesRoot = resolve(venuesRoot);
+  const resolvedListenerSrcRoot = listenerSrcRoot ? resolve(listenerSrcRoot) : undefined;
   const resolvedAcceptanceRoot = resolve(acceptanceRoot);
   const layout = resolveAcceptanceLayout(resolvedAcceptanceRoot);
   const receipt = readAcceptanceReceipt(layout.receiptFile);
@@ -129,9 +162,24 @@ export async function ensureReleaseProtocolAcceptance({
     refreshIntervalBlocks,
     onlyActive: true,
     environment,
+    listenerSrcRoot: resolvedListenerSrcRoot,
   });
 
-  const needsRerun = work.tablesStale || work.staleOrChangedSelectors.length > 0;
+  const capInv = work.capabilityInvalidation;
+  const capabilityChanged = Boolean(
+    capInv &&
+      capInv.changedCapabilities.length > 0 &&
+      (!capInv.coldStart || requireCapabilityFingerprints),
+  );
+  const requiresFullByCapability = Boolean(capabilityChanged && capInv.requiresFullFamilyReacceptance);
+  const targetedTestTargets = capabilityChanged
+    ? capInv.recommendedTestTargets.filter((t) => !t.endsWith('protocol-acceptance-test.ts'))
+    : [];
+  const needsRerun =
+    work.tablesStale || work.staleOrChangedSelectors.length > 0 || requiresFullByCapability;
+  const needsCapabilityChecks =
+    capabilityChanged && (targetedTestTargets.length > 0 || !needsRerun);
+
   if (needsRerun) {
     const effectiveRpcUrl = readRpcUrl(rpcFile, rpcUrl);
     const runner = runAcceptance ?? defaultRunAcceptance;
@@ -149,13 +197,46 @@ export async function ensureReleaseProtocolAcceptance({
     });
   }
 
+  let capabilityVerified = false;
+  if (needsCapabilityChecks) {
+    const capRunner = runCapabilityChecks ?? defaultRunCapabilityChecks;
+    await capRunner({
+      changedCapabilities: capInv.changedCapabilities,
+      invalidatedGates: capInv.invalidatedGates,
+      recommendedTestTargets: targetedTestTargets,
+      work,
+      environment,
+    });
+    capabilityVerified = true;
+  }
+
+  if (
+    (needsRerun || capabilityVerified) &&
+    work.capabilityFingerprints &&
+    existsSync(layout.receiptFile)
+  ) {
+    stampReceiptCapabilityFingerprints(layout.receiptFile, work.capabilityFingerprints, {
+      changedCapabilities: capInv?.changedCapabilities ?? [],
+      verifiedTargets: targetedTestTargets,
+      fullAcceptanceReran: needsRerun,
+    });
+  }
+
   const readiness = assertProtocolAcceptanceLaunchReady({
     venuesRoot: resolvedVenuesRoot,
     receiptPath: layout.receiptFile,
     currentHead,
     environment,
+    listenerSrcRoot: resolvedListenerSrcRoot,
+    requireCapabilityFingerprints,
   });
-  return Object.freeze({ reran: needsRerun, work, readiness });
+  return Object.freeze({
+    reran: needsRerun,
+    capabilityVerified,
+    verifiedCapabilityTargets: Object.freeze(targetedTestTargets),
+    work,
+    readiness,
+  });
 }
 
 async function runCli() {

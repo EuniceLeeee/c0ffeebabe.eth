@@ -491,6 +491,8 @@ export function assertProtocolAcceptanceLaunchReady({
   maxAgeBlocks = ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS,
   environment = process.env,
   enforcement = "enforce",
+  listenerSrcRoot = undefined,
+  requireCapabilityFingerprints = false,
 }) {
   assert(enforcement === "enforce" || enforcement === "advisory", `invalid acceptance enforcement: ${enforcement}`);
   assert(Number.isSafeInteger(currentHead) && currentHead > 0, `invalid currentHead for launch check: ${currentHead}`);
@@ -506,6 +508,27 @@ export function assertProtocolAcceptanceLaunchReady({
     violations.push(
       `acceptance receipt expired: age=${currentHead - receipt.tableAnchorBlock} blocks > max=${maxAgeBlocks} (anchor=${receipt.tableAnchorBlock}, head=${currentHead})`,
     );
+  }
+  let capabilityChanged = [];
+  let capabilityFingerprintsChecked = false;
+  if (listenerSrcRoot !== undefined || requireCapabilityFingerprints) {
+    const currentFp = computeAcceptanceCapabilityFingerprints(listenerSrcRoot);
+    capabilityFingerprintsChecked = true;
+    if (!receipt.capabilityFingerprints) {
+      if (requireCapabilityFingerprints) {
+        violations.push(
+          `acceptance receipt missing capabilityFingerprints (required for strict capability verification; overall=${currentFp.overallSha256.slice(0, 12)})`,
+        );
+      }
+    } else {
+      const capScope = classifyAcceptanceInvalidationScope(receipt.capabilityFingerprints, currentFp);
+      capabilityChanged = [...capScope.changedCapabilities];
+      if (capScope.changedCapabilities.length > 0) {
+        violations.push(
+          `capability fingerprints stale since acceptance (changed: ${capScope.changedCapabilities.join(", ")}; invalidated gates: ${capScope.invalidatedGates.join(", ")})`,
+        );
+      }
+    }
   }
   const families = discoverAdaptedSelectorFamilies(venuesRoot, environment);
   const activeFamilies = families.filter((f) => f.enabled);
@@ -550,7 +573,43 @@ export function assertProtocolAcceptanceLaunchReady({
     activeCount: activeFamilies.length,
     tableAnchorBlock: receipt.tableAnchorBlock,
     ageBlocks: currentHead - receipt.tableAnchorBlock,
+    capabilityFingerprintsChecked,
+    changedCapabilities: Object.freeze(capabilityChanged),
   });
+}
+
+/**
+ * Atomically stamps verified `capabilityFingerprints` (and verification audit metadata)
+ * onto an existing acceptance receipt. MUST only be called AFTER the required targeted
+ * capability tests or unified acceptance run have completed with exit code 0.
+ */
+export function stampReceiptCapabilityFingerprints(
+  receiptPath,
+  capabilityFingerprints,
+  verificationMeta = {},
+) {
+  assert(
+    capabilityFingerprints &&
+      typeof capabilityFingerprints === "object" &&
+      capabilityFingerprints.capabilities &&
+      typeof capabilityFingerprints.overallSha256 === "string",
+    "stampReceiptCapabilityFingerprints requires a valid AcceptanceCapabilityFingerprints object",
+  );
+  const existing = readAcceptanceReceipt(receiptPath);
+  assert(existing !== null, `cannot stamp capability fingerprints on missing receipt: ${resolve(receiptPath)}`);
+  const updated = {
+    ...existing,
+    capabilityFingerprints,
+    capabilityVerification: {
+      verifiedAt: verificationMeta.verifiedAt ?? new Date().toISOString(),
+      overallSha256: capabilityFingerprints.overallSha256,
+      changedCapabilities: [...(verificationMeta.changedCapabilities ?? [])],
+      verifiedTargets: [...(verificationMeta.verifiedTargets ?? [])],
+      fullAcceptanceReran: Boolean(verificationMeta.fullAcceptanceReran),
+    },
+  };
+  writeAcceptanceReceiptAtomic(receiptPath, updated);
+  return updated;
 }
 
 function hasSealedClaimTablesInReceipt(receipt) {
@@ -964,8 +1023,12 @@ const CAPABILITY_SEED_FILES = Object.freeze({
   ]),
   sizing: Object.freeze([
     "searcher/simulator/sim-amount-search.ts",
+    "searcher/simulator/sim-amount-selector.ts",
+    "searcher/simulator/blockscan-sim-amount-selector.ts",
     "searcher/simulator/solver-batch-probe.ts",
+    "searcher/simulator/eth-simulate-v1.ts",
     "searcher/solver/solver.ts",
+    "searcher/backrun/victim-evaluator.ts",
   ]),
   touch: Object.freeze([
     "searcher/blockscan-touched-state.ts",
@@ -985,6 +1048,16 @@ const CAPABILITY_SEED_FILES = Object.freeze({
     "searcher/live-run-victim-selector.ts",
     "searcher/runtime/live-snapshot-client.ts",
     "searcher/backrun/state-stream-historical-replay.ts",
+    "searcher/runtime/builder-state-stream-trigger.ts",
+    "searcher/runtime/public-mempool-backrun-trigger.ts",
+    "searcher/runtime/mev-blocker-backrun-trigger.ts",
+    "searcher/live-dryrun-replay-cli.ts",
+  ]),
+});
+
+const CAPABILITY_REPO_EXTRA_FILES = Object.freeze({
+  evidence: Object.freeze([
+    "scripts/export-live-readonly-snapshot.mjs",
   ]),
 });
 
@@ -1010,8 +1083,11 @@ const CAPABILITY_ALLOWED_TRANSITIVE_PREFIXES = Object.freeze({
   ]),
   sizing: Object.freeze([
     "searcher/simulator/sim-amount-",
+    "searcher/simulator/blockscan-sim-amount-selector",
     "searcher/simulator/solver-batch-probe",
+    "searcher/simulator/eth-simulate-v1",
     "searcher/solver/",
+    "searcher/backrun/victim-evaluator",
   ]),
   touch: Object.freeze([
     "searcher/blockscan-touched-state",
@@ -1030,6 +1106,10 @@ const CAPABILITY_ALLOWED_TRANSITIVE_PREFIXES = Object.freeze({
     "searcher/live-run-victim-selector",
     "searcher/runtime/live-snapshot-client",
     "searcher/backrun/state-stream-historical-replay",
+    "searcher/runtime/builder-state-stream-trigger",
+    "searcher/runtime/public-mempool-backrun-trigger",
+    "searcher/runtime/mev-blocker-backrun-trigger",
+    "searcher/live-dryrun-replay-cli",
   ]),
 });
 
@@ -1084,6 +1164,14 @@ function collectCapabilityClosure(srcRoot, capabilityName) {
       if (!allowedPrefixes.some((prefix) => target.rel.startsWith(prefix))) continue;
       visited.set(target.rel, target.abs);
       queue.push(target);
+    }
+  }
+
+  const repoRootCandidate = resolve(srcRoot, "../..");
+  for (const repoRel of CAPABILITY_REPO_EXTRA_FILES[capabilityName] ?? []) {
+    const abs = resolve(repoRootCandidate, repoRel);
+    if (existsSync(abs)) {
+      visited.set(`repo:${repoRel}`, abs);
     }
   }
 
@@ -1156,12 +1244,18 @@ const CAPABILITY_INVALIDATION_RULES = Object.freeze({
   }),
   sizing: Object.freeze({
     gates: Object.freeze(["sizing-parity"]),
-    tests: Object.freeze(["src/searcher/test/priority-fee-guard-and-parabolic-sizing.test.ts"]),
+    tests: Object.freeze([
+      "src/searcher/test/priority-fee-guard-and-parabolic-sizing.test.ts",
+      "src/searcher/test/shared-batch-optimization.test.ts",
+    ]),
     fullFamilyReacceptance: false,
   }),
   touch: Object.freeze({
     gates: Object.freeze(["gate4-touch"]),
-    tests: Object.freeze(["src/searcher/test/astra-f01-f08-regressions.test.ts"]),
+    tests: Object.freeze([
+      "src/searcher/test/evidence-and-oracle-wiring.test.ts",
+      "src/searcher/test/astra-f01-f08-regressions.test.ts",
+    ]),
     fullFamilyReacceptance: false,
   }),
   pricing: Object.freeze({
@@ -1172,8 +1266,8 @@ const CAPABILITY_INVALIDATION_RULES = Object.freeze({
   evidence: Object.freeze({
     gates: Object.freeze(["evidence-parity"]),
     tests: Object.freeze([
+      "src/searcher/test/evidence-and-oracle-wiring.test.ts",
       "src/searcher/test/production-runtime-phase-c.test.ts",
-      "src/searcher/test/orderflow-dual-column-replay.test.ts",
     ]),
     fullFamilyReacceptance: false,
   }),

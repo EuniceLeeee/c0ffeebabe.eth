@@ -28,7 +28,12 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { DEFAULT_PROTOCOL_ACCEPTANCE_ROOT } from './protocol-acceptance-guard.mjs';
+import {
+  DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
+  classifyAcceptanceInvalidationScope,
+  computeAcceptanceCapabilityFingerprints,
+  readAcceptanceReceipt,
+} from './protocol-acceptance-guard.mjs';
 import {
   PRODUCTION_BOTVM_ADDRESS,
   PRODUCTION_BOTVM_CODE_HASH,
@@ -567,6 +572,43 @@ export async function packageManualLiveRelease({
     throw new Error(`fresh-boundary.test.mjs failed with status ${testRun.status}`);
   }
 
+  // 6b. Run foundation gates against the staged release tree & verify capability fingerprints before sealing
+  const stagedListenerDir = join(stagingRelease, 'runtime/listener');
+  const stagedListenerSrcRoot = join(stagedListenerDir, 'src');
+  const npmBin = join(dirname(nodeBinarySrc), 'npm');
+  const foundationRun = spawnSync(
+    existsSync(npmBin) ? npmBin : 'npm',
+    ['run', 'test:foundation-gates'],
+    {
+      cwd: stagedListenerDir,
+      env: {
+        ...process.env,
+        PATH: `${join(stagingRelease, 'bin')}:${dirname(nodeBinarySrc)}:${process.env.PATH ?? ''}`,
+        SEARCHER_DRY_RUN: '1',
+      },
+      encoding: 'utf8',
+    },
+  );
+  if (foundationRun.status !== 0) {
+    console.error(foundationRun.stdout);
+    console.error(foundationRun.stderr);
+    throw new Error(`staged npm run test:foundation-gates failed with status ${foundationRun.status}`);
+  }
+
+  const currentCapabilityFingerprints = computeAcceptanceCapabilityFingerprints(stagedListenerSrcRoot);
+  const stagedReceipt = readAcceptanceReceipt(stagedReceiptPath);
+  if (stagedReceipt?.capabilityFingerprints) {
+    const capDiff = classifyAcceptanceInvalidationScope(
+      stagedReceipt.capabilityFingerprints,
+      currentCapabilityFingerprints,
+    );
+    if (capDiff.changedCapabilities.length > 0) {
+      throw new Error(
+        `packaging BLOCKED: acceptance receipt capabilityFingerprints stale for [${capDiff.changedCapabilities.join(', ')}] (gates: ${capDiff.invalidatedGates.join(', ')})`,
+      );
+    }
+  }
+
   mkdirSync(join(stagingRelease, 'evidence'), { mode: 0o700 });
   const qualificationBytes = Buffer.from(
     JSON.stringify(
@@ -584,6 +626,9 @@ export async function packageManualLiveRelease({
         sharedStartupPackageImported: true,
         readiness: activationResult.readiness,
         boundaryTestOutputSha256: sha(Buffer.from(testRun.stdout)),
+        foundationGatesPassed: true,
+        foundationGatesOutputSha256: sha(Buffer.from(foundationRun.stdout)),
+        capabilityFingerprints: currentCapabilityFingerprints,
       },
       null,
       2,
@@ -598,6 +643,7 @@ export async function packageManualLiveRelease({
         ready24Input: true,
         frozenRuntimeIdentity: true,
         coldStartGateTests: true,
+        foundationGates: true,
         boundedLauncherTests: true,
         independentReview: true,
         botvmV2NativeSweep: true,

@@ -23,6 +23,7 @@ import type {
 import type {
   LiveRunVictimMode,
   LoadedLiveRunVictims,
+  StateStreamShadowClue,
 } from "./live-run-victim-selector.js";
 import {
   createGzipJsonRpcProvider,
@@ -52,7 +53,10 @@ import {
   selectUnconsumedObservedVictimsForBlock,
   type IndexedOrderflowWindow,
   type OrderflowDropReason,
+  type OrderflowEvidenceGapReason,
+  type OrderflowStateStreamVisibilityStatus,
   type OrderflowTxSource,
+  type OrderflowTxVisibilityStatus,
   type OrderflowVisibilityStatus,
   type StateStreamVisibilityMatch,
 } from "./orderflow/observed-orderflow-journal.js";
@@ -523,6 +527,7 @@ export type DualColumnOrderflowVerdict =
   | "ORDERFLOW_DROPPED_BY_ADMISSION"
   | "ORDERFLOW_BUNDLE_SPAN_EXPIRED"
   | "ORDERFLOW_UNRESOLVED_VICTIM"
+  | "STATE_STREAM_WITHDRAWN_ONLY"
   | "STATE_STREAM_ADDRESS_NOT_SEEN"
   | "OBSERVED_VIA_STATE_STREAM"
   | "OBSERVED_BLOCKED_BY_ROUTE_GAP"
@@ -534,6 +539,8 @@ export type DualColumnOrderflowVerdict =
 
 export interface ReplayOrderflowVisibilitySummary {
   readonly status: ReplayOrderflowVisibilityStatus;
+  readonly txVisibilityStatus?: OrderflowTxVisibilityStatus | "TOP_OF_BLOCK_CANONICAL" | "UNRESOLVED_CAUSAL_VICTIM";
+  readonly stateStreamStatus?: OrderflowStateStreamVisibilityStatus;
   readonly victimTxHash: string | null;
   readonly firstSeenHeadBlock: number | null;
   readonly firstSeenAtMs: number | null;
@@ -543,7 +550,80 @@ export interface ReplayOrderflowVisibilitySummary {
   readonly stateStreamMatch?: StateStreamVisibilityMatch | null;
   readonly stateStreamWithdrawnOnly?: boolean;
   readonly evidenceIncomplete?: boolean;
+  readonly evidenceGapReason?: OrderflowEvidenceGapReason | null;
   readonly stateStreamTelemetryAvailable?: boolean;
+}
+
+export interface StateStreamShadowBlockSummary {
+  readonly targetBlock: number;
+  readonly streamNames: readonly string[];
+  readonly clueCount: number;
+  readonly bestGrossWei: string;
+  readonly bestBidWei: string;
+  readonly bestNetWei: string;
+  readonly signalIds: readonly string[];
+}
+
+export function summarizeStateStreamShadowClues(
+  clues: readonly StateStreamShadowClue[],
+): readonly StateStreamShadowBlockSummary[] {
+  const byBlock = new Map<
+    number,
+    {
+      streams: Set<string>;
+      clueCount: number;
+      bestGrossWei: bigint;
+      bestBidWei: bigint;
+      bestNetWei: bigint;
+      signalIds: Set<string>;
+    }
+  >();
+  const parseWei = (raw: string | null): bigint => {
+    if (!raw || !/^-?\d+$/.test(raw)) return 0n;
+    try {
+      return BigInt(raw);
+    } catch {
+      return 0n;
+    }
+  };
+  for (const clue of clues) {
+    let entry = byBlock.get(clue.targetBlock);
+    if (!entry) {
+      entry = {
+        streams: new Set(),
+        clueCount: 0,
+        bestGrossWei: 0n,
+        bestBidWei: 0n,
+        bestNetWei: 0n,
+        signalIds: new Set(),
+      };
+      byBlock.set(clue.targetBlock, entry);
+    }
+    entry.clueCount++;
+    if (clue.streamName) entry.streams.add(clue.streamName);
+    if (clue.signalId) entry.signalIds.add(clue.signalId);
+    const gross = parseWei(clue.grossProfitWeth);
+    const bid = parseWei(clue.coinbaseBidWei);
+    const net = parseWei(clue.netProfitWei);
+    if (gross > entry.bestGrossWei) entry.bestGrossWei = gross;
+    if (bid > entry.bestBidWei) entry.bestBidWei = bid;
+    if (net > entry.bestNetWei) entry.bestNetWei = net;
+  }
+  return Object.freeze(
+    [...byBlock.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([targetBlock, entry]) =>
+        Object.freeze({
+          targetBlock,
+          streamNames: Object.freeze([...entry.streams].sort()),
+          clueCount: entry.clueCount,
+          bestGrossWei: entry.bestGrossWei.toString(),
+          bestBidWei: entry.bestBidWei.toString(),
+          bestNetWei: entry.bestNetWei.toString(),
+          signalIds: Object.freeze([...entry.signalIds].sort()),
+        }),
+      ),
+  );
 }
 
 export interface DualColumnObservedReplaySummary {
@@ -574,6 +654,8 @@ export function resolveDualColumnOrderflowVerdict(input: {
       return "ORDERFLOW_TRIGGER_DISABLED_IN_LIVE";
     case "EVIDENCE_INCOMPLETE":
       return "ORDERFLOW_EVIDENCE_INCOMPLETE";
+    case "STATE_STREAM_WITHDRAWN_ONLY":
+      return "STATE_STREAM_WITHDRAWN_ONLY";
     case "STATE_STREAM_ADDRESS_NOT_SEEN":
       return "STATE_STREAM_ADDRESS_NOT_SEEN";
     case "SEEN_STATE_STREAM":
@@ -1650,7 +1732,12 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       resolveUnpackedSnapshotAcceptanceEnv,
       selectBestLiveEpoch,
     },
-    { loadLiveRunOrderflowIndex, loadLiveRunVictimGroups, stageLiveRunReadyInput },
+    {
+      loadLiveRunOrderflowIndex,
+      loadLiveRunVictimGroups,
+      readStateStreamShadowCluesForRun,
+      stageLiveRunReadyInput,
+    },
   ] = await Promise.all([
     import("./competitor-triage.js"),
     import("./runtime/live-blockscan-runtime.js"),
@@ -2023,22 +2110,22 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       rec: CompetitorTriageRecord | null,
     ): { readonly candidateAddresses?: readonly string[]; readonly isPropAmmCandidate: boolean } => {
       if (!rec) return { isPropAmmCandidate: false };
-      const addrs = new Set<string>();
+      const propAmmAddrs = new Set<string>();
       let isPropAmmCandidate = false;
       for (const leg of rec.legs) {
-        if (leg.pool) addrs.add(leg.pool.toLowerCase());
         if (leg.selector && oracleTouchSelectors.has(leg.selector.toLowerCase())) {
           isPropAmmCandidate = true;
+          if (leg.pool) propAmmAddrs.add(leg.pool.toLowerCase());
         }
       }
       for (const leg of rec.coverage?.legs ?? []) {
-        if (leg.pool) addrs.add(leg.pool.toLowerCase());
         if (leg.selector && oracleTouchSelectors.has(leg.selector.toLowerCase())) {
           isPropAmmCandidate = true;
+          if (leg.pool) propAmmAddrs.add(leg.pool.toLowerCase());
         }
       }
       return {
-        ...(addrs.size > 0 ? { candidateAddresses: [...addrs] } : {}),
+        ...(propAmmAddrs.size > 0 ? { candidateAddresses: [...propAmmAddrs] } : {}),
         isPropAmmCandidate,
       };
     };
@@ -2059,6 +2146,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         const parentHead = winIdx?.headByBlock.get(targetBlk - 1);
         return Object.freeze({
           status: parentHead ? "TOP_OF_BLOCK_CANONICAL" : "JOURNAL_UNAVAILABLE",
+          txVisibilityStatus: parentHead ? "TOP_OF_BLOCK_CANONICAL" : "JOURNAL_UNAVAILABLE",
+          stateStreamStatus: "STATE_STREAM_NOT_APPLICABLE",
           victimTxHash: null,
           firstSeenHeadBlock: parentHead ? targetBlk - 1 : null,
           firstSeenAtMs: parentHead?.seenAtMs ?? null,
@@ -2066,10 +2155,14 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           source: null,
           dropReason: null,
           stateStreamMatch: null,
+          stateStreamWithdrawnOnly: false,
           evidenceIncomplete: winIdx
             ? winIdx.evidenceIncompleteBlocks.has(targetBlk - 1) ||
-              winIdx.evidenceIncompleteBlocks.has(targetBlk)
+              winIdx.evidenceIncompleteBlocks.has(targetBlk) ||
+              winIdx.reorgHeadBlocks.has(targetBlk - 1) ||
+              winIdx.reorgHeadBlocks.has(targetBlk)
             : false,
+          evidenceGapReason: null,
           stateStreamTelemetryAvailable: winIdx?.hasStateStreamTelemetry ?? false,
         });
       }
@@ -2079,11 +2172,14 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           const ssVis = classifyVictimOrderflowVisibility(winIdx, targetBlk, "", ssHint);
           if (
             ssVis.status === "SEEN_STATE_STREAM" ||
+            ssVis.status === "STATE_STREAM_WITHDRAWN_ONLY" ||
             ssVis.status === "STATE_STREAM_ADDRESS_NOT_SEEN" ||
             ssVis.status === "EVIDENCE_INCOMPLETE"
           ) {
             return Object.freeze({
               status: ssVis.status,
+              txVisibilityStatus: ssVis.txVisibilityStatus,
+              stateStreamStatus: ssVis.stateStreamStatus,
               victimTxHash: null,
               firstSeenHeadBlock: ssVis.firstSeenHeadBlock,
               firstSeenAtMs: ssVis.firstSeenAtMs,
@@ -2093,6 +2189,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
               stateStreamMatch: ssVis.stateStreamMatch ?? null,
               stateStreamWithdrawnOnly: ssVis.stateStreamWithdrawnOnly ?? false,
               evidenceIncomplete: ssVis.evidenceIncomplete ?? false,
+              evidenceGapReason: ssVis.evidenceGapReason ?? null,
               stateStreamTelemetryAvailable: ssVis.stateStreamTelemetryAvailable ?? false,
             });
           }
@@ -2100,6 +2197,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         const hasParentHead = Boolean(winIdx?.headByBlock.has(targetBlk - 1));
         return Object.freeze({
           status: hasParentHead ? "UNRESOLVED_CAUSAL_VICTIM" : "JOURNAL_UNAVAILABLE",
+          txVisibilityStatus: hasParentHead ? "UNRESOLVED_CAUSAL_VICTIM" : "JOURNAL_UNAVAILABLE",
+          stateStreamStatus: ssHint.isPropAmmCandidate ? "STATE_STREAM_TELEMETRY_UNAVAILABLE" : "STATE_STREAM_NOT_APPLICABLE",
           victimTxHash: null,
           firstSeenHeadBlock: null,
           firstSeenAtMs: null,
@@ -2107,16 +2206,22 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           source: null,
           dropReason: null,
           stateStreamMatch: null,
+          stateStreamWithdrawnOnly: false,
           evidenceIncomplete: winIdx
             ? winIdx.evidenceIncompleteBlocks.has(targetBlk - 1) ||
-              winIdx.evidenceIncompleteBlocks.has(targetBlk)
+              winIdx.evidenceIncompleteBlocks.has(targetBlk) ||
+              winIdx.reorgHeadBlocks.has(targetBlk - 1) ||
+              winIdx.reorgHeadBlocks.has(targetBlk)
             : false,
+          evidenceGapReason: null,
           stateStreamTelemetryAvailable: winIdx?.hasStateStreamTelemetry ?? false,
         });
       }
       const vis = classifyVictimOrderflowVisibility(winIdx, targetBlk, victimHash, ssHint);
       return Object.freeze({
         status: vis.status,
+        txVisibilityStatus: vis.txVisibilityStatus,
+        stateStreamStatus: vis.stateStreamStatus,
         victimTxHash: vis.victimTxHash,
         firstSeenHeadBlock: vis.firstSeenHeadBlock,
         firstSeenAtMs: vis.firstSeenAtMs,
@@ -2126,6 +2231,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         stateStreamMatch: vis.stateStreamMatch ?? null,
         stateStreamWithdrawnOnly: vis.stateStreamWithdrawnOnly ?? false,
         evidenceIncomplete: vis.evidenceIncomplete ?? false,
+        evidenceGapReason: vis.evidenceGapReason ?? null,
         stateStreamTelemetryAvailable: vis.stateStreamTelemetryAvailable ?? false,
       });
     };
@@ -2442,6 +2548,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
     if (shadowLogFile !== undefined || liveRunSpec !== undefined) {
       let resolvedShadowPath: string | null = null;
       let liveRunLoaded: LoadedLiveRunVictims | null = null;
+      let liveRunStateStreamShadowClues: readonly StateStreamShadowClue[] = [];
       let shadowGroups: ShadowSubmissionGroup[];
 
       if (liveRunSpec !== undefined) {
@@ -2455,6 +2562,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           toBlock: liveToBlock,
           includeFilteredDrops,
         });
+        liveRunStateStreamShadowClues = readStateStreamShadowCluesForRun(liveRunLoaded.runInfo);
         shadowGroups = [...liveRunLoaded.groups];
         console.log(
           `[searcher/replay-live] phase=live-run-loaded runId=${liveRunLoaded.runInfo.runId} ` +
@@ -2463,7 +2571,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
             `blockWindow=${liveRunLoaded.effectiveFromBlock ?? "-"}..${liveRunLoaded.effectiveToBlock ?? "-"} ` +
             `shadowFiles=${liveRunLoaded.stats.shadowFilesRead.join(",") || "none"} ` +
             `bundled=${liveRunLoaded.stats.bundledVictims} seenOnly=${liveRunLoaded.stats.seenOnlyVictims} ` +
-            `total=${shadowGroups.length}`,
+            `stateStreamShadowClues=${liveRunStateStreamShadowClues.length} total=${shadowGroups.length}`,
         );
       } else {
         resolvedShadowPath = resolve(shadowLogFile!);
@@ -3019,6 +3127,9 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
                 shadowFilesRead: liveRunLoaded.stats.shadowFilesRead,
                 bundledVictims: liveRunLoaded.stats.bundledVictims,
                 seenOnlyVictims: liveRunLoaded.stats.seenOnlyVictims,
+                seenStateStreamAddressesInWindow: liveRunLoaded.stats.seenStateStreamAddressesInWindow ?? 0,
+                stateStreamShadowClueCount: liveRunStateStreamShadowClues.length,
+                stateStreamShadowSummary: summarizeStateStreamShadowClues(liveRunStateStreamShadowClues),
               },
               victimMode: liveRunLoaded.victimMode,
             }

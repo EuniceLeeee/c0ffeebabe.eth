@@ -14,7 +14,10 @@ import {
   exportEffectiveMidReplayState,
 } from "../blockscan-effective-mid.js";
 import { LivePricingContinuationStore } from "../blockscan-live-continuation.js";
-import { resolveDualColumnOrderflowVerdict } from "../live-dryrun-replay-cli.js";
+import {
+  resolveDualColumnOrderflowVerdict,
+  summarizeStateStreamShadowClues,
+} from "../live-dryrun-replay-cli.js";
 import {
   loadLiveRunVictimGroups,
   readStateStreamShadowCluesForRun,
@@ -28,6 +31,7 @@ import {
 import {
   classifyVictimOrderflowVisibility,
   decodeOrderflowBuffer,
+  decodeOrderflowBufferWithStats,
   decodeOrderflowRecord,
   encodeOrderflowHeadFlags,
   encodeOrderflowRecord,
@@ -531,20 +535,15 @@ test("End-to-end Evidence round-trip: journal -> real exporter -> unpack -> 3-co
     assert.equal(metricVis.stateStreamMatch?.role, "stateDiff");
 
     // 4. Withdrawn-only vs completely unseen PropAMM address while state-stream was connected:
-    // both classify STATE_STREAM_ADDRESS_NOT_SEEN, while stateStreamWithdrawnOnly cleanly distinguishes them.
+    // withdrawn-only surfaces explicit STATE_STREAM_WITHDRAWN_ONLY (not executable, not never-seen),
+    // while completely unseen reports STATE_STREAM_ADDRESS_NOT_SEEN with stateStreamWithdrawnOnly=false.
     const withdrawnVis = classifyVictimOrderflowVisibility(winIdx, 194, privatePropAmmTx, {
       candidateAddresses: [withdrawnAddr, unseenPropAmmAddr],
       isPropAmmCandidate: true,
     });
-    assert.equal(withdrawnVis.status, "STATE_STREAM_ADDRESS_NOT_SEEN");
+    assert.equal(withdrawnVis.status, "STATE_STREAM_WITHDRAWN_ONLY");
+    assert.equal(withdrawnVis.stateStreamStatus, "STATE_STREAM_WITHDRAWN_ONLY");
     assert.equal(withdrawnVis.stateStreamWithdrawnOnly, true, "withdrawn-only address must set stateStreamWithdrawnOnly=true");
-
-    const unseenOnlyVis = classifyVictimOrderflowVisibility(winIdx, 194, privatePropAmmTx, {
-      candidateAddresses: [unseenPropAmmAddr],
-      isPropAmmCandidate: true,
-    });
-    assert.equal(unseenOnlyVis.status, "STATE_STREAM_ADDRESS_NOT_SEEN");
-    assert.equal(unseenOnlyVis.stateStreamWithdrawnOnly, false, "never-seen address must keep stateStreamWithdrawnOnly=false");
     assert.equal(
       resolveDualColumnOrderflowVerdict({
         strategyKind: "BACKRUN",
@@ -553,10 +552,29 @@ test("End-to-end Evidence round-trip: journal -> real exporter -> unpack -> 3-co
         actualReplay: undefined,
         observedReplay: null,
       }),
+      "STATE_STREAM_WITHDRAWN_ONLY",
+    );
+
+    const unseenOnlyVis = classifyVictimOrderflowVisibility(winIdx, 194, privatePropAmmTx, {
+      candidateAddresses: [unseenPropAmmAddr],
+      isPropAmmCandidate: true,
+    });
+    assert.equal(unseenOnlyVis.status, "STATE_STREAM_ADDRESS_NOT_SEEN");
+    assert.equal(unseenOnlyVis.stateStreamStatus, "STATE_STREAM_ADDRESS_NOT_SEEN");
+    assert.equal(unseenOnlyVis.stateStreamWithdrawnOnly, false, "never-seen address must keep stateStreamWithdrawnOnly=false");
+    assert.equal(
+      resolveDualColumnOrderflowVerdict({
+        strategyKind: "BACKRUN",
+        staticVerdict: "ALL_COVERED_TRIAGE_ONLY",
+        visibilityStatus: unseenOnlyVis.status,
+        actualReplay: undefined,
+        observedReplay: null,
+      }),
       "STATE_STREAM_ADDRESS_NOT_SEEN",
     );
 
-    // 5. Legacy run without kind=4 or 0x10/0x20 flags -> telemetryAvailable=false, no false STATE_STREAM_ADDRESS_NOT_SEEN!
+    // 5. Legacy run (closed window with head 193 & head 194, without kind=4 or 0x10/0x20 flags) ->
+    // telemetryAvailable=false, tx column NOT_SEEN_IN_WINDOW, state-stream column TELEMETRY_UNAVAILABLE!
     const legacyIdx = indexOrderflowWindowRecords([
       {
         kind: "head_observed",
@@ -571,12 +589,27 @@ test("End-to-end Evidence round-trip: journal -> real exporter -> unpack -> 3-co
           mevBlockerSpan2: false,
         },
       },
+      {
+        kind: "head_observed",
+        headBlock: 194,
+        seenAtMs: baseMs + 12_000,
+        hash: hash32(194),
+        flagsMask: ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED,
+        flags: {
+          mevBlockerConnected: false,
+          publicMempoolConnected: true,
+          publicMempoolSpan2: false,
+          mevBlockerSpan2: false,
+        },
+      },
     ]);
     const legacyVis = classifyVictimOrderflowVisibility(legacyIdx, 194, privatePropAmmTx, {
       candidateAddresses: [goliathAddr],
       isPropAmmCandidate: true,
     });
     assert.equal(legacyVis.status, "NOT_SEEN_IN_WINDOW");
+    assert.equal(legacyVis.txVisibilityStatus, "NOT_SEEN_IN_WINDOW");
+    assert.equal(legacyVis.stateStreamStatus, "STATE_STREAM_TELEMETRY_UNAVAILABLE");
     assert.equal(legacyVis.stateStreamTelemetryAvailable, false);
 
     // 6. Victim selector isolation: kind=4 addresses and state-stream-shadow.jsonl signal IDs NEVER enter victim txHash groups!
@@ -622,6 +655,12 @@ test("End-to-end Evidence round-trip: journal -> real exporter -> unpack -> 3-co
     assert.equal(ssClues.length, 1);
     assert.equal(ssClues[0]!.signalId, "state-stream:bombora:seq-99");
     assert.equal(ssClues[0]!.streamName, "bombora");
+    const ssSummary = summarizeStateStreamShadowClues(ssClues);
+    assert.equal(ssSummary.length, 1);
+    assert.equal(ssSummary[0]!.targetBlock, 194);
+    assert.deepEqual(ssSummary[0]!.streamNames, ["bombora"]);
+    assert.equal(ssSummary[0]!.clueCount, 1);
+    assert.equal(ssSummary[0]!.bestBidWei, "350000000000000");
 
     await chmod(unpacked.continuationDir, 0o700);
   } finally {
@@ -941,4 +980,292 @@ test("AST boundary guard catches omitted journal wiring in builder-state-stream-
     mainViolations.some((v) => v.includes("startPublicMempoolBackrunTrigger") && v.includes("sharedOrderflowJournal")),
     `expected missing sharedOrderflowJournal on startPublicMempoolBackrunTrigger call, got: ${mainViolations.join("; ")}`,
   );
+});
+
+test("Batch A J1+J2 counterexamples: zero-flag reconnect, simultaneous tx+address hit, coincidental non-PropAMM overlap, reorg/unclosed window, multi-block flush failure, and close receipt", async () => {
+  const baseMs = 1_765_100_000_000;
+  const goliathAddr = "0x4367985a000000000000000000000000000000aa";
+  const txBoth = hash32(0xc001);
+  const txNeverSeen = hash32(0xc002);
+
+  // 1. Parent head flags all-zero (transient disconnect at N-1) followed by real kind=4 match ->
+  // MUST classify SEEN_STATE_STREAM, NEVER TRIGGER_DISABLED_IN_LIVE!
+  const reconnectIdx = indexOrderflowWindowRecords([
+    {
+      kind: "head_observed",
+      headBlock: 300,
+      seenAtMs: baseMs,
+      hash: hash32(300),
+      flagsMask: 0,
+      flags: {
+        mevBlockerConnected: false,
+        publicMempoolConnected: false,
+        publicMempoolSpan2: false,
+        mevBlockerSpan2: false,
+      },
+    },
+    {
+      kind: "state_stream_address_observed",
+      stream: "bombora",
+      role: "priced",
+      headBlock: 300,
+      targetBlock: 301,
+      seenAtMs: baseMs + 500,
+      address: goliathAddr,
+    },
+    {
+      kind: "head_observed",
+      headBlock: 301,
+      seenAtMs: baseMs + 12_000,
+      hash: hash32(301),
+      flagsMask: ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
+      flags: {
+        mevBlockerConnected: false,
+        publicMempoolConnected: false,
+        publicMempoolSpan2: false,
+        mevBlockerSpan2: false,
+        stateStreamBomboraConnected: true,
+      },
+    },
+  ]);
+  const reconnectVis = classifyVictimOrderflowVisibility(reconnectIdx, 301, txNeverSeen, {
+    candidateAddresses: [goliathAddr],
+    isPropAmmCandidate: true,
+  });
+  assert.equal(reconnectVis.status, "SEEN_STATE_STREAM", "real kind=4 hit must never be masked by zero parent flags");
+  assert.equal(reconnectVis.stateStreamStatus, "SEEN_STATE_STREAM");
+  assert.equal(reconnectVis.stateStreamMatch?.address, goliathAddr);
+  assert.equal(reconnectVis.txVisibilityStatus, "TRIGGER_DISABLED_IN_LIVE");
+
+  // 2. Simultaneous tx_admitted AND kind=4 match -> BOTH tx & state-stream evidence preserved orthogonally!
+  const dualHitIdx = indexOrderflowWindowRecords([
+    {
+      kind: "head_observed",
+      headBlock: 400,
+      seenAtMs: baseMs,
+      hash: hash32(400),
+      flagsMask: ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED | ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
+      flags: {
+        mevBlockerConnected: false,
+        publicMempoolConnected: true,
+        publicMempoolSpan2: false,
+        mevBlockerSpan2: false,
+        stateStreamBomboraConnected: true,
+      },
+    },
+    {
+      kind: "tx_admitted",
+      source: "public-mempool",
+      dropReason: "none",
+      headBlock: 400,
+      seenAtMs: baseMs + 200,
+      hash: txBoth,
+    },
+    {
+      kind: "state_stream_address_observed",
+      stream: "bombora",
+      role: "priced",
+      headBlock: 400,
+      targetBlock: 401,
+      seenAtMs: baseMs + 300,
+      address: goliathAddr,
+    },
+    {
+      kind: "head_observed",
+      headBlock: 401,
+      seenAtMs: baseMs + 12_000,
+      hash: hash32(401),
+      flagsMask: ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED | ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
+      flags: {
+        mevBlockerConnected: false,
+        publicMempoolConnected: true,
+        publicMempoolSpan2: false,
+        mevBlockerSpan2: false,
+        stateStreamBomboraConnected: true,
+      },
+    },
+  ]);
+  const dualHitVis = classifyVictimOrderflowVisibility(dualHitIdx, 401, txBoth, {
+    candidateAddresses: [goliathAddr],
+    isPropAmmCandidate: true,
+  });
+  assert.equal(dualHitVis.status, "SEEN_ADMITTED");
+  assert.equal(dualHitVis.txVisibilityStatus, "SEEN_ADMITTED");
+  assert.equal(dualHitVis.stateStreamStatus, "SEEN_STATE_STREAM");
+  assert.equal(dualHitVis.stateStreamMatch?.address, goliathAddr, "tx hit must NEVER wipe out simultaneous stateStreamMatch");
+  assert.equal(dualHitVis.stateStreamMatch?.stream, "bombora");
+
+  // 3. Coincidental address overlap on a NON-PropAMM trade (isPropAmmCandidate: false) ->
+  // MUST NOT promote top-level status to SEEN_STATE_STREAM!
+  const coincidentalVis = classifyVictimOrderflowVisibility(dualHitIdx, 401, txNeverSeen, {
+    candidateAddresses: [goliathAddr],
+    isPropAmmCandidate: false,
+  });
+  assert.equal(coincidentalVis.status, "NOT_SEEN_IN_WINDOW");
+  assert.equal(coincidentalVis.stateStreamStatus, "STATE_STREAM_COINCIDENTAL_MATCH");
+
+  // 4. Reorg / mixed-hash parent head (2 distinct blockHashes at height 500) ->
+  // isolated via reorgHeadBlocks, MUST return EVIDENCE_INCOMPLETE (never false definitive negative)!
+  const reorgIdx = indexOrderflowWindowRecords([
+    {
+      kind: "head_observed",
+      headBlock: 500,
+      seenAtMs: baseMs,
+      hash: hash32(0x500a),
+      flagsMask: ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED | ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
+      flags: {
+        mevBlockerConnected: false,
+        publicMempoolConnected: true,
+        publicMempoolSpan2: false,
+        mevBlockerSpan2: false,
+        stateStreamBomboraConnected: true,
+      },
+    },
+    {
+      kind: "head_observed",
+      headBlock: 500,
+      seenAtMs: baseMs + 1000,
+      hash: hash32(0x500b),
+      flagsMask: ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED | ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
+      flags: {
+        mevBlockerConnected: false,
+        publicMempoolConnected: true,
+        publicMempoolSpan2: false,
+        mevBlockerSpan2: false,
+        stateStreamBomboraConnected: true,
+      },
+    },
+    {
+      kind: "head_observed",
+      headBlock: 501,
+      seenAtMs: baseMs + 12_000,
+      hash: hash32(501),
+      flagsMask: ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED | ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
+      flags: {
+        mevBlockerConnected: false,
+        publicMempoolConnected: true,
+        publicMempoolSpan2: false,
+        mevBlockerSpan2: false,
+        stateStreamBomboraConnected: true,
+      },
+    },
+  ]);
+  assert.equal(reorgIdx.reorgHeadBlocks.has(500), true);
+  assert.equal(reorgIdx.headByBlock.get(500)?.distinctHashCount, 2);
+  const reorgVis = classifyVictimOrderflowVisibility(reorgIdx, 501, txNeverSeen, {
+    candidateAddresses: [goliathAddr],
+    isPropAmmCandidate: true,
+  });
+  assert.equal(reorgVis.status, "EVIDENCE_INCOMPLETE");
+  assert.equal(reorgVis.evidenceGapReason, "reorg_mixed_head");
+
+  // 5. Missing closing head_observed(targetBlock) -> NEVER emit false definitive negative!
+  const unclosedIdx = indexOrderflowWindowRecords([
+    {
+      kind: "head_observed",
+      headBlock: 600,
+      seenAtMs: baseMs,
+      hash: hash32(600),
+      flagsMask: ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED | ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
+      flags: {
+        mevBlockerConnected: false,
+        publicMempoolConnected: true,
+        publicMempoolSpan2: false,
+        mevBlockerSpan2: false,
+        stateStreamBomboraConnected: true,
+      },
+    },
+  ]);
+  const unclosedVis = classifyVictimOrderflowVisibility(unclosedIdx, 601, txNeverSeen, {
+    candidateAddresses: [goliathAddr],
+    isPropAmmCandidate: true,
+  });
+  assert.equal(unclosedVis.status, "EVIDENCE_INCOMPLETE");
+  assert.equal(unclosedVis.evidenceGapReason, "missing_target_head");
+
+  // 6. Multi-block / multi-segment flush failure (blocks 100 in seg-64 + 200 in seg-192) ->
+  // recovery flush MUST persist journal_gap_marker for BOTH block 100 AND block 200!
+  const root = await mkdtemp(join(tmpdir(), "journal-j2-integrity-"));
+  try {
+    const blockedPath = join(root, "blocked-journal");
+    // Place a regular file where the journal directory should be -> mkdir fails deterministically!
+    await writeFile(blockedPath, "blocker", { mode: 0o600 });
+    const journal = new ObservedOrderflowJournal({
+      directory: blockedPath,
+      flushIntervalMs: 60_000,
+      flushThresholdBytes: 1024 * 1024,
+    });
+    journal.recordTxEvent(100, {
+      kind: "tx_admitted",
+      source: "public-mempool",
+      txHash: hash32(0x1100),
+      seenAtMs: baseMs,
+    });
+    journal.recordTxEvent(200, {
+      kind: "tx_admitted",
+      source: "public-mempool",
+      txHash: hash32(0x1200),
+      seenAtMs: baseMs + 100,
+    });
+    await journal.flush();
+    assert.equal(journal.flushErrors, 1);
+    const midHealth = journal.healthReceipt();
+    assert.equal(midHealth.clean, false);
+    assert.deepEqual(midHealth.unpersistedGapBlocks, [100, 200]);
+
+    // Remove blocker and flush again -> durable gap markers must land in BOTH segment-64.bin & segment-192.bin!
+    await rm(blockedPath, { force: true });
+    const closeReceipt = await journal.close();
+    assert.equal(closeReceipt.unpersistedGapBlocks.length, 0);
+    const seg64Recs = decodeOrderflowBuffer(readFileSync(join(blockedPath, "segment-64.bin")));
+    const seg192Recs = decodeOrderflowBuffer(readFileSync(join(blockedPath, "segment-192.bin")));
+    const gap100 = seg64Recs.find((r) => r.kind === "journal_gap_marker" && r.headBlock === 100);
+    const gap200 = seg192Recs.find((r) => r.kind === "journal_gap_marker" && r.headBlock === 200);
+    assert.ok(gap100 && gap100.kind === "journal_gap_marker" && gap100.gapReason === "flush_error");
+    assert.ok(gap200 && gap200.kind === "journal_gap_marker" && gap200.gapReason === "flush_error");
+
+    // 7. Shutdown close() flush failure MUST surface non-clean closeReceipt with affected blocks!
+    const permBlocked = join(root, "close-fail-journal");
+    await writeFile(permBlocked, "blocker", { mode: 0o600 });
+    const closeFailJournal = new ObservedOrderflowJournal({
+      directory: permBlocked,
+      flushIntervalMs: 60_000,
+      flushThresholdBytes: 1024 * 1024,
+    });
+    closeFailJournal.recordTxEvent(777, {
+      kind: "tx_admitted",
+      source: "mev-blocker",
+      txHash: hash32(0x777),
+      seenAtMs: baseMs,
+    });
+    const failedReceipt = await closeFailJournal.close();
+    assert.equal(failedReceipt.clean, false, "close() failure must report clean=false");
+    assert.ok(failedReceipt.flushErrors >= 1);
+    assert.deepEqual(failedReceipt.unpersistedGapBlocks, [777]);
+    assert.ok(failedReceipt.lastError && failedReceipt.lastError.length > 0);
+
+    // 8. Truncated-tail and corrupted-record integrity detection on binary buffer read.
+    const goodRec = encodeOrderflowRecord({
+      kind: "head_observed",
+      headBlock: 800,
+      seenAtMs: baseMs,
+      hash: hash32(800),
+      flagsMask: ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED,
+      flags: {
+        mevBlockerConnected: false,
+        publicMempoolConnected: true,
+        publicMempoolSpan2: false,
+        mevBlockerSpan2: false,
+      },
+    });
+    const badRec = Buffer.alloc(ORDERFLOW_RECORD_BYTES, 0xff); // invalid version=0xff
+    const truncatedTail = Buffer.from([1, 2, 3, 4, 5]);
+    const stats = decodeOrderflowBufferWithStats(Buffer.concat([goodRec, badRec, truncatedTail]));
+    assert.equal(stats.records.length, 1);
+    assert.equal(stats.fullChunks, 2);
+    assert.equal(stats.invalidRecordsSkipped, 1);
+    assert.equal(stats.truncatedTailBytes, 5);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

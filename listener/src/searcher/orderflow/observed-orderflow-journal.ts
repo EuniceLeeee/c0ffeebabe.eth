@@ -346,21 +346,61 @@ export function decodeOrderflowRecord(buf: Buffer, offset = 0): OrderflowJournal
   });
 }
 
-export function decodeOrderflowBuffer(bytes: Buffer): OrderflowJournalRecord[] {
-  const fullRecords = Math.floor(bytes.length / ORDERFLOW_RECORD_BYTES);
-  const out: OrderflowJournalRecord[] = [];
-  for (let i = 0; i < fullRecords; i++) {
+export interface OrderflowBufferIntegrity {
+  readonly records: OrderflowJournalRecord[];
+  readonly fullChunks: number;
+  readonly truncatedTailBytes: number;
+  readonly invalidRecordsSkipped: number;
+}
+
+export function decodeOrderflowBufferWithStats(bytes: Buffer): OrderflowBufferIntegrity {
+  const fullChunks = Math.floor(bytes.length / ORDERFLOW_RECORD_BYTES);
+  const truncatedTailBytes = bytes.length % ORDERFLOW_RECORD_BYTES;
+  const records: OrderflowJournalRecord[] = [];
+  let invalidRecordsSkipped = 0;
+  for (let i = 0; i < fullChunks; i++) {
     const rec = decodeOrderflowRecord(bytes, i * ORDERFLOW_RECORD_BYTES);
-    if (rec) out.push(rec);
+    if (rec) {
+      records.push(rec);
+    } else {
+      invalidRecordsSkipped++;
+    }
   }
-  return out;
+  return Object.freeze({
+    records,
+    fullChunks,
+    truncatedTailBytes,
+    invalidRecordsSkipped,
+  });
+}
+
+export function decodeOrderflowBuffer(bytes: Buffer): OrderflowJournalRecord[] {
+  return decodeOrderflowBufferWithStats(bytes).records;
+}
+
+export function readOrderflowWindowFileWithIntegrity(windowFilePath: string): OrderflowBufferIntegrity {
+  if (!existsSync(windowFilePath)) {
+    return Object.freeze({ records: [], fullChunks: 0, truncatedTailBytes: 0, invalidRecordsSkipped: 0 });
+  }
+  const st = statSync(windowFilePath);
+  if (!st.isFile() || st.size === 0) {
+    return Object.freeze({ records: [], fullChunks: 0, truncatedTailBytes: 0, invalidRecordsSkipped: 0 });
+  }
+  return decodeOrderflowBufferWithStats(readFileSync(windowFilePath));
 }
 
 export function readOrderflowWindowFile(windowFilePath: string): OrderflowJournalRecord[] {
-  if (!existsSync(windowFilePath)) return [];
-  const st = statSync(windowFilePath);
-  if (!st.isFile() || st.size < ORDERFLOW_RECORD_BYTES) return [];
-  return decodeOrderflowBuffer(readFileSync(windowFilePath));
+  return readOrderflowWindowFileWithIntegrity(windowFilePath).records;
+}
+
+export interface OrderflowJournalCloseReceipt {
+  readonly clean: boolean;
+  readonly flushErrors: number;
+  readonly droppedByOverflow: number;
+  readonly recordsQueued: number;
+  readonly recordsWritten: number;
+  readonly unpersistedGapBlocks: readonly number[];
+  readonly lastError: string | null;
 }
 
 export interface ObservedOrderflowJournalOptions {
@@ -401,6 +441,8 @@ export class ObservedOrderflowJournal {
   private activeSegBase: number | null = null;
   private activeHandle: FileHandle | null = null;
   private lastGcHeadBlock = -1;
+  private unpersistedGapBlocksSet = new Set<number>();
+  private lastFlushError: string | null = null;
 
   public recordsQueued = 0;
   public recordsWritten = 0;
@@ -590,18 +632,21 @@ export class ObservedOrderflowJournal {
     this.pendingBySeg = new Map();
     this.pendingBytes = 0;
 
-    let batchRecordCount = 0;
-    let highestBatchHeadBlock = 0;
-    for (const chunks of batch.values()) {
-      batchRecordCount += chunks.length;
+    // Track exact affected headBlocks per segment so a multi-block / multi-segment
+    // I/O failure records a durable gap for EVERY unwritten block, never only the highest block.
+    const countsBySegAndBlock = new Map<number, Map<number, number>>();
+    for (const [segBase, chunks] of batch.entries()) {
+      const byBlock = new Map<number, number>();
       for (const chunk of chunks) {
         if (chunk.length >= 8) {
           const blk = chunk.readUInt32BE(4);
-          if (blk > highestBatchHeadBlock) highestBatchHeadBlock = blk;
+          byBlock.set(blk, (byBlock.get(blk) ?? 0) + 1);
         }
       }
+      countsBySegAndBlock.set(segBase, byBlock);
     }
 
+    const writtenSegBases = new Set<number>();
     const run = async () => {
       if (!this.dirCreated) {
         await mkdir(this.directory, { recursive: true, mode: 0o700 });
@@ -616,6 +661,13 @@ export class ObservedOrderflowJournal {
         const combined = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
         const handle = await this.openSegmentHandle(segBase);
         await handle.write(combined);
+        writtenSegBases.add(segBase);
+        const writtenBlocks = countsBySegAndBlock.get(segBase);
+        if (writtenBlocks) {
+          for (const blk of writtenBlocks.keys()) {
+            this.unpersistedGapBlocksSet.delete(blk);
+          }
+        }
         this.recordsWritten += chunks.length;
         if (segBase > highestSegBase) highestSegBase = segBase;
       }
@@ -630,8 +682,15 @@ export class ObservedOrderflowJournal {
 
     this.flushChain = this.flushChain.then(run).catch((err) => {
       this.flushErrors++;
-      if (!this.closed && batchRecordCount > 0) {
-        this.notePendingGap(highestBatchHeadBlock, "flush_error", batchRecordCount, Date.now());
+      this.lastFlushError = err instanceof Error ? err.message : String(err);
+      const nowMs = Date.now();
+      for (const [segBase, byBlock] of countsBySegAndBlock.entries()) {
+        if (writtenSegBases.has(segBase)) continue;
+        for (const [blk, count] of byBlock.entries()) {
+          if (count <= 0) continue;
+          this.unpersistedGapBlocksSet.add(blk);
+          this.notePendingGap(blk, "flush_error", count, nowMs);
+        }
       }
       this.onError?.(err instanceof Error ? err : new Error(String(err)));
     });
@@ -685,10 +744,27 @@ export class ObservedOrderflowJournal {
     return deleted;
   }
 
-  async close(): Promise<void> {
+  healthReceipt(): OrderflowJournalCloseReceipt {
+    const unpersisted = [...this.unpersistedGapBlocksSet].sort((a, b) => a - b);
+    return Object.freeze({
+      clean:
+        this.flushErrors === 0 &&
+        this.droppedByOverflow === 0 &&
+        this.pendingGaps.size === 0 &&
+        unpersisted.length === 0,
+      flushErrors: this.flushErrors,
+      droppedByOverflow: this.droppedByOverflow,
+      recordsQueued: this.recordsQueued,
+      recordsWritten: this.recordsWritten,
+      unpersistedGapBlocks: Object.freeze(unpersisted),
+      lastError: this.lastFlushError,
+    });
+  }
+
+  async close(): Promise<OrderflowJournalCloseReceipt> {
     if (this.closed) {
       await this.flushChain;
-      return;
+      return this.healthReceipt();
     }
     this.closed = true;
     await this.flush();
@@ -696,9 +772,22 @@ export class ObservedOrderflowJournal {
       const h = this.activeHandle;
       this.activeHandle = null;
       this.activeSegBase = null;
-      await h.datasync().catch(() => {});
-      await h.close().catch(() => {});
+      try {
+        await h.datasync();
+      } catch (err) {
+        this.flushErrors++;
+        this.lastFlushError = err instanceof Error ? err.message : String(err);
+        this.onError?.(err instanceof Error ? err : new Error(String(err)));
+      }
+      try {
+        await h.close();
+      } catch (err) {
+        this.flushErrors++;
+        this.lastFlushError = err instanceof Error ? err.message : String(err);
+        this.onError?.(err instanceof Error ? err : new Error(String(err)));
+      }
     }
+    return this.healthReceipt();
   }
 }
 
@@ -711,8 +800,35 @@ export type OrderflowVisibilityStatus =
   | "SEEN_DROPPED_BY_ADMISSION"
   | "SEEN_TOO_LATE"
   | "SEEN_STATE_STREAM"
+  | "STATE_STREAM_WITHDRAWN_ONLY"
   | "STATE_STREAM_ADDRESS_NOT_SEEN"
   | "NOT_SEEN_IN_WINDOW";
+
+export type OrderflowTxVisibilityStatus =
+  | "SEEN_ADMITTED"
+  | "SEEN_ADMITTED_SPAN_EXPIRED"
+  | "SEEN_DROPPED_BY_ADMISSION"
+  | "SEEN_TOO_LATE"
+  | "NOT_SEEN_IN_WINDOW"
+  | "TRIGGER_DISABLED_IN_LIVE"
+  | "EVIDENCE_INCOMPLETE"
+  | "JOURNAL_UNAVAILABLE"
+  | "NO_TX_HASH";
+
+export type OrderflowStateStreamVisibilityStatus =
+  | "SEEN_STATE_STREAM"
+  | "STATE_STREAM_COINCIDENTAL_MATCH"
+  | "STATE_STREAM_WITHDRAWN_ONLY"
+  | "STATE_STREAM_ADDRESS_NOT_SEEN"
+  | "STATE_STREAM_EVIDENCE_INCOMPLETE"
+  | "STATE_STREAM_TELEMETRY_UNAVAILABLE"
+  | "STATE_STREAM_NOT_APPLICABLE";
+
+export type OrderflowEvidenceGapReason =
+  | "journal_gap_marker"
+  | "reorg_mixed_head"
+  | "missing_target_head"
+  | "multiple";
 
 export interface StateStreamVisibilityMatch {
   readonly stream: OrderflowStateStreamName;
@@ -730,6 +846,10 @@ export interface OrderflowVisibilityClassifyOptions {
 
 export interface VictimOrderflowVisibilityReport {
   readonly status: OrderflowVisibilityStatus;
+  /** Orthogonal transaction-hash channel visibility (independent of state-stream address visibility). */
+  readonly txVisibilityStatus?: OrderflowTxVisibilityStatus;
+  /** Orthogonal state-stream address visibility (independent of tx-hash channel visibility). */
+  readonly stateStreamStatus?: OrderflowStateStreamVisibilityStatus;
   readonly victimTxHash: string;
   readonly targetBlock: number;
   readonly firstSeenHeadBlock: number | null;
@@ -742,6 +862,7 @@ export interface VictimOrderflowVisibilityReport {
   /** True when the candidate address appeared ONLY as `withdrawn` for targetBlock (no active priced/stateDiff). */
   readonly stateStreamWithdrawnOnly?: boolean;
   readonly evidenceIncomplete?: boolean;
+  readonly evidenceGapReason?: OrderflowEvidenceGapReason | null;
   readonly stateStreamTelemetryAvailable?: boolean;
 }
 
@@ -758,8 +879,14 @@ export type JournalGapMarkerRecord = Extract<
 export interface IndexedOrderflowWindow {
   readonly headByBlock: ReadonlyMap<
     number,
-    { readonly seenAtMs: number; readonly blockHash: string; readonly flags: OrderflowHeadFlags }
+    {
+      readonly seenAtMs: number;
+      readonly blockHash: string;
+      readonly flags: OrderflowHeadFlags;
+      readonly distinctHashCount: number;
+    }
   >;
+  readonly reorgHeadBlocks: ReadonlySet<number>;
   readonly txRecordsByHash: ReadonlyMap<
     string,
     ReadonlyArray<Extract<OrderflowJournalRecord, { readonly kind: "tx_filtered_drop" | "tx_admitted" }>>
@@ -781,8 +908,9 @@ export function indexOrderflowWindowRecords(
 ): IndexedOrderflowWindow {
   const headByBlockRaw = new Map<
     number,
-    { seenAtMs: number; blockHash: string; flagsMask: number }
+    { seenAtMs: number; blockHash: string; flagsMask: number; hashes: Set<string> }
   >();
+  const reorgHeadBlocks = new Set<number>();
   const txRecordsByHash = new Map<
     string,
     Array<Extract<OrderflowJournalRecord, { readonly kind: "tx_filtered_drop" | "tx_admitted" }>>
@@ -797,19 +925,29 @@ export function indexOrderflowWindowRecords(
       if ((rec.flagsMask & STATE_STREAM_HEAD_FLAGS_MASK) !== 0) {
         hasStateStreamTelemetry = true;
       }
+      const normBlockHash = rec.hash.toLowerCase();
       const prev = headByBlockRaw.get(rec.headBlock);
       if (!prev) {
         headByBlockRaw.set(rec.headBlock, {
           seenAtMs: rec.seenAtMs,
-          blockHash: rec.hash,
+          blockHash: normBlockHash,
           flagsMask: rec.flagsMask,
+          hashes: new Set([normBlockHash]),
         });
       } else {
+        prev.hashes.add(normBlockHash);
+        if (prev.hashes.size > 1) {
+          reorgHeadBlocks.add(rec.headBlock);
+        }
         if (rec.seenAtMs < prev.seenAtMs) {
           prev.seenAtMs = rec.seenAtMs;
-          prev.blockHash = rec.hash;
+          prev.blockHash = normBlockHash;
         }
-        prev.flagsMask |= rec.flagsMask;
+        // Only merge trigger flags across records describing the SAME block hash;
+        // conflicting hashes at the same height are isolated via `reorgHeadBlocks`.
+        if (prev.hashes.size === 1) {
+          prev.flagsMask |= rec.flagsMask;
+        }
       }
     } else if (rec.kind === "state_stream_address_observed") {
       hasStateStreamTelemetry = true;
@@ -840,7 +978,12 @@ export function indexOrderflowWindowRecords(
   }
   const headByBlock = new Map<
     number,
-    { readonly seenAtMs: number; readonly blockHash: string; readonly flags: OrderflowHeadFlags }
+    {
+      readonly seenAtMs: number;
+      readonly blockHash: string;
+      readonly flags: OrderflowHeadFlags;
+      readonly distinctHashCount: number;
+    }
   >();
   for (const [blk, entry] of headByBlockRaw.entries()) {
     headByBlock.set(
@@ -849,6 +992,7 @@ export function indexOrderflowWindowRecords(
         seenAtMs: entry.seenAtMs,
         blockHash: entry.blockHash,
         flags: decodeOrderflowHeadFlags(entry.flagsMask),
+        distinctHashCount: entry.hashes.size,
       }),
     );
   }
@@ -860,6 +1004,7 @@ export function indexOrderflowWindowRecords(
   }
   return Object.freeze({
     headByBlock,
+    reorgHeadBlocks,
     txRecordsByHash,
     stateStreamByTargetBlock,
     gapMarkersByHeadBlock,
@@ -912,10 +1057,36 @@ function findMatchingStateStreamObservation(
   return { activeMatch, withdrawnOnly: activeMatch === null && sawWithdrawn };
 }
 
+function resolveGapReason(
+  hasGapMarker: boolean,
+  hasReorgAtWindow: boolean,
+  missingTargetHead: boolean,
+): OrderflowEvidenceGapReason | null {
+  const count = Number(hasGapMarker) + Number(hasReorgAtWindow) + Number(missingTargetHead);
+  if (count === 0) return null;
+  if (count > 1) return "multiple";
+  if (hasGapMarker) return "journal_gap_marker";
+  if (hasReorgAtWindow) return "reorg_mixed_head";
+  return "missing_target_head";
+}
+
 /**
  * Classify whether Live actually observed and admitted `victimTxHash` during the active
- * 2-block submission window `[N - 2, N - 1]` prior to target block `N` arriving, or observed
- * a matching PropAMM contract address on a connected builder state-stream for target block `N`.
+ * 2-block submission window `[N - 2, N - 1]` prior to target block `N` arriving, AND
+ * orthogonally classify whether a matching PropAMM contract address was observed on a
+ * builder state-stream for target block `N`.
+ *
+ * Guarantees:
+ *  - Positive observations (`tx_admitted`, `state_stream_address_observed`) are NEVER
+ *    masked by stale zero parent-head connection flags (e.g., mid-slot WS reconnect).
+ *  - Tx visibility and state-stream address visibility are evaluated orthogonally so
+ *    a tx match never overwrites `stateStreamMatch` to null.
+ *  - Reorged / mixed-hash heads, gap markers, or missing closing target head `N` never
+ *    emit a false definitive negative (`NOT_SEEN_IN_WINDOW` / `STATE_STREAM_ADDRESS_NOT_SEEN`).
+ *  - Withdrawn-only state-stream addresses surface `STATE_STREAM_WITHDRAWN_ONLY` (not
+ *    executable and not miscounted as never-seen).
+ *  - Coincidental address overlap on a non-PropAMM trade (`isPropAmmCandidate === false`)
+ *    never promotes top-level status to `SEEN_STATE_STREAM`.
  */
 export function classifyVictimOrderflowVisibility(
   windowIndex: IndexedOrderflowWindow | null | undefined,
@@ -936,27 +1107,101 @@ export function classifyVictimOrderflowVisibility(
     stateStreamMatch: null,
     stateStreamWithdrawnOnly: false,
     evidenceIncomplete: false,
+    evidenceGapReason: null as OrderflowEvidenceGapReason | null,
     stateStreamTelemetryAvailable: false,
   } as const;
 
   if (!windowIndex) {
-    return Object.freeze({ ...base, status: "JOURNAL_UNAVAILABLE" });
+    return Object.freeze({
+      ...base,
+      status: "JOURNAL_UNAVAILABLE",
+      txVisibilityStatus: normHash ? "JOURNAL_UNAVAILABLE" : "NO_TX_HASH",
+      stateStreamStatus: opts?.isPropAmmCandidate ? "STATE_STREAM_TELEMETRY_UNAVAILABLE" : "STATE_STREAM_NOT_APPLICABLE",
+    });
   }
   const parentHead = windowIndex.headByBlock.get(targetBlock - 1);
   const targetHead = windowIndex.headByBlock.get(targetBlock) ?? null;
-  const hasGapForTarget =
+  const headNSeenAtMs = targetHead?.seenAtMs ?? null;
+  const hasGapMarker =
     windowIndex.evidenceIncompleteBlocks.has(targetBlock - 1) ||
     windowIndex.evidenceIncompleteBlocks.has(targetBlock);
+  const hasReorgAtWindow =
+    windowIndex.reorgHeadBlocks.has(targetBlock - 1) ||
+    windowIndex.reorgHeadBlocks.has(targetBlock);
+  const missingTargetHead = targetHead === null;
+
+  // Evaluate state-stream address observations up-front so positive records are NEVER hidden
+  // by missing parent head, stale parent flags, or an early tx-hash return.
+  const { activeMatch: stateStreamMatched, withdrawnOnly: stateStreamWithdrawnOnly } =
+    findMatchingStateStreamObservation(
+      windowIndex,
+      targetBlock,
+      opts?.candidateAddresses,
+      headNSeenAtMs,
+    );
+  const stateStreamMatchObj: StateStreamVisibilityMatch | null = stateStreamMatched
+    ? Object.freeze({
+        stream: stateStreamMatched.stream,
+        role: stateStreamMatched.role,
+        address: stateStreamMatched.address,
+        firstSeenAtMs: stateStreamMatched.seenAtMs,
+      })
+    : null;
+  const eligibleForStateStreamPromotion = opts?.isPropAmmCandidate !== false;
+
   if (!parentHead) {
+    const gapReason = resolveGapReason(hasGapMarker, hasReorgAtWindow, false);
+    if (stateStreamMatchObj && eligibleForStateStreamPromotion) {
+      return Object.freeze({
+        ...base,
+        status: "SEEN_STATE_STREAM",
+        txVisibilityStatus: normHash ? (hasGapMarker ? "EVIDENCE_INCOMPLETE" : "JOURNAL_UNAVAILABLE") : "NO_TX_HASH",
+        stateStreamStatus: "SEEN_STATE_STREAM",
+        firstSeenHeadBlock: stateStreamMatched!.headBlock,
+        firstSeenAtMs: stateStreamMatched!.seenAtMs,
+        headObservedAtMs: headNSeenAtMs,
+        stateStreamMatch: stateStreamMatchObj,
+        stateStreamWithdrawnOnly: false,
+        evidenceIncomplete: hasGapMarker || hasReorgAtWindow,
+        evidenceGapReason: gapReason,
+        stateStreamTelemetryAvailable: true,
+      });
+    }
+    if (stateStreamWithdrawnOnly && eligibleForStateStreamPromotion) {
+      return Object.freeze({
+        ...base,
+        status: "STATE_STREAM_WITHDRAWN_ONLY",
+        txVisibilityStatus: normHash ? (hasGapMarker ? "EVIDENCE_INCOMPLETE" : "JOURNAL_UNAVAILABLE") : "NO_TX_HASH",
+        stateStreamStatus: "STATE_STREAM_WITHDRAWN_ONLY",
+        headObservedAtMs: headNSeenAtMs,
+        stateStreamWithdrawnOnly: true,
+        evidenceIncomplete: hasGapMarker || hasReorgAtWindow,
+        evidenceGapReason: gapReason,
+        stateStreamTelemetryAvailable: true,
+      });
+    }
+    const status = hasGapMarker || hasReorgAtWindow ? "EVIDENCE_INCOMPLETE" : "JOURNAL_UNAVAILABLE";
     return Object.freeze({
       ...base,
-      headObservedAtMs: targetHead?.seenAtMs ?? null,
-      evidenceIncomplete: hasGapForTarget,
+      headObservedAtMs: headNSeenAtMs,
+      stateStreamMatch: stateStreamMatchObj,
+      stateStreamWithdrawnOnly,
+      evidenceIncomplete: hasGapMarker || hasReorgAtWindow,
+      evidenceGapReason: gapReason,
       stateStreamTelemetryAvailable: windowIndex.hasStateStreamTelemetry,
-      status: hasGapForTarget ? "EVIDENCE_INCOMPLETE" : "JOURNAL_UNAVAILABLE",
+      status,
+      txVisibilityStatus: normHash ? status : "NO_TX_HASH",
+      stateStreamStatus:
+        stateStreamMatchObj
+          ? "STATE_STREAM_COINCIDENTAL_MATCH"
+          : opts?.isPropAmmCandidate
+            ? hasGapMarker || hasReorgAtWindow
+              ? "STATE_STREAM_EVIDENCE_INCOMPLETE"
+              : "STATE_STREAM_TELEMETRY_UNAVAILABLE"
+            : "STATE_STREAM_NOT_APPLICABLE",
     });
   }
-  const headNSeenAtMs = targetHead?.seenAtMs ?? null;
+
   const parentFlags = parentHead.flags;
   const txTriggerConnected = parentFlags.mevBlockerConnected || parentFlags.publicMempoolConnected;
   const stateStreamConnected = Boolean(
@@ -964,20 +1209,30 @@ export function classifyVictimOrderflowVisibility(
       parentFlags.stateStreamTitanEuConnected ||
       parentFlags.stateStreamOtherConnected,
   );
-  const telemetryAvailable = windowIndex.hasStateStreamTelemetry || stateStreamConnected;
+  const telemetryAvailable =
+    windowIndex.hasStateStreamTelemetry || stateStreamConnected || stateStreamMatchObj !== null || stateStreamWithdrawnOnly;
+  const negativeGapReason = resolveGapReason(hasGapMarker, hasReorgAtWindow, missingTargetHead);
+  const activeGapReason = resolveGapReason(hasGapMarker, hasReorgAtWindow, false);
 
-  if (!txTriggerConnected && !stateStreamConnected) {
-    return Object.freeze({
-      ...base,
-      headObservedAtMs: headNSeenAtMs,
-      liveFlagsAtParentHead: parentFlags,
-      evidenceIncomplete: hasGapForTarget,
-      stateStreamTelemetryAvailable: telemetryAvailable,
-      status: "TRIGGER_DISABLED_IN_LIVE",
-    });
-  }
+  const stateStreamStatus: OrderflowStateStreamVisibilityStatus =
+    stateStreamMatchObj !== null
+      ? eligibleForStateStreamPromotion
+        ? "SEEN_STATE_STREAM"
+        : "STATE_STREAM_COINCIDENTAL_MATCH"
+      : stateStreamWithdrawnOnly && eligibleForStateStreamPromotion
+        ? "STATE_STREAM_WITHDRAWN_ONLY"
+        : opts?.isPropAmmCandidate
+          ? !telemetryAvailable
+            ? "STATE_STREAM_TELEMETRY_UNAVAILABLE"
+            : hasGapMarker || hasReorgAtWindow || missingTargetHead
+              ? "STATE_STREAM_EVIDENCE_INCOMPLETE"
+              : stateStreamConnected
+                ? "STATE_STREAM_ADDRESS_NOT_SEEN"
+                : "STATE_STREAM_TELEMETRY_UNAVAILABLE"
+          : "STATE_STREAM_NOT_APPLICABLE";
 
-  const txRecs = normHash && txTriggerConnected ? (windowIndex.txRecordsByHash.get(normHash) ?? []) : [];
+  // Evaluate tx-hash observations independently (never gated out by stale parent flags!).
+  const txRecs = normHash ? (windowIndex.txRecordsByHash.get(normHash) ?? []) : [];
   if (txRecs.length > 0) {
     const headNm2Flags = windowIndex.headByBlock.get(targetBlock - 2)?.flags ?? parentFlags;
     const isBeforeTargetHead = (rec: { readonly headBlock: number; readonly seenAtMs: number }): boolean =>
@@ -1001,14 +1256,18 @@ export function classifyVictimOrderflowVisibility(
           victimTxHash: normHash,
           targetBlock,
           status: "SEEN_ADMITTED",
+          txVisibilityStatus: "SEEN_ADMITTED",
+          stateStreamStatus,
           firstSeenHeadBlock: activeForN.headBlock,
           firstSeenAtMs: activeForN.seenAtMs,
           headObservedAtMs: headNSeenAtMs,
           source: activeForN.source,
           dropReason: null,
           liveFlagsAtParentHead: parentFlags,
-          stateStreamMatch: null,
-          evidenceIncomplete: hasGapForTarget,
+          stateStreamMatch: stateStreamMatchObj,
+          stateStreamWithdrawnOnly,
+          evidenceIncomplete: hasGapMarker || hasReorgAtWindow,
+          evidenceGapReason: activeGapReason,
           stateStreamTelemetryAvailable: telemetryAvailable,
         });
       }
@@ -1017,14 +1276,18 @@ export function classifyVictimOrderflowVisibility(
         victimTxHash: normHash,
         targetBlock,
         status: "SEEN_ADMITTED_SPAN_EXPIRED",
+        txVisibilityStatus: "SEEN_ADMITTED_SPAN_EXPIRED",
+        stateStreamStatus,
         firstSeenHeadBlock: expired.headBlock,
         firstSeenAtMs: expired.seenAtMs,
         headObservedAtMs: headNSeenAtMs,
         source: expired.source,
         dropReason: null,
         liveFlagsAtParentHead: parentFlags,
-        stateStreamMatch: null,
-        evidenceIncomplete: hasGapForTarget,
+        stateStreamMatch: stateStreamMatchObj,
+        stateStreamWithdrawnOnly,
+        evidenceIncomplete: hasGapMarker || hasReorgAtWindow,
+        evidenceGapReason: activeGapReason,
         stateStreamTelemetryAvailable: telemetryAvailable,
       });
     }
@@ -1037,14 +1300,18 @@ export function classifyVictimOrderflowVisibility(
         victimTxHash: normHash,
         targetBlock,
         status: "SEEN_DROPPED_BY_ADMISSION",
+        txVisibilityStatus: "SEEN_DROPPED_BY_ADMISSION",
+        stateStreamStatus,
         firstSeenHeadBlock: droppedBeforeN.headBlock,
         firstSeenAtMs: droppedBeforeN.seenAtMs,
         headObservedAtMs: headNSeenAtMs,
         source: droppedBeforeN.source,
         dropReason: droppedBeforeN.dropReason,
         liveFlagsAtParentHead: parentFlags,
-        stateStreamMatch: null,
-        evidenceIncomplete: hasGapForTarget,
+        stateStreamMatch: stateStreamMatchObj,
+        stateStreamWithdrawnOnly,
+        evidenceIncomplete: hasGapMarker || hasReorgAtWindow,
+        evidenceGapReason: activeGapReason,
         stateStreamTelemetryAvailable: telemetryAvailable,
       });
     }
@@ -1057,59 +1324,116 @@ export function classifyVictimOrderflowVisibility(
         victimTxHash: normHash,
         targetBlock,
         status: "SEEN_TOO_LATE",
+        txVisibilityStatus: "SEEN_TOO_LATE",
+        stateStreamStatus,
         firstSeenHeadBlock: lateRec.headBlock,
         firstSeenAtMs: lateRec.seenAtMs,
         headObservedAtMs: headNSeenAtMs,
         source: lateRec.source,
         dropReason: lateRec.kind === "tx_filtered_drop" ? lateRec.dropReason : null,
         liveFlagsAtParentHead: parentFlags,
-        stateStreamMatch: null,
-        evidenceIncomplete: hasGapForTarget,
+        stateStreamMatch: stateStreamMatchObj,
+        stateStreamWithdrawnOnly,
+        evidenceIncomplete: hasGapMarker || hasReorgAtWindow,
+        evidenceGapReason: activeGapReason,
         stateStreamTelemetryAvailable: telemetryAvailable,
       });
     }
   }
 
-  // Fallback to unified builder state-stream address visibility for PropAMM / stateDiff opportunities.
-  const { activeMatch: stateStreamMatched, withdrawnOnly: stateStreamWithdrawnOnly } =
-    findMatchingStateStreamObservation(
-      windowIndex,
-      targetBlock,
-      opts?.candidateAddresses,
-      headNSeenAtMs,
-    );
-  if (stateStreamMatched) {
+  const fallbackTxVisibilityStatus: OrderflowTxVisibilityStatus = !normHash
+    ? "NO_TX_HASH"
+    : hasGapMarker || hasReorgAtWindow || missingTargetHead
+      ? "EVIDENCE_INCOMPLETE"
+      : !txTriggerConnected
+        ? "TRIGGER_DISABLED_IN_LIVE"
+        : "NOT_SEEN_IN_WINDOW";
+
+  // Positive state-stream address observation (never masked by stale zero parent-head flags!).
+  if (stateStreamMatchObj && eligibleForStateStreamPromotion) {
     return Object.freeze({
       victimTxHash: normHash,
       targetBlock,
       status: "SEEN_STATE_STREAM",
-      firstSeenHeadBlock: stateStreamMatched.headBlock,
-      firstSeenAtMs: stateStreamMatched.seenAtMs,
+      txVisibilityStatus: fallbackTxVisibilityStatus,
+      stateStreamStatus: "SEEN_STATE_STREAM",
+      firstSeenHeadBlock: stateStreamMatched!.headBlock,
+      firstSeenAtMs: stateStreamMatched!.seenAtMs,
       headObservedAtMs: headNSeenAtMs,
       source: null,
       dropReason: null,
       liveFlagsAtParentHead: parentFlags,
-      stateStreamMatch: Object.freeze({
-        stream: stateStreamMatched.stream,
-        role: stateStreamMatched.role,
-        address: stateStreamMatched.address,
-        firstSeenAtMs: stateStreamMatched.seenAtMs,
-      }),
+      stateStreamMatch: stateStreamMatchObj,
       stateStreamWithdrawnOnly: false,
-      evidenceIncomplete: hasGapForTarget,
+      evidenceIncomplete: hasGapMarker || hasReorgAtWindow,
+      evidenceGapReason: activeGapReason,
       stateStreamTelemetryAvailable: true,
     });
   }
 
-  if (hasGapForTarget) {
+  // Withdrawn-only state-stream observation: surface explicitly instead of misreporting as address-never-seen.
+  if (stateStreamWithdrawnOnly && eligibleForStateStreamPromotion) {
+    return Object.freeze({
+      ...base,
+      status: "STATE_STREAM_WITHDRAWN_ONLY",
+      txVisibilityStatus: fallbackTxVisibilityStatus,
+      stateStreamStatus: "STATE_STREAM_WITHDRAWN_ONLY",
+      headObservedAtMs: headNSeenAtMs,
+      liveFlagsAtParentHead: parentFlags,
+      stateStreamWithdrawnOnly: true,
+      evidenceIncomplete: hasGapMarker || hasReorgAtWindow,
+      evidenceGapReason: activeGapReason,
+      stateStreamTelemetryAvailable: true,
+    });
+  }
+
+  if (hasGapMarker || hasReorgAtWindow) {
     return Object.freeze({
       ...base,
       headObservedAtMs: headNSeenAtMs,
       liveFlagsAtParentHead: parentFlags,
+      stateStreamMatch: stateStreamMatchObj,
       stateStreamWithdrawnOnly,
       evidenceIncomplete: true,
+      evidenceGapReason: negativeGapReason,
       stateStreamTelemetryAvailable: telemetryAvailable,
       status: "EVIDENCE_INCOMPLETE",
+      txVisibilityStatus: normHash ? "EVIDENCE_INCOMPLETE" : "NO_TX_HASH",
+      stateStreamStatus,
+    });
+  }
+
+  if (!txTriggerConnected && !stateStreamConnected) {
+    return Object.freeze({
+      ...base,
+      headObservedAtMs: headNSeenAtMs,
+      liveFlagsAtParentHead: parentFlags,
+      stateStreamMatch: stateStreamMatchObj,
+      stateStreamWithdrawnOnly,
+      evidenceIncomplete: false,
+      evidenceGapReason: null,
+      stateStreamTelemetryAvailable: telemetryAvailable,
+      status: "TRIGGER_DISABLED_IN_LIVE",
+      txVisibilityStatus: normHash ? "TRIGGER_DISABLED_IN_LIVE" : "NO_TX_HASH",
+      stateStreamStatus,
+    });
+  }
+
+  // Never emit a definitive negative (`STATE_STREAM_ADDRESS_NOT_SEEN` or `NOT_SEEN_IN_WINDOW`)
+  // without a closing `head_observed(targetBlock)` proving the window remained live until block N.
+  if (missingTargetHead) {
+    return Object.freeze({
+      ...base,
+      headObservedAtMs: null,
+      liveFlagsAtParentHead: parentFlags,
+      stateStreamMatch: stateStreamMatchObj,
+      stateStreamWithdrawnOnly,
+      evidenceIncomplete: true,
+      evidenceGapReason: "missing_target_head",
+      stateStreamTelemetryAvailable: telemetryAvailable,
+      status: "EVIDENCE_INCOMPLETE",
+      txVisibilityStatus: normHash ? "EVIDENCE_INCOMPLETE" : "NO_TX_HASH",
+      stateStreamStatus,
     });
   }
 
@@ -1118,10 +1442,14 @@ export function classifyVictimOrderflowVisibility(
       ...base,
       headObservedAtMs: headNSeenAtMs,
       liveFlagsAtParentHead: parentFlags,
+      stateStreamMatch: stateStreamMatchObj,
       stateStreamWithdrawnOnly,
       evidenceIncomplete: false,
+      evidenceGapReason: null,
       stateStreamTelemetryAvailable: true,
       status: "STATE_STREAM_ADDRESS_NOT_SEEN",
+      txVisibilityStatus: fallbackTxVisibilityStatus,
+      stateStreamStatus,
     });
   }
 
@@ -1130,9 +1458,14 @@ export function classifyVictimOrderflowVisibility(
       ...base,
       headObservedAtMs: headNSeenAtMs,
       liveFlagsAtParentHead: parentFlags,
+      stateStreamMatch: stateStreamMatchObj,
+      stateStreamWithdrawnOnly,
       evidenceIncomplete: false,
+      evidenceGapReason: null,
       stateStreamTelemetryAvailable: telemetryAvailable,
       status: "TRIGGER_DISABLED_IN_LIVE",
+      txVisibilityStatus: normHash ? "TRIGGER_DISABLED_IN_LIVE" : "NO_TX_HASH",
+      stateStreamStatus,
     });
   }
 
@@ -1140,9 +1473,14 @@ export function classifyVictimOrderflowVisibility(
     ...base,
     headObservedAtMs: headNSeenAtMs,
     liveFlagsAtParentHead: parentFlags,
+    stateStreamMatch: stateStreamMatchObj,
+    stateStreamWithdrawnOnly,
     evidenceIncomplete: false,
+    evidenceGapReason: null,
     stateStreamTelemetryAvailable: telemetryAvailable,
     status: "NOT_SEEN_IN_WINDOW",
+    txVisibilityStatus: normHash ? "NOT_SEEN_IN_WINDOW" : "NO_TX_HASH",
+    stateStreamStatus,
   });
 }
 

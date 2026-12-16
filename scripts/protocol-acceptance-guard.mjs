@@ -10,11 +10,14 @@ if (!coreUrl) {
 }
 
 export const {
+  ACCEPTANCE_CAPABILITY_MANIFEST_VERSION,
   ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS,
   ACCEPTANCE_RECEIPT_FILENAME,
   ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
   DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
   assertProtocolAcceptanceLaunchReady,
+  classifyAcceptanceInvalidationScope,
+  computeAcceptanceCapabilityFingerprints,
   computeFamilyBundleSha256,
   computeFamilyBundleSha256FromDir,
   computeFamilyDiscoveryHash,
@@ -26,5 +29,6 @@ export const {
   readAcceptanceReceipt,
   resolveAcceptanceLayout,
   resolveUnifiedAcceptanceRuntimeInputs,
+  stampReceiptCapabilityFingerprints,
   writeAcceptanceReceiptAtomic,
 } = await import(coreUrl.href);

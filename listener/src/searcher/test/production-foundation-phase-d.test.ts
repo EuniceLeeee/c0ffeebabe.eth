@@ -6,10 +6,15 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { ADDR } from "../../shared/constants/addresses.js";
 import {
+  assertProtocolAcceptanceLaunchReady,
   classifyAcceptanceInvalidationScope,
   computeAcceptanceCapabilityFingerprints,
+  computeFamilySemanticDigest,
   diffAcceptanceWork,
+  readAcceptanceReceipt,
+  writeAcceptanceReceiptAtomic,
 } from "../protocol-acceptance-guard-core.mjs";
+import { ensureReleaseProtocolAcceptance } from "../../../../scripts/ensure-release-protocol-acceptance.mjs";
 import { executionBoundaryViolations } from "./execution-boundary.js";
 import { createExecutionLegSessionHandle } from "../execution/execution-leg-session.js";
 import { resolveExecutionLegOptimization } from "../execution/execution-leg-policy.js";
@@ -296,6 +301,26 @@ test("Phase D: Acceptance Dependency Fingerprints track real repo capabilities a
     realFp.trackedFiles.touch.includes("searcher/runtime/backrun-victim-runtime.ts"),
     "touch capability fingerprint must track runtime/backrun-victim-runtime.ts",
   );
+  assert(
+    realFp.trackedFiles.sizing.includes("searcher/backrun/victim-evaluator.ts"),
+    "sizing capability fingerprint must track backrun/victim-evaluator.ts",
+  );
+  assert(
+    realFp.trackedFiles.sizing.includes("searcher/simulator/eth-simulate-v1.ts"),
+    "sizing capability fingerprint must track simulator/eth-simulate-v1.ts",
+  );
+  assert(
+    realFp.trackedFiles.evidence.includes("searcher/runtime/builder-state-stream-trigger.ts"),
+    "evidence capability fingerprint must track runtime/builder-state-stream-trigger.ts",
+  );
+  assert(
+    realFp.trackedFiles.evidence.includes("searcher/live-dryrun-replay-cli.ts"),
+    "evidence capability fingerprint must track live-dryrun-replay-cli.ts",
+  );
+  assert(
+    realFp.trackedFiles.evidence.includes("repo:scripts/export-live-readonly-snapshot.mjs"),
+    "evidence capability fingerprint must track repo:scripts/export-live-readonly-snapshot.mjs",
+  );
   const noopReal = classifyAcceptanceInvalidationScope(realFp, realFpRepeat);
   assert.equal(noopReal.coldStart, false);
   assert.deepEqual(noopReal.changedCapabilities, []);
@@ -411,6 +436,180 @@ test("Phase D: Acceptance Dependency Fingerprints track real repo capabilities a
     assert.equal(compilerScope.requiresFullFamilyReacceptance, true);
     assert(compilerScope.invalidatedGates.includes("gate2-pricing"));
     assert(compilerScope.invalidatedGates.includes("gate3-execution"));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Batch A D2 closed-loop: mutating Sizing or Compiler capability fingerprint triggers real verification, blocks on failure, stamps receipt on pass, and skips redundant reruns", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "phase-d-ensure-cap-"));
+  try {
+    const venuesRoot = join(tmp, "venues");
+    const familyDir = join(venuesRoot, "selector-deadbeef-family");
+    mkdirSync(join(familyDir, "programs"), { recursive: true });
+    writeFileSync(
+      join(familyDir, "selector-deadbeef.json"),
+      JSON.stringify({
+        selector: "0xdeadbeef",
+        domain: "swap",
+        activation: { enabled: true, envKey: "SEARCHER_FAMILY_SELECTOR_DEADBEEF_ENABLED" },
+      }),
+    );
+    writeFileSync(join(familyDir, "edge-discovery.json"), JSON.stringify({ version: 1 }));
+    writeFileSync(join(familyDir, "programs", "swap.program.json"), JSON.stringify({ id: "swap-v1" }));
+
+    const semanticDigest = computeFamilySemanticDigest(familyDir);
+    const currentFp = computeAcceptanceCapabilityFingerprints(LISTENER_SRC_ROOT);
+    const acceptanceRoot = join(tmp, "acceptance");
+    const receiptPath = join(acceptanceRoot, "protocol-acceptance-receipt.json");
+    const head = 26_641_000;
+
+    const writeReceiptWithCaps = (capOverride: Record<string, string>) => {
+      writeAcceptanceReceiptAtomic(receiptPath, {
+        schemaVersion: 1,
+        tableAnchorBlock: head - 10,
+        tableAnchorBlockHash: `0x${"ab".repeat(32)}`,
+        tableUpdatedAtMs: Date.now(),
+        refreshIntervalBlocks: 14400,
+        capabilityFingerprints: {
+          ...currentFp,
+          capabilities: {
+            ...currentFp.capabilities,
+            ...capOverride,
+          },
+        },
+        families: {
+          "0xdeadbeef": {
+            selector: "0xdeadbeef",
+            semanticDigest,
+            status: "PASS",
+            verifiedAtMs: Date.now(),
+            anchorBlock: head - 10,
+            metrics: {
+              selectorTxCount: 10,
+              physicalExcludedTxCount: 0,
+              validSelectorTxCount: 10,
+              coveredTxCount: 10,
+              txDiscoveryPct: 100,
+              discoveredEdges: 10,
+              objectiveExcludedEdges: 0,
+              effectiveQuotableEdges: 10,
+              quotedEdges: 10,
+              effectiveQuotedPct: 100,
+              allProgramsVerified: true,
+              refreshCompletenessOk: true,
+            },
+            programs: [],
+            failureReasons: [],
+          },
+        },
+      });
+    };
+
+    // 1. Mutate ONLY `sizing` capability fingerprint -> failing targeted check MUST throw fail-closed
+    // AND MUST NOT stamp stale receipt!
+    writeReceiptWithCaps({ sizing: "0".repeat(64) });
+    await assert.rejects(
+      () =>
+        ensureReleaseProtocolAcceptance({
+          venuesRoot,
+          listenerSrcRoot: LISTENER_SRC_ROOT,
+          acceptanceRoot,
+          currentHead: head,
+          runAcceptance: async () => {
+            throw new Error("should not run full acceptance for sizing-only drift");
+          },
+          runCapabilityChecks: async () => {
+            throw new Error("simulated sizing test failure");
+          },
+        }),
+      /simulated sizing test failure/,
+    );
+    assert.throws(
+      () =>
+        assertProtocolAcceptanceLaunchReady({
+          venuesRoot,
+          receiptPath,
+          currentHead: head,
+          listenerSrcRoot: LISTENER_SRC_ROOT,
+        }),
+      /capability fingerprints stale.*sizing/,
+      "failed capability check must leave receipt un-stamped and launch gate BLOCKED",
+    );
+
+    // 2. Passing targeted check executes ONLY Sizing capability verification (0 full family reruns),
+    // stamps fresh capabilityFingerprints onto receipt, and passes readiness!
+    let acceptanceCalls = 0;
+    let capCalls = 0;
+    let seenTargets: string[] = [];
+    const res1 = await ensureReleaseProtocolAcceptance({
+      venuesRoot,
+      listenerSrcRoot: LISTENER_SRC_ROOT,
+      acceptanceRoot,
+      currentHead: head,
+      runAcceptance: async () => {
+        acceptanceCalls++;
+      },
+      runCapabilityChecks: async ({ recommendedTestTargets }) => {
+        capCalls++;
+        seenTargets = [...recommendedTestTargets];
+      },
+    });
+    assert.equal(acceptanceCalls, 0, "sizing-only drift should NOT force full table/family rerun");
+    assert.equal(capCalls, 1, "sizing-only drift MUST invoke targeted capability verification");
+    assert.equal(res1.capabilityVerified, true);
+    assert.equal(res1.readiness.passed, true);
+    assert(
+      seenTargets.includes("src/searcher/test/priority-fee-guard-and-parabolic-sizing.test.ts") &&
+        seenTargets.includes("src/searcher/test/shared-batch-optimization.test.ts"),
+      `unexpected sizing verification targets: ${seenTargets.join(", ")}`,
+    );
+    const stamped = readAcceptanceReceipt(receiptPath);
+    assert(stamped?.capabilityFingerprints, "stamped receipt must persist capabilityFingerprints");
+    assert.equal(stamped.capabilityFingerprints.capabilities.sizing, currentFp.capabilities.sizing);
+    assert.deepEqual(stamped.capabilityVerification?.changedCapabilities, ["sizing"]);
+
+    // 3. Second call with verified stamped receipt performs ZERO redundant reruns or capability checks!
+    const res2 = await ensureReleaseProtocolAcceptance({
+      venuesRoot,
+      listenerSrcRoot: LISTENER_SRC_ROOT,
+      acceptanceRoot,
+      currentHead: head,
+      runAcceptance: async () => {
+        acceptanceCalls++;
+      },
+      runCapabilityChecks: async () => {
+        capCalls++;
+      },
+    });
+    assert.equal(acceptanceCalls, 0);
+    assert.equal(capCalls, 1, "stamped verified receipt must not re-run capability checks needlessly");
+    assert.equal(res2.reran, false);
+    assert.equal(res2.capabilityVerified, false);
+    assert.equal(res2.readiness.passed, true);
+
+    // 4. Mutate `compiler` capability fingerprint (requiresFullFamilyReacceptance=true) ->
+    // MUST invoke BOTH full acceptance AND targeted capability verification!
+    writeReceiptWithCaps({ compiler: "f".repeat(64) });
+    let compilerAcceptanceCalls = 0;
+    let compilerCapCalls = 0;
+    const res3 = await ensureReleaseProtocolAcceptance({
+      venuesRoot,
+      listenerSrcRoot: LISTENER_SRC_ROOT,
+      acceptanceRoot,
+      currentHead: head,
+      runAcceptance: async () => {
+        compilerAcceptanceCalls++;
+      },
+      runCapabilityChecks: async () => {
+        compilerCapCalls++;
+      },
+    });
+    assert.equal(compilerAcceptanceCalls, 1, "compiler drift MUST trigger full acceptance rerun");
+    assert.equal(compilerCapCalls, 1, "compiler drift MUST also run targeted parity tests");
+    assert.equal(res3.reran, true);
+    assert.equal(res3.capabilityVerified, true);
+    assert.equal(res3.readiness.passed, true);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
