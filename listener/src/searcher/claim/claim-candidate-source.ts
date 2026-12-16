@@ -23,11 +23,7 @@ import {
   type EvEvaluation,
   type EvPolicy,
 } from "../ev-evaluator.js";
-import {
-  DryRunBundleRouter,
-  type BundleRouter,
-  type BundleSubmission,
-} from "../execution/bundle-router.js";
+import type { BundleSubmission } from "../execution/bundle-router.js";
 import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import type { ProfitTokenValuation } from "../profit-token-valuation.js";
@@ -100,7 +96,8 @@ export interface ClaimEvaluationReport {
   readonly winner: ClaimEvCandidateResult | null;
   /** Single canonical settled+lowered wave shared identically by `onWaveReady` and callers (zero re-packing). */
   readonly settledWave: BackrunEvaluatedWave | null;
-  readonly recordedSubmissions: readonly BundleSubmission[];
+  /** Single canonical settled bundle submission for host-controlled dispatch (protocol module holds no router). */
+  readonly settledSubmission: BundleSubmission | null;
 }
 
 export interface EvaluateClaimOpportunitiesInput {
@@ -116,7 +113,6 @@ export interface EvaluateClaimOpportunitiesInput {
   readonly simulator: Pick<EthSimulateV1Simulator, "simulate"> &
     Partial<Pick<EthSimulateV1Simulator, "tryLowerProfitablePlan">>;
   readonly dryRunOnly: boolean;
-  readonly bundleRouter?: BundleRouter;
   readonly victimTxHash?: string;
   readonly victimSource?: BackrunEvaluatedWave["victimSource"];
   readonly bribeBps: number;
@@ -179,7 +175,7 @@ function emptyReport(source: CanonicalSource): ClaimEvaluationReport {
     diagnostics: Object.freeze([]),
     winner: null,
     settledWave: null,
-    recordedSubmissions: Object.freeze([]),
+    settledSubmission: null,
   });
 }
 
@@ -209,15 +205,8 @@ function sharedQuoteScreen(
 export async function evaluateClaimOpportunities(
   input: EvaluateClaimOpportunitiesInput,
 ): Promise<ClaimEvaluationReport> {
-  if (!input.dryRunOnly) {
-    if (input.evGate === false) {
-      throw new Error("live claim submission requires evGate=true");
-    }
-    if (input.bundleRouter === undefined && input.onWaveReady === undefined) {
-      throw new Error("live claim submission requires an active bundleRouter or onWaveReady executor");
-    }
-  } else if (input.bundleRouter !== undefined && !(input.bundleRouter instanceof DryRunBundleRouter)) {
-    throw new Error("dry-run claim evaluation requires DryRunBundleRouter");
+  if (!input.dryRunOnly && input.evGate === false) {
+    throw new Error("live claim submission requires evGate=true");
   }
 
   const evalStartedAt = performance.now();
@@ -259,7 +248,7 @@ export async function evaluateClaimOpportunities(
       diagnostics: Object.freeze([]),
       winner: null,
       settledWave: null,
-      recordedSubmissions: Object.freeze([]),
+      settledSubmission: null,
     });
   }
 
@@ -592,34 +581,34 @@ export async function evaluateClaimOpportunities(
     );
   }
 
-  const recordedSubmissions: BundleSubmission[] = [];
+  let settledSubmission: BundleSubmission | null = null;
   let settledWave: BackrunEvaluatedWave | null = null;
   if (bestResult) {
-    const submission = buildSettledBundleSubmission({
-      decision: bestResult.settlement,
-      victimTxHash: input.victimTxHash ?? "",
-      mode: "standalone",
-      profitToken: bestResult.built.plan.profitToken,
-      backrunCalldata: bestResult.executeCalldataHex,
-      targetBlock: input.source.number + 1,
-      expectedProfit: bestResult.simulation.netProfit,
-      expectedProfitEth: bestResult.ev.expectedProfitEth,
-      bribeBps: input.bribeBps,
-      maxBaseFeePerGas: bestResult.ev.maxBaseFeePerGas,
-      preWethBalance: bestResult.simulation.preProfitTokenBalance,
-      leavesStandingPosition: false,
-    });
-    if (input.bundleRouter) {
-      await input.bundleRouter.submit(submission);
-      recordedSubmissions.push(submission);
-    }
+    const groupKey = `claim:${bestResult.claimQuote.instance.instanceId}`;
+    settledSubmission = Object.freeze(
+      buildSettledBundleSubmission({
+        decision: bestResult.settlement,
+        victimTxHash: input.victimTxHash ?? "",
+        mode: "standalone",
+        profitToken: bestResult.built.plan.profitToken,
+        backrunCalldata: bestResult.executeCalldataHex,
+        targetBlock: input.source.number + 1,
+        expectedProfit: bestResult.simulation.netProfit,
+        expectedProfitEth: bestResult.ev.expectedProfitEth,
+        bribeBps: input.bribeBps,
+        maxBaseFeePerGas: bestResult.ev.maxBaseFeePerGas,
+        preWethBalance: bestResult.simulation.preProfitTokenBalance,
+        leavesStandingPosition: false,
+      }),
+    );
     settledWave = buildSettledEvaluatedWave({
       decision: bestResult.settlement,
       wave: 1,
       victimTxHash: input.victimTxHash ?? "",
       ...(input.victimSource ? { victimSource: input.victimSource } : {}),
       targetBlock: input.source.number + 1,
-      replacementUuid: `claim:${bestResult.claimQuote.instance.instanceId}`,
+      replacementUuid: groupKey,
+      replacementGroupKey: groupKey,
       parentBlockHash: input.header.hash.toLowerCase(),
       originHeadNumber: input.header.number,
       sourceGeneration: input.source.generation,
@@ -648,6 +637,6 @@ export async function evaluateClaimOpportunities(
     diagnostics: Object.freeze(diagnostics),
     winner: bestResult,
     settledWave,
-    recordedSubmissions: Object.freeze(recordedSubmissions),
+    settledSubmission,
   });
 }

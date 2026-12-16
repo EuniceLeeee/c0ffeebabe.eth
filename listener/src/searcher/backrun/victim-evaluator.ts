@@ -15,6 +15,7 @@ import {
   type ExecutionPaymentInput,
 } from "../../shared/submission-fees.js";
 import { settleVerifiedExecution } from "../execution/execution-settlement.js";
+import { createSolverSearchSession } from "../execution/solver-search-session.js";
 import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
 import { BlockScanSimRejectCache } from "../blockscan-sim-reject-cache.js";
 import { nextBlockBaseFee } from "../ev-evaluator.js";
@@ -30,12 +31,10 @@ import {
   MIN_PHYSICAL_ARB_GAS_FLOOR,
   runFinalSimWithLowering,
 } from "../simulator/final-sim-lowering.js";
-import { coarseAmounts, selectRefinementBatch } from "../simulator/sim-amount-search.js";
 import {
   buildSolverBatchItem,
   buildSolverBatchOwnerCode,
   decodeSolverBatchReturnData,
-  deduplicateSolverBatchItems,
   encodeSolverBatchCalldata,
   SOLVER_BATCH_ITEM_GAS_CAP,
   SOLVER_BATCH_MAX_ITEMS_PER_CALL,
@@ -273,6 +272,8 @@ export interface BackrunEvaluatedWave {
   readonly victimTxHash: string;
   readonly targetBlock: number;
   readonly replacementUuid: string;
+  /** Optional opaque replacement group key used for multi-block repricing without inspecting protocol names. */
+  readonly replacementGroupKey?: string;
   readonly parentBlockHash?: string;
   readonly originHeadNumber?: number;
   readonly sourceGeneration?: number;
@@ -1883,7 +1884,10 @@ export class VictimOverlayEvaluator {
 
         const r3aStart = performance.now();
         const coarseTrials: SolverTrial[] = [];
-        const cycleRawGridByIndex = new Map<number, bigint[]>();
+        const solverSearch = createSolverSearchSession({
+          coarseGridWeth: this.coarseGridWeth,
+          maxBatchItems: SOLVER_BATCH_MAX_ITEMS_PER_CALL,
+        });
         let cyclesTested = 0;
 
         try {
@@ -1933,16 +1937,14 @@ export class VictimOverlayEvaluator {
             }
 
             const cycleTrials: SolverTrial[] = [];
-            const grid = coarseAmounts(this.coarseGridWeth,
-              primaryRot.maxFlashAmount > 0n ? primaryRot.maxFlashAmount : null,
-              flashToken.toLowerCase() === WETH_LOWER ? undefined :
-                amount => this.opts.graph.wethToTokenAmount(flashToken, amount) ?? 0n);
-            for (const { seed: wethAmt, amount: amountInRaw } of grid) {
-              const effectiveWethAmt =
-                flashToken.toLowerCase() === WETH_LOWER
-                  ? amountInRaw
-                  : (this.opts.graph.valueTokenInWeth(flashToken, amountInRaw) ?? wethAmt);
-
+            const grid = solverSearch.buildCoarseSchedule({
+              cycleIndex: cIdx,
+              flashToken,
+              maxFlashAmount: primaryRot.maxFlashAmount,
+              convertWethToToken: (amount) => this.opts.graph.wethToTokenAmount(flashToken, amount) ?? 0n,
+              valueTokenInWeth: (amountRaw) => this.opts.graph.valueTokenInWeth(flashToken, amountRaw),
+            });
+            for (const { amountInRaw, effectiveWethAmount: effectiveWethAmt } of grid) {
               const compiled = compiler.compileCycleExecution({
                 edgeIds: cycleEdgeIds,
                 amountInWeth: effectiveWethAmt,
@@ -1976,9 +1978,10 @@ export class VictimOverlayEvaluator {
 
             if (cycleTrials.length > 0) {
               cyclesTested++;
-              const sortedRaw = cycleTrials.map((t) => t.amountInRaw).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-              const seedRaw = sortedRaw[0]!;
-              cycleRawGridByIndex.set(cIdx, sortedRaw);
+              const { seedAmountRaw: seedRaw } = solverSearch.recordEvaluatedCoarseGrid(
+                cIdx,
+                cycleTrials.map((t) => t.amountInRaw),
+              );
               for (const ct of cycleTrials) {
                 coarseTrials.push({ ...ct, seedAmountRaw: seedRaw });
               }
@@ -1986,7 +1989,7 @@ export class VictimOverlayEvaluator {
           }
 
           if (!bucketCfg.requirePassiveEdge) {
-            coarseAmountsByCycle = distinctCycles.map((_, i) => cycleRawGridByIndex.get(i)?.length ?? 0);
+            coarseAmountsByCycle = distinctCycles.map((_, i) => solverSearch.getEvaluatedCoarseGrid(i)?.length ?? 0);
           }
           if (coarseTrials.length === 0) {
             return {
@@ -2104,7 +2107,7 @@ export class VictimOverlayEvaluator {
                 );
               }
             } else {
-              const dedup = deduplicateSolverBatchItems(trials, (t) =>
+              const dedup = solverSearch.deduplicateBatch(trials, (t) =>
                 solverBatchExecutionDedupKey(t.profitToken, t.amountInRaw, t.executeCalldataHex),
               );
               const uniqueWithGroups = dedup.uniqueItems.map((leader, uIdx) => ({
@@ -2248,25 +2251,17 @@ export class VictimOverlayEvaluator {
             };
           }
 
-          const refinementPoints = (trial: SolverTrial): bigint[] => {
-            const grid = cycleRawGridByIndex.get(trial.cycleIndex) ?? [trial.amountInRaw];
-            const index = grid.indexOf(trial.amountInRaw);
-            const upper = grid[index + 1] ?? trial.amountInRaw * 3n;
-            const profits = new Map<bigint, bigint>();
-            for (const w of coarseBatchRes.winners) {
-              if (w.trial.cycleIndex === trial.cycleIndex &&
-                  w.grossProfitWeth > (profits.get(w.trial.amountInRaw) ?? 0n)) {
-                profits.set(w.trial.amountInRaw, w.grossProfitWeth);
-              }
-            }
-            return selectRefinementBatch({
-              curLo: grid[index - 1] ?? trial.amountInRaw / 3n,
-              curHi: trial.maxFlashAmount > 0n && upper > trial.maxFlashAmount ? trial.maxFlashAmount : upper,
-              curBest: trial.amountInRaw,
+          const refinementPoints = (trial: SolverTrial): readonly bigint[] => {
+            const samples = coarseBatchRes.winners
+              .filter((w) => w.trial.cycleIndex === trial.cycleIndex)
+              .map((w) => ({ amount: w.trial.amountInRaw, profit: w.grossProfitWeth }));
+            return solverSearch.selectRefinementPoints({
+              cycleIndex: trial.cycleIndex,
+              bestAmountInRaw: trial.amountInRaw,
+              maxFlashAmount: trial.maxFlashAmount,
+              samples,
               count: SOLVER_BATCH_MAX_ITEMS_PER_CALL,
-              evaluated: new Set(grid),
-              samples: grid.map(amount => ({ amount, profit: profits.get(amount) ?? 0n })),
-            }).points;
+            });
           };
 
           const r3bStart = performance.now();

@@ -9,6 +9,7 @@ import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import { createProfitTokenValuation, DEFAULT_PROFIT_TOKEN_VALUATION } from "../profit-token-valuation.js";
 import { DryRunBundleRouter } from "../execution/bundle-router.js";
+import { backrunTargets } from "../execution/backrun-targets.js";
 import type { EthSimulateV1Simulator } from "../simulator/eth-simulate-v1.js";
 import {
   buildDeclarativeClaimProofRequest,
@@ -706,7 +707,6 @@ test("ClaimCandidateSource records dry-run submissions and compares bribe modes 
     provider: mockProvider,
     simulator: mockSim,
     dryRunOnly: true,
-    bundleRouter: router,
     bribeBps: 5_000,
     configuredBribeMode: "coinbase-transfer",
     valuation: DEFAULT_PROFIT_TOKEN_VALUATION,
@@ -749,6 +749,9 @@ test("ClaimCandidateSource records dry-run submissions and compares bribe modes 
   assert.equal(report.winner?.built.plan.profitToken.toLowerCase(), USDC);
   assert.equal(report.diagnostics[0]?.status, "admitted");
   assert.equal(report.diagnostics[0]?.reason, "gas-priority-fee");
+  assert.ok(report.settledSubmission, "Claim evaluation must return settledSubmission for host-side dispatch");
+  assert.equal(router.submissions.length, 0, "protocol module must NOT hold or invoke bundleRouter directly");
+  await router.submit(report.settledSubmission);
   assert.equal(router.submissions.length, 1);
   assert.equal(router.submissions[0]!.mode, "standalone");
   assert.equal(router.submissions[0]!.profitToken?.toLowerCase(), USDC);
@@ -771,7 +774,6 @@ test("ClaimCandidateSource records dry-run submissions and compares bribe modes 
     provider: mockProvider,
     simulator: mockSim,
     dryRunOnly: true,
-    bundleRouter: new DryRunBundleRouter(EXECUTOR),
     bribeBps: 5_000,
     preverifiedInstances: [usdcInst!],
     surplusTransport: async ({ calls }) =>
@@ -803,7 +805,7 @@ test("ClaimCandidateSource records dry-run submissions and compares bribe modes 
   assert.equal(noExitReport.diagnostics[0]?.status, "no_exit_path");
   assert.equal(noExitReport.winner, null);
 
-  // Fail-closed in live (dryRunOnly=false) if evGate is disabled or no executor/router is attached
+  // Fail-closed in live (dryRunOnly=false) if evGate is disabled
   await assert.rejects(
     () =>
       evaluateClaimOpportunities({
@@ -824,25 +826,6 @@ test("ClaimCandidateSource records dry-run submissions and compares bribe modes 
         compileExitLeg: () => null,
       }),
     /requires evGate=true/,
-  );
-  await assert.rejects(
-    () =>
-      evaluateClaimOpportunities({
-        registry,
-        source: SOURCE,
-        header: HEADER,
-        pricingSnapshot,
-        settlementTokens: new Set([WETH]),
-        executor: EXECUTOR,
-        owner: OWNER,
-        rpcUrl: "http://127.0.0.1:1",
-        provider: mockProvider,
-        simulator: mockSim,
-        dryRunOnly: false,
-        bribeBps: 5_000,
-        compileExitLeg: () => null,
-      }),
-    /requires an active bundleRouter or onWaveReady executor/,
   );
 
   // Live (dryRunOnly=false) with onWaveReady + evGate=true emits a complete live-ready BackrunEvaluatedWave
@@ -1026,4 +1009,12 @@ test("ClaimCandidateSource records dry-run submissions and compares bribe modes 
   assert.equal(loweredReport.settledWave.victimSource, "mev-blocker");
   assert.equal(loweredReport.settledWave.victimTxHash, victimHash);
   assert.ok(loweredReport.settledWave.wethPayment, "WETH-settled Claim wave must carry wethPayment");
+  assert.ok(loweredReport.settledWave.replacementGroupKey?.startsWith("claim:"));
+  // Verify multi-block repricing via opaque replacementGroupKey without protocol-name branching in backrun-targets.ts
+  const repricedClaimTargets = backrunTargets(loweredReport.settledWave, 2, 1n);
+  assert.equal(repricedClaimTargets.length, 2);
+  assert.equal(
+    repricedClaimTargets[1]!.replacementUuid,
+    `${loweredReport.settledWave.replacementGroupKey}:${loweredReport.settledWave.targetBlock + 1}`,
+  );
 });

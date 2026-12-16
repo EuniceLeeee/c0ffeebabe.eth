@@ -1022,6 +1022,7 @@ const CAPABILITY_SEED_FILES = Object.freeze({
     "shared/coinbase-bribe.ts",
   ]),
   sizing: Object.freeze([
+    "searcher/execution/solver-search-session.ts",
     "searcher/simulator/sim-amount-search.ts",
     "searcher/simulator/sim-amount-selector.ts",
     "searcher/simulator/blockscan-sim-amount-selector.ts",
@@ -1082,6 +1083,7 @@ const CAPABILITY_ALLOWED_TRANSITIVE_PREFIXES = Object.freeze({
     "shared/coinbase-bribe",
   ]),
   sizing: Object.freeze([
+    "searcher/execution/solver-search-session",
     "searcher/simulator/sim-amount-",
     "searcher/simulator/blockscan-sim-amount-selector",
     "searcher/simulator/solver-batch-probe",

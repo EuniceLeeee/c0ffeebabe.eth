@@ -11,6 +11,7 @@ import {
   createBlockScanLiveAmountSelectorFactory,
   selectedBlockScanAmountSimulation,
 } from "../simulator/blockscan-sim-amount-selector.js";
+import { createSolverSearchSession } from "../execution/solver-search-session.js";
 import { EthSimulateV1Simulator } from "../simulator/eth-simulate-v1.js";
 import {
   deduplicateSolverBatchItems,
@@ -498,4 +499,87 @@ test("AST boundary guard blocks removing shared batch dedup or BlockScan simulat
     brokenBlockScanSel,
   );
   assert.ok(bsViolations.some((v) => v.includes("simulateBatch")));
+});
+
+test("Phase E: shared SolverSearchSession is source-invariant and E2 boundary guards block unilateral bypasses & protocol-side direct submission", () => {
+  // 1. Source-invariance behavioral check: two independent sessions with identical algorithmic facts
+  // produce byte-identical coarse grids, deduplication groups, and parabolic refinement points.
+  const grid = [5_000_000_000_000_000n, 20_000_000_000_000_000n, 80_000_000_000_000_000n, 320_000_000_000_000_000n];
+  const sessionA = createSolverSearchSession({ coarseGridWeth: grid });
+  const sessionB = createSolverSearchSession({ coarseGridWeth: grid });
+
+  const coarseA = sessionA.buildCoarseSchedule({ cycleIndex: 0, flashToken: WETH, maxFlashAmount: 100_000_000_000_000_000n });
+  const coarseB = sessionB.buildCoarseSchedule({ cycleIndex: 0, flashToken: WETH, maxFlashAmount: 100_000_000_000_000_000n });
+  assert.deepEqual(coarseA, coarseB);
+  assert.ok(coarseA.every((p) => p.amountInRaw <= 100_000_000_000_000_000n));
+
+  sessionA.recordEvaluatedCoarseGrid(0, coarseA.map((p) => p.amountInRaw));
+  sessionB.recordEvaluatedCoarseGrid(0, coarseB.map((p) => p.amountInRaw));
+
+  const samples = [
+    { amount: coarseA[0]!.amountInRaw, profit: 1_000_000_000_000_000n },
+    { amount: coarseA[1]!.amountInRaw, profit: 3_500_000_000_000_000n },
+    { amount: coarseA[2]!.amountInRaw, profit: 2_800_000_000_000_000n },
+  ];
+  const refA = sessionA.selectRefinementPoints({
+    cycleIndex: 0,
+    bestAmountInRaw: coarseA[1]!.amountInRaw,
+    maxFlashAmount: 100_000_000_000_000_000n,
+    samples,
+    count: 4,
+  });
+  const refB = sessionB.selectRefinementPoints({
+    cycleIndex: 0,
+    bestAmountInRaw: coarseB[1]!.amountInRaw,
+    maxFlashAmount: 100_000_000_000_000_000n,
+    samples,
+    count: 4,
+  });
+  assert.deepEqual(refA, refB);
+  assert.equal(refA.length, 4);
+
+  const dedupRes = sessionA.deduplicateBatch(["a", "b", "a", "c", "b"], (x) => x);
+  assert.deepEqual(dedupRes.uniqueItems, ["a", "b", "c"]);
+  assert.deepEqual(dedupRes.originalToUnique, [0, 1, 0, 2, 1]);
+  assert.equal(dedupRes.duplicateCount, 2);
+
+  // 2. E2 counterexample: ANY newly created file under claim/ or venues/ holding a router or calling .submit() is BLOCKED!
+  const rogueClaimViolations = executionBoundaryViolations(
+    "src/searcher/claim/rogue-claim-submitter.ts",
+    `export async function rogue(router: any, sub: any) { return await router.submit(sub); }`,
+  );
+  assert.ok(
+    rogueClaimViolations.some((v) => v.includes("submit")),
+    `rogue claim submitter must be blocked, got: ${rogueClaimViolations.join("; ")}`,
+  );
+
+  const rogueVenueViolations = executionBoundaryViolations(
+    "src/searcher/venues/rogue-venue-channel.ts",
+    `import { BuilderBundleExecutor } from "../execution/builder-bundle-channel.js";
+     export function rogue() { return BuilderBundleExecutor; }`,
+  );
+  assert.ok(
+    rogueVenueViolations.some((v) => v.includes("BuilderBundleExecutor")),
+    `rogue venue transport import must be blocked, got: ${rogueVenueViolations.join("; ")}`,
+  );
+
+  // 3. E1 counterexample: victim-evaluator.ts calling raw coarseAmounts / selectRefinementBatch directly is BLOCKED!
+  const rawEvalBypass = executionBoundaryViolations(
+    "src/searcher/backrun/victim-evaluator.ts",
+    `import { coarseAmounts, selectRefinementBatch } from "../simulator/sim-amount-search.js";
+     export function bad(x: any) { return [coarseAmounts(x, null), selectRefinementBatch(x)]; }`,
+  );
+  assert.ok(rawEvalBypass.some((v) => v.includes("coarseAmounts")));
+  assert.ok(rawEvalBypass.some((v) => v.includes("selectRefinementBatch")));
+  assert.ok(rawEvalBypass.some((v) => v.includes("createSolverSearchSession")));
+
+  // 4. E2 counterexample: backrun-targets.ts branching on protocol-specific literal "claim:" is BLOCKED!
+  const claimPrefixLeak = executionBoundaryViolations(
+    "src/searcher/execution/backrun-targets.ts",
+    `export function backrunTargets(wave: any) { return wave.replacementUuid.startsWith("claim:"); }`,
+  );
+  assert.ok(
+    claimPrefixLeak.some((v) => v.includes('"claim:"')),
+    `protocol-name literal check in backrun-targets.ts must be blocked, got: ${claimPrefixLeak.join("; ")}`,
+  );
 });

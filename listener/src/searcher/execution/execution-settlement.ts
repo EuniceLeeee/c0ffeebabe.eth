@@ -154,6 +154,7 @@ export function buildSettledEvaluatedWave(input: {
   readonly victimSource?: BackrunEvaluatedWave["victimSource"];
   readonly targetBlock: number;
   readonly replacementUuid: string;
+  readonly replacementGroupKey?: string;
   readonly parentBlockHash: string;
   readonly originHeadNumber: number;
   readonly sourceGeneration: number;
@@ -176,6 +177,7 @@ export function buildSettledEvaluatedWave(input: {
     ...(input.victimSource ? { victimSource: input.victimSource } : {}),
     targetBlock: input.targetBlock,
     replacementUuid: input.replacementUuid,
+    ...(input.replacementGroupKey ? { replacementGroupKey: input.replacementGroupKey } : {}),
     parentBlockHash: input.parentBlockHash,
     originHeadNumber: input.originHeadNumber,
     sourceGeneration: input.sourceGeneration,

@@ -15,8 +15,10 @@ export function backrunTargets(wave: BackrunEvaluatedWave, span: number, minimum
   if (span < 2 || wave.checkQuoteValidity) return targets;
   const targetBlock = wave.targetBlock + 1;
   const nextBaseFeePerGas = (wave.nextBaseFeePerGas * 9n + 7n) / 8n;
-  const replacementUuid = wave.replacementUuid.startsWith("claim:")
-    ? `${wave.replacementUuid}:${targetBlock}` : `${wave.victimTxHash}:${targetBlock}`;
+  // Use opaque `replacementGroupKey` when provided (never branch on protocol names in shared transport).
+  const replacementUuid = wave.replacementGroupKey
+    ? `${wave.replacementGroupKey}:${targetBlock}`
+    : `${wave.victimTxHash}:${targetBlock}`;
   const input = wave.wethPayment?.input ?? wave.tokenPaymentInput;
   if (input) {
     const plan = settleVerifiedExecution({

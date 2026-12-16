@@ -5254,12 +5254,6 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         provider,
         simulator: claimSimulator,
         dryRunOnly: atomicPolicy.dryRun,
-        bundleRouter:
-          !params.onWaveReady &&
-          (bundleRouter instanceof DryRunBundleRouter ||
-            (!atomicPolicy.dryRun && atomicPolicy.blockScanSubmit && !input.pricesOnlyHeads))
-            ? bundleRouter
-            : undefined,
         victimTxHash: params.victimTxHash,
         ...(params.victimSource ? { victimSource: params.victimSource } : {}),
         bribeBps: runtimeAtomicPolicy.bribeBps,
@@ -5294,6 +5288,14 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         signal: params.signal ?? blockScanRuntimeAbort.signal,
         deadlineAtMs: params.deadlineAtMs ?? Date.now() + 20_000,
       });
+      if (
+        report.settledSubmission &&
+        !params.onWaveReady &&
+        (bundleRouter instanceof DryRunBundleRouter ||
+          (!atomicPolicy.dryRun && atomicPolicy.blockScanSubmit && !input.pricesOnlyHeads))
+      ) {
+        await bundleRouter.submit(report.settledSubmission);
+      }
       if (report.dirtyInstancesCount > 0 || params.victimTxHash !== undefined) {
         console.log(
           `[searcher/claim] block=${source.number} victim=${params.victimTxHash ?? "none"} ` +

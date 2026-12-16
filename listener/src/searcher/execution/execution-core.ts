@@ -26,6 +26,7 @@ import {
   type SettleVerifiedExecutionInput,
   type SettledExecutionDecision,
 } from "./execution-settlement.js";
+import { createSolverSearchSession } from "./solver-search-session.js";
 
 type BlockScanExecution = Pick<Parameters<typeof createBlockScanLiveAmountSelectorFactory>[0],
   "record" | "simRejects" | "poolRevertAttributor"> & {
@@ -83,6 +84,9 @@ export function createExecutionCore(input: {
     executor, owner, code, rawEntry, options,
     walletFloorWei, nativeCoinbaseSweep, fastV3Sweep,
     resolveLegOptimization: resolveExecutionLegOptimization,
+    openSolverSearchSession(params: Parameters<typeof createSolverSearchSession>[0]) {
+      return createSolverSearchSession(params);
+    },
     settleExecution(
       params: Omit<
         SettleVerifiedExecutionInput,

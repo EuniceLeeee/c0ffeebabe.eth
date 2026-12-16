@@ -32,6 +32,7 @@ export function executionBoundaryViolations(file: string, text: string): string[
     /^runtime\/.*-trigger\.ts$/.test(path) ||
     path === "claim/claim-candidate-source.ts" ||
     path === "claim/claim-exit-planner.ts";
+  const protocolCandidateModule = path.startsWith("claim/") || path.startsWith("venues/");
   const required: Record<string, string[]> = {
     "main.ts": ["createProductionRuntime"],
     "runtime/live-blockscan-runtime.ts": [
@@ -63,19 +64,28 @@ export function executionBoundaryViolations(file: string, text: string): string[
     "backrun/victim-evaluator.ts": [
       "settleVerifiedExecution",
       "runFinalSimWithLowering",
-      "coarseAmounts",
-      "selectRefinementBatch",
+      "createSolverSearchSession",
       "simulateBatch",
-      "deduplicateSolverBatchItems",
     ],
-    "claim/claim-candidate-source.ts": ["runFinalSimWithLowering", "settleVerifiedExecution"],
+    "claim/claim-candidate-source.ts": [
+      "runFinalSimWithLowering",
+      "settleVerifiedExecution",
+      "buildSettledEvaluatedWave",
+      "buildSettledBundleSubmission",
+    ],
     "claim/claim-exit-planner.ts": ["compileExecutionLeg"],
     "execution/execution-settlement.ts": ["planExecutionPayment"],
+    "execution/solver-search-session.ts": [
+      "coarseAmounts",
+      "selectRefinementBatch",
+      "deduplicateSolverBatchItems",
+    ],
     "execution/execution-core.ts": [
       "createBlockScanLiveAmountSelectorFactory",
       "executionSimulationOptions",
       "createExecutionLegSessionHandle",
       "settleVerifiedExecution",
+      "createSolverSearchSession",
     ],
     "sql-live-selected-authority.ts": ["resolveExecutionLegOptimization"],
     "sql-startup-price-input.ts": ["resolveExecutionLegOptimization"],
@@ -120,9 +130,24 @@ export function executionBoundaryViolations(file: string, text: string): string[
     forbidden.add("DIRECT_SOURCE_EXACT_CLEAR_OPTIMIZATION");
     forbidden.add("buildRuntimeAmountLeg");
   }
+  if (path === "backrun/victim-evaluator.ts") {
+    // Phase E: strategy evaluator must use shared `createSolverSearchSession`, never raw amount/batch primitives directly.
+    forbidden.add("coarseAmounts");
+    forbidden.add("selectRefinementBatch");
+    forbidden.add("deduplicateSolverBatchItems");
+  }
+  if (protocolCandidateModule) {
+    // Phase E2: protocol/family modules (`claim/*`, `venues/*`) may NEVER hold direct broadcast/submission authority.
+    forbidden.add("BundleRouter");
+    forbidden.add("DryRunBundleRouter");
+    forbidden.add("createBundleRouter");
+    forbidden.add("BuilderBundleExecutor");
+    forbidden.add("MevBlockerChannel");
+    forbidden.add("submit");
+  }
   const checkOptFlagLiterals = !OPTIMIZATION_POLICY_ALLOWED_FILES.has(path);
   const mayHaveOptFlagLiteral = checkOptFlagLiterals && [...OPTIMIZATION_POLICY_FLAG_PROPS].some(p => text.includes(p));
-  if (!required[path] && !runtime && !channel && !tradeCompilerOrTrigger && !mayHaveOptFlagLiteral &&
+  if (!required[path] && !runtime && !channel && !tradeCompilerOrTrigger && !protocolCandidateModule && !mayHaveOptFlagLiteral &&
       ![...forbidden].some(name => text.includes(name))) return [];
   const tree = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
   const requiredProps: Record<string, string[]> = {
@@ -174,6 +199,9 @@ export function executionBoundaryViolations(file: string, text: string): string[
       const compatibilityExport = ts.isExportSpecifier(node) &&
         path === "runtime/live-blockscan-runtime.ts" && name === "createBlockScanLiveAmountSelectorFactory";
       if (forbidden.has(name) && !compatibilityExport) reject(name);
+    }
+    if (ts.isStringLiteral(node) && path === "execution/backrun-targets.ts" && node.text === "claim:") {
+      failures.add(`${path} branches on protocol-specific literal "claim:" instead of opaque replacementGroupKey`);
     }
     if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
       const expr = node.expression;
