@@ -56,6 +56,8 @@ export function createBlockScanSimAmountSelector(input: {
   effectiveMids?: EffectiveMidSnapshot;
   executor: string;
   simulate(plan: ResolvedPlan, control: TrialControl): Promise<SimulationResult>;
+  /** Shared zero-timer-wait multi-plan SolverBatchProbe execution (same path as Backrun/State-Stream). */
+  simulateBatch?(plans: readonly ResolvedPlan[], control: TrialControl): Promise<readonly SimulationResult[]>;
   runTrial?: ReturnType<typeof createTrialLimiter>;
   record?(event: Record<string, unknown>): void;
   /** False is the frozen quoted-construction control for paired benchmarks. */
@@ -68,21 +70,100 @@ export function createBlockScanSimAmountSelector(input: {
 }) {
   // createSimAmountSelector issues fresh options for each solve. Weak ownership
   // prevents reuse across sources, concurrent solves or changed runtime evidence.
-  const routes = new WeakMap<object, {
+  type PreparedRoute = {
     legs: Array<import("../../adapters/runtime-amount-program.js").RuntimeAmountLeg & { tokenIn: string; tokenOut: string }> | null;
     legsJson: string; unsupported: number | null;
     recipes: readonly (string | undefined)[];
     settlement: ReturnType<typeof prepareRuntimeSettlement>;
     callbackRejectedAtSeed: boolean;
     hintTrial: boolean;
-  }>();
+  };
+  const routes = new WeakMap<object, PreparedRoute>();
   const seedTrials = new WeakMap<object, {
     needsSeed: Promise<boolean>;
     result: Promise<AmountSimulation<ResolvedPlan>>;
   }>();
-  return createSimAmountSelector({
-    record: input.record,
-    evaluate(plan, amount, state, probe, opts, control) {
+
+  type SelectorInput = Parameters<typeof createSimAmountSelector>[0];
+  type SelectorPlan = Parameters<SelectorInput["evaluate"]>[0];
+  type SelectorState = Parameters<SelectorInput["evaluate"]>[2];
+  type SelectorProbe = Parameters<SelectorInput["evaluate"]>[3];
+  type SelectorOpts = Parameters<SelectorInput["evaluate"]>[4];
+
+  const ensurePreparedRoute = (
+    plan: SelectorPlan,
+    opts: SelectorOpts,
+    session: NonNullable<SelectorOpts["strictSession"]>,
+  ): { prepared: PreparedRoute; preparedHit: boolean } => {
+    let prepared = routes.get(opts);
+    const preparedHit = prepared !== undefined;
+    if (!prepared) {
+      let hintTrial = false;
+      const recipeFor = (edge: TokenEdge) => {
+        if (!session.needsPublishedExecutionVariant?.(edge)) return;
+        const snapshot = input.effectiveMids;
+        if (snapshot?.complete && isDeepStrictEqual(snapshot.source, input.source)) {
+          const hint = effectiveHistoricalRankingHint(snapshot, edge);
+          if (hint) { hintTrial = true; return hint.variantId; }
+        }
+        return publishedSolverVariant(snapshot, input.source, edge);
+      };
+      const recipes = plan.tokenPath.edges.map(recipeFor);
+      const legs = input.runtimeAmounts === false || !session.buildRuntimeAmountLeg ? null : plan.tokenPath.edges.map((edge, index) => {
+        let creditRuntimeRate: { readonly amountIn: bigint; readonly amountOut: bigint } | undefined;
+        if (edge.edgeKind === "credit" || edge.leavesStandingPosition) {
+          const snap = input.effectiveMids;
+          const row = edge.canonicalEdgeId && snap?.complete && isDeepStrictEqual(snap.source, input.source)
+            ? snap.rows.get(edge.canonicalEdgeId)
+            : undefined;
+          if (row?.status === "quoted" && typeof row.amountIn === "bigint" && row.amountIn > 0n &&
+              typeof row.amountOut === "bigint" && row.amountOut > 0n) {
+            creditRuntimeRate = { amountIn: row.amountIn, amountOut: row.amountOut };
+          }
+        }
+        const leg = session.buildRuntimeAmountLeg({ edge, executor: input.executor, runtimeEvidence: opts.runtimeEvidence ?? [],
+          variantId: recipes[index],
+          ...(creditRuntimeRate === undefined ? {} : { creditRuntimeRate }) });
+        return leg === null ? null : { ...leg, tokenIn: edge.tokenIn, tokenOut: edge.tokenOut };
+      });
+      const runtimeLegs = legs !== null && legs.every(leg => leg !== null) ? legs : null;
+      const creditOnlyRuntimeGap =
+        legs !== null &&
+        plan.tokenPath.edges.some((edge) => edge.edgeKind === "credit" || edge.leavesStandingPosition) &&
+        plan.tokenPath.edges.every(
+          (edge, index) => legs[index] !== null || edge.edgeKind === "credit" || edge.leavesStandingPosition,
+        );
+      if (hintTrial && !runtimeLegs && !creditOnlyRuntimeGap) {
+        throw Error("historical screen requires current runtime amount legs");
+      }
+      prepared = {
+        callbackRejectedAtSeed: false,
+        hintTrial,
+        legs: runtimeLegs,
+        legsJson: JSON.stringify(runtimeLegs),
+        unsupported: legs?.filter(leg => leg === null).length ?? null,
+        recipes,
+        settlement: hintTrial || input.callbackSettlement === false || !runtimeLegs ||
+          !runtimeLegs.at(-1)?.settlement?.deferredInput ||
+          plan.tokenPath.edges.some(edge => session.blocksPrefixInversion(edge)) ? null : prepareRuntimeSettlement({
+            legs: runtimeLegs, executor: input.executor,
+            build: (index, request) => session.buildRuntimeAmountLeg({ edge: plan.tokenPath.edges[index]!, executor: input.executor,
+              runtimeEvidence: opts.runtimeEvidence ?? [], settlement: request, variantId: recipes[index] }),
+          }),
+      };
+      routes.set(opts, prepared);
+    }
+    return { prepared, preparedHit };
+  };
+
+  const evaluateSingle = (
+    plan: SelectorPlan,
+    amount: bigint,
+    state: SelectorState,
+    probe: SelectorProbe,
+    opts: SelectorOpts,
+    control: TrialControl,
+  ): Promise<AmountSimulation<ResolvedPlan>> => {
       const run = input.runTrial ?? (async (_control: TrialControl, work: () => Promise<AmountSimulation<ResolvedPlan>>) => work());
       const isSeed = plan.opportunity.kind === "block-scan-arb" &&
         amount === plan.opportunity.searchSeed.searchCenter;
@@ -103,58 +184,7 @@ export function createBlockScanSimAmountSelector(input: {
           flashToken: plan.opportunity.flashToken.toLowerCase(), amount: amount.toString() };
         try {
           const quoteStart = performance.now();
-          let prepared = routes.get(opts);
-          const preparedHit = prepared !== undefined;
-          if (!prepared) {
-            let hintTrial=false;
-            const recipeFor=(edge:TokenEdge)=>{
-              if(!session.needsPublishedExecutionVariant?.(edge))return;
-              const snapshot=input.effectiveMids;
-              if(snapshot?.complete&&isDeepStrictEqual(snapshot.source,input.source)){
-                const hint=effectiveHistoricalRankingHint(snapshot,edge);
-                if(hint){hintTrial=true;return hint.variantId;}
-              }
-              return publishedSolverVariant(snapshot,input.source,edge);
-            };
-            const recipes=plan.tokenPath.edges.map(recipeFor);
-            const legs = input.runtimeAmounts === false || !session.buildRuntimeAmountLeg ? null : plan.tokenPath.edges.map((edge,index) => {
-              let creditRuntimeRate: { readonly amountIn: bigint; readonly amountOut: bigint } | undefined;
-              if (edge.edgeKind === "credit" || edge.leavesStandingPosition) {
-                const snap = input.effectiveMids;
-                const row = edge.canonicalEdgeId && snap?.complete && isDeepStrictEqual(snap.source, input.source)
-                  ? snap.rows.get(edge.canonicalEdgeId)
-                  : undefined;
-                if (row?.status === "quoted" && typeof row.amountIn === "bigint" && row.amountIn > 0n &&
-                    typeof row.amountOut === "bigint" && row.amountOut > 0n) {
-                  creditRuntimeRate = { amountIn: row.amountIn, amountOut: row.amountOut };
-                }
-              }
-              const leg = session.buildRuntimeAmountLeg({ edge, executor: input.executor, runtimeEvidence: opts.runtimeEvidence ?? [],
-                variantId:recipes[index],
-                ...(creditRuntimeRate === undefined ? {} : { creditRuntimeRate }) });
-              return leg === null ? null : { ...leg, tokenIn: edge.tokenIn, tokenOut: edge.tokenOut };
-            });
-            const runtimeLegs = legs !== null && legs.every(leg => leg !== null) ? legs : null;
-            const creditOnlyRuntimeGap =
-              legs !== null &&
-              plan.tokenPath.edges.some((edge) => edge.edgeKind === "credit" || edge.leavesStandingPosition) &&
-              plan.tokenPath.edges.every(
-                (edge, index) => legs[index] !== null || edge.edgeKind === "credit" || edge.leavesStandingPosition,
-              );
-            if (hintTrial && !runtimeLegs && !creditOnlyRuntimeGap) {
-              throw Error("historical screen requires current runtime amount legs");
-            }
-            prepared = { callbackRejectedAtSeed: false, hintTrial, legs: runtimeLegs, legsJson: JSON.stringify(runtimeLegs), unsupported: legs?.filter(leg => leg === null).length ?? null,
-              recipes,
-              settlement: hintTrial || input.callbackSettlement === false || !runtimeLegs ||
-                !runtimeLegs.at(-1)?.settlement?.deferredInput ||
-                plan.tokenPath.edges.some(edge => session.blocksPrefixInversion(edge)) ? null : prepareRuntimeSettlement({
-                  legs: runtimeLegs, executor: input.executor,
-                  build: (index, request) => session.buildRuntimeAmountLeg({ edge: plan.tokenPath.edges[index]!, executor: input.executor,
-                    runtimeEvidence: opts.runtimeEvidence ?? [], settlement: request, variantId:recipes[index] }),
-                }) };
-            routes.set(opts, prepared);
-          }
+          const { prepared, preparedHit } = ensurePreparedRoute(plan, opts, session);
           reportPreparation?.(prepared.settlement !== null);
           const runtimeLegs = prepared.legs;
           const settlement = prepared.callbackRejectedAtSeed ? null
@@ -288,7 +318,274 @@ export function createBlockScanSimAmountSelector(input: {
         }
         return runTrial();
       })();
-    },
+  };
+
+  return createSimAmountSelector({
+    record: input.record,
+    evaluate: evaluateSingle,
+    ...(input.simulateBatch
+      ? {
+          async evaluateBatch(plan, amounts, state, probe, opts, control) {
+            if (amounts.length <= 1) {
+              return Promise.all(amounts.map((a) => evaluateSingle(plan, a, state, probe, opts, control)));
+            }
+            const session = opts.strictSession!;
+            if (
+              plan.opportunity.kind !== "block-scan-arb" ||
+              probe.executor.toLowerCase() !== input.executor.toLowerCase() ||
+              !isDeepStrictEqual(session.source, input.source)
+            ) {
+              throw new Error("sim amount selector execution/source mismatch");
+            }
+            const p = plan.opportunity.searchSeed.searchCenter;
+            const includesSeed = amounts.includes(p);
+            if (!includesSeed) {
+              const seed = seedTrials.get(opts);
+              if (!seed) throw new Error("sim amount selection lacks its seed trial");
+              if (await seed.needsSeed) {
+                const seedResult = await seed.result;
+                control.signal.throwIfAborted();
+                if (!seedResult.success || seedResult.profit <= 0n) {
+                  return amounts.map(() => ({ success: false as const, reason: "nonpositive-seed" }));
+                }
+              }
+            }
+            const tolerance = opts.quoteToleranceRawUnits ?? 0n;
+            assertExecutionRounding(tolerance);
+            const routeId = blockScanRouteId(plan.tokenPath.edges);
+            const flashToken = plan.opportunity.flashToken;
+            const flashTokenLower = flashToken.toLowerCase();
+            const minProfit = plan.opportunity.targetNetProfit ?? 1n;
+
+            const quoteStart = performance.now();
+            const { prepared, preparedHit } = ensurePreparedRoute(plan, opts, session);
+            if (opts.timing) opts.timing.quoteMs += performance.now() - quoteStart;
+            if (!prepared.legs || (includesSeed && prepared.settlement !== null)) {
+              return Promise.all(amounts.map((a) => evaluateSingle(plan, a, state, probe, opts, control)));
+            }
+
+            const run =
+              input.runTrial ??
+              (async <R>(_control: TrialControl, work: () => Promise<R>) => work());
+            const queuedAt = performance.now();
+            const batchPromise = run(control, async (): Promise<readonly AmountSimulation<ResolvedPlan>[]> => {
+              const queueMs = performance.now() - queuedAt;
+              const bestByIdx: AmountSimulation<ResolvedPlan>[] = amounts.map(() => ({
+                success: false,
+                reason: "no positive executable funding action",
+              }));
+
+              const buildStart = performance.now();
+              const actionsByIdx = amounts.map((amount) => {
+                const actions = session.fundingChoices(flashToken, amount).filter((choice) =>
+                  (input.fundingActionId === undefined || choice.actionAdapterId === input.fundingActionId) &&
+                  (input.fundingId === undefined || choice.fundingId === input.fundingId),
+                );
+                if (input.fundingActionId !== undefined && input.fundingId === undefined && actions.length > 1) {
+                  throw new Error("sim amount selector fixed funding action requires a provider fundingId");
+                }
+                if (!actions.length) throw new Error("sim amount selector missing verified funding action");
+                return actions;
+              });
+
+              interface BatchTrialSpec {
+                readonly amountIdx: number;
+                readonly amount: bigint;
+                readonly action: (typeof actionsByIdx)[number][number] | null;
+                readonly candidate: ResolvedPlan;
+              }
+              const makeFundedCandidate = (amount: bigint, action: (typeof actionsByIdx)[number][number]): ResolvedPlan => ({
+                root: session.buildFundingRoot({
+                  actionAdapterId: action.actionAdapterId,
+                  fundingId: action.fundingId,
+                  asset: flashToken,
+                  amount,
+                  minProfit,
+                  children: [{
+                    adapterId: "runtime-amount-flow",
+                    target: input.executor,
+                    tokenIn: flashToken,
+                    tokenOut: flashToken,
+                    amount,
+                    params: {
+                      legs: prepared.legsJson,
+                      quoteToleranceRawUnits: tolerance,
+                      minimumReturn: amount + minProfit,
+                    },
+                    children: [],
+                  }],
+                }),
+                flashAmount: amount,
+                profitToken: plan.opportunity.profitToken,
+                netProfit: 0n,
+                templateName: plan.templateName,
+              });
+
+              for (let i = 0; i < amounts.length; i++) {
+                input.record?.({
+                  type: "sim_amount_construction",
+                  mode: "runtime-actual",
+                  routeId,
+                  sourceBlockHash: input.source.hash,
+                  flashToken: flashTokenLower,
+                  amount: amounts[i]!.toString(),
+                  hops: plan.tokenPath.edges.length,
+                  unsupportedLegs: prepared.unsupported,
+                  preparedHit: preparedHit || i > 0,
+                  callbackRejectedAtSeed: prepared.callbackRejectedAtSeed,
+                  queueMs,
+                  preparationMs: 0,
+                });
+              }
+
+              const runWave = async (specs: readonly BatchTrialSpec[]): Promise<void> => {
+                if (specs.length === 0) return;
+                control.signal.throwIfAborted();
+                const simStart = performance.now();
+                let sims: readonly SimulationResult[];
+                try {
+                  sims = await input.simulateBatch!(
+                    specs.map((s) => s.candidate),
+                    {
+                      ...control,
+                      onSimulationTiming: input.record
+                        ? (timing) =>
+                            input.record!({
+                              type: "sim_amount_phase",
+                              routeId,
+                              sourceBlockHash: input.source.hash,
+                              flashToken: flashTokenLower,
+                              amount: specs[0]!.amount.toString(),
+                              settlementMode: specs[0]!.action === null ? "deferred-input" : "funded",
+                              ...timing,
+                            })
+                        : undefined,
+                    },
+                  );
+                } finally {
+                  if (opts.timing) opts.timing.simMs += performance.now() - simStart;
+                }
+                if (sims.length !== specs.length) {
+                  throw new Error("sim amount selector batch simulation returned mismatched result count");
+                }
+                control.signal.throwIfAborted();
+                for (let k = 0; k < specs.length; k++) {
+                  const spec = specs[k]!;
+                  const sim = sims[k]!;
+                  if (sim.profitToken.toLowerCase() !== spec.candidate.profitToken.toLowerCase()) {
+                    throw new Error("sim amount selector profit token mismatch");
+                  }
+                  if (sim.success && sim.failure) throw new Error("inconsistent amount simulation result");
+                  const executionRevert =
+                    sim.failure?.kind === "revert" && sim.failure.code === "TRANSACTION_REVERTED";
+                  if (!sim.success && !executionRevert && (sim.failure || sim.netProfit > 0n)) {
+                    throw sim.failure?.cause ?? new Error("non-economic amount simulation failure");
+                  }
+                  input.record?.({
+                    type: "sim_amount_execution",
+                    mode: "runtime-actual",
+                    routeId,
+                    sourceBlockHash: input.source.hash,
+                    flashToken: flashTokenLower,
+                    fundingActionId: spec.action?.actionAdapterId ?? null,
+                    fundingId: spec.action?.fundingId ?? null,
+                    settlementMode: spec.action === null ? "deferred-input" : "funded",
+                    amount: spec.amount.toString(),
+                    success: sim.success,
+                    gasUsed: sim.gasUsed.toString(),
+                    grossProfit: sim.grossProfit.toString(),
+                    netProfit: sim.netProfit.toString(),
+                    failureKind: sim.failure?.kind ?? null,
+                    failureCode: sim.failure?.code ?? null,
+                  });
+                  if (!sim.success || sim.netProfit <= 0n) continue;
+                  const prev = bestByIdx[spec.amountIdx]!;
+                  if (!prev.success || sim.netProfit > prev.profit) {
+                    const value: ResolvedPlan = { ...spec.candidate, netProfit: sim.netProfit };
+                    if (prepared.hintTrial) {
+                      if (!sim.scriptHex || !/^0x(?:[0-9a-f]{2})+$/i.test(sim.scriptHex)) {
+                        throw Error("positive historical-screen trial lacks simulated bytes");
+                      }
+                      historicalTrials.set(value, {
+                        source: Object.freeze({ ...input.source }),
+                        scriptHex: sim.scriptHex.toLowerCase(),
+                        amount: value.flashAmount,
+                        net: value.netProfit,
+                        token: value.profitToken.toLowerCase(),
+                      });
+                    }
+                    selectedAmountResults.set(value, sim);
+                    bestByIdx[spec.amountIdx] = { success: true, profit: sim.netProfit, value };
+                  }
+                }
+              };
+
+              const tryDeferred = !prepared.callbackRejectedAtSeed && prepared.settlement !== null;
+              if (tryDeferred) {
+                const deferredSpecs: BatchTrialSpec[] = [];
+                for (let i = 0; i < amounts.length; i++) {
+                  const amount = amounts[i]!;
+                  const root = prepared.settlement!(amount, minProfit);
+                  if (!root) continue;
+                  deferredSpecs.push({
+                    amountIdx: i,
+                    amount,
+                    action: null,
+                    candidate: {
+                      root,
+                      flashAmount: amount,
+                      profitToken: plan.opportunity.profitToken,
+                      netProfit: 0n,
+                      templateName: plan.templateName,
+                    },
+                  });
+                }
+                if (opts.timing) opts.timing.planBuildMs += performance.now() - buildStart;
+                await runWave(deferredSpecs);
+
+                const fallbackBuildStart = performance.now();
+                const fallbackSpecs: BatchTrialSpec[] = [];
+                for (let i = 0; i < amounts.length; i++) {
+                  if (bestByIdx[i]!.success) continue;
+                  for (const action of actionsByIdx[i]!) {
+                    fallbackSpecs.push({
+                      amountIdx: i,
+                      amount: amounts[i]!,
+                      action,
+                      candidate: makeFundedCandidate(amounts[i]!, action),
+                    });
+                  }
+                }
+                if (opts.timing) opts.timing.planBuildMs += performance.now() - fallbackBuildStart;
+                await runWave(fallbackSpecs);
+              } else {
+                const fundedSpecs: BatchTrialSpec[] = [];
+                for (let i = 0; i < amounts.length; i++) {
+                  for (const action of actionsByIdx[i]!) {
+                    fundedSpecs.push({
+                      amountIdx: i,
+                      amount: amounts[i]!,
+                      action,
+                      candidate: makeFundedCandidate(amounts[i]!, action),
+                    });
+                  }
+                }
+                if (opts.timing) opts.timing.planBuildMs += performance.now() - buildStart;
+                await runWave(fundedSpecs);
+              }
+
+              return bestByIdx;
+            });
+            if (includesSeed) {
+              const seedIdx = amounts.indexOf(p);
+              const seedResult = batchPromise.then((res) => res[seedIdx]!);
+              void seedResult.catch(() => {});
+              seedTrials.set(opts, { needsSeed: Promise.resolve(false), result: seedResult });
+            }
+            return batchPromise;
+          },
+        }
+      : {}),
   });
 }
 
@@ -307,7 +604,7 @@ export function createBlockScanLiveAmountSelectorFactory(input: {
   }): void;
 }): BlockScanAmountSelectorFactory {
   const runTrial = createTrialLimiter(input.quoteConcurrency);
-  return ({ source, workerIndex, simulate, effectiveMids }) => {
+  return ({ source, workerIndex, simulate, simulateBatch, effectiveMids }) => {
     let sequence = 0;
     return {
       async solve(plan, state, probe, opts) {
@@ -357,6 +654,21 @@ export function createBlockScanLiveAmountSelectorFactory(input: {
             if (p > 0n && candidate.flashAmount === p) pTrials.push({ plan: candidate, sim });
             return sim;
           },
+          ...(simulateBatch
+            ? {
+                async simulateBatch(candidates: readonly ResolvedPlan[], control: TrialControl) {
+                  const sims = await simulateBatch(candidates, control);
+                  if (p > 0n) {
+                    for (let i = 0; i < candidates.length; i++) {
+                      if (candidates[i]!.flashAmount === p && sims[i]) {
+                        pTrials.push({ plan: candidates[i]!, sim: sims[i]! });
+                      }
+                    }
+                  }
+                  return sims;
+                },
+              }
+            : {}),
           record:
             input.record === undefined
               ? undefined

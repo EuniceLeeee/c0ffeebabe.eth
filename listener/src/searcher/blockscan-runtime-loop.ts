@@ -753,6 +753,7 @@ export interface BlockScanRuntimeLoopDependencies {
     readonly effectiveMids?: import("./blockscan-effective-mid.js").EffectiveMidSnapshot;
     readonly workerIndex: number;
     readonly simulate: (plan: ResolvedPlan, control: TrialControl) => Promise<SimulationResult>;
+    readonly simulateBatch?: (plans: readonly ResolvedPlan[], control: TrialControl) => Promise<readonly SimulationResult[]>;
   }) => Solver;
   readonly rpcUrl: string;
   /** Sole current-source Family/exact/execution/Funding authority. */
@@ -4730,7 +4731,10 @@ export class BlockScanRuntimeLoop {
         { length: solverQuoteWorkers },
         (_, workerIndex) => this.deps.amountSelectorFactory
           ? this.deps.amountSelectorFactory({ source: exactSource, workerIndex, effectiveMids: amountPricingSnapshot?.effectiveMids,
-              simulate: (plan, control) => simulateAmount(plan, control) })
+              simulate: (plan, control) => simulateAmount(plan, control),
+              ...(directFinalSimulation?.simulateBatch
+                ? { simulateBatch: (plans, control) => simulateAmountBatch(plans, control) }
+                : {}) })
           : new AnvilSolver(),
       );
       const ensureExecutionWorkerForked = async (
@@ -4772,6 +4776,24 @@ export class BlockScanRuntimeLoop {
       const amountWorkers = [...blockScanExecutionWorkers];
       const limitAmountTrials = createTrialLimiter(directFinalSimulation
         ? Math.max(1, Math.floor(this.deps.solverQuoteConcurrency)) : amountWorkers.length);
+      const simulateAmountBatch = (plans: readonly ResolvedPlan[], control: TrialControl): Promise<readonly SimulationResult[]> => {
+        if (plans.length === 0) return Promise.resolve([]);
+        if (plans.length === 1 || !directFinalSimulation?.simulateBatch) {
+          return Promise.all(plans.map((p) => simulateAmount(p, control)));
+        }
+        const queuedAt = performance.now();
+        return limitAmountTrials(control, async () => {
+          try { control.onSimulationTiming?.({ phase: "simulation-queue", wallMs: performance.now() - queuedAt }); } catch { /* diagnostics */ }
+          control.signal.throwIfAborted();
+          if (this.deps.isShuttingDown()) throw new Error("block-scan shutdown");
+          return directFinalSimulation.simulateBatch!(plans, {
+            source: exactSource,
+            header: requireFinalSimulationHeader(sourceHeader),
+            ...control,
+            captureAmountEvidence: true,
+          });
+        });
+      };
       const simulateAmount = (plan: ResolvedPlan, control: TrialControl): Promise<SimulationResult> => {
         const queuedAt = performance.now();
         return limitAmountTrials(control, async () => {

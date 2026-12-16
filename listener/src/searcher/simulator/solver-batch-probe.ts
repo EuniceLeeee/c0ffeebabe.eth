@@ -382,3 +382,72 @@ export function decodeSolverBatchReturnData(
   }
   return out;
 }
+
+export interface DeduplicatedSolverBatchPlan<T> {
+  /** Unique leader items in deterministic first-seen order (executed once in EVM). */
+  readonly uniqueItems: readonly T[];
+  /** Mapping from every original input index `i` to its leader index in `uniqueItems`. */
+  readonly originalToUnique: readonly number[];
+  /** Grouping of all original indices sharing each leader index in `uniqueItems`. */
+  readonly groupsByUnique: ReadonlyArray<readonly number[]>;
+  /** Number of redundant trials eliminated before RPC dispatch. */
+  readonly duplicateCount: number;
+}
+
+/**
+ * Canonical intra-context execution key for `SolverBatchProbe` deduplication.
+ * Callers MUST only deduplicate items that already share the exact same pinned state
+ * context (`source`, `header`, `prefixCalls`, `extraStateDiffOverrides`, `blockFeeRecipient`).
+ */
+export function solverBatchExecutionDedupKey(
+  profitToken: string,
+  flashAmount: bigint,
+  calldataHex: string,
+): string {
+  return `${profitToken.toLowerCase()}:${flashAmount.toString(16)}:${calldataHex.toLowerCase()}`;
+}
+
+/**
+ * Shared batch-level deduplication for BlockScan, Backrun, and State-Stream solver waves.
+ * Collapses identical intra-context trials before chunking into `SolverBatchProbe` envelopes
+ * while preserving exact 1-to-1 result restoration for every original caller slot.
+ */
+export function deduplicateSolverBatchItems<T>(
+  items: readonly T[],
+  keyOf: (item: T) => string,
+): DeduplicatedSolverBatchPlan<T> {
+  if (items.length <= 1) {
+    return {
+      uniqueItems: items,
+      originalToUnique: items.length === 1 ? [0] : [],
+      groupsByUnique: items.length === 1 ? [[0]] : [],
+      duplicateCount: 0,
+    };
+  }
+  const uniqueItems: T[] = [];
+  const originalToUnique = new Array<number>(items.length);
+  const groupsByUnique: number[][] = [];
+  const keyToUniqueIdx = new Map<string, number>();
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!;
+    const key = keyOf(item);
+    let uIdx = keyToUniqueIdx.get(key);
+    if (uIdx === undefined) {
+      uIdx = uniqueItems.length;
+      keyToUniqueIdx.set(key, uIdx);
+      uniqueItems.push(item);
+      groupsByUnique.push([i]);
+    } else {
+      groupsByUnique[uIdx]!.push(i);
+    }
+    originalToUnique[i] = uIdx;
+  }
+
+  return {
+    uniqueItems,
+    originalToUnique,
+    groupsByUnique,
+    duplicateCount: items.length - uniqueItems.length,
+  };
+}

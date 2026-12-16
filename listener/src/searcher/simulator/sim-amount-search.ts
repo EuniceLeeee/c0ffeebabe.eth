@@ -309,6 +309,12 @@ export async function searchSimAmounts<T>(input: {
    * A cancellation rejects with signal.reason; source/transport faults retain
    * their own identity even after expiry. */
   evaluate(amount: bigint, control: { signal: AbortSignal; deadlineAtMs: number }): Promise<AmountSimulation<T>>;
+  /** Optional zero-timer-wait batch evaluator for multi-point coarse/refine waves
+   *  (routes all points in a wave into a single shared `SolverBatchProbe` call). */
+  evaluateBatch?(
+    amounts: readonly bigint[],
+    control: { signal: AbortSignal; deadlineAtMs: number },
+  ): Promise<readonly AmountSimulation<T>[]>;
   onTrial?: (trial: SimAmountTrial<T>) => void;
 }) {
   const tries = input.gssMaxTries ?? 8;
@@ -371,16 +377,112 @@ export async function searchSimAmounts<T>(input: {
   const batch = async (amounts: bigint[], phase: "coarse" | "refine") => {
     for (let i = 0; i < amounts.length; i += concurrency) {
       check();
+      const slice = amounts.slice(i, i + concurrency);
       const pending: Promise<AmountSimulation<T>>[] = [];
       let launchFailure: unknown;
-      try {
-        for (const amount of amounts.slice(i, i + concurrency)) {
-          const work = evaluate(amount, phase === "coarse" && amount === input.p ? "p" : phase);
-          pending.push(work);
-          // Establish ownership before the next launch can synchronously abort.
-          void work.catch(error => controller.abort(error));
+
+      if (input.evaluateBatch) {
+        const uncached: bigint[] = [];
+        const uncachedSeen = new Set<bigint>();
+        for (const amount of slice) {
+          const existing = memo.get(amount);
+          if (existing) {
+            pending.push(existing);
+            continue;
+          }
+          if (uncachedSeen.has(amount)) continue;
+          uncachedSeen.add(amount);
+          uncached.push(amount);
         }
-      } catch (error) { launchFailure = error; controller.abort(error); }
+
+        if (uncached.length > 1) {
+          try {
+            for (const amount of uncached) {
+              if (amount < input.p || amount > cap) throw new Error("amount outside sim search domain");
+            }
+            const resolvers: Array<(v: AmountSimulation<T>) => void> = [];
+            const rejecters: Array<(err: unknown) => void> = [];
+            for (const amount of uncached) {
+              const pWork = new Promise<AmountSimulation<T>>((resolve, reject) => {
+                resolvers.push(resolve);
+                rejecters.push(reject);
+              });
+              memo.set(amount, pWork);
+              pending.push(pWork);
+              void pWork.catch((error) => controller.abort(error));
+            }
+            const start = performance.now();
+            void input.evaluateBatch(uncached, control).then(
+              (batchResults) => {
+                try {
+                  check();
+                  if (!Array.isArray(batchResults) || batchResults.length !== uncached.length) {
+                    throw new Error("batch amount evaluator returned mismatched result count");
+                  }
+                  const wallMs = performance.now() - start;
+                  let sawNonPositiveSeed = false;
+                  for (let k = 0; k < uncached.length; k++) {
+                    const amount = uncached[k]!;
+                    const result = batchResults[k]!;
+                    if (result.success && typeof result.profit !== "bigint") {
+                      throw new Error("simulation profit is not an integer");
+                    }
+                    const itemPhase: SimAmountTrial<T>["phase"] =
+                      phase === "coarse" && amount === input.p ? "p" : phase;
+                    const trial = { amount, phase: itemPhase, wallMs, result };
+                    trials.push(trial);
+                    if (score(result) > 0n && (best === null || score(result) > score(best.result) ||
+                        (score(result) === score(best.result) && amount < best.amount))) best = trial;
+                    input.onTrial?.(trial);
+                    if (itemPhase === "p") {
+                      seedPassed = score(result) > 0n;
+                      if (!seedPassed) sawNonPositiveSeed = true;
+                    }
+                  }
+                  if (sawNonPositiveSeed) {
+                    controller.abort(rejectedSeed);
+                    for (const rej of rejecters) rej(rejectedSeed);
+                    return;
+                  }
+                  for (let k = 0; k < resolvers.length; k++) {
+                    resolvers[k]!(batchResults[k]!);
+                  }
+                } catch (err) {
+                  controller.abort(err);
+                  for (const rej of rejecters) rej(err);
+                }
+              },
+              (err) => {
+                controller.abort(err);
+                for (const rej of rejecters) rej(err);
+              },
+            );
+          } catch (error) {
+            launchFailure = error;
+            controller.abort(error);
+          }
+        } else if (uncached.length === 1) {
+          try {
+            const amount = uncached[0]!;
+            const work = evaluate(amount, phase === "coarse" && amount === input.p ? "p" : phase);
+            pending.push(work);
+            void work.catch((error) => controller.abort(error));
+          } catch (error) {
+            launchFailure = error;
+            controller.abort(error);
+          }
+        }
+      } else {
+        try {
+          for (const amount of slice) {
+            const work = evaluate(amount, phase === "coarse" && amount === input.p ? "p" : phase);
+            pending.push(work);
+            // Establish ownership before the next launch can synchronously abort.
+            void work.catch(error => controller.abort(error));
+          }
+        } catch (error) { launchFailure = error; controller.abort(error); }
+      }
+
       const settled = await Promise.allSettled(pending);
       const errors = settled.flatMap(item => item.status === "rejected" ? [item.reason] : []);
       if (launchFailure !== undefined) errors.push(launchFailure);

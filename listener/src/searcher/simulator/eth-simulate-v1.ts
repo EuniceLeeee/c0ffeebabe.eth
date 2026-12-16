@@ -43,10 +43,12 @@ import {
   buildSolverBatchItem,
   buildSolverBatchOwnerCode,
   decodeSolverBatchReturnData,
+  deduplicateSolverBatchItems,
   encodeSolverBatchCalldata,
   SOLVER_BATCH_ITEM_GAS_CAP,
   SOLVER_BATCH_MAX_CALLS_PER_SIM,
   SOLVER_BATCH_MAX_ITEMS_PER_CALL,
+  solverBatchExecutionDedupKey,
   type CompiledSolverBatchItem,
 } from "./solver-batch-probe.js";
 
@@ -850,11 +852,50 @@ export class EthSimulateV1Simulator {
     });
   }
 
+  #cloneResultForFollower(
+    leaderResult: EthSimulateV1SimulationResult,
+    follower: { readonly amount: bigint; readonly context: Context; readonly scriptHex: string; readonly calldata: string },
+  ): EthSimulateV1SimulationResult {
+    const proof = amountEvidence.get(leaderResult);
+    if (
+      proof &&
+      leaderResult.success &&
+      leaderResult.netProfit > 0n &&
+      !follower.context.signal.aborted &&
+      Date.now() < follower.context.deadlineAtMs
+    ) {
+      const measured = createMeasuredSimResult({
+        success: true,
+        profitToken: leaderResult.profitToken,
+        preProfitTokenBalance: leaderResult.preProfitTokenBalance ?? 0n,
+        grossProfit: leaderResult.grossProfit,
+        netProfit: leaderResult.netProfit,
+        gasUsed: leaderResult.gasUsed,
+        scriptHex: follower.scriptHex,
+        calldata: follower.calldata,
+        codeEvidence: leaderResult,
+        freezeResult: true,
+      });
+      const simMeta = profitableSimMeta.get(leaderResult);
+      if (simMeta) profitableSimMeta.set(measured, simMeta);
+      amountEvidence.set(measured, {
+        issuer: this,
+        input: proof.input,
+        amount: follower.amount,
+        result: measured,
+        ...(proof.batchOnly ? { batchOnly: true } : {}),
+      });
+      return measured;
+    }
+    return leaderResult;
+  }
+
   /**
    * Zero-timer-wait batch simulation over `SolverBatchProbe` (`<= 4` items/call × `<= 2` calls/sim,
    * automatically capped to `1` call/sim when `prefixCalls` gas exceeds half the block limit),
-   * preserving `retryTail`, `nearGasCap`, `observer-failed` standalone fallback, and prefix-revert
-   * fail-closed semantics across both BlockScan (`prefixCalls: []`) and Victim-Overlay modes.
+   * with shared intra-context deduplication BEFORE envelope chunking across BlockScan, Backrun,
+   * and State-Stream, preserving `retryTail`, `nearGasCap`, `observer-failed` standalone fallback,
+   * and prefix-revert fail-closed semantics.
    */
   async simulateBatch(plans: readonly ResolvedPlan[], context: Context): Promise<readonly EthSimulateV1SimulationResult[]> {
     if (plans.length === 0) return [];
@@ -878,60 +919,107 @@ export class EthSimulateV1Simulator {
     if (signal.aborted) throw new StateCallAbortedError("final simulation signal aborted", "signal");
     if (Date.now() >= deadlineAtMs) throw new StateCallAbortedError("final simulation deadline aborted", "deadline");
 
-    const results = new Array<EthSimulateV1SimulationResult | undefined>(plans.length);
-    const promises: Promise<void>[] = [];
-    const batchItems: Array<{
+    interface CompiledBatchEntry {
+      readonly originalIndex: number;
       readonly plan: ResolvedPlan;
-      readonly context: Context;
       readonly scriptBytes: Uint8Array;
       readonly scriptHex: string;
-      readonly amount: bigint;
-      settled: boolean;
-      readonly resolve: (value: EthSimulateV1SimulationResult) => void;
-      readonly reject: (reason: unknown) => void;
-    }> = [];
-
+      readonly calldata: string;
+      readonly dedupKey: string;
+    }
+    const compiledEntries: CompiledBatchEntry[] = [];
     for (let i = 0; i < plans.length; i++) {
       const plan = plans[i]!;
       const compileStart = performance.now();
       const scriptBytes = compilePlan(plan.root, this.executor);
       const scriptHex = bytesToHex(scriptBytes);
       reportPhase(context, { phase: "compile", wallMs: performance.now() - compileStart });
-      promises.push(
-        new Promise<void>((resolve, reject) => {
-          batchItems.push({
-            plan,
-            context,
-            scriptBytes,
-            scriptHex,
-            amount: plan.flashAmount,
-            settled: false,
-            resolve: (val) => {
-              results[i] = val;
-              resolve();
-            },
-            reject,
-          });
-        }),
-      );
+      const calldata = this.preferRawEntry && canUseRawExecuteCalldata(scriptBytes)
+        ? buildRawExecuteCalldata(scriptBytes)
+        : buildExecuteCalldata(scriptBytes);
+      compiledEntries.push({
+        originalIndex: i,
+        plan,
+        scriptBytes,
+        scriptHex,
+        calldata,
+        dedupKey: solverBatchExecutionDedupKey(plan.profitToken, plan.flashAmount, calldata),
+      });
     }
 
-    const prefixNorm = normalizePrefixCalls(context.prefixCalls, hex(nextBlockBaseFee(header) ?? 1n));
-    const { maxCallsPerSim: callsPerSim } = computeBatchBudgetAfterPrefix(
-      header.gasLimit,
-      prefixNorm,
-      this.solverBatchCallsPerSim,
-    );
-    const envCap = callsPerSim * this.solverBatchItemsPerCall;
-    const waveRuns: Promise<void>[] = [];
-    for (let i = 0; i < batchItems.length; i += envCap) {
-      waveRuns.push(this.#runSolverBatchEnvelope(batchItems.slice(i, i + envCap)));
+    // Deduplicate identical intra-context trials BEFORE envelope chunking so duplicates
+    // across envelope boundaries never trigger extra eth_simulateV1 RPCs.
+    const dedup = deduplicateSolverBatchItems(compiledEntries, (entry) => entry.dedupKey);
+    const uniqueResults = new Array<EthSimulateV1SimulationResult | undefined>(dedup.uniqueItems.length);
+
+    if (dedup.uniqueItems.length === 1) {
+      uniqueResults[0] = await this.#simulateSinglePlan(dedup.uniqueItems[0]!.plan, context);
+    } else {
+      const promises: Promise<void>[] = [];
+      const batchItems: Array<{
+        readonly plan: ResolvedPlan;
+        readonly context: Context;
+        readonly scriptBytes: Uint8Array;
+        readonly scriptHex: string;
+        readonly amount: bigint;
+        settled: boolean;
+        readonly resolve: (value: EthSimulateV1SimulationResult) => void;
+        readonly reject: (reason: unknown) => void;
+      }> = [];
+
+      for (let u = 0; u < dedup.uniqueItems.length; u++) {
+        const entry = dedup.uniqueItems[u]!;
+        promises.push(
+          new Promise<void>((resolve, reject) => {
+            batchItems.push({
+              plan: entry.plan,
+              context,
+              scriptBytes: entry.scriptBytes,
+              scriptHex: entry.scriptHex,
+              amount: entry.plan.flashAmount,
+              settled: false,
+              resolve: (val) => {
+                uniqueResults[u] = val;
+                resolve();
+              },
+              reject,
+            });
+          }),
+        );
+      }
+
+      const prefixNorm = normalizePrefixCalls(context.prefixCalls, hex(nextBlockBaseFee(header) ?? 1n));
+      const { maxCallsPerSim: callsPerSim } = computeBatchBudgetAfterPrefix(
+        header.gasLimit,
+        prefixNorm,
+        this.solverBatchCallsPerSim,
+      );
+      const envCap = callsPerSim * this.solverBatchItemsPerCall;
+      const waveRuns: Promise<void>[] = [];
+      for (let i = 0; i < batchItems.length; i += envCap) {
+        waveRuns.push(this.#runSolverBatchEnvelope(batchItems.slice(i, i + envCap)));
+      }
+      await Promise.all([...waveRuns, ...promises]);
     }
-    await Promise.all([...waveRuns, ...promises]);
-    return results.map((r) => {
-      if (!r) throw new Error("missing batch solver simulation result");
-      return r;
-    });
+
+    const results = new Array<EthSimulateV1SimulationResult>(plans.length);
+    for (let i = 0; i < plans.length; i++) {
+      const uIdx = dedup.originalToUnique[i]!;
+      const leaderRes = uniqueResults[uIdx];
+      if (!leaderRes) throw new Error("missing batch solver simulation result");
+      const entry = compiledEntries[i]!;
+      if (i === dedup.groupsByUnique[uIdx]![0]) {
+        results[i] = leaderRes;
+      } else {
+        results[i] = this.#cloneResultForFollower(leaderRes, {
+          amount: entry.plan.flashAmount,
+          context,
+          scriptHex: entry.scriptHex,
+          calldata: entry.calldata,
+        });
+      }
+    }
+    return results;
   }
 
   async simulate(plan: ResolvedPlan, context: Context): Promise<EthSimulateV1SimulationResult> {
@@ -1103,13 +1191,29 @@ export class EthSimulateV1Simulator {
         ? buildRawExecuteCalldata(it.scriptBytes)
         : buildExecuteCalldata(it.scriptBytes);
       calldatas.set(i, calldata);
-      const batchItem = buildSolverBatchItem(it.plan.profitToken, calldata);
       reportPhase(it.context, { phase: "prepare", wallMs: performance.now() - prepareStart });
+    }
+
+    // Deduplicate identical intra-envelope items (covers concurrent BlockScan coalesced `simulate()`
+    // calls as well as any direct envelope callers). All `live` items share exact source/header/prefix/stateDiff.
+    const liveIndices = live.map((_, idx) => idx);
+    const envDedup = deduplicateSolverBatchItems(liveIndices, (idx) =>
+      solverBatchExecutionDedupKey(live[idx]!.plan.profitToken, live[idx]!.amount, calldatas.get(idx)!),
+    );
+    const membersByLeader = new Map<number, readonly number[]>();
+    for (let u = 0; u < envDedup.uniqueItems.length; u++) {
+      const leaderIdx = envDedup.uniqueItems[u]!;
+      membersByLeader.set(leaderIdx, envDedup.groupsByUnique[u]!);
+    }
+
+    for (const leaderIdx of envDedup.uniqueItems) {
+      const it = live[leaderIdx]!;
+      const batchItem = buildSolverBatchItem(it.plan.profitToken, calldatas.get(leaderIdx)!);
       if (!batchItem) {
-        standaloneIndices.push(i);
+        standaloneIndices.push(leaderIdx);
       } else {
-        preparedItems.set(i, batchItem);
-        batchQueue.push(i);
+        preparedItems.set(leaderIdx, batchItem);
+        batchQueue.push(leaderIdx);
       }
     }
 
@@ -1221,10 +1325,13 @@ export class EthSimulateV1Simulator {
               },
               templateSaved.simulateParams[1],
             ];
-            const activeChunkDeadlines = callChunks
-              .flat()
-              .filter((idx) => !live[idx]!.settled)
-              .map((idx) => live[idx]!.context.deadlineAtMs);
+            const activeChunkDeadlines: number[] = [];
+            for (const leaderIdx of callChunks.flat()) {
+              for (const memberIdx of membersByLeader.get(leaderIdx) ?? [leaderIdx]) {
+                const member = live[memberIdx]!;
+                if (!member.settled) activeChunkDeadlines.push(member.context.deadlineAtMs);
+              }
+            }
             if (activeChunkDeadlines.length === 0) return [];
             const maxDeadline = Math.max(...activeChunkDeadlines);
             const rpcStartedAt = performance.now();
@@ -1239,8 +1346,10 @@ export class EthSimulateV1Simulator {
                 ),
             );
             const rpcWallMs = performance.now() - rpcStartedAt;
-            for (const idx of callChunks.flat()) {
-              reportPhase(live[idx]!.context, { phase: "rpc", wallMs: rpcWallMs });
+            for (const leaderIdx of callChunks.flat()) {
+              for (const memberIdx of membersByLeader.get(leaderIdx) ?? [leaderIdx]) {
+                reportPhase(live[memberIdx]!.context, { phase: "rpc", wallMs: rpcWallMs });
+              }
             }
 
             if (prefixLen > 0) {
@@ -1260,22 +1369,24 @@ export class EthSimulateV1Simulator {
                   kind: "revert",
                   code: "PREFIX_CALL_REVERTED",
                 });
-                for (const idx of callChunks.flat()) {
-                  const item = live[idx]!;
-                  if (item.settled) continue;
-                  item.settled = true;
-                  item.resolve({
-                    ...codeEvidence,
-                    success: false,
-                    profitToken: item.plan.profitToken,
-                    grossProfit: 0n,
-                    gasUsed: 0n,
-                    netProfit: 0n,
-                    calldata: calldatas.get(idx)!,
-                    scriptHex: item.scriptHex,
-                    revertReason: "prefix_call_reverted",
-                    failure: { kind: "revert", code: "PREFIX_CALL_REVERTED", cause },
-                  });
+                for (const leaderIdx of callChunks.flat()) {
+                  for (const memberIdx of membersByLeader.get(leaderIdx) ?? [leaderIdx]) {
+                    const item = live[memberIdx]!;
+                    if (item.settled) continue;
+                    item.settled = true;
+                    item.resolve({
+                      ...codeEvidence,
+                      success: false,
+                      profitToken: item.plan.profitToken,
+                      grossProfit: 0n,
+                      gasUsed: 0n,
+                      netProfit: 0n,
+                      calldata: calldatas.get(memberIdx)!,
+                      scriptHex: item.scriptHex,
+                      revertReason: "prefix_call_reverted",
+                      failure: { kind: "revert", code: "PREFIX_CALL_REVERTED", cause },
+                    });
+                  }
                 }
                 return [];
               }
@@ -1295,30 +1406,18 @@ export class EthSimulateV1Simulator {
                 SOLVER_BATCH_ITEM_GAS_CAP,
               );
               for (let j = 0; j < decoded.length; j++) {
-                const idx = chunk[j]!;
-                const item = live[idx]!;
-                if (item.settled) continue;
-                if (item.context.signal.aborted) {
-                  item.settled = true;
-                  item.reject(new StateCallAbortedError("final simulation signal aborted", "signal"));
-                  continue;
-                }
-                if (Date.now() >= item.context.deadlineAtMs) {
-                  item.settled = true;
-                  item.reject(new StateCallAbortedError("final simulation deadline aborted", "deadline"));
-                  continue;
-                }
+                const leaderIdx = chunk[j]!;
+                const groupMembers = membersByLeader.get(leaderIdx) ?? [leaderIdx];
+                const unsettledMembers = groupMembers.filter((mIdx) => !live[mIdx]!.settled);
+                if (unsettledMembers.length === 0) continue;
                 const out = decoded[j]!;
                 if (out.status === "observer-failed" || out.nearGasCap) {
-                  standaloneIndices.push(idx);
+                  standaloneIndices.push(leaderIdx);
                   continue;
                 }
-                const calldata = calldatas.get(idx)!;
-                const profitToken = item.plan.profitToken;
-                const scriptHex = item.scriptHex;
                 if (out.status === "revert") {
                   if (this.revertDiagnosticsPath && this.recordedReverts < 64) {
-                    this.recordRevert(getSavedInput(idx), {
+                    this.recordRevert(getSavedInput(leaderIdx), {
                       gasUsed: hex(out.gasUsed),
                       returnData: out.returnData,
                       error: { code: 3, data: out.returnData },
@@ -1328,87 +1427,118 @@ export class EthSimulateV1Simulator {
                     kind: "revert",
                     code: "TRANSACTION_REVERTED",
                   });
-                  const revResult: EthSimulateV1SimulationResult = {
-                    ...codeEvidence,
-                    success: false,
-                    profitToken,
-                    grossProfit: 0n,
-                    gasUsed: 0n,
-                    netProfit: 0n,
-                    calldata,
-                    scriptHex,
-                    revertReason: cause.message,
-                    failure: { kind: "revert", code: "TRANSACTION_REVERTED", cause },
-                  };
-                  let lazyEvidence: import("./direct-revert-hop.js").DirectRevertEvidence | undefined;
-                  Object.defineProperty(revResult, "revertEvidence", {
-                    get: () => {
-                      lazyEvidence ??= Object.freeze({
-                        executionInput: getSavedInput(idx),
-                        returnData: out.returnData,
-                        ...(out.returnData !== "0x" ? { errorData: out.returnData } : {}),
-                        gasUsed: out.gasUsed.toString(),
-                      });
-                      return lazyEvidence;
-                    },
-                  });
-                  Object.defineProperty(revResult, "traceRevert", {
-                    value: (work: Pick<Context, "signal" | "deadlineAtMs">) =>
-                      this.traceRevert(
-                        getSavedInput(idx),
-                        { gasUsed: hex(out.gasUsed), returnData: out.returnData, error: { code: 3, data: out.returnData } },
-                        work,
-                      ),
-                  });
-                  item.settled = true;
-                  item.resolve(revResult);
+                  for (const mIdx of unsettledMembers) {
+                    const item = live[mIdx]!;
+                    if (item.settled) continue;
+                    if (item.context.signal.aborted) {
+                      item.settled = true;
+                      item.reject(new StateCallAbortedError("final simulation signal aborted", "signal"));
+                      continue;
+                    }
+                    if (Date.now() >= item.context.deadlineAtMs) {
+                      item.settled = true;
+                      item.reject(new StateCallAbortedError("final simulation deadline aborted", "deadline"));
+                      continue;
+                    }
+                    const revResult: EthSimulateV1SimulationResult = {
+                      ...codeEvidence,
+                      success: false,
+                      profitToken: item.plan.profitToken,
+                      grossProfit: 0n,
+                      gasUsed: 0n,
+                      netProfit: 0n,
+                      calldata: calldatas.get(mIdx)!,
+                      scriptHex: item.scriptHex,
+                      revertReason: cause.message,
+                      failure: { kind: "revert", code: "TRANSACTION_REVERTED", cause },
+                    };
+                    let lazyEvidence: import("./direct-revert-hop.js").DirectRevertEvidence | undefined;
+                    Object.defineProperty(revResult, "revertEvidence", {
+                      get: () => {
+                        lazyEvidence ??= Object.freeze({
+                          executionInput: getSavedInput(mIdx),
+                          returnData: out.returnData,
+                          ...(out.returnData !== "0x" ? { errorData: out.returnData } : {}),
+                          gasUsed: out.gasUsed.toString(),
+                        });
+                        return lazyEvidence;
+                      },
+                    });
+                    Object.defineProperty(revResult, "traceRevert", {
+                      value: (work: Pick<Context, "signal" | "deadlineAtMs">) =>
+                        this.traceRevert(
+                          getSavedInput(mIdx),
+                          { gasUsed: hex(out.gasUsed), returnData: out.returnData, error: { code: 3, data: out.returnData } },
+                          work,
+                        ),
+                    });
+                    item.settled = true;
+                    item.resolve(revResult);
+                  }
                   continue;
                 }
                 const grossProfit = out.postBalance - out.preBalance;
                 const approxGas = grossProfit > 0n ? out.gasUsed + 21_000n : 0n;
-                const simResult = createMeasuredSimResult({
-                  success: grossProfit > 0n,
-                  profitToken,
-                  preProfitTokenBalance: out.preBalance,
-                  grossProfit,
-                  gasUsed: approxGas,
-                  netProfit: grossProfit,
-                  calldata,
-                  scriptHex,
-                  codeEvidence,
-                });
-                if (
-                  item.amount > 0n &&
-                  simResult.success &&
-                  simResult.netProfit > 0n &&
-                  !item.context.signal.aborted &&
-                  Date.now() < item.context.deadlineAtMs
-                ) {
-                  const saved = getSavedInput(idx);
-                  const measured = createMeasuredSimResult({
-                    success: true,
-                    profitToken: simResult.profitToken,
+                for (const mIdx of unsettledMembers) {
+                  const item = live[mIdx]!;
+                  if (item.settled) continue;
+                  if (item.context.signal.aborted) {
+                    item.settled = true;
+                    item.reject(new StateCallAbortedError("final simulation signal aborted", "signal"));
+                    continue;
+                  }
+                  if (Date.now() >= item.context.deadlineAtMs) {
+                    item.settled = true;
+                    item.reject(new StateCallAbortedError("final simulation deadline aborted", "deadline"));
+                    continue;
+                  }
+                  const calldata = calldatas.get(mIdx)!;
+                  const profitToken = item.plan.profitToken;
+                  const scriptHex = item.scriptHex;
+                  const simResult = createMeasuredSimResult({
+                    success: grossProfit > 0n,
+                    profitToken,
                     preProfitTokenBalance: out.preBalance,
-                    grossProfit: simResult.grossProfit,
-                    netProfit: simResult.netProfit,
-                    gasUsed: simResult.gasUsed,
-                    scriptHex: saved.scriptHex,
-                    calldata: saved.calldata,
-                    codeEvidence: simResult,
-                    freezeResult: true,
+                    grossProfit,
+                    gasUsed: approxGas,
+                    netProfit: grossProfit,
+                    calldata,
+                    scriptHex,
+                    codeEvidence,
                   });
-                  amountEvidence.set(measured, {
-                    issuer: this,
-                    input: saved,
-                    amount: item.amount,
-                    result: measured,
-                    batchOnly: true,
-                  });
-                  item.settled = true;
-                  item.resolve(measured);
-                } else {
-                  item.settled = true;
-                  item.resolve(simResult);
+                  if (
+                    item.amount > 0n &&
+                    simResult.success &&
+                    simResult.netProfit > 0n &&
+                    !item.context.signal.aborted &&
+                    Date.now() < item.context.deadlineAtMs
+                  ) {
+                    const saved = getSavedInput(mIdx);
+                    const measured = createMeasuredSimResult({
+                      success: true,
+                      profitToken: simResult.profitToken,
+                      preProfitTokenBalance: out.preBalance,
+                      grossProfit: simResult.grossProfit,
+                      netProfit: simResult.netProfit,
+                      gasUsed: simResult.gasUsed,
+                      scriptHex: saved.scriptHex,
+                      calldata: saved.calldata,
+                      codeEvidence: simResult,
+                      freezeResult: true,
+                    });
+                    amountEvidence.set(measured, {
+                      issuer: this,
+                      input: saved,
+                      amount: item.amount,
+                      result: measured,
+                      batchOnly: true,
+                    });
+                    item.settled = true;
+                    item.resolve(measured);
+                  } else {
+                    item.settled = true;
+                    item.resolve(simResult);
+                  }
                 }
               }
               if (decoded.length === 0) {
@@ -1430,19 +1560,56 @@ export class EthSimulateV1Simulator {
 
       if (standaloneIndices.length > 0) {
         await Promise.all(
-          standaloneIndices.map(async (idx) => {
-            const item = live[idx]!;
-            if (item.settled) return;
+          standaloneIndices.map(async (leaderIdx) => {
+            const groupMembers = membersByLeader.get(leaderIdx) ?? [leaderIdx];
+            const activeMembers = groupMembers.filter((mIdx) => !live[mIdx]!.settled);
+            if (activeMembers.length === 0) return;
+            const carrier = live[activeMembers[0]!]!;
+            const maxGroupDeadline = Math.max(...activeMembers.map((mIdx) => live[mIdx]!.context.deadlineAtMs));
+            const sharedStandaloneCtx: Context =
+              activeMembers.length === 1
+                ? carrier.context
+                : { ...carrier.context, signal: envController.signal, deadlineAtMs: maxGroupDeadline };
             try {
-              const res = await this.#simulateSinglePlan(item.plan, item.context);
-              if (!item.settled) {
-                item.settled = true;
-                item.resolve(res);
+              const res = await this.#simulateSinglePlan(carrier.plan, sharedStandaloneCtx);
+              for (let k = 0; k < activeMembers.length; k++) {
+                const mIdx = activeMembers[k]!;
+                const member = live[mIdx]!;
+                if (member.settled) continue;
+                if (member.context.signal.aborted) {
+                  member.settled = true;
+                  member.reject(new StateCallAbortedError("final simulation signal aborted", "signal"));
+                  continue;
+                }
+                if (Date.now() >= member.context.deadlineAtMs) {
+                  member.settled = true;
+                  member.reject(new StateCallAbortedError("final simulation deadline aborted", "deadline"));
+                  continue;
+                }
+                member.settled = true;
+                member.resolve(
+                  k === 0
+                    ? res
+                    : this.#cloneResultForFollower(res, {
+                        amount: member.amount,
+                        context: member.context,
+                        scriptHex: member.scriptHex,
+                        calldata: calldatas.get(mIdx)!,
+                      }),
+                );
               }
             } catch (err) {
-              if (!item.settled) {
-                item.settled = true;
-                item.reject(err);
+              for (const mIdx of activeMembers) {
+                const member = live[mIdx]!;
+                if (member.settled) continue;
+                member.settled = true;
+                if (member.context.signal.aborted) {
+                  member.reject(new StateCallAbortedError("final simulation signal aborted", "signal"));
+                } else if (Date.now() >= member.context.deadlineAtMs) {
+                  member.reject(new StateCallAbortedError("final simulation deadline aborted", "deadline"));
+                } else {
+                  member.reject(err);
+                }
               }
             }
           }),

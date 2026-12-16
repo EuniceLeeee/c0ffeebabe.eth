@@ -24,6 +24,8 @@ export class SimAmountNoOpportunityError extends Error {
 export function createSimAmountSelector(input: {
   evaluate(plan: Plan, amount: bigint, state: State, probe: Probe,
     opts: SolveOptions, control: TrialControl): Promise<AmountSimulation<ResolvedPlan>>;
+  evaluateBatch?(plan: Plan, amounts: readonly bigint[], state: State, probe: Probe,
+    opts: SolveOptions, control: TrialControl): Promise<readonly AmountSimulation<ResolvedPlan>[]>;
   record?(event: Record<string, unknown>): void;
 }): Solver {
   let sequence = 0;
@@ -61,6 +63,14 @@ export function createSimAmountSelector(input: {
           if (opts.timing) opts.timing.amountPoints++;
           return input.evaluate(plan, amount, state, probe, opts, control);
         },
+        ...(input.evaluateBatch
+          ? {
+              evaluateBatch: async (amounts: readonly bigint[], control: { signal: AbortSignal; deadlineAtMs: number }) => {
+                if (opts.timing) opts.timing.amountPoints += amounts.length;
+                return input.evaluateBatch!(plan, amounts, state, probe, opts, control);
+              },
+            }
+          : {}),
         onTrial: trial => {
           if (opts.timing && trial.phase === "refine") opts.timing.gssPoints++;
           record({ type: "amount_trial", amount: trial.amount, phase: trial.phase,

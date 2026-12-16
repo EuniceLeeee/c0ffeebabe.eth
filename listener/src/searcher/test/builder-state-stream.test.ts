@@ -513,12 +513,25 @@ test("EthSimulateV1Simulator: Schema 11/12 validation, 2ms batch groupKey isolat
       templateName: "test-state-stream-flow",
     };
 
+    const flowPlan2 = {
+      ...flowPlan,
+      flashAmount: 2n * E18,
+      root: {
+        ...flowPlan.root,
+        amount: 2n * E18,
+        params: {
+          ...flowPlan.root.params,
+          minimumReturn: 2n * E18 + 1n,
+        },
+      },
+    };
+
     // P0: 2ms concurrent calls with diffA vs diffB MUST split into 2 separate RPC envelopes (never cross-talk!)
     const [a1, a2, b1, b2] = await Promise.all([
       sim.simulate(flowPlan, { source, header, captureAmountEvidence: true, extraStateDiffOverrides: diffA, signal: new AbortController().signal, deadlineAtMs: Date.now() + 5000 }),
-      sim.simulate(flowPlan, { source, header, captureAmountEvidence: true, extraStateDiffOverrides: diffA, signal: new AbortController().signal, deadlineAtMs: Date.now() + 5000 }),
+      sim.simulate(flowPlan2, { source, header, captureAmountEvidence: true, extraStateDiffOverrides: diffA, signal: new AbortController().signal, deadlineAtMs: Date.now() + 5000 }),
       sim.simulate(flowPlan, { source, header, captureAmountEvidence: true, extraStateDiffOverrides: diffB, signal: new AbortController().signal, deadlineAtMs: Date.now() + 5000 }),
-      sim.simulate(flowPlan, { source, header, captureAmountEvidence: true, extraStateDiffOverrides: diffB, signal: new AbortController().signal, deadlineAtMs: Date.now() + 5000 }),
+      sim.simulate(flowPlan2, { source, header, captureAmountEvidence: true, extraStateDiffOverrides: diffB, signal: new AbortController().signal, deadlineAtMs: Date.now() + 5000 }),
     ]);
     assert.equal(a1.success, true);
     assert.equal(a2.success, true);

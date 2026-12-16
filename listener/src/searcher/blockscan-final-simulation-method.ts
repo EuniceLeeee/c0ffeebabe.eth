@@ -28,6 +28,8 @@ interface DirectSimulationContext {
 export interface BlockScanDirectFinalSimulation {
   readonly concurrency: number;
   simulate(plan: ResolvedPlan, context: DirectSimulationContext): Promise<SimulationResult>;
+  /** Shared zero-timer-wait multi-plan SolverBatchProbe execution (same path as Backrun/State-Stream). */
+  simulateBatch?(plans: readonly ResolvedPlan[], context: DirectSimulationContext): Promise<readonly SimulationResult[]>;
   /** Only the issuer can validate the measured result against a freshly prepared request. */
   reuseAmountSimulation?(plan: ResolvedPlan, context: DirectSimulationContext, measured: SimulationResult): SimulationResult | null;
 }

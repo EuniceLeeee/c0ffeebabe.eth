@@ -35,9 +35,11 @@ import {
   buildSolverBatchItem,
   buildSolverBatchOwnerCode,
   decodeSolverBatchReturnData,
+  deduplicateSolverBatchItems,
   encodeSolverBatchCalldata,
   SOLVER_BATCH_ITEM_GAS_CAP,
   SOLVER_BATCH_MAX_ITEMS_PER_CALL,
+  solverBatchExecutionDedupKey,
   type CompiledSolverBatchItem,
 } from "../simulator/solver-batch-probe.js";
 import {
@@ -2102,14 +2104,21 @@ export class VictimOverlayEvaluator {
                 );
               }
             } else {
-              const chunks: SolverTrial[][] = [];
-              for (let i = 0; i < trials.length; i += SOLVER_BATCH_MAX_ITEMS_PER_CALL) {
-                chunks.push(trials.slice(i, i + SOLVER_BATCH_MAX_ITEMS_PER_CALL));
+              const dedup = deduplicateSolverBatchItems(trials, (t) =>
+                solverBatchExecutionDedupKey(t.profitToken, t.amountInRaw, t.executeCalldataHex),
+              );
+              const uniqueWithGroups = dedup.uniqueItems.map((leader, uIdx) => ({
+                leader,
+                members: dedup.groupsByUnique[uIdx]!.map((origIdx) => trials[origIdx]!),
+              }));
+              const chunks: Array<typeof uniqueWithGroups> = [];
+              for (let i = 0; i < uniqueWithGroups.length; i += SOLVER_BATCH_MAX_ITEMS_PER_CALL) {
+                chunks.push(uniqueWithGroups.slice(i, i + SOLVER_BATCH_MAX_ITEMS_PER_CALL));
               }
               await Promise.all(
                 chunks.map(async (chunk) => {
                   const batchCalldata = encodeSolverBatchCalldata(
-                    chunk.map((t) => t.item!),
+                    chunk.map((entry) => entry.leader.item!),
                     SOLVER_BATCH_ITEM_GAS_CAP,
                   );
                   const resp = await this.opts.rpc.postSingle(
@@ -2188,7 +2197,9 @@ export class VictimOverlayEvaluator {
                     const d = decoded[i]!;
                     if (d.status !== "success") continue;
                     const grossRaw = d.postBalance > d.preBalance ? d.postBalance - d.preBalance : 0n;
-                    scoreSimOutcome(chunk[i]!, grossRaw, d.gasUsed, d.preBalance);
+                    for (const member of chunk[i]!.members) {
+                      scoreSimOutcome(member, grossRaw, d.gasUsed, d.preBalance);
+                    }
                   }
                 }),
               );
