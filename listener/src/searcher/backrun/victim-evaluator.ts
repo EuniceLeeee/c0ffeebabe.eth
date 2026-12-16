@@ -515,6 +515,30 @@ export const DEFAULT_COARSE_GRID_WETH: readonly bigint[] = [
   64_000_000_000_000_000_000n, // 64.0 WETH
 ];
 
+/** Minimum remaining hard budget (ms) required before `builder-state-stream` runs optional Round 3b work. */
+export const STATE_STREAM_MIN_R3B_REMAINING_MS = 90;
+
+/**
+ * Converts a `simulateBatch` gas estimate (`innerCallGas + 21_000`) into a conservative standalone
+ * L1 transaction gas estimate by adding EIP-2028 calldata intrinsic gas + cold-executor access
+ * delta and enforcing the EIP-7623 calldata gas floor.
+ */
+export function conservativeStandaloneGasFromBatch(batchGasUsed: bigint, calldataHex: string): bigint {
+  const clean = calldataHex.startsWith("0x") ? calldataHex.slice(2) : calldataHex;
+  const byteLen = Math.floor(clean.length / 2);
+  let zeroBytes = 0;
+  let nonZeroBytes = 0;
+  for (let i = 0; i < byteLen; i++) {
+    if (clean[i * 2] === "0" && clean[i * 2 + 1] === "0") zeroBytes++;
+    else nonZeroBytes++;
+  }
+  const calldataStdGas = BigInt(zeroBytes * 4 + nonZeroBytes * 16);
+  const eip7623FloorGas = 21_000n + BigInt(zeroBytes * 10 + nonZeroBytes * 40);
+  const coldDeltaGas = 6_000n;
+  const standardTotal = batchGasUsed + calldataStdGas + coldDeltaGas;
+  return standardTotal > eip7623FloorGas ? standardTotal : eip7623FloorGas;
+}
+
 /** Computes exact EIP-1559 effective gas price `min(maxFeePerGas, nextBaseFee + maxPriorityFeePerGas)`. */
 export function computeVictimEffectiveGasPrice(tx: BackrunPendingTxEvent, nextBaseFee: bigint): bigint {
   const maxFee = parseHexQuantity(tx.maxFeePerGas ?? tx.gasPrice);
@@ -607,6 +631,7 @@ interface CoarseWinner {
   readonly preProfitTokenBalance?: bigint;
   readonly gasUsed: bigint;
   readonly estNetWei: bigint;
+  readonly simResult?: SimulationResult;
 }
 
 export class VictimOverlayEvaluator {
@@ -2040,6 +2065,7 @@ export class VictimOverlayEvaluator {
                 ...(preBalance !== undefined ? { preProfitTokenBalance: preBalance } : {}),
                 gasUsed,
                 estNetWei: estNet,
+                ...(simForRejectCache ? { simResult: simForRejectCache } : {}),
               });
             };
 
@@ -2672,164 +2698,38 @@ export class VictimOverlayEvaluator {
             };
 
             try {
-              const unloweredSim = await compiler.simulator.simulate(bestCoarse.trial.plan, {
-                source: simSource,
-                header: simHeader,
-                captureAmountEvidence: false,
-                prefixCalls: ethPrefixCalls,
-                ...(bucketHasStateDiff ? { extraStateDiffOverrides: bucketCfg.extraStateDiff } : {}),
-                ...(bucketCfg.feeRecipient ? { blockFeeRecipient: bucketCfg.feeRecipient } : {}),
-                signal: r3bController.signal,
-                deadlineAtMs: r3bDeadlineAtMs,
-              });
-              totalTrialsSimulated++;
-
-              if (unloweredSim.success && unloweredSim.grossProfit > 0n) {
-                const gWeth =
-                  bestCoarse.trial.profitToken.toLowerCase() === WETH_LOWER
-                    ? unloweredSim.grossProfit
-                    : (this.opts.graph.valueTokenInWeth(bestCoarse.trial.profitToken, unloweredSim.grossProfit) ?? 0n);
-                if (gWeth >= diagBestGrossWeth) {
-                  diagBestGrossWeth = gWeth;
-                }
-                diagBestGasUsed = unloweredSim.gasUsed;
-
-                // Static lowering can discard a runtime capacity/debit assertion.
-                const lowerProfitableSimulation = pinnedQuotes(bestCoarse.trial.edgeIds).length
-                  ? undefined : compiler.simulator.tryLowerProfitablePlan?.bind(compiler.simulator);
-                const useLowerFirst =
-                  this.builderChannelLowerFirst &&
-                  (ctx.victimSource === "builder-state-stream" || ctx.victimSource === "public-mempool");
-
-                if (useLowerFirst) {
-                  // Lower-first on Builder HTTP channels: pay ~15–25ms local Reth verification
-                  // once (capped to 180ms sub-budget with automatic fallback to unloweredSim) and
-                  // dispatch a single compact, max-bid lowered Wave 1 without clogging builder lanes.
-                  const loweringSubDeadlineMs = Math.min(r3bDeadlineAtMs, Date.now() + 180);
-                  const loweringOutcome = await runFinalSimWithLowering<BackrunEvaluatedWave>({
-                    mode: "single-lowered",
-                    plan: bestCoarse.trial.plan,
-                    unloweredSim,
-                    grossProfitWeth: gWeth,
-                    nextBaseFee,
-                    lowerProfitableSimulation,
-                    signal: r3bController.signal,
-                    loweringDeadlineAtMs: loweringSubDeadlineMs,
-                  });
-                  const receipt = loweringOutcome.lowered
-                    ? (loweringOutcome.loweringReceipt ?? getStaticLoweringReceipt(loweringOutcome.finalSim))
-                    : undefined;
-                  if (receipt) diagLoweredReceipt = receipt;
-                  diagBestGasUsed = loweringOutcome.finalSim.gasUsed;
-                  const wave1 = buildEvaluatedWaveFromSimResult(
-                    bestCoarse.trial,
-                    loweringOutcome.finalSim,
-                    1,
-                    receipt,
-                  );
-                  if (!("failedOutcome" in wave1)) {
-                    diagSweepMode = wave1.sweepMode;
-                    dispatchWaveAsync(wave1);
-                    winningWave = wave1;
-                  } else {
-                    terminalFailedOutcome = wave1.failedOutcome;
-                  }
+              const isStateStreamFast = ctx.victimSource === "builder-state-stream" && bestCoarse.simResult !== undefined;
+              if (isStateStreamFast) {
+                // 1-RTT State-Stream Wave 1: dispatch immediately from `simulateBatch` (0 extra serial RPCs),
+                // using conservative EIP-2028/EIP-7623 standalone gas padding so net-profit/priority-fee
+                // guards never underestimate L1 gas.
+                const batchWaveSim: SimulationResult = {
+                  ...bestCoarse.simResult!,
+                  gasUsed: conservativeStandaloneGasFromBatch(
+                    bestCoarse.simResult!.gasUsed,
+                    bestCoarse.simResult!.calldata,
+                  ),
+                };
+                const batchWave1 = buildEvaluatedWaveFromSimResult(bestCoarse.trial, batchWaveSim, 1);
+                if (!("failedOutcome" in batchWave1)) {
+                  diagSweepMode = batchWave1.sweepMode;
+                  diagBestGasUsed = batchWaveSim.gasUsed;
+                  dispatchWaveAsync(batchWave1);
+                  winningWave = batchWave1;
                 } else {
-                  const loweringOutcome = await runFinalSimWithLowering<BackrunEvaluatedWave>({
-                    mode: "early-wave1-plus-lowered",
-                    plan: bestCoarse.trial.plan,
-                    unloweredSim,
-                    grossProfitWeth: gWeth,
-                    nextBaseFee,
-                    lowerProfitableSimulation,
-                    signal: r3bController.signal,
-                    loweringDeadlineAtMs: r3bDeadlineAtMs,
-                    buildEarlyWave: (sim) => {
-                      const wave1Candidate = buildEvaluatedWaveFromSimResult(bestCoarse.trial, sim, 1);
-                      if ("failedOutcome" in wave1Candidate) {
-                        terminalFailedOutcome = wave1Candidate.failedOutcome;
-                        return null;
-                      }
-                      diagSweepMode = wave1Candidate.sweepMode;
-                      return wave1Candidate;
-                    },
-                    dispatchEarlyWaveAsync: (wave1) => dispatchWaveAsync(wave1),
-                  });
-
-                  if (loweringOutcome.earlyWave) {
-                    winningWave = loweringOutcome.earlyWave;
-                  }
-
-                  if (loweringOutcome.lowered) {
-                    const receipt = loweringOutcome.loweringReceipt ?? getStaticLoweringReceipt(loweringOutcome.finalSim);
-                    diagLoweredReceipt = receipt;
-                    diagBestGasUsed = loweringOutcome.finalSim.gasUsed;
-                    const loweredWave = buildEvaluatedWaveFromSimResult(
-                      bestCoarse.trial,
-                      loweringOutcome.finalSim,
-                      winningWave ? 2 : 1,
-                      receipt,
-                    );
-                    if (!("failedOutcome" in loweredWave)) {
-                      diagSweepMode = loweredWave.sweepMode ?? diagSweepMode;
-                      if (!winningWave || loweredWave.coinbaseBidWei > winningWave.coinbaseBidWei) {
-                        dispatchWaveAsync(loweredWave);
-                        winningWave = loweredWave;
-                      }
-                    } else if (!winningWave) {
-                      terminalFailedOutcome = loweredWave.failedOutcome;
-                    }
-                  }
+                  terminalFailedOutcome = batchWave1.failedOutcome;
                 }
 
-                if (
-                  this.enableWave2Refine &&
-                  winningWave &&
-                  !r3bController.signal.aborted &&
-                  Date.now() + 70 < r3bDeadlineAtMs
-                ) {
-                  const bestTrial = bestCoarse.trial;
-                  const probeAmountsRaw = refinementPoints(bestTrial);
-                  const refineTrials: SolverTrial[] = [];
-                  for (const amtRaw of probeAmountsRaw) {
-                    if (amtRaw <= 0n) continue;
-                    const amtWeth =
-                      bestTrial.profitToken.toLowerCase() === WETH_LOWER
-                        ? amtRaw
-                        : (this.opts.graph.valueTokenInWeth(bestTrial.profitToken, amtRaw) ?? bestTrial.amountInWeth);
-                    const compiled = compiler.compileCycleExecution({
-                      edgeIds: bestTrial.edgeIds,
-                      amountInWeth: amtWeth,
-                      amountIn: amtRaw,
-                      sourceBlock: head.number,
-                      sourceBlockHash: head.hash,
-                      alreadyRotated: true,
-                      quoteOverrides: mergedQuoteMap,
-                    });
-                    if (!compiled || !compiled.plan) continue;
-                    refineTrials.push({
-                      cycleIndex: bestTrial.cycleIndex,
-                      routeId: bestTrial.routeId,
-                      edgeIds: compiled.rotatedEdgeIds ?? bestTrial.edgeIds,
-                      profitToken: compiled.profitToken,
-                      amountInRaw: amtRaw,
-                      amountInWeth: amtWeth,
-                      seedAmountRaw: 0n,
-                      maxFlashAmount: compiled.maxFlashAmount ?? bestTrial.maxFlashAmount,
-                      executeCalldataHex: compiled.executeCalldataHex,
-                      plan: compiled.plan,
-                    });
-                  }
-
-                  if (refineTrials.length > 0) {
-                    totalTrialsSimulated += refineTrials.length;
-                    const refineBatchRes = await runSolverTrials(refineTrials, {
-                      signal: r3bController.signal,
-                      deadlineAtMs: r3bDeadlineAtMs,
-                    });
-                    const bestRefine = refineBatchRes.winners[0];
-                    if (bestRefine && bestRefine.grossProfitWeth > winningWave.expectedGrossProfitWeth) {
-                      const refSim0 = await compiler.simulator.simulate(bestRefine.trial.plan!, {
+                // Skip all optional Round 3b work when < 90ms remain in the hard `receivedAtMs + 280ms` budget.
+                const lowerProfitableSimulation = pinnedQuotes(bestCoarse.trial.edgeIds).length
+                  ? undefined
+                  : compiler.simulator.tryLowerProfitablePlan?.bind(compiler.simulator);
+                if (!r3bController.signal.aborted && Date.now() + STATE_STREAM_MIN_R3B_REMAINING_MS <= r3bDeadlineAtMs) {
+                  if (!winningWave) {
+                    // Thin-margin rescue: raw batch gas missed threshold; if >= 90ms remain inside the
+                    // hard budget, try standalone + Tier-1 lowering without extending deadline.
+                    if (lowerProfitableSimulation) {
+                      const unloweredSim = await compiler.simulator.simulate(bestCoarse.trial.plan, {
                         source: simSource,
                         header: simHeader,
                         captureAmountEvidence: false,
@@ -2839,24 +2739,366 @@ export class VictimOverlayEvaluator {
                         signal: r3bController.signal,
                         deadlineAtMs: r3bDeadlineAtMs,
                       });
-                      const refLowered = await runFinalSimWithLowering({
-                        mode: "single-lowered",
-                        plan: bestRefine.trial.plan!,
-                        unloweredSim: refSim0,
-                        grossProfitWeth: bestRefine.grossProfitWeth,
-                        nextBaseFee,
-                        lowerProfitableSimulation,
-                        signal: r3bController.signal,
-                        loweringDeadlineAtMs: r3bDeadlineAtMs,
+                      totalTrialsSimulated++;
+                      if (
+                        unloweredSim.success &&
+                        unloweredSim.grossProfit > 0n &&
+                        !r3bController.signal.aborted &&
+                        Date.now() < r3bDeadlineAtMs
+                      ) {
+                        const gWeth =
+                          bestCoarse.trial.profitToken.toLowerCase() === WETH_LOWER
+                            ? unloweredSim.grossProfit
+                            : (this.opts.graph.valueTokenInWeth(bestCoarse.trial.profitToken, unloweredSim.grossProfit) ?? 0n);
+                        if (gWeth >= diagBestGrossWeth) diagBestGrossWeth = gWeth;
+                        diagBestGasUsed = unloweredSim.gasUsed;
+                        const loweringOutcome = await runFinalSimWithLowering<BackrunEvaluatedWave>({
+                          mode: "single-lowered",
+                          plan: bestCoarse.trial.plan,
+                          unloweredSim,
+                          grossProfitWeth: gWeth,
+                          nextBaseFee,
+                          lowerProfitableSimulation,
+                          signal: r3bController.signal,
+                          loweringDeadlineAtMs: r3bDeadlineAtMs,
+                        });
+                        const receipt = loweringOutcome.lowered
+                          ? (loweringOutcome.loweringReceipt ?? getStaticLoweringReceipt(loweringOutcome.finalSim))
+                          : undefined;
+                        if (receipt) diagLoweredReceipt = receipt;
+                        diagBestGasUsed = loweringOutcome.finalSim.gasUsed;
+                        const rescuedWave = buildEvaluatedWaveFromSimResult(
+                          bestCoarse.trial,
+                          loweringOutcome.finalSim,
+                          1,
+                          receipt,
+                        );
+                        if (!("failedOutcome" in rescuedWave)) {
+                          diagSweepMode = rescuedWave.sweepMode;
+                          dispatchWaveAsync(rescuedWave);
+                          winningWave = rescuedWave;
+                        } else {
+                          terminalFailedOutcome = rescuedWave.failedOutcome;
+                        }
+                      }
+                    }
+                  } else {
+                    // Wave 1 already dispatched in 1 RTT; guard optional Wave 2 upgrades so an abort
+                    // at the 280ms hard cutoff can never clobber the already-dispatched Wave 1.
+                    try {
+                      let currentBestTrial = bestCoarse.trial;
+                      if (
+                        this.enableWave2Refine &&
+                        !r3bController.signal.aborted &&
+                        Date.now() + STATE_STREAM_MIN_R3B_REMAINING_MS <= r3bDeadlineAtMs
+                      ) {
+                        const bestTrial = bestCoarse.trial;
+                        const probeAmountsRaw = refinementPoints(bestTrial);
+                        const refineTrials: SolverTrial[] = [];
+                        for (const amtRaw of probeAmountsRaw) {
+                          if (amtRaw <= 0n) continue;
+                          const amtWeth =
+                            bestTrial.profitToken.toLowerCase() === WETH_LOWER
+                              ? amtRaw
+                              : (this.opts.graph.valueTokenInWeth(bestTrial.profitToken, amtRaw) ?? bestTrial.amountInWeth);
+                          const compiled = compiler.compileCycleExecution({
+                            edgeIds: bestTrial.edgeIds,
+                            amountInWeth: amtWeth,
+                            amountIn: amtRaw,
+                            sourceBlock: head.number,
+                            sourceBlockHash: head.hash,
+                            alreadyRotated: true,
+                            quoteOverrides: mergedQuoteMap,
+                          });
+                          if (!compiled || !compiled.plan) continue;
+                          refineTrials.push({
+                            cycleIndex: bestTrial.cycleIndex,
+                            routeId: bestTrial.routeId,
+                            edgeIds: compiled.rotatedEdgeIds ?? bestTrial.edgeIds,
+                            profitToken: compiled.profitToken,
+                            amountInRaw: amtRaw,
+                            amountInWeth: amtWeth,
+                            seedAmountRaw: 0n,
+                            maxFlashAmount: compiled.maxFlashAmount ?? bestTrial.maxFlashAmount,
+                            executeCalldataHex: compiled.executeCalldataHex,
+                            plan: compiled.plan,
+                          });
+                        }
+                        if (refineTrials.length > 0) {
+                          totalTrialsSimulated += refineTrials.length;
+                          const refineBatchRes = await runSolverTrials(refineTrials, {
+                            signal: r3bController.signal,
+                            deadlineAtMs: r3bDeadlineAtMs,
+                          });
+                          const bestRefine = refineBatchRes.winners[0];
+                          if (bestRefine?.simResult && bestRefine.grossProfitWeth > winningWave.expectedGrossProfitWeth) {
+                            const refBatchSim: SimulationResult = {
+                              ...bestRefine.simResult,
+                              gasUsed: conservativeStandaloneGasFromBatch(
+                                bestRefine.simResult.gasUsed,
+                                bestRefine.simResult.calldata,
+                              ),
+                            };
+                            const refWave = buildEvaluatedWaveFromSimResult(bestRefine.trial, refBatchSim, 2);
+                            if (!("failedOutcome" in refWave) && refWave.coinbaseBidWei > winningWave.coinbaseBidWei) {
+                              diagSweepMode = refWave.sweepMode ?? diagSweepMode;
+                              diagBestGasUsed = refBatchSim.gasUsed;
+                              dispatchWaveAsync(refWave);
+                              winningWave = refWave;
+                              currentBestTrial = bestRefine.trial;
+                            }
+                          }
+                        }
+                      }
+
+                      if (
+                        lowerProfitableSimulation &&
+                        currentBestTrial.plan &&
+                        !r3bController.signal.aborted &&
+                        Date.now() + STATE_STREAM_MIN_R3B_REMAINING_MS <= r3bDeadlineAtMs
+                      ) {
+                        const unloweredSim = await compiler.simulator.simulate(currentBestTrial.plan, {
+                          source: simSource,
+                          header: simHeader,
+                          captureAmountEvidence: false,
+                          prefixCalls: ethPrefixCalls,
+                          ...(bucketHasStateDiff ? { extraStateDiffOverrides: bucketCfg.extraStateDiff } : {}),
+                          ...(bucketCfg.feeRecipient ? { blockFeeRecipient: bucketCfg.feeRecipient } : {}),
+                          signal: r3bController.signal,
+                          deadlineAtMs: r3bDeadlineAtMs,
+                        });
+                        totalTrialsSimulated++;
+                        if (
+                          unloweredSim.success &&
+                          unloweredSim.grossProfit > 0n &&
+                          !r3bController.signal.aborted &&
+                          Date.now() < r3bDeadlineAtMs
+                        ) {
+                          const gWeth =
+                            currentBestTrial.profitToken.toLowerCase() === WETH_LOWER
+                              ? unloweredSim.grossProfit
+                              : (this.opts.graph.valueTokenInWeth(currentBestTrial.profitToken, unloweredSim.grossProfit) ?? 0n);
+                          const loweringOutcome = await runFinalSimWithLowering<BackrunEvaluatedWave>({
+                            mode: "single-lowered",
+                            plan: currentBestTrial.plan,
+                            unloweredSim,
+                            grossProfitWeth: gWeth,
+                            nextBaseFee,
+                            lowerProfitableSimulation,
+                            signal: r3bController.signal,
+                            loweringDeadlineAtMs: r3bDeadlineAtMs,
+                          });
+                          if (loweringOutcome.lowered) {
+                            const receipt =
+                              loweringOutcome.loweringReceipt ?? getStaticLoweringReceipt(loweringOutcome.finalSim);
+                            if (receipt) diagLoweredReceipt = receipt;
+                            diagBestGasUsed = loweringOutcome.finalSim.gasUsed;
+                            const loweredWave = buildEvaluatedWaveFromSimResult(
+                              currentBestTrial,
+                              loweringOutcome.finalSim,
+                              2,
+                              receipt,
+                            );
+                            if (!("failedOutcome" in loweredWave) && loweredWave.coinbaseBidWei > winningWave.coinbaseBidWei) {
+                              diagSweepMode = loweredWave.sweepMode ?? diagSweepMode;
+                              dispatchWaveAsync(loweredWave);
+                              winningWave = loweredWave;
+                            }
+                          }
+                        }
+                      }
+                    } catch {
+                      // Optional Wave 2 upgrade aborted/timed out at hard deadline; Wave 1 already dispatched.
+                    }
+                  }
+                }
+              } else {
+                const unloweredSim = await compiler.simulator.simulate(bestCoarse.trial.plan, {
+                  source: simSource,
+                  header: simHeader,
+                  captureAmountEvidence: false,
+                  prefixCalls: ethPrefixCalls,
+                  ...(bucketHasStateDiff ? { extraStateDiffOverrides: bucketCfg.extraStateDiff } : {}),
+                  ...(bucketCfg.feeRecipient ? { blockFeeRecipient: bucketCfg.feeRecipient } : {}),
+                  signal: r3bController.signal,
+                  deadlineAtMs: r3bDeadlineAtMs,
+                });
+                totalTrialsSimulated++;
+
+                if (unloweredSim.success && unloweredSim.grossProfit > 0n) {
+                  const gWeth =
+                    bestCoarse.trial.profitToken.toLowerCase() === WETH_LOWER
+                      ? unloweredSim.grossProfit
+                      : (this.opts.graph.valueTokenInWeth(bestCoarse.trial.profitToken, unloweredSim.grossProfit) ?? 0n);
+                  if (gWeth >= diagBestGrossWeth) {
+                    diagBestGrossWeth = gWeth;
+                  }
+                  diagBestGasUsed = unloweredSim.gasUsed;
+
+                  // Static lowering can discard a runtime capacity/debit assertion.
+                  const lowerProfitableSimulation = pinnedQuotes(bestCoarse.trial.edgeIds).length
+                    ? undefined : compiler.simulator.tryLowerProfitablePlan?.bind(compiler.simulator);
+                  const useLowerFirst =
+                    this.builderChannelLowerFirst &&
+                    (ctx.victimSource === "builder-state-stream" || ctx.victimSource === "public-mempool");
+
+                  if (useLowerFirst) {
+                    // Lower-first on Builder HTTP channels: pay ~15–25ms local Reth verification
+                    // once (capped to 180ms sub-budget with automatic fallback to unloweredSim) and
+                    // dispatch a single compact, max-bid lowered Wave 1 without clogging builder lanes.
+                    const loweringSubDeadlineMs = Math.min(r3bDeadlineAtMs, Date.now() + 180);
+                    const loweringOutcome = await runFinalSimWithLowering<BackrunEvaluatedWave>({
+                      mode: "single-lowered",
+                      plan: bestCoarse.trial.plan,
+                      unloweredSim,
+                      grossProfitWeth: gWeth,
+                      nextBaseFee,
+                      lowerProfitableSimulation,
+                      signal: r3bController.signal,
+                      loweringDeadlineAtMs: loweringSubDeadlineMs,
+                    });
+                    const receipt = loweringOutcome.lowered
+                      ? (loweringOutcome.loweringReceipt ?? getStaticLoweringReceipt(loweringOutcome.finalSim))
+                      : undefined;
+                    if (receipt) diagLoweredReceipt = receipt;
+                    diagBestGasUsed = loweringOutcome.finalSim.gasUsed;
+                    const wave1 = buildEvaluatedWaveFromSimResult(
+                      bestCoarse.trial,
+                      loweringOutcome.finalSim,
+                      1,
+                      receipt,
+                    );
+                    if (!("failedOutcome" in wave1)) {
+                      diagSweepMode = wave1.sweepMode;
+                      dispatchWaveAsync(wave1);
+                      winningWave = wave1;
+                    } else {
+                      terminalFailedOutcome = wave1.failedOutcome;
+                    }
+                  } else {
+                    const loweringOutcome = await runFinalSimWithLowering<BackrunEvaluatedWave>({
+                      mode: "early-wave1-plus-lowered",
+                      plan: bestCoarse.trial.plan,
+                      unloweredSim,
+                      grossProfitWeth: gWeth,
+                      nextBaseFee,
+                      lowerProfitableSimulation,
+                      signal: r3bController.signal,
+                      loweringDeadlineAtMs: r3bDeadlineAtMs,
+                      buildEarlyWave: (sim) => {
+                        const wave1Candidate = buildEvaluatedWaveFromSimResult(bestCoarse.trial, sim, 1);
+                        if ("failedOutcome" in wave1Candidate) {
+                          terminalFailedOutcome = wave1Candidate.failedOutcome;
+                          return null;
+                        }
+                        diagSweepMode = wave1Candidate.sweepMode;
+                        return wave1Candidate;
+                      },
+                      dispatchEarlyWaveAsync: (wave1) => dispatchWaveAsync(wave1),
+                    });
+
+                    if (loweringOutcome.earlyWave) {
+                      winningWave = loweringOutcome.earlyWave;
+                    }
+
+                    if (loweringOutcome.lowered) {
+                      const receipt = loweringOutcome.loweringReceipt ?? getStaticLoweringReceipt(loweringOutcome.finalSim);
+                      diagLoweredReceipt = receipt;
+                      diagBestGasUsed = loweringOutcome.finalSim.gasUsed;
+                      const loweredWave = buildEvaluatedWaveFromSimResult(
+                        bestCoarse.trial,
+                        loweringOutcome.finalSim,
+                        winningWave ? 2 : 1,
+                        receipt,
+                      );
+                      if (!("failedOutcome" in loweredWave)) {
+                        diagSweepMode = loweredWave.sweepMode ?? diagSweepMode;
+                        if (!winningWave || loweredWave.coinbaseBidWei > winningWave.coinbaseBidWei) {
+                          dispatchWaveAsync(loweredWave);
+                          winningWave = loweredWave;
+                        }
+                      } else if (!winningWave) {
+                        terminalFailedOutcome = loweredWave.failedOutcome;
+                      }
+                    }
+                  }
+
+                  if (
+                    this.enableWave2Refine &&
+                    winningWave &&
+                    !r3bController.signal.aborted &&
+                    Date.now() + 70 < r3bDeadlineAtMs
+                  ) {
+                    const bestTrial = bestCoarse.trial;
+                    const probeAmountsRaw = refinementPoints(bestTrial);
+                    const refineTrials: SolverTrial[] = [];
+                    for (const amtRaw of probeAmountsRaw) {
+                      if (amtRaw <= 0n) continue;
+                      const amtWeth =
+                        bestTrial.profitToken.toLowerCase() === WETH_LOWER
+                          ? amtRaw
+                          : (this.opts.graph.valueTokenInWeth(bestTrial.profitToken, amtRaw) ?? bestTrial.amountInWeth);
+                      const compiled = compiler.compileCycleExecution({
+                        edgeIds: bestTrial.edgeIds,
+                        amountInWeth: amtWeth,
+                        amountIn: amtRaw,
+                        sourceBlock: head.number,
+                        sourceBlockHash: head.hash,
+                        alreadyRotated: true,
+                        quoteOverrides: mergedQuoteMap,
                       });
-                      const refSim = refLowered.finalSim;
-                      const refReceipt = refLowered.loweringReceipt ?? getStaticLoweringReceipt(refSim);
-                      if (refReceipt) diagLoweredReceipt = refReceipt;
-                      const refWave = buildEvaluatedWaveFromSimResult(bestRefine.trial, refSim, 2, refReceipt);
-                      if (!("failedOutcome" in refWave) && refWave.coinbaseBidWei > winningWave.coinbaseBidWei) {
-                        diagSweepMode = refWave.sweepMode ?? diagSweepMode;
-                        dispatchWaveAsync(refWave);
-                        winningWave = refWave;
+                      if (!compiled || !compiled.plan) continue;
+                      refineTrials.push({
+                        cycleIndex: bestTrial.cycleIndex,
+                        routeId: bestTrial.routeId,
+                        edgeIds: compiled.rotatedEdgeIds ?? bestTrial.edgeIds,
+                        profitToken: compiled.profitToken,
+                        amountInRaw: amtRaw,
+                        amountInWeth: amtWeth,
+                        seedAmountRaw: 0n,
+                        maxFlashAmount: compiled.maxFlashAmount ?? bestTrial.maxFlashAmount,
+                        executeCalldataHex: compiled.executeCalldataHex,
+                        plan: compiled.plan,
+                      });
+                    }
+
+                    if (refineTrials.length > 0) {
+                      totalTrialsSimulated += refineTrials.length;
+                      const refineBatchRes = await runSolverTrials(refineTrials, {
+                        signal: r3bController.signal,
+                        deadlineAtMs: r3bDeadlineAtMs,
+                      });
+                      const bestRefine = refineBatchRes.winners[0];
+                      if (bestRefine && bestRefine.grossProfitWeth > winningWave.expectedGrossProfitWeth) {
+                        const refSim0 = await compiler.simulator.simulate(bestRefine.trial.plan!, {
+                          source: simSource,
+                          header: simHeader,
+                          captureAmountEvidence: false,
+                          prefixCalls: ethPrefixCalls,
+                          ...(bucketHasStateDiff ? { extraStateDiffOverrides: bucketCfg.extraStateDiff } : {}),
+                          ...(bucketCfg.feeRecipient ? { blockFeeRecipient: bucketCfg.feeRecipient } : {}),
+                          signal: r3bController.signal,
+                          deadlineAtMs: r3bDeadlineAtMs,
+                        });
+                        const refLowered = await runFinalSimWithLowering({
+                          mode: "single-lowered",
+                          plan: bestRefine.trial.plan!,
+                          unloweredSim: refSim0,
+                          grossProfitWeth: bestRefine.grossProfitWeth,
+                          nextBaseFee,
+                          lowerProfitableSimulation,
+                          signal: r3bController.signal,
+                          loweringDeadlineAtMs: r3bDeadlineAtMs,
+                        });
+                        const refSim = refLowered.finalSim;
+                        const refReceipt = refLowered.loweringReceipt ?? getStaticLoweringReceipt(refSim);
+                        if (refReceipt) diagLoweredReceipt = refReceipt;
+                        const refWave = buildEvaluatedWaveFromSimResult(bestRefine.trial, refSim, 2, refReceipt);
+                        if (!("failedOutcome" in refWave) && refWave.coinbaseBidWei > winningWave.coinbaseBidWei) {
+                          diagSweepMode = refWave.sweepMode ?? diagSweepMode;
+                          dispatchWaveAsync(refWave);
+                          winningWave = refWave;
+                        }
                       }
                     }
                   }
@@ -3015,6 +3257,7 @@ export class VictimOverlayEvaluator {
           : disabledOverlayEdgeIds && disabledOverlayEdgeIds.length > 0
             ? disabledOverlayEdgeIds
             : undefined;
+      const isStateStreamSource = ctx.victimSource === "builder-state-stream";
       const promiseA = executeOverlayBucket({
         ...(bucketBCfg ? { bucketTag: "public-a" as const } : {}),
         includeDecisionMeta: Boolean(bucketBCfg),
@@ -3025,12 +3268,12 @@ export class VictimOverlayEvaluator {
         disabledIds: primaryDisabled,
         ...(hasExtraStateDiff ? { extraStateDiff: extraStateDiffOverrides } : {}),
         ...(blockFeeRecipient ? { feeRecipient: blockFeeRecipient } : {}),
-        maxCycles: this.maxCyclesToEvaluate,
+        maxCycles: isStateStreamSource ? Math.min(this.maxCyclesToEvaluate, 3) : this.maxCyclesToEvaluate,
         strictEnumDeadline: false,
         enumDeadlineAtMs: Date.now() + enumBudgetMs,
         solverSignal: controller.signal,
         solverDeadlineAtMs: deadlineAtMs,
-        allowTailBudget: true,
+        allowTailBudget: !isStateStreamSource,
         onQualifiedWave: onQualifiedWaveA,
       });
 

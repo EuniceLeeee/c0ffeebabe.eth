@@ -1399,7 +1399,7 @@ test("parseBackrunTriggerConfig & parseBuilderStateStreamTriggerEnv: all valid c
   const defaults = parseBuilderStateStreamTriggerEnv({ env: {} });
   assert.equal(defaults.wsUrl, DEFAULT_BUILDER_STATE_STREAM_URL);
   assert.equal(defaults.liveRequested, false);
-  assert.equal(defaults.evalTimeoutMs, 380);
+  assert.equal(defaults.evalTimeoutMs, 280);
   assert.equal(defaults.maxProbeEdges, 60);
   assert.equal(defaults.venueTtlMs, DEFAULT_STATE_STREAM_VENUE_TTL_MS);
   assert.equal(defaults.venueTtlMs, 1_500);
@@ -1610,18 +1610,18 @@ test("Commit 2: Bombora v2 protocol (1,1,0,1 sequence, lossless 27-digit pairSeq
   assert.equal(deferRunner.expiredDeferredDropped, 1);
 
   // Graph catches up just before a fresh snapshot, before its head notification.
-  deferRunner.enqueue({ ...s4, seq: 89, targetBlock: 208, earliestExpiresAtMs: nowMs + 3_000 });
+  deferRunner.enqueue({ ...s4, seq: 89, targetBlock: 208, receivedAtMs: deferClockMs, earliestExpiresAtMs: nowMs + 3_000 });
   headCur = { ...SAMPLE_HEAD, number: 207 };
   graphBlockCur = 207;
-  deferRunner.enqueue({ ...s4, seq: 90, targetBlock: 208, earliestExpiresAtMs: nowMs + 3_000 });
+  deferRunner.enqueue({ ...s4, seq: 90, targetBlock: 208, receivedAtMs: deferClockMs, earliestExpiresAtMs: nowMs + 3_000 });
   deferRunner.notifyCanonicalHeadReady(deferClockMs);
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.deepEqual(wokenSeqs, [77, 90], "an older deferred snapshot cannot jump back into the queue");
 
-  deferRunner.enqueue({ ...s4, seq: 91, targetBlock: 209, earliestExpiresAtMs: nowMs + 3_000 });
+  deferRunner.enqueue({ ...s4, seq: 91, targetBlock: 209, receivedAtMs: deferClockMs, earliestExpiresAtMs: nowMs + 3_000 });
   headCur = { ...SAMPLE_HEAD, number: 208 };
   graphBlockCur = 208;
-  deferRunner.enqueue({ ...s4, seq: 92, targetBlock: 209, earliestExpiresAtMs: deferClockMs });
+  deferRunner.enqueue({ ...s4, seq: 92, targetBlock: 209, receivedAtMs: deferClockMs, earliestExpiresAtMs: deferClockMs });
   deferRunner.notifyCanonicalHeadReady(deferClockMs);
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.deepEqual(wokenSeqs, [77, 90, 91], "expired replacement cannot evict a still usable deferred frame");
@@ -3909,11 +3909,14 @@ test("Async off-thread Rust overlay DFS matches sync parity, chunked prewarm war
     "concurrent second async off-thread Rust DFS must match sync bit-for-bit",
   );
 
-  // 2. Verify LatestWinsStateStreamRunner passes evalBudgetMs = evalTimeoutMs (100ms) while NOT
-  //    prematurely aborting externalSignal at 100ms so Round 3b's tail budget completes & emits.
+  // 2. Verify LatestWinsStateStreamRunner anchors hard budget strictly to `receivedAtMs + evalTimeoutMs`:
+  //    - Queue wait deducts directly from `evalBudgetMs`
+  //    - Outer failsafe timer aborts promptly right past `receivedAtMs + evalTimeoutMs` (NO +350ms tail padding!)
+  //    - Frames arriving >= `evalTimeoutMs` ago are dropped pre-eval (`budgetExpiredPreEvalDropped`)
   let seenEvalBudgetMs = 0;
-  let signalAbortedAt130ms = true;
+  let signalAbortedAt130ms = false;
   let emittedWaves = 0;
+  const hardBudgetNow = Date.now();
   const tailRunner = new LatestWinsStateStreamRunner({
     victimRuntime: {
       currentHead: () => SAMPLE_HEAD,
@@ -3923,32 +3926,6 @@ test("Async off-thread Rust overlay DFS matches sync parity, chunked prewarm war
         seenEvalBudgetMs = inp.evalBudgetMs ?? 0;
         await new Promise((r) => setTimeout(r, 130));
         signalAbortedAt130ms = Boolean(inp.signal?.aborted);
-        if (!signalAbortedAt130ms && inp.onWaveReady) {
-          await inp.onWaveReady({
-            wave: 1,
-            victimTxHash: ethers.id("tail-wave"),
-            targetBlock: SAMPLE_HEAD.number + 1,
-            replacementUuid: "state-stream:bombora:tail",
-            parentBlockHash: SAMPLE_HEAD.hash,
-            originHeadNumber: SAMPLE_HEAD.number,
-            sourceGeneration: SAMPLE_HEAD.number,
-            edgeIds: [idWethToA, idAToB, idBToWeth],
-            amountInWeth: 100_000_000_000_000_000n,
-            profitToken: ADDR.WETH,
-            expectedGrossProfitRaw: 200_000_000_000_000n,
-            bribeMode: "coinbase-transfer",
-            maxPriorityFeePerGas: 0n,
-            executeCalldataHex: "0x05",
-            sweepCalldataHex: "0x05",
-            expectedGrossProfitWeth: 200_000_000_000_000n,
-            expectedBaseGasCostWei: 20_000_000_000_000n,
-            coinbaseBidWei: 150_000_000_000_000n,
-            expectedNetProfitWei: 30_000_000_000_000n,
-            gasUsed: 200_000n,
-            nextBaseFeePerGas: 100_000_000n,
-            evalMs: 130,
-          });
-        }
         return {
           victimTxHash: ethers.id("tail-wave"),
           outcome: signalAbortedAt130ms ? "deadline_or_aborted" : "profitable_opportunity",
@@ -3963,6 +3940,7 @@ test("Async off-thread Rust overlay DFS matches sync parity, chunked prewarm war
       emittedWaves++;
     },
   });
+  // Frame arrived 25ms ago -> inner budget must be ~75ms (<= 80ms) and outer timer MUST abort before 130ms!
   tailRunner.enqueue({
     streamName: "bombora",
     connectionEpoch: 1,
@@ -3971,8 +3949,8 @@ test("Async off-thread Rust overlay DFS matches sync parity, chunked prewarm war
     targetSlot: 1,
     activeVenueCount: 1,
     slotCount: 1,
-    receivedAtMs: Date.now(),
-    earliestExpiresAtMs: Date.now() + 2_000,
+    receivedAtMs: hardBudgetNow - 25,
+    earliestExpiresAtMs: hardBudgetNow + 2_000,
     hasTrustedMetadata: true,
     mergedStateDiff: { [poolPamm]: { ["0x" + "00".repeat(32)]: "0x" + "01".repeat(32) } },
     pricedAddresses: [poolPamm],
@@ -3981,11 +3959,34 @@ test("Async off-thread Rust overlay DFS matches sync parity, chunked prewarm war
     conflictingAddresses: [],
     venues: [],
   });
-  await new Promise((r) => setTimeout(r, 200));
+  await new Promise((r) => setTimeout(r, 180));
+  assert.ok(seenEvalBudgetMs > 0 && seenEvalBudgetMs <= 80, `expected queue-adjusted evalBudgetMs <= 80ms, got ${seenEvalBudgetMs}`);
+  assert.equal(signalAbortedAt130ms, true, "outer hard timer must abort promptly past receivedAtMs + evalTimeoutMs (no +350ms padding)");
+  assert.equal(emittedWaves, 0);
+
+  // Frame whose `receivedAtMs + evalTimeoutMs` already passed MUST drop pre-eval without calling evaluator!
+  tailRunner.enqueue({
+    streamName: "bombora",
+    connectionEpoch: 1,
+    seq: 902,
+    targetBlock: SAMPLE_HEAD.number + 1,
+    targetSlot: 1,
+    activeVenueCount: 1,
+    slotCount: 1,
+    receivedAtMs: Date.now() - 120,
+    earliestExpiresAtMs: Date.now() + 2_000,
+    hasTrustedMetadata: true,
+    mergedStateDiff: { [poolPamm]: { ["0x" + "00".repeat(32)]: "0x" + "02".repeat(32) } },
+    pricedAddresses: [poolPamm],
+    stateDiffAddresses: [poolPamm],
+    withdrawnAddresses: [],
+    conflictingAddresses: [],
+    venues: [],
+  });
+  await new Promise((r) => setTimeout(r, 20));
   tailRunner.stop();
-  assert.equal(seenEvalBudgetMs, 100, "inner evalBudgetMs must still match evalTimeoutMs");
-  assert.equal(signalAbortedAt130ms, false, "outer failsafe timer must not abort Round 3b tail budget at evalTimeoutMs");
-  assert.equal(emittedWaves, 1, "Round 3b tail wave must dispatch cleanly");
+  assert.equal(tailRunner.budgetExpiredPreEvalDropped, 1, "frame past receivedAtMs + evalTimeoutMs must drop pre-eval");
+  assert.equal(tailRunner.evaluatedCount, 1, "expired pre-eval frame must not invoke evaluator");
 });
 
 test("LIVE-MODE P0 regression: EthSimulateV1Simulator with chainExecutorRuntimeCode (dryRun=false) forwards diagnosticKey so tryLowerProfitablePlan succeeds 100% AND Builder channels dispatch lowered Wave 1 directly", async () => {
@@ -4268,7 +4269,8 @@ test("LIVE-MODE P0 regression: EthSimulateV1Simulator with chainExecutorRuntimeC
     round3bTailBudgetMs: 300,
   });
 
-  // 3a. Fat arb (both raw & lowered +EV): lower-first dispatches ONLY 1 lowered Wave 1!
+  // 3a. Fat arb with spare budget (>= 90ms): state-stream dispatches Wave 1 IMMEDIATELY after 1-RTT r3a batch,
+  //     and upgrades via lowered Wave 2 (higher bid, <500k gas) within hard deadline!
   const report = await evaluator.evaluateStateOverride({
     streamName: "bombora",
     snapshotSeq: 1,
@@ -4276,20 +4278,92 @@ test("LIVE-MODE P0 regression: EthSimulateV1Simulator with chainExecutorRuntimeC
     stateDiff: diffLive,
     pricedEdgeIds: ["pamm-usdc-weth"],
     onWaveReady: (w) => {
-      dispatchOrder.push("first-wave");
+      dispatchOrder.push(w.wave === 1 ? "first-wave" : "wave2");
       dispatchedWaves.push(w);
     },
   });
   assert.equal(report.outcome, "profitable_opportunity");
-  assert.deepEqual(dispatchOrder, ["batch", "first-wave", "batch"]);
+  assert.deepEqual(dispatchOrder, ["batch", "first-wave", "batch", "wave2"]);
   assert.deepEqual(report.diagnostics?.coarseAmountsByCycle, [1]);
   assert.equal(report.diagnostics?.coarseWinnerEnumRank, 1);
-  assert.equal(dispatchedWaves.length, 1, "lower-first must dispatch ONLY 1 lowered Wave 1 (no bloated raw Wave 1)");
+  assert.equal(dispatchedWaves.length, 2, "1-RTT Wave 1 fires immediately after batch, then lowered Wave 2 upgrades bid when >=90ms remain");
   assert.equal(dispatchedWaves[0]!.wave, 1);
-  assert.ok(dispatchedWaves[0]!.gasUsed < 500_000n, `expected lowered gas (<500k), got ${dispatchedWaves[0]!.gasUsed}`);
+  assert.equal(dispatchedWaves[1]!.wave, 2);
+  assert.ok(dispatchedWaves[1]!.gasUsed < 500_000n, `expected lowered Wave 2 gas (<500k), got ${dispatchedWaves[1]!.gasUsed}`);
+  assert.ok(dispatchedWaves[1]!.coinbaseBidWei > dispatchedWaves[0]!.coinbaseBidWei);
+
+  // 3a-tight: Tight budget (< 90ms remaining after r3a): state-stream MUST skip r3b completely (0 simulate/lower calls)
+  //           and emit 1-RTT Wave 1 directly from simulateBatch with conservative calldata+cold gas padding!
+  dispatchedWaves.length = 0;
+  let tightSimulateCalls = 0;
+  let tightLowerCalls = 0;
+  let tightBatchCalls = 0;
+  const tightSim = {
+    ...fakeSim,
+    simulateBatch: async (plans: readonly unknown[]) => {
+      tightBatchCalls++;
+      return fakeSim.simulateBatch(plans);
+    },
+    simulate: async () => {
+      tightSimulateCalls++;
+      return fakeSim.simulate();
+    },
+    tryLowerProfitablePlan: async (plan: unknown, orig: Record<string, unknown>) => {
+      tightLowerCalls++;
+      return fakeSim.tryLowerProfitablePlan(plan, orig);
+    },
+  };
+  const tightEvaluator = new VictimOverlayEvaluator({
+    getOwnerAvailableEthWei: () => 100n * 10n ** 18n,
+    graph,
+    rpc: { postSingle: async () => ({ id: 1, result: [] }), postBatch: async () => [] },
+    classifyVictimLogs: () => ({ pools: [], tokenEdges: [] }),
+    standingMarkerPath: "/nonexistent/credit-live.marker",
+    routeCompiler: {
+      executorAddress: EXECUTOR,
+      ownerAddress: OWNER,
+      executorRuntimeCode: runtimeImg.code,
+      preferRawEntry: true,
+      nativeCoinbaseSweepSupported: true,
+      fastV3SweepSupported: true,
+      supportedFundingTokens: [ADDR.WETH],
+      simulator: tightSim as unknown as EthSimulateV1Simulator,
+      compileStartupPrefixInput: () => ({ amount: 3_000_000_000n, legs: [] }),
+      resolveCycleFlashRotations: (edgeIds) => [
+        { rotatedEdgeIds: edgeIds, flashToken: ADDR.WETH, maxFlashAmount: 10n * E18, maxFlashAmountWeth: 10n * E18 },
+      ],
+      compileCycleExecution: ({ edgeIds, amountInWeth, amountIn }) => ({
+        executeCalldataHex: "0x061cf19405",
+        profitToken: ADDR.WETH,
+        rotatedEdgeIds: edgeIds,
+        plan: { root: { adapterId: "runtime-amount-flow", target: EXECUTOR, amount: amountIn ?? amountInWeth, params: {}, children: [] }, netProfit: 0n, profitToken: ADDR.WETH, flashAmount: amountIn ?? amountInWeth, templateName: "t" },
+      }),
+    },
+    coarseGridWeth: [E18],
+    enableWave2Refine: true,
+    evalBudgetMs: 70, // < 90ms -> must skip r3b completely without tail-budget extension!
+    round3bTailBudgetMs: 300,
+  });
+  const tightReport = await tightEvaluator.evaluateStateOverride({
+    streamName: "bombora",
+    snapshotSeq: 99,
+    head: { ...SAMPLE_HEAD, baseFeePerGas: 300_000_000n },
+    stateDiff: diffLive,
+    pricedEdgeIds: ["pamm-usdc-weth"],
+    onWaveReady: (w) => {
+      dispatchedWaves.push(w);
+    },
+  });
+  assert.equal(tightReport.outcome, "profitable_opportunity");
+  assert.equal(tightBatchCalls, 1, "tight state-stream must execute exactly 1 Round-3 batch RTT");
+  assert.equal(tightSimulateCalls, 0, "remaining < 90ms must skip serial simulate() and never extend tail budget");
+  assert.equal(tightLowerCalls, 0, "remaining < 90ms must skip tryLowerProfitablePlan()");
+  assert.equal(dispatchedWaves.length, 1);
+  assert.equal(dispatchedWaves[0]!.wave, 1);
+  assert.ok(dispatchedWaves[0]!.gasUsed > 900_000n, "batch-direct Wave 1 must apply conservative standalone calldata+cold gas padding");
 
   // 3b. Thin-margin arb (raw 900k * 0.8 gwei = 0.00072 ETH > 0.0005 ETH gross -> negative raw EV,
-  //     lowered 450k * 0.8 gwei = 0.00036 ETH < 0.0005 ETH gross -> rescued as Wave 1!)
+  //     lowered 450k * 0.8 gwei = 0.00036 ETH < 0.0005 ETH gross -> rescued as Wave 1 when >= 90ms remain!)
   dispatchedWaves.length = 0;
   const rescueReport = await evaluator.evaluateStateOverride({
     streamName: "bombora",
@@ -4305,7 +4379,7 @@ test("LIVE-MODE P0 regression: EthSimulateV1Simulator with chainExecutorRuntimeC
   assert.equal(dispatchedWaves.length, 1);
   assert.ok(dispatchedWaves[0]!.gasUsed < 500_000n);
 
-  // 3c. Lowering sub-timeout fallback: gracefully falls back to unloweredSim when +EV!
+  // 3c. Lowering sub-timeout fallback: Wave 1 already dispatched cleanly in 1 RTT!
   dispatchedWaves.length = 0;
   loweringShouldTimeout = true;
   const fallbackReport = await evaluator.evaluateStateOverride({

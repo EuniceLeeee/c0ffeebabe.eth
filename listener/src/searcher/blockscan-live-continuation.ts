@@ -731,10 +731,43 @@ export class LivePricingContinuationStore {
       rotatedAtMs: overrideMeta?.rotatedAtMs ?? nowMs,
     };
   }
+  private gcInFlight: Promise<void> | null = null;
+  /** Runs reference-counted GC in single-flight mode so overlapping background triggers never contend. */
+  runGc(
+    currentHead: number,
+    options?: { readonly retainBlocks?: number; readonly graceMs?: number; readonly nowMs?: number },
+  ): Promise<{
+    readonly deletedPrevious: readonly string[];
+    readonly deletedOrphans: readonly string[];
+    readonly reachableCount: number;
+    readonly abortedReason?: string;
+    readonly skippedConcurrent?: boolean;
+  }> {
+    if (this.gcInFlight) {
+      return Promise.resolve({
+        deletedPrevious: [],
+        deletedOrphans: [],
+        reachableCount: 0,
+        skippedConcurrent: true,
+      });
+    }
+    const run = gcContinuationDirectory({
+      directory: this.directory,
+      currentHead,
+      retainBlocks: options?.retainBlocks ?? CONTINUATION_RETAIN_WINDOW_BLOCKS,
+      graceMs: options?.graceMs ?? CONTINUATION_GC_GRACE_MS,
+      ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+    });
+    this.gcInFlight = run.then(() => undefined, () => undefined).finally(() => {
+      this.gcInFlight = null;
+    });
+    return run;
+  }
   /** Initial baseline ONLY. Repeated calls fail instead of copying the table. */
   async write(
     data: LivePricingContinuation,
     meta?: Partial<Omit<ContinuationEpochMeta, "baselineBlock" | "headBlock" | "rotatedAtMs">>,
+    options?: { readonly deferGc?: boolean },
   ): Promise<void> {
     assert(this.pointer === null && data.version === 1 && data.identity === this.identity && data.pricing.pricing.effectiveMids?.complete,
       "only complete compatible pricing can be checkpointed");
@@ -760,20 +793,18 @@ export class LivePricingContinuationStore {
       );
       this.source = data.pricing.pricing.effectiveMids!.source;
     });
-    // Run reference-counted GC outside `.writer.lock` after cold baseline commit.
-    await gcContinuationDirectory({
-      directory: this.directory,
-      currentHead: sourceBlock,
-      retainBlocks: CONTINUATION_RETAIN_WINDOW_BLOCKS,
-      graceMs: CONTINUATION_GC_GRACE_MS,
-    }).catch(() => {});
+    if (!options?.deferGc) {
+      // Run reference-counted GC outside `.writer.lock` after cold baseline commit.
+      await this.runGc(sourceBlock).catch(() => {});
+    }
   }
   /**
    * Crash-safe tombstone-free baseline rotation after L1 reconciliation + catch-up finishes 100%:
    * 1. Write & fsync new baseline-*.bin.
    * 2. Archive outgoing current.bin to previous-<uuid>.bin with ContinuationEpochMeta.
    * 3. Atomically rename current.bin -> new baseline (head: null) + fsync dir.
-   * 4. After releasing `.writer.lock`, run fail-closed reference-counted GC with 10-minute grace period.
+   * 4. After releasing `.writer.lock`, run fail-closed reference-counted GC with 10-minute grace period
+   *    (or defer to caller when `deferGc: true` so the live journal queue is never stalled by GC).
    */
   async rotateReconciledBaseline(
     data: LivePricingContinuation,
@@ -783,6 +814,7 @@ export class LivePricingContinuationStore {
       readonly retainBlocks?: number;
       readonly graceMs?: number;
       readonly nowMs?: number;
+      readonly deferGc?: boolean;
     },
   ): Promise<{
     readonly baselineFile: string;
@@ -834,9 +866,15 @@ export class LivePricingContinuationStore {
       this.source = data.pricing.pricing.effectiveMids!.source;
       return { baselineFile: newBaselineFile, archivedPointer: prevPointer, nextBlock: committedBlock };
     });
-    const gc = await gcContinuationDirectory({
-      directory: this.directory,
-      currentHead: nextBlock,
+    if (options?.deferGc) {
+      return {
+        baselineFile,
+        archivedPointer,
+        deletedPrevious: [],
+        deletedOrphans: [],
+      };
+    }
+    const gc = await this.runGc(nextBlock, {
       retainBlocks: options?.retainBlocks ?? CONTINUATION_RETAIN_WINDOW_BLOCKS,
       graceMs: options?.graceMs ?? CONTINUATION_GC_GRACE_MS,
       nowMs,
@@ -929,6 +967,78 @@ async function decodeContinuationFileAsync(filePath: string): Promise<any | null
   }
 }
 
+const V8_KEY_PREVIOUS = Buffer.from("\x22\x08previous", "latin1");
+const V8_KEY_DELTA = Buffer.from("\x22\x05delta", "latin1");
+const DELTA_FILE_RE = /delta-\d+-[a-f0-9]{64}\.bin/g;
+
+function extractDeltaPreviousFromPrefix(prefix: Buffer): { readonly matched: true; readonly previous: { readonly file: string } | null } | { readonly matched: false } {
+  const prevPos = prefix.indexOf(V8_KEY_PREVIOUS);
+  if (prevPos < 0) return { matched: false };
+  const valStart = prevPos + V8_KEY_PREVIOUS.length;
+  const deltaPos = prefix.indexOf(V8_KEY_DELTA, valStart);
+  if (deltaPos < 0) return { matched: false };
+  if (deltaPos === valStart + 1 && prefix[valStart] === 0x30) {
+    return { matched: true, previous: null };
+  }
+  if (prefix[valStart] === 0x6f) {
+    const slice = prefix.subarray(valStart, deltaPos).toString("latin1");
+    const matches = slice.match(DELTA_FILE_RE);
+    if (matches && matches.length === 1) {
+      return { matched: true, previous: { file: matches[0]! } };
+    }
+  }
+  return { matched: false };
+}
+
+/**
+ * Streaming SHA-256 verification + zero-deserialization `previous` pointer extraction
+ * for `delta-*.bin` files during GC. Avoids V8-deserializing multi-GB `EffectiveMidReplayDelta`
+ * payloads while keeping 100% identical fail-closed SHA-256 integrity checks.
+ */
+async function decodeDeltaPreviousAsync(
+  filePath: string,
+): Promise<{ readonly valid: true; readonly previous: { readonly file: string } | null } | { readonly valid: false }> {
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    handle = await open(filePath, "r");
+    const chunk = Buffer.allocUnsafe(256 * 1024);
+    const first = await handle.read(chunk, 0, chunk.length, 0);
+    if (first.bytesRead <= 65 || chunk[64] !== 10) return { valid: false };
+    const expected = chunk.subarray(0, 64).toString("utf8");
+    if (!/^[a-f0-9]{64}$/.test(expected)) return { valid: false };
+
+    const hasher = createHash("sha256");
+    const firstPayload = chunk.subarray(65, first.bytesRead);
+    hasher.update(firstPayload);
+    const prefix = Buffer.from(firstPayload.subarray(0, Math.min(firstPayload.length, 2048)));
+    let position = first.bytesRead;
+
+    while (true) {
+      await new Promise<void>((r) => setImmediate(r));
+      const res = await handle.read(chunk, 0, chunk.length, position);
+      if (res.bytesRead === 0) break;
+      hasher.update(chunk.subarray(0, res.bytesRead));
+      position += res.bytesRead;
+    }
+
+    if (hasher.digest("hex") !== expected) return { valid: false };
+    const fast = extractDeltaPreviousFromPrefix(prefix);
+    if (fast.matched) {
+      return { valid: true, previous: fast.previous };
+    }
+    const full = await decodeContinuationFileAsync(filePath);
+    if (!full) return { valid: false };
+    return {
+      valid: true,
+      previous: full.previous?.file ? { file: String(full.previous.file) } : null,
+    };
+  } catch {
+    return { valid: false };
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
 /**
  * Fail-closed reference-counted continuation GC:
  * 1. Inspect `current.bin`, every `previous-*.bin`, and every surviving delta chain BEFORE unlinking anything.
@@ -986,6 +1096,27 @@ export async function gcContinuationDirectory(input: {
     }
   }
 
+  // Fast-path: if no `previous-*.bin` has expired AND no `.bin` artifact has aged past `cutoffMs`,
+  // nothing is eligible for deletion — skip the multi-GB delta-chain integrity walk.
+  if (expiredPrevious.length === 0) {
+    let anyAgedCandidate = false;
+    for (const name of entries) {
+      if (!/^(?:baseline|seed|historical|delta)-[a-zA-Z0-9.-]+\.bin$/.test(name)) continue;
+      try {
+        const st = await lstat(join(input.directory, name));
+        if (st.isFile() && !st.isSymbolicLink() && st.mtimeMs < cutoffMs) {
+          anyAgedCandidate = true;
+          break;
+        }
+      } catch {
+        // Ignore vanished file.
+      }
+    }
+    if (!anyAgedCandidate) {
+      return { deletedPrevious: [], deletedOrphans: [], reachableCount: 0 };
+    }
+  }
+
   const reachable = new Set<string>();
   const yieldEventLoop = () => new Promise<void>((r) => setImmediate(r));
   const markPointerFile = async (pointerName: string): Promise<string | null> => {
@@ -1013,7 +1144,7 @@ export async function gcContinuationDirectory(input: {
       }
       reachable.add(ptr.baseline.historical.file);
     }
-    let head = ptr.head;
+    let head: { readonly file: string } | null = ptr.head;
     const seen = new Set<string>();
     while (head?.file) {
       if (seen.has(head.file)) {
@@ -1025,11 +1156,11 @@ export async function gcContinuationDirectory(input: {
       if (!existsSync(deltaFull)) {
         return `missing-delta:${head.file}`;
       }
-      const rec = await decodeContinuationFileAsync(deltaFull);
-      if (!rec) {
+      const rec = await decodeDeltaPreviousAsync(deltaFull);
+      if (!rec.valid) {
         return `corrupt-delta:${head.file}`;
       }
-      head = rec.previous ?? null;
+      head = rec.previous;
       await yieldEventLoop();
     }
     return null;
@@ -1301,21 +1432,52 @@ export class LivePricingContinuationWriter {
           simRejects: this.input.simRejects.exportContinuation(),
           ...(this.input.edgePricingDigests ? { edgePricingDigests: new Map(this.input.edgePricingDigests) } : {}),
         };
+        let scheduleGcOpts: { readonly retainBlocks?: number; readonly graceMs?: number } | null = null;
         if (this.input.rotateOnFirstBaseline) {
           const rot = this.input.rotateOnFirstBaseline;
+          scheduleGcOpts = {
+            ...(rot.retainBlocks !== undefined ? { retainBlocks: rot.retainBlocks } : {}),
+            ...(rot.graceMs !== undefined ? { graceMs: rot.graceMs } : {}),
+          };
           write = async () => {
-            const res = await this.input.store.rotateReconciledBaseline(baseline, rot);
+            const res = await this.input.store.rotateReconciledBaseline(baseline, { ...rot, deferGc: true });
             extraEvent = {
               archivedPointer: res.archivedPointer,
-              deletedPrevious: res.deletedPrevious.length,
-              deletedOrphans: res.deletedOrphans.length,
+              gcDeferred: true,
             };
           };
           kind = "baseline-rotated";
         } else {
-          write = () => this.input.store.write(baseline, this.input.baselineMeta);
+          scheduleGcOpts = {};
+          write = () => this.input.store.write(baseline, this.input.baselineMeta, { deferGc: true });
           kind = "baseline";
         }
+        const gcHeadBlock = pricing.sourceBlock;
+        const gcOpts = scheduleGcOpts;
+        const rawWrite = write;
+        write = async () => {
+          const out = await rawWrite();
+          // Detach GC completely out of `this.pending` so large historical continuation directories
+          // can never build up `this.queued >= 8` backlog during fast steady-state block arrivals.
+          const gcStart = performance.now();
+          void this.input.store.runGc(gcHeadBlock, gcOpts).then(
+            (gc) => {
+              if (!gc.skippedConcurrent) {
+                this.input.onEvent({
+                  phase: "gc-done",
+                  sourceBlock: gcHeadBlock,
+                  wallMs: performance.now() - gcStart,
+                  deletedPrevious: gc.deletedPrevious.length,
+                  deletedOrphans: gc.deletedOrphans.length,
+                  reachableCount: gc.reachableCount,
+                  ...(gc.abortedReason ? { abortedReason: gc.abortedReason } : {}),
+                });
+              }
+            },
+            () => {},
+          );
+          return out;
+        };
       } else {
         const effective = pricing === this.previous ? null : exportEffectiveMidReplayDelta(pricing.effectiveMids, this.previous.effectiveMids!);
         if (!effective && !disabled.length && !reopenedDisabled.length && !startup.reset && !startup.rows.length && !simRejects.reset &&

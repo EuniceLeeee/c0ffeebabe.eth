@@ -780,3 +780,84 @@ test("reopenedDisabled clears prior disabled instances across continuation repla
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("LivePricingContinuationWriter detaches GC out of serial pending queue so fast blocks never trip storage backlog", async () => {
+  const { LivePricingContinuationWriter } = await import("../blockscan-live-continuation.js");
+  const { readdirSync } = await import("node:fs");
+  const dir = await mkdtemp(join(tmpdir(), "live-gc-detached-"));
+  try {
+    const id = "f".repeat(64);
+    const store = new LivePricingContinuationStore(dir, id);
+    let releaseSlowGc!: () => void;
+    let gcStarted = 0;
+    const origRunGc = store.runGc.bind(store);
+    store.runGc = (async (head: number, opts?: Parameters<LivePricingContinuationStore["runGc"]>[1]) => {
+      gcStarted++;
+      await new Promise<void>((r) => { releaseSlowGc = r; });
+      return origRunGc(head, opts);
+    }) as typeof store.runGc;
+
+    let curSnap = { ...prices(100), effectiveMids: await build(100) } as any;
+    const rawSnap = prices(100) as any;
+    const events: Array<Record<string, unknown>> = [];
+    const coordinator = {
+      continuationPricing: () => ({ raw: rawSnap, pricing: curSnap }),
+      exportHistoricalBaseline: () => ({
+        version: 1 as const,
+        pricing: curSnap,
+        raw: rawSnap,
+        disabledInstances: [],
+        lineage: exportEffectiveMidReplayState(curSnap.effectiveMids),
+      }),
+      takeContinuationDisabled: () => [],
+      takeContinuationReopenedDisabled: () => [],
+    } as any;
+    const amounts = new BlockScanAmountReference();
+    const emptyStartup = {
+      exportContinuation: () => ({ version: 1 as const, rows: [] }),
+      takeContinuationDelta: () => ({ reset: false, rows: [] }),
+    };
+    const simRejects = new BlockScanSimRejectCache();
+    const writer = new LivePricingContinuationWriter({
+      store,
+      coordinator,
+      amounts,
+      startup: emptyStartup,
+      simRejects,
+      onEvent: (ev) => events.push(ev),
+    });
+
+    // Block 100 commits baseline and kicks off slow background GC without holding `this.pending`.
+    writer.capture();
+    await writer.flush();
+    assert.equal(gcStarted, 1, "detached background GC must start after baseline commit");
+
+    // While slow GC is still running, 10 subsequent blocks commit deltas without hitting queued >= 8!
+    for (let blk = 101; blk <= 110; blk++) {
+      const nextEff = await build(blk, { previous: curSnap.effectiveMids, touchedStateKeys: new Set(["a"]) });
+      curSnap = { ...prices(blk), effectiveMids: nextEff };
+      writer.capture();
+      await writer.flush();
+    }
+    assert.equal(events.some((e) => e.phase === "save-failed"), false, "detached GC must never trigger backlog failure");
+    assert.equal(events.filter((e) => e.phase === "saved" && e.kind === "delta").length, 10);
+
+    // Release slow GC and confirm multi-delta streaming checksum verification preserves all 10 deltas.
+    releaseSlowGc();
+    await new Promise((r) => setTimeout(r, 40));
+    const deltaFiles = readdirSync(dir).filter((f) => f.startsWith("delta-"));
+    assert.equal(deltaFiles.length, 10);
+    const gcRes = await gcContinuationDirectory({
+      directory: dir,
+      currentHead: 110,
+      retainBlocks: CONTINUATION_RETAIN_WINDOW_BLOCKS,
+      graceMs: 0,
+      nowMs: Date.now() + 60_000,
+    });
+    assert.equal(gcRes.abortedReason, undefined);
+    assert.equal(gcRes.deletedOrphans.length, 0);
+    assert.equal(gcRes.reachableCount, 12, "current.bin + baseline + 10 chained deltas must all stay reachable");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

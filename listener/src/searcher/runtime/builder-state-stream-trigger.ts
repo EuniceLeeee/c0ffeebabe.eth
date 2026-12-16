@@ -47,7 +47,7 @@ import type { MevBlockerBackrunTrigger } from "./mev-blocker-backrun-trigger.js"
 
 type LiveBlockScanRuntime = Awaited<ReturnType<typeof assembleLiveBlockScanRuntime>>;
 
-export const DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS = 380;
+export const DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS = 280;
 export const DEFAULT_STATE_STREAM_MAX_PROBE_EDGES = 60;
 export const DEFAULT_TITAN_EU_STATE_STREAM_HTTP_TIMEOUT_MS = 400;
 export const DEFAULT_STATE_STREAM_SLOT_CUTOFF_GRACE_MS = 1_200;
@@ -321,6 +321,7 @@ export interface StateStreamRunnerRuntimeLike {
  */
 export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | PublicQuoteSnapshot = BuilderStateStreamSnapshot> {
   private readonly queuedAt = new WeakMap<T, number>();
+  private readonly deferredWakeAt = new WeakMap<T, number>();
   private inFlight = false;
   private pendingSnapshot: T | null = null;
   private deferredSnapshot: T | null = null;
@@ -339,6 +340,7 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
   public deferredWakeups = 0;
   public expiredDeferredDropped = 0;
   public preEvalExpiredDropped = 0;
+  public budgetExpiredPreEvalDropped = 0;
   public slotDeadlineDropped = 0;
   public quoteWithdrawnDropped = 0;
   public staleTargetDropped = 0;
@@ -446,6 +448,7 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
       }
       return;
     }
+    this.deferredWakeAt.set(snap, nowMs);
     this.deferredWakeups++;
     if (this.inFlight) {
       this.pendingSnapshot = snap;
@@ -475,6 +478,7 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
       deferredWakeups: this.deferredWakeups,
       expiredDeferredDropped: this.expiredDeferredDropped,
       preEvalExpiredDropped: this.preEvalExpiredDropped,
+      budgetExpiredPreEvalDropped: this.budgetExpiredPreEvalDropped,
       slotDeadlineDropped: this.slotDeadlineDropped,
       quoteWithdrawnDropped: this.quoteWithdrawnDropped,
       staleTargetDropped: this.staleTargetDropped,
@@ -572,8 +576,21 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
           targetSlot: "targetSlot" in currentSnap ? currentSnap.targetSlot : null,
           slotCutoffGraceMs: this.opts.slotCutoffGraceMs,
         });
-        if (drainStartMs >= deadlines.effectiveDeadlineMs) {
+        // Anchor the hard frame deadline strictly to `receivedAtMs` (or head-catchup wake time
+        // for next-block frames arriving before local head caught up) so queue wait eats into
+        // `evalTimeoutMs` (default 280ms, leaving 120ms for Builder HTTP delivery <= 400ms SLA).
+        const rawBudgetAnchorMs = this.deferredWakeAt.get(currentSnap) ?? currentSnap.receivedAtMs;
+        const budgetAnchorMs =
+          Number.isFinite(rawBudgetAnchorMs) && rawBudgetAnchorMs <= drainStartMs
+            ? rawBudgetAnchorMs
+            : drainStartMs;
+        const evalHardDeadlineMs = budgetAnchorMs + this.opts.evalTimeoutMs;
+        const effectiveHardDeadlineMs = Math.min(deadlines.effectiveDeadlineMs, evalHardDeadlineMs);
+        if (drainStartMs >= effectiveHardDeadlineMs) {
           this.preEvalExpiredDropped++;
+          if (drainStartMs >= evalHardDeadlineMs && evalHardDeadlineMs < deadlines.effectiveDeadlineMs) {
+            this.budgetExpiredPreEvalDropped++;
+          }
           if (drainStartMs >= deadlines.slotDeadlineMs && deadlines.slotDeadlineMs <= deadlines.quoteDeadlineMs) {
             this.slotDeadlineDropped++;
           }
@@ -606,18 +623,14 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
         const remainingUntilDeadlineMs = Number.isFinite(deadlines.effectiveDeadlineMs)
           ? Math.max(1, deadlines.effectiveDeadlineMs - drainStartMs)
           : Number.POSITIVE_INFINITY;
-        const effectiveEvalBudgetMs = Math.min(this.opts.evalTimeoutMs, remainingUntilDeadlineMs);
+        const effectiveEvalBudgetMs = Math.max(1, Math.floor(effectiveHardDeadlineMs - drainStartMs));
 
         const evalCtrl = new AbortController();
         this.activeAbort = evalCtrl;
-        // Keep `evalBudgetMs` strictly bounded by both `evalTimeoutMs` and `effectiveDeadlineMs`,
-        // while giving the outer runner failsafe enough headroom for Round 3b's tail budget
-        // without exceeding `effectiveDeadlineMs`.
-        const nominalOuterMs =
-          this.opts.evalTimeoutMs + Math.min(350, Math.max(150, this.opts.evalTimeoutMs));
-        const outerHardTimeoutMs = Number.isFinite(remainingUntilDeadlineMs)
-          ? Math.min(nominalOuterMs, Math.max(1, remainingUntilDeadlineMs))
-          : nominalOuterMs;
+        // Strict outer hard cutoff anchored at `receivedAtMs + evalTimeoutMs` (NO +350ms Round 3b
+        // tail-budget inflation), keeping only a 15ms timer jitter margin (never exceeding quote/slot
+        // deadline) so stale frames abort promptly instead of blocking fresher frames behind them.
+        const outerHardTimeoutMs = Math.min(remainingUntilDeadlineMs, effectiveEvalBudgetMs + 15);
         const evalTimer = setTimeout(
           () => evalCtrl.abort(new Error("state-stream frame timeout")),
           outerHardTimeoutMs,
