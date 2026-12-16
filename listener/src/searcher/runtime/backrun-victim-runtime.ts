@@ -4,6 +4,7 @@ import { ADDR } from "../../shared/constants/addresses.js";
 import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
 import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
 import { BackrunOverlayGraph, type PublicOverlayQuote } from "../backrun/backrun-overlay-graph.js";
+import type { ExecutionLegSessionHandle } from "../execution/execution-leg-policy.js";
 import { BackrunRouteCompilerImpl } from "../backrun/backrun-route-compiler.js";
 import {
   parseHexQuantity,
@@ -876,28 +877,37 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
   let head: BackrunBlockHeader | undefined;
   let headWaiters: Array<(h: BackrunBlockHeader) => void> = [];
 
+  // SQL inputs are sealed at runtime creation. Build verified call-target / PropAMM
+  // index upfront so authority refresh can prewarm PropAMM legs into ExecutionLegSession.
+  const verifiedCallTargetEdgesByAddr = buildVerifiedCallTargetIndex(runtime.sqlProducer);
+  const propAmmPrewarmSeedIds = new Set<string>();
+  for (const edgeIds of verifiedCallTargetEdgesByAddr.values()) {
+    for (const id of edgeIds) propAmmPrewarmSeedIds.add(id);
+  }
+  const MAX_PREWARM_HOT_EDGES = 512;
+
   // Source-bound authority state, refreshed in the background every N blocks.
   let fundingSession: StrictProductionRuntimeSession | undefined;
-  let legSessions: Awaited<ReturnType<LiveBlockScanRuntime["openStageBProbeSession"]>> | undefined;
+  let legSessions: ExecutionLegSessionHandle | undefined;
   let authoritySource: CanonicalSource | undefined;
   let authorityRefreshInFlight: Promise<void> | undefined;
   let fundingBackend: PinnedRethQuoteBackend | undefined;
-  const preparedStrictIds = new Set<string>();
-  const trialIds: ReadonlySet<string> = runtime.sqlProducer.trials.ids;
+  // Read-only 0-RPC direct fast-path hint for cycle ranking; NEVER used to compile legs.
+  const directFastIds: ReadonlySet<string> = runtime.sqlProducer.trials.ids;
   const fundingAssets = [...new Set([ADDR.WETH.toLowerCase(), ...runtime.sqlProducer.flashTokens.map((t) => t.toLowerCase())])];
   let supportedFundingTokens: string[] = [ADDR.WETH.toLowerCase()];
 
   const compiler = new BackrunRouteCompilerImpl({
     graph,
     getFundingSession: () => fundingSession,
-    getLegSession: (edge) => legSessions?.sessions.sessionFor(edge),
+    getLegSession: (edge) => legSessions?.sessionFor(edge),
     prepareLegIds: async (ids) => {
       const current = legSessions;
       if (!current) return;
-      await current.sessions.prepareQuote(ids);
-      if (legSessions === current) for (const id of ids) preparedStrictIds.add(id);
+      await current.prepareEdges(ids);
     },
-    isFastLegReady: (id) => trialIds.has(id) || preparedStrictIds.has(id),
+    isLegPrepared: (id) => Boolean(legSessions?.isPrepared(id)),
+    isFastLegReady: (id) => Boolean(legSessions?.isPrepared(id)) || directFastIds.has(id),
     simulator,
     get tokenEdgeById() {
       return tokenEdgeById;
@@ -913,7 +923,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
 
   const refreshAuthority = async (source: CanonicalSource): Promise<void> => {
     const deadlineAtMs = Date.now() + 5 * 60_000;
-    const nextLegs = await runtime.openStageBProbeSession(source);
+    const nextLegs = runtime.openExecutionLegSession(source, { deadlineAtMs });
     const nextBackend = new PinnedRethQuoteBackend(options.rpcUrl, source.hash, {
       transportScheduler: runtime.rethTransportScheduler,
       transportLane: "producer-bulk",
@@ -938,6 +948,34 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     if (supported.length === 0) supported.push(ADDR.WETH.toLowerCase());
     const previousLegs = legSessions;
     const previousBackend = fundingBackend;
+
+    // Prewarm PropAMM / State-Stream active edges (+ WETH prefix hops) and recent hot
+    // edges from the previous authority epoch so State-Stream Wave 1 hits the synchronous
+    // ExecutionLegSession cache with 0 async wait and 0 RPC.
+    const prewarmStartMs = performance.now();
+    const prewarmCandidates = compiler.collectEdgeIdsWithWethPrefixes(propAmmPrewarmSeedIds);
+    if (previousLegs) {
+      let carried = 0;
+      for (const id of previousLegs.preparedEdgeIds()) {
+        if (carried >= MAX_PREWARM_HOT_EDGES) break;
+        if (tokenEdgeById.has(id) && !prewarmCandidates.has(id)) {
+          prewarmCandidates.add(id);
+          carried++;
+        }
+      }
+    }
+    if (prewarmCandidates.size > 0) {
+      try {
+        await nextLegs.prepareEdges(prewarmCandidates);
+      } catch (error) {
+        log(
+          `execution leg prewarm partial failure block=${source.number}: ` +
+            `${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    const prewarmMs = performance.now() - prewarmStartMs;
+
     legSessions = nextLegs;
     fundingSession = nextFunding;
     fundingBackend = nextBackend;
@@ -945,11 +983,14 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     supportedFundingTokens = supported;
     graph.setDefaultFundingTokens(supported);
     schedulePrewarm();
-    preparedStrictIds.clear();
     compiler.clearCaches();
     void previousLegs?.close().catch(() => {});
     void previousBackend?.closeAndDrain().catch(() => {});
-    log(`authority refreshed source=${source.number} fundingTokens=${supported.length} trialLegs=${trialIds.size}`);
+    log(
+      `authority refreshed source=${source.number} fundingTokens=${supported.length} ` +
+        `directFastHints=${directFastIds.size} prewarmedExecLegs=${nextLegs.preparedCount()} ` +
+        `prewarmMs=${prewarmMs.toFixed(1)}`,
+    );
   };
 
   // Endpoint-spread seeds for hub tokens are rebuilt once per pricing change on
@@ -1125,9 +1166,6 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
 
   const root = runtime.strictRuntimeRoot();
   const wethLower = ADDR.WETH.toLowerCase();
-  // SQL inputs are sealed at runtime creation. Pricing publications replace quotes
-  // and graph slots only. Eligibility is checked against the current graph below.
-  const verifiedCallTargetEdgesByAddr = buildVerifiedCallTargetIndex(runtime.sqlProducer);
 
   const evaluatorFor = (evalBudgetMs?: number) => new VictimOverlayEvaluator({
     rpc,

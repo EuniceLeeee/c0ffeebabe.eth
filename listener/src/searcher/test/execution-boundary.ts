@@ -1,5 +1,23 @@
 import ts from "typescript";
 
+const OPTIMIZATION_POLICY_FLAG_PROPS = new Set([
+  "streamlineExactClearApproval",
+  "persistentEnsureAllowance",
+  "elideEnclosingFlowBoundaryChecks",
+]);
+
+const OPTIMIZATION_POLICY_ALLOWED_FILES = new Set([
+  "execution/execution-leg-policy.ts",
+  "venues/declarative-execution.ts",
+  "venues/declarative-immutable-topology.ts",
+  "venues/selector-source-issued-route.ts",
+]);
+
+const EXECUTION_LEG_BRAND_ALLOWED_FILES = new Set([
+  "execution/execution-leg-policy.ts",
+  "execution/execution-leg-session.ts",
+]);
+
 // Inspect syntax so a renamed import or a comment cannot satisfy the check.
 export function executionBoundaryViolations(file: string, text: string): string[] {
   const path = file.replaceAll("\\", "/").replace(/^src\/searcher\//, "");
@@ -7,12 +25,32 @@ export function executionBoundaryViolations(file: string, text: string): string[
   const channel = /-channel\.ts$/.test(path);
   const runtime = path.startsWith("runtime/") || path.startsWith("backrun/") ||
     path === "blockscan-at-block-cli.ts" || path === "live-dryrun-replay-cli.ts";
+  const tradeCompilerOrTrigger =
+    path === "runtime/backrun-victim-runtime.ts" ||
+    path.startsWith("backrun/") ||
+    /^runtime\/.*-trigger\.ts$/.test(path) ||
+    path === "claim/claim-candidate-source.ts" ||
+    path === "claim/claim-exit-planner.ts";
   const required: Record<string, string[]> = {
-    "runtime/live-blockscan-runtime.ts": ["createExecutionCore", "planExecutionPayment", "blockScan", "runFinalSimWithLowering"],
+    "runtime/live-blockscan-runtime.ts": [
+      "createExecutionCore",
+      "createExecutionLegAuthority",
+      "planExecutionPayment",
+      "blockScan",
+      "runFinalSimWithLowering",
+    ],
     "blockscan-at-block-cli.ts": ["createExecutionCore", "blockScan", "maybeSubmitBlockScanAtomic"],
-    "runtime/backrun-victim-runtime.ts": ["createSimulator"],
+    "runtime/backrun-victim-runtime.ts": ["createSimulator", "openExecutionLegSession"],
+    "backrun/backrun-route-compiler.ts": ["compileExecutionLeg"],
     "backrun/victim-evaluator.ts": ["planExecutionPayment", "runFinalSimWithLowering", "coarseAmounts", "selectRefinementBatch"],
-    "execution/execution-core.ts": ["createBlockScanLiveAmountSelectorFactory", "executionSimulationOptions"],
+    "claim/claim-exit-planner.ts": ["compileExecutionLeg"],
+    "execution/execution-core.ts": [
+      "createBlockScanLiveAmountSelectorFactory",
+      "executionSimulationOptions",
+      "createExecutionLegSessionHandle",
+    ],
+    "sql-live-selected-authority.ts": ["resolveExecutionLegOptimization"],
+    "sql-startup-price-input.ts": ["resolveExecutionLegOptimization"],
     "simulator/sim-amount-selector.ts": ["searchSimAmounts"],
     "execution/backrun-targets.ts": ["planExecutionPayment", "paymentSigningParams", "buildSignedBackrunTx"],
     "runtime/builder-state-stream-trigger.ts": ["backrunSigningState"],
@@ -33,12 +71,26 @@ export function executionBoundaryViolations(file: string, text: string): string[
   if (path !== "execution/backrun-targets.ts") {
     forbidden.add("buildSignedBackrunTx");
   }
+  if (!EXECUTION_LEG_BRAND_ALLOWED_FILES.has(path)) {
+    forbidden.add("brandExecutionLegSession");
+    forbidden.add("brandCompiledExecutionLeg");
+  }
   if (channel || runtime) {
     forbidden.add("createBlockScanLiveAmountSelectorFactory");
     forbidden.add("paymentSigningParams");
     forbidden.add("cappedBribeWei");
   }
-  if (!required[path] && !runtime && !channel && ![...forbidden].some(name => text.includes(name))) return [];
+  if (tradeCompilerOrTrigger) {
+    forbidden.add("openStageBProbeSession");
+    forbidden.add("startupPriceSessions");
+    forbidden.add("compileSqlTrialLegs");
+    forbidden.add("DIRECT_SOURCE_EXACT_CLEAR_OPTIMIZATION");
+    forbidden.add("buildRuntimeAmountLeg");
+  }
+  const checkOptFlagLiterals = !OPTIMIZATION_POLICY_ALLOWED_FILES.has(path);
+  const mayHaveOptFlagLiteral = checkOptFlagLiterals && [...OPTIMIZATION_POLICY_FLAG_PROPS].some(p => text.includes(p));
+  if (!required[path] && !runtime && !channel && !tradeCompilerOrTrigger && !mayHaveOptFlagLiteral &&
+      ![...forbidden].some(name => text.includes(name))) return [];
   const tree = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
   const used = new Set<string>();
   const spreads = new Set<string>();
@@ -47,6 +99,12 @@ export function executionBoundaryViolations(file: string, text: string): string[
   function visit(node: ts.Node) {
     if (ts.isSpreadAssignment(node) && ts.isPropertyAccessExpression(node.expression)) {
       spreads.add(node.expression.name.text);
+    }
+    if (checkOptFlagLiterals && ts.isPropertyAssignment(node)) {
+      const propName = ts.isIdentifier(node.name) || ts.isStringLiteral(node.name) ? node.name.text : "";
+      if (OPTIMIZATION_POLICY_FLAG_PROPS.has(propName)) {
+        failures.add(`${path} hand-assembles execution optimization flag ${propName} outside execution-leg-policy.ts`);
+      }
     }
     if (ts.isImportSpecifier(node) || ts.isExportSpecifier(node)) {
       const name = (node.propertyName ?? node.name).text;

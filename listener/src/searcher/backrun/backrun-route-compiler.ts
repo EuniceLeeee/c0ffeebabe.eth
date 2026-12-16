@@ -17,7 +17,7 @@ import {
   type StaticLoweringSimLog,
 } from "../../shared/executor/botvm-static-lowering.js";
 import type { ResolvedPlanNode } from "../../shared/types/plan.js";
-import type { StartupQuoteLegSession } from "../blockscan-startup-execution-preflight.js";
+import type { ExecutionLegSession } from "../execution/execution-leg-policy.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import { EthSimulateV1Simulator } from "../simulator/eth-simulate-v1.js";
 import {
@@ -49,8 +49,11 @@ export interface CycleFlashRotationCandidate {
 export interface BackrunRouteCompilerOptions {
   readonly graph: BackrunOverlayGraph;
   readonly getFundingSession: () => StrictProductionRuntimeSession | undefined;
-  readonly getLegSession: (edge: TokenEdge) => StartupQuoteLegSession | undefined;
+  readonly getLegSession: (edge: TokenEdge) => ExecutionLegSession | undefined;
   readonly prepareLegIds?: (edgeIds: ReadonlySet<string>, signal?: AbortSignal) => Promise<void>;
+  /** True when the edge is already materialized in the active formal ExecutionLegSession. */
+  readonly isLegPrepared?: (edgeId: string) => boolean;
+  /** True when the edge can be prepared/compiled with 0 RPC (used for fast-path ranking only). */
   readonly isFastLegReady?: (edgeId: string) => boolean;
   readonly onAdvanceHeadSource?: (source: CanonicalSource) => void;
   readonly simulator?: EthSimulateV1Simulator;
@@ -66,7 +69,7 @@ export interface BackrunRouteCompilerOptions {
 
 /**
  * Production BackrunRouteCompiler backed directly by StrictProductionRuntimeRoot +
- * startupPriceSessions (0-RPC static trials + lazy on-demand strict authority) +
+ * formal ExecutionLegSession (exact-execution authority + isolated execution cache) +
  * shared EthSimulateV1Simulator + BotVM v3 compiler (compilePlan / compileStartupPrefix / static lowering).
  */
 export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
@@ -142,21 +145,41 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
     return true;
   }
 
+  /**
+   * Collects `edgeIds` plus their WETH prefix hops for background/authority prewarming.
+   */
+  collectEdgeIdsWithWethPrefixes(edgeIds: Iterable<string>): Set<string> {
+    const out = new Set<string>();
+    for (const eid of edgeIds) {
+      if (!this.opts.tokenEdgeById.has(eid)) continue;
+      out.add(eid);
+      const shadow = this.opts.graph.getEdge(eid);
+      if (shadow && shadow.tokenIn !== WETH_LOWER) {
+        const prefix = this.findWethPrefix(shadow.tokenIn, shadow.instanceKey);
+        if (prefix) {
+          for (const pid of prefix) out.add(pid);
+        }
+      }
+    }
+    return out;
+  }
+
   async prepareEdges(edgeIds: readonly string[], signal?: AbortSignal): Promise<void> {
     if (!this.opts.prepareLegIds || edgeIds.length === 0) return;
     if (signal?.aborted) return;
+    const isPrepared = this.opts.isLegPrepared ?? this.opts.isFastLegReady;
     const needed = new Set<string>();
     for (const eid of edgeIds) {
       if (!this.opts.tokenEdgeById.has(eid)) continue;
       const shadow = this.opts.graph.getEdge(eid);
-      if (!this.opts.isFastLegReady?.(eid)) {
+      if (!isPrepared?.(eid)) {
         needed.add(eid);
       }
       if (shadow && shadow.tokenIn !== WETH_LOWER) {
         const prefix = this.findWethPrefix(shadow.tokenIn, shadow.instanceKey);
         if (prefix) {
           for (const pid of prefix) {
-            if (!this.opts.isFastLegReady?.(pid)) {
+            if (!isPrepared?.(pid)) {
               needed.add(pid);
             }
           }
@@ -242,7 +265,7 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
         }
         // Self-contained BatchProbe credit legs compile with 0 quote rate dependency and are cacheable;
         // legacy credit legs that still reference $creditQuote return null here and fall back to creditRuntimeRate.
-        let built = legSession.buildRuntimeAmountLeg({
+        let built = legSession.compileExecutionLeg({
           edge: tokenEdge,
           executor: this.executorAddress,
           runtimeEvidence: [],
@@ -251,7 +274,7 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
         let usedRateFallback = false;
         if (!built && isCredit && effectiveQuote && effectiveQuote.amountIn > 0n && effectiveQuote.amountOut > 0n) {
           usedRateFallback = true;
-          built = legSession.buildRuntimeAmountLeg({
+          built = legSession.compileExecutionLeg({
             edge: tokenEdge,
             executor: this.executorAddress,
             runtimeEvidence: [],

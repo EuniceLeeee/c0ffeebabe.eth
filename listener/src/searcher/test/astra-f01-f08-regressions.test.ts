@@ -10,6 +10,10 @@ import { ADDR } from "../../shared/constants/addresses.js";
 import { classifyJsonRpcSubmissionReceipt } from "../../shared/builder-observations.js";
 import { sendBundleToBuilder, type BuilderEndpoint } from "../../submitter.js";
 import { BackrunOverlayGraph } from "../backrun/backrun-overlay-graph.js";
+import {
+  brandCompiledExecutionLeg,
+  brandExecutionLegSession,
+} from "../execution/execution-leg-policy.js";
 import { BackrunRouteCompilerImpl } from "../backrun/backrun-route-compiler.js";
 import type { BackrunBlockHeader } from "../backrun/types.js";
 import {
@@ -866,14 +870,22 @@ test("F06: BackrunRouteCompiler fails closed on unbound multi-variant dormant ed
     ownerAddress: "0x2222222222222222222222222222222222222222",
     graph,
     tokenEdgeById: new Map([[edgeId, tokenEdge]]),
-    getLegSession: () => ({
-      executionVariantIds: () => ["one-for-zero", "zero-for-one"],
-      ownsExecutionVariant: () => true,
-      buildRuntimeAmountLeg: () => {
-        buildCalls++;
-        return { program: "0xdeadbeef" } as any;
-      },
-    } as any),
+    getLegSession: () =>
+      brandExecutionLegSession({
+        source: { number: 200, hash: "0x" + "22".repeat(32), generation: 200 },
+        executor: "0x1111111111111111111111111111111111111111",
+        executionVariantIds: () => ["one-for-zero", "zero-for-one"],
+        ownsExecutionVariant: () => true,
+        confirmExecutionVariant: () => {},
+        compileExecutionLeg: ({ edge }) => {
+          buildCalls++;
+          return brandCompiledExecutionLeg({
+            tokenIn: edge.tokenIn,
+            tokenOut: edge.tokenOut,
+            program: "0xdeadbeef",
+          });
+        },
+      }),
   });
   assert.equal(compilerUnbound.compileQuoteProbeItem(edgeId), null);
   assert.equal(buildCalls, 0, "must not guess alphabetical variant #0 when multiple variants remain unbound");
@@ -884,14 +896,22 @@ test("F06: BackrunRouteCompiler fails closed on unbound multi-variant dormant ed
     ownerAddress: "0x2222222222222222222222222222222222222222",
     graph,
     tokenEdgeById: new Map([[edgeId, tokenEdge]]),
-    getLegSession: () => ({
-      executionVariantIds: () => ["zero-for-one"],
-      ownsExecutionVariant: (_e: TokenEdge, v: string) => v === "zero-for-one",
-      buildRuntimeAmountLeg: () => {
-        buildCalls++;
-        return { program: "0x" + "00".repeat(32) } as any;
-      },
-    } as any),
+    getLegSession: () =>
+      brandExecutionLegSession({
+        source: { number: 200, hash: "0x" + "22".repeat(32), generation: 200 },
+        executor: "0x1111111111111111111111111111111111111111",
+        executionVariantIds: () => ["zero-for-one"],
+        ownsExecutionVariant: (_e: TokenEdge, v: string) => v === "zero-for-one",
+        confirmExecutionVariant: () => {},
+        compileExecutionLeg: ({ edge }) => {
+          buildCalls++;
+          return brandCompiledExecutionLeg({
+            tokenIn: edge.tokenIn,
+            tokenOut: edge.tokenOut,
+            program: "0x" + "00".repeat(32),
+          });
+        },
+      }),
   });
   // Direct leg compile via startup prefix (WETH -> USDC has WETH as tokenIn, so 0 prefix hops needed!)
   const probeInput = compilerBound.compileStartupPrefixInput(edgeId);
@@ -1254,17 +1274,21 @@ test("BackrunRouteCompilerImpl & compileClaimExitRuntimeLeg preserve inputMode=m
   graph.ensureStandbySlots(["e1", "e2", "e3"]);
 
   let buildCount = 0;
-  const legSession = {
+  const legSession = brandExecutionLegSession({
+    source: src,
+    executor: "0xfF09D458a414F624Ad2B9D6277e8b5f0AcB0d4aB",
     executionVariantIds: () => ["v0"],
     ownsExecutionVariant: () => true,
     confirmExecutionVariant: () => {},
-    buildRuntimeAmountLeg: ({ edge }: { edge: TokenEdge }) => {
+    compileExecutionLeg: ({ edge }: { edge: TokenEdge }) => {
       buildCount++;
-      return edge.selector === "0x8d7ef9bb"
-        ? { program: "0x0100", inputMode: "maximum" as const }
-        : { program: "0x0100" };
+      return brandCompiledExecutionLeg(
+        edge.selector === "0x8d7ef9bb"
+          ? { tokenIn: edge.tokenIn, tokenOut: edge.tokenOut, program: "0x0100", inputMode: "maximum" as const }
+          : { tokenIn: edge.tokenIn, tokenOut: edge.tokenOut, program: "0x0100" },
+      );
     },
-  };
+  });
 
   const fundingSession = {
     fundingLiquidityView: () => ({ borrowable: () => 10n * 10n ** 18n }),
@@ -1275,7 +1299,7 @@ test("BackrunRouteCompilerImpl & compileClaimExitRuntimeLeg preserve inputMode=m
   const compiler = new BackrunRouteCompilerImpl({
     graph,
     getFundingSession: () => fundingSession as any,
-    getLegSession: () => legSession as any,
+    getLegSession: () => legSession,
     tokenEdgeById: new Map([["e1", e1], ["e2", e2], ["e3", e3]]),
     executorAddress: "0xfF09D458a414F624Ad2B9D6277e8b5f0AcB0d4aB",
     ownerAddress: "0x2222222222222222222222222222222222222222",
@@ -1310,7 +1334,7 @@ test("BackrunRouteCompilerImpl & compileClaimExitRuntimeLeg preserve inputMode=m
 
   // Claim exit leg compilation must also preserve inputMode="maximum"
   const claimExit = compileClaimExitRuntimeLeg(
-    legSession as any,
+    legSession,
     e2,
     "0xfF09D458a414F624Ad2B9D6277e8b5f0AcB0d4aB",
   );

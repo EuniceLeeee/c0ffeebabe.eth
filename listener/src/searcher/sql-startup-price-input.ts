@@ -16,17 +16,16 @@ import { selectorNativeProgramKey, type SelectorNativeExecutionDefinition } from
 import type { CanonicalSource } from "./venues/adapter-request-program.js";
 import { sqlTrialVariantId, sqlSourceTemplateVariantId } from "./sql-trial-variant.js";
 import { issueSelectorCurrentSourceRoutes } from "./venues/selector-source-issued-route.js";
-import type { LiveCandidateExecutionOptimization } from "./venues/declarative-immutable-topology.js";
+import { resolveExecutionLegOptimization } from "./execution/execution-leg-policy.js";
 
 /**
- * Selective exact-clear approval optimization for non-credit `source-lazy-on-quote` legs:
- * skips redundant pre-`approve(0)`, 3x `allowance()` view checks, and post-`approve(0)` on
- * exact full-spend standard ERC-20 legs while preserving USDT `0 -> amt -> 0`, non-full-spend
- * clears, bounded allowance lifecycle (`persistentEnsureAllowance: false`), and every per-leg
- * debit/credit/native boundary check (`elideEnclosingFlowBoundaryChecks: false`).
+ * Quote-probe optimization for non-credit `source-lazy-on-quote` startup trials:
+ * resolved exclusively via `resolveExecutionLegOptimization({ purpose: "quote-probe" })`
+ * so startup probing keeps bounded allowances and per-leg debit/credit boundary checks.
  */
-const DIRECT_SOURCE_EXACT_CLEAR_OPTIMIZATION: LiveCandidateExecutionOptimization = Object.freeze({
-  streamlineExactClearApproval: true,
+const QUOTE_PROBE_LEG_OPTIMIZATION = resolveExecutionLegOptimization({
+  purpose: "quote-probe",
+  isCredit: false,
 });
 import { createSelectorIdentityRequestReader, issueDirectSelectorSourceIdentity } from "./venues/selector-source-identity.js";
 import { PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG as catalog } from "./venues/production-family-composition.js";
@@ -224,7 +223,7 @@ export async function prepareSqlSourceStartupInputs(input: {
             executor: input.executor,
             transactionOrigin: input.transactionOrigin,
             sourceIdentity: direct.matches[0]!,
-            liveOptimization: DIRECT_SOURCE_EXACT_CLEAR_OPTIMIZATION,
+            ...(QUOTE_PROBE_LEG_OPTIMIZATION ? { liveOptimization: QUOTE_PROBE_LEG_OPTIMIZATION } : {}),
             ...(boundKey === undefined ? {} : { programKey: boundKey }),
           })
         : compileSqlTrialLegs({
@@ -233,7 +232,7 @@ export async function prepareSqlSourceStartupInputs(input: {
             source: currentSource,
             executor: input.executor,
             transactionOrigin: input.transactionOrigin,
-            liveOptimization: DIRECT_SOURCE_EXACT_CLEAR_OPTIMIZATION,
+            ...(QUOTE_PROBE_LEG_OPTIMIZATION ? { liveOptimization: QUOTE_PROBE_LEG_OPTIMIZATION } : {}),
             ...(boundKey === undefined ? {} : { programKey: boundKey }),
           });
       if (!result.complete || result.legs.length === 0) return null;
@@ -345,7 +344,7 @@ export async function prepareSqlSourceStartupInputs(input: {
         const result = await issueSelectorCurrentSourceRoutes({
           catalog, definition: execDef, edge, source: input.source, executor: input.executor, transactionOrigin: input.transactionOrigin,
           signal, read: rawRead, readCode, readIdentityRequests,
-          ...(!isCredit ? { liveOptimization: DIRECT_SOURCE_EXACT_CLEAR_OPTIMIZATION } : {}),
+          ...(!isCredit && QUOTE_PROBE_LEG_OPTIMIZATION ? { liveOptimization: QUOTE_PROBE_LEG_OPTIMIZATION } : {}),
           ...(boundKey === undefined ? {} : { programKey: boundKey }),
         });
         if (result.alternatives.length === 0) {

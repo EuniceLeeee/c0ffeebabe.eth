@@ -31,8 +31,8 @@ import { sqlExecutionDefinitionForModule } from "./venues/selector-native-credit
 import {
   collectCandidateImmutableTopologyCalls,
   type ImmutableTopologyCallSpec,
-  type LiveCandidateExecutionOptimization,
 } from "./venues/declarative-immutable-topology.js";
+import { resolveExecutionLegOptimization } from "./execution/execution-leg-policy.js";
 import type { StrictSessionPurpose } from "./strict-current-runtime-coordinator.js";
 import type { PreparedFamilyInstance } from "./venues/adapter-family-runtime.js";
 import type { StrictProductionRuntimeRoot } from "./strict-production-runtime-session.js";
@@ -218,12 +218,15 @@ export function createSqlSelectedAuthority(input: {
   let pinnedCalls = new Map<string, Promise<string>>();
   let pinnedCodes = new Map<string, Promise<string>>();
 
-  // Deterministic 0-RPC direct-execution template cache per SQL edge ID & bounded RuntimeRoot LRU.
+  // Deterministic 0-RPC direct-execution template caches per SQL edge ID & bounded RuntimeRoot LRU.
+  // Quote-probe (`startup-price`) and formal execution (`exact-execution`) caches are strictly isolated
+  // so quote-mode legs can never leak into formal trade execution (while still sharing immutable topology reads).
   type CachedIssuedAlt = { readonly templateInstance: PreparedFamilyInstance; readonly routeKey: string; readonly programKey: string };
   type CachedDirectOutcome =
     | { readonly kind: "issued"; readonly alternatives: readonly CachedIssuedAlt[] }
     | { readonly kind: "unavailable"; readonly reason: string };
-  const directEdgeCache = new Map<string, CachedDirectOutcome>();
+  const quoteDirectEdgeCache = new Map<string, CachedDirectOutcome>();
+  const execDirectEdgeCache = new Map<string, CachedDirectOutcome>();
   const runtimeRootCache = new Map<string, StrictProductionRuntimeRoot>();
   const MAX_RUNTIME_ROOT_CACHE = 512;
   const currentLearnedKeyForId = (id: string): string | undefined => {
@@ -336,7 +339,10 @@ export function createSqlSelectedAuthority(input: {
     };
     open();
 
-    const purposeKey: "p" | "e" = request.purpose === "startup-price" ? "p" : "e";
+    const isQuoteProbe = request.purpose === "startup-price";
+    const purposeKey: "p" | "e" = isQuoteProbe ? "p" : "e";
+    const legPurpose = isQuoteProbe ? "quote-probe" : "execution-flow";
+    const directEdgeCache = isQuoteProbe ? quoteDirectEdgeCache : execDirectEdgeCache;
     const rootCacheKey = `${purposeKey}:${ids.map((id) => `${id}=${currentLearnedKeyForId(id) ?? ""}`).sort().join(",")}`;
     const cachedRoot = runtimeRootCache.get(rootCacheKey);
     if (cachedRoot) {
@@ -605,12 +611,11 @@ export function createSqlSelectedAuthority(input: {
                 return [k, resolvedTopoValues.get(k)!] as const;
               }))
             : undefined;
-          const liveOptimization: LiveCandidateExecutionOptimization = {
-            streamlineExactClearApproval: true,
-            persistentEnsureAllowance: true,
-            ...(!isCredit ? { elideEnclosingFlowBoundaryChecks: true } : {}),
+          const liveOptimization = resolveExecutionLegOptimization({
+            purpose: legPurpose,
+            isCredit,
             ...(foldedStaticCallResults ? { foldedStaticCallResults } : {}),
-          };
+          });
           const resolvedV4Tuple = v4FallbackNeededEdges.has(sqlEdgeKey) && typeof edge.poolId === "string"
             ? resolvedV4PoolKeys.get(edge.poolId.toLowerCase())
             : undefined;
@@ -625,7 +630,7 @@ export function createSqlSelectedAuthority(input: {
               read: isCredit ? readCreditCall : noRpc,
               readCode: isCredit ? readCreditCode : noRpc,
               ...(isCredit && creditSimulator !== undefined ? { simulator: creditSimulator } : {}),
-              liveOptimization,
+              ...(liveOptimization !== undefined ? { liveOptimization } : {}),
               ...(boundKey === undefined ? {} : { programKey: boundKey }),
               ...(verifiedPoolKeyTuple === undefined ? {} : { verifiedPoolKeyTuple }),
             });
@@ -717,21 +722,23 @@ export function createSqlSelectedAuthority(input: {
         }
       }
     }
-    const reasons = new Map<string, number>();
-    for (const row of unavailable) reasons.set(row.reason, (reasons.get(row.reason) ?? 0) + 1);
-    console.log("[searcher/sql-source-lazy-identity] " + JSON.stringify({
-      sourceBlock: source.number,
-      mode: "direct-0rpc",
-      wallMs: Math.round(performance.now() - startedAtMs),
-      requestedDirections: selected.length,
-      issuedDirections: materialized.length,
-      unavailableDirections: unavailable.length,
-      v4PoolKeysResolved,
-      unavailableBySelector,
-      cachedCalls: callCache.size,
-      cachedCodes: codeCache.size,
-      reasons: [...reasons].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([reason, count]) => ({ reason: reason.slice(0, 512), count })),
-    }));
+    if (uncachedEdges.length > 0 || selected.length >= 32 || unavailable.length > 0) {
+      const reasons = new Map<string, number>();
+      for (const row of unavailable) reasons.set(row.reason, (reasons.get(row.reason) ?? 0) + 1);
+      console.log("[searcher/sql-source-lazy-identity] " + JSON.stringify({
+        sourceBlock: source.number,
+        mode: isQuoteProbe ? "quote-probe-0rpc" : "direct-0rpc",
+        wallMs: Math.round(performance.now() - startedAtMs),
+        requestedDirections: selected.length,
+        issuedDirections: materialized.length,
+        unavailableDirections: unavailable.length,
+        v4PoolKeysResolved,
+        unavailableBySelector,
+        cachedCalls: callCache.size,
+        cachedCodes: codeCache.size,
+        reasons: [...reasons].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([reason, count]) => ({ reason: reason.slice(0, 512), count })),
+      }));
+    }
     const scopedFundingAssets = request.purpose === "startup-price"
       ? input.fundingAssets.slice(0, 1)
       : input.fundingAssets;

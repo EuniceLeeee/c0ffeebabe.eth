@@ -103,6 +103,10 @@ import {
   createBlockScanStartupExecutionPreflight,
   type StartupQuoteLegSession,
 } from "../blockscan-startup-execution-preflight.js";
+import {
+  brandCompiledExecutionLeg,
+  brandExecutionLegSession,
+} from "../execution/execution-leg-policy.js";
 import type { StartupNodeInvocation, StartupNodeSimulation } from "../blockscan-startup-node-simulation.js";
 import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
 import {
@@ -2995,27 +2999,31 @@ test("BackrunRouteCompilerImpl injects live creditRuntimeRate and bypasses legCa
     edgeId: string;
     creditRuntimeRate?: { amountIn: bigint; amountOut: bigint };
   }> = [];
-  const legSession = {
-    executionVariantIds: () => undefined,
+  const legSession = brandExecutionLegSession({
+    source: { number: SAMPLE_HEAD.number, hash: SAMPLE_HEAD.hash, generation: SAMPLE_HEAD.number },
+    executor: EXECUTOR,
+    executionVariantIds: () => [],
     confirmExecutionVariant() {},
-    buildRuntimeAmountLeg(req: {
-      edge: TokenEdge;
-      creditRuntimeRate?: { amountIn: bigint; amountOut: bigint };
-    }) {
+    compileExecutionLeg(req) {
       const edgeId = String(req.edge.canonicalEdgeId);
       // A rate-dependent leg declines the initial self-contained compilation attempt.
       if (edgeId === "credit:usdc->weth" && !req.creditRuntimeRate) return null;
       buildCalls.push({ edgeId, creditRuntimeRate: req.creditRuntimeRate });
       if (edgeId === "credit:usdc->weth") {
         assert(req.creditRuntimeRate, "credit leg must receive creditRuntimeRate");
-        return {
-          actionAdapterId: "execution:0x032d2276:call",
+        return brandCompiledExecutionLeg({
+          tokenIn: req.edge.tokenIn,
+          tokenOut: req.edge.tokenOut,
           program: "0x01" + req.creditRuntimeRate.amountOut.toString(16).padStart(16, "0"),
-        };
+        });
       }
-      return { actionAdapterId: "execution:0x128acb08:call", program: "0x0102" };
+      return brandCompiledExecutionLeg({
+        tokenIn: req.edge.tokenIn,
+        tokenOut: req.edge.tokenOut,
+        program: "0x0102",
+      });
     },
-  } as unknown as StartupQuoteLegSession;
+  });
 
   const fundingSession = {
     fundingLiquidityView: () => ({
@@ -3631,8 +3639,14 @@ test("createBackrunVictimRuntime applies pricing synchronously via headerFor/pub
       },
       headerFor: (h: string) => headerMap.get(h.toLowerCase()),
       strictRuntimeRoot: () => ({ resolveBlockTouchedStateKeys: () => [] }),
-      openStageBProbeSession: async () => ({
-        sessions: { sessionFor: () => undefined, prepareQuote: async () => {} },
+      openExecutionLegSession: () => ({
+        source: { number: 100, hash: "0x" + "11".repeat(32), generation: 1 },
+        executor: EXECUTOR,
+        prepareEdges: async () => {},
+        isPrepared: () => false,
+        preparedCount: () => 0,
+        preparedEdgeIds: () => [],
+        sessionFor: () => undefined,
         close: async () => {},
       }),
       strictSessionFor: async () => ({

@@ -5,6 +5,10 @@ import { ethers } from "ethers";
 import { ADDR } from "../../shared/constants/addresses.js";
 import { DEFAULT_BUILDER_ENDPOINTS } from "../../submitter.js";
 import { RuntimeAmountProgram } from "../../adapters/runtime-amount-program.js";
+import {
+  brandCompiledExecutionLeg,
+  brandExecutionLegSession,
+} from "../execution/execution-leg-policy.js";
 import { BackrunOverlayGraph } from "../backrun/backrun-overlay-graph.js";
 import { BackrunRouteCompilerImpl } from "../backrun/backrun-route-compiler.js";
 import { VictimOverlayEvaluator, type BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
@@ -172,7 +176,19 @@ function setup(rate: bigint) {
       fundingChoices: (token: string) => token.toLowerCase() === W ? [{ actionAdapterId: "test", fundingId: "test" }] : [],
       buildFundingRoot: (req: { children: unknown[] }) => req.children[0],
     } as never),
-    getLegSession: () => ({ buildRuntimeAmountLeg: () => ({ program: ethers.hexlify(new RuntimeAmountProgram().constant(1, 1n).bytes()) }) } as never),
+    getLegSession: () =>
+      brandExecutionLegSession({
+        source: { number: 1, hash: "0x" + "11".repeat(32), generation: 1 },
+        executor,
+        executionVariantIds: () => [],
+        confirmExecutionVariant: () => {},
+        compileExecutionLeg: ({ edge }) =>
+          brandCompiledExecutionLeg({
+            tokenIn: edge.tokenIn,
+            tokenOut: edge.tokenOut,
+            program: ethers.hexlify(new RuntimeAmountProgram().constant(1, 1n).bytes()),
+          }),
+      }),
     simulator: {
       simulateStartupPrefixBatch: async () => [{ kind: "success", receipts: [{ amountIn: unit, amountOut: 3_200_000_000n }] }],
       simulateBatch: async (plans: unknown[], ctx: Parameters<typeof sim>[0]) => plans.map(() => sim(ctx)),

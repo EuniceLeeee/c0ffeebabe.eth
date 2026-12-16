@@ -14,6 +14,7 @@ import type { TokenEdge } from "../planner/token-graph.js";
 import type { ProfitTokenValuation } from "../profit-token-valuation.js";
 import { CLAIM_EXIT } from "../templates/path-template.js";
 import { blockScanEdgeKey } from "../venues/blockscan-state-capability.js";
+import type { ExecutionLegSession } from "../execution/execution-leg-policy.js";
 import { edgeInstanceKey, explicitStateResourceKeys } from "../venues/route-instance-identity.js";
 import type { ClaimQuote } from "./claim-surplus-reader.js";
 
@@ -383,30 +384,20 @@ export function blockScanEdgeId(edge: TokenEdge): string {
   return blockScanEdgeKey(edge);
 }
 
-export interface ExitLegSessionLike {
-  executionVariantIds?(edge: TokenEdge): readonly string[];
-  ownsExecutionVariant?(edge: TokenEdge, variantId: string): boolean;
-  buildRuntimeAmountLeg(input: {
-    readonly edge: TokenEdge;
-    readonly executor: string;
-    readonly runtimeEvidence: readonly [];
-    readonly variantId?: string;
-  }): { readonly program: string; readonly inputMode?: "maximum" } | null;
-}
-
 /**
  * Compiles one non-credit swap/protocol exit leg into a `ClaimCompiledExitLeg`
- * across its declared execution variants without hardcoding protocol logic.
+ * across its declared execution variants via formal `ExecutionLegSession`
+ * without hardcoding protocol logic.
  */
 export function compileClaimExitRuntimeLeg(
-  session: ExitLegSessionLike | undefined,
+  session: ExecutionLegSession | undefined,
   edge: TokenEdge,
   executor: string,
 ): ClaimCompiledExitLeg | null {
   if (!session || edge.leavesStandingPosition) return null;
   const variants: Array<string | undefined> = [];
   try {
-    for (const v of session.executionVariantIds?.(edge) ?? []) {
+    for (const v of session.executionVariantIds(edge)) {
       variants.push(v);
     }
   } catch {
@@ -423,7 +414,7 @@ export function compileClaimExitRuntimeLeg(
       ) {
         continue;
       }
-      const built = session.buildRuntimeAmountLeg({
+      const built = session.compileExecutionLeg({
         edge,
         executor,
         runtimeEvidence: [],

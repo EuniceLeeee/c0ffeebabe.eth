@@ -1,3 +1,4 @@
+import type { ExecutionLegSessionHandle } from "../execution/execution-leg-policy.js";
 import { createExecutionCore } from "../execution/execution-core.js";
 import { readPinnedWalletBalance } from "../../shared/pinned-wallet-balance.js";
 import assert from "node:assert/strict";
@@ -5084,6 +5085,49 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     });
   };
 
+  const openExecutionLegSession = executionCore.createExecutionLegAuthority({
+    createSessionBackends: (source, control) => {
+      const effectiveControl: { readonly signal: AbortSignal; readonly deadlineAtMs: number } = {
+        signal: control?.signal ?? blockScanRuntimeAbort.signal,
+        deadlineAtMs: control?.deadlineAtMs ?? Date.now() + 10 * 60_000,
+      };
+      let exactBackend: PinnedRethQuoteBackend | undefined;
+      let simHandle: ReturnType<typeof sourceSimulationFactory> | undefined;
+      return {
+        openExactSession: (requiredEdgeIds) => {
+          exactBackend ??= new PinnedRethQuoteBackend(rpcUrl, source.hash, {
+            ...effectiveControl,
+            transportScheduler: blockScanRethTransportScheduler,
+            transportLane: "producer-bulk",
+            allowSingleCallFallback: false,
+            maxBatchSize: 64,
+            maxConcurrentBatches: 16,
+            retryRpcThrottle: true,
+            scopeLabel: "execution-leg-authority",
+          });
+          simHandle ??= sourceSimulationFactory({
+            source,
+            control: effectiveControl,
+          });
+          return strictSessionFor({
+            purpose: "exact-execution",
+            source,
+            simulationTransport: simHandle.transport,
+            control: effectiveControl,
+            fundingAssets: [],
+            requiredEdgeIds,
+            exactCallBackend: exactBackend,
+            pricingCallBackend: exactBackend,
+          });
+        },
+        async close(): Promise<void> {
+          await simHandle?.closeAndDrain().catch(() => {});
+          await exactBackend?.closeAndDrain().catch(() => {});
+        },
+      };
+    },
+  });
+
   const openStageBProbeSession = async (
     source: CanonicalSource,
     control?: AdapterWorkControl,
@@ -5172,15 +5216,15 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
           deadlineAtMs: params.deadlineAtMs ?? Date.now() + 8_000,
         },
       ));
-    let lazyStageBSession: StageBProbeSession | undefined;
-    const getOrOpenSession = async (): Promise<StageBProbeSession> => {
-      if (!lazyStageBSession) {
-        lazyStageBSession = await openStageBProbeSession(source, {
+    let lazyExecLegSession: ExecutionLegSessionHandle | undefined;
+    const getOrOpenSession = (): ExecutionLegSessionHandle => {
+      if (!lazyExecLegSession) {
+        lazyExecLegSession = openExecutionLegSession(source, {
           signal: params.signal ?? blockScanRuntimeAbort.signal,
           deadlineAtMs: params.deadlineAtMs ?? Date.now() + 30_000,
         });
       }
-      return lazyStageBSession;
+      return lazyExecLegSession;
     };
     const claimSimulator =
       params.simulator ??
@@ -5225,13 +5269,13 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         simPrefixCalls: params.simPrefixCalls,
         prepareExitEdges: async (edgeIds) => {
           if (edgeIds.length === 0) return;
-          const sess = await getOrOpenSession();
-          await sess.sessions.prepareQuote(new Set(edgeIds));
+          const sess = getOrOpenSession();
+          await sess.prepareEdges(new Set(edgeIds));
         },
         compileExitLeg: (edge) => {
-          if (!lazyStageBSession) return null;
+          if (!lazyExecLegSession) return null;
           return compileClaimExitRuntimeLeg(
-            lazyStageBSession.sessions.sessionFor(edge),
+            lazyExecLegSession.sessionFor(edge),
             edge,
             executionIdentity.executor,
           );
@@ -5256,8 +5300,8 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       }
       return report;
     } finally {
-      if (lazyStageBSession) {
-        await lazyStageBSession.close().catch(() => {});
+      if (lazyExecLegSession) {
+        await lazyExecLegSession.close().catch(() => {});
       }
     }
   };
@@ -5451,6 +5495,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     restoredContinuation,
     runtimeLoop: blockScanRuntimeLoop,
     warm,
+    openExecutionLegSession,
     openStageBProbeSession,
     stepBlock,
     updateReadyPackage,

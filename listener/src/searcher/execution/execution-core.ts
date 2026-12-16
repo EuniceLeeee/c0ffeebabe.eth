@@ -13,6 +13,14 @@ import { createBlockScanLiveAmountSelectorFactory } from "../simulator/blockscan
 import type { BlockScanLiveStageSettings } from "../blockscan-live-stage-settings.js";
 import type { BlockScanRuntimeLoopDependencies } from "../blockscan-runtime-loop.js";
 import type { BlockScanAtomicPolicy } from "../runtime/live-blockscan-runtime.js";
+import type { AdapterWorkControl } from "../adapter-work-intent.js";
+import type { StrictProductionRuntimeSession } from "../strict-production-runtime-session.js";
+import type { CanonicalSource } from "../venues/adapter-request-program.js";
+import {
+  resolveExecutionLegOptimization,
+  type ExecutionLegSessionHandle,
+} from "./execution-leg-policy.js";
+import { createExecutionLegSessionHandle } from "./execution-leg-session.js";
 
 type BlockScanExecution = Pick<Parameters<typeof createBlockScanLiveAmountSelectorFactory>[0],
   "record" | "simRejects" | "poolRevertAttributor"> & {
@@ -68,8 +76,30 @@ export function createExecutionCore(input: {
   let backrun: ReturnType<typeof backrunPolicy> & { readonly walletFloorWei: typeof walletFloorWei } | undefined;
   return Object.freeze({
     executor, owner, code, rawEntry, options,
+    resolveLegOptimization: resolveExecutionLegOptimization,
     get backrun() {
       return backrun ??= Object.freeze({ ...backrunPolicy(backrunEnv), walletFloorWei });
+    },
+    createExecutionLegAuthority(deps: {
+      readonly createSessionBackends: (
+        source: CanonicalSource,
+        control?: AdapterWorkControl,
+      ) => {
+        readonly openExactSession: (
+          requiredEdgeIds: ReadonlySet<string>,
+        ) => Promise<StrictProductionRuntimeSession>;
+        readonly close: () => Promise<void>;
+      };
+    }) {
+      return (source: CanonicalSource, control?: AdapterWorkControl): ExecutionLegSessionHandle => {
+        const backends = deps.createSessionBackends(source, control);
+        return createExecutionLegSessionHandle({
+          source,
+          executor,
+          openExactSession: backends.openExactSession,
+          onClose: backends.close,
+        });
+      };
     },
     createSimulator(replayUrl?: string) {
       if (replayUrl !== undefined && (!input.dryRun || new URL(replayUrl).hostname !== "127.0.0.1")) {
