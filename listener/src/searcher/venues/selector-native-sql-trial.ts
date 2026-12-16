@@ -15,13 +15,15 @@ import {validateSqlExecutionParamHints,type SqlRecipeParamHints} from './selecto
 import {contradictedCommittedRoute} from './selector-native-sql-param-guard.js';
 import type {AllowedTaxonomy} from './route-leg-adapter.js';
 import {selectorSourceParameters} from './selector-source-parameters.js';
+import {attachLiveCandidateExecutionOptimization,type LiveCandidateExecutionOptimization} from './declarative-immutable-topology.js';
 
 type Data=Record<string,any>;
 type Edge=SqlLiveEdgeCoordinates & {readonly executionParamEvidence?:unknown};
 type Input={readonly definition:SelectorNativeExecutionDefinition;readonly edge:Edge;readonly source:CanonicalSource;
   readonly executor:string;readonly transactionOrigin:string;readonly executionRoundingRawUnits?:bigint;
   readonly sourceIdentity?:SelectorSourceIdentity;readonly programKey?:string;
-  readonly bindingStore?:SelectorProgramBindingStore;readonly ignoreBindingCache?:boolean};
+  readonly bindingStore?:SelectorProgramBindingStore;readonly ignoreBindingCache?:boolean;
+  readonly liveOptimization?:LiveCandidateExecutionOptimization};
 export type SqlQuoteTrialLeg=Readonly<{kind:'sql-quote-trial';programKey:string;leg:RuntimeAmountLeg;
   tokenIn:string;tokenOut:string;poolNamespace:string|null;direction:string;taxonomy:Readonly<AllowedTaxonomy>}>;
 export type SqlQuoteTrialResult={legs:readonly SqlQuoteTrialLeg[];issues:readonly string[];complete:boolean};
@@ -133,6 +135,9 @@ function build(input:Input,p:SelectorNativeProgram,h?:SqlRecipeParamHints,identi
     executionPolicy:{executionRoundingRawUnits:input.executionRoundingRawUnits??MAX_EXECUTION_ROUNDING_RAW_UNITS},binding:strictBinding(binding,'binding')};
   const candidateAst=projection.stateBinding?.candidate;
   const candidate=candidateAst?r.values.evaluate(candidateAst,seed):{target,scope};
+  if(input.liveOptimization&&candidate&&typeof candidate==='object'){
+    attachLiveCandidateExecutionOptimization(candidate,input.liveOptimization);
+  }
   const ctx={...seed,candidate};
   const descriptor=lazyFields(shape,x=>r.resources.evaluate(x,ctx));
   // The ordinary Family completed descriptor inherits the call target from

@@ -2135,6 +2135,7 @@ test("Commit 3 replacement lanes: RFC-4122 wire UUID domain isolation, same-sign
       signerPrivateKey: wallet.privateKey,
       executorAddress: EXECUTOR,
       creditLiveMarkerPath: MISSING_CREDIT_MARKER,
+      stateStreamMaxSameSnapshotUpgrades: 8,
       getCurrentHead: () => head,
       transport: {
         async sendToBuilder(builder, bundle, _w, _s, obs) {
@@ -4283,7 +4284,8 @@ test("LIVE-MODE P0 regression: EthSimulateV1Simulator with chainExecutorRuntimeC
     },
   });
   assert.equal(report.outcome, "profitable_opportunity");
-  assert.deepEqual(dispatchOrder, ["batch", "first-wave", "batch", "wave2"]);
+  // Astra Fix #3: coarse lowering runs FIRST after Wave 1 and skips redundant refineBatch once lowered Wave 2 dispatches.
+  assert.deepEqual(dispatchOrder, ["batch", "first-wave", "wave2"]);
   assert.deepEqual(report.diagnostics?.coarseAmountsByCycle, [1]);
   assert.equal(report.diagnostics?.coarseWinnerEnumRank, 1);
   assert.equal(dispatchedWaves.length, 2, "1-RTT Wave 1 fires immediately after batch, then lowered Wave 2 upgrades bid when >=90ms remain");
@@ -4510,4 +4512,632 @@ test("BuilderBundleExecutor rotates wire replacementUuid generation after eth_ca
   });
   assert.equal(sub2.accepted, true);
   assert.notEqual(sub2.wireReplacementUuid, firstWireUuid, "reopened slot after cancel must derive a fresh wire UUID");
+});
+
+test("Astra Fix #1: strict (epoch,seq,wave) ordering, pinned-venue authoritative invalidation (Route A 980 protected vs block 26640894 downward reprice 4863->4545), equal-bid gas cut, anti-churn cap, explicit withdrawal cancel & delayed-ACK anti-resurrection, and public-atomic parity", async () => {
+  const venueA = "quote:0x000000000000000000000000000000000000aaa1";
+  const venueB = "quote:0x000000000000000000000000000000000000bbb2";
+  const dryExec = new BuilderBundleExecutor({
+    bundleMode: "state-stream-atomic",
+    builderNames: "bombora,titan",
+    dryRun: true,
+    stateStreamMinBidStepBps: 500, // 5%
+    stateStreamMinBidStepWei: 5_000_000_000_000n,
+    stateStreamMaxReplacementsPerBlock: 4,
+    stateStreamMaxSameSnapshotUpgrades: 1,
+  });
+
+  const mkReq = (overrides: Partial<Parameters<BuilderBundleExecutor["submitStateStreamBundle"]>[0]> & {
+    signalId: string;
+    coinbaseBidWei: bigint;
+    wave: 1 | 2;
+  }) => {
+    const baseGas = overrides.expectedBaseGasCostWei ?? 20_000_000_000_000n;
+    const net = overrides.expectedNetProfitWei ?? 30_000_000_000_000n;
+    const gross = overrides.expectedGrossProfitWeth ?? overrides.coinbaseBidWei + baseGas + net;
+    return {
+      signedArbRawTx: "0x",
+      targetBlock: 26_640_894,
+      replacementUuid: "state-stream:bombora:26640894",
+      streamName: "bombora",
+      expectedGrossProfitWeth: gross,
+      expectedBaseGasCostWei: baseGas,
+      expectedNetProfitWei: net,
+      gasUsed: 439_106n,
+      edgeIds: ["e1"],
+      amountInWeth: E18,
+      evalMs: 12,
+      ...overrides,
+    };
+  };
+
+  // 1. Submit Route A on seq=10, epoch=1, pinned to venueA=digA1, bid=4,863 uETH, gas=439,106
+  const sig10 = ethers.id("b26640894:seq10");
+  const r10 = await dryExec.submitStateStreamBundle(
+    mkReq({
+      signalId: sig10,
+      connectionEpoch: 1,
+      snapshotSeq: 10,
+      coinbaseBidWei: 4_863_000_000_000_000n,
+      expectedBaseGasCostWei: 25_000_000_000_000n,
+      gasUsed: 439_106n,
+      pinnedVenueDigests: { [venueA]: "digA1" },
+      currentVenueDigests: { [venueA]: "digA1", [venueB]: "digB1" },
+      wave: 1,
+    }),
+  );
+  assert.equal(r10.accepted, true);
+
+  // 2. Older snapshotSeq (seq=9) and older epoch (epoch=0) MUST be rejected as stale_state_stream_snapshot
+  const staleSeq = await dryExec.submitStateStreamBundle(
+    mkReq({
+      signalId: ethers.id("b26640894:seq9"),
+      connectionEpoch: 1,
+      snapshotSeq: 9,
+      coinbaseBidWei: 9_000_000_000_000_000n,
+      pinnedVenueDigests: { [venueA]: "digA0" },
+      currentVenueDigests: { [venueA]: "digA0" },
+      wave: 2,
+    }),
+  );
+  assert.equal(staleSeq.accepted, false);
+  assert.equal(staleSeq.rejectedReason, "stale_state_stream_snapshot");
+
+  const staleEpoch = await dryExec.submitStateStreamBundle(
+    mkReq({
+      signalId: ethers.id("b26640894:epoch0"),
+      connectionEpoch: 0,
+      snapshotSeq: 99,
+      coinbaseBidWei: 9_000_000_000_000_000n,
+      wave: 1,
+    }),
+  );
+  assert.equal(staleEpoch.accepted, false);
+  assert.equal(staleEpoch.rejectedReason, "stale_state_stream_snapshot");
+
+  // 3. Same-snapshot equal bid + trivial 100 gas diff -> rejected; material gas cut (439k -> 204k) -> accepted ONCE; 2nd upgrade hits cap
+  const trivialGas = await dryExec.submitStateStreamBundle(
+    mkReq({
+      signalId: sig10,
+      connectionEpoch: 1,
+      snapshotSeq: 10,
+      coinbaseBidWei: 4_863_000_000_000_000n,
+      expectedBaseGasCostWei: 25_000_000_000_000n,
+      gasUsed: 439_006n,
+      pinnedVenueDigests: { [venueA]: "digA1" },
+      currentVenueDigests: { [venueA]: "digA1", [venueB]: "digB1" },
+      wave: 2,
+    }),
+  );
+  assert.equal(trivialGas.accepted, false);
+  assert.equal(trivialGas.rejectedReason, "non_improving_replacement_bid");
+
+  const loweredSameBid = await dryExec.submitStateStreamBundle(
+    mkReq({
+      signalId: sig10,
+      connectionEpoch: 1,
+      snapshotSeq: 10,
+      coinbaseBidWei: 4_863_000_000_000_000n,
+      expectedBaseGasCostWei: 12_000_000_000_000n,
+      gasUsed: 204_249n,
+      pinnedVenueDigests: { [venueA]: "digA1" },
+      currentVenueDigests: { [venueA]: "digA1", [venueB]: "digB1" },
+      wave: 2,
+    }),
+  );
+  assert.equal(loweredSameBid.accepted, true, "equal bid with material 53% gas cut must be accepted");
+
+  const secondSameSnapUpgrade = await dryExec.submitStateStreamBundle(
+    mkReq({
+      signalId: sig10,
+      connectionEpoch: 1,
+      snapshotSeq: 10,
+      coinbaseBidWei: 4_864_000_000_000_000n,
+      expectedBaseGasCostWei: 12_000_000_000_000n,
+      gasUsed: 200_000n,
+      pinnedVenueDigests: { [venueA]: "digA1" },
+      currentVenueDigests: { [venueA]: "digA1", [venueB]: "digB1" },
+      wave: 2,
+    }),
+  );
+  assert.equal(secondSameSnapUpgrade.accepted, false);
+  assert.equal(secondSameSnapUpgrade.rejectedReason, "state_stream_same_snapshot_upgrade_limit");
+
+  // 4. Astra Route A vs Route B counterexample: unrelated venueB mutates while venueA stays digA1 -> Route B (bid=2,950 uETH) MUST NOT downgrade valid Route A (4,863 uETH)!
+  const unrelatedRouteB = await dryExec.submitStateStreamBundle(
+    mkReq({
+      signalId: ethers.id("b26640894:seq11:routeB"),
+      connectionEpoch: 1,
+      snapshotSeq: 11,
+      coinbaseBidWei: 2_950_000_000_000_000n,
+      pinnedVenueDigests: { [venueB]: "digB2" },
+      currentVenueDigests: { [venueA]: "digA1", [venueB]: "digB2" },
+      wave: 1,
+    }),
+  );
+  assert.equal(unrelatedRouteB.accepted, false, "unrelated venue mutation must never downgrade still-valid Route A");
+  assert.equal(unrelatedRouteB.rejectedReason, "state_stream_bid_below_step_threshold");
+
+  // 5. Block 26640894 downward reprice: venueA mutates (digA1 -> digA2) -> 4,545 uETH (-6.5%) ACCEPTED!
+  const mutatedDownward = await dryExec.submitStateStreamBundle(
+    mkReq({
+      signalId: ethers.id("b26640894:seq12:reprice"),
+      connectionEpoch: 1,
+      snapshotSeq: 12,
+      coinbaseBidWei: 4_545_000_000_000_000n,
+      expectedBaseGasCostWei: 12_000_000_000_000n,
+      gasUsed: 204_249n,
+      pinnedVenueDigests: { [venueA]: "digA2" },
+      currentVenueDigests: { [venueA]: "digA2", [venueB]: "digB2" },
+      wave: 1,
+    }),
+  );
+  assert.equal(mutatedDownward.accepted, true, "mutated pinned venue must allow downward reprice (4863 -> 4545 uETH)");
+
+  // 6. Anti-churn per-block replacement cap (max=4; currently at count=1)
+  for (let i = 0; i < 3; i++) {
+    const dig = `digA${3 + i}`;
+    const bid = 4_000_000_000_000_000n - BigInt(i) * 500_000_000_000_000n;
+    const res = await dryExec.submitStateStreamBundle(
+      mkReq({
+        signalId: ethers.id(`b26640894:cap:${i}`),
+        connectionEpoch: 1,
+        snapshotSeq: 13 + i,
+        coinbaseBidWei: bid,
+        pinnedVenueDigests: { [venueA]: dig },
+        currentVenueDigests: { [venueA]: dig },
+        wave: 1,
+      }),
+    );
+    assert.equal(res.accepted, true, `replacement #${i + 2} within per-block cap must succeed`);
+  }
+  const overCap = await dryExec.submitStateStreamBundle(
+    mkReq({
+      signalId: ethers.id("b26640894:cap:overflow"),
+      connectionEpoch: 1,
+      snapshotSeq: 16,
+      coinbaseBidWei: 2_000_000_000_000_000n,
+      pinnedVenueDigests: { [venueA]: "digA99" },
+      currentVenueDigests: { [venueA]: "digA99" },
+      wave: 1,
+    }),
+  );
+  assert.equal(overCap.accepted, false);
+  assert.equal(overCap.rejectedReason, "state_stream_replacement_cap_reached");
+
+  // 7. Live mode: (a) downward reprice passes checkTaskBeforeDequeue on SAME wireUuid,
+  //    (b) explicit withdrawal invalidation dispatches cancelAtBuilder, retains ordering, blocks delayed ACK resurrection & older waves, and allows fresh lower wave on fresh wireUuid
+  const liveWallet = new ethers.Wallet("0x" + "66".repeat(32));
+  const signArb = async (nonce: number, suffix: string) =>
+    liveWallet.signTransaction({
+      type: 2,
+      chainId: 1,
+      to: EXECUTOR,
+      value: 0n,
+      gasLimit: 250_000n,
+      maxFeePerGas: 2_000_000_000n,
+      maxPriorityFeePerGas: 0n,
+      nonce,
+      data: `0x061cf194${suffix}`,
+    });
+  const rawA = await signArb(1, "aa");
+  const rawB = await signArb(1, "bb");
+  const rawC = await signArb(1, "cc");
+  const rawD = await signArb(1, "dd");
+
+  const prevPath = process.env.SEARCHER_LIVE_SESSION_PATH;
+  const prevId = process.env.SEARCHER_LIVE_SESSION_ID;
+  const permitDir = mkdtempSync(join(process.cwd(), ".astra-fix1-test."));
+  const permitPath = join(permitDir, "permit.json");
+  try {
+    chmodSync(permitDir, 0o700);
+    const now = Date.now();
+    writeFileSync(
+      permitPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        runId: "astra-fix1-run",
+        mode: "backrun",
+        profitMode: "positive-ev",
+        wallet: liveWallet.address,
+        executor: EXECUTOR,
+        chainId: 1,
+        status: "active",
+        firstTargetBlock: 26_640_894,
+        lastTargetBlock: 26_640_900,
+        maxBlocks: 7,
+        startedAtMs: now - 1000,
+        deadlineAtMs: now + 60_000,
+        validUntilMs: now + 20_000,
+        baselineBalanceWei: "100000000000000000",
+        minimumBalanceWei: "80000000000000000",
+        maxWalletWei: "200000000000000000",
+      }),
+      { mode: 0o600 },
+    );
+    chmodSync(permitPath, 0o600);
+    process.env.SEARCHER_LIVE_SESSION_PATH = permitPath;
+    process.env.SEARCHER_LIVE_SESSION_ID = "astra-fix1-run";
+
+    const sentBundles: Array<{ wireUuid: string; txHash: string }> = [];
+    const cancelledUuids: string[] = [];
+    let holdSendResolve: (() => void) | undefined;
+    let holdNextSend = false;
+
+    const liveExec = new BuilderBundleExecutor({
+      bundleMode: "state-stream-atomic",
+      builderNames: "bombora",
+      dryRun: false,
+      allowLiveSubmission: true,
+      signerPrivateKey: liveWallet.privateKey,
+      executorAddress: EXECUTOR,
+      creditLiveMarkerPath: MISSING_CREDIT_MARKER,
+      stateStreamMinBidStepBps: 500,
+      stateStreamMinBidStepWei: 5_000_000_000_000n,
+      transport: {
+        async sendToBuilder(builder, bundle, _w, _s, obs) {
+          obs.beforeSend?.();
+          obs.onDispatch?.();
+          sentBundles.push({ wireUuid: bundle.replacementUuid ?? "", txHash: obs.txHash });
+          if (holdNextSend) {
+            holdNextSend = false;
+            await new Promise<void>((r) => { holdSendResolve = r; });
+          }
+          return { builder: builder.name, accepted: true, bundleHash: "0x" + "ab".repeat(32) };
+        },
+        async cancelAtBuilder(_builder, wireUuid) {
+          cancelledUuids.push(wireUuid);
+          return true;
+        },
+      },
+    });
+
+    // (a) Initial live submission + downward reprice after venueA mutates MUST reuse same wireUuid and deliver on wire (not dropped by checkTaskBeforeDequeue)
+    const live1 = await liveExec.submitStateStreamBundle(
+      mkReq({
+        signalId: ethers.id("live:seq1"),
+        signedArbRawTx: rawA,
+        connectionEpoch: 1,
+        snapshotSeq: 1,
+        coinbaseBidWei: 4_863_000_000_000_000n,
+        pinnedVenueDigests: { [venueA]: "dig1" },
+        currentVenueDigests: { [venueA]: "dig1" },
+        wave: 1,
+      }),
+    );
+    assert.equal(live1.accepted, true);
+    const live2 = await liveExec.submitStateStreamBundle(
+      mkReq({
+        signalId: ethers.id("live:seq2"),
+        signedArbRawTx: rawB,
+        connectionEpoch: 1,
+        snapshotSeq: 2,
+        coinbaseBidWei: 4_545_000_000_000_000n,
+        gasUsed: 204_249n,
+        pinnedVenueDigests: { [venueA]: "dig2" },
+        currentVenueDigests: { [venueA]: "dig2" },
+        wave: 1,
+      }),
+    );
+    assert.equal(live2.accepted, true, "live downward reprice must pass checkTaskBeforeDequeue and deliver on wire");
+    assert.equal(live2.wireReplacementUuid, live1.wireReplacementUuid, "in-place reprice must preserve builder replacementUuid");
+    assert.equal(sentBundles.length, 2);
+
+    // (b) Hold rev 3 in-flight, trigger explicit withdrawal invalidation -> remote cancel fires,
+    //     then delayed ACK resolves -> older seq=3 Wave 2 STILL rejected, fresh seq=4 lower bid succeeds on fresh wireUuid!
+    holdNextSend = true;
+    const live3Promise = liveExec.submitStateStreamBundle(
+      mkReq({
+        signalId: ethers.id("live:seq3"),
+        signedArbRawTx: rawC,
+        connectionEpoch: 1,
+        snapshotSeq: 3,
+        coinbaseBidWei: 4_100_000_000_000_000n,
+        pinnedVenueDigests: { [venueA]: "dig3" },
+        currentVenueDigests: { [venueA]: "dig3" },
+        wave: 1,
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    const invalidated = await liveExec.invalidateActiveStateStreamBundleIfNeeded((active) =>
+      active.pinnedVenueDigests && active.pinnedVenueDigests[venueA] ? "quote_withdrawn" : null,
+    );
+    assert.equal(invalidated, true);
+    assert.equal(cancelledUuids.length, 1);
+    assert.equal(cancelledUuids[0], live1.wireReplacementUuid);
+
+    // Resolve delayed ACK from rev 3 AFTER invalidation
+    holdSendResolve?.();
+    await live3Promise;
+
+    // Older Wave 2 from invalidated seq=3 MUST be rejected (no resurrection!)
+    const staleAfterInvalidate = await liveExec.submitStateStreamBundle(
+      mkReq({
+        signalId: ethers.id("live:seq3"),
+        signedArbRawTx: rawD,
+        connectionEpoch: 1,
+        snapshotSeq: 3,
+        coinbaseBidWei: 9_000_000_000_000_000n,
+        pinnedVenueDigests: { [venueA]: "dig3" },
+        currentVenueDigests: { [venueA]: "dig3" },
+        wave: 2,
+      }),
+    );
+    assert.equal(staleAfterInvalidate.accepted, false);
+    assert.equal(staleAfterInvalidate.rejectedReason, "stale_state_stream_snapshot");
+
+    // Newer fresh seq=4 with LOWER bid (1,200 uETH < dead 4,100 uETH) MUST succeed on fresh rotated wireUuid!
+    const freshAfterInvalidate = await liveExec.submitStateStreamBundle(
+      mkReq({
+        signalId: ethers.id("live:seq4"),
+        signedArbRawTx: rawD,
+        connectionEpoch: 1,
+        snapshotSeq: 4,
+        coinbaseBidWei: 1_200_000_000_000_000n,
+        pinnedVenueDigests: { [venueA]: "dig4" },
+        currentVenueDigests: { [venueA]: "dig4" },
+        wave: 1,
+      }),
+    );
+    assert.equal(freshAfterInvalidate.accepted, true, "fresh post-invalidation revision must not inherit dead high-water bid");
+    assert.notEqual(freshAfterInvalidate.wireReplacementUuid, live1.wireReplacementUuid);
+  } finally {
+    if (prevPath === undefined) delete process.env.SEARCHER_LIVE_SESSION_PATH;
+    else process.env.SEARCHER_LIVE_SESSION_PATH = prevPath;
+    if (prevId === undefined) delete process.env.SEARCHER_LIVE_SESSION_ID;
+    else process.env.SEARCHER_LIVE_SESSION_ID = prevId;
+    rmSync(permitDir, { recursive: true, force: true });
+  }
+
+  // 8. `public-atomic` parity: preserves strict upward +step policy even when venue digests differ
+  const publicExec = new BuilderBundleExecutor({
+    bundleMode: "public-atomic",
+    builderNames: "titan",
+    dryRun: true,
+    stateStreamMinBidStepBps: 500,
+    stateStreamMinBidStepWei: 5_000_000_000_000n,
+  });
+  const pubWaveBase = {
+    victimTxHash: ethers.id("pub:1"),
+    victimSource: "public-atomic" as const,
+    prefixTxCount: 0,
+    targetBlock: 26_640_894,
+    replacementUuid: "public-atomic:26640894",
+    edgeIds: ["e1"],
+    amountInWeth: E18,
+    profitToken: ADDR.WETH,
+    expectedGrossProfitWeth: 5_000_000_000_000_000n,
+    expectedBaseGasCostWei: 100_000_000_000_000n,
+    coinbaseBidWei: 4_800_000_000_000_000n,
+    expectedNetProfitWei: 100_000_000_000_000n,
+    gasUsed: 250_000n,
+    bribeMode: "coinbase-transfer" as const,
+    executeCalldataHex: "0x061cf19405",
+    wave: 1 as const,
+    evalMs: 10,
+    checkQuoteValidity: () => null,
+  };
+  const pub1 = await publicExec.submitStateStreamWave(pubWaveBase as never, {
+    pinnedVenueDigests: { [venueA]: "d1" },
+    currentVenueDigests: { [venueA]: "d1" },
+  });
+  assert.equal(pub1.accepted, true);
+  const pub2 = await publicExec.submitStateStreamWave(
+    {
+      ...pubWaveBase,
+      victimTxHash: ethers.id("pub:2"),
+      coinbaseBidWei: 4_000_000_000_000_000n,
+      expectedGrossProfitWeth: 4_200_000_000_000_000n,
+    } as never,
+    {
+      pinnedVenueDigests: { [venueA]: "d2" },
+      currentVenueDigests: { [venueA]: "d2" },
+    },
+  );
+  assert.equal(pub2.accepted, false, "public-atomic must retain monotonic upward-step replacement policy");
+  assert.equal(pub2.rejectedReason, "state_stream_bid_below_step_threshold");
+});
+
+test("Astra Fix #3: State-Stream Wave 2 prioritizes coarse Tier-1 lowering BEFORE refineBatch inside 280ms hard budget and falls back to refineBatch only when lowering does not dispatch", async () => {
+  const graph = new BackrunOverlayGraph({ hopTokensPerStep: 0 });
+  const eUniWethToUsdc = makeSwapEdge("fix3-uni-weth-usdc", POOL_UNI, ADDR.WETH, ADDR.USDC);
+  const eBaseUsdcToWeth = makeSwapEdge("fix3-base-usdc-weth", POOL_BASE_BACK, ADDR.USDC, ADDR.WETH);
+  const ePropUsdcToWeth = makeSwapEdge("fix3-prop-usdc-weth", POOL_TEMPEST, ADDR.USDC, ADDR.WETH);
+  graph.applyPricing(
+    makePricingPublication(
+      SAMPLE_HEAD.number,
+      SAMPLE_HEAD.hash,
+      Object.freeze([eUniWethToUsdc, eBaseUsdcToWeth, ePropUsdcToWeth]),
+      [
+        [eUniWethToUsdc.canonicalEdgeId as string, E18, 3_000_000_000n],
+        [eBaseUsdcToWeth.canonicalEdgeId as string, 3_000_000_000n, 999_000_000_000_000_000n],
+      ],
+    ) as never,
+  );
+  const stateDiff: SanitizedStateDiffOverrides = {
+    [ORACLE_DA7]: { ["0x" + "2".repeat(64)]: "0x" + "b".repeat(64) },
+  };
+
+  // Case A: lowering succeeds (439k -> 204k gas) -> coarse standalone + lowering runs FIRST, refineBatch skipped!
+  const callOrderA: string[] = [];
+  let batchCallsA = 0;
+  const mockCompilerA: BackrunRouteCompiler = {
+    executorAddress: EXECUTOR,
+    ownerAddress: OWNER,
+    preferRawEntry: true,
+    supportedFundingTokens: [ADDR.WETH],
+    simulator: {
+      simulateStartupPrefixBatch: async (inputs: readonly unknown[]) =>
+        inputs.map(() => ({
+          kind: "success" as const,
+          returnData: "0x",
+          gasUsed: 120_000n,
+          targetBlock: SAMPLE_HEAD.number + 1,
+          scriptHash: "0x" + "11".repeat(32),
+          inputFundingMode: "native-prefix" as const,
+          receipts: [{ amountIn: 3_000_000_000n, amountOut: 1_020_000_000_000_000_000n }],
+        })),
+      simulateBatch: async (plans: readonly unknown[]) => {
+        batchCallsA++;
+        callOrderA.push(batchCallsA === 1 ? "coarseBatch" : "refineBatch");
+        return plans.map(() => ({
+          success: true,
+          profitToken: ADDR.WETH,
+          preProfitTokenBalance: 2n * E18,
+          grossProfit: 5_000_000_000_000_000n,
+          netProfit: 5_000_000_000_000_000n,
+          gasUsed: 439_106n,
+          calldata: "0x061cf19405",
+          scriptHex: "0x05",
+        }));
+      },
+      simulate: async () => {
+        callOrderA.push("standalone");
+        return {
+          success: true,
+          profitToken: ADDR.WETH,
+          preProfitTokenBalance: 2n * E18,
+          grossProfit: 5_000_000_000_000_000n,
+          netProfit: 5_000_000_000_000_000n,
+          gasUsed: 439_106n,
+          calldata: "0x061cf19405",
+          scriptHex: "0x05",
+        };
+      },
+      tryLowerProfitablePlan: async (_plan: unknown, original: Record<string, unknown>) => {
+        callOrderA.push("lower");
+        return {
+          ...original,
+          gasUsed: 204_249n,
+          lowered: true,
+          loweringReceipt: {
+            mode: "single-lowered",
+            originalGasUsed: 439_106n,
+            loweredGasUsed: 204_249n,
+            savedGas: 234_857n,
+          },
+        };
+      },
+    } as unknown as EthSimulateV1Simulator,
+    compileStartupPrefixInput: () => ({ amount: 20_000_000_000_000_000n, legs: [] }),
+    resolveCycleFlashRotations: (edgeIds) => [
+      { rotatedEdgeIds: edgeIds, flashToken: ADDR.WETH, maxFlashAmount: 10n * E18, maxFlashAmountWeth: 10n * E18 },
+    ],
+    compileCycleExecution: ({ edgeIds, amountInWeth }) => ({
+      executeCalldataHex: "0x061cf19405",
+      profitToken: ADDR.WETH,
+      rotatedEdgeIds: edgeIds,
+      maxFlashAmount: 10n * E18,
+      maxFlashAmountWeth: 10n * E18,
+      plan: {
+        root: { adapterId: "mock", target: EXECUTOR, tokenIn: ADDR.WETH, tokenOut: ADDR.WETH, amount: amountInWeth, params: {}, children: [] },
+        netProfit: 0n,
+        profitToken: ADDR.WETH,
+        flashAmount: amountInWeth,
+        templateName: "mock",
+      },
+    }),
+  };
+
+  const evaluatorA = new VictimOverlayEvaluator({
+    getOwnerAvailableEthWei: () => 100n * 10n ** 18n,
+    rpc: {
+      postSingle: async () => { throw new Error("unexpected R1"); },
+      postBatch: async () => { throw new Error("unexpected R1"); },
+    },
+    graph,
+    classifyVictimLogs: () => ({ triggeredEdgeIds: [], directPhysicalEdgeIds: [], dependencyEdgeIds: [] }),
+    standingMarkerPath: MISSING_CREDIT_MARKER,
+    routeCompiler: mockCompilerA,
+    enableWave2Refine: true,
+  });
+
+  const wavesA: BackrunEvaluatedWave[] = [];
+  const reportA = await evaluatorA.evaluateStateOverride({
+    streamName: "bombora",
+    snapshotSeq: 101,
+    head: SAMPLE_HEAD,
+    stateDiff,
+    pricedEdgeIds: [ePropUsdcToWeth.id],
+    evalBudgetMs: 280,
+    onWaveReady: (w) => { wavesA.push(w); },
+  });
+  assert.equal(reportA.outcome, "profitable_opportunity");
+  assert.deepEqual(callOrderA, ["coarseBatch", "standalone", "lower"], "coarse lowering MUST run first and skip redundant refineBatch once lowered Wave 2 dispatches");
+  assert.equal(wavesA.length, 2);
+  assert.equal(wavesA[0]!.wave, 1);
+  assert.equal(wavesA[1]!.wave, 2);
+  assert.ok(
+    wavesA[1]!.gasUsed < wavesA[0]!.gasUsed - 200_000n,
+    `expected lowered Wave 2 gas (${wavesA[1]!.gasUsed}) to save >200k over Wave 1 (${wavesA[0]!.gasUsed})`,
+  );
+  assert.ok(wavesA[1]!.coinbaseBidWei >= wavesA[0]!.coinbaseBidWei);
+
+  // Case B: lowering cannot lower (returns original unlowered) -> falls back to refineBatch when >= 90ms remain
+  const callOrderB: string[] = [];
+  let batchCallsB = 0;
+  const mockCompilerB: BackrunRouteCompiler = {
+    ...mockCompilerA,
+    simulator: {
+      ...(mockCompilerA.simulator as unknown as Record<string, unknown>),
+      simulateBatch: async (plans: readonly unknown[]) => {
+        batchCallsB++;
+        callOrderB.push(batchCallsB === 1 ? "coarseBatch" : "refineBatch");
+        const gross = batchCallsB === 1 ? 5_000_000_000_000_000n : 6_200_000_000_000_000n;
+        return plans.map(() => ({
+          success: true,
+          profitToken: ADDR.WETH,
+          preProfitTokenBalance: 2n * E18,
+          grossProfit: gross,
+          netProfit: gross,
+          gasUsed: 400_000n,
+          calldata: "0x061cf19405",
+          scriptHex: "0x05",
+        }));
+      },
+      simulate: async () => {
+        callOrderB.push("standalone");
+        return {
+          success: true,
+          profitToken: ADDR.WETH,
+          preProfitTokenBalance: 2n * E18,
+          grossProfit: 5_000_000_000_000_000n,
+          netProfit: 5_000_000_000_000_000n,
+          gasUsed: 400_000n,
+          calldata: "0x061cf19405",
+          scriptHex: "0x05",
+        };
+      },
+      tryLowerProfitablePlan: async (_plan: unknown, original: unknown) => {
+        callOrderB.push("lower");
+        return original; // not lowered
+      },
+    } as unknown as EthSimulateV1Simulator,
+  };
+  const evaluatorB = new VictimOverlayEvaluator({
+    getOwnerAvailableEthWei: () => 100n * 10n ** 18n,
+    rpc: {
+      postSingle: async () => { throw new Error("unexpected R1"); },
+      postBatch: async () => { throw new Error("unexpected R1"); },
+    },
+    graph,
+    classifyVictimLogs: () => ({ triggeredEdgeIds: [], directPhysicalEdgeIds: [], dependencyEdgeIds: [] }),
+    standingMarkerPath: MISSING_CREDIT_MARKER,
+    routeCompiler: mockCompilerB,
+    enableWave2Refine: true,
+  });
+  const wavesB: BackrunEvaluatedWave[] = [];
+  await evaluatorB.evaluateStateOverride({
+    streamName: "bombora",
+    snapshotSeq: 102,
+    head: SAMPLE_HEAD,
+    stateDiff,
+    pricedEdgeIds: [ePropUsdcToWeth.id],
+    evalBudgetMs: 280,
+    onWaveReady: (w) => { wavesB.push(w); },
+  });
+  assert.deepEqual(callOrderB, ["coarseBatch", "standalone", "lower", "refineBatch"], "refineBatch must run as fallback after unlowered coarse check when >= 90ms remain");
+  assert.equal(wavesB.length, 2);
+  assert.equal(wavesB[1]!.wave, 2);
+  assert.ok(wavesB[1]!.coinbaseBidWei > wavesB[0]!.coinbaseBidWei);
 });

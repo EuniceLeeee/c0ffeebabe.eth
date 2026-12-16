@@ -245,3 +245,187 @@ test("createSelectorCurrentSourceRouteCache reuses immutable independentIdentity
   assert.equal(r2.alternatives.length, 1);
   assert.equal(rpcCount, firstCount);
 });
+
+test("Astra Selective Fix #2: compileSqlTrialLegs with streamlineExactClearApproval removes redundant approve(0)+allowance() on WETH 0xdf791e50 while preserving USDT 0->amt->0 and boundary checks, and route cache isolates liveOptimization flags", async () => {
+  const { compileSqlTrialLegs } = await import("../venues/selector-native-sql-trial.js");
+  const { def } = loadDef("df791e50");
+  const WETH = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+  const SYN_ETH = "0x0000000000000000000000000000000000005e71";
+  const SYNTH_POOL = "0x8d6ce71a20420000000000000000000000000001";
+  const wethEdge = {
+    chainId: 1 as const,
+    selector: "0xdf791e50",
+    poolAddress: SYNTH_POOL,
+    tokenIn: WETH,
+    tokenOut: SYN_ETH,
+  };
+  const usdtEdge = {
+    chainId: 1 as const,
+    selector: "0xdf791e50",
+    poolAddress: SYNTH_POOL,
+    tokenIn: USDT,
+    tokenOut: SYN_ETH,
+  };
+  const wethId = issueDirectSelectorSourceIdentity({ definition: def, edge: wethEdge, source: SOURCE });
+  const usdtId = issueDirectSelectorSourceIdentity({ definition: def, edge: usdtEdge, source: SOURCE });
+  assert.equal(wethId.matches.length, 1);
+  assert.equal(usdtId.matches.length, 1);
+
+  const baselineWeth = compileSqlTrialLegs({
+    definition: def,
+    edge: wethEdge,
+    source: SOURCE,
+    executor: EXECUTOR,
+    transactionOrigin: ORIGIN,
+    sourceIdentity: wethId.matches[0]!,
+  });
+  const streamlinedWeth = compileSqlTrialLegs({
+    definition: def,
+    edge: wethEdge,
+    source: SOURCE,
+    executor: EXECUTOR,
+    transactionOrigin: ORIGIN,
+    sourceIdentity: wethId.matches[0]!,
+    liveOptimization: { streamlineExactClearApproval: true },
+  });
+  const streamlinedUsdt = compileSqlTrialLegs({
+    definition: def,
+    edge: usdtEdge,
+    source: SOURCE,
+    executor: EXECUTOR,
+    transactionOrigin: ORIGIN,
+    sourceIdentity: usdtId.matches[0]!,
+    liveOptimization: { streamlineExactClearApproval: true },
+  });
+  assert.equal(baselineWeth.legs.length, 1);
+  assert.equal(streamlinedWeth.legs.length, 1);
+  assert.equal(streamlinedUsdt.legs.length, 1);
+
+  const countProgramCalls = (programHex: string, tokenAddr: string, isFullSpend: boolean) => {
+    const erc20 = new Interface([
+      "function approve(address,uint256) returns (bool)",
+      "function allowance(address,address) view returns (uint256)",
+      "function balanceOf(address) view returns (uint256)",
+    ]);
+    let approves: bigint[] = [];
+    let allowanceReads = 0;
+    let balanceReads = 0;
+    let walletIn = 5000n;
+    let walletOut = 0n;
+    let currentAllowance = 0n;
+    inspectRuntime(programHex, 1000n, {
+      nativeBalance: () => 0n,
+      call(c) {
+        if (c.target.toLowerCase() === SYNTH_POOL && c.data.startsWith("0xdf791e50")) {
+          if (isFullSpend) {
+            walletIn -= 1000n;
+            currentAllowance = currentAllowance >= 1000n ? currentAllowance - 1000n : 0n;
+          }
+          walletOut += 990n;
+          return ABI.encode(["uint256"], [990n]);
+        }
+        const parsed = erc20.parseTransaction({ data: c.data })!;
+        if (parsed.name === "approve") {
+          const amt = BigInt(parsed.args[1]);
+          approves.push(amt);
+          currentAllowance = amt;
+          return toBeHex(1, 32);
+        }
+        if (parsed.name === "allowance") {
+          allowanceReads++;
+          return toBeHex(currentAllowance, 32);
+        }
+        if (parsed.name === "balanceOf") {
+          balanceReads++;
+          return toBeHex(c.target.toLowerCase() === tokenAddr.toLowerCase() ? walletIn : walletOut, 32);
+        }
+        throw new Error(`unexpected call: ${parsed.name}`);
+      },
+    });
+    return { approves, allowanceReads, balanceReads, endingAllowance: currentAllowance };
+  };
+
+  const baseObs = countProgramCalls(baselineWeth.legs[0]!.leg.program, WETH, true);
+  const optWethObs = countProgramCalls(streamlinedWeth.legs[0]!.leg.program, WETH, true);
+  const optUsdtObs = countProgramCalls(streamlinedUsdt.legs[0]!.leg.program, USDT, true);
+
+  // Baseline WETH exact-clear emits 3x approve(0, amt, 0) + 3x allowance() static checks
+  assert.deepEqual(baseObs.approves, [0n, 1000n, 0n]);
+  assert.equal(baseObs.allowanceReads, 3);
+
+  // Streamlined WETH exact-clear emits ONLY 1x approve(amt) + 0x allowance(), ends with 0 allowance,
+  // and keeps all per-leg debit/credit balanceOf boundary checks intact (NO persistentEnsureAllowance, NO boundary elision!)
+  assert.deepEqual(optWethObs.approves, [1000n]);
+  assert.equal(optWethObs.allowanceReads, 0);
+  assert.equal(optWethObs.endingAllowance, 0n);
+  assert.equal(
+    optWethObs.balanceReads,
+    baseObs.balanceReads,
+    "per-leg debit/credit balanceOf boundary checks must stay 100% intact",
+  );
+
+  // Streamlined USDT MUST preserve all 3 approve(0 -> amt -> 0) calls (skipping only redundant allowance() checks)
+  assert.deepEqual(optUsdtObs.approves, [0n, 1000n, 0n]);
+  assert.equal(optUsdtObs.allowanceReads, 0);
+  assert.equal(optUsdtObs.endingAllowance, 0n);
+
+  // Verify createSelectorCurrentSourceRouteCache isolates distinct liveOptimization flag sets
+  // (using catalog-enabled Curve 0x3df02124 so full issueSqlFamilyAlternatives executes end-to-end)
+  const curve = loadDef("3df02124");
+  const prog3 = curve.byId.get("curve-exchange-3coin")!;
+  const curveEdge = { chainId: 1 as const, selector: "0x3df02124", poolAddress: POOL, tokenIn: DAI, tokenOut: WBTC };
+  const iface3 = new Interface(["function coins(uint256) view returns (address)"]);
+  const folded3 = new Map<string, string>([
+    [`${POOL}:${iface3.encodeFunctionData("coins", [0]).toLowerCase()}`, ABI.encode(["address"], [DAI]).toLowerCase()],
+    [`${POOL}:${iface3.encodeFunctionData("coins", [1]).toLowerCase()}`, ABI.encode(["address"], [USDC]).toLowerCase()],
+    [`${POOL}:${iface3.encodeFunctionData("coins", [2]).toLowerCase()}`, ABI.encode(["address"], [WBTC]).toLowerCase()],
+  ]);
+  const cache = createSelectorCurrentSourceRouteCache();
+  const noRpc = async (): Promise<never> => { throw new Error("unexpected RPC"); };
+  const onlyStreamline = await cache({
+    catalog,
+    definition: curve.def,
+    edge: curveEdge,
+    source: SOURCE,
+    executor: EXECUTOR,
+    transactionOrigin: ORIGIN,
+    directExecution: true,
+    programKey: prog3.programKey,
+    read: noRpc,
+    readCode: noRpc,
+    liveOptimization: { foldedStaticCallResults: folded3, streamlineExactClearApproval: true },
+  });
+  const fullLiveOpt = await cache({
+    catalog,
+    definition: curve.def,
+    edge: curveEdge,
+    source: SOURCE,
+    executor: EXECUTOR,
+    transactionOrigin: ORIGIN,
+    directExecution: true,
+    programKey: prog3.programKey,
+    read: noRpc,
+    readCode: noRpc,
+    liveOptimization: {
+      foldedStaticCallResults: folded3,
+      streamlineExactClearApproval: true,
+      persistentEnsureAllowance: true,
+      elideEnclosingFlowBoundaryChecks: true,
+    },
+  });
+  assert.equal(onlyStreamline.alternatives.length, 1, onlyStreamline.issues.join("; "));
+  assert.equal(fullLiveOpt.alternatives.length, 1, fullLiveOpt.issues.join("; "));
+  const progStreamline = onlyStreamline.alternatives[0]!.program;
+  const progFull = fullLiveOpt.alternatives[0]!.program;
+  // Streamline-only keeps per-leg balanceOf boundary checks and approve(amountIn);
+  // full liveOpt elides per-leg balanceOf checks and uses persistentEnsureAllowance (op4).
+  assert.notEqual(
+    progStreamline,
+    progFull,
+    "route cache must isolate distinct liveOptimization flag sets instead of colliding on :opt:",
+  );
+  assert.ok(
+    progFull.length < progStreamline.length,
+    "full liveOpt program must differ from and be smaller than streamline-only program",
+  );
+});

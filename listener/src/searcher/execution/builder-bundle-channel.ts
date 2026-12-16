@@ -88,7 +88,13 @@ export interface BuilderDequeueOptions {
   /** Re-evaluated before signing, after signing, on lane dequeue, and immediately before HTTP wire send. */
   readonly dequeueGuard?: () => string | null;
   readonly streamName?: string;
+  readonly connectionEpoch?: number;
   readonly snapshotSeq?: number;
+  readonly earliestExpiresAtMs?: number;
+  /** Authoritative `venueKey -> inputDigest` subset for the PropAMM venues pinned by this wave's measured route. */
+  readonly pinnedVenueDigests?: Readonly<Record<string, string>>;
+  /** Full `venueKey -> inputDigest` map of the snapshot that produced this wave. */
+  readonly currentVenueDigests?: Readonly<Record<string, string>>;
 }
 
 export type StateStreamWaveTerminalDisposition =
@@ -143,7 +149,11 @@ export interface StateStreamBundleSubmissionRequest {
   readonly liveSession?: BoundedLiveSession;
   readonly dequeueGuard?: () => string | null;
   readonly streamName?: string;
+  readonly connectionEpoch?: number;
   readonly snapshotSeq?: number;
+  readonly earliestExpiresAtMs?: number;
+  readonly pinnedVenueDigests?: Readonly<Record<string, string>>;
+  readonly currentVenueDigests?: Readonly<Record<string, string>>;
   readonly wave: 1 | 2;
   readonly evalMs: number;
   readonly loweredMode?: string;
@@ -201,6 +211,10 @@ export interface BuilderBundleExecutorOptions {
   readonly stateStreamMinBidStepBps?: number;
   /** Minimum absolute bid improvement (wei) for same-block state-stream replacement (default 5e12 wei). */
   readonly stateStreamMinBidStepWei?: bigint;
+  /** Maximum cross-snapshot state-stream replacements per target block to bound builder churn (default 24). */
+  readonly stateStreamMaxReplacementsPerBlock?: number;
+  /** Maximum same-snapshot optimization upgrades after Wave 1 (default 2). */
+  readonly stateStreamMaxSameSnapshotUpgrades?: number;
   readonly shadowLogPath?: string;
   readonly signerPrivateKey?: string;
   readonly executorAddress?: string;
@@ -237,14 +251,28 @@ interface ActiveBundleRecord {
 
 interface ActiveStateStreamRecord {
   readonly signalId: string;
+  readonly streamName?: string;
+  readonly connectionEpoch?: number;
+  readonly snapshotSeq?: number;
+  readonly wave: 1 | 2;
   readonly revision: number;
   readonly targetBlock: number;
   readonly parentBlockHash?: string;
   readonly originHeadNumber?: number;
   readonly replacementUuid: string;
   readonly wireReplacementUuid: string;
+  readonly expectedGrossProfitWeth: bigint;
+  readonly expectedBaseGasCostWei: bigint;
   readonly coinbaseBidWei: bigint;
+  readonly gasUsed: bigint;
+  readonly earliestExpiresAtMs?: number;
   readonly edgeIds: readonly string[];
+  readonly pinnedVenueDigests?: Readonly<Record<string, string>>;
+  readonly sameSnapshotUpgrades: number;
+  readonly blockReplacementCount: number;
+  readonly invalidated: boolean;
+  readonly invalidatedReason?: string;
+  readonly deliveryState: "dry-run" | "in-flight" | "accepted" | "invalidated";
 }
 
 interface EndpointDeliveryOutcome {
@@ -263,6 +291,8 @@ interface QueuedEndpointTask {
   readonly parentBlockHash?: string;
   readonly originHeadNumber?: number;
   readonly coinbaseBidWei: bigint;
+  /** True only when `state-stream-atomic` economic gate explicitly authorized a non-monotonic replacement (equal-bid gas cut or invalidated-prior downward reprice). */
+  readonly allowNonMonotonicBid?: boolean;
   readonly txHash: string;
   readonly payload: BuilderBundlePayload;
   readonly activeSession: BoundedLiveSession | null;
@@ -554,6 +584,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
   private readonly minNetProfitWei: bigint;
   private readonly stateStreamMinBidStepBps: bigint;
   private readonly stateStreamMinBidStepWei: bigint;
+  private readonly stateStreamMaxReplacementsPerBlock: number;
+  private readonly stateStreamMaxSameSnapshotUpgrades: number;
   private readonly creditMarkerPath: string;
   private readonly wallet?: ethers.Wallet;
   private readonly activeBundles = new Map<string, ActiveBundleRecord>();
@@ -633,6 +665,14 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     this.minNetProfitWei = opts.minNetProfitWei ?? 1_000_000_000_000n;
     this.stateStreamMinBidStepBps = BigInt(Math.max(0, Math.floor(opts.stateStreamMinBidStepBps ?? 500)));
     this.stateStreamMinBidStepWei = opts.stateStreamMinBidStepWei ?? 5_000_000_000_000n;
+    this.stateStreamMaxReplacementsPerBlock = Math.max(
+      1,
+      Math.floor(opts.stateStreamMaxReplacementsPerBlock ?? 24),
+    );
+    this.stateStreamMaxSameSnapshotUpgrades = Math.max(
+      0,
+      Math.floor(opts.stateStreamMaxSameSnapshotUpgrades ?? 2),
+    );
     this.creditMarkerPath =
       opts.creditLiveMarkerPath ??
       process.env.SEARCHER_CREDIT_LIVE_MARKER_PATH?.trim() ??
@@ -911,7 +951,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       if (task.revision <= prevEndpoint.revision) {
         return "superseded_by_endpoint_revision";
       }
-      if (task.coinbaseBidWei <= prevEndpoint.coinbaseBidWei) {
+      if (!task.allowNonMonotonicBid && task.coinbaseBidWei <= prevEndpoint.coinbaseBidWei) {
         return "non_improving_endpoint_bid";
       }
     }
@@ -946,10 +986,30 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     if (reason.startsWith("permit_inactive") || reason.startsWith("bounded-live:")) {
       return "dropped_permit_inactive";
     }
-    if (reason === "non_improving_replacement_bid" || reason === "state_stream_bid_below_step_threshold") {
+    if (
+      reason === "non_improving_replacement_bid" ||
+      reason === "state_stream_bid_below_step_threshold" ||
+      reason === "state_stream_same_snapshot_upgrade_limit" ||
+      reason === "state_stream_replacement_cap_reached"
+    ) {
       return "dropped_bid_step";
     }
     return "dropped_pre_wire_guard";
+  }
+
+  private classifyStateStreamGateDisposition(reason: string): StateStreamWaveTerminalDisposition {
+    if (
+      reason === "non_improving_replacement_bid" ||
+      reason === "state_stream_bid_below_step_threshold" ||
+      reason === "state_stream_same_snapshot_upgrade_limit" ||
+      reason === "state_stream_replacement_cap_reached"
+    ) {
+      return "dropped_bid_step";
+    }
+    if (reason.startsWith("stale_")) {
+      return "dropped_stale_head";
+    }
+    return "dropped_economic_gate";
   }
 
   private scheduleEndpointDelivery(input: Omit<QueuedEndpointTask, "resolve" | "enqueuedAtMs">): Promise<EndpointDeliveryOutcome> {
@@ -1748,12 +1808,23 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     return finalizePromise;
   }
 
-  private validateStateStreamEconomicGate(req: StateStreamBundleSubmissionRequest): string | null {
+  private evaluateStateStreamEconomicGate(req: StateStreamBundleSubmissionRequest): {
+    readonly reject: string | null;
+    readonly allowNonMonotonicBid: boolean;
+    readonly isSameSnapshotUpgrade: boolean;
+    readonly isCrossSnapshotReplacement: boolean;
+  } {
+    const reject = (reason: string) => ({
+      reject: reason,
+      allowNonMonotonicBid: false,
+      isSameSnapshotUpgrade: false,
+      isCrossSnapshotReplacement: false,
+    });
     if (!HASH_RE.test(req.signalId)) {
-      return "invalid_signal_id";
+      return reject("invalid_signal_id");
     }
     if (!Number.isSafeInteger(req.targetBlock) || req.targetBlock <= 0) {
-      return "invalid_target_block";
+      return reject("invalid_target_block");
     }
     const headErr = this.checkHeadFreshness(
       req.targetBlock,
@@ -1761,7 +1832,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       req.originHeadNumber,
     );
     if (headErr) {
-      return headErr;
+      return reject(headErr);
     }
     const standingReject = this.checkLiveStandingGuard(
       req.edgeIds,
@@ -1769,35 +1840,179 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       req.leavesStandingPosition,
     );
     if (standingReject) {
-      return standingReject;
+      return reject(standingReject);
     }
     if (req.expectedGrossProfitWeth <= 0n) {
-      return "non_positive_gross_profit";
+      return reject("non_positive_gross_profit");
     }
     if (req.coinbaseBidWei < 0n || req.coinbaseBidWei >= req.expectedGrossProfitWeth) {
-      return "invalid_coinbase_bid";
+      return reject("invalid_coinbase_bid");
     }
     const computedNet =
       req.expectedGrossProfitWeth - req.expectedBaseGasCostWei - req.coinbaseBidWei;
     if (computedNet !== req.expectedNetProfitWei || computedNet < this.minNetProfitWei) {
-      return "net_profit_below_min_threshold";
+      return reject("net_profit_below_min_threshold");
     }
     const prior = this.activeStateStreamBundle;
     if (prior && prior.targetBlock === req.targetBlock) {
-      if (prior.signalId === req.signalId.toLowerCase()) {
-        if (req.coinbaseBidWei <= prior.coinbaseBidWei) {
-          return "non_improving_replacement_bid";
+      const reqSignalLower = req.signalId.toLowerCase();
+      if (this.bundleMode === "public-atomic") {
+        if (prior.signalId === reqSignalLower) {
+          if (req.coinbaseBidWei <= prior.coinbaseBidWei) {
+            return reject("non_improving_replacement_bid");
+          }
+          return {
+            reject: null,
+            allowNonMonotonicBid: false,
+            isSameSnapshotUpgrade: true,
+            isCrossSnapshotReplacement: false,
+          };
         }
-      } else {
         const bpsStep = (prior.coinbaseBidWei * this.stateStreamMinBidStepBps + 9_999n) / 10_000n;
         const step = bpsStep > this.stateStreamMinBidStepWei ? bpsStep : this.stateStreamMinBidStepWei;
         const minRequiredBid = prior.coinbaseBidWei + (step > 0n ? step : 1n);
         if (req.coinbaseBidWei < minRequiredBid) {
-          return "state_stream_bid_below_step_threshold";
+          return reject("state_stream_bid_below_step_threshold");
+        }
+        return {
+          reject: null,
+          allowNonMonotonicBid: false,
+          isSameSnapshotUpgrade: false,
+          isCrossSnapshotReplacement: true,
+        };
+      }
+
+      // 1. Strict (connectionEpoch, snapshotSeq, wave) ordering so older waves never overwrite newer frames.
+      let epochAdvanced = false;
+      if (req.connectionEpoch !== undefined && prior.connectionEpoch !== undefined) {
+        if (req.connectionEpoch < prior.connectionEpoch) {
+          return reject("stale_state_stream_snapshot");
+        }
+        if (req.connectionEpoch > prior.connectionEpoch) {
+          epochAdvanced = true;
         }
       }
+      if (!epochAdvanced && req.snapshotSeq !== undefined && prior.snapshotSeq !== undefined) {
+        if (req.snapshotSeq < prior.snapshotSeq) {
+          return reject("stale_state_stream_snapshot");
+        }
+        if (req.snapshotSeq === prior.snapshotSeq) {
+          if (prior.invalidated) {
+            return reject("stale_state_stream_snapshot");
+          }
+          if (reqSignalLower === prior.signalId && req.wave < prior.wave) {
+            return reject("stale_state_stream_snapshot");
+          }
+        }
+      }
+
+      // 2. Same-snapshot optimization upgrade (strictly higher bid, or equal bid + materially lower gas).
+      if (!epochAdvanced && prior.signalId === reqSignalLower) {
+        if (prior.invalidated) {
+          return reject("stale_state_stream_snapshot");
+        }
+        const bidImproved = req.coinbaseBidWei > prior.coinbaseBidWei;
+        const baseGasSaved =
+          prior.expectedBaseGasCostWei > req.expectedBaseGasCostWei
+            ? prior.expectedBaseGasCostWei - req.expectedBaseGasCostWei
+            : 0n;
+        const gasReducedMaterially =
+          req.coinbaseBidWei === prior.coinbaseBidWei &&
+          req.gasUsed < prior.gasUsed &&
+          req.expectedBaseGasCostWei <= prior.expectedBaseGasCostWei &&
+          (baseGasSaved >= this.stateStreamMinBidStepWei ||
+            (prior.gasUsed - req.gasUsed) * 100n >= prior.gasUsed * 5n);
+        if (!bidImproved && !gasReducedMaterially) {
+          return reject("non_improving_replacement_bid");
+        }
+        if (prior.sameSnapshotUpgrades >= this.stateStreamMaxSameSnapshotUpgrades) {
+          return reject("state_stream_same_snapshot_upgrade_limit");
+        }
+        return {
+          reject: null,
+          allowNonMonotonicBid: !bidImproved,
+          isSameSnapshotUpgrade: true,
+          isCrossSnapshotReplacement: false,
+        };
+      }
+
+      // 3. Different snapshot on the same targetBlock: separate authoritative invalidation from candidate ranking.
+      if (prior.invalidated || epochAdvanced) {
+        // Explicit withdrawal, expiry, disconnect, or epoch reset invalidated the prior bundle;
+        // permit the next fresh valid candidate without inheriting the stale high-water bid.
+        return {
+          reject: null,
+          allowNonMonotonicBid: true,
+          isSameSnapshotUpgrade: false,
+          isCrossSnapshotReplacement: true,
+        };
+      }
+
+      if (prior.blockReplacementCount >= this.stateStreamMaxReplacementsPerBlock) {
+        return reject("state_stream_replacement_cap_reached");
+      }
+
+      const bpsStep = (prior.coinbaseBidWei * this.stateStreamMinBidStepBps + 9_999n) / 10_000n;
+      const rawStep = bpsStep > this.stateStreamMinBidStepWei ? bpsStep : this.stateStreamMinBidStepWei;
+      const step = rawStep > 0n ? rawStep : 1n;
+
+      const pinnedKeys = prior.pinnedVenueDigests ? Object.keys(prior.pinnedVenueDigests) : [];
+      const priorPinnedVenueMutated =
+        pinnedKeys.length > 0 &&
+        req.currentVenueDigests !== undefined &&
+        pinnedKeys.some((vk) => req.currentVenueDigests![vk] !== prior.pinnedVenueDigests![vk]);
+
+      if (!priorPinnedVenueMutated) {
+        // Prior pinned venue(s) did not change (or validity is unknown -> fail-safe):
+        // protect the still-valid prior bundle with competitive upward +step policy.
+        if (req.coinbaseBidWei < prior.coinbaseBidWei + step) {
+          return reject("state_stream_bid_below_step_threshold");
+        }
+        return {
+          reject: null,
+          allowNonMonotonicBid: false,
+          isSameSnapshotUpgrade: false,
+          isCrossSnapshotReplacement: true,
+        };
+      }
+
+      // Prior pinned venue(s) affirmatively mutated in this stream's stateDiff:
+      // allow upward +step, bounded downward reprice (or unaffordable prior bid), or material gas cut.
+      const maxAffordableNewBid =
+        req.expectedGrossProfitWeth - req.expectedBaseGasCostWei - this.minNetProfitWei;
+      const upwardStep = req.coinbaseBidWei >= prior.coinbaseBidWei + step;
+      const downwardReprice =
+        req.coinbaseBidWei + step <= prior.coinbaseBidWei ||
+        maxAffordableNewBid < prior.coinbaseBidWei;
+      const baseGasSaved =
+        prior.expectedBaseGasCostWei > req.expectedBaseGasCostWei
+          ? prior.expectedBaseGasCostWei - req.expectedBaseGasCostWei
+          : 0n;
+      const gasUpgrade =
+        req.coinbaseBidWei >= prior.coinbaseBidWei &&
+        req.gasUsed < prior.gasUsed &&
+        req.expectedBaseGasCostWei <= prior.expectedBaseGasCostWei &&
+        (baseGasSaved >= step || (prior.gasUsed - req.gasUsed) * 100n >= prior.gasUsed * 5n);
+      if (!upwardStep && !downwardReprice && !gasUpgrade) {
+        return reject("state_stream_bid_below_step_threshold");
+      }
+      return {
+        reject: null,
+        allowNonMonotonicBid: req.coinbaseBidWei <= prior.coinbaseBidWei,
+        isSameSnapshotUpgrade: false,
+        isCrossSnapshotReplacement: true,
+      };
     }
-    return null;
+    return {
+      reject: null,
+      allowNonMonotonicBid: false,
+      isSameSnapshotUpgrade: false,
+      isCrossSnapshotReplacement: false,
+    };
+  }
+
+  private validateStateStreamEconomicGate(req: StateStreamBundleSubmissionRequest): string | null {
+    return this.evaluateStateStreamEconomicGate(req).reject;
   }
 
   /**
@@ -1918,6 +2133,12 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         profitToken: wave.profitToken,
         expectedGrossProfitRaw: wave.expectedGrossProfitRaw,
         bribeMode: wave.bribeMode,
+        ...(dequeueOpts?.streamName ? { streamName: dequeueOpts.streamName } : {}),
+        ...(dequeueOpts?.connectionEpoch !== undefined ? { connectionEpoch: dequeueOpts.connectionEpoch } : {}),
+        ...(dequeueOpts?.snapshotSeq !== undefined ? { snapshotSeq: dequeueOpts.snapshotSeq } : {}),
+        ...(dequeueOpts?.earliestExpiresAtMs !== undefined ? { earliestExpiresAtMs: dequeueOpts.earliestExpiresAtMs } : {}),
+        ...(dequeueOpts?.pinnedVenueDigests ? { pinnedVenueDigests: dequeueOpts.pinnedVenueDigests } : {}),
+        ...(dequeueOpts?.currentVenueDigests ? { currentVenueDigests: dequeueOpts.currentVenueDigests } : {}),
         wave: wave.wave,
         evalMs: wave.evalMs,
       });
@@ -1930,13 +2151,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
           signalId: wave.victimTxHash,
           replacementUuid: wave.replacementUuid,
           wave: wave.wave,
-          disposition:
-            preGateReject === "non_improving_replacement_bid" ||
-            preGateReject === "state_stream_bid_below_step_threshold"
-              ? "dropped_bid_step"
-              : preGateReject.startsWith("stale_")
-                ? "dropped_stale_head"
-                : "dropped_economic_gate",
+          disposition: this.classifyStateStreamGateDisposition(preGateReject),
           reason: preGateReject,
         });
         return {
@@ -2101,7 +2316,11 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         ...(activeSession ? { liveSession: activeSession } : {}),
         ...(dequeueOpts?.dequeueGuard ? { dequeueGuard: dequeueOpts.dequeueGuard } : {}),
         ...(dequeueOpts?.streamName ? { streamName: dequeueOpts.streamName } : {}),
+        ...(dequeueOpts?.connectionEpoch !== undefined ? { connectionEpoch: dequeueOpts.connectionEpoch } : {}),
         ...(dequeueOpts?.snapshotSeq !== undefined ? { snapshotSeq: dequeueOpts.snapshotSeq } : {}),
+        ...(dequeueOpts?.earliestExpiresAtMs !== undefined ? { earliestExpiresAtMs: dequeueOpts.earliestExpiresAtMs } : {}),
+        ...(dequeueOpts?.pinnedVenueDigests ? { pinnedVenueDigests: dequeueOpts.pinnedVenueDigests } : {}),
+        ...(dequeueOpts?.currentVenueDigests ? { currentVenueDigests: dequeueOpts.currentVenueDigests } : {}),
       },
       waitForHttp,
       this.bundleMode === "public-atomic",
@@ -2132,7 +2351,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     if (sourceStream && /^titan-eu(?:-\d+)?$/i.test(sourceStream) !== this.builders.some(b => b.name === "titan-eu")) {
       throw new Error("state-stream source and builder region disagree");
     }
-    const rejectReason = this.validateStateStreamEconomicGate(req);
+    const gate = this.evaluateStateStreamEconomicGate(req);
+    const rejectReason = gate.reject;
     if (rejectReason) {
       this.rejectedCount++;
       this.recordWaveDisposition({
@@ -2142,13 +2362,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         signalId: req.signalId,
         replacementUuid: req.replacementUuid,
         wave: req.wave,
-        disposition:
-          rejectReason === "non_improving_replacement_bid" ||
-          rejectReason === "state_stream_bid_below_step_threshold"
-            ? "dropped_bid_step"
-            : rejectReason.startsWith("stale_")
-              ? "dropped_stale_head"
-              : "dropped_economic_gate",
+        disposition: this.classifyStateStreamGateDisposition(rejectReason),
         reason: rejectReason,
       });
       return {
@@ -2162,22 +2376,43 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       };
     }
 
+    const priorRec = this.activeStateStreamBundle;
+    const sameBlockPrior = priorRec && priorRec.targetBlock === req.targetBlock ? priorRec : null;
+    const nextSameSnapshotUpgrades =
+      gate.isSameSnapshotUpgrade && sameBlockPrior ? sameBlockPrior.sameSnapshotUpgrades + 1 : 0;
+    const nextBlockReplacementCount = sameBlockPrior
+      ? sameBlockPrior.blockReplacementCount + (gate.isCrossSnapshotReplacement ? 1 : 0)
+      : 0;
     const wireUuid = this.toWireReplacementUuid(req.replacementUuid);
     const revision = ++this.nextRevision;
     const builderNames = this.builders.map((b) => b.name);
+    const buildActiveRecord = (deliveryState: ActiveStateStreamRecord["deliveryState"]): ActiveStateStreamRecord => ({
+      signalId: req.signalId.toLowerCase(),
+      ...(req.streamName ? { streamName: req.streamName } : {}),
+      ...(req.connectionEpoch !== undefined ? { connectionEpoch: req.connectionEpoch } : {}),
+      ...(req.snapshotSeq !== undefined ? { snapshotSeq: req.snapshotSeq } : {}),
+      wave: req.wave,
+      revision,
+      targetBlock: req.targetBlock,
+      ...(req.parentBlockHash ? { parentBlockHash: req.parentBlockHash.toLowerCase() } : {}),
+      ...(req.originHeadNumber !== undefined ? { originHeadNumber: req.originHeadNumber } : {}),
+      replacementUuid: req.replacementUuid,
+      wireReplacementUuid: wireUuid,
+      expectedGrossProfitWeth: req.expectedGrossProfitWeth,
+      expectedBaseGasCostWei: req.expectedBaseGasCostWei,
+      coinbaseBidWei: req.coinbaseBidWei,
+      gasUsed: req.gasUsed,
+      ...(req.earliestExpiresAtMs !== undefined ? { earliestExpiresAtMs: req.earliestExpiresAtMs } : {}),
+      edgeIds: req.edgeIds,
+      ...(req.pinnedVenueDigests ? { pinnedVenueDigests: req.pinnedVenueDigests } : {}),
+      sameSnapshotUpgrades: nextSameSnapshotUpgrades,
+      blockReplacementCount: nextBlockReplacementCount,
+      invalidated: false,
+      deliveryState,
+    });
     if (this.dryRun) {
       this.dryRunLoggedCount++;
-      this.activeStateStreamBundle = {
-        signalId: req.signalId.toLowerCase(),
-        revision,
-        targetBlock: req.targetBlock,
-        ...(req.parentBlockHash ? { parentBlockHash: req.parentBlockHash.toLowerCase() } : {}),
-        ...(req.originHeadNumber !== undefined ? { originHeadNumber: req.originHeadNumber } : {}),
-        replacementUuid: req.replacementUuid,
-        wireReplacementUuid: wireUuid,
-        coinbaseBidWei: req.coinbaseBidWei,
-        edgeIds: req.edgeIds,
-      };
+      this.activeStateStreamBundle = buildActiveRecord("dry-run");
       const arbDiagId = dryRunStateStreamArbId(req);
       const bundleOrder: readonly [string] = [arbDiagId];
       const revertingTxHashes: readonly string[] = [];
@@ -2297,18 +2532,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       });
     activeSession?.assertActive();
 
-    const priorRec = this.activeStateStreamBundle;
-    const nextRec: ActiveStateStreamRecord = {
-      signalId: req.signalId.toLowerCase(),
-      revision,
-      targetBlock: req.targetBlock,
-      ...(req.parentBlockHash ? { parentBlockHash: req.parentBlockHash.toLowerCase() } : {}),
-      ...(req.originHeadNumber !== undefined ? { originHeadNumber: req.originHeadNumber } : {}),
-      replacementUuid: req.replacementUuid,
-      wireReplacementUuid: wireUuid,
-      coinbaseBidWei: req.coinbaseBidWei,
-      edgeIds: req.edgeIds,
-    };
+    const nextRec = buildActiveRecord("in-flight");
     this.activeStateStreamBundle = nextRec;
 
     const enqueuedAtMs = Date.now();
@@ -2327,6 +2551,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         ...(req.parentBlockHash ? { parentBlockHash: req.parentBlockHash } : {}),
         ...(req.originHeadNumber !== undefined ? { originHeadNumber: req.originHeadNumber } : {}),
         coinbaseBidWei: req.coinbaseBidWei,
+        ...(gate.allowNonMonotonicBid ? { allowNonMonotonicBid: true } : {}),
         txHash: arbTxHash,
         payload,
         activeSession,
@@ -2353,11 +2578,20 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       if (builderResults.some((r) => r.sendStartedAtMs !== undefined)) {
         this.wireSentCount++;
       }
+      const cur = this.activeStateStreamBundle;
+      const floor = this.cancelledFloorByLogicalKey.get(req.replacementUuid) ?? 0;
       if (!anyAccepted) {
-        const cur = this.activeStateStreamBundle;
-        if (cur && cur.revision === revision) {
-          const floor = this.cancelledFloorByLogicalKey.get(req.replacementUuid) ?? 0;
-          if (priorRec && priorRec.wireReplacementUuid === wireUuid && priorRec.revision > floor && priorRec.targetBlock === req.targetBlock) {
+        if (cur && cur.revision === revision && !cur.invalidated) {
+          if (
+            priorRec &&
+            !priorRec.invalidated &&
+            priorRec.wireReplacementUuid === wireUuid &&
+            priorRec.revision > floor &&
+            priorRec.targetBlock === req.targetBlock
+          ) {
+            this.activeStateStreamBundle = priorRec;
+          } else if (priorRec && priorRec.invalidated && priorRec.targetBlock === req.targetBlock) {
+            // Retain invalidated ordering record rather than clearing to null.
             this.activeStateStreamBundle = priorRec;
           } else {
             this.activeStateStreamBundle = null;
@@ -2368,6 +2602,10 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         }
       } else {
         this.submittedCount++;
+        // Never allow a delayed ACK to resurrect an explicitly invalidated or superseded record.
+        if (cur && cur.revision === revision && !cur.invalidated && revision > floor) {
+          this.activeStateStreamBundle = { ...cur, deliveryState: "accepted" };
+        }
       }
 
       const acceptedCount = builderResults.filter((r) => r.accepted).length;
@@ -2569,6 +2807,51 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
   }
 
   /**
+   * Authoritatively invalidates the active `state-stream-atomic` bundle when `checkInvalidation`
+   * returns a non-null reason (e.g. `quote_withdrawn`, `quote_expired`, `stale_connection_epoch`,
+   * `stream_disconnected`). Marks the record locally invalidated while retaining ordering/UUID
+   * history so delayed ACKs or older waves can never resurrect it, and dispatches remote cancel.
+   */
+  async invalidateActiveStateStreamBundleIfNeeded(
+    checkInvalidation: (active: {
+      readonly signalId: string;
+      readonly streamName?: string;
+      readonly connectionEpoch?: number;
+      readonly snapshotSeq?: number;
+      readonly targetBlock: number;
+      readonly earliestExpiresAtMs?: number;
+      readonly pinnedVenueDigests?: Readonly<Record<string, string>>;
+      readonly edgeIds: readonly string[];
+    }) => string | null,
+  ): Promise<boolean> {
+    if (this.bundleMode !== "state-stream-atomic") return false;
+    const rec = this.activeStateStreamBundle;
+    if (!rec || rec.invalidated) return false;
+    const reason = checkInvalidation({
+      signalId: rec.signalId,
+      ...(rec.streamName ? { streamName: rec.streamName } : {}),
+      ...(rec.connectionEpoch !== undefined ? { connectionEpoch: rec.connectionEpoch } : {}),
+      ...(rec.snapshotSeq !== undefined ? { snapshotSeq: rec.snapshotSeq } : {}),
+      targetBlock: rec.targetBlock,
+      ...(rec.earliestExpiresAtMs !== undefined ? { earliestExpiresAtMs: rec.earliestExpiresAtMs } : {}),
+      ...(rec.pinnedVenueDigests ? { pinnedVenueDigests: rec.pinnedVenueDigests } : {}),
+      edgeIds: rec.edgeIds,
+    });
+    if (!reason) return false;
+    this.activeStateStreamBundle = {
+      ...rec,
+      invalidated: true,
+      invalidatedReason: reason,
+      deliveryState: "invalidated",
+    };
+    this.log(
+      "info",
+      `[STATE-STREAM] invalidating active rev=${rec.revision} target=${rec.targetBlock} uuid=${rec.replacementUuid} reason=${reason}`,
+    );
+    return this.cancelSlot(rec.replacementUuid, rec);
+  }
+
+  /**
    * Cancels and evicts any active bundles whose targetBlock is <= newHeadBlock OR whose
    * parentBlockHash was invalidated by a same-height reorg at `newHeadBlock`.
    */
@@ -2586,9 +2869,13 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       this.activeStateStreamBundle &&
       isBundleStaleForCanonicalHead(this.activeStateStreamBundle, newHeadBlock, canonicalHeadHash)
     ) {
-      const uuid = this.activeStateStreamBundle.replacementUuid;
-      this.expiredEvictedCount++;
-      pending.push(this.cancelStateStreamBundle(uuid));
+      if (this.activeStateStreamBundle.invalidated) {
+        this.activeStateStreamBundle = null;
+      } else {
+        const uuid = this.activeStateStreamBundle.replacementUuid;
+        this.expiredEvictedCount++;
+        pending.push(this.cancelStateStreamBundle(uuid));
+      }
     }
     await Promise.allSettled(pending);
     return pending.length;

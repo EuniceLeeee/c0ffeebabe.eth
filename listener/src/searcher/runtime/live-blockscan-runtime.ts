@@ -87,6 +87,7 @@ import {
   liveContinuationEnabled,
   liveContinuationIdentity,
   reconcileContinuationAuxiliaryToReady,
+  resolveCoherentBaselineProgramBinding,
   validateLiveContinuationAnchors,
   type EdgePricingDescriptorInput,
   type EdgePricingTouchInput,
@@ -3471,6 +3472,9 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
   let priceWarmCompleted = false;
   let reconciledCatchupCommitted = true;
   let currentEdgePricingDigests: ReadonlyMap<string, string> | undefined;
+  let resolveBaselineEdgePricingDigests:
+    | ((pricing: import("../strict-current-runtime-coordinator.js").HistoricalPricingBaseline) => ReadonlyMap<string, string>)
+    | undefined;
   const verifiedObservedHeaders = new Map<string, BlockScanObservedHeader>();
   const rememberObservedHeader = (block: BlockScanObservedHeader): BlockScanObservedHeader => {
     const hash = block.hash.toLowerCase();
@@ -4043,17 +4047,40 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     }
     const { defaultProgramBindingStore } = await import("../venues/selector-program-bindings.js");
     const { sqlSelectorModules } = await import("../sql-edge-live-producer.js");
+    const { selectExecutionPrograms } = await import("../venues/selector-program-role.js");
+    const multiProgramExecDefCache = new Map<
+      string,
+      import("../venues/selector-native-definition.js").SelectorNativeExecutionDefinition | null
+    >();
+    const getMultiProgramExecDef = (
+      selectorLower: string,
+    ): import("../venues/selector-native-definition.js").SelectorNativeExecutionDefinition | null => {
+      const cached = multiProgramExecDefCache.get(selectorLower);
+      if (cached !== undefined) return cached;
+      const mod = sqlSelectorModules.get(selectorLower);
+      const execDef =
+        mod &&
+        mod.definition.domain !== "funding" &&
+        mod.definition.domain !== "credit" &&
+        mod.definition.domain !== "claim" &&
+        selectExecutionPrograms(mod.definition).length > 1
+          ? mod.definition
+          : null;
+      multiProgramExecDefCache.set(selectorLower, execDef);
+      return execDef;
+    };
+    const multiProgramEligibleEdgeIds = new Set<string>();
     const sqlRowByEdgeId = new Map<string, EdgePricingDescriptorInput>();
     for (const sqlEdge of sqlProducer.sqlEdges) {
       const fundingOffer =
         fundingByProviderAsset.get(
           `${sqlEdge.poolAddress.toLowerCase()}:${sqlEdge.tokenIn.toLowerCase()}`,
         ) ?? null;
-      const mod = sqlSelectorModules.get(sqlEdge.selector.toLowerCase());
-      const programBinding =
-        mod && mod.definition.domain !== "funding" && mod.definition.domain !== "credit" && mod.definition.domain !== "claim"
-          ? defaultProgramBindingStore.getValidProgramKey(mod.definition, sqlEdge.candidateInstanceKey) ?? null
-          : null;
+      const execDef = getMultiProgramExecDef(sqlEdge.selector.toLowerCase());
+      if (execDef) multiProgramEligibleEdgeIds.add(sqlEdge.candidateInstanceKey);
+      const programBinding = execDef
+        ? defaultProgramBindingStore.getValidProgramKey(execDef, sqlEdge.candidateInstanceKey) ?? null
+        : null;
       sqlRowByEdgeId.set(sqlEdge.candidateInstanceKey, {
         selector: sqlEdge.selector,
         poolAddress: sqlEdge.poolAddress,
@@ -4088,6 +4115,37 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       sqlRowByEdgeId,
       touchByEdgeId,
     });
+    resolveBaselineEdgePricingDigests = (exportedPricing) => {
+      // Flush newly learned multi-program bindings before publishing the baseline file so
+      // binding persistence strictly precedes baseline publication on disk.
+      defaultProgramBindingStore.flush();
+      const exportedRows = exportedPricing.pricing.effectiveMids?.rows;
+      const programBindingByEdgeId = new Map<string, string | null>();
+      for (const sqlEdge of sqlProducer.sqlEdges) {
+        const edgeId = sqlEdge.candidateInstanceKey;
+        const execDef = getMultiProgramExecDef(sqlEdge.selector.toLowerCase());
+        const currentStoreBinding = execDef
+          ? defaultProgramBindingStore.getValidProgramKey(execDef, edgeId) ?? null
+          : null;
+        const startupBinding = sqlRowByEdgeId.get(edgeId)?.programBinding ?? null;
+        const exportedRowVariantId = exportedRows?.get(edgeId)?.executionVerification?.variantId ?? null;
+        programBindingByEdgeId.set(
+          edgeId,
+          resolveCoherentBaselineProgramBinding({
+            eligibleForBinding: execDef !== null,
+            exportedRowVariantId,
+            currentStoreBinding,
+            startupBinding,
+          }),
+        );
+      }
+      return computeEdgePricingDigests({
+        edges: graph,
+        sqlRowByEdgeId,
+        touchByEdgeId,
+        programBindingByEdgeId,
+      });
+    };
 
     const store = new LivePricingContinuationStore(continuationDirectory, identity);
     continuationStore = store;
@@ -4199,7 +4257,11 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
                   (edgeId, row) => {
                     restoredVerifiedQuotedIds.add(edgeId);
                     const v = row.executionVerification?.variantId;
-                    if (v && v.startsWith("sql-source-template:v1:")) {
+                    if (
+                      v &&
+                      v.startsWith("sql-source-template:v1:") &&
+                      multiProgramEligibleEdgeIds.has(edgeId)
+                    ) {
                       defaultProgramBindingStore.bind(
                         edgeId,
                         `parameters:${v.slice("sql-source-template:v1:".length)}`,
@@ -4332,6 +4394,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         simRejects: blockScanSimRejects,
         restored: writerRestored,
         edgePricingDigests: currentEdgePricingDigests,
+        resolveBaselineEdgePricingDigests,
         baselineMeta: sqlProducer.readyMeta,
         ...(rotateOnFirstBaseline ? { rotateOnFirstBaseline } : {}),
         onEvent: (event) =>
@@ -4993,6 +5056,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         simRejects: blockScanSimRejects,
         restored: false,
         edgePricingDigests: currentEdgePricingDigests,
+        ...(resolveBaselineEdgePricingDigests ? { resolveBaselineEdgePricingDigests } : {}),
         baselineMeta: sqlProducer.readyMeta,
         rotateOnFirstBaseline: {
           prevMeta: continuationStore.currentMeta() ?? undefined,

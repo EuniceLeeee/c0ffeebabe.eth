@@ -1138,6 +1138,41 @@ export class BuilderStateStreamSource {
     return null;
   }
 
+  /**
+   * Checks whether an already-submitted state-stream bundle's pinned venues remain continuously
+   * active and un-expired (respecting same-digest keepalive renewals) in this stream.
+   */
+  checkSubmittedVenuesStillActive(
+    input: {
+      readonly connectionEpoch?: number;
+      readonly snapshotSeq?: number;
+      readonly targetBlock: number;
+      readonly pinnedVenueKeys?: readonly string[];
+    },
+    nowMs = Date.now(),
+  ): string | null {
+    if (this.stopped) return "stream_disconnected";
+    if (input.connectionEpoch !== undefined && this.connectionEpoch !== input.connectionEpoch) {
+      return "stale_connection_epoch";
+    }
+    if (this.connectionEpoch > 0 && !this.connected) {
+      return "stream_disconnected";
+    }
+    if (this.currentTargetBlock !== null && this.currentTargetBlock !== input.targetBlock) {
+      return "stale_target_block";
+    }
+    if (!this.currentSnapshot || this.venuesByKey.size === 0) return "quote_withdrawn";
+    if (!input.pinnedVenueKeys || input.pinnedVenueKeys.length === 0) return null;
+    for (const vk of input.pinnedVenueKeys) {
+      const cur = this.venuesByKey.get(vk);
+      if (!cur || (input.snapshotSeq !== undefined && cur.activeSinceSeq > input.snapshotSeq)) {
+        return "quote_withdrawn";
+      }
+      if (nowMs >= cur.expiresAtMs) return "quote_expired";
+    }
+    return null;
+  }
+
   async start(): Promise<void> {
     this.stopped = false;
     this.connect();

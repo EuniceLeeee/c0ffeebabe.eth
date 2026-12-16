@@ -861,3 +861,145 @@ test("LivePricingContinuationWriter detaches GC out of serial pending queue so f
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("Astra Fix #4A: coherent baseline edgePricingDigests converge across restarts while preserving stale-quote mismatch invalidation", async () => {
+  const {
+    LivePricingContinuationWriter,
+    computeEdgePricingDigests,
+    resolveCoherentBaselineProgramBinding,
+  } = await import("../blockscan-live-continuation.js");
+  const { blockScanEdgeKey } = await import("../venues/blockscan-state-capability.js");
+  const hashA = "a".repeat(64);
+  const hashB = "b".repeat(64);
+  const keyA = `parameters:${hashA}`;
+  const keyB = `parameters:${hashB}`;
+
+  // 1. Unit coherence properties of resolveCoherentBaselineProgramBinding
+  assert.equal(
+    resolveCoherentBaselineProgramBinding({
+      eligibleForBinding: true,
+      exportedRowVariantId: `sql-source-template:v1:${hashA}`,
+      currentStoreBinding: keyA,
+      startupBinding: null,
+    }),
+    keyA,
+    "learned binding matching exported verified row must converge to keyA",
+  );
+  assert.equal(
+    resolveCoherentBaselineProgramBinding({
+      eligibleForBinding: true,
+      exportedRowVariantId: `sql-source-template:v1:${hashA}`,
+      currentStoreBinding: keyB,
+      startupBinding: keyA,
+    }),
+    keyA,
+    "Astra stale-quote invariant: when store mutates to keyB after quote produced under keyA, baseline MUST retain keyA so restart invalidates",
+  );
+  assert.equal(
+    resolveCoherentBaselineProgramBinding({
+      eligibleForBinding: true,
+      exportedRowVariantId: null,
+      currentStoreBinding: keyB,
+      startupBinding: null,
+    }),
+    null,
+    "un-refreshed unquoted row must retain startupBinding rather than stamping newer mutable store keyB",
+  );
+  assert.equal(
+    resolveCoherentBaselineProgramBinding({
+      eligibleForBinding: false,
+      exportedRowVariantId: `sql-source-template:v1:${hashA}`,
+      currentStoreBinding: keyA,
+      startupBinding: keyA,
+    }),
+    null,
+    "single-program ineligible edge must always resolve to null binding",
+  );
+
+  // 2. computeEdgePricingDigests respects explicit null override in programBindingByEdgeId
+  const edgeA = edges[0]!;
+  const edgeIdA = blockScanEdgeKey(edgeA);
+  const sqlRows = new Map([[edgeIdA, { selector: "0x128acb08", poolAddress: edgeA.target, programBinding: keyA }]]);
+  const digWithA = computeEdgePricingDigests({ edges: [edgeA], sqlRowByEdgeId: sqlRows });
+  const digNullOverride = computeEdgePricingDigests({
+    edges: [edgeA],
+    sqlRowByEdgeId: sqlRows,
+    programBindingByEdgeId: new Map([[edgeIdA, null]]),
+  });
+  const digNativeNull = computeEdgePricingDigests({
+    edges: [edgeA],
+    sqlRowByEdgeId: new Map([[edgeIdA, { selector: "0x128acb08", poolAddress: edgeA.target, programBinding: null }]]),
+  });
+  assert.notEqual(digWithA.get(edgeIdA), digNullOverride.get(edgeIdA), "explicit null override must not fall back to sqlRow.programBinding");
+  assert.equal(digNullOverride.get(edgeIdA), digNativeNull.get(edgeIdA));
+
+  // 3. End-to-end LivePricingContinuationWriter uses resolveBaselineEdgePricingDigests against exact exported baseline
+  const dir = await mkdtemp(join(tmpdir(), "astra-fix4a-digests-"));
+  try {
+    const id = "d".repeat(64);
+    const store = new LivePricingContinuationStore(dir, id);
+    const eff = await build(200);
+    const row0 = eff.rows.get(edgeIdA)!;
+    const rowsWithVariant = new Map(eff.rows);
+    rowsWithVariant.set(edgeIdA, {
+      ...row0,
+      executionVerification: { variantId: `sql-source-template:v1:${hashA}` } as any,
+    });
+    const effWithVariant = { ...eff, rows: rowsWithVariant };
+    const snap = { ...prices(200), effectiveMids: effWithVariant } as any;
+    const rawSnap = prices(200) as any;
+    const startupDigests = computeEdgePricingDigests({
+      edges: [edgeA],
+      sqlRowByEdgeId: new Map([[edgeIdA, { selector: "0x128acb08", poolAddress: edgeA.target, programBinding: null }]]),
+    });
+    const coordinator = {
+      continuationPricing: () => ({ raw: rawSnap, pricing: snap }),
+      exportHistoricalBaseline: () => ({
+        version: 1 as const,
+        pricing: snap,
+        raw: rawSnap,
+        disabledInstances: [],
+        lineage: exportEffectiveMidReplayState(eff),
+      }),
+      takeContinuationDisabled: () => [],
+      takeContinuationReopenedDisabled: () => [],
+    } as any;
+    const writer = new LivePricingContinuationWriter({
+      store,
+      coordinator,
+      amounts: new BlockScanAmountReference(),
+      startup: {
+        exportContinuation: () => ({ version: 1 as const, rows: [] }),
+        takeContinuationDelta: () => ({ reset: false, rows: [] }),
+      },
+      simRejects: new BlockScanSimRejectCache(),
+      edgePricingDigests: startupDigests,
+      resolveBaselineEdgePricingDigests: (exported) => {
+        const variantId = exported.pricing.effectiveMids?.rows.get(edgeIdA)?.executionVerification?.variantId ?? null;
+        const binding = resolveCoherentBaselineProgramBinding({
+          eligibleForBinding: true,
+          exportedRowVariantId: variantId,
+          currentStoreBinding: keyA,
+          startupBinding: null,
+        });
+        return computeEdgePricingDigests({
+          edges: [edgeA],
+          sqlRowByEdgeId: new Map([[edgeIdA, { selector: "0x128acb08", poolAddress: edgeA.target, programBinding: null }]]),
+          programBindingByEdgeId: new Map([[edgeIdA, binding]]),
+        });
+      },
+      onEvent: () => {},
+    });
+    writer.capture();
+    await writer.flush();
+    const restored = await new LivePricingContinuationStore(dir, id).read();
+    assert.ok(restored?.edgePricingDigests);
+    assert.equal(
+      restored!.edgePricingDigests!.get(edgeIdA),
+      digWithA.get(edgeIdA),
+      "persisted baseline must carry the coherent learned keyA digest (not stale startup null digest)",
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

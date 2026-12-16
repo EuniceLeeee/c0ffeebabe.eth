@@ -326,6 +326,42 @@ export interface EdgePricingTouchInput {
   readonly quarantined?: boolean;
 }
 
+const VERIFIED_VARIANT_PROGRAM_RE =
+  /^(?:sql-source-template:v1:|sql-trial:v1:|parameters:)([0-9a-f]{64})(?::|$)/i;
+
+/**
+ * Extracts the canonical `parameters:<64-hex>` program key from a verified effective-mid row's
+ * `executionVerification.variantId`, or `null` if the row has no verified template/trial variant.
+ */
+export function extractVerifiedRowProgramBinding(variantId: string | undefined | null): string | null {
+  if (!variantId) return null;
+  const m = VERIFIED_VARIANT_PROGRAM_RE.exec(variantId);
+  return m ? `parameters:${m[1]!.toLowerCase()}` : null;
+}
+
+/**
+ * Resolves the coherent `programBinding` to persist in a baseline's L1 `edgePricingDigests`:
+ *   - Converges when the exported verified row and binding store agree on the same `parameters:<hash>`.
+ *   - Never stamps a newer mutable store binding onto an un-refreshed or differently-bound quote
+ *     (preserving mismatch invalidation on restart instead of silently masking stale pricing).
+ */
+export function resolveCoherentBaselineProgramBinding(input: {
+  readonly eligibleForBinding: boolean;
+  readonly exportedRowVariantId?: string | null;
+  readonly currentStoreBinding: string | null;
+  readonly startupBinding: string | null;
+}): string | null {
+  if (!input.eligibleForBinding) return null;
+  const rowBinding = extractVerifiedRowProgramBinding(input.exportedRowVariantId);
+  if (rowBinding !== null) {
+    if (input.currentStoreBinding === null) {
+      return null;
+    }
+    return rowBinding;
+  }
+  return input.startupBinding;
+}
+
 export function computeEdgePricingDigests(input: {
   readonly edges: readonly TokenEdge[];
   readonly sqlRowByEdgeId?: ReadonlyMap<string, EdgePricingDescriptorInput>;
@@ -365,7 +401,9 @@ export function computeEdgePricingDigests(input: {
         stateResourceKey: (edge.stateResourceKey ?? edge.target).toLowerCase(),
         fundingOffer: sqlRow?.fundingOffer ?? null,
         ...((): { readonly programBinding?: string } => {
-          const pb = input.programBindingByEdgeId?.get(edgeId) ?? sqlRow?.programBinding ?? null;
+          const pb = input.programBindingByEdgeId?.has(edgeId)
+            ? (input.programBindingByEdgeId.get(edgeId) ?? null)
+            : (sqlRow?.programBinding ?? null);
           return pb ? { programBinding: pb } : {};
         })(),
       }),
@@ -1375,6 +1413,8 @@ export class LivePricingContinuationWriter {
     amounts: BlockScanAmountReference; startup: Pick<StartupExecutionPreflight, "exportContinuation" | "takeContinuationDelta">;
     simRejects: BlockScanSimRejectCache; restored?: boolean;
     edgePricingDigests?: ReadonlyMap<string, string>;
+    /** Optional coherent digest resolver invoked synchronously against the exact exported baseline being persisted. */
+    resolveBaselineEdgePricingDigests?: (pricing: HistoricalPricingBaseline) => ReadonlyMap<string, string>;
     baselineMeta?: Partial<Omit<ContinuationEpochMeta, "baselineBlock" | "headBlock" | "rotatedAtMs">>;
     rotateOnFirstBaseline?: {
       readonly prevMeta?: Partial<ContinuationEpochMeta>;
@@ -1423,14 +1463,18 @@ export class LivePricingContinuationWriter {
       let write: () => Promise<unknown>, kind: string;
       let extraEvent: Record<string, unknown> | undefined;
       if (!this.previous) {
+        const exportedPricing = this.input.coordinator.exportHistoricalBaseline();
+        const baselineDigests = this.input.resolveBaselineEdgePricingDigests
+          ? this.input.resolveBaselineEdgePricingDigests(exportedPricing)
+          : this.input.edgePricingDigests;
         const baseline: LivePricingContinuation = {
           version: 1,
           identity: this.input.store.identity,
-          pricing: this.input.coordinator.exportHistoricalBaseline(),
+          pricing: exportedPricing,
           amounts: this.input.amounts.exportHistoricalBaseline(),
           startup: this.input.startup.exportContinuation(),
           simRejects: this.input.simRejects.exportContinuation(),
-          ...(this.input.edgePricingDigests ? { edgePricingDigests: new Map(this.input.edgePricingDigests) } : {}),
+          ...(baselineDigests ? { edgePricingDigests: new Map(baselineDigests) } : {}),
         };
         let scheduleGcOpts: { readonly retainBlocks?: number; readonly graceMs?: number } | null = null;
         if (this.input.rotateOnFirstBaseline) {

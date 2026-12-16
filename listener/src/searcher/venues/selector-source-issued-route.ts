@@ -56,8 +56,18 @@ export function createSelectorCurrentSourceRouteCache() {
               tupleVal.hooks,
             ])
           : String(tupleVal));
+    const optKey = input.liveOptimization
+      ? `opt:${input.liveOptimization.streamlineExactClearApproval ? 1 : 0}:${input.liveOptimization.persistentEnsureAllowance ? 1 : 0}:${input.liveOptimization.elideEnclosingFlowBoundaryChecks ? 1 : 0}:${
+          input.liveOptimization.foldedStaticCallResults
+            ? [...input.liveOptimization.foldedStaticCallResults.entries()]
+                .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+                .map(([k, v]) => `${k}=${v}`)
+                .join(",")
+            : ""
+        }`
+      : 'std';
     const key = `${identityCacheKey}:` +
-      `${input.executor.toLowerCase()}:${input.transactionOrigin.toLowerCase()}:${input.directExecution ? 'direct' : 'identity'}:${input.programKey ?? ''}:${input.liveOptimization ? 'opt' : 'std'}:${tupleKey}`;
+      `${input.executor.toLowerCase()}:${input.transactionOrigin.toLowerCase()}:${input.directExecution ? 'direct' : 'identity'}:${input.programKey ?? ''}:${optKey}:${tupleKey}`;
     let result = owned.get(key);
     if (!result) {
       const canReuseIdentity = !input.directExecution && input.readIdentityRequests === undefined &&

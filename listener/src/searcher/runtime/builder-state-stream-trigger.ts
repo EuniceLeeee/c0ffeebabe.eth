@@ -124,6 +124,7 @@ export interface BuilderStateStreamTriggerEnvSettings {
   readonly minNetProfitWei: bigint;
   readonly minBidStepBps: number;
   readonly minBidStepWei: bigint;
+  readonly maxReplacementsPerBlock: number;
   readonly feeRecipient?: string | null;
   readonly shadowLogPath: string;
 }
@@ -229,6 +230,7 @@ export function parseBuilderStateStreamTriggerEnv(input: {
   const minNetProfitWei = backrunMinimumNet(env);
   const minBidStepBps = nonNegativeInt(env.SEARCHER_STATE_STREAM_MIN_BID_STEP_BPS, 500);
   const minBidStepWei = positiveBigInt(env.SEARCHER_STATE_STREAM_MIN_BID_STEP_WEI, 5_000_000_000_000n);
+  const maxReplacementsPerBlock = positiveInt(env.SEARCHER_STATE_STREAM_MAX_REPLACEMENTS_PER_BLOCK, 24);
   const feeRecipientRaw = env.SEARCHER_STATE_STREAM_FEE_RECIPIENT?.trim();
   const feeRecipient =
     feeRecipientRaw === undefined || feeRecipientRaw === ""
@@ -284,6 +286,7 @@ export function parseBuilderStateStreamTriggerEnv(input: {
     minNetProfitWei,
     minBidStepBps,
     minBidStepWei,
+    maxReplacementsPerBlock,
     ...(feeRecipient !== undefined ? { feeRecipient } : {}),
     shadowLogPath,
   };
@@ -375,6 +378,7 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
         context: {
           readonly snapshot: T;
           readonly checkStillValid: () => string | null;
+          readonly pinnedVenueKeys?: ReadonlySet<string>;
         },
       ) => Promise<void>;
       readonly onReport?: (snapshot: T, report: BackrunEvaluationReport,
@@ -688,7 +692,11 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
               return;
             }
             this.wavesDispatched++;
-            await this.opts.onWave(wave, { snapshot: currentSnap, checkStillValid });
+            await this.opts.onWave(wave, {
+              snapshot: currentSnap,
+              checkStillValid,
+              ...(owners ? { pinnedVenueKeys: owners } : {}),
+            });
           };
 
           const report = "publicQuotes" in currentSnap
@@ -877,6 +885,8 @@ export async function startBuilderStateStreamTrigger(input: {
       minNetProfitWei: settings.minNetProfitWei,
       stateStreamMinBidStepBps: settings.minBidStepBps,
       stateStreamMinBidStepWei: settings.minBidStepWei,
+      stateStreamMaxReplacementsPerBlock: settings.maxReplacementsPerBlock,
+      stateStreamMaxSameSnapshotUpgrades: 1,
       profitMode,
       shadowLogPath: settings.shadowLogPath,
       ...(effectiveDryRun || !input.signerPrivateKey ? {} : { signerPrivateKey: input.signerPrivateKey }),
@@ -940,9 +950,23 @@ export async function startBuilderStateStreamTrigger(input: {
         );
       },
       onWave: async (wave, ctx) => {
+        const currentVenueDigests = ctx.snapshot.venueInputDigests;
+        let pinnedVenueDigests: Record<string, string> | undefined;
+        if (ctx.pinnedVenueKeys && ctx.pinnedVenueKeys.size > 0 && currentVenueDigests) {
+          pinnedVenueDigests = {};
+          for (const vk of ctx.pinnedVenueKeys) {
+            const digest = currentVenueDigests[vk];
+            if (digest !== undefined) pinnedVenueDigests[vk] = digest;
+          }
+          if (Object.keys(pinnedVenueDigests).length === 0) pinnedVenueDigests = undefined;
+        }
         await builderExecutor.enqueueStateStreamWave(wave, {
           streamName: ctx.snapshot.streamName,
+          connectionEpoch: ctx.snapshot.connectionEpoch,
           snapshotSeq: ctx.snapshot.seq,
+          earliestExpiresAtMs: ctx.snapshot.earliestExpiresAtMs,
+          ...(pinnedVenueDigests ? { pinnedVenueDigests: Object.freeze(pinnedVenueDigests) } : {}),
+          ...(currentVenueDigests ? { currentVenueDigests } : {}),
           dequeueGuard: () => ctx.checkStillValid(),
         });
       },
@@ -970,7 +994,31 @@ export async function startBuilderStateStreamTrigger(input: {
       onLog: (msg) => log(`[${streamCfg.streamName}] ${msg}`),
     });
 
-    const unsubscribeStream = streamSource.onSnapshot((snap) => runner.enqueue(snap));
+    const unsubscribeStream = streamSource.onSnapshot((snap) => {
+      void builderExecutor
+        .invalidateActiveStateStreamBundleIfNeeded((active) => {
+          if (active.connectionEpoch !== undefined && snap.connectionEpoch > active.connectionEpoch) {
+            return "stale_connection_epoch";
+          }
+          if (snap.activeVenueCount === 0 || snap.slotCount === 0) {
+            return "quote_withdrawn";
+          }
+          if (snap.targetBlock !== null && snap.targetBlock !== active.targetBlock) {
+            return "stale_target_block";
+          }
+          if (active.pinnedVenueDigests) {
+            const curDigests = snap.venueInputDigests ?? {};
+            for (const vk of Object.keys(active.pinnedVenueDigests)) {
+              if (curDigests[vk] === undefined) {
+                return "quote_withdrawn";
+              }
+            }
+          }
+          return null;
+        })
+        .catch(() => {});
+      runner.enqueue(snap);
+    });
     const unsubscribeKeepalive = streamSource.onKeepalive((ev) => {
       activeRuntime.applyPropAmmKeepalive(ev);
     });
@@ -1034,8 +1082,27 @@ export async function startBuilderStateStreamTrigger(input: {
   });
   const headTimer = setInterval(() => {
     const head = victimRuntime?.currentHead();
-    if (!head) return;
-    onCanonicalHeadTransition(head.number, head.hash);
+    if (head) {
+      onCanonicalHeadTransition(head.number, head.hash);
+    }
+    const nowMs = Date.now();
+    for (const p of pipelines) {
+      void p.builderExecutor
+        .invalidateActiveStateStreamBundleIfNeeded((active) =>
+          p.streamSource.checkSubmittedVenuesStillActive(
+            {
+              ...(active.connectionEpoch !== undefined ? { connectionEpoch: active.connectionEpoch } : {}),
+              ...(active.snapshotSeq !== undefined ? { snapshotSeq: active.snapshotSeq } : {}),
+              targetBlock: active.targetBlock,
+              ...(active.pinnedVenueDigests
+                ? { pinnedVenueKeys: Object.keys(active.pinnedVenueDigests) }
+                : {}),
+            },
+            nowMs,
+          ),
+        )
+        .catch(() => {});
+    }
   }, 500);
   headTimer.unref?.();
 
