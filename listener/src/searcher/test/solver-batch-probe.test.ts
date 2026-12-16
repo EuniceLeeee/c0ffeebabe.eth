@@ -35,6 +35,21 @@ const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 register(erc20TransferAdapter);
 register(runtimeAmountFlowAdapter);
 
+test("SolverBatchProbe decodes full uint256 balances and keeps revert bytes inside their own frame", () => {
+  const words = (...values: bigint[]) => values.map(v => word(v).slice(2)).join("");
+  const balance = (1n << 255n) + 17n;
+  const payload = word(2n) +
+    words(195n, 0xba7c1001n, 0n, SOLVER_BATCH_ITEM_GAS_CAP, balance, 0n, 3n) + "00ff01" +
+    words(192n, 0xba7c1001n, 1n, 180_000n, balance, balance + 3n, 0n);
+  const [failed, success] = decodeSolverBatchReturnData(payload, 2);
+  assert.equal(failed!.returnData, "0x00ff01");
+  assert.equal(failed!.nearGasCap, true);
+  assert.equal(success!.preBalance, balance);
+  assert.equal(success!.postBalance, balance + 3n);
+  assert.throws(() => decodeSolverBatchReturnData(payload.slice(0, -2), 2), /truncated/);
+  assert.throws(() => decodeSolverBatchReturnData(payload.replace(words(195n), words(194n)), 2), /revert payload/);
+});
+
 test("SolverBatchProbe executes isolated child-frame BotVM trials in one eth_simulateV1 with exact profit, rollback, and hop attribution", async () => {
   const child = spawn(
     "anvil",

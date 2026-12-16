@@ -52,9 +52,8 @@ import { runOrderedBlockScanPipeline } from "./blockscan-ordered-pipeline.js";
 import { SubmissionPreference, type DeferredSubmission } from "./execution/submission-preference.js";
 import type { ProfitMode } from "../shared/profit-mode.js";
 import {
-  canPayBribeViaCoinbase,
+  minimumPaymentGasOverhead,
   minPostRefundGasUnits,
-  resolveCoinbaseSweepGasOverhead,
   type BribePaymentMode,
 } from "../shared/coinbase-bribe.js";
 import { blockScanGrossProfitWeth } from "./blockscan-profit-priority.js";
@@ -4224,9 +4223,7 @@ export class BlockScanRuntimeLoop {
           const cachedGasFloor = cached === undefined
             ? 0n
             : cached.measuredGasUsed + (
-                canPayBribeViaCoinbase(this.deps.bribePaymentMode, opp.flashToken)
-                  ? resolveCoinbaseSweepGasOverhead(this.deps.nativeCoinbaseSweep)
-                  : 0n
+                minimumPaymentGasOverhead(this.deps.bribePaymentMode, opp.flashToken)
               );
           if (
             cached !== undefined &&
@@ -4718,9 +4715,7 @@ export class BlockScanRuntimeLoop {
         const gasUnits = reusedSim?.success && reusedSim.gasUsed > 120_000n
           ? minPostRefundGasUnits(reusedSim.gasUsed)
           : 220_000n;
-        const sweepGas = canPayBribeViaCoinbase(this.deps.bribePaymentMode, plan.profitToken)
-          ? resolveCoinbaseSweepGasOverhead(this.deps.nativeCoinbaseSweep)
-          : 0n;
+        const sweepGas = minimumPaymentGasOverhead(this.deps.bribePaymentMode, plan.profitToken);
         return (gasUnits + sweepGas) * minNextBaseFee;
       };
       const computeQuoteNetProfitWeth = (
@@ -5392,9 +5387,7 @@ export class BlockScanRuntimeLoop {
           ) {
             const reusedSim = selectedBlockScanAmountSimulation(quoted.resolved);
             if (reusedSim?.success && reusedSim.netProfit > 0n && reusedSim.gasUsed > 0n) {
-              const sweepGas = canPayBribeViaCoinbase(this.deps.bribePaymentMode, quoted.resolved.profitToken)
-                ? resolveCoinbaseSweepGasOverhead(this.deps.nativeCoinbaseSweep)
-                : 0n;
+              const sweepGas = minimumPaymentGasOverhead(this.deps.bribePaymentMode, quoted.resolved.profitToken);
               const postRefundGasFloor = minPostRefundGasUnits(reusedSim.gasUsed);
               const exactGasWei = (postRefundGasFloor + sweepGas) * minNextBaseFee;
               const haircutBps = BigInt(Math.max(0, Math.min(10_000, Math.floor(this.deps.profitHaircutBps ?? 0))));

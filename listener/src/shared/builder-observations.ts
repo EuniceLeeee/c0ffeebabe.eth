@@ -125,13 +125,17 @@ export function classifyJsonRpcSubmissionReceipt(input: {
       return unconfirmed("empty_rpc_result");
     }
     if (obj.bundleHash !== undefined && obj.bundleHash !== null) {
-      if (typeof obj.bundleHash !== "string" || !/^0x[0-9a-f]{64}$/i.test(obj.bundleHash)) {
+      if (typeof obj.bundleHash !== "string" || !/^(?:0x)?[0-9a-f]{64}$/i.test(obj.bundleHash)) {
         return unconfirmed("invalid_bundle_hash");
       }
+      const bundleHash =
+        obj.bundleHash.startsWith("0x") || obj.bundleHash.startsWith("0X")
+          ? obj.bundleHash
+          : `0x${obj.bundleHash}`;
       return {
         accepted: true,
         receiptStatus: "rpc_acknowledged",
-        bundleHash: obj.bundleHash,
+        bundleHash,
       };
     }
     return { accepted: true, receiptStatus: "rpc_acknowledged" };

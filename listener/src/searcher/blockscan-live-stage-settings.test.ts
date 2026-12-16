@@ -65,16 +65,17 @@ test("single funding and fixed P are explicit while 10/512 keeps all sizing rule
     assert.throws(() => resolveBlockScanLiveStageSettings({ SEARCHER_BLOCKSCAN_EFFECTIVE_WETH_INPUT: value }));
   for (const value of ["", "2", "true"])
     assert.throws(() => resolveBlockScanLiveStageSettings({ SEARCHER_BLOCKSCAN_SINGLE_FUNDING_ENABLED: value }));
-  const source = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
+  const source = readFileSync(new URL("./runtime/live-blockscan-runtime.ts", import.meta.url), "utf8");
   assert.match(source, /fixedEffectiveWethInput: blockScanStageSettings\.fixedEffectiveWethInput/);
-  assert.match(source, /singleFunding: blockScanStageSettings\.singleFunding/);
+  const core = readFileSync(new URL("./execution/execution-core.ts", import.meta.url), "utf8");
+  assert.match(core, /singleFunding: settings\.singleFunding/);
 });
 
 test("source-simulation timeout preserves the live Number parser; validation remains with its owner", () => {
   for (const value of ["", "0", "-1", "1.5", "60000", "NaN", "Infinity"]) {
     assert.equal(resolveBlockScanLiveStageSettings({ SEARCHER_REVM_TIMEOUT_MS: value }).sourceSimulationTimeoutMs, Number(value));
   }
-  const source = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
+  const source = readFileSync(new URL("./runtime/live-blockscan-runtime.ts", import.meta.url), "utf8");
   const benchmark = readFileSync(new URL("../../benchmarks/live-stage.ts", import.meta.url), "utf8");
   assert.match(source, /timeoutMs: blockScanStageSettings\.sourceSimulationTimeoutMs/);
   assert.match(benchmark, /timeoutMs: settings\.sourceSimulationTimeoutMs/);
@@ -182,7 +183,7 @@ function fixture(generation: number, onFirstQuote = () => {}) {
       if (input.edge.tokenIn === token) onFirstQuote();
       return { amountIn: input.amountIn, amountOut: input.amountIn + 1000n };
     },
-    fundingActionIds: () => ["verified-flash"],
+    fundingChoices: () => [{ actionAdapterId: "verified-flash", fundingId: "fixture" }],
     buildExecution(input: { edge: typeof edges[number]; exact: { amountIn: bigint } }) {
       return { status: "resolved", fragment: { requirements: [], nodes: [{ ...input.edge,
         amount: input.exact.amountIn, params: {}, children: [] }] } };
@@ -240,7 +241,10 @@ test("single funding reuses the maximum-borrow token projection for every amount
       projections++;
       return { sources: new Map([[token, { amount: 10000n, adapterId: "larger-source", fundingId: "larger" }]]) };
     };
-    session.fundingActionIds = () => { throw new Error("must not expand duplicate funding sources"); };
+    session.fundingChoices = () => [
+      { actionAdapterId: "smaller-source", fundingId: "smaller" },
+      { actionAdapterId: "larger-source", fundingId: "larger" },
+    ];
     const build = session.buildFundingRoot;
     session.buildFundingRoot = (input: any) => {
       assert.equal(input.actionAdapterId, "larger-source"); assert(input.amount <= 10000n);
@@ -296,11 +300,12 @@ test("factory rejects invalid concurrency and preserves infrastructure-fault ide
 });
 
 test("main delegates stage parsing and amount dispatch to the shared exports", () => {
-  const source = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
-  const live = source.slice(source.indexOf("async function main("));
-  assert.match(live, /resolveBlockScanLiveStageSettings\(process\.env, blockScanCfg\?\.maxCandidates \?\? 0\)/);
-  assert.match(live, /amountSelectorFactory: createBlockScanLiveAmountSelectorFactory\(/);
-  assert.match(live, /new RethTransportScheduler\(blockScanStageSettings\.transport\)/);
+  const source = readFileSync(new URL("./runtime/live-blockscan-runtime.ts", import.meta.url), "utf8");
+  const live = source.slice(source.indexOf("async function assembleLiveBlockScanRuntime("));
+  assert.match(live, /resolveBlockScanLiveStageSettings\(\s*env,\s*blockScanCfg\?\.maxCandidates \?\? 0,?\s*\)/);
+  assert.match(live, /executionCore\.blockScan\(\{\s*policy: atomicPolicy, settings: blockScanStageSettings/);
+  assert.match(live, /\.\.\.execution\.loop,/);
+  assert.match(live, /new RethTransportScheduler\(\s*blockScanStageSettings\.transport,?\s*\)/);
   for (const key of ["PASS_BUDGET_MS", "LARGE_GRAPH_PASS_BUDGET_MS", "LARGE_GRAPH_EDGE_THRESHOLD",
     "STARTUP_PREWARM_BUDGET_MS", "STATE_HOT_FAMILY_BUDGET_MS", "RUNTIME_PUBLICATION_RESERVE_MS",
     "SOLVE_RESERVE_MS", "SOLVE_CONCURRENCY", "FINAL_SIM_CONCURRENCY", "REFINE_CANDIDATES",

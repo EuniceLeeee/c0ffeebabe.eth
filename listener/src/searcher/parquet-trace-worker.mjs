@@ -1413,20 +1413,31 @@ export async function runTouchBindingsLeafWritesTask(task, workerInit = {}) {
   await streamDuckDbJsonLines(duckdbBin, sql, (tx) => {
     const traces = tx.traces;
     if (!Array.isArray(traces)) return;
-    const hitTargets = new Set();
+    const byPath = new Map();
+    const hitTargetPaths = new Map();
     for (let i = 0; i < traces.length; i++) {
       const f = traces[i];
       if (Number(f.status) !== 1) continue;
+      const p = f.trace_address == null ? "" : String(f.trace_address);
+      byPath.set(p, f);
       if (String(f.trace_type ?? "").toLowerCase() !== "call") continue;
       if (String(f.call_type ?? "").toLowerCase() !== "call") continue;
       if (Number(f.subtraces ?? 0) !== 0) continue;
       const inp = String(f.input ?? "");
       if (inp.length < 10) continue;
       const to = String(f.to_address ?? "").toLowerCase();
-      if (targets.has(to)) hitTargets.add(to);
+      if (targets.has(to)) {
+        let paths = hitTargetPaths.get(to);
+        if (!paths) {
+          paths = [];
+          hitTargetPaths.set(to, paths);
+        }
+        paths.push(p);
+      }
     }
-    if (hitTargets.size === 0) return;
-    const coLogSamples = new Map();
+    if (hitTargetPaths.size === 0) return;
+
+    const txLogSamplesByAddr = new Map();
     const logs = Array.isArray(tx.logs) ? tx.logs : [];
     for (let i = 0; i < logs.length; i++) {
       const l = logs[i];
@@ -1437,9 +1448,9 @@ export async function runTouchBindingsLeafWritesTask(task, workerInit = {}) {
       if (t0 === ERC20_TRANSFER_TOPIC0 || t0 === "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925") {
         continue;
       }
-      if (!coLogSamples.has(la) && coLogSamples.size < 32) {
+      if (!txLogSamplesByAddr.has(la)) {
         const data = String(l.data ?? "0x").toLowerCase();
-        coLogSamples.set(la, {
+        txLogSamplesByAddr.set(la, {
           address: la,
           topics,
           data: data.length <= 2050 ? data : data.slice(0, 2050),
@@ -1451,7 +1462,25 @@ export async function runTouchBindingsLeafWritesTask(task, workerInit = {}) {
       txToRaw.length === 42 && txToRaw.startsWith("0x") && txToRaw !== "0x0000000000000000000000000000000000000000"
         ? txToRaw
         : null;
-    for (const t of hitTargets) {
+    for (const [t, writePaths] of hitTargetPaths.entries()) {
+      // Collect only ancestor/caller contracts along the call path to `t`, preventing unrelated sibling
+      // contracts in multi-protocol/batch transactions from contaminating `coEmittingLogAddrs`.
+      const ancestorContracts = new Set();
+      for (let pi = 0; pi < writePaths.length; pi++) {
+        let cur = writePaths[pi];
+        while (true) {
+          const frame = byPath.get(cur);
+          if (frame) {
+            const fa = String(frame.from_address ?? "").toLowerCase();
+            const ta = String(frame.to_address ?? "").toLowerCase();
+            if (fa.length === 42 && fa !== t) ancestorContracts.add(fa);
+            if (ta.length === 42 && ta !== t) ancestorContracts.add(ta);
+          }
+          if (cur === "") break;
+          const comma = cur.lastIndexOf(",");
+          cur = comma < 0 ? "" : cur.slice(0, comma);
+        }
+      }
       let entry = byTarget.get(t);
       if (!entry) {
         entry = {
@@ -1464,12 +1493,16 @@ export async function runTouchBindingsLeafWritesTask(task, workerInit = {}) {
         byTarget.set(t, entry);
       }
       entry.writeCount += 1;
-      for (const [a, samp] of coLogSamples.entries()) {
+      let matchedCoLogs = 0;
+      for (const a of ancestorContracts) {
+        const samp = txLogSamplesByAddr.get(a);
+        if (!samp) continue;
+        matchedCoLogs += 1;
         if (!entry.coEmittingSamples.has(a) && entry.coEmittingSamples.size < 32) {
           entry.coEmittingSamples.set(a, samp);
         }
       }
-      if (coLogSamples.size === 0) {
+      if (matchedCoLogs === 0) {
         entry.zeroLogWriteCount += 1;
         if (validTopLevelTxTo !== null) {
           if (entry.zeroLogTopLevelTargets.size < 32) {

@@ -81,6 +81,11 @@ export function resolveCoinbaseSweepGasOverhead(
   return nativeSweepSupported ? NATIVE_COINBASE_SWEEP_GAS_OVERHEAD : COINBASE_SWEEP_GAS_OVERHEAD;
 }
 
+/** Optimistic floor for pruning only. Final simulation decides if a guard can be appended. */
+export function minimumPaymentGasOverhead(mode: BribePaymentMode | undefined, profitToken: string): bigint {
+  return canPayBribeViaCoinbase(mode, profitToken) ? WETH_PROFIT_GUARD_GAS_OVERHEAD : 0n;
+}
+
 /**
  * Lower bound on post-refund transaction gas from an inner child-CALL gas delta
  * (such as SolverBatchProbe). Under EIP-3529, end-of-transaction SSTORE clear
@@ -479,6 +484,7 @@ export function buildWethProfitGuardCalldata(input: {
     throw new Error("executeCalldataHex is not eligible for trailing 0x08 WETH profit guard");
   }
   const minPostWeth = preWethBalance + minProfitWeth;
+  if (minPostWeth >= 1n << 256n) throw new Error("WETH profit guard exceeds uint256");
   const script = concatBytes(origScript, encodeAssertBalanceGte(ADDR.WETH, minPostWeth));
   const resolvedRawEntry =
     input.useRawEntry ??

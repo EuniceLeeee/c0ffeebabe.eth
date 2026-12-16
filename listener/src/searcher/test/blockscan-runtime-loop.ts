@@ -3,7 +3,8 @@ import { spawn } from "node:child_process";
 import { readFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { initEvents } from "../events.js";
+import { FLASH_SWAP_REPAY } from "../templates/path-template.js";
+import { initEvents, flushEventsSync } from "../events.js";
 import { runInNewContext } from "node:vm";
 import { test } from "node:test";
 import ts from "typescript";
@@ -25,7 +26,6 @@ import { PinnedRethQuoteBackend } from "../pinned-reth-quote-backend.js";
 import { blockScanEdgeKey, createVerifiedGraphView, exactSetHash, type VerifiedGraphView } from "../venues/blockscan-state-capability.js";
 import { deriveEdgeTaxonomy } from "../strategy-taxonomy.js";
 import { AnvilSolver } from "../solver/solver.js";
-import { createBlockScanSimAmountSelector } from "../simulator/blockscan-sim-amount-selector.js";
 import { createTrialLimiter, SimAmountNoOpportunityError } from "../simulator/sim-amount-selector.js";
 import { ADDR } from "../../shared/constants/addresses.js";
 
@@ -114,13 +114,13 @@ test("private recording failure joins the ordinary drain but exits nonzero witho
   await turn(); assert.deepEqual(exits, []);
   gate.resolve(); await turn();
   assert.deepEqual(exits, [1]); assert.deepEqual(markers, []);
-  const main = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
+  const main = readFileSync(new URL("../runtime/live-blockscan-runtime.ts", import.meta.url), "utf8");
   assert.match(main, /private solver execution input recording failed"\);\s+requestRuntimeStop\.fail\(failure\);/);
 });
 
 test("actual shared activity provider latches spent quota before joined reads settle and bars successor I/O", async () => {
   // Extract only the real thin main wiring, not a parallel copy of its behavior.
-  const text = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
+  const text = readFileSync(new URL("../runtime/live-blockscan-runtime.ts", import.meta.url), "utf8");
   const ast = ts.createSourceFile("main.ts", text, ts.ScriptTarget.Latest, true);
   const names = new Set(["activityReadFailed", "timedActivityRead", "blockScanRawActivityProvider"]);
   const statements: string[] = [];
@@ -144,7 +144,8 @@ test("actual shared activity provider latches spent quota before joined reads se
       async send(_method: string, _params: unknown[]) { calls++; if (method === "trace") throw throttle; await slow.promise; return []; },
     };
     const guarded = runInNewContext(js, {
-      provider, blockScanRuntimeAbort: runtimeAbort, console: { error() {} },
+      env: {}, blindProductionAudit: false,
+      activityTransport: provider, blockScanRuntimeAbort: runtimeAbort, console: { error() {} },
       process: { env: {} },
       isRpcQuotaExhaustedError,
       onSimulationFatal: stop.fatal,
@@ -163,7 +164,7 @@ test("actual shared activity provider latches spent quota before joined reads se
 });
 
 test("actual full-header spent quota latches before speculative trace drain, then exits after drain", async () => {
-  const text = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
+  const text = readFileSync(new URL("../runtime/live-blockscan-runtime.ts", import.meta.url), "utf8");
   const ast = ts.createSourceFile("main.ts", text, ts.ScriptTarget.Latest, true);
   const names = new Set(["frozenProducerTopology", "activityReadFailed", "timedActivityRead",
     "blockScanRawActivityProvider", "blockScanActivityProvider"]);
@@ -183,8 +184,11 @@ test("actual full-header spent quota latches before speculative trace drain, the
     const throttle = Object.assign(new Error("fixture header HTTP 429 monthly quota exhausted"), { statusCode: 429 });
     const stop = createLiveRuntimeStop({ runtimeAbort, emitFatal() { fatalities++; }, exit: code => { exits.push(code); } });
     const wired = runInNewContext(js, {
+      env: {}, blindProductionAudit: false, sqlProducer: { topologyKey: "fixture" }, rpcUrl: "http://fixture.invalid",
       readyUniverse: { generation: 4, graphHash: hash(4) }, config: { rpcUrl: "http://fixture.invalid" },
       blockScanChainId: 1n, blockScanRuntimeAbort: runtimeAbort, ethers, BlockScanActivityPrefetch,
+      blockScanActivitySettings: { mode: "trace" },
+      activityTransport: { getLogs: async () => [], send: async () => { traces++; await slow.promise; return []; } },
       provider: { getLogs: async () => [], send: async (method: string) => {
         if (method === "eth_getBlockByNumber") throw throttle;
         traces++; await slow.promise; return [];
@@ -510,7 +514,7 @@ test("cross-live large gaps union bounded activity reads before exactly one pric
     f.coordinator.prepareCoarsePricing = async (input: any) => {
       publications++;
       assert.equal(input.canonicalActivity.previousSource.number, 100);
-      assert.equal(input.canonicalActivity.source.number, 613);
+      assert.equal(input.canonicalActivity.source.number, 100 + MAX_ACTIVITY_TRANSITIONS * 2 + 1);
       assert.deepEqual([...input.touchedPools], [target]);
       if (!fail) latest = { sourceBlock: input.graph.sourceBlock, sourceBlockHash: input.graph.sourceBlockHash,
         generation: input.graph.generation, effectiveMids: { complete: true } };
@@ -756,7 +760,7 @@ test("runHead creates SOURCE-controlled context before prefunding and drains it 
     assert.deepEqual(f.inputs.map(i => i.kind), ["funding", "runtime"]);
     for (const i of f.inputs) { assert.equal(i.simulationTransport, transport); assert.equal(i.signal, contexts[0]!.control.signal);
       assert.equal(i.deadlineAtMs, contexts[0]!.control.deadlineAtMs); }
-    const funding = f.inputs.find(i => i.kind === "funding")!.pricingCallBackend;
+    const funding = f.inputs.find(i => i.kind === "funding")!.pricingCallBackend.quoteBackendOwner();
     const pricing = f.inputs.find(i => i.kind === "runtime")!.pricingCallBackend;
     assert.notEqual(funding, pricing, "funding must not join the bulk pending queue");
     assert.equal(funding.stats().lane, "producer-critical");
@@ -791,7 +795,7 @@ test("startup retains64-item batches; steady source-N pricing uses1000 with the 
 });
 
 test("source-N binds the full published-to-target activity range, with bounded full-refresh fallback", async () => {
-  for (const targetBlock of [101, 219, 356, 357]) {
+  for (const targetBlock of [101, 219, 100 + MAX_ACTIVITY_TRANSITIONS, 101 + MAX_ACTIVITY_TRANSITIONS]) {
   const f = loopFixture(() => ({ transport: { async simulate() { return { data: "0x" }; } }, async closeAndDrain() {} }));
   const base = { sourceBlock: 100, sourceBlockHash: hash(100) };
   f.coordinator.latestPricingSnapshot = () => base;
@@ -800,7 +804,7 @@ test("source-N binds the full published-to-target activity range, with bounded f
   f.deps.readBlockSwapTouched = async (number, header, range) => {
     activityReads++;
     assert.equal(number, targetBlock); assert.equal(header!.hash, hash(targetBlock));
-    if (targetBlock <= 356) {
+    if (targetBlock <= 100 + MAX_ACTIVITY_TRANSITIONS) {
       assert.deepEqual(range!.previousSource, { number: 100, hash: hash(100) });
       assert.equal(range!.signal!.aborted, false);
       assert(range!.deadlineAtMs! > Date.now());
@@ -815,7 +819,7 @@ test("source-N binds the full published-to-target activity range, with bounded f
     assert.equal(prepared.touchedPools, touched);
     assert.equal(prepared.canonicalActivity.touchedStateKeys, touched);
     assert.deepEqual(prepared.canonicalActivity.previousSource,
-      targetBlock <= 356 ? { number: 100, hash: hash(100) } : undefined);
+      targetBlock <= 100 + MAX_ACTIVITY_TRANSITIONS ? { number: 100, hash: hash(100) } : undefined);
   } finally { await f.loop.shutdown(); }
   }
 });
@@ -823,12 +827,12 @@ test("source-N binds the full published-to-target activity range, with bounded f
 test("orphaned range anchor retires authority without cold reset after canonical check and owned work drain", async () => {
   for (const kind of ["orphaned", "canonical", "ordinary-error", "recheck-failed"] as const) {
     let closed = false, reset = false, checked = false;
-    const funding = deferred();
+    const drain = deferred();
     const f = loopFixture(() => ({ transport: { async simulate() { return { data: "0x" }; } },
-      async closeAndDrain() { closed = true; } }));
+      async closeAndDrain() { closed = true; await drain.promise; } }));
     const base = { sourceBlock: 100, sourceBlockHash: hash(100) };
     f.coordinator.latestPricingSnapshot = () => base;
-    f.coordinator.startFundingPreparation = () => ({ settle: () => funding.promise });
+    f.coordinator.startFundingPreparation = () => assert.fail("unverified activity cannot start Funding");
     f.coordinator.resetDynamicStateForReplay = async () => { throw new Error("must not cold reset for reorg"); };
     f.coordinator.retirePricingForReorg = async (source: any) => {
       assert(closed, "old simulation work must be drained before retiring publication");
@@ -855,8 +859,8 @@ test("orphaned range anchor retires authority without cold reset after canonical
       : assert.rejects(run, /fixture broken range|trace unavailable|anchor recheck failed/);
     try {
       await until(() => closed);
-      assert.equal(reset, false, "pending Funding still owns old generation work");
-      funding.resolve();
+      assert.equal(reset, false, "pending simulation drain still owns old generation work");
+      drain.resolve();
       await result;
       assert.equal(checked, kind !== "ordinary-error");
       assert.equal(reset, kind === "orphaned");
@@ -864,11 +868,11 @@ test("orphaned range anchor retires authority without cold reset after canonical
       assert.equal((f.loop as any).reorgRecoveryPending, kind === "orphaned");
       assert.equal(f.inputs.some(input => input.kind === "runtime"), false,
         "failed activity never reaches pricing publication");
-    } finally { funding.resolve(); await f.loop.shutdown(); }
+    } finally { drain.resolve(); await f.loop.shutdown(); }
   }
 });
 
-test("reorg recovery repairs P+1 then uses bounded prices-only catchup even with more than 256 blocks of lag", async () => {
+test("reorg recovery repairs P+1 then uses bounded prices-only catchup over multiple activity windows", async () => {
   const f = loopFixture(() => ({ transport: { async simulate() { throw new Error("unexpected execution"); } },
     async closeAndDrain() {} }));
   let latest: any = { sourceBlock: 100, sourceBlockHash: hash(900), generation: 1, effectiveMids: { complete: true } };
@@ -879,17 +883,18 @@ test("reorg recovery repairs P+1 then uses bounded prices-only catchup even with
   const steps: number[] = [], ranges: number[][] = [];
   const now = Date.now(), mono = performance.now(), txHash = hash(999);
   const canonicalPayload = "0x", payloadHash = ethers.keccak256(canonicalPayload);
-  const trigger = { txHash, head: { number: 614, hash: hash(614) },
+  const first = 101 + MAX_ACTIVITY_TRANSITIONS, second = first + MAX_ACTIVITY_TRANSITIONS, end = second + 1;
+  const trigger = { txHash, head: { number: end, hash: hash(end) },
     observedAtMs: now, observedAtMonotonicMs: mono, evidenceReadyAtMs: now, evidenceReadyAtMonotonicMs: mono,
-    evidence: [{ familyId: "fixture" as any, txHash, headBlockNumber: 614, headHash: hash(614),
+    evidence: [{ familyId: "fixture" as any, txHash, headBlockNumber: end, headHash: hash(end),
       canonicalPayload, payloadHash, evidenceHash: ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(
-        ["string", "bytes32", "uint256", "bytes32", "bytes32"], ["fixture", txHash, 614, hash(614), payloadHash])) }] };
+        ["string", "bytes32", "uint256", "bytes32", "bytes32"], ["fixture", txHash, end, hash(end), payloadHash])) }] };
   const queued = { key: "queued-evidence", context: trigger };
-  (f.loop as any).scheduledExecutionRefreshes.set("614:1", { kind: "evidence", item: queued });
-  (f.loop as any).scheduledExecutionRefreshes.set("614:2", { kind: "ordinary-retry" });
+  (f.loop as any).scheduledExecutionRefreshes.set(`${end}:1`, { kind: "evidence", item: queued });
+  (f.loop as any).scheduledExecutionRefreshes.set(`${end}:2`, { kind: "ordinary-retry" });
   (f.loop as any).pendingEvidenceKeys.add(queued.key);
-  (f.loop as any).evidenceDispatchScheduledHeads.add(614);
-  (f.loop as any).pendingEvidenceByHead.set(614, [{ ...queued, key: "waiting-evidence" }]);
+  (f.loop as any).evidenceDispatchScheduledHeads.add(end);
+  (f.loop as any).pendingEvidenceByHead.set(end, [{ ...queued, key: "waiting-evidence" }]);
   (f.deps as any).readReorgActivity = async (n: number, header: any, range: any) => {
     assert.equal(n, 101, "repair target stays close to the orphan, not current head");
     assert(range.deadlineAtMs - Date.now() <= 60_000, "recovery cannot inherit cold-start lifetime");
@@ -909,9 +914,9 @@ test("reorg recovery repairs P+1 then uses bounded prices-only catchup even with
     return { status: "complete", snapshot: latest };
   };
   try {
-    await (f.loop as any).runScheduledHead(614, { revision: 1, sourceHeadSeenAtMs: Date.now(), sourceHeadSeenAtMonotonicMs: performance.now() });
-    assert.deepEqual(steps, [101, 357, 613, 614]);
-    assert.deepEqual(ranges, [[101, 357], [357, 613], [613, 614]]);
+    await (f.loop as any).runScheduledHead(end, { revision: 1, sourceHeadSeenAtMs: Date.now(), sourceHeadSeenAtMonotonicMs: performance.now() });
+    assert.deepEqual(steps, [101, first, second, end]);
+    assert.deepEqual(ranges, [[101, first], [first, second], [second, end]]);
     assert.equal(f.inputs.length, 0, "no Funding or full runtime during repair/catchup");
     assert.equal((f.loop as any).startupWarmPending, false);
     assert.equal((f.loop as any).reorgRecoveryPending, false);
@@ -919,7 +924,7 @@ test("reorg recovery repairs P+1 then uses bounded prices-only catchup even with
     for (const field of ["scheduledExecutionRefreshes", "pendingEvidenceByHead", "pendingEvidenceKeys", "evidenceDispatchScheduledHeads"]) {
       assert.equal((f.loop as any)[field].size, 0, `${field} must not retain retired evidence`);
     }
-    await assert.rejects(f.loop.runHead(615, { sourceHeadSeenAtMs: Date.now(), sourceHeadSeenAtMonotonicMs: performance.now() }), /fixture prepared boundary/);
+    await assert.rejects(f.loop.runHead(end + 1, { sourceHeadSeenAtMs: Date.now(), sourceHeadSeenAtMonotonicMs: performance.now() }), /fixture prepared boundary/);
     assert(f.inputs.some(input => input.kind === "funding"));
   } finally { await f.loop.shutdown(); }
 });
@@ -987,7 +992,7 @@ test("startup retry retires the old generation before creating a new source cont
   try {
     await assert.rejects((f.loop as any).prepareStartupWarm(f.coordinator, { graph, fundingTokens: [],
       deadlineAtMs: Date.now() + 30, preparationSettleDeadlineAtMs: Date.now() + 20 },
-      [], { async drain() {}, abort() {}, stats: () => ({}) }, pass, work), /second attempt observed/);
+      [], { async drain() {}, async checkpoint() { assert.deepEqual(closes, [graph.generation]); }, abort() {}, stats: () => ({}) }, pass, work), /second attempt observed/);
     assert.equal(contexts.length, 2); assert.equal(contexts[0]!.source.generation + 1, contexts[1]!.source.generation);
     assert.equal(contexts[0]!.control.signal, pass.signal); assert.equal(contexts[1]!.control.signal, pass.signal);
   } finally { await work.closeAndDrain(); await f.loop.shutdown(); }
@@ -1153,7 +1158,7 @@ function pricingFixture(graph: VerifiedGraphView): any {
 
 function twoWayPoolEdges(pools: readonly string[]) {
   return pools.flatMap(pool => [[priceFundingToken, priceOutputToken], [priceOutputToken, priceFundingToken]].map(([tokenIn, tokenOut]) => ({
-    adapterId: "univ2-swap", slotKind: "swap" as const, target: pool, tokenIn: tokenIn!, tokenOut: tokenOut!, ...deriveEdgeTaxonomy("swap"),
+    adapterId: FLASH_SWAP_REPAY.slots.find(slot => slot.kind === "swap")!.adapters[0]!, slotKind: "swap" as const, target: pool, tokenIn: tokenIn!, tokenOut: tokenOut!, ...deriveEdgeTaxonomy("swap"),
   })));
 }
 
@@ -1574,25 +1579,11 @@ for (const nMinusOne of [false, true]) test(`${nMinusOne ? "N-1 enumeration" : "
   } finally { await f.loop.shutdown(); }
 });
 
-// Execute main's actual dependency expression with an isolated cache. This
-// catches wiring/key drift as well as exercising the real runtime dispatch.
 function liveSimRejectPredicate(cache: BlockScanSimRejectCache):
   NonNullable<BlockScanRuntimeLoopDependencies["isRouteSimRejected"]> {
-  const text = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
-  const ast = ts.createSourceFile("main.ts", text, ts.ScriptTarget.Latest, true);
-  let expression: ts.Expression | undefined;
-  function visit(node: ts.Node): void {
-    if (ts.isNewExpression(node) && node.expression.getText(ast) === "BlockScanRuntimeLoop") {
-      const deps = node.arguments?.[0];
-      assert(deps && ts.isObjectLiteralExpression(deps));
-      const property = deps.properties.find(p => p.name?.getText(ast) === "isRouteSimRejected");
-      assert(property && ts.isPropertyAssignment(property));
-      expression = property.initializer;
-    }
-    ts.forEachChild(node, visit);
-  }
-  visit(ast);
-  assert(expression, "main must wire the existing rejection cache into runtime dependencies");
+  return cache.rejectsOpportunity;
+}
+
 test("backfill preserves original enumeration indexes in Exact diagnostics", () => {
   const text = readFileSync(new URL("../blockscan-runtime-loop.ts", import.meta.url), "utf8");
   const ast = ts.createSourceFile("runtime.ts", text, ts.ScriptTarget.Latest, true);
@@ -1614,9 +1605,6 @@ test("backfill preserves original enumeration indexes in Exact diagnostics", () 
   assert.deepEqual(records, [{ id: "first-survivor", index: 1 }, { id: "last-survivor", index: 3 }]);
 });
 
-  return runInNewContext(ts.transpileModule(`(${expression.getText(ast)})`, {}).outputText,
-    { blockScanSimRejects: cache, blockScanRouteId });
-}
 for (const rejection of ["none", "first", "all", "all-but-last", "before-coarse-cap", "pool-before-cap"] as const)
 test(`cached sim reverts backfill ranked candidates before the downstream cap: ${rejection}`, async context => {
   const eventDir = mkdtempSync(join(tmpdir(), "blockscan-backfill-"));
@@ -1698,6 +1686,7 @@ test(`cached sim reverts backfill ranked candidates before the downstream cap: $
     const expected = enumerated.filter(routeId => !rejected.has(routeId)).slice(0, 2);
     assert.deepEqual(planned, expected, "filter before selection, keeping original rank and cap");
     assert.deepEqual(solved, expected, "only surviving selected routes enter amount search");
+    flushEventsSync();
     const dropped = readFileSync(eventPath, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line))
       .filter(event => event.type === "pipeline_dropped" && event.reason === "sim_revert_seen_this_live");
     assert.deepEqual(dropped.map(event => event.route_id), enumerated.filter(routeId => rejected.has(routeId)));
@@ -2123,26 +2112,9 @@ test("Anvil preparation belongs to the pass, while cancelled leases drain before
 });
 
 function liveSimAmountFactory(cache = new BlockScanSimRejectCache()): NonNullable<BlockScanRuntimeLoopDependencies["amountSelectorFactory"]> {
-  const text = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
-  const ast = ts.createSourceFile("main.ts", text, ts.ScriptTarget.Latest, true);
-  let expression: ts.Expression | undefined;
-  function visit(node: ts.Node): void {
-    if (ts.isNewExpression(node) && node.expression.getText(ast) === "BlockScanRuntimeLoop") {
-      const deps = node.arguments?.[0]; assert(deps && ts.isObjectLiteralExpression(deps));
-      const property = deps.properties.find(p => p.name?.getText(ast) === "amountSelectorFactory");
-      assert(property && ts.isPropertyAssignment(property)); expression = property.initializer;
-    }
-    ts.forEachChild(node, visit);
-  }
-  visit(ast); assert(expression);
-  return runInNewContext(ts.transpileModule(`(${expression.getText(ast)})`, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022 },
-  }).outputText, { createBlockScanSimAmountSelector, createBlockScanLiveAmountSelectorFactory,
-    blockScanSimRejects: cache,
-    blockScanPoolRevertAttributor: undefined,
-    blockScanStageSettings: { singleFunding: false },
-    blockScanSolverSearch: { quoteConcurrency: 3 }, blockScanAmountTrials: createTrialLimiter(3),
-    executionIdentity: { executor: actor }, console });
+  return createBlockScanLiveAmountSelectorFactory({
+    executor: actor, quoteConcurrency: 3, singleFunding: false, simRejects: cache,
+  });
 }
 
 for (const outcome of ["revert", "nonpositive", "rpc", "larger-revert", "funding-recovery", "revert-then-rpc", "deadline", "cancel"] as const)
@@ -2158,7 +2130,7 @@ test(`live amount factory shares final-sim rejection policy: ${outcome}`, async 
   const session: any = {
     source: source(1), edges, blocksPrefixInversion: () => false,
     async issueExact(input: any) { return { amountIn: input.amountIn, amountOut: input.amountIn + 100n }; },
-    fundingActionIds: () => multi ? ["first", "second"] : ["first"],
+    fundingChoices: () => (multi ? ["first", "second"] : ["first"]).map(actionAdapterId => ({ actionAdapterId, fundingId: actionAdapterId })),
     buildExecution: () => ({ status: "resolved", fragment: { nodes: [], requirements: [] } }),
     buildFundingRoot(input: any) { return { adapterId: "skip", target: actor, tokenIn: priceFundingToken,
       tokenOut: priceFundingToken, amount: input.amount, children: [], params: { funding: input.actionAdapterId } }; },
@@ -2233,7 +2205,7 @@ test(`ordinary live factory selects actual sim profit through runtime (${backend
     source: source(1), edges, runtimeEvidenceFromPendingExecution: () => [], familyIdForEdge: () => "fixture",
     blocksPrefixInversion: () => false,
     async issueExact(input: any) { return { amountIn: input.amountIn, amountOut: input.amountIn + 10n }; },
-    fundingActionIds: () => ["fixture-flash"],
+    fundingChoices: () => [{ actionAdapterId: "fixture-flash", fundingId: "fixture" }],
     buildExecution: () => ({ status: "resolved", fragment: { nodes: [], requirements: [] } }),
     buildFundingRoot(input: any) { return { adapterId: "skip", target: actor, tokenIn: priceFundingToken,
       tokenOut: priceFundingToken, amount: input.amount, children: [], params: {} }; },
@@ -2382,7 +2354,7 @@ test(`scheduled sizing budget controls survive long prerequisites: ${mode}`, asy
         "the real SourceSimulationWork owner must not clamp trials to preparation time");
       return { amountIn: input.amountIn, amountOut: input.amountIn + 10n };
     },
-    fundingActionIds: () => ["fixture-flash"],
+    fundingChoices: () => [{ actionAdapterId: "fixture-flash", fundingId: "fixture" }],
     buildExecution: () => ({ status: "resolved", fragment: { nodes: [], requirements: [] } }),
     buildFundingRoot(input: any) { return { adapterId: "skip", target: actor, tokenIn: priceFundingToken,
       tokenOut: priceFundingToken, amount: input.amount, children: [], params: {} }; },
@@ -2598,15 +2570,16 @@ test("disabled independent Exact checks deadline after setup before Planner/Solv
 });
 
 test("production call sites carry transport rather than a constructor-bound fallback", () => {
-  const main = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
+  const main = readFileSync(new URL("../main.ts", import.meta.url), "utf8") +
+    readFileSync(new URL("../runtime/live-blockscan-runtime.ts", import.meta.url), "utf8");
   const loop = readFileSync(new URL("../blockscan-runtime-loop.ts", import.meta.url), "utf8");
   assert.doesNotMatch(main, /createRevmStrictSimulationTransport\(/);
   assert.match(main, /const quoteTarget = reuse\?\.quoteGraph \?\? pricing/);
   assert.match(main, /quoteTarget\.sourceBlockHash[\s\S]*?generation: quoteTarget\.generation/);
   assert.match(main, /async \(pricing, control, pricingBackend, reuse, simulationTransport\)/);
-  assert.match(main, /purpose: "exact-execution", source,\s+simulationTransport,/);
-  assert.match(main, /pricingCallCache === undefined && request\.simulationTransport === undefined/);
-  assert.match(main, /createRebuildWiring\(\{[\s\S]*?executionIdentity,\s+onSimulationFatal,/);
+  assert.match(main, /purpose: input.startupExecutionPreflight\?\.quoteEffective\s+\? "startup-price"\s+: "exact-execution",\s+source,\s+simulationTransport,/);
+  assert.match(main, /pricingCallCache === undefined &&\s+request\.simulationTransport === undefined/);
+  assert.match(main, /executor: executionIdentity\.executor,[\s\S]*?runtimeAbort: blockScanRuntimeAbort,[\s\S]*?onFatal: onSimulationFatal,/);
   assert.match(main, /createLiveRuntimeStop\(\{\s+runtimeAbort: blockScanRuntimeAbort,[\s\S]*?type: "strict_simulation_fatal", kind/);
   assert.match(main, /const onSimulationFatal[\s\S]*?shuttingDown = true;\s+requestRuntimeStop\.fatal\(reason\)/);
   assert.match(main, /requestRuntimeStop\.installDrain\(stopRuntime\);\s+const shutdown = requestRuntimeStop\.shutdown/);

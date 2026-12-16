@@ -28,7 +28,7 @@ import { PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG as catalog,
   PRODUCTION_FAMILY_ACTIVATIONS } from "./venues/production-family-composition.js";
 import { PRODUCTION_STRICT_FAMILY_DECLARATIONS as declarations } from "./strict-production-family-declarations.js";
 import { BlockScanRuntimeLoop, type BlockScanRuntimeLoopDependencies } from "./blockscan-runtime-loop.js";
-import { createBlockScanPriceRuntime, createLiveSourceSimulationFactory, createBlockScanLiveAmountSelectorFactory, logBlockScanAmountEvent, maybeSubmitBlockScanAtomic,
+import { createBlockScanPriceRuntime, createLiveSourceSimulationFactory, logBlockScanAmountEvent, maybeSubmitBlockScanAtomic,
   resolveBlockScanCoreConfig, resolveBlockScanRefineCandidates, resolveBlockScanAtomicPolicy, resolveBlockScanLiveStageSettings } from "./main.js";
 import { readBlockTouchedStateKeys, type BlockTouchedCanonicalAnchor } from "./blockscan-touched-state.js";
 import { BlockScanActivityPrefetch } from "./blockscan-activity-prefetch.js";
@@ -41,10 +41,11 @@ import { parseBlockScanObservedHeader, readBlockScanObservedHeader, type BlockSc
 import { TemplatePlanner } from "./planner/planner.js";
 import { AnvilSolver } from "./solver/solver.js";
 import { BotVMSimulator } from "./simulator/botvm-simulator.js";
-import { EthSimulateV1Simulator, buildEthSimulateV1ExecutionInput } from "./simulator/eth-simulate-v1.js";
+import { PRODUCTION_EXECUTION_SETTINGS } from "./production-startup-package.mjs";
+import { createExecutionCore } from "./execution/execution-core.js";
+import { type EthSimulateV1Simulator, buildEthSimulateV1ExecutionInput } from "./simulator/eth-simulate-v1.js";
 import { SourceBlockSimulator } from "./simulator/source-block.js";
 import { strictFundingExecutionResource } from "./strict-execution-projection.js";
-import { resolveBlockScanSolverSearchConfig } from "./blockscan-solver-search-config.js";
 import { BlockScanSimRejectCache } from "./blockscan-sim-reject-cache.js";
 import { createBlockScanStartupExecutionPreflight } from "./blockscan-startup-execution-preflight.js";
 import { createStartupNodeSimulation } from "./blockscan-startup-node-simulation.js";
@@ -88,7 +89,7 @@ const HELP = `Usage: npm run searcher:at-block -- --ready CHECKPOINT --block NUM
   --startup-table-only   Validate/read the startup table, then exit without RPC or block execution.
   --import-startup-results DIR  With --startup-table-only: import a completed full prefix-test result.
   --refresh-startup-table Explicitly simulate startup again and save a NEW table; never overwrite.
-  --amount-selector MODE solver (default) | sim (shared live autonomous amount search).
+  --amount-selector MODE sim (default for online sizing) | solver (diagnostic).
   --only-enumerated-rank NUMBER  Size one naturally emitted candidate within the normal downstream cap.
                         Full enumeration is saved unchanged; no route/amount injection.
   --spread-bps NUMBER    Enumeration spread; 50 = 0.5%, 0 = strictly >0%.
@@ -166,7 +167,7 @@ export function parseAtBlockArgs(argv: string[]) {
       "--through-block requires an existing complete benchmark baseline; cold-start windows are disabled");
   }
   const executionMode = v["execution-mode"] ?? "next-block";
-  const amountSelector = v["amount-selector"] ?? (v["benchmark-baseline"] ? "sim" : "solver");
+  const amountSelector = v["amount-selector"] ?? (!v.offline && (through === "solver" || through === "ev") ? "sim" : "solver");
   assert(amountSelector === "solver" || amountSelector === "sim", "invalid --amount-selector");
   assert(executionMode === "next-block" || executionMode === "source-block", "invalid --execution-mode");
   if (v["benchmark-baseline"]) {
@@ -212,7 +213,7 @@ export function parseAtBlockArgs(argv: string[]) {
     fixedEffectiveWethInput = ethers.parseEther(v["effective-weth-input"]);
     assert(fixedEffectiveWethInput > 0n && fixedEffectiveWethInput <= ethers.MaxUint256, "invalid --effective-weth-input");
   }
-  return { ...v, throughBlock, maxCandidates, fixedEffectiveWethInput, fundingTokens, executionMode, amountSelector, onlyEnumeratedRank, through: through as "prices" | "enumerate" | "solver" | "ev", block, budgetMs, runBudgetMs, pricingBatchSize, out: resolve(v.out) };
+  return { ...v, throughBlock, maxCandidates, fixedEffectiveWethInput, fundingTokens, executionMode, amountSelector: amountSelector as "sim" | "solver", onlyEnumeratedRank, through: through as "prices" | "enumerate" | "solver" | "ev", block, budgetMs, runBudgetMs, pricingBatchSize, out: resolve(v.out) };
 }
 
 /** CLI-only parameter adapter. The production backend itself splits oversized
@@ -389,7 +390,8 @@ export function assertHistoricalNativeDelta(firstBlock: boolean,
 export async function runAtBlock(argv: string[]): Promise<void> {
   const args = parseAtBlockArgs(argv);
   if (!args) { console.log(HELP); return; }
-  const env = { ...publicEnvironment(args["env-file"]), ...process.env };
+  const defaults = args.offline ? {} : PRODUCTION_EXECUTION_SETTINGS;
+  const env = { ...defaults, ...publicEnvironment(args["env-file"]), ...process.env };
   assertFamilyActivationEnvironment(PRODUCTION_FAMILY_ACTIVATIONS, env);
   assert(!existsSync(args.out), "--out must be a new directory; input files are never overwritten");
   mkdirSync(args.out, { recursive: true, mode: 0o700 });
@@ -414,7 +416,7 @@ export async function runAtBlock(argv: string[]): Promise<void> {
     source: benchmark.baseline.pricing.pricing.effectiveMids!.source, chainId: benchmark.baseline.chainId,
     executor: (args.executor ?? env.BOTVM_ADDRESS ?? benchmark.baseline.executor).toLowerCase(),
     owner: (args.owner ?? env.BOTVM_OWNER ?? benchmark.baseline.owner).toLowerCase(),
-    executorCode: executorRuntimeCode?.keccak256 ?? "chain", rawEntry: rawExecutionEntryEnabled(process.env.SEARCHER_BOTVM_RAW_ENTRY),
+    executorCode: executorRuntimeCode?.keccak256 ?? "chain", rawEntry: args.executionMode !== "source-block" && rawExecutionEntryEnabled(env.SEARCHER_BOTVM_RAW_ENTRY),
     implementationSha256: startupTableImplementation(),
   } : undefined;
   const startupExpected = benchmark ? new Map([...benchmark.baseline.pricing.pricing.effectiveMids!.rows]
@@ -473,7 +475,10 @@ export async function runAtBlock(argv: string[]): Promise<void> {
   const experimentRejects = args["experiment-reverts"] ? historicalExperimentReverts(args["experiment-reverts"], restored!) : undefined;
   await rejects?.verifyEvidence();
   if (rejectBytes !== undefined) save("rejected-routes-input.json", JSON.parse(rejectBytes));
-  const configEnv: NodeJS.ProcessEnv = { ...(restored?.config ?? process.env),
+  // A restored run owns its recorded settings. A fresh online run inherits
+  // the same execution defaults as the production package, without live authority.
+  const configEnv: NodeJS.ProcessEnv = { ...defaults, ...(restored?.config ?? process.env),
+    SEARCHER_DRY_RUN: "1", SEARCHER_SUBMIT: "0", SEARCHER_BLOCKSCAN_SUBMIT: "0",
     ...(args.maxCandidates === undefined ? {} : { SEARCHER_BLOCKSCAN_MAX_CANDIDATES: String(args.maxCandidates),
       SEARCHER_BLOCKSCAN_REFINE_CANDIDATES: String(args.maxCandidates) }),
     ...(args["spread-bps"] === undefined ? {} : { SEARCHER_BLOCKSCAN_MIN_SPREAD_BPS: args["spread-bps"] }),
@@ -544,7 +549,7 @@ export async function runAtBlock(argv: string[]): Promise<void> {
   const executor = args.executor ?? env.BOTVM_ADDRESS;
   const owner = args.owner ?? env.BOTVM_OWNER;
   assert(executor && ethers.isAddress(executor) && owner && ethers.isAddress(owner), "public --executor and --owner required (or BOTVM_ADDRESS/BOTVM_OWNER)");
-  const policy = { ...resolveBlockScanAtomicPolicy(configEnv, cfg.maxHops), dryRun: true, blockScanSubmit: false, evGate: true };
+  const replayPolicy = { ...resolveBlockScanAtomicPolicy(configEnv, cfg.maxHops), dryRun: true, blockScanSubmit: false, evGate: true };
   let readyPath = args.ready ?? saved?.readyPath;
   if (!readyPath && args.prices) {
     // Existing frozen historical tables carry Ready provenance in input.json.
@@ -634,8 +639,11 @@ export async function runAtBlock(argv: string[]): Promise<void> {
       ? loadBotVmRuntimeCode(owner) : executorRuntimeCode;
     if (finalSimulationExecutorRuntimeCode) save("final-simulation-executor-code.json", {
       ...finalSimulationExecutorRuntimeCode, scope: "search/final simulation only; startup table identity unchanged" });
+    const simulationRuntime = finalSimulationExecutorRuntimeCode ?? await provider.getCode(executor, args.block)
+      .then(code => ({ code, keccak256: ethers.keccak256(code) }));
+    assert(simulationRuntime?.code && simulationRuntime.code !== "0x", "historical simulation requires executor code");
     const sourceSimulationFactory = createLiveSourceSimulationFactory({ rpcUrl, chainId: Number(chainId),
-      executor, executorRuntimeCode: finalSimulationExecutorRuntimeCode ?? await provider.getCode(executor, args.block).then(code => ({ code, keccak256: ethers.keccak256(code) })),
+      executor, executorRuntimeCode: simulationRuntime,
       allowExecutorCodeOverride: dryRunBotVmCodeOverrideEnabled(configEnv.SEARCHER_DRY_RUN_BOTVM_CODE_OVERRIDE, true, false),
       executablePath: args["revm-bin"] ?? env.SEARCHER_REVM_SIM_BIN,
       timeoutMs: benchmark ? liveSettings.sourceSimulationTimeoutMs : 120_000, runtimeAbort: abort,
@@ -671,11 +679,11 @@ export async function runAtBlock(argv: string[]): Promise<void> {
     const startupFilterEnabled = startupFilterFlag === "1";
     assert(!startupFilterEnabled || benchmark, "startup filtering requires an existing-baseline benchmark");
     const startupFilterRows: Readonly<Record<string, unknown>>[] = [];
-    const search = resolveBlockScanSolverSearchConfig(configEnv);
+    const search = liveSettings.solverSearch;
     const productionStartup = createBlockScanStartupExecutionPreflight({ ...identity, simRejects,
       concurrency: 32,
       simulateStandalone: createStartupNodeSimulation({ rpcUrl, chainId, ...identity, executorRuntimeCode,
-        rawExecutionEntry: benchmark ? rawExecutionEntryEnabled(configEnv.SEARCHER_BOTVM_RAW_ENTRY) : false,
+        rawExecutionEntry: args.executionMode !== "source-block" && rawExecutionEntryEnabled(configEnv.SEARCHER_BOTVM_RAW_ENTRY),
         scheduler, requestsPerSecond: 200 }),
       onObservation: observation => {
         if (startupFilterEnabled) startupFilterRows.push(observation);
@@ -796,7 +804,7 @@ export async function runAtBlock(argv: string[]): Promise<void> {
     }) : undefined;
     if (benchmark) assert((configEnv.SEARCHER_BLOCKSCAN_FINAL_SIM_METHOD ?? "eth_simulateV1") === "eth_simulateV1",
       "this benchmark requires the same production eth_simulateV1 backend");
-    const rawEntry = benchmark ? rawExecutionEntryEnabled(configEnv.SEARCHER_BOTVM_RAW_ENTRY) : false;
+    const rawEntry = args.executionMode !== "source-block" && rawExecutionEntryEnabled(configEnv.SEARCHER_BOTVM_RAW_ENTRY);
     const chainDiagnosticCode = !finalSimulationExecutorRuntimeCode && poolReverts
       ? loadBotVmRuntimeCode(owner) : undefined;
     if (chainDiagnosticCode || (rawEntry && !finalSimulationExecutorRuntimeCode)) {
@@ -806,9 +814,24 @@ export async function runAtBlock(argv: string[]): Promise<void> {
     }
     const executionEntry = (scriptHex: string) => rawEntry && canUseRawExecuteCalldata(ethers.getBytes(scriptHex))
       ? { executionEntry: "raw" as const } : {};
-    const directSimulator = sourceSimulator ?? Object.assign(new EthSimulateV1Simulator(rpcUrl, executor, owner, finalSimulationExecutorRuntimeCode, rawEntry, chainDiagnosticCode,
-      { solverBatchProbe: process.env.SEARCHER_SOLVER_BATCH_PROBE !== "0" }),
-    { concurrency: benchmark ? liveSettings.finalSimulationConcurrency : 1 });
+    const executionCore = createExecutionCore({
+      dryRun: true, env: configEnv, rpcUrl, executor, owner, executorCode: simulationRuntime.code,
+      override: finalSimulationExecutorRuntimeCode, chainDiagnostics: chainDiagnosticCode,
+    });
+    const nextBlockSimulator = sourceSimulator ? undefined : executionCore.createSimulator();
+    const execution = executionCore.blockScan({
+      policy: replayPolicy, settings: liveSettings, simulator: nextBlockSimulator,
+      simRejects, poolRevertAttributor: poolReverts, diagnosticSelector: args.amountSelector,
+      trialConcurrencyCap: sourceSimulator?.concurrency,
+      historicalReject: rejects && (opportunity => rejects.ids.has(blockScanRouteId(opportunity.seedEdges))),
+      record: event => {
+        if (benchmark) logBlockScanAmountEvent(event);
+        save(`amount-event-${++amountEventSequence}.json`, event);
+      },
+    });
+    const policy = execution.atomic.config;
+    const directSimulator = sourceSimulator ?? Object.assign(nextBlockSimulator!,
+      { concurrency: liveSettings.finalSimulationConcurrency });
     // Observe the production simulator; do not add a candidate/trial scheduler.
     const simulate = directSimulator.simulate.bind(directSimulator);
     let trialSequence = 0;
@@ -830,7 +853,7 @@ export async function runAtBlock(argv: string[]): Promise<void> {
       }
     };
     // Historical backends declare their execution capacity independently of hop quotes.
-    const simTrialConcurrency = benchmark ? search.quoteConcurrency : Math.min(search.quoteConcurrency, directSimulator.concurrency);
+    const { simTrialConcurrency } = execution;
     const provenance = { readyPath, readySha256: readyHash, topologySource: ready.cutoff, stateSource: anchor,
       executionMode: args.executionMode, amountSelector: args.amountSelector, onlyEnumeratedRank: args.onlyEnumeratedRank, simTrialConcurrency, sourceHeader: rawAnchor, chainId: chainId.toString(),
       ...(executorRuntimeCode ? { counterfactualExecutorCode: { address: executor.toLowerCase(), keccak256: executorRuntimeCode.keccak256 } } : {}),
@@ -860,20 +883,9 @@ export async function runAtBlock(argv: string[]): Promise<void> {
       enabled: true, blockScanConfig: cfg, executionWorkers: executionStates.map(state => ({ state, solver: new AnvilSolver(),
         simulator: new BotVMSimulator(state, executor, owner) })), finalSimulationWorkers: [],
       directFinalSimulation: directSimulator,
+      ...execution.loop,
       historicalReadOnly: true,
       ...(args.executionMode === "source-block" ? { historicalExecutionMode: "source-block" as const } : {}),
-      isRouteSimRejected: opportunity => rejects?.ids.has(blockScanRouteId(opportunity.seedEdges)) === true ||
-        simRejects.has(blockScanRouteId(opportunity.seedEdges)) ||
-        opportunity.seedEdges.some(edge => simRejects.hasPool(edge)),
-      isPoolSimRejected: simRejects.poolPredicate(),
-      ...(args.amountSelector === "sim" ? { amountSelectorFactory: createBlockScanLiveAmountSelectorFactory({
-        executor, quoteConcurrency: simTrialConcurrency, simRejects,
-        ...(benchmark ? { singleFunding: liveSettings.singleFunding, poolRevertAttributor: poolReverts } : {}),
-        record: event => {
-          if (benchmark) logBlockScanAmountEvent(event);
-          save(`amount-event-${++amountEventSequence}.json`, event);
-        },
-      }) } : {}),
       rpcUrl, strictSession: prices.strictSessionFor, runtimeAbort: abort, rethTransportScheduler: scheduler,
       sourceSimulationFactory,
       ...(benchmark ? { routeTelemetry, rpcThrottleObservation: new LiveRpcThrottleObservation(
@@ -892,10 +904,7 @@ export async function runAtBlock(argv: string[]): Promise<void> {
       startupWarmBudgetMs: liveSettings.startupWarmBudgetMs,
       hotPricingFamilyBudgetMs: args.budgetMs,
       refineCandidates: coarseCfg.maxCandidates, solveReserveMs: 2500,
-      solverGridHalfWidth: search.gridHalfWidth, solverAmountGrid: search.amountGrid, solverGssMaxTries: search.gssMaxTries,
-      solverQuoteConcurrency: search.quoteConcurrency, amountReference: prices.blockScanAmountReference,
-      // Historical opt-in forwards the resolved setting; default/live policy is unchanged.
-      ...(sourceSimulator || benchmark ? { solverQuoteToleranceRawUnits: search.quoteToleranceRawUnits } : {}),
+      amountReference: prices.blockScanAmountReference,
       exactConcurrency: 16, exactProbeTimeoutMs: 4000, executorAddress: executor,
       ...(priceWindow ? { largeGraphEdgeThreshold: liveSettings.largeGraphEdgeThreshold,
         exactRefineHardBudgetMs: liveSettings.exactRefineHardBudgetMs,
@@ -944,14 +953,14 @@ export async function runAtBlock(argv: string[]): Promise<void> {
           throw error;
         }
       },
-      submitAtomic: input => maybeSubmitBlockScanAtomic({ ...input, provider, config: policy, historicalReadOnly: true,
-        ...(sourceSimulator ? { historicalExecutionMode: "source-block" as const,
-          onHistoricalEv: ({ evaluation, calldata }: { evaluation: Awaited<ReturnType<typeof import("./ev-evaluator.js").evaluateEv>>; calldata: string }) =>
-            save(`ev-${++evSequence}.json`, { executionMode: "source-block", sourceBlock: input.sourceBlock,
-              sourceBlockHash: input.sourceBlockHash, implementation, calldataSha256: sha256(Buffer.from(ethers.getBytes(calldata))),
-              flashAmount: input.resolved.flashAmount, profitToken: input.resolved.profitToken, policy, evaluation }),
-        } : {}),
-        collectBlindAudit: !benchmark, simRejects, poolRevertAttributor: poolReverts,
+      submitAtomic: input => maybeSubmitBlockScanAtomic({ ...input, ...execution.atomic, provider, historicalReadOnly: true,
+        ...(sourceSimulator ? { historicalExecutionMode: "source-block" as const } : {}),
+        onHistoricalEv: ({ evaluation, calldata, bribePaymentMode, minGuardProfitWeth, paymentUnavailable }) =>
+          save(`ev-${++evSequence}.json`, { executionMode: args.executionMode, sourceBlock: input.sourceBlock,
+            sourceBlockHash: input.sourceBlockHash, implementation, calldataSha256: sha256(Buffer.from(ethers.getBytes(calldata))),
+            flashAmount: input.resolved.flashAmount, profitToken: input.resolved.profitToken, policy,
+            evaluation, bribePaymentMode, minGuardProfitWeth, paymentUnavailable }),
+        collectBlindAudit: !benchmark,
         strategyVersions: { strategy_view_version: "historical-diagnostic", blockscan_view_hash: ready.graphHash },
         bundleRouter: { async submit() { throw new Error("historical CLI cannot submit"); } },
         submissionCoordinator: { offer() { throw new Error("historical CLI cannot submit"); } },

@@ -1,3 +1,5 @@
+import { startPublicQuoteStream } from "./public-quote-stream.js";
+import { backrunMinimumNet } from "../execution/execution-core.js";
 import { dirname, join } from "node:path";
 import { ethers } from "ethers";
 import {
@@ -7,8 +9,6 @@ import {
 import type { BuilderEvidenceSink } from "../../shared/builder-observations.js";
 import { resolveProfitMode } from "../../shared/profit-mode.js";
 import {
-  DEFAULT_STATE_STREAM_BUILDER_NAMES,
-  DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES,
   type BuilderEndpoint,
 } from "../../submitter.js";
 import {
@@ -24,6 +24,7 @@ import type {
 import {
   BuilderBundleExecutor,
   DEFAULT_PROPAMM_BUILDER_HTTP_TIMEOUT_MS,
+  resolveStreamBuilderEndpoints,
   resolveConfiguredBuilderEndpoints,
 } from "../execution/builder-bundle-channel.js";
 import { MevBlockerExecutor } from "../execution/mev-blocker-channel.js";
@@ -41,8 +42,10 @@ import {
   serializeBackrunTxToRawHex,
 } from "../orderflow/public-mempool-source.js";
 import {
+  backrunLatencyFields,
   createBackrunVictimRuntime,
   createPinnedOwnerStateReader,
+  backrunSigningState,
   type BackrunVictimRuntime,
 } from "./backrun-victim-runtime.js";
 import type { assembleLiveBlockScanRuntime } from "./live-blockscan-runtime.js";
@@ -111,12 +114,6 @@ export function parseBackrunTriggerConfig(raw: string | undefined): BackrunTrigg
   if (builderStateStream) ordered.push("builder-state-stream");
   const mode = ordered.join(",") as BackrunTriggerMode;
   return Object.freeze({ mode, mevBlocker, publicMempool, builderStateStream });
-}
-
-function positiveBigInt(raw: string | undefined, fallback: bigint): bigint {
-  if (raw === undefined || raw === "") return fallback;
-  if (!/^\d+$/.test(raw)) throw new Error(`invalid integer: ${raw}`);
-  return BigInt(raw);
 }
 
 function positiveInt(raw: string | undefined, fallback: number): number {
@@ -206,7 +203,7 @@ export function parsePublicMempoolTriggerEnv(input: {
     Math.max(256, concurrency * 32),
   );
   const builders = resolveConfiguredBuilderEndpoints(env.SEARCHER_PUBLIC_MEMPOOL_BUILDERS);
-  const minNetProfitWei = positiveBigInt(env.SEARCHER_BACKRUN_MIN_NET_WEI, 1_000_000_000_000n);
+  const minNetProfitWei = backrunMinimumNet(env);
   const targetBlockSpan: 1 | 2 =
     (env.SEARCHER_PUBLIC_MEMPOOL_TARGET_BLOCK_SPAN ?? env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN) === "2"
       ? 2
@@ -226,9 +223,7 @@ export function parsePublicMempoolTriggerEnv(input: {
   const pammBuildersRaw =
     env.SEARCHER_PUBLIC_MEMPOOL_PAMM_BUILDERS?.trim() ||
     env.SEARCHER_STATE_STREAM_BUILDERS?.trim();
-  const pammOverlayBuilders = resolveConfiguredBuilderEndpoints(
-    pammBuildersRaw ? pammBuildersRaw : DEFAULT_STATE_STREAM_BUILDER_NAMES,
-  );
+  const pammOverlayBuilders = resolveStreamBuilderEndpoints(pammBuildersRaw);
   const explicitHttpTimeout = env.SEARCHER_STATE_STREAM_HTTP_TIMEOUT_MS?.trim();
   const pammOverlayHttpTimeoutMs = positiveInt(
     explicitHttpTimeout,
@@ -237,9 +232,7 @@ export function parsePublicMempoolTriggerEnv(input: {
   const titanEuPammBuildersRaw =
     env.SEARCHER_PUBLIC_MEMPOOL_TITAN_EU_PAMM_BUILDERS?.trim() ||
     env.SEARCHER_STATE_STREAM_TITAN_EU_BUILDERS?.trim();
-  const titanEuPammOverlayBuilders = resolveConfiguredBuilderEndpoints(
-    titanEuPammBuildersRaw ? titanEuPammBuildersRaw : DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES,
-  );
+  const titanEuPammOverlayBuilders = resolveStreamBuilderEndpoints(titanEuPammBuildersRaw, true);
   const titanEuPammOverlayHttpTimeoutMs = positiveInt(
     env.SEARCHER_STATE_STREAM_TITAN_EU_HTTP_TIMEOUT_MS?.trim() || explicitHttpTimeout,
     DEFAULT_TITAN_EU_STATE_STREAM_HTTP_TIMEOUT_MS,
@@ -521,8 +514,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
       : { leavesStandingPosition: true };
   };
 
-  const builderExecutor = new BuilderBundleExecutor({
-    replacementDomain: "public-a",
+  const publicBuilderOptions = {
     builders: settings.builders,
     evidence: input.evidence,
     dryRun: input.dryRun,
@@ -540,15 +532,15 @@ export async function startPublicMempoolBackrunTrigger(input: {
       : {}),
     resolveEdgeForStandingGuard,
     getCurrentHead: () => victimRuntime?.currentHead(),
-    getOwnerBalanceWei: async (_addr, headHash) => (await ownerStateReader.read(headHash)).balanceWei,
-    getOwnerNonce: async (_addr, headHash) => (await ownerStateReader.read(headHash)).nonce,
+    ...backrunSigningState(input.provider, ownerStateReader),
     onLog: (level, msg) => {
       const line = `[searcher/builder-channel] ${safe(msg)}`;
       if (level === "error") console.error(line);
       else if (level === "warn") console.warn(line);
       else console.log(line);
     },
-  });
+  } satisfies ConstructorParameters<typeof BuilderBundleExecutor>[0];
+  const builderExecutor = new BuilderBundleExecutor({ ...publicBuilderOptions, replacementDomain: "public-a" });
 
   const pammOverlayEffectiveDryRun = input.dryRun || settings.pammOverlayMode !== "live";
   const pammOverlayBuilderExecutor =
@@ -577,8 +569,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
             : {}),
           resolveEdgeForStandingGuard,
           getCurrentHead: () => victimRuntime?.currentHead(),
-          getOwnerBalanceWei: async (_addr, headHash) => (await ownerStateReader.read(headHash)).balanceWei,
-          getOwnerNonce: async (_addr, headHash) => (await ownerStateReader.read(headHash)).nonce,
+          ...backrunSigningState(input.provider, ownerStateReader),
           onLog: (level, msg) => {
             const line = `[searcher/pamm-overlay-channel] ${safe(msg)}`;
             if (level === "error") console.error(line);
@@ -592,7 +583,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
     settings.pammOverlayMode !== "off"
       ? new BuilderBundleExecutor({
           bundleMode: "victim-backrun",
-          replacementDomain: "public-b-pamm",
+          replacementDomain: "public-b-pamm:titan-eu",
           builders: settings.titanEuPammOverlayBuilders,
           httpTimeoutMs: settings.titanEuPammOverlayHttpTimeoutMs,
           evidence: input.evidence,
@@ -614,8 +605,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
             : {}),
           resolveEdgeForStandingGuard,
           getCurrentHead: () => victimRuntime?.currentHead(),
-          getOwnerBalanceWei: async (_addr, headHash) => (await ownerStateReader.read(headHash)).balanceWei,
-          getOwnerNonce: async (_addr, headHash) => (await ownerStateReader.read(headHash)).nonce,
+          ...backrunSigningState(input.provider, ownerStateReader),
           onLog: (level, msg) => {
             const line = `[searcher/pamm-overlay-channel:titan-eu] ${safe(msg)}`;
             if (level === "error") console.error(line);
@@ -646,8 +636,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
           : {}),
         resolveEdgeForStandingGuard,
         getCurrentHead: () => victimRuntime?.currentHead(),
-        getOwnerBalanceWei: async (_addr, headHash) => (await ownerStateReader.read(headHash)).balanceWei,
-        getOwnerNonce: async (_addr, headHash) => (await ownerStateReader.read(headHash)).nonce,
+        ...backrunSigningState(input.provider, ownerStateReader),
         onLog: (level, msg) => {
           const line = `[searcher/backrun-channel] ${safe(msg)}`;
           if (level === "error") console.error(line);
@@ -691,16 +680,10 @@ export async function startPublicMempoolBackrunTrigger(input: {
     dryRun: input.dryRun,
     collector: sharedCollectorView,
     minNetProfitWei: settings.minNetProfitWei,
-    ...((env.SEARCHER_BACKRUN_BRIBE_BPS ?? env.SEARCHER_BRIBE_BPS)
-      ? { bribeBps: positiveInt(env.SEARCHER_BACKRUN_BRIBE_BPS ?? env.SEARCHER_BRIBE_BPS, 9900) }
-      : {}),
-    ...(env.SEARCHER_BACKRUN_EVAL_BUDGET_MS
-      ? { evalBudgetMs: positiveInt(env.SEARCHER_BACKRUN_EVAL_BUDGET_MS, 450) }
-      : {}),
-    getOwnerAvailableEthWei: () => ownerStateReader.latestCachedBalanceWei(),
     log,
   });
 
+  const publicQuotes = startPublicQuoteStream(victimRuntime, publicBuilderOptions, env);
   const outcomeCounts = new Map<BackrunEvaluationOutcome, number>();
   const bucketBDecisionCounts = new Map<BucketBDecisionReason, number>();
   const bucketBFunnel = {
@@ -714,7 +697,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
     enqueueAccepted: 0,
   };
   const evalMs: number[] = [];
-  const queue: BackrunPendingTxEvent[] = [];
+  const queue: { tx: BackrunPendingTxEvent; queuedAtMs: number }[] = [];
   let active = 0;
   let noHeadDropped = 0;
   let queueDroppedOldest = 0;
@@ -724,12 +707,15 @@ export async function startPublicMempoolBackrunTrigger(input: {
 
   const drain = (): void => {
     while (!stopped && active < settings.concurrency && queue.length > 0) {
-      const tx = queue.shift()!;
+      const { tx, queuedAtMs } = queue.shift()!;
+      const evalStartedAtMs = Date.now();
+      let firstWaveReadyAtMs: number | undefined;
       active++;
       void victimRuntime!
         .evaluate({
           tx,
           onWaveReady: async (wave) => {
+            firstWaveReadyAtMs ??= Date.now();
             await routeBackrunWaveBySource({
               tx,
               wave,
@@ -752,9 +738,10 @@ export async function startPublicMempoolBackrunTrigger(input: {
                     const rawTx = tx.rawSignedTx ?? serializeBackrunTxToRawHex(tx) ?? undefined;
                     if (!rawTx) return false;
                     const targetExec =
-                      ctx.overlay.streamName === "titan-eu" && titanEuPammOverlayBuilderExecutor
+                      /^titan-eu(?:-\d+)?$/.test(ctx.overlay.streamName)
                         ? titanEuPammOverlayBuilderExecutor
                         : pammOverlayBuilderExecutor;
+                    if (!targetExec) return false;
                     const subRes = await targetExec.enqueueEvaluatedWave(wave, rawTx, {
                       dequeueGuard: ctx.checkOverlayStillValid,
                     });
@@ -767,6 +754,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
         .then((report) => {
           outcomeCounts.set(report.outcome, (outcomeCounts.get(report.outcome) ?? 0) + 1);
           if (tx.source === "public-mempool" && report.impact && report.impact.triggeredEdgeIds.length > 0) {
+            publicQuotes?.learn(report.impact.triggeredEdgeIds);
             bucketBFunnel.eligibleVictims++;
             if ((report.probedEdgesCount ?? 0) > 0) {
               bucketBFunnel.victimEdgeMatched++;
@@ -812,7 +800,8 @@ export async function startPublicMempoolBackrunTrigger(input: {
               `source=${tx.source} victim=${tx.hash.slice(0, 14)} outcome=${report.outcome} ` +
                 `edges=${report.impact.triggeredEdgeIds.length} probed=${report.probedEdgesCount ?? 0} ` +
                 `cycles=${report.overlayCandidatesCount ?? 0} total=${report.timingsMs.total.toFixed(1)}ms` +
-                (d && d.bestGrossWeth > 0n ? ` bestGross=${d.bestGrossWeth} gas=${d.bestGasUsed}` : ""),
+                (d && d.bestGrossWeth > 0n ? ` bestGross=${d.bestGrossWeth} gas=${d.bestGasUsed}` : "") +
+                backrunLatencyFields(report, { receivedAtMs: tx.receivedAtMs, queuedAtMs, evalStartedAtMs, firstWaveReadyAtMs }),
             );
           }
         })
@@ -834,7 +823,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
       queue.shift();
       queueDroppedOldest++;
     }
-    queue.push(tx);
+    queue.push({ tx, queuedAtMs: Date.now() });
     drain();
   };
 
@@ -846,6 +835,8 @@ export async function startPublicMempoolBackrunTrigger(input: {
     if (headNumber === lastHeadNumber && hashLower === lastHeadHash) return;
     lastHeadNumber = headNumber;
     lastHeadHash = hashLower;
+    // Public, MEV Blocker and both state streams share this reader and the same parent.
+    if (!input.dryRun) ownerStateReader.prefetch(hashLower);
     void builderExecutor.cancelExpiredBundles(headNumber, hashLower).catch(() => {});
     if (pammOverlayBuilderExecutor) {
       void pammOverlayBuilderExecutor.cancelExpiredBundles(headNumber, hashLower).catch(() => {});
@@ -882,6 +873,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
       learnedCallerCount: indirectCallerTracker.size,
       indirectCallerTracker: indirectCallerTracker.metrics(),
       publicMempool: publicCollector.metrics(),
+      ...(publicQuotes ? { publicQuotes: publicQuotes.metrics() } : {}),
       ...(mevCollector ? { mevBlockerTxReceived: mevCollector.txEventsReceived } : {}),
       evalQueueDepth: queue.length,
       evalQueueDroppedOldest: queueDroppedOldest,
@@ -990,6 +982,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
     : undefined;
   const currentAfterStart = victimRuntime.currentHead();
   if (currentAfterStart) {
+    onCanonicalHeadTransition(currentAfterStart.number, currentAfterStart.hash);
     recordHeadForJournal(currentAfterStart.number, currentAfterStart.hash);
   }
   log(
@@ -1007,6 +1000,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
     });
   }
 
+  publicQuotes?.start();
   return {
     victimRuntime,
     metrics: () => ({
@@ -1016,6 +1010,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
     async stop() {
       if (stopped) return;
       stopped = true;
+      await publicQuotes?.stop();
       await stateStreamHandle?.stop().catch(() => {});
       unsubscribeHeadResolved();
       unsubscribeCanonicalLogs();

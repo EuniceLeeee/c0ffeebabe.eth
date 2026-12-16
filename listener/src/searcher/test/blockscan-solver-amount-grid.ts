@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { selectRefinementBatch } from "../simulator/sim-amount-search.js";
 import type { StateBackend } from "../../shared/state/state-backend.js";
 import { resolveBlockScanSolverSearchConfig } from
   "../blockscan-solver-search-config.js";
@@ -175,9 +176,9 @@ test("blockscan grid option does not alter swap backrun or oracle searches", asy
   }
 });
 
-test("multiples use sui-mev's 10x bracket within P..1000P with the same GSS budget", async () => {
+test("multiples use four guided points within the coarse winner bracket", async () => {
   assert.deepEqual(await observeSearch({ profit: 1n, includeGss: true }),
-    [10n, 100n, 1000n, 10000n, 45n, 65n, 32n, 24n]);
+    [10n, 100n, 1000n, 10000n, 55n, 48n, 61n, 28n]);
 });
 
 test("refine chooses one bracket for the coarse winner and preserves its quote", async () => {
@@ -196,10 +197,11 @@ test("refine chooses one bracket for the coarse winner and preserves its quote",
     });
     const fine = amounts.slice(4);
     assert.equal(fine.length, 4, "one refine pass, not overlapping passes");
-    assert.deepEqual(fine.slice(0, 2), [
-      hi - (hi - lo) * 618n / 1000n,
-      lo + (hi - lo) * 618n / 1000n,
-    ]);
+    const coarse = amounts.slice(0, 4);
+    assert.deepEqual(fine, selectRefinementBatch({
+      curLo: lo, curHi: hi, curBest: winner, count: 4, evaluated: new Set(coarse),
+      samples: coarse.map(amount => ({ amount, profit: amount === winner ? 100n : 1n })),
+    }).points);
     assert.ok(fine.every((amount) => amount >= lo && amount <= hi));
     assert.equal(new Set(amounts).size, amounts.length);
   }

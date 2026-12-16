@@ -7,11 +7,26 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  collectRule43CausalTargets,
   deriveKnownScopedVaultSets,
   evaluateRule4RefreshCompleteness,
   extractParquetTouchBindingsAndFacts,
+  extractTxDirectHitPoolKeys,
   loadVerifiedTouchBindingsTableSync,
+  mergeRule43IntoAuditReport,
+  sampleIndirectEdgesForRule43,
+  scoreRule43CausalOutcomes,
+  type EdgeGroundTruthRefreshFact,
+  type ExternalContractLogFact,
 } from "../parquet-edge-touch-bindings.js";
+import {
+  buildLockedRule43BlockOverrides,
+  decodeRule43BatchReturnData,
+  encodeRule43BatchCalldata,
+  readRule43CausalCache,
+  rule43CacheKey,
+  runRule43CausalPrecisionGate,
+} from "../rule4-causal-precision-replay.js";
 import type { ParquetStoreManifest } from "../parquet-trace-engine.js";
 import type { PoolActivityRule, PoolLogScopes } from "../pool-leg-refresh.js";
 import type { SqlPriceEdge } from "../sql-edge-price-index.js";
@@ -174,17 +189,19 @@ COPY (
         {'log_index': 1::INTEGER, 'log_address': '${WRAPPER_POOL}', 'topics': ['${SWAP_EVENT_TOPIC0}'], 'data': '0x02'}
       ]
     ),
-    -- 5. Historical oracle + EternalStorage update tx (ORACLE_FEED emits log; ETERNAL_STORAGE has leaf write while ETERNAL_WRITER emits log)
+    -- 5. Historical oracle + EternalStorage update tx (ORACLE_FEED emits log; ETERNAL_STORAGE has leaf write while ETERNAL_WRITER emits log; UNRELATED_POOL is an unrelated sibling call in the same tx and MUST NOT contaminate ETERNAL_STORAGE)
     (
       26500005::BIGINT, '0x${"a5".repeat(32)}'::VARCHAR, 1::BIGINT, 0::INTEGER, '${TX_ETERNAL_WRITE}'::VARCHAR, 1::INTEGER,
       '${EOA}'::VARCHAR, '${ETERNAL_WRITER}'::VARCHAR, NULL::VARCHAR, '0x11111111'::VARCHAR, '0'::VARCHAR,
       [
-        {'trace_address': '', 'trace_type': 'call', 'call_type': 'call', 'status': 1::INTEGER, 'from_address': '${EOA}', 'to_address': '${ETERNAL_WRITER}', 'input': '0x11111111', 'output': '0x', 'value': '0', 'subtraces': 1::INTEGER},
-        {'trace_address': '0', 'trace_type': 'call', 'call_type': 'call', 'status': 1::INTEGER, 'from_address': '${ETERNAL_WRITER}', 'to_address': '${ETERNAL_STORAGE}', 'input': '0x7ef6297b00000001', 'output': '0x', 'value': '0', 'subtraces': 0::INTEGER}
+        {'trace_address': '', 'trace_type': 'call', 'call_type': 'call', 'status': 1::INTEGER, 'from_address': '${EOA}', 'to_address': '${ETERNAL_WRITER}', 'input': '0x11111111', 'output': '0x', 'value': '0', 'subtraces': 2::INTEGER},
+        {'trace_address': '0', 'trace_type': 'call', 'call_type': 'call', 'status': 1::INTEGER, 'from_address': '${ETERNAL_WRITER}', 'to_address': '${ETERNAL_STORAGE}', 'input': '0x7ef6297b00000001', 'output': '0x', 'value': '0', 'subtraces': 0::INTEGER},
+        {'trace_address': '1', 'trace_type': 'call', 'call_type': 'call', 'status': 1::INTEGER, 'from_address': '${ETERNAL_WRITER}', 'to_address': '${UNRELATED_POOL}', 'input': '0x022c0d9f00000000', 'output': '0x', 'value': '0', 'subtraces': 0::INTEGER}
       ],
       [
         {'log_index': 0::INTEGER, 'log_address': '${ORACLE_FEED}', 'topics': ['${ORACLE_UPDATE_TOPIC0}'], 'data': '0x01'},
-        {'log_index': 1::INTEGER, 'log_address': '${ETERNAL_WRITER}', 'topics': ['${ORACLE_UPDATE_TOPIC0}'], 'data': '0x02'}
+        {'log_index': 1::INTEGER, 'log_address': '${ETERNAL_WRITER}', 'topics': ['${ORACLE_UPDATE_TOPIC0}'], 'data': '0x02'},
+        {'log_index': 2::INTEGER, 'log_address': '${UNRELATED_POOL}', 'topics': ['${SWAP_EVENT_TOPIC0}'], 'data': '0x03'}
       ]
     ),
     -- 6. Silent external contract swap + silent leaf-write tx (0 logs in entire write tx -> Rule 4.4 FAIL!)
@@ -345,12 +362,16 @@ COPY (
     assert.equal(preAudit.passed, false);
     assert.equal(preAudit.familyResults.get("0x128acb08")?.passed, true, "independent UniV3 pool passes");
     assert.equal(preAudit.familyResults.get("0xa6417ed6")?.passed, false, "MetaPool caught missing base_pool");
-    assert.match(preAudit.familyResults.get("0xa6417ed6")!.failureReasons.join("\n"), /Rule 4\.2 FAIL.*3002/);
+    assert.match(preAudit.familyResults.get("0xa6417ed6")!.failureReasons.join("\n"), /Rule 4\.1 FAIL.*3002/);
     assert.equal(preAudit.familyResults.get("0x750283bc")?.passed, false, "BalV3 Router caught missing Vault refresh");
     assert.match(preAudit.familyResults.get("0x750283bc")!.failureReasons.join("\n"), /Rule 4\.1 FAIL/);
     assert.equal(preAudit.familyResults.get("0xdf791e50")?.passed, false, "Wrapper caught missing DEX/Oracle/EternalStorage");
-    assert.equal(preAudit.familyResults.get("0xdead0001")?.passed, false, "Silent 0-log external state caught by Rule 4.4");
-    assert.match(preAudit.familyResults.get("0xdead0001")!.failureReasons.join("\n"), /Rule 4\.4 FAIL.*5002/);
+    assert.equal(preAudit.familyResults.get("0xdead0001")?.passed, false, "Silent 0-log external state caught by Rule 4.2");
+    assert.match(preAudit.familyResults.get("0xdead0001")!.failureReasons.join("\n"), /Rule 4\.2 FAIL.*5002/);
+    assert.ok(
+      (preOut.externalContractFacts.get(BASE_POOL)?.sampleTxHashes?.length ?? 0) >= 1,
+      "buildExtLogsSql populates sampleTxHashes on ExternalContractLogFact",
+    );
 
     // --- PHASE 2: Post-fix (BalV3 Vault decoder registered + sealed TouchBindings wired into runtime) ---
     const postFixScopes: PoolLogScopes = Object.assign(
@@ -420,4 +441,377 @@ COPY (
     else process.env.MEV_ALLOW_LOCAL_PARQUET_FIXTURE_FOR_TEST = prevAllowLocal;
     await fsp.rm(rootDir, { recursive: true, force: true });
   }
+});
+
+test("Gate 4 streamlined Rule 4.2 preserves 0ms fallbackManagers and known-singleton unscoped invariants", () => {
+  const knownSingleton = "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb";
+  const vaultA = "0x000000000000000000000000000000000000a001";
+  const tokA = "0x00000000000000000000000000000000000000a1";
+  const tokB = "0x00000000000000000000000000000000000000b2";
+  const edge: SqlPriceEdge = {
+    candidateInstanceKey: "edge-vault-a",
+    chainId: 1,
+    selector: "0x6e553f65",
+    poolAddress: vaultA,
+    poolNamespace: null,
+    poolId: null,
+    tokenIn: tokA,
+    tokenInId: null,
+    tokenOut: tokB,
+    tokenOutId: null,
+  };
+  const selfLog = { address: vaultA, topics: ["0x" + "11".repeat(32)], data: "0x01" };
+  const singletonLog = { address: knownSingleton, topics: ["0x" + "22".repeat(32)], data: "0x01" };
+  const unscopedTouch = {
+    poolAddress: knownSingleton,
+    poolId: null,
+    activity: { on: ["log-emitter"] as const, assets: [] as const },
+  };
+  const fact: EdgeGroundTruthRefreshFact = {
+    edgeKey: edge.candidateInstanceKey,
+    selector: "0x6e553f65",
+    poolAddress: vaultA,
+    poolId: null,
+    witnessTxHash: "0x" + "aa".repeat(32),
+    witnessRootPath: "0",
+    selfSwapLogs: [selfLog, singletonLog],
+    dependencies: [{ touch: unscopedTouch, kind: "call", witnessLog: singletonLog, sourceContract: knownSingleton }],
+    silentExternalTargets: [],
+    unresolvedSingletonTargets: [],
+  };
+  const audit = evaluateRule4RefreshCompleteness({
+    activeEdges: [edge],
+    edgeProgramKeyByEdgeId: new Map(),
+    primaryPoolActivity: new Map([[edge.candidateInstanceKey, { on: ["log-emitter"], assets: [tokA, tokB] }]]),
+    runtimeExtraPoolTouches: new Map([[edge.candidateInstanceKey, [unscopedTouch]]]),
+    poolLogScopes: () => null,
+    scopedSingletonAddresses: new Set([knownSingleton]),
+    assetScopedAddresses: new Set(),
+    edgeFacts: new Map([[edge.candidateInstanceKey, fact]]),
+    externalContractFacts: new Map(),
+    singletonTopicFacts: [],
+  });
+  assert.equal(audit.passed, false);
+  const reasons = audit.familyResults.get("0x6e553f65")!.failureReasons.join("\n");
+  assert.match(reasons, /Rule 4\.2 FAIL: known scoped singleton\/asset vault/);
+});
+
+test("Gate 4.3 causal precision: self-pool exclusion, per-(c,family) attribution, dual-sample tolerance, and permanent cache invalidation", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "rule43-causal-test-"));
+  try {
+    const sharedContract = "0x870ac11d48b15db9a138cf899d20f13f79ba00bc";
+    const zeroLogConfig = "0x000000000000000000000000000000000000c0f1";
+    const poolManager = "0x000000000004444c5dc75cb358380d2e3de08a90";
+    const tok0 = "0x00000000000000000000000000000000000000a1";
+    const tok1 = "0x00000000000000000000000000000000000000b2";
+    const pidA = "0x" + "01".repeat(32);
+    const pidB = "0x" + "02".repeat(32);
+    const pidC = "0x" + "03".repeat(32);
+
+    const mkV4Edge = (id: string, poolId: string): SqlPriceEdge => ({
+      candidateInstanceKey: id,
+      chainId: 1,
+      selector: "0x48c89491",
+      poolAddress: poolManager,
+      poolNamespace: "contract-pool-id",
+      poolId,
+      tokenIn: tok0,
+      tokenInId: null,
+      tokenOut: tok1,
+      tokenOutId: null,
+    });
+    const mkVaultEdge = (id: string, poolAddr: string): SqlPriceEdge => ({
+      candidateInstanceKey: id,
+      chainId: 1,
+      selector: "0x6e553f65",
+      poolAddress: poolAddr,
+      poolNamespace: null,
+      poolId: null,
+      tokenIn: tok0,
+      tokenInId: null,
+      tokenOut: tok1,
+      tokenOutId: null,
+    });
+
+    const v4A = mkV4Edge("v4-a", pidA);
+    const v4B = mkV4Edge("v4-b", pidB);
+    const v4C = mkV4Edge("v4-c", pidC);
+    const vault1 = mkVaultEdge("vault-1", "0x000000000000000000000000000000000000v001".replace("v", "d"));
+    const vault2 = mkVaultEdge("vault-2", "0x000000000000000000000000000000000000d002");
+    const vault3 = mkVaultEdge("vault-3", "0x000000000000000000000000000000000000d003");
+    const activeEdges = [v4A, v4B, v4C, vault1, vault2, vault3];
+
+    const sharedTouch = {
+      poolAddress: sharedContract,
+      poolId: null,
+      activity: { on: ["log-emitter"] as const, assets: [] as const },
+    };
+    const zeroLogTouch = {
+      poolAddress: zeroLogConfig,
+      poolId: null,
+      activity: { on: ["log-emitter"] as const, assets: [] as const },
+    };
+    const runtimeExtra = new Map(activeEdges.map((e) => [e.candidateInstanceKey, [sharedTouch, zeroLogTouch]]));
+    const tx1 = "0x" + "11".repeat(32);
+    const tx2 = "0x" + "22".repeat(32);
+    const edgeFacts = new Map<string, EdgeGroundTruthRefreshFact>([
+      [
+        v4A.candidateInstanceKey,
+        {
+          edgeKey: v4A.candidateInstanceKey,
+          selector: "0x48c89491",
+          poolAddress: poolManager,
+          poolId: pidA,
+          witnessTxHash: tx1,
+          witnessBlockNumber: 26637000,
+          witnessRootPath: "0",
+          selfSwapLogs: [{ address: sharedContract, topics: ["0x" + "aa".repeat(32)], data: "0x01" }],
+          dependencies: [],
+          silentExternalTargets: [],
+          unresolvedSingletonTargets: [],
+        },
+      ],
+    ]);
+    const extFacts = new Map<string, ExternalContractLogFact>([
+      [
+        sharedContract,
+        {
+          address: sharedContract,
+          logCount: 50,
+          nonErc20LogCount: 50,
+          distinctTransferTokens: 0,
+          sampleLog: null,
+          sampleTxHashes: [tx2],
+        },
+      ],
+      [
+        zeroLogConfig,
+        {
+          address: zeroLogConfig,
+          logCount: 0,
+          nonErc20LogCount: 0,
+          distinctTransferTokens: 0,
+          sampleLog: null,
+        },
+      ],
+    ]);
+
+    const targets = collectRule43CausalTargets({
+      activeEdges,
+      runtimeExtraPoolTouches: runtimeExtra,
+      scopedSingletonAddresses: new Set([poolManager]),
+      assetScopedAddresses: new Set(),
+      edgeFacts,
+      externalContractFacts: extFacts,
+    });
+    // Zero-log read-only config contract is skipped; sharedContract with 6 pools across 2 families is selected.
+    assert.equal(targets.length, 1);
+    assert.equal(targets[0]!.contractAddress, sharedContract);
+    assert.equal(targets[0]!.totalPhysicalPools, 6);
+    assert.deepEqual(targets[0]!.candidateTxHashes, [tx1, tx2]);
+    assert.deepEqual(
+      targets[0]!.families.map((f) => f.selector),
+      ["0x48c89491", "0x6e553f65"],
+    );
+
+    // Self-pool exclusion: tx_k directly swapped v4A (pidA) AND vault1 -> both excluded from indirect sample!
+    const swapTopic = "0x" + "55".repeat(32);
+    const directHits = extractTxDirectHitPoolKeys({
+      receiptLogs: [
+        { address: poolManager, topics: [swapTopic, pidA], data: "0x01" },
+        { address: vault1.poolAddress, topics: [swapTopic], data: "0x01" },
+        { address: sharedContract, topics: ["0x" + "aa".repeat(32)], data: "0x01" },
+      ],
+      excludedContractAddress: sharedContract,
+      activeEdges,
+      primaryPoolActivity: new Map(
+        activeEdges.map((e) => [
+          e.candidateInstanceKey,
+          e.poolId
+            ? { on: ["pool-id-event"] as const, assets: [tok0, tok1] }
+            : { on: ["log-emitter"] as const, assets: [tok0, tok1] },
+        ]),
+      ),
+      poolLogScopes: (log) => (log.address === poolManager && log.topics[1] ? [log.topics[1]] : null),
+    });
+    const indirectV4 = sampleIndirectEdgesForRule43([v4A, v4B, v4C], directHits, 16);
+    assert.deepEqual(
+      indirectV4.map((e) => e.candidateInstanceKey),
+      ["v4-b", "v4-c"],
+      "direct-hit pidA excluded; indirect pidB/pidC preserved",
+    );
+    const indirectVaults = sampleIndirectEdgesForRule43([vault1, vault2, vault3], directHits, 16);
+    assert.deepEqual(
+      indirectVaults.map((e) => e.candidateInstanceKey),
+      ["vault-2", "vault-3"],
+      "direct-hit vault1 excluded; indirect vault2/vault3 preserved",
+    );
+
+    // Pure scoring: revert->revert skipped, revert<->quoted counts as change!
+    const score = scoreRule43CausalOutcomes(
+      [{ kind: "revert" }, { kind: "revert" }, { kind: "quoted", amountOut: 100n }, { kind: "quoted", amountOut: 200n }],
+      [{ kind: "revert" }, { kind: "quoted", amountOut: 50n }, { kind: "quoted", amountOut: 100n }, { kind: "quoted", amountOut: 200n }],
+    );
+    assert.equal(score.evaluated, 3);
+    assert.equal(score.changed, 1);
+    assert.equal(score.passed, true, "1/3 = 33.3% >= 25% passes");
+
+    // End-to-end Gate 4.3 orchestration:
+    // - tx1: 0x48c89491 has 0% change (no-op), 0x6e553f65 has 0% change
+    // - tx2: 0x48c89491 still 0% change (FAIL!), 0x6e553f65 has 100% change (dual-sample PASS!)
+    const cacheFile = path.join(tmpDir, "rule4-causal-replay-cache.json");
+    let probeCalls = 0;
+    const digests = new Map([
+      ["0x48c89491", "digest-v4-v1"],
+      ["0x6e553f65", "digest-vault-v1"],
+    ]);
+    const run1 = await runRule43CausalPrecisionGate({
+      targets,
+      familySemanticDigestBySelector: digests,
+      cacheFilePath: cacheFile,
+      resolveCandidateTxs: async ({ target }) => target.candidateTxHashes,
+      probeTx: async ({ txHash }) => {
+        probeCalls += 1;
+        if (txHash === tx1) {
+          return {
+            validTx: true,
+            txHash,
+            outcomesBySelector: new Map([
+              ["0x48c89491", { pre: [{ kind: "quoted", amountOut: 100n }, { kind: "quoted", amountOut: 200n }], post: [{ kind: "quoted", amountOut: 100n }, { kind: "quoted", amountOut: 200n }] }],
+              ["0x6e553f65", { pre: [{ kind: "quoted", amountOut: 100n }, { kind: "quoted", amountOut: 200n }], post: [{ kind: "quoted", amountOut: 100n }, { kind: "quoted", amountOut: 200n }] }],
+            ]),
+          };
+        }
+        return {
+          validTx: true,
+          txHash,
+          outcomesBySelector: new Map([
+            ["0x48c89491", { pre: [{ kind: "quoted", amountOut: 100n }, { kind: "quoted", amountOut: 200n }], post: [{ kind: "quoted", amountOut: 100n }, { kind: "quoted", amountOut: 200n }] }],
+            ["0x6e553f65", { pre: [{ kind: "quoted", amountOut: 100n }, { kind: "quoted", amountOut: 200n }], post: [{ kind: "quoted", amountOut: 105n }, { kind: "quoted", amountOut: 210n }] }],
+          ]),
+        };
+      },
+    });
+    assert.equal(probeCalls, 2);
+    const v4Res1 = run1.find((o) => o.selector === "0x48c89491")!;
+    const vaultRes1 = run1.find((o) => o.selector === "0x6e553f65")!;
+    assert.equal(v4Res1.passed, false, "0x48c89491 fails with 0% change across both txs");
+    assert.equal(vaultRes1.passed, true, "0x6e553f65 passes via dual-sample tolerance on tx2");
+    assert.equal(vaultRes1.bestTxHash, tx2);
+
+    // Merge into audit report: ONLY 0x48c89491 fails, 0x6e553f65 remains PASS!
+    const merged = mergeRule43IntoAuditReport(
+      {
+        passed: true,
+        familyResults: new Map([
+          ["0x48c89491", { selector: "0x48c89491", passed: true, auditedEdges: 3, failureReasons: [], failedProgramKeys: new Map() }],
+          ["0x6e553f65", { selector: "0x6e553f65", passed: true, auditedEdges: 3, failureReasons: [], failedProgramKeys: new Map() }],
+        ]),
+        globalSingletonViolations: [],
+      },
+      run1,
+    );
+    assert.equal(merged.passed, false);
+    assert.equal(merged.familyResults.get("0x48c89491")!.passed, false);
+    assert.match(merged.familyResults.get("0x48c89491")!.failureReasons[0]!, /Rule 4\.3 FAIL/);
+    assert.equal(merged.familyResults.get("0x6e553f65")!.passed, true);
+
+    // Permanent cache verification: only PASSING 0x6e553f65 is cached; failing 0x48c89491 is NOT cached!
+    const diskCache = readRule43CausalCache(cacheFile);
+    assert.ok(diskCache[rule43CacheKey(sharedContract, "0x6e553f65")]?.passed === true);
+    assert.equal(diskCache[rule43CacheKey(sharedContract, "0x48c89491")], undefined);
+
+    // Run 2 with unchanged digest for 0x6e553f65 only: 0 probe calls (100% cache hit)!
+    let probeCallsRun2 = 0;
+    const vaultOnlyTarget = [{ ...targets[0]!, families: [targets[0]!.families[1]!] }];
+    const run2 = await runRule43CausalPrecisionGate({
+      targets: vaultOnlyTarget,
+      familySemanticDigestBySelector: digests,
+      cacheFilePath: cacheFile,
+      resolveCandidateTxs: async () => {
+        throw new Error("should not resolve txs on permanent cache hit");
+      },
+      probeTx: async () => {
+        probeCallsRun2 += 1;
+        throw new Error("should not probe on permanent cache hit");
+      },
+    });
+    assert.equal(probeCallsRun2, 0);
+    assert.equal(run2[0]!.cached, true);
+    assert.equal(run2[0]!.passed, true);
+
+    // Run 3 after editing ANY file under selector-6e553f65-family/ (familySemanticDigest changes): MUST invalidate & re-probe!
+    let probeCallsRun3 = 0;
+    const run3 = await runRule43CausalPrecisionGate({
+      targets: vaultOnlyTarget,
+      familySemanticDigestBySelector: new Map([["0x6e553f65", "digest-vault-v2"]]),
+      cacheFilePath: cacheFile,
+      resolveCandidateTxs: async () => [tx2],
+      probeTx: async ({ txHash }) => {
+        probeCallsRun3 += 1;
+        return {
+          validTx: true,
+          txHash,
+          outcomesBySelector: new Map([
+            ["0x6e553f65", { pre: [{ kind: "quoted", amountOut: 100n }], post: [{ kind: "quoted", amountOut: 102n }] }],
+          ]),
+        };
+      },
+    });
+    assert.equal(probeCallsRun3, 1);
+    assert.equal(run3[0]!.cached, undefined);
+    assert.equal(run3[0]!.passed, true);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Gate 4.3 BatchProbe wire codec and same-block/same-timestamp blockOverrides lock", () => {
+  const locked = buildLockedRule43BlockOverrides({
+    blockNumber: 26639999,
+    blockTimestamp: 1765800012,
+    baseFeePerGasHex: "0x5f5e100",
+    blockGasLimitHex: "0x2255100",
+    feeRecipient: "0x1111111111111111111111111111111111111111",
+    prefixCalls: [{ gas: "0x1000000" }, { gas: "0x1000000" }],
+    batchCallCount: 2,
+  });
+  assert.equal(locked.number, `0x${(26639999).toString(16)}`);
+  assert.equal(locked.time, `0x${(1765800012).toString(16)}`);
+  assert.equal(locked.baseFeePerGas, "0x5f5e100");
+  assert.equal(locked.feeRecipient, "0x1111111111111111111111111111111111111111");
+  assert.ok(BigInt(locked.gasLimit!) >= 80_000_000n, "gasLimit expands cleanly for prefix + batch calls");
+
+  const encoded = encodeRule43BatchCalldata([
+    { edgeId: "e1", selector: "0x128acb08", nativeFundAmount: 0n, executeCalldata: Uint8Array.from([0xaa, 0xbb]) },
+    { edgeId: "e2", selector: "0x128acb08", nativeFundAmount: 1000n, executeCalldata: Uint8Array.from([0xcc]) },
+  ]);
+  assert.ok(encoded.startsWith("0xba7c0000"));
+
+  // Build synthetic BatchProbe returnData: 2 processed items (item0 quoted=12345n, item1 revert), expected 3 items -> item2 unprobeable
+  const word = (v: bigint) => Buffer.from(v.toString(16).padStart(64, "0"), "hex");
+  const item0Body = Buffer.concat([
+    word(0xba7c0001n),
+    word(1n),
+    word(120_000n),
+    word(1n),
+    word(0n),
+    word(0n),
+    word(12_345n),
+    word(0n),
+  ]);
+  const item1Body = Buffer.concat([word(0xba7c0001n), word(0n), word(95_000n), word(0n)]);
+  const fullRet = Buffer.concat([
+    word(2n),
+    word(BigInt(item0Body.length)),
+    item0Body,
+    word(BigInt(item1Body.length)),
+    item1Body,
+  ]);
+  const decoded = decodeRule43BatchReturnData(`0x${fullRet.toString("hex")}`, 3);
+  assert.deepEqual(decoded, [
+    { kind: "quoted", amountOut: 12_345n },
+    { kind: "revert" },
+    { kind: "unprobeable" },
+  ]);
 });

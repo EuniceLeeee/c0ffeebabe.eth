@@ -52,6 +52,24 @@ const INTERNAL_LP_BOOKKEEPING_SELECTORS = new Set([
   "0x9dc29fac", // burn(address,uint256)
 ]);
 
+const ECRECOVER_PRECOMPILE = "0x0000000000000000000000000000000000000001";
+
+/**
+ * Known off-chain / signed limit-order settlement selectors (non-destructive annotation
+ * in competitor triage; never added to `non-standalone-selectors.json`).
+ */
+export const KNOWN_SIGNED_ORDER_SELECTORS = new Set<string>([
+  "0xd2f1d956", // KyberSwap DSLO LimitOrderProtocol.fillOrderTo(...)
+]);
+
+export type OrderAuthRequirement = "SIGNED_ORDER_REQUIRED" | "SUSPECTED_SIGNED_ORDER";
+
+export interface SignedOrderLegAnnotation {
+  readonly pool: string;
+  readonly selector: string;
+  readonly requirement: OrderAuthRequirement;
+}
+
 function isEvmPrecompileAddress(addr: string): boolean {
   if (!/^0x[0-9a-f]{40}$/i.test(addr)) return false;
   try {
@@ -86,7 +104,7 @@ export interface ParityFrameLike {
   readonly ok: boolean;
   readonly kind: string;
   readonly sender: string;
-  readonly target: string;
+  readonly target: string | null;
   readonly value: string;
   readonly selector?: string;
   readonly discoveryInput?: string;
@@ -161,6 +179,7 @@ export interface CompetitorTriageRecord {
   readonly uncapturedCalls: readonly string[];
   readonly legs: readonly StaticRouteLegQuery[];
   readonly coverage: StaticRouteCoverageReport | null;
+  readonly signedOrderLegs?: readonly SignedOrderLegAnnotation[];
 }
 
 export interface BlockRpcCacheEntry {
@@ -268,7 +287,7 @@ export function extractUncapturedBotCalls(input: {
   // Detect ERC-314 style transfer() calls whose subtree sends native ETH back to an actor.
   const ethReturnParentPrefixes = new Set<string>();
   for (const f of input.frames) {
-    if (!f.ok || f.kind !== "call") continue;
+    if (!f.ok || f.kind !== "call" || !f.target) continue;
     const segs = framePathSegments(f.path);
     if (segs.length === 0) continue;
     const val = parseHexBigInt(f.value);
@@ -283,7 +302,7 @@ export function extractUncapturedBotCalls(input: {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const f of input.frames) {
-    if (!f.ok || f.kind !== "call") continue;
+    if (!f.ok || f.kind !== "call" || !f.target) continue;
     const from = f.sender.toLowerCase();
     const to = f.target.toLowerCase();
     if (!input.actors.has(from) || input.actors.has(to)) continue;
@@ -628,7 +647,7 @@ export function computeEthWethGrossProfit(input: {
 
   if (input.parityFrames) {
     for (const f of input.parityFrames) {
-      if (!f.ok || f.kind !== "call") continue;
+      if (!f.ok || f.kind !== "call" || !f.target) continue;
       recordNativeTransfer(f.sender.toLowerCase(), f.target.toLowerCase(), parseHexBigInt(f.value));
     }
   } else {
@@ -1405,6 +1424,7 @@ export async function triageCompetitorTx(input: {
         ...(flashAsset ? { flashAsset } : {}),
       })
     : null;
+  const signedOrderLegs = annotateSignedOrderLegs(coverage, frames);
 
   const nonAtomic = classifyCompetitorNonAtomic({
     txFrom,
@@ -1445,6 +1465,7 @@ export async function triageCompetitorTx(input: {
       uncapturedCalls,
       legs,
       coverage,
+      ...(signedOrderLegs.length > 0 ? { signedOrderLegs } : {}),
     });
   }
 
@@ -1762,7 +1783,75 @@ export async function triageCompetitorTx(input: {
     uncapturedCalls,
     legs,
     coverage,
+    ...(signedOrderLegs.length > 0 ? { signedOrderLegs } : {}),
   });
+}
+
+function orderFramePath(path: ParityFrameLike["path"]): string | null {
+  if (path === undefined) return null;
+  const raw = typeof path === "string" ? path.trim() : path.join(",");
+  return /^(?:\d+(?:[,./]\d+)*)?$/.test(raw) ? raw.replace(/[./]/g, ",") : null;
+}
+
+export function annotateSignedOrderLegs(
+  coverage: StaticRouteCoverageReport | null,
+  frames: readonly ParityFrameLike[],
+): readonly SignedOrderLegAnnotation[] {
+  if (!coverage || coverage.legs.length === 0) return Object.freeze([]);
+  const out: SignedOrderLegAnnotation[] = [];
+  const seen = new Set<string>();
+  for (const leg of coverage.legs) {
+    if (leg.status !== "UNADAPTED_SELECTOR") continue;
+    const poolLower = leg.pool.toLowerCase();
+    const selLower = leg.selector.toLowerCase();
+    const dedupKey = `${poolLower}:${selLower}`;
+    if (seen.has(dedupKey)) continue;
+    // Selector collisions alone do not establish order authorization. This
+    // attribution is diagnostic only and never participates in admission.
+    if (KNOWN_SIGNED_ORDER_SELECTORS.has(selLower) && poolLower === "0xcab2fa2eeab7065b45cbcf6e3936dde2506b4f6c") {
+      seen.add(dedupKey);
+      out.push(
+        Object.freeze({
+          pool: poolLower,
+          selector: selLower,
+          requirement: "SIGNED_ORDER_REQUIRED",
+        }),
+      );
+      continue;
+    }
+    let hasEcrecoverSubcall = false;
+    const matchingRoots: string[] = [];
+    for (const f of frames) {
+      if (!f.ok) continue;
+      if (f.target?.toLowerCase() !== poolLower) continue;
+      const fSel = (f.selector ?? f.discoveryInput?.slice(0, 10) ?? "").toLowerCase();
+      if (fSel !== selLower) continue;
+      const p = orderFramePath(f.path);
+      if (p !== null) matchingRoots.push(p);
+    }
+    if (matchingRoots.length > 0) {
+      for (const f of frames) {
+        if (!f.ok || f.target?.toLowerCase() !== ECRECOVER_PRECOMPILE) continue;
+        const p = orderFramePath(f.path);
+        if (p === null) continue;
+        if (matchingRoots.some(root => isStrictDescendantCallPath(root, p))) {
+          hasEcrecoverSubcall = true;
+          break;
+        }
+      }
+    }
+    if (hasEcrecoverSubcall) {
+      seen.add(dedupKey);
+      out.push(
+        Object.freeze({
+          pool: poolLower,
+          selector: selLower,
+          requirement: "SUSPECTED_SIGNED_ORDER",
+        }),
+      );
+    }
+  }
+  return Object.freeze(out);
 }
 
 export interface ShadowSubmissionGroup {

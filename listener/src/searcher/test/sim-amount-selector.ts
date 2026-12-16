@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { executionBoundaryViolations } from "./execution-boundary.js";
 import { createSimAmountSelector, createTrialLimiter } from "../simulator/sim-amount-selector.js";
 
 const plan: any = { opportunity: { kind: "block-scan-arb", searchSeed: { searchCenter: 10n } },
@@ -51,14 +51,17 @@ test("shared limiter drains active work and cancels queued work without dispatch
   assert.equal(queuedRan, false); assert.equal(peak, 1); assert.equal(active, 0);
 });
 
-test("ordinary Blockscan live installs sim selection; compatibility callers and backrun retain Solver", () => {
-  const loop = readFileSync(new URL("../blockscan-runtime-loop.ts", import.meta.url), "utf8");
-  const main = readFileSync(new URL("../main.ts", import.meta.url), "utf8");
-  assert.match(loop, /this\.deps\.amountSelectorFactory\(\{ source: exactSource, workerIndex,/);
-  assert.match(main, /amountSelectorFactory: createBlockScanLiveAmountSelectorFactory\(/);
-  assert.match(main, /return \(\{ source, workerIndex, simulate, effectiveMids \}\) =>/);
-  assert.match(main, /createBlockScanSimAmountSelector\(\{/);
-  assert.match(main, /const solver = new AnvilSolver\(\)/);
-  assert.match(main, /block-scan amount selection=sim/);
-  assert.match(main, /main\(\)\.catch/);
+test("execution boundary rejects direct signing, private fee selection and missing shared calls", () => {
+  const channel = "execution/another-channel.ts";
+  assert.deepEqual(executionBoundaryViolations(channel, "signBackrunTarget(wave, target, context);"), []);
+  for (const source of [
+    'import { buildSignedBackrunTx as sign } from "../../submitter.js"; sign(params);',
+    'fees.computeSubmissionFees(input)',
+    'fees["selectOptimalWethBribeMode"](input)',
+    "wallet.signTransaction(tx)",
+    "new EthSimulateV1Simulator(...args)",
+  ]) assert.ok(executionBoundaryViolations(channel, source).length > 0, source);
+  assert.ok(executionBoundaryViolations("runtime/backrun-victim-runtime.ts", "core.createSimulator()")
+    .some(message => message.endsWith("settings backrun")));
+  assert.ok(executionBoundaryViolations("backrun/victim-evaluator.ts", "// planExecutionPayment()").length);
 });

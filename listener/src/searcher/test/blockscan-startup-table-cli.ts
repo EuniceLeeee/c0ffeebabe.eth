@@ -78,6 +78,11 @@ const retiredDiagnostics = ["searcher/blockscan-startup-execution-preflight-base
 for (const file of retiredDiagnostics) writeFileSync(join(producerRoot, file), "export const testOnly = true;\n");
 const producerIdentity = { ...identity, implementationSha256: startupTableImplementation(producerRoot) };
 const consumerIdentity = { ...identity, implementationSha256: startupTableImplementation(consumerRoot) };
+const settingsFile = join(consumerRoot, "searcher/production-startup-package.mjs");
+writeFileSync(settingsFile, "export const settings = {};\n");
+assert.notEqual(startupTableImplementation(consumerRoot), consumerIdentity.implementationSha256);
+unlinkSync(settingsFile);
+assert.equal(startupTableImplementation(consumerRoot), consumerIdentity.implementationSha256);
 const compatibleTable = join(root, "compatible.json"), proofPath = join(root, "compatibility.json");
 await writeStartupTable(compatibleTable, { identity: producerIdentity, observations: input, expected, provenance: null });
 const originalManifest = readFileSync(compatibleTable);

@@ -2,18 +2,21 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
-import { AbiCoder, concat, getBytes, hexlify, toBeHex } from "ethers";
+import { AbiCoder, concat, getBytes, hexlify, keccak256, toBeHex } from "ethers";
 import { ADDR } from "../../shared/constants/addresses.js";
 import { RuntimeAmountProgram } from "../../adapters/runtime-amount-program.js";
 import {
   buildEffectiveMids,
   effectiveHistoricalRankingById,
+  effectiveSearchPriceMembershipChanges,
+  effectiveSearchPriceIds,
   exportEffectiveMidReplayDelta,
   exportEffectiveMidReplayState,
   withEffectiveRowColumns,
   type EffectiveMidSnapshot,
   type EffectivePricingInput,
 } from "../blockscan-effective-mid.js";
+import { BackrunOverlayGraph } from "../backrun/backrun-overlay-graph.js";
 import { createBlockScanStartupExecutionPreflight } from "../blockscan-startup-execution-preflight.js";
 import { BlockScanSimRejectCache } from "../blockscan-sim-reject-cache.js";
 import { RethTransportScheduler } from "../reth-transport-scheduler.js";
@@ -29,6 +32,7 @@ import {
   encodeStartupBatchCalldata,
 } from "../simulator/startup-prefix-batch-probe.js";
 import { compileStartupPrefix } from "../simulator/startup-prefix-program.js";
+import { EthSimulateV1Simulator } from "../simulator/eth-simulate-v1.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import type { StrictProductionRuntimeSession } from "../strict-production-runtime-session.js";
 
@@ -264,7 +268,30 @@ test("fastPoolCarry + OriginsTokenIndex + 1-wave dispatch produces bit-for-bit i
   const fast = makeRunner(true);
   const full = makeRunner(false);
 
+  const incremental = new BackrunOverlayGraph();
+  let previous: EffectiveMidSnapshot | undefined;
+  let tracked = new Set<string>();
   const assertSnapshotsEqual = (a: EffectiveMidSnapshot, b: EffectiveMidSnapshot, label: string) => {
+    const publication = (s: EffectiveMidSnapshot) => ({
+      graph: { edges: graph }, sourceBlock: s.source.number, sourceBlockHash: s.source.hash,
+      generation: s.source.generation, effectiveMids: s,
+    });
+    incremental.applyPricing(publication(a));
+    const cold = new BackrunOverlayGraph();
+    cold.applyPricing(publication(b));
+    assert.equal(incremental.quotedEdgeCount, cold.quotedEdgeCount, label);
+    assert.equal(incremental.historicalEdgeCount, cold.historicalEdgeCount, label);
+    const edits = previous && effectiveSearchPriceMembershipChanges(a, previous, graph);
+    if (a.source.number >= 102) assert(edits, label);
+    if (edits) {
+      for (const k of edits.removed) tracked.delete(k);
+      for (const k of edits.added) tracked.add(k);
+    } else tracked = new Set(effectiveSearchPriceIds(a, graph));
+    assert.deepEqual(tracked, effectiveSearchPriceIds(b, graph), label);
+    for (const id of a.rows.keys()) {
+      assert.deepEqual(incremental.getQuote(id), cold.getQuote(id), label + " " + id);
+    }
+    previous = a;
     assert.equal(a.rows.size, b.rows.size, `${label}: rows.size`);
     for (const [key, ra] of a.rows) {
       const rb = b.rows.get(key);
@@ -475,6 +502,7 @@ test("BatchProbe returnData codec decodes receipts, hop-attributed reverts, and 
   // Verify HTTP JSON-RPC coalescing: 75 concurrent probes -> 1 eth_getBlockByNumber + 1 eth_simulateV1 (3 calls: 30 + 30 + 15)
   let simulateRpcCount = 0;
   let blockHeaderRpcCount = 0;
+  let quoteOffset = 0n;
   const observedCallCounts: number[] = [];
 
   const server = createServer((req, res) => {
@@ -518,7 +546,7 @@ test("BatchProbe returnData codec decodes receipts, hop-attributed reverts, and 
             const amt = BigInt(hexlify(raw.slice(off, off + 32)));
             const cdLen = Number(BigInt(hexlify(raw.slice(off + 64, off + 96))));
             off += 96 + cdLen;
-            const outAmt = amt + BigInt(cIdx * 100 + itemIdx + 1);
+            const outAmt = amt + BigInt(cIdx * 100 + itemIdx + 1) + quoteOffset;
             const rWords = concat([
               ABI.encode(["uint256", "uint256", "uint256", "uint256"], [1n, amt, amt, amt]),
               ABI.encode(["uint256", "uint256", "uint256", "uint256"], [0n, amt, outAmt, amt]),
@@ -601,6 +629,46 @@ test("BatchProbe returnData codec decodes receipts, hop-attributed reverts, and 
     }
     assert.equal(nodeSim.stats().requests, 2, "1 header + 1 simulate RPC recorded");
     assert.equal(nodeSim.stats().simulations, 1, "1 simulate RPC recorded");
+
+    const sim = new EthSimulateV1Simulator(`http://127.0.0.1:${port}`, executor, origin);
+    const header = { ...source, parentHash: b32(99), timestamp: 1700000000, gasUsed: 10_000_000n,
+      gasLimit: 60_000_000n, baseFeePerGas: 10n, transactionHashes: [] };
+    const input = { amount: 1000n, legs: [{ tokenIn: WETH, tokenOut: USDC, program: legProg }] };
+    const probe = async (slotValue: number) => {
+      const result = await sim.simulateStartupPrefixBatch([input, structuredClone(input)], {
+        source, header, extraStateDiffOverrides: { [addr(3)]: { [b32(0)]: b32(slotValue) } },
+      }, ctl);
+      assert.equal(result[0]!.scriptHash, keccak256(compileStartupPrefix(input, executor).scriptHex));
+      assert.equal(result[0]!.receipts[1]!.amountIn, input.amount);
+      assert.equal(result[1]!.receipts[1]!.amountOut, input.amount + 2n);
+      return result[0]!.scriptHash;
+    };
+    const first = await probe(1);
+    assert.equal(await probe(2), first);
+    input.amount++;
+    const resized = await probe(3);
+    assert.notEqual(resized, first);
+    input.legs[0]!.program = "0x0102";
+    assert.notEqual(await probe(4), resized);
+    input.legs[0]!.tokenIn = USDT;
+    await assert.rejects(probe(5), /continuity/);
+    assert.equal(simulateRpcCount, 5, "cached programs never skip measurement or admit malformed input");
+
+    // Price refreshes supply a hop policy but no victim prefix or external diff.
+    // Each repeated script still needs its own RPC and receipt from the current state.
+    const priced = { amount: 2000n, legs: [{ tokenIn: WETH, tokenOut: USDC, program: legProg }], maxInputPathHops: 4 };
+    for (const offset of [10n, 17n]) {
+      quoteOffset = offset;
+      const [out] = await sim.simulateStartupPrefixBatch([priced, structuredClone(priced)], { source, header }, ctl);
+      assert.equal(out!.scriptHash, keccak256(compileStartupPrefix(priced, executor).scriptHex));
+      assert.equal(out!.receipts[1]!.amountOut, priced.amount + 1n + offset);
+    }
+    const malformed = { ...priced, maxInputPathHops: NaN };
+    await assert.rejects(sim.simulateStartupPrefixBatch([malformed, priced], { source, header }, ctl), /input path hops/);
+    const multi = { ...priced, maxInputPathHops: 0,
+      legs: [...priced.legs, { tokenIn: USDC, tokenOut: USDT, program: legProg }] };
+    await assert.rejects(sim.simulateStartupPrefixBatch([multi, priced], { source, header }, ctl), /invalid startup prefix/);
+    assert.equal(simulateRpcCount, 7);
   } finally {
     server.close();
   }

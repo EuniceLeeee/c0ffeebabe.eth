@@ -289,11 +289,11 @@ const runtimeLoopSource = readFileSync(
 );
 assert.doesNotMatch(runtimeLoopSource, /prepareExecution[,\s:]/);
 assert.match(runtimeLoopSource,
-  /if \(!startupWarmAttempt\) \{\s*for \(const worker of blockScanFinalSimulationWorkers\)/);
+  /if \(!startupWarmAttempt && !this\.priceCatchupPending && !reorgCatchupAttempt\) \{\s*for \(const worker of blockScanFinalSimulationWorkers\)/);
 assert.match(runtimeLoopSource,
   /await preparation\.wait\(input\.signal, input\.schedule\.deadlineAtMs\)/);
 assert.match(runtimeLoopSource,
-  /assertFinalSimulationSource\(input\.generation, input\.source\);[\s\S]*?input\.signal\.aborted[\s\S]*?Date\.now\(\) >= input\.schedule\.deadlineAtMs[\s\S]*?return blockScanWorkerRunner\.simulate\(input\)/);
+  /assertFinalSimulationSource\(input\.generation, input\.source\);[\s\S]*?input\.signal\.aborted[\s\S]*?Date\.now\(\) >= input\.schedule\.deadlineAtMs[\s\S]*?return blockScanWorkerRunner\.simulate\(\{ \.\.\.input, resource: input\.resource \}\)/);
 
 const checkpoint = checkpointFixture(20);
 const evidence = historicalCheckpointEvidence(checkpoint, 20);
@@ -410,16 +410,21 @@ const invoked = spawnSync(
       PATH: process.env.PATH,
       SEARCHER_TEST_DISABLE_DOTENV: "1",
       SEARCHER_LIVE_RPC_URL: "http://127.0.0.1:1",
+      SEARCHER_DRY_RUN: "1",
+      BOTVM_ADDRESS: "0x" + "ab".repeat(20),
     },
   },
 );
 assert.equal(invoked.status, 1);
 assert.match(
   `${invoked.stdout}\n${invoked.stderr}`,
-  /PRIVATE_KEY or OWNER_PRIVATE_KEY required/,
+  /keyless dry-run requires BOTVM_OWNER/,
   "the replay entry must remain the real production main",
 );
-const incumbentOutsideReplay = spawnSync(
+assert.match(replaySource, /\.\.\.PRODUCTION_EXECUTION_SETTINGS,/);
+assert.doesNotMatch(replaySource, /childEnv\.(OWNER_)?PRIVATE_KEY\s*=/);
+// Incumbent Ready was retired. Verify the active replay-only pricing source guard.
+const pricingOutsideReplay = spawnSync(
   process.execPath,
   ["--import", "tsx", HISTORICAL_LIVE_PRODUCTION_ENTRY],
   {
@@ -429,14 +434,18 @@ const incumbentOutsideReplay = spawnSync(
     env: {
       PATH: process.env.PATH,
       SEARCHER_TEST_DISABLE_DOTENV: "1",
-      SEARCHER_BLIND_USE_INCUMBENT_READY: "1",
+      SEARCHER_DRY_RUN: "1",
+      SEARCHER_LIVE_RPC_URL: "http://127.0.0.1:1",
+      SEARCHER_BLIND_BASE_PRICING_RPC_URL: "http://127.0.0.1:1",
+      BOTVM_ADDRESS: "0x" + "ab".repeat(20),
+      BOTVM_OWNER: "0x" + "cd".repeat(20),
     },
   },
 );
-assert.equal(incumbentOutsideReplay.status, 1);
+assert.equal(pricingOutsideReplay.status, 1);
 assert.match(
-  `${incumbentOutsideReplay.stdout}\n${incumbentOutsideReplay.stderr}`,
-  /SEARCHER_BLIND_USE_INCUMBENT_READY=1 is replay-only/,
+  `${pricingOutsideReplay.stdout}\n${pricingOutsideReplay.stderr}`,
+  /SEARCHER_BLIND_BASE_PRICING_RPC_URL is replay-only/,
 );
 
 console.log("historical-live-production-replay-contract PASS");

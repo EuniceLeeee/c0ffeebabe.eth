@@ -288,6 +288,8 @@ test('createDryRunMonitor & scrubText redact URLs and count formal blocks separa
   mon.readLine('[searcher/live] SQL runtime catalog loaded: generation=1 cutoff=2 edges=10', 2000);
   mon.readLine('[searcher/effective-mid] {"complete":true,"quoted":800,"directions":1000,"sourceBlock":100}', 3000);
   mon.readLine('[searcher/sql-price-publication] {"sourceBlock":100,"usable":800,"complete":true}', 3100);
+  mon.readLine('[searcher/search-price-table] {"sourceBlock":101,"searchable":850,"current":12,"rankingOnly":838,"incremental":true}', 3200);
+  mon.readLine('[searcher/search-price-table] {"sourceBlock":102,"searchable":850,"current":1,"rankingOnly":0}', 3201);
   // Startup warm pass must NOT increment formal count
   mon.readLine(
     '[searcher/blockscan-family] ' +
@@ -353,6 +355,9 @@ test('createDryRunMonitor & scrubText redact URLs and count formal blocks separa
   assert.equal(snap.dryModeConfirmed, true);
   assert.equal(snap.catalogLoadedElapsedMs, 1000);
   assert.equal(snap.pricePublication.coldStartElapsedMs, 2100);
+  assert.deepEqual(snap.searchPriceTable, {
+    atMs: 3200, sourceBlock: 101, searchable: 850, current: 12, rankingOnly: 838, incremental: true,
+  });
   assert.equal(snap.warmPasses, 1);
   assert.equal(snap.formalPassesObserved, 2);
   assert.equal(snap.formalCompletedCount, 2);

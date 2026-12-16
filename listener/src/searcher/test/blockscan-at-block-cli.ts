@@ -305,7 +305,8 @@ test("historical rejection evidence is source-bound and cannot leak later revert
   } finally { rmSync(dir, { recursive: true }); }
 });
 test("historical sim sizing is an explicit opt-in and never an offline or target-route shortcut", () => {
-  assert.equal(parseAtBlockArgs(base)?.amountSelector, "solver");
+  assert.equal(parseAtBlockArgs(base)?.amountSelector, "sim");
+  assert.equal(parseAtBlockArgs([...base, "--amount-selector", "solver"])?.amountSelector, "solver");
   assert.equal(parseAtBlockArgs([...base, "--amount-selector", "sim"])?.amountSelector, "sim");
   assert.throws(() => parseAtBlockArgs([...base, "--amount-selector", "unknown"]), /invalid --amount-selector/);
   assert.throws(() => parseAtBlockArgs([...base, "--amount-selector", "sim", "--through", "prices"]), /online sizing/);
@@ -437,9 +438,9 @@ test("CLI and live share joint-DFS defaults and retain explicit rollback methods
   assert.throws(() => resolveBlockScanCoreConfig({SEARCHER_BLOCKSCAN_ALLOW_REPEATED_TOKENS_ENABLED:"false"}), /must be 0 or 1/);
   assert.equal(resolveBlockScanCoreConfig({SEARCHER_BLOCKSCAN_DEDUP_ROTATIONS_ENABLED:"1"}).deduplicateRotations, true);
   assert.throws(() => resolveBlockScanCoreConfig({SEARCHER_BLOCKSCAN_DEDUP_ROTATIONS_ENABLED:"false"}), /must be 0 or 1/);
-  assert.equal(cfg.maxHops, 6); assert.equal(cfg.minSpreadBps, 0);
+  assert.equal(cfg.maxHops, BLOCKSCAN_ENUMERATION_DEFAULTS.maxHops); assert.equal(cfg.minSpreadBps, 0);
   assert.equal(cfg.ethSignalPairsPerToken, 50);
-  assert.equal(cfg.hopTokensPerStep, 3);
+  assert.equal(cfg.hopTokensPerStep, BLOCKSCAN_ENUMERATION_DEFAULTS.hopTokensPerStep);
   assert.equal(cfg.hopPoolsPerPair, 3);
   for (const n of ["0", "1", "2", "3", "20"]) {
     const tokens = resolveBlockScanCoreConfig({SEARCHER_BLOCKSCAN_HOP_TOKENS_PER_STEP:n});
@@ -447,7 +448,7 @@ test("CLI and live share joint-DFS defaults and retain explicit rollback methods
     assert.equal(tokens.hopPoolsPerPair, 3);
     const pools = resolveBlockScanCoreConfig({SEARCHER_BLOCKSCAN_HOP_POOLS_PER_PAIR:n});
     assert.equal(pools.hopPoolsPerPair, Number(n));
-    assert.equal(pools.hopTokensPerStep, 3);
+    assert.equal(pools.hopTokensPerStep, BLOCKSCAN_ENUMERATION_DEFAULTS.hopTokensPerStep);
   }
   for (const n of ["", "-1", "1.5", "NaN", "Infinity", "9007199254740992"]) {
     assert.throws(() => resolveBlockScanCoreConfig({SEARCHER_BLOCKSCAN_HOP_TOKENS_PER_STEP:n}), /nonnegative safe integer/);
@@ -472,7 +473,7 @@ test("CLI and live share joint-DFS defaults and retain explicit rollback methods
     "explicit historical budgets remain configurable");
   const policy = resolveBlockScanAtomicPolicy({});
   assert.equal(policy.maxProfitBpsOfFlash, 10000n);
-  assert.equal(policy.dryRun, false); assert.equal(policy.blockScanSubmit, false);
+  assert.equal(policy.dryRun, true); assert.equal(policy.blockScanSubmit, false);
   assert.equal(policy.evGate, false);
 });
 

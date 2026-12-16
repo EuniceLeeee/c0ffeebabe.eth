@@ -917,11 +917,23 @@ function decodeContinuationFileSync(filePath: string): any | null {
   }
 }
 
+async function decodeContinuationFileAsync(filePath: string): Promise<any | null> {
+  try {
+    const bytes = await readFile(filePath);
+    if (bytes.length <= 65 || bytes[64] !== 10) return null;
+    const expected = bytes.subarray(0, 64).toString("utf8");
+    if (sha(bytes.subarray(65)) !== expected) return null;
+    return deserialize(bytes.subarray(65));
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Fail-closed reference-counted continuation GC:
  * 1. Inspect `current.bin`, every `previous-*.bin`, and every surviving delta chain BEFORE unlinking anything.
  *    If ANY pointer or delta record on a live/surviving chain is missing, unreadable, or fails checksum
- *    verification (`decodeContinuationFileSync` returns `null`), abort immediately and delete 0 files.
+ *    verification (`decodeContinuationFileAsync` returns `null`), abort immediately and delete 0 files.
  * 2. Delete expired `previous-*.bin` where `headBlock < currentHead - retainBlocks` AND older than `graceMs`.
  * 3. Delete only unreachable `.bin` files whose `mtimeMs < nowMs - graceMs` (protects concurrent tar exports).
  */
@@ -956,7 +968,7 @@ export async function gcContinuationDirectory(input: {
     } catch {
       return { deletedPrevious: [], deletedOrphans: [], reachableCount: 0, abortedReason: `unreadable-previous:${name}` };
     }
-    const env = decodeContinuationFileSync(full) as JournalEnvelope | null;
+    const env = await decodeContinuationFileAsync(full) as JournalEnvelope | null;
     if (!env || env.version !== 2) {
       return { deletedPrevious: [], deletedOrphans: [], reachableCount: 0, abortedReason: `corrupt-previous:${name}` };
     }
@@ -975,13 +987,14 @@ export async function gcContinuationDirectory(input: {
   }
 
   const reachable = new Set<string>();
-  const markPointerFile = (pointerName: string): string | null => {
+  const yieldEventLoop = () => new Promise<void>((r) => setImmediate(r));
+  const markPointerFile = async (pointerName: string): Promise<string | null> => {
     const full = join(input.directory, pointerName);
     if (!existsSync(full)) {
       return pointerName === "current.bin" ? null : `missing-pointer:${pointerName}`;
     }
     reachable.add(pointerName);
-    const env = decodeContinuationFileSync(full) as JournalEnvelope | null;
+    const env = await decodeContinuationFileAsync(full) as JournalEnvelope | null;
     if (!env || env.version !== 2) {
       return `corrupt-pointer:${pointerName}`;
     }
@@ -1012,21 +1025,22 @@ export async function gcContinuationDirectory(input: {
       if (!existsSync(deltaFull)) {
         return `missing-delta:${head.file}`;
       }
-      const rec = decodeContinuationFileSync(deltaFull);
+      const rec = await decodeContinuationFileAsync(deltaFull);
       if (!rec) {
         return `corrupt-delta:${head.file}`;
       }
       head = rec.previous ?? null;
+      await yieldEventLoop();
     }
     return null;
   };
 
-  const curErr = markPointerFile("current.bin");
+  const curErr = await markPointerFile("current.bin");
   if (curErr !== null) {
     return { deletedPrevious: [], deletedOrphans: [], reachableCount: 0, abortedReason: curErr };
   }
   for (const prev of survivingPrevious) {
-    const prevErr = markPointerFile(prev);
+    const prevErr = await markPointerFile(prev);
     if (prevErr !== null) {
       return { deletedPrevious: [], deletedOrphans: [], reachableCount: 0, abortedReason: prevErr };
     }

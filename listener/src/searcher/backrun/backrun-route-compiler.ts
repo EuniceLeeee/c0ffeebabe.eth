@@ -127,6 +127,7 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
   isEdgeFastReady(edgeId: string): boolean {
     const shadow = this.opts.graph.getEdge(edgeId);
     if (!shadow) return false;
+    if (this.opts.graph.getPublicQuote(edgeId)) return true;
     const isSlowUnprepared = (id: string): boolean =>
       this.opts.isFastLegReady ? !this.opts.isFastLegReady(id) : false;
     if (isSlowUnprepared(edgeId)) return false;
@@ -176,6 +177,14 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
   ): { tokenIn: string; tokenOut: string; program: string; inputMode?: "maximum"; instanceKey: string } | null {
     const tokenEdge = this.opts.tokenEdgeById.get(edgeId);
     const shadow = this.opts.graph.getEdge(edgeId);
+    const dynamic = this.opts.graph.getPublicQuote(edgeId);
+    if (dynamic && shadow) {
+      // The exact immutable snapshot used for enumeration owns this leg. Never cache its signatures.
+      if (dynamic !== quoteOverride || dynamic.expiresAtMs <= Date.now() ||
+          dynamic.executor !== this.executorAddress.toLowerCase()) return null;
+      return { tokenIn: shadow.tokenIn, tokenOut: shadow.tokenOut, instanceKey: shadow.instanceKey,
+        program: dynamic.program };
+    }
     if (!tokenEdge || !shadow) return null;
     const isCredit = tokenEdge.edgeKind === "credit" || shadow.leavesStandingPosition;
     const baseQuote = this.opts.graph.getQuote(edgeId);
@@ -489,6 +498,24 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
     return lo;
   }
 
+  /** Project each finite leg capacity back through the measured prefix for this rotation.
+   * Prefix rates guide sizing only. Actual on-chain amounts are guarded by the leg program. */
+  private cappedBorrow(ids: readonly string[], limit: bigint,
+    overrides?: ReadonlyMap<string, { readonly amountIn: bigint; readonly amountOut: bigint }>): bigint {
+    let cap: bigint | undefined;
+    for (let i = ids.length - 1; i >= 0; --i) {
+      const id = ids[i]!;
+      if (cap !== undefined) {
+        const q = overrides?.get(id) ?? this.opts.graph.getQuote(id);
+        if (!q || q.amountIn <= 0n || q.amountOut <= 0n) return 0n;
+        cap = cap * q.amountIn / q.amountOut;
+      }
+      const dynamic = this.opts.graph.getPublicQuote(id);
+      if (dynamic && (cap === undefined || dynamic.maxInput < cap)) cap = dynamic.maxInput;
+    }
+    return cap !== undefined && cap < limit ? cap : limit;
+  }
+
   /**
    * Evaluates all vertices of a closed cycle and returns up to Top-3 non-conflicting
    * flashloan start rotations:
@@ -501,6 +528,7 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
   resolveCycleFlashRotations(
     edgeIds: readonly string[],
     maxRotations = 3,
+    overrides?: ReadonlyMap<string, { readonly amountIn: bigint; readonly amountOut: bigint }>,
   ): readonly CycleFlashRotationCandidate[] {
     if (edgeIds.length < 2) return [];
     const edges = edgeIds.map((eid) => this.opts.graph.getEdge(eid));
@@ -524,7 +552,9 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
       const tok = edges[i]!.tokenIn.toLowerCase();
       if (seenStartTokens.has(tok)) continue;
       seenStartTokens.add(tok);
-      const maxFlashAmount = this.resolveMaxNonConflictingBorrow(tok, usedInstances, usedPools);
+      const rotatedEdgeIds = i === 0 ? [...edgeIds] : [...edgeIds.slice(i), ...edgeIds.slice(0, i)];
+      const maxFlashAmount = this.cappedBorrow(rotatedEdgeIds,
+        this.resolveMaxNonConflictingBorrow(tok, usedInstances, usedPools), overrides);
       if (maxFlashAmount <= 0n) continue;
       const valuedWeth =
         tok === WETH_LOWER
@@ -532,7 +562,7 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
           : this.opts.graph.valueTokenInWeth(tok, maxFlashAmount);
       if (valuedWeth === null || valuedWeth <= 0n) continue;
       candidates.push({
-        rotatedEdgeIds: i === 0 ? [...edgeIds] : [...edgeIds.slice(i), ...edgeIds.slice(0, i)],
+        rotatedEdgeIds,
         flashToken: tok === WETH_LOWER ? ADDR.WETH : tok,
         maxFlashAmount,
         maxFlashAmountWeth: valuedWeth,
@@ -592,7 +622,7 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
     let maxFlashAmountWeth: bigint | undefined;
 
     if (!input.alreadyRotated) {
-      const rotations = this.resolveCycleFlashRotations(input.edgeIds, 3);
+      const rotations = this.resolveCycleFlashRotations(input.edgeIds, 3, input.quoteOverrides);
       if (rotations.length === 0) return null;
       // Pick the first rotation whose maxFlashAmount covers the requested notional (or the deepest rotation).
       let selected = rotations[0]!;
@@ -644,7 +674,8 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
     }
 
     if (maxFlashAmount <= 0n) {
-      maxFlashAmount = this.resolveMaxNonConflictingBorrow(flashToken, usedInstances, usedPools);
+      maxFlashAmount = this.cappedBorrow(targetEdgeIds,
+        this.resolveMaxNonConflictingBorrow(flashToken, usedInstances, usedPools), input.quoteOverrides);
       maxFlashAmountWeth =
         flashToken.toLowerCase() === WETH_LOWER
           ? maxFlashAmount

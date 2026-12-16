@@ -8,13 +8,23 @@ import { concatBytes, encodeCall, encodeCallCb, encodeReturn } from "../../encod
 import {
   buildWethProfitGuardCalldata,
   canAppendWethProfitGuard,
+  COINBASE_TIPPER_RUNTIME_HEX,
   hasTrailingWethProfitGuard,
   PRIORITY_FEE_GAS_VARIANCE_BUFFER,
   WETH_PROFIT_GUARD_GAS_OVERHEAD,
 } from "../../shared/coinbase-bribe.js";
 import { ADDR } from "../../shared/constants/addresses.js";
 import { buildExecuteCalldata, buildRawExecuteCalldata } from "../../shared/executor/botvm-executor.js";
-import { readActivePermitMinimumBalanceWei, selectOptimalWethBribeMode } from "../../shared/submission-fees.js";
+import { backrunTargets, signBackrunTarget } from "../execution/backrun-targets.js";
+import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
+import { BlockScanSimRejectCache } from "../blockscan-sim-reject-cache.js";
+import { resolveBlockScanAtomicPolicy } from "../runtime/live-blockscan-runtime.js";
+import { resolveBlockScanSolverSearchConfig } from "../blockscan-solver-search-config.js";
+import { createExecutionCore } from "../execution/execution-core.js";
+import { readPinnedWalletBalance, waitForWalletBalance } from "../../shared/pinned-wallet-balance.js";
+import { PRODUCTION_STARTUP_PIPELINE_SETTINGS } from "../production-startup-package.mjs";
+import { planExecutionPayment, encodeWethPayment, paymentSigningParams,
+  readActivePermitMinimumBalanceWei, selectOptimalWethBribeMode } from "../../shared/submission-fees.js";
 import { buildSignedBackrunTx } from "../../submitter.js";
 import {
   estimateParabolicVertex,
@@ -320,4 +330,143 @@ test("BlockScan parity: searchSimAmounts uses shared parabolic probes and readAc
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+const thin = {
+  profitToken: ADDR.WETH, rawSwapGasUsed: 182_066n, nextBaseFee: 168_254_340n,
+  grossProfitWeth: 138_977_657_633_002n, minNetProfitWei: 1_000_000_000_000n,
+  walletBalance: 4_140_000_000_000_000n, walletFloorWei: 2_070_000_000_000_000n,
+  preWethBalance: 5_970_000_000_000n, executeCalldataHex: SAMPLE_RAW_CALLDATA,
+  nativeSweepSupported: true, fastV3SweepSupported: true, bribeBps: 9900n,
+};
+const executor = "0x00000000000000000000000000000000b07c0de5";
+
+test("one execution profile serves live and replay without sharing mutable batches", () => {
+  const env = { ...PRODUCTION_STARTUP_PIPELINE_SETTINGS, SEARCHER_SOLVER_BATCH_ITEMS_PER_CALL: "2",
+    SEARCHER_BLOCKSCAN_SOLVER_TOP_K_AFTER_P: "17", SEARCHER_BLOCKSCAN_SOLVER_PARALLEL_COARSE: "0",
+    SEARCHER_BOTVM_STATIC_LOWERING: "0", SEARCHER_BACKRUN_MIN_NET_WEI: "91" };
+  const core = createExecutionCore({
+    dryRun: true, env,
+    executor, owner: ADDR.WETH, executorCode: "0x01", rpcUrl: "http://localhost:1",
+  });
+  assert.equal(core.options.solverBatchItemsPerCall, 2);
+  assert.equal(core.options.staticLowering, false);
+  assert.equal(core.backrun.minNetProfitWei, 91n);
+  assert.equal(core.backrun.bribeBps, Number(PRODUCTION_STARTUP_PIPELINE_SETTINGS.SEARCHER_BRIBE_BPS));
+  assert.notEqual(core.createSimulator(), core.createSimulator());
+  const params = {
+    policy: resolveBlockScanAtomicPolicy(env), simulator: core.createSimulator(), simRejects: new BlockScanSimRejectCache(),
+    settings: { solverSearch: resolveBlockScanSolverSearchConfig(env), singleFunding: true },
+  };
+  const { loop, atomic } = core.blockScan(params);
+  assert.equal(typeof loop.amountSelectorFactory, "function");
+  assert.equal(atomic.simRejects, params.simRejects);
+  assert.equal(loop.isRouteSimRejected, params.simRejects.rejectsOpportunity);
+  const diagnostic = core.blockScan({ ...params, trialConcurrencyCap: 2, diagnosticSelector: "solver" });
+  assert.equal(diagnostic.simTrialConcurrency, 2);
+  assert.equal(diagnostic.loop.amountSelectorFactory, undefined);
+  assert.equal(loop.solverTopKAfterP, 17);
+  assert.equal(loop.solverParallelCoarseGrid, false);
+  assert.equal(atomic.walletAddress, core.owner);
+  assert.equal(typeof atomic.lowerProfitableSimulation, "function");
+});
+
+test("one balance per provider/owner/head, independent cancellation and retry after RPC failure", async () => {
+  const hash = "0x" + "aa".repeat(32);
+  let calls = 0;
+  const provider = { async send() {
+    calls++;
+    if (calls === 1) throw new Error("temporary error");
+    return "0x1b";
+  } };
+  await assert.rejects(readPinnedWalletBalance(provider, executor, hash), /temporary/);
+  const task = readPinnedWalletBalance(provider, executor, hash);
+  const cancelled = new AbortController();
+  const wait = waitForWalletBalance(task, cancelled.signal);
+  cancelled.abort(new Error("superseded"));
+  await assert.rejects(wait, /superseded/);
+  assert.equal(await readPinnedWalletBalance(provider, executor, hash), 27n);
+  assert.equal(calls, 2);
+  await readPinnedWalletBalance(provider, executor, hash.replace("aa", "bb"));
+  assert.equal(calls, 3);
+});
+
+test("the same approved plan produces byte-identical standalone and backrun transactions at each target", async () => {
+  const wallet = new ethers.Wallet("0x" + "11".repeat(32));
+  const ctx = { wallet, botvmAddress: executor, nonceOverride: 7, walletBalanceOverride: thin.walletBalance };
+  const plan = planExecutionPayment(thin)?.wethPayment;
+  assert.ok(plan);
+  assert.equal(plan.bribeMode, "gas-priority-fee");
+  const wave: BackrunEvaluatedWave = {
+    wave: 1, victimTxHash: "0x" + "aa".repeat(32), targetBlock: 26634620, replacementUuid: "fixture",
+    executeCalldataHex: thin.executeCalldataHex, sweepCalldataHex: encodeWethPayment(plan, executor, wallet.address).calldataHex,
+    edgeIds: [], amountInWeth: 22_500_000_000_000_000n, evalMs: 1,
+    profitToken: thin.profitToken, expectedGrossProfitWeth: thin.grossProfitWeth,
+    nextBaseFeePerGas: thin.nextBaseFee, expectedBaseGasCostWei: plan.baseGasCostWei,
+    expectedNetProfitWei: plan.expectedNetProfitWei, coinbaseBidWei: plan.coinbaseBidWei,
+    gasUsed: plan.totalGasUsed, bribeMode: plan.bribeMode, wethPayment: plan,
+  };
+  const targets = backrunTargets(wave, 2, thin.minNetProfitWei);
+  assert.equal(targets.length, 2);
+  for (const target of targets) {
+    const approved = target.wethPayment!;
+    const backrun = await signBackrunTarget(wave, target, ctx);
+    const standalone = await buildSignedBackrunTx({
+      ...ctx,
+      ...paymentSigningParams(approved, {
+        bribeGasBasis: "gas-limit", bribePaymentMode: "coinbase-transfer",
+        nativeCoinbaseSweep: false, fastV3SweepSupported: false, preWethBalance: undefined,
+      }),
+      gasUsed: Number(target.gasUsed), targetBlock: target.targetBlock, submissionMode: "standalone",
+      bribeWei: target.coinbaseBidWei, maxBaseFeePerGas: target.nextBaseFeePerGas,
+      profitToken: ADDR.WETH, calldataHex: thin.executeCalldataHex,
+      expectedProfit: thin.grossProfitWeth, expectedProfitEth: thin.grossProfitWeth,
+    });
+    assert.equal(standalone.signedBackrunTx, backrun.signedBackrunTx);
+    const tx = ethers.Transaction.from(backrun.signedBackrunTx);
+    assert.equal(tx.data, encodeWethPayment(approved, executor, wallet.address).calldataHex);
+    assert.equal(tx.maxPriorityFeePerGas! * target.gasUsed, target.coinbaseBidWei);
+    assert.equal(BigInt("0x" + tx.data.slice(-64)), thin.preWethBalance +
+      (target.gasUsed + PRIORITY_FEE_GAS_VARIANCE_BUFFER) * tx.maxFeePerGas! + thin.minNetProfitWei);
+  }
+  await assert.rejects(signBackrunTarget(wave, { ...wave, coinbaseBidWei: wave.coinbaseBidWei - 1n }, ctx),
+    /disagree/);
+  await assert.rejects(signBackrunTarget(wave, { ...wave, wethPayment: { ...plan, minGuardProfitWeth: 1n } }, ctx),
+    /invalid approved/);
+
+  const legacy = planExecutionPayment({ ...thin, nativeSweepSupported: false,
+    fastV3SweepSupported: false, preWethBalance: undefined })?.wethPayment;
+  assert.ok(legacy && legacy.bribeMode === "coinbase-transfer");
+  const legacyTarget = { ...wave, bribeMode: legacy.bribeMode, wethPayment: legacy,
+    coinbaseBidWei: legacy.coinbaseBidWei, gasUsed: legacy.totalGasUsed, expectedBaseGasCostWei: legacy.baseGasCostWei };
+  const legacyContext = (code: string) => ({
+    ...ctx, provider: { getBalance: async () => thin.walletBalance, getCode: async () => code },
+  });
+  await assert.rejects(signBackrunTarget(wave, legacyTarget, legacyContext("0x")), /CoinbaseTipper not deployed/);
+  const signed = await signBackrunTarget(wave, legacyTarget, legacyContext(COINBASE_TIPPER_RUNTIME_HEX));
+  assert.equal(ethers.Transaction.from(signed.signedBackrunTx).data,
+    encodeWethPayment(legacy, executor, wallet.address).calldataHex);
+
+  const tokenPaymentInput = { ...thin, profitToken: executor };
+  const primary = planExecutionPayment(tokenPaymentInput)!;
+  const tokenWave = { ...wave, profitToken: executor, wethPayment: undefined, tokenPaymentInput,
+    gasUsed: primary.totalGasUsed, coinbaseBidWei: primary.coinbaseBidWei, expectedBaseGasCostWei: primary.baseGasCostWei };
+  const [, next] = backrunTargets(tokenWave, 2, thin.minNetProfitWei);
+  assert.ok(next);
+  assert.equal(next.coinbaseBidWei, planExecutionPayment({
+    ...tokenPaymentInput, nextBaseFee: next.nextBaseFeePerGas,
+  })?.coinbaseBidWei);
+  assert.equal(backrunTargets({ ...tokenWave, tokenPaymentInput: { ...tokenPaymentInput,
+    walletFloorWei: thin.walletBalance } }, 2, thin.minNetProfitWei).length, 1);
+});
+
+test("floor and uint256 bounds apply to both WETH modes", () => {
+  assert.equal(planExecutionPayment({ ...thin, walletFloorWei: thin.walletBalance }), null);
+  assert.equal(planExecutionPayment({ ...thin, preWethBalance: (1n << 256n) - 1n }), null);
+  assert.throws(() => buildWethProfitGuardCalldata({ executeCalldataHex: thin.executeCalldataHex,
+    preWethBalance: (1n << 256n) - 1n, minProfitWeth: 1n }), /uint256/);
+  const fallback = planExecutionPayment({ ...thin, walletBalance: 650_000_000_000_000n,
+    walletFloorWei: 0n, rawSwapGasUsed: 100_000n, nextBaseFee: 1_000_000_000n, grossProfitWeth: 10n ** 15n });
+  assert.equal(fallback?.bribeMode, "coinbase-transfer");
+  assert.equal(fallback.totalGasUsed, 115_000n);
 });

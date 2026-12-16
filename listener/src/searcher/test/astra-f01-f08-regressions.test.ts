@@ -30,6 +30,7 @@ import {
 } from "../orderflow/builder-state-stream-source.js";
 import {
   evaluateRule4RefreshCompleteness,
+  resolveEdgeGroundTruthFromSubtrees,
   type EdgeGroundTruthRefreshFact,
 } from "../parquet-edge-touch-bindings.js";
 import type { TokenEdge } from "../planner/token-graph.js";
@@ -1132,7 +1133,7 @@ test("F07: logs-mode readBlockTouchedStateKeys observes topLevelCallTargets from
     singletonTopicFacts: [],
   });
   assert.equal(reportSilent.passed, false);
-  assert.match(reportSilent.familyResults.get("0x9908fc8b")!.failureReasons.join("\n"), /Rule 4\.4 FAIL/);
+  assert.match(reportSilent.familyResults.get("0x9908fc8b")!.failureReasons.join("\n"), /Rule 4\.2 FAIL/);
 });
 
 test("F08: maxRound2Edges < 8 cap is strictly respected on fallback dependency probes and round2Funnel stage telemetry is recorded", async () => {
@@ -1177,6 +1178,7 @@ test("F08: maxRound2Edges < 8 cap is strictly respected on fallback dependency p
 
   const compiledIds: string[] = [];
   const evaluator = new VictimOverlayEvaluator({
+    getOwnerAvailableEthWei: () => 100n * 10n ** 18n,
     graph,
     executorAddress: "0x1111111111111111111111111111111111111111",
     ownerAddress: "0x2222222222222222222222222222222222222222",
@@ -1314,4 +1316,426 @@ test("BackrunRouteCompilerImpl & compileClaimExitRuntimeLeg preserve inputMode=m
   );
   assert.ok(claimExit);
   assert.equal(claimExit.inputMode, "maximum");
+});
+
+test("F09: 0x9908fc8b oracle.json discovers Goliath pair-vault + 0x5f16633c storage via 0xbbd7edc5 & swap(6-arg) trace, persists BOTH storage target and top-level feeder in touch bindings, and passes Rule 4 + passiveStateKeys", async () => {
+  const { resolveSqlOracleTouchDependencies } = await import("../sql-oracle-touch-dependencies.js");
+  const { buildSqlPoolLegResolverFromActivity } = await import("../sql-pool-leg-resolver.js");
+  const { observePoolBalanceRefresh } = await import("../pool-leg-refresh.js");
+
+  const oracleDecl = JSON.parse(
+    readFileSync(
+      join(
+        process.cwd(),
+        "src/searcher/venues/selector-native/selector-9908fc8b-family/oracle.json",
+      ),
+      "utf8",
+    ),
+  );
+  const goliathPool = "0x4367985a63063fc970b009c6e599e9225181f551";
+  const pairVault = "0x93bf01ce72ea0789166f2b6a693dd6e60873ff29";
+  const silentOracleStorage = "0x5f16633c19272ae6fd966549a2797c52a8cf7ee1";
+  const topLevelFeeder = "0x3bfd45d8b2be84fd3ae76128a105c0e83440bf29";
+
+  const goliathEdge: SqlPriceEdge = {
+    candidateInstanceKey: "",
+    chainId: 1,
+    selector: "0x9908fc8b",
+    poolAddress: goliathPool,
+    poolNamespace: null,
+    poolId: null,
+    tokenIn: ADDR.USDC.toLowerCase(),
+    tokenInId: null,
+    tokenOut: ADDR.WETH.toLowerCase(),
+    tokenOutId: null,
+  };
+  (goliathEdge as { candidateInstanceKey: string }).candidateInstanceKey = sqlDirectionId(goliathEdge);
+
+  const getterInputs = new Set<string>();
+  const discovered = await resolveSqlOracleTouchDependencies({
+    edges: [goliathEdge],
+    declarationsBySelector: new Map([["0x9908fc8b", oracleDecl]]),
+    call: async (to, data) => {
+      if (to.toLowerCase() === goliathPool && data.toLowerCase().startsWith("0xbbd7edc5")) {
+        getterInputs.add(data.toLowerCase());
+        return "0x000000000000000000000000" + pairVault.slice(2);
+      }
+      throw new Error("dormant getter reverted");
+    },
+    traceCall: async (to, data) => {
+      if (to.toLowerCase() === goliathPool && data.toLowerCase().startsWith("0x9908fc8b")) {
+        return {
+          type: "CALL",
+          to: goliathPool,
+          input: data,
+          error: "execution reverted",
+          calls: [
+            {
+              type: "STATICCALL",
+              to: pairVault,
+              input: "0x12345678",
+              calls: [
+                {
+                  type: "STATICCALL",
+                  to: silentOracleStorage,
+                  input: "0xabcdef01",
+                },
+              ],
+            },
+          ],
+        };
+      }
+      return null;
+    },
+  });
+
+  assert.equal(ethers.id("swap(address,address,uint256,uint256,address,uint256)").slice(0, 10), "0x9908fc8b");
+  const pair = [goliathEdge.tokenIn, goliathEdge.tokenOut];
+  for (const tokens of [pair, [...pair].reverse()]) {
+    assert.ok(getterInputs.has("0xbbd7edc5" + ethers.AbiCoder.defaultAbiCoder().encode(["address", "address"], tokens).slice(2)));
+  }
+  const oracleTouches = discovered.get(goliathEdge.candidateInstanceKey) ?? [];
+  const verifiedAddrs = new Set(oracleTouches.map((t) => t.poolAddress.toLowerCase()));
+  assert.ok(verifiedAddrs.has(pairVault), "0xbbd7edc5 getter must discover pair vault");
+  assert.ok(verifiedAddrs.has(silentOracleStorage), "0x9908fc8b swap trace must discover 0x5f16633c oracle storage");
+
+  const poolSwapLog = {
+    address: goliathPool,
+    topics: ["0x" + "77".repeat(32)],
+    data: "0x01",
+  };
+  const resolveGt = (writer: string, missing = 0, verified = verifiedAddrs, emitters: string[] = []) => resolveEdgeGroundTruthFromSubtrees({
+    edge: goliathEdge,
+    subtrees: [
+      {
+        txHash: "0x" + "88".repeat(32),
+        blockNumber: 26636047,
+        txFrom: "0x" + "11".repeat(20),
+        rootPath: "0",
+        poolAddr: goliathPool,
+        rootTo: goliathPool,
+        rootSelector: "0x9908fc8b",
+        rootInputHead: "0x9908fc8b",
+        externalCalls: [
+          {
+            target: silentOracleStorage,
+            kind: "staticcall",
+            sel: "0xabcdef01",
+            inputHead: "0xabcdef01",
+            sender: pairVault,
+          },
+        ],
+        settledTokens: [ADDR.USDC.toLowerCase(), ADDR.WETH.toLowerCase()],
+        subtreeLogs: [poolSwapLog],
+      },
+    ],
+    externalContractFacts: new Map(),
+    leafWriteFacts: new Map([
+      [
+        silentOracleStorage,
+        {
+          target: silentOracleStorage,
+          writeCount: 42,
+          coEmittingLogAddrs: emitters,
+          zeroLogWriteCount: 42 - emitters.length,
+          zeroLogTopLevelTargets: [writer],
+          missingTopLevelZeroLogWrites: missing,
+        },
+      ],
+    ]),
+    poolLogScopes: productionPoolLogScopes(),
+    scopedSingletonAddresses: new Set(),
+    assetScopedAddresses: new Set(),
+    verifiedOracleTouchTargets: verified,
+  });
+
+  for (const invalid of [
+    resolveGt(goliathEdge.tokenIn), resolveGt(ethers.ZeroAddress),
+    resolveGt(topLevelFeeder, 1), resolveGt(topLevelFeeder, 0, new Set()),
+  ]) {
+    assert.deepEqual(invalid.touches, []);
+    assert.deepEqual(invalid.fact.silentExternalTargets, [silentOracleStorage]);
+  }
+  const resolvedGt = resolveGt(topLevelFeeder);
+  const mixed = resolveGt(topLevelFeeder, 0, verifiedAddrs, [goliathPool]);
+  assert.deepEqual(mixed.touches, resolvedGt.touches);
+  const both = resolveGt(topLevelFeeder, 0, verifiedAddrs, [topLevelFeeder]);
+  assert.equal(both.touches.length, 2);
+  assert.deepEqual(both.touches.find(t => t.poolAddress === topLevelFeeder)?.activity?.on,
+    ["call-target", "oracle", "log-emitter"]);
+  assert.deepEqual(resolveGt(topLevelFeeder, 1, verifiedAddrs, [goliathPool]).fact.silentExternalTargets,
+    [silentOracleStorage]);
+  const { writeTouchBindingsTableAtomic, loadVerifiedTouchBindingsTableSync } = await import("../parquet-edge-touch-bindings.js");
+  const { buildVerifiedCallTargetIndex } = await import("../runtime/backrun-victim-runtime.js");
+  const { buildPublicMempoolTouchAddressSet } = await import("../orderflow/public-mempool-source.js");
+  const dir = mkdtempSync(join(tmpdir(), "sealed-oracle-"));
+  const filePath = join(dir, "bindings.ndjson.gz");
+  const loaded = (() => {
+    try {
+      const sealed = writeTouchBindingsTableAtomic({
+        filePath, sourceEdgesSha256: "a".repeat(64), fromBlock: 26635913, toBlock: 26636412,
+        edges: [goliathEdge], resourceKeysByEdgeKey: new Map(),
+        touchesByEdgeKey: new Map([[goliathEdge.candidateInstanceKey, resolvedGt.touches]]),
+      });
+      return loadVerifiedTouchBindingsTableSync(filePath, sealed.sha256);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  })();
+  const targets = buildVerifiedCallTargetIndex({ sqlEdges: [goliathEdge], touchBindings: loaded });
+  for (const addr of [topLevelFeeder, silentOracleStorage]) assert.deepEqual(targets.get(addr), [goliathEdge.candidateInstanceKey]);
+  assert.equal(targets.has(goliathEdge.tokenIn), false);
+  const persistedAddrs = new Map(
+    loaded.sqlExtraPoolTouches.get(goliathEdge.candidateInstanceKey)!.map((t) => [t.poolAddress.toLowerCase(), t]),
+  );
+  assert.ok(
+    persistedAddrs.has(silentOracleStorage),
+    "touch bindings MUST persist 0-log oracle storage target itself for state-stream stateDiff lookup",
+  );
+  assert.ok(
+    persistedAddrs.has(topLevelFeeder),
+    "touch bindings MUST persist top-level feeder for 0-log block/victim call-target lookup",
+  );
+
+  // Verify passive stateDiff lookup (used by builder-state-stream) resolves 0x5f16633c directly!
+  const resolverOut = buildSqlPoolLegResolverFromActivity({
+    edges: [goliathEdge],
+    primaryPoolActivity: new Map([
+      [
+        goliathEdge.candidateInstanceKey,
+        { on: ["call-target", "log-emitter", "asset-transfer-endpoint"], assets: [goliathEdge.tokenIn, goliathEdge.tokenOut] },
+      ],
+    ]),
+    extraPoolTouches: loaded.sqlExtraPoolTouches,
+    poolLogScopes: productionPoolLogScopes(),
+  });
+  const intake = buildPublicMempoolTouchAddressSet({ poolLegResolver: resolverOut });
+  assert.ok(intake.addresses.has(topLevelFeeder));
+  assert.ok(resolverOut.extraIndex);
+  const stateDiffHit = observePoolBalanceRefresh(resolverOut.extraIndex!, [silentOracleStorage]);
+  assert.deepEqual(stateDiffHit.legIds, [goliathEdge.candidateInstanceKey]);
+
+  const rule4 = evaluateRule4RefreshCompleteness({
+    activeEdges: [goliathEdge],
+    edgeProgramKeyByEdgeId: new Map(),
+    primaryPoolActivity: new Map([
+      [
+        goliathEdge.candidateInstanceKey,
+        { on: ["call-target", "log-emitter", "asset-transfer-endpoint"], assets: [goliathEdge.tokenIn, goliathEdge.tokenOut] },
+      ],
+    ]),
+    runtimeExtraPoolTouches: loaded.sqlExtraPoolTouches,
+    poolLogScopes: productionPoolLogScopes(),
+    scopedSingletonAddresses: new Set(),
+    assetScopedAddresses: new Set(),
+    edgeFacts: new Map([[goliathEdge.candidateInstanceKey, resolvedGt.fact]]),
+    externalContractFacts: new Map(),
+    singletonTopicFacts: [],
+  });
+  assert.equal(rule4.passed, true, JSON.stringify([...rule4.familyResults.values()]));
+});
+
+test("F10: 0-log victim call-target wakes dormant standby edges and historical prefix failures report prefix_diverged instead of victim_reverted", async () => {
+  const { classifyVictimLogs } = await import("../backrun/victim-touch.js");
+
+  const feeder = "0x3bfd45d8b2be84fd3ae76128a105c0e83440bf29";
+  const dormantEdgeId = "goliath-dormant-usdt-weth";
+  const impact = classifyVictimLogs({
+    resolver: (() => []) as any,
+    source: { number: 26636046, hash: "0x" + "11".repeat(32) },
+    logs: [],
+    victimCallTarget: feeder,
+    victimSender: "0x" + "22".repeat(20),
+    resolveCallTargetEdges: (addr) => (addr === feeder ? [dormantEdgeId] : []),
+    isRoutable: () => false, // dormant edge has no base head quote!
+    isWakeableViaCallTarget: (id) => id === dormantEdgeId,
+  });
+  assert.deepEqual(impact.triggeredEdgeIds, [dormantEdgeId]);
+  assert.deepEqual(impact.dependencyEdgeIds, [dormantEdgeId]);
+
+  const head: BackrunBlockHeader = {
+    number: 26635912,
+    hash: "0x" + "aa".repeat(32),
+    parentHash: "0x" + "99".repeat(32),
+    timestamp: 1_760_000_000,
+    baseFeePerGas: 100_000_000n,
+    gasLimit: 36_000_000n,
+    gasUsed: 18_000_000n,
+  };
+  let recordedBlockRevert = false;
+  let statuses = ["0x0", "0x1"];
+  const evaluator = new VictimOverlayEvaluator({
+    rpc: {
+      postSingle: async () => ({ jsonrpc: "2.0", id: 1, result: null }),
+      postBatch: async () => [
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          result: [
+            {
+              calls: statuses.map(status => ({ status, logs: [] })),
+            },
+          ],
+        },
+      ],
+    },
+    graph: new BackrunOverlayGraph({ hopTokensPerStep: 0 }),
+    classifyVictimLogs: () => ({ triggeredEdgeIds: [], directPhysicalEdgeIds: [], dependencyEdgeIds: [] }),
+    getOwnerAvailableEthWei: () => 0n,
+    standingMarkerPath: "/nonexistent/marker",
+    collector: {
+      recordBlockRevert: () => {
+        recordedBlockRevert = true;
+      },
+    },
+  });
+
+  const input = {
+    tx: {
+      source: "historical-replay",
+      receivedAtMs: Date.now(),
+      hash: "0x" + "bb".repeat(32),
+      from: "0x" + "11".repeat(20),
+      to: feeder,
+      data: "0x12345678",
+      value: "0x0",
+      gas: "0x50000",
+      nonce: "0x1",
+      maxFeePerGas: "0x3b9aca00",
+    },
+    head,
+    skipSenderNonceCheck: true,
+    blockPrefixTxs: [
+      {
+        source: "historical-replay",
+        receivedAtMs: Date.now(),
+        hash: "0x" + "cc".repeat(32),
+        from: "0x" + "33".repeat(20),
+        to: "0x" + "44".repeat(20),
+        data: "0xabcdef01",
+        value: "0x0",
+        gas: "0x50000",
+        nonce: "0x0",
+        maxFeePerGas: "0x3b9aca00",
+      },
+    ],
+  } as const;
+  assert.equal((await evaluator.evaluate(input)).outcome, "prefix_diverged");
+  const mined = (receiptStatus: "0x0" | "0x1" | null) => evaluator.evaluate({
+    ...input, historicalPrefix: [{ ...input.blockPrefixTxs[0], transactionIndex: 0, receiptStatus }],
+  });
+  assert.equal((await mined("0x0")).outcome, "no_impacted_pools");
+  assert.equal((await mined("0x1")).outcome, "prefix_diverged");
+  assert.equal((await mined(null)).outcome, "prefix_incomplete");
+  statuses = ["0x0", "0x0"];
+  assert.equal((await mined("0x0")).outcome, "victim_reverted");
+  statuses = ["0x0"];
+  assert.equal((await mined("0x0")).outcome, "rpc_error");
+  statuses = ["0x0", "malformed"];
+  assert.equal((await mined("0x0")).outcome, "rpc_error");
+  assert.equal(recordedBlockRevert, false, "prefix_diverged must never cache victim as a known block revert");
+});
+
+test("F11: parseBackrunReplaySummary separates coarse solver gross from final-sim waves, and annotateSignedOrderLegs tags 0xd2f1d956 & ecrecover legs", async () => {
+  const { parseBackrunReplaySummary } = await import("../live-dryrun-replay-cli.js");
+  const { annotateSignedOrderLegs } = await import("../competitor-triage.js");
+
+  const coarseOnly = parseBackrunReplaySummary(
+    {
+      report: {
+        outcome: "final_verification_failed",
+        diagnostics: { bestGrossWeth: "250000000000000" },
+      },
+      waves: [],
+    },
+    "/tmp/nonexistent-replay-dir",
+  );
+  assert.equal(coarseOnly.outcome, "final_verification_failed");
+  assert.equal(coarseOnly.bestSimGrossWei, "0");
+  assert.equal(coarseOnly.bestCoarseGrossWei, "250000000000000");
+  assert.equal(coarseOnly.simPositiveCount, 0);
+
+  const finalWaveOk = parseBackrunReplaySummary(
+    {
+      report: {
+        outcome: "profitable_opportunity",
+        diagnostics: { bestGrossWeth: "250000000000000" },
+        winningWave: {
+          expectedGrossProfitWeth: "240000000000000",
+          expectedNetProfitWei: "12000000000000",
+        },
+      },
+      waves: [
+        {
+          expectedGrossProfitWeth: "240000000000000",
+          expectedNetProfitWei: "12000000000000",
+        },
+      ],
+    },
+    "/tmp/nonexistent-replay-dir",
+  );
+  assert.equal(finalWaveOk.bestSimGrossWei, "240000000000000");
+  assert.equal(finalWaveOk.bestSubmittedNetEvWei, "12000000000000");
+  assert.equal(finalWaveOk.simPositiveCount, 1);
+
+  const kyberDslo = "0xcab2fa2eeab7065b45cbcf6e3936dde2506b4f6c";
+  const customRfq = "0x4777a6b311111111111111111111111111111111";
+  const coverage = {
+    readyFromBlock: 1,
+    readyToBlock: 2,
+    continuationBaselineBlock: 1,
+    continuationSourceBlock: 2,
+    routeVerdict: "GAP_UNADAPTED_SELECTOR",
+    flashAssetSupported: true,
+    legs: [
+      {
+        pool: kyberDslo,
+        selector: "0xd2f1d956",
+        tokenIn: ADDR.WETH.toLowerCase(),
+        tokenOut: ADDR.USDC.toLowerCase(),
+        status: "UNADAPTED_SELECTOR",
+        matchedEdgeIds: [],
+      },
+      {
+        pool: customRfq,
+        selector: "0x7083527c",
+        tokenIn: ADDR.USDC.toLowerCase(),
+        tokenOut: ADDR.WETH.toLowerCase(),
+        status: "UNADAPTED_SELECTOR",
+        matchedEdgeIds: [],
+      },
+    ],
+  } as const;
+  const frames = [
+    {
+      ok: true,
+      kind: "call",
+      sender: "0x" + "11".repeat(20),
+      target: customRfq,
+      value: "0x0",
+      selector: "0x7083527c",
+      path: [0, 2],
+    },
+    {
+      ok: true,
+      kind: "staticcall",
+      sender: customRfq,
+      target: "0x0000000000000000000000000000000000000001",
+      value: "0x0",
+      path: "0,2,1",
+    },
+  ] as const;
+  const annotations = annotateSignedOrderLegs(coverage, frames);
+  const [root, recovery] = frames;
+  const collision = { ...coverage, legs: [{ ...coverage.legs[1], selector: "0xd2f1d956" }] };
+  assert.deepEqual(annotateSignedOrderLegs(collision, []), []);
+  const unknown = { ...coverage, legs: [coverage.legs[1]] };
+  for (const other of [
+    { ...recovery, path: "0,2" }, { ...recovery, path: "0,20,1" },
+    { ...recovery, ok: false }, { ...recovery, target: null },
+  ]) assert.deepEqual(annotateSignedOrderLegs(unknown, [root, other]), []);
+  assert.deepEqual(annotations, [
+    { pool: kyberDslo, selector: "0xd2f1d956", requirement: "SIGNED_ORDER_REQUIRED" },
+    { pool: customRfq, selector: "0x7083527c", requirement: "SUSPECTED_SIGNED_ORDER" },
+  ]);
 });

@@ -15,6 +15,7 @@ import { createInterface } from "node:readline";
 import { isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Wallet } from "ethers";
+import { PRODUCTION_EXECUTION_SETTINGS } from "../production-startup-package.mjs";
 
 /**
  * Target-blind historical replay of the real production entry.
@@ -595,6 +596,7 @@ try {
     dummyExecutor,
   );
   const childEnv = {
+    ...PRODUCTION_EXECUTION_SETTINGS,
     ...forwardedEnvironment,
     ...portLease.env,
     BLIND_SENTINEL_MODE: "1",
@@ -629,7 +631,7 @@ try {
     SEARCHER_BLOCKSCAN_ROUTE_EVENTS_PATH: resolve(runDir, "routes.jsonl"),
     SEARCHER_EV_GATE: "1",
   };
-  childEnv.OWNER_PRIVATE_KEY = dummyOwner.privateKey.slice(2);
+  // The dry-run runtime uses a VoidSigner with the public fork identity.
   childEnv.BOTVM_ADDRESS = dummyExecutor;
   childEnv.BOTVM_OWNER = dummyOwner.address;
   delete childEnv.BLIND_BACKEND_ATTESTATION_KEY;

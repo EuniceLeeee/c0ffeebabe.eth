@@ -66,6 +66,7 @@ export function buildStrategyLiveBackrunEnv(
   },
 ): Record<string, string>;
 
+export declare const PRODUCTION_EXECUTION_SETTINGS: Readonly<Record<string, string>>;
 export declare const PRODUCTION_STARTUP_PIPELINE_SETTINGS: Readonly<Record<string, string>>;
 
 export function buildSealedLiveSettings(

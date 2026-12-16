@@ -8,6 +8,10 @@ import test from "node:test";
 import { serialize } from "node:v8";
 import {
   liveLaneForRecord,
+  readReplayExecutorCode,
+  replayGroupKey,
+  resolveChildNodeArgsWithHeapFloor,
+  stage3ReplayTarget,
   parseBackrunReplaySummary,
   resolveContinuationHeadBlock,
   syncCleanMainnetStateToSharedLiveState,
@@ -1656,6 +1660,36 @@ test("classifyReceiptPhysicalPoolEdges classifies direct & extra touch edges, re
   }
 });
 
+test("replay children retain explicit caps, inherit heap policy only, and fit the available budget", () => {
+  const args = ["--import", "tsx", "replay.ts"];
+  const budget = 16 * 1024 ** 3;
+  const policy = resolveChildNodeArgsWithHeapFloor;
+  assert.deepEqual(policy(args, {}, [], budget), ["--max-old-space-size=8192", ...args]);
+  assert.deepEqual(policy(args, {}, [], budget / 4), ["--max-old-space-size=3072", ...args]);
+  assert.deepEqual(policy(args, {}, ["--inspect", "--max-old-space-size", "12288"], budget),
+    ["--max-old-space-size=12288", ...args]);
+  assert.deepEqual(policy(args, { NODE_OPTIONS: "--max_old_space_size=2048" }, [], budget), args);
+  const smaller = ["--max-old-space-size=1024", ...args];
+  assert.deepEqual(policy(smaller, {}, [], budget), smaller);
+});
+
+test("replay identity reads code at its anchor and rejects malformed or missing code", async t => {
+  const addr = "0x" + "12".repeat(20);
+  let result = "0x60AB";
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    assert.equal(body.method, "eth_getCode");
+    assert.deepEqual(body.params, [addr, "0x63"]);
+    return Response.json({ jsonrpc: "2.0", id: body.id, result });
+  });
+  const read = () => readReplayExecutorCode("http://127.0.0.1", addr, 99);
+  assert.equal(await read(), "0x60ab");
+  result = "0x";
+  assert.equal(await read(), undefined);
+  result = "0xab1";
+  await assert.rejects(read, /eth_getCode/);
+});
+
 test("liveLaneForRecord uses BACKRUN_ENABLED and parseBackrunReplaySummary tolerates missing/empty waves & diagnostics", () => {
   const baseRec = {
     schema: "competitor-triage/v1",
@@ -1690,6 +1724,20 @@ test("liveLaneForRecord uses BACKRUN_ENABLED and parseBackrunReplaySummary toler
   assert.equal(liveLaneForRecord({ ...baseRec, strategyKind: "BLOCKSCAN" }), "BLOCKSCAN_ENABLED");
   assert.equal(liveLaneForRecord({ ...baseRec, strategyKind: "EXCLUDED" }), "EXCLUDED");
 
+  const victimTxHash = "0x" + "42".repeat(32);
+  const primary = { ...baseRec, strategyKind: "BACKRUN", victimTxHash, prefixThroughIndex: 8, prefixTxIndices: [1, 8] } as const;
+  assert.equal(liveLaneForRecord(primary, "blockscan"), "BACKRUN_DISABLED");
+  assert.equal(liveLaneForRecord(primary, "state-stream"), "BACKRUN_DISABLED");
+  assert.equal(liveLaneForRecord(primary, "public-mempool"), "BACKRUN_ENABLED");
+  assert.equal(replayGroupKey(primary), "100:backrun:" + victimTxHash);
+  assert.deepEqual(stage3ReplayTarget(primary), { targetBlock: 100, anchorBlock: 99,
+    backrunVictimTx: victimTxHash, prefixThroughIndex: null, prefixTxIndices: null });
+  const sweep = { ...primary, backrunSubkind: "BACKRUN_BUNDLE_SWEEP" } as const;
+  assert.equal(replayGroupKey(sweep), "100:s_1_8");
+  assert.deepEqual(stage3ReplayTarget(sweep), { targetBlock: 100, anchorBlock: 99,
+    backrunVictimTx: null, prefixThroughIndex: 8, prefixTxIndices: [1, 8] });
+  assert.equal(stage3ReplayTarget({ ...baseRec, strategyKind: "BLOCKSCAN" }).anchorBlock, 98);
+
   const noWavesNoDiag = parseBackrunReplaySummary(
     { report: { outcome: "no_impacted_pools" } },
     "/tmp/run-1",
@@ -1704,8 +1752,17 @@ test("liveLaneForRecord uses BACKRUN_ENABLED and parseBackrunReplaySummary toler
     "/tmp/run-2",
   );
   assert.equal(diagOnly.outcome, "net_profit_below_threshold");
-  assert.equal(diagOnly.bestSimGrossWei, "12345");
-  assert.equal(diagOnly.simPositiveCount, 1);
+  assert.equal(diagOnly.bestCoarseGrossWei, "12345");
+  assert.equal(diagOnly.bestSimGrossWei, "0");
+  assert.equal(diagOnly.simPositiveCount, 0);
+  const finalOnly = parseBackrunReplaySummary({
+    report: { outcome: "net_profit_below_threshold", diagnostics: {
+      bestCoarseGrossWei: "12345", bestFinalSimGrossWei: "9000", finalSimSuccessCount: 1,
+    } },
+  }, "/tmp/run-2");
+  assert.equal(finalOnly.bestSimGrossWei, "9000");
+  assert.equal(finalOnly.simPositiveCount, 1);
+  assert.equal(finalOnly.bestSubmittedNetEvWei, "0");
 
   const withWaves = parseBackrunReplaySummary(
     {

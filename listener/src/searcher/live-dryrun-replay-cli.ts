@@ -9,7 +9,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import type { BackrunEvaluatedWave } from "./backrun/victim-evaluator.js";
-import { deserialize, serialize } from "node:v8";
+import { deserialize, getHeapStatistics, serialize } from "node:v8";
 import type {
   BlockRpcCache,
   CompetitorTriageRecord,
@@ -31,6 +31,8 @@ import {
 import {
   PRODUCTION_BOTVM_ADDRESS,
   PRODUCTION_BOTVM_OWNER,
+  PRODUCTION_LIVE_STRATEGIES,
+  permitModeForLiveStrategy,
   applyReplayStartupEnvFromPackage,
   parseDisabledSelectors,
   resolveContinuationPinnedDiscoveryToBlock,
@@ -486,9 +488,13 @@ export type CompetitorCoreVerdict =
   | "SIM_POSITIVE_EV_GATED"
   | "GAP_ENUM_OR_SOLVER"
   | "ALL_COVERED_TRIAGE_ONLY"
+  | "PREFIX_INCOMPLETE"
+  | "PREFIX_DIVERGED"
+  | "VICTIM_REVERTED"
+  | "NO_IMPACTED_POOLS"
   | "REPLAY_FAILED";
 
-export type LiveLaneStatus = "BLOCKSCAN_ENABLED" | "BACKRUN_ENABLED" | "EXCLUDED";
+export type LiveLaneStatus = "BLOCKSCAN_ENABLED" | "BACKRUN_ENABLED" | "BLOCKSCAN_DISABLED" | "BACKRUN_DISABLED" | "EXCLUDED";
 
 export type ReplayOrderflowVisibilityStatus =
   | OrderflowVisibilityStatus
@@ -653,6 +659,7 @@ export interface ShadowCompetitorGapDetail {
   readonly uncapturedCalls: readonly string[];
   readonly legs: CompetitorTriageRecord["legs"];
   readonly coverage: CompetitorTriageRecord["coverage"];
+  readonly signedOrderLegs?: CompetitorTriageRecord["signedOrderLegs"];
   readonly coreVerdict: CompetitorCoreVerdict | null;
   readonly liveLaneStatus: LiveLaneStatus | null;
   readonly readyStatus: TxReadyResolutionStatus | null;
@@ -732,7 +739,7 @@ const HELP_TEXT = [
   "  --rpc-file <FILE>           JSON file containing MAINNET_RPC_URL (default /home/eunice/ds-rpc.json).",
   "  --botvm-address <ADDR>      Public executor contract address.",
   "  --botvm-owner <ADDR>        Public executor owner address (used with VoidSigner only).",
-  "  --botvm-code-override <0|1> Use local owner-bound BotVM runtime code override (default 1).",
+  "  --botvm-code-override <0|1> Force local (1) or deployed (0) code. Defaults to deployed for live runs, otherwise matches epochs.",
   "  --profit-mode <MODE>        positive-ev (default) or positive-gross-profit.",
   "  --weth-input <ETH>          Fixed effective WETH sampling input (default 0.02).",
 ].join("\n");
@@ -1146,34 +1153,75 @@ function summarizeReplayEvents(
   };
 }
 
+const CHILD_LOG_TAIL_MAX_CHARS = 65_536;
+
+export function resolveChildNodeArgsWithHeapFloor(
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  parentArgs: readonly string[] = process.execArgv,
+  availableBytes = process.availableMemory(),
+): readonly string[] {
+  const limit = (tokens: readonly string[]) =>
+    /(?:^|\s)--max[-_]old[-_]space[-_]size(?:[-_]percentage)?(?:=|\s+)\d+(?=\s|$)/.exec(tokens.join(" "))?.[0].trim();
+  // Child CLI wins over NODE_OPTIONS. Inherit only the parent's explicit V8
+  // heap policy, never its loader, inspector, evaluation or test flags.
+  if (limit(args) || limit([(env.NODE_OPTIONS ?? "").replaceAll('"', "")])) return args;
+  const inherited = limit(parentArgs);
+  if (inherited) return [inherited.replace(/\s+/, "="), ...args];
+  // availableMemory accounts for cgroups and other processes. Leave room for native data.
+  const mb = Math.min(8192, Math.floor(availableBytes * 0.75 / (1024 * 1024)));
+  return mb > 0 ? [`--max-old-space-size=${mb}`, ...args] : args;
+}
+
 async function runChildTsxProcess(
   args: readonly string[],
   env: NodeJS.ProcessEnv,
   rpcUrl: string,
   label: string,
 ): Promise<void> {
+  const spawnArgs = resolveChildNodeArgsWithHeapFloor(args, env);
   await new Promise<void>((resolveSpawn, rejectSpawn) => {
-    const child = spawn(process.execPath, [...args], {
+    const child = spawn(process.execPath, [...spawnArgs], {
       cwd: listenerRoot,
       env,
       stdio: ["ignore", "pipe", "pipe"],
     });
-    const logChunks: string[] = [];
-    const forward = (buf: Buffer, dest: NodeJS.WriteStream) => {
-      const safe = redactSecrets(buf.toString("utf8"), rpcUrl);
-      logChunks.push(safe);
-      dest.write(safe);
+    let logTail = "";
+    const forward = (stream: NodeJS.ReadableStream, dest: NodeJS.WriteStream) => {
+      let pending = "";
+      let dropping = false;
+      stream.setEncoding("utf8");
+      // Redact whole lines so a credential split across chunks cannot leak.
+      stream.on("data", (chunk: string) => {
+        const lines = (pending + chunk).split("\n");
+        pending = lines.pop()!;
+        for (const line of lines) {
+          const safe = dropping || line.length > CHILD_LOG_TAIL_MAX_CHARS
+            ? "[oversized output omitted]" : redactSecrets(line, rpcUrl);
+          dropping = false;
+          logTail = (logTail + safe + "\n").slice(-CHILD_LOG_TAIL_MAX_CHARS);
+          dest.write(safe + "\n");
+        }
+        if (pending.length > CHILD_LOG_TAIL_MAX_CHARS) dropping = true;
+        if (dropping) pending = "";
+      });
+      stream.on("end", () => {
+        if (!pending) return;
+        const safe = redactSecrets(pending, rpcUrl);
+        logTail = (logTail + safe).slice(-CHILD_LOG_TAIL_MAX_CHARS);
+        dest.write(safe);
+      });
     };
-    child.stdout.on("data", (buf: Buffer) => forward(buf, process.stdout));
-    child.stderr.on("data", (buf: Buffer) => forward(buf, process.stderr));
+    forward(child.stdout, process.stdout);
+    forward(child.stderr, process.stderr);
     child.on("error", rejectSpawn);
-    child.on("exit", (code) => {
+    child.on("close", (code, signal) => {
       if (code === 0) {
         resolveSpawn();
       } else {
-        const tail = logChunks.join("").trim().slice(-600);
+        const tail = logTail.trim().slice(-600);
         rejectSpawn(
-          new Error(`${label} exited with code ${code ?? "null"}${tail ? `: ${tail}` : ""}`),
+          new Error(`${label} exited with code ${code ?? "null"} signal=${signal ?? "none"}${tail ? `: ${tail}` : ""}`),
         );
       }
     });
@@ -1189,8 +1237,24 @@ function formatEth(weiStr: string): string {
   return `${sign}${whole}.${frac}`;
 }
 
-function replayGroupKey(rec: CompetitorTriageRecord): string {
+function primaryVictim(rec: CompetitorTriageRecord): string | null {
+  return rec.strategyKind === "BACKRUN" && rec.backrunSubkind === "BACKRUN_PRIMARY" && rec.victimTxHash
+    ? rec.victimTxHash : null;
+}
+
+export function stage3ReplayTarget(rec: CompetitorTriageRecord) {
+  const targetBlock = rec.replayTargetBlock;
+  assert(targetBlock !== null, "missing replay target");
+  const backrunVictimTx = primaryVictim(rec);
+  const prefixThroughIndex = backrunVictimTx ? null : rec.prefixThroughIndex;
+  const prefixTxIndices = backrunVictimTx ? null : rec.prefixTxIndices;
+  const anchorBlock = targetBlock - (backrunVictimTx || prefixThroughIndex !== null || prefixTxIndices?.length ? 1 : 2);
+  return { targetBlock, backrunVictimTx, prefixThroughIndex, prefixTxIndices, anchorBlock };
+}
+
+export function replayGroupKey(rec: CompetitorTriageRecord): string {
   if (rec.replayTargetBlock === null) return "";
+  if (primaryVictim(rec)) return `${rec.replayTargetBlock}:backrun:${rec.victimTxHash}`;
   const sliceKey =
     rec.prefixTxIndices && rec.prefixTxIndices.length > 0
       ? `s_${rec.prefixTxIndices.join("_")}`
@@ -1198,8 +1262,13 @@ function replayGroupKey(rec: CompetitorTriageRecord): string {
   return `${rec.replayTargetBlock}:${sliceKey}`;
 }
 
-export function liveLaneForRecord(rec: CompetitorTriageRecord): LiveLaneStatus {
+export function liveLaneForRecord(rec: CompetitorTriageRecord, strategy?: string | null): LiveLaneStatus {
   if (rec.strategyKind === "EXCLUDED") return "EXCLUDED";
+  if (strategy && PRODUCTION_LIVE_STRATEGIES.some(name => name === strategy)) {
+    const backrun = permitModeForLiveStrategy(strategy) === "backrun";
+    if (rec.strategyKind === "BLOCKSCAN" && backrun) return "BLOCKSCAN_DISABLED";
+    if (rec.strategyKind === "BACKRUN" && (!backrun || strategy === "state-stream")) return "BACKRUN_DISABLED";
+  }
   if (rec.strategyKind === "BACKRUN") return "BACKRUN_ENABLED";
   return "BLOCKSCAN_ENABLED";
 }
@@ -1218,6 +1287,12 @@ export interface ReplayExecutionSummary {
   readonly replayRunDir: string;
   readonly outcome: string | null;
   readonly bestSimGrossWei: string;
+  readonly bestCoarseGrossWei?: string;
+  readonly bestFinalSimGrossWei?: string;
+  readonly finalSimSuccessCount?: number;
+  readonly bestProductionNetEvWei?: string;
+  readonly terminalOutcome?: string | null;
+  readonly prefixCompleteness?: string | null;
   readonly bestSubmittedNetEvWei: string;
   readonly simPositiveCount: number;
   readonly canonicalWarmStateDir: string | null;
@@ -1227,6 +1302,9 @@ export interface ReplayExecutionSummary {
 /**
  * Parse `logs/backrun-replay-summary.json` emitted by `--backrun-victim-tx` replay.
  * Tolerates absent/empty `waves` arrays and optional `report.diagnostics` or `winningWave`.
+ * Separates coarse solver gross (`report.diagnostics.bestGrossWeth`) from mandatory final-sim
+ * `waves` / `winningWave` so coarse-only candidates that did not pass final verification are
+ * never misreported as `simPositiveCount > 0` (`SIM_POSITIVE_EV_GATED`).
  */
 export function parseBackrunReplaySummary(
   summary: any,
@@ -1234,25 +1312,29 @@ export function parseBackrunReplaySummary(
 ): ReplayExecutionSummary {
   const outcome = typeof summary?.report?.outcome === "string" ? summary.report.outcome : null;
   const waves: any[] = Array.isArray(summary?.waves) ? summary.waves : [];
-  let bestSim = parseSafeBigIntField(summary?.report?.diagnostics?.bestGrossWeth);
+  const diag = summary?.report?.diagnostics;
+  const bestCoarse = parseSafeBigIntField(diag?.bestCoarseGrossWei ??
+    (summary?.report?.winningWave || waves.length ? undefined : diag?.bestGrossWeth));
+  // Legacy bestGrossWeth mixes coarse and final amounts. Even a threshold
+  // rejection can precede final simulation, so never infer success from it.
+  const verifiedCount = Number.isSafeInteger(diag?.finalSimSuccessCount) && diag.finalSimSuccessCount > 0
+    ? Number(diag.finalSimSuccessCount) : 0;
+  let bestSim = verifiedCount ? parseSafeBigIntField(diag?.bestFinalSimGrossWei) : 0n;
   let bestNet = 0n;
-  let simPositiveCount = 0;
-
-  const winningGross = parseSafeBigIntField(summary?.report?.winningWave?.expectedGrossProfitWeth);
-  if (winningGross > bestSim) bestSim = winningGross;
-  const winningNet = parseSafeBigIntField(summary?.report?.winningWave?.expectedNetProfitWei);
-  if (winningNet > bestNet) bestNet = winningNet;
-
-  for (const w of waves) {
-    const gross = parseSafeBigIntField(w?.expectedGrossProfitWeth);
-    if (gross > 0n) simPositiveCount++;
+  let positiveWaves = 0;
+  const considerWave = (wave: any) => {
+    const gross = parseSafeBigIntField(wave?.expectedGrossProfitWeth);
+    if (gross <= 0n) return;
     if (gross > bestSim) bestSim = gross;
-    const net = parseSafeBigIntField(w?.expectedNetProfitWei);
-    if (net > bestNet) bestNet = net;
+    const net = parseSafeBigIntField(wave?.expectedNetProfitWei);
+    if (net > bestNet && outcome !== "standing_position_unauthorized") bestNet = net;
+  };
+  for (const wave of waves) {
+    if (parseSafeBigIntField(wave?.expectedGrossProfitWeth) > 0n) positiveWaves++;
+    considerWave(wave);
   }
-  if (simPositiveCount === 0 && bestSim > 0n) {
-    simPositiveCount = 1;
-  }
+  considerWave(summary?.report?.winningWave);
+  const simPositiveCount = bestSim > 0n ? Math.max(1, verifiedCount, positiveWaves) : 0;
 
   const defaultWarmState = join(replayRunDir, "state");
   const canonicalWarmStateDir =
@@ -1266,6 +1348,12 @@ export function parseBackrunReplaySummary(
     replayRunDir,
     outcome,
     bestSimGrossWei: bestSim.toString(),
+    bestCoarseGrossWei: bestCoarse.toString(),
+    bestFinalSimGrossWei: bestSim.toString(),
+    finalSimSuccessCount: Math.max(verifiedCount, simPositiveCount),
+    bestProductionNetEvWei: bestNet.toString(),
+    terminalOutcome: outcome,
+    prefixCompleteness: summary?.prefixCompleteness ?? null,
     bestSubmittedNetEvWei: bestNet.toString(),
     simPositiveCount,
     canonicalWarmStateDir,
@@ -1287,6 +1375,14 @@ function classifyTriageStaticGap(
   if (rec.coverage.routeVerdict !== "ALL_COVERED") return rec.coverage.routeVerdict;
   if (!rec.cycleClosed) return "GAP_UNCAPTURED_NON_SWAP_LEG";
   return "ALL_COVERED_TRIAGE_ONLY";
+}
+
+export async function readReplayExecutorCode(rpcUrl: string, address: string, anchor: number): Promise<string | undefined> {
+  const resp = await postJsonRpc(rpcUrl, {
+    jsonrpc: "2.0", id: 1, method: "eth_getCode", params: [address, `0x${anchor.toString(16)}`],
+  });
+  assert(typeof resp?.result === "string" && /^0x(?:[0-9a-f]{2})*$/i.test(resp.result), "eth_getCode failed at replay anchor");
+  return resp.result === "0x" ? undefined : resp.result.toLowerCase();
 }
 
 async function fetchTxBlockNumber(rpcUrl: string, txHash: string): Promise<number> {
@@ -1420,8 +1516,13 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
   assert(ADDR_RE.test(botvmAddress), `Invalid --botvm-address: ${botvmAddress}`);
   assert(ADDR_RE.test(botvmOwner), `Invalid --botvm-owner: ${botvmOwner}`);
 
-  const codeOverride =
-    typeof values["botvm-code-override"] === "string" ? values["botvm-code-override"] : "1";
+  const codeOverrideExplicit = typeof values["botvm-code-override"] === "string";
+  const codeOverride: "0" | "1" =
+    codeOverrideExplicit
+      ? (values["botvm-code-override"] as "0" | "1")
+      : liveRunSpec !== undefined
+        ? "0"
+        : "1";
   assert(codeOverride === "0" || codeOverride === "1", "--botvm-code-override must be 0 or 1");
 
   const profitMode =
@@ -1536,6 +1637,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       fromBlock: pkg.fromBlock,
       toBlock: pkg.toBlock,
     }));
+    const epochCodeByBlock = new Map<number, { override: "0" | "1"; anchor: number; deployedCode?: string }>();
     const liveReadyByBlock = new Map<number, ReadyPoolEntry>();
     let extraReadyMeta: { readonly inputPath: string; readonly fromBlock: number; readonly toBlock: number } | null = null;
     if (extraReadyDir) {
@@ -1609,68 +1711,59 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       if (!noSharedLiveState && extraSeedStateDir === undefined && targetBlocks.length > 0) {
         const liveProbe = await probeLiveSnapshotEpochs();
         if (liveProbe.available && liveProbe.epochs.length > 0) {
-          const probeEnv: NodeJS.ProcessEnv = { ...process.env };
-          applyReplayStartupEnvFromPackage({
-            env: probeEnv,
-            botvmAddress,
-            botvmOwner,
-            codeOverride,
-            profitMode,
-            wethInput,
-            isPrefixReplay: false,
-            maxHops: maxHopsRaw !== undefined ? Number(maxHopsRaw) : undefined,
-            venuesRoot: join(listenerRoot, "src/searcher/venues/selector-native"),
-            acceptanceRoot:
-              process.env.SEARCHER_PROTOCOL_ACCEPTANCE_ROOT ?? DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
-            disabledSelectors,
-            startupRevertFilter: "0",
-          });
-          const expectedEngineIdentity = await computeLiveEngineIdentity({
-            env: probeEnv,
-            botvmAddress,
-            walletAddress: botvmOwner,
-            readExecutorCode:
-              codeOverride === "0"
-                ? async () => {
-                    const resp = await postJsonRpc(rpcUrl, {
-                      jsonrpc: "2.0",
-                      id: 1,
-                      method: "eth_getCode",
-                      params: [botvmAddress, "latest"],
-                    });
-                    assert(typeof resp?.result === "string", "eth_getCode failed");
-                    return resp.result;
-                  }
-                : undefined,
-          });
-
           const uniqueBlocks = [...new Set(targetBlocks)].sort((a, b) => a - b);
-          const matchedByPointer = new Map<
-            string,
-            { readonly blocks: number[]; maxAnchorBlock: number }
-          >();
-          const fallbackReasons = new Map<string, number>();
-
-          for (const blk of uniqueBlocks) {
-            const primaryAnchor = opts.isBackrunOnly ? blk - 1 : blk - 2;
-            const sel = selectBestLiveEpoch(liveProbe.epochs, {
-              expectedEngineIdentity,
-              txBlock: blk,
-              anchorBlock: primaryAnchor,
-              hasExplicitReadyDir: Boolean(extraReadyDir && extraReadyMeta),
-              strictCutoff,
+          const computeIdentityForOverride = async (overrideCand: "0" | "1", deployedCode?: string) => {
+            const probeEnv: NodeJS.ProcessEnv = { ...process.env };
+            applyReplayStartupEnvFromPackage({
+              env: probeEnv,
+              botvmAddress,
+              botvmOwner,
+              codeOverride: overrideCand,
+              profitMode,
+              wethInput,
+              isPrefixReplay: false,
+              maxHops: maxHopsRaw !== undefined ? Number(maxHopsRaw) : undefined,
+              venuesRoot: join(listenerRoot, "src/searcher/venues/selector-native"),
+              acceptanceRoot:
+                process.env.SEARCHER_PROTOCOL_ACCEPTANCE_ROOT ?? DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
+              disabledSelectors,
+              startupRevertFilter: "0",
             });
-            if (sel.matched) {
-              const cur = matchedByPointer.get(sel.matched.pointerFile) ?? {
-                blocks: [],
-                maxAnchorBlock: primaryAnchor,
-              };
-              cur.blocks.push(blk);
-              if (primaryAnchor > cur.maxAnchorBlock) cur.maxAnchorBlock = primaryAnchor;
-              matchedByPointer.set(sel.matched.pointerFile, cur);
-            } else {
-              fallbackReasons.set(sel.reason, (fallbackReasons.get(sel.reason) ?? 0) + 1);
+            return computeLiveEngineIdentity({
+              env: probeEnv,
+              botvmAddress,
+              walletAddress: botvmOwner,
+              readExecutorCode: deployedCode ? async () => deployedCode : undefined,
+            });
+          };
+
+          const matchedByPointer = new Map<string, { blocks: number[]; maxAnchorBlock: number }>();
+          const fallbackReasons = new Map<string, number>();
+          const matches = new Map<number, { override: "0" | "1"; anchor: number; deployedCode?: string }>();
+          let localIdentity: string | undefined;
+          for (const blk of uniqueBlocks) {
+            const anchor = opts.isBackrunOnly ? blk - 1 : blk - 2;
+            const select = (expectedEngineIdentity: string) => selectBestLiveEpoch(liveProbe.epochs, {
+              expectedEngineIdentity, txBlock: blk, anchorBlock: anchor,
+              hasExplicitReadyDir: Boolean(extraReadyDir && extraReadyMeta), strictCutoff,
+            });
+            // Automatic epoch reuse is anchored to deployed code, even when
+            // the local image happens to have the same digest.
+            const override = codeOverrideExplicit ? codeOverride : "0";
+            const deployedCode = override === "0" ? await readReplayExecutorCode(rpcUrl, botvmAddress, anchor) : undefined;
+            const sel = override === "1"
+              ? select(localIdentity ??= await computeIdentityForOverride("1"))
+              : deployedCode ? select(await computeIdentityForOverride("0", deployedCode)) : undefined;
+            if (!sel?.matched) {
+              const reason = sel?.reason ?? "missing-executor-code";
+              fallbackReasons.set(reason, (fallbackReasons.get(reason) ?? 0) + 1);
+              continue;
             }
+            matches.set(blk, { override, anchor, deployedCode });
+            const group = matchedByPointer.get(sel.matched.pointerFile) ?? { blocks: [], maxAnchorBlock: anchor };
+            group.blocks.push(blk);
+            group.maxAnchorBlock = Math.max(group.maxAnchorBlock, anchor);
+            matchedByPointer.set(sel.matched.pointerFile, group);
           }
 
           if (matchedByPointer.size > 0) {
@@ -1712,6 +1805,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
                 }
                 for (const blk of group.blocks) {
                   liveReadyByBlock.set(blk, pkgEntry);
+                  epochCodeByBlock.set(blk, matches.get(blk)!);
                   matchedBlockSet.add(blk);
                 }
               } catch (exportErr) {
@@ -1977,7 +2071,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       let replaysExecuted = 0;
       const replayCliPath = fileURLToPath(import.meta.url);
 
-      for (const grp of sortedGroups) {
+      // A finite --max-replays must spend its budget on primary groups first.
+      for (const grp of [...sortedGroups].sort((a, b) => Number(!!a.ignoreBlockPrefix) - Number(!!b.ignoreBlockPrefix))) {
         if (replaysExecuted >= maxReplays) break;
         replaysExecuted++;
 
@@ -2014,7 +2109,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           "--botvm-owner",
           botvmOwner,
           "--botvm-code-override",
-          codeOverride,
+          epochCodeByBlock.get(grp.targetBlock)?.override ?? codeOverride,
         ];
         if (grp.backrunVictimTx !== null) {
           childArgs.push("--backrun-victim-tx", grp.backrunVictimTx);
@@ -2046,6 +2141,12 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         }
 
         try {
+          const epoch = epochCodeByBlock.get(grp.targetBlock);
+          if (epoch?.deployedCode && epoch.anchor !== grp.anchorBlock) {
+            // Stage 2 plans conservatively at N-2. Victim and prefix groups actually start at N-1.
+            assert.equal(await readReplayExecutorCode(rpcUrl, botvmAddress, grp.anchorBlock), epoch.deployedCode,
+              "executor changed between epoch probe and replay anchor");
+          }
           const childEnv: NodeJS.ProcessEnv = {
             ...process.env,
             SEARCHER_LIVE_RPC_URL: rpcUrl,
@@ -2109,8 +2210,16 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
     ): Promise<CompetitorCoreVerdict> => {
       let coreVerdict = classifyTriageStaticGap(rec, resolvedReady.status);
       if (coreVerdict === "ALL_COVERED_TRIAGE_ONLY" && rep) {
-        if (rep.error) {
+        if (rep.error || rep.outcome === "rpc_error") {
           coreVerdict = "REPLAY_FAILED";
+        } else if (rep.outcome === "prefix_diverged") {
+          coreVerdict = "PREFIX_DIVERGED";
+        } else if (rep.outcome === "prefix_incomplete") {
+          coreVerdict = "PREFIX_INCOMPLETE";
+        } else if (rep.outcome === "victim_reverted") {
+          coreVerdict = "VICTIM_REVERTED";
+        } else if (rep.outcome === "no_impacted_pools") {
+          coreVerdict = "NO_IMPACTED_POOLS";
         } else if (BigInt(rep.bestSubmittedNetEvWei) > 0n) {
           coreVerdict = "POSITIVE_EV_CAPTURED";
         } else if (BigInt(rep.bestSimGrossWei) > 0n) {
@@ -2484,11 +2593,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
               replayGroupsMap.set(mapKey, {
                 key: mapKey,
                 groupKey,
-                targetBlock: rec.replayTargetBlock,
-                prefixThroughIndex: rec.prefixThroughIndex,
-                prefixTxIndices: rec.prefixTxIndices,
-                backrunVictimTx: null,
-                anchorBlock: rec.replayTargetBlock - 2,
+                ...stage3ReplayTarget(rec),
                 readyPkg: resolvedReady.pkg,
               });
             }
@@ -2582,7 +2687,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
             pureObservedRep = replayResultsByGroup.get(pureKey);
           }
           coreVerdict = await resolvePostReplayCoreVerdict(rec, resolvedReady, rep);
-          liveLaneStatus = liveLaneForRecord(rec);
+          liveLaneStatus = liveLaneForRecord(rec, liveRunLoaded?.runInfo.strategy);
 
           verdictCounts.set(coreVerdict, (verdictCounts.get(coreVerdict) ?? 0) + 1);
           laneCounts.set(liveLaneStatus, (laneCounts.get(liveLaneStatus) ?? 0) + 1);
@@ -2706,6 +2811,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           uncapturedCalls: rec?.uncapturedCalls ?? [],
           legs: rec?.legs ?? [],
           coverage: rec?.coverage ?? null,
+          signedOrderLegs: rec?.signedOrderLegs ?? [],
           coreVerdict,
           liveLaneStatus,
           readyStatus: resolvedReady?.status ?? null,
@@ -2833,6 +2939,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           blockNumber: d.blockNumber,
           txIndex: d.txIndex,
           strategyKind: d.strategyKind,
+          signedOrderLegs: d.signedOrderLegs ?? [],
           backrunSubkind: d.backrunSubkind,
           victimTxIndex: d.victimTxIndex,
           readyStatus: d.readyStatus,
@@ -3000,20 +3107,10 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       if (rec.replayTargetBlock === null) continue;
       const baseKey = replayGroupKey(rec);
       const mapKey = `${resolve(resolvedReady.pkg.readyDir)}::${baseKey}`;
-      const isPrefix =
-        rec.prefixThroughIndex !== null ||
-        (rec.prefixTxIndices !== null && rec.prefixTxIndices.length > 0);
-      const anchorBlock = isPrefix ? rec.replayTargetBlock - 1 : rec.replayTargetBlock - 2;
       if (!groupsMap.has(mapKey)) {
         groupsMap.set(mapKey, {
-          key: mapKey,
-          groupKey: baseKey,
-          targetBlock: rec.replayTargetBlock,
-          prefixThroughIndex: rec.prefixThroughIndex,
-          prefixTxIndices: rec.prefixTxIndices,
-          backrunVictimTx: null,
-          anchorBlock,
-          readyPkg: resolvedReady.pkg,
+          key: mapKey, groupKey: baseKey, readyPkg: resolvedReady.pkg,
+          ...stage3ReplayTarget(rec),
         });
       }
       if (rec.strategyKind === "BACKRUN" && rec.victimTxHash) {
@@ -3174,6 +3271,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         blockNumber: d.blockNumber,
         txIndex: d.txIndex,
         strategyKind: d.strategyKind,
+        signedOrderLegs: d.signedOrderLegs ?? [],
+        actualPrefixReplay: d.actualPrefixReplay,
         backrunSubkind: d.backrunSubkind,
         victimTxIndex: d.victimTxIndex,
         prefixMode: d.prefixMode,
@@ -3369,7 +3468,9 @@ async function main(): Promise<void> {
   assert(ADDR_RE.test(botvmAddress), `Invalid --botvm-address: ${botvmAddress}`);
   assert(ADDR_RE.test(botvmOwner), `Invalid --botvm-owner: ${botvmOwner}`);
 
-  const codeOverride = values["botvm-code-override"] ?? "1";
+  console.log(`[searcher/replay-live] heapLimitBytes=${getHeapStatistics().heap_size_limit}`);
+  const singleCodeOverrideExplicit = values["botvm-code-override"] !== undefined;
+  let codeOverride: "0" | "1" = (values["botvm-code-override"] as "0" | "1" | undefined) ?? "1";
   assert(
     codeOverride === "0" || codeOverride === "1",
     "--botvm-code-override must be 0 or 1",
@@ -3750,32 +3851,22 @@ async function main(): Promise<void> {
     if (canAutoProbeLiveSnapshot) {
       const liveProbe = await probeLiveSnapshotEpochs();
       if (liveProbe.available && liveProbe.epochs.length > 0) {
-        const expectedEngineIdentity = await computeLiveEngineIdentity({
-          env: process.env,
-          botvmAddress,
-          walletAddress: botvmOwner,
-          readExecutorCode:
-            codeOverride === "0"
-              ? async () => {
-                  const resp = await postJsonRpc(upstreamRpcUrl, {
-                    jsonrpc: "2.0",
-                    id: 1,
-                    method: "eth_getCode",
-                    params: [botvmAddress, `0x${anchorBlock.toString(16)}`],
-                  });
-                  assert(typeof resp?.result === "string", "eth_getCode failed");
-                  return resp.result;
-                }
-              : undefined,
-        });
-        const sel = selectBestLiveEpoch(liveProbe.epochs, {
-          expectedEngineIdentity,
+        const epochOverride = singleCodeOverrideExplicit ? codeOverride : "0";
+        const deployedCode = epochOverride === "0"
+          ? await readReplayExecutorCode(upstreamRpcUrl, botvmAddress, anchorBlock) : undefined;
+        const sel = epochOverride === "0" && !deployedCode ? undefined : selectBestLiveEpoch(liveProbe.epochs, {
+          expectedEngineIdentity: await computeLiveEngineIdentity({
+            env: { ...process.env, SEARCHER_DRY_RUN_BOTVM_CODE_OVERRIDE: epochOverride },
+            botvmAddress,
+            walletAddress: botvmOwner,
+            readExecutorCode: deployedCode ? async () => deployedCode : undefined,
+          }),
           txBlock: targetBlock,
           anchorBlock,
           hasExplicitReadyDir: Boolean(values["ready-dir"]),
           strictCutoff,
         });
-        if (sel.matched) {
+        if (sel?.matched) {
           try {
             const unpacked = await exportAndUnpackLiveSnapshot({
               pointerFile: sel.matched.pointerFile,
@@ -3790,6 +3881,8 @@ async function main(): Promise<void> {
             if (!values["ready-dir"] && unpacked.acceptanceEnv) {
               applyLiveSnapshotAcceptanceEnv(process.env, unpacked.acceptanceEnv);
             }
+            codeOverride = epochOverride;
+            process.env.SEARCHER_DRY_RUN_BOTVM_CODE_OVERRIDE = epochOverride;
             liveSeedStateDir = unpacked.stateDir;
             if (!values["ready-dir"] && unpacked.readyDir) {
               liveReadySourceDir = unpacked.readyDir;
@@ -3822,12 +3915,12 @@ async function main(): Promise<void> {
           console.log(
             `[searcher/replay-live] ${JSON.stringify({
               phase: "live-snapshot-fallback",
-              reason: sel.reason,
+              reason: sel?.reason ?? "missing-executor-code",
               targetBlock,
               anchorBlock,
               epochsProbed: liveProbe.epochs.length,
-              l0MatchedCount: sel.l0MatchedCount,
-              rangeMatchedCount: sel.rangeMatchedCount,
+              l0MatchedCount: sel?.l0MatchedCount ?? 0,
+              rangeMatchedCount: sel?.rangeMatchedCount ?? 0,
             })}`,
           );
         }
@@ -3953,6 +4046,7 @@ async function main(): Promise<void> {
             });
           })();
 
+  console.log(`[searcher/replay-live] botvmCodeOverride=${codeOverride} explicit=${singleCodeOverrideExplicit} anchor=${anchorBlock}`);
   const effectiveSeedStateDir = seedStateDir ?? liveSeedStateDir;
   const explicitSharedLiveStateDir =
     values["shared-live-state-dir"] !== undefined
@@ -4300,6 +4394,7 @@ async function main(): Promise<void> {
     });
 
     let runtime: Awaited<ReturnType<typeof assembleLiveBlockScanRuntime>> | undefined;
+    let closeHistoricalRpc: (() => void) | undefined;
     try {
       await prepareContinuationSeedState();
       isolatedBindingStore.reloadFromCacheFile();
@@ -4338,6 +4433,11 @@ async function main(): Promise<void> {
               : {}),
           });
 
+          if (codeOverride === "0") {
+            const pinned = await readReplayExecutorCode(upstreamRpcUrl, botvmAddress, anchorBlock);
+            assert(pinned && runtime.executionCore.code.toLowerCase() === pinned,
+              "replay executor incompatible with deployed code at the historical anchor");
+          }
           warmSummary = await runtime.warm(anchorBlock);
           if (fatalReason) throw fatalReason;
           break;
@@ -4481,7 +4581,7 @@ async function main(): Promise<void> {
             ? new BuilderBundleExecutor({
                 dryRun: true,
                 targetBlockSpan: 1,
-                minNetProfitWei: runtime.claimEnabled ? 1n : 1_000_000_000_000n,
+                minNetProfitWei: runtime.claimEnabled ? 1n : runtime.executionCore.backrun.minNetProfitWei,
                 shadowLogPath: builderShadowLogPath,
                 resolveEdgeForStandingGuard: (id) => {
                   const te = victimRuntimeRef?.graph.getEdge(id)?.tokenEdge;
@@ -4496,7 +4596,14 @@ async function main(): Promise<void> {
                 onLog: (_level, msg) => console.log(`[searcher/replay-live] builder-channel ${redactSecrets(msg, rpcUrl)}`),
               })
             : undefined;
+        const { createHttpBackrunRpcTransport } = await import("./backrun/victim-evaluator.js");
+        const { startHistoricalVictimRpc } = await import("./backrun/historical-victim-rpc.js");
+        const historyRpc = createHttpBackrunRpcTransport(rpcUrl);
+        const victim = await loadHistoricalVictim(historyRpc, backrunVictimTx);
+        const historicalReplay = await startHistoricalVictimRpc(historyRpc, victim, backrunIgnoreBlockPrefix);
+        closeHistoricalRpc = historicalReplay.close;
         const victimRuntime = await createBackrunVictimRuntime({
+          historicalReplay,
           runtime,
           provider,
           rpcUrl,
@@ -4518,7 +4625,6 @@ async function main(): Promise<void> {
           // Live evaluates against a settled block (authority + endpoint prewarm done
           // between blocks); replay waits for the same state instead of racing it.
           await victimRuntime.settled();
-          const victim = await loadHistoricalVictim(victimRuntime.rpc, backrunVictimTx);
           assert(victim.minedBlock === targetBlock,
             `--backrun-victim-tx was mined in block ${victim.minedBlock}, not --target-block ${targetBlock}`);
           assert(victim.parentHead.hash === overlayHead.hash,
@@ -4540,15 +4646,20 @@ async function main(): Promise<void> {
               `Failed to resolve raw signed tx for historical victim ${backrunVictimTx}`,
             );
           }
-          const effectivePrefixTxs = backrunIgnoreBlockPrefix ? [] : victim.blockPrefixTxs;
-          const report = await victimRuntime.evaluate({
+          const effectivePrefixTxs = historicalReplay.prefix;
+          const evaluated = historicalReplay.failure() ? undefined : await victimRuntime.evaluate({
             tx: victim.tx,
             head: victim.parentHead,
             skipSenderNonceCheck: true,
-            blockPrefixTxs: effectivePrefixTxs,
+            ...(victim.targetBlockOverrides ? { targetBlockOverrides: victim.targetBlockOverrides } : {}),
             evalBudgetMs,
           });
-          const builderBundles = builderExecutor?.dryRunBundles ?? [];
+          const failed = historicalReplay.failure();
+          const report: import("./backrun/victim-evaluator.js").BackrunEvaluationReport = failed
+            ? { victimTxHash: victim.tx.hash, outcome: failed, targetBlock, timingsMs: evaluated?.timingsMs ?? { total: 0 } }
+            : evaluated!;
+          if (failed) waves.length = 0;
+          const builderBundles = failed ? [] : builderExecutor?.dryRunBundles ?? [];
           const summary = {
             schema: "backrun-replay-summary/v1",
             runDir,
@@ -4559,7 +4670,12 @@ async function main(): Promise<void> {
             victimTx: victim.tx.hash,
             victimIndex: victim.txIndex,
             blockPrefixTxs: effectivePrefixTxs.length,
-            onChainBlockPrefixTxs: victim.blockPrefixTxs.length,
+            onChainBlockPrefixTxs: victim.txIndex,
+            codeOverride,
+            prefixCompleteness: backrunIgnoreBlockPrefix ? "trigger_only" : victim.prefixComplete ? "complete" : "incomplete",
+            targetBlockOverrides: victim.targetBlockOverrides,
+            prefixEvidence: effectivePrefixTxs.map(({ transactionIndex, hash, from, nonce, type, receiptStatus, to }) =>
+              ({ transactionIndex, hash, from, nonce, type, receiptStatus, to })),
             skippedRevertedPrefixTxs: victim.skippedRevertedPrefixTxs,
             truncatedPrefixTxs: victim.truncatedPrefixTxs,
             overlay: {
@@ -4675,8 +4791,9 @@ async function main(): Promise<void> {
                 waves.push(w);
               },
             });
-            const gross = report.diagnostics?.bestGrossWeth ?? 0n;
-            const net = waves.reduce((acc, w) => (w.expectedNetProfitWei > acc ? w.expectedNetProfitWei : acc), 0n);
+            const metrics = parseBackrunReplaySummary({ report, waves }, runDir);
+            const gross = BigInt(metrics.bestSimGrossWei);
+            const net = BigInt(metrics.bestSubmittedNetEvWei);
             if (gross > bestSimGrossWei) bestSimGrossWei = gross;
             if (net > bestNetWei) bestNetWei = net;
             evaluated.push({
@@ -4687,6 +4804,8 @@ async function main(): Promise<void> {
               impactedEdges: report.impact?.triggeredEdgeIds.length ?? 0,
               waves: waves.length,
               bestGrossWeth: gross.toString(),
+              bestCoarseGrossWei: metrics.bestCoarseGrossWei,
+              finalSimSuccessCount: metrics.finalSimSuccessCount,
               bestNetProfitWei: net.toString(),
             });
           }
@@ -4828,6 +4947,7 @@ async function main(): Promise<void> {
       if (!runtimeAbort.signal.aborted) runtimeAbort.abort(new Error("replay finished"));
       const keepAlive = setInterval(() => {}, 60_000);
       try {
+        closeHistoricalRpc?.();
         await runtime?.shutdown();
         provider.destroy();
       } finally {

@@ -3,6 +3,7 @@ import { appendFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { getBytes, Interface, keccak256, toUtf8Bytes } from "ethers";
+import { fastKeccak256Bytes, fastKeccak256Utf8 } from "../fast-keccak.js";
 import { compilePlan } from "../../shared/compiler/compiler.js";
 import { bytesToHex } from "../../shared/compiler/encoder.js";
 import { buildExecuteCalldata, buildRawExecuteCalldata, canUseRawExecuteCalldata, type BotVmRuntimeCode } from "../../shared/executor/botvm-executor.js";
@@ -106,6 +107,18 @@ function fastHexBytes(hexStr: string): Uint8Array {
 function boundedBatchEnvInt(raw: string | undefined, fallback: number, min: number, max: number): number {
   return raw !== undefined && /^[1-9]\d*$/.test(raw) ? Math.max(min, Math.min(max, Number(raw))) : fallback;
 }
+/** Resolve the entire simulation profile once from the runtime's environment. */
+export function executionSimulationOptions(env: NodeJS.ProcessEnv) {
+  return Object.freeze({
+    solverBatchProbe: env.SEARCHER_SOLVER_BATCH_PROBE !== "0",
+    staticLowering: env.SEARCHER_BOTVM_STATIC_LOWERING !== "0",
+    solverBatchItemsPerCall: boundedBatchEnvInt(env.SEARCHER_SOLVER_BATCH_ITEMS_PER_CALL,
+      SOLVER_BATCH_MAX_ITEMS_PER_CALL, 1, SOLVER_BATCH_MAX_ITEMS_PER_CALL),
+    solverBatchCallsPerSim: boundedBatchEnvInt(env.SEARCHER_SOLVER_BATCH_CALLS_PER_SIM,
+      SOLVER_BATCH_MAX_CALLS_PER_SIM, 1, SOLVER_BATCH_MAX_CALLS_PER_SIM),
+  });
+}
+
 const HASH = /^0x[0-9a-fA-F]{64}$/;
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const hex = (value: bigint | number): string => `0x${value.toString(16)}`;
@@ -159,7 +172,7 @@ function normalizePrefixCalls(
 
 function computePrefixCallsDigest(prefixCalls: readonly EthSimulateV1PrefixCall[] | undefined): string {
   if (!prefixCalls || prefixCalls.length === 0) return "none";
-  return keccak256(toUtf8Bytes(JSON.stringify(prefixCalls)));
+  return fastKeccak256Utf8(JSON.stringify(prefixCalls));
 }
 
 function sumPrefixGasLimit(prefixCalls: readonly Record<string, unknown>[]): bigint {
@@ -657,6 +670,50 @@ export class EthSimulateV1Simulator {
     timer: ReturnType<typeof setTimeout> | null;
   }>();
   private cachedStartupTemplate?: { readonly key: string; readonly saved: EthSimulateV1ExecutionInput };
+  // This instance owns one executor, recorder policy and execution entry mode.
+  // Cache only deterministic bytecode. Every request still constructs its own
+  // overrides, simulation, receipt verification and source-bound quote.
+  private readonly probePrograms = new Map<string, { item: CompiledStartupBatchItem; bytes: number }>();
+  private probeProgramBytes = 0;
+  private readonly forbiddenRecorders: ReadonlySet<string>;
+
+  private prepareStartupItem(input: StartupPrefixInput): CompiledStartupBatchItem | null {
+    let key: string | undefined;
+    const hops = input.maxInputPathHops;
+    if ((hops === undefined || Number.isSafeInteger(hops)) && typeof input.amount === "bigint" &&
+        input.legs.every(leg => typeof leg.tokenIn === "string" && typeof leg.tokenOut === "string" &&
+          typeof leg.program === "string")) {
+      key = JSON.stringify([input.amount.toString(), hops, input.preparatorySeedLeg === true,
+        ...input.legs.map(l => [l.tokenIn, l.tokenOut, l.program])]);
+      const hit = this.probePrograms.get(key);
+      if (hit) {
+        this.probePrograms.delete(key);
+        this.probePrograms.set(key, hit);
+        return hit.item;
+      }
+    }
+    const compiled = compileStartupPrefix(input, this.executor);
+    if (this.forbiddenRecorders.has(compiled.recorder.toLowerCase())) {
+      throw new Error("startup prefix observer collision");
+    }
+    const item = buildStartupBatchItem(compiled, this.preferRawEntry);
+    if (item && key && key.length <= 16_384) {
+      // Bound both entry count and retained payload (including the encoded key,
+      // compiled legs, script hex, binary script and calldata).
+      const bytes = 2 * (key.length + compiled.scriptHex.length) + compiled.scriptBytes.byteLength +
+        item.executeCalldata.byteLength + 1024;
+      while (this.probePrograms.size >= 4096 || this.probeProgramBytes + bytes > 64 * 1024 * 1024) {
+        const oldest = this.probePrograms.keys().next();
+        if (oldest.done) return item;
+        this.probeProgramBytes -= this.probePrograms.get(oldest.value)!.bytes;
+        this.probePrograms.delete(oldest.value);
+      }
+      this.probePrograms.set(key, { item, bytes });
+      this.probeProgramBytes += bytes;
+    }
+    return item;
+  }
+
   constructor(
     private readonly rpcUrl: string,
     readonly executor: string,
@@ -674,6 +731,7 @@ export class EthSimulateV1Simulator {
     },
   ) {
     validateCaller(executor, owner);
+    this.forbiddenRecorders = new Set([owner, executor, OBSERVER, OBSERVER_SENDER].map(a => a.toLowerCase()));
     this.executorRuntimeCode = validateExecutorRuntimeCode(executorRuntimeCode);
     this.chainExecutorRuntimeCode = validateExecutorRuntimeCode(chainExecutorRuntimeCode);
     if (this.chainExecutorRuntimeCode && (this.executorRuntimeCode || !supportsHopDiagnostics(this.chainExecutorRuntimeCode.code))) {
@@ -1858,7 +1916,7 @@ export class EthSimulateV1Simulator {
             returnData: "0x",
             gasUsed: 0n,
             targetBlock: saved.source.number + 1,
-            scriptHash: keccak256(compiled.scriptHex),
+            scriptHash: fastKeccak256Bytes(compiled.scriptBytes),
             inputFundingMode: "native-prefix" as const,
             receipts: [],
             failure: { hop: -1, callTarget: ZERO_ADDRESS, reason: "prefix_call_reverted" },
@@ -1870,7 +1928,7 @@ export class EthSimulateV1Simulator {
       const success = main.status === "0x1";
       return Object.freeze({ kind: success ? "success" : "revert", returnData: main.returnData as string,
         gasUsed: quantity(main.gasUsed), targetBlock: saved.source.number + 1,
-        scriptHash: keccak256(compiled.scriptHex), inputFundingMode: "native-prefix",
+        scriptHash: fastKeccak256Bytes(compiled.scriptBytes), inputFundingMode: "native-prefix",
         receipts: success ? startupPrefixReceipts(main.logs, compiled) : [],
         ...(success ? {} : { failure: startupPrefixFailure(main.returnData as string, record(main.error)?.data, key, compiled) }) });
     });
@@ -1892,7 +1950,7 @@ export class EthSimulateV1Simulator {
       extraStateDiffOverrides?: SanitizedStateDiffOverrides;
       blockFeeRecipient?: string;
     },
-    control: Pick<Context, "signal" | "deadlineAtMs">,
+    control: Pick<Context, "signal" | "deadlineAtMs" | "onSimulationTiming">,
     initialItemsPerCall = STARTUP_BATCH_MAX_ITEMS_PER_CALL,
   ): Promise<readonly StartupPrefixExecutionResult[]> {
     if (inputs.length === 0) return [];
@@ -1904,16 +1962,9 @@ export class EthSimulateV1Simulator {
     const upfrontStandaloneIndices: number[] = [];
     const standaloneIndices: number[] = [];
     const batchQueue: number[] = [];
-    const forbiddenRecorders = new Set(
-      [this.owner, this.executor, OBSERVER, OBSERVER_SENDER].map((a) => a.toLowerCase()),
-    );
 
     for (let i = 0; i < inputs.length; i++) {
-      const compiled = compileStartupPrefix(inputs[i]!, this.executor);
-      if (forbiddenRecorders.has(compiled.recorder.toLowerCase())) {
-        throw new Error("startup prefix observer collision");
-      }
-      const batchItem = buildStartupBatchItem(compiled, this.preferRawEntry);
+      const batchItem = this.prepareStartupItem(inputs[i]!);
       if (!batchItem) {
         upfrontStandaloneIndices.push(i);
       } else {
@@ -2092,7 +2143,7 @@ export class EthSimulateV1Simulator {
                   returnData: "0x",
                   gasUsed: 0n,
                   targetBlock: templateSaved!.source.number + 1,
-                  scriptHash: keccak256(comp.scriptHex),
+                  scriptHash: fastKeccak256Bytes(comp.scriptBytes),
                   inputFundingMode: "native-prefix" as const,
                   receipts: [],
                   failure: { hop: -1, callTarget: ZERO_ADDRESS, reason: "prefix_call_reverted" },
@@ -2130,7 +2181,7 @@ export class EthSimulateV1Simulator {
                 returnData: out.returnData,
                 gasUsed: out.gasUsed,
                 targetBlock: templateSaved!.source.number + 1,
-                scriptHash: keccak256(comp.scriptHex),
+                scriptHash: fastKeccak256Bytes(comp.scriptBytes),
                 inputFundingMode: "native-prefix" as const,
                 receipts: out.receipts,
                 ...(out.ok || !out.failure ? {} : { failure: out.failure }),

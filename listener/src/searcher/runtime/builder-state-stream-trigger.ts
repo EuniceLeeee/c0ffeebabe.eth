@@ -1,3 +1,4 @@
+import { backrunMinimumNet } from "../execution/execution-core.js";
 import { dirname, join } from "node:path";
 import { ethers } from "ethers";
 import {
@@ -7,8 +8,6 @@ import {
 import type { BuilderEvidenceSink } from "../../shared/builder-observations.js";
 import { resolveProfitMode } from "../../shared/profit-mode.js";
 import {
-  DEFAULT_STATE_STREAM_BUILDER_NAMES,
-  DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES,
   type BuilderEndpoint,
 } from "../../submitter.js";
 import { scrubBackrunSecrets, type BackrunBlockHeader } from "../backrun/types.js";
@@ -20,7 +19,7 @@ import type {
 import {
   BuilderBundleExecutor,
   DEFAULT_PROPAMM_BUILDER_HTTP_TIMEOUT_MS,
-  resolveConfiguredBuilderEndpoints,
+  resolveStreamBuilderEndpoints,
   type BuilderBundleTransport,
   type StateStreamWaveDispositionEvent,
 } from "../execution/builder-bundle-channel.js";
@@ -35,8 +34,11 @@ import {
   type BuilderStateStreamWebSocketLike,
 } from "../orderflow/builder-state-stream-source.js";
 import {
+  backrunLatencyFields,
   createBackrunVictimRuntime,
   createPinnedOwnerStateReader,
+  backrunSigningState,
+  type BackrunLatencyTimes,
   type BackrunVictimRuntime,
   type PinnedOwnerStateReader,
 } from "./backrun-victim-runtime.js";
@@ -191,13 +193,9 @@ export function parseBuilderStateStreamTriggerEnv(input: {
   const wsUrls = parseConfiguredStateStreamWsUrls(env);
   const wsUrl = wsUrls[0]!;
   const buildersRaw = env.SEARCHER_STATE_STREAM_BUILDERS?.trim();
-  const builders = resolveConfiguredBuilderEndpoints(
-    buildersRaw ? buildersRaw : DEFAULT_STATE_STREAM_BUILDER_NAMES,
-  );
+  const builders = resolveStreamBuilderEndpoints(buildersRaw);
   const titanEuBuildersRaw = env.SEARCHER_STATE_STREAM_TITAN_EU_BUILDERS?.trim();
-  const titanEuBuilders = resolveConfiguredBuilderEndpoints(
-    titanEuBuildersRaw ? titanEuBuildersRaw : DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES,
-  );
+  const titanEuBuilders = resolveStreamBuilderEndpoints(titanEuBuildersRaw, true);
   const liveRequested = env.SEARCHER_BUILDER_STATE_STREAM_LIVE === "1";
   const evalTimeoutMs = positiveInt(
     env.SEARCHER_STATE_STREAM_EVAL_TIMEOUT_MS,
@@ -228,7 +226,7 @@ export function parseBuilderStateStreamTriggerEnv(input: {
   }
   const slotCutoffGraceMs = rawSlotGrace;
   const enableTitanBundleStatsObservation = env.SEARCHER_STATE_STREAM_OBSERVE_TITAN_STATS === "1";
-  const minNetProfitWei = positiveBigInt(env.SEARCHER_BACKRUN_MIN_NET_WEI, 1_000_000_000_000n);
+  const minNetProfitWei = backrunMinimumNet(env);
   const minBidStepBps = nonNegativeInt(env.SEARCHER_STATE_STREAM_MIN_BID_STEP_BPS, 500);
   const minBidStepWei = positiveBigInt(env.SEARCHER_STATE_STREAM_MIN_BID_STEP_WEI, 5_000_000_000_000n);
   const feeRecipientRaw = env.SEARCHER_STATE_STREAM_FEE_RECIPIENT?.trim();
@@ -291,6 +289,11 @@ export function parseBuilderStateStreamTriggerEnv(input: {
   };
 }
 
+export interface PublicQuoteSnapshot extends Pick<BuilderStateStreamSnapshot,
+  "seq" | "targetBlock" | "receivedAtMs" | "earliestExpiresAtMs"> {
+  readonly publicQuotes: readonly import("../backrun/backrun-overlay-graph.js").PublicOverlayQuote[];
+}
+
 export interface StateStreamRunnerRuntimeLike {
   currentHead(): BackrunBlockHeader | undefined;
   readonly graph: {
@@ -316,10 +319,11 @@ export interface StateStreamRunnerRuntimeLike {
  *     matching head+graph is published, skipping expired frames (`nowMs >= earliestExpiresAtMs`).
  *   - Enforces head-vs-overlay block/hash consistency and drops stale/reorged waves pre-submit.
  */
-export class LatestWinsStateStreamRunner {
+export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | PublicQuoteSnapshot = BuilderStateStreamSnapshot> {
+  private readonly queuedAt = new WeakMap<T, number>();
   private inFlight = false;
-  private pendingSnapshot: BuilderStateStreamSnapshot | null = null;
-  private deferredSnapshot: BuilderStateStreamSnapshot | null = null;
+  private pendingSnapshot: T | null = null;
+  private deferredSnapshot: T | null = null;
   private activeAbort: AbortController | null = null;
   private stopped = false;
   private lastEvaluatedKey = "";
@@ -354,34 +358,35 @@ export class LatestWinsStateStreamRunner {
       readonly nowMs?: () => number;
       readonly requireTrustedMetadataForWave?: boolean;
       readonly checkQuoteSourceValid?: (
-        snapshot: BuilderStateStreamSnapshot,
+        snapshot: T,
         edgeIds?: readonly string[],
         nowMs?: number,
         requiredVenueKeys?: ReadonlySet<string>,
       ) => string | null;
       readonly onWaveDropped?: (
         wave: BackrunEvaluatedWave,
-        snapshot: BuilderStateStreamSnapshot,
+        snapshot: T,
         reason: string,
       ) => void;
       readonly onWave: (
         wave: BackrunEvaluatedWave,
         context: {
-          readonly snapshot: BuilderStateStreamSnapshot;
+          readonly snapshot: T;
           readonly checkStillValid: () => string | null;
         },
       ) => Promise<void>;
-      readonly onReport?: (snapshot: BuilderStateStreamSnapshot, report: BackrunEvaluationReport) => void;
+      readonly onReport?: (snapshot: T, report: BackrunEvaluationReport,
+        times: BackrunLatencyTimes) => void;
       readonly onLog?: (msg: string) => void;
     },
   ) {
     this.clock = opts.nowMs ?? Date.now;
   }
 
-  enqueue(snapshot: BuilderStateStreamSnapshot): void {
+  enqueue(snapshot: T): void {
     if (this.stopped) return;
     this.snapshotsReceived++;
-    if (snapshot.activeVenueCount === 0 || snapshot.slotCount === 0) {
+    if (!("publicQuotes" in snapshot) && (snapshot.activeVenueCount === 0 || snapshot.slotCount === 0)) {
       this.deferredSnapshot = null;
       if (this.pendingSnapshot && (snapshot.targetBlock === null || this.pendingSnapshot.targetBlock === snapshot.targetBlock)) {
         this.pendingSnapshot = null;
@@ -389,6 +394,7 @@ export class LatestWinsStateStreamRunner {
       this.opts.victimRuntime.clearPropAmmOverlay?.(snapshot.streamName);
       return;
     }
+    this.queuedAt.set(snapshot, this.clock());
     if (this.inFlight) {
       if (this.pendingSnapshot !== null) {
         this.coalescedReplaced++;
@@ -422,7 +428,7 @@ export class LatestWinsStateStreamRunner {
     const deadlines = computeStateStreamEffectiveDeadlineMs({
       earliestExpiresAtMs: snap.earliestExpiresAtMs,
       headTimestampSec: head.timestamp,
-      targetSlot: snap.targetSlot,
+      targetSlot: "targetSlot" in snap ? snap.targetSlot : null,
       slotCutoffGraceMs: this.opts.slotCutoffGraceMs,
     });
     if (nowMs >= deadlines.effectiveDeadlineMs) {
@@ -484,9 +490,9 @@ export class LatestWinsStateStreamRunner {
     };
   }
 
-  private async drain(initial: BuilderStateStreamSnapshot): Promise<void> {
+  private async drain(initial: T): Promise<void> {
     this.inFlight = true;
-    let snap: BuilderStateStreamSnapshot | null = initial;
+    let snap: T | null = initial;
     try {
       while (snap && !this.stopped) {
         const head = this.opts.victimRuntime.currentHead();
@@ -518,7 +524,7 @@ export class LatestWinsStateStreamRunner {
         }
         const evalDedupKey = [
           snap.seq,
-          snap.connectionEpoch ?? 0,
+          "connectionEpoch" in snap ? snap.connectionEpoch : 0,
           head.number,
           head.hash.toLowerCase(),
           this.opts.victimRuntime.graph.currentSourceGeneration ?? head.number,
@@ -531,7 +537,7 @@ export class LatestWinsStateStreamRunner {
 
         let resolvedPriced: readonly string[] = [];
         let resolvedDiff: readonly string[] = [];
-        if (!this.opts.victimRuntime.evaluateStateStreamSnapshot) {
+        if (!("publicQuotes" in snap) && !this.opts.victimRuntime.evaluateStateStreamSnapshot) {
           const resolved = this.opts.victimRuntime.resolveStateStreamEdges({
             pricedAddresses: snap.pricedAddresses,
             stateDiffAddresses: snap.stateDiffAddresses,
@@ -563,7 +569,7 @@ export class LatestWinsStateStreamRunner {
         const deadlines = computeStateStreamEffectiveDeadlineMs({
           earliestExpiresAtMs: currentSnap.earliestExpiresAtMs,
           headTimestampSec: head.timestamp,
-          targetSlot: currentSnap.targetSlot,
+          targetSlot: "targetSlot" in currentSnap ? currentSnap.targetSlot : null,
           slotCutoffGraceMs: this.opts.slotCutoffGraceMs,
         });
         if (drainStartMs >= deadlines.effectiveDeadlineMs) {
@@ -584,6 +590,17 @@ export class LatestWinsStateStreamRunner {
           snap = this.pendingSnapshot;
           this.pendingSnapshot = null;
           continue;
+        }
+
+        // Retire a deferred frame only once its replacement passes the time
+        // and source checks. A late head notification must not replay it.
+        const deferred = this.deferredSnapshot;
+        if (deferred && currentSnap.seq > deferred.seq &&
+            currentSnap.targetBlock === deferred.targetBlock && ("publicQuotes" in currentSnap ||
+            ("connectionEpoch" in deferred && currentSnap.connectionEpoch === deferred.connectionEpoch &&
+              (!this.opts.requireTrustedMetadataForWave || currentSnap.hasTrustedMetadata)))) {
+          this.deferredSnapshot = null;
+          this.coalescedReplaced++;
         }
 
         const remainingUntilDeadlineMs = Number.isFinite(deadlines.effectiveDeadlineMs)
@@ -611,7 +628,7 @@ export class LatestWinsStateStreamRunner {
           const expectedGraphGen = this.opts.victimRuntime.graph.currentSourceGeneration ?? head.number;
           const checkWaveStillValid = (wave: BackrunEvaluatedWave, owners?: ReadonlySet<string>): string | null => {
             if (this.stopped) return "runner_stopped";
-            if (this.opts.requireTrustedMetadataForWave && !currentSnap.hasTrustedMetadata) {
+            if (this.opts.requireTrustedMetadataForWave && !("publicQuotes" in currentSnap) && !currentSnap.hasTrustedMetadata) {
               return "untrusted_live_metadata";
             }
             const nowWall = this.clock();
@@ -635,10 +652,12 @@ export class LatestWinsStateStreamRunner {
             }
             return this.opts.checkQuoteSourceValid?.(currentSnap, wave.edgeIds, nowWall, owners) ?? null;
           };
+          let firstWaveReadyAtMs: number | undefined;
           const onWaveReady = async (wave: BackrunEvaluatedWave): Promise<void> => {
             if (this.stopped) return;
+            firstWaveReadyAtMs ??= this.clock();
             // Pin the measured owners. The overlay may be replaced or cleared before dequeue.
-            const owners = this.opts.victimRuntime.resolvePropAmmVenueKeysForEdges?.(
+            const owners = "publicQuotes" in currentSnap ? undefined : this.opts.victimRuntime.resolvePropAmmVenueKeysForEdges?.(
               currentSnap.streamName, wave.edgeIds,
             );
             const checkStillValid = () => checkWaveStillValid(wave, owners);
@@ -659,7 +678,13 @@ export class LatestWinsStateStreamRunner {
             await this.opts.onWave(wave, { snapshot: currentSnap, checkStillValid });
           };
 
-          const report = this.opts.victimRuntime.evaluateStateStreamSnapshot
+          const report = "publicQuotes" in currentSnap
+            ? await this.opts.victimRuntime.evaluateStateOverride({
+                head, streamName: "public-atomic", snapshotSeq: currentSnap.seq,
+                stateDiff: {}, pricedEdgeIds: [], publicQuotes: currentSnap.publicQuotes,
+                evalBudgetMs: effectiveEvalBudgetMs, signal: evalCtrl.signal, onWaveReady,
+              })
+            : this.opts.victimRuntime.evaluateStateStreamSnapshot
             ? await this.opts.victimRuntime.evaluateStateStreamSnapshot({
                 snapshot: currentSnap,
                 head,
@@ -684,7 +709,12 @@ export class LatestWinsStateStreamRunner {
           this.outcomeCounts.set(report.outcome, (this.outcomeCounts.get(report.outcome) ?? 0) + 1);
           this.evalMs.push(report.timingsMs.total);
           if (this.evalMs.length > 1000) this.evalMs.shift();
-          this.opts.onReport?.(currentSnap, report);
+          this.opts.onReport?.(currentSnap, report, {
+            receivedAtMs: currentSnap.receivedAtMs,
+            queuedAtMs: this.queuedAt.get(currentSnap) ?? drainStartMs,
+            evalStartedAtMs: drainStartMs,
+            ...(firstWaveReadyAtMs !== undefined ? { firstWaveReadyAtMs } : {}),
+          });
         } catch (err) {
           this.opts.onLog?.(
             `eval error seq=${currentSnap.seq}: ${err instanceof Error ? err.message : String(err)}`,
@@ -799,11 +829,7 @@ export async function startBuilderStateStreamTrigger(input: {
       ownerAddress,
       dryRun: input.dryRun,
       minNetProfitWei: settings.minNetProfitWei,
-      ...((env.SEARCHER_BACKRUN_BRIBE_BPS ?? env.SEARCHER_BRIBE_BPS)
-        ? { bribeBps: positiveInt(env.SEARCHER_BACKRUN_BRIBE_BPS ?? env.SEARCHER_BRIBE_BPS, 9900) }
-        : {}),
       evalBudgetMs: settings.evalTimeoutMs,
-      getOwnerAvailableEthWei: () => ownerStateReader.latestCachedBalanceWei(),
       log,
     });
   }
@@ -848,8 +874,7 @@ export async function startBuilderStateStreamTrigger(input: {
         : {}),
       resolveEdgeForStandingGuard,
       getCurrentHead: () => activeRuntime.currentHead(),
-      getOwnerBalanceWei: async (_addr, headHash) => (await ownerStateReader.read(headHash)).balanceWei,
-      getOwnerNonce: async (_addr, headHash) => (await ownerStateReader.read(headHash)).nonce,
+      ...backrunSigningState(input.provider, ownerStateReader),
       enableTitanBundleStatsObservation: settings.enableTitanBundleStatsObservation,
       onWaveDisposition: (ev: StateStreamWaveDispositionEvent) => {
         if (ev.disposition !== "submitted_ack" && ev.disposition !== "dry_run_logged") {
@@ -908,7 +933,7 @@ export async function startBuilderStateStreamTrigger(input: {
           dequeueGuard: () => ctx.checkStillValid(),
         });
       },
-      onReport: (snap, report) => {
+      onReport: (snap, report, times) => {
         const d = report.diagnostics;
         const t = report.timingsMs;
         if (report.winningWave || (report.overlayCandidatesCount ?? 0) > 0) {
@@ -924,7 +949,8 @@ export async function startBuilderStateStreamTrigger(input: {
               (t.round3a !== undefined ? ` r3a=${t.round3a.toFixed(1)}ms` : "") +
               (t.round3b !== undefined ? ` r3b=${t.round3b.toFixed(1)}ms` : "") +
               (d && d.bestGrossWeth > 0n ? ` bestGross=${d.bestGrossWeth} gas=${d.bestGasUsed}` : "") +
-              (d?.loweredMode ? ` lowered=${d.loweredMode} savedGas=${d.loweredSavedGas ?? 0n}` : ""),
+              (d?.loweredMode ? ` lowered=${d.loweredMode} savedGas=${d.loweredSavedGas ?? 0n}` : "") +
+              backrunLatencyFields(report, times),
           );
         }
       },

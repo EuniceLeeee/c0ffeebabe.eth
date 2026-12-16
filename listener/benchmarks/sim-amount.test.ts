@@ -84,7 +84,9 @@ test("entrypoints stay thin: no benchmark-owned dispatch, quote propagation, or 
   assert.match(source, /input\.loop\.schedule/);
   assert.match(source, /input\.loop\.waitForIdle/);
   assert.doesNotMatch(source, /input\.loop\.runHead/);
-  assert.match(source, /createBlockScanLiveAmountSelectorFactory/);
+  assert.match(source, /createExecutionCore\(/);
+  assert.match(source, /\.\.\.execution\.loop/);
+  assert.doesNotMatch(source, /new EthSimulateV1Simulator|createBlockScanLiveAmountSelectorFactory/);
   assert.match(source, /resolveBlockScanLiveStageSettings/);
   assert.doesNotMatch(source, /runOrderedBlockScanPipeline|createTrialLimiter|propagateAmounts|\.prepare\(|\.solve\(/);
 });

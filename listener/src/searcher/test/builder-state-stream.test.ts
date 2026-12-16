@@ -14,6 +14,7 @@ import {
   DEFAULT_STATE_STREAM_BUILDER_NAMES,
   DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES,
   TITAN_EU_BUILDER_ENDPOINT,
+  shapeBuilderBundleWirePayload,
 } from "../../submitter.js";
 import { BackrunOverlayGraph } from "../backrun/backrun-overlay-graph.js";
 import type { BackrunBlockHeader, BackrunPendingTxEvent } from "../backrun/types.js";
@@ -49,6 +50,7 @@ import {
   type BuilderStateStreamWebSocketLike,
 } from "../orderflow/builder-state-stream-source.js";
 import {
+  backrunLatencyFields,
   createBackrunVictimRuntime,
   createPinnedOwnerStateReader,
   PropAmmBlockQuoteCache,
@@ -711,6 +713,8 @@ test("BuilderStateStreamSource + LatestWinsStateStreamRunner: slot-level deep me
   let headRef: BackrunBlockHeader = { ...SAMPLE_HEAD };
   let overlayBlockRef = SAMPLE_HEAD.number;
   const wavesOut: BackrunEvaluatedWave[] = [];
+  let clock = nowMs + 150;
+  const latency: string[] = [];
 
   const runner = new LatestWinsStateStreamRunner({
     victimRuntime: {
@@ -759,7 +763,8 @@ test("BuilderStateStreamSource + LatestWinsStateStreamRunner: slot-level deep me
     },
     evalTimeoutMs: 180,
     maxProbeEdges: 128,
-    nowMs: () => nowMs + 150,
+    nowMs: () => clock,
+    onReport: (_, report, times) => { latency.push(backrunLatencyFields(report, times)); },
     onWave: async (w) => {
       wavesOut.push(w);
     },
@@ -769,13 +774,16 @@ test("BuilderStateStreamSource + LatestWinsStateStreamRunner: slot-level deep me
   runner.enqueue(mkSnap(1));
   runner.enqueue(mkSnap(2));
   runner.enqueue(mkSnap(3));
+  clock += 10;
   runner.enqueue(mkSnap(4));
+  clock += 20;
   releaseFirst();
   await new Promise((r) => setTimeout(r, 30));
 
   assert.deepEqual(evaluatedSeqs, [1, 4], "intermediate frames 2 & 3 must be dropped under Latest-Wins");
   assert.equal(runner.coalescedReplaced, 2);
   assert.equal(wavesOut.length, 2);
+  assert.ok(latency[1]!.includes(`queuedAtMs=${clock - 20} evalStartedAtMs=${clock} queueMs=20 firstWaveReadyAtMs=${clock}`));
 
   // Head-vs-overlay block mismatch drops cleanly without calling evaluateStateOverride
   overlayBlockRef = SAMPLE_HEAD.number - 1;
@@ -1008,6 +1016,7 @@ test("VictimOverlayEvaluator.evaluateStateOverride skips Round 1, injects stateD
   };
 
   const evaluator = new VictimOverlayEvaluator({
+    getOwnerAvailableEthWei: () => 100n * 10n ** 18n,
     rpc: {
       postSingle: async () => {
         rawRpcCalls++;
@@ -1285,7 +1294,7 @@ test("BuilderBundleExecutor state-stream-atomic: 1-tx hard lock, forbids reverti
     assert.equal(sent.length, 0);
 
     // Valid atomic swap wave sends 1-tx bundle to all 5 PropAMM builders
-    const liveOk = await liveExec.submitStateStreamWave({
+    const swapWave: BackrunEvaluatedWave = {
       wave: 1,
       victimTxHash: ethers.id("swap-sig"),
       targetBlock: 200,
@@ -1301,7 +1310,10 @@ test("BuilderBundleExecutor state-stream-atomic: 1-tx hard lock, forbids reverti
       gasUsed: 200_000n,
       nextBaseFeePerGas: 100_000_000n,
       evalMs: 7,
-    });
+    };
+    await assert.rejects(liveExec.submitStateStreamWave(swapWave, { streamName: "titan-eu-2" }), /region disagree/);
+    assert.equal(sent.length, 0);
+    const liveOk = await liveExec.submitStateStreamWave(swapWave);
     assert.equal(liveOk.accepted, true);
     assert.equal(sent.length, 5);
     for (const req of sent) {
@@ -1324,6 +1336,29 @@ test("BuilderBundleExecutor state-stream-atomic: 1-tx hard lock, forbids reverti
     assert.equal(shadowLines[0].bundleMode, "state-stream-atomic");
     assert.equal(shadowLines[0].txCount, 1);
     assert.deepEqual(shadowLines[0].revertingTxHashes, []);
+    assert.ok(shadowLines[0].enqueuedAtMs <= shadowLines[0].firstSendStartedAtMs);
+    assert.ok(shadowLines[0].firstSendStartedAtMs <= shadowLines[0].summaryCompletedAtMs);
+
+    const initial = sent.splice(0);
+    assert.equal(await liveExec.cancelStateStreamBundle(swapWave.replacementUuid), true);
+    const cancellations = sent.splice(0);
+    assert.ok(cancellations.length > 0);
+    for (const req of cancellations) {
+      assert.equal(req.body.method, "eth_cancelBundle");
+      assert.equal(req.body.params[0]!.replacementUuid,
+        initial.find(s => s.url === req.url)!.body.params[0]!.replacementUuid);
+    }
+    assert.equal((await liveExec.submitStateStreamWave(swapWave)).accepted, true);
+    assert.equal(sent.length, initial.length);
+    for (const req of sent) {
+      assert.equal(req.body.params[0]!.replacementUuid,
+        encodeBuilderWireReplacementUuid(swapWave.replacementUuid + "#c1", "state-stream"));
+    }
+    assert.equal(await liveExec.cancelExpiredBundles(200), 1);
+    for (const req of sent.slice(initial.length)) {
+      assert.equal(req.body.method, "eth_cancelBundle");
+      assert.equal(req.body.params[0]!.replacementUuid, sent[0]!.body.params[0]!.replacementUuid);
+    }
   } finally {
     if (prevPath === undefined) delete process.env.SEARCHER_LIVE_SESSION_PATH;
     else process.env.SEARCHER_LIVE_SESSION_PATH = prevPath;
@@ -1573,6 +1608,23 @@ test("Commit 2: Bombora v2 protocol (1,1,0,1 sequence, lossless 27-digit pairSeq
   await new Promise((r) => setTimeout(r, 10));
   assert.deepEqual(wokenSeqs, [77]);
   assert.equal(deferRunner.expiredDeferredDropped, 1);
+
+  // Graph catches up just before a fresh snapshot, before its head notification.
+  deferRunner.enqueue({ ...s4, seq: 89, targetBlock: 208, earliestExpiresAtMs: nowMs + 3_000 });
+  headCur = { ...SAMPLE_HEAD, number: 207 };
+  graphBlockCur = 207;
+  deferRunner.enqueue({ ...s4, seq: 90, targetBlock: 208, earliestExpiresAtMs: nowMs + 3_000 });
+  deferRunner.notifyCanonicalHeadReady(deferClockMs);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(wokenSeqs, [77, 90], "an older deferred snapshot cannot jump back into the queue");
+
+  deferRunner.enqueue({ ...s4, seq: 91, targetBlock: 209, earliestExpiresAtMs: nowMs + 3_000 });
+  headCur = { ...SAMPLE_HEAD, number: 208 };
+  graphBlockCur = 208;
+  deferRunner.enqueue({ ...s4, seq: 92, targetBlock: 209, earliestExpiresAtMs: deferClockMs });
+  deferRunner.notifyCanonicalHeadReady(deferClockMs);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(wokenSeqs, [77, 90, 91], "expired replacement cannot evict a still usable deferred frame");
 });
 
 test("priced edges use their own venue slots on a shared registry while diff-only edges track all writers", () => {
@@ -2070,6 +2122,8 @@ test("Commit 3 replacement lanes: RFC-4122 wire UUID domain isolation, same-sign
     const wireLog: Array<{ builder: string; txHash: string; wireUuid: string }> = [];
     const cancelWireLog: Array<{ builder: string; wireUuid: string }> = [];
     const titanGates: Array<() => void> = [];
+    let holdBombora: (() => void) | undefined;
+    let pauseBombora = false;
     let failNextTitan = true;
     let timeoutNextBombora = false;
 
@@ -2084,11 +2138,13 @@ test("Commit 3 replacement lanes: RFC-4122 wire UUID domain isolation, same-sign
       getCurrentHead: () => head,
       transport: {
         async sendToBuilder(builder, bundle, _w, _s, obs) {
+          obs.beforeSend?.();
           wireLog.push({
             builder: builder.name,
             txHash: obs.txHash,
             wireUuid: bundle.replacementUuid ?? "",
           });
+          if (builder.name === "bombora" && pauseBombora) await new Promise<void>(resolve => { holdBombora = resolve; });
           if (builder.name === "bombora" && timeoutNextBombora) {
             timeoutNextBombora = false;
             const err = new Error("request timed out");
@@ -2203,6 +2259,19 @@ test("Commit 3 replacement lanes: RFC-4122 wire UUID domain isolation, same-sign
       cancelWireLog.map((c) => `${c.builder}:${c.wireUuid}`),
       [`bombora:${expectedWire600}`, `titan:${expectedWire600}`],
     );
+
+    pauseBombora = true;
+    const reopened = await laneExec.enqueueStateStreamBundle(mkLiveReq(raw5, 112_000_000_000_000n));
+    assert.ok(reopened.accepted);
+    const secondWire = wireLog.at(-1)!.wireUuid;
+    assert.notEqual(secondWire, expectedWire600);
+    assert.equal(reopened.wireReplacementUuid, secondWire);
+    assert.equal(await laneExec.cancelExpiredBundles(600), 1);
+    assert.deepEqual(cancelWireLog.slice(2).map(c => c.wireUuid), [secondWire, secondWire]);
+    holdBombora!();
+    titanGates.shift()!();
+    await laneExec.flushDeliveries();
+    assert.equal(await laneExec.cancelStateStreamBundle("state-stream:bombora:600"), false);
 
     // 4. Unauthorized live safety: missing SEARCHER_BACKRUN_ALLOW_LIVE=1 refuses startup before opening WS (0 signatures, 0 sends)
     let wsOpened = 0;
@@ -2493,6 +2562,7 @@ test("Commit 4 dual-bucket A/B & Rust dual-role mask: 32+1 retention, 0 extra R1
 
   const makeEval = (budgetMs = 450, enableRefine = true) =>
     new VictimOverlayEvaluator({
+      getOwnerAvailableEthWei: () => 100n * 10n ** 18n,
       rpc: {
         postBatch: async () => {
           r1Count++;
@@ -2515,6 +2585,9 @@ test("Commit 4 dual-bucket A/B & Rust dual-role mask: 32+1 retention, 0 extra R1
         ownerAddress: ourWallet.address.toLowerCase(),
         preferRawEntry: true,
         supportedFundingTokens: [ADDR.WETH],
+        // The offline signer has no tipper provider. Model the native executor explicitly.
+        nativeCoinbaseSweepSupported: true,
+        fastV3SweepSupported: true,
         simulator: mockSim as unknown as EthSimulateV1Simulator,
         compileStartupPrefixInput: () => ({ amount: 20_000_000_000_000_000n, legs: [] }),
         resolveCycleFlashRotations: (edgeIds) => [
@@ -2781,6 +2854,7 @@ test("Commit 4 dual-bucket A/B & Rust dual-role mask: 32+1 retention, 0 extra R1
     process.env.SEARCHER_LIVE_SESSION_PATH = permitPath;
     process.env.SEARCHER_LIVE_SESSION_ID = "commit4-ab-run";
 
+    const cancelledA: string[] = [];
     const sentA: Array<{ builder: string; blockNumber: string; wireUuid: string; txs: readonly string[]; reverting?: readonly string[] }> = [];
     const sentB: Array<{ builder: string; blockNumber: string; wireUuid: string; txs: readonly string[]; reverting?: readonly string[] }> = [];
     let nonceReads = 0;
@@ -2793,7 +2867,7 @@ test("Commit 4 dual-bucket A/B & Rust dual-role mask: 32+1 retention, 0 extra R1
     const execA = new BuilderBundleExecutor({
       bundleMode: "victim-backrun",
       replacementDomain: "public-a",
-      builders: DEFAULT_BUILDER_ENDPOINTS, // 8 public builders
+      builders: DEFAULT_BUILDER_ENDPOINTS, // 13 public builders (incl. Builder+ / btcs)
       targetBlockSpan: 2, // A covers N+1 and N+2
       allowOurTxRevert: true,
       dryRun: false,
@@ -2806,6 +2880,10 @@ test("Commit 4 dual-bucket A/B & Rust dual-role mask: 32+1 retention, 0 extra R1
       getOwnerNonce: sharedFrozenNonce,
       getOwnerBalanceWei: async () => 100_000_000_000_000_000n,
       transport: {
+        async cancelAtBuilder(b, uuid) {
+          if (b.name === "btcs") cancelledA.push(uuid);
+          return true;
+        },
         async sendToBuilder(b, bundle) {
           sentA.push({
             builder: b.name,
@@ -2862,8 +2940,8 @@ test("Commit 4 dual-bucket A/B & Rust dual-role mask: 32+1 retention, 0 extra R1
     await execB.flushDeliveries();
 
     assert.equal(repLiveAB.bucketB?.decision, "submitted_dual_dominant");
-    // A sent to 8 builders * 2 blocks (N+1 & N+2) = 16 requests
-    assert.equal(sentA.length, 16);
+    // A sent to 14 builders * 2 blocks (N+1 & N+2) = 28 requests
+    assert.equal(sentA.length, DEFAULT_BUILDER_ENDPOINTS.length * 2);
     // B sent to 5 PropAMM builders * 1 block (strictly N+1 only!) = 5 requests
     assert.equal(sentB.length, 5);
     const expectedHexBlockN1 = `0x${(SAMPLE_HEAD.number + 1).toString(16)}`;
@@ -2885,6 +2963,18 @@ test("Commit 4 dual-bucket A/B & Rust dual-role mask: 32+1 retention, 0 extra R1
     assert.equal(logA.decisionId, logB.decisionId);
     assert.equal(logA.bucket, "public-a");
     assert.equal(logB.bucket, "public-b-pamm");
+    const wave = repLiveAB.winningWave!;
+    const sent = sentA.filter(r => r.builder === "btcs");
+    assert.deepEqual(sent.map(r => r.wireUuid).sort(), [1, 2].map(offset =>
+      encodeBuilderWireReplacementUuid(`${wave.victimTxHash}:${SAMPLE_HEAD.number + offset}`, "public-a"),
+    ).sort());
+    assert.equal(await execA.cancelExpiredBundles(SAMPLE_HEAD.number, "0x" + "42".repeat(32)), 2);
+    assert.deepEqual(cancelledA.sort(), sent.map(r => r.wireUuid).sort());
+    await execA.enqueueEvaluatedWave(wave, rawVictim);
+    await execA.flushDeliveries();
+    const reopened = sentA.slice(DEFAULT_BUILDER_ENDPOINTS.length * 2).filter(r => r.builder === "btcs");
+    assert.equal(reopened.length, 2);
+    assert.ok(reopened.every(r => !cancelledA.includes(r.wireUuid)));
   } finally {
     if (prevPath === undefined) delete process.env.SEARCHER_LIVE_SESSION_PATH;
     else process.env.SEARCHER_LIVE_SESSION_PATH = prevPath;
@@ -2899,6 +2989,11 @@ test("PropAMM builder HTTP timeout defaults to 350ms on state-stream & public-b-
 
   const execPublicA = new BuilderBundleExecutor({ replacementDomain: "public-a" });
   const execBucketB = new BuilderBundleExecutor({ replacementDomain: "public-b-pamm" });
+  const eu = new BuilderBundleExecutor({ replacementDomain: "public-b-pamm:titan-eu" });
+  assert.equal(eu.httpTimeoutMs, 350);
+  assert.deepEqual(eu.builders.map(b => b.name), ["titan-eu"]);
+  assert.throws(() => new BuilderBundleExecutor({ replacementDomain: "public-b-pamm:titan-eu", builderNames: ["bombora"] }));
+  assert.throws(() => new BuilderBundleExecutor({ replacementDomain: "public-b-pamm", builderNames: ["titan-eu"] }));
   const execStateStream = new BuilderBundleExecutor({ bundleMode: "state-stream-atomic" });
   assert.equal(execPublicA.httpTimeoutMs, undefined, "public-a keeps 5s block-level default");
   assert.equal(execBucketB.httpTimeoutMs, 350, "public-b-pamm defaults to 350ms");
@@ -3031,10 +3126,114 @@ test("PropAMM builder HTTP timeout defaults to 350ms on state-stream & public-b-
   }
 });
 
+test("shared backrun owner prefetch coalesces reads, isolates reorgs and retries a failed warm-up once", async () => {
+  const parent = SAMPLE_HEAD.hash;
+  const reorg = "0x" + "ee".repeat(32);
+  let current = parent;
+  const calls: string[] = [];
+  let rejectWarm!: (reason: Error) => void;
+  const warm = new Promise<string>((_, reject) => { rejectWarm = reject; });
+  const reader = createPinnedOwnerStateReader({
+    provider: {
+      async send(method, params) {
+        const tag = (params as string[])[1]!;
+        calls.push(tag);
+        if (tag === parent && calls.length === 1) return warm;
+        if (method === "eth_getTransactionCount") return tag === parent ? "0x10" : "0x11";
+        return tag === parent ? "0x20" : "0x21";
+      },
+    },
+    ownerAddress: OWNER,
+    getCurrentHead: () => ({ ...SAMPLE_HEAD, hash: current }),
+  });
+  reader.prefetch("latest");
+  reader.prefetch(parent);
+  reader.prefetch(parent);
+  assert.deepEqual(calls, [parent, parent]);
+  const waves = Promise.all([reader.read(), reader.read(parent), reader.read(parent)]);
+  current = reorg;
+  reader.prefetch(reorg);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(reader.latestCachedBalanceWei(), null);
+  assert.equal((await reader.read()).nonce, 17);
+  rejectWarm(new Error("speculative read failed"));
+  const [publicWave, apiWave, streamWave] = await waves;
+  assert.equal(publicWave.nonce, 16);
+  assert.equal(apiWave, publicWave);
+  assert.equal(streamWave, publicWave);
+  assert.equal(reader.latestCachedBalanceWei(), 33n);
+  assert.deepEqual(calls, [parent, parent, reorg, reorg, parent, parent]);
+});
+
 test("Dual isolated streams (Bombora US Fermi + Titan EU Goliath): 0 cross-stream stateDiff mixing, per-stream cache & disconnect isolation, shared frozen nonce, distinct wire UUIDs, and direct eu.rpc.titanbuilder.xyz routing (1-tx + Bucket B)", async () => {
   // 1. Default env & endpoint catalog checks
-  assert.equal(DEFAULT_BUILDER_ENDPOINTS.length, 8, "DEFAULT_BUILDER_ENDPOINTS stays 8 for public-a");
-  assert.equal(resolveConfiguredBuilderEndpoints().length, 8);
+  assert.equal(DEFAULT_BUILDER_ENDPOINTS.length, 14, "DEFAULT_BUILDER_ENDPOINTS has 14 public builders for public-a");
+  assert.equal(resolveConfiguredBuilderEndpoints().length, 14);
+  for (const expected of [
+    { name: "zeus", url: "https://rpc.zeusbuilder.xyz", authSigner: true, supportsCancel: true },
+    {
+      name: "ethgas",
+      url: "https://originator.orderflow.ethgas.com/v1",
+      authSigner: false,
+      supportsCancel: false,
+      supportsReplacementUuid: false,
+      supportsRevertingTxHashes: false,
+    },
+    { name: "ultrasound", url: "https://builder-rpc-us.ultrasound.money", authSigner: false, supportsCancel: true },
+    {
+      name: "vbuilder",
+      url: "https://rpc.vbuilder.xyz",
+      authSigner: false,
+      supportsCancel: false,
+      supportsReplacementUuid: false,
+    },
+    { name: "boba", url: "https://boba-builder.com/searcher/bundle", authSigner: false, supportsCancel: false },
+  ] as const) {
+    assert.deepEqual(resolveConfiguredBuilderEndpoints(expected.name), [expected]);
+    assert.ok(!DEFAULT_STATE_STREAM_BUILDER_NAMES.includes(expected.name));
+    assert.ok(!DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES.includes(expected.name));
+  }
+  const ethgasEp = resolveConfiguredBuilderEndpoints("ethgas")[0]!;
+  const vbuilderEp = resolveConfiguredBuilderEndpoints("vbuilder")[0]!;
+  const bobaEp = resolveConfiguredBuilderEndpoints("boba")[0]!;
+  const samplePayload = {
+    txs: ["0x02f800"],
+    blockNumber: "0x100",
+    replacementUuid: "00000000-0000-4000-8000-000000000001",
+  };
+  assert.deepEqual(shapeBuilderBundleWirePayload(ethgasEp, samplePayload), {
+    txs: ["0x02f800"],
+    blockNumber: "0x100",
+  });
+  assert.deepEqual(shapeBuilderBundleWirePayload(vbuilderEp, { ...samplePayload, revertingTxHashes: ["0x" + "11".repeat(32)] }), {
+    txs: ["0x02f800"],
+    blockNumber: "0x100",
+    revertingTxHashes: ["0x" + "11".repeat(32)],
+  });
+  assert.equal(
+    shapeBuilderBundleWirePayload(ethgasEp, { ...samplePayload, revertingTxHashes: ["0x" + "11".repeat(32)] }),
+    null,
+    "ethgas must fail closed rather than strip non-empty revertingTxHashes",
+  );
+  assert.deepEqual(shapeBuilderBundleWirePayload(bobaEp, samplePayload), samplePayload);
+  assert.ok(
+    DEFAULT_BUILDER_ENDPOINTS.some((b) => b.name === "btcs" && b.url === "https://rpc.btcs.com" && b.supportsCancel === true),
+    "Builder+ (btcs) must be included in DEFAULT_BUILDER_ENDPOINTS",
+  );
+  assert.ok(!DEFAULT_STATE_STREAM_BUILDER_NAMES.includes("btcs"), "btcs must stay isolated from Bombora state-stream");
+  assert.ok(!DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES.includes("btcs"), "btcs must stay isolated from Titan EU state-stream");
+  assert.deepEqual(parsePublicMempoolTriggerEnv({ rpcUrl: "http://127.0.0.1:8545", env: { SEARCHER_PUBLIC_MEMPOOL_BUILDERS: "btcs" } })
+    .builders.map(b => [b.name, b.authSigner]), [["btcs", false]]);
+  for (const env of [
+    { SEARCHER_STATE_STREAM_TITAN_EU_BUILDERS: "titan-eu,btcs" },
+    { SEARCHER_STATE_STREAM_BUILDERS: "titan-eu" },
+    { SEARCHER_STATE_STREAM_BUILDERS: "btcs" },
+  ]) {
+    assert.throws(() => parseBuilderStateStreamTriggerEnv({ env }), /unknown builder/);
+    assert.throws(() => parsePublicMempoolTriggerEnv({ rpcUrl: "http://127.0.0.1:8545", env }), /unknown builder/);
+  }
+  assert.throws(() => parsePublicMempoolTriggerEnv({ rpcUrl: "http://127.0.0.1:8545", env: { SEARCHER_PUBLIC_MEMPOOL_PAMM_BUILDERS: "btcs" } }));
+  assert.throws(() => parsePublicMempoolTriggerEnv({ rpcUrl: "http://127.0.0.1:8545", env: { SEARCHER_PUBLIC_MEMPOOL_TITAN_EU_PAMM_BUILDERS: "titan" } }));
   const resolvedTitanEu = resolveConfiguredBuilderEndpoints(["titan-eu"]);
   assert.equal(resolvedTitanEu.length, 1);
   assert.deepEqual(resolvedTitanEu[0], TITAN_EU_BUILDER_ENDPOINT);
@@ -3217,6 +3416,7 @@ test("Dual isolated streams (Bombora US Fermi + Titan EU Goliath): 0 cross-strea
   };
 
   const evaluator = new VictimOverlayEvaluator({
+    getOwnerAvailableEthWei: () => 100n * 10n ** 18n,
     rpc: {
       postBatch: async () => [
         { id: 1, result: [{ calls: [{ status: "0x1", logs: [{ address: POOL_UNI, topics: [], data: "0x" }] }] }] },
@@ -3240,6 +3440,9 @@ test("Dual isolated streams (Bombora US Fermi + Titan EU Goliath): 0 cross-strea
       ownerAddress: ourWallet.address.toLowerCase(),
       preferRawEntry: true,
       supportedFundingTokens: [ADDR.WETH],
+      // The offline signer has no tipper provider. Model the native executor explicitly.
+      nativeCoinbaseSweepSupported: true,
+      fastV3SweepSupported: true,
       simulator: mockSim as unknown as EthSimulateV1Simulator,
       compileStartupPrefixInput: (eid) => ({ amount: 20_000_000_000_000_000n, legs: [], edgeId: eid } as never),
       resolveCycleFlashRotations: (edgeIds) => [
@@ -3983,6 +4186,7 @@ test("LIVE-MODE P0 regression: EthSimulateV1Simulator with chainExecutorRuntimeC
 
   const dispatchedWaves: BackrunEvaluatedWave[] = [];
   let loweringShouldTimeout = false;
+  const dispatchOrder: string[] = [];
   const fakeSim = {
     simulateStartupPrefixBatch: async (inputs: readonly unknown[]) =>
       inputs.map(() => ({
@@ -3994,8 +4198,9 @@ test("LIVE-MODE P0 regression: EthSimulateV1Simulator with chainExecutorRuntimeC
         inputFundingMode: "native-prefix" as const,
         receipts: [{ amountIn: 3_000_000_000n, amountOut: 1_020_000_000_000_000_000n }],
       })),
-    simulateBatch: async (plans: readonly unknown[]) =>
-      plans.map(() => ({
+    simulateBatch: async (plans: readonly unknown[]) => {
+      dispatchOrder.push("batch");
+      return plans.map(() => ({
         success: true,
         profitToken: ADDR.WETH,
         preProfitTokenBalance: 2n * E18,
@@ -4004,7 +4209,8 @@ test("LIVE-MODE P0 regression: EthSimulateV1Simulator with chainExecutorRuntimeC
         gasUsed: 900_000n,
         calldata: "0x061cf19405",
         scriptHex: "0x05",
-      })),
+      }));
+    },
     simulate: async () => ({
       success: true,
       profitToken: ADDR.WETH,
@@ -4026,6 +4232,7 @@ test("LIVE-MODE P0 regression: EthSimulateV1Simulator with chainExecutorRuntimeC
     },
   };
   const evaluator = new VictimOverlayEvaluator({
+    getOwnerAvailableEthWei: () => 100n * 10n ** 18n,
     graph,
     rpc: { postSingle: async () => ({ id: 1, result: [] }), postBatch: async () => [] },
     classifyVictimLogs: () => ({ pools: [], tokenEdges: [] }),
@@ -4056,7 +4263,7 @@ test("LIVE-MODE P0 regression: EthSimulateV1Simulator with chainExecutorRuntimeC
       }),
     },
     coarseGridWeth: [E18],
-    enableWave2Refine: false,
+    enableWave2Refine: true,
     evalBudgetMs: 500,
     round3bTailBudgetMs: 300,
   });
@@ -4069,10 +4276,14 @@ test("LIVE-MODE P0 regression: EthSimulateV1Simulator with chainExecutorRuntimeC
     stateDiff: diffLive,
     pricedEdgeIds: ["pamm-usdc-weth"],
     onWaveReady: (w) => {
+      dispatchOrder.push("first-wave");
       dispatchedWaves.push(w);
     },
   });
   assert.equal(report.outcome, "profitable_opportunity");
+  assert.deepEqual(dispatchOrder, ["batch", "first-wave", "batch"]);
+  assert.deepEqual(report.diagnostics?.coarseAmountsByCycle, [1]);
+  assert.equal(report.diagnostics?.coarseWinnerEnumRank, 1);
   assert.equal(dispatchedWaves.length, 1, "lower-first must dispatch ONLY 1 lowered Wave 1 (no bloated raw Wave 1)");
   assert.equal(dispatchedWaves[0]!.wave, 1);
   assert.ok(dispatchedWaves[0]!.gasUsed < 500_000n, `expected lowered gas (<500k), got ${dispatchedWaves[0]!.gasUsed}`);
@@ -4110,4 +4321,119 @@ test("LIVE-MODE P0 regression: EthSimulateV1Simulator with chainExecutorRuntimeC
   assert.equal(fallbackReport.outcome, "profitable_opportunity");
   assert.equal(dispatchedWaves.length, 1);
   assert.ok(dispatchedWaves[0]!.gasUsed >= 900_000n, "must fall back to unlowered Wave 1 on lowering sub-timeout");
+});
+
+test("BuilderBundleExecutor rotates wire replacementUuid generation after eth_cancelBundle so reopened logical slots are never tombstoned by BTCS", async () => {
+  const cancelledWireUuids: Array<{ builder: string; wireUuid: string }> = [];
+  const sentWireUuids: Array<{ builder: string; wireUuid: string }> = [];
+  const ourWallet = new ethers.Wallet("0x" + "55".repeat(32));
+  const victimWallet = new ethers.Wallet("0x" + "66".repeat(32));
+  const rawVictim = await victimWallet.signTransaction({
+    type: 2,
+    chainId: 1,
+    nonce: 7,
+    to: "0x" + "77".repeat(20),
+    data: "0x12345678",
+    gasLimit: 150_000n,
+    maxFeePerGas: 3_000_000_000n,
+    maxPriorityFeePerGas: 100_000_000n,
+  });
+  const victimHash = ethers.keccak256(rawVictim).toLowerCase();
+  const signedBackrun1 = await ourWallet.signTransaction({
+    type: 2,
+    chainId: 1,
+    nonce: 1,
+    to: EXECUTOR,
+    data: "0x1234",
+    gasLimit: 200_000n,
+    maxFeePerGas: 2_000_000_000n,
+    maxPriorityFeePerGas: 0n,
+  });
+  const signedBackrun2 = await ourWallet.signTransaction({
+    type: 2,
+    chainId: 1,
+    nonce: 1,
+    to: EXECUTOR,
+    data: "0x123456",
+    gasLimit: 200_000n,
+    maxFeePerGas: 2_000_000_000n,
+    maxPriorityFeePerGas: 0n,
+  });
+
+  const exec = new BuilderBundleExecutor({
+    bundleMode: "victim-backrun",
+    replacementDomain: "public-a",
+    builderNames: ["btcs", "titan"],
+    dryRun: false,
+    allowLiveSubmission: true,
+    signerPrivateKey: ourWallet.privateKey,
+    executorAddress: EXECUTOR,
+    creditLiveMarkerPath: MISSING_CREDIT_MARKER,
+    getCurrentHead: () => SAMPLE_HEAD,
+    transport: {
+      async sendToBuilder(builder, bundle) {
+        sentWireUuids.push({ builder: builder.name, wireUuid: bundle.replacementUuid ?? "" });
+        return { builder: builder.name, accepted: true, bundleHash: "0x" + "cc".repeat(32) };
+      },
+      async cancelAtBuilder(builder, wireUuid) {
+        cancelledWireUuids.push({ builder: builder.name, wireUuid });
+        return true;
+      },
+    },
+  });
+
+  const logicalSlot = `${victimHash}:${SAMPLE_HEAD.number + 1}`;
+  const sub1 = await exec.submitBackrun({
+    victimTxHash: victimHash,
+    victimRawSignedTx: rawVictim,
+    signedBackrunRawTx: signedBackrun1,
+    targetBlock: SAMPLE_HEAD.number + 1,
+    replacementUuid: logicalSlot,
+    parentBlockHash: SAMPLE_HEAD.hash,
+    originHeadNumber: SAMPLE_HEAD.number,
+    victimSource: "public-mempool",
+    prefixTxCount: 1,
+    expectedGrossProfitWeth: 500_000_000_000_000n,
+    expectedBaseGasCostWei: 100_000_000_000_000n,
+    coinbaseBidWei: 350_000_000_000_000n,
+    expectedNetProfitWei: 50_000_000_000_000n,
+    gasUsed: 200_000n,
+    edgeIds: ["e1", "e2"],
+    amountInWeth: 100_000_000_000_000_000n,
+    wave: 1,
+    evalMs: 12,
+  });
+  assert.equal(sub1.accepted, true);
+  const firstWireUuid = sub1.wireReplacementUuid!;
+  assert.ok(firstWireUuid.length === 36);
+
+  const cancelOk = await exec.cancelBackrun(logicalSlot);
+  assert.equal(cancelOk, true);
+  assert.deepEqual(
+    cancelledWireUuids.map((c) => `${c.builder}:${c.wireUuid}`).sort(),
+    [`btcs:${firstWireUuid}`, `titan:${firstWireUuid}`],
+  );
+
+  const sub2 = await exec.submitBackrun({
+    victimTxHash: victimHash,
+    victimRawSignedTx: rawVictim,
+    signedBackrunRawTx: signedBackrun2,
+    targetBlock: SAMPLE_HEAD.number + 1,
+    replacementUuid: logicalSlot,
+    parentBlockHash: SAMPLE_HEAD.hash,
+    originHeadNumber: SAMPLE_HEAD.number,
+    victimSource: "public-mempool",
+    prefixTxCount: 1,
+    expectedGrossProfitWeth: 600_000_000_000_000n,
+    expectedBaseGasCostWei: 100_000_000_000_000n,
+    coinbaseBidWei: 450_000_000_000_000n,
+    expectedNetProfitWei: 50_000_000_000_000n,
+    gasUsed: 200_000n,
+    edgeIds: ["e1", "e2"],
+    amountInWeth: 100_000_000_000_000_000n,
+    wave: 2,
+    evalMs: 18,
+  });
+  assert.equal(sub2.accepted, true);
+  assert.notEqual(sub2.wireReplacementUuid, firstWireUuid, "reopened slot after cancel must derive a fresh wire UUID");
 });

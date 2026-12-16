@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { AbiCoder } from "ethers";
+import { buildRawExecuteCalldata } from "../../shared/executor/botvm-executor.js";
+import { encodeCall } from "../../encoder.js";
+import { planExecutionPayment } from "../../shared/submission-fees.js";
 import { evaluateEv, snapshotEvBlockObservation, type EvBlockObservation } from "../ev-evaluator.js";
 import { maybeSubmitBlockScanAtomic, resolveBlockScanAtomicPolicy } from "../main.js";
 import { createFinalSimulationWorkRuntime } from "../final-simulation-work-runtime.js";
@@ -91,6 +94,8 @@ test("unbound latest and fee-disabled calls retain their old provider behavior",
 });
 
 function atomicFixture(input: { rawPatch?: Record<string, unknown>; afterHash?: string; simProfit?: bigint;
+  wallet?: () => Promise<string>; grossMode?: boolean; calldata?: string; deadline?: number;
+  onHistoricalEv?: Parameters<typeof maybeSubmitBlockScanAtomic>[0]["onHistoricalEv"];
   mutateAfterObservation?: boolean; historical?: boolean } = {}) {
   const controller = new AbortController();
   const calls: string[] = [];
@@ -104,7 +109,8 @@ function atomicFixture(input: { rawPatch?: Record<string, unknown>; afterHash?: 
     reservedResources: [{ id: "ev-fixture", value: null }],
     runner: { async simulate() {
       simulations++; return { success: profit > 0n, netProfit: profit, grossProfit: profit,
-        profitToken: weth, gasUsed: 100n, calldata: "0x12", scriptHex: "0x12",
+        profitToken: weth, gasUsed: 100n, calldata: input.calldata ?? "0x12", scriptHex: "0x12",
+        preProfitTokenBalance: 7n,
         ...(input.historical ? { sourceBlockEvidence: { executionMode: "source-block", source: { number: 100, hash, generation: 1 },
           repaymentVerified: true, conservationVerified: true, baseFeePerGas: "10" } } : {}) };
     } },
@@ -113,11 +119,19 @@ function atomicFixture(input: { rawPatch?: Record<string, unknown>; afterHash?: 
   });
   const run = () => maybeSubmitBlockScanAtomic({
     historicalReadOnly: input.historical,
+    walletAddress: input.wallet ? weth : undefined,
+    onHistoricalEv: input.onHistoricalEv,
     ...(input.historical ? { historicalExecutionMode: "source-block" as const } : {}),
-    config: { ...resolveBlockScanAtomicPolicy({ SEARCHER_EV_GATE: "1", SEARCHER_BRIBE_BPS: "5000" }),
+    config: { ...resolveBlockScanAtomicPolicy({ SEARCHER_EV_GATE: "1", SEARCHER_BRIBE_BPS: input.grossMode ? "9900" : "5000",
+      SEARCHER_BLOCKSCAN_PROFIT_MODE: input.grossMode ? "positive-gross-profit" : "positive-ev" }),
       dryRun: true, blockScanSubmit: false, finalVerifyFloorBps: 0n },
     provider: {
-      async send(method: string, params: unknown[]) { assert.equal(method, "eth_getBlockByNumber");
+      async send(method: string, params: unknown[]) {
+        if (method === "eth_getBalance" && input.wallet) {
+          assert.deepEqual(params, [weth.toLowerCase(), hash]);
+          return input.wallet();
+        }
+        assert.equal(method, "eth_getBlockByNumber");
         calls.push("raw:" + params[0]); rawReads++;
         return rawReads > 1 && input.afterHash ? { ...raw, hash: input.afterHash } : raw; },
       async getBlock(tag: number | "latest") { calls.push("fee:" + tag); return { ...parent, hash: input.afterHash ?? hash }; },
@@ -130,7 +144,7 @@ function atomicFixture(input: { rawPatch?: Record<string, unknown>; afterHash?: 
       profitToken: weth, netProfit: 100_000n, templateName: "ev-fixture" },
     bundleRouter: { async submit() { throw new Error("test must not submit"); } },
     submissionCoordinator: { offer() { throw new Error("test must not offer a submission"); } },
-    ring: "ev-fixture", protoRing: false, plans: 1, passDeadlineAtMs: Date.now() + 5000,
+    ring: "ev-fixture", protoRing: false, plans: 1, passDeadlineAtMs: Date.now() + (input.deadline ?? 5000),
     simRejects: new BlockScanSimRejectCache(), profitTokenValuation: scanned,
     signal: controller.signal, collectBlindAudit: true,
     strategyVersions: { strategy_view_version: "ev-fixture", blockscan_view_hash: hash },
@@ -190,4 +204,69 @@ test("historical production path uses its pinned header and a fresh combined sou
   try { assert.equal((await f.run()).decision, "blockscan_submit_disabled"); assert.equal(f.simulations(), 1);
     assert.deepEqual(f.calls, ["raw:0x64", "raw:0x64"]);
   } finally { f.close(); }
+});
+
+test("historical EV records the selected payment, and an unavailable wallet cannot pass", async () => {
+  const balance = 4_140_000_000_000_000n;
+  const calldata = buildRawExecuteCalldata(encodeCall(weth, new Uint8Array(4)));
+  const plan = planExecutionPayment({
+    profitToken: weth, rawSwapGasUsed: 100n, nextBaseFee: 10n, grossProfitWeth: 100_000n,
+    minNetProfitWei: 1n, walletBalance: balance, preWethBalance: 7n, executeCalldataHex: calldata,
+    nativeSweepSupported: false, fastV3SweepSupported: false, bribeBps: 5000n,
+  });
+  assert.equal(plan?.bribeMode, "gas-priority-fee");
+  for (const available of [true, false]) {
+    let observations = 0;
+    const f = atomicFixture({
+      historical: true, calldata,
+      wallet: async () => {
+        if (!available) throw new Error("no pinned balance");
+        return "0x" + balance.toString(16);
+      },
+      onHistoricalEv: ({ evaluation, bribePaymentMode, minGuardProfitWeth, paymentUnavailable }) => {
+        observations++;
+        assert.equal(paymentUnavailable, !available);
+        if (available) {
+          assert.equal(bribePaymentMode, plan.bribeMode);
+          assert.equal(minGuardProfitWeth, plan.wethPayment?.minGuardProfitWeth);
+          assert.equal(evaluation.gasUnits, plan.totalGasUsed);
+          assert.equal(evaluation.netEvWei, plan.expectedNetProfitWei);
+          assert.equal(evaluation.bidEth, plan.coinbaseBidWei);
+        }
+      },
+    });
+    try {
+      const result = await f.run();
+      assert.equal(result.audit?.ev.reason, available ? "ev_gate_pass" : "below_ev_gate");
+      assert.equal(observations, 1);
+      assert.equal(f.simulations(), 1);
+    } finally { f.close(); }
+  }
+});
+
+test("gross-mode replay considers positive EV with a guarded priority fee first", async () => {
+  let observations = 0;
+  const f = atomicFixture({
+    historical: true, grossMode: true, calldata: buildRawExecuteCalldata(encodeCall(weth, new Uint8Array(4))),
+    wallet: async () => "0xeb54c23f2c000",
+    onHistoricalEv: ({ evaluation, bribePaymentMode, minGuardProfitWeth }) => {
+      observations++;
+      assert.equal(bribePaymentMode, "gas-priority-fee");
+      assert.ok(minGuardProfitWeth && evaluation.netEvWei > 0n);
+    },
+  });
+  try {
+    assert.equal((await f.run()).audit?.ev.reason, "ev_gate_pass");
+    assert.equal(observations, 1);
+  } finally { f.close(); }
+});
+
+test("a pending wallet RPC cannot outlive the pass or delay a failed simulation", { timeout: 2000 }, async () => {
+  for (const simProfit of [100_000n, 0n]) {
+    const f = atomicFixture({ simProfit, wallet: () => new Promise(() => {}), deadline: 100 });
+    try {
+      if (simProfit === 0n) assert.equal((await f.run()).decision, "sim_revert");
+      else assert.equal((await f.run()).decision, "ev_or_submit_deadline");
+    } finally { f.close(); }
+  }
 });

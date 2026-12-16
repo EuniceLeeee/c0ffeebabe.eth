@@ -3,7 +3,7 @@ import type { ethers } from "ethers";
 import { computeSubmissionFees, resolveBribeGasBasis, BRIBE_WALLET_RESERVE } from "../../shared/submission-fees.js";
 import { computeBidEth } from "../ev-evaluator.js";
 import { createBundleRouter } from "../execution/bundle-router.js";
-import { buildSignedBackrunTx } from "../../submitter.js";
+import { buildSignedBackrunTx, DEFAULT_BUILDER_ENDPOINTS } from "../../submitter.js";
 import type { BuilderEvidence } from "../../shared/builder-observations.js";
 
 const gas = 100_000n, base = 1_000_000_000n, profit = 1_000_000_000_000_000n;
@@ -84,7 +84,7 @@ try {
     assert.equal(unsigned!.maxPriorityFeePerGas, next.priorityFee);
     assert.equal(unsigned!.maxFeePerGas, next.maxFeePerGas);
   }
-  assert.equal(signs, 3); assert.equal(reads, 3); assert.equal(sends, 11);
+  assert.equal(signs, 3); assert.equal(reads, 3); assert.equal(sends, 2 * DEFAULT_BUILDER_ENDPOINTS.length + 1);
   const feeRows = rows.filter(row => row.type === "submission_fee_parameters");
   assert.equal(feeRows.length, 3);
   for (const row of feeRows) {

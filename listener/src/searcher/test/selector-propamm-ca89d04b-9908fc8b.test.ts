@@ -402,7 +402,7 @@ test("0x9908fc8b IPropAMM pairList identity, oracle touch dependencies, and BotV
       assert.equal(decAmt, reqIn);
       assert.equal(decMin, 1n);
       assert.equal(decRec.toLowerCase(), EXECUTOR);
-      assert.equal(decDl, MaxUint256);
+      assert.equal(decDl, 4294967295n);
       poolDai = 0n;
       execWbtc += outWbtc;
       callOrder.push("swap");

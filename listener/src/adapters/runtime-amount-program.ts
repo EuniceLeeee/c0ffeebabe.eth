@@ -4,6 +4,8 @@ import type { ActionAdapter, ResolvedPlanNode } from "../types.js";
 import { assertExecutionRounding } from "../shared/executor/amount-rounding.js";
 
 const HEX_DATA_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
+const LOWER_ADDR_RE = /^0x[0-9a-f]{40}$/;
+const HEX_ADDR_RE = /^0x[0-9a-fA-F]{40}$/;
 function fastBytes(data: string | Uint8Array): Uint8Array {
   if (data instanceof Uint8Array) return data;
   if (typeof data === "string" && HEX_DATA_RE.test(data)) {
@@ -16,10 +18,21 @@ function cachedGetAddress(addr: string): string {
   const hit = checksumAddressCache.get(addr);
   if (hit !== undefined) return hit;
   const checksum = ethers.getAddress(addr);
-  if (checksumAddressCache.size >= 4096) checksumAddressCache.clear();
+  if (checksumAddressCache.size >= 32_768) checksumAddressCache.clear();
   checksumAddressCache.set(addr, checksum);
   checksumAddressCache.set(checksum, checksum);
   return checksum;
+}
+function isValidAbiAddress(addr: unknown): addr is string {
+  if (typeof addr !== "string") return false;
+  if (LOWER_ADDR_RE.test(addr)) return true;
+  if (!HEX_ADDR_RE.test(addr)) return false;
+  try {
+    cachedGetAddress(addr);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Bounded protocol-neutral register program. r0 is the current leg's input.
@@ -276,14 +289,11 @@ export type RuntimeSettlementRequest =
   | { readonly kind: "deferred-input"; readonly paymentProgram: string; readonly paymentAmount: bigint;
       readonly paymentInput?: "debt" };
 
-const settlementFlowTailCache = new Map<string, Uint8Array>();
-
 /** This route witness excludes its own diagnostic tags. The simulator also
  * checks the complete compiled execution input before trusting an envelope. */
-let flowScratchBuf = new Uint8Array(2048);
+let flowScratchBuf = Buffer.allocUnsafe(8192);
 
 function writeUint256BE(buf: Uint8Array, offset: number, value: bigint): void {
-  buf.fill(0, offset, offset + 32);
   let v = value;
   for (let i = 31; i >= 0 && v > 0n; i--) {
     buf[offset + i] = Number(v & 0xffn);
@@ -295,34 +305,60 @@ export function runtimeSettlementFlowHash(amount: bigint, minimumReturn: bigint,
   legs: readonly { tokenIn: string; tokenOut: string; program: string }[],
   keccakBytes: (bytes: Uint8Array) => string = ethers.keccak256): string {
   if (amount >= 0n && amount <= ethers.MaxUint256 && minimumReturn >= 0n && minimumReturn <= ethers.MaxUint256) {
-    let key = "";
-    for (let i = 0; i < legs.length; i++) {
-      const l = legs[i]!;
-      key += `${l.tokenIn.toLowerCase()}|${l.tokenOut.toLowerCase()}|${l.program.toLowerCase()};`;
+    const n = legs.length;
+    let valid = true;
+    let tuplesTotal = 0;
+    for (let i = 0; i < n; i++) {
+      const l = legs[i];
+      if (!l || !isValidAbiAddress(l.tokenIn) || !isValidAbiAddress(l.tokenOut) ||
+          typeof l.program !== "string" || !HEX_DATA_RE.test(l.program)) {
+        valid = false;
+        break;
+      }
+      const progByteLen = (l.program.length - 2) >>> 1;
+      const padded = (progByteLen + 31) & ~31;
+      tuplesTotal += 128 + padded;
+      if (tuplesTotal > 0x7fff_0000) {
+        valid = false;
+        break;
+      }
     }
-    let tail = settlementFlowTailCache.get(key);
-    if (!tail) {
-      const full = ethers.getBytes(ethers.AbiCoder.defaultAbiCoder().encode(
-        ["uint256", "uint256", "tuple(address tokenIn,address tokenOut,bytes program)[]"],
-        [0n, 0n, legs],
-      ));
-      tail = full.slice(64);
-      if (settlementFlowTailCache.size >= 4096) settlementFlowTailCache.clear();
-      settlementFlowTailCache.set(key, tail);
+    if (valid) {
+      const needed = 128 + n * 32 + tuplesTotal;
+      if (flowScratchBuf.length < needed) {
+        flowScratchBuf = Buffer.allocUnsafe(Math.max(needed, flowScratchBuf.length * 2));
+      }
+      flowScratchBuf.fill(0, 0, needed);
+      writeUint256BE(flowScratchBuf, 0, amount);
+      writeUint256BE(flowScratchBuf, 32, minimumReturn);
+      flowScratchBuf.writeUInt32BE(96, 64 + 28);
+      flowScratchBuf.writeUInt32BE(n >>> 0, 96 + 28);
+      let headPos = 128;
+      let bodyRel = n * 32;
+      let bodyPos = 128 + n * 32;
+      for (let i = 0; i < n; i++) {
+        const l = legs[i]!;
+        const progByteLen = (l.program.length - 2) >>> 1;
+        const padded = (progByteLen + 31) & ~31;
+        flowScratchBuf.writeUInt32BE(bodyRel >>> 0, headPos + 28);
+        flowScratchBuf.write(l.tokenIn.slice(2), bodyPos + 12, 20, "hex");
+        flowScratchBuf.write(l.tokenOut.slice(2), bodyPos + 44, 20, "hex");
+        flowScratchBuf.writeUInt32BE(96, bodyPos + 64 + 28);
+        flowScratchBuf.writeUInt32BE(progByteLen >>> 0, bodyPos + 96 + 28);
+        if (progByteLen > 0) {
+          flowScratchBuf.write(l.program.slice(2), bodyPos + 128, progByteLen, "hex");
+        }
+        headPos += 32;
+        bodyRel += 128 + padded;
+        bodyPos += 128 + padded;
+      }
+      return keccakBytes(flowScratchBuf.subarray(0, needed));
     }
-    const needed = 64 + tail.length;
-    if (flowScratchBuf.length < needed) {
-      flowScratchBuf = new Uint8Array(Math.max(needed, flowScratchBuf.length * 2));
-    }
-    writeUint256BE(flowScratchBuf, 0, amount);
-    writeUint256BE(flowScratchBuf, 32, minimumReturn);
-    flowScratchBuf.set(tail, 64);
-    return keccakBytes(flowScratchBuf.subarray(0, needed));
   }
-  return ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(
+  return keccakBytes(ethers.getBytes(ethers.AbiCoder.defaultAbiCoder().encode(
     ["uint256", "uint256", "tuple(address tokenIn,address tokenOut,bytes program)[]"],
     [amount, minimumReturn, legs],
-  ));
+  )));
 }
 interface CachedRuntimeFlowTemplate {
   readonly legs: readonly {

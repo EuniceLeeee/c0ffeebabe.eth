@@ -477,55 +477,38 @@ export function effectiveRestoredPoolOrigins(
     : undefined;
 }
 
-/**
- * Counts every direction that currently carries a valid positive quote in
- * `snapshot`, across both freshly quoted/credit `snapshot.rows` and untouched
- * carried/restored directions in `rankingState.byId` / `restoredPoolOrigins`.
- */
+/** Pricing for discovery. Ranking-only quotes never authorize execution or funding. */
+export function effectiveSearchPriceIds(
+  snapshot: EffectiveMidSnapshot,
+  edges: readonly TokenEdge[],
+): ReadonlySet<string> {
+  const ids = new Set<string>();
+  if (!snapshot.complete) return ids;
+  const ranked = effectiveHistoricalRankingById(snapshot, edges);
+  const restored = effectiveRestoredPoolOrigins(snapshot, edges);
+  for (const [id, row] of snapshot.rows) {
+    if (row.status === "quoted") {
+      if (positiveAmounts(row)) ids.add(id);
+    } else if (row.status === "missing-valuation") {
+      const origin = restored?.get(id);
+      if (positiveAmounts(ranked?.get(id)?.hint) || (origin?.status === "quoted" && positiveAmounts(origin))) {
+        ids.add(id);
+      }
+    }
+  }
+  return ids;
+}
+
+function positiveAmounts(row: Pick<EffectiveMidRow, "amountIn" | "amountOut"> | undefined): boolean {
+  return typeof row?.amountIn === "bigint" && row.amountIn > 0n &&
+    typeof row.amountOut === "bigint" && row.amountOut > 0n;
+}
+
 export function countEffectiveUsableQuotes(
   snapshot: EffectiveMidSnapshot,
   edges: readonly TokenEdge[],
 ): number {
-  const counted = new Set<string>();
-  for (const [edgeId, row] of snapshot.rows) {
-    if (
-      row.status === "quoted" &&
-      typeof row.amountIn === "bigint" &&
-      row.amountIn > 0n &&
-      typeof row.amountOut === "bigint" &&
-      row.amountOut > 0n
-    ) {
-      counted.add(edgeId);
-    }
-  }
-  const state = rankingState.get(snapshot);
-  if (state?.edges === edges) {
-    for (const [edgeId, entry] of state.byId) {
-      if (
-        entry.hint.amountIn > 0n &&
-        entry.hint.amountOut > 0n &&
-        snapshot.rows.get(edgeId)?.status === "missing-valuation"
-      ) {
-        counted.add(edgeId);
-      }
-    }
-  }
-  const origins = effectiveRestoredPoolOrigins(snapshot, edges);
-  if (origins) {
-    for (const [edgeId, row] of origins) {
-      if (
-        row.status === "quoted" &&
-        typeof row.amountIn === "bigint" &&
-        row.amountIn > 0n &&
-        typeof row.amountOut === "bigint" &&
-        row.amountOut > 0n &&
-        snapshot.rows.get(edgeId)?.status === "missing-valuation"
-      ) {
-        counted.add(edgeId);
-      }
-    }
-  }
-  return counted.size;
+  return effectiveSearchPriceIds(snapshot, edges).size;
 }
 
 // Native changes belong to the effective producer, not to a second table scan.
@@ -3371,6 +3354,53 @@ export function effectiveQuotedMembershipChanges(
   for (let i = 0; i < changes.removals.length; i++) {
     const id = changes.removals[i]!;
     if (previous.rows.get(id)?.status === "quoted") removed.push(id);
+  }
+  return { added, removed };
+}
+
+/** Both ledgers must belong to the same consecutive producer snapshots. In
+ * particular a dirty, unfunded hint can disappear with no change to its row. */
+export function effectiveSearchPriceDelta(
+  snapshot: EffectiveMidSnapshot,
+  previous: EffectiveMidSnapshot,
+  edges: readonly TokenEdge[],
+) {
+  const changes = nativeChanges.get(snapshot);
+  if (!changes || changes.previous.deref() !== previous || changes.edges !== edges ||
+      !snapshot.complete || !previous.complete || !Object.isFrozen(edges) ||
+      !graphEdgeIndexes.has(edges) || !ownedRows.has(previous.rows) || !ownedRows.has(snapshot.rows) ||
+      effectiveRestoredPoolOrigins(previous, edges)?.size || effectiveRestoredPoolOrigins(snapshot, edges)?.size) {
+    return undefined;
+  }
+  const prior = effectiveHistoricalRankingById(previous, edges);
+  const ranked = effectiveHistoricalRankingById(snapshot, edges);
+  const inspected = prior && effectiveHistoricalRankingDeltaSince(snapshot, edges, prior);
+  if (!prior || !ranked || !inspected) return undefined;
+  const ids = new Set(inspected);
+  for (const [id] of changes.updates) ids.add(id);
+  for (const id of changes.removals) ids.add(id);
+  return { ids, prior, ranked };
+}
+
+/** Radar follows the complete search table, including ranking-only transitions. */
+export function effectiveSearchPriceMembershipChanges(
+  snapshot: EffectiveMidSnapshot,
+  previous: EffectiveMidSnapshot,
+  edges: readonly TokenEdge[],
+): { readonly added: readonly string[]; readonly removed: readonly string[] } | undefined {
+  const delta = effectiveSearchPriceDelta(snapshot, previous, edges);
+  if (!delta) return undefined;
+  const added: string[] = [];
+  const removed: string[] = [];
+  for (const id of delta.ids) {
+    const before = previous.rows.get(id);
+    const after = snapshot.rows.get(id);
+    const wasQuoted = before?.status === "quoted" ? positiveAmounts(before)
+      : before?.status === "missing-valuation" && positiveAmounts(delta.prior.get(id)?.hint);
+    const isQuoted = after?.status === "quoted" ? positiveAmounts(after)
+      : after?.status === "missing-valuation" && positiveAmounts(delta.ranked.get(id)?.hint);
+    if (!wasQuoted && isQuoted) added.push(id);
+    else if (wasQuoted && !isQuoted) removed.push(id);
   }
   return { added, removed };
 }

@@ -320,6 +320,7 @@ export function createDryRunMonitor({ blockLimit, startedAtMs = Date.now(), onTa
   let catalogLine = null;
   let latestEffectiveMid = null;
   let pricePublication = null;
+  let searchPriceTable = null;
   let warmPasses = 0;
   let latestWarmPass = null;
   let startupAlchemyRpc = null;
@@ -357,6 +358,17 @@ export function createDryRunMonitor({ blockLimit, startedAtMs = Date.now(), onTa
         };
       } catch {
         // Ignore unparseable diagnostic lines.
+      }
+    }
+    if (line.startsWith('[searcher/search-price-table] {')) {
+      try {
+        const { sourceBlock, current, rankingOnly, searchable, incremental } = JSON.parse(line.slice(line.indexOf('{')));
+        if ([sourceBlock, current, rankingOnly, searchable].every(n => Number.isSafeInteger(n) && n >= 0)
+          && searchable === current + rankingOnly) {
+          searchPriceTable = { atMs: now, sourceBlock, current, rankingOnly, searchable, incremental };
+        }
+      } catch {
+        // Malformed diagnostics do not replace the last complete price table.
       }
     }
     if (line.startsWith('[searcher/sql-price-publication] {')) {
@@ -447,6 +459,7 @@ export function createDryRunMonitor({ blockLimit, startedAtMs = Date.now(), onTa
         catalogLoadedElapsedMs: catalogLoadedAtMs === null ? null : catalogLoadedAtMs - startedAtMs,
         catalogLine,
         latestEffectiveMid,
+        searchPriceTable,
         pricePublication,
         warmPasses,
         latestWarmPass,

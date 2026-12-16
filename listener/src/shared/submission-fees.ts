@@ -1,6 +1,9 @@
+import { ADDR } from "./constants/addresses.js";
 import { readFileSync } from "node:fs";
 import { positiveGrossProfitBid, resolveProfitMode, type ProfitMode } from "./profit-mode.js";
 import {
+  buildOptimalWethSweepCalldata,
+  buildWethProfitGuardCalldata,
   canAppendWethProfitGuard,
   canUseFastV3WethSweep,
   PRIORITY_FEE_GAS_VARIANCE_BUFFER,
@@ -185,7 +188,9 @@ export function selectOptimalWethBribeMode(input: {
   } = input;
   const effectiveWalletFloor = walletFloorWei > BRIBE_WALLET_RESERVE ? walletFloorWei : BRIBE_WALLET_RESERVE;
 
-  if (rawSwapGasUsed <= 0n || nextBaseFee <= 0n || grossProfitWeth <= 0n) {
+  if (rawSwapGasUsed <= 0n || nextBaseFee <= 0n || grossProfitWeth <= 0n || minNetProfitWei < 0n ||
+      grossProfitWeth >= 1n << 256n || (preWethBalance !== undefined &&
+      (preWethBalance < 0n || preWethBalance + grossProfitWeth >= 1n << 256n))) {
     return null;
   }
 
@@ -211,7 +216,7 @@ export function selectOptimalWethBribeMode(input: {
             paymentMode: "coinbase-transfer",
             expectedProfitEth: grossProfitWeth,
           });
-          optA = {
+          if (walletBalance >= cbFees.worstGasCostWei + effectiveWalletFloor) optA = {
             bribeMode: "coinbase-transfer",
             totalGasUsed,
             baseGasCostWei,
@@ -311,4 +316,117 @@ export function selectOptimalWethBribeMode(input: {
   if (optB) return optB;
   if (optA) return optA;
   return null;
+}
+
+export function cappedBribeWei(distributable: bigint, bribeBps: bigint, minimumNet: bigint): bigint {
+  if (distributable <= minimumNet) return 0n;
+  const ceiling = distributable - minimumNet;
+  const bid = (distributable * bribeBps) / 10_000n;
+  return bid < ceiling ? bid : ceiling;
+}
+
+export type WethPaymentInput = Omit<Parameters<typeof selectOptimalWethBribeMode>[0],
+  "computeBribeWei" | "gasVarianceBuffer"> & {
+  readonly bribeBps: bigint;
+  /** The actual simulation delta may exceed the haircut-adjusted EV valuation. */
+  readonly simulatedProfitWeth?: bigint;
+  readonly useRawEntry?: boolean;
+};
+
+export interface WethPaymentPlan extends OptimalWethBribeSelection {
+  readonly input: WethPaymentInput;
+}
+
+/** Single positive-EV policy for all lanes. Keep the pinned inputs for repricing a second target. */
+function planWethPayment(input: WethPaymentInput): WethPaymentPlan | null {
+  if (input.simulatedProfitWeth !== undefined && input.grossProfitWeth > input.simulatedProfitWeth) return null;
+  const selection = selectOptimalWethBribeMode({
+    ...input,
+    computeBribeWei: dist => cappedBribeWei(dist, input.bribeBps, input.minNetProfitWei),
+  });
+  return selection && Object.freeze({ ...selection, input: Object.freeze({ ...input }) });
+}
+
+/** Transport-neutral mapping from the approved plan to signer inputs. */
+export function paymentSigningParams(plan: WethPaymentPlan | undefined, fallback: {
+  bribeGasBasis: BribeGasBasis;
+  bribePaymentMode: BribePaymentMode;
+  nativeCoinbaseSweep: boolean;
+  fastV3SweepSupported: boolean;
+  preWethBalance: bigint | undefined;
+}) {
+  if (!plan) return fallback;
+  return {
+    wethPayment: plan,
+    bribeGasBasis: "measured-gas" as const,
+    bribePaymentMode: plan.bribeMode,
+    nativeCoinbaseSweep: plan.input.nativeSweepSupported,
+    fastV3SweepSupported: plan.input.fastV3SweepSupported,
+    preWethBalance: plan.input.preWethBalance,
+  };
+}
+
+/** A single encoding for preview and signing, including the exact EV-approved guard. */
+export function encodeWethPayment(plan: WethPaymentPlan, botvmAddress: string, ownerAddress: string) {
+  const { input } = plan;
+  if (plan.bribeMode === "gas-priority-fee") {
+    if (input.preWethBalance === undefined || plan.minGuardProfitWeth === undefined) {
+      throw new Error("missing approved WETH guard");
+    }
+    return buildWethProfitGuardCalldata({
+      executeCalldataHex: input.executeCalldataHex,
+      preWethBalance: input.preWethBalance,
+      minProfitWeth: plan.minGuardProfitWeth,
+    });
+  }
+  return buildOptimalWethSweepCalldata({
+    executeCalldataHex: input.executeCalldataHex, botvmAddress, ownerAddress, useRawEntry: input.useRawEntry,
+    grossProfitWeth: input.simulatedProfitWeth ?? input.grossProfitWeth,
+    bribeWei: plan.coinbaseBidWei, preWethBalance: input.preWethBalance,
+    nativeSweepSupported: input.nativeSweepSupported, fastV3SweepSupported: input.fastV3SweepSupported,
+  });
+}
+
+export type ExecutionPaymentInput = WethPaymentInput & { readonly profitToken: string };
+
+export interface ExecutionPayment {
+  readonly wethPayment?: WethPaymentPlan;
+  readonly bribeMode: BribePaymentMode;
+  readonly totalGasUsed: bigint;
+  readonly baseGasCostWei: bigint;
+  readonly coinbaseBidWei: bigint;
+  readonly expectedNetProfitWei: bigint;
+  readonly maxPriorityFeePerGas: bigint;
+}
+
+/** Takes a validated valuation and final gas observation. It never performs RPC or signs. */
+export function planExecutionPayment(input: ExecutionPaymentInput): ExecutionPayment | null {
+  if (input.bribeBps < 0n || input.bribeBps > 10_000n) throw new Error("invalid bribe bps");
+  if (input.rawSwapGasUsed <= 0n || input.nextBaseFee <= 0n || input.grossProfitWeth <= 0n ||
+      input.minNetProfitWei < 0n || (input.walletFloorWei ?? 0n) < 0n) return null;
+  if (input.profitToken.toLowerCase() === ADDR.WETH.toLowerCase()) {
+    const wethPayment = planWethPayment(input);
+    if (!wethPayment) return null;
+    const { bribeMode, totalGasUsed, baseGasCostWei, coinbaseBidWei, expectedNetProfitWei, maxPriorityFeePerGas } = wethPayment;
+    return { wethPayment, bribeMode, totalGasUsed, baseGasCostWei, coinbaseBidWei, expectedNetProfitWei, maxPriorityFeePerGas };
+  }
+  const { rawSwapGasUsed: totalGasUsed, nextBaseFee, grossProfitWeth, minNetProfitWei, walletBalance } = input;
+  const baseGasCostWei = totalGasUsed * nextBaseFee;
+  const bribeWei = cappedBribeWei(grossProfitWeth - baseGasCostWei, input.bribeBps, minNetProfitWei);
+  if (bribeWei <= 0n) return null;
+  try {
+    const fees = computeSubmissionFees({
+      measuredGasUsed: totalGasUsed, targetBaseFee: nextBaseFee, bribeWei, walletBalance,
+      basis: "measured-gas", paymentMode: "gas-priority-fee", expectedProfitEth: grossProfitWeth,
+    });
+    const expectedNetProfitWei = grossProfitWeth - baseGasCostWei - fees.estimatedBribeWei;
+    if (fees.priorityFee <= 0n || expectedNetProfitWei < minNetProfitWei ||
+        walletBalance < fees.worstGasCostWei + (input.walletFloorWei ?? BRIBE_WALLET_RESERVE)) return null;
+    return {
+      bribeMode: "gas-priority-fee", totalGasUsed, baseGasCostWei,
+      coinbaseBidWei: fees.estimatedBribeWei, expectedNetProfitWei, maxPriorityFeePerGas: fees.priorityFee,
+    };
+  } catch {
+    return null;
+  }
 }

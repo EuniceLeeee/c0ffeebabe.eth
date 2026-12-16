@@ -1,9 +1,9 @@
+import { readPinnedWalletBalance } from "../../shared/pinned-wallet-balance.js";
 import { ethers } from "ethers";
 import { ADDR } from "../../shared/constants/addresses.js";
-import { loadBotVmRuntimeCode } from "../../shared/executor/botvm-executor.js";
 import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
 import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
-import { BackrunOverlayGraph } from "../backrun/backrun-overlay-graph.js";
+import { BackrunOverlayGraph, type PublicOverlayQuote } from "../backrun/backrun-overlay-graph.js";
 import { BackrunRouteCompilerImpl } from "../backrun/backrun-route-compiler.js";
 import {
   parseHexQuantity,
@@ -19,6 +19,8 @@ import {
   type BackrunEvaluatedWave,
   type BackrunEvaluationReport,
   type BackrunRpcTransport,
+  type HistoricalPredecessor,
+  type HistoricalTargetHeader,
   type PublicBucketBOptions,
   type Round2ProbeMeasurement,
 } from "../backrun/victim-evaluator.js";
@@ -29,7 +31,7 @@ import type {
 } from "../orderflow/builder-state-stream-source.js";
 import { PinnedRethQuoteBackend } from "../pinned-reth-quote-backend.js";
 import type { TokenEdge } from "../planner/token-graph.js";
-import { EthSimulateV1Simulator } from "../simulator/eth-simulate-v1.js";
+import { buildSqlRuntimeRefreshBindings } from "../sql-edge-live-producer.js";
 import {
   computeStateDiffDigest,
   isPrecompileOrZeroAddress,
@@ -61,9 +63,13 @@ export interface BackrunVictimRuntimeOptions {
   readonly rpcUrl: string;
   readonly executorAddress: string;
   readonly ownerAddress: string;
-  /** Dry-run injects the local runtime code; live verifies the deployed code. */
+  /** Dedicated to a single CLI dry-run. Its simulator transport verifies every predecessor. */
+  readonly historicalReplay?: {
+    readonly simulatorUrl: string;
+    readonly victimHash: string;
+    readonly prefix: readonly HistoricalPredecessor[];
+  };
   readonly dryRun: boolean;
-  readonly preferRawEntry?: boolean;
   readonly rpcConcurrency?: number;
   readonly collector?: Pick<BackrunCollector, "recordBlockRevert" | "isKnownBlockRevert" | "getPendingSenderTx">;
   readonly standingMarkerPath?: string;
@@ -72,9 +78,30 @@ export interface BackrunVictimRuntimeOptions {
   readonly minSpreadBps?: number;
   readonly evalBudgetMs?: number;
   readonly round3bTailBudgetMs?: number;
-  readonly getOwnerAvailableEthWei?: () => bigint | null;
+  readonly getOwnerAvailableEthWei?: (hash: string) => bigint | null | Promise<bigint>;
   readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
   readonly log?: (line: string) => void;
+}
+
+export interface BackrunLatencyTimes {
+  readonly receivedAtMs: number;
+  readonly queuedAtMs: number;
+  readonly evalStartedAtMs: number;
+  readonly firstWaveReadyAtMs?: number;
+}
+
+/** Log after evaluation to keep logging off the first-wave dispatch path. */
+export function backrunLatencyFields(report: BackrunEvaluationReport, times: BackrunLatencyTimes): string {
+  const { receivedAtMs, queuedAtMs, evalStartedAtMs, firstWaveReadyAtMs } = times;
+  const d = report.diagnostics;
+  const t = report.timingsMs;
+  return ` receivedAtMs=${receivedAtMs} queuedAtMs=${queuedAtMs} evalStartedAtMs=${evalStartedAtMs}` +
+    ` queueMs=${evalStartedAtMs - queuedAtMs}` +
+    (firstWaveReadyAtMs !== undefined ? ` firstWaveReadyAtMs=${firstWaveReadyAtMs}` : "") +
+    (d?.coarseAmountsByCycle ? ` coarseCounts=${d.coarseAmountsByCycle.join(",")}` : "") +
+    (d?.coarseWinnerEnumRank !== undefined ? ` coarseWinnerRank=${d.coarseWinnerEnumRank}` : "") +
+    (t.round2MaxRpc !== undefined ? ` r2MaxRpc=${t.round2MaxRpc.toFixed(1)}ms` : "") +
+    (t.round3aMaxRpc !== undefined ? ` r3aMaxRpc=${t.round3aMaxRpc.toFixed(1)}ms` : "");
 }
 
 export interface PinnedOwnerHeadState {
@@ -88,6 +115,15 @@ export interface PinnedOwnerStateReader {
   latestCachedBalanceWei(): bigint | null;
 }
 
+/** All signing transports consume the same head-pinned owner state and deployment checker. */
+export function backrunSigningState(provider: ethers.JsonRpcProvider, reader: PinnedOwnerStateReader) {
+  return {
+    provider,
+    getOwnerBalanceWei: async (_address: string, hash?: string) => (await reader.read(hash)).balanceWei,
+    getOwnerNonce: async (_address: string, hash?: string) => (await reader.read(hash)).nonce,
+  };
+}
+
 /**
  * Deduplicates concurrent in-flight `eth_getBalance` + `eth_getTransactionCount` queries per
  * `(ownerAddress, headHash)` and freezes the returned snapshot so parallel waves / A+B buckets
@@ -98,15 +134,55 @@ export function createPinnedOwnerStateReader(input: {
   readonly ownerAddress: string;
   readonly getCurrentHead: () => BackrunBlockHeader | undefined;
   readonly maxCachedHeads?: number;
-}): PinnedOwnerStateReader {
+}): PinnedOwnerStateReader & { prefetch(headHash: string): void } {
   const ownerLower = input.ownerAddress.toLowerCase();
   const maxCached = Math.max(2, input.maxCachedHeads ?? 8);
   const cacheByHash = new Map<string, PinnedOwnerHeadState>();
-  const inFlightByTag = new Map<string, Promise<PinnedOwnerHeadState>>();
+  const inFlightByTag = new Map<string, { task: Promise<PinnedOwnerHeadState>; speculative: boolean }>();
   let latestBalanceWei: bigint | null = null;
+
+  const load = async (rpcTag: string, speculative: boolean): Promise<PinnedOwnerHeadState> => {
+    const cached = cacheByHash.get(rpcTag);
+    if (cached) return cached;
+    const pending = inFlightByTag.get(rpcTag);
+    if (pending) {
+      if (!speculative && pending.speculative) {
+        // A failed warm-up must still allow the ordinary on-demand read, once per hash.
+        return pending.task.catch(() => load(rpcTag, false));
+      }
+      return pending.task;
+    }
+    const task = Promise.all([
+      rpcTag === "latest"
+        ? input.provider.send("eth_getBalance", [ownerLower, rpcTag])
+        : readPinnedWalletBalance(input.provider, ownerLower, rpcTag),
+      input.provider.send("eth_getTransactionCount", [ownerLower, rpcTag]),
+    ]).then(([balance, nonce]) => {
+      const snap = Object.freeze({
+        headHash: rpcTag === "latest" ? "" : rpcTag,
+        balanceWei: BigInt(balance),
+        nonce: Number(BigInt(nonce)),
+      });
+      if (snap.headHash) {
+        cacheByHash.set(snap.headHash, snap);
+        while (cacheByHash.size > maxCached) {
+          cacheByHash.delete(cacheByHash.keys().next().value!);
+        }
+      }
+      return snap;
+    }).finally(() => {
+      inFlightByTag.delete(rpcTag);
+    });
+    inFlightByTag.set(rpcTag, { task, speculative });
+    return task;
+  };
 
   return {
     latestCachedBalanceWei: () => latestBalanceWei,
+    prefetch(headHash) {
+      if (!/^0x[0-9a-fA-F]{64}$/.test(headHash)) return;
+      void load(headHash.toLowerCase(), true).catch(() => {});
+    },
     async read(pinnedHeadHash?: string): Promise<PinnedOwnerHeadState> {
       const normalizedPin =
         pinnedHeadHash && /^0x[0-9a-fA-F]{64}$/.test(pinnedHeadHash)
@@ -114,41 +190,12 @@ export function createPinnedOwnerStateReader(input: {
           : undefined;
       const head = input.getCurrentHead();
       const targetHash = normalizedPin ?? (head ? head.hash.toLowerCase() : undefined);
-      if (targetHash) {
-        const hit = cacheByHash.get(targetHash);
-        if (hit) return hit;
+      const snap = await load(targetHash ?? "latest", false);
+      // Speculative or out-of-order responses must not change the evaluator's balance.
+      if (!targetHash || targetHash === input.getCurrentHead()?.hash.toLowerCase()) {
+        latestBalanceWei = snap.balanceWei;
       }
-      const rpcTag = targetHash ?? "latest";
-      const existing = inFlightByTag.get(rpcTag);
-      if (existing) return existing;
-
-      const task = Promise.all([
-        input.provider.send("eth_getBalance", [ownerLower, rpcTag]),
-        input.provider.send("eth_getTransactionCount", [ownerLower, rpcTag]),
-      ])
-        .then(([balance, nonce]) => {
-          const snap: PinnedOwnerHeadState = Object.freeze({
-            headHash: targetHash ?? "",
-            balanceWei: BigInt(balance),
-            nonce: Number(BigInt(nonce)),
-          });
-          latestBalanceWei = snap.balanceWei;
-          if (targetHash) {
-            cacheByHash.set(targetHash, snap);
-            while (cacheByHash.size > maxCached) {
-              const oldest = cacheByHash.keys().next().value;
-              if (oldest === undefined) break;
-              cacheByHash.delete(oldest);
-            }
-          }
-          return snap;
-        })
-        .finally(() => {
-          inFlightByTag.delete(rpcTag);
-        });
-
-      inFlightByTag.set(rpcTag, task);
-      return task;
+      return snap;
     },
   };
 }
@@ -640,6 +687,7 @@ export interface BackrunVictimRuntime {
     readonly minedTxHashes?: ReadonlySet<string>;
     readonly skipSenderNonceCheck?: boolean;
     readonly blockPrefixTxs?: readonly BackrunPendingTxEvent[];
+    readonly targetBlockOverrides?: HistoricalTargetHeader;
     readonly evalBudgetMs?: number;
     readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<unknown> | unknown;
     readonly publicBucketB?: PublicBucketBOptions;
@@ -658,6 +706,7 @@ export interface BackrunVictimRuntime {
   };
   /** Evaluates a 0-victim builder state-stream update (`prefixCalls = []`, `stateDiff` overlay). */
   evaluateStateOverride(input: {
+    readonly publicQuotes?: readonly PublicOverlayQuote[];
     readonly streamName: string;
     readonly snapshotSeq: number;
     readonly head?: BackrunBlockHeader;
@@ -760,6 +809,37 @@ export async function readBackrunHeader(
   return parseHeader(res.result as Record<string, unknown>);
 }
 
+export function buildVerifiedCallTargetIndex(
+  producer: Pick<LiveBlockScanRuntime["sqlProducer"], "sqlEdges" | "touchBindings">,
+): ReadonlyMap<string, readonly string[]> {
+  const byAddress = new Map<string, Set<string>>();
+  const add = (raw: string, id: string) => {
+    const addr = raw.toLowerCase();
+    if (!/^0x[0-9a-f]{40}$/.test(addr) || addr === ADDR.WETH.toLowerCase() ||
+        isPrecompileOrZeroAddress(addr) || producer.touchBindings?.quarantinedEdgeKeys.has(id)) return;
+    const ids = byAddress.get(addr) ?? new Set<string>();
+    ids.add(id);
+    byAddress.set(addr, ids);
+  };
+  for (const [id, touches] of producer.touchBindings?.sqlExtraPoolTouches ?? []) {
+    for (const t of touches) {
+      const on = t.activity?.on;
+      if (t.poolId == null && on?.includes("call-target") && (on.includes("oracle") || on.every(k => k === "call-target"))) {
+        add(t.poolAddress, id);
+      }
+    }
+  }
+  const edges = producer.sqlEdges ?? [];
+  const { sqlPoolActivity } = buildSqlRuntimeRefreshBindings({ edges });
+  for (const edge of edges) {
+    const on = sqlPoolActivity.get(edge.candidateInstanceKey)?.on;
+    if (edge.poolId === null && on?.includes("oracle") && on.includes("call-target")) {
+      add(edge.poolAddress, edge.candidateInstanceKey);
+    }
+  }
+  return new Map([...byAddress].map(([addr, ids]) => [addr, Object.freeze([...ids])]));
+}
+
 export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOptions): Promise<BackrunVictimRuntime> {
   const { runtime } = options;
   const log = options.log ?? ((line: string) => console.log(`[searcher/backrun] ${line}`));
@@ -769,21 +849,14 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
   const executorAddress = options.executorAddress.toLowerCase();
   const ownerAddress = options.ownerAddress.toLowerCase();
 
-  // Prefer the deployed executor bytecode so simulation matches the live opcodes.
-  const deployed = await options.provider.getCode(executorAddress).catch(() => "0x");
-  const runtimeCodeImage = typeof deployed === "string" && deployed.length > 200
-    ? Object.freeze({ code: deployed.toLowerCase(), keccak256: ethers.keccak256(deployed.toLowerCase()) })
-    : loadBotVmRuntimeCode(ownerAddress);
-  const preferRawEntry = options.preferRawEntry ?? true;
-  const simulator = new EthSimulateV1Simulator(
-    options.rpcUrl,
-    executorAddress,
-    ownerAddress,
-    options.dryRun ? runtimeCodeImage : undefined,
-    preferRawEntry,
-    options.dryRun ? undefined : runtimeCodeImage,
-    { solverBatchProbe: true, staticLowering: true },
-  );
+  const core = runtime.executionCore;
+  if (core.executor.toLowerCase() !== executorAddress || core.owner.toLowerCase() !== ownerAddress) {
+    throw new Error("backrun execution identity differs from pricing runtime");
+  }
+  const replay = options.historicalReplay;
+  if (replay && !options.dryRun) throw new Error("historical replay requires dry-run");
+  const simulator = core.createSimulator(replay?.simulatorUrl);
+  const preferRawEntry = core.rawEntry;
 
   const graph = new BackrunOverlayGraph({ hopTokensPerStep: 0 });
   const normalizeStreamCacheKey = (streamName?: string): string =>
@@ -819,9 +892,10 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     getFundingSession: () => fundingSession,
     getLegSession: (edge) => legSessions?.sessions.sessionFor(edge),
     prepareLegIds: async (ids) => {
-      if (!legSessions) return;
-      await legSessions.sessions.prepareQuote(ids);
-      for (const id of ids) preparedStrictIds.add(id);
+      const current = legSessions;
+      if (!current) return;
+      await current.sessions.prepareQuote(ids);
+      if (legSessions === current) for (const id of ids) preparedStrictIds.add(id);
     },
     isFastLegReady: (id) => trialIds.has(id) || preparedStrictIds.has(id),
     simulator,
@@ -830,7 +904,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     },
     executorAddress,
     ownerAddress,
-    executorRuntimeCode: runtimeCodeImage.code,
+    executorRuntimeCode: core.code,
     preferRawEntry,
     get supportedFundingTokens() {
       return supportedFundingTokens;
@@ -950,7 +1024,9 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
   };
 
   const applyPricingSnapshot = (snapshot: BlockScanStateSnapshot): void => {
+    const started = performance.now();
     const result = graph.applyPricing(snapshot);
+    const projectionMs = performance.now() - started;
     if (result.mode === "initial" || result.mode === "rebuild") {
       tokenEdgeById = new Map(graph.tokenEdgeIndex());
       compiler.clearCaches();
@@ -975,11 +1051,10 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
           authorityRefreshInFlight = undefined;
         });
     }
-    if (result.mode !== "unchanged") {
-      schedulePrewarm();
-      log(`overlay ${result.mode} block=${result.sourceBlock} applied=${result.applied} removed=${result.removed} ` +
-        `quoted=${graph.quotedEdgeCount} historical=${graph.historicalEdgeCount}`);
-    }
+    if (result.mode !== "unchanged") schedulePrewarm();
+    log(`overlay ${result.mode} block=${result.sourceBlock} applied=${result.applied} removed=${result.removed} ` +
+      `quoted=${graph.quotedEdgeCount} historical=${graph.historicalEdgeCount} ` +
+      `current=${graph.quotedEdgeCount - graph.historicalEdgeCount} projectionMs=${projectionMs.toFixed(2)}`);
   };
 
   const initial = runtime.latestPricingSnapshot();
@@ -1049,31 +1124,45 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
   if (initial?.effectiveMids?.complete) onPricing(initial);
 
   const root = runtime.strictRuntimeRoot();
+  const wethLower = ADDR.WETH.toLowerCase();
+  // SQL inputs are sealed at runtime creation. Pricing publications replace quotes
+  // and graph slots only. Eligibility is checked against the current graph below.
+  const verifiedCallTargetEdgesByAddr = buildVerifiedCallTargetIndex(runtime.sqlProducer);
+
   const evaluatorFor = (evalBudgetMs?: number) => new VictimOverlayEvaluator({
     rpc,
     graph,
-    classifyVictimLogs: (logs, source) => classifyVictimLogs({
+    classifyVictimLogs: (logs, source, meta) => classifyVictimLogs({
       resolver: root.resolveBlockTouchedStateKeys,
       source,
       logs,
+      victimCallTarget: meta?.callTarget,
+      victimSender: meta?.sender,
+      resolveCallTargetEdges: (targetAddr) => verifiedCallTargetEdgesByAddr.get(targetAddr) ?? [],
       isRoutable: (id) => {
         const e = graph.getEdge(id);
         return e !== undefined && e.conversion && graph.getQuote(id) !== undefined;
       },
+      isWakeableViaCallTarget: (id) => {
+        const e = graph.getEdge(id);
+        return e !== undefined && e.conversion && e.tokenEdge.target.toLowerCase() !== wethLower;
+      },
       isNonPriceImpactEdge: (id) =>
-        graph.getEdge(id)?.tokenEdge.target.toLowerCase() === ADDR.WETH.toLowerCase(),
+        graph.getEdge(id)?.tokenEdge.target.toLowerCase() === wethLower,
     }),
     standingMarkerPath,
     ...(options.collector ? { collector: options.collector } : {}),
     routeCompiler: compiler,
+    ...core.backrun,
     ...(options.bribeBps !== undefined ? { bribeBps: options.bribeBps } : {}),
     ...(options.minNetProfitWei !== undefined ? { minNetProfitWei: options.minNetProfitWei } : {}),
     // One hop limit for every trigger mode and every route kind (swap or credit).
     maxHops: runtime.enumerationMaxHops,
     ...(options.minSpreadBps !== undefined ? { minSpreadBps: options.minSpreadBps } : {}),
-    evalBudgetMs: evalBudgetMs ?? options.evalBudgetMs ?? 450,
+    evalBudgetMs: evalBudgetMs ?? options.evalBudgetMs ?? core.backrun.evalBudgetMs,
     ...(options.round3bTailBudgetMs !== undefined ? { round3bTailBudgetMs: options.round3bTailBudgetMs } : {}),
-    ...(options.getOwnerAvailableEthWei ? { getOwnerAvailableEthWei: options.getOwnerAvailableEthWei } : {}),
+    getOwnerAvailableEthWei: options.getOwnerAvailableEthWei ??
+      (hash => readPinnedWalletBalance(options.provider, ownerAddress, hash)),
     ...(options.onWaveReady ? { onWaveReady: options.onWaveReady } : {}),
     ...(runtime.claimEnabled && runtime.evaluateClaimsForSnapshot
       ? {
@@ -1272,12 +1361,17 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       if (!evalHead) throw new Error("backrun overlay has no published head yet");
       if (authorityRefreshInFlight && !fundingSession) await authorityRefreshInFlight;
       const evaluator = input.evalBudgetMs !== undefined ? evaluatorFor(input.evalBudgetMs) : defaultEvaluator;
+      if (replay && (input.tx.source !== "historical-replay" || input.tx.hash !== replay.victimHash)) {
+        throw new Error("historical victim identity mismatch");
+      }
       return evaluator.evaluate({
+        ...(replay ? { historicalPrefix: replay.prefix } : {}),
         tx: input.tx,
         head: evalHead,
         ...(input.minedTxHashes ? { minedTxHashes: input.minedTxHashes } : {}),
         ...(input.skipSenderNonceCheck ? { skipSenderNonceCheck: true } : {}),
         ...(input.blockPrefixTxs ? { blockPrefixTxs: input.blockPrefixTxs } : {}),
+        ...(input.targetBlockOverrides ? { targetBlockOverrides: input.targetBlockOverrides } : {}),
         ...(input.onWaveReady ? { onWaveReady: input.onWaveReady } : {}),
         ...(input.publicBucketB ? { publicBucketB: input.publicBucketB } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
@@ -1293,6 +1387,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       const evaluator = input.evalBudgetMs !== undefined ? evaluatorFor(input.evalBudgetMs) : defaultEvaluator;
       return evaluator.evaluateStateOverride({
         streamName: input.streamName,
+        publicQuotes: input.publicQuotes,
         snapshotSeq: input.snapshotSeq,
         head: evalHead,
         stateDiff: input.stateDiff,
@@ -1429,7 +1524,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
 }
 
 
-/** Historical victim: the transaction plus the successful transactions before it in its block. */
+/** Preserve mined order, creations and receipt evidence for same-block predecessors. */
 export async function loadHistoricalVictim(
   rpc: BackrunRpcTransport,
   txHash: string,
@@ -1439,7 +1534,9 @@ export async function loadHistoricalVictim(
   readonly minedBlock: number;
   readonly txIndex: number;
   readonly parentHead: BackrunBlockHeader;
-  readonly blockPrefixTxs: readonly BackrunPendingTxEvent[];
+  readonly blockPrefixTxs: readonly HistoricalPredecessor[];
+  readonly prefixComplete: boolean;
+  readonly targetBlockOverrides: HistoricalTargetHeader;
   readonly skippedRevertedPrefixTxs: number;
   readonly truncatedPrefixTxs: number;
 }> {
@@ -1459,32 +1556,68 @@ export async function loadHistoricalVictim(
     { jsonrpc: "2.0", id: 1, method: "eth_getBlockByNumber", params: [toHexQuantity(minedBlock), true] },
     { jsonrpc: "2.0", id: 2, method: "eth_getBlockReceipts", params: [toHexQuantity(minedBlock)] },
   ]);
-  const blockTxs = (blockRes?.result as { transactions?: Array<Record<string, unknown>> } | undefined)?.transactions ?? [];
+  if (blockRes?.error || receiptsRes?.error || !blockRes?.result || !Array.isArray(receiptsRes?.result)) {
+    throw new Error("historical block or receipt RPC failed");
+  }
+  const rawBlock = (blockRes?.result as Record<string, unknown> | undefined) ?? {};
+  const blockTxs = (rawBlock.transactions as Array<Record<string, unknown>> | undefined) ?? [];
+  const blockHash = String(rawBlock.hash).toLowerCase();
+  if (!Array.isArray(blockTxs) || String(blockTxs[txIndex]?.hash).toLowerCase() !== tx.hash ||
+      !/^0x[0-9a-f]{64}$/.test(blockHash) || parentHead.number !== minedBlock - 1 ||
+      parseHexQuantity(String(rawBlock.number)) !== BigInt(minedBlock) ||
+      String(rawBlock.parentHash).toLowerCase() !== parentHead.hash ||
+      String(raw.blockHash).toLowerCase() !== blockHash || tx.hash !== txHash.toLowerCase()) {
+    throw new Error("historical victim block identity mismatch");
+  }
+  const blockGasLimit = parseHexQuantity(typeof rawBlock.gasLimit === "string" ? rawBlock.gasLimit : undefined);
+  const blockTimestampQty = parseHexQuantity(typeof rawBlock.timestamp === "string" ? rawBlock.timestamp : undefined);
+  const blockBaseFeeQty = parseHexQuantity(
+    typeof rawBlock.baseFeePerGas === "string" ? rawBlock.baseFeePerGas : undefined,
+  );
+  const blockMiner =
+    typeof rawBlock.miner === "string" && /^0x[0-9a-fA-F]{40}$/.test(rawBlock.miner)
+      ? rawBlock.miner.toLowerCase()
+      : undefined;
+  const blockPrevRandao =
+    typeof rawBlock.mixHash === "string" && /^0x[0-9a-fA-F]{64}$/.test(rawBlock.mixHash)
+      ? rawBlock.mixHash.toLowerCase()
+      : undefined;
+  const targetBlockOverrides = {
+    ...(blockGasLimit !== null ? { gasLimit: blockGasLimit } : {}),
+    ...(blockTimestampQty !== null ? { timestamp: Number(blockTimestampQty) } : {}),
+    ...(blockBaseFeeQty !== null ? { baseFeePerGas: blockBaseFeeQty } : {}),
+    ...(blockMiner ? { feeRecipient: blockMiner } : {}),
+    ...(blockPrevRandao ? { prevRandao: blockPrevRandao } : {}),
+  };
   const receipts = (receiptsRes?.result as Array<Record<string, unknown>> | undefined) ?? [];
-  const statusByHash = new Map<string, string>();
+  const statusByHash = new Map<string, "0x0" | "0x1" | null>();
   for (const r of receipts) {
-    if (typeof r.transactionHash === "string") statusByHash.set(r.transactionHash.toLowerCase(), String(r.status));
+    if (typeof r.transactionHash !== "string") continue;
+    const hash = r.transactionHash.toLowerCase();
+    const receiptIndex = Number(parseHexQuantity(String(r.transactionIndex)) ?? -1n);
+    const valid = !statusByHash.has(hash) && String(r.blockHash).toLowerCase() === blockHash &&
+      String(blockTxs[receiptIndex]?.hash).toLowerCase() === hash;
+    statusByHash.set(hash, valid && (r.status === "0x0" || r.status === "0x1") ? r.status : null);
   }
-  const maxPrefix = opts.maxBlockPrefixTxs ?? 400;
-  const prefix: BackrunPendingTxEvent[] = [];
-  let skippedRevertedPrefixTxs = 0;
-  for (const btx of blockTxs.slice(0, txIndex)) {
-    const hash = String(btx.hash ?? "").toLowerCase();
-    if (statusByHash.get(hash) !== "0x1" || typeof btx.to !== "string") {
-      skippedRevertedPrefixTxs++;
-      continue;
-    }
-    prefix.push(pendingTxFromRpc(btx));
-  }
-  const truncatedPrefixTxs = Math.max(0, prefix.length - maxPrefix);
+  const maxPrefix = opts.maxBlockPrefixTxs ?? txIndex;
+  if (!Number.isSafeInteger(maxPrefix) || maxPrefix < 0) throw new Error("invalid historical prefix limit");
+  const prefix = blockTxs.slice(0, Math.min(txIndex, maxPrefix)).map((btx, index): HistoricalPredecessor => {
+    const pending = pendingTxFromRpc(btx);
+    const transactionIndex = Number(parseHexQuantity(String(btx.transactionIndex)) ?? -1n);
+    // Never treat the generic pending decoder's defaults as mined evidence.
+    const valid = transactionIndex === index && String(btx.blockHash).toLowerCase() === blockHash &&
+      /^0x[0-9a-f]{64}$/.test(pending.hash) && /^0x[0-9a-f]{40}$/.test(pending.from) &&
+      (btx.to === null || (pending.to !== null && /^0x[0-9a-f]{40}$/.test(pending.to))) &&
+      typeof (btx.input ?? btx.data) === "string" && /^0x(?:[0-9a-f]{2})*$/i.test(pending.data) &&
+      [btx.type, btx.nonce, btx.gas, btx.value, btx.gasPrice ?? btx.maxFeePerGas]
+        .every(field => typeof field === "string" && parseHexQuantity(field) !== null);
+    return { ...pending, transactionIndex, receiptStatus: valid ? statusByHash.get(pending.hash) ?? null : null };
+  });
   return {
-    tx,
-    minedBlock,
-    txIndex,
-    parentHead,
-    blockPrefixTxs: truncatedPrefixTxs > 0 ? prefix.slice(prefix.length - maxPrefix) : prefix,
-    skippedRevertedPrefixTxs,
-    truncatedPrefixTxs,
+    tx, minedBlock, txIndex, parentHead, blockPrefixTxs: prefix, targetBlockOverrides,
+    prefixComplete: prefix.length === txIndex && prefix.every(p => p.receiptStatus !== null),
+    skippedRevertedPrefixTxs: 0,
+    truncatedPrefixTxs: txIndex - prefix.length,
   };
 }
 
@@ -1508,6 +1641,7 @@ export function pendingTxFromRpc(raw: Record<string, unknown>): BackrunPendingTx
     ...(Array.isArray(raw.authorizationList)
       ? { authorizationList: raw.authorizationList as BackrunPendingTxEvent["authorizationList"] }
       : {}),
+    ...(typeof raw.maxFeePerBlobGas === "string" ? { maxFeePerBlobGas: raw.maxFeePerBlobGas } : {}),
     ...(Array.isArray(raw.blobVersionedHashes) && raw.blobVersionedHashes.length > 0
       ? { blobVersionedHashes: raw.blobVersionedHashes as readonly string[] }
       : {}),

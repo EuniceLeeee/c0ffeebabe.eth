@@ -1,4 +1,5 @@
 import { Interface, MaxUint256 } from "ethers";
+import { bytesToHex } from "../compiler/encoder.js";
 import type { ResolvedPlanNode } from "../types/plan.js";
 import { supportsBotVmV3FastOpcodes } from "../coinbase-bribe.js";
 import {
@@ -33,10 +34,6 @@ export interface LoweredBotVmCandidate {
   readonly label: string;
   readonly bypassedMorpho: boolean;
   readonly usedV3Opcodes: boolean;
-}
-
-function bytesToHex(bytes: Uint8Array): string {
-  return "0x" + Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("hex");
 }
 
 /**

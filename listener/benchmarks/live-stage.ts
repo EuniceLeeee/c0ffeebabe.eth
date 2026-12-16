@@ -19,7 +19,7 @@ import { assertIssuedPreparedFamilyInstance, type PreparedFamilyInstance } from 
 import { familyId } from "../src/searcher/venues/adapter-family-identifiers.js";
 import { StrictReadyGraphViewCoordinator } from "../src/searcher/strict-ready-graph-view.js";
 import { createBlockScanPriceRuntime, createLiveSourceSimulationFactory, resolveBlockScanCoreConfig,
-  resolveBlockScanLiveStageSettings, createBlockScanLiveAmountSelectorFactory } from "../src/searcher/main.js";
+  resolveBlockScanLiveStageSettings, resolveBlockScanAtomicPolicy } from "../src/searcher/main.js";
 import { BlockScanActivityPrefetch } from "../src/searcher/blockscan-activity-prefetch.js";
 import { readBlockTouchedStateKeys } from "../src/searcher/blockscan-touched-state.js";
 import { readBlockScanObservedHeader, type BlockScanObservedHeader } from "../src/searcher/blockscan-observed-header.js";
@@ -30,7 +30,9 @@ import { TemplatePlanner } from "../src/searcher/planner/planner.js";
 import { AnvilSolver } from "../src/searcher/solver/solver.js";
 import { AnvilStateBackend } from "../src/shared/state/state-backend.js";
 import { BotVMSimulator } from "../src/searcher/simulator/botvm-simulator.js";
-import { EthSimulateV1Simulator } from "../src/searcher/simulator/eth-simulate-v1.js";
+import { createExecutionCore } from "../src/searcher/execution/execution-core.js";
+import { PRODUCTION_EXECUTION_SETTINGS } from "../src/searcher/production-startup-package.mjs";
+import { loadBotVmRuntimeCode } from "../src/shared/executor/botvm-executor.js";
 import { resolveBlockScanFinalSimulationMethod } from "../src/searcher/blockscan-final-simulation-method.js";
 import { BlockScanSimRejectCache } from "../src/searcher/blockscan-sim-reject-cache.js";
 import { blockScanRouteId } from "../src/searcher/blockscan-route-identity.js";
@@ -307,7 +309,8 @@ function readEnvironment(path?: string): NodeJS.ProcessEnv {
     const m = line.match(/^(?:export\s+)?([A-Z0-9_]+)=(.*)$/);
     if (m && publicKeys.has(m[1]!)) env[m[1]!] = m[2]!.trim().replace(/^(['"])(.*)\1$/, "$2");
   }
-  return { ...env, ...process.env };
+  return { ...PRODUCTION_EXECUTION_SETTINGS, ...env, ...process.env,
+    SEARCHER_DRY_RUN: "1", SEARCHER_SUBMIT: "0", SEARCHER_BLOCKSCAN_SUBMIT: "0" };
 }
 
 export function assertEffectivePublication(snapshot: AdapterRuntimeSnapshot, latest: unknown, head: Head) {
@@ -470,24 +473,43 @@ export async function runLiveStageBenchmark(stage: LiveBenchmarkStage, argv = pr
         const chainId: bigint = (await provider.getNetwork()).chainId;
         assert.equal(chainId, 1n, "mainnet Ready requires Ethereum chain ID 1");
         let lastPublicationKind: string | undefined;
+        const rejects = new BlockScanSimRejectCache();
         const prices = createBlockScanPriceRuntime({ provider, rpcUrl, ...identity, strictRuntimeRoot: root, blockScanRuntimeAbort: abort,
+          isPoolSimRejected: rejects.poolPredicate(), fixedEffectiveWethInput: settings.fixedEffectiveWethInput,
           blockScanRethTransportScheduler: scheduler, blockScanCfg: cfg, recordPricing: p => { lastPublicationKind = p.kind; } });
         const sourceFactory = createLiveSourceSimulationFactory({ rpcUrl, chainId: Number(chainId), executablePath,
-          timeoutMs: settings.sourceSimulationTimeoutMs, runtimeAbort: abort, onFatal: () => abort.abort(new Error("strict simulation source failure")), executorRuntimeCode });
+          timeoutMs: settings.sourceSimulationTimeoutMs, runtimeAbort: abort, onFatal: () => abort.abort(new Error("strict simulation source failure")),
+          executorRuntimeCode, allowExecutorCodeOverride: executorRuntimeCode !== undefined });
         let observedHeader: BlockScanObservedHeader | undefined;
-        const planner = new TemplatePlanner(), rejects = new BlockScanSimRejectCache();
+        const planner = new TemplatePlanner();
         planner.setGraph([...graph]);
         planner.setProfitTokenValuation(DEFAULT_PROFIT_TOKEN_VALUATION);
         planner.setMaxCandidates(Number(env.SEARCHER_MAX_CANDIDATES ?? "20"));
         planner.setMaxRotationsPerPath(Number(env.SEARCHER_MAX_ROTATIONS_PER_PATH ?? "3"));
         let amountEvents: Array<Record<string, unknown>> = [], solvedInputs: Array<Record<string, unknown>> = [];
         let diagnostic: LiveDiagnostic | undefined;
+        // Only the sizing benchmark can reach the simulator. Verify its pinned
+        // executor during setup, outside the timed stage.
+        let executorCode = executorRuntimeCode?.code ?? "0x";
+        if (stage === "sim-amount" && !executorRuntimeCode) {
+          executorCode = await provider.send("eth_getCode", [executor, { blockHash: heads[0]!.hash, requireCanonical: true }]);
+          assert(executorCode !== "0x", "sizing requires executor code at the first head");
+          if (env.SEARCHER_BOTVM_RAW_ENTRY === "1") {
+            assert.equal(ethers.keccak256(executorCode), loadBotVmRuntimeCode(owner).keccak256, "unverified raw entry");
+          }
+        }
+        const core = createExecutionCore({ env, dryRun: true, rpcUrl, executor, owner, executorCode, override: executorRuntimeCode });
+        const simulator = Object.assign(core.createSimulator(), { concurrency: settings.finalSimulationConcurrency });
+        const execution = core.blockScan({
+          policy: resolveBlockScanAtomicPolicy(env, cfg.maxHops), simulator, settings, simRejects: rejects,
+          record: ({ source, workerIndex, event }) => {
+            amountEvents.push({ ...event, sourceBlock: source.number, generation: source.generation, workerIndex });
+          },
+        });
         loop = new BlockScanRuntimeLoop({ enabled: true, blockScanConfig: cfg,
           diagnosticForHead: () => diagnostic,
           executionWorkers: [{ state, solver: new AnvilSolver(), simulator: new BotVMSimulator(state, executor, owner) }],
-          finalSimulationWorkers: [], directFinalSimulation: Object.assign(new EthSimulateV1Simulator(rpcUrl, executor, owner, executorRuntimeCode), { concurrency: settings.finalSimulationConcurrency }),
-          amountSelectorFactory: createBlockScanLiveAmountSelectorFactory({ executor, quoteConcurrency: search.quoteConcurrency,
-            record: ({ source, workerIndex, event }) => { amountEvents.push({ ...event, sourceBlock: source.number, generation: source.generation, workerIndex }); } }),
+          finalSimulationWorkers: [], directFinalSimulation: simulator, ...execution.loop,
           rpcUrl, strictSession: prices.strictSessionFor, sourceSimulationFactory: sourceFactory, rethTransportScheduler: scheduler, runtimeAbort: abort,
           sharedPlanner: planner, backrunStatePublisher: { publish() {} },
           frozenTopology: { topologyKey, observeHeader: (number, control) => activity.observeHeader(number, async () => {
@@ -498,9 +520,8 @@ export async function runLiveStageBenchmark(stage: LiveBenchmarkStage, argv = pr
           exactRefineEnabled: false, exactRefineHardBudgetMs: settings.exactRefineHardBudgetMs, largeGraphEdgeThreshold: settings.largeGraphEdgeThreshold,
           passBudgetMs: blockBudgetMs, largeGraphPassBudgetMs: blockBudgetMs,
           startupWarmEnabled: true, startupWarmBudgetMs: setupBudgetMs, hotPricingFamilyBudgetMs: familyBudgetMs, runtimePublicationReserveMs: reserveMs,
-          refineCandidates: settings.refineCandidates, solveReserveMs: settings.solveReserveMs, solverGridHalfWidth: search.gridHalfWidth, solverAmountGrid: search.amountGrid,
-          solverGssMaxTries: search.gssMaxTries, solverQuoteConcurrency: search.quoteConcurrency, amountReference: prices.blockScanAmountReference,
-          solverQuoteToleranceRawUnits: search.quoteToleranceRawUnits,
+          refineCandidates: settings.refineCandidates, solveReserveMs: settings.solveReserveMs,
+          amountReference: prices.blockScanAmountReference,
           exactConcurrency: settings.exactConcurrency, exactProbeTimeoutMs: settings.exactProbeTimeoutMs,
           exactRpcBatchSize: settings.exactRpcBatchSize, exactRpcBatchConcurrency: settings.exactRpcBatchConcurrency, executorAddress: executor,
           readBlockSwapTouched: (number, header, range) => activity.withBlockActivity(header?.hash,
@@ -517,7 +538,6 @@ export async function runLiveStageBenchmark(stage: LiveBenchmarkStage, argv = pr
           readBlockHash: async (_provider, n) => (await readBlockScanObservedHeader(rpcUrl, chainId, n, { signal: abort.signal, deadlineAtMs: Date.now() + 30000 })).hash,
           formatRouteKey: opportunity => blockScanRouteId(opportunity.seedEdges),
           formatRing: opportunity => opportunity.seedEdges.map(e => e.tokenIn).join(" → "),
-          isRouteSimRejected: opportunity => rejects.has(blockScanRouteId(opportunity.seedEdges)),
           recordSolvedInput: input => { solvedInputs.push({ solverIndex: input.solverIndex, candidateIndex: input.candidateIndex,
             source: input.source, routeId: blockScanRouteId(input.opportunity.seedEdges),
             flashAmount: input.resolved.flashAmount, profitToken: input.resolved.profitToken,

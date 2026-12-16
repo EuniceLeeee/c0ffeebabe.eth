@@ -9,7 +9,10 @@ import { BlockScanFamilyAttributedError } from "../detector/blockscan-family-bud
 import type { ResolvedPlan } from "../solver/solver.js";
 import type { CanonicalSource } from "../venues/adapter-request-program.js";
 import type { SimulationResult } from "./botvm-simulator.js";
-import { createSimAmountSelector, type createTrialLimiter, type TrialControl } from "./sim-amount-selector.js";
+import type { BlockScanRuntimeLoopDependencies } from "../blockscan-runtime-loop.js";
+import type { BlockScanPoolRevertAttributor } from "../blockscan-pool-revert.js";
+import type { BlockScanSimRejectCache } from "../blockscan-sim-reject-cache.js";
+import { createSimAmountSelector, createTrialLimiter, SimAmountNoOpportunityError, type TrialControl } from "./sim-amount-selector.js";
 import type { AmountSimulation } from "./sim-amount-search.js";
 import { prepareRuntimeSettlement } from "./runtime-settlement.js";
 import {effectiveRowExecutionVerified,effectiveHistoricalRankingHint,type EffectiveMidSnapshot} from "../blockscan-effective-mid.js";
@@ -287,4 +290,133 @@ export function createBlockScanSimAmountSelector(input: {
       })();
     },
   });
+}
+
+type BlockScanAmountSelectorFactory = NonNullable<BlockScanRuntimeLoopDependencies["amountSelectorFactory"]>;
+
+export function createBlockScanLiveAmountSelectorFactory(input: {
+  executor: string;
+  quoteConcurrency: number;
+  singleFunding?: boolean;
+  simRejects: BlockScanSimRejectCache;
+  poolRevertAttributor?: BlockScanPoolRevertAttributor;
+  record?(input: {
+    source: Parameters<BlockScanAmountSelectorFactory>[0]["source"];
+    workerIndex: number;
+    event: Record<string, unknown>;
+  }): void;
+}): BlockScanAmountSelectorFactory {
+  const runTrial = createTrialLimiter(input.quoteConcurrency);
+  return ({ source, workerIndex, simulate, effectiveMids }) => {
+    let sequence = 0;
+    return {
+      async solve(plan, state, probe, opts) {
+        const searchId = ++sequence;
+        const p =
+          plan.opportunity.kind === "block-scan-arb"
+            ? plan.opportunity.searchSeed.searchCenter
+            : 0n;
+        const pTrials: { plan: ResolvedPlan; sim: SimulationResult }[] = [];
+        const diagnosticDeadlineAtMs = Math.min(
+          opts?.deadlineAtMs ?? Infinity,
+          Date.now() + (opts?.deadlineMs ?? 3000),
+        );
+        const fundingToken =
+          plan.opportunity.kind === "block-scan-arb" ? plan.opportunity.flashToken : undefined;
+        const funding =
+          input.singleFunding && fundingToken !== undefined
+            ? opts?.strictSession?.fundingProjection().sources.get(fundingToken.toLowerCase())
+            : undefined;
+        if (input.singleFunding && funding === undefined) {
+          throw new Error("single funding selection lacks a verified token source");
+        }
+        if (funding !== undefined) {
+          input.record?.({
+            source,
+            workerIndex,
+            event: {
+              type: "funding_selected",
+              searchId,
+              token: fundingToken,
+              fundingActionId: funding.adapterId,
+              fundingId: funding.fundingId,
+              maxBorrow: funding.amount,
+              policy: "max-borrow-per-token",
+            },
+          });
+        }
+        const selector = createBlockScanSimAmountSelector({
+          source,
+          executor: input.executor,
+          runTrial,
+          effectiveMids,
+          fundingActionId: funding?.adapterId,
+          fundingId: funding?.fundingId,
+          async simulate(candidate, control) {
+            const sim = await simulate(candidate, control);
+            if (p > 0n && candidate.flashAmount === p) pTrials.push({ plan: candidate, sim });
+            return sim;
+          },
+          record:
+            input.record === undefined
+              ? undefined
+              : (event) =>
+                  input.record!({
+                    source,
+                    workerIndex,
+                    event: { ...event, searchId },
+                  }),
+        });
+        try {
+          return await selector.solve(plan, state, probe, opts);
+        } catch (error) {
+          if (
+            error instanceof SimAmountNoOpportunityError &&
+            error.status !== "deadline" &&
+            pTrials.length > 0 &&
+            pTrials.every(
+              ({ sim }) =>
+                !sim.success &&
+                sim.failure?.kind === "revert" &&
+                sim.failure.code === "TRANSACTION_REVERTED",
+            ) &&
+            plan.opportunity.kind === "block-scan-arb"
+          ) {
+            const seedEdges = plan.opportunity.seedEdges;
+            const routeId = blockScanRouteId(seedEdges);
+            input.simRejects.record(routeId, pTrials[0]!.sim, { amount: p, p });
+            input.record?.({
+              source,
+              workerIndex,
+              event: {
+                type: "p_revert_recorded",
+                searchId,
+                routeId,
+                p,
+                pTrials: pTrials.length,
+                edges: seedEdges,
+              },
+            });
+            const trials = [...pTrials];
+            const signal = opts?.signal ?? new AbortController().signal;
+            try {
+              void Promise.resolve(
+                input.poolRevertAttributor?.record({
+                  source,
+                  edges: seedEdges,
+                  p,
+                  trials,
+                  signal,
+                  deadlineAtMs: diagnosticDeadlineAtMs,
+                }),
+              ).catch(() => {});
+            } catch {
+              /* Non-blocking attribution cannot alter solver outcome. */
+            }
+          }
+          throw error;
+        }
+      },
+    };
+  };
 }

@@ -1,3 +1,4 @@
+import { blockScanRouteId } from "./blockscan-route-identity.js";
 import assert from "node:assert/strict";
 import type { SimulationResult } from "./simulator/botvm-simulator.js";
 import type { TokenEdge } from "./planner/token-graph.js";
@@ -57,6 +58,9 @@ export class BlockScanSimRejectCache {
     this.changes = { reset: false, routes: [], pools: [] };
     return changes;
   }
+
+  readonly rejectsOpportunity = (opportunity: { seedEdges: readonly TokenEdge[] }): boolean =>
+    this.has(blockScanRouteId(opportunity.seedEdges)) || opportunity.seedEdges.some(edge => this.hasPool(edge));
 
   has(routeId: string): boolean { return this.revertedRoutes.has(routeId); }
   hasPool(edge: TokenEdge): boolean { return this.revertedPools.has(simRejectPoolKey(edge)); }

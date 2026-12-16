@@ -1,3 +1,4 @@
+import { SOLVER_BATCH_MAX_ITEMS_PER_CALL } from "./solver-batch-probe.js";
 import { goldenSectionMaximize } from "../solver/amount-bounds.js";
 
 /** Execution-profit amount selection. The caller owns authenticated planning,
@@ -165,8 +166,8 @@ export function estimateParabolicVertex(input: {
  *   1. Analytic 3-point / zero-anchored parabolic vertex `xVertex` + tight ±12%
  *      bracket when >= 2 positive coarse samples exist.
  *   2. Concave half-bracket right concentration (`1/8, 1/4, 7/16` of right span)
- *      when only 1 coarse point was positive and `curHi` had profit <= 0 (so the
- *      AMM quadratic peak mathematically lies in `(curBest, curHi/2]`).
+ *      when only 1 coarse point was positive and `curHi` had profit <= 0 (so a half-bracket
+ *      is a sampling heuristic, not a bound on the true optimum).
  *   3. Clean fallback to `selectParallelSectionProbes` for any remaining slots.
  */
 export function selectParabolicGuidedProbes(input: {
@@ -199,9 +200,7 @@ export function selectParabolicGuidedProbes(input: {
       tryAdd(curLo + (curBest - curLo) / 2n);
     }
   } else if (curLo < curBest && curBest < curHi && curHi >= curBest * 4n && count >= 4) {
-    // Check if upper neighbor `curHi` was evaluated and returned <= 0 (dead/oversized):
-    // for a concave AMM curve with y(0)=0, y(curBest)>0, y(curHi)<=0, the peak lies in
-    // (0, curHi/2], so concentrate right probes densely across (curBest, curBest + 7/16*span).
+    // Bias probes toward the lower half of a wide interval. The measured results still decide.
     const hiSample = samples.find((s) => s.amount === curHi);
     const positiveCount = samples.filter((s) => s.amount > 0n && s.profit > 0n).length;
     if (positiveCount === 1 && (hiSample === undefined || hiSample.profit <= 0n)) {
@@ -222,6 +221,68 @@ export function selectParabolicGuidedProbes(input: {
     }
   }
   return chosen;
+}
+
+
+/** One bounded refinement wave for simulations, exact quotes and victim overlays.
+ * Each caller supplies its own feasible domain and its own measured samples. */
+export function selectRefinementBatch(input: {
+  curLo: bigint; curHi: bigint; curBest?: bigint; count: number;
+  evaluated: { has(x: bigint): boolean };
+  samples: readonly ParabolicAmountSample[];
+}): { curLo: bigint; curHi: bigint; points: bigint[] } {
+  let { curLo, curHi } = input;
+  const { curBest, evaluated, samples } = input;
+  const count = Math.min(input.count, SOLVER_BATCH_MAX_ITEMS_PER_CALL);
+  if (curBest === undefined || curBest < curLo || curBest > curHi) {
+    return { curLo, curHi, points: selectParallelSectionProbes(curLo, curHi, undefined, count, evaluated) };
+  }
+  for (const { amount } of samples) {
+    if (amount < curBest && amount > curLo) curLo = amount;
+    if (amount > curBest && amount < curHi) curHi = amount;
+  }
+  return { curLo, curHi, points: selectParabolicGuidedProbes({
+    curLo, curHi, curBest, count, evaluated, samples,
+  }) };
+}
+
+/** Preserve the caller's seed order and cap in the actual funding asset. */
+export function coarseAmounts(seeds: readonly bigint[], max: bigint | null, convert?: (seed: bigint) => bigint) {
+  const seen = new Set<bigint>();
+  const points: { seed: bigint; amount: bigint }[] = [];
+  for (const seed of seeds) {
+    const raw = convert ? convert(seed) : seed;
+    const amount = max !== null && raw > max ? max : raw;
+    if (amount <= 0n || seen.has(amount)) continue;
+    seen.add(amount);
+    points.push({ seed, amount });
+  }
+  return points;
+}
+
+export function multipleAmounts(p: bigint, max: bigint | null) {
+  return coarseAmounts([p, p * 10n, p * 100n, p * 1000n], max).map(point => point.amount);
+}
+
+/** Re-read the winner only after a whole wave. Callers own deadlines and simulation evidence. */
+export async function refineAmountBatches(input: {
+  lo: bigint; hi: bigint; tries: number; concurrency: number;
+  evaluated: { has(amount: bigint): boolean };
+  observations(): { curBest?: bigint; samples: readonly ParabolicAmountSample[] };
+  shouldStop(): boolean;
+  evaluate(points: bigint[]): Promise<void>;
+}): Promise<void> {
+  let { lo: curLo, hi: curHi, tries: remaining } = input;
+  while (remaining > 0 && curHi - curLo > 1n && !input.shouldStop()) {
+    const wave = selectRefinementBatch({
+      curLo, curHi, count: Math.min(input.concurrency, remaining),
+      evaluated: input.evaluated, ...input.observations(),
+    });
+    ({ curLo, curHi } = wave);
+    if (wave.points.length === 0) break;
+    remaining -= wave.points.length;
+    await input.evaluate(wave.points);
+  }
 }
 
 export async function searchSimAmounts<T>(input: {
@@ -273,7 +334,8 @@ export async function searchSimAmounts<T>(input: {
     controller.signal.throwIfAborted();
   };
   const control = { signal: controller.signal, deadlineAtMs: input.deadlineAtMs };
-  const cap = input.maxInput < input.p * 1000n ? input.maxInput : input.p * 1000n;
+  const coarse = multipleAmounts(input.p, input.maxInput);
+  const cap = coarse[coarse.length - 1]!;
   const trials: SimAmountTrial<T>[] = [];
   const memo = new Map<bigint, Promise<AmountSimulation<T>>>();
   // Nonpositive executions need not be ordered: only profitable amounts refine.
@@ -332,11 +394,7 @@ export async function searchSimAmounts<T>(input: {
   let seedPruned = false;
   let bracket: { lo: bigint; hi: bigint } | null = null;
   try {
-    const upperGrid = [...new Set(
-      [10n, 100n, 1000n]
-        .map(x => input.p * x > cap ? cap : input.p * x)
-        .filter(x => x > input.p),
-    )];
+    const upperGrid = coarse.slice(1);
     if (input.parallelCoarseGrid && upperGrid.length > 0) {
       await batch([input.p, ...upperGrid], "coarse");
       check();
@@ -377,45 +435,15 @@ export async function searchSimAmounts<T>(input: {
       bracket = { lo, hi };
       if (lo < hi) {
         if (refineStrategy === "parallel-section") {
-          let curLo = lo;
-          let curHi = hi;
-          let remaining = tries;
-          while (remaining > 0 && curHi - curLo > 1n) {
-            const curBest = best as SimAmountTrial<T> | null;
-            const bestInBracket = curBest && curBest.amount >= curLo && curBest.amount <= curHi
-              ? curBest.amount : undefined;
-            if (bestInBracket !== undefined) {
-              const xs = [...new Set([curLo, curHi, ...trials
-                .filter(t => t.amount >= curLo && t.amount <= curHi)
-                .map(t => t.amount)])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-              const idx = xs.indexOf(bestInBracket);
-              if (idx > 0) curLo = xs[idx - 1]!;
-              if (idx >= 0 && idx + 1 < xs.length) curHi = xs[idx + 1]!;
-            }
-            const points = bestInBracket !== undefined
-              ? selectParabolicGuidedProbes({
-                  curLo,
-                  curHi,
-                  curBest: bestInBracket,
-                  count: Math.min(concurrency, remaining),
-                  evaluated: memo,
-                  samples: trials.map((t) => ({
-                    amount: t.amount,
-                    profit: t.result.success ? t.result.profit : 0n,
-                  })),
-                })
-              : selectParallelSectionProbes(
-                  curLo,
-                  curHi,
-                  bestInBracket,
-                  Math.min(concurrency, remaining),
-                  memo,
-                );
-            if (points.length === 0) break;
-            remaining -= points.length;
-            await batch(points, "refine");
-            check();
-          }
+          await refineAmountBatches({
+            lo, hi, tries, concurrency, evaluated: memo,
+            observations: () => ({
+              curBest: (best as SimAmountTrial<T> | null)?.amount,
+              samples: trials.map(t => ({ amount: t.amount, profit: t.result.success ? t.result.profit : 0n })),
+            }),
+            shouldStop: () => { check(); return false; },
+            evaluate: async points => { await batch(points, "refine"); check(); },
+          });
         } else {
           // Same production golden-section helper. Warm its independent first
           // pair in parallel; its subsequent reads consume the per-search memo.

@@ -81,6 +81,22 @@
               "$tokenOut",
               "$tokenIn"
             ]
+          },
+          {
+            "to": "$pool",
+            "selector": "0xbbd7edc5",
+            "args": [
+              "$tokenIn",
+              "$tokenOut"
+            ]
+          },
+          {
+            "to": "$pool",
+            "selector": "0xbbd7edc5",
+            "args": [
+              "$tokenOut",
+              "$tokenIn"
+            ]
           }
         ],
         "traceCalls": [
@@ -100,6 +116,30 @@
               "$tokenIn",
               "$tokenOut",
               "1000000000000000"
+            ]
+          },
+          {
+            "to": "$pool",
+            "call": "function swap(address, address, uint256, uint256, address, uint256) returns (uint256)",
+            "args": [
+              "$tokenIn",
+              "$tokenOut",
+              "1000000",
+              "0",
+              "$pool",
+              "4294967295"
+            ]
+          },
+          {
+            "to": "$pool",
+            "call": "function swap(address, address, uint256, uint256, address, uint256) returns (uint256)",
+            "args": [
+              "$tokenIn",
+              "$tokenOut",
+              "1000000000000000",
+              "0",
+              "$pool",
+              "4294967295"
             ]
           }
         ]

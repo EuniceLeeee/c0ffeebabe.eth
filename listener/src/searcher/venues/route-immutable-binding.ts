@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { types } from "node:util";
 
 /**
  * Family-owned immutable execution metadata carried from discovery into the
@@ -20,17 +21,34 @@ const HEX_RE = /^0x(?:[0-9a-f]{2})*$/;
 const HASH_DOMAIN = "mev-route-immutable-binding-v1";
 const MAX_PAYLOAD_BYTES = 16_384;
 
+const verifiedFrozenBindings = new WeakMap<RouteImmutableBinding, RouteImmutableBinding>();
+
+function isPlainFrozenBinding(value: RouteImmutableBinding): boolean {
+  if (!Object.isFrozen(value) || types.isProxy(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return false;
+  for (const key of ["schema", "payload", "hash"] as const) {
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (!desc || desc.get !== undefined || desc.set !== undefined || desc.writable || desc.configurable) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function createRouteImmutableBinding(
   schema: string,
   payload: string,
 ): RouteImmutableBinding {
   const normalizedSchema = normalizeSchema(schema);
   const normalizedPayload = normalizePayload(payload);
-  return Object.freeze({
+  const created = Object.freeze({
     schema: normalizedSchema,
     payload: normalizedPayload,
     hash: routeImmutableBindingHash(normalizedSchema, normalizedPayload),
   });
+  verifiedFrozenBindings.set(created, created);
+  return created;
 }
 
 export function validateRouteImmutableBinding(
@@ -39,6 +57,18 @@ export function validateRouteImmutableBinding(
 ): RouteImmutableBinding {
   if (!value || typeof value !== "object") {
     throw new Error("route immutable binding must be an object");
+  }
+  const cached = verifiedFrozenBindings.get(value);
+  if (cached !== undefined) {
+    if (
+      expectedSchema !== undefined &&
+      cached.schema !== normalizeSchema(expectedSchema)
+    ) {
+      throw new Error(
+        `route immutable binding schema ${cached.schema} does not match ${expectedSchema}`,
+      );
+    }
+    return cached;
   }
   const schema = normalizeSchema(value.schema);
   const payload = normalizePayload(value.payload);
@@ -57,7 +87,12 @@ export function validateRouteImmutableBinding(
       `route immutable binding hash mismatch for schema ${schema}`,
     );
   }
-  return Object.freeze({ schema, payload, hash });
+  const normalized = Object.freeze({ schema, payload, hash });
+  verifiedFrozenBindings.set(normalized, normalized);
+  if (isPlainFrozenBinding(value)) {
+    verifiedFrozenBindings.set(value, normalized);
+  }
+  return normalized;
 }
 
 /**

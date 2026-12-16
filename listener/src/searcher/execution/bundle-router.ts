@@ -3,7 +3,7 @@ import { ethers } from "ethers";
 import { submitBundle, submitMevShareBundle, submitStandaloneBundle } from "../../submitter.js";
 import type { SubmitResult } from "../../types.js";
 import type { BuilderEvidenceSink } from "../../shared/builder-observations.js";
-import type { BribeGasBasis } from "../../shared/submission-fees.js";
+import { paymentSigningParams, type BribeGasBasis, type WethPaymentPlan } from "../../shared/submission-fees.js";
 import type { BribePaymentMode } from "../../shared/coinbase-bribe.js";
 import { positiveGrossProfitBid, resolveProfitMode, type ProfitMode } from "../../shared/profit-mode.js";
 
@@ -29,6 +29,7 @@ export interface BundleSubmission {
   bribePaymentMode?: BribePaymentMode;
   /** Exact source-block pre-execution WETH balance on BotVM for zero-tear BotVM v3 `0x12` Fast WETH Sweep or `0x08` guard. */
   preWethBalance?: bigint;
+  wethPayment?: WethPaymentPlan;
   /** Whether the target BotVM supports BotVM v3 `0x12` Fast WETH Sweep. */
   fastV3SweepSupported?: boolean;
   /** Standing-position safety state, carried from the searcher's S2 guard. The router refuses to
@@ -122,6 +123,9 @@ export function dryRunSubmissionId(
     : BigInt(Math.ceil(bundle.gasUsed ?? defaultGasUsed));
   const unsigned = JSON.stringify({
     schema: "dry-run-unsigned-v1",
+    bribePaymentMode: bundle.bribePaymentMode,
+    preWethBalance: bundle.preWethBalance?.toString(),
+    minGuardProfitWeth: bundle.wethPayment?.minGuardProfitWeth?.toString(),
     to: botvmAddress?.toLowerCase() ?? null,
     data: bundle.backrunCalldata,
     gasLimit: ((gasUsed * 13n + 9n) / 10n).toString(),
@@ -189,6 +193,7 @@ export class ProductionBundleRouter implements BundleRouter {
       nativeCoinbaseSweep: boolean;
       fastV3SweepSupported: boolean;
       preWethBalance: bigint | undefined;
+      wethPayment?: WethPaymentPlan;
       profitToken: string | undefined;
       expectedProfit: bigint;
       expectedProfitEth: bigint | undefined;
@@ -246,11 +251,13 @@ export class ProductionBundleRouter implements BundleRouter {
     if (economicsReject) return [economicsReject];
     const gasUsed = Number(bundle.gasUsed);
     const bribe = {
-      bribeGasBasis: this.bribeGasBasis,
-      bribePaymentMode: bundle.bribePaymentMode ?? this.bribePaymentMode,
-      nativeCoinbaseSweep: this.nativeCoinbaseSweep,
-      fastV3SweepSupported: Boolean(bundle.fastV3SweepSupported || this.fastV3SweepSupported),
-      preWethBalance: bundle.preWethBalance,
+      ...paymentSigningParams(bundle.wethPayment, {
+        bribeGasBasis: this.bribeGasBasis,
+        bribePaymentMode: bundle.bribePaymentMode ?? this.bribePaymentMode,
+        nativeCoinbaseSweep: this.nativeCoinbaseSweep,
+        fastV3SweepSupported: Boolean(bundle.fastV3SweepSupported || this.fastV3SweepSupported),
+        preWethBalance: bundle.preWethBalance,
+      }),
       profitToken: bundle.profitToken,
       expectedProfit: bundle.expectedProfit,
       expectedProfitEth: bundle.expectedProfitEth,

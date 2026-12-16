@@ -16,6 +16,8 @@ export interface VictimLogImpact {
   readonly directPhysicalEdgeIds: readonly string[];
   /** Edges reached only through a declared dependency (oracle, shared state). */
   readonly dependencyEdgeIds: readonly string[];
+  /** Verified top-level call dependencies, including cold strict legs eligible for preparation. */
+  readonly callTargetEdgeIds?: readonly string[];
   /** Unfiltered physical + dependency edge hits (including standby/unquoted edges) for cache invalidation. */
   readonly rawTouchedEdgeIds?: readonly string[];
   /** Unfiltered physical pool keys touched by the victim logs. */
@@ -39,9 +41,18 @@ export function classifyVictimLogs(input: {
   readonly isRoutable: (edgeId: string) => boolean;
   /** Optional predicate for strictly 1:1 constant-price contracts (e.g. canonical WETH9). */
   readonly isNonPriceImpactEdge?: (edgeId: string) => boolean;
+  /** Optional top-level victim `tx.to` for verified 0-log `call-target` oracle/PropAMM feeders. */
+  readonly victimCallTarget?: string | null;
+  /** Optional top-level victim `tx.from`. */
+  readonly victimSender?: string | null;
+  /** Exact per-edge lookup for verified 0-log `call-target` oracle/PropAMM feeders (never router fan-out). */
+  readonly resolveCallTargetEdges?: (targetAddress: string, senderAddress?: string | null) => readonly string[];
+  /** True for dormant/standby conversion edges eligible to wake up in Round 2 when hit by a verified `call-target`. */
+  readonly isWakeableViaCallTarget?: (edgeId: string) => boolean;
 }): VictimLogImpact {
   const direct = new Set<string>();
   const dependency = new Set<string>();
+  const callTargets = new Set<string>();
   const rawEdges = new Set<string>();
   const rawPools = new Set<string>();
   const rawAddresses = new Set<string>();
@@ -102,6 +113,30 @@ export function classifyVictimLogs(input: {
       dependency.add(id);
     }
   }
+  if (
+    typeof input.victimCallTarget === "string" &&
+    /^0x[0-9a-fA-F]{40}$/.test(input.victimCallTarget) &&
+    !/^0x0{40}$/i.test(input.victimCallTarget) &&
+    input.resolveCallTargetEdges
+  ) {
+    const callTargetLower = input.victimCallTarget.toLowerCase();
+    const senderLower =
+      typeof input.victimSender === "string" && /^0x[0-9a-fA-F]{40}$/.test(input.victimSender)
+        ? input.victimSender.toLowerCase()
+        : null;
+    const callTargetEdges = input.resolveCallTargetEdges(callTargetLower, senderLower);
+    if (callTargetEdges.length > 0) {
+      rawAddresses.add(callTargetLower);
+      for (const id of callTargetEdges) {
+        rawEdges.add(id);
+        if (direct.has(id) || input.isNonPriceImpactEdge?.(id)) continue;
+        if (input.isRoutable(id) || input.isWakeableViaCallTarget?.(id)) {
+          callTargets.add(id);
+          dependency.add(id);
+        }
+      }
+    }
+  }
   for (const id of direct) dependency.delete(id);
   const directPhysicalEdgeIds = [...direct];
   const dependencyEdgeIds = [...dependency];
@@ -109,6 +144,7 @@ export function classifyVictimLogs(input: {
     triggeredEdgeIds: [...directPhysicalEdgeIds, ...dependencyEdgeIds],
     directPhysicalEdgeIds,
     dependencyEdgeIds,
+    ...(callTargets.size ? { callTargetEdgeIds: [...callTargets] } : {}),
     rawTouchedEdgeIds: [...rawEdges],
     rawTouchedPoolKeys: [...rawPools],
     rawTouchedAddresses: [...rawAddresses],

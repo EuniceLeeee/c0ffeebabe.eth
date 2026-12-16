@@ -32,11 +32,7 @@ export function hexToBytes(hex: string): Uint8Array {
 
 /** Convert Uint8Array to 0x-prefixed hex string */
 export function bytesToHex(bytes: Uint8Array): string {
-  let hex = "0x";
-  for (const b of bytes) {
-    hex += b.toString(16).padStart(2, "0");
-  }
-  return hex;
+  return "0x" + Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("hex");
 }
 
 /** Encode uint16 (2 bytes, big-endian) */

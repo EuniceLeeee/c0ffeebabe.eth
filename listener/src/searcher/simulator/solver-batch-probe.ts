@@ -322,9 +322,12 @@ export function decodeSolverBatchReturnData(
   expectedMaxItems: number,
   gasCap = SOLVER_BATCH_ITEM_GAS_CAP,
 ): DecodedSolverBatchOutcome[] {
-  const ret = fastSolverBytes(returnDataHex);
+  const bytes = fastSolverBytes(returnDataHex);
+  const ret = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  // Read full-width words directly from the checked frame, including high balance bits.
+  const word = (offset: number) => BigInt("0x" + ret.toString("hex", offset, offset + 32));
   if (ret.length < 32) throw new Error("malformed SolverBatchProbe returnData");
-  const processed = Number(BigInt(hexlify(ret.slice(0, 32))));
+  const processed = Number(word(0));
   if (!Number.isSafeInteger(processed) || processed < 0 || processed > expectedMaxItems) {
     throw new Error(`invalid SolverBatchProbe processed count ${processed}`);
   }
@@ -332,18 +335,18 @@ export function decodeSolverBatchReturnData(
   const out: DecodedSolverBatchOutcome[] = [];
   for (let i = 0; i < processed; i++) {
     if (pos + 32 > ret.length) throw new Error("truncated SolverBatchProbe item length");
-    const rsize = Number(BigInt(hexlify(ret.slice(pos, pos + 32))));
+    const rsize = Number(word(pos));
     pos += 32;
     if (rsize < 192 || pos + rsize > ret.length) throw new Error("truncated SolverBatchProbe item body");
-    const slice = ret.slice(pos, pos + rsize);
+    const start = pos;
     pos += rsize;
-    const magic = BigInt(hexlify(slice.slice(0, 32)));
+    const magic = word(start);
     if (magic !== SOLVER_BATCH_MAGIC) throw new Error("invalid SolverBatchProbe item magic");
-    const statusWord = BigInt(hexlify(slice.slice(32, 64)));
-    const gasUsed = BigInt(hexlify(slice.slice(64, 96)));
-    const preBalance = BigInt(hexlify(slice.slice(96, 128)));
-    const postBalance = BigInt(hexlify(slice.slice(128, 160)));
-    const retLen = Number(BigInt(hexlify(slice.slice(160, 192))));
+    const statusWord = word(start + 32);
+    const gasUsed = word(start + 64);
+    const preBalance = word(start + 96);
+    const postBalance = word(start + 128);
+    const retLen = Number(word(start + 160));
     if (statusWord === 1n) {
       out.push({
         status: "success",
@@ -354,10 +357,10 @@ export function decodeSolverBatchReturnData(
         nearGasCap: false,
       });
     } else if (statusWord === 0n) {
-      if (192 + retLen > slice.length) {
+      if (192 + retLen > rsize) {
         throw new Error("truncated SolverBatchProbe revert payload");
       }
-      const rawErr = retLen === 0 ? "0x" : hexlify(slice.slice(192, 192 + retLen));
+      const rawErr = "0x" + ret.toString("hex", start + 192, start + 192 + retLen);
       out.push({
         status: "revert",
         gasUsed,

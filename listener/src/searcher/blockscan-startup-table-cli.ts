@@ -33,7 +33,7 @@ function implementationFiles(root: string): [string, string][] {
       if (item.name === "test" || item.name === "tests" || item.name === "node_modules") continue;
       const path = resolve(dir, item.name);
       if (item.isDirectory()) walk(path);
-      else if (item.isFile() && /\.(?:ts|js)$/.test(item.name) &&
+      else if (item.isFile() && /\.(?:[cm]?[tj]s)$/.test(item.name) &&
         !/^blockscan-(?:at-block-cli|startup-table-cli)\.(?:ts|js)$/.test(item.name) &&
         // Standalone diagnostic entrypoints are not loaded by startup execution.
         !["check-last-hop-math.ts", "saved-route-replay-cli.ts", "saved-startup-replay-cli.ts"].includes(item.name)) files.push(path);

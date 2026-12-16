@@ -17,7 +17,7 @@ function assert(cond: boolean, msg: string): void {
 
 function swap(tokenIn: string, tokenOut: string, pool: string): TokenEdge {
   return {
-    adapterId: "univ3-swap",
+    adapterId: FLASH_SWAP_REPAY.slots.find(slot => slot.kind === "swap")!.adapters[0]!,
     target: pool,
     tokenIn,
     tokenOut,
@@ -50,7 +50,7 @@ async function main(): Promise<void> {
 
   const planner = new TemplatePlanner();
   planner.setGraph(seedEdges);
-  const plans = await planner.plan(opp, [FLASH_SWAP_REPAY]);
+  const plans = await planner.planBlockScanFromSeedEdges(opp, [FLASH_SWAP_REPAY]);
   assert(plans.length >= 1, `expected a block-scan plan, got ${plans.length}`);
 
   // resolveSearchCenter returns EARLY for block-scan (before touching state/options),

@@ -272,6 +272,29 @@ const EMPTY_OBSERVED_REFRESH = Object.freeze({
   fallbackManagers: Object.freeze([] as readonly string[]),
 });
 
+const ERC20_TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+const ERC20_APPROVAL_TOPIC = "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925";
+const STETH_TRANSFER_SHARES_TOPIC = "0x9d9c909296d9c674451c0c24f02cb64981eb3b727f99865939192f880a755dcb";
+const ZERO_TOPIC_WORD = "0x0000000000000000000000000000000000000000000000000000000000000000";
+
+/**
+ * Pure peer-to-peer ERC-20 `Transfer(from != 0, to != 0, from != self, to != self)`,
+ * `Approval`, and Lido `TransferShares` logs emitted by a vault/share-token contract
+ * do not alter its supply or share-to-underlying conversion rate (mint/burn, self-transfers,
+ * and `asset-transfer-endpoint` balance hits on pools holding the token remain unaffected).
+ */
+function isNonPriceErc20EmitterLog(obs: { readonly address: string; readonly topics: readonly string[] }): boolean {
+  if (obs.topics.length !== 3) return false;
+  const t0 = obs.topics[0]?.toLowerCase();
+  if (t0 === ERC20_APPROVAL_TOPIC) return true;
+  if (t0 !== ERC20_TRANSFER_TOPIC && t0 !== STETH_TRANSFER_SHARES_TOPIC) return false;
+  const t1 = obs.topics[1]?.toLowerCase();
+  const t2 = obs.topics[2]?.toLowerCase();
+  if (!t1 || !t2 || t1 === ZERO_TOPIC_WORD || t2 === ZERO_TOPIC_WORD) return false;
+  const selfWord = "0x000000000000000000000000" + obs.address.toLowerCase().slice(2);
+  return t1 !== selfWord && t2 !== selfWord;
+}
+
 export function observePoolLegRefresh(index:PoolLegRefreshIndex,obs:BlockTouchedObservation,readIds?:PoolLogScopes){
   if(obs.kind==="call"){
     if(!index.hasAddress(obs.target))return EMPTY_OBSERVED_REFRESH;
@@ -287,11 +310,25 @@ export function observePoolLegRefresh(index:PoolLegRefreshIndex,obs:BlockTouched
     if(index.hasAddress(endpoints[i]!)){anyEndpointKnown=true;break;}
   }
   if(!hasEmitter&&!anyEndpointKnown)return EMPTY_OBSERVED_REFRESH;
-  const ids=hasEmitter&&readIds&&index.isManager(obs.address)?readIds({address:obs.address,topics:obs.topics,data:obs.data}):undefined;
+  const isMgr=hasEmitter&&index.isManager(obs.address);
+  const ids=isMgr&&readIds?readIds({address:obs.address,topics:obs.topics,data:obs.data}):undefined;
   const canonicalAmount=anyEndpointKnown&&endpoints.length===2&&obs.data.length===66&&/^0x[0-9a-f]{64}$/i.test(obs.data);
   const items:{address:string;ids?:readonly string[]|null;assetIds?:readonly string[]}[]=[];
-  if(hasEmitter&&(index.acceptsActivity(obs.address,"log-emitter")||(ids!=null&&ids.length>0&&index.acceptsActivity(obs.address,"pool-id-event")))){
-    items.push({address:obs.address,ids});
+  if(hasEmitter){
+    const acceptsEmitter=index.acceptsActivity(obs.address,"log-emitter");
+    const acceptsPoolId=ids!=null&&ids.length>0&&index.acceptsActivity(obs.address,"pool-id-event");
+    if(acceptsPoolId){
+      items.push({address:obs.address,ids});
+    }else if(acceptsEmitter){
+      if(isMgr){
+        items.push({address:obs.address,ids});
+      }else if(!isNonPriceErc20EmitterLog(obs)){
+        const nonMgrScope=readIds?readIds({address:obs.address,topics:obs.topics,data:obs.data}):null;
+        if(!Array.isArray(nonMgrScope)||nonMgrScope.length>0){
+          items.push({address:obs.address,ids});
+        }
+      }
+    }
   }
   if(hasEmitter&&index.isAssetScoped(obs.address)){
     const decoded=readIds?.readAssets?.({address:obs.address,topics:obs.topics,data:obs.data});
@@ -307,7 +344,11 @@ export function observePoolLegRefresh(index:PoolLegRefreshIndex,obs:BlockTouched
     for(const ep of endpoints){
       if(!index.hasAddress(ep))continue;
       if(index.acceptsActivity(ep,"asset-transfer-endpoint",canonicalAmount?obs.address:undefined)){
-        items.push({address:ep,ids:canonicalAmount&&readIds?.settlementBalanceOnly?.(ep)?[]:null});
+        if(canonicalAmount&&readIds?.settlementBalanceOnly?.(ep)===true){
+          if(index.isManager(ep))items.push({address:ep,ids:[]});
+        }else{
+          items.push({address:ep,ids:null});
+        }
       }
       if(canonicalAmount&&index.isAssetScoped(ep)&&!readIds?.settlementBalanceOnly?.(ep)&&address(obs.address)){
         items.push({address:ep,assetIds:[padAssetPoolId(obs.address)]});

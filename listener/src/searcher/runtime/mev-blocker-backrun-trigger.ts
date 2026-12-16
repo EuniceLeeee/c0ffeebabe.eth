@@ -1,3 +1,4 @@
+import { backrunMinimumNet } from "../execution/execution-core.js";
 import { join } from "node:path";
 import { ethers } from "ethers";
 import {
@@ -17,6 +18,7 @@ import type { BackrunEvaluationOutcome } from "../backrun/victim-evaluator.js";
 import {
   createBackrunVictimRuntime,
   createPinnedOwnerStateReader,
+  backrunSigningState,
   type BackrunVictimRuntime,
 } from "./backrun-victim-runtime.js";
 import type { assembleLiveBlockScanRuntime } from "./live-blockscan-runtime.js";
@@ -30,12 +32,6 @@ export function resolveBackrunTriggerSource(raw: string | undefined): BackrunTri
   if (raw === undefined || raw === "" || raw === "off") return "off";
   if (raw === "mev-blocker") return "mev-blocker";
   throw new Error("SEARCHER_BACKRUN_TRIGGER must be off or mev-blocker");
-}
-
-function positiveBigInt(raw: string | undefined, fallback: bigint): bigint {
-  if (raw === undefined || raw === "") return fallback;
-  if (!/^\d+$/.test(raw)) throw new Error(`invalid integer: ${raw}`);
-  return BigInt(raw);
 }
 
 function positiveInt(raw: string | undefined, fallback: number): number {
@@ -86,7 +82,7 @@ export async function startMevBlockerBackrunTrigger(input: {
   const log = (line: string) => console.log(`[searcher/backrun] ${safe(line)}`);
 
   const concurrency = positiveInt(env.SEARCHER_BACKRUN_CONCURRENCY, 6);
-  const minNetProfitWei = positiveBigInt(env.SEARCHER_BACKRUN_MIN_NET_WEI, 1_000_000_000_000n);
+  const minNetProfitWei = backrunMinimumNet(env);
   const ownerAddress = input.ownerAddress.toLowerCase();
 
   const targetBlockSpan: 1 | 2 = env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN === "1" ? 1 : 2;
@@ -156,8 +152,7 @@ export async function startMevBlockerBackrunTrigger(input: {
         : { leavesStandingPosition: true };
     },
     getCurrentHead: () => victimRuntime?.currentHead(),
-    getOwnerBalanceWei: async (_addr, headHash) => (await ownerStateReader.read(headHash)).balanceWei,
-    getOwnerNonce: async (_addr, headHash) => (await ownerStateReader.read(headHash)).nonce,
+    ...backrunSigningState(input.provider, ownerStateReader),
     onLog: (level, msg) => {
       const line = `[searcher/backrun-channel] ${safe(msg)}`;
       if (level === "error") console.error(line);
@@ -175,13 +170,6 @@ export async function startMevBlockerBackrunTrigger(input: {
     dryRun: input.dryRun,
     collector,
     minNetProfitWei,
-    ...((env.SEARCHER_BACKRUN_BRIBE_BPS ?? env.SEARCHER_BRIBE_BPS)
-      ? { bribeBps: positiveInt(env.SEARCHER_BACKRUN_BRIBE_BPS ?? env.SEARCHER_BRIBE_BPS, 9900) }
-      : {}),
-    ...(env.SEARCHER_BACKRUN_EVAL_BUDGET_MS
-      ? { evalBudgetMs: positiveInt(env.SEARCHER_BACKRUN_EVAL_BUDGET_MS, 450) }
-      : {}),
-    getOwnerAvailableEthWei: () => ownerStateReader.latestCachedBalanceWei(),
     onWaveReady: async (wave) => {
       await executor.submitEvaluatedWave(wave);
     },

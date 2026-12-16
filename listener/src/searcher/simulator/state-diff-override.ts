@@ -1,4 +1,4 @@
-import { keccak256, toUtf8Bytes } from "ethers";
+import { fastKeccak256Utf8 } from "../fast-keccak.js";
 import { ADDR } from "../../shared/constants/addresses.js";
 
 /**
@@ -234,7 +234,7 @@ export function computeStateDiffDigest(stateDiff: SanitizedStateDiffOverrides | 
     canonical[addr.toLowerCase()] = sortedSlots;
   }
   if (Object.keys(canonical).length === 0) return "none";
-  return keccak256(toUtf8Bytes(JSON.stringify(canonical)));
+  return fastKeccak256Utf8(JSON.stringify(canonical));
 }
 
 /**

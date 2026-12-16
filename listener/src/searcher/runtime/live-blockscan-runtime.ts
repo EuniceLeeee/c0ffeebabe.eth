@@ -1,3 +1,5 @@
+import { createExecutionCore } from "../execution/execution-core.js";
+import { readPinnedWalletBalance } from "../../shared/pinned-wallet-balance.js";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -12,8 +14,6 @@ import {
   canUseFastV3WethSweep,
   resolveBribePaymentMode,
   resolveCoinbaseSweepGasOverhead,
-  supportsBotVmNativeCoinbaseSweep,
-  supportsBotVmV3FastOpcodes,
   type BribePaymentMode,
 } from "../../shared/coinbase-bribe.js";
 import {
@@ -24,8 +24,7 @@ import {
   rawExecutionEntryEnabled,
 } from "../../shared/executor/botvm-executor.js";
 import {
-  readActivePermitMinimumBalanceWei,
-  selectOptimalWethBribeMode,
+  planExecutionPayment,
 } from "../../shared/submission-fees.js";
 import {
   resolveProfitMode,
@@ -57,7 +56,8 @@ import {
   effectiveMidPairStatistics,
   effectiveMidRowCarried,
   effectiveMidStatusCounts,
-  effectiveQuotedMembershipChanges,
+  effectiveSearchPriceMembershipChanges,
+  effectiveSearchPriceIds,
   resolveEffectiveAmountCascade,
   resolveEffectiveInputPathHops,
   type EffectiveMidSnapshot,
@@ -128,12 +128,6 @@ import {
   type SourceSimulationFactory,
 } from "../blockscan-runtime-loop.js";
 import { BlockScanSimRejectCache } from "../blockscan-sim-reject-cache.js";
-import {
-  resolveBlockScanEarlyCoarseSubmit,
-  resolveBlockScanSolverFinalSimTopN,
-  resolveBlockScanSolverParallelCoarse,
-  resolveBlockScanSolverTopKAfterP,
-} from "../blockscan-solver-search-config.js";
 import {
   BlockScanStartupCache,
   startupCacheNamespace,
@@ -238,7 +232,6 @@ import {
   LiveRpcThrottleObservation,
 } from "../rpc-throttle-guard.js";
 import {
-  createBlockScanSimAmountSelector,
   selectedBlockScanAmountSimulation,
 } from "../simulator/blockscan-sim-amount-selector.js";
 import {
@@ -253,10 +246,7 @@ import {
 import { runFinalSimWithLowering } from "../simulator/final-sim-lowering.js";
 import { createNodeFundingCache } from "../simulator/node-input-funding.js";
 import { NodeStrictClient, NodeStrictSharedCache } from "../simulator/node-strict-client.js";
-import {
-  createTrialLimiter,
-  SimAmountNoOpportunityError,
-} from "../simulator/sim-amount-selector.js";
+export { createBlockScanLiveAmountSelectorFactory } from "../simulator/blockscan-sim-amount-selector.js";
 import {
   defaultFinalVerifyFloorBps,
   shouldRunFinalVerify,
@@ -364,6 +354,8 @@ export interface SerializedDryRunSubmission {
   readonly expectedProfitEth: string | null;
   readonly bribeBps: number | null;
   readonly bribeWei: string | null;
+  readonly bribePaymentMode?: BribePaymentMode;
+  readonly minGuardProfitWeth?: string;
   readonly maxBaseFeePerGas: string | null;
   readonly gasUsed: string | null;
   readonly calldataSha256: string;
@@ -386,6 +378,8 @@ export function serializeDryRunSubmission(
     expectedProfitEth: bundle.expectedProfitEth?.toString() ?? null,
     bribeBps: bundle.bribeBps ?? null,
     bribeWei: bundle.bribeWei?.toString() ?? null,
+    bribePaymentMode: bundle.bribePaymentMode,
+    minGuardProfitWeth: bundle.wethPayment?.minGuardProfitWeth?.toString(),
     maxBaseFeePerGas: bundle.maxBaseFeePerGas?.toString() ?? null,
     gasUsed: bundle.gasUsed === undefined ? null : bundle.gasUsed.toString(),
     calldataSha256: createHash("sha256")
@@ -584,133 +578,6 @@ export function logBlockScanAmountEvent({
   } catch {
     /* Telemetry cannot alter amount selection. */
   }
-}
-
-export function createBlockScanLiveAmountSelectorFactory(input: {
-  executor: string;
-  quoteConcurrency: number;
-  singleFunding?: boolean;
-  simRejects: BlockScanSimRejectCache;
-  poolRevertAttributor?: BlockScanPoolRevertAttributor;
-  record?(input: {
-    source: Parameters<BlockScanAmountSelectorFactory>[0]["source"];
-    workerIndex: number;
-    event: Record<string, unknown>;
-  }): void;
-}): BlockScanAmountSelectorFactory {
-  const runTrial = createTrialLimiter(input.quoteConcurrency);
-  return ({ source, workerIndex, simulate, effectiveMids }) => {
-    let sequence = 0;
-    return {
-      async solve(plan, state, probe, opts) {
-        const searchId = ++sequence;
-        const p =
-          plan.opportunity.kind === "block-scan-arb"
-            ? plan.opportunity.searchSeed.searchCenter
-            : 0n;
-        const pTrials: { plan: ResolvedPlan; sim: SimulationResult }[] = [];
-        const diagnosticDeadlineAtMs = Math.min(
-          opts?.deadlineAtMs ?? Infinity,
-          Date.now() + (opts?.deadlineMs ?? 3000),
-        );
-        const fundingToken =
-          plan.opportunity.kind === "block-scan-arb" ? plan.opportunity.flashToken : undefined;
-        const funding =
-          input.singleFunding && fundingToken !== undefined
-            ? opts?.strictSession?.fundingProjection().sources.get(fundingToken.toLowerCase())
-            : undefined;
-        if (input.singleFunding && funding === undefined) {
-          throw new Error("single funding selection lacks a verified token source");
-        }
-        if (funding !== undefined) {
-          input.record?.({
-            source,
-            workerIndex,
-            event: {
-              type: "funding_selected",
-              searchId,
-              token: fundingToken,
-              fundingActionId: funding.adapterId,
-              fundingId: funding.fundingId,
-              maxBorrow: funding.amount,
-              policy: "max-borrow-per-token",
-            },
-          });
-        }
-        const selector = createBlockScanSimAmountSelector({
-          source,
-          executor: input.executor,
-          runTrial,
-          effectiveMids,
-          fundingActionId: funding?.adapterId,
-          fundingId: funding?.fundingId,
-          async simulate(candidate, control) {
-            const sim = await simulate(candidate, control);
-            if (p > 0n && candidate.flashAmount === p) pTrials.push({ plan: candidate, sim });
-            return sim;
-          },
-          record:
-            input.record === undefined
-              ? undefined
-              : (event) =>
-                  input.record!({
-                    source,
-                    workerIndex,
-                    event: { ...event, searchId },
-                  }),
-        });
-        try {
-          return await selector.solve(plan, state, probe, opts);
-        } catch (error) {
-          if (
-            error instanceof SimAmountNoOpportunityError &&
-            error.status !== "deadline" &&
-            pTrials.length > 0 &&
-            pTrials.every(
-              ({ sim }) =>
-                !sim.success &&
-                sim.failure?.kind === "revert" &&
-                sim.failure.code === "TRANSACTION_REVERTED",
-            ) &&
-            plan.opportunity.kind === "block-scan-arb"
-          ) {
-            const seedEdges = plan.opportunity.seedEdges;
-            const routeId = blockScanRouteId(seedEdges);
-            input.simRejects.record(routeId, pTrials[0]!.sim, { amount: p, p });
-            input.record?.({
-              source,
-              workerIndex,
-              event: {
-                type: "p_revert_recorded",
-                searchId,
-                routeId,
-                p,
-                pTrials: pTrials.length,
-                edges: seedEdges,
-              },
-            });
-            const trials = [...pTrials];
-            const signal = opts?.signal ?? new AbortController().signal;
-            try {
-              void Promise.resolve(
-                input.poolRevertAttributor?.record({
-                  source,
-                  edges: seedEdges,
-                  p,
-                  trials,
-                  signal,
-                  deadlineAtMs: diagnosticDeadlineAtMs,
-                }),
-              ).catch(() => {});
-            } catch {
-              /* Non-blocking attribution cannot alter solver outcome. */
-            }
-          }
-          throw error;
-        }
-      },
-    };
-  };
 }
 
 export interface BlockScanAtomicPolicy {
@@ -1690,12 +1557,16 @@ export async function maybeSubmitBlockScanAtomic(params: {
   /** Explicit dry-run replay recording mode: keeps submission disabled while executing full standing-guard, submissionCoordinator, and DryRunBundleRouter adjudication. */
   dryRunRecordOnly?: boolean;
   onHistoricalEv?: (input: {
+    bribePaymentMode: BribePaymentMode;
+    minGuardProfitWeth?: bigint;
+    paymentUnavailable: boolean;
     evaluation: Awaited<ReturnType<typeof evaluateEv>>;
     calldata: string;
   }) => void;
   config: BlockScanAtomicPolicy;
   provider: ethers.JsonRpcProvider;
   walletAddress?: string;
+  walletFloorWei?: bigint;
   finalSimulationRuntime: FinalSimulationWorkRuntime<ResolvedPlan, SimulationResult>;
   lowerProfitableSimulation?: (
     plan: ResolvedPlan,
@@ -2080,17 +1951,12 @@ export async function maybeSubmitBlockScanAtomic(params: {
         throw error;
       },
     );
-    const walletBalPromise: Promise<bigint | undefined> =
-      params.walletAddress && !params.historicalReadOnly && typeof provider.getBalance === "function"
-        ? ownEvRead(provider.getBalance(params.walletAddress), "wallet balance").catch(() => undefined)
-        : Promise.resolve(config.dryRun ? 10_000_000_000_000_000_000n : undefined);
-    const [simulationResult, preparationResult, walletBalResult] = await Promise.allSettled([
-      simulation,
-      evPreparation,
-      walletBalPromise,
-    ]);
-    const walletBalanceWei =
-      walletBalResult.status === "fulfilled" ? walletBalResult.value : undefined;
+    // Start the shared read in parallel. Failed simulations never join it, and
+    // abandoning this pass must not drain another lane's in-flight RPC.
+    const walletBalPromise = params.walletAddress && !config.bribeAllAboveGas
+      ? readPinnedWalletBalance(provider, params.walletAddress, sourceBlockHash).catch(() => undefined)
+      : undefined;
+    const [simulationResult, preparationResult] = await Promise.allSettled([simulation, evPreparation]);
     joinedAt = performance.now();
     for (const result of [simulationResult, preparationResult]) {
       if (result.status === "rejected" && result.reason instanceof RevmFatalError) {
@@ -2167,9 +2033,10 @@ export async function maybeSubmitBlockScanAtomic(params: {
       }
     };
     const profitableSim = sim.success && sim.netProfit > 0n;
-    const useFastV3Sweep =
-      profitableSim &&
-      canPayBribeViaCoinbase(config.bribePaymentMode, resolved.profitToken) &&
+    const walletBalanceWei = profitableSim && walletBalPromise
+      ? await awaitBlockScanDeadline(walletBalPromise, passDeadlineAtMs, "wallet balance", undefined, signal)
+      : undefined;
+    const useFastV3Sweep = profitableSim && resolved.profitToken.toLowerCase() === ADDR.WETH.toLowerCase() &&
       canUseFastV3WethSweep(config.fastV3Sweep, sim.preProfitTokenBalance, sim.netProfit);
     if (profitableSim) {
       if (preparationResult.status === "rejected") throw preparationResult.reason;
@@ -2318,7 +2185,43 @@ export async function maybeSubmitBlockScanAtomic(params: {
       config.minNetEth,
     );
     selectedProfitMode = selected.profitMode;
-    const ev = selected.evaluation;
+    const initial = selected.evaluation;
+    const defaultPaymentMode = canPayBribeViaCoinbase(config.bribePaymentMode, resolved.profitToken)
+      ? "coinbase-transfer" : "gas-priority-fee";
+    // Even a gross-mode session must first try positive EV with both payments.
+    const comparePayments = !config.bribeAllAboveGas &&
+      initial.feeStateAvailable && initial.gasMeasurementAvailable && initial.valuationAvailable &&
+      initial.expectedProfitEth > 0n && initial.maxBaseFeePerGas > 0n && sim.gasUsed > 0n &&
+      (!!params.walletAddress || !config.dryRun);
+    const payment = comparePayments && walletBalanceWei !== undefined
+      ? planExecutionPayment({
+          profitToken: resolved.profitToken,
+          simulatedProfitWeth: sim.netProfit,
+          rawSwapGasUsed: sim.gasUsed,
+          nextBaseFee: initial.maxBaseFeePerGas,
+          grossProfitWeth: initial.expectedProfitEth,
+          // BlockScan accepts only strictly greater than the configured floor.
+          minNetProfitWei: config.minNetEth + 1n,
+          walletBalance: walletBalanceWei,
+          walletFloorWei: params.walletFloorWei,
+          preWethBalance: sim.preProfitTokenBalance,
+          executeCalldataHex: sim.calldata,
+          nativeSweepSupported: Boolean(config.nativeCoinbaseSweep),
+          fastV3SweepSupported: useFastV3Sweep,
+          bribeBps: BigInt(config.bribeBps),
+        }) : null;
+    const wethPayment = payment?.wethPayment;
+    if (payment) selectedProfitMode = "positive-ev";
+    const paymentUnavailable = comparePayments && !payment &&
+      (walletBalanceWei === undefined || selectedProfitMode === "positive-ev");
+    const effectiveBribeMode = payment?.bribeMode ?? defaultPaymentMode;
+    const ev = payment ? {
+      ...initial,
+      gasUnits: payment.totalGasUsed,
+      gasCostEth: payment.baseGasCostWei,
+      bidEth: payment.coinbaseBidWei,
+      netEvWei: payment.expectedNetProfitWei,
+    } : initial;
     if (
       params.historicalExecutionMode === "source-block" &&
       ev.feeStateAvailable &&
@@ -2329,7 +2232,10 @@ export async function maybeSubmitBlockScanAtomic(params: {
       throw new Error("source-block EV and execution fee disagree");
     }
     if (params.historicalReadOnly) {
-      params.onHistoricalEv?.({ evaluation: ev, calldata: sim.calldata });
+      params.onHistoricalEv?.({
+        evaluation: ev, calldata: sim.calldata, bribePaymentMode: effectiveBribeMode,
+        minGuardProfitWeth: wethPayment?.minGuardProfitWeth, paymentUnavailable,
+      });
     }
     const {
       valuationAvailable,
@@ -2342,53 +2248,12 @@ export async function maybeSubmitBlockScanAtomic(params: {
       expectedProfitEth,
       maxBaseFeePerGas,
     } = ev;
-    let gasUnits = ev.gasUnits;
-    let gasCostEth = ev.gasCostEth;
-    let bidEth = ev.bidEth;
-    let netEvWei = ev.netEvWei;
-    let effectiveBribeMode: BribePaymentMode = canPayBribeViaCoinbase(
-      config.bribePaymentMode,
-      resolved.profitToken,
-    )
-      ? "coinbase-transfer"
-      : "gas-priority-fee";
-    if (
-      selectedProfitMode === "positive-ev" &&
-      feeStateAvailable &&
-      valuationAvailable &&
-      expectedProfitEth > 0n &&
-      maxBaseFeePerGas > 0n &&
-      resolved.profitToken.toLowerCase() === ADDR.WETH.toLowerCase() &&
-      sim.gasUsed > 0n &&
-      sim.preProfitTokenBalance !== undefined &&
-      walletBalanceWei !== undefined
-    ) {
-      const livePermitMinBalanceWei = readActivePermitMinimumBalanceWei();
-      const optimalBribe = selectOptimalWethBribeMode({
-        rawSwapGasUsed: sim.gasUsed,
-        nextBaseFee: maxBaseFeePerGas,
-        grossProfitWeth: expectedProfitEth,
-        minNetProfitWei: config.minNetEth,
-        walletBalance: walletBalanceWei,
-        ...(livePermitMinBalanceWei !== undefined ? { walletFloorWei: livePermitMinBalanceWei } : {}),
-        preWethBalance: sim.preProfitTokenBalance,
-        executeCalldataHex: sim.calldata,
-        nativeSweepSupported: Boolean(config.nativeCoinbaseSweep),
-        fastV3SweepSupported: Boolean(config.fastV3Sweep),
-        computeBribeWei: (dist) => {
-          if (dist <= config.minNetEth) return 0n;
-          const maxAllowed = dist - config.minNetEth;
-          const target = (dist * BigInt(config.bribeBps)) / 10_000n;
-          return target < maxAllowed ? target : maxAllowed;
-        },
-      });
-      if (optimalBribe && optimalBribe.bribeMode === "gas-priority-fee") {
-        effectiveBribeMode = "gas-priority-fee";
-        gasUnits = optimalBribe.totalGasUsed;
-        gasCostEth = optimalBribe.baseGasCostWei;
-        bidEth = optimalBribe.coinbaseBidWei;
-        netEvWei = optimalBribe.expectedNetProfitWei;
-      }
+    const { gasUnits, gasCostEth, bidEth, netEvWei } = ev;
+    if (paymentUnavailable) {
+      recordAuditEv({ executionStatus: "pass", decision: "reject", reason: "below_ev_gate" });
+      drop(targetBlock, "submit_gate", "below_ev_gate",
+        walletBalanceWei === undefined ? "pinned wallet balance unavailable" : "no affordable payment");
+      return finish("below_ev_gate");
     }
     recordAuditEv({
       executionStatus: "pass",
@@ -2599,6 +2464,7 @@ export async function maybeSubmitBlockScanAtomic(params: {
           bribeBps: config.bribeBps,
           bribeWei: bidEth,
           bribePaymentMode: effectiveBribeMode,
+          ...(wethPayment ? { wethPayment } : {}),
           maxBaseFeePerGas,
           gasUsed: gasUnits,
           ...(sim.preProfitTokenBalance !== undefined
@@ -3190,10 +3056,12 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     throw new Error("SEARCHER_DISCOVERY_TO_BLOCK must be a non-negative safe integer");
   }
   const startupDexSourceBlockHash = await readBlockHash(provider, discoveryToBlock);
-  const readStartupExecutorCode = () =>
+  let startupExecutorCode: Promise<string> | undefined;
+  const readStartupExecutorCode = () => startupExecutorCode ??= (
     historicalReadOnly || explicitAnchor
       ? provider.getCode(executionIdentity.executor, discoveryToBlock)
-      : provider.getCode(executionIdentity.executor);
+      : provider.getCode(executionIdentity.executor)
+  );
 
   const finalSimulationExecutorRuntimeCode = dryRunBotVmCodeOverride
     ? loadBotVmRuntimeCode(executionIdentity.transactionOrigin)
@@ -3239,21 +3107,6 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       })}`,
     );
   }
-  const startupSweepProbeCode =
-    finalSimulationExecutorRuntimeCode !== undefined
-      ? finalSimulationExecutorRuntimeCode.code
-      : atomicPolicy.bribePaymentMode === "coinbase-transfer"
-        ? await readStartupExecutorCode()
-        : undefined;
-  const executorNativeCoinbaseSweep = supportsBotVmNativeCoinbaseSweep(startupSweepProbeCode);
-  const executorFastV3Sweep = supportsBotVmV3FastOpcodes(startupSweepProbeCode);
-  const runtimeAtomicPolicy: BlockScanAtomicPolicy = executorNativeCoinbaseSweep
-    ? {
-        ...atomicPolicy,
-        nativeCoinbaseSweep: true,
-        ...(executorFastV3Sweep ? { fastV3Sweep: true } : {}),
-      }
-    : atomicPolicy;
   if (enableBlockScan) {
     console.log(
       `[searcher/live] block-scan amount selection=sim final simulation method=${blockScanFinalSimulationMethod} slots=${blockScanFinalSimulationConcurrency}`,
@@ -3577,6 +3430,10 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
   if (simulationCode === "0x") {
     throw new Error("node simulation requires the configured executor runtime");
   }
+  const executionCore = createExecutionCore({
+    env, dryRun: atomicPolicy.dryRun, rpcUrl, executor: executionIdentity.executor, owner: executionIdentity.transactionOrigin,
+    executorCode: simulationCode, override: finalSimulationExecutorRuntimeCode, chainDiagnostics: chainDiagnosticCode,
+  });
   const familySimulationExecutorCode = {
     code: simulationCode,
     keccak256: ethers.keccak256(simulationCode),
@@ -3683,28 +3540,31 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     }
   };
   let lastSyncedRadarSnapshot: EffectiveMidSnapshot | undefined;
-  const syncRadarQuotedEdges = (snapshot: EffectiveMidSnapshot): void => {
+  let searchable = 0;
+  const syncRadarQuotedEdges = (snapshot: EffectiveMidSnapshot, edges: readonly TokenEdge[]): void => {
     try {
-      if (snapshot === lastSyncedRadarSnapshot) return;
-      if (
-        lastSyncedRadarSnapshot !== undefined &&
-        strictRuntimeRoot.applyRadarQuotedEdgeDelta !== undefined
-      ) {
-        const delta = effectiveQuotedMembershipChanges(snapshot, lastSyncedRadarSnapshot);
-        if (delta !== undefined) {
-          strictRuntimeRoot.applyRadarQuotedEdgeDelta(delta.added, delta.removed);
-          lastSyncedRadarSnapshot = snapshot;
-          return;
-        }
+      if (snapshot === lastSyncedRadarSnapshot || !snapshot.complete) return;
+      const delta = lastSyncedRadarSnapshot && typeof strictRuntimeRoot.applyRadarQuotedEdgeDelta === "function"
+        ? effectiveSearchPriceMembershipChanges(snapshot, lastSyncedRadarSnapshot, edges)
+        : undefined;
+      if (delta) {
+        strictRuntimeRoot.applyRadarQuotedEdgeDelta(delta.added, delta.removed);
+        searchable += delta.added.length - delta.removed.length;
+      } else {
+        const ids = effectiveSearchPriceIds(snapshot, edges);
+        strictRuntimeRoot.updateRadarQuotedEdges?.(ids);
+        searchable = ids.size;
       }
-      const quotedEdgeIds: string[] = [];
-      for (const [edgeId, row] of snapshot.rows) {
-        if (row.status === "quoted") quotedEdgeIds.push(edgeId);
-      }
-      strictRuntimeRoot.updateRadarQuotedEdges?.(quotedEdgeIds);
       lastSyncedRadarSnapshot = snapshot;
+      const current = effectiveMidStatusCounts(snapshot).quoted;
+      console.log(`[searcher/search-price-table] ${JSON.stringify({
+        sourceBlock: snapshot.source.number, sourceBlockHash: snapshot.source.hash,
+        generation: snapshot.source.generation, searchable, current,
+        rankingOnly: searchable - current, incremental: !!delta,
+      })}`);
     } catch {
-      /* Diagnostic only. */
+      /* Diagnostic only. Rebuild from the next complete publication. */
+      lastSyncedRadarSnapshot = undefined;
     }
   };
   let pendingFreshStartupDirections: ReadonlySet<string> | undefined;
@@ -3738,7 +3598,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     skipEffectiveEthView: priceWarmOnly,
     recordPricing: (publication) => {
       if (publication.snapshot.effectiveMids?.complete) {
-        syncRadarQuotedEdges(publication.snapshot.effectiveMids);
+        syncRadarQuotedEdges(publication.snapshot.effectiveMids, publication.snapshot.graph.edges);
         pendingFreshStartupDirections = undefined;
         pendingExtraTouchedStateKeys = undefined;
         if (!samplePricesPublished) {
@@ -4325,7 +4185,6 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
             },
           },
           onVerifiedEffectiveRestore: (table, restoredGraph) => {
-            syncRadarQuotedEdges(table);
             if (store.ownsAnchoredEffectiveTable(restored, table)) {
               defaultProgramBindingStore.withDeferredFlush(() => {
                 bindVerifiedSqlNativePoolRestore(
@@ -4350,6 +4209,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
                 );
               });
             }
+            syncRadarQuotedEdges(table, restoredGraph.edges);
           },
           control: {
             signal: blockScanRuntimeAbort.signal,
@@ -4609,22 +4469,14 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
   let radarBlockCounter = 0;
   const directFinalSimulation =
     enableBlockScan && blockScanFinalSimulationMethod === "eth_simulateV1"
-      ? Object.assign(
-          new EthSimulateV1Simulator(
-            rpcUrl,
-            executionIdentity.executor,
-            executionIdentity.transactionOrigin,
-            finalSimulationExecutorRuntimeCode,
-            rawExecutionEntry,
-            chainDiagnosticCode,
-            {
-              solverBatchProbe: env.SEARCHER_SOLVER_BATCH_PROBE !== "0",
-              staticLowering: env.SEARCHER_BOTVM_STATIC_LOWERING !== "0",
-            },
-          ),
-          { concurrency: blockScanFinalSimulationConcurrency },
-        )
+      ? Object.assign(executionCore.createSimulator(), { concurrency: blockScanFinalSimulationConcurrency })
       : undefined;
+  const execution = executionCore.blockScan({
+    policy: atomicPolicy, settings: blockScanStageSettings, simulator: directFinalSimulation,
+    simRejects: blockScanSimRejects, poolRevertAttributor: blockScanPoolRevertAttributor,
+    record: logBlockScanAmountEvent,
+  });
+  const runtimeAtomicPolicy = execution.atomic.config;
   const blockScanRuntimeLoop = new BlockScanRuntimeLoop({
     enabled: enableBlockScan,
     ...(historicalReadOnly ? { historicalReadOnly: true as const } : {}),
@@ -4755,14 +4607,6 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     blockScanConfig: blockScanCfg,
     executionWorkers: blockScanExecutionWorkers,
     finalSimulationWorkers: blockScanFinalSimulationWorkers,
-    amountSelectorFactory: createBlockScanLiveAmountSelectorFactory({
-      executor: executionIdentity.executor,
-      quoteConcurrency: blockScanSolverSearch.quoteConcurrency,
-      singleFunding: blockScanStageSettings.singleFunding,
-      simRejects: blockScanSimRejects,
-      poolRevertAttributor: blockScanPoolRevertAttributor,
-      record: logBlockScanAmountEvent,
-    }),
     directFinalSimulation,
     rpcUrl,
     strictSession: strictSessionFor,
@@ -4871,20 +4715,8 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     runtimePublicationReserveMs: blockScanRuntimePublicationReserveMs,
     refineCandidates: blockScanRefineCandidates,
     solveReserveMs: blockScanSolveReserveMs,
-    solverGridHalfWidth: blockScanSolverSearch.gridHalfWidth,
-    solverAmountGrid: blockScanSolverSearch.amountGrid,
-    solverQuoteToleranceRawUnits: blockScanSolverSearch.quoteToleranceRawUnits,
     amountReference: blockScanAmountReference,
-    solverGssMaxTries: blockScanSolverSearch.gssMaxTries,
-    solverFinalSimTopN: resolveBlockScanSolverFinalSimTopN(env),
-    solverParallelCoarseGrid: resolveBlockScanSolverParallelCoarse(env),
-    solverTopKAfterP: resolveBlockScanSolverTopKAfterP(env),
-    earlyCoarseSubmit: resolveBlockScanEarlyCoarseSubmit(env),
-    profitMode: runtimeAtomicPolicy.blockScanProfitMode,
-    profitHaircutBps: runtimeAtomicPolicy.profitHaircutBps,
-    bribePaymentMode: runtimeAtomicPolicy.bribePaymentMode,
-    nativeCoinbaseSweep: runtimeAtomicPolicy.nativeCoinbaseSweep,
-    solverQuoteConcurrency: blockScanSolverSearch.quoteConcurrency,
+    ...execution.loop,
     exactConcurrency: blockScanExactConcurrency,
     exactProbeTimeoutMs: blockScanExactProbeTimeoutMs,
     exactRpcBatchSize: blockScanExactRpcBatchSize,
@@ -4980,28 +4812,15 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     readBlockHash,
     formatRouteKey: formatBlockScanRouteKey,
     formatRing: formatBlockScanRing,
-    isRouteSimRejected: (opp) =>
-      blockScanSimRejects.has(blockScanRouteId(opp.seedEdges)) ||
-      opp.seedEdges.some((edge) => blockScanSimRejects.hasPool(edge)),
-    isPoolSimRejected: blockScanSimRejects.poolPredicate(),
     submitAtomic(atomicInput) {
       return maybeSubmitBlockScanAtomic({
         ...atomicInput,
-        ...(directFinalSimulation
-          ? {
-              lowerProfitableSimulation: (plan, sim, control) =>
-                directFinalSimulation.tryLowerProfitablePlan(plan, sim, control),
-            }
-          : {}),
+        ...execution.atomic,
         ...(historicalReadOnly ? { historicalReadOnly: true } : {}),
         ...(dryRunRecordOnly ? { dryRunRecordOnly: true } : {}),
-        config: runtimeAtomicPolicy,
         provider,
-        walletAddress: input.walletAddress,
         bundleRouter,
         submissionCoordinator,
-        simRejects: blockScanSimRejects,
-        poolRevertAttributor: blockScanPoolRevertAttributor,
         onSuccessfulSimulation: (sample) =>
           blockScanAmountReference.recordSimulation(sample),
         strategyVersions: {
@@ -5302,14 +5121,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     const claimSimulator =
       params.simulator ??
       directFinalSimulation ??
-      new EthSimulateV1Simulator(
-        rpcUrl,
-        executionIdentity.executor,
-        executionIdentity.transactionOrigin,
-        finalSimulationExecutorRuntimeCode,
-        rawExecutionEntry,
-        chainDiagnosticCode,
-      );
+      executionCore.createSimulator();
     const claimSettlementTokens = new Set<string>(
       [...flashEntryTokens].filter(
         (t) => t.toLowerCase() !== ethers.ZeroAddress.toLowerCase(),
@@ -5545,6 +5357,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
   return {
     dirs: isolatedDirs,
     executionIdentity,
+    executionCore,
     enableBlockScan,
     blockScanCfg,
     blockScanStageSettings,

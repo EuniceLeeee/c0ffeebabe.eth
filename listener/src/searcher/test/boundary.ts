@@ -1,3 +1,4 @@
+import { executionBoundaryViolations } from "./execution-boundary.js";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { VICTIM_FIXTURES, assertVictimFixturesAreNotArbs } from "../fixtures/victims.js";
@@ -518,6 +519,11 @@ const BUILDER_ENDPOINT_TOKENS = [
   "rpc.buildernet.org",
   "rpc.quasar.win",
   "rpc.eurekabuilder.xyz",
+  "rpc.btcs.com",
+  "rpc.zeusbuilder.xyz",
+  "originator.orderflow.ethgas.com",
+  "builder-rpc-us.ultrasound.money",
+  "rpc.vbuilder.xyz",
 ];
 
 function checkLegacyBackrunRemovalBoundary(failures: string[]): void {
@@ -700,6 +706,8 @@ function main(): void {
     const rel = relative(process.cwd(), file);
     if (rel.endsWith("src/searcher/test/boundary.ts")) continue;
     const text = readFileSync(file, "utf8");
+
+    for (const violation of executionBoundaryViolations(rel, text)) failures.push("[execution] " + violation);
 
     if (TEST_ORCHESTRATION_FILES.has(rel) || rel.startsWith("src/searcher/witness-replay/")) {
       for (const forbidden of FORBIDDEN_LOW_LEVEL_LIVE_PRICING_IMPORTS_IN_TEST) {

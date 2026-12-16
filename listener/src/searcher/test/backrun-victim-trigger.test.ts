@@ -55,6 +55,7 @@ import {
   parsePublicMempoolTriggerEnv,
   routeBackrunWaveBySource,
 } from "../runtime/public-mempool-backrun-trigger.js";
+import { createExecutionCore } from "../execution/execution-core.js";
 import { createPinnedOwnerStateReader } from "../runtime/backrun-victim-runtime.js";
 import { parseShadowSubmissionGroups } from "../competitor-triage.js";
 import { buildSqlPoolLegResolver } from "../sql-pool-leg-resolver.js";
@@ -83,6 +84,8 @@ import {
   bindVerifiedSqlNativePoolRestore,
   buildEffectiveMids,
   countEffectiveUsableQuotes,
+  effectiveSearchPriceIds,
+  effectiveSearchPriceMembershipChanges,
   effectiveEnumerationMids,
   exportEffectiveMidReplayState,
   restoreEffectiveMidReplayState,
@@ -90,6 +93,7 @@ import {
 } from "../blockscan-effective-mid.js";
 import {
   createBlockScanHistoricalScreen,
+  searchPriceChangesSince,
   detectProductionBlockScanOpportunities,
 } from "../detector/blockscan-scanner-production.js";
 import type { AdapterRuntimeSnapshot } from "../adapter-runtime-coordinator.js";
@@ -242,10 +246,11 @@ function addressClassifier(graph: BackrunOverlayGraph): (logs: readonly Observed
 }
 
 function newEvaluator(
-  o: Omit<VictimOverlayEvaluatorOptions, "classifyVictimLogs" | "standingMarkerPath"> &
-    Partial<Pick<VictimOverlayEvaluatorOptions, "classifyVictimLogs" | "standingMarkerPath">>,
+  o: Omit<VictimOverlayEvaluatorOptions, "classifyVictimLogs" | "standingMarkerPath" | "getOwnerAvailableEthWei"> &
+    Partial<Pick<VictimOverlayEvaluatorOptions, "classifyVictimLogs" | "standingMarkerPath" | "getOwnerAvailableEthWei">>,
 ): VictimOverlayEvaluator {
   return new VictimOverlayEvaluator({
+    getOwnerAvailableEthWei: () => 100n * 10n ** 18n,
     classifyVictimLogs: addressClassifier(o.graph),
     standingMarkerPath: MISSING_CREDIT_MARKER,
     ...o,
@@ -1731,6 +1736,50 @@ test("v3.1 Gate 2-2 & 2-3: EthSimulateV1Simulator prefixCalls cross-victim isola
     assert.ok(batchSenders.includes(victimA[0]!.from));
     assert.ok(batchSenders.includes(victimB[0]!.from));
 
+    // The unmodified shared simulator must see the victim and its own calls
+    // unchanged after the transport has verified the mined revert.
+    const { startHistoricalVictimRpc } = await import("../backrun/historical-victim-rpc.js");
+    const tx = { ...victimA[0]!, source: "historical-replay" as const, hash: ethers.id("mined"),
+      receivedAtMs: 1, value: "0x0", gas: "0x6000", nonce: "0x1" };
+    let sawFinal = false;
+    const replay = await startHistoricalVictimRpc({
+      async postBatch() { throw Error("unexpected batch"); },
+      async postSingle(req) {
+        const block = (req.params[0] as any).blockStateCalls[0];
+        assert.equal(block.calls.length, 5);
+        assert.equal(block.calls[0].data, "0x9876");
+        assert.equal(block.calls[1].from, tx.from);
+        assert.equal(block.blockOverrides.prevRandao, header.hash);
+        assert.equal(block.blockOverrides.feeRecipient, POOL_A);
+        sawFinal = true;
+        return { jsonrpc: "2.0", id: req.id, result: [{
+          ...block.blockOverrides, timestamp: block.blockOverrides.time, parentHash: source.hash,
+          calls: [
+            { status: "0x0", gasUsed: "0x6000", returnData: "0x" },
+            { status: "0x1", gasUsed: "0x6000", returnData: "0x" },
+            { status: "0x1", gasUsed: "0x7000", returnData: obsReturn(100n) },
+            { status: "0x1", gasUsed: "0x20000", returnData: "0x" },
+            { status: "0x1", gasUsed: "0x7000", returnData: obsReturn(100000000000000n) },
+          ],
+        }] };
+      },
+    }, {
+      tx, minedBlock: source.number + 1, txIndex: 1, parentHead: SAMPLE_HEAD, prefixComplete: true,
+      skippedRevertedPrefixTxs: 0, truncatedPrefixTxs: 0,
+      blockPrefixTxs: [{ ...tx, nonce: "0x0", hash: ethers.id("prior"), data: "0x9876", receiptStatus: "0x0", transactionIndex: 0 }],
+      targetBlockOverrides: { timestamp: header.timestamp + 12, gasLimit: header.gasLimit, prevRandao: header.hash,
+        feeRecipient: POOL_A, baseFeePerGas: header.baseFeePerGas },
+    }, false);
+    try {
+      const historical = new EthSimulateV1Simulator(replay.simulatorUrl, EXECUTOR, OWNER, runtimeImg, true);
+      const verified = await historical.simulate(flowPlan, {
+        source, header, prefixCalls: victimA, signal: new AbortController().signal, deadlineAtMs: Date.now() + 5000,
+      });
+      assert.equal(sawFinal, true);
+      assert.equal(replay.failure(), null);
+      assert.equal(verified.success, true);
+    } finally { replay.close(); }
+
     // 2. Prefix-call revert check: reverted prefix call MUST fail closed as PREFIX_CALL_REVERTED!
     revertPrefixMode = true;
     const revRes = await sim.simulate(flowPlan, {
@@ -2303,12 +2352,14 @@ test("Credit (lend) legs are routable in the overlay like BlockScan; admission i
   assert(r.candidates.some((c) => c.edgeIds.join(",") === "dex:W>B,credit:B>W"));
 });
 
-test("loadHistoricalVictim replays only successful earlier txs of the victim's block as prefix", async () => {
+test("historical victim retains reverted predecessors, creations and mined header through shared simulations", async () => {
   const victimHash = "0x" + "aa".repeat(32);
   const okHash = "0x" + "01".repeat(32);
   const revertedHash = "0x" + "02".repeat(32);
+  const blockHash = "0x" + "12".repeat(32);
+  let omitReceipt = false;
   const txFields = (hash: string, idx: number) => ({
-    hash, from: VICTIM_FROM, to: ROUTER_TO, input: "0x1234", value: "0x0", gas: "0x5208", nonce: `0x${idx}`,
+    hash, blockHash, from: VICTIM_FROM, to: idx === 0 ? null : ROUTER_TO, input: "0x1234", value: "0x0", gas: "0x5208", nonce: `0x${idx}`,
     maxFeePerGas: "0x3b9aca00", maxPriorityFeePerGas: "0x0", type: "0x2", blockNumber: "0x64", transactionIndex: `0x${idx}`,
   });
   const header = { number: "0x63", hash: "0x" + "63".repeat(32), parentHash: "0x" + "62".repeat(32), timestamp: "0x10",
@@ -2321,11 +2372,13 @@ test("loadHistoricalVictim replays only successful earlier txs of the victim's b
     },
     async postBatch(reqs) {
       return reqs.map((r) => r.method === "eth_getBlockByNumber"
-        ? { id: r.id, result: { transactions: [txFields(okHash, 0), txFields(revertedHash, 1), txFields(victimHash, 2)] } }
+        ? { id: r.id, result: { ...header, number: "0x64", hash: "0x" + "12".repeat(32), parentHash: header.hash,
+          timestamp: "0x28", miner: POOL_A, mixHash: "0x" + "ff".repeat(32),
+          transactions: [txFields(okHash, 0), txFields(revertedHash, 1), txFields(victimHash, 2)] } }
         : { id: r.id, result: [
-          { transactionHash: okHash, status: "0x1" },
-          { transactionHash: revertedHash, status: "0x0" },
-          { transactionHash: victimHash, status: "0x1" },
+          { transactionHash: okHash, status: "0x1", blockHash, transactionIndex: "0x0" },
+          ...omitReceipt ? [] : [{ transactionHash: revertedHash, status: "0x0", blockHash, transactionIndex: "0x1" }],
+          { transactionHash: victimHash, status: "0x1", blockHash, transactionIndex: "0x2" },
         ] });
     },
   };
@@ -2333,8 +2386,47 @@ test("loadHistoricalVictim replays only successful earlier txs of the victim's b
   assert.equal(victim.minedBlock, 100);
   assert.equal(victim.txIndex, 2);
   assert.equal(victim.parentHead.number, 99);
-  assert.deepEqual(victim.blockPrefixTxs.map((t) => t.hash), [okHash]);
-  assert.equal(victim.skippedRevertedPrefixTxs, 1);
+  assert.deepEqual(victim.blockPrefixTxs.map(t => [t.hash, t.transactionIndex, t.nonce, t.receiptStatus]), [
+    [okHash, 0, "0x0", "0x1"], [revertedHash, 1, "0x1", "0x0"],
+  ]);
+  assert.equal(victim.skippedRevertedPrefixTxs, 0);
+  assert.equal(victim.prefixComplete, true);
+  assert.equal((await loadHistoricalVictim(rpc, victimHash, { maxBlockPrefixTxs: 1 })).prefixComplete, false);
+  omitReceipt = true;
+  assert.equal((await loadHistoricalVictim(rpc, victimHash)).prefixComplete, false);
+  const { startHistoricalVictimRpc } = await import("../backrun/historical-victim-rpc.js");
+  const { checkHistoricalPrefix } = await import("../backrun/victim-evaluator.js");
+  assert.equal(checkHistoricalPrefix([], [{ ...victim.blockPrefixTxs[0]!, receiptStatus: null }]), "prefix_incomplete");
+  let wire: any;
+  let statuses = ["0x1", "0x0", "0x1", "0x1"];
+  const replay = await startHistoricalVictimRpc({
+    ...rpc,
+    async postSingle(req) {
+      wire = (req.params[0] as any).blockStateCalls[0];
+      return { jsonrpc: "2.0", id: req.id, result: [{ calls: statuses.map(status => ({ status })) }] };
+    },
+  }, victim, false);
+  try {
+    const send = () => fetch(replay.simulatorUrl, { method: "POST", body: JSON.stringify({
+      jsonrpc: "2.0", id: 1, method: "eth_simulateV1",
+      params: [{ blockStateCalls: [{
+        blockOverrides: { number: "0x64", time: "0x28", baseFeePerGas: header.baseFeePerGas, gasLimit: header.gasLimit },
+        calls: [{ from: victim.tx.from, to: victim.tx.to, data: victim.tx.data }, { from: OWNER }],
+      }] }, { blockHash: header.hash, requireCanonical: true }],
+    }) });
+    for (let round = 2; round <= 3; round++) {
+      const res = await send();
+      assert.equal(res.status, 200);
+      assert.equal((await res.json() as any).result[0].calls.length, 2);
+      assert.equal(wire.calls.length, 4);
+      assert.equal("to" in wire.calls[0], false);
+      assert.equal(wire.blockOverrides.prevRandao, victim.targetBlockOverrides.prevRandao);
+      assert.equal(wire.blockOverrides.feeRecipient, POOL_A.toLowerCase());
+    }
+    statuses = ["0x1", "0x1", "0x1", "0x1"];
+    assert.equal((await send()).status, 502);
+    assert.equal(replay.failure(), "prefix_diverged");
+  } finally { replay.close(); }
   assert.equal(victim.tx.source, "historical-replay");
 });
 
@@ -2532,7 +2624,8 @@ test("BackrunOverlayGraph.applyPricing immediately hydrates same-block restoredP
         program: e === edges[0] ? "0x01" : e === edges[1] ? "0x02" : "0x03",
       }),
     }) as unknown as StrictProductionRuntimeSession;
-  const buildSnap = (n: number, prev: Awaited<ReturnType<typeof buildEffectiveMids>> | undefined, choose?: string[]) => {
+  const planOwner = {};
+  const buildSnap = (n: number, prev: Awaited<ReturnType<typeof buildEffectiveMids>> | undefined, choose?: string[], disabled: string[] = []) => {
     const hash = `0x${n.toString(16).padStart(64, "0")}`;
     return buildEffectiveMids({
       pricing: {
@@ -2546,7 +2639,11 @@ test("BackrunOverlayGraph.applyPricing immediately hydrates same-block restoredP
       },
       previous: prev,
       touchedStateKeys: prev ? new Set(choose ?? []) : undefined,
-      ...(choose ? { poolPriceRefreshPlan: { shouldRefresh: (e) => choose.includes(ids(e)) } } : {}),
+      ...(choose ? { poolPriceRefreshPlan: {
+        planOwner,
+        candidateRefreshEdgeIds: () => new Set(choose),
+        shouldRefresh: (e) => choose.includes(ids(e)),
+      } } : {}),
       weth: WETH,
       fixedWethInput: 100n,
       maxInputPathHops: 4,
@@ -2554,7 +2651,7 @@ test("BackrunOverlayGraph.applyPricing immediately hydrates same-block restoredP
       enumerationSpreadBps: 0,
       concurrency: 1,
       control: {},
-      disabledEdgeIds: new Set(),
+      disabledEdgeIds: new Set(disabled),
       quote: async (q) => {
         const r = await pre.quoteEffective({ ...q, edges, prepareQuote: async () => {}, sessionFor });
         assert(r);
@@ -2569,6 +2666,43 @@ test("BackrunOverlayGraph.applyPricing immediately hydrates same-block restoredP
   assert.equal(b102.rows.get("fund-A")!.status, "missing-valuation");
   assert.equal(b102.rows.get("fund-B")!.status, "missing-valuation");
   assert.equal(b102.rows.get("market")!.status, "quoted");
+
+  // Same numerical amounts cross the current / ranking-only boundary in both directions.
+  const live = new BackrunOverlayGraph({ hopTokensPerStep: 0 });
+  const publish = (snapshot: typeof b100) => ({
+    graph: { edges }, sourceBlock: snapshot.source.number, sourceBlockHash: snapshot.source.hash,
+    generation: snapshot.source.generation, effectiveMids: snapshot,
+  } as unknown as BlockScanStateSnapshot);
+  live.applyPricing(publish(b100));
+  live.applyPricing(publish(b101));
+  assert.equal(live.quotedEdgeCount, 3);
+  assert.equal(live.historicalEdgeCount, 3);
+  assert.equal(live.getQuote("market")?.historical, true);
+  assert.equal(live.getQuote("market")?.variantId, undefined);
+  assert.deepEqual(effectiveSearchPriceIds(b100, edges), effectiveSearchPriceIds(b101, edges));
+  assert.equal(searchPriceChangesSince(publish(b102), b100), undefined, "missed parent must use full screen");
+  const update = searchPriceChangesSince(publish(b102), b101);
+  assert(update, "consecutive producer snapshots should use the sparse screen");
+  assert.deepEqual([...update.mids.keys()], ["market"]);
+  assert.deepEqual(effectiveSearchPriceMembershipChanges(b102, b101, edges), { added: [], removed: [] });
+  live.applyPricing(publish(b102));
+  assert.equal(live.getQuote("market")?.historical, undefined);
+  assert.equal(live.getQuote("market")?.variantId, "vmarket");
+  assert.equal(live.historicalEdgeCount, 2);
+  const b103 = await buildSnap(103, b102, [], ["fund-B"]);
+  assert.deepEqual(effectiveSearchPriceMembershipChanges(b103, b102, edges), { added: [], removed: ["fund-B"] });
+  assert.deepEqual(effectiveSearchPriceIds(b103, edges), new Set(["market", "fund-A"]));
+  live.applyPricing(publish(b103));
+  assert.equal(live.getQuote("fund-B"), undefined);
+  assert.equal(live.historicalEdgeCount, 2);
+  assert.equal(live.quotedEdgeCount, 2);
+  assert.throws(() => live.applyPricing({ ...publish(b103), sourceBlock: 104 }), /mismatched source/);
+  assert.equal(live.currentSourceBlock, 103);
+  const b104 = await buildSnap(104, b103, ["market"]);
+  assert.throws(() => live.applyPricing({ ...publish(b104), generation: 42 }), /mismatched source/);
+  assert.equal(live.currentSourceBlock, 103);
+  live.applyPricing(publish(b104));
+  assert.equal(live.getQuote("market")?.variantId, "vmarket");
 
   const exported = structuredClone(exportEffectiveMidReplayState(b102)!);
   assert.equal(exported.poolOrigins?.length, 2);
@@ -2869,6 +3003,8 @@ test("BackrunRouteCompilerImpl injects live creditRuntimeRate and bypasses legCa
       creditRuntimeRate?: { amountIn: bigint; amountOut: bigint };
     }) {
       const edgeId = String(req.edge.canonicalEdgeId);
+      // A rate-dependent leg declines the initial self-contained compilation attempt.
+      if (edgeId === "credit:usdc->weth" && !req.creditRuntimeRate) return null;
       buildCalls.push({ edgeId, creditRuntimeRate: req.creditRuntimeRate });
       if (edgeId === "credit:usdc->weth") {
         assert(req.creditRuntimeRate, "credit leg must receive creditRuntimeRate");
@@ -3484,6 +3620,10 @@ test("createBackrunVictimRuntime applies pricing synchronously via headerFor/pub
       sqlProducer: { trials: { ids: new Set<string>() }, flashTokens: [] as string[] },
       rethTransportScheduler: scheduler,
       enumerationMaxHops: 4,
+      executionCore: createExecutionCore({
+        dryRun: true, env: {}, rpcUrl, executor: EXECUTOR, owner: OWNER,
+        executorCode: "0x", override: loadBotVmRuntimeCode(OWNER),
+      }),
       latestPricingSnapshot: () => snap100,
       onPricingPublished: (fn: (s: BlockScanStateSnapshot, h?: BlockScanObservedHeader) => void) => {
         listeners.add(fn);
@@ -4994,4 +5134,52 @@ test("VictimOverlayEvaluator defaults to 9900 bps (99%) bribe and safely caps th
   assert.equal(thin.waves.length, 1);
   assert.equal(thin.waves[0]!.coinbaseBidWei, thinExpectedBid);
   assert(thin.waves[0]!.expectedNetProfitWei >= 1_000_000_000_000n);
+});
+
+test("mixed logs and verified cold calls prepare the standby leg under the dependency cap", async () => {
+  const [first, , other] = makeBaseGraphItems();
+  const graph = overlayGraph([{ edge: first!.edge }, other!]);
+  const cold = first!.edge.edgeId;
+  const direct = other!.edge.edgeId;
+  const seen: string[] = [];
+  const calls = [cold, direct, ...Array.from({ length: 14 }, (_, i) => `dep-${i}`)];
+  let header: any;
+  const evaluator = newEvaluator({
+    graph,
+    rpc: {
+      async postBatch(reqs) {
+        header = (reqs[0]!.params[0] as any).blockStateCalls[0].blockOverrides;
+        return [{ id: 1, result: [{ calls: [{ status: "0x1", logs: [{ address: POOL_B }] }] }] }];
+      },
+      async postSingle() { throw Error("probe should stop after compilation"); },
+    },
+    classifyVictimLogs: (logs, source, meta) => classifyVictimLogs({
+      source, logs, victimCallTarget: meta?.callTarget, victimSender: meta?.sender,
+      resolver: (_obs, _source, _hit, physical) => { physical?.([direct]); return [direct, "unrelated"]; },
+      resolveCallTargetEdges: addr => addr === ROUTER_TO.toLowerCase() ? calls : [],
+      isRoutable: id => id !== cold,
+      isWakeableViaCallTarget: id => id === cold,
+    }),
+    routeCompiler: {
+      ownerAddress: OWNER, executorAddress: EXECUTOR,
+      isEdgeFastReady: id => id === direct,
+      prepareEdges: async ids => { seen.push(...ids); },
+      compileQuoteProbeItem: () => null,
+      compileCycleExecution: () => null,
+    },
+  });
+  const report = await evaluator.evaluate({
+    tx: { source: "historical-replay", receivedAtMs: Date.now(), hash: "0x" + "77".repeat(32),
+      from: VICTIM_FROM, to: ROUTER_TO, nonce: "0x1", gas: "0x50000", data: "0x1234", value: "0x0" },
+    skipSenderNonceCheck: true, head: SAMPLE_HEAD,
+    targetBlockOverrides: { timestamp: SAMPLE_HEAD.timestamp + 36, baseFeePerGas: 123n, prevRandao: SAMPLE_HEAD.hash, feeRecipient: POOL_A },
+  });
+  assert.equal(header.time, "0x" + (SAMPLE_HEAD.timestamp + 36).toString(16));
+  assert.equal(header.baseFeePerGas, "0x7b");
+  assert.equal(header.prevRandao, SAMPLE_HEAD.hash);
+  assert.deepEqual(seen, [direct, cold, ...calls.slice(2, 13)]);
+  assert.equal(report.impact?.dependencyEdgeIds.includes(direct), false);
+  assert.ok(report.impact?.rawTouchedAddresses?.includes(ROUTER_TO.toLowerCase()));
+  assert.equal(graph.getQuote(cold), undefined);
+  assert.equal(report.round2Funnel?.capped, 4);
 });

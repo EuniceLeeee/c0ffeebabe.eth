@@ -29,6 +29,45 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+// Single-listener fan-out per parent AbortSignal: avoids Node's AbortSignal.any()
+// O(dead * alive) FinalizationRegistry sweeps when thousands of per-item timers
+// share one block-level AbortSignal.
+const parentAbortHub = new WeakMap<AbortSignal, {
+  readonly subs: Set<AbortController>;
+  readonly onAbort: () => void;
+}>();
+
+function subscribeParentAbort(parentSignal: AbortSignal, child: AbortController): () => void {
+  if (parentSignal.aborted) {
+    if (!child.signal.aborted) child.abort(parentSignal.reason);
+    return () => {};
+  }
+  let entry = parentAbortHub.get(parentSignal);
+  if (!entry) {
+    const subs = new Set<AbortController>();
+    const onAbort = () => {
+      parentAbortHub.delete(parentSignal);
+      const reason = parentSignal.reason;
+      for (const sub of subs) {
+        if (!sub.signal.aborted) sub.abort(reason);
+      }
+      subs.clear();
+    };
+    entry = { subs, onAbort };
+    parentAbortHub.set(parentSignal, entry);
+    parentSignal.addEventListener("abort", onAbort, { once: true });
+  }
+  entry.subs.add(child);
+  const activeEntry = entry;
+  return () => {
+    activeEntry.subs.delete(child);
+    if (activeEntry.subs.size === 0 && parentAbortHub.get(parentSignal) === activeEntry) {
+      parentAbortHub.delete(parentSignal);
+      parentSignal.removeEventListener("abort", activeEntry.onAbort);
+    }
+  };
+}
+
 /** Production node sim only. All headers, simulations and retries share the
  * existing transport scheduler and one paced outlet, at most 200 requests/s.
  * 40 CU per simulation gives this task an 8,000 CU/s ceiling, with headroom for
@@ -345,14 +384,14 @@ export function createStartupNodeSimulation(input: {
             }
           }
           const laneLabel = eachBlock ? "each-block" : "default";
-          const DISPATCH_SLICE = 32;
+          const DISPATCH_SLICE = 6;
           if (envelopes.length <= DISPATCH_SLICE) {
             for (const env of envelopes) {
               void runEnvelope(group!.source, group!.observed, env, perCall, laneLabel);
             }
           } else {
-            // Yield between slices of 32 envelopes so compilation/JSON serialization
-            // finishes socket writes promptly without starving concurrent funding.
+            // Yield between small slices of envelopes so compilation/JSON serialization
+            // finishes socket writes promptly without starving concurrent funding or timers.
             let offset = 0;
             const dispatchNextSlice = () => {
               const end = Math.min(offset + DISPATCH_SLICE, envelopes.length);
@@ -377,9 +416,13 @@ export function createStartupNodeSimulation(input: {
     const remaining = control.deadlineAtMs! - Date.now();
     if (remaining <= 0) throw new StateCallAbortedError("startup node simulation deadline", "deadline");
     const deadline = new AbortController();
-    const timer = setTimeout(() => deadline.abort(new StateCallAbortedError("startup node simulation deadline", "deadline")),
-      Math.min(remaining, 2_147_483_647));
-    const signal = AbortSignal.any([control.signal, deadline.signal]);
+    const detachParent = subscribeParentAbort(control.signal, deadline);
+    const timer = setTimeout(() => {
+      if (!deadline.signal.aborted) {
+        deadline.abort(new StateCallAbortedError("startup node simulation deadline", "deadline"));
+      }
+    }, Math.min(remaining, 2_147_483_647));
+    const signal = deadline.signal;
     const started = performance.now(); let simulationMs = 0;
     try {
       signal.throwIfAborted();
@@ -414,7 +457,10 @@ export function createStartupNodeSimulation(input: {
         finally { simulationMs += performance.now() - dispatched; }
       });
       return { ...result, simulationMs, nodeQueueMs: Math.max(0, performance.now() - started - simulationMs) };
-    } finally { clearTimeout(timer); }
+    } finally {
+      clearTimeout(timer);
+      detachParent();
+    }
   };
   return Object.assign(run, { stats: () => Object.freeze({ ...stats }) });
 }

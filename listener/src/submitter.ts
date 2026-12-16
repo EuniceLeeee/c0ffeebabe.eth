@@ -7,7 +7,7 @@ import {
   type BuilderEvidenceSink,
 } from "./shared/builder-observations.js";
 import { ADDR } from "./shared/constants/addresses.js";
-import { computeSubmissionFees, BRIBE_WALLET_RESERVE, type BribeGasBasis } from "./shared/submission-fees.js";
+import { computeSubmissionFees, encodeWethPayment, BRIBE_WALLET_RESERVE, type BribeGasBasis, type WethPaymentPlan } from "./shared/submission-fees.js";
 import {
   buildOptimalWethSweepCalldata,
   buildWethProfitGuardCalldata,
@@ -50,6 +50,8 @@ export interface BuilderEndpoint {
   readonly endpointId?: string;
   readonly authSigner: boolean; // needs X-Flashbots-Signature
   readonly supportsCancel?: boolean; // accepts eth_cancelBundle({ replacementUuid })
+  readonly supportsReplacementUuid?: boolean; // accepts replacementUuid in eth_sendBundle (default true)
+  readonly supportsRevertingTxHashes?: boolean; // accepts revertingTxHashes in eth_sendBundle (default true)
 }
 
 export const DEFAULT_BUILDER_ENDPOINTS: readonly BuilderEndpoint[] = Object.freeze([
@@ -61,6 +63,25 @@ export const DEFAULT_BUILDER_ENDPOINTS: readonly BuilderEndpoint[] = Object.free
   Object.freeze({ name: "buildernet", url: "https://rpc.buildernet.org", authSigner: true, supportsCancel: true }),
   Object.freeze({ name: "quasar", url: "https://rpc.quasar.win", authSigner: false, supportsCancel: false }),
   Object.freeze({ name: "eureka", url: "https://rpc.eurekabuilder.xyz", authSigner: false, supportsCancel: false }),
+  Object.freeze({ name: "zeus", url: "https://rpc.zeusbuilder.xyz", authSigner: true, supportsCancel: true }),
+  Object.freeze({
+    name: "ethgas",
+    url: "https://originator.orderflow.ethgas.com/v1",
+    authSigner: false,
+    supportsCancel: false,
+    supportsReplacementUuid: false,
+    supportsRevertingTxHashes: false,
+  }),
+  Object.freeze({ name: "ultrasound", url: "https://builder-rpc-us.ultrasound.money", authSigner: false, supportsCancel: true }),
+  Object.freeze({
+    name: "vbuilder",
+    url: "https://rpc.vbuilder.xyz",
+    authSigner: false,
+    supportsCancel: false,
+    supportsReplacementUuid: false,
+  }),
+  Object.freeze({ name: "boba", url: "https://boba-builder.com/searcher/bundle", authSigner: false, supportsCancel: false }),
+  Object.freeze({ name: "btcs", url: "https://rpc.btcs.com", authSigner: false, supportsCancel: true }),
 ]);
 
 /** Regional Titan EU builder endpoint holding EU-only PropAMM makers (`disable_cross_region_sharing = true`, e.g. Goliath / Kaliber / Jolt). */
@@ -112,6 +133,7 @@ export async function submitBundle(params: {
   nativeCoinbaseSweep?: boolean;
   fastV3SweepSupported?: boolean;
   preWethBalance?: bigint;
+  wethPayment?: WethPaymentPlan;
   profitToken?: string;
   expectedProfit?: bigint;
   expectedProfitEth?: bigint;
@@ -144,6 +166,7 @@ export async function submitBundle(params: {
     nativeCoinbaseSweep: params.nativeCoinbaseSweep,
     fastV3SweepSupported: params.fastV3SweepSupported,
     preWethBalance: params.preWethBalance,
+    wethPayment: params.wethPayment,
     profitToken: params.profitToken, expectedProfit: params.expectedProfit, expectedProfitEth: params.expectedProfitEth,
     calldataHex,
     gasUsed,
@@ -202,6 +225,7 @@ export async function submitMevShareBundle(params: {
   nativeCoinbaseSweep?: boolean;
   fastV3SweepSupported?: boolean;
   preWethBalance?: bigint;
+  wethPayment?: WethPaymentPlan;
   profitToken?: string;
   expectedProfit?: bigint;
   expectedProfitEth?: bigint;
@@ -234,6 +258,7 @@ export async function submitMevShareBundle(params: {
     nativeCoinbaseSweep: params.nativeCoinbaseSweep,
     fastV3SweepSupported: params.fastV3SweepSupported,
     preWethBalance: params.preWethBalance,
+    wethPayment: params.wethPayment,
     profitToken: params.profitToken, expectedProfit: params.expectedProfit, expectedProfitEth: params.expectedProfitEth,
     calldataHex,
     gasUsed,
@@ -318,6 +343,7 @@ export async function submitStandaloneBundle(params: {
   nativeCoinbaseSweep?: boolean;
   fastV3SweepSupported?: boolean;
   preWethBalance?: bigint;
+  wethPayment?: WethPaymentPlan;
   profitToken?: string;
   expectedProfit?: bigint;
   expectedProfitEth?: bigint;
@@ -351,6 +377,7 @@ export async function submitStandaloneBundle(params: {
     nativeCoinbaseSweep: params.nativeCoinbaseSweep,
     fastV3SweepSupported: params.fastV3SweepSupported,
     preWethBalance: params.preWethBalance,
+    wethPayment: params.wethPayment,
     profitToken: params.profitToken, expectedProfit: params.expectedProfit, expectedProfitEth: params.expectedProfitEth,
     calldataHex,
     gasUsed,
@@ -404,6 +431,7 @@ export async function buildSignedBackrunTx(params: {
   nativeCoinbaseSweep?: boolean;
   fastV3SweepSupported?: boolean;
   preWethBalance?: bigint;
+  wethPayment?: WethPaymentPlan;
   profitToken?: string;
   expectedProfit?: bigint;
   expectedProfitEth?: bigint;
@@ -467,7 +495,7 @@ export async function buildSignedBackrunTx(params: {
     (params.nativeCoinbaseSweep === true || params.fastV3SweepSupported === true);
   let effectiveCalldataHex = calldataHex;
   let sweepMode: WethSweepEncodingMode | undefined;
-  if (useCoinbaseTransfer) {
+  if (useCoinbaseTransfer && !params.wethPayment) {
     if (params.expectedProfit === undefined || params.expectedProfit <= 0n) {
       throw new Error("coinbase-transfer bribe requires positive expectedProfit WETH");
     }
@@ -526,7 +554,33 @@ export async function buildSignedBackrunTx(params: {
   const isWethProfit =
     typeof params.profitToken === "string" &&
     params.profitToken.toLowerCase() === ADDR.WETH.toLowerCase();
-  if (
+  const plan = params.wethPayment;
+  if (plan) {
+    const approved = plan.input;
+    if (!isWethProfit || fees.basis !== "measured-gas" || fees.walletLimited ||
+        plan.bribeMode !== effectivePaymentMode || plan.totalGasUsed !== BigInt(gasUsed) ||
+        (approved.simulatedProfitWeth ?? approved.grossProfitWeth) !== params.expectedProfit ||
+        approved.nextBaseFee !== targetBaseFee || approved.executeCalldataHex !== calldataHex ||
+        approved.preWethBalance !== params.preWethBalance || approved.grossProfitWeth !== params.expectedProfitEth ||
+        approved.nativeSweepSupported !== Boolean(params.nativeCoinbaseSweep) ||
+        approved.fastV3SweepSupported !== Boolean(params.fastV3SweepSupported) ||
+        plan.coinbaseBidWei !== bribeWei || fees.estimatedBribeWei !== bribeWei ||
+        plan.maxPriorityFeePerGas !== fees.priorityFee || plan.gasLimit !== fees.gasLimit ||
+        walletBal < fees.worstGasCostWei + (approved.walletFloorWei ?? BRIBE_WALLET_RESERVE)) {
+      throw new Error("signed fees disagree with approved WETH payment");
+    }
+    if (!useCoinbaseTransfer) {
+      const minimum = plan.minGuardProfitWeth;
+      if (minimum === undefined || approved.preWethBalance === undefined ||
+          minimum < (plan.totalGasUsed + PRIORITY_FEE_GAS_VARIANCE_BUFFER) * fees.maxFeePerGas + approved.minNetProfitWei ||
+          minimum > approved.grossProfitWeth || minimum > (params.expectedProfit ?? 0n)) {
+        throw new Error("invalid approved WETH guard");
+      }
+    }
+    const encoded = encodeWethPayment(plan, botvmAddress, wallet.address);
+    effectiveCalldataHex = encoded.calldataHex;
+    sweepMode = encoded.mode;
+  } else if (
     !useCoinbaseTransfer &&
     isWethProfit &&
     params.preWethBalance !== undefined &&
@@ -621,6 +675,33 @@ export interface BuilderBundlePayload {
   revertingTxHashes?: string[];
 }
 
+export function shapeBuilderBundleWirePayload(
+  builder: Pick<BuilderEndpoint, "supportsReplacementUuid" | "supportsRevertingTxHashes">,
+  bundle: BuilderBundlePayload,
+): BuilderBundlePayload | null {
+  if (
+    builder.supportsRevertingTxHashes === false &&
+    bundle.revertingTxHashes !== undefined &&
+    bundle.revertingTxHashes.length > 0
+  ) {
+    return null;
+  }
+  const omitUuid = builder.supportsReplacementUuid === false;
+  const omitRev = builder.supportsRevertingTxHashes === false;
+  if (!omitUuid && !omitRev) return bundle;
+  const shaped: BuilderBundlePayload = {
+    txs: bundle.txs,
+    blockNumber: bundle.blockNumber,
+  };
+  if (!omitUuid && bundle.replacementUuid !== undefined) {
+    shaped.replacementUuid = bundle.replacementUuid;
+  }
+  if (!omitRev && bundle.revertingTxHashes !== undefined) {
+    shaped.revertingTxHashes = bundle.revertingTxHashes;
+  }
+  return shaped;
+}
+
 export async function sendBundleToBuilder(
   builder: BuilderEndpoint,
   bundle: BuilderBundlePayload,
@@ -636,11 +717,20 @@ export async function sendBundleToBuilder(
     beforeSend?: () => void;
   },
 ): Promise<SubmitResult> {
+  const wireBundle = shapeBuilderBundleWirePayload(builder, bundle);
+  if (!wireBundle) {
+    return {
+      builder: builder.name,
+      accepted: false,
+      receiptStatus: "rpc_rejected",
+      error: "reverting_tx_hashes_unsupported",
+    };
+  }
   const body = JSON.stringify({
     jsonrpc: "2.0",
     id: 1,
     method: "eth_sendBundle",
-    params: [bundle],
+    params: [wireBundle],
   });
 
   const res = await observedBuilderRequest({

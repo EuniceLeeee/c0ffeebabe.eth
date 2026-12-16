@@ -4,13 +4,13 @@ import { dirname } from "node:path";
 import { ethers } from "ethers";
 import { captureBoundedLiveSession, type BoundedLiveSession } from "../../shared/bounded-live-session.js";
 import { queryTitanBundleStats, type BuilderEvidenceSink } from "../../shared/builder-observations.js";
-import { ADDR } from "../../shared/constants/addresses.js";
 import { resolveProfitMode, type ProfitMode } from "../../shared/profit-mode.js";
 import {
   ALL_KNOWN_BUILDER_ENDPOINTS,
-  buildSignedBackrunTx,
   cancelBundleAtBuilder,
   DEFAULT_BUILDER_ENDPOINTS,
+  DEFAULT_STATE_STREAM_BUILDER_NAMES,
+  DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES,
   sendBundleToBuilder,
   type BuilderBundlePayload,
   type BuilderEndpoint,
@@ -23,6 +23,7 @@ import {
   type BackrunBundleSubmissionResult,
   type BackrunRedactionSecrets,
 } from "../backrun/types.js";
+import { backrunTargets, signBackrunTarget, type BackrunTarget } from "./backrun-targets.js";
 import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
 import {
   DEFAULT_CREDIT_LIVE_MARKER_PATH,
@@ -44,6 +45,7 @@ export interface BuilderBundleTransport {
       submissionId: string;
       targetBlock: number;
       beforeSend?: () => void;
+      onDispatch?: () => void;
     },
   ): Promise<SubmitResult>;
   cancelAtBuilder?(
@@ -58,7 +60,7 @@ export interface BuilderBundleTransport {
   ): Promise<boolean>;
 }
 
-export type BuilderBundleMode = "victim-backrun" | "state-stream-atomic";
+export type BuilderBundleMode = "victim-backrun" | "state-stream-atomic" | "public-atomic";
 
 export type BuilderReplacementDomain = "public-a" | "public-b-pamm" | "state-stream" | (string & {});
 
@@ -209,6 +211,7 @@ export interface BuilderBundleExecutorOptions {
   readonly creditLiveMarkerPath?: string;
   readonly resolveEdgeForStandingGuard?: (edgeId: string) => StandingGuardEdge | undefined;
   readonly resolveVictimRawTx?: (victimTxHash: string) => string | undefined;
+  readonly provider?: Pick<ethers.JsonRpcProvider, "getBalance" | "getCode">;
   readonly getOwnerNonce?: (ownerAddress: string, pinnedHeadHash?: string) => Promise<number>;
   readonly getOwnerBalanceWei?: (ownerAddress: string, pinnedHeadHash?: string) => Promise<bigint> | bigint;
   readonly getCurrentHead?: () => { readonly number: number; readonly hash: string } | undefined;
@@ -322,7 +325,7 @@ const HASH_RE = /^0x[0-9a-fA-F]{64}$/;
 
 /**
  * Resolves builder endpoints by name (comma-separated string or array).
- * Fails closed on unknown builder names; defaults to `DEFAULT_BUILDER_ENDPOINTS` (8 public builders)
+ * Fails closed on unknown builder names; defaults to `DEFAULT_BUILDER_ENDPOINTS` (13 public builders)
  * when `names` is omitted/empty, while allowing explicit regional endpoints (e.g. `titan-eu`) from
  * `ALL_KNOWN_BUILDER_ENDPOINTS` when `names` is specified without a custom `catalog`.
  */
@@ -355,6 +358,12 @@ export function resolveConfiguredBuilderEndpoints(
     }
   }
   return Object.freeze(out);
+}
+
+/** Regional configuration may narrow the sharing set, never expand it. */
+export function resolveStreamBuilderEndpoints(names: string | undefined, titanEu = false): readonly BuilderEndpoint[] {
+  const allowed = titanEu ? DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES : DEFAULT_STATE_STREAM_BUILDER_NAMES;
+  return resolveConfiguredBuilderEndpoints(names, resolveConfiguredBuilderEndpoints(allowed));
 }
 
 /**
@@ -561,6 +570,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     { readonly revision: number; readonly targetBlock: number }
   >();
   private readonly cancelledFloorByLogicalKey = new Map<string, number>();
+  private readonly cancelGenerationByLogicalKey = new Map<string, number>();
   private readonly activeLaneRuns = new Set<Promise<void>>();
   private readonly backgroundDeliveries = new Set<Promise<unknown>>();
   private readonly transport: BuilderBundleTransport;
@@ -583,24 +593,39 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
 
   constructor(private readonly opts: BuilderBundleExecutorOptions) {
     this.bundleMode = opts.bundleMode ?? "victim-backrun";
-    this.replacementDomain =
+    this.replacementDomain = this.bundleMode === "public-atomic" ? "public-atomic" :
       opts.replacementDomain ?? (this.bundleMode === "state-stream-atomic" ? "state-stream" : "public-a");
-    if (this.bundleMode === "state-stream-atomic" && opts.allowOurTxRevert === true) {
+    if (this.bundleMode !== "victim-backrun" && opts.allowOurTxRevert === true) {
       throw new Error("BuilderBundleExecutor state-stream-atomic mode forbids allowOurTxRevert=true");
     }
-    this.builders = opts.builders ?? resolveConfiguredBuilderEndpoints(opts.builderNames);
+    const stream = this.bundleMode === "state-stream-atomic" || this.replacementDomain.startsWith("public-b-pamm");
+    const euOverlay = this.replacementDomain === "public-b-pamm:titan-eu";
+    this.builders = opts.builders ?? resolveConfiguredBuilderEndpoints(
+      opts.builderNames ?? (euOverlay ? DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES : stream ? DEFAULT_STATE_STREAM_BUILDER_NAMES : undefined),
+    );
+    if (this.bundleMode === "public-atomic" &&
+        this.builders.some(b => !DEFAULT_BUILDER_ENDPOINTS.some(a => a.name === b.name && a.url === b.url))) {
+      throw new Error("invalid public atomic builder set");
+    }
+    if (stream) {
+      const eu = euOverlay || (this.bundleMode === "state-stream-atomic" && this.builders.some(b => b.name === "titan-eu"));
+      const allowed = resolveStreamBuilderEndpoints(undefined, eu);
+      if (this.builders.some(b => !allowed.some(a => a.name === b.name && a.url === b.url))) {
+        throw new Error("invalid stream builder set");
+      }
+    }
     if (this.builders.length === 0) {
       throw new Error("BuilderBundleExecutor requires at least one builder endpoint");
     }
     this.dryRun = opts.dryRun ?? true;
-    this.allowOurTxRevert = this.bundleMode === "state-stream-atomic" ? false : (opts.allowOurTxRevert ?? false);
-    this.targetBlockSpan = this.bundleMode === "state-stream-atomic" ? 1 : (opts.targetBlockSpan === 2 ? 2 : 1);
+    this.allowOurTxRevert = this.bundleMode !== "victim-backrun" ? false : (opts.allowOurTxRevert ?? false);
+    this.targetBlockSpan = this.bundleMode !== "victim-backrun" ? 1 : (opts.targetBlockSpan === 2 ? 2 : 1);
     if (opts.httpTimeoutMs !== undefined) {
       if (!Number.isFinite(opts.httpTimeoutMs) || opts.httpTimeoutMs <= 0) {
         throw new Error(`BuilderBundleExecutor httpTimeoutMs must be a positive number, got ${opts.httpTimeoutMs}`);
       }
       this.httpTimeoutMs = Math.floor(opts.httpTimeoutMs);
-    } else if (this.replacementDomain === "state-stream" || this.replacementDomain === "public-b-pamm") {
+    } else if (stream || this.replacementDomain === "state-stream") {
       this.httpTimeoutMs = DEFAULT_PROPAMM_BUILDER_HTTP_TIMEOUT_MS;
     } else {
       this.httpTimeoutMs = undefined;
@@ -618,7 +643,11 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         sendBundleToBuilder(builder, bundle, wallet, liveSession, {
           ...(this.httpTimeoutMs !== undefined ? { timeoutMs: this.httpTimeoutMs } : {}),
           ...observation,
-          ...(opts.fetch ? { fetch: opts.fetch } : {}),
+          // Authentication and evidence writes can still fail after a guard.
+          fetch: (url, init) => {
+            observation.onDispatch?.();
+            return (opts.fetch ?? globalThis.fetch)(url, init);
+          },
         }),
       cancelAtBuilder: (builder, replacementUuid, wallet, observation) =>
         cancelBundleAtBuilder(builder, replacementUuid, wallet, {
@@ -803,7 +832,9 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
   }
 
   private toWireReplacementUuid(logicalKey: string): string {
-    return encodeBuilderWireReplacementUuid(logicalKey, this.replacementDomain);
+    const gen = this.cancelGenerationByLogicalKey.get(logicalKey) ?? 0;
+    const effectiveKey = gen > 0 ? `${logicalKey}#c${gen}` : logicalKey;
+    return encodeBuilderWireReplacementUuid(effectiveKey, this.replacementDomain);
   }
 
   get pendingDeliveryCount(): number {
@@ -996,6 +1027,10 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
           continue;
         }
         let sentOnWire = false;
+        const dispatched = () => {
+          lane.everDispatchedOnWire = true;
+          sentOnWire = true;
+        };
         const wireAttemptStartedAtMs = Date.now();
         try {
           const res = await this.transport.sendToBuilder(
@@ -1013,13 +1048,14 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
                 if (preWireErr !== null) {
                   throw new Error(`pre_wire_aborted:${preWireErr}`);
                 }
-                sentOnWire = true;
+                // Legacy injected transports use this hook at their dispatch boundary.
+                if (this.opts.transport) dispatched();
               },
+              onDispatch: dispatched,
             },
           );
           // Custom transports in unit tests may not invoke observation.beforeSend; if sendToBuilder resolved, it reached transport.
-          sentOnWire = true;
-          lane.everDispatchedOnWire = true;
+          if (this.opts.transport) dispatched();
           const wireCompletedAtMs = Date.now();
           const timedOut = !res.accepted && isTimeoutErrorText(res.error);
           if (timedOut) {
@@ -1065,7 +1101,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
             result: {
               ...res,
               backrunTxHash: task.txHash,
-              sendStartedAtMs: res.sendStartedAtMs ?? wireAttemptStartedAtMs,
+              ...(sentOnWire ? { sendStartedAtMs: res.sendStartedAtMs ?? wireAttemptStartedAtMs } : {}),
               responseAtMs: res.responseAtMs ?? wireCompletedAtMs,
             },
             superseded: false,
@@ -1093,7 +1129,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
             });
             continue;
           }
-          lane.everDispatchedOnWire = true;
+          if (this.opts.transport) dispatched();
           const failedAtMs = Date.now();
           const timedOut = isTimeoutErrorLike(err, msg);
           if (timedOut) {
@@ -1200,7 +1236,9 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       }
     }
 
-    const prefixErr = this.validatePrefixIsolation(wave);
+    if (wave.victimSource === "public-atomic") throw new Error("atomic wave cannot carry a victim");
+    const victimSource = wave.victimSource;
+    const prefixErr = this.validatePrefixIsolation(wave) ?? wave.checkQuoteValidity?.();
     if (prefixErr) {
       this.rejectedCount++;
       return {
@@ -1245,6 +1283,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       };
     }
 
+    const beforeSigning = this.nextRevision;
     let sharedNonce: number | undefined;
     let sharedWalletBalance: bigint | undefined;
 
@@ -1263,10 +1302,9 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       });
       primarySession?.assertActive();
       sharedNonce = await this.opts.getOwnerNonce(this.wallet.address, wave.parentBlockHash);
-      sharedWalletBalance = this.opts.getOwnerBalanceWei
-        ? await this.opts.getOwnerBalanceWei(this.wallet.address, wave.parentBlockHash)
-        : 100n * 10n ** 18n;
-      const postNonceHeadErr = this.checkHeadFreshness(
+      if (!this.opts.getOwnerBalanceWei) throw new Error("live wave signing requires a pinned wallet balance");
+      sharedWalletBalance = await this.opts.getOwnerBalanceWei(this.wallet.address, wave.parentBlockHash);
+      const postNonceHeadErr = wave.checkQuoteValidity?.() ?? this.checkHeadFreshness(
         wave.targetBlock,
         wave.parentBlockHash,
         wave.originHeadNumber,
@@ -1284,53 +1322,29 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       }
     }
 
-    const submitSingleTarget = async (target: {
-      readonly targetBlock: number;
-      readonly replacementUuid: string;
-      readonly nextBaseFeePerGas: bigint;
-      readonly expectedBaseGasCostWei: bigint;
-      readonly coinbaseBidWei: bigint;
-      readonly expectedNetProfitWei: bigint;
-    }): Promise<BuilderBundleSubmissionResult> => {
+    const submitSingleTarget = async (target: BackrunTarget): Promise<BuilderBundleSubmissionResult> => {
       let signedRawTx = "0x";
       let appliedCoinbaseBidWei = target.coinbaseBidWei;
       let appliedNetProfitWei = target.expectedNetProfitWei;
       let targetSession: BoundedLiveSession | null = this.opts.boundedSession ?? null;
 
       if (!this.dryRun) {
-        const gasUsedNum = Number(wave.gasUsed);
         try {
           this.opts.boundedSession?.assertActive();
-          const signed = await buildSignedBackrunTx({
-            calldataHex: wave.executeCalldataHex,
-            gasUsed: gasUsedNum,
+          const signed = await signBackrunTarget(wave, target, {
+            provider: this.opts.provider,
             wallet: this.wallet!,
             botvmAddress: this.opts.executorAddress!,
-            bribeWei: target.coinbaseBidWei,
-            maxBaseFeePerGas: target.nextBaseFeePerGas,
-            targetBlock: target.targetBlock,
             chainId: this.opts.chainId ?? 1,
-            submissionMode: "backrun",
             profitMode: resolveProfitMode(this.opts.profitMode),
-            bribeGasBasis: "measured-gas",
-            bribePaymentMode: wave.bribeMode ?? "coinbase-transfer",
-            nativeCoinbaseSweep: true,
-            fastV3SweepSupported: wave.fastV3SweepSupported ?? true,
-            preWethBalance: wave.preWethBalance,
-            profitToken: wave.profitToken ?? ADDR.WETH,
-            expectedProfit: wave.expectedGrossProfitRaw ?? wave.expectedGrossProfitWeth,
-            expectedProfitEth: wave.expectedGrossProfitWeth,
             nonceOverride: sharedNonce!,
             walletBalanceOverride: sharedWalletBalance!,
             evidence: this.opts.evidence,
           });
           signedRawTx = signed.signedBackrunTx;
           targetSession = signed.liveSession ?? this.opts.boundedSession ?? null;
-          if ((wave.bribeMode ?? "coinbase-transfer") === "gas-priority-fee") {
-            appliedCoinbaseBidWei = signed.fees.estimatedBribeWei;
-            appliedNetProfitWei =
-              wave.expectedGrossProfitWeth - target.expectedBaseGasCostWei - appliedCoinbaseBidWei;
-          }
+          appliedCoinbaseBidWei = signed.bidWei;
+          appliedNetProfitWei = signed.netWei;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           if (target.targetBlock > wave.targetBlock && /^bounded-live:target-outside-window$/.test(msg)) {
@@ -1367,6 +1381,14 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         }
       }
 
+      if ((this.cancelledFloorByLogicalKey.get(target.replacementUuid) ?? 0) > beforeSigning) {
+        this.rejectedCount++;
+        return {
+          channel: "builder", mode: this.dryRun ? "dry-run" : "live", accepted: false,
+          replacementUuid: target.replacementUuid, targetBlock: target.targetBlock,
+          rejectedReason: "cancelled_before_dequeue",
+        };
+      }
       return this.dispatchBackrunInternal(
         {
           victimTxHash: wave.victimTxHash,
@@ -1376,7 +1398,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
           replacementUuid: target.replacementUuid,
           ...(wave.parentBlockHash ? { parentBlockHash: wave.parentBlockHash } : {}),
           ...(wave.originHeadNumber !== undefined ? { originHeadNumber: wave.originHeadNumber } : {}),
-          ...(wave.victimSource ? { victimSource: wave.victimSource } : {}),
+          ...(victimSource ? { victimSource } : {}),
           ...(wave.prefixTxCount !== undefined ? { prefixTxCount: wave.prefixTxCount } : {}),
           ...(wave.chainedPriorNonce !== undefined ? { chainedPriorNonce: wave.chainedPriorNonce } : {}),
           ...(wave.decisionId ? { decisionId: wave.decisionId } : {}),
@@ -1385,12 +1407,12 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
           expectedBaseGasCostWei: target.expectedBaseGasCostWei,
           coinbaseBidWei: appliedCoinbaseBidWei,
           expectedNetProfitWei: appliedNetProfitWei,
-          gasUsed: wave.gasUsed,
+          gasUsed: target.gasUsed,
           edgeIds: wave.edgeIds,
           amountInWeth: wave.amountInWeth,
           profitToken: wave.profitToken,
           expectedGrossProfitRaw: wave.expectedGrossProfitRaw,
-          bribeMode: wave.bribeMode,
+          bribeMode: target.bribeMode,
           wave: wave.wave,
           evalMs: wave.evalMs,
           ...(wave.loweredMode ? { loweredMode: wave.loweredMode } : {}),
@@ -1398,46 +1420,12 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
           ...(targetSession ? { liveSession: targetSession } : {}),
         },
         waitForHttp,
-        dequeueOpts?.dequeueGuard,
+        () => wave.checkQuoteValidity?.() ?? dequeueOpts?.dequeueGuard?.() ?? null,
       );
     };
 
-    const primaryTarget = {
-      targetBlock: wave.targetBlock,
-      replacementUuid: wave.replacementUuid,
-      nextBaseFeePerGas: wave.nextBaseFeePerGas,
-      expectedBaseGasCostWei: wave.expectedBaseGasCostWei,
-      coinbaseBidWei: wave.coinbaseBidWei,
-      expectedNetProfitWei: wave.expectedNetProfitWei,
-    };
-
-    if (this.targetBlockSpan < 2) {
-      return submitSingleTarget(primaryTarget);
-    }
-
-    const targets = [primaryTarget];
-    const nextBlockNum = wave.targetBlock + 1;
-    const maxBaseFeePlus1 = (wave.nextBaseFeePerGas * 9n + 7n) / 8n;
-    const baseGasCostPlus1 = wave.gasUsed * maxBaseFeePlus1;
-    if (wave.expectedGrossProfitWeth > baseGasCostPlus1 + this.minNetProfitWei) {
-      const dist0 = wave.expectedGrossProfitWeth - wave.expectedBaseGasCostWei;
-      const dist1 = wave.expectedGrossProfitWeth - baseGasCostPlus1;
-      const bid1 = dist0 > 0n ? (dist1 * wave.coinbaseBidWei) / dist0 : wave.coinbaseBidWei;
-      const net1 = wave.expectedGrossProfitWeth - baseGasCostPlus1 - bid1;
-      if (bid1 >= 0n && bid1 < wave.expectedGrossProfitWeth && net1 >= this.minNetProfitWei) {
-        targets.push({
-          targetBlock: nextBlockNum,
-          replacementUuid: wave.replacementUuid.startsWith("claim:")
-            ? `${wave.replacementUuid}:${nextBlockNum}`
-            : `${wave.victimTxHash}:${nextBlockNum}`,
-          nextBaseFeePerGas: maxBaseFeePlus1,
-          expectedBaseGasCostWei: baseGasCostPlus1,
-          coinbaseBidWei: bid1,
-          expectedNetProfitWei: net1,
-        });
-      }
-    }
-
+    const targets = backrunTargets(wave, this.targetBlockSpan, this.minNetProfitWei);
+    if (targets.length === 1) return submitSingleTarget(wave);
     const results = await Promise.all(targets.map((t) => submitSingleTarget(t)));
     return results[0]!;
   }
@@ -1657,7 +1645,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         const cur = this.activeBundles.get(req.replacementUuid);
         if (cur && cur.revision === revision) {
           const floor = this.cancelledFloorByLogicalKey.get(req.replacementUuid) ?? 0;
-          if (priorRec && priorRec.revision > floor && priorRec.targetBlock === req.targetBlock) {
+          if (priorRec && priorRec.wireReplacementUuid === wireUuid && priorRec.revision > floor && priorRec.targetBlock === req.targetBlock) {
             this.activeBundles.set(req.replacementUuid, priorRec);
           } else {
             this.activeBundles.delete(req.replacementUuid);
@@ -1839,10 +1827,22 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     waitForHttp: boolean,
     dequeueOpts?: BuilderDequeueOptions,
   ): Promise<BuilderBundleSubmissionResult> {
-    if (this.bundleMode !== "state-stream-atomic") {
+    if (this.bundleMode === "victim-backrun") {
       throw new Error("submitStateStreamWave requires bundleMode=state-stream-atomic");
     }
-    if (!this.dryRun) {
+    if (this.bundleMode === "public-atomic") {
+      if (wave.victimSource !== "public-atomic" || wave.prefixTxCount !== 0 || !wave.checkQuoteValidity ||
+          wave.replacementUuid !== `public-atomic:${wave.targetBlock}` || dequeueOpts?.streamName) {
+        throw new Error("invalid public atomic wave");
+      }
+      const guard = dequeueOpts?.dequeueGuard;
+      const check = () => wave.checkQuoteValidity!() ?? guard?.() ?? null;
+      dequeueOpts = { ...dequeueOpts, dequeueGuard: check };
+    } else if (wave.victimSource === "public-atomic") {
+      throw new Error("public atomic wave requires isolated executor");
+    }
+    const beforeSigning = this.nextRevision;
+    if (!this.dryRun || this.bundleMode === "public-atomic") {
       const standingReject = this.checkLiveStandingGuard(wave.edgeIds);
       if (standingReject) {
         this.rejectedCount++;
@@ -1858,8 +1858,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         });
         return {
           channel: "builder",
-          bundleMode: "state-stream-atomic",
-          mode: "live",
+          bundleMode: this.bundleMode,
+          mode: this.dryRun ? "dry-run" : "live",
           accepted: false,
           replacementUuid: wave.replacementUuid,
           targetBlock: wave.targetBlock,
@@ -1881,8 +1881,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         });
         return {
           channel: "builder",
-          bundleMode: "state-stream-atomic",
-          mode: "live",
+          bundleMode: this.bundleMode,
+          mode: this.dryRun ? "dry-run" : "live",
           accepted: false,
           replacementUuid: wave.replacementUuid,
           targetBlock: wave.targetBlock,
@@ -1941,7 +1941,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         });
         return {
           channel: "builder",
-          bundleMode: "state-stream-atomic",
+          bundleMode: this.bundleMode,
           mode: "live",
           accepted: false,
           replacementUuid: wave.replacementUuid,
@@ -1961,9 +1961,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       });
       primarySession?.assertActive();
       const nonce = await this.opts.getOwnerNonce(this.wallet.address, wave.parentBlockHash);
-      const walletBalance = this.opts.getOwnerBalanceWei
-        ? await this.opts.getOwnerBalanceWei(this.wallet.address, wave.parentBlockHash)
-        : 100n * 10n ** 18n;
+      if (!this.opts.getOwnerBalanceWei) throw new Error("live wave signing requires a pinned wallet balance");
+      const walletBalance = await this.opts.getOwnerBalanceWei(this.wallet.address, wave.parentBlockHash);
       const postNonceHeadErr =
         this.checkHeadFreshness(wave.targetBlock, wave.parentBlockHash, wave.originHeadNumber) ??
         dequeueOpts?.dequeueGuard?.() ??
@@ -1982,7 +1981,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         });
         return {
           channel: "builder",
-          bundleMode: "state-stream-atomic",
+          bundleMode: this.bundleMode,
           mode: "live",
           accepted: false,
           replacementUuid: wave.replacementUuid,
@@ -1993,36 +1992,20 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
 
       try {
         this.opts.boundedSession?.assertActive();
-        const signed = await buildSignedBackrunTx({
-          calldataHex: wave.executeCalldataHex,
-          gasUsed: Number(wave.gasUsed),
+        const signed = await signBackrunTarget(wave, wave, {
+          provider: this.opts.provider,
           wallet: this.wallet,
           botvmAddress: this.opts.executorAddress,
-          bribeWei: wave.coinbaseBidWei,
-          maxBaseFeePerGas: wave.nextBaseFeePerGas,
-          targetBlock: wave.targetBlock,
           chainId: this.opts.chainId ?? 1,
-          submissionMode: "backrun",
           profitMode: resolveProfitMode(this.opts.profitMode),
-          bribeGasBasis: "measured-gas",
-          bribePaymentMode: wave.bribeMode ?? "coinbase-transfer",
-          nativeCoinbaseSweep: true,
-          fastV3SweepSupported: wave.fastV3SweepSupported ?? true,
-          preWethBalance: wave.preWethBalance,
-          profitToken: wave.profitToken ?? ADDR.WETH,
-          expectedProfit: wave.expectedGrossProfitRaw ?? wave.expectedGrossProfitWeth,
-          expectedProfitEth: wave.expectedGrossProfitWeth,
           nonceOverride: nonce,
           walletBalanceOverride: walletBalance,
           evidence: this.opts.evidence,
         });
         signedRawTx = signed.signedBackrunTx;
         activeSession = signed.liveSession ?? primarySession ?? this.opts.boundedSession ?? null;
-        if ((wave.bribeMode ?? "coinbase-transfer") === "gas-priority-fee") {
-          appliedCoinbaseBidWei = signed.fees.estimatedBribeWei;
-          appliedNetProfitWei =
-            wave.expectedGrossProfitWeth - wave.expectedBaseGasCostWei - appliedCoinbaseBidWei;
-        }
+        appliedCoinbaseBidWei = signed.bidWei;
+        appliedNetProfitWei = signed.netWei;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (/wallet cannot cover/i.test(msg)) {
@@ -2043,7 +2026,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
           );
           return {
             channel: "builder",
-            bundleMode: "state-stream-atomic",
+            bundleMode: this.bundleMode,
             mode: "live",
             accepted: false,
             replacementUuid: wave.replacementUuid,
@@ -2067,7 +2050,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         throw err;
       }
 
-      const postSignGuard = dequeueOpts?.dequeueGuard?.() ?? null;
+      const postSignGuard = (this.cancelledFloorByLogicalKey.get(wave.replacementUuid) ?? 0) > beforeSigning
+        ? "cancelled_before_dequeue" : dequeueOpts?.dequeueGuard?.() ?? null;
       if (postSignGuard !== null) {
         this.rejectedCount++;
         this.recordWaveDisposition({
@@ -2082,7 +2066,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         });
         return {
           channel: "builder",
-          bundleMode: "state-stream-atomic",
+          bundleMode: this.bundleMode,
           mode: "live",
           accepted: false,
           replacementUuid: wave.replacementUuid,
@@ -2120,6 +2104,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         ...(dequeueOpts?.snapshotSeq !== undefined ? { snapshotSeq: dequeueOpts.snapshotSeq } : {}),
       },
       waitForHttp,
+      this.bundleMode === "public-atomic",
     );
   }
 
@@ -2138,9 +2123,14 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
   private async dispatchStateStreamBundleInternal(
     req: StateStreamBundleSubmissionRequest,
     waitForHttp: boolean,
+    evaluatedPublic = false,
   ): Promise<BuilderBundleSubmissionResult> {
-    if (this.bundleMode !== "state-stream-atomic") {
+    if (this.bundleMode !== "state-stream-atomic" && !evaluatedPublic) {
       throw new Error("submitStateStreamBundle requires bundleMode=state-stream-atomic");
+    }
+    const sourceStream = req.streamName ?? /^state-stream:([^:]+):/.exec(req.replacementUuid)?.[1];
+    if (sourceStream && /^titan-eu(?:-\d+)?$/i.test(sourceStream) !== this.builders.some(b => b.name === "titan-eu")) {
+      throw new Error("state-stream source and builder region disagree");
     }
     const rejectReason = this.validateStateStreamEconomicGate(req);
     if (rejectReason) {
@@ -2163,7 +2153,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       });
       return {
         channel: "builder",
-        bundleMode: "state-stream-atomic",
+        bundleMode: this.bundleMode,
         mode: this.dryRun ? "dry-run" : "live",
         accepted: false,
         replacementUuid: req.replacementUuid,
@@ -2194,7 +2184,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       this.dryRunBundles.push(
         Object.freeze({
           channel: "builder",
-          bundleMode: "state-stream-atomic",
+          bundleMode: this.bundleMode,
           mode: "dry-run",
           victimTxHash: req.signalId.toLowerCase(),
           targetBlock: req.targetBlock,
@@ -2214,7 +2204,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       this.appendShadowRecord({
         ts: new Date().toISOString(),
         channel: "builder",
-        bundleMode: "state-stream-atomic",
+        bundleMode: this.bundleMode,
         mode: "dry-run",
         revision,
         signalId: req.signalId,
@@ -2261,7 +2251,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       );
       return {
         channel: "builder",
-        bundleMode: "state-stream-atomic",
+        bundleMode: this.bundleMode,
         mode: "dry-run",
         accepted: true,
         queued: false,
@@ -2278,7 +2268,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       this.rejectedCount++;
       return {
         channel: "builder",
-        bundleMode: "state-stream-atomic",
+        bundleMode: this.bundleMode,
         mode: "live",
         accepted: false,
         replacementUuid: req.replacementUuid,
@@ -2321,6 +2311,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     };
     this.activeStateStreamBundle = nextRec;
 
+    const enqueuedAtMs = Date.now();
     const t0 = performance.now();
     this.enqueueAcceptedCount++;
     const bundleOrder: readonly [string] = [arbTxHash];
@@ -2366,7 +2357,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         const cur = this.activeStateStreamBundle;
         if (cur && cur.revision === revision) {
           const floor = this.cancelledFloorByLogicalKey.get(req.replacementUuid) ?? 0;
-          if (priorRec && priorRec.revision > floor && priorRec.targetBlock === req.targetBlock) {
+          if (priorRec && priorRec.wireReplacementUuid === wireUuid && priorRec.revision > floor && priorRec.targetBlock === req.targetBlock) {
             this.activeStateStreamBundle = priorRec;
           } else {
             this.activeStateStreamBundle = null;
@@ -2379,7 +2370,6 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         this.submittedCount++;
       }
 
-      const enqueuedAtMs = Date.now();
       const acceptedCount = builderResults.filter((r) => r.accepted).length;
       const terminalDisposition: StateStreamWaveTerminalDisposition = anyAccepted
         ? "submitted_ack"
@@ -2417,7 +2407,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         ...(req.snapshotSeq !== undefined ? { snapshotSeq: req.snapshotSeq } : {}),
         disposition: terminalDisposition,
         channel: "builder",
-        bundleMode: "state-stream-atomic",
+        bundleMode: this.bundleMode,
         mode: "live",
         revision,
         accepted: anyAccepted,
@@ -2469,7 +2459,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
 
       return {
         channel: "builder",
-        bundleMode: "state-stream-atomic",
+        bundleMode: this.bundleMode,
         mode: "live",
         accepted: anyAccepted,
         revision,
@@ -2491,7 +2481,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       this.trackBackgroundDelivery(finalizePromise);
       return {
         channel: "builder",
-        bundleMode: "state-stream-atomic",
+        bundleMode: this.bundleMode,
         mode: "live",
         accepted: true,
         queued: true,
@@ -2524,7 +2514,9 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       return true;
     }
     if (!this.wallet || !this.transport.cancelAtBuilder) return false;
-    const cancelTargets = this.resolveCancelTargetBuilders();
+    const cancelTargets = this.resolveCancelTargetBuilders().filter(b =>
+      this.deliveryLanes.get(`${b.name.toLowerCase()}|${wireUuid}`)?.everDispatchedOnWire,
+    );
     if (cancelTargets.length === 0) return false;
     this.cancelRequestedCount += cancelTargets.length;
     const settled = await Promise.allSettled(
@@ -2545,43 +2537,35 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     return anyOk;
   }
 
-  async cancelBackrun(replacementUuid: string): Promise<boolean> {
-    const rec = this.activeBundles.get(replacementUuid);
-    this.activeBundles.delete(replacementUuid);
-    this.cancelledFloorByLogicalKey.set(replacementUuid, ++this.nextRevision);
-    const wireUuid = rec?.wireReplacementUuid ?? this.toWireReplacementUuid(replacementUuid);
-    const hadDispatchedOnWire = this.purgePendingForWireUuid(wireUuid);
-    if (!this.dryRun && !rec && !hadDispatchedOnWire) {
-      return false;
+  private async cancelSlot(logicalKey: string, rec?: ActiveBundleRecord | ActiveStateStreamRecord): Promise<boolean> {
+    const wireUuid = rec?.wireReplacementUuid ?? this.toWireReplacementUuid(logicalKey);
+    this.cancelledFloorByLogicalKey.set(logicalKey, ++this.nextRevision);
+    const dispatched = this.purgePendingForWireUuid(wireUuid);
+    if (!rec && !dispatched) return false;
+    // Retire the generation synchronously, even if the cancellation response times out.
+    this.cancelGenerationByLogicalKey.set(logicalKey, (this.cancelGenerationByLogicalKey.get(logicalKey) ?? 0) + 1);
+    if (!this.dryRun && !dispatched) {
+      this.cancelledCount++;
+      return true;
     }
     return this.dispatchRemoteCancel(wireUuid, rec?.targetBlock);
   }
 
+  async cancelBackrun(replacementUuid: string): Promise<boolean> {
+    if (this.bundleMode !== "victim-backrun") return false;
+    const rec = this.activeBundles.get(replacementUuid);
+    this.activeBundles.delete(replacementUuid);
+    return this.cancelSlot(replacementUuid, rec);
+  }
+
   /** Cancels the active 1-tx state-stream bundle (if matching or any) and clears local bid floor. */
   async cancelStateStreamBundle(replacementUuid?: string): Promise<boolean> {
+    if (this.bundleMode === "victim-backrun") return false;
     const rec = this.activeStateStreamBundle;
-    if (!rec) {
-      if (replacementUuid !== undefined) {
-        this.cancelledFloorByLogicalKey.set(replacementUuid, ++this.nextRevision);
-        const wireUuid = this.toWireReplacementUuid(replacementUuid);
-        const hadDispatchedOnWire = this.purgePendingForWireUuid(wireUuid);
-        if (hadDispatchedOnWire) {
-          return this.dispatchRemoteCancel(wireUuid);
-        }
-      }
-      return false;
-    }
-    if (replacementUuid !== undefined && rec.replacementUuid !== replacementUuid) {
-      return false;
-    }
-    this.activeStateStreamBundle = null;
-    this.cancelledFloorByLogicalKey.set(rec.replacementUuid, ++this.nextRevision);
-    const hadDispatchedOnWire = this.purgePendingForWireUuid(rec.wireReplacementUuid);
-    if (!this.dryRun && !hadDispatchedOnWire) {
-      this.cancelledCount++;
-      return true;
-    }
-    return this.dispatchRemoteCancel(rec.wireReplacementUuid, rec.targetBlock);
+    const key = replacementUuid ?? rec?.replacementUuid;
+    if (key === undefined) return false;
+    if (rec?.replacementUuid === key) this.activeStateStreamBundle = null;
+    return this.cancelSlot(key, rec?.replacementUuid === key ? rec : undefined);
   }
 
   /**
@@ -2589,12 +2573,13 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
    * parentBlockHash was invalidated by a same-height reorg at `newHeadBlock`.
    */
   async cancelExpiredBundles(newHeadBlock: number, canonicalHeadHash?: string): Promise<number> {
-    let count = 0;
-    for (const [uuid, rec] of [...this.activeBundles.entries()]) {
+    // Retire every stale generation before yielding to HTTP. A later head can reopen
+    // the same logical N+2 slot while cancellation of N+1 is still in flight.
+    const pending: Promise<unknown>[] = [];
+    for (const [uuid, rec] of this.activeBundles) {
       if (isBundleStaleForCanonicalHead(rec, newHeadBlock, canonicalHeadHash)) {
         this.expiredEvictedCount++;
-        await this.cancelBackrun(uuid).catch(() => {});
-        count++;
+        pending.push(this.cancelBackrun(uuid));
       }
     }
     if (
@@ -2603,9 +2588,9 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     ) {
       const uuid = this.activeStateStreamBundle.replacementUuid;
       this.expiredEvictedCount++;
-      await this.cancelStateStreamBundle(uuid).catch(() => {});
-      count++;
+      pending.push(this.cancelStateStreamBundle(uuid));
     }
-    return count;
+    await Promise.allSettled(pending);
+    return pending.length;
   }
 }

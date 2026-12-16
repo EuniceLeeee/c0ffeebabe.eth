@@ -29,6 +29,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { cleanupOldRunLogs, MANUAL_RUNS } from './bounded-live-run-cleanup.mjs';
 import {
+  PRODUCTION_STARTUP_PIPELINE_SETTINGS,
   PRODUCTION_BOTVM_NATIVE_SWEEP_MAGIC_HEX,
   PRODUCTION_BOTVM_V3_FAST_OPCODES_MAGIC_HEX,
   PRODUCTION_LIVE_STRATEGIES,
@@ -318,12 +319,14 @@ export function makeRunConfig(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7) {
     includeOffTrigger: true,
   });
   // The frozen base contains only public, reviewed options; no inherited process environment.
-  const result = { ...sanitizedBase,
+  const result = { ...PRODUCTION_STARTUP_PIPELINE_SETTINGS, ...sanitizedBase,
     SEARCHER_DRY_RUN: '0', SEARCHER_BLOCKSCAN_SUBMIT: '1', SEARCHER_EV_GATE: '1',
     SEARCHER_USE_READY_GENERATION: '1', SEARCHER_DRY_RUN_USE_READY_GENERATION: '0',
     SEARCHER_DRY_RUN_BOTVM_CODE_OVERRIDE: '0', SEARCHER_TEST_DISABLE_DOTENV: '1',
-    SEARCHER_BRIBE_BPS: '9900', SEARCHER_BACKRUN_BRIBE_BPS: '9900', SEARCHER_BRIBE_ALL_ABOVE_GAS: '0',
-    SEARCHER_BRIBE_GAS_BASIS: 'measured-gas',
+    SEARCHER_BRIBE_BPS: PRODUCTION_STARTUP_PIPELINE_SETTINGS.SEARCHER_BRIBE_BPS,
+    SEARCHER_BACKRUN_BRIBE_BPS: PRODUCTION_STARTUP_PIPELINE_SETTINGS.SEARCHER_BRIBE_BPS,
+    SEARCHER_BRIBE_ALL_ABOVE_GAS: PRODUCTION_STARTUP_PIPELINE_SETTINGS.SEARCHER_BRIBE_ALL_ABOVE_GAS,
+    SEARCHER_BRIBE_GAS_BASIS: PRODUCTION_STARTUP_PIPELINE_SETTINGS.SEARCHER_BRIBE_GAS_BASIS,
     // Never inherit the loss-accepting experiment from an older release.
     SEARCHER_BLOCKSCAN_PROFIT_MODE: profitMode,
     ...(profitMode === 'positive-gross-profit' ? { SEARCHER_PROFIT_HAIRCUT_BPS: '0' } : {}),

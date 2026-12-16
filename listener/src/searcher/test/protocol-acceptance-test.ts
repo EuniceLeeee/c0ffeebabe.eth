@@ -116,12 +116,20 @@ import type {
   ClaimTraceCallFn,
 } from "../claim/claim-touch-bindings.js";
 import {
+  collectRule43CausalTargets,
   deriveKnownScopedVaultSets,
   evaluateRule4RefreshCompleteness,
   extractParquetTouchBindingsAndFacts,
+  mergeRule43IntoAuditReport,
   type ParquetTouchBindingExtractionOutput,
   type Rule4AuditReport,
 } from "../parquet-edge-touch-bindings.js";
+import {
+  createRpcRule43CausalProbers,
+  runRule43CausalPrecisionGate,
+  type Rule43CandidateTxResolverFn,
+  type Rule43ContractTxProbeFn,
+} from "../rule4-causal-precision-replay.js";
 import { productionPoolLogScopes } from "../venues/production-pool-log-scopes.js";
 import {
   analyzeQuotedEdgeFunnel,
@@ -3903,6 +3911,10 @@ export interface UnifiedAcceptanceRunOptions {
   readonly replayMaxRateLimitRetries?: number;
   readonly witnessTxIndexLookup?: (txHashes: readonly string[]) => Promise<ReadonlyMap<string, number>>;
   readonly skipParquetGate4?: boolean;
+  readonly rule43CausalProbers?: {
+    readonly resolveCandidateTxs: Rule43CandidateTxResolverFn;
+    readonly probeTx: Rule43ContractTxProbeFn;
+  };
   readonly claimGate2Transport?: ClaimGate2Transport;
   readonly claimGate3Replay?: ClaimGate3ReplayFn;
   readonly claimTraceCall?: ClaimTraceCallFn;
@@ -5266,17 +5278,16 @@ export async function runUnifiedProtocolAcceptance(
       }
 
       const activeAllQuotedEdges: SqlPriceEdge[] = [];
-      const activeSwapOrProtocolEdges: SqlPriceEdge[] = [];
       const seenGate4EdgeIds = new Set<string>();
       const edgeProgramKeyByEdgeId = new Map<string, string | undefined>();
+      const familySemanticDigestBySelector = new Map<string, string>();
       for (const ctx of familyContexts) {
-        const isCredit = (ctx.family.domain ?? ctx.def.domain) === "credit";
+        familySemanticDigestBySelector.set(ctx.sel, ctx.family.semanticDigest);
         const addAuditedEdge = (pKey: string, e: SqlPriceEdge) => {
           if (seenGate4EdgeIds.has(e.candidateInstanceKey)) return;
           seenGate4EdgeIds.add(e.candidateInstanceKey);
           edgeProgramKeyByEdgeId.set(e.candidateInstanceKey, pKey);
           activeAllQuotedEdges.push(e);
-          if (!isCredit) activeSwapOrProtocolEdges.push(e);
         };
         for (const [pKey, pEdges] of ctx.edgesByProgramKey.entries()) {
           for (const e of pEdges) addAuditedEdge(pKey, e);
@@ -5302,8 +5313,8 @@ export async function runUnifiedProtocolAcceptance(
         edges: bundle.edges,
       });
 
-      rule4Report = evaluateRule4RefreshCompleteness({
-        activeEdges: activeSwapOrProtocolEdges,
+      const baseRule4Report = evaluateRule4RefreshCompleteness({
+        activeEdges: activeAllQuotedEdges,
         edgeProgramKeyByEdgeId,
         primaryPoolActivity: runtimeRefresh.sqlPoolActivity,
         runtimeExtraPoolTouches: runtimeRefresh.finalExtraPoolTouches,
@@ -5314,6 +5325,68 @@ export async function runUnifiedProtocolAcceptance(
         externalContractFacts: gate4Extracted.externalContractFacts,
         singletonTopicFacts: gate4Extracted.singletonTopicFacts,
       });
+
+      const rule43Targets = collectRule43CausalTargets({
+        activeEdges: activeAllQuotedEdges,
+        runtimeExtraPoolTouches: runtimeRefresh.finalExtraPoolTouches,
+        scopedSingletonAddresses,
+        assetScopedAddresses,
+        edgeFacts: gate4Extracted.edgeFacts,
+        externalContractFacts: gate4Extracted.externalContractFacts,
+      });
+
+      if (rule43Targets.length > 0 && (options.rule43CausalProbers || options.rpcUrl)) {
+        const rule43CacheFile = join(layout.root, "rule4-causal-replay-cache.json");
+        const rpcFor43 = options.rule43CausalProbers ? undefined : createGzipJsonRpcProvider(options.rpcUrl!);
+        try {
+          const probers =
+            options.rule43CausalProbers ??
+            createRpcRule43CausalProbers({
+              rpcSend: (method, params) => rpcFor43!.send(method, [...params]),
+              fetchTx: (h) => rpcFor43!.getTransaction(h),
+              fetchReceipt: (h) => rpcFor43!.getTransactionReceipt(h),
+              fetchFullBlockByNumber: (n) => rpcFor43!.send("eth_getBlockByNumber", [`0x${n.toString(16)}`, true]),
+              anchorBlock: bundle.anchorBlock,
+              activeEdges: activeAllQuotedEdges,
+              edgeProgramKeyByEdgeId,
+              primaryPoolActivity: runtimeRefresh.sqlPoolActivity,
+              poolLogScopes,
+              selectorDefinitions: bundle.selectorDefinitions,
+              continuation: bundle.continuation,
+              externalContractFacts: gate4Extracted.externalContractFacts,
+              executor,
+              transactionOrigin,
+              sourceStore: bundle.witnessSourceStore,
+              txIndexCache,
+              lookupTxIndices,
+              fundingCache: sharedGate3FundingCache,
+              isRateLimitError: isRpcRateLimitError,
+              resolveIdentity: (def, edge, source, pinnedBlockHash) =>
+                resolveAnvilEdgeSourceIdentity(def, edge, source, rpcFor43!, pinnedBlockHash),
+              runWithLimiter: (fn) => replayLimiter.run(fn),
+            });
+          const run43 = () =>
+            withProgramBindingStore(bundle.programBindings, () =>
+              runRule43CausalPrecisionGate({
+                targets: rule43Targets,
+                familySemanticDigestBySelector,
+                cacheFilePath: rule43CacheFile,
+                resolveCandidateTxs: probers.resolveCandidateTxs,
+                probeTx: probers.probeTx,
+                maxConcurrency: Math.min(3, maxReplayConcurrency),
+                log: (line) => console.error(line),
+              }),
+            );
+          const causalOutcomes = bundle.witnessSourceStore
+            ? await bundle.witnessSourceStore.withDeferredFlush(run43)
+            : await run43();
+          rule4Report = mergeRule43IntoAuditReport(baseRule4Report, causalOutcomes);
+        } finally {
+          rpcFor43?.destroy();
+        }
+      } else {
+        rule4Report = baseRule4Report;
+      }
 
       let failedRule4Count = 0;
       for (const ctx of familyContexts) {
@@ -5327,8 +5400,11 @@ export async function runUnifiedProtocolAcceptance(
           ctx.rule4FailureReasons = [];
         }
       }
+      const causalOutcomesCount = rule4Report.causalPrecisionOutcomes?.length ?? 0;
+      const causalCachedCount = rule4Report.causalPrecisionOutcomes?.filter((o) => o.cached).length ?? 0;
+      const causalFailedCount = rule4Report.causalPrecisionOutcomes?.filter((o) => !o.passed).length ?? 0;
       console.error(
-        `[accept/gate4] Rule 4 refresh audit complete: auditedQuotedEdges=${activeSwapOrProtocolEdges.length}, boundEdges=${gate4Extracted.header.boundEdgeCount}/${gate4Extracted.header.rowCount}, extraTouches=${gate4Extracted.header.totalExtraTouches}, passed=${rule4Report.passed}, failedFamilies=${failedRule4Count}, globalSingletonViolations=${rule4Report.globalSingletonViolations.length}`,
+        `[accept/gate4] Rule 4 refresh audit complete: auditedQuotedEdges=${activeAllQuotedEdges.length}, boundEdges=${gate4Extracted.header.boundEdgeCount}/${gate4Extracted.header.rowCount}, extraTouches=${gate4Extracted.header.totalExtraTouches}, rule43Targets=${rule43Targets.length}(checked=${causalOutcomesCount},cached=${causalCachedCount},failed=${causalFailedCount}), passed=${rule4Report.passed}, failedFamilies=${failedRule4Count}, globalSingletonViolations=${rule4Report.globalSingletonViolations.length}`,
       );
       for (const v of rule4Report.globalSingletonViolations) {
         console.error(`[accept/gate4] ! ${v}`);

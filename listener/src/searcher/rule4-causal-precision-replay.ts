@@ -1,0 +1,1047 @@
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { Interface, ZeroAddress, getAddress, getBytes, keccak256, toBeHex, toUtf8Bytes } from "ethers";
+import { RuntimeAmountProgram, runtimeProgramScript, withRuntimeHopContext } from "../adapters/runtime-amount-program.js";
+import {
+  buildExecuteCalldataBytes,
+  loadBotVmRuntimeCode,
+  type BotVmRuntimeCode,
+} from "../shared/executor/botvm-executor.js";
+import {
+  extractTxDirectHitPoolKeys,
+  RULE43_MAX_SAMPLED_POOLS_PER_FAMILY,
+  RULE43_MAX_WITNESS_TXS_PER_CONTRACT,
+  RULE43_MIN_CHANGE_RATIO,
+  sampleIndirectEdgesForRule43,
+  scoreRule43CausalOutcomes,
+  type ExternalContractLogFact,
+  type Rule43CausalContractTarget,
+  type Rule43CausalTargetFamilySlice,
+  type Rule43FamilyContractOutcome,
+  type Rule43ProbeOutcome,
+} from "./parquet-edge-touch-bindings.js";
+import type { PoolActivityRule, PoolLogScopes } from "./pool-leg-refresh.js";
+import type { OfflineContinuationSnapshot } from "./quoted-edge-funnel-gate.js";
+import { NodeInputFunding, type NodeFundingCache } from "./simulator/node-input-funding.js";
+import {
+  buildBatchProbeOwnerCode,
+  buildBatchRecorderCode,
+  STARTUP_BATCH_ITEM_GAS_CAP,
+} from "./simulator/startup-prefix-batch-probe.js";
+import type { SqlPriceEdge } from "./sql-edge-price-index.js";
+import type { CanonicalSource } from "./venues/adapter-request-program.js";
+import { RUNTIME_ERC20 } from "./venues/runtime-execution.js";
+import type { SelectorNativeExecutionDefinition } from "./venues/selector-native-definition.js";
+import { compileSqlTrialLegs } from "./venues/selector-native-sql-trial.js";
+import type { SelectorSourceIdentity } from "./venues/selector-source-identity.js";
+import { loadOrFetchWitnessTxAndReceipt } from "./witness-replay/witness-replay-runner.js";
+import { selectWitnessCandidates } from "./witness-replay/witness-selector.js";
+import type { WitnessSourceStore } from "./witness-replay/witness-source-store.js";
+
+const BATCH_MAGIC = 0xba7c0001n;
+const BATCH_PREFIX = Buffer.from([0xba, 0x7c, 0x00, 0x00]);
+const HEX_BYTES_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
+const RECORD_IFACE = new Interface([
+  "function record(uint256 hop,uint256 amountIn,uint256 amountOut,uint256 amountSpent)",
+]);
+const RECORD_HOP0_CALLDATA = getBytes(RECORD_IFACE.encodeFunctionData("record", [0n, 0n, 0n, 0n]));
+
+export const RULE43_CACHE_FORMAT = "rule4-causal-replay-cache/v1" as const;
+export const RULE43_CACHE_SCHEMA_VERSION = 1 as const;
+export const RULE43_ITEMS_PER_BATCH_CALL = 12;
+
+export interface CachedRule43Proof {
+  readonly schemaVersion: typeof RULE43_CACHE_SCHEMA_VERSION;
+  readonly contractAddress: string;
+  readonly selector: string;
+  /** Covers all semantic files under `selector-<hex>-family/` (invalidates when any family file changes). */
+  readonly familySemanticDigest: string;
+  /** Covers bound active edges, physical pool keys, and touch activity modes on `(contract, selector)`. */
+  readonly bindingFingerprint: string;
+  readonly passed: boolean;
+  readonly bestTxHash: string | null;
+  readonly changedPools: number;
+  readonly evaluatedPools: number;
+  readonly sampledTxCount: number;
+  readonly verifiedAtMs: number;
+}
+
+export interface Rule43CausalReplayCacheFile {
+  readonly format: typeof RULE43_CACHE_FORMAT;
+  readonly entries: Record<string, CachedRule43Proof>;
+}
+
+export interface Rule43BatchProbeItem {
+  readonly edgeId: string;
+  readonly selector: string;
+  readonly nativeFundAmount: bigint;
+  readonly executeCalldata: Uint8Array;
+}
+
+export interface Rule43TxProbeResult {
+  readonly validTx: boolean;
+  readonly txHash: string;
+  readonly reason?: string;
+  /** Per-selector paired pre/post outcomes on sampled indirect physical pools for this `tx_k`. */
+  readonly outcomesBySelector: ReadonlyMap<
+    string,
+    {
+      readonly pre: readonly Rule43ProbeOutcome[];
+      readonly post: readonly Rule43ProbeOutcome[];
+    }
+  >;
+}
+
+export type Rule43ContractTxProbeFn = (input: {
+  readonly target: Rule43CausalContractTarget;
+  readonly pendingFamilies: readonly Rule43CausalTargetFamilySlice[];
+  readonly txHash: string;
+}) => Promise<Rule43TxProbeResult>;
+
+export type Rule43CandidateTxResolverFn = (input: {
+  readonly target: Rule43CausalContractTarget;
+}) => Promise<readonly string[]>;
+
+function writeUint256BE(buf: Buffer, offset: number, value: bigint): void {
+  let v = value;
+  for (let i = 31; i >= 0; i--) {
+    buf[offset + i] = Number(v & 0xffn);
+    v >>= 8n;
+    if (v === 0n) break;
+  }
+}
+
+function readUint256BE(buf: Buffer, offset: number): bigint {
+  const hi0 = buf.readBigUInt64BE(offset);
+  const hi1 = buf.readBigUInt64BE(offset + 8);
+  const lo0 = buf.readBigUInt64BE(offset + 16);
+  const lo1 = buf.readBigUInt64BE(offset + 24);
+  if (hi0 === 0n && hi1 === 0n && lo0 === 0n) return lo1;
+  return (hi0 << 192n) | (hi1 << 128n) | (lo0 << 64n) | lo1;
+}
+
+export function rule43CacheKey(contractAddress: string, selector: string): string {
+  return `${contractAddress.toLowerCase()}:${selector.toLowerCase()}`;
+}
+
+export function readRule43CausalCache(filePath: string): Record<string, CachedRule43Proof> {
+  if (!existsSync(filePath)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as Partial<Rule43CausalReplayCacheFile>;
+    if (parsed?.format === RULE43_CACHE_FORMAT && parsed.entries && typeof parsed.entries === "object") {
+      return { ...parsed.entries };
+    }
+  } catch {
+    // Ignore corrupt/partial cache file; fresh entries will overwrite cleanly.
+  }
+  return {};
+}
+
+export function writeRule43CausalCacheAtomic(
+  filePath: string,
+  entries: Readonly<Record<string, CachedRule43Proof>>,
+): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const payload: Rule43CausalReplayCacheFile = {
+    format: RULE43_CACHE_FORMAT,
+    entries: { ...entries },
+  };
+  const tmp = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
+  writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  renameSync(tmp, filePath);
+}
+
+/**
+ * Encodes a `runBatch` calldata stream for `buildBatchProbeOwnerCode(executor)`:
+ * `[0xba7c0000:4]` followed by `[nativeFundAmount:32][gasCap:32][len:32][executeCalldata:len]` per item.
+ */
+export function encodeRule43BatchCalldata(
+  items: readonly Rule43BatchProbeItem[],
+  gasCap = STARTUP_BATCH_ITEM_GAS_CAP,
+): string {
+  let totalLen = 4;
+  for (const item of items) {
+    totalLen += 96 + item.executeCalldata.length;
+  }
+  const out = Buffer.alloc(totalLen);
+  BATCH_PREFIX.copy(out, 0);
+  let pos = 4;
+  for (const item of items) {
+    writeUint256BE(out, pos, item.nativeFundAmount);
+    writeUint256BE(out, pos + 32, gasCap);
+    out.writeUInt32BE(item.executeCalldata.length >>> 0, pos + 92);
+    pos += 96;
+    const cd = item.executeCalldata;
+    if (cd.length > 0) {
+      Buffer.from(cd.buffer, cd.byteOffset, cd.byteLength).copy(out, pos);
+      pos += cd.length;
+    }
+  }
+  return `0x${out.toString("hex")}`;
+}
+
+/**
+ * Decodes `buildBatchProbeOwnerCode` `runBatch` output into per-item `Rule43ProbeOutcome`s.
+ * Unprocessed tail items (if the batch hit the `1.6M` outer gas guard) are marked `unprobeable`.
+ */
+export function decodeRule43BatchReturnData(
+  returnDataHex: string,
+  expectedItems: number,
+  gasCap = STARTUP_BATCH_ITEM_GAS_CAP,
+): Rule43ProbeOutcome[] {
+  const outcomes: Rule43ProbeOutcome[] = [];
+  if (typeof returnDataHex !== "string" || !HEX_BYTES_RE.test(returnDataHex)) {
+    return Array.from({ length: expectedItems }, () => ({ kind: "unprobeable" as const }));
+  }
+  const ret = Buffer.from(returnDataHex.slice(2), "hex");
+  if (ret.length < 32) {
+    return Array.from({ length: expectedItems }, () => ({ kind: "unprobeable" as const }));
+  }
+  const processed = Number(readUint256BE(ret, 0));
+  if (!Number.isSafeInteger(processed) || processed < 0 || processed > expectedItems) {
+    return Array.from({ length: expectedItems }, () => ({ kind: "unprobeable" as const }));
+  }
+  let pos = 32;
+  for (let i = 0; i < processed; i++) {
+    if (pos + 32 > ret.length) break;
+    const rsize = Number(readUint256BE(ret, pos));
+    pos += 32;
+    if (rsize < 128 || pos + rsize > ret.length) break;
+    const itemStart = pos;
+    pos += rsize;
+    const magic = readUint256BE(ret, itemStart);
+    if (magic !== BATCH_MAGIC) {
+      outcomes.push({ kind: "unprobeable" });
+      continue;
+    }
+    const ok = readUint256BE(ret, itemStart + 32) === 1n;
+    const gasUsed = readUint256BE(ret, itemStart + 64);
+    const countOrSize = Number(readUint256BE(ret, itemStart + 96));
+    if (ok) {
+      if (countOrSize >= 1 && 128 + countOrSize * 128 <= rsize) {
+        const amountOut = readUint256BE(ret, itemStart + 128 + 64);
+        outcomes.push({ kind: "quoted", amountOut });
+      } else {
+        outcomes.push({ kind: "unprobeable" });
+      }
+    } else if (gasUsed >= gasCap - 150_000n) {
+      // Near per-item gas cap: treat as unprobeable rather than false revert.
+      outcomes.push({ kind: "unprobeable" });
+    } else {
+      outcomes.push({ kind: "revert" });
+    }
+  }
+  while (outcomes.length < expectedItems) {
+    outcomes.push({ kind: "unprobeable" });
+  }
+  return outcomes;
+}
+
+/**
+ * Builds a deterministic 1-hop `Rule43BatchProbeItem` measuring exact `postOut - preOut`
+ * (for both ERC-20 and native ETH `tokenOut`) inside a reverted child frame.
+ */
+export function buildRule43SingleHopProbeItem(input: {
+  readonly edge: SqlPriceEdge;
+  readonly forwardProgramHex: string;
+  readonly amountIn: bigint;
+  readonly executor: string;
+  readonly recorderAddress: string;
+  readonly flowTag: string;
+}): Rule43BatchProbeItem | null {
+  const executorCs = getAddress(input.executor);
+  const recorderCs = getAddress(input.recorderAddress);
+  const balanceCalldata = getBytes(RUNTIME_ERC20.encodeFunctionData("balanceOf", [executorCs]));
+  const tokenInLower = input.edge.tokenIn.toLowerCase();
+  const tokenOutLower = input.edge.tokenOut.toLowerCase();
+  const isNativeIn = tokenInLower === ZeroAddress;
+  const isNativeOut = tokenOutLower === ZeroAddress;
+  const tokenOutCs = isNativeOut ? ZeroAddress : getAddress(tokenOutLower);
+
+  const flowHash = keccak256(toUtf8Bytes(`rule43:${input.flowTag}:${input.edge.candidateInstanceKey}`));
+  const p = new RuntimeAmountProgram();
+  if (isNativeOut) p.nativeBalance(2);
+  else p.call(tokenOutCs, balanceCalldata, { static: true }).load(2, 0);
+  p.run(withRuntimeHopContext(0, flowHash, input.forwardProgramHex), 0, 3);
+  if (isNativeOut) p.nativeBalance(4);
+  else p.call(tokenOutCs, balanceCalldata, { static: true }).load(4, 0);
+  p.math("sub", 0, 4, 2);
+  p.call(recorderCs, RECORD_HOP0_CALLDATA, { patches: [{ offset: 68, reg: 0 }] });
+
+  const scriptBytes = runtimeProgramScript(p.bytes(), input.amountIn);
+  const executeCalldata = buildExecuteCalldataBytes(scriptBytes);
+  if (68 + executeCalldata.length > 0xfd00) return null;
+  return {
+    edgeId: input.edge.candidateInstanceKey,
+    selector: input.edge.selector.toLowerCase(),
+    nativeFundAmount: isNativeIn ? input.amountIn : 0n,
+    executeCalldata,
+  };
+}
+
+/**
+ * Converts a full `eth_getBlockByNumber(blockHex, true)` transaction object into an
+ * `eth_simulateV1` prefix call payload while preserving exact tx semantics.
+ */
+export function blockTxObjectToEthSimulateCall(
+  tx: Record<string, any>,
+  fallbackGasPriceHex: string,
+): Record<string, unknown> {
+  const call: Record<string, unknown> = {
+    from: String(tx.from).toLowerCase(),
+    data: typeof tx.input === "string" ? tx.input : typeof tx.data === "string" ? tx.data : "0x",
+    value: typeof tx.value === "string" ? tx.value : "0x0",
+    gas: typeof tx.gas === "string" ? tx.gas : "0x1000000",
+  };
+  if (typeof tx.to === "string" && /^0x[0-9a-f]{40}$/i.test(tx.to)) {
+    call.to = tx.to.toLowerCase();
+  }
+  if (tx.maxFeePerGas !== undefined && tx.maxFeePerGas !== null) {
+    call.maxFeePerGas = String(tx.maxFeePerGas);
+    if (tx.maxPriorityFeePerGas !== undefined && tx.maxPriorityFeePerGas !== null) {
+      call.maxPriorityFeePerGas = String(tx.maxPriorityFeePerGas);
+    }
+  } else {
+    call.gasPrice = typeof tx.gasPrice === "string" ? tx.gasPrice : fallbackGasPriceHex;
+  }
+  if (tx.type !== undefined && tx.type !== null) call.type = String(tx.type);
+  if (Array.isArray(tx.accessList) && tx.accessList.length > 0) call.accessList = tx.accessList;
+  if (Array.isArray(tx.authorizationList) && tx.authorizationList.length > 0) {
+    call.authorizationList = tx.authorizationList;
+  }
+  if (Array.isArray(tx.blobVersionedHashes) && tx.blobVersionedHashes.length > 0) {
+    call.blobVersionedHashes = tx.blobVersionedHashes;
+    if (tx.maxFeePerBlobGas !== undefined && tx.maxFeePerBlobGas !== null) {
+      call.maxFeePerBlobGas = String(tx.maxFeePerBlobGas);
+    }
+  }
+  return call;
+}
+
+/**
+ * Builds the identical `blockOverrides` shared by BOTH `Pre-tx_k` and `Post-tx_k` simulations:
+ * locks exact block number `B`, exact block timestamp `blockB.timestamp` (zero 12s interest drift!),
+ * exact `baseFeePerGas`, and exact `feeRecipient`, with sufficient `gasLimit` for prefix + batch calls.
+ */
+export function buildLockedRule43BlockOverrides(input: {
+  readonly blockNumber: number;
+  readonly blockTimestamp: number;
+  readonly baseFeePerGasHex: string;
+  readonly blockGasLimitHex?: string;
+  readonly feeRecipient?: string;
+  readonly prefixCalls: readonly Record<string, unknown>[];
+  readonly batchCallCount: number;
+}): Record<string, string> {
+  const baseLimit = input.blockGasLimitHex ? BigInt(input.blockGasLimitHex) : 36_000_000n;
+  let prefixGasSum = 0n;
+  for (const c of input.prefixCalls) {
+    const g = typeof c.gas === "string" ? BigInt(c.gas) : 16_777_216n;
+    prefixGasSum += g;
+  }
+  const needed = prefixGasSum + BigInt(Math.max(1, input.batchCallCount)) * 16_777_216n + 20_000_000n;
+  const effectiveGasLimit = needed > baseLimit ? needed : baseLimit;
+  const feeRec =
+    typeof input.feeRecipient === "string" &&
+    /^0x[0-9a-f]{40}$/i.test(input.feeRecipient) &&
+    !/^0x0{40}$/i.test(input.feeRecipient)
+      ? input.feeRecipient.toLowerCase()
+      : undefined;
+  return {
+    number: `0x${input.blockNumber.toString(16)}`,
+    time: `0x${input.blockTimestamp.toString(16)}`,
+    baseFeePerGas: input.baseFeePerGasHex,
+    gasLimit: `0x${effectiveGasLimit.toString(16)}`,
+    ...(feeRec ? { feeRecipient: feeRec } : {}),
+  };
+}
+
+function mergeStateOverrideRecords(
+  base: Record<string, Record<string, unknown>>,
+  addition: Record<string, unknown>,
+): void {
+  for (const [rawAddr, rawVal] of Object.entries(addition)) {
+    const addr = rawAddr.toLowerCase();
+    if (!rawVal || typeof rawVal !== "object") continue;
+    const val = rawVal as Record<string, unknown>;
+    const prev = base[addr] ?? {};
+    const prevDiff =
+      prev.stateDiff && typeof prev.stateDiff === "object"
+        ? (prev.stateDiff as Record<string, string>)
+        : undefined;
+    const addDiff =
+      val.stateDiff && typeof val.stateDiff === "object"
+        ? (val.stateDiff as Record<string, string>)
+        : undefined;
+    base[addr] = {
+      ...prev,
+      ...val,
+      ...(prevDiff || addDiff ? { stateDiff: { ...(prevDiff ?? {}), ...(addDiff ?? {}) } } : {}),
+    };
+  }
+}
+
+/**
+ * Orchestrates Rule 4.3 across all unscoped shared contracts (`>= 2` physical pools):
+ *   - Permanent disk cache keyed by `(contract, selector)` + `(familySemanticDigest, bindingFingerprint)`
+ *     so unchanged selector families and bindings skip replay with 0 RPC;
+ *   - Per-contract deduplication: all uncached families bound to contract `c` share a single Pre/Post `BatchProbe`;
+ *   - Dual-sample tolerance: tries up to 2 valid low-`txIndex` transactions and takes the best changeRatio per `(c, family)`;
+ *   - Independent `(c, family)` attribution: only failing families get `Rule 4.3 FAIL`.
+ */
+export async function runRule43CausalPrecisionGate(input: {
+  readonly targets: readonly Rule43CausalContractTarget[];
+  readonly familySemanticDigestBySelector: ReadonlyMap<string, string>;
+  readonly cacheFilePath?: string;
+  readonly resolveCandidateTxs: Rule43CandidateTxResolverFn;
+  readonly probeTx: Rule43ContractTxProbeFn;
+  readonly minChangeRatio?: number;
+  readonly maxWitnessTxsPerContract?: number;
+  readonly maxConcurrency?: number;
+  readonly log?: (line: string) => void;
+}): Promise<readonly Rule43FamilyContractOutcome[]> {
+  const minChangeRatio = input.minChangeRatio ?? RULE43_MIN_CHANGE_RATIO;
+  const maxValidTxs = input.maxWitnessTxsPerContract ?? RULE43_MAX_WITNESS_TXS_PER_CONTRACT;
+  const cache: Record<string, CachedRule43Proof> = input.cacheFilePath
+    ? readRule43CausalCache(input.cacheFilePath)
+    : {};
+  let cacheDirty = false;
+  const outcomes: Rule43FamilyContractOutcome[] = [];
+
+  type PendingContractJob = {
+    readonly target: Rule43CausalContractTarget;
+    readonly uncachedFamilies: readonly Rule43CausalTargetFamilySlice[];
+  };
+  const pendingJobs: PendingContractJob[] = [];
+
+  for (const target of input.targets) {
+    const uncached: Rule43CausalTargetFamilySlice[] = [];
+    for (const slice of target.families) {
+      const sel = slice.selector.toLowerCase();
+      const semDigest = input.familySemanticDigestBySelector.get(sel) ?? "";
+      const cKey = rule43CacheKey(target.contractAddress, sel);
+      const cached = cache[cKey];
+      if (
+        cached &&
+        cached.schemaVersion === RULE43_CACHE_SCHEMA_VERSION &&
+        cached.passed === true &&
+        semDigest.length > 0 &&
+        cached.familySemanticDigest === semDigest &&
+        cached.bindingFingerprint === slice.bindingFingerprint
+      ) {
+        outcomes.push({
+          contractAddress: target.contractAddress,
+          selector: sel,
+          totalPhysicalPools: slice.totalPhysicalPools,
+          evaluatedPools: cached.evaluatedPools,
+          changedPools: cached.changedPools,
+          changeRatio: cached.evaluatedPools > 0 ? cached.changedPools / cached.evaluatedPools : null,
+          sampledTxCount: cached.sampledTxCount,
+          bestTxHash: cached.bestTxHash,
+          passed: true,
+          cached: true,
+        });
+      } else {
+        uncached.push(slice);
+      }
+    }
+    if (uncached.length > 0) {
+      pendingJobs.push({ target, uncachedFamilies: uncached });
+    }
+  }
+
+  const flushCacheIfDirty = () => {
+    if (cacheDirty && input.cacheFilePath) {
+      writeRule43CausalCacheAtomic(input.cacheFilePath, cache);
+      cacheDirty = false;
+    }
+  };
+
+  const evaluateJob = async (job: PendingContractJob): Promise<Rule43FamilyContractOutcome[]> => {
+    const { target, uncachedFamilies } = job;
+    const txCandidates = await input.resolveCandidateTxs({ target });
+    if (txCandidates.length === 0) {
+      // No observable witness tx for this contract: do not false-fail.
+      return uncachedFamilies.map((slice) => ({
+        contractAddress: target.contractAddress,
+        selector: slice.selector,
+        totalPhysicalPools: slice.totalPhysicalPools,
+        evaluatedPools: 0,
+        changedPools: 0,
+        changeRatio: null,
+        sampledTxCount: 0,
+        bestTxHash: null,
+        passed: true,
+      }));
+    }
+
+    type BestFamilyTrack = {
+      readonly slice: Rule43CausalTargetFamilySlice;
+      evaluatedPools: number;
+      changedPools: number;
+      changeRatio: number | null;
+      bestTxHash: string | null;
+      validTxCount: number;
+      passed: boolean | null;
+    };
+    const trackBySelector = new Map<string, BestFamilyTrack>();
+    for (const slice of uncachedFamilies) {
+      trackBySelector.set(slice.selector, {
+        slice,
+        evaluatedPools: 0,
+        changedPools: 0,
+        changeRatio: null,
+        bestTxHash: null,
+        validTxCount: 0,
+        passed: null,
+      });
+    }
+
+    let validEvaluatedTxs = 0;
+    for (const txHash of txCandidates) {
+      const stillPending = [...trackBySelector.values()]
+        .filter((t) => t.passed !== true)
+        .map((t) => t.slice);
+      if (stillPending.length === 0 || validEvaluatedTxs >= maxValidTxs) break;
+
+      const probeRes = await input.probeTx({
+        target,
+        pendingFamilies: stillPending,
+        txHash,
+      });
+      if (!probeRes.validTx) continue;
+
+      let anyFamilyEvaluated = false;
+      for (const slice of stillPending) {
+        const pair = probeRes.outcomesBySelector.get(slice.selector);
+        if (!pair) continue;
+        const score = scoreRule43CausalOutcomes(pair.pre, pair.post, minChangeRatio);
+        if (score.evaluated === 0 || score.changeRatio === null || score.passed === null) continue;
+        anyFamilyEvaluated = true;
+        const track = trackBySelector.get(slice.selector)!;
+        track.validTxCount += 1;
+        if (
+          track.changeRatio === null ||
+          score.changeRatio > track.changeRatio ||
+          (score.changeRatio === track.changeRatio && score.evaluated > track.evaluatedPools)
+        ) {
+          track.evaluatedPools = score.evaluated;
+          track.changedPools = score.changed;
+          track.changeRatio = score.changeRatio;
+          track.bestTxHash = probeRes.txHash;
+          track.passed = score.passed;
+        }
+      }
+      if (anyFamilyEvaluated) {
+        validEvaluatedTxs += 1;
+      }
+    }
+
+    const jobOutcomes: Rule43FamilyContractOutcome[] = [];
+    for (const track of trackBySelector.values()) {
+      const sel = track.slice.selector;
+      const semDigest = input.familySemanticDigestBySelector.get(sel) ?? "";
+      const cKey = rule43CacheKey(target.contractAddress, sel);
+      if (track.passed === false) {
+        // Delete any stale passing entry so failing families always re-test until fixed.
+        if (cache[cKey]) {
+          delete cache[cKey];
+          cacheDirty = true;
+        }
+        const pct = ((track.changeRatio ?? 0) * 100).toFixed(1);
+        const failureReason = `Rule 4.3 FAIL (CAUSAL_TOUCH_NO_OP_FANOUT): unscoped shared contract ${target.contractAddress} woke ${track.slice.totalPhysicalPools} physical pools in ${sel}, but only ${track.changedPools}/${track.evaluatedPools} (${pct}%) sampled indirect pools changed quote across ${track.validTxCount} tx(s) (tx=${track.bestTxHash?.slice(0, 14) ?? "n/a"}...)`;
+        jobOutcomes.push({
+          contractAddress: target.contractAddress,
+          selector: sel,
+          totalPhysicalPools: track.slice.totalPhysicalPools,
+          evaluatedPools: track.evaluatedPools,
+          changedPools: track.changedPools,
+          changeRatio: track.changeRatio,
+          sampledTxCount: track.validTxCount,
+          bestTxHash: track.bestTxHash,
+          passed: false,
+          failureReason,
+        });
+      } else {
+        // Passed (or inconclusive with 0 probeable indirect pools): only cache proven passing evaluations!
+        if (track.passed === true && track.evaluatedPools > 0 && semDigest.length > 0) {
+          cache[cKey] = {
+            schemaVersion: RULE43_CACHE_SCHEMA_VERSION,
+            contractAddress: target.contractAddress,
+            selector: sel,
+            familySemanticDigest: semDigest,
+            bindingFingerprint: track.slice.bindingFingerprint,
+            passed: true,
+            bestTxHash: track.bestTxHash,
+            changedPools: track.changedPools,
+            evaluatedPools: track.evaluatedPools,
+            sampledTxCount: track.validTxCount,
+            verifiedAtMs: Date.now(),
+          };
+          cacheDirty = true;
+        }
+        jobOutcomes.push({
+          contractAddress: target.contractAddress,
+          selector: sel,
+          totalPhysicalPools: track.slice.totalPhysicalPools,
+          evaluatedPools: track.evaluatedPools,
+          changedPools: track.changedPools,
+          changeRatio: track.changeRatio,
+          sampledTxCount: track.validTxCount,
+          bestTxHash: track.bestTxHash,
+          passed: true,
+        });
+      }
+    }
+    flushCacheIfDirty();
+    if (input.log) {
+      for (const o of jobOutcomes) {
+        const pctStr = o.changeRatio === null ? "n/a" : `${(o.changeRatio * 100).toFixed(1)}%`;
+        input.log(
+          `[accept/gate4.3] ${o.selector} contract=${o.contractAddress} pools=${o.totalPhysicalPools} changed=${o.changedPools}/${o.evaluatedPools} (${pctStr}) txs=${o.sampledTxCount} status=${o.passed ? "PASS" : "FAIL"} tx=${o.bestTxHash?.slice(0, 14) ?? "n/a"}`,
+        );
+      }
+    }
+    return jobOutcomes;
+  };
+
+  const maxConcurrency = Math.max(1, input.maxConcurrency ?? 3);
+  let nextIdx = 0;
+  const workers = Array.from({ length: Math.min(maxConcurrency, pendingJobs.length) }, async () => {
+    while (nextIdx < pendingJobs.length) {
+      const idx = nextIdx++;
+      const res = await evaluateJob(pendingJobs[idx]!);
+      outcomes.push(...res);
+    }
+  });
+  await Promise.all(workers);
+  flushCacheIfDirty();
+
+  outcomes.sort((a, b) =>
+    a.contractAddress !== b.contractAddress
+      ? a.contractAddress.localeCompare(b.contractAddress)
+      : a.selector.localeCompare(b.selector),
+  );
+  return Object.freeze(outcomes);
+}
+
+/**
+ * Production RPC Rule 4.3 executor:
+ *   - Reuses Gate 3's `WitnessSourceStore`, `selectWitnessCandidates`, and `NodeInputFunding`;
+ *   - Runs same-block, same-timestamp `Pre-tx_k` vs `Post-tx_k` `BatchProbe` via `eth_simulateV1`
+ *     anchored at `parentBlockHash (B-1)` so zero 12-second interest drift can contaminate causal scoring.
+ */
+export function createRpcRule43CausalProbers(input: {
+  readonly rpcSend: (method: string, params: readonly unknown[]) => Promise<unknown>;
+  readonly fetchTx: (txHash: string) => Promise<any>;
+  readonly fetchReceipt: (txHash: string) => Promise<any>;
+  readonly fetchFullBlockByNumber: (blockNumber: number) => Promise<any>;
+  readonly anchorBlock: number;
+  readonly activeEdges: readonly SqlPriceEdge[];
+  readonly edgeProgramKeyByEdgeId: ReadonlyMap<string, string | undefined>;
+  readonly primaryPoolActivity: ReadonlyMap<string, PoolActivityRule>;
+  readonly poolLogScopes: PoolLogScopes;
+  readonly selectorDefinitions: ReadonlyMap<string, SelectorNativeExecutionDefinition>;
+  readonly continuation: OfflineContinuationSnapshot;
+  readonly externalContractFacts: ReadonlyMap<string, ExternalContractLogFact>;
+  readonly executor: string;
+  readonly transactionOrigin: string;
+  readonly sourceStore?: WitnessSourceStore;
+  readonly txIndexCache: Map<string, number>;
+  readonly lookupTxIndices?: (txHashes: readonly string[]) => Promise<ReadonlyMap<string, number>>;
+  readonly fundingCache: NodeFundingCache;
+  readonly isRateLimitError: (err: unknown) => boolean;
+  readonly resolveIdentity: (
+    definition: SelectorNativeExecutionDefinition,
+    edge: SqlPriceEdge,
+    source: CanonicalSource,
+    pinnedBlockHash: string,
+  ) => Promise<SelectorSourceIdentity | undefined>;
+  readonly runWithLimiter?: <T>(fn: () => Promise<T>) => Promise<T>;
+}): {
+  readonly resolveCandidateTxs: Rule43CandidateTxResolverFn;
+  readonly probeTx: Rule43ContractTxProbeFn;
+} {
+  const executorLower = input.executor.toLowerCase();
+  const ownerLower = input.transactionOrigin.toLowerCase();
+  const botCode: BotVmRuntimeCode = loadBotVmRuntimeCode(input.transactionOrigin);
+  const ownerProbeCode = buildBatchProbeOwnerCode(executorLower);
+  const recorderAddress = `0x${createHash("sha256")
+    .update(`rule43-batch-recorder:${executorLower}:${ownerLower}`)
+    .digest("hex")
+    .slice(-40)}`;
+  const batchRecorderCode = buildBatchRecorderCode(executorLower, ownerLower);
+  const blockCache = new Map<number, Promise<any>>();
+  const identityCache = new Map<string, Promise<SelectorSourceIdentity | undefined>>();
+  const runLimited = <T>(fn: () => Promise<T>): Promise<T> =>
+    input.runWithLimiter ? input.runWithLimiter(fn) : fn();
+
+  const getFullBlockCached = (blockNumber: number): Promise<any> => {
+    let p = blockCache.get(blockNumber);
+    if (!p) {
+      p = runLimited(() => input.fetchFullBlockByNumber(blockNumber));
+      blockCache.set(blockNumber, p);
+      p.catch(() => blockCache.delete(blockNumber));
+    }
+    return p;
+  };
+
+  const getIdentityCached = (
+    def: SelectorNativeExecutionDefinition,
+    edge: SqlPriceEdge,
+    source: CanonicalSource,
+    parentBlockHash: string,
+  ): Promise<SelectorSourceIdentity | undefined> => {
+    const key = `${edge.candidateInstanceKey}:${parentBlockHash}`;
+    let p = identityCache.get(key);
+    if (!p) {
+      p = runLimited(() => input.resolveIdentity(def, edge, source, parentBlockHash));
+      identityCache.set(key, p);
+      p.catch(() => identityCache.delete(key));
+    }
+    return p;
+  };
+
+  const resolveCandidateTxs: Rule43CandidateTxResolverFn = async ({ target }) => {
+    let pool = [...target.candidateTxHashes];
+    const extFact = input.externalContractFacts.get(target.contractAddress);
+    if (pool.length === 0 && (extFact?.logCount ?? 0) > 0 && input.anchorBlock > 0) {
+      // Fallback 1-call `eth_getLogs` for STATICCALL-only contracts whose sampleTxHashes weren't in cache.
+      for (const span of [2_000, 500]) {
+        const fromBlock = Math.max(1, input.anchorBlock - span);
+        try {
+          const logs = (await runLimited(() =>
+            input.rpcSend("eth_getLogs", [
+              {
+                address: target.contractAddress,
+                fromBlock: `0x${fromBlock.toString(16)}`,
+                toBlock: `0x${input.anchorBlock.toString(16)}`,
+              },
+            ]),
+          )) as readonly { readonly transactionHash?: string }[] | null;
+          if (Array.isArray(logs) && logs.length > 0) {
+            const seen = new Set<string>();
+            for (let i = logs.length - 1; i >= 0 && seen.size < 8; i--) {
+              const h = logs[i]?.transactionHash?.toLowerCase();
+              if (h && /^0x[0-9a-f]{64}$/.test(h) && !seen.has(h)) {
+                seen.add(h);
+                pool.push(h);
+              }
+            }
+            break;
+          }
+        } catch (err) {
+          if (input.isRateLimitError(err)) throw err;
+        }
+      }
+    }
+    if (pool.length === 0) return [];
+    const recentPool = pool.slice(0, 12);
+    return selectWitnessCandidates({
+      candidates: recentPool,
+      getTxHash: (h) => h,
+      getStableId: (h) => h,
+      sourceStore: input.sourceStore,
+      txIndexCache: input.txIndexCache,
+      lookupTxIndices: input.lookupTxIndices,
+      isRateLimitError: input.isRateLimitError,
+      poolSize: 12,
+      maxCandidates: 4,
+    });
+  };
+
+  const probeTx: Rule43ContractTxProbeFn = async ({ target, pendingFamilies, txHash }) => {
+    const emptyRes = (reason: string): Rule43TxProbeResult => ({
+      validTx: false,
+      txHash,
+      reason,
+      outcomesBySelector: new Map(),
+    });
+
+    const loaded = await runLimited(() =>
+      loadOrFetchWitnessTxAndReceipt({
+        txHash,
+        sourceStore: input.sourceStore,
+        fetchTx: input.fetchTx,
+        fetchReceipt: input.fetchReceipt,
+      }),
+    );
+    if (!loaded.ok) return emptyRes(loaded.reason);
+    const { tx, receipt } = loaded;
+    const cLower = target.contractAddress.toLowerCase();
+    const contractTouchedInTx =
+      tx.to?.toLowerCase() === cLower ||
+      receipt.logs.some((l) => l.address.toLowerCase() === cLower);
+    if (!contractTouchedInTx) return emptyRes("contract not touched in tx_k receipt");
+
+    const blk = await getFullBlockCached(receipt.blockNumber);
+    if (!blk || typeof blk.parentHash !== "string" || !/^0x[0-9a-f]{64}$/i.test(blk.parentHash)) {
+      return emptyRes("missing full block header");
+    }
+    const rawTxs = Array.isArray(blk.transactions) ? (blk.transactions as readonly Record<string, any>[]) : [];
+    const k = rawTxs.findIndex((t) => typeof t?.hash === "string" && t.hash.toLowerCase() === txHash.toLowerCase());
+    if (k < 0) return emptyRes("tx_k not found in full block transactions");
+
+    const parentBlockHash = blk.parentHash.toLowerCase();
+    const blockNumber = receipt.blockNumber;
+    const blockTs = typeof blk.timestamp === "string" ? Number(BigInt(blk.timestamp)) : Number(blk.timestamp ?? 0);
+    const baseFeeHex =
+      typeof blk.baseFeePerGas === "string" && /^0x[0-9a-f]+$/i.test(blk.baseFeePerGas)
+        ? blk.baseFeePerGas
+        : "0x3b9aca00";
+
+    const directHitPoolKeys = extractTxDirectHitPoolKeys({
+      receiptLogs: receipt.logs.map((l) => ({
+        address: l.address.toLowerCase(),
+        topics: l.topics.map((t) => t.toLowerCase()),
+        data: l.data,
+        logIndex: l.index,
+      })),
+      excludedContractAddress: cLower,
+      activeEdges: input.activeEdges,
+      primaryPoolActivity: input.primaryPoolActivity,
+      poolLogScopes: input.poolLogScopes,
+    });
+
+    const sampledBySelector = new Map<string, readonly SqlPriceEdge[]>();
+    const uniqueEdges: SqlPriceEdge[] = [];
+    const seenEdgeIds = new Set<string>();
+    for (const slice of pendingFamilies) {
+      const sampled = sampleIndirectEdgesForRule43(
+        slice.boundEdges,
+        directHitPoolKeys,
+        RULE43_MAX_SAMPLED_POOLS_PER_FAMILY,
+      );
+      if (sampled.length === 0) continue;
+      sampledBySelector.set(slice.selector, sampled);
+      for (const e of sampled) {
+        if (!seenEdgeIds.has(e.candidateInstanceKey)) {
+          seenEdgeIds.add(e.candidateInstanceKey);
+          uniqueEdges.push(e);
+        }
+      }
+    }
+    if (uniqueEdges.length === 0) {
+      return emptyRes("no indirect pools remaining after excluding tx_k direct hits");
+    }
+
+    const preSource: CanonicalSource = {
+      number: blockNumber - 1,
+      hash: parentBlockHash,
+      generation: 1,
+    };
+
+    const compiledByEdgeId = new Map<
+      string,
+      { readonly item: Rule43BatchProbeItem; readonly tokenInLower: string; readonly amountIn: bigint }
+    >();
+    const maxTokenInAmounts = new Map<string, bigint>();
+    let maxNativeFund = 0n;
+
+    await Promise.all(
+      uniqueEdges.map(async (edge) => {
+        const sel = edge.selector.toLowerCase();
+        const def = input.selectorDefinitions.get(sel);
+        if (!def) return;
+        const qRow = input.continuation.quotedRows.get(edge.candidateInstanceKey);
+        const amountIn = qRow && qRow.amountIn > 0n ? qRow.amountIn : 10n ** 18n;
+        try {
+          const sourceIdentity = await getIdentityCached(def, edge, preSource, parentBlockHash);
+          const programKey = input.edgeProgramKeyByEdgeId.get(edge.candidateInstanceKey);
+          const trial = compileSqlTrialLegs({
+            definition: def,
+            edge,
+            source: preSource,
+            executor: input.executor,
+            transactionOrigin: input.transactionOrigin,
+            ...(programKey ? { programKey } : {}),
+            sourceIdentity,
+            ignoreBindingCache: true,
+          });
+          const forwardLeg = trial.legs[0]?.leg;
+          if (!forwardLeg) return;
+          const item = buildRule43SingleHopProbeItem({
+            edge,
+            forwardProgramHex: forwardLeg.program,
+            amountIn,
+            executor: input.executor,
+            recorderAddress,
+            flowTag: `${cLower}:${txHash}`,
+          });
+          if (!item) return;
+          const tokenInLower = edge.tokenIn.toLowerCase();
+          compiledByEdgeId.set(edge.candidateInstanceKey, { item, tokenInLower, amountIn });
+          if (tokenInLower === ZeroAddress) {
+            if (amountIn > maxNativeFund) maxNativeFund = amountIn;
+          } else {
+            const prev = maxTokenInAmounts.get(tokenInLower) ?? 0n;
+            if (amountIn > prev) maxTokenInAmounts.set(tokenInLower, amountIn);
+          }
+        } catch (err) {
+          if (input.isRateLimitError(err)) throw err;
+          // Pool may not yet exist or be uncompilable at historical block B-1 -> mark unprobeable.
+        }
+      }),
+    );
+
+    if (compiledByEdgeId.size === 0) {
+      return emptyRes("0 sampled indirect edges compiled at parent block B-1");
+    }
+
+    // Prepare ERC-20 funding storage overrides anchored strictly at parentBlockHash (B-1).
+    const mergedFundingOverrides: Record<string, Record<string, unknown>> = {};
+    const failedTokens = new Set<string>();
+    const fundingClient = new NodeInputFunding(
+      input.rpcSend,
+      { blockHash: parentBlockHash, requireCanonical: true },
+      input.fundingCache,
+    );
+    await Promise.all(
+      [...maxTokenInAmounts.entries()].map(async ([token, maxAmt]) => {
+        try {
+          const res = await runLimited(() =>
+            fundingClient.prepare([{ token, to: executorLower, amount: (maxAmt * 2n).toString() }]),
+          );
+          mergeStateOverrideRecords(mergedFundingOverrides, res.overrides);
+        } catch (err) {
+          if (input.isRateLimitError(err)) throw err;
+          failedTokens.add(token);
+        }
+      }),
+    );
+
+    const runnableItems: Rule43BatchProbeItem[] = [];
+    for (const entry of compiledByEdgeId.values()) {
+      if (entry.tokenInLower !== ZeroAddress && failedTokens.has(entry.tokenInLower)) continue;
+      runnableItems.push(entry.item);
+    }
+    if (runnableItems.length === 0) {
+      return emptyRes("0 sampled indirect edges fundable at parent block B-1");
+    }
+
+    const prefixCallsPre = rawTxs.slice(0, k).map((t) => blockTxObjectToEthSimulateCall(t, baseFeeHex));
+    const txKCall = blockTxObjectToEthSimulateCall(rawTxs[k]!, baseFeeHex);
+    const prefixCallsPost = [...prefixCallsPre, txKCall];
+
+    const itemChunks: Rule43BatchProbeItem[][] = [];
+    for (let i = 0; i < runnableItems.length; i += RULE43_ITEMS_PER_BATCH_CALL) {
+      itemChunks.push(runnableItems.slice(i, i + RULE43_ITEMS_PER_BATCH_CALL));
+    }
+
+    const batchCalls = itemChunks.map((chunk) => ({
+      from: ownerLower,
+      to: ownerLower,
+      data: encodeRule43BatchCalldata(chunk, STARTUP_BATCH_ITEM_GAS_CAP),
+      value: "0x0",
+      gas: "0x1000000",
+      gasPrice: baseFeeHex,
+    }));
+
+    // Identical `blockOverrides` locked for BOTH Pre-tx_k and Post-tx_k (same number, same timestamp!).
+    const lockedBlockOverrides = buildLockedRule43BlockOverrides({
+      blockNumber,
+      blockTimestamp: blockTs,
+      baseFeePerGasHex: baseFeeHex,
+      blockGasLimitHex: typeof blk.gasLimit === "string" ? blk.gasLimit : undefined,
+      feeRecipient: typeof blk.miner === "string" ? blk.miner : undefined,
+      prefixCalls: prefixCallsPost,
+      batchCallCount: batchCalls.length,
+    });
+
+    const ownerBalance =
+      maxNativeFund * 2n + 10_000n * 10n ** 18n;
+    const stateOverrides: Record<string, Record<string, unknown>> = {
+      ...mergedFundingOverrides,
+      [ownerLower]: {
+        balance: toBeHex(ownerBalance),
+        code: ownerProbeCode,
+      },
+      [executorLower]: {
+        ...(mergedFundingOverrides[executorLower] ?? {}),
+        balance: "0x0",
+        code: botCode.code,
+      },
+      [recorderAddress]: {
+        code: batchRecorderCode,
+      },
+    };
+
+    const runSim = async (calls: readonly Record<string, unknown>[]) =>
+      runLimited(
+        () =>
+          input.rpcSend("eth_simulateV1", [
+            {
+              blockStateCalls: [
+                {
+                  blockOverrides: lockedBlockOverrides,
+                  stateOverrides,
+                  calls,
+                },
+              ],
+              validation: false,
+            },
+            { blockHash: parentBlockHash, requireCanonical: true },
+          ]) as Promise<Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>>,
+      );
+
+    let preSim: Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>;
+    let postSim: Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>;
+    try {
+      [preSim, postSim] = await Promise.all([
+        runSim([...prefixCallsPre, ...batchCalls]),
+        runSim([...prefixCallsPost, ...batchCalls]),
+      ]);
+    } catch (err) {
+      if (input.isRateLimitError(err)) throw err;
+      return emptyRes(`eth_simulateV1 error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    const preSimCalls = preSim?.[0]?.calls ?? [];
+    const postSimCalls = postSim?.[0]?.calls ?? [];
+    if (postSimCalls[prefixCallsPre.length]?.status !== "0x1") {
+      return emptyRes("tx_k reverted during eth_simulateV1 prefix replay");
+    }
+
+    const preOutcomeByEdgeId = new Map<string, Rule43ProbeOutcome>();
+    const postOutcomeByEdgeId = new Map<string, Rule43ProbeOutcome>();
+    for (let cIdx = 0; cIdx < itemChunks.length; cIdx++) {
+      const chunk = itemChunks[cIdx]!;
+      const preCall = preSimCalls[prefixCallsPre.length + cIdx];
+      const postCall = postSimCalls[prefixCallsPost.length + cIdx];
+      const preDecoded =
+        preCall?.status === "0x1" && typeof preCall.returnData === "string"
+          ? decodeRule43BatchReturnData(preCall.returnData, chunk.length, STARTUP_BATCH_ITEM_GAS_CAP)
+          : chunk.map(() => ({ kind: "unprobeable" as const }));
+      const postDecoded =
+        postCall?.status === "0x1" && typeof postCall.returnData === "string"
+          ? decodeRule43BatchReturnData(postCall.returnData, chunk.length, STARTUP_BATCH_ITEM_GAS_CAP)
+          : chunk.map(() => ({ kind: "unprobeable" as const }));
+      for (let i = 0; i < chunk.length; i++) {
+        preOutcomeByEdgeId.set(chunk[i]!.edgeId, preDecoded[i]!);
+        postOutcomeByEdgeId.set(chunk[i]!.edgeId, postDecoded[i]!);
+      }
+    }
+
+    const outcomesBySelector = new Map<
+      string,
+      { readonly pre: readonly Rule43ProbeOutcome[]; readonly post: readonly Rule43ProbeOutcome[] }
+    >();
+    for (const [sel, sampled] of sampledBySelector.entries()) {
+      const preList: Rule43ProbeOutcome[] = [];
+      const postList: Rule43ProbeOutcome[] = [];
+      for (const e of sampled) {
+        preList.push(preOutcomeByEdgeId.get(e.candidateInstanceKey) ?? { kind: "unprobeable" });
+        postList.push(postOutcomeByEdgeId.get(e.candidateInstanceKey) ?? { kind: "unprobeable" });
+      }
+      outcomesBySelector.set(sel, { pre: preList, post: postList });
+    }
+
+    return {
+      validTx: true,
+      txHash,
+      outcomesBySelector,
+    };
+  };
+
+  return { resolveCandidateTxs, probeTx };
+}

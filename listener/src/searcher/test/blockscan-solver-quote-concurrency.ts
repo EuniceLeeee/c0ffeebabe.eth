@@ -137,7 +137,7 @@ export function sharedSession(
     edges: Object.freeze(plans.flatMap((plan) => plan.tokenPath.edges)),
     blocksPrefixInversion: () => options.debtBps !== undefined,
     creditDebtBpsCandidates: () => options.debtBps ?? Object.freeze([0n]),
-    fundingActionIds: () => Object.freeze(["morpho-flash"]),
+    fundingChoices: () => Object.freeze([{ actionAdapterId: "morpho-flash", fundingId: "fixture" }]),
     async issueExact(input: ExactInput): Promise<ExactHandle> {
       const location = planByEdge.get(input.edge);
       assert.ok(location, `unknown exact target ${input.edge.target}`);

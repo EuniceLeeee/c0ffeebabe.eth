@@ -105,7 +105,14 @@ try {
           assert.equal(request.params[0].blockStateCalls[0].calls.length, 1, "whole path must be one transaction");
           const overrides = request.params[0].blockStateCalls[0].stateOverrides;
           assert(tokens.every(token => !Object.keys(overrides).some(a => a.toLowerCase() === token.toLowerCase())), "no intermediate token overrides");
-          assert.equal(BigInt(overrides[actor].balance), 100n);
+          const call = request.params[0].blockStateCalls[0].calls[0];
+          const probe = call.to?.toLowerCase() === owner.toLowerCase();
+          if (probe) {
+            assert.equal(call.from.toLowerCase(), owner.toLowerCase());
+            assert(call.data.startsWith("0xba7c0000"));
+            assert.equal(BigInt(call.data.slice(0, 2) + call.data.slice(10, 74)), 100n);
+          }
+          assert.equal(BigInt(overrides[actor].balance), probe ? 0n : 100n);
           // Anvil 1.7.1 omits the simulated parent. Normalize only that known
           // test-provider field; wrong-parent regression below keeps production
           // source checking strict. All EVM call results remain untouched.
@@ -160,10 +167,12 @@ try {
       retryDelayMs: 5, maxRetryDelayMs: 10 }), requestsPerSecond: 50 });
   const invoke = () => dispatch({ ...path, source, control: control(), callerAuthority: { executor: actor, transactionOrigin: owner } });
   const first = requests.length;
-  await Promise.all(Array.from({ length: 8 }, invoke));
+  const group = await Promise.all(Array.from({ length: 8 }, invoke));
+  for (const item of group) assert.deepEqual(item.receipts, result.receipts);
   const dispatched = requests.slice(first);
   assert.equal(dispatched.filter(r => r.method === "eth_getBlockByNumber").length, 1);
-  assert.equal(dispatched.filter(r => r.method === "eth_simulateV1").length, 8);
+  const batchEnabled = process.env.SEARCHER_STARTUP_BATCH_PROBE !== "0";
+  assert.equal(dispatched.filter(r => r.method === "eth_simulateV1").length, batchEnabled ? 1 : 8);
   assert(dispatch.stats().maxCuIn1000Ms <= 2000);
   assert(dispatched.every(r => ["eth_getBlockByNumber", "eth_simulateV1"].includes(r.method)), "no balance probing or REVM");
   let before = requests.length;
@@ -177,6 +186,15 @@ try {
     callerAuthority: { executor: actor, transactionOrigin: owner } }));
   await assert.rejects(dispatch({ ...path, source, control: control(), callerAuthority: { executor: actor, transactionOrigin: tokens[1]! } }), /authority/);
   await rpc("anvil_setCode", [ADDR.WETH, "0x60006000fd"]);
+  // Reusing the compiled prefix cannot reuse a price. The local WETH contract
+  // now reverts, so the same batch and source must also return fresh failures.
+  if (batchEnabled) {
+    const rejected = await Promise.all(Array.from({ length: 8 }, invoke));
+    for (const item of rejected) {
+      assert.equal(item.kind, "revert");
+      assert.deepEqual(item.receipts, []);
+    }
+  }
   const unfunded = await simulator.simulateStartupPrefix({ ...path, source, header }, control());
   assert.equal(unfunded.failure?.hop, -1, "initial wrapping failure is not a target failure");
   console.log(JSON.stringify({ test: "startup-prefix-node", result: "pass", actualReceiptPropagation: true,

@@ -1,5 +1,6 @@
-import { AbiCoder, Interface, ZeroAddress, ZeroHash, getBytes, hexlify, keccak256, toUtf8Bytes } from "ethers";
+import { AbiCoder, Interface, ZeroAddress, ZeroHash, getBytes, keccak256, toUtf8Bytes } from "ethers";
 import { compilePlan } from "../../shared/compiler/compiler.js";
+import { bytesToHex } from "../../shared/compiler/encoder.js";
 import { runtimeSettlementFlowHash } from "../../adapters/runtime-amount-program.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import type { ResolvedPlan } from "../solver/solver.js";
@@ -63,7 +64,7 @@ export function directRevertedRuntimeHop(plan: ResolvedPlan, edges: readonly Tok
       leg.tokenIn.toLowerCase() !== edges[i]!.tokenIn.toLowerCase() ||
       leg.tokenOut.toLowerCase() !== edges[i]!.tokenOut.toLowerCase())) return null;
     const rootScript = compilePlan(plan.root, input.executor);
-    if (hexlify(rootScript) !== input.scriptHex.toLowerCase()) return null;
+    if (bytesToHex(rootScript) !== input.scriptHex.toLowerCase()) return null;
     const decodeEnvelope = (raw: string) => {
       try {
         const decoded = ABI.parseError(raw);
@@ -84,8 +85,8 @@ export function directRevertedRuntimeHop(plan: ResolvedPlan, edges: readonly Tok
     if (wrapped) {
       if (plan.root.children[0] !== flow || rootScript.length <= 92 || rootScript[0] !== 14 ||
           rootScript[36] !== 1 || rootScript[37] !== 9 || rootScript[38] !== 0 || rootScript[71] !== 1) return null;
-      const outerFlowHash = hexlify(rootScript.slice(39, 71)).toLowerCase();
-      const outerTarget = hexlify(rootScript.slice(72, 92)).toLowerCase();
+      const outerFlowHash = bytesToHex(rootScript.subarray(39, 71));
+      const outerTarget = bytesToHex(rootScript.subarray(72, 92));
       if (outerFlowHash === ZeroHash || outerTarget !== plan.root.target.toLowerCase()) return null;
       const outer = decodeEnvelope(bytes);
       if (!outer || outer.hop !== 0n || outer.callTarget !== outerTarget || outer.flowHash !== outerFlowHash) return null;

@@ -66,16 +66,24 @@ function fastChecksumAddress(addr: string): string {
   checksumCache.set(cs, cs);
   return cs;
 }
+const HEX_PROGRAM_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
 const programHexBytesCache = new Map<string, { hex: string; bytes: Uint8Array }>();
 function normalizedProgram(prog: string): { hex: string; bytes: Uint8Array } {
   const hit = programHexBytesCache.get(prog);
   if (hit !== undefined) return hit;
-  const bytes = getBytes(prog);
-  const hex = `0x${Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("hex")}`;
+  let bytes: Uint8Array;
+  let hex: string;
+  if (typeof prog === "string" && HEX_PROGRAM_RE.test(prog)) {
+    bytes = Buffer.from(prog.slice(2), "hex");
+    hex = prog.toLowerCase();
+  } else {
+    bytes = getBytes(prog);
+    hex = `0x${Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("hex")}`;
+  }
   const entry = { hex, bytes };
   if (programHexBytesCache.size >= 8192) programHexBytesCache.clear();
   programHexBytesCache.set(prog, entry);
-  programHexBytesCache.set(hex, entry);
+  if (hex !== prog) programHexBytesCache.set(hex, entry);
   return entry;
 }
 

@@ -37,7 +37,7 @@ import type { RuntimeEvidence } from
   "../venues/adapter-family-plugin.js";
 import type { AdapterWorkControl } from "../adapter-work-intent.js";
 import { geometricGrid, goldenSectionMaximize } from "./amount-bounds.js";
-import { selectParallelSectionProbes } from "../simulator/sim-amount-search.js";
+import { multipleAmounts, refineAmountBatches } from "../simulator/sim-amount-search.js";
 import {
   propagateAmounts,
   propagateAmountsWithRawOutputs,
@@ -47,7 +47,6 @@ import { buildResolvedPlanFromPath } from "./plan-builder.js";
 import type { PoolStateCache } from "./pool-state-cache.js";
 import type { V4QuotePathStats } from "./quoter.js";
 
-const BLOCKSCAN_AMOUNT_MULTIPLIERS = [1n, 10n, 100n, 1000n] as const;
 
 export interface ResolvedPlan {
   root: ResolvedPlanNode;
@@ -335,8 +334,8 @@ export class AnvilSolver implements Solver {
       throw new Error("no profitable plan (effective input missing or exceeds flash cap)");
     }
     const center = isBlockScan ? rawCenter : clampToMax(rawCenter, maxFlashAmount);
-    const blockScanSearchUpper = center *
-      BLOCKSCAN_AMOUNT_MULTIPLIERS[BLOCKSCAN_AMOUNT_MULTIPLIERS.length - 1]!;
+    const multiples = usesBlockScanMultiples ? multipleAmounts(center, maxFlashAmount) : [];
+    const blockScanSearchUpper = multiples[multiples.length - 1] ?? center;
 
     // ── Phase 1: quote-only amount search (no Anvil sim) ──────────
     // Closed-loop arb: profitToken == startToken == flashToken, so the quote
@@ -386,6 +385,7 @@ export class AnvilSolver implements Solver {
     };
     // Commit observations in search order, never RPC completion order. Equal
     // profits, failure attribution and phase-2 fallback ordering stay stable.
+    const refinementSamples = new Map<bigint, bigint>();
     const recordQuote = (flashAmount: bigint, fluidDebtBps: bigint, result: AmountQuote): bigint => {
       if (result.status === "skipped") return FAIL_SCORE;
       if (result.status === "failed") {
@@ -396,6 +396,7 @@ export class AnvilSolver implements Solver {
       const { amounts } = result.propagated;
       completedQuote = true;
       const profit = amounts[amounts.length - 1] - flashAmount;
+      if (usesBlockScanMultiples) refinementSamples.set(flashAmount, profit);
       if (!bestObserved || profit > bestObserved.profit) {
         bestObserved = { flashAmount, fluidDebtBps, profit, amounts };
       }
@@ -414,16 +415,12 @@ export class AnvilSolver implements Solver {
         lastFailure = `deadline ${deadlineMs}ms reached during quote search`;
         break;
       }
+      refinementSamples.clear();
       // Coarse pass: block-scan defaults to multiples of its scanner seed;
       // swap victims keep their geometric grid, oracle victims their cap grid.
       let grid = isOracleVictim
         ? oracleSearchGrid(maxFlashAmount!)
-        : capGrid(
-            usesBlockScanMultiples
-              ? BLOCKSCAN_AMOUNT_MULTIPLIERS.map((multiple) => center * multiple)
-              : geometricGrid(center, gridHalfWidth),
-            maxFlashAmount,
-          );
+        : usesBlockScanMultiples ? multiples : capGrid(geometricGrid(center, gridHalfWidth), maxFlashAmount);
       let bestX = grid[0] ?? center;
       let bestVal = FAIL_SCORE;
       if (isBlockScan) {
@@ -476,41 +473,27 @@ export class AnvilSolver implements Solver {
         evaluatingGss = true;
         try {
           if (usesBlockScanMultiples) {
-            let curLo = refineLower;
-            let curHi = refineUpper;
-            let remaining = gssMaxTries;
-            const evaluated = new Set<bigint>(
-              scored.filter(c => c.fluidDebtBps === fluidDebtBps).map(c => c.flashAmount),
-            );
-            while (remaining > 0 && curHi - curLo > 1n && !pastDeadline()) {
-              const bestInBracket = bestX >= curLo && bestX <= curHi ? bestX : undefined;
-              if (bestInBracket !== undefined) {
-                const xs = [...new Set([curLo, curHi, ...[...evaluated].filter(x => x >= curLo && x <= curHi)])]
-                  .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-                const idx = xs.indexOf(bestInBracket);
-                if (idx > 0) curLo = xs[idx - 1]!;
-                if (idx >= 0 && idx + 1 < xs.length) curHi = xs[idx + 1]!;
-              }
-              const points = selectParallelSectionProbes(
-                curLo,
-                curHi,
-                bestInBracket,
-                Math.min(4, remaining),
-                evaluated,
-              );
-              if (points.length === 0) break;
-              remaining -= points.length;
-              const results = await Promise.all(points.map(x => quoteAmount(x, fluidDebtBps)));
-              for (let i = 0; i < points.length; i++) {
-                const x = points[i]!;
-                evaluated.add(x);
-                const v = recordQuote(x, fluidDebtBps, results[i]!);
-                if (v > bestVal) {
-                  bestVal = v;
-                  bestX = x;
+            const evaluated = new Set(refinementSamples.keys());
+            await refineAmountBatches({
+              lo: refineLower, hi: refineUpper, tries: gssMaxTries, concurrency: gridQuoteConcurrency,
+              evaluated, shouldStop: pastDeadline,
+              observations: () => ({
+                curBest: bestX,
+                samples: Array.from(refinementSamples, ([amount, profit]) => ({ amount, profit })),
+              }),
+              async evaluate(points) {
+                const results = await Promise.all(points.map(x => quoteAmount(x, fluidDebtBps)));
+                for (let i = 0; i < points.length; i++) {
+                  const x = points[i]!;
+                  evaluated.add(x);
+                  const v = recordQuote(x, fluidDebtBps, results[i]!);
+                  if (v > bestVal) {
+                    bestVal = v;
+                    bestX = x;
+                  }
                 }
-              }
-            }
+              },
+            });
           } else {
             await goldenSectionMaximize(
               refineLower,

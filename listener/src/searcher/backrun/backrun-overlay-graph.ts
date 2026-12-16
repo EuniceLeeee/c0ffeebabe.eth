@@ -6,10 +6,11 @@ import {
   type RawTokenRate,
 } from "../blockscan-amount-reference.js";
 import {
-  visitEffectiveEnumerationQuotes,
+  effectiveEnumerationMids,
+  type EffectiveMidSnapshot,
   type EffectiveEnumerationPricing,
 } from "../blockscan-effective-mid.js";
-import { createBlockScanHistoricalScreen } from "../detector/blockscan-scanner-production.js";
+import { createBlockScanHistoricalScreen, searchPriceChangesSince } from "../detector/blockscan-scanner-production.js";
 import type { ResolvedBlockScanQuote } from "../detector/blockscan-scanner-core.js";
 import {
   RUST_ENUMERATOR_API_VERSION,
@@ -61,6 +62,16 @@ export interface BackrunEdgeRecord {
   /** Searchable cash-flow leg under the shared BlockScan taxonomy (credit included). */
   readonly conversion: boolean;
   readonly tokenEdge: TokenEdge;
+}
+
+/** Immutable, short-lived public liquidity. Its executable quote is scoped to one
+ * overlay evaluation and is never installed in the base price or valuation tables. */
+export interface PublicOverlayQuote extends BackrunPostVictimEdgeQuote {
+  readonly edge: BackrunEdgeRecord;
+  readonly maxInput: bigint;
+  readonly program: string;
+  readonly executor: string;
+  readonly expiresAtMs: number;
 }
 
 export interface BackrunEdgeQuote {
@@ -395,6 +406,7 @@ export class BackrunOverlayGraph {
   private defaultFundingTokens: readonly string[] = [WETH_LOWER];
 
   private historicalQuoteCount = 0;
+  private appliedPricing?: EffectiveMidSnapshot;
   private sourceBlock = 0;
   private sourceBlockHash = "";
   private sourceGeneration = 0;
@@ -440,6 +452,57 @@ export class BackrunOverlayGraph {
     return this.session !== undefined;
   }
 
+  private liquidityHubs: readonly string[] = [];
+
+  get publicPairHubs(): readonly string[] {
+    return this.liquidityHubs;
+  }
+
+  private readonly publicQuotes = new Map<string, PublicOverlayQuote>();
+
+  getPublicQuote(id: string): PublicOverlayQuote | undefined {
+    return this.publicQuotes.get(id);
+  }
+
+  freshPublicQuotes(targetTimestamp: number): PublicOverlayQuote[] {
+    const cutoff = Math.max(Date.now(), targetTimestamp * 1000);
+    return Array.from(this.publicQuotes.values()).filter(q => q.expiresAtMs > cutoff);
+  }
+
+  /** Only allocate dormant adjacency. Recycle withdrawn slots on the same native update. */
+  replacePublicQuotes(quotes: readonly PublicOverlayQuote[]): void {
+    if (!this.session) return;
+    const next = new Map<string, PublicOverlayQuote>();
+    for (const q of quotes) {
+      if (q.edgeId !== q.edge.edgeId || !q.edge.conversion || q.edge.leavesStandingPosition ||
+          q.amountIn <= 0n || q.amountIn > q.maxInput || q.amountOut <= 0n ||
+          !this.tokenIdByAddr.has(q.edge.tokenIn) || !this.tokenIdByAddr.has(q.edge.tokenOut) ||
+          (this.edgesById.has(q.edgeId) && !this.publicQuotes.has(q.edgeId))) continue;
+      next.set(q.edgeId, q);
+    }
+    const retired: number[] = [];
+    for (const [id, old] of this.publicQuotes) {
+      const replacement = next.get(id);
+      if (replacement && replacement.edge.tokenIn === old.edge.tokenIn &&
+          replacement.edge.tokenOut === old.edge.tokenOut && replacement.edge.instanceKey === old.edge.instanceKey) continue;
+      this.edgesById.delete(id);
+      this.standbyEdgeIds.delete(id);
+      const slot = this.slotByEdgeId.get(id);
+      if (slot !== undefined) {
+        retired.push(slot);
+        this.slotByEdgeId.delete(id);
+        this.edgeIdBySlot[slot] = undefined;
+        this.freeSlots.push(slot);
+      }
+    }
+    this.publicQuotes.clear();
+    for (const [id, quote] of next) {
+      this.publicQuotes.set(id, quote);
+      this.edgesById.set(id, quote.edge);
+    }
+    this.updateStandbySlots([...next.keys()], retired);
+  }
+
   getEdge(edgeId: string): BackrunEdgeRecord | undefined {
     return this.edgesById.get(edgeId);
   }
@@ -476,7 +539,7 @@ export class BackrunOverlayGraph {
   /** Edge id -> TokenEdge for every projected graph edge. */
   tokenEdgeIndex(): ReadonlyMap<string, TokenEdge> {
     const index = new Map<string, TokenEdge>();
-    for (const [id, record] of this.edgesById) index.set(id, record.tokenEdge);
+    for (const [id, record] of this.edgesById) if (!this.publicQuotes.has(id)) index.set(id, record.tokenEdge);
     return index;
   }
 
@@ -506,63 +569,69 @@ export class BackrunOverlayGraph {
    * topology change) rebuilds the session; later calls push only changed rows.
    */
   applyPricing(pricing: EffectiveEnumerationPricing): ApplyPricingResult {
-    const quotes = new Map<string, BackrunEdgeQuote>();
-    const rows = pricing.effectiveMids?.rows;
-    const current = new Map<string, ResolvedBlockScanQuote>();
-    visitEffectiveEnumerationQuotes(pricing, (key, quote) => {
-      current.set(key, quote);
-      const variantId = rows?.get(key)?.executionVerification?.variantId;
-      quotes.set(key, Object.freeze({
-        amountIn: quote.quoteAmountIn,
-        amountOut: quote.quoteAmountOut,
-        ...(variantId ? { variantId } : {}),
-      }));
-    });
-    // Untouched and restored edges keep historical ranking hints inside the shared
-    // production screen (`createBlockScanHistoricalScreen`); consuming only that
-    // shared screen guarantees BlockScan and backrun see identical quote sets.
-    let historical = 0;
-    const screen = createBlockScanHistoricalScreen(pricing.effectiveMids, pricing.graph.edges, current);
-    if (screen) {
-      for (const id of screen.hinted) {
-        const q = screen.mids.get(id);
-        if (!q || quotes.has(id) || q.quoteAmountIn <= 0n || q.quoteAmountOut <= 0n) continue;
-        quotes.set(id, Object.freeze({ amountIn: q.quoteAmountIn, amountOut: q.quoteAmountOut, historical: true as const }));
-        historical++;
-      }
-    }
-    this.historicalQuoteCount = historical;
     const edges = pricing.graph.edges;
     const rebuild = this.session === undefined || this.graphEdges !== edges;
     const mode: ApplyPricingResult["mode"] = this.session === undefined ? "initial" : rebuild ? "rebuild" : "delta";
+    const delta = !rebuild && this.appliedPricing
+      ? searchPriceChangesSince(pricing, this.appliedPricing)
+      : undefined;
+    // Validate the full source or both producer deltas before touching the live graph.
+    const current = delta ? undefined : effectiveEnumerationMids(pricing);
+    const screen = current && createBlockScanHistoricalScreen(pricing.effectiveMids, edges, current);
+    const mids = delta?.mids ?? screen?.mids ?? current!;
+    const hinted = delta?.hinted ?? screen?.hinted;
+    const project = (id: string, q: ResolvedBlockScanQuote): BackrunEdgeQuote => {
+      const historical = hinted?.has(id);
+      const variantId = historical ? undefined : pricing.effectiveMids?.rows.get(id)?.executionVerification?.variantId;
+      return Object.freeze({
+        amountIn: q.quoteAmountIn, amountOut: q.quoteAmountOut,
+        ...(historical ? { historical: true as const } : {}),
+        ...(variantId ? { variantId } : {}),
+      });
+    };
+    // Only a successful application can be the parent of the next delta.
+    this.appliedPricing = undefined;
+    let applied = 0, removed = 0;
+    if (rebuild) {
+      const quotes = new Map<string, BackrunEdgeQuote>();
+      for (const [id, q] of mids) if (q) quotes.set(id, project(id, q));
+      this.rebuild(edges, quotes);
+      applied = this.quotesById.size;
+    } else {
+      const changes: Array<{ edgeId: string; quote: BackrunEdgeQuote | undefined }> = [];
+      for (const [edgeId, q] of mids) {
+        const prev = this.quotesById.get(edgeId);
+        if (!q) {
+          if (prev) changes.push({ edgeId, quote: undefined });
+          continue;
+        }
+        const quote = project(edgeId, q);
+        if (!prev || prev.amountIn !== quote.amountIn || prev.amountOut !== quote.amountOut ||
+            prev.historical !== quote.historical || prev.variantId !== quote.variantId) {
+          changes.push({ edgeId, quote });
+        }
+      }
+      if (!delta) {
+        for (const edgeId of this.quotesById.keys()) {
+          if (!mids.has(edgeId)) changes.push({ edgeId, quote: undefined });
+        }
+      }
+      if (changes.length) ({ applied, removed } = this.applyChanges(changes));
+    }
     this.sourceBlock = pricing.sourceBlock;
     this.sourceBlockHash = pricing.sourceBlockHash.toLowerCase();
     this.sourceGeneration = pricing.generation;
-    if (rebuild) {
-      this.rebuild(edges, quotes);
-      return { mode, applied: this.quotesById.size, removed: 0, sourceBlock: this.sourceBlock };
-    }
-    const changes: Array<{ edgeId: string; quote: BackrunEdgeQuote | undefined }> = [];
-    for (const [edgeId, quote] of quotes) {
-      const prev = this.quotesById.get(edgeId);
-      if (!prev || prev.amountIn !== quote.amountIn || prev.amountOut !== quote.amountOut) {
-        changes.push({ edgeId, quote });
-      }
-    }
-    for (const edgeId of this.quotesById.keys()) {
-      if (!quotes.has(edgeId)) changes.push({ edgeId, quote: undefined });
-    }
-    if (changes.length === 0) {
-      return { mode: "unchanged", applied: 0, removed: 0, sourceBlock: this.sourceBlock };
-    }
-    const result = this.applyChanges(changes);
-    return { mode, ...result, sourceBlock: this.sourceBlock };
+    this.appliedPricing = pricing.effectiveMids;
+    return { mode: !rebuild && !applied && !removed ? "unchanged" : mode, applied, removed, sourceBlock: this.sourceBlock };
   }
 
   private resetState(): void {
+    this.publicQuotes.clear();
+    this.liquidityHubs = [];
     this.edgesById.clear();
     this.edgesByResource.clear();
     this.quotesById.clear();
+    this.historicalQuoteCount = 0;
     this.outgoingEdgesByToken.clear();
     this.incomingEdgesByToken.clear();
     this.valuationPathCache.clear();
@@ -612,7 +681,10 @@ export class BackrunOverlayGraph {
       if (!inc) this.incomingEdgesByToken.set(record.tokenOut, inc = []);
       inc.push(record.edgeId);
       const quote = quotes.get(record.edgeId);
-      if (quote && quote.amountIn > 0n && quote.amountOut > 0n) this.quotesById.set(record.edgeId, quote);
+      if (quote && quote.amountIn > 0n && quote.amountOut > 0n) {
+        this.quotesById.set(record.edgeId, quote);
+        if (quote.historical) this.historicalQuoteCount++;
+      }
     }
     for (const eid of [...this.standbyEdgeIds]) {
       const e = this.edgesById.get(eid);
@@ -912,6 +984,7 @@ export class BackrunOverlayGraph {
     for (const [t, out] of this.outgoingEdgesByToken) degree.set(t, out.length);
     for (const [t, inc] of this.incomingEdgesByToken) degree.set(t, (degree.get(t) ?? 0) + inc.length);
     const hubs = [...degree].sort((a, b) => b[1] - a[1]).slice(0, Math.max(0, maxTokens)).map(([t]) => t);
+    this.liquidityHubs = hubs;
     let warmed = 0;
     this.prewarmInProgress = true;
     try {
@@ -976,7 +1049,11 @@ export class BackrunOverlayGraph {
    * can wake them up (`has_value = 1`) without rebuilding the base graph or touching base DFS offers.
    */
   ensureStandbySlots(edgeIds: readonly string[]): number {
-    if (!this.session || edgeIds.length === 0) return 0;
+    return this.updateStandbySlots(edgeIds, []);
+  }
+
+  private updateStandbySlots(edgeIds: readonly string[], retired: readonly number[]): number {
+    if (!this.session || (!edgeIds.length && !retired.length)) return 0;
     const toAllocate: string[] = [];
     const seen = new Set<string>();
     for (const edgeId of edgeIds) {
@@ -989,7 +1066,7 @@ export class BackrunOverlayGraph {
         toAllocate.push(edgeId);
       }
     }
-    if (toAllocate.length === 0) return 0;
+    if (!toAllocate.length && !retired.length) return 0;
 
     const prevTokenCount = this.tokenNames.length;
     const m = toAllocate.length;
@@ -1021,7 +1098,11 @@ export class BackrunOverlayGraph {
       indices[i] = slot;
       fromArr[i] = this.getOrAddTokenId(edge.tokenIn);
       toArr[i] = this.getOrAddTokenId(edge.tokenOut);
-      const { primaryPoolId, extraPoolIds } = this.resolveEdgePoolIds(edge);
+      // Each public order has its own slot. Intern the native conflict ID by slot
+      // so a long-running order book cannot grow the pool dictionary on every fill.
+      const { primaryPoolId, extraPoolIds } = this.publicQuotes.has(edgeId)
+        ? { primaryPoolId: this.getOrAddPoolId(`public-overlay-slot:${slot}`), extraPoolIds: [] }
+        : this.resolveEdgePoolIds(edge);
       poolArr[i] = primaryPoolId;
       extraResourceOffsets[i] = extraResourcePoolsList.length;
       for (const ep of extraPoolIds) extraResourcePoolsList.push(ep);
@@ -1041,7 +1122,9 @@ export class BackrunOverlayGraph {
     }
     extraResourceOffsets[m] = extraResourcePoolsList.length;
     offsets[m * 4] = words.length;
+    const removed = retired.filter(slot => this.edgeIdBySlot[slot] === undefined);
     this.session.updateAndEnumerate({
+      ...(removed.length ? { removedIndices: Uint32Array.from(removed) } : {}),
       indices,
       from: fromArr,
       to: toArr,
@@ -1159,8 +1242,10 @@ export class BackrunOverlayGraph {
     for (const { edgeId, quote } of changes) {
       const edge = this.edgesById.get(edgeId);
       if (!edge || !edge.conversion) continue;
+      const previous = this.quotesById.get(edgeId);
       if (quote === undefined) {
         if (this.quotesById.delete(edgeId)) {
+          if (previous?.historical) this.historicalQuoteCount--;
           rateChanges.set(edgeId, undefined);
           this.removeOffers(edge);
           const slot = this.slotByEdgeId.get(edgeId);
@@ -1181,6 +1266,9 @@ export class BackrunOverlayGraph {
       }
       if (quote.amountIn <= 0n || quote.amountOut <= 0n) continue;
       this.quotesById.set(edgeId, quote);
+      this.historicalQuoteCount += Number(!!quote.historical) - Number(!!previous?.historical);
+      // A provenance-only change must not churn Rust slots, token marks or offer caches.
+      if (previous?.amountIn === quote.amountIn && previous.amountOut === quote.amountOut) continue;
       rateChanges.set(edgeId, { num: quote.amountOut, den: quote.amountIn });
       demotedStandbyEdgeIds.delete(edgeId);
       updatedEdgeIds.add(edgeId);
@@ -1449,6 +1537,13 @@ export class BackrunOverlayGraph {
     readonly passiveByEdgeId: ReadonlyMap<string, unknown>;
     readonly disabledEdgeSet: ReadonlySet<string>;
   }) {
+    // Native results contain slot numbers. A refresh may retire and reuse a slot
+    // while an async search is in flight. Never reinterpret its previous contents.
+    const pinnedSlots = new Map<number, string>();
+    for (const id of this.publicQuotes.keys()) {
+      const slot = this.slotByEdgeId.get(id);
+      if (slot !== undefined) pinnedSlots.set(slot, id);
+    }
     const dedup = new Map<string, BackrunOverlayCycleCandidate>();
     let rejectedResourceCollisions = 0;
     let rejectedWithoutOverlayEdge = 0;
@@ -1461,6 +1556,8 @@ export class BackrunOverlayGraph {
         const eid = this.edgeIdBySlot[s];
         if (!eid) return;
         if (prepared.disabledEdgeSet.has(eid)) return;
+        if (pinnedSlots.get(s) !== (this.publicQuotes.has(eid) ? eid : undefined)) return;
+        if (this.publicQuotes.has(eid) && !prepared.activeByEdgeId.has(eid) && !prepared.passiveByEdgeId.has(eid)) return;
         edgeIds.push(eid);
       }
       const key = edgeIds.join("->");

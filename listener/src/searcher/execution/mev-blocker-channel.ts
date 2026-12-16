@@ -1,10 +1,8 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { ethers } from "ethers";
-import { ADDR } from "../../shared/constants/addresses.js";
 import { captureBoundedLiveSession, type BoundedLiveSession } from "../../shared/bounded-live-session.js";
 import { resolveProfitMode, type ProfitMode } from "../../shared/profit-mode.js";
-import { buildSignedBackrunTx } from "../../submitter.js";
 import {
   assertMevBlockerEndpointAllowed,
   DEFAULT_MEV_BLOCKER_WS_URL,
@@ -22,6 +20,7 @@ import {
   type BackrunBundleSubmissionResult,
   type BackrunRedactionSecrets,
 } from "../backrun/types.js";
+import { backrunTargets, signBackrunTarget, type BackrunTarget } from "./backrun-targets.js";
 import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
 
 export const MEV_BLOCKER_HTTP_CANCEL_URL = "https://rpc.mevblocker.io";
@@ -47,6 +46,7 @@ export interface MevBlockerExecutorOptions {
   readonly targetBlockSpan?: 1 | 2;
   readonly creditLiveMarkerPath?: string;
   readonly resolveEdgeForStandingGuard?: (edgeId: string) => StandingGuardEdge | undefined;
+  readonly provider?: Pick<ethers.JsonRpcProvider, "getBalance" | "getCode">;
   readonly getOwnerNonce?: (ownerAddress: string, pinnedHeadHash?: string) => Promise<number>;
   readonly getOwnerBalanceWei?: (ownerAddress: string, pinnedHeadHash?: string) => Promise<bigint> | bigint;
   readonly getCurrentHead?: () => { readonly number: number; readonly hash: string } | undefined;
@@ -260,7 +260,8 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
    * for worst-case EIP-1559 +12.5% baseFee growth so delayed-inclusion victims still land safely.
    */
   async submitEvaluatedWave(wave: BackrunEvaluatedWave): Promise<BackrunBundleSubmissionResult> {
-    const preSignHeadErr = this.checkHeadFreshness(
+    if (wave.victimSource === "public-atomic") throw new Error("atomic wave cannot carry a victim");
+    const preSignHeadErr = wave.checkQuoteValidity?.() ?? this.checkHeadFreshness(
       wave.targetBlock,
       wave.parentBlockHash,
       wave.originHeadNumber,
@@ -306,10 +307,9 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
       });
       primarySession?.assertActive();
       sharedNonce = await this.opts.getOwnerNonce(this.wallet.address, wave.parentBlockHash);
-      sharedWalletBalance = this.opts.getOwnerBalanceWei
-        ? await this.opts.getOwnerBalanceWei(this.wallet.address, wave.parentBlockHash)
-        : 100n * 10n ** 18n;
-      const postNonceHeadErr = this.checkHeadFreshness(
+      if (!this.opts.getOwnerBalanceWei) throw new Error("live wave signing requires a pinned wallet balance");
+      sharedWalletBalance = await this.opts.getOwnerBalanceWei(this.wallet.address, wave.parentBlockHash);
+      const postNonceHeadErr = wave.checkQuoteValidity?.() ?? this.checkHeadFreshness(
         wave.targetBlock,
         wave.parentBlockHash,
         wave.originHeadNumber,
@@ -326,52 +326,28 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
       }
     }
 
-    const submitSingleTarget = async (target: {
-      readonly targetBlock: number;
-      readonly replacementUuid: string;
-      readonly nextBaseFeePerGas: bigint;
-      readonly expectedBaseGasCostWei: bigint;
-      readonly coinbaseBidWei: bigint;
-      readonly expectedNetProfitWei: bigint;
-    }): Promise<BackrunBundleSubmissionResult> => {
+    const submitSingleTarget = async (target: BackrunTarget): Promise<BackrunBundleSubmissionResult> => {
       let signedRawTx = "0x";
       let appliedCoinbaseBidWei = target.coinbaseBidWei;
       let appliedNetProfitWei = target.expectedNetProfitWei;
       let targetSession: BoundedLiveSession | null = this.opts.boundedSession ?? null;
 
       if (!this.dryRun) {
-        const gasUsedNum = Number(wave.gasUsed);
         try {
           this.opts.boundedSession?.assertActive();
-          const signed = await buildSignedBackrunTx({
-            calldataHex: wave.executeCalldataHex,
-            gasUsed: gasUsedNum,
+          const signed = await signBackrunTarget(wave, target, {
+            provider: this.opts.provider,
             wallet: this.wallet!,
             botvmAddress: this.opts.executorAddress!,
-            bribeWei: target.coinbaseBidWei,
-            maxBaseFeePerGas: target.nextBaseFeePerGas,
-            targetBlock: target.targetBlock,
             chainId: this.opts.chainId ?? 1,
-            submissionMode: "backrun",
             profitMode: resolveProfitMode(this.opts.profitMode),
-            bribeGasBasis: "measured-gas",
-            bribePaymentMode: wave.bribeMode ?? "coinbase-transfer",
-            nativeCoinbaseSweep: true,
-            fastV3SweepSupported: wave.fastV3SweepSupported ?? true,
-            preWethBalance: wave.preWethBalance,
-            profitToken: wave.profitToken ?? ADDR.WETH,
-            expectedProfit: wave.expectedGrossProfitRaw ?? wave.expectedGrossProfitWeth,
-            expectedProfitEth: wave.expectedGrossProfitWeth,
             nonceOverride: sharedNonce!,
             walletBalanceOverride: sharedWalletBalance!,
           });
           signedRawTx = signed.signedBackrunTx;
           targetSession = signed.liveSession ?? this.opts.boundedSession ?? null;
-          if ((wave.bribeMode ?? "coinbase-transfer") === "gas-priority-fee") {
-            appliedCoinbaseBidWei = signed.fees.estimatedBribeWei;
-            appliedNetProfitWei =
-              wave.expectedGrossProfitWeth - target.expectedBaseGasCostWei - appliedCoinbaseBidWei;
-          }
+          appliedCoinbaseBidWei = signed.bidWei;
+          appliedNetProfitWei = signed.netWei;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           if (target.targetBlock > wave.targetBlock && /^bounded-live:target-outside-window$/.test(msg)) {
@@ -405,6 +381,11 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
           throw err;
         }
       }
+      const stale = wave.checkQuoteValidity?.();
+      if (stale) return {
+        mode: this.dryRun ? "dry-run" : "live", accepted: false, replacementUuid: target.replacementUuid,
+        targetBlock: target.targetBlock, rejectedReason: stale,
+      };
       return this.submitBackrun({
         victimTxHash: wave.victimTxHash,
         signedBackrunRawTx: signedRawTx,
@@ -416,54 +397,20 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
         expectedBaseGasCostWei: target.expectedBaseGasCostWei,
         coinbaseBidWei: appliedCoinbaseBidWei,
         expectedNetProfitWei: appliedNetProfitWei,
-        gasUsed: wave.gasUsed,
+        gasUsed: target.gasUsed,
         edgeIds: wave.edgeIds,
         amountInWeth: wave.amountInWeth,
         profitToken: wave.profitToken,
         expectedGrossProfitRaw: wave.expectedGrossProfitRaw,
-        bribeMode: wave.bribeMode,
+        bribeMode: target.bribeMode,
         wave: wave.wave,
         evalMs: wave.evalMs,
         ...(targetSession ? { liveSession: targetSession } : {}),
       });
     };
 
-    const primaryTarget = {
-      targetBlock: wave.targetBlock,
-      replacementUuid: wave.replacementUuid,
-      nextBaseFeePerGas: wave.nextBaseFeePerGas,
-      expectedBaseGasCostWei: wave.expectedBaseGasCostWei,
-      coinbaseBidWei: wave.coinbaseBidWei,
-      expectedNetProfitWei: wave.expectedNetProfitWei,
-    };
-
-    if (this.targetBlockSpan < 2) {
-      return submitSingleTarget(primaryTarget);
-    }
-
-    const targets = [primaryTarget];
-
-    // Dual-block targetBlock + 1 coverage: budget for worst-case EIP-1559 +12.5% baseFee step.
-    const nextBlockNum = wave.targetBlock + 1;
-    const maxBaseFeePlus1 = (wave.nextBaseFeePerGas * 9n + 7n) / 8n;
-    const baseGasCostPlus1 = wave.gasUsed * maxBaseFeePlus1;
-    if (wave.expectedGrossProfitWeth > baseGasCostPlus1 + this.minNetProfitWei) {
-      const dist0 = wave.expectedGrossProfitWeth - wave.expectedBaseGasCostWei;
-      const dist1 = wave.expectedGrossProfitWeth - baseGasCostPlus1;
-      const bid1 = dist0 > 0n ? (dist1 * wave.coinbaseBidWei) / dist0 : wave.coinbaseBidWei;
-      const net1 = wave.expectedGrossProfitWeth - baseGasCostPlus1 - bid1;
-      if (bid1 >= 0n && bid1 < wave.expectedGrossProfitWeth && net1 >= this.minNetProfitWei) {
-        targets.push({
-          targetBlock: nextBlockNum,
-          replacementUuid: `${wave.victimTxHash}:${nextBlockNum}`,
-          nextBaseFeePerGas: maxBaseFeePlus1,
-          expectedBaseGasCostWei: baseGasCostPlus1,
-          coinbaseBidWei: bid1,
-          expectedNetProfitWei: net1,
-        });
-      }
-    }
-
+    const targets = backrunTargets(wave, this.targetBlockSpan, this.minNetProfitWei);
+    if (targets.length === 1) return submitSingleTarget(wave);
     const results = await Promise.all(targets.map((t) => submitSingleTarget(t)));
     return results[0]!;
   }
