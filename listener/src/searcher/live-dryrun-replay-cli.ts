@@ -1630,11 +1630,15 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
   assert(ADDR_RE.test(botvmAddress), `Invalid --botvm-address: ${botvmAddress}`);
   assert(ADDR_RE.test(botvmOwner), `Invalid --botvm-owner: ${botvmOwner}`);
 
+  const batchReplayMode = parseReplayExecutionMode(
+    typeof values["replay-mode"] === "string" ? values["replay-mode"] : undefined,
+    "diagnostic",
+  );
   const codeOverrideExplicit = typeof values["botvm-code-override"] === "string";
   const codeOverride: "0" | "1" =
     codeOverrideExplicit
       ? (values["botvm-code-override"] as "0" | "1")
-      : liveRunSpec !== undefined
+      : liveRunSpec !== undefined || batchReplayMode === "production"
         ? "0"
         : "1";
   assert(codeOverride === "0" || codeOverride === "1", "--botvm-code-override must be 0 or 1");
@@ -1656,10 +1660,6 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
 
   const maxHopsRaw = typeof values["max-hops"] === "string" ? values["max-hops"] : undefined;
   if (maxHopsRaw !== undefined) parseSafeBlock(maxHopsRaw, "--max-hops", 2);
-  const batchReplayMode = parseReplayExecutionMode(
-    typeof values["replay-mode"] === "string" ? values["replay-mode"] : undefined,
-    "diagnostic",
-  );
   const batchRuntimeSourceMode = parseRuntimeCodeSourceMode(
     typeof values["runtime-source"] === "string" ? values["runtime-source"] : undefined,
     "workspace",
@@ -3651,7 +3651,9 @@ async function main(): Promise<void> {
     resolve(resolvedCodeRoot.listenerRoot) !== resolve(listenerRoot) &&
     process.env.SEARCHER_RELEASE_RUNTIME_DELEGATED !== "1"
   ) {
-    const negotiated = negotiateReleaseCliArgs(resolvedCodeRoot.replayCliPath, process.argv.slice(2));
+    const negotiated = negotiateReleaseCliArgs(resolvedCodeRoot.replayCliPath, process.argv.slice(2), {
+      failClosedOnUnprovenProduction: replayMode === "production",
+    });
     const child = spawn(
       process.execPath,
       ["--import", "tsx", resolvedCodeRoot.replayCliPath, ...negotiated.args],
@@ -3776,7 +3778,9 @@ async function main(): Promise<void> {
 
   console.log(`[searcher/replay-live] heapLimitBytes=${getHeapStatistics().heap_size_limit}`);
   const singleCodeOverrideExplicit = values["botvm-code-override"] !== undefined;
-  let codeOverride: "0" | "1" = (values["botvm-code-override"] as "0" | "1" | undefined) ?? "1";
+  let codeOverride: "0" | "1" =
+    (values["botvm-code-override"] as "0" | "1" | undefined) ??
+    (replayMode === "production" ? "0" : "1");
   assert(
     codeOverride === "0" || codeOverride === "1",
     "--botvm-code-override must be 0 or 1",
@@ -4778,6 +4782,13 @@ async function main(): Promise<void> {
           });
           runtime = productionRuntime.blockScanRuntime;
 
+          if (replayMode === "production") {
+            assert.equal(
+              codeOverride,
+              "0",
+              "--replay-mode=production requires deployed chain bytecode (codeOverride=0) after final anchor resolution",
+            );
+          }
           if (codeOverride === "0") {
             const pinned = await readReplayExecutorCode(upstreamRpcUrl, botvmAddress, anchorBlock);
             assert(pinned && runtime.executionCore.code.toLowerCase() === pinned,
@@ -4914,12 +4925,14 @@ async function main(): Promise<void> {
       if (stateStreamReplayFile !== undefined) {
         assert(productionRuntime && runtime, "state-stream replay requires a warmed runtime");
         const { parseHistoricalStateStreamReplayFile } = await import("./backrun/state-stream-historical-replay.js");
-        const { DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS } = await import("./runtime/builder-state-stream-trigger.js");
+        const { parseBuilderStateStreamTriggerEnv } = await import("./runtime/builder-state-stream-trigger.js");
         const bundle = parseHistoricalStateStreamReplayFile(stateStreamReplayFile);
+        const liveStreamEnvSettings = parseBuilderStateStreamTriggerEnv({ env: process.env });
         const evalBudgetMs =
-          replayMode === "production"
-            ? DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS
-            : explicitBackrunEvalBudgetMs ?? DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS;
+          bundle.policy?.evalTimeoutMs ??
+          (replayMode === "production"
+            ? liveStreamEnvSettings.evalTimeoutMs
+            : explicitBackrunEvalBudgetMs ?? liveStreamEnvSettings.evalTimeoutMs);
         await productionRuntime.ensureBackrunRuntime({
           provider,
           rpcUrl,
@@ -4934,7 +4947,12 @@ async function main(): Promise<void> {
           bundle,
           replayMode,
           evalTimeoutMs: evalBudgetMs,
-          minNetProfitWei: runtime.executionCore.backrun.minNetProfitWei,
+          maxProbeEdges: liveStreamEnvSettings.maxProbeEdges,
+          slotCutoffGraceMs: liveStreamEnvSettings.slotCutoffGraceMs,
+          minNetProfitWei: liveStreamEnvSettings.minNetProfitWei,
+          minBidStepBps: liveStreamEnvSettings.minBidStepBps,
+          minBidStepWei: liveStreamEnvSettings.minBidStepWei,
+          maxReplacementsPerBlock: liveStreamEnvSettings.maxReplacementsPerBlock,
           requireTrustedMetadataForWave: replayMode === "production",
           shadowLogPath: stateStreamShadowLogPath,
           onLog: (line) => console.log(`[searcher/replay-live] state-stream ${redactSecrets(line, rpcUrl)}`),

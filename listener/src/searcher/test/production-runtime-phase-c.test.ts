@@ -164,7 +164,8 @@ test("Phase C: resolveRuntimeCodeRoot validates Workspace vs Sealed Release runt
     assert.equal(resolved.releaseCommit, "1234567890abcdef1234567890abcdef12345678");
     assert.equal(resolved.replayCliPath, join(relListener, "src", "searcher", "live-dryrun-replay-cli.ts"));
 
-    // Legacy ef3587cc-style CLI negotiation strips unsupported flags & fails closed on --state-stream-replay-file.
+    // Legacy ef3587cc-style CLI negotiation strips unsupported flags, detects unproven production semantics,
+    // fails closed when failClosedOnUnprovenProduction is set, and fails closed on --state-stream-replay-file.
     const legacyCliPath = join(tmp, "legacy-cli.ts");
     writeFileSync(legacyCliPath, 'parseArgs({ options: { "target-block": { type: "string" } } });\n');
     const negLegacy = negotiateReleaseCliArgs(legacyCliPath, [
@@ -179,6 +180,17 @@ test("Phase C: resolveRuntimeCodeRoot validates Workspace vs Sealed Release runt
     assert.deepEqual(negLegacy.args, ["--target-block", "26640805"]);
     assert.deepEqual(negLegacy.strippedFlags, ["--runtime-source", "--release-dir", "--replay-mode"]);
     assert.equal(negLegacy.delegatedEnv.SEARCHER_DELEGATED_REPLAY_MODE, "production");
+    assert.equal(negLegacy.productionReplaySemanticsProven, false);
+    assert.equal(negLegacy.unprovenProductionReasons.length, 1);
+    assert.throws(
+      () =>
+        negotiateReleaseCliArgs(
+          legacyCliPath,
+          ["--target-block", "26640805", "--replay-mode=production"],
+          { failClosedOnUnprovenProduction: true },
+        ),
+      /Refusing --replay-mode=production delegation to legacy release CLI/,
+    );
     assert.throws(
       () =>
         negotiateReleaseCliArgs(legacyCliPath, [
@@ -190,17 +202,22 @@ test("Phase C: resolveRuntimeCodeRoot validates Workspace vs Sealed Release runt
       /does not support --state-stream-replay-file/,
     );
 
-    // Modern CLI keeps all flags intact.
-    const negModern = negotiateReleaseCliArgs(ws.replayCliPath, [
-      "--target-block",
-      "26640805",
-      "--runtime-source",
-      "release",
-      "--replay-mode",
-      "production",
-    ]);
+    // Modern CLI keeps all flags intact and proves production replay semantics.
+    const negModern = negotiateReleaseCliArgs(
+      ws.replayCliPath,
+      [
+        "--target-block",
+        "26640805",
+        "--runtime-source",
+        "release",
+        "--replay-mode",
+        "production",
+      ],
+      { failClosedOnUnprovenProduction: true },
+    );
     assert.deepEqual(negModern.strippedFlags, []);
     assert.equal(negModern.args.length, 6);
+    assert.equal(negModern.productionReplaySemanticsProven, true);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -249,6 +266,26 @@ test("Phase C: replay constraint validator enforces production purity vs explici
         backrunIgnoreBlockPrefix: true,
       }),
     /backrunIgnoreBlockPrefix=true/,
+  );
+
+  // Batch B: implicit codeOverride="1" MUST fail closed in production mode (unless chain bytecode matches)!
+  assert.throws(
+    () =>
+      collectAndValidateReplayOverrides({
+        replayMode: "production",
+        codeOverrideExplicit: false,
+        codeOverride: "1",
+      }),
+    /botvmCodeOverride=1\(implicit\)/,
+  );
+  assert.deepEqual(
+    collectAndValidateReplayOverrides({
+      replayMode: "production",
+      codeOverrideExplicit: false,
+      codeOverride: "1",
+      codeOverrideMatchesDeployedChainCode: true,
+    }),
+    [],
   );
 
   // Diagnostic mode records every override cleanly without throwing.
@@ -527,6 +564,100 @@ test("Phase C: replayHistoricalStateStream fails closed on missing snapshots/mis
       untrustedProdRes.wavesDropped.some((d) => d.reason === "untrusted_live_metadata"),
       `expected untrusted_live_metadata drop, got ${JSON.stringify(untrustedProdRes.wavesDropped)}`,
     );
+
+    // 6) Batch B: recorded bundle policy restoration, honest single-block scope, and natural overlapping-frame preemption.
+    const recordedPolicyBundle: HistoricalStateStreamReplayBundle = {
+      schema: "state-stream-replay-bundle/v1",
+      parentBlock,
+      parentBlockHash: parentHash,
+      streamName: "bombora",
+      policy: {
+        evalTimeoutMs: 190,
+        maxProbeEdges: 16,
+        slotCutoffGraceMs: 450,
+        minBidStepBps: 250,
+        minBidStepWei: "2000000000000",
+        maxReplacementsPerBlock: 12,
+        maxSameSnapshotUpgrades: 2,
+        requireTrustedMetadataForWave: true,
+      },
+      frames: [
+        {
+          seq: 21,
+          targetBlock,
+          receivedAtMs: baseNowMs,
+          earliestExpiresAtMs: baseNowMs + 900,
+          simulatedEvalAdvanceMs: 150,
+          mergedStateDiff: {
+            "0x1111111111111111111111111111111111111111": {
+              stateDiff: { [`0x${"01".repeat(32)}`]: `0x${"11".repeat(32)}` },
+            },
+          },
+        },
+        {
+          // Arrives 40ms into seq 21's 150ms eval window -> MUST overlap & queue behind in-flight seq 21!
+          seq: 22,
+          targetBlock,
+          receivedAtMs: baseNowMs + 40,
+          earliestExpiresAtMs: baseNowMs + 900,
+          simulatedEvalAdvanceMs: 80,
+          mergedStateDiff: {
+            "0x1111111111111111111111111111111111111111": {
+              stateDiff: { [`0x${"01".repeat(32)}`]: `0x${"12".repeat(32)}` },
+            },
+          },
+        },
+        {
+          // Arrives 80ms into seq 21's 150ms eval window -> MUST replace queued seq 22 via Latest-Wins!
+          seq: 23,
+          targetBlock,
+          receivedAtMs: baseNowMs + 80,
+          earliestExpiresAtMs: baseNowMs + 900,
+          mergedStateDiff: {
+            "0x1111111111111111111111111111111111111111": {
+              stateDiff: { [`0x${"01".repeat(32)}`]: `0x${"13".repeat(32)}` },
+            },
+          },
+        },
+      ],
+    };
+
+    const policyBundlePath = join(tmp, "policy-overlap.json");
+    writeFileSync(policyBundlePath, JSON.stringify(recordedPolicyBundle, null, 2));
+    const parsedPolicyBundle = parseHistoricalStateStreamReplayFile(policyBundlePath);
+    assert.equal(parsedPolicyBundle.policy?.evalTimeoutMs, 190);
+    assert.equal(parsedPolicyBundle.policy?.maxReplacementsPerBlock, 12);
+
+    const overlapSeqs: number[] = [];
+    const slowRuntime: StateStreamRunnerRuntimeLike = {
+      ...mockVictimRuntime,
+      evaluateStateOverride: async (params) => {
+        const seq = params.snapshotSeq ?? 0;
+        overlapSeqs.push(seq);
+        if (seq === 21) {
+          // Hold seq 21 in-flight briefly so overlapping frames 22 & 23 exercise real Latest-Wins coalescing!
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        return mockVictimRuntime.evaluateStateOverride(params);
+      },
+    };
+    const overlapRes = await replayHistoricalStateStream({
+      bundle: parsedPolicyBundle,
+      victimRuntime: slowRuntime,
+      replayMode: "production",
+    });
+    assert.equal(overlapRes.replayable, true);
+    assert.equal(overlapRes.eventOrderingMode, "event-overlap");
+    assert.equal(overlapRes.overlappingFramesEnqueued, 2, "frames 22 and 23 must both be enqueued while seq 21 is busy");
+    assert.equal(Number(overlapRes.runnerMetrics.coalescedReplaced ?? 0), 1, "seq 23 must coalesce/replace queued seq 22");
+    assert.deepEqual(overlapSeqs, [21, 23], "Latest-Wins must skip superseded seq 22 and evaluate seq 21 then seq 23");
+    assert.equal(overlapRes.effectivePolicy.policySource, "recorded-bundle");
+    assert.equal(overlapRes.effectivePolicy.evalTimeoutMs, 190);
+    assert.equal(overlapRes.effectivePolicy.maxProbeEdges, 16);
+    assert.equal(overlapRes.effectivePolicy.minBidStepBps, 250);
+    assert.equal(overlapRes.effectivePolicy.maxReplacementsPerBlock, 12);
+    assert.equal(overlapRes.scope.singleBlockTargetOnly, true);
+    assert.equal(overlapRes.scope.targetBlockSpan, 1);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

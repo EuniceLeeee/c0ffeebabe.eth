@@ -179,27 +179,35 @@ export interface NegotiatedReleaseCliArgs {
   readonly supportsReplayMode: boolean;
   readonly supportsRuntimeSource: boolean;
   readonly supportsStateStreamReplay: boolean;
+  readonly honorsDelegatedReplayMode: boolean;
+  readonly productionReplaySemanticsProven: boolean;
+  readonly unprovenProductionReasons: readonly string[];
 }
 
 /**
  * Inspects a target sealed release CLI source before spawning it so newly introduced
  * launcher/replay flags (`--runtime-source`, `--release-dir`, `--replay-mode`) are never
  * forwarded blindly to older releases (e.g. `ef3587cc`) whose `parseArgs` rejects unknown flags.
- * Fails closed if `--state-stream-replay-file` is requested against a release that lacks it.
+ * Fails closed if `--state-stream-replay-file` is requested against a release that lacks it,
+ * OR if `failClosedOnUnprovenProduction: true` is set when `--replay-mode=production` cannot
+ * be proven to be honored by the target legacy CLI.
  */
 export function negotiateReleaseCliArgs(
   targetReplayCliPath: string,
   rawArgs: readonly string[],
+  opts?: { readonly failClosedOnUnprovenProduction?: boolean },
 ): NegotiatedReleaseCliArgs {
   const cliText = existsSync(targetReplayCliPath) ? readFileSync(targetReplayCliPath, "utf8") : "";
   const supportsReplayMode = /["']replay-mode["']/.test(cliText);
   const supportsRuntimeSource = /["']runtime-source["']/.test(cliText);
   const supportsReleaseDir = /["']release-dir["']/.test(cliText);
   const supportsStateStreamReplay = /["']state-stream-replay-file["']/.test(cliText);
+  const honorsDelegatedReplayMode = /SEARCHER_DELEGATED_REPLAY_MODE/.test(cliText);
 
   const args: string[] = [];
   const strippedFlags: string[] = [];
   const delegatedEnv: Record<string, string> = {};
+  let requestedReplayMode: string | null = null;
 
   const shouldStripFlag = (flagName: string): boolean => {
     if (flagName === "--runtime-source") return !supportsRuntimeSource;
@@ -225,6 +233,9 @@ export function negotiateReleaseCliArgs(
 
     const eqIdx = tok.indexOf("=");
     const flagName = eqIdx > 0 ? tok.slice(0, eqIdx) : tok;
+    if (flagName === "--replay-mode") {
+      requestedReplayMode = (eqIdx > 0 ? tok.slice(eqIdx + 1) : (rawArgs[i + 1] ?? "")).trim().toLowerCase();
+    }
     if (shouldStripFlag(flagName)) {
       const value = eqIdx > 0 ? tok.slice(eqIdx + 1) : (rawArgs[++i] ?? "");
       strippedFlags.push(flagName);
@@ -237,6 +248,19 @@ export function negotiateReleaseCliArgs(
     args.push(tok);
   }
 
+  const unprovenProductionReasons: string[] = [];
+  if (requestedReplayMode === "production" && !supportsReplayMode && !honorsDelegatedReplayMode) {
+    unprovenProductionReasons.push(
+      `target release CLI (${targetReplayCliPath}) neither accepts --replay-mode nor honors SEARCHER_DELEGATED_REPLAY_MODE`,
+    );
+  }
+  const productionReplaySemanticsProven = unprovenProductionReasons.length === 0;
+  if (opts?.failClosedOnUnprovenProduction && !productionReplaySemanticsProven) {
+    throw new Error(
+      `Refusing --replay-mode=production delegation to legacy release CLI: ${unprovenProductionReasons.join("; ")} (re-run with --replay-mode=diagnostic to allow legacy diagnostic execution)`,
+    );
+  }
+
   return Object.freeze({
     args: Object.freeze(args),
     strippedFlags: Object.freeze(strippedFlags),
@@ -244,6 +268,9 @@ export function negotiateReleaseCliArgs(
     supportsReplayMode,
     supportsRuntimeSource,
     supportsStateStreamReplay,
+    honorsDelegatedReplayMode,
+    productionReplaySemanticsProven,
+    unprovenProductionReasons: Object.freeze(unprovenProductionReasons),
   });
 }
 
@@ -257,12 +284,14 @@ export interface ReplayConstraintInput {
   readonly refreshSelectors?: ReadonlySet<string>;
   readonly codeOverrideExplicit?: boolean;
   readonly codeOverride?: "0" | "1";
+  /** True ONLY when on-chain anchor bytecode has been verified identical to the override bytecode. */
+  readonly codeOverrideMatchesDeployedChainCode?: boolean;
 }
 
 /**
  * Collects every non-production diagnostic override and enforces fail-closed constraints
  * when `replayMode === "production"` so production replay results can never be contaminated
- * by diagnostic relaxations.
+ * by diagnostic relaxations (including implicit `codeOverride="1"` defaults).
  */
 export function collectAndValidateReplayOverrides(input: ReplayConstraintInput): readonly string[] {
   const overrides: string[] = [];
@@ -284,8 +313,8 @@ export function collectAndValidateReplayOverrides(input: ReplayConstraintInput):
   if (input.refreshSelectors && input.refreshSelectors.size > 0) {
     overrides.push(`refreshSelectors=${[...input.refreshSelectors].sort().join(",")}`);
   }
-  if (input.codeOverrideExplicit && input.codeOverride === "1") {
-    overrides.push("botvmCodeOverride=1");
+  if (input.codeOverride === "1" && input.codeOverrideMatchesDeployedChainCode !== true) {
+    overrides.push(input.codeOverrideExplicit ? "botvmCodeOverride=1" : "botvmCodeOverride=1(implicit)");
   }
 
   if (input.replayMode === "production" && overrides.length > 0) {

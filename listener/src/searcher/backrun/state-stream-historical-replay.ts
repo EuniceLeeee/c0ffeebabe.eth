@@ -55,12 +55,41 @@ export interface HistoricalStateStreamFrameInput {
   readonly waitForDrain?: boolean;
 }
 
+export interface StateStreamRecordedReplayPolicy {
+  readonly evalTimeoutMs?: number;
+  readonly maxProbeEdges?: number;
+  readonly slotCutoffGraceMs?: number;
+  readonly minNetProfitWei?: string | bigint;
+  readonly minBidStepBps?: number;
+  readonly minBidStepWei?: string | bigint;
+  readonly maxReplacementsPerBlock?: number;
+  readonly maxSameSnapshotUpgrades?: number;
+  readonly requireTrustedMetadataForWave?: boolean;
+}
+
+export interface StateStreamEffectiveReplayPolicy {
+  readonly policySource: "recorded-bundle" | "explicit-caller" | "production-defaults";
+  readonly evalTimeoutMs: number;
+  readonly maxProbeEdges: number;
+  readonly slotCutoffGraceMs: number;
+  readonly minNetProfitWei: string;
+  readonly minBidStepBps: number;
+  readonly minBidStepWei: string;
+  readonly maxReplacementsPerBlock: number;
+  readonly maxSameSnapshotUpgrades: number;
+  readonly requireTrustedMetadataForWave: boolean;
+}
+
+export type StateStreamReplayTimingMode = "event-overlap" | "sequential";
+
 export interface HistoricalStateStreamReplayBundle {
   readonly schema: "state-stream-replay-bundle/v1";
   readonly parentBlock: number;
   readonly parentBlockHash: string;
   readonly parentTimestampSec?: number;
   readonly streamName: string;
+  /** Optional effective live run policy recorded with this snapshot capture for faithful replay. */
+  readonly policy?: StateStreamRecordedReplayPolicy;
   readonly frames: readonly HistoricalStateStreamFrameInput[];
 }
 
@@ -86,6 +115,13 @@ export interface StateStreamHistoricalReplayResult {
   readonly framesInput: number;
   readonly framesEvaluated: number;
   readonly withdrawnFrameCount: number;
+  readonly overlappingFramesEnqueued: number;
+  readonly eventOrderingMode: StateStreamReplayTimingMode;
+  readonly effectivePolicy: StateStreamEffectiveReplayPolicy;
+  readonly scope: {
+    readonly singleBlockTargetOnly: true;
+    readonly targetBlockSpan: 1;
+  };
   readonly wavesDispatched: number;
   readonly wavesDropped: readonly { readonly seq: number; readonly reason: string }[];
   readonly waveDispositions: readonly StateStreamWaveDispositionEvent[];
@@ -255,6 +291,9 @@ export function parseHistoricalStateStreamReplayFile(filePath: string): Historic
         parentBlockHash: obj.parentBlockHash.toLowerCase(),
         ...(obj.parentTimestampSec !== undefined ? { parentTimestampSec: obj.parentTimestampSec } : {}),
         streamName: typeof obj.streamName === "string" && obj.streamName.trim() ? obj.streamName.trim() : "bombora",
+        ...(obj.policy && typeof obj.policy === "object" && !Array.isArray(obj.policy)
+          ? { policy: Object.freeze({ ...(obj.policy as StateStreamRecordedReplayPolicy) }) }
+          : {}),
         frames: Object.freeze(obj.frames),
       });
     }
@@ -266,6 +305,7 @@ export function parseHistoricalStateStreamReplayFile(filePath: string): Historic
   let parentBlockHash = "";
   let parentTimestampSec: number | undefined;
   let streamName = "bombora";
+  let recordedPolicy: StateStreamRecordedReplayPolicy | undefined;
   for (let idx = 0; idx < rawLines.length; idx++) {
     const line = rawLines[idx]!.trim();
     if (!line) continue;
@@ -287,6 +327,14 @@ export function parseHistoricalStateStreamReplayFile(filePath: string): Historic
       parentTimestampSec = obj.parentTimestampSec;
     }
     if (typeof obj.streamName === "string" && obj.streamName.trim()) streamName = obj.streamName.trim();
+    if (
+      recordedPolicy === undefined &&
+      obj.policy &&
+      typeof obj.policy === "object" &&
+      !Array.isArray(obj.policy)
+    ) {
+      recordedPolicy = Object.freeze({ ...(obj.policy as StateStreamRecordedReplayPolicy) });
+    }
     if (typeof obj.seq === "number" && typeof obj.targetBlock === "number") {
       frames.push(obj as unknown as HistoricalStateStreamFrameInput);
     }
@@ -301,6 +349,7 @@ export function parseHistoricalStateStreamReplayFile(filePath: string): Historic
     parentBlockHash,
     ...(parentTimestampSec !== undefined ? { parentTimestampSec } : {}),
     streamName,
+    ...(recordedPolicy ? { policy: recordedPolicy } : {}),
     frames: Object.freeze(frames),
   });
 }
@@ -313,17 +362,25 @@ async function waitForRunnerIdle(runner: LatestWinsStateStreamRunner, maxSpins =
   }
 }
 
+function parseOptionalPolicyBigInt(raw: string | bigint | undefined, fallback: bigint): bigint {
+  if (typeof raw === "bigint") return raw;
+  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) return BigInt(raw.trim());
+  return fallback;
+}
+
 /**
  * Deterministic historical replay of recorded State-Stream snapshots through the EXACT production
  * `LatestWinsStateStreamRunner`, `StateStreamRunnerRuntimeLike`, and `BuilderBundleExecutor` (dryRun).
  *
  * Refuses (fails closed with `replayable: false`) whenever snapshot evidence is missing or does
- * not match the warmed parent block.
+ * not match the warmed parent block. Restores recorded bundle policy (when present) and supports
+ * natural overlapping frame coalescing/preemption via virtual event timestamps (`event-overlap`).
  */
 export async function replayHistoricalStateStream(input: {
   readonly bundle: HistoricalStateStreamReplayBundle | null | undefined;
   readonly victimRuntime: StateStreamRunnerRuntimeLike;
   readonly replayMode?: ReplayExecutionMode;
+  readonly timingMode?: StateStreamReplayTimingMode;
   readonly evalTimeoutMs?: number;
   readonly maxProbeEdges?: number;
   readonly slotCutoffGraceMs?: number;
@@ -331,6 +388,7 @@ export async function replayHistoricalStateStream(input: {
   readonly minBidStepBps?: number;
   readonly minBidStepWei?: bigint;
   readonly maxReplacementsPerBlock?: number;
+  readonly maxSameSnapshotUpgrades?: number;
   readonly requireTrustedMetadataForWave?: boolean;
   readonly protectedAddresses?: readonly string[];
   readonly resolveEdgeForStandingGuard?: (edgeId: string) => StandingGuardEdge | undefined;
@@ -342,6 +400,61 @@ export async function replayHistoricalStateStream(input: {
   const baseStreamName = input.bundle?.streamName ?? "bombora";
   const parentBlock = input.bundle?.parentBlock ?? head?.number ?? 0;
   const targetBlock = parentBlock > 0 ? parentBlock + 1 : 0;
+  const eventOrderingMode: StateStreamReplayTimingMode = input.timingMode ?? "event-overlap";
+
+  const recPolicy = input.bundle?.policy;
+  const hasRecordedPolicy = Boolean(recPolicy && Object.keys(recPolicy).length > 0);
+  const hasExplicitCallerPolicy =
+    input.evalTimeoutMs !== undefined ||
+    input.maxProbeEdges !== undefined ||
+    input.slotCutoffGraceMs !== undefined ||
+    input.minNetProfitWei !== undefined ||
+    input.minBidStepBps !== undefined ||
+    input.minBidStepWei !== undefined ||
+    input.maxReplacementsPerBlock !== undefined ||
+    input.maxSameSnapshotUpgrades !== undefined;
+  const evalTimeoutMs = recPolicy?.evalTimeoutMs ?? input.evalTimeoutMs ?? DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS;
+  const maxProbeEdges = recPolicy?.maxProbeEdges ?? input.maxProbeEdges ?? DEFAULT_STATE_STREAM_MAX_PROBE_EDGES;
+  const slotCutoffGraceMs =
+    recPolicy?.slotCutoffGraceMs ?? input.slotCutoffGraceMs ?? DEFAULT_STATE_STREAM_SLOT_CUTOFF_GRACE_MS;
+  const minNetProfitWei = parseOptionalPolicyBigInt(
+    recPolicy?.minNetProfitWei,
+    input.minNetProfitWei ?? 1_000_000_000_000n,
+  );
+  const minBidStepBps = recPolicy?.minBidStepBps ?? input.minBidStepBps ?? 500;
+  const minBidStepWei = parseOptionalPolicyBigInt(
+    recPolicy?.minBidStepWei,
+    input.minBidStepWei ?? 5_000_000_000_000n,
+  );
+  const maxReplacementsPerBlock =
+    recPolicy?.maxReplacementsPerBlock ?? input.maxReplacementsPerBlock ?? 24;
+  const maxSameSnapshotUpgrades =
+    recPolicy?.maxSameSnapshotUpgrades ?? input.maxSameSnapshotUpgrades ?? 1;
+  const requireTrustedMetadata =
+    recPolicy?.requireTrustedMetadataForWave ??
+    input.requireTrustedMetadataForWave ??
+    (input.replayMode === "production");
+
+  const effectivePolicy: StateStreamEffectiveReplayPolicy = Object.freeze({
+    policySource: hasRecordedPolicy
+      ? "recorded-bundle"
+      : hasExplicitCallerPolicy
+        ? "explicit-caller"
+        : "production-defaults",
+    evalTimeoutMs,
+    maxProbeEdges,
+    slotCutoffGraceMs,
+    minNetProfitWei: minNetProfitWei.toString(),
+    minBidStepBps,
+    minBidStepWei: minBidStepWei.toString(),
+    maxReplacementsPerBlock,
+    maxSameSnapshotUpgrades,
+    requireTrustedMetadataForWave: requireTrustedMetadata,
+  });
+  const scope = Object.freeze({
+    singleBlockTargetOnly: true as const,
+    targetBlockSpan: 1 as const,
+  });
 
   const emptyRefusal = (reason: string): StateStreamHistoricalReplayResult =>
     Object.freeze({
@@ -354,6 +467,10 @@ export async function replayHistoricalStateStream(input: {
       framesInput: input.bundle?.frames.length ?? 0,
       framesEvaluated: 0,
       withdrawnFrameCount: 0,
+      overlappingFramesEnqueued: 0,
+      eventOrderingMode,
+      effectivePolicy,
+      scope,
       wavesDispatched: 0,
       wavesDropped: [],
       waveDispositions: [],
@@ -383,8 +500,6 @@ export async function replayHistoricalStateStream(input: {
 
   const firstReceivedAtMs = input.bundle.frames[0]!.receivedAtMs;
   let virtualNowMs = firstReceivedAtMs;
-  const requireTrustedMetadata =
-    input.requireTrustedMetadataForWave ?? (input.replayMode === "production");
   const latestVenueDigests = new Map<string, { readonly digest: string; readonly expiresAtMs: number }>();
   let latestActiveSeq = -1;
   let latestWithdrawn = false;
@@ -405,11 +520,11 @@ export async function replayHistoricalStateStream(input: {
     dryRun: true,
     allowLiveSubmission: false,
     allowOurTxRevert: false,
-    minNetProfitWei: input.minNetProfitWei ?? 1_000_000_000_000n,
-    stateStreamMinBidStepBps: input.minBidStepBps ?? 500,
-    stateStreamMinBidStepWei: input.minBidStepWei ?? 5_000_000_000_000n,
-    stateStreamMaxReplacementsPerBlock: input.maxReplacementsPerBlock ?? 24,
-    stateStreamMaxSameSnapshotUpgrades: 1,
+    minNetProfitWei,
+    stateStreamMinBidStepBps: minBidStepBps,
+    stateStreamMinBidStepWei: minBidStepWei,
+    stateStreamMaxReplacementsPerBlock: maxReplacementsPerBlock,
+    stateStreamMaxSameSnapshotUpgrades: maxSameSnapshotUpgrades,
     ...(input.shadowLogPath ? { shadowLogPath: input.shadowLogPath } : {}),
     resolveEdgeForStandingGuard:
       input.resolveEdgeForStandingGuard ?? (() => ({ leavesStandingPosition: false })),
@@ -452,9 +567,9 @@ export async function replayHistoricalStateStream(input: {
 
   const runner = new LatestWinsStateStreamRunner({
     victimRuntime: input.victimRuntime,
-    evalTimeoutMs: input.evalTimeoutMs ?? DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS,
-    maxProbeEdges: input.maxProbeEdges ?? DEFAULT_STATE_STREAM_MAX_PROBE_EDGES,
-    slotCutoffGraceMs: input.slotCutoffGraceMs ?? DEFAULT_STATE_STREAM_SLOT_CUTOFF_GRACE_MS,
+    evalTimeoutMs,
+    maxProbeEdges,
+    slotCutoffGraceMs,
     nowMs: () => virtualNowMs,
     requireTrustedMetadataForWave: requireTrustedMetadata,
     checkQuoteSourceValid,
@@ -508,12 +623,25 @@ export async function replayHistoricalStateStream(input: {
   });
 
   let withdrawnFrameCount = 0;
+  let overlappingFramesEnqueued = 0;
+  let evalBusyUntilVirtualMs = firstReceivedAtMs;
   try {
-    for (const rawFrame of input.bundle.frames) {
+    const allFrames = input.bundle.frames;
+    for (let idx = 0; idx < allFrames.length; idx++) {
+      const rawFrame = allFrames[idx]!;
       const snap = normalizeHistoricalStateStreamSnapshot(rawFrame, {
         streamName: baseStreamName,
         protectedAddresses: input.protectedAddresses,
       });
+
+      const overlapsInFlight =
+        eventOrderingMode === "event-overlap" &&
+        rawFrame.waitForDrain !== true &&
+        snap.receivedAtMs < evalBusyUntilVirtualMs;
+      if (overlapsInFlight) {
+        overlappingFramesEnqueued++;
+      }
+
       virtualNowMs = Math.max(virtualNowMs, snap.receivedAtMs);
       latestActiveSeq = snap.seq;
 
@@ -545,14 +673,38 @@ export async function replayHistoricalStateStream(input: {
         });
       }
 
-      if (rawFrame.simulatedEvalAdvanceMs && rawFrame.simulatedEvalAdvanceMs > 0) {
-        virtualNowMs += rawFrame.simulatedEvalAdvanceMs;
+      const simAdvanceMs =
+        rawFrame.simulatedEvalAdvanceMs && rawFrame.simulatedEvalAdvanceMs > 0
+          ? rawFrame.simulatedEvalAdvanceMs
+          : 0;
+      const frameEndVirtualMs = snap.receivedAtMs + simAdvanceMs;
+      if (frameEndVirtualMs > evalBusyUntilVirtualMs) {
+        evalBusyUntilVirtualMs = frameEndVirtualMs;
       }
 
       runner.enqueue(snap);
-      if (rawFrame.waitForDrain !== false) {
-        await waitForRunnerIdle(runner);
+
+      const nextFrame = allFrames[idx + 1];
+      const nextOverlapsCurrent =
+        nextFrame !== undefined &&
+        eventOrderingMode === "event-overlap" &&
+        rawFrame.waitForDrain !== true &&
+        nextFrame.waitForDrain !== true &&
+        nextFrame.receivedAtMs < evalBusyUntilVirtualMs;
+
+      if (rawFrame.waitForDrain === false || nextOverlapsCurrent) {
+        // Keep virtual clock anchored to arrival order so the next overlapping frame
+        // genuinely exercises Latest-Wins coalescing & preemption!
+        continue;
       }
+
+      if (simAdvanceMs > 0) {
+        virtualNowMs = Math.max(virtualNowMs, frameEndVirtualMs);
+      }
+      await waitForRunnerIdle(runner);
+    }
+    if (evalBusyUntilVirtualMs > virtualNowMs) {
+      virtualNowMs = evalBusyUntilVirtualMs;
     }
     await waitForRunnerIdle(runner);
     await builderExecutor.flushDeliveries();
@@ -571,6 +723,10 @@ export async function replayHistoricalStateStream(input: {
     framesInput: input.bundle.frames.length,
     framesEvaluated: runner.evaluatedCount,
     withdrawnFrameCount,
+    overlappingFramesEnqueued,
+    eventOrderingMode,
+    effectivePolicy,
+    scope,
     wavesDispatched: runner.wavesDispatched,
     wavesDropped: Object.freeze(wavesDropped),
     waveDispositions: Object.freeze(waveDispositions),
