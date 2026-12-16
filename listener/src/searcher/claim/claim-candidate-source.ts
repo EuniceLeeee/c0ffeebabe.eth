@@ -68,6 +68,8 @@ export interface ClaimEvCandidateResult {
   readonly built: ClaimBuiltPlan;
   readonly simulation: SimulationResult;
   readonly lowered: boolean;
+  readonly loweredMode?: string;
+  readonly loweredSavedGas?: bigint;
   readonly ev: EvEvaluation;
   readonly settlement: SettledExecutionDecision;
   readonly effectiveBribeMode: BribePaymentMode;
@@ -96,6 +98,8 @@ export interface ClaimEvaluationReport {
   readonly snapshot: ClaimSurplusSnapshot;
   readonly diagnostics: readonly ClaimInstanceDiagnostic[];
   readonly winner: ClaimEvCandidateResult | null;
+  /** Single canonical settled+lowered wave shared identically by `onWaveReady` and callers (zero re-packing). */
+  readonly settledWave: BackrunEvaluatedWave | null;
   readonly recordedSubmissions: readonly BundleSubmission[];
 }
 
@@ -114,6 +118,7 @@ export interface EvaluateClaimOpportunitiesInput {
   readonly dryRunOnly: boolean;
   readonly bundleRouter?: BundleRouter;
   readonly victimTxHash?: string;
+  readonly victimSource?: BackrunEvaluatedWave["victimSource"];
   readonly bribeBps: number;
   readonly configuredBribeMode?: BribePaymentMode;
   readonly minNetEth?: bigint;
@@ -173,6 +178,7 @@ function emptyReport(source: CanonicalSource): ClaimEvaluationReport {
     }),
     diagnostics: Object.freeze([]),
     winner: null,
+    settledWave: null,
     recordedSubmissions: Object.freeze([]),
   });
 }
@@ -252,6 +258,7 @@ export async function evaluateClaimOpportunities(
       snapshot: surplusSnapshot,
       diagnostics: Object.freeze([]),
       winner: null,
+      settledWave: null,
       recordedSubmissions: Object.freeze([]),
     });
   }
@@ -548,6 +555,10 @@ export async function evaluateClaimOpportunities(
         built,
         simulation: finalSim,
         lowered: loweringOutcome.lowered,
+        ...(loweringOutcome.loweringReceipt?.mode ? { loweredMode: loweringOutcome.loweringReceipt.mode } : {}),
+        ...(loweringOutcome.loweringReceipt?.savedGas !== undefined
+          ? { loweredSavedGas: loweringOutcome.loweringReceipt.savedGas }
+          : {}),
         ev: settledEv,
         settlement,
         effectiveBribeMode,
@@ -582,6 +593,7 @@ export async function evaluateClaimOpportunities(
   }
 
   const recordedSubmissions: BundleSubmission[] = [];
+  let settledWave: BackrunEvaluatedWave | null = null;
   if (bestResult) {
     const submission = buildSettledBundleSubmission({
       decision: bestResult.settlement,
@@ -601,27 +613,30 @@ export async function evaluateClaimOpportunities(
       await input.bundleRouter.submit(submission);
       recordedSubmissions.push(submission);
     }
+    settledWave = buildSettledEvaluatedWave({
+      decision: bestResult.settlement,
+      wave: 1,
+      victimTxHash: input.victimTxHash ?? "",
+      ...(input.victimSource ? { victimSource: input.victimSource } : {}),
+      targetBlock: input.source.number + 1,
+      replacementUuid: `claim:${bestResult.claimQuote.instance.instanceId}`,
+      parentBlockHash: input.header.hash.toLowerCase(),
+      originHeadNumber: input.header.number,
+      sourceGeneration: input.source.generation,
+      edgeIds: bestResult.candidate.exitEdgeIds,
+      amountInWeth: 0n,
+      profitToken: bestResult.built.plan.profitToken,
+      expectedGrossProfitRaw: bestResult.simulation.netProfit,
+      expectedGrossProfitWeth: bestResult.ev.expectedProfitEth,
+      executeCalldataHex: bestResult.executeCalldataHex,
+      nextBaseFeePerGas: bestResult.ev.maxBaseFeePerGas,
+      evalMs: Math.round(performance.now() - evalStartedAt),
+      preWethBalance: bestResult.simulation.preProfitTokenBalance,
+      ...(bestResult.loweredMode ? { loweredMode: bestResult.loweredMode } : {}),
+      ...(bestResult.loweredSavedGas !== undefined ? { loweredSavedGas: bestResult.loweredSavedGas } : {}),
+    });
     if (input.onWaveReady) {
-      const wave = buildSettledEvaluatedWave({
-        decision: bestResult.settlement,
-        wave: 1,
-        victimTxHash: input.victimTxHash ?? "",
-        targetBlock: input.source.number + 1,
-        replacementUuid: `claim:${bestResult.claimQuote.instance.instanceId}`,
-        parentBlockHash: input.header.hash.toLowerCase(),
-        originHeadNumber: input.header.number,
-        sourceGeneration: input.source.generation,
-        edgeIds: bestResult.candidate.exitEdgeIds,
-        amountInWeth: 0n,
-        profitToken: bestResult.built.plan.profitToken,
-        expectedGrossProfitRaw: bestResult.simulation.netProfit,
-        expectedGrossProfitWeth: bestResult.ev.expectedProfitEth,
-        executeCalldataHex: bestResult.executeCalldataHex,
-        nextBaseFeePerGas: bestResult.ev.maxBaseFeePerGas,
-        evalMs: Math.round(performance.now() - evalStartedAt),
-        preWethBalance: bestResult.simulation.preProfitTokenBalance,
-      });
-      await input.onWaveReady(wave);
+      await input.onWaveReady(settledWave);
     }
   }
 
@@ -632,6 +647,7 @@ export async function evaluateClaimOpportunities(
     snapshot: surplusSnapshot,
     diagnostics: Object.freeze(diagnostics),
     winner: bestResult,
+    settledWave,
     recordedSubmissions: Object.freeze(recordedSubmissions),
   });
 }

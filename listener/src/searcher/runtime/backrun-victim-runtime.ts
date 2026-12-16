@@ -1283,6 +1283,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
               readPrefixCalls: prefixVictimCalls,
               simPrefixCalls: ethPrefixCalls,
               victimTxHash: victimTx.hash,
+              ...(victimTx.source ? { victimSource: victimTx.source } : {}),
               simulator,
               onWaveReady: emitWave,
               signal: claimSignal,
@@ -1291,39 +1292,9 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
               log(`claim check failed victim=${victimTx.hash}: ${err instanceof Error ? err.message : String(err)}`);
               return null;
             });
-            if (!report?.winner) return null;
-            const best = report.winner;
-            return {
-              wave: 1,
-              victimTxHash: victimTx.hash,
-              targetBlock: evalHead.number + 1,
-              replacementUuid: `claim:${best.claimQuote.instance.instanceId}`,
-              parentBlockHash: evalHead.hash.toLowerCase(),
-              originHeadNumber: evalHead.number,
-              sourceGeneration: snap.generation,
-              ...(victimTx.source ? { victimSource: victimTx.source } : {}),
-              edgeIds: best.candidate.exitEdgeIds,
-              amountInWeth: 0n,
-              profitToken: best.built.plan.profitToken,
-              expectedGrossProfitRaw: best.simulation.netProfit,
-              bribeMode: best.effectiveBribeMode,
-              maxPriorityFeePerGas:
-                best.effectiveBribeMode === "gas-priority-fee" && best.ev.gasUnits > 0n
-                  ? best.ev.bidEth / best.ev.gasUnits
-                  : 0n,
-              ...(best.simulation.preProfitTokenBalance !== undefined
-                ? { preWethBalance: best.simulation.preProfitTokenBalance }
-                : {}),
-              executeCalldataHex: best.built.calldata,
-              sweepCalldataHex: best.built.calldata,
-              expectedGrossProfitWeth: best.ev.expectedProfitEth,
-              expectedBaseGasCostWei: best.ev.gasCostEth,
-              coinbaseBidWei: best.ev.bidEth,
-              expectedNetProfitWei: best.ev.netEvWei,
-              gasUsed: best.ev.gasUnits,
-              nextBaseFeePerGas: best.ev.maxBaseFeePerGas,
-              evalMs: 0,
-            };
+            // Reuse the exact single settled+lowered wave constructed inside ClaimCandidateSource
+            // (identical to what `onWaveReady` emitted — zero pre-lowering calldata or wethPayment drift).
+            return report?.settledWave ?? null;
           },
         }
       : {}),

@@ -541,6 +541,7 @@ export interface ReplayOrderflowVisibilitySummary {
   readonly source: OrderflowTxSource | null;
   readonly dropReason: OrderflowDropReason | null;
   readonly stateStreamMatch?: StateStreamVisibilityMatch | null;
+  readonly stateStreamWithdrawnOnly?: boolean;
   readonly evidenceIncomplete?: boolean;
   readonly stateStreamTelemetryAvailable?: boolean;
 }
@@ -2090,6 +2091,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
               source: null,
               dropReason: null,
               stateStreamMatch: ssVis.stateStreamMatch ?? null,
+              stateStreamWithdrawnOnly: ssVis.stateStreamWithdrawnOnly ?? false,
               evidenceIncomplete: ssVis.evidenceIncomplete ?? false,
               stateStreamTelemetryAvailable: ssVis.stateStreamTelemetryAvailable ?? false,
             });
@@ -2122,6 +2124,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         source: vis.source,
         dropReason: vis.dropReason,
         stateStreamMatch: vis.stateStreamMatch ?? null,
+        stateStreamWithdrawnOnly: vis.stateStreamWithdrawnOnly ?? false,
         evidenceIncomplete: vis.evidenceIncomplete ?? false,
         stateStreamTelemetryAvailable: vis.stateStreamTelemetryAvailable ?? false,
       });

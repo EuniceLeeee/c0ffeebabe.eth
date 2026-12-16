@@ -344,17 +344,61 @@ test("End-to-end Evidence round-trip: journal -> real exporter -> unpack -> 3-co
       prevEff = nextEff;
     }
 
-    // Write unified journal containing head_observed (with 0x10|0x20), tx_admitted, and kind=4 state-stream addresses.
+    // Write unified journal across a 64-block segment boundary (head 191 in segment-128.bin, head 192 & 193 in segment-192.bin)
+    // containing head_observed (with 0x10|0x20), tx_admitted, and kind=4 state-stream addresses.
     const goliathAddr = "0x4367985a000000000000000000000000000000aa";
     const metricAddr = "0x30a88bf8000000000000000000000000000000bb";
     const withdrawnAddr = "0x99999999000000000000000000000000000000cc";
     const unseenPropAmmAddr = "0x77777777000000000000000000000000000000dd";
+    const boundaryPoolAddr = "0x55555555000000000000000000000000000000ee";
     const mempoolTx = hash32(0xaaaa);
     const privatePropAmmTx = hash32(0xbbbb);
 
     const journalDir = join(liveRoot, "orderflow-journal");
     const journal = new ObservedOrderflowJournal({ directory: journalDir });
     const baseMs = 1_765_000_000_000;
+    // Cross-segment boundary records: targetBlock=192 -> headBlock=191 (segment-128.bin),
+    // targetBlock=193 -> headBlock=192 (segment-192.bin).
+    journal.recordHeadObserved({
+      headBlock: 191,
+      blockHash: hash32(191),
+      flags: {
+        mevBlockerConnected: true,
+        publicMempoolConnected: true,
+        publicMempoolSpan2: false,
+        mevBlockerSpan2: true,
+        stateStreamBomboraConnected: true,
+        stateStreamTitanEuConnected: true,
+      },
+      seenAtMs: baseMs - 24_000,
+    });
+    journal.recordStateStreamAddress({
+      targetBlock: 192,
+      stream: "bombora",
+      role: "priced",
+      address: boundaryPoolAddr,
+      seenAtMs: baseMs - 23_700,
+    });
+    journal.recordHeadObserved({
+      headBlock: 192,
+      blockHash: hash32(192),
+      flags: {
+        mevBlockerConnected: true,
+        publicMempoolConnected: true,
+        publicMempoolSpan2: false,
+        mevBlockerSpan2: true,
+        stateStreamBomboraConnected: true,
+        stateStreamTitanEuConnected: true,
+      },
+      seenAtMs: baseMs - 12_000,
+    });
+    journal.recordStateStreamAddress({
+      targetBlock: 193,
+      stream: "titan-eu",
+      role: "stateDiff",
+      address: boundaryPoolAddr,
+      seenAtMs: baseMs - 11_700,
+    });
     journal.recordHeadObserved({
       headBlock: 193,
       blockHash: hash32(193),
@@ -410,19 +454,38 @@ test("End-to-end Evidence round-trip: journal -> real exporter -> unpack -> 3-co
     });
     await journal.close();
 
-    // Run REAL untouched scripts/export-live-readonly-snapshot.mjs -> unpack!
+    // Run REAL untouched scripts/export-live-readonly-snapshot.mjs across 64-block segment boundary (191 -> 192 -> 193 -> 194)!
+    assert.equal(existsSync(join(journalDir, "segment-128.bin")), true, "head 191 must land in segment-128.bin");
+    assert.equal(existsSync(join(journalDir, "segment-192.bin")), true, "heads 192..194 must land in segment-192.bin");
     const unpacked = await exportAndUnpackLiveSnapshot({
       pointerFile: "current.bin",
       anchorBlock: 193,
       includeReady: false,
       targetDir: outDir,
-      orderflowTargetBlocks: [194],
+      orderflowTargetBlocks: [192, 193, 194],
       exporterOptions: { exporterPath: localExporterScript, liveRoot, useSudo: false },
     });
     assert.equal(unpacked.manifest.hasOrderflow, true);
-    assert.equal(unpacked.manifest.orderflowRecordCount, 6, "2 heads + 1 tx + 3 kind=4 state-stream records must pass exporter verbatim");
+    assert.equal(unpacked.manifest.orderflowRecordCount, 10, "4 heads + 1 tx + 5 kind=4 state-stream records across segment-128 & segment-192 must pass exporter verbatim");
     const winRecs = readOrderflowWindowFile(unpacked.orderflowWindowPath!);
     const winIdx = indexOrderflowWindowRecords(winRecs);
+
+    // 0. Cross-segment boundary verification: targetBlock 192 (segment-128) & 193 (segment-192) both classify SEEN_STATE_STREAM!
+    const segBoundary192 = classifyVictimOrderflowVisibility(winIdx, 192, privatePropAmmTx, {
+      candidateAddresses: [boundaryPoolAddr],
+      isPropAmmCandidate: true,
+    });
+    assert.equal(segBoundary192.status, "SEEN_STATE_STREAM");
+    assert.equal(segBoundary192.stateStreamMatch?.stream, "bombora");
+    assert.equal(segBoundary192.stateStreamWithdrawnOnly, false);
+
+    const segBoundary193 = classifyVictimOrderflowVisibility(winIdx, 193, privatePropAmmTx, {
+      candidateAddresses: [boundaryPoolAddr],
+      isPropAmmCandidate: true,
+    });
+    assert.equal(segBoundary193.status, "SEEN_STATE_STREAM");
+    assert.equal(segBoundary193.stateStreamMatch?.stream, "titan-eu");
+    assert.equal(segBoundary193.stateStreamWithdrawnOnly, false);
 
     // 1. Ordinary mempool tx -> SEEN_ADMITTED.
     assert.equal(classifyVictimOrderflowVisibility(winIdx, 194, mempoolTx).status, "SEEN_ADMITTED");
@@ -433,6 +496,7 @@ test("End-to-end Evidence round-trip: journal -> real exporter -> unpack -> 3-co
       isPropAmmCandidate: true,
     });
     assert.equal(goliathVis.status, "SEEN_STATE_STREAM");
+    assert.equal(goliathVis.stateStreamWithdrawnOnly, false);
     assert.equal(goliathVis.stateStreamMatch?.stream, "bombora");
     assert.equal(goliathVis.stateStreamMatch?.role, "priced");
     assert.equal(goliathVis.stateStreamMatch?.address, goliathAddr);
@@ -466,12 +530,21 @@ test("End-to-end Evidence round-trip: journal -> real exporter -> unpack -> 3-co
     assert.equal(metricVis.stateStreamMatch?.stream, "titan-eu");
     assert.equal(metricVis.stateStreamMatch?.role, "stateDiff");
 
-    // 4. Withdrawn-only or unseen PropAMM address while state-stream was connected -> STATE_STREAM_ADDRESS_NOT_SEEN!
+    // 4. Withdrawn-only vs completely unseen PropAMM address while state-stream was connected:
+    // both classify STATE_STREAM_ADDRESS_NOT_SEEN, while stateStreamWithdrawnOnly cleanly distinguishes them.
     const withdrawnVis = classifyVictimOrderflowVisibility(winIdx, 194, privatePropAmmTx, {
       candidateAddresses: [withdrawnAddr, unseenPropAmmAddr],
       isPropAmmCandidate: true,
     });
     assert.equal(withdrawnVis.status, "STATE_STREAM_ADDRESS_NOT_SEEN");
+    assert.equal(withdrawnVis.stateStreamWithdrawnOnly, true, "withdrawn-only address must set stateStreamWithdrawnOnly=true");
+
+    const unseenOnlyVis = classifyVictimOrderflowVisibility(winIdx, 194, privatePropAmmTx, {
+      candidateAddresses: [unseenPropAmmAddr],
+      isPropAmmCandidate: true,
+    });
+    assert.equal(unseenOnlyVis.status, "STATE_STREAM_ADDRESS_NOT_SEEN");
+    assert.equal(unseenOnlyVis.stateStreamWithdrawnOnly, false, "never-seen address must keep stateStreamWithdrawnOnly=false");
     assert.equal(
       resolveDualColumnOrderflowVerdict({
         strategyKind: "BACKRUN",
@@ -538,7 +611,11 @@ test("End-to-end Evidence round-trip: journal -> real exporter -> unpack -> 3-co
       [mempoolTx],
       "seen victim groups must contain ONLY real 32-byte tx hashes, never kind=4 addresses or state-stream snapshot signalIds",
     );
-    assert.equal(loaded.stats.seenStateStreamAddressesInWindow, 3);
+    assert.equal(
+      loaded.stats.seenStateStreamAddressesInWindow,
+      4,
+      "window [193..194] must include 1 kind=4 record for target 193 + 3 for target 194 (excluding target 192)",
+    );
 
     const runInfo = resolveLiveRunSelection({ spec: "latest", runsRoot });
     const ssClues = readStateStreamShadowCluesForRun(runInfo);
@@ -706,6 +783,11 @@ test("startBuilderStateStreamTrigger writes per-block deduplicated kind=4 record
       }),
     );
 
+    // Advance head to head1.number + 2 and simulate WS disconnect (emits withdrawn snapshot with targetBlock === null):
+    // trigger MUST NOT guess targetBlock = head + 1 (head1.number + 3) when snapshot targetBlock is null!
+    curHead = { ...head1, number: head1.number + 2, hash: hash32(head1.number + 2) };
+    bomboraSock.onclose?.({});
+
     await handle.stop();
     await journal.close();
 
@@ -728,6 +810,12 @@ test("startBuilderStateStreamTrigger writes per-block deduplicated kind=4 record
 
     const obsBlk2 = idx.stateStreamByTargetBlock.get(head1.number + 2) ?? [];
     assert.equal(obsBlk2.length, 2, "next block must reset dedup set and record fresh observations");
+
+    assert.equal(
+      idx.stateStreamByTargetBlock.get(head1.number + 3),
+      undefined,
+      "snapshot with targetBlock === null (e.g. disconnect withdrawal) must never fabricate guessed head+1 kind=4 records",
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }

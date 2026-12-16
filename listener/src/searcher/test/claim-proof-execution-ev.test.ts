@@ -711,6 +711,9 @@ test("ClaimCandidateSource records dry-run submissions and compares bribe modes 
     configuredBribeMode: "coinbase-transfer",
     valuation: DEFAULT_PROFIT_TOKEN_VALUATION,
     preverifiedInstances: [usdcInst!],
+    postVictimQuotes: new Map([
+      [edgeId, { edge: quote.edges[0]!, amountIn: quote.quoteAmountIn, amountOut: quote.quoteAmountOut }],
+    ]),
     surplusTransport: async ({ calls }) =>
       calls.map((c) => {
         const sel = c.data.slice(0, 10).toLowerCase();
@@ -863,6 +866,9 @@ test("ClaimCandidateSource records dry-run submissions and compares bribe modes 
     configuredBribeMode: "coinbase-transfer",
     valuation: DEFAULT_PROFIT_TOKEN_VALUATION,
     preverifiedInstances: [usdcInst!],
+    postVictimQuotes: new Map([
+      [edgeId, { edge: quote.edges[0]!, amountIn: quote.quoteAmountIn, amountOut: quote.quoteAmountOut }],
+    ]),
     surplusTransport: async ({ calls }) =>
       calls.map((c) => {
         const sel = c.data.slice(0, 10).toLowerCase();
@@ -898,6 +904,11 @@ test("ClaimCandidateSource records dry-run submissions and compares bribe modes 
   });
   assert.ok(liveReport.winner);
   assert.equal(liveWaves.length, 1);
+  assert.strictEqual(
+    liveReport.settledWave,
+    liveWaves[0],
+    "report.settledWave and onWaveReady must share the exact single canonical wave object",
+  );
   const emittedWave = liveWaves[0] as {
     victimTxHash: string;
     parentBlockHash?: string;
@@ -912,4 +923,107 @@ test("ClaimCandidateSource records dry-run submissions and compares bribe modes 
   assert.ok(emittedWave.replacementUuid.startsWith("claim:"));
   assert.ok(emittedWave.executeCalldataHex.length > 10);
   assert.ok(emittedWave.expectedNetProfitWei > 0n);
+
+  // Lowered WETH Claim parity: report.settledWave === onWaveReady wave, preserving lowered calldata,
+  // wethPayment, and victimSource (no stale pre-lowering built.calldata hand-reconstruction).
+  const loweredDirectScript = `0x08${WETH.slice(2)}${"00".repeat(31)}01`;
+  const loweredCalldata = new ethers.Interface(["function execute(bytes)"]).encodeFunctionData(
+    "execute",
+    [loweredDirectScript],
+  );
+  const loweredWaves: unknown[] = [];
+  const loweredSim: Pick<EthSimulateV1Simulator, "simulate" | "tryLowerProfitablePlan"> = {
+    async simulate(plan) {
+      return {
+        success: true,
+        profitToken: plan.profitToken,
+        grossProfit: 5_000_000_000_000_000n,
+        gasUsed: 165_000n,
+        netProfit: 5_000_000_000_000_000n,
+        preProfitTokenBalance: 0n,
+        calldata: "0x09c5eabe",
+        scriptHex: "0x01",
+      };
+    },
+    async tryLowerProfitablePlan(_plan, sim) {
+      return {
+        ...sim,
+        gasUsed: 98_000n,
+        calldata: loweredCalldata,
+        scriptHex: loweredDirectScript,
+      };
+    },
+  };
+  const loweredReport = await evaluateClaimOpportunities({
+    registry,
+    source: SOURCE,
+    header: HEADER,
+    pricingSnapshot,
+    settlementTokens: new Set([WETH]),
+    executor: EXECUTOR,
+    owner: OWNER,
+    rpcUrl: "http://127.0.0.1:1",
+    provider: mockProvider,
+    simulator: loweredSim,
+    dryRunOnly: false,
+    evGate: true,
+    victimTxHash: victimHash,
+    victimSource: "mev-blocker",
+    bribeBps: 5_000,
+    configuredBribeMode: "coinbase-transfer",
+    valuation: DEFAULT_PROFIT_TOKEN_VALUATION,
+    preverifiedInstances: [usdcInst!],
+    postVictimQuotes: new Map([
+      [edgeId, { edge: quote.edges[0]!, amountIn: quote.quoteAmountIn, amountOut: quote.quoteAmountOut }],
+    ]),
+    surplusTransport: async ({ calls }) =>
+      calls.map((c) => {
+        const sel = c.data.slice(0, 10).toLowerCase();
+        if (sel === "0x0902f1ac") {
+          return {
+            id: c.id,
+            ok: true as const,
+            completion: "returned" as const,
+            source: SOURCE,
+            provenance: { kind: "revm-strict", fingerprint: "test-surplus" },
+            data: new ethers.Interface(["function getReserves() view returns (uint112,uint112,uint32)"])
+              .encodeFunctionResult("getReserves", [100_000_000n, 100n, 1]),
+          };
+        }
+        return {
+          id: c.id,
+          ok: true as const,
+          completion: "returned" as const,
+          source: SOURCE,
+          provenance: { kind: "revm-strict", fingerprint: "test-surplus" },
+          data: ERC20_IFACE.encodeFunctionResult("balanceOf", [112_000_000n]),
+        };
+      }),
+    verifyClaimProof: async () => {},
+    compileExitLeg: (edge) => ({
+      tokenIn: edge.tokenIn,
+      tokenOut: edge.tokenOut,
+      program: ethers.hexlify(new Uint8Array([1, 10, ...ethers.getBytes(edge.target), 0, 0, 0])),
+    }),
+    onWaveReady: (w) => {
+      loweredWaves.push(w);
+    },
+  });
+  assert.ok(loweredReport.winner, `expected winner, diagnostics=${JSON.stringify(loweredReport.diagnostics, (_k, v) => (typeof v === "bigint" ? v.toString() : v))}`);
+  assert.equal(loweredReport.winner.lowered, true);
+  assert.equal(loweredReport.winner.executeCalldataHex, loweredCalldata);
+  assert.notEqual(loweredReport.winner.executeCalldataHex, loweredReport.winner.built.calldata);
+  assert.equal(loweredWaves.length, 1);
+  assert.ok(loweredReport.settledWave);
+  assert.strictEqual(
+    loweredReport.settledWave,
+    loweredWaves[0],
+    "lowered Claim report.settledWave must be the exact same object emitted to onWaveReady",
+  );
+  assert.equal(Object.isFrozen(loweredReport.settledWave), true);
+  assert.equal(loweredReport.settledWave.executeCalldataHex, loweredCalldata);
+  assert.notEqual(loweredReport.settledWave.executeCalldataHex, loweredReport.winner.built.calldata);
+  assert.equal(loweredReport.settledWave.victimSource, "mev-blocker");
+  assert.equal(loweredReport.settledWave.victimTxHash, victimHash);
+  assert.ok(loweredReport.settledWave.wethPayment, "WETH-settled Claim wave must carry wethPayment");
 });

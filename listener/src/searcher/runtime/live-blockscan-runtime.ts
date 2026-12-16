@@ -5197,6 +5197,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     readonly readPrefixCalls?: readonly EthSimulateV1PrefixCall[];
     readonly simPrefixCalls?: readonly EthSimulateV1PrefixCall[];
     readonly victimTxHash?: string;
+    readonly victimSource?: BackrunEvaluatedWave["victimSource"];
     readonly simulator?: EthSimulateV1Simulator;
     readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
     readonly signal?: AbortSignal;
@@ -5260,6 +5261,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
             ? bundleRouter
             : undefined,
         victimTxHash: params.victimTxHash,
+        ...(params.victimSource ? { victimSource: params.victimSource } : {}),
         bribeBps: runtimeAtomicPolicy.bribeBps,
         configuredBribeMode: runtimeAtomicPolicy.bribePaymentMode,
         minNetEth: runtimeAtomicPolicy.minNetEth,

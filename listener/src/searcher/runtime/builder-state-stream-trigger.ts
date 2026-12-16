@@ -1031,9 +1031,9 @@ export async function startBuilderStateStreamTrigger(input: {
     const dedupObservedKeys = new Set<string>();
     const recordSnapshotAddressesToJournal = (snap: BuilderStateStreamSnapshot): void => {
       if (!orderflowJournal) return;
-      const headNum = activeRuntime.currentHead()?.number ?? 0;
-      const targetBlock = snap.targetBlock ?? (headNum > 0 ? headNum + 1 : 0);
-      if (!Number.isSafeInteger(targetBlock) || targetBlock < 1) return;
+      // Do not guess targetBlock from canonical head when snapshot metadata omits targetBlock.
+      if (snap.targetBlock === null || !Number.isSafeInteger(snap.targetBlock) || snap.targetBlock < 1) return;
+      const targetBlock = snap.targetBlock;
       if (targetBlock !== dedupTargetBlock) {
         dedupTargetBlock = targetBlock;
         dedupObservedKeys.clear();

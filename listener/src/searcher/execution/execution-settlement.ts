@@ -151,6 +151,7 @@ export function buildSettledEvaluatedWave(input: {
   readonly decision: SettledExecutionDecision;
   readonly wave: 1 | 2;
   readonly victimTxHash: string;
+  readonly victimSource?: BackrunEvaluatedWave["victimSource"];
   readonly targetBlock: number;
   readonly replacementUuid: string;
   readonly parentBlockHash: string;
@@ -165,11 +166,14 @@ export function buildSettledEvaluatedWave(input: {
   readonly nextBaseFeePerGas: bigint;
   readonly evalMs: number;
   readonly preWethBalance?: bigint;
+  readonly loweredMode?: string;
+  readonly loweredSavedGas?: bigint;
 }): BackrunEvaluatedWave {
   const { decision } = input;
-  return {
+  return Object.freeze({
     wave: input.wave,
     victimTxHash: input.victimTxHash,
+    ...(input.victimSource ? { victimSource: input.victimSource } : {}),
     targetBlock: input.targetBlock,
     replacementUuid: input.replacementUuid,
     parentBlockHash: input.parentBlockHash,
@@ -192,5 +196,7 @@ export function buildSettledEvaluatedWave(input: {
     gasUsed: decision.totalGasUsed,
     nextBaseFeePerGas: input.nextBaseFeePerGas,
     evalMs: input.evalMs,
-  };
+    ...(input.loweredMode ? { loweredMode: input.loweredMode } : {}),
+    ...(input.loweredSavedGas !== undefined ? { loweredSavedGas: input.loweredSavedGas } : {}),
+  });
 }

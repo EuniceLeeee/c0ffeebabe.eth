@@ -739,6 +739,8 @@ export interface VictimOrderflowVisibilityReport {
   readonly dropReason: OrderflowDropReason | null;
   readonly liveFlagsAtParentHead: OrderflowHeadFlags | null;
   readonly stateStreamMatch?: StateStreamVisibilityMatch | null;
+  /** True when the candidate address appeared ONLY as `withdrawn` for targetBlock (no active priced/stateDiff). */
+  readonly stateStreamWithdrawnOnly?: boolean;
   readonly evidenceIncomplete?: boolean;
   readonly stateStreamTelemetryAvailable?: boolean;
 }
@@ -872,31 +874,42 @@ function findMatchingStateStreamObservation(
   targetBlock: number,
   candidateAddresses: readonly string[] | undefined,
   headNSeenAtMs: number | null,
-): StateStreamAddressObservation | null {
-  if (!candidateAddresses || candidateAddresses.length === 0) return null;
+): { readonly activeMatch: StateStreamAddressObservation | null; readonly withdrawnOnly: boolean } {
+  if (!candidateAddresses || candidateAddresses.length === 0) {
+    return { activeMatch: null, withdrawnOnly: false };
+  }
   const obsList = windowIndex.stateStreamByTargetBlock.get(targetBlock);
-  if (!obsList || obsList.length === 0) return null;
+  if (!obsList || obsList.length === 0) {
+    return { activeMatch: null, withdrawnOnly: false };
+  }
   const normalized = new Set<string>();
   for (const addr of candidateAddresses) {
     if (typeof addr === "string" && ADDRESS20_RE.test(addr)) {
       normalized.add(addr.toLowerCase());
     }
   }
-  if (normalized.size === 0) return null;
+  if (normalized.size === 0) {
+    return { activeMatch: null, withdrawnOnly: false };
+  }
 
   let bestPriced: StateStreamAddressObservation | null = null;
   let bestStateDiff: StateStreamAddressObservation | null = null;
+  let sawWithdrawn = false;
   for (const obs of obsList) {
-    if (obs.role === "withdrawn") continue;
     if (!normalized.has(obs.address)) continue;
     if (headNSeenAtMs !== null && obs.seenAtMs >= headNSeenAtMs) continue;
+    if (obs.role === "withdrawn") {
+      sawWithdrawn = true;
+      continue;
+    }
     if (obs.role === "priced") {
       if (!bestPriced || obs.seenAtMs < bestPriced.seenAtMs) bestPriced = obs;
     } else if (obs.role === "stateDiff") {
       if (!bestStateDiff || obs.seenAtMs < bestStateDiff.seenAtMs) bestStateDiff = obs;
     }
   }
-  return bestPriced ?? bestStateDiff;
+  const activeMatch = bestPriced ?? bestStateDiff;
+  return { activeMatch, withdrawnOnly: activeMatch === null && sawWithdrawn };
 }
 
 /**
@@ -921,6 +934,7 @@ export function classifyVictimOrderflowVisibility(
     dropReason: null,
     liveFlagsAtParentHead: null,
     stateStreamMatch: null,
+    stateStreamWithdrawnOnly: false,
     evidenceIncomplete: false,
     stateStreamTelemetryAvailable: false,
   } as const;
@@ -1057,12 +1071,13 @@ export function classifyVictimOrderflowVisibility(
   }
 
   // Fallback to unified builder state-stream address visibility for PropAMM / stateDiff opportunities.
-  const stateStreamMatched = findMatchingStateStreamObservation(
-    windowIndex,
-    targetBlock,
-    opts?.candidateAddresses,
-    headNSeenAtMs,
-  );
+  const { activeMatch: stateStreamMatched, withdrawnOnly: stateStreamWithdrawnOnly } =
+    findMatchingStateStreamObservation(
+      windowIndex,
+      targetBlock,
+      opts?.candidateAddresses,
+      headNSeenAtMs,
+    );
   if (stateStreamMatched) {
     return Object.freeze({
       victimTxHash: normHash,
@@ -1080,6 +1095,7 @@ export function classifyVictimOrderflowVisibility(
         address: stateStreamMatched.address,
         firstSeenAtMs: stateStreamMatched.seenAtMs,
       }),
+      stateStreamWithdrawnOnly: false,
       evidenceIncomplete: hasGapForTarget,
       stateStreamTelemetryAvailable: true,
     });
@@ -1090,6 +1106,7 @@ export function classifyVictimOrderflowVisibility(
       ...base,
       headObservedAtMs: headNSeenAtMs,
       liveFlagsAtParentHead: parentFlags,
+      stateStreamWithdrawnOnly,
       evidenceIncomplete: true,
       stateStreamTelemetryAvailable: telemetryAvailable,
       status: "EVIDENCE_INCOMPLETE",
@@ -1101,6 +1118,7 @@ export function classifyVictimOrderflowVisibility(
       ...base,
       headObservedAtMs: headNSeenAtMs,
       liveFlagsAtParentHead: parentFlags,
+      stateStreamWithdrawnOnly,
       evidenceIncomplete: false,
       stateStreamTelemetryAvailable: true,
       status: "STATE_STREAM_ADDRESS_NOT_SEEN",
