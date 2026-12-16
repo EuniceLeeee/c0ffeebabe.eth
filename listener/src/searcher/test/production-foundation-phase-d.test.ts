@@ -8,10 +8,17 @@ import { ADDR } from "../../shared/constants/addresses.js";
 import {
   classifyAcceptanceInvalidationScope,
   computeAcceptanceCapabilityFingerprints,
+  diffAcceptanceWork,
 } from "../protocol-acceptance-guard-core.mjs";
 import { executionBoundaryViolations } from "./execution-boundary.js";
 import { createExecutionLegSessionHandle } from "../execution/execution-leg-session.js";
 import { resolveExecutionLegOptimization } from "../execution/execution-leg-policy.js";
+import {
+  evaluateVerifiedSettlement,
+  settleVerifiedExecution,
+} from "../execution/execution-settlement.js";
+import { backrunTargets } from "../execution/backrun-targets.js";
+import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
 import type { StrictProductionRuntimeSession } from "../strict-production-runtime-session.js";
 import type { CanonicalSource } from "../venues/adapter-request-program.js";
 import type { TokenEdge } from "../planner/token-graph.js";
@@ -173,6 +180,93 @@ test("Phase D: all 7 intentional-break negative cases are blocked by AST boundar
     break7b.some((v) => v.includes("selectOptimalWethBribeMode")),
     "Case 7b must reject independent bribe math in production-runtime",
   );
+
+  // 8) Direct planExecutionPayment bypass in BlockScan / Backrun / BackrunTargets must be rejected by AST guard
+  for (const laneFile of [
+    "src/searcher/runtime/live-blockscan-runtime.ts",
+    "src/searcher/backrun/victim-evaluator.ts",
+    "src/searcher/execution/backrun-targets.ts",
+  ]) {
+    const bypass = executionBoundaryViolations(
+      laneFile,
+      `import { planExecutionPayment } from "../../shared/submission-fees.js";
+       export function bad(x: any) { return planExecutionPayment(x); }`,
+    );
+    assert(
+      bypass.some((v) => v.includes("planExecutionPayment")),
+      `${laneFile} must be blocked from bypassing execution-settlement via raw planExecutionPayment`,
+    );
+  }
+
+  // 9) Behavioral settlement parity: wallet balance missing vs unaffordable vs affordable + multi-block target repricing
+  const missingBal = evaluateVerifiedSettlement({
+    profitToken: ADDR.WETH,
+    rawSwapGasUsed: 150_000n,
+    nextBaseFee: 100_000_000n,
+    grossProfitWeth: 5_000_000_000_000_000n,
+    minNetProfitWei: 1_000_000_000_000n,
+    bribeBps: 9500n,
+    walletBalance: undefined,
+    executeCalldataHex: "0x12345678",
+    nativeSweepSupported: true,
+    fastV3SweepSupported: true,
+  });
+  assert.equal(missingBal.ok, false);
+  assert.equal(missingBal.reason, "wallet_balance_unavailable");
+
+  const negFloor = settleVerifiedExecution({
+    profitToken: ADDR.WETH,
+    rawSwapGasUsed: 150_000n,
+    nextBaseFee: 100_000_000n,
+    grossProfitWeth: 5_000_000_000_000_000n,
+    minNetProfitWei: 1_000_000_000_000n,
+    bribeBps: 9500n,
+    walletBalance: 100_000_000_000_000_000n,
+    walletFloorWei: -1n,
+    executeCalldataHex: "0x12345678",
+    nativeSweepSupported: true,
+    fastV3SweepSupported: true,
+  });
+  assert.equal(negFloor, null, "negative walletFloorWei must fail closed");
+
+  const settled = evaluateVerifiedSettlement({
+    profitToken: ADDR.WETH,
+    rawSwapGasUsed: 150_000n,
+    nextBaseFee: 100_000_000n,
+    grossProfitWeth: 5_000_000_000_000_000n,
+    minNetProfitWei: 1_000_000_000_000n,
+    bribeBps: 9500n,
+    walletBalance: 100_000_000_000_000_000n,
+    executeCalldataHex: "0x12345678",
+    nativeSweepSupported: true,
+    fastV3SweepSupported: true,
+  });
+  assert.equal(settled.ok, true);
+  assert(settled.decision.expectedNetProfitWei >= 1_000_000_000_000n);
+  const sampleWave: BackrunEvaluatedWave = {
+    wave: 1,
+    victimTxHash: `0x${"aa".repeat(32)}`,
+    targetBlock: 26_640_894,
+    replacementUuid: `0x${"aa".repeat(32)}:26640894`,
+    edgeIds: ["edge:1"],
+    amountInWeth: 20_000_000_000_000_000n,
+    profitToken: ADDR.WETH,
+    wethPayment: settled.decision.wethPayment,
+    bribeMode: settled.decision.bribeMode,
+    maxPriorityFeePerGas: settled.decision.maxPriorityFeePerGas,
+    executeCalldataHex: "0x12345678",
+    sweepCalldataHex: "0x12345678",
+    expectedGrossProfitWeth: 5_000_000_000_000_000n,
+    expectedBaseGasCostWei: settled.decision.baseGasCostWei,
+    coinbaseBidWei: settled.decision.coinbaseBidWei,
+    expectedNetProfitWei: settled.decision.expectedNetProfitWei,
+    gasUsed: settled.decision.totalGasUsed,
+    nextBaseFeePerGas: 100_000_000n,
+    evalMs: 5,
+  };
+  const repriced = backrunTargets(sampleWave, 2, 1_000_000_000_000n);
+  assert.equal(repriced.length, 2, "backrunTargets must reprice N+2 through unified settleVerifiedExecution");
+  assert.equal(repriced[1]!.targetBlock, 26_640_895);
 });
 
 test("Phase D: Acceptance Dependency Fingerprints track real repo capabilities and classify targeted invalidation accurately", () => {
@@ -189,15 +283,41 @@ test("Phase D: Acceptance Dependency Fingerprints track real repo capabilities a
     "sizing",
     "touch",
     "pricing",
+    "evidence",
   ] as const) {
     assert.match(realFp.capabilities[cap], /^[a-f0-9]{64}$/, `${cap} digest must be 64-hex sha256`);
     assert(realFp.fileCounts[cap] >= 1, `${cap} must track >= 1 real production file`);
   }
+  assert(
+    realFp.trackedFiles.touch.includes("searcher/pool-leg-refresh.ts"),
+    "touch capability fingerprint must track pool-leg-refresh.ts",
+  );
+  assert(
+    realFp.trackedFiles.touch.includes("searcher/runtime/backrun-victim-runtime.ts"),
+    "touch capability fingerprint must track runtime/backrun-victim-runtime.ts",
+  );
   const noopReal = classifyAcceptanceInvalidationScope(realFp, realFpRepeat);
   assert.equal(noopReal.coldStart, false);
   assert.deepEqual(noopReal.changedCapabilities, []);
   assert.deepEqual(noopReal.invalidatedGates, []);
   assert.equal(noopReal.requiresFullFamilyReacceptance, false);
+
+  // Verify diffAcceptanceWork consumes capabilityFingerprints directly
+  const diffClean = diffAcceptanceWork({
+    venuesRoot: join(LISTENER_SRC_ROOT, "searcher/venues/selector-native"),
+    receipt: {
+      schemaVersion: 1,
+      tableAnchorBlock: 26_640_000,
+      tableAnchorBlockHash: `0x${"11".repeat(32)}`,
+      tableUpdatedAtMs: Date.now(),
+      refreshIntervalBlocks: 14400,
+      capabilityFingerprints: realFp,
+      families: {},
+    },
+    currentHead: 26_640_100,
+    listenerSrcRoot: LISTENER_SRC_ROOT,
+  });
+  assert.deepEqual(diffClean.capabilityInvalidation?.changedCapabilities, []);
 
   // 2) Synthetic tree targeted invalidation + transitive import discovery + zero false invalidation
   const tmp = mkdtempSync(join(tmpdir(), "phase-d-acc-fp-"));
@@ -214,15 +334,16 @@ test("Phase D: Acceptance Dependency Fingerprints track real repo capabilities a
     writeRel("searcher/simulator/sim-amount-search.ts", "export const sizeV = 1;\n");
     writeRel("searcher/backrun/victim-touch.ts", "export const touchV = 1;\n");
     writeRel("searcher/live-sql-pricing-admission.ts", "export const priceV = 1;\n");
+    writeRel("searcher/orderflow/observed-orderflow-journal.ts", "export const evV = 1;\n");
     writeRel("searcher/events.ts", "export const logV = 1;\n");
     writeRel("searcher/main.ts", "export const mainV = 1;\n");
 
     const base = computeAcceptanceCapabilityFingerprints(tmp);
 
-    // Cold start invalidates all 7 capabilities.
+    // Cold start invalidates all 8 capabilities.
     const cold = classifyAcceptanceInvalidationScope(null, base);
     assert.equal(cold.coldStart, true);
-    assert.equal(cold.changedCapabilities.length, 7);
+    assert.equal(cold.changedCapabilities.length, 8);
     assert.equal(cold.requiresFullFamilyReacceptance, true);
 
     // Unrelated log/CLI edits cause ZERO invalidations!

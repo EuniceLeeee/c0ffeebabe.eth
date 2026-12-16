@@ -33,10 +33,11 @@ export function executionBoundaryViolations(file: string, text: string): string[
     path === "claim/claim-candidate-source.ts" ||
     path === "claim/claim-exit-planner.ts";
   const required: Record<string, string[]> = {
+    "main.ts": ["createProductionRuntime"],
     "runtime/live-blockscan-runtime.ts": [
       "createExecutionCore",
       "createExecutionLegAuthority",
-      "planExecutionPayment",
+      "evaluateVerifiedSettlement",
       "blockScan",
       "runFinalSimWithLowering",
     ],
@@ -51,13 +52,15 @@ export function executionBoundaryViolations(file: string, text: string): string[
       "BuilderBundleExecutor",
     ],
     "live-dryrun-replay-cli.ts": [
+      "createProductionRuntime",
       "collectAndValidateReplayOverrides",
       "resolveRuntimeCodeRoot",
+      "negotiateReleaseCliArgs",
     ],
     "blockscan-at-block-cli.ts": ["createExecutionCore", "blockScan", "maybeSubmitBlockScanAtomic"],
     "runtime/backrun-victim-runtime.ts": ["createSimulator", "openExecutionLegSession"],
     "backrun/backrun-route-compiler.ts": ["compileExecutionLeg"],
-    "backrun/victim-evaluator.ts": ["planExecutionPayment", "runFinalSimWithLowering", "coarseAmounts", "selectRefinementBatch"],
+    "backrun/victim-evaluator.ts": ["settleVerifiedExecution", "runFinalSimWithLowering", "coarseAmounts", "selectRefinementBatch"],
     "claim/claim-candidate-source.ts": ["runFinalSimWithLowering", "settleVerifiedExecution"],
     "claim/claim-exit-planner.ts": ["compileExecutionLeg"],
     "execution/execution-settlement.ts": ["planExecutionPayment"],
@@ -70,7 +73,7 @@ export function executionBoundaryViolations(file: string, text: string): string[
     "sql-live-selected-authority.ts": ["resolveExecutionLegOptimization"],
     "sql-startup-price-input.ts": ["resolveExecutionLegOptimization"],
     "simulator/sim-amount-selector.ts": ["searchSimAmounts"],
-    "execution/backrun-targets.ts": ["planExecutionPayment", "paymentSigningParams", "buildSignedBackrunTx"],
+    "execution/backrun-targets.ts": ["settleVerifiedExecution", "paymentSigningParams", "buildSignedBackrunTx"],
     "runtime/builder-state-stream-trigger.ts": ["backrunSigningState"],
     "runtime/public-mempool-backrun-trigger.ts": ["backrunSigningState"],
     "runtime/mev-blocker-backrun-trigger.ts": ["backrunSigningState"],
@@ -86,6 +89,9 @@ export function executionBoundaryViolations(file: string, text: string): string[
   };
   const forbidden = new Set(["computeSubmissionFees", "planWethPayment", "selectOptimalWethBribeMode",
     "buildWethProfitGuardCalldata", "buildOptimalWethSweepCalldata", "signTransaction"]);
+  if (path !== "execution/execution-settlement.ts") {
+    forbidden.add("planExecutionPayment");
+  }
   if (path !== "execution/backrun-targets.ts") {
     forbidden.add("buildSignedBackrunTx");
   }

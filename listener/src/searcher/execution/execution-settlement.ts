@@ -3,6 +3,7 @@ import {
   BRIBE_WALLET_RESERVE,
   planExecutionPayment,
   type ExecutionPayment,
+  type WethPaymentPlan,
 } from "../../shared/submission-fees.js";
 import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
 import type { BundleSubmission } from "./bundle-router.js";
@@ -27,6 +28,7 @@ export interface SettleVerifiedExecutionInput {
 
 export interface SettledExecutionDecision {
   readonly payment: ExecutionPayment;
+  readonly wethPayment?: WethPaymentPlan;
   readonly bribeMode: BribePaymentMode;
   readonly totalGasUsed: bigint;
   readonly baseGasCostWei: bigint;
@@ -35,9 +37,13 @@ export interface SettledExecutionDecision {
   readonly maxPriorityFeePerGas: bigint;
 }
 
+export type VerifiedSettlementOutcome =
+  | { readonly ok: true; readonly decision: SettledExecutionDecision }
+  | { readonly ok: false; readonly reason: "wallet_balance_unavailable" | "no_affordable_payment" };
+
 /**
  * Single production settlement decision entry point shared across all execution lanes
- * (BlockScan, Backrun, State-Stream, and Claim).
+ * (BlockScan, Backrun, State-Stream, Claim, and multi-block target repricing).
  *
  * Delegates payment selection, 0x08/0x10/0x12 gas accounting, wallet reserve floor
  * enforcement, and minimum net profit gating strictly to `planExecutionPayment`.
@@ -45,10 +51,13 @@ export interface SettledExecutionDecision {
 export function settleVerifiedExecution(
   input: SettleVerifiedExecutionInput,
 ): SettledExecutionDecision | null {
+  if (input.walletFloorWei !== undefined && input.walletFloorWei < 0n) {
+    return null;
+  }
   const effectiveWalletFloor =
     input.walletFloorWei !== undefined && input.walletFloorWei > BRIBE_WALLET_RESERVE
       ? input.walletFloorWei
-      : BRIBE_WALLET_RESERVE;
+      : input.walletFloorWei ?? BRIBE_WALLET_RESERVE;
   const payment = planExecutionPayment({
     profitToken: input.profitToken,
     rawSwapGasUsed: input.rawSwapGasUsed,
@@ -69,6 +78,7 @@ export function settleVerifiedExecution(
   if (!payment) return null;
   return Object.freeze({
     payment,
+    ...(payment.wethPayment ? { wethPayment: payment.wethPayment } : {}),
     bribeMode: payment.bribeMode,
     totalGasUsed: payment.totalGasUsed,
     baseGasCostWei: payment.baseGasCostWei,
@@ -76,6 +86,28 @@ export function settleVerifiedExecution(
     expectedNetProfitWei: payment.expectedNetProfitWei,
     maxPriorityFeePerGas: payment.maxPriorityFeePerGas,
   });
+}
+
+/**
+ * Unified settlement gate with explicit rejection taxonomy (`wallet_balance_unavailable` vs
+ * `no_affordable_payment`) shared by BlockScan and Backrun final-decision handlers.
+ */
+export function evaluateVerifiedSettlement(
+  input: Omit<SettleVerifiedExecutionInput, "walletBalance"> & {
+    readonly walletBalance: bigint | undefined;
+  },
+): VerifiedSettlementOutcome {
+  if (input.walletBalance === undefined) {
+    return Object.freeze({ ok: false, reason: "wallet_balance_unavailable" });
+  }
+  const decision = settleVerifiedExecution({
+    ...input,
+    walletBalance: input.walletBalance,
+  });
+  if (!decision) {
+    return Object.freeze({ ok: false, reason: "no_affordable_payment" });
+  }
+  return Object.freeze({ ok: true, decision });
 }
 
 export function buildSettledBundleSubmission(input: {

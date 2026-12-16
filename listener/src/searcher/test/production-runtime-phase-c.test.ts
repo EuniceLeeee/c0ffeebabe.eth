@@ -22,6 +22,7 @@ import {
 import {
   collectAndValidateReplayOverrides,
   createRuntimeEnvironment,
+  negotiateReleaseCliArgs,
   parseReplayExecutionMode,
   parseRuntimeCodeSourceMode,
 } from "../runtime/runtime-environment.js";
@@ -162,6 +163,44 @@ test("Phase C: resolveRuntimeCodeRoot validates Workspace vs Sealed Release runt
     assert.equal(resolved.releaseDir, validRelease);
     assert.equal(resolved.releaseCommit, "1234567890abcdef1234567890abcdef12345678");
     assert.equal(resolved.replayCliPath, join(relListener, "src", "searcher", "live-dryrun-replay-cli.ts"));
+
+    // Legacy ef3587cc-style CLI negotiation strips unsupported flags & fails closed on --state-stream-replay-file.
+    const legacyCliPath = join(tmp, "legacy-cli.ts");
+    writeFileSync(legacyCliPath, 'parseArgs({ options: { "target-block": { type: "string" } } });\n');
+    const negLegacy = negotiateReleaseCliArgs(legacyCliPath, [
+      "--target-block",
+      "26640805",
+      "--runtime-source",
+      "release",
+      "--release-dir",
+      validRelease,
+      "--replay-mode=production",
+    ]);
+    assert.deepEqual(negLegacy.args, ["--target-block", "26640805"]);
+    assert.deepEqual(negLegacy.strippedFlags, ["--runtime-source", "--release-dir", "--replay-mode"]);
+    assert.equal(negLegacy.delegatedEnv.SEARCHER_DELEGATED_REPLAY_MODE, "production");
+    assert.throws(
+      () =>
+        negotiateReleaseCliArgs(legacyCliPath, [
+          "--target-block",
+          "26640805",
+          "--state-stream-replay-file",
+          "/tmp/snap.jsonl",
+        ]),
+      /does not support --state-stream-replay-file/,
+    );
+
+    // Modern CLI keeps all flags intact.
+    const negModern = negotiateReleaseCliArgs(ws.replayCliPath, [
+      "--target-block",
+      "26640805",
+      "--runtime-source",
+      "release",
+      "--replay-mode",
+      "production",
+    ]);
+    assert.deepEqual(negModern.strippedFlags, []);
+    assert.equal(negModern.args.length, 6);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -428,9 +467,65 @@ test("Phase C: replayHistoricalStateStream fails closed on missing snapshots/mis
     assert.equal(res.wavesDispatched, 2);
     assert.equal(res.bestGrossWei, "6200000000000000");
     assert.equal(Number(res.runnerMetrics.preEvalExpiredDropped ?? 0), 1);
+    assert.equal(res.virtualEventTimeRange.firstReceivedAtMs, baseNowMs);
+    assert.equal(res.virtualEventTimeRange.lastEventAtMs, baseNowMs + 900);
+    assert(res.wallElapsedMs >= 0 && res.wallElapsedMs < 5_000, "monotonic wallElapsedMs must be separated from virtual timestamps");
     assert(
       res.waveDispositions.some((d) => d.disposition === "dry_run_logged"),
       "dry-run BuilderBundleExecutor must log accepted waves",
+    );
+
+    // 4) Multi-line JSONL parsing (every line starts with '{') must work cleanly & report exact line numbers on corruption.
+    const jsonlPath = join(tmp, "bundle.jsonl");
+    const jsonlLines = bundle.frames.map((f, i) =>
+      JSON.stringify({
+        ...(i === 0 ? { parentBlock, parentBlockHash: parentHash, parentTimestampSec: parentTsSec, streamName: "bombora" } : {}),
+        ...f,
+      }),
+    );
+    writeFileSync(jsonlPath, jsonlLines.join("\n") + "\n");
+    const parsedJsonl = parseHistoricalStateStreamReplayFile(jsonlPath);
+    assert.equal(parsedJsonl.frames.length, 4);
+    assert.equal(parsedJsonl.parentBlock, parentBlock);
+    assert.equal(parsedJsonl.parentBlockHash, parentHash);
+
+    const corruptJsonlPath = join(tmp, "corrupt.jsonl");
+    writeFileSync(corruptJsonlPath, jsonlLines[0] + "\n{broken-json\n");
+    assert.throws(
+      () => parseHistoricalStateStreamReplayFile(corruptJsonlPath),
+      /State-Stream JSONL syntax error at .*:2:/,
+    );
+
+    // 5) replayMode === "production" defaults requireTrustedMetadataForWave = true and drops untrusted frames.
+    const untrustedBundle: HistoricalStateStreamReplayBundle = {
+      schema: "state-stream-replay-bundle/v1",
+      parentBlock,
+      parentBlockHash: parentHash,
+      streamName: "bombora",
+      frames: [
+        {
+          seq: 10,
+          targetBlock,
+          hasTrustedMetadata: false,
+          receivedAtMs: baseNowMs,
+          earliestExpiresAtMs: baseNowMs + 600,
+          mergedStateDiff: {
+            "0x1111111111111111111111111111111111111111": {
+              stateDiff: { [`0x${"01".repeat(32)}`]: `0x${"0d".repeat(32)}` },
+            },
+          },
+        },
+      ],
+    };
+    const untrustedProdRes = await replayHistoricalStateStream({
+      bundle: untrustedBundle,
+      victimRuntime: mockVictimRuntime,
+      replayMode: "production",
+    });
+    assert.equal(untrustedProdRes.wavesDispatched, 0, "production replay must drop untrusted metadata waves");
+    assert(
+      untrustedProdRes.wavesDropped.some((d) => d.reason === "untrusted_live_metadata"),
+      `expected untrusted_live_metadata drop, got ${JSON.stringify(untrustedProdRes.wavesDropped)}`,
     );
   } finally {
     rmSync(tmp, { recursive: true, force: true });

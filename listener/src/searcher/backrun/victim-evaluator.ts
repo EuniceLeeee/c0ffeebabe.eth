@@ -11,10 +11,10 @@ import { ADDR } from "../../shared/constants/addresses.js";
 import { prepareGzipJsonRpcFetchInit } from "../../shared/rpc/gzip-json-rpc-provider.js";
 import {
   encodeWethPayment,
-  planExecutionPayment,
   type WethPaymentPlan,
   type ExecutionPaymentInput,
 } from "../../shared/submission-fees.js";
+import { settleVerifiedExecution } from "../execution/execution-settlement.js";
 import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
 import { BlockScanSimRejectCache } from "../blockscan-sim-reject-cache.js";
 import { nextBlockBaseFee } from "../ev-evaluator.js";
@@ -2306,7 +2306,7 @@ export class VictimOverlayEvaluator {
               nativeSweepSupported: nativeSweep, fastV3SweepSupported: fastV3Sweep,
               bribeBps: this.bribeBps, walletFloorWei: this.opts.walletFloorWei,
             };
-            const selected = planExecutionPayment(paymentInput);
+            const selected = settleVerifiedExecution(paymentInput);
             if (!selected) return { failedOutcome: "net_profit_below_threshold" };
             const sweep = selected.wethPayment
               ? encodeWethPayment(selected.wethPayment, compiler.executorAddress, compiler.ownerAddress)
@@ -2347,7 +2347,7 @@ export class VictimOverlayEvaluator {
               executeCalldataHex: candidate.trial.executeCalldataHex, preWethBalance: candidate.preProfitTokenBalance,
               allowPriorityFeeAutoSelect: false, useRawEntry: compiler.preferRawEntry,
             };
-            const estimated = planExecutionPayment({
+            const estimated = settleVerifiedExecution({
               ...paymentInput, rawSwapGasUsed: candidate.gasUsed + 21_000n, grossProfitWeth: candidate.grossProfitWeth,
             });
             if (!estimated) return { failedOutcome: "net_profit_below_threshold" };
@@ -2609,7 +2609,7 @@ export class VictimOverlayEvaluator {
             const tokenPaymentInput = Object.freeze({
               ...paymentInput, rawSwapGasUsed: actualGasUsed, grossProfitWeth: actualGrossWeth,
             });
-            const actualPayment = planExecutionPayment(tokenPaymentInput);
+            const actualPayment = settleVerifiedExecution(tokenPaymentInput);
             if (!actualPayment) return { failedOutcome: "net_profit_below_threshold" };
             const { coinbaseBidWei: appliedBid, expectedNetProfitWei: actualNetWeth } = actualPayment;
             return {

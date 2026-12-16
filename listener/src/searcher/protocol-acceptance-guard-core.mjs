@@ -428,6 +428,7 @@ export function diffAcceptanceWork({
   refreshIntervalBlocks = ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
   onlyActive = false,
   environment = process.env,
+  listenerSrcRoot = undefined,
 }) {
   assert(Number.isSafeInteger(currentHead) && currentHead > 0, "invalid currentHead");
   const families = discoverAdaptedSelectorFamilies(venuesRoot, environment);
@@ -457,11 +458,24 @@ export function diffAcceptanceWork({
       pricingChangedSelectors.push(family.selector);
     }
   }
+  const currentCapabilityFingerprints =
+    listenerSrcRoot !== undefined || receipt?.capabilityFingerprints !== undefined
+      ? computeAcceptanceCapabilityFingerprints(listenerSrcRoot)
+      : undefined;
+  const capabilityInvalidation =
+    currentCapabilityFingerprints !== undefined
+      ? classifyAcceptanceInvalidationScope(
+          receipt?.capabilityFingerprints ?? null,
+          currentCapabilityFingerprints,
+        )
+      : undefined;
   return Object.freeze({
     tablesStale,
     staleOrChangedSelectors: Object.freeze(staleOrChangedSelectors),
     discoveryChangedSelectors: Object.freeze(discoveryChangedSelectors),
     pricingChangedSelectors: Object.freeze(pricingChangedSelectors),
+    ...(currentCapabilityFingerprints ? { capabilityFingerprints: currentCapabilityFingerprints } : {}),
+    ...(capabilityInvalidation ? { capabilityInvalidation } : {}),
   });
 }
 
@@ -957,12 +971,20 @@ const CAPABILITY_SEED_FILES = Object.freeze({
     "searcher/blockscan-touched-state.ts",
     "searcher/backrun/victim-touch.ts",
     "searcher/parquet-edge-touch-bindings.ts",
+    "searcher/pool-leg-refresh.ts",
+    "searcher/runtime/backrun-victim-runtime.ts",
   ]),
   pricing: Object.freeze([
     "searcher/live-sql-pricing-admission.ts",
     "searcher/blockscan-effective-mid.ts",
     "searcher/sql-startup-price-input.ts",
     "searcher/sql-startup-price-sessions.ts",
+  ]),
+  evidence: Object.freeze([
+    "searcher/orderflow/observed-orderflow-journal.ts",
+    "searcher/live-run-victim-selector.ts",
+    "searcher/runtime/live-snapshot-client.ts",
+    "searcher/backrun/state-stream-historical-replay.ts",
   ]),
 });
 
@@ -995,11 +1017,19 @@ const CAPABILITY_ALLOWED_TRANSITIVE_PREFIXES = Object.freeze({
     "searcher/blockscan-touched-state",
     "searcher/backrun/victim-touch",
     "searcher/parquet-edge-touch-bindings",
+    "searcher/pool-leg-refresh",
+    "searcher/runtime/backrun-victim-runtime",
   ]),
   pricing: Object.freeze([
     "searcher/live-sql-pricing-admission",
     "searcher/blockscan-effective-mid",
     "searcher/sql-startup-price-",
+  ]),
+  evidence: Object.freeze([
+    "searcher/orderflow/observed-orderflow-journal",
+    "searcher/live-run-victim-selector",
+    "searcher/runtime/live-snapshot-client",
+    "searcher/backrun/state-stream-historical-replay",
   ]),
 });
 
@@ -1138,6 +1168,14 @@ const CAPABILITY_INVALIDATION_RULES = Object.freeze({
     gates: Object.freeze(["gate2-pricing"]),
     tests: Object.freeze(["src/searcher/test/protocol-acceptance-test.ts"]),
     fullFamilyReacceptance: true,
+  }),
+  evidence: Object.freeze({
+    gates: Object.freeze(["evidence-parity"]),
+    tests: Object.freeze([
+      "src/searcher/test/production-runtime-phase-c.test.ts",
+      "src/searcher/test/orderflow-dual-column-replay.test.ts",
+    ]),
+    fullFamilyReacceptance: false,
   }),
 });
 

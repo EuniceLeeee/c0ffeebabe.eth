@@ -243,16 +243,26 @@ function checkLiveTestSingleSourceParity(failures: string[]): void {
       ],
     },
     {
-      sharedModule: "src/searcher/runtime/live-blockscan-runtime.ts",
+      sharedModule: "src/searcher/production-runtime.ts",
       consumers: [
         {
           role: "live",
           path: resolve("src/searcher/main.ts"),
-          needle: "assembleLiveBlockScanRuntime",
+          needle: "createProductionRuntime",
         },
         {
           role: "live",
           path: resolve("src/searcher/live-dryrun-replay-cli.ts"),
+          needle: "createProductionRuntime",
+        },
+      ],
+    },
+    {
+      sharedModule: "src/searcher/runtime/live-blockscan-runtime.ts",
+      consumers: [
+        {
+          role: "live",
+          path: resolve("src/searcher/production-runtime.ts"),
           needle: "assembleLiveBlockScanRuntime",
         },
         {

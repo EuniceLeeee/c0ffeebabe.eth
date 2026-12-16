@@ -25,8 +25,8 @@ import {
   rawExecutionEntryEnabled,
 } from "../../shared/executor/botvm-executor.js";
 import {
-  planExecutionPayment,
-} from "../../shared/submission-fees.js";
+  evaluateVerifiedSettlement,
+} from "../execution/execution-settlement.js";
 import {
   resolveProfitMode,
   validatePositiveGrossProfitMode,
@@ -2195,8 +2195,8 @@ export async function maybeSubmitBlockScanAtomic(params: {
       initial.feeStateAvailable && initial.gasMeasurementAvailable && initial.valuationAvailable &&
       initial.expectedProfitEth > 0n && initial.maxBaseFeePerGas > 0n && sim.gasUsed > 0n &&
       (!!params.walletAddress || !config.dryRun);
-    const payment = comparePayments && walletBalanceWei !== undefined
-      ? planExecutionPayment({
+    const settlementOutcome = comparePayments
+      ? evaluateVerifiedSettlement({
           profitToken: resolved.profitToken,
           simulatedProfitWeth: sim.netProfit,
           rawSwapGasUsed: sim.gasUsed,
@@ -2211,11 +2211,17 @@ export async function maybeSubmitBlockScanAtomic(params: {
           nativeSweepSupported: Boolean(config.nativeCoinbaseSweep),
           fastV3SweepSupported: useFastV3Sweep,
           bribeBps: BigInt(config.bribeBps),
-        }) : null;
+        })
+      : null;
+    const payment = settlementOutcome?.ok ? settlementOutcome.decision : null;
     const wethPayment = payment?.wethPayment;
     if (payment) selectedProfitMode = "positive-ev";
     const paymentUnavailable = comparePayments && !payment &&
       (walletBalanceWei === undefined || selectedProfitMode === "positive-ev");
+    const paymentUnavailableDetail =
+      settlementOutcome && !settlementOutcome.ok && settlementOutcome.reason === "wallet_balance_unavailable"
+        ? "pinned wallet balance unavailable"
+        : "no affordable payment";
     const effectiveBribeMode = payment?.bribeMode ?? defaultPaymentMode;
     const ev = payment ? {
       ...initial,
@@ -2253,8 +2259,7 @@ export async function maybeSubmitBlockScanAtomic(params: {
     const { gasUnits, gasCostEth, bidEth, netEvWei } = ev;
     if (paymentUnavailable) {
       recordAuditEv({ executionStatus: "pass", decision: "reject", reason: "below_ev_gate" });
-      drop(targetBlock, "submit_gate", "below_ev_gate",
-        walletBalanceWei === undefined ? "pinned wallet balance unavailable" : "no affordable payment");
+      drop(targetBlock, "submit_gate", "below_ev_gate", paymentUnavailableDetail);
       return finish("below_ev_gate");
     }
     recordAuditEv({

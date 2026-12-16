@@ -55,8 +55,10 @@ import {
   type OrderflowTxSource,
   type OrderflowVisibilityStatus,
 } from "./orderflow/observed-orderflow-journal.js";
+import type { ProductionRuntime } from "./production-runtime.js";
 import {
   collectAndValidateReplayOverrides,
+  negotiateReleaseCliArgs,
   parseReplayExecutionMode,
   parseRuntimeCodeSourceMode,
   resolveRuntimeCodeRoot,
@@ -3446,14 +3448,16 @@ async function main(): Promise<void> {
     resolve(resolvedCodeRoot.listenerRoot) !== resolve(listenerRoot) &&
     process.env.SEARCHER_RELEASE_RUNTIME_DELEGATED !== "1"
   ) {
+    const negotiated = negotiateReleaseCliArgs(resolvedCodeRoot.replayCliPath, process.argv.slice(2));
     const child = spawn(
       process.execPath,
-      ["--import", "tsx", resolvedCodeRoot.replayCliPath, ...process.argv.slice(2)],
+      ["--import", "tsx", resolvedCodeRoot.replayCliPath, ...negotiated.args],
       {
         cwd: resolvedCodeRoot.listenerRoot,
         stdio: "inherit",
         env: {
           ...process.env,
+          ...negotiated.delegatedEnv,
           SEARCHER_RELEASE_RUNTIME_DELEGATED: "1",
         },
       },
@@ -3725,7 +3729,9 @@ async function main(): Promise<void> {
       SHARED_READY_WINDOW_BLOCKS,
     },
     {
-      assembleLiveBlockScanRuntime,
+      createProductionRuntime,
+    },
+    {
       assertIsolatedRuntimeDirs,
       computeLiveEngineIdentity,
       resolveBlockScanAtomicPolicy,
@@ -3754,6 +3760,7 @@ async function main(): Promise<void> {
     import("./rpc-throttle-guard.js"),
     import("./venues/selector-program-bindings.js"),
     import("./runtime/sql-ready-builder.js"),
+    import("./production-runtime.js"),
     import("./runtime/live-blockscan-runtime.js"),
     import("./runtime/live-snapshot-client.js"),
   ]);
@@ -4515,7 +4522,8 @@ async function main(): Promise<void> {
       },
     });
 
-    let runtime: Awaited<ReturnType<typeof assembleLiveBlockScanRuntime>> | undefined;
+    let productionRuntime: ProductionRuntime | undefined;
+    let runtime: ProductionRuntime["blockScanRuntime"] | undefined;
     let closeHistoricalRpc: (() => void) | undefined;
     try {
       await prepareContinuationSeedState();
@@ -4528,32 +4536,44 @@ async function main(): Promise<void> {
         const discoveryAnchor = resolveDiscoveryAnchorBlock();
         process.env.SEARCHER_DISCOVERY_TO_BLOCK = String(discoveryAnchor);
         try {
-          runtime = await assembleLiveBlockScanRuntime({
-            env: process.env,
-            dirs,
-            provider,
-            rpcUrl,
-            botvmAddress,
-            walletAddress: wallet.address,
-            defaultGasUsed,
-            atomicPolicy,
-            profitTokenValuation,
-            sharedPlanner,
-            bundleRouter,
-            submissionCoordinator,
-            eventContext,
-            runtimeAbort,
-            requestRuntimeStop,
-            onSimulationFatal: (reason) => requestRuntimeStop.fatal(reason),
-            isShuttingDown: () => shuttingDown,
-            discoveryAnchorBlock: discoveryAnchor,
-            allowDiscoveryWindowAfterAnchor: !strictCutoff,
-            historicalReadOnly: true,
-            dryRunRecordOnly: true,
-            ...(refreshSelectors.size > 0
-              ? { forceRefreshSelectors: refreshSelectors }
-              : {}),
+          productionRuntime = await createProductionRuntime({
+            provenance: Object.freeze({
+              hostKind: "replay",
+              sourceMode: replayProvenance.sourceMode,
+              codeRoot: replayProvenance.codeRoot,
+              ...(replayProvenance.releaseDir ? { releaseDir: replayProvenance.releaseDir } : {}),
+              ...(runtimeCommit ? { commit: runtimeCommit } : {}),
+              replayMode: replayProvenance.replayMode,
+              diagnosticOverrides: replayProvenance.diagnosticOverrides,
+            }),
+            blockScan: {
+              env: process.env,
+              dirs,
+              provider,
+              rpcUrl,
+              botvmAddress,
+              walletAddress: wallet.address,
+              defaultGasUsed,
+              atomicPolicy,
+              profitTokenValuation,
+              sharedPlanner,
+              bundleRouter,
+              submissionCoordinator,
+              eventContext,
+              runtimeAbort,
+              requestRuntimeStop,
+              onSimulationFatal: (reason) => requestRuntimeStop.fatal(reason),
+              isShuttingDown: () => shuttingDown,
+              discoveryAnchorBlock: discoveryAnchor,
+              allowDiscoveryWindowAfterAnchor: !strictCutoff,
+              historicalReadOnly: true,
+              dryRunRecordOnly: true,
+              ...(refreshSelectors.size > 0
+                ? { forceRefreshSelectors: refreshSelectors }
+                : {}),
+            },
           });
+          runtime = productionRuntime.blockScanRuntime;
 
           if (codeOverride === "0") {
             const pinned = await readReplayExecutorCode(upstreamRpcUrl, botvmAddress, anchorBlock);
@@ -4586,7 +4606,8 @@ async function main(): Promise<void> {
           if (!runtimeAbort.signal.aborted) {
             runtimeAbort.abort(warmErr instanceof Error ? warmErr : new Error(warmMsg));
           }
-          await runtime?.shutdown().catch(() => {});
+          await productionRuntime?.shutdown().catch(() => {});
+          productionRuntime = undefined;
           runtime = undefined;
           await rm(join(sharedLiveStateDir!, "continuation"), { recursive: true, force: true });
           await rm(continuationDir, { recursive: true, force: true });
@@ -4688,19 +4709,15 @@ async function main(): Promise<void> {
       }
 
       if (stateStreamReplayFile !== undefined) {
-        assert(runtime, "state-stream replay requires a warmed runtime");
-        const {
-          parseHistoricalStateStreamReplayFile,
-          replayHistoricalStateStream,
-        } = await import("./backrun/state-stream-historical-replay.js");
-        const { createBackrunVictimRuntime } = await import("./runtime/backrun-victim-runtime.js");
+        assert(productionRuntime && runtime, "state-stream replay requires a warmed runtime");
+        const { parseHistoricalStateStreamReplayFile } = await import("./backrun/state-stream-historical-replay.js");
+        const { DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS } = await import("./runtime/builder-state-stream-trigger.js");
         const bundle = parseHistoricalStateStreamReplayFile(stateStreamReplayFile);
         const evalBudgetMs =
           replayMode === "production"
-            ? runtime.executionCore.backrun.evalBudgetMs
-            : explicitBackrunEvalBudgetMs ?? runtime.executionCore.backrun.evalBudgetMs;
-        const victimRuntime = await createBackrunVictimRuntime({
-          runtime,
+            ? DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS
+            : explicitBackrunEvalBudgetMs ?? DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS;
+        await productionRuntime.ensureBackrunRuntime({
           provider,
           rpcUrl,
           executorAddress: botvmAddress,
@@ -4709,56 +4726,40 @@ async function main(): Promise<void> {
           evalBudgetMs,
           log: (line) => console.log(`[searcher/replay-live] state-stream ${redactSecrets(line, rpcUrl)}`),
         });
-        try {
-          await victimRuntime.ready();
-          await victimRuntime.settled();
-          const stateStreamShadowLogPath = join(logsDir, "state-stream-replay-shadow.jsonl");
-          const result = await replayHistoricalStateStream({
-            bundle,
-            victimRuntime,
-            evalTimeoutMs: evalBudgetMs,
-            minNetProfitWei: runtime.executionCore.backrun.minNetProfitWei,
-            protectedAddresses: [wallet.address, botvmAddress],
-            resolveEdgeForStandingGuard: (id) => {
-              const te = victimRuntime.graph.getEdge(id)?.tokenEdge;
-              return te
-                ? {
-                    leavesStandingPosition: te.leavesStandingPosition,
-                    slotKind: te.slotKind,
-                    protocolAction: te.protocolAction,
-                  }
-                : { leavesStandingPosition: true };
-            },
-            shadowLogPath: stateStreamShadowLogPath,
-            onLog: (line) => console.log(`[searcher/replay-live] state-stream ${redactSecrets(line, rpcUrl)}`),
-          });
-          const summary = {
-            ...result,
-            replayProvenance,
-            runDir,
-            anchorBlock,
-            stateStreamReplayFile,
-            stateStreamShadowLogPath,
-          };
-          const summaryPath = join(logsDir, "state-stream-replay-summary.json");
-          await writeFile(summaryPath, serializeBigIntJson(summary, 2) + "\n", { mode: 0o600 });
-          console.log(
-            `[searcher/replay-live] ${serializeBigIntJson({
-              phase: "finished",
-              mode: "state-stream",
-              replayMode,
-              summaryPath,
-              replayable: result.replayable,
-              refusalReason: result.refusalReason,
-              framesEvaluated: result.framesEvaluated,
-              wavesDispatched: result.wavesDispatched,
-              bestGrossWei: result.bestGrossWei,
-              bestNetWei: result.bestNetWei,
-            })}`,
-          );
-        } finally {
-          await victimRuntime.shutdown();
-        }
+        const stateStreamShadowLogPath = join(logsDir, "state-stream-replay-shadow.jsonl");
+        const result = await productionRuntime.replayStateStream({
+          bundle,
+          replayMode,
+          evalTimeoutMs: evalBudgetMs,
+          minNetProfitWei: runtime.executionCore.backrun.minNetProfitWei,
+          requireTrustedMetadataForWave: replayMode === "production",
+          shadowLogPath: stateStreamShadowLogPath,
+          onLog: (line) => console.log(`[searcher/replay-live] state-stream ${redactSecrets(line, rpcUrl)}`),
+        });
+        const summary = {
+          ...result,
+          replayProvenance,
+          runDir,
+          anchorBlock,
+          stateStreamReplayFile,
+          stateStreamShadowLogPath,
+        };
+        const summaryPath = join(logsDir, "state-stream-replay-summary.json");
+        await writeFile(summaryPath, serializeBigIntJson(summary, 2) + "\n", { mode: 0o600 });
+        console.log(
+          `[searcher/replay-live] ${serializeBigIntJson({
+            phase: "finished",
+            mode: "state-stream",
+            replayMode,
+            summaryPath,
+            replayable: result.replayable,
+            refusalReason: result.refusalReason,
+            framesEvaluated: result.framesEvaluated,
+            wavesDispatched: result.wavesDispatched,
+            bestGrossWei: result.bestGrossWei,
+            bestNetWei: result.bestNetWei,
+          })}`,
+        );
         return;
       }
 
@@ -4769,12 +4770,12 @@ async function main(): Promise<void> {
             ? runtime!.executionCore.backrun.evalBudgetMs
             : explicitBackrunEvalBudgetMs ?? 20000;
         assert(Number.isSafeInteger(evalBudgetMs) && evalBudgetMs > 0, "--backrun-eval-budget-ms must be a positive integer");
-        assert(runtime, "backrun replay requires a warmed runtime");
+        assert(productionRuntime && runtime, "backrun replay requires a warmed runtime");
         // Dynamic import: like every runtime module here, only after env isolation is sealed.
-        const { createBackrunVictimRuntime, loadHistoricalVictim } = await import("./runtime/backrun-victim-runtime.js");
+        const { loadHistoricalVictim } = await import("./runtime/backrun-victim-runtime.js");
         const { BuilderBundleExecutor } = await import("./execution/builder-bundle-channel.js");
         const { serializeBackrunTxToRawHex } = await import("./orderflow/public-mempool-source.js");
-        let victimRuntimeRef: Awaited<ReturnType<typeof createBackrunVictimRuntime>> | undefined;
+        let victimRuntimeRef: Awaited<ReturnType<ProductionRuntime["ensureBackrunRuntime"]>> | undefined;
         let victimRawSignedTx: string | undefined;
         const builderShadowLogPath = join(logsDir, "backrun-builder-shadow.jsonl");
         const builderExecutor =
@@ -4782,7 +4783,12 @@ async function main(): Promise<void> {
             ? new BuilderBundleExecutor({
                 dryRun: true,
                 targetBlockSpan: 1,
-                minNetProfitWei: runtime.claimEnabled ? 1n : runtime.executionCore.backrun.minNetProfitWei,
+                minNetProfitWei:
+                  replayMode === "production"
+                    ? runtime.executionCore.backrun.minNetProfitWei
+                    : runtime.claimEnabled
+                      ? 1n
+                      : runtime.executionCore.backrun.minNetProfitWei,
                 shadowLogPath: builderShadowLogPath,
                 resolveEdgeForStandingGuard: (id) => {
                   const te = victimRuntimeRef?.graph.getEdge(id)?.tokenEdge;
@@ -4803,9 +4809,8 @@ async function main(): Promise<void> {
         const victim = await loadHistoricalVictim(historyRpc, backrunVictimTx);
         const historicalReplay = await startHistoricalVictimRpc(historyRpc, victim, backrunIgnoreBlockPrefix);
         closeHistoricalRpc = historicalReplay.close;
-        const victimRuntime = await createBackrunVictimRuntime({
+        const victimRuntime = await productionRuntime.ensureBackrunRuntime({
           historicalReplay,
-          runtime,
           provider,
           rpcUrl,
           executorAddress: botvmAddress,
@@ -4917,9 +4922,12 @@ async function main(): Promise<void> {
       }
 
       if (replayObservedVictims) {
-        const evalBudgetMs = Number(values["backrun-eval-budget-ms"] ?? "20000");
+        assert(productionRuntime && runtime, "observed-victims replay requires a warmed runtime");
+        const evalBudgetMs =
+          replayMode === "production"
+            ? runtime.executionCore.backrun.evalBudgetMs
+            : explicitBackrunEvalBudgetMs ?? 20000;
         assert(Number.isSafeInteger(evalBudgetMs) && evalBudgetMs > 0, "--backrun-eval-budget-ms must be a positive integer");
-        assert(runtime, "observed-victims replay requires a warmed runtime");
         const orderflowWinFile = join(stateDir, "orderflow", "window.bin");
         const winRecords = readOrderflowWindowFile(orderflowWinFile);
         const winIdx = indexOrderflowWindowRecords(winRecords);
@@ -4949,9 +4957,8 @@ async function main(): Promise<void> {
           consumedTxHashes,
         });
 
-        const { createBackrunVictimRuntime, pendingTxFromRpc } = await import("./runtime/backrun-victim-runtime.js");
-        const victimRuntime = await createBackrunVictimRuntime({
-          runtime,
+        const { pendingTxFromRpc } = await import("./runtime/backrun-victim-runtime.js");
+        const victimRuntime = await productionRuntime.ensureBackrunRuntime({
           provider,
           rpcUrl,
           executorAddress: botvmAddress,
@@ -5152,7 +5159,7 @@ async function main(): Promise<void> {
       const keepAlive = setInterval(() => {}, 60_000);
       try {
         closeHistoricalRpc?.();
-        await runtime?.shutdown();
+        await productionRuntime?.shutdown();
         provider.destroy();
       } finally {
         clearInterval(keepAlive);

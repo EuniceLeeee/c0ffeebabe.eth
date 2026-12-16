@@ -128,6 +128,7 @@ export interface ProtocolAcceptanceReceipt {
   readonly touchBindings?: TouchBindingsReceiptEntry;
   readonly claimBindings?: ClaimBindingsReceiptEntry;
   readonly claimTouchBindings?: ClaimTouchBindingsReceiptEntry;
+  readonly capabilityFingerprints?: AcceptanceCapabilityFingerprints;
   readonly families: Readonly<Record<string, FamilyAcceptanceRecord>>;
 }
 
@@ -155,11 +156,14 @@ export function diffAcceptanceWork(input: {
   readonly refreshIntervalBlocks?: number;
   readonly onlyActive?: boolean;
   readonly environment?: Readonly<Record<string, string | undefined>>;
+  readonly listenerSrcRoot?: string;
 }): {
   readonly tablesStale: boolean;
   readonly staleOrChangedSelectors: readonly string[];
   readonly discoveryChangedSelectors: readonly string[];
   readonly pricingChangedSelectors: readonly string[];
+  readonly capabilityFingerprints?: AcceptanceCapabilityFingerprints;
+  readonly capabilityInvalidation?: AcceptanceInvalidationScope;
 };
 export function assertProtocolAcceptanceLaunchReady(input: {
   readonly venuesRoot: string;
@@ -220,7 +224,8 @@ export type AcceptanceCapabilityName =
   | "settlement"
   | "sizing"
   | "touch"
-  | "pricing";
+  | "pricing"
+  | "evidence";
 
 export type AcceptanceInvalidatedGate =
   | "gate2-pricing"
@@ -229,7 +234,8 @@ export type AcceptanceInvalidatedGate =
   | "execution-parity"
   | "lowering-parity"
   | "settlement-parity"
-  | "sizing-parity";
+  | "sizing-parity"
+  | "evidence-parity";
 
 export interface AcceptanceCapabilityFingerprints {
   readonly schemaVersion: 1;

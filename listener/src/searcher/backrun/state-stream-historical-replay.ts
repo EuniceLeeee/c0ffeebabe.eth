@@ -25,6 +25,7 @@ import {
   BuilderBundleExecutor,
   type StateStreamWaveDispositionEvent,
 } from "../execution/builder-bundle-channel.js";
+import type { ReplayExecutionMode } from "../runtime/runtime-environment.js";
 import type { StandingGuardEdge } from "../standing-guard.js";
 import type { BackrunEvaluatedWave, BackrunEvaluationReport } from "./victim-evaluator.js";
 
@@ -98,6 +99,12 @@ export interface StateStreamHistoricalReplayResult {
   }[];
   readonly bestGrossWei: string;
   readonly bestNetWei: string;
+  /** Separate historical event clock bounds vs monotonic wall-clock execution duration. */
+  readonly virtualEventTimeRange: {
+    readonly firstReceivedAtMs: number | null;
+    readonly lastEventAtMs: number | null;
+  };
+  readonly wallElapsedMs: number;
   readonly runnerMetrics: Record<string, unknown>;
 }
 
@@ -212,9 +219,9 @@ export function normalizeHistoricalStateStreamSnapshot(
 }
 
 /**
- * Loads a recorded State-Stream snapshot replay file (JSON bundle or JSONL lines).
- * Fails closed on missing files or malformed frames so replay never claims State-Stream
- * reproduction without genuine snapshot evidence.
+ * Loads a recorded State-Stream snapshot replay file (single JSON bundle or multi-line JSONL).
+ * Distinguishes JSON bundle vs JSONL structurally (never by first character alone) and reports
+ * exact 1-based line numbers on corrupted JSONL frames.
  */
 export function parseHistoricalStateStreamReplayFile(filePath: string): HistoricalStateStreamReplayBundle {
   const resolved = resolve(filePath);
@@ -222,38 +229,58 @@ export function parseHistoricalStateStreamReplayFile(filePath: string): Historic
   const raw = readFileSync(resolved, "utf8").trim();
   assert(raw.length > 0, `State-Stream replay file is empty: ${resolved}`);
 
-  if (raw.startsWith("{")) {
-    const parsed = JSON.parse(raw) as Partial<HistoricalStateStreamReplayBundle>;
-    assert(
-      Number.isSafeInteger(parsed.parentBlock) && (parsed.parentBlock as number) > 0,
-      `State-Stream replay bundle missing valid parentBlock: ${resolved}`,
-    );
-    assert(
-      typeof parsed.parentBlockHash === "string" && /^0x[0-9a-fA-F]{64}$/.test(parsed.parentBlockHash),
-      `State-Stream replay bundle missing valid parentBlockHash: ${resolved}`,
-    );
-    assert(
-      Array.isArray(parsed.frames),
-      `State-Stream replay bundle missing frames array: ${resolved}`,
-    );
-    return Object.freeze({
-      schema: "state-stream-replay-bundle/v1",
-      parentBlock: parsed.parentBlock as number,
-      parentBlockHash: parsed.parentBlockHash.toLowerCase(),
-      ...(parsed.parentTimestampSec !== undefined ? { parentTimestampSec: parsed.parentTimestampSec } : {}),
-      streamName: typeof parsed.streamName === "string" && parsed.streamName.trim() ? parsed.streamName.trim() : "bombora",
-      frames: Object.freeze(parsed.frames),
-    });
+  let singleParsed: unknown = undefined;
+  let parsedAsSingleJson = false;
+  try {
+    singleParsed = JSON.parse(raw);
+    parsedAsSingleJson = true;
+  } catch {
+    parsedAsSingleJson = false;
   }
 
-  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (parsedAsSingleJson && singleParsed && typeof singleParsed === "object" && !Array.isArray(singleParsed)) {
+    const obj = singleParsed as Partial<HistoricalStateStreamReplayBundle> & Record<string, unknown>;
+    if (Array.isArray(obj.frames)) {
+      assert(
+        Number.isSafeInteger(obj.parentBlock) && (obj.parentBlock as number) > 0,
+        `State-Stream replay bundle missing valid parentBlock: ${resolved}`,
+      );
+      assert(
+        typeof obj.parentBlockHash === "string" && /^0x[0-9a-fA-F]{64}$/.test(obj.parentBlockHash),
+        `State-Stream replay bundle missing valid parentBlockHash: ${resolved}`,
+      );
+      return Object.freeze({
+        schema: "state-stream-replay-bundle/v1",
+        parentBlock: obj.parentBlock as number,
+        parentBlockHash: obj.parentBlockHash.toLowerCase(),
+        ...(obj.parentTimestampSec !== undefined ? { parentTimestampSec: obj.parentTimestampSec } : {}),
+        streamName: typeof obj.streamName === "string" && obj.streamName.trim() ? obj.streamName.trim() : "bombora",
+        frames: Object.freeze(obj.frames),
+      });
+    }
+  }
+
+  const rawLines = raw.split(/\r?\n/);
   const frames: HistoricalStateStreamFrameInput[] = [];
   let parentBlock = 0;
   let parentBlockHash = "";
   let parentTimestampSec: number | undefined;
   let streamName = "bombora";
-  for (const line of lines) {
-    const obj = JSON.parse(line) as Record<string, unknown>;
+  for (let idx = 0; idx < rawLines.length; idx++) {
+    const line = rawLines[idx]!.trim();
+    if (!line) continue;
+    let parsedLine: unknown;
+    try {
+      parsedLine = JSON.parse(line);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`State-Stream JSONL syntax error at ${resolved}:${idx + 1}: ${msg}`);
+    }
+    assert(
+      parsedLine && typeof parsedLine === "object" && !Array.isArray(parsedLine),
+      `State-Stream JSONL line ${idx + 1} must be a JSON object: ${resolved}`,
+    );
+    const obj = parsedLine as Record<string, unknown>;
     if (typeof obj.parentBlock === "number" && parentBlock === 0) parentBlock = obj.parentBlock;
     if (typeof obj.parentBlockHash === "string" && !parentBlockHash) parentBlockHash = obj.parentBlockHash.toLowerCase();
     if (typeof obj.parentTimestampSec === "number" && parentTimestampSec === undefined) {
@@ -264,7 +291,10 @@ export function parseHistoricalStateStreamReplayFile(filePath: string): Historic
       frames.push(obj as unknown as HistoricalStateStreamFrameInput);
     }
   }
-  assert(parentBlock > 0 && /^0x[0-9a-fA-F]{64}$/.test(parentBlockHash), `State-Stream JSONL missing parentBlock/parentBlockHash: ${resolved}`);
+  assert(
+    parentBlock > 0 && /^0x[0-9a-fA-F]{64}$/.test(parentBlockHash),
+    `State-Stream JSONL missing parentBlock/parentBlockHash: ${resolved}`,
+  );
   return Object.freeze({
     schema: "state-stream-replay-bundle/v1",
     parentBlock,
@@ -293,6 +323,7 @@ async function waitForRunnerIdle(runner: LatestWinsStateStreamRunner, maxSpins =
 export async function replayHistoricalStateStream(input: {
   readonly bundle: HistoricalStateStreamReplayBundle | null | undefined;
   readonly victimRuntime: StateStreamRunnerRuntimeLike;
+  readonly replayMode?: ReplayExecutionMode;
   readonly evalTimeoutMs?: number;
   readonly maxProbeEdges?: number;
   readonly slotCutoffGraceMs?: number;
@@ -306,6 +337,7 @@ export async function replayHistoricalStateStream(input: {
   readonly shadowLogPath?: string;
   readonly onLog?: (msg: string) => void;
 }): Promise<StateStreamHistoricalReplayResult> {
+  const wallStartMs = performance.now();
   const head = input.victimRuntime.currentHead();
   const baseStreamName = input.bundle?.streamName ?? "bombora";
   const parentBlock = input.bundle?.parentBlock ?? head?.number ?? 0;
@@ -329,6 +361,8 @@ export async function replayHistoricalStateStream(input: {
       reports: [],
       bestGrossWei: "0",
       bestNetWei: "0",
+      virtualEventTimeRange: Object.freeze({ firstReceivedAtMs: null, lastEventAtMs: null }),
+      wallElapsedMs: Math.round(performance.now() - wallStartMs),
       runnerMetrics: {},
     });
 
@@ -347,7 +381,10 @@ export async function replayHistoricalStateStream(input: {
     );
   }
 
-  let virtualNowMs = input.bundle.frames[0]!.receivedAtMs;
+  const firstReceivedAtMs = input.bundle.frames[0]!.receivedAtMs;
+  let virtualNowMs = firstReceivedAtMs;
+  const requireTrustedMetadata =
+    input.requireTrustedMetadataForWave ?? (input.replayMode === "production");
   const latestVenueDigests = new Map<string, { readonly digest: string; readonly expiresAtMs: number }>();
   let latestActiveSeq = -1;
   let latestWithdrawn = false;
@@ -419,7 +456,7 @@ export async function replayHistoricalStateStream(input: {
     maxProbeEdges: input.maxProbeEdges ?? DEFAULT_STATE_STREAM_MAX_PROBE_EDGES,
     slotCutoffGraceMs: input.slotCutoffGraceMs ?? DEFAULT_STATE_STREAM_SLOT_CUTOFF_GRACE_MS,
     nowMs: () => virtualNowMs,
-    requireTrustedMetadataForWave: input.requireTrustedMetadataForWave ?? false,
+    requireTrustedMetadataForWave: requireTrustedMetadata,
     checkQuoteSourceValid,
     onWaveDropped: (_wave, snap, reason) => {
       wavesDropped.push({ seq: snap.seq, reason });
@@ -541,6 +578,11 @@ export async function replayHistoricalStateStream(input: {
     reports: Object.freeze(reports),
     bestGrossWei: bestGrossWei.toString(),
     bestNetWei: bestNetWei.toString(),
+    virtualEventTimeRange: Object.freeze({
+      firstReceivedAtMs,
+      lastEventAtMs: virtualNowMs,
+    }),
+    wallElapsedMs: Math.round(performance.now() - wallStartMs),
     runnerMetrics: runner.metrics(),
   });
 }

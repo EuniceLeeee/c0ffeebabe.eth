@@ -172,6 +172,81 @@ export function resolveRuntimeCodeRoot(input: {
   });
 }
 
+export interface NegotiatedReleaseCliArgs {
+  readonly args: readonly string[];
+  readonly strippedFlags: readonly string[];
+  readonly delegatedEnv: Readonly<Record<string, string>>;
+  readonly supportsReplayMode: boolean;
+  readonly supportsRuntimeSource: boolean;
+  readonly supportsStateStreamReplay: boolean;
+}
+
+/**
+ * Inspects a target sealed release CLI source before spawning it so newly introduced
+ * launcher/replay flags (`--runtime-source`, `--release-dir`, `--replay-mode`) are never
+ * forwarded blindly to older releases (e.g. `ef3587cc`) whose `parseArgs` rejects unknown flags.
+ * Fails closed if `--state-stream-replay-file` is requested against a release that lacks it.
+ */
+export function negotiateReleaseCliArgs(
+  targetReplayCliPath: string,
+  rawArgs: readonly string[],
+): NegotiatedReleaseCliArgs {
+  const cliText = existsSync(targetReplayCliPath) ? readFileSync(targetReplayCliPath, "utf8") : "";
+  const supportsReplayMode = /["']replay-mode["']/.test(cliText);
+  const supportsRuntimeSource = /["']runtime-source["']/.test(cliText);
+  const supportsReleaseDir = /["']release-dir["']/.test(cliText);
+  const supportsStateStreamReplay = /["']state-stream-replay-file["']/.test(cliText);
+
+  const args: string[] = [];
+  const strippedFlags: string[] = [];
+  const delegatedEnv: Record<string, string> = {};
+
+  const shouldStripFlag = (flagName: string): boolean => {
+    if (flagName === "--runtime-source") return !supportsRuntimeSource;
+    if (flagName === "--release-dir") return !supportsReleaseDir;
+    if (flagName === "--replay-mode") return !supportsReplayMode;
+    return false;
+  };
+
+  for (let i = 0; i < rawArgs.length; i++) {
+    const tok = rawArgs[i]!;
+    if (tok === "--state-stream-replay-file" || tok.startsWith("--state-stream-replay-file=")) {
+      if (!supportsStateStreamReplay) {
+        throw new Error(
+          `Target sealed release CLI (${targetReplayCliPath}) does not support --state-stream-replay-file`,
+        );
+      }
+      args.push(tok);
+      if (tok === "--state-stream-replay-file" && i + 1 < rawArgs.length) {
+        args.push(rawArgs[++i]!);
+      }
+      continue;
+    }
+
+    const eqIdx = tok.indexOf("=");
+    const flagName = eqIdx > 0 ? tok.slice(0, eqIdx) : tok;
+    if (shouldStripFlag(flagName)) {
+      const value = eqIdx > 0 ? tok.slice(eqIdx + 1) : (rawArgs[++i] ?? "");
+      strippedFlags.push(flagName);
+      if (flagName === "--runtime-source") delegatedEnv.SEARCHER_DELEGATED_RUNTIME_SOURCE = value;
+      if (flagName === "--release-dir") delegatedEnv.SEARCHER_DELEGATED_RELEASE_DIR = value;
+      if (flagName === "--replay-mode") delegatedEnv.SEARCHER_DELEGATED_REPLAY_MODE = value;
+      continue;
+    }
+
+    args.push(tok);
+  }
+
+  return Object.freeze({
+    args: Object.freeze(args),
+    strippedFlags: Object.freeze(strippedFlags),
+    delegatedEnv: Object.freeze(delegatedEnv),
+    supportsReplayMode,
+    supportsRuntimeSource,
+    supportsStateStreamReplay,
+  });
+}
+
 export interface ReplayConstraintInput {
   readonly replayMode: ReplayExecutionMode;
   readonly profitMode?: string;

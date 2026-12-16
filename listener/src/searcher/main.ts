@@ -93,6 +93,7 @@ import {
   normalizeBlindArtifactValue,
   type PreparedBlindProductionArtifacts,
 } from "./blind-production-runtime.js";
+import { createProductionRuntime } from "./production-runtime.js";
 import {
   assembleLiveBlockScanRuntime,
   buildBlockScanPricedTokens,
@@ -452,40 +453,50 @@ async function main(): Promise<void> {
   }
   let backrunTriggerHandle: MevBlockerBackrunTrigger | undefined;
 
-  const liveBlockScan = await assembleLiveBlockScanRuntime({
-    env: process.env,
-    cliArgs: process.argv.slice(2),
-    pricesOnlyHeads: backrunTrigger !== "off",
-    provider,
-    rpcUrl: config.rpcUrl,
-    botvmAddress: config.botvmAddress,
-    walletAddress: config.wallet.address,
-    defaultGasUsed: config.defaultGasUsed,
-    atomicPolicy: config,
-    profitTokenValuation,
-    sharedPlanner: planner,
-    bundleRouter,
-    submissionCoordinator,
-    eventContext,
-    runtimeAbort: blockScanRuntimeAbort,
-    requestRuntimeStop,
-    onSimulationFatal,
-    isShuttingDown: () => shuttingDown,
-    maxCandidates,
-    maxRotationsPerPath,
-    onObservedBlockTimestamp: (timestampSec) => {
-      latestObservedBlockTimestampSec = timestampSec;
-      rearmHeadWatchdog(false);
-    },
-    blind: {
-      enabled: blindProductionAudit,
-      installForkBotVm: blindInstallForkBotVm,
-      activeSource: () => activeBlindSourceHead,
-      preparedBase: () => preparedBlindBase,
-      preparedArtifacts: () => preparedBlindArtifacts,
-      dynamicResetNonce: () => preparedBlindDynamicResetNonce,
+  const productionRuntime = await createProductionRuntime({
+    provenance: Object.freeze({
+      hostKind: config.dryRun ? "dry-run" : "live",
+      sourceMode: "workspace",
+      codeRoot: process.cwd(),
+      ...(process.env.SEARCHER_RUNTIME_COMMIT ? { commit: process.env.SEARCHER_RUNTIME_COMMIT } : {}),
+      diagnosticOverrides: Object.freeze([]),
+    }),
+    blockScan: {
+      env: process.env,
+      cliArgs: process.argv.slice(2),
+      pricesOnlyHeads: backrunTrigger !== "off",
+      provider,
+      rpcUrl: config.rpcUrl,
+      botvmAddress: config.botvmAddress,
+      walletAddress: config.wallet.address,
+      defaultGasUsed: config.defaultGasUsed,
+      atomicPolicy: config,
+      profitTokenValuation,
+      sharedPlanner: planner,
+      bundleRouter,
+      submissionCoordinator,
+      eventContext,
+      runtimeAbort: blockScanRuntimeAbort,
+      requestRuntimeStop,
+      onSimulationFatal,
+      isShuttingDown: () => shuttingDown,
+      maxCandidates,
+      maxRotationsPerPath,
+      onObservedBlockTimestamp: (timestampSec) => {
+        latestObservedBlockTimestampSec = timestampSec;
+        rearmHeadWatchdog(false);
+      },
+      blind: {
+        enabled: blindProductionAudit,
+        installForkBotVm: blindInstallForkBotVm,
+        activeSource: () => activeBlindSourceHead,
+        preparedBase: () => preparedBlindBase,
+        preparedArtifacts: () => preparedBlindArtifacts,
+        dynamicResetNonce: () => preparedBlindDynamicResetNonce,
+      },
     },
   });
+  const liveBlockScan = productionRuntime.blockScanRuntime;
 
   const {
     sqlProducer,

@@ -1,6 +1,7 @@
 import { buildSignedBackrunTx } from "../../submitter.js";
 import { ADDR } from "../../shared/constants/addresses.js";
-import { paymentSigningParams, planExecutionPayment } from "../../shared/submission-fees.js";
+import { paymentSigningParams } from "../../shared/submission-fees.js";
+import { settleVerifiedExecution } from "./execution-settlement.js";
 import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
 
 export type BackrunTarget = Pick<BackrunEvaluatedWave,
@@ -18,7 +19,7 @@ export function backrunTargets(wave: BackrunEvaluatedWave, span: number, minimum
     ? `${wave.replacementUuid}:${targetBlock}` : `${wave.victimTxHash}:${targetBlock}`;
   const input = wave.wethPayment?.input ?? wave.tokenPaymentInput;
   if (input) {
-    const plan = planExecutionPayment({
+    const plan = settleVerifiedExecution({
       ...input, profitToken: wave.profitToken ?? ADDR.WETH,
       nextBaseFee: nextBaseFeePerGas,
       minNetProfitWei: minimum > input.minNetProfitWei ? minimum : input.minNetProfitWei,

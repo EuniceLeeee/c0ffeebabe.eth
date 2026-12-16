@@ -27,12 +27,17 @@ import {
   type BackrunVictimRuntimeOptions,
 } from "./runtime/backrun-victim-runtime.js";
 import {
+  DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS,
+} from "./runtime/builder-state-stream-trigger.js";
+import {
   createAcceptanceRuntimeEnvironment,
   createBenchmarkRuntimeEnvironment,
   createLiveRuntimeEnvironment,
   createReplayRuntimeEnvironment,
   createRuntimeEnvironment,
+  negotiateReleaseCliArgs,
   resolveRuntimeCodeRoot,
+  type ReplayExecutionMode,
   type RuntimeEnvironment,
   type RuntimeProvenance,
 } from "./runtime/runtime-environment.js";
@@ -43,7 +48,9 @@ export {
   createLiveRuntimeEnvironment,
   createReplayRuntimeEnvironment,
   createRuntimeEnvironment,
+  negotiateReleaseCliArgs,
   resolveRuntimeCodeRoot,
+  type ReplayExecutionMode,
   type RuntimeEnvironment,
   type RuntimeProvenance,
 };
@@ -142,10 +149,12 @@ export interface ProductionRuntime {
   ): Promise<BackrunVictimRuntime>;
   replayStateStream(input: {
     readonly bundle: HistoricalStateStreamReplayBundle | null | undefined;
+    readonly replayMode?: ReplayExecutionMode;
     readonly evalTimeoutMs?: number;
     readonly maxProbeEdges?: number;
     readonly slotCutoffGraceMs?: number;
     readonly minNetProfitWei?: bigint;
+    readonly requireTrustedMetadataForWave?: boolean;
     readonly shadowLogPath?: string;
     readonly onLog?: (msg: string) => void;
   }): Promise<StateStreamHistoricalReplayResult>;
@@ -155,17 +164,20 @@ export interface ProductionRuntime {
 /**
  * Thin unified Production Runtime entry assembling BlockScan + lazy Backrun/State-Stream
  * over the exact same `ExecutionCore` and host provenance without relocating existing files.
+ * Concurrent calls to `ensureBackrunRuntime` coalesce on one initialization promise.
  */
 export async function createProductionRuntime(
   input: CreateProductionRuntimeInput,
 ): Promise<ProductionRuntime> {
   const blockScanRuntime = await assembleLiveBlockScanRuntime(input.blockScan);
   let victimRuntime: BackrunVictimRuntime | undefined;
+  let backrunInitInFlight: Promise<BackrunVictimRuntime> | undefined;
 
   const ensureBackrunRuntime = async (
     overrides?: Partial<Omit<BackrunVictimRuntimeOptions, "runtime">>,
   ): Promise<BackrunVictimRuntime> => {
     if (victimRuntime) return victimRuntime;
+    if (backrunInitInFlight) return backrunInitInFlight;
     const base = input.backrun;
     const opts: BackrunVictimRuntimeOptions = {
       runtime: blockScanRuntime,
@@ -177,8 +189,15 @@ export async function createProductionRuntime(
       ...(base ?? {}),
       ...(overrides ?? {}),
     };
-    victimRuntime = await createBackrunVictimRuntime(opts);
-    return victimRuntime;
+    backrunInitInFlight = createBackrunVictimRuntime(opts)
+      .then((vr) => {
+        victimRuntime = vr;
+        return vr;
+      })
+      .finally(() => {
+        backrunInitInFlight = undefined;
+      });
+    return backrunInitInFlight;
   };
 
   if (input.backrun) {
@@ -197,13 +216,18 @@ export async function createProductionRuntime(
       const vr = await ensureBackrunRuntime();
       await vr.ready();
       await vr.settled();
+      const effectiveMode = replayInput.replayMode ?? input.provenance.replayMode;
       return replayHistoricalStateStream({
         bundle: replayInput.bundle,
         victimRuntime: vr,
-        evalTimeoutMs: replayInput.evalTimeoutMs,
+        ...(effectiveMode ? { replayMode: effectiveMode } : {}),
+        evalTimeoutMs: replayInput.evalTimeoutMs ?? DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS,
         maxProbeEdges: replayInput.maxProbeEdges,
         slotCutoffGraceMs: replayInput.slotCutoffGraceMs,
         minNetProfitWei: replayInput.minNetProfitWei ?? blockScanRuntime.executionCore.backrun.minNetProfitWei,
+        ...(replayInput.requireTrustedMetadataForWave !== undefined
+          ? { requireTrustedMetadataForWave: replayInput.requireTrustedMetadataForWave }
+          : {}),
         protectedAddresses: [blockScanRuntime.executionCore.owner, blockScanRuntime.executionCore.executor],
         resolveEdgeForStandingGuard: (id) => {
           const te = vr.graph.getEdge(id)?.tokenEdge;
@@ -220,6 +244,9 @@ export async function createProductionRuntime(
       });
     },
     async shutdown() {
+      if (backrunInitInFlight) {
+        await backrunInitInFlight.catch(() => {});
+      }
       if (victimRuntime) {
         const vr = victimRuntime;
         victimRuntime = undefined;
