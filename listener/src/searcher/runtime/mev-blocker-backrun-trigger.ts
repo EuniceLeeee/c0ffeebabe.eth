@@ -41,8 +41,15 @@ function positiveInt(raw: string | undefined, fallback: number): number {
   return n;
 }
 
+export interface StateStreamConnectionFlags {
+  readonly bomboraConnected: boolean;
+  readonly titanEuConnected: boolean;
+  readonly otherConnected: boolean;
+}
+
 export interface MevBlockerBackrunTrigger {
   readonly victimRuntime: BackrunVictimRuntime;
+  readonly getStateStreamConnectionFlags?: () => StateStreamConnectionFlags;
   metrics(): Record<string, unknown>;
   stop(): Promise<void>;
 }
@@ -62,6 +69,10 @@ export async function startMevBlockerBackrunTrigger(input: {
   readonly signerPrivateKey?: string;
   readonly dryRun: boolean;
   readonly env: NodeJS.ProcessEnv;
+  /** Optional shared unified orderflow journal injected by top-level runtime coordinator. */
+  readonly sharedOrderflowJournal?: ObservedOrderflowJournal;
+  /** Optional companion builder state-stream connectivity reader for unified head_observed flags. */
+  readonly getStateStreamConnectionFlags?: () => StateStreamConnectionFlags | undefined;
 }): Promise<MevBlockerBackrunTrigger> {
   const { env } = input;
   const apiKey = env.MEV_BLOCKER_KEY?.trim();
@@ -86,15 +97,20 @@ export async function startMevBlockerBackrunTrigger(input: {
   const ownerAddress = input.ownerAddress.toLowerCase();
 
   const targetBlockSpan: 1 | 2 = env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN === "1" ? 1 : 2;
-  const orderflowJournalDir = resolveOrderflowJournalDirFromContinuationDir(
-    env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
-  );
-  const orderflowJournal = orderflowJournalDir
-    ? new ObservedOrderflowJournal({
-        directory: orderflowJournalDir,
-        onError: (err) => log(`orderflow journal error: ${err.message}`),
-      })
-    : undefined;
+  const orderflowJournalDir = input.sharedOrderflowJournal
+    ? null
+    : resolveOrderflowJournalDirFromContinuationDir(
+        env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
+      );
+  const ownsOrderflowJournal = !input.sharedOrderflowJournal && Boolean(orderflowJournalDir);
+  const orderflowJournal =
+    input.sharedOrderflowJournal ??
+    (orderflowJournalDir
+      ? new ObservedOrderflowJournal({
+          directory: orderflowJournalDir,
+          onError: (err) => log(`orderflow journal error: ${err.message}`),
+        })
+      : undefined);
 
   let victimRuntime: BackrunVictimRuntime | undefined;
   const ownerStateReader = createPinnedOwnerStateReader({
@@ -297,6 +313,7 @@ export async function startMevBlockerBackrunTrigger(input: {
   }
   await collector.start();
   const recordHeadForJournal = (blockNumber: number, blockHash: string): void => {
+    const ssFlags = input.getStateStreamConnectionFlags?.();
     orderflowJournal?.recordHeadObserved({
       headBlock: blockNumber,
       blockHash,
@@ -305,6 +322,9 @@ export async function startMevBlockerBackrunTrigger(input: {
         publicMempoolConnected: false,
         publicMempoolSpan2: false,
         mevBlockerSpan2: targetBlockSpan === 2,
+        stateStreamBomboraConnected: ssFlags?.bomboraConnected ?? false,
+        stateStreamTitanEuConnected: ssFlags?.titanEuConnected ?? false,
+        stateStreamOtherConnected: ssFlags?.otherConnected ?? false,
       },
     });
   };
@@ -331,7 +351,9 @@ export async function startMevBlockerBackrunTrigger(input: {
       clearInterval(headTimer);
       clearInterval(statsTimer);
       await collector.stop().catch(() => {});
-      await orderflowJournal?.close().catch(() => {});
+      if (ownsOrderflowJournal) {
+        await orderflowJournal?.close().catch(() => {});
+      }
       await victimRuntime?.shutdown().catch(() => {});
       log(`stopped final_metrics=${JSON.stringify(metrics())}`);
     },

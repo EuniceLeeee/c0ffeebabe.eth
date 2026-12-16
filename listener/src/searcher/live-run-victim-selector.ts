@@ -87,6 +87,20 @@ export interface ResolvedLiveRunInfo extends LiveRunCatalogEntry {
   readonly usedSudoReader: boolean;
 }
 
+export const LIVE_RUN_STATE_STREAM_SHADOW_FILE = "state-stream-shadow.jsonl";
+
+export interface StateStreamShadowClue {
+  readonly targetBlock: number;
+  readonly signalId: string;
+  readonly streamName: string | null;
+  readonly mode: string | null;
+  readonly grossProfitWeth: string | null;
+  readonly netProfitWei: string | null;
+  readonly coinbaseBidWei: string | null;
+  readonly edgeIds: readonly string[];
+  readonly tsMs: number | null;
+}
+
 export interface LoadedLiveRunVictims {
   readonly runInfo: ResolvedLiveRunInfo;
   readonly victimMode: LiveRunVictimMode;
@@ -100,6 +114,8 @@ export interface LoadedLiveRunVictims {
     readonly seenFilteredDropVictimsInWindow: number;
     readonly seenOnlyVictims: number;
     readonly totalVictims: number;
+    readonly seenStateStreamAddressesInWindow?: number;
+    readonly journalGapMarkersInWindow?: number;
   };
 }
 
@@ -391,7 +407,7 @@ else:
 const SUDO_READ_SHADOWS_SCRIPT = `
 import json, os, sys
 run_dir = sys.argv[1]
-allowed = {"backrun-builder-shadow.jsonl", "backrun-shadow.jsonl", "backrun-pamm-overlay-shadow.jsonl"}
+allowed = {"backrun-builder-shadow.jsonl", "backrun-shadow.jsonl", "backrun-pamm-overlay-shadow.jsonl", "state-stream-shadow.jsonl"}
 out = {}
 for name in sys.argv[2:]:
     if name not in allowed: continue
@@ -542,6 +558,64 @@ function readShadowFilesForRun(
       channel: s.channel,
       content: rawMap[s.file]!,
     }));
+}
+
+/**
+ * Read structured `state-stream-shadow.jsonl` submission clues for a live run WITHOUT
+ * ever mixing non-txHash snapshot signal IDs into `LIVE_RUN_VICTIM_SHADOW_SPECS` or
+ * on-chain `eth_getTransactionReceipt` victim lookups.
+ */
+export function readStateStreamShadowCluesForRun(
+  runInfo: ResolvedLiveRunInfo,
+): readonly StateStreamShadowClue[] {
+  let raw = "";
+  const fullPath = join(runInfo.runDir, LIVE_RUN_STATE_STREAM_SHADOW_FILE);
+  if (!runInfo.usedSudoReader && isReadableDirectly(runInfo.runDir)) {
+    if (!existsSync(fullPath)) return [];
+    raw = readFileSync(fullPath, "utf8");
+  } else {
+    const rawMap = runScopedSudoPythonJson<Record<string, string>>(SUDO_READ_SHADOWS_SCRIPT, [
+      runInfo.runDir,
+      LIVE_RUN_STATE_STREAM_SHADOW_FILE,
+    ]);
+    raw = rawMap[LIVE_RUN_STATE_STREAM_SHADOW_FILE] ?? "";
+  }
+  if (!raw.trim()) return [];
+  const out: StateStreamShadowClue[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t) continue;
+    try {
+      const obj = JSON.parse(t) as Record<string, unknown>;
+      const targetBlock = parseFiniteInt(obj.targetBlock);
+      const signalId =
+        typeof obj.signalId === "string"
+          ? obj.signalId
+          : typeof obj.victimTxHash === "string"
+            ? obj.victimTxHash
+            : "";
+      if (targetBlock === null || targetBlock <= 0 || !signalId) continue;
+      const edgeIds = Array.isArray(obj.edgeIds)
+        ? obj.edgeIds.filter((e): e is string => typeof e === "string")
+        : [];
+      out.push(
+        Object.freeze({
+          targetBlock,
+          signalId,
+          streamName: typeof obj.streamName === "string" ? obj.streamName : null,
+          mode: typeof obj.mode === "string" ? obj.mode : null,
+          grossProfitWeth: typeof obj.grossProfitWeth === "string" ? obj.grossProfitWeth : null,
+          netProfitWei: typeof obj.netProfitWei === "string" ? obj.netProfitWei : null,
+          coinbaseBidWei: typeof obj.coinbaseBidWei === "string" ? obj.coinbaseBidWei : null,
+          edgeIds: Object.freeze(edgeIds),
+          tsMs: parsePositiveTimestampMs(obj.tsMs ?? obj.ts),
+        }),
+      );
+    } catch {
+      // skip malformed line
+    }
+  }
+  return Object.freeze(out);
 }
 
 function readOrderflowSegmentsInRange(
@@ -850,6 +924,8 @@ export function loadLiveRunVictimGroups(input: {
 
   let seenAdmittedCount = 0;
   let seenFilteredDropCount = 0;
+  let seenStateStreamAddressesCount = 0;
+  let journalGapMarkersCount = 0;
   const seenOnlyGroups: ShadowSubmissionGroup[] = [];
 
   if (effectiveFromBlock !== null && effectiveToBlock !== null && effectiveToBlock >= effectiveFromBlock) {
@@ -868,6 +944,18 @@ export function loadLiveRunVictimGroups(input: {
     const seenMap = new Map<string, SeenTxAcc>();
     for (const rec of records) {
       if (rec.kind === "head_observed") continue;
+      if (rec.kind === "state_stream_address_observed") {
+        if (rec.targetBlock >= effectiveFromBlock && rec.targetBlock <= effectiveToBlock + 1) {
+          seenStateStreamAddressesCount++;
+        }
+        continue;
+      }
+      if (rec.kind === "journal_gap_marker") {
+        if (rec.headBlock + 1 >= effectiveFromBlock && rec.headBlock <= effectiveToBlock) {
+          journalGapMarkersCount++;
+        }
+        continue;
+      }
       if (rec.kind === "tx_filtered_drop" && !input.includeFilteredDrops) continue;
       const targetBlock = rec.headBlock + 1;
       if (targetBlock < effectiveFromBlock || targetBlock > effectiveToBlock + 1) continue;
@@ -948,6 +1036,8 @@ export function loadLiveRunVictimGroups(input: {
       seenFilteredDropVictimsInWindow: seenFilteredDropCount,
       seenOnlyVictims: finalSeenOnly,
       totalVictims: finalGroups.length,
+      seenStateStreamAddressesInWindow: seenStateStreamAddressesCount,
+      journalGapMarkersInWindow: journalGapMarkersCount,
     }),
   });
 }

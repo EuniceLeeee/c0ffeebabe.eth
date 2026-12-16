@@ -810,6 +810,8 @@ export async function readBackrunHeader(
   return parseHeader(res.result as Record<string, unknown>);
 }
 
+export const DEFAULT_MAX_PROPAMM_PREWARM_SEEDS = 128;
+
 export function buildVerifiedCallTargetIndex(
   producer: Pick<LiveBlockScanRuntime["sqlProducer"], "sqlEdges" | "touchBindings">,
 ): ReadonlyMap<string, readonly string[]> {
@@ -822,23 +824,71 @@ export function buildVerifiedCallTargetIndex(
     ids.add(id);
     byAddress.set(addr, ids);
   };
+  const edges = producer.sqlEdges ?? [];
+  const { sqlPoolActivity } = buildSqlRuntimeRefreshBindings({ edges });
+  const oracleEdgeIds = new Set<string>();
+  for (const edge of edges) {
+    const on = sqlPoolActivity.get(edge.candidateInstanceKey)?.on;
+    if (on?.includes("oracle")) {
+      oracleEdgeIds.add(edge.candidateInstanceKey);
+      if (edge.poolId === null && on.includes("call-target")) {
+        add(edge.poolAddress, edge.candidateInstanceKey);
+      }
+    }
+  }
   for (const [id, touches] of producer.touchBindings?.sqlExtraPoolTouches ?? []) {
+    const isOracleEdge = oracleEdgeIds.has(id);
     for (const t of touches) {
       const on = t.activity?.on;
-      if (t.poolId == null && on?.includes("call-target") && (on.includes("oracle") || on.every(k => k === "call-target"))) {
+      if (
+        t.poolId == null &&
+        on?.includes("call-target") &&
+        (on.includes("oracle") || on.every((k) => k === "call-target") || isOracleEdge)
+      ) {
         add(t.poolAddress, id);
       }
     }
   }
+  return new Map([...byAddress].map(([addr, ids]) => [addr, Object.freeze([...ids])]));
+}
+
+/**
+ * Decouples the full zero-log call-target trigger index from the bounded `ExecutionLegSession`
+ * prewarm budget so recovering oracle-backed call-targets never triggers unbounded prewarming
+ * during authority refreshes.
+ */
+export function selectBoundedPropAmmPrewarmSeeds(
+  producer: Pick<LiveBlockScanRuntime["sqlProducer"], "sqlEdges" | "touchBindings">,
+  verifiedCallTargetEdgesByAddr: ReadonlyMap<string, readonly string[]>,
+  maxSeeds = DEFAULT_MAX_PROPAMM_PREWARM_SEEDS,
+): ReadonlySet<string> {
+  const cap = Math.max(0, Math.trunc(maxSeeds));
+  const seeds = new Set<string>();
+  if (cap === 0) return seeds;
+
   const edges = producer.sqlEdges ?? [];
   const { sqlPoolActivity } = buildSqlRuntimeRefreshBindings({ edges });
+  const quarantined = producer.touchBindings?.quarantinedEdgeKeys;
   for (const edge of edges) {
-    const on = sqlPoolActivity.get(edge.candidateInstanceKey)?.on;
+    if (seeds.size >= cap) return seeds;
+    const id = edge.candidateInstanceKey;
+    if (quarantined?.has(id)) continue;
+    const on = sqlPoolActivity.get(id)?.on;
     if (edge.poolId === null && on?.includes("oracle") && on.includes("call-target")) {
-      add(edge.poolAddress, edge.candidateInstanceKey);
+      seeds.add(id);
     }
   }
-  return new Map([...byAddress].map(([addr, ids]) => [addr, Object.freeze([...ids])]));
+
+  const rankedEntries = [...verifiedCallTargetEdgesByAddr.entries()].sort(
+    (a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]),
+  );
+  for (const [, edgeIds] of rankedEntries) {
+    for (const id of edgeIds) {
+      if (seeds.size >= cap) return seeds;
+      seeds.add(id);
+    }
+  }
+  return seeds;
 }
 
 export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOptions): Promise<BackrunVictimRuntime> {
@@ -877,13 +927,13 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
   let head: BackrunBlockHeader | undefined;
   let headWaiters: Array<(h: BackrunBlockHeader) => void> = [];
 
-  // SQL inputs are sealed at runtime creation. Build verified call-target / PropAMM
-  // index upfront so authority refresh can prewarm PropAMM legs into ExecutionLegSession.
+  // SQL inputs are sealed at runtime creation. Keep the full verified call-target
+  // trigger index decoupled from the bounded ExecutionLegSession prewarm seed set.
   const verifiedCallTargetEdgesByAddr = buildVerifiedCallTargetIndex(runtime.sqlProducer);
-  const propAmmPrewarmSeedIds = new Set<string>();
-  for (const edgeIds of verifiedCallTargetEdgesByAddr.values()) {
-    for (const id of edgeIds) propAmmPrewarmSeedIds.add(id);
-  }
+  const propAmmPrewarmSeedIds = selectBoundedPropAmmPrewarmSeeds(
+    runtime.sqlProducer,
+    verifiedCallTargetEdgesByAddr,
+  );
   const MAX_PREWARM_HOT_EDGES = 512;
 
   // Source-bound authority state, refreshed in the background every N blocks.
@@ -988,7 +1038,8 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     void previousBackend?.closeAndDrain().catch(() => {});
     log(
       `authority refreshed source=${source.number} fundingTokens=${supported.length} ` +
-        `directFastHints=${directFastIds.size} prewarmedExecLegs=${nextLegs.preparedCount()} ` +
+        `directFastHints=${directFastIds.size} verifiedCallTargetAddrs=${verifiedCallTargetEdgesByAddr.size} ` +
+        `prewarmSeeds=${propAmmPrewarmSeedIds.size} prewarmedExecLegs=${nextLegs.preparedCount()} ` +
         `prewarmMs=${prewarmMs.toFixed(1)}`,
     );
   };

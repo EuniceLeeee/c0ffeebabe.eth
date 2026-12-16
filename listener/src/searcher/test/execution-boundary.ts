@@ -74,9 +74,9 @@ export function executionBoundaryViolations(file: string, text: string): string[
     "sql-startup-price-input.ts": ["resolveExecutionLegOptimization"],
     "simulator/sim-amount-selector.ts": ["searchSimAmounts"],
     "execution/backrun-targets.ts": ["settleVerifiedExecution", "paymentSigningParams", "buildSignedBackrunTx"],
-    "runtime/builder-state-stream-trigger.ts": ["backrunSigningState"],
-    "runtime/public-mempool-backrun-trigger.ts": ["backrunSigningState"],
-    "runtime/mev-blocker-backrun-trigger.ts": ["backrunSigningState"],
+    "runtime/builder-state-stream-trigger.ts": ["backrunSigningState", "recordStateStreamAddress", "recordHeadObserved"],
+    "runtime/public-mempool-backrun-trigger.ts": ["backrunSigningState", "recordHeadObserved", "recordTxEvent"],
+    "runtime/mev-blocker-backrun-trigger.ts": ["backrunSigningState", "recordHeadObserved", "recordTxEvent"],
     "solver/solver.ts": ["multipleAmounts", "refineAmountBatches"],
     "execution/builder-bundle-channel.ts": ["signBackrunTarget", "backrunTargets"],
     "execution/mev-blocker-channel.ts": ["signBackrunTarget", "backrunTargets"],
@@ -116,19 +116,49 @@ export function executionBoundaryViolations(file: string, text: string): string[
   if (!required[path] && !runtime && !channel && !tradeCompilerOrTrigger && !mayHaveOptFlagLiteral &&
       ![...forbidden].some(name => text.includes(name))) return [];
   const tree = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
+  const requiredProps: Record<string, string[]> = {
+    "main.ts": ["sharedOrderflowJournal"],
+    "runtime/public-mempool-backrun-trigger.ts": ["sharedOrderflowJournal"],
+  };
+  const requiredCallProps: Record<string, Record<string, string[]>> = {
+    "main.ts": {
+      startPublicMempoolBackrunTrigger: ["sharedOrderflowJournal"],
+    },
+    "runtime/public-mempool-backrun-trigger.ts": {
+      startBuilderStateStreamTrigger: ["sharedOrderflowJournal"],
+      startMevBlockerBackrunTrigger: ["sharedOrderflowJournal"],
+    },
+  };
   const used = new Set<string>();
   const spreads = new Set<string>();
+  const propNames = new Set<string>();
   const failures = new Set<string>();
   const reject = (name: string) => failures.add(`${path} bypasses shared execution via ${name}`);
+  const objectHasProp = (arg: ts.Expression | undefined, prop: string): boolean => {
+    if (!arg || !ts.isObjectLiteralExpression(arg)) return false;
+    for (const p of arg.properties) {
+      if (ts.isPropertyAssignment(p)) {
+        const name = ts.isIdentifier(p.name) || ts.isStringLiteral(p.name) ? p.name.text : "";
+        if (name === prop) return true;
+      } else if (ts.isShorthandPropertyAssignment(p) && p.name.text === prop) {
+        return true;
+      }
+    }
+    return false;
+  };
   function visit(node: ts.Node) {
     if (ts.isSpreadAssignment(node) && ts.isPropertyAccessExpression(node.expression)) {
       spreads.add(node.expression.name.text);
     }
-    if (checkOptFlagLiterals && ts.isPropertyAssignment(node)) {
+    if (ts.isPropertyAssignment(node)) {
       const propName = ts.isIdentifier(node.name) || ts.isStringLiteral(node.name) ? node.name.text : "";
-      if (OPTIMIZATION_POLICY_FLAG_PROPS.has(propName)) {
+      if (propName) propNames.add(propName);
+      if (checkOptFlagLiterals && OPTIMIZATION_POLICY_FLAG_PROPS.has(propName)) {
         failures.add(`${path} hand-assembles execution optimization flag ${propName} outside execution-leg-policy.ts`);
       }
+    }
+    if (ts.isShorthandPropertyAssignment(node)) {
+      propNames.add(node.name.text);
     }
     if (ts.isImportSpecifier(node) || ts.isExportSpecifier(node)) {
       const name = (node.propertyName ?? node.name).text;
@@ -142,6 +172,17 @@ export function executionBoundaryViolations(file: string, text: string): string[
         ts.isElementAccessExpression(expr) && ts.isStringLiteral(expr.argumentExpression) ? expr.argumentExpression.text : "";
       used.add(name);
       if (forbidden.has(name) || ((runtime || channel) && name === "EthSimulateV1Simulator")) reject(name);
+      if (ts.isCallExpression(node)) {
+        const callMap = Object.hasOwn(requiredCallProps, path) ? requiredCallProps[path] : undefined;
+        const expectedProps = callMap && Object.hasOwn(callMap, name) ? callMap[name] : undefined;
+        if (expectedProps) {
+          for (const prop of expectedProps) {
+            if (!objectHasProp(node.arguments[0], prop)) {
+              failures.add(`${path} calls ${name} without required shared wiring property ${prop}`);
+            }
+          }
+        }
+      }
     }
     ts.forEachChild(node, visit);
   }
@@ -151,6 +192,9 @@ export function executionBoundaryViolations(file: string, text: string): string[
   }
   for (const name of requiredSpreads[path] ?? []) {
     if (!spreads.has(name)) failures.add(`${path} missing shared execution settings ${name}`);
+  }
+  for (const name of requiredProps[path] ?? []) {
+    if (!propNames.has(name)) failures.add(`${path} missing required shared wiring property ${name}`);
   }
   return [...failures];
 }

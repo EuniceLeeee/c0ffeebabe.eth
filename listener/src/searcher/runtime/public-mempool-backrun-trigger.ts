@@ -329,26 +329,93 @@ export async function startPublicMempoolBackrunTrigger(input: {
   readonly dryRun: boolean;
   readonly env: NodeJS.ProcessEnv;
   readonly evidence?: BuilderEvidenceSink;
+  /** Optional shared unified ObservedOrderflowJournal injected by top-level runtime coordinator. */
+  readonly sharedOrderflowJournal?: ObservedOrderflowJournal;
 }): Promise<MevBlockerBackrunTrigger> {
   const { env } = input;
   const triggerConfig = parseBackrunTriggerConfig(env.SEARCHER_BACKRUN_TRIGGER);
   if (triggerConfig.mode === "off") {
     throw new Error("startPublicMempoolBackrunTrigger called with SEARCHER_BACKRUN_TRIGGER=off");
   }
+  const orderflowJournalDir = input.sharedOrderflowJournal
+    ? null
+    : resolveOrderflowJournalDirFromContinuationDir(
+        env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
+      );
+  const ownsOrderflowJournal = !input.sharedOrderflowJournal && Boolean(orderflowJournalDir);
+  const orderflowJournal =
+    input.sharedOrderflowJournal ??
+    (orderflowJournalDir
+      ? new ObservedOrderflowJournal({
+          directory: orderflowJournalDir,
+          onError: (err) => console.log(`[searcher/orderflow-journal] error: ${err.message}`),
+        })
+      : undefined);
+
   if (triggerConfig.builderStateStream && !triggerConfig.mevBlocker && !triggerConfig.publicMempool) {
-    return startBuilderStateStreamTrigger(input);
-  }
-  if (triggerConfig.mevBlocker && !triggerConfig.publicMempool) {
-    const mevHandle = await startMevBlockerBackrunTrigger(input);
-    if (!triggerConfig.builderStateStream) {
-      return mevHandle;
-    }
-    const stateStreamHandle = await startBuilderStateStreamTrigger({
+    const ssHandle = await startBuilderStateStreamTrigger({
       ...input,
-      sharedVictimRuntime: mevHandle.victimRuntime,
+      sharedOrderflowJournal: orderflowJournal,
+      recordHeadInOrderflowJournal: true,
     });
     return {
+      victimRuntime: ssHandle.victimRuntime,
+      getStateStreamConnectionFlags: ssHandle.getStateStreamConnectionFlags,
+      metrics: () => ssHandle.metrics(),
+      async stop() {
+        await ssHandle.stop().catch(() => {});
+        if (ownsOrderflowJournal) {
+          await orderflowJournal?.close().catch(() => {});
+        }
+      },
+    };
+  }
+  if (triggerConfig.mevBlocker && !triggerConfig.publicMempool) {
+    let stateStreamHandle: MevBlockerBackrunTrigger | undefined;
+    const mevHandle = await startMevBlockerBackrunTrigger({
+      ...input,
+      sharedOrderflowJournal: orderflowJournal,
+      getStateStreamConnectionFlags: () => stateStreamHandle?.getStateStreamConnectionFlags?.(),
+    });
+    if (!triggerConfig.builderStateStream) {
+      return {
+        victimRuntime: mevHandle.victimRuntime,
+        metrics: () => mevHandle.metrics(),
+        async stop() {
+          await mevHandle.stop().catch(() => {});
+          if (ownsOrderflowJournal) {
+            await orderflowJournal?.close().catch(() => {});
+          }
+        },
+      };
+    }
+    stateStreamHandle = await startBuilderStateStreamTrigger({
+      ...input,
+      sharedVictimRuntime: mevHandle.victimRuntime,
+      sharedOrderflowJournal: orderflowJournal,
+      recordHeadInOrderflowJournal: false,
+    });
+    const currentHeadAfterSs = mevHandle.victimRuntime.currentHead();
+    if (currentHeadAfterSs && orderflowJournal) {
+      const ssFlags = stateStreamHandle.getStateStreamConnectionFlags?.();
+      const mevSpan2 = env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN !== "1";
+      orderflowJournal.recordHeadObserved({
+        headBlock: currentHeadAfterSs.number,
+        blockHash: currentHeadAfterSs.hash,
+        flags: {
+          mevBlockerConnected: true,
+          publicMempoolConnected: false,
+          publicMempoolSpan2: false,
+          mevBlockerSpan2: mevSpan2,
+          stateStreamBomboraConnected: ssFlags?.bomboraConnected ?? false,
+          stateStreamTitanEuConnected: ssFlags?.titanEuConnected ?? false,
+          stateStreamOtherConnected: ssFlags?.otherConnected ?? false,
+        },
+      });
+    }
+    return {
       victimRuntime: mevHandle.victimRuntime,
+      getStateStreamConnectionFlags: stateStreamHandle.getStateStreamConnectionFlags,
       metrics: () => ({
         ...mevHandle.metrics(),
         mode: triggerConfig.mode,
@@ -357,6 +424,9 @@ export async function startPublicMempoolBackrunTrigger(input: {
       async stop() {
         await stateStreamHandle.stop().catch(() => {});
         await mevHandle.stop().catch(() => {});
+        if (ownsOrderflowJournal) {
+          await orderflowJournal?.close().catch(() => {});
+        }
       },
     };
   }
@@ -442,15 +512,6 @@ export async function startPublicMempoolBackrunTrigger(input: {
   );
 
   const mevTargetBlockSpan: 1 | 2 = env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN === "1" ? 1 : 2;
-  const orderflowJournalDir = resolveOrderflowJournalDirFromContinuationDir(
-    env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
-  );
-  const orderflowJournal = orderflowJournalDir
-    ? new ObservedOrderflowJournal({
-        directory: orderflowJournalDir,
-        onError: (err) => log(`orderflow journal error: ${err.message}`),
-      })
-    : undefined;
 
   let victimRuntime: BackrunVictimRuntime | undefined;
   const ownerStateReader = createPinnedOwnerStateReader({
@@ -962,7 +1023,20 @@ export async function startPublicMempoolBackrunTrigger(input: {
     publicCollector.start(),
     ...(mevCollector ? [mevCollector.start()] : []),
   ]);
+
+  let stateStreamHandle: MevBlockerBackrunTrigger | undefined;
+  if (triggerConfig.builderStateStream) {
+    stateStreamHandle = await startBuilderStateStreamTrigger({
+      ...input,
+      sharedVictimRuntime: victimRuntime,
+      sharedOwnerStateReader: ownerStateReader,
+      sharedOrderflowJournal: orderflowJournal,
+      recordHeadInOrderflowJournal: false,
+    });
+  }
+
   const recordHeadForJournal = (blockNumber: number, blockHash: string): void => {
+    const ssFlags = stateStreamHandle?.getStateStreamConnectionFlags?.();
     orderflowJournal?.recordHeadObserved({
       headBlock: blockNumber,
       blockHash,
@@ -971,6 +1045,9 @@ export async function startPublicMempoolBackrunTrigger(input: {
         publicMempoolConnected: publicCollector.isConnected(),
         publicMempoolSpan2: settings.targetBlockSpan === 2,
         mevBlockerSpan2: mevTargetBlockSpan === 2,
+        stateStreamBomboraConnected: ssFlags?.bomboraConnected ?? false,
+        stateStreamTitanEuConnected: ssFlags?.titanEuConnected ?? false,
+        stateStreamOtherConnected: ssFlags?.otherConnected ?? false,
       },
     });
   };
@@ -991,18 +1068,12 @@ export async function startPublicMempoolBackrunTrigger(input: {
       `builders=${settings.builders.map((b) => b.name).join(",")} head=${victimRuntime.currentHead()?.number}`,
   );
 
-  let stateStreamHandle: MevBlockerBackrunTrigger | undefined;
-  if (triggerConfig.builderStateStream) {
-    stateStreamHandle = await startBuilderStateStreamTrigger({
-      ...input,
-      sharedVictimRuntime: victimRuntime,
-      sharedOwnerStateReader: ownerStateReader,
-    });
-  }
-
   publicQuotes?.start();
   return {
     victimRuntime,
+    ...(stateStreamHandle?.getStateStreamConnectionFlags
+      ? { getStateStreamConnectionFlags: stateStreamHandle.getStateStreamConnectionFlags }
+      : {}),
     metrics: () => ({
       ...metrics(),
       ...(stateStreamHandle ? { builderStateStream: stateStreamHandle.metrics() } : {}),
@@ -1029,7 +1100,9 @@ export async function startPublicMempoolBackrunTrigger(input: {
         titanEuPammOverlayBuilderExecutor.close();
         await titanEuPammOverlayBuilderExecutor.flushDeliveries().catch(() => {});
       }
-      await orderflowJournal?.close().catch(() => {});
+      if (ownsOrderflowJournal) {
+        await orderflowJournal?.close().catch(() => {});
+      }
       indirectCallerTracker.flush();
       await victimRuntime?.shutdown().catch(() => {});
       log(`stopped final_metrics=${JSON.stringify(metrics())}`);

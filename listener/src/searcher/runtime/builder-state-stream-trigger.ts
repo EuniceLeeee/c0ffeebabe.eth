@@ -42,8 +42,17 @@ import {
   type BackrunVictimRuntime,
   type PinnedOwnerStateReader,
 } from "./backrun-victim-runtime.js";
+import {
+  normalizeOrderflowStateStreamName,
+  ObservedOrderflowJournal,
+  resolveOrderflowJournalDirFromContinuationDir,
+  type OrderflowStateStreamAddressRole,
+} from "../orderflow/observed-orderflow-journal.js";
 import type { assembleLiveBlockScanRuntime } from "./live-blockscan-runtime.js";
-import type { MevBlockerBackrunTrigger } from "./mev-blocker-backrun-trigger.js";
+import type {
+  MevBlockerBackrunTrigger,
+  StateStreamConnectionFlags,
+} from "./mev-blocker-backrun-trigger.js";
 
 type LiveBlockScanRuntime = Awaited<ReturnType<typeof assembleLiveBlockScanRuntime>>;
 
@@ -774,6 +783,14 @@ export async function startBuilderStateStreamTrigger(input: {
   readonly sharedVictimRuntime?: BackrunVictimRuntime;
   /** Optional shared PinnedOwnerStateReader when composed in one process. */
   readonly sharedOwnerStateReader?: PinnedOwnerStateReader;
+  /** Optional shared unified ObservedOrderflowJournal injected by top-level runtime coordinator. */
+  readonly sharedOrderflowJournal?: ObservedOrderflowJournal;
+  /**
+   * When false, the parent coordinator (public-mempool / mev-blocker trigger) owns `head_observed`
+   * recording and reads live state-stream flags via `getStateStreamConnectionFlags()`.
+   * Defaults to true when running standalone.
+   */
+  readonly recordHeadInOrderflowJournal?: boolean;
   readonly webSocketFactory?: (url: string) => BuilderStateStreamWebSocketLike;
   /** Optional custom builder bundle transport (used by deterministic multi-stream unit tests). */
   readonly builderTransport?: BuilderBundleTransport;
@@ -818,6 +835,21 @@ export async function startBuilderStateStreamTrigger(input: {
   const log = (line: string) => console.log(`[searcher/state-stream] ${safe(line)}`);
   const ownerAddress = input.ownerAddress.toLowerCase();
   const executorAddress = input.executorAddress.toLowerCase();
+
+  const orderflowJournalDir = input.sharedOrderflowJournal
+    ? null
+    : resolveOrderflowJournalDirFromContinuationDir(
+        env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
+      );
+  const ownsOrderflowJournal = !input.sharedOrderflowJournal && Boolean(orderflowJournalDir);
+  const orderflowJournal =
+    input.sharedOrderflowJournal ??
+    (orderflowJournalDir
+      ? new ObservedOrderflowJournal({
+          directory: orderflowJournalDir,
+          onError: (err) => log(`orderflow journal error: ${err.message}`),
+        })
+      : undefined);
 
   let victimRuntime: BackrunVictimRuntime | undefined = input.sharedVictimRuntime;
   const ownsVictimRuntime = !input.sharedVictimRuntime;
@@ -994,7 +1026,46 @@ export async function startBuilderStateStreamTrigger(input: {
       onLog: (msg) => log(`[${streamCfg.streamName}] ${msg}`),
     });
 
+    const streamJournalName = normalizeOrderflowStateStreamName(streamCfg.streamName);
+    let dedupTargetBlock = -1;
+    const dedupObservedKeys = new Set<string>();
+    const recordSnapshotAddressesToJournal = (snap: BuilderStateStreamSnapshot): void => {
+      if (!orderflowJournal) return;
+      const headNum = activeRuntime.currentHead()?.number ?? 0;
+      const targetBlock = snap.targetBlock ?? (headNum > 0 ? headNum + 1 : 0);
+      if (!Number.isSafeInteger(targetBlock) || targetBlock < 1) return;
+      if (targetBlock !== dedupTargetBlock) {
+        dedupTargetBlock = targetBlock;
+        dedupObservedKeys.clear();
+      }
+      const emitRole = (role: OrderflowStateStreamAddressRole, addrs: readonly string[]): void => {
+        for (let i = 0; i < addrs.length; i++) {
+          const addr = addrs[i]!.toLowerCase();
+          const key = `${role}:${addr}`;
+          if (dedupObservedKeys.has(key)) continue;
+          dedupObservedKeys.add(key);
+          orderflowJournal.recordStateStreamAddress({
+            targetBlock,
+            stream: streamJournalName,
+            role,
+            address: addr,
+            seenAtMs: snap.receivedAtMs,
+          });
+        }
+      };
+      emitRole("priced", snap.pricedAddresses);
+      emitRole("stateDiff", snap.stateDiffAddresses);
+      if (snap.withdrawnAddresses.length > 0) {
+        const activeNow = new Set<string>();
+        for (let i = 0; i < snap.pricedAddresses.length; i++) activeNow.add(snap.pricedAddresses[i]!.toLowerCase());
+        for (let i = 0; i < snap.stateDiffAddresses.length; i++) activeNow.add(snap.stateDiffAddresses[i]!.toLowerCase());
+        const trulyWithdrawn = snap.withdrawnAddresses.filter((a) => !activeNow.has(a.toLowerCase()));
+        if (trulyWithdrawn.length > 0) emitRole("withdrawn", trulyWithdrawn);
+      }
+    };
+
     const unsubscribeStream = streamSource.onSnapshot((snap) => {
+      recordSnapshotAddressesToJournal(snap);
       void builderExecutor
         .invalidateActiveStateStreamBundleIfNeeded((active) => {
           if (active.connectionEpoch !== undefined && snap.connectionEpoch > active.connectionEpoch) {
@@ -1146,7 +1217,51 @@ export async function startBuilderStateStreamTrigger(input: {
   const statsTimer = setInterval(() => log(`metrics ${JSON.stringify(metrics())}`), 15_000);
   statsTimer.unref?.();
 
+  const getStateStreamConnectionFlags = (): StateStreamConnectionFlags => {
+    let bomboraConnected = false;
+    let titanEuConnected = false;
+    let otherConnected = false;
+    for (const p of pipelines) {
+      if (!p.streamSource.isConnected()) continue;
+      const streamKey = normalizeOrderflowStateStreamName(p.streamSource.streamName);
+      if (streamKey === "bombora") bomboraConnected = true;
+      else if (streamKey === "titan-eu") titanEuConnected = true;
+      else otherConnected = true;
+    }
+    return Object.freeze({ bomboraConnected, titanEuConnected, otherConnected });
+  };
+
   await Promise.all(pipelines.map((p) => p.streamSource.start()));
+  const shouldRecordHeads = Boolean(orderflowJournal && input.recordHeadInOrderflowJournal !== false);
+  const recordHeadForJournal = (blockNumber: number, blockHash: string): void => {
+    const ss = getStateStreamConnectionFlags();
+    orderflowJournal?.recordHeadObserved({
+      headBlock: blockNumber,
+      blockHash,
+      flags: {
+        mevBlockerConnected: false,
+        publicMempoolConnected: false,
+        publicMempoolSpan2: false,
+        mevBlockerSpan2: false,
+        stateStreamBomboraConnected: ss.bomboraConnected,
+        stateStreamTitanEuConnected: ss.titanEuConnected,
+        stateStreamOtherConnected: ss.otherConnected,
+      },
+    });
+  };
+  const unsubscribeOrderflowHead =
+    shouldRecordHeads && typeof input.runtime?.onPricingPublished === "function"
+      ? input.runtime.onPricingPublished((snap) => {
+          if (!snap.effectiveMids?.complete) return;
+          recordHeadForJournal(snap.sourceBlock, snap.sourceBlockHash);
+        })
+      : undefined;
+  if (shouldRecordHeads) {
+    const currentAfterStart = victimRuntime.currentHead();
+    if (currentAfterStart) {
+      recordHeadForJournal(currentAfterStart.number, currentAfterStart.hash);
+    }
+  }
   for (const p of pipelines) {
     log(
       `started stream=${p.streamSource.streamName} mode=${effectiveDryRun ? "dry-run" : "live"} ` +
@@ -1158,11 +1273,13 @@ export async function startBuilderStateStreamTrigger(input: {
 
   return {
     victimRuntime,
+    getStateStreamConnectionFlags,
     metrics,
     async stop() {
       if (stopped) return;
       stopped = true;
       unsubscribeHeadResolved();
+      unsubscribeOrderflowHead?.();
       clearInterval(headTimer);
       clearInterval(statsTimer);
       for (const p of pipelines) {
@@ -1173,6 +1290,9 @@ export async function startBuilderStateStreamTrigger(input: {
       }
       await Promise.allSettled(pipelines.map((p) => p.builderExecutor.flushDeliveries()));
       await Promise.allSettled(pipelines.map((p) => p.streamSource.stop()));
+      if (ownsOrderflowJournal) {
+        await orderflowJournal?.close().catch(() => {});
+      }
       if (ownsVictimRuntime) {
         await victimRuntime?.shutdown().catch(() => {});
       }

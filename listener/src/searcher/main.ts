@@ -893,6 +893,15 @@ async function main(): Promise<void> {
     submissionFollowup?.noteHead(startupHead, null, "startup");
     blockScanRuntimeLoop.schedule(startupHead);
     rearmHeadWatchdog(false);
+    const sharedOrderflowJournalDir = resolveOrderflowJournalDirFromContinuationDir(
+      process.env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
+    );
+    const sharedOrderflowJournal = sharedOrderflowJournalDir
+      ? new ObservedOrderflowJournal({
+          directory: sharedOrderflowJournalDir,
+          onError: (err) => console.warn(`[searcher/orderflow-journal] error: ${err.message}`),
+        })
+      : undefined;
     if (backrunTrigger !== "off") {
       void startPublicMempoolBackrunTrigger({
         runtime: liveBlockScan,
@@ -905,40 +914,47 @@ async function main(): Promise<void> {
         dryRun: config.dryRun,
         env: process.env,
         evidence: recordSubmissionEvidence,
+        sharedOrderflowJournal,
       }).then((handle) => {
-        backrunTriggerHandle = handle;
-        if (shuttingDown) void handle.stop();
-      }).catch((error) => {
-        requestRuntimeStop.fail(error instanceof Error ? error : new Error(String(error)));
-      });
-    } else {
-      const passiveJournalDir = resolveOrderflowJournalDirFromContinuationDir(
-        process.env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
-      );
-      if (passiveJournalDir) {
-        const passiveJournal = new ObservedOrderflowJournal({ directory: passiveJournalDir });
-        const unsubPassive = liveBlockScan.onPricingPublished((snap) => {
-          if (!snap.effectiveMids?.complete) return;
-          passiveJournal.recordHeadObserved({
-            headBlock: snap.sourceBlock,
-            blockHash: snap.sourceBlockHash,
-            flags: {
-              mevBlockerConnected: false,
-              publicMempoolConnected: false,
-              publicMempoolSpan2: false,
-              mevBlockerSpan2: false,
-            },
-          });
-        });
         backrunTriggerHandle = {
-          victimRuntime: undefined as never,
-          metrics: () => ({ mode: "off" }),
+          victimRuntime: handle.victimRuntime,
+          getStateStreamConnectionFlags: handle.getStateStreamConnectionFlags,
+          metrics: () => handle.metrics(),
           async stop() {
-            unsubPassive();
-            await passiveJournal.close().catch(() => {});
+            await handle.stop().catch(() => {});
+            await sharedOrderflowJournal?.close().catch(() => {});
           },
         };
-      }
+        if (shuttingDown) void backrunTriggerHandle.stop();
+      }).catch((error) => {
+        void sharedOrderflowJournal?.close().catch(() => {});
+        requestRuntimeStop.fail(error instanceof Error ? error : new Error(String(error)));
+      });
+    } else if (sharedOrderflowJournal) {
+      const unsubPassive = liveBlockScan.onPricingPublished((snap) => {
+        if (!snap.effectiveMids?.complete) return;
+        sharedOrderflowJournal.recordHeadObserved({
+          headBlock: snap.sourceBlock,
+          blockHash: snap.sourceBlockHash,
+          flags: {
+            mevBlockerConnected: false,
+            publicMempoolConnected: false,
+            publicMempoolSpan2: false,
+            mevBlockerSpan2: false,
+            stateStreamBomboraConnected: false,
+            stateStreamTitanEuConnected: false,
+            stateStreamOtherConnected: false,
+          },
+        });
+      });
+      backrunTriggerHandle = {
+        victimRuntime: undefined as never,
+        metrics: () => ({ mode: "off" }),
+        async stop() {
+          unsubPassive();
+          await sharedOrderflowJournal.close().catch(() => {});
+        },
+      };
     }
   } else if (!blindProductionAudit) {
     provider.on("block", (blockNumber: number) => {
