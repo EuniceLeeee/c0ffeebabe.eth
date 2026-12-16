@@ -197,6 +197,7 @@ export async function buildLoweredBotVmCandidates(input: {
   readonly logs: readonly StaticLoweringSimLog[];
   readonly warmAllowances?: ReadonlySet<string>;
   readonly resolvedStaticCalls?: ReadonlyMap<string, string>;
+  readonly preProfitTokenBalance?: bigint;
   readonly effectiveExecutorCode?: string;
   readonly preferRawEntry?: boolean;
   readonly allowTier2CallTree?: boolean;
@@ -210,6 +211,7 @@ export async function buildLoweredBotVmCandidates(input: {
     logs,
     warmAllowances,
     resolvedStaticCalls,
+    preProfitTokenBalance,
     effectiveExecutorCode,
     preferRawEntry = true,
     allowTier2CallTree = true,
@@ -225,6 +227,7 @@ export async function buildLoweredBotVmCandidates(input: {
     logs,
     ...(warmAllowances ? { warmAllowances } : {}),
     ...(resolvedStaticCalls ? { resolvedStaticCalls } : {}),
+    ...(preProfitTokenBalance !== undefined ? { preProfitTokenBalance } : {}),
   });
 
   let chosenScript: Uint8Array | null = symbolic?.script ?? null;
@@ -232,8 +235,14 @@ export async function buildLoweredBotVmCandidates(input: {
     ? `symbolic(${symbolic.loweredLegs}/${symbolic.loweredLegs + symbolic.fallbackLegs})`
     : "none";
 
-  // Tier 2: Protocol-agnostic call-tree lowering for exotic callbacks/legs (only when state has no prefix tx)
-  if (allowTier2CallTree && (!symbolic || symbolic.fallbackLegs > 0) && fetchCallTrace) {
+  // Tier 2: Protocol-agnostic call-tree lowering for exotic callbacks/legs (only when state has no prefix tx;
+  // zero-flash Claim flows stay on Tier-1 so their atomic 0x08 minimumReturn conservation guard is never dropped).
+  if (
+    allowTier2CallTree &&
+    root.adapterId !== "runtime-claim-exit-flow" &&
+    (!symbolic || symbolic.fallbackLegs > 0) &&
+    fetchCallTrace
+  ) {
     try {
       const trace = await fetchCallTrace();
       if (trace) {

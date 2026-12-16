@@ -687,6 +687,9 @@ test("ClaimCandidateSource records dry-run submissions and compares bribe modes 
     async call() {
       return ethUsdIface.encodeFunctionResult("latestRoundData", [1n, 2000n * 10n ** 8n, 1n, BigInt(HEADER.timestamp), 1n]);
     },
+    async getBalance() {
+      return 1_000_000_000_000_000_000n;
+    },
   };
 
   // Both 0-hop USDC (gas-priority-fee -> $12 = 0.006 ETH) and 1-hop WETH (coinbase-transfer -> 0.005 ETH)

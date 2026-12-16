@@ -1693,6 +1693,9 @@ export class EthSimulateV1Simulator {
         logs: meta.logs,
         warmAllowances: this.warmAllowanceCache,
         ...(resolvedStaticCalls ? { resolvedStaticCalls } : {}),
+        ...(original.preProfitTokenBalance !== undefined
+          ? { preProfitTokenBalance: original.preProfitTokenBalance }
+          : {}),
         effectiveExecutorCode: effectiveCode,
         preferRawEntry: this.preferRawEntry,
         // Single-tx debug_traceCall cannot replay victim prefixCalls state; Tier-1 symbolic lowering covers overlay mode in <1ms.

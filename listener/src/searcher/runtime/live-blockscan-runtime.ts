@@ -5262,6 +5262,9 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         evGate: runtimeAtomicPolicy.evGate,
         bribeAllAboveGas: runtimeAtomicPolicy.bribeAllAboveGas,
         preferRawEntry: rawExecutionEntry,
+        walletFloorWei: executionCore.walletFloorWei,
+        nativeSweepSupported: executionCore.nativeCoinbaseSweep,
+        fastV3SweepSupported: executionCore.fastV3Sweep,
         dirtyInput: {
           logs: params.logs ?? [],
         },

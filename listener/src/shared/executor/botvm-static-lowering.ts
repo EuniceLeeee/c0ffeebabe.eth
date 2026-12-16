@@ -2,6 +2,7 @@ import { MaxUint256, getBytes, hexlify } from "ethers";
 import {
   addressToBytes,
   concatBytes,
+  encodeAssertBalanceGte,
   encodeCall,
   encodeCallCb,
   encodeCallValue,
@@ -140,6 +141,140 @@ export function encodeEnsureAllowance(
   );
 }
 
+type FlowTokenEvent = { readonly kind: "credit" | "debit"; readonly token: string; readonly amount: bigint };
+
+function extractExecutorTokenEvents(
+  logs: readonly StaticLoweringSimLog[],
+  executorLower: string,
+): readonly FlowTokenEvent[] {
+  const events: FlowTokenEvent[] = [];
+  for (const log of logs) {
+    const addr = log.address?.toLowerCase();
+    const t0 = log.topics?.[0]?.toLowerCase();
+    if (!addr || !t0) continue;
+    if (t0 === TRANSFER_TOPIC && log.topics.length >= 3) {
+      const from = topicAddress(log.topics[1]);
+      const to = topicAddress(log.topics[2]);
+      const amt = parseLogUint256(log.data);
+      if (!from || !to || amt === null || amt <= 0n || from === to) continue;
+      if (from === executorLower) events.push({ kind: "debit", token: addr, amount: amt });
+      if (to === executorLower) events.push({ kind: "credit", token: addr, amount: amt });
+    } else if (t0 === WETH_DEPOSIT_TOPIC && addr === WETH_ADDRESS && log.topics.length >= 2) {
+      const dst = topicAddress(log.topics[1]);
+      const amt = parseLogUint256(log.data);
+      if (dst === executorLower && amt !== null && amt > 0n) {
+        events.push({ kind: "debit", token: ZERO_ADDRESS, amount: amt });
+        events.push({ kind: "credit", token: WETH_ADDRESS, amount: amt });
+      }
+    } else if (t0 === WETH_WITHDRAWAL_TOPIC && addr === WETH_ADDRESS && log.topics.length >= 2) {
+      const src = topicAddress(log.topics[1]);
+      const amt = parseLogUint256(log.data);
+      if (src === executorLower && amt !== null && amt > 0n) {
+        events.push({ kind: "debit", token: WETH_ADDRESS, amount: amt });
+        events.push({ kind: "credit", token: ZERO_ADDRESS, amount: amt });
+      }
+    }
+  }
+  return events;
+}
+
+/**
+ * Extract claimed surplus and exact per-exit-hop (amountIn, amountOut) from the
+ * ordered eth_simulateV1 logs of a verified `runtime-claim-exit-flow` execution.
+ *
+ * Fail-closed: returns null whenever the claimed surplus or any exit hop output
+ * cannot be unambiguously reconstructed from logs.
+ */
+export function extractClaimExitHopAmountsFromSimLogs(input: {
+  readonly claimToken: string;
+  readonly settlementToken: string;
+  readonly exitLegs: readonly ParsedFlowLeg[];
+  readonly netProfit: bigint;
+  readonly executor: string;
+  readonly logs: readonly StaticLoweringSimLog[];
+}): { readonly claimedAmount: bigint; readonly exitHopAmounts: readonly LoweredHopAmounts[] } | null {
+  const { exitLegs, netProfit, logs } = input;
+  if (netProfit <= 0n || exitLegs.length > 4) return null;
+  const exec = input.executor.toLowerCase();
+  const claimToken = input.claimToken.toLowerCase();
+  const settlementToken = input.settlementToken.toLowerCase();
+  const events = extractExecutorTokenEvents(logs, exec);
+
+  if (exitLegs.length === 0) {
+    if (claimToken !== settlementToken) return null;
+    if (claimToken !== ZERO_ADDRESS) {
+      let sum = 0n;
+      for (const ev of events) {
+        if (ev.kind === "credit" && ev.token === claimToken) sum += ev.amount;
+      }
+      if (sum !== netProfit) return null;
+    }
+    return { claimedAmount: netProfit, exitHopAmounts: [] };
+  }
+
+  if (claimToken === ZERO_ADDRESS) return null;
+  let claimIdx = -1;
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i]!;
+    if (ev.kind === "credit" && ev.token === claimToken && ev.amount > 0n) {
+      claimIdx = i;
+      break;
+    }
+  }
+  if (claimIdx < 0) return null;
+  const claimedAmount = events[claimIdx]!.amount;
+  let cursor = claimIdx + 1;
+  let curIn = claimedAmount;
+  const exitHopAmounts: LoweredHopAmounts[] = [];
+
+  for (let i = 0; i < exitLegs.length; i++) {
+    const leg = exitLegs[i]!;
+    const tokIn = leg.tokenIn.toLowerCase();
+    const tokOut = leg.tokenOut.toLowerCase();
+    if (i === 0 && tokIn !== claimToken) return null;
+    if (i === exitLegs.length - 1) {
+      if (tokOut !== settlementToken) return null;
+      if (tokOut !== ZERO_ADDRESS) {
+        let matched = false;
+        for (let j = cursor; j < events.length; j++) {
+          const ev = events[j]!;
+          if (ev.kind === "credit" && ev.token === tokOut && ev.amount === netProfit) {
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) {
+          let sum = 0n;
+          for (let j = cursor; j < events.length; j++) {
+            const ev = events[j]!;
+            if (ev.kind === "credit" && ev.token === tokOut) sum += ev.amount;
+          }
+          if (sum !== netProfit) return null;
+        }
+      }
+      exitHopAmounts.push({ tokenIn: tokIn, tokenOut: tokOut, amountIn: curIn, amountOut: netProfit });
+      break;
+    }
+
+    let matchedIdx = -1;
+    for (let j = cursor; j < events.length; j++) {
+      const ev = events[j]!;
+      if (ev.kind === "credit" && ev.token === tokOut) {
+        matchedIdx = j;
+        break;
+      }
+    }
+    if (matchedIdx < 0) return null;
+    const outAmt = events[matchedIdx]!.amount;
+    if (outAmt <= 0n) return null;
+    exitHopAmounts.push({ tokenIn: tokIn, tokenOut: tokOut, amountIn: curIn, amountOut: outAmt });
+    cursor = matchedIdx + 1;
+    curIn = outAmt;
+  }
+
+  return { claimedAmount, exitHopAmounts };
+}
+
 /**
  * Extract exact per-hop (amountIn, amountOut) from the ordered eth_simulateV1
  * logs of a verified runtime-amount-flow execution.
@@ -159,36 +294,7 @@ export function extractHopAmountsFromSimLogs(input: {
   if (legs.length === 0 || flashAmount <= 0n || netProfit < 0n) return null;
   const exec = input.executor.toLowerCase();
   const flashToken = legs[0]!.tokenIn.toLowerCase();
-
-  type FlowEvent = { readonly kind: "credit" | "debit"; readonly token: string; readonly amount: bigint };
-  const events: FlowEvent[] = [];
-  for (const log of logs) {
-    const addr = log.address?.toLowerCase();
-    const t0 = log.topics?.[0]?.toLowerCase();
-    if (!addr || !t0) continue;
-    if (t0 === TRANSFER_TOPIC && log.topics.length >= 3) {
-      const from = topicAddress(log.topics[1]);
-      const to = topicAddress(log.topics[2]);
-      const amt = parseLogUint256(log.data);
-      if (!from || !to || amt === null || amt <= 0n || from === to) continue;
-      if (from === exec) events.push({ kind: "debit", token: addr, amount: amt });
-      if (to === exec) events.push({ kind: "credit", token: addr, amount: amt });
-    } else if (t0 === WETH_DEPOSIT_TOPIC && addr === WETH_ADDRESS && log.topics.length >= 2) {
-      const dst = topicAddress(log.topics[1]);
-      const amt = parseLogUint256(log.data);
-      if (dst === exec && amt !== null && amt > 0n) {
-        events.push({ kind: "debit", token: ZERO_ADDRESS, amount: amt });
-        events.push({ kind: "credit", token: WETH_ADDRESS, amount: amt });
-      }
-    } else if (t0 === WETH_WITHDRAWAL_TOPIC && addr === WETH_ADDRESS && log.topics.length >= 2) {
-      const src = topicAddress(log.topics[1]);
-      const amt = parseLogUint256(log.data);
-      if (src === exec && amt !== null && amt > 0n) {
-        events.push({ kind: "debit", token: WETH_ADDRESS, amount: amt });
-        events.push({ kind: "credit", token: ZERO_ADDRESS, amount: amt });
-      }
-    }
-  }
+  const events = extractExecutorTokenEvents(logs, exec);
 
   let cursor = 0;
   if (hasFlashLoanWrapper) {
@@ -759,9 +865,124 @@ export function lowerResolvedPlanToDirectScript(input: {
   readonly logs: readonly StaticLoweringSimLog[];
   readonly warmAllowances?: ReadonlySet<string>;
   readonly resolvedStaticCalls?: ReadonlyMap<string, string>;
+  readonly preProfitTokenBalance?: bigint;
 }): StaticLoweringResult | null {
-  const { root, compiledRootScript, executor, netProfit, logs, warmAllowances, resolvedStaticCalls } = input;
+  const { root, compiledRootScript, executor, netProfit, logs, warmAllowances, resolvedStaticCalls, preProfitTokenBalance } = input;
   if (netProfit <= 0n) return null;
+
+  // Native Tier-1 lowering for zero-flash `runtime-claim-exit-flow` (0..4 exit hops):
+  // lowers the claim action and/or exit swap legs into direct BotVM opcodes while
+  // appending an atomic `0x08 ASSERT_BALANCE_GTE(settlementToken, preBalance + minimumReturn)`
+  // conservation & minimum-return guard (fail-closed if preProfitTokenBalance is absent or native ETH).
+  if (root.adapterId === "runtime-claim-exit-flow") {
+    if (
+      typeof root.params.claimProgram !== "string" ||
+      typeof root.params.exitLegs !== "string" ||
+      root.children.length > 0 ||
+      root.amount !== 0n
+    ) {
+      return null;
+    }
+    const settlementToken = root.tokenOut.toLowerCase();
+    if (settlementToken === ZERO_ADDRESS || preProfitTokenBalance === undefined || preProfitTokenBalance < 0n) {
+      return null;
+    }
+    const minimumReturn =
+      typeof root.params.minimumReturn === "bigint"
+        ? root.params.minimumReturn
+        : typeof root.params.minimumReturn === "string" || typeof root.params.minimumReturn === "number"
+          ? BigInt(root.params.minimumReturn)
+          : 1n;
+    if (minimumReturn < 1n || netProfit < minimumReturn) return null;
+    const minPostSettlement = preProfitTokenBalance + minimumReturn;
+    if (minPostSettlement > MaxUint256) return null;
+
+    let exitLegs: ParsedFlowLeg[];
+    try {
+      exitLegs = JSON.parse(root.params.exitLegs) as ParsedFlowLeg[];
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(exitLegs) || exitLegs.length > 4) return null;
+
+    const claimAmounts = extractClaimExitHopAmountsFromSimLogs({
+      claimToken: root.tokenIn,
+      settlementToken: root.tokenOut,
+      exitLegs,
+      netProfit,
+      executor,
+      logs,
+    });
+    if (!claimAmounts) return null;
+
+    const counters = { omittedAllowances: 0, emittedAllowances: 0 };
+    const chunks: Uint8Array[] = [];
+    let loweredLegs = 0;
+    let fallbackLegs = 0;
+
+    const claimProgBytes = fastHexBytes(root.params.claimProgram);
+    const loweredClaim = lowerRuntimeAmountProgram(claimProgBytes, {
+      amountIn: 0n,
+      amountOut: claimAmounts.claimedAmount,
+      warmAllowances,
+      resolvedStaticCalls,
+      depth: 0,
+      counters,
+    });
+    if (loweredClaim && loweredClaim.length > 0) {
+      chunks.push(loweredClaim);
+      loweredLegs++;
+    } else {
+      chunks.push(runtimeProgramScript(claimProgBytes, 0n));
+      fallbackLegs++;
+    }
+
+    for (let i = 0; i < exitLegs.length; i++) {
+      const leg = exitLegs[i]!;
+      const amounts = claimAmounts.exitHopAmounts[i]!;
+      const progBytes = fastHexBytes(leg.program);
+      const lowered = lowerRuntimeAmountProgram(progBytes, {
+        amountIn: amounts.amountIn,
+        amountOut: amounts.amountOut,
+        warmAllowances,
+        resolvedStaticCalls,
+        depth: 0,
+        counters,
+      });
+      if (lowered && lowered.length > 0) {
+        chunks.push(lowered);
+        loweredLegs++;
+      } else {
+        chunks.push(runtimeProgramScript(progBytes, amounts.amountIn));
+        fallbackLegs++;
+      }
+    }
+
+    if (loweredLegs === 0) return null;
+
+    // Atomic conservation & minimum-return guard for zero-flash Claim execution.
+    chunks.push(encodeAssertBalanceGte(root.tokenOut, minPostSettlement));
+    const rawScript = concatBytes(...chunks);
+    const fused = fuseConsecutiveUniV4Unlocks(rawScript, executor);
+    const script = fused.script;
+    const hopAmounts: LoweredHopAmounts[] = [
+      {
+        tokenIn: root.tokenIn.toLowerCase(),
+        tokenOut: root.tokenIn.toLowerCase(),
+        amountIn: 0n,
+        amountOut: claimAmounts.claimedAmount,
+      },
+      ...claimAmounts.exitHopAmounts,
+    ];
+    return {
+      script,
+      scriptHex: hexlify(script),
+      loweredLegs,
+      fallbackLegs,
+      hopAmounts,
+      ...counters,
+    };
+  }
 
   const isDirectFlow = root.adapterId === "runtime-amount-flow";
   const flowNode = isDirectFlow
@@ -968,6 +1189,16 @@ export function collectPlanAllowancePairs(
         const legs = JSON.parse(node.params.legs) as ParsedFlowLeg[];
         for (const leg of legs) scanProg(fastHexBytes(leg.program), 0);
       } catch { /* ignore malformed */ }
+    } else if (node.adapterId === "runtime-claim-exit-flow") {
+      try {
+        if (typeof node.params.claimProgram === "string") {
+          scanProg(fastHexBytes(node.params.claimProgram), 0);
+        }
+        if (typeof node.params.exitLegs === "string") {
+          const legs = JSON.parse(node.params.exitLegs) as ParsedFlowLeg[];
+          for (const leg of legs) scanProg(fastHexBytes(leg.program), 0);
+        }
+      } catch { /* ignore malformed */ }
     }
     for (const c of node.children) visit(c);
   };
@@ -993,29 +1224,65 @@ export function collectNeededPlanStaticCalls(input: {
 }): readonly PlanStaticCallSpec[] {
   const { root, executor, netProfit, logs, warmAllowances, resolvedStaticCalls } = input;
   if (netProfit <= 0n) return [];
-  const isDirectFlow = root.adapterId === "runtime-amount-flow";
-  const flowNode = isDirectFlow
-    ? root
-    : root.children.find((c) => c.adapterId === "runtime-amount-flow");
-  if (!flowNode || typeof flowNode.params.legs !== "string" || flowNode.params.settlementProgram !== undefined) {
-    return [];
-  }
   let legs: ParsedFlowLeg[];
-  try {
-    legs = JSON.parse(flowNode.params.legs) as ParsedFlowLeg[];
-  } catch {
-    return [];
-  }
-  if (!Array.isArray(legs) || legs.length === 0 || legs.length > 6) return [];
+  let hopAmounts: readonly LoweredHopAmounts[] | null;
+  if (root.adapterId === "runtime-claim-exit-flow") {
+    if (typeof root.params.claimProgram !== "string" || typeof root.params.exitLegs !== "string") {
+      return [];
+    }
+    let exitLegs: ParsedFlowLeg[];
+    try {
+      exitLegs = JSON.parse(root.params.exitLegs) as ParsedFlowLeg[];
+    } catch {
+      return [];
+    }
+    if (!Array.isArray(exitLegs) || exitLegs.length > 4) return [];
+    const claimAmounts = extractClaimExitHopAmountsFromSimLogs({
+      claimToken: root.tokenIn,
+      settlementToken: root.tokenOut,
+      exitLegs,
+      netProfit,
+      executor,
+      logs,
+    });
+    if (!claimAmounts) return [];
+    legs = [
+      { tokenIn: root.tokenIn, tokenOut: root.tokenIn, program: root.params.claimProgram },
+      ...exitLegs,
+    ];
+    hopAmounts = [
+      {
+        tokenIn: root.tokenIn.toLowerCase(),
+        tokenOut: root.tokenIn.toLowerCase(),
+        amountIn: 0n,
+        amountOut: claimAmounts.claimedAmount,
+      },
+      ...claimAmounts.exitHopAmounts,
+    ];
+  } else {
+    const isDirectFlow = root.adapterId === "runtime-amount-flow";
+    const flowNode = isDirectFlow
+      ? root
+      : root.children.find((c) => c.adapterId === "runtime-amount-flow");
+    if (!flowNode || typeof flowNode.params.legs !== "string" || flowNode.params.settlementProgram !== undefined) {
+      return [];
+    }
+    try {
+      legs = JSON.parse(flowNode.params.legs) as ParsedFlowLeg[];
+    } catch {
+      return [];
+    }
+    if (!Array.isArray(legs) || legs.length === 0 || legs.length > 6) return [];
 
-  const hopAmounts = extractHopAmountsFromSimLogs({
-    legs,
-    flashAmount: flowNode.amount,
-    netProfit,
-    executor,
-    hasFlashLoanWrapper: !isDirectFlow,
-    logs,
-  });
+    hopAmounts = extractHopAmountsFromSimLogs({
+      legs,
+      flashAmount: flowNode.amount,
+      netProfit,
+      executor,
+      hasFlashLoanWrapper: !isDirectFlow,
+      logs,
+    });
+  }
   if (!hopAmounts || hopAmounts.length !== legs.length) return [];
 
   const seen = new Set<string>();

@@ -1,11 +1,18 @@
 import { getAddress } from "ethers";
+import { ADDR } from "../../shared/constants/addresses.js";
 import {
-  canPayBribeViaCoinbase,
   type BribePaymentMode,
 } from "../../shared/coinbase-bribe.js";
 import {
   resolveBlockScanExecutionRounding,
 } from "../../shared/executor/amount-rounding.js";
+import {
+  buildSettledBundleSubmission,
+  buildSettledEvaluatedWave,
+  settleVerifiedExecution,
+  type SettledExecutionDecision,
+} from "../execution/execution-settlement.js";
+import { runFinalSimWithLowering } from "../simulator/final-sim-lowering.js";
 import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
 import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
 import { publishedEffectiveEnumerationMids } from "../blockscan-eth-view.js";
@@ -60,8 +67,11 @@ export interface ClaimEvCandidateResult {
   readonly candidate: ClaimExitCandidate;
   readonly built: ClaimBuiltPlan;
   readonly simulation: SimulationResult;
+  readonly lowered: boolean;
   readonly ev: EvEvaluation;
+  readonly settlement: SettledExecutionDecision;
   readonly effectiveBribeMode: BribePaymentMode;
+  readonly executeCalldataHex: string;
 }
 
 export interface ClaimInstanceDiagnostic {
@@ -99,7 +109,8 @@ export interface EvaluateClaimOpportunitiesInput {
   readonly owner: string;
   readonly rpcUrl: string;
   readonly provider: Parameters<typeof evaluateEv>[0];
-  readonly simulator: Pick<EthSimulateV1Simulator, "simulate">;
+  readonly simulator: Pick<EthSimulateV1Simulator, "simulate"> &
+    Partial<Pick<EthSimulateV1Simulator, "tryLowerProfitablePlan">>;
   readonly dryRunOnly: boolean;
   readonly bundleRouter?: BundleRouter;
   readonly victimTxHash?: string;
@@ -110,6 +121,12 @@ export interface EvaluateClaimOpportunitiesInput {
   readonly evGate?: boolean;
   readonly bribeAllAboveGas?: boolean;
   readonly preferRawEntry?: boolean;
+  readonly walletBalanceWei?: bigint;
+  readonly walletFloorWei?: bigint;
+  readonly nativeSweepSupported?: boolean;
+  readonly fastV3SweepSupported?: boolean;
+  readonly allowPriorityFeeAutoSelect?: boolean;
+  readonly getOwnerAvailableEthWei?: () => Promise<bigint> | bigint;
   readonly executionRoundingRawUnits?: bigint;
   readonly valuation?: ProfitTokenValuation;
   readonly dirtyInput?: {
@@ -284,6 +301,31 @@ export async function evaluateClaimOpportunities(
     });
 
   const diagnostics: ClaimInstanceDiagnostic[] = [];
+  let resolvedWalletBalanceWei: bigint | undefined = input.walletBalanceWei;
+  const resolveWalletBalanceWei = async (): Promise<bigint> => {
+    if (resolvedWalletBalanceWei !== undefined) return resolvedWalletBalanceWei;
+    if (input.getOwnerAvailableEthWei) {
+      try {
+        resolvedWalletBalanceWei = BigInt(await input.getOwnerAvailableEthWei());
+        return resolvedWalletBalanceWei;
+      } catch {
+        // Fall through to provider/dry-run handling.
+      }
+    }
+    const maybeBalanceProvider = input.provider as { getBalance?: (addr: string) => Promise<bigint> };
+    if (typeof maybeBalanceProvider.getBalance === "function") {
+      try {
+        resolvedWalletBalanceWei = BigInt(await maybeBalanceProvider.getBalance(input.owner));
+        return resolvedWalletBalanceWei;
+      } catch {
+        // Fall through to fail-closed or dry-run synthetic balance.
+      }
+    }
+    // Fail closed in live mode; in unit/dry-run tests with mock providers lacking getBalance, use synthetic balance.
+    resolvedWalletBalanceWei = input.dryRunOnly ? 10n * 10n ** 18n : 0n;
+    return resolvedWalletBalanceWei;
+  };
+
   let bestResult: ClaimEvCandidateResult | null = null;
   let bestReasonForPositiveProof = "";
 
@@ -407,12 +449,21 @@ export async function evaluateClaimOpportunities(
         continue;
       }
 
-      const effectiveBribeMode: BribePaymentMode = canPayBribeViaCoinbase(
-        configuredBribeMode,
-        built.plan.profitToken,
-      )
-        ? "coinbase-transfer"
-        : "gas-priority-fee";
+      // Unified final-simulation + BotVM v3 static lowering (Tier-1 supports runtime-claim-exit-flow
+      // with atomic 0x08 conservation & minimumReturn guard, and re-verifies via eth_simulateV1).
+      const loweringOutcome = await runFinalSimWithLowering({
+        mode: "single-lowered",
+        plan: built.plan,
+        unloweredSim: sim,
+        lowerProfitableSimulation: input.simulator.tryLowerProfitablePlan?.bind(input.simulator),
+        signal,
+        loweringDeadlineAtMs: deadlineAtMs,
+      });
+      const finalSim = loweringOutcome.finalSim;
+      const executeCalldataHex =
+        loweringOutcome.lowered && finalSim.calldata && finalSim.calldata !== "0x"
+          ? finalSim.calldata
+          : built.calldata;
 
       const evPolicy: EvPolicy = {
         profitMode: "positive-ev",
@@ -424,8 +475,8 @@ export async function evaluateClaimOpportunities(
       const ev = await evaluateEv(
         input.provider,
         built.plan.profitToken,
-        sim.netProfit,
-        sim.gasUsed,
+        finalSim.netProfit,
+        finalSim.gasUsed,
         evPolicy,
         valuation,
         input.source.number,
@@ -440,41 +491,78 @@ export async function evaluateClaimOpportunities(
         },
       );
 
-      const gateOk =
-        !evPolicy.evGate ||
-        (ev.valuationAvailable &&
-          ev.gasMeasurementAvailable &&
-          ev.feeStateAvailable &&
-          ev.netEvWei > minNetEth);
-
-      if (!gateOk) {
+      if (!ev.valuationAvailable || !ev.gasMeasurementAvailable || !ev.feeStateAvailable) {
         if (instanceBest === null) {
           instanceStatus = "below_ev_gate";
           instanceReason = !ev.valuationAvailable
             ? `unpriceable settlement token ${built.plan.profitToken}`
-            : `netEvWei ${ev.netEvWei} <= minNetEth ${minNetEth}`;
+            : "missing fee or gas measurement";
         }
         continue;
       }
 
+      const walletBalance = await resolveWalletBalanceWei();
+      const settlement = settleVerifiedExecution({
+        profitToken: built.plan.profitToken,
+        rawSwapGasUsed: finalSim.gasUsed,
+        nextBaseFee: ev.maxBaseFeePerGas,
+        grossProfitWeth: ev.expectedProfitEth,
+        ...(built.plan.profitToken.toLowerCase() === ADDR.WETH.toLowerCase()
+          ? { simulatedProfitWeth: finalSim.netProfit }
+          : {}),
+        minNetProfitWei: evPolicy.evGate ? minNetEth : 0n,
+        bribeBps: BigInt(input.bribeBps),
+        walletBalance,
+        walletFloorWei: input.walletFloorWei,
+        preWethBalance: finalSim.preProfitTokenBalance,
+        executeCalldataHex,
+        nativeSweepSupported: input.nativeSweepSupported ?? true,
+        fastV3SweepSupported: input.fastV3SweepSupported ?? true,
+        allowPriorityFeeAutoSelect: input.allowPriorityFeeAutoSelect ?? true,
+        useRawEntry: input.preferRawEntry ?? true,
+      });
+
+      const gateOk =
+        settlement !== null &&
+        (!evPolicy.evGate || settlement.expectedNetProfitWei > minNetEth);
+
+      if (!gateOk || !settlement) {
+        if (instanceBest === null) {
+          instanceStatus = "below_ev_gate";
+          instanceReason = `netEvWei ${settlement?.expectedNetProfitWei ?? ev.netEvWei} <= minNetEth ${minNetEth}`;
+        }
+        continue;
+      }
+
+      const effectiveBribeMode = settlement.bribeMode;
+      const settledEv: EvEvaluation = {
+        ...ev,
+        gasUnits: settlement.totalGasUsed,
+        gasCostEth: settlement.baseGasCostWei,
+        bidEth: settlement.coinbaseBidWei,
+        netEvWei: settlement.expectedNetProfitWei,
+      };
       const candidateResult: ClaimEvCandidateResult = Object.freeze({
         claimQuote: quote,
         candidate,
         built,
-        simulation: sim,
-        ev,
+        simulation: finalSim,
+        lowered: loweringOutcome.lowered,
+        ev: settledEv,
+        settlement,
         effectiveBribeMode,
+        executeCalldataHex,
       });
 
       instanceStatus = "admitted";
-      if (instanceBest === null || candidateResult.ev.netEvWei > instanceBest.ev.netEvWei) {
+      if (instanceBest === null || candidateResult.settlement.expectedNetProfitWei > instanceBest.settlement.expectedNetProfitWei) {
         instanceBest = candidateResult;
         instanceReason = effectiveBribeMode;
       }
 
       if (
         bestResult === null ||
-        candidateResult.ev.netEvWei > bestResult.ev.netEvWei
+        candidateResult.settlement.expectedNetProfitWei > bestResult.settlement.expectedNetProfitWei
       ) {
         bestResult = candidateResult;
       }
@@ -495,33 +583,27 @@ export async function evaluateClaimOpportunities(
 
   const recordedSubmissions: BundleSubmission[] = [];
   if (bestResult) {
-    const submission: BundleSubmission = {
+    const submission = buildSettledBundleSubmission({
+      decision: bestResult.settlement,
       victimTxHash: input.victimTxHash ?? "",
       mode: "standalone",
-      profitMode: "positive-ev",
       profitToken: bestResult.built.plan.profitToken,
-      backrunCalldata: bestResult.built.calldata,
+      backrunCalldata: bestResult.executeCalldataHex,
       targetBlock: input.source.number + 1,
       expectedProfit: bestResult.simulation.netProfit,
       expectedProfitEth: bestResult.ev.expectedProfitEth,
       bribeBps: input.bribeBps,
-      bribeWei: bestResult.ev.bidEth,
       maxBaseFeePerGas: bestResult.ev.maxBaseFeePerGas,
-      gasUsed: bestResult.ev.gasUnits,
-      ...(bestResult.simulation.preProfitTokenBalance !== undefined
-        ? { preWethBalance: bestResult.simulation.preProfitTokenBalance }
-        : {}),
-      safety: {
-        leavesStandingPosition: false,
-        authorized: true,
-      },
-    };
+      preWethBalance: bestResult.simulation.preProfitTokenBalance,
+      leavesStandingPosition: false,
+    });
     if (input.bundleRouter) {
       await input.bundleRouter.submit(submission);
       recordedSubmissions.push(submission);
     }
     if (input.onWaveReady) {
-      const wave: BackrunEvaluatedWave = {
+      const wave = buildSettledEvaluatedWave({
+        decision: bestResult.settlement,
         wave: 1,
         victimTxHash: input.victimTxHash ?? "",
         targetBlock: input.source.number + 1,
@@ -533,25 +615,12 @@ export async function evaluateClaimOpportunities(
         amountInWeth: 0n,
         profitToken: bestResult.built.plan.profitToken,
         expectedGrossProfitRaw: bestResult.simulation.netProfit,
-        bribeMode: bestResult.effectiveBribeMode,
-        maxPriorityFeePerGas:
-          bestResult.effectiveBribeMode === "gas-priority-fee" &&
-          bestResult.ev.gasUnits > 0n
-            ? bestResult.ev.bidEth / bestResult.ev.gasUnits
-            : 0n,
-        ...(bestResult.simulation.preProfitTokenBalance !== undefined
-          ? { preWethBalance: bestResult.simulation.preProfitTokenBalance }
-          : {}),
-        executeCalldataHex: bestResult.built.calldata,
-        sweepCalldataHex: bestResult.built.calldata,
         expectedGrossProfitWeth: bestResult.ev.expectedProfitEth,
-        expectedBaseGasCostWei: bestResult.ev.gasCostEth,
-        coinbaseBidWei: bestResult.ev.bidEth,
-        expectedNetProfitWei: bestResult.ev.netEvWei,
-        gasUsed: bestResult.ev.gasUnits,
+        executeCalldataHex: bestResult.executeCalldataHex,
         nextBaseFeePerGas: bestResult.ev.maxBaseFeePerGas,
         evalMs: Math.round(performance.now() - evalStartedAt),
-      };
+        preWethBalance: bestResult.simulation.preProfitTokenBalance,
+      });
       await input.onWaveReady(wave);
     }
   }

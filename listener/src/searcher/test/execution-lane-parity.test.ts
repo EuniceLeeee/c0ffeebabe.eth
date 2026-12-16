@@ -2,11 +2,24 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import http from "node:http";
 import test from "node:test";
-import { AbiCoder, Interface, MaxUint256, toBeHex } from "ethers";
+import { AbiCoder, Interface, MaxUint256, hexlify, toBeHex } from "ethers";
 import { ADDR } from "../../shared/constants/addresses.js";
+import { compilePlan } from "../../shared/compiler/compiler.js";
+import { buildLoweredBotVmCandidates } from "../../shared/executor/botvm-execution-optimizer.js";
+import { loadBotVmRuntimeCode } from "../../shared/executor/botvm-executor.js";
+import {
+  collectPlanAllowancePairs,
+  lowerResolvedPlanToDirectScript,
+  type StaticLoweringSimLog,
+} from "../../shared/executor/botvm-static-lowering.js";
+import { RuntimeAmountProgram } from "../../adapters/runtime-amount-program.js";
+import "../../adapters/index.js";
 import { BackrunOverlayGraph } from "../backrun/backrun-overlay-graph.js";
 import { BackrunRouteCompilerImpl } from "../backrun/backrun-route-compiler.js";
 import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
+import {
+  settleVerifiedExecution,
+} from "../execution/execution-settlement.js";
 import { compileClaimExitRuntimeLeg } from "../claim/claim-exit-planner.js";
 import {
   resolveExecutionLegOptimization,
@@ -628,4 +641,235 @@ test("Phase A negative guards: resolveExecutionLegOptimization and execution-bou
     claimLeak.some((v) => v.includes("missing shared execution call compileExecutionLeg")),
     `must require compileExecutionLeg in claim-exit-planner.ts: ${claimLeak.join("; ")}`,
   );
+
+  // Negative case 5: Claim candidate source bypassing runFinalSimWithLowering / settleVerifiedExecution
+  const claimSettlementLeak = executionBoundaryViolations(
+    "src/searcher/claim/claim-candidate-source.ts",
+    `
+      export async function evaluateClaimOpportunities(input: any) {
+        return input.simulator.simulate(input.plan);
+      }
+    `,
+  );
+  assert(
+    claimSettlementLeak.some((v) => v.includes("missing shared execution call runFinalSimWithLowering")),
+    `must require runFinalSimWithLowering in claim-candidate-source.ts: ${claimSettlementLeak.join("; ")}`,
+  );
+  assert(
+    claimSettlementLeak.some((v) => v.includes("missing shared execution call settleVerifiedExecution")),
+    `must require settleVerifiedExecution in claim-candidate-source.ts: ${claimSettlementLeak.join("; ")}`,
+  );
+});
+
+test("Phase B: BotVM Tier-1 static lowering natively lowers runtime-claim-exit-flow (0-hop, 1-hop, 2-hop, including Victim prefix mode) with atomic 0x08 conservation guard and unified settlement", async () => {
+  const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+  const padTopic = (addr: string) => "0x" + addr.toLowerCase().replace(/^0x/, "").padStart(64, "0");
+  const transferLog = (token: string, from: string, to: string, amount: bigint): StaticLoweringSimLog => ({
+    address: token,
+    topics: [TRANSFER_TOPIC, padTopic(from), padTopic(to)],
+    data: toBeHex(amount, 32),
+  });
+
+  const claimPair = "0x0000000000000000000000000000000000c10001";
+  const hopPool1 = "0x0000000000000000000000000000000000c10002";
+  const hopPool2 = "0x0000000000000000000000000000000000c10003";
+  const skimIface = new Interface(["function skim(address)"]);
+  const swapIface = new Interface(["function swapExact(uint256)"]);
+
+  // Build real RuntimeAmountProgram v1 for claim (0-in -> skim) and exit swap legs (op4 allowance + CALL)
+  const claimProgHex = hexlify(
+    new RuntimeAmountProgram()
+      .call(claimPair, skimIface.encodeFunctionData("skim", [EXECUTOR]))
+      .bytes(),
+  );
+  const buildExitLegHex = (tokenIn: string, pool: string) =>
+    hexlify(
+      new RuntimeAmountProgram()
+        .allowance(tokenIn, pool, 0, MaxUint256)
+        .call(pool, swapIface.encodeFunctionData("swapExact", [0n]), { patches: [{ offset: 4, reg: 0 }] })
+        .bytes(),
+    );
+
+  const exitLeg1Hex = buildExitLegHex(DAI, hopPool1);
+  const exitLeg2Hex = buildExitLegHex(USDC, hopPool2);
+  const botV3Code = loadBotVmRuntimeCode(ORIGIN).code;
+  const preBalance = 500_000_000_000_000_000n;
+
+  // Case 1: 0-hop Claim (DAI -> DAI) with allowTier2CallTree: false (Victim-prefix Backrun mode!)
+  {
+    const root = {
+      adapterId: "runtime-claim-exit-flow",
+      target: EXECUTOR,
+      tokenIn: DAI,
+      tokenOut: DAI,
+      amount: 0n,
+      params: {
+        claimProgram: claimProgHex,
+        exitLegs: JSON.stringify([]),
+        minimumReturn: 1_000n,
+        quoteToleranceRawUnits: 0n,
+      },
+      children: [],
+    };
+    const origScript = compilePlan(root, EXECUTOR);
+    const logs = [transferLog(DAI, claimPair, EXECUTOR, 50_000n)];
+
+    // Fail-closed without preProfitTokenBalance
+    assert.equal(
+      lowerResolvedPlanToDirectScript({
+        root,
+        compiledRootScript: origScript,
+        executor: EXECUTOR,
+        netProfit: 50_000n,
+        logs,
+      }),
+      null,
+      "Claim lowering MUST fail closed when preProfitTokenBalance is missing",
+    );
+
+    const candidates = await buildLoweredBotVmCandidates({
+      root,
+      compiledRootScript: origScript,
+      executor: EXECUTOR,
+      netProfit: 50_000n,
+      logs,
+      preProfitTokenBalance: preBalance,
+      effectiveExecutorCode: botV3Code,
+      allowTier2CallTree: false,
+    });
+    assert(candidates.length >= 1, "0-hop Claim must produce >= 1 lowered candidate even with Victim prefix (allowTier2CallTree=false)");
+    assert(candidates[0]!.script.length < origScript.length, "0-hop lowered script must be smaller than unlowered 0x0e wrapper");
+    // Trailing opcode MUST be 0x08 ASSERT_BALANCE_GTE(DAI, preBalance + minimumReturn)
+    const s = candidates[0]!.script;
+    assert.equal(s[s.length - 53], 0x08, "lowered Claim script must terminate with atomic 0x08 ASSERT_BALANCE_GTE");
+  }
+
+  // Case 2: 1-hop Claim + Exit (DAI -> WETH) with warm allowance omission
+  {
+    const root = {
+      adapterId: "runtime-claim-exit-flow",
+      target: EXECUTOR,
+      tokenIn: DAI,
+      tokenOut: WETH,
+      amount: 0n,
+      params: {
+        claimProgram: claimProgHex,
+        exitLegs: JSON.stringify([{ tokenIn: DAI, tokenOut: WETH, program: exitLeg1Hex }]),
+        minimumReturn: 9_000n,
+        quoteToleranceRawUnits: 0n,
+      },
+      children: [],
+    };
+    const origScript = compilePlan(root, EXECUTOR);
+    const allowances = collectPlanAllowancePairs(root);
+    assert.equal(allowances.length, 1, "collectPlanAllowancePairs must discover op4 allowances inside Claim exitLegs");
+    assert.equal(allowances[0]!.token, DAI);
+    assert.equal(allowances[0]!.spender, hopPool1);
+
+    const logs = [
+      transferLog(DAI, claimPair, EXECUTOR, 50_000n),
+      transferLog(DAI, EXECUTOR, hopPool1, 50_000n),
+      transferLog(WETH, hopPool1, EXECUTOR, 10_000n),
+    ];
+    const lowered = lowerResolvedPlanToDirectScript({
+      root,
+      compiledRootScript: origScript,
+      executor: EXECUTOR,
+      netProfit: 10_000n,
+      logs,
+      warmAllowances: new Set([`${DAI}:${hopPool1}`]),
+      preProfitTokenBalance: preBalance,
+    });
+    assert(lowered, "1-hop Claim + Exit must lower cleanly");
+    assert.equal(lowered.loweredLegs, 2);
+    assert.equal(lowered.fallbackLegs, 0);
+    assert.equal(lowered.omittedAllowances, 1, "warm MaxUint256 allowance on Claim exit leg must be omitted");
+    assert(lowered.script.length < origScript.length);
+    assert.equal(lowered.script[lowered.script.length - 53], 0x08);
+  }
+
+  // Case 3: 2-hop Claim + Exit (DAI -> USDC -> WETH) with allowTier2CallTree: false
+  let lowered2HopCalldata = "";
+  {
+    const root = {
+      adapterId: "runtime-claim-exit-flow",
+      target: EXECUTOR,
+      tokenIn: DAI,
+      tokenOut: WETH,
+      amount: 0n,
+      params: {
+        claimProgram: claimProgHex,
+        exitLegs: JSON.stringify([
+          { tokenIn: DAI, tokenOut: USDC, program: exitLeg1Hex },
+          { tokenIn: USDC, tokenOut: WETH, program: exitLeg2Hex },
+        ]),
+        minimumReturn: 19_000n,
+        quoteToleranceRawUnits: 0n,
+      },
+      children: [],
+    };
+    const origScript = compilePlan(root, EXECUTOR);
+    const logs = [
+      transferLog(DAI, claimPair, EXECUTOR, 50_000n),
+      transferLog(DAI, EXECUTOR, hopPool1, 50_000n),
+      transferLog(USDC, hopPool1, EXECUTOR, 49_500n),
+      transferLog(USDC, EXECUTOR, hopPool2, 49_500n),
+      transferLog(WETH, hopPool2, EXECUTOR, 20_000n),
+    ];
+    const candidates = await buildLoweredBotVmCandidates({
+      root,
+      compiledRootScript: origScript,
+      executor: EXECUTOR,
+      netProfit: 20_000n,
+      logs,
+      warmAllowances: new Set([`${DAI}:${hopPool1}`, `${USDC}:${hopPool2}`]),
+      preProfitTokenBalance: preBalance,
+      effectiveExecutorCode: botV3Code,
+      allowTier2CallTree: false,
+    });
+    assert(candidates.length >= 1, "2-hop Claim + Exit must produce lowered candidate with Victim prefix");
+    assert(candidates[0]!.script.length < origScript.length);
+    lowered2HopCalldata = candidates[0]!.executeCalldataHex;
+  }
+
+  // Case 4: Unified settlement enforces walletFloorWei and selects optimal WETH payment mode on real lowered Claim calldata
+  const thinSettlement = settleVerifiedExecution({
+    profitToken: WETH,
+    rawSwapGasUsed: 182_066n,
+    nextBaseFee: 168_254_340n,
+    grossProfitWeth: 138_977_657_633_002n,
+    simulatedProfitWeth: 138_977_657_633_002n,
+    minNetProfitWei: 1_000_000_000_000n,
+    bribeBps: 9_900n,
+    walletBalance: 500_000_000_000_000_000n,
+    walletFloorWei: 100_000_000_000_000_000n,
+    preWethBalance: 1_000_000_000_000_000n,
+    executeCalldataHex: lowered2HopCalldata,
+    nativeSweepSupported: true,
+    fastV3SweepSupported: true,
+    allowPriorityFeeAutoSelect: true,
+    useRawEntry: true,
+  });
+  assert(thinSettlement, "unified settlement must admit profitable thin WETH trade");
+  assert.equal(thinSettlement.bribeMode, "gas-priority-fee");
+
+  // Breaching walletFloorWei MUST be rejected fail-closed
+  const floorBlocked = settleVerifiedExecution({
+    profitToken: WETH,
+    rawSwapGasUsed: 147_000n,
+    nextBaseFee: 100_000_000n,
+    grossProfitWeth: 144_000_000_000_000n,
+    simulatedProfitWeth: 144_000_000_000_000n,
+    minNetProfitWei: 1_000_000_000_000n,
+    bribeBps: 9_900n,
+    walletBalance: 50_000_000_000_000_000n,
+    walletFloorWei: 100_000_000_000_000_000n,
+    preWethBalance: 1_000_000_000_000_000n,
+    executeCalldataHex: lowered2HopCalldata,
+    nativeSweepSupported: true,
+    fastV3SweepSupported: true,
+    allowPriorityFeeAutoSelect: true,
+    useRawEntry: true,
+  });
+  assert.equal(floorBlocked, null, "unified settlement MUST fail closed when wallet balance < floor");
 });

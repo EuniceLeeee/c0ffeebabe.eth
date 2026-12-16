@@ -21,6 +21,11 @@ import {
   type ExecutionLegSessionHandle,
 } from "./execution-leg-policy.js";
 import { createExecutionLegSessionHandle } from "./execution-leg-session.js";
+import {
+  settleVerifiedExecution,
+  type SettleVerifiedExecutionInput,
+  type SettledExecutionDecision,
+} from "./execution-settlement.js";
 
 type BlockScanExecution = Pick<Parameters<typeof createBlockScanLiveAmountSelectorFactory>[0],
   "record" | "simRejects" | "poolRevertAttributor"> & {
@@ -76,7 +81,27 @@ export function createExecutionCore(input: {
   let backrun: ReturnType<typeof backrunPolicy> & { readonly walletFloorWei: typeof walletFloorWei } | undefined;
   return Object.freeze({
     executor, owner, code, rawEntry, options,
+    walletFloorWei, nativeCoinbaseSweep, fastV3Sweep,
     resolveLegOptimization: resolveExecutionLegOptimization,
+    settleExecution(
+      params: Omit<
+        SettleVerifiedExecutionInput,
+        "walletFloorWei" | "nativeSweepSupported" | "fastV3SweepSupported" | "useRawEntry"
+      > & {
+        readonly walletFloorWei?: bigint;
+        readonly nativeSweepSupported?: boolean;
+        readonly fastV3SweepSupported?: boolean;
+        readonly useRawEntry?: boolean;
+      },
+    ): SettledExecutionDecision | null {
+      return settleVerifiedExecution({
+        ...params,
+        walletFloorWei: params.walletFloorWei ?? walletFloorWei,
+        nativeSweepSupported: params.nativeSweepSupported ?? nativeCoinbaseSweep,
+        fastV3SweepSupported: params.fastV3SweepSupported ?? fastV3Sweep,
+        useRawEntry: params.useRawEntry ?? rawEntry,
+      });
+    },
     get backrun() {
       return backrun ??= Object.freeze({ ...backrunPolicy(backrunEnv), walletFloorWei });
     },
