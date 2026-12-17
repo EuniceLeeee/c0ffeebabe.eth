@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -27,7 +27,11 @@ import {
 } from "../sql-claim-tables.js";
 import { sqlDirectionId, type SqlPriceEdge } from "../sql-edge-price-index.js";
 import { buildSqlPoolLegResolverFromActivity } from "../sql-pool-leg-resolver.js";
-import { isEvmExecutionRevertError, resolveSqlOracleTouchDependencies } from "../sql-oracle-touch-dependencies.js";
+import {
+  isEvmExecutionRevertError,
+  resolveSqlOracleTouchDependencies,
+  resolveVerifiedOfflineOracleTouchFacts,
+} from "../sql-oracle-touch-dependencies.js";
 import {
   compileFamilyTouchedScope,
   computeTouchedEngineFingerprint,
@@ -294,6 +298,73 @@ test("Batch 2 C2: Oracle RPC distinguishes EVM revert (graceful null) from trans
     (resolved.get(edge.candidateInstanceKey) ?? []).map((t) => t.poolAddress),
     [FEED_CONTRACT],
   );
+
+  // 3. Offline HTTP helper retries transient 429 with backoff, deduplicates sibling edges, and fails closed on exhaustion.
+  const origFetch = globalThis.fetch;
+  const cacheDir1 = mkdtempSync(join(tmpdir(), "oracle-429-ok-"));
+  const cacheDir2 = mkdtempSync(join(tmpdir(), "oracle-429-fail-"));
+  try {
+    const revEdge = makeEdge({ selector: "0x44444444", poolAddress: POOL_1, tokenIn: TOKEN_B, tokenOut: TOKEN_A });
+    let primaryHits = 0;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const payload = JSON.parse(String(init?.body ?? "{}")) as { params?: Array<{ data?: string }> };
+      const callData = String(payload.params?.[0]?.data ?? "").toLowerCase();
+      if (callData.startsWith(primarySel)) {
+        primaryHits += 1;
+        if (primaryHits === 1) {
+          return new Response("rate limit", { status: 429, headers: { "retry-after": "0" } });
+        }
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: abi.encode(["address"], [FEED_CONTRACT]) }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: 3, message: "execution reverted" } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    const recovered = await resolveVerifiedOfflineOracleTouchFacts({
+      rpcUrl: "http://127.0.0.1:0/mock-rpc",
+      anchorBlock: 26641268,
+      anchorBlockHash: "0x" + "11".repeat(32),
+      cacheDir: cacheDir1,
+      edges: [edge, revEdge],
+      definitions: new Map([["0x44444444", def]]),
+      maxRpcAttempts: 4,
+      retryBaseDelayMs: 5,
+    });
+    assert.deepEqual([...(recovered.get(edge.candidateInstanceKey) ?? [])], [FEED_CONTRACT]);
+    assert.deepEqual([...(recovered.get(revEdge.candidateInstanceKey) ?? [])], [FEED_CONTRACT]);
+    assert.equal(primaryHits, 2, "must retry once on 429 and deduplicate sibling edge probes");
+    assert.equal(existsSync(join(cacheDir1, "verified-oracle-touch-facts.json")), true);
+
+    globalThis.fetch = (async () => new Response("rate limit", { status: 429 })) as typeof fetch;
+    await assert.rejects(
+      () =>
+        resolveVerifiedOfflineOracleTouchFacts({
+          rpcUrl: "http://127.0.0.1:0/mock-rpc",
+          anchorBlock: 26641268,
+          anchorBlockHash: "0x" + "22".repeat(32),
+          cacheDir: cacheDir2,
+          edges: [edge],
+          definitions: new Map([["0x44444444", def]]),
+          maxRpcAttempts: 3,
+          retryBaseDelayMs: 5,
+        }),
+      /oracle fact RPC HTTP 429/,
+    );
+    assert.equal(
+      existsSync(join(cacheDir2, "verified-oracle-touch-facts.json")),
+      false,
+      "exhausted 429 must fail closed without writing cache",
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    rmSync(cacheDir1, { recursive: true, force: true });
+    rmSync(cacheDir2, { recursive: true, force: true });
+  }
 });
 
 test("Batch 2 C3: strict Touch v2 rejects legacy v1 and header-bumped v1 tables for both Edge and Claim tables", () => {

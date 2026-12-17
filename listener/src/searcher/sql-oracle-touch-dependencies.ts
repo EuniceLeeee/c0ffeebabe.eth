@@ -674,6 +674,9 @@ export async function resolveVerifiedOfflineOracleTouchFacts(input: {
   readonly cacheDir: string;
   readonly edges: readonly Pick<SqlPriceEdge, "candidateInstanceKey" | "selector" | "poolAddress" | "tokenIn" | "tokenOut">[];
   readonly definitions: ReadonlyMap<string, Pick<SelectorNativeExecutionDefinition, "oracleTouch">>;
+  readonly concurrency?: number;
+  readonly maxRpcAttempts?: number;
+  readonly retryBaseDelayMs?: number;
 }): Promise<ReadonlyMap<string, ReadonlySet<string>>> {
   const declarationsBySelector = new Map<string, NonNullable<SelectorNativeExecutionDefinition["oracleTouch"]>>();
   const declPayload: Array<[string, unknown]> = [];
@@ -729,61 +732,153 @@ export async function resolveVerifiedOfflineOracleTouchFacts(input: {
   }
 
   const blockTag = input.anchorBlockHash;
+  const maxRpcAttempts = Math.max(1, input.maxRpcAttempts ?? 8);
+  const retryBaseDelayMs = Math.max(1, input.retryBaseDelayMs ?? 400);
+  const effectiveConcurrency = Math.max(1, Math.min(16, input.concurrency ?? 6));
   let rpcCounter = 1;
-  const rpcSingle = async (method: string, params: unknown[]): Promise<unknown> => {
-    const res = await fetch(input.rpcUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: rpcCounter++, method, params }),
-      signal: AbortSignal.timeout(20_000),
-    });
-    if (!res.ok) {
-      const httpErr = new Error(`oracle fact RPC HTTP ${res.status}`) as Error & { status?: number };
-      httpErr.status = res.status;
-      throw httpErr;
-    }
-    const body = (await res.json()) as {
-      result?: unknown;
-      error?: { code?: number; message?: string; data?: unknown } | string | null;
+  let throttleUntilMs = 0;
+
+  const sleepMs = (ms: number): Promise<void> =>
+    ms <= 0 ? Promise.resolve() : new Promise((resolve) => setTimeout(resolve, ms));
+
+  const parseRetryAfterMs = (headerVal: string | null): number | null => {
+    if (!headerVal) return null;
+    const secs = Number(headerVal);
+    if (Number.isFinite(secs) && secs >= 0) return Math.min(15_000, Math.ceil(secs * 1000));
+    const dateMs = Date.parse(headerVal);
+    if (Number.isFinite(dateMs)) return Math.min(15_000, Math.max(0, dateMs - Date.now()));
+    return null;
+  };
+
+  const isTransientRpcTransportError = (err: unknown): boolean => {
+    if (!err || typeof err !== "object") return false;
+    const rec = err as {
+      evmRevert?: boolean;
+      status?: number;
+      rpcCode?: number;
+      name?: string;
+      message?: string;
     };
-    if (body.error != null) {
-      const errObj = typeof body.error === "object" ? body.error : { message: String(body.error) };
-      const errMsg = typeof errObj.message === "string" ? errObj.message : String(body.error);
-      const rpcErr = new Error(errMsg) as Error & { rpcCode?: number; data?: unknown; evmRevert?: boolean };
-      if (typeof errObj.code === "number") rpcErr.rpcCode = errObj.code;
-      if (errObj.data !== undefined) rpcErr.data = errObj.data;
-      const lower = errMsg.toLowerCase();
-      const isNonRevertNodeErr =
-        lower.includes("429") ||
-        lower.includes("rate limit") ||
-        lower.includes("too many requests") ||
-        lower.includes("timeout") ||
-        lower.includes("header not found") ||
-        lower.includes("missing trie node") ||
-        lower.includes("internal error") ||
-        errObj.code === -32603 ||
-        errObj.code === -32005 ||
-        errObj.code === -32002;
-      if (
-        !isNonRevertNodeErr &&
-        (errObj.code === 3 ||
-          lower.includes("execution reverted") ||
-          lower.includes("vm execution error") ||
-          lower.includes("invalid opcode") ||
-          lower.includes("out of gas") ||
-          lower.includes("revert"))
-      ) {
-        rpcErr.evmRevert = true;
-      }
-      throw rpcErr;
+    if (rec.evmRevert === true) return false;
+    if (rec.status === 429 || rec.status === 408 || rec.status === 500 || rec.status === 502 || rec.status === 503 || rec.status === 504) {
+      return true;
     }
-    return body.result;
+    if (rec.rpcCode === 429 || rec.rpcCode === -32005 || rec.rpcCode === -32002 || rec.rpcCode === -32016) {
+      return true;
+    }
+    if (rec.name === "AbortError" || rec.name === "TimeoutError" || rec.name === "TypeError") {
+      return true;
+    }
+    const msg = typeof rec.message === "string" ? rec.message.toLowerCase() : "";
+    return (
+      msg.includes("429") ||
+      msg.includes("rate limit") ||
+      msg.includes("rate-limit") ||
+      msg.includes("too many requests") ||
+      msg.includes("compute units per second") ||
+      msg.includes("exceeded") && msg.includes("capacity") ||
+      msg.includes("throttl") ||
+      msg.includes("timeout") ||
+      msg.includes("timed out") ||
+      msg.includes("econnreset") ||
+      msg.includes("etimedout") ||
+      msg.includes("socket hang up") ||
+      msg.includes("fetch failed") ||
+      msg.includes("temporarily unavailable")
+    );
+  };
+
+  const rpcSingleUncached = async (method: string, params: unknown[]): Promise<unknown> => {
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= maxRpcAttempts; attempt++) {
+      const waitGateMs = throttleUntilMs - Date.now();
+      if (waitGateMs > 0) await sleepMs(waitGateMs);
+      let retryAfterHeaderMs: number | null = null;
+      try {
+        const res = await fetch(input.rpcUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: rpcCounter++, method, params }),
+          signal: AbortSignal.timeout(20_000),
+        });
+        if (!res.ok) {
+          retryAfterHeaderMs = parseRetryAfterMs(res.headers?.get?.("retry-after") ?? null);
+          const httpErr = new Error(`oracle fact RPC HTTP ${res.status}`) as Error & { status?: number };
+          httpErr.status = res.status;
+          throw httpErr;
+        }
+        const body = (await res.json()) as {
+          result?: unknown;
+          error?: { code?: number; message?: string; data?: unknown } | string | null;
+        };
+        if (body.error != null) {
+          const errObj = typeof body.error === "object" ? body.error : { message: String(body.error) };
+          const errMsg = typeof errObj.message === "string" ? errObj.message : String(body.error);
+          const rpcErr = new Error(errMsg) as Error & { rpcCode?: number; data?: unknown; evmRevert?: boolean };
+          if (typeof errObj.code === "number") rpcErr.rpcCode = errObj.code;
+          if (errObj.data !== undefined) rpcErr.data = errObj.data;
+          const lower = errMsg.toLowerCase();
+          const isNonRevertNodeErr =
+            lower.includes("429") ||
+            lower.includes("rate limit") ||
+            lower.includes("rate-limit") ||
+            lower.includes("too many requests") ||
+            lower.includes("compute units per second") ||
+            lower.includes("timeout") ||
+            lower.includes("header not found") ||
+            lower.includes("missing trie node") ||
+            lower.includes("internal error") ||
+            errObj.code === -32603 ||
+            errObj.code === -32005 ||
+            errObj.code === -32002;
+          if (
+            !isNonRevertNodeErr &&
+            (errObj.code === 3 ||
+              lower.includes("execution reverted") ||
+              lower.includes("vm execution error") ||
+              lower.includes("invalid opcode") ||
+              lower.includes("out of gas") ||
+              lower.includes("revert"))
+          ) {
+            rpcErr.evmRevert = true;
+          }
+          throw rpcErr;
+        }
+        return body.result;
+      } catch (err) {
+        lastErr = err;
+        if (attempt >= maxRpcAttempts || !isTransientRpcTransportError(err)) {
+          throw err;
+        }
+        const expDelay = Math.min(10_000, retryBaseDelayMs * 2 ** (attempt - 1));
+        const jitter = Math.floor(Math.random() * Math.min(300, retryBaseDelayMs));
+        const delayMs = Math.max(retryAfterHeaderMs ?? 0, expDelay + jitter);
+        throttleUntilMs = Math.max(throttleUntilMs, Date.now() + delayMs);
+        await sleepMs(delayMs);
+      }
+    }
+    throw lastErr;
+  };
+
+  // Deduplicate identical (method, params) probes across sibling edges at the same anchor block.
+  // Never caches failures after retries are exhausted (strict fail-closed).
+  const rpcMemo = new Map<string, Promise<unknown>>();
+  const rpcSingle = (method: string, params: unknown[]): Promise<unknown> => {
+    const key = `${method}:${JSON.stringify(params)}`;
+    const existing = rpcMemo.get(key);
+    if (existing) return existing;
+    const pending = rpcSingleUncached(method, params).catch((err) => {
+      rpcMemo.delete(key);
+      throw err;
+    });
+    rpcMemo.set(key, pending);
+    return pending;
   };
 
   const resolvedTouches = await resolveSqlOracleTouchDependencies({
     edges: oracleEdges,
     declarationsBySelector,
-    concurrency: 16,
+    concurrency: effectiveConcurrency,
     call: async (to, data) => {
       const out = await rpcSingle("eth_call", [{ to, data }, blockTag]);
       return typeof out === "string" ? out : "0x";
