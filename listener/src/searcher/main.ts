@@ -44,6 +44,7 @@ import {
 } from "./runtime/public-mempool-backrun-trigger.js";
 import {
   ObservedOrderflowJournal,
+  persistOrderflowJournalCloseReceipt,
   resolveOrderflowJournalDirFromContinuationDir,
 } from "./orderflow/observed-orderflow-journal.js";
 import { createBundleRouter, type BundleRouter } from "./execution/bundle-router.js";
@@ -902,6 +903,37 @@ async function main(): Promise<void> {
           onError: (err) => console.warn(`[searcher/orderflow-journal] error: ${err.message}`),
         })
       : undefined;
+    const closeAndRecordOrderflowJournal = async (): Promise<void> => {
+      if (!sharedOrderflowJournal) return;
+      try {
+        const receipt = await sharedOrderflowJournal.close();
+        const persisted = persistOrderflowJournalCloseReceipt(receipt);
+        if (!receipt.clean || persisted.persistError) {
+          console.warn(
+            `[searcher/orderflow-journal] close-receipt-unclean=${JSON.stringify({
+              ...receipt,
+              receiptPath: persisted.receiptPath,
+              persistError: persisted.persistError,
+            })}`,
+          );
+        } else {
+          console.log(
+            `[searcher/orderflow-journal] close-receipt=${JSON.stringify({
+              clean: receipt.clean,
+              recordsWritten: receipt.recordsWritten,
+              minHeadBlock: receipt.minHeadBlock,
+              maxHeadBlock: receipt.maxHeadBlock,
+              lastSealedHeadBlock: receipt.lastSealedHeadBlock,
+              receiptPath: persisted.receiptPath,
+            })}`,
+          );
+        }
+      } catch (closeErr) {
+        console.warn(
+          `[searcher/orderflow-journal] close-failed: ${closeErr instanceof Error ? closeErr.message : String(closeErr)}`,
+        );
+      }
+    };
     if (backrunTrigger !== "off") {
       void startPublicMempoolBackrunTrigger({
         runtime: liveBlockScan,
@@ -922,12 +954,12 @@ async function main(): Promise<void> {
           metrics: () => handle.metrics(),
           async stop() {
             await handle.stop().catch(() => {});
-            await sharedOrderflowJournal?.close().catch(() => {});
+            await closeAndRecordOrderflowJournal();
           },
         };
         if (shuttingDown) void backrunTriggerHandle.stop();
       }).catch((error) => {
-        void sharedOrderflowJournal?.close().catch(() => {});
+        void closeAndRecordOrderflowJournal();
         requestRuntimeStop.fail(error instanceof Error ? error : new Error(String(error)));
       });
     } else if (sharedOrderflowJournal) {
@@ -952,7 +984,7 @@ async function main(): Promise<void> {
         metrics: () => ({ mode: "off" }),
         async stop() {
           unsubPassive();
-          await sharedOrderflowJournal.close().catch(() => {});
+          await closeAndRecordOrderflowJournal();
         },
       };
     }

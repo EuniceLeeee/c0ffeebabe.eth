@@ -16,6 +16,8 @@ import {
   replayHistoricalStateStream,
   type HistoricalStateStreamReplayBundle,
   type StateStreamHistoricalReplayResult,
+  type StateStreamRecordedReplayPolicy,
+  type StateStreamReplayTimingMode,
 } from "./backrun/state-stream-historical-replay.js";
 import {
   assembleLiveBlockScanRuntime,
@@ -26,9 +28,6 @@ import {
   type BackrunVictimRuntime,
   type BackrunVictimRuntimeOptions,
 } from "./runtime/backrun-victim-runtime.js";
-import {
-  DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS,
-} from "./runtime/builder-state-stream-trigger.js";
 import {
   createAcceptanceRuntimeEnvironment,
   createBenchmarkRuntimeEnvironment,
@@ -150,10 +149,16 @@ export interface ProductionRuntime {
   replayStateStream(input: {
     readonly bundle: HistoricalStateStreamReplayBundle | null | undefined;
     readonly replayMode?: ReplayExecutionMode;
+    readonly timingMode?: StateStreamReplayTimingMode;
+    readonly policy?: StateStreamRecordedReplayPolicy;
     readonly evalTimeoutMs?: number;
     readonly maxProbeEdges?: number;
     readonly slotCutoffGraceMs?: number;
     readonly minNetProfitWei?: bigint;
+    readonly minBidStepBps?: number;
+    readonly minBidStepWei?: bigint;
+    readonly maxReplacementsPerBlock?: number;
+    readonly maxSameSnapshotUpgrades?: number;
     readonly requireTrustedMetadataForWave?: boolean;
     readonly shadowLogPath?: string;
     readonly onLog?: (msg: string) => void;
@@ -221,10 +226,20 @@ export async function createProductionRuntime(
         bundle: replayInput.bundle,
         victimRuntime: vr,
         ...(effectiveMode ? { replayMode: effectiveMode } : {}),
-        evalTimeoutMs: replayInput.evalTimeoutMs ?? DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS,
-        maxProbeEdges: replayInput.maxProbeEdges,
-        slotCutoffGraceMs: replayInput.slotCutoffGraceMs,
-        minNetProfitWei: replayInput.minNetProfitWei ?? blockScanRuntime.executionCore.backrun.minNetProfitWei,
+        ...(replayInput.timingMode ? { timingMode: replayInput.timingMode } : {}),
+        ...(replayInput.policy ? { policy: replayInput.policy } : {}),
+        ...(replayInput.evalTimeoutMs !== undefined ? { evalTimeoutMs: replayInput.evalTimeoutMs } : {}),
+        ...(replayInput.maxProbeEdges !== undefined ? { maxProbeEdges: replayInput.maxProbeEdges } : {}),
+        ...(replayInput.slotCutoffGraceMs !== undefined ? { slotCutoffGraceMs: replayInput.slotCutoffGraceMs } : {}),
+        ...(replayInput.minNetProfitWei !== undefined ? { minNetProfitWei: replayInput.minNetProfitWei } : {}),
+        ...(replayInput.minBidStepBps !== undefined ? { minBidStepBps: replayInput.minBidStepBps } : {}),
+        ...(replayInput.minBidStepWei !== undefined ? { minBidStepWei: replayInput.minBidStepWei } : {}),
+        ...(replayInput.maxReplacementsPerBlock !== undefined
+          ? { maxReplacementsPerBlock: replayInput.maxReplacementsPerBlock }
+          : {}),
+        ...(replayInput.maxSameSnapshotUpgrades !== undefined
+          ? { maxSameSnapshotUpgrades: replayInput.maxSameSnapshotUpgrades }
+          : {}),
         ...(replayInput.requireTrustedMetadataForWave !== undefined
           ? { requireTrustedMetadataForWave: replayInput.requireTrustedMetadataForWave }
           : {}),

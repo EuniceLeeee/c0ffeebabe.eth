@@ -1,0 +1,748 @@
+import assert from "node:assert/strict";
+import type { LoadedTouchBindingsTable } from "../parquet-edge-touch-bindings.js";
+import type { SqlPriceEdge } from "../sql-edge-price-index.js";
+import { sqlSelectorModules } from "../sql-edge-live-producer.js";
+import {
+  classifyVictimOrderflowVisibility,
+  persistOrderflowJournalCloseReceipt,
+  type IndexedOrderflowWindow,
+  type OrderflowDropReason,
+  type OrderflowEvidenceGapReason,
+  type OrderflowStateStreamVisibilityStatus,
+  type OrderflowTxSource,
+  type OrderflowTxVisibilityStatus,
+  type OrderflowVisibilityStatus,
+  type PersistedCloseReceiptOutcome,
+  type StateStreamRoleEvidence,
+  type StateStreamVisibilityMatch,
+} from "./observed-orderflow-journal.js";
+
+export { persistOrderflowJournalCloseReceipt, type PersistedCloseReceiptOutcome };
+
+export interface ReplayOrderflowTriageLegLike {
+  readonly pool: string;
+  readonly poolId?: string | null;
+  readonly selector: string;
+  readonly tokenIn?: string;
+  readonly tokenOut?: string;
+  readonly matchedEdgeIds?: readonly string[];
+}
+
+export interface ReplayOrderflowTriageInput {
+  readonly strategyKind: "EXCLUDED" | "BLOCKSCAN" | "BACKRUN";
+  readonly blockNumber: number;
+  readonly replayTargetBlock: number | null;
+  readonly victimTxHash: string | null;
+  readonly victimTxTo?: string | null;
+  readonly legs: readonly ReplayOrderflowTriageLegLike[];
+  readonly coverage: { readonly legs: readonly ReplayOrderflowTriageLegLike[] } | null;
+}
+
+const ADDRESS20_RE = /^0x[0-9a-f]{40}$/i;
+const SIGNED_INT_RE = /^-?\d+$/;
+
+export type ReplayOrderflowVisibilityStatus =
+  | OrderflowVisibilityStatus
+  | "TOP_OF_BLOCK_CANONICAL"
+  | "UNRESOLVED_CAUSAL_VICTIM";
+
+export interface ReplayOrderflowVisibilitySummary {
+  readonly status: ReplayOrderflowVisibilityStatus;
+  readonly txVisibilityStatus?:
+    | OrderflowTxVisibilityStatus
+    | "TOP_OF_BLOCK_CANONICAL"
+    | "UNRESOLVED_CAUSAL_VICTIM";
+  readonly stateStreamStatus?: OrderflowStateStreamVisibilityStatus;
+  readonly victimTxHash: string | null;
+  readonly victimTxTo?: string | null;
+  readonly firstSeenHeadBlock: number | null;
+  readonly firstSeenAtMs: number | null;
+  readonly headObservedAtMs: number | null;
+  readonly source: OrderflowTxSource | null;
+  readonly dropReason: OrderflowDropReason | null;
+  readonly stateStreamMatch?: StateStreamVisibilityMatch | null;
+  readonly stateStreamEvidence?: StateStreamRoleEvidence | null;
+  readonly stateStreamWithdrawnOnly?: boolean;
+  readonly evidenceIncomplete?: boolean;
+  readonly evidenceGapReason?: OrderflowEvidenceGapReason | null;
+  readonly stateStreamTelemetryAvailable?: boolean;
+}
+
+export interface ReplayStateStreamEvidenceKeys {
+  readonly pricedPoolAddresses: readonly string[];
+  readonly verifiedStateDiffAddresses: readonly string[];
+  readonly coincidentalStateDiffClueAddresses: readonly string[];
+  readonly isPropAmmCandidate: boolean;
+  readonly matchedEdgeCount: number;
+}
+
+let cachedDefaultOracleTouchSelectors: ReadonlySet<string> | undefined;
+
+export function getProductionOracleTouchSelectors(): ReadonlySet<string> {
+  if (cachedDefaultOracleTouchSelectors) return cachedDefaultOracleTouchSelectors;
+  const set = new Set<string>();
+  for (const [sel, mod] of sqlSelectorModules.entries()) {
+    const def = mod.definition as unknown as {
+      readonly oracleTouch?: unknown;
+      readonly directState?: { readonly on?: readonly string[] };
+    };
+    if (def?.oracleTouch || (Array.isArray(def?.directState?.on) && def.directState.on.includes("oracle"))) {
+      set.add(sel.toLowerCase());
+    }
+  }
+  cachedDefaultOracleTouchSelectors = set;
+  return set;
+}
+
+/**
+ * Extracts strictly role-separated State-Stream lookup keys from a triaged competitor record
+ * and its same-generation verified Touch bindings.
+ *
+ * - `pricedPoolAddresses`: pools of PropAMM legs (matched against journal `role="priced"`).
+ * - `verifiedStateDiffAddresses`: ONLY `oracle`-tagged external storage/feeder dependencies bound
+ *   to the exact `coverage.legs[].matchedEdgeIds` (matched against journal `role="stateDiff"`).
+ *   Never expands all edges of a pool and never promotes pure `call-target` into storage proof.
+ * - `coincidentalStateDiffClueAddresses`: top-level `victimTxTo` when not already verified on a
+ *   matched edge; matches `stateDiff` strictly as `STATE_STREAM_COINCIDENTAL_MATCH`.
+ */
+export function extractReplayStateStreamEvidenceKeys(input: {
+  readonly triageRecord: ReplayOrderflowTriageInput | null;
+  readonly touchBindings?: LoadedTouchBindingsTable | null;
+  readonly readyEdgesById?: ReadonlyMap<string, Pick<SqlPriceEdge, "candidateInstanceKey" | "poolAddress" | "poolId" | "selector" | "tokenIn" | "tokenOut">> | null;
+  readonly oracleTouchSelectors?: ReadonlySet<string>;
+}): ReplayStateStreamEvidenceKeys {
+  const rec = input.triageRecord;
+  if (!rec) {
+    return Object.freeze({
+      pricedPoolAddresses: Object.freeze([]),
+      verifiedStateDiffAddresses: Object.freeze([]),
+      coincidentalStateDiffClueAddresses: Object.freeze([]),
+      isPropAmmCandidate: false,
+      matchedEdgeCount: 0,
+    });
+  }
+  const oracleSels = input.oracleTouchSelectors ?? getProductionOracleTouchSelectors();
+  const pricedPools = new Set<string>();
+  const verifiedStateDiffs = new Set<string>();
+  let isPropAmmCandidate = false;
+  let matchedEdgeCount = 0;
+
+  for (const leg of rec.legs) {
+    if (leg.selector && oracleSels.has(leg.selector.toLowerCase())) {
+      isPropAmmCandidate = true;
+      if (leg.pool && ADDRESS20_RE.test(leg.pool) && !leg.poolId) {
+        pricedPools.add(leg.pool.toLowerCase());
+      }
+    }
+  }
+
+  for (const leg of rec.coverage?.legs ?? []) {
+    const selLow = leg.selector?.toLowerCase() ?? "";
+    const legIsOracle = selLow.length > 0 && oracleSels.has(selLow);
+    if (legIsOracle) {
+      isPropAmmCandidate = true;
+      if (leg.pool && ADDRESS20_RE.test(leg.pool) && !leg.poolId) {
+        pricedPools.add(leg.pool.toLowerCase());
+      }
+    }
+    if (!input.touchBindings) continue;
+    for (const edgeId of leg.matchedEdgeIds ?? []) {
+      if (input.touchBindings.quarantinedEdgeKeys.has(edgeId)) continue;
+      if (input.readyEdgesById) {
+        const edge = input.readyEdgesById.get(edgeId);
+        if (!edge) continue;
+        if (leg.pool && edge.poolAddress.toLowerCase() !== leg.pool.toLowerCase()) continue;
+        if (leg.selector && edge.selector.toLowerCase() !== selLow) continue;
+        if (leg.poolId && (edge.poolId?.toLowerCase() ?? "") !== leg.poolId.toLowerCase()) continue;
+        if (leg.tokenIn && edge.tokenIn.toLowerCase() !== leg.tokenIn.toLowerCase()) continue;
+        if (leg.tokenOut && edge.tokenOut.toLowerCase() !== leg.tokenOut.toLowerCase()) continue;
+      }
+      matchedEdgeCount++;
+      const extras = input.touchBindings.sqlExtraPoolTouches.get(edgeId);
+      if (!extras) continue;
+      for (const touch of extras) {
+        if (!touch.activity?.on.includes("oracle")) continue;
+        const addr = touch.poolAddress.toLowerCase();
+        if (ADDRESS20_RE.test(addr)) {
+          verifiedStateDiffs.add(addr);
+        }
+      }
+    }
+  }
+
+  const coincidentalClues = new Set<string>();
+  if (rec.victimTxTo && ADDRESS20_RE.test(rec.victimTxTo)) {
+    const vTo = rec.victimTxTo.toLowerCase();
+    if (!verifiedStateDiffs.has(vTo) && !pricedPools.has(vTo)) {
+      coincidentalClues.add(vTo);
+    }
+  }
+
+  return Object.freeze({
+    pricedPoolAddresses: Object.freeze([...pricedPools].sort()),
+    verifiedStateDiffAddresses: Object.freeze([...verifiedStateDiffs].sort()),
+    coincidentalStateDiffClueAddresses: Object.freeze([...coincidentalClues].sort()),
+    isPropAmmCandidate,
+    matchedEdgeCount,
+  });
+}
+
+function resolveStructuralGapReason(
+  windowIndex: IndexedOrderflowWindow,
+  targetBlock: number,
+): OrderflowEvidenceGapReason | null {
+  const reasons: OrderflowEvidenceGapReason[] = [];
+  if (
+    windowIndex.evidenceIncompleteBlocks.has(targetBlock - 1) ||
+    windowIndex.evidenceIncompleteBlocks.has(targetBlock)
+  ) {
+    reasons.push("journal_gap_marker");
+  }
+  if (
+    windowIndex.reorgHeadBlocks.has(targetBlock - 1) ||
+    windowIndex.reorgHeadBlocks.has(targetBlock)
+  ) {
+    reasons.push("reorg_mixed_head");
+  }
+  if (windowIndex.integrity.truncatedTailBytes > 0) reasons.push("truncated_tail");
+  if (windowIndex.integrity.invalidRecordsSkipped > 0) reasons.push("corrupt_records");
+  if (windowIndex.integrity.missingSegmentFiles.length > 0) reasons.push("missing_segment");
+  if (windowIndex.integrity.ioErrorCount > 0) reasons.push("io_error");
+  if (reasons.length === 0) return null;
+  if (reasons.length > 1) return "multiple";
+  return reasons[0]!;
+}
+
+/**
+ * Single production entrypoint for replay orderflow visibility & state-stream attribution.
+ * Replaces ad-hoc address assembly and selector lists in replay CLIs.
+ */
+export function evaluateReplayOrderflowEvidence(input: {
+  readonly triageRecord: ReplayOrderflowTriageInput | null;
+  readonly windowIndex: IndexedOrderflowWindow | null | undefined;
+  readonly touchBindings?: LoadedTouchBindingsTable | null;
+  readonly readyEdgesById?: ReadonlyMap<string, Pick<SqlPriceEdge, "candidateInstanceKey" | "poolAddress" | "poolId" | "selector" | "tokenIn" | "tokenOut">> | null;
+  readonly oracleTouchSelectors?: ReadonlySet<string>;
+  readonly victimHashOverride?: string | null;
+  readonly targetBlockOverride?: number | null;
+}): ReplayOrderflowVisibilitySummary | null {
+  const rec = input.triageRecord;
+  if (!rec && !input.victimHashOverride) return null;
+  if (rec?.strategyKind === "EXCLUDED") return null;
+  const targetBlk = input.targetBlockOverride ?? rec?.replayTargetBlock ?? rec?.blockNumber ?? null;
+  if (targetBlk === null) return null;
+
+  const winIdx = input.windowIndex ?? null;
+  const keys = extractReplayStateStreamEvidenceKeys({
+    triageRecord: rec,
+    touchBindings: input.touchBindings,
+    readyEdgesById: input.readyEdgesById,
+    oracleTouchSelectors: input.oracleTouchSelectors,
+  });
+
+  if (rec?.strategyKind === "BLOCKSCAN" && !input.victimHashOverride) {
+    const parentHead = winIdx?.headByBlock.get(targetBlk - 1);
+    const gapReason = winIdx ? resolveStructuralGapReason(winIdx, targetBlk) : null;
+    const incomplete = gapReason !== null;
+    const status: ReplayOrderflowVisibilityStatus = parentHead
+      ? "TOP_OF_BLOCK_CANONICAL"
+      : incomplete
+        ? "EVIDENCE_INCOMPLETE"
+        : "JOURNAL_UNAVAILABLE";
+    return Object.freeze({
+      status,
+      txVisibilityStatus: status,
+      stateStreamStatus: "STATE_STREAM_NOT_APPLICABLE",
+      victimTxHash: null,
+      victimTxTo: null,
+      firstSeenHeadBlock: parentHead ? targetBlk - 1 : null,
+      firstSeenAtMs: parentHead?.seenAtMs ?? null,
+      headObservedAtMs: winIdx?.headByBlock.get(targetBlk)?.seenAtMs ?? null,
+      source: null,
+      dropReason: null,
+      stateStreamMatch: null,
+      stateStreamEvidence: null,
+      stateStreamWithdrawnOnly: false,
+      evidenceIncomplete: incomplete,
+      evidenceGapReason: gapReason,
+      stateStreamTelemetryAvailable: winIdx?.hasStateStreamTelemetry ?? false,
+    });
+  }
+
+  const classifyOpts = {
+    pricedPoolAddresses: keys.pricedPoolAddresses,
+    verifiedStateDiffAddresses: keys.verifiedStateDiffAddresses,
+    coincidentalStateDiffClueAddresses: keys.coincidentalStateDiffClueAddresses,
+    isPropAmmCandidate: keys.isPropAmmCandidate,
+  } as const;
+
+  const victimHash = input.victimHashOverride ?? rec?.victimTxHash ?? null;
+  if (!victimHash) {
+    const hasAnyKey =
+      keys.pricedPoolAddresses.length > 0 ||
+      keys.verifiedStateDiffAddresses.length > 0 ||
+      keys.coincidentalStateDiffClueAddresses.length > 0;
+    if (hasAnyKey) {
+      const ssVis = classifyVictimOrderflowVisibility(winIdx, targetBlk, "", classifyOpts);
+      if (
+        ssVis.status === "SEEN_STATE_STREAM" ||
+        ssVis.status === "STATE_STREAM_WITHDRAWN_ONLY" ||
+        ssVis.status === "STATE_STREAM_ADDRESS_NOT_SEEN" ||
+        ssVis.status === "EVIDENCE_INCOMPLETE"
+      ) {
+        return Object.freeze({
+          status: ssVis.status,
+          txVisibilityStatus: ssVis.txVisibilityStatus,
+          stateStreamStatus: ssVis.stateStreamStatus,
+          victimTxHash: null,
+          victimTxTo: rec?.victimTxTo ?? null,
+          firstSeenHeadBlock: ssVis.firstSeenHeadBlock,
+          firstSeenAtMs: ssVis.firstSeenAtMs,
+          headObservedAtMs: ssVis.headObservedAtMs,
+          source: null,
+          dropReason: null,
+          stateStreamMatch: ssVis.stateStreamMatch ?? null,
+          stateStreamEvidence: ssVis.stateStreamEvidence ?? null,
+          stateStreamWithdrawnOnly: ssVis.stateStreamWithdrawnOnly ?? false,
+          evidenceIncomplete: ssVis.evidenceIncomplete ?? false,
+          evidenceGapReason: ssVis.evidenceGapReason ?? null,
+          stateStreamTelemetryAvailable: ssVis.stateStreamTelemetryAvailable ?? false,
+        });
+      }
+    }
+    const hasParentHead = Boolean(winIdx?.headByBlock.has(targetBlk - 1));
+    const gapReason = winIdx ? resolveStructuralGapReason(winIdx, targetBlk) : null;
+    const incomplete = gapReason !== null;
+    const fallbackStatus: ReplayOrderflowVisibilityStatus = hasParentHead
+      ? "UNRESOLVED_CAUSAL_VICTIM"
+      : incomplete
+        ? "EVIDENCE_INCOMPLETE"
+        : "JOURNAL_UNAVAILABLE";
+    return Object.freeze({
+      status: fallbackStatus,
+      txVisibilityStatus: fallbackStatus,
+      stateStreamStatus: keys.isPropAmmCandidate
+        ? incomplete
+          ? "STATE_STREAM_EVIDENCE_INCOMPLETE"
+          : "STATE_STREAM_TELEMETRY_UNAVAILABLE"
+        : "STATE_STREAM_NOT_APPLICABLE",
+      victimTxHash: null,
+      victimTxTo: rec?.victimTxTo ?? null,
+      firstSeenHeadBlock: null,
+      firstSeenAtMs: null,
+      headObservedAtMs: winIdx?.headByBlock.get(targetBlk)?.seenAtMs ?? null,
+      source: null,
+      dropReason: null,
+      stateStreamMatch: null,
+      stateStreamEvidence: null,
+      stateStreamWithdrawnOnly: false,
+      evidenceIncomplete: incomplete,
+      evidenceGapReason: gapReason,
+      stateStreamTelemetryAvailable: winIdx?.hasStateStreamTelemetry ?? false,
+    });
+  }
+
+  const vis = classifyVictimOrderflowVisibility(winIdx, targetBlk, victimHash, classifyOpts);
+  return Object.freeze({
+    status: vis.status,
+    txVisibilityStatus: vis.txVisibilityStatus,
+    stateStreamStatus: vis.stateStreamStatus,
+    victimTxHash: vis.victimTxHash,
+    victimTxTo: rec?.victimTxTo ?? null,
+    firstSeenHeadBlock: vis.firstSeenHeadBlock,
+    firstSeenAtMs: vis.firstSeenAtMs,
+    headObservedAtMs: vis.headObservedAtMs,
+    source: vis.source,
+    dropReason: vis.dropReason,
+    stateStreamMatch: vis.stateStreamMatch ?? null,
+    stateStreamEvidence: vis.stateStreamEvidence ?? null,
+    stateStreamWithdrawnOnly: vis.stateStreamWithdrawnOnly ?? false,
+    evidenceIncomplete: vis.evidenceIncomplete ?? false,
+    evidenceGapReason: vis.evidenceGapReason ?? null,
+    stateStreamTelemetryAvailable: vis.stateStreamTelemetryAvailable ?? false,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Shared State-Stream Shadow Record Codec & Coherent Best-Wave Summarizer
+// ---------------------------------------------------------------------------
+
+export interface StateStreamShadowClue {
+  readonly targetBlock: number;
+  readonly signalId: string;
+  readonly streamName: string | null;
+  readonly snapshotSeq: number | null;
+  readonly wave: number | null;
+  readonly revision: number | null;
+  readonly mode: string | null;
+  readonly disposition: string | null;
+  readonly accepted: boolean | null;
+  readonly profitToken: string | null;
+  readonly grossProfitWeth: string | null;
+  readonly baseGasCostWei: string | null;
+  readonly netProfitWei: string | null;
+  readonly coinbaseBidWei: string | null;
+  readonly gasUsed: string | null;
+  readonly bribeMode: string | null;
+  readonly loweredMode: string | null;
+  readonly edgeIds: readonly string[];
+  readonly tsMs: number | null;
+  readonly firstSendStartedAtMs: number | null;
+  readonly summaryCompletedAtMs: number | null;
+}
+
+export interface ParsedStateStreamShadowResult {
+  readonly clues: readonly StateStreamShadowClue[];
+  readonly malformedLines: number;
+}
+
+function parseOptionalInt(raw: unknown): number | null {
+  if (typeof raw === "number" && Number.isSafeInteger(raw)) return raw;
+  if (typeof raw === "string" && /^-?\d+$/.test(raw.trim())) {
+    const n = Number(raw.trim());
+    return Number.isSafeInteger(n) ? n : null;
+  }
+  return null;
+}
+
+function parseOptionalTimestampMs(raw: unknown): number | null {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return Math.trunc(raw);
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    if (/^\d+$/.test(raw.trim())) {
+      const n = Number(raw.trim());
+      return Number.isSafeInteger(n) && n > 0 ? n : null;
+    }
+    const parsed = Date.parse(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+function parseOptionalWeiString(raw: unknown): string | null {
+  if (typeof raw === "string" && SIGNED_INT_RE.test(raw.trim())) return raw.trim();
+  if (typeof raw === "number" && Number.isSafeInteger(raw)) return String(raw);
+  if (typeof raw === "bigint") return raw.toString();
+  return null;
+}
+
+/**
+ * Shared decoder for `state-stream-shadow.jsonl` lines written by `BuilderBundleExecutor`.
+ * Preserves all execution & accounting fields (`snapshotSeq`, `wave`, `revision`, `disposition`,
+ * `accepted`, `gasUsed`, `baseGasCostWei`, `bribeMode`, `loweredMode`) without coercing missing
+ * or negative values to `0`.
+ */
+export function parseStateStreamShadowJsonl(raw: string): ParsedStateStreamShadowResult {
+  if (!raw.trim()) {
+    return Object.freeze({ clues: Object.freeze([]), malformedLines: 0 });
+  }
+  const out: StateStreamShadowClue[] = [];
+  let malformedLines = 0;
+  for (const line of raw.split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t) continue;
+    try {
+      const obj = JSON.parse(t) as Record<string, unknown>;
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+        malformedLines++;
+        continue;
+      }
+      const targetBlock = parseOptionalInt(obj.targetBlock);
+      const signalId =
+        typeof obj.signalId === "string"
+          ? obj.signalId
+          : typeof obj.victimTxHash === "string"
+            ? obj.victimTxHash
+            : "";
+      if (targetBlock === null || targetBlock <= 0 || !signalId) {
+        malformedLines++;
+        continue;
+      }
+      const edgeIds = Array.isArray(obj.edgeIds)
+        ? obj.edgeIds.filter((e): e is string => typeof e === "string")
+        : [];
+      out.push(
+        Object.freeze({
+          targetBlock,
+          signalId,
+          streamName: typeof obj.streamName === "string" ? obj.streamName : null,
+          snapshotSeq: parseOptionalInt(obj.snapshotSeq),
+          wave: parseOptionalInt(obj.wave),
+          revision: parseOptionalInt(obj.revision),
+          mode: typeof obj.mode === "string" ? obj.mode : null,
+          disposition: typeof obj.disposition === "string" ? obj.disposition : null,
+          accepted: typeof obj.accepted === "boolean" ? obj.accepted : null,
+          profitToken: typeof obj.profitToken === "string" ? obj.profitToken : null,
+          grossProfitWeth: parseOptionalWeiString(obj.grossProfitWeth),
+          baseGasCostWei: parseOptionalWeiString(obj.baseGasCostWei),
+          netProfitWei: parseOptionalWeiString(obj.netProfitWei),
+          coinbaseBidWei: parseOptionalWeiString(obj.coinbaseBidWei),
+          gasUsed: parseOptionalWeiString(obj.gasUsed),
+          bribeMode: typeof obj.bribeMode === "string" ? obj.bribeMode : null,
+          loweredMode: typeof obj.loweredMode === "string" ? obj.loweredMode : null,
+          edgeIds: Object.freeze(edgeIds),
+          tsMs: parseOptionalTimestampMs(obj.tsMs ?? obj.ts),
+          firstSendStartedAtMs: parseOptionalTimestampMs(obj.firstSendStartedAtMs),
+          summaryCompletedAtMs: parseOptionalTimestampMs(obj.summaryCompletedAtMs),
+        }),
+      );
+    } catch {
+      malformedLines++;
+    }
+  }
+  return Object.freeze({ clues: Object.freeze(out), malformedLines });
+}
+
+export interface StateStreamCoherentBestWave {
+  readonly signalId: string;
+  readonly streamName: string | null;
+  readonly snapshotSeq: number | null;
+  readonly wave: number | null;
+  readonly revision: number | null;
+  readonly mode: string | null;
+  readonly disposition: string | null;
+  readonly accepted: boolean | null;
+  readonly profitToken: string | null;
+  readonly expectedGrossProfitWei: string | null;
+  readonly expectedBaseGasCostWei: string | null;
+  readonly coinbaseBidWei: string | null;
+  readonly expectedNetProfitWei: string | null;
+  readonly gasUsed: string | null;
+  readonly bribeMode: string | null;
+  readonly loweredMode: string | null;
+  readonly edgeIds: readonly string[];
+  readonly tsMs: number | null;
+}
+
+export interface StateStreamShadowBlockSummary {
+  readonly targetBlock: number;
+  readonly streamNames: readonly string[];
+  readonly clueCount: number;
+  /** All three amounts come from the EXACT SAME winning `bestWave` record (never cross-wave max). */
+  readonly bestGrossWei: string;
+  readonly bestBidWei: string;
+  readonly bestNetWei: string;
+  readonly bestWave: StateStreamCoherentBestWave | null;
+  /** Diagnostic-only independent cross-wave maxima, strictly separated from `bestWave`. */
+  readonly independentMaxAcrossWaves: {
+    readonly maxGrossWei: string | null;
+    readonly maxBidWei: string | null;
+    readonly maxNetWei: string | null;
+  };
+  readonly signalIds: readonly string[];
+}
+
+function parseSignedBigIntOrNull(raw: string | null): bigint | null {
+  if (!raw || !SIGNED_INT_RE.test(raw)) return null;
+  try {
+    return BigInt(raw);
+  } catch {
+    return null;
+  }
+}
+
+function compareOptionalBigIntDesc(a: bigint | null, b: bigint | null): number {
+  if (a === b) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  return a > b ? -1 : 1;
+}
+
+function compareCoherentShadowWave(a: StateStreamShadowClue, b: StateStreamShadowClue): number {
+  // Primary ordering: netProfitWei -> coinbaseBidWei -> grossProfitWeth (descending).
+  const netCmp = compareOptionalBigIntDesc(
+    parseSignedBigIntOrNull(a.netProfitWei),
+    parseSignedBigIntOrNull(b.netProfitWei),
+  );
+  if (netCmp !== 0) return netCmp;
+  const bidCmp = compareOptionalBigIntDesc(
+    parseSignedBigIntOrNull(a.coinbaseBidWei),
+    parseSignedBigIntOrNull(b.coinbaseBidWei),
+  );
+  if (bidCmp !== 0) return bidCmp;
+  const grossCmp = compareOptionalBigIntDesc(
+    parseSignedBigIntOrNull(a.grossProfitWeth),
+    parseSignedBigIntOrNull(b.grossProfitWeth),
+  );
+  if (grossCmp !== 0) return grossCmp;
+  // Deterministic tie-breaker: snapshotSeq -> wave -> revision -> signalId.
+  const seqA = a.snapshotSeq ?? Number.MAX_SAFE_INTEGER;
+  const seqB = b.snapshotSeq ?? Number.MAX_SAFE_INTEGER;
+  if (seqA !== seqB) return seqA - seqB;
+  const waveA = a.wave ?? Number.MAX_SAFE_INTEGER;
+  const waveB = b.wave ?? Number.MAX_SAFE_INTEGER;
+  if (waveA !== waveB) return waveA - waveB;
+  const revA = a.revision ?? Number.MAX_SAFE_INTEGER;
+  const revB = b.revision ?? Number.MAX_SAFE_INTEGER;
+  if (revA !== revB) return revA - revB;
+  return a.signalId.localeCompare(b.signalId);
+}
+
+/**
+ * Summarizes State-Stream shadow clues per block using a SINGLE coherent winning `bestWave`
+ * record for `(bestGrossWei, bestBidWei, bestNetWei, bestWave)`, eliminating phantom cross-wave
+ * stitched tuples. Independent per-metric maxima are kept explicitly in `independentMaxAcrossWaves`.
+ */
+export function summarizeStateStreamShadowClues(
+  clues: readonly StateStreamShadowClue[],
+): readonly StateStreamShadowBlockSummary[] {
+  const byBlock = new Map<
+    number,
+    {
+      streams: Set<string>;
+      clueCount: number;
+      bestClue: StateStreamShadowClue | null;
+      maxGrossWei: bigint | null;
+      maxBidWei: bigint | null;
+      maxNetWei: bigint | null;
+      signalIds: Set<string>;
+    }
+  >();
+
+  for (const clue of clues) {
+    let entry = byBlock.get(clue.targetBlock);
+    if (!entry) {
+      entry = {
+        streams: new Set(),
+        clueCount: 0,
+        bestClue: null,
+        maxGrossWei: null,
+        maxBidWei: null,
+        maxNetWei: null,
+        signalIds: new Set(),
+      };
+      byBlock.set(clue.targetBlock, entry);
+    }
+    entry.clueCount++;
+    if (clue.streamName) entry.streams.add(clue.streamName);
+    if (clue.signalId) entry.signalIds.add(clue.signalId);
+    if (!entry.bestClue || compareCoherentShadowWave(clue, entry.bestClue) < 0) {
+      entry.bestClue = clue;
+    }
+    const g = parseSignedBigIntOrNull(clue.grossProfitWeth);
+    const b = parseSignedBigIntOrNull(clue.coinbaseBidWei);
+    const n = parseSignedBigIntOrNull(clue.netProfitWei);
+    if (g !== null && (entry.maxGrossWei === null || g > entry.maxGrossWei)) entry.maxGrossWei = g;
+    if (b !== null && (entry.maxBidWei === null || b > entry.maxBidWei)) entry.maxBidWei = b;
+    if (n !== null && (entry.maxNetWei === null || n > entry.maxNetWei)) entry.maxNetWei = n;
+  }
+
+  return Object.freeze(
+    [...byBlock.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([targetBlock, entry]) => {
+        const best = entry.bestClue;
+        const bestWave: StateStreamCoherentBestWave | null = best
+          ? Object.freeze({
+              signalId: best.signalId,
+              streamName: best.streamName,
+              snapshotSeq: best.snapshotSeq,
+              wave: best.wave,
+              revision: best.revision,
+              mode: best.mode,
+              disposition: best.disposition,
+              accepted: best.accepted,
+              profitToken: best.profitToken,
+              expectedGrossProfitWei: best.grossProfitWeth,
+              expectedBaseGasCostWei: best.baseGasCostWei,
+              coinbaseBidWei: best.coinbaseBidWei,
+              expectedNetProfitWei: best.netProfitWei,
+              gasUsed: best.gasUsed,
+              bribeMode: best.bribeMode,
+              loweredMode: best.loweredMode,
+              edgeIds: best.edgeIds,
+              tsMs: best.tsMs,
+            })
+          : null;
+        return Object.freeze({
+          targetBlock,
+          streamNames: Object.freeze([...entry.streams].sort()),
+          clueCount: entry.clueCount,
+          bestGrossWei: best?.grossProfitWeth ?? "0",
+          bestBidWei: best?.coinbaseBidWei ?? "0",
+          bestNetWei: best?.netProfitWei ?? "0",
+          bestWave,
+          independentMaxAcrossWaves: Object.freeze({
+            maxGrossWei: entry.maxGrossWei !== null ? entry.maxGrossWei.toString() : null,
+            maxBidWei: entry.maxBidWei !== null ? entry.maxBidWei.toString() : null,
+            maxNetWei: entry.maxNetWei !== null ? entry.maxNetWei.toString() : null,
+          }),
+          signalIds: Object.freeze([...entry.signalIds].sort()),
+        });
+      }),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Validated Replay Analysis Report Builder (Unifies Regular + Shadow Reports)
+// ---------------------------------------------------------------------------
+
+export const HISTORICAL_REPLAY_ANALYSIS_REPORT_SCHEMA = "historical-replay-analysis-report/v3" as const;
+
+export interface ValidatedReplayAnalysisSummaryInput extends Record<string, unknown> {
+  readonly schema: string;
+  readonly dualColumnVerdictCounts: Readonly<Record<string, number>>;
+  readonly orderflowVisibilityCounts: Readonly<Record<string, number>>;
+}
+
+export interface ValidatedReplayAnalysisTransactionLike extends Record<string, unknown> {
+  readonly dualColumnVerdict: unknown;
+  readonly orderflowVisibility: unknown;
+  readonly liveObservedReplay: unknown;
+}
+
+/**
+ * Unified builder for `replay-analysis-report.json` shared across regular and shadow replay modes.
+ * Explicitly separates top-level `schema` (`historical-replay-analysis-report/v3`) from
+ * `summarySchema` (`competitor-gap-summary/v1`) so spreading `summary` can NEVER overwrite `schema`,
+ * and asserts that orderflow visibility & dual-column fields are never dropped.
+ */
+export function buildValidatedReplayAnalysisReport<
+  TSummary extends ValidatedReplayAnalysisSummaryInput,
+  TTx extends ValidatedReplayAnalysisTransactionLike,
+>(input: {
+  readonly summary: TSummary;
+  readonly transactions: readonly TTx[];
+  readonly generatedAt?: string;
+}): Omit<TSummary, "schema"> & {
+  readonly schema: typeof HISTORICAL_REPLAY_ANALYSIS_REPORT_SCHEMA;
+  readonly summarySchema: string;
+  readonly generatedAt: string;
+  readonly transactions: readonly TTx[];
+} {
+  const { schema: summarySchema, ...summaryRest } = input.summary;
+  assert(
+    typeof summarySchema === "string" && summarySchema.length > 0,
+    "replay analysis summary requires a non-empty summary.schema",
+  );
+  assert(
+    input.summary.dualColumnVerdictCounts &&
+      typeof input.summary.dualColumnVerdictCounts === "object",
+    "replay analysis summary missing dualColumnVerdictCounts",
+  );
+  assert(
+    input.summary.orderflowVisibilityCounts &&
+      typeof input.summary.orderflowVisibilityCounts === "object",
+    "replay analysis summary missing orderflowVisibilityCounts",
+  );
+  for (let i = 0; i < input.transactions.length; i++) {
+    const tx = input.transactions[i]!;
+    assert(
+      Object.hasOwn(tx, "orderflowVisibility") &&
+        Object.hasOwn(tx, "dualColumnVerdict") &&
+        Object.hasOwn(tx, "liveObservedReplay"),
+      `replay analysis report transaction[${i}] missing required orderflow/dual-column fields`,
+    );
+  }
+  return Object.freeze({
+    ...summaryRest,
+    schema: HISTORICAL_REPLAY_ANALYSIS_REPORT_SCHEMA,
+    summarySchema,
+    generatedAt: input.generatedAt ?? new Date().toISOString(),
+    transactions: Object.freeze([...input.transactions]),
+  }) as Omit<TSummary, "schema"> & {
+    readonly schema: typeof HISTORICAL_REPLAY_ANALYSIS_REPORT_SCHEMA;
+    readonly summarySchema: string;
+    readonly generatedAt: string;
+    readonly transactions: readonly TTx[];
+  };
+}

@@ -158,6 +158,7 @@ export interface CompetitorTriageRecord {
   readonly exclusionDetail: string | null;
   readonly victimTxHash: string | null;
   readonly victimTxIndex: number | null;
+  readonly victimTxTo: string | null;
   readonly causalMethod:
     | "top-of-block"
     | "resource-overlap-critical"
@@ -1450,6 +1451,7 @@ export async function triageCompetitorTx(input: {
       exclusionDetail: nonAtomic.detail ?? null,
       victimTxHash: null,
       victimTxIndex: null,
+      victimTxTo: null,
       causalMethod: "excluded",
       replayTargetBlock: null,
       prefixThroughIndex: null,
@@ -1568,6 +1570,7 @@ export async function triageCompetitorTx(input: {
   let backrunSubkind: BackrunSubkind | null = null;
   let victimTxIndex: number | null = null;
   let victimTxHash: string | null = null;
+  let victimTxTo: string | null = null;
   let causalMethod: CompetitorTriageRecord["causalMethod"] = "top-of-block";
   let prefixThroughIndex: number | null = null;
   let prefixTxIndices: readonly number[] | null = null;
@@ -1731,7 +1734,16 @@ export async function triageCompetitorTx(input: {
     }
 
     if (victimTxIndex !== null) {
-      victimTxHash = String(block.transactions[victimTxIndex]?.hash ?? "").toLowerCase() || null;
+      const victimTxObj = victimTxIndex !== txIndex ? block.transactions[victimTxIndex] : undefined;
+      const rawVictimHash = String(victimTxObj?.hash ?? "").toLowerCase();
+      victimTxHash = rawVictimHash && rawVictimHash !== txHashLower ? rawVictimHash : null;
+      const rawVictimTo = typeof victimTxObj?.to === "string" ? victimTxObj.to.toLowerCase() : "";
+      victimTxTo =
+        victimTxHash && /^0x[0-9a-f]{40}$/.test(rawVictimTo) && rawVictimTo !== txTo?.toLowerCase()
+          ? rawVictimTo
+          : victimTxHash && /^0x[0-9a-f]{40}$/.test(rawVictimTo) && rawVictimTo === txTo?.toLowerCase() && !actors.has(rawVictimTo)
+            ? rawVictimTo
+            : null;
       let hasPriorSelfBundleLeg = false;
       for (let i = victimTxIndex + 1; i < txIndex; i++) {
         const r = receipts[i];
@@ -1768,6 +1780,7 @@ export async function triageCompetitorTx(input: {
     exclusionDetail: null,
     victimTxHash,
     victimTxIndex,
+    victimTxTo,
     causalMethod,
     replayTargetBlock: blockNumber,
     prefixThroughIndex,

@@ -465,7 +465,12 @@ export function createJsonRpcClaimRule43Probers(input: {
     ]);
     const scopes = productionPoolLogScopes();
     let wokeInLive =
-      contractIsTxTo && observePoolLegRefresh(cIndex, { kind: "call", target: cLower }, scopes).legIds.length > 0;
+      contractIsTxTo &&
+      observePoolLegRefresh(
+        cIndex,
+        { kind: "call", target: cLower, data: typeof tx.input === "string" ? tx.input : "0x", transactionHash: txHashLower },
+        scopes,
+      ).legIds.length > 0;
     if (!wokeInLive) {
       for (const l of contractLogs) {
         if (

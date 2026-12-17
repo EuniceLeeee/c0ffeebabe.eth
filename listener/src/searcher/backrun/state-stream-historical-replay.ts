@@ -67,8 +67,11 @@ export interface StateStreamRecordedReplayPolicy {
   readonly requireTrustedMetadataForWave?: boolean;
 }
 
+export type StateStreamPolicySource = "recorded-bundle" | "explicit-caller" | "production-defaults";
+
 export interface StateStreamEffectiveReplayPolicy {
-  readonly policySource: "recorded-bundle" | "explicit-caller" | "production-defaults";
+  readonly policySource: StateStreamPolicySource;
+  readonly policyFieldSources: Readonly<Record<keyof StateStreamRecordedReplayPolicy, StateStreamPolicySource>>;
   readonly evalTimeoutMs: number;
   readonly maxProbeEdges: number;
   readonly slotCutoffGraceMs: number;
@@ -381,6 +384,7 @@ export async function replayHistoricalStateStream(input: {
   readonly victimRuntime: StateStreamRunnerRuntimeLike;
   readonly replayMode?: ReplayExecutionMode;
   readonly timingMode?: StateStreamReplayTimingMode;
+  readonly policy?: StateStreamRecordedReplayPolicy;
   readonly evalTimeoutMs?: number;
   readonly maxProbeEdges?: number;
   readonly slotCutoffGraceMs?: number;
@@ -403,36 +407,82 @@ export async function replayHistoricalStateStream(input: {
   const eventOrderingMode: StateStreamReplayTimingMode = input.timingMode ?? "event-overlap";
 
   const recPolicy = input.bundle?.policy;
-  const hasRecordedPolicy = Boolean(recPolicy && Object.keys(recPolicy).length > 0);
-  const hasExplicitCallerPolicy =
-    input.evalTimeoutMs !== undefined ||
-    input.maxProbeEdges !== undefined ||
-    input.slotCutoffGraceMs !== undefined ||
-    input.minNetProfitWei !== undefined ||
-    input.minBidStepBps !== undefined ||
-    input.minBidStepWei !== undefined ||
-    input.maxReplacementsPerBlock !== undefined ||
-    input.maxSameSnapshotUpgrades !== undefined;
-  const evalTimeoutMs = recPolicy?.evalTimeoutMs ?? input.evalTimeoutMs ?? DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS;
-  const maxProbeEdges = recPolicy?.maxProbeEdges ?? input.maxProbeEdges ?? DEFAULT_STATE_STREAM_MAX_PROBE_EDGES;
+  const callerPolicy = input.policy;
+  const resolveSource = (hasRecorded: boolean, hasExplicit: boolean): StateStreamPolicySource =>
+    hasRecorded ? "recorded-bundle" : hasExplicit ? "explicit-caller" : "production-defaults";
+
+  const callerEvalTimeoutMs = input.evalTimeoutMs ?? callerPolicy?.evalTimeoutMs;
+  const callerMaxProbeEdges = input.maxProbeEdges ?? callerPolicy?.maxProbeEdges;
+  const callerSlotCutoffGraceMs = input.slotCutoffGraceMs ?? callerPolicy?.slotCutoffGraceMs;
+  const callerMinNetRaw = input.minNetProfitWei ?? callerPolicy?.minNetProfitWei;
+  const callerMinBidStepBps = input.minBidStepBps ?? callerPolicy?.minBidStepBps;
+  const callerMinBidStepWeiRaw = input.minBidStepWei ?? callerPolicy?.minBidStepWei;
+  const callerMaxReplacements = input.maxReplacementsPerBlock ?? callerPolicy?.maxReplacementsPerBlock;
+  const callerMaxSameSnapshotUpgrades =
+    input.maxSameSnapshotUpgrades ?? callerPolicy?.maxSameSnapshotUpgrades;
+  const callerRequireTrusted =
+    input.requireTrustedMetadataForWave ?? callerPolicy?.requireTrustedMetadataForWave;
+
+  const hasRecMinNet =
+    recPolicy?.minNetProfitWei !== undefined &&
+    (typeof recPolicy.minNetProfitWei === "bigint" || /^\d+$/.test(recPolicy.minNetProfitWei.trim()));
+  const hasCallerMinNet =
+    callerMinNetRaw !== undefined &&
+    (typeof callerMinNetRaw === "bigint" || /^\d+$/.test(callerMinNetRaw.trim()));
+  const hasRecMinBidStepWei =
+    recPolicy?.minBidStepWei !== undefined &&
+    (typeof recPolicy.minBidStepWei === "bigint" || /^\d+$/.test(recPolicy.minBidStepWei.trim()));
+  const hasCallerMinBidStepWei =
+    callerMinBidStepWeiRaw !== undefined &&
+    (typeof callerMinBidStepWeiRaw === "bigint" || /^\d+$/.test(callerMinBidStepWeiRaw.trim()));
+
+  const policyFieldSources: Readonly<Record<keyof StateStreamRecordedReplayPolicy, StateStreamPolicySource>> =
+    Object.freeze({
+      evalTimeoutMs: resolveSource(recPolicy?.evalTimeoutMs !== undefined, callerEvalTimeoutMs !== undefined),
+      maxProbeEdges: resolveSource(recPolicy?.maxProbeEdges !== undefined, callerMaxProbeEdges !== undefined),
+      slotCutoffGraceMs: resolveSource(
+        recPolicy?.slotCutoffGraceMs !== undefined,
+        callerSlotCutoffGraceMs !== undefined,
+      ),
+      minNetProfitWei: resolveSource(hasRecMinNet, hasCallerMinNet),
+      minBidStepBps: resolveSource(recPolicy?.minBidStepBps !== undefined, callerMinBidStepBps !== undefined),
+      minBidStepWei: resolveSource(hasRecMinBidStepWei, hasCallerMinBidStepWei),
+      maxReplacementsPerBlock: resolveSource(
+        recPolicy?.maxReplacementsPerBlock !== undefined,
+        callerMaxReplacements !== undefined,
+      ),
+      maxSameSnapshotUpgrades: resolveSource(
+        recPolicy?.maxSameSnapshotUpgrades !== undefined,
+        callerMaxSameSnapshotUpgrades !== undefined,
+      ),
+      requireTrustedMetadataForWave: resolveSource(
+        recPolicy?.requireTrustedMetadataForWave !== undefined,
+        callerRequireTrusted !== undefined,
+      ),
+    });
+
+  const hasRecordedPolicy = Object.values(policyFieldSources).some((s) => s === "recorded-bundle");
+  const hasExplicitCallerPolicy = Object.values(policyFieldSources).some((s) => s === "explicit-caller");
+  const evalTimeoutMs = recPolicy?.evalTimeoutMs ?? callerEvalTimeoutMs ?? DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS;
+  const maxProbeEdges = recPolicy?.maxProbeEdges ?? callerMaxProbeEdges ?? DEFAULT_STATE_STREAM_MAX_PROBE_EDGES;
   const slotCutoffGraceMs =
-    recPolicy?.slotCutoffGraceMs ?? input.slotCutoffGraceMs ?? DEFAULT_STATE_STREAM_SLOT_CUTOFF_GRACE_MS;
+    recPolicy?.slotCutoffGraceMs ?? callerSlotCutoffGraceMs ?? DEFAULT_STATE_STREAM_SLOT_CUTOFF_GRACE_MS;
   const minNetProfitWei = parseOptionalPolicyBigInt(
     recPolicy?.minNetProfitWei,
-    input.minNetProfitWei ?? 1_000_000_000_000n,
+    parseOptionalPolicyBigInt(callerMinNetRaw, 1_000_000_000_000n),
   );
-  const minBidStepBps = recPolicy?.minBidStepBps ?? input.minBidStepBps ?? 500;
+  const minBidStepBps = recPolicy?.minBidStepBps ?? callerMinBidStepBps ?? 500;
   const minBidStepWei = parseOptionalPolicyBigInt(
     recPolicy?.minBidStepWei,
-    input.minBidStepWei ?? 5_000_000_000_000n,
+    parseOptionalPolicyBigInt(callerMinBidStepWeiRaw, 5_000_000_000_000n),
   );
   const maxReplacementsPerBlock =
-    recPolicy?.maxReplacementsPerBlock ?? input.maxReplacementsPerBlock ?? 24;
+    recPolicy?.maxReplacementsPerBlock ?? callerMaxReplacements ?? 24;
   const maxSameSnapshotUpgrades =
-    recPolicy?.maxSameSnapshotUpgrades ?? input.maxSameSnapshotUpgrades ?? 1;
+    recPolicy?.maxSameSnapshotUpgrades ?? callerMaxSameSnapshotUpgrades ?? 1;
   const requireTrustedMetadata =
     recPolicy?.requireTrustedMetadataForWave ??
-    input.requireTrustedMetadataForWave ??
+    callerRequireTrusted ??
     (input.replayMode === "production");
 
   const effectivePolicy: StateStreamEffectiveReplayPolicy = Object.freeze({
@@ -441,6 +491,7 @@ export async function replayHistoricalStateStream(input: {
       : hasExplicitCallerPolicy
         ? "explicit-caller"
         : "production-defaults",
+    policyFieldSources,
     evalTimeoutMs,
     maxProbeEdges,
     slotCutoffGraceMs,

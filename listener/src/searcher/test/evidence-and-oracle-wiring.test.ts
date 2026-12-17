@@ -476,8 +476,14 @@ test("End-to-end Evidence round-trip: journal -> real exporter -> unpack -> 3-co
       exporterOptions: { exporterPath: localExporterScript, liveRoot, useSudo: false },
     });
     assert.equal(unpacked.manifest.hasOrderflow, true);
-    assert.equal(unpacked.manifest.orderflowRecordCount, 10, "4 heads + 1 tx + 5 kind=4 state-stream records across segment-128 & segment-192 must pass exporter verbatim");
+    assert.equal(
+      unpacked.manifest.orderflowRecordCount,
+      14,
+      "4 heads + 4 block_window_sealed + 1 tx + 5 kind=4 state-stream records across segment-128 & segment-192 must pass exporter verbatim",
+    );
     const winRecs = readOrderflowWindowFile(unpacked.orderflowWindowPath!);
+    assert.equal(winRecs.filter((r) => r.kind !== "block_window_sealed").length, 10);
+    assert.equal(winRecs.filter((r) => r.kind === "block_window_sealed").length, 4);
     const winIdx = indexOrderflowWindowRecords(winRecs);
 
     // 0. Cross-segment boundary verification: targetBlock 192 (segment-128) & 193 (segment-192) both classify SEEN_STATE_STREAM!

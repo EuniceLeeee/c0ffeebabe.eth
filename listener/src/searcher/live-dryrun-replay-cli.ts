@@ -47,19 +47,27 @@ import type {
   TxReadyResolutionStatus,
 } from "./runtime/sql-ready-builder.js";
 import {
-  classifyVictimOrderflowVisibility,
+  indexOrderflowWindowFile,
   indexOrderflowWindowRecords,
-  readOrderflowWindowFile,
   selectUnconsumedObservedVictimsForBlock,
   type IndexedOrderflowWindow,
-  type OrderflowDropReason,
-  type OrderflowEvidenceGapReason,
-  type OrderflowStateStreamVisibilityStatus,
-  type OrderflowTxSource,
-  type OrderflowTxVisibilityStatus,
-  type OrderflowVisibilityStatus,
-  type StateStreamVisibilityMatch,
 } from "./orderflow/observed-orderflow-journal.js";
+import {
+  buildValidatedReplayAnalysisReport,
+  evaluateReplayOrderflowEvidence,
+  summarizeStateStreamShadowClues,
+  type ReplayOrderflowVisibilityStatus,
+  type ReplayOrderflowVisibilitySummary,
+  type StateStreamShadowBlockSummary,
+} from "./orderflow/orderflow-evidence.js";
+export {
+  buildValidatedReplayAnalysisReport,
+  evaluateReplayOrderflowEvidence,
+  summarizeStateStreamShadowClues,
+  type ReplayOrderflowVisibilityStatus,
+  type ReplayOrderflowVisibilitySummary,
+  type StateStreamShadowBlockSummary,
+};
 import type { ProductionRuntime } from "./production-runtime.js";
 import {
   collectAndValidateReplayOverrides,
@@ -511,11 +519,6 @@ export type CompetitorCoreVerdict =
 
 export type LiveLaneStatus = "BLOCKSCAN_ENABLED" | "BACKRUN_ENABLED" | "BLOCKSCAN_DISABLED" | "BACKRUN_DISABLED" | "EXCLUDED";
 
-export type ReplayOrderflowVisibilityStatus =
-  | OrderflowVisibilityStatus
-  | "TOP_OF_BLOCK_CANONICAL"
-  | "UNRESOLVED_CAUSAL_VICTIM";
-
 export type DualColumnOrderflowVerdict =
   | "EXCLUDED"
   | "BLOCKSCAN_TOP_OF_BLOCK"
@@ -536,95 +539,6 @@ export type DualColumnOrderflowVerdict =
   | "OBSERVED_SIM_POSITIVE_EV_GATED"
   | "OBSERVED_MISSING_IN_BLOCK_PREDECESSOR"
   | "OBSERVED_NO_PROFIT";
-
-export interface ReplayOrderflowVisibilitySummary {
-  readonly status: ReplayOrderflowVisibilityStatus;
-  readonly txVisibilityStatus?: OrderflowTxVisibilityStatus | "TOP_OF_BLOCK_CANONICAL" | "UNRESOLVED_CAUSAL_VICTIM";
-  readonly stateStreamStatus?: OrderflowStateStreamVisibilityStatus;
-  readonly victimTxHash: string | null;
-  readonly firstSeenHeadBlock: number | null;
-  readonly firstSeenAtMs: number | null;
-  readonly headObservedAtMs: number | null;
-  readonly source: OrderflowTxSource | null;
-  readonly dropReason: OrderflowDropReason | null;
-  readonly stateStreamMatch?: StateStreamVisibilityMatch | null;
-  readonly stateStreamWithdrawnOnly?: boolean;
-  readonly evidenceIncomplete?: boolean;
-  readonly evidenceGapReason?: OrderflowEvidenceGapReason | null;
-  readonly stateStreamTelemetryAvailable?: boolean;
-}
-
-export interface StateStreamShadowBlockSummary {
-  readonly targetBlock: number;
-  readonly streamNames: readonly string[];
-  readonly clueCount: number;
-  readonly bestGrossWei: string;
-  readonly bestBidWei: string;
-  readonly bestNetWei: string;
-  readonly signalIds: readonly string[];
-}
-
-export function summarizeStateStreamShadowClues(
-  clues: readonly StateStreamShadowClue[],
-): readonly StateStreamShadowBlockSummary[] {
-  const byBlock = new Map<
-    number,
-    {
-      streams: Set<string>;
-      clueCount: number;
-      bestGrossWei: bigint;
-      bestBidWei: bigint;
-      bestNetWei: bigint;
-      signalIds: Set<string>;
-    }
-  >();
-  const parseWei = (raw: string | null): bigint => {
-    if (!raw || !/^-?\d+$/.test(raw)) return 0n;
-    try {
-      return BigInt(raw);
-    } catch {
-      return 0n;
-    }
-  };
-  for (const clue of clues) {
-    let entry = byBlock.get(clue.targetBlock);
-    if (!entry) {
-      entry = {
-        streams: new Set(),
-        clueCount: 0,
-        bestGrossWei: 0n,
-        bestBidWei: 0n,
-        bestNetWei: 0n,
-        signalIds: new Set(),
-      };
-      byBlock.set(clue.targetBlock, entry);
-    }
-    entry.clueCount++;
-    if (clue.streamName) entry.streams.add(clue.streamName);
-    if (clue.signalId) entry.signalIds.add(clue.signalId);
-    const gross = parseWei(clue.grossProfitWeth);
-    const bid = parseWei(clue.coinbaseBidWei);
-    const net = parseWei(clue.netProfitWei);
-    if (gross > entry.bestGrossWei) entry.bestGrossWei = gross;
-    if (bid > entry.bestBidWei) entry.bestBidWei = bid;
-    if (net > entry.bestNetWei) entry.bestNetWei = net;
-  }
-  return Object.freeze(
-    [...byBlock.entries()]
-      .sort(([a], [b]) => a - b)
-      .map(([targetBlock, entry]) =>
-        Object.freeze({
-          targetBlock,
-          streamNames: Object.freeze([...entry.streams].sort()),
-          clueCount: entry.clueCount,
-          bestGrossWei: entry.bestGrossWei.toString(),
-          bestBidWei: entry.bestBidWei.toString(),
-          bestNetWei: entry.bestNetWei.toString(),
-          signalIds: Object.freeze([...entry.signalIds].sort()),
-        }),
-      ),
-  );
-}
 
 export interface DualColumnObservedReplaySummary {
   readonly executed: boolean;
@@ -2084,50 +1998,35 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           : null);
       if (!winPath || !existsSync(winPath)) return null;
       if (orderflowIndexCache.has(winPath)) return orderflowIndexCache.get(winPath) ?? null;
-      try {
-        const idx = indexOrderflowWindowRecords(readOrderflowWindowFile(winPath));
-        orderflowIndexCache.set(winPath, idx);
-        return idx;
-      } catch {
-        orderflowIndexCache.set(winPath, null);
-        return null;
-      }
+      const idx = indexOrderflowWindowFile(winPath);
+      orderflowIndexCache.set(winPath, idx);
+      return idx;
     };
 
-    const { sqlSelectorModules } = await import("./sql-edge-live-producer.js");
-    const oracleTouchSelectors = new Set<string>();
-    for (const [sel, mod] of sqlSelectorModules.entries()) {
-      const def = mod.definition as unknown as {
-        readonly oracleTouch?: unknown;
-        readonly directState?: { readonly on?: readonly string[] };
-      };
-      if (def?.oracleTouch || (Array.isArray(def?.directState?.on) && def.directState.on.includes("oracle"))) {
-        oracleTouchSelectors.add(sel.toLowerCase());
+    const { loadTouchBindingsTable } = await import("./parquet-edge-touch-bindings.js");
+    const touchBindingsCache = new Map<
+      string,
+      import("./parquet-edge-touch-bindings.js").LoadedTouchBindingsTable | null
+    >();
+    const loadTouchBindingsForPkg = (
+      pkg: ReadyPoolEntry | null | undefined,
+    ): import("./parquet-edge-touch-bindings.js").LoadedTouchBindingsTable | null => {
+      const readyDir = pkg?.readyDir ? resolve(pkg.readyDir) : null;
+      if (!readyDir) return null;
+      if (touchBindingsCache.has(readyDir)) return touchBindingsCache.get(readyDir) ?? null;
+      const tbPath = join(readyDir, "edge-touch-bindings.ndjson.gz");
+      if (!existsSync(tbPath)) {
+        touchBindingsCache.set(readyDir, null);
+        return null;
       }
-    }
-
-    const extractStateStreamVisibilityHint = (
-      rec: CompetitorTriageRecord | null,
-    ): { readonly candidateAddresses?: readonly string[]; readonly isPropAmmCandidate: boolean } => {
-      if (!rec) return { isPropAmmCandidate: false };
-      const propAmmAddrs = new Set<string>();
-      let isPropAmmCandidate = false;
-      for (const leg of rec.legs) {
-        if (leg.selector && oracleTouchSelectors.has(leg.selector.toLowerCase())) {
-          isPropAmmCandidate = true;
-          if (leg.pool) propAmmAddrs.add(leg.pool.toLowerCase());
-        }
+      try {
+        const loaded = loadTouchBindingsTable(tbPath);
+        touchBindingsCache.set(readyDir, loaded);
+        return loaded;
+      } catch {
+        touchBindingsCache.set(readyDir, null);
+        return null;
       }
-      for (const leg of rec.coverage?.legs ?? []) {
-        if (leg.selector && oracleTouchSelectors.has(leg.selector.toLowerCase())) {
-          isPropAmmCandidate = true;
-          if (leg.pool) propAmmAddrs.add(leg.pool.toLowerCase());
-        }
-      }
-      return {
-        ...(propAmmAddrs.size > 0 ? { candidateAddresses: [...propAmmAddrs] } : {}),
-        isPropAmmCandidate,
-      };
     };
 
     const evaluateOrderflowVisibility = (
@@ -2135,106 +2034,14 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       pkg: ReadyPoolEntry | null | undefined,
       victimHashOverride?: string | null,
       targetBlockOverride?: number | null,
-    ): ReplayOrderflowVisibilitySummary | null => {
-      if (!rec && !victimHashOverride) return null;
-      if (rec?.strategyKind === "EXCLUDED") return null;
-      const targetBlk = targetBlockOverride ?? rec?.replayTargetBlock ?? rec?.blockNumber ?? null;
-      if (targetBlk === null) return null;
-      const winIdx = loadOrderflowIndexForPkg(pkg) ?? liveRunOrderflowIndex;
-      const ssHint = extractStateStreamVisibilityHint(rec);
-      if (rec?.strategyKind === "BLOCKSCAN" && !victimHashOverride) {
-        const parentHead = winIdx?.headByBlock.get(targetBlk - 1);
-        return Object.freeze({
-          status: parentHead ? "TOP_OF_BLOCK_CANONICAL" : "JOURNAL_UNAVAILABLE",
-          txVisibilityStatus: parentHead ? "TOP_OF_BLOCK_CANONICAL" : "JOURNAL_UNAVAILABLE",
-          stateStreamStatus: "STATE_STREAM_NOT_APPLICABLE",
-          victimTxHash: null,
-          firstSeenHeadBlock: parentHead ? targetBlk - 1 : null,
-          firstSeenAtMs: parentHead?.seenAtMs ?? null,
-          headObservedAtMs: winIdx?.headByBlock.get(targetBlk)?.seenAtMs ?? null,
-          source: null,
-          dropReason: null,
-          stateStreamMatch: null,
-          stateStreamWithdrawnOnly: false,
-          evidenceIncomplete: winIdx
-            ? winIdx.evidenceIncompleteBlocks.has(targetBlk - 1) ||
-              winIdx.evidenceIncompleteBlocks.has(targetBlk) ||
-              winIdx.reorgHeadBlocks.has(targetBlk - 1) ||
-              winIdx.reorgHeadBlocks.has(targetBlk)
-            : false,
-          evidenceGapReason: null,
-          stateStreamTelemetryAvailable: winIdx?.hasStateStreamTelemetry ?? false,
-        });
-      }
-      const victimHash = victimHashOverride ?? rec?.victimTxHash ?? null;
-      if (!victimHash) {
-        if (ssHint.candidateAddresses && ssHint.candidateAddresses.length > 0) {
-          const ssVis = classifyVictimOrderflowVisibility(winIdx, targetBlk, "", ssHint);
-          if (
-            ssVis.status === "SEEN_STATE_STREAM" ||
-            ssVis.status === "STATE_STREAM_WITHDRAWN_ONLY" ||
-            ssVis.status === "STATE_STREAM_ADDRESS_NOT_SEEN" ||
-            ssVis.status === "EVIDENCE_INCOMPLETE"
-          ) {
-            return Object.freeze({
-              status: ssVis.status,
-              txVisibilityStatus: ssVis.txVisibilityStatus,
-              stateStreamStatus: ssVis.stateStreamStatus,
-              victimTxHash: null,
-              firstSeenHeadBlock: ssVis.firstSeenHeadBlock,
-              firstSeenAtMs: ssVis.firstSeenAtMs,
-              headObservedAtMs: ssVis.headObservedAtMs,
-              source: null,
-              dropReason: null,
-              stateStreamMatch: ssVis.stateStreamMatch ?? null,
-              stateStreamWithdrawnOnly: ssVis.stateStreamWithdrawnOnly ?? false,
-              evidenceIncomplete: ssVis.evidenceIncomplete ?? false,
-              evidenceGapReason: ssVis.evidenceGapReason ?? null,
-              stateStreamTelemetryAvailable: ssVis.stateStreamTelemetryAvailable ?? false,
-            });
-          }
-        }
-        const hasParentHead = Boolean(winIdx?.headByBlock.has(targetBlk - 1));
-        return Object.freeze({
-          status: hasParentHead ? "UNRESOLVED_CAUSAL_VICTIM" : "JOURNAL_UNAVAILABLE",
-          txVisibilityStatus: hasParentHead ? "UNRESOLVED_CAUSAL_VICTIM" : "JOURNAL_UNAVAILABLE",
-          stateStreamStatus: ssHint.isPropAmmCandidate ? "STATE_STREAM_TELEMETRY_UNAVAILABLE" : "STATE_STREAM_NOT_APPLICABLE",
-          victimTxHash: null,
-          firstSeenHeadBlock: null,
-          firstSeenAtMs: null,
-          headObservedAtMs: winIdx?.headByBlock.get(targetBlk)?.seenAtMs ?? null,
-          source: null,
-          dropReason: null,
-          stateStreamMatch: null,
-          stateStreamWithdrawnOnly: false,
-          evidenceIncomplete: winIdx
-            ? winIdx.evidenceIncompleteBlocks.has(targetBlk - 1) ||
-              winIdx.evidenceIncompleteBlocks.has(targetBlk) ||
-              winIdx.reorgHeadBlocks.has(targetBlk - 1) ||
-              winIdx.reorgHeadBlocks.has(targetBlk)
-            : false,
-          evidenceGapReason: null,
-          stateStreamTelemetryAvailable: winIdx?.hasStateStreamTelemetry ?? false,
-        });
-      }
-      const vis = classifyVictimOrderflowVisibility(winIdx, targetBlk, victimHash, ssHint);
-      return Object.freeze({
-        status: vis.status,
-        txVisibilityStatus: vis.txVisibilityStatus,
-        stateStreamStatus: vis.stateStreamStatus,
-        victimTxHash: vis.victimTxHash,
-        firstSeenHeadBlock: vis.firstSeenHeadBlock,
-        firstSeenAtMs: vis.firstSeenAtMs,
-        headObservedAtMs: vis.headObservedAtMs,
-        source: vis.source,
-        dropReason: vis.dropReason,
-        stateStreamMatch: vis.stateStreamMatch ?? null,
-        stateStreamWithdrawnOnly: vis.stateStreamWithdrawnOnly ?? false,
-        evidenceIncomplete: vis.evidenceIncomplete ?? false,
-        evidenceGapReason: vis.evidenceGapReason ?? null,
-        stateStreamTelemetryAvailable: vis.stateStreamTelemetryAvailable ?? false,
+    ): ReplayOrderflowVisibilitySummary | null =>
+      evaluateReplayOrderflowEvidence({
+        triageRecord: rec,
+        windowIndex: loadOrderflowIndexForPkg(pkg) ?? liveRunOrderflowIndex,
+        touchBindings: loadTouchBindingsForPkg(pkg),
+        victimHashOverride,
+        targetBlockOverride,
       });
-    };
 
     const buildObservedReplayColumn = (input: {
       readonly strategyKind: CompetitorTriageRecord["strategyKind"] | null;
@@ -3159,10 +2966,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       };
       await writeFile(join(outDir, "summary.json"), JSON.stringify(summary, null, 2) + "\n", { mode: 0o600 });
 
-      const report = {
-        schema: "historical-replay-analysis-report/v3",
-        generatedAt: new Date().toISOString(),
-        ...summary,
+      const report = buildValidatedReplayAnalysisReport({
+        summary,
         transactions: shadowDetails.map((d) => ({
           shadowVictimTxHash: d.shadowVictimTxHash,
           victimOrigin: d.victimOrigin,
@@ -3194,6 +2999,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           signedOrderLegs: d.signedOrderLegs ?? [],
           backrunSubkind: d.backrunSubkind,
           victimTxIndex: d.victimTxIndex,
+          victimTxTo: d.orderflowVisibility?.victimTxTo ?? null,
           readyStatus: d.readyStatus,
           readyWindow: d.readyWindow,
           coreVerdict: d.coreVerdict,
@@ -3212,7 +3018,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           actualPrefixReplay: d.actualPrefixReplay,
           liveObservedReplay: d.liveObservedReplay,
         })),
-      };
+      });
       await writeFile(join(outDir, "replay-analysis-report.json"), JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
 
       const mdLines: string[] = [
@@ -3507,6 +3313,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       readyPool: summarizeReadyPoolEntries(),
       readyStatusCounts: Object.fromEntries([...readyStatusCounts.entries()].sort()),
       verdictCounts: Object.fromEntries([...verdictCounts.entries()].sort()),
+      dualColumnVerdictCounts: Object.fromEntries([...dualColumnVerdictCounts.entries()].sort()),
+      orderflowVisibilityCounts: Object.fromEntries([...orderflowVisibilityCounts.entries()].sort()),
       liveLaneCounts: Object.fromEntries([...laneCounts.entries()].sort()),
       replayGroupsExecuted: replayResultsByGroup.size,
       topStaticGaps,
@@ -3515,10 +3323,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
     const summaryPath = join(outDir, "summary.json");
     await writeFile(summaryPath, JSON.stringify(summary, null, 2) + "\n", { mode: 0o600 });
 
-    const report = {
-      schema: "historical-replay-analysis-report/v3",
-      generatedAt: new Date().toISOString(),
-      ...summary,
+    const report = buildValidatedReplayAnalysisReport({
+      summary,
       transactions: details.map((d) => ({
         txHash: d.txHash,
         blockNumber: d.blockNumber,
@@ -3528,6 +3334,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         actualPrefixReplay: d.actualPrefixReplay,
         backrunSubkind: d.backrunSubkind,
         victimTxIndex: d.victimTxIndex,
+        victimTxTo: d.victimTxTo,
         prefixMode: d.prefixMode,
         prefixThroughIndex: d.prefixThroughIndex,
         prefixTxIndices: d.prefixTxIndices,
@@ -3542,8 +3349,11 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         replayOutcome: d.replayOutcome,
         replayRunDir: d.replayRunDir,
         replayError: d.replayError,
+        dualColumnVerdict: d.dualColumnVerdict,
+        orderflowVisibility: d.orderflowVisibility,
+        liveObservedReplay: d.liveObservedReplay,
       })),
-    };
+    });
     const reportPath = join(outDir, "replay-analysis-report.json");
     await writeFile(reportPath, JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
 
@@ -4943,17 +4753,38 @@ async function main(): Promise<void> {
           log: (line) => console.log(`[searcher/replay-live] state-stream ${redactSecrets(line, rpcUrl)}`),
         });
         const stateStreamShadowLogPath = join(logsDir, "state-stream-replay-shadow.jsonl");
+        const hasEnv = (k: string): boolean => {
+          const v = process.env[k];
+          return typeof v === "string" && v.trim().length > 0;
+        };
+        const explicitPolicy: import("./backrun/state-stream-historical-replay.js").StateStreamRecordedReplayPolicy = {
+          ...(hasEnv("SEARCHER_STATE_STREAM_EVAL_TIMEOUT_MS") || (replayMode !== "production" && explicitBackrunEvalBudgetMs !== undefined)
+            ? { evalTimeoutMs: evalBudgetMs }
+            : {}),
+          ...(hasEnv("SEARCHER_STATE_STREAM_MAX_PROBE_EDGES")
+            ? { maxProbeEdges: liveStreamEnvSettings.maxProbeEdges }
+            : {}),
+          ...(hasEnv("SEARCHER_STATE_STREAM_SLOT_CUTOFF_GRACE_MS")
+            ? { slotCutoffGraceMs: liveStreamEnvSettings.slotCutoffGraceMs }
+            : {}),
+          ...(hasEnv("SEARCHER_BACKRUN_MIN_NET_PROFIT_WEI") || hasEnv("SEARCHER_BACKRUN_MIN_NET_ETH")
+            ? { minNetProfitWei: liveStreamEnvSettings.minNetProfitWei }
+            : {}),
+          ...(hasEnv("SEARCHER_STATE_STREAM_MIN_BID_STEP_BPS")
+            ? { minBidStepBps: liveStreamEnvSettings.minBidStepBps }
+            : {}),
+          ...(hasEnv("SEARCHER_STATE_STREAM_MIN_BID_STEP_WEI")
+            ? { minBidStepWei: liveStreamEnvSettings.minBidStepWei }
+            : {}),
+          ...(hasEnv("SEARCHER_STATE_STREAM_MAX_REPLACEMENTS_PER_BLOCK")
+            ? { maxReplacementsPerBlock: liveStreamEnvSettings.maxReplacementsPerBlock }
+            : {}),
+          requireTrustedMetadataForWave: replayMode === "production",
+        };
         const result = await productionRuntime.replayStateStream({
           bundle,
           replayMode,
-          evalTimeoutMs: evalBudgetMs,
-          maxProbeEdges: liveStreamEnvSettings.maxProbeEdges,
-          slotCutoffGraceMs: liveStreamEnvSettings.slotCutoffGraceMs,
-          minNetProfitWei: liveStreamEnvSettings.minNetProfitWei,
-          minBidStepBps: liveStreamEnvSettings.minBidStepBps,
-          minBidStepWei: liveStreamEnvSettings.minBidStepWei,
-          maxReplacementsPerBlock: liveStreamEnvSettings.maxReplacementsPerBlock,
-          requireTrustedMetadataForWave: replayMode === "production",
+          policy: explicitPolicy,
           shadowLogPath: stateStreamShadowLogPath,
           onLog: (line) => console.log(`[searcher/replay-live] state-stream ${redactSecrets(line, rpcUrl)}`),
         });
@@ -5150,8 +4981,7 @@ async function main(): Promise<void> {
             : explicitBackrunEvalBudgetMs ?? 20000;
         assert(Number.isSafeInteger(evalBudgetMs) && evalBudgetMs > 0, "--backrun-eval-budget-ms must be a positive integer");
         const orderflowWinFile = join(stateDir, "orderflow", "window.bin");
-        const winRecords = readOrderflowWindowFile(orderflowWinFile);
-        const winIdx = indexOrderflowWindowRecords(winRecords);
+        const winIdx = indexOrderflowWindowFile(orderflowWinFile) ?? indexOrderflowWindowRecords([]);
 
         // Build O(1) consumed-tx filter from block N-1 (and N-2) so zero already-mined victims enter simulation.
         const consumedTxHashes = new Set<string>();

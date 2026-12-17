@@ -30,7 +30,7 @@ import {
   type PoolLegBinding,
   type PoolLogScopes,
 } from "./pool-leg-refresh.js";
-import type { SqlExtraPoolTouch } from "./sql-edge-live-producer.js";
+import type { SqlExtraPoolTouch } from "./strict-production-runtime-session.js";
 import type { OfflineContinuationSnapshot } from "./quoted-edge-funnel-gate.js";
 import { NodeInputFunding, type NodeFundingCache } from "./simulator/node-input-funding.js";
 import {
@@ -871,7 +871,11 @@ export function createRpcRule43CausalProbers(input: {
     const cRefreshIndex = new PoolLegRefreshIndex(cBindings);
     const wokenByContractEdgeIds = new Set<string>();
     if (contractIsTxTo) {
-      const hit = observePoolLegRefresh(cRefreshIndex, { kind: "call", target: cLower }, input.poolLogScopes);
+      const hit = observePoolLegRefresh(
+        cRefreshIndex,
+        { kind: "call", target: cLower, data: typeof tx.input === "string" ? tx.input : "0x", transactionHash: txHashLower },
+        input.poolLogScopes,
+      );
       for (const id of hit.legIds) wokenByContractEdgeIds.add(id);
     }
     for (const l of contractLogs) {

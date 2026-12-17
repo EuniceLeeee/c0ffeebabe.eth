@@ -19,14 +19,21 @@ import {
   type ShadowSubmissionSourceInput,
 } from "./competitor-triage.js";
 import {
-  decodeOrderflowBuffer,
+  decodeOrderflowBufferWithStats,
   indexOrderflowWindowRecords,
   ORDERFLOW_SEGMENT_BLOCKS,
   orderflowSegmentBaseBlock,
   orderflowSegmentFileName,
   type IndexedOrderflowWindow,
   type OrderflowJournalRecord,
+  type OrderflowWindowIntegrityInput,
 } from "./orderflow/observed-orderflow-journal.js";
+import {
+  parseStateStreamShadowJsonl,
+  type StateStreamShadowClue,
+} from "./orderflow/orderflow-evidence.js";
+
+export type { StateStreamShadowClue };
 
 export const DEFAULT_MANUAL_LIVE_RUNS_ROOT = "/opt/mev-cloud/manual-live/runs";
 export const DEFAULT_MANUAL_LIVE_ORDERFLOW_JOURNAL_DIR = "/opt/mev-cloud/manual-live/orderflow-journal";
@@ -88,18 +95,6 @@ export interface ResolvedLiveRunInfo extends LiveRunCatalogEntry {
 }
 
 export const LIVE_RUN_STATE_STREAM_SHADOW_FILE = "state-stream-shadow.jsonl";
-
-export interface StateStreamShadowClue {
-  readonly targetBlock: number;
-  readonly signalId: string;
-  readonly streamName: string | null;
-  readonly mode: string | null;
-  readonly grossProfitWeth: string | null;
-  readonly netProfitWei: string | null;
-  readonly coinbaseBidWei: string | null;
-  readonly edgeIds: readonly string[];
-  readonly tsMs: number | null;
-}
 
 export interface LoadedLiveRunVictims {
   readonly runInfo: ResolvedLiveRunInfo;
@@ -581,64 +576,59 @@ export function readStateStreamShadowCluesForRun(
     raw = rawMap[LIVE_RUN_STATE_STREAM_SHADOW_FILE] ?? "";
   }
   if (!raw.trim()) return [];
-  const out: StateStreamShadowClue[] = [];
-  for (const line of raw.split(/\r?\n/)) {
-    const t = line.trim();
-    if (!t) continue;
-    try {
-      const obj = JSON.parse(t) as Record<string, unknown>;
-      const targetBlock = parseFiniteInt(obj.targetBlock);
-      const signalId =
-        typeof obj.signalId === "string"
-          ? obj.signalId
-          : typeof obj.victimTxHash === "string"
-            ? obj.victimTxHash
-            : "";
-      if (targetBlock === null || targetBlock <= 0 || !signalId) continue;
-      const edgeIds = Array.isArray(obj.edgeIds)
-        ? obj.edgeIds.filter((e): e is string => typeof e === "string")
-        : [];
-      out.push(
-        Object.freeze({
-          targetBlock,
-          signalId,
-          streamName: typeof obj.streamName === "string" ? obj.streamName : null,
-          mode: typeof obj.mode === "string" ? obj.mode : null,
-          grossProfitWeth: typeof obj.grossProfitWeth === "string" ? obj.grossProfitWeth : null,
-          netProfitWei: typeof obj.netProfitWei === "string" ? obj.netProfitWei : null,
-          coinbaseBidWei: typeof obj.coinbaseBidWei === "string" ? obj.coinbaseBidWei : null,
-          edgeIds: Object.freeze(edgeIds),
-          tsMs: parsePositiveTimestampMs(obj.tsMs ?? obj.ts),
-        }),
-      );
-    } catch {
-      // skip malformed line
-    }
-  }
-  return Object.freeze(out);
+  return parseStateStreamShadowJsonl(raw).clues;
 }
 
-function readOrderflowSegmentsInRange(
+function readOrderflowSegmentsInRangeWithIntegrity(
   journalDir: string,
   fromHeadBlock: number,
   toHeadBlock: number,
-): OrderflowJournalRecord[] {
+): {
+  readonly records: OrderflowJournalRecord[];
+  readonly integrity: OrderflowWindowIntegrityInput;
+} {
   const minSeg = orderflowSegmentBaseBlock(Math.max(0, fromHeadBlock));
   const maxSeg = orderflowSegmentBaseBlock(Math.max(minSeg, toHeadBlock));
   const segNames: string[] = [];
   for (let b = minSeg; b <= maxSeg; b += ORDERFLOW_SEGMENT_BLOCKS) {
     segNames.push(orderflowSegmentFileName(b));
   }
-  if (segNames.length === 0) return [];
+  if (segNames.length === 0) {
+    return { records: [], integrity: {} };
+  }
 
   const records: OrderflowJournalRecord[] = [];
+  let truncatedTailBytes = 0;
+  let invalidRecordsSkipped = 0;
+  const missingSegmentFiles: string[] = [];
+  let ioErrorCount = 0;
+
   if (isReadableDirectly(journalDir)) {
     for (const name of segNames) {
       const p = join(journalDir, name);
-      if (!existsSync(p)) continue;
-      records.push(...decodeOrderflowBuffer(readFileSync(p)));
+      if (!existsSync(p)) {
+        missingSegmentFiles.push(name);
+        continue;
+      }
+      try {
+        const stats = decodeOrderflowBufferWithStats(readFileSync(p));
+        records.push(...stats.records);
+        truncatedTailBytes += stats.truncatedTailBytes;
+        invalidRecordsSkipped += stats.invalidRecordsSkipped;
+      } catch {
+        ioErrorCount++;
+      }
     }
-    return records;
+    return {
+      records,
+      integrity: {
+        truncatedTailBytes,
+        invalidRecordsSkipped,
+        missingSegmentFiles:
+          records.length > 0 && missingSegmentFiles.length < segNames.length ? missingSegmentFiles : [],
+        ioErrorCount,
+      },
+    };
   }
 
   const encoded = runScopedSudoPythonJson<Record<string, string>>(SUDO_READ_SEGMENTS_SCRIPT, [
@@ -647,10 +637,29 @@ function readOrderflowSegmentsInRange(
   ]);
   for (const name of segNames) {
     const b64 = encoded[name];
-    if (typeof b64 !== "string" || b64.length === 0) continue;
-    records.push(...decodeOrderflowBuffer(Buffer.from(b64, "base64")));
+    if (typeof b64 !== "string" || b64.length === 0) {
+      missingSegmentFiles.push(name);
+      continue;
+    }
+    try {
+      const stats = decodeOrderflowBufferWithStats(Buffer.from(b64, "base64"));
+      records.push(...stats.records);
+      truncatedTailBytes += stats.truncatedTailBytes;
+      invalidRecordsSkipped += stats.invalidRecordsSkipped;
+    } catch {
+      ioErrorCount++;
+    }
   }
-  return records;
+  return {
+    records,
+    integrity: {
+      truncatedTailBytes,
+      invalidRecordsSkipped,
+      missingSegmentFiles:
+        records.length > 0 && missingSegmentFiles.length < segNames.length ? missingSegmentFiles : [],
+      ioErrorCount,
+    },
+  };
 }
 
 export function loadLiveRunOrderflowIndex(input: {
@@ -663,15 +672,20 @@ export function loadLiveRunOrderflowIndex(input: {
   }
   const journalDir = resolve(input.orderflowJournalDir ?? DEFAULT_MANUAL_LIVE_ORDERFLOW_JOURNAL_DIR);
   try {
-    const records = readOrderflowSegmentsInRange(
+    const { records, integrity } = readOrderflowSegmentsInRangeWithIntegrity(
       journalDir,
       Math.max(0, input.fromBlock - 2),
       input.toBlock,
     );
-    if (records.length === 0) return null;
-    return indexOrderflowWindowRecords(records);
+    const hasAnyIntegrityIssue =
+      (integrity.truncatedTailBytes ?? 0) > 0 ||
+      (integrity.invalidRecordsSkipped ?? 0) > 0 ||
+      (integrity.missingSegmentFiles?.length ?? 0) > 0 ||
+      (integrity.ioErrorCount ?? 0) > 0;
+    if (records.length === 0 && !hasAnyIntegrityIssue) return null;
+    return indexOrderflowWindowRecords(records, integrity);
   } catch {
-    return null;
+    return indexOrderflowWindowRecords([], { ioErrorCount: 1 });
   }
 }
 
@@ -929,7 +943,7 @@ export function loadLiveRunVictimGroups(input: {
   const seenOnlyGroups: ShadowSubmissionGroup[] = [];
 
   if (effectiveFromBlock !== null && effectiveToBlock !== null && effectiveToBlock >= effectiveFromBlock) {
-    const records = readOrderflowSegmentsInRange(
+    const { records } = readOrderflowSegmentsInRangeWithIntegrity(
       journalDir,
       Math.max(0, effectiveFromBlock - 2),
       effectiveToBlock,
@@ -943,7 +957,7 @@ export function loadLiveRunVictimGroups(input: {
     }
     const seenMap = new Map<string, SeenTxAcc>();
     for (const rec of records) {
-      if (rec.kind === "head_observed") continue;
+      if (rec.kind === "head_observed" || rec.kind === "block_window_sealed") continue;
       if (rec.kind === "state_stream_address_observed") {
         if (rec.targetBlock >= effectiveFromBlock && rec.targetBlock <= effectiveToBlock + 1) {
           seenStateStreamAddressesCount++;
