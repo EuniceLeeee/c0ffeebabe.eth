@@ -859,13 +859,18 @@ function main(): void {
       failures.push(`${rel}: hot path must use prepareVictimPostState, not forkAt`);
     }
 
-    // Unified declarative touched.json / shared-touched.json architectural guards (build/lint time only, zero Live overhead):
+    // Unified per-family declarative touched.json architectural guards (build/lint time only, zero Live overhead):
     const CENTRAL_ZERO_HARDCODE_TOUCH_FILES = new Set([
       "src/searcher/venues/production-pool-log-scopes.ts",
+      "src/searcher/venues/sql-edge-price-log-scopes.ts",
       "src/searcher/pool-leg-refresh.ts",
+      "src/searcher/sql-pool-leg-resolver.ts",
       "src/searcher/sql-edge-live-producer.ts",
       "src/searcher/parquet-edge-touch-bindings.ts",
+      "src/searcher/sql-oracle-touch-dependencies.ts",
+      "src/searcher/claim/claim-touch-bindings.ts",
       "src/searcher/rule4-causal-precision-replay.ts",
+      "src/searcher/claim/claim-rule4-causal-replay.ts",
     ]);
     const ALLOWED_UNIVERSAL_ADDRESSES = new Set([
       "0x0000000000000000000000000000000000000000",
@@ -884,11 +889,17 @@ function main(): void {
       "0x7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65", // WETH Withdrawal
     ]);
     if (CENTRAL_ZERO_HARDCODE_TOUCH_FILES.has(rel)) {
+      for (const m of text.matchAll(/\b0x[0-9a-fA-F]{8}\b/g)) {
+        const sel4 = m[0].toLowerCase();
+        failures.push(
+          `[touched-declarative-only] ${rel}: hardcoded 4-byte protocol selector ${sel4} is forbidden in central touch/refresh/oracle engine; declare in family touched.json`,
+        );
+      }
       for (const m of text.matchAll(/\b0x[0-9a-fA-F]{40}\b/g)) {
         const addr = m[0].toLowerCase();
         if (!ALLOWED_UNIVERSAL_ADDRESSES.has(addr)) {
           failures.push(
-            `[touched-declarative-only] ${rel}: hardcoded protocol address ${addr} is forbidden in central touch/refresh engine; declare in family touched.json or venues/shared-touched.json`,
+            `[touched-declarative-only] ${rel}: hardcoded protocol address ${addr} is forbidden in central touch/refresh/oracle engine; declare in family touched.json`,
           );
         }
       }
@@ -896,13 +907,13 @@ function main(): void {
         const topic = m[0].toLowerCase();
         if (!ALLOWED_UNIVERSAL_TOPICS.has(topic)) {
           failures.push(
-            `[touched-declarative-only] ${rel}: hardcoded protocol topic ${topic} is forbidden in central touch/refresh engine; declare in family touched.json or venues/shared-touched.json`,
+            `[touched-declarative-only] ${rel}: hardcoded protocol topic ${topic} is forbidden in central touch/refresh/oracle engine; declare in family touched.json`,
           );
         }
       }
     }
 
-    // Forbid independent touched.json / retired oracle.json disk reads outside the unified compiler:
+    // Forbid independent touched.json / retired oracle.json / retired shared-touched.json disk reads outside the unified compiler:
     const ALLOWED_TOUCHED_DISK_READERS = new Set([
       "src/searcher/build-selector-execution-source.ts",
       "src/searcher/build-declarative-production.ts",
@@ -912,12 +923,20 @@ function main(): void {
       !ALLOWED_TOUCHED_DISK_READERS.has(rel) &&
       (!rel.startsWith("src/searcher/test/") || rel === "src/searcher/test/protocol-acceptance-test.ts")
     ) {
-      if (/(?:readFile|readFileSync|existsSync|join|resolve)\s*\([^)]*["'](?:oracle|touched)\.json["']/.test(text)) {
+      if (/(?:readFile|readFileSync|existsSync|join|resolve)\s*\([^)]*["'](?:oracle|touched|shared-touched)\.json["']/.test(text)) {
         failures.push(
-          `[touched-single-loader] ${rel}: must not independently read oracle.json or touched.json from disk; consume compiled catalog or compileSelectorFamilyDirectorySync`,
+          `[touched-single-loader] ${rel}: must not independently read oracle.json, touched.json, or shared-touched.json from disk; consume compiled catalog or compileSelectorFamilyDirectorySync`,
         );
       }
     }
+  }
+
+  // Forbid retired venues/shared-touched.json
+  const retiredSharedTouched = join(VENUES_ROOT, "..", "shared-touched.json");
+  if (existsSync(retiredSharedTouched)) {
+    failures.push(
+      `[touched-migration] retired venues/shared-touched.json is forbidden; every selector family must declare its own touched.json`,
+    );
   }
 
   // Forbid any retired oracle.json files under selector-native/

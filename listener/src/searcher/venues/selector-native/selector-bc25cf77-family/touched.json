@@ -1,0 +1,282 @@
+{
+  "format": "selector-touched/v1",
+  "selector": "0xbc25cf77",
+  "logScopes": [
+    {
+      "address": "0x23878914efe38d27c4d67ab83ed1b93a74d4086a",
+      "scopeKind": "asset-scoped",
+      "rules": [
+        {
+          "kind": "ignore",
+          "events": [
+            "event UserEModeSet(address indexed user, uint8 categoryId)"
+          ]
+        },
+        {
+          "kind": "topic-address",
+          "topicIndex": 1,
+          "events": [
+            "event Supply(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint16 indexed referralCode)",
+            "event Withdraw(address indexed reserve, address indexed user, address indexed to, uint256 amount)",
+            "event Borrow(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint8 interestRateMode, uint256 borrowRate, uint16 indexed referralCode)",
+            "event Repay(address indexed reserve, address indexed user, address indexed repayer, uint256 amount, bool useATokens)",
+            "event ReserveDataUpdated(address indexed reserve, uint256 liquidityRate, uint256 stableBorrowRate, uint256 variableBorrowRate, uint256 liquidityIndex, uint256 variableBorrowIndex)",
+            "event IsolationModeTotalDebtUpdated(address indexed asset, uint256 totalDebt)",
+            "event ReserveUsedAsCollateralEnabled(address indexed reserve, address indexed user)",
+            "event ReserveUsedAsCollateralDisabled(address indexed reserve, address indexed user)",
+            "event BackUnbacked(address indexed reserve, address indexed backer, uint256 amount, uint256 fee)",
+            "event MintedToTreasury(address indexed reserve, uint256 amountMinted)",
+            "event DeficitCovered(address indexed reserve, address caller, uint256 amountCovered)"
+          ]
+        },
+        {
+          "kind": "topic-addresses",
+          "topicIndices": [
+            1,
+            2
+          ],
+          "allowPartial": false,
+          "events": [
+            "event LiquidationCall(address indexed collateralAsset, address indexed debtAsset, address indexed user, uint256 debtToCover, uint256 liquidatedCollateralAmount, address liquidator, bool receiveAToken)"
+          ]
+        },
+        {
+          "kind": "topic-address",
+          "topicIndex": 2,
+          "events": [
+            "event FlashLoan(address indexed target, address initiator, address indexed asset, uint256 amount, uint8 interestRateMode, uint256 premium, uint16 indexed referralCode)"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x4e033931ad43597d96d6bcc25c280717730b58b1",
+      "scopeKind": "asset-scoped",
+      "rules": [
+        {
+          "kind": "ignore",
+          "events": [
+            "event UserEModeSet(address indexed user, uint8 categoryId)"
+          ]
+        },
+        {
+          "kind": "topic-address",
+          "topicIndex": 1,
+          "events": [
+            "event Supply(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint16 indexed referralCode)",
+            "event Withdraw(address indexed reserve, address indexed user, address indexed to, uint256 amount)",
+            "event Borrow(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint8 interestRateMode, uint256 borrowRate, uint16 indexed referralCode)",
+            "event Repay(address indexed reserve, address indexed user, address indexed repayer, uint256 amount, bool useATokens)",
+            "event ReserveDataUpdated(address indexed reserve, uint256 liquidityRate, uint256 stableBorrowRate, uint256 variableBorrowRate, uint256 liquidityIndex, uint256 variableBorrowIndex)",
+            "event IsolationModeTotalDebtUpdated(address indexed asset, uint256 totalDebt)",
+            "event ReserveUsedAsCollateralEnabled(address indexed reserve, address indexed user)",
+            "event ReserveUsedAsCollateralDisabled(address indexed reserve, address indexed user)",
+            "event BackUnbacked(address indexed reserve, address indexed backer, uint256 amount, uint256 fee)",
+            "event MintedToTreasury(address indexed reserve, uint256 amountMinted)",
+            "event DeficitCovered(address indexed reserve, address caller, uint256 amountCovered)"
+          ]
+        },
+        {
+          "kind": "topic-addresses",
+          "topicIndices": [
+            1,
+            2
+          ],
+          "allowPartial": false,
+          "events": [
+            "event LiquidationCall(address indexed collateralAsset, address indexed debtAsset, address indexed user, uint256 debtToCover, uint256 liquidatedCollateralAmount, address liquidator, bool receiveAToken)"
+          ]
+        },
+        {
+          "kind": "topic-address",
+          "topicIndex": 2,
+          "events": [
+            "event FlashLoan(address indexed target, address initiator, address indexed asset, uint256 amount, uint8 interestRateMode, uint256 premium, uint16 indexed referralCode)"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x7d2768de32b0b80b7a3454c06bdac94a69ddc7a9",
+      "scopeKind": "asset-scoped",
+      "rules": [
+        {
+          "kind": "topic-address",
+          "topicIndex": 1,
+          "events": [
+            "event Deposit(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint16 indexed referral)",
+            "event Withdraw(address indexed reserve, address indexed user, address indexed to, uint256 amount)",
+            "event Borrow(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint256 borrowRateMode, uint256 borrowRate, uint16 indexed referral)",
+            "event Repay(address indexed reserve, address indexed user, address indexed repayer, uint256 amount)",
+            "event ReserveDataUpdated(address indexed reserve, uint256 liquidityRate, uint256 stableBorrowRate, uint256 variableBorrowRate, uint256 liquidityIndex, uint256 variableBorrowIndex)",
+            "event ReserveUsedAsCollateralEnabled(address indexed reserve, address indexed user)",
+            "event ReserveUsedAsCollateralDisabled(address indexed reserve, address indexed user)"
+          ]
+        },
+        {
+          "kind": "topic-addresses",
+          "topicIndices": [
+            1,
+            2
+          ],
+          "allowPartial": false,
+          "events": [
+            "event LiquidationCall(address indexed collateralAsset, address indexed debtAsset, address indexed user, uint256 debtToCover, uint256 liquidatedCollateralAmount, address liquidator, bool receiveAToken)"
+          ]
+        },
+        {
+          "kind": "topic-address",
+          "topicIndex": 3,
+          "events": [
+            "event FlashLoan(address indexed target, address initiator, address indexed asset, uint256 amount, uint256 premium, uint16 referralCode)"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+      "scopeKind": "asset-scoped",
+      "rules": [
+        {
+          "kind": "ignore",
+          "events": [
+            "event UserEModeSet(address indexed user, uint8 categoryId)"
+          ]
+        },
+        {
+          "kind": "topic-address",
+          "topicIndex": 1,
+          "events": [
+            "event Supply(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint16 indexed referralCode)",
+            "event Withdraw(address indexed reserve, address indexed user, address indexed to, uint256 amount)",
+            "event Borrow(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint8 interestRateMode, uint256 borrowRate, uint16 indexed referralCode)",
+            "event Repay(address indexed reserve, address indexed user, address indexed repayer, uint256 amount, bool useATokens)",
+            "event ReserveDataUpdated(address indexed reserve, uint256 liquidityRate, uint256 stableBorrowRate, uint256 variableBorrowRate, uint256 liquidityIndex, uint256 variableBorrowIndex)",
+            "event IsolationModeTotalDebtUpdated(address indexed asset, uint256 totalDebt)",
+            "event ReserveUsedAsCollateralEnabled(address indexed reserve, address indexed user)",
+            "event ReserveUsedAsCollateralDisabled(address indexed reserve, address indexed user)",
+            "event BackUnbacked(address indexed reserve, address indexed backer, uint256 amount, uint256 fee)",
+            "event MintedToTreasury(address indexed reserve, uint256 amountMinted)",
+            "event DeficitCovered(address indexed reserve, address caller, uint256 amountCovered)"
+          ]
+        },
+        {
+          "kind": "topic-addresses",
+          "topicIndices": [
+            1,
+            2
+          ],
+          "allowPartial": false,
+          "events": [
+            "event LiquidationCall(address indexed collateralAsset, address indexed debtAsset, address indexed user, uint256 debtToCover, uint256 liquidatedCollateralAmount, address liquidator, bool receiveAToken)"
+          ]
+        },
+        {
+          "kind": "topic-address",
+          "topicIndex": 2,
+          "events": [
+            "event FlashLoan(address indexed target, address initiator, address indexed asset, uint256 amount, uint8 interestRateMode, uint256 premium, uint16 indexed referralCode)"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0xc13e21b648a5ee794902342038ff3adab66be987",
+      "scopeKind": "asset-scoped",
+      "rules": [
+        {
+          "kind": "ignore",
+          "events": [
+            "event UserEModeSet(address indexed user, uint8 categoryId)"
+          ]
+        },
+        {
+          "kind": "topic-address",
+          "topicIndex": 1,
+          "events": [
+            "event Supply(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint16 indexed referralCode)",
+            "event Withdraw(address indexed reserve, address indexed user, address indexed to, uint256 amount)",
+            "event Borrow(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint8 interestRateMode, uint256 borrowRate, uint16 indexed referralCode)",
+            "event Repay(address indexed reserve, address indexed user, address indexed repayer, uint256 amount, bool useATokens)",
+            "event ReserveDataUpdated(address indexed reserve, uint256 liquidityRate, uint256 stableBorrowRate, uint256 variableBorrowRate, uint256 liquidityIndex, uint256 variableBorrowIndex)",
+            "event IsolationModeTotalDebtUpdated(address indexed asset, uint256 totalDebt)",
+            "event ReserveUsedAsCollateralEnabled(address indexed reserve, address indexed user)",
+            "event ReserveUsedAsCollateralDisabled(address indexed reserve, address indexed user)",
+            "event BackUnbacked(address indexed reserve, address indexed backer, uint256 amount, uint256 fee)",
+            "event MintedToTreasury(address indexed reserve, uint256 amountMinted)",
+            "event DeficitCovered(address indexed reserve, address caller, uint256 amountCovered)"
+          ]
+        },
+        {
+          "kind": "topic-addresses",
+          "topicIndices": [
+            1,
+            2
+          ],
+          "allowPartial": false,
+          "events": [
+            "event LiquidationCall(address indexed collateralAsset, address indexed debtAsset, address indexed user, uint256 debtToCover, uint256 liquidatedCollateralAmount, address liquidator, bool receiveAToken)"
+          ]
+        },
+        {
+          "kind": "topic-address",
+          "topicIndex": 2,
+          "events": [
+            "event FlashLoan(address indexed target, address initiator, address indexed asset, uint256 amount, uint8 interestRateMode, uint256 premium, uint16 indexed referralCode)"
+          ]
+        }
+      ]
+    }
+  ],
+  "precursorFixtures": [
+    {
+      "id": "eeth-rebase-26591514-tx244",
+      "description": "Mainnet block 26591514 tx 244 eETH LiquidityPool rebase precursor logs without tx 245 skim logs",
+      "blockNumber": 26591514,
+      "victimTxHash": "0xa64516270e1eb41000a74adb1c891406ae431d16e33593934789a0659885cb6d",
+      "backrunTxHash": "0x497a38635a27b252fdb1d1e7a85f36d0919c9057bec9e530f1970e38604c7dc2",
+      "target": "0x6db0fe375ccb8ac3c2a0984d678bcd99981ddcb6",
+      "tokenOut": "0x35fa164735182de50811e8e2e824cfb9b6118ac2",
+      "otherTokens": [
+        "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+      ],
+      "programId": "v2-skim",
+      "sideKey": "token0",
+      "syntheticActionGroupPrefix": "v2-skim",
+      "externalTouches": [
+        {
+          "poolAddress": "0x308861a430be4cce5502d0a12724771fc6daf216",
+          "on": [
+            "call-target",
+            "log-emitter"
+          ]
+        },
+        {
+          "poolAddress": "0x0ef8fa4760db8f5cd4d993f3e3416f30f942d705",
+          "on": [
+            "call-target",
+            "log-emitter"
+          ]
+        }
+      ],
+      "logs": [
+        {
+          "address": "0x308861a430be4cce5502d0a12724771fc6daf216",
+          "topics": [
+            "0x11c6bf55864ff83827df712625d7a80e5583eef0264921025e7cd22003a21511"
+          ],
+          "data": "0x00000000000000000000000000000000000000000000006825f3137c8b680000",
+          "transactionHash": "0xa64516270e1eb41000a74adb1c891406ae431d16e33593934789a0659885cb6d"
+        },
+        {
+          "address": "0x0ef8fa4760db8f5cd4d993f3e3416f30f942d705",
+          "topics": [
+            "0x997abd9d07db6cb25b8542e4fe05ddc887fc249d15d5ec7e3089ff385012bd2f"
+          ],
+          "data": "0x000000000000000000000000000000000000000000000000000000000195c0fa",
+          "transactionHash": "0xa64516270e1eb41000a74adb1c891406ae431d16e33593934789a0659885cb6d"
+        }
+      ]
+    }
+  ]
+}

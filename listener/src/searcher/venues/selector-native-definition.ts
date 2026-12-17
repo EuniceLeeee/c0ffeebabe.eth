@@ -83,6 +83,52 @@ export interface SelectorOracleGetterCallSpec {
   readonly selector?: string;
   readonly args?: readonly string[];
 }
+export type SelectorRouteCalldataDecoder =
+  | {
+      readonly kind: "delegate-pair";
+      readonly selectors: readonly string[];
+    }
+  | {
+      readonly kind: "packed-bytes-hop-lookup";
+      readonly signature: string;
+      readonly argPath: readonly (number | string)[];
+      readonly strideBytes: number;
+      readonly feeOffsetBytes: number;
+      readonly feeWidthBytes: number;
+      readonly factoryCall: string;
+      readonly poolLookupCall: string;
+    }
+  | {
+      readonly kind: "fixed-word-addresses";
+      readonly selectors: readonly string[];
+      readonly wordIndices: readonly number[];
+      readonly optionalWordIndices?: readonly number[];
+    }
+  | {
+      readonly kind: "abi-bytes32-pool-ids";
+      readonly signature: string;
+      readonly fieldPath?: readonly (number | string)[];
+      readonly arrayPath?: readonly (number | string)[];
+      readonly itemField?: string;
+      readonly bindRouterPoolId?: boolean;
+      readonly extractLeadingAddress?: boolean;
+    }
+  | {
+      readonly kind: "abi-address-path-lookup";
+      readonly signature?: string;
+      readonly pathArgIndex?: number;
+      readonly selectors?: readonly string[];
+      readonly leadingAddressArray?: boolean;
+      readonly factoryCall?: string;
+      readonly pairLookupCall?: string;
+    }
+  | {
+      readonly kind: "word-address";
+      readonly selectors: readonly string[];
+      readonly wordIndex: number;
+      readonly excludeEdgeAddresses?: boolean;
+    };
+
 export type SelectorOracleTouchProbe =
   | {
       readonly id: string;
@@ -105,16 +151,7 @@ export type SelectorOracleTouchProbe =
       readonly kind: "swap-route-info";
       readonly call: string;
       readonly args: readonly string[];
-      readonly delegateSelectors?: readonly string[];
-      readonly uniV3ExactInputSelectors?: readonly string[];
-      readonly curveRouteSelectors?: readonly string[];
-      readonly balancerVaultSwapSelectors?: readonly string[];
-      readonly pendleSwapSelectors?: readonly string[];
-      readonly uniV2PathSelectors?: readonly string[];
-      readonly firstWordPoolSelectors?: readonly string[];
-      readonly factoryCall?: string;
-      readonly v3GetPoolCall?: string;
-      readonly v2GetPairCall?: string;
+      readonly routeDecoders: readonly SelectorRouteCalldataDecoder[];
     };
 export type DeclarativeLogScopeKind =
   | "pool-id-bytes32"
@@ -190,27 +227,110 @@ export interface DeclarativeLogScopeContract {
   readonly idFormat?: "keccak-bytes32" | "address-word" | "any-bytes32";
   readonly settlementBalanceOnly?: boolean;
   readonly unknownTopicBehavior?: "fail-closed" | "ignore";
+  readonly ignorePoolIdCalldataSelectors?: readonly string[];
   readonly rules?: readonly DeclarativeLogScopeRule[];
+}
+
+export interface DeclarativeEventTopicRef {
+  readonly events?: readonly string[];
+  readonly topics?: readonly string[];
+}
+
+export type DeclarativeDerivedExtraTouchRule =
+  | {
+      readonly kind: "pool-id-address-tail";
+      readonly on: readonly ("call-target" | "log-emitter" | "asset-transfer-endpoint")[];
+      readonly assets: readonly ("edge.tokenIn" | "edge.tokenOut")[];
+    }
+  | {
+      readonly kind: "pair-scoped-singletons";
+      readonly includePoolAddress?: boolean;
+      readonly includeTokens?: readonly ("edge.tokenIn" | "edge.tokenOut")[];
+      readonly zeroAddressAsNativeSentinel?: boolean;
+    };
+
+export interface SelectorTouchedDirectActivity {
+  readonly on: readonly (
+    | "call-target"
+    | "log-emitter"
+    | "asset-transfer-endpoint"
+    | "pool-id-event"
+    | "asset-scoped-pool"
+    | "oracle"
+  )[];
+  readonly assets?: readonly ("edge.tokenIn" | "edge.tokenOut")[];
+  readonly requirePoolId?: boolean;
+  readonly derivedExtraTouches?: readonly DeclarativeDerivedExtraTouchRule[];
+}
+
+export interface SelectorTouchedInnerSubtreeMatch {
+  readonly innerSelector: string;
+  readonly poolIdKeccakInputSlice?: {
+    readonly byteOffset: number;
+    readonly byteLength: number;
+  };
+}
+
+export interface SelectorTouchedAnchoredReadBundle {
+  readonly anchorSelector: string;
+  readonly allowedSelectors: readonly string[];
+}
+
+export interface SelectorTouchedExternalCallFilters {
+  readonly sameBlockInvariantReadSelectors?: readonly string[];
+  readonly anchoredInvariantReadBundles?: readonly SelectorTouchedAnchoredReadBundle[];
+  readonly ignoreTransitiveStaticCallsFromSelectors?: readonly string[];
+  readonly rateConservingVaultSelectors?: readonly string[];
+  readonly witnessGatedRateConservingSelectors?: readonly string[];
+  readonly rateConservingVaultEvents?: readonly DeclarativeEventTopicRef[];
+  readonly p2pShareTransferEvents?: readonly DeclarativeEventTopicRef[];
+}
+
+export interface DeclarativeClaimPrecursorFixtureLog {
+  readonly address: string;
+  readonly topics: readonly string[];
+  readonly data: string;
+  readonly transactionHash?: string;
+}
+
+export interface DeclarativeClaimPrecursorFixture {
+  readonly id: string;
+  readonly description?: string;
+  readonly blockNumber: number;
+  readonly victimTxHash: string;
+  readonly backrunTxHash?: string;
+  readonly target: string;
+  readonly tokenOut: string;
+  readonly otherTokens?: readonly string[];
+  readonly programId: string;
+  readonly sideKey: string;
+  readonly syntheticActionGroupPrefix: string;
+  readonly externalTouches: readonly {
+    readonly poolAddress: string;
+    readonly on: readonly (
+      | "call-target"
+      | "log-emitter"
+      | "rate-oracle-emitter"
+      | "asset-transfer-endpoint"
+      | "pool-id-event"
+      | "asset-scoped-pool"
+      | "oracle"
+    )[];
+    readonly assets?: readonly string[];
+    readonly poolId?: string | null;
+  }[];
+  readonly logs: readonly DeclarativeClaimPrecursorFixtureLog[];
 }
 
 export interface SelectorTouchedScopesDeclaration {
   readonly format: "selector-touched/v1";
   readonly statelessRouters?: readonly string[];
   readonly logScopes?: readonly DeclarativeLogScopeContract[];
-}
-
-export interface SharedTouchedDocument {
-  readonly format: "shared-touched/v1";
-  readonly logScopes: readonly DeclarativeLogScopeContract[];
-  readonly assetEventRules: readonly DeclarativeLogScopeRule[];
-  readonly p2pShareTransferEvents?: readonly {
-    readonly events?: readonly string[];
-    readonly topics?: readonly string[];
-  }[];
-  readonly rateConservingVaultEvents: readonly {
-    readonly events?: readonly string[];
-    readonly topics?: readonly string[];
-  }[];
+  readonly assetEventRules?: readonly DeclarativeLogScopeRule[];
+  readonly directActivity?: SelectorTouchedDirectActivity;
+  readonly innerSubtreeMatch?: SelectorTouchedInnerSubtreeMatch;
+  readonly externalCallFilters?: SelectorTouchedExternalCallFilters;
+  readonly precursorFixtures?: readonly DeclarativeClaimPrecursorFixture[];
 }
 
 export interface SelectorOracleTouchDeclaration {
@@ -395,7 +515,7 @@ export function validateDeclarativeLogScopeContract(value: unknown): asserts val
   shape(
     value,
     ["address", "scopeKind"],
-    ["idFormat", "settlementBalanceOnly", "unknownTopicBehavior", "rules"],
+    ["idFormat", "settlementBalanceOnly", "unknownTopicBehavior", "ignorePoolIdCalldataSelectors", "rules"],
     "declarative log scope contract",
   );
   const c = value as Record<string, any>;
@@ -414,6 +534,15 @@ export function validateDeclarativeLogScopeContract(value: unknown): asserts val
   if (c.unknownTopicBehavior !== undefined && !["fail-closed", "ignore"].includes(c.unknownTopicBehavior)) {
     throw new Error("invalid declarative log scope unknownTopicBehavior");
   }
+  if (c.ignorePoolIdCalldataSelectors !== undefined) {
+    if (
+      !Array.isArray(c.ignorePoolIdCalldataSelectors) ||
+      c.ignorePoolIdCalldataSelectors.length > 32 ||
+      c.ignorePoolIdCalldataSelectors.some((s: unknown) => typeof s !== "string" || !/^0x[0-9a-fA-F]{8}$/.test(s))
+    ) {
+      throw new Error("invalid declarative log scope ignorePoolIdCalldataSelectors");
+    }
+  }
   if (c.rules !== undefined) {
     if (!Array.isArray(c.rules) || c.rules.length > 64) {
       throw new Error("invalid declarative log scope rules");
@@ -422,8 +551,289 @@ export function validateDeclarativeLogScopeContract(value: unknown): asserts val
   }
 }
 
+const DIRECT_ACTIVITY_ON_KINDS = new Set<string>([
+  "call-target",
+  "log-emitter",
+  "asset-transfer-endpoint",
+  "pool-id-event",
+  "asset-scoped-pool",
+  "oracle",
+]);
+const EXTRA_TOUCH_ON_KINDS = new Set<string>([
+  "call-target",
+  "log-emitter",
+  "rate-oracle-emitter",
+  "asset-transfer-endpoint",
+  "pool-id-event",
+  "asset-scoped-pool",
+  "oracle",
+]);
+
+function validateSelectorListBounded(list: unknown, label: string, maxLen = 128): void {
+  if (list === undefined) return;
+  if (
+    !Array.isArray(list) ||
+    list.length === 0 ||
+    list.length > maxLen ||
+    list.some((s: unknown) => typeof s !== "string" || !/^0x[0-9a-fA-F]{8}$/.test(s))
+  ) {
+    throw new Error(`invalid ${label}`);
+  }
+}
+
+function validateDirectActivity(value: unknown): void {
+  shape(value, ["on"], ["assets", "requirePoolId", "derivedExtraTouches"], "touched directActivity");
+  const da = value as Record<string, any>;
+  if (
+    !Array.isArray(da.on) ||
+    da.on.length === 0 ||
+    da.on.length > 6 ||
+    new Set(da.on).size !== da.on.length ||
+    da.on.some((k: unknown) => typeof k !== "string" || !DIRECT_ACTIVITY_ON_KINDS.has(k))
+  ) {
+    throw new Error("invalid touched directActivity.on");
+  }
+  if (da.assets !== undefined) {
+    if (
+      !Array.isArray(da.assets) ||
+      da.assets.length > 2 ||
+      da.assets.some((a: unknown) => a !== "edge.tokenIn" && a !== "edge.tokenOut")
+    ) {
+      throw new Error("invalid touched directActivity.assets");
+    }
+  }
+  if (da.requirePoolId !== undefined && typeof da.requirePoolId !== "boolean") {
+    throw new Error("invalid touched directActivity.requirePoolId");
+  }
+  if (da.derivedExtraTouches !== undefined) {
+    if (!Array.isArray(da.derivedExtraTouches) || da.derivedExtraTouches.length > 8) {
+      throw new Error("invalid touched directActivity.derivedExtraTouches");
+    }
+    for (const rule of da.derivedExtraTouches) {
+      if (!rule || typeof rule !== "object" || Array.isArray(rule)) {
+        throw new Error("invalid touched derivedExtraTouch rule");
+      }
+      const r = rule as Record<string, any>;
+      if (r.kind === "pool-id-address-tail") {
+        shape(r, ["kind", "on", "assets"], [], "derivedExtraTouch pool-id-address-tail");
+        if (
+          !Array.isArray(r.on) ||
+          r.on.length === 0 ||
+          r.on.some((k: unknown) => !["call-target", "log-emitter", "asset-transfer-endpoint"].includes(String(k)))
+        ) {
+          throw new Error("invalid derivedExtraTouch pool-id-address-tail on");
+        }
+        if (
+          !Array.isArray(r.assets) ||
+          r.assets.length > 2 ||
+          r.assets.some((a: unknown) => a !== "edge.tokenIn" && a !== "edge.tokenOut")
+        ) {
+          throw new Error("invalid derivedExtraTouch pool-id-address-tail assets");
+        }
+      } else if (r.kind === "pair-scoped-singletons") {
+        shape(
+          r,
+          ["kind"],
+          ["includePoolAddress", "includeTokens", "zeroAddressAsNativeSentinel"],
+          "derivedExtraTouch pair-scoped-singletons",
+        );
+        if (r.includePoolAddress !== undefined && typeof r.includePoolAddress !== "boolean") {
+          throw new Error("invalid derivedExtraTouch includePoolAddress");
+        }
+        if (r.zeroAddressAsNativeSentinel !== undefined && typeof r.zeroAddressAsNativeSentinel !== "boolean") {
+          throw new Error("invalid derivedExtraTouch zeroAddressAsNativeSentinel");
+        }
+        if (r.includeTokens !== undefined) {
+          if (
+            !Array.isArray(r.includeTokens) ||
+            r.includeTokens.length > 2 ||
+            r.includeTokens.some((a: unknown) => a !== "edge.tokenIn" && a !== "edge.tokenOut")
+          ) {
+            throw new Error("invalid derivedExtraTouch includeTokens");
+          }
+        }
+      } else {
+        throw new Error(`unsupported derivedExtraTouch kind: ${String(r.kind)}`);
+      }
+    }
+  }
+}
+
+function validateInnerSubtreeMatch(value: unknown): void {
+  shape(value, ["innerSelector"], ["poolIdKeccakInputSlice"], "touched innerSubtreeMatch");
+  const m = value as Record<string, any>;
+  if (typeof m.innerSelector !== "string" || !/^0x[0-9a-fA-F]{8}$/.test(m.innerSelector)) {
+    throw new Error("invalid touched innerSubtreeMatch.innerSelector");
+  }
+  if (m.poolIdKeccakInputSlice !== undefined) {
+    shape(m.poolIdKeccakInputSlice, ["byteOffset", "byteLength"], [], "innerSubtreeMatch.poolIdKeccakInputSlice");
+    const s = m.poolIdKeccakInputSlice as Record<string, any>;
+    if (
+      !Number.isSafeInteger(s.byteOffset) ||
+      s.byteOffset < 0 ||
+      s.byteOffset > 1024 ||
+      !Number.isSafeInteger(s.byteLength) ||
+      s.byteLength < 32 ||
+      s.byteLength > 1024
+    ) {
+      throw new Error("invalid touched innerSubtreeMatch.poolIdKeccakInputSlice bounds");
+    }
+  }
+}
+
+function validateExternalCallFilters(value: unknown): void {
+  shape(
+    value,
+    [],
+    [
+      "sameBlockInvariantReadSelectors",
+      "anchoredInvariantReadBundles",
+      "ignoreTransitiveStaticCallsFromSelectors",
+      "rateConservingVaultSelectors",
+      "witnessGatedRateConservingSelectors",
+      "rateConservingVaultEvents",
+      "p2pShareTransferEvents",
+    ],
+    "touched externalCallFilters",
+  );
+  const f = value as Record<string, any>;
+  validateSelectorListBounded(f.sameBlockInvariantReadSelectors, "sameBlockInvariantReadSelectors");
+  validateSelectorListBounded(f.ignoreTransitiveStaticCallsFromSelectors, "ignoreTransitiveStaticCallsFromSelectors");
+  validateSelectorListBounded(f.rateConservingVaultSelectors, "rateConservingVaultSelectors");
+  validateSelectorListBounded(f.witnessGatedRateConservingSelectors, "witnessGatedRateConservingSelectors");
+  if (f.anchoredInvariantReadBundles !== undefined) {
+    if (!Array.isArray(f.anchoredInvariantReadBundles) || f.anchoredInvariantReadBundles.length > 16) {
+      throw new Error("invalid anchoredInvariantReadBundles");
+    }
+    for (const bundle of f.anchoredInvariantReadBundles) {
+      shape(bundle, ["anchorSelector", "allowedSelectors"], [], "anchoredInvariantReadBundle");
+      const b = bundle as Record<string, any>;
+      if (typeof b.anchorSelector !== "string" || !/^0x[0-9a-fA-F]{8}$/.test(b.anchorSelector)) {
+        throw new Error("invalid anchoredInvariantReadBundle.anchorSelector");
+      }
+      validateSelectorListBounded(b.allowedSelectors, "anchoredInvariantReadBundle.allowedSelectors", 32);
+    }
+  }
+  for (const field of ["rateConservingVaultEvents", "p2pShareTransferEvents"] as const) {
+    if (f[field] !== undefined) {
+      if (!Array.isArray(f[field]) || f[field].length > 64) {
+        throw new Error(`invalid ${field}`);
+      }
+      for (const entry of f[field]) {
+        shape(entry, [], ["events", "topics"], `${field} entry`);
+        validateEventAndTopicRefs(entry as Record<string, any>, `${field} entry`);
+      }
+    }
+  }
+}
+
+function validatePrecursorFixtures(value: unknown): void {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 16) {
+    throw new Error("invalid touched precursorFixtures");
+  }
+  const seenIds = new Set<string>();
+  for (const item of value) {
+    shape(
+      item,
+      [
+        "id",
+        "blockNumber",
+        "victimTxHash",
+        "target",
+        "tokenOut",
+        "programId",
+        "sideKey",
+        "syntheticActionGroupPrefix",
+        "externalTouches",
+        "logs",
+      ],
+      ["description", "backrunTxHash", "otherTokens"],
+      "touched precursorFixture",
+    );
+    const fx = item as Record<string, any>;
+    if (typeof fx.id !== "string" || !/^[a-z][a-z0-9-]{0,79}$/.test(fx.id) || seenIds.has(fx.id)) {
+      throw new Error("invalid or duplicate precursorFixture id");
+    }
+    seenIds.add(fx.id);
+    if (!Number.isSafeInteger(fx.blockNumber) || fx.blockNumber <= 0) {
+      throw new Error("invalid precursorFixture blockNumber");
+    }
+    if (typeof fx.victimTxHash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(fx.victimTxHash)) {
+      throw new Error("invalid precursorFixture victimTxHash");
+    }
+    if (fx.backrunTxHash !== undefined && (typeof fx.backrunTxHash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(fx.backrunTxHash))) {
+      throw new Error("invalid precursorFixture backrunTxHash");
+    }
+    if (typeof fx.target !== "string" || getAddress(fx.target) === ZeroAddress) {
+      throw new Error("invalid precursorFixture target");
+    }
+    if (typeof fx.tokenOut !== "string" || getAddress(fx.tokenOut) === ZeroAddress) {
+      throw new Error("invalid precursorFixture tokenOut");
+    }
+    if (fx.otherTokens !== undefined) {
+      if (!Array.isArray(fx.otherTokens) || fx.otherTokens.length > 16 || fx.otherTokens.some((a: unknown) => typeof a !== "string" || getAddress(a) === ZeroAddress)) {
+        throw new Error("invalid precursorFixture otherTokens");
+      }
+    }
+    if (typeof fx.programId !== "string" || !fx.programId || typeof fx.sideKey !== "string" || !fx.sideKey || typeof fx.syntheticActionGroupPrefix !== "string" || !fx.syntheticActionGroupPrefix) {
+      throw new Error("invalid precursorFixture metadata");
+    }
+    if (!Array.isArray(fx.externalTouches) || fx.externalTouches.length > 32) {
+      throw new Error("invalid precursorFixture externalTouches");
+    }
+    for (const et of fx.externalTouches) {
+      shape(et, ["poolAddress", "on"], ["assets", "poolId"], "precursorFixture externalTouch");
+      const e = et as Record<string, any>;
+      if (typeof e.poolAddress !== "string" || getAddress(e.poolAddress) === ZeroAddress) {
+        throw new Error("invalid precursorFixture externalTouch poolAddress");
+      }
+      if (!Array.isArray(e.on) || e.on.length === 0 || e.on.some((k: unknown) => typeof k !== "string" || !EXTRA_TOUCH_ON_KINDS.has(k))) {
+        throw new Error("invalid precursorFixture externalTouch on");
+      }
+      if (e.assets !== undefined && (!Array.isArray(e.assets) || e.assets.some((a: unknown) => typeof a !== "string" || getAddress(a) === ZeroAddress))) {
+        throw new Error("invalid precursorFixture externalTouch assets");
+      }
+      if (e.poolId !== undefined && e.poolId !== null && (typeof e.poolId !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(e.poolId))) {
+        throw new Error("invalid precursorFixture externalTouch poolId");
+      }
+    }
+    if (!Array.isArray(fx.logs) || fx.logs.length === 0 || fx.logs.length > 32) {
+      throw new Error("invalid precursorFixture logs");
+    }
+    for (const log of fx.logs) {
+      shape(log, ["address", "topics", "data"], ["transactionHash"], "precursorFixture log");
+      const l = log as Record<string, any>;
+      if (typeof l.address !== "string" || getAddress(l.address) === ZeroAddress) {
+        throw new Error("invalid precursorFixture log address");
+      }
+      if (!Array.isArray(l.topics) || l.topics.length > 4 || l.topics.some((t: unknown) => typeof t !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(t))) {
+        throw new Error("invalid precursorFixture log topics");
+      }
+      if (typeof l.data !== "string" || !/^0x(?:[0-9a-fA-F]{2})*$/.test(l.data)) {
+        throw new Error("invalid precursorFixture log data");
+      }
+      if (l.transactionHash !== undefined && (typeof l.transactionHash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(l.transactionHash))) {
+        throw new Error("invalid precursorFixture log transactionHash");
+      }
+    }
+  }
+}
+
 export function validateSelectorTouchedScopes(value: unknown): asserts value is SelectorTouchedScopesDeclaration {
-  shape(value, ["format"], ["statelessRouters", "logScopes"], "selector touched scopes declaration");
+  shape(
+    value,
+    ["format"],
+    [
+      "statelessRouters",
+      "logScopes",
+      "assetEventRules",
+      "directActivity",
+      "innerSubtreeMatch",
+      "externalCallFilters",
+      "precursorFixtures",
+    ],
+    "selector touched scopes declaration",
+  );
   const d = value as Record<string, any>;
   if (d.format !== "selector-touched/v1") throw new Error("invalid selector touched scopes format");
   if (d.statelessRouters !== undefined) {
@@ -448,49 +858,26 @@ export function validateSelectorTouchedScopes(value: unknown): asserts value is 
       seen.add(low);
     }
   }
-  if ((d.logScopes?.length ?? 0) === 0 && (d.statelessRouters?.length ?? 0) === 0) {
-    throw new Error("selector touchedScopes must declare at least one logScope or statelessRouter");
-  }
-}
-
-export function validateSharedTouchedDocument(value: unknown): asserts value is SharedTouchedDocument {
-  shape(
-    value,
-    ["format", "logScopes", "assetEventRules", "rateConservingVaultEvents"],
-    ["p2pShareTransferEvents"],
-    "shared touched document",
-  );
-  const d = value as Record<string, any>;
-  if (d.format !== "shared-touched/v1") throw new Error("invalid shared-touched.json format");
-  if (!Array.isArray(d.logScopes) || d.logScopes.length > 256) {
-    throw new Error("invalid shared-touched.json logScopes");
-  }
-  const seen = new Set<string>();
-  for (const c of d.logScopes) {
-    validateDeclarativeLogScopeContract(c);
-    const low = c.address.toLowerCase();
-    if (seen.has(low)) throw new Error(`duplicate address in shared-touched.json: ${low}`);
-    seen.add(low);
-  }
-  if (!Array.isArray(d.assetEventRules) || d.assetEventRules.length > 64) {
-    throw new Error("invalid shared-touched.json assetEventRules");
-  }
-  for (const rule of d.assetEventRules) validateDeclarativeLogScopeRule(rule);
-  if (d.p2pShareTransferEvents !== undefined) {
-    if (!Array.isArray(d.p2pShareTransferEvents) || d.p2pShareTransferEvents.length > 16) {
-      throw new Error("invalid shared-touched.json p2pShareTransferEvents");
+  if (d.assetEventRules !== undefined) {
+    if (!Array.isArray(d.assetEventRules) || d.assetEventRules.length === 0 || d.assetEventRules.length > 64) {
+      throw new Error("invalid selector touched assetEventRules");
     }
-    for (const entry of d.p2pShareTransferEvents) {
-      shape(entry, [], ["events", "topics"], "p2pShareTransferEvents entry");
-      validateEventAndTopicRefs(entry as Record<string, any>, "p2pShareTransferEvents entry");
-    }
+    for (const rule of d.assetEventRules) validateDeclarativeLogScopeRule(rule);
   }
-  if (!Array.isArray(d.rateConservingVaultEvents) || d.rateConservingVaultEvents.length > 64) {
-    throw new Error("invalid shared-touched.json rateConservingVaultEvents");
-  }
-  for (const entry of d.rateConservingVaultEvents) {
-    shape(entry, [], ["events", "topics"], "rateConservingVaultEvents entry");
-    validateEventAndTopicRefs(entry as Record<string, any>, "rateConservingVaultEvents entry");
+  if (d.directActivity !== undefined) validateDirectActivity(d.directActivity);
+  if (d.innerSubtreeMatch !== undefined) validateInnerSubtreeMatch(d.innerSubtreeMatch);
+  if (d.externalCallFilters !== undefined) validateExternalCallFilters(d.externalCallFilters);
+  if (d.precursorFixtures !== undefined) validatePrecursorFixtures(d.precursorFixtures);
+  const hasAny =
+    (d.logScopes?.length ?? 0) > 0 ||
+    (d.statelessRouters?.length ?? 0) > 0 ||
+    (d.assetEventRules?.length ?? 0) > 0 ||
+    d.directActivity !== undefined ||
+    d.innerSubtreeMatch !== undefined ||
+    d.externalCallFilters !== undefined ||
+    (d.precursorFixtures?.length ?? 0) > 0;
+  if (!hasAny) {
+    throw new Error("selector touchedScopes must declare at least one touch scope, activity, filter, or fixture");
   }
 }
 
@@ -560,25 +947,140 @@ export function validateSelectorOracleTouch(value: unknown): asserts value is Se
         throw new Error("invalid sub-oracle tokens");
       }
     } else if (p.kind === "swap-route-info") {
-      shape(p, ["id", "kind", "call", "args"], [
-        "delegateSelectors", "uniV3ExactInputSelectors", "curveRouteSelectors",
-        "balancerVaultSwapSelectors", "pendleSwapSelectors", "uniV2PathSelectors",
-        "firstWordPoolSelectors", "factoryCall", "v3GetPoolCall", "v2GetPairCall",
-      ], "swap-route-info probe");
+      shape(p, ["id", "kind", "call", "args", "routeDecoders"], [], "swap-route-info probe");
       FunctionFragment.from(String(p.call));
       if (!Array.isArray(p.args) || p.args.some((a: unknown) => typeof a !== "string")) {
         throw new Error("invalid swap-route-info args");
       }
-      checkSelList(p.delegateSelectors, "delegateSelectors");
-      checkSelList(p.uniV3ExactInputSelectors, "uniV3ExactInputSelectors");
-      checkSelList(p.curveRouteSelectors, "curveRouteSelectors");
-      checkSelList(p.balancerVaultSwapSelectors, "balancerVaultSwapSelectors");
-      checkSelList(p.pendleSwapSelectors, "pendleSwapSelectors");
-      checkSelList(p.uniV2PathSelectors, "uniV2PathSelectors");
-      checkSelList(p.firstWordPoolSelectors, "firstWordPoolSelectors");
-      if (p.factoryCall !== undefined) FunctionFragment.from(String(p.factoryCall));
-      if (p.v3GetPoolCall !== undefined) FunctionFragment.from(String(p.v3GetPoolCall));
-      if (p.v2GetPairCall !== undefined) FunctionFragment.from(String(p.v2GetPairCall));
+      if (!Array.isArray(p.routeDecoders) || p.routeDecoders.length < 1 || p.routeDecoders.length > 32) {
+        throw new Error("swap-route-info requires 1..32 routeDecoders");
+      }
+      const checkPath = (pathVal: unknown, label: string) => {
+        if (
+          !Array.isArray(pathVal) ||
+          pathVal.length < 1 ||
+          pathVal.length > 8 ||
+          pathVal.some((seg: unknown) => (typeof seg !== "string" || !seg) && (!Number.isSafeInteger(seg) || (seg as number) < 0))
+        ) {
+          throw new Error(`invalid swap-route-info ${label}`);
+        }
+      };
+      for (const dec of p.routeDecoders) {
+        if (!dec || typeof dec !== "object" || Array.isArray(dec)) {
+          throw new Error("invalid swap-route-info routeDecoder");
+        }
+        const r = dec as Record<string, any>;
+        switch (r.kind) {
+          case "delegate-pair":
+            shape(r, ["kind", "selectors"], [], "routeDecoder delegate-pair");
+            checkSelList(r.selectors, "delegate-pair selectors");
+            if (!r.selectors.length) throw new Error("empty delegate-pair selectors");
+            break;
+          case "packed-bytes-hop-lookup":
+            shape(
+              r,
+              ["kind", "signature", "argPath", "strideBytes", "feeOffsetBytes", "feeWidthBytes", "factoryCall", "poolLookupCall"],
+              [],
+              "routeDecoder packed-bytes-hop-lookup",
+            );
+            FunctionFragment.from(String(r.signature));
+            checkPath(r.argPath, "packed-bytes-hop-lookup argPath");
+            if (
+              !Number.isSafeInteger(r.strideBytes) ||
+              r.strideBytes < 21 ||
+              r.strideBytes > 64 ||
+              !Number.isSafeInteger(r.feeOffsetBytes) ||
+              r.feeOffsetBytes < 20 ||
+              !Number.isSafeInteger(r.feeWidthBytes) ||
+              r.feeWidthBytes < 1 ||
+              r.feeWidthBytes > 8 ||
+              r.feeOffsetBytes + r.feeWidthBytes !== r.strideBytes
+            ) {
+              throw new Error("invalid packed-bytes-hop-lookup stride bounds");
+            }
+            FunctionFragment.from(String(r.factoryCall));
+            FunctionFragment.from(String(r.poolLookupCall));
+            break;
+          case "fixed-word-addresses":
+            shape(r, ["kind", "selectors", "wordIndices"], ["optionalWordIndices"], "routeDecoder fixed-word-addresses");
+            checkSelList(r.selectors, "fixed-word-addresses selectors");
+            if (!r.selectors.length) throw new Error("empty fixed-word-addresses selectors");
+            if (
+              !Array.isArray(r.wordIndices) ||
+              r.wordIndices.length === 0 ||
+              r.wordIndices.some((w: unknown) => !Number.isSafeInteger(w) || (w as number) < 0 || (w as number) > 128)
+            ) {
+              throw new Error("invalid fixed-word-addresses wordIndices");
+            }
+            if (
+              r.optionalWordIndices !== undefined &&
+              (!Array.isArray(r.optionalWordIndices) ||
+                r.optionalWordIndices.some((w: unknown) => !Number.isSafeInteger(w) || (w as number) < 0 || (w as number) > 128))
+            ) {
+              throw new Error("invalid fixed-word-addresses optionalWordIndices");
+            }
+            break;
+          case "abi-bytes32-pool-ids":
+            shape(
+              r,
+              ["kind", "signature"],
+              ["fieldPath", "arrayPath", "itemField", "bindRouterPoolId", "extractLeadingAddress"],
+              "routeDecoder abi-bytes32-pool-ids",
+            );
+            FunctionFragment.from(String(r.signature));
+            if ((r.fieldPath === undefined) === (r.arrayPath === undefined)) {
+              throw new Error("abi-bytes32-pool-ids requires exactly one of fieldPath or arrayPath");
+            }
+            if (r.fieldPath !== undefined) checkPath(r.fieldPath, "abi-bytes32-pool-ids fieldPath");
+            if (r.arrayPath !== undefined) {
+              checkPath(r.arrayPath, "abi-bytes32-pool-ids arrayPath");
+              if (typeof r.itemField !== "string" || !r.itemField) {
+                throw new Error("abi-bytes32-pool-ids arrayPath requires itemField");
+              }
+            }
+            if (r.bindRouterPoolId !== undefined && typeof r.bindRouterPoolId !== "boolean") {
+              throw new Error("invalid abi-bytes32-pool-ids bindRouterPoolId");
+            }
+            if (r.extractLeadingAddress !== undefined && typeof r.extractLeadingAddress !== "boolean") {
+              throw new Error("invalid abi-bytes32-pool-ids extractLeadingAddress");
+            }
+            break;
+          case "abi-address-path-lookup":
+            shape(
+              r,
+              ["kind"],
+              ["signature", "pathArgIndex", "selectors", "leadingAddressArray", "factoryCall", "pairLookupCall"],
+              "routeDecoder abi-address-path-lookup",
+            );
+            if (r.signature !== undefined) {
+              FunctionFragment.from(String(r.signature));
+              if (!Number.isSafeInteger(r.pathArgIndex) || r.pathArgIndex < 0 || r.pathArgIndex > 32) {
+                throw new Error("abi-address-path-lookup signature requires pathArgIndex");
+              }
+            } else {
+              checkSelList(r.selectors, "abi-address-path-lookup selectors");
+              if (!r.selectors?.length || r.leadingAddressArray !== true) {
+                throw new Error("abi-address-path-lookup without signature requires selectors and leadingAddressArray=true");
+              }
+            }
+            if (r.factoryCall !== undefined) FunctionFragment.from(String(r.factoryCall));
+            if (r.pairLookupCall !== undefined) FunctionFragment.from(String(r.pairLookupCall));
+            break;
+          case "word-address":
+            shape(r, ["kind", "selectors", "wordIndex"], ["excludeEdgeAddresses"], "routeDecoder word-address");
+            checkSelList(r.selectors, "word-address selectors");
+            if (!r.selectors.length) throw new Error("empty word-address selectors");
+            if (!Number.isSafeInteger(r.wordIndex) || r.wordIndex < 0 || r.wordIndex > 64) {
+              throw new Error("invalid word-address wordIndex");
+            }
+            if (r.excludeEdgeAddresses !== undefined && typeof r.excludeEdgeAddresses !== "boolean") {
+              throw new Error("invalid word-address excludeEdgeAddresses");
+            }
+            break;
+          default:
+            throw new Error(`unsupported swap-route-info routeDecoder kind: ${String(r.kind)}`);
+        }
+      }
     } else {
       throw new Error(`unsupported selector oracle touch probe kind: ${String(p.kind)}`);
     }

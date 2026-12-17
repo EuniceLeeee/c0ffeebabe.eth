@@ -4,8 +4,8 @@ import { AmountNotExecutableError } from "./solver/amount-rejection.js";
 import { types as nodeTypes } from "node:util";
 import type { BlockTouchedStateKeyResolver } from "./blockscan-touched-state.js";
 import { physicalRankingScope, sqlPoolPriceActivityScope } from "./blockscan-touched-state.js";
-import { canonicalPhysicalPoolId, observePoolBalanceRefresh, observePoolLegRefresh, padAssetPoolId, PoolLegRefreshIndex, publishedPoolLegIndex, touchedPoolKey, type PoolLegBinding, type PoolLogScopes, type PoolActivityRule } from "./pool-leg-refresh.js";
-import { productionLogScopeRegistry } from "./venues/production-pool-log-scopes.js";
+import { canonicalPhysicalPoolId, observePoolBalanceRefresh, observePoolLegRefresh, padAssetPoolId, PoolLegRefreshIndex, publishedPoolLegIndex, ScopedPoolLegDispatcher, touchedPoolKey, type PoolLegBinding, type PoolLogScopes, type PoolActivityRule, type ScopedPoolLegSlice } from "./pool-leg-refresh.js";
+import { productionFamilyTouchedScopesBySelector, productionLogScopeRegistry, productionPoolLogScopes } from "./venues/production-pool-log-scopes.js";
 import { PoolTouchCounts, type PhysicalHit } from "./sql-pool-touch-counts.js";
 import { UnadaptedActivityRadar } from "./unadapted-activity-radar.js";
 import type {
@@ -401,6 +401,8 @@ export class StrictProductionRuntimeRoot {
   readonly #pricingIndex: StrictReadyPricingIndex;
   readonly #poolLegs: PoolLegRefreshIndex;
   readonly #extraSqlPoolLegs?: PoolLegRefreshIndex;
+  readonly #primaryScopedDispatcher?: ScopedPoolLegDispatcher;
+  readonly #extraScopedDispatcher?: ScopedPoolLegDispatcher;
   readonly #sqlPricePools=new Map<string,string>();
   readonly #sqlExtraPricePools=new Map<string,readonly string[]>();
   readonly #sqlEdgeIdsByPoolKey=new Map<string,string[]>();
@@ -600,15 +602,31 @@ export class StrictProductionRuntimeRoot {
     const radarPoolBuilders = new Map<string, { readonly selectors: Set<string>; readonly legIds: Set<string> }>();
     if(logical){
       const extraPoolLegs:PoolLegBinding[]=[];
+      const familyScopesBySel = productionFamilyTouchedScopesBySelector();
+      const aggRegistry = productionLogScopeRegistry();
+      const prodScopes = productionPoolLogScopes();
+      const usePerSelectorDispatch =
+        input.poolLogScopes === undefined || input.poolLogScopes === prodScopes;
+      const primaryBySel = usePerSelectorDispatch ? new Map<string, PoolLegBinding[]>() : undefined;
+      const extraBySel = usePerSelectorDispatch ? new Map<string, PoolLegBinding[]>() : undefined;
       for(const [variant,rawKey] of this.#pricingIndex.stateKeyByEdgeKey)
         if(perBlockRefreshStateKeys.has(rawKey))this.#periodicPrivate.add(variant);
       for(const [id,e] of logical.publicEdges){
         if(!e.stateResourceKey||this.#publishedIndex.stateKeyByEdgeKey.get(id)!==id)
           throw Error("SQL leg lacks its published pricing or pool identity");
+        const selectorMatch = /^execution:(0x[0-9a-f]{8}):/i.exec(e.adapterId);
+        const selector = selectorMatch ? selectorMatch[1]!.toLowerCase() : e.adapterId;
+        const famScope = familyScopesBySel.get(selector);
         const activity=input.sqlPoolActivity?.get(id);
         const targetAddr=e.observationTarget??e.target;
-        poolLegs.push({legId:id,stateKey:e.stateResourceKey,poolAddress:targetAddr,
-          poolId:e.observationPoolId??e.poolId??null,activity});
+        const primaryRow: PoolLegBinding = {legId:id,stateKey:e.stateResourceKey,poolAddress:targetAddr,
+          poolId:e.observationPoolId??e.poolId??null,activity};
+        poolLegs.push(primaryRow);
+        if (primaryBySel) {
+          let list = primaryBySel.get(selector);
+          if (!list) { list = []; primaryBySel.set(selector, list); }
+          list.push(primaryRow);
+        }
         const isAssetScoped=activity?.on.includes("asset-scoped-pool")===true&&activity.assets.length>0;
         const assetScopedPoolKeys=isAssetScoped
           ?activity.assets.map(a=>touchedPoolKey(targetAddr,padAssetPoolId(a)))
@@ -635,7 +653,7 @@ export class StrictProductionRuntimeRoot {
             const addr=extra.poolAddress?.toLowerCase();
             if(!addr||!/^0x[0-9a-f]{40}$/.test(addr)||/^0x0{40}$/.test(addr))continue;
             const isExtraAssetScoped=extra.poolId==null&&extra.activity?.on.includes("asset-scoped-pool")===true&&extra.activity.assets.length>0;
-            if(productionLogScopeRegistry().knownScopedSingletons.has(addr)){
+            if((famScope?.knownScopedSingletons.has(addr) ?? false) || aggRegistry.knownScopedSingletons.has(addr)){
               assert(extra.poolId!=null||isExtraAssetScoped,`unscoped sqlExtraPoolTouch forbidden on singleton manager ${addr} (leg=${id})`);
             }
             const extraKeysForTouch=isExtraAssetScoped
@@ -652,14 +670,20 @@ export class StrictProductionRuntimeRoot {
               if(!depEdgeIds.includes(id))depEdgeIds.push(id);
             }
             if(addedAny){
-              extraPoolLegs.push({
+              const extraRow: PoolLegBinding = {
                 legId:id,
                 stateKey:e.stateResourceKey,
                 poolAddress:addr,
                 poolId:extra.poolId??null,
                 poolNamespace:extra.poolNamespace??null,
                 activity:extra.poolId!=null?(extra.activity??{on:["pool-id-event"],assets:[]}):extra.activity,
-              });
+              };
+              extraPoolLegs.push(extraRow);
+              if (extraBySel) {
+                let list = extraBySel.get(selector);
+                if (!list) { list = []; extraBySel.set(selector, list); }
+                list.push(extraRow);
+              }
             }
           }
           if(collectedKeys.length>0){
@@ -669,8 +693,6 @@ export class StrictProductionRuntimeRoot {
         }
         radarAssets.add(e.tokenIn.toLowerCase());
         radarAssets.add(e.tokenOut.toLowerCase());
-        const selectorMatch = /^execution:(0x[0-9a-f]{8}):/i.exec(e.adapterId);
-        const selector = selectorMatch ? selectorMatch[1]!.toLowerCase() : e.adapterId;
         let radarMeta = radarPoolBuilders.get(poolKey);
         if (!radarMeta) {
           radarMeta = { selectors: new Set<string>(), legIds: new Set<string>() };
@@ -702,6 +724,28 @@ export class StrictProductionRuntimeRoot {
       }
       this.#poolLegs=publishedPoolLegIndex(poolLegs);
       if(extraPoolLegs.length>0)this.#extraSqlPoolLegs=new PoolLegRefreshIndex(extraPoolLegs,false);
+      if (primaryBySel && primaryBySel.size > 0) {
+        const slices: ScopedPoolLegSlice[] = [];
+        for (const [sel, rows] of primaryBySel) {
+          slices.push({
+            scopeId: sel,
+            index: publishedPoolLegIndex(rows),
+            poolLogScopes: familyScopesBySel.get(sel)?.poolLogScopes ?? prodScopes,
+          });
+        }
+        this.#primaryScopedDispatcher = new ScopedPoolLegDispatcher(slices);
+      }
+      if (extraBySel && extraBySel.size > 0) {
+        const slices: ScopedPoolLegSlice[] = [];
+        for (const [sel, rows] of extraBySel) {
+          slices.push({
+            scopeId: sel,
+            index: new PoolLegRefreshIndex(rows, false),
+            poolLogScopes: familyScopesBySel.get(sel)?.poolLogScopes ?? prodScopes,
+          });
+        }
+        this.#extraScopedDispatcher = new ScopedPoolLegDispatcher(slices);
+      }
     } else this.#poolLegs=new PoolLegRefreshIndex(poolLegs);
     this.#poolLogScopes=input.poolLogScopes;
     const fundingAssetsByFamily = new Map<FamilyId, Map<string, StrictReadyFundingAsset>>();
@@ -797,8 +841,14 @@ export class StrictProductionRuntimeRoot {
    * resource key. Unscoped manager fallbacks remain refresh work, not pool hits. */
   sqlPoolTouches(observation: Parameters<BlockTouchedStateKeyResolver>[0]) {
     if(!this.#logical)throw Error("SQL pool touches require a SQL startup graph");
-    const h=observePoolLegRefresh(this.#poolLegs,observation,this.#poolLogScopes);
-    const extra=this.#extraSqlPoolLegs?observePoolLegRefresh(this.#extraSqlPoolLegs,observation,this.#poolLogScopes):undefined;
+    const h=this.#primaryScopedDispatcher
+      ?this.#primaryScopedDispatcher.observe(observation)
+      :observePoolLegRefresh(this.#poolLegs,observation,this.#poolLogScopes);
+    const extra=this.#extraScopedDispatcher
+      ?this.#extraScopedDispatcher.observe(observation)
+      :this.#extraSqlPoolLegs
+        ?observePoolLegRefresh(this.#extraSqlPoolLegs,observation,this.#poolLogScopes)
+        :undefined;
     if(!extra||(!extra.directLegIds.length&&!extra.fallbackLegIds.length&&!extra.fallbackManagers.length)){
       return {directPools:h.directPools,poolKeys:h.directStateKeys,touchedPoolKeys:h.touchedPoolKeys,legIds:h.directLegIds,
         unresolvedManagers:h.fallbackManagers,fallbackLegIds:h.fallbackLegIds};
@@ -821,8 +871,16 @@ export class StrictProductionRuntimeRoot {
     ((observation, block, countHit, physicalHit) => {
     const address = observation.kind === "log" ? observation.address : observation.target;
     const indexes = this.#mutationIndexesByDependency.get(address.toLowerCase());
-    const pool=observePoolLegRefresh(this.#poolLegs,observation,this.#poolLogScopes);
-    const extra=this.#logical&&this.#extraSqlPoolLegs?observePoolLegRefresh(this.#extraSqlPoolLegs,observation,this.#poolLogScopes):undefined;
+    const pool=this.#primaryScopedDispatcher
+      ?this.#primaryScopedDispatcher.observe(observation)
+      :observePoolLegRefresh(this.#poolLegs,observation,this.#poolLogScopes);
+    const extra=this.#logical
+      ?(this.#extraScopedDispatcher
+          ?this.#extraScopedDispatcher.observe(observation)
+          :this.#extraSqlPoolLegs
+            ?observePoolLegRefresh(this.#extraSqlPoolLegs,observation,this.#poolLogScopes)
+            :undefined)
+      :undefined;
     const hitLegIds=extra?.legIds.length?[...new Set([...pool.legIds,...extra.legIds])]:pool.legIds;
     const hitPoolKeys=extra?.touchedPoolKeys.length?[...new Set([...pool.touchedPoolKeys,...extra.touchedPoolKeys])]:pool.touchedPoolKeys;
     // The wider set still belongs to Exact/receipt policy. Enumeration's

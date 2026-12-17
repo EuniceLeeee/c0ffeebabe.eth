@@ -1,0 +1,163 @@
+{
+  "format": "selector-touched/v1",
+  "selector": "0xf3fef3a3",
+  "logScopes": [
+    {
+      "address": "0x207158a267cbd2598bb3d611d8cbdee2709f2f8c",
+      "scopeKind": "asset-scoped",
+      "rules": [
+        {
+          "kind": "topic-address",
+          "topicIndex": 2,
+          "events": [
+            "event BuyCollateral(address indexed buyer, address indexed asset, uint256 baseAmount, uint256 collateralAmount)"
+          ]
+        },
+        {
+          "kind": "topic-address",
+          "topicIndex": 3,
+          "events": [
+            "event SupplyCollateral(address indexed from, address indexed dst, address indexed asset, uint256 amount)",
+            "event WithdrawCollateral(address indexed src, address indexed to, address indexed asset, uint256 amount)",
+            "event AbsorbCollateral(address indexed absorber, address indexed borrower, address indexed asset, uint256 collateralAbsorbed, uint256 usdValue)",
+            "event TransferCollateral(address indexed from, address indexed to, address indexed asset, uint256 amount)"
+          ]
+        },
+        {
+          "kind": "all-assets",
+          "events": [
+            "event Supply(address indexed from, address indexed dst, uint256 amount)",
+            "event Withdraw(address indexed src, address indexed to, uint256 amount)",
+            "event AbsorbDebt(address indexed absorber, address indexed borrower, uint256 basePaidOut, uint256 usdValue)"
+          ]
+        },
+        {
+          "kind": "erc20-mint-burn-all-assets",
+          "topics": [
+            "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x3d0bb1ccab520a66e607822fc55bc921738fafe3",
+      "scopeKind": "asset-scoped",
+      "rules": [
+        {
+          "kind": "topic-address",
+          "topicIndex": 2,
+          "events": [
+            "event BuyCollateral(address indexed buyer, address indexed asset, uint256 baseAmount, uint256 collateralAmount)"
+          ]
+        },
+        {
+          "kind": "topic-address",
+          "topicIndex": 3,
+          "events": [
+            "event SupplyCollateral(address indexed from, address indexed dst, address indexed asset, uint256 amount)",
+            "event WithdrawCollateral(address indexed src, address indexed to, address indexed asset, uint256 amount)",
+            "event AbsorbCollateral(address indexed absorber, address indexed borrower, address indexed asset, uint256 collateralAbsorbed, uint256 usdValue)",
+            "event TransferCollateral(address indexed from, address indexed to, address indexed asset, uint256 amount)"
+          ]
+        },
+        {
+          "kind": "all-assets",
+          "events": [
+            "event Supply(address indexed from, address indexed dst, uint256 amount)",
+            "event Withdraw(address indexed src, address indexed to, uint256 amount)",
+            "event AbsorbDebt(address indexed absorber, address indexed borrower, uint256 basePaidOut, uint256 usdValue)"
+          ]
+        },
+        {
+          "kind": "erc20-mint-burn-all-assets",
+          "topics": [
+            "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0xa17581a9e3356d9a858b789d68b4d866e593ae94",
+      "scopeKind": "asset-scoped",
+      "rules": [
+        {
+          "kind": "topic-address",
+          "topicIndex": 2,
+          "events": [
+            "event BuyCollateral(address indexed buyer, address indexed asset, uint256 baseAmount, uint256 collateralAmount)"
+          ]
+        },
+        {
+          "kind": "topic-address",
+          "topicIndex": 3,
+          "events": [
+            "event SupplyCollateral(address indexed from, address indexed dst, address indexed asset, uint256 amount)",
+            "event WithdrawCollateral(address indexed src, address indexed to, address indexed asset, uint256 amount)",
+            "event AbsorbCollateral(address indexed absorber, address indexed borrower, address indexed asset, uint256 collateralAbsorbed, uint256 usdValue)",
+            "event TransferCollateral(address indexed from, address indexed to, address indexed asset, uint256 amount)"
+          ]
+        },
+        {
+          "kind": "all-assets",
+          "events": [
+            "event Supply(address indexed from, address indexed dst, uint256 amount)",
+            "event Withdraw(address indexed src, address indexed to, uint256 amount)",
+            "event AbsorbDebt(address indexed absorber, address indexed borrower, uint256 basePaidOut, uint256 usdValue)"
+          ]
+        },
+        {
+          "kind": "erc20-mint-burn-all-assets",
+          "topics": [
+            "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0xc3d688b66703497daa19211eedff47f25384cdc3",
+      "scopeKind": "asset-scoped",
+      "rules": [
+        {
+          "kind": "topic-address",
+          "topicIndex": 2,
+          "events": [
+            "event BuyCollateral(address indexed buyer, address indexed asset, uint256 baseAmount, uint256 collateralAmount)"
+          ]
+        },
+        {
+          "kind": "topic-address",
+          "topicIndex": 3,
+          "events": [
+            "event SupplyCollateral(address indexed from, address indexed dst, address indexed asset, uint256 amount)",
+            "event WithdrawCollateral(address indexed src, address indexed to, address indexed asset, uint256 amount)",
+            "event AbsorbCollateral(address indexed absorber, address indexed borrower, address indexed asset, uint256 collateralAbsorbed, uint256 usdValue)",
+            "event TransferCollateral(address indexed from, address indexed to, address indexed asset, uint256 amount)"
+          ]
+        },
+        {
+          "kind": "all-assets",
+          "events": [
+            "event Supply(address indexed from, address indexed dst, uint256 amount)",
+            "event Withdraw(address indexed src, address indexed to, uint256 amount)",
+            "event AbsorbDebt(address indexed absorber, address indexed borrower, uint256 basePaidOut, uint256 usdValue)"
+          ]
+        },
+        {
+          "kind": "erc20-mint-burn-all-assets",
+          "topics": [
+            "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+          ]
+        }
+      ]
+    }
+  ],
+  "directActivity": {
+    "on": [
+      "asset-scoped-pool"
+    ],
+    "assets": [
+      "edge.tokenIn",
+      "edge.tokenOut"
+    ]
+  }
+}

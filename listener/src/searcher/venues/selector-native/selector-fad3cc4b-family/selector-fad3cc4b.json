@@ -22,6 +22,15 @@
     "unclassifiedWatch": "each-block",
     "discoveryRuleHash": "b0e05bd5b16d8a45cbde0a1104129dc9a34ca8c2b50723b0cc2c33ccce3905e6"
   },
+  "touchedScopes": {
+    "format": "selector-touched/v1",
+    "externalCallFilters": {
+      "sameBlockInvariantReadSelectors": [
+        "0x68727653",
+        "0x86fc88d3"
+      ]
+    }
+  },
   "programs": [
     {
       "type": "independentIdentity",

@@ -16,7 +16,12 @@ import { selectExecutionPrograms } from "../venues/selector-program-role.js";
 import { selectorExecutionResourceKey } from "../venues/selector-execution-keys.js";
 import { explicitStateResourceOverlap } from "../venues/route-state-resources.js";
 import { readBlockTouchedStateKeys } from "../blockscan-touched-state.js";
-import { TOUCH_BINDINGS_FORMAT, TOUCH_BINDINGS_SCHEMA_VERSION, type LoadedTouchBindingsTable } from "../parquet-edge-touch-bindings.js";
+import {
+  TOUCH_BINDINGS_FORMAT,
+  TOUCH_BINDINGS_SCHEMA_VERSION,
+  TOUCH_BINDINGS_SEMANTICS,
+  type LoadedTouchBindingsTable,
+} from "../parquet-edge-touch-bindings.js";
 import { buildSqlEdgeLiveProducer, sqlSelectorModules } from "../sql-edge-live-producer.js";
 import { createSqlSelectedAuthority } from "../sql-live-selected-authority.js";
 import { RethTransportScheduler } from "../reth-transport-scheduler.js";
@@ -546,6 +551,9 @@ test("0x5c9c18e2 SQL live producer wires on-touch hop-pool sqlExtraPoolTouches, 
     header: Object.freeze({
       format: TOUCH_BINDINGS_FORMAT,
       schemaVersion: TOUCH_BINDINGS_SCHEMA_VERSION,
+      bindingSemantics: TOUCH_BINDINGS_SEMANTICS,
+      engineFingerprint: "c".repeat(64),
+      touchedDigestBySelector: Object.freeze({}),
       sourceEdgesSha256: "a".repeat(64),
       fromBlock: 1,
       toBlock: SOURCE.number,

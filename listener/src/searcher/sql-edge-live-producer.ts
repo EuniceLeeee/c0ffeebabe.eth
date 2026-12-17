@@ -11,6 +11,7 @@ import { StrictReadyGraphViewCoordinator } from "./strict-ready-graph-view.js";
 import { assertIssuedPreparedFamilyInstance, type PreparedFamilyInstance } from "./venues/adapter-family-runtime.js";
 import { hashCanonical, type CanonicalValue } from "./venues/canonical-value.js";
 import {
+  familyTouchedScopeForSelector,
   productionLogScopeRegistry,
   productionPoolLogScopes,
 } from "./venues/production-pool-log-scopes.js";
@@ -345,60 +346,75 @@ export function buildSqlRuntimeRefreshBindings(options: {
 
   for (const edge of options.edges) {
     if (options.admittedEdgeIds && !options.admittedEdgeIds.has(edge.candidateInstanceKey)) continue;
-    const module = sqlSelectorModules.get(edge.selector);
-    const overrideDef = options.selectorDefinitionsOverride?.get(edge.selector.toLowerCase());
+    const sel = edge.selector.toLowerCase();
+    const module = sqlSelectorModules.get(edge.selector) ?? sqlSelectorModules.get(sel);
+    const overrideDef = options.selectorDefinitionsOverride?.get(sel);
     if (!overrideDef && (!module || !checkLeg(module))) continue;
+    const familyScope = familyTouchedScopeForSelector(sel, options.selectorDefinitionsOverride);
+    const directActivity = familyScope?.directActivity;
     const domain =
       module?.definition.domain === "credit"
         ? "credit"
         : (overrideDef?.domain ?? module?.definition.domain);
-    if (domain === "credit") {
+    if (directActivity) {
       const id = edge.candidateInstanceKey;
-      const sel = edge.selector.toLowerCase();
-      const tIn = edge.tokenIn.toLowerCase(), tOut = edge.tokenOut.toLowerCase();
-      if (sel === "0x50d8cd4b") {
-        if (edge.poolId !== null) {
-          sqlPoolActivity.set(id, Object.freeze({ on: Object.freeze(["pool-id-event"] as const), assets: Object.freeze([tIn, tOut]) }));
+      const tIn = edge.tokenIn.toLowerCase();
+      const tOut = edge.tokenOut.toLowerCase();
+      const resolveEdgeAsset = (ref: "edge.tokenIn" | "edge.tokenOut"): string =>
+        ref === "edge.tokenIn" ? tIn : tOut;
+      if (!directActivity.requirePoolId || edge.poolId !== null) {
+        const rawAssets = (directActivity.assets ?? ["edge.tokenIn", "edge.tokenOut"]).map(resolveEdgeAsset);
+        const isAssetScoped =
+          directActivity.on.length === 1 && directActivity.on[0] === "asset-scoped-pool";
+        const assets = isAssetScoped ? [...new Set(rawAssets.filter(nonZeroAddr))] : rawAssets;
+        if (!isAssetScoped || assets.length > 0) {
+          sqlPoolActivity.set(
+            id,
+            Object.freeze({
+              on: Object.freeze([...directActivity.on]),
+              assets: Object.freeze(assets),
+            }),
+          );
         }
-      } else if (sel === "0xa415bcad" || sel === "0xf3fef3a3" || sel === "0x4b8a3529") {
-        const pairAssets = [tIn, tOut].filter(nonZeroAddr);
-        if (pairAssets.length > 0) {
-          sqlPoolActivity.set(id, Object.freeze({ on: Object.freeze(["asset-scoped-pool"] as const), assets: Object.freeze(pairAssets) }));
-        }
-      } else if (sel === "0x4b3fd148") {
-        if (nonZeroAddr(tOut)) {
-          sqlPoolActivity.set(id, Object.freeze({ on: Object.freeze(["asset-scoped-pool"] as const), assets: Object.freeze([tOut]) }));
-        }
-        if (typeof edge.poolId === "string" && /^0x0{24}[0-9a-f]{40}$/i.test(edge.poolId)) {
-          const colVault = "0x" + edge.poolId.slice(26).toLowerCase();
-          if (nonZeroAddr(colVault)) {
-            pushExtraTouch(id, {
-              poolAddress: colVault,
-              poolId: null,
-              activity: Object.freeze({
-                on: Object.freeze(["call-target", "log-emitter", "asset-transfer-endpoint"] as const),
-                assets: Object.freeze(nonZeroAddr(tIn) ? [tIn] : []),
-              }),
-            });
+      }
+      for (const derived of directActivity.derivedExtraTouches ?? []) {
+        if (derived.kind === "pool-id-address-tail") {
+          if (typeof edge.poolId === "string" && /^0x0{24}[0-9a-f]{40}$/i.test(edge.poolId)) {
+            const tailAddr = "0x" + edge.poolId.slice(26).toLowerCase();
+            if (nonZeroAddr(tailAddr)) {
+              const tailAssets = derived.assets.map(resolveEdgeAsset).filter(nonZeroAddr);
+              pushExtraTouch(id, {
+                poolAddress: tailAddr,
+                poolId: null,
+                activity: Object.freeze({
+                  on: Object.freeze([...derived.on]),
+                  assets: Object.freeze(tailAssets),
+                }),
+              });
+            }
           }
-        }
-      } else if (sel === "0x032d2276" || sel === "0x10259f26") {
-        sqlPoolActivity.set(id, Object.freeze({
-          on: Object.freeze(["call-target", "log-emitter", "asset-transfer-endpoint"] as const),
-          assets: Object.freeze([tIn, tOut]),
-        }));
-        for (const pairSingleton of registry.pairScopedSingletons) {
-          if (nonZeroAddr(edge.poolAddress)) {
-            pushExtraTouch(id, { poolAddress: pairSingleton, poolId: padAssetPoolId(edge.poolAddress) });
-          }
-          for (const tok of [tIn, tOut]) {
-            const fluidTok = /^0x0{40}$/i.test(tok) ? NATIVE_ETH : tok;
-            if (nonZeroAddr(fluidTok)) {
-              pushExtraTouch(id, { poolAddress: pairSingleton, poolId: padAssetPoolId(fluidTok) });
+        } else if (derived.kind === "pair-scoped-singletons") {
+          const pairSingletons = familyScope.pairScopedSingletons;
+          for (const pairSingleton of pairSingletons) {
+            if (derived.includePoolAddress && nonZeroAddr(edge.poolAddress)) {
+              pushExtraTouch(id, { poolAddress: pairSingleton, poolId: padAssetPoolId(edge.poolAddress) });
+            }
+            for (const tokRef of derived.includeTokens ?? []) {
+              const rawTok = resolveEdgeAsset(tokRef);
+              const effTok =
+                derived.zeroAddressAsNativeSentinel && /^0x0{40}$/i.test(rawTok)
+                  ? NATIVE_ETH
+                  : rawTok;
+              if (nonZeroAddr(effTok)) {
+                pushExtraTouch(id, { poolAddress: pairSingleton, poolId: padAssetPoolId(effTok) });
+              }
             }
           }
         }
       }
+      continue;
+    }
+    if (domain === "credit") {
       continue;
     }
     const state = overrideDef?.directState ?? (module?.definition && "directState" in module.definition ? module.definition.directState : undefined);
@@ -409,7 +425,11 @@ export function buildSqlRuntimeRefreshBindings(options: {
         : edge.poolId === null && edge.poolNamespace === null,
       "source state differs from the SQL physical pool scope",
     );
-    if (edge.poolId === null && registry.knownAssetScopedPools.has(edge.poolAddress.toLowerCase())) {
+    const poolLow = edge.poolAddress.toLowerCase();
+    const isKnownAssetPool =
+      (familyScope?.knownAssetScopedPools.has(poolLow) ?? false) ||
+      registry.knownAssetScopedPools.has(poolLow);
+    if (edge.poolId === null && isKnownAssetPool) {
       const pairAssets = [edge.tokenIn.toLowerCase(), edge.tokenOut.toLowerCase()].filter(nonZeroAddr);
       if (pairAssets.length > 0) {
         sqlPoolActivity.set(

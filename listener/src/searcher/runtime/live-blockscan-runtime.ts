@@ -5653,17 +5653,22 @@ async function loadCachedSqlTablesSummary(readyInputPath: string): Promise<Cache
           enforceTouchBindings: false,
           enforceSourceEdgesSha256: loaded.manifest.edgeSha256,
         });
-      } catch {
-        try {
-          touchBindings = resolveVerifiedTouchBindingsFromEnvOrReceipt({
-            env: {},
-            sqlInputPath: resolved,
-            enforceTouchBindings: false,
-            enforceSourceEdgesSha256: loaded.manifest.edgeSha256,
-          });
-        } catch {
-          touchBindings = undefined;
+      } catch (primaryErr) {
+        const msg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+        const envTbPath = process.env.SEARCHER_TOUCH_BINDINGS_PATH?.trim();
+        const isUnrelatedEnvSourceMismatch =
+          Boolean(envTbPath) &&
+          msg.includes("sourceEdgesSha256") &&
+          resolve(dirname(resolve(envTbPath!))) !== resolve(dirname(resolved));
+        if (!isUnrelatedEnvSourceMismatch) {
+          throw primaryErr;
         }
+        touchBindings = resolveVerifiedTouchBindingsFromEnvOrReceipt({
+          env: {},
+          sqlInputPath: resolved,
+          enforceTouchBindings: false,
+          enforceSourceEdgesSha256: loaded.manifest.edgeSha256,
+        });
       }
       let cachedResolver: BlockTouchedStateKeyResolver | undefined;
       let rawEdges: readonly SqlPriceEdge[] | undefined = loaded.edges;

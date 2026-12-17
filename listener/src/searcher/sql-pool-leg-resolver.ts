@@ -2,18 +2,23 @@ import type { BlockTouchedStateKeyResolver } from "./blockscan-touched-state.js"
 import type { LoadedTouchBindingsTable } from "./parquet-edge-touch-bindings.js";
 import {
   PoolLegRefreshIndex,
+  ScopedPoolLegDispatcher,
   observePoolLegRefresh,
   publishedPoolLegIndex,
   touchedPoolKey,
   type PoolActivityRule,
   type PoolLegBinding,
   type PoolLogScopes,
+  type ScopedPoolLegSlice,
 } from "./pool-leg-refresh.js";
 import { buildSqlRuntimeRefreshBindings, sqlSelectorModules } from "./sql-edge-live-producer.js";
 import type { SqlPriceEdge } from "./sql-edge-price-index.js";
 import { isCapableSqlSourceTemplateLeg, isEnabledSqlExecutionLeg } from "./sql-execution-selectors.js";
 import type { SqlExtraPoolTouch } from "./strict-production-runtime-session.js";
-import { productionPoolLogScopes } from "./venues/production-pool-log-scopes.js";
+import {
+  familyTouchedScopeForSelector,
+  productionPoolLogScopes,
+} from "./venues/production-pool-log-scopes.js";
 import { selectorExecutionResourceKey } from "./venues/selector-execution-keys.js";
 import type { SelectorNativeExecutionDefinition } from "./venues/selector-native-definition.js";
 
@@ -25,6 +30,8 @@ export interface SqlPoolLegResolverActivityInput {
   readonly primaryPoolActivity: ReadonlyMap<string, PoolActivityRule>;
   readonly extraPoolTouches?: ReadonlyMap<string, readonly SqlExtraPoolTouch[]>;
   readonly poolLogScopes: PoolLogScopes;
+  /** Optional per-selector isolated `PoolLogScopes` map (used automatically when using production scopes). */
+  readonly familyPoolLogScopes?: ReadonlyMap<string, PoolLogScopes>;
 }
 
 export interface SqlPoolLegResolverOutput {
@@ -36,18 +43,22 @@ export interface SqlPoolLegResolverOutput {
 /**
  * Pure builder constructing the production-identical `#poolLegs` (`publishedPoolLegIndex`)
  * and `#extraSqlPoolLegs` (`PoolLegRefreshIndex(..., false)`) refresh indexes and returning
- * a `BlockTouchedStateKeyResolver`-compatible function that merges primary + extra hits and
- * reports merged `directLegIds` / `fallbackLegIds` via `countHit` so unscoped singleton
- * managers never fan out in `classifyVictimLogs`.
+ * a `BlockTouchedStateKeyResolver`-compatible function that dispatches each selector family
+ * under its own isolated `touched.json` `PoolLogScopes` and merges primary + extra hits.
  */
 export function buildSqlPoolLegResolverFromActivity(
   input: SqlPoolLegResolverActivityInput,
 ): SqlPoolLegResolverOutput {
   const primaryBindings: PoolLegBinding[] = [];
   const extraBindings: PoolLegBinding[] = [];
+  const primaryBySel = new Map<string, PoolLegBinding[]>();
+  const extraBySel = new Map<string, PoolLegBinding[]>();
+  const usePerSelector =
+    input.familyPoolLogScopes !== undefined && input.familyPoolLogScopes.size > 0;
 
   for (const e of input.edges) {
     const id = e.candidateInstanceKey;
+    const sel = e.selector.toLowerCase();
     const targetAddr = e.poolAddress.toLowerCase();
     const stateKey = selectorExecutionResourceKey({
       chainId: e.chainId ?? 1,
@@ -60,13 +71,22 @@ export function buildSqlPoolLegResolverFromActivity(
           }),
     });
     const activity = input.primaryPoolActivity.get(id);
-    primaryBindings.push({
+    const primaryRow: PoolLegBinding = {
       legId: id,
       stateKey,
       poolAddress: targetAddr,
       poolId: e.poolId,
       activity,
-    });
+    };
+    primaryBindings.push(primaryRow);
+    if (usePerSelector) {
+      let list = primaryBySel.get(sel);
+      if (!list) {
+        list = [];
+        primaryBySel.set(sel, list);
+      }
+      list.push(primaryRow);
+    }
 
     const physKey = touchedPoolKey(targetAddr, e.poolId);
     const seenExtra = new Set<string>([physKey]);
@@ -80,23 +100,63 @@ export function buildSqlPoolLegResolverFromActivity(
         extra.poolId != null
           ? extra.activity ?? { on: ["pool-id-event"], assets: [] }
           : extra.activity;
-      extraBindings.push({
+      const extraRow: PoolLegBinding = {
         legId: id,
         stateKey,
         poolAddress: addr,
         poolId: extra.poolId ?? null,
         poolNamespace: extra.poolNamespace ?? null,
         activity: effActivity,
-      });
+      };
+      extraBindings.push(extraRow);
+      if (usePerSelector) {
+        let list = extraBySel.get(sel);
+        if (!list) {
+          list = [];
+          extraBySel.set(sel, list);
+        }
+        list.push(extraRow);
+      }
     }
   }
 
   const primaryIndex = publishedPoolLegIndex(primaryBindings);
   const extraIndex = extraBindings.length > 0 ? new PoolLegRefreshIndex(extraBindings, false) : null;
 
+  let primaryDispatcher: ScopedPoolLegDispatcher | null = null;
+  let extraDispatcher: ScopedPoolLegDispatcher | null = null;
+  if (usePerSelector) {
+    const primarySlices: ScopedPoolLegSlice[] = [];
+    for (const [sel, rows] of primaryBySel) {
+      primarySlices.push({
+        scopeId: sel,
+        index: publishedPoolLegIndex(rows),
+        poolLogScopes: input.familyPoolLogScopes!.get(sel) ?? input.poolLogScopes,
+      });
+    }
+    primaryDispatcher = new ScopedPoolLegDispatcher(primarySlices);
+    if (extraBySel.size > 0) {
+      const extraSlices: ScopedPoolLegSlice[] = [];
+      for (const [sel, rows] of extraBySel) {
+        extraSlices.push({
+          scopeId: sel,
+          index: new PoolLegRefreshIndex(rows, false),
+          poolLogScopes: input.familyPoolLogScopes!.get(sel) ?? input.poolLogScopes,
+        });
+      }
+      extraDispatcher = new ScopedPoolLegDispatcher(extraSlices);
+    }
+  }
+
   const resolver: BlockTouchedStateKeyResolver = Object.freeze((observation, _block, countHit, physicalHit) => {
-    const pool = observePoolLegRefresh(primaryIndex, observation, input.poolLogScopes);
-    const extra = extraIndex ? observePoolLegRefresh(extraIndex, observation, input.poolLogScopes) : undefined;
+    const pool = primaryDispatcher
+      ? primaryDispatcher.observe(observation)
+      : observePoolLegRefresh(primaryIndex, observation, input.poolLogScopes);
+    const extra = extraDispatcher
+      ? extraDispatcher.observe(observation)
+      : extraIndex
+        ? observePoolLegRefresh(extraIndex, observation, input.poolLogScopes)
+        : undefined;
     const hitLegIds = extra?.legIds.length ? [...new Set([...pool.legIds, ...extra.legIds])] : pool.legIds;
     const hitPoolKeys = extra?.touchedPoolKeys.length
       ? [...new Set([...pool.touchedPoolKeys, ...extra.touchedPoolKeys])]
@@ -140,6 +200,8 @@ export interface BuildSqlPoolLegResolverInput {
 /**
  * Pure builder from Ready SQL edges + optional verified touch bindings + `poolLogScopes`.
  * Filters out quarantined edges and unenabled conversion legs identically to the SQL live producer.
+ * Automatically isolates each selector family under its own `touched.json` scope unless an
+ * explicit custom (non-production) `poolLogScopes` override is passed for fail-closed tests.
  */
 export function buildSqlPoolLegResolver(
   input: BuildSqlPoolLegResolverInput,
@@ -159,10 +221,23 @@ export function buildSqlPoolLegResolver(
     selectorDefinitionsOverride: input.selectorDefinitionsOverride,
     touchBindings: input.touchBindings,
   });
+  const prodScopes = productionPoolLogScopes();
+  const isCustomScopeOverride = input.poolLogScopes !== undefined && input.poolLogScopes !== prodScopes;
+  let familyPoolLogScopes: Map<string, PoolLogScopes> | undefined;
+  if (!isCustomScopeOverride) {
+    familyPoolLogScopes = new Map();
+    for (const edge of activeEdges) {
+      const sel = edge.selector.toLowerCase();
+      if (familyPoolLogScopes.has(sel)) continue;
+      const fam = familyTouchedScopeForSelector(sel, input.selectorDefinitionsOverride);
+      if (fam) familyPoolLogScopes.set(sel, fam.poolLogScopes);
+    }
+  }
   return buildSqlPoolLegResolverFromActivity({
     edges: activeEdges,
     primaryPoolActivity: sqlPoolActivity,
     extraPoolTouches: finalExtraPoolTouches,
-    poolLogScopes: input.poolLogScopes ?? productionPoolLogScopes(),
+    poolLogScopes: input.poolLogScopes ?? prodScopes,
+    familyPoolLogScopes,
   });
 }

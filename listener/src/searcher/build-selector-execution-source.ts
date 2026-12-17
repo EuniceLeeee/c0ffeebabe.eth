@@ -1021,10 +1021,85 @@ function normalizeDeclarativeLogScopes(raw: unknown): readonly DeclarativeLogSco
   need(Array.isArray(raw), "touched.json logScopes must be an array");
   return raw.map((item: unknown) => {
     need(obj(item), "invalid logScopes entry");
+    const normIgnoreSels =
+      Array.isArray(item.ignorePoolIdCalldataSelectors)
+        ? item.ignorePoolIdCalldataSelectors.map((s: unknown) => String(s).toLowerCase())
+        : undefined;
     return {
       ...item,
       address: getAddress(String(item.address)).toLowerCase(),
+      ...(normIgnoreSels !== undefined ? { ignorePoolIdCalldataSelectors: normIgnoreSels } : {}),
     } as DeclarativeLogScopeContract;
+  });
+}
+
+function normalizeExternalCallFilters(raw: unknown): Data {
+  need(obj(raw), "touched.json externalCallFilters must be an object");
+  const out: Data = { ...raw };
+  for (const field of [
+    "sameBlockInvariantReadSelectors",
+    "ignoreTransitiveStaticCallsFromSelectors",
+    "rateConservingVaultSelectors",
+    "witnessGatedRateConservingSelectors",
+  ] as const) {
+    if (Array.isArray(raw[field])) {
+      out[field] = raw[field].map((s: unknown) => String(s).toLowerCase());
+    }
+  }
+  if (Array.isArray(raw.anchoredInvariantReadBundles)) {
+    out.anchoredInvariantReadBundles = raw.anchoredInvariantReadBundles.map((b: unknown) => {
+      need(obj(b), "invalid anchoredInvariantReadBundle");
+      return {
+        ...b,
+        anchorSelector: String(b.anchorSelector).toLowerCase(),
+        allowedSelectors: Array.isArray(b.allowedSelectors)
+          ? b.allowedSelectors.map((s: unknown) => String(s).toLowerCase())
+          : b.allowedSelectors,
+      };
+    });
+  }
+  return out;
+}
+
+function normalizePrecursorFixtures(raw: unknown): readonly Data[] {
+  need(Array.isArray(raw), "touched.json precursorFixtures must be an array");
+  return raw.map((item: unknown) => {
+    need(obj(item), "invalid precursorFixture");
+    return {
+      ...item,
+      victimTxHash: String(item.victimTxHash).toLowerCase(),
+      ...(item.backrunTxHash !== undefined ? { backrunTxHash: String(item.backrunTxHash).toLowerCase() } : {}),
+      target: getAddress(String(item.target)).toLowerCase(),
+      tokenOut: getAddress(String(item.tokenOut)).toLowerCase(),
+      ...(Array.isArray(item.otherTokens)
+        ? { otherTokens: item.otherTokens.map((a: unknown) => getAddress(String(a)).toLowerCase()) }
+        : {}),
+      externalTouches: Array.isArray(item.externalTouches)
+        ? item.externalTouches.map((et: unknown) => {
+            need(obj(et), "invalid precursorFixture externalTouch");
+            return {
+              ...et,
+              poolAddress: getAddress(String(et.poolAddress)).toLowerCase(),
+              ...(Array.isArray(et.assets)
+                ? { assets: et.assets.map((a: unknown) => getAddress(String(a)).toLowerCase()) }
+                : {}),
+              ...(typeof et.poolId === "string" ? { poolId: et.poolId.toLowerCase() } : {}),
+            };
+          })
+        : item.externalTouches,
+      logs: Array.isArray(item.logs)
+        ? item.logs.map((l: unknown) => {
+            need(obj(l), "invalid precursorFixture log");
+            return {
+              ...l,
+              address: getAddress(String(l.address)).toLowerCase(),
+              topics: Array.isArray(l.topics) ? l.topics.map((t: unknown) => String(t).toLowerCase()) : l.topics,
+              data: String(l.data).toLowerCase(),
+              ...(l.transactionHash !== undefined ? { transactionHash: String(l.transactionHash).toLowerCase() } : {}),
+            };
+          })
+        : item.logs,
+    };
   });
 }
 
@@ -1034,7 +1109,16 @@ export function compileTouchedSource(
 ): { readonly oracleTouch?: Data; readonly touchedScopes?: Data } {
   assertModuleData(touchedSource);
   need(obj(touchedSource), "invalid touched.json source");
-  const optional = ["probes", "statelessRouters", "logScopes"].filter(k => Object.hasOwn(touchedSource, k));
+  const optional = [
+    "probes",
+    "statelessRouters",
+    "logScopes",
+    "assetEventRules",
+    "directActivity",
+    "innerSubtreeMatch",
+    "externalCallFilters",
+    "precursorFixtures",
+  ].filter(k => Object.hasOwn(touchedSource, k));
   keys(touchedSource, ["format", "selector", ...optional]);
   need(touchedSource.format === "selector-touched/v1", "touched.json requires format selector-touched/v1");
   if (expected?.selector !== undefined) {
@@ -1044,8 +1128,22 @@ export function compileTouchedSource(
   const hasProbes = touchedSource.probes !== undefined;
   const hasLogScopes = touchedSource.logScopes !== undefined;
   const hasStatelessRouters = touchedSource.statelessRouters !== undefined;
-  need(hasProbes || hasLogScopes || hasStatelessRouters,
-    "touched.json must declare at least one of probes, logScopes, or statelessRouters");
+  const hasAssetEventRules = touchedSource.assetEventRules !== undefined;
+  const hasDirectActivity = touchedSource.directActivity !== undefined;
+  const hasInnerSubtreeMatch = touchedSource.innerSubtreeMatch !== undefined;
+  const hasExternalCallFilters = touchedSource.externalCallFilters !== undefined;
+  const hasPrecursorFixtures = touchedSource.precursorFixtures !== undefined;
+  need(
+    hasProbes ||
+      hasLogScopes ||
+      hasStatelessRouters ||
+      hasAssetEventRules ||
+      hasDirectActivity ||
+      hasInnerSubtreeMatch ||
+      hasExternalCallFilters ||
+      hasPrecursorFixtures,
+    "touched.json must declare at least one touch field (probes, logScopes, statelessRouters, assetEventRules, directActivity, innerSubtreeMatch, externalCallFilters, or precursorFixtures)",
+  );
   const normRouters = hasStatelessRouters
     ? (touchedSource.statelessRouters as string[]).map(a => getAddress(a).toLowerCase())
     : undefined;
@@ -1061,11 +1159,31 @@ export function compileTouchedSource(
   }
 
   let touchedScopes: Data | undefined;
-  if (hasLogScopes || (!hasProbes && hasStatelessRouters)) {
+  const hasScopeFields =
+    hasLogScopes ||
+    hasAssetEventRules ||
+    hasDirectActivity ||
+    hasInnerSubtreeMatch ||
+    hasExternalCallFilters ||
+    hasPrecursorFixtures ||
+    (!hasProbes && hasStatelessRouters);
+  if (hasScopeFields) {
     touchedScopes = {
       format: "selector-touched/v1",
       ...(normRouters !== undefined && !hasProbes ? { statelessRouters: normRouters } : {}),
       ...(hasLogScopes ? { logScopes: normalizeDeclarativeLogScopes(touchedSource.logScopes) } : {}),
+      ...(hasAssetEventRules ? { assetEventRules: touchedSource.assetEventRules } : {}),
+      ...(hasDirectActivity ? { directActivity: touchedSource.directActivity } : {}),
+      ...(hasInnerSubtreeMatch
+        ? {
+            innerSubtreeMatch: {
+              ...touchedSource.innerSubtreeMatch,
+              innerSelector: String(touchedSource.innerSubtreeMatch.innerSelector).toLowerCase(),
+            },
+          }
+        : {}),
+      ...(hasExternalCallFilters ? { externalCallFilters: normalizeExternalCallFilters(touchedSource.externalCallFilters) } : {}),
+      ...(hasPrecursorFixtures ? { precursorFixtures: normalizePrecursorFixtures(touchedSource.precursorFixtures) } : {}),
     };
     validateSelectorTouchedScopes(touchedScopes);
   }

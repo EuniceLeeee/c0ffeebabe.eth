@@ -3,13 +3,9 @@ import { basename, dirname, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { readSelectorDiscoveryRuleHash } from "./venues/selector-discovery-rule-hash.js";
 import { isDeepStrictEqual } from "node:util";
-import { compileSelectorExecutionSource } from "./build-selector-execution-source.js";
+import { compileSelectorExecutionSource, compileTouchedSource } from "./build-selector-execution-source.js";
 import type { FamilyDomain } from "./venues/adapter-family-plugin.js";
-import {
-  selectorNativeFamilyId,
-  validateSharedTouchedDocument,
-  type DeclarativeLogScopeContract,
-} from "./venues/selector-native-definition.js";
+import { selectorNativeFamilyId } from "./venues/selector-native-definition.js";
 import { selectorNativeFundingFamilyId } from "./venues/selector-native-funding-definition.js";
 import { selectorNativeCreditFamilyId } from "./venues/selector-native-credit-definition.js";
 import { normalizeSelectorFamilyDefinition } from "./venues/selector-family-definition.js";
@@ -182,14 +178,11 @@ export async function syncDeclarativeProductionEntries(input: {
   }
   const directories = await readdir(registry, { withFileTypes: true });
   const pendingIr=new Map<string,{bytes:string;missing:boolean}>();
-  const seenLogScopeOwners = new Map<string, string>();
-  const sharedTouchedPath = resolve(sourceRoot, "searcher/venues/shared-touched.json");
-  if (await regularIfPresent(sharedTouchedPath)) {
-    const sharedDoc = JSON.parse(await readFile(sharedTouchedPath, "utf8")) as unknown;
-    validateSharedTouchedDocument(sharedDoc);
-    for (const c of sharedDoc.logScopes) {
-      seenLogScopeOwners.set(c.address.toLowerCase(), "shared-touched.json");
-    }
+  const retiredSharedTouchedPath = resolve(sourceRoot, "searcher/venues/shared-touched.json");
+  if (await regularIfPresent(retiredSharedTouchedPath)) {
+    throw new Error(
+      "retired venues/shared-touched.json is forbidden; every selector family must declare its own touched.json",
+    );
   }
   async function regularIfPresent(path:string) {
     try{await regular(path);return true;}
@@ -263,7 +256,6 @@ export async function syncDeclarativeProductionEntries(input: {
       document=built;
     }else{
       if(hasIdentity)throw Error("identity.source.json requires its matching execution.source.json");
-      if(hasTouched)throw Error("touched.json requires its matching execution.source.json");
       await regular(definitionFile);
       const rawDoc=JSON.parse(await readFile(definitionFile,"utf8"));
       if((rawDoc as any)?.domain==="claim"||Object.hasOwn((rawDoc??{}) as object,"claim"))
@@ -274,17 +266,27 @@ export async function syncDeclarativeProductionEntries(input: {
         );
       if((rawDoc as any)?.directState||(rawDoc as any)?.programs?.some((p:any)=>p.type!==undefined))
         throw Error('source-owned generated programs cannot replace missing authored source files');
-      document=rawDoc;
-    }
-    const docTouchedScopes = (document as { readonly touchedScopes?: { readonly logScopes?: readonly DeclarativeLogScopeContract[] } } | null)?.touchedScopes;
-    if (docTouchedScopes?.logScopes) {
-      for (const c of docTouchedScopes.logScopes) {
-        const addr = c.address.toLowerCase();
-        const prior = seenLogScopeOwners.get(addr);
-        if (prior) {
-          throw new Error(`duplicate declarative log-scope contract ${addr} across ${prior} and ${item.name}/touched.json`);
+      if(hasTouched){
+        const touchedSrc=JSON.parse(await readFile(touchedFile,"utf8"));
+        const compiledTouched=compileTouchedSource(touchedSrc,{selector:(rawDoc as any)?.selector});
+        const {oracleTouch:_prevOracle,touchedScopes:_prevScopes,...baseDoc}=rawDoc as Record<string,unknown>;
+        const built={...baseDoc,...compiledTouched};
+        let normalizedMismatch=false;
+        try{
+          normalizedMismatch=JSON.stringify(normalizeSelectorFamilyDefinition(rawDoc))!==JSON.stringify(normalizeSelectorFamilyDefinition(built));
+        }catch{
+          normalizedMismatch=true;
         }
-        seenLogScopeOwners.set(addr, `${item.name}/touched.json`);
+        if(!isDeepStrictEqual(rawDoc,built)||normalizedMismatch){
+          if(input.mode==="check")throw Error("selector single-file touched IR is stale: "+definitionFile);
+          pendingIr.set(definitionFile,{bytes:JSON.stringify(built,null,2)+"\n",missing:false});
+        }
+        document=built;
+      }else{
+        if((rawDoc as any)?.oracleTouch!==undefined||(rawDoc as any)?.touchedScopes!==undefined){
+          throw Error("selector single-file definition with oracleTouch/touchedScopes requires sibling touched.json: "+definitionFile);
+        }
+        document=rawDoc;
       }
     }
     const entry = renderDeclarativeProductionEntry({ rootDirectory: root, productionDirectory: production,

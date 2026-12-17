@@ -1,0 +1,98 @@
+{
+  "format": "selector-touched/v1",
+  "selector": "0xd04c6983",
+  "logScopes": [
+    {
+      "address": "0x35d1b3f3d7966a1dfe207aa4514c12a259a0492b",
+      "scopeKind": "non-price-external",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "ignore",
+          "topics": [
+            "0xbb35783b00000000000000000000000000000000000000000000000000000000",
+            "0xf24e23eb00000000000000000000000000000000000000000000000000000000",
+            "0x1a0b287e00000000000000000000000000000000000000000000000000000000",
+            "0x7608870300000000000000000000000000000000000000000000000000000000",
+            "0xb65337df00000000000000000000000000000000000000000000000000000000",
+            "0x7cdd3fde00000000000000000000000000000000000000000000000000000000",
+            "0xa3b22fc400000000000000000000000000000000000000000000000000000000",
+            "0xc959c42b00000000000000000000000000000000000000000000000000000000",
+            "0x6111be2e00000000000000000000000000000000000000000000000000000000"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x3c0f895007ca717aa01c8693e59df1e8c3777feb",
+      "scopeKind": "non-price-external",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "ignore",
+          "topics": [
+            "0x0e64978d073561c3dfd4d4e3e4dce066cde2ab246a44f990fabb0a21a4a3bd95",
+            "0xbc2a67d422c268da6fe45f3e7d194e1d98906d221f1cfad62a5c80f2cd209f4c"
+          ]
+        }
+      ]
+    }
+  ],
+  "externalCallFilters": {
+    "rateConservingVaultSelectors": [
+      "0x07a2d13a",
+      "0xb460af94"
+    ],
+    "rateConservingVaultEvents": [
+      {
+        "events": [
+          "event Deposit(address indexed sender, address indexed owner, uint256 assets, uint256 shares)",
+          "event Withdraw(address indexed sender, address indexed receiver, address indexed owner, uint256 assets, uint256 shares)",
+          "event RoleGranted(bytes32 indexed role, address indexed account, address indexed sender)",
+          "event RoleRevoked(bytes32 indexed role, address indexed account, address indexed sender)"
+        ],
+        "topics": [
+          "0xad1e8a53178522eb68a9d94d862bf30c841f709d2115f743eb6b34528751c79f",
+          "0xd69eabfc802f58b2a23d16767d1fcab6551f30a60ab43a24f147d3823d7d0368",
+          "0xb30a03a0e2a407f18ae0e83491331dc069d1521e292feffb071e61c8f7f40636",
+          "0xf66f28b40975dbb933913542c7e6a0f50a1d0f20aa74ea6e0efe65ab616323ec",
+          "0x4dec04e750ca11537cabcd8a9eab06494de08da3735bc8871cd41250e190bc04",
+          "0x15c027cc4fd826d986cad358803439f7326d3aa4ed969ff90dbee4bc150f68e9",
+          "0x2bc7948a96a066968d2a58aaf46eb0b305aa166b1d1951d2f7ef0919746b8c2a",
+          "0xd602b36fb24934aef1bc2a658de029b486fa4c664a6e45de1f48e3fd1be25dd9",
+          "0xb98216be0267fa550428a584fe6ac1ef0f39788e0198372100e813444afecd29",
+          "0xdd8bf5226dff861316e0fa7863fdb7dc7b87c614eb29a135f524eb79d5a1189a",
+          "0x89bf199df65bf65155e3e0a8abc4ad4a1be606220c8295840dba2ab5656c1f6d",
+          "0xc1886047cf852ffdaeda16dafd86e28507781ffba1faafef1d536d4abaa260b0",
+          "0x40336af4b170f3dad5ddfb59897a8289adc3bed01417ca7e2bd77f85bc526413",
+          "0x9deb43d71422af41853c3921fb364b7647f9a9b136e46d66d45c1bf707af706c",
+          "0x6155cfd0fd028b0ca77e8495a60cbe563e8bce8611f0aad6fedbdaafc05d44a2",
+          "0x19783b34589160c168487dc7f9c51ae0bcefe67a47d6708fba90f6ce0366d3d1",
+          "0xef51b4c870b8b0100eae2072e91db01222a303072af3728e58c9d4d2da33127f",
+          "0xd5ca65e1ec4f4864fea7b9c5cb1ec3087a0dbf9c74641db3f6458edf445c4051",
+          "0x458f5fa412d0f69b08dd84872b0215675cc67bc1d5b6fd93300a1c3878b86196",
+          "0x4cf25bc1d991c17529c25213d3cc0cda295eeaad5f13f361969b12ea48015f90",
+          "0x4beccb90f994c31aced7a23b5611020728a23d8ec5cddd1a3e9d97b96fda8666",
+          "0xc3505702fbdd1c334673aa66559f4546d749681c4d2509c99c07fabf01b3227f",
+          "0x67bd2993814767565e883edd1e76edf105cdd33766384ca8495e53562e20bea7",
+          "0xa241faf62e66ce518d1934ce4c936d806a02289ba483fac23beb8c15755be90d",
+          "0xb9da3f3df62c28aca604806cc6ee9678189d7591ef511a77bb040fa8361e9e02",
+          "0x888a2432cd9af74ee23f9ebdf262368f5434dffe681b3c7426880c6639b2a74a",
+          "0x7ecd84343f76a23d2227290e0288da3251b045541698e575a5515af4f04197a3",
+          "0x5548c837ab068cf56a2c2479df0882a4922fd203edb7517321831d95078c5f62",
+          "0xc1405953cccdad6b442e266c84d66ad671e2534c6584f8e6ef92802f7ad294d5",
+          "0x9b1bfa7fa9ee420a16e124f794c35ac9f90472acc99140eb2f6447c714cad8eb",
+          "0x8c46ebcf63e62100063b73002864698a375020e7c2952d5ea006ac1643ba5051",
+          "0xb6c22585684dd990935b9395908b0ee4813b361c0ca4d27ce0fdd1595c20f7d1"
+        ]
+      }
+    ],
+    "p2pShareTransferEvents": [
+      {
+        "events": [
+          "event TransferShares(address indexed from, address indexed to, uint256 sharesValue)"
+        ]
+      }
+    ]
+  }
+}

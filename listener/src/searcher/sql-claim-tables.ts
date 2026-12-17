@@ -7,11 +7,16 @@ import zlib from "node:zlib";
 import { getAddress } from "ethers";
 import type { SelectorTxCensusEntry } from "./sql-incremental-window-cli.js";
 import type { SqlExtraPoolTouch } from "./strict-production-runtime-session.js";
+import {
+  computeTouchedEngineFingerprint,
+  familyTouchedScopeForSelector,
+} from "./venues/production-pool-log-scopes.js";
 
 export const CLAIM_INSTANCES_FORMAT = "sql-live-claims/v1" as const;
 export const CLAIM_BINDINGS_FORMAT = "claim-bindings/v1" as const;
-export const CLAIM_TOUCH_BINDINGS_FORMAT = "claim-touch-bindings/v1" as const;
-export const CLAIM_TOUCH_BINDINGS_SCHEMA_VERSION = 1 as const;
+export const CLAIM_TOUCH_BINDINGS_FORMAT = "claim-touch-bindings/v2" as const;
+export const CLAIM_TOUCH_BINDINGS_SCHEMA_VERSION = 2 as const;
+export const CLAIM_TOUCH_BINDINGS_SEMANTICS = "per-family-declarative-v2" as const;
 export const DEFAULT_MAX_CLAIM_WITNESSES = 4;
 
 const HEX_DIGEST_RE = /^[a-f0-9]{64}$/;
@@ -146,6 +151,9 @@ export interface ClaimBindingStoreDocument {
 export interface ClaimTouchBindingsHeader {
   readonly format: typeof CLAIM_TOUCH_BINDINGS_FORMAT;
   readonly schemaVersion: typeof CLAIM_TOUCH_BINDINGS_SCHEMA_VERSION;
+  readonly bindingSemantics: typeof CLAIM_TOUCH_BINDINGS_SEMANTICS;
+  readonly engineFingerprint: string;
+  readonly touchedDigestBySelector: Readonly<Record<string, string>>;
   readonly sourceClaimsSha256: string;
   readonly sourceClaimBindingsSha256: string;
   readonly fromBlock: number;
@@ -158,6 +166,7 @@ export interface ClaimTouchBindingsHeader {
 }
 
 export interface ClaimTouchBindingRow {
+  readonly v?: typeof CLAIM_TOUCH_BINDINGS_SCHEMA_VERSION;
   readonly claimInstanceKey: string;
   readonly selector: string;
   readonly target: string;
@@ -707,6 +716,8 @@ export function writeClaimTouchBindingsTableSync(
     readonly fromBlock: number;
     readonly toBlock: number;
     readonly rows: readonly ClaimTouchBindingRow[];
+    readonly engineFingerprint?: string;
+    readonly touchedDigestBySelector?: Readonly<Record<string, string>>;
   },
 ): { readonly path: string; readonly sha256: string; readonly header: ClaimTouchBindingsHeader } {
   const sorted = [...input.rows].sort((a, b) =>
@@ -716,15 +727,31 @@ export function writeClaimTouchBindingsTableSync(
   let quarantinedClaimCount = 0;
   let totalExtraTouches = 0;
   let totalExtraResourceKeys = 0;
+  const selectorsSeen = new Set<string>();
   for (const r of sorted) {
+    selectorsSeen.add(r.selector.toLowerCase());
     if (r.quarantined) quarantinedClaimCount += 1;
     else boundClaimCount += 1;
     totalExtraTouches += r.touches.length;
     totalExtraResourceKeys += r.resourceKeys.length;
   }
+  const touchedDigestBySelector: Record<string, string> = {};
+  if (input.touchedDigestBySelector) {
+    for (const [sel, dig] of Object.entries(input.touchedDigestBySelector).sort(([a], [b]) => a.localeCompare(b))) {
+      touchedDigestBySelector[sel.toLowerCase()] = dig.toLowerCase();
+    }
+  } else {
+    for (const sel of [...selectorsSeen].sort()) {
+      const fam = familyTouchedScopeForSelector(sel);
+      if (fam) touchedDigestBySelector[sel] = fam.touchedDigest;
+    }
+  }
   const header: ClaimTouchBindingsHeader = Object.freeze({
     format: CLAIM_TOUCH_BINDINGS_FORMAT,
     schemaVersion: CLAIM_TOUCH_BINDINGS_SCHEMA_VERSION,
+    bindingSemantics: CLAIM_TOUCH_BINDINGS_SEMANTICS,
+    engineFingerprint: (input.engineFingerprint ?? computeTouchedEngineFingerprint()).toLowerCase(),
+    touchedDigestBySelector: Object.freeze(touchedDigestBySelector),
     sourceClaimsSha256: input.sourceClaimsSha256.toLowerCase(),
     sourceClaimBindingsSha256: input.sourceClaimBindingsSha256.toLowerCase(),
     fromBlock: input.fromBlock,
@@ -735,7 +762,10 @@ export function writeClaimTouchBindingsTableSync(
     totalExtraTouches,
     totalExtraResourceKeys,
   });
-  const lines = [JSON.stringify(header), ...sorted.map((r) => JSON.stringify(r))];
+  const lines = [
+    JSON.stringify(header),
+    ...sorted.map((r) => JSON.stringify({ ...r, v: CLAIM_TOUCH_BINDINGS_SCHEMA_VERSION })),
+  ];
   const gz = zlib.gzipSync(Buffer.from(lines.join("\n") + "\n", "utf8"), { level: 9, mtime: 0 } as zlib.ZlibOptions);
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o755 });
   const tmp = `${filePath}.tmp-${process.pid}-${randomUUID()}`;
@@ -750,6 +780,8 @@ export function loadVerifiedClaimTouchBindingsTableSync(
   options?: {
     readonly enforceSourceClaimsSha256?: string;
     readonly enforceSourceClaimBindingsSha256?: string;
+    readonly enforceEngineFingerprint?: string;
+    readonly enforceTouchedDigestBySelector?: Readonly<Record<string, string>>;
   },
 ): LoadedClaimTouchBindingsTable {
   const abs = path.resolve(filePath);
@@ -763,8 +795,37 @@ export function loadVerifiedClaimTouchBindingsTableSync(
   const rawLines = plain.split("\n").filter((l) => l.trim().length > 0);
   assert(rawLines.length >= 1, `empty claim-touch-bindings file: ${abs}`);
   const header = JSON.parse(rawLines[0]!) as ClaimTouchBindingsHeader;
-  assert.equal(header.format, CLAIM_TOUCH_BINDINGS_FORMAT, "invalid claim-touch-bindings format");
-  assert.equal(header.schemaVersion, CLAIM_TOUCH_BINDINGS_SCHEMA_VERSION, "invalid claim-touch-bindings schemaVersion");
+  assert.equal(
+    header.format,
+    CLAIM_TOUCH_BINDINGS_FORMAT,
+    `invalid claim-touch-bindings format in ${abs} (v1 tables are rejected; regenerate v2 table)`,
+  );
+  assert.equal(
+    header.schemaVersion,
+    CLAIM_TOUCH_BINDINGS_SCHEMA_VERSION,
+    `invalid claim-touch-bindings schemaVersion in ${abs}`,
+  );
+  assert.equal(
+    header.bindingSemantics,
+    CLAIM_TOUCH_BINDINGS_SEMANTICS,
+    `invalid or missing claim-touch-bindings v2 bindingSemantics in ${abs}`,
+  );
+  assert(
+    typeof header.engineFingerprint === "string" && HEX_DIGEST_RE.test(header.engineFingerprint),
+    `invalid or missing claim-touch-bindings v2 engineFingerprint in ${abs}`,
+  );
+  assert(
+    header.touchedDigestBySelector !== null &&
+      typeof header.touchedDigestBySelector === "object" &&
+      !Array.isArray(header.touchedDigestBySelector),
+    `invalid or missing claim-touch-bindings v2 touchedDigestBySelector in ${abs}`,
+  );
+  for (const [sel, dig] of Object.entries(header.touchedDigestBySelector)) {
+    assert(
+      SEL_HEX_RE.test(sel) && typeof dig === "string" && HEX_DIGEST_RE.test(dig),
+      `malformed claim touchedDigestBySelector entry (${sel}) in ${abs}`,
+    );
+  }
   if (options?.enforceSourceClaimsSha256) {
     assert.equal(
       header.sourceClaimsSha256,
@@ -779,12 +840,34 @@ export function loadVerifiedClaimTouchBindingsTableSync(
       "claim-touch-bindings sourceClaimBindingsSha256 mismatch",
     );
   }
+  if (options?.enforceEngineFingerprint) {
+    assert.equal(
+      header.engineFingerprint.toLowerCase(),
+      options.enforceEngineFingerprint.toLowerCase(),
+      "claim-touch-bindings engineFingerprint mismatch",
+    );
+  }
+  if (options?.enforceTouchedDigestBySelector) {
+    for (const [sel, expectedDig] of Object.entries(options.enforceTouchedDigestBySelector)) {
+      const actualDig = header.touchedDigestBySelector[sel.toLowerCase()];
+      assert.equal(
+        actualDig?.toLowerCase(),
+        expectedDig.toLowerCase(),
+        `claim-touch-bindings touchedDigest mismatch for ${sel}`,
+      );
+    }
+  }
   const rowsByKey = new Map<string, ClaimTouchBindingRow>();
   const touchesByKey = new Map<string, readonly SqlExtraPoolTouch[]>();
   const resourceKeysByKey = new Map<string, readonly string[]>();
   const quarantinedKeys = new Set<string>();
   for (let i = 1; i < rawLines.length; i++) {
     const row = JSON.parse(rawLines[i]!) as ClaimTouchBindingRow;
+    assert.equal(
+      row.v,
+      CLAIM_TOUCH_BINDINGS_SCHEMA_VERSION,
+      `legacy/unversioned claim touch row rejected in ${abs} (expected row.v=${CLAIM_TOUCH_BINDINGS_SCHEMA_VERSION})`,
+    );
     assert(typeof row.claimInstanceKey === "string" && row.claimInstanceKey.length > 0, "invalid claim touch row key");
     assert(!rowsByKey.has(row.claimInstanceKey), `duplicate claim touch row: ${row.claimInstanceKey}`);
     rowsByKey.set(row.claimInstanceKey, Object.freeze(row));

@@ -1,0 +1,713 @@
+{
+  "format": "selector-touched/v1",
+  "selector": "0xb460af94",
+  "logScopes": [
+    {
+      "address": "0x000000000004444c5dc75cb358380d2e3de08a90",
+      "scopeKind": "pool-id-bytes32",
+      "idFormat": "keccak-bytes32",
+      "rules": [
+        {
+          "kind": "ignore",
+          "events": [
+            "event OperatorSet(address indexed owner, address indexed operator, bool approved)",
+            "event Approval(address indexed owner, address indexed spender, uint256 indexed id, uint256 amount)"
+          ]
+        },
+        {
+          "kind": "topic-bytes32",
+          "topicIndex": 1,
+          "events": [
+            "event Swap(bytes32 indexed id,address indexed sender,int128 amount0,int128 amount1,uint160 sqrtPriceX96,uint128 liquidity,int24 tick,uint24 fee)",
+            "event Initialize(bytes32 indexed id,address indexed currency0,address indexed currency1,uint24 fee,int24 tickSpacing,address hooks,uint160 sqrtPriceX96,int24 tick)",
+            "event ModifyLiquidity(bytes32 indexed id,address indexed sender,int24 tickLower,int24 tickUpper,int256 liquidityDelta,bytes32 salt)"
+          ]
+        },
+        {
+          "kind": "ignore",
+          "events": [
+            "event Transfer(address caller,address indexed sender,address indexed receiver,uint256 indexed id,uint256 amount)"
+          ]
+        }
+      ],
+      "settlementBalanceOnly": true,
+      "ignorePoolIdCalldataSelectors": [
+        "0x35fd631a",
+        "0xdbd035ff",
+        "0xf135baaa"
+      ]
+    },
+    {
+      "address": "0x197e90f9fad81970ba7976f33cbd77088e5d7cf7",
+      "scopeKind": "non-price-external",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "ignore",
+          "topics": [
+            "0x049878f300000000000000000000000000000000000000000000000000000000",
+            "0x7f8661a100000000000000000000000000000000000000000000000000000000",
+            "0x9f678cca00000000000000000000000000000000000000000000000000000000"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x23878914efe38d27c4d67ab83ed1b93a74d4086a",
+      "scopeKind": "asset-scoped",
+      "rules": [
+        {
+          "kind": "ignore",
+          "events": [
+            "event UserEModeSet(address indexed user, uint8 categoryId)"
+          ]
+        },
+        {
+          "kind": "topic-address",
+          "topicIndex": 1,
+          "events": [
+            "event Supply(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint16 indexed referralCode)",
+            "event Withdraw(address indexed reserve, address indexed user, address indexed to, uint256 amount)",
+            "event Borrow(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint8 interestRateMode, uint256 borrowRate, uint16 indexed referralCode)",
+            "event Repay(address indexed reserve, address indexed user, address indexed repayer, uint256 amount, bool useATokens)",
+            "event ReserveDataUpdated(address indexed reserve, uint256 liquidityRate, uint256 stableBorrowRate, uint256 variableBorrowRate, uint256 liquidityIndex, uint256 variableBorrowIndex)",
+            "event IsolationModeTotalDebtUpdated(address indexed asset, uint256 totalDebt)",
+            "event ReserveUsedAsCollateralEnabled(address indexed reserve, address indexed user)",
+            "event ReserveUsedAsCollateralDisabled(address indexed reserve, address indexed user)",
+            "event BackUnbacked(address indexed reserve, address indexed backer, uint256 amount, uint256 fee)",
+            "event MintedToTreasury(address indexed reserve, uint256 amountMinted)",
+            "event DeficitCovered(address indexed reserve, address caller, uint256 amountCovered)"
+          ]
+        },
+        {
+          "kind": "topic-addresses",
+          "topicIndices": [
+            1,
+            2
+          ],
+          "allowPartial": false,
+          "events": [
+            "event LiquidationCall(address indexed collateralAsset, address indexed debtAsset, address indexed user, uint256 debtToCover, uint256 liquidatedCollateralAmount, address liquidator, bool receiveAToken)"
+          ]
+        },
+        {
+          "kind": "topic-address",
+          "topicIndex": 2,
+          "events": [
+            "event FlashLoan(address indexed target, address initiator, address indexed asset, uint256 amount, uint8 interestRateMode, uint256 premium, uint16 indexed referralCode)"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x2f50d538606fa9edd2b11e2446beb18c9d5846bb",
+      "scopeKind": "non-price-external",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "ignore",
+          "events": [
+            "event NewGaugeWeight(address gauge_address, uint256 time, uint256 weight, uint256 total_weight)",
+            "event NewTypeWeight(int128 type_id, uint256 time, uint256 weight, uint256 total_weight)",
+            "event AddType(string name, int128 type_id)"
+          ],
+          "topics": [
+            "0x45ca9a4c8d0119eb329e580d28fe689e484e1be230da8037ade9547d2d25cc91"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x3225737a9bbb6473cb4a45b7244aca2befdb276a",
+      "scopeKind": "constant-rate-rail"
+    },
+    {
+      "address": "0x35d1b3f3d7966a1dfe207aa4514c12a259a0492b",
+      "scopeKind": "non-price-external",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "ignore",
+          "topics": [
+            "0xbb35783b00000000000000000000000000000000000000000000000000000000",
+            "0xf24e23eb00000000000000000000000000000000000000000000000000000000",
+            "0x1a0b287e00000000000000000000000000000000000000000000000000000000",
+            "0x7608870300000000000000000000000000000000000000000000000000000000",
+            "0xb65337df00000000000000000000000000000000000000000000000000000000",
+            "0x7cdd3fde00000000000000000000000000000000000000000000000000000000",
+            "0xa3b22fc400000000000000000000000000000000000000000000000000000000",
+            "0xc959c42b00000000000000000000000000000000000000000000000000000000",
+            "0x6111be2e00000000000000000000000000000000000000000000000000000000"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x3c0f895007ca717aa01c8693e59df1e8c3777feb",
+      "scopeKind": "non-price-external",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "ignore",
+          "topics": [
+            "0x0e64978d073561c3dfd4d4e3e4dce066cde2ab246a44f990fabb0a21a4a3bd95",
+            "0xbc2a67d422c268da6fe45f3e7d194e1d98906d221f1cfad62a5c80f2cd209f4c"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x3f73f03aa83b2a48ed27e964ed0fdb590332095b",
+      "scopeKind": "immutable-zero-log-adapter"
+    },
+    {
+      "address": "0x4e033931ad43597d96d6bcc25c280717730b58b1",
+      "scopeKind": "asset-scoped",
+      "rules": [
+        {
+          "kind": "ignore",
+          "events": [
+            "event UserEModeSet(address indexed user, uint8 categoryId)"
+          ]
+        },
+        {
+          "kind": "topic-address",
+          "topicIndex": 1,
+          "events": [
+            "event Supply(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint16 indexed referralCode)",
+            "event Withdraw(address indexed reserve, address indexed user, address indexed to, uint256 amount)",
+            "event Borrow(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint8 interestRateMode, uint256 borrowRate, uint16 indexed referralCode)",
+            "event Repay(address indexed reserve, address indexed user, address indexed repayer, uint256 amount, bool useATokens)",
+            "event ReserveDataUpdated(address indexed reserve, uint256 liquidityRate, uint256 stableBorrowRate, uint256 variableBorrowRate, uint256 liquidityIndex, uint256 variableBorrowIndex)",
+            "event IsolationModeTotalDebtUpdated(address indexed asset, uint256 totalDebt)",
+            "event ReserveUsedAsCollateralEnabled(address indexed reserve, address indexed user)",
+            "event ReserveUsedAsCollateralDisabled(address indexed reserve, address indexed user)",
+            "event BackUnbacked(address indexed reserve, address indexed backer, uint256 amount, uint256 fee)",
+            "event MintedToTreasury(address indexed reserve, uint256 amountMinted)",
+            "event DeficitCovered(address indexed reserve, address caller, uint256 amountCovered)"
+          ]
+        },
+        {
+          "kind": "topic-addresses",
+          "topicIndices": [
+            1,
+            2
+          ],
+          "allowPartial": false,
+          "events": [
+            "event LiquidationCall(address indexed collateralAsset, address indexed debtAsset, address indexed user, uint256 debtToCover, uint256 liquidatedCollateralAmount, address liquidator, bool receiveAToken)"
+          ]
+        },
+        {
+          "kind": "topic-address",
+          "topicIndex": 2,
+          "events": [
+            "event FlashLoan(address indexed target, address initiator, address indexed asset, uint256 amount, uint8 interestRateMode, uint256 premium, uint16 indexed referralCode)"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x4e41488c19cd35eb4de3083fc3e204854c75c86a",
+      "scopeKind": "non-price-external",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "ignore",
+          "topics": [
+            "0xe2403640ba68fed3a2f88b7557551d1993f84b99bb10ff833f0cf8db0c5e0486",
+            "0x7084f5476618d8e60b11ef0d7d3f06914655adb8793e28ff7f018d4c76d505d5",
+            "0x9e71bc8eea02a63969f509818f2dafb9254532904319f9dbda79b67bd34a5f3d",
+            "0x16902e34d01e8d5f80ce64939920a1390ff67f2546ae43ae72ac482033300968"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x52aa899454998be5b000ad077a46bbe360f4e497",
+      "scopeKind": "pool-id-bytes32",
+      "idFormat": "any-bytes32",
+      "settlementBalanceOnly": true,
+      "unknownTopicBehavior": "ignore",
+      "rules": [
+        {
+          "kind": "topic-bytes32-pair",
+          "topicIndices": [
+            1,
+            2
+          ],
+          "events": [
+            "event LogOperate(address indexed user, address indexed token, int256 supplyAmount, int256 borrowAmount, address withdrawTo, address borrowTo, uint256 totalAmounts, uint256 exchangePricesAndConfig)"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x7d2768de32b0b80b7a3454c06bdac94a69ddc7a9",
+      "scopeKind": "asset-scoped",
+      "rules": [
+        {
+          "kind": "topic-address",
+          "topicIndex": 1,
+          "events": [
+            "event Deposit(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint16 indexed referral)",
+            "event Withdraw(address indexed reserve, address indexed user, address indexed to, uint256 amount)",
+            "event Borrow(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint256 borrowRateMode, uint256 borrowRate, uint16 indexed referral)",
+            "event Repay(address indexed reserve, address indexed user, address indexed repayer, uint256 amount)",
+            "event ReserveDataUpdated(address indexed reserve, uint256 liquidityRate, uint256 stableBorrowRate, uint256 variableBorrowRate, uint256 liquidityIndex, uint256 variableBorrowIndex)",
+            "event ReserveUsedAsCollateralEnabled(address indexed reserve, address indexed user)",
+            "event ReserveUsedAsCollateralDisabled(address indexed reserve, address indexed user)"
+          ]
+        },
+        {
+          "kind": "topic-addresses",
+          "topicIndices": [
+            1,
+            2
+          ],
+          "allowPartial": false,
+          "events": [
+            "event LiquidationCall(address indexed collateralAsset, address indexed debtAsset, address indexed user, uint256 debtToCover, uint256 liquidatedCollateralAmount, address liquidator, bool receiveAToken)"
+          ]
+        },
+        {
+          "kind": "topic-address",
+          "topicIndex": 3,
+          "events": [
+            "event FlashLoan(address indexed target, address initiator, address indexed asset, uint256 amount, uint256 premium, uint16 referralCode)"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x8164cc65827dcfe994ab23944cbc90e0aa80bfcb",
+      "scopeKind": "non-price-external",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "ignore",
+          "events": [
+            "event Accrued(address indexed asset, address indexed reward, address indexed user, uint256 assetIndex, uint256 userIndex, uint256 rewardsAccrued)",
+            "event RewardsClaimed(address indexed user, address indexed reward, address indexed to, address claimer, uint256 amount)",
+            "event AssetIndexUpdated(address indexed asset, address indexed reward, uint256 oldIndex, uint256 newIndex)"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x870ac11d48b15db9a138cf899d20f13f79ba00bc",
+      "scopeKind": "pool-id-bytes32",
+      "idFormat": "keccak-bytes32",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "topic-bytes32",
+          "topicIndex": 1,
+          "events": [
+            "event BorrowRateUpdate(bytes32 indexed id, uint256 avgBorrowRate, uint256 rateAtTarget)"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+      "scopeKind": "asset-scoped",
+      "rules": [
+        {
+          "kind": "ignore",
+          "events": [
+            "event UserEModeSet(address indexed user, uint8 categoryId)"
+          ]
+        },
+        {
+          "kind": "topic-address",
+          "topicIndex": 1,
+          "events": [
+            "event Supply(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint16 indexed referralCode)",
+            "event Withdraw(address indexed reserve, address indexed user, address indexed to, uint256 amount)",
+            "event Borrow(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint8 interestRateMode, uint256 borrowRate, uint16 indexed referralCode)",
+            "event Repay(address indexed reserve, address indexed user, address indexed repayer, uint256 amount, bool useATokens)",
+            "event ReserveDataUpdated(address indexed reserve, uint256 liquidityRate, uint256 stableBorrowRate, uint256 variableBorrowRate, uint256 liquidityIndex, uint256 variableBorrowIndex)",
+            "event IsolationModeTotalDebtUpdated(address indexed asset, uint256 totalDebt)",
+            "event ReserveUsedAsCollateralEnabled(address indexed reserve, address indexed user)",
+            "event ReserveUsedAsCollateralDisabled(address indexed reserve, address indexed user)",
+            "event BackUnbacked(address indexed reserve, address indexed backer, uint256 amount, uint256 fee)",
+            "event MintedToTreasury(address indexed reserve, uint256 amountMinted)",
+            "event DeficitCovered(address indexed reserve, address caller, uint256 amountCovered)"
+          ]
+        },
+        {
+          "kind": "topic-addresses",
+          "topicIndices": [
+            1,
+            2
+          ],
+          "allowPartial": false,
+          "events": [
+            "event LiquidationCall(address indexed collateralAsset, address indexed debtAsset, address indexed user, uint256 debtToCover, uint256 liquidatedCollateralAmount, address liquidator, bool receiveAToken)"
+          ]
+        },
+        {
+          "kind": "topic-address",
+          "topicIndex": 2,
+          "events": [
+            "event FlashLoan(address indexed target, address initiator, address indexed asset, uint256 amount, uint8 interestRateMode, uint256 premium, uint16 indexed referralCode)"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x93b4b9bd266ffa8af68e39edfa8cfe2a62011ce0",
+      "scopeKind": "pool-id-address",
+      "idFormat": "address-word",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "topic-address-word",
+          "topicIndex": 1,
+          "topics": [
+            "0x1b0be1ed1ab434e3149bf758ffce7336b52dee930bbbc92b27577f579d5e66af",
+            "0x339a4cbd642293d5eff4d6861612c8ec7e4b266309b85297707a1402d718a430",
+            "0xeaedd1267621f4a8ee97011faf0e67800ad3063714bd179f078c980bb9a3fa3d",
+            "0x5637d7f962248a7f05a7ab69eec6446e31f3d0a299d997f135a65c62806e7891",
+            "0x89f9f0365414a9cdee54b1ac6ad8f46c1f9679ad366e151559a01811b6f3888a"
+          ]
+        },
+        {
+          "kind": "ignore",
+          "topics": [
+            "0x2322a767e1914d2df0d776d643d2bfa5b7752ea9a452f75878d7bca357cb55ff"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x9759a6ac90977b93b58547b4a71c78317f391a28",
+      "scopeKind": "non-price-external",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "ignore",
+          "topics": [
+            "0x3b4da69f00000000000000000000000000000000000000000000000000000000",
+            "0xef693bed00000000000000000000000000000000000000000000000000000000"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x983dfef6d71862d809e239845da5a959492f63b8",
+      "scopeKind": "non-price-external",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "ignore",
+          "topics": [
+            "0xb4e09949657f21548b58afe74e7b86cd2295da5ff1598ae1e5faecb1cf19ca95",
+            "0x22d324652c93739755cf4581508b60875ebdd78c20c0cff5cf8e23452b299631"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb",
+      "scopeKind": "pool-id-bytes32",
+      "idFormat": "keccak-bytes32",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "topic-bytes32",
+          "topicIndex": 1,
+          "events": [
+            "event CreateMarket(bytes32 indexed id, (address loanToken, address collateralToken, address oracle, address irm, uint256 lltv) marketParams)",
+            "event Supply(bytes32 indexed id, address indexed caller, address indexed onBehalf, uint256 assets, uint256 shares)",
+            "event Withdraw(bytes32 indexed id, address caller, address indexed onBehalf, address indexed receiver, uint256 assets, uint256 shares)",
+            "event Borrow(bytes32 indexed id, address caller, address indexed onBehalf, address indexed receiver, uint256 assets, uint256 shares)",
+            "event Repay(bytes32 indexed id, address indexed caller, address indexed onBehalf, uint256 assets, uint256 shares)",
+            "event SupplyCollateral(bytes32 indexed id, address indexed caller, address indexed onBehalf, uint256 assets)",
+            "event WithdrawCollateral(bytes32 indexed id, address caller, address indexed onBehalf, address indexed receiver, uint256 assets)",
+            "event Liquidate(bytes32 indexed id, address indexed caller, address indexed borrower, uint256 repaidAssets, uint256 repaidShares, uint256 seizedAssets, uint256 badDebtAssets, uint256 badDebtShares)",
+            "event AccrueInterest(bytes32 indexed id, uint256 prevBorrowRate, uint256 interest, uint256 feeShares)",
+            "event SetFee(bytes32 indexed id, uint256 newFee)"
+          ]
+        },
+        {
+          "kind": "ignore",
+          "events": [
+            "event FlashLoan(address indexed caller, address indexed token, uint256 assets)",
+            "event IncrementNonce(address indexed caller, address indexed authorizer, uint256 usedNonce)",
+            "event SetAuthorization(address indexed caller, address indexed authorizer, address indexed authorized, bool newIsAuthorized)",
+            "event SetOwner(address indexed newOwner)",
+            "event SetFeeRecipient(address indexed newFeeRecipient)",
+            "event EnableIrm(address indexed irm)",
+            "event EnableLltv(uint256 lltv)"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0xc13e21b648a5ee794902342038ff3adab66be987",
+      "scopeKind": "asset-scoped",
+      "rules": [
+        {
+          "kind": "ignore",
+          "events": [
+            "event UserEModeSet(address indexed user, uint8 categoryId)"
+          ]
+        },
+        {
+          "kind": "topic-address",
+          "topicIndex": 1,
+          "events": [
+            "event Supply(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint16 indexed referralCode)",
+            "event Withdraw(address indexed reserve, address indexed user, address indexed to, uint256 amount)",
+            "event Borrow(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint8 interestRateMode, uint256 borrowRate, uint16 indexed referralCode)",
+            "event Repay(address indexed reserve, address indexed user, address indexed repayer, uint256 amount, bool useATokens)",
+            "event ReserveDataUpdated(address indexed reserve, uint256 liquidityRate, uint256 stableBorrowRate, uint256 variableBorrowRate, uint256 liquidityIndex, uint256 variableBorrowIndex)",
+            "event IsolationModeTotalDebtUpdated(address indexed asset, uint256 totalDebt)",
+            "event ReserveUsedAsCollateralEnabled(address indexed reserve, address indexed user)",
+            "event ReserveUsedAsCollateralDisabled(address indexed reserve, address indexed user)",
+            "event BackUnbacked(address indexed reserve, address indexed backer, uint256 amount, uint256 fee)",
+            "event MintedToTreasury(address indexed reserve, uint256 amountMinted)",
+            "event DeficitCovered(address indexed reserve, address caller, uint256 amountCovered)"
+          ]
+        },
+        {
+          "kind": "topic-addresses",
+          "topicIndices": [
+            1,
+            2
+          ],
+          "allowPartial": false,
+          "events": [
+            "event LiquidationCall(address indexed collateralAsset, address indexed debtAsset, address indexed user, uint256 debtToCover, uint256 liquidatedCollateralAmount, address liquidator, bool receiveAToken)"
+          ]
+        },
+        {
+          "kind": "topic-address",
+          "topicIndex": 2,
+          "events": [
+            "event FlashLoan(address indexed target, address initiator, address indexed asset, uint256 amount, uint8 interestRateMode, uint256 premium, uint16 indexed referralCode)"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0xc3d688b66703497daa19211eedff47f25384cdc3",
+      "scopeKind": "asset-scoped",
+      "rules": [
+        {
+          "kind": "topic-address",
+          "topicIndex": 2,
+          "events": [
+            "event BuyCollateral(address indexed buyer, address indexed asset, uint256 baseAmount, uint256 collateralAmount)"
+          ]
+        },
+        {
+          "kind": "topic-address",
+          "topicIndex": 3,
+          "events": [
+            "event SupplyCollateral(address indexed from, address indexed dst, address indexed asset, uint256 amount)",
+            "event WithdrawCollateral(address indexed src, address indexed to, address indexed asset, uint256 amount)",
+            "event AbsorbCollateral(address indexed absorber, address indexed borrower, address indexed asset, uint256 collateralAbsorbed, uint256 usdValue)",
+            "event TransferCollateral(address indexed from, address indexed to, address indexed asset, uint256 amount)"
+          ]
+        },
+        {
+          "kind": "all-assets",
+          "events": [
+            "event Supply(address indexed from, address indexed dst, uint256 amount)",
+            "event Withdraw(address indexed src, address indexed to, uint256 amount)",
+            "event AbsorbDebt(address indexed absorber, address indexed borrower, uint256 basePaidOut, uint256 usdValue)"
+          ]
+        },
+        {
+          "kind": "erc20-mint-burn-all-assets",
+          "topics": [
+            "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0xd061d61a4d941c39e5453435b6345dc261c2fce0",
+      "scopeKind": "non-price-external",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "ignore",
+          "events": [
+            "event Minted(address indexed recipient, address gauge, uint256 minted)"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0xd37a6aa3d8460bd2b6536d608103d880695a23cd",
+      "scopeKind": "non-price-external",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "ignore",
+          "events": [
+            "event Boost(address indexed _from, address indexed _to, uint256 _bias, uint256 _slope, uint256 _start)"
+          ],
+          "topics": [
+            "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+            "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0xd72a6ba4a87ddb33e801b3f1c7750b2d0911fc6c",
+      "scopeKind": "pool-id-bytes32",
+      "idFormat": "keccak-bytes32",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "data-word-bytes32",
+          "wordIndex": 1,
+          "topics": [
+            "0xf36866d965ee70c8632ff558f5cf8d41ee9ca1d0d0bc7700786e57be60747390"
+          ]
+        },
+        {
+          "kind": "data-word-bytes32",
+          "wordIndex": 0,
+          "topics": [
+            "0xd2fed36e637cb43fd01b51ddf3b0ca9d9966df112183894d5699cd9a16f85eb5",
+            "0xf34a55619bad9bd385340bece69770212d10a808ac72a95e6454acf05462ac1b"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0xe5d6d047df95c6627326465cb27b64a8b77a8b91",
+      "scopeKind": "non-price-external",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "ignore",
+          "topics": [
+            "0x6895c13664aa4f67288b25d7a21d7aaa34916e355fb9b6fae0a139a9085becb8"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0xf6e72db5454dd049d0788e411b06cfaf16853042",
+      "scopeKind": "constant-rate-rail"
+    },
+    {
+      "address": "0xff77f6209239deb2c076179499f2346b0032097f",
+      "scopeKind": "non-price-external",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "ignore",
+          "topics": [
+            "0xdeb3a6837278f6e9914a507e4d73f08e841d8fca434fb97d4307b3b0d3d6b105",
+            "0x851aa1caf4888170ad8875449d18f0f512fd6deb2a6571ea1a41fb9f95acbcd1",
+            "0xe37707842c8387f7c3c357f1d6c5bf57084e681573bdda024fae70cf0ecde80e",
+            "0x0d5f62756a04d37a9bb68fd20b97c7c6a03e96ab87385a99f99c2463157dba4e",
+            "0x02d16dda43fd89f02e33ce23ecf0251cdc426807cc72ae74d37e8d3681dae7e5",
+            "0x8e03d1ac49b6d4e90dd1c4e641ecc5ca76b7c07a487690b6897c0e5e374b19d2"
+          ]
+        }
+      ]
+    }
+  ],
+  "externalCallFilters": {
+    "sameBlockInvariantReadSelectors": [
+      "0x5c975abb",
+      "0x86fc88d3",
+      "0x883bdbfd",
+      "0xbb7b8b80"
+    ],
+    "rateConservingVaultSelectors": [
+      "0x01e1d114",
+      "0x03607ceb",
+      "0x07a2d13a",
+      "0x0a28a477",
+      "0x1da24f3e",
+      "0x22bbc2d2",
+      "0x2e029228",
+      "0x38d52e0f",
+      "0x4cdad506",
+      "0x4e45f1ff",
+      "0x56c07573",
+      "0x94d77b75",
+      "0x99f7e861",
+      "0xad468d11",
+      "0xb16a19de",
+      "0xb18d6afd",
+      "0xb1bf962d",
+      "0xb460af94",
+      "0xba087652",
+      "0xc0463711",
+      "0xc1590cd7",
+      "0xc69507dd",
+      "0xc6e6f592",
+      "0xce04bebb",
+      "0xce96cb77",
+      "0xd8fbc833",
+      "0xd905777e",
+      "0xe6aa216c"
+    ],
+    "witnessGatedRateConservingSelectors": [
+      "0x2e1a7d4d"
+    ],
+    "rateConservingVaultEvents": [
+      {
+        "events": [
+          "event Deposit(address indexed sender, address indexed owner, uint256 assets, uint256 shares)",
+          "event Withdraw(address indexed sender, address indexed receiver, address indexed owner, uint256 assets, uint256 shares)",
+          "event RoleGranted(bytes32 indexed role, address indexed account, address indexed sender)",
+          "event RoleRevoked(bytes32 indexed role, address indexed account, address indexed sender)"
+        ],
+        "topics": [
+          "0xad1e8a53178522eb68a9d94d862bf30c841f709d2115f743eb6b34528751c79f",
+          "0xd69eabfc802f58b2a23d16767d1fcab6551f30a60ab43a24f147d3823d7d0368",
+          "0xb30a03a0e2a407f18ae0e83491331dc069d1521e292feffb071e61c8f7f40636",
+          "0xf66f28b40975dbb933913542c7e6a0f50a1d0f20aa74ea6e0efe65ab616323ec",
+          "0x4dec04e750ca11537cabcd8a9eab06494de08da3735bc8871cd41250e190bc04",
+          "0x15c027cc4fd826d986cad358803439f7326d3aa4ed969ff90dbee4bc150f68e9",
+          "0x2bc7948a96a066968d2a58aaf46eb0b305aa166b1d1951d2f7ef0919746b8c2a",
+          "0xd602b36fb24934aef1bc2a658de029b486fa4c664a6e45de1f48e3fd1be25dd9",
+          "0xb98216be0267fa550428a584fe6ac1ef0f39788e0198372100e813444afecd29",
+          "0xdd8bf5226dff861316e0fa7863fdb7dc7b87c614eb29a135f524eb79d5a1189a",
+          "0x89bf199df65bf65155e3e0a8abc4ad4a1be606220c8295840dba2ab5656c1f6d",
+          "0xc1886047cf852ffdaeda16dafd86e28507781ffba1faafef1d536d4abaa260b0",
+          "0x40336af4b170f3dad5ddfb59897a8289adc3bed01417ca7e2bd77f85bc526413",
+          "0x9deb43d71422af41853c3921fb364b7647f9a9b136e46d66d45c1bf707af706c",
+          "0x6155cfd0fd028b0ca77e8495a60cbe563e8bce8611f0aad6fedbdaafc05d44a2",
+          "0x19783b34589160c168487dc7f9c51ae0bcefe67a47d6708fba90f6ce0366d3d1",
+          "0xef51b4c870b8b0100eae2072e91db01222a303072af3728e58c9d4d2da33127f",
+          "0xd5ca65e1ec4f4864fea7b9c5cb1ec3087a0dbf9c74641db3f6458edf445c4051",
+          "0x458f5fa412d0f69b08dd84872b0215675cc67bc1d5b6fd93300a1c3878b86196",
+          "0x4cf25bc1d991c17529c25213d3cc0cda295eeaad5f13f361969b12ea48015f90",
+          "0x4beccb90f994c31aced7a23b5611020728a23d8ec5cddd1a3e9d97b96fda8666",
+          "0xc3505702fbdd1c334673aa66559f4546d749681c4d2509c99c07fabf01b3227f",
+          "0x67bd2993814767565e883edd1e76edf105cdd33766384ca8495e53562e20bea7",
+          "0xa241faf62e66ce518d1934ce4c936d806a02289ba483fac23beb8c15755be90d",
+          "0xb9da3f3df62c28aca604806cc6ee9678189d7591ef511a77bb040fa8361e9e02",
+          "0x888a2432cd9af74ee23f9ebdf262368f5434dffe681b3c7426880c6639b2a74a",
+          "0x7ecd84343f76a23d2227290e0288da3251b045541698e575a5515af4f04197a3",
+          "0x5548c837ab068cf56a2c2479df0882a4922fd203edb7517321831d95078c5f62",
+          "0xc1405953cccdad6b442e266c84d66ad671e2534c6584f8e6ef92802f7ad294d5",
+          "0x9b1bfa7fa9ee420a16e124f794c35ac9f90472acc99140eb2f6447c714cad8eb",
+          "0x8c46ebcf63e62100063b73002864698a375020e7c2952d5ea006ac1643ba5051",
+          "0xb6c22585684dd990935b9395908b0ee4813b361c0ca4d27ce0fdd1595c20f7d1"
+        ]
+      }
+    ],
+    "p2pShareTransferEvents": [
+      {
+        "events": [
+          "event TransferShares(address indexed from, address indexed to, uint256 sharesValue)"
+        ]
+      }
+    ]
+  }
+}

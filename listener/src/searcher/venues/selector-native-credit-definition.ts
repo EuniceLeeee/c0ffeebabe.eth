@@ -62,6 +62,8 @@ export function selectorNativeCreditExecutionDefinition(raw: unknown): SelectorN
   const policyDigest = hashCanonical({ credit: d.credit, pricing: d.pricing } as any);
   return normalizeSelectorNativeExecutionDefinition({ format: d.format, selector: d.selector, signature: d.signature,
     domain: "protocol", ...(d.activation ? { activation: d.activation } : {}),
+    ...(d.oracleTouch ? { oracleTouch: d.oracleTouch } : {}),
+    ...(d.touchedScopes ? { touchedScopes: d.touchedScopes } : {}),
     programs: d.programs.map(program => ({ ...program,
       values: { ...program.values, constants: { ...program.values?.constants, [POLICY_BINDING]: policyDigest } } })) });
 }

@@ -506,7 +506,7 @@ export function createJsonRpcClaimRule43Probers(input: {
     const baseFeeHex =
       typeof blk.baseFeePerGas === "string" && /^0x[0-9a-f]+$/i.test(blk.baseFeePerGas)
         ? blk.baseFeePerGas
-        : "0x3b9aca00";
+        : `0x${(1_000_000_000).toString(16)}`;
 
     const directLogAddrs = new Set<string>();
     for (const l of receipt.logs) {

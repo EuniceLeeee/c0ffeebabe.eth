@@ -18,7 +18,8 @@ const [
   { touchedPoolKey },
   { buildSqlEdgeLiveProducer, sqlSelectorModules },
   { sqlDirectionId },
-  { resolveSqlOracleTouchDependencies, resolveUniswapV4CustomHookTouchDependencies },
+  { resolveSqlOracleTouchDependencies },
+  { resolveUniswapV4CustomHookTouchDependencies },
   { createStrictCentralAdapterRuntime },
   { PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG: catalog },
   { readSelectorDiscoveryRuleHash },
@@ -37,6 +38,7 @@ const [
   import("../sql-edge-live-producer.js"),
   import("../sql-edge-price-index.js"),
   import("../sql-oracle-touch-dependencies.js"),
+  import("../venues/selector-native/selector-48c89491-family/custom-hook-touch-verifier.js"),
   import("../strict-central-adapter-runtime.js"),
   import("../venues/production-family-composition.js"),
   import("../venues/selector-discovery-rule-hash.js"),
@@ -350,7 +352,7 @@ test("resolveSqlOracleTouchDependencies evaluates compiled oracle.json probes ac
     if (to === masterOracle && sel === oracleIface.getFunction("defaultOracle")!.selector) return padAddr(synthOracle);
     if (to === synthOracle && sel === "0x2954018c") return padAddr(msEthSpotPool);
 
-    throw new Error("unmocked call");
+    throw Object.assign(new Error("execution reverted: unmocked call"), { code: "CALL_EXCEPTION" });
   };
 
   const traceCall = async (toRaw: string, dataRaw: string) => {

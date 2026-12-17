@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { getAddress, Interface, ZeroAddress } from "ethers";
+import { getAddress, Interface, keccak256, toUtf8Bytes, ZeroAddress } from "ethers";
 import { postJsonRpc } from "../../shared/state/state-backend.js";
 import {
   PoolLegRefreshIndex,
@@ -9,6 +9,7 @@ import {
   type PoolLogScopes,
 } from "../pool-leg-refresh.js";
 import {
+  familyTouchedScopeForSelector,
   productionLogScopeRegistry,
   productionPoolLogScopes,
 } from "../venues/production-pool-log-scopes.js";
@@ -35,6 +36,10 @@ const ERC20_APPROVAL_TOPIC0 = "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291
 const WETH_DEPOSIT_TOPIC0 = "0xe1fffcc4923d04b559f4d29a8bfc6cda04eb5b0d3c460751c2402c5c5cc9109c";
 const WETH_WITHDRAWAL_TOPIC0 = "0x7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65";
 const ERC20_BAL_IFACE = new Interface(["function balanceOf(address) view returns (uint256)"]);
+const ERC20_BALANCE_OF_SEL = ERC20_BAL_IFACE.getFunction("balanceOf")!.selector.toLowerCase();
+const SYNTHETIC_CLAIM_TARGET_EVENT_TOPIC0 = keccak256(toUtf8Bytes("mev:claim-gate4:target-state-change")).toLowerCase();
+const SYNTHETIC_CLAIM_DEP_EVENT_TOPIC0 = keccak256(toUtf8Bytes("mev:claim-gate4:dependency-state-change")).toLowerCase();
+const SYNTHETIC_PROBE_SENDER = "0x0000000000000000000000000000000000000001";
 
 export const ORDINARY_CLAIM_ERC20_TOPIC0S: ReadonlySet<string> = new Set([
   ERC20_TRANSFER_TOPIC0,
@@ -42,42 +47,6 @@ export const ORDINARY_CLAIM_ERC20_TOPIC0S: ReadonlySet<string> = new Set([
   WETH_DEPOSIT_TOPIC0,
   WETH_WITHDRAWAL_TOPIC0,
 ]);
-
-/**
- * Fixed Gate 4 precursor regression fixture from Ethereum Mainnet block 26591514:
- * tx 244 (`0xa64516270e1eb41000a74adb1c891406ae431d16e33593934789a0659885cb6d`,
- * Ether.fi oracle `submitReport` triggering eETH positive rebase).
- * Notice: SushiV2 pair `0x6db0fe375ccb8ac3c2a0984d678bcd99981ddcb6` emits ZERO logs in tx 244.
- * Feeding ONLY these precursor logs (NO tx 245 `skim` logs) into the Claim refresh index
- * MUST wake the eETH SushiV2 pair's `actionGroupKey`.
- */
-export const EETH_REBASE_BLOCK_26591514_TX244_PRECURSOR_FIXTURE = Object.freeze({
-  blockNumber: 26_591_514,
-  victimTxHash: "0xa64516270e1eb41000a74adb1c891406ae431d16e33593934789a0659885cb6d",
-  backrunTxHash: "0x497a38635a27b252fdb1d1e7a85f36d0919c9057bec9e530f1970e38604c7dc2",
-  sushiV2EethPair: "0x6db0fe375ccb8ac3c2a0984d678bcd99981ddcb6",
-  eethToken: "0x35fa164735182de50811e8e2e824cfb9b6118ac2",
-  etherFiLiquidityPool: "0x308861a430be4cce5502d0a12724771fc6daf216",
-  etherFiAdmin: "0x0ef8fa4760db8f5cd4d993f3e3416f30f942d705",
-  logs: Object.freeze([
-    Object.freeze({
-      address: "0x308861a430be4cce5502d0a12724771fc6daf216",
-      topics: Object.freeze([
-        "0x11c6bf55864ff83827df712625d7a80e5583eef0264921025e7cd22003a21511",
-      ]),
-      data: "0x00000000000000000000000000000000000000000000006825f3137c8b680000",
-      transactionHash: "0xa64516270e1eb41000a74adb1c891406ae431d16e33593934789a0659885cb6d",
-    }),
-    Object.freeze({
-      address: "0x0ef8fa4760db8f5cd4d993f3e3416f30f942d705",
-      topics: Object.freeze([
-        "0x997abd9d07db6cb25b8542e4fe05ddc887fc249d15d5ec7e3089ff385012bd2f",
-      ]),
-      data: "0x000000000000000000000000000000000000000000000000000000000195c0fa",
-      transactionHash: "0xa64516270e1eb41000a74adb1c891406ae431d16e33593934789a0659885cb6d",
-    }),
-  ]),
-});
 
 const sha256Hex = (data: Buffer | string): string =>
   createHash("sha256").update(data).digest("hex");
@@ -319,7 +288,7 @@ export async function extractClaimTouchBindings(
 ): Promise<readonly ClaimTouchBindingRow[]> {
   const traceCall = input.traceCall ?? (input.rpcUrl ? createJsonRpcTraceCallFn(input.rpcUrl) : undefined);
   // Only quarantine via probeObservability when explicitly supplied with zero-log-write proof;
-  // idle/immutable proxy kernels (e.g. Lido Aragon Kernel 0xb8ffc3cd...) emit 0 logs in short
+  // idle/immutable proxy kernels emit 0 logs in short
   // windows and must be bound as normal call-target/log-emitter touches rather than quarantined.
   const probeObs = input.probeObservability;
   const blockTag = `0x${input.anchorBlock.toString(16)}`;
@@ -448,7 +417,7 @@ export async function extractClaimTouchBindings(
           if (req.kind !== "eth-call") continue;
           const reqTo = req.to.toLowerCase();
           const reqData = req.data.toLowerCase();
-          if (reqTo === tokenOutLow && reqData.startsWith("0x70a08231")) continue;
+          if (reqTo === tokenOutLow && reqData.startsWith(ERC20_BALANCE_OF_SEL)) continue;
           const cacheKey = `${reqTo}:${reqData}`;
           let cachedDeps = readCallDepsCache.get(cacheKey);
           if (!cachedDeps) {
@@ -477,12 +446,16 @@ export async function extractClaimTouchBindings(
     }
 
     // 3. Classify each external address into observable touch dependency vs silent untrackable state.
+    const familyScope = familyTouchedScopeForSelector(inst.selector);
     const touches: SqlExtraPoolTouch[] = [];
     const silentExternalTargets: string[] = [];
     for (const depAddr of [...candidateExternalAddrs].sort()) {
       const obs = await checkObservable(depAddr);
       if (obs.observable) {
-        if (productionLogScopeRegistry().knownAssetScopedPools.has(depAddr)) {
+        if (
+          (familyScope?.knownAssetScopedPools.has(depAddr) ?? false) ||
+          productionLogScopeRegistry().knownAssetScopedPools.has(depAddr)
+        ) {
           // Extract underlying reserve asset(s) from staticcall calldata (e.g. Aave V3 `getReserveNormalizedIncome(WETH)`)
           // so unrelated reserve events on Aave/Spark/Compound never false-wake this claim target.
           const extractedAssets = extractScopedAssetWordsFromInputs(
@@ -720,6 +693,8 @@ export const CLAIM_RULE43_MIN_CHANGE_RATIO = 0.25;
 export const CLAIM_RULE43_MAX_SAMPLED_TARGETS = 16;
 export const CLAIM_RULE43_MAX_WITNESS_TXS_PER_CONTRACT = 2;
 
+export type ClaimRule43AggregateStatus = "PASS" | "FAIL" | "INCONCLUSIVE" | "NOT_EXECUTED";
+
 export interface ClaimRule4AuditResult {
   readonly passed: boolean;
   readonly auditedInstances: number;
@@ -728,20 +703,18 @@ export interface ClaimRule4AuditResult {
   readonly trackablePct: number;
   readonly precursorFixtureVerified: boolean;
   readonly failureReasons: readonly string[];
+  readonly rule43Status?: ClaimRule43AggregateStatus;
   readonly causalPrecisionOutcomes?: readonly ClaimRule43ContractOutcome[];
 }
-
-const AAVE_RESERVE_DATA_UPDATED_TOPIC0 =
-  "0x804c9b842b2748a22bb64b345458a3de7a34a0012df29265c1090ceb892ed92e";
 
 /**
  * Independent Claim Gate 4 (Streamlined 3-Rule Architecture matching Swap/Protocol/Credit):
  *   - Rule 4.1 (Completeness / 必达, 0-RPC): direct inflow, outflow Transfer preservation, target event,
- *     every extracted external dependency event (including asset-scoped events), and the Block 26591514 tx 244
- *     eETH LiquidityPool precursor fixture must wake `actionGroupKey`.
+ *     every extracted external dependency event (including asset-scoped events), and every family-declared
+ *     `touched.json` `precursorFixtures` entry must wake `actionGroupKey`.
  *   - Rule 4.2 (Zero Blind Spots & 0ms Structural Scope Invariants / 零盲区, 0-RPC):
  *     quarantine untrackable silent external state (`trackablePct >= 85%`) and reject any unscoped binding
- *     on a known scoped singleton / asset-scoped pool (`KNOWN_SCOPED_SINGLETON_ADDRESSES` / `KNOWN_ASSET_SCOPED_POOL_ADDRESSES`).
+ *     on a declared scoped singleton / asset-scoped pool.
  *   - Rule 4.3 (Causal Precision Replay / 因果变值回放, executed asynchronously via `collectClaimRule43CausalTargets` +
  *     same-block/same-timestamp pre-tx vs post-tx `surplusRead` replay with permanent disk cache).
  */
@@ -754,8 +727,14 @@ export function evaluateClaimRule4(input: {
   readonly poolLogScopes?: PoolLogScopes;
 }): ClaimRule4AuditResult {
   const minTrackablePct = input.minTrackablePct ?? 85;
-  const poolLogScopes = input.poolLogScopes ?? productionPoolLogScopes();
   const selLow = input.selector.toLowerCase();
+  const familyScope = familyTouchedScopeForSelector(selLow);
+  const aggRegistry = productionLogScopeRegistry();
+  const prodScopes = productionPoolLogScopes();
+  const poolLogScopes =
+    input.poolLogScopes && input.poolLogScopes !== prodScopes
+      ? input.poolLogScopes
+      : familyScope?.poolLogScopes ?? prodScopes;
   const touchByKey = new Map(input.touchRows.map((r) => [r.claimInstanceKey, r]));
   const failureReasons: string[] = [];
   const quarantinedKeys: string[] = [];
@@ -770,7 +749,7 @@ export function evaluateClaimRule4(input: {
   });
 
   const padAddr = (addr: string) => `0x000000000000000000000000${addr.replace(/^0x/, "").toLowerCase()}`;
-  const externalSender = "0x1111111111111111111111111111111111111111";
+  const externalSender = SYNTHETIC_PROBE_SENDER;
 
   let auditedInstances = 0;
   let trackableInstances = 0;
@@ -839,7 +818,7 @@ export function evaluateClaimRule4(input: {
         {
           kind: "log",
           address: targetLow,
-          topics: ["0x1c411e9a96e071241c2f21f7726b17ae89e3cab4c78be50e06c903a9fbacbb13"],
+          topics: [SYNTHETIC_CLAIM_TARGET_EVENT_TOPIC0],
           data: "0x",
         },
       ],
@@ -858,8 +837,10 @@ export function evaluateClaimRule4(input: {
       if (
         !isAssetScoped &&
         !isPoolIdScoped &&
-        (productionLogScopeRegistry().knownScopedSingletons.has(depAddr) ||
-          productionLogScopeRegistry().knownAssetScopedPools.has(depAddr))
+        ((familyScope?.knownScopedSingletons.has(depAddr) ?? false) ||
+          (familyScope?.knownAssetScopedPools.has(depAddr) ?? false) ||
+          aggRegistry.knownScopedSingletons.has(depAddr) ||
+          aggRegistry.knownAssetScopedPools.has(depAddr))
       ) {
         failureReasons.push(
           `Rule 4.2 FAIL: known scoped singleton/asset vault ${depAddr} was bound unscoped on ${inst.claimInstanceKey}`,
@@ -868,30 +849,27 @@ export function evaluateClaimRule4(input: {
       }
 
       if (isAssetScoped && (dep.activity?.assets.length ?? 0) > 0) {
-        const assetWord = padAddr(dep.activity!.assets[0]!);
-        const assetScopedCandidates: BlockTouchedObservation[] = [
-          {
-            kind: "log",
-            address: depAddr,
-            topics: [AAVE_RESERVE_DATA_UPDATED_TOPIC0, assetWord],
-            data: "0x",
-          },
-          {
-            kind: "log",
-            address: depAddr,
-            topics: [
-              "0xfa56f7b24f17183d81894d3ac2ee654e3c26388d17a28dbd9549b8114304e1f4",
-              padAddr(externalSender),
-              padAddr(externalSender),
-              assetWord,
-            ],
-            data: "0x",
-          },
-        ];
-        const depHits = evaluateClaimRefreshObservations(indices, assetScopedCandidates, poolLogScopes);
+        const assetAddr = dep.activity!.assets[0]!;
+        const synthLog =
+          familyScope?.syntheticAssetWitnessLog(depAddr, assetAddr) ??
+          aggRegistry.syntheticAssetWitnessLog(depAddr, assetAddr);
+        const assetScopedCandidates: BlockTouchedObservation[] = synthLog
+          ? [
+              {
+                kind: "log",
+                address: synthLog.address,
+                topics: synthLog.topics,
+                data: synthLog.data,
+              },
+            ]
+          : [];
+        const depHits =
+          assetScopedCandidates.length > 0
+            ? evaluateClaimRefreshObservations(indices, assetScopedCandidates, poolLogScopes)
+            : new Set<string>();
         if (!depHits.has(groupKey)) {
           failureReasons.push(
-            `Rule 4.1 FAIL: asset-scoped external dependency ${depAddr} (${dep.activity!.assets[0]}) did not wake ${groupKey}`,
+            `Rule 4.1 FAIL: asset-scoped external dependency ${depAddr} (${assetAddr}) did not wake ${groupKey}`,
           );
         }
         continue;
@@ -903,7 +881,7 @@ export function evaluateClaimRule4(input: {
           {
             kind: "log",
             address: depAddr,
-            topics: ["0x27083892381d3110c0a57f9972882f96387675f848292761d98681f38c2544f0"],
+            topics: [SYNTHETIC_CLAIM_DEP_EVENT_TOPIC0],
             data: "0x",
           },
         ],
@@ -915,96 +893,101 @@ export function evaluateClaimRule4(input: {
     }
   }
 
-  // Rule 4.1e Fixed Block 26591514 tx 244 eETH rebase precursor regression fixture.
+  // Rule 4.1e Declarative family precursor regression fixtures (from family `touched.json`).
   let precursorFixtureVerified = true;
-  const fixture = EETH_REBASE_BLOCK_26591514_TX244_PRECURSOR_FIXTURE;
-  const precursorObs: BlockTouchedObservation[] = fixture.logs.map((l) => ({
-    kind: "log" as const,
-    address: l.address,
-    topics: l.topics,
-    data: l.data,
-    transactionHash: l.transactionHash,
-  }));
-
-  const matchingEethInstances = activeInstances.filter(
-    (inst) =>
-      inst.target.toLowerCase() === fixture.sushiV2EethPair &&
-      inst.tokenOut.toLowerCase() === fixture.eethToken &&
-      !touchByKey.get(inst.claimInstanceKey)?.quarantined,
-  );
-  if (matchingEethInstances.length > 0) {
-    const precursorHits = evaluateClaimRefreshObservations(indices, precursorObs, poolLogScopes);
-    for (const inst of matchingEethInstances) {
-      const groupKey = input.bindings[inst.claimInstanceKey]!.actionGroupKey;
-      if (!precursorHits.has(groupKey)) {
-        precursorFixtureVerified = false;
-        failureReasons.push(
-          `Rule 4.1 FAIL: block 26591514 tx 244 eETH LiquidityPool precursor logs (without tx 245 skim logs) failed to wake ${groupKey}`,
-        );
+  for (const fixture of familyScope?.precursorFixtures ?? []) {
+    const precursorObs: BlockTouchedObservation[] = fixture.logs.map((l) => ({
+      kind: "log" as const,
+      address: l.address,
+      topics: l.topics,
+      data: l.data,
+      ...(l.transactionHash ? { transactionHash: l.transactionHash } : {}),
+    }));
+    const matchingInstances = activeInstances.filter(
+      (inst) =>
+        inst.target.toLowerCase() === fixture.target.toLowerCase() &&
+        inst.tokenOut.toLowerCase() === fixture.tokenOut.toLowerCase() &&
+        !touchByKey.get(inst.claimInstanceKey)?.quarantined,
+    );
+    if (matchingInstances.length > 0) {
+      const precursorHits = evaluateClaimRefreshObservations(indices, precursorObs, poolLogScopes);
+      for (const inst of matchingInstances) {
+        const groupKey = input.bindings[inst.claimInstanceKey]!.actionGroupKey;
+        if (!precursorHits.has(groupKey)) {
+          precursorFixtureVerified = false;
+          failureReasons.push(
+            `Rule 4.1 FAIL: precursor fixture ${fixture.id} logs failed to wake ${groupKey}`,
+          );
+        }
       }
-    }
-  } else if (selLow === "0xbc25cf77") {
-    // Also run the standalone structural precursor check so the index mechanism itself is always verified.
-    const synthKey = "claim-fixture:eeth-rebase-26591514";
-    const synthGroup = `v2-skim:${fixture.sushiV2EethPair}`;
-    const synthIndices = buildClaimRefreshIndicesFromTables({
-      instances: [
-        {
-          claimInstanceKey: synthKey,
-          familyId: "selector-native-0xbc25cf77",
-          chainId: 1,
-          selector: "0xbc25cf77",
-          target: fixture.sushiV2EethPair,
-          poolNamespace: null,
-          poolId: null,
-          tokenOut: fixture.eethToken,
-          observations: 1,
-          witnesses: [],
-        },
-      ],
-      bindings: {
-        [synthKey]: {
-          claimInstanceKey: synthKey,
-          selector: "0xbc25cf77",
-          target: fixture.sushiV2EethPair,
-          tokenOut: fixture.eethToken,
-          programKey: "parameters:" + "0".repeat(64),
-          programId: "v2-skim",
-          programHash: "0".repeat(64),
-          sideKey: "token0",
-          otherTokens: [WETH_LOWER],
-          metadata: { programId: "v2-skim", reserveIndex: 0 },
-          actionGroupKey: synthGroup,
-          anchorBlockHash: "0x" + "0".repeat(64),
-        },
-      },
-      touchBindingsByKey: new Map([
-        [
-          synthKey,
+    } else {
+      const synthKey = `claim-fixture:${fixture.id}`;
+      const synthGroup = `${fixture.syntheticActionGroupPrefix}:${fixture.target.toLowerCase()}`;
+      const synthIndices = buildClaimRefreshIndicesFromTables({
+        instances: [
           {
             claimInstanceKey: synthKey,
-            selector: "0xbc25cf77",
-            target: fixture.sushiV2EethPair,
-            tokenOut: fixture.eethToken,
-            actionGroupKey: synthGroup,
-            touches: [
-              {
-                poolAddress: fixture.etherFiLiquidityPool,
-                activity: { on: ["call-target", "log-emitter"], assets: [] },
-              },
-            ],
-            resourceKeys: [synthGroup, fixture.sushiV2EethPair, fixture.etherFiLiquidityPool],
-            quarantined: false,
+            familyId: `selector-native-${selLow}`,
+            chainId: 1,
+            selector: selLow,
+            target: fixture.target.toLowerCase(),
+            poolNamespace: null,
+            poolId: null,
+            tokenOut: fixture.tokenOut.toLowerCase(),
+            observations: 1,
+            witnesses: [],
           },
         ],
-      ]),
-    });
-    const synthHits = evaluateClaimRefreshObservations(synthIndices, precursorObs, poolLogScopes);
-    if (!synthHits.has(synthGroup)) {
-      precursorFixtureVerified = false;
-      failureReasons.push(
-        `Rule 4.1 FAIL: standalone block 26591514 tx 244 eETH precursor regression fixture failed`,
-      );
+        bindings: {
+          [synthKey]: {
+            claimInstanceKey: synthKey,
+            selector: selLow,
+            target: fixture.target.toLowerCase(),
+            tokenOut: fixture.tokenOut.toLowerCase(),
+            programKey: "parameters:" + "0".repeat(64),
+            programId: fixture.programId,
+            programHash: "0".repeat(64),
+            sideKey: fixture.sideKey,
+            otherTokens: fixture.otherTokens ?? [WETH_LOWER],
+            metadata: { programId: fixture.programId, reserveIndex: 0 },
+            actionGroupKey: synthGroup,
+            anchorBlockHash: "0x" + "0".repeat(64),
+          },
+        },
+        touchBindingsByKey: new Map([
+          [
+            synthKey,
+            {
+              claimInstanceKey: synthKey,
+              selector: selLow,
+              target: fixture.target.toLowerCase(),
+              tokenOut: fixture.tokenOut.toLowerCase(),
+              actionGroupKey: synthGroup,
+              touches: fixture.externalTouches.map((et) => ({
+                poolAddress: et.poolAddress.toLowerCase(),
+                ...(et.poolId !== undefined ? { poolId: et.poolId } : {}),
+                activity: {
+                  on: et.on,
+                  assets: et.assets ?? [],
+                },
+              })),
+              resourceKeys: [
+                synthGroup,
+                fixture.target.toLowerCase(),
+                ...fixture.externalTouches.map((et) => et.poolAddress.toLowerCase()),
+              ],
+              quarantined: false,
+            },
+          ],
+        ]),
+      });
+      const synthHits = evaluateClaimRefreshObservations(synthIndices, precursorObs, poolLogScopes);
+      if (!synthHits.has(synthGroup)) {
+        precursorFixtureVerified = false;
+        failureReasons.push(
+          `Rule 4.1 FAIL: standalone precursor regression fixture ${fixture.id} failed`,
+        );
+      }
     }
   }
 
@@ -1166,24 +1149,60 @@ export function scoreClaimRule43CausalOutcomes(
 export function mergeClaimRule43IntoAuditResult(
   base: ClaimRule4AuditResult,
   outcomes: readonly ClaimRule43ContractOutcome[],
+  options?: { readonly expectedTargetCount?: number },
 ): ClaimRule4AuditResult {
+  const expectedTargetCount = options?.expectedTargetCount ?? 0;
   if (outcomes.length === 0) {
-    return Object.freeze({ ...base, causalPrecisionOutcomes: Object.freeze([]) });
+    if (expectedTargetCount > 0) {
+      const reason = `Rule 4.3 NOT_EXECUTED: ${expectedTargetCount} shared Claim dependency contract(s) required causal replay verification, but 0 outcomes were produced`;
+      const reasons = base.failureReasons.includes(reason)
+        ? base.failureReasons
+        : Object.freeze([...base.failureReasons, reason]);
+      return Object.freeze({
+        ...base,
+        passed: false,
+        rule43Status: "NOT_EXECUTED" as const,
+        failureReasons: reasons,
+        causalPrecisionOutcomes: Object.freeze([]),
+      });
+    }
+    return Object.freeze({
+      ...base,
+      rule43Status: "PASS" as const,
+      causalPrecisionOutcomes: Object.freeze([]),
+    });
   }
   const reasons = [...base.failureReasons];
   let passed = base.passed;
+  let hasFail = false;
+  let hasInconclusive = false;
   for (const o of outcomes) {
-    const isFail = o.status ? o.status === "FAIL" : !o.passed;
-    if (!isFail) continue;
+    const status: Rule43OutcomeStatus = o.status ?? (o.passed ? "PASS" : "FAIL");
+    if (status === "PASS") continue;
     passed = false;
-    const reason =
-      o.failureReason ??
-      `Rule 4.3 FAIL (CAUSAL_TOUCH_NO_OP_FANOUT): unscoped shared contract ${o.contractAddress} woke ${o.totalTargets} claim targets in ${o.selector}, but only ${o.changedTargets}/${o.evaluatedTargets} (${((o.changeRatio ?? 0) * 100).toFixed(1)}%) sampled indirect targets changed surplus/read state across ${o.sampledTxCount} tx(s) (tx=${o.bestTxHash?.slice(0, 14) ?? "n/a"}...)`;
-    if (!reasons.includes(reason)) reasons.push(reason);
+    if (status === "FAIL") {
+      hasFail = true;
+      const reason =
+        o.failureReason ??
+        `Rule 4.3 FAIL (CAUSAL_TOUCH_NO_OP_FANOUT): unscoped shared contract ${o.contractAddress} woke ${o.totalTargets} claim targets in ${o.selector}, but only ${o.changedTargets}/${o.evaluatedTargets} (${((o.changeRatio ?? 0) * 100).toFixed(1)}%) sampled indirect targets changed surplus/read state across ${o.sampledTxCount} tx(s) (tx=${o.bestTxHash?.slice(0, 14) ?? "n/a"}...)`;
+      if (!reasons.includes(reason)) reasons.push(reason);
+    } else {
+      hasInconclusive = true;
+      const reason =
+        o.failureReason ??
+        `Rule 4.3 INCONCLUSIVE: unscoped shared contract ${o.contractAddress} (${o.totalTargets} claim targets in ${o.selector}) could not complete causal replay verification (evaluated=${o.evaluatedTargets}, sampledTxs=${o.sampledTxCount}); fail-closed until causal proof passes`;
+      if (!reasons.includes(reason)) reasons.push(reason);
+    }
   }
+  const rule43Status: ClaimRule43AggregateStatus = hasFail
+    ? "FAIL"
+    : hasInconclusive
+      ? "INCONCLUSIVE"
+      : "PASS";
   return Object.freeze({
     ...base,
-    passed,
+    passed: passed && rule43Status === "PASS",
+    rule43Status,
     failureReasons: Object.freeze(reasons),
     causalPrecisionOutcomes: Object.freeze([...outcomes]),
   });

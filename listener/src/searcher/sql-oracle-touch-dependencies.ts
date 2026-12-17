@@ -7,6 +7,7 @@ import type {
   SelectorOracleGetterCallSpec,
   SelectorOracleTouchDeclaration,
   SelectorOracleTouchProbe,
+  SelectorRouteCalldataDecoder,
 } from "./venues/selector-native-definition.js";
 
 const abi = AbiCoder.defaultAbiCoder();
@@ -14,23 +15,72 @@ const ADDRESS_RE = /^0x[0-9a-f]{40}$/i;
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 const NATIVE_SENTINEL = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const WETH_LOWER = ADDR.WETH.toLowerCase();
-const DECIMALS_SEL = "0x313ce567";
+const DECIMALS_SEL = FunctionFragment.from("function decimals() view returns (uint8)").selector.toLowerCase();
 
-const UNIV3_EXACT_INPUT_02_IFACE = new Interface([
-  "function exactInput((bytes path, address recipient, uint256 amountIn, uint256 amountOutMinimum))",
-]);
-const UNIV3_EXACT_INPUT_V1_IFACE = new Interface([
-  "function exactInput((bytes path, address recipient, uint256 deadline, uint256 amountIn, uint256 amountOutMinimum))",
-]);
-const BALANCER_SWAP_IFACE = new Interface([
-  "function swap((bytes32 poolId, uint8 kind, address assetIn, address assetOut, uint256 amount, bytes userData), (address sender, bool fromInternalBalance, address recipient, bool toInternalBalance), uint256 limit, uint256 deadline)",
-]);
-const BALANCER_BATCH_SWAP_IFACE = new Interface([
-  "function batchSwap(uint8 kind, (bytes32 poolId, uint256 assetInIndex, uint256 assetOutIndex, uint256 amount, bytes userData)[] swaps, address[] assets, (address sender, bool fromInternalBalance, address recipient, bool toInternalBalance) funds, int256[] limits, uint256 deadline)",
-]);
-const UNIV2_SWAP_IFACE = new Interface([
-  "function swapExactTokensForTokens(uint256 amountIn, uint256 amountOutMin, address[] path, address to, uint256 deadline)",
-]);
+/**
+ * Classifies whether an RPC error represents a deterministic EVM execution revert
+ * (e.g. calling an optional getter that does not exist on a contract) as opposed to
+ * a transient RPC / HTTP / 429 / timeout / network / node error.
+ *
+ * Non-revert RPC errors MUST fail closed and NEVER be swallowed into `null` or cached.
+ */
+export function isEvmExecutionRevertError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as Record<string, unknown>;
+  const code = e.code;
+  const rpcCode =
+    typeof e.rpcCode === "number"
+      ? e.rpcCode
+      : typeof (e.error as Record<string, unknown> | undefined)?.code === "number"
+        ? ((e.error as Record<string, unknown>).code as number)
+        : typeof code === "number"
+          ? code
+          : undefined;
+  const msg = String(
+    e.shortMessage ??
+      e.reason ??
+      (e.error as Record<string, unknown> | undefined)?.message ??
+      e.message ??
+      "",
+  ).toLowerCase();
+  const isTransportFailure =
+    msg.includes("429") ||
+    msg.includes("rate limit") ||
+    msg.includes("too many requests") ||
+    msg.includes("timeout") ||
+    msg.includes("timed out") ||
+    msg.includes("econnreset") ||
+    msg.includes("econnrefused") ||
+    msg.includes("etimedout") ||
+    msg.includes("enotfound") ||
+    msg.includes("socket hang up") ||
+    msg.includes("fetch failed") ||
+    msg.includes("network error") ||
+    msg.includes("http 5") ||
+    msg.includes("http 4") ||
+    msg.includes("bad gateway") ||
+    msg.includes("service unavailable") ||
+    msg.includes("header not found") ||
+    msg.includes("missing trie node") ||
+    msg.includes("internal error") ||
+    rpcCode === -32603 ||
+    rpcCode === -32005 ||
+    rpcCode === -32002;
+  if (isTransportFailure) return false;
+  if (e.evmRevert === true) return true;
+  if (code === "CALL_EXCEPTION") return true;
+  if (rpcCode === 3) return true;
+  return (
+    msg.includes("execution reverted") ||
+    msg.includes("vm execution error") ||
+    msg.includes("invalid opcode") ||
+    msg.includes("out of gas") ||
+    msg.includes("stack underflow") ||
+    msg.includes("stack overflow") ||
+    msg.includes("invalid jump") ||
+    msg.includes("revert")
+  );
+}
 
 function validAddr(raw: string | null | undefined): string | null {
   if (!raw || !ADDRESS_RE.test(raw)) return null;
@@ -91,7 +141,7 @@ function decodeLeadingAddressArray(payloadHexNoSelector: string): string[] | nul
   }
 }
 
-function collectTraceStatefulTargets(
+export function collectTraceStatefulTargets(
   frame: unknown,
   excluded: ReadonlySet<string>,
   statelessRouters: ReadonlySet<string>,
@@ -141,6 +191,18 @@ function resolveCallTarget(to: string | undefined, vars: EdgeVars, defaultTarget
   return validAddr(raw);
 }
 
+const fragmentCache = new Map<string, { readonly fn: FunctionFragment; readonly iface: Interface; readonly selector: string }>();
+
+function compiledFunction(sig: string): { readonly fn: FunctionFragment; readonly iface: Interface; readonly selector: string } {
+  let hit = fragmentCache.get(sig);
+  if (!hit) {
+    const fn = FunctionFragment.from(sig);
+    hit = { fn, iface: new Interface([fn]), selector: fn.selector.toLowerCase() };
+    fragmentCache.set(sig, hit);
+  }
+  return hit;
+}
+
 function encodeCallSpec(spec: SelectorOracleGetterCallSpec, vars: EdgeVars): string {
   if (spec.selector !== undefined) {
     const sel = spec.selector.toLowerCase();
@@ -149,22 +211,45 @@ function encodeCallSpec(spec: SelectorOracleGetterCallSpec, vars: EdgeVars): str
     const types = values.map(v => (typeof v === "bigint" ? "uint256" : "address"));
     return sel + abi.encode(types, values).slice(2);
   }
-  const fn = FunctionFragment.from(spec.call!);
+  const { fn, iface } = compiledFunction(spec.call!);
   const values = (spec.args ?? []).map(a => resolveArgValue(a, vars));
-  const iface = new Interface([fn]);
   return iface.encodeFunctionData(fn.name, values);
 }
 
 function encodeSignatureCall(sig: string, values: readonly unknown[]): string {
-  const fn = FunctionFragment.from(sig);
-  const iface = new Interface([fn]);
+  const { fn, iface } = compiledFunction(sig);
   return iface.encodeFunctionData(fn.name, values);
 }
 
-/** Unified runtime resolver for any SQL selector declaring `oracle.json`
- * (`SelectorOracleTouchDeclaration`). Evaluates declarative getter trees,
- * sub-oracle registries, swap-route descriptors, and optional anchored
- * `callTracer` probes to bind external oracle & underlying pool `touched` keys. */
+function walkDecodedPath(root: unknown, segments: readonly (number | string)[]): unknown {
+  let cur: unknown = root;
+  for (const seg of segments) {
+    if (cur == null || typeof cur !== "object") return undefined;
+    cur = (cur as Record<string | number, unknown>)[seg];
+  }
+  return cur;
+}
+
+function decoderMatchesSelector(dec: SelectorRouteCalldataDecoder, sel: string): boolean {
+  switch (dec.kind) {
+    case "delegate-pair":
+    case "fixed-word-addresses":
+    case "word-address":
+      return dec.selectors.some((s) => s.toLowerCase() === sel);
+    case "packed-bytes-hop-lookup":
+    case "abi-bytes32-pool-ids":
+      return compiledFunction(dec.signature).selector === sel;
+    case "abi-address-path-lookup":
+      if (dec.signature !== undefined) return compiledFunction(dec.signature).selector === sel;
+      return dec.selectors?.some((s) => s.toLowerCase() === sel) === true;
+  }
+}
+
+/** Unified 100% protocol-agnostic runtime resolver for any SQL selector declaring
+ * `touched.json` probes (`SelectorOracleTouchDeclaration`). Evaluates declarative getter
+ * trees, sub-oracle registries, generic `routeDecoders`, and optional anchored `callTracer`
+ * probes. Distinguishes EVM execution reverts (graceful `null`) from transient RPC/HTTP/429
+ * errors (fail-closed rethrow with zero cache poisoning). */
 export async function resolveSqlOracleTouchDependencies(input: {
   readonly edges: readonly Pick<SqlPriceEdge, "candidateInstanceKey" | "selector" | "poolAddress" | "tokenIn" | "tokenOut">[];
   readonly declarationsBySelector: ReadonlyMap<string, SelectorOracleTouchDeclaration>;
@@ -197,7 +282,10 @@ export async function resolveSqlOracleTouchDependencies(input: {
       pending = input.call(to, data).then(
         res => (typeof res === "string" ? res.toLowerCase() : null),
         err => {
-          if (input.signal?.aborted) throw err;
+          if (input.signal?.aborted || !isEvmExecutionRevertError(err)) {
+            callMemo.delete(key);
+            throw err;
+          }
           return null;
         },
       );
@@ -213,7 +301,10 @@ export async function resolveSqlOracleTouchDependencies(input: {
     let pending = traceMemo.get(key);
     if (!pending) {
       pending = input.traceCall(to, data, from).catch(err => {
-        if (input.signal?.aborted) throw err;
+        if (input.signal?.aborted || !isEvmExecutionRevertError(err)) {
+          traceMemo.delete(key);
+          throw err;
+        }
         return null;
       });
       traceMemo.set(key, pending);
@@ -279,8 +370,7 @@ export async function resolveSqlOracleTouchDependencies(input: {
       const oracleAddr = decodeReturnAddress(await safeCall(vars.pool, encodeSignatureCall(probe.oracleCall, [])));
       if (!oracleAddr) return;
       if (!stateless.has(oracleAddr)) add({ poolAddress: oracleAddr });
-      const subFrag = FunctionFragment.from(probe.subOracleCall);
-      const subIface = new Interface([subFrag]);
+      const { fn: subFrag, iface: subIface } = compiledFunction(probe.subOracleCall);
       const aggCalldata = probe.aggregatorCall ? encodeSignatureCall(probe.aggregatorCall, []) : null;
       const visitedTokens = new Set<string>();
       const excludedTokens = new Set<string>([vars.tokenIn, vars.tokenOut, WETH_LOWER]);
@@ -350,129 +440,152 @@ export async function resolveSqlOracleTouchDependencies(input: {
       const { router, data } = swapInfo;
       const sel = data.slice(0, 10);
       const payload = data.slice(10);
-      const hasSel = (list: readonly string[] | undefined) => list?.some(s => s.toLowerCase() === sel) === true;
 
-      if (hasSel(probe.delegateSelectors) && payload.length >= 128) {
-        const delIn = decodePaddedWordAddress(payload.slice(0, 64));
-        const delOut = decodePaddedWordAddress(payload.slice(64, 128));
-        if (!stateless.has(router)) add({ poolAddress: router });
-        if (delIn && delOut) {
-          const delDecl = input.declarationsBySelector.get(sel) ?? decl;
-          await resolveEdgeWithDeclaration(delDecl, { pool: router, tokenIn: delIn, tokenOut: delOut }, visitedPairs, add);
-        }
-        return;
-      }
+      for (const dec of probe.routeDecoders) {
+        if (!decoderMatchesSelector(dec, sel)) continue;
 
-      if (hasSel(probe.uniV3ExactInputSelectors) && probe.factoryCall && probe.v3GetPoolCall) {
-        let pathHex: string | undefined;
-        try {
-          const [params] = (sel === "0xb858183f" ? UNIV3_EXACT_INPUT_02_IFACE : UNIV3_EXACT_INPUT_V1_IFACE)
-            .decodeFunctionData("exactInput", data) as unknown as [{ path: string }];
-          pathHex = params.path;
-        } catch { /* ignore */ }
-        if (pathHex) {
-          const clean = pathHex.startsWith("0x") ? pathHex.slice(2) : pathHex;
-          const factory = decodeReturnAddress(await safeCall(router, encodeSignatureCall(probe.factoryCall, [])));
-          if (factory && clean.length >= 86) {
-            for (let offset = 0; offset + 86 <= clean.length; offset += 46) {
-              const tokenA = validAddr("0x" + clean.slice(offset, offset + 40));
-              const fee = Number.parseInt(clean.slice(offset + 40, offset + 46), 16);
-              const tokenB = validAddr("0x" + clean.slice(offset + 46, offset + 86));
-              if (!tokenA || !tokenB || !Number.isFinite(fee)) break;
-              const v3Pool = decodeReturnAddress(await safeCall(factory, encodeSignatureCall(probe.v3GetPoolCall, [tokenA, tokenB, fee])));
-              if (v3Pool) add({ poolAddress: v3Pool });
-            }
-            return;
+        if (dec.kind === "delegate-pair") {
+          if (payload.length < 128) return;
+          const delIn = decodePaddedWordAddress(payload.slice(0, 64));
+          const delOut = decodePaddedWordAddress(payload.slice(64, 128));
+          if (!stateless.has(router)) add({ poolAddress: router });
+          if (delIn && delOut) {
+            const delDecl = input.declarationsBySelector.get(sel) ?? decl;
+            await resolveEdgeWithDeclaration(delDecl, { pool: router, tokenIn: delIn, tokenOut: delOut }, visitedPairs, add);
           }
+          return;
         }
-      }
 
-      if (hasSel(probe.curveRouteSelectors) && payload.length >= 11 * 64) {
-        for (let idx = 1; idx < 11; idx += 2) {
-          const routePool = decodePaddedWordAddress(payload.slice(idx * 64, (idx + 1) * 64));
-          if (routePool) add({ poolAddress: routePool }, true);
-        }
-        if (payload.length >= 43 * 64) {
-          for (let idx = 38; idx < 43; idx++) {
-            const extraPool = decodePaddedWordAddress(payload.slice(idx * 64, (idx + 1) * 64));
-            if (extraPool) add({ poolAddress: extraPool }, true);
-          }
-        }
-        return;
-      }
-
-      if (hasSel(probe.balancerVaultSwapSelectors)) {
-        try {
-          const poolIds: string[] = [];
-          if (sel === "0x945bcec9") {
-            const [, swaps] = BALANCER_BATCH_SWAP_IFACE.decodeFunctionData("batchSwap", data) as unknown as [
-              number,
-              readonly { poolId: string }[],
-            ];
-            for (const s of swaps) poolIds.push(s.poolId.toLowerCase());
-          } else {
-            const [singleSwap] = BALANCER_SWAP_IFACE.decodeFunctionData("swap", data) as unknown as [{ poolId: string }];
-            poolIds.push(singleSwap.poolId.toLowerCase());
-          }
-          for (const poolId of poolIds) {
-            add({ poolAddress: router, poolId, activity: { on: ["pool-id-event"], assets: [] } });
-            const poolAddr = validAddr(poolId.slice(0, 42));
-            if (poolAddr) add({ poolAddress: poolAddr }, true);
-          }
-          if (poolIds.length > 0) return;
-        } catch { /* fall through */ }
-      }
-
-      if (hasSel(probe.pendleSwapSelectors) && payload.length >= 128) {
-        const pendleMarket = decodePaddedWordAddress(payload.slice(64, 128));
-        if (pendleMarket) add({ poolAddress: pendleMarket }, true);
-        if (!stateless.has(router)) add({ poolAddress: router });
-        return;
-      }
-
-      if (hasSel(probe.uniV2PathSelectors)) {
-        let path: string[] | null = null;
-        if (sel === "0x38ed1739") {
+        if (dec.kind === "packed-bytes-hop-lookup") {
+          let pathHex: string | undefined;
           try {
-            const decoded = UNIV2_SWAP_IFACE.decodeFunctionData("swapExactTokensForTokens", data) as unknown as [bigint, bigint, string[]];
-            path = decoded[2];
+            const { fn, iface } = compiledFunction(dec.signature);
+            const decoded = iface.decodeFunctionData(fn, data);
+            const rawVal = walkDecodedPath(decoded, dec.argPath);
+            if (typeof rawVal === "string") pathHex = rawVal;
           } catch { /* ignore */ }
-        } else {
-          path = decodeLeadingAddressArray(payload);
+          if (pathHex) {
+            const clean = pathHex.startsWith("0x") ? pathHex.slice(2) : pathHex;
+            const factory = decodeReturnAddress(await safeCall(router, encodeSignatureCall(dec.factoryCall, [])));
+            const strideHex = dec.strideBytes * 2;
+            const hopHex = (dec.strideBytes + 20) * 2;
+            const feeStartHex = dec.feeOffsetBytes * 2;
+            const feeEndHex = (dec.feeOffsetBytes + dec.feeWidthBytes) * 2;
+            if (factory && clean.length >= hopHex) {
+              for (let offset = 0; offset + hopHex <= clean.length; offset += strideHex) {
+                const tokenA = validAddr("0x" + clean.slice(offset, offset + 40));
+                const fee = Number.parseInt(clean.slice(offset + feeStartHex, offset + feeEndHex), 16);
+                const tokenB = validAddr("0x" + clean.slice(offset + strideHex, offset + strideHex + 40));
+                if (!tokenA || !tokenB || !Number.isFinite(fee)) break;
+                const pool = decodeReturnAddress(await safeCall(factory, encodeSignatureCall(dec.poolLookupCall, [tokenA, tokenB, fee])));
+                if (pool) add({ poolAddress: pool });
+              }
+              return;
+            }
+          }
+          continue;
         }
-        let resolvedPairs = false;
-        if (path && probe.factoryCall && probe.v2GetPairCall) {
-          const factory = decodeReturnAddress(await safeCall(router, encodeSignatureCall(probe.factoryCall, [])));
-          if (factory) {
-            for (let i = 0; i + 1 < path.length; i++) {
-              const a = validAddr(path[i]);
-              const b = validAddr(path[i + 1]);
-              if (!a || !b) continue;
-              const pair = decodeReturnAddress(await safeCall(factory, encodeSignatureCall(probe.v2GetPairCall, [a, b])));
-              if (pair) {
-                add({ poolAddress: pair });
-                resolvedPairs = true;
+
+        if (dec.kind === "fixed-word-addresses") {
+          const maxReq = Math.max(...dec.wordIndices);
+          if (payload.length < (maxReq + 1) * 64) continue;
+          for (const idx of dec.wordIndices) {
+            const routePool = decodePaddedWordAddress(payload.slice(idx * 64, (idx + 1) * 64));
+            if (routePool) add({ poolAddress: routePool }, true);
+          }
+          if (dec.optionalWordIndices?.length) {
+            const maxOpt = Math.max(...dec.optionalWordIndices);
+            if (payload.length >= (maxOpt + 1) * 64) {
+              for (const idx of dec.optionalWordIndices) {
+                const extraPool = decodePaddedWordAddress(payload.slice(idx * 64, (idx + 1) * 64));
+                if (extraPool) add({ poolAddress: extraPool }, true);
               }
             }
           }
+          return;
         }
-        if (!stateless.has(router)) add({ poolAddress: router });
-        else if (!resolvedPairs && path) {
-          for (const p of path) {
-            const addr = validAddr(p);
-            if (addr && addr !== vars.tokenIn && addr !== vars.tokenOut && addr !== WETH_LOWER) add({ poolAddress: addr });
-          }
-        }
-        return;
-      }
 
-      if (hasSel(probe.firstWordPoolSelectors) && payload.length >= 64) {
-        const firstWordAddr = decodePaddedWordAddress(payload.slice(0, 64));
-        if (firstWordAddr && firstWordAddr !== vars.tokenIn && firstWordAddr !== vars.tokenOut && firstWordAddr !== vars.pool) {
-          add({ poolAddress: firstWordAddr }, true);
+        if (dec.kind === "abi-bytes32-pool-ids") {
+          try {
+            const { fn, iface } = compiledFunction(dec.signature);
+            const decoded = iface.decodeFunctionData(fn, data);
+            const poolIds: string[] = [];
+            if (dec.fieldPath) {
+              const v = walkDecodedPath(decoded, dec.fieldPath);
+              if (typeof v === "string" && /^0x[0-9a-f]{64}$/i.test(v)) poolIds.push(v.toLowerCase());
+            } else if (dec.arrayPath && dec.itemField) {
+              const arr = walkDecodedPath(decoded, dec.arrayPath);
+              if (Array.isArray(arr)) {
+                for (const item of arr) {
+                  const v = item && typeof item === "object" ? (item as Record<string, unknown>)[dec.itemField] : undefined;
+                  if (typeof v === "string" && /^0x[0-9a-f]{64}$/i.test(v)) poolIds.push(v.toLowerCase());
+                }
+              }
+            }
+            for (const poolId of poolIds) {
+              if (dec.bindRouterPoolId !== false) {
+                add({ poolAddress: router, poolId, activity: { on: ["pool-id-event"], assets: [] } });
+              }
+              if (dec.extractLeadingAddress) {
+                const poolAddr = validAddr(poolId.slice(0, 42));
+                if (poolAddr) add({ poolAddress: poolAddr }, true);
+              }
+            }
+            if (poolIds.length > 0) return;
+          } catch { /* fall through */ }
+          continue;
         }
-        if (!stateless.has(router)) add({ poolAddress: router }, true);
-        return;
+
+        if (dec.kind === "abi-address-path-lookup") {
+          let pathAddrs: string[] | null = null;
+          if (dec.signature !== undefined && dec.pathArgIndex !== undefined) {
+            try {
+              const { fn, iface } = compiledFunction(dec.signature);
+              const decoded = iface.decodeFunctionData(fn, data);
+              const arr = decoded[dec.pathArgIndex];
+              if (Array.isArray(arr)) pathAddrs = arr.map((x) => String(x));
+            } catch { /* ignore */ }
+          } else if (dec.leadingAddressArray) {
+            pathAddrs = decodeLeadingAddressArray(payload);
+          }
+          let resolvedPairs = false;
+          if (pathAddrs && dec.factoryCall && dec.pairLookupCall) {
+            const factory = decodeReturnAddress(await safeCall(router, encodeSignatureCall(dec.factoryCall, [])));
+            if (factory) {
+              for (let i = 0; i + 1 < pathAddrs.length; i++) {
+                const a = validAddr(pathAddrs[i]);
+                const b = validAddr(pathAddrs[i + 1]);
+                if (!a || !b) continue;
+                const pair = decodeReturnAddress(await safeCall(factory, encodeSignatureCall(dec.pairLookupCall, [a, b])));
+                if (pair) {
+                  add({ poolAddress: pair });
+                  resolvedPairs = true;
+                }
+              }
+            }
+          }
+          if (!stateless.has(router)) add({ poolAddress: router });
+          else if (!resolvedPairs && pathAddrs) {
+            for (const p of pathAddrs) {
+              const addr = validAddr(p);
+              if (addr && addr !== vars.tokenIn && addr !== vars.tokenOut && addr !== WETH_LOWER) add({ poolAddress: addr });
+            }
+          }
+          return;
+        }
+
+        if (dec.kind === "word-address") {
+          if (payload.length < (dec.wordIndex + 1) * 64) continue;
+          const wordAddr = decodePaddedWordAddress(payload.slice(dec.wordIndex * 64, (dec.wordIndex + 1) * 64));
+          if (wordAddr) {
+            const skip =
+              dec.excludeEdgeAddresses === true &&
+              (wordAddr === vars.tokenIn || wordAddr === vars.tokenOut || wordAddr === vars.pool);
+            if (!skip) add({ poolAddress: wordAddr }, true);
+          }
+          if (!stateless.has(router)) add({ poolAddress: router }, dec.excludeEdgeAddresses === true);
+          return;
+        }
       }
 
       if (!stateless.has(router)) {
@@ -536,216 +649,6 @@ export async function resolveSqlOracleTouchDependencies(input: {
       await resolveEdgeWithDeclaration(decl, { pool: primaryPool, tokenIn: tIn, tokenOut: tOut }, new Set(), add);
       if (collected.length > 0) {
         results.set(edge.candidateInstanceKey, Object.freeze(collected));
-      }
-    }
-  });
-
-  await Promise.all(workers);
-  return results;
-}
-
-const UNISWAP_V4_POOL_MANAGER = "0x000000000004444c5dc75cb358380d2e3de08a90";
-const UNISWAP_V4_BEFORE_SWAP_RETURNS_DELTA_BIT = 0x0008;
-const UNISWAP_V4_STUB_CODE = "0x60406000f3";
-const UNISWAP_V4_HOOK_TRACE_BALANCE = "0xde0b6b3a7640000";
-const UNISWAP_V4_HOOK_TRACE_GAS = "0x100000";
-const UNISWAP_V4_PROBE_SENDER = "0x1111111111111111111111111111111111111111";
-const UNISWAP_V4_MIN_SQRT_PRICE_LIMIT = 4295128740n;
-const UNISWAP_V4_MAX_SQRT_PRICE_LIMIT = 1461446703485210103287273052203988822378723970341n;
-const UNISWAP_V4_BEFORE_SWAP_IFACE = new Interface([
-  "function beforeSwap(address sender, (address currency0, address currency1, uint24 fee, int24 tickSpacing, address hooks) key, (bool zeroForOne, int256 amountSpecified, uint160 sqrtPriceLimitX96) params, bytes hookData)",
-]);
-
-interface V4HookPoolKeyObserved {
-  readonly currency0: string;
-  readonly currency1: string;
-  readonly fee: number;
-  readonly tickSpacing: number;
-  readonly hooks: string;
-}
-
-function readObservedV4PoolKey(
-  edge: Pick<SqlPriceEdge, "selector" | "poolAddress" | "executionParamEvidence">,
-): V4HookPoolKeyObserved | null {
-  if (edge.selector.toLowerCase() !== "0x48c89491") return null;
-  if (edge.poolAddress.toLowerCase() !== UNISWAP_V4_POOL_MANAGER) return null;
-  const ev = edge.executionParamEvidence;
-  if (!ev || ev.consensus !== "uniform" || !Array.isArray(ev.recipes)) return null;
-  let currency0: string | undefined;
-  let currency1: string | undefined;
-  let feeStr: string | undefined;
-  let tickSpacingStr: string | undefined;
-  let hooks: string | undefined;
-  for (const recipe of ev.recipes) {
-    for (const obs of recipe.observed) {
-      if (typeof obs.value !== "string") continue;
-      if (obs.key === "descriptor.poolKey.currency0") currency0 = obs.value.toLowerCase();
-      else if (obs.key === "descriptor.poolKey.currency1") currency1 = obs.value.toLowerCase();
-      else if (obs.key === "descriptor.poolKey.fee") feeStr = obs.value;
-      else if (obs.key === "descriptor.poolKey.tickSpacing") tickSpacingStr = obs.value;
-      else if (obs.key === "descriptor.poolKey.hooks") hooks = obs.value.toLowerCase();
-    }
-  }
-  if (!currency0 || !currency1 || !hooks || feeStr === undefined || tickSpacingStr === undefined) return null;
-  if (!ADDRESS_RE.test(currency0) || !ADDRESS_RE.test(currency1) || !ADDRESS_RE.test(hooks)) return null;
-  if (hooks === ZERO_ADDRESS) return null;
-  const fee = Number(feeStr);
-  const tickSpacing = Number(tickSpacingStr);
-  if (!Number.isSafeInteger(fee) || !Number.isSafeInteger(tickSpacing)) return null;
-  return { currency0, currency1, fee, tickSpacing, hooks };
-}
-
-/**
- * Startup-only event-driven dependency discovery for dedicated Uniswap V4
- * custom-curve / aggregator hooks (`BEFORE_SWAP_RETURNS_DELTA`, `fee == 0`,
- * `tickSpacing == 1`, low fan-out `<= maxEdgesPerHook`).
- *
- * Traces `beforeSwap` once per unique dedicated hook with a stubbed
- * `PoolManager` so V4-to-V3 liquidity routing hooks reveal the underlying V3/AMM
- * pools they quote and swap against. Binds those pools via `sqlExtraPoolTouches`
- * (`on: ["call-target", "log-emitter"]`), keeping refresh 100% event-driven
- * (never `each-block`) while strictly guarding against high-fanout singleton hooks.
- */
-export async function resolveUniswapV4CustomHookTouchDependencies(input: {
-  readonly edges: readonly Pick<
-    SqlPriceEdge,
-    "candidateInstanceKey" | "selector" | "poolAddress" | "tokenIn" | "tokenOut" | "hookData" | "executionParamEvidence"
-  >[];
-  readonly traceCall: (
-    to: string,
-    data: string,
-    from: string,
-    options?: { readonly gas?: string; readonly stateOverrides?: Record<string, unknown> },
-  ) => Promise<unknown>;
-  readonly signal?: AbortSignal;
-  readonly concurrency?: number;
-  readonly maxEdgesPerHook?: number;
-  readonly maxUnderlyingTargetsPerHook?: number;
-}): Promise<ReadonlyMap<string, readonly SqlExtraPoolTouch[]>> {
-  const maxEdgesPerHook = input.maxEdgesPerHook ?? 16;
-  const maxTargets = input.maxUnderlyingTargetsPerHook ?? 16;
-
-  // Count ALL V4 edges per non-zero hook address first to enforce the fan-out guard.
-  const hookEdgeCounts = new Map<string, number>();
-  const parsedByEdge = new Map<
-    string,
-    {
-      readonly edge: (typeof input.edges)[number];
-      readonly key: V4HookPoolKeyObserved;
-    }
-  >();
-  for (const edge of input.edges) {
-    const key = readObservedV4PoolKey(edge);
-    if (!key) continue;
-    hookEdgeCounts.set(key.hooks, (hookEdgeCounts.get(key.hooks) ?? 0) + 1);
-    parsedByEdge.set(edge.candidateInstanceKey, { edge, key });
-  }
-  if (parsedByEdge.size === 0) return new Map();
-
-  // Select only dedicated custom-curve hooks (`BEFORE_SWAP_RETURNS_DELTA`, fee=0, tickSpacing=1, low fan-out).
-  type ProbeGroup = {
-    readonly probeKey: string;
-    readonly poolKey: V4HookPoolKeyObserved;
-    readonly hookData: string;
-    readonly edgeIds: string[];
-  };
-  const groups = new Map<string, ProbeGroup>();
-  for (const [edgeId, { edge, key }] of parsedByEdge) {
-    const count = hookEdgeCounts.get(key.hooks) ?? 0;
-    if (count > maxEdgesPerHook) continue;
-    const low14 = Number.parseInt(key.hooks.slice(-4), 16) & 0x3fff;
-    if ((low14 & UNISWAP_V4_BEFORE_SWAP_RETURNS_DELTA_BIT) === 0) continue;
-    if (key.fee !== 0 || key.tickSpacing !== 1) continue;
-    const hookData = typeof edge.hookData === "string" && /^0x(?:[0-9a-f]{2})*$/i.test(edge.hookData)
-      ? edge.hookData.toLowerCase()
-      : "0x";
-    const probeKey = `${key.hooks}:${key.currency0}:${key.currency1}:${key.fee}:${key.tickSpacing}:${hookData}`;
-    let group = groups.get(probeKey);
-    if (!group) {
-      group = { probeKey, poolKey: key, hookData, edgeIds: [] };
-      groups.set(probeKey, group);
-    }
-    group.edgeIds.push(edgeId);
-  }
-  if (groups.size === 0) return new Map();
-
-  const groupList = [...groups.values()];
-  const results = new Map<string, readonly SqlExtraPoolTouch[]>();
-  const workerCount = Math.max(1, Math.min(input.concurrency ?? 16, groupList.length));
-  let cursor = 0;
-
-  const workers = Array.from({ length: workerCount }, async () => {
-    for (;;) {
-      input.signal?.throwIfAborted();
-      const idx = cursor++;
-      if (idx >= groupList.length) return;
-      const group = groupList[idx]!;
-      const { poolKey, hookData } = group;
-      const excluded = new Set<string>([
-        UNISWAP_V4_POOL_MANAGER,
-        poolKey.hooks,
-        poolKey.currency0,
-        poolKey.currency1,
-        WETH_LOWER,
-        ZERO_ADDRESS,
-        NATIVE_SENTINEL,
-      ]);
-      const stateless = new Set<string>();
-      const discoveredTargets = new Set<string>();
-
-      const stateOverrides: Record<string, unknown> = {
-        [UNISWAP_V4_POOL_MANAGER]: { code: UNISWAP_V4_STUB_CODE },
-        [poolKey.hooks]: { balance: UNISWAP_V4_HOOK_TRACE_BALANCE },
-      };
-
-      const runDirection = async (zeroForOne: boolean): Promise<void> => {
-        input.signal?.throwIfAborted();
-        const data = UNISWAP_V4_BEFORE_SWAP_IFACE.encodeFunctionData("beforeSwap", [
-          UNISWAP_V4_PROBE_SENDER,
-          [poolKey.currency0, poolKey.currency1, poolKey.fee, poolKey.tickSpacing, poolKey.hooks],
-          [
-            zeroForOne,
-            -10_000_000_000_000_000n,
-            zeroForOne ? UNISWAP_V4_MIN_SQRT_PRICE_LIMIT : UNISWAP_V4_MAX_SQRT_PRICE_LIMIT,
-          ],
-          hookData,
-        ]);
-        let trace: unknown;
-        try {
-          trace = await input.traceCall(poolKey.hooks, data, UNISWAP_V4_POOL_MANAGER, {
-            gas: UNISWAP_V4_HOOK_TRACE_GAS,
-            stateOverrides,
-          });
-        } catch (err) {
-          if (input.signal?.aborted) throw err;
-          return;
-        }
-        if (!trace) return;
-        collectTraceStatefulTargets(trace, excluded, stateless, (touch) => {
-          if (discoveredTargets.size < maxTargets) {
-            discoveredTargets.add(touch.poolAddress.toLowerCase());
-          }
-        });
-      };
-
-      await runDirection(true);
-      if (discoveredTargets.size === 0) {
-        await runDirection(false);
-      }
-
-      const touchActivity = Object.freeze({
-        on: Object.freeze(["call-target", "log-emitter"] as const),
-        assets: Object.freeze([] as const),
-      });
-      const touches: SqlExtraPoolTouch[] = [
-        Object.freeze({ poolAddress: poolKey.hooks, poolId: null, activity: touchActivity }),
-      ];
-      for (const addr of [...discoveredTargets].sort()) {
-        touches.push(Object.freeze({ poolAddress: addr, poolId: null, activity: touchActivity }));
-      }
-      const frozenTouches = Object.freeze(touches);
-      for (const edgeId of group.edgeIds) {
-        results.set(edgeId, frozenTouches);
       }
     }
   });

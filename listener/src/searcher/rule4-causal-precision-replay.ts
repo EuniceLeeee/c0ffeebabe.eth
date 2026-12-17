@@ -167,7 +167,7 @@ export function writeRule43CausalCacheAtomic(
 
 /**
  * Encodes a `runBatch` calldata stream for `buildBatchProbeOwnerCode(executor)`:
- * `[0xba7c0000:4]` followed by `[nativeFundAmount:32][gasCap:32][len:32][executeCalldata:len]` per item.
+ * `[batchMagic:4]` followed by `[nativeFundAmount:32][gasCap:32][len:32][executeCalldata:len]` per item.
  */
 export function encodeRule43BatchCalldata(
   items: readonly Rule43BatchProbeItem[],
@@ -909,7 +909,7 @@ export function createRpcRule43CausalProbers(input: {
     const baseFeeHex =
       typeof blk.baseFeePerGas === "string" && /^0x[0-9a-f]+$/i.test(blk.baseFeePerGas)
         ? blk.baseFeePerGas
-        : "0x3b9aca00";
+        : `0x${(1_000_000_000).toString(16)}`;
 
     const directHitPoolKeys = extractTxDirectHitPoolKeys({
       receiptLogs: receipt.logs.map((l) => ({

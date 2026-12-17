@@ -1,0 +1,25 @@
+{
+  "format": "selector-touched/v1",
+  "selector": "0xb77d239b",
+  "logScopes": [
+    {
+      "address": "0xe331821bc94187c2649e932810a60204699d45cb",
+      "scopeKind": "asset-scoped",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "topic-addresses",
+          "topicIndices": [
+            1,
+            2
+          ],
+          "allowPartial": true,
+          "topics": [
+            "0x77f29993cf2c084e726f7e802da0719d6a0ade3e204badc7a3ffd57ecb768c24",
+            "0x276856b36cbc45526a0ba64f44611557a2a8b68662c5388e9fe6d72e86e1c8cb"
+          ]
+        }
+      ]
+    }
+  ]
+}

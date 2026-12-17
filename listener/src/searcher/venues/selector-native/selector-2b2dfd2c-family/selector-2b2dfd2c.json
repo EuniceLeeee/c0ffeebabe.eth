@@ -22,6 +22,58 @@
     "unclassifiedWatch": "each-block",
     "discoveryRuleHash": "4b8d87ae01cffd2bd3897a4549e728a5f9c3d1d1511b942dd14392c3b1df82c1"
   },
+  "touchedScopes": {
+    "format": "selector-touched/v1",
+    "logScopes": [
+      {
+        "address": "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",
+        "scopeKind": "asset-scoped",
+        "rules": [
+          {
+            "kind": "ignore",
+            "events": [
+              "event UserEModeSet(address indexed user, uint8 categoryId)"
+            ]
+          },
+          {
+            "kind": "topic-address",
+            "topicIndex": 1,
+            "events": [
+              "event Supply(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint16 indexed referralCode)",
+              "event Withdraw(address indexed reserve, address indexed user, address indexed to, uint256 amount)",
+              "event Borrow(address indexed reserve, address user, address indexed onBehalfOf, uint256 amount, uint8 interestRateMode, uint256 borrowRate, uint16 indexed referralCode)",
+              "event Repay(address indexed reserve, address indexed user, address indexed repayer, uint256 amount, bool useATokens)",
+              "event ReserveDataUpdated(address indexed reserve, uint256 liquidityRate, uint256 stableBorrowRate, uint256 variableBorrowRate, uint256 liquidityIndex, uint256 variableBorrowIndex)",
+              "event IsolationModeTotalDebtUpdated(address indexed asset, uint256 totalDebt)",
+              "event ReserveUsedAsCollateralEnabled(address indexed reserve, address indexed user)",
+              "event ReserveUsedAsCollateralDisabled(address indexed reserve, address indexed user)",
+              "event BackUnbacked(address indexed reserve, address indexed backer, uint256 amount, uint256 fee)",
+              "event MintedToTreasury(address indexed reserve, uint256 amountMinted)",
+              "event DeficitCovered(address indexed reserve, address caller, uint256 amountCovered)"
+            ]
+          },
+          {
+            "kind": "topic-addresses",
+            "topicIndices": [
+              1,
+              2
+            ],
+            "allowPartial": false,
+            "events": [
+              "event LiquidationCall(address indexed collateralAsset, address indexed debtAsset, address indexed user, uint256 debtToCover, uint256 liquidatedCollateralAmount, address liquidator, bool receiveAToken)"
+            ]
+          },
+          {
+            "kind": "topic-address",
+            "topicIndex": 2,
+            "events": [
+              "event FlashLoan(address indexed target, address initiator, address indexed asset, uint256 amount, uint8 interestRateMode, uint256 premium, uint16 indexed referralCode)"
+            ]
+          }
+        ]
+      }
+    ]
+  },
   "programs": [
     {
       "type": "independentIdentity",

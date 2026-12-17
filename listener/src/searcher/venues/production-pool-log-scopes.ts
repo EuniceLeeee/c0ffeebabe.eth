@@ -4,16 +4,21 @@ import { isDeepStrictEqual } from "node:util";
 import { EventFragment, getAddress } from "ethers";
 import { GENERATED_PRODUCTION_FAMILY_ENTRIES } from "../generated/production-family-entries.generated.js";
 import type { PoolLogScopes } from "../pool-leg-refresh.js";
+import { hashCanonical } from "./canonical-value.js";
 import { createSqlEdgePriceLogScopes } from "./sql-edge-price-log-scopes.js";
 import {
   validateDeclarativeLogScopeContract,
-  validateSharedTouchedDocument,
+  validateDeclarativeLogScopeRule,
+  type DeclarativeClaimPrecursorFixture,
+  type DeclarativeEventTopicRef,
   type DeclarativeLogScopeContract,
   type DeclarativeLogScopeKind,
   type DeclarativeLogScopeRule,
   type SelectorNativeExecutionDefinition,
-  type SharedTouchedDocument,
+  type SelectorTouchedDirectActivity,
+  type SelectorTouchedInnerSubtreeMatch,
 } from "./selector-native-definition.js";
+import type { SelectorNativeCreditDefinition } from "./selector-native-credit-definition.js";
 
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
 const HEX_BYTES32_RE = /^0x[0-9a-f]{64}$/i;
@@ -45,6 +50,7 @@ interface CompiledContractScope {
   readonly idFormat: "keccak-bytes32" | "address-word" | "any-bytes32" | undefined;
   readonly settlementBalanceOnly: boolean;
   readonly unknownTopicBehavior: "fail-closed" | "ignore";
+  readonly ignorePoolIdCalldataSelectors: ReadonlySet<string>;
   readonly topicRules: ReadonlyMap<string, CompiledTopicAction>;
   readonly anonymousRules: readonly CompiledAnonymousSlice[];
 }
@@ -61,12 +67,37 @@ export interface CompiledTouchedScopeRegistry {
   readonly statelessRouters: ReadonlySet<string>;
   readonly rateConservingVaultTopics: ReadonlySet<string>;
   readonly p2pShareTransferTopics: ReadonlySet<string>;
+  readonly ignorePoolIdCalldataSelectorsByAddr: ReadonlyMap<string, ReadonlySet<string>>;
   readonly contractsByAddr: ReadonlyMap<string, CompiledContractScope>;
   readonly assetEventRulesByTopic: ReadonlyMap<string, CompiledTopicAction>;
   readonly supportsContract: (addr: string, poolLogScopes: PoolLogScopes) => boolean;
-  readonly syntheticAssetWitnessLog: (addr: string, asset: string) => { readonly address: string; readonly topics: readonly string[]; readonly data: string } | null;
+  readonly syntheticAssetWitnessLog: (
+    addr: string,
+    asset: string,
+  ) => { readonly address: string; readonly topics: readonly string[]; readonly data: string } | null;
   readonly buildPoolLogScopes: (base: PoolLogScopes) => PoolLogScopes;
 }
+
+export interface CompiledFamilyTouchedScope extends CompiledTouchedScopeRegistry {
+  readonly selector: string;
+  readonly touchedDigest: string;
+  readonly sameBlockInvariantReadSelectors: ReadonlySet<string>;
+  readonly anchoredInvariantReadBundles: readonly {
+    readonly anchorSelector: string;
+    readonly allowedSelectors: ReadonlySet<string>;
+  }[];
+  readonly ignoreTransitiveStaticCallsFromSelectors: ReadonlySet<string>;
+  readonly rateConservingVaultSelectors: ReadonlySet<string>;
+  readonly witnessGatedRateConservingSelectors: ReadonlySet<string>;
+  readonly directActivity: SelectorTouchedDirectActivity | undefined;
+  readonly innerSubtreeMatch: SelectorTouchedInnerSubtreeMatch | undefined;
+  readonly precursorFixtures: readonly DeclarativeClaimPrecursorFixture[];
+  readonly poolLogScopes: PoolLogScopes;
+}
+
+export type TouchedAwareFamilyDefinition =
+  | SelectorNativeExecutionDefinition
+  | SelectorNativeCreditDefinition;
 
 const topicOf = (sig: string): string => EventFragment.from(sig).topicHash.toLowerCase();
 
@@ -113,9 +144,11 @@ function addTopicAction(
   topic: string,
   action: CompiledTopicAction,
   context: string,
+  allowOverride = false,
 ): void {
   const prior = sink.get(topic);
   if (prior !== undefined && !isDeepStrictEqual(prior, action)) {
+    if (allowOverride) return;
     throw new Error(`conflicting declarative log-scope rule for ${context} topic ${topic}`);
   }
   sink.set(topic, action);
@@ -195,114 +228,133 @@ function evalAssetAction(
   }
 }
 
-let cachedSharedDoc: SharedTouchedDocument | undefined;
-let cachedSharedVaultTopics: {
-  readonly rateConservingVaultTopics: ReadonlySet<string>;
-  readonly p2pShareTransferTopics: ReadonlySet<string>;
-} | undefined;
-
-export function loadSharedTouchedDocument(): SharedTouchedDocument {
-  if (cachedSharedDoc) return cachedSharedDoc;
-  const parsed = JSON.parse(
-    readFileSync(new URL("./shared-touched.json", import.meta.url), "utf8"),
-  ) as unknown;
-  validateSharedTouchedDocument(parsed);
-  cachedSharedDoc = Object.freeze(parsed);
-  return cachedSharedDoc;
-}
-
-function compileSharedVaultTopicSets(sharedDoc: SharedTouchedDocument): {
-  readonly rateConservingVaultTopics: ReadonlySet<string>;
-  readonly p2pShareTransferTopics: ReadonlySet<string>;
-} {
-  const rateSet = new Set<string>();
-  for (const entry of sharedDoc.rateConservingVaultEvents) {
-    for (const t of expandRuleTopics(entry)) rateSet.add(t);
-  }
-  const p2pSet = new Set<string>();
-  for (const entry of sharedDoc.p2pShareTransferEvents ?? []) {
-    for (const t of expandRuleTopics(entry)) p2pSet.add(t);
-  }
-  return { rateConservingVaultTopics: rateSet, p2pShareTransferTopics: p2pSet };
-}
-
-export function sharedRateConservingVaultTopics(): ReadonlySet<string> {
-  if (!cachedSharedVaultTopics) {
-    cachedSharedVaultTopics = compileSharedVaultTopicSets(loadSharedTouchedDocument());
-  }
-  return cachedSharedVaultTopics.rateConservingVaultTopics;
-}
-
-export function sharedP2pShareTransferTopics(): ReadonlySet<string> {
-  if (!cachedSharedVaultTopics) {
-    cachedSharedVaultTopics = compileSharedVaultTopicSets(loadSharedTouchedDocument());
-  }
-  return cachedSharedVaultTopics.p2pShareTransferTopics;
-}
-
-export function compileDeclarativeLogScopeRegistry(
-  familySources: readonly { readonly source: string; readonly logScopes: readonly DeclarativeLogScopeContract[] }[],
-  sharedDoc: SharedTouchedDocument = loadSharedTouchedDocument(),
-): CompiledTouchedScopeRegistry {
-  validateSharedTouchedDocument(sharedDoc);
-  const contractsByAddr = new Map<string, CompiledContractScope>();
-  const rawContractByAddr = new Map<string, { readonly source: string; readonly raw: DeclarativeLogScopeContract }>();
-
-  const registerContract = (source: string, raw: DeclarativeLogScopeContract) => {
-    validateDeclarativeLogScopeContract(raw);
-    const address = getAddress(raw.address).toLowerCase();
-    const prior = rawContractByAddr.get(address);
-    if (prior) {
-      throw new Error(
-        `duplicate declarative log-scope contract ${address} across ${prior.source} and ${source}`,
-      );
+function compileSingleContract(source: string, raw: DeclarativeLogScopeContract): CompiledContractScope {
+  validateDeclarativeLogScopeContract(raw);
+  const address = getAddress(raw.address).toLowerCase();
+  const topicRules = new Map<string, CompiledTopicAction>();
+  const anonymousRules: CompiledAnonymousSlice[] = [];
+  for (const rule of raw.rules ?? []) {
+    if (rule.kind === "anonymous-hex-slice") {
+      anonymousRules.push({
+        dataHexLength: rule.dataHexLength,
+        startHex: rule.startHex,
+        endHex: rule.endHex,
+      });
+      continue;
     }
-    rawContractByAddr.set(address, { source, raw });
-    const topicRules = new Map<string, CompiledTopicAction>();
-    const anonymousRules: CompiledAnonymousSlice[] = [];
-    for (const rule of raw.rules ?? []) {
-      if (rule.kind === "anonymous-hex-slice") {
-        anonymousRules.push({
-          dataHexLength: rule.dataHexLength,
-          startHex: rule.startHex,
-          endHex: rule.endHex,
-        });
-        continue;
-      }
-      const action = compileRuleAction(rule);
-      if (!action) continue;
-      for (const topic of expandRuleTopics(rule)) {
-        addTopicAction(topicRules, topic, action, `${source}:${address}`);
-      }
-    }
-    contractsByAddr.set(address, {
-      address,
-      source,
-      scopeKind: raw.scopeKind,
-      idFormat: raw.idFormat,
-      settlementBalanceOnly: raw.settlementBalanceOnly === true,
-      unknownTopicBehavior: raw.unknownTopicBehavior ?? (raw.scopeKind === "stateless-router" ? "ignore" : "fail-closed"),
-      topicRules,
-      anonymousRules,
-    });
-  };
-
-  for (const fs of familySources) {
-    for (const c of fs.logScopes) registerContract(fs.source, c);
-  }
-  for (const c of sharedDoc.logScopes) registerContract("shared-touched.json", c);
-
-  const assetEventRulesByTopic = new Map<string, CompiledTopicAction>();
-  for (const rule of sharedDoc.assetEventRules) {
-    if (rule.kind === "anonymous-hex-slice") continue;
     const action = compileRuleAction(rule);
     if (!action) continue;
     for (const topic of expandRuleTopics(rule)) {
-      addTopicAction(assetEventRulesByTopic, topic, action, "shared-touched.json:assetEventRules");
+      addTopicAction(topicRules, topic, action, `${source}:${address}`);
     }
   }
+  const ignorePoolIdCalldataSelectors = new Set<string>(
+    (raw.ignorePoolIdCalldataSelectors ?? []).map((s) => s.toLowerCase()),
+  );
+  return {
+    address,
+    source,
+    scopeKind: raw.scopeKind,
+    idFormat: raw.idFormat,
+    settlementBalanceOnly: raw.settlementBalanceOnly === true,
+    unknownTopicBehavior: raw.unknownTopicBehavior ?? (raw.scopeKind === "stateless-router" ? "ignore" : "fail-closed"),
+    ignorePoolIdCalldataSelectors,
+    topicRules,
+    anonymousRules,
+  };
+}
 
-  const { rateConservingVaultTopics, p2pShareTransferTopics } = compileSharedVaultTopicSets(sharedDoc);
+function mergeCompiledContractForAggregate(
+  existing: CompiledContractScope,
+  incoming: CompiledContractScope,
+): CompiledContractScope {
+  const topicRules = new Map<string, CompiledTopicAction>(existing.topicRules);
+  for (const [t, act] of incoming.topicRules) {
+    if (!topicRules.has(t)) topicRules.set(t, act);
+  }
+  const anonymousRules = [...existing.anonymousRules];
+  for (const a of incoming.anonymousRules) {
+    if (!anonymousRules.some((x) => isDeepStrictEqual(x, a))) anonymousRules.push(a);
+  }
+  const ignorePoolIdCalldataSelectors = new Set<string>([
+    ...existing.ignorePoolIdCalldataSelectors,
+    ...incoming.ignorePoolIdCalldataSelectors,
+  ]);
+  return {
+    address: existing.address,
+    source: `${existing.source}+${incoming.source}`,
+    scopeKind: existing.scopeKind,
+    idFormat: existing.idFormat ?? incoming.idFormat,
+    settlementBalanceOnly: existing.settlementBalanceOnly || incoming.settlementBalanceOnly,
+    unknownTopicBehavior:
+      existing.unknownTopicBehavior === "fail-closed" || incoming.unknownTopicBehavior === "fail-closed"
+        ? "fail-closed"
+        : "ignore",
+    ignorePoolIdCalldataSelectors,
+    topicRules,
+    anonymousRules,
+  };
+}
+
+export interface DeclarativeLogScopeFamilySource {
+  readonly source: string;
+  readonly logScopes?: readonly DeclarativeLogScopeContract[];
+  readonly assetEventRules?: readonly DeclarativeLogScopeRule[];
+  readonly statelessRouters?: readonly string[];
+  readonly rateConservingVaultEvents?: readonly DeclarativeEventTopicRef[];
+  readonly p2pShareTransferEvents?: readonly DeclarativeEventTopicRef[];
+}
+
+export function compileDeclarativeLogScopeRegistry(
+  familySources: readonly DeclarativeLogScopeFamilySource[],
+  options?: { readonly strictUniqueAddresses?: boolean },
+): CompiledTouchedScopeRegistry {
+  const strictUnique = options?.strictUniqueAddresses === true;
+  const contractsByAddr = new Map<string, CompiledContractScope>();
+  const assetEventRulesByTopic = new Map<string, CompiledTopicAction>();
+  const rateConservingVaultTopics = new Set<string>();
+  const p2pShareTransferTopics = new Set<string>();
+  const extraStatelessRouters = new Set<string>();
+
+  for (const fs of familySources) {
+    const seenInSource = new Set<string>();
+    for (const raw of fs.logScopes ?? []) {
+      const compiled = compileSingleContract(fs.source, raw);
+      if (seenInSource.has(compiled.address)) {
+        throw new Error(`duplicate declarative log-scope contract ${compiled.address} inside ${fs.source}`);
+      }
+      seenInSource.add(compiled.address);
+      const prior = contractsByAddr.get(compiled.address);
+      if (prior) {
+        if (strictUnique) {
+          throw new Error(
+            `duplicate declarative log-scope contract ${compiled.address} across ${prior.source} and ${fs.source}`,
+          );
+        }
+        contractsByAddr.set(compiled.address, mergeCompiledContractForAggregate(prior, compiled));
+      } else {
+        contractsByAddr.set(compiled.address, compiled);
+      }
+    }
+    for (const rule of fs.assetEventRules ?? []) {
+      validateDeclarativeLogScopeRule(rule);
+      if (rule.kind === "anonymous-hex-slice") continue;
+      const action = compileRuleAction(rule);
+      if (!action) continue;
+      for (const topic of expandRuleTopics(rule)) {
+        addTopicAction(assetEventRulesByTopic, topic, action, `${fs.source}:assetEventRules`, !strictUnique);
+      }
+    }
+    for (const r of fs.statelessRouters ?? []) {
+      extraStatelessRouters.add(getAddress(r).toLowerCase());
+    }
+    for (const entry of fs.rateConservingVaultEvents ?? []) {
+      for (const t of expandRuleTopics(entry)) rateConservingVaultTopics.add(t);
+    }
+    for (const entry of fs.p2pShareTransferEvents ?? []) {
+      for (const t of expandRuleTopics(entry)) p2pShareTransferTopics.add(t);
+    }
+  }
 
   const knownScopedSingletons = new Set<string>();
   const knownAssetScopedPools = new Set<string>();
@@ -312,7 +364,8 @@ export function compileDeclarativeLogScopeRegistry(
   const constantRateRails = new Set<string>();
   const nonPriceExternals = new Set<string>();
   const auditedZeroLogAdapters = new Set<string>();
-  const statelessRouters = new Set<string>();
+  const statelessRouters = new Set<string>(extraStatelessRouters);
+  const ignorePoolIdCalldataSelectorsByAddr = new Map<string, ReadonlySet<string>>();
 
   for (const [addr, c] of contractsByAddr) {
     if (c.scopeKind === "pool-id-bytes32" || c.scopeKind === "pool-id-address") {
@@ -333,6 +386,9 @@ export function compileDeclarativeLogScopeRegistry(
     if (c.scopeKind === "non-price-external") nonPriceExternals.add(addr);
     if (c.scopeKind === "immutable-zero-log-adapter") auditedZeroLogAdapters.add(addr);
     if (c.scopeKind === "stateless-router") statelessRouters.add(addr);
+    if (c.ignorePoolIdCalldataSelectors.size > 0) {
+      ignorePoolIdCalldataSelectorsByAddr.set(addr, c.ignorePoolIdCalldataSelectors);
+    }
   }
 
   const supportsContract = (addr: string, poolLogScopes: PoolLogScopes): boolean => {
@@ -447,6 +503,8 @@ export function compileDeclarativeLogScopeRegistry(
         return base.settlementBalanceOnly?.(owner) === true;
       },
       readAssets,
+      rateConservingVaultTopics,
+      p2pShareTransferTopics,
     });
   };
 
@@ -462,6 +520,7 @@ export function compileDeclarativeLogScopeRegistry(
     statelessRouters,
     rateConservingVaultTopics,
     p2pShareTransferTopics,
+    ignorePoolIdCalldataSelectorsByAddr,
     contractsByAddr,
     assetEventRulesByTopic,
     supportsContract,
@@ -470,94 +529,218 @@ export function compileDeclarativeLogScopeRegistry(
   });
 }
 
-let cachedDefs: readonly SelectorNativeExecutionDefinition[] | undefined;
+export function computeFamilyTouchedDigest(def: TouchedAwareFamilyDefinition): string {
+  return hashCanonical({
+    selector: typeof def.selector === "string" ? def.selector.toLowerCase() : "",
+    domain: def.domain,
+    directState: "directState" in def ? def.directState ?? null : null,
+    managerCustody: def.managerCustody ?? null,
+    oracleTouch: def.oracleTouch ?? null,
+    touchedScopes: def.touchedScopes ?? null,
+  } as any);
+}
+
+const familyScopeMemo = new WeakMap<object, CompiledFamilyTouchedScope>();
+
+/**
+ * Compiles a 100% isolated per-selector Touch scope from ONLY that family's own
+ * `touchedScopes`, `oracleTouch`, and `managerCustody`. Zero cross-family merging.
+ */
+export function compileFamilyTouchedScope(def: TouchedAwareFamilyDefinition): CompiledFamilyTouchedScope {
+  if (Object.isFrozen(def)) {
+    const hit = familyScopeMemo.get(def);
+    if (hit) return hit;
+  }
+  const sel = typeof def.selector === "string" ? def.selector.toLowerCase() : "";
+  const ts = def.touchedScopes;
+  const filters = ts?.externalCallFilters;
+  const registry = compileDeclarativeLogScopeRegistry(
+    [
+      {
+        source: `selector-${sel.slice(2)}-family/touched.json`,
+        logScopes: ts?.logScopes,
+        assetEventRules: ts?.assetEventRules,
+        statelessRouters: [...(ts?.statelessRouters ?? []), ...(def.oracleTouch?.statelessRouters ?? [])],
+        rateConservingVaultEvents: filters?.rateConservingVaultEvents,
+        p2pShareTransferEvents: filters?.p2pShareTransferEvents,
+      },
+    ],
+    { strictUniqueAddresses: true },
+  );
+  const baseScopes =
+    def.domain === "swap" || def.domain === "protocol"
+      ? createSqlEdgePriceLogScopes([def])
+      : createSqlEdgePriceLogScopes([]);
+  const poolLogScopes = registry.buildPoolLogScopes(baseScopes);
+  const compiled: CompiledFamilyTouchedScope = Object.freeze({
+    ...registry,
+    selector: sel,
+    touchedDigest: computeFamilyTouchedDigest(def),
+    sameBlockInvariantReadSelectors: new Set(
+      (filters?.sameBlockInvariantReadSelectors ?? []).map((s) => s.toLowerCase()),
+    ),
+    anchoredInvariantReadBundles: Object.freeze(
+      (filters?.anchoredInvariantReadBundles ?? []).map((b) =>
+        Object.freeze({
+          anchorSelector: b.anchorSelector.toLowerCase(),
+          allowedSelectors: new Set(b.allowedSelectors.map((s) => s.toLowerCase())),
+        }),
+      ),
+    ),
+    ignoreTransitiveStaticCallsFromSelectors: new Set(
+      (filters?.ignoreTransitiveStaticCallsFromSelectors ?? []).map((s) => s.toLowerCase()),
+    ),
+    rateConservingVaultSelectors: new Set(
+      (filters?.rateConservingVaultSelectors ?? []).map((s) => s.toLowerCase()),
+    ),
+    witnessGatedRateConservingSelectors: new Set(
+      (filters?.witnessGatedRateConservingSelectors ?? []).map((s) => s.toLowerCase()),
+    ),
+    directActivity: ts?.directActivity,
+    innerSubtreeMatch: ts?.innerSubtreeMatch,
+    precursorFixtures: Object.freeze([...(ts?.precursorFixtures ?? [])]),
+    poolLogScopes,
+    supportsContract: (addr: string, overrideScopes?: PoolLogScopes) =>
+      registry.supportsContract(addr, overrideScopes ?? poolLogScopes),
+  });
+  if (Object.isFrozen(def)) {
+    familyScopeMemo.set(def, compiled);
+  }
+  return compiled;
+}
+
+let cachedDefs: readonly TouchedAwareFamilyDefinition[] | undefined;
+let cachedFamilyScopes: ReadonlyMap<string, CompiledFamilyTouchedScope> | undefined;
 let cachedRegistry: CompiledTouchedScopeRegistry | undefined;
 let cachedScopes: PoolLogScopes | undefined;
 
-function collectProductionExecutionDefinitions(): readonly SelectorNativeExecutionDefinition[] {
+function collectProductionTouchedDefinitions(): readonly TouchedAwareFamilyDefinition[] {
   return GENERATED_PRODUCTION_FAMILY_ENTRIES
-    .map(entry => entry.module.selectorFamilyModule.definition)
+    .map((entry) => entry.module.selectorFamilyModule.definition)
     .filter(
-      (d): d is SelectorNativeExecutionDefinition =>
-        d.domain === "swap" || d.domain === "protocol" || d.domain === "claim",
+      (d): d is TouchedAwareFamilyDefinition =>
+        d.domain === "swap" || d.domain === "protocol" || d.domain === "claim" || d.domain === "credit",
     );
 }
 
-/** Unified compiled log-scope registry across all adapted families + shared-touched.json. */
-export function productionLogScopeRegistry(): CompiledTouchedScopeRegistry {
-  const defs = collectProductionExecutionDefinitions();
+function ensureProductionCaches(): {
+  readonly defs: readonly TouchedAwareFamilyDefinition[];
+  readonly bySelector: ReadonlyMap<string, CompiledFamilyTouchedScope>;
+  readonly registry: CompiledTouchedScopeRegistry;
+  readonly scopes: PoolLogScopes;
+} {
+  const defs = collectProductionTouchedDefinitions();
   if (
+    cachedFamilyScopes &&
     cachedRegistry &&
-    cachedDefs &&
-    cachedDefs.length === defs.length &&
-    defs.every((d, i) => d === cachedDefs![i] && Object.isFrozen(d))
-  ) {
-    return cachedRegistry;
-  }
-  const familySources = defs
-    .filter((d) => d.touchedScopes?.logScopes && d.touchedScopes.logScopes.length > 0)
-    .map((d) => ({
-      source: `selector-${d.selector.slice(2).toLowerCase()}-family/touched.json`,
-      logScopes: d.touchedScopes!.logScopes!,
-    }));
-  const registry = compileDeclarativeLogScopeRegistry(familySources, loadSharedTouchedDocument());
-  const baseScopes = createSqlEdgePriceLogScopes(
-    defs.filter((d) => d.domain === "swap" || d.domain === "protocol"),
-  );
-  const scopes = registry.buildPoolLogScopes(baseScopes);
-  if (defs.every((d) => Object.isFrozen(d))) {
-    cachedDefs = defs;
-    cachedRegistry = registry;
-    cachedScopes = scopes;
-  }
-  return registry;
-}
-
-/** Unified singleton & asset-scoped Vault log decoders across all adapted definitions. */
-export function productionPoolLogScopes(): PoolLogScopes {
-  const defs = collectProductionExecutionDefinitions();
-  if (
     cachedScopes &&
     cachedDefs &&
     cachedDefs.length === defs.length &&
     defs.every((d, i) => d === cachedDefs![i] && Object.isFrozen(d))
   ) {
-    return cachedScopes;
+    return {
+      defs: cachedDefs,
+      bySelector: cachedFamilyScopes,
+      registry: cachedRegistry,
+      scopes: cachedScopes,
+    };
   }
-  const registry = productionLogScopeRegistry();
-  if (cachedScopes) return cachedScopes;
+  const bySelector = new Map<string, CompiledFamilyTouchedScope>();
+  const familySources: DeclarativeLogScopeFamilySource[] = [];
+  for (const d of defs) {
+    const sel = d.selector.toLowerCase();
+    bySelector.set(sel, compileFamilyTouchedScope(d));
+    const ts = d.touchedScopes;
+    const filters = ts?.externalCallFilters;
+    if (ts || d.oracleTouch?.statelessRouters?.length) {
+      familySources.push({
+        source: `selector-${sel.slice(2)}-family/touched.json`,
+        logScopes: ts?.logScopes,
+        assetEventRules: ts?.assetEventRules,
+        statelessRouters: [...(ts?.statelessRouters ?? []), ...(d.oracleTouch?.statelessRouters ?? [])],
+        rateConservingVaultEvents: filters?.rateConservingVaultEvents,
+        p2pShareTransferEvents: filters?.p2pShareTransferEvents,
+      });
+    }
+  }
+  const registry = compileDeclarativeLogScopeRegistry(familySources, { strictUniqueAddresses: false });
   const baseScopes = createSqlEdgePriceLogScopes(
-    defs.filter((d) => d.domain === "swap" || d.domain === "protocol"),
+    defs.filter((d): d is SelectorNativeExecutionDefinition => d.domain === "swap" || d.domain === "protocol"),
   );
-  return registry.buildPoolLogScopes(baseScopes);
+  const scopes = registry.buildPoolLogScopes(baseScopes);
+  if (defs.every((d) => Object.isFrozen(d))) {
+    cachedDefs = defs;
+    cachedFamilyScopes = bySelector;
+    cachedRegistry = registry;
+    cachedScopes = scopes;
+  }
+  return { defs, bySelector, registry, scopes };
+}
+
+/** Pre-compiled isolated per-selector Touch scopes across all adapted families (O(1) cached). */
+export function productionFamilyTouchedScopesBySelector(): ReadonlyMap<string, CompiledFamilyTouchedScope> {
+  return ensureProductionCaches().bySelector;
+}
+
+/** Resolves the isolated Touch scope for a single selector (consulting caller definition overrides first). */
+export function familyTouchedScopeForSelector(
+  selector: string,
+  definitionsOverride?: ReadonlyMap<string, TouchedAwareFamilyDefinition>,
+): CompiledFamilyTouchedScope | null {
+  const low = selector.toLowerCase();
+  const override = definitionsOverride?.get(low);
+  if (override && typeof override.selector === "string") {
+    const prodHit = ensureProductionCaches().bySelector.get(low);
+    if (override.touchedScopes === undefined && override.oracleTouch === undefined && prodHit) {
+      return prodHit;
+    }
+    return compileFamilyTouchedScope(override);
+  }
+  return ensureProductionCaches().bySelector.get(low) ?? null;
+}
+
+/** Aggregate compiled log-scope registry across all adapted families (for inspection/tests; runtime dispatch uses per-selector scopes). */
+export function productionLogScopeRegistry(): CompiledTouchedScopeRegistry {
+  return ensureProductionCaches().registry;
+}
+
+/** Aggregate singleton & asset-scoped Vault log decoders across all adapted definitions. */
+export function productionPoolLogScopes(): PoolLogScopes {
+  return ensureProductionCaches().scopes;
 }
 
 let cachedEngineFingerprint: string | undefined;
 
 /**
- * Build/acceptance-only fingerprint binding Rule 4.3 causal replay caches to:
- *   - `shared-touched.json`
- *   - the generic log-scope interpreter (`production-pool-log-scopes.ts`)
- *   - the generic refresh matcher (`pool-leg-refresh.ts`)
- *   - the Rule 4.3 replay engines (`rule4-causal-precision-replay.ts` + `claim-rule4-causal-replay.ts`)
+ * Build/acceptance-only fingerprint binding Touch v2 tables & Rule 4.3 causal replay caches to the
+ * generic Touch / Refresh / Oracle / Rule 4.3 engine sources using REPO-RELATIVE path labels
+ * (never absolute filesystem paths, so staging / packaging directories produce identical digests).
  * NEVER invoked on Live hot paths.
  */
-export function computeSharedTouchedEngineFingerprint(): string {
+export function computeTouchedEngineFingerprint(): string {
   if (cachedEngineFingerprint) return cachedEngineFingerprint;
   const h = createHash("sha256");
-  const urls = [
-    new URL("./shared-touched.json", import.meta.url),
-    new URL("./production-pool-log-scopes.ts", import.meta.url),
-    new URL("../pool-leg-refresh.ts", import.meta.url),
-    new URL("../rule4-causal-precision-replay.ts", import.meta.url),
-    new URL("../claim/claim-rule4-causal-replay.ts", import.meta.url),
+  const sources: readonly { readonly rel: string; readonly url: URL }[] = [
+    { rel: "searcher/venues/production-pool-log-scopes.ts", url: new URL("./production-pool-log-scopes.ts", import.meta.url) },
+    { rel: "searcher/venues/sql-edge-price-log-scopes.ts", url: new URL("./sql-edge-price-log-scopes.ts", import.meta.url) },
+    { rel: "searcher/pool-leg-refresh.ts", url: new URL("../pool-leg-refresh.ts", import.meta.url) },
+    { rel: "searcher/sql-pool-leg-resolver.ts", url: new URL("../sql-pool-leg-resolver.ts", import.meta.url) },
+    { rel: "searcher/sql-edge-live-producer.ts", url: new URL("../sql-edge-live-producer.ts", import.meta.url) },
+    { rel: "searcher/parquet-edge-touch-bindings.ts", url: new URL("../parquet-edge-touch-bindings.ts", import.meta.url) },
+    { rel: "searcher/sql-oracle-touch-dependencies.ts", url: new URL("../sql-oracle-touch-dependencies.ts", import.meta.url) },
+    { rel: "searcher/claim/claim-touch-bindings.ts", url: new URL("../claim/claim-touch-bindings.ts", import.meta.url) },
+    { rel: "searcher/rule4-causal-precision-replay.ts", url: new URL("../rule4-causal-precision-replay.ts", import.meta.url) },
+    { rel: "searcher/claim/claim-rule4-causal-replay.ts", url: new URL("../claim/claim-rule4-causal-replay.ts", import.meta.url) },
   ];
-  for (const u of urls) {
-    h.update(u.pathname);
+  for (const s of sources) {
+    h.update(s.rel);
     h.update("\0");
-    h.update(readFileSync(u));
+    h.update(readFileSync(s.url));
     h.update("\0");
   }
   cachedEngineFingerprint = h.digest("hex");
   return cachedEngineFingerprint;
 }
+
+/** Backwards-compatible alias for `computeTouchedEngineFingerprint`. */
+export const computeSharedTouchedEngineFingerprint = computeTouchedEngineFingerprint;

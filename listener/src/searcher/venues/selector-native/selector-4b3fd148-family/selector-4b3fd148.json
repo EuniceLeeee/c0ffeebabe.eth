@@ -1815,56 +1815,92 @@
           {
             "name": "num1",
             "op": "mul",
-            "left": { "input": "colQuote" },
-            "right": { "input": "debtScale" }
+            "left": {
+              "input": "colQuote"
+            },
+            "right": {
+              "input": "debtScale"
+            }
           },
           {
             "name": "ltvDebt",
             "op": "mul",
-            "left": { "input": "ltvBps" },
-            "right": { "input": "debtBps" }
+            "left": {
+              "input": "ltvBps"
+            },
+            "right": {
+              "input": "debtBps"
+            }
           },
           {
             "name": "num",
             "op": "mul",
-            "left": { "local": "num1" },
-            "right": { "local": "ltvDebt" }
+            "left": {
+              "local": "num1"
+            },
+            "right": {
+              "local": "ltvDebt"
+            }
           },
           {
             "name": "den",
             "op": "mul",
-            "left": { "input": "debtQuote" },
-            "right": { "constant": "100000000" }
+            "left": {
+              "input": "debtQuote"
+            },
+            "right": {
+              "constant": "100000000"
+            }
           },
           {
             "name": "rawMax",
             "op": "div",
-            "left": { "local": "num" },
-            "right": { "local": "den" }
+            "left": {
+              "local": "num"
+            },
+            "right": {
+              "local": "den"
+            }
           },
           {
             "name": "cap2",
             "op": "min",
-            "left": { "local": "rawMax" },
-            "right": { "constant": "2" }
+            "left": {
+              "local": "rawMax"
+            },
+            "right": {
+              "constant": "2"
+            }
           },
           {
             "name": "cap1",
             "op": "min",
-            "left": { "local": "rawMax" },
-            "right": { "constant": "1" }
+            "left": {
+              "local": "rawMax"
+            },
+            "right": {
+              "constant": "1"
+            }
           },
           {
             "name": "gt1",
             "op": "sub",
-            "left": { "local": "cap2" },
-            "right": { "local": "cap1" }
+            "left": {
+              "local": "cap2"
+            },
+            "right": {
+              "local": "cap1"
+            }
           },
           {
             "name": "safeRaw",
             "op": "sub",
-            "left": { "local": "rawMax" },
-            "right": { "local": "gt1" }
+            "left": {
+              "local": "rawMax"
+            },
+            "right": {
+              "local": "gt1"
+            }
           }
         ]
       },
@@ -1884,260 +1920,432 @@
           {
             "name": "cappedCash",
             "op": "min",
-            "left": { "input": "safeRaw" },
-            "right": { "input": "vaultCash" }
+            "left": {
+              "input": "safeRaw"
+            },
+            "right": {
+              "input": "vaultCash"
+            }
           },
           {
             "name": "cappedMax",
             "op": "min",
-            "left": { "local": "cappedCash" },
-            "right": { "constant": "340282366920938463463374607431768211455" }
+            "left": {
+              "local": "cappedCash"
+            },
+            "right": {
+              "constant": "340282366920938463463374607431768211455"
+            }
           },
           {
             "name": "isZeroCap",
             "op": "eq",
-            "left": { "input": "rawBorrowCap" },
-            "right": { "constant": "0" }
+            "left": {
+              "input": "rawBorrowCap"
+            },
+            "right": {
+              "constant": "0"
+            }
           },
           {
             "name": "capExp",
             "op": "and",
-            "left": { "input": "rawBorrowCap" },
-            "right": { "constant": "63" }
+            "left": {
+              "input": "rawBorrowCap"
+            },
+            "right": {
+              "constant": "63"
+            }
           },
           {
             "name": "capMant",
             "op": "shr",
-            "left": { "input": "rawBorrowCap" },
-            "right": { "constant": "6" }
+            "left": {
+              "input": "rawBorrowCap"
+            },
+            "right": {
+              "constant": "6"
+            }
           },
           {
             "name": "b0",
             "op": "and",
-            "left": { "local": "capExp" },
-            "right": { "constant": "1" }
+            "left": {
+              "local": "capExp"
+            },
+            "right": {
+              "constant": "1"
+            }
           },
           {
             "name": "t0",
             "op": "mul",
-            "left": { "local": "b0" },
-            "right": { "constant": "9" }
+            "left": {
+              "local": "b0"
+            },
+            "right": {
+              "constant": "9"
+            }
           },
           {
             "name": "acc0",
             "op": "add",
-            "left": { "constant": "1" },
-            "right": { "local": "t0" }
+            "left": {
+              "constant": "1"
+            },
+            "right": {
+              "local": "t0"
+            }
           },
           {
             "name": "s1",
             "op": "shr",
-            "left": { "local": "capExp" },
-            "right": { "constant": "1" }
+            "left": {
+              "local": "capExp"
+            },
+            "right": {
+              "constant": "1"
+            }
           },
           {
             "name": "b1",
             "op": "and",
-            "left": { "local": "s1" },
-            "right": { "constant": "1" }
+            "left": {
+              "local": "s1"
+            },
+            "right": {
+              "constant": "1"
+            }
           },
           {
             "name": "t1",
             "op": "mul",
-            "left": { "local": "b1" },
-            "right": { "constant": "99" }
+            "left": {
+              "local": "b1"
+            },
+            "right": {
+              "constant": "99"
+            }
           },
           {
             "name": "f1",
             "op": "add",
-            "left": { "constant": "1" },
-            "right": { "local": "t1" }
+            "left": {
+              "constant": "1"
+            },
+            "right": {
+              "local": "t1"
+            }
           },
           {
             "name": "acc1",
             "op": "mul",
-            "left": { "local": "acc0" },
-            "right": { "local": "f1" }
+            "left": {
+              "local": "acc0"
+            },
+            "right": {
+              "local": "f1"
+            }
           },
           {
             "name": "s2",
             "op": "shr",
-            "left": { "local": "capExp" },
-            "right": { "constant": "2" }
+            "left": {
+              "local": "capExp"
+            },
+            "right": {
+              "constant": "2"
+            }
           },
           {
             "name": "b2",
             "op": "and",
-            "left": { "local": "s2" },
-            "right": { "constant": "1" }
+            "left": {
+              "local": "s2"
+            },
+            "right": {
+              "constant": "1"
+            }
           },
           {
             "name": "t2",
             "op": "mul",
-            "left": { "local": "b2" },
-            "right": { "constant": "9999" }
+            "left": {
+              "local": "b2"
+            },
+            "right": {
+              "constant": "9999"
+            }
           },
           {
             "name": "f2",
             "op": "add",
-            "left": { "constant": "1" },
-            "right": { "local": "t2" }
+            "left": {
+              "constant": "1"
+            },
+            "right": {
+              "local": "t2"
+            }
           },
           {
             "name": "acc2",
             "op": "mul",
-            "left": { "local": "acc1" },
-            "right": { "local": "f2" }
+            "left": {
+              "local": "acc1"
+            },
+            "right": {
+              "local": "f2"
+            }
           },
           {
             "name": "s3",
             "op": "shr",
-            "left": { "local": "capExp" },
-            "right": { "constant": "3" }
+            "left": {
+              "local": "capExp"
+            },
+            "right": {
+              "constant": "3"
+            }
           },
           {
             "name": "b3",
             "op": "and",
-            "left": { "local": "s3" },
-            "right": { "constant": "1" }
+            "left": {
+              "local": "s3"
+            },
+            "right": {
+              "constant": "1"
+            }
           },
           {
             "name": "t3",
             "op": "mul",
-            "left": { "local": "b3" },
-            "right": { "constant": "99999999" }
+            "left": {
+              "local": "b3"
+            },
+            "right": {
+              "constant": "99999999"
+            }
           },
           {
             "name": "f3",
             "op": "add",
-            "left": { "constant": "1" },
-            "right": { "local": "t3" }
+            "left": {
+              "constant": "1"
+            },
+            "right": {
+              "local": "t3"
+            }
           },
           {
             "name": "acc3",
             "op": "mul",
-            "left": { "local": "acc2" },
-            "right": { "local": "f3" }
+            "left": {
+              "local": "acc2"
+            },
+            "right": {
+              "local": "f3"
+            }
           },
           {
             "name": "s4",
             "op": "shr",
-            "left": { "local": "capExp" },
-            "right": { "constant": "4" }
+            "left": {
+              "local": "capExp"
+            },
+            "right": {
+              "constant": "4"
+            }
           },
           {
             "name": "b4",
             "op": "and",
-            "left": { "local": "s4" },
-            "right": { "constant": "1" }
+            "left": {
+              "local": "s4"
+            },
+            "right": {
+              "constant": "1"
+            }
           },
           {
             "name": "t4",
             "op": "mul",
-            "left": { "local": "b4" },
-            "right": { "constant": "9999999999999999" }
+            "left": {
+              "local": "b4"
+            },
+            "right": {
+              "constant": "9999999999999999"
+            }
           },
           {
             "name": "f4",
             "op": "add",
-            "left": { "constant": "1" },
-            "right": { "local": "t4" }
+            "left": {
+              "constant": "1"
+            },
+            "right": {
+              "local": "t4"
+            }
           },
           {
             "name": "acc4",
             "op": "mul",
-            "left": { "local": "acc3" },
-            "right": { "local": "f4" }
+            "left": {
+              "local": "acc3"
+            },
+            "right": {
+              "local": "f4"
+            }
           },
           {
             "name": "s5",
             "op": "shr",
-            "left": { "local": "capExp" },
-            "right": { "constant": "5" }
+            "left": {
+              "local": "capExp"
+            },
+            "right": {
+              "constant": "5"
+            }
           },
           {
             "name": "b5",
             "op": "and",
-            "left": { "local": "s5" },
-            "right": { "constant": "1" }
+            "left": {
+              "local": "s5"
+            },
+            "right": {
+              "constant": "1"
+            }
           },
           {
             "name": "t5",
             "op": "mul",
-            "left": { "local": "b5" },
-            "right": { "constant": "99999999999999999999999999999999" }
+            "left": {
+              "local": "b5"
+            },
+            "right": {
+              "constant": "99999999999999999999999999999999"
+            }
           },
           {
             "name": "f5",
             "op": "add",
-            "left": { "constant": "1" },
-            "right": { "local": "t5" }
+            "left": {
+              "constant": "1"
+            },
+            "right": {
+              "local": "t5"
+            }
           },
           {
             "name": "pow10",
             "op": "mul",
-            "left": { "local": "acc4" },
-            "right": { "local": "f5" }
+            "left": {
+              "local": "acc4"
+            },
+            "right": {
+              "local": "f5"
+            }
           },
           {
             "name": "mantPow",
             "op": "mul",
-            "left": { "local": "capMant" },
-            "right": { "local": "pow10" }
+            "left": {
+              "local": "capMant"
+            },
+            "right": {
+              "local": "pow10"
+            }
           },
           {
             "name": "decodedCap",
             "op": "div",
-            "left": { "local": "mantPow" },
-            "right": { "constant": "100" }
+            "left": {
+              "local": "mantPow"
+            },
+            "right": {
+              "constant": "100"
+            }
           },
           {
             "name": "tbPlus1",
             "op": "add",
-            "left": { "input": "totalBorrows" },
-            "right": { "constant": "1" }
+            "left": {
+              "input": "totalBorrows"
+            },
+            "right": {
+              "constant": "1"
+            }
           },
           {
             "name": "clampedTb",
             "op": "min",
-            "left": { "local": "decodedCap" },
-            "right": { "local": "tbPlus1" }
+            "left": {
+              "local": "decodedCap"
+            },
+            "right": {
+              "local": "tbPlus1"
+            }
           },
           {
             "name": "capRoom",
             "op": "sub",
-            "left": { "local": "decodedCap" },
-            "right": { "local": "clampedTb" }
+            "left": {
+              "local": "decodedCap"
+            },
+            "right": {
+              "local": "clampedTb"
+            }
           },
           {
             "name": "cappedBoth",
             "op": "min",
-            "left": { "local": "cappedMax" },
-            "right": { "local": "capRoom" }
+            "left": {
+              "local": "cappedMax"
+            },
+            "right": {
+              "local": "capRoom"
+            }
           },
           {
             "name": "hasCap",
             "op": "sub",
-            "left": { "constant": "1" },
-            "right": { "local": "isZeroCap" }
+            "left": {
+              "constant": "1"
+            },
+            "right": {
+              "local": "isZeroCap"
+            }
           },
           {
             "name": "branchZero",
             "op": "mul",
-            "left": { "local": "isZeroCap" },
-            "right": { "local": "cappedMax" }
+            "left": {
+              "local": "isZeroCap"
+            },
+            "right": {
+              "local": "cappedMax"
+            }
           },
           {
             "name": "branchCap",
             "op": "mul",
-            "left": { "local": "hasCap" },
-            "right": { "local": "cappedBoth" }
+            "left": {
+              "local": "hasCap"
+            },
+            "right": {
+              "local": "cappedBoth"
+            }
           },
           {
             "name": "borrowOut",
             "op": "add",
-            "left": { "local": "branchZero" },
-            "right": { "local": "branchCap" }
+            "left": {
+              "local": "branchZero"
+            },
+            "right": {
+              "local": "branchCap"
+            }
           }
         ]
       }
@@ -3443,6 +3651,43 @@
         "hash": "$snapshot.source.hash",
         "generation": "$snapshot.source.generation"
       }
+    }
+  },
+  "touchedScopes": {
+    "format": "selector-touched/v1",
+    "assetEventRules": [
+      {
+        "kind": "topic-address",
+        "topicIndex": 1,
+        "events": [
+          "event Deposit(address indexed asset, address indexed depositor, uint256 amount, bool collateralOnly)",
+          "event Withdraw(address indexed asset, address indexed depositor, address indexed receiver, uint256 amount, bool collateralOnly)",
+          "event Borrow(address indexed asset, address indexed user, uint256 amount)",
+          "event Repay(address indexed asset, address indexed user, uint256 amount)",
+          "event Liquidate(address indexed asset, address indexed user, uint256 shareAmountRepaid, uint256 seizedCollateral)"
+        ]
+      }
+    ],
+    "directActivity": {
+      "on": [
+        "asset-scoped-pool"
+      ],
+      "assets": [
+        "edge.tokenOut"
+      ],
+      "derivedExtraTouches": [
+        {
+          "kind": "pool-id-address-tail",
+          "on": [
+            "call-target",
+            "log-emitter",
+            "asset-transfer-endpoint"
+          ],
+          "assets": [
+            "edge.tokenIn"
+          ]
+        }
+      ]
     }
   }
 }

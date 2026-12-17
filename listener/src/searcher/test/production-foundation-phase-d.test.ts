@@ -303,8 +303,16 @@ test("Phase D: Acceptance Dependency Fingerprints track real repo capabilities a
     "touch capability fingerprint must track runtime/backrun-victim-runtime.ts",
   );
   assert(
-    realFp.trackedFiles.touch.includes("searcher/venues/shared-touched.json"),
-    "touch capability fingerprint must track venues/shared-touched.json",
+    !realFp.trackedFiles.touch.includes("searcher/venues/shared-touched.json"),
+    "retired venues/shared-touched.json must not be tracked in touch capability fingerprint",
+  );
+  assert(
+    realFp.trackedFiles.touch.includes("searcher/sql-pool-leg-resolver.ts"),
+    "touch capability fingerprint must track sql-pool-leg-resolver.ts",
+  );
+  assert(
+    realFp.trackedFiles.touch.includes("searcher/sql-oracle-touch-dependencies.ts"),
+    "touch capability fingerprint must track sql-oracle-touch-dependencies.ts",
   );
   assert(
     realFp.trackedFiles.touch.includes("searcher/venues/production-pool-log-scopes.ts"),

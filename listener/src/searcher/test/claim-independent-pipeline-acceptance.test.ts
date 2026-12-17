@@ -45,12 +45,12 @@ import {
   buildClaimRefreshIndicesFromTables,
   collectClaimRule43CausalTargets,
   computeTemplateCodeHash,
-  EETH_REBASE_BLOCK_26591514_TX244_PRECURSOR_FIXTURE,
   evaluateClaimRefreshObservations,
   evaluateClaimRule4,
   extractClaimTouchBindings,
   mergeClaimRule43IntoAuditResult,
 } from "../claim/claim-touch-bindings.js";
+import { familyTouchedScopeForSelector } from "../venues/production-pool-log-scopes.js";
 import {
   claimRule43CacheKey,
   readClaimRule43CausalCache,
@@ -433,7 +433,12 @@ test("Orthogonal Claim Gates 1-4: bytecode cluster revocation drops Gate 2, zero
   ]);
   const balIface = new ethers.Interface(["function balanceOf(address) view returns (uint256)"]);
 
-  const fixture = EETH_REBASE_BLOCK_26591514_TX244_PRECURSOR_FIXTURE;
+  const declaredPrecursor = familyTouchedScopeForSelector("0xbc25cf77")!.precursorFixtures[0]!;
+  const fixture = {
+    sushiV2EethPair: declaredPrecursor.target,
+    eethToken: declaredPrecursor.tokenOut,
+    etherFiLiquidityPool: declaredPrecursor.externalTouches[0]!.poolAddress,
+  };
   const targets = [
     fixture.sushiV2EethPair,
     ...Array.from({ length: 9 }, (_, i) => `0x000000000000000000000000000000000000900${i}`),

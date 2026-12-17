@@ -28,6 +28,7 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { gunzipSync } from 'node:zlib';
 import {
   DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
   classifyAcceptanceInvalidationScope,
@@ -490,15 +491,36 @@ export async function packageManualLiveRelease({
   }
   const srcTouchBindings = join(acceptanceRoot, 'tables/touch-bindings/edge-touch-bindings.ndjson.gz');
   const srcClaimTouchBindings = join(acceptanceRoot, 'tables/touch-bindings/claim-touch-bindings.ndjson.gz');
+  const assertStrictV2TouchTable = (filePath, expectedFormat, label) => {
+    const gz = readFileSync(filePath);
+    const plain = gunzipSync(gz).toString('utf8');
+    const nl = plain.indexOf('\n');
+    const hdr = JSON.parse(nl >= 0 ? plain.slice(0, nl) : plain);
+    if (
+      hdr.format !== expectedFormat ||
+      hdr.schemaVersion !== 2 ||
+      hdr.bindingSemantics !== 'per-family-declarative-v2' ||
+      typeof hdr.engineFingerprint !== 'string' ||
+      !/^[a-f0-9]{64}$/i.test(hdr.engineFingerprint) ||
+      !hdr.touchedDigestBySelector ||
+      typeof hdr.touchedDigestBySelector !== 'object'
+    ) {
+      throw new Error(
+        `[package] ${label} at ${filePath} is not a strict v2 Touch table (format=${hdr.format}, schemaVersion=${hdr.schemaVersion}); regenerate v2 tables before packaging`,
+      );
+    }
+  };
   if (existsSync(srcTouchBindings) || existsSync(srcClaimTouchBindings)) {
     mkdirSync(join(stagingRelease, 'acceptance/tables/touch-bindings'), { recursive: true, mode: 0o700 });
     if (existsSync(srcTouchBindings)) {
+      assertStrictV2TouchTable(srcTouchBindings, 'parquet-edge-touch-bindings/v2', 'edge-touch-bindings');
       copyFileSync(
         srcTouchBindings,
         join(stagingRelease, 'acceptance/tables/touch-bindings/edge-touch-bindings.ndjson.gz'),
       );
     }
     if (existsSync(srcClaimTouchBindings)) {
+      assertStrictV2TouchTable(srcClaimTouchBindings, 'claim-touch-bindings/v2', 'claim-touch-bindings');
       copyFileSync(
         srcClaimTouchBindings,
         join(stagingRelease, 'acceptance/tables/touch-bindings/claim-touch-bindings.ndjson.gz'),

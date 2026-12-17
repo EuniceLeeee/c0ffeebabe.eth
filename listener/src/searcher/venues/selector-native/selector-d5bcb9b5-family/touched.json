@@ -1,0 +1,9 @@
+{
+  "format": "selector-touched/v1",
+  "selector": "0xd5bcb9b5",
+  "externalCallFilters": {
+    "sameBlockInvariantReadSelectors": [
+      "0xddca3f43"
+    ]
+  }
+}

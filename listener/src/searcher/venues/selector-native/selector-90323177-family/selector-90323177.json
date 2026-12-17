@@ -22,6 +22,48 @@
     "unclassifiedWatch": "each-block",
     "discoveryRuleHash": "2e295986ca0502c1234edb396c248e1e213e45b8380cb894415795bc6a58f986"
   },
+  "touchedScopes": {
+    "format": "selector-touched/v1",
+    "logScopes": [
+      {
+        "address": "0xa17581a9e3356d9a858b789d68b4d866e593ae94",
+        "scopeKind": "asset-scoped",
+        "rules": [
+          {
+            "kind": "topic-address",
+            "topicIndex": 2,
+            "events": [
+              "event BuyCollateral(address indexed buyer, address indexed asset, uint256 baseAmount, uint256 collateralAmount)"
+            ]
+          },
+          {
+            "kind": "topic-address",
+            "topicIndex": 3,
+            "events": [
+              "event SupplyCollateral(address indexed from, address indexed dst, address indexed asset, uint256 amount)",
+              "event WithdrawCollateral(address indexed src, address indexed to, address indexed asset, uint256 amount)",
+              "event AbsorbCollateral(address indexed absorber, address indexed borrower, address indexed asset, uint256 collateralAbsorbed, uint256 usdValue)",
+              "event TransferCollateral(address indexed from, address indexed to, address indexed asset, uint256 amount)"
+            ]
+          },
+          {
+            "kind": "all-assets",
+            "events": [
+              "event Supply(address indexed from, address indexed dst, uint256 amount)",
+              "event Withdraw(address indexed src, address indexed to, uint256 amount)",
+              "event AbsorbDebt(address indexed absorber, address indexed borrower, uint256 basePaidOut, uint256 usdValue)"
+            ]
+          },
+          {
+            "kind": "erc20-mint-burn-all-assets",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+            ]
+          }
+        ]
+      }
+    ]
+  },
   "programs": [
     {
       "type": "independentIdentity",

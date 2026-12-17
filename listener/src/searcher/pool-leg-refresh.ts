@@ -1,5 +1,4 @@
 import { blockTransferEndpoints, type BlockTouchedObservation } from "./blockscan-touched-state.js";
-import { sharedP2pShareTransferTopics, sharedRateConservingVaultTopics } from "./venues/production-pool-log-scopes.js";
 
 export interface PoolLegBinding {
   readonly poolAddress: string; readonly poolId?: string|null; readonly poolNamespace?: string|null;
@@ -20,6 +19,10 @@ export type PoolLogScopes = ((log: {address:string;topics:readonly string[];data
   /** Shared multi-asset pools without bytes32 poolId: returns touched asset
    * addresses (`0x...40` or `"*all*"`), `[]` for non-price events, or `null` when unknown. */
   readonly readAssets?:(log: {address:string;topics:readonly string[];data:string})=>readonly string[]|null;
+  /** Per-family rate-conserving vault event topic0s (e.g. ERC-4626 Deposit/Withdraw). */
+  readonly rateConservingVaultTopics?: ReadonlySet<string>;
+  /** Per-family p2p share-transfer event topic0s (e.g. stETH TransferShares). */
+  readonly p2pShareTransferTopics?: ReadonlySet<string>;
 };
 const empty:PoolLegSelection=Object.freeze({legIds:Object.freeze([]),stateKeys:Object.freeze([])});
 const address=(s:string)=>/^0x[0-9a-f]{40}$/i.test(s)&&!/^0x0{40}$/i.test(s);
@@ -301,16 +304,19 @@ const ZERO_TOPIC_WORD = "0x00000000000000000000000000000000000000000000000000000
 
 /**
  * Pure peer-to-peer ERC-20 `Transfer(from != 0, to != 0, from != self, to != self)`,
- * `Approval`, and declared p2p share-transfer logs emitted by a vault/share-token contract
+ * `Approval`, and family-declared p2p share-transfer logs emitted by a vault/share-token contract
  * do not alter its supply or share-to-underlying conversion rate (mint/burn, self-transfers,
  * and `asset-transfer-endpoint` balance hits on pools holding the token remain unaffected).
  */
-export function isNonPriceErc20EmitterLog(obs: { readonly address: string; readonly topics: readonly string[] }): boolean {
+export function isNonPriceErc20EmitterLog(
+  obs: { readonly address: string; readonly topics: readonly string[] },
+  p2pShareTransferTopics?: ReadonlySet<string>,
+): boolean {
   if (obs.topics.length !== 3) return false;
   const t0 = obs.topics[0]?.toLowerCase();
   if (!t0) return false;
   if (t0 === ERC20_APPROVAL_TOPIC) return true;
-  if (t0 !== ERC20_TRANSFER_TOPIC && !sharedP2pShareTransferTopics().has(t0)) return false;
+  if (t0 !== ERC20_TRANSFER_TOPIC && !(p2pShareTransferTopics?.has(t0) === true)) return false;
   const t1 = obs.topics[1]?.toLowerCase();
   const t2 = obs.topics[2]?.toLowerCase();
   if (!t1 || !t2 || t1 === ZERO_TOPIC_WORD || t2 === ZERO_TOPIC_WORD) return false;
@@ -319,16 +325,20 @@ export function isNonPriceErc20EmitterLog(obs: { readonly address: string; reado
 }
 
 /**
- * Standard share-token / yield-vault / aToken events declared in `shared-touched.json`
- * (`rateConservingVaultEvents`) that strictly conserve share-to-underlying conversion rate
- * inside the same block. Used ONLY for downstream `"rate-oracle-emitter"` extra-touch legs
- * (primary `"log-emitter"` legs on the vault itself remain unaffected).
+ * Standard share-token / yield-vault / aToken events declared in each family's `touched.json`
+ * (`externalCallFilters.rateConservingVaultEvents`) that strictly conserve share-to-underlying
+ * conversion rate inside the same block. Used ONLY for downstream `"rate-oracle-emitter"`
+ * extra-touch legs (primary `"log-emitter"` legs on the vault itself remain unaffected).
  */
-export function isNonRateChangeVaultEmitterLog(obs: { readonly address: string; readonly topics: readonly string[] }): boolean {
-  if (isNonPriceErc20EmitterLog(obs)) return true;
+export function isNonRateChangeVaultEmitterLog(
+  obs: { readonly address: string; readonly topics: readonly string[] },
+  rateConservingVaultTopics?: ReadonlySet<string>,
+  p2pShareTransferTopics?: ReadonlySet<string>,
+): boolean {
+  if (isNonPriceErc20EmitterLog(obs, p2pShareTransferTopics)) return true;
   const t0 = obs.topics[0]?.toLowerCase();
   if (!t0) return false;
-  if (sharedRateConservingVaultTopics().has(t0)) return true;
+  if (rateConservingVaultTopics?.has(t0) === true) return true;
   // Mint (from == 0) / Burn (to == 0) ERC-20 Transfers paired with share Deposit/Withdraw are rate-conserving.
   if (t0 === ERC20_TRANSFER_TOPIC && obs.topics.length === 3) {
     const t1 = obs.topics[1]?.toLowerCase();
@@ -366,14 +376,14 @@ export function observePoolLegRefresh(index:PoolLegRefreshIndex,obs:BlockTouched
     }else if(acceptsEmitter){
       if(isMgr){
         items.push({address:obs.address,ids});
-      }else if(!isNonPriceErc20EmitterLog(obs)){
+      }else if(!isNonPriceErc20EmitterLog(obs,readIds?.p2pShareTransferTopics)){
         const nonMgrScope=readIds?readIds({address:obs.address,topics:obs.topics,data:obs.data}):null;
         if(!Array.isArray(nonMgrScope)||nonMgrScope.length>0){
           items.push({address:obs.address,ids});
         }
       }
     }
-    if(acceptsRateOracle&&!isNonRateChangeVaultEmitterLog(obs)){
+    if(acceptsRateOracle&&!isNonRateChangeVaultEmitterLog(obs,readIds?.rateConservingVaultTopics,readIds?.p2pShareTransferTopics)){
       const roScope=readIds?readIds({address:obs.address,topics:obs.topics,data:obs.data}):null;
       if(!Array.isArray(roScope)||roScope.length>0){
         items.push({address:obs.address,rateOracle:true});
@@ -406,4 +416,125 @@ export function observePoolLegRefresh(index:PoolLegRefreshIndex,obs:BlockTouched
     }
   }
   return items.length?collect(index,items):EMPTY_OBSERVED_REFRESH;
+}
+
+export type ObservedPoolLegRefresh = ReturnType<typeof observePoolLegRefresh>;
+
+export interface ScopedPoolLegSlice {
+  readonly scopeId: string;
+  readonly index: PoolLegRefreshIndex;
+  readonly poolLogScopes?: PoolLogScopes;
+}
+
+/**
+ * Per-selector isolated refresh dispatcher: indexes each selector's own `PoolLegRefreshIndex`
+ * + `PoolLogScopes` by lowercase address (`O(1)` Map lookup on the hot path) so events on a
+ * shared contract are decoded independently under each selector's own `touched.json` rules
+ * without cross-family bleed or conflict.
+ */
+export class ScopedPoolLegDispatcher {
+  readonly #slicesByAddr = new Map<string, readonly ScopedPoolLegSlice[]>();
+  readonly addresses: readonly string[];
+
+  constructor(slices: readonly ScopedPoolLegSlice[]) {
+    const map = new Map<string, ScopedPoolLegSlice[]>();
+    for (const slice of slices) {
+      for (const addr of slice.index.addresses) {
+        let list = map.get(addr);
+        if (!list) {
+          list = [];
+          map.set(addr, list);
+        }
+        list.push(slice);
+      }
+    }
+    for (const [addr, list] of map) {
+      this.#slicesByAddr.set(addr, Object.freeze(list));
+    }
+    this.addresses = Object.freeze([...map.keys()]);
+  }
+
+  observe(obs: BlockTouchedObservation): ObservedPoolLegRefresh {
+    if (obs.kind === "call") {
+      const slices = this.#slicesByAddr.get(obs.target.toLowerCase());
+      if (!slices || slices.length === 0) return EMPTY_OBSERVED_REFRESH;
+      if (slices.length === 1) {
+        return observePoolLegRefresh(slices[0]!.index, obs, slices[0]!.poolLogScopes);
+      }
+      return mergeObservedRefreshes(slices.map((s) => observePoolLegRefresh(s.index, obs, s.poolLogScopes)));
+    }
+    const emitterSlices = this.#slicesByAddr.get(obs.address.toLowerCase());
+    const endpoints = blockTransferEndpoints(obs.topics);
+    let candidate: ScopedPoolLegSlice | undefined;
+    let multi: Set<ScopedPoolLegSlice> | undefined;
+    const addSlice = (s: ScopedPoolLegSlice) => {
+      if (candidate === undefined) {
+        candidate = s;
+      } else if (candidate !== s) {
+        if (!multi) multi = new Set([candidate]);
+        multi.add(s);
+      }
+    };
+    if (emitterSlices) {
+      for (let i = 0; i < emitterSlices.length; i++) addSlice(emitterSlices[i]!);
+    }
+    for (let i = 0; i < endpoints.length; i++) {
+      const epSlices = this.#slicesByAddr.get(endpoints[i]!);
+      if (epSlices) {
+        for (let j = 0; j < epSlices.length; j++) addSlice(epSlices[j]!);
+      }
+    }
+    if (candidate === undefined) return EMPTY_OBSERVED_REFRESH;
+    if (!multi) {
+      return observePoolLegRefresh(candidate.index, obs, candidate.poolLogScopes);
+    }
+    const results: ObservedPoolLegRefresh[] = [];
+    for (const s of multi) {
+      const r = observePoolLegRefresh(s.index, obs, s.poolLogScopes);
+      if (r.legIds.length > 0 || r.fallbackManagers.length > 0 || r.touchedPoolKeys.length > 0) {
+        results.push(r);
+      }
+    }
+    return mergeObservedRefreshes(results);
+  }
+}
+
+function mergeObservedRefreshes(results: readonly ObservedPoolLegRefresh[]): ObservedPoolLegRefresh {
+  let single: ObservedPoolLegRefresh | undefined;
+  let nonEmpty = 0;
+  for (const r of results) {
+    if (r.legIds.length === 0 && r.fallbackManagers.length === 0 && r.touchedPoolKeys.length === 0) continue;
+    nonEmpty++;
+    if (nonEmpty === 1) single = r;
+  }
+  if (nonEmpty === 0) return EMPTY_OBSERVED_REFRESH;
+  if (nonEmpty === 1) return single!;
+  const legIds = new Set<string>();
+  const stateKeys = new Set<string>();
+  const directLegIds = new Set<string>();
+  const directStateKeys = new Set<string>();
+  const directPools = new Map<string, { poolAddress: string; poolId?: string }>();
+  const touchedPoolKeys = new Set<string>();
+  const fallbackLegIds = new Set<string>();
+  const fallbackManagers = new Set<string>();
+  for (const r of results) {
+    for (const x of r.legIds) legIds.add(x);
+    for (const x of r.stateKeys) stateKeys.add(x);
+    for (const x of r.directLegIds) directLegIds.add(x);
+    for (const x of r.directStateKeys) directStateKeys.add(x);
+    for (const p of r.directPools) directPools.set(touchedPoolKey(p.poolAddress, p.poolId), p);
+    for (const x of r.touchedPoolKeys) touchedPoolKeys.add(x);
+    for (const x of r.fallbackLegIds) fallbackLegIds.add(x);
+    for (const x of r.fallbackManagers) fallbackManagers.add(x);
+  }
+  return {
+    legIds: Object.freeze([...legIds]),
+    stateKeys: Object.freeze([...stateKeys]),
+    directLegIds: Object.freeze([...directLegIds]),
+    directStateKeys: Object.freeze([...directStateKeys]),
+    directPools: [...directPools.values()],
+    touchedPoolKeys: [...touchedPoolKeys],
+    fallbackLegIds: Object.freeze([...fallbackLegIds]),
+    fallbackManagers: [...fallbackManagers],
+  };
 }

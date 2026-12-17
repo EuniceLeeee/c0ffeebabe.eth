@@ -134,7 +134,10 @@ import {
   type Rule43CandidateTxResolverFn,
   type Rule43ContractTxProbeFn,
 } from "../rule4-causal-precision-replay.js";
-import { productionPoolLogScopes } from "../venues/production-pool-log-scopes.js";
+import {
+  computeTouchedEngineFingerprint,
+  productionPoolLogScopes,
+} from "../venues/production-pool-log-scopes.js";
 import {
   analyzeQuotedEdgeFunnel,
   classifyGraphPhysics,
@@ -3667,9 +3670,11 @@ async function resolveVerifiedOfflineOracleTouchFacts(input: {
   const oracleEdges = input.edges.filter((e) => declarationsBySelector.has(e.selector.toLowerCase()));
   if (oracleEdges.length === 0) return new Map();
 
+  const engineFingerprint = computeTouchedEngineFingerprint();
   const cacheFingerprint = sha256Hex(
     JSON.stringify({
-      v: 1,
+      v: 2,
+      engineFingerprint,
       anchorBlock: input.anchorBlock,
       anchorBlockHash: input.anchorBlockHash.toLowerCase(),
       decls: declPayload,
@@ -3685,7 +3690,7 @@ async function resolveVerifiedOfflineOracleTouchFacts(input: {
         targetsByEdge?: Record<string, string[]>;
       };
       if (
-        parsed.format === "verified-oracle-touch-facts/v1" &&
+        parsed.format === "verified-oracle-touch-facts/v2" &&
         parsed.fingerprint === cacheFingerprint &&
         parsed.targetsByEdge &&
         typeof parsed.targetsByEdge === "object"
@@ -3712,9 +3717,46 @@ async function resolveVerifiedOfflineOracleTouchFacts(input: {
       body: JSON.stringify({ jsonrpc: "2.0", id: rpcCounter++, method, params }),
       signal: AbortSignal.timeout(20_000),
     });
-    if (!res.ok) throw new Error(`oracle fact RPC HTTP ${res.status}`);
-    const body = (await res.json()) as { result?: unknown; error?: unknown };
-    if (body.error != null) throw new Error("oracle fact RPC reverted");
+    if (!res.ok) {
+      const httpErr = new Error(`oracle fact RPC HTTP ${res.status}`) as Error & { status?: number };
+      httpErr.status = res.status;
+      throw httpErr;
+    }
+    const body = (await res.json()) as {
+      result?: unknown;
+      error?: { code?: number; message?: string; data?: unknown } | string | null;
+    };
+    if (body.error != null) {
+      const errObj = typeof body.error === "object" ? body.error : { message: String(body.error) };
+      const errMsg = typeof errObj.message === "string" ? errObj.message : String(body.error);
+      const rpcErr = new Error(errMsg) as Error & { rpcCode?: number; data?: unknown; evmRevert?: boolean };
+      if (typeof errObj.code === "number") rpcErr.rpcCode = errObj.code;
+      if (errObj.data !== undefined) rpcErr.data = errObj.data;
+      const lower = errMsg.toLowerCase();
+      const isNonRevertNodeErr =
+        lower.includes("429") ||
+        lower.includes("rate limit") ||
+        lower.includes("too many requests") ||
+        lower.includes("timeout") ||
+        lower.includes("header not found") ||
+        lower.includes("missing trie node") ||
+        lower.includes("internal error") ||
+        errObj.code === -32603 ||
+        errObj.code === -32005 ||
+        errObj.code === -32002;
+      if (
+        !isNonRevertNodeErr &&
+        (errObj.code === 3 ||
+          lower.includes("execution reverted") ||
+          lower.includes("vm execution error") ||
+          lower.includes("invalid opcode") ||
+          lower.includes("out of gas") ||
+          lower.includes("revert"))
+      ) {
+        rpcErr.evmRevert = true;
+      }
+      throw rpcErr;
+    }
     return body.result;
   };
 
@@ -3756,7 +3798,8 @@ async function resolveVerifiedOfflineOracleTouchFacts(input: {
       tmp,
       JSON.stringify(
         {
-          format: "verified-oracle-touch-facts/v1",
+          format: "verified-oracle-touch-facts/v2",
+          engineFingerprint,
           anchorBlock: input.anchorBlock,
           anchorBlockHash: input.anchorBlockHash.toLowerCase(),
           fingerprint: cacheFingerprint,
@@ -5332,58 +5375,85 @@ export async function runUnifiedProtocolAcceptance(
         windowBlocks: gate4WindowBlocks,
       });
 
-      if (rule43Targets.length > 0 && (options.rule43CausalProbers || options.rpcUrl)) {
-        const rule43CacheFile = join(layout.root, "rule4-causal-replay-cache.json");
-        const rpcFor43 = options.rule43CausalProbers ? undefined : createGzipJsonRpcProvider(options.rpcUrl!);
-        try {
-          const probers =
-            options.rule43CausalProbers ??
-            createRpcRule43CausalProbers({
-              rpcSend: (method, params) => rpcFor43!.send(method, [...params]),
-              fetchTx: (h) => rpcFor43!.getTransaction(h),
-              fetchReceipt: (h) => rpcFor43!.getTransactionReceipt(h),
-              fetchFullBlockByNumber: (n) => rpcFor43!.send("eth_getBlockByNumber", [`0x${n.toString(16)}`, true]),
-              anchorBlock: bundle.anchorBlock,
-              activeEdges: activeAllQuotedEdges,
-              edgeProgramKeyByEdgeId,
-              primaryPoolActivity: runtimeRefresh.sqlPoolActivity,
-              runtimeExtraPoolTouches: runtimeRefresh.finalExtraPoolTouches,
-              poolLogScopes,
-              selectorDefinitions: bundle.selectorDefinitions,
-              continuation: bundle.continuation,
-              externalContractFacts: gate4Extracted.externalContractFacts,
-              executor,
-              transactionOrigin,
-              sourceStore: bundle.witnessSourceStore,
-              txIndexCache,
-              lookupTxIndices,
-              fundingCache: sharedGate3FundingCache,
-              isRateLimitError: isRpcRateLimitError,
-              resolveIdentity: (def, edge, source, pinnedBlockHash) =>
-                resolveAnvilEdgeSourceIdentity(def, edge, source, rpcFor43!, pinnedBlockHash),
-              runWithLimiter: (fn) => replayLimiter.run(fn),
+      if (rule43Targets.length > 0) {
+        if (options.rule43CausalProbers || options.rpcUrl) {
+          const rule43CacheFile = join(layout.root, "rule4-causal-replay-cache.json");
+          const rpcFor43 = options.rule43CausalProbers ? undefined : createGzipJsonRpcProvider(options.rpcUrl!);
+          try {
+            const probers =
+              options.rule43CausalProbers ??
+              createRpcRule43CausalProbers({
+                rpcSend: (method, params) => rpcFor43!.send(method, [...params]),
+                fetchTx: (h) => rpcFor43!.getTransaction(h),
+                fetchReceipt: (h) => rpcFor43!.getTransactionReceipt(h),
+                fetchFullBlockByNumber: (n) => rpcFor43!.send("eth_getBlockByNumber", [`0x${n.toString(16)}`, true]),
+                anchorBlock: bundle.anchorBlock,
+                activeEdges: activeAllQuotedEdges,
+                edgeProgramKeyByEdgeId,
+                primaryPoolActivity: runtimeRefresh.sqlPoolActivity,
+                runtimeExtraPoolTouches: runtimeRefresh.finalExtraPoolTouches,
+                poolLogScopes,
+                selectorDefinitions: bundle.selectorDefinitions,
+                continuation: bundle.continuation,
+                externalContractFacts: gate4Extracted.externalContractFacts,
+                executor,
+                transactionOrigin,
+                sourceStore: bundle.witnessSourceStore,
+                txIndexCache,
+                lookupTxIndices,
+                fundingCache: sharedGate3FundingCache,
+                isRateLimitError: isRpcRateLimitError,
+                resolveIdentity: (def, edge, source, pinnedBlockHash) =>
+                  resolveAnvilEdgeSourceIdentity(def, edge, source, rpcFor43!, pinnedBlockHash),
+                runWithLimiter: (fn) => replayLimiter.run(fn),
+              });
+            const run43 = () =>
+              withProgramBindingStore(bundle.programBindings, () =>
+                runRule43CausalPrecisionGate({
+                  targets: rule43Targets,
+                  familySemanticDigestBySelector,
+                  cacheFilePath: rule43CacheFile,
+                  resolveCandidateTxs: probers.resolveCandidateTxs,
+                  probeTx: probers.probeTx,
+                  maxConcurrency: Math.min(4, Math.max(3, maxReplayConcurrency)),
+                  log: (line) => console.error(line),
+                }),
+              );
+            const causalOutcomes = bundle.witnessSourceStore
+              ? await bundle.witnessSourceStore.withDeferredFlush(run43)
+              : await run43();
+            rule4Report = mergeRule43IntoAuditReport(baseRule4Report, causalOutcomes, {
+              expectedTargetCount: rule43Targets.length,
+              expectedSelectors: rule43Targets.flatMap((t) => t.families.map((f) => f.selector)),
             });
-          const run43 = () =>
-            withProgramBindingStore(bundle.programBindings, () =>
-              runRule43CausalPrecisionGate({
-                targets: rule43Targets,
-                familySemanticDigestBySelector,
-                cacheFilePath: rule43CacheFile,
-                resolveCandidateTxs: probers.resolveCandidateTxs,
-                probeTx: probers.probeTx,
-                maxConcurrency: Math.min(4, Math.max(3, maxReplayConcurrency)),
-                log: (line) => console.error(line),
+          } finally {
+            rpcFor43?.destroy();
+          }
+        } else {
+          const synthesizedInconclusive = rule43Targets.flatMap((t) =>
+            t.families.map((fam) =>
+              Object.freeze({
+                contractAddress: t.contractAddress,
+                selector: fam.selector,
+                totalPhysicalPools: fam.totalPhysicalPools,
+                evaluatedPools: 0,
+                changedPools: 0,
+                changeRatio: null,
+                sampledTxCount: 0,
+                bestTxHash: null,
+                status: "INCONCLUSIVE" as const,
+                passed: false,
+                failureReason: `Rule 4.3 INCONCLUSIVE (missing_rpc_or_prober): unscoped shared contract ${t.contractAddress} (${fam.totalPhysicalPools} physical pools in ${fam.selector}) cannot skip causal replay`,
               }),
-            );
-          const causalOutcomes = bundle.witnessSourceStore
-            ? await bundle.witnessSourceStore.withDeferredFlush(run43)
-            : await run43();
-          rule4Report = mergeRule43IntoAuditReport(baseRule4Report, causalOutcomes);
-        } finally {
-          rpcFor43?.destroy();
+            ),
+          );
+          rule4Report = mergeRule43IntoAuditReport(baseRule4Report, synthesizedInconclusive, {
+            expectedTargetCount: rule43Targets.length,
+            expectedSelectors: rule43Targets.flatMap((t) => t.families.map((f) => f.selector)),
+          });
         }
       } else {
-        rule4Report = baseRule4Report;
+        rule4Report = mergeRule43IntoAuditReport(baseRule4Report, [], { expectedTargetCount: 0 });
       }
 
       let failedRule4Count = 0;
@@ -5809,10 +5879,17 @@ export async function runUnifiedProtocolAcceptance(
     }
 
     const priorReceipt = readAcceptanceReceipt(layout.receiptFile);
+    const gate4StrictTouchVerified = Boolean(
+      shouldRunGate4 &&
+        gate4Extracted &&
+        rule4Report &&
+        rule4Report.passed &&
+        rule4Report.rule43Status === "PASS",
+    );
     const verifiedCapabilities: AcceptanceCapabilityName[] = [
       "compiler",
       "pricing",
-      ...(shouldRunGate4 && gate4Extracted && rule4Report ? (["touch"] as const) : []),
+      ...(gate4StrictTouchVerified ? (["touch"] as const) : []),
     ];
     const currentCapabilityFingerprints = computeAcceptanceCapabilityFingerprints();
     const mergedCapabilityFingerprints = mergeVerifiedCapabilityFingerprints(

@@ -2003,7 +2003,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       return idx;
     };
 
-    const { loadTouchBindingsTable } = await import("./parquet-edge-touch-bindings.js");
+    const { loadVerifiedTouchBindingsTableSync } = await import("./parquet-edge-touch-bindings.js");
     const touchBindingsCache = new Map<
       string,
       import("./parquet-edge-touch-bindings.js").LoadedTouchBindingsTable | null
@@ -2020,10 +2020,11 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         return null;
       }
       try {
-        const loaded = loadTouchBindingsTable(tbPath);
+        const loaded = loadVerifiedTouchBindingsTableSync(tbPath);
         touchBindingsCache.set(readyDir, loaded);
         return loaded;
-      } catch {
+      } catch (err) {
+        if (replayMode === "production") throw err;
         touchBindingsCache.set(readyDir, null);
         return null;
       }
@@ -4371,28 +4372,95 @@ async function main(): Promise<void> {
 
   process.env.SEARCHER_SQL_LIVE_INPUT_PATH = readyRef.inputPath;
   process.env.SEARCHER_SQL_LIVE_INPUT_SHA256 = readyRef.inputSha256;
+  const resolveSealedReceiptDoc = (): {
+    touchBindings?: { sha256?: string };
+    claimBindings?: { sha256?: string };
+    claimTouchBindings?: { sha256?: string };
+  } | null => {
+    const candidates = [
+      process.env.SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH?.trim() || "",
+      join(readyRef.readyDir, "protocol-acceptance-receipt.json"),
+      join(dirname(readyRef.readyDir), "acceptance", "protocol-acceptance-receipt.json"),
+      join(dirname(readyRef.readyDir), "protocol-acceptance-receipt.json"),
+    ].filter((p) => p.length > 0);
+    for (const p of candidates) {
+      if (existsSync(p)) {
+        try {
+          return JSON.parse(readFileSync(p, "utf8")) as {
+            touchBindings?: { sha256?: string };
+            claimBindings?: { sha256?: string };
+            claimTouchBindings?: { sha256?: string };
+          };
+        } catch {
+          return null;
+        }
+      }
+    }
+    return null;
+  };
+  const sealedReceiptDoc = resolveSealedReceiptDoc();
   const importedTouchBindingsPath = join(readyRef.readyDir, "edge-touch-bindings.ndjson.gz");
   if (existsSync(importedTouchBindingsPath)) {
-    process.env.SEARCHER_TOUCH_BINDINGS_PATH = importedTouchBindingsPath;
-    process.env.SEARCHER_TOUCH_BINDINGS_SHA256 = createHash("sha256")
+    const actualTbSha = createHash("sha256")
       .update(readFileSync(importedTouchBindingsPath))
       .digest("hex");
+    const sealedTbSha =
+      sealedReceiptDoc?.touchBindings?.sha256?.toLowerCase() ??
+      process.env.SEARCHER_TOUCH_BINDINGS_SHA256?.trim().toLowerCase() ??
+      null;
+    if (replayMode === "production") {
+      assert(
+        sealedTbSha && /^[a-f0-9]{64}$/.test(sealedTbSha),
+        `--replay-mode=production forbids self-computed touch-bindings SHA256; provide sealed protocol-acceptance-receipt.json or explicit SEARCHER_TOUCH_BINDINGS_SHA256 for ${importedTouchBindingsPath}`,
+      );
+      assert.equal(
+        actualTbSha,
+        sealedTbSha,
+        `touch-bindings SHA-256 mismatch against sealed proof (${actualTbSha} !== ${sealedTbSha})`,
+      );
+    }
+    const { loadVerifiedTouchBindingsTableSync } = await import("./parquet-edge-touch-bindings.js");
+    loadVerifiedTouchBindingsTableSync(importedTouchBindingsPath, sealedTbSha ?? actualTbSha);
+    process.env.SEARCHER_TOUCH_BINDINGS_PATH = importedTouchBindingsPath;
+    process.env.SEARCHER_TOUCH_BINDINGS_SHA256 = sealedTbSha ?? actualTbSha;
   } else {
     delete process.env.SEARCHER_TOUCH_BINDINGS_PATH;
     delete process.env.SEARCHER_TOUCH_BINDINGS_SHA256;
   }
   const importedClaimBindingsPath = join(readyRef.readyDir, "claim-bindings.json");
   if (existsSync(importedClaimBindingsPath)) {
-    process.env.SEARCHER_CLAIM_BINDINGS_PATH = importedClaimBindingsPath;
-    process.env.SEARCHER_CLAIM_BINDINGS_SHA256 = createHash("sha256")
+    const actualCbSha = createHash("sha256")
       .update(readFileSync(importedClaimBindingsPath))
       .digest("hex");
+    const sealedCbSha =
+      sealedReceiptDoc?.claimBindings?.sha256?.toLowerCase() ??
+      process.env.SEARCHER_CLAIM_BINDINGS_SHA256?.trim().toLowerCase() ??
+      null;
+    if (replayMode === "production" && sealedCbSha) {
+      assert.equal(actualCbSha, sealedCbSha, "claim-bindings SHA-256 mismatch against sealed proof");
+    }
+    process.env.SEARCHER_CLAIM_BINDINGS_PATH = importedClaimBindingsPath;
+    process.env.SEARCHER_CLAIM_BINDINGS_SHA256 = sealedCbSha ?? actualCbSha;
     const importedClaimTouchPath = join(readyRef.readyDir, "claim-touch-bindings.ndjson.gz");
     if (existsSync(importedClaimTouchPath)) {
-      process.env.SEARCHER_CLAIM_TOUCH_BINDINGS_PATH = importedClaimTouchPath;
-      process.env.SEARCHER_CLAIM_TOUCH_BINDINGS_SHA256 = createHash("sha256")
+      const actualCtbSha = createHash("sha256")
         .update(readFileSync(importedClaimTouchPath))
         .digest("hex");
+      const sealedCtbSha =
+        sealedReceiptDoc?.claimTouchBindings?.sha256?.toLowerCase() ??
+        process.env.SEARCHER_CLAIM_TOUCH_BINDINGS_SHA256?.trim().toLowerCase() ??
+        null;
+      if (replayMode === "production") {
+        assert(
+          sealedCtbSha && /^[a-f0-9]{64}$/.test(sealedCtbSha),
+          `--replay-mode=production forbids self-computed claim-touch-bindings SHA256 for ${importedClaimTouchPath}`,
+        );
+        assert.equal(actualCtbSha, sealedCtbSha, "claim-touch-bindings SHA-256 mismatch against sealed proof");
+      }
+      const { loadVerifiedClaimTouchBindingsTableSync } = await import("./sql-claim-tables.js");
+      loadVerifiedClaimTouchBindingsTableSync(importedClaimTouchPath, sealedCtbSha ?? actualCtbSha);
+      process.env.SEARCHER_CLAIM_TOUCH_BINDINGS_PATH = importedClaimTouchPath;
+      process.env.SEARCHER_CLAIM_TOUCH_BINDINGS_SHA256 = sealedCtbSha ?? actualCtbSha;
     } else {
       delete process.env.SEARCHER_CLAIM_TOUCH_BINDINGS_PATH;
       delete process.env.SEARCHER_CLAIM_TOUCH_BINDINGS_SHA256;

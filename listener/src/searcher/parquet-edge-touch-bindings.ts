@@ -7,7 +7,7 @@ import readline from "node:readline";
 import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
 import zlib from "node:zlib";
-import { keccak256 } from "ethers";
+import { FunctionFragment, keccak256 } from "ethers";
 import {
   DEFAULT_PARQUET_STORE_URI,
   buildStreamingParquetSelectSql,
@@ -34,7 +34,13 @@ import { streamJsonArray } from "./sql-incremental-window-cli.js";
 import type { SqlExtraPoolTouch } from "./strict-production-runtime-session.js";
 import { selectorExecutionResourceKey } from "./venues/selector-execution-keys.js";
 import type { SelectorNativeExecutionDefinition } from "./venues/selector-native-definition.js";
-import { productionLogScopeRegistry } from "./venues/production-pool-log-scopes.js";
+import {
+  computeTouchedEngineFingerprint,
+  familyTouchedScopeForSelector,
+  productionLogScopeRegistry,
+  productionPoolLogScopes,
+  type CompiledFamilyTouchedScope,
+} from "./venues/production-pool-log-scopes.js";
 
 const sha256Hex = (data: Buffer | string): string =>
   createHash("sha256").update(data).digest("hex");
@@ -47,165 +53,59 @@ const ERC20_APPROVAL_TOPIC0 = "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291
 const WETH_DEPOSIT_TOPIC0 = "0xe1fffcc4923d04b559f4d29a8bfc6cda04eb5b0d3c460751c2402c5c5cc9109c";
 const WETH_WITHDRAWAL_TOPIC0 = "0x7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65";
 
-/**
- * Pure `STATICCALL`-only external rate-oracle / immutable metadata selectors whose outputs are
- * mathematically invariant to same-block swaps on the target contract (e.g. Curve cross-block EMA
- * `price_oracle`/`price_w`/`ema_price`, `get_virtual_price`, UniV3 TWAP `observe`, immutable metadata).
- * Only suppresses `extraTouch` when 100% of calls to `target` (`target !== selfAddr`) are `STATICCALL`s
- * in this set; any `CALL` (e.g. Curve MetaPool `exchange`) keeps full refresh tracking.
- */
-const SAME_BLOCK_INVARIANT_RATE_ORACLE_SELECTORS: ReadonlySet<string> = new Set([
-  // Curve cross-block EMA & virtual-price read-only selectors
-  "0x86fc88d3", // price_oracle()
-  "0x556f0dc7", // price_oracle(uint256)
-  "0x68727653", // price_w()
-  "0xcc2b27d7", // ema_price()
-  "0xbb7b8b80", // get_virtual_price()
-  "0x0c46b72a", // lp_price()
-  "0xc6610657", // price_oracle() variant
-  "0x68e654da", // Curve/Resolv EMA report oracle get_price(uint256)
-  // Uniswap V3 TWAP (dt=0 within same block) & immutable metadata
-  "0x883bdbfd", // observe(uint32[])
-  "0xddca3f43", // fee()
-  "0x0dfe1681", // token0()
-  "0xd21220a7", // token1()
-  "0x313ce567", // decimals()
-  "0x5c975abb", // paused()
-  // dYdX Solo Margin immutable market-id lookup
-  "0xc190c2ec", // getMarketIdByTokenAddress(address)
-]);
+const BEACON_IMPLEMENTATION_SEL = FunctionFragment.from("function implementation() view returns (address)")
+  .selector.toLowerCase();
 
-/**
- * Uniswap V3 `OracleLibrary.consult()` TWAP helper selector bundle: when `observe(uint32[])` (`0x883bdbfd`)
- * is invoked alongside `slot0`/`liquidity`/`observations`/`fee`/`token0`/`token1` purely via `STATICCALL`,
- * `slot0` only reads `observationCardinality` for the cross-block TWAP accumulator, which is mathematically
- * invariant to swaps inside the same block timestamp. (Pure `slot0`-only spot hooks without `observe` remain tracked.)
- */
-const UNIV3_TWAP_ORACLE_SELECTORS: ReadonlySet<string> = new Set([
-  "0x883bdbfd", // observe(uint32[])
-  "0x3850c7bd", // slot0()
-  "0x1a686502", // liquidity()
-  "0x252c09d7", // observations(uint256)
-  "0xddca3f43", // fee()
-  "0x0dfe1681", // token0()
-  "0xd21220a7", // token1()
-]);
-
-/**
- * Compound V2 / Rari Fuse / Aave V1 borrower-solvency health-check selectors called during `redeem(uint256)`
- * (`0xdb006a75`): these checks query Chainlink USD feeds solely to verify existing collateralized borrows of
- * the historical redeemer; for a zero-borrow arbitrageur, redemption output is purely `exchangeRateStored`
- * and has zero causal dependence on USD price feeds.
- */
-const BORROW_HEALTH_CHECK_SELECTORS: ReadonlySet<string> = new Set([
-  "0xeabe7d91", // Comptroller.redeemAllowed(address,address,uint256)
-  "0x51dff989", // Comptroller.redeemVerify(address,address,uint256,uint256)
-  "0x79befbd1", // Fuse/Comptroller redeemAllowed variant
-  "0x6c8bb098", // Fuse/Comptroller redeemVerify variant
-  "0x2f8832d6", // Aave V1 LendingPoolCore isTransferAllowed / redeem health check
-  "0xd33219b4", // Aave V1 getUserAccountData / transfer health check
-]);
-
-/**
- * Share-token / ERC-4626 / Aave aToken & debtToken / Rocket Pool rETH / Morpho V2 Adapter /
- * ether.fi LiquidityPool / Peapods / fxSP-Gauge selectors whose routine `Deposit`/`Withdraw`/`Mint`/`Burn`
- * events strictly conserve share-to-underlying conversion rate within a block.
- * When referenced as an `extraTouch` (`target !== selfAddr`), these deps are bound with
- * `on: ["rate-oracle-emitter"]` so routine user deposits/withdrawals do not fan out across unrelated pools,
- * while genuine yield harvests / rebases / `ProfitUnlock` / `RewardsReceived` / `Drip` still wake them.
- */
-const SHARE_RATE_CONSERVING_VAULT_SELECTORS: ReadonlySet<string> = new Set([
-  // ERC-4626 rate reads & standard share-conserving entrypoints
-  "0x07a2d13a", // convertToAssets(uint256)
-  "0xc6e6f592", // convertToShares(uint256)
-  "0x99530b06", // pricePerShare()
-  "0x4cdad506", // previewRedeem(uint256)
-  "0xef8b30f7", // previewDeposit(uint256)
-  "0xb3d7f6b9", // previewMint(uint256)
-  "0x0a28a477", // previewWithdraw(uint256)
-  "0x01e1d114", // totalAssets()
-  "0x38d52e0f", // asset()
-  "0xce96cb77", // maxWithdraw(address)
-  "0x402d267d", // maxDeposit(address)
-  "0xd905777e", // maxRedeem(address)
-  "0xc69507dd", // maxMint(address)
-  "0x03607ceb", // sUSDS ssr()
-  "0xc92aecc4", // sUSDS chi()
-  "0x9b8d6d38", // sUSDS / spUSDT deposit(uint256,address,uint16) referral deposit
-  "0xc63d75b6", // Spark Savings vault view
-  "0x20950933", // sUSDe lastDistributionTimestamp()
-  "0xe7c2a608", // sUSDe getUnvestedAmount()
-  "0x00728f76", // sUSDe vestingAmount()
-  "0x01320fe2", // sUSDe cooldownDuration()
-  "0x35269315", // sUSDe cooldowns/silo view
-  "0xad468d11", // MetaMorpho fee/timelock view
-  "0x2e029228", // MetaMorpho supplyQueueLength
-  "0xc0463711", // Morpho Vault V2 lastUpdate()
-  "0xce04bebb", // Morpho Vault V2 _totalAssets()
-  "0x33f91ebb", // MetaMorpho lastTotalAssets()
-  "0x3acb5624", // MetaMorpho supplyQueue(uint256)
-  "0x568efc07", // MetaMorpho withdrawQueueLength()
-  "0xd04f6889", // sDOLA rate helper
-  "0x62518ddf", // Vault share-rate helper
-  "0x94d77b75", // fxSAVE rate helper
-  "0xc1590cd7", // fxSAVE preview helper
-  "0x6e553f65", // deposit(uint256,address)
-  "0x94bf804d", // mint(uint256,address)
-  "0xb460af94", // withdraw(uint256,address,address)
-  "0xba087652", // redeem(uint256,address,address)
-  "0xad207501", // ERC-4626 internal deposit/withdraw helper
-  // Rocket Pool rETH
-  "0xe6aa216c", // getExchangeRate()
-  "0x8b32fa23", // getEthValue(uint256)
-  "0x7a944a42", // getRethValue(uint256)
-  // Aave V3 aToken & VariableDebtToken
-  "0x1da24f3e", // scaledBalanceOf(address)
-  "0xb1bf962d", // scaledTotalSupply()
-  "0xb16a19de", // UNDERLYING_ASSET_ADDRESS()
-  "0xb18d6afd", // mint(address,address,uint256,uint256)
-  "0xb3f1c93d", // burn(address,address,uint256,uint256)
-  "0x4efecaa5", // transferUnderlyingTo(address,uint256)
-  "0x9ceeaca7", // debtToken mint/burn
-  // Morpho V2 Adapter
-  "0x56c07573", // realAssets()
-  "0x99f7e861", // allocation(bytes32)
-  "0xd8fbc833", // ids()
-  "0x1eadd778", // allocate(bytes,uint256,bytes4,address)
-  "0x4e45f1ff", // deallocate(bytes,uint256,bytes4,address)
-  // ether.fi LiquidityPool
-  "0x561bddf8", // amountForShare(uint256)
-  "0x3a53acb0", // sharesForAmount(uint256)
-  "0x51199700", // getTotalPooledEther()
-  "0x37cfdaca", // totalValueOutOfLp()
-  // Peapods Metavault (pvUSDC)
-  "0x22bbc2d2",
-  "0x9d6c6351",
-  "0x9cfd2f2e",
-  "0x37082c15",
-  "0x3c367282",
-  "0x61325e18",
-  // f(x) Stability Pool Gauge
-  "0x48e5d9f8",
-]);
+function isSameBlockInvariantStaticCallGroup(
+  calls: readonly ExtractedExternalCall[],
+  familyScope: CompiledFamilyTouchedScope | null,
+): boolean {
+  if (!familyScope || calls.length === 0) return false;
+  if (
+    familyScope.sameBlockInvariantReadSelectors.size > 0 &&
+    calls.every((c) => familyScope.sameBlockInvariantReadSelectors.has(c.sel.toLowerCase()))
+  ) {
+    return true;
+  }
+  for (const bundle of familyScope.anchoredInvariantReadBundles) {
+    if (
+      calls.some((c) => c.sel.toLowerCase() === bundle.anchorSelector) &&
+      calls.every((c) => bundle.allowedSelectors.has(c.sel.toLowerCase()))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function isShareRateConservingExtraTouch(
   calls: readonly ExtractedExternalCall[],
+  familyScope: CompiledFamilyTouchedScope | null,
   witnessLog?: WitnessLogSample | null,
 ): boolean {
-  if (calls.length === 0) return false;
+  if (!familyScope || calls.length === 0) return false;
+  const hasVaultSels = familyScope.rateConservingVaultSelectors.size > 0;
+  const hasWitnessGated = familyScope.witnessGatedRateConservingSelectors.size > 0;
+  if (!hasVaultSels && !hasWitnessGated) return false;
   let sawExplicitVaultSel = false;
   for (const c of calls) {
-    if (SHARE_RATE_CONSERVING_VAULT_SELECTORS.has(c.sel)) {
+    const sel = c.sel.toLowerCase();
+    if (familyScope.rateConservingVaultSelectors.has(sel)) {
       sawExplicitVaultSel = true;
       continue;
     }
-    if (c.kind === "staticcall" && SAME_BLOCK_INVARIANT_RATE_ORACLE_SELECTORS.has(c.sel)) {
+    if (c.kind === "staticcall" && familyScope.sameBlockInvariantReadSelectors.has(sel)) {
       continue;
     }
-    // `withdraw(uint256)` on share-rate-conserving gauges (e.g. fxSP-Gauge) when paired with vault selectors
-    // OR when the target's witness log is itself a verified rate-conserving vault/gauge event.
-    if (c.sel === "0x2e1a7d4d") {
-      if (witnessLog && isNonRateChangeVaultEmitterLog(witnessLog)) {
+    if (familyScope.witnessGatedRateConservingSelectors.has(sel)) {
+      if (
+        witnessLog &&
+        isNonRateChangeVaultEmitterLog(
+          witnessLog,
+          familyScope.rateConservingVaultTopics,
+          familyScope.p2pShareTransferTopics,
+        )
+      ) {
         sawExplicitVaultSel = true;
       }
       continue;
@@ -215,8 +115,9 @@ function isShareRateConservingExtraTouch(
   return sawExplicitVaultSel;
 }
 
-export const TOUCH_BINDINGS_FORMAT = "parquet-edge-touch-bindings/v1" as const;
-export const TOUCH_BINDINGS_SCHEMA_VERSION = 1 as const;
+export const TOUCH_BINDINGS_FORMAT = "parquet-edge-touch-bindings/v2" as const;
+export const TOUCH_BINDINGS_SCHEMA_VERSION = 2 as const;
+export const TOUCH_BINDINGS_SEMANTICS = "per-family-declarative-v2" as const;
 const WITNESS_SUBTREE_CACHE_SCHEMA_VERSION = 1;
 
 const isNonZeroAddress = (s: unknown): s is string =>
@@ -309,6 +210,11 @@ export interface EdgeGroundTruthRefreshFact {
 export interface TouchBindingsTableHeader {
   readonly format: typeof TOUCH_BINDINGS_FORMAT;
   readonly schemaVersion: typeof TOUCH_BINDINGS_SCHEMA_VERSION;
+  readonly bindingSemantics: typeof TOUCH_BINDINGS_SEMANTICS;
+  readonly engineFingerprint: string;
+  readonly touchedDigestBySelector: Readonly<Record<string, string>>;
+  readonly chainId?: number;
+  readonly anchorBlockHash?: string;
   readonly sourceEdgesSha256: string;
   readonly fromBlock: number;
   readonly toBlock: number;
@@ -328,6 +234,7 @@ export interface SerializedTouchEntry {
 }
 
 export interface SerializedEdgeTouchBindingRow {
+  readonly v: typeof TOUCH_BINDINGS_SCHEMA_VERSION;
   readonly k: string; // candidateInstanceKey
   readonly t?: readonly SerializedTouchEntry[]; // sqlExtraPoolTouches
   readonly r?: readonly string[]; // extra stateResourceKeys (CALL-only liquidity pools/vaults)
@@ -516,6 +423,7 @@ async function saveWitnessSubtreeCacheAtomic(
 function extractCandidatePoolIdsFromCalldata(
   edge: SqlPriceEdge,
   call: ExtractedExternalCall,
+  familyScope: CompiledFamilyTouchedScope | null,
 ): Set<string> {
   const out = new Set<string>();
   if (edge.poolId !== null) {
@@ -529,19 +437,19 @@ function extractCandidatePoolIdsFromCalldata(
     const word = hex.slice(w * 64, (w + 1) * 64);
     out.add(`0x${word}`);
   }
-  // 3-word struct hash (Ekubo PoolKey: token0, token1, config)
+  // 3-word struct hash
   for (let w = 0; w + 3 <= wordCount; w++) {
     const slice3 = hex.slice(w * 64, (w + 3) * 64);
     out.add(keccak256(`0x${slice3}`).toLowerCase());
   }
-  // 5-word struct hash (Uniswap V4 PoolKey & Morpho MarketParams)
+  // 5-word struct hash
   for (let w = 0; w + 5 <= wordCount; w++) {
     const slice5 = hex.slice(w * 64, (w + 5) * 64);
     out.add(keccak256(`0x${slice5}`).toLowerCase());
   }
-  const registry = productionLogScopeRegistry();
+  const scopeReg = familyScope ?? productionLogScopeRegistry();
   // Pair-scoped liquidity singletons keyed by (sender, token)
-  if (registry.pairScopedSingletons.has(call.target.toLowerCase())) {
+  if (scopeReg.pairScopedSingletons.has(call.target.toLowerCase())) {
     if (isNonZeroAddress(call.sender)) out.add(padAssetPoolId(call.sender));
     for (const tok of [edge.tokenIn, edge.tokenOut]) {
       const normalized = /^0x0{40}$/i.test(tok) ? "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" : tok.toLowerCase();
@@ -549,7 +457,7 @@ function extractCandidatePoolIdsFromCalldata(
     }
   }
   // Per-pool / per-vault controllers keyed by `padAssetPoolId(poolOrVaultAddress)`
-  if (registry.addressWordSingletons.has(call.target.toLowerCase())) {
+  if (scopeReg.addressWordSingletons.has(call.target.toLowerCase())) {
     if (isNonZeroAddress(edge.poolAddress)) out.add(padAssetPoolId(edge.poolAddress));
     if (isNonZeroAddress(call.sender)) out.add(padAssetPoolId(call.sender));
   }
@@ -580,12 +488,31 @@ function extractCandidateAssetsFromCalldata(
   return out;
 }
 
-function subtreeMatchesMultiTxEdge(edge: SqlPriceEdge, rec: ExtractedSubtreeRecord): boolean {
+function computeInnerSubtreePoolId(
+  rootInputHead: string,
+  slice: { readonly byteOffset: number; readonly byteLength: number },
+): string | null {
+  const startHex = 2 + slice.byteOffset * 2;
+  const endHex = startHex + slice.byteLength * 2;
+  if (!rootInputHead.startsWith("0x") || rootInputHead.length < endHex) return null;
+  return keccak256(`0x${rootInputHead.slice(startHex, endHex)}`).toLowerCase();
+}
+
+function subtreeMatchesMultiTxEdge(
+  edge: SqlPriceEdge,
+  rec: ExtractedSubtreeRecord,
+  familyScope?: CompiledFamilyTouchedScope | null,
+): boolean {
   const sel = edge.selector.toLowerCase();
-  if (sel === "0x48c89491") {
-    if (rec.rootSelector !== "0xf3cd914c" || rec.rootInputHead.length < 330 || !edge.poolId) return false;
-    const computedId = keccak256(`0x${rec.rootInputHead.slice(10, 330)}`).toLowerCase();
-    return computedId === edge.poolId.toLowerCase();
+  const innerMatch = (familyScope ?? familyTouchedScopeForSelector(sel))?.innerSubtreeMatch;
+  if (innerMatch) {
+    if (rec.rootSelector !== innerMatch.innerSelector) return false;
+    if (innerMatch.poolIdKeccakInputSlice) {
+      if (!edge.poolId) return false;
+      const computedId = computeInnerSubtreePoolId(rec.rootInputHead, innerMatch.poolIdKeccakInputSlice);
+      return computedId !== null && computedId === edge.poolId.toLowerCase();
+    }
+    return rec.poolAddr === edge.poolAddress.toLowerCase();
   }
   if (rec.poolAddr !== edge.poolAddress.toLowerCase()) return false;
   if (rec.rootSelector !== sel) return false;
@@ -640,10 +567,22 @@ export function deriveKnownScopedVaultSets(options: {
       : [...(options.definitions as Iterable<SelectorNativeExecutionDefinition>)];
   const assetScopedSelectors = new Set<string>();
   if (Boolean(options.poolLogScopes.readAssets)) {
-    for (const cs of ["0xa415bcad", "0xf3fef3a3", "0x4b8a3529"]) assetScopedSelectors.add(cs);
     for (const def of defList) {
-      if ((def.directState?.on as readonly string[] | undefined)?.includes("asset-scoped-pool")) {
+      if (
+        (def.directState?.on as readonly string[] | undefined)?.includes("asset-scoped-pool") ||
+        def.touchedScopes?.directActivity?.on.includes("asset-scoped-pool")
+      ) {
         assetScopedSelectors.add(def.selector.toLowerCase());
+      }
+    }
+    if (options.edges) {
+      for (const e of options.edges) {
+        const sel = e.selector.toLowerCase();
+        if (assetScopedSelectors.has(sel)) continue;
+        const fam = familyTouchedScopeForSelector(sel);
+        if (fam?.directActivity?.on.includes("asset-scoped-pool")) {
+          assetScopedSelectors.add(sel);
+        }
       }
     }
   }
@@ -679,6 +618,7 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
   readonly assetScopedAddresses: ReadonlySet<string>;
   readonly verifiedOracleTouchTargets?: ReadonlySet<string>;
   readonly singletonTopicsByAddr?: ReadonlyMap<string, readonly SingletonTopicSampleFact[]>;
+  readonly familyScope?: CompiledFamilyTouchedScope | null;
 }): {
   readonly touches: readonly SqlExtraPoolTouch[];
   readonly resourceKeys: readonly string[];
@@ -686,6 +626,16 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
 } {
   const { edge, subtrees } = input;
   const selfAddr = edge.poolAddress.toLowerCase();
+  const familyScope =
+    input.familyScope !== undefined
+      ? input.familyScope
+      : familyTouchedScopeForSelector(edge.selector);
+  const scopeFallbackRegistry = familyScope ?? productionLogScopeRegistry();
+  const prodScopes = productionPoolLogScopes();
+  const activePoolLogScopes =
+    familyScope && input.poolLogScopes === prodScopes
+      ? familyScope.poolLogScopes
+      : input.poolLogScopes;
   const primary = subtrees[0] ?? null;
 
   const callsByTarget = new Map<
@@ -748,32 +698,32 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
     }
   }
 
-  // For non-credit `redeem(uint256)` (`0xdb006a75`), track transitive sub-calls originating inside
-  // borrower-solvency health checks (`redeemAllowed`/`redeemVerify`/`isTransferAllowed` on Comptroller /
-  // LendingPoolCore) so borrow-collateral Chainlink USD feeds are not spuriously bound to zero-borrow redemptions.
-  const borrowHealthActors = new Set<string>();
-  if (edge.selector.toLowerCase() === "0xdb006a75") {
+  // Track transitive sub-calls originating inside family-declared non-causal health-check selectors
+  // (declared in that family's `touched.json` `externalCallFilters.ignoreTransitiveStaticCallsFromSelectors`).
+  const ignoredStaticCallActors = new Set<string>();
+  const ignoreFromSels = familyScope?.ignoreTransitiveStaticCallsFromSelectors;
+  if (ignoreFromSels && ignoreFromSels.size > 0) {
     for (const c of rawExternalCalls) {
-      if (BORROW_HEALTH_CHECK_SELECTORS.has(c.sel.toLowerCase()) && isNonZeroAddress(c.target)) {
-        borrowHealthActors.add(c.target.toLowerCase());
+      if (ignoreFromSels.has(c.sel.toLowerCase()) && isNonZeroAddress(c.target)) {
+        ignoredStaticCallActors.add(c.target.toLowerCase());
       }
     }
-    let expandedHealth = borrowHealthActors.size > 0;
-    while (expandedHealth) {
-      expandedHealth = false;
+    let expandedIgnored = ignoredStaticCallActors.size > 0;
+    while (expandedIgnored) {
+      expandedIgnored = false;
       for (const c of rawExternalCalls) {
         const s = c.sender.toLowerCase();
         const t = c.target.toLowerCase();
         if (
-          borrowHealthActors.has(s) &&
+          ignoredStaticCallActors.has(s) &&
           isNonZeroAddress(t) &&
           t !== selfAddr &&
-          !borrowHealthActors.has(t) &&
+          !ignoredStaticCallActors.has(t) &&
           !input.scopedSingletonAddresses.has(t) &&
           !input.assetScopedAddresses.has(t)
         ) {
-          borrowHealthActors.add(t);
-          expandedHealth = true;
+          ignoredStaticCallActors.add(t);
+          expandedIgnored = true;
         }
       }
     }
@@ -786,10 +736,10 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
       if (!isNonZeroAddress(t) || t === selfAddr || t === WETH_LOWER || t === PERMIT2_LOWER) continue;
       // Skip sub-calls originating FROM inside settled ERC-20 token implementations.
       if (tokenInternalActors.has(s)) continue;
-      // Skip `STATICCALL` oracle lookups originating inside borrower-solvency health checks on `0xdb006a75`.
-      if (c.kind === "staticcall" && borrowHealthActors.has(s)) continue;
+      // Skip `STATICCALL` oracle lookups originating inside family-declared non-causal actors.
+      if (c.kind === "staticcall" && ignoredStaticCallActors.has(s)) continue;
       // Skip EIP-1967 Beacon Proxy `implementation()` code-pointer lookups.
-      if (c.kind === "staticcall" && c.sel === "0x5c60da1b") continue;
+      if (c.kind === "staticcall" && c.sel.toLowerCase() === BEACON_IMPLEMENTATION_SEL) continue;
       // Skip pure empty-calldata Native ETH transfer / fee payout (`receive()` fallback to any external address != selfAddr).
       if (c.kind === "call" && c.sel === "0x") {
         continue;
@@ -818,14 +768,14 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
     if (input.scopedSingletonAddresses.has(target)) {
       const candidateIds = new Set<string>();
       for (const c of info.calls) {
-        for (const id of extractCandidatePoolIdsFromCalldata(edge, c)) {
+        for (const id of extractCandidatePoolIdsFromCalldata(edge, c, familyScope)) {
           candidateIds.add(id);
         }
       }
       const targetLogs = allSubtreeLogs.filter((l) => l.address === target);
       const decodedByPid = new Map<string, WitnessLogSample>();
       for (const l of targetLogs) {
-        const ids = input.poolLogScopes(l);
+        const ids = activePoolLogScopes(l);
         if (Array.isArray(ids)) {
           for (const id of ids) {
             const canon = canonicalPhysicalPoolId(id);
@@ -838,19 +788,19 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
 
       let matchedPids: string[] = [...decodedByPid.keys()].filter((pid) => candidateIds.has(pid));
       if (matchedPids.length === 0 && decodedByPid.size > 0) {
-        // All logs in `allSubtreeLogs` were emitted inside this edge's pruned swap subtree (e.g. 2-pool Balancer V2 batchSwap).
+        // All logs in `allSubtreeLogs` were emitted inside this edge's pruned swap subtree.
         matchedPids = [...decodedByPid.keys()];
       }
       if (matchedPids.length === 0 && kind === "staticcall" && candidateIds.size > 0) {
-        // Exclude raw storage-slot `extsload` selectors where the bytes32 argument is a keccak storage slot rather than a poolId.
-        const EXTSLOAD_SELS = new Set(["0xf135baaa", "0x35fd631a", "0xdbd035ff"]);
-        const registry = productionLogScopeRegistry();
-        const isKeccakSingleton = registry.keccakIdSingletons.has(target);
-        const isPerPoolAddrSingleton = registry.addressWordSingletons.has(target);
+        // Exclude declared raw storage-slot selectors (e.g. `extsload`) where the bytes32 argument is a storage slot rather than a poolId.
+        const ignoredCalldataSels =
+          scopeFallbackRegistry.ignorePoolIdCalldataSelectorsByAddr.get(target);
+        const isKeccakSingleton = scopeFallbackRegistry.keccakIdSingletons.has(target);
+        const isPerPoolAddrSingleton = scopeFallbackRegistry.addressWordSingletons.has(target);
         const nonExtsloadIds = new Set<string>();
         for (const c of info.calls) {
-          if (EXTSLOAD_SELS.has(c.sel)) continue;
-          for (const id of extractCandidatePoolIdsFromCalldata(edge, c)) {
+          if (ignoredCalldataSels?.has(c.sel.toLowerCase())) continue;
+          for (const id of extractCandidatePoolIdsFromCalldata(edge, c, familyScope)) {
             if (!/^0x[0-9a-f]{64}$/i.test(id) || /^0x0{64}$/i.test(id)) continue;
             if (isKeccakSingleton && /^0x0{56}[0-9a-f]{8}$/i.test(id)) continue;
             if (isPerPoolAddrSingleton && !/^0x0{24}[0-9a-f]{40}$/i.test(id)) continue;
@@ -865,7 +815,7 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
       if (matchedPids.length === 0) {
         // Only flag unresolved if `target` actually emitted pool-state logs in this subtree (not pure `[]` custody/ERC6909 ledger logs).
         const hasStateTargetLog = targetLogs.some((l) => {
-          const ids = input.poolLogScopes(l);
+          const ids = activePoolLogScopes(l);
           return ids === null || ids.length > 0;
         });
         if (hasStateTargetLog) {
@@ -901,7 +851,7 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
         let singletonWitnessLog = decodedByPid.get(pid) ?? null;
         if (!singletonWitnessLog) {
           const tryAdaptSample = (sample: WitnessLogSample): WitnessLogSample | null => {
-            const origDec = input.poolLogScopes(sample);
+            const origDec = activePoolLogScopes(sample);
             if (Array.isArray(origDec) && origDec.some((d) => canonicalPhysicalPoolId(d) === pid)) {
               return sample;
             }
@@ -913,7 +863,7 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
                   topics: [sample.topics[0]!, pid, ...sample.topics.slice(2)],
                   data: sample.data,
                 };
-                const dec = input.poolLogScopes(candidateLog);
+                const dec = activePoolLogScopes(candidateLog);
                 if (Array.isArray(dec) && dec.some((d) => canonicalPhysicalPoolId(d) === pid)) {
                   return candidateLog;
                 }
@@ -925,7 +875,7 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
                   topics: sample.topics,
                   data: patchedData,
                 };
-                const dec = input.poolLogScopes(candidateLog);
+                const dec = activePoolLogScopes(candidateLog);
                 if (Array.isArray(dec) && dec.some((d) => canonicalPhysicalPoolId(d) === pid)) {
                   return candidateLog;
                 }
@@ -957,14 +907,14 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
       continue;
     }
 
-    // Branch 2: Registered asset-scoped Shared Pool (Aave, Spark, Silo, Comet)
-    if (input.assetScopedAddresses.has(target) && input.poolLogScopes.readAssets) {
+    // Branch 2: Registered asset-scoped Shared Pool
+    if (input.assetScopedAddresses.has(target) && activePoolLogScopes.readAssets) {
       const candidateAssets = extractCandidateAssetsFromCalldata(edge, info.calls, [...allSettledTokens]);
       const targetLogs = allSubtreeLogs.filter((l) => l.address === target);
       const matchedAssets = new Set<string>();
       let chosenLog: WitnessLogSample | null = null;
       for (const l of targetLogs) {
-        const assets = input.poolLogScopes.readAssets(l);
+        const assets = activePoolLogScopes.readAssets(l);
         if (Array.isArray(assets) && assets.length > 0) {
           if (assets.includes("*all*")) {
             for (const ca of candidateAssets) matchedAssets.add(ca);
@@ -1003,7 +953,7 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
         if (!assetWitnessLog && (input.externalContractFacts.get(target)?.nonErc20LogCount ?? 0) > 0) {
           const extSample = input.externalContractFacts.get(target)?.sampleLog ?? null;
           if (extSample) {
-            const sAssets = input.poolLogScopes.readAssets(extSample);
+            const sAssets = activePoolLogScopes.readAssets(extSample);
             if (
               Array.isArray(sAssets) &&
               (sAssets.includes("*all*") || sAssets.some((a) => matchedAssets.has(a.toLowerCase())))
@@ -1020,7 +970,7 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
             }
           }
           if (!assetWitnessLog) {
-            assetWitnessLog = productionLogScopeRegistry().syntheticAssetWitnessLog(target, sortedAssets[0]!);
+            assetWitnessLog = scopeFallbackRegistry.syntheticAssetWitnessLog(target, sortedAssets[0]!);
           }
         }
         dependencies.push({
@@ -1047,8 +997,8 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
     const nonErc20Count = (extFact?.nonErc20LogCount ?? 0) + localTargetLogs.length;
 
     if (totalLogCount === 0) {
-      // Audited 0-log read-only price/fee adapters (0 SSTORE or emitting admin cap; underlying Chainlink feeds already bound).
-      if (kind === "staticcall" && productionLogScopeRegistry().auditedZeroLogAdapters.has(target)) {
+      // Audited 0-log read-only price/fee adapters declared in family touched.json.
+      if (kind === "staticcall" && scopeFallbackRegistry.auditedZeroLogAdapters.has(target)) {
         continue;
       }
       // 0-log contract: distinguish static config/stateless router from Eternal Storage (`RocketStorage`)
@@ -1180,22 +1130,15 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
       continue;
     }
 
-    // Constant 1:1 zero-fee settlement rails remain tracked when they are
+    // Constant 1:1 zero-fee settlement rails declared in family touched.json remain tracked when they are
     // the primary pool (`selfAddr === target`), but never alter downstream vault/pool exchange rates.
-    if (productionLogScopeRegistry().constantRateRails.has(target)) {
+    if (scopeFallbackRegistry.constantRateRails.has(target)) {
       continue;
     }
 
-    // Pure `STATICCALL`-only same-block-invariant rate oracles (Curve cross-block EMA `price_oracle`/`price_w`,
-    // `get_virtual_price`, UniV3 TWAP `observe` + `OracleLibrary` metadata bundle, immutable metadata):
+    // Pure `STATICCALL`-only same-block-invariant rate oracles declared in family touched.json:
     // swaps on `target` do not change the read value within the block (`CALL`-based swap hops remain tracked).
-    if (
-      kind === "staticcall" &&
-      info.calls.length > 0 &&
-      (info.calls.every((c) => SAME_BLOCK_INVARIANT_RATE_ORACLE_SELECTORS.has(c.sel)) ||
-        (info.calls.some((c) => c.sel === "0x883bdbfd") &&
-          info.calls.every((c) => UNIV3_TWAP_ORACLE_SELECTORS.has(c.sel))))
-    ) {
+    if (kind === "staticcall" && isSameBlockInvariantStaticCallGroup(info.calls, familyScope)) {
       continue;
     }
 
@@ -1205,7 +1148,7 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
 
     const witnessLog =
       localTargetLogs.find((l) => {
-        const sc = input.poolLogScopes(l);
+        const sc = activePoolLogScopes(l);
         return !Array.isArray(sc) || sc.length > 0;
       }) ??
       localTargetLogs[0] ??
@@ -1214,16 +1157,15 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
     // If `target` is a declared stateless Router whose business logs decode to `[]` (ledgerEvents),
     // skip binding the stateless router itself (its inner stateful pool/Vault calls were already traversed).
     if (witnessLog) {
-      const routerScope = input.poolLogScopes(witnessLog);
+      const routerScope = activePoolLogScopes(witnessLog);
       if (Array.isArray(routerScope) && routerScope.length === 0) {
         continue;
       }
     }
 
-    // Share-rate-conserving vault / aToken / rETH / Morpho-V2-adapter extra-touch dependencies:
-    // routine Deposit/Withdraw/Mint/Burn conserve share-to-underlying rate; bind as `"rate-oracle-emitter"`
-    // so only genuine yield harvests / rebases / unknown rate events wake downstream pools.
-    if (isShareRateConservingExtraTouch(info.calls, witnessLog)) {
+    // Share-rate-conserving vault extra-touch dependencies declared in family touched.json:
+    // bind as `"rate-oracle-emitter"` so only genuine yield harvests / rebases / unknown rate events wake downstream pools.
+    if (isShareRateConservingExtraTouch(info.calls, familyScope, witnessLog)) {
       const touch: SqlExtraPoolTouch = Object.freeze({
         poolAddress: target,
         poolId: null,
@@ -1344,15 +1286,21 @@ export function writeTouchBindingsTableAtomic(options: {
   readonly touchesByEdgeKey: ReadonlyMap<string, readonly SqlExtraPoolTouch[]>;
   readonly resourceKeysByEdgeKey: ReadonlyMap<string, readonly string[]>;
   readonly quarantinedEdgeKeys?: ReadonlySet<string>;
+  readonly engineFingerprint?: string;
+  readonly touchedDigestBySelector?: Readonly<Record<string, string>>;
+  readonly chainId?: number;
+  readonly anchorBlockHash?: string;
 }): { readonly sha256: string; readonly header: TouchBindingsTableHeader } {
   let boundEdgeCount = 0;
   let quarantinedEdgeCount = 0;
   let totalExtraTouches = 0;
   let totalExtraResourceKeys = 0;
   const bodyLines: string[] = [];
+  const selectorsSeen = new Set<string>();
 
   for (const edge of options.edges) {
     const k = edge.candidateInstanceKey;
+    selectorsSeen.add(edge.selector.toLowerCase());
     const rawTouches = options.touchesByEdgeKey.get(k) ?? [];
     const rawRes = options.resourceKeysByEdgeKey.get(k) ?? [];
     const isQuarantined = options.quarantinedEdgeKeys?.has(k) === true;
@@ -1362,6 +1310,7 @@ export function writeTouchBindingsTableAtomic(options: {
     totalExtraResourceKeys += rawRes.length;
 
     const row: SerializedEdgeTouchBindingRow = {
+      v: TOUCH_BINDINGS_SCHEMA_VERSION,
       k,
       ...(rawTouches.length > 0
         ? {
@@ -1380,9 +1329,26 @@ export function writeTouchBindingsTableAtomic(options: {
     bodyLines.push(JSON.stringify(row));
   }
 
+  const touchedDigestBySelector: Record<string, string> = {};
+  if (options.touchedDigestBySelector) {
+    for (const [sel, dig] of Object.entries(options.touchedDigestBySelector).sort(([a], [b]) => a.localeCompare(b))) {
+      touchedDigestBySelector[sel.toLowerCase()] = dig.toLowerCase();
+    }
+  } else {
+    for (const sel of [...selectorsSeen].sort()) {
+      const fam = familyTouchedScopeForSelector(sel);
+      if (fam) touchedDigestBySelector[sel] = fam.touchedDigest;
+    }
+  }
+
   const header: TouchBindingsTableHeader = Object.freeze({
     format: TOUCH_BINDINGS_FORMAT,
     schemaVersion: TOUCH_BINDINGS_SCHEMA_VERSION,
+    bindingSemantics: TOUCH_BINDINGS_SEMANTICS,
+    engineFingerprint: (options.engineFingerprint ?? computeTouchedEngineFingerprint()).toLowerCase(),
+    touchedDigestBySelector: Object.freeze(touchedDigestBySelector),
+    ...(options.chainId !== undefined ? { chainId: options.chainId } : {}),
+    ...(options.anchorBlockHash !== undefined ? { anchorBlockHash: options.anchorBlockHash.toLowerCase() } : {}),
     sourceEdgesSha256: options.sourceEdgesSha256,
     fromBlock: options.fromBlock,
     toBlock: options.toBlock,
@@ -1407,7 +1373,11 @@ export function writeTouchBindingsTableAtomic(options: {
 export function loadVerifiedTouchBindingsTableSync(
   filePath: string,
   expectedSha256?: string,
-  options?: { readonly enforceSourceEdgesSha256?: string },
+  options?: {
+    readonly enforceSourceEdgesSha256?: string;
+    readonly enforceEngineFingerprint?: string;
+    readonly enforceTouchedDigestBySelector?: Readonly<Record<string, string>>;
+  },
 ): LoadedTouchBindingsTable {
   const resolved = path.resolve(filePath);
   assert(fs.existsSync(resolved), `missing touch bindings table at ${resolved}`);
@@ -1427,14 +1397,60 @@ export function loadVerifiedTouchBindingsTableSync(
   const firstNl = text.indexOf("\n");
   assert(firstNl > 0, `malformed touch bindings table header in ${resolved}`);
   const header = JSON.parse(text.slice(0, firstNl)) as TouchBindingsTableHeader;
-  assert.equal(header.format, TOUCH_BINDINGS_FORMAT, `unexpected touch bindings format in ${resolved}`);
-  assert.equal(header.schemaVersion, TOUCH_BINDINGS_SCHEMA_VERSION, `unexpected touch bindings schemaVersion`);
+  assert.equal(
+    header.format,
+    TOUCH_BINDINGS_FORMAT,
+    `unexpected touch bindings format in ${resolved} (v1 tables are rejected; regenerate v2 table)`,
+  );
+  assert.equal(
+    header.schemaVersion,
+    TOUCH_BINDINGS_SCHEMA_VERSION,
+    `unexpected touch bindings schemaVersion in ${resolved} (expected ${TOUCH_BINDINGS_SCHEMA_VERSION}, got ${String((header as unknown as Record<string, unknown>).schemaVersion)})`,
+  );
+  assert.equal(
+    header.bindingSemantics,
+    TOUCH_BINDINGS_SEMANTICS,
+    `invalid or missing touch bindings v2 bindingSemantics in ${resolved}`,
+  );
+  assert(
+    typeof header.engineFingerprint === "string" && /^[a-f0-9]{64}$/i.test(header.engineFingerprint),
+    `invalid or missing touch bindings v2 engineFingerprint in ${resolved}`,
+  );
+  assert(
+    header.touchedDigestBySelector !== null &&
+      typeof header.touchedDigestBySelector === "object" &&
+      !Array.isArray(header.touchedDigestBySelector),
+    `invalid or missing touch bindings v2 touchedDigestBySelector in ${resolved}`,
+  );
+  for (const [sel, dig] of Object.entries(header.touchedDigestBySelector)) {
+    assert(
+      /^0x[a-f0-9]{8}$/i.test(sel) && typeof dig === "string" && /^[a-f0-9]{64}$/i.test(dig),
+      `malformed touchedDigestBySelector entry (${sel}) in ${resolved}`,
+    );
+  }
   if (options?.enforceSourceEdgesSha256 !== undefined) {
     assert.equal(
       header.sourceEdgesSha256,
       options.enforceSourceEdgesSha256.toLowerCase(),
       `touch bindings sourceEdgesSha256 (${header.sourceEdgesSha256}) differs from active swap manifest edgeSha256 (${options.enforceSourceEdgesSha256})`,
     );
+  }
+  if (options?.enforceEngineFingerprint !== undefined) {
+    assert.equal(
+      header.engineFingerprint.toLowerCase(),
+      options.enforceEngineFingerprint.toLowerCase(),
+      `touch bindings engineFingerprint (${header.engineFingerprint}) differs from active engine (${options.enforceEngineFingerprint})`,
+    );
+  }
+  if (options?.enforceTouchedDigestBySelector !== undefined) {
+    for (const [sel, expectedDig] of Object.entries(options.enforceTouchedDigestBySelector)) {
+      const actualDig = header.touchedDigestBySelector[sel.toLowerCase()];
+      assert.equal(
+        actualDig?.toLowerCase(),
+        expectedDig.toLowerCase(),
+        `touch bindings touchedDigest mismatch for ${sel} in ${resolved}`,
+      );
+    }
   }
 
   const seenEdgeKeys = new Set<string>();
@@ -1450,12 +1466,19 @@ export function loadVerifiedTouchBindingsTableSync(
     pos = end + 1;
     if (!line) continue;
     const row = JSON.parse(line) as SerializedEdgeTouchBindingRow;
+    assert.equal(
+      row.v,
+      TOUCH_BINDINGS_SCHEMA_VERSION,
+      `legacy/unversioned touch binding row rejected in ${resolved} (expected row.v=${TOUCH_BINDINGS_SCHEMA_VERSION})`,
+    );
     assert(typeof row.k === "string" && row.k.length > 0 && !seenEdgeKeys.has(row.k), "invalid or duplicate touch binding key");
     seenEdgeKeys.add(row.k);
     if (row.q === true) quarantinedEdgeKeys.add(row.k);
     if (Array.isArray(row.t) && row.t.length > 0) {
-      const list: SqlExtraPoolTouch[] = row.t.map((entry) =>
-        Object.freeze({
+      const list: SqlExtraPoolTouch[] = row.t.map((entry) => {
+        assert(isNonZeroAddress(entry.a), `invalid touch entry address in ${resolved}`);
+        assert(Array.isArray(entry.o) && entry.o.length > 0, `invalid touch entry activity.on in ${resolved}`);
+        return Object.freeze({
           poolAddress: entry.a.toLowerCase(),
           poolId: entry.p ?? null,
           ...(entry.n != null ? { poolNamespace: entry.n } : {}),
@@ -1463,8 +1486,8 @@ export function loadVerifiedTouchBindingsTableSync(
             on: Object.freeze([...entry.o]),
             assets: Object.freeze([...(entry.t ?? [])]),
           }),
-        }),
-      );
+        });
+      });
       sqlExtraPoolTouches.set(row.k, Object.freeze(list));
     }
     if (Array.isArray(row.r) && row.r.length > 0) {
@@ -1626,13 +1649,9 @@ export async function extractParquetTouchBindingsAndFacts(options: {
       ? subtreeCache.get(subtreeCacheRecordKey(coord.txHash, rootPath, edge.poolAddress, edge.poolId))
       : undefined;
     if (rec && rec.externalCalls.length > 0) {
-      if (sel === "0x48c89491") {
-        multiTxPools.add(edge.poolAddress.toLowerCase());
-        multiTxSelectors.add("0xf3cd914c");
-      } else {
-        multiTxPools.add(edge.poolAddress.toLowerCase());
-        multiTxSelectors.add(sel);
-      }
+      const famScope = familyTouchedScopeForSelector(sel, options.definitions);
+      multiTxPools.add(edge.poolAddress.toLowerCase());
+      multiTxSelectors.add(famScope?.innerSubtreeMatch?.innerSelector ?? sel);
     }
   }
 
@@ -2145,25 +2164,37 @@ LEFT JOIN tx_agg tx ON tx.address = coalesce(e.address, t.address);\n`;
   const quarantinedEdgeKeys = new Set<string>();
   const edgeFacts = new Map<string, EdgeGroundTruthRefreshFact>();
 
-  // Pre-index V4 `0xf3cd914c` multi-tx subtrees by `(poolAddr|poolId)` once (O(N) instead of O(47529 * N) keccak256).
-  const multiTxV4ByPoolAndId = new Map<string, ExtractedSubtreeRecord[]>();
-  const multiTxNonV4ByPool = new Map<string, ExtractedSubtreeRecord[]>();
+  // Pre-index inner-subtree multi-tx records declared via `touched.json` `innerSubtreeMatch` (O(N) keccak256).
+  const innerSlicesByInnerSel = new Map<
+    string,
+    { readonly byteOffset: number; readonly byteLength: number }
+  >();
+  for (const edge of options.edges) {
+    const fam = familyTouchedScopeForSelector(edge.selector, options.definitions);
+    const im = fam?.innerSubtreeMatch;
+    if (im?.poolIdKeccakInputSlice && !innerSlicesByInnerSel.has(im.innerSelector)) {
+      innerSlicesByInnerSel.set(im.innerSelector, im.poolIdKeccakInputSlice);
+    }
+  }
+  const multiTxInnerByPoolAndId = new Map<string, ExtractedSubtreeRecord[]>();
+  const multiTxRegularByPool = new Map<string, ExtractedSubtreeRecord[]>();
   for (const [poolLower, list] of multiTxRecordsByPool.entries()) {
-    const nonV4: ExtractedSubtreeRecord[] = [];
+    const regular: ExtractedSubtreeRecord[] = [];
     for (const r of list) {
-      if (r.rootSelector === "0xf3cd914c") {
-        if (r.rootInputHead.length >= 330) {
-          const v4Pid = keccak256(`0x${r.rootInputHead.slice(10, 330)}`).toLowerCase();
-          const k = `${poolLower}|${v4Pid}`;
-          const arr = multiTxV4ByPoolAndId.get(k) ?? [];
+      const slice = innerSlicesByInnerSel.get(r.rootSelector);
+      if (slice) {
+        const computedPid = computeInnerSubtreePoolId(r.rootInputHead, slice);
+        if (computedPid) {
+          const k = `${r.rootSelector}|${poolLower}|${computedPid}`;
+          const arr = multiTxInnerByPoolAndId.get(k) ?? [];
           arr.push(r);
-          multiTxV4ByPoolAndId.set(k, arr);
+          multiTxInnerByPoolAndId.set(k, arr);
         }
       } else {
-        nonV4.push(r);
+        regular.push(r);
       }
     }
-    if (nonV4.length > 0) multiTxNonV4ByPool.set(poolLower, nonV4);
+    if (regular.length > 0) multiTxRegularByPool.set(poolLower, regular);
   }
 
   const nonTruncatedLogsByPoolKey = new Map<string, readonly WitnessLogSample[]>();
@@ -2189,6 +2220,7 @@ LEFT JOIN tx_agg tx ON tx.address = coalesce(e.address, t.address);\n`;
     if (def && (def.domain as string) === "credit") {
       continue;
     }
+    const familyScope = familyTouchedScopeForSelector(sel, options.definitions);
     const coord = coordsByEdgeKey.get(edge.candidateInstanceKey);
     const rootPath = coord ? coord.innerSwapPath ?? coord.callPath : null;
     const primaryRec =
@@ -2196,12 +2228,13 @@ LEFT JOIN tx_agg tx ON tx.address = coalesce(e.address, t.address);\n`;
         ? subtreeCache.get(subtreeCacheRecordKey(coord.txHash, rootPath, edge.poolAddress, edge.poolId))
         : undefined;
     const poolLower = edge.poolAddress.toLowerCase();
+    const innerMatch = familyScope?.innerSubtreeMatch;
     const recentPoolRecs =
-      sel === "0x48c89491"
+      innerMatch?.poolIdKeccakInputSlice
         ? edge.poolId
-          ? (multiTxV4ByPoolAndId.get(`${poolLower}|${edge.poolId.toLowerCase()}`) ?? [])
+          ? (multiTxInnerByPoolAndId.get(`${innerMatch.innerSelector}|${poolLower}|${edge.poolId.toLowerCase()}`) ?? [])
           : []
-        : (multiTxNonV4ByPool.get(poolLower) ?? []).filter((r) => subtreeMatchesMultiTxEdge(edge, r));
+        : (multiTxRegularByPool.get(poolLower) ?? []).filter((r) => subtreeMatchesMultiTxEdge(edge, r, familyScope));
     const activeSubtrees: ExtractedSubtreeRecord[] = [
       ...(primaryRec ? [primaryRec] : []),
       ...recentPoolRecs,
@@ -2218,6 +2251,7 @@ LEFT JOIN tx_agg tx ON tx.address = coalesce(e.address, t.address);\n`;
       assetScopedAddresses,
       verifiedOracleTouchTargets: options.verifiedOracleTouchTargetsByEdge?.get(edge.candidateInstanceKey),
       singletonTopicsByAddr,
+      familyScope,
     });
     if (resolved.touches.length > 0) {
       touchesByEdgeKey.set(edge.candidateInstanceKey, resolved.touches);
@@ -2261,12 +2295,15 @@ LEFT JOIN tx_agg tx ON tx.address = coalesce(e.address, t.address);\n`;
   };
 }
 
+export type Rule43AggregateStatus = "PASS" | "FAIL" | "INCONCLUSIVE" | "NOT_EXECUTED";
+
 export interface Rule4FamilyAuditResult {
   readonly selector: string;
   readonly passed: boolean;
   readonly auditedEdges: number;
   readonly failureReasons: readonly string[];
   readonly failedProgramKeys: ReadonlyMap<string, string>;
+  readonly rule43Status?: Rule43AggregateStatus;
 }
 
 export interface Rule43CausalTargetFamilySlice {
@@ -2358,6 +2395,7 @@ export interface Rule4AuditReport {
   readonly passed: boolean;
   readonly familyResults: ReadonlyMap<string, Rule4FamilyAuditResult>;
   readonly globalSingletonViolations: readonly string[];
+  readonly rule43Status?: Rule43AggregateStatus;
   readonly causalPrecisionOutcomes?: readonly Rule43FamilyContractOutcome[];
 }
 
@@ -2506,11 +2544,25 @@ export function evaluateRule4RefreshCompleteness(input: {
     }
   }
 
+  const prodScopes = productionPoolLogScopes();
+  const usePerSelectorScopes = input.poolLogScopes === prodScopes;
+  let familyPoolLogScopes: Map<string, PoolLogScopes> | undefined;
+  if (usePerSelectorScopes) {
+    familyPoolLogScopes = new Map();
+    for (const e of input.activeEdges) {
+      const sel = e.selector.toLowerCase();
+      if (familyPoolLogScopes.has(sel)) continue;
+      const fam = familyTouchedScopeForSelector(sel);
+      if (fam) familyPoolLogScopes.set(sel, fam.poolLogScopes);
+    }
+  }
+
   const { resolver } = buildSqlPoolLegResolverFromActivity({
     edges: input.activeEdges,
     primaryPoolActivity: input.primaryPoolActivity,
     extraPoolTouches: input.runtimeExtraPoolTouches,
     poolLogScopes: input.poolLogScopes,
+    familyPoolLogScopes,
   });
 
   const evalBlock = { number: 0, hash: "0x" + "0".repeat(64) };
@@ -2709,12 +2761,28 @@ export function evaluateRule4RefreshCompleteness(input: {
       // `rate-oracle-emitter`, or a `poolLogScopes(log) === []` non-price topic), substitute a
       // non-suppressed price-changing event on `depAddr` so Rule 4.1 tests true refresh completeness.
       const isRateOracleTouch = dep.touch.activity?.on.includes("rate-oracle-emitter") === true;
+      const edgeFamScope = usePerSelectorScopes ? familyTouchedScopeForSelector(sel) : null;
+      const edgeScopes = edgeFamScope?.poolLogScopes ?? input.poolLogScopes;
       const isSuppressedDepLog = (l: WitnessLogSample): boolean => {
-        if (isRateOracleTouch && isNonRateChangeVaultEmitterLog(l)) return true;
-        if (!isRateOracleTouch && !dep.touch.poolId && !dep.touch.activity?.on.includes("asset-scoped-pool") && isNonPriceErc20EmitterLog(l)) {
+        if (
+          isRateOracleTouch &&
+          isNonRateChangeVaultEmitterLog(
+            l,
+            edgeScopes.rateConservingVaultTopics,
+            edgeScopes.p2pShareTransferTopics,
+          )
+        ) {
           return true;
         }
-        const sc = input.poolLogScopes(l);
+        if (
+          !isRateOracleTouch &&
+          !dep.touch.poolId &&
+          !dep.touch.activity?.on.includes("asset-scoped-pool") &&
+          isNonPriceErc20EmitterLog(l, edgeScopes.p2pShareTransferTopics)
+        ) {
+          return true;
+        }
+        const sc = edgeScopes(l);
         if (Array.isArray(sc) && sc.length === 0) return true;
         return false;
       };
@@ -2727,7 +2795,7 @@ export function evaluateRule4RefreshCompleteness(input: {
           const wantPid = canonicalPhysicalPoolId(dep.touch.poolId);
           for (const tf of input.singletonTopicFacts) {
             if (tf.address !== depAddr) continue;
-            const dec = input.poolLogScopes(tf.sampleLog);
+            const dec = edgeScopes(tf.sampleLog);
             if (!Array.isArray(dec) || dec.length === 0) continue;
             if (wantPid && dec.some((d) => canonicalPhysicalPoolId(d) === wantPid)) {
               probeLog = tf.sampleLog;
@@ -2739,7 +2807,7 @@ export function evaluateRule4RefreshCompleteness(input: {
                 topics: [tf.sampleLog.topics[0]!, wantPid, ...tf.sampleLog.topics.slice(2)],
                 data: tf.sampleLog.data,
               };
-              const pDec = input.poolLogScopes(patched);
+              const pDec = edgeScopes(patched);
               if (Array.isArray(pDec) && pDec.some((d) => canonicalPhysicalPoolId(d) === wantPid)) {
                 probeLog = patched;
                 break;
@@ -3154,21 +3222,94 @@ export function scoreRule43CausalOutcomes(
 export function mergeRule43IntoAuditReport(
   baseReport: Rule4AuditReport,
   outcomes: readonly Rule43FamilyContractOutcome[],
+  options?: { readonly expectedTargetCount?: number; readonly expectedSelectors?: readonly string[] },
 ): Rule4AuditReport {
+  const expectedTargetCount = options?.expectedTargetCount ?? 0;
   if (outcomes.length === 0) {
-    return { ...baseReport, causalPrecisionOutcomes: Object.freeze([]) };
+    if (expectedTargetCount > 0) {
+      const familyResults = new Map<string, Rule4FamilyAuditResult>(baseReport.familyResults);
+      const reason = `Rule 4.3 NOT_EXECUTED: ${expectedTargetCount} shared contract(s) required causal precision replay verification, but 0 outcomes were produced`;
+      const targetSels =
+        options?.expectedSelectors && options.expectedSelectors.length > 0
+          ? options.expectedSelectors.map((s) => s.toLowerCase())
+          : [...familyResults.keys()];
+      for (const sel of targetSels) {
+        const prev = familyResults.get(sel);
+        if (prev) {
+          const reasons = prev.failureReasons.includes(reason)
+            ? prev.failureReasons
+            : Object.freeze([...prev.failureReasons, reason]);
+          familyResults.set(sel, {
+            ...prev,
+            passed: false,
+            rule43Status: "NOT_EXECUTED",
+            failureReasons: reasons,
+          });
+        } else {
+          familyResults.set(sel, {
+            selector: sel,
+            passed: false,
+            auditedEdges: 0,
+            rule43Status: "NOT_EXECUTED",
+            failureReasons: Object.freeze([reason]),
+            failedProgramKeys: new Map(),
+          });
+        }
+      }
+      return {
+        passed: false,
+        familyResults,
+        globalSingletonViolations: baseReport.globalSingletonViolations,
+        rule43Status: "NOT_EXECUTED",
+        causalPrecisionOutcomes: Object.freeze([]),
+      };
+    }
+    return {
+      ...baseReport,
+      rule43Status: "PASS",
+      causalPrecisionOutcomes: Object.freeze([]),
+    };
   }
   const familyResults = new Map<string, Rule4FamilyAuditResult>(baseReport.familyResults);
+  const familyRule43Status = new Map<string, Rule43AggregateStatus>();
   let allPassed = baseReport.passed;
+  let globalHasFail = false;
+  let globalHasInconclusive = false;
+
+  const promoteStatus = (
+    cur: Rule43AggregateStatus | undefined,
+    incoming: Rule43OutcomeStatus,
+  ): Rule43AggregateStatus => {
+    if (cur === "FAIL" || incoming === "FAIL") return "FAIL";
+    if (cur === "INCONCLUSIVE" || incoming === "INCONCLUSIVE") return "INCONCLUSIVE";
+    return "PASS";
+  };
 
   for (const o of outcomes) {
-    const isFail = o.status ? o.status === "FAIL" : !o.passed;
-    if (!isFail) continue;
-    allPassed = false;
+    const status: Rule43OutcomeStatus = o.status ?? (o.passed ? "PASS" : "FAIL");
     const sel = o.selector.toLowerCase();
-    const reason =
-      o.failureReason ??
-      `Rule 4.3 FAIL (CAUSAL_TOUCH_NO_OP_FANOUT): unscoped shared contract ${o.contractAddress} woke ${o.totalPhysicalPools} physical pools in ${sel}, but only ${o.changedPools}/${o.evaluatedPools} (${((o.changeRatio ?? 0) * 100).toFixed(1)}%) sampled indirect pools changed quote across ${o.sampledTxCount} tx(s) (tx=${o.bestTxHash?.slice(0, 14) ?? "n/a"}...)`;
+    const nextFamStatus = promoteStatus(familyRule43Status.get(sel), status);
+    familyRule43Status.set(sel, nextFamStatus);
+    if (status === "PASS") {
+      const prev = familyResults.get(sel);
+      if (prev && prev.rule43Status === undefined) {
+        familyResults.set(sel, { ...prev, rule43Status: nextFamStatus });
+      }
+      continue;
+    }
+    allPassed = false;
+    let reason: string;
+    if (status === "FAIL") {
+      globalHasFail = true;
+      reason =
+        o.failureReason ??
+        `Rule 4.3 FAIL (CAUSAL_TOUCH_NO_OP_FANOUT): unscoped shared contract ${o.contractAddress} woke ${o.totalPhysicalPools} physical pools in ${sel}, but only ${o.changedPools}/${o.evaluatedPools} (${((o.changeRatio ?? 0) * 100).toFixed(1)}%) sampled indirect pools changed quote across ${o.sampledTxCount} tx(s) (tx=${o.bestTxHash?.slice(0, 14) ?? "n/a"}...)`;
+    } else {
+      globalHasInconclusive = true;
+      reason =
+        o.failureReason ??
+        `Rule 4.3 INCONCLUSIVE: unscoped shared contract ${o.contractAddress} (${o.totalPhysicalPools} physical pools in ${sel}) could not complete causal replay verification (evaluated=${o.evaluatedPools}, sampledTxs=${o.sampledTxCount}); fail-closed until causal proof passes`;
+    }
     const prev = familyResults.get(sel);
     if (prev) {
       const reasons = prev.failureReasons.includes(reason)
@@ -3177,6 +3318,7 @@ export function mergeRule43IntoAuditReport(
       familyResults.set(sel, {
         ...prev,
         passed: false,
+        rule43Status: nextFamStatus,
         failureReasons: reasons,
       });
     } else {
@@ -3184,16 +3326,24 @@ export function mergeRule43IntoAuditReport(
         selector: sel,
         passed: false,
         auditedEdges: 0,
+        rule43Status: nextFamStatus,
         failureReasons: Object.freeze([reason]),
         failedProgramKeys: new Map(),
       });
     }
   }
 
+  const rule43Status: Rule43AggregateStatus = globalHasFail
+    ? "FAIL"
+    : globalHasInconclusive
+      ? "INCONCLUSIVE"
+      : "PASS";
+
   return {
-    passed: allPassed,
+    passed: allPassed && rule43Status === "PASS",
     familyResults,
     globalSingletonViolations: baseReport.globalSingletonViolations,
+    rule43Status,
     causalPrecisionOutcomes: Object.freeze([...outcomes]),
   };
 }

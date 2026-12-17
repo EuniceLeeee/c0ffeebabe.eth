@@ -22,6 +22,53 @@
     "unclassifiedWatch": "each-block",
     "discoveryRuleHash": "83fd32996db91ecfb118d012097417dbff94ae5c78fbfba6573753ecb6434cc3"
   },
+  "touchedScopes": {
+    "format": "selector-touched/v1",
+    "logScopes": [
+      {
+        "address": "0x3d9819210a31b4961b30ef54be2aed79b9c9cd3b",
+        "scopeKind": "non-price-external",
+        "settlementBalanceOnly": true,
+        "rules": [
+          {
+            "kind": "ignore",
+            "topics": [
+              "0x2caecd17d02f56fa897705dcc740da2d237c373f70686f4e0d9bd3bf0400ea7a",
+              "0x1fc3ecc087d8d2d15e23d0032af5a47059c3892d003d8e139fdcb6bb327c99a6"
+            ]
+          }
+        ]
+      },
+      {
+        "address": "0x3dfd23a6c5e8bbcfc9581d2e864a68feb6a076d3",
+        "scopeKind": "asset-scoped",
+        "rules": [
+          {
+            "kind": "topic-address",
+            "topicIndex": 1,
+            "events": [
+              "event Deposit(address indexed _reserve, address indexed _user, uint256 _amount, uint16 _referral, uint256 _timestamp)",
+              "event RedeemUnderlying(address indexed _reserve, address indexed _user, address _to, uint256 _amount, uint256 _timestamp)",
+              "event ReserveDataUpdated(address indexed reserve, uint256 liquidityRate, uint256 stableBorrowRate, uint256 variableBorrowRate, uint256 liquidityIndex, uint256 variableBorrowIndex)",
+              "event ReserveUsedAsCollateralEnabled(address indexed reserve, address indexed user)",
+              "event ReserveUsedAsCollateralDisabled(address indexed reserve, address indexed user)"
+            ]
+          },
+          {
+            "kind": "topic-addresses",
+            "topicIndices": [
+              1,
+              2
+            ],
+            "allowPartial": false,
+            "events": [
+              "event LiquidationCall(address indexed collateralAsset, address indexed debtAsset, address indexed user, uint256 debtToCover, uint256 liquidatedCollateralAmount, address liquidator, bool receiveAToken)"
+            ]
+          }
+        ]
+      }
+    ]
+  },
   "programs": [
     {
       "type": "independentIdentity",

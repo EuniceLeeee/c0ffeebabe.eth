@@ -22,6 +22,30 @@
     "unclassifiedWatch": "each-block",
     "discoveryRuleHash": "5f9dec4ec0d865fb776ccdcb7180fba7622447df390235477488b6a225f2bd0f"
   },
+  "touchedScopes": {
+    "format": "selector-touched/v1",
+    "logScopes": [
+      {
+        "address": "0x52aa899454998be5b000ad077a46bbe360f4e497",
+        "scopeKind": "pool-id-bytes32",
+        "idFormat": "any-bytes32",
+        "settlementBalanceOnly": true,
+        "unknownTopicBehavior": "ignore",
+        "rules": [
+          {
+            "kind": "topic-bytes32-pair",
+            "topicIndices": [
+              1,
+              2
+            ],
+            "events": [
+              "event LogOperate(address indexed user, address indexed token, int256 supplyAmount, int256 borrowAmount, address withdrawTo, address borrowTo, uint256 totalAmounts, uint256 exchangePricesAndConfig)"
+            ]
+          }
+        ]
+      }
+    ]
+  },
   "programs": [
     {
       "type": "independentIdentity",

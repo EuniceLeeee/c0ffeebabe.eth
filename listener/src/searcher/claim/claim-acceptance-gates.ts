@@ -1627,27 +1627,52 @@ export async function runClaimFourGateAcceptance(
     touchRows: survivingTouchRows,
   });
   let gate4 = baseGate4;
-  if (claimRule43Targets.length > 0 && (input.claimRule43Probers || input.rpcUrl)) {
-    const probers =
-      input.claimRule43Probers ??
-      createJsonRpcClaimRule43Probers({
-        rpcUrl: input.rpcUrl!,
-        anchorBlock: input.anchorSource.number,
-        claimPlugin: input.claimPlugin,
-        bindings: gate3.survivingBindings,
-        sourceStore: input.sourceStore,
-        txIndexCache: input.txIndexCache,
-        lookupTxIndices: input.lookupTxIndices,
+  if (claimRule43Targets.length > 0) {
+    if (input.claimRule43Probers || input.rpcUrl) {
+      const probers =
+        input.claimRule43Probers ??
+        createJsonRpcClaimRule43Probers({
+          rpcUrl: input.rpcUrl!,
+          anchorBlock: input.anchorSource.number,
+          claimPlugin: input.claimPlugin,
+          bindings: gate3.survivingBindings,
+          sourceStore: input.sourceStore,
+          txIndexCache: input.txIndexCache,
+          lookupTxIndices: input.lookupTxIndices,
+        });
+      const causalOutcomes = await runClaimRule43CausalPrecisionGate({
+        targets: claimRule43Targets,
+        familySemanticDigest: input.familySemanticDigest ?? "",
+        cacheFilePath: input.rule43CacheFilePath,
+        resolveCandidateTxs: probers.resolveCandidateTxs,
+        probeTx: probers.probeTx,
+        log: (line) => console.error(line),
       });
-    const causalOutcomes = await runClaimRule43CausalPrecisionGate({
-      targets: claimRule43Targets,
-      familySemanticDigest: input.familySemanticDigest ?? "",
-      cacheFilePath: input.rule43CacheFilePath,
-      resolveCandidateTxs: probers.resolveCandidateTxs,
-      probeTx: probers.probeTx,
-      log: (line) => console.error(line),
-    });
-    gate4 = mergeClaimRule43IntoAuditResult(baseGate4, causalOutcomes);
+      gate4 = mergeClaimRule43IntoAuditResult(baseGate4, causalOutcomes, {
+        expectedTargetCount: claimRule43Targets.length,
+      });
+    } else {
+      const synthesizedInconclusive = claimRule43Targets.map((t) =>
+        Object.freeze({
+          contractAddress: t.contractAddress,
+          selector: t.selector,
+          totalTargets: t.totalTargets,
+          evaluatedTargets: 0,
+          changedTargets: 0,
+          changeRatio: null,
+          sampledTxCount: 0,
+          bestTxHash: null,
+          status: "INCONCLUSIVE" as const,
+          passed: false,
+          failureReason: `Rule 4.3 INCONCLUSIVE (missing_rpc_or_prober): shared Claim contract ${t.contractAddress} (${t.totalTargets} targets in ${t.selector}) cannot skip causal replay`,
+        }),
+      );
+      gate4 = mergeClaimRule43IntoAuditResult(baseGate4, synthesizedInconclusive, {
+        expectedTargetCount: claimRule43Targets.length,
+      });
+    }
+  } else {
+    gate4 = mergeClaimRule43IntoAuditResult(baseGate4, [], { expectedTargetCount: 0 });
   }
 
   // Prune Gate-4 quarantined keys from approvedBindings so approved key set strictly equals
