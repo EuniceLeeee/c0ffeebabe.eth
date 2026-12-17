@@ -1,11 +1,6 @@
-import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { FunctionFragment, getAddress, getBytes, hexlify, Interface, ZeroAddress } from "ethers";
 import { RuntimeAmountProgram, runtimeProgramScript } from "../../adapters/runtime-amount-program.js";
 import type { ActionAdapter } from "../../types.js";
-import { computeIndependentProgramHash } from "../protocol-acceptance-guard-core.mjs";
 import type { FamilyId } from "./adapter-family-identifiers.js";
 import type {
   ClaimFamilyPlugin,
@@ -31,9 +26,6 @@ import {
   type SelectorNativeExecutionDefinition,
   type SelectorNativeProgram,
 } from "./selector-native-definition.js";
-import { selectExecutionPrograms } from "./selector-program-role.js";
-
-const __venuesDir = dirname(fileURLToPath(import.meta.url));
 
 export {
   compileSelectorNativeClaimDiscovery,
@@ -117,78 +109,6 @@ function compileIdentityOptions(programs: readonly SelectorNativeProgram[]): Com
   });
 }
 
-export interface SelectorNativeClaimProgramDescriptor {
-  readonly programId: string;
-  readonly programKey: string;
-  readonly programHash: string;
-  readonly hasSurplusFlow: boolean;
-  readonly debitZero: boolean;
-}
-
-/**
- * Canonical Claim execution program id owned by the Claim Family compiler
- * (shared between `compileSelectorNativeClaimFamily`, Unified Acceptance, and Ready 7200).
- */
-export function claimExecutionProgramId(prog: SelectorNativeProgram, index: number): string {
-  const routeDirs = Array.isArray(prog.routes?.directions)
-    ? (prog.routes!.directions as readonly Record<string, any>[])
-    : [];
-  return typeof routeDirs[0]?.id === "string" && routeDirs[0]!.id.length > 0
-    ? routeDirs[0]!.id
-    : `program-${index}`;
-}
-
-/**
- * Single Family-owned Claim execution program descriptor builder.
- * Shared by Unified Acceptance (`protocol-acceptance-test.ts`) and Ready 7200 companion
- * materialization (`runtime/sql-ready-builder.ts`) so `programId`, `programKey`, and
- * `programHash` always match `compileSelectorNativeClaimFamily(...)` identically.
- */
-export function resolveSelectorNativeClaimProgramDescriptors(
-  raw: unknown,
-  options?: {
-    readonly familyDir?: string;
-    readonly programFiles?: readonly string[];
-  },
-): readonly SelectorNativeClaimProgramDescriptor[] {
-  const def = normalizeSelectorNativeClaimDefinition(raw);
-  const execEntries = selectExecutionPrograms(def);
-  const selectorHex = def.selector.toLowerCase().replace(/^0x/, "");
-  const defaultFamilyDir = join(__venuesDir, "selector-native", `selector-${selectorHex}-family`);
-  const familyDir =
-    options?.familyDir ?? (existsSync(defaultFamilyDir) ? defaultFamilyDir : undefined);
-
-  return Object.freeze(
-    execEntries.map((entry, index) => {
-      const programId = claimExecutionProgramId(entry.program, index);
-      const candidateProgFile = options?.programFiles?.[index] ?? `${programId}.program.json`;
-      const programHash =
-        familyDir && existsSync(join(familyDir, "programs", candidateProgFile))
-          ? computeIndependentProgramHash(familyDir, candidateProgFile, entry.programKey)
-          : createHash("sha256").update(entry.programKey).digest("hex");
-      const hasSurplusFlow = Boolean(entry.program.surplusFlow);
-      const execEffects = Array.isArray(entry.program.execution?.effects)
-        ? (entry.program.execution.effects as ReadonlyArray<{
-            readonly kind?: unknown;
-            readonly maximum?: unknown;
-            readonly equals?: unknown;
-          }>)
-        : [];
-      const debitEffect = execEffects.find((e) => e?.kind === "debit");
-      const debitZero = Boolean(
-        debitEffect && String(debitEffect.maximum) === "0" && debitEffect.equals === undefined,
-      );
-      return Object.freeze({
-        programId,
-        programKey: entry.programKey,
-        programHash,
-        hasSurplusFlow,
-        debitZero,
-      });
-    }),
-  );
-}
-
 function compileExecutionVariants(programs: readonly SelectorNativeProgram[]): CompiledClaimExecutionVariant[] {
   const execPrograms = programs.filter((p) => p.type !== "independentIdentity");
   if (execPrograms.length === 0) {
@@ -208,7 +128,11 @@ function compileExecutionVariants(programs: readonly SelectorNativeProgram[]): C
     if (!mainCall) fail("claim execution program missing call step");
     const callFn = FunctionFragment.from(String(mainCall.signature));
     const callAbi = new Interface([callFn]);
-    const id = claimExecutionProgramId(prog, index);
+    const routeDirs = Array.isArray(prog.routes?.directions) ? (prog.routes!.directions as readonly Record<string, any>[]) : [];
+    const id =
+      typeof routeDirs[0]?.id === "string" && routeDirs[0]!.id.length > 0
+        ? routeDirs[0]!.id
+        : `program-${index}`;
     return {
       id,
       refreshPolicy: prog.refreshPolicy ?? "each-block",

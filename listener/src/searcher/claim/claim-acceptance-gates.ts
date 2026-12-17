@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { getAddress, Interface, ZeroAddress } from "ethers";
 import { runtimeClaimExitFlowAdapter } from "../../adapters/runtime-amount-program.js";
 import * as adapterRegistry from "../../adapters/registry.js";
@@ -19,6 +23,7 @@ import type { ResolvedPlanNode } from "../../shared/types/plan.js";
 import {
   CLAIM_ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT,
   CLAIM_ACCEPTANCE_SCHEMA_VERSION as GUARD_CLAIM_ACCEPTANCE_SCHEMA_VERSION,
+  computeIndependentProgramHash,
 } from "../protocol-acceptance-receipt.js";
 import type { SqlExtraPoolTouch } from "../strict-production-runtime-session.js";
 import type { SelectorTxCensusEntry } from "../sql-incremental-window-cli.js";
@@ -36,6 +41,9 @@ import type { ClaimFamilyPlugin, ClaimIdentitySide } from "../venues/adapter-fam
 import type { AdapterRequest, AdapterRequestResult, CanonicalSource } from "../venues/adapter-request-program.js";
 import type { CanonicalValue } from "../venues/canonical-value.js";
 import { postEthSimulateV1 } from "../venues/declarative-claim-proof.js";
+import { normalizeSelectorNativeClaimDefinition } from "../venues/selector-native-claim.js";
+import type { SelectorNativeProgram } from "../venues/selector-native-definition.js";
+import { selectExecutionPrograms } from "../venues/selector-program-role.js";
 import {
   collectClaimRule43CausalTargets,
   computeTemplateCodeHash,
@@ -190,6 +198,79 @@ export interface ClaimProgramDescriptor {
   readonly programId: string;
   readonly programKey: string;
   readonly programHash: string;
+}
+
+export interface SelectorNativeClaimProgramDescriptor extends ClaimProgramDescriptor {
+  readonly hasSurplusFlow: boolean;
+  readonly debitZero: boolean;
+}
+
+const __claimDir = dirname(fileURLToPath(import.meta.url));
+const __selectorNativeVenuesDir = join(__claimDir, "..", "venues", "selector-native");
+
+/**
+ * Canonical Claim execution program id matching `compileSelectorNativeClaimFamily`
+ * (`routes.directions[0].id` or fallback `program-${index}`).
+ */
+export function claimExecutionProgramId(prog: SelectorNativeProgram, index: number): string {
+  const routeDirs = Array.isArray(prog.routes?.directions)
+    ? (prog.routes!.directions as readonly Record<string, any>[])
+    : [];
+  return typeof routeDirs[0]?.id === "string" && routeDirs[0]!.id.length > 0
+    ? routeDirs[0]!.id
+    : `program-${index}`;
+}
+
+/**
+ * Single shared Claim execution program descriptor builder used identically by
+ * Unified Acceptance (`protocol-acceptance-test.ts`) and Ready 7200 companion
+ * materialization (`runtime/sql-ready-builder.ts`) so `programId`, `programKey`, and
+ * `programHash` always match `compileSelectorNativeClaimFamily(...)` without
+ * introducing `.mjs`/`.d.mts` imports into the 174-family runtime capability closure.
+ */
+export function resolveSelectorNativeClaimProgramDescriptors(
+  raw: unknown,
+  options?: {
+    readonly familyDir?: string;
+    readonly programFiles?: readonly string[];
+  },
+): readonly SelectorNativeClaimProgramDescriptor[] {
+  const def = normalizeSelectorNativeClaimDefinition(raw);
+  const execEntries = selectExecutionPrograms(def);
+  const selectorHex = def.selector.toLowerCase().replace(/^0x/, "");
+  const defaultFamilyDir = join(__selectorNativeVenuesDir, `selector-${selectorHex}-family`);
+  const familyDir =
+    options?.familyDir ?? (existsSync(defaultFamilyDir) ? defaultFamilyDir : undefined);
+
+  return Object.freeze(
+    execEntries.map((entry, index) => {
+      const programId = claimExecutionProgramId(entry.program, index);
+      const candidateProgFile = options?.programFiles?.[index] ?? `${programId}.program.json`;
+      const programHash =
+        familyDir && existsSync(join(familyDir, "programs", candidateProgFile))
+          ? computeIndependentProgramHash(familyDir, candidateProgFile, entry.programKey)
+          : createHash("sha256").update(entry.programKey).digest("hex");
+      const hasSurplusFlow = Boolean(entry.program.surplusFlow);
+      const execEffects = Array.isArray(entry.program.execution?.effects)
+        ? (entry.program.execution.effects as ReadonlyArray<{
+            readonly kind?: unknown;
+            readonly maximum?: unknown;
+            readonly equals?: unknown;
+          }>)
+        : [];
+      const debitEffect = execEffects.find((e) => e?.kind === "debit");
+      const debitZero = Boolean(
+        debitEffect && String(debitEffect.maximum) === "0" && debitEffect.equals === undefined,
+      );
+      return Object.freeze({
+        programId,
+        programKey: entry.programKey,
+        programHash,
+        hasSurplusFlow,
+        debitZero,
+      });
+    }),
+  );
 }
 
 export interface ClaimGate2Transport {

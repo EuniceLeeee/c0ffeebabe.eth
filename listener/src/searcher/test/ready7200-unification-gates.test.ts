@@ -85,8 +85,10 @@ import {
   writeClaimTouchBindingsTableSync,
   type ClaimInstanceRow,
 } from "../sql-claim-tables.js";
-import type { ClaimGate2Transport } from "../claim/claim-acceptance-gates.js";
-import { resolveSelectorNativeClaimProgramDescriptors } from "../venues/selector-native-claim.js";
+import {
+  resolveSelectorNativeClaimProgramDescriptors,
+  type ClaimGate2Transport,
+} from "../claim/claim-acceptance-gates.js";
 import { sqlDirectionId, type SqlPriceEdge } from "../sql-edge-price-index.js";
 import {
   assertRequiredReadyTablesForStartup,

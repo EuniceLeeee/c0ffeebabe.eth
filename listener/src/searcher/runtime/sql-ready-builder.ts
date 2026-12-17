@@ -31,6 +31,7 @@ import {
 import {
   createJsonRpcClaimGate2Transport,
   evaluateClaimGate2,
+  resolveSelectorNativeClaimProgramDescriptors,
   sealClaimAcceptanceTablesSync,
   type ClaimGate2Transport,
   type ClaimProgramDescriptor,
@@ -43,10 +44,7 @@ import {
 } from "../claim/claim-touch-bindings.js";
 import { GENERATED_PRODUCTION_FAMILY_ENTRIES } from "../generated/production-family-entries.generated.js";
 import { resolveVerifiedOfflineOracleTouchFacts } from "../sql-oracle-touch-dependencies.js";
-import {
-  compileSelectorNativeClaimFamily,
-  resolveSelectorNativeClaimProgramDescriptors,
-} from "../venues/selector-native-claim.js";
+import { compileSelectorNativeClaimFamily } from "../venues/selector-native-claim.js";
 import {
   selectorNativeFamilyId,
   type SelectorNativeExecutionDefinition,

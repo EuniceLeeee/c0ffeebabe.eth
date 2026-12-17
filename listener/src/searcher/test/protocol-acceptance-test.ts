@@ -120,6 +120,7 @@ import {
 import {
   createJsonRpcClaimGate2Transport,
   createJsonRpcClaimGate3Replayer,
+  resolveSelectorNativeClaimProgramDescriptors,
   runClaimFourGateAcceptance,
   sealClaimAcceptanceTablesSync,
   type ClaimGate2Transport,
@@ -196,10 +197,7 @@ import {
   selectorNativeProgramKey,
   type SelectorNativeExecutionDefinition,
 } from "../venues/selector-native-definition.js";
-import {
-  compileSelectorNativeClaimFamily,
-  resolveSelectorNativeClaimProgramDescriptors,
-} from "../venues/selector-native-claim.js";
+import { compileSelectorNativeClaimFamily } from "../venues/selector-native-claim.js";
 import {
   normalizeSelectorNativeCreditDefinition,
   sqlExecutionDefinitionForModule,
