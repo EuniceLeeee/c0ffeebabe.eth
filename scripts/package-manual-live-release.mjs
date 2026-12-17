@@ -28,7 +28,6 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { gunzipSync } from 'node:zlib';
 import {
   DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
   assertProtocolAcceptanceLaunchReady,
@@ -52,6 +51,7 @@ import {
   PRODUCTION_SQL_CLAIM_RUNTIME_INPUT_FILES,
   PRODUCTION_SQL_RUNTIME_INPUT_FILES,
   buildSealedLiveSettings,
+  copyRequiredAcceptanceTablesForRelease,
   resolveSealedPackageFamilyActivation,
 } from './production-startup-package.mjs';
 
@@ -493,53 +493,12 @@ export async function packageManualLiveRelease({
     join(acceptanceRoot, 'tables/program-bindings'),
     join(stagingRelease, PRODUCTION_RELEASE_ARTIFACT_SPECS.acceptanceDirRel, 'program-bindings'),
   );
-  const srcClaimBindings = existsSync(join(acceptanceRoot, PRODUCTION_RELEASE_ARTIFACT_SPECS.claimBindingsFileName))
-    ? join(acceptanceRoot, PRODUCTION_RELEASE_ARTIFACT_SPECS.claimBindingsFileName)
-    : join(acceptanceRoot, 'tables/claim-bindings', PRODUCTION_RELEASE_ARTIFACT_SPECS.claimBindingsFileName);
-  if (existsSync(srcClaimBindings)) {
-    copyFileSync(srcClaimBindings, join(stagingRelease, companionById.claimBindings.releaseRelPath));
-  }
-  const srcTouchBindings = join(acceptanceRoot, companionById.edgeTouchBindings.acceptanceRelPath);
-  const srcClaimTouchBindings = join(acceptanceRoot, companionById.claimTouchBindings.acceptanceRelPath);
-  const assertStrictV2TouchTable = (filePath, expectedFormat, label) => {
-    const gz = readFileSync(filePath);
-    const plain = gunzipSync(gz).toString('utf8');
-    const nl = plain.indexOf('\n');
-    const hdr = JSON.parse(nl >= 0 ? plain.slice(0, nl) : plain);
-    if (
-      hdr.format !== expectedFormat ||
-      hdr.schemaVersion !== 2 ||
-      hdr.bindingSemantics !== 'per-family-declarative-v2' ||
-      typeof hdr.engineFingerprint !== 'string' ||
-      !/^[a-f0-9]{64}$/i.test(hdr.engineFingerprint) ||
-      !hdr.touchedDigestBySelector ||
-      typeof hdr.touchedDigestBySelector !== 'object'
-    ) {
-      throw new Error(
-        `[package] ${label} at ${filePath} is not a strict v2 Touch table (format=${hdr.format}, schemaVersion=${hdr.schemaVersion}); regenerate v2 tables before packaging`,
-      );
-    }
-  };
-  if (existsSync(srcTouchBindings) || existsSync(srcClaimTouchBindings)) {
-    mkdirSync(
-      dirname(join(stagingRelease, companionById.edgeTouchBindings.releaseRelPath)),
-      { recursive: true, mode: 0o700 },
-    );
-    if (existsSync(srcTouchBindings)) {
-      assertStrictV2TouchTable(srcTouchBindings, 'parquet-edge-touch-bindings/v2', 'edge-touch-bindings');
-      copyFileSync(
-        srcTouchBindings,
-        join(stagingRelease, companionById.edgeTouchBindings.releaseRelPath),
-      );
-    }
-    if (existsSync(srcClaimTouchBindings)) {
-      assertStrictV2TouchTable(srcClaimTouchBindings, 'claim-touch-bindings/v2', 'claim-touch-bindings');
-      copyFileSync(
-        srcClaimTouchBindings,
-        join(stagingRelease, companionById.claimTouchBindings.releaseRelPath),
-      );
-    }
-  }
+  copyRequiredAcceptanceTablesForRelease({
+    acceptanceRoot,
+    stagingRelease,
+    readyFormat: sqlInputDoc.format,
+    hasClaimSelectors: sqlInputDoc.format === 'sql-live-input/v3',
+  });
 
   const stagedVenuesRoot = join(
     stagingRelease,

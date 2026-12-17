@@ -31,7 +31,10 @@ import {
   evaluateReplayOrderflowEvidence,
   loadReadyTouchBindingsWithContract,
 } from "../orderflow/orderflow-evidence.js";
-import { indexOrderflowWindowRecords } from "../orderflow/observed-orderflow-journal.js";
+import {
+  appendOrderflowBlockIntegritySeals,
+  indexOrderflowWindowRecords,
+} from "../orderflow/observed-orderflow-journal.js";
 import { writeTouchBindingsTableAtomic } from "../parquet-edge-touch-bindings.js";
 import { createExecutionCore } from "../execution/execution-core.js";
 import { resolveExecutionLegOptimization } from "../execution/execution-leg-policy.js";
@@ -584,49 +587,51 @@ test("Shared Release/Ready artifact contract: --live-run stages v2 edge-touch-bi
       return m;
     };
 
-    const windowIndex = indexOrderflowWindowRecords([
-      {
-        kind: "head_observed",
-        headBlock: 26_634_660,
-        seenAtMs: 1_765_000_000_000,
-        hash: `0x${"22".repeat(32)}`,
-        flagsMask: 0x10,
-        flags: {
-          mevBlockerConnected: false,
-          publicMempoolConnected: false,
-          publicMempoolSpan2: false,
-          mevBlockerSpan2: false,
-          stateStreamBomboraConnected: true,
-          stateStreamTitanEuConnected: false,
-          stateStreamOtherConnected: false,
+    const windowIndex = indexOrderflowWindowRecords(
+      appendOrderflowBlockIntegritySeals([
+        {
+          kind: "head_observed",
+          headBlock: 26_634_660,
+          seenAtMs: 1_765_000_000_000,
+          hash: `0x${"22".repeat(32)}`,
+          flagsMask: 0x10,
+          flags: {
+            mevBlockerConnected: false,
+            publicMempoolConnected: false,
+            publicMempoolSpan2: false,
+            mevBlockerSpan2: false,
+            stateStreamBomboraConnected: true,
+            stateStreamTitanEuConnected: false,
+            stateStreamOtherConnected: false,
+          },
         },
-      },
-      {
-        kind: "state_stream_address_observed",
-        stream: "bombora",
-        role: "stateDiff",
-        headBlock: 26_634_660,
-        targetBlock: 26_634_661,
-        seenAtMs: 1_765_000_000_500,
-        address: oracleFeeder,
-      },
-      {
-        kind: "head_observed",
-        headBlock: 26_634_661,
-        seenAtMs: 1_765_000_012_000,
-        hash: `0x${"33".repeat(32)}`,
-        flagsMask: 0x10,
-        flags: {
-          mevBlockerConnected: false,
-          publicMempoolConnected: false,
-          publicMempoolSpan2: false,
-          mevBlockerSpan2: false,
-          stateStreamBomboraConnected: true,
-          stateStreamTitanEuConnected: false,
-          stateStreamOtherConnected: false,
+        {
+          kind: "state_stream_address_observed",
+          stream: "bombora",
+          role: "stateDiff",
+          headBlock: 26_634_660,
+          targetBlock: 26_634_661,
+          seenAtMs: 1_765_000_000_500,
+          address: oracleFeeder,
         },
-      },
-    ]);
+        {
+          kind: "head_observed",
+          headBlock: 26_634_661,
+          seenAtMs: 1_765_000_012_000,
+          hash: `0x${"33".repeat(32)}`,
+          flagsMask: 0x10,
+          flags: {
+            mevBlockerConnected: false,
+            publicMempoolConnected: false,
+            publicMempoolSpan2: false,
+            mevBlockerSpan2: false,
+            stateStreamBomboraConnected: true,
+            stateStreamTitanEuConnected: false,
+            stateStreamOtherConnected: false,
+          },
+        },
+      ]),
+    );
     const triageRecord = {
       strategyKind: "BACKRUN" as const,
       blockNumber: 26_634_661,

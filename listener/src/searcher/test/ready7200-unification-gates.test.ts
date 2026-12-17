@@ -33,6 +33,7 @@ import {
   computeOrderflowRunIdHash64,
   decodeOrderflowBufferWithStats,
   indexOrderflowWindowFile,
+  appendOrderflowBlockIntegritySeals,
   indexOrderflowWindowRecords,
   readOrderflowWindowFile,
 } from "../orderflow/observed-orderflow-journal.js";
@@ -44,12 +45,18 @@ import {
 } from "../orderflow/orderflow-evidence.js";
 import {
   loadVerifiedTouchBindingsTableSync,
+  resolveEdgeGroundTruthFromSubtrees,
   writeTouchBindingsTableAtomic,
 } from "../parquet-edge-touch-bindings.js";
 import type { TokenEdge } from "../planner/token-graph.js";
+import { buildVerifiedCallTargetIndex } from "../runtime/backrun-victim-runtime.js";
+import { resolveReplaySelectorActivationAndScope } from "../live-dryrun-replay-cli.js";
 import {
+  PRODUCTION_BOTVM_ADDRESS,
+  PRODUCTION_BOTVM_OWNER,
   PRODUCTION_READY_ARTIFACTS_MANIFEST_FILE,
   computeReadyTableRegistryDigest,
+  copyRequiredAcceptanceTablesForRelease,
   listReleaseStagingSpecs,
   resolveRequiredReadyTables,
   validateReadyCompanionArtifactsContract,
@@ -62,21 +69,28 @@ import {
 import {
   computeCurrentDiscoveryRulesDigest,
   importReadyPackageToIsolatedDir,
+  loadSharedReady7200Pool,
   materializeReadyCompanionTables,
   verifyReadyPackage,
 } from "../runtime/sql-ready-builder.js";
 import { compileStartupPrefix } from "../simulator/startup-prefix-program.js";
 import {
   CLAIM_BINDINGS_FORMAT,
+  CLAIM_INSTANCES_FORMAT,
   loadVerifiedClaimBindingStoreSync,
   loadVerifiedClaimTouchBindingsTableSync,
   writeClaimBindingStoreSync,
   writeClaimTouchBindingsTableSync,
 } from "../sql-claim-tables.js";
 import { sqlDirectionId, type SqlPriceEdge } from "../sql-edge-price-index.js";
-import { assertRequiredReadyTablesForStartup } from "../sql-live-intake.js";
+import {
+  assertRequiredReadyTablesForStartup,
+  resolveVerifiedClaimBindingsFromEnvOrReceipt,
+  resolveVerifiedClaimTouchBindingsFromEnvOrReceipt,
+  resolveVerifiedTouchBindingsFromEnvOrReceipt,
+} from "../sql-live-intake.js";
 import { sealSqlLiveInput } from "../sql-live-input-cli.js";
-import { computeTouchedEngineFingerprint } from "../venues/production-pool-log-scopes.js";
+import { computeTouchedEngineFingerprint, productionPoolLogScopes } from "../venues/production-pool-log-scopes.js";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 const repoRoot = resolve(__dirname, "../../../..");
@@ -673,36 +687,38 @@ test("Gate 2: shared-module new required table inheritance across Live, Acceptan
       typeof diagBothMissing.unavailableReason === "string" && diagBothMissing.unavailableReason.length > 0,
       "diagnostic mode MUST populate unavailableReason when both table and receipt declaration are missing",
     );
-    const winIdx = indexOrderflowWindowRecords([
-      {
-        kind: "head_observed",
-        headBlock: 26_637_199,
-        seenAtMs: 1_000,
-        hash: cutoffHash,
-        flagsMask: 0x13,
-        flags: {
-          mevBlockerConnected: true,
-          publicMempoolConnected: true,
-          publicMempoolSpan2: false,
-          mevBlockerSpan2: false,
-          stateStreamBomboraConnected: true,
+    const winIdx = indexOrderflowWindowRecords(
+      appendOrderflowBlockIntegritySeals([
+        {
+          kind: "head_observed",
+          headBlock: 26_637_199,
+          seenAtMs: 1_000,
+          hash: cutoffHash,
+          flagsMask: 0x13,
+          flags: {
+            mevBlockerConnected: true,
+            publicMempoolConnected: true,
+            publicMempoolSpan2: false,
+            mevBlockerSpan2: false,
+            stateStreamBomboraConnected: true,
+          },
         },
-      },
-      {
-        kind: "head_observed",
-        headBlock: 26_637_200,
-        seenAtMs: 13_000,
-        hash: wrongBlockHash,
-        flagsMask: 0x13,
-        flags: {
-          mevBlockerConnected: true,
-          publicMempoolConnected: true,
-          publicMempoolSpan2: false,
-          mevBlockerSpan2: false,
-          stateStreamBomboraConnected: true,
+        {
+          kind: "head_observed",
+          headBlock: 26_637_200,
+          seenAtMs: 13_000,
+          hash: wrongBlockHash,
+          flagsMask: 0x13,
+          flags: {
+            mevBlockerConnected: true,
+            publicMempoolConnected: true,
+            publicMempoolSpan2: false,
+            mevBlockerSpan2: false,
+            stateStreamBomboraConnected: true,
+          },
         },
-      },
-    ]);
+      ]),
+    );
     const propAmmTriage: ReplayOrderflowTriageInput = {
       strategyKind: "BACKRUN",
       blockNumber: 26_637_200,
@@ -1081,6 +1097,617 @@ test("Gate 3: unified single/batch snapshot recovery fallback, independent journ
     // 3j) Sanity check: untouched exporter script exists and stays clean
     assert.equal(existsSync(localExporterScript), true);
     assert.equal(readOrderflowWindowFile(segPath).length, decoded.records.length);
+
+    // 3k) P1 #6 regression: stripping ALL kind=7 (or BOTH kind=6 and kind=7) across the ENTIRE window
+    // MUST still prevent false NOT_SEEN_IN_WINDOW / STATE_STREAM_ADDRESS_NOT_SEEN while preserving positive hits!
+    const stripAllKind7: Buffer[] = [];
+    const stripAllKind6And7: Buffer[] = [];
+    for (let off = 0; off < rawSeg.length; off += ORDERFLOW_RECORD_BYTES) {
+      const chunk = rawSeg.subarray(off, off + ORDERFLOW_RECORD_BYTES);
+      const rec = decodeOrderflowBufferWithStats(chunk).records[0];
+      if (!rec) continue;
+      if (rec.kind === "tx_admitted" && rec.hash === txDropped) continue;
+      if (rec.kind === "block_window_integrity") continue;
+      stripAllKind7.push(chunk);
+      if (rec.kind === "block_window_sealed") continue;
+      stripAllKind6And7.push(chunk);
+    }
+
+    for (const [label, buf] of [
+      ["no-kind7-anywhere", Buffer.concat(stripAllKind7)],
+      ["no-kind6-or-kind7-anywhere", Buffer.concat(stripAllKind6And7)],
+    ] as const) {
+      const unsealedAllIdx = indexOrderflowWindowRecords(decodeOrderflowBufferWithStats(buf).records);
+      // Missing tx MUST be EVIDENCE_INCOMPLETE (missing_block_seal), NEVER NOT_SEEN_IN_WINDOW!
+      const negTx = classifyVictimOrderflowVisibility(unsealedAllIdx, 200, txDropped);
+      assert.equal(negTx.status, "EVIDENCE_INCOMPLETE", `${label}: missing tx must not become NOT_SEEN_IN_WINDOW`);
+      assert.equal(negTx.evidenceIncomplete, true, `${label}: evidenceIncomplete must be true`);
+      assert.equal(negTx.evidenceGapReason, "missing_block_seal", `${label}: gap reason must be missing_block_seal`);
+
+      // Missing PropAMM address MUST be STATE_STREAM_EVIDENCE_INCOMPLETE, NEVER STATE_STREAM_ADDRESS_NOT_SEEN!
+      const negPropAmm = classifyVictimOrderflowVisibility(unsealedAllIdx, 200, txNeverSeen, {
+        candidateAddresses: [toBeHex(0x9999, 20).toLowerCase()],
+        isPropAmmCandidate: true,
+      });
+      assert.equal(negPropAmm.status, "EVIDENCE_INCOMPLETE", `${label}: PropAMM miss must be EVIDENCE_INCOMPLETE`);
+      assert.equal(
+        negPropAmm.stateStreamStatus,
+        "STATE_STREAM_EVIDENCE_INCOMPLETE",
+        `${label}: PropAMM state-stream miss must not become STATE_STREAM_ADDRESS_NOT_SEEN`,
+      );
+      assert.equal(negPropAmm.evidenceGapReason, "missing_block_seal");
+
+      // Surviving positive hit (`txPresent`) MUST stay SEEN_ADMITTED with evidenceIncomplete=true!
+      const posTx = classifyVictimOrderflowVisibility(unsealedAllIdx, 200, txPresent);
+      assert.equal(posTx.status, "SEEN_ADMITTED", `${label}: positive tx hit must be preserved`);
+      assert.equal(posTx.evidenceIncomplete, true, `${label}: positive hit must flag evidenceIncomplete`);
+      assert.equal(posTx.evidenceGapReason, "missing_block_seal", `${label}: positive hit gap reason`);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Review e3df1616 regressions (P0 #1, P1 #2, P1 #3, P1 #4, P1 #5): split anchor/cutoff hashes, Goliath 2/2 Oracle + Claim cold start, sealed release activation pinning, incomplete cache rejection, and formal release copy", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ready7200-review-e3df1616-"));
+  try {
+    const discoveryFrom = 26_629_559;
+    const discoveryTo = 26_636_758;
+    const acceptanceAnchorBlock = 26_636_858; // +100 blocks after discovery cutoff!
+    const discoveryCutoffHash = `0x${"11".repeat(32)}`;
+    const acceptanceAnchorHash = `0x${"22".repeat(32)}`;
+    const wrongAnchorHash = `0x${"ff".repeat(32)}`;
+    const poolAddr = "0x4367985a63063fc970b009c6e599e9225181f551";
+    const oracleStatic = "0xda7afeed021eafc1c1af9c362de477dad0396b81";
+    const oracleCall = "0x10e1a2b624e14ac59426199e520320313a98b0be";
+    const unverifiedNeighbor = "0x9c41663bb8d6800c8050e2fbf98e86ad01c973e3";
+    const edge = makeSqlEdge("0x9908fc8b", poolAddr, WETH, USDC);
+
+    // ---- P0 #1: Acceptance pricing anchor (H_acc) differs from discovery cutoff (H_disc) by +100 blocks ----
+    const accReleaseDir = join(root, "release-split-anchor");
+    const accRuntimeInputDir = join(accReleaseDir, "runtime-input");
+    const accTablesDir = join(accReleaseDir, "acceptance", "tables");
+    const accTouchDir = join(accTablesDir, "touch-bindings");
+    mkdirSync(accRuntimeInputDir, { recursive: true });
+    mkdirSync(accTouchDir, { recursive: true });
+
+    const { edgeSha256 } = await buildMinimalReadyDir(
+      accRuntimeInputDir,
+      [edge],
+      discoveryFrom,
+      discoveryTo,
+      discoveryCutoffHash,
+    );
+    const claimGz = gzipSync(Buffer.from("", "utf8"));
+    const claimsSha256 = sha256Hex(claimGz);
+    writeFileSync(join(accRuntimeInputDir, "claim-instances.ndjson.gz"), claimGz);
+    writeFileSync(
+      join(accRuntimeInputDir, "claim-manifest.json"),
+      JSON.stringify({
+        format: CLAIM_INSTANCES_FORMAT,
+        chainId: 1,
+        claimFile: "claim-instances.ndjson.gz",
+        claimSha256: claimsSha256,
+        fromBlock: discoveryFrom,
+        toBlock: discoveryTo,
+        cutoffHash: discoveryCutoffHash,
+        rows: 0,
+        selectors: ["0xbc25cf77"],
+      }),
+    );
+    rmSync(join(accRuntimeInputDir, "sql-live-input.json"), { force: true });
+    const sealedInput = await sealSqlLiveInput({
+      manifest: join(accRuntimeInputDir, "fixed-edge-manifest.json"),
+      funding: join(accRuntimeInputDir, "funding.json"),
+      claims: join(accRuntimeInputDir, "claim-manifest.json"),
+      out: join(accRuntimeInputDir, "sql-live-input.json"),
+    });
+
+    const accTouchPath = join(accTouchDir, "edge-touch-bindings.ndjson.gz");
+    const accTouchWritten = writeTouchBindingsTableAtomic({
+      filePath: accTouchPath,
+      sourceEdgesSha256: edgeSha256,
+      fromBlock: discoveryFrom,
+      toBlock: discoveryTo,
+      chainId: 1,
+      anchorBlockHash: acceptanceAnchorHash,
+      edges: [edge],
+      touchesByEdgeKey: new Map(),
+      resourceKeysByEdgeKey: new Map(),
+    });
+    const accClaimBindingsPath = join(accReleaseDir, "acceptance", "claim-bindings.json");
+    const accClaimBindingsWritten = writeClaimBindingStoreSync(accClaimBindingsPath, {
+      format: CLAIM_BINDINGS_FORMAT,
+      chainId: 1,
+      anchorBlock: acceptanceAnchorBlock,
+      anchorBlockHash: acceptanceAnchorHash,
+      sourceClaimsSha256: claimsSha256,
+      entries: {},
+    });
+    const accClaimTouchPath = join(accTouchDir, "claim-touch-bindings.ndjson.gz");
+    const accClaimTouchWritten = writeClaimTouchBindingsTableSync(accClaimTouchPath, {
+      sourceClaimsSha256: claimsSha256,
+      sourceClaimBindingsSha256: accClaimBindingsWritten.sha256,
+      fromBlock: discoveryFrom,
+      toBlock: discoveryTo,
+      chainId: 1,
+      anchorBlockHash: acceptanceAnchorHash,
+      rows: [],
+      engineFingerprint: computeTouchedEngineFingerprint(),
+    });
+    const accReceiptPath = join(accReleaseDir, "acceptance", "protocol-acceptance-receipt.json");
+    writeFileSync(
+      accReceiptPath,
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          tableAnchorBlock: acceptanceAnchorBlock,
+          tableAnchorBlockHash: acceptanceAnchorHash,
+          touchBindings: {
+            path: "tables/touch-bindings/edge-touch-bindings.ndjson.gz",
+            sha256: accTouchWritten.sha256,
+            sourceEdgesSha256: edgeSha256,
+            rowCount: 1,
+            boundEdgeCount: 0,
+          },
+          claimBindings: {
+            path: "claim-bindings.json",
+            sha256: accClaimBindingsWritten.sha256,
+            sourceClaimsSha256: claimsSha256,
+            boundClaimCount: 0,
+          },
+          claimTouchBindings: {
+            path: "tables/touch-bindings/claim-touch-bindings.ndjson.gz",
+            sha256: accClaimTouchWritten.sha256,
+            sourceClaimsSha256: claimsSha256,
+            sourceClaimBindingsSha256: accClaimBindingsWritten.sha256,
+            boundClaimCount: 0,
+            quarantinedClaimCount: 0,
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    // Live strict intake, Replay strict contract, isolated import, AND verifyReadyPackage MUST ALL succeed with H_acc !== H_disc!
+    const liveEnv: NodeJS.ProcessEnv = {
+      SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH: accReceiptPath,
+      SEARCHER_TOUCH_BINDINGS_PATH: accTouchPath,
+      SEARCHER_TOUCH_BINDINGS_SHA256: accTouchWritten.sha256,
+      SEARCHER_CLAIM_BINDINGS_PATH: accClaimBindingsPath,
+      SEARCHER_CLAIM_BINDINGS_SHA256: accClaimBindingsWritten.sha256,
+      SEARCHER_CLAIM_TOUCH_BINDINGS_PATH: accClaimTouchPath,
+      SEARCHER_CLAIM_TOUCH_BINDINGS_SHA256: accClaimTouchWritten.sha256,
+    };
+    const liveContract = assertRequiredReadyTablesForStartup({
+      env: liveEnv,
+      sqlInputPath: sealedInput.path,
+      receiptPath: accReceiptPath,
+      readyFormat: "sql-live-input/v3",
+      hasClaimSelectors: true,
+      enforce: true,
+      sourceEdgesSha256: edgeSha256,
+    });
+    assert.equal(liveContract.ok, true);
+    assert(
+      resolveVerifiedTouchBindingsFromEnvOrReceipt({
+        env: liveEnv,
+        enforceTouchBindings: true,
+        enforceSourceEdgesSha256: edgeSha256,
+      }),
+    );
+    const liveCb = resolveVerifiedClaimBindingsFromEnvOrReceipt({
+      env: liveEnv,
+      enforceClaimArtifacts: true,
+      enforceSourceClaimsSha256: claimsSha256,
+    });
+    assert(liveCb);
+    assert(
+      resolveVerifiedClaimTouchBindingsFromEnvOrReceipt({
+        env: liveEnv,
+        enforceClaimArtifacts: true,
+        enforceSourceClaimsSha256: claimsSha256,
+        enforceSourceClaimBindingsSha256: liveCb.sha256,
+      }),
+    );
+    const replayContract = loadReadyTouchBindingsWithContract({
+      readyDir: accRuntimeInputDir,
+      releaseDir: accReleaseDir,
+      receiptPath: accReceiptPath,
+      inputPath: sealedInput.path,
+      strictProduction: true,
+    });
+    assert(replayContract.table !== null && replayContract.unavailableReason === null);
+
+    const isolatedImportRoot = join(root, "isolated-split-import");
+    const importedSplit = await importReadyPackageToIsolatedDir({
+      sourceReadyDir: accRuntimeInputDir,
+      targetReadyRoot: isolatedImportRoot,
+      subDirName: "pkg",
+    });
+    assert.equal(
+      existsSync(join(importedSplit.readyDir, "edge-touch-bindings.ndjson.gz")),
+      true,
+      "P0 #1: importReadyPackageToIsolatedDir must preserve Touch v2 when H_acc !== H_disc",
+    );
+    assert.equal(existsSync(join(importedSplit.readyDir, "claim-bindings.json")), true);
+    assert.equal(existsSync(join(importedSplit.readyDir, "claim-touch-bindings.ndjson.gz")), true);
+    await verifyReadyPackage(importedSplit.readyDir, {
+      readyRoot: isolatedImportRoot,
+      requireCompleteCompanionTables: true,
+    });
+
+    // Same-height wrong hash in Touch v2 MUST STILL fail closed in both Live and isolated import (never silently dropped)!
+    const wrongHashReleaseDir = join(root, "release-wrong-hash");
+    const wrongHashRuntimeDir = join(wrongHashReleaseDir, "runtime-input");
+    const wrongHashTouchDir = join(wrongHashReleaseDir, "acceptance", "tables", "touch-bindings");
+    mkdirSync(wrongHashRuntimeDir, { recursive: true });
+    mkdirSync(wrongHashTouchDir, { recursive: true });
+    for (const f of ["candidate-instances.ndjson.gz", "fixed-edge-manifest.json", "funding.json", "claim-instances.ndjson.gz", "claim-manifest.json", "sql-live-input.json"]) {
+      writeFileSync(join(wrongHashRuntimeDir, f), readFileSync(join(accRuntimeInputDir, f)));
+    }
+    const badTouchPath = join(wrongHashTouchDir, "edge-touch-bindings.ndjson.gz");
+    const badTouchWritten = writeTouchBindingsTableAtomic({
+      filePath: badTouchPath,
+      sourceEdgesSha256: edgeSha256,
+      fromBlock: discoveryFrom,
+      toBlock: discoveryTo,
+      chainId: 1,
+      anchorBlockHash: wrongAnchorHash,
+      edges: [edge],
+      touchesByEdgeKey: new Map(),
+      resourceKeysByEdgeKey: new Map(),
+    });
+    writeFileSync(
+      join(wrongHashReleaseDir, "acceptance", "protocol-acceptance-receipt.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        tableAnchorBlock: acceptanceAnchorBlock,
+        tableAnchorBlockHash: acceptanceAnchorHash,
+        touchBindings: {
+          path: "tables/touch-bindings/edge-touch-bindings.ndjson.gz",
+          sha256: badTouchWritten.sha256,
+          sourceEdgesSha256: edgeSha256,
+          rowCount: 1,
+          boundEdgeCount: 0,
+        },
+      }),
+    );
+    assert.throws(
+      () =>
+        resolveVerifiedTouchBindingsFromEnvOrReceipt({
+          env: {
+            SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH: join(
+              wrongHashReleaseDir,
+              "acceptance",
+              "protocol-acceptance-receipt.json",
+            ),
+            SEARCHER_TOUCH_BINDINGS_PATH: badTouchPath,
+            SEARCHER_TOUCH_BINDINGS_SHA256: badTouchWritten.sha256,
+          },
+          enforceTouchBindings: true,
+          enforceSourceEdgesSha256: edgeSha256,
+        }),
+      /anchorBlockHash/,
+    );
+    await assert.rejects(
+      () =>
+        importReadyPackageToIsolatedDir({
+          sourceReadyDir: wrongHashRuntimeDir,
+          targetReadyRoot: join(root, "isolated-wrong-hash"),
+          subDirName: "pkg",
+        }),
+      /anchorBlockHash/,
+      "P0 #1: importReadyPackageToIsolatedDir must fail closed (not silently drop) when receipt-declared Touch has wrong anchorBlockHash",
+    );
+
+    // ---- P1 #2: Ready 7200 companion materialization threads per-edge Oracle proof (Goliath 2/2) + Claim tables ----
+    const goliathReadyDir = join(root, "ready-goliath-oracle-claim");
+    mkdirSync(goliathReadyDir, { recursive: true });
+    let oracleResolverCalls = 0;
+    let passedOracleTargetCount = 0;
+    const sampleBizTopic = `0x${"11".repeat(32)}`;
+    const matGoliath = await materializeReadyCompanionTables({
+      readyDir: goliathReadyDir,
+      readyFormat: "sql-live-input/v3",
+      hasClaimSelectors: true,
+      hostKind: "replay",
+      edges: [edge],
+      sourceEdgesSha256: edgeSha256,
+      fromBlock: discoveryFrom,
+      toBlock: discoveryTo,
+      anchorBlockHash: discoveryCutoffHash,
+      parquetStoreUri: "gs://synthetic-parquet-store",
+      rpcUrl: "http://127.0.0.1:18545",
+      sourceClaimsSha256: claimsSha256,
+      claimInstances: [],
+      resolveOracleTouchFacts: async () => {
+        oracleResolverCalls++;
+        return new Map([[edge.candidateInstanceKey, new Set([oracleStatic, oracleCall, WETH])]]);
+      },
+      extractParquetTouchBindings: async (opts) => {
+        const verifiedForEdge = opts.verifiedOracleTouchTargetsByEdge?.get(edge.candidateInstanceKey);
+        passedOracleTargetCount = verifiedForEdge?.size ?? 0;
+        const derived = resolveEdgeGroundTruthFromSubtrees({
+          edge,
+          subtrees: [
+            {
+              txHash: `0x${"ab".repeat(32)}`,
+              txFrom: ORIGIN,
+              blockNumber: discoveryTo,
+              poolAddr,
+              rootPath: "0",
+              rootTo: poolAddr,
+              rootSelector: "0x9908fc8b",
+              rootInputHead: "0x9908fc8b",
+              settledTokens: [WETH, USDC],
+              subtreeLogs: [],
+              externalCalls: [
+                { kind: "staticcall", sender: poolAddr, target: oracleStatic, sel: "0xfeaf968c", inputHead: "0xfeaf968c" },
+                { kind: "call", sender: poolAddr, target: oracleCall, sel: "0x12345678", inputHead: "0x12345678" },
+                { kind: "staticcall", sender: poolAddr, target: unverifiedNeighbor, sel: "0xabcdef01", inputHead: "0xabcdef01" },
+              ],
+            },
+          ],
+          externalContractFacts: new Map([
+            [oracleStatic, { address: oracleStatic, logCount: 120, nonErc20LogCount: 120, distinctTransferTokens: 0, sampleLog: { address: oracleStatic, topics: [sampleBizTopic], data: "0x" } }],
+            [oracleCall, { address: oracleCall, logCount: 64, nonErc20LogCount: 64, distinctTransferTokens: 4, sampleLog: { address: oracleCall, topics: [sampleBizTopic], data: "0x" } }],
+            [unverifiedNeighbor, { address: unverifiedNeighbor, logCount: 50, nonErc20LogCount: 50, distinctTransferTokens: 2, sampleLog: { address: unverifiedNeighbor, topics: [sampleBizTopic], data: "0x" } }],
+          ]),
+          leafWriteFacts: new Map(),
+          poolLogScopes: productionPoolLogScopes(),
+          scopedSingletonAddresses: new Set(),
+          assetScopedAddresses: new Set(),
+          verifiedOracleTouchTargets: verifiedForEdge,
+        });
+        const filePath = join(opts.touchBindingsDir, "edge-touch-bindings.ndjson.gz");
+        const written = writeTouchBindingsTableAtomic({
+          filePath,
+          sourceEdgesSha256: opts.sourceEdgesSha256,
+          fromBlock: discoveryFrom,
+          toBlock: discoveryTo,
+          chainId: 1,
+          anchorBlockHash: opts.anchorBlockHash,
+          edges: opts.edges,
+          touchesByEdgeKey: new Map([[edge.candidateInstanceKey, derived.touches]]),
+          resourceKeysByEdgeKey: new Map([[edge.candidateInstanceKey, derived.resourceKeys]]),
+        });
+        const loaded = loadVerifiedTouchBindingsTableSync(filePath, written.sha256, {
+          enforceSourceEdgesSha256: opts.sourceEdgesSha256,
+          enforceChainId: 1,
+          enforceAnchorBlockHash: opts.anchorBlockHash,
+        });
+        return {
+          filePath,
+          sha256: written.sha256,
+          header: written.header,
+          table: loaded,
+          edgeFacts: new Map(),
+          externalContractFacts: new Map(),
+          leafWriteFacts: new Map(),
+          singletonTopicsByAddr: new Map(),
+          colabSessions: [],
+        } as unknown as Awaited<ReturnType<NonNullable<Parameters<typeof materializeReadyCompanionTables>[0]["extractParquetTouchBindings"]>>>;
+      },
+    });
+    assert.equal(oracleResolverCalls, 1, "P1 #2: materializeReadyCompanionTables must invoke shared Oracle proof resolver");
+    assert.equal(passedOracleTargetCount, 3, "P1 #2: verifiedOracleTouchTargetsByEdge must flow into Parquet Touch extractor");
+    const loadedGoliathTouch = loadVerifiedTouchBindingsTableSync(
+      matGoliath.tables.edgeTouchBindings!.path,
+      matGoliath.tables.edgeTouchBindings!.sha256,
+    );
+    const goliathCallTargets = buildVerifiedCallTargetIndex({
+      sqlEdges: [edge],
+      touchBindings: loadedGoliathTouch,
+    });
+    assert.deepEqual(goliathCallTargets.get(oracleStatic), [edge.candidateInstanceKey], "Goliath feeder 1/2 must hit");
+    assert.deepEqual(goliathCallTargets.get(oracleCall), [edge.candidateInstanceKey], "Goliath feeder 2/2 must hit");
+    assert.equal(goliathCallTargets.has(unverifiedNeighbor), false, "unverified neighbor must stay excluded");
+    assert.equal(existsSync(join(goliathReadyDir, "claim-bindings.json")), true, "v3 Ready 7200 must seal claim-bindings.json");
+    assert.equal(existsSync(join(goliathReadyDir, "claim-touch-bindings.ndjson.gz")), true, "v3 Ready 7200 must seal claim-touch-bindings.ndjson.gz");
+
+    // ---- P1 #3: Exact replay pins selector set from <releaseDir>/acceptance/activation.json (never workspace acceptance) ----
+    const pinnedRelDir = join(root, "pinned-release-only-022c0d9f");
+    mkdirSync(join(pinnedRelDir, "acceptance"), { recursive: true });
+    writeFileSync(
+      join(pinnedRelDir, "acceptance", "activation.json"),
+      JSON.stringify({
+        activeSelectors: ["0x022c0d9f"],
+        familyEnv: {
+          SEARCHER_FAMILY_SELECTOR_022C0D9F_ENABLED: "1",
+          SEARCHER_FAMILY_SELECTOR_128ACB08_ENABLED: "0",
+        },
+        discoveryToBlock: discoveryTo,
+        discoveryHash: discoveryCutoffHash,
+      }),
+    );
+    const workspaceAccDir = join(root, "workspace-acceptance-only-128acb08");
+    mkdirSync(workspaceAccDir, { recursive: true });
+    writeFileSync(
+      join(workspaceAccDir, "protocol-acceptance-receipt.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        tableAnchorBlock: acceptanceAnchorBlock,
+        tableAnchorBlockHash: acceptanceAnchorHash,
+        families: {
+          "0x128acb08": { status: "PASS", semanticDigest: "ignored" },
+        },
+      }),
+    );
+    const replayEnv: NodeJS.ProcessEnv = {
+      SEARCHER_FAMILY_SELECTOR_128ACB08_ENABLED: "1",
+    };
+    const pinnedRes = resolveReplaySelectorActivationAndScope({
+      env: replayEnv,
+      botvmAddress: PRODUCTION_BOTVM_ADDRESS,
+      botvmOwner: PRODUCTION_BOTVM_OWNER,
+      codeOverride: "0",
+      profitMode: "positive-ev",
+      wethInput: "0.05",
+      isPrefixReplay: false,
+      venuesRoot: join(repoRoot, "listener/src/searcher/venues/selector-native"),
+      acceptanceRoot: workspaceAccDir,
+      releaseDir: pinnedRelDir,
+      exactReproduction: true,
+    });
+    assert.equal(pinnedRes.effectiveSelectorScope.mode, "replay-pinned-release");
+    assert.deepEqual(pinnedRes.effectiveSelectorScope.selectors, ["0x022c0d9f"]);
+    assert.equal(replayEnv.SEARCHER_FAMILY_SELECTOR_022C0D9F_ENABLED, "1");
+    assert.equal(replayEnv.SEARCHER_FAMILY_SELECTOR_128ACB08_ENABLED, "0");
+
+    // Missing activation.json in exactReproduction mode MUST fail closed!
+    const missingActRelDir = join(root, "release-missing-activation");
+    mkdirSync(join(missingActRelDir, "acceptance"), { recursive: true });
+    assert.throws(
+      () =>
+        resolveReplaySelectorActivationAndScope({
+          env: {},
+          botvmAddress: PRODUCTION_BOTVM_ADDRESS,
+          botvmOwner: PRODUCTION_BOTVM_OWNER,
+          codeOverride: "0",
+          profitMode: "positive-ev",
+          wethInput: "0.05",
+          isPrefixReplay: false,
+          venuesRoot: join(repoRoot, "listener/src/searcher/venues/selector-native"),
+          acceptanceRoot: workspaceAccDir,
+          releaseDir: missingActRelDir,
+          exactReproduction: true,
+        }),
+      /sealed release activation/,
+    );
+    // Diagnostic mode without activation.json must NOT falsely claim replay-pinned-release
+    const diagNoActRes = resolveReplaySelectorActivationAndScope({
+      env: { SEARCHER_FAMILY_SELECTOR_128ACB08_ENABLED: "1" },
+      botvmAddress: PRODUCTION_BOTVM_ADDRESS,
+      botvmOwner: PRODUCTION_BOTVM_OWNER,
+      codeOverride: "1",
+      profitMode: "positive-ev",
+      wethInput: "0.05",
+      isPrefixReplay: false,
+      venuesRoot: join(repoRoot, "listener/src/searcher/venues/selector-native"),
+      acceptanceRoot: workspaceAccDir,
+      releaseDir: missingActRelDir,
+      exactReproduction: false,
+    });
+    assert.equal(diagNoActRes.effectiveSelectorScope.mode, "replay-explicit");
+
+    // ---- P1 #4: Incomplete Ready 7200 cache dir (only base SQL, missing Touch & manifest) NEVER gets selected ----
+    const incompletePoolRoot = join(root, "incomplete-ready7200-pool");
+    const currentDigest = await computeCurrentDiscoveryRulesDigest();
+    const incompleteEntryDir = join(incompletePoolRoot, `v-${currentDigest}`, `r-${discoveryFrom}-${discoveryTo}`);
+    mkdirSync(incompleteEntryDir, { recursive: true });
+    for (const f of ["candidate-instances.ndjson.gz", "fixed-edge-manifest.json", "funding.json"]) {
+      writeFileSync(join(incompleteEntryDir, f), readFileSync(join(accRuntimeInputDir, f)));
+    }
+    await sealSqlLiveInput({
+      manifest: join(incompleteEntryDir, "fixed-edge-manifest.json"),
+      funding: join(incompleteEntryDir, "funding.json"),
+      out: join(incompleteEntryDir, "sql-live-input.json"),
+    });
+    const scannedPool = await loadSharedReady7200Pool({ poolRoot: incompletePoolRoot });
+    assert.equal(
+      scannedPool.entries.length,
+      0,
+      "P1 #4: loadSharedReady7200Pool must reject cached dirs missing Touch/manifest companion tables",
+    );
+    await assert.rejects(
+      () =>
+        verifyReadyPackage(incompleteEntryDir, {
+          readyRoot: join(incompletePoolRoot, `v-${currentDigest}`),
+          requireCompleteCompanionTables: true,
+        }),
+      /companion table completeness contract/,
+    );
+
+    // ---- P1 #5: Formal release packaging copy step copies newly registered required tables automatically ----
+    const syntheticOracleFeeTable = {
+      id: "syntheticOracleFeeTable",
+      readyFileName: "synthetic-oracle-fee-table.json",
+      acceptanceRelPath: "tables/synthetic-oracle-fee-table.json",
+      releaseRelPath: "acceptance/tables/synthetic-oracle-fee-table.json",
+      receiptField: "syntheticOracleFeeTable",
+      required: true,
+      appliesTo: "all" as const,
+      hostKinds: ["live", "acceptance", "replay"] as const,
+      schemaVersion: 1,
+    };
+    const pkgAccRoot = join(root, "pkg-acc-root");
+    const pkgStaging = join(root, "pkg-staging-release");
+    mkdirSync(join(pkgAccRoot, "tables", "touch-bindings"), { recursive: true });
+    mkdirSync(join(pkgStaging, "runtime-input"), { recursive: true });
+    mkdirSync(join(pkgStaging, "acceptance"), { recursive: true });
+    for (const f of ["candidate-instances.ndjson.gz", "fixed-edge-manifest.json", "funding.json"]) {
+      writeFileSync(join(pkgStaging, "runtime-input", f), readFileSync(join(accRuntimeInputDir, f)));
+    }
+    await sealSqlLiveInput({
+      manifest: join(pkgStaging, "runtime-input", "fixed-edge-manifest.json"),
+      funding: join(pkgStaging, "runtime-input", "funding.json"),
+      out: join(pkgStaging, "runtime-input", "sql-live-input.json"),
+    });
+    const pkgTouchPath = join(pkgAccRoot, "tables", "touch-bindings", "edge-touch-bindings.ndjson.gz");
+    writeFileSync(pkgTouchPath, readFileSync(accTouchPath));
+    const synBytes = Buffer.from(JSON.stringify({ format: "synthetic-oracle-fee/v1", fees: [] }) + "\n");
+    const synSha = sha256Hex(synBytes);
+    const synAccPath = join(pkgAccRoot, "tables", "synthetic-oracle-fee-table.json");
+    writeFileSync(synAccPath, synBytes);
+    const pkgReceiptPath = join(pkgStaging, "acceptance", "protocol-acceptance-receipt.json");
+    writeFileSync(
+      pkgReceiptPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        tableAnchorBlock: acceptanceAnchorBlock,
+        tableAnchorBlockHash: acceptanceAnchorHash,
+        touchBindings: {
+          path: "tables/touch-bindings/edge-touch-bindings.ndjson.gz",
+          sha256: accTouchWritten.sha256,
+          sourceEdgesSha256: edgeSha256,
+          rowCount: 1,
+          boundEdgeCount: 0,
+        },
+        syntheticOracleFeeTable: {
+          path: "tables/synthetic-oracle-fee-table.json",
+          sha256: synSha,
+        },
+      }),
+    );
+
+    withScopedReadyTableExtensions([syntheticOracleFeeTable], () => {
+      const copied = copyRequiredAcceptanceTablesForRelease({
+        acceptanceRoot: pkgAccRoot,
+        stagingRelease: pkgStaging,
+        readyFormat: "sql-live-input/v2",
+        hasClaimSelectors: false,
+      });
+      assert(copied.some((c) => c.id === "syntheticOracleFeeTable"));
+      assert.equal(
+        existsSync(join(pkgStaging, "acceptance", "tables", "synthetic-oracle-fee-table.json")),
+        true,
+        "P1 #5: formal release copy must copy newly registered required tables",
+      );
+      const liveCheck = assertRequiredReadyTablesForStartup({
+        sqlInputPath: join(pkgStaging, "runtime-input", "sql-live-input.json"),
+        receiptPath: pkgReceiptPath,
+        readyFormat: "sql-live-input/v2",
+        hasClaimSelectors: false,
+        enforce: true,
+        sourceEdgesSha256: edgeSha256,
+      });
+      assert.equal(liveCheck.ok, true);
+
+      // Missing newly registered required table in acceptanceRoot must fail closed during formal release copy!
+      rmSync(synAccPath);
+      assert.throws(
+        () =>
+          copyRequiredAcceptanceTablesForRelease({
+            acceptanceRoot: pkgAccRoot,
+            stagingRelease: join(root, "pkg-staging-missing-syn"),
+            readyFormat: "sql-live-input/v2",
+            hasClaimSelectors: false,
+          }),
+        /syntheticOracleFeeTable/,
+      );
+    });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

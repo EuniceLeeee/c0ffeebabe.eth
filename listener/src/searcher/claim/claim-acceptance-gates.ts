@@ -1758,6 +1758,8 @@ export function sealClaimAcceptanceTablesSync(input: {
     sourceClaimBindingsSha256: writtenBindings.sha256,
     fromBlock: input.fromBlock,
     toBlock: input.toBlock,
+    chainId: 1,
+    anchorBlockHash: input.anchorBlockHash.toLowerCase(),
     rows: input.touchRows,
   });
 

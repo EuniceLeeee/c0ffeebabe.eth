@@ -1211,6 +1211,68 @@ const STATE_STREAM_HEAD_FLAGS_MASK =
   ORDERFLOW_HEAD_FLAG_STATE_STREAM_TITAN_EU_CONNECTED |
   ORDERFLOW_HEAD_FLAG_STATE_STREAM_OTHER_CONNECTED;
 
+/**
+ * Appends canonical `block_window_sealed` (kind=6) + `block_window_integrity` (kind=7) pairs
+ * for closed blocks in a synthetic in-memory record array (used by unit test fixtures that
+ * construct `OrderflowJournalRecord[]` directly instead of writing through `ObservedOrderflowJournal`).
+ */
+export function appendOrderflowBlockIntegritySeals(
+  records: readonly OrderflowJournalRecord[],
+  runId = "synthetic-test-run",
+  options?: { readonly sealTailBlocks?: readonly number[] },
+): readonly OrderflowJournalRecord[] {
+  const out: OrderflowJournalRecord[] = [...records];
+  const runIdHash64 = computeOrderflowRunIdHash64(runId);
+  const tailBlockSet = new Set(options?.sealTailBlocks ?? []);
+  const headsByBlock = new Map<number, Extract<OrderflowJournalRecord, { readonly kind: "head_observed" }>>();
+  const existingSealed = new Set<number>();
+  const existingIntegrity = new Set<number>();
+  for (const rec of records) {
+    if (rec.kind === "head_observed" && !headsByBlock.has(rec.headBlock)) {
+      headsByBlock.set(rec.headBlock, rec);
+    } else if (rec.kind === "block_window_sealed") {
+      existingSealed.add(rec.headBlock);
+    } else if (rec.kind === "block_window_integrity") {
+      existingIntegrity.add(rec.headBlock);
+    }
+  }
+  const headBlocks = [...headsByBlock.keys()].sort((a, b) => a - b);
+  for (const blk of headBlocks) {
+    const nextHead = headsByBlock.get(blk + 1);
+    const isCleanShutdownTail = !nextHead && tailBlockSet.has(blk);
+    if (!nextHead && !isCleanShutdownTail) continue;
+    const head = headsByBlock.get(blk)!;
+    const sealReason = nextHead ? "head_advanced" : "clean_shutdown";
+    if (!existingSealed.has(blk)) {
+      out.push({
+        kind: "block_window_sealed",
+        headBlock: blk,
+        seenAtMs: nextHead ? nextHead.seenAtMs : head.seenAtMs + 1_000,
+        hash: head.hash,
+        sealReason,
+      });
+    }
+    if (!existingIntegrity.has(blk)) {
+      const nonIntegrityForBlk = out.filter(
+        (r) => r.kind !== "block_window_integrity" && r.headBlock === blk,
+      );
+      const h = createBlockIntegrityHash(runIdHash64, blk);
+      for (const r of nonIntegrityForBlk) {
+        h.update(encodeOrderflowRecord(r));
+      }
+      out.push({
+        kind: "block_window_integrity",
+        headBlock: blk,
+        sealReason,
+        runIdHash64,
+        recordCount: nonIntegrityForBlk.length,
+        contentDigest28: h.digest("hex").slice(0, 56),
+      });
+    }
+  }
+  return out;
+}
+
 export function indexOrderflowWindowRecords(
   records: readonly OrderflowJournalRecord[],
   integrityInput?: OrderflowWindowIntegrityInput,
@@ -1707,24 +1769,15 @@ export function classifyVictimOrderflowVisibility(
     windowIndex.integrity.runIdMismatchBlocks.has(targetBlock) ||
     Boolean(expectedRunHash && parentRunHash !== undefined && parentRunHash !== expectedRunHash) ||
     Boolean(expectedRunHash && targetRunHash !== undefined && targetRunHash !== expectedRunHash);
-  const sealRequired = Boolean(
-    opts?.requireBlockSeal ||
-      windowIndex.integrity.requireBlockSeal ||
-      windowIndex.integrity.hasBlockSealTelemetry ||
-      windowIndex.integrity.hasIntegrityTelemetry,
-  );
-  const integritySealRequired = Boolean(
-    opts?.requireBlockSeal ||
-      windowIndex.integrity.requireBlockSeal ||
-      windowIndex.integrity.hasIntegrityTelemetry,
-  );
+  // Definitive negative verdicts (NOT_SEEN_IN_WINDOW, STATE_STREAM_ADDRESS_NOT_SEEN, unhit TRIGGER_DISABLED)
+  // ALWAYS require a verified parent-block integrity seal (both kind=6 block_window_sealed and kind=7
+  // block_window_integrity passing digest/count verification). Positive hits remain preserved with
+  // evidenceIncomplete=true, evidenceGapReason="missing_block_seal".
   const missingBlockSeal =
-    sealRequired &&
     parentHead !== undefined &&
+    !windowIndex.integrity.integrityMismatchBlocks.has(parentBlock) &&
     (!windowIndex.integrity.sealedHeadBlocks.has(parentBlock) ||
-      (integritySealRequired &&
-        !windowIndex.integrity.integrityVerifiedBlocks.has(parentBlock) &&
-        !windowIndex.integrity.integrityMismatchBlocks.has(parentBlock)));
+      !windowIndex.integrity.integrityVerifiedBlocks.has(parentBlock));
   const hasStructuralCorruption =
     truncatedTail ||
     corruptRecords ||
@@ -1854,7 +1907,7 @@ export function classifyVictimOrderflowVisibility(
           ? "STATE_STREAM_WITHDRAWN_ONLY"
           : opts?.isPropAmmCandidate
             ? !telemetryAvailable
-              ? hasStructuralCorruption
+              ? hasStructuralCorruption || missingBlockSeal
                 ? "STATE_STREAM_EVIDENCE_INCOMPLETE"
                 : "STATE_STREAM_TELEMETRY_UNAVAILABLE"
               : hasAnyActiveIncomplete || missingTargetHead

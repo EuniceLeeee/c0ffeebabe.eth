@@ -468,7 +468,7 @@ export function createJsonRpcClaimRule43Probers(input: {
       contractIsTxTo &&
       observePoolLegRefresh(
         cIndex,
-        { kind: "call", target: cLower, data: typeof tx.input === "string" ? tx.input : "0x", transactionHash: txHashLower },
+        { kind: "call", target: cLower, data: typeof tx.data === "string" ? tx.data : "0x", transactionHash: txHash.toLowerCase() },
         scopes,
       ).legIds.length > 0;
     if (!wokeInLive) {

@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { deserialize } from "node:v8";
+import { gunzipSync } from "node:zlib";
 import {
   ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS,
   assertProtocolAcceptanceLaunchReady,
@@ -375,7 +376,17 @@ function readOptionalReceiptSummary(receiptPath, extraSpecs = []) {
         sha256: normSha(entry),
       });
     }
+    const tableAnchorBlock =
+      Number.isSafeInteger(parsed.tableAnchorBlock) && parsed.tableAnchorBlock >= 0
+        ? parsed.tableAnchorBlock
+        : null;
+    const tableAnchorBlockHash =
+      typeof parsed.tableAnchorBlockHash === "string" && /^0x[a-f0-9]{64}$/i.test(parsed.tableAnchorBlockHash)
+        ? parsed.tableAnchorBlockHash.toLowerCase()
+        : null;
     return {
+      tableAnchorBlock,
+      tableAnchorBlockHash,
       touchBindingsSha256: normSha(parsed.touchBindings),
       touchBindingsDeclared: Boolean(parsed.touchBindings && typeof parsed.touchBindings === "object"),
       claimTouchBindingsSha256: normSha(parsed.claimTouchBindings),
@@ -542,6 +553,9 @@ export function resolveReadyCompanionArtifacts(input) {
     receiptPath,
     readyManifestPath,
     readyManifestRegistryDigest: readyManifest?.registryDigest ?? null,
+    readyManifestAnchorBlockHash: readyManifest?.anchorBlockHash ?? null,
+    tableAnchorBlock: receiptMeta?.tableAnchorBlock ?? null,
+    tableAnchorBlockHash: receiptMeta?.tableAnchorBlockHash ?? null,
     edgeTouchBindingsPath,
     claimTouchBindingsPath,
     claimBindingsPath,
@@ -658,7 +672,11 @@ export function validateReadyCompanionArtifactsContract(input = {}) {
             actualSha256: actualSha,
             expectedSha256: trustedExpectedSha,
             sourceEdgesSha256: input?.sourceEdgesSha256 ?? null,
-            anchorBlockHash: input?.anchorBlockHash ?? null,
+            anchorBlockHash:
+              input?.anchorBlockHash ??
+              artifacts.tableAnchorBlockHash ??
+              artifacts.readyManifestAnchorBlockHash ??
+              null,
           });
         } catch (err) {
           validationErrors.push(`${spec.id}: ${err instanceof Error ? err.message : String(err)}`);
@@ -716,6 +734,131 @@ export function validateReadyCompanionArtifactsContract(input = {}) {
     unavailableReason,
     resolvedTables: Object.freeze(resolvedTables),
     artifacts,
+  });
+}
+
+function assertStrictV2TouchTableBytes(filePath, expectedFormat, label) {
+  const gz = readFileSync(filePath);
+  const plain = gunzipSync(gz).toString("utf8");
+  const nl = plain.indexOf("\n");
+  const hdr = JSON.parse(nl >= 0 ? plain.slice(0, nl) : plain);
+  if (
+    hdr.format !== expectedFormat ||
+    hdr.schemaVersion !== 2 ||
+    hdr.bindingSemantics !== "per-family-declarative-v2" ||
+    typeof hdr.engineFingerprint !== "string" ||
+    !/^[a-f0-9]{64}$/i.test(hdr.engineFingerprint) ||
+    !hdr.touchedDigestBySelector ||
+    typeof hdr.touchedDigestBySelector !== "object"
+  ) {
+    throw new Error(
+      `[package] ${label} at ${filePath} is not a strict v2 Touch table (format=${hdr.format}, schemaVersion=${hdr.schemaVersion}); regenerate v2 tables before packaging`,
+    );
+  }
+}
+
+/**
+ * Shared release-packaging copy step consuming `resolveRequiredReadyTables(...)` so
+ * ANY newly registered required Ready table is automatically copied into the sealed
+ * release tree alongside Touch v2 / Claim Bindings / Claim Touch.
+ */
+export function copyRequiredAcceptanceTablesForRelease({
+  acceptanceRoot,
+  stagingRelease,
+  readyFormat = "sql-live-input/v2",
+  hasClaimSelectors = false,
+  extraTableSpecs = [],
+}) {
+  const accRoot = resolve(acceptanceRoot);
+  const stageRoot = resolve(stagingRelease);
+  const specs = resolveRequiredReadyTables({
+    readyFormat,
+    hasClaimSelectors,
+    hostKind: "live",
+    includeOptional: true,
+    extraTableSpecs,
+  });
+  const copied = [];
+  for (const spec of specs) {
+    const candidates = [
+      join(accRoot, spec.acceptanceRelPath),
+      join(accRoot, spec.readyFileName),
+      ...(spec.id === "claimBindings" ? [join(accRoot, "tables/claim-bindings", spec.readyFileName)] : []),
+      ...(spec.id === "edgeTouchBindings" || spec.id === "claimTouchBindings"
+        ? [join(accRoot, "tables/touch-bindings", spec.readyFileName)]
+        : []),
+    ];
+    const srcPath = candidates.find((p) => existsSync(p) && lstatSync(p).isFile()) ?? null;
+    if (!srcPath) {
+      if (spec.required !== false && spec.id !== "edgeTouchBindings" && spec.id !== "claimBindings" && spec.id !== "claimTouchBindings") {
+        throw new Error(
+          `[package] missing required acceptance table '${spec.id}' (${spec.acceptanceRelPath}) under ${accRoot}`,
+        );
+      }
+      continue;
+    }
+    if (spec.id === "edgeTouchBindings") {
+      assertStrictV2TouchTableBytes(srcPath, "parquet-edge-touch-bindings/v2", "edge-touch-bindings");
+    } else if (spec.id === "claimTouchBindings") {
+      assertStrictV2TouchTableBytes(srcPath, "claim-touch-bindings/v2", "claim-touch-bindings");
+    }
+    const destPath = join(stageRoot, spec.releaseRelPath);
+    mkdirSync(dirname(destPath), { recursive: true, mode: 0o700 });
+    copyFileSync(srcPath, destPath);
+    copied.push(Object.freeze({ id: spec.id, srcPath, destPath, releaseRelPath: spec.releaseRelPath }));
+  }
+  return Object.freeze(copied);
+}
+
+/**
+ * Read the sealed selector activation manifest (`acceptance/activation.json`) written
+ * by `scripts/package-manual-live-release.mjs` for exact historical release replay.
+ */
+export function readSealedReleaseActivation(releaseDir) {
+  if (!releaseDir) return null;
+  const activationPath = join(
+    resolve(releaseDir),
+    PRODUCTION_RELEASE_ARTIFACT_SPECS.acceptanceDirRel,
+    "activation.json",
+  );
+  if (!existsSync(activationPath)) return null;
+  const parsed = JSON.parse(readFileSync(activationPath, "utf8"));
+  assert(
+    parsed && typeof parsed === "object" && !Array.isArray(parsed),
+    `invalid sealed release activation at ${activationPath}`,
+  );
+  assert(
+    Array.isArray(parsed.activeSelectors),
+    `sealed release activation missing activeSelectors at ${activationPath}`,
+  );
+  assert(
+    parsed.familyEnv && typeof parsed.familyEnv === "object" && !Array.isArray(parsed.familyEnv),
+    `sealed release activation missing familyEnv at ${activationPath}`,
+  );
+  const activeSelectors = Object.freeze(
+    [
+      ...new Set(
+        parsed.activeSelectors
+          .map((s) => String(s).trim().toLowerCase())
+          .filter((s) => /^0x[0-9a-f]{8}$/.test(s)),
+      ),
+    ].sort(),
+  );
+  const familyEnv = {};
+  for (const [k, v] of Object.entries(parsed.familyEnv)) {
+    if (v === "0" || v === "1") {
+      familyEnv[k] = v;
+    }
+  }
+  return Object.freeze({
+    activationPath,
+    activeSelectors,
+    familyEnv: Object.freeze(familyEnv),
+    discoveryToBlock: Number.isSafeInteger(parsed.discoveryToBlock) ? parsed.discoveryToBlock : null,
+    discoveryHash:
+      typeof parsed.discoveryHash === "string" && /^0x[a-f0-9]{64}$/i.test(parsed.discoveryHash)
+        ? parsed.discoveryHash.toLowerCase()
+        : null,
   });
 }
 
@@ -1348,6 +1491,8 @@ export function applyReplayStartupEnvFromPackage({
   maxHops,
   venuesRoot,
   acceptanceRoot = env.SEARCHER_PROTOCOL_ACCEPTANCE_ROOT ?? DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
+  releaseDir = undefined,
+  exactReproduction = false,
   disabledSelectors = [],
   packageFamilyEnv,
   startupRevertFilter,
@@ -1409,6 +1554,67 @@ export function applyReplayStartupEnvFromPackage({
   }
 
   const disabledOverrides = resolveDisabledSelectorEnvOverrides(venuesRoot, disabledSelectors);
+  const disabledSet = new Set(parseDisabledSelectors(disabledSelectors));
+  const sealedReleaseActivation = releaseDir ? readSealedReleaseActivation(releaseDir) : null;
+  if (releaseDir && exactReproduction && !sealedReleaseActivation) {
+    throw new Error(
+      `Exact historical reproduction requires sealed release activation at ${join(resolve(releaseDir), "acceptance/activation.json")}; cannot fall back to current workspace acceptance`,
+    );
+  }
+  if (sealedReleaseActivation) {
+    const pinnedEnv = {};
+    if (venuesRoot && existsSync(resolve(venuesRoot))) {
+      const resolvedVenuesRoot = resolve(venuesRoot);
+      for (const entry of readdirSync(resolvedVenuesRoot, { withFileTypes: true }).sort((a, b) =>
+        a.name.localeCompare(b.name),
+      )) {
+        if (!entry.isDirectory() || !/^selector-[0-9a-f]{8}-family$/.test(entry.name)) continue;
+        const hex = entry.name.slice(9, 17);
+        const defPath = join(resolvedVenuesRoot, entry.name, `selector-${hex}.json`);
+        if (!existsSync(defPath)) continue;
+        const def = JSON.parse(readFileSync(defPath, "utf8"));
+        if (def?.domain === "funding") continue;
+        const act = def?.activation ?? def?.production?.activation;
+        const envKey =
+          typeof act?.envKey === "string"
+            ? act.envKey
+            : `SEARCHER_FAMILY_SELECTOR_${hex.toUpperCase()}_ENABLED`;
+        if (!(envKey in sealedReleaseActivation.familyEnv)) {
+          env[envKey] = "0";
+          pinnedEnv[envKey] = "0";
+        }
+      }
+    }
+    for (const [key, value] of Object.entries(sealedReleaseActivation.familyEnv)) {
+      env[key] = value;
+      pinnedEnv[key] = value;
+    }
+    for (const [key, value] of Object.entries(disabledOverrides)) {
+      env[key] = value;
+      pinnedEnv[key] = value;
+    }
+    const effectiveActiveSelectors = sealedReleaseActivation.activeSelectors.filter(
+      (sel) => !disabledSet.has(sel),
+    );
+    const releaseReceiptPath = join(
+      resolve(releaseDir),
+      PRODUCTION_RELEASE_ARTIFACT_SPECS.acceptanceDirRel,
+      PRODUCTION_RELEASE_ARTIFACT_SPECS.acceptanceReceiptFileName,
+    );
+    const releaseReceipt = existsSync(releaseReceiptPath)
+      ? readAcceptanceReceipt(releaseReceiptPath)
+      : null;
+    return Object.freeze({
+      activeSelectors: Object.freeze(effectiveActiveSelectors),
+      familyEnv: Object.freeze(pinnedEnv),
+      discoveryToBlock: sealedReleaseActivation.discoveryToBlock,
+      discoveryHash: sealedReleaseActivation.discoveryHash,
+      receipt: releaseReceipt,
+      readiness: null,
+      pinnedFromReleaseActivation: true,
+    });
+  }
+
   if (packageFamilyEnv && typeof packageFamilyEnv === "object") {
     for (const [key, value] of Object.entries(packageFamilyEnv)) {
       if (value === "0" || value === "1") {

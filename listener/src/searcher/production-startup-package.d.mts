@@ -116,6 +116,9 @@ export interface ResolvedReadyCompanionArtifacts {
   readonly receiptPath: string | null;
   readonly readyManifestPath: string | null;
   readonly readyManifestRegistryDigest: string | null;
+  readonly readyManifestAnchorBlockHash: string | null;
+  readonly tableAnchorBlock: number | null;
+  readonly tableAnchorBlockHash: string | null;
   readonly edgeTouchBindingsPath: string | null;
   readonly claimTouchBindingsPath: string | null;
   readonly claimBindingsPath: string | null;
@@ -174,6 +177,29 @@ export function validateReadyCompanionArtifactsContract(input?: {
   readonly anchorBlockHash?: string | null;
   readonly extraTableSpecs?: readonly Partial<ReadyTableRegistrySpec>[];
 }): ReadyCompanionContractValidationResult;
+export interface CopiedReleaseAcceptanceTable {
+  readonly id: string;
+  readonly srcPath: string;
+  readonly destPath: string;
+  readonly releaseRelPath: string;
+}
+export function copyRequiredAcceptanceTablesForRelease(input: {
+  readonly acceptanceRoot: string;
+  readonly stagingRelease: string;
+  readonly readyFormat?: string;
+  readonly hasClaimSelectors?: boolean;
+  readonly extraTableSpecs?: readonly Partial<ReadyTableRegistrySpec>[];
+}): readonly CopiedReleaseAcceptanceTable[];
+export interface SealedReleaseActivationDocument {
+  readonly activationPath: string;
+  readonly activeSelectors: readonly string[];
+  readonly familyEnv: Readonly<Record<string, "0" | "1">>;
+  readonly discoveryToBlock: number | null;
+  readonly discoveryHash: string | null;
+}
+export function readSealedReleaseActivation(
+  releaseDir?: string | null,
+): SealedReleaseActivationDocument | null;
 export declare const PRODUCTION_LIVE_STRATEGIES: readonly [
   "blockscan",
   "backrun",
@@ -312,10 +338,12 @@ export function applyReplayStartupEnvFromPackage(input: {
   readonly maxHops?: number;
   readonly venuesRoot: string;
   readonly acceptanceRoot?: string;
+  readonly releaseDir?: string | null;
+  readonly exactReproduction?: boolean;
   readonly disabledSelectors?: string | Iterable<string> | null;
   readonly packageFamilyEnv?: Readonly<Record<string, string>>;
   readonly startupRevertFilter?: "0" | "1" | string;
-}): SealedPackageFamilyActivationResult;
+}): SealedPackageFamilyActivationResult & { readonly pinnedFromReleaseActivation?: boolean };
 
 export interface PreferredStartupPackageBinding {
   readonly tier: 1 | 2;

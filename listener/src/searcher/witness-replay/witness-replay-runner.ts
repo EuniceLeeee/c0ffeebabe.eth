@@ -557,7 +557,7 @@ export async function findWitnessTokenHolderAtBlock(input: {
       input.holderBalanceCache.set(cacheKey, balancesPromise);
       void balancesPromise.catch(() => {
         if (input.holderBalanceCache?.get(cacheKey) === balancesPromise) {
-          input.holderBalanceCache.delete(cacheKey);
+          input.holderBalanceCache?.delete(cacheKey);
         }
       });
     }

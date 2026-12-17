@@ -182,14 +182,24 @@ export function resolveVerifiedTouchBindingsFromEnvOrReceipt(options: {
   const enforceTouchBindings = Boolean(options.enforceTouchBindings);
   let touchBindingsPath = env.SEARCHER_TOUCH_BINDINGS_PATH?.trim() || "";
   let touchBindingsSha256 = env.SEARCHER_TOUCH_BINDINGS_SHA256?.trim().toLowerCase() || "";
+  let receiptAnchorBlockHash: string | undefined;
   const candidateReceipt = options.receiptPath?.trim() || env.SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH?.trim() || "";
-  if (!touchBindingsPath && !touchBindingsSha256 && candidateReceipt) {
+  if (candidateReceipt) {
     const receiptPath = resolve(candidateReceipt);
     if (existsSync(receiptPath)) {
       const receiptDoc = JSON.parse(readFileSync(receiptPath, "utf8")) as {
+        tableAnchorBlockHash?: string;
         touchBindings?: { path?: string; sha256?: string };
       };
       if (
+        typeof receiptDoc.tableAnchorBlockHash === "string" &&
+        /^0x[a-f0-9]{64}$/i.test(receiptDoc.tableAnchorBlockHash)
+      ) {
+        receiptAnchorBlockHash = receiptDoc.tableAnchorBlockHash.toLowerCase();
+      }
+      if (
+        !touchBindingsPath &&
+        !touchBindingsSha256 &&
         typeof receiptDoc.touchBindings?.path === "string" &&
         typeof receiptDoc.touchBindings?.sha256 === "string"
       ) {
@@ -231,13 +241,14 @@ export function resolveVerifiedTouchBindingsFromEnvOrReceipt(options: {
     touchBindingsPath && /^[a-f0-9]{64}$/.test(touchBindingsSha256),
     "live / enforce mode requires verified SEARCHER_TOUCH_BINDINGS_PATH and SEARCHER_TOUCH_BINDINGS_SHA256 (or receipt touchBindings)",
   );
+  const effectiveAnchorBlockHash = options.enforceAnchorBlockHash ?? receiptAnchorBlockHash;
   const touchBindings = loadVerifiedTouchBindingsTableSync(
     touchBindingsPath,
     touchBindingsSha256,
     {
       ...(options.enforceSourceEdgesSha256 ? { enforceSourceEdgesSha256: options.enforceSourceEdgesSha256 } : {}),
       ...(options.enforceEngineFingerprint ? { enforceEngineFingerprint: options.enforceEngineFingerprint } : {}),
-      ...(options.enforceAnchorBlockHash ? { enforceAnchorBlockHash: options.enforceAnchorBlockHash } : {}),
+      ...(effectiveAnchorBlockHash ? { enforceAnchorBlockHash: effectiveAnchorBlockHash } : {}),
       ...(options.requireAnchorBlockHash ? { requireAnchorBlockHash: true } : {}),
       enforceChainId: 1,
     },
@@ -267,14 +278,24 @@ export function resolveVerifiedClaimBindingsFromEnvOrReceipt(options: {
   const enforce = Boolean(options.enforceClaimArtifacts);
   let bindingsPath = env.SEARCHER_CLAIM_BINDINGS_PATH?.trim() || "";
   let bindingsSha256 = env.SEARCHER_CLAIM_BINDINGS_SHA256?.trim().toLowerCase() || "";
+  let receiptAnchorBlockHash: string | undefined;
   const candidateReceipt = options.receiptPath?.trim() || env.SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH?.trim() || "";
-  if (!bindingsPath && !bindingsSha256 && candidateReceipt) {
+  if (candidateReceipt) {
     const receiptPath = resolve(candidateReceipt);
     if (existsSync(receiptPath)) {
       const receiptDoc = JSON.parse(readFileSync(receiptPath, "utf8")) as {
+        tableAnchorBlockHash?: string;
         claimBindings?: { path?: string; sha256?: string };
       };
       if (
+        typeof receiptDoc.tableAnchorBlockHash === "string" &&
+        /^0x[a-f0-9]{64}$/i.test(receiptDoc.tableAnchorBlockHash)
+      ) {
+        receiptAnchorBlockHash = receiptDoc.tableAnchorBlockHash.toLowerCase();
+      }
+      if (
+        !bindingsPath &&
+        !bindingsSha256 &&
         typeof receiptDoc.claimBindings?.path === "string" &&
         typeof receiptDoc.claimBindings?.sha256 === "string"
       ) {
@@ -317,9 +338,10 @@ export function resolveVerifiedClaimBindingsFromEnvOrReceipt(options: {
     bindingsPath && /^[a-f0-9]{64}$/.test(bindingsSha256),
     "claim enforce mode requires verified claim-bindings.json path and SHA-256 (from env or acceptance receipt)",
   );
+  const effectiveAnchorBlockHash = options.enforceAnchorBlockHash ?? receiptAnchorBlockHash;
   return loadVerifiedClaimBindingStoreSync(bindingsPath, bindingsSha256, {
     ...(options.enforceSourceClaimsSha256 ? { enforceSourceClaimsSha256: options.enforceSourceClaimsSha256 } : {}),
-    ...(options.enforceAnchorBlockHash ? { enforceAnchorBlockHash: options.enforceAnchorBlockHash } : {}),
+    ...(effectiveAnchorBlockHash ? { enforceAnchorBlockHash: effectiveAnchorBlockHash } : {}),
   });
 }
 
@@ -338,14 +360,24 @@ export function resolveVerifiedClaimTouchBindingsFromEnvOrReceipt(options: {
   const enforce = Boolean(options.enforceClaimArtifacts);
   let touchPath = env.SEARCHER_CLAIM_TOUCH_BINDINGS_PATH?.trim() || "";
   let touchSha256 = env.SEARCHER_CLAIM_TOUCH_BINDINGS_SHA256?.trim().toLowerCase() || "";
+  let receiptAnchorBlockHash: string | undefined;
   const candidateReceipt = options.receiptPath?.trim() || env.SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH?.trim() || "";
-  if (!touchPath && !touchSha256 && candidateReceipt) {
+  if (candidateReceipt) {
     const receiptPath = resolve(candidateReceipt);
     if (existsSync(receiptPath)) {
       const receiptDoc = JSON.parse(readFileSync(receiptPath, "utf8")) as {
+        tableAnchorBlockHash?: string;
         claimTouchBindings?: { path?: string; sha256?: string };
       };
       if (
+        typeof receiptDoc.tableAnchorBlockHash === "string" &&
+        /^0x[a-f0-9]{64}$/i.test(receiptDoc.tableAnchorBlockHash)
+      ) {
+        receiptAnchorBlockHash = receiptDoc.tableAnchorBlockHash.toLowerCase();
+      }
+      if (
+        !touchPath &&
+        !touchSha256 &&
         typeof receiptDoc.claimTouchBindings?.path === "string" &&
         typeof receiptDoc.claimTouchBindings?.sha256 === "string"
       ) {
@@ -388,13 +420,14 @@ export function resolveVerifiedClaimTouchBindingsFromEnvOrReceipt(options: {
     touchPath && /^[a-f0-9]{64}$/.test(touchSha256),
     "claim enforce mode requires verified claim-touch-bindings.ndjson.gz path and SHA-256 (from env or acceptance receipt)",
   );
+  const effectiveAnchorBlockHash = options.enforceAnchorBlockHash ?? receiptAnchorBlockHash;
   return loadVerifiedClaimTouchBindingsTableSync(touchPath, touchSha256, {
     ...(options.enforceSourceClaimsSha256 ? { enforceSourceClaimsSha256: options.enforceSourceClaimsSha256 } : {}),
     ...(options.enforceSourceClaimBindingsSha256
       ? { enforceSourceClaimBindingsSha256: options.enforceSourceClaimBindingsSha256 }
       : {}),
     ...(options.enforceEngineFingerprint ? { enforceEngineFingerprint: options.enforceEngineFingerprint } : {}),
-    ...(options.enforceAnchorBlockHash ? { enforceAnchorBlockHash: options.enforceAnchorBlockHash } : {}),
+    ...(effectiveAnchorBlockHash ? { enforceAnchorBlockHash: effectiveAnchorBlockHash } : {}),
     ...(options.requireAnchorBlockHash ? { requireAnchorBlockHash: true } : {}),
     enforceChainId: 1,
   });
@@ -495,16 +528,17 @@ export async function initializeSqlLiveProducer(input: {
         hasClaimSelectors: hasActiveClaimTable,
         enforce: true,
         sourceEdgesSha256: manifest.edgeSha256,
-        anchorBlockHash: manifest.cutoffHash,
       });
     }
+    // Discovery window cutoff (`manifest.cutoffHash`) is already verified at `manifest.toBlock` by `checkSources()`.
+    // Companion Touch / Claim proof tables are anchored at the acceptance pricing block (`receipt.tableAnchorBlockHash`),
+    // which may legitimately be newer than `manifest.toBlock`.
     const touchBindings = resolveVerifiedTouchBindingsFromEnvOrReceipt({
       env,
       sqlInputPath: path,
       enforceTouchBindings,
       enforceSourceEdgesSha256: manifest.edgeSha256,
       ...(enforceTouchBindings ? { enforceEngineFingerprint: computeTouchedEngineFingerprint() } : {}),
-      enforceAnchorBlockHash: manifest.cutoffHash,
       logLoaded: true,
       sourceBlock: source.number,
     });
@@ -568,7 +602,6 @@ export async function initializeSqlLiveProducer(input: {
           sqlInputPath: path,
           enforceClaimArtifacts: enforceTouchBindings && hasActiveClaimTable,
           enforceSourceClaimsSha256: claimTableSha256,
-          ...(claimManifest?.cutoffHash ? { enforceAnchorBlockHash: claimManifest.cutoffHash } : {}),
         })
       : undefined;
     const claimTouchBindingsLoaded = claimTableSha256
@@ -577,9 +610,13 @@ export async function initializeSqlLiveProducer(input: {
           sqlInputPath: path,
           enforceClaimArtifacts: enforceTouchBindings && hasActiveClaimTable,
           enforceSourceClaimsSha256: claimTableSha256,
-          ...(claimBindingsLoaded ? { enforceSourceClaimBindingsSha256: claimBindingsLoaded.sha256 } : {}),
+          ...(claimBindingsLoaded
+            ? {
+                enforceSourceClaimBindingsSha256: claimBindingsLoaded.sha256,
+                enforceAnchorBlockHash: claimBindingsLoaded.doc.anchorBlockHash,
+              }
+            : {}),
           ...(enforceTouchBindings ? { enforceEngineFingerprint: computeTouchedEngineFingerprint() } : {}),
-          ...(claimManifest?.cutoffHash ? { enforceAnchorBlockHash: claimManifest.cutoffHash } : {}),
         })
       : undefined;
     return {

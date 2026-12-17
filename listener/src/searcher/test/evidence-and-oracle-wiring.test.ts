@@ -29,6 +29,7 @@ import {
   type BuilderStateStreamWebSocketLike,
 } from "../orderflow/builder-state-stream-source.js";
 import {
+  appendOrderflowBlockIntegritySeals,
   classifyVictimOrderflowVisibility,
   decodeOrderflowBuffer,
   decodeOrderflowBufferWithStats,
@@ -591,34 +592,36 @@ test("End-to-end Evidence round-trip: journal -> real exporter -> unpack -> 3-co
 
     // 5. Legacy run (closed window with head 193 & head 194, without kind=4 or 0x10/0x20 flags) ->
     // telemetryAvailable=false, tx column NOT_SEEN_IN_WINDOW, state-stream column TELEMETRY_UNAVAILABLE!
-    const legacyIdx = indexOrderflowWindowRecords([
-      {
-        kind: "head_observed",
-        headBlock: 193,
-        seenAtMs: baseMs,
-        hash: hash32(193),
-        flagsMask: ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED,
-        flags: {
-          mevBlockerConnected: false,
-          publicMempoolConnected: true,
-          publicMempoolSpan2: false,
-          mevBlockerSpan2: false,
+    const legacyIdx = indexOrderflowWindowRecords(
+      appendOrderflowBlockIntegritySeals([
+        {
+          kind: "head_observed",
+          headBlock: 193,
+          seenAtMs: baseMs,
+          hash: hash32(193),
+          flagsMask: ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED,
+          flags: {
+            mevBlockerConnected: false,
+            publicMempoolConnected: true,
+            publicMempoolSpan2: false,
+            mevBlockerSpan2: false,
+          },
         },
-      },
-      {
-        kind: "head_observed",
-        headBlock: 194,
-        seenAtMs: baseMs + 12_000,
-        hash: hash32(194),
-        flagsMask: ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED,
-        flags: {
-          mevBlockerConnected: false,
-          publicMempoolConnected: true,
-          publicMempoolSpan2: false,
-          mevBlockerSpan2: false,
+        {
+          kind: "head_observed",
+          headBlock: 194,
+          seenAtMs: baseMs + 12_000,
+          hash: hash32(194),
+          flagsMask: ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED,
+          flags: {
+            mevBlockerConnected: false,
+            publicMempoolConnected: true,
+            publicMempoolSpan2: false,
+            mevBlockerSpan2: false,
+          },
         },
-      },
-    ]);
+      ]),
+    );
     const legacyVis = classifyVictimOrderflowVisibility(legacyIdx, 194, privatePropAmmTx, {
       candidateAddresses: [goliathAddr],
       isPropAmmCandidate: true,
@@ -1133,44 +1136,46 @@ test("Batch A J1+J2 counterexamples: zero-flag reconnect, simultaneous tx+addres
 
   // 1. Parent head flags all-zero (transient disconnect at N-1) followed by real kind=4 match ->
   // MUST classify SEEN_STATE_STREAM, NEVER TRIGGER_DISABLED_IN_LIVE!
-  const reconnectIdx = indexOrderflowWindowRecords([
-    {
-      kind: "head_observed",
-      headBlock: 300,
-      seenAtMs: baseMs,
-      hash: hash32(300),
-      flagsMask: 0,
-      flags: {
-        mevBlockerConnected: false,
-        publicMempoolConnected: false,
-        publicMempoolSpan2: false,
-        mevBlockerSpan2: false,
+  const reconnectIdx = indexOrderflowWindowRecords(
+    appendOrderflowBlockIntegritySeals([
+      {
+        kind: "head_observed",
+        headBlock: 300,
+        seenAtMs: baseMs,
+        hash: hash32(300),
+        flagsMask: 0,
+        flags: {
+          mevBlockerConnected: false,
+          publicMempoolConnected: false,
+          publicMempoolSpan2: false,
+          mevBlockerSpan2: false,
+        },
       },
-    },
-    {
-      kind: "state_stream_address_observed",
-      stream: "bombora",
-      role: "priced",
-      headBlock: 300,
-      targetBlock: 301,
-      seenAtMs: baseMs + 500,
-      address: goliathAddr,
-    },
-    {
-      kind: "head_observed",
-      headBlock: 301,
-      seenAtMs: baseMs + 12_000,
-      hash: hash32(301),
-      flagsMask: ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
-      flags: {
-        mevBlockerConnected: false,
-        publicMempoolConnected: false,
-        publicMempoolSpan2: false,
-        mevBlockerSpan2: false,
-        stateStreamBomboraConnected: true,
+      {
+        kind: "state_stream_address_observed",
+        stream: "bombora",
+        role: "priced",
+        headBlock: 300,
+        targetBlock: 301,
+        seenAtMs: baseMs + 500,
+        address: goliathAddr,
       },
-    },
-  ]);
+      {
+        kind: "head_observed",
+        headBlock: 301,
+        seenAtMs: baseMs + 12_000,
+        hash: hash32(301),
+        flagsMask: ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
+        flags: {
+          mevBlockerConnected: false,
+          publicMempoolConnected: false,
+          publicMempoolSpan2: false,
+          mevBlockerSpan2: false,
+          stateStreamBomboraConnected: true,
+        },
+      },
+    ]),
+  );
   const reconnectVis = classifyVictimOrderflowVisibility(reconnectIdx, 301, txNeverSeen, {
     candidateAddresses: [goliathAddr],
     isPropAmmCandidate: true,
@@ -1181,53 +1186,55 @@ test("Batch A J1+J2 counterexamples: zero-flag reconnect, simultaneous tx+addres
   assert.equal(reconnectVis.txVisibilityStatus, "TRIGGER_DISABLED_IN_LIVE");
 
   // 2. Simultaneous tx_admitted AND kind=4 match -> BOTH tx & state-stream evidence preserved orthogonally!
-  const dualHitIdx = indexOrderflowWindowRecords([
-    {
-      kind: "head_observed",
-      headBlock: 400,
-      seenAtMs: baseMs,
-      hash: hash32(400),
-      flagsMask: ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED | ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
-      flags: {
-        mevBlockerConnected: false,
-        publicMempoolConnected: true,
-        publicMempoolSpan2: false,
-        mevBlockerSpan2: false,
-        stateStreamBomboraConnected: true,
+  const dualHitIdx = indexOrderflowWindowRecords(
+    appendOrderflowBlockIntegritySeals([
+      {
+        kind: "head_observed",
+        headBlock: 400,
+        seenAtMs: baseMs,
+        hash: hash32(400),
+        flagsMask: ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED | ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
+        flags: {
+          mevBlockerConnected: false,
+          publicMempoolConnected: true,
+          publicMempoolSpan2: false,
+          mevBlockerSpan2: false,
+          stateStreamBomboraConnected: true,
+        },
       },
-    },
-    {
-      kind: "tx_admitted",
-      source: "public-mempool",
-      dropReason: "none",
-      headBlock: 400,
-      seenAtMs: baseMs + 200,
-      hash: txBoth,
-    },
-    {
-      kind: "state_stream_address_observed",
-      stream: "bombora",
-      role: "priced",
-      headBlock: 400,
-      targetBlock: 401,
-      seenAtMs: baseMs + 300,
-      address: goliathAddr,
-    },
-    {
-      kind: "head_observed",
-      headBlock: 401,
-      seenAtMs: baseMs + 12_000,
-      hash: hash32(401),
-      flagsMask: ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED | ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
-      flags: {
-        mevBlockerConnected: false,
-        publicMempoolConnected: true,
-        publicMempoolSpan2: false,
-        mevBlockerSpan2: false,
-        stateStreamBomboraConnected: true,
+      {
+        kind: "tx_admitted",
+        source: "public-mempool",
+        dropReason: "none",
+        headBlock: 400,
+        seenAtMs: baseMs + 200,
+        hash: txBoth,
       },
-    },
-  ]);
+      {
+        kind: "state_stream_address_observed",
+        stream: "bombora",
+        role: "priced",
+        headBlock: 400,
+        targetBlock: 401,
+        seenAtMs: baseMs + 300,
+        address: goliathAddr,
+      },
+      {
+        kind: "head_observed",
+        headBlock: 401,
+        seenAtMs: baseMs + 12_000,
+        hash: hash32(401),
+        flagsMask: ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED | ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
+        flags: {
+          mevBlockerConnected: false,
+          publicMempoolConnected: true,
+          publicMempoolSpan2: false,
+          mevBlockerSpan2: false,
+          stateStreamBomboraConnected: true,
+        },
+      },
+    ]),
+  );
   const dualHitVis = classifyVictimOrderflowVisibility(dualHitIdx, 401, txBoth, {
     candidateAddresses: [goliathAddr],
     isPropAmmCandidate: true,
@@ -1249,50 +1256,52 @@ test("Batch A J1+J2 counterexamples: zero-flag reconnect, simultaneous tx+addres
 
   // 4. Reorg / mixed-hash parent head (2 distinct blockHashes at height 500) ->
   // isolated via reorgHeadBlocks, MUST return EVIDENCE_INCOMPLETE (never false definitive negative)!
-  const reorgIdx = indexOrderflowWindowRecords([
-    {
-      kind: "head_observed",
-      headBlock: 500,
-      seenAtMs: baseMs,
-      hash: hash32(0x500a),
-      flagsMask: ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED | ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
-      flags: {
-        mevBlockerConnected: false,
-        publicMempoolConnected: true,
-        publicMempoolSpan2: false,
-        mevBlockerSpan2: false,
-        stateStreamBomboraConnected: true,
+  const reorgIdx = indexOrderflowWindowRecords(
+    appendOrderflowBlockIntegritySeals([
+      {
+        kind: "head_observed",
+        headBlock: 500,
+        seenAtMs: baseMs,
+        hash: hash32(0x500a),
+        flagsMask: ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED | ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
+        flags: {
+          mevBlockerConnected: false,
+          publicMempoolConnected: true,
+          publicMempoolSpan2: false,
+          mevBlockerSpan2: false,
+          stateStreamBomboraConnected: true,
+        },
       },
-    },
-    {
-      kind: "head_observed",
-      headBlock: 500,
-      seenAtMs: baseMs + 1000,
-      hash: hash32(0x500b),
-      flagsMask: ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED | ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
-      flags: {
-        mevBlockerConnected: false,
-        publicMempoolConnected: true,
-        publicMempoolSpan2: false,
-        mevBlockerSpan2: false,
-        stateStreamBomboraConnected: true,
+      {
+        kind: "head_observed",
+        headBlock: 500,
+        seenAtMs: baseMs + 1000,
+        hash: hash32(0x500b),
+        flagsMask: ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED | ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
+        flags: {
+          mevBlockerConnected: false,
+          publicMempoolConnected: true,
+          publicMempoolSpan2: false,
+          mevBlockerSpan2: false,
+          stateStreamBomboraConnected: true,
+        },
       },
-    },
-    {
-      kind: "head_observed",
-      headBlock: 501,
-      seenAtMs: baseMs + 12_000,
-      hash: hash32(501),
-      flagsMask: ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED | ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
-      flags: {
-        mevBlockerConnected: false,
-        publicMempoolConnected: true,
-        publicMempoolSpan2: false,
-        mevBlockerSpan2: false,
-        stateStreamBomboraConnected: true,
+      {
+        kind: "head_observed",
+        headBlock: 501,
+        seenAtMs: baseMs + 12_000,
+        hash: hash32(501),
+        flagsMask: ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED | ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
+        flags: {
+          mevBlockerConnected: false,
+          publicMempoolConnected: true,
+          publicMempoolSpan2: false,
+          mevBlockerSpan2: false,
+          stateStreamBomboraConnected: true,
+        },
       },
-    },
-  ]);
+    ]),
+  );
   assert.equal(reorgIdx.reorgHeadBlocks.has(500), true);
   assert.equal(reorgIdx.headByBlock.get(500)?.distinctHashCount, 2);
   const reorgVis = classifyVictimOrderflowVisibility(reorgIdx, 501, txNeverSeen, {
@@ -1303,22 +1312,28 @@ test("Batch A J1+J2 counterexamples: zero-flag reconnect, simultaneous tx+addres
   assert.equal(reorgVis.evidenceGapReason, "reorg_mixed_head");
 
   // 5. Missing closing head_observed(targetBlock) -> NEVER emit false definitive negative!
-  const unclosedIdx = indexOrderflowWindowRecords([
-    {
-      kind: "head_observed",
-      headBlock: 600,
-      seenAtMs: baseMs,
-      hash: hash32(600),
-      flagsMask: ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED | ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
-      flags: {
-        mevBlockerConnected: false,
-        publicMempoolConnected: true,
-        publicMempoolSpan2: false,
-        mevBlockerSpan2: false,
-        stateStreamBomboraConnected: true,
-      },
-    },
-  ]);
+  const unclosedIdx = indexOrderflowWindowRecords(
+    appendOrderflowBlockIntegritySeals(
+      [
+        {
+          kind: "head_observed",
+          headBlock: 600,
+          seenAtMs: baseMs,
+          hash: hash32(600),
+          flagsMask: ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED | ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
+          flags: {
+            mevBlockerConnected: false,
+            publicMempoolConnected: true,
+            publicMempoolSpan2: false,
+            mevBlockerSpan2: false,
+            stateStreamBomboraConnected: true,
+          },
+        },
+      ],
+      "synthetic-test-run",
+      { sealTailBlocks: [600] },
+    ),
+  );
   const unclosedVis = classifyVictimOrderflowVisibility(unclosedIdx, 601, txNeverSeen, {
     candidateAddresses: [goliathAddr],
     isPropAmmCandidate: true,

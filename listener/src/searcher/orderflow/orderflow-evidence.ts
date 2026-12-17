@@ -143,7 +143,7 @@ export function loadReadyTouchBindingsWithContract(input: {
     strict: false,
     allowReadyManifestDigest: !input.strictProduction,
     sourceEdgesSha256: inputMeta.edgeSha256 ?? null,
-    anchorBlockHash: input.enforceAnchorBlockHash ?? inputMeta.cutoffHash ?? null,
+    anchorBlockHash: input.enforceAnchorBlockHash ?? null,
   });
   const artifacts = contract.artifacts;
 
@@ -168,7 +168,14 @@ export function loadReadyTouchBindingsWithContract(input: {
   }
 
   const edgeSha256 = inputMeta.edgeSha256;
-  const cutoffHash = input.enforceAnchorBlockHash ?? inputMeta.cutoffHash;
+  // Proof tables are anchored at acceptance `tableAnchorBlockHash` or Ready 7200 `ready-artifacts-manifest.json.anchorBlockHash`,
+  // NOT necessarily the earlier SQL discovery window cutoff hash (`inputMeta.cutoffHash`).
+  const expectedProofAnchorHash =
+    input.enforceAnchorBlockHash ??
+    artifacts.tableAnchorBlockHash ??
+    artifacts.readyManifestAnchorBlockHash ??
+    inputMeta.cutoffHash ??
+    undefined;
   const trustedExpectedSha =
     artifacts.expectedTouchBindingsSha256 ??
     (!input.strictProduction ? artifacts.manifestTouchBindingsSha256 : null);
@@ -183,7 +190,7 @@ export function loadReadyTouchBindingsWithContract(input: {
       trustedExpectedSha ?? undefined,
       {
         ...(edgeSha256 ? { enforceSourceEdgesSha256: edgeSha256 } : {}),
-        ...(cutoffHash ? { enforceAnchorBlockHash: cutoffHash } : {}),
+        ...(expectedProofAnchorHash ? { enforceAnchorBlockHash: expectedProofAnchorHash } : {}),
         enforceChainId: 1,
         ...(input.strictProduction || input.enforceEngineFingerprint
           ? { enforceEngineFingerprint: computeTouchedEngineFingerprint() }
@@ -344,19 +351,11 @@ function resolveStructuralGapReason(
   }
   const parentHead = windowIndex.headByBlock.get(parentBlock);
   const targetHead = windowIndex.headByBlock.get(targetBlock);
-  const sealRequired = Boolean(
-    opts?.requireBlockSeal ||
-      windowIndex.integrity.requireBlockSeal ||
-      windowIndex.integrity.hasBlockSealTelemetry ||
-      windowIndex.integrity.hasIntegrityTelemetry,
-  );
   if (
-    sealRequired &&
     parentHead &&
+    !windowIndex.integrity.integrityMismatchBlocks.has(parentBlock) &&
     (!windowIndex.integrity.sealedHeadBlocks.has(parentBlock) ||
-      ((opts?.requireBlockSeal || windowIndex.integrity.requireBlockSeal || windowIndex.integrity.hasIntegrityTelemetry) &&
-        !windowIndex.integrity.integrityVerifiedBlocks.has(parentBlock) &&
-        !windowIndex.integrity.integrityMismatchBlocks.has(parentBlock)))
+      !windowIndex.integrity.integrityVerifiedBlocks.has(parentBlock))
   ) {
     reasons.push("missing_block_seal");
   }

@@ -1,9 +1,14 @@
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { AbiCoder, FunctionFragment, Interface } from "ethers";
 import { ADDR } from "../shared/constants/addresses.js";
 import type { SqlPriceEdge } from "./sql-edge-price-index.js";
 import { touchedPoolKey } from "./pool-leg-refresh.js";
 import type { SqlExtraPoolTouch } from "./strict-production-runtime-session.js";
+import { computeTouchedEngineFingerprint } from "./venues/production-pool-log-scopes.js";
 import type {
+  SelectorNativeExecutionDefinition,
   SelectorOracleGetterCallSpec,
   SelectorOracleTouchDeclaration,
   SelectorOracleTouchProbe,
@@ -655,4 +660,180 @@ export async function resolveSqlOracleTouchDependencies(input: {
 
   await Promise.all(workers);
   return results;
+}
+
+/**
+ * Shared offline per-edge Oracle touch proof resolver used by both Unified Acceptance
+ * (`protocol-acceptance-test.ts`) and Ready 7200 companion table materialization
+ * (`runtime/sql-ready-builder.ts`) so both hosts produce identical per-edge Oracle proofs.
+ */
+export async function resolveVerifiedOfflineOracleTouchFacts(input: {
+  readonly rpcUrl: string;
+  readonly anchorBlock: number;
+  readonly anchorBlockHash: string;
+  readonly cacheDir: string;
+  readonly edges: readonly Pick<SqlPriceEdge, "candidateInstanceKey" | "selector" | "poolAddress" | "tokenIn" | "tokenOut">[];
+  readonly definitions: ReadonlyMap<string, Pick<SelectorNativeExecutionDefinition, "oracleTouch">>;
+}): Promise<ReadonlyMap<string, ReadonlySet<string>>> {
+  const declarationsBySelector = new Map<string, NonNullable<SelectorNativeExecutionDefinition["oracleTouch"]>>();
+  const declPayload: Array<[string, unknown]> = [];
+  for (const [sel, def] of [...input.definitions.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    if (def.oracleTouch) {
+      declarationsBySelector.set(sel.toLowerCase(), def.oracleTouch);
+      declPayload.push([sel.toLowerCase(), def.oracleTouch]);
+    }
+  }
+  if (declarationsBySelector.size === 0) return new Map();
+
+  const oracleEdges = input.edges.filter((e) => declarationsBySelector.has(e.selector.toLowerCase()));
+  if (oracleEdges.length === 0) return new Map();
+
+  const engineFingerprint = computeTouchedEngineFingerprint();
+  const cacheFingerprint = createHash("sha256")
+    .update(
+      JSON.stringify({
+        v: 2,
+        engineFingerprint,
+        anchorBlock: input.anchorBlock,
+        anchorBlockHash: input.anchorBlockHash.toLowerCase(),
+        decls: declPayload,
+        edgeKeys: oracleEdges.map((e) => e.candidateInstanceKey).sort(),
+      }),
+    )
+    .digest("hex");
+  const cachePath = join(input.cacheDir, "verified-oracle-touch-facts.json");
+  if (existsSync(cachePath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(cachePath, "utf8")) as {
+        format?: string;
+        fingerprint?: string;
+        targetsByEdge?: Record<string, string[]>;
+      };
+      if (
+        parsed.format === "verified-oracle-touch-facts/v2" &&
+        parsed.fingerprint === cacheFingerprint &&
+        parsed.targetsByEdge &&
+        typeof parsed.targetsByEdge === "object"
+      ) {
+        const restored = new Map<string, ReadonlySet<string>>();
+        for (const [ek, addrs] of Object.entries(parsed.targetsByEdge)) {
+          if (Array.isArray(addrs) && addrs.length > 0) {
+            restored.set(ek, new Set(addrs.map((a) => String(a).toLowerCase())));
+          }
+        }
+        return restored;
+      }
+    } catch {
+      // Recompute cleanly on corrupt cache.
+    }
+  }
+
+  const blockTag = input.anchorBlockHash;
+  let rpcCounter = 1;
+  const rpcSingle = async (method: string, params: unknown[]): Promise<unknown> => {
+    const res = await fetch(input.rpcUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: rpcCounter++, method, params }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!res.ok) {
+      const httpErr = new Error(`oracle fact RPC HTTP ${res.status}`) as Error & { status?: number };
+      httpErr.status = res.status;
+      throw httpErr;
+    }
+    const body = (await res.json()) as {
+      result?: unknown;
+      error?: { code?: number; message?: string; data?: unknown } | string | null;
+    };
+    if (body.error != null) {
+      const errObj = typeof body.error === "object" ? body.error : { message: String(body.error) };
+      const errMsg = typeof errObj.message === "string" ? errObj.message : String(body.error);
+      const rpcErr = new Error(errMsg) as Error & { rpcCode?: number; data?: unknown; evmRevert?: boolean };
+      if (typeof errObj.code === "number") rpcErr.rpcCode = errObj.code;
+      if (errObj.data !== undefined) rpcErr.data = errObj.data;
+      const lower = errMsg.toLowerCase();
+      const isNonRevertNodeErr =
+        lower.includes("429") ||
+        lower.includes("rate limit") ||
+        lower.includes("too many requests") ||
+        lower.includes("timeout") ||
+        lower.includes("header not found") ||
+        lower.includes("missing trie node") ||
+        lower.includes("internal error") ||
+        errObj.code === -32603 ||
+        errObj.code === -32005 ||
+        errObj.code === -32002;
+      if (
+        !isNonRevertNodeErr &&
+        (errObj.code === 3 ||
+          lower.includes("execution reverted") ||
+          lower.includes("vm execution error") ||
+          lower.includes("invalid opcode") ||
+          lower.includes("out of gas") ||
+          lower.includes("revert"))
+      ) {
+        rpcErr.evmRevert = true;
+      }
+      throw rpcErr;
+    }
+    return body.result;
+  };
+
+  const resolvedTouches = await resolveSqlOracleTouchDependencies({
+    edges: oracleEdges,
+    declarationsBySelector,
+    concurrency: 16,
+    call: async (to, data) => {
+      const out = await rpcSingle("eth_call", [{ to, data }, blockTag]);
+      return typeof out === "string" ? out : "0x";
+    },
+    traceCall: async (to, data, from) => {
+      return rpcSingle("debug_traceCall", [
+        { ...(from ? { from } : {}), to, data },
+        blockTag,
+        { tracer: "callTracer" },
+      ]);
+    },
+  });
+
+  const targetsByEdgeObj: Record<string, string[]> = {};
+  const out = new Map<string, ReadonlySet<string>>();
+  for (const [edgeKey, touches] of resolvedTouches.entries()) {
+    const set = new Set<string>();
+    for (const t of touches) {
+      if (t.poolAddress) set.add(t.poolAddress.toLowerCase());
+    }
+    if (set.size > 0) {
+      const sorted = [...set].sort();
+      targetsByEdgeObj[edgeKey] = sorted;
+      out.set(edgeKey, new Set(sorted));
+    }
+  }
+
+  try {
+    mkdirSync(input.cacheDir, { recursive: true });
+    const tmp = `${cachePath}.tmp.${process.pid}.${randomUUID()}`;
+    writeFileSync(
+      tmp,
+      JSON.stringify(
+        {
+          format: "verified-oracle-touch-facts/v2",
+          engineFingerprint,
+          anchorBlock: input.anchorBlock,
+          anchorBlockHash: input.anchorBlockHash.toLowerCase(),
+          fingerprint: cacheFingerprint,
+          targetsByEdge: targetsByEdgeObj,
+        },
+        null,
+        2,
+      ) + "\n",
+      "utf8",
+    );
+    renameSync(tmp, cachePath);
+  } catch {
+    // Non-fatal on read-only test fixtures.
+  }
+
+  return out;
 }

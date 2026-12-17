@@ -11,6 +11,7 @@ import type { LoadedTouchBindingsTable } from "../parquet-edge-touch-bindings.js
 import {
   encodeOrderflowRecord,
   indexOrderflowWindowFile,
+  appendOrderflowBlockIntegritySeals,
   indexOrderflowWindowRecords,
   ObservedOrderflowJournal,
   ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED,
@@ -207,33 +208,35 @@ test("Batch 1 A1: Evidence query strictly separates priced_pool, verified_touch_
   assert.equal(evOracle?.stateStreamEvidence?.verifiedStateDiffMatch?.address, ORACLE_FEEDER);
 
   // 2) Journal has ONLY stateDiff on PURE_CALL_TARGET -> NOT verified oracle, must NOT promote!
-  const winPureCall = indexOrderflowWindowRecords([
-    {
-      kind: "head_observed",
-      headBlock: 26640805,
-      seenAtMs: 1000,
-      hash: HASH_PARENT,
-      flagsMask: ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
-      flags: { ...parentFlags, publicMempoolConnected: false },
-    },
-    {
-      kind: "state_stream_address_observed",
-      stream: "bombora",
-      role: "stateDiff",
-      headBlock: 26640805,
-      targetBlock: 26640806,
-      seenAtMs: 1500,
-      address: PURE_CALL_TARGET,
-    },
-    {
-      kind: "head_observed",
-      headBlock: 26640806,
-      seenAtMs: 2000,
-      hash: HASH_TARGET,
-      flagsMask: ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
-      flags: { ...parentFlags, publicMempoolConnected: false },
-    },
-  ]);
+  const winPureCall = indexOrderflowWindowRecords(
+    appendOrderflowBlockIntegritySeals([
+      {
+        kind: "head_observed",
+        headBlock: 26640805,
+        seenAtMs: 1000,
+        hash: HASH_PARENT,
+        flagsMask: ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
+        flags: { ...parentFlags, publicMempoolConnected: false },
+      },
+      {
+        kind: "state_stream_address_observed",
+        stream: "bombora",
+        role: "stateDiff",
+        headBlock: 26640805,
+        targetBlock: 26640806,
+        seenAtMs: 1500,
+        address: PURE_CALL_TARGET,
+      },
+      {
+        kind: "head_observed",
+        headBlock: 26640806,
+        seenAtMs: 2000,
+        hash: HASH_TARGET,
+        flagsMask: ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED,
+        flags: { ...parentFlags, publicMempoolConnected: false },
+      },
+    ]),
+  );
   const evPureCall = evaluateReplayOrderflowEvidence({
     triageRecord: rec,
     windowIndex: winPureCall,

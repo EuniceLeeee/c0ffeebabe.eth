@@ -28,6 +28,7 @@ import {
   type ReplayExecutionSummary,
 } from "../live-dryrun-replay-cli.js";
 import {
+  appendOrderflowBlockIntegritySeals,
   classifyVictimOrderflowVisibility,
   decodeOrderflowBuffer,
   encodeOrderflowRecord,
@@ -662,7 +663,9 @@ test("Dual-column orderflow visibility, consumed-victim O(1) filtering, and verd
     }),
   ]);
 
-  const idx = indexOrderflowWindowRecords(decodeOrderflowBuffer(rawBuf));
+  const idx = indexOrderflowWindowRecords(
+    appendOrderflowBlockIntegritySeals(decodeOrderflowBuffer(rawBuf)),
+  );
 
   assert.equal(classifyVictimOrderflowVisibility(idx, targetBlock, txAdmittedN1).status, "SEEN_ADMITTED");
   assert.equal(classifyVictimOrderflowVisibility(idx, targetBlock, txAdmittedN2MevSpan2).status, "SEEN_ADMITTED");

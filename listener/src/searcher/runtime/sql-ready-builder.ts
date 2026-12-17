@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { constants, existsSync, statSync } from "node:fs";
-import { chmod, copyFile, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   CLAIM_INSTANCES_FORMAT,
+  buildClaimInstancesFromObservations,
   loadVerifiedClaimBindingStoreSync,
   loadVerifiedClaimTouchBindingsTableSync,
+  writeClaimInstancesAndManifest,
+  type ClaimBindingEntry,
+  type ClaimInstanceRow,
+  type ClaimTouchBindingRow,
 } from "../sql-claim-tables.js";
 import {
   DEFAULT_PARQUET_STORE_URI,
@@ -15,6 +20,7 @@ import {
   parseGcsUri,
   readParquetStoreManifest,
   resolveTraceWindowFromParquetStore,
+  runParquetClaimSources,
   runParquetCombinedEdgesAndCensus,
   runParquetFundingSources,
   verifyParquetStoreCoverage,
@@ -22,6 +28,27 @@ import {
   type ParquetStoreManifest,
   type TraceWindow,
 } from "../parquet-trace-engine.js";
+import {
+  createJsonRpcClaimGate2Transport,
+  evaluateClaimGate2,
+  sealClaimAcceptanceTablesSync,
+  type ClaimGate2Transport,
+  type ClaimProgramDescriptor,
+} from "../claim/claim-acceptance-gates.js";
+import {
+  evaluateClaimRule4,
+  extractClaimTouchBindings,
+  type ClaimExternalObservabilityProbeFn,
+  type ClaimTraceCallFn,
+} from "../claim/claim-touch-bindings.js";
+import { GENERATED_PRODUCTION_FAMILY_ENTRIES } from "../generated/production-family-entries.generated.js";
+import { resolveVerifiedOfflineOracleTouchFacts } from "../sql-oracle-touch-dependencies.js";
+import { compileSelectorNativeClaimFamily } from "../venues/selector-native-claim.js";
+import {
+  selectorNativeFamilyId,
+  type SelectorNativeExecutionDefinition,
+} from "../venues/selector-native-definition.js";
+import { selectExecutionPrograms } from "../venues/selector-program-role.js";
 import {
   augmentSqlWithHookDataState,
   mergeSelectorTxCounts,
@@ -274,6 +301,8 @@ export interface BuildSqlReadyInput {
   readonly previousManifestSha256?: string;
   readonly hostKind?: string;
   readonly skipCompanionTables?: boolean;
+  readonly rpcUrl?: string;
+  readonly verifiedOracleTouchTargetsByEdge?: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
 function resolveReadyEntryFile(readyDirOrInputFile: string): string {
@@ -451,6 +480,17 @@ export async function materializeReadyCompanionTables(input: {
   readonly anchorBlockHash: string;
   readonly parquetStoreUri?: string;
   readonly edgesDir?: string;
+  readonly rpcUrl?: string;
+  readonly verifiedOracleTouchTargetsByEdge?: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly resolveOracleTouchFacts?: typeof resolveVerifiedOfflineOracleTouchFacts;
+  readonly extractParquetTouchBindings?: typeof extractParquetTouchBindingsAndFacts;
+  readonly claimInstances?: readonly ClaimInstanceRow[];
+  readonly sourceClaimsSha256?: string;
+  readonly approvedClaimBindings?: Readonly<Record<string, ClaimBindingEntry>>;
+  readonly claimTouchRows?: readonly ClaimTouchBindingRow[];
+  readonly claimGate2Transport?: ClaimGate2Transport;
+  readonly claimTraceCall?: ClaimTraceCallFn;
+  readonly claimProbeObservability?: ClaimExternalObservabilityProbeFn;
   readonly offlineTouchesByEdgeKey?: ReadonlyMap<string, readonly SqlExtraPoolTouch[]>;
   readonly offlineResourceKeysByEdgeKey?: ReadonlyMap<string, readonly string[]>;
   readonly offlineQuarantinedEdgeKeys?: ReadonlySet<string>;
@@ -508,13 +548,44 @@ export async function materializeReadyCompanionTables(input: {
         });
       } else if (input.parquetStoreUri && !input.offlineTouchesByEdgeKey) {
         const { sqlSelectorModules } = await import("../sql-edge-live-producer.js");
-        const definitions = new Map<string, import("../venues/selector-native-definition.js").SelectorNativeExecutionDefinition>();
+        const definitions = new Map<string, SelectorNativeExecutionDefinition>();
         for (const [sel, mod] of sqlSelectorModules.entries()) {
           if (mod.definition.domain !== "funding" && "programs" in mod.definition) {
-            definitions.set(sel, mod.definition as import("../venues/selector-native-definition.js").SelectorNativeExecutionDefinition);
+            definitions.set(sel, mod.definition as SelectorNativeExecutionDefinition);
           }
         }
-        const extracted = await extractParquetTouchBindingsAndFacts({
+        const effectiveRpcUrl =
+          input.rpcUrl?.trim() ||
+          process.env.SEARCHER_LIVE_RPC_URL?.trim() ||
+          process.env.MAINNET_RPC_URL?.trim() ||
+          "";
+        const oracleTouchSelectors = new Set<string>();
+        for (const [sel, def] of definitions.entries()) {
+          if (def.oracleTouch) oracleTouchSelectors.add(sel.toLowerCase());
+        }
+        const oracleEdgesCount = input.edges.filter((e) =>
+          oracleTouchSelectors.has(e.selector.toLowerCase()),
+        ).length;
+        const oracleResolver = input.resolveOracleTouchFacts ?? resolveVerifiedOfflineOracleTouchFacts;
+        const verifiedOracleTouchTargetsByEdge =
+          input.verifiedOracleTouchTargetsByEdge ??
+          (oracleEdgesCount > 0 && effectiveRpcUrl && /^0x[0-9a-f]{64}$/i.test(anchorBlockHash)
+            ? await oracleResolver({
+                rpcUrl: effectiveRpcUrl,
+                anchorBlock: input.toBlock,
+                anchorBlockHash,
+                cacheDir: readyDir,
+                edges: input.edges,
+                definitions,
+              })
+            : undefined);
+        if (oracleEdgesCount > 0 && verifiedOracleTouchTargetsByEdge === undefined) {
+          throw new Error(
+            `Ready companion Touch materialization requires rpcUrl or verifiedOracleTouchTargetsByEdge for ${oracleEdgesCount} oracle-touch edges`,
+          );
+        }
+        const extractFn = input.extractParquetTouchBindings ?? extractParquetTouchBindingsAndFacts;
+        const extracted = await extractFn({
           storeUri: input.parquetStoreUri,
           fromBlock: input.fromBlock,
           toBlock: input.toBlock,
@@ -525,6 +596,7 @@ export async function materializeReadyCompanionTables(input: {
           touchBindingsDir: readyDir,
           definitions,
           poolLogScopes: productionPoolLogScopes(),
+          ...(verifiedOracleTouchTargetsByEdge ? { verifiedOracleTouchTargetsByEdge } : {}),
         });
         await chmod(extracted.filePath, 0o444);
         tables[spec.id] = Object.freeze({
@@ -558,7 +630,137 @@ export async function materializeReadyCompanionTables(input: {
     }
 
     if (spec.id === "claimBindings" || spec.id === "claimTouchBindings") {
-      if (existsSync(destPath)) {
+      if (tables[spec.id]) continue;
+      const claimBindingsDest = join(readyDir, PRODUCTION_RELEASE_ARTIFACT_SPECS.claimBindingsFileName);
+      const claimTouchDest = join(readyDir, PRODUCTION_RELEASE_ARTIFACT_SPECS.claimTouchBindingsFileName);
+      if (existsSync(claimBindingsDest) && existsSync(claimTouchDest)) {
+        const verifiedCb = loadVerifiedClaimBindingStoreSync(claimBindingsDest, undefined, {
+          ...(input.sourceClaimsSha256 ? { enforceSourceClaimsSha256: input.sourceClaimsSha256 } : {}),
+          enforceAnchorBlockHash: anchorBlockHash,
+        });
+        const verifiedCtb = loadVerifiedClaimTouchBindingsTableSync(claimTouchDest, undefined, {
+          ...(input.sourceClaimsSha256 ? { enforceSourceClaimsSha256: input.sourceClaimsSha256 } : {}),
+          enforceSourceClaimBindingsSha256: verifiedCb.sha256,
+          enforceChainId: 1,
+          enforceAnchorBlockHash: anchorBlockHash,
+        });
+        tables.claimBindings = Object.freeze({
+          fileName: PRODUCTION_RELEASE_ARTIFACT_SPECS.claimBindingsFileName,
+          path: claimBindingsDest,
+          sha256: verifiedCb.sha256,
+          schemaVersion: 1,
+        });
+        tables.claimTouchBindings = Object.freeze({
+          fileName: PRODUCTION_RELEASE_ARTIFACT_SPECS.claimTouchBindingsFileName,
+          path: claimTouchDest,
+          sha256: verifiedCtb.sha256,
+          schemaVersion: 2,
+        });
+        continue;
+      }
+      if (input.sourceClaimsSha256) {
+        let approvedBindings: Record<string, ClaimBindingEntry> = {};
+        let touchRows: ClaimTouchBindingRow[] = [];
+        if (input.approvedClaimBindings && input.claimTouchRows) {
+          approvedBindings = { ...input.approvedClaimBindings };
+          touchRows = [...input.claimTouchRows];
+        } else if ((input.claimInstances ?? []).length > 0) {
+          const effectiveRpcUrl =
+            input.rpcUrl?.trim() ||
+            process.env.SEARCHER_LIVE_RPC_URL?.trim() ||
+            process.env.MAINNET_RPC_URL?.trim() ||
+            "";
+          assert(
+            effectiveRpcUrl || input.claimGate2Transport,
+            "Ready companion Claim materialization requires rpcUrl or claimGate2Transport for non-empty claimInstances",
+          );
+          const transport =
+            input.claimGate2Transport ?? createJsonRpcClaimGate2Transport(effectiveRpcUrl);
+          const anchorSource = {
+            number: input.toBlock,
+            hash: anchorBlockHash,
+            generation: input.toBlock,
+          };
+          const instances = input.claimInstances!;
+          const selectorsPresent = new Set(instances.map((i) => i.selector.toLowerCase()));
+          for (const entry of GENERATED_PRODUCTION_FAMILY_ENTRIES) {
+            const mod = entry.module.selectorFamilyModule;
+            if (mod.definition.domain !== "claim") continue;
+            const sel = mod.definition.selector.toLowerCase();
+            if (!selectorsPresent.has(sel)) continue;
+            const def = mod.definition as SelectorNativeExecutionDefinition;
+            const compiledClaim = compileSelectorNativeClaimFamily(def);
+            const execEntries = selectExecutionPrograms(def);
+            const programDescriptors: ClaimProgramDescriptor[] = execEntries.map((execEntry) => ({
+              programId: String((execEntry.program as { readonly id?: string }).id ?? execEntry.programKey),
+              programKey: execEntry.programKey,
+              programHash: sha256(execEntry.programKey),
+            }));
+            const gate2 = await evaluateClaimGate2({
+              selector: sel,
+              instances,
+              claimPlugin: compiledClaim,
+              programs: programDescriptors,
+              anchorSource,
+              transport,
+            });
+            const extractedRows = await extractClaimTouchBindings({
+              instances,
+              bindings: gate2.candidateBindings,
+              anchorBlock: input.toBlock,
+              anchorSource,
+              claimPlugin: compiledClaim,
+              fromBlock: input.fromBlock,
+              toBlock: input.toBlock,
+              ...(effectiveRpcUrl ? { rpcUrl: effectiveRpcUrl } : {}),
+              ...(input.claimTraceCall ? { traceCall: input.claimTraceCall } : {}),
+              ...(input.claimProbeObservability ? { probeObservability: input.claimProbeObservability } : {}),
+            });
+            const rule4 = evaluateClaimRule4({
+              selector: sel,
+              instances,
+              bindings: gate2.candidateBindings,
+              touchRows: extractedRows,
+            });
+            const quarantinedSet = new Set(rule4.quarantinedKeys);
+            for (const [k, v] of Object.entries(gate2.candidateBindings)) {
+              if (!quarantinedSet.has(k)) approvedBindings[k] = v;
+            }
+            for (const row of extractedRows) {
+              touchRows.push(
+                quarantinedSet.has(row.claimInstanceKey) && !row.quarantined
+                  ? Object.freeze({ ...row, quarantined: true })
+                  : row,
+              );
+            }
+          }
+        }
+        const sealedClaim = sealClaimAcceptanceTablesSync({
+          claimBindingsPath: claimBindingsDest,
+          claimTouchBindingsPath: claimTouchDest,
+          anchorBlock: input.toBlock,
+          anchorBlockHash,
+          fromBlock: input.fromBlock,
+          toBlock: input.toBlock,
+          sourceClaimsSha256: input.sourceClaimsSha256,
+          approvedBindings,
+          touchRows,
+        });
+        await chmod(claimBindingsDest, 0o444);
+        await chmod(claimTouchDest, 0o444);
+        tables.claimBindings = Object.freeze({
+          fileName: PRODUCTION_RELEASE_ARTIFACT_SPECS.claimBindingsFileName,
+          path: claimBindingsDest,
+          sha256: sealedClaim.claimBindingsSha256,
+          schemaVersion: 1,
+        });
+        tables.claimTouchBindings = Object.freeze({
+          fileName: PRODUCTION_RELEASE_ARTIFACT_SPECS.claimTouchBindingsFileName,
+          path: claimTouchDest,
+          sha256: sealedClaim.claimTouchBindingsSha256,
+          schemaVersion: 2,
+        });
+      } else if (existsSync(destPath)) {
         const bytes = await readFile(destPath);
         tables[spec.id] = Object.freeze({
           fileName: spec.readyFileName,
@@ -665,7 +867,10 @@ export async function loadSharedReady7200Pool(options?: {
     const subdirPath = join(versionDir, dirent.name);
     if (!existsSync(join(subdirPath, "sql-live-input.json"))) continue;
     try {
-      const ref = await verifyReadyPackage(subdirPath, { readyRoot: versionDir });
+      const ref = await verifyReadyPackage(subdirPath, {
+        readyRoot: versionDir,
+        requireCompleteCompanionTables: true,
+      });
       if (ref.toBlock - ref.fromBlock + 1 <= windowBlocks) {
         entries.push(ref);
       }
@@ -683,6 +888,7 @@ export async function ensureSharedReady7200Window(input: {
   readonly poolRoot?: string;
   readonly strictMaxToBlock?: number;
   readonly parquetStoreUri?: string;
+  readonly rpcUrl?: string;
 }): Promise<ReadyPackageRef> {
   const poolRoot = resolve(
     input.poolRoot ?? process.env.MEV_SHARED_READY_7200_DIR ?? DEFAULT_SHARED_READY_7200_ROOT,
@@ -694,10 +900,15 @@ export async function ensureSharedReady7200Window(input: {
   const subDirName = `r-${input.fromBlock}-${input.toBlock}`;
   const targetDir = join(versionDir, subDirName);
   if (existsSync(join(targetDir, "sql-live-input.json"))) {
-    return verifyReadyPackage(targetDir, {
-      readyRoot: versionDir,
-      strictMaxToBlock: input.strictMaxToBlock,
-    });
+    try {
+      return await verifyReadyPackage(targetDir, {
+        readyRoot: versionDir,
+        strictMaxToBlock: input.strictMaxToBlock,
+        requireCompleteCompanionTables: true,
+      });
+    } catch {
+      // Incomplete or corrupt cached directory: wipe and rebuild cleanly below.
+    }
   }
 
   // Clean up any leftover failed/incomplete attempt before building atomically.
@@ -710,6 +921,7 @@ export async function ensureSharedReady7200Window(input: {
     subDirName,
     strictMaxToBlock: input.strictMaxToBlock,
     parquetStoreUri: input.parquetStoreUri,
+    ...(input.rpcUrl ? { rpcUrl: input.rpcUrl } : {}),
   });
 }
 
@@ -744,6 +956,10 @@ export async function verifyReadyPackage(
     );
   }
   if (options.requireCompleteCompanionTables) {
+    const expectedProofAnchorHash =
+      companions.tableAnchorBlockHash ??
+      companions.readyManifestAnchorBlockHash ??
+      loaded.manifest.cutoffHash;
     const contract = validateReadyCompanionArtifactsContract({
       readyDir: resolvedDir,
       readyFormat: loaded.format,
@@ -752,7 +968,7 @@ export async function verifyReadyPackage(
       strict: false,
       allowReadyManifestDigest: true,
       sourceEdgesSha256: loaded.manifest.edgeSha256,
-      anchorBlockHash: loaded.manifest.cutoffHash,
+      anchorBlockHash: expectedProofAnchorHash,
     });
     assert(
       contract.ok,
@@ -911,6 +1127,17 @@ export async function importReadyPackageToIsolatedDir(
     await copyFile(extra.path, destExtraPath, constants.COPYFILE_EXCL);
     await chmod(destExtraPath, 0o444);
   }
+  const expectedProofAnchorHash =
+    companionArtifacts.tableAnchorBlockHash ??
+    companionArtifacts.readyManifestAnchorBlockHash ??
+    loadedSource.manifest.cutoffHash;
+  const effectiveExpectedTouchSha =
+    input.touchBindingsSha256 ??
+    companionArtifacts.expectedTouchBindingsSha256 ??
+    companionArtifacts.manifestTouchBindingsSha256 ??
+    undefined;
+  const mustHaveTouchBindings =
+    effectiveExpectedTouchSha !== undefined || companionArtifacts.receiptDeclaresTouchBindings;
   const candidateTouchPaths = [
     companionArtifacts.edgeTouchBindingsPath,
     join(dirname(srcEdgePath), PRODUCTION_RELEASE_ARTIFACT_SPECS.touchBindingsFileName),
@@ -923,13 +1150,13 @@ export async function importReadyPackageToIsolatedDir(
     seenCandidateTouchPaths.add(srcTouchBindingsPath);
     if (existsSync(srcTouchBindingsPath) && statSync(srcTouchBindingsPath).isFile()) {
       try {
-        loadVerifiedTouchBindingsTableSync(srcTouchBindingsPath, input.touchBindingsSha256, {
+        loadVerifiedTouchBindingsTableSync(srcTouchBindingsPath, effectiveExpectedTouchSha, {
           enforceSourceEdgesSha256: loadedSource.manifest.edgeSha256,
           enforceChainId: 1,
-          enforceAnchorBlockHash: loadedSource.manifest.cutoffHash,
+          enforceAnchorBlockHash: expectedProofAnchorHash,
         });
       } catch (err) {
-        if (input.touchBindingsSha256 !== undefined) throw err;
+        if (mustHaveTouchBindings) throw err;
         continue;
       }
       const destTouchBindingsPath = join(destDir, PRODUCTION_RELEASE_ARTIFACT_SPECS.touchBindingsFileName);
@@ -943,19 +1170,34 @@ export async function importReadyPackageToIsolatedDir(
       break;
     }
   }
-  if (input.touchBindingsSha256 !== undefined && !copiedTouchBindings) {
-    throw new Error(`Required ${PRODUCTION_RELEASE_ARTIFACT_SPECS.touchBindingsFileName} (${input.touchBindingsSha256}) not found`);
+  if (mustHaveTouchBindings && !copiedTouchBindings) {
+    throw new Error(
+      `Required ${PRODUCTION_RELEASE_ARTIFACT_SPECS.touchBindingsFileName} (${effectiveExpectedTouchSha ?? "receipt-declared"}) not found`,
+    );
   }
 
   // Copy verified optional sibling Claim bindings + Claim touch-bindings when v3 claims are present.
   // Never copy orphaned claim-touch-bindings without a verified matching claim-bindings store.
   if (isV3 && loadedSource.claimTableSha256 && srcClaimFilePath) {
+    const effectiveExpectedClaimBindingsSha =
+      input.claimBindingsSha256 ??
+      companionArtifacts.expectedClaimBindingsSha256 ??
+      companionArtifacts.manifestClaimBindingsSha256 ??
+      undefined;
+    const effectiveExpectedClaimTouchSha =
+      input.claimTouchBindingsSha256 ??
+      companionArtifacts.expectedClaimTouchBindingsSha256 ??
+      companionArtifacts.manifestClaimTouchBindingsSha256 ??
+      undefined;
+    const mustHaveClaimTouch =
+      effectiveExpectedClaimTouchSha !== undefined || companionArtifacts.receiptDeclaresClaimTouchBindings;
     const candidateClaimBindingsPaths = [
       companionArtifacts.claimBindingsPath,
       join(dirname(srcClaimFilePath), PRODUCTION_RELEASE_ARTIFACT_SPECS.claimBindingsFileName),
     ].filter((p): p is string => Boolean(p));
     const seenClaimBindingsPaths = new Set<string>();
     let copiedClaimBindingsSha256: string | undefined;
+    let copiedClaimAnchorBlockHash: string | undefined;
     for (const rawClaimPath of candidateClaimBindingsPaths) {
       const srcClaimBindingsPath = resolve(rawClaimPath);
       if (seenClaimBindingsPaths.has(srcClaimBindingsPath)) continue;
@@ -965,22 +1207,26 @@ export async function importReadyPackageToIsolatedDir(
         try {
           verifiedStore = loadVerifiedClaimBindingStoreSync(
             srcClaimBindingsPath,
-            input.claimBindingsSha256,
-            { enforceSourceClaimsSha256: loadedSource.claimTableSha256 },
+            effectiveExpectedClaimBindingsSha,
+            {
+              enforceSourceClaimsSha256: loadedSource.claimTableSha256,
+              enforceAnchorBlockHash: expectedProofAnchorHash,
+            },
           );
         } catch (err) {
-          if (input.claimBindingsSha256 !== undefined) throw err;
+          if (effectiveExpectedClaimBindingsSha !== undefined) throw err;
           continue;
         }
         const destClaimBindingsPath = join(destDir, PRODUCTION_RELEASE_ARTIFACT_SPECS.claimBindingsFileName);
         await copyFile(srcClaimBindingsPath, destClaimBindingsPath, constants.COPYFILE_EXCL);
         await chmod(destClaimBindingsPath, 0o444);
         copiedClaimBindingsSha256 = verifiedStore.sha256;
+        copiedClaimAnchorBlockHash = verifiedStore.doc.anchorBlockHash;
         break;
       }
     }
-    if (input.claimBindingsSha256 !== undefined && copiedClaimBindingsSha256 === undefined) {
-      throw new Error(`Required ${PRODUCTION_RELEASE_ARTIFACT_SPECS.claimBindingsFileName} (${input.claimBindingsSha256}) not found`);
+    if (effectiveExpectedClaimBindingsSha !== undefined && copiedClaimBindingsSha256 === undefined) {
+      throw new Error(`Required ${PRODUCTION_RELEASE_ARTIFACT_SPECS.claimBindingsFileName} (${effectiveExpectedClaimBindingsSha}) not found`);
     }
 
     if (copiedClaimBindingsSha256 !== undefined) {
@@ -998,14 +1244,16 @@ export async function importReadyPackageToIsolatedDir(
           try {
             loadVerifiedClaimTouchBindingsTableSync(
               srcClaimTouchPath,
-              input.claimTouchBindingsSha256,
+              effectiveExpectedClaimTouchSha,
               {
                 enforceSourceClaimsSha256: loadedSource.claimTableSha256,
                 enforceSourceClaimBindingsSha256: copiedClaimBindingsSha256,
+                enforceChainId: 1,
+                enforceAnchorBlockHash: copiedClaimAnchorBlockHash ?? expectedProofAnchorHash,
               },
             );
           } catch (err) {
-            if (input.claimTouchBindingsSha256 !== undefined) throw err;
+            if (mustHaveClaimTouch) throw err;
             continue;
           }
           const destClaimTouchPath = join(destDir, PRODUCTION_RELEASE_ARTIFACT_SPECS.claimTouchBindingsFileName);
@@ -1015,10 +1263,10 @@ export async function importReadyPackageToIsolatedDir(
           break;
         }
       }
-      if (input.claimTouchBindingsSha256 !== undefined && !copiedClaimTouch) {
-        throw new Error(`Required ${PRODUCTION_RELEASE_ARTIFACT_SPECS.claimTouchBindingsFileName} (${input.claimTouchBindingsSha256}) not found`);
+      if (mustHaveClaimTouch && !copiedClaimTouch) {
+        throw new Error(`Required ${PRODUCTION_RELEASE_ARTIFACT_SPECS.claimTouchBindingsFileName} (${effectiveExpectedClaimTouchSha ?? "receipt-declared"}) not found`);
       }
-    } else if (input.claimTouchBindingsSha256 !== undefined) {
+    } else if (mustHaveClaimTouch) {
       throw new Error(
         `Cannot import ${PRODUCTION_RELEASE_ARTIFACT_SPECS.claimTouchBindingsFileName} without a verified matching ${PRODUCTION_RELEASE_ARTIFACT_SPECS.claimBindingsFileName}`,
       );
@@ -1167,7 +1415,8 @@ export async function buildSqlReadyPackage(
     { renderSqlFundingSources },
     { assertTraceFundingCoverage, splitSqlFundingRows },
     { renderIndependentTraceEdges },
-    { enabledEdgeDiscoveryDefinitions },
+    { enabledClaimDefinitions, enabledEdgeDiscoveryDefinitions },
+    { buildClaimDiscoveryUdfPlan },
     { exportIndependentLive },
   ] = await Promise.all([
     importRepoScript("selector-trace-store.mjs"),
@@ -1176,8 +1425,16 @@ export async function buildSqlReadyPackage(
     importRepoScript("selector-live-funding-export.mjs"),
     importRepoScript("independent-trace-edges.mjs"),
     importRepoScript("selector-live-conversions.mjs"),
+    importRepoScript("selector-claim-sql.mjs"),
     importRepoScript("selector-independent-live-export.mjs"),
   ]);
+
+  const activeClaimDefs = enabledClaimDefinitions() as readonly SelectorNativeExecutionDefinition[];
+  const familyIdByClaimSelector = new Map<string, string>();
+  for (const d of activeClaimDefs) {
+    familyIdByClaimSelector.set(d.selector.toLowerCase(), selectorNativeFamilyId(d));
+  }
+  const claimSelectors = [...familyIdByClaimSelector.keys()].sort();
 
   const t0 = Date.now();
   const scoped = await withColabA100AutoSession(async () => {
@@ -1258,6 +1515,21 @@ export async function buildSqlReadyPackage(
         mergeSelectorTxCounts({ selectors, prior, delta, maxUncoveredTargets: limit }),
     });
 
+    let pqClaims: Awaited<ReturnType<typeof runParquetClaimSources>> | undefined;
+    if (claimSelectors.length > 0) {
+      const claimUdf = await buildClaimDiscoveryUdfPlan({ selectors: claimSelectors });
+      pqClaims = await runParquetClaimSources({
+        storeUri,
+        selectors: claimSelectors,
+        udfBody: claimUdf.udfBody,
+        allowedDiscoveryTopics: claimUdf.allowedDiscoveryTopics,
+        winFrom: canonicalWindow.fromBlock,
+        winTo: canonicalWindow.toBlock,
+        mergeCensus: (prior, delta, limit) =>
+          mergeSelectorTxCounts({ selectors: claimSelectors, prior, delta, maxUncoveredTargets: limit }),
+      });
+    }
+
     return {
       storeUri,
       canonicalWindow,
@@ -1270,6 +1542,7 @@ export async function buildSqlReadyPackage(
       edgeSql,
       edgeSqlSha256,
       pqRes,
+      pqClaims,
     };
   });
 
@@ -1285,6 +1558,7 @@ export async function buildSqlReadyPackage(
     edgeSql,
     edgeSqlSha256,
     pqRes,
+    pqClaims,
   } = scoped.result;
 
   await writeFile(join(stageDir, "window.json"), JSON.stringify(canonicalWindow, null, 2) + "\n", {
@@ -1344,6 +1618,30 @@ export async function buildSqlReadyPackage(
   const upstreamBytes = Buffer.from(JSON.stringify(discoverySummary, null, 2) + "\n", "utf8");
   await writeFile(upstreamManifestPath, upstreamBytes, { mode: 0o600, flag: "wx" });
 
+  let writtenClaims:
+    | Awaited<ReturnType<typeof writeClaimInstancesAndManifest>>
+    | undefined;
+  if (claimSelectors.length > 0 && pqClaims) {
+    const claimInstances = buildClaimInstancesFromObservations({
+      observations: pqClaims.observations,
+      familyIdBySelector: familyIdByClaimSelector,
+    });
+    writtenClaims = await writeClaimInstancesAndManifest({
+      outDir: discoveryDir,
+      instances: claimInstances,
+      fromBlock: canonicalWindow.fromBlock,
+      toBlock: canonicalWindow.toBlock,
+      cutoffHash: canonicalWindow.headHash,
+      selectors: claimSelectors,
+      claimCensus: pqClaims.census,
+    });
+  }
+
+  // Export base SQL + companion tables into staging first, then atomically rename into `exportDir`
+  // so interrupted or failed builds can never leave a partial directory in the shared Ready pool.
+  const stagedExportDir = join(stageDir, "export");
+  await rm(stagedExportDir, { recursive: true, force: true });
+
   await exportIndependentLive({
     upstream: upstreamManifestPath,
     upstreamSha256: sha256(upstreamBytes),
@@ -1351,17 +1649,20 @@ export async function buildSqlReadyPackage(
     previousSha256: input.previousManifestSha256,
     funding: fundingPath,
     fundingSha256,
-    out: exportDir,
+    ...(writtenClaims
+      ? { claims: writtenClaims.manifestPath, claimsSha256: writtenClaims.manifestSha256 }
+      : {}),
+    out: stagedExportDir,
     swapsOnly: false,
     noPrior,
   });
 
   if (!input.skipCompanionTables) {
-    const exportedInputPath = join(exportDir, "sql-live-input.json");
+    const exportedInputPath = join(stagedExportDir, "sql-live-input.json");
     const exportedInputSha = sha256(await readFile(exportedInputPath));
     const loadedExported = await loadLiveSqlTables(exportedInputPath, exportedInputSha);
     await materializeReadyCompanionTables({
-      readyDir: exportDir,
+      readyDir: stagedExportDir,
       readyFormat: loadedExported.format,
       hasClaimSelectors: loadedExported.format === "sql-live-input/v3" && loadedExported.claimInstances.length > 0,
       hostKind: input.hostKind ?? "replay",
@@ -1372,8 +1673,26 @@ export async function buildSqlReadyPackage(
       anchorBlockHash: loadedExported.manifest.cutoffHash,
       parquetStoreUri: storeUri,
       edgesDir: discoveryDir,
+      ...(input.rpcUrl ? { rpcUrl: input.rpcUrl } : {}),
+      ...(input.verifiedOracleTouchTargetsByEdge
+        ? { verifiedOracleTouchTargetsByEdge: input.verifiedOracleTouchTargetsByEdge }
+        : {}),
+      ...(loadedExported.format === "sql-live-input/v3"
+        ? {
+            claimInstances: loadedExported.claimInstances,
+            sourceClaimsSha256: loadedExported.claimTableSha256,
+          }
+        : {}),
     });
   }
+
+  await verifyReadyPackage(stagedExportDir, {
+    readyRoot: stageDir,
+    strictMaxToBlock: input.strictMaxToBlock,
+    requireCompleteCompanionTables: !input.skipCompanionTables,
+    hostKind: input.hostKind ?? "replay",
+  });
+  await rename(stagedExportDir, exportDir);
 
   return verifyReadyPackage(exportDir, {
     readyRoot: outRoot,
