@@ -11,7 +11,7 @@ import {
   type EffectiveEnumerationPricing,
 } from "../blockscan-effective-mid.js";
 import { createBlockScanHistoricalScreen, searchPriceChangesSince } from "../detector/blockscan-scanner-production.js";
-import type { ResolvedBlockScanQuote } from "../detector/blockscan-scanner-core.js";
+import { protocolRepeatEligible, type ResolvedBlockScanQuote } from "../detector/blockscan-scanner-core.js";
 import {
   RUST_ENUMERATOR_API_VERSION,
   RUST_ENUMERATOR_BINARY,
@@ -88,6 +88,8 @@ export interface OverlayEnumerateOptions {
   readonly maxPrefixDrawdownBps?: number;
   readonly allowRepeatedPools?: boolean;
   readonly allowRepeatedTokens?: boolean;
+  /** Allow protocol-edge token re-entry (e.g. ERC-4626 redeem -> underlying), matching BlockScan `allowProtocolRepeats` (default true). */
+  readonly allowProtocolRepeats?: boolean;
   readonly prefixPruningEnabled?: boolean;
   readonly fundingTokens?: readonly string[];
   readonly signalPairsPerSide?: number;
@@ -283,15 +285,18 @@ export function backrunEdgeRecord(edge: TokenEdge): BackrunEdgeRecord {
  * and single-asset ERC4626/PSM round-trips.
  */
 function refineMultiCoinLpConflictRecords(records: readonly BackrunEdgeRecord[]): readonly BackrunEdgeRecord[] {
+  const primaryPoolKeyOf = (r: BackrunEdgeRecord): string =>
+    r.tokenEdge.stateResourceKey ?? r.resources[0] ?? r.instanceKey;
   const byPool = new Map<string, BackrunEdgeRecord[]>();
   for (const r of records) {
     if (!r.conversion || r.leavesStandingPosition) continue;
-    let list = byPool.get(r.instanceKey);
-    if (!list) byPool.set(r.instanceKey, (list = []));
+    const poolKey = primaryPoolKeyOf(r);
+    let list = byPool.get(poolKey);
+    if (!list) byPool.set(poolKey, (list = []));
     list.push(r);
   }
   const overrides = new Map<string, { readonly conflictKey: string; readonly conflictResources: readonly string[] }>();
-  for (const [, poolEdges] of byPool) {
+  for (const [poolKey, poolEdges] of byPool) {
     if (poolEdges.length < 2) continue;
     const byAdapter = new Map<string, BackrunEdgeRecord[]>();
     for (const e of poolEdges) {
@@ -340,22 +345,40 @@ function refineMultiCoinLpConflictRecords(records: readonly BackrunEdgeRecord[])
       }
     }
     if (!chosenLp || !mintAdapters || !burnAdapters) continue;
+    const mintPoolKey = `${poolKey}#lp-mint`;
+    const burnPoolKey = `${poolKey}#lp-burn`;
     for (const e of poolEdges) {
       const aid = e.tokenEdge.adapterId;
+      const hasPrimary = e.resources.includes(poolKey);
       if (mintAdapters.has(aid)) {
+        const conflictResources = Object.freeze(
+          hasPrimary
+            ? e.resources.map((rk) => (rk === poolKey ? mintPoolKey : rk))
+            : e.resources.map((rk) => `${rk}#lp-mint`),
+        );
         overrides.set(e.edgeId, {
-          conflictKey: `${e.instanceKey}#lp-mint`,
-          conflictResources: Object.freeze(e.resources.map((rk) => `${rk}#lp-mint`)),
+          conflictKey: conflictResources.length === 1 ? conflictResources[0]! : `${e.instanceKey}#lp-mint`,
+          conflictResources,
         });
       } else if (burnAdapters.has(aid)) {
+        const conflictResources = Object.freeze(
+          hasPrimary
+            ? e.resources.map((rk) => (rk === poolKey ? burnPoolKey : rk))
+            : e.resources.map((rk) => `${rk}#lp-burn`),
+        );
         overrides.set(e.edgeId, {
-          conflictKey: `${e.instanceKey}#lp-burn`,
-          conflictResources: Object.freeze(e.resources.map((rk) => `${rk}#lp-burn`)),
+          conflictKey: conflictResources.length === 1 ? conflictResources[0]! : `${e.instanceKey}#lp-burn`,
+          conflictResources,
         });
       } else {
+        const conflictResources = Object.freeze(
+          hasPrimary
+            ? e.resources.flatMap((rk) => (rk === poolKey ? [mintPoolKey, burnPoolKey] : [rk]))
+            : e.resources.flatMap((rk) => [`${rk}#lp-mint`, `${rk}#lp-burn`]),
+        );
         overrides.set(e.edgeId, {
           conflictKey: e.instanceKey,
-          conflictResources: Object.freeze(e.resources.flatMap((rk) => [`${rk}#lp-mint`, `${rk}#lp-burn`])),
+          conflictResources,
         });
       }
     }
@@ -1077,6 +1100,7 @@ export class BackrunOverlayGraph {
     const extraResourceOffsets = new Uint32Array(m + 1);
     const extraResourcePoolsList: number[] = [];
     const hasValArr = new Uint8Array(m);
+    const isProtocolArr = new Uint8Array(m);
     const valFloatArr = new Float64Array(m);
     const quoteFloatArr = new Float64Array(m);
     const valueOnlyArr = new Uint8Array(m);
@@ -1107,6 +1131,7 @@ export class BackrunOverlayGraph {
       extraResourceOffsets[i] = extraResourcePoolsList.length;
       for (const ep of extraPoolIds) extraResourcePoolsList.push(ep);
       hasValArr[i] = 0;
+      isProtocolArr[i] = edge.tokenEdge.slotKind === "protocol" ? 1 : 0;
       valFloatArr[i] = 1.0;
       quoteFloatArr[i] = 1.0;
       valueOnlyArr[i] = 0;
@@ -1131,6 +1156,7 @@ export class BackrunOverlayGraph {
       pool: poolArr,
       extraResourceOffsets,
       extraResourcePools: Uint32Array.from(extraResourcePoolsList),
+      isProtocol: isProtocolArr,
       hasValue: hasValArr,
       valFloat: valFloatArr,
       quoteFloat: quoteFloatArr,
@@ -1161,6 +1187,7 @@ export class BackrunOverlayGraph {
     const extraResourceOffsets = new Uint32Array(n + 1);
     const extraResourcePoolsList: number[] = [];
     const hasValArr = new Uint8Array(n);
+    const isProtocolArr = new Uint8Array(n);
     const valFloatArr = new Float64Array(n);
     const quoteFloatArr = new Float64Array(n);
     const offsets = new Uint32Array(n * 4 + 1);
@@ -1178,6 +1205,7 @@ export class BackrunOverlayGraph {
       poolArr[i] = primaryPoolId;
       extraResourceOffsets[i] = extraResourcePoolsList.length;
       for (const ep of extraPoolIds) extraResourcePoolsList.push(ep);
+      isProtocolArr[i] = edge.tokenEdge.slotKind === "protocol" ? 1 : 0;
       const base = i * 4;
       if (q) {
         const v = this.computeValuation(edge, q.amountIn, q.amountOut);
@@ -1219,6 +1247,7 @@ export class BackrunOverlayGraph {
       pool: poolArr,
       extraResourceOffsets,
       extraResourcePools: Uint32Array.from(extraResourcePoolsList),
+      isProtocol: isProtocolArr,
       hasValue: hasValArr,
       valFloat: valFloatArr,
       quoteFloat: quoteFloatArr,
@@ -1301,6 +1330,7 @@ export class BackrunOverlayGraph {
     const extraResourceOffsets = new Uint32Array(m + 1);
     const extraResourcePoolsList: number[] = [];
     const hasValArr = new Uint8Array(m);
+    const isProtocolArr = new Uint8Array(m);
     const valFloatArr = new Float64Array(m);
     const quoteFloatArr = new Float64Array(m);
     const valueOnlyArr = new Uint8Array(m);
@@ -1333,6 +1363,7 @@ export class BackrunOverlayGraph {
       if (!isValOnly) {
         for (const ep of extraPoolIds) extraResourcePoolsList.push(ep);
       }
+      isProtocolArr[i] = edge.tokenEdge.slotKind === "protocol" ? 1 : 0;
       valueOnlyArr[i] = isValOnly ? 1 : 0;
       slotOrdersArr[i] = this.slotOrder[slot]!;
       const base = i * 4;
@@ -1377,6 +1408,7 @@ export class BackrunOverlayGraph {
       pool: poolArr,
       extraResourceOffsets,
       extraResourcePools: Uint32Array.from(extraResourcePoolsList),
+      isProtocol: isProtocolArr,
       hasValue: hasValArr,
       valFloat: valFloatArr,
       quoteFloat: quoteFloatArr,
@@ -1531,6 +1563,8 @@ export class BackrunOverlayGraph {
     readonly maxCandidates: number;
     readonly maxResultsCap: number;
     readonly allowRepeatedPools: boolean;
+    readonly allowRepeatedTokens: boolean;
+    readonly allowProtocolRepeats: boolean;
     readonly requireOverlayEdge: boolean;
     readonly requirePassiveEdge: boolean;
     readonly activeByEdgeId: ReadonlyMap<string, unknown>;
@@ -1573,6 +1607,17 @@ export class BackrunOverlayGraph {
       if (!prepared.allowRepeatedPools && this.cycleHasResourceCollision(edgeIds)) {
         rejectedResourceCollisions++;
         return;
+      }
+      if (prepared.allowProtocolRepeats && !prepared.allowRepeatedTokens) {
+        const seedEdges: TokenEdge[] = [];
+        for (const id of edgeIds) {
+          const te = this.edgesById.get(id)?.tokenEdge;
+          if (!te) return;
+          seedEdges.push(te);
+        }
+        if (!protocolRepeatEligible(seedEdges)) {
+          return;
+        }
       }
       const ratio = fastPositiveRatioFloat(num, den);
       dedup.set(key, {
@@ -1622,6 +1667,8 @@ export class BackrunOverlayGraph {
         readonly maxCandidates: number;
         readonly maxResultsCap: number;
         readonly allowRepeatedPools: boolean;
+        readonly allowRepeatedTokens: boolean;
+        readonly allowProtocolRepeats: boolean;
         readonly requireOverlayEdge: boolean;
         readonly requirePassiveEdge: boolean;
         readonly activeByEdgeId: ReadonlyMap<string, unknown>;
@@ -1644,9 +1691,10 @@ export class BackrunOverlayGraph {
     if (options.strictDeadline && Date.now() >= deadlineAtMs) return empty();
     const maxHops = options.maxHops ?? 4;
     const minSpreadBps = options.minSpreadBps ?? 1;
-    const maxPrefixDrawdownBps = options.maxPrefixDrawdownBps ?? 30;
+    const maxPrefixDrawdownBps = options.maxPrefixDrawdownBps ?? 100;
     const allowRepeatedPools = options.allowRepeatedPools ?? false;
     const allowRepeatedTokens = options.allowRepeatedTokens ?? false;
+    const allowProtocolRepeats = (options.allowProtocolRepeats ?? true) && !allowRepeatedTokens;
     const prefixPruningEnabled = options.prefixPruningEnabled ?? true;
     const signalPairsPerSide = options.signalPairsPerSide ?? 12;
     const endpointSignalsPerToken = options.endpointSignalsPerToken ?? 16;
@@ -2246,6 +2294,8 @@ export class BackrunOverlayGraph {
       maxCandidates,
       maxResultsCap,
       allowRepeatedPools,
+      allowRepeatedTokens,
+      allowProtocolRepeats,
       requireOverlayEdge,
       requirePassiveEdge,
       activeByEdgeId,
@@ -2266,6 +2316,7 @@ export class BackrunOverlayGraph {
         maxHops,
         allowRepeatedPools,
         allowRepeatedTokens,
+        allowProtocolRepeats,
         prefixPruningEnabled,
         maxPrefixDrawdownBps,
         hopTokensPerStep: this.hopTokensPerStep,

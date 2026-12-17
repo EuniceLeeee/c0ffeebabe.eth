@@ -205,6 +205,7 @@ struct JointEdge {
     to: u32,
     pool: u32,
     has_value: bool,
+    is_protocol: bool,
     rate_n: WordRange,
     rate_d: WordRange,
     val_n: WordRange,
@@ -524,6 +525,8 @@ struct JointGraph<'a> {
     prefix_reject_bound: f64,
     allow_repeated_pools: bool,
     allow_repeated_tokens: bool,
+    allow_protocol_repeats: bool,
+    token_in_protocol_count: Option<&'a [u32]>,
     prefix_pruning_enabled: bool,
     pools_len: usize,
     tokens_len: usize,
@@ -531,6 +534,13 @@ struct JointGraph<'a> {
 }
 
 impl<'a> JointGraph<'a> {
+    #[inline(always)]
+    fn token_has_in_protocol(&self, tok: u32) -> bool {
+        self.token_in_protocol_count
+            .and_then(|counts| counts.get(tok as usize))
+            .is_some_and(|&c| c > 0)
+    }
+
     #[inline(always)]
     fn extra_resources_of(&self, id: usize) -> &[u32] {
         if self.has_extra_resources && id < self.extra_resources.len() {
@@ -634,9 +644,9 @@ impl HotStats {
 struct WorkerSearchState {
     use_small_pools: bool,
     use_small_sets: bool,
-    used_pools_small: [u32; 8],
+    used_pools_small: [u32; 16],
     used_pools_len: usize,
-    used_tokens_small: [u32; 8],
+    used_tokens_small: [u32; 16],
     used_tokens_len: usize,
     used_pools: Vec<u8>,
     used_tokens: Vec<u8>,
@@ -657,9 +667,9 @@ impl WorkerSearchState {
         Self {
             use_small_pools: true,
             use_small_sets: true,
-            used_pools_small: [0; 8],
+            used_pools_small: [0; 16],
             used_pools_len: 0,
-            used_tokens_small: [0; 8],
+            used_tokens_small: [0; 16],
             used_tokens_len: 0,
             used_pools: Vec::new(),
             used_tokens: Vec::new(),
@@ -802,12 +812,47 @@ impl WorkerSearchState {
     }
 
     #[inline(always)]
+    fn token_count(&self, tok: u32) -> u8 {
+        if self.use_small_sets {
+            let n = self.used_tokens_len;
+            let mut i = 0;
+            let mut count = 0u8;
+            while i < n {
+                if self.used_tokens_small[i] == tok {
+                    count = count.saturating_add(1);
+                }
+                i += 1;
+            }
+            count
+        } else {
+            self.used_tokens[tok as usize]
+        }
+    }
+
+    #[inline(always)]
+    fn has_protocol_entering(&self, graph: &JointGraph<'_>, tok: u32) -> bool {
+        for &id in &self.left {
+            let e = graph.edge(id);
+            if e.is_protocol && e.to == tok {
+                return true;
+            }
+        }
+        for &id in &self.right {
+            let e = graph.edge(id);
+            if e.is_protocol && e.to == tok {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline(always)]
     fn push_token(&mut self, tok: u32) {
         if self.use_small_sets {
             self.used_tokens_small[self.used_tokens_len] = tok;
             self.used_tokens_len += 1;
         } else {
-            self.used_tokens[tok as usize] = 1;
+            self.used_tokens[tok as usize] = self.used_tokens[tok as usize].saturating_add(1);
         }
     }
 
@@ -816,7 +861,7 @@ impl WorkerSearchState {
         if self.use_small_sets {
             self.used_tokens_len -= 1;
         } else {
-            self.used_tokens[tok as usize] = 0;
+            self.used_tokens[tok as usize] = self.used_tokens[tok as usize].saturating_sub(1);
         }
     }
 
@@ -855,8 +900,12 @@ impl WorkerSearchState {
         if self.use_small_sets {
             self.used_tokens_small[0] = sell_from;
             self.used_tokens_small[1] = sell_to;
-            self.used_tokens_small[2] = buy_from;
-            self.used_tokens_len = 3;
+            if buy_from != sell_to {
+                self.used_tokens_small[2] = buy_from;
+                self.used_tokens_len = 3;
+            } else {
+                self.used_tokens_len = 2;
+            }
         } else {
             self.used_tokens[sell_from as usize] = 1;
             self.used_tokens[sell_to as usize] = 1;
@@ -932,6 +981,64 @@ fn exact_prefix_pruned(graph: &JointGraph<'_>, left: &[usize], right: &[usize]) 
     &vn * 10_000u32 < &vd * &graph.prefix_floor
 }
 
+fn is_protocol_repeat_eligible(graph: &JointGraph<'_>, rotated: &[usize]) -> bool {
+    let k = rotated.len();
+    if k == 0 {
+        return false;
+    }
+    let mut has_repeat = false;
+    for i in 0..k {
+        let ti = graph.edge(rotated[i]).from;
+        let mut count = 1u32;
+        for j in (i + 1)..k {
+            if graph.edge(rotated[j]).from == ti {
+                count += 1;
+                has_repeat = true;
+                if count > 2 {
+                    return false;
+                }
+            }
+        }
+    }
+    if !has_repeat {
+        return true;
+    }
+    for i in 1..k {
+        let ti = graph.edge(rotated[i]).from;
+        let mut seen_before = false;
+        for j in 0..i {
+            if graph.edge(rotated[j]).from == ti {
+                seen_before = true;
+                break;
+            }
+        }
+        if seen_before {
+            let entering_id = rotated[i - 1];
+            let entering = graph.edge(entering_id);
+            if !entering.is_protocol {
+                return false;
+            }
+            let ent_extra = graph.extra_resources_of(entering_id);
+            for &prev_id in &rotated[0..(i - 1)] {
+                let prev = graph.edge(prev_id);
+                if prev.pool == entering.pool {
+                    return false;
+                }
+                let prev_extra = graph.extra_resources_of(prev_id);
+                if prev_extra.contains(&entering.pool) || ent_extra.contains(&prev.pool) {
+                    return false;
+                }
+                for &r in ent_extra {
+                    if prev_extra.contains(&r) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 fn emit_cycle<F>(
     graph: &JointGraph<'_>,
     stats: &mut HotStats,
@@ -991,6 +1098,12 @@ where
         state.rotated_buf.clear();
         for offset in 0..path_len {
             state.rotated_buf.push(state.path_buf[(start + offset) % path_len]);
+        }
+        if graph.allow_protocol_repeats
+            && !graph.allow_repeated_tokens
+            && !is_protocol_repeat_eligible(graph, &state.rotated_buf)
+        {
+            continue;
         }
         let key = RouteKey::from_slice(&state.rotated_buf);
         if state.emitted.contains(&key) {
@@ -1086,16 +1199,59 @@ where
         }
     }
     stats.joint_states += 1;
+    let mut bumped_meeting_token: Option<u32> = None;
     if left_token == right_token {
         emit_cycle(graph, stats, state, cancelled, emit)?;
         if !graph.allow_repeated_tokens {
-            return Ok(());
+            if !graph.allow_protocol_repeats
+                || !graph.token_has_in_protocol(left_token as u32)
+                || state.token_count(left_token as u32) >= 2
+            {
+                return Ok(());
+            }
+            bumped_meeting_token = Some(left_token as u32);
         }
     }
     if stats.deadline_hit || hops >= graph.max_hops {
         return Ok(());
     }
+    if let Some(tok) = bumped_meeting_token {
+        state.push_token(tok);
+    }
+    let expand_res = visit_expand(
+        graph,
+        stats,
+        state,
+        cancelled,
+        left_token,
+        right_token,
+        hops,
+        val_float,
+        val_exact,
+        emit,
+    );
+    if let Some(tok) = bumped_meeting_token {
+        state.pop_token(tok);
+    }
+    expand_res
+}
 
+#[allow(clippy::too_many_arguments)]
+fn visit_expand<F>(
+    graph: &JointGraph<'_>,
+    stats: &mut HotStats,
+    state: &mut WorkerSearchState,
+    cancelled: Option<&AtomicBool>,
+    left_token: usize,
+    right_token: usize,
+    hops: usize,
+    val_float: f64,
+    val_exact: bool,
+    emit: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
+{
     if hops + 1 == graph.max_hops {
         let allow_repeated_pools = graph.allow_repeated_pools;
         for reverse in [false, true] {
@@ -1173,6 +1329,7 @@ where
 
     let allow_repeated_pools = graph.allow_repeated_pools;
     let allow_repeated_tokens = graph.allow_repeated_tokens;
+    let allow_protocol_repeats = graph.allow_protocol_repeats;
     for reverse in [false, true] {
         if stats.deadline_hit {
             return Ok(());
@@ -1197,8 +1354,37 @@ where
             }
             let next_u32 = step.next_tok;
             let closes = next_u32 == target_tok;
-            if !allow_repeated_tokens && !closes && state.has_token(next_u32) {
-                continue;
+            if !allow_repeated_tokens {
+                if !allow_protocol_repeats {
+                    if !closes && state.has_token(next_u32) {
+                        continue;
+                    }
+                } else {
+                    if reverse
+                        && state.token_count(right_token as u32) >= 2
+                        && !graph.edge(id).is_protocol
+                        && !state.has_protocol_entering(graph, right_token as u32)
+                    {
+                        continue;
+                    }
+                    if !closes {
+                        let cnt = state.token_count(next_u32);
+                        if cnt >= 2 {
+                            continue;
+                        }
+                        if cnt == 1 {
+                            if !graph.token_has_in_protocol(next_u32) {
+                                continue;
+                            }
+                            if !reverse
+                                && !graph.edge(id).is_protocol
+                                && !state.has_protocol_entering(graph, next_u32)
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
             if reverse {
                 state.right.push(id);
@@ -1952,6 +2138,7 @@ struct CompactJointSlices<'a> {
     memory_limit_bytes: f64,
     extra_resource_offsets: Option<&'a [u32]>,
     extra_resource_pools: Option<&'a [u32]>,
+    is_protocol: Option<&'a [u8]>,
 }
 
 pub(super) struct CompactJointOverlaySlices<'a> {
@@ -1969,6 +2156,7 @@ pub(super) struct CompactJointOverlaySlices<'a> {
     pub(super) max_hops: f64,
     pub(super) allow_repeated_pools: bool,
     pub(super) allow_repeated_tokens: bool,
+    pub(super) allow_protocol_repeats: bool,
     pub(super) prefix_pruning_enabled: bool,
     pub(super) max_prefix_drawdown_bps: f64,
     pub(super) hop_tokens_per_step: f64,
@@ -2022,6 +2210,7 @@ struct CompactJointDeltaSlices<'a> {
     slots_len: Option<u32>,
     extra_resource_offsets: Option<&'a [u32]>,
     extra_resource_pools: Option<&'a [u32]>,
+    is_protocol: Option<&'a [u8]>,
 }
 
 fn parse_extra_resources(
@@ -2184,6 +2373,7 @@ where
             memory_limit_bytes: input.memory_limit_bytes,
             extra_resource_offsets: input.extra_resource_offsets.as_ref().map(|a| a.as_ref()),
             extra_resource_pools: input.extra_resource_pools.as_ref().map(|a| a.as_ref()),
+            is_protocol: input.is_protocol.as_ref().map(|a| a.as_ref()),
         },
         emit,
     )
@@ -2281,11 +2471,13 @@ where
         let has_value = has_value_slice[i] != 0;
         let vf = if has_value { val_float_slice[i] } else { 1.0 };
         let qf = quote_float_slice[i];
+        let is_protocol = input.is_protocol.is_some_and(|s| s.get(i).copied().unwrap_or(0) != 0);
         edges.push(JointEdge {
             from,
             to,
             pool,
             has_value,
+            is_protocol,
             rate_n: WordRange { start: o0, end: o1 },
             rate_d: WordRange { start: o1, end: o2 },
             val_n: WordRange { start: o2, end: o3 },
@@ -2380,6 +2572,8 @@ where
         prefix_reject_bound: prefix_floor_float * 0.999999,
         allow_repeated_pools: input.allow_repeated_pools,
         allow_repeated_tokens,
+        allow_protocol_repeats: false,
+        token_in_protocol_count: None,
         prefix_pruning_enabled: input.prefix_pruning_enabled,
         pools_len,
         tokens_len,
@@ -2478,6 +2672,7 @@ where
             to,
             pool,
             has_value,
+            is_protocol: false,
             rate_n,
             rate_d,
             val_n,
@@ -2584,6 +2779,8 @@ where
         prefix_reject_bound: prefix_floor_float * 0.999999,
         allow_repeated_pools: input.allow_repeated_pools,
         allow_repeated_tokens,
+        allow_protocol_repeats: false,
+        token_in_protocol_count: None,
         prefix_pruning_enabled: input.prefix_pruning_enabled,
         pools_len,
         tokens_len,
@@ -2610,6 +2807,7 @@ fn empty_joint_edge() -> JointEdge {
         to: 0,
         pool: 0,
         has_value: false,
+        is_protocol: false,
         rate_n: WordRange { start: 0, end: 0 },
         rate_d: WordRange { start: 0, end: 0 },
         val_n: WordRange { start: 0, end: 0 },
@@ -2668,6 +2866,7 @@ pub(super) struct JointSessionState {
     hop_tokens_per_step: usize,
     all_out: Vec<Vec<u32>>,
     all_in: Vec<Vec<u32>>,
+    token_in_protocol_count: Vec<u32>,
     sel_out: Vec<Vec<u32>>,
     sel_in: Vec<Vec<u32>>,
     forward_selected: Vec<bool>,
@@ -2699,6 +2898,7 @@ impl JointSessionState {
             hop_tokens_per_step: 0,
             all_out: Vec::new(),
             all_in: Vec::new(),
+            token_in_protocol_count: Vec::new(),
             sel_out: Vec::new(),
             sel_in: Vec::new(),
             forward_selected: Vec::new(),
@@ -3002,6 +3202,8 @@ impl JointSessionState {
             prefix_reject_bound: prefix_floor_float * 0.999999,
             allow_repeated_pools,
             allow_repeated_tokens,
+            allow_protocol_repeats: false,
+            token_in_protocol_count: Some(&self.token_in_protocol_count),
             prefix_pruning_enabled,
             pools_len: self.pools_len,
             tokens_len,
@@ -3055,6 +3257,7 @@ impl JointSessionState {
                 memory_limit_bytes: input.memory_limit_bytes,
                 extra_resource_offsets: input.extra_resource_offsets.as_ref().map(|a| a.as_ref()),
                 extra_resource_pools: input.extra_resource_pools.as_ref().map(|a| a.as_ref()),
+                is_protocol: input.is_protocol.as_ref().map(|a| a.as_ref()),
             },
             emit,
         )
@@ -3149,11 +3352,13 @@ impl JointSessionState {
             let has_value = has_value_slice[i] != 0;
             let vf = if has_value { val_float_slice[i] } else { 1.0 };
             let qf = quote_float_slice[i];
+            let is_protocol = input.is_protocol.is_some_and(|s| s.get(i).copied().unwrap_or(0) != 0);
             let edge = JointEdge {
                 from,
                 to,
                 pool,
                 has_value,
+                is_protocol,
                 rate_n: WordRange { start: o0, end: o1 },
                 rate_d: WordRange { start: o1, end: o2 },
                 val_n: WordRange { start: o2, end: o3 },
@@ -3190,9 +3395,14 @@ impl JointSessionState {
         self.all_out.resize_with(tokens_len, Vec::new);
         self.all_in.clear();
         self.all_in.resize_with(tokens_len, Vec::new);
+        self.token_in_protocol_count.clear();
+        self.token_in_protocol_count.resize(tokens_len, 0);
         for (id, e) in self.edges.iter().enumerate() {
             self.all_out[e.from as usize].push(id as u32);
             self.all_in[e.to as usize].push(id as u32);
+            if e.is_protocol {
+                self.token_in_protocol_count[e.to as usize] += 1;
+            }
         }
 
         let (forward_selected, reverse_selected, fwd_count, rev_count) = select_top_hop_tokens(
@@ -3291,6 +3501,7 @@ impl JointSessionState {
                 slots_len: delta.slots_len,
                 extra_resource_offsets: delta.extra_resource_offsets.as_ref().map(|a| a.as_ref()),
                 extra_resource_pools: delta.extra_resource_pools.as_ref().map(|a| a.as_ref()),
+                is_protocol: delta.is_protocol.as_ref().map(|a| a.as_ref()),
             },
             emit,
         )
@@ -3430,6 +3641,7 @@ impl JointSessionState {
             self.token_names.extend(delta.new_token_names);
             self.all_out.resize_with(new_tokens_len, Vec::new);
             self.all_in.resize_with(new_tokens_len, Vec::new);
+            self.token_in_protocol_count.resize(new_tokens_len, 0);
             self.sel_out.resize_with(new_tokens_len, Vec::new);
             self.sel_in.resize_with(new_tokens_len, Vec::new);
             self.stamp.resize(new_tokens_len, 0);
@@ -3462,6 +3674,10 @@ impl JointSessionState {
                 self.extra_non_empty_slots -= 1;
             }
             let old = self.edges[idx];
+            if old.is_protocol {
+                self.token_in_protocol_count[old.to as usize] =
+                    self.token_in_protocol_count[old.to as usize].saturating_sub(1);
+            }
             self.live_words = self.live_words.saturating_sub(edge_word_len(&old));
             sorted_remove_by_order(&mut self.all_out[old.from as usize], r, &self.slot_order);
             sorted_remove_by_order(&mut self.all_in[old.to as usize], r, &self.slot_order);
@@ -3526,12 +3742,24 @@ impl JointSessionState {
             let to = to_slice[i];
             let pool = pool_slice[i];
             let qf = quote_float_slice[i];
+            let is_protocol = match delta.is_protocol {
+                Some(s) => s.get(i).copied().unwrap_or(0) != 0,
+                None => if was_active { old.is_protocol } else { false },
+            };
+            if was_active && old.is_protocol {
+                self.token_in_protocol_count[old.to as usize] =
+                    self.token_in_protocol_count[old.to as usize].saturating_sub(1);
+            }
+            if is_protocol {
+                self.token_in_protocol_count[to as usize] += 1;
+            }
 
             let next = JointEdge {
                 from,
                 to,
                 pool,
                 has_value,
+                is_protocol,
                 rate_n: WordRange { start: o0, end: o1 },
                 rate_d: WordRange { start: o1, end: o2 },
                 val_n: WordRange { start: o2, end: o3 },
@@ -3843,6 +4071,7 @@ impl JointSessionState {
                 max_hops: overlay.max_hops,
                 allow_repeated_pools: overlay.allow_repeated_pools,
                 allow_repeated_tokens: overlay.allow_repeated_tokens,
+                allow_protocol_repeats: overlay.allow_protocol_repeats.unwrap_or(false),
                 prefix_pruning_enabled: overlay.prefix_pruning_enabled,
                 max_prefix_drawdown_bps: overlay.max_prefix_drawdown_bps,
                 hop_tokens_per_step: overlay.hop_tokens_per_step,
@@ -3949,6 +4178,7 @@ impl JointSessionState {
                     to: prev.to,
                     pool: prev.pool,
                     has_value,
+                    is_protocol: prev.is_protocol,
                     rate_n: WordRange { start: o0, end: o1 },
                     rate_d: WordRange { start: o1, end: o2 },
                     val_n: WordRange { start: o2, end: o3 },
@@ -4108,6 +4338,8 @@ impl JointSessionState {
             prefix_reject_bound: prefix_floor_float * 0.999999,
             allow_repeated_pools: overlay.allow_repeated_pools,
             allow_repeated_tokens,
+            allow_protocol_repeats: overlay.allow_protocol_repeats,
+            token_in_protocol_count: Some(&self.token_in_protocol_count),
             prefix_pruning_enabled: overlay.prefix_pruning_enabled,
             pools_len: self.pools_len,
             tokens_len,
@@ -4422,6 +4654,7 @@ mod tests {
                 memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
                 extra_resource_offsets: None,
                 extra_resource_pools: None,
+                is_protocol: None,
             }
         }
     }
@@ -4548,6 +4781,7 @@ mod tests {
                 slots_len: None,
                 extra_resource_offsets: None,
                 extra_resource_pools: None,
+                is_protocol: None,
             };
 
             let owned_exp = OwnedCompact::new(&edges, &tokens, 12, &sigs, &funding, hop, 1);
@@ -4694,6 +4928,7 @@ mod tests {
             slots_len: Some(9),
             extra_resource_offsets: None,
             extra_resource_pools: None,
+            is_protocol: None,
         };
         let mut actual = Vec::new();
         let act_stats = session
@@ -4763,6 +4998,7 @@ mod tests {
             slots_len: None,
             extra_resource_offsets: None,
             extra_resource_pools: None,
+            is_protocol: None,
         };
         let mut actual2 = Vec::new();
         let act_stats2 = session
@@ -4844,6 +5080,7 @@ mod tests {
                 max_hops: 4.0,
                 allow_repeated_pools: false,
                 allow_repeated_tokens: true,
+                allow_protocol_repeats: false,
                 prefix_pruning_enabled: true,
                 max_prefix_drawdown_bps: 100.0,
                 hop_tokens_per_step: 2.0,
@@ -4888,6 +5125,7 @@ mod tests {
                     max_hops: 4.0,
                     allow_repeated_pools: false,
                     allow_repeated_tokens: true,
+                    allow_protocol_repeats: false,
                     prefix_pruning_enabled: true,
                     max_prefix_drawdown_bps: 100.0,
                     hop_tokens_per_step: 2.0,
@@ -4981,6 +5219,7 @@ mod tests {
                     max_hops: 4.0,
                     allow_repeated_pools: false,
                     allow_repeated_tokens: true,
+                    allow_protocol_repeats: false,
                     prefix_pruning_enabled: true,
                     max_prefix_drawdown_bps: 2000.0,
                     hop_tokens_per_step: 0.0,
@@ -5053,6 +5292,7 @@ mod tests {
                     max_hops: 4.0,
                     allow_repeated_pools: false,
                     allow_repeated_tokens: false,
+                    allow_protocol_repeats: false,
                     prefix_pruning_enabled: true,
                     max_prefix_drawdown_bps: 2000.0,
                     hop_tokens_per_step: 0.0,
@@ -5093,6 +5333,7 @@ mod tests {
                     max_hops: 4.0,
                     allow_repeated_pools: false,
                     allow_repeated_tokens: false,
+                    allow_protocol_repeats: false,
                     prefix_pruning_enabled: true,
                     max_prefix_drawdown_bps: 2000.0,
                     hop_tokens_per_step: 0.0,
@@ -5180,6 +5421,7 @@ mod tests {
                     max_hops: 4.0,
                     allow_repeated_pools: false,
                     allow_repeated_tokens: false,
+                    allow_protocol_repeats: false,
                     prefix_pruning_enabled: true,
                     max_prefix_drawdown_bps: 2000.0,
                     hop_tokens_per_step: 0.0,
@@ -5224,6 +5466,7 @@ mod tests {
                         max_hops: 4.0,
                         allow_repeated_pools: false,
                         allow_repeated_tokens: false,
+                        allow_protocol_repeats: false,
                         prefix_pruning_enabled: true,
                         max_prefix_drawdown_bps: 2000.0,
                         hop_tokens_per_step: 0.0,
@@ -5243,5 +5486,168 @@ mod tests {
                 .unwrap();
             assert_eq!(dual_role_cycles, vec![vec![0usize, 33]]);
         }
+    }
+
+    #[test]
+    fn allow_protocol_repeats_admits_6hop_protocol_reentry_and_rejects_swap_repeats_before_cap() {
+        // 6-hop figure-8 modeled after 26640825#76:
+        // Tokens: 0(WETH), 1(USDC), 2(TOK_A), 3(TOK_B), 4(sUSDC), 5(TOK_C)
+        // Valid 6-hop protocol-reentry cycle (re-enters USDC via protocol redeem edge 4):
+        //   0: WETH -> USDC (pool 0, swap, 1.00)
+        //   1: USDC -> TOK_A (pool 1, swap, 1.00)
+        //   2: TOK_A -> TOK_B (pool 2, swap, overlay 1.08)
+        //   3: TOK_B -> sUSDC (pool 3, swap, 1.00)
+        //   4: sUSDC -> USDC (pool 4, PROTOCOL, 1.00)
+        //   5: USDC -> WETH (pool 5, swap, 1.00)
+        // Invalid higher-spread swap-only repeated-USDC cycle (must NEVER evict the valid cycle under max_results=1):
+        //   6: TOK_B -> TOK_C (pool 6, swap, 1.25)
+        //   7: TOK_C -> USDC (pool 7, SWAP — NOT protocol!, 1.25)
+        //   8: WETH -> USDC (pool 8, swap, 1.00, alternate entry)
+        let tokens = ["WETH", "USDC", "TOK_A", "TOK_B", "sUSDC", "TOK_C"];
+        let base_edges = vec![
+            (0u32, 1u32, 0u32, 100u32, 100u32, Some((100u32, 100u32))), // 0: WETH->USDC
+            (1, 2, 1, 100, 100, Some((100, 100))),                      // 1: USDC->A
+            (2, 3, 2, 95, 100, Some((95, 100))),                        // 2: A->B (victim overlay -> 108/100)
+            (3, 4, 3, 100, 100, Some((100, 100))),                      // 3: B->sUSDC
+            (4, 1, 4, 100, 100, Some((100, 100))),                      // 4: sUSDC->USDC (PROTOCOL)
+            (1, 0, 5, 100, 100, Some((100, 100))),                      // 5: USDC->WETH
+            (3, 5, 6, 125, 100, Some((125, 100))),                      // 6: B->C (swap, higher spread)
+            (5, 1, 7, 125, 100, Some((125, 100))),                      // 7: C->USDC (SWAP, invalid repeat!)
+        ];
+        let is_proto = [0u8, 0, 0, 0, 1, 0, 0, 0];
+        let funding = [0u32]; // WETH only
+        let sigs = [(1u32, 2u32), (2, 3), (2, 6)];
+        let owned = OwnedCompact::new(&base_edges, &tokens, 8, &sigs, &funding, 0.0, 1);
+        let mut init_slices = owned.as_slices();
+        init_slices.is_protocol = Some(&is_proto);
+
+        let mut session = JointSessionState::new();
+        session
+            .reset_and_enumerate_slices(init_slices, |_, _, _| Ok(()))
+            .unwrap();
+
+        let (ov_words, ov_offsets) = pack_u32_words(&[(108, 100, Some((108, 100)))]);
+        let sig_buys: Vec<u32> = sigs.iter().map(|s| s.0).collect();
+        let sig_sells: Vec<u32> = sigs.iter().map(|s| s.1).collect();
+
+        // 1. With allow_protocol_repeats=false, 6-hop repeated-USDC cycle is pruned.
+        let mut without_proto = Vec::new();
+        session
+            .enumerate_with_overlay_slices(
+                CompactJointOverlaySlices {
+                    indices: &[2],
+                    has_value: &[1],
+                    val_float: &[1.08],
+                    quote_float: &[1.08],
+                    bigint_words: &ov_words,
+                    bigint_offsets: &ov_offsets,
+                    signal_buys: &sig_buys,
+                    signal_sells: &sig_sells,
+                    funding_tokens: &funding,
+                    funding_empty: false,
+                    min_spread_bps: 10.0,
+                    max_hops: 6.0,
+                    allow_repeated_pools: false,
+                    allow_repeated_tokens: false,
+                    allow_protocol_repeats: false,
+                    prefix_pruning_enabled: true,
+                    max_prefix_drawdown_bps: 100.0,
+                    hop_tokens_per_step: 0.0,
+                    deadline_at_ms: f64::INFINITY,
+                    threads: 1,
+                    memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
+                    max_results: Some(1),
+                    require_overlay_edge: true,
+                    overlay_role_mask: None,
+                    required_role_mask: 0,
+                },
+                |path, _, _| {
+                    without_proto.push(path.to_vec());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(without_proto.is_empty(), "expected 0 cycles without allow_protocol_repeats, got {:?}", without_proto);
+
+        // 2. With allow_protocol_repeats=true and max_results=1, ONLY the valid protocol-reentry
+        //    6-hop cycle [0, 1, 2, 3, 4, 5] is admitted — the higher-spread swap-repeat [0, 1, 2, 6, 7, 5]
+        //    is rejected inline BEFORE best_by_pool_set and cannot evict it!
+        let mut with_proto = Vec::new();
+        session
+            .enumerate_with_overlay_slices(
+                CompactJointOverlaySlices {
+                    indices: &[2],
+                    has_value: &[1],
+                    val_float: &[1.08],
+                    quote_float: &[1.08],
+                    bigint_words: &ov_words,
+                    bigint_offsets: &ov_offsets,
+                    signal_buys: &sig_buys,
+                    signal_sells: &sig_sells,
+                    funding_tokens: &funding,
+                    funding_empty: false,
+                    min_spread_bps: 10.0,
+                    max_hops: 6.0,
+                    allow_repeated_pools: false,
+                    allow_repeated_tokens: false,
+                    allow_protocol_repeats: true,
+                    prefix_pruning_enabled: true,
+                    max_prefix_drawdown_bps: 100.0,
+                    hop_tokens_per_step: 0.0,
+                    deadline_at_ms: f64::INFINITY,
+                    threads: 1,
+                    memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
+                    max_results: Some(1),
+                    require_overlay_edge: true,
+                    overlay_role_mask: None,
+                    required_role_mask: 0,
+                },
+                |path, _, _| {
+                    with_proto.push(path.to_vec());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(with_proto, vec![vec![0usize, 1, 2, 3, 4, 5]]);
+
+        // 3. Also verify finding the same 6-hop figure-8 when seeded from the closed 2-hop anchor (buy=5, sell=0)
+        //    where left_token == right_token == USDC at hops=2!
+        let mut from_meeting_anchor = Vec::new();
+        session
+            .enumerate_with_overlay_slices(
+                CompactJointOverlaySlices {
+                    indices: &[2],
+                    has_value: &[1],
+                    val_float: &[1.08],
+                    quote_float: &[1.08],
+                    bigint_words: &ov_words,
+                    bigint_offsets: &ov_offsets,
+                    signal_buys: &[5u32],
+                    signal_sells: &[0u32],
+                    funding_tokens: &funding,
+                    funding_empty: false,
+                    min_spread_bps: 10.0,
+                    max_hops: 6.0,
+                    allow_repeated_pools: false,
+                    allow_repeated_tokens: false,
+                    allow_protocol_repeats: true,
+                    prefix_pruning_enabled: true,
+                    max_prefix_drawdown_bps: 100.0,
+                    hop_tokens_per_step: 0.0,
+                    deadline_at_ms: f64::INFINITY,
+                    threads: 1,
+                    memory_limit_bytes: 512.0 * 1024.0 * 1024.0,
+                    max_results: Some(4),
+                    require_overlay_edge: true,
+                    overlay_role_mask: None,
+                    required_role_mask: 0,
+                },
+                |path, _, _| {
+                    from_meeting_anchor.push(path.to_vec());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(from_meeting_anchor, vec![vec![0usize, 1, 2, 3, 4, 5]]);
     }
 }

@@ -34,6 +34,7 @@ import {
 import {
   buildPublicMempoolTouchAddressSet,
   IndirectCallerTracker,
+  isAlchemyWsEndpoint,
   normalizePublicPendingTx,
   PublicMempoolAdmissionFilter,
   PublicMempoolWsCollector,
@@ -178,7 +179,9 @@ interface GraphItem {
     readonly tokenIn: string;
     readonly tokenOut: string;
     readonly leavesStandingPosition: boolean;
-    readonly slotKind?: "swap" | "lend";
+    readonly slotKind?: "swap" | "lend" | "protocol";
+    readonly protocolAction?: "redeem" | "convert" | "withdraw";
+    readonly stateResourceKey?: string;
     readonly resources?: readonly string[];
   };
   readonly quote?: { readonly amountIn: bigint; readonly amountOut: bigint };
@@ -189,6 +192,7 @@ const MISSING_CREDIT_MARKER = "/nonexistent/backrun-test/.credit-live";
 
 function testTokenEdge(item: GraphItem): TokenEdge {
   const slotKind = item.edge.slotKind ?? "swap";
+  const protocolAction = item.edge.protocolAction ?? (slotKind === "protocol" ? "redeem" : undefined);
   return {
     adapterId: `test:${item.edge.selector ?? "swap"}`,
     target: item.edge.poolAddress,
@@ -197,8 +201,10 @@ function testTokenEdge(item: GraphItem): TokenEdge {
     tokenOut: item.edge.tokenOut,
     canonicalEdgeId: item.edge.edgeId,
     slotKind,
+    ...(protocolAction ? { protocolAction } : {}),
+    ...(item.edge.stateResourceKey ? { stateResourceKey: item.edge.stateResourceKey } : {}),
     ...(item.edge.resources ? { stateResourceKeys: item.edge.resources } : {}),
-    ...deriveEdgeTaxonomy(slotKind),
+    ...deriveEdgeTaxonomy(slotKind, protocolAction),
   } as unknown as TokenEdge;
 }
 
@@ -5196,4 +5202,332 @@ test("mixed logs and verified cold calls prepare the standby leg under the depen
   assert.ok(report.impact?.rawTouchedAddresses?.includes(ROUTER_TO.toLowerCase()));
   assert.equal(graph.getQuote(cold), undefined);
   assert.equal(report.round2Funnel?.capped, 4);
+});
+
+test("BackrunOverlayGraph 6-hop pruning aligns with BlockScan: 100bps drawdown, multi-coin LP extra_touches split, and inline protocol repeats", () => {
+  const E18 = 10n ** 18n;
+  const TOK_A = "0x1000000000000000000000000000000000000001";
+  const TOK_B = "0x1000000000000000000000000000000000000002";
+  const TOK_C = "0x1000000000000000000000000000000000000003";
+  const S_USDC = "0x1000000000000000000000000000000000000004";
+  const TOK_D = "0x1000000000000000000000000000000000000005";
+  const P1 = "0x2000000000000000000000000000000000000001";
+  const P2 = "0x2000000000000000000000000000000000000002";
+  const P3 = "0x2000000000000000000000000000000000000003";
+  const P4 = "0x2000000000000000000000000000000000000004";
+  const P5 = "0x2000000000000000000000000000000000000005";
+  const P6 = "0x2000000000000000000000000000000000000006";
+  const P7 = "0x2000000000000000000000000000000000000007";
+  const P8 = "0x2000000000000000000000000000000000000008";
+
+  // 1. 6-hop where BOTH directions from the victim signal dip to -40 bps before recovering (+39 bps total):
+  //    pruned under old 30 bps default, admitted under new 100 bps default.
+  {
+    const M1 = "0x2100000000000000000000000000000000000001";
+    const M2 = "0x2100000000000000000000000000000000000002";
+    const M3 = "0x2100000000000000000000000000000000000003";
+    const M4 = "0x2100000000000000000000000000000000000004";
+    const M5 = "0x2100000000000000000000000000000000000005";
+    const graph = overlayGraph([
+      { edge: { edgeId: "h1", poolAddress: P1, instanceKey: P1, tokenIn: WETH, tokenOut: USDC, leavesStandingPosition: false }, quote: { amountIn: E18, amountOut: (E18 * 9_940n) / 10_000n } }, // -60 bps
+      { edge: { edgeId: "h2", poolAddress: P2, instanceKey: P2, tokenIn: USDC, tokenOut: TOK_A, leavesStandingPosition: false }, quote: { amountIn: E18, amountOut: (E18 * 9_900n) / 10_000n } }, // victim -> +10 bps
+      { edge: { edgeId: "h3", poolAddress: P3, instanceKey: P3, tokenIn: TOK_A, tokenOut: TOK_B, leavesStandingPosition: false }, quote: { amountIn: E18, amountOut: (E18 * 10_010n) / 10_000n } }, // +10 bps
+      { edge: { edgeId: "h4", poolAddress: P4, instanceKey: P4, tokenIn: TOK_B, tokenOut: TOK_C, leavesStandingPosition: false }, quote: { amountIn: E18, amountOut: (E18 * 9_940n) / 10_000n } }, // -60 bps
+      { edge: { edgeId: "h5", poolAddress: P5, instanceKey: P5, tokenIn: TOK_C, tokenOut: TOK_D, leavesStandingPosition: false }, quote: { amountIn: E18, amountOut: (E18 * 10_070n) / 10_000n } }, // +70 bps
+      { edge: { edgeId: "h6", poolAddress: P6, instanceKey: P6, tokenIn: TOK_D, tokenOut: WETH, leavesStandingPosition: false }, quote: { amountIn: E18, amountOut: (E18 * 10_070n) / 10_000n } }, // +70 bps
+      // 1-hop 1:1 marks to WETH (no reverse WETH->tok so no spurious shorter cycles)
+      { edge: { edgeId: "ref-usdc", poolAddress: M1, instanceKey: M1, tokenIn: USDC, tokenOut: WETH, leavesStandingPosition: false }, quote: { amountIn: E18, amountOut: E18 } },
+      { edge: { edgeId: "ref-a", poolAddress: M2, instanceKey: M2, tokenIn: TOK_A, tokenOut: WETH, leavesStandingPosition: false }, quote: { amountIn: E18, amountOut: E18 } },
+      { edge: { edgeId: "ref-b", poolAddress: M3, instanceKey: M3, tokenIn: TOK_B, tokenOut: WETH, leavesStandingPosition: false }, quote: { amountIn: E18, amountOut: E18 } },
+      { edge: { edgeId: "ref-c", poolAddress: M4, instanceKey: M4, tokenIn: TOK_C, tokenOut: WETH, leavesStandingPosition: false }, quote: { amountIn: E18, amountOut: E18 } },
+      { edge: { edgeId: "ref-d", poolAddress: M5, instanceKey: M5, tokenIn: TOK_D, tokenOut: WETH, leavesStandingPosition: false }, quote: { amountIn: E18, amountOut: E18 } },
+    ]);
+    const strict30 = graph.enumerateWithPostVictimOverlay(
+      [{ edgeId: "h2", amountIn: E18, amountOut: (E18 * 10_010n) / 10_000n }],
+      { maxHops: 6, minSpreadBps: 10, maxPrefixDrawdownBps: 30 },
+    );
+    const default100 = graph.enumerateWithPostVictimOverlay(
+      [{ edgeId: "h2", amountIn: E18, amountOut: (E18 * 10_010n) / 10_000n }],
+      { maxHops: 6, minSpreadBps: 10 },
+    );
+    assert(
+      !strict30.candidates.some((c) => c.edgeIds.join("->") === "h1->h2->h3->h4->h5->h6"),
+      "old 30bps drawdown must prune the -40bps prefix branch",
+    );
+    assert(
+      default100.candidates.some((c) => c.edgeIds.join("->") === "h1->h2->h3->h4->h5->h6"),
+      `default 100bps drawdown must admit 6-hop branch, got: ${JSON.stringify(default100.candidates.map((c) => c.edgeIds))}`,
+    );
+  }
+
+  // 2. 6-hop protocol-edge token re-entry (WETH->USDC->TOK_A->TOK_B->sUSDC -(protocol)-> USDC->WETH)
+  //    while rejecting higher-spread swap-only repeated-USDC cycle BEFORE Rust maxResults cap.
+  {
+    const graph = overlayGraph([
+      { edge: { edgeId: "p-e0", poolAddress: P1, instanceKey: P1, tokenIn: WETH, tokenOut: USDC, leavesStandingPosition: false }, quote: { amountIn: E18, amountOut: E18 } },
+      { edge: { edgeId: "p-e1", poolAddress: P2, instanceKey: P2, tokenIn: USDC, tokenOut: TOK_A, leavesStandingPosition: false }, quote: { amountIn: E18, amountOut: E18 } },
+      { edge: { edgeId: "p-e2", poolAddress: P3, instanceKey: P3, tokenIn: TOK_A, tokenOut: TOK_B, leavesStandingPosition: false }, quote: { amountIn: E18, amountOut: (E18 * 95n) / 100n } },
+      { edge: { edgeId: "p-e3", poolAddress: P4, instanceKey: P4, tokenIn: TOK_B, tokenOut: S_USDC, leavesStandingPosition: false }, quote: { amountIn: E18, amountOut: E18 } },
+      { edge: { edgeId: "p-e4", poolAddress: P5, instanceKey: P5, tokenIn: S_USDC, tokenOut: USDC, leavesStandingPosition: false, slotKind: "protocol" }, quote: { amountIn: E18, amountOut: E18 } },
+      { edge: { edgeId: "p-e5", poolAddress: P6, instanceKey: P6, tokenIn: USDC, tokenOut: WETH, leavesStandingPosition: false }, quote: { amountIn: E18, amountOut: E18 } },
+      // Invalid swap-only higher-spread repeat on USDC: TOK_B -> TOK_C -> USDC
+      { edge: { edgeId: "bad-e6", poolAddress: P7, instanceKey: P7, tokenIn: TOK_B, tokenOut: TOK_C, leavesStandingPosition: false }, quote: { amountIn: E18, amountOut: (E18 * 125n) / 100n } },
+      { edge: { edgeId: "bad-e7", poolAddress: P8, instanceKey: P8, tokenIn: TOK_C, tokenOut: USDC, leavesStandingPosition: false }, quote: { amountIn: E18, amountOut: (E18 * 125n) / 100n } },
+      // Reference mark for TOK_A (4 hops from WETH without a direct mark)
+      { edge: { edgeId: "ref-pa", poolAddress: "0x2200000000000000000000000000000000000001", instanceKey: "0x2200000000000000000000000000000000000001", tokenIn: TOK_A, tokenOut: WETH, leavesStandingPosition: false }, quote: { amountIn: E18, amountOut: E18 } },
+    ]);
+    const disabled = graph.enumerateWithPostVictimOverlay(
+      [{ edgeId: "p-e2", amountIn: E18, amountOut: (E18 * 108n) / 100n }],
+      { maxHops: 6, minSpreadBps: 10, allowProtocolRepeats: false },
+    );
+    assert.equal(disabled.candidates.length, 0, "allowProtocolRepeats=false must block USDC re-entry");
+
+    const enabled = graph.enumerateWithPostVictimOverlay(
+      [{ edgeId: "p-e2", amountIn: E18, amountOut: (E18 * 108n) / 100n }],
+      { maxHops: 6, minSpreadBps: 10, maxCandidates: 1 },
+    );
+    assert.deepEqual(
+      enabled.candidates.map((c) => c.edgeIds.join("->")),
+      ["p-e0->p-e1->p-e2->p-e3->p-e4->p-e5"],
+      "default allowProtocolRepeats=true must find protocol re-entry and reject swap-only repeat",
+    );
+  }
+
+  // 3. Multi-coin LP pool where add_liquidity carries extra stateResourceKeys (differing from burn's resources).
+  {
+    const curvePool = "0x3000000000000000000000000000000000000001";
+    const extraController = "0x3000000000000000000000000000000000000099";
+    const curveLp = "0x3000000000000000000000000000000000000002";
+    const frxEth = "0x3000000000000000000000000000000000000003";
+    const primaryRes = `pool:${curvePool}`;
+    const extraRes = `pool:${extraController}`;
+    const graph = overlayGraph([
+      {
+        edge: {
+          edgeId: "lp-mint-weth", selector: "0x0b4c7e4d", poolAddress: curvePool, instanceKey: curvePool,
+          stateResourceKey: primaryRes, resources: [primaryRes, extraRes],
+          tokenIn: WETH, tokenOut: curveLp, leavesStandingPosition: false, slotKind: "protocol",
+        },
+        quote: { amountIn: E18, amountOut: E18 },
+      },
+      {
+        edge: {
+          edgeId: "lp-mint-frx", selector: "0x0b4c7e4d", poolAddress: curvePool, instanceKey: curvePool,
+          stateResourceKey: primaryRes, resources: [primaryRes, extraRes],
+          tokenIn: frxEth, tokenOut: curveLp, leavesStandingPosition: false, slotKind: "protocol",
+        },
+        quote: { amountIn: E18, amountOut: E18 },
+      },
+      {
+        edge: {
+          edgeId: "lp-burn-frx", selector: "0xf1dc3cc9", poolAddress: curvePool, instanceKey: curvePool,
+          stateResourceKey: primaryRes, resources: [primaryRes],
+          tokenIn: curveLp, tokenOut: frxEth, leavesStandingPosition: false, slotKind: "protocol",
+        },
+        quote: { amountIn: E18, amountOut: (E18 * 102n) / 100n },
+      },
+      {
+        edge: {
+          edgeId: "lp-burn-weth", selector: "0xf1dc3cc9", poolAddress: curvePool, instanceKey: curvePool,
+          stateResourceKey: primaryRes, resources: [primaryRes],
+          tokenIn: curveLp, tokenOut: WETH, leavesStandingPosition: false, slotKind: "protocol",
+        },
+        quote: { amountIn: E18, amountOut: E18 },
+      },
+      {
+        edge: {
+          edgeId: "lp-swap-frx-weth", selector: "0x3df02124", poolAddress: curvePool, instanceKey: curvePool,
+          stateResourceKey: primaryRes, resources: [primaryRes],
+          tokenIn: frxEth, tokenOut: WETH, leavesStandingPosition: false,
+        },
+        quote: { amountIn: E18, amountOut: (E18 * 110n) / 100n },
+      },
+      {
+        edge: { edgeId: "ext-close", poolAddress: POOL_B, instanceKey: POOL_B, tokenIn: frxEth, tokenOut: WETH, leavesStandingPosition: false },
+        quote: { amountIn: E18, amountOut: (E18 * 99n) / 100n },
+      },
+    ]);
+    const res = graph.enumerateWithPostVictimOverlay(
+      [{ edgeId: "ext-close", amountIn: E18, amountOut: (E18 * 103n) / 100n }],
+      { maxHops: 4, minSpreadBps: 10 },
+    );
+    const paths = res.candidates.map((c) => c.edgeIds.join("->"));
+    assert(
+      paths.includes("lp-mint-weth->lp-burn-frx->ext-close"),
+      `multi-coin LP pool with differing extra resources must admit mint->burn, got: ${JSON.stringify(paths)}`,
+    );
+    assert(
+      !paths.some((p) => p.includes("lp-swap-frx-weth") && (p.includes("lp-mint-") || p.includes("lp-burn-"))),
+      `swap must still conflict with mint/burn on primary pool, got: ${JSON.stringify(paths)}`,
+    );
+  }
+});
+
+test("PublicMempoolWsCollector supports alchemy_pendingTransactions direct mode and auto-upgrades silent hash-only downgrade", async () => {
+  assert.equal(isAlchemyWsEndpoint("wss://eth-mainnet.g.alchemy.com/v2/test"), true);
+  assert.equal(isAlchemyWsEndpoint("wss://eth-mainnet.alchemyapi.io/v2/test"), true);
+  assert.equal(isAlchemyWsEndpoint("ws://127.0.0.1:8546"), false);
+  assert.equal(isAlchemyWsEndpoint("wss://evil-alchemy.com.attacker.io/v2/test"), false);
+
+  const wallet = new ethers.Wallet("0x" + "4c".repeat(32));
+  const rawList: string[] = [];
+  const txObjs: Record<string, unknown>[] = [];
+  for (let i = 0; i < 4; i++) {
+    const raw = await wallet.signTransaction({
+      type: 2,
+      chainId: 1,
+      to: POOL_A,
+      value: 0n,
+      gasLimit: 90_000n,
+      maxFeePerGas: 2_000_000_000n,
+      maxPriorityFeePerGas: 100_000_000n,
+      nonce: i,
+      data: "0x3593564c00",
+    });
+    const p = ethers.Transaction.from(raw);
+    const hash = ethers.keccak256(raw).toLowerCase();
+    rawList.push(raw);
+    txObjs.push({
+      hash,
+      from: wallet.address,
+      to: p.to,
+      input: p.data,
+      value: toHexQuantity(p.value),
+      gas: toHexQuantity(p.gasLimit),
+      nonce: toHexQuantity(p.nonce),
+      type: "0x2",
+      chainId: "0x1",
+      maxFeePerGas: toHexQuantity(p.maxFeePerGas!),
+      maxPriorityFeePerGas: toHexQuantity(p.maxPriorityFeePerGas!),
+      r: p.signature!.r,
+      s: p.signature!.s,
+      yParity: toHexQuantity(p.signature!.yParity),
+    });
+  }
+
+  // Case 1: Direct alchemy mode receives full tx objects with 0 eth_getTransactionByHash calls.
+  {
+    const subscribedParams: unknown[][] = [];
+    const srv = startMockWsServer((sendJson, msg: any) => {
+      if (msg.method === "eth_subscribe") {
+        subscribedParams.push(msg.params);
+        if (msg.params?.[0] === "alchemy_pendingTransactions") {
+          sendJson({ jsonrpc: "2.0", id: msg.id, result: "0xsub_alc" });
+        } else {
+          sendJson({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "unexpected sub" } });
+        }
+      }
+    });
+    const wsUrl = await srv.listen();
+    const filter = new PublicMempoolAdmissionFilter({
+      canonicalIntakeTargets: [],
+      forceIncludeRouters: [],
+      additionalAddresses: [POOL_A],
+    });
+    const collector = new PublicMempoolWsCollector({
+      wsUrl,
+      admissionFilter: filter,
+      fullTxSubscriptionMode: "alchemy",
+      requireRawSignedTx: true,
+    });
+    const delivered: BackrunPendingTxEvent[] = [];
+    collector.onPendingTx((tx) => delivered.push(tx));
+    try {
+      await collector.start();
+      assert.equal(collector.getSubscriptionMode(), "alchemy_full");
+      assert.deepEqual(subscribedParams, [["alchemy_pendingTransactions"]]);
+      srv.pushJson({
+        jsonrpc: "2.0",
+        method: "eth_subscription",
+        params: { subscription: "0xsub_alc", result: txObjs[0]! },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(delivered.length, 1);
+      assert.equal(delivered[0]!.rawSignedTx, rawList[0]!.toLowerCase());
+      assert.equal(collector.fullTxNotificationsReceived, 1);
+      assert.equal(collector.hashNotificationsReceived, 0);
+      assert.equal(collector.rpcFetchBatches, 0);
+      assert.equal(collector.missingTxDropped, 0);
+    } finally {
+      await collector.stop();
+      await srv.close();
+    }
+  }
+
+  // Case 2: Auto mode against a proxy that silently accepts newPendingTransactions(true) and pushes
+  //         string hashes automatically upgrades in-place to alchemy_pendingTransactions and unsubscribes old sub.
+  {
+    const unsubscribed: string[] = [];
+    const rpcByHash = new Map<string, Record<string, unknown>>(
+      txObjs.map((o) => [String(o.hash).toLowerCase(), o]),
+    );
+    const srv = startMockWsServer((sendJson, msg: any) => {
+      if (msg.batch) {
+        sendJson(
+          msg.batch.map((req: any) => ({
+            jsonrpc: "2.0",
+            id: req.id,
+            result: req.method === "eth_getTransactionByHash" ? rpcByHash.get(String(req.params[0]).toLowerCase()) ?? null : null,
+          })),
+        );
+        return;
+      }
+      if (msg.method === "eth_subscribe") {
+        if (msg.params?.[0] === "newPendingTransactions" && msg.params?.[1] === true) {
+          sendJson({ jsonrpc: "2.0", id: msg.id, result: "0xsub_silent_hashes" });
+        } else if (msg.params?.[0] === "alchemy_pendingTransactions") {
+          sendJson({ jsonrpc: "2.0", id: msg.id, result: "0xsub_upgraded_alc" });
+        }
+      } else if (msg.method === "eth_unsubscribe") {
+        unsubscribed.push(String(msg.params?.[0]));
+        sendJson({ jsonrpc: "2.0", id: msg.id, result: true });
+      }
+    });
+    const wsUrl = await srv.listen();
+    const filter = new PublicMempoolAdmissionFilter({
+      canonicalIntakeTargets: [],
+      forceIncludeRouters: [],
+      additionalAddresses: [POOL_A],
+    });
+    const collector = new PublicMempoolWsCollector({
+      wsUrl,
+      admissionFilter: filter,
+      fetchBatchSize: 10,
+      fetchBatchDelayMs: 5,
+    });
+    const delivered: BackrunPendingTxEvent[] = [];
+    collector.onPendingTx((tx) => delivered.push(tx));
+    try {
+      await collector.start();
+      assert.equal(collector.getSubscriptionMode(), "standard_full");
+      // Server silently sends 3 string hashes -> triggers auto-upgrade to alchemy_pendingTransactions
+      for (let i = 0; i < 3; i++) {
+        srv.pushJson({
+          jsonrpc: "2.0",
+          method: "eth_subscription",
+          params: { subscription: "0xsub_silent_hashes", result: String(txObjs[i]!.hash) },
+        });
+      }
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(collector.getSubscriptionMode(), "alchemy_full");
+      assert.equal(collector.getSubscriptionId(), "0xsub_upgraded_alc");
+      assert.equal(collector.fullTxUpgrades, 1);
+      assert.deepEqual(unsubscribed, ["0xsub_silent_hashes"]);
+      const fetchBatchesBeforeFull = collector.rpcFetchBatches;
+
+      // Subsequent full-tx push on upgraded sub delivers directly with 0 new RPC fetch batches!
+      srv.pushJson({
+        jsonrpc: "2.0",
+        method: "eth_subscription",
+        params: { subscription: "0xsub_upgraded_alc", result: txObjs[3]! },
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(collector.fullTxNotificationsReceived, 1);
+      assert.equal(collector.rpcFetchBatches, fetchBatchesBeforeFull);
+      assert(delivered.some((d) => d.hash === String(txObjs[3]!.hash)));
+    } finally {
+      await collector.stop();
+      await srv.close();
+    }
+  }
 });

@@ -480,6 +480,10 @@ export interface VictimOverlayEvaluatorOptions {
   readonly minNetProfitWei?: bigint;
   readonly maxHops?: number;
   readonly minSpreadBps?: number;
+  readonly maxPrefixDrawdownBps?: number;
+  readonly allowRepeatedPools?: boolean;
+  readonly allowRepeatedTokens?: boolean;
+  readonly allowProtocolRepeats?: boolean;
   readonly maxCyclesToEvaluate?: number;
   readonly coarseGridWeth?: readonly bigint[];
   readonly evalBudgetMs?: number;
@@ -642,6 +646,10 @@ export class VictimOverlayEvaluator {
   private readonly minNetProfitWei: bigint;
   private readonly maxHops: number;
   private readonly minSpreadBps: number;
+  private readonly maxPrefixDrawdownBps: number;
+  private readonly allowRepeatedPools: boolean;
+  private readonly allowRepeatedTokens: boolean;
+  private readonly allowProtocolRepeats: boolean;
   private readonly maxCyclesToEvaluate: number;
   private readonly coarseGridWeth: readonly bigint[];
   private readonly evalBudgetMs: number;
@@ -662,6 +670,10 @@ export class VictimOverlayEvaluator {
     this.minNetProfitWei = opts.minNetProfitWei ?? 1_000_000_000_000n; // 0.000001 ETH (+EV floor aligned with BlockScan)
     this.maxHops = opts.maxHops ?? 4;
     this.minSpreadBps = opts.minSpreadBps ?? 2;
+    this.maxPrefixDrawdownBps = opts.maxPrefixDrawdownBps ?? 100;
+    this.allowRepeatedPools = opts.allowRepeatedPools ?? false;
+    this.allowRepeatedTokens = opts.allowRepeatedTokens ?? false;
+    this.allowProtocolRepeats = opts.allowProtocolRepeats ?? true;
     this.maxCyclesToEvaluate = Math.max(1, Math.min(6, opts.maxCyclesToEvaluate ?? 4));
     this.coarseGridWeth = opts.coarseGridWeth ?? DEFAULT_COARSE_GRID_WETH;
     this.evalBudgetMs = opts.evalBudgetMs ?? 450;
@@ -1829,6 +1841,10 @@ export class VictimOverlayEvaluator {
           fundingTokens,
           maxHops: this.maxHops,
           minSpreadBps: this.minSpreadBps,
+          maxPrefixDrawdownBps: this.maxPrefixDrawdownBps,
+          allowRepeatedPools: this.allowRepeatedPools,
+          allowRepeatedTokens: this.allowRepeatedTokens,
+          allowProtocolRepeats: this.allowProtocolRepeats,
           maxCandidates: Math.max(8, bucketCfg.maxCycles * 2),
           deadlineAtMs: bucketCfg.enumDeadlineAtMs,
           skipColdEndpointScan: true,

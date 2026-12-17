@@ -93,6 +93,15 @@ export function assertPublicMempoolWsUrl(wsUrl: string): URL {
   return parsed;
 }
 
+export function isAlchemyWsEndpoint(wsUrl: string): boolean {
+  try {
+    const host = new URL(wsUrl).hostname.toLowerCase();
+    return host === "alchemy.com" || host.endsWith(".alchemy.com") || host.endsWith(".alchemyapi.io");
+  } catch {
+    return false;
+  }
+}
+
 export interface PublicMempoolTouchAddressSetInput {
   readonly runtimeRoot?: Pick<StrictProductionRuntimeRoot, "blockTouchedDependencyAddresses">;
   readonly poolLegResolver?: Pick<SqlPoolLegResolverOutput, "primaryIndex" | "extraIndex">;
@@ -1006,11 +1015,16 @@ export function serializeBackrunTxToRawHex(ev: BackrunPendingTxEvent): string | 
   }
 }
 
+export type PublicMempoolFullTxMode = "auto" | "alchemy" | "standard";
+export type PublicMempoolActiveSubscriptionMode = "alchemy_full" | "standard_full" | "hash_only";
+
 export interface PublicMempoolWsCollectorOptions {
   readonly wsUrl: string;
   readonly httpRpcUrl?: string;
   readonly admissionFilter?: PublicMempoolAdmissionFilter;
   readonly subscribeFullTx?: boolean;
+  /** Full-tx WS subscription strategy when `subscribeFullTx` is true (default `"auto"`). */
+  readonly fullTxSubscriptionMode?: PublicMempoolFullTxMode;
   readonly fetchRawOnAdmit?: boolean;
   readonly requireRawSignedTx?: boolean;
   readonly reconnectBaseMs?: number;
@@ -1054,6 +1068,10 @@ export class PublicMempoolWsCollector implements BackrunCollector {
   private attempt = 0;
   private nextRpcId = 1;
   private subscriptionId: string | null = null;
+  private activeSubscriptionMode: PublicMempoolActiveSubscriptionMode | null = null;
+  private hashOnlyStreakOnStandardFull = 0;
+  private silentUpgradeAttemptedOnConn = false;
+  private silentUpgradeInFlight = false;
 
   private readonly handlers = new Set<(tx: BackrunPendingTxEvent) => void>();
   private readonly pendingRpc = new Map<number, PendingRpcCall>();
@@ -1073,6 +1091,7 @@ export class PublicMempoolWsCollector implements BackrunCollector {
   private readonly fetchBatchSize: number;
   private readonly fetchBatchDelayMs: number;
   private readonly subscribeFullTx: boolean;
+  private readonly fullTxSubscriptionMode: PublicMempoolFullTxMode;
   private readonly fetchRawOnAdmit: boolean;
   private readonly requireRawSignedTx: boolean;
 
@@ -1080,6 +1099,7 @@ export class PublicMempoolWsCollector implements BackrunCollector {
   public framesReceived = 0;
   public hashNotificationsReceived = 0;
   public fullTxNotificationsReceived = 0;
+  public fullTxUpgrades = 0;
   public txEventsReceived = 0;
   public duplicateDropped = 0;
   public staleMinedDropped = 0;
@@ -1104,6 +1124,7 @@ export class PublicMempoolWsCollector implements BackrunCollector {
     this.fetchBatchSize = Math.max(1, opts.fetchBatchSize ?? DEFAULT_FETCH_BATCH_SIZE);
     this.fetchBatchDelayMs = Math.max(0, opts.fetchBatchDelayMs ?? DEFAULT_FETCH_BATCH_DELAY_MS);
     this.subscribeFullTx = opts.subscribeFullTx ?? true;
+    this.fullTxSubscriptionMode = opts.fullTxSubscriptionMode ?? "auto";
     this.fetchRawOnAdmit = opts.fetchRawOnAdmit ?? true;
     this.requireRawSignedTx = opts.requireRawSignedTx ?? false;
   }
@@ -1136,6 +1157,10 @@ export class PublicMempoolWsCollector implements BackrunCollector {
 
   getSubscriptionId(): string | null {
     return this.subscriptionId;
+  }
+
+  getSubscriptionMode(): PublicMempoolActiveSubscriptionMode | null {
+    return this.activeSubscriptionMode;
   }
 
   recordBlockRevert(blockNumber: number, tx: Pick<BackrunPendingTxEvent, "to" | "data">): void {
@@ -1204,6 +1229,8 @@ export class PublicMempoolWsCollector implements BackrunCollector {
     return {
       wsConnected: this.isConnected(),
       subscriptionId: this.subscriptionId,
+      subscriptionMode: this.activeSubscriptionMode,
+      fullTxUpgrades: this.fullTxUpgrades,
       framesReceived: this.framesReceived,
       hashNotificationsReceived: this.hashNotificationsReceived,
       fullTxNotificationsReceived: this.fullTxNotificationsReceived,
@@ -1235,6 +1262,10 @@ export class PublicMempoolWsCollector implements BackrunCollector {
     const ws = new WebSocket(this.wsUrl);
     this.ws = ws;
     this.subscriptionId = null;
+    this.activeSubscriptionMode = null;
+    this.hashOnlyStreakOnStandardFull = 0;
+    this.silentUpgradeAttemptedOnConn = false;
+    this.silentUpgradeInFlight = false;
 
     let resolveInitial: (() => void) | undefined;
     let rejectInitial: ((err: Error) => void) | undefined;
@@ -1264,23 +1295,86 @@ export class PublicMempoolWsCollector implements BackrunCollector {
       return res;
     };
 
+    const unsubscribeQuietly = (subId: string): void => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      const rpcId = this.nextRpcId++;
+      try {
+        ws.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpcId,
+            method: "eth_unsubscribe",
+            params: [subId],
+          }),
+        );
+      } catch {
+        // Ignore best-effort unsubscribe failures.
+      }
+    };
+
+    const probeSilentHashOnlyUpgrade = async (): Promise<void> => {
+      const oldSubId = this.subscriptionId;
+      if (!oldSubId || this.ws !== ws || this.stopped) return;
+      this.silentUpgradeAttemptedOnConn = true;
+      this.silentUpgradeInFlight = true;
+      this.log(
+        "warn",
+        "newPendingTransactions(true) pushed hash-only strings; probing alchemy_pendingTransactions for full-tx push",
+      );
+      try {
+        const newSubId = await subscribeWithParams(["alchemy_pendingTransactions"]);
+        if (this.ws !== ws || this.stopped) {
+          unsubscribeQuietly(newSubId);
+          return;
+        }
+        this.subscriptionId = newSubId;
+        this.activeSubscriptionMode = "alchemy_full";
+        this.fullTxUpgrades++;
+        unsubscribeQuietly(oldSubId);
+        this.log("info", `upgraded ${this.safeUrlLabel} to alchemy_pendingTransactions full-tx subId=${newSubId}`);
+      } catch (err) {
+        if (this.ws === ws && !this.stopped) {
+          this.activeSubscriptionMode = "hash_only";
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        this.log("warn", `alchemy_pendingTransactions upgrade failed (${msg}); staying on hash-only`);
+      } finally {
+        this.silentUpgradeInFlight = false;
+      }
+    };
+
     ws.addEventListener("open", () => {
       this.attempt = 0;
-      const runSub = async () => {
+      const runSub = async (): Promise<{ subId: string; mode: PublicMempoolActiveSubscriptionMode }> => {
         if (this.subscribeFullTx) {
+          const preferAlchemy =
+            this.fullTxSubscriptionMode === "alchemy" ||
+            (this.fullTxSubscriptionMode === "auto" && isAlchemyWsEndpoint(this.wsUrl));
+          if (preferAlchemy) {
+            try {
+              const subId = await subscribeWithParams(["alchemy_pendingTransactions"]);
+              return { subId, mode: "alchemy_full" };
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              this.log("warn", `alchemy_pendingTransactions failed (${msg}); falling back to standard subscription`);
+            }
+          }
           try {
-            return await subscribeWithParams(["newPendingTransactions", true]);
+            const subId = await subscribeWithParams(["newPendingTransactions", true]);
+            return { subId, mode: "standard_full" };
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             this.log("warn", `full-tx pending subscription failed (${msg}); falling back to hash-only`);
           }
         }
-        return await subscribeWithParams(["newPendingTransactions"]);
+        const subId = await subscribeWithParams(["newPendingTransactions"]);
+        return { subId, mode: "hash_only" };
       };
       void runSub()
-        .then((subId) => {
+        .then(({ subId, mode }) => {
           this.subscriptionId = subId;
-          this.log("info", `subscribed to ${this.safeUrlLabel} subId=${subId}`);
+          this.activeSubscriptionMode = mode;
+          this.log("info", `subscribed to ${this.safeUrlLabel} mode=${mode} subId=${subId}`);
           resolveInitial?.();
         })
         .catch((err) => {
@@ -1318,10 +1412,30 @@ export class PublicMempoolWsCollector implements BackrunCollector {
         return;
       }
       if (msg.method === "eth_subscription" && msg.params && typeof msg.params === "object") {
-        const result = (msg.params as Record<string, unknown>).result;
+        const subParams = msg.params as Record<string, unknown>;
+        if (
+          typeof subParams.subscription === "string" &&
+          this.subscriptionId &&
+          subParams.subscription !== this.subscriptionId
+        ) {
+          return;
+        }
+        const result = subParams.result;
         if (typeof result === "string") {
           this.handleIncomingHash(result);
+          if (
+            this.activeSubscriptionMode === "standard_full" &&
+            this.fullTxSubscriptionMode === "auto" &&
+            !this.silentUpgradeAttemptedOnConn &&
+            !this.silentUpgradeInFlight
+          ) {
+            this.hashOnlyStreakOnStandardFull++;
+            if (this.hashOnlyStreakOnStandardFull >= 3) {
+              void probeSilentHashOnlyUpgrade();
+            }
+          }
         } else if (result && typeof result === "object") {
+          this.hashOnlyStreakOnStandardFull = 0;
           this.fullTxNotificationsReceived++;
           void this.handleIncomingRawTxObject(result as Record<string, unknown>);
         }

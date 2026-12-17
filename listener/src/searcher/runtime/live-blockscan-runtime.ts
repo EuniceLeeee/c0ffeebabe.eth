@@ -5519,8 +5519,22 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     latestPricingSnapshot: () => currentRuntimeCoordinator.latestPricingSnapshot(),
     strictRuntimeRoot: () => strictRuntimeRoot,
     strictSessionFor,
-    /** The one enumeration hop limit; every trigger mode (BlockScan, backrun) uses it. */
+    /** Shared enumeration policy; every trigger mode (BlockScan, backrun) uses it. */
     enumerationMaxHops: blockScanMaxHops,
+    enumerationMaxPrefixDrawdownBps:
+      env.SEARCHER_BLOCKSCAN_MAX_PREFIX_DRAWDOWN_BPS !== undefined
+        ? (blockScanCfg ?? resolveBlockScanCoreConfig(env, blockScanMaxHops)).maxPrefixDrawdownBps
+        : undefined,
+    enumerationAllowRepeatedPools:
+      env.SEARCHER_BLOCKSCAN_ALLOW_REPEATED_POOLS_ENABLED !== undefined
+        ? (blockScanCfg ?? resolveBlockScanCoreConfig(env, blockScanMaxHops)).allowRepeatedPools
+        : undefined,
+    enumerationAllowRepeatedTokens:
+      env.SEARCHER_BLOCKSCAN_ALLOW_REPEATED_TOKENS_ENABLED !== undefined
+        ? (blockScanCfg ?? resolveBlockScanCoreConfig(env, blockScanMaxHops)).allowRepeatedTokens
+        : undefined,
+    enumerationAllowProtocolRepeats:
+      (blockScanCfg ?? resolveBlockScanCoreConfig(env, blockScanMaxHops)).allowProtocolRepeats,
     shutdown,
   };
 }

@@ -90,6 +90,7 @@ pub struct CompactJointInput {
     pub max_hops: f64,
     pub allow_repeated_pools: bool,
     pub allow_repeated_tokens: bool,
+    pub allow_protocol_repeats: Option<bool>,
     pub prefix_pruning_enabled: bool,
     pub max_prefix_drawdown_bps: f64,
     pub hop_tokens_per_step: f64,
@@ -98,6 +99,7 @@ pub struct CompactJointInput {
     pub memory_limit_bytes: f64,
     pub extra_resource_offsets: Option<Uint32Array>,
     pub extra_resource_pools: Option<Uint32Array>,
+    pub is_protocol: Option<Uint8Array>,
 }
 
 #[napi(object)]
@@ -121,6 +123,7 @@ pub struct CompactJointDeltaInput {
     pub max_hops: f64,
     pub allow_repeated_pools: bool,
     pub allow_repeated_tokens: bool,
+    pub allow_protocol_repeats: Option<bool>,
     pub prefix_pruning_enabled: bool,
     pub max_prefix_drawdown_bps: f64,
     pub hop_tokens_per_step: f64,
@@ -133,6 +136,7 @@ pub struct CompactJointDeltaInput {
     pub slots_len: Option<u32>,
     pub extra_resource_offsets: Option<Uint32Array>,
     pub extra_resource_pools: Option<Uint32Array>,
+    pub is_protocol: Option<Uint8Array>,
 }
 
 #[napi(object)]
@@ -151,6 +155,7 @@ pub struct CompactJointOverlayInput {
     pub max_hops: f64,
     pub allow_repeated_pools: bool,
     pub allow_repeated_tokens: bool,
+    pub allow_protocol_repeats: Option<bool>,
     pub prefix_pruning_enabled: bool,
     pub max_prefix_drawdown_bps: f64,
     pub hop_tokens_per_step: f64,
@@ -1477,6 +1482,7 @@ pub struct OverlayEnumerateTask {
     max_hops: f64,
     allow_repeated_pools: bool,
     allow_repeated_tokens: bool,
+    allow_protocol_repeats: bool,
     prefix_pruning_enabled: bool,
     max_prefix_drawdown_bps: f64,
     hop_tokens_per_step: f64,
@@ -1516,6 +1522,7 @@ impl Task for OverlayEnumerateTask {
                 max_hops: self.max_hops,
                 allow_repeated_pools: self.allow_repeated_pools,
                 allow_repeated_tokens: self.allow_repeated_tokens,
+                allow_protocol_repeats: self.allow_protocol_repeats,
                 prefix_pruning_enabled: self.prefix_pruning_enabled,
                 max_prefix_drawdown_bps: self.max_prefix_drawdown_bps,
                 hop_tokens_per_step: self.hop_tokens_per_step,
@@ -1641,6 +1648,7 @@ impl JointGraphSession {
             max_hops: overlay.max_hops,
             allow_repeated_pools: overlay.allow_repeated_pools,
             allow_repeated_tokens: overlay.allow_repeated_tokens,
+            allow_protocol_repeats: overlay.allow_protocol_repeats.unwrap_or(false),
             prefix_pruning_enabled: overlay.prefix_pruning_enabled,
             max_prefix_drawdown_bps: overlay.max_prefix_drawdown_bps,
             hop_tokens_per_step: overlay.hop_tokens_per_step,

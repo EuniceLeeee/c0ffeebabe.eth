@@ -1240,8 +1240,20 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     ...core.backrun,
     ...(options.bribeBps !== undefined ? { bribeBps: options.bribeBps } : {}),
     ...(options.minNetProfitWei !== undefined ? { minNetProfitWei: options.minNetProfitWei } : {}),
-    // One hop limit for every trigger mode and every route kind (swap or credit).
+    // Shared enumeration policy across BlockScan and every Backrun trigger mode.
     maxHops: runtime.enumerationMaxHops,
+    ...(runtime.enumerationMaxPrefixDrawdownBps !== undefined
+      ? { maxPrefixDrawdownBps: runtime.enumerationMaxPrefixDrawdownBps }
+      : {}),
+    ...(runtime.enumerationAllowRepeatedPools !== undefined
+      ? { allowRepeatedPools: runtime.enumerationAllowRepeatedPools }
+      : {}),
+    ...(runtime.enumerationAllowRepeatedTokens !== undefined
+      ? { allowRepeatedTokens: runtime.enumerationAllowRepeatedTokens }
+      : {}),
+    ...(runtime.enumerationAllowProtocolRepeats !== undefined
+      ? { allowProtocolRepeats: runtime.enumerationAllowProtocolRepeats }
+      : {}),
     ...(options.minSpreadBps !== undefined ? { minSpreadBps: options.minSpreadBps } : {}),
     evalBudgetMs: evalBudgetMs ?? options.evalBudgetMs ?? core.backrun.evalBudgetMs,
     ...(options.round3bTailBudgetMs !== undefined ? { round3bTailBudgetMs: options.round3bTailBudgetMs } : {}),
