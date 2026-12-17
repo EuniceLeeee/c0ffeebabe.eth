@@ -869,11 +869,12 @@ export function createRpcRule43CausalProbers(input: {
       }
     }
     const cRefreshIndex = new PoolLegRefreshIndex(cBindings);
+    const txHashLower = txHash.toLowerCase();
     const wokenByContractEdgeIds = new Set<string>();
     if (contractIsTxTo) {
       const hit = observePoolLegRefresh(
         cRefreshIndex,
-        { kind: "call", target: cLower, data: typeof tx.input === "string" ? tx.input : "0x", transactionHash: txHashLower },
+        { kind: "call", target: cLower, data: typeof tx.data === "string" ? tx.data : "0x", transactionHash: txHashLower },
         input.poolLogScopes,
       );
       for (const id of hit.legIds) wokenByContractEdgeIds.add(id);
