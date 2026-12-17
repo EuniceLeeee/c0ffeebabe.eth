@@ -22,6 +22,7 @@ import {
   type BackrunVictimRuntime,
 } from "./backrun-victim-runtime.js";
 import type { assembleLiveBlockScanRuntime } from "./live-blockscan-runtime.js";
+import type { ProductionRuntime } from "../production-runtime.js";
 
 type LiveBlockScanRuntime = Awaited<ReturnType<typeof assembleLiveBlockScanRuntime>>;
 
@@ -61,6 +62,7 @@ export interface MevBlockerBackrunTrigger {
  */
 export async function startMevBlockerBackrunTrigger(input: {
   readonly runtime: LiveBlockScanRuntime;
+  readonly ensureBackrunRuntime?: ProductionRuntime["ensureBackrunRuntime"];
   readonly provider: ethers.JsonRpcProvider;
   readonly rpcUrl: string;
   readonly executorAddress: string;
@@ -177,20 +179,35 @@ export async function startMevBlockerBackrunTrigger(input: {
     },
   });
 
-  victimRuntime = await createBackrunVictimRuntime({
-    runtime: input.runtime,
-    provider: input.provider,
-    rpcUrl: input.rpcUrl,
-    executorAddress: input.executorAddress,
-    ownerAddress,
-    dryRun: input.dryRun,
-    collector,
-    minNetProfitWei,
-    onWaveReady: async (wave) => {
-      await executor.submitEvaluatedWave(wave);
-    },
-    log,
-  });
+  const ownsVictimRuntime = !input.ensureBackrunRuntime;
+  victimRuntime = input.ensureBackrunRuntime
+    ? await input.ensureBackrunRuntime({
+        provider: input.provider,
+        rpcUrl: input.rpcUrl,
+        executorAddress: input.executorAddress,
+        ownerAddress,
+        dryRun: input.dryRun,
+        collector,
+        minNetProfitWei,
+        onWaveReady: async (wave) => {
+          await executor.submitEvaluatedWave(wave);
+        },
+        log,
+      })
+    : await createBackrunVictimRuntime({
+        runtime: input.runtime,
+        provider: input.provider,
+        rpcUrl: input.rpcUrl,
+        executorAddress: input.executorAddress,
+        ownerAddress,
+        dryRun: input.dryRun,
+        collector,
+        minNetProfitWei,
+        onWaveReady: async (wave) => {
+          await executor.submitEvaluatedWave(wave);
+        },
+        log,
+      });
 
   const outcomeCounts = new Map<BackrunEvaluationOutcome, number>();
   const evalMs: number[] = [];
@@ -354,7 +371,9 @@ export async function startMevBlockerBackrunTrigger(input: {
       if (ownsOrderflowJournal) {
         await orderflowJournal?.close().catch(() => {});
       }
-      await victimRuntime?.shutdown().catch(() => {});
+      if (ownsVictimRuntime) {
+        await victimRuntime?.shutdown().catch(() => {});
+      }
       log(`stopped final_metrics=${JSON.stringify(metrics())}`);
     },
   };

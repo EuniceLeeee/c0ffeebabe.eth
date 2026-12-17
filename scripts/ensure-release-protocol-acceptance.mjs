@@ -9,10 +9,13 @@ import {
   DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
   assertProtocolAcceptanceLaunchReady,
   diffAcceptanceWork,
+  mergeVerifiedCapabilityFingerprints,
   readAcceptanceReceipt,
   resolveAcceptanceLayout,
   stampReceiptCapabilityFingerprints,
 } from './protocol-acceptance-guard.mjs';
+
+const FULL_ACCEPTANCE_REQUIRED_CAPABILITIES = new Set(['compiler', 'pricing', 'touch']);
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '..');
@@ -215,7 +218,31 @@ export async function ensureReleaseProtocolAcceptance({
     work.capabilityFingerprints &&
     existsSync(layout.receiptFile)
   ) {
-    stampReceiptCapabilityFingerprints(layout.receiptFile, work.capabilityFingerprints, {
+    const latestReceipt = readAcceptanceReceipt(layout.receiptFile);
+    const verifiedCapabilities = new Set();
+    if (needsRerun) {
+      for (const cap of FULL_ACCEPTANCE_REQUIRED_CAPABILITIES) {
+        verifiedCapabilities.add(cap);
+      }
+      if (!capInv || capInv.coldStart) {
+        for (const cap of Object.keys(work.capabilityFingerprints.capabilities)) {
+          verifiedCapabilities.add(cap);
+        }
+      }
+    }
+    if (capabilityVerified && capInv) {
+      for (const cap of capInv.changedCapabilities) {
+        if (!FULL_ACCEPTANCE_REQUIRED_CAPABILITIES.has(cap) || needsRerun) {
+          verifiedCapabilities.add(cap);
+        }
+      }
+    }
+    const mergedFingerprints = mergeVerifiedCapabilityFingerprints(
+      latestReceipt?.capabilityFingerprints ?? null,
+      work.capabilityFingerprints,
+      [...verifiedCapabilities],
+    );
+    stampReceiptCapabilityFingerprints(layout.receiptFile, mergedFingerprints, {
       changedCapabilities: capInv?.changedCapabilities ?? [],
       verifiedTargets: targetedTestTargets,
       fullAcceptanceReran: needsRerun,
@@ -273,6 +300,7 @@ async function runCli() {
     rpcFile: values['rpc-file'],
     seedExportDir: values['seed-export-dir'],
     seedContinuationDir: values['seed-continuation-dir'],
+    requireCapabilityFingerprints: true,
   });
   process.stdout.write(JSON.stringify(result, null, 2) + '\n');
 }

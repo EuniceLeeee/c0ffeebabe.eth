@@ -1237,6 +1237,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     standingMarkerPath,
     ...(options.collector ? { collector: options.collector } : {}),
     routeCompiler: compiler,
+    openSolverSearchSession: core.openSolverSearchSession,
     ...core.backrun,
     ...(options.bribeBps !== undefined ? { bribeBps: options.bribeBps } : {}),
     ...(options.minNetProfitWei !== undefined ? { minNetProfitWei: options.minNetProfitWei } : {}),

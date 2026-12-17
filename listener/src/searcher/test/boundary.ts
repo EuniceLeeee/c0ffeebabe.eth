@@ -1,4 +1,8 @@
-import { executionBoundaryViolations } from "./execution-boundary.js";
+import {
+  executionBoundaryViolations,
+  touchedDiskReadViolations,
+  walkCentralTouchTransitiveViolations,
+} from "./execution-boundary.js";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { VICTIM_FIXTURES, assertVictimFixturesAreNotArbs } from "../fixtures/victims.js";
@@ -255,6 +259,11 @@ function checkLiveTestSingleSourceParity(failures: string[]): void {
           path: resolve("src/searcher/live-dryrun-replay-cli.ts"),
           needle: "createProductionRuntime",
         },
+        {
+          role: "test",
+          path: resolve("src/searcher/test/protocol-acceptance-test.ts"),
+          needle: "createProductionRuntime",
+        },
       ],
     },
     {
@@ -263,11 +272,6 @@ function checkLiveTestSingleSourceParity(failures: string[]): void {
         {
           role: "live",
           path: resolve("src/searcher/production-runtime.ts"),
-          needle: "assembleLiveBlockScanRuntime",
-        },
-        {
-          role: "test",
-          path: resolve("src/searcher/test/protocol-acceptance-test.ts"),
           needle: "assembleLiveBlockScanRuntime",
         },
         {
@@ -820,7 +824,7 @@ function main(): void {
       for (const callToken of FORBIDDEN_LIVE_PRICING_REIMPL_CALLS_IN_ACCEPTANCE) {
         if (text.includes(callToken)) {
           failures.push(
-            `[live-test-parity] ${rel}: must not assemble Live pricing directly via "${callToken}"; call assembleLiveBlockScanRuntime() from src/searcher/runtime/live-blockscan-runtime.ts`,
+            `[live-test-parity] ${rel}: must not assemble Live pricing directly via "${callToken}"; call createProductionRuntime() from src/searcher/production-runtime.ts`,
           );
         }
       }
@@ -859,77 +863,12 @@ function main(): void {
       failures.push(`${rel}: hot path must use prepareVictimPostState, not forkAt`);
     }
 
-    // Unified per-family declarative touched.json architectural guards (build/lint time only, zero Live overhead):
-    const CENTRAL_ZERO_HARDCODE_TOUCH_FILES = new Set([
-      "src/searcher/venues/production-pool-log-scopes.ts",
-      "src/searcher/venues/sql-edge-price-log-scopes.ts",
-      "src/searcher/pool-leg-refresh.ts",
-      "src/searcher/sql-pool-leg-resolver.ts",
-      "src/searcher/sql-edge-live-producer.ts",
-      "src/searcher/parquet-edge-touch-bindings.ts",
-      "src/searcher/sql-oracle-touch-dependencies.ts",
-      "src/searcher/claim/claim-touch-bindings.ts",
-      "src/searcher/rule4-causal-precision-replay.ts",
-      "src/searcher/claim/claim-rule4-causal-replay.ts",
-    ]);
-    const ALLOWED_UNIVERSAL_ADDRESSES = new Set([
-      "0x0000000000000000000000000000000000000000",
-      "0x0000000000000000000000000000000000000001",
-      "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", // WETH
-      "0x000000000022d473030f116ddee9f6b43ac78ba3", // Permit2
-      "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", // Native ETH sentinel
-    ]);
-    const ALLOWED_UNIVERSAL_TOPICS = new Set([
-      "0x0000000000000000000000000000000000000000000000000000000000000000",
-      "0x0000000000000000000000000000000000000000000000000000000000000001",
-      "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-      "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef", // ERC-20 Transfer
-      "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925", // ERC-20 Approval
-      "0xe1fffcc4923d04b559f4d29a8bfc6cda04eb5b0d3c460751c2402c5c5cc9109c", // WETH Deposit
-      "0x7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65", // WETH Withdrawal
-    ]);
-    if (CENTRAL_ZERO_HARDCODE_TOUCH_FILES.has(rel)) {
-      for (const m of text.matchAll(/\b0x[0-9a-fA-F]{8}\b/g)) {
-        const sel4 = m[0].toLowerCase();
-        failures.push(
-          `[touched-declarative-only] ${rel}: hardcoded 4-byte protocol selector ${sel4} is forbidden in central touch/refresh/oracle engine; declare in family touched.json`,
-        );
-      }
-      for (const m of text.matchAll(/\b0x[0-9a-fA-F]{40}\b/g)) {
-        const addr = m[0].toLowerCase();
-        if (!ALLOWED_UNIVERSAL_ADDRESSES.has(addr)) {
-          failures.push(
-            `[touched-declarative-only] ${rel}: hardcoded protocol address ${addr} is forbidden in central touch/refresh/oracle engine; declare in family touched.json`,
-          );
-        }
-      }
-      for (const m of text.matchAll(/\b0x[0-9a-fA-F]{64}\b/g)) {
-        const topic = m[0].toLowerCase();
-        if (!ALLOWED_UNIVERSAL_TOPICS.has(topic)) {
-          failures.push(
-            `[touched-declarative-only] ${rel}: hardcoded protocol topic ${topic} is forbidden in central touch/refresh/oracle engine; declare in family touched.json`,
-          );
-        }
-      }
-    }
-
     // Forbid independent touched.json / retired oracle.json / retired shared-touched.json disk reads outside the unified compiler:
-    const ALLOWED_TOUCHED_DISK_READERS = new Set([
-      "src/searcher/build-selector-execution-source.ts",
-      "src/searcher/build-declarative-production.ts",
-      "src/searcher/test/boundary.ts",
-    ]);
-    if (
-      !ALLOWED_TOUCHED_DISK_READERS.has(rel) &&
-      (!rel.startsWith("src/searcher/test/") || rel === "src/searcher/test/protocol-acceptance-test.ts")
-    ) {
-      if (/(?:readFile|readFileSync|existsSync|join|resolve)\s*\([^)]*["'](?:oracle|touched|shared-touched)\.json["']/.test(text)) {
-        failures.push(
-          `[touched-single-loader] ${rel}: must not independently read oracle.json, touched.json, or shared-touched.json from disk; consume compiled catalog or compileSelectorFamilyDirectorySync`,
-        );
-      }
-    }
+    failures.push(...touchedDiskReadViolations(rel, text));
   }
+
+  // Transitive zero-allowlist central Touch / Oracle / Claim-Touch / Rule 4.3 gate (build/lint time only, zero Live overhead):
+  failures.push(...walkCentralTouchTransitiveViolations(process.cwd()));
 
   // Forbid retired venues/shared-touched.json
   const retiredSharedTouched = join(VENUES_ROOT, "..", "shared-touched.json");

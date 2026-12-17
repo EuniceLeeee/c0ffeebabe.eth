@@ -131,6 +131,8 @@ export function resolveSealedPackageFamilyActivation(input: {
   readonly enforceLaunchReady?: boolean;
   readonly environment?: Readonly<Record<string, string | undefined>>;
   readonly disabledSelectors?: string | Iterable<string> | null;
+  readonly listenerSrcRoot?: string;
+  readonly requireCapabilityFingerprints?: boolean;
 }): SealedPackageFamilyActivationResult;
 
 export function verifySealedPackageAcceptedFamilies(input: {
@@ -140,6 +142,8 @@ export function verifySealedPackageAcceptedFamilies(input: {
     readonly familyEnv: Readonly<Record<string, "0" | "1">>;
   };
   readonly currentHead: number;
+  readonly listenerSrcRoot?: string;
+  readonly requireCapabilityFingerprints?: boolean;
 }): {
   readonly passed: boolean;
   readonly enforcement: "enforce" | "advisory";

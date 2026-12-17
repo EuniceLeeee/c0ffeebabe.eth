@@ -107,7 +107,7 @@ test("L0 pricing-kernel identity guard: orderflow journal + dual-column replay p
   assert.equal(files.length, 248, "L0 pricing-kernel file count must remain 248");
   assert.equal(
     l0,
-    "cbe4b041be1e5c9788e07d4e71c085531185c78df62dfc333f0f0caa6975f91b",
+    "83e650a8833ac8441c7ea1ea01970955e7f14da75e8313cf29f5a06603e42c06",
     "L0 liveContinuationIdentity must stay locked when non-kernel replay/orderflow modules change",
   );
   for (const [rel] of files) {

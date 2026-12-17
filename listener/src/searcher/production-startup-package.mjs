@@ -516,6 +516,8 @@ export function resolveSealedPackageFamilyActivation({
   environment = {},
   disabledSelectors = [],
   allowCredit = environment.SEARCHER_ALLOW_CREDIT_FAMILIES !== "0",
+  listenerSrcRoot = undefined,
+  requireCapabilityFingerprints = false,
 }) {
   const resolvedVenuesRoot = resolve(venuesRoot);
   const disabledTokens = new Set(parseDisabledSelectors(disabledSelectors));
@@ -604,6 +606,8 @@ export function resolveSealedPackageFamilyActivation({
       currentHead: verifyHead,
       environment: familyEnv,
       enforcement: "enforce",
+      ...(listenerSrcRoot !== undefined ? { listenerSrcRoot } : {}),
+      ...(requireCapabilityFingerprints ? { requireCapabilityFingerprints: true } : {}),
     });
     assert(
       readiness.passed &&
@@ -624,15 +628,25 @@ export function resolveSealedPackageFamilyActivation({
   });
 }
 
-export function verifySealedPackageAcceptedFamilies({ releaseDir, activationDoc, currentHead }) {
+export function verifySealedPackageAcceptedFamilies({
+  releaseDir,
+  activationDoc,
+  currentHead,
+  listenerSrcRoot = undefined,
+  requireCapabilityFingerprints = false,
+}) {
   const venuesRoot = join(releaseDir, "runtime/listener/src/searcher/venues/selector-native");
   const receiptPath = join(releaseDir, "acceptance/protocol-acceptance-receipt.json");
+  const candidateSrcRoot = listenerSrcRoot ?? join(releaseDir, "runtime/listener/src");
+  const effectiveListenerSrcRoot = existsSync(candidateSrcRoot) ? candidateSrcRoot : undefined;
   const readiness = assertProtocolAcceptanceLaunchReady({
     venuesRoot,
     receiptPath,
     currentHead,
     environment: activationDoc.familyEnv,
     enforcement: "enforce",
+    ...(effectiveListenerSrcRoot !== undefined ? { listenerSrcRoot: effectiveListenerSrcRoot } : {}),
+    ...(requireCapabilityFingerprints ? { requireCapabilityFingerprints: true } : {}),
   });
   const active = discoverAdaptedSelectorFamilies(venuesRoot, activationDoc.familyEnv).filter(
     (f) => f.enabled,

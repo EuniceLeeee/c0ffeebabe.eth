@@ -49,6 +49,7 @@ import {
   type OrderflowStateStreamAddressRole,
 } from "../orderflow/observed-orderflow-journal.js";
 import type { assembleLiveBlockScanRuntime } from "./live-blockscan-runtime.js";
+import type { ProductionRuntime } from "../production-runtime.js";
 import type {
   MevBlockerBackrunTrigger,
   StateStreamConnectionFlags,
@@ -771,6 +772,7 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
  */
 export async function startBuilderStateStreamTrigger(input: {
   readonly runtime: LiveBlockScanRuntime;
+  readonly ensureBackrunRuntime?: ProductionRuntime["ensureBackrunRuntime"];
   readonly provider: ethers.JsonRpcProvider;
   readonly rpcUrl: string;
   readonly executorAddress: string;
@@ -852,7 +854,7 @@ export async function startBuilderStateStreamTrigger(input: {
       : undefined);
 
   let victimRuntime: BackrunVictimRuntime | undefined = input.sharedVictimRuntime;
-  const ownsVictimRuntime = !input.sharedVictimRuntime;
+  const ownsVictimRuntime = !input.sharedVictimRuntime && !input.ensureBackrunRuntime;
   const ownerStateReader =
     input.sharedOwnerStateReader ??
     createPinnedOwnerStateReader({
@@ -874,17 +876,28 @@ export async function startBuilderStateStreamTrigger(input: {
   };
 
   if (!victimRuntime) {
-    victimRuntime = await createBackrunVictimRuntime({
-      runtime: input.runtime,
-      provider: input.provider,
-      rpcUrl: input.rpcUrl,
-      executorAddress: input.executorAddress,
-      ownerAddress,
-      dryRun: input.dryRun,
-      minNetProfitWei: settings.minNetProfitWei,
-      evalBudgetMs: settings.evalTimeoutMs,
-      log,
-    });
+    victimRuntime = input.ensureBackrunRuntime
+      ? await input.ensureBackrunRuntime({
+          provider: input.provider,
+          rpcUrl: input.rpcUrl,
+          executorAddress: input.executorAddress,
+          ownerAddress,
+          dryRun: input.dryRun,
+          minNetProfitWei: settings.minNetProfitWei,
+          evalBudgetMs: settings.evalTimeoutMs,
+          log,
+        })
+      : await createBackrunVictimRuntime({
+          runtime: input.runtime,
+          provider: input.provider,
+          rpcUrl: input.rpcUrl,
+          executorAddress: input.executorAddress,
+          ownerAddress,
+          dryRun: input.dryRun,
+          minNetProfitWei: settings.minNetProfitWei,
+          evalBudgetMs: settings.evalTimeoutMs,
+          log,
+        });
   }
 
   // Spawn 1 strictly isolated (BuilderStateStreamSource, LatestWinsStateStreamRunner, BuilderBundleExecutor)

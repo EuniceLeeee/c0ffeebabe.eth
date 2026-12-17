@@ -3373,6 +3373,8 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       currentHead: discoveryToBlock,
       environment: env,
       enforcement,
+      listenerSrcRoot: fileURLToPath(new URL("../../", import.meta.url)),
+      requireCapabilityFingerprints: enforcement === "enforce",
     });
     if (readiness.violations.length > 0) {
       console.warn(

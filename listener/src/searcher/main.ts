@@ -43,8 +43,6 @@ import {
   startPublicMempoolBackrunTrigger,
 } from "./runtime/public-mempool-backrun-trigger.js";
 import {
-  ObservedOrderflowJournal,
-  persistOrderflowJournalCloseReceipt,
   resolveOrderflowJournalDirFromContinuationDir,
 } from "./orderflow/observed-orderflow-journal.js";
 import { createBundleRouter, type BundleRouter } from "./execution/bundle-router.js";
@@ -96,7 +94,6 @@ import {
 } from "./blind-production-runtime.js";
 import { createProductionRuntime } from "./production-runtime.js";
 import {
-  assembleLiveBlockScanRuntime,
   buildBlockScanPricedTokens,
   createBlockScanLiveAmountSelectorFactory,
   createBlockScanPriceRuntime,
@@ -111,7 +108,6 @@ import {
   type BlockScanFinalSimEvTelemetry,
 } from "./runtime/live-blockscan-runtime.js";
 export {
-  assembleLiveBlockScanRuntime,
   buildBlockScanPricedTokens,
   createBlockScanLiveAmountSelectorFactory,
   createBlockScanPriceRuntime,
@@ -454,6 +450,12 @@ async function main(): Promise<void> {
   }
   let backrunTriggerHandle: MevBlockerBackrunTrigger | undefined;
 
+  const sharedOrderflowJournalDir = enableBlockScan
+    ? resolveOrderflowJournalDirFromContinuationDir(
+        process.env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
+      )
+    : null;
+
   const productionRuntime = await createProductionRuntime({
     provenance: Object.freeze({
       hostKind: config.dryRun ? "dry-run" : "live",
@@ -462,6 +464,36 @@ async function main(): Promise<void> {
       ...(process.env.SEARCHER_RUNTIME_COMMIT ? { commit: process.env.SEARCHER_RUNTIME_COMMIT } : {}),
       diagnosticOverrides: Object.freeze([]),
     }),
+    ...(sharedOrderflowJournalDir
+      ? {
+          orderflowJournal: {
+            directory: sharedOrderflowJournalDir,
+            onError: (err) => console.warn(`[searcher/orderflow-journal] error: ${err.message}`),
+            onCloseReceipt: (receipt, persisted) => {
+              if (!receipt.clean || persisted.persistError) {
+                console.warn(
+                  `[searcher/orderflow-journal] close-receipt-unclean=${JSON.stringify({
+                    ...receipt,
+                    receiptPath: persisted.receiptPath,
+                    persistError: persisted.persistError,
+                  })}`,
+                );
+              } else {
+                console.log(
+                  `[searcher/orderflow-journal] close-receipt=${JSON.stringify({
+                    clean: receipt.clean,
+                    recordsWritten: receipt.recordsWritten,
+                    minHeadBlock: receipt.minHeadBlock,
+                    maxHeadBlock: receipt.maxHeadBlock,
+                    lastSealedHeadBlock: receipt.lastSealedHeadBlock,
+                    receiptPath: persisted.receiptPath,
+                  })}`,
+                );
+              }
+            },
+          },
+        }
+      : {}),
     blockScan: {
       env: process.env,
       cliArgs: process.argv.slice(2),
@@ -894,40 +926,10 @@ async function main(): Promise<void> {
     submissionFollowup?.noteHead(startupHead, null, "startup");
     blockScanRuntimeLoop.schedule(startupHead);
     rearmHeadWatchdog(false);
-    const sharedOrderflowJournalDir = resolveOrderflowJournalDirFromContinuationDir(
-      process.env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
-    );
-    const sharedOrderflowJournal = sharedOrderflowJournalDir
-      ? new ObservedOrderflowJournal({
-          directory: sharedOrderflowJournalDir,
-          onError: (err) => console.warn(`[searcher/orderflow-journal] error: ${err.message}`),
-        })
-      : undefined;
+    const sharedOrderflowJournal = productionRuntime.orderflowJournal;
     const closeAndRecordOrderflowJournal = async (): Promise<void> => {
-      if (!sharedOrderflowJournal) return;
       try {
-        const receipt = await sharedOrderflowJournal.close();
-        const persisted = persistOrderflowJournalCloseReceipt(receipt);
-        if (!receipt.clean || persisted.persistError) {
-          console.warn(
-            `[searcher/orderflow-journal] close-receipt-unclean=${JSON.stringify({
-              ...receipt,
-              receiptPath: persisted.receiptPath,
-              persistError: persisted.persistError,
-            })}`,
-          );
-        } else {
-          console.log(
-            `[searcher/orderflow-journal] close-receipt=${JSON.stringify({
-              clean: receipt.clean,
-              recordsWritten: receipt.recordsWritten,
-              minHeadBlock: receipt.minHeadBlock,
-              maxHeadBlock: receipt.maxHeadBlock,
-              lastSealedHeadBlock: receipt.lastSealedHeadBlock,
-              receiptPath: persisted.receiptPath,
-            })}`,
-          );
-        }
+        await productionRuntime.closeOrderflowJournal();
       } catch (closeErr) {
         console.warn(
           `[searcher/orderflow-journal] close-failed: ${closeErr instanceof Error ? closeErr.message : String(closeErr)}`,
@@ -937,6 +939,7 @@ async function main(): Promise<void> {
     if (backrunTrigger !== "off") {
       void startPublicMempoolBackrunTrigger({
         runtime: liveBlockScan,
+        ensureBackrunRuntime: productionRuntime.ensureBackrunRuntime,
         provider,
         rpcUrl: config.rpcUrl,
         wsUrl: config.wsUrl,
@@ -1007,7 +1010,7 @@ async function main(): Promise<void> {
       try {
         await backrunTriggerHandle?.stop().catch(() => {});
         const settled = await Promise.allSettled([
-          liveBlockScan.shutdown(),
+          productionRuntime.shutdown(),
           activeBlindSimulationWork?.closeAndDrain(),
         ]);
         const failure = settled.find((result) => result.status === "rejected");

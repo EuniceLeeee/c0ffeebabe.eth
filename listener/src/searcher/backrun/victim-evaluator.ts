@@ -475,6 +475,8 @@ export interface VictimOverlayEvaluatorOptions {
   readonly standingMarkerPath: string;
   readonly collector?: Pick<BackrunCollector, "recordBlockRevert" | "isKnownBlockRevert" | "getPendingSenderTx">;
   readonly routeCompiler?: BackrunRouteCompiler;
+  /** Shared solver-search session factory injected from `ExecutionCore.openSolverSearchSession`. */
+  readonly openSolverSearchSession?: typeof createSolverSearchSession;
   readonly simRejectCache?: BlockScanSimRejectCache;
   readonly bribeBps?: number;
   readonly minNetProfitWei?: bigint;
@@ -1900,10 +1902,13 @@ export class VictimOverlayEvaluator {
 
         const r3aStart = performance.now();
         const coarseTrials: SolverTrial[] = [];
-        const solverSearch = createSolverSearchSession({
+        const solverSearchInput = {
           coarseGridWeth: this.coarseGridWeth,
           maxBatchItems: SOLVER_BATCH_MAX_ITEMS_PER_CALL,
-        });
+        };
+        const solverSearch = this.opts.openSolverSearchSession
+          ? this.opts.openSolverSearchSession(solverSearchInput)
+          : createSolverSearchSession(solverSearchInput);
         let cyclesTested = 0;
 
         try {

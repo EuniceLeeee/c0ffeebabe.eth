@@ -1002,9 +1002,13 @@ const CAPABILITY_RELATIVE_IMPORT_RE =
 
 const CAPABILITY_SEED_FILES = Object.freeze({
   compiler: Object.freeze([
+    "searcher/production-runtime.ts",
+    "searcher/runtime/runtime-environment.ts",
+    "searcher/execution/execution-core.ts",
     "searcher/venues/declarative-execution.ts",
     "searcher/venues/declarative-immutable-topology.ts",
     "searcher/venues/selector-source-issued-route.ts",
+    "searcher/venues/selector-native-sql-trial.ts",
     "searcher/execution/execution-leg-session.ts",
     "adapters/runtime-amount-program.ts",
   ]),
@@ -1017,7 +1021,10 @@ const CAPABILITY_SEED_FILES = Object.freeze({
     "shared/executor/botvm-execution-optimizer.ts",
   ]),
   settlement: Object.freeze([
+    "searcher/execution/execution-core.ts",
     "searcher/execution/execution-settlement.ts",
+    "searcher/execution/backrun-targets.ts",
+    "searcher/claim/claim-candidate-source.ts",
     "shared/submission-fees.ts",
     "shared/coinbase-bribe.ts",
   ]),
@@ -1030,10 +1037,13 @@ const CAPABILITY_SEED_FILES = Object.freeze({
     "searcher/simulator/eth-simulate-v1.ts",
     "searcher/solver/solver.ts",
     "searcher/backrun/victim-evaluator.ts",
+    "searcher/runtime/backrun-victim-runtime.ts",
   ]),
   touch: Object.freeze([
     "searcher/blockscan-touched-state.ts",
     "searcher/backrun/victim-touch.ts",
+    "searcher/build-declarative-production.ts",
+    "searcher/build-selector-execution-source.ts",
     "searcher/parquet-edge-touch-bindings.ts",
     "searcher/pool-leg-refresh.ts",
     "searcher/sql-pool-leg-resolver.ts",
@@ -1046,16 +1056,23 @@ const CAPABILITY_SEED_FILES = Object.freeze({
     "searcher/runtime/backrun-victim-runtime.ts",
     "searcher/venues/production-pool-log-scopes.ts",
     "searcher/venues/sql-edge-price-log-scopes.ts",
+    "searcher/venues/selector-native-definition.ts",
+    "searcher/venues/selector-native-credit-definition.ts",
   ]),
   pricing: Object.freeze([
     "searcher/live-sql-pricing-admission.ts",
     "searcher/blockscan-effective-mid.ts",
     "searcher/sql-startup-price-input.ts",
     "searcher/sql-startup-price-sessions.ts",
+    "searcher/sql-live-intake.ts",
+    "searcher/runtime/sql-ready-builder.ts",
+    "searcher/runtime/live-blockscan-runtime.ts",
   ]),
   evidence: Object.freeze([
+    "searcher/production-runtime.ts",
     "searcher/orderflow/observed-orderflow-journal.ts",
     "searcher/orderflow/orderflow-evidence.ts",
+    "searcher/competitor-triage.ts",
     "searcher/live-run-victim-selector.ts",
     "searcher/runtime/live-snapshot-client.ts",
     "searcher/backrun/state-stream-historical-replay.ts",
@@ -1312,9 +1329,11 @@ const CAPABILITY_INVALIDATION_RULES = Object.freeze({
     gates: Object.freeze(["gate4-touch"]),
     tests: Object.freeze([
       "src/searcher/test/evidence-and-oracle-wiring.test.ts",
+      "src/searcher/test/touch-v2-zero-hardcode-batch2.test.ts",
       "src/searcher/test/astra-f01-f08-regressions.test.ts",
+      "src/searcher/test/protocol-acceptance-test.ts",
     ]),
-    fullFamilyReacceptance: false,
+    fullFamilyReacceptance: true,
   }),
   pricing: Object.freeze({
     gates: Object.freeze(["gate2-pricing"]),
@@ -1325,6 +1344,7 @@ const CAPABILITY_INVALIDATION_RULES = Object.freeze({
     gates: Object.freeze(["evidence-parity"]),
     tests: Object.freeze([
       "src/searcher/test/evidence-and-oracle-wiring.test.ts",
+      "src/searcher/test/evidence-output-policy-batch1.test.ts",
       "src/searcher/test/production-runtime-phase-c.test.ts",
     ]),
     fullFamilyReacceptance: false,

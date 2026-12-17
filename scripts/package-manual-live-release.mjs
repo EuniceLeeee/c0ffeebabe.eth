@@ -31,8 +31,10 @@ import { parseArgs } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import {
   DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
+  assertProtocolAcceptanceLaunchReady,
   classifyAcceptanceInvalidationScope,
   computeAcceptanceCapabilityFingerprints,
+  mergeVerifiedCapabilityFingerprints,
   readAcceptanceReceipt,
   stampReceiptCapabilityFingerprints,
 } from './protocol-acceptance-guard.mjs';
@@ -660,30 +662,47 @@ export async function packageManualLiveRelease({
   }
 
   const stagedReceipt = readAcceptanceReceipt(stagedReceiptPath);
-  if (stagedReceipt?.capabilityFingerprints) {
-    const capDiff = classifyAcceptanceInvalidationScope(
+  if (!stagedReceipt?.capabilityFingerprints) {
+    throw new Error(
+      `packaging BLOCKED: staged acceptance receipt at ${stagedReceiptPath} is missing capabilityFingerprints (required for strict v2/capability release sealing)`,
+    );
+  }
+  const capDiff = classifyAcceptanceInvalidationScope(
+    stagedReceipt.capabilityFingerprints,
+    currentCapabilityFingerprints,
+  );
+  const acceptanceRequiredCaps = new Set(['compiler', 'pricing', 'touch']);
+  const unverifiedAcceptanceCaps = capDiff.changedCapabilities.filter(
+    (c) => acceptanceRequiredCaps.has(c),
+  );
+  if (capDiff.requiresFullFamilyReacceptance || unverifiedAcceptanceCaps.length > 0) {
+    throw new Error(
+      `packaging BLOCKED: acceptance receipt capabilityFingerprints stale for [${capDiff.changedCapabilities.join(', ')}] (requires protocol acceptance / Gate 4 rerun; gates: ${capDiff.invalidatedGates.join(', ')})`,
+    );
+  }
+  if (capDiff.changedCapabilities.length > 0) {
+    // Remaining changed capabilities (optimizationPolicy / lowering / settlement / sizing / evidence)
+    // were just verified by unprivileged npm run test:foundation-gates above; merge-stamp ONLY those.
+    const mergedFp = mergeVerifiedCapabilityFingerprints(
       stagedReceipt.capabilityFingerprints,
       currentCapabilityFingerprints,
+      capDiff.changedCapabilities,
     );
-    const acceptanceRequiredCaps = new Set(['compiler', 'pricing', 'touch']);
-    const unverifiedAcceptanceCaps = capDiff.changedCapabilities.filter(
-      (c) => acceptanceRequiredCaps.has(c),
-    );
-    if (capDiff.requiresFullFamilyReacceptance || unverifiedAcceptanceCaps.length > 0) {
-      throw new Error(
-        `packaging BLOCKED: acceptance receipt capabilityFingerprints stale for [${capDiff.changedCapabilities.join(', ')}] (requires protocol acceptance / Gate 4 rerun; gates: ${capDiff.invalidatedGates.join(', ')})`,
-      );
-    }
-    if (capDiff.changedCapabilities.length > 0) {
-      // Remaining changed capabilities (optimizationPolicy / lowering / settlement / sizing / evidence)
-      // were just verified by unprivileged npm run test:foundation-gates above; stamp onto staged receipt.
-      stampReceiptCapabilityFingerprints(stagedReceiptPath, currentCapabilityFingerprints, {
-        changedCapabilities: capDiff.changedCapabilities,
-        verifiedTargets: ['npm run test:foundation-gates'],
-        fullAcceptanceReran: false,
-      });
-    }
+    stampReceiptCapabilityFingerprints(stagedReceiptPath, mergedFp, {
+      changedCapabilities: capDiff.changedCapabilities,
+      verifiedTargets: ['npm run test:foundation-gates'],
+      fullAcceptanceReran: false,
+    });
   }
+  assertProtocolAcceptanceLaunchReady({
+    venuesRoot: stagedVenuesRoot,
+    receiptPath: stagedReceiptPath,
+    currentHead: pin.number,
+    environment: activationResult.familyEnv,
+    enforcement: 'enforce',
+    listenerSrcRoot: stagedListenerSrcRoot,
+    requireCapabilityFingerprints: true,
+  });
 
   mkdirSync(join(stagingRelease, 'evidence'), { mode: 0o700 });
   const qualificationBytes = Buffer.from(

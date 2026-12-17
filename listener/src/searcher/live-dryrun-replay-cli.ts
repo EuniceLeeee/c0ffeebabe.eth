@@ -2024,7 +2024,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         touchBindingsCache.set(readyDir, loaded);
         return loaded;
       } catch (err) {
-        if (replayMode === "production") throw err;
+        if (batchReplayMode === "production") throw err;
         touchBindingsCache.set(readyDir, null);
         return null;
       }
@@ -5145,7 +5145,7 @@ async function main(): Promise<void> {
             targetBlock,
             anchorBlock,
             hasOrderflowJournal: existsSync(orderflowWinFile) && winIdx.headByBlock.has(targetBlock - 1),
-            totalWindowRecords: winRecords.length,
+            totalWindowRecords: winIdx.allRecords.length,
             unconsumedAdmittedCandidates: unconsumedCandidates.length,
             missingRpcTxCount,
             evaluatedCount: evaluated.length,

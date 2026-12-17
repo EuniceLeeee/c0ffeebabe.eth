@@ -628,11 +628,16 @@ export function verifyLaunchProtocolAcceptance(profile, currentHead, environment
     legacyAcceptanceMod.resolveAcceptanceLayout(
       profile.acceptanceRoot ?? legacyAcceptanceMod.DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
     ).receiptFile;
+  const candidateListenerSrcRoot = join(profile.release, 'runtime/listener/src');
+  const effectiveListenerSrcRoot = existsSync(candidateListenerSrcRoot) ? candidateListenerSrcRoot : undefined;
   return legacyAcceptanceMod.assertProtocolAcceptanceLaunchReady({
     venuesRoot,
     receiptPath,
     currentHead,
     environment: releaseEnv,
+    ...(effectiveListenerSrcRoot !== undefined
+      ? { listenerSrcRoot: effectiveListenerSrcRoot, requireCapabilityFingerprints: true }
+      : {}),
   });
 }
 

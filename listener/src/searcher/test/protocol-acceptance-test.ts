@@ -47,7 +47,13 @@ import {
 } from "../blockscan-effective-mid.js";
 import { initEvents } from "../events.js";
 import { createBundleRouter } from "../execution/bundle-router.js";
+import { resolveExecutionLegOptimization } from "../execution/execution-leg-policy.js";
 import { SubmissionCoordinator } from "../execution/submission-coordinator.js";
+import {
+  createProductionRuntime,
+  resolveRuntimeCodeRoot,
+  type ProductionRuntime,
+} from "../production-runtime.js";
 import {
   LIVE_PRICE_PRODUCER_RESERVED,
   LIVE_PRICE_TRANSPORT_CAPACITY,
@@ -59,7 +65,6 @@ import {
 import { TemplatePlanner } from "../planner/planner.js";
 import { createProfitTokenValuation } from "../profit-token-valuation.js";
 import {
-  assembleLiveBlockScanRuntime,
   assertIsolatedRuntimeDirs,
   resolveBlockScanAtomicPolicy,
   type IsolatedRuntimeDirs,
@@ -954,35 +959,47 @@ async function warmAcceptancePricesViaLiveRuntime(input: {
       },
     });
 
-    let runtime: Awaited<ReturnType<typeof assembleLiveBlockScanRuntime>> | undefined;
+    let productionRuntime: ProductionRuntime | undefined;
     try {
-      runtime = await assembleLiveBlockScanRuntime({
-        env: runEnv,
-        dirs,
-        provider,
-        rpcUrl: input.rpcUrl,
-        botvmAddress: input.executor,
-        walletAddress: wallet.address,
-        defaultGasUsed,
-        atomicPolicy,
-        profitTokenValuation,
-        sharedPlanner,
-        bundleRouter,
-        submissionCoordinator,
-        eventContext,
-        runtimeAbort,
-        requestRuntimeStop,
-        onSimulationFatal: (reason) => requestRuntimeStop.fatal(reason),
-        isShuttingDown: () => shuttingDown,
-        discoveryAnchorBlock: input.anchorBlock,
-        allowDiscoveryWindowAfterAnchor: true,
-        historicalReadOnly: true,
-        dryRunRecordOnly: true,
-        priceWarmOnly: true,
-        admitCandidateSelectors: true,
-        ...(input.computeExtraRefresh ? { computeExtraRefresh: input.computeExtraRefresh } : {}),
+      const codeRootResolution = resolveRuntimeCodeRoot({
+        mode: "workspace",
+        workspaceListenerRoot: resolve(dirname(fileURLToPath(import.meta.url)), "../../.."),
       });
-      const warmSummary = await runtime.warm(input.anchorBlock);
+      productionRuntime = await createProductionRuntime({
+        provenance: Object.freeze({
+          hostKind: "acceptance",
+          sourceMode: "workspace",
+          codeRoot: codeRootResolution.codeRoot,
+          diagnosticOverrides: Object.freeze([]),
+        }),
+        blockScan: {
+          env: runEnv,
+          dirs,
+          provider,
+          rpcUrl: input.rpcUrl,
+          botvmAddress: input.executor,
+          walletAddress: wallet.address,
+          defaultGasUsed,
+          atomicPolicy,
+          profitTokenValuation,
+          sharedPlanner,
+          bundleRouter,
+          submissionCoordinator,
+          eventContext,
+          runtimeAbort,
+          requestRuntimeStop,
+          onSimulationFatal: (reason) => requestRuntimeStop.fatal(reason),
+          isShuttingDown: () => shuttingDown,
+          discoveryAnchorBlock: input.anchorBlock,
+          allowDiscoveryWindowAfterAnchor: true,
+          historicalReadOnly: true,
+          dryRunRecordOnly: true,
+          priceWarmOnly: true,
+          admitCandidateSelectors: true,
+          ...(input.computeExtraRefresh ? { computeExtraRefresh: input.computeExtraRefresh } : {}),
+        },
+      });
+      const warmSummary = await productionRuntime.warm(input.anchorBlock);
       if (fatalReason) throw fatalReason;
       for (const legacyFile of [
         input.layout.effectiveSnapshotFile,
@@ -991,7 +1008,8 @@ async function warmAcceptancePricesViaLiveRuntime(input: {
       ]) {
         rmSync(legacyFile, { force: true });
       }
-      const activeRuntime = runtime;
+      const activeProductionRuntime = productionRuntime;
+      const activeRuntime = productionRuntime.blockScanRuntime;
       let closed = false;
       return {
         snapshot: warmSummary.effectiveSnapshot,
@@ -1005,7 +1023,7 @@ async function warmAcceptancePricesViaLiveRuntime(input: {
           shuttingDown = true;
           if (!runtimeAbort.signal.aborted) runtimeAbort.abort(new Error("acceptance finished"));
           try {
-            await activeRuntime.shutdown().catch(() => {});
+            await activeProductionRuntime.shutdown().catch(() => {});
             provider.destroy();
           } finally {
             restoreScopedEnv();
@@ -1015,7 +1033,7 @@ async function warmAcceptancePricesViaLiveRuntime(input: {
     } catch (err) {
       shuttingDown = true;
       if (!runtimeAbort.signal.aborted) runtimeAbort.abort(err);
-      await runtime?.shutdown().catch(() => {});
+      await productionRuntime?.shutdown().catch(() => {});
       provider.destroy();
       restoreScopedEnv();
       throw err;
@@ -2498,6 +2516,7 @@ export async function tryZeroAnvil5AReplay(input: {
       programKey: witnessInput.programEntry.programKey,
       sourceIdentity: preIdentity,
       ignoreBindingCache: true,
+      liveOptimization: resolveExecutionLegOptimization({ purpose: "execution-flow", isCredit: false }),
     });
     const forwardLeg = trialForward.legs[0]?.leg;
     if (!forwardLeg) return null;
@@ -2869,6 +2888,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
             programKey: input.programEntry.programKey,
             sourceIdentity: preIdentity,
             ignoreBindingCache: true,
+            liveOptimization: resolveExecutionLegOptimization({ purpose: "execution-flow", isCredit: false }),
           });
           const forwardLeg = trialForward.legs[0]?.leg;
           if (!forwardLeg) {
@@ -2955,6 +2975,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
                   transactionOrigin: input.transactionOrigin,
                   sourceIdentity: supIdentity,
                   ignoreBindingCache: true,
+                  liveOptimization: resolveExecutionLegOptimization({ purpose: "execution-flow", isCredit: false }),
                 });
                 const supLeg = supTrial.legs[0]?.leg;
                 if (!supLeg) continue;
@@ -3181,6 +3202,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
               programKey: input.programEntry.programKey,
               sourceIdentity: revIdentity,
               ignoreBindingCache: true,
+              liveOptimization: resolveExecutionLegOptimization({ purpose: "execution-flow", isCredit: false }),
             });
             if (trialRev.issues.length > 0) compileIssues5B.push(...trialRev.issues);
             for (const entry of trialRev.legs) {
@@ -3204,6 +3226,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
             programKey: input.programEntry.programKey,
             sourceIdentity: fwdIdentity5B,
             ignoreBindingCache: true,
+            liveOptimization: resolveExecutionLegOptimization({ purpose: "execution-flow", isCredit: false }),
           });
           if (trialFwd5B.issues.length > 0) compileIssues5B.push(...trialFwd5B.issues);
           for (const entry of trialFwd5B.legs) {
@@ -3300,6 +3323,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
                 transactionOrigin: input.transactionOrigin,
                 sourceIdentity: supIdentity,
                 ignoreBindingCache: true,
+                liveOptimization: resolveExecutionLegOptimization({ purpose: "execution-flow", isCredit: false }),
               });
               const supLeg = supTrial.legs[0]?.leg;
               if (!supLeg) continue;

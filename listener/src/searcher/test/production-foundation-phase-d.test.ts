@@ -417,13 +417,13 @@ test("Phase D: Acceptance Dependency Fingerprints track real repo capabilities a
     assert.deepEqual(lowerScope.invalidatedGates, ["execution-parity", "lowering-parity"]);
     assert.equal(lowerScope.requiresFullFamilyReacceptance, false);
 
-    // Touch-only edit invalidates gate4-touch only.
+    // Touch-only edit invalidates gate4-touch and requires real Gate 4 + Rule 4.3 re-acceptance (never unit-test stamping).
     writeRel("searcher/backrun/victim-touch.ts", "export const touchV = 2;\n");
     const afterTouch = computeAcceptanceCapabilityFingerprints(tmp);
     const touchScope = classifyAcceptanceInvalidationScope(afterLower, afterTouch);
     assert.deepEqual(touchScope.changedCapabilities, ["touch"]);
     assert.deepEqual(touchScope.invalidatedGates, ["gate4-touch"]);
-    assert.equal(touchScope.requiresFullFamilyReacceptance, false);
+    assert.equal(touchScope.requiresFullFamilyReacceptance, true);
 
     // Transitive import discovery: adding a helper imported by execution-leg-policy.ts is picked up automatically!
     writeRel("searcher/execution/execution-leg-policy-helper.ts", "export const helperV = 1;\n");

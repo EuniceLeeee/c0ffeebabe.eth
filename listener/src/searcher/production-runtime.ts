@@ -29,6 +29,12 @@ import {
   type BackrunVictimRuntimeOptions,
 } from "./runtime/backrun-victim-runtime.js";
 import {
+  ObservedOrderflowJournal,
+  persistOrderflowJournalCloseReceipt,
+  type OrderflowJournalCloseReceipt,
+} from "./orderflow/observed-orderflow-journal.js";
+import {
+  SYSTEM_RUNTIME_CLOCK,
   createAcceptanceRuntimeEnvironment,
   createBenchmarkRuntimeEnvironment,
   createLiveRuntimeEnvironment,
@@ -63,6 +69,7 @@ export interface ProductionModules {
     readonly createExecutionLegAuthority: ReturnType<typeof createExecutionCore>["createExecutionLegAuthority"];
   };
   readonly solver: {
+    readonly openSolverSearchSession: ReturnType<typeof createExecutionCore>["openSolverSearchSession"];
     readonly coarseAmounts: typeof coarseAmounts;
     readonly selectRefinementBatch: typeof selectRefinementBatch;
     readonly searchSimAmounts: typeof searchSimAmounts;
@@ -83,23 +90,10 @@ export interface ProductionModules {
   };
 }
 
-/**
- * Thin unified factory for production capability modules.
- * Live, Acceptance, Historical Replay, and Benchmark hosts all construct independent
- * module instances from explicit `RuntimeEnvironment` inputs without sharing mutable caches.
- */
-export function createProductionModules(environment: RuntimeEnvironment): ProductionModules {
-  const executionCore = createExecutionCore({
-    env: environment.env as NodeJS.ProcessEnv,
-    dryRun: environment.dryRun,
-    rpcUrl: environment.rpcUrl,
-    executor: environment.executor,
-    owner: environment.owner,
-    executorCode: environment.executorCode,
-    ...(environment.override ? { override: environment.override } : {}),
-    ...(environment.chainDiagnostics ? { chainDiagnostics: environment.chainDiagnostics } : {}),
-  });
-
+export function createProductionModulesFromExecutionCore(
+  executionCore: ReturnType<typeof createExecutionCore>,
+  environment: RuntimeEnvironment,
+): ProductionModules {
   return Object.freeze({
     environment,
     provenance: environment.provenance,
@@ -109,6 +103,7 @@ export function createProductionModules(environment: RuntimeEnvironment): Produc
       createExecutionLegAuthority: executionCore.createExecutionLegAuthority,
     }),
     solver: Object.freeze({
+      openSolverSearchSession: executionCore.openSolverSearchSession,
       coarseAmounts,
       selectRefinementBatch,
       searchSimAmounts,
@@ -130,22 +125,121 @@ export function createProductionModules(environment: RuntimeEnvironment): Produc
   });
 }
 
+/**
+ * Thin unified factory for production capability modules.
+ * Live, Acceptance, Historical Replay, and Benchmark hosts all construct independent
+ * module instances from explicit `RuntimeEnvironment` inputs without sharing mutable caches.
+ */
+export function createProductionModules(environment: RuntimeEnvironment): ProductionModules {
+  const executionCore = createExecutionCore({
+    env: environment.env as NodeJS.ProcessEnv,
+    dryRun: environment.dryRun,
+    rpcUrl: environment.rpcUrl,
+    executor: environment.executor,
+    owner: environment.owner,
+    executorCode: environment.executorCode,
+    ...(environment.override ? { override: environment.override } : {}),
+    ...(environment.chainDiagnostics ? { chainDiagnostics: environment.chainDiagnostics } : {}),
+  });
+  return createProductionModulesFromExecutionCore(executionCore, environment);
+}
+
+export type ProductionOrderflowJournalConfig =
+  | ObservedOrderflowJournal
+  | {
+      readonly directory: string;
+      readonly retainBlocks?: number;
+      readonly gcGraceMs?: number;
+      readonly onError?: (err: Error) => void;
+      readonly onCloseReceipt?: (
+        receipt: OrderflowJournalCloseReceipt,
+        persisted: ReturnType<typeof persistOrderflowJournalCloseReceipt>,
+      ) => void;
+    };
+
+export function assertCompatibleBackrunOverrides(
+  initialized: BackrunVictimRuntimeOptions,
+  overrides?: Partial<Omit<BackrunVictimRuntimeOptions, "runtime">>,
+): void {
+  if (!overrides) return;
+  if (overrides.rpcUrl !== undefined && overrides.rpcUrl !== initialized.rpcUrl) {
+    throw new Error(
+      `ensureBackrunRuntime config conflict on rpcUrl: initialized vs override differ`,
+    );
+  }
+  if (
+    overrides.executorAddress !== undefined &&
+    overrides.executorAddress.toLowerCase() !== initialized.executorAddress.toLowerCase()
+  ) {
+    throw new Error(
+      `ensureBackrunRuntime config conflict on executorAddress: ${initialized.executorAddress} vs ${overrides.executorAddress}`,
+    );
+  }
+  if (
+    overrides.ownerAddress !== undefined &&
+    overrides.ownerAddress.toLowerCase() !== initialized.ownerAddress.toLowerCase()
+  ) {
+    throw new Error(
+      `ensureBackrunRuntime config conflict on ownerAddress: ${initialized.ownerAddress} vs ${overrides.ownerAddress}`,
+    );
+  }
+  const scalarFields = [
+    "dryRun",
+    "rpcConcurrency",
+    "standingMarkerPath",
+    "bribeBps",
+    "minNetProfitWei",
+    "minSpreadBps",
+    "evalBudgetMs",
+    "round3bTailBudgetMs",
+  ] as const;
+  for (const field of scalarFields) {
+    if (overrides[field] !== undefined && overrides[field] !== initialized[field]) {
+      throw new Error(
+        `ensureBackrunRuntime config conflict on ${field}: ${String(initialized[field])} vs ${String(overrides[field])}`,
+      );
+    }
+  }
+  if (overrides.collector !== undefined && overrides.collector !== initialized.collector) {
+    throw new Error("ensureBackrunRuntime config conflict on collector: already initialized with a different collector");
+  }
+  if (overrides.onWaveReady !== undefined && overrides.onWaveReady !== initialized.onWaveReady) {
+    throw new Error("ensureBackrunRuntime config conflict on onWaveReady: already initialized with a different handler");
+  }
+  if (overrides.historicalReplay !== undefined) {
+    const a = initialized.historicalReplay;
+    const b = overrides.historicalReplay;
+    if (
+      !a ||
+      a.simulatorUrl !== b.simulatorUrl ||
+      a.victimHash.toLowerCase() !== b.victimHash.toLowerCase() ||
+      a.prefix.length !== b.prefix.length
+    ) {
+      throw new Error("ensureBackrunRuntime config conflict on historicalReplay");
+    }
+  }
+}
+
 export interface CreateProductionRuntimeInput {
   readonly provenance: RuntimeProvenance;
   readonly blockScan: AssembleLiveBlockScanRuntimeInput;
   readonly backrun?: Omit<BackrunVictimRuntimeOptions, "runtime">;
+  readonly orderflowJournal?: ProductionOrderflowJournalConfig;
 }
 
 export interface ProductionRuntime {
   readonly provenance: RuntimeProvenance;
+  readonly modules: ProductionModules;
   readonly blockScanRuntime: Awaited<ReturnType<typeof assembleLiveBlockScanRuntime>>;
   readonly executionCore: Awaited<ReturnType<typeof assembleLiveBlockScanRuntime>>["executionCore"];
+  readonly orderflowJournal?: ObservedOrderflowJournal;
   readonly warm: Awaited<ReturnType<typeof assembleLiveBlockScanRuntime>>["warm"];
   readonly stepBlock: Awaited<ReturnType<typeof assembleLiveBlockScanRuntime>>["stepBlock"];
   readonly openExecutionLegSession: Awaited<ReturnType<typeof assembleLiveBlockScanRuntime>>["openExecutionLegSession"];
   ensureBackrunRuntime(
     overrides?: Partial<Omit<BackrunVictimRuntimeOptions, "runtime">>,
   ): Promise<BackrunVictimRuntime>;
+  closeOrderflowJournal(): Promise<OrderflowJournalCloseReceipt | null>;
   replayStateStream(input: {
     readonly bundle: HistoricalStateStreamReplayBundle | null | undefined;
     readonly replayMode?: ReplayExecutionMode;
@@ -169,20 +263,72 @@ export interface ProductionRuntime {
 /**
  * Thin unified Production Runtime entry assembling BlockScan + lazy Backrun/State-Stream
  * over the exact same `ExecutionCore` and host provenance without relocating existing files.
- * Concurrent calls to `ensureBackrunRuntime` coalesce on one initialization promise.
+ * Concurrent calls to `ensureBackrunRuntime` validate option compatibility and coalesce on
+ * one initialization promise so no caller can silently swallow another's configuration.
  */
 export async function createProductionRuntime(
   input: CreateProductionRuntimeInput,
 ): Promise<ProductionRuntime> {
   const blockScanRuntime = await assembleLiveBlockScanRuntime(input.blockScan);
+  const environment: RuntimeEnvironment = Object.freeze({
+    hostKind: input.provenance.hostKind,
+    provenance: input.provenance,
+    env: Object.freeze({ ...input.blockScan.env }),
+    clock: SYSTEM_RUNTIME_CLOCK,
+    dryRun: Boolean(input.blockScan.atomicPolicy.dryRun || input.blockScan.dryRunRecordOnly),
+    rpcUrl: input.blockScan.rpcUrl,
+    executor: blockScanRuntime.executionCore.executor,
+    owner: blockScanRuntime.executionCore.owner,
+    executorCode: blockScanRuntime.executionCore.code,
+  });
+  const modules = createProductionModulesFromExecutionCore(blockScanRuntime.executionCore, environment);
+
+  const ownsOrderflowJournal = Boolean(
+    input.orderflowJournal && !(input.orderflowJournal instanceof ObservedOrderflowJournal),
+  );
+  const orderflowJournalOnClose =
+    input.orderflowJournal && !(input.orderflowJournal instanceof ObservedOrderflowJournal)
+      ? input.orderflowJournal.onCloseReceipt
+      : undefined;
+  const orderflowJournal: ObservedOrderflowJournal | undefined = input.orderflowJournal
+    ? input.orderflowJournal instanceof ObservedOrderflowJournal
+      ? input.orderflowJournal
+      : new ObservedOrderflowJournal({
+          directory: input.orderflowJournal.directory,
+          ...(input.orderflowJournal.retainBlocks !== undefined
+            ? { retainBlocks: input.orderflowJournal.retainBlocks }
+            : {}),
+          ...(input.orderflowJournal.gcGraceMs !== undefined
+            ? { gcGraceMs: input.orderflowJournal.gcGraceMs }
+            : {}),
+          ...(input.orderflowJournal.onError ? { onError: input.orderflowJournal.onError } : {}),
+        })
+    : undefined;
+  let orderflowJournalClosePromise: Promise<OrderflowJournalCloseReceipt | null> | undefined;
+  const closeOrderflowJournal = async (): Promise<OrderflowJournalCloseReceipt | null> => {
+    if (!orderflowJournal || !ownsOrderflowJournal) return null;
+    if (orderflowJournalClosePromise) return orderflowJournalClosePromise;
+    orderflowJournalClosePromise = (async () => {
+      const receipt = await orderflowJournal.close();
+      const persisted = persistOrderflowJournalCloseReceipt(receipt);
+      orderflowJournalOnClose?.(receipt, persisted);
+      return receipt;
+    })();
+    return orderflowJournalClosePromise;
+  };
+
   let victimRuntime: BackrunVictimRuntime | undefined;
+  let initializedBackrunOpts: BackrunVictimRuntimeOptions | undefined;
   let backrunInitInFlight: Promise<BackrunVictimRuntime> | undefined;
 
   const ensureBackrunRuntime = async (
     overrides?: Partial<Omit<BackrunVictimRuntimeOptions, "runtime">>,
   ): Promise<BackrunVictimRuntime> => {
-    if (victimRuntime) return victimRuntime;
-    if (backrunInitInFlight) return backrunInitInFlight;
+    if (initializedBackrunOpts) {
+      assertCompatibleBackrunOverrides(initializedBackrunOpts, overrides);
+      if (victimRuntime) return victimRuntime;
+      if (backrunInitInFlight) return backrunInitInFlight;
+    }
     const base = input.backrun;
     const opts: BackrunVictimRuntimeOptions = {
       runtime: blockScanRuntime,
@@ -194,10 +340,15 @@ export async function createProductionRuntime(
       ...(base ?? {}),
       ...(overrides ?? {}),
     };
+    initializedBackrunOpts = opts;
     backrunInitInFlight = createBackrunVictimRuntime(opts)
       .then((vr) => {
         victimRuntime = vr;
         return vr;
+      })
+      .catch((err) => {
+        initializedBackrunOpts = undefined;
+        throw err;
       })
       .finally(() => {
         backrunInitInFlight = undefined;
@@ -211,12 +362,15 @@ export async function createProductionRuntime(
 
   return Object.freeze({
     provenance: input.provenance,
+    modules,
     blockScanRuntime,
     executionCore: blockScanRuntime.executionCore,
+    ...(orderflowJournal ? { orderflowJournal } : {}),
     warm: blockScanRuntime.warm,
     stepBlock: blockScanRuntime.stepBlock,
     openExecutionLegSession: blockScanRuntime.openExecutionLegSession,
     ensureBackrunRuntime,
+    closeOrderflowJournal,
     async replayStateStream(replayInput: Parameters<ProductionRuntime["replayStateStream"]>[0]) {
       const vr = await ensureBackrunRuntime();
       await vr.ready();
@@ -265,9 +419,11 @@ export async function createProductionRuntime(
       if (victimRuntime) {
         const vr = victimRuntime;
         victimRuntime = undefined;
+        initializedBackrunOpts = undefined;
         await vr.shutdown();
       }
       await blockScanRuntime.shutdown();
+      await closeOrderflowJournal().catch(() => {});
     },
   });
 }
