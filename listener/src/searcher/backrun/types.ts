@@ -44,6 +44,10 @@ export interface BackrunPendingTxEvent {
   readonly maxFeePerBlobGas?: string;
   readonly signature?: TxSignatureFields;
   readonly rawSignedTx?: string;
+  /** Ordered user tx hashes when delivered as a multi-tx user bundle (e.g. SERVO `newPendingBundles`). */
+  readonly bundleTxHashes?: readonly string[];
+  /** Preceding transactions in the user bundle that must execute before this transaction. */
+  readonly bundlePrefixTxs?: readonly BackrunPendingTxEvent[];
 }
 
 export interface BackrunBlockHeader {
@@ -104,6 +108,8 @@ export interface BackrunOverlayCycleCandidate {
 
 export interface BackrunBundleSubmissionRequest {
   readonly victimTxHash: string;
+  /** Ordered user tx hashes when backrunning a multi-tx user bundle (defaults to `[victimTxHash]`). */
+  readonly victimTxHashes?: readonly string[];
   readonly victimRawSignedTx?: string;
   readonly signedBackrunRawTx: string;
   readonly targetBlock: number;
@@ -114,7 +120,7 @@ export interface BackrunBundleSubmissionRequest {
   readonly prefixTxCount?: number;
   readonly chainedPriorNonce?: bigint;
   readonly decisionId?: string;
-  readonly bucket?: "public-a" | "public-b-pamm" | "mev-blocker" | "state-stream";
+  readonly bucket?: "public-a" | "public-b-pamm" | "mev-blocker" | "servo" | "state-stream";
   readonly expectedGrossProfitWeth: bigint;
   readonly expectedBaseGasCostWei: bigint;
   readonly coinbaseBidWei: bigint;
@@ -166,6 +172,7 @@ export interface BackrunBundleExecutor {
 
 export interface BackrunRedactionSecrets {
   readonly apiKey?: string;
+  readonly servoApiKey?: string;
   readonly rpcUrl?: string;
   readonly privateKey?: string;
 }
@@ -184,6 +191,7 @@ export function scrubBackrunSecrets(text: string, secrets: BackrunRedactionSecre
     }
   };
   redactHexSecret(secrets.apiKey, "MEV_BLOCKER_KEY");
+  redactHexSecret(secrets.servoApiKey, "SERVO_API_KEY");
   redactHexSecret(secrets.privateKey, "PRIVATE_KEY");
   const rpc = secrets.rpcUrl?.trim();
   if (rpc) {

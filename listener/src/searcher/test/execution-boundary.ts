@@ -373,6 +373,7 @@ export function executionBoundaryViolations(file: string, text: string): string[
     "solver/solver.ts": ["multipleAmounts", "refineAmountBatches"],
     "execution/builder-bundle-channel.ts": ["signBackrunTarget", "backrunTargets"],
     "execution/mev-blocker-channel.ts": ["signBackrunTarget", "backrunTargets"],
+    "execution/servo-channel.ts": ["signBackrunTarget", "backrunTargets"],
     "execution/bundle-router.ts": ["paymentSigningParams"],
   };
   const requiredSpreads: Record<string, string[]> = {
@@ -430,6 +431,8 @@ export function executionBoundaryViolations(file: string, text: string): string[
     forbidden.add("createBundleRouter");
     forbidden.add("BuilderBundleExecutor");
     forbidden.add("MevBlockerChannel");
+    forbidden.add("ServoExecutor");
+    forbidden.add("ServoChannel");
     forbidden.add("submit");
   }
   const checkOptFlagLiterals = !OPTIMIZATION_POLICY_ALLOWED_FILES.has(path);

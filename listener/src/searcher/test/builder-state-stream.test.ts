@@ -1387,24 +1387,35 @@ test("parseBackrunTriggerConfig & parseBuilderStateStreamTriggerEnv: all valid c
     mevBlocker: false,
     publicMempool: false,
     builderStateStream: false,
+    servo: false,
   });
   assert.deepEqual(parseBackrunTriggerConfig("builder-state-stream"), {
     mode: "builder-state-stream",
     mevBlocker: false,
     publicMempool: false,
     builderStateStream: true,
+    servo: false,
   });
   assert.deepEqual(parseBackrunTriggerConfig("builder-state-stream,mev-blocker"), {
     mode: "mev-blocker,builder-state-stream",
     mevBlocker: true,
     publicMempool: false,
     builderStateStream: true,
+    servo: false,
   });
   assert.deepEqual(parseBackrunTriggerConfig("public-mempool,builder-state-stream,mev-blocker"), {
     mode: "mev-blocker,public-mempool,builder-state-stream",
     mevBlocker: true,
     publicMempool: true,
     builderStateStream: true,
+    servo: false,
+  });
+  assert.deepEqual(parseBackrunTriggerConfig("servo,public-mempool,builder-state-stream,mev-blocker"), {
+    mode: "mev-blocker,public-mempool,builder-state-stream,servo",
+    mevBlocker: true,
+    publicMempool: true,
+    builderStateStream: true,
+    servo: true,
   });
   assert.throws(() => parseBackrunTriggerConfig("builder-state-stream,builder-state-stream"), /duplicate/);
   assert.throws(() => parseBackrunTriggerConfig("ofa"), /SEARCHER_BACKRUN_TRIGGER/);

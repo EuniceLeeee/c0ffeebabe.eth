@@ -21,6 +21,9 @@ export const ORDERFLOW_HEAD_FLAG_MEV_BLOCKER_SPAN2 = 0x08;
 export const ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED = 0x10;
 export const ORDERFLOW_HEAD_FLAG_STATE_STREAM_TITAN_EU_CONNECTED = 0x20;
 export const ORDERFLOW_HEAD_FLAG_STATE_STREAM_OTHER_CONNECTED = 0x40;
+export const ORDERFLOW_HEAD_FLAG_SERVO_CONNECTED = 0x80;
+/** Stored in byte 3 of `head_observed` records (zero in older segments -> `false`). */
+export const ORDERFLOW_HEAD_EXT_FLAG_SERVO_SPAN2 = 0x01;
 
 export type OrderflowRecordKind =
   | "head_observed"
@@ -30,7 +33,7 @@ export type OrderflowRecordKind =
   | "journal_gap_marker"
   | "block_window_sealed"
   | "block_window_integrity";
-export type OrderflowTxSource = "mev-blocker" | "public-mempool";
+export type OrderflowTxSource = "mev-blocker" | "public-mempool" | "servo";
 export type OrderflowStateStreamName = "bombora" | "titan-eu" | "other";
 export type OrderflowStateStreamAddressRole = "priced" | "stateDiff" | "withdrawn";
 export type OrderflowJournalGapReason = "buffer_overflow" | "flush_error";
@@ -76,11 +79,13 @@ const CODE_TO_SEAL_REASON: Record<number, OrderflowBlockSealReason | undefined> 
 const SOURCE_TO_CODE: Record<OrderflowTxSource, number> = {
   "mev-blocker": 1,
   "public-mempool": 2,
+  servo: 3,
 };
 
 const CODE_TO_SOURCE: Record<number, OrderflowTxSource | undefined> = {
   1: "mev-blocker",
   2: "public-mempool",
+  3: "servo",
 };
 
 const STREAM_TO_CODE: Record<OrderflowStateStreamName, number> = {
@@ -169,6 +174,8 @@ export interface OrderflowHeadFlags {
   readonly stateStreamBomboraConnected?: boolean;
   readonly stateStreamTitanEuConnected?: boolean;
   readonly stateStreamOtherConnected?: boolean;
+  readonly servoConnected?: boolean;
+  readonly servoSpan2?: boolean;
 }
 
 export function encodeOrderflowHeadFlags(flags: OrderflowHeadFlags): number {
@@ -180,10 +187,17 @@ export function encodeOrderflowHeadFlags(flags: OrderflowHeadFlags): number {
   if (flags.stateStreamBomboraConnected) mask |= ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED;
   if (flags.stateStreamTitanEuConnected) mask |= ORDERFLOW_HEAD_FLAG_STATE_STREAM_TITAN_EU_CONNECTED;
   if (flags.stateStreamOtherConnected) mask |= ORDERFLOW_HEAD_FLAG_STATE_STREAM_OTHER_CONNECTED;
+  if (flags.servoConnected) mask |= ORDERFLOW_HEAD_FLAG_SERVO_CONNECTED;
   return mask & 0xff;
 }
 
-export function decodeOrderflowHeadFlags(mask: number): OrderflowHeadFlags {
+export function encodeOrderflowHeadExtFlags(flags: OrderflowHeadFlags): number {
+  let ext = 0;
+  if (flags.servoSpan2) ext |= ORDERFLOW_HEAD_EXT_FLAG_SERVO_SPAN2;
+  return ext & 0xff;
+}
+
+export function decodeOrderflowHeadFlags(mask: number, extMask = 0): OrderflowHeadFlags {
   return Object.freeze({
     mevBlockerConnected: (mask & ORDERFLOW_HEAD_FLAG_MEV_BLOCKER_CONNECTED) !== 0,
     publicMempoolConnected: (mask & ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED) !== 0,
@@ -192,6 +206,8 @@ export function decodeOrderflowHeadFlags(mask: number): OrderflowHeadFlags {
     stateStreamBomboraConnected: (mask & ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED) !== 0,
     stateStreamTitanEuConnected: (mask & ORDERFLOW_HEAD_FLAG_STATE_STREAM_TITAN_EU_CONNECTED) !== 0,
     stateStreamOtherConnected: (mask & ORDERFLOW_HEAD_FLAG_STATE_STREAM_OTHER_CONNECTED) !== 0,
+    servoConnected: (mask & ORDERFLOW_HEAD_FLAG_SERVO_CONNECTED) !== 0,
+    servoSpan2: (extMask & ORDERFLOW_HEAD_EXT_FLAG_SERVO_SPAN2) !== 0,
   });
 }
 
@@ -314,7 +330,7 @@ export function encodeOrderflowRecord(rec: OrderflowJournalRecord): Buffer {
   if (rec.kind === "head_observed") {
     assert(HASH32_RE.test(rec.hash), `invalid 32-byte orderflow hash: ${rec.hash}`);
     buf[2] = rec.flagsMask & 0xff;
-    buf[3] = 0;
+    buf[3] = encodeOrderflowHeadExtFlags(rec.flags);
     Buffer.from(rec.hash.slice(2), "hex").copy(buf, 16);
     return buf;
   }
@@ -387,7 +403,7 @@ export function decodeOrderflowRecord(buf: Buffer, offset = 0): OrderflowJournal
       seenAtMs,
       hash,
       flagsMask: byte2,
-      flags: decodeOrderflowHeadFlags(byte2),
+      flags: decodeOrderflowHeadFlags(byte2, byte3),
     });
   }
   if (kind === "state_stream_address_observed") {
@@ -1279,7 +1295,7 @@ export function indexOrderflowWindowRecords(
 ): IndexedOrderflowWindow {
   const headByBlockRaw = new Map<
     number,
-    { seenAtMs: number; blockHash: string; flagsMask: number; hashes: Set<string> }
+    { seenAtMs: number; blockHash: string; flagsMask: number; extFlagsMask: number; hashes: Set<string> }
   >();
   const reorgHeadBlocks = new Set<number>();
   const txRecordsByHash = new Map<
@@ -1320,12 +1336,14 @@ export function indexOrderflowWindowRecords(
         hasStateStreamTelemetry = true;
       }
       const normBlockHash = rec.hash.toLowerCase();
+      const recExtFlagsMask = encodeOrderflowHeadExtFlags(rec.flags);
       const prev = headByBlockRaw.get(rec.headBlock);
       if (!prev) {
         headByBlockRaw.set(rec.headBlock, {
           seenAtMs: rec.seenAtMs,
           blockHash: normBlockHash,
           flagsMask: rec.flagsMask,
+          extFlagsMask: recExtFlagsMask,
           hashes: new Set([normBlockHash]),
         });
       } else {
@@ -1341,6 +1359,7 @@ export function indexOrderflowWindowRecords(
         // conflicting hashes at the same height are isolated via `reorgHeadBlocks`.
         if (prev.hashes.size === 1) {
           prev.flagsMask |= rec.flagsMask;
+          prev.extFlagsMask |= recExtFlagsMask;
         }
       }
     } else if (rec.kind === "state_stream_address_observed") {
@@ -1468,7 +1487,7 @@ export function indexOrderflowWindowRecords(
       Object.freeze({
         seenAtMs: entry.seenAtMs,
         blockHash: entry.blockHash,
-        flags: decodeOrderflowHeadFlags(entry.flagsMask),
+        flags: decodeOrderflowHeadFlags(entry.flagsMask, entry.extFlagsMask),
         distinctHashCount: entry.hashes.size,
       }),
     );
@@ -1883,7 +1902,10 @@ export function classifyVictimOrderflowVisibility(
   }
 
   const parentFlags = parentHead.flags;
-  const txTriggerConnected = parentFlags.mevBlockerConnected || parentFlags.publicMempoolConnected;
+  const txTriggerConnected =
+    parentFlags.mevBlockerConnected ||
+    parentFlags.publicMempoolConnected ||
+    Boolean(parentFlags.servoConnected);
   const stateStreamConnected = Boolean(
     parentFlags.stateStreamBomboraConnected ||
       parentFlags.stateStreamTitanEuConnected ||
@@ -1933,7 +1955,9 @@ export function classifyVictimOrderflowVisibility(
       const activeForN = admittedBeforeN.find((r) => {
         if (r.headBlock === targetBlock - 1) return true;
         if (r.headBlock === targetBlock - 2) {
-          return r.source === "mev-blocker" ? headNm2Flags.mevBlockerSpan2 : headNm2Flags.publicMempoolSpan2;
+          if (r.source === "mev-blocker") return headNm2Flags.mevBlockerSpan2;
+          if (r.source === "servo") return Boolean(headNm2Flags.servoSpan2);
+          return headNm2Flags.publicMempoolSpan2;
         }
         return false;
       });
@@ -2224,7 +2248,9 @@ export function selectUnconsumedObservedVictimsForBlock(input: {
           Boolean(
             r.source === "mev-blocker"
               ? headNm2Flags?.mevBlockerSpan2
-              : headNm2Flags?.publicMempoolSpan2,
+              : r.source === "servo"
+                ? headNm2Flags?.servoSpan2
+                : headNm2Flags?.publicMempoolSpan2,
           ));
       if (!coversN) continue;
       if (!selected.has(txHash)) {
