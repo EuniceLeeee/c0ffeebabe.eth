@@ -19,7 +19,9 @@ import {
   computeReadyTableRegistryDigest,
   getEffectiveReadyTableRegistry,
   listReleaseStagingSpecs,
+  resolveAllowedRunShadowLogFiles,
   resolveReadyCompanionArtifacts,
+  resolveVictimShadowLogSpecs,
   type ReleaseStagingSpec,
 } from "./production-startup-package.mjs";
 import {
@@ -47,14 +49,17 @@ export type { StateStreamShadowClue };
 export const DEFAULT_MANUAL_LIVE_RUNS_ROOT = "/opt/mev-cloud/manual-live/runs";
 export const DEFAULT_MANUAL_LIVE_ORDERFLOW_JOURNAL_DIR = "/opt/mev-cloud/manual-live/orderflow-journal";
 
+export function getLiveRunVictimShadowSpecs(): ReadonlyArray<{
+  readonly file: string;
+  readonly channel: string;
+}> {
+  return resolveVictimShadowLogSpecs();
+}
+
 export const LIVE_RUN_VICTIM_SHADOW_SPECS: ReadonlyArray<{
   readonly file: string;
   readonly channel: string;
-}> = Object.freeze([
-  Object.freeze({ file: "backrun-builder-shadow.jsonl", channel: "public-mempool" }),
-  Object.freeze({ file: "backrun-shadow.jsonl", channel: "mev-blocker" }),
-  Object.freeze({ file: "backrun-pamm-overlay-shadow.jsonl", channel: "public-b-pamm" }),
-]);
+}> = getLiveRunVictimShadowSpecs();
 
 export const LIVE_RUN_READY_ALLOWLIST: readonly string[] = Object.freeze(
   listReleaseStagingSpecs().map((spec) => spec.stagedName),
@@ -230,7 +235,9 @@ function inspectRunDirDirectly(runDir: string): LiveRunCatalogEntry | null {
   const permit = extractSafePermitMeta(readJsonSafe("permit.json"));
   const win = readJsonSafe("window.json");
   const req = readJsonSafe("request.json");
-  const shadowFilesPresent = LIVE_RUN_VICTIM_SHADOW_SPECS.map((s) => s.file).filter((f) => existsSync(join(runDir, f)));
+  const shadowFilesPresent = getLiveRunVictimShadowSpecs()
+    .map((s) => s.file)
+    .filter((f) => existsSync(join(runDir, f)));
   const eventsPath = join(runDir, "events.jsonl");
   const evBounds = existsSync(eventsPath)
     ? parseObservedBlockBoundsFromEvents(readFileSync(eventsPath, "utf8"))
@@ -294,8 +301,8 @@ function runScopedSudoPythonJson<T>(script: string, args: readonly string[]): T 
 const SUDO_CATALOG_SCRIPT = `
 import datetime, json, os, sys
 root = sys.argv[1]
-single_dir = sys.argv[2] if len(sys.argv) > 2 else ""
-shadow_names = ["backrun-builder-shadow.jsonl", "backrun-shadow.jsonl", "backrun-pamm-overlay-shadow.jsonl"]
+shadow_names = json.loads(sys.argv[2]) if len(sys.argv) > 2 else []
+single_dir = sys.argv[3] if len(sys.argv) > 3 else ""
 
 def parse_int(v):
     if isinstance(v, bool): return None
@@ -412,9 +419,9 @@ else:
 const SUDO_READ_SHADOWS_SCRIPT = `
 import json, os, sys
 run_dir = sys.argv[1]
-allowed = {"backrun-builder-shadow.jsonl", "backrun-shadow.jsonl", "backrun-pamm-overlay-shadow.jsonl", "state-stream-shadow.jsonl"}
+allowed = set(json.loads(sys.argv[2])) if len(sys.argv) > 2 else set()
 out = {}
-for name in sys.argv[2:]:
+for name in sys.argv[3:]:
     if name not in allowed: continue
     p = os.path.join(run_dir, name)
     if os.path.isfile(p):
@@ -479,7 +486,11 @@ function listLiveRunCatalog(runsRoot: string): { entries: readonly LiveRunCatalo
     }
     return { entries, usedSudoReader: false };
   }
-  const entries = runScopedSudoPythonJson<LiveRunCatalogEntry[]>(SUDO_CATALOG_SCRIPT, [runsRoot]);
+  const shadowNamesJson = JSON.stringify(getLiveRunVictimShadowSpecs().map((s) => s.file));
+  const entries = runScopedSudoPythonJson<LiveRunCatalogEntry[]>(SUDO_CATALOG_SCRIPT, [
+    runsRoot,
+    shadowNamesJson,
+  ]);
   return { entries, usedSudoReader: true };
 }
 
@@ -487,7 +498,12 @@ function inspectSingleLiveRun(runDir: string): { entry: LiveRunCatalogEntry | nu
   if (isReadableDirectly(runDir)) {
     return { entry: inspectRunDirDirectly(runDir), usedSudoReader: false };
   }
-  const list = runScopedSudoPythonJson<LiveRunCatalogEntry[]>(SUDO_CATALOG_SCRIPT, [runDir, runDir]);
+  const shadowNamesJson = JSON.stringify(getLiveRunVictimShadowSpecs().map((s) => s.file));
+  const list = runScopedSudoPythonJson<LiveRunCatalogEntry[]>(SUDO_CATALOG_SCRIPT, [
+    runDir,
+    shadowNamesJson,
+    runDir,
+  ]);
   return { entry: list[0] ?? null, usedSudoReader: true };
 }
 
@@ -543,7 +559,7 @@ export function resolveLiveRunSelection(input: {
 function readShadowFilesForRun(
   runInfo: ResolvedLiveRunInfo,
 ): ReadonlyArray<{ readonly file: string; readonly channel: string; readonly content: string }> {
-  const presentSpecs = LIVE_RUN_VICTIM_SHADOW_SPECS.filter((s) =>
+  const presentSpecs = getLiveRunVictimShadowSpecs().filter((s) =>
     runInfo.shadowFilesPresent.includes(s.file),
   );
   if (presentSpecs.length === 0) return [];
@@ -560,6 +576,7 @@ function readShadowFilesForRun(
 
   const rawMap = runScopedSudoPythonJson<Record<string, string>>(SUDO_READ_SHADOWS_SCRIPT, [
     runInfo.runDir,
+    JSON.stringify(resolveAllowedRunShadowLogFiles()),
     ...presentSpecs.map((s) => s.file),
   ]);
   return presentSpecs
@@ -587,6 +604,7 @@ export function readStateStreamShadowCluesForRun(
   } else {
     const rawMap = runScopedSudoPythonJson<Record<string, string>>(SUDO_READ_SHADOWS_SCRIPT, [
       runInfo.runDir,
+      JSON.stringify(resolveAllowedRunShadowLogFiles()),
       LIVE_RUN_STATE_STREAM_SHADOW_FILE,
     ]);
     raw = rawMap[LIVE_RUN_STATE_STREAM_SHADOW_FILE] ?? "";

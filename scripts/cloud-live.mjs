@@ -8,101 +8,29 @@ import { parseEnv } from 'node:util';
 import { createInterface } from 'node:readline/promises';
 import { spawn } from 'node:child_process';
 
+import {
+  PRODUCTION_LIVE_STRATEGIES as CLOUD_LIVE_STRATEGIES,
+  PRODUCTION_LIVE_STRATEGY_MATRIX as CLOUD_LIVE_STRATEGY_MATRIX,
+  PRODUCTION_PAMM_OVERLAY_MODES as CLOUD_PAMM_OVERLAY_MODES,
+  buildClientCredentialPayload,
+  normalizeMevBlockerKey,
+  normalizeOwnerPrivateKey,
+  resolveStrategyPammOverlayMode as resolveClientPammOverlayMode,
+  strategyRequiresMevBlockerKey,
+} from './production-startup-package.mjs';
+
 let failureStage = 'argument validation';
 
-export const CLOUD_LIVE_STRATEGIES = Object.freeze([
-  'blockscan',
-  'backrun',
-  'public-mempool',
-  'backrun-all',
-  'state-stream',
-  'backrun-pamm',
-]);
-
-export const CLOUD_PAMM_OVERLAY_MODES = Object.freeze(['off', 'shadow', 'live']);
-
-export const CLOUD_LIVE_STRATEGY_MATRIX = Object.freeze({
-  blockscan: Object.freeze({
-    permitMode: 'standalone',
-    backrunTrigger: 'off',
-    requiresMevBlockerKey: false,
-    independentStateStream: false,
-    allowsPublicPammOverlay: false,
-  }),
-  backrun: Object.freeze({
-    permitMode: 'backrun',
-    backrunTrigger: 'mev-blocker,public-mempool,builder-state-stream',
-    requiresMevBlockerKey: true,
-    independentStateStream: true,
-    allowsPublicPammOverlay: true,
-    defaultPammOverlayMode: 'live',
-  }),
-  'public-mempool': Object.freeze({
-    permitMode: 'backrun',
-    backrunTrigger: 'public-mempool',
-    requiresMevBlockerKey: false,
-    independentStateStream: false,
-    allowsPublicPammOverlay: false,
-  }),
-  'backrun-all': Object.freeze({
-    permitMode: 'backrun',
-    backrunTrigger: 'mev-blocker,public-mempool',
-    requiresMevBlockerKey: true,
-    independentStateStream: false,
-    allowsPublicPammOverlay: false,
-  }),
-  'state-stream': Object.freeze({
-    permitMode: 'backrun',
-    backrunTrigger: 'builder-state-stream',
-    requiresMevBlockerKey: false,
-    independentStateStream: true,
-    allowsPublicPammOverlay: false,
-  }),
-  'backrun-pamm': Object.freeze({
-    permitMode: 'backrun',
-    backrunTrigger: 'mev-blocker,public-mempool,builder-state-stream',
-    requiresMevBlockerKey: true,
-    independentStateStream: true,
-    allowsPublicPammOverlay: true,
-    defaultPammOverlayMode: 'shadow',
-  }),
-});
-
-export function strategyRequiresMevBlockerKey(strategy = 'blockscan') {
-  const entry = CLOUD_LIVE_STRATEGY_MATRIX[strategy];
-  assert(entry !== undefined, `invalid strategy: ${strategy}`);
-  return entry.requiresMevBlockerKey;
-}
-
-export function resolveClientPammOverlayMode(strategy = 'blockscan', requestedMode = undefined) {
-  const entry = CLOUD_LIVE_STRATEGY_MATRIX[strategy];
-  assert(entry !== undefined, `invalid strategy: ${strategy}`);
-  let normalized;
-  if (requestedMode !== undefined) {
-    if (requestedMode === '0') normalized = 'off';
-    else if (requestedMode === '1') normalized = 'live';
-    else if (CLOUD_PAMM_OVERLAY_MODES.includes(requestedMode)) normalized = requestedMode;
-    else assert.fail(`invalid pamm-overlay: ${requestedMode}`);
-  }
-  if (!entry.allowsPublicPammOverlay) {
-    assert(
-      normalized === undefined || normalized === 'off',
-      `pamm-overlay=${requestedMode} requires --strategy backrun or backrun-pamm`,
-    );
-    return 'off';
-  }
-  return normalized ?? entry.defaultPammOverlayMode ?? 'shadow';
-}
-
-export function normalizeOwnerPrivateKey(value) {
-  assert(typeof value === 'string' && /^(?:0x)?[0-9a-f]{64}$/i.test(value), 'primary OWNER_PRIVATE_KEY must be 64 hexadecimal digits, optionally prefixed by 0x');
-  return '0x' + value.replace(/^0x/i, '');
-}
-
-export function normalizeMevBlockerKey(value) {
-  assert(typeof value === 'string' && /^(?:0x)?[0-9a-f]{32,128}$/i.test(value), 'MEV_BLOCKER_KEY must be hexadecimal, optionally prefixed by 0x');
-  return '0x' + value.replace(/^0x/i, '');
-}
+export {
+  CLOUD_LIVE_STRATEGIES,
+  CLOUD_LIVE_STRATEGY_MATRIX,
+  CLOUD_PAMM_OVERLAY_MODES,
+  buildClientCredentialPayload,
+  normalizeMevBlockerKey,
+  normalizeOwnerPrivateKey,
+  resolveClientPammOverlayMode,
+  strategyRequiresMevBlockerKey,
+};
 
 export function parseClientArgs(args) {
   let mode = 'check', blocks = 2500, resumePrices, freshPrices = false, profitMode, catchupSource, strategy, pammOverlay;
@@ -158,7 +86,6 @@ export async function main(args) {
   failureStage = 'argument validation';
   const { mode, blocks, resumePrices, freshPrices, profitMode, catchupSource, strategy, pammOverlay } = parseClientArgs(args);
   const isBackrunPermit = strategy !== undefined && strategy !== 'blockscan';
-  const needsMevBlockerKey = strategy === 'backrun' || strategy === 'backrun-all' || strategy === 'backrun-pamm';
   failureStage = 'reading public launcher configuration';
   const folder = dirname(new URL(import.meta.url).pathname);
   const config = JSON.parse(readFileSync(join(folder, 'cloud-live-client.json'), 'utf8'));
@@ -183,9 +110,7 @@ export async function main(args) {
     failureStage = 'reading local credentials';
     const secrets = parseEnv(readFileSync(config.envFile, 'utf8'));
     failureStage = 'validating credential format';
-    input = JSON.stringify({ OWNER_PRIVATE_KEY: normalizeOwnerPrivateKey(secrets.OWNER_PRIVATE_KEY),
-      ...(needsMevBlockerKey ? { MEV_BLOCKER_KEY: normalizeMevBlockerKey(secrets.MEV_BLOCKER_KEY) } : {}),
-      confirmation: 'human-start' });
+    input = JSON.stringify(buildClientCredentialPayload(strategy ?? 'blockscan', secrets));
   }
   failureStage = 'connecting to cloud';
   const remote = ['sudo', '-n', config.node, config.launcher, '--' + mode, '--blocks', String(blocks),

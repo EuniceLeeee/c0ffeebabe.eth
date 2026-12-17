@@ -10,6 +10,7 @@ import { pathToFileURL } from 'node:url';
 import { parseEnv } from 'node:util';
 import {
   CLOUD_LIVE_STRATEGIES,
+  buildClientCredentialPayload,
   normalizeMevBlockerKey,
   normalizeOwnerPrivateKey,
   resolveClientPammOverlayMode,
@@ -253,11 +254,9 @@ export async function runRsiLoop(args, deps = {}) {
   failureStage = 'reading local credentials';
   const secrets = parseEnv(readFile(config.envFile));
   failureStage = 'validating credential format';
-  const credentialPayload = JSON.stringify({
-    OWNER_PRIVATE_KEY: normalizeOwnerPrivateKey(secrets.OWNER_PRIVATE_KEY),
-    ...(needsMevBlockerKey ? { MEV_BLOCKER_KEY: normalizeMevBlockerKey(secrets.MEV_BLOCKER_KEY) } : {}),
-    confirmation: 'human-start',
-  });
+  const credentialPayload = JSON.stringify(
+    buildClientCredentialPayload(opts.strategy, secrets),
+  );
 
   const runSsh = deps.runSsh ?? ((cmd, input) => defaultRunSsh(config, cmd, input));
   const sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));

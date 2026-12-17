@@ -37,9 +37,13 @@ import {
   PRODUCTION_PAMM_OVERLAY_MODES,
   buildStrategyLiveBackrunEnv,
   permitModeForLiveStrategy,
+  redactOrderflowCredentials,
+  resolveEnabledOrderflowSourcesFromReceivedCredentials,
   resolveStrategyPammOverlayMode,
+  resolveSupervisorOrderflowCredentials,
   strategyRequiresMevBlockerKey,
   stripInheritedBackrunLiveAuthEnv,
+  validateReceivedLiveCredentials,
 } from './production-startup-package.mjs';
 import {
   BLOCKS as SQL_BLOCKS,
@@ -306,7 +310,11 @@ export function makeRunConfig(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7) {
   }
   const base = arg0, profile = arg1, run = arg2, resumePrices = arg3;
   const profitMode = arg4 ?? 'positive-ev', catchupSource = arg5 ?? 'rpc', strategy = arg6 ?? 'blockscan';
-  const pammOverlay = arg7;
+  const pammOverlay = typeof arg7 === 'object' && arg7 !== null ? arg7.pammOverlay : arg7;
+  const enabledOptionalSources =
+    typeof arg7 === 'object' && arg7 !== null && Array.isArray(arg7.enabledOptionalSources)
+      ? arg7.enabledOptionalSources
+      : [];
   assert(STRATEGIES.includes(strategy), 'invalid strategy');
   assert(resumePrices === undefined || ['0', '1'].includes(resumePrices), 'invalid resume-prices');
   assert(['positive-ev', 'positive-gross-profit'].includes(profitMode), 'invalid profit mode');
@@ -317,6 +325,7 @@ export function makeRunConfig(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7) {
   const strategyEnv = buildStrategyLiveBackrunEnv(strategy, run, {
     pammOverlayMode: pammOverlay,
     includeOffTrigger: true,
+    enabledOptionalSources,
   });
   // The frozen base contains only public, reviewed options; no inherited process environment.
   const result = { ...PRODUCTION_STARTUP_PIPELINE_SETTINGS, ...sanitizedBase,
@@ -370,7 +379,7 @@ export function makeRunConfig(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7) {
   };
   for (const [key, value] of Object.entries(result)) {
     assert(typeof value === 'string', 'config values must be strings');
-    assert(!/PRIVATE_KEY|RPC_URL|SECRET|PASSWORD/.test(key), 'public config cannot contain credentials');
+    assert(!/PRIVATE_KEY|API_KEY|MEV_BLOCKER_KEY|RPC_URL|SECRET|PASSWORD/.test(key), 'public config cannot contain credentials');
   }
   assert.equal(result.SEARCHER_BLOCKSCAN_EFFECTIVE_WETH_INPUT, scopedResume ? '0.002' : '0.02');
   assert.equal(result.SEARCHER_BLOCKSCAN_MAX_CANDIDATES, '10');
@@ -713,21 +722,12 @@ async function inspector(profile, releaseOrScoped, resumePrices = '0') {
 export async function receiveKey(inputStream = process.stdin) {
   // Only the user-operated client invokes this mode. Never put credentials in argv or output.
   let input = '';
-  for await (const data of inputStream) { input += data; assert(input.length <= 1024, 'credential input too large'); }
-  const value = JSON.parse(input);
-  const keys = Object.keys(value).sort();
-  assert(keys.length === 2 ? keys.join() === 'OWNER_PRIVATE_KEY,confirmation'
-    : keys.join() === 'MEV_BLOCKER_KEY,OWNER_PRIVATE_KEY,confirmation', 'unexpected credential fields');
-  assert.equal(value.confirmation, 'human-start');
-  assert(/^0x[0-9a-f]{64}$/i.test(value.OWNER_PRIVATE_KEY), 'invalid key format');
-  if (value.MEV_BLOCKER_KEY !== undefined) assert(/^0x[0-9a-f]{32,128}$/i.test(value.MEV_BLOCKER_KEY), 'invalid MEV Blocker key format');
-  return { owner: value.OWNER_PRIVATE_KEY, ...(value.MEV_BLOCKER_KEY === undefined ? {} : { mevBlocker: value.MEV_BLOCKER_KEY }) };
+  for await (const data of inputStream) { input += data; assert(input.length <= 2048, 'credential input too large'); }
+  return validateReceivedLiveCredentials(JSON.parse(input));
 }
 
-export function redactLauncherLine(line, { secret, endpoint, mevBlockerKey }) {
-  return (mevBlockerKey === undefined ? line : line.replaceAll(mevBlockerKey, '[MEV_BLOCKER_KEY_REDACTED]'))
-    .replaceAll(secret, '[KEY_REDACTED]').replaceAll(endpoint, '[RPC_REDACTED]')
-    .replace(/https?:\/\/[^\s"<>]+/g, '[URL_REDACTED]');
+export function redactLauncherLine(line, opts) {
+  return redactOrderflowCredentials(line, opts);
 }
 
 async function start(options, profile, release) {
@@ -750,8 +750,22 @@ async function start(options, profile, release) {
     const received = await receiveKey();
     const key = received.owner;
     assert.equal(new check.ethers.Wallet(key).address.toLowerCase(), profile.wallet.toLowerCase(), 'signer mismatch');
-    const needsMevBlockerKey = strategy === 'backrun' || strategy === 'backrun-all' || strategy === 'backrun-pamm';
-    assert(!needsMevBlockerKey || received.mevBlocker !== undefined, 'backrun strategy requires MEV_BLOCKER_KEY');
+    const { credentialFileRecord, enabledOptionalSources } =
+      resolveEnabledOrderflowSourcesFromReceivedCredentials(strategy, received);
+    if (isSql) {
+      makeRunConfig(profile, join(profile.runs, 'preflight'), release, {
+        resumePrices,
+        strategy,
+        pammOverlay,
+        enabledOptionalSources,
+      });
+    } else if (release.scopedResume) {
+      makeRunConfig(release.config, profile, join(profile.runs, 'preflight'),
+        options.resumePrices, options.profitMode, options.catchupSource, strategy, {
+          pammOverlay,
+          enabledOptionalSources,
+        });
+    }
     // Repeat after network/human input waits; never clean while a previous supervisor is starting/stopping.
     assertNoSearcher(); assert(!existsSync(MARKER), 'existing live marker');
     const service = spawnSync('/usr/bin/systemctl', ['show', UNIT, '-p', 'MainPID', '-p', 'ActiveState'],
@@ -768,8 +782,7 @@ async function start(options, profile, release) {
     // Cleanup may recover a low disk, but it never bypasses the existing startup/renewal disk guards.
     assertStartDisk(profile.runs);
     const credential = '/run/' + runId + '.credential.json';
-    exclusiveJson(credential, { OWNER_PRIVATE_KEY: key,
-      ...(needsMevBlockerKey ? { MEV_BLOCKER_KEY: received.mevBlocker } : {}) });
+    exclusiveJson(credential, credentialFileRecord);
     try {
       if (!isSql) {
         copyFileSync(profile.ready, join(run, 'checkpoint.json'), constants.COPYFILE_EXCL);
@@ -794,12 +807,13 @@ async function start(options, profile, release) {
         profitMode: isSql ? SQL_PROFIT_MODE : (options.profitMode ?? 'positive-ev'),
         catchupSource: options.catchupSource ?? 'rpc', strategy,
         ...(pammOverlay === undefined ? {} : { pammOverlay }),
+        ...(enabledOptionalSources.length > 0 ? { enabledOptionalSources } : {}),
         ...(isSql ? { inputSha256: release.ready24.inputSha256 } : {}),
         credentialName: 'owner', userInitiated: true, requestedAt: new Date().toISOString(),
       });
       exclusiveJson(join(run, 'config.json'), isSql
-        ? makeRunConfig(profile, run, release, { resumePrices, strategy, pammOverlay })
-        : makeRunConfig(release.config, profile, run, options.resumePrices, options.profitMode, options.catchupSource, strategy, pammOverlay));
+        ? makeRunConfig(profile, run, release, { resumePrices, strategy, pammOverlay, enabledOptionalSources })
+        : makeRunConfig(release.config, profile, run, options.resumePrices, options.profitMode, options.catchupSource, strategy, { pammOverlay, enabledOptionalSources }));
       const result = spawnSync('/usr/bin/systemd-run', ['--quiet', '--collect', '--unit=' + UNIT,
         '--property=Restart=no', '--property=Type=exec', '--property=RuntimeMaxSec=43200',
         '--property=TimeoutStopSec=75', '--property=KillMode=control-group', '--property=UMask=0077',
@@ -934,10 +948,14 @@ async function supervise(options, profile, release) {
     const credential = join(credentialDirectory, request.credentialName);
     privateRegular(credential);
     const credentialValue = json(credential);
-    const secret = credentialValue.OWNER_PRIVATE_KEY;
-    const needsMevBlockerKey = strategy === 'backrun' || strategy === 'backrun-all' || strategy === 'backrun-pamm';
-    const mevBlockerKey = needsMevBlockerKey ? credentialValue.MEV_BLOCKER_KEY : undefined;
-    assert(!needsMevBlockerKey || typeof mevBlockerKey === 'string', 'backrun strategy requires MEV_BLOCKER_KEY');
+    const enabledOptionalSources = Array.isArray(request.enabledOptionalSources)
+      ? request.enabledOptionalSources
+      : [];
+    const {
+      owner: secret,
+      mevBlockerKey,
+      credentialEnv,
+    } = resolveSupervisorOrderflowCredentials(strategy, credentialValue, enabledOptionalSources);
     assert.equal(new check.ethers.Wallet(secret).address.toLowerCase(), profile.wallet.toLowerCase());
     if (isSql) verifySqlTables(release, shaFile);
     else assert.equal(shaFile(config.SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH), runReady.readySha256);
@@ -982,7 +1000,7 @@ async function supervise(options, profile, release) {
         });
     const env = {
       PATH: '/usr/local/bin:/usr/bin:/bin', ...config, MAINNET_RPC_URL: check.endpoint,
-      OWNER_PRIVATE_KEY: secret, ...(mevBlockerKey === undefined ? {} : { MEV_BLOCKER_KEY: mevBlockerKey }),
+      OWNER_PRIVATE_KEY: secret, ...credentialEnv,
       SEARCHER_RUNTIME_COMMIT: release.head,
       ...(isSql ? {} : {
         SEARCHER_PREPARED_READY_GENERATION: String(runReady.generation),
@@ -994,9 +1012,12 @@ async function supervise(options, profile, release) {
     record('process', {
       pid: child.pid, unit: UNIT, ...(isSql ? { strategy } : {}), startedAt: new Date().toISOString(),
     });
-    const redact = line => (mevBlockerKey === undefined ? line : line.replaceAll(mevBlockerKey, '[MEV_BLOCKER_KEY_REDACTED]'))
-      .replaceAll(secret, '[KEY_REDACTED]').replaceAll(check.endpoint, '[RPC_REDACTED]')
-      .replace(/https?:\/\/[^\s"<>]+/g, '[URL_REDACTED]');
+    const redact = line => redactLauncherLine(line, {
+      secret,
+      endpoint: check.endpoint,
+      mevBlockerKey,
+      credentialEnv,
+    });
     for (const input of [child.stdout, child.stderr]) {
       createInterface({ input }).on('line', line => {
         try {

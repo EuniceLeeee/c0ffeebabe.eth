@@ -222,6 +222,87 @@ export declare const PRODUCTION_LIVE_STRATEGY_MATRIX: Readonly<
     }
   >
 >;
+export interface OrderflowSourceCompanionShadowSpec {
+  readonly envKey: string;
+  readonly file: string;
+  readonly victimReplayChannel: string;
+}
+
+export interface OrderflowSourceSpec {
+  readonly id: string;
+  readonly triggerToken: string;
+  readonly credentialEnvKey: string | null;
+  readonly receivedProp: string | null;
+  readonly credentialLabel: string | null;
+  readonly allowOptionalHexPrefix: boolean;
+  readonly credentialPattern: RegExp | null;
+  readonly redactionToken: string | null;
+  readonly enableEnvKey: string | null;
+  readonly shadowLogEnvKey: string | null;
+  readonly shadowLogFile: string | null;
+  readonly victimReplayChannel: string | null;
+  readonly companionShadowLogs: readonly OrderflowSourceCompanionShadowSpec[];
+  readonly requiredForStrategies: readonly string[];
+  readonly optionalForStrategies: readonly string[];
+}
+
+export declare const PRODUCTION_ORDERFLOW_SOURCE_REGISTRY: Readonly<
+  Record<"mev-blocker" | "public-mempool" | "builder-state-stream" | "servo", OrderflowSourceSpec>
+>;
+export function getEffectiveOrderflowSourceRegistry(): Readonly<Record<string, OrderflowSourceSpec>>;
+export function withScopedOrderflowSourceExtensions<T>(
+  extraSpecs: readonly (Partial<OrderflowSourceSpec> & { readonly id: string })[],
+  fn: () => T,
+): T;
+export function normalizeOwnerPrivateKey(value: unknown): string;
+export function normalizeOrderflowCredentialValue(
+  spec: OrderflowSourceSpec,
+  value: unknown,
+): string;
+export function normalizeMevBlockerKey(value: unknown): string;
+export function buildClientCredentialPayload(
+  strategy?: string,
+  secrets?: Readonly<Record<string, string | undefined>>,
+  options?: { readonly confirmation?: string },
+): Record<string, string>;
+export function validateReceivedLiveCredentials(
+  value: unknown,
+): { readonly owner: string } & Record<string, string>;
+export function resolveEnabledOrderflowSourcesFromReceivedCredentials(
+  strategy?: string,
+  received?: Readonly<Record<string, unknown>>,
+): {
+  readonly credentialFileRecord: Readonly<Record<string, string>>;
+  readonly enabledOptionalSources: readonly string[];
+};
+export function resolveSupervisorOrderflowCredentials(
+  strategy?: string,
+  credentialValue?: Readonly<Record<string, unknown>>,
+  enabledOptionalSources?: readonly string[],
+): {
+  readonly owner: string;
+  readonly mevBlockerKey?: string;
+  readonly credentialEnv: Readonly<Record<string, string>>;
+};
+export function redactOrderflowCredentials(
+  line: string,
+  options?: {
+    readonly secret?: string;
+    readonly endpoint?: string;
+    readonly mevBlockerKey?: string;
+    readonly credentialEnv?: Readonly<Record<string, string | undefined>>;
+  },
+): string;
+export function resolveStrategyOrderflowSources(
+  strategy?: string,
+  options?: { readonly enabledOptionalSources?: readonly string[] },
+): readonly string[];
+export function resolveVictimShadowLogSpecs(): ReadonlyArray<{
+  readonly file: string;
+  readonly channel: string;
+}>;
+export function resolveAllowedRunShadowLogFiles(): readonly string[];
+
 export function permitModeForLiveStrategy(strategy?: string): "standalone" | "backrun";
 export function strategyRequiresMevBlockerKey(strategy?: string): boolean;
 export function resolveStrategyPammOverlayMode(
@@ -237,6 +318,7 @@ export function buildStrategyLiveBackrunEnv(
   options?: {
     readonly pammOverlayMode?: string;
     readonly includeOffTrigger?: boolean;
+    readonly enabledOptionalSources?: readonly string[];
   },
 ): Record<string, string>;
 
@@ -260,6 +342,9 @@ export function buildSealedLiveRunConfig(input: {
   readonly resumePrices?: string;
   readonly continuationDir?: string;
   readonly solverInputsPath?: string;
+  readonly strategy?: string;
+  readonly pammOverlayMode?: string;
+  readonly enabledOptionalSources?: readonly string[];
 }): Record<string, string>;
 
 export function buildKeylessDryRunBaseSettings(options?: {

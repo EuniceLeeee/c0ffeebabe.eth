@@ -255,7 +255,12 @@ import {
 } from "../solver/final-verify-gate.js";
 import { AnvilSolver, type ResolvedPlan } from "../solver/solver.js";
 import { createSolverExecutionInputRecorder } from "../solver-execution-input-recorder.js";
-import { initializeSqlLiveProducer, resolveVerifiedTouchBindingsFromEnvOrReceipt } from "../sql-live-intake.js";
+import {
+  collectActiveSqlTouchEdgeIds,
+  initializeSqlLiveProducer,
+  resolveVerifiedTouchBindingsFromEnvOrReceipt,
+  scopeLoadedTouchBindingsToEdges,
+} from "../sql-live-intake.js";
 import type { LoadedTouchBindingsTable } from "../parquet-edge-touch-bindings.js";
 import { buildSqlPoolLegResolver } from "../sql-pool-leg-resolver.js";
 import { isCapableSqlSourceTemplateLeg, isEnabledSqlExecutionLeg } from "../sql-execution-selectors.js";
@@ -5672,13 +5677,19 @@ async function loadCachedSqlTablesSummary(readyInputPath: string): Promise<Cache
           enforceSourceEdgesSha256: loaded.manifest.edgeSha256,
         });
       }
+      const scopedTouchBindings = touchBindings
+        ? scopeLoadedTouchBindingsToEdges(
+            touchBindings,
+            collectActiveSqlTouchEdgeIds(loaded.edges),
+          )
+        : undefined;
       let cachedResolver: BlockTouchedStateKeyResolver | undefined;
       let rawEdges: readonly SqlPriceEdge[] | undefined = loaded.edges;
       const getTouchResolver = (): BlockTouchedStateKeyResolver => {
         if (!cachedResolver) {
           cachedResolver = buildSqlPoolLegResolver({
             edges: rawEdges ?? [],
-            touchBindings,
+            touchBindings: scopedTouchBindings,
           }).resolver;
           rawEdges = undefined;
         }

@@ -14,6 +14,9 @@ import {
   type LoadedClaimTouchBindingsTable,
 } from "./sql-claim-tables.js";
 import { buildSqlEdgeLiveProducer, sqlSelectorModules } from "./sql-edge-live-producer.js";
+import type { SqlPriceEdge } from "./sql-edge-price-index.js";
+import { isCapableSqlSourceTemplateLeg, isEnabledSqlExecutionLeg } from "./sql-execution-selectors.js";
+import type { SqlExtraPoolTouch } from "./strict-production-runtime-session.js";
 import { loadVerifiedTouchBindingsTableSync, type LoadedTouchBindingsTable } from "./parquet-edge-touch-bindings.js";
 import {
   validateReadyCompanionArtifactsContract,
@@ -37,6 +40,65 @@ export interface ContainedReadyPackagePaths {
   readonly fundingPath: string;
   readonly claimManifestPath?: string;
   readonly claimFilePath?: string;
+}
+
+/**
+ * Returns the active non-funding SQL edge keys allowed under the current process
+ * activation (`isEnabledSqlExecutionLeg`, or `isCapableSqlSourceTemplateLeg` in
+ * candidate acceptance mode). Used to isolate Live from un-admitted families'
+ * verified touch bindings while sharing a single acceptance edge-touch-bindings table.
+ */
+export function collectActiveSqlTouchEdgeIds(
+  edges: readonly SqlPriceEdge[],
+  options?: { readonly admitCandidateSelectors?: boolean },
+): Set<string> {
+  const checkLeg = options?.admitCandidateSelectors
+    ? isCapableSqlSourceTemplateLeg
+    : isEnabledSqlExecutionLeg;
+  const active = new Set<string>();
+  for (const edge of edges) {
+    const mod =
+      sqlSelectorModules.get(edge.selector) ??
+      sqlSelectorModules.get(edge.selector.toLowerCase());
+    if (mod && mod.definition.domain !== "funding" && checkLeg(mod)) {
+      active.add(edge.candidateInstanceKey);
+    }
+  }
+  return active;
+}
+
+/**
+ * Filters a loaded `edge-touch-bindings` table so only entries whose edge key
+ * is in `allowedEdgeIds` remain visible to Live index builders and resolvers.
+ */
+export function scopeLoadedTouchBindingsToEdges(
+  table: LoadedTouchBindingsTable,
+  allowedEdgeIds: ReadonlySet<string>,
+): LoadedTouchBindingsTable {
+  const seenEdgeKeys = new Set<string>();
+  for (const key of table.seenEdgeKeys) {
+    if (allowedEdgeIds.has(key)) seenEdgeKeys.add(key);
+  }
+  const quarantinedEdgeKeys = new Set<string>();
+  for (const key of table.quarantinedEdgeKeys) {
+    if (allowedEdgeIds.has(key)) quarantinedEdgeKeys.add(key);
+  }
+  const sqlExtraPoolTouches = new Map<string, readonly SqlExtraPoolTouch[]>();
+  for (const [key, touches] of table.sqlExtraPoolTouches) {
+    if (allowedEdgeIds.has(key)) sqlExtraPoolTouches.set(key, touches);
+  }
+  const sqlExtraResourceKeys = new Map<string, readonly string[]>();
+  for (const [key, keys] of table.sqlExtraResourceKeys) {
+    if (allowedEdgeIds.has(key)) sqlExtraResourceKeys.set(key, keys);
+  }
+  return {
+    header: table.header,
+    sha256: table.sha256,
+    seenEdgeKeys,
+    quarantinedEdgeKeys,
+    sqlExtraPoolTouches,
+    sqlExtraResourceKeys,
+  };
 }
 
 /**
@@ -533,7 +595,7 @@ export async function initializeSqlLiveProducer(input: {
     // Discovery window cutoff (`manifest.cutoffHash`) is already verified at `manifest.toBlock` by `checkSources()`.
     // Companion Touch / Claim proof tables are anchored at the acceptance pricing block (`receipt.tableAnchorBlockHash`),
     // which may legitimately be newer than `manifest.toBlock`.
-    const touchBindings = resolveVerifiedTouchBindingsFromEnvOrReceipt({
+    const rawTouchBindings = resolveVerifiedTouchBindingsFromEnvOrReceipt({
       env,
       sqlInputPath: path,
       enforceTouchBindings,
@@ -542,6 +604,14 @@ export async function initializeSqlLiveProducer(input: {
       logLoaded: true,
       sourceBlock: source.number,
     });
+    const touchBindings = rawTouchBindings
+      ? scopeLoadedTouchBindingsToEdges(
+          rawTouchBindings,
+          collectActiveSqlTouchEdgeIds(edges, {
+            admitCandidateSelectors: input.admitCandidateSelectors,
+          }),
+        )
+      : undefined;
     let effectiveMaterialized = materialized;
     let effectiveUnavailable = unavailable;
     if (touchBindings && touchBindings.quarantinedEdgeKeys.size > 0) {

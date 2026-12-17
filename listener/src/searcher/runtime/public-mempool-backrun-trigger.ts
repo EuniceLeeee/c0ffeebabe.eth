@@ -1,3 +1,6 @@
+import {
+  PRODUCTION_ORDERFLOW_SOURCE_REGISTRY,
+} from "../production-startup-package.mjs";
 import { startPublicQuoteStream } from "./public-quote-stream.js";
 import { backrunMinimumNet } from "../execution/execution-core.js";
 import { dirname, join } from "node:path";
@@ -795,11 +798,15 @@ export async function startPublicMempoolBackrunTrigger(input: {
       })
     : undefined;
 
+  const defaultServoShadowFile = PRODUCTION_ORDERFLOW_SOURCE_REGISTRY.servo.shadowLogFile;
+  if (!defaultServoShadowFile) {
+    throw new Error("missing servo shadowLogFile in PRODUCTION_ORDERFLOW_SOURCE_REGISTRY");
+  }
   const servoShadowLogPath =
     env.SEARCHER_SERVO_SHADOW_LOG?.trim() ||
     (env.SEARCHER_BACKRUN_SHADOW_LOG?.trim()
-      ? join(dirname(env.SEARCHER_BACKRUN_SHADOW_LOG.trim()), "backrun-servo-shadow.jsonl")
-      : join(process.cwd(), "logs", "backrun-servo-shadow.jsonl"));
+      ? join(dirname(env.SEARCHER_BACKRUN_SHADOW_LOG.trim()), defaultServoShadowFile)
+      : join(process.cwd(), "logs", defaultServoShadowFile));
   const servoExecutor = servoCollector
     ? new ServoExecutor({
         transport: {

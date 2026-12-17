@@ -29,7 +29,13 @@ import {
 } from './bounded-live-launcher.mjs';
 import { SqlPublications } from './sql-live-policy.mjs';
 import { buildFreshBoundaryTestSource } from './package-manual-live-release.mjs';
-import { PRODUCTION_BOTVM_ADDRESS, PRODUCTION_BOTVM_CODE_HASH, PRODUCTION_BOTVM_OWNER } from './production-startup-package.mjs';
+import {
+  PRODUCTION_BOTVM_ADDRESS,
+  PRODUCTION_BOTVM_CODE_HASH,
+  PRODUCTION_BOTVM_OWNER,
+  resolveEnabledOrderflowSourcesFromReceivedCredentials,
+  resolveSupervisorOrderflowCredentials,
+} from './production-startup-package.mjs';
 import { computeFamilySemanticDigest, writeAcceptanceReceiptAtomic } from './protocol-acceptance-guard.mjs';
 import {
   CLOUD_LIVE_STRATEGIES,
@@ -747,6 +753,72 @@ test('receiveKey and redactLauncherLine handle OWNER_PRIVATE_KEY and MEV_BLOCKER
   assert(redacted.includes('[MEV_BLOCKER_KEY_REDACTED]'));
   assert(redacted.includes('[RPC_REDACTED]'));
   assert(redacted.includes('[URL_REDACTED]'));
+
+  const servoKey = '62305f56-be99-490d-abb2-6cbaf8dbef21';
+  const parsedWithServo = await receiveKey(
+    Readable.from([
+      JSON.stringify({
+        OWNER_PRIVATE_KEY: ownerKey,
+        MEV_BLOCKER_KEY: mevBlockerKey,
+        SERVO_API_KEY: servoKey,
+        confirmation: 'human-start',
+      }),
+    ]),
+  );
+  assert.deepEqual(parsedWithServo, {
+    owner: ownerKey,
+    mevBlocker: mevBlockerKey,
+    servo: servoKey,
+  });
+  await assert.rejects(
+    receiveKey(
+      Readable.from([
+        JSON.stringify({
+          OWNER_PRIVATE_KEY: ownerKey,
+          MEV_BLOCKER_KEY: mevBlockerKey,
+          SERVO_API_KEY: 'not-a-uuid',
+          confirmation: 'human-start',
+        }),
+      ]),
+    ),
+    /SERVO_API_KEY/,
+  );
+
+  const enabled = resolveEnabledOrderflowSourcesFromReceivedCredentials('backrun', parsedWithServo);
+  assert.deepEqual(enabled.enabledOptionalSources, ['servo']);
+  assert.equal(enabled.credentialFileRecord.SERVO_API_KEY, servoKey);
+  const supCreds = resolveSupervisorOrderflowCredentials(
+    'backrun',
+    enabled.credentialFileRecord,
+    enabled.enabledOptionalSources,
+  );
+  assert.equal(supCreds.credentialEnv.SERVO_API_KEY, servoKey);
+
+  const servoRedacted = redactLauncherLine(`connecting servo=${servoKey} pk=${ownerKey}`, {
+    secret: ownerKey,
+    endpoint: rpc,
+    mevBlockerKey,
+    credentialEnv: supCreds.credentialEnv,
+  });
+  assert(!servoRedacted.includes(servoKey));
+  assert(servoRedacted.includes('[SERVO_API_KEY_REDACTED]'));
+
+  const servoRunCfg = makeRunConfig(
+    baseConfig,
+    profile,
+    '/runs/test-servo',
+    '0',
+    'positive-ev',
+    'rpc',
+    'backrun',
+    { enabledOptionalSources: ['servo'] },
+  );
+  assert.equal(
+    servoRunCfg.SEARCHER_BACKRUN_TRIGGER,
+    'mev-blocker,public-mempool,builder-state-stream,servo',
+  );
+  assert.equal(servoRunCfg.SEARCHER_SERVO_SHADOW_LOG, '/runs/test-servo/backrun-servo-shadow.jsonl');
+  assert.equal(servoRunCfg.SERVO_API_KEY, undefined);
 });
 
 test('SQL-policy profile supports blockscan|backrun strategies, pin checks, and exact packaged release boundary tests', async () => {

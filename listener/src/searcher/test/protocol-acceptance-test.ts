@@ -5745,17 +5745,35 @@ export async function runUnifiedProtocolAcceptance(
     }
 
     const priorReceipt = readAcceptanceReceipt(layout.receiptFile);
-    const gate4StrictTouchVerified = Boolean(
+    const passNonFundingRecords = Object.values(records).filter((f) => f.status === "PASS");
+    const causalOutcomes = rule4Report?.causalPrecisionOutcomes ?? [];
+    const gate4EngineTouchVerified = Boolean(
       shouldRunGate4 &&
         gate4Extracted &&
         rule4Report &&
-        rule4Report.passed &&
-        rule4Report.rule43Status === "PASS",
+        (options.filterSelectors ?? []).length === 0 &&
+        rule4Report.globalSingletonViolations.length === 0 &&
+        rule4Report.rule43Status !== "NOT_EXECUTED" &&
+        passNonFundingRecords.length > 0 &&
+        passNonFundingRecords.every((rec) => {
+          const famRes = rule4Report.familyResults.get(rec.selector);
+          const famPassed = famRes ? famRes.passed : true;
+          const famRule43Status = famRes?.rule43Status ?? "PASS";
+          const hasNonPassCausal = causalOutcomes.some(
+            (o) => o.selector.toLowerCase() === rec.selector && o.status !== "PASS",
+          );
+          return (
+            rec.metrics.refreshCompletenessOk === true &&
+            famPassed &&
+            famRule43Status === "PASS" &&
+            !hasNonPassCausal
+          );
+        }),
     );
     const verifiedCapabilities: AcceptanceCapabilityName[] = [
       "compiler",
       "pricing",
-      ...(gate4StrictTouchVerified ? (["touch"] as const) : []),
+      ...(gate4EngineTouchVerified ? (["touch"] as const) : []),
     ];
     const currentCapabilityFingerprints = computeAcceptanceCapabilityFingerprints();
     const mergedCapabilityFingerprints = mergeVerifiedCapabilityFingerprints(

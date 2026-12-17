@@ -34,6 +34,33 @@ import {
 } from "../runtime/public-mempool-backrun-trigger.js";
 import { scrubBackrunSecrets, type BackrunPendingTxEvent } from "../backrun/types.js";
 import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
+import { getLiveRunVictimShadowSpecs } from "../live-run-victim-selector.js";
+import {
+  TOUCH_BINDINGS_FORMAT,
+  TOUCH_BINDINGS_SCHEMA_VERSION,
+  TOUCH_BINDINGS_SEMANTICS,
+  type LoadedTouchBindingsTable,
+} from "../parquet-edge-touch-bindings.js";
+import {
+  PRODUCTION_ORDERFLOW_SOURCE_REGISTRY,
+  buildClientCredentialPayload,
+  buildStrategyLiveBackrunEnv,
+  redactOrderflowCredentials,
+  resolveAllowedRunShadowLogFiles,
+  resolveEnabledOrderflowSourcesFromReceivedCredentials,
+  validateReceivedLiveCredentials,
+  withScopedOrderflowSourceExtensions,
+} from "../production-startup-package.mjs";
+import { buildVerifiedCallTargetIndex } from "../runtime/backrun-victim-runtime.js";
+import { sqlSelectorModules } from "../sql-edge-live-producer.js";
+import { sqlDirectionId, type SqlPriceEdge } from "../sql-edge-price-index.js";
+import { isEnabledSqlExecutionLeg } from "../sql-execution-selectors.js";
+import {
+  collectActiveSqlTouchEdgeIds,
+  scopeLoadedTouchBindingsToEdges,
+} from "../sql-live-intake.js";
+import { buildSqlPoolLegResolver } from "../sql-pool-leg-resolver.js";
+import type { SqlExtraPoolTouch } from "../strict-production-runtime-session.js";
 import { executionBoundaryViolations } from "./execution-boundary.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -612,4 +639,218 @@ test("Execution boundary gate enforces shared signing/settlement on servo-channe
      export const x = new ServoExecutor({} as never);`,
   );
   assert.ok(claimBypass.some((v) => v.includes("ServoExecutor")));
+});
+
+test("4-Endpoint Orderflow Source Inheritance Gate propagates scoped 5th source across Mac, Cloud, Runtime, and Replay", () => {
+  assert.equal(PRODUCTION_ORDERFLOW_SOURCE_REGISTRY.servo.shadowLogFile, "backrun-servo-shadow.jsonl");
+  assert.ok(
+    getLiveRunVictimShadowSpecs().some(
+      (s) => s.file === "backrun-servo-shadow.jsonl" && s.channel === "servo",
+    ),
+  );
+  assert.ok(resolveAllowedRunShadowLogFiles().includes("backrun-servo-shadow.jsonl"));
+
+  const ownerKey = "0x" + "12".repeat(32);
+  const mevKey = "0x" + "34".repeat(24);
+  const servoUuid = "62305f56-be99-490d-abb2-6cbaf8dbef21";
+  const flashToken = "frtok_9876543210abcdef";
+
+  withScopedOrderflowSourceExtensions(
+    [
+      {
+        id: "flash-relay",
+        triggerToken: "flash-relay",
+        credentialEnvKey: "FLASH_RELAY_TOKEN",
+        receivedProp: "flashRelay",
+        credentialLabel: "FLASH_RELAY_TOKEN",
+        credentialPattern: /^frtok_[0-9a-f]{16}$/,
+        redactionToken: "[FLASH_RELAY_TOKEN_REDACTED]",
+        shadowLogEnvKey: "SEARCHER_FLASH_RELAY_SHADOW_LOG",
+        shadowLogFile: "backrun-flash-relay-shadow.jsonl",
+        victimReplayChannel: "flash-relay",
+        requiredForStrategies: [],
+        optionalForStrategies: ["backrun"],
+      },
+    ],
+    () => {
+      // 1. Mac Client credential payload
+      const clientPayload = buildClientCredentialPayload("backrun", {
+        OWNER_PRIVATE_KEY: ownerKey,
+        MEV_BLOCKER_KEY: mevKey,
+        SERVO_API_KEY: servoUuid,
+        FLASH_RELAY_TOKEN: flashToken,
+      });
+      assert.equal(clientPayload.FLASH_RELAY_TOKEN, flashToken);
+      assert.equal(clientPayload.SERVO_API_KEY, servoUuid);
+      assert.equal(
+        buildClientCredentialPayload("blockscan", {
+          OWNER_PRIVATE_KEY: ownerKey,
+          FLASH_RELAY_TOKEN: flashToken,
+          SERVO_API_KEY: servoUuid,
+        }).FLASH_RELAY_TOKEN,
+        undefined,
+      );
+
+      // 2. Cloud Launcher validation + optional source enablement + env generation + redaction
+      const received = validateReceivedLiveCredentials(clientPayload);
+      const { enabledOptionalSources } = resolveEnabledOrderflowSourcesFromReceivedCredentials(
+        "backrun",
+        received,
+      );
+      assert.ok(enabledOptionalSources.includes("servo"));
+      assert.ok(enabledOptionalSources.includes("flash-relay"));
+
+      const liveEnv = buildStrategyLiveBackrunEnv("backrun", "/tmp/run-test", {
+        enabledOptionalSources: [...enabledOptionalSources],
+      });
+      assert.ok(liveEnv.SEARCHER_BACKRUN_TRIGGER?.includes("flash-relay"));
+      assert.ok(liveEnv.SEARCHER_BACKRUN_TRIGGER?.includes("servo"));
+      assert.equal(liveEnv.SEARCHER_FLASH_RELAY_SHADOW_LOG, "/tmp/run-test/backrun-flash-relay-shadow.jsonl");
+      assert.equal(liveEnv.SEARCHER_SERVO_SHADOW_LOG, "/tmp/run-test/backrun-servo-shadow.jsonl");
+
+      const redacted = redactOrderflowCredentials(`tok=${flashToken} srv=${servoUuid} pk=${ownerKey}`, {
+        secret: ownerKey,
+        mevBlockerKey: mevKey,
+        credentialEnv: { FLASH_RELAY_TOKEN: flashToken, SERVO_API_KEY: servoUuid },
+      });
+      assert.equal(redacted.includes(flashToken), false);
+      assert.equal(redacted.includes(servoUuid), false);
+      assert.ok(redacted.includes("[FLASH_RELAY_TOKEN_REDACTED]"));
+      assert.ok(redacted.includes("[SERVO_API_KEY_REDACTED]"));
+
+      // 4. Historical Replay shadow discovery & sudo allowlist
+      const victimSpecs = getLiveRunVictimShadowSpecs();
+      assert.ok(
+        victimSpecs.some(
+          (s) => s.file === "backrun-flash-relay-shadow.jsonl" && s.channel === "flash-relay",
+        ),
+      );
+      assert.ok(resolveAllowedRunShadowLogFiles().includes("backrun-flash-relay-shadow.jsonl"));
+    },
+  );
+});
+
+test("Active-Selector Touch Isolation Gate excludes un-admitted selectors from Live Touch and CallTarget indexes", () => {
+  const activeMod = [...sqlSelectorModules.values()].find(
+    (m) =>
+      m.definition.domain === "swap" &&
+      !m.definition.directState?.poolId &&
+      isEnabledSqlExecutionLeg(m),
+  );
+  const disabledMod = [...sqlSelectorModules.values()].find(
+    (m) =>
+      m.definition.domain === "swap" &&
+      !m.definition.directState?.poolId &&
+      !isEnabledSqlExecutionLeg(m),
+  );
+  assert.ok(activeMod, "expected at least one enabled swap selector with poolId=false");
+  assert.ok(disabledMod, "expected at least one disabled swap selector with poolId=false");
+
+  const tokenIn = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+  const tokenOut = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+  const makeTestEdge = (selector: string, poolAddress: string): SqlPriceEdge => {
+    const base = {
+      chainId: 1 as const,
+      selector,
+      poolAddress,
+      poolNamespace: null,
+      poolId: null,
+      tokenIn,
+      tokenInId: null,
+      tokenOut,
+      tokenOutId: null,
+    };
+    return { ...base, candidateInstanceKey: sqlDirectionId(base) };
+  };
+
+  const activeEdge = makeTestEdge(activeMod.definition.selector, "0x" + "11".repeat(20));
+  const disabledEdge = makeTestEdge(disabledMod.definition.selector, "0x" + "22".repeat(20));
+  const sharedOracleLog = "0x" + "88".repeat(20);
+  const sharedCallTarget = "0x" + "99".repeat(20);
+
+  const extraTouches = new Map<string, readonly SqlExtraPoolTouch[]>([
+    [
+      activeEdge.candidateInstanceKey,
+      [
+        {
+          poolAddress: sharedOracleLog,
+          poolId: null,
+          activity: { on: ["oracle", "log-emitter"], assets: [] },
+        },
+        {
+          poolAddress: sharedCallTarget,
+          poolId: null,
+          activity: { on: ["oracle", "call-target"], assets: [] },
+        },
+      ],
+    ],
+    [
+      disabledEdge.candidateInstanceKey,
+      [
+        {
+          poolAddress: sharedOracleLog,
+          poolId: null,
+          activity: { on: ["oracle", "log-emitter"], assets: [] },
+        },
+        {
+          poolAddress: sharedCallTarget,
+          poolId: null,
+          activity: { on: ["oracle", "call-target"], assets: [] },
+        },
+      ],
+    ],
+  ]);
+
+  const rawTouchTable: LoadedTouchBindingsTable = {
+    header: {
+      format: TOUCH_BINDINGS_FORMAT,
+      schemaVersion: TOUCH_BINDINGS_SCHEMA_VERSION,
+      bindingSemantics: TOUCH_BINDINGS_SEMANTICS,
+      engineFingerprint: "a".repeat(64),
+      touchedDigestBySelector: {},
+      sourceEdgesSha256: "b".repeat(64),
+      fromBlock: 100,
+      toBlock: 100,
+      rowCount: 2,
+      boundEdgeCount: 2,
+      totalExtraTouches: 4,
+      totalExtraResourceKeys: 2,
+    },
+    sha256: "c".repeat(64),
+    seenEdgeKeys: new Set([activeEdge.candidateInstanceKey, disabledEdge.candidateInstanceKey]),
+    quarantinedEdgeKeys: new Set([disabledEdge.candidateInstanceKey]),
+    sqlExtraPoolTouches: extraTouches,
+    sqlExtraResourceKeys: new Map([
+      [activeEdge.candidateInstanceKey, [`contract:${sharedOracleLog}`]],
+      [disabledEdge.candidateInstanceKey, [`contract:${sharedOracleLog}`]],
+    ]),
+  };
+
+  const activeIds = collectActiveSqlTouchEdgeIds([activeEdge, disabledEdge]);
+  assert.equal(activeIds.has(activeEdge.candidateInstanceKey), true);
+  assert.equal(activeIds.has(disabledEdge.candidateInstanceKey), false);
+
+  const scoped = scopeLoadedTouchBindingsToEdges(rawTouchTable, activeIds);
+  assert.equal(scoped.seenEdgeKeys.has(activeEdge.candidateInstanceKey), true);
+  assert.equal(scoped.seenEdgeKeys.has(disabledEdge.candidateInstanceKey), false);
+  assert.equal(scoped.quarantinedEdgeKeys.size, 0);
+  assert.equal(scoped.sqlExtraPoolTouches.has(activeEdge.candidateInstanceKey), true);
+  assert.equal(scoped.sqlExtraPoolTouches.has(disabledEdge.candidateInstanceKey), false);
+  assert.equal(scoped.sqlExtraResourceKeys.has(disabledEdge.candidateInstanceKey), false);
+
+  const { resolver } = buildSqlPoolLegResolver({
+    edges: [activeEdge, disabledEdge],
+    touchBindings: scoped,
+  });
+  const hitIds = resolver(
+    { kind: "log", address: sharedOracleLog, topics: ["0x" + "12".repeat(32)], data: "0x" },
+    {} as never,
+  );
+  assert.deepEqual(hitIds, [activeEdge.candidateInstanceKey]);
+
+  const callIndex = buildVerifiedCallTargetIndex({
+    sqlEdges: [activeEdge, disabledEdge],
+    touchBindings: rawTouchTable,
+  });
+  assert.deepEqual(callIndex.get(sharedCallTarget), [activeEdge.candidateInstanceKey]);
 });

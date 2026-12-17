@@ -5,7 +5,12 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { parseEnv } from 'node:util';
-import { normalizeMevBlockerKey, normalizeOwnerPrivateKey, parseClientArgs } from './cloud-live.mjs';
+import {
+  buildClientCredentialPayload,
+  normalizeMevBlockerKey,
+  normalizeOwnerPrivateKey,
+  parseClientArgs,
+} from './cloud-live.mjs';
 
 const dummyKey = '12'.repeat(32);
 test('bare and prefixed keys produce the same canonical value', () => {
@@ -26,19 +31,19 @@ assert(start >= 0 && end > start);
 const mainSource = source.slice(start, end).replace('export ', '')
   .replaceAll('import.meta.url', JSON.stringify(new URL('./cloud-live.mjs', import.meta.url).href));
 
-async function runMock({ args, key = dummyKey, mevKey = 'ab'.repeat(24), includeMevKey = false, answer = 'START 2500', tty = true, envReadable = true }) {
+async function runMock({ args, key = dummyKey, mevKey = 'ab'.repeat(24), includeMevKey = false, servoKey = undefined, answer = 'START 2500', tty = true, envReadable = true }) {
   const reads = [], commands = [], payloads = [];
   const profile = { configuration: 'fixture', instance: 'fixture', project: 'fixture', zone: 'fixture',
     node: '/fixture/node', launcher: '/fixture/launcher.mjs', envFile: '/fixture/owner.env' };
   const deps = {
-    assert, dirname, join, URL, JSON, Promise, parseEnv, normalizeOwnerPrivateKey, normalizeMevBlockerKey, parseClientArgs,
+    assert, dirname, join, URL, JSON, Promise, parseEnv, normalizeOwnerPrivateKey, normalizeMevBlockerKey, buildClientCredentialPayload, parseClientArgs,
     process: { stdin: { isTTY: tty }, stdout: { isTTY: tty } },
     readFileSync(path) {
       reads.push(path);
       if (path.endsWith('cloud-live-client.json')) return JSON.stringify(profile);
       assert.equal(path, profile.envFile);
       assert(envReadable, 'fixture forbids credential read');
-      return `export OWNER_PRIVATE_KEY=${key}\n${includeMevKey ? `export MEV_BLOCKER_KEY=${mevKey}\n` : ''}UNRELATED_KEY=do-not-forward\n`;
+      return `export OWNER_PRIVATE_KEY=${key}\n${includeMevKey ? `export MEV_BLOCKER_KEY=${mevKey}\n` : ''}${servoKey === undefined ? '' : `export SERVO_API_KEY=${servoKey}\n`}UNRELATED_KEY=do-not-forward\n`;
     },
     createInterface() { return { async question() { return answer; }, close() {} }; },
     spawn(command, argv, options) {
@@ -164,4 +169,47 @@ test('6-strategy client routing separates human BACKRUN confirmation from MEV_BL
     confirmation: 'human-start',
   });
   assert(pammOk.commands[0].argv.join(' ').includes('--strategy backrun-pamm --pamm-overlay shadow'));
+});
+
+test('optional SERVO_API_KEY is validated and forwarded only for backrun-class strategies when present', async () => {
+  const dummyServo = '62305f56-be99-490d-abb2-6cbaf8dbef21';
+  const withServo = await runMock({
+    args: ['--broadcast', '--blocks', '500', '--strategy', 'backrun'],
+    answer: 'START 500 BACKRUN',
+    includeMevKey: true,
+    mevKey: 'cd'.repeat(24),
+    servoKey: dummyServo,
+  });
+  assert.equal(withServo.error, undefined);
+  assert.deepEqual(JSON.parse(withServo.payloads[0]), {
+    OWNER_PRIVATE_KEY: '0x' + dummyKey,
+    MEV_BLOCKER_KEY: '0x' + 'cd'.repeat(24),
+    SERVO_API_KEY: dummyServo,
+    confirmation: 'human-start',
+  });
+
+  const badServo = await runMock({
+    args: ['--broadcast', '--blocks', '500', '--strategy', 'backrun'],
+    answer: 'START 500 BACKRUN',
+    includeMevKey: true,
+    mevKey: 'cd'.repeat(24),
+    servoKey: 'invalid-servo-key',
+  });
+  assert(badServo.error);
+  assert.equal(badServo.commands.length, 0);
+
+  for (const [strategy, answer] of [
+    ['blockscan', 'START 500'],
+    ['public-mempool', 'START 500 BACKRUN'],
+    ['state-stream', 'START 500 BACKRUN'],
+  ]) {
+    const res = await runMock({
+      args: ['--broadcast', '--blocks', '500', '--strategy', strategy],
+      answer,
+      includeMevKey: false,
+      servoKey: dummyServo,
+    });
+    assert.equal(res.error, undefined);
+    assert.equal(JSON.parse(res.payloads[0]).SERVO_API_KEY, undefined);
+  }
 });

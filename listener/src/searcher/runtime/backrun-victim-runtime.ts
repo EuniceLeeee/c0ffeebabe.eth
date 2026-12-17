@@ -33,6 +33,7 @@ import type {
 import { PinnedRethQuoteBackend } from "../pinned-reth-quote-backend.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import { buildSqlRuntimeRefreshBindings } from "../sql-edge-live-producer.js";
+import { collectActiveSqlTouchEdgeIds } from "../sql-live-intake.js";
 import {
   computeStateDiffDigest,
   isPrecompileOrZeroAddress,
@@ -825,14 +826,17 @@ export function buildVerifiedCallTargetIndex(
     byAddress.set(addr, ids);
   };
   const edges = producer.sqlEdges ?? [];
+  const activeEdgeIds = collectActiveSqlTouchEdgeIds(edges);
   const { sqlPoolActivity } = buildSqlRuntimeRefreshBindings({ edges });
   for (const edge of edges) {
+    if (!activeEdgeIds.has(edge.candidateInstanceKey)) continue;
     const on = sqlPoolActivity.get(edge.candidateInstanceKey)?.on;
     if (on?.includes("oracle") && edge.poolId === null && on.includes("call-target")) {
       add(edge.poolAddress, edge.candidateInstanceKey);
     }
   }
   for (const [id, touches] of producer.touchBindings?.sqlExtraPoolTouches ?? []) {
+    if (!activeEdgeIds.has(id)) continue;
     for (const t of touches) {
       const on = t.activity?.on;
       if (

@@ -192,6 +192,9 @@ export function configFor(p, run, r, options = {}) {
   const strategy = options.strategy ?? 'blockscan';
   assert(STRATEGIES.includes(strategy), 'invalid strategy');
   const pammOverlayMode = resolveStrategyPammOverlayMode(strategy, options.pammOverlay);
+  const enabledOptionalSources = Array.isArray(options.enabledOptionalSources)
+    ? options.enabledOptionalSources
+    : [];
   return buildSealedLiveRunConfig({
     releaseDir: RELEASE,
     runDir: run,
@@ -207,6 +210,7 @@ export function configFor(p, run, r, options = {}) {
     solverInputsPath: '',
     strategy,
     pammOverlayMode,
+    enabledOptionalSources,
   });
 }
 
