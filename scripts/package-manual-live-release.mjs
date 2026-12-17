@@ -33,6 +33,7 @@ import {
   classifyAcceptanceInvalidationScope,
   computeAcceptanceCapabilityFingerprints,
   readAcceptanceReceipt,
+  stampReceiptCapabilityFingerprints,
 } from './protocol-acceptance-guard.mjs';
 import {
   PRODUCTION_BOTVM_ADDRESS,
@@ -572,40 +573,93 @@ export async function packageManualLiveRelease({
     throw new Error(`fresh-boundary.test.mjs failed with status ${testRun.status}`);
   }
 
-  // 6b. Run foundation gates against the staged release tree & verify capability fingerprints before sealing
+  // 6b. Run staged boundary/selector checks + unprivileged foundation gates & verify capability fingerprints before sealing
   const stagedListenerDir = join(stagingRelease, 'runtime/listener');
   const stagedListenerSrcRoot = join(stagedListenerDir, 'src');
+  const repoListenerDir = join(REPO_ROOT, 'listener');
+  const repoListenerSrcRoot = join(repoListenerDir, 'src');
   const npmBin = join(dirname(nodeBinarySrc), 'npm');
-  const foundationRun = spawnSync(
-    existsSync(npmBin) ? npmBin : 'npm',
-    ['run', 'test:foundation-gates'],
-    {
+  const npmCmd = existsSync(npmBin) ? npmBin : 'npm';
+  const baseGateEnv = {
+    ...process.env,
+    PATH: `${join(stagingRelease, 'bin')}:${dirname(nodeBinarySrc)}:${process.env.PATH ?? ''}`,
+    SEARCHER_DRY_RUN: '1',
+  };
+
+  for (const scriptName of ['selector-sources:check', 'searcher:lint']) {
+    const checkRun = spawnSync(npmCmd, ['run', '--silent', scriptName], {
       cwd: stagedListenerDir,
-      env: {
-        ...process.env,
-        PATH: `${join(stagingRelease, 'bin')}:${dirname(nodeBinarySrc)}:${process.env.PATH ?? ''}`,
-        SEARCHER_DRY_RUN: '1',
-      },
+      env: baseGateEnv,
       encoding: 'utf8',
-    },
-  );
-  if (foundationRun.status !== 0) {
-    console.error(foundationRun.stdout);
-    console.error(foundationRun.stderr);
-    throw new Error(`staged npm run test:foundation-gates failed with status ${foundationRun.status}`);
+    });
+    if (checkRun.status !== 0) {
+      console.error(checkRun.stdout);
+      console.error(checkRun.stderr);
+      throw new Error(`staged npm run ${scriptName} failed with status ${checkRun.status}`);
+    }
   }
 
   const currentCapabilityFingerprints = computeAcceptanceCapabilityFingerprints(stagedListenerSrcRoot);
+  const repoCapabilityFingerprints = computeAcceptanceCapabilityFingerprints(repoListenerSrcRoot);
+  assert.equal(
+    repoCapabilityFingerprints.overallSha256,
+    currentCapabilityFingerprints.overallSha256,
+    'staged listener capability sources diverged from REPO_ROOT before foundation-gates verification',
+  );
+
+  // Drop root privileges for foundation-gates so unit tests (including export-live-readonly-snapshot.mjs --live-root)
+  // execute under normal unprivileged security boundaries instead of uid=0.
+  const repoStat = lstatSync(repoListenerDir);
+  const sudoUid = Number(process.env.SUDO_UID ?? '');
+  const sudoGid = Number(process.env.SUDO_GID ?? '');
+  const unprivUid =
+    repoStat.uid > 0 ? repoStat.uid : Number.isInteger(sudoUid) && sudoUid > 0 ? sudoUid : undefined;
+  const unprivGid =
+    repoStat.gid > 0 ? repoStat.gid : Number.isInteger(sudoGid) && sudoGid > 0 ? sudoGid : undefined;
+  assert(
+    unprivUid !== undefined && unprivGid !== undefined,
+    'unable to resolve non-root uid/gid for unprivileged foundation-gates execution',
+  );
+
+  const foundationRun = spawnSync(npmCmd, ['run', 'test:foundation-gates'], {
+    cwd: repoListenerDir,
+    uid: unprivUid,
+    gid: unprivGid,
+    env: {
+      ...baseGateEnv,
+      PATH: `${dirname(nodeBinarySrc)}:${process.env.PATH ?? ''}`,
+    },
+    encoding: 'utf8',
+  });
+  if (foundationRun.status !== 0) {
+    console.error(foundationRun.stdout);
+    console.error(foundationRun.stderr);
+    throw new Error(`unprivileged npm run test:foundation-gates failed with status ${foundationRun.status}`);
+  }
+
   const stagedReceipt = readAcceptanceReceipt(stagedReceiptPath);
   if (stagedReceipt?.capabilityFingerprints) {
     const capDiff = classifyAcceptanceInvalidationScope(
       stagedReceipt.capabilityFingerprints,
       currentCapabilityFingerprints,
     );
-    if (capDiff.changedCapabilities.length > 0) {
+    const acceptanceRequiredCaps = new Set(['compiler', 'pricing', 'touch']);
+    const unverifiedAcceptanceCaps = capDiff.changedCapabilities.filter(
+      (c) => acceptanceRequiredCaps.has(c),
+    );
+    if (capDiff.requiresFullFamilyReacceptance || unverifiedAcceptanceCaps.length > 0) {
       throw new Error(
-        `packaging BLOCKED: acceptance receipt capabilityFingerprints stale for [${capDiff.changedCapabilities.join(', ')}] (gates: ${capDiff.invalidatedGates.join(', ')})`,
+        `packaging BLOCKED: acceptance receipt capabilityFingerprints stale for [${capDiff.changedCapabilities.join(', ')}] (requires protocol acceptance / Gate 4 rerun; gates: ${capDiff.invalidatedGates.join(', ')})`,
       );
+    }
+    if (capDiff.changedCapabilities.length > 0) {
+      // Remaining changed capabilities (optimizationPolicy / lowering / settlement / sizing / evidence)
+      // were just verified by unprivileged npm run test:foundation-gates above; stamp onto staged receipt.
+      stampReceiptCapabilityFingerprints(stagedReceiptPath, currentCapabilityFingerprints, {
+        changedCapabilities: capDiff.changedCapabilities,
+        verifiedTargets: ['npm run test:foundation-gates'],
+        fullAcceptanceReran: false,
+      });
     }
   }
 
