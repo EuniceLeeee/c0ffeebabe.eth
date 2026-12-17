@@ -26,14 +26,29 @@ import {
   augmentSqlWithHookDataState,
   mergeSelectorTxCounts,
 } from "../sql-incremental-window-cli.js";
-import { loadVerifiedTouchBindingsTableSync } from "../parquet-edge-touch-bindings.js";
 import {
+  extractParquetTouchBindingsAndFacts,
+  loadVerifiedTouchBindingsTableSync,
+  writeTouchBindingsTableAtomic,
+} from "../parquet-edge-touch-bindings.js";
+import {
+  PRODUCTION_READY_ARTIFACTS_MANIFEST_FILE,
   PRODUCTION_RELEASE_ARTIFACT_SPECS,
+  computeReadyTableRegistryDigest,
   resolveReadyCompanionArtifacts,
+  resolveRequiredReadyTables,
+  validateReadyCompanionArtifactsContract,
+  type ReadyTableRegistrySpec,
 } from "../production-startup-package.mjs";
+import type { SqlPriceEdge } from "../sql-edge-price-index.js";
 import { sealSqlLiveInput } from "../sql-live-input-cli.js";
 import { assertReadyInputContainedInRoot } from "../sql-live-intake.js";
 import { loadLiveSqlTables } from "../sql-live-tables.js";
+import type { SqlExtraPoolTouch } from "../strict-production-runtime-session.js";
+import {
+  computeTouchedEngineFingerprint,
+  productionPoolLogScopes,
+} from "../venues/production-pool-log-scopes.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const listenerRoot = resolve(__dirname, "../../..");
@@ -233,6 +248,8 @@ export interface ReadyPackageRef {
 export interface VerifyReadyPackageOptions {
   readonly readyRoot?: string;
   readonly strictMaxToBlock?: number;
+  readonly requireCompleteCompanionTables?: boolean;
+  readonly hostKind?: string;
 }
 
 export interface ImportReadyPackageInput {
@@ -255,6 +272,8 @@ export interface BuildSqlReadyInput {
   readonly maxBytes?: string;
   readonly previousManifestPath?: string;
   readonly previousManifestSha256?: string;
+  readonly hostKind?: string;
+  readonly skipCompanionTables?: boolean;
 }
 
 function resolveReadyEntryFile(readyDirOrInputFile: string): string {
@@ -357,35 +376,270 @@ export async function getPrimaryParquetStoreBounds(
   });
 }
 
-let cachedDiscoveryRulesDigest: string | undefined;
+const cachedDiscoveryRulesDigestByRegistry = new Map<string, string>();
+let cachedBaseDiscoverySqlAndPhysics: string | undefined;
 
 /**
  * Compute a deterministic digest of the active live selector discovery SQL + rule set
- * so shared 7,200-block Ready packages auto-namespace cleanly whenever discovery rules change.
+ * + Ready companion table registry so shared 7,200-block Ready packages auto-namespace
+ * and invalidate cleanly whenever discovery rules or required companion tables change.
  */
-export async function computeCurrentDiscoveryRulesDigest(): Promise<string> {
-  if (cachedDiscoveryRulesDigest !== undefined) return cachedDiscoveryRulesDigest;
-  const { renderIndependentTraceEdges } = await importRepoScript("independent-trace-edges.mjs");
-  const dummyWindow: TraceWindow = {
+export async function computeCurrentDiscoveryRulesDigest(
+  extraTableSpecs?: readonly Partial<ReadyTableRegistrySpec>[],
+): Promise<string> {
+  const registryDigest = computeReadyTableRegistryDigest(extraTableSpecs);
+  const existing = cachedDiscoveryRulesDigestByRegistry.get(registryDigest);
+  if (existing !== undefined) return existing;
+  if (cachedBaseDiscoverySqlAndPhysics === undefined) {
+    const { renderIndependentTraceEdges } = await importRepoScript("independent-trace-edges.mjs");
+    const dummyWindow: TraceWindow = {
+      chainId: 1,
+      fromBlock: 1,
+      toBlock: 1,
+      firstTime: "2020-01-01T00:00:00.000000Z",
+      lastTime: "2020-01-01T00:00:00.000000Z",
+      headHash: `0x${"0".repeat(64)}`,
+      transactions: "0",
+    };
+    const sql = (await renderIndependentTraceEdges(dummyWindow, {
+      liveSelectorsOnly: true,
+      fixedSource: { snapshotAt: "2020-01-01T00:00:00.000000Z" },
+      familyDiscovery: 2,
+    })) as string;
+    const physicsSrc = await readFile(
+      join(listenerRoot, "src/searcher/live-conversion-physics.mjs"),
+      "utf8",
+    );
+    cachedBaseDiscoverySqlAndPhysics = sql + "\0" + physicsSrc;
+  }
+  const digest = sha256(cachedBaseDiscoverySqlAndPhysics + "\0" + registryDigest).slice(0, 12);
+  cachedDiscoveryRulesDigestByRegistry.set(registryDigest, digest);
+  return digest;
+}
+
+export interface MaterializedReadyCompanionTablesResult {
+  readonly manifestPath: string;
+  readonly registryDigest: string;
+  readonly tables: Readonly<
+    Record<
+      string,
+      {
+        readonly fileName: string;
+        readonly path: string;
+        readonly sha256: string;
+        readonly schemaVersion: number;
+      }
+    >
+  >;
+}
+
+/**
+ * Shared production companion table materializer used by both Unified Acceptance and
+ * `buildSqlReadyPackage` (Ready 7200 replay) so all required tables registered in
+ * `PRODUCTION_READY_TABLE_REGISTRY` (including Touch v2 and any newly registered
+ * required tables) are generated, verified, and sealed into `ready-artifacts-manifest.json`.
+ */
+export async function materializeReadyCompanionTables(input: {
+  readonly readyDir: string;
+  readonly readyFormat?: string;
+  readonly hasClaimSelectors?: boolean;
+  readonly hostKind?: string;
+  readonly edges: readonly SqlPriceEdge[];
+  readonly sourceEdgesSha256: string;
+  readonly fromBlock: number;
+  readonly toBlock: number;
+  readonly anchorBlockHash: string;
+  readonly parquetStoreUri?: string;
+  readonly edgesDir?: string;
+  readonly offlineTouchesByEdgeKey?: ReadonlyMap<string, readonly SqlExtraPoolTouch[]>;
+  readonly offlineResourceKeysByEdgeKey?: ReadonlyMap<string, readonly string[]>;
+  readonly offlineQuarantinedEdgeKeys?: ReadonlySet<string>;
+  readonly customGenerators?: Readonly<
+    Record<
+      string,
+      (ctx: {
+        readonly readyDir: string;
+        readonly fromBlock: number;
+        readonly toBlock: number;
+        readonly anchorBlockHash: string;
+        readonly sourceEdgesSha256: string;
+        readonly readyFormat: string;
+      }) => Buffer | Uint8Array | string | Promise<Buffer | Uint8Array | string>
+    >
+  >;
+  readonly extraTableSpecs?: readonly Partial<ReadyTableRegistrySpec>[];
+}): Promise<MaterializedReadyCompanionTablesResult> {
+  const readyDir = resolve(input.readyDir);
+  const readyFormat = input.readyFormat ?? "sql-live-input/v2";
+  const anchorBlockHash = input.anchorBlockHash.toLowerCase();
+  const sourceEdgesSha256 = input.sourceEdgesSha256.toLowerCase();
+  const requiredSpecs = resolveRequiredReadyTables({
+    readyFormat,
+    hasClaimSelectors: Boolean(input.hasClaimSelectors),
+    hostKind: input.hostKind ?? "replay",
+    extraTableSpecs: input.extraTableSpecs,
+  });
+  const registryDigest = computeReadyTableRegistryDigest(input.extraTableSpecs);
+  const tables: Record<
+    string,
+    {
+      readonly fileName: string;
+      readonly path: string;
+      readonly sha256: string;
+      readonly schemaVersion: number;
+    }
+  > = {};
+
+  for (const spec of requiredSpecs) {
+    const destPath = join(readyDir, spec.readyFileName);
+    if (spec.id === "edgeTouchBindings") {
+      if (existsSync(destPath)) {
+        const verified = loadVerifiedTouchBindingsTableSync(destPath, undefined, {
+          enforceSourceEdgesSha256: sourceEdgesSha256,
+          enforceChainId: 1,
+          enforceAnchorBlockHash: anchorBlockHash,
+          enforceEngineFingerprint: computeTouchedEngineFingerprint(),
+        });
+        tables[spec.id] = Object.freeze({
+          fileName: spec.readyFileName,
+          path: destPath,
+          sha256: verified.sha256,
+          schemaVersion: spec.schemaVersion,
+        });
+      } else if (input.parquetStoreUri && !input.offlineTouchesByEdgeKey) {
+        const { sqlSelectorModules } = await import("../sql-edge-live-producer.js");
+        const definitions = new Map<string, import("../venues/selector-native-definition.js").SelectorNativeExecutionDefinition>();
+        for (const [sel, mod] of sqlSelectorModules.entries()) {
+          if (mod.definition.domain !== "funding" && "programs" in mod.definition) {
+            definitions.set(sel, mod.definition as import("../venues/selector-native-definition.js").SelectorNativeExecutionDefinition);
+          }
+        }
+        const extracted = await extractParquetTouchBindingsAndFacts({
+          storeUri: input.parquetStoreUri,
+          fromBlock: input.fromBlock,
+          toBlock: input.toBlock,
+          edges: input.edges,
+          sourceEdgesSha256,
+          anchorBlockHash,
+          ...(input.edgesDir ? { edgesDir: input.edgesDir } : {}),
+          touchBindingsDir: readyDir,
+          definitions,
+          poolLogScopes: productionPoolLogScopes(),
+        });
+        await chmod(extracted.filePath, 0o444);
+        tables[spec.id] = Object.freeze({
+          fileName: spec.readyFileName,
+          path: extracted.filePath,
+          sha256: extracted.sha256,
+          schemaVersion: spec.schemaVersion,
+        });
+      } else {
+        const written = writeTouchBindingsTableAtomic({
+          filePath: destPath,
+          sourceEdgesSha256,
+          fromBlock: input.fromBlock,
+          toBlock: input.toBlock,
+          chainId: 1,
+          anchorBlockHash,
+          edges: input.edges,
+          touchesByEdgeKey: input.offlineTouchesByEdgeKey ?? new Map(),
+          resourceKeysByEdgeKey: input.offlineResourceKeysByEdgeKey ?? new Map(),
+          ...(input.offlineQuarantinedEdgeKeys ? { quarantinedEdgeKeys: input.offlineQuarantinedEdgeKeys } : {}),
+        });
+        await chmod(destPath, 0o444);
+        tables[spec.id] = Object.freeze({
+          fileName: spec.readyFileName,
+          path: destPath,
+          sha256: written.sha256,
+          schemaVersion: spec.schemaVersion,
+        });
+      }
+      continue;
+    }
+
+    if (spec.id === "claimBindings" || spec.id === "claimTouchBindings") {
+      if (existsSync(destPath)) {
+        const bytes = await readFile(destPath);
+        tables[spec.id] = Object.freeze({
+          fileName: spec.readyFileName,
+          path: destPath,
+          sha256: sha256(bytes),
+          schemaVersion: spec.schemaVersion,
+        });
+      }
+      continue;
+    }
+
+    const gen = input.customGenerators?.[spec.id] ?? spec.generate;
+    assert(
+      typeof gen === "function",
+      `required Ready table '${spec.id}' (${spec.readyFileName}) has no generator registered`,
+    );
+    const rawOut = await gen({
+      readyDir,
+      fromBlock: input.fromBlock,
+      toBlock: input.toBlock,
+      anchorBlockHash,
+      sourceEdgesSha256,
+      readyFormat,
+    });
+    const payload = Buffer.isBuffer(rawOut)
+      ? rawOut
+      : typeof rawOut === "string"
+        ? Buffer.from(rawOut, "utf8")
+        : Buffer.from(rawOut);
+    await writeFile(destPath, payload, { mode: 0o600 });
+    await chmod(destPath, 0o444);
+    tables[spec.id] = Object.freeze({
+      fileName: spec.readyFileName,
+      path: destPath,
+      sha256: sha256(payload),
+      schemaVersion: spec.schemaVersion,
+    });
+  }
+
+  const manifestDoc = {
+    format: "ready-artifacts-manifest/v1",
     chainId: 1,
-    fromBlock: 1,
-    toBlock: 1,
-    firstTime: "2020-01-01T00:00:00.000000Z",
-    lastTime: "2020-01-01T00:00:00.000000Z",
-    headHash: `0x${"0".repeat(64)}`,
-    transactions: "0",
+    registryDigest,
+    readyFormat,
+    fromBlock: input.fromBlock,
+    toBlock: input.toBlock,
+    anchorBlockHash,
+    sourceEdgesSha256,
+    tables: Object.fromEntries(
+      Object.entries(tables).map(([id, t]) => [
+        id,
+        { fileName: t.fileName, sha256: t.sha256, schemaVersion: t.schemaVersion },
+      ]),
+    ),
   };
-  const sql = (await renderIndependentTraceEdges(dummyWindow, {
-    liveSelectorsOnly: true,
-    fixedSource: { snapshotAt: "2020-01-01T00:00:00.000000Z" },
-    familyDiscovery: 2,
-  })) as string;
-  const physicsSrc = await readFile(
-    join(listenerRoot, "src/searcher/live-conversion-physics.mjs"),
-    "utf8",
+  const manifestPath = join(readyDir, PRODUCTION_READY_ARTIFACTS_MANIFEST_FILE);
+  await rm(manifestPath, { force: true });
+  await writeFile(manifestPath, JSON.stringify(manifestDoc, null, 2) + "\n", { mode: 0o600 });
+  await chmod(manifestPath, 0o444);
+
+  const contract = validateReadyCompanionArtifactsContract({
+    readyDir,
+    readyFormat,
+    hasClaimSelectors: Boolean(input.hasClaimSelectors),
+    hostKind: input.hostKind ?? "replay",
+    strict: false,
+    allowReadyManifestDigest: true,
+    sourceEdgesSha256,
+    anchorBlockHash,
+    extraTableSpecs: input.extraTableSpecs,
+  });
+  assert(
+    contract.ok,
+    `materialized Ready companion tables failed contract verification: ${contract.unavailableReason ?? "unknown"}`,
   );
-  cachedDiscoveryRulesDigest = sha256(sql + "\0" + physicsSrc).slice(0, 12);
-  return cachedDiscoveryRulesDigest;
+
+  return Object.freeze({
+    manifestPath,
+    registryDigest,
+    tables: Object.freeze(tables),
+  });
 }
 
 export async function loadSharedReady7200Pool(options?: {
@@ -477,6 +731,32 @@ export async function verifyReadyPackage(
     assert(
       Number.isSafeInteger(options.strictMaxToBlock) && loaded.manifest.toBlock <= options.strictMaxToBlock,
       `Ready package toBlock=${loaded.manifest.toBlock} exceeds strict cutoff ${options.strictMaxToBlock}`,
+    );
+  }
+  const resolvedDir = dirname(contained.inputPath);
+  const currentRegistryDigest = computeReadyTableRegistryDigest();
+  const companions = resolveReadyCompanionArtifacts({ readyDir: resolvedDir });
+  if (companions.readyManifestPath) {
+    assert.equal(
+      companions.readyManifestRegistryDigest,
+      currentRegistryDigest,
+      `Ready package ${resolvedDir} companion table registryDigest (${companions.readyManifestRegistryDigest ?? "none"}) differs from active registry (${currentRegistryDigest})`,
+    );
+  }
+  if (options.requireCompleteCompanionTables) {
+    const contract = validateReadyCompanionArtifactsContract({
+      readyDir: resolvedDir,
+      readyFormat: loaded.format,
+      hasClaimSelectors: loaded.format === "sql-live-input/v3" && loaded.claimInstances.length > 0,
+      hostKind: options.hostKind ?? "replay",
+      strict: false,
+      allowReadyManifestDigest: true,
+      sourceEdgesSha256: loaded.manifest.edgeSha256,
+      anchorBlockHash: loaded.manifest.cutoffHash,
+    });
+    assert(
+      contract.ok,
+      `Ready package ${resolvedDir} failed companion table completeness contract: ${contract.unavailableReason ?? "unknown"}`,
     );
   }
   return Object.freeze({
@@ -611,6 +891,26 @@ export async function importReadyPackageToIsolatedDir(
     await copyFile(companionArtifacts.receiptPath, destReceiptPath, constants.COPYFILE_EXCL);
     await chmod(destReceiptPath, 0o444);
   }
+  if (companionArtifacts.readyManifestPath) {
+    const destReadyManifestPath = join(destDir, PRODUCTION_READY_ARTIFACTS_MANIFEST_FILE);
+    await copyFile(companionArtifacts.readyManifestPath, destReadyManifestPath, constants.COPYFILE_EXCL);
+    await chmod(destReadyManifestPath, 0o444);
+  }
+  for (const extra of Object.values(companionArtifacts.extraTables ?? {})) {
+    if (!extra.path || !existsSync(extra.path)) continue;
+    const expectedExtraSha = extra.expectedSha256 ?? extra.manifestSha256;
+    if (expectedExtraSha) {
+      const actualSha = sha256(await readFile(extra.path));
+      assert.equal(
+        actualSha,
+        expectedExtraSha,
+        `imported extra Ready table ${extra.readyFileName} SHA-256 mismatch (${actualSha} !== ${expectedExtraSha})`,
+      );
+    }
+    const destExtraPath = join(destDir, extra.readyFileName);
+    await copyFile(extra.path, destExtraPath, constants.COPYFILE_EXCL);
+    await chmod(destExtraPath, 0o444);
+  }
   const candidateTouchPaths = [
     companionArtifacts.edgeTouchBindingsPath,
     join(dirname(srcEdgePath), PRODUCTION_RELEASE_ARTIFACT_SPECS.touchBindingsFileName),
@@ -625,6 +925,8 @@ export async function importReadyPackageToIsolatedDir(
       try {
         loadVerifiedTouchBindingsTableSync(srcTouchBindingsPath, input.touchBindingsSha256, {
           enforceSourceEdgesSha256: loadedSource.manifest.edgeSha256,
+          enforceChainId: 1,
+          enforceAnchorBlockHash: loadedSource.manifest.cutoffHash,
         });
       } catch (err) {
         if (input.touchBindingsSha256 !== undefined) throw err;
@@ -1054,8 +1356,29 @@ export async function buildSqlReadyPackage(
     noPrior,
   });
 
+  if (!input.skipCompanionTables) {
+    const exportedInputPath = join(exportDir, "sql-live-input.json");
+    const exportedInputSha = sha256(await readFile(exportedInputPath));
+    const loadedExported = await loadLiveSqlTables(exportedInputPath, exportedInputSha);
+    await materializeReadyCompanionTables({
+      readyDir: exportDir,
+      readyFormat: loadedExported.format,
+      hasClaimSelectors: loadedExported.format === "sql-live-input/v3" && loadedExported.claimInstances.length > 0,
+      hostKind: input.hostKind ?? "replay",
+      edges: loadedExported.edges,
+      sourceEdgesSha256: loadedExported.manifest.edgeSha256,
+      fromBlock: loadedExported.manifest.fromBlock,
+      toBlock: loadedExported.manifest.toBlock,
+      anchorBlockHash: loadedExported.manifest.cutoffHash,
+      parquetStoreUri: storeUri,
+      edgesDir: discoveryDir,
+    });
+  }
+
   return verifyReadyPackage(exportDir, {
     readyRoot: outRoot,
     strictMaxToBlock: input.strictMaxToBlock,
+    requireCompleteCompanionTables: !input.skipCompanionTables,
+    hostKind: input.hostKind ?? "replay",
   });
 }

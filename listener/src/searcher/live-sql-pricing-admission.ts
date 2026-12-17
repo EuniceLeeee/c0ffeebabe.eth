@@ -1,3 +1,5 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   rawExecutionEntryEnabled,
   type BotVmRuntimeCode,
@@ -484,4 +486,147 @@ export function computeIncrementalPriceRefreshTargets(input: {
     recoveredPoisonedCount,
     removedEdgeCount,
   };
+}
+
+export type HostSelectorAdmissionMode =
+  | "sealed-live-pass"
+  | "acceptance-all-adapted"
+  | "replay-pinned-release"
+  | "replay-explicit";
+
+export interface HostSelectorScopeDescriptor {
+  readonly hostKind: "live" | "dry-run" | "acceptance" | "replay" | "benchmark";
+  readonly mode: HostSelectorAdmissionMode;
+  readonly admitCandidateSelectors: boolean;
+  readonly selectors: readonly string[];
+  readonly scopeDigest: string;
+}
+
+/**
+ * Resolves and enforces per-host selector admission scope:
+ * - Live (`hostKind: "live"`) strictly rejects `admitCandidateSelectors: true` and uses ONLY
+ *   the sealed PASS selector set active in the package.
+ * - Acceptance (`hostKind: "acceptance"`) admits ALL adapted candidate selectors (including new,
+ *   un-passed, and re-verifying families) with no prior PASS or Live package requirement.
+ * - Replay (`hostKind: "replay"`) either pins the exact release selector set (`replay-pinned-release`,
+ *   fail-closed when exact reproduction lacks original selector scope) or records an explicit
+ *   workspace/custom scope (`replay-explicit`).
+ */
+export function resolveHostSelectorScope(input: {
+  readonly hostKind: "live" | "dry-run" | "acceptance" | "replay" | "benchmark";
+  readonly admitCandidateSelectors?: boolean;
+  readonly activeSelectors: Iterable<string>;
+  readonly pinnedReleaseSelectors?: Iterable<string> | null;
+  readonly exactReproduction?: boolean;
+}): HostSelectorScopeDescriptor {
+  const admitCandidateSelectors = input.admitCandidateSelectors === true;
+  if (input.hostKind === "live" && admitCandidateSelectors) {
+    throw new Error("Live host forbids admitCandidateSelectors=true; Live may run ONLY sealed PASS selectors");
+  }
+  const normalizeSet = (items: Iterable<string>): string[] =>
+    [...new Set([...items].map((s) => s.trim().toLowerCase()).filter((s) => /^0x[0-9a-f]{8}$/.test(s)))].sort();
+
+  let mode: HostSelectorAdmissionMode;
+  let selectors: string[];
+  if (input.hostKind === "acceptance") {
+    mode = "acceptance-all-adapted";
+    selectors = normalizeSet(input.activeSelectors);
+  } else if (input.hostKind === "live") {
+    mode = "sealed-live-pass";
+    selectors = normalizeSet(input.activeSelectors);
+    assert(selectors.length > 0, "Live host requires >= 1 sealed PASS selector");
+  } else if (input.hostKind === "replay") {
+    if (input.pinnedReleaseSelectors != null) {
+      mode = "replay-pinned-release";
+      selectors = normalizeSet(input.pinnedReleaseSelectors);
+      assert(
+        selectors.length > 0,
+        "Exact pinned release replay requires non-empty sealed selector set",
+      );
+    } else {
+      if (input.exactReproduction) {
+        throw new Error(
+          "Exact historical reproduction requires pinned release selector scope; original release scope is missing",
+        );
+      }
+      mode = "replay-explicit";
+      selectors = normalizeSet(input.activeSelectors);
+    }
+  } else {
+    mode = admitCandidateSelectors ? "acceptance-all-adapted" : "sealed-live-pass";
+    selectors = normalizeSet(input.activeSelectors);
+  }
+
+  const scopeDigest = createHash("sha256")
+    .update(JSON.stringify([mode, admitCandidateSelectors, selectors]))
+    .digest("hex");
+
+  return Object.freeze({
+    hostKind: input.hostKind,
+    mode,
+    admitCandidateSelectors,
+    selectors: Object.freeze(selectors),
+    scopeDigest,
+  });
+}
+
+export interface CrossScopeCacheReconciliationAudit {
+  readonly ok: boolean;
+  readonly reusedEdgeIds: readonly string[];
+  readonly pendingCandidateEdgeIds: readonly string[];
+  readonly excludedPriorEdgeIds: readonly string[];
+  readonly leakedOutOfScopeEdgeIds: readonly string[];
+}
+
+/**
+ * Verifies bidirectional cross-scope cache reconciliation invariants:
+ * - Zero edges outside `admittedSelectors` may survive in `reconciledSnapshot.rows` (Live restoring
+ *   from a superset Acceptance cache strictly excludes un-passed candidate selectors).
+ * - Valid edges shared between `priorSnapshot` and `admittedEdges` are reusable without full re-quote.
+ * - Admitted edges absent from `priorSnapshot` (e.g., new/un-passed candidates in Acceptance restoring
+ *   from a Live subset cache) are explicitly surfaced in `pendingCandidateEdgeIds` for probing.
+ */
+export function auditCrossScopeCacheReconciliation(input: {
+  readonly priorSnapshot: EffectiveMidSnapshot;
+  readonly reconciledSnapshot: EffectiveMidSnapshot;
+  readonly admittedEdges: readonly Pick<SqlPriceEdge, "candidateInstanceKey" | "selector">[];
+  readonly admittedSelectors: ReadonlySet<string>;
+  readonly allKnownEdgesById?: ReadonlyMap<string, Pick<SqlPriceEdge, "candidateInstanceKey" | "selector">>;
+}): CrossScopeCacheReconciliationAudit {
+  const admittedById = new Map<string, string>();
+  for (const e of input.admittedEdges) {
+    admittedById.set(e.candidateInstanceKey, e.selector.toLowerCase());
+  }
+  const leakedOutOfScopeEdgeIds: string[] = [];
+  const reusedEdgeIds: string[] = [];
+  for (const edgeId of input.reconciledSnapshot.rows.keys()) {
+    const sel = admittedById.get(edgeId) ?? input.allKnownEdgesById?.get(edgeId)?.selector.toLowerCase();
+    if (!admittedById.has(edgeId) || (sel !== undefined && !input.admittedSelectors.has(sel))) {
+      leakedOutOfScopeEdgeIds.push(edgeId);
+      continue;
+    }
+    if (input.priorSnapshot.rows.has(edgeId)) {
+      reusedEdgeIds.push(edgeId);
+    }
+  }
+  const pendingCandidateEdgeIds: string[] = [];
+  for (const e of input.admittedEdges) {
+    if (!input.admittedSelectors.has(e.selector.toLowerCase())) continue;
+    if (!input.priorSnapshot.rows.has(e.candidateInstanceKey)) {
+      pendingCandidateEdgeIds.push(e.candidateInstanceKey);
+    }
+  }
+  const excludedPriorEdgeIds: string[] = [];
+  for (const priorId of input.priorSnapshot.rows.keys()) {
+    if (!admittedById.has(priorId)) {
+      excludedPriorEdgeIds.push(priorId);
+    }
+  }
+  return Object.freeze({
+    ok: leakedOutOfScopeEdgeIds.length === 0,
+    reusedEdgeIds: Object.freeze(reusedEdgeIds.sort()),
+    pendingCandidateEdgeIds: Object.freeze(pendingCandidateEdgeIds.sort()),
+    excludedPriorEdgeIds: Object.freeze(excludedPriorEdgeIds.sort()),
+    leakedOutOfScopeEdgeIds: Object.freeze(leakedOutOfScopeEdgeIds.sort()),
+  });
 }

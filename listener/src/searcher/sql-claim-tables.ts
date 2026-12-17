@@ -154,6 +154,8 @@ export interface ClaimTouchBindingsHeader {
   readonly bindingSemantics: typeof CLAIM_TOUCH_BINDINGS_SEMANTICS;
   readonly engineFingerprint: string;
   readonly touchedDigestBySelector: Readonly<Record<string, string>>;
+  readonly chainId?: number;
+  readonly anchorBlockHash?: string;
   readonly sourceClaimsSha256: string;
   readonly sourceClaimBindingsSha256: string;
   readonly fromBlock: number;
@@ -678,7 +680,10 @@ export interface LoadedClaimBindingStore {
 export function loadVerifiedClaimBindingStoreSync(
   filePath: string,
   expectedSha256?: string,
-  options?: { readonly enforceSourceClaimsSha256?: string },
+  options?: {
+    readonly enforceSourceClaimsSha256?: string;
+    readonly enforceAnchorBlockHash?: string;
+  },
 ): LoadedClaimBindingStore {
   const abs = path.resolve(filePath);
   const bytes = fs.readFileSync(abs);
@@ -690,12 +695,20 @@ export function loadVerifiedClaimBindingStoreSync(
   const parsed = JSON.parse(bytes.toString("utf8")) as ClaimBindingStoreDocument;
   assert.equal(parsed.format, CLAIM_BINDINGS_FORMAT, "unsupported claim-bindings format");
   assert.equal(parsed.chainId, 1, "unsupported claim-bindings chainId");
+  assert(WORD_HEX_RE.test(parsed.anchorBlockHash), "claim-bindings missing valid anchorBlockHash");
   assert(HEX_DIGEST_RE.test(parsed.sourceClaimsSha256), "claim-bindings missing sourceClaimsSha256");
   if (options?.enforceSourceClaimsSha256) {
     assert.equal(
       parsed.sourceClaimsSha256,
       options.enforceSourceClaimsSha256.toLowerCase(),
       "claim-bindings sourceClaimsSha256 differs from loaded claim-instances",
+    );
+  }
+  if (options?.enforceAnchorBlockHash) {
+    assert.equal(
+      parsed.anchorBlockHash.toLowerCase(),
+      options.enforceAnchorBlockHash.toLowerCase(),
+      "claim-bindings anchorBlockHash differs from expected anchor block hash",
     );
   }
   assert(parsed.entries && typeof parsed.entries === "object" && !Array.isArray(parsed.entries), "invalid claim-bindings entries");
@@ -718,6 +731,8 @@ export function writeClaimTouchBindingsTableSync(
     readonly rows: readonly ClaimTouchBindingRow[];
     readonly engineFingerprint?: string;
     readonly touchedDigestBySelector?: Readonly<Record<string, string>>;
+    readonly chainId?: number;
+    readonly anchorBlockHash?: string;
   },
 ): { readonly path: string; readonly sha256: string; readonly header: ClaimTouchBindingsHeader } {
   const sorted = [...input.rows].sort((a, b) =>
@@ -752,6 +767,8 @@ export function writeClaimTouchBindingsTableSync(
     bindingSemantics: CLAIM_TOUCH_BINDINGS_SEMANTICS,
     engineFingerprint: (input.engineFingerprint ?? computeTouchedEngineFingerprint()).toLowerCase(),
     touchedDigestBySelector: Object.freeze(touchedDigestBySelector),
+    chainId: input.chainId ?? 1,
+    ...(input.anchorBlockHash !== undefined ? { anchorBlockHash: input.anchorBlockHash.toLowerCase() } : {}),
     sourceClaimsSha256: input.sourceClaimsSha256.toLowerCase(),
     sourceClaimBindingsSha256: input.sourceClaimBindingsSha256.toLowerCase(),
     fromBlock: input.fromBlock,
@@ -782,6 +799,9 @@ export function loadVerifiedClaimTouchBindingsTableSync(
     readonly enforceSourceClaimBindingsSha256?: string;
     readonly enforceEngineFingerprint?: string;
     readonly enforceTouchedDigestBySelector?: Readonly<Record<string, string>>;
+    readonly enforceChainId?: number;
+    readonly enforceAnchorBlockHash?: string;
+    readonly requireAnchorBlockHash?: boolean;
   },
 ): LoadedClaimTouchBindingsTable {
   const abs = path.resolve(filePath);
@@ -825,6 +845,29 @@ export function loadVerifiedClaimTouchBindingsTableSync(
       SEL_HEX_RE.test(sel) && typeof dig === "string" && HEX_DIGEST_RE.test(dig),
       `malformed claim touchedDigestBySelector entry (${sel}) in ${abs}`,
     );
+  }
+  if (header.chainId !== undefined) {
+    assert.equal(
+      header.chainId,
+      options?.enforceChainId ?? 1,
+      `claim-touch-bindings chainId mismatch in ${abs}`,
+    );
+  } else if (options?.enforceChainId !== undefined) {
+    assert.fail(`claim-touch-bindings missing required chainId (${options.enforceChainId}) in ${abs}`);
+  }
+  if (header.anchorBlockHash !== undefined) {
+    assert(WORD_HEX_RE.test(header.anchorBlockHash), `malformed claim-touch-bindings anchorBlockHash in ${abs}`);
+  }
+  if (options?.enforceAnchorBlockHash !== undefined) {
+    if (header.anchorBlockHash !== undefined) {
+      assert.equal(
+        header.anchorBlockHash.toLowerCase(),
+        options.enforceAnchorBlockHash.toLowerCase(),
+        `claim-touch-bindings anchorBlockHash mismatch in ${abs}`,
+      );
+    } else if (options.requireAnchorBlockHash) {
+      assert.fail(`claim-touch-bindings missing required anchorBlockHash (${options.enforceAnchorBlockHash}) in ${abs}`);
+    }
   }
   if (options?.enforceSourceClaimsSha256) {
     assert.equal(

@@ -15,6 +15,12 @@ import {
 } from "./sql-claim-tables.js";
 import { buildSqlEdgeLiveProducer, sqlSelectorModules } from "./sql-edge-live-producer.js";
 import { loadVerifiedTouchBindingsTableSync, type LoadedTouchBindingsTable } from "./parquet-edge-touch-bindings.js";
+import {
+  validateReadyCompanionArtifactsContract,
+  type ReadyCompanionContractValidationResult,
+  type ReadyTableRegistrySpec,
+} from "./production-startup-package.mjs";
+import { computeTouchedEngineFingerprint } from "./venues/production-pool-log-scopes.js";
 import { prepareSqlSourceStartupInputs } from "./sql-startup-price-input.js";
 import { createSqlSelectedAuthority } from "./sql-live-selected-authority.js";
 import { PinnedRethQuoteBackend } from "./pinned-reth-quote-backend.js";
@@ -126,12 +132,49 @@ export function assertReadyInputContainedInRoot(
   });
 }
 
+export function assertRequiredReadyTablesForStartup(input: {
+  readonly sqlInputPath: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly receiptPath?: string;
+  readonly readyFormat?: string;
+  readonly hasClaimSelectors?: boolean;
+  readonly enforce?: boolean;
+  readonly sourceEdgesSha256?: string;
+  readonly anchorBlockHash?: string;
+  readonly extraTableSpecs?: readonly Partial<ReadyTableRegistrySpec>[];
+}): ReadyCompanionContractValidationResult {
+  const env = input.env ?? process.env;
+  const readyDir = dirname(resolve(input.sqlInputPath));
+  const releaseDirCandidate = dirname(readyDir);
+  const receiptPath =
+    input.receiptPath?.trim() ||
+    env.SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH?.trim() ||
+    undefined;
+  return validateReadyCompanionArtifactsContract({
+    readyDir,
+    releaseDir: releaseDirCandidate,
+    receiptPath,
+    env,
+    readyFormat: input.readyFormat ?? "sql-live-input/v2",
+    hasClaimSelectors: Boolean(input.hasClaimSelectors),
+    hostKind: "live",
+    strict: Boolean(input.enforce),
+    allowReadyManifestDigest: false,
+    sourceEdgesSha256: input.sourceEdgesSha256 ?? null,
+    anchorBlockHash: input.anchorBlockHash ?? null,
+    extraTableSpecs: input.extraTableSpecs,
+  });
+}
+
 export function resolveVerifiedTouchBindingsFromEnvOrReceipt(options: {
   readonly env?: NodeJS.ProcessEnv;
   readonly receiptPath?: string;
   readonly sqlInputPath?: string;
   readonly enforceTouchBindings?: boolean;
   readonly enforceSourceEdgesSha256?: string;
+  readonly enforceEngineFingerprint?: string;
+  readonly enforceAnchorBlockHash?: string;
+  readonly requireAnchorBlockHash?: boolean;
   readonly logLoaded?: boolean;
   readonly sourceBlock?: number;
 }): LoadedTouchBindingsTable | undefined {
@@ -191,7 +234,13 @@ export function resolveVerifiedTouchBindingsFromEnvOrReceipt(options: {
   const touchBindings = loadVerifiedTouchBindingsTableSync(
     touchBindingsPath,
     touchBindingsSha256,
-    options.enforceSourceEdgesSha256 ? { enforceSourceEdgesSha256: options.enforceSourceEdgesSha256 } : undefined,
+    {
+      ...(options.enforceSourceEdgesSha256 ? { enforceSourceEdgesSha256: options.enforceSourceEdgesSha256 } : {}),
+      ...(options.enforceEngineFingerprint ? { enforceEngineFingerprint: options.enforceEngineFingerprint } : {}),
+      ...(options.enforceAnchorBlockHash ? { enforceAnchorBlockHash: options.enforceAnchorBlockHash } : {}),
+      ...(options.requireAnchorBlockHash ? { requireAnchorBlockHash: true } : {}),
+      enforceChainId: 1,
+    },
   );
   if (options.logLoaded) {
     console.log("[searcher/sql-touch-bindings] " + JSON.stringify({
@@ -212,6 +261,7 @@ export function resolveVerifiedClaimBindingsFromEnvOrReceipt(options: {
   readonly sqlInputPath?: string;
   readonly enforceClaimArtifacts?: boolean;
   readonly enforceSourceClaimsSha256?: string;
+  readonly enforceAnchorBlockHash?: string;
 }): { readonly doc: ClaimBindingStoreDocument; readonly sha256: string } | undefined {
   const env = options.env ?? process.env;
   const enforce = Boolean(options.enforceClaimArtifacts);
@@ -269,6 +319,7 @@ export function resolveVerifiedClaimBindingsFromEnvOrReceipt(options: {
   );
   return loadVerifiedClaimBindingStoreSync(bindingsPath, bindingsSha256, {
     ...(options.enforceSourceClaimsSha256 ? { enforceSourceClaimsSha256: options.enforceSourceClaimsSha256 } : {}),
+    ...(options.enforceAnchorBlockHash ? { enforceAnchorBlockHash: options.enforceAnchorBlockHash } : {}),
   });
 }
 
@@ -279,6 +330,9 @@ export function resolveVerifiedClaimTouchBindingsFromEnvOrReceipt(options: {
   readonly enforceClaimArtifacts?: boolean;
   readonly enforceSourceClaimsSha256?: string;
   readonly enforceSourceClaimBindingsSha256?: string;
+  readonly enforceEngineFingerprint?: string;
+  readonly enforceAnchorBlockHash?: string;
+  readonly requireAnchorBlockHash?: boolean;
 }): LoadedClaimTouchBindingsTable | undefined {
   const env = options.env ?? process.env;
   const enforce = Boolean(options.enforceClaimArtifacts);
@@ -339,6 +393,10 @@ export function resolveVerifiedClaimTouchBindingsFromEnvOrReceipt(options: {
     ...(options.enforceSourceClaimBindingsSha256
       ? { enforceSourceClaimBindingsSha256: options.enforceSourceClaimBindingsSha256 }
       : {}),
+    ...(options.enforceEngineFingerprint ? { enforceEngineFingerprint: options.enforceEngineFingerprint } : {}),
+    ...(options.enforceAnchorBlockHash ? { enforceAnchorBlockHash: options.enforceAnchorBlockHash } : {}),
+    ...(options.requireAnchorBlockHash ? { requireAnchorBlockHash: true } : {}),
+    enforceChainId: 1,
   });
 }
 
@@ -361,6 +419,7 @@ export async function initializeSqlLiveProducer(input: {
   signal.throwIfAborted();
   assertReadyInputContainedInRoot(path, input.readyRoot ?? env.SEARCHER_READY_ROOT);
   const {
+    format: readyFormat,
     manifest,
     edges,
     fundingAssets,
@@ -427,11 +486,25 @@ export async function initializeSqlLiveProducer(input: {
     const enforceTouchBindings =
       env.SEARCHER_PROTOCOL_ACCEPTANCE_ENFORCEMENT === "enforce" ||
       (env.SEARCHER_DRY_RUN !== "1" && (env.SEARCHER_SUBMIT === "1" || env.SEARCHER_BLOCKSCAN_SUBMIT === "1"));
+    const hasActiveClaimTable = Boolean(claimTableSha256 && (claimInstances?.length ?? 0) > 0);
+    if (enforceTouchBindings) {
+      assertRequiredReadyTablesForStartup({
+        sqlInputPath: path,
+        env,
+        readyFormat,
+        hasClaimSelectors: hasActiveClaimTable,
+        enforce: true,
+        sourceEdgesSha256: manifest.edgeSha256,
+        anchorBlockHash: manifest.cutoffHash,
+      });
+    }
     const touchBindings = resolveVerifiedTouchBindingsFromEnvOrReceipt({
       env,
       sqlInputPath: path,
       enforceTouchBindings,
       enforceSourceEdgesSha256: manifest.edgeSha256,
+      ...(enforceTouchBindings ? { enforceEngineFingerprint: computeTouchedEngineFingerprint() } : {}),
+      enforceAnchorBlockHash: manifest.cutoffHash,
       logLoaded: true,
       sourceBlock: source.number,
     });
@@ -493,17 +566,20 @@ export async function initializeSqlLiveProducer(input: {
       ? resolveVerifiedClaimBindingsFromEnvOrReceipt({
           env,
           sqlInputPath: path,
-          enforceClaimArtifacts: false,
+          enforceClaimArtifacts: enforceTouchBindings && hasActiveClaimTable,
           enforceSourceClaimsSha256: claimTableSha256,
+          ...(claimManifest?.cutoffHash ? { enforceAnchorBlockHash: claimManifest.cutoffHash } : {}),
         })
       : undefined;
     const claimTouchBindingsLoaded = claimTableSha256
       ? resolveVerifiedClaimTouchBindingsFromEnvOrReceipt({
           env,
           sqlInputPath: path,
-          enforceClaimArtifacts: false,
+          enforceClaimArtifacts: enforceTouchBindings && hasActiveClaimTable,
           enforceSourceClaimsSha256: claimTableSha256,
           ...(claimBindingsLoaded ? { enforceSourceClaimBindingsSha256: claimBindingsLoaded.sha256 } : {}),
+          ...(enforceTouchBindings ? { enforceEngineFingerprint: computeTouchedEngineFingerprint() } : {}),
+          ...(claimManifest?.cutoffHash ? { enforceAnchorBlockHash: claimManifest.cutoffHash } : {}),
         })
       : undefined;
     return {

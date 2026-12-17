@@ -136,6 +136,9 @@ export interface ProtocolAcceptanceReceipt {
   readonly touchBindings?: TouchBindingsReceiptEntry;
   readonly claimBindings?: ClaimBindingsReceiptEntry;
   readonly claimTouchBindings?: ClaimTouchBindingsReceiptEntry;
+  readonly extraTables?: Readonly<
+    Record<string, { readonly path: string; readonly sha256: string; readonly schemaVersion?: number }>
+  >;
   readonly capabilityFingerprints?: AcceptanceCapabilityFingerprints;
   readonly capabilityVerification?: CapabilityVerificationRecord;
   readonly families: Readonly<Record<string, FamilyAcceptanceRecord>>;

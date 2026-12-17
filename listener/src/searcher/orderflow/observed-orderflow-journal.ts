@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash, randomUUID, type Hash } from "node:crypto";
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, open as fsOpen, readdir, stat, unlink } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
@@ -27,7 +28,8 @@ export type OrderflowRecordKind =
   | "tx_admitted"
   | "state_stream_address_observed"
   | "journal_gap_marker"
-  | "block_window_sealed";
+  | "block_window_sealed"
+  | "block_window_integrity";
 export type OrderflowTxSource = "mev-blocker" | "public-mempool";
 export type OrderflowStateStreamName = "bombora" | "titan-eu" | "other";
 export type OrderflowStateStreamAddressRole = "priced" | "stateDiff" | "withdrawn";
@@ -48,6 +50,7 @@ const KIND_TO_CODE: Record<OrderflowRecordKind, number> = {
   state_stream_address_observed: 4,
   journal_gap_marker: 5,
   block_window_sealed: 6,
+  block_window_integrity: 7,
 };
 
 const CODE_TO_KIND: Record<number, OrderflowRecordKind | undefined> = {
@@ -57,6 +60,7 @@ const CODE_TO_KIND: Record<number, OrderflowRecordKind | undefined> = {
   4: "state_stream_address_observed",
   5: "journal_gap_marker",
   6: "block_window_sealed",
+  7: "block_window_integrity",
 };
 
 const SEAL_REASON_TO_CODE: Record<OrderflowBlockSealReason, number> = {
@@ -133,8 +137,22 @@ const CODE_TO_DROP: Record<number, OrderflowDropReason | undefined> = {
 
 const HASH32_RE = /^0x[0-9a-fA-F]{64}$/;
 const ADDRESS20_RE = /^0x[0-9a-fA-F]{40}$/;
+const HEX16_RE = /^[0-9a-fA-F]{16}$/;
+const HEX56_RE = /^[0-9a-fA-F]{56}$/;
 const SEGMENT_FILE_RE = /^segment-([0-9]+)\.bin$/;
 const DEFAULT_MAX_PENDING_BYTES = 8 * 1024 * 1024;
+
+/** Deterministic 8-byte (16 lowercase hex chars) run identifier embedded in 48B integrity seals. */
+export function computeOrderflowRunIdHash64(runId: string): string {
+  return createHash("sha256").update(runId, "utf8").digest("hex").slice(0, 16);
+}
+
+function createBlockIntegrityHash(runIdHash64Hex: string, headBlock: number): Hash {
+  const prefix = Buffer.allocUnsafe(12);
+  Buffer.from(runIdHash64Hex, "hex").copy(prefix, 0, 0, 8);
+  prefix.writeUInt32BE(headBlock >>> 0, 8);
+  return createHash("sha256").update(prefix);
+}
 
 export function normalizeOrderflowStateStreamName(raw: string | undefined | null): OrderflowStateStreamName {
   const lower = (raw ?? "").trim().toLowerCase();
@@ -216,6 +234,14 @@ export type OrderflowJournalRecord =
       readonly headBlock: number;
       readonly seenAtMs: number;
       readonly hash: string;
+    }
+  | {
+      readonly kind: "block_window_integrity";
+      readonly sealReason: OrderflowBlockSealReason;
+      readonly headBlock: number;
+      readonly runIdHash64: string;
+      readonly recordCount: number;
+      readonly contentDigest28: string;
     };
 
 export interface ObservedTxJournalEvent {
@@ -256,6 +282,24 @@ export function encodeOrderflowRecord(rec: OrderflowJournalRecord): Buffer {
     Number.isSafeInteger(rec.headBlock) && rec.headBlock >= 0 && rec.headBlock <= 0xffffffff,
     `invalid orderflow headBlock: ${rec.headBlock}`,
   );
+  if (rec.kind === "block_window_integrity") {
+    assert(HEX16_RE.test(rec.runIdHash64), `invalid 8-byte orderflow runIdHash64: ${rec.runIdHash64}`);
+    assert(
+      Number.isSafeInteger(rec.recordCount) && rec.recordCount >= 0 && rec.recordCount <= 0xffffffff,
+      `invalid orderflow integrity recordCount: ${rec.recordCount}`,
+    );
+    assert(HEX56_RE.test(rec.contentDigest28), `invalid 28-byte orderflow contentDigest28: ${rec.contentDigest28}`);
+    const buf = Buffer.allocUnsafe(ORDERFLOW_RECORD_BYTES);
+    buf[0] = ORDERFLOW_RECORD_VERSION;
+    buf[1] = KIND_TO_CODE.block_window_integrity;
+    buf[2] = SEAL_REASON_TO_CODE[rec.sealReason];
+    buf[3] = 0x01;
+    buf.writeUInt32BE(rec.headBlock >>> 0, 4);
+    Buffer.from(rec.runIdHash64, "hex").copy(buf, 8, 0, 8);
+    buf.writeUInt32BE(rec.recordCount >>> 0, 16);
+    Buffer.from(rec.contentDigest28, "hex").copy(buf, 20, 0, 28);
+    return buf;
+  }
   assert(
     Number.isSafeInteger(rec.seenAtMs) && rec.seenAtMs >= 0,
     `invalid orderflow seenAtMs: ${rec.seenAtMs}`,
@@ -316,6 +360,21 @@ export function decodeOrderflowRecord(buf: Buffer, offset = 0): OrderflowJournal
   const byte2 = buf[offset + 2]!;
   const byte3 = buf[offset + 3]!;
   const headBlock = buf.readUInt32BE(offset + 4);
+  if (kind === "block_window_integrity") {
+    const sealReason = CODE_TO_SEAL_REASON[byte2];
+    if (!sealReason || byte3 !== 0x01) return null;
+    const runIdHash64 = buf.subarray(offset + 8, offset + 16).toString("hex");
+    const recordCount = buf.readUInt32BE(offset + 16);
+    const contentDigest28 = buf.subarray(offset + 20, offset + 48).toString("hex");
+    return Object.freeze({
+      kind,
+      sealReason,
+      headBlock,
+      runIdHash64,
+      recordCount,
+      contentDigest28,
+    });
+  }
   const seenAtBig = buf.readBigUInt64BE(offset + 8);
   if (seenAtBig > BigInt(Number.MAX_SAFE_INTEGER)) return null;
   const seenAtMs = Number(seenAtBig);
@@ -436,6 +495,8 @@ export function readOrderflowWindowFile(windowFilePath: string): OrderflowJourna
 export interface OrderflowJournalCloseReceipt {
   readonly schema: "orderflow-journal-close-receipt/v1";
   readonly directory: string;
+  readonly runId: string;
+  readonly runIdHash64: string;
   readonly closedAtMs: number;
   readonly clean: boolean;
   readonly flushErrors: number;
@@ -478,6 +539,7 @@ export function persistOrderflowJournalCloseReceipt(
 
 export interface ObservedOrderflowJournalOptions {
   readonly directory: string;
+  readonly runId?: string;
   readonly flushIntervalMs?: number;
   readonly flushThresholdBytes?: number;
   readonly maxPendingBytes?: number;
@@ -488,12 +550,14 @@ export interface ObservedOrderflowJournalOptions {
 
 /**
  * High-throughput, non-blocking 48-byte binary journal of observed pending tx hashes,
- * builder state-stream PropAMM addresses, gap markers, and canonical block-head timestamps.
- * Buffered in bounded RAM and flushed asynchronously in batches so WS ingestion never
- * blocks on disk I/O.
+ * builder state-stream PropAMM addresses, gap markers, canonical block-head timestamps,
+ * and in-band 48-byte block-window integrity seals (`kind=7`, computed during async batch
+ * flushes with zero Wave 1 hot-path blocking).
  */
 export class ObservedOrderflowJournal {
   readonly directory: string;
+  readonly runId: string;
+  readonly runIdHash64: string;
   private readonly flushIntervalMs: number;
   private readonly flushThresholdBytes: number;
   private readonly maxPendingBytes: number;
@@ -509,6 +573,7 @@ export class ObservedOrderflowJournal {
     string,
     { headBlock: number; gapReason: OrderflowJournalGapReason; droppedCount: number; seenAtMs: number }
   >();
+  private integrityStateByHeadBlock = new Map<number, { hash: Hash; recordCount: number }>();
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private flushChain: Promise<void> = Promise.resolve();
   private activeSegBase: number | null = null;
@@ -530,6 +595,8 @@ export class ObservedOrderflowJournal {
 
   constructor(opts: ObservedOrderflowJournalOptions) {
     this.directory = resolve(opts.directory);
+    this.runId = (opts.runId && opts.runId.trim().length > 0 ? opts.runId.trim() : null) ?? randomUUID();
+    this.runIdHash64 = computeOrderflowRunIdHash64(this.runId);
     this.flushIntervalMs = Math.max(10, opts.flushIntervalMs ?? 100);
     this.flushThresholdBytes = Math.max(ORDERFLOW_RECORD_BYTES, opts.flushThresholdBytes ?? 4096);
     this.maxPendingBytes = Math.max(
@@ -761,7 +828,46 @@ export class ObservedOrderflowJournal {
       for (const segBase of segBases) {
         const chunks = batch.get(segBase);
         if (!chunks || chunks.length === 0) continue;
-        const combined = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
+        // Compute rolling per-headBlock SHA-256 & recordCount off the Wave 1 hot path
+        // inside the existing async batch flush; append 48B `kind=7` integrity seals
+        // right alongside `block_window_sealed` in the same write syscall.
+        const outChunks: Buffer[] = [];
+        for (const chunk of chunks) {
+          outChunks.push(chunk);
+          if (chunk.length !== ORDERFLOW_RECORD_BYTES) continue;
+          const kindCode = chunk[1]!;
+          if (kindCode === KIND_TO_CODE.block_window_integrity) continue;
+          const blk = chunk.readUInt32BE(4);
+          let st = this.integrityStateByHeadBlock.get(blk);
+          if (!st) {
+            st = { hash: createBlockIntegrityHash(this.runIdHash64, blk), recordCount: 0 };
+            this.integrityStateByHeadBlock.set(blk, st);
+          }
+          st.hash.update(chunk);
+          st.recordCount++;
+          if (kindCode === KIND_TO_CODE.block_window_sealed) {
+            const sealReason = CODE_TO_SEAL_REASON[chunk[2]!] ?? "head_advanced";
+            const contentDigest28 = st.hash.copy().digest("hex").slice(0, 56);
+            const integrityChunk = encodeOrderflowRecord({
+              kind: "block_window_integrity",
+              sealReason,
+              headBlock: blk,
+              runIdHash64: this.runIdHash64,
+              recordCount: st.recordCount,
+              contentDigest28,
+            });
+            outChunks.push(integrityChunk);
+            this.recordsQueued++;
+            this.integrityStateByHeadBlock.delete(blk);
+            if (this.integrityStateByHeadBlock.size > 256) {
+              const evictBelow = blk - 256;
+              for (const staleBlk of this.integrityStateByHeadBlock.keys()) {
+                if (staleBlk < evictBelow) this.integrityStateByHeadBlock.delete(staleBlk);
+              }
+            }
+          }
+        }
+        const combined = outChunks.length === 1 ? outChunks[0]! : Buffer.concat(outChunks);
         const handle = await this.openSegmentHandle(segBase);
         const writeRes = await handle.write(combined);
         if (writeRes.bytesWritten !== combined.length) {
@@ -776,7 +882,7 @@ export class ObservedOrderflowJournal {
             this.unpersistedGapBlocksSet.delete(blk);
           }
         }
-        this.recordsWritten += chunks.length;
+        this.recordsWritten += outChunks.length;
         if (segBase > highestSegBase) highestSegBase = segBase;
       }
       if (
@@ -857,6 +963,8 @@ export class ObservedOrderflowJournal {
     return Object.freeze({
       schema: "orderflow-journal-close-receipt/v1" as const,
       directory: this.directory,
+      runId: this.runId,
+      runIdHash64: this.runIdHash64,
       closedAtMs: Date.now(),
       clean:
         this.flushErrors === 0 &&
@@ -957,6 +1065,10 @@ export type OrderflowEvidenceGapReason =
   | "journal_gap_marker"
   | "reorg_mixed_head"
   | "missing_target_head"
+  | "missing_block_seal"
+  | "block_hash_mismatch"
+  | "run_id_mismatch"
+  | "record_integrity_mismatch"
   | "truncated_tail"
   | "corrupt_records"
   | "missing_segment"
@@ -989,6 +1101,14 @@ export interface OrderflowVisibilityClassifyOptions {
   readonly coincidentalStateDiffClueAddresses?: readonly string[];
   /** True when the trade touches an oracleTouch / PropAMM family that is eligible for builder state-stream quotes. */
   readonly isPropAmmCandidate?: boolean;
+  /** Optional canonical parent block hash (`targetBlock - 1`) to verify against journal head/seal records. */
+  readonly expectedParentBlockHash?: string | null;
+  /** Optional canonical target block hash (`targetBlock`) to verify against journal head/seal records. */
+  readonly expectedTargetBlockHash?: string | null;
+  /** Optional expected Live runId to verify against `block_window_integrity.runIdHash64`. */
+  readonly expectedRunId?: string | null;
+  /** Require a matching `block_window_sealed` + `block_window_integrity` seal for `targetBlock - 1`. */
+  readonly requireBlockSeal?: boolean;
 }
 
 export interface VictimOrderflowVisibilityReport {
@@ -1030,11 +1150,19 @@ export type BlockWindowSealedRecord = Extract<
   { readonly kind: "block_window_sealed" }
 >;
 
+export type BlockWindowIntegrityRecord = Extract<
+  OrderflowJournalRecord,
+  { readonly kind: "block_window_integrity" }
+>;
+
 export interface OrderflowWindowIntegrityInput {
   readonly truncatedTailBytes?: number;
   readonly invalidRecordsSkipped?: number;
   readonly missingSegmentFiles?: readonly string[];
   readonly ioErrorCount?: number;
+  readonly expectedBlockHashByBlock?: ReadonlyMap<number, string>;
+  readonly expectedRunId?: string | null;
+  readonly requireBlockSeal?: boolean;
 }
 
 export interface OrderflowWindowIntegritySummary {
@@ -1044,6 +1172,14 @@ export interface OrderflowWindowIntegritySummary {
   readonly ioErrorCount: number;
   readonly sealedHeadBlocks: ReadonlySet<number>;
   readonly hasBlockSealTelemetry: boolean;
+  readonly hasIntegrityTelemetry: boolean;
+  readonly requireBlockSeal: boolean;
+  readonly integrityVerifiedBlocks: ReadonlySet<number>;
+  readonly integrityMismatchBlocks: ReadonlySet<number>;
+  readonly blockHashMismatchBlocks: ReadonlySet<number>;
+  readonly runIdMismatchBlocks: ReadonlySet<number>;
+  readonly runIdHashByHeadBlock: ReadonlyMap<number, string>;
+  readonly observedRunIdHashes: ReadonlySet<string>;
   readonly hasCorruption: boolean;
 }
 
@@ -1092,9 +1228,31 @@ export function indexOrderflowWindowRecords(
   const gapMarkersByHeadBlock = new Map<number, JournalGapMarkerRecord[]>();
   const evidenceIncompleteBlocks = new Set<number>();
   const sealedHeadBlocks = new Set<number>();
+  const sealHashesByBlock = new Map<number, Set<string>>();
+  const rawNonIntegrityByBlock = new Map<number, Buffer[]>();
+  const integrityRecordsByBlock = new Map<number, BlockWindowIntegrityRecord[]>();
+  const observedRunIdHashes = new Set<string>();
   let hasStateStreamTelemetry = false;
 
   for (const rec of records) {
+    if (rec.kind === "block_window_integrity") {
+      observedRunIdHashes.add(rec.runIdHash64.toLowerCase());
+      let igList = integrityRecordsByBlock.get(rec.headBlock);
+      if (!igList) {
+        igList = [];
+        integrityRecordsByBlock.set(rec.headBlock, igList);
+      }
+      igList.push(rec);
+      continue;
+    }
+
+    let rawList = rawNonIntegrityByBlock.get(rec.headBlock);
+    if (!rawList) {
+      rawList = [];
+      rawNonIntegrityByBlock.set(rec.headBlock, rawList);
+    }
+    rawList.push(encodeOrderflowRecord(rec));
+
     if (rec.kind === "head_observed") {
       if ((rec.flagsMask & STATE_STREAM_HEAD_FLAGS_MASK) !== 0) {
         hasStateStreamTelemetry = true;
@@ -1142,6 +1300,12 @@ export function indexOrderflowWindowRecords(
       evidenceIncompleteBlocks.add(rec.headBlock + 1);
     } else if (rec.kind === "block_window_sealed") {
       sealedHeadBlocks.add(rec.headBlock);
+      let sHashes = sealHashesByBlock.get(rec.headBlock);
+      if (!sHashes) {
+        sHashes = new Set<string>();
+        sealHashesByBlock.set(rec.headBlock, sHashes);
+      }
+      sHashes.add(rec.hash.toLowerCase());
     } else {
       const h = rec.hash.toLowerCase();
       let arr = txRecordsByHash.get(h);
@@ -1152,6 +1316,81 @@ export function indexOrderflowWindowRecords(
       arr.push(rec);
     }
   }
+
+  const integrityVerifiedBlocks = new Set<number>();
+  const integrityMismatchBlocks = new Set<number>();
+  const blockHashMismatchBlocks = new Set<number>();
+  const runIdMismatchBlocks = new Set<number>();
+  const runIdHashByHeadBlock = new Map<number, string>();
+  const expectedRunIdHash64 =
+    integrityInput?.expectedRunId && integrityInput.expectedRunId.trim().length > 0
+      ? computeOrderflowRunIdHash64(integrityInput.expectedRunId.trim())
+      : null;
+
+  const allObservedBlocks = new Set<number>([
+    ...headByBlockRaw.keys(),
+    ...sealedHeadBlocks,
+    ...integrityRecordsByBlock.keys(),
+    ...rawNonIntegrityByBlock.keys(),
+  ]);
+  for (const blk of allObservedBlocks) {
+    const headEntry = headByBlockRaw.get(blk);
+    const sealHashes = sealHashesByBlock.get(blk);
+    const expectedBlkHash = integrityInput?.expectedBlockHashByBlock?.get(blk)?.toLowerCase();
+
+    if (sealHashes && sealHashes.size > 1) {
+      blockHashMismatchBlocks.add(blk);
+    }
+    if (headEntry && sealHashes) {
+      for (const sh of sealHashes) {
+        if (sh !== headEntry.blockHash) {
+          blockHashMismatchBlocks.add(blk);
+          break;
+        }
+      }
+    }
+    if (expectedBlkHash) {
+      if (headEntry && headEntry.blockHash !== expectedBlkHash) {
+        blockHashMismatchBlocks.add(blk);
+      }
+      if (sealHashes) {
+        for (const sh of sealHashes) {
+          if (sh !== expectedBlkHash) {
+            blockHashMismatchBlocks.add(blk);
+            break;
+          }
+        }
+      }
+    }
+
+    const igList = integrityRecordsByBlock.get(blk);
+    if (igList && igList.length > 0) {
+      const distinctRuns = new Set(igList.map((g) => g.runIdHash64.toLowerCase()));
+      const firstRun = igList[0]!.runIdHash64.toLowerCase();
+      runIdHashByHeadBlock.set(blk, firstRun);
+      if (distinctRuns.size > 1) {
+        runIdMismatchBlocks.add(blk);
+      }
+      if (expectedRunIdHash64 && ![...distinctRuns].every((r) => r === expectedRunIdHash64)) {
+        runIdMismatchBlocks.add(blk);
+      }
+      if (igList.length !== 1) {
+        integrityMismatchBlocks.add(blk);
+      } else {
+        const ig = igList[0]!;
+        const chunks = rawNonIntegrityByBlock.get(blk) ?? [];
+        const h = createBlockIntegrityHash(ig.runIdHash64.toLowerCase(), blk);
+        for (const c of chunks) h.update(c);
+        const actualDigest28 = h.digest("hex").slice(0, 56);
+        if (chunks.length !== ig.recordCount || actualDigest28 !== ig.contentDigest28.toLowerCase()) {
+          integrityMismatchBlocks.add(blk);
+        } else {
+          integrityVerifiedBlocks.add(blk);
+        }
+      }
+    }
+  }
+
   const headByBlock = new Map<
     number,
     {
@@ -1189,11 +1428,22 @@ export function indexOrderflowWindowRecords(
     ioErrorCount,
     sealedHeadBlocks,
     hasBlockSealTelemetry: sealedHeadBlocks.size > 0,
+    hasIntegrityTelemetry: integrityRecordsByBlock.size > 0,
+    requireBlockSeal: Boolean(integrityInput?.requireBlockSeal),
+    integrityVerifiedBlocks,
+    integrityMismatchBlocks,
+    blockHashMismatchBlocks,
+    runIdMismatchBlocks,
+    runIdHashByHeadBlock,
+    observedRunIdHashes,
     hasCorruption:
       truncatedTailBytes > 0 ||
       invalidRecordsSkipped > 0 ||
       missingSegmentFiles.length > 0 ||
-      ioErrorCount > 0,
+      ioErrorCount > 0 ||
+      integrityMismatchBlocks.size > 0 ||
+      blockHashMismatchBlocks.size > 0 ||
+      runIdMismatchBlocks.size > 0,
   });
   return Object.freeze({
     headByBlock,
@@ -1208,7 +1458,13 @@ export function indexOrderflowWindowRecords(
   });
 }
 
-export function indexOrderflowWindowFile(windowFilePath: string): IndexedOrderflowWindow | null {
+export function indexOrderflowWindowFile(
+  windowFilePath: string,
+  integrityInput?: Pick<
+    OrderflowWindowIntegrityInput,
+    "expectedBlockHashByBlock" | "expectedRunId" | "requireBlockSeal"
+  >,
+): IndexedOrderflowWindow | null {
   if (!existsSync(windowFilePath)) return null;
   try {
     const parsed = readOrderflowWindowFileWithIntegrity(windowFilePath);
@@ -1220,11 +1476,12 @@ export function indexOrderflowWindowFile(windowFilePath: string): IndexedOrderfl
       return null;
     }
     return indexOrderflowWindowRecords(parsed.records, {
+      ...integrityInput,
       truncatedTailBytes: parsed.truncatedTailBytes,
       invalidRecordsSkipped: parsed.invalidRecordsSkipped,
     });
   } catch {
-    return indexOrderflowWindowRecords([], { ioErrorCount: 1 });
+    return indexOrderflowWindowRecords([], { ...integrityInput, ioErrorCount: 1 });
   }
 }
 
@@ -1338,6 +1595,10 @@ function resolveGapReason(flags: {
   readonly hasGapMarker: boolean;
   readonly hasReorgAtWindow: boolean;
   readonly missingTargetHead: boolean;
+  readonly missingBlockSeal: boolean;
+  readonly blockHashMismatch: boolean;
+  readonly runIdMismatch: boolean;
+  readonly recordIntegrityMismatch: boolean;
   readonly truncatedTail: boolean;
   readonly corruptRecords: boolean;
   readonly missingSegment: boolean;
@@ -1347,6 +1608,10 @@ function resolveGapReason(flags: {
   if (flags.hasGapMarker) reasons.push("journal_gap_marker");
   if (flags.hasReorgAtWindow) reasons.push("reorg_mixed_head");
   if (flags.missingTargetHead) reasons.push("missing_target_head");
+  if (flags.missingBlockSeal) reasons.push("missing_block_seal");
+  if (flags.blockHashMismatch) reasons.push("block_hash_mismatch");
+  if (flags.runIdMismatch) reasons.push("run_id_mismatch");
+  if (flags.recordIntegrityMismatch) reasons.push("record_integrity_mismatch");
   if (flags.truncatedTail) reasons.push("truncated_tail");
   if (flags.corruptRecords) reasons.push("corrupt_records");
   if (flags.missingSegment) reasons.push("missing_segment");
@@ -1406,22 +1671,70 @@ export function classifyVictimOrderflowVisibility(
       stateStreamStatus: opts?.isPropAmmCandidate ? "STATE_STREAM_TELEMETRY_UNAVAILABLE" : "STATE_STREAM_NOT_APPLICABLE",
     });
   }
-  const parentHead = windowIndex.headByBlock.get(targetBlock - 1);
+  const parentBlock = targetBlock - 1;
+  const parentHead = windowIndex.headByBlock.get(parentBlock);
   const targetHead = windowIndex.headByBlock.get(targetBlock) ?? null;
   const headNSeenAtMs = targetHead?.seenAtMs ?? null;
   const hasGapMarker =
-    windowIndex.evidenceIncompleteBlocks.has(targetBlock - 1) ||
+    windowIndex.evidenceIncompleteBlocks.has(parentBlock) ||
     windowIndex.evidenceIncompleteBlocks.has(targetBlock);
   const hasReorgAtWindow =
-    windowIndex.reorgHeadBlocks.has(targetBlock - 1) ||
+    windowIndex.reorgHeadBlocks.has(parentBlock) ||
     windowIndex.reorgHeadBlocks.has(targetBlock);
   const missingTargetHead = targetHead === null;
   const truncatedTail = windowIndex.integrity.truncatedTailBytes > 0;
   const corruptRecords = windowIndex.integrity.invalidRecordsSkipped > 0;
   const missingSegment = windowIndex.integrity.missingSegmentFiles.length > 0;
   const ioError = windowIndex.integrity.ioErrorCount > 0;
-  const hasStructuralCorruption = truncatedTail || corruptRecords || missingSegment || ioError;
-  const hasAnyActiveIncomplete = hasGapMarker || hasReorgAtWindow || hasStructuralCorruption;
+  const recordIntegrityMismatch =
+    windowIndex.integrity.integrityMismatchBlocks.has(parentBlock) ||
+    windowIndex.integrity.integrityMismatchBlocks.has(targetBlock);
+  const expectedParentHash = opts?.expectedParentBlockHash?.toLowerCase() ?? null;
+  const expectedTargetHash = opts?.expectedTargetBlockHash?.toLowerCase() ?? null;
+  const blockHashMismatch =
+    windowIndex.integrity.blockHashMismatchBlocks.has(parentBlock) ||
+    windowIndex.integrity.blockHashMismatchBlocks.has(targetBlock) ||
+    Boolean(expectedParentHash && parentHead && parentHead.blockHash.toLowerCase() !== expectedParentHash) ||
+    Boolean(expectedTargetHash && targetHead && targetHead.blockHash.toLowerCase() !== expectedTargetHash);
+  const expectedRunHash =
+    opts?.expectedRunId && opts.expectedRunId.trim().length > 0
+      ? computeOrderflowRunIdHash64(opts.expectedRunId.trim())
+      : null;
+  const parentRunHash = windowIndex.integrity.runIdHashByHeadBlock.get(parentBlock);
+  const targetRunHash = windowIndex.integrity.runIdHashByHeadBlock.get(targetBlock);
+  const runIdMismatch =
+    windowIndex.integrity.runIdMismatchBlocks.has(parentBlock) ||
+    windowIndex.integrity.runIdMismatchBlocks.has(targetBlock) ||
+    Boolean(expectedRunHash && parentRunHash !== undefined && parentRunHash !== expectedRunHash) ||
+    Boolean(expectedRunHash && targetRunHash !== undefined && targetRunHash !== expectedRunHash);
+  const sealRequired = Boolean(
+    opts?.requireBlockSeal ||
+      windowIndex.integrity.requireBlockSeal ||
+      windowIndex.integrity.hasBlockSealTelemetry ||
+      windowIndex.integrity.hasIntegrityTelemetry,
+  );
+  const integritySealRequired = Boolean(
+    opts?.requireBlockSeal ||
+      windowIndex.integrity.requireBlockSeal ||
+      windowIndex.integrity.hasIntegrityTelemetry,
+  );
+  const missingBlockSeal =
+    sealRequired &&
+    parentHead !== undefined &&
+    (!windowIndex.integrity.sealedHeadBlocks.has(parentBlock) ||
+      (integritySealRequired &&
+        !windowIndex.integrity.integrityVerifiedBlocks.has(parentBlock) &&
+        !windowIndex.integrity.integrityMismatchBlocks.has(parentBlock)));
+  const hasStructuralCorruption =
+    truncatedTail ||
+    corruptRecords ||
+    missingSegment ||
+    ioError ||
+    recordIntegrityMismatch ||
+    blockHashMismatch ||
+    runIdMismatch;
+  const hasAnyActiveIncomplete =
+    hasGapMarker || hasReorgAtWindow || hasStructuralCorruption || missingBlockSeal;
 
   // Evaluate state-stream address observations up-front so positive records are NEVER hidden
   // by missing parent head, stale parent flags, or an early tx-hash return.
@@ -1438,6 +1751,10 @@ export function classifyVictimOrderflowVisibility(
     hasGapMarker,
     hasReorgAtWindow,
     missingTargetHead: false,
+    missingBlockSeal,
+    blockHashMismatch,
+    runIdMismatch,
+    recordIntegrityMismatch,
     truncatedTail,
     corruptRecords,
     missingSegment,
@@ -1447,6 +1764,10 @@ export function classifyVictimOrderflowVisibility(
     hasGapMarker,
     hasReorgAtWindow,
     missingTargetHead,
+    missingBlockSeal,
+    blockHashMismatch,
+    runIdMismatch,
+    recordIntegrityMismatch,
     truncatedTail,
     corruptRecords,
     missingSegment,

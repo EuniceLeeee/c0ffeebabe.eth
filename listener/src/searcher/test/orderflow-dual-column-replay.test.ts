@@ -492,11 +492,15 @@ test("Exporter streams strictly 2-block [N-2..N] orderflow/window.bin AND Tier-1
       exporterOptions: { exporterPath: localExporterScript, liveRoot, useSudo: false },
     });
     assert.equal(unpackedWithJournal.manifest.hasOrderflow, true);
-    assert.equal(unpackedWithJournal.manifest.orderflowRecordCount, 9); // 3 heads + 3 seals + 3 txs for 192, 193, 194
+    assert.equal(unpackedWithJournal.manifest.orderflowRecordCount, 12); // 3 heads + 3 seals + 3 integrity + 3 txs for 192, 193, 194
     assert.ok(unpackedWithJournal.orderflowWindowPath && existsSync(unpackedWithJournal.orderflowWindowPath));
     const winRecs = readOrderflowWindowFile(unpackedWithJournal.orderflowWindowPath!);
-    assert.equal(winRecs.filter((r) => r.kind !== "block_window_sealed").length, 6);
+    assert.equal(
+      winRecs.filter((r) => r.kind !== "block_window_sealed" && r.kind !== "block_window_integrity").length,
+      6,
+    );
     assert.equal(winRecs.filter((r) => r.kind === "block_window_sealed").length, 3);
+    assert.equal(winRecs.filter((r) => r.kind === "block_window_integrity").length, 3);
     const headBlocksInWin = [...new Set(winRecs.map((r) => r.headBlock))].sort((a, b) => a - b);
     assert.deepEqual(headBlocksInWin, [192, 193, 194]);
     await chmod(unpackedWithJournal.continuationDir, 0o700);

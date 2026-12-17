@@ -109,13 +109,199 @@ export const PRODUCTION_RELEASE_ARTIFACT_SPECS = Object.freeze({
   ]),
 });
 
+export const PRODUCTION_READY_ARTIFACTS_MANIFEST_FILE = "ready-artifacts-manifest.json";
+
+/**
+ * Canonical registry of Ready companion tables determined by Ready format,
+ * enabled domains/capabilities, and host kind across generation, import,
+ * startup validation, and cache invalidation.
+ */
+export const PRODUCTION_READY_TABLE_REGISTRY = Object.freeze([
+  Object.freeze({
+    id: "edgeTouchBindings",
+    readyFileName: "edge-touch-bindings.ndjson.gz",
+    releaseRelPath: "acceptance/tables/touch-bindings/edge-touch-bindings.ndjson.gz",
+    acceptanceRelPath: "tables/touch-bindings/edge-touch-bindings.ndjson.gz",
+    receiptField: "touchBindings",
+    envPathKey: "SEARCHER_TOUCH_BINDINGS_PATH",
+    envSha256Key: "SEARCHER_TOUCH_BINDINGS_SHA256",
+    schemaVersion: 2,
+    appliesToReadyFormats: Object.freeze(["sql-live-input/v2", "sql-live-input/v3"]),
+    requiresClaim: false,
+    required: true,
+  }),
+  Object.freeze({
+    id: "claimBindings",
+    readyFileName: "claim-bindings.json",
+    releaseRelPath: "acceptance/claim-bindings.json",
+    acceptanceRelPath: "claim-bindings.json",
+    receiptField: "claimBindings",
+    envPathKey: "SEARCHER_CLAIM_BINDINGS_PATH",
+    envSha256Key: "SEARCHER_CLAIM_BINDINGS_SHA256",
+    schemaVersion: 1,
+    appliesToReadyFormats: Object.freeze(["sql-live-input/v3"]),
+    requiresClaim: true,
+    required: true,
+  }),
+  Object.freeze({
+    id: "claimTouchBindings",
+    readyFileName: "claim-touch-bindings.ndjson.gz",
+    releaseRelPath: "acceptance/tables/touch-bindings/claim-touch-bindings.ndjson.gz",
+    acceptanceRelPath: "tables/touch-bindings/claim-touch-bindings.ndjson.gz",
+    receiptField: "claimTouchBindings",
+    envPathKey: "SEARCHER_CLAIM_TOUCH_BINDINGS_PATH",
+    envSha256Key: "SEARCHER_CLAIM_TOUCH_BINDINGS_SHA256",
+    schemaVersion: 2,
+    appliesToReadyFormats: Object.freeze(["sql-live-input/v3"]),
+    requiresClaim: true,
+    required: true,
+  }),
+]);
+
+let scopedReadyTableExtensions = Object.freeze([]);
+
+function normalizeReadyTableSpec(raw) {
+  assert(raw && typeof raw === "object", "ready table spec must be an object");
+  assert(typeof raw.id === "string" && /^[a-zA-Z0-9_-]+$/.test(raw.id), `invalid ready table id: ${String(raw.id)}`);
+  assert(
+    typeof raw.readyFileName === "string" &&
+      raw.readyFileName.length > 0 &&
+      !raw.readyFileName.includes("/") &&
+      !raw.readyFileName.includes(".."),
+    `invalid readyFileName for ${raw.id}`,
+  );
+  const releaseRelPath =
+    typeof raw.releaseRelPath === "string" && raw.releaseRelPath.length > 0
+      ? raw.releaseRelPath
+      : `acceptance/tables/${raw.readyFileName}`;
+  const acceptanceRelPath =
+    typeof raw.acceptanceRelPath === "string" && raw.acceptanceRelPath.length > 0
+      ? raw.acceptanceRelPath
+      : `tables/${raw.readyFileName}`;
+  return Object.freeze({
+    id: raw.id,
+    readyFileName: raw.readyFileName,
+    releaseRelPath,
+    acceptanceRelPath,
+    receiptField: typeof raw.receiptField === "string" && raw.receiptField.length > 0 ? raw.receiptField : raw.id,
+    envPathKey: typeof raw.envPathKey === "string" && raw.envPathKey.length > 0 ? raw.envPathKey : null,
+    envSha256Key: typeof raw.envSha256Key === "string" && raw.envSha256Key.length > 0 ? raw.envSha256Key : null,
+    schemaVersion: Number.isSafeInteger(raw.schemaVersion) && raw.schemaVersion > 0 ? raw.schemaVersion : 1,
+    appliesToReadyFormats: Object.freeze(
+      Array.isArray(raw.appliesToReadyFormats) && raw.appliesToReadyFormats.length > 0
+        ? [...raw.appliesToReadyFormats]
+        : ["sql-live-input/v2", "sql-live-input/v3"],
+    ),
+    requiresClaim: Boolean(raw.requiresClaim),
+    required: raw.required !== false,
+    ...(typeof raw.generate === "function" ? { generate: raw.generate } : {}),
+    ...(typeof raw.validate === "function" ? { validate: raw.validate } : {}),
+  });
+}
+
+/**
+ * Non-submitting test/gate hook: temporarily registers additional Ready table specs
+ * in the shared production registry so inheritance across Live, Acceptance, Replay,
+ * staging, and Ready 7200 cache invalidation can be verified without altering callers.
+ */
+export function withScopedReadyTableExtensions(extraSpecs, fn) {
+  assert(
+    process.env.SEARCHER_SUBMIT !== "1" && process.env.SEARCHER_BLOCKSCAN_SUBMIT !== "1",
+    "withScopedReadyTableExtensions is forbidden in live submission mode",
+  );
+  assert(Array.isArray(extraSpecs), "extraSpecs must be an array");
+  assert(typeof fn === "function", "fn must be a function");
+  const prev = scopedReadyTableExtensions;
+  const normalized = Object.freeze([...prev, ...extraSpecs.map(normalizeReadyTableSpec)]);
+  scopedReadyTableExtensions = normalized;
+  try {
+    const out = fn();
+    if (out && typeof out.then === "function") {
+      return out.finally(() => {
+        scopedReadyTableExtensions = prev;
+      });
+    }
+    scopedReadyTableExtensions = prev;
+    return out;
+  } catch (err) {
+    scopedReadyTableExtensions = prev;
+    throw err;
+  }
+}
+
+export function getEffectiveReadyTableRegistry(extraTableSpecs = []) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of [
+    ...PRODUCTION_READY_TABLE_REGISTRY,
+    ...scopedReadyTableExtensions,
+    ...(Array.isArray(extraTableSpecs) ? extraTableSpecs.map(normalizeReadyTableSpec) : []),
+  ]) {
+    if (seen.has(raw.id)) continue;
+    seen.add(raw.id);
+    out.push(raw);
+  }
+  return Object.freeze(out);
+}
+
+/**
+ * Resolve all Ready companion tables required for the given Ready format, enabled
+ * selector/claim scope, capabilities, and host kind.
+ */
+export function resolveRequiredReadyTables(input = {}) {
+  const readyFormat =
+    typeof input?.readyFormat === "string" && input.readyFormat.length > 0
+      ? input.readyFormat
+      : "sql-live-input/v2";
+  const hasClaimSelectors = Boolean(input?.hasClaimSelectors);
+  const includeOptional = Boolean(input?.includeOptional);
+  const registry = getEffectiveReadyTableRegistry(input?.extraTableSpecs);
+  const out = [];
+  for (const spec of registry) {
+    if (!includeOptional && spec.required === false) continue;
+    if (
+      Array.isArray(spec.appliesToReadyFormats) &&
+      spec.appliesToReadyFormats.length > 0 &&
+      !spec.appliesToReadyFormats.includes(readyFormat)
+    ) {
+      continue;
+    }
+    if (spec.requiresClaim && !(readyFormat === "sql-live-input/v3" && hasClaimSelectors)) {
+      continue;
+    }
+    out.push(spec);
+  }
+  return Object.freeze(out);
+}
+
+/**
+ * Deterministic digest of the active Ready companion table registry. Any new required
+ * table or schema bump changes this digest, invalidating stale Ready 7200 and staged caches.
+ */
+export function computeReadyTableRegistryDigest(extraTableSpecs = []) {
+  const canonical = getEffectiveReadyTableRegistry(extraTableSpecs).map((spec) => ({
+    id: spec.id,
+    readyFileName: spec.readyFileName,
+    releaseRelPath: spec.releaseRelPath,
+    acceptanceRelPath: spec.acceptanceRelPath,
+    receiptField: spec.receiptField,
+    schemaVersion: spec.schemaVersion,
+    appliesToReadyFormats: [...spec.appliesToReadyFormats],
+    requiresClaim: spec.requiresClaim,
+    required: spec.required,
+  }));
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
+
 /**
  * Canonical ordered list of non-secret Release artifacts staged into a flat Ready directory
- * (runtime-input tables + acceptance companion tables & receipt).
+ * (runtime-input tables + acceptance companion tables & receipt + any registered table extensions).
  */
-export function listReleaseStagingSpecs() {
+export function listReleaseStagingSpecs(extraTableSpecs = []) {
   const out = [];
+  const seen = new Set();
   for (const name of PRODUCTION_SQL_RUNTIME_INPUT_FILES) {
+    seen.add(name);
     out.push(
       Object.freeze({
         stagedName: name,
@@ -125,6 +311,7 @@ export function listReleaseStagingSpecs() {
     );
   }
   for (const name of PRODUCTION_SQL_CLAIM_RUNTIME_INPUT_FILES) {
+    seen.add(name);
     out.push(
       Object.freeze({
         stagedName: name,
@@ -134,6 +321,7 @@ export function listReleaseStagingSpecs() {
     );
   }
   for (const comp of PRODUCTION_RELEASE_ARTIFACT_SPECS.companionArtifacts) {
+    seen.add(comp.readyFileName);
     out.push(
       Object.freeze({
         stagedName: comp.readyFileName,
@@ -142,10 +330,30 @@ export function listReleaseStagingSpecs() {
       }),
     );
   }
+  for (const spec of getEffectiveReadyTableRegistry(extraTableSpecs)) {
+    if (seen.has(spec.readyFileName)) continue;
+    seen.add(spec.readyFileName);
+    out.push(
+      Object.freeze({
+        stagedName: spec.readyFileName,
+        releaseRelPath: spec.releaseRelPath,
+        required: false,
+      }),
+    );
+  }
+  if (!seen.has(PRODUCTION_READY_ARTIFACTS_MANIFEST_FILE)) {
+    out.push(
+      Object.freeze({
+        stagedName: PRODUCTION_READY_ARTIFACTS_MANIFEST_FILE,
+        releaseRelPath: `${PRODUCTION_RELEASE_ARTIFACT_SPECS.runtimeInputDirRel}/${PRODUCTION_READY_ARTIFACTS_MANIFEST_FILE}`,
+        required: false,
+      }),
+    );
+  }
   return Object.freeze(out);
 }
 
-function readOptionalReceiptSummary(receiptPath) {
+function readOptionalReceiptSummary(receiptPath, extraSpecs = []) {
   if (!receiptPath || !existsSync(receiptPath)) return null;
   try {
     const parsed = JSON.parse(readFileSync(receiptPath, "utf8"));
@@ -157,6 +365,16 @@ function readOptionalReceiptSummary(receiptPath) {
       /^[a-f0-9]{64}$/i.test(entry.sha256)
         ? entry.sha256.toLowerCase()
         : null;
+    const extraById = {};
+    for (const spec of extraSpecs) {
+      const entry =
+        (spec.receiptField && parsed[spec.receiptField]) ??
+        (parsed.extraTables && typeof parsed.extraTables === "object" ? parsed.extraTables[spec.id] : null);
+      extraById[spec.id] = Object.freeze({
+        declared: Boolean(entry && typeof entry === "object"),
+        sha256: normSha(entry),
+      });
+    }
     return {
       touchBindingsSha256: normSha(parsed.touchBindings),
       touchBindingsDeclared: Boolean(parsed.touchBindings && typeof parsed.touchBindings === "object"),
@@ -166,7 +384,53 @@ function readOptionalReceiptSummary(receiptPath) {
       ),
       claimBindingsSha256: normSha(parsed.claimBindings),
       claimBindingsDeclared: Boolean(parsed.claimBindings && typeof parsed.claimBindings === "object"),
+      extraById,
     };
+  } catch {
+    return null;
+  }
+}
+
+function readOptionalReadyArtifactsManifest(manifestPath) {
+  if (!manifestPath || !existsSync(manifestPath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(manifestPath, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    if (parsed.format !== "ready-artifacts-manifest/v1") return null;
+    const tables = {};
+    if (parsed.tables && typeof parsed.tables === "object" && !Array.isArray(parsed.tables)) {
+      for (const [id, entry] of Object.entries(parsed.tables)) {
+        if (
+          entry &&
+          typeof entry === "object" &&
+          typeof entry.sha256 === "string" &&
+          /^[a-f0-9]{64}$/i.test(entry.sha256)
+        ) {
+          tables[id] = Object.freeze({
+            fileName: typeof entry.fileName === "string" ? entry.fileName : null,
+            sha256: entry.sha256.toLowerCase(),
+            schemaVersion: Number.isSafeInteger(entry.schemaVersion) ? entry.schemaVersion : null,
+          });
+        }
+      }
+    }
+    return Object.freeze({
+      format: parsed.format,
+      chainId: parsed.chainId === 1 ? 1 : null,
+      registryDigest:
+        typeof parsed.registryDigest === "string" && /^[a-f0-9]{64}$/i.test(parsed.registryDigest)
+          ? parsed.registryDigest.toLowerCase()
+          : null,
+      sourceEdgesSha256:
+        typeof parsed.sourceEdgesSha256 === "string" && /^[a-f0-9]{64}$/i.test(parsed.sourceEdgesSha256)
+          ? parsed.sourceEdgesSha256.toLowerCase()
+          : null,
+      anchorBlockHash:
+        typeof parsed.anchorBlockHash === "string" && /^0x[a-f0-9]{64}$/i.test(parsed.anchorBlockHash)
+          ? parsed.anchorBlockHash.toLowerCase()
+          : null,
+      tables: Object.freeze(tables),
+    });
   } catch {
     return null;
   }
@@ -236,9 +500,20 @@ export function resolveReadyCompanionArtifacts(input) {
   const byId = Object.fromEntries(
     PRODUCTION_RELEASE_ARTIFACT_SPECS.companionArtifacts.map((spec) => [spec.id, spec]),
   );
+  const allRegistrySpecs = getEffectiveReadyTableRegistry(input?.extraTableSpecs);
+  const extraSpecs = allRegistrySpecs.filter(
+    (s) => s.id !== "edgeTouchBindings" && s.id !== "claimTouchBindings" && s.id !== "claimBindings",
+  );
 
   const receiptPath = locateCompanion(byId.acceptanceReceipt, [explicitReceiptPath]);
-  const receiptMeta = readOptionalReceiptSummary(receiptPath);
+  const receiptMeta = readOptionalReceiptSummary(receiptPath, extraSpecs);
+  const readyManifestPath = firstExistingFile([
+    readyDir ? join(readyDir, PRODUCTION_READY_ARTIFACTS_MANIFEST_FILE) : null,
+    releaseDir
+      ? join(releaseDir, PRODUCTION_RELEASE_ARTIFACT_SPECS.runtimeInputDirRel, PRODUCTION_READY_ARTIFACTS_MANIFEST_FILE)
+      : null,
+  ]);
+  const readyManifest = readOptionalReadyArtifactsManifest(readyManifestPath);
   const edgeTouchBindingsPath = locateCompanion(byId.edgeTouchBindings);
   const claimTouchBindingsPath = locateCompanion(byId.claimTouchBindings);
   const claimBindingsPath = locateCompanion(byId.claimBindings);
@@ -246,20 +521,201 @@ export function resolveReadyCompanionArtifacts(input) {
   const receiptDeclaresTouchBindings = Boolean(receiptMeta?.touchBindingsDeclared);
   const receiptDeclaresClaimTouchBindings = Boolean(receiptMeta?.claimTouchBindingsDeclared);
 
+  const extraTables = {};
+  for (const spec of extraSpecs) {
+    const foundPath = locateCompanion(spec);
+    const recInfo = receiptMeta?.extraById?.[spec.id] ?? { declared: false, sha256: null };
+    const manInfo = readyManifest?.tables?.[spec.id] ?? null;
+    extraTables[spec.id] = Object.freeze({
+      id: spec.id,
+      readyFileName: spec.readyFileName,
+      path: foundPath,
+      expectedSha256: recInfo.sha256 ?? null,
+      manifestSha256: manInfo?.sha256 ?? null,
+      declaredInReceipt: recInfo.declared,
+      declaredInManifest: Boolean(manInfo),
+      expectedButMissing: (recInfo.declared || Boolean(manInfo)) && foundPath === null,
+    });
+  }
+
   return Object.freeze({
     receiptPath,
+    readyManifestPath,
+    readyManifestRegistryDigest: readyManifest?.registryDigest ?? null,
     edgeTouchBindingsPath,
     claimTouchBindingsPath,
     claimBindingsPath,
     expectedTouchBindingsSha256: receiptMeta?.touchBindingsSha256 ?? null,
     expectedClaimTouchBindingsSha256: receiptMeta?.claimTouchBindingsSha256 ?? null,
     expectedClaimBindingsSha256: receiptMeta?.claimBindingsSha256 ?? null,
+    manifestTouchBindingsSha256: readyManifest?.tables?.edgeTouchBindings?.sha256 ?? null,
+    manifestClaimTouchBindingsSha256: readyManifest?.tables?.claimTouchBindings?.sha256 ?? null,
+    manifestClaimBindingsSha256: readyManifest?.tables?.claimBindings?.sha256 ?? null,
     receiptDeclaresTouchBindings,
     receiptDeclaresClaimTouchBindings,
     touchBindingsExpectedButMissing:
       receiptDeclaresTouchBindings && edgeTouchBindingsPath === null,
     claimTouchBindingsExpectedButMissing:
       receiptDeclaresClaimTouchBindings && claimTouchBindingsPath === null,
+    extraTables: Object.freeze(extraTables),
+  });
+}
+
+/**
+ * Unified contract validator for all required Ready companion tables determined by
+ * `resolveRequiredReadyTables(...)`.
+ *
+ * - Never self-computes expected SHA-256 from the unverified file on disk.
+ * - Explicitly detects BOTH-missing (required table absent AND receipt/manifest declaration absent).
+ * - In `strict: true` mode (Live or exact production replay), throws fail-closed on any violation.
+ * - In non-strict diagnostic mode, returns structured missing/mismatch lists and an explicit
+ *   `unavailableReason` so callers mark evidence incomplete rather than degrading silently.
+ */
+export function validateReadyCompanionArtifactsContract(input = {}) {
+  const strict = Boolean(input?.strict);
+  const allowReadyManifestDigest = Boolean(input?.allowReadyManifestDigest) && !strict;
+  const env = input?.env ?? {};
+  const requiredSpecs = resolveRequiredReadyTables({
+    readyFormat: input?.readyFormat,
+    hasClaimSelectors: input?.hasClaimSelectors,
+    hostKind: input?.hostKind,
+    extraTableSpecs: input?.extraTableSpecs,
+  });
+  const registryDigest = computeReadyTableRegistryDigest(input?.extraTableSpecs);
+  const artifacts = resolveReadyCompanionArtifacts({
+    readyDir: input?.readyDir,
+    releaseDir: input?.releaseDir,
+    acceptanceDir: input?.acceptanceDir,
+    receiptPath: input?.receiptPath,
+    extraTableSpecs: input?.extraTableSpecs,
+  });
+
+  const missingTables = [];
+  const missingDigestDeclarations = [];
+  const digestMismatches = [];
+  const validationErrors = [];
+  const resolvedTables = {};
+
+  for (const spec of requiredSpecs) {
+    const envPath = spec.envPathKey && typeof env[spec.envPathKey] === "string" ? env[spec.envPathKey].trim() : "";
+    const envShaRaw =
+      spec.envSha256Key && typeof env[spec.envSha256Key] === "string" ? env[spec.envSha256Key].trim().toLowerCase() : "";
+    const envSha = /^[a-f0-9]{64}$/.test(envShaRaw) ? envShaRaw : null;
+
+    let filePath = envPath && existsSync(envPath) ? resolve(envPath) : null;
+    let receiptSha = null;
+    let manifestSha = null;
+    let declaredInReceipt = false;
+    let declaredInManifest = false;
+
+    if (spec.id === "edgeTouchBindings") {
+      filePath = filePath ?? artifacts.edgeTouchBindingsPath;
+      receiptSha = artifacts.expectedTouchBindingsSha256;
+      manifestSha = artifacts.manifestTouchBindingsSha256;
+      declaredInReceipt = artifacts.receiptDeclaresTouchBindings;
+      declaredInManifest = Boolean(manifestSha);
+    } else if (spec.id === "claimTouchBindings") {
+      filePath = filePath ?? artifacts.claimTouchBindingsPath;
+      receiptSha = artifacts.expectedClaimTouchBindingsSha256;
+      manifestSha = artifacts.manifestClaimTouchBindingsSha256;
+      declaredInReceipt = artifacts.receiptDeclaresClaimTouchBindings;
+      declaredInManifest = Boolean(manifestSha);
+    } else if (spec.id === "claimBindings") {
+      filePath = filePath ?? artifacts.claimBindingsPath;
+      receiptSha = artifacts.expectedClaimBindingsSha256;
+      manifestSha = artifacts.manifestClaimBindingsSha256;
+      declaredInReceipt = Boolean(receiptSha);
+      declaredInManifest = Boolean(manifestSha);
+    } else {
+      const extra = artifacts.extraTables?.[spec.id];
+      filePath = filePath ?? extra?.path ?? null;
+      receiptSha = extra?.expectedSha256 ?? null;
+      manifestSha = extra?.manifestSha256 ?? null;
+      declaredInReceipt = Boolean(extra?.declaredInReceipt);
+      declaredInManifest = Boolean(extra?.declaredInManifest);
+    }
+
+    const trustedExpectedSha = envSha ?? receiptSha ?? (allowReadyManifestDigest ? manifestSha : null);
+    let actualSha = null;
+
+    if (!filePath) {
+      missingTables.push(spec.id);
+    }
+    if (!trustedExpectedSha) {
+      missingDigestDeclarations.push(spec.id);
+    }
+    if (filePath && existsSync(filePath)) {
+      const bytes = readFileSync(filePath);
+      actualSha = createHash("sha256").update(bytes).digest("hex");
+      if (trustedExpectedSha && actualSha !== trustedExpectedSha) {
+        digestMismatches.push(`${spec.id}: expected=${trustedExpectedSha} actual=${actualSha}`);
+      }
+      if (typeof spec.validate === "function") {
+        try {
+          spec.validate(bytes, {
+            spec,
+            filePath,
+            actualSha256: actualSha,
+            expectedSha256: trustedExpectedSha,
+            sourceEdgesSha256: input?.sourceEdgesSha256 ?? null,
+            anchorBlockHash: input?.anchorBlockHash ?? null,
+          });
+        } catch (err) {
+          validationErrors.push(`${spec.id}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
+
+    resolvedTables[spec.id] = Object.freeze({
+      id: spec.id,
+      readyFileName: spec.readyFileName,
+      path: filePath,
+      expectedSha256: trustedExpectedSha,
+      actualSha256: actualSha,
+      declaredInReceipt,
+      declaredInManifest,
+    });
+  }
+
+  const reasons = [];
+  if (missingTables.length > 0 && missingDigestDeclarations.length > 0) {
+    const bothMissing = missingTables.filter((id) => missingDigestDeclarations.includes(id));
+    if (bothMissing.length > 0) {
+      reasons.push(`required Ready tables and trusted digest declarations are both missing: ${bothMissing.join(", ")}`);
+    }
+  }
+  const missingOnly = missingTables.filter((id) => !missingDigestDeclarations.includes(id));
+  if (missingOnly.length > 0) {
+    reasons.push(`required Ready tables missing on disk: ${missingOnly.join(", ")}`);
+  }
+  const undeclaredOnly = missingDigestDeclarations.filter((id) => !missingTables.includes(id));
+  if (undeclaredOnly.length > 0) {
+    reasons.push(`required Ready tables missing trusted digest declaration (env/receipt): ${undeclaredOnly.join(", ")}`);
+  }
+  if (digestMismatches.length > 0) {
+    reasons.push(`required Ready table SHA-256 mismatch: ${digestMismatches.join("; ")}`);
+  }
+  if (validationErrors.length > 0) {
+    reasons.push(`required Ready table validation failed: ${validationErrors.join("; ")}`);
+  }
+
+  const ok = reasons.length === 0;
+  const unavailableReason = ok ? null : reasons.join(" | ");
+  if (!ok && strict) {
+    throw new Error(`[ready-contract] ${unavailableReason}`);
+  }
+
+  return Object.freeze({
+    ok,
+    registryDigest,
+    requiredTableIds: Object.freeze(requiredSpecs.map((s) => s.id)),
+    missingTables: Object.freeze(missingTables),
+    missingDigestDeclarations: Object.freeze(missingDigestDeclarations),
+    digestMismatches: Object.freeze(digestMismatches),
+    validationErrors: Object.freeze(validationErrors),
+    unavailableReason,
+    resolvedTables: Object.freeze(resolvedTables),
+    artifacts,
   });
 }
 

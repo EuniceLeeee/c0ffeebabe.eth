@@ -279,6 +279,10 @@ export function executionBoundaryViolations(file: string, text: string): string[
     "test/protocol-acceptance-test.ts": [
       "createProductionRuntime",
       "resolveExecutionLegOptimization",
+      "resolveHostSelectorScope",
+      "resolveRequiredReadyTables",
+      "materializeReadyCompanionTables",
+      "validateReadyCompanionArtifactsContract",
     ],
     "runtime/live-blockscan-runtime.ts": [
       "createExecutionCore",
@@ -304,21 +308,29 @@ export function executionBoundaryViolations(file: string, text: string): string[
       "negotiateReleaseCliArgs",
       "evaluateReplayOrderflowEvidence",
       "loadReadyTouchBindingsWithContract",
-      "resolveReadyCompanionArtifacts",
       "buildValidatedReplayAnalysisReport",
+      "executeReplayRecoveryPlan",
+      "resolveHostSelectorScope",
     ],
     "live-run-victim-selector.ts": [
       "listReleaseStagingSpecs",
       "resolveReadyCompanionArtifacts",
+      "computeReadyTableRegistryDigest",
+    ],
+    "sql-live-intake.ts": [
+      "validateReadyCompanionArtifactsContract",
     ],
     "runtime/sql-ready-builder.ts": [
       "resolveReadyCompanionArtifacts",
+      "resolveRequiredReadyTables",
+      "validateReadyCompanionArtifactsContract",
+      "computeReadyTableRegistryDigest",
     ],
     "runtime/live-snapshot-client.ts": [
       "resolveReadyCompanionArtifacts",
     ],
     "orderflow/orderflow-evidence.ts": [
-      "resolveReadyCompanionArtifacts",
+      "validateReadyCompanionArtifactsContract",
     ],
     "blockscan-at-block-cli.ts": ["createExecutionCore", "blockScan", "maybeSubmitBlockScanAtomic"],
     "runtime/backrun-victim-runtime.ts": ["createSimulator", "openExecutionLegSession"],

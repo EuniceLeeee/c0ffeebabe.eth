@@ -16,6 +16,8 @@ import {
 import { basename, dirname, join, resolve } from "node:path";
 import {
   PRODUCTION_RELEASE_ARTIFACT_SPECS,
+  computeReadyTableRegistryDigest,
+  getEffectiveReadyTableRegistry,
   listReleaseStagingSpecs,
   resolveReadyCompanionArtifacts,
   type ReleaseStagingSpec,
@@ -680,6 +682,9 @@ export function loadLiveRunOrderflowIndex(input: {
   readonly orderflowJournalDir?: string;
   readonly fromBlock: number;
   readonly toBlock: number;
+  readonly expectedBlockHashByBlock?: ReadonlyMap<number, string>;
+  readonly expectedRunId?: string | null;
+  readonly requireBlockSeal?: boolean;
 }): IndexedOrderflowWindow | null {
   if (!Number.isSafeInteger(input.fromBlock) || !Number.isSafeInteger(input.toBlock) || input.toBlock < input.fromBlock) {
     return null;
@@ -697,9 +702,18 @@ export function loadLiveRunOrderflowIndex(input: {
       (integrity.missingSegmentFiles?.length ?? 0) > 0 ||
       (integrity.ioErrorCount ?? 0) > 0;
     if (records.length === 0 && !hasAnyIntegrityIssue) return null;
-    return indexOrderflowWindowRecords(records, integrity);
+    return indexOrderflowWindowRecords(records, {
+      ...integrity,
+      ...(input.expectedBlockHashByBlock ? { expectedBlockHashByBlock: input.expectedBlockHashByBlock } : {}),
+      ...(input.expectedRunId ? { expectedRunId: input.expectedRunId } : {}),
+      ...(input.requireBlockSeal ? { requireBlockSeal: true } : {}),
+    });
   } catch {
-    return indexOrderflowWindowRecords([], { ioErrorCount: 1 });
+    return indexOrderflowWindowRecords([], {
+      ioErrorCount: 1,
+      ...(input.expectedRunId ? { expectedRunId: input.expectedRunId } : {}),
+      ...(input.requireBlockSeal ? { requireBlockSeal: true } : {}),
+    });
   }
 }
 
@@ -775,8 +789,14 @@ function assertStagedCompanionReceiptDigests(files: ReadonlyMap<string, Buffer>)
   } catch {
     return;
   }
-  for (const spec of PRODUCTION_RELEASE_ARTIFACT_SPECS.companionArtifacts) {
-    if (!spec.receiptField) continue;
+  const checked = new Set<string>();
+  const specsToCheck = [
+    ...PRODUCTION_RELEASE_ARTIFACT_SPECS.companionArtifacts,
+    ...getEffectiveReadyTableRegistry(),
+  ];
+  for (const spec of specsToCheck) {
+    if (!spec.receiptField || checked.has(spec.readyFileName)) continue;
+    checked.add(spec.readyFileName);
     const entry = parsed[spec.receiptField] as { sha256?: unknown } | undefined;
     const expectedSha =
       typeof entry?.sha256 === "string" && /^[a-f0-9]{64}$/i.test(entry.sha256)
@@ -801,8 +821,14 @@ function hasCurrentStagedManifest(dir: string, edgeSha256: string): boolean {
     const doc = JSON.parse(readFileSync(p, "utf8")) as {
       schemaVersion?: unknown;
       edgeSha256?: unknown;
+      registryDigest?: unknown;
     };
-    return doc.schemaVersion === 2 && doc.edgeSha256 === edgeSha256;
+    const expectedRegistryDigest = computeReadyTableRegistryDigest();
+    return (
+      doc.schemaVersion === 2 &&
+      doc.edgeSha256 === edgeSha256 &&
+      doc.registryDigest === expectedRegistryDigest
+    );
   } catch {
     return false;
   }
@@ -822,6 +848,7 @@ function writeStagedManifestAtomic(
       {
         schemaVersion: 2,
         edgeSha256,
+        registryDigest: computeReadyTableRegistryDigest(),
         releaseDir,
         stagedArtifacts: [...stagedNames].sort(),
       },
@@ -1150,7 +1177,7 @@ export function loadLiveRunVictimGroups(input: {
     }
     const seenMap = new Map<string, SeenTxAcc>();
     for (const rec of records) {
-      if (rec.kind === "head_observed" || rec.kind === "block_window_sealed") continue;
+      if (rec.kind === "head_observed" || rec.kind === "block_window_sealed" || rec.kind === "block_window_integrity") continue;
       if (rec.kind === "state_stream_address_observed") {
         if (rec.targetBlock >= effectiveFromBlock && rec.targetBlock <= effectiveToBlock + 1) {
           seenStateStreamAddressesCount++;
@@ -1163,6 +1190,7 @@ export function loadLiveRunVictimGroups(input: {
         }
         continue;
       }
+      if (rec.kind !== "tx_admitted" && rec.kind !== "tx_filtered_drop") continue;
       if (rec.kind === "tx_filtered_drop" && !input.includeFilteredDrops) continue;
       const targetBlock = rec.headBlock + 1;
       if (targetBlock < effectiveFromBlock || targetBlock > effectiveToBlock + 1) continue;

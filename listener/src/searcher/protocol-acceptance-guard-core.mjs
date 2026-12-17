@@ -1076,6 +1076,7 @@ const CAPABILITY_SEED_FILES = Object.freeze({
     "searcher/competitor-triage.ts",
     "searcher/live-run-victim-selector.ts",
     "searcher/runtime/live-snapshot-client.ts",
+    "searcher/runtime/replay-recovery-orchestrator.ts",
     "searcher/runtime/sql-ready-builder.ts",
     "searcher/backrun/state-stream-historical-replay.ts",
     "searcher/runtime/builder-state-stream-trigger.ts",

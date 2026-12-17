@@ -43,31 +43,137 @@ export declare const PRODUCTION_RELEASE_ARTIFACT_SPECS: Readonly<{
   readonly acceptanceReceiptFileName: "protocol-acceptance-receipt.json";
   readonly companionArtifacts: readonly ReleaseCompanionArtifactSpec[];
 }>;
+export declare const PRODUCTION_READY_ARTIFACTS_MANIFEST_FILE: "ready-artifacts-manifest.json";
+export interface ReadyTableRegistrySpec {
+  readonly id: string;
+  readonly readyFileName: string;
+  readonly releaseRelPath: string;
+  readonly acceptanceRelPath: string;
+  readonly receiptField: string;
+  readonly envPathKey: string | null;
+  readonly envSha256Key: string | null;
+  readonly schemaVersion: number;
+  readonly appliesToReadyFormats: readonly string[];
+  readonly requiresClaim: boolean;
+  readonly required: boolean;
+  readonly generate?: (ctx: {
+    readonly readyDir: string;
+    readonly fromBlock: number;
+    readonly toBlock: number;
+    readonly anchorBlockHash: string;
+    readonly sourceEdgesSha256: string;
+    readonly readyFormat: string;
+  }) => Buffer | Uint8Array | string | Promise<Buffer | Uint8Array | string>;
+  readonly validate?: (
+    bytes: Buffer,
+    ctx: {
+      readonly spec: ReadyTableRegistrySpec;
+      readonly filePath: string;
+      readonly actualSha256: string;
+      readonly expectedSha256: string | null;
+      readonly sourceEdgesSha256: string | null;
+      readonly anchorBlockHash: string | null;
+    },
+  ) => void;
+}
+export declare const PRODUCTION_READY_TABLE_REGISTRY: readonly ReadyTableRegistrySpec[];
+export function withScopedReadyTableExtensions<T>(
+  extraSpecs: readonly Partial<ReadyTableRegistrySpec>[],
+  fn: () => T,
+): T;
+export function getEffectiveReadyTableRegistry(
+  extraTableSpecs?: readonly Partial<ReadyTableRegistrySpec>[],
+): readonly ReadyTableRegistrySpec[];
+export function resolveRequiredReadyTables(input?: {
+  readonly readyFormat?: string;
+  readonly hasClaimSelectors?: boolean;
+  readonly includeOptional?: boolean;
+  readonly hostKind?: string;
+  readonly extraTableSpecs?: readonly Partial<ReadyTableRegistrySpec>[];
+}): readonly ReadyTableRegistrySpec[];
+export function computeReadyTableRegistryDigest(
+  extraTableSpecs?: readonly Partial<ReadyTableRegistrySpec>[],
+): string;
 export interface ReleaseStagingSpec {
   readonly stagedName: string;
   readonly releaseRelPath: string;
   readonly required: boolean;
 }
-export function listReleaseStagingSpecs(): readonly ReleaseStagingSpec[];
+export function listReleaseStagingSpecs(
+  extraTableSpecs?: readonly Partial<ReadyTableRegistrySpec>[],
+): readonly ReleaseStagingSpec[];
+export interface ResolvedExtraReadyTableArtifact {
+  readonly id: string;
+  readonly readyFileName: string;
+  readonly path: string | null;
+  readonly expectedSha256: string | null;
+  readonly manifestSha256: string | null;
+  readonly declaredInReceipt: boolean;
+  readonly declaredInManifest: boolean;
+  readonly expectedButMissing: boolean;
+}
 export interface ResolvedReadyCompanionArtifacts {
   readonly receiptPath: string | null;
+  readonly readyManifestPath: string | null;
+  readonly readyManifestRegistryDigest: string | null;
   readonly edgeTouchBindingsPath: string | null;
   readonly claimTouchBindingsPath: string | null;
   readonly claimBindingsPath: string | null;
   readonly expectedTouchBindingsSha256: string | null;
   readonly expectedClaimTouchBindingsSha256: string | null;
   readonly expectedClaimBindingsSha256: string | null;
+  readonly manifestTouchBindingsSha256: string | null;
+  readonly manifestClaimTouchBindingsSha256: string | null;
+  readonly manifestClaimBindingsSha256: string | null;
   readonly receiptDeclaresTouchBindings: boolean;
   readonly receiptDeclaresClaimTouchBindings: boolean;
   readonly touchBindingsExpectedButMissing: boolean;
   readonly claimTouchBindingsExpectedButMissing: boolean;
+  readonly extraTables: Readonly<Record<string, ResolvedExtraReadyTableArtifact>>;
 }
 export function resolveReadyCompanionArtifacts(input: {
   readonly readyDir?: string | null;
   readonly releaseDir?: string | null;
   readonly acceptanceDir?: string | null;
   readonly receiptPath?: string | null;
+  readonly extraTableSpecs?: readonly Partial<ReadyTableRegistrySpec>[];
 }): ResolvedReadyCompanionArtifacts;
+export interface ValidatedReadyTableEntry {
+  readonly id: string;
+  readonly readyFileName: string;
+  readonly path: string | null;
+  readonly expectedSha256: string | null;
+  readonly actualSha256: string | null;
+  readonly declaredInReceipt: boolean;
+  readonly declaredInManifest: boolean;
+}
+export interface ReadyCompanionContractValidationResult {
+  readonly ok: boolean;
+  readonly registryDigest: string;
+  readonly requiredTableIds: readonly string[];
+  readonly missingTables: readonly string[];
+  readonly missingDigestDeclarations: readonly string[];
+  readonly digestMismatches: readonly string[];
+  readonly validationErrors: readonly string[];
+  readonly unavailableReason: string | null;
+  readonly resolvedTables: Readonly<Record<string, ValidatedReadyTableEntry>>;
+  readonly artifacts: ResolvedReadyCompanionArtifacts;
+}
+export function validateReadyCompanionArtifactsContract(input?: {
+  readonly readyDir?: string | null;
+  readonly releaseDir?: string | null;
+  readonly acceptanceDir?: string | null;
+  readonly receiptPath?: string | null;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly readyFormat?: string;
+  readonly hasClaimSelectors?: boolean;
+  readonly hostKind?: string;
+  readonly strict?: boolean;
+  readonly allowReadyManifestDigest?: boolean;
+  readonly sourceEdgesSha256?: string | null;
+  readonly anchorBlockHash?: string | null;
+  readonly extraTableSpecs?: readonly Partial<ReadyTableRegistrySpec>[];
+}): ReadyCompanionContractValidationResult;
 export declare const PRODUCTION_LIVE_STRATEGIES: readonly [
   "blockscan",
   "backrun",

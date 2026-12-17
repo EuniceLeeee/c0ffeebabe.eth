@@ -1347,7 +1347,7 @@ export function writeTouchBindingsTableAtomic(options: {
     bindingSemantics: TOUCH_BINDINGS_SEMANTICS,
     engineFingerprint: (options.engineFingerprint ?? computeTouchedEngineFingerprint()).toLowerCase(),
     touchedDigestBySelector: Object.freeze(touchedDigestBySelector),
-    ...(options.chainId !== undefined ? { chainId: options.chainId } : {}),
+    chainId: options.chainId ?? 1,
     ...(options.anchorBlockHash !== undefined ? { anchorBlockHash: options.anchorBlockHash.toLowerCase() } : {}),
     sourceEdgesSha256: options.sourceEdgesSha256,
     fromBlock: options.fromBlock,
@@ -1377,6 +1377,9 @@ export function loadVerifiedTouchBindingsTableSync(
     readonly enforceSourceEdgesSha256?: string;
     readonly enforceEngineFingerprint?: string;
     readonly enforceTouchedDigestBySelector?: Readonly<Record<string, string>>;
+    readonly enforceChainId?: number;
+    readonly enforceAnchorBlockHash?: string;
+    readonly requireAnchorBlockHash?: boolean;
   },
 ): LoadedTouchBindingsTable {
   const resolved = path.resolve(filePath);
@@ -1427,6 +1430,32 @@ export function loadVerifiedTouchBindingsTableSync(
       /^0x[a-f0-9]{8}$/i.test(sel) && typeof dig === "string" && /^[a-f0-9]{64}$/i.test(dig),
       `malformed touchedDigestBySelector entry (${sel}) in ${resolved}`,
     );
+  }
+  if (header.chainId !== undefined) {
+    assert.equal(
+      header.chainId,
+      options?.enforceChainId ?? 1,
+      `touch bindings chainId (${String(header.chainId)}) differs from expected (${options?.enforceChainId ?? 1}) in ${resolved}`,
+    );
+  } else if (options?.enforceChainId !== undefined) {
+    assert.fail(`touch bindings missing required chainId (${options.enforceChainId}) in ${resolved}`);
+  }
+  if (header.anchorBlockHash !== undefined) {
+    assert(
+      /^0x[a-f0-9]{64}$/i.test(header.anchorBlockHash),
+      `malformed touch bindings anchorBlockHash in ${resolved}`,
+    );
+  }
+  if (options?.enforceAnchorBlockHash !== undefined) {
+    if (header.anchorBlockHash !== undefined) {
+      assert.equal(
+        header.anchorBlockHash.toLowerCase(),
+        options.enforceAnchorBlockHash.toLowerCase(),
+        `touch bindings anchorBlockHash (${header.anchorBlockHash}) differs from expected (${options.enforceAnchorBlockHash}) in ${resolved}`,
+      );
+    } else if (options.requireAnchorBlockHash) {
+      assert.fail(`touch bindings missing required anchorBlockHash (${options.enforceAnchorBlockHash}) in ${resolved}`);
+    }
   }
   if (options?.enforceSourceEdgesSha256 !== undefined) {
     assert.equal(
@@ -1517,6 +1546,7 @@ export async function extractParquetTouchBindingsAndFacts(options: {
   readonly toBlock?: number;
   readonly edges: readonly SqlPriceEdge[];
   readonly sourceEdgesSha256: string;
+  readonly anchorBlockHash?: string;
   readonly edgesDir?: string;
   readonly touchBindingsDir: string;
   readonly fallbackWitnesses?: ReadonlyMap<string, { readonly txHash: string; readonly callPath: string; readonly innerSwapPath?: string | null }>;
@@ -2273,6 +2303,8 @@ LEFT JOIN tx_agg tx ON tx.address = coalesce(e.address, t.address);\n`;
     sourceEdgesSha256: options.sourceEdgesSha256,
     fromBlock: winFrom,
     toBlock: winTo,
+    chainId: 1,
+    ...(options.anchorBlockHash ? { anchorBlockHash: options.anchorBlockHash.toLowerCase() } : {}),
     edges: options.edges,
     touchesByEdgeKey,
     resourceKeysByEdgeKey,
@@ -2281,6 +2313,8 @@ LEFT JOIN tx_agg tx ON tx.address = coalesce(e.address, t.address);\n`;
 
   const loaded = loadVerifiedTouchBindingsTableSync(outBindingsPath, sha256, {
     enforceSourceEdgesSha256: options.sourceEdgesSha256,
+    enforceChainId: 1,
+    ...(options.anchorBlockHash ? { enforceAnchorBlockHash: options.anchorBlockHash.toLowerCase(), requireAnchorBlockHash: true } : {}),
   });
 
   return {

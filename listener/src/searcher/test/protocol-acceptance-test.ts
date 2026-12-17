@@ -60,8 +60,14 @@ import {
   LIVE_SQL_MAX_INPUT_PATH_HOPS,
   LIVE_STARTUP_REVERT_FILTER_DEFAULT,
   buildPriorTokenEdgesForSnapshotRestore,
+  resolveHostSelectorScope,
   resolveLiveStartupRevertFilter,
 } from "../live-sql-pricing-admission.js";
+import {
+  resolveRequiredReadyTables,
+  validateReadyCompanionArtifactsContract,
+} from "../production-startup-package.mjs";
+import { materializeReadyCompanionTables } from "../runtime/sql-ready-builder.js";
 import { TemplatePlanner } from "../planner/planner.js";
 import { createProfitTokenValuation } from "../profit-token-valuation.js";
 import {
@@ -4397,6 +4403,13 @@ export async function runUnifiedProtocolAcceptance(
       rule4FailureReasons: string[];
     }
 
+    const acceptanceSelectorScope = resolveHostSelectorScope({
+      hostKind: "acceptance",
+      admitCandidateSelectors: true,
+      activeSelectors: families.map((f) => f.selector),
+    });
+    assert.equal(acceptanceSelectorScope.mode, "acceptance-all-adapted");
+
     const familyContexts: FamilyEvaluationContext[] = families.map((family) => {
       const sel = family.selector.toLowerCase();
       const def = bundle.selectorDefinitions.get(sel) ?? loadFamilyDefinitionFromDisk(family);
@@ -5319,6 +5332,9 @@ export async function runUnifiedProtocolAcceptance(
             sourceEdgesSha256:
               bundle.swapTableSha256 ??
               sha256Hex(JSON.stringify(bundle.edges.map((e) => e.candidateInstanceKey))),
+            ...(bundle.anchorBlockHash && /^0x[0-9a-f]{64}$/i.test(bundle.anchorBlockHash)
+              ? { anchorBlockHash: bundle.anchorBlockHash.toLowerCase() }
+              : {}),
             edgesDir: bundle.edgesDir ?? layout.edgesDir,
             touchBindingsDir: layout.touchBindingsDir,
             fallbackWitnesses: resolvedWitnesses,
@@ -5929,6 +5945,56 @@ export async function runUnifiedProtocolAcceptance(
       fullAcceptanceReran: true,
     };
 
+    const hasAcceptedClaims = Boolean(claimBindingsReceipt);
+    const acceptanceReadyFormat = hasAcceptedClaims ? "sql-live-input/v3" : "sql-live-input/v2";
+    const acceptanceTablesDir = join(layout.root, "tables");
+    const extraRequiredSpecs = resolveRequiredReadyTables({
+      readyFormat: acceptanceReadyFormat,
+      hasClaimSelectors: hasAcceptedClaims,
+      hostKind: "acceptance",
+    }).filter((s) => s.id !== "edgeTouchBindings" && s.id !== "claimBindings" && s.id !== "claimTouchBindings");
+    let extraTablesReceipt: Record<string, { readonly path: string; readonly sha256: string; readonly schemaVersion?: number }> | undefined;
+    if (extraRequiredSpecs.length > 0 && bundle.edgesDir) {
+      const materialized = await materializeReadyCompanionTables({
+        readyDir: acceptanceTablesDir,
+        readyFormat: acceptanceReadyFormat,
+        hasClaimSelectors: hasAcceptedClaims,
+        hostKind: "acceptance",
+        edges: bundle.edges,
+        sourceEdgesSha256:
+          bundle.swapTableSha256 ??
+          sha256Hex(JSON.stringify(bundle.edges.map((e) => e.candidateInstanceKey))),
+        fromBlock: bundle.swapWindowFromBlock ?? bundle.anchorBlock,
+        toBlock: bundle.swapWindowToBlock ?? bundle.anchorBlock,
+        anchorBlockHash: bundle.anchorBlockHash,
+      });
+      extraTablesReceipt = {};
+      for (const spec of extraRequiredSpecs) {
+        const entry = materialized.tables[spec.id];
+        if (entry) {
+          extraTablesReceipt[spec.id] = {
+            path: `tables/${entry.fileName}`,
+            sha256: entry.sha256,
+            schemaVersion: entry.schemaVersion,
+          };
+        }
+      }
+      const checked = validateReadyCompanionArtifactsContract({
+        readyDir: acceptanceTablesDir,
+        acceptanceDir: layout.root,
+        readyFormat: acceptanceReadyFormat,
+        hasClaimSelectors: hasAcceptedClaims,
+        hostKind: "acceptance",
+        strict: false,
+        allowReadyManifestDigest: true,
+        sourceEdgesSha256:
+          bundle.swapTableSha256 ??
+          sha256Hex(JSON.stringify(bundle.edges.map((e) => e.candidateInstanceKey))),
+        anchorBlockHash: bundle.anchorBlockHash,
+      });
+      assert(checked.ok, `[accept] extra required Ready tables failed verification: ${checked.unavailableReason ?? "unknown"}`);
+    }
+
     const receipt: ProtocolAcceptanceReceipt = {
       schemaVersion: 1,
       tableAnchorBlock: bundle.anchorBlock,
@@ -5940,6 +6006,9 @@ export async function runUnifiedProtocolAcceptance(
       ...(touchBindingsReceipt ? { touchBindings: touchBindingsReceipt } : {}),
       ...(claimBindingsReceipt ? { claimBindings: claimBindingsReceipt } : {}),
       ...(claimTouchBindingsReceipt ? { claimTouchBindings: claimTouchBindingsReceipt } : {}),
+      ...(extraTablesReceipt && Object.keys(extraTablesReceipt).length > 0
+        ? { extraTables: extraTablesReceipt }
+        : {}),
       families: records,
     };
     writeAcceptanceReceiptAtomic(layout.receiptFile, receipt);

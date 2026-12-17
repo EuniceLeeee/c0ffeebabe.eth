@@ -6,8 +6,10 @@ import {
 } from "../parquet-edge-touch-bindings.js";
 import {
   resolveReadyCompanionArtifacts,
+  validateReadyCompanionArtifactsContract,
   type ResolvedReadyCompanionArtifacts,
 } from "../production-startup-package.mjs";
+import { computeTouchedEngineFingerprint } from "../venues/production-pool-log-scopes.js";
 import type { SqlPriceEdge } from "../sql-edge-price-index.js";
 import { sqlSelectorModules } from "../sql-edge-live-producer.js";
 import {
@@ -83,24 +85,38 @@ export interface ReadyTouchBindingsLoadOutcome {
   readonly artifacts: ResolvedReadyCompanionArtifacts;
 }
 
-function readOptionalInputEdgeSha256(inputPath?: string | null): string | undefined {
-  if (!inputPath || !existsSync(inputPath)) return undefined;
+function readOptionalInputMeta(inputPath?: string | null): {
+  readonly edgeSha256?: string;
+  readonly cutoffHash?: string;
+  readonly readyFormat?: string;
+} {
+  if (!inputPath || !existsSync(inputPath)) return {};
   try {
     const parsed = JSON.parse(readFileSync(inputPath, "utf8")) as {
-      swaps?: { edgeSha256?: unknown };
+      format?: unknown;
+      swaps?: { edgeSha256?: unknown; cutoffHash?: unknown };
     };
     const sha = parsed?.swaps?.edgeSha256;
-    return typeof sha === "string" && /^[a-f0-9]{64}$/i.test(sha) ? sha.toLowerCase() : undefined;
+    const cutoff = parsed?.swaps?.cutoffHash;
+    const fmt = parsed?.format;
+    return {
+      ...(typeof sha === "string" && /^[a-f0-9]{64}$/i.test(sha) ? { edgeSha256: sha.toLowerCase() } : {}),
+      ...(typeof cutoff === "string" && /^0x[a-f0-9]{64}$/i.test(cutoff) ? { cutoffHash: cutoff.toLowerCase() } : {}),
+      ...(typeof fmt === "string" && fmt.length > 0 ? { readyFormat: fmt } : {}),
+    };
   } catch {
-    return undefined;
+    return {};
   }
 }
 
 /**
  * Single production touch-bindings loader for replay & evidence attribution.
- * Uses `resolveReadyCompanionArtifacts` (shared with packaging and `--live-run` staging),
- * verifies strict v2 format, receipt SHA-256 (when present), and `sourceEdgesSha256`,
- * and NEVER silently swallows missing/corrupt/v1 tables:
+ * Uses `resolveReadyCompanionArtifacts` + `validateReadyCompanionArtifactsContract`
+ * (shared with packaging, Live intake, and `--live-run` staging), verifies strict v2
+ * format, trusted receipt/manifest SHA-256 (never self-computed), `chainId === 1`,
+ * `sourceEdgesSha256`, `anchorBlockHash`, and engine fingerprint, and NEVER silently
+ * swallows missing/corrupt/v1 tables or the double-missing (file + receipt declaration
+ * both absent) case:
  * - In `strictProduction` mode: throws fail-closed.
  * - In diagnostic/non-production mode: returns explicit `unavailableReason` so attribution
  *   marks `evidenceIncomplete: true` (`touch_bindings_unavailable`) instead of false `NOT_SEEN`.
@@ -112,13 +128,24 @@ export function loadReadyTouchBindingsWithContract(input: {
   readonly receiptPath?: string | null;
   readonly inputPath?: string | null;
   readonly strictProduction?: boolean;
+  readonly enforceAnchorBlockHash?: string | null;
+  readonly enforceEngineFingerprint?: boolean;
 }): ReadyTouchBindingsLoadOutcome {
-  const artifacts = resolveReadyCompanionArtifacts({
+  const inputMeta = readOptionalInputMeta(input.inputPath);
+  const contract = validateReadyCompanionArtifactsContract({
     readyDir: input.readyDir,
     releaseDir: input.releaseDir,
     acceptanceDir: input.acceptanceDir,
     receiptPath: input.receiptPath,
+    readyFormat: inputMeta.readyFormat ?? "sql-live-input/v2",
+    hasClaimSelectors: false,
+    hostKind: "replay",
+    strict: false,
+    allowReadyManifestDigest: !input.strictProduction,
+    sourceEdgesSha256: inputMeta.edgeSha256 ?? null,
+    anchorBlockHash: input.enforceAnchorBlockHash ?? inputMeta.cutoffHash ?? null,
   });
+  const artifacts = contract.artifacts;
 
   if (artifacts.touchBindingsExpectedButMissing) {
     const reason =
@@ -131,10 +158,20 @@ export function loadReadyTouchBindingsWithContract(input: {
   }
 
   if (!artifacts.edgeTouchBindingsPath) {
-    return Object.freeze({ table: null, unavailableReason: null, artifacts });
+    const reason =
+      contract.unavailableReason ??
+      `required Ready table edge-touch-bindings.ndjson.gz and receipt declaration are both missing in readyDir (${input.readyDir ?? "none"}), acceptanceDir (${input.acceptanceDir ?? "none"}), or releaseDir (${input.releaseDir ?? "none"})`;
+    if (input.strictProduction) {
+      throw new Error(reason);
+    }
+    return Object.freeze({ table: null, unavailableReason: reason, artifacts });
   }
 
-  const edgeSha256 = readOptionalInputEdgeSha256(input.inputPath);
+  const edgeSha256 = inputMeta.edgeSha256;
+  const cutoffHash = input.enforceAnchorBlockHash ?? inputMeta.cutoffHash;
+  const trustedExpectedSha =
+    artifacts.expectedTouchBindingsSha256 ??
+    (!input.strictProduction ? artifacts.manifestTouchBindingsSha256 : null);
   if (input.strictProduction && !artifacts.expectedTouchBindingsSha256) {
     throw new Error(
       `--replay-mode=production requires sealed protocol-acceptance-receipt.json with touchBindings.sha256 for ${artifacts.edgeTouchBindingsPath}`,
@@ -143,8 +180,15 @@ export function loadReadyTouchBindingsWithContract(input: {
   try {
     const table = loadVerifiedTouchBindingsTableSync(
       artifacts.edgeTouchBindingsPath,
-      artifacts.expectedTouchBindingsSha256 ?? undefined,
-      edgeSha256 ? { enforceSourceEdgesSha256: edgeSha256 } : undefined,
+      trustedExpectedSha ?? undefined,
+      {
+        ...(edgeSha256 ? { enforceSourceEdgesSha256: edgeSha256 } : {}),
+        ...(cutoffHash ? { enforceAnchorBlockHash: cutoffHash } : {}),
+        enforceChainId: 1,
+        ...(input.strictProduction || input.enforceEngineFingerprint
+          ? { enforceEngineFingerprint: computeTouchedEngineFingerprint() }
+          : {}),
+      },
     );
     return Object.freeze({ table, unavailableReason: null, artifacts });
   } catch (err) {
@@ -278,19 +322,63 @@ export function extractReplayStateStreamEvidenceKeys(input: {
 function resolveStructuralGapReason(
   windowIndex: IndexedOrderflowWindow,
   targetBlock: number,
+  opts?: {
+    readonly expectedParentBlockHash?: string | null;
+    readonly expectedTargetBlockHash?: string | null;
+    readonly requireBlockSeal?: boolean;
+  },
 ): OrderflowEvidenceGapReason | null {
+  const parentBlock = targetBlock - 1;
   const reasons: OrderflowEvidenceGapReason[] = [];
   if (
-    windowIndex.evidenceIncompleteBlocks.has(targetBlock - 1) ||
+    windowIndex.evidenceIncompleteBlocks.has(parentBlock) ||
     windowIndex.evidenceIncompleteBlocks.has(targetBlock)
   ) {
     reasons.push("journal_gap_marker");
   }
   if (
-    windowIndex.reorgHeadBlocks.has(targetBlock - 1) ||
+    windowIndex.reorgHeadBlocks.has(parentBlock) ||
     windowIndex.reorgHeadBlocks.has(targetBlock)
   ) {
     reasons.push("reorg_mixed_head");
+  }
+  const parentHead = windowIndex.headByBlock.get(parentBlock);
+  const targetHead = windowIndex.headByBlock.get(targetBlock);
+  const sealRequired = Boolean(
+    opts?.requireBlockSeal ||
+      windowIndex.integrity.requireBlockSeal ||
+      windowIndex.integrity.hasBlockSealTelemetry ||
+      windowIndex.integrity.hasIntegrityTelemetry,
+  );
+  if (
+    sealRequired &&
+    parentHead &&
+    (!windowIndex.integrity.sealedHeadBlocks.has(parentBlock) ||
+      ((opts?.requireBlockSeal || windowIndex.integrity.requireBlockSeal || windowIndex.integrity.hasIntegrityTelemetry) &&
+        !windowIndex.integrity.integrityVerifiedBlocks.has(parentBlock) &&
+        !windowIndex.integrity.integrityMismatchBlocks.has(parentBlock)))
+  ) {
+    reasons.push("missing_block_seal");
+  }
+  if (
+    windowIndex.integrity.blockHashMismatchBlocks.has(parentBlock) ||
+    windowIndex.integrity.blockHashMismatchBlocks.has(targetBlock) ||
+    Boolean(opts?.expectedParentBlockHash && parentHead && parentHead.blockHash.toLowerCase() !== opts.expectedParentBlockHash.toLowerCase()) ||
+    Boolean(opts?.expectedTargetBlockHash && targetHead && targetHead.blockHash.toLowerCase() !== opts.expectedTargetBlockHash.toLowerCase())
+  ) {
+    reasons.push("block_hash_mismatch");
+  }
+  if (
+    windowIndex.integrity.runIdMismatchBlocks.has(parentBlock) ||
+    windowIndex.integrity.runIdMismatchBlocks.has(targetBlock)
+  ) {
+    reasons.push("run_id_mismatch");
+  }
+  if (
+    windowIndex.integrity.integrityMismatchBlocks.has(parentBlock) ||
+    windowIndex.integrity.integrityMismatchBlocks.has(targetBlock)
+  ) {
+    reasons.push("record_integrity_mismatch");
   }
   if (windowIndex.integrity.truncatedTailBytes > 0) reasons.push("truncated_tail");
   if (windowIndex.integrity.invalidRecordsSkipped > 0) reasons.push("corrupt_records");
@@ -314,6 +402,10 @@ export function evaluateReplayOrderflowEvidence(input: {
   readonly oracleTouchSelectors?: ReadonlySet<string>;
   readonly victimHashOverride?: string | null;
   readonly targetBlockOverride?: number | null;
+  readonly expectedParentBlockHash?: string | null;
+  readonly expectedTargetBlockHash?: string | null;
+  readonly expectedRunId?: string | null;
+  readonly requireBlockSeal?: boolean;
 }): ReplayOrderflowVisibilitySummary | null {
   const rec = input.triageRecord;
   if (!rec && !input.victimHashOverride) return null;
@@ -331,7 +423,13 @@ export function evaluateReplayOrderflowEvidence(input: {
 
   if (rec?.strategyKind === "BLOCKSCAN" && !input.victimHashOverride) {
     const parentHead = winIdx?.headByBlock.get(targetBlk - 1);
-    const gapReason = winIdx ? resolveStructuralGapReason(winIdx, targetBlk) : null;
+    const gapReason = winIdx
+      ? resolveStructuralGapReason(winIdx, targetBlk, {
+          expectedParentBlockHash: input.expectedParentBlockHash,
+          expectedTargetBlockHash: input.expectedTargetBlockHash,
+          requireBlockSeal: input.requireBlockSeal,
+        })
+      : null;
     const incomplete = gapReason !== null;
     const status: ReplayOrderflowVisibilityStatus = parentHead
       ? "TOP_OF_BLOCK_CANONICAL"
@@ -363,6 +461,10 @@ export function evaluateReplayOrderflowEvidence(input: {
     verifiedStateDiffAddresses: keys.verifiedStateDiffAddresses,
     coincidentalStateDiffClueAddresses: keys.coincidentalStateDiffClueAddresses,
     isPropAmmCandidate: keys.isPropAmmCandidate,
+    ...(input.expectedParentBlockHash ? { expectedParentBlockHash: input.expectedParentBlockHash } : {}),
+    ...(input.expectedTargetBlockHash ? { expectedTargetBlockHash: input.expectedTargetBlockHash } : {}),
+    ...(input.expectedRunId ? { expectedRunId: input.expectedRunId } : {}),
+    ...(input.requireBlockSeal ? { requireBlockSeal: true } : {}),
   } as const;
 
   const tbUnavailableReason =
