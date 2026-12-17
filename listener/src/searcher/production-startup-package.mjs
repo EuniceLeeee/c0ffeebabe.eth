@@ -58,6 +58,211 @@ export const PRODUCTION_SQL_CLAIM_RUNTIME_INPUT_FILES = Object.freeze([
   "claim-manifest.json",
 ]);
 
+/**
+ * Single canonical Release / Ready artifact layout contract shared by:
+ *   1. Release packager (`scripts/package-manual-live-release.mjs`)
+ *   2. Read-only snapshot exporter parity check (`scripts/export-live-readonly-snapshot.mjs`)
+ *   3. `--live-run` Ready stager (`listener/src/searcher/live-run-victim-selector.ts`)
+ *   4. Isolated Ready importer (`listener/src/searcher/runtime/sql-ready-builder.ts`)
+ *   5. Historical replay loader (`listener/src/searcher/live-dryrun-replay-cli.ts`)
+ */
+export const PRODUCTION_RELEASE_ARTIFACT_SPECS = Object.freeze({
+  runtimeInputDirRel: "runtime-input",
+  acceptanceDirRel: "acceptance",
+  touchBindingsFileName: "edge-touch-bindings.ndjson.gz",
+  claimTouchBindingsFileName: "claim-touch-bindings.ndjson.gz",
+  claimBindingsFileName: "claim-bindings.json",
+  acceptanceReceiptFileName: "protocol-acceptance-receipt.json",
+  companionArtifacts: Object.freeze([
+    Object.freeze({
+      id: "edgeTouchBindings",
+      readyFileName: "edge-touch-bindings.ndjson.gz",
+      releaseRelPath: "acceptance/tables/touch-bindings/edge-touch-bindings.ndjson.gz",
+      acceptanceRelPath: "tables/touch-bindings/edge-touch-bindings.ndjson.gz",
+      receiptField: "touchBindings",
+      requiredWhenDeclaredInReceipt: true,
+    }),
+    Object.freeze({
+      id: "claimTouchBindings",
+      readyFileName: "claim-touch-bindings.ndjson.gz",
+      releaseRelPath: "acceptance/tables/touch-bindings/claim-touch-bindings.ndjson.gz",
+      acceptanceRelPath: "tables/touch-bindings/claim-touch-bindings.ndjson.gz",
+      receiptField: "claimTouchBindings",
+      requiredWhenDeclaredInReceipt: true,
+    }),
+    Object.freeze({
+      id: "claimBindings",
+      readyFileName: "claim-bindings.json",
+      releaseRelPath: "acceptance/claim-bindings.json",
+      acceptanceRelPath: "claim-bindings.json",
+      receiptField: "claimBindings",
+      requiredWhenDeclaredInReceipt: false,
+    }),
+    Object.freeze({
+      id: "acceptanceReceipt",
+      readyFileName: "protocol-acceptance-receipt.json",
+      releaseRelPath: "acceptance/protocol-acceptance-receipt.json",
+      acceptanceRelPath: "protocol-acceptance-receipt.json",
+      receiptField: null,
+      requiredWhenDeclaredInReceipt: false,
+    }),
+  ]),
+});
+
+/**
+ * Canonical ordered list of non-secret Release artifacts staged into a flat Ready directory
+ * (runtime-input tables + acceptance companion tables & receipt).
+ */
+export function listReleaseStagingSpecs() {
+  const out = [];
+  for (const name of PRODUCTION_SQL_RUNTIME_INPUT_FILES) {
+    out.push(
+      Object.freeze({
+        stagedName: name,
+        releaseRelPath: `${PRODUCTION_RELEASE_ARTIFACT_SPECS.runtimeInputDirRel}/${name}`,
+        required: true,
+      }),
+    );
+  }
+  for (const name of PRODUCTION_SQL_CLAIM_RUNTIME_INPUT_FILES) {
+    out.push(
+      Object.freeze({
+        stagedName: name,
+        releaseRelPath: `${PRODUCTION_RELEASE_ARTIFACT_SPECS.runtimeInputDirRel}/${name}`,
+        required: false,
+      }),
+    );
+  }
+  for (const comp of PRODUCTION_RELEASE_ARTIFACT_SPECS.companionArtifacts) {
+    out.push(
+      Object.freeze({
+        stagedName: comp.readyFileName,
+        releaseRelPath: comp.releaseRelPath,
+        required: false,
+      }),
+    );
+  }
+  return Object.freeze(out);
+}
+
+function readOptionalReceiptSummary(receiptPath) {
+  if (!receiptPath || !existsSync(receiptPath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(receiptPath, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const normSha = (entry) =>
+      entry &&
+      typeof entry === "object" &&
+      typeof entry.sha256 === "string" &&
+      /^[a-f0-9]{64}$/i.test(entry.sha256)
+        ? entry.sha256.toLowerCase()
+        : null;
+    return {
+      touchBindingsSha256: normSha(parsed.touchBindings),
+      touchBindingsDeclared: Boolean(parsed.touchBindings && typeof parsed.touchBindings === "object"),
+      claimTouchBindingsSha256: normSha(parsed.claimTouchBindings),
+      claimTouchBindingsDeclared: Boolean(
+        parsed.claimTouchBindings && typeof parsed.claimTouchBindings === "object",
+      ),
+      claimBindingsSha256: normSha(parsed.claimBindings),
+      claimBindingsDeclared: Boolean(parsed.claimBindings && typeof parsed.claimBindings === "object"),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Single canonical locator for companion acceptance artifacts (`edge-touch-bindings.ndjson.gz`,
+ * `claim-touch-bindings.ndjson.gz`, `claim-bindings.json`, `protocol-acceptance-receipt.json`)
+ * across staged Ready dirs, unpacked snapshots, sealed releases, and acceptance table trees.
+ * Explicitly flags `touchBindingsExpectedButMissing` when the receipt declares a touch table
+ * that cannot be located on disk so replay never degrades silently.
+ */
+export function resolveReadyCompanionArtifacts(input) {
+  const readyDir = input?.readyDir ? resolve(input.readyDir) : null;
+  const releaseDir = input?.releaseDir ? resolve(input.releaseDir) : null;
+  const acceptanceDir = input?.acceptanceDir ? resolve(input.acceptanceDir) : null;
+  const explicitReceiptPath = input?.receiptPath ? resolve(input.receiptPath) : null;
+
+  const firstExistingFile = (candidates) => {
+    const seen = new Set();
+    for (const raw of candidates) {
+      if (!raw) continue;
+      const abs = resolve(raw);
+      if (seen.has(abs)) continue;
+      seen.add(abs);
+      try {
+        if (existsSync(abs) && lstatSync(abs).isFile()) return abs;
+      } catch {
+        // Unreadable/root-owned sibling path; continue to next canonical candidate.
+      }
+    }
+    return null;
+  };
+
+  const parentOfReady = readyDir ? dirname(readyDir) : null;
+  const grandParentOfReady = parentOfReady ? dirname(parentOfReady) : null;
+
+  const locateCompanion = (spec, extraCandidates = []) =>
+    firstExistingFile([
+      ...extraCandidates,
+      readyDir ? join(readyDir, spec.readyFileName) : null,
+      acceptanceDir ? join(acceptanceDir, spec.acceptanceRelPath) : null,
+      acceptanceDir ? join(acceptanceDir, spec.readyFileName) : null,
+      releaseDir ? join(releaseDir, spec.releaseRelPath) : null,
+      parentOfReady ? join(parentOfReady, spec.releaseRelPath) : null,
+      parentOfReady ? join(parentOfReady, spec.acceptanceRelPath) : null,
+      parentOfReady && spec.id === "edgeTouchBindings"
+        ? join(parentOfReady, "touch-bindings", spec.readyFileName)
+        : null,
+      parentOfReady && spec.id === "claimTouchBindings"
+        ? join(parentOfReady, "touch-bindings", spec.readyFileName)
+        : null,
+      parentOfReady && spec.id === "claimBindings"
+        ? join(parentOfReady, "claim-bindings", spec.readyFileName)
+        : null,
+      parentOfReady && spec.id === "acceptanceReceipt"
+        ? join(parentOfReady, spec.readyFileName)
+        : null,
+      grandParentOfReady && (spec.id === "edgeTouchBindings" || spec.id === "claimTouchBindings")
+        ? join(grandParentOfReady, "touch-bindings", spec.readyFileName)
+        : null,
+      grandParentOfReady && spec.id === "acceptanceReceipt"
+        ? join(grandParentOfReady, spec.readyFileName)
+        : null,
+    ]);
+
+  const byId = Object.fromEntries(
+    PRODUCTION_RELEASE_ARTIFACT_SPECS.companionArtifacts.map((spec) => [spec.id, spec]),
+  );
+
+  const receiptPath = locateCompanion(byId.acceptanceReceipt, [explicitReceiptPath]);
+  const receiptMeta = readOptionalReceiptSummary(receiptPath);
+  const edgeTouchBindingsPath = locateCompanion(byId.edgeTouchBindings);
+  const claimTouchBindingsPath = locateCompanion(byId.claimTouchBindings);
+  const claimBindingsPath = locateCompanion(byId.claimBindings);
+
+  const receiptDeclaresTouchBindings = Boolean(receiptMeta?.touchBindingsDeclared);
+  const receiptDeclaresClaimTouchBindings = Boolean(receiptMeta?.claimTouchBindingsDeclared);
+
+  return Object.freeze({
+    receiptPath,
+    edgeTouchBindingsPath,
+    claimTouchBindingsPath,
+    claimBindingsPath,
+    expectedTouchBindingsSha256: receiptMeta?.touchBindingsSha256 ?? null,
+    expectedClaimTouchBindingsSha256: receiptMeta?.claimTouchBindingsSha256 ?? null,
+    expectedClaimBindingsSha256: receiptMeta?.claimBindingsSha256 ?? null,
+    receiptDeclaresTouchBindings,
+    receiptDeclaresClaimTouchBindings,
+    touchBindingsExpectedButMissing:
+      receiptDeclaresTouchBindings && edgeTouchBindingsPath === null,
+    claimTouchBindingsExpectedButMissing:
+      receiptDeclaresClaimTouchBindings && claimTouchBindingsPath === null,
+  });
+}
+
 export const PRODUCTION_LIVE_STRATEGIES = Object.freeze([
   "blockscan",
   "backrun",

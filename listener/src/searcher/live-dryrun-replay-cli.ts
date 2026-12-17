@@ -38,6 +38,7 @@ import {
   parseDisabledSelectors,
   resolveContinuationPinnedDiscoveryToBlock,
   resolveDisabledSelectorEnvOverrides,
+  resolveReadyCompanionArtifacts,
   resolveSealedPackageFamilyActivation,
 } from "./production-startup-package.mjs";
 import { DEFAULT_PROTOCOL_ACCEPTANCE_ROOT } from "./protocol-acceptance-guard-core.mjs";
@@ -55,7 +56,9 @@ import {
 import {
   buildValidatedReplayAnalysisReport,
   evaluateReplayOrderflowEvidence,
+  loadReadyTouchBindingsWithContract,
   summarizeStateStreamShadowClues,
+  type ReadyTouchBindingsLoadOutcome,
   type ReplayOrderflowVisibilityStatus,
   type ReplayOrderflowVisibilitySummary,
   type StateStreamShadowBlockSummary,
@@ -2003,31 +2006,29 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       return idx;
     };
 
-    const { loadVerifiedTouchBindingsTableSync } = await import("./parquet-edge-touch-bindings.js");
-    const touchBindingsCache = new Map<
-      string,
-      import("./parquet-edge-touch-bindings.js").LoadedTouchBindingsTable | null
-    >();
+    const touchBindingsCache = new Map<string, ReadyTouchBindingsLoadOutcome>();
     const loadTouchBindingsForPkg = (
       pkg: ReadyPoolEntry | null | undefined,
-    ): import("./parquet-edge-touch-bindings.js").LoadedTouchBindingsTable | null => {
+    ): ReadyTouchBindingsLoadOutcome | null => {
       const readyDir = pkg?.readyDir ? resolve(pkg.readyDir) : null;
       if (!readyDir) return null;
-      if (touchBindingsCache.has(readyDir)) return touchBindingsCache.get(readyDir) ?? null;
-      const tbPath = join(readyDir, "edge-touch-bindings.ndjson.gz");
-      if (!existsSync(tbPath)) {
-        touchBindingsCache.set(readyDir, null);
-        return null;
+      const cacheKey = `${readyDir}|${pkg?.releaseDir ?? ""}|${pkg?.acceptanceDir ?? ""}`;
+      const cached = touchBindingsCache.get(cacheKey);
+      if (cached) return cached;
+      const outcome = loadReadyTouchBindingsWithContract({
+        readyDir,
+        releaseDir: pkg?.releaseDir ?? null,
+        acceptanceDir: pkg?.acceptanceDir ?? null,
+        inputPath: pkg?.inputPath ?? null,
+        strictProduction: batchReplayMode === "production",
+      });
+      if (outcome.unavailableReason) {
+        console.warn(
+          `[searcher/replay-live] warn: touch-bindings unavailable for readyDir=${readyDir} (${outcome.unavailableReason}); marking state-stream evidence incomplete instead of silent NOT_SEEN`,
+        );
       }
-      try {
-        const loaded = loadVerifiedTouchBindingsTableSync(tbPath);
-        touchBindingsCache.set(readyDir, loaded);
-        return loaded;
-      } catch (err) {
-        if (batchReplayMode === "production") throw err;
-        touchBindingsCache.set(readyDir, null);
-        return null;
-      }
+      touchBindingsCache.set(cacheKey, outcome);
+      return outcome;
     };
 
     const evaluateOrderflowVisibility = (
@@ -2035,14 +2036,17 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       pkg: ReadyPoolEntry | null | undefined,
       victimHashOverride?: string | null,
       targetBlockOverride?: number | null,
-    ): ReplayOrderflowVisibilitySummary | null =>
-      evaluateReplayOrderflowEvidence({
+    ): ReplayOrderflowVisibilitySummary | null => {
+      const tbOutcome = loadTouchBindingsForPkg(pkg);
+      return evaluateReplayOrderflowEvidence({
         triageRecord: rec,
         windowIndex: loadOrderflowIndexForPkg(pkg) ?? liveRunOrderflowIndex,
-        touchBindings: loadTouchBindingsForPkg(pkg),
+        touchBindings: tbOutcome?.table ?? null,
+        touchBindingsUnavailableReason: tbOutcome?.unavailableReason ?? null,
         victimHashOverride,
         targetBlockOverride,
       });
+    };
 
     const buildObservedReplayColumn = (input: {
       readonly strategyKind: CompetitorTriageRecord["strategyKind"] | null;
@@ -2448,6 +2452,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
                 inputPath: verified.inputPath,
                 fromBlock: verified.fromBlock,
                 toBlock: verified.toBlock,
+                releaseDir: staged.releaseDir,
+                acceptanceDir: staged.acceptanceDir,
               },
               releaseDir: staged.releaseDir,
               edgeRows: verified.edgeRows,
@@ -2456,7 +2462,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
             console.log(
               `[searcher/replay-live] phase=live-run-ready-staged releaseDir=${staged.releaseDir} ` +
                 `readyDir=${verified.readyDir} fromBlock=${verified.fromBlock} toBlock=${verified.toBlock} ` +
-                `rows=${verified.edgeRows} reusedCache=${staged.reusedCache}`,
+                `rows=${verified.edgeRows} reusedCache=${staged.reusedCache} ` +
+                `edgeTouchBindings=${staged.edgeTouchBindingsPath ? "present" : staged.touchBindingsExpectedButMissing ? "EXPECTED_MISSING" : "absent"}`,
             );
           }
         } catch (stageErr) {
@@ -4372,40 +4379,22 @@ async function main(): Promise<void> {
 
   process.env.SEARCHER_SQL_LIVE_INPUT_PATH = readyRef.inputPath;
   process.env.SEARCHER_SQL_LIVE_INPUT_SHA256 = readyRef.inputSha256;
-  const resolveSealedReceiptDoc = (): {
-    touchBindings?: { sha256?: string };
-    claimBindings?: { sha256?: string };
-    claimTouchBindings?: { sha256?: string };
-  } | null => {
-    const candidates = [
-      process.env.SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH?.trim() || "",
-      join(readyRef.readyDir, "protocol-acceptance-receipt.json"),
-      join(dirname(readyRef.readyDir), "acceptance", "protocol-acceptance-receipt.json"),
-      join(dirname(readyRef.readyDir), "protocol-acceptance-receipt.json"),
-    ].filter((p) => p.length > 0);
-    for (const p of candidates) {
-      if (existsSync(p)) {
-        try {
-          return JSON.parse(readFileSync(p, "utf8")) as {
-            touchBindings?: { sha256?: string };
-            claimBindings?: { sha256?: string };
-            claimTouchBindings?: { sha256?: string };
-          };
-        } catch {
-          return null;
-        }
-      }
-    }
-    return null;
-  };
-  const sealedReceiptDoc = resolveSealedReceiptDoc();
-  const importedTouchBindingsPath = join(readyRef.readyDir, "edge-touch-bindings.ndjson.gz");
-  if (existsSync(importedTouchBindingsPath)) {
+  const companionArtifacts = resolveReadyCompanionArtifacts({
+    readyDir: readyRef.readyDir,
+    receiptPath: process.env.SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH?.trim() || null,
+  });
+  if (replayMode === "production" && companionArtifacts.touchBindingsExpectedButMissing) {
+    throw new Error(
+      `--replay-mode=production: acceptance receipt (${companionArtifacts.receiptPath}) declares edge-touch-bindings.ndjson.gz but artifact is missing from ${readyRef.readyDir}`,
+    );
+  }
+  const importedTouchBindingsPath = companionArtifacts.edgeTouchBindingsPath;
+  if (importedTouchBindingsPath) {
     const actualTbSha = createHash("sha256")
       .update(readFileSync(importedTouchBindingsPath))
       .digest("hex");
     const sealedTbSha =
-      sealedReceiptDoc?.touchBindings?.sha256?.toLowerCase() ??
+      companionArtifacts.expectedTouchBindingsSha256 ??
       process.env.SEARCHER_TOUCH_BINDINGS_SHA256?.trim().toLowerCase() ??
       null;
     if (replayMode === "production") {
@@ -4427,13 +4416,13 @@ async function main(): Promise<void> {
     delete process.env.SEARCHER_TOUCH_BINDINGS_PATH;
     delete process.env.SEARCHER_TOUCH_BINDINGS_SHA256;
   }
-  const importedClaimBindingsPath = join(readyRef.readyDir, "claim-bindings.json");
-  if (existsSync(importedClaimBindingsPath)) {
+  const importedClaimBindingsPath = companionArtifacts.claimBindingsPath;
+  if (importedClaimBindingsPath) {
     const actualCbSha = createHash("sha256")
       .update(readFileSync(importedClaimBindingsPath))
       .digest("hex");
     const sealedCbSha =
-      sealedReceiptDoc?.claimBindings?.sha256?.toLowerCase() ??
+      companionArtifacts.expectedClaimBindingsSha256 ??
       process.env.SEARCHER_CLAIM_BINDINGS_SHA256?.trim().toLowerCase() ??
       null;
     if (replayMode === "production" && sealedCbSha) {
@@ -4441,13 +4430,18 @@ async function main(): Promise<void> {
     }
     process.env.SEARCHER_CLAIM_BINDINGS_PATH = importedClaimBindingsPath;
     process.env.SEARCHER_CLAIM_BINDINGS_SHA256 = sealedCbSha ?? actualCbSha;
-    const importedClaimTouchPath = join(readyRef.readyDir, "claim-touch-bindings.ndjson.gz");
-    if (existsSync(importedClaimTouchPath)) {
+    if (replayMode === "production" && companionArtifacts.claimTouchBindingsExpectedButMissing) {
+      throw new Error(
+        `--replay-mode=production: acceptance receipt (${companionArtifacts.receiptPath}) declares claim-touch-bindings.ndjson.gz but artifact is missing from ${readyRef.readyDir}`,
+      );
+    }
+    const importedClaimTouchPath = companionArtifacts.claimTouchBindingsPath;
+    if (importedClaimTouchPath) {
       const actualCtbSha = createHash("sha256")
         .update(readFileSync(importedClaimTouchPath))
         .digest("hex");
       const sealedCtbSha =
-        sealedReceiptDoc?.claimTouchBindings?.sha256?.toLowerCase() ??
+        companionArtifacts.expectedClaimTouchBindingsSha256 ??
         process.env.SEARCHER_CLAIM_TOUCH_BINDINGS_SHA256?.trim().toLowerCase() ??
         null;
       if (replayMode === "production") {

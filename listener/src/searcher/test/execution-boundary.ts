@@ -303,7 +303,22 @@ export function executionBoundaryViolations(file: string, text: string): string[
       "resolveRuntimeCodeRoot",
       "negotiateReleaseCliArgs",
       "evaluateReplayOrderflowEvidence",
+      "loadReadyTouchBindingsWithContract",
+      "resolveReadyCompanionArtifacts",
       "buildValidatedReplayAnalysisReport",
+    ],
+    "live-run-victim-selector.ts": [
+      "listReleaseStagingSpecs",
+      "resolveReadyCompanionArtifacts",
+    ],
+    "runtime/sql-ready-builder.ts": [
+      "resolveReadyCompanionArtifacts",
+    ],
+    "runtime/live-snapshot-client.ts": [
+      "resolveReadyCompanionArtifacts",
+    ],
+    "orderflow/orderflow-evidence.ts": [
+      "resolveReadyCompanionArtifacts",
     ],
     "blockscan-at-block-cli.ts": ["createExecutionCore", "blockScan", "maybeSubmitBlockScanAtomic"],
     "runtime/backrun-victim-runtime.ts": ["createSimulator", "openExecutionLegSession"],

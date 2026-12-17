@@ -27,6 +27,10 @@ import {
   mergeSelectorTxCounts,
 } from "../sql-incremental-window-cli.js";
 import { loadVerifiedTouchBindingsTableSync } from "../parquet-edge-touch-bindings.js";
+import {
+  PRODUCTION_RELEASE_ARTIFACT_SPECS,
+  resolveReadyCompanionArtifacts,
+} from "../production-startup-package.mjs";
 import { sealSqlLiveInput } from "../sql-live-input-cli.js";
 import { assertReadyInputContainedInRoot } from "../sql-live-intake.js";
 import { loadLiveSqlTables } from "../sql-live-tables.js";
@@ -45,6 +49,7 @@ export interface ReadyPoolEntry {
   readonly fromBlock: number;
   readonly toBlock: number;
   readonly seedStateDir?: string;
+  readonly releaseDir?: string | null;
   readonly acceptanceDir?: string | null;
   readonly orderflowWindowPath?: string | null;
 }
@@ -595,21 +600,27 @@ export async function importReadyPackageToIsolatedDir(
     await chmod(destClaimFilePath, 0o444);
   }
 
-  // Copy verified sibling touch-bindings for isolated non-enforced dry-run/replay packages.
+  // Copy verified companion acceptance artifacts using the shared Release/Ready artifact contract.
   // Live/enforce mode never trusts an unpinned sibling file without env or receipt SHA.
-  const candidateTouchDirs = [
-    dirname(sourceInputPath),
-    dirname(srcEdgePath),
-    join(dirname(dirname(sourceInputPath)), "touch-bindings"),
-    join(dirname(dirname(dirname(sourceInputPath))), "touch-bindings"),
-  ];
-  const seenCandidateTouchDirs = new Set<string>();
+  const companionArtifacts = resolveReadyCompanionArtifacts({
+    readyDir: dirname(sourceInputPath),
+    releaseDir: dirname(dirname(sourceInputPath)),
+  });
+  if (companionArtifacts.receiptPath) {
+    const destReceiptPath = join(destDir, PRODUCTION_RELEASE_ARTIFACT_SPECS.acceptanceReceiptFileName);
+    await copyFile(companionArtifacts.receiptPath, destReceiptPath, constants.COPYFILE_EXCL);
+    await chmod(destReceiptPath, 0o444);
+  }
+  const candidateTouchPaths = [
+    companionArtifacts.edgeTouchBindingsPath,
+    join(dirname(srcEdgePath), PRODUCTION_RELEASE_ARTIFACT_SPECS.touchBindingsFileName),
+  ].filter((p): p is string => Boolean(p));
+  const seenCandidateTouchPaths = new Set<string>();
   let copiedTouchBindings = false;
-  for (const candidateTouchDir of candidateTouchDirs) {
-    const resolvedDir = resolve(candidateTouchDir);
-    if (seenCandidateTouchDirs.has(resolvedDir)) continue;
-    seenCandidateTouchDirs.add(resolvedDir);
-    const srcTouchBindingsPath = join(resolvedDir, "edge-touch-bindings.ndjson.gz");
+  for (const rawTouchPath of candidateTouchPaths) {
+    const srcTouchBindingsPath = resolve(rawTouchPath);
+    if (seenCandidateTouchPaths.has(srcTouchBindingsPath)) continue;
+    seenCandidateTouchPaths.add(srcTouchBindingsPath);
     if (existsSync(srcTouchBindingsPath) && statSync(srcTouchBindingsPath).isFile()) {
       try {
         loadVerifiedTouchBindingsTableSync(srcTouchBindingsPath, input.touchBindingsSha256, {
@@ -619,7 +630,7 @@ export async function importReadyPackageToIsolatedDir(
         if (input.touchBindingsSha256 !== undefined) throw err;
         continue;
       }
-      const destTouchBindingsPath = join(destDir, "edge-touch-bindings.ndjson.gz");
+      const destTouchBindingsPath = join(destDir, PRODUCTION_RELEASE_ARTIFACT_SPECS.touchBindingsFileName);
       await copyFile(
         srcTouchBindingsPath,
         destTouchBindingsPath,
@@ -631,26 +642,22 @@ export async function importReadyPackageToIsolatedDir(
     }
   }
   if (input.touchBindingsSha256 !== undefined && !copiedTouchBindings) {
-    throw new Error(`Required edge-touch-bindings.ndjson.gz (${input.touchBindingsSha256}) not found`);
+    throw new Error(`Required ${PRODUCTION_RELEASE_ARTIFACT_SPECS.touchBindingsFileName} (${input.touchBindingsSha256}) not found`);
   }
 
   // Copy verified optional sibling Claim bindings + Claim touch-bindings when v3 claims are present.
   // Never copy orphaned claim-touch-bindings without a verified matching claim-bindings store.
   if (isV3 && loadedSource.claimTableSha256 && srcClaimFilePath) {
-    const candidateClaimBindingsDirs = [
-      dirname(sourceInputPath),
-      dirname(srcClaimFilePath),
-      join(dirname(dirname(sourceInputPath)), "acceptance"),
-      join(dirname(dirname(sourceInputPath)), "claim-bindings"),
-      dirname(dirname(dirname(dirname(sourceInputPath)))),
-    ];
-    const seenClaimBindingsDirs = new Set<string>();
+    const candidateClaimBindingsPaths = [
+      companionArtifacts.claimBindingsPath,
+      join(dirname(srcClaimFilePath), PRODUCTION_RELEASE_ARTIFACT_SPECS.claimBindingsFileName),
+    ].filter((p): p is string => Boolean(p));
+    const seenClaimBindingsPaths = new Set<string>();
     let copiedClaimBindingsSha256: string | undefined;
-    for (const candidateDir of candidateClaimBindingsDirs) {
-      const resolvedDir = resolve(candidateDir);
-      if (seenClaimBindingsDirs.has(resolvedDir)) continue;
-      seenClaimBindingsDirs.add(resolvedDir);
-      const srcClaimBindingsPath = join(resolvedDir, "claim-bindings.json");
+    for (const rawClaimPath of candidateClaimBindingsPaths) {
+      const srcClaimBindingsPath = resolve(rawClaimPath);
+      if (seenClaimBindingsPaths.has(srcClaimBindingsPath)) continue;
+      seenClaimBindingsPaths.add(srcClaimBindingsPath);
       if (existsSync(srcClaimBindingsPath) && statSync(srcClaimBindingsPath).isFile()) {
         let verifiedStore: ReturnType<typeof loadVerifiedClaimBindingStoreSync>;
         try {
@@ -663,7 +670,7 @@ export async function importReadyPackageToIsolatedDir(
           if (input.claimBindingsSha256 !== undefined) throw err;
           continue;
         }
-        const destClaimBindingsPath = join(destDir, "claim-bindings.json");
+        const destClaimBindingsPath = join(destDir, PRODUCTION_RELEASE_ARTIFACT_SPECS.claimBindingsFileName);
         await copyFile(srcClaimBindingsPath, destClaimBindingsPath, constants.COPYFILE_EXCL);
         await chmod(destClaimBindingsPath, 0o444);
         copiedClaimBindingsSha256 = verifiedStore.sha256;
@@ -671,24 +678,20 @@ export async function importReadyPackageToIsolatedDir(
       }
     }
     if (input.claimBindingsSha256 !== undefined && copiedClaimBindingsSha256 === undefined) {
-      throw new Error(`Required claim-bindings.json (${input.claimBindingsSha256}) not found`);
+      throw new Error(`Required ${PRODUCTION_RELEASE_ARTIFACT_SPECS.claimBindingsFileName} (${input.claimBindingsSha256}) not found`);
     }
 
     if (copiedClaimBindingsSha256 !== undefined) {
-      const candidateClaimTouchDirs = [
-        dirname(sourceInputPath),
-        dirname(srcClaimFilePath),
-        join(dirname(dirname(sourceInputPath)), "touch-bindings"),
-        join(dirname(dirname(dirname(sourceInputPath))), "touch-bindings"),
-        join(dirname(dirname(sourceInputPath)), "acceptance", "tables", "touch-bindings"),
-      ];
-      const seenClaimTouchDirs = new Set<string>();
+      const candidateClaimTouchPaths = [
+        companionArtifacts.claimTouchBindingsPath,
+        join(dirname(srcClaimFilePath), PRODUCTION_RELEASE_ARTIFACT_SPECS.claimTouchBindingsFileName),
+      ].filter((p): p is string => Boolean(p));
+      const seenClaimTouchPaths = new Set<string>();
       let copiedClaimTouch = false;
-      for (const candidateDir of candidateClaimTouchDirs) {
-        const resolvedDir = resolve(candidateDir);
-        if (seenClaimTouchDirs.has(resolvedDir)) continue;
-        seenClaimTouchDirs.add(resolvedDir);
-        const srcClaimTouchPath = join(resolvedDir, "claim-touch-bindings.ndjson.gz");
+      for (const rawClaimTouchPath of candidateClaimTouchPaths) {
+        const srcClaimTouchPath = resolve(rawClaimTouchPath);
+        if (seenClaimTouchPaths.has(srcClaimTouchPath)) continue;
+        seenClaimTouchPaths.add(srcClaimTouchPath);
         if (existsSync(srcClaimTouchPath) && statSync(srcClaimTouchPath).isFile()) {
           try {
             loadVerifiedClaimTouchBindingsTableSync(
@@ -703,7 +706,7 @@ export async function importReadyPackageToIsolatedDir(
             if (input.claimTouchBindingsSha256 !== undefined) throw err;
             continue;
           }
-          const destClaimTouchPath = join(destDir, "claim-touch-bindings.ndjson.gz");
+          const destClaimTouchPath = join(destDir, PRODUCTION_RELEASE_ARTIFACT_SPECS.claimTouchBindingsFileName);
           await copyFile(srcClaimTouchPath, destClaimTouchPath, constants.COPYFILE_EXCL);
           await chmod(destClaimTouchPath, 0o444);
           copiedClaimTouch = true;
@@ -711,11 +714,11 @@ export async function importReadyPackageToIsolatedDir(
         }
       }
       if (input.claimTouchBindingsSha256 !== undefined && !copiedClaimTouch) {
-        throw new Error(`Required claim-touch-bindings.ndjson.gz (${input.claimTouchBindingsSha256}) not found`);
+        throw new Error(`Required ${PRODUCTION_RELEASE_ARTIFACT_SPECS.claimTouchBindingsFileName} (${input.claimTouchBindingsSha256}) not found`);
       }
     } else if (input.claimTouchBindingsSha256 !== undefined) {
       throw new Error(
-        "Cannot import claim-touch-bindings.ndjson.gz without a verified matching claim-bindings.json",
+        `Cannot import ${PRODUCTION_RELEASE_ARTIFACT_SPECS.claimTouchBindingsFileName} without a verified matching ${PRODUCTION_RELEASE_ARTIFACT_SPECS.claimBindingsFileName}`,
       );
     }
   }

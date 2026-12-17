@@ -1070,11 +1070,13 @@ const CAPABILITY_SEED_FILES = Object.freeze({
   ]),
   evidence: Object.freeze([
     "searcher/production-runtime.ts",
+    "searcher/production-startup-package.mjs",
     "searcher/orderflow/observed-orderflow-journal.ts",
     "searcher/orderflow/orderflow-evidence.ts",
     "searcher/competitor-triage.ts",
     "searcher/live-run-victim-selector.ts",
     "searcher/runtime/live-snapshot-client.ts",
+    "searcher/runtime/sql-ready-builder.ts",
     "searcher/backrun/state-stream-historical-replay.ts",
     "searcher/runtime/builder-state-stream-trigger.ts",
     "searcher/runtime/public-mempool-backrun-trigger.ts",

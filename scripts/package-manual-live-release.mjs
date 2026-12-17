@@ -48,6 +48,7 @@ import {
   PRODUCTION_BOTVM_OWNER,
   PRODUCTION_BOTVM_RUNTIME_BYTES,
   PRODUCTION_MAX_BLOCKS,
+  PRODUCTION_RELEASE_ARTIFACT_SPECS,
   PRODUCTION_SQL_CLAIM_RUNTIME_INPUT_FILES,
   PRODUCTION_SQL_RUNTIME_INPUT_FILES,
   buildSealedLiveSettings,
@@ -463,36 +464,43 @@ export async function packageManualLiveRelease({
   );
 
   // 3. Copy SQL runtime-input files (plus v3 claim instances & manifest when sealed as sql-live-input/v3)
-  mkdirSync(join(stagingRelease, 'runtime-input'), { mode: 0o700 });
+  const runtimeInputDir = join(stagingRelease, PRODUCTION_RELEASE_ARTIFACT_SPECS.runtimeInputDirRel);
+  mkdirSync(runtimeInputDir, { mode: 0o700 });
   for (const name of PRODUCTION_SQL_RUNTIME_INPUT_FILES) {
-    copyFileSync(join(acceptanceRoot, 'tables/edges', name), join(stagingRelease, 'runtime-input', name));
+    copyFileSync(join(acceptanceRoot, 'tables/edges', name), join(runtimeInputDir, name));
   }
   const sqlInputDoc = JSON.parse(
-    readFileSync(join(stagingRelease, 'runtime-input/sql-live-input.json'), 'utf8'),
+    readFileSync(join(runtimeInputDir, 'sql-live-input.json'), 'utf8'),
   );
   if (sqlInputDoc.format === 'sql-live-input/v3') {
     for (const name of PRODUCTION_SQL_CLAIM_RUNTIME_INPUT_FILES) {
-      copyFileSync(join(acceptanceRoot, 'tables/edges', name), join(stagingRelease, 'runtime-input', name));
+      copyFileSync(join(acceptanceRoot, 'tables/edges', name), join(runtimeInputDir, name));
     }
   }
-  const sqlInputSha256 = shaFile(join(stagingRelease, 'runtime-input/sql-live-input.json'));
+  const sqlInputSha256 = shaFile(join(runtimeInputDir, 'sql-live-input.json'));
 
-  // 4. Copy acceptance receipt, program-bindings, claim-bindings, and touch-bindings
-  mkdirSync(join(stagingRelease, 'acceptance'), { mode: 0o700 });
-  const stagedReceiptPath = join(stagingRelease, 'acceptance/protocol-acceptance-receipt.json');
-  copyFileSync(join(acceptanceRoot, 'protocol-acceptance-receipt.json'), stagedReceiptPath);
+  // 4. Copy acceptance receipt, program-bindings, claim-bindings, and touch-bindings via shared artifact contract
+  const companionById = Object.fromEntries(
+    PRODUCTION_RELEASE_ARTIFACT_SPECS.companionArtifacts.map((c) => [c.id, c]),
+  );
+  mkdirSync(join(stagingRelease, PRODUCTION_RELEASE_ARTIFACT_SPECS.acceptanceDirRel), { mode: 0o700 });
+  const stagedReceiptPath = join(stagingRelease, companionById.acceptanceReceipt.releaseRelPath);
+  copyFileSync(
+    join(acceptanceRoot, PRODUCTION_RELEASE_ARTIFACT_SPECS.acceptanceReceiptFileName),
+    stagedReceiptPath,
+  );
   copyTreeFiltered(
     join(acceptanceRoot, 'tables/program-bindings'),
-    join(stagingRelease, 'acceptance/program-bindings'),
+    join(stagingRelease, PRODUCTION_RELEASE_ARTIFACT_SPECS.acceptanceDirRel, 'program-bindings'),
   );
-  const srcClaimBindings = existsSync(join(acceptanceRoot, 'claim-bindings.json'))
-    ? join(acceptanceRoot, 'claim-bindings.json')
-    : join(acceptanceRoot, 'tables/claim-bindings/claim-bindings.json');
+  const srcClaimBindings = existsSync(join(acceptanceRoot, PRODUCTION_RELEASE_ARTIFACT_SPECS.claimBindingsFileName))
+    ? join(acceptanceRoot, PRODUCTION_RELEASE_ARTIFACT_SPECS.claimBindingsFileName)
+    : join(acceptanceRoot, 'tables/claim-bindings', PRODUCTION_RELEASE_ARTIFACT_SPECS.claimBindingsFileName);
   if (existsSync(srcClaimBindings)) {
-    copyFileSync(srcClaimBindings, join(stagingRelease, 'acceptance/claim-bindings.json'));
+    copyFileSync(srcClaimBindings, join(stagingRelease, companionById.claimBindings.releaseRelPath));
   }
-  const srcTouchBindings = join(acceptanceRoot, 'tables/touch-bindings/edge-touch-bindings.ndjson.gz');
-  const srcClaimTouchBindings = join(acceptanceRoot, 'tables/touch-bindings/claim-touch-bindings.ndjson.gz');
+  const srcTouchBindings = join(acceptanceRoot, companionById.edgeTouchBindings.acceptanceRelPath);
+  const srcClaimTouchBindings = join(acceptanceRoot, companionById.claimTouchBindings.acceptanceRelPath);
   const assertStrictV2TouchTable = (filePath, expectedFormat, label) => {
     const gz = readFileSync(filePath);
     const plain = gunzipSync(gz).toString('utf8');
@@ -513,19 +521,22 @@ export async function packageManualLiveRelease({
     }
   };
   if (existsSync(srcTouchBindings) || existsSync(srcClaimTouchBindings)) {
-    mkdirSync(join(stagingRelease, 'acceptance/tables/touch-bindings'), { recursive: true, mode: 0o700 });
+    mkdirSync(
+      dirname(join(stagingRelease, companionById.edgeTouchBindings.releaseRelPath)),
+      { recursive: true, mode: 0o700 },
+    );
     if (existsSync(srcTouchBindings)) {
       assertStrictV2TouchTable(srcTouchBindings, 'parquet-edge-touch-bindings/v2', 'edge-touch-bindings');
       copyFileSync(
         srcTouchBindings,
-        join(stagingRelease, 'acceptance/tables/touch-bindings/edge-touch-bindings.ndjson.gz'),
+        join(stagingRelease, companionById.edgeTouchBindings.releaseRelPath),
       );
     }
     if (existsSync(srcClaimTouchBindings)) {
       assertStrictV2TouchTable(srcClaimTouchBindings, 'claim-touch-bindings/v2', 'claim-touch-bindings');
       copyFileSync(
         srcClaimTouchBindings,
-        join(stagingRelease, 'acceptance/tables/touch-bindings/claim-touch-bindings.ndjson.gz'),
+        join(stagingRelease, companionById.claimTouchBindings.releaseRelPath),
       );
     }
   }

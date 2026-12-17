@@ -961,6 +961,7 @@ export type OrderflowEvidenceGapReason =
   | "corrupt_records"
   | "missing_segment"
   | "io_error"
+  | "touch_bindings_unavailable"
   | "multiple";
 
 export interface StateStreamVisibilityMatch {

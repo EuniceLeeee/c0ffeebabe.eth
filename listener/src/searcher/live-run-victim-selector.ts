@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   accessSync,
   constants as fsConstants,
@@ -13,6 +14,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import {
+  PRODUCTION_RELEASE_ARTIFACT_SPECS,
+  listReleaseStagingSpecs,
+  resolveReadyCompanionArtifacts,
+  type ReleaseStagingSpec,
+} from "./production-startup-package.mjs";
 import {
   parseShadowSubmissionGroupsFromContents,
   type ShadowSubmissionGroup,
@@ -47,14 +54,11 @@ export const LIVE_RUN_VICTIM_SHADOW_SPECS: ReadonlyArray<{
   Object.freeze({ file: "backrun-pamm-overlay-shadow.jsonl", channel: "public-b-pamm" }),
 ]);
 
-export const LIVE_RUN_READY_ALLOWLIST: readonly string[] = Object.freeze([
-  "sql-live-input.json",
-  "fixed-edge-manifest.json",
-  "candidate-instances.ndjson.gz",
-  "funding.json",
-  "claim-manifest.json",
-  "claim-instances.ndjson.gz",
-]);
+export const LIVE_RUN_READY_ALLOWLIST: readonly string[] = Object.freeze(
+  listReleaseStagingSpecs().map((spec) => spec.stagedName),
+);
+
+const STAGED_READY_MANIFEST_FILE = ".staged-manifest-v2.json";
 
 export type LiveRunVictimMode = "bundled" | "seen";
 
@@ -85,6 +89,10 @@ export interface StagedLiveRunReadyInput {
   readonly edgeRows: number;
   readonly edgeSha256: string;
   readonly releaseDir: string;
+  readonly acceptanceDir: string | null;
+  readonly receiptPath: string | null;
+  readonly edgeTouchBindingsPath: string | null;
+  readonly touchBindingsExpectedButMissing: boolean;
   readonly reusedCache: boolean;
   readonly usedSudoReader: boolean;
 }
@@ -426,24 +434,30 @@ print(json.dumps(out))
 `;
 
 const SUDO_STREAM_READY_SCRIPT = `
-import os, struct, sys
-ri_dir = sys.argv[1]
-allowed = {
-    "sql-live-input.json",
-    "fixed-edge-manifest.json",
-    "candidate-instances.ndjson.gz",
-    "funding.json",
-    "claim-manifest.json",
-    "claim-instances.ndjson.gz",
-}
-if os.path.basename(os.path.normpath(ri_dir)) != "runtime-input":
+import json, os, struct, sys
+release_dir = os.path.normpath(sys.argv[1])
+specs = json.loads(sys.argv[2])
+ri_dir = os.path.join(release_dir, "runtime-input")
+if not os.path.isdir(ri_dir):
     sys.exit(2)
 out = sys.stdout.buffer
-for name in sorted(allowed):
-    p = os.path.join(ri_dir, name)
+for spec in specs:
+    name = spec.get("stagedName", "")
+    rel = spec.get("releaseRelPath", "")
+    if not name or not rel or "/" in name or "\\\\" in name or name.startswith("."):
+        continue
+    if os.path.isabs(rel) or ".." in rel.split("/"):
+        continue
+    p = os.path.join(release_dir, rel)
+    if not os.path.isfile(p):
+        p = os.path.join(ri_dir, name)
     if not os.path.isfile(p):
         continue
-    data = open(p, "rb").read()
+    real_p = os.path.realpath(p)
+    real_root = os.path.realpath(release_dir)
+    if real_p != real_root and not real_p.startswith(real_root + os.sep):
+        continue
+    data = open(real_p, "rb").read()
     nb = name.encode("utf-8")
     out.write(struct.pack(">IQ", len(nb), len(data)))
     out.write(nb)
@@ -716,71 +730,19 @@ function readSqlLiveInputMeta(readyDir: string): {
   }
 }
 
-/**
- * Make the exact `runtime-input/` Ready package used by a live run readable for
- * replay triage & execution.
- * - If `runtimeInputDir` is already directly readable, returns it directly (0 copy).
- * - If it lives inside a root-owned sealed release (`0700`), streams ONLY the 6
- *   allowlisted non-secret Ready files via read-only `sudo -n python3` and writes
- *   them as the current user into an immutable content-addressed cache directory
- *   `<stageRootDir>/rel-<edgeSha256[:16]>` so repeat runs reuse both Ready and
- *   companion `live-state/` with zero re-copy.
- */
-export function stageLiveRunReadyInput(input: {
-  readonly runInfo: Pick<ResolvedLiveRunInfo, "releaseDir" | "runtimeInputDir" | "runtimeInputEdgeSha256">;
-  readonly stageRootDir: string;
-}): StagedLiveRunReadyInput | null {
-  const runtimeInputDir = input.runInfo.runtimeInputDir;
-  const releaseDir = input.runInfo.releaseDir;
-  if (!runtimeInputDir || !releaseDir) return null;
-
-  // Fast path: directly readable runtime-input (tests or non-root release dir)
-  const directInput = join(runtimeInputDir, "sql-live-input.json");
-  if (isReadableDirectly(directInput)) {
-    const meta = readSqlLiveInputMeta(runtimeInputDir);
-    if (!meta) return null;
-    return Object.freeze({
-      readyDir: runtimeInputDir,
-      inputPath: meta.inputPath,
-      fromBlock: meta.fromBlock,
-      toBlock: meta.toBlock,
-      edgeRows: meta.edgeRows,
-      edgeSha256: meta.edgeSha256,
-      releaseDir,
-      reusedCache: true,
-      usedSudoReader: false,
-    });
-  }
-
-  const stageRoot = resolve(input.stageRootDir);
-  mkdirSync(stageRoot, { recursive: true, mode: 0o700 });
-
-  const knownSha = input.runInfo.runtimeInputEdgeSha256?.toLowerCase() ?? null;
-  if (knownSha && /^[0-9a-f]{64}$/.test(knownSha)) {
-    const cachedDir = join(stageRoot, `rel-${knownSha.slice(0, 16)}`);
-    const cachedMeta = readSqlLiveInputMeta(cachedDir);
-    if (cachedMeta && cachedMeta.edgeSha256 === knownSha) {
-      return Object.freeze({
-        readyDir: cachedDir,
-        inputPath: cachedMeta.inputPath,
-        fromBlock: cachedMeta.fromBlock,
-        toBlock: cachedMeta.toBlock,
-        edgeRows: cachedMeta.edgeRows,
-        edgeSha256: cachedMeta.edgeSha256,
-        releaseDir,
-        reusedCache: true,
-        usedSudoReader: false,
-      });
-    }
-  }
-
-  // Stream ONLY the 6 allowlisted public Ready files as binary frames from read-only sudo reader.
-  const buf = execFileSync("sudo", ["-n", "python3", "-c", SUDO_STREAM_READY_SCRIPT, runtimeInputDir], {
-    maxBuffer: 256 * 1024 * 1024,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-
-  const allowSet = new Set(LIVE_RUN_READY_ALLOWLIST);
+function streamReleaseArtifactsViaSudo(
+  releaseDir: string,
+  specs: readonly ReleaseStagingSpec[],
+): Map<string, Buffer> {
+  const buf = execFileSync(
+    "sudo",
+    ["-n", "python3", "-c", SUDO_STREAM_READY_SCRIPT, releaseDir, JSON.stringify(specs)],
+    {
+      maxBuffer: 512 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  const allowSet = new Set(specs.map((s) => s.stagedName));
   const files = new Map<string, Buffer>();
   let offset = 0;
   while (offset + 12 <= buf.length) {
@@ -801,6 +763,206 @@ export function stageLiveRunReadyInput(input: {
     }
   }
   assert(offset === buf.length, "Unexpected trailing bytes in live-run Ready stream");
+  return files;
+}
+
+function assertStagedCompanionReceiptDigests(files: ReadonlyMap<string, Buffer>): void {
+  const receiptBuf = files.get(PRODUCTION_RELEASE_ARTIFACT_SPECS.acceptanceReceiptFileName);
+  if (!receiptBuf) return;
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(receiptBuf.toString("utf8")) as Record<string, unknown>;
+  } catch {
+    return;
+  }
+  for (const spec of PRODUCTION_RELEASE_ARTIFACT_SPECS.companionArtifacts) {
+    if (!spec.receiptField) continue;
+    const entry = parsed[spec.receiptField] as { sha256?: unknown } | undefined;
+    const expectedSha =
+      typeof entry?.sha256 === "string" && /^[a-f0-9]{64}$/i.test(entry.sha256)
+        ? entry.sha256.toLowerCase()
+        : null;
+    if (!expectedSha) continue;
+    const payload = files.get(spec.readyFileName);
+    if (!payload) continue;
+    const actualSha = createHash("sha256").update(payload).digest("hex");
+    assert.equal(
+      actualSha,
+      expectedSha,
+      `staged ${spec.readyFileName} SHA-256 mismatch against release acceptance receipt (${actualSha} !== ${expectedSha})`,
+    );
+  }
+}
+
+function hasCurrentStagedManifest(dir: string, edgeSha256: string): boolean {
+  const p = join(dir, STAGED_READY_MANIFEST_FILE);
+  if (!existsSync(p)) return false;
+  try {
+    const doc = JSON.parse(readFileSync(p, "utf8")) as {
+      schemaVersion?: unknown;
+      edgeSha256?: unknown;
+    };
+    return doc.schemaVersion === 2 && doc.edgeSha256 === edgeSha256;
+  } catch {
+    return false;
+  }
+}
+
+function writeStagedManifestAtomic(
+  dir: string,
+  edgeSha256: string,
+  releaseDir: string,
+  stagedNames: readonly string[],
+): void {
+  const manifestPath = join(dir, STAGED_READY_MANIFEST_FILE);
+  const tmpPath = `${manifestPath}.tmp-${process.pid}-${Date.now()}`;
+  writeFileSync(
+    tmpPath,
+    JSON.stringify(
+      {
+        schemaVersion: 2,
+        edgeSha256,
+        releaseDir,
+        stagedArtifacts: [...stagedNames].sort(),
+      },
+      null,
+      2,
+    ) + "\n",
+    { mode: 0o600 },
+  );
+  renameSync(tmpPath, manifestPath);
+}
+
+/**
+ * Make the exact sealed release Ready + companion acceptance artifacts used by a live run
+ * readable for replay triage & execution, driven strictly by the shared
+ * `PRODUCTION_RELEASE_ARTIFACT_SPECS` contract.
+ * - If `runtimeInputDir` is already directly readable, resolves companion artifacts in-place (0 copy).
+ * - If it lives inside a root-owned sealed release (`0700`), streams all allowlisted non-secret
+ *   Ready + companion artifacts (`runtime-input/*`, `edge-touch-bindings.ndjson.gz`,
+ *   `claim-touch-bindings.ndjson.gz`, `claim-bindings.json`, `protocol-acceptance-receipt.json`)
+ *   into an immutable content-addressed cache `<stageRootDir>/rel-<edgeSha256[:16]>` and upgrades
+ *   pre-v2 cache directories missing companion artifacts automatically.
+ */
+export function stageLiveRunReadyInput(input: {
+  readonly runInfo: Pick<ResolvedLiveRunInfo, "releaseDir" | "runtimeInputDir" | "runtimeInputEdgeSha256">;
+  readonly stageRootDir: string;
+  /** Optional seam for deterministic unit testing of root-owned release streaming & cache upgrade. */
+  readonly streamFromRelease?: (
+    releaseDir: string,
+    specs: readonly ReleaseStagingSpec[],
+  ) => ReadonlyMap<string, Buffer>;
+}): StagedLiveRunReadyInput | null {
+  const runtimeInputDir = input.runInfo.runtimeInputDir;
+  const releaseDir = input.runInfo.releaseDir;
+  if (!runtimeInputDir || !releaseDir) return null;
+
+  const specs = listReleaseStagingSpecs();
+  const directAcceptanceCandidate = join(releaseDir, PRODUCTION_RELEASE_ARTIFACT_SPECS.acceptanceDirRel);
+  const readableAcceptanceDir = isReadableDirectly(directAcceptanceCandidate)
+    ? directAcceptanceCandidate
+    : null;
+
+  // Fast path: directly readable runtime-input (tests or non-root release dir)
+  const directInput = join(runtimeInputDir, "sql-live-input.json");
+  if (!input.streamFromRelease && isReadableDirectly(directInput)) {
+    const meta = readSqlLiveInputMeta(runtimeInputDir);
+    if (!meta) return null;
+    const artifacts = resolveReadyCompanionArtifacts({
+      readyDir: runtimeInputDir,
+      releaseDir,
+      acceptanceDir: readableAcceptanceDir,
+    });
+    return Object.freeze({
+      readyDir: runtimeInputDir,
+      inputPath: meta.inputPath,
+      fromBlock: meta.fromBlock,
+      toBlock: meta.toBlock,
+      edgeRows: meta.edgeRows,
+      edgeSha256: meta.edgeSha256,
+      releaseDir,
+      acceptanceDir: readableAcceptanceDir,
+      receiptPath: artifacts.receiptPath,
+      edgeTouchBindingsPath: artifacts.edgeTouchBindingsPath,
+      touchBindingsExpectedButMissing: artifacts.touchBindingsExpectedButMissing,
+      reusedCache: true,
+      usedSudoReader: false,
+    });
+  }
+
+  const stageRoot = resolve(input.stageRootDir);
+  mkdirSync(stageRoot, { recursive: true, mode: 0o700 });
+
+  const knownSha = input.runInfo.runtimeInputEdgeSha256?.toLowerCase() ?? null;
+  if (knownSha && /^[0-9a-f]{64}$/.test(knownSha)) {
+    const cachedDir = join(stageRoot, `rel-${knownSha.slice(0, 16)}`);
+    const cachedMeta = readSqlLiveInputMeta(cachedDir);
+    if (cachedMeta && cachedMeta.edgeSha256 === knownSha) {
+      const cachedArtifacts = resolveReadyCompanionArtifacts({
+        readyDir: cachedDir,
+        releaseDir,
+        acceptanceDir: readableAcceptanceDir,
+      });
+      if (hasCurrentStagedManifest(cachedDir, knownSha) && !cachedArtifacts.touchBindingsExpectedButMissing) {
+        return Object.freeze({
+          readyDir: cachedDir,
+          inputPath: cachedMeta.inputPath,
+          fromBlock: cachedMeta.fromBlock,
+          toBlock: cachedMeta.toBlock,
+          edgeRows: cachedMeta.edgeRows,
+          edgeSha256: cachedMeta.edgeSha256,
+          releaseDir,
+          acceptanceDir: readableAcceptanceDir,
+          receiptPath: cachedArtifacts.receiptPath,
+          edgeTouchBindingsPath: cachedArtifacts.edgeTouchBindingsPath,
+          touchBindingsExpectedButMissing: cachedArtifacts.touchBindingsExpectedButMissing,
+          reusedCache: true,
+          usedSudoReader: false,
+        });
+      }
+      // Legacy rel-<sha> cache dir missing companion artifacts (e.g. edge-touch-bindings.ndjson.gz / receipt):
+      // atomically backfill companion artifacts from the sealed release and write v2 manifest.
+      const companionSpecs = specs.filter((s) => !s.required);
+      const fetched = (input.streamFromRelease ?? streamReleaseArtifactsViaSudo)(releaseDir, companionSpecs);
+      assertStagedCompanionReceiptDigests(fetched);
+      for (const [name, payload] of fetched.entries()) {
+        const dest = join(cachedDir, name);
+        if (!existsSync(dest)) {
+          const tmpFile = `${dest}.tmp-${process.pid}-${Date.now()}`;
+          writeFileSync(tmpFile, payload, { mode: 0o600 });
+          renameSync(tmpFile, dest);
+        }
+      }
+      const presentNames = specs
+        .map((s) => s.stagedName)
+        .filter((name) => existsSync(join(cachedDir, name)));
+      writeStagedManifestAtomic(cachedDir, knownSha, releaseDir, presentNames);
+      const upgradedArtifacts = resolveReadyCompanionArtifacts({
+        readyDir: cachedDir,
+        releaseDir,
+        acceptanceDir: readableAcceptanceDir,
+      });
+      return Object.freeze({
+        readyDir: cachedDir,
+        inputPath: cachedMeta.inputPath,
+        fromBlock: cachedMeta.fromBlock,
+        toBlock: cachedMeta.toBlock,
+        edgeRows: cachedMeta.edgeRows,
+        edgeSha256: cachedMeta.edgeSha256,
+        releaseDir,
+        acceptanceDir: readableAcceptanceDir,
+        receiptPath: upgradedArtifacts.receiptPath,
+        edgeTouchBindingsPath: upgradedArtifacts.edgeTouchBindingsPath,
+        touchBindingsExpectedButMissing: upgradedArtifacts.touchBindingsExpectedButMissing,
+        reusedCache: true,
+        usedSudoReader: true,
+      });
+    }
+  }
+
+  // Stream ALL allowlisted public Ready + companion acceptance artifacts from the sealed release.
+  const files = (input.streamFromRelease ?? streamReleaseArtifactsViaSudo)(releaseDir, specs);
+  assertStagedCompanionReceiptDigests(files);
   const sqlInputBuf = files.get("sql-live-input.json");
   if (!sqlInputBuf) return null;
 
@@ -816,6 +978,23 @@ export function stageLiveRunReadyInput(input: {
   const targetDir = join(stageRoot, `rel-${edgeSha.slice(0, 16)}`);
   const existingAfterRead = readSqlLiveInputMeta(targetDir);
   if (existingAfterRead && existingAfterRead.edgeSha256 === edgeSha) {
+    for (const [name, payload] of files.entries()) {
+      const dest = join(targetDir, name);
+      if (!existsSync(dest)) {
+        const tmpFile = `${dest}.tmp-${process.pid}-${Date.now()}`;
+        writeFileSync(tmpFile, payload, { mode: 0o600 });
+        renameSync(tmpFile, dest);
+      }
+    }
+    const presentNames = specs
+      .map((s) => s.stagedName)
+      .filter((name) => existsSync(join(targetDir, name)));
+    writeStagedManifestAtomic(targetDir, edgeSha, releaseDir, presentNames);
+    const artifacts = resolveReadyCompanionArtifacts({
+      readyDir: targetDir,
+      releaseDir,
+      acceptanceDir: readableAcceptanceDir,
+    });
     return Object.freeze({
       readyDir: targetDir,
       inputPath: existingAfterRead.inputPath,
@@ -824,6 +1003,10 @@ export function stageLiveRunReadyInput(input: {
       edgeRows: existingAfterRead.edgeRows,
       edgeSha256: existingAfterRead.edgeSha256,
       releaseDir,
+      acceptanceDir: readableAcceptanceDir,
+      receiptPath: artifacts.receiptPath,
+      edgeTouchBindingsPath: artifacts.edgeTouchBindingsPath,
+      touchBindingsExpectedButMissing: artifacts.touchBindingsExpectedButMissing,
       reusedCache: true,
       usedSudoReader: true,
     });
@@ -835,6 +1018,7 @@ export function stageLiveRunReadyInput(input: {
     for (const [name, payload] of files.entries()) {
       writeFileSync(join(tmpDir, name), payload, { mode: 0o600 });
     }
+    writeStagedManifestAtomic(tmpDir, edgeSha, releaseDir, [...files.keys()]);
     try {
       renameSync(tmpDir, targetDir);
     } catch {
@@ -848,6 +1032,11 @@ export function stageLiveRunReadyInput(input: {
 
   const finalMeta = readSqlLiveInputMeta(targetDir);
   if (!finalMeta) return null;
+  const finalArtifacts = resolveReadyCompanionArtifacts({
+    readyDir: targetDir,
+    releaseDir,
+    acceptanceDir: readableAcceptanceDir,
+  });
   return Object.freeze({
     readyDir: targetDir,
     inputPath: finalMeta.inputPath,
@@ -856,6 +1045,10 @@ export function stageLiveRunReadyInput(input: {
     edgeRows: finalMeta.edgeRows,
     edgeSha256: finalMeta.edgeSha256,
     releaseDir,
+    acceptanceDir: readableAcceptanceDir,
+    receiptPath: finalArtifacts.receiptPath,
+    edgeTouchBindingsPath: finalArtifacts.edgeTouchBindingsPath,
+    touchBindingsExpectedButMissing: finalArtifacts.touchBindingsExpectedButMissing,
     reusedCache: false,
     usedSudoReader: true,
   });

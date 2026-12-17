@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import type { LoadedTouchBindingsTable } from "../parquet-edge-touch-bindings.js";
+import { existsSync, readFileSync } from "node:fs";
+import {
+  loadVerifiedTouchBindingsTableSync,
+  type LoadedTouchBindingsTable,
+} from "../parquet-edge-touch-bindings.js";
+import {
+  resolveReadyCompanionArtifacts,
+  type ResolvedReadyCompanionArtifacts,
+} from "../production-startup-package.mjs";
 import type { SqlPriceEdge } from "../sql-edge-price-index.js";
 import { sqlSelectorModules } from "../sql-edge-live-producer.js";
 import {
@@ -65,7 +73,87 @@ export interface ReplayOrderflowVisibilitySummary {
   readonly stateStreamWithdrawnOnly?: boolean;
   readonly evidenceIncomplete?: boolean;
   readonly evidenceGapReason?: OrderflowEvidenceGapReason | null;
+  readonly touchBindingsUnavailableReason?: string | null;
   readonly stateStreamTelemetryAvailable?: boolean;
+}
+
+export interface ReadyTouchBindingsLoadOutcome {
+  readonly table: LoadedTouchBindingsTable | null;
+  readonly unavailableReason: string | null;
+  readonly artifacts: ResolvedReadyCompanionArtifacts;
+}
+
+function readOptionalInputEdgeSha256(inputPath?: string | null): string | undefined {
+  if (!inputPath || !existsSync(inputPath)) return undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(inputPath, "utf8")) as {
+      swaps?: { edgeSha256?: unknown };
+    };
+    const sha = parsed?.swaps?.edgeSha256;
+    return typeof sha === "string" && /^[a-f0-9]{64}$/i.test(sha) ? sha.toLowerCase() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Single production touch-bindings loader for replay & evidence attribution.
+ * Uses `resolveReadyCompanionArtifacts` (shared with packaging and `--live-run` staging),
+ * verifies strict v2 format, receipt SHA-256 (when present), and `sourceEdgesSha256`,
+ * and NEVER silently swallows missing/corrupt/v1 tables:
+ * - In `strictProduction` mode: throws fail-closed.
+ * - In diagnostic/non-production mode: returns explicit `unavailableReason` so attribution
+ *   marks `evidenceIncomplete: true` (`touch_bindings_unavailable`) instead of false `NOT_SEEN`.
+ */
+export function loadReadyTouchBindingsWithContract(input: {
+  readonly readyDir?: string | null;
+  readonly releaseDir?: string | null;
+  readonly acceptanceDir?: string | null;
+  readonly receiptPath?: string | null;
+  readonly inputPath?: string | null;
+  readonly strictProduction?: boolean;
+}): ReadyTouchBindingsLoadOutcome {
+  const artifacts = resolveReadyCompanionArtifacts({
+    readyDir: input.readyDir,
+    releaseDir: input.releaseDir,
+    acceptanceDir: input.acceptanceDir,
+    receiptPath: input.receiptPath,
+  });
+
+  if (artifacts.touchBindingsExpectedButMissing) {
+    const reason =
+      `acceptance receipt (${artifacts.receiptPath}) declares edge-touch-bindings.ndjson.gz ` +
+      `but file was not found in readyDir (${input.readyDir ?? "none"}), acceptanceDir (${input.acceptanceDir ?? "none"}), or releaseDir (${input.releaseDir ?? "none"})`;
+    if (input.strictProduction) {
+      throw new Error(reason);
+    }
+    return Object.freeze({ table: null, unavailableReason: reason, artifacts });
+  }
+
+  if (!artifacts.edgeTouchBindingsPath) {
+    return Object.freeze({ table: null, unavailableReason: null, artifacts });
+  }
+
+  const edgeSha256 = readOptionalInputEdgeSha256(input.inputPath);
+  if (input.strictProduction && !artifacts.expectedTouchBindingsSha256) {
+    throw new Error(
+      `--replay-mode=production requires sealed protocol-acceptance-receipt.json with touchBindings.sha256 for ${artifacts.edgeTouchBindingsPath}`,
+    );
+  }
+  try {
+    const table = loadVerifiedTouchBindingsTableSync(
+      artifacts.edgeTouchBindingsPath,
+      artifacts.expectedTouchBindingsSha256 ?? undefined,
+      edgeSha256 ? { enforceSourceEdgesSha256: edgeSha256 } : undefined,
+    );
+    return Object.freeze({ table, unavailableReason: null, artifacts });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    if (input.strictProduction) {
+      throw err instanceof Error ? err : new Error(reason);
+    }
+    return Object.freeze({ table: null, unavailableReason: reason, artifacts });
+  }
 }
 
 export interface ReplayStateStreamEvidenceKeys {
@@ -221,6 +309,7 @@ export function evaluateReplayOrderflowEvidence(input: {
   readonly triageRecord: ReplayOrderflowTriageInput | null;
   readonly windowIndex: IndexedOrderflowWindow | null | undefined;
   readonly touchBindings?: LoadedTouchBindingsTable | null;
+  readonly touchBindingsUnavailableReason?: string | null;
   readonly readyEdgesById?: ReadonlyMap<string, Pick<SqlPriceEdge, "candidateInstanceKey" | "poolAddress" | "poolId" | "selector" | "tokenIn" | "tokenOut">> | null;
   readonly oracleTouchSelectors?: ReadonlySet<string>;
   readonly victimHashOverride?: string | null;
@@ -276,6 +365,49 @@ export function evaluateReplayOrderflowEvidence(input: {
     isPropAmmCandidate: keys.isPropAmmCandidate,
   } as const;
 
+  const tbUnavailableReason =
+    typeof input.touchBindingsUnavailableReason === "string" && input.touchBindingsUnavailableReason.trim().length > 0
+      ? input.touchBindingsUnavailableReason.trim()
+      : null;
+
+  const applyTouchBindingsGapIfAffected = (
+    summary: ReplayOrderflowVisibilitySummary,
+  ): ReplayOrderflowVisibilitySummary => {
+    if (!tbUnavailableReason) return summary;
+    const stateDiffAffected =
+      keys.isPropAmmCandidate ||
+      Boolean(rec?.victimTxTo && ADDRESS20_RE.test(rec.victimTxTo));
+    if (!stateDiffAffected) return summary;
+    if (summary.stateStreamStatus === "SEEN_STATE_STREAM") return summary;
+    const prevGap = summary.evidenceGapReason ?? null;
+    const nextGap: OrderflowEvidenceGapReason =
+      prevGap === null
+        ? "touch_bindings_unavailable"
+        : prevGap === "touch_bindings_unavailable"
+          ? "touch_bindings_unavailable"
+          : "multiple";
+    const nextStateStreamStatus: OrderflowStateStreamVisibilityStatus =
+      summary.stateStreamStatus === "STATE_STREAM_ADDRESS_NOT_SEEN" ||
+      summary.stateStreamStatus === "STATE_STREAM_COINCIDENTAL_MATCH" ||
+      summary.stateStreamStatus === "STATE_STREAM_TELEMETRY_UNAVAILABLE" ||
+      summary.stateStreamStatus === "STATE_STREAM_NOT_APPLICABLE" ||
+      summary.stateStreamStatus === undefined
+        ? "STATE_STREAM_EVIDENCE_INCOMPLETE"
+        : summary.stateStreamStatus;
+    const nextTopStatus: ReplayOrderflowVisibilityStatus =
+      summary.status === "STATE_STREAM_ADDRESS_NOT_SEEN"
+        ? "EVIDENCE_INCOMPLETE"
+        : summary.status;
+    return Object.freeze({
+      ...summary,
+      status: nextTopStatus,
+      stateStreamStatus: nextStateStreamStatus,
+      evidenceIncomplete: true,
+      evidenceGapReason: nextGap,
+      touchBindingsUnavailableReason: tbUnavailableReason,
+    });
+  };
+
   const victimHash = input.victimHashOverride ?? rec?.victimTxHash ?? null;
   if (!victimHash) {
     const hasAnyKey =
@@ -290,7 +422,7 @@ export function evaluateReplayOrderflowEvidence(input: {
         ssVis.status === "STATE_STREAM_ADDRESS_NOT_SEEN" ||
         ssVis.status === "EVIDENCE_INCOMPLETE"
       ) {
-        return Object.freeze({
+        return applyTouchBindingsGapIfAffected(Object.freeze({
           status: ssVis.status,
           txVisibilityStatus: ssVis.txVisibilityStatus,
           stateStreamStatus: ssVis.stateStreamStatus,
@@ -307,7 +439,7 @@ export function evaluateReplayOrderflowEvidence(input: {
           evidenceIncomplete: ssVis.evidenceIncomplete ?? false,
           evidenceGapReason: ssVis.evidenceGapReason ?? null,
           stateStreamTelemetryAvailable: ssVis.stateStreamTelemetryAvailable ?? false,
-        });
+        }));
       }
     }
     const hasParentHead = Boolean(winIdx?.headByBlock.has(targetBlk - 1));
@@ -318,7 +450,7 @@ export function evaluateReplayOrderflowEvidence(input: {
       : incomplete
         ? "EVIDENCE_INCOMPLETE"
         : "JOURNAL_UNAVAILABLE";
-    return Object.freeze({
+    return applyTouchBindingsGapIfAffected(Object.freeze({
       status: fallbackStatus,
       txVisibilityStatus: fallbackStatus,
       stateStreamStatus: keys.isPropAmmCandidate
@@ -339,11 +471,11 @@ export function evaluateReplayOrderflowEvidence(input: {
       evidenceIncomplete: incomplete,
       evidenceGapReason: gapReason,
       stateStreamTelemetryAvailable: winIdx?.hasStateStreamTelemetry ?? false,
-    });
+    }));
   }
 
   const vis = classifyVictimOrderflowVisibility(winIdx, targetBlk, victimHash, classifyOpts);
-  return Object.freeze({
+  return applyTouchBindingsGapIfAffected(Object.freeze({
     status: vis.status,
     txVisibilityStatus: vis.txVisibilityStatus,
     stateStreamStatus: vis.stateStreamStatus,
@@ -360,7 +492,7 @@ export function evaluateReplayOrderflowEvidence(input: {
     evidenceIncomplete: vis.evidenceIncomplete ?? false,
     evidenceGapReason: vis.evidenceGapReason ?? null,
     stateStreamTelemetryAvailable: vis.stateStreamTelemetryAvailable ?? false,
-  });
+  }));
 }
 
 // ---------------------------------------------------------------------------

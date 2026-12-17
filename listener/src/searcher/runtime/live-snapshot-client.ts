@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join, normalize, resolve } from "node:path";
 import type { Readable } from "node:stream";
 import { promisify } from "node:util";
 import { CONTINUATION_RETAIN_WINDOW_BLOCKS } from "../blockscan-live-continuation.js";
+import { resolveReadyCompanionArtifacts } from "../production-startup-package.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -518,34 +519,15 @@ export function resolveUnpackedSnapshotAcceptanceEnv(
 ): LiveSnapshotAcceptanceEnv | null {
   if (!acceptanceDir) return null;
   const absAcc = resolve(acceptanceDir);
-  const receiptPath = join(absAcc, "protocol-acceptance-receipt.json");
+  const artifacts = resolveReadyCompanionArtifacts({
+    readyDir: readyDir ?? null,
+    acceptanceDir: absAcc,
+  });
+  const receiptPath = artifacts.receiptPath ?? join(absAcc, "protocol-acceptance-receipt.json");
   if (!existsSync(receiptPath)) return null;
 
-  let touchBindingsPath: string | undefined;
-  let touchBindingsSha256: string | undefined;
-  try {
-    const receiptDoc = JSON.parse(readFileSync(receiptPath, "utf8")) as {
-      touchBindings?: { path?: string; sha256?: string };
-    };
-    const rawSha = receiptDoc?.touchBindings?.sha256?.trim().toLowerCase();
-    if (rawSha && /^[a-f0-9]{64}$/.test(rawSha)) {
-      const candidates: string[] = [];
-      if (typeof receiptDoc.touchBindings?.path === "string" && receiptDoc.touchBindings.path.trim()) {
-        candidates.push(resolve(absAcc, receiptDoc.touchBindings.path.trim()));
-      }
-      candidates.push(join(absAcc, "tables", "touch-bindings", "edge-touch-bindings.ndjson.gz"));
-      if (readyDir) {
-        candidates.push(join(resolve(readyDir), "edge-touch-bindings.ndjson.gz"));
-      }
-      const found = candidates.find((p) => existsSync(p));
-      if (found) {
-        touchBindingsPath = found;
-        touchBindingsSha256 = rawSha;
-      }
-    }
-  } catch {
-    // Keep base acceptanceRoot + receiptPath if JSON parse fails.
-  }
+  const touchBindingsPath = artifacts.edgeTouchBindingsPath ?? undefined;
+  const touchBindingsSha256 = artifacts.expectedTouchBindingsSha256 ?? undefined;
 
   return Object.freeze({
     acceptanceRoot: absAcc,

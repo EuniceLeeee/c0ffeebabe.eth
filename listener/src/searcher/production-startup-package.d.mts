@@ -26,6 +26,48 @@ export declare const PRODUCTION_FORMAL_RUNTIME_BUDGET_MS: number;
 export declare const PRODUCTION_IDLE_PROGRESS_BUDGET_MS: number;
 export declare const PRODUCTION_SQL_RUNTIME_INPUT_FILES: readonly string[];
 export declare const PRODUCTION_SQL_CLAIM_RUNTIME_INPUT_FILES: readonly string[];
+export interface ReleaseCompanionArtifactSpec {
+  readonly id: "edgeTouchBindings" | "claimTouchBindings" | "claimBindings" | "acceptanceReceipt";
+  readonly readyFileName: string;
+  readonly releaseRelPath: string;
+  readonly acceptanceRelPath: string;
+  readonly receiptField: "touchBindings" | "claimTouchBindings" | "claimBindings" | null;
+  readonly requiredWhenDeclaredInReceipt: boolean;
+}
+export declare const PRODUCTION_RELEASE_ARTIFACT_SPECS: Readonly<{
+  readonly runtimeInputDirRel: "runtime-input";
+  readonly acceptanceDirRel: "acceptance";
+  readonly touchBindingsFileName: "edge-touch-bindings.ndjson.gz";
+  readonly claimTouchBindingsFileName: "claim-touch-bindings.ndjson.gz";
+  readonly claimBindingsFileName: "claim-bindings.json";
+  readonly acceptanceReceiptFileName: "protocol-acceptance-receipt.json";
+  readonly companionArtifacts: readonly ReleaseCompanionArtifactSpec[];
+}>;
+export interface ReleaseStagingSpec {
+  readonly stagedName: string;
+  readonly releaseRelPath: string;
+  readonly required: boolean;
+}
+export function listReleaseStagingSpecs(): readonly ReleaseStagingSpec[];
+export interface ResolvedReadyCompanionArtifacts {
+  readonly receiptPath: string | null;
+  readonly edgeTouchBindingsPath: string | null;
+  readonly claimTouchBindingsPath: string | null;
+  readonly claimBindingsPath: string | null;
+  readonly expectedTouchBindingsSha256: string | null;
+  readonly expectedClaimTouchBindingsSha256: string | null;
+  readonly expectedClaimBindingsSha256: string | null;
+  readonly receiptDeclaresTouchBindings: boolean;
+  readonly receiptDeclaresClaimTouchBindings: boolean;
+  readonly touchBindingsExpectedButMissing: boolean;
+  readonly claimTouchBindingsExpectedButMissing: boolean;
+}
+export function resolveReadyCompanionArtifacts(input: {
+  readonly readyDir?: string | null;
+  readonly releaseDir?: string | null;
+  readonly acceptanceDir?: string | null;
+  readonly receiptPath?: string | null;
+}): ResolvedReadyCompanionArtifacts;
 export declare const PRODUCTION_LIVE_STRATEGIES: readonly [
   "blockscan",
   "backrun",

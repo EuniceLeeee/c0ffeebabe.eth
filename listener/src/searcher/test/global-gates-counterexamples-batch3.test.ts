@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import {
   CENTRAL_ZERO_HARDCODE_TOUCH_ROOTS,
   centralTouchHardcodeViolations,
@@ -16,6 +18,21 @@ import {
   createLiveRuntimeEnvironment,
   createProductionModulesFromExecutionCore,
 } from "../production-runtime.js";
+import {
+  PRODUCTION_RELEASE_ARTIFACT_SPECS,
+  listReleaseStagingSpecs,
+  resolveReadyCompanionArtifacts,
+} from "../production-startup-package.mjs";
+import {
+  LIVE_RUN_READY_ALLOWLIST,
+  stageLiveRunReadyInput,
+} from "../live-run-victim-selector.js";
+import {
+  evaluateReplayOrderflowEvidence,
+  loadReadyTouchBindingsWithContract,
+} from "../orderflow/orderflow-evidence.js";
+import { indexOrderflowWindowRecords } from "../orderflow/observed-orderflow-journal.js";
+import { writeTouchBindingsTableAtomic } from "../parquet-edge-touch-bindings.js";
 import { createExecutionCore } from "../execution/execution-core.js";
 import { resolveExecutionLegOptimization } from "../execution/execution-leg-policy.js";
 import {
@@ -462,6 +479,340 @@ test("Batch 3 D3: expanded capability fingerprints + touch requires full Gate 4 
     assert.equal(capChecksRan, 1, "touch drift must also execute targeted verification checks");
     assert.equal(ensured.reran, true);
     assert.equal(ensured.readiness.passed, true);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Shared Release/Ready artifact contract: --live-run stages v2 edge-touch-bindings (incl. legacy cache upgrade), verifies stateDiff end-to-end, and never silently degrades missing/v1 tables to NOT_SEEN", () => {
+  const repoRoot = resolve(LISTENER_ROOT, "..");
+  // 1) Contract parity across production-startup-package, live-run allowlist, packager, and readonly snapshot exporter
+  const stagingSpecs = listReleaseStagingSpecs();
+  const stagedNames = stagingSpecs.map((s) => s.stagedName);
+  assert.deepEqual(LIVE_RUN_READY_ALLOWLIST, stagedNames);
+  assert(stagedNames.includes("edge-touch-bindings.ndjson.gz"));
+  assert(stagedNames.includes("claim-touch-bindings.ndjson.gz"));
+  assert(stagedNames.includes("claim-bindings.json"));
+  assert(stagedNames.includes("protocol-acceptance-receipt.json"));
+
+  const exporterSrc = readFileSync(join(repoRoot, "scripts/export-live-readonly-snapshot.mjs"), "utf8");
+  const packagerSrc = readFileSync(join(repoRoot, "scripts/package-manual-live-release.mjs"), "utf8");
+  assert(packagerSrc.includes("PRODUCTION_RELEASE_ARTIFACT_SPECS"), "packager must consume shared artifact contract");
+  for (const comp of PRODUCTION_RELEASE_ARTIFACT_SPECS.companionArtifacts) {
+    assert(
+      exporterSrc.includes(comp.readyFileName),
+      `export-live-readonly-snapshot.mjs must cover companion artifact ${comp.readyFileName}`,
+    );
+  }
+
+  // 2) Build realistic sealed release with v2 edge-touch-bindings ("oracle" tag on feeder 0xda7afeed...)
+  const tmp = mkdtempSync(join(tmpdir(), "shared-release-artifact-contract-"));
+  try {
+    const releaseDir = join(tmp, "release-v2");
+    const runtimeInputDir = join(releaseDir, "runtime-input");
+    const touchDir = join(releaseDir, "acceptance/tables/touch-bindings");
+    mkdirSync(runtimeInputDir, { recursive: true });
+    mkdirSync(touchDir, { recursive: true });
+
+    const edgeSha256 = "a".repeat(64);
+    const poolAddr = "0x4367985a000000000000000000000000000000aa";
+    const oracleFeeder = "0xda7afeed00000000000000000000000000000001";
+    const edgeId = "propamm-edge-1";
+    const propAmmSel = "0x9908fc8b";
+
+    writeFileSync(
+      join(runtimeInputDir, "sql-live-input.json"),
+      JSON.stringify({
+        format: "sql-live-input/v2",
+        swaps: { fromBlock: 26_630_000, toBlock: 26_637_199, rows: 1, edgeSha256 },
+      }),
+    );
+    writeFileSync(join(runtimeInputDir, "fixed-edge-manifest.json"), JSON.stringify({ edgeSha256 }));
+    writeFileSync(join(runtimeInputDir, "candidate-instances.ndjson.gz"), gzipSync(Buffer.from("{}\n")));
+    writeFileSync(join(runtimeInputDir, "funding.json"), JSON.stringify({ assets: [] }));
+
+    const touchBindingsFile = join(touchDir, "edge-touch-bindings.ndjson.gz");
+    const sealedTouch = writeTouchBindingsTableAtomic({
+      filePath: touchBindingsFile,
+      fromBlock: 26_630_000,
+      toBlock: 26_637_199,
+      sourceEdgesSha256: edgeSha256,
+      edges: [
+        {
+          candidateInstanceKey: edgeId,
+          selector: propAmmSel,
+          poolAddress: poolAddr,
+          tokenIn: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+          tokenOut: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+          chainId: 1,
+        } as never,
+      ],
+      touchesByEdgeKey: new Map([
+        [
+          edgeId,
+          [
+            {
+              poolAddress: oracleFeeder,
+              activity: { on: ["oracle", "call-target", "log-emitter"] },
+            },
+          ],
+        ],
+      ]),
+      resourceKeysByEdgeKey: new Map(),
+    });
+    const receiptPath = join(releaseDir, "acceptance/protocol-acceptance-receipt.json");
+    writeFileSync(
+      receiptPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        tableAnchorBlock: 26_637_199,
+        tableAnchorBlockHash: `0x${"11".repeat(32)}`,
+        touchBindings: {
+          path: "tables/touch-bindings/edge-touch-bindings.ndjson.gz",
+          sha256: sealedTouch.sha256,
+        },
+        families: {},
+      }),
+    );
+
+    const streamReleaseFromDisk = (relDir: string, specs: readonly { stagedName: string; releaseRelPath: string }[]) => {
+      const m = new Map<string, Buffer>();
+      for (const s of specs) {
+        const p = join(relDir, s.releaseRelPath);
+        if (existsSync(p)) m.set(s.stagedName, readFileSync(p));
+      }
+      return m;
+    };
+
+    const windowIndex = indexOrderflowWindowRecords([
+      {
+        kind: "head_observed",
+        headBlock: 26_634_660,
+        seenAtMs: 1_765_000_000_000,
+        hash: `0x${"22".repeat(32)}`,
+        flagsMask: 0x10,
+        flags: {
+          mevBlockerConnected: false,
+          publicMempoolConnected: false,
+          publicMempoolSpan2: false,
+          mevBlockerSpan2: false,
+          stateStreamBomboraConnected: true,
+          stateStreamTitanEuConnected: false,
+          stateStreamOtherConnected: false,
+        },
+      },
+      {
+        kind: "state_stream_address_observed",
+        stream: "bombora",
+        role: "stateDiff",
+        headBlock: 26_634_660,
+        targetBlock: 26_634_661,
+        seenAtMs: 1_765_000_000_500,
+        address: oracleFeeder,
+      },
+      {
+        kind: "head_observed",
+        headBlock: 26_634_661,
+        seenAtMs: 1_765_000_012_000,
+        hash: `0x${"33".repeat(32)}`,
+        flagsMask: 0x10,
+        flags: {
+          mevBlockerConnected: false,
+          publicMempoolConnected: false,
+          publicMempoolSpan2: false,
+          mevBlockerSpan2: false,
+          stateStreamBomboraConnected: true,
+          stateStreamTitanEuConnected: false,
+          stateStreamOtherConnected: false,
+        },
+      },
+    ]);
+    const triageRecord = {
+      strategyKind: "BACKRUN" as const,
+      blockNumber: 26_634_661,
+      replayTargetBlock: 26_634_661,
+      victimTxHash: `0x${"44".repeat(32)}`,
+      victimTxTo: oracleFeeder,
+      legs: [{ pool: poolAddr, selector: propAmmSel }],
+      coverage: { legs: [{ pool: poolAddr, selector: propAmmSel, matchedEdgeIds: [edgeId] }] },
+    };
+
+    // 2a) Direct-read fast path resolves companion v2 touch table in <releaseDir>/acceptance/tables/touch-bindings/
+    const stageRoot = join(tmp, "staged-direct");
+    const directStaged = stageLiveRunReadyInput({
+      runInfo: { releaseDir, runtimeInputDir, runtimeInputEdgeSha256: edgeSha256 },
+      stageRootDir: stageRoot,
+    });
+    assert(directStaged !== null);
+    assert.equal(directStaged.touchBindingsExpectedButMissing, false);
+    assert.equal(directStaged.edgeTouchBindingsPath, touchBindingsFile);
+    const directLoaded = loadReadyTouchBindingsWithContract({
+      readyDir: directStaged.readyDir,
+      releaseDir: directStaged.releaseDir,
+      acceptanceDir: directStaged.acceptanceDir,
+      inputPath: directStaged.inputPath,
+      strictProduction: true,
+    });
+    assert(directLoaded.table !== null && directLoaded.unavailableReason === null);
+    const directEv = evaluateReplayOrderflowEvidence({
+      triageRecord,
+      windowIndex,
+      touchBindings: directLoaded.table,
+      touchBindingsUnavailableReason: directLoaded.unavailableReason,
+    });
+    assert.equal(directEv?.status, "SEEN_STATE_STREAM");
+    assert.equal(directEv?.stateStreamStatus, "SEEN_STATE_STREAM");
+    assert.equal(directEv?.stateStreamMatch?.role, "stateDiff");
+    assert.equal(directEv?.stateStreamMatch?.address, oracleFeeder);
+
+    // 2b) Legacy pre-fix rel-<sha> cache dir missing edge-touch-bindings.ndjson.gz is automatically upgraded!
+    const sudoStageRoot = join(tmp, "staged-sudo");
+    const legacyCacheDir = join(sudoStageRoot, `rel-${edgeSha256.slice(0, 16)}`);
+    mkdirSync(legacyCacheDir, { recursive: true });
+    for (const f of ["sql-live-input.json", "fixed-edge-manifest.json", "candidate-instances.ndjson.gz", "funding.json"]) {
+      writeFileSync(join(legacyCacheDir, f), readFileSync(join(runtimeInputDir, f)));
+    }
+    let streamCalls = 0;
+    const upgraded = stageLiveRunReadyInput({
+      runInfo: { releaseDir, runtimeInputDir, runtimeInputEdgeSha256: edgeSha256 },
+      stageRootDir: sudoStageRoot,
+      streamFromRelease: (relDir, specs) => {
+        streamCalls++;
+        return streamReleaseFromDisk(relDir, specs);
+      },
+    });
+    assert(upgraded !== null);
+    assert.equal(streamCalls, 1, "legacy cache dir missing v2 manifest must backfill companion artifacts once");
+    assert.equal(upgraded.readyDir, legacyCacheDir);
+    assert.equal(existsSync(join(legacyCacheDir, "edge-touch-bindings.ndjson.gz")), true);
+    assert.equal(existsSync(join(legacyCacheDir, "protocol-acceptance-receipt.json")), true);
+
+    // Repeat call reuses upgraded cache with 0 re-streaming
+    const reused = stageLiveRunReadyInput({
+      runInfo: { releaseDir, runtimeInputDir, runtimeInputEdgeSha256: edgeSha256 },
+      stageRootDir: sudoStageRoot,
+      streamFromRelease: (relDir, specs) => {
+        streamCalls++;
+        return streamReleaseFromDisk(relDir, specs);
+      },
+    });
+    assert(reused !== null && reused.reusedCache === true);
+    assert.equal(streamCalls, 1, "upgraded v2 cache must be reused with zero extra streaming");
+
+    const stagedLoaded = loadReadyTouchBindingsWithContract({
+      readyDir: upgraded.readyDir,
+      inputPath: upgraded.inputPath,
+      strictProduction: true,
+    });
+    assert(stagedLoaded.table !== null);
+    const stagedEv = evaluateReplayOrderflowEvidence({
+      triageRecord,
+      windowIndex,
+      touchBindings: stagedLoaded.table,
+      touchBindingsUnavailableReason: stagedLoaded.unavailableReason,
+    });
+    assert.equal(stagedEv?.status, "SEEN_STATE_STREAM");
+
+    // 2c) Corrupt streamed touch-bindings SHA fails closed against release receipt
+    assert.throws(
+      () =>
+        stageLiveRunReadyInput({
+          runInfo: { releaseDir, runtimeInputDir, runtimeInputEdgeSha256: edgeSha256 },
+          stageRootDir: join(tmp, "staged-corrupt"),
+          streamFromRelease: (relDir, specs) => {
+            const m = streamReleaseFromDisk(relDir, specs);
+            m.set("edge-touch-bindings.ndjson.gz", Buffer.from("corrupted-bytes"));
+            return m;
+          },
+        }),
+      /SHA-256 mismatch against release acceptance receipt/,
+    );
+
+    // 3a) Missing touch-bindings when receipt declares it -> throws in production, marks EVIDENCE_INCOMPLETE in diagnostic (NEVER silent NOT_SEEN!)
+    const missingDir = join(tmp, "missing-tb-ready");
+    mkdirSync(missingDir, { recursive: true });
+    writeFileSync(join(missingDir, "sql-live-input.json"), readFileSync(join(runtimeInputDir, "sql-live-input.json")));
+    writeFileSync(join(missingDir, "protocol-acceptance-receipt.json"), readFileSync(receiptPath));
+    const missingArtifacts = resolveReadyCompanionArtifacts({ readyDir: missingDir });
+    assert.equal(missingArtifacts.touchBindingsExpectedButMissing, true);
+    assert.throws(
+      () =>
+        loadReadyTouchBindingsWithContract({
+          readyDir: missingDir,
+          inputPath: join(missingDir, "sql-live-input.json"),
+          strictProduction: true,
+        }),
+      /declares edge-touch-bindings\.ndjson\.gz/,
+    );
+    const diagMissing = loadReadyTouchBindingsWithContract({
+      readyDir: missingDir,
+      inputPath: join(missingDir, "sql-live-input.json"),
+      strictProduction: false,
+    });
+    assert.equal(diagMissing.table, null);
+    assert(diagMissing.unavailableReason && diagMissing.unavailableReason.includes("edge-touch-bindings.ndjson.gz"));
+    const evMissing = evaluateReplayOrderflowEvidence({
+      triageRecord,
+      windowIndex,
+      touchBindings: diagMissing.table,
+      touchBindingsUnavailableReason: diagMissing.unavailableReason,
+    });
+    assert.equal(evMissing?.evidenceIncomplete, true);
+    assert.equal(evMissing?.evidenceGapReason, "touch_bindings_unavailable");
+    assert.equal(evMissing?.stateStreamStatus, "STATE_STREAM_EVIDENCE_INCOMPLETE");
+    assert.notEqual(evMissing?.status, "STATE_STREAM_ADDRESS_NOT_SEEN");
+
+    // 3b) Legacy v1 touch-bindings on disk -> throws in production, marks EVIDENCE_INCOMPLETE in diagnostic
+    const v1Dir = join(tmp, "v1-tb-ready");
+    mkdirSync(v1Dir, { recursive: true });
+    writeFileSync(join(v1Dir, "sql-live-input.json"), readFileSync(join(runtimeInputDir, "sql-live-input.json")));
+    const v1Bytes = gzipSync(
+      Buffer.from(
+        JSON.stringify({
+          format: "parquet-edge-touch-bindings/v1",
+          schemaVersion: 1,
+          sourceEdgesSha256: edgeSha256,
+          rowCount: 0,
+        }) + "\n",
+      ),
+    );
+    const v1Sha = createHash("sha256").update(v1Bytes).digest("hex");
+    writeFileSync(join(v1Dir, "edge-touch-bindings.ndjson.gz"), v1Bytes);
+    writeFileSync(
+      join(v1Dir, "protocol-acceptance-receipt.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        tableAnchorBlock: 26_637_199,
+        tableAnchorBlockHash: `0x${"11".repeat(32)}`,
+        touchBindings: { path: "tables/touch-bindings/edge-touch-bindings.ndjson.gz", sha256: v1Sha },
+        families: {},
+      }),
+    );
+    assert.throws(
+      () =>
+        loadReadyTouchBindingsWithContract({
+          readyDir: v1Dir,
+          inputPath: join(v1Dir, "sql-live-input.json"),
+          strictProduction: true,
+        }),
+      /v1 tables are rejected/,
+    );
+    const diagV1 = loadReadyTouchBindingsWithContract({
+      readyDir: v1Dir,
+      inputPath: join(v1Dir, "sql-live-input.json"),
+      strictProduction: false,
+    });
+    assert.equal(diagV1.table, null);
+    assert(diagV1.unavailableReason?.includes("v1 tables are rejected"));
+    const evV1 = evaluateReplayOrderflowEvidence({
+      triageRecord,
+      windowIndex,
+      touchBindings: diagV1.table,
+      touchBindingsUnavailableReason: diagV1.unavailableReason,
+    });
+    assert.equal(evV1?.evidenceIncomplete, true);
+    assert.equal(evV1?.evidenceGapReason, "touch_bindings_unavailable");
+    assert.equal(evV1?.stateStreamStatus, "STATE_STREAM_EVIDENCE_INCOMPLETE");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
