@@ -23,6 +23,11 @@ import { createStartupNodeSimulation } from "./blockscan-startup-node-simulation
 import { NATIVE_ETH_ENTRY_TOKEN, resolveEffectiveInputPathHops } from "./effective-input-path-policy.js";
 import type { TokenEdge } from "./planner/token-graph.js";
 import type { RethTransportScheduler } from "./reth-transport-scheduler.js";
+import {
+  resolveHostSelectorScope,
+  type HostSelectorAdmissionMode,
+  type HostSelectorScopeDescriptor,
+} from "./production-startup-package.mjs";
 import { RevmFatalError } from "./revm-sim-client.js";
 import { sqlSelectorModules } from "./sql-edge-live-producer.js";
 import type { SqlPriceEdge } from "./sql-edge-price-index.js";
@@ -488,87 +493,11 @@ export function computeIncrementalPriceRefreshTargets(input: {
   };
 }
 
-export type HostSelectorAdmissionMode =
-  | "sealed-live-pass"
-  | "acceptance-all-adapted"
-  | "replay-pinned-release"
-  | "replay-explicit";
-
-export interface HostSelectorScopeDescriptor {
-  readonly hostKind: "live" | "dry-run" | "acceptance" | "replay" | "benchmark";
-  readonly mode: HostSelectorAdmissionMode;
-  readonly admitCandidateSelectors: boolean;
-  readonly selectors: readonly string[];
-  readonly scopeDigest: string;
-}
-
-/**
- * Resolves and enforces per-host selector admission scope:
- * - Live (`hostKind: "live"`) strictly rejects `admitCandidateSelectors: true` and uses ONLY
- *   the sealed PASS selector set active in the package.
- * - Acceptance (`hostKind: "acceptance"`) admits ALL adapted candidate selectors (including new,
- *   un-passed, and re-verifying families) with no prior PASS or Live package requirement.
- * - Replay (`hostKind: "replay"`) either pins the exact release selector set (`replay-pinned-release`,
- *   fail-closed when exact reproduction lacks original selector scope) or records an explicit
- *   workspace/custom scope (`replay-explicit`).
- */
-export function resolveHostSelectorScope(input: {
-  readonly hostKind: "live" | "dry-run" | "acceptance" | "replay" | "benchmark";
-  readonly admitCandidateSelectors?: boolean;
-  readonly activeSelectors: Iterable<string>;
-  readonly pinnedReleaseSelectors?: Iterable<string> | null;
-  readonly exactReproduction?: boolean;
-}): HostSelectorScopeDescriptor {
-  const admitCandidateSelectors = input.admitCandidateSelectors === true;
-  if (input.hostKind === "live" && admitCandidateSelectors) {
-    throw new Error("Live host forbids admitCandidateSelectors=true; Live may run ONLY sealed PASS selectors");
-  }
-  const normalizeSet = (items: Iterable<string>): string[] =>
-    [...new Set([...items].map((s) => s.trim().toLowerCase()).filter((s) => /^0x[0-9a-f]{8}$/.test(s)))].sort();
-
-  let mode: HostSelectorAdmissionMode;
-  let selectors: string[];
-  if (input.hostKind === "acceptance") {
-    mode = "acceptance-all-adapted";
-    selectors = normalizeSet(input.activeSelectors);
-  } else if (input.hostKind === "live") {
-    mode = "sealed-live-pass";
-    selectors = normalizeSet(input.activeSelectors);
-    assert(selectors.length > 0, "Live host requires >= 1 sealed PASS selector");
-  } else if (input.hostKind === "replay") {
-    if (input.pinnedReleaseSelectors != null) {
-      mode = "replay-pinned-release";
-      selectors = normalizeSet(input.pinnedReleaseSelectors);
-      assert(
-        selectors.length > 0,
-        "Exact pinned release replay requires non-empty sealed selector set",
-      );
-    } else {
-      if (input.exactReproduction) {
-        throw new Error(
-          "Exact historical reproduction requires pinned release selector scope; original release scope is missing",
-        );
-      }
-      mode = "replay-explicit";
-      selectors = normalizeSet(input.activeSelectors);
-    }
-  } else {
-    mode = admitCandidateSelectors ? "acceptance-all-adapted" : "sealed-live-pass";
-    selectors = normalizeSet(input.activeSelectors);
-  }
-
-  const scopeDigest = createHash("sha256")
-    .update(JSON.stringify([mode, admitCandidateSelectors, selectors]))
-    .digest("hex");
-
-  return Object.freeze({
-    hostKind: input.hostKind,
-    mode,
-    admitCandidateSelectors,
-    selectors: Object.freeze(selectors),
-    scopeDigest,
-  });
-}
+export {
+  resolveHostSelectorScope,
+  type HostSelectorAdmissionMode,
+  type HostSelectorScopeDescriptor,
+};
 
 export interface CrossScopeCacheReconciliationAudit {
   readonly ok: boolean;

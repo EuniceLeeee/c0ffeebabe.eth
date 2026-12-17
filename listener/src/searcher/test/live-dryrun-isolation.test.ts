@@ -1040,8 +1040,8 @@ test("live-dryrun-replay-cli imports startup config only and accesses Live exclu
   );
   // Config/policy import MUST remain intact.
   assert.match(cliSource, /\bapplyReplayStartupEnvFromPackage\b/);
-  assert.match(cliSource, /\bresolveSealedPackageFamilyActivation\b/);
-  assert.match(cliSource, /\bresolveDisabledSelectorEnvOverrides\b/);
+  assert.match(cliSource, /\bresolveHostSelectorScope\b/);
+  assert.match(cliSource, /\bresolveReplaySelectorActivationAndScope\b/);
 
   // Runtime data stores (edges, price-continuation, bindings/topology caches from Live/DryRun/Acceptance) MUST NEVER be directly opened by replay.
   assert.doesNotMatch(cliSource, /\bresolvePreferredStartupPackageBinding\b/);

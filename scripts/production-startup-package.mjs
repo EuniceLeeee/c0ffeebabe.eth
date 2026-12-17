@@ -54,6 +54,7 @@ export const {
   readSealedReleaseActivation,
   resolveContinuationPinnedDiscoveryToBlock,
   resolveDisabledSelectorEnvOverrides,
+  resolveHostSelectorScope,
   resolvePreferredStartupPackageBinding,
   resolveReadyCompanionArtifacts,
   resolveRequiredReadyTables,

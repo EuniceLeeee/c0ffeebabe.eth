@@ -37,16 +37,11 @@ import {
   applyReplayStartupEnvFromPackage,
   parseDisabledSelectors,
   resolveContinuationPinnedDiscoveryToBlock,
-  resolveDisabledSelectorEnvOverrides,
-  resolveSealedPackageFamilyActivation,
-} from "./production-startup-package.mjs";
-import { DEFAULT_PROTOCOL_ACCEPTANCE_ROOT } from "./protocol-acceptance-guard-core.mjs";
-import {
   resolveHostSelectorScope,
   type HostSelectorScopeDescriptor,
-} from "./live-sql-pricing-admission.js";
+} from "./production-startup-package.mjs";
+import { DEFAULT_PROTOCOL_ACCEPTANCE_ROOT } from "./protocol-acceptance-guard-core.mjs";
 import type { SqlPriceEdge } from "./sql-edge-price-index.js";
-import { loadLiveSqlTables } from "./sql-live-tables.js";
 import {
   executeReplayRecoveryPlan,
   isRecoverableSnapshotIncompatibilityError,
@@ -64,23 +59,16 @@ import {
   selectUnconsumedObservedVictimsForBlock,
   type IndexedOrderflowWindow,
 } from "./orderflow/observed-orderflow-journal.js";
-import {
-  buildValidatedReplayAnalysisReport,
-  evaluateReplayOrderflowEvidence,
-  loadReadyTouchBindingsWithContract,
-  summarizeStateStreamShadowClues,
-  type ReadyTouchBindingsLoadOutcome,
-  type ReplayOrderflowVisibilityStatus,
-  type ReplayOrderflowVisibilitySummary,
-  type StateStreamShadowBlockSummary,
+import type {
+  ReadyTouchBindingsLoadOutcome,
+  ReplayOrderflowVisibilityStatus,
+  ReplayOrderflowVisibilitySummary,
+  StateStreamShadowBlockSummary,
 } from "./orderflow/orderflow-evidence.js";
-export {
-  buildValidatedReplayAnalysisReport,
-  evaluateReplayOrderflowEvidence,
-  summarizeStateStreamShadowClues,
-  type ReplayOrderflowVisibilityStatus,
-  type ReplayOrderflowVisibilitySummary,
-  type StateStreamShadowBlockSummary,
+export type {
+  ReplayOrderflowVisibilityStatus,
+  ReplayOrderflowVisibilitySummary,
+  StateStreamShadowBlockSummary,
 };
 import type { ProductionRuntime } from "./production-runtime.js";
 import {
@@ -542,26 +530,6 @@ function isolateReplayProcessEnv(): void {
   delete process.env.SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH;
   delete process.env.SEARCHER_SQL_NATIVE_RESUME_REVIEW;
   delete process.env.SEARCHER_SQL_NATIVE_RESUME_REVIEW_SHA256;
-}
-
-function applyStaticFamilyActivationFlags(disabledSelectors: readonly string[] = []): void {
-  const venuesRoot = join(listenerRoot, "src/searcher/venues/selector-native");
-  const acceptanceRoot =
-    process.env.SEARCHER_PROTOCOL_ACCEPTANCE_ROOT ?? DEFAULT_PROTOCOL_ACCEPTANCE_ROOT;
-  const activation = resolveSealedPackageFamilyActivation({
-    venuesRoot,
-    acceptanceRoot,
-    enforceLaunchReady: false,
-    environment: process.env,
-    disabledSelectors,
-  });
-  for (const [key, value] of Object.entries(activation.familyEnv)) {
-    process.env[key] ??= value;
-  }
-  const disabledOverrides = resolveDisabledSelectorEnvOverrides(venuesRoot, disabledSelectors);
-  for (const [key, value] of Object.entries(disabledOverrides)) {
-    process.env[key] = value;
-  }
 }
 
 export type CompetitorCoreVerdict =
@@ -1682,14 +1650,44 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       (typeof values["rpc-file"] === "string" ? values["rpc-file"] : undefined) ?? DEFAULT_RPC_FILE,
     );
 
-  // Isolate env before dynamically importing searcher runtime / triage modules.
+  // Resolve and seal selector activation onto process.env BEFORE dynamically importing any
+  // module that initializes Family activations (`production-family-entries.generated.ts`).
   const disabledSelectorsRaw =
     typeof values["disable-selectors"] === "string" ? values["disable-selectors"] : undefined;
   const disabledSelectors = parseDisabledSelectors(disabledSelectorsRaw);
+  const batchExactReproduction =
+    batchReplayMode === "production" && Boolean(batchCodeRoot.releaseDir);
   isolateReplayProcessEnv();
-  applyStaticFamilyActivationFlags(disabledSelectors);
+  const {
+    effectiveSelectorScope: batchEffectiveSelectorScope,
+  } = resolveReplaySelectorActivationAndScope({
+    env: process.env,
+    botvmAddress,
+    botvmOwner,
+    codeOverride,
+    profitMode,
+    wethInput,
+    isPrefixReplay: false,
+    maxHops: maxHopsRaw !== undefined ? Number(maxHopsRaw) : undefined,
+    venuesRoot: join(listenerRoot, "src/searcher/venues/selector-native"),
+    acceptanceRoot:
+      process.env.SEARCHER_PROTOCOL_ACCEPTANCE_ROOT ?? DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
+    releaseDir: batchCodeRoot.releaseDir,
+    exactReproduction: batchExactReproduction,
+    disabledSelectors,
+    startupRevertFilter: "0",
+  });
 
   const [
+    { PRODUCTION_FAMILY_ACTIVATIONS },
+    { assertFamilyActivationEnvironment },
+    { loadLiveSqlTables },
+    {
+      buildValidatedReplayAnalysisReport,
+      evaluateReplayOrderflowEvidence,
+      loadReadyTouchBindingsWithContract,
+      summarizeStateStreamShadowClues,
+    },
     {
       classifyShadowLossDimension,
       fetchCompetitorTxHashes,
@@ -1724,12 +1722,17 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       stageLiveRunReadyInput,
     },
   ] = await Promise.all([
+    import("./venues/production-family-composition.js"),
+    import("./venues/production-families/activation.js"),
+    import("./sql-live-tables.js"),
+    import("./orderflow/orderflow-evidence.js"),
     import("./competitor-triage.js"),
     import("./runtime/live-blockscan-runtime.js"),
     import("./runtime/sql-ready-builder.js"),
     import("./runtime/live-snapshot-client.js"),
     import("./live-run-victim-selector.js"),
   ]);
+  assertFamilyActivationEnvironment(PRODUCTION_FAMILY_ACTIVATIONS, process.env);
 
   const readyPoolDir =
     typeof values["ready-pool-dir"] === "string"
@@ -1832,27 +1835,6 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
     const parquetBounds = await getParquetBounds();
     const blockCache: BlockRpcCache = new Map();
     const batchRecoveryEvents: ReplayRecoverySummary[] = [];
-    const batchExactReproduction =
-      batchReplayMode === "production" && Boolean(batchCodeRoot.releaseDir);
-    const {
-      effectiveSelectorScope: batchEffectiveSelectorScope,
-    } = resolveReplaySelectorActivationAndScope({
-      env: { ...process.env },
-      botvmAddress,
-      botvmOwner,
-      codeOverride,
-      profitMode,
-      wethInput,
-      isPrefixReplay: false,
-      maxHops: maxHopsRaw !== undefined ? Number(maxHopsRaw) : undefined,
-      venuesRoot: join(listenerRoot, "src/searcher/venues/selector-native"),
-      acceptanceRoot:
-        process.env.SEARCHER_PROTOCOL_ACCEPTANCE_ROOT ?? DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
-      releaseDir: batchCodeRoot.releaseDir,
-      exactReproduction: batchExactReproduction,
-      disabledSelectors,
-      startupRevertFilter: "0",
-    });
 
     const ensureReadyPoolWindowsForBlocks = async (
       targetBlocks: readonly number[],
@@ -2411,7 +2393,9 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
             anchorBlock: grp.anchorBlock,
             isExactPinned: isGroupExactPinned,
             hasAutoSelectedLiveSnapshot: isGroupAutoLiveSnapshot,
-            tryLiveSnapshot: async () => runChildReplayAttempt(grp.readyPkg, replayRunDir),
+            ...(isGroupAutoLiveSnapshot
+              ? { tryLiveSnapshot: async () => runChildReplayAttempt(grp.readyPkg, replayRunDir) }
+              : {}),
             onSnapshotFallback: async (reason) => {
               await rm(replayRunDir, { recursive: true, force: true }).catch(() => {});
               console.warn(
@@ -4003,6 +3987,10 @@ async function main(): Promise<void> {
     {
       loadLiveRunOrderflowIndex,
     },
+    {
+      evaluateReplayOrderflowEvidence,
+      loadReadyTouchBindingsWithContract,
+    },
   ] = await Promise.all([
     import("ethers"),
     import("../shared/state/alchemy-rpc-meter.js"),
@@ -4023,6 +4011,7 @@ async function main(): Promise<void> {
     import("./runtime/live-blockscan-runtime.js"),
     import("./runtime/live-snapshot-client.js"),
     import("./live-run-victim-selector.js"),
+    import("./orderflow/orderflow-evidence.js"),
   ]);
 
   assertFamilyActivationEnvironment(PRODUCTION_FAMILY_ACTIVATIONS, process.env);
@@ -4923,44 +4912,48 @@ async function main(): Promise<void> {
         anchorBlock,
         isExactPinned: isExactSinglePinned,
         hasAutoSelectedLiveSnapshot: autoMatchedLiveEpoch !== null,
-        tryLiveSnapshot: async () => {
-          assert(autoMatchedLiveEpoch !== null, "autoMatchedLiveEpoch required for live-snapshot recovery");
-          const unpacked = await exportAndUnpackLiveSnapshot({
-            pointerFile: autoMatchedLiveEpoch.pointerFile,
-            anchorBlock,
-            includeReady: !values["ready-dir"],
-            targetDir: join(runDir, "live-snapshot"),
-            orderflowTargetBlocks: [targetBlock],
-          });
-          if (existsSync(unpacked.staticBindingsDir)) {
-            await cp(unpacked.staticBindingsDir, staticBindingsDir, { recursive: true, force: true });
-          }
-          if (!values["ready-dir"] && unpacked.acceptanceEnv) {
-            applyLiveSnapshotAcceptanceEnv(process.env, unpacked.acceptanceEnv);
-          }
-          codeOverride = autoMatchedLiveEpoch.epochOverride;
-          process.env.SEARCHER_DRY_RUN_BOTVM_CODE_OVERRIDE = autoMatchedLiveEpoch.epochOverride;
-          liveSeedStateDir = unpacked.stateDir;
-          if (!values["ready-dir"]) {
-            assert(unpacked.readyDir !== null, `live snapshot ${autoMatchedLiveEpoch.pointerFile} missing ready/`);
-            liveReadySourceDir = unpacked.readyDir;
-          }
-          readyRef = values["ready-dir"]
-            ? await resolveNonSnapshotReadyPackage()
-            : await importReadyPackageToIsolatedDir({
-                sourceReadyDir: liveReadySourceDir!,
-                targetReadyRoot: dirs.readyDir,
-                subDirName: "package",
-                strictMaxToBlock,
-              });
-          await sealReadyCompanionEnvForReplay(readyRef);
-          refreshSharedSyncPlan(readyRef);
-          process.env.SEARCHER_DISCOVERY_TO_BLOCK = String(resolveDiscoveryAnchorBlock());
-          await prepareContinuationSeedState();
-          isolatedBindingStore.reloadFromCacheFile();
-          const warmSummary = await runWarmAttempt();
-          return { warmSummary, unpacked };
-        },
+        ...(autoMatchedLiveEpoch !== null
+          ? {
+              tryLiveSnapshot: async () => {
+                const matchedEpoch = autoMatchedLiveEpoch!;
+                const unpacked = await exportAndUnpackLiveSnapshot({
+                  pointerFile: matchedEpoch.pointerFile,
+                  anchorBlock,
+                  includeReady: !values["ready-dir"],
+                  targetDir: join(runDir, "live-snapshot"),
+                  orderflowTargetBlocks: [targetBlock],
+                });
+                if (existsSync(unpacked.staticBindingsDir)) {
+                  await cp(unpacked.staticBindingsDir, staticBindingsDir, { recursive: true, force: true });
+                }
+                if (!values["ready-dir"] && unpacked.acceptanceEnv) {
+                  applyLiveSnapshotAcceptanceEnv(process.env, unpacked.acceptanceEnv);
+                }
+                codeOverride = matchedEpoch.epochOverride;
+                process.env.SEARCHER_DRY_RUN_BOTVM_CODE_OVERRIDE = matchedEpoch.epochOverride;
+                liveSeedStateDir = unpacked.stateDir;
+                if (!values["ready-dir"]) {
+                  assert(unpacked.readyDir !== null, `live snapshot ${matchedEpoch.pointerFile} missing ready/`);
+                  liveReadySourceDir = unpacked.readyDir;
+                }
+                readyRef = values["ready-dir"]
+                  ? await resolveNonSnapshotReadyPackage()
+                  : await importReadyPackageToIsolatedDir({
+                      sourceReadyDir: liveReadySourceDir!,
+                      targetReadyRoot: dirs.readyDir,
+                      subDirName: "package",
+                      strictMaxToBlock,
+                    });
+                await sealReadyCompanionEnvForReplay(readyRef);
+                refreshSharedSyncPlan(readyRef);
+                process.env.SEARCHER_DISCOVERY_TO_BLOCK = String(resolveDiscoveryAnchorBlock());
+                await prepareContinuationSeedState();
+                isolatedBindingStore.reloadFromCacheFile();
+                const warmSummary = await runWarmAttempt();
+                return { warmSummary, unpacked };
+              },
+            }
+          : {}),
         onSnapshotFallback: async (reason) => {
           console.warn(
             `[searcher/replay-live] ${JSON.stringify({

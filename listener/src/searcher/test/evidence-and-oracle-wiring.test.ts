@@ -16,8 +16,8 @@ import {
 import { LivePricingContinuationStore } from "../blockscan-live-continuation.js";
 import {
   resolveDualColumnOrderflowVerdict,
-  summarizeStateStreamShadowClues,
 } from "../live-dryrun-replay-cli.js";
+import { summarizeStateStreamShadowClues } from "../orderflow/orderflow-evidence.js";
 import {
   loadLiveRunVictimGroups,
   readStateStreamShadowCluesForRun,

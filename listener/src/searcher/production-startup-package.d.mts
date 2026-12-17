@@ -272,6 +272,28 @@ export function buildKeylessDryRunBaseSettings(options?: {
   readonly overrides?: Readonly<Record<string, string>>;
 }): Readonly<Record<string, string>>;
 
+export type HostSelectorAdmissionMode =
+  | "sealed-live-pass"
+  | "acceptance-all-adapted"
+  | "replay-pinned-release"
+  | "replay-explicit";
+
+export interface HostSelectorScopeDescriptor {
+  readonly hostKind: "live" | "dry-run" | "acceptance" | "replay" | "benchmark";
+  readonly mode: HostSelectorAdmissionMode;
+  readonly admitCandidateSelectors: boolean;
+  readonly selectors: readonly string[];
+  readonly scopeDigest: string;
+}
+
+export function resolveHostSelectorScope(input: {
+  readonly hostKind: "live" | "dry-run" | "acceptance" | "replay" | "benchmark";
+  readonly admitCandidateSelectors?: boolean;
+  readonly activeSelectors: Iterable<string>;
+  readonly pinnedReleaseSelectors?: Iterable<string> | null;
+  readonly exactReproduction?: boolean;
+}): HostSelectorScopeDescriptor;
+
 export function parseDisabledSelectors(
   raw?: string | Iterable<string> | null,
 ): readonly string[];

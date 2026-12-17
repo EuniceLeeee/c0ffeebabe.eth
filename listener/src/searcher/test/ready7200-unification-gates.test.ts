@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -77,11 +78,15 @@ import { compileStartupPrefix } from "../simulator/startup-prefix-program.js";
 import {
   CLAIM_BINDINGS_FORMAT,
   CLAIM_INSTANCES_FORMAT,
+  claimInstanceKey,
   loadVerifiedClaimBindingStoreSync,
   loadVerifiedClaimTouchBindingsTableSync,
   writeClaimBindingStoreSync,
   writeClaimTouchBindingsTableSync,
+  type ClaimInstanceRow,
 } from "../sql-claim-tables.js";
+import type { ClaimGate2Transport } from "../claim/claim-acceptance-gates.js";
+import { resolveSelectorNativeClaimProgramDescriptors } from "../venues/selector-native-claim.js";
 import { sqlDirectionId, type SqlPriceEdge } from "../sql-edge-price-index.js";
 import {
   assertRequiredReadyTablesForStartup,
@@ -1708,6 +1713,373 @@ test("Review e3df1616 regressions (P0 #1, P1 #2, P1 #3, P1 #4, P1 #5): split anc
         /syntheticOracleFeeTable/,
       );
     });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Review 5ed5e406 regressions (Items 1-4): clean-env CLI selector activation order, explicit Ready/seed without snapshot, missing Touch fallback, and 10/10 Claim cold-start binding parity", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ready7200-review-5ed5e406-"));
+  const listenerRoot = resolve(repoRoot, "listener");
+  const cleanChildEnv = (): NodeJS.ProcessEnv => {
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const k of Object.keys(env)) {
+      if (k.startsWith("SEARCHER_FAMILY_")) delete env[k];
+    }
+    return env;
+  };
+  try {
+    const discoveryFrom = 26_622_373;
+    const discoveryTo = 26_629_572;
+    const targetBlock = 26_629_574;
+    const cutoffHash = `0x${"44".repeat(32)}`;
+    const edge = makeSqlEdge("0x022c0d9f", toBeHex(0x6601, 20), WETH, USDC);
+
+    // ---- Item 1: Fresh subprocess with ZERO pre-set SEARCHER_FAMILY_* env vars ----
+    // Importing live-dryrun-replay-cli.ts MUST NOT freeze Family activation before
+    // resolveReplaySelectorActivationAndScope applies the sealed release activation.json!
+    const pinnedRelDir = join(root, "pinned-rel-022c0d9f");
+    mkdirSync(join(pinnedRelDir, "acceptance"), { recursive: true });
+    writeFileSync(
+      join(pinnedRelDir, "acceptance", "activation.json"),
+      JSON.stringify({
+        activeSelectors: ["0x022c0d9f"],
+        familyEnv: {
+          SEARCHER_FAMILY_SELECTOR_022C0D9F_ENABLED: "1",
+          SEARCHER_FAMILY_SELECTOR_128ACB08_ENABLED: "0",
+        },
+        discoveryToBlock: discoveryTo,
+        discoveryHash: cutoffHash,
+      }),
+    );
+    const wsAccDir = join(root, "ws-acc-128acb08");
+    mkdirSync(wsAccDir, { recursive: true });
+    writeFileSync(
+      join(wsAccDir, "protocol-acceptance-receipt.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        tableAnchorBlock: discoveryTo,
+        tableAnchorBlockHash: cutoffHash,
+        families: { "0x128acb08": { status: "PASS", semanticDigest: "ignored" } },
+      }),
+    );
+
+    const probeScript = `
+      import assert from "node:assert/strict";
+      const { resolveReplaySelectorActivationAndScope } = await import("./src/searcher/live-dryrun-replay-cli.js");
+      const { PRODUCTION_BOTVM_ADDRESS, PRODUCTION_BOTVM_OWNER } = await import("./src/searcher/production-startup-package.mjs");
+      const res = resolveReplaySelectorActivationAndScope({
+        env: process.env,
+        botvmAddress: PRODUCTION_BOTVM_ADDRESS,
+        botvmOwner: PRODUCTION_BOTVM_OWNER,
+        codeOverride: "0",
+        profitMode: "positive-ev",
+        wethInput: "0.05",
+        isPrefixReplay: false,
+        venuesRoot: ${JSON.stringify(join(listenerRoot, "src/searcher/venues/selector-native"))},
+        acceptanceRoot: ${JSON.stringify(wsAccDir)},
+        releaseDir: ${JSON.stringify(pinnedRelDir)},
+        exactReproduction: true,
+      });
+      const { PRODUCTION_FAMILY_ACTIVATIONS } = await import("./src/searcher/venues/production-family-composition.js");
+      const { assertFamilyActivationEnvironment } = await import("./src/searcher/venues/production-families/activation.js");
+      assertFamilyActivationEnvironment(PRODUCTION_FAMILY_ACTIVATIONS, process.env);
+      const act022c = PRODUCTION_FAMILY_ACTIVATIONS.find((a) => a.envKey === "SEARCHER_FAMILY_SELECTOR_022C0D9F_ENABLED");
+      const act128a = PRODUCTION_FAMILY_ACTIVATIONS.find((a) => a.envKey === "SEARCHER_FAMILY_SELECTOR_128ACB08_ENABLED");
+      assert.equal(res.effectiveSelectorScope.mode, "replay-pinned-release");
+      assert.deepEqual(res.effectiveSelectorScope.selectors, ["0x022c0d9f"]);
+      assert.equal(act022c?.enabled, true, "0x022c0d9f must be active in loaded Family catalog");
+      assert.equal(act128a?.enabled, false, "0x128acb08 must be disabled in loaded Family catalog");
+      console.log("ITEM1_SUBPROCESS_PASS");
+    `;
+    const item1Proc = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", probeScript], {
+      cwd: listenerRoot,
+      env: cleanChildEnv(),
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    assert.equal(
+      item1Proc.status,
+      0,
+      `Item 1 clean subprocess failed (status=${item1Proc.status}):\nstdout=${item1Proc.stdout}\nstderr=${item1Proc.stderr}`,
+    );
+    assert(item1Proc.stdout.includes("ITEM1_SUBPROCESS_PASS"));
+
+    // ---- Item 2: Explicit Ready / --warm-only / --no-shared-live-state / --seed-state-dir without Live snapshot ----
+    let pinnedSnapCalls = 0;
+    let pinnedNonSnapCalls = 0;
+    const pinnedNoSnap = await executeReplayRecoveryPlan({
+      anchorBlock: discoveryTo,
+      isExactPinned: true,
+      hasAutoSelectedLiveSnapshot: false,
+      tryLiveSnapshot: async () => {
+        pinnedSnapCalls++;
+        throw new Error("autoMatchedLiveEpoch required for live-snapshot recovery");
+      },
+      tryReady7200Fallback: async (reason) => {
+        pinnedNonSnapCalls++;
+        assert.equal(reason, null);
+        return { ok: true };
+      },
+    });
+    assert.equal(pinnedSnapCalls, 0, "Item 2: tryLiveSnapshot must NOT run when hasAutoSelectedLiveSnapshot is false");
+    assert.equal(pinnedNonSnapCalls, 1);
+    assert.equal(pinnedNoSnap.summary.recoverySource, "explicit-pinned");
+    assert.equal(pinnedNoSnap.summary.attemptedLiveSnapshot, false);
+
+    // Real CLI subprocess smoke across all 3 flag combos reported by Astra (--warm-only, --no-shared-live-state, --seed-state-dir)
+    const cliReadyDir = join(root, "explicit-ready-dir");
+    const { edgeSha256 } = await buildMinimalReadyDir(cliReadyDir, [edge], discoveryFrom, discoveryTo, cutoffHash);
+    writeTouchBindingsTableAtomic({
+      filePath: join(cliReadyDir, "edge-touch-bindings.ndjson.gz"),
+      sourceEdgesSha256: edgeSha256,
+      fromBlock: discoveryFrom,
+      toBlock: discoveryTo,
+      chainId: 1,
+      anchorBlockHash: cutoffHash,
+      edges: [edge],
+      touchesByEdgeKey: new Map(),
+      resourceKeysByEdgeKey: new Map(),
+    });
+    const fakeSeedDir = join(root, "empty-seed-state");
+    mkdirSync(fakeSeedDir, { recursive: true });
+    for (const [label, extraFlags] of [
+      ["warm-only", ["--warm-only"]],
+      ["no-shared-live-state", ["--no-shared-live-state"]],
+      ["seed-state-dir", ["--seed-state-dir", fakeSeedDir]],
+    ] as const) {
+      const cliRunDir = join(root, `cli-run-${label}`);
+      const cliProc = spawnSync(
+        process.execPath,
+        [
+          "--import",
+          "tsx",
+          join(listenerRoot, "src/searcher/live-dryrun-replay-cli.ts"),
+          "--target-block",
+          String(targetBlock),
+          "--ready-dir",
+          cliReadyDir,
+          "--run-dir",
+          cliRunDir,
+          ...extraFlags,
+        ],
+        {
+          cwd: listenerRoot,
+          env: {
+            ...cleanChildEnv(),
+            SEARCHER_LIVE_RPC_URL: "http://127.0.0.1:1",
+            MAINNET_RPC_URL: "http://127.0.0.1:1",
+            SEARCHER_PROTOCOL_ACCEPTANCE_ROOT: wsAccDir,
+          },
+          encoding: "utf8",
+          timeout: 30_000,
+        },
+      );
+      const combined = `${cliProc.stdout}\n${cliProc.stderr}`;
+      assert.equal(
+        combined.includes("plugin activation fixed at startup"),
+        false,
+        `Item 1+2 (${label}): real CLI must never fail with plugin activation fixed at startup:\n${combined}`,
+      );
+      assert.equal(
+        combined.includes("autoMatchedLiveEpoch required for live-snapshot recovery"),
+        false,
+        `Item 2 (${label}): real CLI must never fail with autoMatchedLiveEpoch required:\n${combined}`,
+      );
+      assert.equal(
+        existsSync(join(cliRunDir, "ready", "package", "sql-live-input.json")),
+        true,
+        `Item 2 (${label}): real CLI must advance cleanly through activation and Ready import into isolated dir:\n${combined}`,
+      );
+    }
+
+    // ---- Item 3: Auto-selected Live snapshot missing receipt-declared Touch table falls back ONCE to Ready 7200 ----
+    const brokenSnapDir = join(root, "broken-snap-missing-touch");
+    await buildMinimalReadyDir(brokenSnapDir, [edge], discoveryFrom, discoveryTo, cutoffHash);
+    writeFileSync(
+      join(brokenSnapDir, "protocol-acceptance-receipt.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        tableAnchorBlock: discoveryTo,
+        tableAnchorBlockHash: cutoffHash,
+        touchBindings: {
+          path: "tables/touch-bindings/edge-touch-bindings.ndjson.gz",
+          sha256: "a".repeat(64),
+          sourceEdgesSha256: edgeSha256,
+          rowCount: 1,
+          boundEdgeCount: 0,
+        },
+      }),
+    );
+    let missingTouchFallbackCalls = 0;
+    const item3Auto = await executeReplayRecoveryPlan<unknown>({
+      anchorBlock: discoveryTo,
+      isExactPinned: false,
+      hasAutoSelectedLiveSnapshot: true,
+      tryLiveSnapshot: async () =>
+        importReadyPackageToIsolatedDir({
+          sourceReadyDir: brokenSnapDir,
+          targetReadyRoot: join(root, "item3-auto-iso"),
+          subDirName: "package",
+        }),
+      tryReady7200Fallback: async (reason) => {
+        missingTouchFallbackCalls++;
+        assert(reason && reason.includes("edge-touch-bindings.ndjson.gz"));
+        return { rebuilt: true };
+      },
+    });
+    assert.equal(missingTouchFallbackCalls, 1, "Item 3: auto snapshot missing Touch must trigger Ready 7200 rebuild once");
+    assert.equal(item3Auto.summary.recoverySource, "ready-7200-fallback");
+    assert.equal(item3Auto.summary.rebuiltIsolatedReady, true);
+
+    let missingTouchPinnedCalls = 0;
+    await assert.rejects(
+      () =>
+        executeReplayRecoveryPlan<unknown>({
+          anchorBlock: discoveryTo,
+          isExactPinned: true,
+          hasAutoSelectedLiveSnapshot: true,
+          tryLiveSnapshot: async () =>
+            importReadyPackageToIsolatedDir({
+              sourceReadyDir: brokenSnapDir,
+              targetReadyRoot: join(root, "item3-pinned-iso"),
+              subDirName: "package",
+            }),
+          tryReady7200Fallback: async () => {
+            missingTouchPinnedCalls++;
+            return { rebuilt: true };
+          },
+        }),
+      /forbids silent Ready 7200 fallback/,
+    );
+    assert.equal(missingTouchPinnedCalls, 0, "Item 3: exact pinned mode must still forbid silent fallback");
+
+    // ---- Item 4: Real 10-instance 0xbc25cf77 Claim cold start via materializeReadyCompanionTables binds 10/10 ----
+    const claimDef = JSON.parse(
+      readFileSync(
+        join(listenerRoot, "src/searcher/venues/selector-native/selector-bc25cf77-family/selector-bc25cf77.json"),
+        "utf8",
+      ),
+    );
+    const expectedClaimProgs = resolveSelectorNativeClaimProgramDescriptors(claimDef);
+    assert.equal(expectedClaimProgs.length, 1);
+    assert.equal(expectedClaimProgs[0]!.programId, "v2-skim");
+
+    const skimSel = "0xbc25cf77";
+    const tokA = toBeHex(0xaaaa, 20).toLowerCase();
+    const tokB = toBeHex(0xbbbb, 20).toLowerCase();
+    const pairIface = new Interface([
+      "function token0() view returns (address)",
+      "function token1() view returns (address)",
+      "function getReserves() view returns (uint112, uint112, uint32)",
+    ]);
+    const balIface = new Interface(["function balanceOf(address) view returns (uint256)"]);
+    const claimTargets = Array.from({ length: 10 }, (_, i) => toBeHex(0x7000 + i, 20).toLowerCase());
+    const claimInstances: ClaimInstanceRow[] = claimTargets.map((target, idx) => ({
+      claimInstanceKey: claimInstanceKey({
+        chainId: 1,
+        selector: skimSel,
+        target,
+        poolNamespace: null,
+        poolId: null,
+        tokenOut: tokA,
+      }),
+      chainId: 1,
+      familyId: "selector-native-0xbc25cf77",
+      selector: skimSel,
+      target,
+      poolNamespace: null,
+      poolId: null,
+      tokenOut: tokA,
+      observations: 1,
+      witnesses: [
+        {
+          blockNumber: discoveryTo,
+          blockHash: cutoffHash,
+          txHash: `0x${String(idx + 1).padStart(64, "0")}`,
+          transactionIndex: 10,
+          traceAddress: "0",
+          calldata: `${skimSel}${"0".repeat(24)}${ORIGIN.slice(2).toLowerCase()}`,
+          recipient: ORIGIN.toLowerCase(),
+          amountOutRaw: "203240000000000",
+          netClaimRaw: "203240000000000",
+          prepaidInRaw: "0",
+        },
+      ],
+    }));
+    const claimGate2Transport: ClaimGate2Transport = {
+      async getCodeAtSource({ addresses }) {
+        return new Map(addresses.map((a) => [a.toLowerCase(), "0x6080604052"]));
+      },
+      async batchEthCallAtSource({ calls, source }) {
+        const prov = { kind: "revm-strict", fingerprint: "item4-cold-claim" };
+        return calls.map((c) => {
+          const sel = c.data.slice(0, 10).toLowerCase();
+          if (sel === pairIface.getFunction("token0")!.selector.toLowerCase()) {
+            return { id: c.id, ok: true as const, completion: "returned" as const, source, provenance: prov, data: pairIface.encodeFunctionResult("token0", [tokA]) };
+          }
+          if (sel === pairIface.getFunction("token1")!.selector.toLowerCase()) {
+            return { id: c.id, ok: true as const, completion: "returned" as const, source, provenance: prov, data: pairIface.encodeFunctionResult("token1", [tokB]) };
+          }
+          if (sel === pairIface.getFunction("getReserves")!.selector.toLowerCase()) {
+            return { id: c.id, ok: true as const, completion: "returned" as const, source, provenance: prov, data: pairIface.encodeFunctionResult("getReserves", [1000n, 2000n, 1]) };
+          }
+          if (sel === balIface.getFunction("balanceOf")!.selector.toLowerCase()) {
+            return { id: c.id, ok: true as const, completion: "returned" as const, source, provenance: prov, data: balIface.encodeFunctionResult("balanceOf", [1000n]) };
+          }
+          return { id: c.id, ok: false as const, source, failure: "rpc" as const };
+        });
+      },
+    };
+    const claimColdDir = join(root, "claim-cold-10-instances");
+    mkdirSync(claimColdDir, { recursive: true });
+    const claimsSha = sha256Hex("item4-10-claim-instances");
+    const matClaim = await materializeReadyCompanionTables({
+      readyDir: claimColdDir,
+      readyFormat: "sql-live-input/v3",
+      hasClaimSelectors: true,
+      hostKind: "replay",
+      edges: [edge],
+      sourceEdgesSha256: edgeSha256,
+      fromBlock: discoveryFrom,
+      toBlock: discoveryTo,
+      anchorBlockHash: cutoffHash,
+      offlineTouchesByEdgeKey: new Map(),
+      claimInstances,
+      sourceClaimsSha256: claimsSha,
+      claimGate2Transport,
+      claimTraceCall: async () => [],
+      claimProbeObservability: async () => ({
+        observable: true,
+        nonErc20LogCount: 1,
+      }),
+    });
+    const loadedCb = loadVerifiedClaimBindingStoreSync(
+      matClaim.tables.claimBindings!.path,
+      matClaim.tables.claimBindings!.sha256,
+      { enforceSourceClaimsSha256: claimsSha, enforceAnchorBlockHash: cutoffHash },
+    );
+    const loadedCtb = loadVerifiedClaimTouchBindingsTableSync(
+      matClaim.tables.claimTouchBindings!.path,
+      matClaim.tables.claimTouchBindings!.sha256,
+      {
+        enforceSourceClaimsSha256: claimsSha,
+        enforceSourceClaimBindingsSha256: loadedCb.sha256,
+        enforceChainId: 1,
+        enforceAnchorBlockHash: cutoffHash,
+      },
+    );
+    const boundEntries = Object.values(loadedCb.doc.entries);
+    assert.equal(boundEntries.length, 10, "Item 4: cold Ready 7200 Claim materialization must bind 10/10 instances");
+    assert.equal(loadedCtb.header.boundClaimCount, 10);
+    for (const entry of boundEntries) {
+      assert.equal(entry.programId, "v2-skim", "Item 4: cold Claim binding must use canonical Family programId");
+      assert.equal(
+        entry.programHash,
+        expectedClaimProgs[0]!.programHash,
+        "Item 4: cold Claim binding programHash must match shared Family descriptor hash used by Acceptance",
+      );
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

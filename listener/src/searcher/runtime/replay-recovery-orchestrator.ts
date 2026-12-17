@@ -19,7 +19,7 @@ const NON_RECOVERABLE_BUSINESS_OR_FATAL_RE =
   /victim_reverted|victim_failed|no_profitable_amount|final_verification_failed|no_candidates|simulation_reverted|execution_reverted|insufficient_profit|below_ev_gate|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|HTTP 401|HTTP 403|HTTP 429|unauthorized|forbidden|rate limit/i;
 
 const RECOVERABLE_SNAPSHOT_INCOMPATIBILITY_RE =
-  /no matching continuation for these SQL tables|live continuation is incompatible|live continuation anchor reorged|Seed continuation baseline block|ContinuationMismatchError|continuation.*(?:mismatch|corrupt|invalid|checksum|envelope|magic|truncated|incompatible)|snapshot.*(?:export|unpack|corrupt|missing|incompatible|manifest|tar|pointer)|missing ready\/|Ready package.*(?:mismatch|registryDigest|companion|corrupt|missing|exceeds)|edge-touch-bindings.*(?:missing|mismatch|v1 tables are rejected)|sourceEdgesSha256.*differs|SQL discovery window|SQL discovery hash differs|replay executor incompatible with deployed code/i;
+  /no matching continuation for these SQL tables|live continuation is incompatible|live continuation anchor reorged|Seed continuation baseline block|ContinuationMismatchError|continuation.*(?:mismatch|corrupt|invalid|checksum|envelope|magic|truncated|incompatible)|snapshot.*(?:export|unpack|corrupt|missing|incompatible|manifest|tar|pointer)|missing ready\/|Ready package.*(?:mismatch|registryDigest|companion|corrupt|missing|exceeds)|(?:edge-touch-bindings|claim-bindings|claim-touch-bindings)[^\n]*(?:missing|not found|mismatch|v1 tables are rejected|anchorBlockHash|sourceEdgesSha256|sourceClaimsSha256|engineFingerprint|without a verified matching)|required Ready tables[^\n]*(?:missing|mismatch|undeclared)|sourceEdgesSha256.*differs|SQL discovery window|SQL discovery hash differs|replay executor incompatible with deployed code/i;
 
 /**
  * Classifies whether a replay startup / warm failure is a recoverable Live snapshot
@@ -87,7 +87,7 @@ export async function executeReplayRecoveryPlan<T>(
     `invalid replay recovery anchorBlock: ${String(input.anchorBlock)}`,
   );
 
-  if (input.isExactPinned && input.tryLiveSnapshot) {
+  if (input.isExactPinned && input.hasAutoSelectedLiveSnapshot && input.tryLiveSnapshot) {
     try {
       const result = await input.tryLiveSnapshot();
       return Object.freeze({

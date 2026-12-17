@@ -43,12 +43,14 @@ import {
 } from "../claim/claim-touch-bindings.js";
 import { GENERATED_PRODUCTION_FAMILY_ENTRIES } from "../generated/production-family-entries.generated.js";
 import { resolveVerifiedOfflineOracleTouchFacts } from "../sql-oracle-touch-dependencies.js";
-import { compileSelectorNativeClaimFamily } from "../venues/selector-native-claim.js";
+import {
+  compileSelectorNativeClaimFamily,
+  resolveSelectorNativeClaimProgramDescriptors,
+} from "../venues/selector-native-claim.js";
 import {
   selectorNativeFamilyId,
   type SelectorNativeExecutionDefinition,
 } from "../venues/selector-native-definition.js";
-import { selectExecutionPrograms } from "../venues/selector-program-role.js";
 import {
   augmentSqlWithHookDataState,
   mergeSelectorTxCounts,
@@ -690,12 +692,12 @@ export async function materializeReadyCompanionTables(input: {
             if (!selectorsPresent.has(sel)) continue;
             const def = mod.definition as SelectorNativeExecutionDefinition;
             const compiledClaim = compileSelectorNativeClaimFamily(def);
-            const execEntries = selectExecutionPrograms(def);
-            const programDescriptors: ClaimProgramDescriptor[] = execEntries.map((execEntry) => ({
-              programId: String((execEntry.program as { readonly id?: string }).id ?? execEntry.programKey),
-              programKey: execEntry.programKey,
-              programHash: sha256(execEntry.programKey),
-            }));
+            const programDescriptors: ClaimProgramDescriptor[] =
+              resolveSelectorNativeClaimProgramDescriptors(def).map((d) => ({
+                programId: d.programId,
+                programKey: d.programKey,
+                programHash: d.programHash,
+              }));
             const gate2 = await evaluateClaimGate2({
               selector: sel,
               instances,

@@ -862,6 +862,62 @@ export function readSealedReleaseActivation(releaseDir) {
   });
 }
 
+/**
+ * Pure per-host selector admission scope resolver (zero Family-catalog imports so CLIs can
+ * resolve & apply selector activation BEFORE loading `production-family-entries.generated.ts`).
+ */
+export function resolveHostSelectorScope(input) {
+  const admitCandidateSelectors = input?.admitCandidateSelectors === true;
+  if (input?.hostKind === "live" && admitCandidateSelectors) {
+    throw new Error("Live host forbids admitCandidateSelectors=true; Live may run ONLY sealed PASS selectors");
+  }
+  const normalizeSet = (items) =>
+    [...new Set([...items].map((s) => String(s).trim().toLowerCase()).filter((s) => /^0x[0-9a-f]{8}$/.test(s)))].sort();
+
+  let mode;
+  let selectors;
+  if (input?.hostKind === "acceptance") {
+    mode = "acceptance-all-adapted";
+    selectors = normalizeSet(input.activeSelectors);
+  } else if (input?.hostKind === "live") {
+    mode = "sealed-live-pass";
+    selectors = normalizeSet(input.activeSelectors);
+    assert(selectors.length > 0, "Live host requires >= 1 sealed PASS selector");
+  } else if (input?.hostKind === "replay") {
+    if (input.pinnedReleaseSelectors != null) {
+      mode = "replay-pinned-release";
+      selectors = normalizeSet(input.pinnedReleaseSelectors);
+      assert(
+        selectors.length > 0,
+        "Exact pinned release replay requires non-empty sealed selector set",
+      );
+    } else {
+      if (input.exactReproduction) {
+        throw new Error(
+          "Exact historical reproduction requires pinned release selector scope; original release scope is missing",
+        );
+      }
+      mode = "replay-explicit";
+      selectors = normalizeSet(input.activeSelectors);
+    }
+  } else {
+    mode = admitCandidateSelectors ? "acceptance-all-adapted" : "sealed-live-pass";
+    selectors = normalizeSet(input?.activeSelectors ?? []);
+  }
+
+  const scopeDigest = createHash("sha256")
+    .update(JSON.stringify([mode, admitCandidateSelectors, selectors]))
+    .digest("hex");
+
+  return Object.freeze({
+    hostKind: input.hostKind,
+    mode,
+    admitCandidateSelectors,
+    selectors: Object.freeze(selectors),
+    scopeDigest,
+  });
+}
+
 export const PRODUCTION_LIVE_STRATEGIES = Object.freeze([
   "blockscan",
   "backrun",

@@ -196,7 +196,10 @@ import {
   selectorNativeProgramKey,
   type SelectorNativeExecutionDefinition,
 } from "../venues/selector-native-definition.js";
-import { compileSelectorNativeClaimFamily } from "../venues/selector-native-claim.js";
+import {
+  compileSelectorNativeClaimFamily,
+  resolveSelectorNativeClaimProgramDescriptors,
+} from "../venues/selector-native-claim.js";
 import {
   normalizeSelectorNativeCreditDefinition,
   sqlExecutionDefinitionForModule,
@@ -5560,43 +5563,37 @@ export async function runUnifiedProtocolAcceptance(
             );
           }
 
-          const execEntries = selectExecutionPrograms(def);
-          if (execEntries.length === 0 || execEntries.length !== claimFamily.programIds.length) {
+          const resolvedClaimPrograms = resolveSelectorNativeClaimProgramDescriptors(def, {
+            familyDir: claimFamily.familyDir,
+            programFiles: claimFamily.programFiles,
+          });
+          if (
+            resolvedClaimPrograms.length === 0 ||
+            resolvedClaimPrograms.length !== claimFamily.programIds.length
+          ) {
             failureReasons.push(
-              `Claim gate FAIL: program count mismatch (files=${claimFamily.programIds.length}, executionTemplates=${execEntries.length})`,
+              `Claim gate FAIL: program count mismatch (files=${claimFamily.programIds.length}, executionTemplates=${resolvedClaimPrograms.length})`,
             );
           }
 
           const programDescriptors: ClaimProgramDescriptor[] = [];
-          for (let i = 0; i < execEntries.length; i++) {
-            const entry = execEntries[i]!;
-            const progId =
-              claimFamily.programIds[i] ?? String((entry.program as { readonly id?: string }).id ?? entry.programKey);
-            const progFile = claimFamily.programFiles[i];
-            const programHash = progFile
-              ? computeIndependentProgramHash(claimFamily.familyDir, progFile, entry.programKey)
-              : createHash("sha256").update(entry.programKey).digest("hex");
-            const hasSurplusFlow = Boolean(entry.program.surplusFlow);
-            const execEffects = Array.isArray(entry.program.execution?.effects)
-              ? (entry.program.execution.effects as ReadonlyArray<{
-                  readonly kind?: unknown;
-                  readonly maximum?: unknown;
-                  readonly equals?: unknown;
-                }>)
-              : [];
-            const debitEffect = execEffects.find((e) => e?.kind === "debit");
-            const debitZero = Boolean(
-              debitEffect && String(debitEffect.maximum) === "0" && debitEffect.equals === undefined,
-            );
-            if (!hasSurplusFlow || !debitZero) {
+          for (let i = 0; i < resolvedClaimPrograms.length; i++) {
+            const desc = resolvedClaimPrograms[i]!;
+            const expectedFileId = claimFamily.programIds[i];
+            if (expectedFileId && desc.programId !== expectedFileId) {
               failureReasons.push(
-                `Claim gate FAIL: program ${progId} violates zero-input claim contract (surplusFlow=${hasSurplusFlow}, debitZero=${debitZero})`,
+                `Claim gate FAIL: program id mismatch (file=${expectedFileId}, compiled=${desc.programId})`,
+              );
+            }
+            if (!desc.hasSurplusFlow || !desc.debitZero) {
+              failureReasons.push(
+                `Claim gate FAIL: program ${desc.programId} violates zero-input claim contract (surplusFlow=${desc.hasSurplusFlow}, debitZero=${desc.debitZero})`,
               );
             }
             programDescriptors.push({
-              programId: progId,
-              programKey: entry.programKey,
-              programHash,
+              programId: desc.programId,
+              programKey: desc.programKey,
+              programHash: desc.programHash,
             });
           }
 
