@@ -955,8 +955,10 @@
       }
     ],
     "ignoreTransitiveStaticCallsFromSelectors": [
+      "0x2c4e722e",
       "0xceb7f759",
-      "0xd5ed3933"
+      "0xd5ed3933",
+      "0xe91f2f4c"
     ]
   }
 }

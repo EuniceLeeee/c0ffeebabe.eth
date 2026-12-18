@@ -61,6 +61,21 @@
       ]
     },
     {
+      "address": "0x0e3dd634ffbf7ea89bbdcf09ccc463302fd5f903",
+      "scopeKind": "non-price-external",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "ignore",
+          "topics": [
+            "0xc797025feeeaf2cd924c99e9205acb8ec04d5cad21c41ce637a38fb6dee6016a",
+            "0x0109fc6f55cf40689f02fbaad7af7fe7bbac8a3d2186600afc7d3e10cac60271",
+            "0x0559884fd3a460db3073b7fc896cc77986f16e378210ded43186175bf646fc5f"
+          ]
+        }
+      ]
+    },
+    {
       "address": "0x197e90f9fad81970ba7976f33cbd77088e5d7cf7",
       "scopeKind": "non-price-external",
       "settlementBalanceOnly": true,
