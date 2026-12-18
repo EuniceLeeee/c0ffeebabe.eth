@@ -451,6 +451,24 @@ export function verifyLauncherCheck({
  * - In freshPrices mode: copies only current.bin (747 bytes) so archival (new-logical-round) is factually tested.
  * - In resume mode: copies current.bin and read-only symlinks only the referenced immutable baseline/delta files.
  */
+export function hasArchivableContinuationCheckpoint(sourceContDir) {
+  const srcCurrent = join(sourceContDir, 'current.bin');
+  if (!existsSync(srcCurrent)) {
+    return existsSync(join(sourceContDir, 'latest.bin'));
+  }
+  try {
+    const raw = readFileSync(srcCurrent);
+    const payload = raw.length > 65 && raw[64] === 10 ? raw.subarray(65) : raw;
+    const envelope = deserialize(payload);
+    if (envelope?.version === 2) {
+      return Boolean(envelope.pointer);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function stageIsolatedContinuationDir(sourceContDir, tmpContDir, { freshPrices }) {
   mkdirSync(tmpContDir, { mode: 0o700, recursive: true });
   const srcCurrent = join(sourceContDir, 'current.bin');
@@ -758,7 +776,7 @@ export async function verifyIsolatedBootWithSqlObserver({
     const tracker = createBootMilestoneTracker({
       strategy,
       freshPrices,
-      hadExistingCurrentBin: staged.copiedCurrent,
+      hadExistingCurrentBin: staged.copiedCurrent && hasArchivableContinuationCheckpoint(tmpContDir),
       expectedTriggerMode: cfg.SEARCHER_BACKRUN_TRIGGER ?? null,
     });
 

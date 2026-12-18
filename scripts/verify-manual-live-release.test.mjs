@@ -18,6 +18,7 @@ import {
   assessContinuationState,
   createBootMilestoneTracker,
   detectLauncherCliCapabilities,
+  hasArchivableContinuationCheckpoint,
   stageIsolatedContinuationDir,
   verifyMacToCloudCliContract,
   verifyManualLiveRelease,
@@ -342,6 +343,14 @@ test('Gate 3 helper: stageIsolatedContinuationDir copies only current.bin on fre
     assert.deepEqual(freshRes, { copiedCurrent: true, linkedFiles: 0 });
     assert.equal(existsSync(join(freshDst, 'current.bin')), true);
     assert.equal(existsSync(join(freshDst, 'baseline-active.bin')), false);
+    assert.equal(hasArchivableContinuationCheckpoint(freshDst), true);
+
+    const tombstoneDir = join(root, 'tombstone');
+    mkdirSync(tombstoneDir, { mode: 0o700 });
+    const tombPayload = serialize({ version: 2, pointer: null });
+    const tombWrapped = Buffer.concat([Buffer.from(sha(tombPayload) + '\n', 'utf8'), tombPayload]);
+    writeFileSync(join(tombstoneDir, 'current.bin'), tombWrapped);
+    assert.equal(hasArchivableContinuationCheckpoint(tombstoneDir), false);
 
     const resumeDst = join(root, 'resume');
     const resumeRes = stageIsolatedContinuationDir(src, resumeDst, { freshPrices: false });
