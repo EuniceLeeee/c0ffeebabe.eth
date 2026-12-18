@@ -13,6 +13,7 @@ import {
   PRODUCTION_LIVE_STRATEGY_MATRIX,
   RunWindow,
   STRATEGIES,
+  buildRunConfigForStartAndSupervise,
   classifyStopReason,
   failureEvidence,
   makeRunConfig,
@@ -840,6 +841,38 @@ test('receiveKey and redactLauncherLine handle OWNER_PRIVATE_KEY and MEV_BLOCKER
   );
   assert.equal(servoRunCfg.SEARCHER_SERVO_SHADOW_LOG, '/runs/test-servo/backrun-servo-shadow.jsonl');
   assert.equal(servoRunCfg.SERVO_API_KEY, undefined);
+
+  const startCfg = buildRunConfigForStartAndSupervise({
+    isSql: false,
+    profile,
+    release: { config: baseConfig },
+    run: '/runs/test-servo-parity',
+    resumePrices: '0',
+    profitMode: 'positive-ev',
+    catchupSource: 'rpc',
+    strategy: 'backrun',
+    enabledOptionalSources: ['servo'],
+  });
+  const superviseCfg = buildRunConfigForStartAndSupervise({
+    isSql: false,
+    profile,
+    release: { config: baseConfig },
+    run: '/runs/test-servo-parity',
+    resumePrices: '0',
+    profitMode: 'positive-ev',
+    catchupSource: 'rpc',
+    strategy: 'backrun',
+    enabledOptionalSources: ['servo'],
+  });
+  assert.deepEqual(superviseCfg, startCfg);
+  assert.equal(
+    superviseCfg.SEARCHER_BACKRUN_TRIGGER,
+    'mev-blocker,public-mempool,builder-state-stream,servo',
+  );
+  assert.equal(
+    superviseCfg.SEARCHER_SERVO_SHADOW_LOG,
+    '/runs/test-servo-parity/backrun-servo-shadow.jsonl',
+  );
 });
 
 test('SQL-policy profile supports blockscan|backrun strategies, pin checks, and exact packaged release boundary tests', async () => {
