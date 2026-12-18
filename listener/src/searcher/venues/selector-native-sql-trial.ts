@@ -16,6 +16,7 @@ import {contradictedCommittedRoute} from './selector-native-sql-param-guard.js';
 import type {AllowedTaxonomy} from './route-leg-adapter.js';
 import {selectorSourceParameters} from './selector-source-parameters.js';
 import {attachLiveCandidateExecutionOptimization,type LiveCandidateExecutionOptimization} from './declarative-immutable-topology.js';
+import {resolveExecutionLegOptimization,type ExecutionLegPurpose} from '../execution/execution-leg-policy.js';
 
 type Data=Record<string,any>;
 type Edge=SqlLiveEdgeCoordinates & {readonly executionParamEvidence?:unknown};
@@ -23,11 +24,19 @@ type Input={readonly definition:SelectorNativeExecutionDefinition;readonly edge:
   readonly executor:string;readonly transactionOrigin:string;readonly executionRoundingRawUnits?:bigint;
   readonly sourceIdentity?:SelectorSourceIdentity;readonly programKey?:string;
   readonly bindingStore?:SelectorProgramBindingStore;readonly ignoreBindingCache?:boolean;
+  readonly purpose?:ExecutionLegPurpose;
   readonly liveOptimization?:LiveCandidateExecutionOptimization};
 export type SqlQuoteTrialLeg=Readonly<{kind:'sql-quote-trial';programKey:string;leg:RuntimeAmountLeg;
   tokenIn:string;tokenOut:string;poolNamespace:string|null;direction:string;taxonomy:Readonly<AllowedTaxonomy>}>;
 export type SqlQuoteTrialResult={legs:readonly SqlQuoteTrialLeg[];issues:readonly string[];complete:boolean};
 const addr=fastLowerAddress;
+const isCreditDefinition=(d:SelectorNativeExecutionDefinition):boolean=>
+  (d as {readonly domain?:string}).domain==='credit'||
+  d.programs.some(p=>Object.hasOwn(p.values?.constants??{},'selectorCreditPolicyFingerprint'));
+const resolvedOptFor=(input:Input,d:SelectorNativeExecutionDefinition)=>
+  input.purpose!==undefined
+    ?resolveExecutionLegOptimization({purpose:input.purpose,isCredit:isCreditDefinition(d)})
+    :input.liveOptimization;
 const own=(v:any,k:string)=>v!=null&&Object.hasOwn(v,k);
 const dic=(v:any):v is Data=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const forbidden=new Set(['__proto__','constructor','prototype']);
@@ -135,8 +144,9 @@ function build(input:Input,p:SelectorNativeProgram,h?:SqlRecipeParamHints,identi
     executionPolicy:{executionRoundingRawUnits:input.executionRoundingRawUnits??MAX_EXECUTION_ROUNDING_RAW_UNITS},binding:strictBinding(binding,'binding')};
   const candidateAst=projection.stateBinding?.candidate;
   const candidate=candidateAst?r.values.evaluate(candidateAst,seed):{target,scope};
-  if(input.liveOptimization&&candidate&&typeof candidate==='object'){
-    attachLiveCandidateExecutionOptimization(candidate,input.liveOptimization);
+  const resolvedOpt=resolvedOptFor(input,definition);
+  if(resolvedOpt&&candidate&&typeof candidate==='object'){
+    attachLiveCandidateExecutionOptimization(candidate,resolvedOpt);
   }
   const ctx={...seed,candidate};
   const descriptor=lazyFields(shape,x=>r.resources.evaluate(x,ctx));
@@ -196,6 +206,17 @@ function build(input:Input,p:SelectorNativeProgram,h?:SqlRecipeParamHints,identi
 export function compileSqlTrialLegs(input:Input):SqlQuoteTrialResult{
   const {edge,definition:d}=input;const legs:SqlQuoteTrialLeg[]=[],issues:string[]=[];let complete=true;
   try{
+    need(!(Object.hasOwn(input,'liveOptimization')&&input.liveOptimization===undefined),
+      'explicit liveOptimization: undefined is forbidden; pass purpose or a resolved optimization');
+    need(!(input.purpose!==undefined&&Object.hasOwn(input,'liveOptimization')),
+      'pass either purpose or liveOptimization, not both');
+    for(const badKey of ['skip','skipOptimization','skipChecks','exempt','exemption','allowWildcard','bypass']){
+      need(!Object.hasOwn(input,badKey),`caller-supplied optimization bypass key "${badKey}" is forbidden`);
+    }
+    if(input.purpose!==undefined){
+      // Validate purpose fail-closed up front so unknown purposes never silently compile unoptimized legs.
+      resolveExecutionLegOptimization({purpose:input.purpose,isCredit:isCreditDefinition(d)});
+    }
     assertDeclarativeExecutionSource(input.source);
     assertExecutionRounding(input.executionRoundingRawUnits??MAX_EXECUTION_ROUNDING_RAW_UNITS);
     need(addr(input.executor)!==ZeroAddress&&addr(input.transactionOrigin)!==ZeroAddress,'invalid trial actors');

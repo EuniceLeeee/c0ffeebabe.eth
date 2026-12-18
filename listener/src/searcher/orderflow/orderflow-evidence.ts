@@ -13,6 +13,7 @@ import { computeTouchedEngineFingerprint } from "../venues/production-pool-log-s
 import type { SqlPriceEdge } from "../sql-edge-price-index.js";
 import { sqlSelectorModules } from "../sql-edge-live-producer.js";
 import {
+  classifyReplaySubmissionSummary,
   classifyVictimOrderflowVisibility,
   persistOrderflowJournalCloseReceipt,
   type IndexedOrderflowWindow,
@@ -23,11 +24,19 @@ import {
   type OrderflowTxVisibilityStatus,
   type OrderflowVisibilityStatus,
   type PersistedCloseReceiptOutcome,
+  type ReplaySubmissionEvidenceSummary,
+  type ReplaySubmissionStage,
   type StateStreamRoleEvidence,
   type StateStreamVisibilityMatch,
 } from "./observed-orderflow-journal.js";
 
-export { persistOrderflowJournalCloseReceipt, type PersistedCloseReceiptOutcome };
+export {
+  classifyReplaySubmissionSummary,
+  persistOrderflowJournalCloseReceipt,
+  type PersistedCloseReceiptOutcome,
+  type ReplaySubmissionEvidenceSummary,
+  type ReplaySubmissionStage,
+};
 
 export interface ReplayOrderflowTriageLegLike {
   readonly pool: string;
@@ -249,24 +258,31 @@ export function extractReplayStateStreamEvidenceKeys(input: {
   readonly touchBindings?: LoadedTouchBindingsTable | null;
   readonly readyEdgesById?: ReadonlyMap<string, Pick<SqlPriceEdge, "candidateInstanceKey" | "poolAddress" | "poolId" | "selector" | "tokenIn" | "tokenOut">> | null;
   readonly oracleTouchSelectors?: ReadonlySet<string>;
+  readonly victimTxToOverride?: string | null;
+  readonly pricedPoolAddressesOverride?: readonly string[];
+  readonly verifiedStateDiffAddressesOverride?: readonly string[];
 }): ReplayStateStreamEvidenceKeys {
   const rec = input.triageRecord;
-  if (!rec) {
-    return Object.freeze({
-      pricedPoolAddresses: Object.freeze([]),
-      verifiedStateDiffAddresses: Object.freeze([]),
-      coincidentalStateDiffClueAddresses: Object.freeze([]),
-      isPropAmmCandidate: false,
-      matchedEdgeCount: 0,
-    });
-  }
   const oracleSels = input.oracleTouchSelectors ?? getProductionOracleTouchSelectors();
   const pricedPools = new Set<string>();
   const verifiedStateDiffs = new Set<string>();
   let isPropAmmCandidate = false;
   let matchedEdgeCount = 0;
 
-  for (const leg of rec.legs) {
+  for (const addr of input.pricedPoolAddressesOverride ?? []) {
+    if (ADDRESS20_RE.test(addr)) {
+      pricedPools.add(addr.toLowerCase());
+      isPropAmmCandidate = true;
+    }
+  }
+  for (const addr of input.verifiedStateDiffAddressesOverride ?? []) {
+    if (ADDRESS20_RE.test(addr)) {
+      verifiedStateDiffs.add(addr.toLowerCase());
+      isPropAmmCandidate = true;
+    }
+  }
+
+  for (const leg of rec?.legs ?? []) {
     if (leg.selector && oracleSels.has(leg.selector.toLowerCase())) {
       isPropAmmCandidate = true;
       if (leg.pool && ADDRESS20_RE.test(leg.pool) && !leg.poolId) {
@@ -275,7 +291,7 @@ export function extractReplayStateStreamEvidenceKeys(input: {
     }
   }
 
-  for (const leg of rec.coverage?.legs ?? []) {
+  for (const leg of rec?.coverage?.legs ?? []) {
     const selLow = leg.selector?.toLowerCase() ?? "";
     const legIsOracle = selLow.length > 0 && oracleSels.has(selLow);
     if (legIsOracle) {
@@ -310,8 +326,9 @@ export function extractReplayStateStreamEvidenceKeys(input: {
   }
 
   const coincidentalClues = new Set<string>();
-  if (rec.victimTxTo && ADDRESS20_RE.test(rec.victimTxTo)) {
-    const vTo = rec.victimTxTo.toLowerCase();
+  const effectiveVictimTxTo = input.victimTxToOverride ?? rec?.victimTxTo ?? null;
+  if (effectiveVictimTxTo && ADDRESS20_RE.test(effectiveVictimTxTo)) {
+    const vTo = effectiveVictimTxTo.toLowerCase();
     if (!verifiedStateDiffs.has(vTo) && !pricedPools.has(vTo)) {
       coincidentalClues.add(vTo);
     }
@@ -400,6 +417,9 @@ export function evaluateReplayOrderflowEvidence(input: {
   readonly readyEdgesById?: ReadonlyMap<string, Pick<SqlPriceEdge, "candidateInstanceKey" | "poolAddress" | "poolId" | "selector" | "tokenIn" | "tokenOut">> | null;
   readonly oracleTouchSelectors?: ReadonlySet<string>;
   readonly victimHashOverride?: string | null;
+  readonly victimTxToOverride?: string | null;
+  readonly pricedPoolAddressesOverride?: readonly string[];
+  readonly verifiedStateDiffAddressesOverride?: readonly string[];
   readonly targetBlockOverride?: number | null;
   readonly expectedParentBlockHash?: string | null;
   readonly expectedTargetBlockHash?: string | null;
@@ -407,17 +427,29 @@ export function evaluateReplayOrderflowEvidence(input: {
   readonly requireBlockSeal?: boolean;
 }): ReplayOrderflowVisibilitySummary | null {
   const rec = input.triageRecord;
-  if (!rec && !input.victimHashOverride) return null;
+  if (
+    !rec &&
+    !input.victimHashOverride &&
+    !input.victimTxToOverride &&
+    !(input.pricedPoolAddressesOverride?.length) &&
+    !(input.verifiedStateDiffAddressesOverride?.length)
+  ) {
+    return null;
+  }
   if (rec?.strategyKind === "EXCLUDED") return null;
   const targetBlk = input.targetBlockOverride ?? rec?.replayTargetBlock ?? rec?.blockNumber ?? null;
   if (targetBlk === null) return null;
 
   const winIdx = input.windowIndex ?? null;
+  const effectiveVictimTxTo = input.victimTxToOverride ?? rec?.victimTxTo ?? null;
   const keys = extractReplayStateStreamEvidenceKeys({
     triageRecord: rec,
     touchBindings: input.touchBindings,
     readyEdgesById: input.readyEdgesById,
     oracleTouchSelectors: input.oracleTouchSelectors,
+    victimTxToOverride: effectiveVictimTxTo,
+    pricedPoolAddressesOverride: input.pricedPoolAddressesOverride,
+    verifiedStateDiffAddressesOverride: input.verifiedStateDiffAddressesOverride,
   });
 
   if (rec?.strategyKind === "BLOCKSCAN" && !input.victimHashOverride) {
@@ -477,7 +509,7 @@ export function evaluateReplayOrderflowEvidence(input: {
     if (!tbUnavailableReason) return summary;
     const stateDiffAffected =
       keys.isPropAmmCandidate ||
-      Boolean(rec?.victimTxTo && ADDRESS20_RE.test(rec.victimTxTo));
+      Boolean(effectiveVictimTxTo && ADDRESS20_RE.test(effectiveVictimTxTo));
     if (!stateDiffAffected) return summary;
     if (summary.stateStreamStatus === "SEEN_STATE_STREAM") return summary;
     const prevGap = summary.evidenceGapReason ?? null;
@@ -581,7 +613,7 @@ export function evaluateReplayOrderflowEvidence(input: {
     txVisibilityStatus: vis.txVisibilityStatus,
     stateStreamStatus: vis.stateStreamStatus,
     victimTxHash: vis.victimTxHash,
-    victimTxTo: rec?.victimTxTo ?? null,
+    victimTxTo: effectiveVictimTxTo,
     firstSeenHeadBlock: vis.firstSeenHeadBlock,
     firstSeenAtMs: vis.firstSeenAtMs,
     headObservedAtMs: vis.headObservedAtMs,
@@ -594,6 +626,59 @@ export function evaluateReplayOrderflowEvidence(input: {
     evidenceGapReason: vis.evidenceGapReason ?? null,
     stateStreamTelemetryAvailable: vis.stateStreamTelemetryAvailable ?? false,
   }));
+}
+
+/**
+ * Shared single-transaction orderflow Evidence evaluator so single-tx replay (`--backrun-victim-tx`)
+ * and batch replay (`--tx` / `--live-run`) consume the exact same touch-bindings loader, query keys,
+ * integrity checks, and classification logic (R04 / R06).
+ */
+export function evaluateSingleTxReplayOrderflowEvidence(input: {
+  readonly victimTxHash: string | null;
+  readonly victimTxTo?: string | null;
+  readonly targetBlock: number;
+  readonly expectedParentBlockHash?: string | null;
+  readonly expectedTargetBlockHash?: string | null;
+  readonly expectedRunId?: string | null;
+  readonly windowIndex: IndexedOrderflowWindow | null | undefined;
+  readonly readyDir?: string | null;
+  readonly releaseDir?: string | null;
+  readonly acceptanceDir?: string | null;
+  readonly inputPath?: string | null;
+  readonly strictProduction?: boolean;
+  readonly triageRecord?: ReplayOrderflowTriageInput | null;
+  readonly readyEdgesById?: ReadonlyMap<string, Pick<SqlPriceEdge, "candidateInstanceKey" | "poolAddress" | "poolId" | "selector" | "tokenIn" | "tokenOut">> | null;
+  readonly pricedPoolAddressesOverride?: readonly string[];
+  readonly verifiedStateDiffAddressesOverride?: readonly string[];
+}): ReplayOrderflowVisibilitySummary | null {
+  let touchBindings: LoadedTouchBindingsTable | null = null;
+  let touchBindingsUnavailableReason: string | null = null;
+  if (input.readyDir || input.releaseDir || input.acceptanceDir || input.inputPath) {
+    const loaded = loadReadyTouchBindingsWithContract({
+      readyDir: input.readyDir ?? null,
+      releaseDir: input.releaseDir ?? null,
+      acceptanceDir: input.acceptanceDir ?? null,
+      inputPath: input.inputPath ?? null,
+      strictProduction: Boolean(input.strictProduction),
+    });
+    touchBindings = loaded.table;
+    touchBindingsUnavailableReason = loaded.unavailableReason;
+  }
+  return evaluateReplayOrderflowEvidence({
+    triageRecord: input.triageRecord ?? null,
+    windowIndex: input.windowIndex,
+    touchBindings,
+    touchBindingsUnavailableReason,
+    readyEdgesById: input.readyEdgesById ?? null,
+    victimHashOverride: input.victimTxHash,
+    victimTxToOverride: input.victimTxTo ?? null,
+    pricedPoolAddressesOverride: input.pricedPoolAddressesOverride,
+    verifiedStateDiffAddressesOverride: input.verifiedStateDiffAddressesOverride,
+    targetBlockOverride: input.targetBlock,
+    ...(input.expectedParentBlockHash ? { expectedParentBlockHash: input.expectedParentBlockHash } : {}),
+    ...(input.expectedTargetBlockHash ? { expectedTargetBlockHash: input.expectedTargetBlockHash } : {}),
+    ...(input.expectedRunId ? { expectedRunId: input.expectedRunId } : {}),
+  });
 }
 
 // ---------------------------------------------------------------------------

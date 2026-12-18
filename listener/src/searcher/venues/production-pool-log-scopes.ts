@@ -731,6 +731,8 @@ export function computeTouchedEngineFingerprint(): string {
     { rel: "searcher/claim/claim-touch-bindings.ts", url: new URL("../claim/claim-touch-bindings.ts", import.meta.url) },
     { rel: "searcher/rule4-causal-precision-replay.ts", url: new URL("../rule4-causal-precision-replay.ts", import.meta.url) },
     { rel: "searcher/claim/claim-rule4-causal-replay.ts", url: new URL("../claim/claim-rule4-causal-replay.ts", import.meta.url) },
+    { rel: "searcher/witness-replay/rule43-candidate-sampler.ts", url: new URL("../witness-replay/rule43-candidate-sampler.ts", import.meta.url) },
+    { rel: "searcher/witness-replay/witness-selector.ts", url: new URL("../witness-replay/witness-selector.ts", import.meta.url) },
   ];
   for (const s of sources) {
     h.update(s.rel);

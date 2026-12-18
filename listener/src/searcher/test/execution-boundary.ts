@@ -13,6 +13,28 @@ const OPTIMIZATION_POLICY_FLAG_PROPS = new Set([
   "elideEnclosingFlowBoundaryChecks",
 ]);
 
+const FORBIDDEN_CALLER_EXEMPTION_PROPS = new Set([
+  "skip",
+  "skipOptimization",
+  "skipChecks",
+  "exempt",
+  "exemption",
+  "allowWildcard",
+  "bypass",
+]);
+
+const VALID_EXECUTION_LEG_PURPOSE_LITERALS = new Set([
+  "quote-probe",
+  "execution-flow",
+  "acceptance-program-verify",
+]);
+
+const CLAIM_ROOT_ADAPTER_ALLOWED_FILES = new Set([
+  "claim/claim-exit-planner.ts",
+  "templates/path-template.ts",
+  "venues/selector-native-claim-discovery.ts",
+]);
+
 const OPTIMIZATION_POLICY_ALLOWED_FILES = new Set([
   "execution/execution-leg-policy.ts",
   "venues/declarative-execution.ts",
@@ -278,12 +300,13 @@ export function executionBoundaryViolations(file: string, text: string): string[
     "main.ts": ["createProductionRuntime"],
     "test/protocol-acceptance-test.ts": [
       "createProductionRuntime",
-      "resolveExecutionLegOptimization",
       "resolveHostSelectorScope",
       "resolveRequiredReadyTables",
       "materializeReadyCompanionTables",
       "validateReadyCompanionArtifactsContract",
     ],
+    "venues/selector-native-sql-trial.ts": ["resolveExecutionLegOptimization"],
+    "claim/claim-acceptance-gates.ts": ["assembleClaimExecutionPlan"],
     "runtime/live-blockscan-runtime.ts": [
       "createExecutionCore",
       "createExecutionLegAuthority",
@@ -407,6 +430,7 @@ export function executionBoundaryViolations(file: string, text: string): string[
   if (path === "live-dryrun-replay-cli.ts") {
     forbidden.add("extractStateStreamVisibilityHint");
     forbidden.add("queryOrderflowWindow");
+    forbidden.add("BuilderBundleExecutor");
   }
   if (tradeCompilerOrTrigger) {
     forbidden.add("openStageBProbeSession");
@@ -437,7 +461,16 @@ export function executionBoundaryViolations(file: string, text: string): string[
   }
   const checkOptFlagLiterals = !OPTIMIZATION_POLICY_ALLOWED_FILES.has(path);
   const mayHaveOptFlagLiteral = checkOptFlagLiterals && [...OPTIMIZATION_POLICY_FLAG_PROPS].some(p => text.includes(p));
+  const checkClaimImportBoundary = path === "claim/claim-rule4-causal-replay.ts";
+  const checkClaimRootBoundary = !CLAIM_ROOT_ADAPTER_ALLOWED_FILES.has(path) && text.includes("runtime-claim-exit-flow");
+  const checkTrialPurposeCalls =
+    path === "test/protocol-acceptance-test.ts" ||
+    path === "quoted-edge-funnel-gate.ts" ||
+    path === "rule4-causal-precision-replay.ts" ||
+    text.includes("compileSqlTrialLegs") ||
+    text.includes("resolveExecutionLegOptimization");
   if (!required[path] && !runtime && !channel && !tradeCompilerOrTrigger && !protocolCandidateModule && !isGuardedAcceptanceHost && !mayHaveOptFlagLiteral &&
+      !checkClaimImportBoundary && !checkClaimRootBoundary && !checkTrialPurposeCalls &&
       ![...forbidden].some(name => text.includes(name))) return [];
   const tree = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
   const requiredProps: Record<string, string[]> = {
@@ -453,19 +486,24 @@ export function executionBoundaryViolations(file: string, text: string): string[
       startBuilderStateStreamTrigger: ["sharedOrderflowJournal"],
       startMevBlockerBackrunTrigger: ["sharedOrderflowJournal"],
     },
-    "test/protocol-acceptance-test.ts": {
-      compileSqlTrialLegs: ["liveOptimization"],
-    },
   };
-  const used = new Set<string>();
-  const spreads = new Set<string>();
-  const propNames = new Set<string>();
   const failures = new Set<string>();
   const reject = (name: string) => failures.add(`${path} bypasses shared execution via ${name}`);
-  const checkGuardedAcceptanceImport = (specifier: string) => {
+  const checkImportSpecifier = (specifier: string) => {
+    const normalizedSpec = specifier.replaceAll("\\", "/");
+    if (checkClaimImportBoundary) {
+      if (
+        /(?:^|\/)(?:rule4-causal-precision-replay|quoted-edge-funnel-gate|protocol-acceptance-test)(?:\.(?:js|ts|mjs))?$/.test(
+          normalizedSpec,
+        )
+      ) {
+        failures.add(
+          `${path} must not import ordinary replay/acceptance module "${specifier}"; use witness-replay/rule43-candidate-sampler.js`,
+        );
+      }
+    }
     if (!isGuardedAcceptanceHost) return;
     if (!specifier.startsWith(".")) return;
-    const normalizedSpec = specifier.replaceAll("\\", "/");
     const isSiblingInTestDir = normalizedSpec.startsWith("./") || normalizedSpec.includes("/test/");
     if (!isSiblingInTestDir) return;
     const isAllowedSelfOrTestEntry =
@@ -477,54 +515,171 @@ export function executionBoundaryViolations(file: string, text: string): string[
       );
     }
   };
-  const objectHasProp = (arg: ts.Expression | undefined, prop: string): boolean => {
-    if (!arg || !ts.isObjectLiteralExpression(arg)) return false;
+  const findObjectProp = (arg: ts.Expression | undefined, prop: string): ts.ObjectLiteralElementLike | undefined => {
+    if (!arg || !ts.isObjectLiteralExpression(arg)) return undefined;
     for (const p of arg.properties) {
       if (ts.isPropertyAssignment(p)) {
         const name = ts.isIdentifier(p.name) || ts.isStringLiteral(p.name) ? p.name.text : "";
-        if (name === prop) return true;
+        if (name === prop) return p;
       } else if (ts.isShorthandPropertyAssignment(p) && p.name.text === prop) {
-        return true;
+        return p;
       }
     }
-    return false;
+    return undefined;
   };
-  function visit(node: ts.Node) {
-    if (isGuardedAcceptanceHost) {
-      if (
-        (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
-        node.moduleSpecifier &&
-        ts.isStringLiteralLike(node.moduleSpecifier)
-      ) {
-        checkGuardedAcceptanceImport(node.moduleSpecifier.text);
+  const objectHasProp = (arg: ts.Expression | undefined, prop: string): boolean => findObjectProp(arg, prop) !== undefined;
+  const isUndefinedExpr = (expr: ts.Expression): boolean =>
+    (ts.isIdentifier(expr) && expr.text === "undefined") ||
+    ts.isVoidExpression(expr);
+
+  // Build intra-file reachability index so dead/unreferenced top-level functions (e.g.
+  // `function detached() { return createProductionRuntime({}); }`) can NEVER satisfy
+  // `required[path]`, while exported declarations, top-level executable statements, and
+  // any helper transitively referenced by them are genuinely reachable.
+  const hasExportModifier = (node: ts.Node): boolean =>
+    ts.canHaveModifiers(node) && Boolean(ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword));
+  const topLevelHelpers = new Map<string, ts.Node>();
+  const topLevelFunctionDecls = new Map<string, ts.FunctionDeclaration>();
+  const entryRoots: ts.Node[] = [];
+
+  for (const stmt of tree.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+      topLevelFunctionDecls.set(stmt.name.text, stmt);
+      if (hasExportModifier(stmt)) {
+        entryRoots.push(stmt);
+      } else {
+        topLevelHelpers.set(stmt.name.text, stmt);
       }
-      if (
-        ts.isCallExpression(node) &&
-        node.expression.kind === ts.SyntaxKind.ImportKeyword &&
-        node.arguments.length > 0 &&
-        ts.isStringLiteralLike(node.arguments[0]!)
-      ) {
-        checkGuardedAcceptanceImport(node.arguments[0]!.text);
-      }
+      continue;
     }
-    if (ts.isSpreadAssignment(node) && ts.isPropertyAccessExpression(node.expression)) {
-      spreads.add(node.expression.name.text);
+    if (ts.isClassDeclaration(stmt) && stmt.name) {
+      if (hasExportModifier(stmt)) entryRoots.push(stmt);
+      else topLevelHelpers.set(stmt.name.text, stmt);
+      continue;
+    }
+    if (ts.isVariableStatement(stmt)) {
+      if (hasExportModifier(stmt)) {
+        entryRoots.push(stmt);
+      } else {
+        for (const decl of stmt.declarationList.declarations) {
+          const isLazyFn =
+            decl.initializer &&
+            (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer));
+          if (ts.isIdentifier(decl.name) && isLazyFn && decl.initializer) {
+            topLevelHelpers.set(decl.name.text, decl.initializer);
+          } else {
+            entryRoots.push(decl);
+          }
+        }
+      }
+      continue;
+    }
+    if (ts.isImportDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt) || ts.isInterfaceDeclaration(stmt)) {
+      continue;
+    }
+    entryRoots.push(stmt);
+  }
+
+  const collectReachableSymbols = (roots: readonly ts.Node[], excludeHelpers?: ReadonlySet<string>) => {
+    const visitedNodes = new Set<ts.Node>();
+    const queue: ts.Node[] = [...roots];
+    const used = new Set<string>();
+    const spreads = new Set<string>();
+    const propNames = new Set<string>();
+
+    const walk = (node: ts.Node) => {
+      if (ts.isSpreadAssignment(node) && ts.isPropertyAccessExpression(node.expression)) {
+        spreads.add(node.expression.name.text);
+      }
+      if (ts.isPropertyAssignment(node)) {
+        const propName = ts.isIdentifier(node.name) || ts.isStringLiteral(node.name) ? node.name.text : "";
+        if (propName) propNames.add(propName);
+      }
+      if (ts.isShorthandPropertyAssignment(node)) {
+        propNames.add(node.name.text);
+      }
+      if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+        const expr = node.expression;
+        const name = ts.isIdentifier(expr) ? expr.text : ts.isPropertyAccessExpression(expr) ? expr.name.text :
+          ts.isElementAccessExpression(expr) && ts.isStringLiteral(expr.argumentExpression) ? expr.argumentExpression.text : "";
+        if (name) used.add(name);
+      }
+      if (ts.isIdentifier(node)) {
+        if (!excludeHelpers?.has(node.text)) {
+          const helper = topLevelHelpers.get(node.text);
+          if (helper && !visitedNodes.has(helper)) {
+            const parent = node.parent;
+            const isPropertyKey =
+              (ts.isPropertyAccessExpression(parent) && parent.name === node) ||
+              (ts.isPropertyAssignment(parent) && parent.name === node) ||
+              (ts.isFunctionDeclaration(parent) && parent.name === node) ||
+              (ts.isClassDeclaration(parent) && parent.name === node);
+            if (!isPropertyKey) {
+              queue.push(helper);
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, walk);
+    };
+
+    while (queue.length > 0) {
+      const root = queue.shift()!;
+      if (visitedNodes.has(root)) continue;
+      visitedNodes.add(root);
+      walk(root);
+    }
+    return { used, spreads, propNames };
+  };
+
+  // Global AST pass for forbidden symbols, imports, hand-assembled optimizations, and call-site contracts.
+  function visitAll(node: ts.Node) {
+    if (
+      (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+      node.moduleSpecifier &&
+      ts.isStringLiteralLike(node.moduleSpecifier)
+    ) {
+      checkImportSpecifier(node.moduleSpecifier.text);
+    }
+    if (
+      ts.isCallExpression(node) &&
+      node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+      node.arguments.length > 0 &&
+      ts.isStringLiteralLike(node.arguments[0]!)
+    ) {
+      checkImportSpecifier(node.arguments[0]!.text);
     }
     if (ts.isPropertyAssignment(node)) {
       const propName = ts.isIdentifier(node.name) || ts.isStringLiteral(node.name) ? node.name.text : "";
-      if (propName) propNames.add(propName);
       if (checkOptFlagLiterals && OPTIMIZATION_POLICY_FLAG_PROPS.has(propName)) {
         failures.add(`${path} hand-assembles execution optimization flag ${propName} outside execution-leg-policy.ts`);
       }
-    }
-    if (ts.isShorthandPropertyAssignment(node)) {
-      propNames.add(node.name.text);
+      if (
+        checkClaimRootBoundary &&
+        propName === "adapterId" &&
+        ts.isStringLiteralLike(node.initializer) &&
+        node.initializer.text === "runtime-claim-exit-flow"
+      ) {
+        failures.add(`${path} hand-constructs runtime-claim-exit-flow root; delegate to assembleClaimExecutionPlan`);
+      }
     }
     if (ts.isImportSpecifier(node) || ts.isExportSpecifier(node)) {
       const name = (node.propertyName ?? node.name).text;
       const compatibilityExport = ts.isExportSpecifier(node) &&
         path === "runtime/live-blockscan-runtime.ts" && name === "createBlockScanLiveAmountSelectorFactory";
       if (forbidden.has(name) && !compatibilityExport) reject(name);
+    }
+    // Catch destructured/aliased forbidden payment or settlement symbols (e.g. `const { planExecutionPayment: fn } = ...`).
+    if (ts.isBindingElement(node)) {
+      const orig = node.propertyName
+        ? (ts.isIdentifier(node.propertyName) || ts.isStringLiteral(node.propertyName) ? node.propertyName.text : "")
+        : (ts.isIdentifier(node.name) ? node.name.text : "");
+      if (orig && forbidden.has(orig)) reject(orig);
+    }
+    // Catch namespace property aliasing of forbidden payment or settlement symbols (e.g. `const f = fees.planExecutionPayment`).
+    if (ts.isPropertyAccessExpression(node)) {
+      const prop = node.name.text;
+      if (forbidden.has(prop) && prop !== "submit") reject(prop);
     }
     if (ts.isStringLiteral(node) && path === "execution/backrun-targets.ts" && node.text === "claim:") {
       failures.add(`${path} branches on protocol-specific literal "claim:" instead of opaque replacementGroupKey`);
@@ -533,7 +688,6 @@ export function executionBoundaryViolations(file: string, text: string): string[
       const expr = node.expression;
       const name = ts.isIdentifier(expr) ? expr.text : ts.isPropertyAccessExpression(expr) ? expr.name.text :
         ts.isElementAccessExpression(expr) && ts.isStringLiteral(expr.argumentExpression) ? expr.argumentExpression.text : "";
-      used.add(name);
       if (forbidden.has(name) || ((runtime || channel) && name === "EthSimulateV1Simulator")) reject(name);
       if (ts.isCallExpression(node)) {
         const callMap = Object.hasOwn(requiredCallProps, path) ? requiredCallProps[path] : undefined;
@@ -545,19 +699,100 @@ export function executionBoundaryViolations(file: string, text: string): string[
             }
           }
         }
+        if (name === "compileSqlTrialLegs" || name === "resolveExecutionLegOptimization") {
+          const arg0 = node.arguments[0];
+          if (arg0 && ts.isObjectLiteralExpression(arg0)) {
+            for (const p of arg0.properties) {
+              const pName = ts.isPropertyAssignment(p)
+                ? (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name) ? p.name.text : "")
+                : ts.isShorthandPropertyAssignment(p) ? p.name.text : "";
+              if (pName && FORBIDDEN_CALLER_EXEMPTION_PROPS.has(pName)) {
+                failures.add(`${path} passes forbidden caller exemption switch "${pName}" to ${name}`);
+              }
+              if (pName === "liveOptimization" && ts.isPropertyAssignment(p) && isUndefinedExpr(p.initializer)) {
+                failures.add(`${path} passes liveOptimization: undefined to ${name}`);
+              }
+              if (pName === "purpose" && ts.isPropertyAssignment(p)) {
+                if (isUndefinedExpr(p.initializer)) {
+                  failures.add(`${path} passes purpose: undefined to ${name}`);
+                } else if (
+                  ts.isStringLiteralLike(p.initializer) &&
+                  !VALID_EXECUTION_LEG_PURPOSE_LITERALS.has(p.initializer.text)
+                ) {
+                  failures.add(`${path} passes unknown purpose "${p.initializer.text}" to ${name}`);
+                }
+              }
+            }
+            if (name === "compileSqlTrialLegs" && path === "test/protocol-acceptance-test.ts") {
+              const purposeProp = findObjectProp(arg0, "purpose");
+              const liveOptProp = findObjectProp(arg0, "liveOptimization");
+              if (liveOptProp) {
+                failures.add(`${path} must pass purpose: "acceptance-program-verify" to compileSqlTrialLegs instead of hand-wired liveOptimization`);
+              }
+              if (
+                !purposeProp ||
+                !ts.isPropertyAssignment(purposeProp) ||
+                !ts.isStringLiteralLike(purposeProp.initializer) ||
+                purposeProp.initializer.text !== "acceptance-program-verify"
+              ) {
+                failures.add(`${path} calls compileSqlTrialLegs without required purpose: "acceptance-program-verify"`);
+              }
+            }
+            if (
+              name === "compileSqlTrialLegs" &&
+              (path === "quoted-edge-funnel-gate.ts" || path === "rule4-causal-precision-replay.ts")
+            ) {
+              const purposeProp = findObjectProp(arg0, "purpose");
+              if (
+                !purposeProp ||
+                !ts.isPropertyAssignment(purposeProp) ||
+                !ts.isStringLiteralLike(purposeProp.initializer) ||
+                purposeProp.initializer.text !== "quote-probe"
+              ) {
+                failures.add(`${path} calls compileSqlTrialLegs without required purpose: "quote-probe"`);
+              }
+            }
+          }
+        }
       }
     }
-    ts.forEachChild(node, visit);
+    ts.forEachChild(node, visitAll);
   }
-  visit(tree);
+  visitAll(tree);
+
+  const reachable = collectReachableSymbols(entryRoots);
   for (const name of required[path] ?? []) {
-    if (!used.has(name)) failures.add(`${path} missing shared execution call ${name}`);
+    if (!reachable.used.has(name)) failures.add(`${path} missing shared execution call ${name}`);
   }
   for (const name of requiredSpreads[path] ?? []) {
-    if (!spreads.has(name)) failures.add(`${path} missing shared execution settings ${name}`);
+    if (!reachable.spreads.has(name)) failures.add(`${path} missing shared execution settings ${name}`);
   }
   for (const name of requiredProps[path] ?? []) {
-    if (!propNames.has(name)) failures.add(`${path} missing required shared wiring property ${name}`);
+    if (!reachable.propNames.has(name)) failures.add(`${path} missing required shared wiring property ${name}`);
   }
+
+  // Per-entrypoint Evidence check on live-dryrun-replay-cli.ts: disconnecting single-tx
+  // Evidence inside `main` while batch `runBatchTxReplayMode` keeps it MUST be caught!
+  if (path === "live-dryrun-replay-cli.ts") {
+    const batchFn = topLevelFunctionDecls.get("runBatchTxReplayMode");
+    const mainFn = topLevelFunctionDecls.get("main");
+    if (batchFn) {
+      const batchCalls = collectReachableSymbols([batchFn]).used;
+      if (!batchCalls.has("evaluateReplayOrderflowEvidence")) {
+        failures.add(`${path} batch replay entrypoint runBatchTxReplayMode missing evaluateReplayOrderflowEvidence`);
+      }
+    }
+    if (mainFn) {
+      // Exclude batch replay entrypoint so batch Evidence can NEVER mask a disconnected single-tx Evidence path!
+      const mainCalls = collectReachableSymbols([mainFn], new Set(["runBatchTxReplayMode"])).used;
+      if (
+        !mainCalls.has("evaluateReplayOrderflowEvidence") &&
+        !mainCalls.has("evaluateSingleTxReplayOrderflowEvidence")
+      ) {
+        failures.add(`${path} single-tx replay entrypoint main missing evaluateReplayOrderflowEvidence`);
+      }
+    }
+  }
+
   return [...failures];
 }

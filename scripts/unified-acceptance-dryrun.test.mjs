@@ -63,6 +63,7 @@ function makePassRecord(selector, semanticDigest, anchorBlock) {
       quotedEdges: 49,
       effectiveQuotedPct: 98,
       allProgramsVerified: true,
+      refreshCompletenessOk: true,
     },
     programs: [],
     failureReasons: [],

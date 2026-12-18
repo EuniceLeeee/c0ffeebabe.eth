@@ -441,6 +441,7 @@ test('verifyLaunchProtocolAcceptance allows valid PASS active families in ~1ms a
             quotedEdges: 10,
             effectiveQuotedPct: 100,
             allProgramsVerified: true,
+            refreshCompletenessOk: true,
           },
           programs: [{ programId: 'p0-aaaaaaaa', programKey: 'p0', quotedEdges: 10, backrunReplayOk: true, witnessTxHash: '0x' + '2'.repeat(64), preStateExactMatch: true, postVictimBackrunOk: true }],
           failureReasons: [],
@@ -494,7 +495,7 @@ test('verifyLaunchProtocolAcceptance allows valid PASS active families in ~1ms a
           anchorBlock: 22_000_000,
           metrics: {
             selectorTxCount: 100, physicalExcludedTxCount: 0, validSelectorTxCount: 100, coveredTxCount: 100, txDiscoveryPct: 100,
-            discoveredEdges: 10, objectiveExcludedEdges: 0, effectiveQuotableEdges: 10, quotedEdges: 10, effectiveQuotedPct: 100, allProgramsVerified: true,
+            discoveredEdges: 10, objectiveExcludedEdges: 0, effectiveQuotableEdges: 10, quotedEdges: 10, effectiveQuotedPct: 100, allProgramsVerified: true, refreshCompletenessOk: true,
           },
           programs: [{ programId: 'p0-aaaaaaaa', programKey: 'p0', quotedEdges: 10, backrunReplayOk: true, witnessTxHash: '0x' + '2'.repeat(64), preStateExactMatch: true, postVictimBackrunOk: true }],
           failureReasons: [],
@@ -507,7 +508,7 @@ test('verifyLaunchProtocolAcceptance allows valid PASS active families in ~1ms a
           anchorBlock: 22_000_000,
           metrics: {
             selectorTxCount: 100, physicalExcludedTxCount: 0, validSelectorTxCount: 100, coveredTxCount: 100, txDiscoveryPct: 100,
-            discoveredEdges: 10, objectiveExcludedEdges: 0, effectiveQuotableEdges: 10, quotedEdges: 10, effectiveQuotedPct: 100, allProgramsVerified: true,
+            discoveredEdges: 10, objectiveExcludedEdges: 0, effectiveQuotableEdges: 10, quotedEdges: 10, effectiveQuotedPct: 100, allProgramsVerified: true, refreshCompletenessOk: true,
           },
           programs: [{ programId: 'p0-bbbbbbbb', programKey: 'p0', quotedEdges: 10, backrunReplayOk: true, witnessTxHash: '0x' + '3'.repeat(64), preStateExactMatch: true, postVictimBackrunOk: true }],
           failureReasons: [],
@@ -550,7 +551,7 @@ test('verifyLaunchProtocolAcceptance blocks launch on missing, failed, expired (
           anchorBlock: 22_000_000,
           metrics: {
             selectorTxCount: 100, physicalExcludedTxCount: 0, validSelectorTxCount: 100, coveredTxCount: 100, txDiscoveryPct: 100,
-            discoveredEdges: 10, objectiveExcludedEdges: 0, effectiveQuotableEdges: 10, quotedEdges: 10, effectiveQuotedPct: 100, allProgramsVerified: true,
+            discoveredEdges: 10, objectiveExcludedEdges: 0, effectiveQuotableEdges: 10, quotedEdges: 10, effectiveQuotedPct: 100, allProgramsVerified: true, refreshCompletenessOk: true,
           },
           programs: [{ programId: 'p0-aaaaaaaa', programKey: 'p0', quotedEdges: 10, backrunReplayOk: true, witnessTxHash: '0x' + '2'.repeat(64), preStateExactMatch: true, postVictimBackrunOk: true }],
           failureReasons: [],
@@ -784,7 +785,27 @@ test('receiveKey and redactLauncherLine handle OWNER_PRIVATE_KEY and MEV_BLOCKER
     /SERVO_API_KEY/,
   );
 
-  const enabled = resolveEnabledOrderflowSourcesFromReceivedCredentials('backrun', parsedWithServo);
+  // Default preset (requestedOptionalSources=[]) MUST reject unexpected SERVO_API_KEY (S01/S02)
+  assert.throws(
+    () => resolveEnabledOrderflowSourcesFromReceivedCredentials('backrun', parsedWithServo),
+    /unexpected credential SERVO_API_KEY for unenabled orderflow source servo/,
+  );
+
+  // Explicitly requested SERVO without SERVO_API_KEY MUST reject (S02)
+  assert.throws(
+    () =>
+      resolveEnabledOrderflowSourcesFromReceivedCredentials(
+        'backrun',
+        { owner: ownerKey, mevBlocker: mevBlockerKey },
+        { requestedOptionalSources: ['servo'] },
+      ),
+    /enabled orderflow source servo requires SERVO_API_KEY/,
+  );
+
+  // Explicitly requested SERVO with valid SERVO_API_KEY succeeds cleanly
+  const enabled = resolveEnabledOrderflowSourcesFromReceivedCredentials('backrun', parsedWithServo, {
+    requestedOptionalSources: ['servo'],
+  });
   assert.deepEqual(enabled.enabledOptionalSources, ['servo']);
   assert.equal(enabled.credentialFileRecord.SERVO_API_KEY, servoKey);
   const supCreds = resolveSupervisorOrderflowCredentials(
@@ -983,12 +1004,14 @@ test('SQL-policy profile supports blockscan|backrun strategies, pin checks, and 
 
   // Verify packager copies the single canonical bounded-live-launcher.mjs and the packaged file passes fresh-boundary tests
   const packagerSrc = readFileSync(new URL('./package-manual-live-release.mjs', import.meta.url), 'utf8');
+  assert(packagerSrc.includes("join(REPO_ROOT, 'scripts/orderflow-source-catalog.mjs')"));
   assert(packagerSrc.includes("join(REPO_ROOT, 'scripts/bounded-live-launcher.mjs')"));
   assert(!packagerSrc.includes('sql-bounded-live-launcher.mjs'));
 
   const staging = mkdtempSync(join(tmpdir(), 'mev-packaged-launcher-'));
   try {
     for (const file of [
+      'orderflow-source-catalog.mjs',
       'bounded-live-launcher.mjs',
       'sql-live-policy.mjs',
       'production-startup-package.mjs',

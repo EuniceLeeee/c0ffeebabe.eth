@@ -15,6 +15,7 @@ import type { BlockScanRuntimeLoopDependencies } from "../blockscan-runtime-loop
 import type { BlockScanAtomicPolicy } from "../runtime/live-blockscan-runtime.js";
 import type { AdapterWorkControl } from "../adapter-work-intent.js";
 import type { StrictProductionRuntimeSession } from "../strict-production-runtime-session.js";
+import type { ReplayExecutionMode } from "../runtime/runtime-environment.js";
 import type { CanonicalSource } from "../venues/adapter-request-program.js";
 import {
   resolveExecutionLegOptimization,
@@ -50,7 +51,94 @@ export function backrunPolicy(env: NodeJS.ProcessEnv) {
   const evalBudgetMs = Number(env.SEARCHER_BACKRUN_EVAL_BUDGET_MS || "450");
   if (!Number.isSafeInteger(bribeBps) || bribeBps < 0 || bribeBps > 9999) throw new Error("invalid backrun bribe bps");
   if (!Number.isSafeInteger(evalBudgetMs) || evalBudgetMs <= 0) throw new Error("invalid backrun evaluation budget");
-  return Object.freeze({ bribeBps, minNetProfitWei: backrunMinimumNet(env), evalBudgetMs });
+  const publicMempoolTargetBlockSpan: 1 | 2 =
+    (env.SEARCHER_PUBLIC_MEMPOOL_TARGET_BLOCK_SPAN ?? env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN) === "2" ? 2 : 1;
+  const mevBlockerTargetBlockSpan: 1 | 2 =
+    env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN === "1" ? 1 : 2;
+  return Object.freeze({
+    bribeBps,
+    minNetProfitWei: backrunMinimumNet(env),
+    evalBudgetMs,
+    publicMempoolTargetBlockSpan,
+    mevBlockerTargetBlockSpan,
+  });
+}
+
+export type BackrunChannelKind = "public-mempool" | "builder" | "mev-blocker" | "servo" | "state-stream";
+
+export interface ResolvedBackrunChannelConfig {
+  readonly channel: BackrunChannelKind;
+  readonly minNetProfitWei: bigint;
+  readonly targetBlockSpan: 1 | 2;
+  readonly policySource: "production-env" | "recorded-bundle" | "diagnostic-override";
+  readonly diagnosticOverridesApplied: readonly string[];
+}
+
+/**
+ * Single authoritative Backrun/State-Stream channel policy resolver shared by Live triggers
+ * and Historical Replay (R02/R03). Eliminates hardcoded `1_000_000_000_000n` floors and fixed
+ * `targetBlockSpan: 1` mismatches between Live and Replay.
+ */
+export function resolveBackrunChannelConfig(input: {
+  readonly channel: BackrunChannelKind;
+  readonly env: NodeJS.ProcessEnv;
+  readonly replayMode?: ReplayExecutionMode | "diagnostic-override";
+  readonly claimEnabled?: boolean;
+  readonly recordedMinNetProfitWei?: bigint;
+  readonly recordedTargetBlockSpan?: 1 | 2;
+  readonly diagnosticOverrides?: {
+    readonly minNetProfitWei?: bigint;
+    readonly targetBlockSpan?: 1 | 2;
+  };
+}): ResolvedBackrunChannelConfig {
+  const base = backrunPolicy(input.env);
+  const baseSpan: 1 | 2 =
+    input.channel === "state-stream" || input.channel === "servo"
+      ? 1
+      : input.channel === "mev-blocker"
+        ? base.mevBlockerTargetBlockSpan
+        : base.publicMempoolTargetBlockSpan;
+
+  let minNetProfitWei = input.recordedMinNetProfitWei ?? base.minNetProfitWei;
+  let targetBlockSpan: 1 | 2 =
+    input.channel === "state-stream" || input.channel === "servo"
+      ? 1
+      : (input.recordedTargetBlockSpan ?? baseSpan);
+
+  let policySource: ResolvedBackrunChannelConfig["policySource"] =
+    input.recordedMinNetProfitWei !== undefined || input.recordedTargetBlockSpan !== undefined
+      ? "recorded-bundle"
+      : "production-env";
+  const diagnosticOverridesApplied: string[] = [];
+
+  if (input.replayMode === "diagnostic" || input.replayMode === "diagnostic-override") {
+    if (input.diagnosticOverrides?.minNetProfitWei !== undefined) {
+      minNetProfitWei = input.diagnosticOverrides.minNetProfitWei;
+      diagnosticOverridesApplied.push("minNetProfitWei");
+      policySource = "diagnostic-override";
+    } else if (input.claimEnabled && input.recordedMinNetProfitWei === undefined && !input.env.SEARCHER_BACKRUN_MIN_NET_WEI) {
+      minNetProfitWei = 1n;
+      diagnosticOverridesApplied.push("minNetProfitWei(claim-diagnostic)");
+      policySource = "diagnostic-override";
+    }
+    if (
+      input.diagnosticOverrides?.targetBlockSpan !== undefined &&
+      input.channel !== "state-stream" &&
+      input.channel !== "servo"
+    ) {
+      targetBlockSpan = input.diagnosticOverrides.targetBlockSpan;
+      diagnosticOverridesApplied.push("targetBlockSpan");
+      policySource = "diagnostic-override";
+    }
+  }
+
+  return Object.freeze({
+    channel: input.channel,
+    minNetProfitWei,
+    targetBlockSpan,
+    policySource,
+    diagnosticOverridesApplied: Object.freeze(diagnosticOverridesApplied),
+  });
 }
 
 /** One verified execution identity and profile per runtime. Independent simulator
@@ -78,6 +166,8 @@ export function createExecutionCore(input: {
     SEARCHER_BACKRUN_BRIBE_BPS: env.SEARCHER_BACKRUN_BRIBE_BPS, SEARCHER_BRIBE_BPS: env.SEARCHER_BRIBE_BPS,
     SEARCHER_BACKRUN_EVAL_BUDGET_MS: env.SEARCHER_BACKRUN_EVAL_BUDGET_MS,
     SEARCHER_BACKRUN_MIN_NET_WEI: env.SEARCHER_BACKRUN_MIN_NET_WEI,
+    SEARCHER_PUBLIC_MEMPOOL_TARGET_BLOCK_SPAN: env.SEARCHER_PUBLIC_MEMPOOL_TARGET_BLOCK_SPAN,
+    SEARCHER_BACKRUN_TARGET_BLOCK_SPAN: env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN,
   };
   let backrun: ReturnType<typeof backrunPolicy> & { readonly walletFloorWei: typeof walletFloorWei } | undefined;
   return Object.freeze({

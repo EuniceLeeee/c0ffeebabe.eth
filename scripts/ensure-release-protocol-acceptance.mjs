@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -9,6 +10,8 @@ import {
   DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
   assertProtocolAcceptanceLaunchReady,
   diffAcceptanceWork,
+  discoverAdaptedSelectorFamilies,
+  evaluateAcceptanceReleaseAdmission,
   mergeVerifiedCapabilityFingerprints,
   readAcceptanceReceipt,
   resolveAcceptanceLayout,
@@ -57,24 +60,33 @@ async function defaultRunAcceptance({
   seedExportDir,
   seedContinuationDir,
   environment,
+  acceptanceRunId,
 }) {
   const effectiveEnv = {
     ...environment,
     SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER:
       environment?.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER ?? '1',
+    ...(acceptanceRunId ? { MEV_ACCEPTANCE_RUN_ID: acceptanceRunId } : {}),
   };
   try {
     const mod = await import(pathToFileURL(acceptanceRunnerPath).href);
-    return await mod.runUnifiedProtocolAcceptance({
-      venuesRoot,
-      acceptanceRoot,
-      currentHead,
-      forceRefreshTables,
-      rpcUrl,
-      seedExportDir,
-      seedContinuationDir,
-      environment: effectiveEnv,
-    });
+    const prevRunId = process.env.MEV_ACCEPTANCE_RUN_ID;
+    if (acceptanceRunId) process.env.MEV_ACCEPTANCE_RUN_ID = acceptanceRunId;
+    try {
+      return await mod.runUnifiedProtocolAcceptance({
+        venuesRoot,
+        acceptanceRoot,
+        currentHead,
+        forceRefreshTables,
+        rpcUrl,
+        seedExportDir,
+        seedContinuationDir,
+        environment: effectiveEnv,
+      });
+    } finally {
+      if (prevRunId === undefined) delete process.env.MEV_ACCEPTANCE_RUN_ID;
+      else process.env.MEV_ACCEPTANCE_RUN_ID = prevRunId;
+    }
   } catch (err) {
     const code = err && typeof err === 'object' ? err.code : '';
     if (code !== 'ERR_UNKNOWN_FILE_EXTENSION') throw err;
@@ -101,7 +113,7 @@ async function defaultRunAcceptance({
     stdio: 'inherit',
   });
   if (res.error) throw res.error;
-  if (res.status !== 0 && !existsSync(resolveAcceptanceLayout(acceptanceRoot).receiptFile)) {
+  if (res.status !== 0) {
     throw new Error(`protocol-acceptance-test exited with code ${res.status}`);
   }
 }
@@ -135,8 +147,10 @@ async function defaultRunCapabilityChecks({
  * Release preflight gate: checks whether any active family's semanticDigest,
  * shared capability fingerprints, or isolated 7200-block tables are stale,
  * automatically executes the exact invalidated full-acceptance and/or targeted
- * capability verification suites, stamps verified capability fingerprints onto
- * the receipt ONLY after tests pass, and asserts launch readiness fail-closed.
+ * capability verification suites, NEVER forges formal acceptance proofs
+ * (`compiler`, `pricing`, `touch`), stamps only targeted non-full capabilities
+ * after their verification suites pass, and evaluates launch admission via the
+ * shared `evaluateAcceptanceReleaseAdmission` / `assertProtocolAcceptanceLaunchReady` gate.
  */
 export async function ensureReleaseProtocolAcceptance({
   venuesRoot = defaultVenuesRoot,
@@ -152,19 +166,58 @@ export async function ensureReleaseProtocolAcceptance({
   runAcceptance,
   runCapabilityChecks,
   requireCapabilityFingerprints = false,
+  selectionMode = 'explicit',
+  explicitSelectors = undefined,
+  disabledSelectors = [],
+  allowCredit = environment?.SEARCHER_ALLOW_CREDIT_FAMILIES !== '0',
 }) {
   const resolvedVenuesRoot = resolve(venuesRoot);
   const resolvedListenerSrcRoot = listenerSrcRoot ? resolve(listenerSrcRoot) : undefined;
   const resolvedAcceptanceRoot = resolve(acceptanceRoot);
   const layout = resolveAcceptanceLayout(resolvedAcceptanceRoot);
   const receipt = readAcceptanceReceipt(layout.receiptFile);
+
+  let effectiveWorkEnv = environment;
+  if (explicitSelectors !== undefined) {
+    const requestedSet = new Set(
+      [...explicitSelectors].map((s) => String(s).trim().toLowerCase()).filter(Boolean),
+    );
+    effectiveWorkEnv = { ...environment };
+    for (const fam of discoverAdaptedSelectorFamilies(resolvedVenuesRoot, environment)) {
+      if (fam.envKey) {
+        effectiveWorkEnv[fam.envKey] = requestedSet.has(fam.selector) ? '1' : '0';
+      }
+    }
+  } else if (selectionMode === 'auto' && receipt) {
+    const preAdmission = evaluateAcceptanceReleaseAdmission({
+      venuesRoot: resolvedVenuesRoot,
+      receiptPath: layout.receiptFile,
+      currentHead,
+      environment,
+      listenerSrcRoot: resolvedListenerSrcRoot,
+      requireCapabilityFingerprints,
+      selectionMode: 'auto',
+      disabledSelectors,
+      allowCredit,
+    });
+    if (preAdmission.allowedSelectors.length > 0) {
+      const allowedSet = new Set(preAdmission.allowedSelectors);
+      effectiveWorkEnv = { ...environment };
+      for (const fam of discoverAdaptedSelectorFamilies(resolvedVenuesRoot, environment)) {
+        if (fam.envKey) {
+          effectiveWorkEnv[fam.envKey] = allowedSet.has(fam.selector) ? '1' : '0';
+        }
+      }
+    }
+  }
+
   const work = diffAcceptanceWork({
     venuesRoot: resolvedVenuesRoot,
     receipt,
     currentHead,
     refreshIntervalBlocks,
     onlyActive: true,
-    environment,
+    environment: effectiveWorkEnv,
     listenerSrcRoot: resolvedListenerSrcRoot,
   });
 
@@ -186,6 +239,7 @@ export async function ensureReleaseProtocolAcceptance({
   if (needsRerun) {
     const effectiveRpcUrl = readRpcUrl(rpcFile, rpcUrl);
     const runner = runAcceptance ?? defaultRunAcceptance;
+    const acceptanceRunId = randomUUID();
     await runner({
       venuesRoot: resolvedVenuesRoot,
       acceptanceRoot: resolvedAcceptanceRoot,
@@ -195,9 +249,39 @@ export async function ensureReleaseProtocolAcceptance({
       rpcFile,
       seedExportDir,
       seedContinuationDir,
-      environment,
+      environment: effectiveWorkEnv,
       work,
+      acceptanceRunId,
     });
+    const postRunReceipt = readAcceptanceReceipt(layout.receiptFile);
+    if (!postRunReceipt) {
+      throw new Error(
+        `ensureReleaseProtocolAcceptance BLOCKED: formal acceptance rerun did not produce a receipt at ${layout.receiptFile}`,
+      );
+    }
+    if (
+      postRunReceipt.capabilityVerification?.runId &&
+      postRunReceipt.capabilityVerification.runId !== acceptanceRunId
+    ) {
+      throw new Error(
+        `ensureReleaseProtocolAcceptance BLOCKED: receipt runId mismatch (expected=${acceptanceRunId}, receipt=${postRunReceipt.capabilityVerification.runId})`,
+      );
+    }
+    if (work.capabilityFingerprints && (requireCapabilityFingerprints || requiresFullByCapability)) {
+      const requiredFullCaps = requireCapabilityFingerprints
+        ? [...FULL_ACCEPTANCE_REQUIRED_CAPABILITIES]
+        : (capInv?.changedCapabilities ?? []).filter((cap) => FULL_ACCEPTANCE_REQUIRED_CAPABILITIES.has(cap));
+      const missingOrStaleFullCaps = requiredFullCaps.filter(
+        (cap) =>
+          postRunReceipt.capabilityFingerprints?.capabilities?.[cap] !==
+          work.capabilityFingerprints.capabilities[cap],
+      );
+      if (missingOrStaleFullCaps.length > 0) {
+        throw new Error(
+          `ensureReleaseProtocolAcceptance BLOCKED: formal acceptance receipt missing valid proof for [${missingOrStaleFullCaps.join(', ')}] (preflight cannot forge formal acceptance stamps)`,
+        );
+      }
+    }
   }
 
   let capabilityVerified = false;
@@ -208,45 +292,37 @@ export async function ensureReleaseProtocolAcceptance({
       invalidatedGates: capInv.invalidatedGates,
       recommendedTestTargets: targetedTestTargets,
       work,
-      environment,
+      environment: effectiveWorkEnv,
     });
     capabilityVerified = true;
   }
 
+  // Preflight may ONLY merge-stamp targeted non-full capabilities (`optimizationPolicy`, `lowering`,
+  // `settlement`, `sizing`, `evidence`) after their targeted verification suites ran and passed.
+  // Formal acceptance capabilities (`compiler`, `pricing`, `touch`) MUST originate exclusively
+  // from formal acceptance (`protocol-acceptance-test.ts`) and are NEVER forged here.
   if (
-    (needsRerun || capabilityVerified) &&
+    capabilityVerified &&
+    capInv &&
     work.capabilityFingerprints &&
     existsSync(layout.receiptFile)
   ) {
-    const latestReceipt = readAcceptanceReceipt(layout.receiptFile);
-    const verifiedCapabilities = new Set();
-    if (needsRerun) {
-      for (const cap of FULL_ACCEPTANCE_REQUIRED_CAPABILITIES) {
-        verifiedCapabilities.add(cap);
-      }
-      if (!capInv || capInv.coldStart) {
-        for (const cap of Object.keys(work.capabilityFingerprints.capabilities)) {
-          verifiedCapabilities.add(cap);
-        }
-      }
-    }
-    if (capabilityVerified && capInv) {
-      for (const cap of capInv.changedCapabilities) {
-        if (!FULL_ACCEPTANCE_REQUIRED_CAPABILITIES.has(cap) || needsRerun) {
-          verifiedCapabilities.add(cap);
-        }
-      }
-    }
-    const mergedFingerprints = mergeVerifiedCapabilityFingerprints(
-      latestReceipt?.capabilityFingerprints ?? null,
-      work.capabilityFingerprints,
-      [...verifiedCapabilities],
+    const nonFullVerifiedCaps = capInv.changedCapabilities.filter(
+      (cap) => !FULL_ACCEPTANCE_REQUIRED_CAPABILITIES.has(cap),
     );
-    stampReceiptCapabilityFingerprints(layout.receiptFile, mergedFingerprints, {
-      changedCapabilities: capInv?.changedCapabilities ?? [],
-      verifiedTargets: targetedTestTargets,
-      fullAcceptanceReran: needsRerun,
-    });
+    if (nonFullVerifiedCaps.length > 0) {
+      const latestReceipt = readAcceptanceReceipt(layout.receiptFile);
+      const mergedFingerprints = mergeVerifiedCapabilityFingerprints(
+        latestReceipt?.capabilityFingerprints ?? null,
+        work.capabilityFingerprints,
+        nonFullVerifiedCaps,
+      );
+      stampReceiptCapabilityFingerprints(layout.receiptFile, mergedFingerprints, {
+        changedCapabilities: nonFullVerifiedCaps,
+        verifiedTargets: targetedTestTargets,
+        fullAcceptanceReran: needsRerun,
+      });
+    }
   }
 
   const readiness = assertProtocolAcceptanceLaunchReady({
@@ -256,6 +332,10 @@ export async function ensureReleaseProtocolAcceptance({
     environment,
     listenerSrcRoot: resolvedListenerSrcRoot,
     requireCapabilityFingerprints,
+    selectionMode,
+    explicitSelectors,
+    disabledSelectors,
+    allowCredit,
   });
   return Object.freeze({
     reran: needsRerun,

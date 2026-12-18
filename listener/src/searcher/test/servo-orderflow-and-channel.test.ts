@@ -34,7 +34,13 @@ import {
 } from "../runtime/public-mempool-backrun-trigger.js";
 import { scrubBackrunSecrets, type BackrunPendingTxEvent } from "../backrun/types.js";
 import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
-import { getLiveRunVictimShadowSpecs } from "../live-run-victim-selector.js";
+import {
+  getLiveRunVictimShadowSpecs,
+  loadLiveRunVictimGroups,
+} from "../live-run-victim-selector.js";
+import { parseClientArgs } from "../../../../scripts/cloud-live.mjs";
+import { parseRsiArgs } from "../../../../scripts/cloud-live-rsi.mjs";
+import { parseArguments as parseLauncherArgs } from "../../../../scripts/bounded-live-launcher.mjs";
 import {
   TOUCH_BINDINGS_FORMAT,
   TOUCH_BINDINGS_SCHEMA_VERSION,
@@ -673,29 +679,53 @@ test("4-Endpoint Orderflow Source Inheritance Gate propagates scoped 5th source 
       },
     ],
     () => {
-      // 1. Mac Client credential payload
-      const clientPayload = buildClientCredentialPayload("backrun", {
+      // 1. Mac Client credential payload: default preset omits optional keys; explicit opt-in includes & validates them
+      const defaultPayload = buildClientCredentialPayload("backrun", {
         OWNER_PRIVATE_KEY: ownerKey,
         MEV_BLOCKER_KEY: mevKey,
         SERVO_API_KEY: servoUuid,
         FLASH_RELAY_TOKEN: flashToken,
       });
+      assert.equal(defaultPayload.SERVO_API_KEY, undefined, "S01/S02: default preset must NOT forward SERVO_API_KEY");
+      assert.equal(defaultPayload.FLASH_RELAY_TOKEN, undefined, "S04: unenabled optional source must NOT forward credentials");
+
+      const clientPayload = buildClientCredentialPayload(
+        "backrun",
+        {
+          OWNER_PRIVATE_KEY: ownerKey,
+          MEV_BLOCKER_KEY: mevKey,
+          SERVO_API_KEY: servoUuid,
+          FLASH_RELAY_TOKEN: flashToken,
+        },
+        { selectedOptionalSources: ["servo", "flash-relay"] },
+      );
       assert.equal(clientPayload.FLASH_RELAY_TOKEN, flashToken);
       assert.equal(clientPayload.SERVO_API_KEY, servoUuid);
-      assert.equal(
-        buildClientCredentialPayload("blockscan", {
-          OWNER_PRIVATE_KEY: ownerKey,
-          FLASH_RELAY_TOKEN: flashToken,
-          SERVO_API_KEY: servoUuid,
-        }).FLASH_RELAY_TOKEN,
-        undefined,
+      assert.throws(
+        () =>
+          buildClientCredentialPayload(
+            "blockscan",
+            {
+              OWNER_PRIVATE_KEY: ownerKey,
+              FLASH_RELAY_TOKEN: flashToken,
+              SERVO_API_KEY: servoUuid,
+            },
+            { selectedOptionalSources: ["flash-relay"] },
+          ),
+        /not supported for strategy=blockscan/,
       );
 
       // 2. Cloud Launcher validation + optional source enablement + env generation + redaction
       const received = validateReceivedLiveCredentials(clientPayload);
+      assert.throws(
+        () => resolveEnabledOrderflowSourcesFromReceivedCredentials("backrun", received),
+        /unexpected credential/,
+        "S02: unrequested optional credentials must be rejected by launcher",
+      );
       const { enabledOptionalSources } = resolveEnabledOrderflowSourcesFromReceivedCredentials(
         "backrun",
         received,
+        { requestedOptionalSources: ["servo", "flash-relay"] },
       );
       assert.ok(enabledOptionalSources.includes("servo"));
       assert.ok(enabledOptionalSources.includes("flash-relay"));
@@ -853,4 +883,154 @@ test("Active-Selector Touch Isolation Gate excludes un-admitted selectors from L
     touchBindings: rawTouchTable,
   });
   assert.deepEqual(callIndex.get(sharedCallTarget), [activeEdge.candidateInstanceKey]);
+});
+
+test("S03 + S04: Builder/SERVO/seen-only shadow attribution, strict allowlist rejection, and single-registration 5th source with intentional disconnect checks", async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const tmp = mkdtempSync(join(tmpdir(), "s03-s04-orderflow-"));
+  try {
+    const runsRoot = join(tmp, "runs");
+    const runDir = join(runsRoot, "live-2026-12-17T00-00-00-000Z-s03test");
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(
+      join(runDir, "permit.json"),
+      JSON.stringify({ status: "ended", mode: "backrun", firstTargetBlock: 26_640_001, lastTargetBlock: 26_640_010 }),
+    );
+    writeFileSync(join(runDir, "window.json"), JSON.stringify({ activated: true, from: 26_640_000, to: 26_640_009 }));
+    const builderHash = "0x" + "11".repeat(32);
+    const servoHash = "0x" + "22".repeat(32);
+    const seenOnlyHash = "0x" + "33".repeat(32);
+    const rogueHash = "0x" + "99".repeat(32);
+    const makeBundleRow = (victimTxHash: string, source: string, targetBlock: number) => ({
+      victimTxHash,
+      targetBlock,
+      source,
+      mode: "dry-run",
+      wave: 1,
+      coinbaseBidWei: "1100",
+      netProfitWei: "5000000000000000",
+      grossProfitWeth: "2300",
+      baseGasCostWei: "1101",
+      gasUsed: "120000",
+      amountInWeth: "10000000",
+      ts: "2026-12-17T00:00:10Z",
+    });
+    writeFileSync(
+      join(runDir, "rogue-unlisted-shadow.jsonl"),
+      JSON.stringify(makeBundleRow(rogueHash, "rogue", 26_640_005)) + "\n",
+    );
+    const builderRow = makeBundleRow(builderHash, "public-mempool", 26_640_002);
+    const servoRow = makeBundleRow(servoHash, "servo", 26_640_003);
+    const seenOnlyRow = {
+      victimTxHash: seenOnlyHash,
+      status: "no_opportunity",
+      targetBlock: 26_640_004,
+      ts: "2026-12-17T00:00:12Z",
+    };
+    writeFileSync(
+      join(runDir, "backrun-builder-shadow.jsonl"),
+      JSON.stringify(builderRow) + "\n" + JSON.stringify(seenOnlyRow) + "\n",
+    );
+    writeFileSync(join(runDir, "backrun-servo-shadow.jsonl"), JSON.stringify(servoRow) + "\n");
+
+    const loaded = loadLiveRunVictimGroups({
+      runsRoot,
+      spec: runDir,
+      victimMode: "bundled",
+    });
+    const byHash = new Map(loaded.groups.map((g) => [g.victimTxHash.toLowerCase(), g]));
+    assert.equal(byHash.size, 2, "S03: bundled mode must include Builder + SERVO and exclude seen-only + rogue file");
+    assert.deepEqual(byHash.get(builderHash)?.channels, ["public-mempool"]);
+    assert.deepEqual(byHash.get(servoHash)?.channels, ["servo"]);
+    assert.equal(byHash.has(seenOnlyHash), false, "S03: seen-only victim must NOT count as bundled");
+    assert.equal(byHash.has(rogueHash), false, "S03: non-allowlisted file must NOT be read");
+    assert.equal(resolveAllowedRunShadowLogFiles().includes("rogue-unlisted-shadow.jsonl"), false);
+
+    // S04: Independent expectation on SERVO (cannot pass if both Mac & RSI drop SERVO simultaneously)
+    assert.equal(PRODUCTION_ORDERFLOW_SOURCE_REGISTRY.servo.id, "servo");
+    assert.deepEqual(
+      parseClientArgs(["--check", "--strategy", "backrun", "--orderflow-sources", "servo"]).selectedOptionalSources,
+      ["servo"],
+    );
+    assert.deepEqual(
+      parseRsiArgs(["--strategy", "backrun", "--orderflow-sources", "servo"]).selectedOptionalSources,
+      ["servo"],
+    );
+    assert.deepEqual(
+      parseLauncherArgs(["--check", "--strategy", "backrun", "--orderflow-sources", "servo"], {
+        profileMode: "legacy",
+        defaultProfile: "/tmp/p.json",
+      }).selectedOptionalSources,
+      ["servo"],
+    );
+
+    // S04: Register synthetic 5th source ONCE -> Mac, RSI, Launcher, Live env, allowlist & replay all inherit!
+    const customHash = "0x" + "44".repeat(32);
+    writeFileSync(
+      join(runDir, "backrun-synth-relay-shadow.jsonl"),
+      JSON.stringify(makeBundleRow(customHash, "synth-relay", 26_640_006)) + "\n",
+    );
+    withScopedOrderflowSourceExtensions(
+      [
+        {
+          id: "synth-relay",
+          triggerToken: "synth-relay",
+          credentialEnvKey: "SYNTH_RELAY_KEY",
+          receivedProp: "synthRelay",
+          credentialLabel: "SYNTH_RELAY_KEY",
+          credentialPattern: /^sr_[0-9a-f]{12}$/,
+          redactionToken: "[SYNTH_RELAY_KEY_REDACTED]",
+          shadowLogEnvKey: "SEARCHER_SYNTH_RELAY_SHADOW_LOG",
+          shadowLogFile: "backrun-synth-relay-shadow.jsonl",
+          victimReplayChannel: "synth-relay",
+          requiredForStrategies: [],
+          optionalForStrategies: ["backrun"],
+        },
+      ],
+      () => {
+        assert.deepEqual(
+          parseClientArgs(["--check", "--strategy", "backrun", "--orderflow-sources", "synth-relay"]).selectedOptionalSources,
+          ["synth-relay"],
+        );
+        assert.deepEqual(
+          parseRsiArgs(["--strategy", "backrun", "--orderflow-sources", "synth-relay"]).selectedOptionalSources,
+          ["synth-relay"],
+        );
+        assert.deepEqual(
+          parseLauncherArgs(["--check", "--strategy", "backrun", "--orderflow-sources", "synth-relay"], {
+            profileMode: "legacy",
+            defaultProfile: "/tmp/p.json",
+          }).selectedOptionalSources,
+          ["synth-relay"],
+        );
+        const withCustom = loadLiveRunVictimGroups({ runsRoot, spec: runDir, victimMode: "bundled" });
+        const customGroup = withCustom.groups.find((g) => g.victimTxHash.toLowerCase() === customHash);
+        assert.ok(customGroup, "S04: replay must automatically discover newly registered 5th source shadow");
+        assert.deepEqual(customGroup.channels, ["synth-relay"]);
+      },
+    );
+
+    // S04 deliberate disconnect: omitting shadowLogFile/victimReplayChannel drops it from allowlist & replay discovery
+    withScopedOrderflowSourceExtensions(
+      [
+        {
+          id: "broken-relay",
+          triggerToken: "broken-relay",
+          requiredForStrategies: [],
+          optionalForStrategies: ["backrun"],
+        },
+      ],
+      () => {
+        assert.equal(
+          getLiveRunVictimShadowSpecs().some((s) => s.channel === "broken-relay"),
+          false,
+          "S04 disconnect: missing artifact mapping must fail shadow spec expectation",
+        );
+      },
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

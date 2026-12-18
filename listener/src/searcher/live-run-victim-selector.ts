@@ -418,14 +418,16 @@ else:
 
 const SUDO_READ_SHADOWS_SCRIPT = `
 import json, os, sys
-run_dir = sys.argv[1]
+run_dir = os.path.realpath(sys.argv[1])
 allowed = set(json.loads(sys.argv[2])) if len(sys.argv) > 2 else set()
 out = {}
 for name in sys.argv[3:]:
-    if name not in allowed: continue
+    if name not in allowed or "/" in name or "\\\\" in name or ".." in name: continue
     p = os.path.join(run_dir, name)
-    if os.path.isfile(p):
-        out[name] = open(p, "r", encoding="utf-8", errors="replace").read()
+    if not os.path.isfile(p) or os.path.islink(p): continue
+    real_p = os.path.realpath(p)
+    if not real_p.startswith(run_dir + os.sep): continue
+    out[name] = open(real_p, "r", encoding="utf-8", errors="replace").read()
 print(json.dumps(out))
 `;
 

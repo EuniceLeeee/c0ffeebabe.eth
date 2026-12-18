@@ -1695,11 +1695,20 @@ test("F11: parseBackrunReplaySummary separates coarse solver gross from final-si
           expectedNetProfitWei: "12000000000000",
         },
       ],
+      builderBundles: [
+        {
+          mode: "dry-run",
+          targetBlock: 26_640_000,
+          expectedNetProfitWei: "12000000000000",
+        },
+      ],
     },
     "/tmp/nonexistent-replay-dir",
   );
   assert.equal(finalWaveOk.bestSimGrossWei, "240000000000000");
+  assert.equal(finalWaveOk.bestProductionNetEvWei, "12000000000000");
   assert.equal(finalWaveOk.bestSubmittedNetEvWei, "12000000000000");
+  assert.equal(finalWaveOk.submissionStage, "dry_run_accepted");
   assert.equal(finalWaveOk.simPositiveCount, 1);
 
   const kyberDslo = "0xcab2fa2eeab7065b45cbcf6e3936dde2506b4f6c";

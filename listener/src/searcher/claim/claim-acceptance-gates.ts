@@ -4,27 +4,20 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getAddress, Interface, ZeroAddress } from "ethers";
-import { runtimeClaimExitFlowAdapter } from "../../adapters/runtime-amount-program.js";
-import * as adapterRegistry from "../../adapters/registry.js";
-import { compilePlan } from "../../shared/compiler/compiler.js";
-import {
-  buildExecuteCalldata,
-  buildRawExecuteCalldata,
-  canUseRawExecuteCalldata,
-  loadBotVmRuntimeCode,
-} from "../../shared/executor/botvm-executor.js";
+import { loadBotVmRuntimeCode } from "../../shared/executor/botvm-executor.js";
 import {
   assertExecutionRounding,
   MAX_EXECUTION_ROUNDING_RAW_UNITS,
   resolveBlockScanExecutionRounding,
 } from "../../shared/executor/amount-rounding.js";
 import { postJsonRpc } from "../../shared/state/state-backend.js";
-import type { ResolvedPlanNode } from "../../shared/types/plan.js";
+import { assembleClaimExecutionPlan } from "./claim-exit-planner.js";
 import {
   CLAIM_ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT,
   CLAIM_ACCEPTANCE_SCHEMA_VERSION as GUARD_CLAIM_ACCEPTANCE_SCHEMA_VERSION,
   computeIndependentProgramHash,
 } from "../protocol-acceptance-receipt.js";
+import type { ExternalContractLogFact } from "../parquet-edge-touch-bindings.js";
 import type { SqlExtraPoolTouch } from "../strict-production-runtime-session.js";
 import type { SelectorTxCensusEntry } from "../sql-incremental-window-cli.js";
 import type { EthSimulateV1PrefixCall } from "../simulator/eth-simulate-v1.js";
@@ -751,7 +744,8 @@ function normalizePrefixForEthSimulate(calls: readonly EthSimulateV1PrefixCall[]
 
 /**
  * Compile the real BotVM execution step (`runtime-claim-exit-flow` with 0 exit legs) for a
- * bound Claim instance — identical bytecode path used by Live `buildClaimExitPlan`.
+ * bound Claim instance — delegates directly to the shared `assembleClaimExecutionPlan`
+ * used by Live `buildClaimExitPlan`.
  */
 export function buildCompiledClaimBotVmCalldata(input: {
   readonly binding: ClaimBindingEntry;
@@ -770,28 +764,20 @@ export function buildCompiledClaimBotVmCalldata(input: {
   });
   const actionAdapterId = input.claimPlugin.manifest.ownedActionAdapterIds[0];
   assert(actionAdapterId, "claim plugin missing ownedActionAdapterIds[0]");
-  const root: ResolvedPlanNode = {
-    adapterId: "runtime-claim-exit-flow",
-    target: executor,
-    tokenIn: tokenOut,
-    tokenOut,
-    amount: 0n,
-    params: {
-      claimActionAdapterId: actionAdapterId,
-      claimTarget: input.binding.target,
-      claimProgram: claimProgramHex,
-      exitLegs: "[]",
-      minimumReturn: 1n,
-      quoteToleranceRawUnits: 0n,
-    },
-    children: [],
-  };
-  const scriptBytes = adapterRegistry.listAll().some((a) => a.id === "runtime-claim-exit-flow")
-    ? compilePlan(root, executor)
-    : runtimeClaimExitFlowAdapter.encode(root, executor, new Uint8Array(0));
-  return canUseRawExecuteCalldata(scriptBytes)
-    ? buildRawExecuteCalldata(scriptBytes)
-    : buildExecuteCalldata(scriptBytes);
+  const assembled = assembleClaimExecutionPlan({
+    claimActionAdapterId: actionAdapterId,
+    claimTarget: input.binding.target,
+    claimProgram: claimProgramHex,
+    claimToken: tokenOut,
+    settlementToken: tokenOut,
+    exitLegs: [],
+    executor,
+    minimumReturn: 1n,
+    quoteToleranceRawUnits: 0n,
+    preferRawEntry: true,
+  });
+  assert(assembled, "assembleClaimExecutionPlan failed for zero-exit-leg Claim Gate 3 plan");
+  return assembled.calldata;
 }
 
 /**
@@ -1561,6 +1547,8 @@ export interface RunClaimFourGateAcceptanceInput {
   readonly shareScaledTokens?: ReadonlySet<string>;
   readonly familySemanticDigest?: string;
   readonly rule43CacheFilePath?: string;
+  /** Shared Parquet external-contract log facts passed from unified acceptance (optional). */
+  readonly externalContractFacts?: ReadonlyMap<string, ExternalContractLogFact>;
   readonly sourceStore?: WitnessSourceStore;
   readonly txIndexCache?: Map<string, number>;
   readonly lookupTxIndices?: (txHashes: readonly string[]) => Promise<ReadonlyMap<string, number>>;
@@ -1706,6 +1694,7 @@ export async function runClaimFourGateAcceptance(
     instances: input.instances,
     bindings: gate3.survivingBindings,
     touchRows: survivingTouchRows,
+    externalContractFacts: input.externalContractFacts,
   });
   let gate4 = baseGate4;
   if (claimRule43Targets.length > 0) {
@@ -1715,8 +1704,11 @@ export async function runClaimFourGateAcceptance(
         createJsonRpcClaimRule43Probers({
           rpcUrl: input.rpcUrl!,
           anchorBlock: input.anchorSource.number,
+          windowFromBlock: input.fromBlock,
           claimPlugin: input.claimPlugin,
           bindings: gate3.survivingBindings,
+          touchRows: survivingTouchRows,
+          externalContractFacts: input.externalContractFacts,
           sourceStore: input.sourceStore,
           txIndexCache: input.txIndexCache,
           lookupTxIndices: input.lookupTxIndices,
@@ -1730,7 +1722,10 @@ export async function runClaimFourGateAcceptance(
         log: (line) => console.error(line),
       });
       gate4 = mergeClaimRule43IntoAuditResult(baseGate4, causalOutcomes, {
-        expectedTargetCount: claimRule43Targets.length,
+        expectedTargets: claimRule43Targets.map((t) => ({
+          contractAddress: t.contractAddress,
+          selector: t.selector,
+        })),
       });
     } else {
       const synthesizedInconclusive = claimRule43Targets.map((t) =>
@@ -1749,11 +1744,14 @@ export async function runClaimFourGateAcceptance(
         }),
       );
       gate4 = mergeClaimRule43IntoAuditResult(baseGate4, synthesizedInconclusive, {
-        expectedTargetCount: claimRule43Targets.length,
+        expectedTargets: claimRule43Targets.map((t) => ({
+          contractAddress: t.contractAddress,
+          selector: t.selector,
+        })),
       });
     }
   } else {
-    gate4 = mergeClaimRule43IntoAuditResult(baseGate4, [], { expectedTargetCount: 0 });
+    gate4 = mergeClaimRule43IntoAuditResult(baseGate4, [], { expectedTargets: [] });
   }
 
   // Prune Gate-4 quarantined keys from approvedBindings so approved key set strictly equals

@@ -54,10 +54,12 @@ import type {
   TxReadyResolutionStatus,
 } from "./runtime/sql-ready-builder.js";
 import {
+  classifyReplaySubmissionSummary,
   indexOrderflowWindowFile,
   indexOrderflowWindowRecords,
   selectUnconsumedObservedVictimsForBlock,
   type IndexedOrderflowWindow,
+  type ReplaySubmissionStage,
 } from "./orderflow/observed-orderflow-journal.js";
 import type {
   ReadyTouchBindingsLoadOutcome,
@@ -1353,6 +1355,12 @@ export interface ReplayExecutionSummary {
   readonly bestFinalSimGrossWei?: string;
   readonly finalSimSuccessCount?: number;
   readonly bestProductionNetEvWei?: string;
+  readonly bestDryRunAcceptedNetEvWei?: string;
+  readonly bestLiveSubmittedNetEvWei?: string;
+  readonly bestIncludedOnChainNetEvWei?: string;
+  readonly channelAcceptedCount?: number;
+  readonly channelRejectedCount?: number;
+  readonly submissionStage?: ReplaySubmissionStage;
   readonly terminalOutcome?: string | null;
   readonly prefixCompleteness?: string | null;
   readonly bestSubmittedNetEvWei: string;
@@ -1363,41 +1371,15 @@ export interface ReplayExecutionSummary {
 
 /**
  * Parse `logs/backrun-replay-summary.json` emitted by `--backrun-victim-tx` replay.
- * Tolerates absent/empty `waves` arrays and optional `report.diagnostics` or `winningWave`.
- * Separates coarse solver gross (`report.diagnostics.bestGrossWeth`) from mandatory final-sim
- * `waves` / `winningWave` so coarse-only candidates that did not pass final verification are
- * never misreported as `simPositiveCount > 0` (`SIM_POSITIVE_EV_GATED`).
+ * Delegates to the single canonical `classifyReplaySubmissionSummary` in `orderflow/observed-orderflow-journal.ts`
+ * (re-exported from `orderflow/orderflow-evidence.ts`) so coarse solver gross, final-sim candidate EV,
+ * channel rejection, dry-run acceptance, live submission receipts, and on-chain inclusion are strictly separated (`R01`).
  */
 export function parseBackrunReplaySummary(
   summary: any,
   replayRunDir: string,
 ): ReplayExecutionSummary {
-  const outcome = typeof summary?.report?.outcome === "string" ? summary.report.outcome : null;
-  const waves: any[] = Array.isArray(summary?.waves) ? summary.waves : [];
-  const diag = summary?.report?.diagnostics;
-  const bestCoarse = parseSafeBigIntField(diag?.bestCoarseGrossWei ??
-    (summary?.report?.winningWave || waves.length ? undefined : diag?.bestGrossWeth));
-  // Legacy bestGrossWeth mixes coarse and final amounts. Even a threshold
-  // rejection can precede final simulation, so never infer success from it.
-  const verifiedCount = Number.isSafeInteger(diag?.finalSimSuccessCount) && diag.finalSimSuccessCount > 0
-    ? Number(diag.finalSimSuccessCount) : 0;
-  let bestSim = verifiedCount ? parseSafeBigIntField(diag?.bestFinalSimGrossWei) : 0n;
-  let bestNet = 0n;
-  let positiveWaves = 0;
-  const considerWave = (wave: any) => {
-    const gross = parseSafeBigIntField(wave?.expectedGrossProfitWeth);
-    if (gross <= 0n) return;
-    if (gross > bestSim) bestSim = gross;
-    const net = parseSafeBigIntField(wave?.expectedNetProfitWei);
-    if (net > bestNet && outcome !== "standing_position_unauthorized") bestNet = net;
-  };
-  for (const wave of waves) {
-    if (parseSafeBigIntField(wave?.expectedGrossProfitWeth) > 0n) positiveWaves++;
-    considerWave(wave);
-  }
-  considerWave(summary?.report?.winningWave);
-  const simPositiveCount = bestSim > 0n ? Math.max(1, verifiedCount, positiveWaves) : 0;
-
+  const classified = classifyReplaySubmissionSummary(summary);
   const defaultWarmState = join(replayRunDir, "state");
   const canonicalWarmStateDir =
     typeof summary?.canonicalWarmStateDir === "string"
@@ -1408,16 +1390,22 @@ export function parseBackrunReplaySummary(
 
   return {
     replayRunDir,
-    outcome,
-    bestSimGrossWei: bestSim.toString(),
-    bestCoarseGrossWei: bestCoarse.toString(),
-    bestFinalSimGrossWei: bestSim.toString(),
-    finalSimSuccessCount: Math.max(verifiedCount, simPositiveCount),
-    bestProductionNetEvWei: bestNet.toString(),
-    terminalOutcome: outcome,
+    outcome: classified.outcome,
+    bestSimGrossWei: classified.bestSimGrossWei,
+    bestCoarseGrossWei: classified.bestCoarseGrossWei,
+    bestFinalSimGrossWei: classified.bestFinalSimGrossWei,
+    finalSimSuccessCount: classified.finalSimSuccessCount,
+    bestProductionNetEvWei: classified.bestProductionNetEvWei,
+    bestDryRunAcceptedNetEvWei: classified.bestDryRunAcceptedNetEvWei,
+    bestLiveSubmittedNetEvWei: classified.bestLiveSubmittedNetEvWei,
+    bestIncludedOnChainNetEvWei: classified.bestIncludedOnChainNetEvWei,
+    channelAcceptedCount: classified.channelAcceptedCount,
+    channelRejectedCount: classified.channelRejectedCount,
+    submissionStage: classified.submissionStage,
+    terminalOutcome: classified.outcome,
     prefixCompleteness: summary?.prefixCompleteness ?? null,
-    bestSubmittedNetEvWei: bestNet.toString(),
-    simPositiveCount,
+    bestSubmittedNetEvWei: classified.bestSubmittedNetEvWei,
+    simPositiveCount: classified.simPositiveCount,
     canonicalWarmStateDir,
     error: null,
   };
@@ -5190,7 +5178,7 @@ async function main(): Promise<void> {
           ...(hasEnv("SEARCHER_STATE_STREAM_SLOT_CUTOFF_GRACE_MS")
             ? { slotCutoffGraceMs: liveStreamEnvSettings.slotCutoffGraceMs }
             : {}),
-          ...(hasEnv("SEARCHER_BACKRUN_MIN_NET_PROFIT_WEI") || hasEnv("SEARCHER_BACKRUN_MIN_NET_ETH")
+          ...(hasEnv("SEARCHER_BACKRUN_MIN_NET_WEI")
             ? { minNetProfitWei: liveStreamEnvSettings.minNetProfitWei }
             : {}),
           ...(hasEnv("SEARCHER_STATE_STREAM_MIN_BID_STEP_BPS")
@@ -5247,23 +5235,21 @@ async function main(): Promise<void> {
         assert(Number.isSafeInteger(evalBudgetMs) && evalBudgetMs > 0, "--backrun-eval-budget-ms must be a positive integer");
         assert(productionRuntime && runtime, "backrun replay requires a warmed runtime");
         // Dynamic import: like every runtime module here, only after env isolation is sealed.
-        const { loadHistoricalVictim } = await import("./runtime/backrun-victim-runtime.js");
-        const { BuilderBundleExecutor } = await import("./execution/builder-bundle-channel.js");
+        const {
+          createReplayDryRunBackrunChannel,
+          loadHistoricalVictim,
+        } = await import("./runtime/backrun-victim-runtime.js");
         const { serializeBackrunTxToRawHex } = await import("./orderflow/public-mempool-source.js");
         let victimRuntimeRef: Awaited<ReturnType<ProductionRuntime["ensureBackrunRuntime"]>> | undefined;
         let victimRawSignedTx: string | undefined;
         const builderShadowLogPath = join(logsDir, "backrun-builder-shadow.jsonl");
-        const builderExecutor =
+        const replayChannel =
           backrunChannel === "builder"
-            ? new BuilderBundleExecutor({
-                dryRun: true,
-                targetBlockSpan: 1,
-                minNetProfitWei:
-                  replayMode === "production"
-                    ? runtime.executionCore.backrun.minNetProfitWei
-                    : runtime.claimEnabled
-                      ? 1n
-                      : runtime.executionCore.backrun.minNetProfitWei,
+            ? createReplayDryRunBackrunChannel({
+                channel: "builder",
+                env: process.env,
+                replayMode,
+                claimEnabled: runtime.claimEnabled,
                 shadowLogPath: builderShadowLogPath,
                 resolveEdgeForStandingGuard: (id) => {
                   const te = victimRuntimeRef?.graph.getEdge(id)?.tokenEdge;
@@ -5278,6 +5264,7 @@ async function main(): Promise<void> {
                 onLog: (_level, msg) => console.log(`[searcher/replay-live] builder-channel ${redactSecrets(msg, rpcUrl)}`),
               })
             : undefined;
+        const builderExecutor = replayChannel?.executor;
         const { createHttpBackrunRpcTransport } = await import("./backrun/victim-evaluator.js");
         const { startHistoricalVictimRpc } = await import("./backrun/historical-victim-rpc.js");
         const historyRpc = createHttpBackrunRpcTransport(rpcUrl);
@@ -5346,20 +5333,38 @@ async function main(): Promise<void> {
             indexOrderflowWindowFile(join(stateDir, "orderflow", "window.bin"), {
               ...(singleExpectedRunId ? { expectedRunId: singleExpectedRunId } : {}),
             });
+          const singleTbOutcome = loadReadyTouchBindingsWithContract({
+            readyDir: readyRef.readyDir,
+            inputPath: readyRef.inputPath,
+            strictProduction: replayMode === "production",
+          });
           const backrunOrderflowVisibility = evaluateReplayOrderflowEvidence({
             triageRecord: null,
             windowIndex: standaloneSingleOrderflowIdx,
+            touchBindings: singleTbOutcome.table,
+            touchBindingsUnavailableReason: singleTbOutcome.unavailableReason,
             victimHashOverride: victim.tx.hash,
+            victimTxToOverride: victim.tx.to ?? null,
             targetBlockOverride: targetBlock,
             expectedParentBlockHash: victim.parentHead.hash,
             ...(singleExpectedRunId ? { expectedRunId: singleExpectedRunId } : {}),
           });
+          const submissionSummary = parseBackrunReplaySummary(
+            {
+              report,
+              waves,
+              ...(backrunChannel === "builder" ? { builderBundles } : {}),
+            },
+            runDir,
+          );
           const summary = {
             schema: "backrun-replay-summary/v1",
             replayProvenance,
             effectiveSelectorScope: singleEffectiveSelectorScope,
             recoverySummary: singleRecoverySummary,
             orderflowVisibility: backrunOrderflowVisibility,
+            submissionSummary,
+            ...(replayChannel ? { channelPolicy: replayChannel.config } : {}),
             runDir,
             targetBlock,
             anchorBlock,
@@ -5483,7 +5488,7 @@ async function main(): Promise<void> {
               missingRpcTxCount++;
               continue;
             }
-            const txEv = pendingTxFromRpc(txRes.result as Record<string, unknown>);
+            const txEv = pendingTxFromRpc(txRes.result as Record<string, unknown>, cand.source);
             if (!txEv.to) continue;
             const waves: BackrunEvaluatedWave[] = [];
             const report = await victimRuntime.evaluate({

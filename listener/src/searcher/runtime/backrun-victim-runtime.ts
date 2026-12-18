@@ -2,6 +2,7 @@ import { readPinnedWalletBalance } from "../../shared/pinned-wallet-balance.js";
 import { ethers } from "ethers";
 import { ADDR } from "../../shared/constants/addresses.js";
 import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
+import type { ReplayExecutionMode } from "./runtime-environment.js";
 import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
 import { BackrunOverlayGraph, type PublicOverlayQuote } from "../backrun/backrun-overlay-graph.js";
 import type { ExecutionLegSessionHandle } from "../execution/execution-leg-policy.js";
@@ -39,6 +40,13 @@ import {
   isPrecompileOrZeroAddress,
   type SanitizedStateDiffOverrides,
 } from "../simulator/state-diff-override.js";
+import { BuilderBundleExecutor } from "../execution/builder-bundle-channel.js";
+import {
+  resolveBackrunChannelConfig,
+  type BackrunChannelKind,
+  type ResolvedBackrunChannelConfig,
+} from "../execution/execution-core.js";
+import type { StandingGuardEdge } from "../standing-guard.js";
 import { DEFAULT_CREDIT_LIVE_MARKER_PATH } from "../standing-guard.js";
 import type { StrictProductionRuntimeSession } from "../strict-production-runtime-session.js";
 import type { CanonicalSource } from "../venues/adapter-request-program.js";
@@ -1693,10 +1701,13 @@ export async function loadHistoricalVictim(
   };
 }
 
-export function pendingTxFromRpc(raw: Record<string, unknown>): BackrunPendingTxEvent {
+export function pendingTxFromRpc(
+  raw: Record<string, unknown>,
+  sourceOverride: BackrunPendingTxEvent["source"] = "historical-replay",
+): BackrunPendingTxEvent {
   const str = (v: unknown, fallback: string) => (typeof v === "string" ? v : fallback);
   return {
-    source: "historical-replay",
+    source: sourceOverride,
     receivedAtMs: Date.now(),
     hash: str(raw.hash, "0x").toLowerCase(),
     from: str(raw.from, "").toLowerCase(),
@@ -1718,4 +1729,49 @@ export function pendingTxFromRpc(raw: Record<string, unknown>): BackrunPendingTx
       ? { blobVersionedHashes: raw.blobVersionedHashes as readonly string[] }
       : {}),
   };
+}
+
+/**
+ * Shared dry-run-only Backrun replay channel assembler (R02/R03).
+ * Consumes `resolveBackrunChannelConfig` from `ExecutionCore` so replay inherits exact
+ * production `minNetProfitWei` (`SEARCHER_BACKRUN_MIN_NET_WEI`), channel `targetBlockSpan`,
+ * and standing-guard checks while hard-locking `dryRun: true, allowLiveSubmission: false`.
+ */
+export function createReplayDryRunBackrunChannel(input: {
+  readonly channel: Extract<BackrunChannelKind, "builder" | "public-mempool">;
+  readonly env: NodeJS.ProcessEnv;
+  readonly replayMode: ReplayExecutionMode | "diagnostic-override";
+  readonly claimEnabled?: boolean;
+  readonly recordedMinNetProfitWei?: bigint;
+  readonly recordedTargetBlockSpan?: 1 | 2;
+  readonly diagnosticOverrides?: {
+    readonly minNetProfitWei?: bigint;
+    readonly targetBlockSpan?: 1 | 2;
+  };
+  readonly shadowLogPath: string;
+  readonly resolveEdgeForStandingGuard: (edgeId: string) => StandingGuardEdge | undefined;
+  readonly onLog?: (level: "info" | "warn" | "error", msg: string) => void;
+}): {
+  readonly config: ResolvedBackrunChannelConfig;
+  readonly executor: BuilderBundleExecutor;
+} {
+  const config = resolveBackrunChannelConfig({
+    channel: input.channel,
+    env: input.env,
+    replayMode: input.replayMode,
+    claimEnabled: input.claimEnabled,
+    recordedMinNetProfitWei: input.recordedMinNetProfitWei,
+    recordedTargetBlockSpan: input.recordedTargetBlockSpan,
+    diagnosticOverrides: input.diagnosticOverrides,
+  });
+  const executor = new BuilderBundleExecutor({
+    dryRun: true,
+    allowLiveSubmission: false,
+    targetBlockSpan: config.targetBlockSpan,
+    minNetProfitWei: config.minNetProfitWei,
+    shadowLogPath: input.shadowLogPath,
+    resolveEdgeForStandingGuard: input.resolveEdgeForStandingGuard,
+    onLog: input.onLog,
+  });
+  return Object.freeze({ config, executor });
 }

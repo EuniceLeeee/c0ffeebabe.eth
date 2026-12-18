@@ -22,6 +22,7 @@ import {
   PRODUCTION_RELEASE_ARTIFACT_SPECS,
   listReleaseStagingSpecs,
   resolveReadyCompanionArtifacts,
+  resolveSealedPackageFamilyActivation,
 } from "../production-startup-package.mjs";
 import {
   LIVE_RUN_READY_ALLOWLIST,
@@ -35,7 +36,11 @@ import {
   appendOrderflowBlockIntegritySeals,
   indexOrderflowWindowRecords,
 } from "../orderflow/observed-orderflow-journal.js";
-import { writeTouchBindingsTableAtomic } from "../parquet-edge-touch-bindings.js";
+import {
+  mergeRule43IntoAuditReport,
+  writeTouchBindingsTableAtomic,
+} from "../parquet-edge-touch-bindings.js";
+import { mergeClaimRule43IntoAuditResult } from "../claim/claim-touch-bindings.js";
 import { createExecutionCore } from "../execution/execution-core.js";
 import { resolveExecutionLegOptimization } from "../execution/execution-leg-policy.js";
 import {
@@ -43,6 +48,8 @@ import {
   classifyAcceptanceInvalidationScope,
   computeAcceptanceCapabilityFingerprints,
   computeFamilySemanticDigest,
+  evaluateAcceptanceReleaseAdmission,
+  mergeVerifiedCapabilityFingerprints,
   readAcceptanceReceipt,
   writeAcceptanceReceiptAtomic,
 } from "../protocol-acceptance-guard-core.mjs";
@@ -123,8 +130,8 @@ test("Batch 3 Global Gates: all 7 intentional-break counterexamples + anti-laund
     `CE#3a must require createProductionRuntime in protocol-acceptance-test.ts, got: ${ce3a.join("; ")}`,
   );
   assert(
-    ce3a.some((v) => v.includes("compileSqlTrialLegs") && v.includes("liveOptimization")),
-    `CE#3a must require liveOptimization on compileSqlTrialLegs in protocol-acceptance-test.ts, got: ${ce3a.join("; ")}`,
+    ce3a.some((v) => v.includes("compileSqlTrialLegs") && v.includes("acceptance-program-verify")),
+    `CE#3a must require purpose: "acceptance-program-verify" on compileSqlTrialLegs in protocol-acceptance-test.ts, got: ${ce3a.join("; ")}`,
   );
 
   const ce3b = executionBoundaryViolations(
@@ -458,11 +465,72 @@ test("Batch 3 D3: expanded capability fingerprints + touch requires full Gate 4 
       "strict launch readiness must block receipt missing capabilityFingerprints",
     );
 
-    // Mutate touch fingerprint -> ensureReleaseProtocolAcceptance MUST trigger runAcceptance!
+    // Mutate touch fingerprint -> ensureReleaseProtocolAcceptance MUST trigger runAcceptance
+    // AND reject if formal acceptance did NOT actually write fresh touch proof (A01)!
     writeAcceptanceReceiptAtomic(receiptPath, {
-      ...readAcceptanceReceipt(receiptPath),
+      ...readAcceptanceReceipt(receiptPath)!,
       capabilityFingerprints: staleTouchFp,
     });
+    let noopCalls = 0;
+    await assert.rejects(
+      () =>
+        ensureReleaseProtocolAcceptance({
+          venuesRoot,
+          listenerSrcRoot: LISTENER_SRC_ROOT,
+          acceptanceRoot,
+          currentHead: head,
+          requireCapabilityFingerprints: true,
+          runAcceptance: async () => {
+            noopCalls++;
+          },
+          runCapabilityChecks: async () => {
+            throw new Error("must not run capability checks after missing formal touch proof");
+          },
+        }),
+      /formal acceptance receipt missing valid proof.*touch/i,
+      "A01: no-op acceptance callback MUST NOT pass or forge touch stamp",
+    );
+    assert.equal(noopCalls, 1);
+    assert.equal(
+      readAcceptanceReceipt(receiptPath)?.capabilityFingerprints?.capabilities.touch,
+      "0".repeat(64),
+      "A01: no-op acceptance callback MUST leave stale touch fingerprint untouched on disk",
+    );
+
+    // Partial callback writing only compiler + pricing (still missing touch) MUST also reject!
+    let partialCalls = 0;
+    await assert.rejects(
+      () =>
+        ensureReleaseProtocolAcceptance({
+          venuesRoot,
+          listenerSrcRoot: LISTENER_SRC_ROOT,
+          acceptanceRoot,
+          currentHead: head,
+          requireCapabilityFingerprints: true,
+          runAcceptance: async () => {
+            partialCalls++;
+            writeAcceptanceReceiptAtomic(receiptPath, {
+              ...readAcceptanceReceipt(receiptPath)!,
+              capabilityFingerprints: mergeVerifiedCapabilityFingerprints(
+                null,
+                realFp,
+                Object.keys(realFp.capabilities).filter((k) => k !== "touch"),
+              ),
+            });
+          },
+          runCapabilityChecks: async () => ({ passed: true }),
+        }),
+      /formal acceptance receipt missing valid proof.*touch/i,
+      "A01: partial callback omitting touch proof MUST be rejected",
+    );
+    assert.equal(partialCalls, 1);
+    assert.equal(
+      readAcceptanceReceipt(receiptPath)?.capabilityFingerprints?.capabilities.touch,
+      undefined,
+      "A01: partial callback MUST NOT receive a forged touch stamp on disk",
+    );
+
+    // Valid control: formal acceptance writes fresh receipt with valid compiler/pricing/touch proof
     let acceptanceRan = 0;
     let capChecksRan = 0;
     const ensured = await ensureReleaseProtocolAcceptance({
@@ -473,6 +541,10 @@ test("Batch 3 D3: expanded capability fingerprints + touch requires full Gate 4 
       requireCapabilityFingerprints: true,
       runAcceptance: async () => {
         acceptanceRan++;
+        writeAcceptanceReceiptAtomic(receiptPath, {
+          ...readAcceptanceReceipt(receiptPath)!,
+          capabilityFingerprints: realFp,
+        });
       },
       runCapabilityChecks: async () => {
         capChecksRan++;
@@ -482,6 +554,10 @@ test("Batch 3 D3: expanded capability fingerprints + touch requires full Gate 4 
     assert.equal(capChecksRan, 1, "touch drift must also execute targeted verification checks");
     assert.equal(ensured.reran, true);
     assert.equal(ensured.readiness.passed, true);
+    assert.equal(
+      readAcceptanceReceipt(receiptPath)?.capabilityFingerprints?.capabilities.touch,
+      realFp.capabilities.touch,
+    );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -821,4 +897,563 @@ test("Shared Release/Ready artifact contract: --live-run stages v2 edge-touch-bi
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("A02: Rule 4.3 per-key target reconciliation rejects empty, partial, duplicate, wrong-key, and cross-family missing sets while passing exact unique & true zero-target sets", () => {
+  const selA = "0xcafebabe";
+  const selB = "0xdeadbeef";
+  const c1 = "0x0000000000000000000000000000000000000001";
+  const c2 = "0x0000000000000000000000000000000000000002";
+  const cWrong = "0x0000000000000000000000000000000000000099";
+
+  const makeAudit = (sels: readonly string[]) => ({
+    passed: true,
+    globalSingletonViolations: [],
+    failureReasons: [],
+    familyResults: new Map(
+      sels.map((s) => [
+        s,
+        {
+          selector: s,
+          passed: true,
+          failureReasons: [],
+          failedProgramKeys: new Map(),
+          auditedEdges: 4,
+        },
+      ]),
+    ),
+  });
+  const mkOutcome = (selector: string, contractAddress: string) => ({
+    selector,
+    contractAddress,
+    totalPhysicalPools: 3,
+    evaluatedPools: 2,
+    changedPools: 2,
+    totalTargets: 3,
+    evaluatedTargets: 2,
+    changedTargets: 2,
+    changeRatio: 1,
+    sampledTxCount: 1,
+    bestTxHash: `0x${"1".repeat(64)}`,
+    status: "PASS" as const,
+    passed: true,
+  });
+
+  // Both ordinary and Claim merge entrypoints must enforce identical reconciliation semantics
+  const expectedTwo = {
+    expectedTargets: [
+      { contractAddress: c1, selector: selA },
+      { contractAddress: c2, selector: selA },
+    ],
+  };
+  for (const [label, mergeFn] of [
+    ["ordinary", mergeRule43IntoAuditReport],
+    ["claim", mergeClaimRule43IntoAuditResult],
+  ] as const) {
+    // 1. Empty -> FAIL
+    assert.equal(mergeFn(makeAudit([selA]) as never, [], expectedTwo).passed, false, `${label}: empty must fail`);
+    // 2. Partial (1 of 2) -> FAIL
+    assert.equal(
+      mergeFn(makeAudit([selA]) as never, [mkOutcome(selA, c1)], expectedTwo).passed,
+      false,
+      `${label}: partial 1/2 must fail`,
+    );
+    // 3. Duplicate (same key twice) -> FAIL
+    assert.equal(
+      mergeFn(makeAudit([selA]) as never, [mkOutcome(selA, c1), mkOutcome(selA, c1)], expectedTwo).passed,
+      false,
+      `${label}: duplicate key must fail`,
+    );
+    // 4. Wrong key -> FAIL
+    assert.equal(
+      mergeFn(makeAudit([selA]) as never, [mkOutcome(selA, c1), mkOutcome(selA, cWrong)], expectedTwo).passed,
+      false,
+      `${label}: wrong key must fail`,
+    );
+    // 5. Exact unique 2/2 -> PASS
+    assert.equal(
+      mergeFn(makeAudit([selA]) as never, [mkOutcome(selA, c1), mkOutcome(selA, c2)], expectedTwo).passed,
+      true,
+      `${label}: exact unique 2/2 must pass`,
+    );
+    // 6. True 0-target with passing base audit -> PASS
+    assert.equal(
+      mergeFn(makeAudit([selA]) as never, [], { expectedTargets: [] }).passed,
+      true,
+      `${label}: true zero-target must pass`,
+    );
+  }
+
+  // 7. Same contract shared across 2 families (selA + selB), only selA returned -> selB MUST FAIL (no borrowing!)
+  const crossExpected = {
+    expectedTargets: [
+      { contractAddress: c1, selector: selA },
+      { contractAddress: c1, selector: selB },
+    ],
+  };
+  const crossRes = mergeRule43IntoAuditReport(makeAudit([selA, selB]) as never, [mkOutcome(selA, c1)], crossExpected);
+  assert.equal(crossRes.passed, false);
+  assert.equal(crossRes.familyResults.get(selA)?.passed, true);
+  assert.equal(crossRes.familyResults.get(selB)?.passed, false);
+  assert(
+    crossRes.familyResults.get(selB)?.failureReasons.some((r) => /0x0000.*0001.*missing/i.test(r)),
+    "missing target on shared contract must fail selB explicitly",
+  );
+});
+
+test("A03/A04/A05/A06: strict refreshCompletenessOk, isolated vs global admission, incremental invalidation, and 3-entrypoint proof parity", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "a03-a06-admission-"));
+  try {
+    const venuesRoot = join(tmp, "venues");
+    const acceptanceRoot = join(tmp, "acceptance");
+    const receiptPath = join(acceptanceRoot, "protocol-acceptance-receipt.json");
+    const head = 26_650_000;
+    const anchor = head - 10;
+    const fp = computeAcceptanceCapabilityFingerprints(LISTENER_SRC_ROOT);
+
+    const mkFamily = (hex: string, domain: "swap" | "claim", enabled: boolean) => {
+      const sel = `0x${hex}`;
+      const dir = join(venuesRoot, `selector-${hex}-family`);
+      mkdirSync(join(dir, "programs"), { recursive: true });
+      writeFileSync(
+        join(dir, `selector-${hex}.json`),
+        JSON.stringify({
+          selector: sel,
+          domain,
+          activation: { enabled, envKey: `SEARCHER_FAMILY_SELECTOR_${hex.toUpperCase()}_ENABLED` },
+        }),
+      );
+      writeFileSync(join(dir, "edge-discovery.json"), JSON.stringify({ version: 1, selector: sel }));
+      writeFileSync(join(dir, "programs", "p0.program.json"), JSON.stringify({ id: `p0-${hex}` }));
+      return { sel, dir, envKey: `SEARCHER_FAMILY_SELECTOR_${hex.toUpperCase()}_ENABLED`, digest: computeFamilySemanticDigest(dir) };
+    };
+
+    const famA = mkFamily("aaaaaaaa", "swap", true);
+    const famB = mkFamily("bbbbbbbb", "swap", true);
+    const famC = mkFamily("cccccccc", "swap", false);
+    const famDormant = mkFamily("dddddddd", "swap", false);
+    const famClaim = mkFamily("eeeeeeee", "claim", false);
+
+    const passMetrics = (refreshCompletenessOk?: boolean) => ({
+      selectorTxCount: 10,
+      physicalExcludedTxCount: 0,
+      validSelectorTxCount: 10,
+      coveredTxCount: 10,
+      txDiscoveryPct: 100,
+      discoveredEdges: 10,
+      objectiveExcludedEdges: 0,
+      effectiveQuotableEdges: 10,
+      quotedEdges: 10,
+      effectiveQuotedPct: 100,
+      allProgramsVerified: true,
+      ...(refreshCompletenessOk !== undefined ? { refreshCompletenessOk } : {}),
+    });
+
+    const baseReceipt = (overrides: Record<string, unknown> = {}) => ({
+      schemaVersion: 1 as const,
+      tableAnchorBlock: anchor,
+      tableAnchorBlockHash: `0x${"11".repeat(32)}`,
+      tableUpdatedAtMs: Date.now(),
+      refreshIntervalBlocks: 14400,
+      capabilityFingerprints: fp,
+      globalTouchIntegrity: {
+        gate4Required: true,
+        reportPresent: true,
+        engineVerified: true,
+        globalSingletonViolations: [] as string[],
+        rule43Status: "PASS" as const,
+        rule43MissingCount: 0,
+        rule43DuplicateCount: 0,
+        rule43UnexpectedCount: 0,
+      },
+      families: {
+        [famA.sel]: {
+          selector: famA.sel,
+          status: "PASS" as const,
+          semanticDigest: famA.digest,
+          verifiedAtMs: Date.now(),
+          anchorBlock: anchor,
+          metrics: passMetrics(true),
+          programs: [],
+          failureReasons: [],
+        },
+        [famB.sel]: {
+          selector: famB.sel,
+          status: "FAIL" as const,
+          semanticDigest: famB.digest,
+          verifiedAtMs: Date.now(),
+          anchorBlock: anchor,
+          metrics: passMetrics(false),
+          programs: [],
+          failureReasons: ["Rule 4.3 INCONCLUSIVE (family-scoped)"],
+        },
+        [famDormant.sel]: {
+          selector: famDormant.sel,
+          status: "PASS" as const,
+          semanticDigest: famDormant.digest,
+          verifiedAtMs: Date.now(),
+          anchorBlock: anchor,
+          metrics: {
+            selectorTxCount: 0,
+            physicalExcludedTxCount: 0,
+            validSelectorTxCount: 0,
+            coveredTxCount: 0,
+            txDiscoveryPct: null,
+            discoveredEdges: 0,
+            objectiveExcludedEdges: 0,
+            effectiveQuotableEdges: 0,
+            quotedEdges: 0,
+            effectiveQuotedPct: null,
+            allProgramsVerified: true,
+            dormantZeroTx: true,
+          },
+          programs: [],
+          failureReasons: [],
+        },
+        [famClaim.sel]: {
+          selector: famClaim.sel,
+          status: "PASS" as const,
+          semanticDigest: famClaim.digest,
+          verifiedAtMs: Date.now(),
+          anchorBlock: anchor,
+          metrics: {
+            claimAcceptanceSchemaVersion: 2,
+            selectorTxCount: 10,
+            physicalExcludedTxCount: 0,
+            validSelectorTxCount: 10,
+            coveredTxCount: 10,
+            fullTxDiscoveryPct: 100,
+            txDiscoveryPct: 100,
+            discoveredEdges: 5,
+            objectiveExcludedEdges: 0,
+            effectiveQuotableEdges: 5,
+            quotedEdges: 5,
+            effectiveQuotedPct: 100,
+            allProgramsVerified: true,
+            refreshCompletenessOk: true,
+          },
+          programs: [],
+          failureReasons: [],
+        },
+      },
+      ...overrides,
+    });
+
+    // --- A03: refreshCompletenessOk undefined / false / true + dormant zero-edge + missing Gate 4 report + Claim missing tables ---
+    for (const badVal of [undefined, false] as const) {
+      writeAcceptanceReceiptAtomic(receiptPath, baseReceipt({
+        families: {
+          [famA.sel]: {
+            ...baseReceipt().families[famA.sel],
+            metrics: passMetrics(badVal),
+          },
+        },
+      }));
+      const resBad = evaluateAcceptanceReleaseAdmission({
+        venuesRoot,
+        receiptPath,
+        currentHead: head,
+        explicitSelectors: [famA.sel],
+        listenerSrcRoot: LISTENER_SRC_ROOT,
+        requireCapabilityFingerprints: true,
+      });
+      assert.equal(resBad.passed, false, `A03: refreshCompletenessOk=${String(badVal)} must reject active family`);
+    }
+
+    // Dormant zero-edge family passes without producing executable edges; Claim without sealed tables rejects!
+    writeAcceptanceReceiptAtomic(receiptPath, baseReceipt());
+    const dormantOk = evaluateAcceptanceReleaseAdmission({
+      venuesRoot,
+      receiptPath,
+      currentHead: head,
+      explicitSelectors: [famDormant.sel],
+      listenerSrcRoot: LISTENER_SRC_ROOT,
+      requireCapabilityFingerprints: true,
+    });
+    assert.equal(dormantOk.passed, true, "A03: dormant zero-edge family retains original zero-edge rule");
+
+    const claimMissingTables = evaluateAcceptanceReleaseAdmission({
+      venuesRoot,
+      receiptPath,
+      currentHead: head,
+      explicitSelectors: [famClaim.sel],
+      listenerSrcRoot: LISTENER_SRC_ROOT,
+      requireCapabilityFingerprints: true,
+    });
+    assert.equal(claimMissingTables.passed, false, "A03: Claim PASS without sealed claimBindings/claimTouchBindings must reject");
+
+    // Gate 4 required but missing report -> global block!
+    writeAcceptanceReceiptAtomic(receiptPath, baseReceipt({
+      globalTouchIntegrity: {
+        gate4Required: true,
+        reportPresent: false,
+        engineVerified: false,
+        globalSingletonViolations: ["gate4_report_missing"],
+        rule43Status: "NOT_EXECUTED",
+        rule43MissingCount: 0,
+        rule43DuplicateCount: 0,
+        rule43UnexpectedCount: 0,
+      },
+    }));
+    const missingReport = evaluateAcceptanceReleaseAdmission({
+      venuesRoot,
+      receiptPath,
+      currentHead: head,
+      selectionMode: "auto",
+      listenerSrcRoot: LISTENER_SRC_ROOT,
+      requireCapabilityFingerprints: true,
+    });
+    assert.equal(missingReport.passed, false);
+    assert(missingReport.globalViolations.length > 0);
+
+    // --- A04: auto admits A (+ dormant), lists B & C exclusion reasons; explicit B / empty / global failure reject ---
+    writeAcceptanceReceiptAtomic(receiptPath, baseReceipt());
+    const autoAdm = evaluateAcceptanceReleaseAdmission({
+      venuesRoot,
+      receiptPath,
+      currentHead: head,
+      selectionMode: "auto",
+      listenerSrcRoot: LISTENER_SRC_ROOT,
+      requireCapabilityFingerprints: true,
+    });
+    assert.equal(autoAdm.passed, true);
+    assert.deepEqual(autoAdm.allowedSelectors, [famA.sel, famDormant.sel]);
+    assert(autoAdm.excludedBySelector[famB.sel]?.some((r) => /FAIL|INCONCLUSIVE/i.test(r)));
+    assert(autoAdm.excludedBySelector[famC.sel]?.some((r) => /missing acceptance record/i.test(r)));
+
+    const explicitB = evaluateAcceptanceReleaseAdmission({
+      venuesRoot,
+      receiptPath,
+      currentHead: head,
+      selectionMode: "explicit",
+      explicitSelectors: [famB.sel],
+      listenerSrcRoot: LISTENER_SRC_ROOT,
+      requireCapabilityFingerprints: true,
+    });
+    assert.equal(explicitB.passed, false, "A04: explicitly requesting excluded family B must reject");
+
+    const explicitEmpty = evaluateAcceptanceReleaseAdmission({
+      venuesRoot,
+      receiptPath,
+      currentHead: head,
+      selectionMode: "explicit",
+      explicitSelectors: [],
+      listenerSrcRoot: LISTENER_SRC_ROOT,
+      requireCapabilityFingerprints: true,
+    });
+    assert.equal(explicitEmpty.passed, false, "A04: explicit empty selector set must reject");
+
+    // --- A06: 3 formal entrypoints (Preflight, Packaging, Startup) produce identical verdicts across all 4 cases ---
+    const runThreeEntrypoints = async (env: Record<string, string>, explicit?: readonly string[]) => {
+      const preflight = await (async () => {
+        try {
+          const r = await ensureReleaseProtocolAcceptance({
+            venuesRoot,
+            acceptanceRoot,
+            currentHead: head,
+            environment: env,
+            explicitSelectors: explicit,
+            listenerSrcRoot: LISTENER_SRC_ROOT,
+            requireCapabilityFingerprints: true,
+            runAcceptance: async () => {},
+            runCapabilityChecks: async () => ({ passed: true }),
+          });
+          return { passed: r.readiness.passed, allowed: [...r.readiness.allowedSelectors] };
+        } catch (err) {
+          return { passed: false, allowed: [] as string[], error: (err as Error).message };
+        }
+      })();
+      const packaging = (() => {
+        try {
+          const r = resolveSealedPackageFamilyActivation({
+            venuesRoot,
+            receiptPath,
+            currentHead: head,
+            environment: env,
+            explicitSelectors: explicit,
+            listenerSrcRoot: LISTENER_SRC_ROOT,
+            requireCapabilityFingerprints: true,
+            enforceLaunchReady: true,
+          });
+          return { passed: Boolean(r.readiness?.passed), allowed: [...r.activeSelectors] };
+        } catch (err) {
+          return { passed: false, allowed: [] as string[], error: (err as Error).message };
+        }
+      })();
+      const startup = (() => {
+        try {
+          const r = assertProtocolAcceptanceLaunchReady({
+            venuesRoot,
+            receiptPath,
+            currentHead: head,
+            environment: env,
+            explicitSelectors: explicit,
+            listenerSrcRoot: LISTENER_SRC_ROOT,
+            requireCapabilityFingerprints: true,
+            enforcement: "enforce",
+          });
+          return { passed: r.passed, allowed: [...r.allowedSelectors] };
+        } catch (err) {
+          return { passed: false, allowed: [] as string[], error: (err as Error).message };
+        }
+      })();
+      return { preflight, packaging, startup };
+    };
+
+    const envOnlyA = {
+      [famA.envKey]: "1",
+      [famB.envKey]: "0",
+      [famC.envKey]: "0",
+      [famDormant.envKey]: "0",
+      [famClaim.envKey]: "0",
+    };
+
+    // Case 1 (A06): Only unselected family B failed -> ALL 3 PASS with allowed=[famA]
+    writeAcceptanceReceiptAtomic(receiptPath, baseReceipt());
+    const c1 = await runThreeEntrypoints(envOnlyA, [famA.sel]);
+    assert.deepEqual(c1.preflight, { passed: true, allowed: [famA.sel] });
+    assert.deepEqual(c1.packaging, { passed: true, allowed: [famA.sel] });
+    assert.deepEqual(c1.startup, { passed: true, allowed: [famA.sel] });
+
+    // Case 2 (A06): Missing touch fingerprint -> ALL 3 REJECT and touch stamp NOT forged on disk
+    writeAcceptanceReceiptAtomic(receiptPath, baseReceipt({
+      capabilityFingerprints: mergeVerifiedCapabilityFingerprints(
+        null,
+        fp,
+        Object.keys(fp.capabilities).filter((k) => k !== "touch"),
+      ),
+    }));
+    const c2 = await runThreeEntrypoints(envOnlyA, [famA.sel]);
+    assert.equal(c2.preflight.passed, false);
+    assert.equal(c2.packaging.passed, false);
+    assert.equal(c2.startup.passed, false);
+    assert.equal(readAcceptanceReceipt(receiptPath)?.capabilityFingerprints?.capabilities.touch, undefined);
+
+    // Case 3 (A06): Expired anchor -> ALL 3 REJECT
+    writeAcceptanceReceiptAtomic(receiptPath, baseReceipt({ tableAnchorBlock: head - 20_000 }));
+    const c3 = await runThreeEntrypoints(envOnlyA, [famA.sel]);
+    assert.equal(c3.preflight.passed, false);
+    assert.equal(c3.packaging.passed, false);
+    assert.equal(c3.startup.passed, false);
+
+    // Case 4 (A06): Global singleton/reconciliation failure -> ALL 3 REJECT even when requesting only famA
+    writeAcceptanceReceiptAtomic(receiptPath, baseReceipt({
+      globalTouchIntegrity: {
+        gate4Required: true,
+        reportPresent: true,
+        engineVerified: false,
+        globalSingletonViolations: ["global_fallback_manager_0xdead"],
+        rule43Status: "FAIL",
+        rule43MissingCount: 1,
+        rule43DuplicateCount: 0,
+        rule43UnexpectedCount: 0,
+      },
+    }));
+    const c4 = await runThreeEntrypoints(envOnlyA, [famA.sel]);
+    assert.equal(c4.preflight.passed, false);
+    assert.equal(c4.packaging.passed, false);
+    assert.equal(c4.startup.passed, false);
+
+    // --- A05: editing Family B changes B's semanticDigest without invalidating Family A ---
+    const digestABefore = computeFamilySemanticDigest(famA.dir);
+    const digestBBefore = computeFamilySemanticDigest(famB.dir);
+    writeFileSync(join(famB.dir, "edge-discovery.json"), JSON.stringify({ version: 2, selector: famB.sel }));
+    assert.equal(computeFamilySemanticDigest(famA.dir), digestABefore, "A05: changing Family B must not invalidate Family A");
+    assert.notEqual(computeFamilySemanticDigest(famB.dir), digestBBefore, "A05: changing Family B must invalidate Family B");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("D01: AST reachability, per-entrypoint Evidence, every Gate 3 purpose call, Claim B02 import, and aliased payment bypasses are all caught and recover when restored", () => {
+  const acceptancePath = join(LISTENER_SRC_ROOT, "searcher/test/protocol-acceptance-test.ts");
+  const acceptanceSrc = readFileSync(acceptancePath, "utf8");
+  const replayPath = join(LISTENER_SRC_ROOT, "searcher/live-dryrun-replay-cli.ts");
+  const replaySrc = readFileSync(replayPath, "utf8");
+  const claimSamplerPath = join(LISTENER_SRC_ROOT, "searcher/claim/claim-rule4-causal-replay.ts");
+  const claimSamplerSrc = readFileSync(claimSamplerPath, "utf8");
+
+  // Baseline real files pass cleanly
+  assert.deepEqual(executionBoundaryViolations("src/searcher/test/protocol-acceptance-test.ts", acceptanceSrc), []);
+  assert.deepEqual(executionBoundaryViolations("src/searcher/live-dryrun-replay-cli.ts", replaySrc), []);
+  assert.deepEqual(executionBoundaryViolations("src/searcher/claim/claim-rule4-causal-replay.ts", claimSamplerSrc), []);
+
+  // 1) Dead detached function cannot replace real reachable createProductionRuntime call
+  const detachedSrc =
+    acceptanceSrc.replaceAll("createProductionRuntime(", "unusedFactory(") +
+    "\nfunction detached() { return createProductionRuntime({}); }\n";
+  const detachedViolations = executionBoundaryViolations(
+    "src/searcher/test/protocol-acceptance-test.ts",
+    detachedSrc,
+  );
+  assert.ok(
+    detachedViolations.some((v) => v.includes("createProductionRuntime")),
+    `D01: unreferenced detached() function must NOT satisfy createProductionRuntime check, got: ${detachedViolations.join("; ")}`,
+  );
+
+  // 2) Disconnecting single-tx Evidence while batch keeps evaluateReplayOrderflowEvidence is caught
+  const singleDisconnected = replaySrc.replace(
+    "const backrunOrderflowVisibility = evaluateReplayOrderflowEvidence(",
+    "const backrunOrderflowVisibility = disconnectedEvidence(",
+  );
+  assert.notEqual(singleDisconnected, replaySrc);
+  const singleViolations = executionBoundaryViolations(
+    "src/searcher/live-dryrun-replay-cli.ts",
+    singleDisconnected,
+  );
+  assert.ok(
+    singleViolations.some((v) => v.includes("single-tx replay entrypoint main missing evaluateReplayOrderflowEvidence")),
+    `D01: disconnecting single-tx Evidence while batch keeps it must be caught, got: ${singleViolations.join("; ")}`,
+  );
+
+  // 3) Weakening ONE Gate 3 compileSqlTrialLegs call (undefined purpose, wrong quote-probe purpose, liveOptimization: undefined, caller skip)
+  for (const [label, replacement] of [
+    ["purpose: undefined", "purpose: undefined,"],
+    ["purpose: quote-probe", 'purpose: "quote-probe",'],
+    ["liveOptimization: undefined", "liveOptimization: undefined,"],
+    ["caller skip switch", 'purpose: "acceptance-program-verify", skip: true,'],
+  ] as const) {
+    const mutated = acceptanceSrc.replace('purpose: "acceptance-program-verify",', replacement);
+    assert.notEqual(mutated, acceptanceSrc, `fixture mutation must match for ${label}`);
+    const v = executionBoundaryViolations("src/searcher/test/protocol-acceptance-test.ts", mutated);
+    assert.ok(v.length > 0, `D01: Gate 3 mutation (${label}) must be caught`);
+  }
+
+  // 4) Claim B02 regression: re-importing ordinary rule4-causal-precision-replay.js inside claim-rule4-causal-replay.ts
+  const claimReimport =
+    'import { resolveSharedRule43CandidateTxs as leaked } from "../rule4-causal-precision-replay.js";\n' +
+    claimSamplerSrc;
+  const b02Violations = executionBoundaryViolations(
+    "src/searcher/claim/claim-rule4-causal-replay.ts",
+    claimReimport,
+  );
+  assert.ok(
+    b02Violations.some((v) => v.includes("rule4-causal-precision-replay")),
+    `D01/B02: Claim importing rule4-causal-precision-replay must be caught, got: ${b02Violations.join("; ")}`,
+  );
+
+  // 5) Payment/settlement bypass via destructuring alias, namespace property alias, or raw BuilderBundleExecutor in replay CLI
+  const aliasPay = executionBoundaryViolations(
+    "src/searcher/runtime/rogue-runtime.ts",
+    `import * as fees from "../../shared/submission-fees.js";
+     export function run() {
+       const { planExecutionPayment: secretPlan } = fees;
+       const fn = fees.computeSubmissionFees;
+       return [secretPlan, fn];
+     }`,
+  );
+  assert.ok(
+    aliasPay.some((v) => v.includes("planExecutionPayment")) &&
+      aliasPay.some((v) => v.includes("computeSubmissionFees")),
+    `D01: aliased/destructured payment bypass must be caught, got: ${aliasPay.join("; ")}`,
+  );
+
+  const manualBuilderInReplay = executionBoundaryViolations(
+    "src/searcher/live-dryrun-replay-cli.ts",
+    replaySrc.replace("createReplayDryRunBackrunChannel({", "new BuilderBundleExecutor({"),
+  );
+  assert.ok(
+    manualBuilderInReplay.some((v) => v.includes("BuilderBundleExecutor")),
+    `D01: hand-constructing BuilderBundleExecutor in live-dryrun-replay-cli.ts must be caught`,
+  );
 });

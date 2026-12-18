@@ -701,3 +701,231 @@ test("Batch 1 B: State-Stream policy forwarding preserves all 9 fields & policyF
   };
   assert.equal(_typeCheck.minBidStepBps, 700);
 });
+
+test("R01 + R04 + R06: strict 6-stage submission separation (coarse/candidate/rejected/dry-run/live/on-chain) and single-tx vs batch Evidence parity reaching final report", async () => {
+  const { classifyReplaySubmissionSummary, evaluateSingleTxReplayOrderflowEvidence } = await import(
+    "../orderflow/orderflow-evidence.js"
+  );
+  const { parseBackrunReplaySummary } = await import("../live-dryrun-replay-cli.js");
+
+  const wave555 = { expectedGrossProfitWeth: "300000000000", expectedNetProfitWei: "555" };
+
+  // R01-1: Coarse-only -> never mimics final-sim or submission
+  const rCoarse = parseBackrunReplaySummary(
+    { report: { outcome: "final_verification_failed", diagnostics: { bestGrossWeth: "500000" } }, waves: [] },
+    "/tmp/r01-coarse",
+  );
+  assert.equal(rCoarse.submissionStage, "coarse_only");
+  assert.equal(rCoarse.bestSimGrossWei, "0");
+  assert.equal(rCoarse.bestProductionNetEvWei, "0");
+  assert.equal(rCoarse.bestSubmittedNetEvWei, "0");
+
+  // R01-2: Candidate +555 wei, NO channel attached or empty builderBundles -> NOT submitted, NEVER POSITIVE_EV_CAPTURED
+  for (const extra of [{}, { builderBundles: [] }]) {
+    const rCand = parseBackrunReplaySummary(
+      { report: { outcome: "profitable_opportunity", winningWave: wave555 }, waves: [wave555], ...extra },
+      "/tmp/r01-cand",
+    );
+    assert.equal(rCand.bestProductionNetEvWei, "555");
+    assert.equal(rCand.bestSubmittedNetEvWei, "0");
+    assert.equal(rCand.bestDryRunAcceptedNetEvWei, "0");
+    assert.equal(rCand.bestLiveSubmittedNetEvWei, "0");
+    assert.equal(rCand.submissionStage, "candidate_only");
+  }
+
+  // R01-3: Candidate +555 wei, channel REJECTED -> bestSubmittedNetEvWei MUST remain 0
+  const rRej = parseBackrunReplaySummary(
+    {
+      report: { outcome: "profitable_opportunity", winningWave: wave555 },
+      waves: [wave555],
+      builderBundles: [{ mode: "dry-run", accepted: false, status: "rejected", expectedNetProfitWei: "555" }],
+    },
+    "/tmp/r01-rej",
+  );
+  assert.equal(rRej.bestProductionNetEvWei, "555");
+  assert.equal(rRej.bestSubmittedNetEvWei, "0");
+  assert.equal(rRej.channelRejectedCount, 1);
+  assert.equal(rRej.submissionStage, "channel_rejected");
+
+  // R01-4: Dry-run accepted -> deliverable ONLY (bestDryRunAcceptedNetEvWei=555, bestLiveSubmittedNetEvWei=0)
+  const rDry = parseBackrunReplaySummary(
+    {
+      report: { outcome: "profitable_opportunity", winningWave: wave555 },
+      waves: [wave555],
+      builderBundles: [{ mode: "dry-run", targetBlock: 26_640_001, expectedNetProfitWei: "555" }],
+    },
+    "/tmp/r01-dry",
+  );
+  assert.equal(rDry.bestDryRunAcceptedNetEvWei, "555");
+  assert.equal(rDry.bestLiveSubmittedNetEvWei, "0");
+  assert.equal(rDry.bestIncludedOnChainNetEvWei, "0");
+  assert.equal(rDry.bestSubmittedNetEvWei, "555");
+  assert.equal(rDry.submissionStage, "dry_run_accepted");
+
+  // R01-5: Live submission receipt -> live_submitted (still NOT included_on_chain!)
+  const rLive = classifyReplaySubmissionSummary({
+    report: { outcome: "profitable_opportunity", winningWave: wave555 },
+    waves: [wave555],
+    liveReceipts: [{ submitted: true, bundleHash: "0x" + "aa".repeat(32), expectedNetProfitWei: "555" }],
+  });
+  assert.equal(rLive.bestLiveSubmittedNetEvWei, "555");
+  assert.equal(rLive.bestIncludedOnChainNetEvWei, "0");
+  assert.equal(rLive.submissionStage, "live_submitted");
+
+  // R01-6: Verified on-chain inclusion -> included_on_chain
+  const rChain = classifyReplaySubmissionSummary({
+    report: { outcome: "profitable_opportunity", winningWave: wave555 },
+    waves: [wave555],
+    onChainInclusion: { txHash: "0x" + "bb".repeat(32), blockNumber: 26_640_001, netProfitWei: "555" },
+  });
+  assert.equal(rChain.bestIncludedOnChainNetEvWei, "555");
+  assert.equal(rChain.submissionStage, "included_on_chain");
+
+  // R04 + R06: Identical materials through single-tx & batch Evidence evaluators across 4 scenarios
+  const targetBlk = 26_640_810;
+  const parentBlk = targetBlk - 1;
+  const parentHash = "0x" + "12".repeat(32);
+  const targetHash = "0x" + "56".repeat(32);
+  const victimHash = "0x" + "34".repeat(32);
+  const feederAddr = "0x000000000000000000000000000000000000f00d";
+  const clueRouter = "0x000000000000000000000000000000000000c10e";
+  const headFlagsMask =
+    ORDERFLOW_HEAD_FLAG_PUBLIC_MEMPOOL_CONNECTED | ORDERFLOW_HEAD_FLAG_STATE_STREAM_BOMBORA_CONNECTED;
+  const headFlags = {
+    mevBlockerConnected: false,
+    publicMempoolConnected: true,
+    publicMempoolSpan2: false,
+    mevBlockerSpan2: false,
+    stateStreamBomboraConnected: true,
+    stateStreamTitanEuConnected: false,
+    stateStreamOtherConnected: false,
+  };
+
+  const makeSealedWindow = (records: any[]) =>
+    indexOrderflowWindowRecords(
+      appendOrderflowBlockIntegritySeals([
+        {
+          kind: "head_observed",
+          headBlock: parentBlk,
+          seenAtMs: 1_000,
+          hash: parentHash,
+          flagsMask: headFlagsMask,
+          flags: headFlags,
+        },
+        ...records,
+        {
+          kind: "head_observed",
+          headBlock: targetBlk,
+          seenAtMs: 2_000,
+          hash: targetHash,
+          flagsMask: headFlagsMask,
+          flags: headFlags,
+        },
+      ]),
+    );
+
+  // Scenario A: BOTH tx seen AND verified stateDiff address seen -> coexist identically in single-tx & batch
+  const winBoth = makeSealedWindow([
+    {
+      kind: "tx_admitted",
+      headBlock: parentBlk,
+      seenAtMs: 1_100,
+      source: "public-mempool",
+      dropReason: "none",
+      hash: victimHash,
+    },
+    {
+      kind: "state_stream_address_observed",
+      stream: "bombora",
+      role: "stateDiff",
+      headBlock: parentBlk,
+      targetBlock: targetBlk,
+      seenAtMs: 1_120,
+      address: feederAddr,
+    },
+  ]);
+  const singleBoth = evaluateSingleTxReplayOrderflowEvidence({
+    victimTxHash: victimHash,
+    victimTxTo: clueRouter,
+    targetBlock: targetBlk,
+    expectedParentBlockHash: parentHash,
+    windowIndex: winBoth,
+    verifiedStateDiffAddressesOverride: [feederAddr],
+  });
+  const batchBoth = evaluateReplayOrderflowEvidence({
+    triageRecord: null,
+    windowIndex: winBoth,
+    victimHashOverride: victimHash,
+    victimTxToOverride: clueRouter,
+    verifiedStateDiffAddressesOverride: [feederAddr],
+    targetBlockOverride: targetBlk,
+    expectedParentBlockHash: parentHash,
+  });
+  assert.deepEqual(singleBoth, batchBoth, "R04/R06: single-tx & batch Evidence must match identically");
+  assert.equal(singleBoth?.txVisibilityStatus, "SEEN_ADMITTED");
+  assert.equal(singleBoth?.stateStreamStatus, "SEEN_STATE_STREAM");
+
+  // Scenario B: ONLY victim.to clue (no triage, no verified pool) -> recorded strictly as coincidental clue, NEVER verified pool
+  const winClue = makeSealedWindow([
+    {
+      kind: "state_stream_address_observed",
+      stream: "bombora",
+      role: "stateDiff",
+      headBlock: parentBlk,
+      targetBlock: targetBlk,
+      seenAtMs: 1_120,
+      address: clueRouter,
+    },
+  ]);
+  const singleClue = evaluateSingleTxReplayOrderflowEvidence({
+    victimTxHash: victimHash,
+    victimTxTo: clueRouter,
+    targetBlock: targetBlk,
+    expectedParentBlockHash: parentHash,
+    windowIndex: winClue,
+  });
+  assert.equal(singleClue?.stateStreamStatus, "STATE_STREAM_COINCIDENTAL_MATCH");
+  assert.equal(singleClue?.victimTxTo, clueRouter);
+
+  // Scenario C: Missing journal materials -> JOURNAL_UNAVAILABLE (unknown, NEVER confirmed NOT_SEEN or zero-profit fabrication)
+  const singleMissing = evaluateSingleTxReplayOrderflowEvidence({
+    victimTxHash: victimHash,
+    victimTxTo: clueRouter,
+    targetBlock: targetBlk,
+    windowIndex: null,
+  });
+  assert.equal(singleMissing?.status, "JOURNAL_UNAVAILABLE");
+  assert.notEqual(singleMissing?.status, "NOT_SEEN_IN_WINDOW");
+
+  // Scenario D: Broken integrity seal (corrupted/truncated record) -> EVIDENCE_INCOMPLETE (never NOT_SEEN)
+  const brokenWin = indexOrderflowWindowRecords(
+    [
+      {
+        kind: "head_observed",
+        headBlock: parentBlk,
+        seenAtMs: 1_000,
+        hash: parentHash,
+        flagsMask: headFlagsMask,
+        flags: headFlags,
+      },
+    ],
+    {
+      integrity: {
+        complete: false,
+        reason: "truncated_record",
+        trailingBytes: 12,
+        corruptRecords: 1,
+        digestMismatchBlocks: [],
+        sealedBlocks: [],
+      },
+    },
+  );
+  const singleBroken = evaluateSingleTxReplayOrderflowEvidence({
+    victimTxHash: victimHash,
+    targetBlock: targetBlk,
+    expectedParentBlockHash: parentHash,
+    windowIndex: brokenWin,
+  });
+  assert.equal(singleBroken?.evidenceIncomplete, true);
+  assert.equal(singleBroken?.status, "EVIDENCE_INCOMPLETE");
+});

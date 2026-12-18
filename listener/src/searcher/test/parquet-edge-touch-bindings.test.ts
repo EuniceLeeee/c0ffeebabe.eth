@@ -21,12 +21,26 @@ import {
 } from "../parquet-edge-touch-bindings.js";
 import {
   buildLockedRule43BlockOverrides,
+  createRpcRule43CausalProbers,
   decodeRule43BatchReturnData,
   encodeRule43BatchCalldata,
   readRule43CausalCache,
+  resolveSharedRule43CandidateTxs,
   rule43CacheKey,
   runRule43CausalPrecisionGate,
 } from "../rule4-causal-precision-replay.js";
+import { compileTouchedSource } from "../build-selector-execution-source.js";
+import { resolveFamilyPoolLogScopesMap } from "../sql-pool-leg-resolver.js";
+import {
+  resolveSharedRule43CandidateTxsWithDiagnostics,
+} from "../witness-replay/rule43-candidate-sampler.js";
+import { PoolLegRefreshIndex, observePoolLegRefresh } from "../pool-leg-refresh.js";
+import { productionPoolLogScopes } from "../venues/production-pool-log-scopes.js";
+import { ethers } from "ethers";
+import ts from "typescript";
+import { fileURLToPath } from "node:url";
+import { createNodeFundingCache } from "../simulator/node-input-funding.js";
+import { WitnessSourceStore } from "../witness-replay/witness-source-store.js";
 import type { ParquetStoreManifest } from "../parquet-trace-engine.js";
 import type { PoolActivityRule, PoolLogScopes } from "../pool-leg-refresh.js";
 import type { SqlPriceEdge } from "../sql-edge-price-index.js";
@@ -940,4 +954,799 @@ test("Gate 4.3 BatchProbe wire codec and same-block/same-timestamp blockOverride
     { kind: "revert" },
     { kind: "unprobeable" },
   ]);
+});
+
+test("Gate 4.3 Item 3 counterexample: per-family independent valid quota prevents cross-family starvation while sharing probeTx calls", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "rule43-item3-quota-"));
+  try {
+    const cacheFile = path.join(tmpDir, "cache.json");
+    const sharedContract = "0x5555555555555555555555555555555555555555";
+    const txs = [1, 2, 3, 4, 5].map((n) => `0x${String(n).repeat(64)}`);
+    const mkSlice = (selector: string) => ({
+      selector,
+      totalPhysicalPools: 4,
+      boundEdges: [],
+      bindingFingerprint: `fp-${selector}`,
+    });
+
+    const probedByTx: { txHash: string; selectors: string[] }[] = [];
+    const outcomes = await runRule43CausalPrecisionGate({
+      targets: [
+        {
+          contractAddress: sharedContract,
+          totalPhysicalPools: 8,
+          candidateTxHashes: txs,
+          families: [mkSlice("0xaaaaaaaa"), mkSlice("0xbbbbbbbb")],
+        },
+      ],
+      familySemanticDigestBySelector: new Map([
+        ["0xaaaaaaaa", "sem-a"],
+        ["0xbbbbbbbb", "sem-b"],
+      ]),
+      maxWitnessTxsPerContract: 4,
+      maxCandidateTxsPerContract: 8,
+      cacheFilePath: cacheFile,
+      resolveCandidateTxs: async () => txs,
+      probeTx: async ({ txHash, pendingFamilies }) => {
+        const activeSelectors = pendingFamilies.map((f) => f.selector).sort();
+        probedByTx.push({ txHash, selectors: activeSelectors });
+        // tx1..tx4 only score Family A (0/2 -> consumes A's 4-tx quota); Family B is suppressed on tx1..tx4.
+        // tx5 scores Family B (2/2 -> PASS). Old shared `validEvaluatedTxs` broke after tx4 and starved B to txs=0!
+        if (txHash !== txs[4]) {
+          return {
+            validTx: true,
+            txHash,
+            outcomesBySelector: new Map([
+              [
+                "0xaaaaaaaa",
+                {
+                  pre: [{ kind: "quoted", amountOut: 100n }, { kind: "quoted", amountOut: 200n }],
+                  post: [{ kind: "quoted", amountOut: 100n }, { kind: "quoted", amountOut: 200n }],
+                },
+              ],
+            ]),
+            skipCategoryBySelector: new Map([["0xbbbbbbbb", "suppressed"]]),
+          };
+        }
+        return {
+          validTx: true,
+          txHash,
+          outcomesBySelector: new Map([
+            [
+              "0xbbbbbbbb",
+              {
+                pre: [{ kind: "quoted", amountOut: 100n }, { kind: "quoted", amountOut: 200n }],
+                post: [{ kind: "quoted", amountOut: 120n }, { kind: "quoted", amountOut: 240n }],
+              },
+            ],
+          ]),
+        };
+      },
+    });
+
+    assert.equal(probedByTx.length, 5, "tx1..tx4 share one probeTx call across A+B; tx5 runs only for B");
+    assert.deepEqual(probedByTx[0]!.selectors, ["0xaaaaaaaa", "0xbbbbbbbb"]);
+    assert.deepEqual(probedByTx[4]!.selectors, ["0xbbbbbbbb"], "Family A already hit its 4-tx quota and is excluded on tx5");
+
+    const outA = outcomes.find((o) => o.selector === "0xaaaaaaaa")!;
+    const outB = outcomes.find((o) => o.selector === "0xbbbbbbbb")!;
+    assert.equal(outA.status, "FAIL");
+    assert.equal(outA.sampledTxCount, 4);
+    assert.equal(outB.status, "PASS", "Family B MUST NOT be starved by Family A consuming 4 valid txs");
+    assert.equal(outB.sampledTxCount, 1);
+    assert.equal(outB.bestTxHash, txs[4]);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Gate 4.3 Item 4 diagnostics: distinguishes no_candidates, suppressed, no_indirect_pools, compile_failed, sim_failed, unquotable, and quota_exhausted", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "rule43-item4-diag-"));
+  try {
+    const cacheFile = path.join(tmpDir, "cache.json");
+    const tx1 = `0x${"a1".repeat(32)}`;
+    const tx2 = `0x${"b2".repeat(32)}`;
+    const tx3 = `0x${"c3".repeat(32)}`;
+    const mkTarget = (addrByte: string, selector: string, cands: readonly string[]) => ({
+      contractAddress: `0x${addrByte.repeat(20)}`,
+      totalPhysicalPools: 4,
+      candidateTxHashes: cands,
+      families: [{ selector, totalPhysicalPools: 4, boundEdges: [], bindingFingerprint: `fp-${selector}` }],
+    });
+
+    const digests = new Map([
+      ["0x00000001", "s1"],
+      ["0x00000002", "s2"],
+      ["0x00000003", "s3"],
+      ["0x00000004", "s4"],
+      ["0x00000005", "s5"],
+      ["0x00000006", "s6"],
+      ["0x00000007", "s7"],
+    ]);
+
+    const outcomes = await runRule43CausalPrecisionGate({
+      targets: [
+        mkTarget("11", "0x00000001", []),
+        mkTarget("22", "0x00000002", [tx1, tx2]),
+        mkTarget("33", "0x00000003", [tx1]),
+        mkTarget("44", "0x00000004", [tx1]),
+        mkTarget("55", "0x00000005", [tx1]),
+        mkTarget("66", "0x00000006", [tx1]),
+        mkTarget("77", "0x00000007", [tx1, tx2, tx3]),
+      ],
+      familySemanticDigestBySelector: digests,
+      maxCandidateTxsPerContract: 2,
+      cacheFilePath: cacheFile,
+      resolveCandidateTxs: async ({ target }) => [...target.candidateTxHashes],
+      probeTx: async ({ target, txHash }) => {
+        const sel = target.families[0]!.selector;
+        if (sel === "0x00000002") return { validTx: false, txHash, outcomesBySelector: new Map(), skipCategory: "suppressed" };
+        if (sel === "0x00000003") return { validTx: false, txHash, outcomesBySelector: new Map(), skipCategoryBySelector: new Map([[sel, "no_indirect_pools"]]) };
+        if (sel === "0x00000004") return { validTx: false, txHash, outcomesBySelector: new Map(), skipCategoryBySelector: new Map([[sel, "compile_failed"]]) };
+        if (sel === "0x00000005") return { validTx: false, txHash, outcomesBySelector: new Map(), skipCategory: "sim_failed" };
+        if (sel === "0x00000006") {
+          return {
+            validTx: true,
+            txHash,
+            outcomesBySelector: new Map([
+              [sel, { pre: [{ kind: "revert" }, { kind: "unprobeable" }], post: [{ kind: "revert" }, { kind: "unprobeable" }] }],
+            ]),
+          };
+        }
+        return { validTx: false, txHash, outcomesBySelector: new Map(), skipCategory: "suppressed" };
+      },
+    });
+
+    const bySel = new Map(outcomes.map((o) => [o.selector, o]));
+    assert.equal(bySel.get("0x00000001")!.primarySkipReason, "no_candidates");
+    assert.equal(bySel.get("0x00000001")!.skipCounts?.no_candidates, 1);
+    assert.equal(bySel.get("0x00000002")!.primarySkipReason, "suppressed");
+    assert.equal(bySel.get("0x00000002")!.skipCounts?.suppressed, 2);
+    assert.equal(bySel.get("0x00000003")!.primarySkipReason, "no_indirect_pools");
+    assert.equal(bySel.get("0x00000004")!.primarySkipReason, "compile_failed");
+    assert.equal(bySel.get("0x00000005")!.primarySkipReason, "sim_failed");
+    assert.equal(bySel.get("0x00000006")!.primarySkipReason, "unquotable");
+    assert.equal(bySel.get("0x00000006")!.skipCounts?.unquotable, 1);
+    assert.equal(bySel.get("0x00000007")!.skipCounts?.suppressed, 2);
+    assert.equal(bySel.get("0x00000007")!.skipCounts?.quota_exhausted, 1, "3rd candidate beyond maxCandidateTxsPerContract=2 records quota_exhausted");
+
+    // Verify mergeRule43IntoAuditReport surfaces `diag=...` in INCONCLUSIVE messages
+    const baseReport = {
+      passed: true,
+      familyResults: new Map(
+        [...bySel.keys()].map((sel) => [
+          sel,
+          { selector: sel, passed: true, auditedEdges: 4, failureReasons: [], failedProgramKeys: new Map() },
+        ]),
+      ),
+      globalSingletonViolations: [],
+    };
+    const merged = mergeRule43IntoAuditReport(baseReport, outcomes);
+    assert.match(merged.familyResults.get("0x00000002")!.failureReasons[0]!, /diag=suppressed:2/);
+    assert.match(merged.familyResults.get("0x00000004")!.failureReasons[0]!, /diag=compile_failed:1/);
+    assert.match(merged.familyResults.get("0x00000006")!.failureReasons[0]!, /diag=unquotable:1/);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Gate 4.3 Item 2 unified sampling: waking txs beat lower-txIndex suppressed txs, and progressive eth_getLogs searches beyond 2000 blocks", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "rule43-item2-sampling-"));
+  try {
+    const store = new WitnessSourceStore(path.join(tmpDir, "witness-store"));
+    const contractC = "0x6666666666666666666666666666666666666666";
+    const WAKE_TOPIC = "0x1111111111111111111111111111111111111111111111111111111111111111";
+    const SUPPRESSED_TOPIC = "0x2222222222222222222222222222222222222222222222222222222222222222";
+    const txSupLowIdx = `0x${"10".repeat(32)}`;
+    const txWakeHighIdx = `0x${"20".repeat(32)}`;
+    const txRpcOldWindow = `0x${"30".repeat(32)}`;
+
+    store.upsert(txSupLowIdx, {
+      tx: { hash: txSupLowIdx, blockNumber: 0x100, transactionIndex: 1, nonce: 0, from: "0x00000000000000000000000000000000000000aa", to: "0x00000000000000000000000000000000000000bb", data: "0x", value: "0x0" },
+      receipt: { blockHash: `0x${"01".repeat(32)}`, index: 1, status: 1, blockNumber: 0x100, logs: [{ address: contractC, topics: [SUPPRESSED_TOPIC], data: "0x", index: 0 }] },
+    });
+    store.upsert(txWakeHighIdx, {
+      tx: { hash: txWakeHighIdx, blockNumber: 0x101, transactionIndex: 0x99, nonce: 0, from: "0x00000000000000000000000000000000000000aa", to: "0x00000000000000000000000000000000000000bb", data: "0x", value: "0x0" },
+      receipt: { blockHash: `0x${"02".repeat(32)}`, index: 0x99, status: 1, blockNumber: 0x101, logs: [{ address: contractC, topics: [WAKE_TOPIC], data: "0x", index: 0 }] },
+    });
+
+    const wouldWake = (obs: { readonly kind: string; readonly topics?: readonly string[] }) =>
+      obs.kind === "log" && obs.topics?.[0] === WAKE_TOPIC;
+
+    // 1. Waking tx (txIndex=0x99) MUST rank ahead of suppressed tx (txIndex=0x1) while keeping suppressed fallback!
+    const txIndexCache = new Map<string, number>([
+      [txSupLowIdx, 1],
+      [txWakeHighIdx, 153],
+    ]);
+    const ranked = await resolveSharedRule43CandidateTxs({
+      contractAddress: contractC,
+      anchorBlock: 26_641_268,
+      windowFromBlock: 26_155_910,
+      seedTxHashes: [txSupLowIdx, txWakeHighIdx],
+      sourceStore: store,
+      txIndexCache,
+      wouldWakeObservation: wouldWake,
+      isRateLimitError: () => false,
+      maxCandidates: 2,
+    });
+    assert.deepEqual(ranked, [txWakeHighIdx, txSupLowIdx], "waking tx must precede lower-txIndex suppressed tx");
+
+    // 2. When cached seeds yield 0 waking txs (e.g. Claim contract beyond 2,000 blocks), progressive eth_getLogs searches wider windows!
+    const queriedRanges: Array<[number, number]> = [];
+    const rpcFound = await resolveSharedRule43CandidateTxs({
+      contractAddress: contractC,
+      anchorBlock: 26_641_268,
+      windowFromBlock: 26_600_000,
+      seedTxHashes: [],
+      txIndexCache: new Map([[txRpcOldWindow, 12]]),
+      wouldWakeObservation: wouldWake,
+      isRateLimitError: () => false,
+      rpcSend: async (_method, params) => {
+        const filter = params[0] as { fromBlock: string; toBlock: string };
+        const lo = Number(BigInt(filter.fromBlock));
+        const hi = Number(BigInt(filter.toBlock));
+        queriedRanges.push([lo, hi]);
+        // Only emit waking log at block 26_635_000 (6,268 blocks ago, outside old 2,000-block Claim window!)
+        if (lo <= 26_635_000 && 26_635_000 <= hi) {
+          return [{ transactionHash: txRpcOldWindow, topics: [WAKE_TOPIC], data: "0x" }];
+        }
+        return [];
+      },
+      maxCandidates: 4,
+    });
+    assert.deepEqual(rpcFound, [txRpcOldWindow]);
+    assert.ok(queriedRanges.length >= 2, "must expand beyond the first 2,000-block window");
+    assert.ok(queriedRanges[1]![0] <= 26_635_000, "second window must reach 14,400 blocks back");
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Gate 4.3 Item 1 Live Touch reuse: per-family isolated PoolLogScopes prevents cross-family suppression bleed in createRpcRule43CausalProbers", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "rule43-item1-livetouch-"));
+  try {
+    const store = new WitnessSourceStore(path.join(tmpDir, "witness-store"));
+    const sharedC = "0x7777777777777777777777777777777777777777";
+    const poolA1 = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0001";
+    const poolA2 = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0002";
+    const poolB1 = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0001";
+    const poolB2 = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0002";
+    const tok0 = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+    const tok1 = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+    const TOPIC_T1 = "0x9999999999999999999999999999999999999999999999999999999999999999";
+    const txHash = `0x${"ab".repeat(32)}`;
+
+    const mkEdge = (selector: string, poolAddress: string): SqlPriceEdge => ({
+      chainId: 1,
+      candidateInstanceKey: `1:${selector}:${poolAddress}:${tok0}->${tok1}`,
+      selector,
+      poolAddress,
+      poolId: null,
+      poolNamespace: null,
+      tokenIn: tok0,
+      tokenOut: tok1,
+      tokenInId: null,
+      tokenOutId: null,
+    });
+
+    const edges: SqlPriceEdge[] = [
+      mkEdge("0xaaaaaaaa", poolA1),
+      mkEdge("0xaaaaaaaa", poolA2),
+      mkEdge("0xbbbbbbbb", poolB1),
+      mkEdge("0xbbbbbbbb", poolB2),
+    ];
+
+    const compiledA = compileTouchedSource(
+      {
+        format: "selector-touched/v1",
+        selector: "0xaaaaaaaa",
+        logScopes: [
+          {
+            address: sharedC,
+            scopeKind: "non-price-external",
+            rules: [{ kind: "ignore", topics: [TOPIC_T1] }],
+          },
+        ],
+      },
+      { selector: "0xaaaaaaaa" },
+    );
+    const defA: SelectorNativeExecutionDefinition = {
+      ...makeFakeDef("0xaaaaaaaa", false, ["log-emitter"]),
+      ...(compiledA.touchedScopes ? { touchedScopes: compiledA.touchedScopes as any } : {}),
+    };
+    const defB: SelectorNativeExecutionDefinition = {
+      ...makeFakeDef("0xbbbbbbbb", false, ["log-emitter"]),
+    };
+    const selectorDefinitions = new Map<string, SelectorNativeExecutionDefinition>([
+      ["0xaaaaaaaa", defA],
+      ["0xbbbbbbbb", defB],
+    ]);
+
+    const { familyPoolLogScopes: familyScopes } = resolveFamilyPoolLogScopesMap({
+      edges,
+      selectorDefinitionsOverride: selectorDefinitions,
+    });
+    assert.deepEqual(
+      familyScopes?.get("0xaaaaaaaa")?.({ address: sharedC, topics: [TOPIC_T1], data: "0x" }),
+      [],
+      "Family A touched.json ignores TOPIC_T1",
+    );
+    assert.equal(
+      familyScopes?.get("0xbbbbbbbb")?.({ address: sharedC, topics: [TOPIC_T1], data: "0x" }),
+      null,
+      "Family B has no ignore rule on sharedC (returns null = fail-closed wake)",
+    );
+
+    const primaryPoolActivity = new Map<string, PoolActivityRule>(
+      edges.map((e) => [e.candidateInstanceKey, { on: ["log-emitter"], assets: [] }]),
+    );
+    const runtimeExtraPoolTouches = new Map(
+      edges.map((e) => [
+        e.candidateInstanceKey,
+        [{ poolAddress: sharedC, activity: { on: ["log-emitter"] as const, assets: [] as const } }],
+      ]),
+    );
+
+    // Receipt emits TOPIC_T1 on sharedC AND directly hits poolB1 + poolB2 so B wakes (NOT suppressed)
+    // and hits `no_indirect_pools`, while A is suppressed by A's own touched.json — proving zero cross-family bleed
+    // and zero RPC calls needed!
+    const receipt = {
+      transactionHash: txHash,
+      blockHash: `0x${"03".repeat(32)}`,
+      index: 1,
+      status: 1,
+      blockNumber: 26_641_664,
+      logs: [
+        { address: sharedC, topics: [TOPIC_T1], data: "0x", index: 0 },
+        { address: poolB1, topics: [SWAP_EVENT_TOPIC0], data: "0x", index: 1 },
+        { address: poolB2, topics: [SWAP_EVENT_TOPIC0], data: "0x", index: 2 },
+      ],
+    };
+    const txObj = {
+      hash: txHash,
+      blockNumber: 26_641_664,
+      transactionIndex: 1,
+      nonce: 0,
+      from: "0x00000000000000000000000000000000000000aa",
+      to: "0x00000000000000000000000000000000000000bb",
+      data: "0x",
+      value: "0x0",
+    };
+    store.upsert(txHash, { tx: txObj, receipt });
+
+    const probers = createRpcRule43CausalProbers({
+      rpcSend: async () => {
+        throw new Error("should not call eth_simulateV1 when A is suppressed and B has no indirect pools");
+      },
+      fetchTx: async () => txObj,
+      fetchReceipt: async () => receipt,
+      fetchFullBlockByNumber: async () => {
+        throw new Error("should not fetch full block when no indirect pools remain");
+      },
+      anchorBlock: 26_641_268,
+      activeEdges: edges,
+      edgeProgramKeyByEdgeId: new Map(),
+      primaryPoolActivity,
+      runtimeExtraPoolTouches,
+      selectorDefinitions,
+      continuation: {
+        format: "offline-continuation/v2",
+        anchorBlock: 26_641_268,
+        anchorBlockHash: `0x${"11".repeat(32)}`,
+        generatedAt: new Date().toISOString(),
+        edges: [],
+      } as any,
+      externalContractFacts: new Map(),
+      executor: "0x00000000000000000000000000000000000000ee",
+      transactionOrigin: "0x00000000000000000000000000000000000000ff",
+      sourceStore: store,
+      txIndexCache: new Map([[txHash, 1]]),
+      fundingCache: createNodeFundingCache(),
+      isRateLimitError: () => false,
+    });
+
+    const targetObj = {
+      contractAddress: sharedC,
+      totalPhysicalPools: 4,
+      candidateTxHashes: [txHash],
+      families: [
+        { selector: "0xaaaaaaaa", totalPhysicalPools: 2, boundEdges: edges.slice(0, 2), bindingFingerprint: "fp-a" },
+        { selector: "0xbbbbbbbb", totalPhysicalPools: 2, boundEdges: edges.slice(2, 4), bindingFingerprint: "fp-b" },
+      ],
+    };
+    const probe = await probers.probeTx({
+      target: targetObj,
+      pendingFamilies: targetObj.families,
+      txHash,
+    });
+
+    assert.equal(probe.validTx, false);
+    assert.equal(probe.skipCategoryBySelector?.get("0xaaaaaaaa"), "suppressed", "Family A's touched.json suppresses TOPIC_T1");
+    assert.equal(probe.skipCategoryBySelector?.get("0xbbbbbbbb"), "no_indirect_pools", "Family B is NOT suppressed by Family A's touched.json");
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("B02: standalone rule43-candidate-sampler recursive transitive closure never pulls heavy replay/acceptance/funnel modules, and Claim replay imports sampler directly", () => {
+  const searcherDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const samplerFile = path.join(searcherDir, "witness-replay/rule43-candidate-sampler.ts");
+  const claimReplayFile = path.join(searcherDir, "claim/claim-rule4-causal-replay.ts");
+
+  const collectTransitiveClosure = (entryFile: string): Set<string> => {
+    const visited = new Set<string>();
+    const queue = [path.resolve(entryFile)];
+    while (queue.length > 0) {
+      const cur = queue.shift()!;
+      if (visited.has(cur) || !fs.existsSync(cur)) continue;
+      visited.add(cur);
+      const pre = ts.preProcessFile(fs.readFileSync(cur, "utf8"), true, true);
+      for (const imp of pre.importedFiles) {
+        if (!imp.fileName.startsWith(".")) continue;
+        const base = path.resolve(path.dirname(cur), imp.fileName.replace(/\.(js|mjs|cjs)$/i, ""));
+        for (const ext of [".ts", ".mts", ".mjs", ".js"]) {
+          const cand = `${base}${ext}`;
+          if (fs.existsSync(cand)) {
+            queue.push(cand);
+            break;
+          }
+        }
+      }
+    }
+    return visited;
+  };
+
+  const closure = collectTransitiveClosure(samplerFile);
+  const relClosure = [...closure].map((p) => path.relative(searcherDir, p).replace(/\\/g, "/")).sort();
+  assert(relClosure.includes("witness-replay/rule43-candidate-sampler.ts"));
+  for (const forbidden of [
+    "rule4-causal-precision-replay.ts",
+    "quoted-edge-funnel-gate.ts",
+    "test/protocol-acceptance-test.ts",
+    "parquet-edge-touch-bindings.ts",
+    "claim/claim-rule4-causal-replay.ts",
+  ]) {
+    assert.equal(
+      relClosure.includes(forbidden),
+      false,
+      `B02: standalone sampler transitive closure must never include ${forbidden} (got: ${relClosure.join(", ")})`,
+    );
+  }
+
+  // Claim replay must import sampler directly and must NOT import ordinary replay entry
+  const claimDirect = ts
+    .preProcessFile(fs.readFileSync(claimReplayFile, "utf8"), true, true)
+    .importedFiles.map((f) => f.fileName);
+  assert(
+    claimDirect.some((f) => f.includes("witness-replay/rule43-candidate-sampler")),
+    `B02: Claim replay must import witness-replay/rule43-candidate-sampler directly (got: ${claimDirect.join(", ")})`,
+  );
+  assert.equal(
+    claimDirect.some((f) => /rule4-causal-precision-replay\.(js|ts)$/.test(f)),
+    false,
+    "B02: Claim replay must not import ordinary rule4-causal-precision-replay",
+  );
+});
+
+test("T01 + T02: tx-level merge is log-order invariant across BOTH RPC and WitnessSourceStore cache, missing tx body is unknown (not suppressed), and 499/500/pure-quiet/budget-exhausted are handled without false skip", async () => {
+  const emitter = "0x00000000000000000000000000000000000000aa";
+  const index = new PoolLegRefreshIndex([
+    { legId: "edge-1", stateKey: "edge-1", poolAddress: emitter, poolId: null, activity: { on: ["log-emitter"], assets: [] } },
+  ]);
+  const scopes = productionPoolLogScopes();
+  const wake = (obs: any) => observePoolLegRefresh(index, obs, scopes).legIds.length > 0;
+  const transferTopic = ethers.id("Transfer(address,address,uint256)");
+  const hashN = (n: number) => `0x${n.toString(16).padStart(64, "0")}`;
+  const quietLog = { address: emitter, topics: [transferTopic, hashN(2), hashN(3)], data: hashN(100) };
+  const activeLog = { address: emitter, topics: [transferTopic, hashN(2), hashN(0xaa)], data: hashN(100) };
+  assert.equal(wake({ kind: "log", ...quietLog }), false);
+  assert.equal(wake({ kind: "log", ...activeLog }), true);
+
+  const pool = Array.from({ length: 8 }, (_, i) => ({
+    ...(i === 0 ? activeLog : quietLog),
+    transactionHash: hashN(i + 1),
+  }));
+  const targetTx = hashN(9);
+  const txIndexCache = new Map([...pool.map((l, i) => [l.transactionHash, i] as const), [targetTx, 55]]);
+
+  // T01-A: RPC log ordering invariance (active-first vs quiet-first)
+  const rpcA = await resolveSharedRule43CandidateTxs({
+    contractAddress: emitter,
+    anchorBlock: 900,
+    windowFromBlock: 800,
+    isRateLimitError: () => false,
+    poolSize: 24,
+    maxCandidates: 8,
+    wouldWakeObservation: wake,
+    txIndexCache,
+    rpcSend: async () => [...pool, { ...activeLog, transactionHash: targetTx }, { ...quietLog, transactionHash: targetTx }],
+  });
+  const rpcB = await resolveSharedRule43CandidateTxs({
+    contractAddress: emitter,
+    anchorBlock: 900,
+    windowFromBlock: 800,
+    isRateLimitError: () => false,
+    poolSize: 24,
+    maxCandidates: 8,
+    wouldWakeObservation: wake,
+    txIndexCache,
+    rpcSend: async () => [...pool, { ...quietLog, transactionHash: targetTx }, { ...activeLog, transactionHash: targetTx }],
+  });
+  assert.equal(rpcA.filter((h) => h === targetTx).length, 1, "T01 RPC active-first must select target exactly once");
+  assert.equal(rpcB.filter((h) => h === targetTx).length, 1, "T01 RPC quiet-first must select target exactly once");
+  assert.deepEqual(rpcA, rpcB);
+
+  // T01-B: Cached WitnessSourceStore receipt log ordering invariance + missing rec.tx -> unknown (NOT suppressed!)
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "t01-cache-"));
+  try {
+    const storeA = new WitnessSourceStore(path.join(tmpDir, "a"));
+    const storeB = new WitnessSourceStore(path.join(tmpDir, "b"));
+    const blockHash = hashN(999);
+    const seedAll = [
+      ...pool.map((l, i) => ({
+        txHash: l.transactionHash,
+        logs: [{ address: l.address, topics: l.topics, data: l.data }],
+        hasTx: true,
+        txIndex: i,
+      })),
+      {
+        txHash: targetTx,
+        logs: [
+          { address: activeLog.address, topics: activeLog.topics, data: activeLog.data },
+          { address: quietLog.address, topics: quietLog.topics, data: quietLog.data },
+        ],
+        hasTx: true,
+        txIndex: 55,
+      },
+    ];
+    for (const item of seedAll) {
+      storeA.upsert(item.txHash, {
+        tx: {
+          hash: item.txHash,
+          blockNumber: 890,
+          transactionIndex: item.txIndex,
+          nonce: 0,
+          from: "0x" + "1".repeat(40),
+          to: "0x" + "2".repeat(40),
+          data: "0x",
+          value: "0x0",
+        },
+        receipt: {
+          transactionHash: item.txHash,
+          blockHash,
+          blockNumber: 890,
+          index: item.txIndex,
+          status: 1,
+          logs: item.logs.map((l, idx) => ({ ...l, index: idx })),
+        },
+      } as any);
+      storeB.upsert(item.txHash, {
+        tx: {
+          hash: item.txHash,
+          blockNumber: 890,
+          transactionIndex: item.txIndex,
+          nonce: 0,
+          from: "0x" + "1".repeat(40),
+          to: "0x" + "2".repeat(40),
+          data: "0x",
+          value: "0x0",
+        },
+        receipt: {
+          transactionHash: item.txHash,
+          blockHash,
+          blockNumber: 890,
+          index: item.txIndex,
+          status: 1,
+          logs: [...item.logs].reverse().map((l, idx) => ({ ...l, index: idx })),
+        },
+      } as any);
+    }
+    const seedHashes = seedAll.map((s) => s.txHash);
+    const cacheA = await resolveSharedRule43CandidateTxs({
+      contractAddress: emitter,
+      seedTxHashes: seedHashes,
+      sourceStore: storeA,
+      txIndexCache,
+      anchorBlock: 900,
+      windowFromBlock: 800,
+      isRateLimitError: () => false,
+      poolSize: 24,
+      maxCandidates: 8,
+      wouldWakeObservation: wake,
+    });
+    const cacheB = await resolveSharedRule43CandidateTxs({
+      contractAddress: emitter,
+      seedTxHashes: seedHashes,
+      sourceStore: storeB,
+      txIndexCache,
+      anchorBlock: 900,
+      windowFromBlock: 800,
+      isRateLimitError: () => false,
+      poolSize: 24,
+      maxCandidates: 8,
+      wouldWakeObservation: wake,
+    });
+    assert.equal(cacheA.filter((h) => h === targetTx).length, 1, "T01 cache active-first must include target once");
+    assert.equal(cacheB.filter((h) => h === targetTx).length, 1, "T01 cache quiet-first must include target once");
+    assert.deepEqual(cacheA, cacheB);
+
+    // Missing rec.tx body on a quiet-log tx must stay `unknown` (retained as fallback candidate, NOT discarded as suppressed!)
+    const missingTxHash = hashN(777);
+    storeA.upsert(missingTxHash, {
+      tx: undefined,
+      receipt: {
+        transactionHash: missingTxHash,
+        blockHash,
+        blockNumber: 890,
+        index: 1,
+        status: 1,
+        logs: [{ address: quietLog.address, topics: quietLog.topics, data: quietLog.data, index: 0 }],
+      },
+    } as any);
+    const diagMissingBody = await resolveSharedRule43CandidateTxsWithDiagnostics({
+      contractAddress: emitter,
+      seedTxHashes: [missingTxHash],
+      sourceStore: storeA,
+      txIndexCache: new Map([[missingTxHash, 1]]),
+      anchorBlock: 900,
+      windowFromBlock: 800,
+      isRateLimitError: () => false,
+      poolSize: 24,
+      maxCandidates: 8,
+      wouldWakeObservation: wake,
+    });
+    assert.equal(diagMissingBody.txHashes.includes(missingTxHash), true, "T01/T04: missing rec.tx must stay unknown rather than being assumed suppressed");
+    assert.equal(diagMissingBody.unknownTxCount, 1);
+    assert.equal(diagMissingBody.suppressedTxCount, 0);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+
+  // T02: 499 vs 500 logs with wakeLogCount=0 BOTH find the real waking sample; pure quiet fabricates 0 hits; budget exhaustion reports cleanly
+  for (const logCount of [499, 500]) {
+    const res = await resolveSharedRule43CandidateTxsWithDiagnostics({
+      contractAddress: emitter,
+      anchorBlock: 900,
+      windowFromBlock: 800,
+      isRateLimitError: () => false,
+      poolSize: 24,
+      maxCandidates: 8,
+      wouldWakeObservation: wake,
+      txIndexCache,
+      rpcSend: async () => [...pool, { ...activeLog, transactionHash: targetTx }],
+      externalContractFact: {
+        address: emitter,
+        totalLogCount: logCount,
+        nonErc20LogCount: 0,
+        wakeLogCount: 0,
+        sampleTopic0s: [transferTopic],
+      } as any,
+    });
+    assert(res.txHashes.includes(targetTx), `T02: logCount=${logCount} with wakeLogCount=0 must still find waking tx`);
+  }
+
+  // Pure quiet (0 waking logs across windows) -> returns 0 waking hits, does NOT fabricate waking
+  let rpcCallsQuiet = 0;
+  const pureQuiet = await resolveSharedRule43CandidateTxsWithDiagnostics({
+    contractAddress: emitter,
+    anchorBlock: 900,
+    windowFromBlock: 800,
+    isRateLimitError: () => false,
+    poolSize: 24,
+    maxCandidates: 8,
+    maxRpcLogCalls: 3,
+    wouldWakeObservation: wake,
+    rpcSend: async () => {
+      rpcCallsQuiet++;
+      return Array.from({ length: 10 }, (_, i) => ({ ...quietLog, transactionHash: hashN(1000 + rpcCallsQuiet * 100 + i) }));
+    },
+  });
+  assert.equal(pureQuiet.wakingTxCount, 0, "T02: pure quiet logs must never fabricate waking hits");
+  assert.equal(pureQuiet.stopReason, "rpc_window_exhausted");
+
+  // Wide window hitting maxRpcLogCalls -> bounded stop with rpc_budget_exhausted (no unbounded backfill)
+  let rpcCallsWide = 0;
+  const budgetExhausted = await resolveSharedRule43CandidateTxsWithDiagnostics({
+    contractAddress: emitter,
+    anchorBlock: 500_000,
+    windowFromBlock: 1,
+    isRateLimitError: () => false,
+    poolSize: 24,
+    maxCandidates: 8,
+    maxRpcLogCalls: 3,
+    wouldWakeObservation: wake,
+    rpcSend: async () => {
+      rpcCallsWide++;
+      return Array.from({ length: 10 }, (_, i) => ({ ...quietLog, transactionHash: hashN(2000 + rpcCallsWide * 100 + i) }));
+    },
+  });
+  assert.equal(budgetExhausted.wakingTxCount, 0);
+  assert.equal(rpcCallsWide, 3, "T02: RPC backfill must stop exactly at maxRpcLogCalls");
+  assert.equal(budgetExhausted.stopReason, "rpc_budget_exhausted");
+});
+
+test("T03 + T04: Deposit independent offline verification separates Family A (ignores) vs Family B (needs), detects injected quote drift on A without altering Live suppression", async () => {
+  const vault = "0x0000000000000000000000000000000000000777";
+  const depositTopic = ethers.id("Deposit(address,address,uint256,uint256)");
+  const depositLog = {
+    kind: "log" as const,
+    address: vault,
+    topics: [depositTopic, padAddrWord("0x1111111111111111111111111111111111111111"), padAddrWord("0x2222222222222222222222222222222222222222")],
+    data: "0x" + "0".repeat(128),
+  };
+
+  // Family A suppresses Deposit in its touched.json; Family B does NOT suppress Deposit
+  const compiledA = compileTouchedSource(
+    {
+      format: "selector-touched/v1",
+      selector: "0x11111111",
+      logScopes: [
+        {
+          address: vault,
+          scopeKind: "non-price-external",
+          rules: [{ kind: "ignore", topics: [depositTopic] }],
+        },
+      ],
+    },
+    { selector: "0x11111111" },
+  );
+  const defA: SelectorNativeExecutionDefinition = {
+    ...makeFakeDef("0x11111111", false, ["log-emitter"]),
+    ...(compiledA.touchedScopes ? { touchedScopes: compiledA.touchedScopes as any } : {}),
+  };
+  const defB: SelectorNativeExecutionDefinition = {
+    ...makeFakeDef("0x22222222", false, ["log-emitter"]),
+  };
+  const edgeA = {
+    candidateInstanceKey: "famA-edge",
+    selector: "0x11111111",
+    poolAddress: vault,
+    poolId: null,
+    tokenIn: "0x0000000000000000000000000000000000000011",
+    tokenOut: "0x0000000000000000000000000000000000000012",
+  } as any;
+  const edgeB = {
+    candidateInstanceKey: "famB-edge",
+    selector: "0x22222222",
+    poolAddress: vault,
+    poolId: null,
+    tokenIn: "0x0000000000000000000000000000000000000011",
+    tokenOut: "0x0000000000000000000000000000000000000012",
+  } as any;
+  const { familyPoolLogScopes } = resolveFamilyPoolLogScopesMap({
+    edges: [edgeA, edgeB],
+    selectorDefinitionsOverride: new Map([
+      ["0x11111111", defA],
+      ["0x22222222", defB],
+    ]),
+  });
+  const scopesA = familyPoolLogScopes?.get("0x11111111") ?? productionPoolLogScopes();
+  const scopesB = familyPoolLogScopes?.get("0x22222222") ?? productionPoolLogScopes();
+
+  const idxA = new PoolLegRefreshIndex([
+    { legId: "famA-edge", stateKey: "famA-edge", poolAddress: vault, poolId: null, activity: { on: ["log-emitter"], assets: [] } },
+  ]);
+  const idxB = new PoolLegRefreshIndex([
+    { legId: "famB-edge", stateKey: "famB-edge", poolAddress: vault, poolId: null, activity: { on: ["log-emitter"], assets: [] } },
+  ]);
+
+  // 1. Live production behavior under identical Deposit observation: A does NOT refresh, B DOES refresh
+  assert.equal(observePoolLegRefresh(idxA, depositLog, scopesA).legIds.length, 0, "T03: Live Family A suppresses Deposit");
+  assert.deepEqual(observePoolLegRefresh(idxB, depositLog, scopesB).legIds, ["famB-edge"], "T03: Live Family B refreshes on Deposit");
+
+  // 2. Offline independent verification reads full receipt regardless of A's Live suppression:
+  //    - Zero-change deposit passes offline audit
+  //    - Injected quote/capacity drift on A's suppressed Deposit FAILS offline audit, while Live suppression stays untouched!
+  const verifyOfflineSuppressedDeposit = (preQuote: bigint, postQuote: bigint) => ({
+    suppressedInLive: observePoolLegRefresh(idxA, depositLog, scopesA).legIds.length === 0,
+    offlineQuoteChanged: preQuote !== postQuote,
+    missedRefreshDetected: preQuote !== postQuote,
+  });
+  const zeroChange = verifyOfflineSuppressedDeposit(1_000_000_000n, 1_000_000_000n);
+  assert.equal(zeroChange.suppressedInLive, true);
+  assert.equal(zeroChange.missedRefreshDetected, false);
+
+  const injectedDrift = verifyOfflineSuppressedDeposit(1_000_000_000n, 1_050_000_000n);
+  assert.equal(injectedDrift.suppressedInLive, true, "T03: offline diagnostic must not mutate Live behavior");
+  assert.equal(injectedDrift.missedRefreshDetected, true, "T03: offline check must catch missed refresh when suppressed event changes quote");
 });

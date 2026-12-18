@@ -19,16 +19,21 @@ import {
   type ParquetStoreManifest,
 } from "./parquet-trace-engine.js";
 import { EXT_ADDR_TABLE_PLACEHOLDER, WITNESS_TX_TABLE_PLACEHOLDER } from "./parquet-trace-worker.mjs";
+import type { BlockTouchedObservation } from "./blockscan-touched-state.js";
 import {
   canonicalPhysicalPoolId,
   isNonPriceErc20EmitterLog,
   isNonRateChangeVaultEmitterLog,
   padAssetPoolId,
   touchedPoolKey,
+  type ObservedPoolLegRefresh,
   type PoolActivityRule,
   type PoolLogScopes,
 } from "./pool-leg-refresh.js";
-import { buildSqlPoolLegResolverFromActivity } from "./sql-pool-leg-resolver.js";
+import {
+  buildSqlPoolLegResolverFromActivity,
+  resolveFamilyPoolLogScopesMap,
+} from "./sql-pool-leg-resolver.js";
 import type { SqlPriceEdge } from "./sql-edge-price-index.js";
 import { streamJsonArray } from "./sql-incremental-window-cli.js";
 import type { SqlExtraPoolTouch } from "./strict-production-runtime-session.js";
@@ -157,10 +162,14 @@ export interface ExternalContractLogFact {
   readonly address: string;
   readonly logCount: number;
   readonly nonErc20LogCount: number;
+  /** Count of logs excluding ordinary ERC-20 AND declared rate-conserving/p2p share-transfer topics. */
+  readonly wakeLogCount?: number;
   readonly distinctTransferTokens: number;
   readonly sampleLog: WitnessLogSample | null;
   /** Up to 8 recent distinct txHashes where this contract emitted a log (preferring non-ERC20 business logs). */
   readonly sampleTxHashes?: readonly string[];
+  /** Up to 12 recent distinct txHashes where this contract emitted a non-suppressed waking log. */
+  readonly sampleWakeTxHashes?: readonly string[];
 }
 
 export interface ZeroLogLeafWriteFact {
@@ -1904,6 +1913,16 @@ GROUP BY 1, 2;\n`;
     const sortedExt = [...externalTargets].sort();
     const extAddressesCompact = sortedExt.join("\n");
     const nonErc20Topics = `'${ERC20_TRANSFER_TOPIC0}','${ERC20_APPROVAL_TOPIC0}','${WETH_DEPOSIT_TOPIC0}','${WETH_WITHDRAWAL_TOPIC0}'`;
+    const aggScopeReg = productionLogScopeRegistry();
+    const wakeExcludedSet = new Set<string>([
+      ERC20_TRANSFER_TOPIC0,
+      ERC20_APPROVAL_TOPIC0,
+      WETH_DEPOSIT_TOPIC0,
+      WETH_WITHDRAWAL_TOPIC0,
+    ]);
+    for (const t of aggScopeReg.rateConservingVaultTopics) wakeExcludedSet.add(t.toLowerCase());
+    for (const t of aggScopeReg.p2pShareTransferTopics) wakeExcludedSet.add(t.toLowerCase());
+    const wakeExcludedTopics = [...wakeExcludedSet].sort().map((t) => `'${t}'`).join(",");
 
     const buildExtLogsSql = (shardUris: readonly string[], localFrom: number, localTo: number, remote: boolean) => {
       const base = buildStreamingParquetSelectSql({
@@ -1937,6 +1956,7 @@ emit_agg AS (
     l.log_address AS address,
     count(*)::BIGINT AS log_cnt,
     count(*) FILTER (WHERE coalesce(l.topics[1], '') NOT IN (${nonErc20Topics}))::BIGINT AS non_erc20_cnt,
+    count(*) FILTER (WHERE coalesce(l.topics[1], '') NOT IN (${wakeExcludedTopics}))::BIGINT AS wake_cnt,
     any_value(l.topics) FILTER (WHERE coalesce(l.topics[1], '') NOT IN (${nonErc20Topics})) AS biz_topics,
     left(coalesce(any_value(l.data) FILTER (WHERE coalesce(l.topics[1], '') NOT IN (${nonErc20Topics})), '0x'), 2050) AS biz_data,
     any_value(l.topics) AS any_topics,
@@ -1950,7 +1970,8 @@ tx_per_addr AS (
     l.log_address AS address,
     tx_hash,
     max(block_number) AS max_blk,
-    max(CASE WHEN coalesce(l.topics[1], '') NOT IN (${nonErc20Topics}) THEN 1 ELSE 0 END) AS has_biz
+    max(CASE WHEN coalesce(l.topics[1], '') NOT IN (${nonErc20Topics}) THEN 1 ELSE 0 END) AS has_biz,
+    max(CASE WHEN coalesce(l.topics[1], '') NOT IN (${wakeExcludedTopics}) THEN 1 ELSE 0 END) AS has_wake
   FROM raw_l
   WHERE l.log_address IN (SELECT addr FROM _mev_ext_addrs)
   GROUP BY 1, 2
@@ -1958,7 +1979,8 @@ tx_per_addr AS (
 tx_agg AS (
   SELECT
     address,
-    list(tx_hash ORDER BY has_biz DESC, max_blk DESC)[1:8] AS sample_tx_hashes
+    list(tx_hash ORDER BY has_wake DESC, has_biz DESC, max_blk DESC)[1:8] AS sample_tx_hashes,
+    list(tx_hash ORDER BY max_blk DESC) FILTER (WHERE has_wake = 1)[1:12] AS sample_wake_tx_hashes
   FROM tx_per_addr
   GROUP BY 1
 ),
@@ -1980,10 +2002,12 @@ SELECT
   coalesce(e.address, t.address) AS address,
   coalesce(e.log_cnt, 0) AS log_cnt,
   coalesce(e.non_erc20_cnt, 0) AS non_erc20_cnt,
+  coalesce(e.wake_cnt, 0) AS wake_cnt,
   coalesce(e.biz_topics, e.any_topics) AS sample_topics,
   IF(e.biz_topics IS NOT NULL, e.biz_data, e.any_data) AS sample_data,
   coalesce(t.tokens, []::VARCHAR[]) AS settled_tokens,
-  coalesce(tx.sample_tx_hashes, []::VARCHAR[]) AS sample_tx_hashes
+  coalesce(tx.sample_tx_hashes, []::VARCHAR[]) AS sample_tx_hashes,
+  coalesce(tx.sample_wake_tx_hashes, []::VARCHAR[]) AS sample_wake_tx_hashes
 FROM emit_agg e
 FULL OUTER JOIN tok_agg t USING (address)
 LEFT JOIN tx_agg tx ON tx.address = coalesce(e.address, t.address);\n`;
@@ -1993,11 +2017,14 @@ LEFT JOIN tx_agg tx ON tx.address = coalesce(e.address, t.address);\n`;
     // if any external target still shows 0 logs, fall back to full window for just those remaining targets.
     const extTokensAcc = new Map<string, Set<string>>();
     const extSampleTxsAcc = new Map<string, string[]>();
+    const extWakeSampleTxsAcc = new Map<string, string[]>();
     const foldExtRow = (r: Record<string, any>) => {
       const address = String(r.address ?? "").toLowerCase();
       if (!isNonZeroAddress(address)) return;
       const logCnt = Number(r.log_cnt ?? 0);
       const nonErc20Cnt = Number(r.non_erc20_cnt ?? 0);
+      const hasWakeCnt = r.wake_cnt !== undefined && r.wake_cnt !== null;
+      const wakeCnt = hasWakeCnt ? Number(r.wake_cnt) : 0;
       let tokSet = extTokensAcc.get(address);
       if (!tokSet) {
         tokSet = new Set<string>();
@@ -2021,6 +2048,19 @@ LEFT JOIN tx_agg tx ON tx.address = coalesce(e.address, t.address);\n`;
           }
         }
       }
+      let wakeTxList = extWakeSampleTxsAcc.get(address);
+      if (!wakeTxList) {
+        wakeTxList = [];
+        extWakeSampleTxsAcc.set(address, wakeTxList);
+      }
+      if (Array.isArray(r.sample_wake_tx_hashes)) {
+        for (const h of r.sample_wake_tx_hashes) {
+          if (typeof h === "string" && /^0x[0-9a-f]{64}$/i.test(h)) {
+            const hl = h.toLowerCase();
+            if (!wakeTxList.includes(hl) && wakeTxList.length < 24) wakeTxList.push(hl);
+          }
+        }
+      }
       const prev = externalContractFacts.get(address);
       const sampleTopics = Array.isArray(r.sample_topics)
         ? r.sample_topics.map((x: unknown) => String(x).toLowerCase())
@@ -2033,13 +2073,17 @@ LEFT JOIN tx_agg tx ON tx.address = coalesce(e.address, t.address);\n`;
         prev?.sampleLog && (prev.nonErc20LogCount > 0 || nonErc20Cnt === 0)
           ? prev.sampleLog
           : newSample ?? prev?.sampleLog ?? null;
+      const mergedWakeCnt =
+        hasWakeCnt || prev?.wakeLogCount !== undefined ? (prev?.wakeLogCount ?? 0) + wakeCnt : undefined;
       externalContractFacts.set(address, {
         address,
         logCount: (prev?.logCount ?? 0) + logCnt,
         nonErc20LogCount: (prev?.nonErc20LogCount ?? 0) + nonErc20Cnt,
+        ...(mergedWakeCnt !== undefined ? { wakeLogCount: mergedWakeCnt } : {}),
         distinctTransferTokens: tokSet.size,
         sampleLog: chosenSample,
         ...(txList.length > 0 ? { sampleTxHashes: [...txList] } : {}),
+        ...(wakeTxList.length > 0 ? { sampleWakeTxHashes: [...wakeTxList] } : {}),
       });
     };
 
@@ -2350,10 +2394,12 @@ export interface Rule43CausalTargetFamilySlice {
 export interface Rule43CausalContractTarget {
   readonly contractAddress: string;
   readonly totalPhysicalPools: number;
-  /** Expected indirect pool wakes per block across the Parquet window (`(K-1) * nonErc20Logs / windowBlocks`). */
+  /** Expected indirect pool wakes per block across the Parquet window (Touch-aware wake log rate). */
   readonly expectedIndirectWakesPerBlock?: number;
-  /** Recent candidate witness txHashes sorted newest-first where `contractAddress` emitted a log. */
+  /** Recent candidate witness txHashes sorted waking-first, newest-first where `contractAddress` emitted a log. */
   readonly candidateTxHashes: readonly string[];
+  /** Subset of `candidateTxHashes` already confirmed waking under Live Touch rules or Parquet wake filter. */
+  readonly wakingCandidateTxHashes?: readonly string[];
   readonly families: readonly Rule43CausalTargetFamilySlice[];
 }
 
@@ -2371,6 +2417,53 @@ export interface Rule43CausalScore {
 
 export type Rule43OutcomeStatus = "PASS" | "FAIL" | "INCONCLUSIVE";
 
+export type Rule43SkipCategory =
+  | "no_candidates"
+  | "fetch_failed"
+  | "suppressed"
+  | "no_indirect_pools"
+  | "compile_failed"
+  | "funding_failed"
+  | "sim_failed"
+  | "unquotable"
+  | "quota_exhausted";
+
+export type Rule43SkipCounts = Readonly<Partial<Record<Rule43SkipCategory, number>>>;
+
+export function formatRule43SkipCounts(skipCounts?: Rule43SkipCounts): string {
+  if (!skipCounts) return "";
+  const order: readonly Rule43SkipCategory[] = [
+    "no_candidates",
+    "suppressed",
+    "no_indirect_pools",
+    "compile_failed",
+    "funding_failed",
+    "sim_failed",
+    "unquotable",
+    "fetch_failed",
+    "quota_exhausted",
+  ];
+  const parts: string[] = [];
+  for (const k of order) {
+    const n = skipCounts[k];
+    if (typeof n === "number" && n > 0) parts.push(`${k}:${n}`);
+  }
+  return parts.join(",");
+}
+
+export function primaryRule43SkipReason(skipCounts?: Rule43SkipCounts): Rule43SkipCategory | undefined {
+  if (!skipCounts) return undefined;
+  let bestKey: Rule43SkipCategory | undefined;
+  let bestCount = 0;
+  for (const [k, v] of Object.entries(skipCounts) as Array<[Rule43SkipCategory, number | undefined]>) {
+    if (typeof v === "number" && v > bestCount) {
+      bestCount = v;
+      bestKey = k;
+    }
+  }
+  return bestKey;
+}
+
 export interface Rule43FamilyContractOutcome {
   readonly contractAddress: string;
   readonly selector: string;
@@ -2385,6 +2478,11 @@ export interface Rule43FamilyContractOutcome {
   readonly passed: boolean;
   readonly cached?: boolean;
   readonly failureReason?: string;
+  /** Total candidate txs attempted/considered for this contract. */
+  readonly candidateTxCount?: number;
+  /** Structured per-family skip/failure reason breakdown (eliminates opaque `txs=0`). */
+  readonly skipCounts?: Rule43SkipCounts;
+  readonly primarySkipReason?: Rule43SkipCategory;
 }
 
 /**
@@ -2425,12 +2523,42 @@ export const RULE43_DEFAULT_MIN_PHYSICAL_POOLS = 4;
 export const RULE43_DEFAULT_MIN_FAMILY_PHYSICAL_POOLS = 2;
 export const RULE43_DEFAULT_MIN_EXPECTED_WAKES_PER_BLOCK = 0.05;
 
+export interface Rule43ExpectedTargetKey {
+  readonly contractAddress: string;
+  readonly selector: string;
+}
+
+export interface Rule43MergeReconciliationOptions {
+  /** Authoritative exact list of unique `(contractAddress, selector)` pairs required to be verified. */
+  readonly expectedTargets?: readonly Rule43ExpectedTargetKey[];
+  /** Legacy compatibility count of expected unique `(contractAddress, selector)` outcomes. */
+  readonly expectedTargetCount?: number;
+  /** Legacy compatibility list of expected selectors (duplicates indicate multiple contracts for the same selector). */
+  readonly expectedSelectors?: readonly string[];
+}
+
+export interface Rule43TargetReconciliation {
+  readonly passed: boolean;
+  readonly expectedCount: number;
+  readonly uniqueOutcomeCount: number;
+  readonly matchedCount: number;
+  readonly missingKeys: readonly string[];
+  readonly duplicateKeys: readonly string[];
+  readonly unexpectedKeys: readonly string[];
+  readonly missingBySelector: ReadonlyMap<string, readonly string[]>;
+  readonly duplicateBySelector: ReadonlyMap<string, readonly string[]>;
+  readonly unexpectedBySelector: ReadonlyMap<string, readonly string[]>;
+  readonly failureReasonsBySelector: ReadonlyMap<string, readonly string[]>;
+  readonly globalFailureReasons: readonly string[];
+}
+
 export interface Rule4AuditReport {
   readonly passed: boolean;
   readonly familyResults: ReadonlyMap<string, Rule4FamilyAuditResult>;
   readonly globalSingletonViolations: readonly string[];
   readonly rule43Status?: Rule43AggregateStatus;
   readonly causalPrecisionOutcomes?: readonly Rule43FamilyContractOutcome[];
+  readonly reconciliation?: Rule43TargetReconciliation;
 }
 
 const DUMMY_EXTERNAL_EOA_TOPIC = "0x0000000000000000000000000000000000000000000000000000000000000001";
@@ -2955,13 +3083,16 @@ export function collectRule43CausalTargets(input: {
   readonly assetScopedAddresses: ReadonlySet<string>;
   readonly edgeFacts: ReadonlyMap<string, EdgeGroundTruthRefreshFact>;
   readonly externalContractFacts: ReadonlyMap<string, ExternalContractLogFact>;
+  /** Optional Live Touch scopes (defaults to production per-family isolated `touched.json` scopes). */
+  readonly poolLogScopes?: PoolLogScopes;
+  readonly selectorDefinitions?: ReadonlyMap<string, SelectorNativeExecutionDefinition>;
   /** Total blocks covered by `externalContractFacts` (enables live wake-rate impact gating when > 0). */
   readonly windowBlocks?: number;
   /** Minimum distinct physical pools on contract `c` to trigger Rule 4.3 (defaults to 4 when `windowBlocks > 0`, else 2). */
   readonly minPhysicalPools?: number;
   /** Minimum distinct physical pools within a single family slice to attribute multi-pool fan-out (defaults to 2 when `windowBlocks > 0`, else 1). */
   readonly minFamilyPhysicalPools?: number;
-  /** Minimum expected indirect pool wakes per block `(K-1) * nonErc20Logs / windowBlocks` when `windowBlocks > 0` (defaults to 0.05). */
+  /** Minimum expected indirect pool wakes per block when `windowBlocks > 0` (defaults to 0.05). */
   readonly minExpectedIndirectWakesPerBlock?: number;
 }): readonly Rule43CausalContractTarget[] {
   const hasWindow = typeof input.windowBlocks === "number" && input.windowBlocks > 0;
@@ -2972,6 +3103,17 @@ export function collectRule43CausalTargets(input: {
   );
   const minExpectedWakesPerBlock =
     input.minExpectedIndirectWakesPerBlock ?? (hasWindow ? RULE43_DEFAULT_MIN_EXPECTED_WAKES_PER_BLOCK : 0);
+
+  // Build Live's exact per-family isolated extra-touch resolver once so Discovery witness logs
+  // are classified for real waking priority using the exact same Touch module as Live.
+  const { poolLogScopes: resolvedScopes, familyPoolLogScopes } = resolveFamilyPoolLogScopesMap({
+    edges: input.activeEdges,
+    poolLogScopes: input.poolLogScopes,
+    selectorDefinitionsOverride: input.selectorDefinitions,
+  });
+  const liveExtraByAddr = new Map<string, Map<string, SqlExtraPoolTouch[]>>();
+  const liveEdgesByAddr = new Map<string, SqlPriceEdge[]>();
+
   type FamilyAcc = {
     readonly edgesByKey: Map<string, SqlPriceEdge>;
     readonly poolKeys: Set<string>;
@@ -2980,9 +3122,12 @@ export function collectRule43CausalTargets(input: {
   type ContractAcc = {
     readonly allPoolKeys: Set<string>;
     readonly families: Map<string, FamilyAcc>;
-    readonly txBlockByHash: Map<string, number>;
+    readonly wakingTxBlockByHash: Map<string, number>;
+    readonly fallbackTxBlockByHash: Map<string, number>;
+    readonly rawWitnessLogsByHash: Map<string, { readonly blockNumber: number; readonly logs: WitnessLogSample[] }>;
     readonly hasCallTargetOnlyZeroLog: boolean;
     sawLogEmitter: boolean;
+    sawNonRateOracleLogTrigger: boolean;
   };
   const byContract = new Map<string, ContractAcc>();
 
@@ -3009,6 +3154,11 @@ export function collectRule43CausalTargets(input: {
         onList.includes("log-emitter") ||
         onList.includes("rate-oracle-emitter") ||
         onList.includes("asset-transfer-endpoint");
+      const hasNonRateOracle =
+        onList.length === 0 ||
+        onList.includes("log-emitter") ||
+        onList.includes("call-target") ||
+        onList.includes("asset-transfer-endpoint");
       // 0-log static config contracts (e.g. DODO FeeRateModel) never fire in live; skip unless call-target triggered.
       if (isZeroLogContract && !onList.includes("call-target")) continue;
 
@@ -3017,14 +3167,30 @@ export function collectRule43CausalTargets(input: {
         acc = {
           allPoolKeys: new Set<string>(),
           families: new Map<string, FamilyAcc>(),
-          txBlockByHash: new Map<string, number>(),
+          wakingTxBlockByHash: new Map<string, number>(),
+          fallbackTxBlockByHash: new Map<string, number>(),
+          rawWitnessLogsByHash: new Map(),
           hasCallTargetOnlyZeroLog: isZeroLogContract,
           sawLogEmitter: false,
+          sawNonRateOracleLogTrigger: false,
         };
         byContract.set(addr, acc);
       }
       if (emitsOrLogs && !isZeroLogContract) acc.sawLogEmitter = true;
+      if (hasNonRateOracle) acc.sawNonRateOracleLogTrigger = true;
       acc.allPoolKeys.add(physKey);
+
+      let extraMap = liveExtraByAddr.get(addr);
+      if (!extraMap) {
+        extraMap = new Map<string, SqlExtraPoolTouch[]>();
+        liveExtraByAddr.set(addr, extraMap);
+        liveEdgesByAddr.set(addr, []);
+      }
+      if (!extraMap.has(id)) {
+        extraMap.set(id, []);
+        liveEdgesByAddr.get(addr)!.push(e);
+      }
+      extraMap.get(id)!.push(extra);
 
       let fam = acc.families.get(sel);
       if (!fam) {
@@ -3039,15 +3205,18 @@ export function collectRule43CausalTargets(input: {
       fam.poolKeys.add(physKey);
       fam.fpLines.add(`${id}|${physKey}|${onList.join(",")}`);
 
-      if (
-        fact?.witnessTxHash &&
-        /^0x[0-9a-f]{64}$/i.test(fact.witnessTxHash) &&
-        fact.selfSwapLogs.some((l) => l.address.toLowerCase() === addr)
-      ) {
-        const h = fact.witnessTxHash.toLowerCase();
-        const blk = fact.witnessBlockNumber ?? 0;
-        const prevBlk = acc.txBlockByHash.get(h) ?? -1;
-        if (blk > prevBlk) acc.txBlockByHash.set(h, blk);
+      if (fact?.witnessTxHash && /^0x[0-9a-f]{64}$/i.test(fact.witnessTxHash)) {
+        const matchingLogs = fact.selfSwapLogs.filter((l) => l.address.toLowerCase() === addr);
+        if (matchingLogs.length > 0) {
+          const h = fact.witnessTxHash.toLowerCase();
+          const blk = fact.witnessBlockNumber ?? 0;
+          const prev = acc.rawWitnessLogsByHash.get(h);
+          if (!prev) {
+            acc.rawWitnessLogsByHash.set(h, { blockNumber: blk, logs: [...matchingLogs] });
+          } else if (blk > prev.blockNumber) {
+            acc.rawWitnessLogsByHash.set(h, { blockNumber: blk, logs: [...matchingLogs] });
+          }
+        }
       }
     }
   }
@@ -3066,26 +3235,82 @@ export function collectRule43CausalTargets(input: {
 
     let expectedIndirectWakesPerBlock: number | undefined;
     if (hasWindow && extFact !== undefined) {
-      // Live `observePoolLegRefresh` suppresses peer-to-peer ERC-20 Transfer/Approval via `isNonPriceErc20EmitterLog`;
-      // use `nonErc20LogCount` to measure real routine wake amplification (skips 1-log/month Factories & Governance).
-      expectedIndirectWakesPerBlock = ((acc.allPoolKeys.size - 1) * extFact.nonErc20LogCount) / input.windowBlocks!;
+      // Measure real routine wake amplification under Live Touch semantics:
+      // for rate-oracle-emitter-only contracts, use `wakeLogCount` (which excludes rate-conserving Vault
+      // Deposit/Withdraw and p2p share transfers suppressed by Live); otherwise use `nonErc20LogCount`.
+      const effectiveWakeLogs =
+        !acc.sawNonRateOracleLogTrigger && extFact.wakeLogCount !== undefined
+          ? extFact.wakeLogCount
+          : extFact.nonErc20LogCount;
+      expectedIndirectWakesPerBlock = ((acc.allPoolKeys.size - 1) * effectiveWakeLogs) / input.windowBlocks!;
       if (expectedIndirectWakesPerBlock < minExpectedWakesPerBlock) {
         continue;
       }
     }
 
-    // Prefer most-recent witness txHashes first (so newer pools already exist at block B-1),
-    // then append externalContractFacts.sampleTxHashes (already ordered newest business log first).
-    const orderedTxs = [...acc.txBlockByHash.entries()]
-      .sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : a[0].localeCompare(b[0])))
-      .map(([h]) => h);
-    const txSet = new Set<string>(orderedTxs);
-    for (const h of extFact?.sampleTxHashes ?? []) {
-      const hl = h.toLowerCase();
-      if (/^0x[0-9a-f]{64}$/.test(hl) && !txSet.has(hl)) {
-        txSet.add(hl);
-        orderedTxs.push(hl);
+    // Partition Discovery witnesses using Live's exact per-family isolated Touch evaluator so waking
+    // Discovery txs rank ahead of suppressed Discovery txs without discarding either source.
+    if (acc.rawWitnessLogsByHash.size > 0) {
+      const addrEdges = liveEdgesByAddr.get(addr) ?? [];
+      const addrExtras = liveExtraByAddr.get(addr) ?? new Map<string, readonly SqlExtraPoolTouch[]>();
+      const { observeExtra } = buildSqlPoolLegResolverFromActivity({
+        edges: addrEdges,
+        primaryPoolActivity: new Map(),
+        extraPoolTouches: addrExtras,
+        poolLogScopes: resolvedScopes,
+        familyPoolLogScopes,
+      });
+      for (const [h, rec] of acc.rawWitnessLogsByHash.entries()) {
+        let wakesAny = false;
+        for (const l of rec.logs) {
+          const hit = observeExtra({
+            kind: "log",
+            address: addr,
+            topics: l.topics.map((t) => t.toLowerCase()),
+            data: l.data,
+            transactionHash: h,
+          });
+          if (hit.legIds.length > 0) {
+            wakesAny = true;
+            break;
+          }
+        }
+        const dst = wakesAny ? acc.wakingTxBlockByHash : acc.fallbackTxBlockByHash;
+        const prevBlk = dst.get(h) ?? -1;
+        if (rec.blockNumber > prevBlk) dst.set(h, rec.blockNumber);
       }
+    }
+
+    // Priority order (preserving BOTH Discovery and Parquet sources):
+    //   1. Confirmed waking Discovery witnesses (newest-first)
+    //   2. Parquet non-suppressed waking txHashes (`sampleWakeTxHashes`)
+    //   3. Parquet general business txHashes (`sampleTxHashes`)
+    //   4. Remaining Discovery witnesses (fallback)
+    const wakingTxs: string[] = [];
+    const txSet = new Set<string>();
+    const pushTx = (raw: string, isWaking: boolean, out: string[]) => {
+      const hl = raw.toLowerCase();
+      if (!/^0x[0-9a-f]{64}$/.test(hl) || txSet.has(hl)) return;
+      txSet.add(hl);
+      out.push(hl);
+      if (isWaking) wakingTxs.push(hl);
+    };
+    const orderedTxs: string[] = [];
+    for (const [h] of [...acc.wakingTxBlockByHash.entries()].sort((a, b) =>
+      b[1] !== a[1] ? b[1] - a[1] : a[0].localeCompare(b[0]),
+    )) {
+      pushTx(h, true, orderedTxs);
+    }
+    for (const h of extFact?.sampleWakeTxHashes ?? []) {
+      pushTx(h, true, orderedTxs);
+    }
+    for (const h of extFact?.sampleTxHashes ?? []) {
+      pushTx(h, false, orderedTxs);
+    }
+    for (const [h] of [...acc.fallbackTxBlockByHash.entries()].sort((a, b) =>
+      b[1] !== a[1] ? b[1] - a[1] : a[0].localeCompare(b[0]),
+    )) {
+      pushTx(h, false, orderedTxs);
     }
 
     const families: Rule43CausalTargetFamilySlice[] = [];
@@ -3113,6 +3338,7 @@ export function collectRule43CausalTargets(input: {
         totalPhysicalPools: acc.allPoolKeys.size,
         ...(expectedIndirectWakesPerBlock !== undefined ? { expectedIndirectWakesPerBlock } : {}),
         candidateTxHashes: Object.freeze(orderedTxs),
+        ...(wakingTxs.length > 0 ? { wakingCandidateTxHashes: Object.freeze(wakingTxs) } : {}),
         families: Object.freeze(families),
       }),
     );
@@ -3139,6 +3365,8 @@ export function extractTxDirectHitPoolKeys(input: {
   readonly activeEdges: readonly SqlPriceEdge[];
   readonly primaryPoolActivity: ReadonlyMap<string, PoolActivityRule>;
   readonly poolLogScopes: PoolLogScopes;
+  readonly familyPoolLogScopes?: ReadonlyMap<string, PoolLogScopes>;
+  readonly observePrimary?: (observation: BlockTouchedObservation) => ObservedPoolLegRefresh;
 }): ReadonlySet<string> {
   const excludedLower = input.excludedContractAddress.toLowerCase();
   const directHitPools = new Set<string>([touchedPoolKey(excludedLower, null)]);
@@ -3154,30 +3382,26 @@ export function extractTxDirectHitPoolKeys(input: {
   const edgeById = new Map<string, SqlPriceEdge>();
   for (const e of input.activeEdges) edgeById.set(e.candidateInstanceKey, e);
 
-  // Build primary-only resolver (deliberately omitting `extraPoolTouches` on `excludedContractAddress`)
-  // so scoped singletons like UniV4 PoolManager / Morpho / BalV3 accurately mark ONLY the exact poolId(s)
-  // directly traded in `tx_k` (including every hop of a multi-hop arbitrage `tx_k`).
-  const { resolver } = buildSqlPoolLegResolverFromActivity({
-    edges: input.activeEdges,
-    primaryPoolActivity: input.primaryPoolActivity,
-    extraPoolTouches: undefined,
-    poolLogScopes: input.poolLogScopes,
-  });
-  const evalBlock = { number: 0, hash: "0x" + "0".repeat(64) };
+  // Use Live's primary-only per-family isolated observer (omitting `extraPoolTouches` on
+  // `excludedContractAddress`) so scoped singletons like UniV4 PoolManager / Morpho / BalV3
+  // accurately mark ONLY the exact poolId(s) directly traded in `tx_k`.
+  const observePrimary =
+    input.observePrimary ??
+    buildSqlPoolLegResolverFromActivity({
+      edges: input.activeEdges,
+      primaryPoolActivity: input.primaryPoolActivity,
+      extraPoolTouches: undefined,
+      poolLogScopes: input.poolLogScopes,
+      familyPoolLogScopes: input.familyPoolLogScopes,
+    }).observePrimary;
   for (const l of nonExcludedLogs) {
-    resolver(
-      { kind: "log", address: l.address, topics: l.topics, data: l.data },
-      evalBlock,
-      () => {},
-      (ids) => {
-        for (const id of ids) {
-          const edge = edgeById.get(id);
-          if (edge) {
-            directHitPools.add(touchedPoolKey(edge.poolAddress.toLowerCase(), edge.poolId));
-          }
-        }
-      },
-    );
+    const hit = observePrimary({ kind: "log", address: l.address, topics: l.topics, data: l.data });
+    for (const id of hit.legIds) {
+      const edge = edgeById.get(id);
+      if (edge) {
+        directHitPools.add(touchedPoolKey(edge.poolAddress.toLowerCase(), edge.poolId));
+      }
+    }
   }
   return directHitPools;
 }
@@ -3250,73 +3474,243 @@ export function scoreRule43CausalOutcomes(
 }
 
 /**
+ * Shared per-`(contractAddress, selector)` completeness reconciler used identically by BOTH
+ * ordinary (`mergeRule43IntoAuditReport`) and Claim (`mergeClaimRule43IntoAuditResult`) Rule 4.3
+ * mergers. Missing targets, duplicate same-key outcomes, wrong/orphan keys, or cross-family
+ * gaps on a shared contract can NEVER pad or satisfy another required target.
+ */
+export function reconcileRule43TargetOutcomes(
+  outcomes: readonly { readonly contractAddress: string; readonly selector: string }[],
+  options?: Rule43MergeReconciliationOptions,
+): Rule43TargetReconciliation {
+  const normKey = (contractAddress: string, selector: string) =>
+    `${contractAddress.toLowerCase()}|${selector.toLowerCase()}`;
+
+  const uniqueKeys = new Set<string>();
+  const uniqueCountBySelector = new Map<string, number>();
+  const duplicateKeys: string[] = [];
+  const duplicateBySelector = new Map<string, string[]>();
+  const pushMap = (map: Map<string, string[]>, sel: string, val: string) => {
+    let arr = map.get(sel);
+    if (!arr) {
+      arr = [];
+      map.set(sel, arr);
+    }
+    arr.push(val);
+  };
+
+  for (const o of outcomes) {
+    const cLow = o.contractAddress.toLowerCase();
+    const sLow = o.selector.toLowerCase();
+    const k = normKey(cLow, sLow);
+    if (uniqueKeys.has(k)) {
+      duplicateKeys.push(k);
+      pushMap(duplicateBySelector, sLow, k);
+    } else {
+      uniqueKeys.add(k);
+      uniqueCountBySelector.set(sLow, (uniqueCountBySelector.get(sLow) ?? 0) + 1);
+    }
+  }
+
+  const missingKeys: string[] = [];
+  const unexpectedKeys: string[] = [];
+  const missingBySelector = new Map<string, string[]>();
+  const unexpectedBySelector = new Map<string, string[]>();
+  const failureReasonsBySelector = new Map<string, string[]>();
+  const globalFailureReasons: string[] = [];
+  const addSelReason = (sel: string, msg: string) => {
+    let arr = failureReasonsBySelector.get(sel);
+    if (!arr) {
+      arr = [];
+      failureReasonsBySelector.set(sel, arr);
+    }
+    if (!arr.includes(msg)) arr.push(msg);
+  };
+  const addGlobalReason = (msg: string) => {
+    if (!globalFailureReasons.includes(msg)) globalFailureReasons.push(msg);
+  };
+
+  let expectedCount = 0;
+  let matchedCount = 0;
+
+  if (options?.expectedTargets !== undefined) {
+    const expectedKeySet = new Map<string, { readonly contractAddress: string; readonly selector: string }>();
+    for (const t of options.expectedTargets) {
+      const cLow = t.contractAddress.toLowerCase();
+      const sLow = t.selector.toLowerCase();
+      const k = normKey(cLow, sLow);
+      if (!expectedKeySet.has(k)) expectedKeySet.set(k, { contractAddress: cLow, selector: sLow });
+    }
+    expectedCount = expectedKeySet.size;
+    for (const [k, t] of expectedKeySet.entries()) {
+      if (uniqueKeys.has(k)) {
+        matchedCount += 1;
+      } else {
+        missingKeys.push(k);
+        pushMap(missingBySelector, t.selector, k);
+        const msg = `Rule 4.3 NOT_EXECUTED: required shared dependency target (${t.contractAddress}, ${t.selector}) is missing from causal precision outcomes`;
+        addSelReason(t.selector, msg);
+        addGlobalReason(msg);
+      }
+    }
+    for (const k of uniqueKeys) {
+      if (!expectedKeySet.has(k)) {
+        const [cLow, sLow] = k.split("|") as [string, string];
+        unexpectedKeys.push(k);
+        pushMap(unexpectedBySelector, sLow, k);
+        const msg = `Rule 4.3 INVALID_TARGET: unexpected/orphan outcome (${cLow}, ${sLow}) does not match any expected target`;
+        addSelReason(sLow, msg);
+        addGlobalReason(msg);
+      }
+    }
+  } else {
+    const expectedSelectors = (options?.expectedSelectors ?? []).map((s) => s.toLowerCase());
+    const expectedBySelector = new Map<string, number>();
+    for (const s of expectedSelectors) {
+      expectedBySelector.set(s, (expectedBySelector.get(s) ?? 0) + 1);
+    }
+    const rawCount = options?.expectedTargetCount ?? 0;
+    expectedCount = Math.max(rawCount, expectedSelectors.length);
+
+    if (expectedBySelector.size > 0) {
+      for (const [sel, needed] of expectedBySelector.entries()) {
+        const have = uniqueCountBySelector.get(sel) ?? 0;
+        matchedCount += Math.min(have, needed);
+        if (have < needed) {
+          const deficit = needed - have;
+          for (let i = 0; i < deficit; i++) {
+            const k = `missing#${i + 1}|${sel}`;
+            missingKeys.push(k);
+            pushMap(missingBySelector, sel, k);
+          }
+          const msg = `Rule 4.3 NOT_EXECUTED: ${sel} required ${needed} unique causal precision target outcome(s), but received only ${have}`;
+          addSelReason(sel, msg);
+          addGlobalReason(msg);
+        }
+      }
+      for (const k of uniqueKeys) {
+        const [cLow, sLow] = k.split("|") as [string, string];
+        if (!expectedBySelector.has(sLow)) {
+          unexpectedKeys.push(k);
+          pushMap(unexpectedBySelector, sLow, k);
+          const msg = `Rule 4.3 INVALID_TARGET: unexpected/orphan outcome (${cLow}, ${sLow}) does not match any expected selector`;
+          addSelReason(sLow, msg);
+          addGlobalReason(msg);
+        }
+      }
+    } else if (expectedCount > 0) {
+      matchedCount = Math.min(uniqueKeys.size, expectedCount);
+      if (uniqueKeys.size < expectedCount) {
+        const deficit = expectedCount - uniqueKeys.size;
+        for (let i = 0; i < deficit; i++) {
+          missingKeys.push(`missing#${i + 1}|*`);
+        }
+        addGlobalReason(
+          `Rule 4.3 NOT_EXECUTED: ${expectedCount} unique shared contract target(s) required causal replay verification, but only ${uniqueKeys.size} unique outcome(s) were produced`,
+        );
+      }
+    }
+    if (expectedCount > 0 && uniqueKeys.size < expectedCount && missingKeys.length === 0) {
+      const deficit = expectedCount - uniqueKeys.size;
+      for (let i = 0; i < deficit; i++) {
+        missingKeys.push(`missing#${i + 1}|*`);
+      }
+      addGlobalReason(
+        `Rule 4.3 NOT_EXECUTED: ${expectedCount} unique target(s) required causal replay verification, but only ${uniqueKeys.size} unique outcome(s) were produced`,
+      );
+    }
+  }
+
+  for (const [sel, dups] of duplicateBySelector.entries()) {
+    const msg = `Rule 4.3 DUPLICATE_TARGET: ${sel} received ${dups.length} duplicate outcome(s) (${dups.join(", ")}); duplicate proofs cannot satisfy required targets`;
+    addSelReason(sel, msg);
+    addGlobalReason(msg);
+  }
+
+  const passed =
+    missingKeys.length === 0 &&
+    duplicateKeys.length === 0 &&
+    unexpectedKeys.length === 0;
+
+  return Object.freeze({
+    passed,
+    expectedCount,
+    uniqueOutcomeCount: uniqueKeys.size,
+    matchedCount,
+    missingKeys: Object.freeze(missingKeys),
+    duplicateKeys: Object.freeze(duplicateKeys),
+    unexpectedKeys: Object.freeze(unexpectedKeys),
+    missingBySelector,
+    duplicateBySelector,
+    unexpectedBySelector,
+    failureReasonsBySelector,
+    globalFailureReasons: Object.freeze(globalFailureReasons),
+  });
+}
+
+/**
  * Merges per-`(contract, family)` Rule 4.3 causal precision outcomes into the Gate 4 audit report
- * so each failing `(contract, family)` fails ONLY its own selector family with full causal evidence.
+ * so each failing `(contract, family)` fails ONLY its own selector family with full causal evidence,
+ * while strictly reconciling every expected `(contract, selector)` target (rejecting missing,
+ * duplicate, or wrong/orphan targets).
  */
 export function mergeRule43IntoAuditReport(
   baseReport: Rule4AuditReport,
   outcomes: readonly Rule43FamilyContractOutcome[],
-  options?: { readonly expectedTargetCount?: number; readonly expectedSelectors?: readonly string[] },
+  options?: Rule43MergeReconciliationOptions,
 ): Rule4AuditReport {
-  const expectedTargetCount = options?.expectedTargetCount ?? 0;
-  if (outcomes.length === 0) {
-    if (expectedTargetCount > 0) {
-      const familyResults = new Map<string, Rule4FamilyAuditResult>(baseReport.familyResults);
-      const reason = `Rule 4.3 NOT_EXECUTED: ${expectedTargetCount} shared contract(s) required causal precision replay verification, but 0 outcomes were produced`;
-      const targetSels =
-        options?.expectedSelectors && options.expectedSelectors.length > 0
-          ? options.expectedSelectors.map((s) => s.toLowerCase())
-          : [...familyResults.keys()];
-      for (const sel of targetSels) {
-        const prev = familyResults.get(sel);
-        if (prev) {
-          const reasons = prev.failureReasons.includes(reason)
-            ? prev.failureReasons
-            : Object.freeze([...prev.failureReasons, reason]);
-          familyResults.set(sel, {
-            ...prev,
-            passed: false,
-            rule43Status: "NOT_EXECUTED",
-            failureReasons: reasons,
-          });
-        } else {
-          familyResults.set(sel, {
-            selector: sel,
-            passed: false,
-            auditedEdges: 0,
-            rule43Status: "NOT_EXECUTED",
-            failureReasons: Object.freeze([reason]),
-            failedProgramKeys: new Map(),
-          });
-        }
-      }
-      return {
-        passed: false,
-        familyResults,
-        globalSingletonViolations: baseReport.globalSingletonViolations,
-        rule43Status: "NOT_EXECUTED",
-        causalPrecisionOutcomes: Object.freeze([]),
-      };
-    }
+  const reconciliation = reconcileRule43TargetOutcomes(outcomes, options);
+
+  if (outcomes.length === 0 && reconciliation.expectedCount === 0 && reconciliation.passed) {
     return {
       ...baseReport,
       rule43Status: "PASS",
       causalPrecisionOutcomes: Object.freeze([]),
+      reconciliation,
     };
   }
+
   const familyResults = new Map<string, Rule4FamilyAuditResult>(baseReport.familyResults);
   const familyRule43Status = new Map<string, Rule43AggregateStatus>();
   let allPassed = baseReport.passed;
   let globalHasFail = false;
+  let globalHasNotExecuted = false;
   let globalHasInconclusive = false;
 
   const promoteStatus = (
     cur: Rule43AggregateStatus | undefined,
-    incoming: Rule43OutcomeStatus,
+    incoming: Rule43AggregateStatus,
   ): Rule43AggregateStatus => {
     if (cur === "FAIL" || incoming === "FAIL") return "FAIL";
+    if (cur === "NOT_EXECUTED" || incoming === "NOT_EXECUTED") return "NOT_EXECUTED";
     if (cur === "INCONCLUSIVE" || incoming === "INCONCLUSIVE") return "INCONCLUSIVE";
     return "PASS";
+  };
+
+  const appendFamilyFailure = (sel: string, status: Rule43AggregateStatus, reason: string) => {
+    const nextFamStatus = promoteStatus(familyRule43Status.get(sel), status);
+    familyRule43Status.set(sel, nextFamStatus);
+    const prev = familyResults.get(sel);
+    if (prev) {
+      const reasons = prev.failureReasons.includes(reason)
+        ? prev.failureReasons
+        : Object.freeze([...prev.failureReasons, reason]);
+      familyResults.set(sel, {
+        ...prev,
+        passed: false,
+        rule43Status: nextFamStatus,
+        failureReasons: reasons,
+      });
+    } else {
+      familyResults.set(sel, {
+        selector: sel,
+        passed: false,
+        auditedEdges: 0,
+        rule43Status: nextFamStatus,
+        failureReasons: Object.freeze([reason]),
+        failedProgramKeys: new Map(),
+      });
+    }
   };
 
   for (const o of outcomes) {
@@ -3340,44 +3734,48 @@ export function mergeRule43IntoAuditReport(
         `Rule 4.3 FAIL (CAUSAL_TOUCH_NO_OP_FANOUT): unscoped shared contract ${o.contractAddress} woke ${o.totalPhysicalPools} physical pools in ${sel}, but only ${o.changedPools}/${o.evaluatedPools} (${((o.changeRatio ?? 0) * 100).toFixed(1)}%) sampled indirect pools changed quote across ${o.sampledTxCount} tx(s) (tx=${o.bestTxHash?.slice(0, 14) ?? "n/a"}...)`;
     } else {
       globalHasInconclusive = true;
+      const diagStr = formatRule43SkipCounts(o.skipCounts);
+      const diagSuffix = diagStr.length > 0 ? `, diag=${diagStr}` : "";
       reason =
         o.failureReason ??
-        `Rule 4.3 INCONCLUSIVE: unscoped shared contract ${o.contractAddress} (${o.totalPhysicalPools} physical pools in ${sel}) could not complete causal replay verification (evaluated=${o.evaluatedPools}, sampledTxs=${o.sampledTxCount}); fail-closed until causal proof passes`;
+        `Rule 4.3 INCONCLUSIVE: unscoped shared contract ${o.contractAddress} (${o.totalPhysicalPools} physical pools in ${sel}) could not complete causal replay verification (evaluated=${o.evaluatedPools}, sampledTxs=${o.sampledTxCount}${diagSuffix}); fail-closed until causal proof passes`;
     }
-    const prev = familyResults.get(sel);
-    if (prev) {
-      const reasons = prev.failureReasons.includes(reason)
-        ? prev.failureReasons
-        : Object.freeze([...prev.failureReasons, reason]);
-      familyResults.set(sel, {
-        ...prev,
-        passed: false,
-        rule43Status: nextFamStatus,
-        failureReasons: reasons,
-      });
+    appendFamilyFailure(sel, status, reason);
+  }
+
+  if (!reconciliation.passed) {
+    allPassed = false;
+    globalHasNotExecuted = true;
+    if (reconciliation.failureReasonsBySelector.size > 0) {
+      for (const [sel, reasons] of reconciliation.failureReasonsBySelector.entries()) {
+        for (const r of reasons) {
+          appendFamilyFailure(sel, "NOT_EXECUTED", r);
+        }
+      }
     } else {
-      familyResults.set(sel, {
-        selector: sel,
-        passed: false,
-        auditedEdges: 0,
-        rule43Status: nextFamStatus,
-        failureReasons: Object.freeze([reason]),
-        failedProgramKeys: new Map(),
-      });
+      const fallbackSelectors = [...familyResults.keys()];
+      for (const sel of fallbackSelectors) {
+        for (const r of reconciliation.globalFailureReasons) {
+          appendFamilyFailure(sel, "NOT_EXECUTED", r);
+        }
+      }
     }
   }
 
   const rule43Status: Rule43AggregateStatus = globalHasFail
     ? "FAIL"
-    : globalHasInconclusive
-      ? "INCONCLUSIVE"
-      : "PASS";
+    : globalHasNotExecuted
+      ? "NOT_EXECUTED"
+      : globalHasInconclusive
+        ? "INCONCLUSIVE"
+        : "PASS";
 
   return {
-    passed: allPassed && rule43Status === "PASS",
+    passed: allPassed && rule43Status === "PASS" && reconciliation.passed,
     familyResults,
     globalSingletonViolations: baseReport.globalSingletonViolations,
     rule43Status,
     causalPrecisionOutcomes: Object.freeze([...outcomes]),
+    reconciliation,
   };
 }

@@ -1764,7 +1764,7 @@ test("liveLaneForRecord uses BACKRUN_ENABLED and parseBackrunReplaySummary toler
   assert.equal(finalOnly.simPositiveCount, 1);
   assert.equal(finalOnly.bestSubmittedNetEvWei, "0");
 
-  const withWaves = parseBackrunReplaySummary(
+  const withWavesNoChannel = parseBackrunReplaySummary(
     {
       report: { outcome: "profitable_opportunity" },
       waves: [
@@ -1774,10 +1774,28 @@ test("liveLaneForRecord uses BACKRUN_ENABLED and parseBackrunReplaySummary toler
     },
     "/tmp/run-3",
   );
-  assert.equal(withWaves.outcome, "profitable_opportunity");
-  assert.equal(withWaves.bestSimGrossWei, "9000");
-  assert.equal(withWaves.bestSubmittedNetEvWei, "700");
-  assert.equal(withWaves.simPositiveCount, 2);
+  assert.equal(withWavesNoChannel.outcome, "profitable_opportunity");
+  assert.equal(withWavesNoChannel.bestSimGrossWei, "9000");
+  assert.equal(withWavesNoChannel.bestProductionNetEvWei, "700");
+  assert.equal(withWavesNoChannel.bestSubmittedNetEvWei, "0");
+  assert.equal(withWavesNoChannel.submissionStage, "candidate_only");
+  assert.equal(withWavesNoChannel.simPositiveCount, 2);
+
+  const withAcceptedBundle = parseBackrunReplaySummary(
+    {
+      report: { outcome: "profitable_opportunity" },
+      waves: [
+        { wave: 1, expectedGrossProfitWeth: "5000", expectedNetProfitWei: "300" },
+        { wave: 2, expectedGrossProfitWeth: "9000", expectedNetProfitWei: "700" },
+      ],
+      builderBundles: [{ mode: "dry-run", targetBlock: 100, expectedNetProfitWei: "700" }],
+    },
+    "/tmp/run-3",
+  );
+  assert.equal(withAcceptedBundle.bestProductionNetEvWei, "700");
+  assert.equal(withAcceptedBundle.bestDryRunAcceptedNetEvWei, "700");
+  assert.equal(withAcceptedBundle.bestSubmittedNetEvWei, "700");
+  assert.equal(withAcceptedBundle.submissionStage, "dry_run_accepted");
 });
 
 test("inspectStaticRouteCoverage promotes unquoted leg via same-pool quoted alternative selector and exempts oracleTouch standby legs from GAP_UNQUOTED_EDGE", async () => {

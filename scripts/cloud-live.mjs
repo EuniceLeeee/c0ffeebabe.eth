@@ -15,9 +15,11 @@ import {
   buildClientCredentialPayload,
   normalizeMevBlockerKey,
   normalizeOwnerPrivateKey,
+  parseExplicitOrderflowSources,
+  resolveSelectedOptionalOrderflowSources,
   resolveStrategyPammOverlayMode as resolveClientPammOverlayMode,
   strategyRequiresMevBlockerKey,
-} from './production-startup-package.mjs';
+} from './orderflow-source-catalog.mjs';
 
 let failureStage = 'argument validation';
 
@@ -28,12 +30,15 @@ export {
   buildClientCredentialPayload,
   normalizeMevBlockerKey,
   normalizeOwnerPrivateKey,
+  parseExplicitOrderflowSources,
   resolveClientPammOverlayMode,
+  resolveSelectedOptionalOrderflowSources,
   strategyRequiresMevBlockerKey,
 };
 
 export function parseClientArgs(args) {
   let mode = 'check', blocks = 2500, resumePrices, freshPrices = false, profitMode, catchupSource, strategy, pammOverlay;
+  let orderflowSources, enableServo = false;
   const modes = args.filter(value => ['--check', '--broadcast', '--status', '--stop'].includes(value));
   assert(modes.length <= 1, 'choose one mode');
   if (modes.length) mode = modes[0].slice(2);
@@ -44,6 +49,10 @@ export function parseClientArgs(args) {
     assert(!seen.has(key), 'duplicate option'); seen.add(key);
     if (key === '--fresh-prices') {
       freshPrices = true;
+      continue;
+    }
+    if (key === '--enable-servo') {
+      enableServo = true;
       continue;
     }
     const value = other[++i];
@@ -66,6 +75,8 @@ export function parseClientArgs(args) {
     } else if (key === '--pamm-overlay') {
       assert(['off', 'shadow', 'live', '0', '1'].includes(value), 'pamm-overlay must be off, shadow, live, 0, or 1');
       pammOverlay = value === '0' ? 'off' : value === '1' ? 'live' : value;
+    } else if (key === '--orderflow-sources') {
+      orderflowSources = parseExplicitOrderflowSources(value);
     } else throw new Error('unknown option');
   }
   assert(!(freshPrices && resumePrices === '1'), 'cannot combine --fresh-prices with --resume-prices 1');
@@ -76,15 +87,20 @@ export function parseClientArgs(args) {
   assert(catchupSource === undefined || ['check', 'broadcast'].includes(mode), 'catchup-source is a start/check option');
   assert(strategy === undefined || ['check', 'broadcast'].includes(mode), 'strategy is a start/check option');
   assert(pammOverlay === undefined || ['check', 'broadcast'].includes(mode), 'pamm-overlay is a start/check option');
+  assert((orderflowSources === undefined && !enableServo) || ['check', 'broadcast'].includes(mode), 'orderflow-sources is a start/check option');
   if (pammOverlay !== undefined) {
     resolveClientPammOverlayMode(strategy ?? 'blockscan', pammOverlay);
   }
-  return { mode, blocks, resumePrices, freshPrices, profitMode, catchupSource, strategy, pammOverlay };
+  const selectedOptionalSources = resolveSelectedOptionalOrderflowSources(strategy ?? 'blockscan', {
+    orderflowSources,
+    enableServo,
+  });
+  return { mode, blocks, resumePrices, freshPrices, profitMode, catchupSource, strategy, pammOverlay, selectedOptionalSources };
 }
 
 export async function main(args) {
   failureStage = 'argument validation';
-  const { mode, blocks, resumePrices, freshPrices, profitMode, catchupSource, strategy, pammOverlay } = parseClientArgs(args);
+  const { mode, blocks, resumePrices, freshPrices, profitMode, catchupSource, strategy, pammOverlay, selectedOptionalSources } = parseClientArgs(args);
   const isBackrunPermit = strategy !== undefined && strategy !== 'blockscan';
   failureStage = 'reading public launcher configuration';
   const folder = dirname(new URL(import.meta.url).pathname);
@@ -110,7 +126,7 @@ export async function main(args) {
     failureStage = 'reading local credentials';
     const secrets = parseEnv(readFileSync(config.envFile, 'utf8'));
     failureStage = 'validating credential format';
-    input = JSON.stringify(buildClientCredentialPayload(strategy ?? 'blockscan', secrets));
+    input = JSON.stringify(buildClientCredentialPayload(strategy ?? 'blockscan', secrets, { selectedOptionalSources }));
   }
   failureStage = 'connecting to cloud';
   const remote = ['sudo', '-n', config.node, config.launcher, '--' + mode, '--blocks', String(blocks),
@@ -119,6 +135,7 @@ export async function main(args) {
     ...(catchupSource === undefined ? [] : ['--catchup-source', catchupSource]),
     ...(strategy === undefined ? [] : ['--strategy', strategy]),
     ...(pammOverlay === undefined ? [] : ['--pamm-overlay', pammOverlay]),
+    ...(selectedOptionalSources.length === 0 ? [] : ['--orderflow-sources', selectedOptionalSources.join(',')]),
     ...(config.profile === undefined ? [] : ['--profile', config.profile])].join(' ');
   const child = spawn('gcloud', ['--configuration=' + config.configuration, 'compute', 'ssh', config.instance,
     '--project=' + config.project, '--zone=' + config.zone, '--tunnel-through-iap', '--quiet', '--command=' + remote, '--', '-T'],

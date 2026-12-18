@@ -36,6 +36,7 @@ import {
   mergeVerifiedCapabilityFingerprints,
   readAcceptanceReceipt,
   stampReceiptCapabilityFingerprints,
+  verifyRequiredFoundationGateRun,
 } from './protocol-acceptance-guard.mjs';
 import {
   PRODUCTION_BOTVM_ADDRESS,
@@ -524,6 +525,7 @@ export async function packageManualLiveRelease({
     JSON.stringify(
       {
         activeSelectors: activationResult.activeSelectors,
+        excludedBySelector: activationResult.excludedBySelector,
         familyEnv: activationResult.familyEnv,
         discoveryToBlock: pin.number,
         discoveryHash: pin.hash,
@@ -537,7 +539,11 @@ export async function packageManualLiveRelease({
     encoding: 'utf8',
   }).trim();
 
-  // 5. Copy checked-in production-startup-package.mjs & sql-live-policy.mjs directly from scripts/ (zero inline config duplication)
+  // 5. Copy checked-in orderflow-source-catalog.mjs, production-startup-package.mjs & sql-live-policy.mjs directly from scripts/ (zero inline config duplication)
+  copyFileSync(
+    join(REPO_ROOT, 'scripts/orderflow-source-catalog.mjs'),
+    join(stagingRelease, 'orderflow-source-catalog.mjs'),
+  );
   copyFileSync(
     join(REPO_ROOT, 'scripts/production-startup-package.mjs'),
     join(stagingRelease, 'production-startup-package.mjs'),
@@ -625,10 +631,20 @@ export async function packageManualLiveRelease({
     },
     encoding: 'utf8',
   });
-  if (foundationRun.status !== 0) {
+  const listenerPkg = JSON.parse(readFileSync(join(repoListenerDir, 'package.json'), 'utf8'));
+  const foundationCheck = verifyRequiredFoundationGateRun({
+    foundationScriptCommand: String(listenerPkg?.scripts?.['test:foundation-gates'] ?? ''),
+    listenerDir: repoListenerDir,
+    exitStatus: foundationRun.status,
+    stdout: foundationRun.stdout ?? '',
+    stderr: foundationRun.stderr ?? '',
+  });
+  if (!foundationCheck.ok) {
     console.error(foundationRun.stdout);
     console.error(foundationRun.stderr);
-    throw new Error(`unprivileged npm run test:foundation-gates failed with status ${foundationRun.status}`);
+    throw new Error(
+      `packaging BLOCKED: required foundation-gates verification incomplete: ${foundationCheck.errors.join('; ')}`,
+    );
   }
 
   const stagedReceipt = readAcceptanceReceipt(stagedReceiptPath);
@@ -669,6 +685,7 @@ export async function packageManualLiveRelease({
     receiptPath: stagedReceiptPath,
     currentHead: pin.number,
     environment: activationResult.familyEnv,
+    explicitSelectors: activationResult.activeSelectors,
     enforcement: 'enforce',
     listenerSrcRoot: stagedListenerSrcRoot,
     requireCapabilityFingerprints: true,

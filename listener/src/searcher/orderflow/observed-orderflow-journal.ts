@@ -2269,3 +2269,193 @@ export function selectUnconsumedObservedVictimsForBlock(input: {
     (a, b) => a.firstSeenAtMs - b.firstSeenAtMs || a.txHash.localeCompare(b.txHash),
   );
 }
+
+/**
+ * Single canonical submission-evidence classifier shared by single-tx & batch replay reports (R01).
+ * Pure zero-side-effect classifier strictly separating coarse solver gross, final-sim candidate EV,
+ * channel rejection, dry-run channel acceptance, live submission receipts, and on-chain inclusion.
+ */
+export type ReplaySubmissionStage =
+  | "none"
+  | "coarse_only"
+  | "candidate_only"
+  | "channel_rejected"
+  | "dry_run_accepted"
+  | "live_submitted"
+  | "included_on_chain";
+
+export interface ReplaySubmissionEvidenceSummary {
+  readonly outcome: string | null;
+  readonly bestCoarseGrossWei: string;
+  readonly bestFinalSimGrossWei: string;
+  readonly bestSimGrossWei: string;
+  readonly finalSimSuccessCount: number;
+  readonly simPositiveCount: number;
+  readonly bestProductionNetEvWei: string;
+  readonly bestDryRunAcceptedNetEvWei: string;
+  readonly bestLiveSubmittedNetEvWei: string;
+  readonly bestIncludedOnChainNetEvWei: string;
+  readonly bestSubmittedNetEvWei: string;
+  readonly channelAcceptedCount: number;
+  readonly channelRejectedCount: number;
+  readonly submissionStage: ReplaySubmissionStage;
+}
+
+function parseReplayEvidenceBigInt(val: unknown): bigint {
+  if (typeof val === "bigint") return val;
+  if (typeof val === "number" && Number.isSafeInteger(val)) return BigInt(val);
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (/^-?\d+$/.test(trimmed)) return BigInt(trimmed);
+  }
+  return 0n;
+}
+
+export function classifyReplaySubmissionSummary(summary: any): ReplaySubmissionEvidenceSummary {
+  const outcome = typeof summary?.report?.outcome === "string" ? summary.report.outcome : null;
+  const waves: any[] = Array.isArray(summary?.waves) ? summary.waves : [];
+  const diag = summary?.report?.diagnostics;
+  const bestCoarse = parseReplayEvidenceBigInt(
+    diag?.bestCoarseGrossWei ??
+      (summary?.report?.winningWave || waves.length ? undefined : diag?.bestGrossWeth),
+  );
+  const verifiedCount =
+    Number.isSafeInteger(diag?.finalSimSuccessCount) && diag.finalSimSuccessCount > 0
+      ? Number(diag.finalSimSuccessCount)
+      : 0;
+  let bestSim = verifiedCount ? parseReplayEvidenceBigInt(diag?.bestFinalSimGrossWei) : 0n;
+  let bestCandidateNet = 0n;
+  let positiveWaves = 0;
+  const considerWave = (wave: any) => {
+    const gross = parseReplayEvidenceBigInt(wave?.expectedGrossProfitWeth);
+    if (gross <= 0n) return;
+    if (gross > bestSim) bestSim = gross;
+    const net = parseReplayEvidenceBigInt(wave?.expectedNetProfitWei);
+    if (net > bestCandidateNet && outcome !== "standing_position_unauthorized") {
+      bestCandidateNet = net;
+    }
+  };
+  for (const wave of waves) {
+    if (parseReplayEvidenceBigInt(wave?.expectedGrossProfitWeth) > 0n) positiveWaves++;
+    considerWave(wave);
+  }
+  considerWave(summary?.report?.winningWave);
+  const simPositiveCount = bestSim > 0n ? Math.max(1, verifiedCount, positiveWaves) : 0;
+
+  let bestDryRunAcceptedNet = 0n;
+  let bestLiveSubmittedNet = 0n;
+  let bestIncludedOnChainNet = 0n;
+  let channelAcceptedCount = 0;
+  let channelRejectedCount = 0;
+
+  const bundleRecords: any[] = [];
+  for (const list of [summary?.builderBundles, summary?.recordedBundles, summary?.dryRunBundles]) {
+    if (Array.isArray(list)) {
+      for (const item of list) {
+        if (item && typeof item === "object") bundleRecords.push(item);
+      }
+    }
+  }
+  for (const b of bundleRecords) {
+    const statusLow = typeof b.status === "string" ? b.status.trim().toLowerCase() : "";
+    const rejected =
+      b.accepted === false ||
+      b.rejected === true ||
+      statusLow === "rejected" ||
+      statusLow === "dropped" ||
+      statusLow === "skipped" ||
+      statusLow === "error";
+    if (rejected) {
+      channelRejectedCount++;
+      continue;
+    }
+    const net = parseReplayEvidenceBigInt(
+      b.expectedNetProfitWei ?? b.netProfitWei ?? b.netWei ?? b.profitWei,
+    );
+    const isLiveReceipt =
+      b.mode === "live" &&
+      (b.submitted === true ||
+        (typeof b.bundleHash === "string" && b.bundleHash.length > 0) ||
+        (typeof b.receiptId === "string" && b.receiptId.length > 0));
+    if (isLiveReceipt) {
+      channelAcceptedCount++;
+      if (net > bestLiveSubmittedNet) bestLiveSubmittedNet = net;
+    } else if (net > 0n || b.accepted === true || b.mode === "dry-run" || b.targetBlock !== undefined) {
+      channelAcceptedCount++;
+      if (net > bestDryRunAcceptedNet) bestDryRunAcceptedNet = net;
+    }
+  }
+
+  for (const list of [summary?.liveReceipts, summary?.liveSubmissions]) {
+    if (!Array.isArray(list)) continue;
+    for (const rec of list) {
+      if (!rec || typeof rec !== "object") continue;
+      if (rec.accepted === false || rec.submitted === false) {
+        channelRejectedCount++;
+        continue;
+      }
+      const hasReceipt =
+        rec.submitted === true ||
+        (typeof rec.bundleHash === "string" && rec.bundleHash.length > 0) ||
+        (typeof rec.receiptId === "string" && rec.receiptId.length > 0);
+      if (!hasReceipt) continue;
+      channelAcceptedCount++;
+      const net = parseReplayEvidenceBigInt(rec.expectedNetProfitWei ?? rec.netProfitWei ?? rec.netWei);
+      if (net > bestLiveSubmittedNet) bestLiveSubmittedNet = net;
+    }
+  }
+
+  const onChainList = Array.isArray(summary?.onChainInclusions)
+    ? summary.onChainInclusions
+    : summary?.onChainInclusion && typeof summary.onChainInclusion === "object"
+      ? [summary.onChainInclusion]
+      : [];
+  for (const inc of onChainList) {
+    if (!inc || typeof inc !== "object") continue;
+    const validTx = typeof inc.txHash === "string" && /^0x[0-9a-f]{64}$/i.test(inc.txHash);
+    const validBlk = Number.isSafeInteger(inc.blockNumber) && inc.blockNumber > 0;
+    if (!validTx || !validBlk) continue;
+    const net = parseReplayEvidenceBigInt(inc.netProfitWei ?? inc.realizedNetProfitWei ?? inc.expectedNetProfitWei);
+    if (net > bestIncludedOnChainNet) bestIncludedOnChainNet = net;
+    if (net > bestLiveSubmittedNet) bestLiveSubmittedNet = net;
+  }
+
+  const bestSubmittedNet =
+    bestIncludedOnChainNet > 0n
+      ? bestIncludedOnChainNet
+      : bestLiveSubmittedNet > 0n
+        ? bestLiveSubmittedNet
+        : bestDryRunAcceptedNet;
+
+  let submissionStage: ReplaySubmissionStage = "none";
+  if (bestIncludedOnChainNet > 0n) {
+    submissionStage = "included_on_chain";
+  } else if (bestLiveSubmittedNet > 0n) {
+    submissionStage = "live_submitted";
+  } else if (bestDryRunAcceptedNet > 0n) {
+    submissionStage = "dry_run_accepted";
+  } else if (channelRejectedCount > 0) {
+    submissionStage = "channel_rejected";
+  } else if (bestCandidateNet > 0n || simPositiveCount > 0) {
+    submissionStage = "candidate_only";
+  } else if (bestCoarse > 0n) {
+    submissionStage = "coarse_only";
+  }
+
+  return Object.freeze({
+    outcome,
+    bestCoarseGrossWei: bestCoarse.toString(),
+    bestFinalSimGrossWei: bestSim.toString(),
+    bestSimGrossWei: bestSim.toString(),
+    finalSimSuccessCount: Math.max(verifiedCount, simPositiveCount),
+    simPositiveCount,
+    bestProductionNetEvWei: bestCandidateNet.toString(),
+    bestDryRunAcceptedNetEvWei: bestDryRunAcceptedNet.toString(),
+    bestLiveSubmittedNetEvWei: bestLiveSubmittedNet.toString(),
+    bestIncludedOnChainNetEvWei: bestIncludedOnChainNet.toString(),
+    bestSubmittedNetEvWei: bestSubmittedNet.toString(),
+    channelAcceptedCount,
+    channelRejectedCount,
+    submissionStage,
+  });
+}

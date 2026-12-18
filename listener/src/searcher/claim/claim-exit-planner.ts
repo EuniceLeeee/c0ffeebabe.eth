@@ -1,4 +1,6 @@
 import { getAddress } from "ethers";
+import { runtimeClaimExitFlowAdapter } from "../../adapters/runtime-amount-program.js";
+import * as adapterRegistry from "../../adapters/registry.js";
 import { ADDR } from "../../shared/constants/addresses.js";
 import type { BribePaymentMode } from "../../shared/coinbase-bribe.js";
 import { canPayBribeViaCoinbase } from "../../shared/coinbase-bribe.js";
@@ -294,6 +296,96 @@ export function selectClaimExitPaths(input: {
   return Object.freeze(all.slice(0, Math.max(1, limit)));
 }
 
+export interface AssembleClaimExecutionPlanInput {
+  readonly claimActionAdapterId: string;
+  readonly claimTarget: string;
+  readonly claimProgram: string;
+  readonly claimToken: string;
+  readonly settlementToken: string;
+  readonly exitLegs: readonly ClaimCompiledExitLeg[];
+  readonly executor: string;
+  readonly minimumReturn: bigint;
+  readonly quoteToleranceRawUnits?: bigint;
+  readonly preferRawEntry?: boolean;
+}
+
+export interface AssembledClaimExecutionPlan {
+  readonly root: ResolvedPlanNode;
+  readonly scriptBytes: Uint8Array;
+  readonly calldata: string;
+  readonly claimToken: string;
+  readonly settlementToken: string;
+}
+
+/**
+ * Single canonical Claim execution plan & BotVM calldata assembler shared by
+ * production `buildClaimExitPlan` and acceptance Gate 3 `buildCompiledClaimBotVmCalldata`.
+ *
+ * Separately validates zero-exit-leg vs multi-exit-leg preconditions so neither
+ * production nor acceptance can construct an inconsistent `runtime-claim-exit-flow` root.
+ */
+export function assembleClaimExecutionPlan(
+  input: AssembleClaimExecutionPlanInput,
+): AssembledClaimExecutionPlan | null {
+  const executor = getAddress(input.executor);
+  const claimToken = getAddress(input.claimToken);
+  const settlementToken = getAddress(input.settlementToken);
+  if (!input.claimActionAdapterId || !input.claimProgram || !/^0x[0-9a-f]+$/i.test(input.claimProgram)) {
+    return null;
+  }
+  if (input.minimumReturn < 1n) return null;
+  if ((input.quoteToleranceRawUnits ?? 0n) < 0n) return null;
+
+  if (input.exitLegs.length === 0) {
+    // Zero-exit-leg precondition: claimed token MUST equal settlement token.
+    if (claimToken.toLowerCase() !== settlementToken.toLowerCase()) return null;
+  } else {
+    // Multi-exit-leg precondition: contiguous token chain from claimToken -> settlementToken.
+    if (input.exitLegs[0]!.tokenIn.toLowerCase() !== claimToken.toLowerCase()) return null;
+    if (input.exitLegs[input.exitLegs.length - 1]!.tokenOut.toLowerCase() !== settlementToken.toLowerCase()) {
+      return null;
+    }
+    for (let i = 1; i < input.exitLegs.length; i++) {
+      if (input.exitLegs[i]!.tokenIn.toLowerCase() !== input.exitLegs[i - 1]!.tokenOut.toLowerCase()) {
+        return null;
+      }
+    }
+  }
+
+  const root: ResolvedPlanNode = {
+    adapterId: "runtime-claim-exit-flow",
+    target: executor,
+    tokenIn: claimToken,
+    tokenOut: settlementToken,
+    amount: 0n,
+    params: {
+      claimActionAdapterId: input.claimActionAdapterId,
+      claimTarget: input.claimTarget,
+      claimProgram: input.claimProgram,
+      exitLegs: JSON.stringify(input.exitLegs),
+      minimumReturn: input.minimumReturn,
+      quoteToleranceRawUnits: input.quoteToleranceRawUnits ?? 0n,
+    },
+    children: [],
+  };
+
+  const scriptBytes = adapterRegistry.listAll().some((a) => a.id === "runtime-claim-exit-flow")
+    ? compilePlan(root, executor)
+    : runtimeClaimExitFlowAdapter.encode(root, executor, new Uint8Array(0));
+  const calldata =
+    (input.preferRawEntry ?? true) && canUseRawExecuteCalldata(scriptBytes)
+      ? buildRawExecuteCalldata(scriptBytes)
+      : buildExecuteCalldata(scriptBytes);
+
+  return Object.freeze({
+    root,
+    scriptBytes,
+    calldata,
+    claimToken,
+    settlementToken,
+  });
+}
+
 /**
  * Builds and compiles a zero-flash `CLAIM_EXIT` plan using `runtime-claim-exit-flow` (`0x0e` with `amount = 0n`).
  */
@@ -338,36 +430,24 @@ export function buildClaimExitPlan(input: {
     metadata: input.claimQuote.instance.metadata,
   });
 
-  const minimumReturn = input.minimumReturn ?? 1n;
-  if (minimumReturn < 1n) return null;
-
-  const root: ResolvedPlanNode = {
-    adapterId: "runtime-claim-exit-flow",
-    target: executor,
-    tokenIn: claimToken,
-    tokenOut: settlementToken,
-    amount: 0n,
-    params: {
-      claimActionAdapterId: input.claimQuote.instance.actionAdapterId,
-      claimTarget: input.claimQuote.instance.target,
-      claimProgram: claimProgramHex,
-      exitLegs: JSON.stringify(exitLegs),
-      minimumReturn,
-      quoteToleranceRawUnits: input.quoteToleranceRawUnits ?? 0n,
-    },
-    children: [],
-  };
-
-  const scriptBytes = compilePlan(root, executor);
-  const calldata =
-    (input.preferRawEntry ?? true) && canUseRawExecuteCalldata(scriptBytes)
-      ? buildRawExecuteCalldata(scriptBytes)
-      : buildExecuteCalldata(scriptBytes);
+  const assembled = assembleClaimExecutionPlan({
+    claimActionAdapterId: input.claimQuote.instance.actionAdapterId,
+    claimTarget: input.claimQuote.instance.target,
+    claimProgram: claimProgramHex,
+    claimToken,
+    settlementToken,
+    exitLegs,
+    executor,
+    minimumReturn: input.minimumReturn ?? 1n,
+    quoteToleranceRawUnits: input.quoteToleranceRawUnits ?? 0n,
+    preferRawEntry: input.preferRawEntry ?? true,
+  });
+  if (!assembled) return null;
 
   const plan: ClaimResolvedPlan = {
-    root,
+    root: assembled.root,
     netProfit: input.candidate.expectedOut,
-    profitToken: settlementToken,
+    profitToken: assembled.settlementToken,
     flashAmount: 0n,
     templateName: CLAIM_EXIT.name,
   };
@@ -375,8 +455,8 @@ export function buildClaimExitPlan(input: {
   return Object.freeze({
     candidate: input.candidate,
     plan,
-    scriptBytes,
-    calldata,
+    scriptBytes: assembled.scriptBytes,
+    calldata: assembled.calldata,
   });
 }
 

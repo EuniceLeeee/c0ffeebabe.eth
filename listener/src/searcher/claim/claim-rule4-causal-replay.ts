@@ -2,23 +2,34 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { postJsonRpc } from "../../shared/state/state-backend.js";
-import { observePoolLegRefresh, PoolLegRefreshIndex } from "../pool-leg-refresh.js";
-import type { ClaimBindingEntry } from "../sql-claim-tables.js";
+import type { BlockTouchedObservation } from "../blockscan-touched-state.js";
+import type { ClaimBindingEntry, ClaimTouchBindingRow } from "../sql-claim-tables.js";
 import type { ClaimFamilyPlugin } from "../venues/adapter-family-plugin.js";
 import type { CanonicalSource } from "../venues/adapter-request-program.js";
 import type { CanonicalValue } from "../venues/canonical-value.js";
 import {
   classifyRule43SliceOutcome,
+  formatRule43SkipCounts,
+  primaryRule43SkipReason,
+  type ExternalContractLogFact,
   type Rule43OutcomeStatus,
+  type Rule43SkipCategory,
+  type Rule43SkipCounts,
 } from "../parquet-edge-touch-bindings.js";
-import { computeSharedTouchedEngineFingerprint, productionPoolLogScopes } from "../venues/production-pool-log-scopes.js";
+import { resolveSharedRule43CandidateTxs } from "../witness-replay/rule43-candidate-sampler.js";
+import {
+  computeSharedTouchedEngineFingerprint,
+  familyTouchedScopeForSelector,
+  productionPoolLogScopes,
+} from "../venues/production-pool-log-scopes.js";
 import { loadOrFetchWitnessTxAndReceipt } from "../witness-replay/witness-replay-runner.js";
-import { selectWitnessCandidates } from "../witness-replay/witness-selector.js";
 import type { WitnessSourceStore } from "../witness-replay/witness-source-store.js";
 import {
+  buildClaimRefreshIndicesFromTables,
   CLAIM_RULE43_MAX_SAMPLED_TARGETS,
   CLAIM_RULE43_MAX_WITNESS_TXS_PER_CONTRACT,
   CLAIM_RULE43_MIN_CHANGE_RATIO,
+  evaluateClaimRefreshObservations,
   sampleIndirectClaimInstancesForRule43,
   scoreClaimRule43CausalOutcomes,
   type ClaimRule43CausalTarget,
@@ -60,6 +71,7 @@ export interface ClaimRule43TxProbeResult {
   readonly validTx: boolean;
   readonly txHash: string;
   readonly reason?: string;
+  readonly skipCategory?: Rule43SkipCategory;
   readonly pre: readonly ClaimRule43ProbeOutcome[];
   readonly post: readonly ClaimRule43ProbeOutcome[];
 }
@@ -198,6 +210,7 @@ export async function runClaimRule43CausalPrecisionGate(input: {
 
     const txCandidates = await input.resolveCandidateTxs({ target });
     if (txCandidates.length === 0) {
+      const skipCounts: Rule43SkipCounts = Object.freeze({ no_candidates: 1 });
       outcomes.push({
         contractAddress: target.contractAddress,
         selector: target.selector,
@@ -209,10 +222,13 @@ export async function runClaimRule43CausalPrecisionGate(input: {
         bestTxHash: null,
         status: "INCONCLUSIVE",
         passed: false,
+        candidateTxCount: 0,
+        skipCounts,
+        primarySkipReason: "no_candidates",
       });
       if (input.log) {
         input.log(
-          `[accept/claim-gate4.3] ${target.selector} contract=${target.contractAddress} targets=${target.totalTargets} changed=0/0 (n/a) txs=0 status=INCONCLUSIVE tx=n/a`,
+          `[accept/claim-gate4.3] ${target.selector} contract=${target.contractAddress} targets=${target.totalTargets} changed=0/0 (n/a) txs=0 status=INCONCLUSIVE diag=no_candidates:1 tx=n/a`,
         );
       }
       continue;
@@ -224,13 +240,23 @@ export async function runClaimRule43CausalPrecisionGate(input: {
     let bestTxHash: string | null = null;
     let bestStatus: Rule43OutcomeStatus = "INCONCLUSIVE";
     let validTxCount = 0;
+    const skipCounts: Partial<Record<Rule43SkipCategory, number>> = {};
+    const incSkip = (cat: Rule43SkipCategory) => {
+      skipCounts[cat] = (skipCounts[cat] ?? 0) + 1;
+    };
 
     for (const txHash of txCandidates) {
       if (bestStatus === "PASS" || validTxCount >= maxValidTxs) break;
       const probeRes = await input.probeTx({ target, txHash });
-      if (!probeRes.validTx) continue;
+      if (!probeRes.validTx) {
+        incSkip(probeRes.skipCategory ?? "sim_failed");
+        continue;
+      }
       const score = scoreClaimRule43CausalOutcomes(probeRes.pre, probeRes.post, minChangeRatio);
-      if (score.evaluated === 0 || score.changeRatio === null || score.passed === null) continue;
+      if (score.evaluated === 0 || score.changeRatio === null || score.passed === null) {
+        incSkip("unquotable");
+        continue;
+      }
       validTxCount += 1;
       const classified = classifyRule43SliceOutcome({
         evaluated: score.evaluated,
@@ -257,6 +283,12 @@ export async function runClaimRule43CausalPrecisionGate(input: {
       sampledTxCount: validTxCount,
       minChangeRatio,
     });
+    if (finalClassification.status === "INCONCLUSIVE" && validTxCount >= maxValidTxs) {
+      incSkip("quota_exhausted");
+    }
+    const frozenSkips: Rule43SkipCounts | undefined =
+      Object.keys(skipCounts).length > 0 ? Object.freeze({ ...skipCounts }) : undefined;
+    const primarySkip = primaryRule43SkipReason(frozenSkips);
     if (finalClassification.status === "FAIL") {
       if (cache[cKey]) {
         delete cache[cKey];
@@ -276,6 +308,9 @@ export async function runClaimRule43CausalPrecisionGate(input: {
         status: "FAIL",
         passed: false,
         failureReason,
+        candidateTxCount: txCandidates.length,
+        ...(frozenSkips ? { skipCounts: frozenSkips } : {}),
+        ...(primarySkip ? { primarySkipReason: primarySkip } : {}),
       });
     } else if (finalClassification.status === "PASS") {
       if (bestEvaluated > 0 && input.familySemanticDigest.length > 0 && sharedTouchedFingerprint.length > 0) {
@@ -307,6 +342,8 @@ export async function runClaimRule43CausalPrecisionGate(input: {
         bestTxHash,
         status: "PASS",
         passed: true,
+        candidateTxCount: txCandidates.length,
+        ...(frozenSkips ? { skipCounts: frozenSkips } : {}),
       });
     } else {
       if (cache[cKey]) {
@@ -324,14 +361,19 @@ export async function runClaimRule43CausalPrecisionGate(input: {
         bestTxHash,
         status: "INCONCLUSIVE",
         passed: false,
+        candidateTxCount: txCandidates.length,
+        ...(frozenSkips ? { skipCounts: frozenSkips } : {}),
+        ...(primarySkip ? { primarySkipReason: primarySkip } : {}),
       });
     }
 
     if (input.log) {
       const last = outcomes[outcomes.length - 1]!;
       const pctStr = last.changeRatio === null ? "n/a" : `${(last.changeRatio * 100).toFixed(1)}%`;
+      const diagStr = formatRule43SkipCounts(last.skipCounts);
+      const diagPart = diagStr.length > 0 && last.status !== "PASS" ? ` diag=${diagStr}` : "";
       input.log(
-        `[accept/claim-gate4.3] ${last.selector} contract=${last.contractAddress} targets=${last.totalTargets} changed=${last.changedTargets}/${last.evaluatedTargets} (${pctStr}) txs=${last.sampledTxCount} status=${last.status} tx=${last.bestTxHash?.slice(0, 14) ?? "n/a"}`,
+        `[accept/claim-gate4.3] ${last.selector} contract=${last.contractAddress} targets=${last.totalTargets} changed=${last.changedTargets}/${last.evaluatedTargets} (${pctStr}) txs=${last.sampledTxCount} status=${last.status}${diagPart} tx=${last.bestTxHash?.slice(0, 14) ?? "n/a"}`,
       );
     }
   }
@@ -351,8 +393,13 @@ export async function runClaimRule43CausalPrecisionGate(input: {
 export function createJsonRpcClaimRule43Probers(input: {
   readonly rpcUrl: string;
   readonly anchorBlock: number;
+  readonly windowFromBlock?: number;
   readonly claimPlugin: ClaimFamilyPlugin;
   readonly bindings: Readonly<Record<string, ClaimBindingEntry>>;
+  /** Live Claim touch-binding rows so Claim Rule 4.3 reuses Live's exact `buildClaimRefreshIndicesFromTables`. */
+  readonly touchRows?: readonly ClaimTouchBindingRow[];
+  /** Shared Parquet external-contract log facts (same source used by Swap/Protocol/Credit Rule 4.3). */
+  readonly externalContractFacts?: ReadonlyMap<string, ExternalContractLogFact>;
   readonly sourceStore?: WitnessSourceStore;
   readonly txIndexCache?: Map<string, number>;
   readonly lookupTxIndices?: (txHashes: readonly string[]) => Promise<ReadonlyMap<string, number>>;
@@ -362,6 +409,9 @@ export function createJsonRpcClaimRule43Probers(input: {
 } {
   const txIndexCache = input.txIndexCache ?? new Map<string, number>();
   const blockCache = new Map<number, Promise<any>>();
+  const touchByKey = new Map<string, ClaimTouchBindingRow>(
+    (input.touchRows ?? []).map((r) => [r.claimInstanceKey, r]),
+  );
 
   const rpcSend = async (method: string, params: readonly unknown[]): Promise<any> => {
     const res = await postJsonRpc(
@@ -389,52 +439,78 @@ export function createJsonRpcClaimRule43Probers(input: {
     return p;
   };
 
-  const resolveCandidateTxs: ClaimRule43CandidateTxResolverFn = async ({ target }) => {
-    const pool: string[] = [];
-    for (const span of [2_000, 500]) {
-      const fromBlock = Math.max(1, input.anchorBlock - span);
-      try {
-        const logs = (await rpcSend("eth_getLogs", [
-          {
-            address: target.contractAddress,
-            fromBlock: `0x${fromBlock.toString(16)}`,
-            toBlock: `0x${input.anchorBlock.toString(16)}`,
-          },
-        ])) as readonly { readonly transactionHash?: string }[] | null;
-        if (Array.isArray(logs) && logs.length > 0) {
-          const seen = new Set<string>();
-          for (let i = logs.length - 1; i >= 0 && seen.size < 12; i--) {
-            const h = logs[i]?.transactionHash?.toLowerCase();
-            if (h && /^0x[0-9a-f]{64}$/.test(h) && !seen.has(h)) {
-              seen.add(h);
-              pool.push(h);
-            }
-          }
-          break;
-        }
-      } catch (err) {
-        if (/429|rate.?limit/i.test(String(err))) throw err;
+  // Reuse Live's exact Claim Touch module (`buildClaimRefreshIndicesFromTables` +
+  // `evaluateClaimRefreshObservations` + per-family `familyTouchedScopeForSelector`).
+  const liveClaimIndicesCache = new Map<
+    string,
+    {
+      readonly indices: ReturnType<typeof buildClaimRefreshIndicesFromTables>;
+      readonly scopes: ReturnType<typeof productionPoolLogScopes>;
+    }
+  >();
+  const getLiveClaimDepEvaluator = (target: ClaimRule43CausalTarget) => {
+    const cacheKey = `${target.selector.toLowerCase()}:${target.contractAddress.toLowerCase()}`;
+    const hit = liveClaimIndicesCache.get(cacheKey);
+    if (hit) return hit;
+    const cLower = target.contractAddress.toLowerCase();
+    const effectiveTouchByKey = new Map<string, ClaimTouchBindingRow>();
+    for (const inst of target.boundInstances) {
+      const existing = touchByKey.get(inst.claimInstanceKey);
+      if (existing) {
+        effectiveTouchByKey.set(inst.claimInstanceKey, existing);
+      } else {
+        const b = input.bindings[inst.claimInstanceKey];
+        if (!b) continue;
+        effectiveTouchByKey.set(inst.claimInstanceKey, {
+          claimInstanceKey: inst.claimInstanceKey,
+          selector: inst.selector.toLowerCase(),
+          target: inst.target.toLowerCase(),
+          tokenOut: inst.tokenOut.toLowerCase(),
+          actionGroupKey: b.actionGroupKey,
+          touches: [{ poolAddress: cLower }],
+          resourceKeys: [b.actionGroupKey, inst.target.toLowerCase(), cLower],
+          quarantined: false,
+        });
       }
     }
-    if (pool.length === 0) return [];
-    return selectWitnessCandidates({
-      candidates: pool,
-      getTxHash: (h) => h,
-      getStableId: (h) => h,
+    const indices = buildClaimRefreshIndicesFromTables({
+      instances: target.boundInstances,
+      bindings: input.bindings,
+      touchBindingsByKey: effectiveTouchByKey,
+      onlyDependencyAddress: cLower,
+    });
+    const scopes = familyTouchedScopeForSelector(target.selector)?.poolLogScopes ?? productionPoolLogScopes();
+    const entry = { indices, scopes };
+    liveClaimIndicesCache.set(cacheKey, entry);
+    return entry;
+  };
+
+  const resolveCandidateTxs: ClaimRule43CandidateTxResolverFn = async ({ target }) => {
+    const { indices, scopes } = getLiveClaimDepEvaluator(target);
+    return resolveSharedRule43CandidateTxs({
+      contractAddress: target.contractAddress,
+      seedTxHashes: target.candidateTxHashes,
+      wakingSeedTxHashes: target.wakingCandidateTxHashes,
+      externalContractFact: input.externalContractFacts?.get(target.contractAddress.toLowerCase()),
+      anchorBlock: input.anchorBlock,
+      windowFromBlock: input.windowFromBlock,
+      rpcSend,
       sourceStore: input.sourceStore,
       txIndexCache,
       lookupTxIndices: input.lookupTxIndices,
       isRateLimitError: (err) => /429|rate.?limit/i.test(String(err)),
-      poolSize: 12,
-      maxCandidates: 4,
+      wouldWakeObservation: (obs) => evaluateClaimRefreshObservations(indices, [obs], scopes).size > 0,
+      poolSize: 24,
+      maxCandidates: 8,
     });
   };
 
   const probeTx: ClaimRule43TxProbeFn = async ({ target, txHash }) => {
-    const emptyRes = (reason: string): ClaimRule43TxProbeResult => ({
+    const emptyRes = (reason: string, skipCategory: Rule43SkipCategory): ClaimRule43TxProbeResult => ({
       validTx: false,
       txHash,
       reason,
+      skipCategory,
       pre: [],
       post: [],
     });
@@ -445,60 +521,49 @@ export function createJsonRpcClaimRule43Probers(input: {
       fetchTx: (h) => rpcSend("eth_getTransactionByHash", [h]),
       fetchReceipt: (h) => rpcSend("eth_getTransactionReceipt", [h]),
     });
-    if (!loaded.ok) return emptyRes(loaded.reason);
+    if (!loaded.ok) return emptyRes(loaded.reason, "fetch_failed");
     const { tx, receipt } = loaded;
     const cLower = target.contractAddress.toLowerCase();
+    const txHashLower = txHash.toLowerCase();
     const contractLogs = receipt.logs.filter((l) => l.address.toLowerCase() === cLower);
     const contractIsTxTo = tx.to?.toLowerCase() === cLower;
     if (!contractIsTxTo && contractLogs.length === 0) {
-      return emptyRes("contract not touched in tx_k receipt");
+      return emptyRes("contract not touched in tx_k receipt", "suppressed");
     }
-    const cIndex = new PoolLegRefreshIndex([
-      {
-        legId: cLower,
-        stateKey: cLower,
-        poolAddress: cLower,
-        poolId: null,
-        poolNamespace: null,
-        activity: { on: ["call-target", "log-emitter"], assets: [] },
-      },
-    ]);
-    const scopes = productionPoolLogScopes();
-    let wokeInLive =
-      contractIsTxTo &&
-      observePoolLegRefresh(
-        cIndex,
-        { kind: "call", target: cLower, data: typeof tx.data === "string" ? tx.data : "0x", transactionHash: txHash.toLowerCase() },
-        scopes,
-      ).legIds.length > 0;
-    if (!wokeInLive) {
-      for (const l of contractLogs) {
-        if (
-          observePoolLegRefresh(
-            cIndex,
-            {
-              kind: "log",
-              address: cLower,
-              topics: l.topics.map((t) => t.toLowerCase()),
-              data: l.data,
-            },
-            scopes,
-          ).legIds.length > 0
-        ) {
-          wokeInLive = true;
-          break;
-        }
-      }
+
+    // Evaluate `tx_k` through Live's exact Claim Touch module (`buildClaimRefreshIndicesFromTables`
+    // + `evaluateClaimRefreshObservations` + per-family `touched.json` scopes).
+    const { indices, scopes } = getLiveClaimDepEvaluator(target);
+    const observations: BlockTouchedObservation[] = [];
+    if (contractIsTxTo) {
+      observations.push({
+        kind: "call",
+        target: cLower,
+        data: typeof tx.data === "string" ? tx.data : "0x",
+        transactionHash: txHashLower,
+      });
     }
-    if (!wokeInLive) return emptyRes("tx_k did not wake claim targets under live observePoolLegRefresh");
+    for (const l of contractLogs) {
+      observations.push({
+        kind: "log",
+        address: cLower,
+        topics: l.topics.map((t) => t.toLowerCase()),
+        data: l.data,
+        transactionHash: txHashLower,
+      });
+    }
+    const wokenGroups = evaluateClaimRefreshObservations(indices, observations, scopes);
+    if (wokenGroups.size === 0) {
+      return emptyRes("tx_k did not wake claim targets under live Claim Touch module", "suppressed");
+    }
 
     const blk = await getFullBlockCached(receipt.blockNumber);
     if (!blk || typeof blk.parentHash !== "string" || !/^0x[0-9a-f]{64}$/i.test(blk.parentHash)) {
-      return emptyRes("missing full block header");
+      return emptyRes("missing full block header", "fetch_failed");
     }
     const rawTxs = Array.isArray(blk.transactions) ? (blk.transactions as readonly Record<string, any>[]) : [];
-    const k = rawTxs.findIndex((t) => typeof t?.hash === "string" && t.hash.toLowerCase() === txHash.toLowerCase());
-    if (k < 0) return emptyRes("tx_k not found in full block transactions");
+    const k = rawTxs.findIndex((t) => typeof t?.hash === "string" && t.hash.toLowerCase() === txHashLower);
+    if (k < 0) return emptyRes("tx_k not found in full block transactions", "fetch_failed");
 
     const parentBlockHash = blk.parentHash.toLowerCase();
     const blockNumber = receipt.blockNumber;
@@ -514,13 +579,19 @@ export function createJsonRpcClaimRule43Probers(input: {
       if (a !== cLower) directLogAddrs.add(a);
     }
 
+    const wokenInstances = target.boundInstances.filter((inst) => {
+      const b = input.bindings[inst.claimInstanceKey];
+      return Boolean(b && wokenGroups.has(b.actionGroupKey));
+    });
     const sampled = sampleIndirectClaimInstancesForRule43(
-      target.boundInstances,
+      wokenInstances,
       directLogAddrs,
       cLower,
       CLAIM_RULE43_MAX_SAMPLED_TARGETS,
     );
-    if (sampled.length === 0) return emptyRes("no indirect claim targets left after excluding tx_k hits");
+    if (sampled.length === 0) {
+      return emptyRes("no indirect claim targets left after excluding tx_k hits", "no_indirect_pools");
+    }
 
     const preSource: CanonicalSource = {
       number: blockNumber - 1,
@@ -560,7 +631,9 @@ export function createJsonRpcClaimRule43Probers(input: {
         rangeByInstance.push({ start: readCalls.length, count: 0 });
       }
     }
-    if (readCalls.length === 0) return emptyRes("0 surplusRead calls built for sampled claim targets");
+    if (readCalls.length === 0) {
+      return emptyRes("0 surplusRead calls built for sampled claim targets", "compile_failed");
+    }
 
     const prefixPre = rawTxs.slice(0, k).map((t) => claimBlockTxToSimCall(t, baseFeeHex));
     const txKCall = claimBlockTxToSimCall(rawTxs[k]!, baseFeeHex);
@@ -604,13 +677,13 @@ export function createJsonRpcClaimRule43Probers(input: {
       ]);
     } catch (err) {
       if (/429|rate.?limit/i.test(String(err))) throw err;
-      return emptyRes(`eth_simulateV1 error: ${err instanceof Error ? err.message : String(err)}`);
+      return emptyRes(`eth_simulateV1 error: ${err instanceof Error ? err.message : String(err)}`, "sim_failed");
     }
 
     const preCalls = preSim?.[0]?.calls ?? [];
     const postCalls = postSim?.[0]?.calls ?? [];
     if (postCalls[prefixPre.length]?.status !== "0x1") {
-      return emptyRes("tx_k reverted during eth_simulateV1 prefix replay");
+      return emptyRes("tx_k reverted during eth_simulateV1 prefix replay", "sim_failed");
     }
 
     const buildOutcomes = (

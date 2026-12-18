@@ -11,6 +11,8 @@ import {
 import {
   classifyRule43SliceOutcome,
   extractTxDirectHitPoolKeys,
+  formatRule43SkipCounts,
+  primaryRule43SkipReason,
   RULE43_MAX_SAMPLED_POOLS_PER_FAMILY,
   RULE43_MAX_WITNESS_TXS_PER_CONTRACT,
   RULE43_MIN_CHANGE_RATIO,
@@ -22,14 +24,19 @@ import {
   type Rule43FamilyContractOutcome,
   type Rule43OutcomeStatus,
   type Rule43ProbeOutcome,
+  type Rule43SkipCategory,
+  type Rule43SkipCounts,
 } from "./parquet-edge-touch-bindings.js";
-import {
-  observePoolLegRefresh,
-  PoolLegRefreshIndex,
-  type PoolActivityRule,
-  type PoolLegBinding,
-  type PoolLogScopes,
+import type { BlockTouchedObservation } from "./blockscan-touched-state.js";
+import type {
+  ObservedPoolLegRefresh,
+  PoolActivityRule,
+  PoolLogScopes,
 } from "./pool-leg-refresh.js";
+import {
+  buildSqlPoolLegResolverFromActivity,
+  resolveFamilyPoolLogScopesMap,
+} from "./sql-pool-leg-resolver.js";
 import type { SqlExtraPoolTouch } from "./strict-production-runtime-session.js";
 import type { OfflineContinuationSnapshot } from "./quoted-edge-funnel-gate.js";
 import { NodeInputFunding, type NodeFundingCache } from "./simulator/node-input-funding.js";
@@ -46,6 +53,10 @@ import type { SelectorNativeExecutionDefinition } from "./venues/selector-native
 import { compileSqlTrialLegs } from "./venues/selector-native-sql-trial.js";
 import type { SelectorSourceIdentity } from "./venues/selector-source-identity.js";
 import { loadOrFetchWitnessTxAndReceipt } from "./witness-replay/witness-replay-runner.js";
+import {
+  resolveSharedRule43CandidateTxs,
+  resolveSharedRule43CandidateTxsWithDiagnostics,
+} from "./witness-replay/rule43-candidate-sampler.js";
 import { selectWitnessCandidates } from "./witness-replay/witness-selector.js";
 import type { WitnessSourceStore } from "./witness-replay/witness-source-store.js";
 
@@ -96,6 +107,10 @@ export interface Rule43TxProbeResult {
   readonly validTx: boolean;
   readonly txHash: string;
   readonly reason?: string;
+  /** Contract-wide skip category when the whole tx failed before per-family evaluation. */
+  readonly skipCategory?: Rule43SkipCategory;
+  /** Per-selector skip category for families that could not be scored on this `tx_k`. */
+  readonly skipCategoryBySelector?: ReadonlyMap<string, Rule43SkipCategory>;
   /** Per-selector paired pre/post outcomes on sampled indirect physical pools for this `tx_k`. */
   readonly outcomesBySelector: ReadonlyMap<
     string,
@@ -411,11 +426,13 @@ export async function runRule43CausalPrecisionGate(input: {
   readonly probeTx: Rule43ContractTxProbeFn;
   readonly minChangeRatio?: number;
   readonly maxWitnessTxsPerContract?: number;
+  readonly maxCandidateTxsPerContract?: number;
   readonly maxConcurrency?: number;
   readonly log?: (line: string) => void;
 }): Promise<readonly Rule43FamilyContractOutcome[]> {
   const minChangeRatio = input.minChangeRatio ?? RULE43_MIN_CHANGE_RATIO;
   const maxValidTxs = input.maxWitnessTxsPerContract ?? RULE43_MAX_WITNESS_TXS_PER_CONTRACT;
+  const maxCandidateTxs = input.maxCandidateTxsPerContract;
   const sharedTouchedFingerprint = input.sharedTouchedFingerprint ?? computeSharedTouchedEngineFingerprint();
   const cache: Record<string, CachedRule43Proof> = input.cacheFilePath
     ? readRule43CausalCache(input.cacheFilePath)
@@ -478,9 +495,12 @@ export async function runRule43CausalPrecisionGate(input: {
 
   const evaluateJob = async (job: PendingContractJob): Promise<Rule43FamilyContractOutcome[]> => {
     const { target, uncachedFamilies } = job;
-    const txCandidates = await input.resolveCandidateTxs({ target });
+    const rawCandidates = await input.resolveCandidateTxs({ target });
+    const candidatesTruncated = maxCandidateTxs !== undefined && rawCandidates.length > maxCandidateTxs;
+    const txCandidates = candidatesTruncated ? rawCandidates.slice(0, maxCandidateTxs) : rawCandidates;
     if (txCandidates.length === 0) {
       // No observable witness tx for this contract: INCONCLUSIVE (NOT formal PASS, never cached).
+      const skipCounts: Rule43SkipCounts = Object.freeze({ no_candidates: 1 });
       const inconclusiveOutcomes: Rule43FamilyContractOutcome[] = uncachedFamilies.map((slice) => ({
         contractAddress: target.contractAddress,
         selector: slice.selector,
@@ -492,11 +512,14 @@ export async function runRule43CausalPrecisionGate(input: {
         bestTxHash: null,
         status: "INCONCLUSIVE",
         passed: false,
+        candidateTxCount: 0,
+        skipCounts,
+        primarySkipReason: "no_candidates",
       }));
       if (input.log) {
         for (const o of inconclusiveOutcomes) {
           input.log(
-            `[accept/gate4.3] ${o.selector} contract=${o.contractAddress} pools=${o.totalPhysicalPools} changed=0/0 (n/a) txs=0 status=INCONCLUSIVE tx=n/a`,
+            `[accept/gate4.3] ${o.selector} contract=${o.contractAddress} pools=${o.totalPhysicalPools} changed=0/0 (n/a) txs=0 status=INCONCLUSIVE diag=no_candidates:1 tx=n/a`,
           );
         }
       }
@@ -511,6 +534,10 @@ export async function runRule43CausalPrecisionGate(input: {
       bestTxHash: string | null;
       validTxCount: number;
       status: Rule43OutcomeStatus;
+      readonly skipCounts: Partial<Record<Rule43SkipCategory, number>>;
+    };
+    const incSkip = (track: BestFamilyTrack, cat: Rule43SkipCategory): void => {
+      track.skipCounts[cat] = (track.skipCounts[cat] ?? 0) + 1;
     };
     const trackBySelector = new Map<string, BestFamilyTrack>();
     for (const slice of uncachedFamilies) {
@@ -522,31 +549,48 @@ export async function runRule43CausalPrecisionGate(input: {
         bestTxHash: null,
         validTxCount: 0,
         status: "INCONCLUSIVE",
+        skipCounts: {},
       });
     }
 
-    let validEvaluatedTxs = 0;
+    // Per-family independent quota: underlying tx fetch, RPC, and eth_simulateV1 remain shared across
+    // all still-pending families, while one family hitting `maxValidTxs` NEVER starves sibling families!
     for (const txHash of txCandidates) {
       const stillPending = [...trackBySelector.values()]
-        .filter((t) => t.status !== "PASS")
+        .filter((t) => t.status !== "PASS" && t.validTxCount < maxValidTxs)
         .map((t) => t.slice);
-      if (stillPending.length === 0 || validEvaluatedTxs >= maxValidTxs) break;
+      if (stillPending.length === 0) break;
 
       const probeRes = await input.probeTx({
         target,
         pendingFamilies: stillPending,
         txHash,
       });
-      if (!probeRes.validTx) continue;
+      if (!probeRes.validTx) {
+        for (const slice of stillPending) {
+          const track = trackBySelector.get(slice.selector)!;
+          const cat =
+            probeRes.skipCategoryBySelector?.get(slice.selector) ??
+            probeRes.skipCategory ??
+            "sim_failed";
+          incSkip(track, cat);
+        }
+        continue;
+      }
 
-      let anyFamilyEvaluated = false;
       for (const slice of stillPending) {
-        const pair = probeRes.outcomesBySelector.get(slice.selector);
-        if (!pair) continue;
-        const score = scoreRule43CausalOutcomes(pair.pre, pair.post, minChangeRatio);
-        if (score.evaluated === 0 || score.changeRatio === null || score.passed === null) continue;
-        anyFamilyEvaluated = true;
         const track = trackBySelector.get(slice.selector)!;
+        const pair = probeRes.outcomesBySelector.get(slice.selector);
+        if (!pair) {
+          const cat = probeRes.skipCategoryBySelector?.get(slice.selector) ?? "suppressed";
+          incSkip(track, cat);
+          continue;
+        }
+        const score = scoreRule43CausalOutcomes(pair.pre, pair.post, minChangeRatio);
+        if (score.evaluated === 0 || score.changeRatio === null || score.passed === null) {
+          incSkip(track, "unquotable");
+          continue;
+        }
         track.validTxCount += 1;
         const classified = classifyRule43SliceOutcome({
           evaluated: score.evaluated,
@@ -566,9 +610,6 @@ export async function runRule43CausalPrecisionGate(input: {
           track.status = classified.status;
         }
       }
-      if (anyFamilyEvaluated) {
-        validEvaluatedTxs += 1;
-      }
     }
 
     const jobOutcomes: Rule43FamilyContractOutcome[] = [];
@@ -582,6 +623,12 @@ export async function runRule43CausalPrecisionGate(input: {
         sampledTxCount: track.validTxCount,
         minChangeRatio,
       });
+      if (finalClassification.status === "INCONCLUSIVE" && (track.validTxCount >= maxValidTxs || candidatesTruncated)) {
+        incSkip(track, "quota_exhausted");
+      }
+      const frozenSkips: Rule43SkipCounts | undefined =
+        Object.keys(track.skipCounts).length > 0 ? Object.freeze({ ...track.skipCounts }) : undefined;
+      const primarySkip = primaryRule43SkipReason(frozenSkips);
       if (finalClassification.status === "FAIL") {
         // Delete any stale passing entry so failing families always re-test until fixed.
         if (cache[cKey]) {
@@ -602,6 +649,9 @@ export async function runRule43CausalPrecisionGate(input: {
           status: "FAIL",
           passed: false,
           failureReason,
+          candidateTxCount: txCandidates.length,
+          ...(frozenSkips ? { skipCounts: frozenSkips } : {}),
+          ...(primarySkip ? { primarySkipReason: primarySkip } : {}),
         });
       } else if (finalClassification.status === "PASS") {
         // Only proven PASS outcomes are eligible for permanent disk cache.
@@ -634,6 +684,8 @@ export async function runRule43CausalPrecisionGate(input: {
           bestTxHash: track.bestTxHash,
           status: "PASS",
           passed: true,
+          candidateTxCount: txCandidates.length,
+          ...(frozenSkips ? { skipCounts: frozenSkips } : {}),
         });
       } else {
         // INCONCLUSIVE (0 usable txs or 0/1 indirect sample): NOT formal PASS, NEVER cached!
@@ -652,6 +704,9 @@ export async function runRule43CausalPrecisionGate(input: {
           bestTxHash: track.bestTxHash,
           status: "INCONCLUSIVE",
           passed: false,
+          candidateTxCount: txCandidates.length,
+          ...(frozenSkips ? { skipCounts: frozenSkips } : {}),
+          ...(primarySkip ? { primarySkipReason: primarySkip } : {}),
         });
       }
     }
@@ -659,8 +714,10 @@ export async function runRule43CausalPrecisionGate(input: {
     if (input.log) {
       for (const o of jobOutcomes) {
         const pctStr = o.changeRatio === null ? "n/a" : `${(o.changeRatio * 100).toFixed(1)}%`;
+        const diagStr = formatRule43SkipCounts(o.skipCounts);
+        const diagPart = diagStr.length > 0 && o.status !== "PASS" ? ` diag=${diagStr}` : "";
         input.log(
-          `[accept/gate4.3] ${o.selector} contract=${o.contractAddress} pools=${o.totalPhysicalPools} changed=${o.changedPools}/${o.evaluatedPools} (${pctStr}) txs=${o.sampledTxCount} status=${o.status} tx=${o.bestTxHash?.slice(0, 14) ?? "n/a"}`,
+          `[accept/gate4.3] ${o.selector} contract=${o.contractAddress} pools=${o.totalPhysicalPools} changed=${o.changedPools}/${o.evaluatedPools} (${pctStr}) txs=${o.sampledTxCount} status=${o.status}${diagPart} tx=${o.bestTxHash?.slice(0, 14) ?? "n/a"}`,
         );
       }
     }
@@ -693,8 +750,24 @@ export async function runRule43CausalPrecisionGate(input: {
   return Object.freeze(outcomes);
 }
 
+export {
+  classifyMergedRule43TxGroup,
+  mergeRawLogsByTransaction,
+  resolveSharedRule43CandidateTxs,
+  resolveSharedRule43CandidateTxsWithDiagnostics,
+  type MergedTxObservationGroup,
+  type Rule43CandidateSamplingInput,
+  type Rule43CandidateSamplingResult,
+  type Rule43ExternalContractFactHint,
+  type Rule43SamplerObservation,
+  type Rule43SamplerStopReason,
+  type Rule43TxWakeTier,
+} from "./witness-replay/rule43-candidate-sampler.js";
+
 /**
  * Production RPC Rule 4.3 executor:
+ *   - Reuses Live's exact per-family isolated Touch module (`buildSqlPoolLegResolverFromActivity` +
+ *     `resolveFamilyPoolLogScopesMap`) instead of re-assembling separate index/scope rules;
  *   - Reuses Gate 3's `WitnessSourceStore`, `selectWitnessCandidates`, and `NodeInputFunding`;
  *   - Runs same-block, same-timestamp `Pre-tx_k` vs `Post-tx_k` `BatchProbe` via `eth_simulateV1`
  *     anchored at `parentBlockHash (B-1)` so zero 12-second interest drift can contaminate causal scoring.
@@ -705,11 +778,12 @@ export function createRpcRule43CausalProbers(input: {
   readonly fetchReceipt: (txHash: string) => Promise<any>;
   readonly fetchFullBlockByNumber: (blockNumber: number) => Promise<any>;
   readonly anchorBlock: number;
+  readonly windowFromBlock?: number;
   readonly activeEdges: readonly SqlPriceEdge[];
   readonly edgeProgramKeyByEdgeId: ReadonlyMap<string, string | undefined>;
   readonly primaryPoolActivity: ReadonlyMap<string, PoolActivityRule>;
   readonly runtimeExtraPoolTouches?: ReadonlyMap<string, readonly SqlExtraPoolTouch[]>;
-  readonly poolLogScopes: PoolLogScopes;
+  readonly poolLogScopes?: PoolLogScopes;
   readonly selectorDefinitions: ReadonlyMap<string, SelectorNativeExecutionDefinition>;
   readonly continuation: OfflineContinuationSnapshot;
   readonly externalContractFacts: ReadonlyMap<string, ExternalContractLogFact>;
@@ -745,6 +819,59 @@ export function createRpcRule43CausalProbers(input: {
   const runLimited = <T>(fn: () => Promise<T>): Promise<T> =>
     input.runWithLimiter ? input.runWithLimiter(fn) : fn();
 
+  // Reuse Live's exact per-family isolated Touch resolver builder (zero re-assembled custom scopes!).
+  const { poolLogScopes: resolvedScopes, familyPoolLogScopes } = resolveFamilyPoolLogScopesMap({
+    edges: input.activeEdges,
+    poolLogScopes: input.poolLogScopes,
+    selectorDefinitionsOverride: input.selectorDefinitions,
+  });
+  const livePrimaryObserver = buildSqlPoolLegResolverFromActivity({
+    edges: input.activeEdges,
+    primaryPoolActivity: input.primaryPoolActivity,
+    extraPoolTouches: undefined,
+    poolLogScopes: resolvedScopes,
+    familyPoolLogScopes,
+  }).observePrimary;
+
+  const contractExtraObserverCache = new Map<string, (obs: BlockTouchedObservation) => ObservedPoolLegRefresh>();
+  const getLiveContractExtraObserver = (
+    target: Rule43CausalContractTarget,
+  ): ((obs: BlockTouchedObservation) => ObservedPoolLegRefresh) => {
+    const cLower = target.contractAddress.toLowerCase();
+    const cached = contractExtraObserverCache.get(cLower);
+    if (cached) return cached;
+    const targetEdges: SqlPriceEdge[] = [];
+    const seenEdge = new Set<string>();
+    const cOnlyExtras = new Map<string, SqlExtraPoolTouch[]>();
+    for (const slice of target.families) {
+      for (const edge of slice.boundEdges) {
+        const id = edge.candidateInstanceKey;
+        if (!seenEdge.has(id)) {
+          seenEdge.add(id);
+          targetEdges.push(edge);
+        }
+        const extras = (input.runtimeExtraPoolTouches?.get(id) ?? []).filter(
+          (ex) =>
+            ex.poolAddress.toLowerCase() === cLower &&
+            ex.poolId == null &&
+            !ex.activity?.on.includes("asset-scoped-pool"),
+        );
+        if (extras.length > 0) {
+          cOnlyExtras.set(id, extras);
+        }
+      }
+    }
+    const { observeExtra } = buildSqlPoolLegResolverFromActivity({
+      edges: targetEdges,
+      primaryPoolActivity: new Map(),
+      extraPoolTouches: cOnlyExtras,
+      poolLogScopes: resolvedScopes,
+      familyPoolLogScopes,
+    });
+    contractExtraObserverCache.set(cLower, observeExtra);
+    return observeExtra;
+  };
+
   const getFullBlockCached = (blockNumber: number): Promise<any> => {
     let p = blockCache.get(blockNumber);
     if (!p) {
@@ -772,58 +899,38 @@ export function createRpcRule43CausalProbers(input: {
   };
 
   const resolveCandidateTxs: Rule43CandidateTxResolverFn = async ({ target }) => {
-    let pool = [...target.candidateTxHashes];
-    const extFact = input.externalContractFacts.get(target.contractAddress);
-    if (pool.length === 0 && (extFact?.logCount ?? 0) > 0 && input.anchorBlock > 0) {
-      // Fallback 1-call `eth_getLogs` for STATICCALL-only contracts whose sampleTxHashes weren't in cache.
-      for (const span of [2_000, 500]) {
-        const fromBlock = Math.max(1, input.anchorBlock - span);
-        try {
-          const logs = (await runLimited(() =>
-            input.rpcSend("eth_getLogs", [
-              {
-                address: target.contractAddress,
-                fromBlock: `0x${fromBlock.toString(16)}`,
-                toBlock: `0x${input.anchorBlock.toString(16)}`,
-              },
-            ]),
-          )) as readonly { readonly transactionHash?: string }[] | null;
-          if (Array.isArray(logs) && logs.length > 0) {
-            const seen = new Set<string>();
-            for (let i = logs.length - 1; i >= 0 && seen.size < 8; i--) {
-              const h = logs[i]?.transactionHash?.toLowerCase();
-              if (h && /^0x[0-9a-f]{64}$/.test(h) && !seen.has(h)) {
-                seen.add(h);
-                pool.push(h);
-              }
-            }
-            break;
-          }
-        } catch (err) {
-          if (input.isRateLimitError(err)) throw err;
-        }
-      }
-    }
-    if (pool.length === 0) return [];
-    const recentPool = pool.slice(0, 16);
-    return selectWitnessCandidates({
-      candidates: recentPool,
-      getTxHash: (h) => h,
-      getStableId: (h) => h,
+    const observeExtra = getLiveContractExtraObserver(target);
+    const maxCandidates = Math.min(24, Math.max(8, target.families.length * 4));
+    return resolveSharedRule43CandidateTxs({
+      contractAddress: target.contractAddress,
+      seedTxHashes: target.candidateTxHashes,
+      wakingSeedTxHashes: target.wakingCandidateTxHashes,
+      externalContractFact: input.externalContractFacts.get(target.contractAddress),
+      anchorBlock: input.anchorBlock,
+      windowFromBlock: input.windowFromBlock,
+      rpcSend: input.rpcSend,
       sourceStore: input.sourceStore,
       txIndexCache: input.txIndexCache,
       lookupTxIndices: input.lookupTxIndices,
       isRateLimitError: input.isRateLimitError,
-      poolSize: 16,
-      maxCandidates: 8,
+      runLimited,
+      wouldWakeObservation: (obs) => observeExtra(obs).legIds.length > 0,
+      poolSize: Math.max(24, maxCandidates * 2),
+      maxCandidates,
     });
   };
 
   const probeTx: Rule43ContractTxProbeFn = async ({ target, pendingFamilies, txHash }) => {
-    const emptyRes = (reason: string): Rule43TxProbeResult => ({
+    const emptyRes = (
+      reason: string,
+      skipCategory: Rule43SkipCategory,
+      skipCategoryBySelector?: ReadonlyMap<string, Rule43SkipCategory>,
+    ): Rule43TxProbeResult => ({
       validTx: false,
       txHash,
       reason,
+      skipCategory,
+      ...(skipCategoryBySelector ? { skipCategoryBySelector } : {}),
       outcomesBySelector: new Map(),
     });
 
@@ -835,82 +942,42 @@ export function createRpcRule43CausalProbers(input: {
         fetchReceipt: input.fetchReceipt,
       }),
     );
-    if (!loaded.ok) return emptyRes(loaded.reason);
+    if (!loaded.ok) return emptyRes(loaded.reason, "fetch_failed");
     const { tx, receipt } = loaded;
     const cLower = target.contractAddress.toLowerCase();
     const contractLogs = receipt.logs.filter((l) => l.address.toLowerCase() === cLower);
     const contractIsTxTo = tx.to?.toLowerCase() === cLower;
     if (!contractIsTxTo && contractLogs.length === 0) {
-      return emptyRes("contract not touched in tx_k receipt");
+      return emptyRes("contract not touched in tx_k receipt", "suppressed");
     }
 
-    // Live-parity wake filter: evaluate `tx_k` through the exact production `observePoolLegRefresh`
-    // (`poolLogScopes` + `isNonPriceErc20EmitterLog`) for `cLower`'s bindings. If Live itself suppresses
-    // every log emitted by `cLower` in `tx_k` (e.g. peer-to-peer ERC-20 Transfer/Approval or a registered
-    // non-price routine event returning `[]`), `tx_k` causes 0 wakes in Live and must be skipped.
-    const cBindings: PoolLegBinding[] = [];
-    for (const slice of pendingFamilies) {
-      for (const edge of slice.boundEdges) {
-        const extras = input.runtimeExtraPoolTouches?.get(edge.candidateInstanceKey) ?? [];
-        const matchingExtra = extras.find(
-          (ex) =>
-            ex.poolAddress.toLowerCase() === cLower &&
-            ex.poolId == null &&
-            !ex.activity?.on.includes("asset-scoped-pool"),
-        );
-        cBindings.push({
-          legId: edge.candidateInstanceKey,
-          stateKey: edge.candidateInstanceKey,
-          poolAddress: cLower,
-          poolId: null,
-          poolNamespace: null,
-          activity: matchingExtra?.activity ?? { on: ["call-target", "log-emitter"], assets: [] },
-        });
-      }
-    }
-    const cRefreshIndex = new PoolLegRefreshIndex(cBindings);
+    // Live-parity wake filter via Live's exact per-family isolated `buildSqlPoolLegResolverFromActivity`:
+    // evaluates `tx_k` against each family's own `touched.json` rules and exact `runtimeExtraPoolTouches`.
+    const observeExtra = getLiveContractExtraObserver(target);
     const txHashLower = txHash.toLowerCase();
     const wokenByContractEdgeIds = new Set<string>();
     if (contractIsTxTo) {
-      const hit = observePoolLegRefresh(
-        cRefreshIndex,
-        { kind: "call", target: cLower, data: typeof tx.data === "string" ? tx.data : "0x", transactionHash: txHashLower },
-        input.poolLogScopes,
-      );
+      const hit = observeExtra({
+        kind: "call",
+        target: cLower,
+        data: typeof tx.data === "string" ? tx.data : "0x",
+        transactionHash: txHashLower,
+      });
       for (const id of hit.legIds) wokenByContractEdgeIds.add(id);
     }
     for (const l of contractLogs) {
-      const hit = observePoolLegRefresh(
-        cRefreshIndex,
-        {
-          kind: "log",
-          address: cLower,
-          topics: l.topics.map((t) => t.toLowerCase()),
-          data: l.data,
-        },
-        input.poolLogScopes,
-      );
+      const hit = observeExtra({
+        kind: "log",
+        address: cLower,
+        topics: l.topics.map((t) => t.toLowerCase()),
+        data: l.data,
+        transactionHash: txHashLower,
+      });
       for (const id of hit.legIds) wokenByContractEdgeIds.add(id);
     }
     if (wokenByContractEdgeIds.size === 0) {
-      return emptyRes("tx_k did not wake any bound edges under live observePoolLegRefresh");
+      return emptyRes("tx_k did not wake any bound edges under live Touch module", "suppressed");
     }
-
-    const blk = await getFullBlockCached(receipt.blockNumber);
-    if (!blk || typeof blk.parentHash !== "string" || !/^0x[0-9a-f]{64}$/i.test(blk.parentHash)) {
-      return emptyRes("missing full block header");
-    }
-    const rawTxs = Array.isArray(blk.transactions) ? (blk.transactions as readonly Record<string, any>[]) : [];
-    const k = rawTxs.findIndex((t) => typeof t?.hash === "string" && t.hash.toLowerCase() === txHash.toLowerCase());
-    if (k < 0) return emptyRes("tx_k not found in full block transactions");
-
-    const parentBlockHash = blk.parentHash.toLowerCase();
-    const blockNumber = receipt.blockNumber;
-    const blockTs = typeof blk.timestamp === "string" ? Number(BigInt(blk.timestamp)) : Number(blk.timestamp ?? 0);
-    const baseFeeHex =
-      typeof blk.baseFeePerGas === "string" && /^0x[0-9a-f]+$/i.test(blk.baseFeePerGas)
-        ? blk.baseFeePerGas
-        : `0x${(1_000_000_000).toString(16)}`;
 
     const directHitPoolKeys = extractTxDirectHitPoolKeys({
       receiptLogs: receipt.logs.map((l) => ({
@@ -922,20 +989,30 @@ export function createRpcRule43CausalProbers(input: {
       excludedContractAddress: cLower,
       activeEdges: input.activeEdges,
       primaryPoolActivity: input.primaryPoolActivity,
-      poolLogScopes: input.poolLogScopes,
+      poolLogScopes: resolvedScopes,
+      familyPoolLogScopes,
+      observePrimary: livePrimaryObserver,
     });
 
+    const skipBySelector = new Map<string, Rule43SkipCategory>();
     const sampledBySelector = new Map<string, readonly SqlPriceEdge[]>();
     const uniqueEdges: SqlPriceEdge[] = [];
     const seenEdgeIds = new Set<string>();
     for (const slice of pendingFamilies) {
       const wokenSliceEdges = slice.boundEdges.filter((e) => wokenByContractEdgeIds.has(e.candidateInstanceKey));
+      if (wokenSliceEdges.length === 0) {
+        skipBySelector.set(slice.selector, "suppressed");
+        continue;
+      }
       const sampled = sampleIndirectEdgesForRule43(
         wokenSliceEdges,
         directHitPoolKeys,
         RULE43_MAX_SAMPLED_POOLS_PER_FAMILY,
       );
-      if (sampled.length === 0) continue;
+      if (sampled.length === 0) {
+        skipBySelector.set(slice.selector, "no_indirect_pools");
+        continue;
+      }
       sampledBySelector.set(slice.selector, sampled);
       for (const e of sampled) {
         if (!seenEdgeIds.has(e.candidateInstanceKey)) {
@@ -945,8 +1022,29 @@ export function createRpcRule43CausalProbers(input: {
       }
     }
     if (uniqueEdges.length === 0) {
-      return emptyRes("no indirect pools remaining after excluding tx_k direct hits");
+      const anyNoIndirect = [...skipBySelector.values()].includes("no_indirect_pools");
+      return emptyRes(
+        "no indirect pools remaining after excluding tx_k direct hits",
+        anyNoIndirect ? "no_indirect_pools" : "suppressed",
+        skipBySelector,
+      );
     }
+
+    const blk = await getFullBlockCached(receipt.blockNumber);
+    if (!blk || typeof blk.parentHash !== "string" || !/^0x[0-9a-f]{64}$/i.test(blk.parentHash)) {
+      return emptyRes("missing full block header", "fetch_failed");
+    }
+    const rawTxs = Array.isArray(blk.transactions) ? (blk.transactions as readonly Record<string, any>[]) : [];
+    const k = rawTxs.findIndex((t) => typeof t?.hash === "string" && t.hash.toLowerCase() === txHashLower);
+    if (k < 0) return emptyRes("tx_k not found in full block transactions", "fetch_failed");
+
+    const parentBlockHash = blk.parentHash.toLowerCase();
+    const blockNumber = receipt.blockNumber;
+    const blockTs = typeof blk.timestamp === "string" ? Number(BigInt(blk.timestamp)) : Number(blk.timestamp ?? 0);
+    const baseFeeHex =
+      typeof blk.baseFeePerGas === "string" && /^0x[0-9a-f]+$/i.test(blk.baseFeePerGas)
+        ? blk.baseFeePerGas
+        : `0x${(1_000_000_000).toString(16)}`;
 
     const preSource: CanonicalSource = {
       number: blockNumber - 1,
@@ -977,6 +1075,7 @@ export function createRpcRule43CausalProbers(input: {
             source: preSource,
             executor: input.executor,
             transactionOrigin: input.transactionOrigin,
+            purpose: "quote-probe",
             ...(programKey ? { programKey } : {}),
             sourceIdentity,
             ignoreBindingCache: true,
@@ -1007,8 +1106,13 @@ export function createRpcRule43CausalProbers(input: {
       }),
     );
 
+    for (const [sel, sampled] of sampledBySelector.entries()) {
+      if (!sampled.some((e) => compiledByEdgeId.has(e.candidateInstanceKey))) {
+        skipBySelector.set(sel, "compile_failed");
+      }
+    }
     if (compiledByEdgeId.size === 0) {
-      return emptyRes("0 sampled indirect edges compiled at parent block B-1");
+      return emptyRes("0 sampled indirect edges compiled at parent block B-1", "compile_failed", skipBySelector);
     }
 
     // Prepare ERC-20 funding storage overrides anchored strictly at parentBlockHash (B-1).
@@ -1034,12 +1138,19 @@ export function createRpcRule43CausalProbers(input: {
     );
 
     const runnableItems: Rule43BatchProbeItem[] = [];
-    for (const entry of compiledByEdgeId.values()) {
+    const runnableEdgeIds = new Set<string>();
+    for (const [edgeId, entry] of compiledByEdgeId.entries()) {
       if (entry.tokenInLower !== ZeroAddress && failedTokens.has(entry.tokenInLower)) continue;
       runnableItems.push(entry.item);
+      runnableEdgeIds.add(edgeId);
+    }
+    for (const [sel, sampled] of sampledBySelector.entries()) {
+      if (!skipBySelector.has(sel) && !sampled.some((e) => runnableEdgeIds.has(e.candidateInstanceKey))) {
+        skipBySelector.set(sel, "funding_failed");
+      }
     }
     if (runnableItems.length === 0) {
-      return emptyRes("0 sampled indirect edges fundable at parent block B-1");
+      return emptyRes("0 sampled indirect edges fundable at parent block B-1", "funding_failed", skipBySelector);
     }
 
     const prefixCallsPre = rawTxs.slice(0, k).map((t) => blockTxObjectToEthSimulateCall(t, baseFeeHex));
@@ -1116,13 +1227,13 @@ export function createRpcRule43CausalProbers(input: {
       ]);
     } catch (err) {
       if (input.isRateLimitError(err)) throw err;
-      return emptyRes(`eth_simulateV1 error: ${err instanceof Error ? err.message : String(err)}`);
+      return emptyRes(`eth_simulateV1 error: ${err instanceof Error ? err.message : String(err)}`, "sim_failed", skipBySelector);
     }
 
     const preSimCalls = preSim?.[0]?.calls ?? [];
     const postSimCalls = postSim?.[0]?.calls ?? [];
     if (postSimCalls[prefixCallsPre.length]?.status !== "0x1") {
-      return emptyRes("tx_k reverted during eth_simulateV1 prefix replay");
+      return emptyRes("tx_k reverted during eth_simulateV1 prefix replay", "sim_failed", skipBySelector);
     }
 
     const preOutcomeByEdgeId = new Map<string, Rule43ProbeOutcome>();
@@ -1150,6 +1261,7 @@ export function createRpcRule43CausalProbers(input: {
       { readonly pre: readonly Rule43ProbeOutcome[]; readonly post: readonly Rule43ProbeOutcome[] }
     >();
     for (const [sel, sampled] of sampledBySelector.entries()) {
+      if (skipBySelector.has(sel)) continue;
       const preList: Rule43ProbeOutcome[] = [];
       const postList: Rule43ProbeOutcome[] = [];
       for (const e of sampled) {
@@ -1162,6 +1274,7 @@ export function createRpcRule43CausalProbers(input: {
     return {
       validTx: true,
       txHash,
+      ...(skipBySelector.size > 0 ? { skipCategoryBySelector: skipBySelector } : {}),
       outcomesBySelector,
     };
   };

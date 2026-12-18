@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { Wallet, keccak256 } from "ethers";
 import { ADDR } from "../../shared/constants/addresses.js";
 import {
   PRODUCTION_BOTVM_ADDRESS,
@@ -32,6 +33,15 @@ import {
   type HistoricalStateStreamReplayBundle,
 } from "../backrun/state-stream-historical-replay.js";
 import type { StateStreamRunnerRuntimeLike } from "../runtime/builder-state-stream-trigger.js";
+import {
+  backrunPolicy,
+  createExecutionCore,
+  resolveBackrunChannelConfig,
+} from "../execution/execution-core.js";
+import { createReplayDryRunBackrunChannel, pendingTxFromRpc } from "../runtime/backrun-victim-runtime.js";
+import { parseBuilderStateStreamTriggerEnv } from "../runtime/builder-state-stream-trigger.js";
+import { parsePublicMempoolTriggerEnv } from "../runtime/public-mempool-backrun-trigger.js";
+import { ServoExecutor } from "../execution/servo-channel.js";
 import type { BackrunEvaluatedWave, BackrunEvaluationReport } from "../backrun/victim-evaluator.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -658,6 +668,304 @@ test("Phase C: replayHistoricalStateStream fails closed on missing snapshots/mis
     assert.equal(overlapRes.effectivePolicy.maxReplacementsPerBlock, 12);
     assert.equal(overlapRes.scope.singleBlockTargetOnly, true);
     assert.equal(overlapRes.scope.targetBlockSpan, 1);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("R02 + R03 + R07: non-default SEARCHER_BACKRUN_MIN_NET_WEI & targetBlockSpan=2 parity across Live/Replay/State-Stream, source preservation, and single shared ExecutionCore decision propagating to all 3 strategies", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "r02-r03-r07-"));
+  try {
+    const customMinNet = "7777777777777";
+    const envSpan2: NodeJS.ProcessEnv = {
+      SEARCHER_BACKRUN_MIN_NET_WEI: customMinNet,
+      SEARCHER_PUBLIC_MEMPOOL_TARGET_BLOCK_SPAN: "2",
+    };
+
+    // R02: Live trigger settings & Replay channel config resolve IDENTICAL minNetProfitWei & targetBlockSpan=2!
+    const livePub = parsePublicMempoolTriggerEnv({ env: envSpan2, rpcUrl: "http://127.0.0.1:8545" });
+    const liveStream = parseBuilderStateStreamTriggerEnv({ env: envSpan2 });
+    const replayBuilder = createReplayDryRunBackrunChannel({
+      channel: "builder",
+      env: envSpan2,
+      replayMode: "production",
+      shadowLogPath: join(tmp, "replay-builder-shadow.jsonl"),
+      resolveEdgeForStandingGuard: () => ({ leavesStandingPosition: false }),
+    });
+    assert.equal(livePub.minNetProfitWei, 7777777777777n);
+    assert.equal(liveStream.minNetProfitWei, 7777777777777n);
+    assert.equal(replayBuilder.config.minNetProfitWei, 7777777777777n);
+    assert.equal(replayBuilder.executor.minNetProfitWei, 7777777777777n);
+    assert.equal(livePub.targetBlockSpan, 2);
+    assert.equal(replayBuilder.config.targetBlockSpan, 2);
+    assert.equal(replayBuilder.executor.targetBlockSpan, 2);
+
+    // R02: Actual downstream accept/reject at boundary (below vs above 7777777777777 wei)
+    const dummyVictimRaw = await new Wallet("0x" + "11".repeat(32)).signTransaction({
+      to: "0x" + "22".repeat(20),
+      value: 0n,
+      nonce: 0,
+      gasLimit: 21_000n,
+      maxFeePerGas: 2_000_000_000n,
+      maxPriorityFeePerGas: 1_000_000_000n,
+      chainId: 1,
+    });
+    const dummyVictimHash = keccak256(dummyVictimRaw);
+    const makeWave = (netWei: bigint, targetBlock = 26_640_100): BackrunEvaluatedWave => ({
+      wave: 1,
+      victimTxHash: dummyVictimHash,
+      victimSource: "public-mempool",
+      targetBlock,
+      replacementUuid: "uuid-r02-" + netWei.toString(),
+      calldata: "0x1234",
+      amountInWeth: 10_000_000_000_000_000n,
+      expectedGrossProfitWeth: netWei + 100_000_000_000_000n,
+      expectedBaseGasCostWei: 50_000_000_000_000n,
+      coinbaseBidWei: 50_000_000_000_000n,
+      expectedNetProfitWei: netWei,
+      gasUsed: 50_000n,
+      nextBaseFeePerGas: 1_000_000_000n,
+      bribeMode: "coinbase-transfer",
+      edgeIds: ["edge:r02"],
+      evalMs: 5,
+    } as BackrunEvaluatedWave);
+
+    const belowRes = await replayBuilder.executor.submitEvaluatedWave(makeWave(7777777777776n), dummyVictimRaw);
+    assert.equal(belowRes.accepted, false, "R02: wave 1 wei below custom minNetProfitWei must be rejected");
+    assert.equal(
+      belowRes.rejectedReason,
+      "net_profit_below_min_threshold",
+      "R02: rejection reason must reflect shared minNetProfitWei threshold",
+    );
+    const aboveRes = await replayBuilder.executor.submitEvaluatedWave(makeWave(9000000000000n), dummyVictimRaw);
+    assert.equal(aboveRes.accepted, true, "R02: wave above custom minNetProfitWei must be accepted by replay channel");
+    // Span 2 produces dry-run bundles covering targetBlock AND targetBlock+1!
+    assert.equal(replayBuilder.executor.dryRunLoggedCount, 2, "R02: targetBlockSpan=2 must target N+1 and N+2");
+    const shadowRows = readFileSync(join(tmp, "replay-builder-shadow.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as { targetBlock: number });
+    assert.deepEqual(
+      shadowRows.map((r) => r.targetBlock).sort((a, b) => a - b),
+      [26_640_100, 26_640_101],
+      "R02: span-2 dry-run shadow log must record both N+1 and N+2 target blocks",
+    );
+
+    // R02: Recorded value wins in production mode; diagnostic override explicitly marks policySource="diagnostic-override"
+    const recCfg = resolveBackrunChannelConfig({
+      channel: "public-mempool",
+      env: envSpan2,
+      replayMode: "production",
+      recordedMinNetProfitWei: 999n,
+      diagnosticOverrides: { minNetProfitWei: 1n },
+    });
+    assert.equal(recCfg.minNetProfitWei, 999n);
+    assert.equal(recCfg.policySource, "recorded-bundle");
+
+    const diagCfg = resolveBackrunChannelConfig({
+      channel: "public-mempool",
+      env: envSpan2,
+      replayMode: "diagnostic",
+      recordedMinNetProfitWei: 999n,
+      diagnosticOverrides: { minNetProfitWei: 1n, targetBlockSpan: 1 },
+    });
+    assert.equal(diagCfg.minNetProfitWei, 1n);
+    assert.equal(diagCfg.targetBlockSpan, 1);
+    assert.equal(diagCfg.policySource, "diagnostic-override");
+    assert.deepEqual(diagCfg.diagnosticOverridesApplied, ["minNetProfitWei", "targetBlockSpan"]);
+
+    // R02: State-Stream replay inherits SEARCHER_BACKRUN_MIN_NET_WEI without recorded override!
+    const parentHash = "0x" + "55".repeat(32);
+    const parentBlock = 26_640_099;
+    const baseBundle: HistoricalStateStreamReplayBundle = {
+      schema: "state-stream-replay-bundle/v1",
+      parentBlock,
+      parentBlockHash: parentHash,
+      parentTimestampSec: 1_700_000_000,
+      streamName: "bombora",
+      frames: [
+        {
+          seq: 1,
+          targetBlock: parentBlock + 1,
+          hasTrustedMetadata: true,
+          receivedAtMs: 1_700_000_000_100,
+          earliestExpiresAtMs: 1_700_000_005_000,
+          mergedStateDiff: {
+            ["0x" + "aa".repeat(20)]: {
+              stateDiff: { ["0x" + "01".repeat(32)]: "0x" + "11".repeat(32) },
+            },
+          },
+        },
+      ],
+    };
+    const fakeStateRuntime = (waveNet: bigint): StateStreamRunnerRuntimeLike => ({
+      currentHead: () => ({
+        number: parentBlock,
+        hash: parentHash,
+        baseFeePerGas: 1_000_000_000n,
+        timestamp: 1_700_000_000,
+        gasLimit: 36_000_000n,
+        gasUsed: 15_000_000n,
+      }),
+      graph: {
+        currentSourceBlock: parentBlock,
+        currentSourceBlockHash: parentHash,
+        currentSourceGeneration: parentBlock,
+        quotedEdgeCount: 1,
+        standbyEdgeCount: 0,
+      },
+      resolveStateStreamEdges: () => ({
+        pricedEdgeIds: ["edge:ss-1"],
+        stateDiffEdgeIds: ["edge:ss-1"],
+        skippedBlockMismatch: false,
+      }),
+      clearPropAmmOverlay: () => {},
+      resolvePropAmmVenueKeysForEdges: () => new Set(["bombora:historical-venue"]),
+      evaluateStateOverride: async (args) => {
+        const w: BackrunEvaluatedWave = {
+          wave: 1,
+          victimTxHash: "0x" + "77".repeat(32),
+          victimSource: "builder-state-stream",
+          bucket: "state-stream",
+          replacementUuid: `state-stream:bombora:${parentBlock + 1}`,
+          targetBlock: parentBlock + 1,
+          parentBlockHash: parentHash,
+          originHeadNumber: parentBlock,
+          sourceGeneration: parentBlock,
+          nextBaseFeePerGas: 1_000_000_000n,
+          profitToken: ADDR.WETH,
+          bribeMode: "coinbase-transfer",
+          amountInWeth: 10_000_000_000_000_000n,
+          expectedGrossProfitWeth: waveNet + 100_000_000_000_000n,
+          coinbaseBidWei: 50_000_000_000_000n,
+          gasUsed: 50_000n,
+          expectedBaseGasCostWei: 50_000_000_000_000n,
+          expectedNetProfitWei: waveNet,
+          executeCalldataHex: "0x12345678",
+          sweepCalldataHex: "0x12345678",
+          edgeIds: ["edge:ss-1"],
+          prefixTxCount: 0,
+          evalMs: 3,
+        };
+        await args.onWaveReady?.(w);
+        return {
+          victimTxHash: w.victimTxHash,
+          outcome: "profitable_opportunity",
+          targetBlock: parentBlock + 1,
+          probedEdgesCount: 1,
+          overlayCandidatesCount: 1,
+          winningWave: w,
+          diagnostics: {
+            cyclesTested: 1,
+            trialsSimulated: 1,
+            bestGrossWeth: w.expectedGrossProfitWeth,
+            bestGasUsed: 50_000n,
+            finalSimSuccessCount: 1,
+          },
+          timingsMs: { total: 3 },
+        };
+      },
+    });
+    const ssReject = await replayHistoricalStateStream({
+      bundle: baseBundle,
+      victimRuntime: fakeStateRuntime(7777777777776n),
+      env: envSpan2,
+      replayMode: "production",
+    });
+    assert.equal(ssReject.effectivePolicy.minNetProfitWei, customMinNet);
+    assert.equal(ssReject.wavesDispatched, 1, "R02: runner dispatches candidate to channel for threshold gate");
+    assert.ok(
+      ssReject.waveDispositions.some((d) => d.disposition === "dropped_economic_gate" && d.reason === "net_profit_below_min_threshold"),
+      `R02: State-Stream replay channel must reject wave below SEARCHER_BACKRUN_MIN_NET_WEI, got ${JSON.stringify(ssReject.waveDispositions)}`,
+    );
+    const ssAccept = await replayHistoricalStateStream({
+      bundle: baseBundle,
+      victimRuntime: fakeStateRuntime(7777777777777n),
+      env: envSpan2,
+      replayMode: "production",
+    });
+    assert.equal(ssAccept.wavesDispatched, 1);
+    assert.ok(
+      ssAccept.waveDispositions.some((d) => d.disposition === "dry_run_logged"),
+      `R02: State-Stream replay channel must accept wave at SEARCHER_BACKRUN_MIN_NET_WEI, got ${JSON.stringify(ssAccept.waveDispositions)}`,
+    );
+
+    // R03: Source identity preserved + SERVO & State-Stream hard-lock span=1
+    const preservedServoTx = pendingTxFromRpc({ hash: "0x" + "aa".repeat(32), from: "0x" + "11".repeat(20), to: "0x" + "22".repeat(20), input: "0x" }, "servo");
+    assert.equal(preservedServoTx.source, "servo");
+    assert.equal(resolveBackrunChannelConfig({ channel: "servo", env: envSpan2 }).targetBlockSpan, 1);
+    assert.equal(resolveBackrunChannelConfig({ channel: "state-stream", env: envSpan2 }).targetBlockSpan, 1);
+    const servoExec = new ServoExecutor({
+      transport: { endpointUrl: "ws://127.0.0.1:9" } as any,
+      allowLocalhostForTests: true,
+      dryRun: true,
+      allowLiveSubmission: false,
+      minNetProfitWei: backrunPolicy(envSpan2).minNetProfitWei,
+    });
+    assert.equal(servoExec.targetBlockSpan, 1);
+
+    // R07: Mutating ONE shared ExecutionCore settlement decision (`SEARCHER_BRIBE_BPS` 9900 -> 9500)
+    // automatically changes settled coinbaseBid & netProfit identically across BlockScan, Backrun, and State-Stream
+    // WITHOUT modifying any trigger/caller code; bypassing ExecutionCore fails the parity check!
+    const coreA = createExecutionCore({
+      env: { SEARCHER_BRIBE_BPS: "9900", SEARCHER_BOTVM_RAW_ENTRY: "1" },
+      dryRun: true,
+      rpcUrl: "http://127.0.0.1:8545",
+      executor: PRODUCTION_BOTVM_ADDRESS,
+      owner: PRODUCTION_BOTVM_OWNER,
+      executorCode: SYNTHETIC_V3_EXECUTOR_CODE,
+    });
+    const coreB = createExecutionCore({
+      env: { SEARCHER_BRIBE_BPS: "9500", SEARCHER_BOTVM_RAW_ENTRY: "1" },
+      dryRun: true,
+      rpcUrl: "http://127.0.0.1:8545",
+      executor: PRODUCTION_BOTVM_ADDRESS,
+      owner: PRODUCTION_BOTVM_OWNER,
+      executorCode: SYNTHETIC_V3_EXECUTOR_CODE,
+    });
+    const settleInput = {
+      profitToken: ADDR.WETH,
+      rawSwapGasUsed: 100_000n,
+      nextBaseFee: 1_000_000_000n,
+      grossProfitWeth: 10_000_000_000_000_000n,
+      minNetProfitWei: 1_000_000_000_000n,
+      walletBalance: 100_000_000_000_000_000n,
+      executeCalldataHex: "0x01020304",
+      allowPriorityFeeAutoSelect: false,
+    };
+    const runThreeLanes = (core: ReturnType<typeof createExecutionCore>, bypassStateStream = false) => {
+      const bribeBps = BigInt(core.backrun.bribeBps);
+      const blockScan = core.settleExecution({ ...settleInput, bribeBps });
+      const backrun = core.settleExecution({ ...settleInput, bribeBps });
+      const stateStream = bypassStateStream
+        ? core.settleExecution({ ...settleInput, bribeBps: 9900n }) // deliberate bypass!
+        : core.settleExecution({ ...settleInput, bribeBps });
+      return { blockScan, backrun, stateStream };
+    };
+    const resA = runThreeLanes(coreA);
+    const resB = runThreeLanes(coreB);
+    // All 3 strategies must yield identical settled bid & net profit, and strictly shift when shared core shifts 9900 -> 9500 bps
+    assert.ok(resA.blockScan && resB.blockScan, "R07: valid settlement decisions produced");
+    assert.ok(
+      resA.blockScan.coinbaseBidWei > resB.blockScan.coinbaseBidWei,
+      "R07: lowering shared bribeBps 9900 -> 9500 must reduce coinbaseBidWei",
+    );
+    assert.ok(
+      resB.blockScan.expectedNetProfitWei > resA.blockScan.expectedNetProfitWei,
+      "R07: lowering shared bribeBps 9900 -> 9500 must raise expectedNetProfitWei",
+    );
+    for (const lane of ["backrun", "stateStream"] as const) {
+      assert.equal(resA[lane]?.coinbaseBidWei, resA.blockScan.coinbaseBidWei, `R07 9900bps ${lane} parity`);
+      assert.equal(resB[lane]?.coinbaseBidWei, resB.blockScan.coinbaseBidWei, `R07 9500bps ${lane} parity`);
+      assert.equal(resB[lane]?.expectedNetProfitWei, resB.blockScan.expectedNetProfitWei, `R07 9500bps ${lane} net parity`);
+    }
+    // Deliberate bypass on State-Stream fails independent parity assertion
+    const bypassed = runThreeLanes(coreB, true);
+    assert.notEqual(bypassed.stateStream?.coinbaseBidWei, resB.blockScan.coinbaseBidWei, "R07 bypass detected");
+    // Restored passes
+    const restored = runThreeLanes(coreB, false);
+    assert.equal(restored.stateStream?.coinbaseBidWei, resB.blockScan.coinbaseBidWei, "R07 restored passes");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

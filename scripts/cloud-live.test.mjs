@@ -171,45 +171,96 @@ test('6-strategy client routing separates human BACKRUN confirmation from MEV_BL
   assert(pammOk.commands[0].argv.join(' ').includes('--strategy backrun-pamm --pamm-overlay shadow'));
 });
 
-test('optional SERVO_API_KEY is validated and forwarded only for backrun-class strategies when present', async () => {
+test('S01/S02: original presets NEVER implicitly forward SERVO_API_KEY; explicit --orderflow-sources servo / --enable-servo validates, requires key, and rejects unsupported strategies', async () => {
   const dummyServo = '62305f56-be99-490d-abb2-6cbaf8dbef21';
-  const withServo = await runMock({
+
+  // 1. Default backrun preset NEVER reads or forwards SERVO_API_KEY even if present in .env!
+  const defaultPreset = await runMock({
     args: ['--broadcast', '--blocks', '500', '--strategy', 'backrun'],
     answer: 'START 500 BACKRUN',
     includeMevKey: true,
     mevKey: 'cd'.repeat(24),
     servoKey: dummyServo,
   });
-  assert.equal(withServo.error, undefined);
-  assert.deepEqual(JSON.parse(withServo.payloads[0]), {
+  assert.equal(defaultPreset.error, undefined);
+  assert.deepEqual(JSON.parse(defaultPreset.payloads[0]), {
     OWNER_PRIVATE_KEY: '0x' + dummyKey,
     MEV_BLOCKER_KEY: '0x' + 'cd'.repeat(24),
-    SERVO_API_KEY: dummyServo,
     confirmation: 'human-start',
   });
+  assert.equal(defaultPreset.commands[0].argv.join(' ').includes('--orderflow-sources'), false);
 
-  const badServo = await runMock({
-    args: ['--broadcast', '--blocks', '500', '--strategy', 'backrun'],
-    answer: 'START 500 BACKRUN',
-    includeMevKey: true,
-    mevKey: 'cd'.repeat(24),
-    servoKey: 'invalid-servo-key',
-  });
-  assert(badServo.error);
-  assert.equal(badServo.commands.length, 0);
-
-  for (const [strategy, answer] of [
-    ['blockscan', 'START 500'],
-    ['public-mempool', 'START 500 BACKRUN'],
-    ['state-stream', 'START 500 BACKRUN'],
-  ]) {
-    const res = await runMock({
-      args: ['--broadcast', '--blocks', '500', '--strategy', strategy],
-      answer,
-      includeMevKey: false,
+  // 2. Explicit --enable-servo or --orderflow-sources servo forwards flag + SERVO_API_KEY (never in argv!)
+  for (const extraArgs of [['--enable-servo'], ['--orderflow-sources', 'servo']]) {
+    const withServo = await runMock({
+      args: ['--broadcast', '--blocks', '500', '--strategy', 'backrun', ...extraArgs],
+      answer: 'START 500 BACKRUN',
+      includeMevKey: true,
+      mevKey: 'cd'.repeat(24),
       servoKey: dummyServo,
     });
-    assert.equal(res.error, undefined);
-    assert.equal(JSON.parse(res.payloads[0]).SERVO_API_KEY, undefined);
+    assert.equal(withServo.error, undefined);
+    assert.deepEqual(JSON.parse(withServo.payloads[0]), {
+      OWNER_PRIVATE_KEY: '0x' + dummyKey,
+      MEV_BLOCKER_KEY: '0x' + 'cd'.repeat(24),
+      SERVO_API_KEY: dummyServo,
+      confirmation: 'human-start',
+    });
+    assert(withServo.commands[0].argv.join(' ').includes('--orderflow-sources servo'));
+    assert.equal(withServo.commands[0].argv.join(' ').includes(dummyServo), false);
+  }
+
+  // 3. Enabled SERVO with missing or malformed SERVO_API_KEY rejects BEFORE SSH!
+  for (const badKey of [undefined, 'invalid-servo-key']) {
+    const res = await runMock({
+      args: ['--broadcast', '--blocks', '500', '--strategy', 'backrun', '--enable-servo'],
+      answer: 'START 500 BACKRUN',
+      includeMevKey: true,
+      mevKey: 'cd'.repeat(24),
+      servoKey: badKey,
+    });
+    assert(res.error, `expected rejection for servoKey=${String(badKey)}`);
+    assert.equal(res.commands.length, 0);
+  }
+
+  // 4. Unsupported strategy or unknown source rejects cleanly before credentials/SSH!
+  for (const badArgs of [
+    ['--check', '--strategy', 'blockscan', '--enable-servo'],
+    ['--check', '--strategy', 'public-mempool', '--orderflow-sources', 'servo'],
+    ['--check', '--strategy', 'state-stream', '--orderflow-sources', 'servo'],
+    ['--check', '--strategy', 'backrun', '--orderflow-sources', 'unknown-source'],
+  ]) {
+    const res = await runMock({ args: badArgs, envReadable: false });
+    assert(res.error, `expected rejection for args=${badArgs.join(' ')}`);
+    assert.equal(res.commands.length, 0);
+  }
+});
+
+test('S01/Mac standalone isolation: cloud-live.mjs & cloud-live-rsi.mjs load in an isolated directory with ZERO listener/ server tree', async () => {
+  const { mkdtempSync, copyFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { execFileSync } = await import('node:child_process');
+  const tmp = mkdtempSync(join(tmpdir(), 'mac-standalone-orderflow-'));
+  try {
+    const scriptsDir = dirname(new URL('./cloud-live.mjs', import.meta.url).pathname);
+    for (const file of ['orderflow-source-catalog.mjs', 'cloud-live.mjs', 'cloud-live-rsi.mjs']) {
+      copyFileSync(join(scriptsDir, file), join(tmp, file));
+    }
+    const out = execFileSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `import { parseClientArgs } from ${JSON.stringify(join(tmp, 'cloud-live.mjs'))};` +
+          `import { parseRsiArgs } from ${JSON.stringify(join(tmp, 'cloud-live-rsi.mjs'))};` +
+          `const a = parseClientArgs(['--check', '--strategy', 'backrun', '--enable-servo']);` +
+          `const b = parseRsiArgs(['--strategy', 'backrun', '--orderflow-sources', 'servo']);` +
+          `console.log(JSON.stringify({ client: a.selectedOptionalSources, rsi: b.selectedOptionalSources }));`,
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.deepEqual(JSON.parse(out.trim()), { client: ['servo'], rsi: ['servo'] });
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
   }
 });

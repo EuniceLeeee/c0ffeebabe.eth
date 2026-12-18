@@ -3,6 +3,7 @@ import type {
   AcceptanceCapabilityName,
   AcceptanceInvalidatedGate,
   AcceptanceInvalidationScope,
+  AcceptanceSelectionMode,
 } from "../listener/src/searcher/protocol-acceptance-guard-core.mjs";
 
 export interface ReleaseAcceptanceWorkSummary {
@@ -21,6 +22,12 @@ export interface ReleaseProtocolAcceptanceResult {
   readonly work: ReleaseAcceptanceWorkSummary;
   readonly readiness: {
     readonly passed: boolean;
+    readonly selectionMode: AcceptanceSelectionMode;
+    readonly violations: readonly string[];
+    readonly globalViolations: readonly string[];
+    readonly familyViolations: readonly string[];
+    readonly allowedSelectors: readonly string[];
+    readonly excludedBySelector: Readonly<Record<string, readonly string[]>>;
     readonly activeCount: number;
     readonly tableAnchorBlock: number;
     readonly ageBlocks: number;
@@ -41,6 +48,10 @@ export function ensureReleaseProtocolAcceptance(input: {
   readonly seedExportDir?: string;
   readonly seedContinuationDir?: string;
   readonly requireCapabilityFingerprints?: boolean;
+  readonly selectionMode?: AcceptanceSelectionMode;
+  readonly explicitSelectors?: readonly string[];
+  readonly disabledSelectors?: readonly string[];
+  readonly allowCredit?: boolean;
   readonly runAcceptance?: (args: {
     readonly venuesRoot: string;
     readonly acceptanceRoot: string;
@@ -52,6 +63,7 @@ export function ensureReleaseProtocolAcceptance(input: {
     readonly seedContinuationDir?: string;
     readonly environment: Readonly<Record<string, string | undefined>>;
     readonly work: ReleaseAcceptanceWorkSummary;
+    readonly acceptanceRunId?: string;
   }) => Promise<unknown>;
   readonly runCapabilityChecks?: (args: {
     readonly changedCapabilities: readonly AcceptanceCapabilityName[];

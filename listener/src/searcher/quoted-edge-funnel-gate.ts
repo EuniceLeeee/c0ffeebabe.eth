@@ -1418,7 +1418,7 @@ export async function createRpcOnChainClassifier(config: {
         }
         try {
           const payload = chunk.map((addr, idx) => ({
-            jsonrpc: "2.0",
+            jsonrpc: "2.0" as const,
             id: idx + 1,
             method: "eth_getCode",
             params: [addr, blockTagHex],
@@ -1610,6 +1610,16 @@ export async function createRpcOnChainClassifier(config: {
                 const id = req.edge.candidateInstanceKey;
                 const gEdge = graphById.get(id)!;
                 const qs = strictQuotes.sessionFor(gEdge);
+                assert.equal(
+                  qs.source.number,
+                  config.source.number,
+                  `stage B credit quote session block mismatch (${qs.source.number} !== ${config.source.number})`,
+                );
+                assert.equal(
+                  qs.source.hash.toLowerCase(),
+                  config.source.hash.toLowerCase(),
+                  `stage B credit quote session hash mismatch (${qs.source.hash} !== ${config.source.hash})`,
+                );
                 const vars = qs.executionVariantIds(gEdge);
                 if (vars.length === 0) {
                   if (req.selectorQuotedCount > 0) {
@@ -1635,7 +1645,6 @@ export async function createRpcOnChainClassifier(config: {
                       const q = await qs.issueExact({
                         edge: gEdge,
                         amountIn: probeAmt,
-                        source: config.source,
                         variantId,
                         creditDebtBps,
                         executor: execId.executor,
@@ -1713,6 +1722,7 @@ export async function createRpcOnChainClassifier(config: {
             source: config.source,
             executor: execId.executor,
             transactionOrigin: execId.transactionOrigin,
+            purpose: "quote-probe",
             ...(boundKey ? { programKey: boundKey } : {}),
           });
           if (!res.complete || res.legs.length === 0) return null;

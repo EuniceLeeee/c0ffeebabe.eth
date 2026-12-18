@@ -245,3 +245,73 @@ test('publishRsiReadyTicket verifies inactive service + launchReady --check befo
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('S01/S02 RSI parity: explicit --orderflow-sources servo forwards --orderflow-sources servo + SERVO_API_KEY via stdin only; default RSI preset never forwards SERVO_API_KEY; missing key rejects', async () => {
+  const DUMMY_SERVO = '62305f56-be99-490d-abb2-6cbaf8dbef21';
+  const runSingleRound = async (extraArgs, envExtra = '') => {
+    const cmds = [];
+    const payloads = [];
+    let probes = 0;
+    const res = await runRsiLoop(
+      ['--rounds', '1', '--blocks', '200', '--strategy', 'backrun', ...extraArgs],
+      {
+        configDir: '/tmp',
+        isTTY: true,
+        askConfirmation: async () => 'START RSI 1x200 BACKRUN',
+        readFileSync: (p) =>
+          p.endsWith('cloud-live-client.json')
+            ? JSON.stringify(MOCK_CLIENT_CFG)
+            : `OWNER_PRIVATE_KEY=${DUMMY_OWNER}\nMEV_BLOCKER_KEY=${DUMMY_MEV}\n${envExtra}`,
+        sleep: async () => {},
+        log: () => {},
+        runSsh: async (cmd, input) => {
+          cmds.push(cmd);
+          if (input !== undefined) payloads.push(JSON.parse(input));
+          if (cmd.includes(' -e ')) {
+            probes++;
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                activeState: 'inactive',
+                mainPid: 0,
+                currentReleaseSha256: SHA_2,
+                currentReleaseName: 'r-servo',
+                readyTicket: { schemaVersion: 1, readyEpoch: 1, releaseSha256: SHA_2, requiresFreshPrices: false, summary: 's' },
+                latestRunSha: SHA_1,
+              }),
+              stderr: '',
+            };
+          }
+          if (cmd.includes('--check')) {
+            return { code: 0, stdout: JSON.stringify({ launchReady: true, releaseSha256: SHA_2, walletBalanceWei: '5000000000000000' }), stderr: '' };
+          }
+          if (cmd.includes('--broadcast')) {
+            return { code: 0, stdout: '{}', stderr: '' };
+          }
+          throw new Error(cmd);
+        },
+      },
+    );
+    return { res, cmds, payloads };
+  };
+
+  // 1. Default preset ignores SERVO_API_KEY in .env (S01/S02)
+  const def = await runSingleRound([], `SERVO_API_KEY=${DUMMY_SERVO}\n`);
+  assert.equal(def.res.completedAll, true);
+  assert.equal(def.payloads[0].SERVO_API_KEY, undefined);
+  assert.equal(def.cmds.some((c) => c.includes('--orderflow-sources')), false);
+
+  // 2. Explicit --enable-servo forwards --orderflow-sources servo on BOTH --check and --broadcast, and sends SERVO_API_KEY via stdin only
+  const opt = await runSingleRound(['--enable-servo'], `SERVO_API_KEY=${DUMMY_SERVO}\n`);
+  assert.equal(opt.res.completedAll, true);
+  assert.equal(opt.payloads[0].SERVO_API_KEY, DUMMY_SERVO);
+  assert(opt.cmds.some((c) => c.includes('--check') && c.includes('--orderflow-sources servo')));
+  assert(opt.cmds.some((c) => c.includes('--broadcast') && c.includes('--orderflow-sources servo')));
+  assert.equal(opt.cmds.some((c) => c.includes(DUMMY_SERVO)), false);
+
+  // 3. Enabled SERVO with missing SERVO_API_KEY rejects before SSH
+  await assert.rejects(
+    runSingleRound(['--orderflow-sources', 'servo'], ''),
+    /SERVO_API_KEY/,
+  );
+});

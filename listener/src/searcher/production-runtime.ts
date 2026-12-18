@@ -245,6 +245,7 @@ export interface ProductionRuntime {
     readonly replayMode?: ReplayExecutionMode;
     readonly timingMode?: StateStreamReplayTimingMode;
     readonly policy?: StateStreamRecordedReplayPolicy;
+    readonly diagnosticOverrides?: StateStreamRecordedReplayPolicy;
     readonly evalTimeoutMs?: number;
     readonly maxProbeEdges?: number;
     readonly slotCutoffGraceMs?: number;
@@ -379,9 +380,12 @@ export async function createProductionRuntime(
       return replayHistoricalStateStream({
         bundle: replayInput.bundle,
         victimRuntime: vr,
+        env: environment.env,
+        defaultMinNetProfitWei: blockScanRuntime.executionCore.backrun.minNetProfitWei,
         ...(effectiveMode ? { replayMode: effectiveMode } : {}),
         ...(replayInput.timingMode ? { timingMode: replayInput.timingMode } : {}),
         ...(replayInput.policy ? { policy: replayInput.policy } : {}),
+        ...(replayInput.diagnosticOverrides ? { diagnosticOverrides: replayInput.diagnosticOverrides } : {}),
         ...(replayInput.evalTimeoutMs !== undefined ? { evalTimeoutMs: replayInput.evalTimeoutMs } : {}),
         ...(replayInput.maxProbeEdges !== undefined ? { maxProbeEdges: replayInput.maxProbeEdges } : {}),
         ...(replayInput.slotCutoffGraceMs !== undefined ? { slotCutoffGraceMs: replayInput.slotCutoffGraceMs } : {}),

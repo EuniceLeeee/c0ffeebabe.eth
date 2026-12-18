@@ -6,6 +6,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { ADDR } from "../../shared/constants/addresses.js";
 import {
+  REQUIRED_FOUNDATION_GATE_ANCHORS,
+  REQUIRED_FOUNDATION_GATE_TEST_FILES,
   assertProtocolAcceptanceLaunchReady,
   classifyAcceptanceInvalidationScope,
   computeAcceptanceCapabilityFingerprints,
@@ -13,6 +15,7 @@ import {
   diffAcceptanceWork,
   mergeVerifiedCapabilityFingerprints,
   readAcceptanceReceipt,
+  verifyRequiredFoundationGateRun,
   writeAcceptanceReceiptAtomic,
 } from "../protocol-acceptance-guard-core.mjs";
 import { ensureReleaseProtocolAcceptance } from "../../../../scripts/ensure-release-protocol-acceptance.mjs";
@@ -610,8 +613,33 @@ test("Batch A D2 closed-loop: mutating Sizing or Compiler capability fingerprint
     assert.equal(res2.readiness.passed, true);
 
     // 4. Mutate `compiler` capability fingerprint (requiresFullFamilyReacceptance=true) ->
-    // MUST invoke BOTH full acceptance AND targeted capability verification!
+    // MUST invoke full acceptance AND reject if acceptance did NOT write a fresh verified proof!
     writeReceiptWithCaps({ compiler: "f".repeat(64) });
+    let compilerNoopCalls = 0;
+    await assert.rejects(
+      () =>
+        ensureReleaseProtocolAcceptance({
+          venuesRoot,
+          listenerSrcRoot: LISTENER_SRC_ROOT,
+          acceptanceRoot,
+          currentHead: head,
+          runAcceptance: async () => {
+            compilerNoopCalls++;
+          },
+          runCapabilityChecks: async () => {
+            throw new Error("must fail before capability checks when formal acceptance wrote no proof");
+          },
+        }),
+      /formal acceptance receipt missing valid proof.*compiler/i,
+      "preflight must reject when formal acceptance callback does not issue compiler proof",
+    );
+    assert.equal(compilerNoopCalls, 1);
+    assert.equal(
+      readAcceptanceReceipt(receiptPath)?.capabilityFingerprints?.capabilities.compiler,
+      "f".repeat(64),
+      "preflight must never forge compiler stamp onto disk",
+    );
+
     let compilerAcceptanceCalls = 0;
     let compilerCapCalls = 0;
     const res3 = await ensureReleaseProtocolAcceptance({
@@ -621,6 +649,7 @@ test("Batch A D2 closed-loop: mutating Sizing or Compiler capability fingerprint
       currentHead: head,
       runAcceptance: async () => {
         compilerAcceptanceCalls++;
+        writeReceiptWithCaps({});
       },
       runCapabilityChecks: async () => {
         compilerCapCalls++;
@@ -670,4 +699,145 @@ test("Batch A D2 closed-loop: mutating Sizing or Compiler capability fingerprint
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("D02: capability fingerprints cover sampler, Gate 3, Claim, SERVO & catalog, and verifyRequiredFoundationGateRun rejects missing files, zero tests, skips, or dropped groups", () => {
+  // 1) Real workspace fingerprint coverage of every previously missed shared file
+  const realFp = computeAcceptanceCapabilityFingerprints(LISTENER_SRC_ROOT);
+  const mustTrack: ReadonlyArray<readonly [keyof typeof realFp.trackedFiles, string]> = [
+    ["touch", "searcher/witness-replay/rule43-candidate-sampler.ts"],
+    ["touch", "searcher/witness-replay/witness-selector.ts"],
+    ["touch", "searcher/claim/claim-acceptance-gates.ts"],
+    ["touch", "searcher/test/protocol-acceptance-test.ts"],
+    ["compiler", "searcher/claim/claim-acceptance-gates.ts"],
+    ["compiler", "searcher/claim/claim-exit-planner.ts"],
+    ["compiler", "searcher/test/protocol-acceptance-test.ts"],
+    ["pricing", "searcher/quoted-edge-funnel-gate.ts"],
+    ["settlement", "searcher/execution/servo-channel.ts"],
+    ["settlement", "searcher/execution/builder-bundle-channel.ts"],
+    ["settlement", "searcher/execution/mev-blocker-channel.ts"],
+    ["evidence", "searcher/orderflow/servo-source.ts"],
+    ["evidence", "repo:scripts/orderflow-source-catalog.mjs"],
+  ];
+  for (const [cap, rel] of mustTrack) {
+    assert.ok(
+      realFp.trackedFiles[cap].includes(rel),
+      `D02: capability "${cap}" must track ${rel}`,
+    );
+  }
+
+  // 2) Isolated mutation of each newly tracked file triggers its exact capability invalidation
+  const tmp = mkdtempSync(join(tmpdir(), "d02-cap-invalidation-"));
+  try {
+    const fakeListenerSrc = join(tmp, "listener", "src");
+    const writeFile = (relFromRepo: string, content: string) => {
+      const full = join(tmp, relFromRepo);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, content, "utf8");
+    };
+    writeFile("listener/src/searcher/witness-replay/rule43-candidate-sampler.ts", "export const s = 1;\n");
+    writeFile("listener/src/searcher/claim/claim-acceptance-gates.ts", "export const c = 1;\n");
+    writeFile("listener/src/searcher/execution/servo-channel.ts", "export const sc = 1;\n");
+    writeFile("listener/src/searcher/orderflow/servo-source.ts", "export const ss = 1;\n");
+    writeFile("scripts/orderflow-source-catalog.mjs", "export const cat = 1;\n");
+    const fp0 = computeAcceptanceCapabilityFingerprints(fakeListenerSrc);
+
+    writeFile("listener/src/searcher/witness-replay/rule43-candidate-sampler.ts", "export const s = 2;\n");
+    const fp1 = computeAcceptanceCapabilityFingerprints(fakeListenerSrc);
+    assert.deepEqual(classifyAcceptanceInvalidationScope(fp0, fp1).changedCapabilities, ["touch"]);
+
+    writeFile("listener/src/searcher/execution/servo-channel.ts", "export const sc = 2;\n");
+    const fp2 = computeAcceptanceCapabilityFingerprints(fakeListenerSrc);
+    assert.deepEqual(classifyAcceptanceInvalidationScope(fp1, fp2).changedCapabilities, ["settlement"]);
+
+    writeFile("scripts/orderflow-source-catalog.mjs", "export const cat = 2;\n");
+    const fp3 = computeAcceptanceCapabilityFingerprints(fakeListenerSrc);
+    assert.deepEqual(classifyAcceptanceInvalidationScope(fp2, fp3).changedCapabilities, ["evidence"]);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // 3) verifyRequiredFoundationGateRun against real listener/package.json + synthetic disconnect scenarios
+  const listenerDir = resolve(LISTENER_SRC_ROOT, "..");
+  const pkg = JSON.parse(readFileSync(join(listenerDir, "package.json"), "utf8")) as {
+    scripts?: Record<string, string>;
+  };
+  const realCmd = pkg.scripts?.["test:foundation-gates"] ?? "";
+
+  const completePassingStdout = [
+    "✔ B02 + T01: sampler isolation and tx-level log merge (12ms)",
+    "✔ A01 + A06: strict proof ownership across 3 entrypoints (10ms)",
+    "✔ A02: target completeness reconciliation (8ms)",
+    "✔ S01 + S02 + S04: catalog single registration and credentials (9ms)",
+    "✔ S03: SERVO & Builder shadow discovery (6ms)",
+    "✔ R01 + R04 + R06: submission stage separation & Evidence parity (11ms)",
+    "✔ R02 + R03 + R07: shared policy and ExecutionCore parity (14ms)",
+    "✔ Gate 3: unified Ready7200 recovery (15ms)",
+    "✔ C01 + C03: purpose-sealed compilation parity (12ms)",
+    "✔ C02: Claim shared plan assembly (9ms)",
+    "✔ D01: AST reachability & bypass counterexamples (13ms)",
+    "✔ D02: capability coverage & runner audit (7ms)",
+    "ℹ tests 12",
+    "ℹ pass 12",
+    "ℹ fail 0",
+    "ℹ skipped 0",
+    "ℹ cancelled 0",
+  ].join("\n");
+
+  const cleanCheck = verifyRequiredFoundationGateRun({
+    foundationScriptCommand: realCmd,
+    listenerDir,
+    exitStatus: 0,
+    stdout: completePassingStdout,
+  });
+  assert.equal(cleanCheck.ok, true, `D02 clean run must pass: ${cleanCheck.errors.join("; ")}`);
+
+  // Disconnect A: remove one required test file from package.json command -> REJECTED
+  const missingFileCmd = realCmd.replace(REQUIRED_FOUNDATION_GATE_TEST_FILES[0]!, "");
+  const missingFileRes = verifyRequiredFoundationGateRun({
+    foundationScriptCommand: missingFileCmd,
+    listenerDir,
+    exitStatus: 0,
+    stdout: completePassingStdout,
+  });
+  assert.equal(missingFileRes.ok, false);
+  assert.ok(missingFileRes.errors.some((e) => e.includes("missing required test file")));
+
+  // Disconnect B: filtered-to-zero execution (exit 0 with tests 0) -> REJECTED
+  const zeroRunRes = verifyRequiredFoundationGateRun({
+    foundationScriptCommand: realCmd,
+    listenerDir,
+    exitStatus: 0,
+    stdout: "ℹ tests 0\nℹ pass 0\nℹ fail 0\nℹ skipped 0\nℹ cancelled 0\n",
+  });
+  assert.equal(zeroRunRes.ok, false);
+  assert.ok(zeroRunRes.errors.some((e) => e.includes("executed 0 tests")));
+
+  // Disconnect C: skipping a required test -> REJECTED
+  const skippedRes = verifyRequiredFoundationGateRun({
+    foundationScriptCommand: realCmd,
+    listenerDir,
+    exitStatus: 0,
+    stdout: completePassingStdout.replace("ℹ skipped 0", "ℹ skipped 1").replace("ℹ tests 12", "ℹ tests 13"),
+  });
+  assert.equal(skippedRes.ok, false);
+  assert.ok(skippedRes.errors.some((e) => e.includes("skipped")));
+
+  // Disconnect D: dropping a required group anchor (e.g. C02) even with exit 0 & pass === total -> REJECTED
+  const droppedAnchorStdout = completePassingStdout
+    .replace("✔ C02: Claim shared plan assembly (9ms)\n", "")
+    .replace("ℹ tests 12", "ℹ tests 11")
+    .replace("ℹ pass 12", "ℹ pass 11");
+  const droppedAnchorRes = verifyRequiredFoundationGateRun({
+    foundationScriptCommand: realCmd,
+    listenerDir,
+    exitStatus: 0,
+    stdout: droppedAnchorStdout,
+  });
+  assert.equal(droppedAnchorRes.ok, false);
+  assert.ok(
+    droppedAnchorRes.errors.some((e) => e.includes("missing passing anchor test for required group C02")),
+    `expected missing C02 anchor error, got: ${droppedAnchorRes.errors.join("; ")}`,
+  );
+  assert.ok(REQUIRED_FOUNDATION_GATE_ANCHORS.length >= 12);
 });

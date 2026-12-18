@@ -773,6 +773,7 @@ test("Orthogonal Claim Gates 1-4: bytecode cluster revocation drops Gate 2, zero
             quotedEdges: 5,
             effectiveQuotedPct: 100,
             allProgramsVerified: true,
+            refreshCompletenessOk: true,
           },
           programs: [],
           failureReasons: [],
@@ -1103,6 +1104,109 @@ test("Claim Gate 4: Aave V3 asset-scoped extraction + Rule 4.2 unscoped rejectio
     assert.equal(callsAfterSharedChange, 1);
     assert.equal(sharedChangeOutcomes[0]!.status, "PASS");
     assert.equal(sharedChangeOutcomes[0]!.cached, undefined);
+
+    // 4. Claim Items 1, 2, 4:
+    //    - `buildClaimRefreshIndicesFromTables({ ..., onlyDependencyAddress })` isolates exact dependency using Live Touch;
+    //    - `collectClaimRule43CausalTargets` merges Claim Discovery witnesses + shared Parquet `externalContractFacts`;
+    //    - `runClaimRule43CausalPrecisionGate` + `mergeClaimRule43IntoAuditResult` record structured skip diagnostics.
+    const OTHER_DEP = "0x3333333333333333333333333333333333333333";
+    const multiDepRows = sharedRows.map((r) => ({
+      ...r,
+      touches: [
+        ...r.touches,
+        { poolAddress: OTHER_DEP, activity: { on: ["call-target", "log-emitter"] as const, assets: [] as const } },
+      ],
+    }));
+    const depOnlyIdx = buildClaimRefreshIndicesFromTables({
+      instances: [inst1, inst2],
+      bindings,
+      touchBindingsByKey: new Map(multiDepRows.map((r) => [r.claimInstanceKey, r])),
+      onlyDependencyAddress: SHARED_CONTROLLER,
+    });
+    const hitShared = evaluateClaimRefreshObservations(depOnlyIdx, [
+      { kind: "log", address: SHARED_CONTROLLER, topics: ["0x9999999999999999999999999999999999999999999999999999999999999999"], data: "0x" },
+    ]);
+    assert.equal(hitShared.size, 2, "isolated Live Claim index wakes on target dependency");
+    const hitOther = evaluateClaimRefreshObservations(depOnlyIdx, [
+      { kind: "log", address: OTHER_DEP, topics: ["0x9999999999999999999999999999999999999999999999999999999999999999"], data: "0x" },
+    ]);
+    assert.equal(hitOther.size, 0, "isolated Live Claim index does NOT bleed unrelated dependency");
+
+    const txDisc = `0x${"d1".repeat(32)}`;
+    const txPqWake = `0x${"d2".repeat(32)}`;
+    const txPqAny = `0x${"d3".repeat(32)}`;
+    const inst1WithWitness: ClaimInstanceRow = {
+      ...inst1,
+      witnesses: [
+        {
+          txHash: txDisc,
+          blockNumber: 26_636_000,
+          txIndex: 5,
+          amountOut: "1000",
+        } as any,
+      ],
+    };
+    const targetsWithSeeds = collectClaimRule43CausalTargets({
+      selector: SKIM_SEL,
+      instances: [inst1WithWitness, inst2],
+      bindings,
+      touchRows: sharedRows,
+      externalContractFacts: new Map([
+        [
+          SHARED_CONTROLLER,
+          {
+            address: SHARED_CONTROLLER,
+            logCount: 10,
+            nonErc20LogCount: 3,
+            wakeLogCount: 2,
+            distinctTransferTokens: 0,
+            sampleLog: null,
+            sampleTxHashes: [txPqAny],
+            sampleWakeTxHashes: [txPqWake],
+          },
+        ],
+      ]),
+    });
+    assert.deepEqual(targetsWithSeeds[0]!.wakingCandidateTxHashes, [txPqWake]);
+    assert.ok(targetsWithSeeds[0]!.candidateTxHashes?.includes(txDisc), "Claim Discovery witness preserved");
+    assert.ok(targetsWithSeeds[0]!.candidateTxHashes?.includes(txPqWake), "Shared Parquet waking tx included");
+    assert.ok(targetsWithSeeds[0]!.candidateTxHashes?.includes(txPqAny), "Shared Parquet fallback tx included");
+
+    const claimDiagNoCand = await runClaimRule43CausalPrecisionGate({
+      targets: targets43,
+      familySemanticDigest: "claim-sem-diag",
+      resolveCandidateTxs: async () => [],
+      probeTx: async () => {
+        throw new Error("should not probe");
+      },
+    });
+    assert.equal(claimDiagNoCand[0]!.primarySkipReason, "no_candidates");
+    assert.equal(claimDiagNoCand[0]!.skipCounts?.no_candidates, 1);
+
+    const claimDiagSuppressed = await runClaimRule43CausalPrecisionGate({
+      targets: targets43,
+      familySemanticDigest: "claim-sem-diag",
+      resolveCandidateTxs: async () => [txA, txB],
+      probeTx: async ({ txHash }) => ({ validTx: false, txHash, pre: [], post: [], skipCategory: "suppressed" }),
+    });
+    assert.equal(claimDiagSuppressed[0]!.primarySkipReason, "suppressed");
+    assert.equal(claimDiagSuppressed[0]!.skipCounts?.suppressed, 2);
+    const mergedClaimDiag = mergeClaimRule43IntoAuditResult(scopedAudit, claimDiagSuppressed);
+    assert.match(mergedClaimDiag.failureReasons.join("\n"), /diag=suppressed:2/);
+
+    const claimDiagUnquotable = await runClaimRule43CausalPrecisionGate({
+      targets: targets43,
+      familySemanticDigest: "claim-sem-diag",
+      resolveCandidateTxs: async () => [txA],
+      probeTx: async ({ txHash }) => ({
+        validTx: true,
+        txHash,
+        pre: [{ kind: "unprobeable" }, { kind: "unprobeable" }],
+        post: [{ kind: "unprobeable" }, { kind: "unprobeable" }],
+      }),
+    });
+    assert.equal(claimDiagUnquotable[0]!.primarySkipReason, "unquotable");
+    assert.equal(claimDiagUnquotable[0]!.skipCounts?.unquotable, 1);
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }

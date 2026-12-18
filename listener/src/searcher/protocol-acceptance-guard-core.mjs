@@ -480,6 +480,231 @@ export function diffAcceptanceWork({
 }
 
 /**
+ * Single authoritative release/launch admission evaluator shared by:
+ *   1. Release preflight (`scripts/ensure-release-protocol-acceptance.mjs`)
+ *   2. Release packaging (`resolveSealedPackageFamilyActivation` / `scripts/package-manual-live-release.mjs`)
+ *   3. Sealed startup & runtime launch gate (`assertProtocolAcceptanceLaunchReady` / `verifySealedPackageAcceptedFamilies`)
+ *
+ * Strictly separates global shared-engine integrity (which blocks ALL releases) from
+ * isolated per-family failures (which exclude only the affected family in `auto` mode
+ * while blocking if explicitly requested or if no eligible families remain).
+ */
+export function evaluateAcceptanceReleaseAdmission({
+  venuesRoot,
+  receiptPath,
+  currentHead,
+  maxAgeBlocks = ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS,
+  environment = process.env,
+  listenerSrcRoot = undefined,
+  requireCapabilityFingerprints = false,
+  selectionMode = "explicit",
+  explicitSelectors = undefined,
+  disabledSelectors = [],
+  allowCredit = environment?.SEARCHER_ALLOW_CREDIT_FAMILIES !== "0",
+}) {
+  assert(
+    selectionMode === "explicit" || selectionMode === "auto",
+    `invalid acceptance selectionMode: ${String(selectionMode)}`,
+  );
+  assert(Number.isSafeInteger(currentHead) && currentHead > 0, `invalid currentHead for launch check: ${currentHead}`);
+  const fullReceiptPath = resolve(receiptPath);
+  const receipt = readAcceptanceReceipt(fullReceiptPath);
+  const globalViolations = [];
+  const familyViolations = [];
+  const excludedBySelector = {};
+
+  if (!receipt) {
+    globalViolations.push(`missing receipt at ${fullReceiptPath}`);
+    return Object.freeze({
+      passed: false,
+      selectionMode,
+      receiptMissing: true,
+      violations: Object.freeze([...globalViolations]),
+      globalViolations: Object.freeze([...globalViolations]),
+      familyViolations: Object.freeze([]),
+      allowedSelectors: Object.freeze([]),
+      excludedBySelector: Object.freeze({}),
+      activeCount: 0,
+      tableAnchorBlock: null,
+      ageBlocks: null,
+      capabilityFingerprintsChecked: false,
+      changedCapabilities: Object.freeze([]),
+    });
+  }
+
+  if (currentHead < receipt.tableAnchorBlock) {
+    globalViolations.push(`currentHead (${currentHead}) < receipt.tableAnchorBlock (${receipt.tableAnchorBlock})`);
+  } else if (currentHead - receipt.tableAnchorBlock > maxAgeBlocks) {
+    globalViolations.push(
+      `acceptance receipt expired: age=${currentHead - receipt.tableAnchorBlock} blocks > max=${maxAgeBlocks} (anchor=${receipt.tableAnchorBlock}, head=${currentHead})`,
+    );
+  }
+
+  const gti = receipt.globalTouchIntegrity;
+  if (gti && typeof gti === "object") {
+    if (Array.isArray(gti.globalSingletonViolations) && gti.globalSingletonViolations.length > 0) {
+      globalViolations.push(
+        `global touch singleton violations: ${gti.globalSingletonViolations.join("; ")}`,
+      );
+    }
+    if (gti.gate4Required === true && gti.reportPresent === false) {
+      globalViolations.push("Gate 4 required but audit report missing in receipt");
+    }
+    const missingCount = Number(gti.rule43MissingCount ?? 0);
+    const duplicateCount = Number(gti.rule43DuplicateCount ?? 0);
+    const unexpectedCount = Number(gti.rule43UnexpectedCount ?? 0);
+    if (missingCount > 0 || duplicateCount > 0 || unexpectedCount > 0) {
+      globalViolations.push(
+        `Rule 4.3 target reconciliation failed (missing=${missingCount}, duplicate=${duplicateCount}, unexpected=${unexpectedCount})`,
+      );
+    }
+    if (gti.engineVerified === false) {
+      globalViolations.push(
+        `global touch engine proof not verified (rule43Status=${String(gti.rule43Status ?? "NOT_EXECUTED")})`,
+      );
+    }
+  }
+
+  let capabilityChanged = [];
+  let capabilityFingerprintsChecked = false;
+  if (listenerSrcRoot !== undefined || requireCapabilityFingerprints) {
+    const currentFp = computeAcceptanceCapabilityFingerprints(listenerSrcRoot);
+    capabilityFingerprintsChecked = true;
+    if (!receipt.capabilityFingerprints) {
+      if (requireCapabilityFingerprints) {
+        globalViolations.push(
+          `acceptance receipt missing capabilityFingerprints (required for strict capability verification; overall=${currentFp.overallSha256.slice(0, 12)})`,
+        );
+      }
+    } else {
+      const capScope = classifyAcceptanceInvalidationScope(receipt.capabilityFingerprints, currentFp);
+      capabilityChanged = [...capScope.changedCapabilities];
+      if (capScope.changedCapabilities.length > 0) {
+        globalViolations.push(
+          `capability fingerprints stale since acceptance (changed: ${capScope.changedCapabilities.join(", ")}; invalidated gates: ${capScope.invalidatedGates.join(", ")})`,
+        );
+      }
+    }
+  }
+
+  const disabledSet = new Set();
+  for (const raw of disabledSelectors ?? []) {
+    const trimmed = String(raw ?? "").trim();
+    if (!trimmed) continue;
+    disabledSet.add(trimmed.toLowerCase());
+    disabledSet.add(trimmed);
+  }
+
+  const families = discoverAdaptedSelectorFamilies(venuesRoot, environment);
+  const adaptedBySelector = new Map(families.map((f) => [f.selector, f]));
+  const eligibleSelectors = [];
+
+  for (const family of families) {
+    const reasons = [];
+    if (
+      disabledSet.has(family.selector) ||
+      (family.envKey && (disabledSet.has(family.envKey) || disabledSet.has(family.envKey.toLowerCase())))
+    ) {
+      reasons.push(`${family.selector}: disabled by operator override`);
+    }
+    if (family.domain === "credit" && !allowCredit) {
+      reasons.push(`${family.selector}: credit domain disabled`);
+    }
+    const rec = receipt.families?.[family.selector];
+    if (!rec) {
+      reasons.push(`${family.selector}: missing acceptance record`);
+    } else {
+      if (rec.semanticDigest !== family.semanticDigest) {
+        reasons.push(
+          `${family.selector}: semanticDigest changed since acceptance (receipt=${rec.semanticDigest.slice(0, 12)}, disk=${family.semanticDigest.slice(0, 12)})`,
+        );
+      }
+      if (rec.status !== "PASS") {
+        const detail =
+          Array.isArray(rec.failureReasons) && rec.failureReasons.length > 0
+            ? `: ${rec.failureReasons.join("; ")}`
+            : "";
+        reasons.push(`${family.selector}: acceptance status=${rec.status}${detail}`);
+      } else {
+        const m = rec.metrics;
+        const isClaimFamily = family.domain === "claim";
+        if (isClaimFamily ? !hasPassingClaimMetrics(m, receipt) : !hasPassingMetrics(m)) {
+          reasons.push(
+            isClaimFamily
+              ? `${family.selector}: incomplete or legacy claim metrics in PASS receipt (requires claimAcceptanceSchemaVersion=${CLAIM_ACCEPTANCE_SCHEMA_VERSION} and 4-gate metrics + sealed claimBindings/claimTouchBindings)`
+              : `${family.selector}: incomplete metrics in PASS receipt (requires refreshCompletenessOk=true for active families)`,
+          );
+        }
+      }
+    }
+    if (reasons.length === 0) {
+      eligibleSelectors.push(family.selector);
+    } else {
+      excludedBySelector[family.selector] = Object.freeze(reasons);
+    }
+  }
+  eligibleSelectors.sort();
+
+  let allowedSelectors = [];
+  let requestedCount = 0;
+  if (selectionMode === "auto") {
+    allowedSelectors = [...eligibleSelectors];
+    requestedCount = allowedSelectors.length;
+    if (allowedSelectors.length === 0) {
+      familyViolations.push(`no eligible accepted selector families found under ${resolve(venuesRoot)}`);
+    }
+  } else {
+    const requestedSelectors =
+      explicitSelectors !== undefined
+        ? [...new Set([...explicitSelectors].map((s) => String(s).trim().toLowerCase()).filter(Boolean))].sort()
+        : families
+            .filter((f) => f.enabled)
+            .map((f) => f.selector)
+            .sort();
+    requestedCount = requestedSelectors.length;
+    if (requestedSelectors.length === 0) {
+      familyViolations.push(
+        explicitSelectors !== undefined
+          ? `explicit selector set is empty under ${resolve(venuesRoot)}`
+          : `no active adapted selector families found under ${resolve(venuesRoot)}`,
+      );
+    }
+    for (const sel of requestedSelectors) {
+      if (!adaptedBySelector.has(sel)) {
+        const msg = `${sel}: unknown or unadapted selector family under ${resolve(venuesRoot)}`;
+        familyViolations.push(msg);
+        excludedBySelector[sel] = Object.freeze([msg]);
+      } else if (excludedBySelector[sel]) {
+        for (const r of excludedBySelector[sel]) familyViolations.push(r);
+      }
+    }
+    allowedSelectors = globalViolations.length === 0 && familyViolations.length === 0 ? requestedSelectors : [];
+  }
+
+  if (globalViolations.length > 0) {
+    allowedSelectors = [];
+  }
+
+  const violations = [...globalViolations, ...familyViolations];
+  const passed = violations.length === 0 && allowedSelectors.length > 0;
+  return Object.freeze({
+    passed,
+    selectionMode,
+    receiptMissing: false,
+    violations: Object.freeze(violations),
+    globalViolations: Object.freeze(globalViolations),
+    familyViolations: Object.freeze(familyViolations),
+    allowedSelectors: Object.freeze(allowedSelectors),
+    excludedBySelector: Object.freeze(excludedBySelector),
+    activeCount: selectionMode === "auto" ? allowedSelectors.length : requestedCount,
+    tableAnchorBlock: receipt.tableAnchorBlock,
+    ageBlocks: currentHead - receipt.tableAnchorBlock,
+    capabilityFingerprintsChecked,
+    changedCapabilities: Object.freeze(capabilityChanged),
+  });
+}
+
+/**
  * Pure local 1ms read-only launch gate. Emits zero RPC calls and verifies every
  * active (enabled: true) adapted family has a valid, non-stale PASS receipt
  * matching its live on-disk semanticDigest.
@@ -493,88 +718,48 @@ export function assertProtocolAcceptanceLaunchReady({
   enforcement = "enforce",
   listenerSrcRoot = undefined,
   requireCapabilityFingerprints = false,
+  selectionMode = "explicit",
+  explicitSelectors = undefined,
+  disabledSelectors = [],
+  allowCredit = environment?.SEARCHER_ALLOW_CREDIT_FAMILIES !== "0",
 }) {
   assert(enforcement === "enforce" || enforcement === "advisory", `invalid acceptance enforcement: ${enforcement}`);
-  assert(Number.isSafeInteger(currentHead) && currentHead > 0, `invalid currentHead for launch check: ${currentHead}`);
   const fullReceiptPath = resolve(receiptPath);
-  const receipt = readAcceptanceReceipt(fullReceiptPath);
-  const violations = [];
-  if (!receipt) {
+  const admission = evaluateAcceptanceReleaseAdmission({
+    venuesRoot,
+    receiptPath: fullReceiptPath,
+    currentHead,
+    maxAgeBlocks,
+    environment,
+    listenerSrcRoot,
+    requireCapabilityFingerprints,
+    selectionMode,
+    explicitSelectors,
+    disabledSelectors,
+    allowCredit,
+  });
+  if (admission.receiptMissing) {
     throw new Error(`Protocol acceptance launch gate failed: missing receipt at ${fullReceiptPath}`);
   }
-  if (currentHead < receipt.tableAnchorBlock) {
-    violations.push(`currentHead (${currentHead}) < receipt.tableAnchorBlock (${receipt.tableAnchorBlock})`);
-  } else if (currentHead - receipt.tableAnchorBlock > maxAgeBlocks) {
-    violations.push(
-      `acceptance receipt expired: age=${currentHead - receipt.tableAnchorBlock} blocks > max=${maxAgeBlocks} (anchor=${receipt.tableAnchorBlock}, head=${currentHead})`,
-    );
-  }
-  let capabilityChanged = [];
-  let capabilityFingerprintsChecked = false;
-  if (listenerSrcRoot !== undefined || requireCapabilityFingerprints) {
-    const currentFp = computeAcceptanceCapabilityFingerprints(listenerSrcRoot);
-    capabilityFingerprintsChecked = true;
-    if (!receipt.capabilityFingerprints) {
-      if (requireCapabilityFingerprints) {
-        violations.push(
-          `acceptance receipt missing capabilityFingerprints (required for strict capability verification; overall=${currentFp.overallSha256.slice(0, 12)})`,
-        );
-      }
-    } else {
-      const capScope = classifyAcceptanceInvalidationScope(receipt.capabilityFingerprints, currentFp);
-      capabilityChanged = [...capScope.changedCapabilities];
-      if (capScope.changedCapabilities.length > 0) {
-        violations.push(
-          `capability fingerprints stale since acceptance (changed: ${capScope.changedCapabilities.join(", ")}; invalidated gates: ${capScope.invalidatedGates.join(", ")})`,
-        );
-      }
-    }
-  }
-  const families = discoverAdaptedSelectorFamilies(venuesRoot, environment);
-  const activeFamilies = families.filter((f) => f.enabled);
-  if (activeFamilies.length === 0) {
-    violations.push(`no active adapted selector families found under ${resolve(venuesRoot)}`);
-  }
-  for (const family of activeFamilies) {
-    const rec = receipt.families[family.selector];
-    if (!rec) {
-      violations.push(`${family.selector}: missing acceptance record`);
-      continue;
-    }
-    if (rec.semanticDigest !== family.semanticDigest) {
-      violations.push(
-        `${family.selector}: semanticDigest changed since acceptance (receipt=${rec.semanticDigest.slice(0, 12)}, disk=${family.semanticDigest.slice(0, 12)})`,
-      );
-    }
-    if (rec.status !== "PASS") {
-      const detail = Array.isArray(rec.failureReasons) && rec.failureReasons.length > 0 ? `: ${rec.failureReasons.join("; ")}` : "";
-      violations.push(`${family.selector}: acceptance status=${rec.status}${detail}`);
-      continue;
-    }
-    const m = rec.metrics;
-    const isClaimFamily = family.domain === "claim";
-    if (isClaimFamily ? !hasPassingClaimMetrics(m, receipt) : !hasPassingMetrics(m)) {
-      violations.push(
-        isClaimFamily
-          ? `${family.selector}: incomplete or legacy claim metrics in PASS receipt (requires claimAcceptanceSchemaVersion=${CLAIM_ACCEPTANCE_SCHEMA_VERSION} and 4-gate metrics + sealed claimBindings/claimTouchBindings)`
-          : `${family.selector}: incomplete metrics in PASS receipt`,
-      );
-    }
-  }
-  if (violations.length > 0 && enforcement === "enforce") {
+  if (!admission.passed && enforcement === "enforce") {
     throw new Error(
-      `Protocol acceptance launch gate BLOCKED launch (${violations.length} violation(s)):\n- ${violations.join("\n- ")}`,
+      `Protocol acceptance launch gate BLOCKED launch (${admission.violations.length} violation(s)):\n- ${admission.violations.join("\n- ")}`,
     );
   }
   return Object.freeze({
-    passed: violations.length === 0,
+    passed: admission.passed,
     enforcement,
-    violations: Object.freeze(violations),
-    activeCount: activeFamilies.length,
-    tableAnchorBlock: receipt.tableAnchorBlock,
-    ageBlocks: currentHead - receipt.tableAnchorBlock,
-    capabilityFingerprintsChecked,
-    changedCapabilities: Object.freeze(capabilityChanged),
+    selectionMode: admission.selectionMode,
+    violations: admission.violations,
+    globalViolations: admission.globalViolations,
+    familyViolations: admission.familyViolations,
+    allowedSelectors: admission.allowedSelectors,
+    excludedBySelector: admission.excludedBySelector,
+    activeCount: admission.activeCount,
+    tableAnchorBlock: admission.tableAnchorBlock,
+    ageBlocks: admission.ageBlocks,
+    capabilityFingerprintsChecked: admission.capabilityFingerprintsChecked,
+    changedCapabilities: admission.changedCapabilities,
   });
 }
 
@@ -673,7 +858,7 @@ function hasLiveActiveMetrics(m) {
       typeof m.effectiveQuotedPct === "number" &&
       m.effectiveQuotedPct >= ACCEPTANCE_GATE2_MIN_QUOTED_PCT &&
       m.allProgramsVerified === true &&
-      m.refreshCompletenessOk !== false,
+      m.refreshCompletenessOk === true,
   );
 }
 
@@ -685,7 +870,8 @@ function hasDepletedPassingMetrics(m) {
       m.txDiscoveryPct >= ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT &&
       m.effectiveQuotableEdges === 0 &&
       m.quotedEdges === 0 &&
-      m.allProgramsVerified === true,
+      m.allProgramsVerified === true &&
+      m.refreshCompletenessOk !== false,
   );
 }
 
@@ -697,7 +883,8 @@ function hasPassingMetrics(m) {
     m.validSelectorTxCount === 0 &&
     m.discoveredEdges === 0 &&
     m.quotedEdges === 0 &&
-    m.allProgramsVerified === true
+    m.allProgramsVerified === true &&
+    m.refreshCompletenessOk !== false
   ) {
     return true;
   }
@@ -1010,6 +1197,9 @@ const CAPABILITY_SEED_FILES = Object.freeze({
     "searcher/venues/selector-source-issued-route.ts",
     "searcher/venues/selector-native-sql-trial.ts",
     "searcher/execution/execution-leg-session.ts",
+    "searcher/claim/claim-exit-planner.ts",
+    "searcher/claim/claim-acceptance-gates.ts",
+    "searcher/test/protocol-acceptance-test.ts",
     "adapters/runtime-amount-program.ts",
   ]),
   optimizationPolicy: Object.freeze([
@@ -1024,6 +1214,9 @@ const CAPABILITY_SEED_FILES = Object.freeze({
     "searcher/execution/execution-core.ts",
     "searcher/execution/execution-settlement.ts",
     "searcher/execution/backrun-targets.ts",
+    "searcher/execution/builder-bundle-channel.ts",
+    "searcher/execution/mev-blocker-channel.ts",
+    "searcher/execution/servo-channel.ts",
     "searcher/claim/claim-candidate-source.ts",
     "shared/submission-fees.ts",
     "shared/coinbase-bribe.ts",
@@ -1052,7 +1245,11 @@ const CAPABILITY_SEED_FILES = Object.freeze({
     "searcher/sql-claim-tables.ts",
     "searcher/claim/claim-touch-bindings.ts",
     "searcher/claim/claim-rule4-causal-replay.ts",
+    "searcher/claim/claim-acceptance-gates.ts",
     "searcher/rule4-causal-precision-replay.ts",
+    "searcher/witness-replay/rule43-candidate-sampler.ts",
+    "searcher/witness-replay/witness-selector.ts",
+    "searcher/test/protocol-acceptance-test.ts",
     "searcher/runtime/backrun-victim-runtime.ts",
     "searcher/venues/production-pool-log-scopes.ts",
     "searcher/venues/sql-edge-price-log-scopes.ts",
@@ -1062,6 +1259,7 @@ const CAPABILITY_SEED_FILES = Object.freeze({
   pricing: Object.freeze([
     "searcher/live-sql-pricing-admission.ts",
     "searcher/blockscan-effective-mid.ts",
+    "searcher/quoted-edge-funnel-gate.ts",
     "searcher/sql-startup-price-input.ts",
     "searcher/sql-startup-price-sessions.ts",
     "searcher/sql-live-intake.ts",
@@ -1073,6 +1271,11 @@ const CAPABILITY_SEED_FILES = Object.freeze({
     "searcher/production-startup-package.mjs",
     "searcher/orderflow/observed-orderflow-journal.ts",
     "searcher/orderflow/orderflow-evidence.ts",
+    "searcher/orderflow/servo-source.ts",
+    "searcher/orderflow/mev-blocker-source.ts",
+    "searcher/orderflow/public-mempool-source.ts",
+    "searcher/orderflow/builder-state-stream-source.ts",
+    "searcher/orderflow/kyberswap-dslo-source.ts",
     "searcher/competitor-triage.ts",
     "searcher/live-run-victim-selector.ts",
     "searcher/runtime/live-snapshot-client.ts",
@@ -1089,6 +1292,7 @@ const CAPABILITY_SEED_FILES = Object.freeze({
 const CAPABILITY_REPO_EXTRA_FILES = Object.freeze({
   evidence: Object.freeze([
     "scripts/export-live-readonly-snapshot.mjs",
+    "scripts/orderflow-source-catalog.mjs",
   ]),
 });
 
@@ -1127,6 +1331,8 @@ const CAPABILITY_ALLOWED_TRANSITIVE_PREFIXES = Object.freeze({
     "searcher/parquet-edge-touch-bindings",
     "searcher/pool-leg-refresh",
     "searcher/rule4-causal-precision-replay",
+    "searcher/witness-replay/",
+    "searcher/claim/claim-",
     "searcher/runtime/backrun-victim-runtime",
     "searcher/venues/production-pool-log-scopes",
   ]),
@@ -1389,5 +1595,132 @@ export function classifyAcceptanceInvalidationScope(prevFingerprints, nextFinger
     invalidatedGates: Object.freeze([...gates].sort()),
     recommendedTestTargets: Object.freeze([...tests].sort()),
     requiresFullFamilyReacceptance,
+  });
+}
+
+export const REQUIRED_FOUNDATION_GATE_TEST_FILES = Object.freeze([
+  "src/searcher/test/execution-lane-parity.test.ts",
+  "src/searcher/test/production-runtime-phase-c.test.ts",
+  "src/searcher/test/production-foundation-phase-d.test.ts",
+  "src/searcher/test/evidence-and-oracle-wiring.test.ts",
+  "src/searcher/test/evidence-output-policy-batch1.test.ts",
+  "src/searcher/test/touch-v2-zero-hardcode-batch2.test.ts",
+  "src/searcher/test/global-gates-counterexamples-batch3.test.ts",
+  "src/searcher/test/ready7200-unification-gates.test.ts",
+  "src/searcher/test/shared-batch-optimization.test.ts",
+  "src/searcher/test/botvm-static-lowering.test.ts",
+  "src/searcher/test/claim-proof-execution-ev.test.ts",
+  "src/searcher/test/priority-fee-guard-and-parabolic-sizing.test.ts",
+  "src/searcher/test/servo-orderflow-and-channel.test.ts",
+  "src/searcher/test/parquet-edge-touch-bindings.test.ts",
+  "src/searcher/test/claim-independent-pipeline-acceptance.test.ts",
+  "../scripts/cloud-live.test.mjs",
+  "../scripts/cloud-live-rsi.test.mjs",
+  "../scripts/bounded-live-launcher.test.mjs",
+  "../scripts/production-startup-package.test.mjs",
+  "../scripts/unified-acceptance-dryrun.test.mjs",
+]);
+
+export const REQUIRED_FOUNDATION_GATE_ANCHORS = Object.freeze([
+  Object.freeze({ group: "B02/T01-T04", pattern: /\bT01\b|\bB02\b/ }),
+  Object.freeze({ group: "A01/A06", pattern: /\bA01\b|\bA06\b/ }),
+  Object.freeze({ group: "A02", pattern: /\bA02\b/ }),
+  Object.freeze({ group: "S01/S02/S04", pattern: /\bS01\b|\bS04\b/ }),
+  Object.freeze({ group: "S03", pattern: /\bS03\b/ }),
+  Object.freeze({ group: "R01/R04/R06", pattern: /\bR01\b|\bR06\b/ }),
+  Object.freeze({ group: "R02/R03/R07", pattern: /\bR02\b|\bR07\b/ }),
+  Object.freeze({ group: "R05", pattern: /Gate 3:|Ready7200/i }),
+  Object.freeze({ group: "C01/C03", pattern: /\bC01\b|\bC03\b/ }),
+  Object.freeze({ group: "C02", pattern: /\bC02\b/ }),
+  Object.freeze({ group: "D01", pattern: /\bD01\b/ }),
+  Object.freeze({ group: "D02", pattern: /\bD02\b/ }),
+]);
+
+/**
+ * Verifies that `npm run test:foundation-gates` genuinely configured, located, and executed
+ * every required gate file and mandatory architecture group with zero skips, cancellations,
+ * failures, or filtered-to-zero runs (D02).
+ */
+export function verifyRequiredFoundationGateRun(input) {
+  const errors = [];
+  const scriptCmd = typeof input.foundationScriptCommand === "string" ? input.foundationScriptCommand : "";
+  const listenerDir = typeof input.listenerDir === "string" ? input.listenerDir : null;
+  const requiredFiles = input.requiredFiles ?? REQUIRED_FOUNDATION_GATE_TEST_FILES;
+  const requiredAnchors = input.requiredAnchors ?? REQUIRED_FOUNDATION_GATE_ANCHORS;
+
+  for (const relFile of requiredFiles) {
+    if (!scriptCmd.includes(relFile)) {
+      errors.push(`test:foundation-gates script missing required test file: ${relFile}`);
+    }
+    if (listenerDir && !existsSync(resolve(listenerDir, relFile))) {
+      errors.push(`required foundation gate test file missing on disk: ${relFile}`);
+    }
+  }
+
+  if (input.exitStatus !== 0) {
+    errors.push(`test:foundation-gates exited with non-zero status ${String(input.exitStatus)}`);
+  }
+
+  const combined = `${input.stdout ?? ""}\n${input.stderr ?? ""}`;
+  const extractMetric = (label) => {
+    const matches = [...combined.matchAll(new RegExp(`(?:^|\\n)\\s*(?:ℹ|#)\\s+${label}\\s+(\\d+)\\b`, "g"))];
+    if (matches.length === 0) return null;
+    return Number(matches[matches.length - 1][1]);
+  };
+  const totalTests = extractMetric("tests");
+  const passedTests = extractMetric("pass");
+  const failedTests = extractMetric("fail");
+  const skippedTests = extractMetric("skipped");
+  const cancelledTests = extractMetric("cancelled");
+
+  if (totalTests === null || passedTests === null || failedTests === null) {
+    errors.push("test:foundation-gates output missing node:test summary metrics (tests/pass/fail)");
+  } else {
+    if (totalTests <= 0) {
+      errors.push("test:foundation-gates executed 0 tests (filtered-to-zero or empty run)");
+    }
+    if (failedTests > 0) {
+      errors.push(`test:foundation-gates reported ${failedTests} failing tests`);
+    }
+    if ((skippedTests ?? 0) > 0) {
+      errors.push(`test:foundation-gates reported ${skippedTests} skipped tests (skipping required gates is forbidden)`);
+    }
+    if ((cancelledTests ?? 0) > 0) {
+      errors.push(`test:foundation-gates reported ${cancelledTests} cancelled tests`);
+    }
+    if (passedTests !== totalTests) {
+      errors.push(`test:foundation-gates pass count (${passedTests}) !== total tests (${totalTests})`);
+    }
+  }
+
+  // Extract genuinely passing test titles (exclude skipped/failing/todo lines).
+  const passingTitles = [];
+  for (const rawLine of combined.split(/\r?\n/)) {
+    const specMatch = rawLine.match(/^\s*✔\s+(.+?)\s*\(\d+(?:\.\d+)?m?s\)\s*$/);
+    if (specMatch) {
+      passingTitles.push(specMatch[1]);
+      continue;
+    }
+    const tapMatch = rawLine.match(/^ok\s+\d+\s+-\s+(.+)$/);
+    if (tapMatch && !/#\s*(?:SKIP|TODO)\b/i.test(tapMatch[1])) {
+      passingTitles.push(tapMatch[1]);
+    }
+  }
+
+  for (const anchor of requiredAnchors) {
+    if (!passingTitles.some((title) => anchor.pattern.test(title))) {
+      errors.push(`test:foundation-gates missing passing anchor test for required group ${anchor.group}`);
+    }
+  }
+
+  return Object.freeze({
+    ok: errors.length === 0,
+    totalTests: totalTests ?? 0,
+    passedTests: passedTests ?? 0,
+    failedTests: failedTests ?? 0,
+    skippedTests: skippedTests ?? 0,
+    cancelledTests: cancelledTests ?? 0,
+    passingTitleCount: passingTitles.length,
+    errors: Object.freeze(errors),
   });
 }

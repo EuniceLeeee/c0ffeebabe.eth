@@ -125,6 +125,18 @@ export interface CapabilityVerificationRecord {
   readonly changedCapabilities: readonly AcceptanceCapabilityName[];
   readonly verifiedTargets: readonly string[];
   readonly fullAcceptanceReran: boolean;
+  readonly runId?: string;
+}
+
+export interface GlobalTouchIntegrityRecord {
+  readonly gate4Required: boolean;
+  readonly reportPresent: boolean;
+  readonly engineVerified: boolean;
+  readonly globalSingletonViolations: readonly string[];
+  readonly rule43Status: "PASS" | "FAIL" | "INCONCLUSIVE" | "NOT_EXECUTED";
+  readonly rule43MissingCount: number;
+  readonly rule43DuplicateCount: number;
+  readonly rule43UnexpectedCount: number;
 }
 
 export interface ProtocolAcceptanceReceipt {
@@ -141,6 +153,7 @@ export interface ProtocolAcceptanceReceipt {
   >;
   readonly capabilityFingerprints?: AcceptanceCapabilityFingerprints;
   readonly capabilityVerification?: CapabilityVerificationRecord;
+  readonly globalTouchIntegrity?: GlobalTouchIntegrityRecord;
   readonly families: Readonly<Record<string, FamilyAcceptanceRecord>>;
 }
 
@@ -177,6 +190,38 @@ export function diffAcceptanceWork(input: {
   readonly capabilityFingerprints?: AcceptanceCapabilityFingerprints;
   readonly capabilityInvalidation?: AcceptanceInvalidationScope;
 };
+export type AcceptanceSelectionMode = "explicit" | "auto";
+
+export interface AcceptanceReleaseAdmissionResult {
+  readonly passed: boolean;
+  readonly selectionMode: AcceptanceSelectionMode;
+  readonly receiptMissing: boolean;
+  readonly violations: readonly string[];
+  readonly globalViolations: readonly string[];
+  readonly familyViolations: readonly string[];
+  readonly allowedSelectors: readonly string[];
+  readonly excludedBySelector: Readonly<Record<string, readonly string[]>>;
+  readonly activeCount: number;
+  readonly tableAnchorBlock: number | null;
+  readonly ageBlocks: number | null;
+  readonly capabilityFingerprintsChecked: boolean;
+  readonly changedCapabilities: readonly AcceptanceCapabilityName[];
+}
+
+export function evaluateAcceptanceReleaseAdmission(input: {
+  readonly venuesRoot: string;
+  readonly receiptPath: string;
+  readonly currentHead: number;
+  readonly maxAgeBlocks?: number;
+  readonly environment?: Readonly<Record<string, string | undefined>>;
+  readonly listenerSrcRoot?: string;
+  readonly requireCapabilityFingerprints?: boolean;
+  readonly selectionMode?: AcceptanceSelectionMode;
+  readonly explicitSelectors?: readonly string[];
+  readonly disabledSelectors?: readonly string[];
+  readonly allowCredit?: boolean;
+}): AcceptanceReleaseAdmissionResult;
+
 export function assertProtocolAcceptanceLaunchReady(input: {
   readonly venuesRoot: string;
   readonly receiptPath: string;
@@ -187,10 +232,19 @@ export function assertProtocolAcceptanceLaunchReady(input: {
   readonly enforcement?: AcceptanceEnforcement;
   readonly listenerSrcRoot?: string;
   readonly requireCapabilityFingerprints?: boolean;
+  readonly selectionMode?: AcceptanceSelectionMode;
+  readonly explicitSelectors?: readonly string[];
+  readonly disabledSelectors?: readonly string[];
+  readonly allowCredit?: boolean;
 }): {
   readonly passed: boolean;
   readonly enforcement: AcceptanceEnforcement;
+  readonly selectionMode: AcceptanceSelectionMode;
   readonly violations: readonly string[];
+  readonly globalViolations: readonly string[];
+  readonly familyViolations: readonly string[];
+  readonly allowedSelectors: readonly string[];
+  readonly excludedBySelector: Readonly<Record<string, readonly string[]>>;
   readonly activeCount: number;
   readonly tableAnchorBlock: number;
   readonly ageBlocks: number;
@@ -297,3 +351,30 @@ export function classifyAcceptanceInvalidationScope(
   prevFingerprints: AcceptanceCapabilityFingerprints | null | undefined,
   nextFingerprints: AcceptanceCapabilityFingerprints,
 ): AcceptanceInvalidationScope;
+
+export declare const REQUIRED_FOUNDATION_GATE_TEST_FILES: readonly string[];
+export declare const REQUIRED_FOUNDATION_GATE_ANCHORS: readonly {
+  readonly group: string;
+  readonly pattern: RegExp;
+}[];
+
+export interface FoundationGateRunVerification {
+  readonly ok: boolean;
+  readonly totalTests: number;
+  readonly passedTests: number;
+  readonly failedTests: number;
+  readonly skippedTests: number;
+  readonly cancelledTests: number;
+  readonly passingTitleCount: number;
+  readonly errors: readonly string[];
+}
+
+export function verifyRequiredFoundationGateRun(input: {
+  readonly foundationScriptCommand: string;
+  readonly listenerDir?: string;
+  readonly exitStatus: number | null;
+  readonly stdout: string;
+  readonly stderr?: string;
+  readonly requiredFiles?: readonly string[];
+  readonly requiredAnchors?: readonly { readonly group: string; readonly pattern: RegExp }[];
+}): FoundationGateRunVerification;

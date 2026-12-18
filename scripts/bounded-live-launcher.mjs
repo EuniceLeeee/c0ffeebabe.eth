@@ -36,9 +36,11 @@ import {
   PRODUCTION_LIVE_STRATEGY_MATRIX,
   PRODUCTION_PAMM_OVERLAY_MODES,
   buildStrategyLiveBackrunEnv,
+  parseExplicitOrderflowSources,
   permitModeForLiveStrategy,
   redactOrderflowCredentials,
   resolveEnabledOrderflowSourcesFromReceivedCredentials,
+  resolveSelectedOptionalOrderflowSources,
   resolveStrategyPammOverlayMode,
   resolveSupervisorOrderflowCredentials,
   strategyRequiresMevBlockerKey,
@@ -207,6 +209,7 @@ export function parseArguments(args, { profileMode, defaultProfile, maxBlocks } 
   const effectiveMaxBlocks = maxBlocks ?? MAX_SOURCE_BLOCKS;
   let mode = 'check', blocks = sqlMode ? effectiveMaxBlocks : 2500, profile = expectedDefaultProfile;
   let run, resumePrices, freshPrices = false, profitMode, catchupSource, strategy, pammOverlay, releasePin;
+  let orderflowSources, enableServo = false;
   const seen = new Set();
   for (let i = 0; i < args.length; i++) {
     const key = args[i];
@@ -246,6 +249,10 @@ export function parseArguments(args, { profileMode, defaultProfile, maxBlocks } 
         'pamm-overlay must be off, shadow, live, 0, or 1',
       );
       pammOverlay = rawOverlay === '0' ? 'off' : rawOverlay === '1' ? 'live' : rawOverlay;
+    } else if (key === '--orderflow-sources') {
+      orderflowSources = parseExplicitOrderflowSources(args[++i]);
+    } else if (key === '--enable-servo') {
+      enableServo = true;
     } else if (key === '--profile') profile = args[++i];
     else if (key === '--run') run = args[++i];
     else throw new Error('unknown option');
@@ -261,10 +268,15 @@ export function parseArguments(args, { profileMode, defaultProfile, maxBlocks } 
   assert(catchupSource === undefined || ['check', 'broadcast'].includes(mode), 'catchup-source is a start/check option');
   assert(strategy === undefined || ['check', 'broadcast'].includes(mode), 'strategy is a start/check option');
   assert(pammOverlay === undefined || ['check', 'broadcast'].includes(mode), 'pamm-overlay is a start/check option');
+  assert((orderflowSources === undefined && !enableServo) || ['check', 'broadcast'].includes(mode), 'orderflow-sources is a start/check option');
   if (pammOverlay !== undefined) {
     resolveStrategyPammOverlayMode(strategy ?? 'blockscan', pammOverlay);
   }
-  return { mode, blocks, profile, run, resumePrices, freshPrices, profitMode, catchupSource, strategy, pammOverlay, releasePin };
+  const selectedOptionalSources = resolveSelectedOptionalOrderflowSources(strategy ?? 'blockscan', {
+    orderflowSources,
+    enableServo,
+  });
+  return { mode, blocks, profile, run, resumePrices, freshPrices, profitMode, catchupSource, strategy, pammOverlay, selectedOptionalSources, releasePin };
 }
 
 /** One strategy per process. Backrun reuses the BlockScan runtime with the configured victim trigger(s). */
@@ -751,7 +763,9 @@ async function start(options, profile, release) {
     const key = received.owner;
     assert.equal(new check.ethers.Wallet(key).address.toLowerCase(), profile.wallet.toLowerCase(), 'signer mismatch');
     const { credentialFileRecord, enabledOptionalSources } =
-      resolveEnabledOrderflowSourcesFromReceivedCredentials(strategy, received);
+      resolveEnabledOrderflowSourcesFromReceivedCredentials(strategy, received, {
+        requestedOptionalSources: options.selectedOptionalSources ?? [],
+      });
     if (isSql) {
       makeRunConfig(profile, join(profile.runs, 'preflight'), release, {
         resumePrices,

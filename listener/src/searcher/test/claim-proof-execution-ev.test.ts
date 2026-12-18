@@ -24,10 +24,13 @@ import { ClaimRegistry } from "../claim/claim-registry.js";
 import { claimInstanceKey } from "../sql-claim-tables.js";
 import { evaluateClaimOpportunities } from "../claim/claim-candidate-source.js";
 import {
+  assembleClaimExecutionPlan,
   buildClaimExitPlan,
   extractExitScreenEdges,
   selectClaimExitPaths,
 } from "../claim/claim-exit-planner.js";
+import { buildCompiledClaimBotVmCalldata } from "../claim/claim-acceptance-gates.js";
+import { executionBoundaryViolations } from "./execution-boundary.js";
 import { inspectRuntime } from "./runtime-program-testkit.js";
 
 const WETH = ADDR.WETH.toLowerCase();
@@ -1016,5 +1019,148 @@ test("ClaimCandidateSource records dry-run submissions and compares bribe modes 
   assert.equal(
     repricedClaimTargets[1]!.replacementUuid,
     `${loweredReport.settledWave.replacementGroupKey}:${loweredReport.settledWave.targetBlock + 1}`,
+  );
+});
+
+test("C02: Claim Gate 3 and production buildClaimExitPlan share canonical assembleClaimExecutionPlan and enforce zero-vs-multi-leg preconditions", () => {
+  const def = JSON.parse(
+    readFileSync(
+      new URL(
+        "../venues/selector-native/selector-bc25cf77-family/selector-bc25cf77.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  const claimPlugin = compileSelectorNativeClaimFamily(def);
+  const metadata = Object.freeze({ reserveIndex: 0, programId: "v2-skim" });
+  const key = claimInstanceKey({
+    chainId: 1,
+    selector: "0xbc25cf77",
+    target: PAIR,
+    poolNamespace: null,
+    poolId: null,
+    tokenOut: WETH,
+  });
+
+  // 1) Identical zero-exit-leg input -> Gate 3 buildCompiledClaimBotVmCalldata and Live buildClaimExitPlan produce BYTE-IDENTICAL calldata
+  const gate3Calldata = buildCompiledClaimBotVmCalldata({
+    binding: {
+      claimInstanceKey: key,
+      selector: "0xbc25cf77",
+      target: PAIR,
+      tokenOut: WETH,
+      programKey: "v2-skim",
+      programId: "v2-skim",
+      programHash: "0x" + "aa".repeat(32),
+      sideKey: "token0",
+      otherTokens: [USDC],
+      metadata,
+      actionGroupKey: `v2-skim:${PAIR}`,
+      anchorBlockHash: SOURCE.hash,
+      templateCodeHash: "0x" + "bb".repeat(32),
+    },
+    claimPlugin,
+    executor: EXECUTOR,
+  });
+
+  const liveBuilt = buildClaimExitPlan({
+    claimQuote: {
+      instance: {
+        claimInstanceKey: key,
+        selector: "0xbc25cf77",
+        familyId: claimPlugin.manifest.familyId,
+        actionAdapterId: claimPlugin.manifest.ownedActionAdapterIds[0]!,
+        target: PAIR,
+        tokenOut: WETH,
+        otherTokens: [USDC],
+        sideKey: "token0",
+        metadata,
+        actionGroupKey: `v2-skim:${PAIR}`,
+        claim: claimPlugin.claim,
+      },
+      amount: 1_000_000_000_000_000n,
+      source: SOURCE,
+    },
+    candidate: {
+      settlementToken: WETH,
+      hops: 0,
+      exitEdges: [],
+      exitEdgeIds: [],
+      expectedOut: 1_000_000_000_000_000n,
+      expectedEthValue: 1_000_000_000_000_000n,
+      effectiveBribeMode: "coinbase-transfer",
+    },
+    executor: EXECUTOR,
+    minimumReturn: 1n,
+    quoteToleranceRawUnits: 0n,
+    preferRawEntry: true,
+  });
+  assert.ok(liveBuilt, "C02: production buildClaimExitPlan must build zero-exit-leg plan");
+  assert.equal(
+    gate3Calldata,
+    liveBuilt.calldata,
+    "C02: Gate 3 and Live buildClaimExitPlan must produce byte-identical calldata from assembleClaimExecutionPlan",
+  );
+
+  // 2) Separate zero-exit-leg vs multi-exit-leg preconditions fail closed cleanly
+  const pseudoProg = claimPlugin.claim.execution.buildPseudoLegProgram({
+    target: PAIR,
+    tokenOut: TOKEN_X,
+    executor: EXECUTOR,
+    recipient: EXECUTOR,
+    sideKey: "token0",
+    metadata,
+  });
+  const badZeroHopMismatch = assembleClaimExecutionPlan({
+    claimActionAdapterId: claimPlugin.manifest.ownedActionAdapterIds[0]!,
+    claimTarget: PAIR,
+    claimProgram: pseudoProg,
+    claimToken: TOKEN_X,
+    settlementToken: WETH,
+    exitLegs: [],
+    executor: EXECUTOR,
+    minimumReturn: 1n,
+  });
+  assert.equal(badZeroHopMismatch, null, "C02: zero-exit-leg plan with claimToken !== settlementToken must fail closed");
+
+  const badZeroMinReturn = assembleClaimExecutionPlan({
+    claimActionAdapterId: claimPlugin.manifest.ownedActionAdapterIds[0]!,
+    claimTarget: PAIR,
+    claimProgram: pseudoProg,
+    claimToken: WETH,
+    settlementToken: WETH,
+    exitLegs: [],
+    executor: EXECUTOR,
+    minimumReturn: 0n,
+  });
+  assert.equal(badZeroMinReturn, null, "C02: minimumReturn < 1n must fail closed");
+
+  const badDisjointMultiHop = assembleClaimExecutionPlan({
+    claimActionAdapterId: claimPlugin.manifest.ownedActionAdapterIds[0]!,
+    claimTarget: PAIR,
+    claimProgram: pseudoProg,
+    claimToken: TOKEN_X,
+    settlementToken: WETH,
+    exitLegs: [
+      { tokenIn: TOKEN_X, tokenOut: TOKEN_M, program: "0x0102" },
+      { tokenIn: USDC, tokenOut: WETH, program: "0x0103" }, // broken chain: TOKEN_M !== USDC!
+    ],
+    executor: EXECUTOR,
+    minimumReturn: 1n,
+  });
+  assert.equal(badDisjointMultiHop, null, "C02: non-contiguous multi-hop exitLegs must fail closed");
+
+  // 3) Deliberate disconnect: hand-constructing runtime-claim-exit-flow root inside claim-acceptance-gates.ts MUST fail boundary check!
+  const gatesSrc = readFileSync(new URL("../claim/claim-acceptance-gates.ts", import.meta.url), "utf8");
+  assert.deepEqual(executionBoundaryViolations("src/searcher/claim/claim-acceptance-gates.ts", gatesSrc), []);
+  const dupRootSrc = gatesSrc.replace(
+    "const assembled = assembleClaimExecutionPlan({",
+    'const dupRoot = { adapterId: "runtime-claim-exit-flow" }; const assembled = assembleClaimExecutionPlan({',
+  );
+  const dupViolations = executionBoundaryViolations("src/searcher/claim/claim-acceptance-gates.ts", dupRootSrc);
+  assert.ok(
+    dupViolations.some((v) => v.includes("runtime-claim-exit-flow")),
+    `C02/C03: duplicating runtime-claim-exit-flow root in claim-acceptance-gates.ts must be caught, got ${dupViolations.join("; ")}`,
   );
 });

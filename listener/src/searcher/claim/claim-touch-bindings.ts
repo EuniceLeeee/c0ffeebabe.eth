@@ -14,7 +14,16 @@ import {
   productionPoolLogScopes,
 } from "../venues/production-pool-log-scopes.js";
 import type { BlockTouchedObservation } from "../blockscan-touched-state.js";
-import type { Rule43OutcomeStatus } from "../parquet-edge-touch-bindings.js";
+import {
+  formatRule43SkipCounts,
+  reconcileRule43TargetOutcomes,
+  type ExternalContractLogFact,
+  type Rule43MergeReconciliationOptions,
+  type Rule43OutcomeStatus,
+  type Rule43SkipCategory,
+  type Rule43SkipCounts,
+  type Rule43TargetReconciliation,
+} from "../parquet-edge-touch-bindings.js";
 import type { SqlExtraPoolTouch } from "../strict-production-runtime-session.js";
 import type {
   ClaimBindingEntry,
@@ -528,11 +537,14 @@ export function buildClaimRefreshIndicesFromTables(input: {
   readonly instances: readonly ClaimInstanceRow[];
   readonly bindings: Readonly<Record<string, ClaimBindingEntry>>;
   readonly touchBindingsByKey: ReadonlyMap<string, ClaimTouchBindingRow>;
+  /** Optional filter: when set, builds ONLY the dependency bindings for this external contract address. */
+  readonly onlyDependencyAddress?: string;
 }): {
   readonly pairAndDependencyIndex: PoolLegRefreshIndex;
   readonly tokenContractIndex: PoolLegRefreshIndex;
   readonly knownTargets: ReadonlySet<string>;
 } {
+  const onlyDepLow = input.onlyDependencyAddress ? normAddr(input.onlyDependencyAddress) : null;
   const pairAndDepBindings: PoolLegBinding[] = [];
   const tokenBindings: PoolLegBinding[] = [];
   const knownTargets = new Set<string>();
@@ -571,6 +583,7 @@ export function buildClaimRefreshIndicesFromTables(input: {
     for (const extra of touchRow?.touches ?? []) {
       const depAddr = normAddr(extra.poolAddress);
       if (!depAddr || depAddr === targetLow) continue;
+      if (onlyDepLow && depAddr !== onlyDepLow) continue;
       const depKey = `${depAddr}:${extra.poolId ?? ""}:${extra.poolNamespace ?? ""}`;
       if (seenExtra.has(depKey)) continue;
       seenExtra.add(depKey);
@@ -588,27 +601,29 @@ export function buildClaimRefreshIndicesFromTables(input: {
     }
   }
 
-  for (const [groupKey, targetLow] of targetByGroup.entries()) {
-    const assets = [...(tokensByGroup.get(groupKey) ?? [])].sort();
-    pairAndDepBindings.push({
-      legId: groupKey,
-      stateKey: groupKey,
-      poolAddress: targetLow,
-      activity: {
-        on: ["call-target", "log-emitter", "asset-transfer-endpoint"],
-        assets,
-      },
-    });
-    for (const tok of assets) {
-      tokenBindings.push({
+  if (!onlyDepLow) {
+    for (const [groupKey, targetLow] of targetByGroup.entries()) {
+      const assets = [...(tokensByGroup.get(groupKey) ?? [])].sort();
+      pairAndDepBindings.push({
         legId: groupKey,
         stateKey: groupKey,
-        poolAddress: tok,
+        poolAddress: targetLow,
         activity: {
-          on: ["call-target", "log-emitter"],
-          assets: [],
+          on: ["call-target", "log-emitter", "asset-transfer-endpoint"],
+          assets,
         },
       });
+      for (const tok of assets) {
+        tokenBindings.push({
+          legId: groupKey,
+          stateKey: groupKey,
+          poolAddress: tok,
+          activity: {
+            on: ["call-target", "log-emitter"],
+            assets: [],
+          },
+        });
+      }
     }
   }
 
@@ -660,6 +675,9 @@ export interface ClaimRule43CausalTarget {
   readonly totalTargets: number;
   readonly boundInstances: readonly ClaimInstanceRow[];
   readonly bindingFingerprint: string;
+  /** Optional seed txHashes harvested from Discovery witnesses and shared Parquet `externalContractFacts`. */
+  readonly candidateTxHashes?: readonly string[];
+  readonly wakingCandidateTxHashes?: readonly string[];
 }
 
 export type ClaimRule43ProbeOutcome =
@@ -687,6 +705,9 @@ export interface ClaimRule43ContractOutcome {
   readonly passed: boolean;
   readonly cached?: boolean;
   readonly failureReason?: string;
+  readonly candidateTxCount?: number;
+  readonly skipCounts?: Rule43SkipCounts;
+  readonly primarySkipReason?: Rule43SkipCategory;
 }
 
 export const CLAIM_RULE43_MIN_CHANGE_RATIO = 0.25;
@@ -705,6 +726,7 @@ export interface ClaimRule4AuditResult {
   readonly failureReasons: readonly string[];
   readonly rule43Status?: ClaimRule43AggregateStatus;
   readonly causalPrecisionOutcomes?: readonly ClaimRule43ContractOutcome[];
+  readonly reconciliation?: Rule43TargetReconciliation;
 }
 
 /**
@@ -1022,6 +1044,7 @@ export function collectClaimRule43CausalTargets(input: {
   readonly instances: readonly ClaimInstanceRow[];
   readonly bindings: Readonly<Record<string, ClaimBindingEntry>>;
   readonly touchRows: readonly ClaimTouchBindingRow[];
+  readonly externalContractFacts?: ReadonlyMap<string, ExternalContractLogFact>;
 }): readonly ClaimRule43CausalTarget[] {
   const selLow = input.selector.toLowerCase();
   const touchByKey = new Map(input.touchRows.map((r) => [r.claimInstanceKey, r]));
@@ -1029,6 +1052,7 @@ export function collectClaimRule43CausalTargets(input: {
     readonly targets: Set<string>;
     readonly instancesByKey: Map<string, ClaimInstanceRow>;
     readonly fpLines: Set<string>;
+    readonly witnessBlockByHash: Map<string, number>;
   };
   const byContract = new Map<string, Acc>();
 
@@ -1056,13 +1080,25 @@ export function collectClaimRule43CausalTargets(input: {
 
       let acc = byContract.get(depAddr);
       if (!acc) {
-        acc = { targets: new Set<string>(), instancesByKey: new Map(), fpLines: new Set<string>() };
+        acc = {
+          targets: new Set<string>(),
+          instancesByKey: new Map(),
+          fpLines: new Set<string>(),
+          witnessBlockByHash: new Map(),
+        };
         byContract.set(depAddr, acc);
       }
       acc.targets.add(targetLow);
       acc.instancesByKey.set(inst.claimInstanceKey, inst);
       const onList = [...(dep.activity?.on ?? ["call-target", "log-emitter"])].sort().join(",");
       acc.fpLines.add(`${inst.claimInstanceKey}|${targetLow}|${inst.tokenOut.toLowerCase()}|${onList}`);
+      for (const w of inst.witnesses ?? []) {
+        const h = typeof w.txHash === "string" ? w.txHash.toLowerCase() : "";
+        if (!/^0x[0-9a-f]{64}$/.test(h)) continue;
+        const blk = typeof w.blockNumber === "number" ? w.blockNumber : 0;
+        const prevBlk = acc.witnessBlockByHash.get(h) ?? -1;
+        if (blk > prevBlk) acc.witnessBlockByHash.set(h, blk);
+      }
     }
   }
 
@@ -1074,6 +1110,24 @@ export function collectClaimRule43CausalTargets(input: {
       a.claimInstanceKey.localeCompare(b.claimInstanceKey),
     );
     const bindingFingerprint = sha256Hex([...acc.fpLines].sort().join("\n"));
+    const extFact = input.externalContractFacts?.get(contractAddress);
+    const orderedTxs: string[] = [];
+    const wakingTxs: string[] = [];
+    const seenTx = new Set<string>();
+    const pushTx = (raw: string, isWaking: boolean) => {
+      const h = raw.toLowerCase();
+      if (!/^0x[0-9a-f]{64}$/.test(h) || seenTx.has(h)) return;
+      seenTx.add(h);
+      orderedTxs.push(h);
+      if (isWaking) wakingTxs.push(h);
+    };
+    for (const h of extFact?.sampleWakeTxHashes ?? []) pushTx(h, true);
+    for (const h of extFact?.sampleTxHashes ?? []) pushTx(h, false);
+    for (const [h] of [...acc.witnessBlockByHash.entries()].sort((a, b) =>
+      b[1] !== a[1] ? b[1] - a[1] : a[0].localeCompare(b[0]),
+    )) {
+      pushTx(h, false);
+    }
     out.push(
       Object.freeze({
         contractAddress,
@@ -1081,6 +1135,8 @@ export function collectClaimRule43CausalTargets(input: {
         totalTargets: acc.targets.size,
         boundInstances: Object.freeze(boundInstances),
         bindingFingerprint,
+        ...(orderedTxs.length > 0 ? { candidateTxHashes: Object.freeze(orderedTxs) } : {}),
+        ...(wakingTxs.length > 0 ? { wakingCandidateTxHashes: Object.freeze(wakingTxs) } : {}),
       }),
     );
   }
@@ -1149,32 +1205,21 @@ export function scoreClaimRule43CausalOutcomes(
 export function mergeClaimRule43IntoAuditResult(
   base: ClaimRule4AuditResult,
   outcomes: readonly ClaimRule43ContractOutcome[],
-  options?: { readonly expectedTargetCount?: number },
+  options?: Rule43MergeReconciliationOptions,
 ): ClaimRule4AuditResult {
-  const expectedTargetCount = options?.expectedTargetCount ?? 0;
-  if (outcomes.length === 0) {
-    if (expectedTargetCount > 0) {
-      const reason = `Rule 4.3 NOT_EXECUTED: ${expectedTargetCount} shared Claim dependency contract(s) required causal replay verification, but 0 outcomes were produced`;
-      const reasons = base.failureReasons.includes(reason)
-        ? base.failureReasons
-        : Object.freeze([...base.failureReasons, reason]);
-      return Object.freeze({
-        ...base,
-        passed: false,
-        rule43Status: "NOT_EXECUTED" as const,
-        failureReasons: reasons,
-        causalPrecisionOutcomes: Object.freeze([]),
-      });
-    }
+  const reconciliation = reconcileRule43TargetOutcomes(outcomes, options);
+  if (outcomes.length === 0 && reconciliation.expectedCount === 0 && reconciliation.passed) {
     return Object.freeze({
       ...base,
       rule43Status: "PASS" as const,
       causalPrecisionOutcomes: Object.freeze([]),
+      reconciliation,
     });
   }
   const reasons = [...base.failureReasons];
   let passed = base.passed;
   let hasFail = false;
+  let hasNotExecuted = false;
   let hasInconclusive = false;
   for (const o of outcomes) {
     const status: Rule43OutcomeStatus = o.status ?? (o.passed ? "PASS" : "FAIL");
@@ -1188,23 +1233,35 @@ export function mergeClaimRule43IntoAuditResult(
       if (!reasons.includes(reason)) reasons.push(reason);
     } else {
       hasInconclusive = true;
+      const diagStr = formatRule43SkipCounts(o.skipCounts);
+      const diagSuffix = diagStr.length > 0 ? `, diag=${diagStr}` : "";
       const reason =
         o.failureReason ??
-        `Rule 4.3 INCONCLUSIVE: unscoped shared contract ${o.contractAddress} (${o.totalTargets} claim targets in ${o.selector}) could not complete causal replay verification (evaluated=${o.evaluatedTargets}, sampledTxs=${o.sampledTxCount}); fail-closed until causal proof passes`;
+        `Rule 4.3 INCONCLUSIVE: unscoped shared contract ${o.contractAddress} (${o.totalTargets} claim targets in ${o.selector}) could not complete causal replay verification (evaluated=${o.evaluatedTargets}, sampledTxs=${o.sampledTxCount}${diagSuffix}); fail-closed until causal proof passes`;
       if (!reasons.includes(reason)) reasons.push(reason);
+    }
+  }
+  if (!reconciliation.passed) {
+    passed = false;
+    hasNotExecuted = true;
+    for (const r of reconciliation.globalFailureReasons) {
+      if (!reasons.includes(r)) reasons.push(r);
     }
   }
   const rule43Status: ClaimRule43AggregateStatus = hasFail
     ? "FAIL"
-    : hasInconclusive
-      ? "INCONCLUSIVE"
-      : "PASS";
+    : hasNotExecuted
+      ? "NOT_EXECUTED"
+      : hasInconclusive
+        ? "INCONCLUSIVE"
+        : "PASS";
   return Object.freeze({
     ...base,
-    passed: passed && rule43Status === "PASS",
+    passed: passed && rule43Status === "PASS" && reconciliation.passed,
     rule43Status,
     failureReasons: Object.freeze(reasons),
     causalPrecisionOutcomes: Object.freeze([...outcomes]),
+    reconciliation,
   });
 }
 

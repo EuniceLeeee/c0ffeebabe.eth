@@ -1374,7 +1374,7 @@ const JSON_RPC_HTTPS_AGENT = new HttpsAgent({ keepAlive: true, maxSockets: 128, 
  */
 export function postJsonRpc(
   endpoint: string,
-  payload: JsonRpcPayload,
+  payload: JsonRpcPayload | readonly JsonRpcPayload[],
   signal: AbortSignal,
   onTiming?: (timing: JsonRpcHttpTiming) => void,
 ): Promise<JsonRpcHttpResponse> {

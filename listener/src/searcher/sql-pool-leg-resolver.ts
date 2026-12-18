@@ -1,4 +1,4 @@
-import type { BlockTouchedStateKeyResolver } from "./blockscan-touched-state.js";
+import type { BlockTouchedObservation, BlockTouchedStateKeyResolver } from "./blockscan-touched-state.js";
 import type { LoadedTouchBindingsTable } from "./parquet-edge-touch-bindings.js";
 import {
   PoolLegRefreshIndex,
@@ -6,6 +6,7 @@ import {
   observePoolLegRefresh,
   publishedPoolLegIndex,
   touchedPoolKey,
+  type ObservedPoolLegRefresh,
   type PoolActivityRule,
   type PoolLegBinding,
   type PoolLogScopes,
@@ -38,6 +39,52 @@ export interface SqlPoolLegResolverOutput {
   readonly primaryIndex: PoolLegRefreshIndex;
   readonly extraIndex: PoolLegRefreshIndex | null;
   readonly resolver: BlockTouchedStateKeyResolver;
+  /** Live-identical per-family isolated primary-pool observation evaluator. */
+  readonly observePrimary: (observation: BlockTouchedObservation) => ObservedPoolLegRefresh;
+  /** Live-identical per-family isolated extra-touch observation evaluator. */
+  readonly observeExtra: (observation: BlockTouchedObservation) => ObservedPoolLegRefresh;
+}
+
+const EMPTY_OBSERVED_SQL_REFRESH: ObservedPoolLegRefresh = Object.freeze({
+  legIds: Object.freeze([] as readonly string[]),
+  stateKeys: Object.freeze([] as readonly string[]),
+  directLegIds: Object.freeze([] as readonly string[]),
+  directStateKeys: Object.freeze([] as readonly string[]),
+  directPools: Object.freeze([] as readonly { poolAddress: string; poolId?: string }[]),
+  touchedPoolKeys: Object.freeze([] as readonly string[]),
+  fallbackLegIds: Object.freeze([] as readonly string[]),
+  fallbackManagers: Object.freeze([] as readonly string[]),
+});
+
+/**
+ * Resolves the production per-selector isolated `PoolLogScopes` map used by Live
+ * (`buildSqlPoolLegResolver`) and Gate 4.3 (`createRpcRule43CausalProbers`), preserving
+ * custom non-production scope overrides for fail-closed tests.
+ */
+export function resolveFamilyPoolLogScopesMap(input: {
+  readonly edges: readonly Pick<SqlPriceEdge, "selector">[];
+  readonly poolLogScopes?: PoolLogScopes;
+  readonly selectorDefinitionsOverride?: ReadonlyMap<string, SelectorNativeExecutionDefinition>;
+}): {
+  readonly poolLogScopes: PoolLogScopes;
+  readonly familyPoolLogScopes: ReadonlyMap<string, PoolLogScopes> | undefined;
+} {
+  const prodScopes = productionPoolLogScopes();
+  const isCustomScopeOverride = input.poolLogScopes !== undefined && input.poolLogScopes !== prodScopes;
+  let familyPoolLogScopes: Map<string, PoolLogScopes> | undefined;
+  if (!isCustomScopeOverride) {
+    familyPoolLogScopes = new Map();
+    for (const edge of input.edges) {
+      const sel = edge.selector.toLowerCase();
+      if (familyPoolLogScopes.has(sel)) continue;
+      const fam = familyTouchedScopeForSelector(sel, input.selectorDefinitionsOverride);
+      if (fam) familyPoolLogScopes.set(sel, fam.poolLogScopes);
+    }
+  }
+  return {
+    poolLogScopes: input.poolLogScopes ?? prodScopes,
+    familyPoolLogScopes,
+  };
 }
 
 /**
@@ -148,15 +195,20 @@ export function buildSqlPoolLegResolverFromActivity(
     }
   }
 
-  const resolver: BlockTouchedStateKeyResolver = Object.freeze((observation, _block, countHit, physicalHit) => {
-    const pool = primaryDispatcher
+  const observePrimary = (observation: BlockTouchedObservation): ObservedPoolLegRefresh =>
+    primaryDispatcher
       ? primaryDispatcher.observe(observation)
       : observePoolLegRefresh(primaryIndex, observation, input.poolLogScopes);
-    const extra = extraDispatcher
+  const observeExtra = (observation: BlockTouchedObservation): ObservedPoolLegRefresh =>
+    extraDispatcher
       ? extraDispatcher.observe(observation)
       : extraIndex
         ? observePoolLegRefresh(extraIndex, observation, input.poolLogScopes)
-        : undefined;
+        : EMPTY_OBSERVED_SQL_REFRESH;
+
+  const resolver: BlockTouchedStateKeyResolver = Object.freeze((observation, _block, countHit, physicalHit) => {
+    const pool = observePrimary(observation);
+    const extra = extraDispatcher || extraIndex ? observeExtra(observation) : undefined;
     const hitLegIds = extra?.legIds.length ? [...new Set([...pool.legIds, ...extra.legIds])] : pool.legIds;
     const hitPoolKeys = extra?.touchedPoolKeys.length
       ? [...new Set([...pool.touchedPoolKeys, ...extra.touchedPoolKeys])]
@@ -186,7 +238,7 @@ export function buildSqlPoolLegResolverFromActivity(
     return hitLegIds;
   });
 
-  return { primaryIndex, extraIndex, resolver };
+  return { primaryIndex, extraIndex, resolver, observePrimary, observeExtra };
 }
 
 export interface BuildSqlPoolLegResolverInput {
@@ -221,23 +273,16 @@ export function buildSqlPoolLegResolver(
     selectorDefinitionsOverride: input.selectorDefinitionsOverride,
     touchBindings: input.touchBindings,
   });
-  const prodScopes = productionPoolLogScopes();
-  const isCustomScopeOverride = input.poolLogScopes !== undefined && input.poolLogScopes !== prodScopes;
-  let familyPoolLogScopes: Map<string, PoolLogScopes> | undefined;
-  if (!isCustomScopeOverride) {
-    familyPoolLogScopes = new Map();
-    for (const edge of activeEdges) {
-      const sel = edge.selector.toLowerCase();
-      if (familyPoolLogScopes.has(sel)) continue;
-      const fam = familyTouchedScopeForSelector(sel, input.selectorDefinitionsOverride);
-      if (fam) familyPoolLogScopes.set(sel, fam.poolLogScopes);
-    }
-  }
+  const { poolLogScopes, familyPoolLogScopes } = resolveFamilyPoolLogScopesMap({
+    edges: activeEdges,
+    poolLogScopes: input.poolLogScopes,
+    selectorDefinitionsOverride: input.selectorDefinitionsOverride,
+  });
   return buildSqlPoolLegResolverFromActivity({
     edges: activeEdges,
     primaryPoolActivity: sqlPoolActivity,
     extraPoolTouches: finalExtraPoolTouches,
-    poolLogScopes: input.poolLogScopes ?? prodScopes,
+    poolLogScopes,
     familyPoolLogScopes,
   });
 }

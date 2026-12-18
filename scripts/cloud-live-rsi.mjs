@@ -13,7 +13,9 @@ import {
   buildClientCredentialPayload,
   normalizeMevBlockerKey,
   normalizeOwnerPrivateKey,
+  parseExplicitOrderflowSources,
   resolveClientPammOverlayMode,
+  resolveSelectedOptionalOrderflowSources,
   strategyRequiresMevBlockerKey,
 } from './cloud-live.mjs';
 
@@ -36,6 +38,8 @@ export function parseRsiArgs(args) {
   let profitMode;
   let catchupSource;
   let pammOverlay;
+  let orderflowSources;
+  let enableServo = false;
   let launchCurrentFirst = false;
 
   const seen = new Set();
@@ -45,6 +49,10 @@ export function parseRsiArgs(args) {
     seen.add(key);
     if (key === '--launch-current-first') {
       launchCurrentFirst = true;
+      continue;
+    }
+    if (key === '--enable-servo') {
+      enableServo = true;
       continue;
     }
     const value = args[++i];
@@ -75,6 +83,8 @@ export function parseRsiArgs(args) {
     } else if (key === '--pamm-overlay') {
       assert(['off', 'shadow', 'live', '0', '1'].includes(value), 'pamm-overlay must be off, shadow, live, 0, or 1');
       pammOverlay = value === '0' ? 'off' : value === '1' ? 'live' : value;
+    } else if (key === '--orderflow-sources') {
+      orderflowSources = parseExplicitOrderflowSources(value);
     } else {
       throw new Error(`unknown option: ${key}`);
     }
@@ -82,6 +92,10 @@ export function parseRsiArgs(args) {
   if (pammOverlay !== undefined) {
     resolveClientPammOverlayMode(strategy, pammOverlay);
   }
+  const selectedOptionalSources = resolveSelectedOptionalOrderflowSources(strategy, {
+    orderflowSources,
+    enableServo,
+  });
   return {
     rounds,
     blocks,
@@ -92,6 +106,7 @@ export function parseRsiArgs(args) {
     profitMode,
     catchupSource,
     pammOverlay,
+    selectedOptionalSources,
     launchCurrentFirst,
   };
 }
@@ -218,6 +233,7 @@ function buildRemoteLauncherCommand(config, mode, opts, freshPrices) {
     '--strategy',
     opts.strategy,
     ...(opts.pammOverlay === undefined ? [] : ['--pamm-overlay', opts.pammOverlay]),
+    ...(opts.selectedOptionalSources?.length ? ['--orderflow-sources', opts.selectedOptionalSources.join(',')] : []),
     ...(config.profile === undefined ? [] : ['--profile', config.profile]),
   ].join(' ');
 }
@@ -255,7 +271,9 @@ export async function runRsiLoop(args, deps = {}) {
   const secrets = parseEnv(readFile(config.envFile));
   failureStage = 'validating credential format';
   const credentialPayload = JSON.stringify(
-    buildClientCredentialPayload(opts.strategy, secrets),
+    buildClientCredentialPayload(opts.strategy, secrets, {
+      selectedOptionalSources: opts.selectedOptionalSources,
+    }),
   );
 
   const runSsh = deps.runSsh ?? ((cmd, input) => defaultRunSsh(config, cmd, input));

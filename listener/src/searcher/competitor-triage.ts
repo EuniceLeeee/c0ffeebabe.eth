@@ -1970,6 +1970,37 @@ export function parseShadowSubmissionGroupsFromContents(
       const targetBlock = Number(row.targetBlock);
       if (!Number.isSafeInteger(targetBlock) || targetBlock <= 0) continue;
 
+      const statusRaw = typeof row.status === "string" ? row.status.trim().toLowerCase() : "";
+      const eventRaw = typeof row.event === "string" ? row.event.trim().toLowerCase() : "";
+      const kindRaw = typeof row.kind === "string" ? row.kind.trim().toLowerCase() : "";
+      if (
+        statusRaw === "seen" ||
+        statusRaw === "observed" ||
+        statusRaw === "no_opportunity" ||
+        statusRaw === "skipped" ||
+        statusRaw === "filtered" ||
+        statusRaw === "filtered_drop" ||
+        statusRaw === "rejected" ||
+        statusRaw === "cancelled" ||
+        eventRaw === "seen" ||
+        eventRaw === "observed" ||
+        kindRaw === "seen" ||
+        kindRaw === "observed"
+      ) {
+        continue;
+      }
+      const hasSubmissionPayload =
+        row.coinbaseBidWei !== undefined ||
+        row.coinbaseBribeWei !== undefined ||
+        row.netProfitWei !== undefined ||
+        row.expectedNetProfitWei !== undefined ||
+        row.grossProfitWeth !== undefined ||
+        row.expectedGrossProfitWeth !== undefined ||
+        typeof row.bundleHash === "string" ||
+        row.mode === "live" ||
+        row.mode === "dry-run";
+      if (!hasSubmissionPayload) continue;
+
       const gross = parseDecimalBigInt(row.grossProfitWeth ?? row.expectedGrossProfitWeth);
       const bid = parseDecimalBigInt(row.coinbaseBidWei ?? row.coinbaseBribeWei);
       const net = parseDecimalBigInt(row.netProfitWei ?? row.expectedNetProfitWei);

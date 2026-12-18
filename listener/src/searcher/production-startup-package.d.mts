@@ -254,6 +254,14 @@ export function withScopedOrderflowSourceExtensions<T>(
   extraSpecs: readonly (Partial<OrderflowSourceSpec> & { readonly id: string })[],
   fn: () => T,
 ): T;
+export function parseExplicitOrderflowSources(raw: string): readonly string[];
+export function resolveSelectedOptionalOrderflowSources(
+  strategy?: string,
+  options?: {
+    readonly orderflowSources?: string | readonly string[];
+    readonly enableServo?: boolean;
+  },
+): readonly string[];
 export function normalizeOwnerPrivateKey(value: unknown): string;
 export function normalizeOrderflowCredentialValue(
   spec: OrderflowSourceSpec,
@@ -263,7 +271,10 @@ export function normalizeMevBlockerKey(value: unknown): string;
 export function buildClientCredentialPayload(
   strategy?: string,
   secrets?: Readonly<Record<string, string | undefined>>,
-  options?: { readonly confirmation?: string },
+  options?: {
+    readonly confirmation?: string;
+    readonly selectedOptionalSources?: readonly string[];
+  },
 ): Record<string, string>;
 export function validateReceivedLiveCredentials(
   value: unknown,
@@ -271,6 +282,7 @@ export function validateReceivedLiveCredentials(
 export function resolveEnabledOrderflowSourcesFromReceivedCredentials(
   strategy?: string,
   received?: Readonly<Record<string, unknown>>,
+  options?: { readonly requestedOptionalSources?: readonly string[] },
 ): {
   readonly credentialFileRecord: Readonly<Record<string, string>>;
   readonly enabledOptionalSources: readonly string[];
@@ -398,10 +410,15 @@ export interface SealedPackageFamilyActivationResult {
     readonly passed: boolean;
     readonly enforcement: "enforce" | "advisory";
     readonly violations: readonly string[];
+    readonly globalViolations: readonly string[];
+    readonly familyViolations: readonly string[];
+    readonly allowedSelectors: readonly string[];
+    readonly excludedBySelector: Readonly<Record<string, readonly string[]>>;
     readonly activeCount: number;
     readonly tableAnchorBlock: number;
     readonly ageBlocks: number;
   } | null;
+  readonly excludedBySelector: Readonly<Record<string, readonly string[]>>;
 }
 
 export function resolveSealedPackageFamilyActivation(input: {
@@ -412,8 +429,11 @@ export function resolveSealedPackageFamilyActivation(input: {
   readonly enforceLaunchReady?: boolean;
   readonly environment?: Readonly<Record<string, string | undefined>>;
   readonly disabledSelectors?: string | Iterable<string> | null;
+  readonly allowCredit?: boolean;
   readonly listenerSrcRoot?: string;
   readonly requireCapabilityFingerprints?: boolean;
+  readonly selectionMode?: "explicit" | "auto";
+  readonly explicitSelectors?: readonly string[];
 }): SealedPackageFamilyActivationResult;
 
 export function verifySealedPackageAcceptedFamilies(input: {
@@ -429,6 +449,10 @@ export function verifySealedPackageAcceptedFamilies(input: {
   readonly passed: boolean;
   readonly enforcement: "enforce" | "advisory";
   readonly violations: readonly string[];
+  readonly globalViolations: readonly string[];
+  readonly familyViolations: readonly string[];
+  readonly allowedSelectors: readonly string[];
+  readonly excludedBySelector: Readonly<Record<string, readonly string[]>>;
   readonly activeCount: number;
   readonly tableAnchorBlock: number;
   readonly ageBlocks: number;

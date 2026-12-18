@@ -47,7 +47,6 @@ import {
 } from "../blockscan-effective-mid.js";
 import { initEvents } from "../events.js";
 import { createBundleRouter } from "../execution/bundle-router.js";
-import { resolveExecutionLegOptimization } from "../execution/execution-leg-policy.js";
 import { SubmissionCoordinator } from "../execution/submission-coordinator.js";
 import {
   createProductionRuntime,
@@ -2523,7 +2522,7 @@ export async function tryZeroAnvil5AReplay(input: {
       programKey: witnessInput.programEntry.programKey,
       sourceIdentity: preIdentity,
       ignoreBindingCache: true,
-      liveOptimization: resolveExecutionLegOptimization({ purpose: "execution-flow", isCredit: false }),
+      purpose: "acceptance-program-verify",
     });
     const forwardLeg = trialForward.legs[0]?.leg;
     if (!forwardLeg) return null;
@@ -2895,7 +2894,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
             programKey: input.programEntry.programKey,
             sourceIdentity: preIdentity,
             ignoreBindingCache: true,
-            liveOptimization: resolveExecutionLegOptimization({ purpose: "execution-flow", isCredit: false }),
+            purpose: "acceptance-program-verify",
           });
           const forwardLeg = trialForward.legs[0]?.leg;
           if (!forwardLeg) {
@@ -2982,7 +2981,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
                   transactionOrigin: input.transactionOrigin,
                   sourceIdentity: supIdentity,
                   ignoreBindingCache: true,
-                  liveOptimization: resolveExecutionLegOptimization({ purpose: "execution-flow", isCredit: false }),
+                  purpose: "acceptance-program-verify",
                 });
                 const supLeg = supTrial.legs[0]?.leg;
                 if (!supLeg) continue;
@@ -3209,7 +3208,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
               programKey: input.programEntry.programKey,
               sourceIdentity: revIdentity,
               ignoreBindingCache: true,
-              liveOptimization: resolveExecutionLegOptimization({ purpose: "execution-flow", isCredit: false }),
+              purpose: "acceptance-program-verify",
             });
             if (trialRev.issues.length > 0) compileIssues5B.push(...trialRev.issues);
             for (const entry of trialRev.legs) {
@@ -3233,7 +3232,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
             programKey: input.programEntry.programKey,
             sourceIdentity: fwdIdentity5B,
             ignoreBindingCache: true,
-            liveOptimization: resolveExecutionLegOptimization({ purpose: "execution-flow", isCredit: false }),
+            purpose: "acceptance-program-verify",
           });
           if (trialFwd5B.issues.length > 0) compileIssues5B.push(...trialFwd5B.issues);
           for (const entry of trialFwd5B.legs) {
@@ -3330,7 +3329,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
                 transactionOrigin: input.transactionOrigin,
                 sourceIdentity: supIdentity,
                 ignoreBindingCache: true,
-                liveOptimization: resolveExecutionLegOptimization({ purpose: "execution-flow", isCredit: false }),
+                purpose: "acceptance-program-verify",
               });
               const supLeg = supTrial.legs[0]?.leg;
               if (!supLeg) continue;
@@ -5244,6 +5243,8 @@ export async function runUnifiedProtocolAcceptance(
         assetScopedAddresses,
         edgeFacts: gate4Extracted.edgeFacts,
         externalContractFacts: gate4Extracted.externalContractFacts,
+        poolLogScopes,
+        selectorDefinitions: bundle.selectorDefinitions,
         windowBlocks: gate4WindowBlocks,
       });
 
@@ -5260,6 +5261,7 @@ export async function runUnifiedProtocolAcceptance(
                 fetchReceipt: (h) => rpcFor43!.getTransactionReceipt(h),
                 fetchFullBlockByNumber: (n) => rpcFor43!.send("eth_getBlockByNumber", [`0x${n.toString(16)}`, true]),
                 anchorBlock: bundle.anchorBlock,
+                windowFromBlock: gate4Extracted.header.fromBlock,
                 activeEdges: activeAllQuotedEdges,
                 edgeProgramKeyByEdgeId,
                 primaryPoolActivity: runtimeRefresh.sqlPoolActivity,
@@ -5294,14 +5296,25 @@ export async function runUnifiedProtocolAcceptance(
             const causalOutcomes = bundle.witnessSourceStore
               ? await bundle.witnessSourceStore.withDeferredFlush(run43)
               : await run43();
+            const expectedRule43Targets = rule43Targets.flatMap((t) =>
+              t.families.map((f) => ({
+                contractAddress: t.contractAddress,
+                selector: f.selector,
+              })),
+            );
             rule4Report = mergeRule43IntoAuditReport(baseRule4Report, causalOutcomes, {
-              expectedTargetCount: rule43Targets.length,
-              expectedSelectors: rule43Targets.flatMap((t) => t.families.map((f) => f.selector)),
+              expectedTargets: expectedRule43Targets,
             });
           } finally {
             rpcFor43?.destroy();
           }
         } else {
+          const expectedRule43Targets = rule43Targets.flatMap((t) =>
+            t.families.map((f) => ({
+              contractAddress: t.contractAddress,
+              selector: f.selector,
+            })),
+          );
           const synthesizedInconclusive = rule43Targets.flatMap((t) =>
             t.families.map((fam) =>
               Object.freeze({
@@ -5320,12 +5333,11 @@ export async function runUnifiedProtocolAcceptance(
             ),
           );
           rule4Report = mergeRule43IntoAuditReport(baseRule4Report, synthesizedInconclusive, {
-            expectedTargetCount: rule43Targets.length,
-            expectedSelectors: rule43Targets.flatMap((t) => t.families.map((f) => f.selector)),
+            expectedTargets: expectedRule43Targets,
           });
         }
       } else {
-        rule4Report = mergeRule43IntoAuditReport(baseRule4Report, [], { expectedTargetCount: 0 });
+        rule4Report = mergeRule43IntoAuditReport(baseRule4Report, [], { expectedTargets: [] });
       }
 
       let failedRule4Count = 0;
@@ -5334,6 +5346,12 @@ export async function runUnifiedProtocolAcceptance(
         if (famRes && !famRes.passed) {
           ctx.refreshCompletenessOk = false;
           ctx.rule4FailureReasons = [...famRes.failureReasons];
+          failedRule4Count += 1;
+        } else if (!famRes && ctx.quotedEdges > 0) {
+          ctx.refreshCompletenessOk = false;
+          ctx.rule4FailureReasons = [
+            `Rule 4 FAIL: active family ${ctx.sel} (${ctx.quotedEdges} quoted edges) missing from Gate 4 audit report`,
+          ];
           failedRule4Count += 1;
         } else {
           ctx.refreshCompletenessOk = true;
@@ -5384,6 +5402,14 @@ export async function runUnifiedProtocolAcceptance(
         ];
     await runAcceptanceGatePipeline(gates, facts);
     refreshZeroHitProgramStatuses();
+    if (shouldRunGate4 && !rule4Report) {
+      for (const ctx of familyContexts) {
+        if (ctx.quotedEdges > 0) {
+          ctx.refreshCompletenessOk = false;
+          ctx.rule4FailureReasons = ["Rule 4 FAIL: Gate 4 required but audit report missing"];
+        }
+      }
+    }
 
     for (const ctx of familyContexts) {
       const failureReasons: string[] = [];
@@ -5622,6 +5648,7 @@ export async function runUnifiedProtocolAcceptance(
               probeObservability: options.claimProbeObservability,
               familySemanticDigest: claimFamily.semanticDigest,
               rule43CacheFilePath: join(layout.root, "claim-rule4-causal-replay-cache.json"),
+              externalContractFacts: gate4Extracted?.externalContractFacts,
               sourceStore: bundle.witnessSourceStore,
               txIndexCache,
               lookupTxIndices,
@@ -5747,6 +5774,15 @@ export async function runUnifiedProtocolAcceptance(
     const priorReceipt = readAcceptanceReceipt(layout.receiptFile);
     const passNonFundingRecords = Object.values(records).filter((f) => f.status === "PASS");
     const causalOutcomes = rule4Report?.causalPrecisionOutcomes ?? [];
+    const rule43Reconciliation = rule4Report?.reconciliation;
+    const rule43ReconciliationClean = Boolean(
+      rule43Reconciliation
+        ? rule43Reconciliation.passed &&
+            rule43Reconciliation.missingKeys.length === 0 &&
+            rule43Reconciliation.duplicateKeys.length === 0 &&
+            rule43Reconciliation.unexpectedKeys.length === 0
+        : rule4Report?.rule43Status !== "NOT_EXECUTED",
+    );
     const gate4EngineTouchVerified = Boolean(
       shouldRunGate4 &&
         gate4Extracted &&
@@ -5754,19 +5790,26 @@ export async function runUnifiedProtocolAcceptance(
         (options.filterSelectors ?? []).length === 0 &&
         rule4Report.globalSingletonViolations.length === 0 &&
         rule4Report.rule43Status !== "NOT_EXECUTED" &&
+        rule43ReconciliationClean &&
         passNonFundingRecords.length > 0 &&
         passNonFundingRecords.every((rec) => {
-          const famRes = rule4Report.familyResults.get(rec.selector);
+          const famRes = rule4Report!.familyResults.get(rec.selector);
           const famPassed = famRes ? famRes.passed : true;
           const famRule43Status = famRes?.rule43Status ?? "PASS";
           const hasNonPassCausal = causalOutcomes.some(
             (o) => o.selector.toLowerCase() === rec.selector && o.status !== "PASS",
           );
+          const hasMissingOrDupForFam = Boolean(
+            rule43Reconciliation?.missingBySelector.has(rec.selector) ||
+              rule43Reconciliation?.duplicateBySelector.has(rec.selector) ||
+              rule43Reconciliation?.unexpectedBySelector.has(rec.selector),
+          );
           return (
             rec.metrics.refreshCompletenessOk === true &&
             famPassed &&
             famRule43Status === "PASS" &&
-            !hasNonPassCausal
+            !hasNonPassCausal &&
+            !hasMissingOrDupForFam
           );
         }),
     );
@@ -5781,12 +5824,17 @@ export async function runUnifiedProtocolAcceptance(
       currentCapabilityFingerprints,
       verifiedCapabilities,
     );
+    const acceptanceRunId =
+      typeof process.env.MEV_ACCEPTANCE_RUN_ID === "string" && process.env.MEV_ACCEPTANCE_RUN_ID.trim().length > 0
+        ? process.env.MEV_ACCEPTANCE_RUN_ID.trim()
+        : undefined;
     const capabilityVerification: CapabilityVerificationRecord = {
       verifiedAt: new Date(nowMs).toISOString(),
       overallSha256: mergedCapabilityFingerprints.overallSha256,
       changedCapabilities: verifiedCapabilities,
       verifiedTargets: ["src/searcher/test/protocol-acceptance-test.ts"],
       fullAcceptanceReran: true,
+      ...(acceptanceRunId ? { runId: acceptanceRunId } : {}),
     };
 
     const hasAcceptedClaims = Boolean(claimBindingsReceipt);
@@ -5839,6 +5887,21 @@ export async function runUnifiedProtocolAcceptance(
       assert(checked.ok, `[accept] extra required Ready tables failed verification: ${checked.unavailableReason ?? "unknown"}`);
     }
 
+    const globalTouchIntegrity = {
+      gate4Required: shouldRunGate4,
+      reportPresent: Boolean(rule4Report),
+      engineVerified: gate4EngineTouchVerified,
+      globalSingletonViolations: rule4Report
+        ? [...rule4Report.globalSingletonViolations]
+        : shouldRunGate4
+          ? ["gate4_report_missing"]
+          : [],
+      rule43Status: rule4Report?.rule43Status ?? ("NOT_EXECUTED" as const),
+      rule43MissingCount: rule43Reconciliation?.missingKeys.length ?? 0,
+      rule43DuplicateCount: rule43Reconciliation?.duplicateKeys.length ?? 0,
+      rule43UnexpectedCount: rule43Reconciliation?.unexpectedKeys.length ?? 0,
+    };
+
     const receipt: ProtocolAcceptanceReceipt = {
       schemaVersion: 1,
       tableAnchorBlock: bundle.anchorBlock,
@@ -5847,6 +5910,7 @@ export async function runUnifiedProtocolAcceptance(
       refreshIntervalBlocks: ACCEPTANCE_REFRESH_INTERVAL_BLOCKS,
       capabilityFingerprints: mergedCapabilityFingerprints,
       capabilityVerification,
+      globalTouchIntegrity,
       ...(touchBindingsReceipt ? { touchBindings: touchBindingsReceipt } : {}),
       ...(claimBindingsReceipt ? { claimBindings: claimBindingsReceipt } : {}),
       ...(claimTouchBindingsReceipt ? { claimTouchBindings: claimTouchBindingsReceipt } : {}),

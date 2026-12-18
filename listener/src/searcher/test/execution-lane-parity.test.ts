@@ -22,9 +22,17 @@ import {
 } from "../execution/execution-settlement.js";
 import { compileClaimExitRuntimeLeg } from "../claim/claim-exit-planner.js";
 import {
+  EXECUTION_LEG_PURPOSE_EXEMPTIONS,
+  EXECUTION_LEG_PURPOSE_POLICY,
   resolveExecutionLegOptimization,
+  resolveExecutionLegOptimizationWithPolicy,
   type ExecutionLegSessionHandle,
 } from "../execution/execution-leg-policy.js";
+import { compileSqlTrialLegs } from "../venues/selector-native-sql-trial.js";
+import { issueDirectSelectorSourceIdentity } from "../venues/selector-source-identity.js";
+import { sqlSelectorModules } from "../sql-edge-live-producer.js";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { createExecutionLegSessionHandle } from "../execution/execution-leg-session.js";
 import { RethTransportScheduler } from "../reth-transport-scheduler.js";
 import { buildSqlEdgeLiveProducer } from "../sql-edge-live-producer.js";
@@ -872,4 +880,142 @@ test("Phase B: BotVM Tier-1 static lowering natively lowers runtime-claim-exit-f
     useRawEntry: true,
   });
   assert.equal(floorBlocked, null, "unified settlement MUST fail closed when wallet balance < floor");
+});
+
+test("C01 + C03: purpose-sealed compilation separates quote-probe from execution-flow/acceptance-program-verify, propagates a single shared policy switch, and rejects widening/bypass", () => {
+  // 1) Paired adjacent-purpose policy matrix (C01)
+  const quoteNonCredit = resolveExecutionLegOptimization({ purpose: "quote-probe", isCredit: false });
+  const quoteCredit = resolveExecutionLegOptimization({ purpose: "quote-probe", isCredit: true });
+  const flowNonCredit = resolveExecutionLegOptimization({ purpose: "execution-flow", isCredit: false });
+  const flowCredit = resolveExecutionLegOptimization({ purpose: "execution-flow", isCredit: true });
+  const gate3NonCredit = resolveExecutionLegOptimization({ purpose: "acceptance-program-verify", isCredit: false });
+  const gate3Credit = resolveExecutionLegOptimization({ purpose: "acceptance-program-verify", isCredit: true });
+
+  assert.equal(quoteNonCredit?.persistentEnsureAllowance, undefined, "quote-probe must never enable persistentEnsureAllowance");
+  assert.equal(quoteNonCredit?.elideEnclosingFlowBoundaryChecks, undefined, "quote-probe must never elide boundary checks");
+  assert.equal(quoteCredit, undefined, "credit quote-probe must remain unoptimized");
+  assert.deepEqual(gate3NonCredit, flowNonCredit, "acceptance-program-verify must match execution-flow identically");
+  assert.deepEqual(gate3Credit, flowCredit, "credit acceptance-program-verify must match credit execution-flow identically");
+  assert.equal(flowCredit?.elideEnclosingFlowBoundaryChecks, undefined, "credit execution-flow must preserve boundary checks");
+
+  // Unknown purpose and caller skip/exemption switches must fail closed (C01/D01)
+  assert.throws(
+    () => resolveExecutionLegOptimization({ purpose: "wildcard-bypass" as any, isCredit: false }),
+    /unknown execution leg purpose/i,
+  );
+  assert.throws(
+    () => resolveExecutionLegOptimization({ purpose: "execution-flow", isCredit: false, skip: true } as any),
+    /forbidden/i,
+  );
+
+  // Module-owned exemptions are strictly fixed by purpose (never file path, protocol, or wildcard)
+  assert.ok(EXECUTION_LEG_PURPOSE_EXEMPTIONS.length >= 2);
+  for (const ex of EXECUTION_LEG_PURPOSE_EXEMPTIONS) {
+    assert.ok(ex.pairedTestIds.length > 0, `exemption for ${ex.purpose} must declare paired test IDs`);
+    assert.ok(!ex.rationale.includes("*"), "exemptions must not use wildcards");
+  }
+
+  // 2) Real 0-RPC USDT edge compiled via compileSqlTrialLegs across quote-probe vs acceptance-program-verify vs execution-flow
+  const fermiDef = sqlSelectorModules.get("0xca89d04b")!.definition;
+  const fermiUsdtEdge = makeSqlEdge({
+    selector: "0xca89d04b",
+    poolAddress: FERMI_POOL,
+    tokenIn: USDT,
+    tokenOut: WETH,
+  });
+  const directId = issueDirectSelectorSourceIdentity({
+    definition: fermiDef,
+    edge: fermiUsdtEdge,
+    source: SOURCE,
+  });
+  assert.equal(directId.matches.length, 1, "0xca89d04b USDT must issue 0-RPC direct identity");
+  const baseTrialArgs = {
+    definition: fermiDef,
+    edge: fermiUsdtEdge,
+    source: SOURCE,
+    executor: EXECUTOR,
+    transactionOrigin: ORIGIN,
+    sourceIdentity: directId.matches[0]!,
+    ignoreBindingCache: true,
+  };
+  const quoteTrial = compileSqlTrialLegs({ ...baseTrialArgs, purpose: "quote-probe" });
+  const gate3Trial = compileSqlTrialLegs({ ...baseTrialArgs, purpose: "acceptance-program-verify" });
+  const flowTrial = compileSqlTrialLegs({ ...baseTrialArgs, purpose: "execution-flow" });
+
+  assert.equal(quoteTrial.complete, true);
+  assert.equal(gate3Trial.complete, true);
+  assert.equal(flowTrial.complete, true);
+  assert.equal(
+    gate3Trial.legs[0]!.leg.program,
+    flowTrial.legs[0]!.leg.program,
+    "C01/C03: acceptance-program-verify and execution-flow must compile byte-identical programs",
+  );
+  assert.notEqual(
+    quoteTrial.legs[0]!.leg.program,
+    flowTrial.legs[0]!.leg.program,
+    "C01: quote-probe must preserve standalone checks omitted by execution-flow",
+  );
+  const quoteObs = observeLegProgram(quoteTrial.legs[0]!.leg.program, FERMI_POOL, USDT, 0n);
+  const gate3Obs = observeLegProgram(gate3Trial.legs[0]!.leg.program, FERMI_POOL, USDT, 0n);
+  assert.deepEqual(quoteObs.approves, [0n, 1_000n, 0n], "C01: quote-probe USDT preserves bounded 3x approve");
+  assert(quoteObs.balanceReads >= 4, "C01: quote-probe preserves per-leg balance checks");
+  assert.equal(gate3Obs.ensureAllowances.length, 1, "C01: acceptance-program-verify uses persistent ensureAllowance");
+
+  // Negative compileSqlTrialLegs guards: undefined liveOptimization, unknown purpose, caller skip switch
+  const undefOpt = compileSqlTrialLegs({ ...baseTrialArgs, liveOptimization: undefined });
+  assert.equal(undefOpt.complete, false, "explicit liveOptimization: undefined must fail closed");
+  const badPurpose = compileSqlTrialLegs({ ...baseTrialArgs, purpose: "unknown-mode" as any });
+  assert.equal(badPurpose.complete, false, "unknown purpose must fail closed");
+  const callerSkip = compileSqlTrialLegs({ ...baseTrialArgs, purpose: "acceptance-program-verify", skip: true } as any);
+  assert.equal(callerSkip.complete, false, "caller skip flag must fail closed");
+
+  // 3) C03: Switching ONE shared optimization in the policy table propagates to execution-flow & acceptance-program-verify
+  // simultaneously while quote-probe remains isolated; widening enclosing-flow elision onto quote-probe MUST throw!
+  const toggledRule = Object.freeze({
+    ...EXECUTION_LEG_PURPOSE_POLICY["execution-flow"],
+    persistentEnsureAllowanceNonCredit: false,
+  });
+  const toggledPolicy = Object.freeze({
+    ...EXECUTION_LEG_PURPOSE_POLICY,
+    "execution-flow": toggledRule,
+    "acceptance-program-verify": Object.freeze({ ...toggledRule, purpose: "acceptance-program-verify" as const }),
+  });
+  const switchedFlow = resolveExecutionLegOptimizationWithPolicy(toggledPolicy, { purpose: "execution-flow", isCredit: false });
+  const switchedGate3 = resolveExecutionLegOptimizationWithPolicy(toggledPolicy, { purpose: "acceptance-program-verify", isCredit: false });
+  const untouchedQuote = resolveExecutionLegOptimizationWithPolicy(toggledPolicy, { purpose: "quote-probe", isCredit: false });
+  assert.equal(switchedFlow?.persistentEnsureAllowance, undefined);
+  assert.deepEqual(switchedGate3, switchedFlow, "C03: single shared policy change propagates identically to Gate 3 & execution-flow");
+  assert.deepEqual(untouchedQuote, quoteNonCredit, "C03: quote-probe remains unaffected and protected");
+
+  // Deliberate disconnect: widening elideEnclosingFlowBoundaryChecks to quote-probe MUST be rejected!
+  const widenedQuotePolicy = Object.freeze({
+    ...EXECUTION_LEG_PURPOSE_POLICY,
+    "quote-probe": Object.freeze({
+      ...EXECUTION_LEG_PURPOSE_POLICY["quote-probe"],
+      elideEnclosingFlowBoundaryChecksNonCredit: true,
+    }),
+  });
+  assert.throws(
+    () => resolveExecutionLegOptimizationWithPolicy(widenedQuotePolicy, { purpose: "quote-probe", isCredit: false }),
+    /quote-probe purpose may never enable/i,
+    "C03: widening enclosing-flow elision onto quote-probe must fail",
+  );
+
+  // Deliberate disconnect on one real Gate 3 call site in protocol-acceptance-test.ts -> fails, restored -> passes!
+  const acceptancePath = resolve(import.meta.dirname, "protocol-acceptance-test.ts");
+  const acceptanceSrc = readFileSync(acceptancePath, "utf8");
+  assert.deepEqual(executionBoundaryViolations("src/searcher/test/protocol-acceptance-test.ts", acceptanceSrc), []);
+  const mutatedOneGate3 = acceptanceSrc.replace(
+    'purpose: "acceptance-program-verify",',
+    "liveOptimization: undefined,",
+  );
+  assert.notEqual(mutatedOneGate3, acceptanceSrc);
+  const gate3Violations = executionBoundaryViolations(
+    "src/searcher/test/protocol-acceptance-test.ts",
+    mutatedOneGate3,
+  );
+  assert.ok(
+    gate3Violations.length > 0,
+    "C03: weakening ONE Gate 3 compileSqlTrialLegs call to liveOptimization: undefined must be caught",
+  );
 });

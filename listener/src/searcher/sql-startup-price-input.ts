@@ -223,7 +223,7 @@ export async function prepareSqlSourceStartupInputs(input: {
             executor: input.executor,
             transactionOrigin: input.transactionOrigin,
             sourceIdentity: direct.matches[0]!,
-            ...(QUOTE_PROBE_LEG_OPTIMIZATION ? { liveOptimization: QUOTE_PROBE_LEG_OPTIMIZATION } : {}),
+            purpose: "quote-probe",
             ...(boundKey === undefined ? {} : { programKey: boundKey }),
           })
         : compileSqlTrialLegs({
@@ -232,7 +232,7 @@ export async function prepareSqlSourceStartupInputs(input: {
             source: currentSource,
             executor: input.executor,
             transactionOrigin: input.transactionOrigin,
-            ...(QUOTE_PROBE_LEG_OPTIMIZATION ? { liveOptimization: QUOTE_PROBE_LEG_OPTIMIZATION } : {}),
+            purpose: "quote-probe",
             ...(boundKey === undefined ? {} : { programKey: boundKey }),
           });
       if (!result.complete || result.legs.length === 0) return null;
@@ -413,7 +413,14 @@ export async function prepareSqlStartupPriceInputs(input: {
       };
     }
     const d = m.definition;
-    const result = compileSqlTrialLegs({ definition: d, edge, source, executor: input.executor, transactionOrigin: input.transactionOrigin });
+    const result = compileSqlTrialLegs({
+      definition: d,
+      edge,
+      source,
+      executor: input.executor,
+      transactionOrigin: input.transactionOrigin,
+      purpose: "quote-probe",
+    });
     let graph: SqlTrialGraphMetadata | undefined, p = policies.get(d);
     if (!p) { p = new Map(selectorExecutionPrograms(d).map(a => [selectorNativeProgramKey(a), a.refreshPolicy === "on-touch" ? "on-touch" : "each-block"])); policies.set(d, p); }
     const variants = new Map<string, "on-touch" | "each-block">(), programs = new Map<string, (typeof result.legs)[number]["leg"]>();
