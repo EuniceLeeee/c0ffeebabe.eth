@@ -574,22 +574,31 @@ export function deriveKnownScopedVaultSets(options: {
     options.definitions instanceof Map
       ? [...options.definitions.values()]
       : [...(options.definitions as Iterable<SelectorNativeExecutionDefinition>)];
+  const isMultiAssetDirectRule = (assets: readonly string[] | undefined): boolean =>
+    assets === undefined || assets.length === 0 || assets.length >= 2;
   const assetScopedSelectors = new Set<string>();
   if (Boolean(options.poolLogScopes.readAssets)) {
     for (const def of defList) {
+      const dsOn = def.directState?.on as readonly string[] | undefined;
+      const dsAssets = (def.directState as { readonly assets?: readonly string[] } | undefined)?.assets;
+      const tsAct = def.touchedScopes?.directActivity;
       if (
-        (def.directState?.on as readonly string[] | undefined)?.includes("asset-scoped-pool") ||
-        def.touchedScopes?.directActivity?.on.includes("asset-scoped-pool")
+        (dsOn?.includes("asset-scoped-pool") && isMultiAssetDirectRule(dsAssets)) ||
+        (tsAct?.on.includes("asset-scoped-pool") && isMultiAssetDirectRule(tsAct.assets))
       ) {
         assetScopedSelectors.add(def.selector.toLowerCase());
       }
     }
     if (options.edges) {
       for (const e of options.edges) {
+        if (e.poolId !== null) continue;
         const sel = e.selector.toLowerCase();
         if (assetScopedSelectors.has(sel)) continue;
         const fam = familyTouchedScopeForSelector(sel);
-        if (fam?.directActivity?.on.includes("asset-scoped-pool")) {
+        if (
+          fam?.directActivity?.on.includes("asset-scoped-pool") &&
+          isMultiAssetDirectRule(fam.directActivity.assets)
+        ) {
           assetScopedSelectors.add(sel);
         }
       }
@@ -605,7 +614,11 @@ export function deriveKnownScopedVaultSets(options: {
   }
   if (assetScopedSelectors.size > 0 && options.edges) {
     for (const e of options.edges) {
-      if (assetScopedSelectors.has(e.selector.toLowerCase()) && isNonZeroAddress(e.poolAddress)) {
+      if (
+        e.poolId === null &&
+        assetScopedSelectors.has(e.selector.toLowerCase()) &&
+        isNonZeroAddress(e.poolAddress)
+      ) {
         assetScoped.add(e.poolAddress.toLowerCase());
       }
     }
@@ -1019,7 +1032,26 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
         const hasSilentOracleWrites = (lw.zeroLogWriteCount ?? 0) > 0 &&
           input.verifiedOracleTouchTargets?.has(target);
         if (selfEmits && !hasSilentOracleWrites) continue;
-        const writers = lw.coEmittingLogAddrs.filter(
+        const resolveScopedCoEmitterPid = (w: string): string | null => {
+          if (!input.scopedSingletonAddresses.has(w)) return null;
+          if (scopeFallbackRegistry.keccakIdSingletons.has(w) && edge.poolId !== null) {
+            const canon = canonicalPhysicalPoolId(edge.poolId);
+            if (canon && /^0x[0-9a-f]{64}$/i.test(canon) && !/^0x0{64}$/i.test(canon) && !/^0x0{56}[0-9a-f]{8}$/i.test(canon)) {
+              return canon;
+            }
+          }
+          if (scopeFallbackRegistry.addressWordSingletons.has(w) && isNonZeroAddress(selfAddr)) {
+            return padAssetPoolId(selfAddr);
+          }
+          return null;
+        };
+        const scopedWriters: Array<{ readonly w: string; readonly pid: string }> = [];
+        for (const w of lw.coEmittingLogAddrs) {
+          if (!isNonZeroAddress(w) || w === selfAddr) continue;
+          const pid = resolveScopedCoEmitterPid(w);
+          if (pid) scopedWriters.push({ w, pid });
+        }
+        const rawUnscopedWriters = lw.coEmittingLogAddrs.filter(
           (w) =>
             isNonZeroAddress(w) &&
             w !== selfAddr &&
@@ -1028,7 +1060,17 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
             (input.externalContractFacts.get(w)?.distinctTransferTokens ?? 0) <= 12 &&
             (input.externalContractFacts.get(w)?.nonErc20LogCount ?? 1) > 0,
         );
-        if (writers.length === 0 || hasSilentOracleWrites) {
+        const priceUnscopedWriters = rawUnscopedWriters.filter((w) => {
+          const sample = lw.coEmittingSampleLogs?.[w] ?? input.externalContractFacts.get(w)?.sampleLog ?? null;
+          if (!sample) return true;
+          const sc = activePoolLogScopes(sample);
+          return !(Array.isArray(sc) && sc.length === 0);
+        });
+        const writers =
+          priceUnscopedWriters.length > 0 || scopedWriters.length > 0
+            ? priceUnscopedWriters
+            : rawUnscopedWriters;
+        if ((writers.length === 0 && scopedWriters.length === 0) || hasSilentOracleWrites) {
           const topTargets = lw.zeroLogTopLevelTargets ?? [];
           const isSettlementAsset = (addr: string) =>
             addr === edge.tokenIn.toLowerCase() || addr === edge.tokenOut.toLowerCase() || allSettledTokens.has(addr);
@@ -1088,6 +1130,59 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
           }
         }
         if (!selfEmits) {
+          for (const { w, pid } of scopedWriters) {
+            const tKey = touchedPoolKey(w, pid);
+            if (seenTouchKey.has(tKey)) continue;
+            seenTouchKey.add(tKey);
+            const touch: SqlExtraPoolTouch = Object.freeze({
+              poolAddress: w,
+              poolId: pid,
+              poolNamespace: "contract-pool-id",
+              activity: Object.freeze({
+                on: Object.freeze(["pool-id-event"] as const),
+                assets: Object.freeze([] as const),
+              }),
+            });
+            touches.push(touch);
+            const adaptCoSample = (sample: WitnessLogSample | null): WitnessLogSample | null => {
+              if (!sample) return null;
+              const origDec = activePoolLogScopes(sample);
+              if (Array.isArray(origDec) && origDec.some((d) => canonicalPhysicalPoolId(d) === pid)) {
+                return sample;
+              }
+              if (Array.isArray(origDec) && origDec.length > 0 && sample.topics.length >= 2) {
+                const patched: WitnessLogSample = {
+                  address: w,
+                  topics: [sample.topics[0]!, pid, ...sample.topics.slice(2)],
+                  data: sample.data,
+                };
+                const dec = activePoolLogScopes(patched);
+                if (Array.isArray(dec) && dec.some((d) => canonicalPhysicalPoolId(d) === pid)) {
+                  return patched;
+                }
+              }
+              return null;
+            };
+            let scopedWitnessLog =
+              adaptCoSample(lw.coEmittingSampleLogs?.[w] ?? null) ??
+              adaptCoSample(input.externalContractFacts.get(w)?.sampleLog ?? null);
+            if (!scopedWitnessLog) {
+              for (const tf of input.singletonTopicsByAddr?.get(w) ?? []) {
+                const adapted = adaptCoSample(tf.sampleLog);
+                if (adapted) {
+                  scopedWitnessLog = adapted;
+                  break;
+                }
+              }
+            }
+            scopedWitnessLog ??= lw.coEmittingSampleLogs?.[w] ?? input.externalContractFacts.get(w)?.sampleLog ?? null;
+            dependencies.push({
+              touch,
+              kind: "staticcall",
+              witnessLog: scopedWitnessLog,
+              sourceContract: target,
+            });
+          }
           for (const w of writers) {
             const tKey = touchedPoolKey(w, null);
             if (seenTouchKey.has(tKey)) continue;
@@ -3177,6 +3272,7 @@ export function collectRule43CausalTargets(input: {
     readonly edgesByKey: Map<string, SqlPriceEdge>;
     readonly poolKeys: Set<string>;
     readonly fpLines: Set<string>;
+    sawNonRateOracleLogTrigger: boolean;
   };
   type ContractAcc = {
     readonly allPoolKeys: Set<string>;
@@ -3257,9 +3353,11 @@ export function collectRule43CausalTargets(input: {
           edgesByKey: new Map<string, SqlPriceEdge>(),
           poolKeys: new Set<string>(),
           fpLines: new Set<string>(),
+          sawNonRateOracleLogTrigger: false,
         };
         acc.families.set(sel, fam);
       }
+      if (hasNonRateOracle) fam.sawNonRateOracleLogTrigger = true;
       fam.edgesByKey.set(id, e);
       fam.poolKeys.add(physKey);
       fam.fpLines.add(`${id}|${physKey}|${onList.join(",")}`);
@@ -3292,20 +3390,31 @@ export function collectRule43CausalTargets(input: {
       continue;
     }
 
+    const eligibleFams: Array<{ readonly sel: string; readonly fam: FamilyAcc; readonly expectedWakes?: number }> = [];
     let expectedIndirectWakesPerBlock: number | undefined;
-    if (hasWindow && extFact !== undefined) {
-      // Measure real routine wake amplification under Live Touch semantics:
-      // for rate-oracle-emitter-only contracts, use `wakeLogCount` (which excludes rate-conserving Vault
-      // Deposit/Withdraw and p2p share transfers suppressed by Live); otherwise use `nonErc20LogCount`.
-      const effectiveWakeLogs =
-        !acc.sawNonRateOracleLogTrigger && extFact.wakeLogCount !== undefined
-          ? extFact.wakeLogCount
-          : extFact.nonErc20LogCount;
-      expectedIndirectWakesPerBlock = ((acc.allPoolKeys.size - 1) * effectiveWakeLogs) / input.windowBlocks!;
-      if (expectedIndirectWakesPerBlock < minExpectedWakesPerBlock) {
-        continue;
+    for (const sel of [...acc.families.keys()].sort()) {
+      const fam = acc.families.get(sel)!;
+      if (fam.poolKeys.size < minFamilyPhysicalPools) continue;
+      if (hasWindow && extFact !== undefined) {
+        // Evaluate wake amplification per-(contract, family) so Family A's `call-target`/`log-emitter`
+        // binding never drags Family B (pure `rate-oracle-emitter` with 0 waking logs) into Rule 4.3.
+        const effectiveWakeLogs =
+          !fam.sawNonRateOracleLogTrigger && extFact.wakeLogCount !== undefined
+            ? extFact.wakeLogCount
+            : extFact.nonErc20LogCount;
+        const famExpectedWakes = ((acc.allPoolKeys.size - 1) * effectiveWakeLogs) / input.windowBlocks!;
+        if (famExpectedWakes < minExpectedWakesPerBlock) {
+          continue;
+        }
+        if (expectedIndirectWakesPerBlock === undefined || famExpectedWakes > expectedIndirectWakesPerBlock) {
+          expectedIndirectWakesPerBlock = famExpectedWakes;
+        }
+        eligibleFams.push({ sel, fam, expectedWakes: famExpectedWakes });
+      } else {
+        eligibleFams.push({ sel, fam });
       }
     }
+    if (eligibleFams.length === 0) continue;
 
     // Partition Discovery witnesses using Live's exact per-family isolated Touch evaluator so waking
     // Discovery txs rank ahead of suppressed Discovery txs without discarding either source.
@@ -3373,9 +3482,7 @@ export function collectRule43CausalTargets(input: {
     }
 
     const families: Rule43CausalTargetFamilySlice[] = [];
-    for (const sel of [...acc.families.keys()].sort()) {
-      const fam = acc.families.get(sel)!;
-      if (fam.poolKeys.size < minFamilyPhysicalPools) continue;
+    for (const { sel, fam } of eligibleFams) {
       const boundEdges = [...fam.edgesByKey.values()].sort((a, b) =>
         a.candidateInstanceKey.localeCompare(b.candidateInstanceKey),
       );

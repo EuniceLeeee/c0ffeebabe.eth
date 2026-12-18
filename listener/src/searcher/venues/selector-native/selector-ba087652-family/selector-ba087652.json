@@ -218,6 +218,21 @@
         ]
       },
       {
+        "address": "0x47623c62f281807d615eeb4a2ceee9d97f9d3c49",
+        "scopeKind": "non-price-external",
+        "settlementBalanceOnly": true,
+        "rules": [
+          {
+            "kind": "ignore",
+            "topics": [
+              "0x3d0ce9bfc3ed7d6862dbb28b2dea94561fe714a1b4d019aa8af39730d1ad7c3d",
+              "0x442e715f626346e8c54381002da614f62bee8d27386535b2521ec8540898556e",
+              "0x4db17dd5e4732fb6da34a148104a592783ca119a1e7bb8829eba6cbadef0b511"
+            ]
+          }
+        ]
+      },
+      {
         "address": "0x4e033931ad43597d96d6bcc25c280717730b58b1",
         "scopeKind": "asset-scoped",
         "rules": [
@@ -310,6 +325,19 @@
             "topicIndex": 1,
             "topics": [
               "0x60551cde8ad777c516ddf88d76ba006788da7b927b96c68a5b194da575300260"
+            ]
+          }
+        ]
+      },
+      {
+        "address": "0x781388759eacb9892f60d77d9a99c9be2f7f4ada",
+        "scopeKind": "non-price-external",
+        "settlementBalanceOnly": true,
+        "rules": [
+          {
+            "kind": "ignore",
+            "topics": [
+              "0x668e8979c199762c9466f312f060a297691ce035f6a99ac73a803ba7c5821875"
             ]
           }
         ]
@@ -828,11 +856,14 @@
         "0x35269315",
         "0x38d52e0f",
         "0x3a53acb0",
+        "0x402d267d",
         "0x48e5d9f8",
+        "0x4b3d1223",
         "0x4cdad506",
         "0x4e45f1ff",
         "0x561bddf8",
         "0x56c07573",
+        "0x6e553f65",
         "0x94d77b75",
         "0x99530b06",
         "0x99f7e861",
@@ -847,6 +878,7 @@
         "0xc6e6f592",
         "0xce96cb77",
         "0xd04f6889",
+        "0xd283e75f",
         "0xd8fbc833",
         "0xd905777e",
         "0xe6aa216c",
@@ -862,7 +894,8 @@
             "event Deposit(address indexed sender, address indexed owner, uint256 assets, uint256 shares)",
             "event Withdraw(address indexed sender, address indexed receiver, address indexed owner, uint256 assets, uint256 shares)",
             "event RoleGranted(bytes32 indexed role, address indexed account, address indexed sender)",
-            "event RoleRevoked(bytes32 indexed role, address indexed account, address indexed sender)"
+            "event RoleRevoked(bytes32 indexed role, address indexed account, address indexed sender)",
+            "event Submitted(address indexed sender, uint256 amount, address referral)"
           ],
           "topics": [
             "0xad1e8a53178522eb68a9d94d862bf30c841f709d2115f743eb6b34528751c79f",
@@ -896,7 +929,27 @@
             "0xc1405953cccdad6b442e266c84d66ad671e2534c6584f8e6ef92802f7ad294d5",
             "0x9b1bfa7fa9ee420a16e124f794c35ac9f90472acc99140eb2f6447c714cad8eb",
             "0x8c46ebcf63e62100063b73002864698a375020e7c2952d5ea006ac1643ba5051",
-            "0xb6c22585684dd990935b9395908b0ee4813b361c0ca4d27ce0fdd1595c20f7d1"
+            "0xb6c22585684dd990935b9395908b0ee4813b361c0ca4d27ce0fdd1595c20f7d1",
+            "0xbb28dd7cd6be6f61828ea9158a04c5182c716a946a6d2f31f4864edb87471aa6",
+            "0x89f5adc174562e07c9c9b1cae7109bbecb21cf9d1b2847e550042b8653c54a0e",
+            "0xda919360433220e13b51e8c211e490d148e61a3bd53de8c097194e458b97f3e1",
+            "0x0cd345140b9008a43f99a999a328ece572a0193e8c8bf5f5755585e6f293b85e",
+            "0x1c145a4cd16d4148579b0f2296884ac4aa47536e4ef10a32e1cdc0dc3dd20ea4",
+            "0x4e16b07cac5fe5604af487e07b1b62efc8bd47477b18839f4688d2cae957f965",
+            "0x558a63d245d08220a137de3573129d3921e70e806adccf3a068c4723b9b3322d",
+            "0x5c16de4f8b59bd9caf0f49a545f25819a895ed223294290b408242e72a594231",
+            "0x5e804d42ae3b860f881d11cb44a4bb1f2f0d5b3d081f5539a32d6f97b629d978",
+            "0x6bf6eaff5e9af8fbccb949f4c38cc016936f8775363ccf4224db160365785d52",
+            "0x80b61abbfc5f73cfe5cf93cec97a69ed20643dc6c6f1833b05a1560aa164e24c",
+            "0x8246cc71ab01533b5bebc672a636df812f10637ad720797319d5741d5ebb3962",
+            "0x836a1afef2bc89de2cb4713cc8d312fccf2ff835230721c5f41f13374707413a",
+            "0xabadffb695acdb6863cd1324a91e5c359712b9110a55f9103774e2fb67dedb6a",
+            "0xadbdcd178dfddc478805a3703b6cf3b72ca5e78ecebacffe1aad03188cc1cbf4",
+            "0xc3e011ddce6181dafb5798a536341c7c601913626c31d31744f91b77b7e2412d",
+            "0xc69392046c26324e9eee913208811542aabcbde6a41ce9ee3b45473b18eb3c76",
+            "0xcbc04eca7e9da35cb1393a6135a199ca52e450d5e9251cbd99f7847d33a36750",
+            "0xdf4edc1d288e7b3306b287d03fd77b2070b8b308c702bf7297f72d928175dfa5",
+            "0xe5f2a795fc5f8baf1b05659293834c88859298226d87422c88624b4c9f4d3a43"
           ]
         }
       ],

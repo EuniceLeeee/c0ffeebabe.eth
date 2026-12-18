@@ -163,7 +163,8 @@
             "event Deposit(address indexed sender, address indexed owner, uint256 assets, uint256 shares)",
             "event Withdraw(address indexed sender, address indexed receiver, address indexed owner, uint256 assets, uint256 shares)",
             "event RoleGranted(bytes32 indexed role, address indexed account, address indexed sender)",
-            "event RoleRevoked(bytes32 indexed role, address indexed account, address indexed sender)"
+            "event RoleRevoked(bytes32 indexed role, address indexed account, address indexed sender)",
+            "event Submitted(address indexed sender, uint256 amount, address referral)"
           ],
           "topics": [
             "0xad1e8a53178522eb68a9d94d862bf30c841f709d2115f743eb6b34528751c79f",
@@ -197,7 +198,9 @@
             "0xc1405953cccdad6b442e266c84d66ad671e2534c6584f8e6ef92802f7ad294d5",
             "0x9b1bfa7fa9ee420a16e124f794c35ac9f90472acc99140eb2f6447c714cad8eb",
             "0x8c46ebcf63e62100063b73002864698a375020e7c2952d5ea006ac1643ba5051",
-            "0xb6c22585684dd990935b9395908b0ee4813b361c0ca4d27ce0fdd1595c20f7d1"
+            "0xb6c22585684dd990935b9395908b0ee4813b361c0ca4d27ce0fdd1595c20f7d1",
+            "0xbb28dd7cd6be6f61828ea9158a04c5182c716a946a6d2f31f4864edb87471aa6",
+            "0x89f5adc174562e07c9c9b1cae7109bbecb21cf9d1b2847e550042b8653c54a0e"
           ]
         }
       ],

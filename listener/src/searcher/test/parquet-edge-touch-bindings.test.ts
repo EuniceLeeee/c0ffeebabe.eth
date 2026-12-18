@@ -14,6 +14,7 @@ import {
   extractTxDirectHitPoolKeys,
   loadVerifiedTouchBindingsTableSync,
   mergeRule43IntoAuditReport,
+  resolveEdgeGroundTruthFromSubtrees,
   sampleIndirectEdgesForRule43,
   scoreRule43CausalOutcomes,
   type EdgeGroundTruthRefreshFact,
@@ -35,7 +36,7 @@ import {
   resolveSharedRule43CandidateTxsWithDiagnostics,
 } from "../witness-replay/rule43-candidate-sampler.js";
 import { PoolLegRefreshIndex, observePoolLegRefresh } from "../pool-leg-refresh.js";
-import { productionPoolLogScopes } from "../venues/production-pool-log-scopes.js";
+import { familyTouchedScopeForSelector, productionPoolLogScopes } from "../venues/production-pool-log-scopes.js";
 import { ethers } from "ethers";
 import ts from "typescript";
 import { fileURLToPath } from "node:url";
@@ -1841,4 +1842,193 @@ test("T03 + T04: Deposit independent offline verification separates Family A (ig
     auditRows.map((r) => r[1]),
     ["PASS", "FAIL", "FAIL", "INCONCLUSIVE"],
   );
+});
+
+test("deriveKnownScopedVaultSets excludes single-asset poolId!=null EVaults while keeping multi-asset unscoped pools", () => {
+  const singleAssetEvault = "0x797dd80692c3b2dadabce8e30c07fde5307d48a9";
+  const multiAssetLendingPool = "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2";
+  const scopes = Object.assign(() => null, {
+    readAssets: () => [],
+  }) as unknown as PoolLogScopes;
+  const sets = deriveKnownScopedVaultSets({
+    definitions: [],
+    poolLogScopes: scopes,
+    edges: [
+      {
+        candidateInstanceKey: "evault-borrow",
+        selector: "0x4b3fd148",
+        poolAddress: singleAssetEvault,
+        poolId: `0x000000000000000000000000a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48`,
+        tokenIn: "0x0000000000000000000000000000000000000000",
+        tokenOut: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      } as any,
+      {
+        candidateInstanceKey: "aave-pool",
+        selector: "0x6e553f65",
+        poolAddress: multiAssetLendingPool,
+        poolId: null,
+        tokenIn: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        tokenOut: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+      } as any,
+    ],
+    primaryPoolActivity: new Map<string, PoolActivityRule>([
+      ["evault-borrow", { on: ["asset-scoped-pool"], assets: ["0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"] }],
+      [
+        "aave-pool",
+        {
+          on: ["asset-scoped-pool"],
+          assets: [
+            "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+          ],
+        },
+      ],
+    ]),
+  });
+  assert.equal(sets.assetScopedAddresses.has(singleAssetEvault), false);
+  assert.equal(sets.assetScopedAddresses.has(multiAssetLendingPool), true);
+});
+
+test("resolveEdgeGroundTruthFromSubtrees scopes 0-log leaf coEmittingLogAddrs via registered pool-id-bytes32 singleton", () => {
+  const poolMgr = "0x000000000004444c5dc75cb358380d2e3de08a90";
+  const zeroLogStorage = "0xb6dd9cb80bca75e5c39645ceb19abc338298414f";
+  const coEmitter = "0x397c237941e268243d1705ff8973232f18ecf7e0";
+  const poolId = `0x${"ab".repeat(32)}`;
+  const otherPoolId = `0x${"cd".repeat(32)}`;
+  const feeTopic0 = "0xefad4ee5c597daa321c5d14c67bbaad3114cd37916ec68c7614d0d78848a1e6d";
+
+  const familyScope = familyTouchedScopeForSelector("0x48c89491")!;
+  assert.ok(familyScope, "expected compiled 0x48c89491 family touched scope");
+
+  const edge = {
+    candidateInstanceKey: "v4-edge-1",
+    chainId: 1,
+    selector: "0x48c89491",
+    poolAddress: poolMgr,
+    poolId,
+    poolNamespace: "contract-pool-id",
+    tokenIn: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+    tokenOut: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+  } as unknown as SqlPriceEdge;
+
+  const out = resolveEdgeGroundTruthFromSubtrees({
+    edge,
+    subtrees: [
+      {
+        txHash: `0x${"11".repeat(32)}`,
+        blockNumber: 26600000,
+        txFrom: "0x0000000000000000000000000000000000000099",
+        rootPath: "0",
+        poolAddr: poolMgr,
+        rootTo: poolMgr,
+        rootSelector: "0xf3cd914c",
+        rootInputHead: "0xf3cd914c",
+        settledTokens: [edge.tokenIn, edge.tokenOut],
+        subtreeLogs: [],
+        externalCalls: [
+          {
+            kind: "staticcall",
+            sender: poolMgr,
+            target: zeroLogStorage,
+            sel: "0x12345678",
+            inputHead: "0x12345678",
+          },
+        ],
+      },
+    ],
+    externalContractFacts: new Map([
+      [
+        coEmitter,
+        {
+          address: coEmitter,
+          logCount: 10,
+          nonErc20LogCount: 10,
+          distinctTransferTokens: 0,
+          sampleLog: { address: coEmitter, topics: [feeTopic0, otherPoolId], data: "0x" },
+        },
+      ],
+    ]),
+    leafWriteFacts: new Map([
+      [
+        zeroLogStorage,
+        {
+          target: zeroLogStorage,
+          writeCount: 5,
+          coEmittingLogAddrs: [coEmitter],
+          coEmittingSampleLogs: {
+            [coEmitter]: { address: coEmitter, topics: [feeTopic0, otherPoolId], data: "0x" },
+          },
+        },
+      ],
+    ]),
+    poolLogScopes: familyScope.poolLogScopes,
+    scopedSingletonAddresses: new Set([coEmitter]),
+    assetScopedAddresses: new Set(),
+    familyScope,
+  });
+
+  assert.equal(out.fact.silentExternalTargets.length, 0);
+  const coTouch = out.touches.find((t) => t.poolAddress === coEmitter);
+  assert.ok(coTouch, "expected scoped touch on coEmitter");
+  assert.equal(coTouch.poolId, poolId);
+  assert.deepEqual(coTouch.activity?.on, ["pool-id-event"]);
+  const dep = out.fact.dependencies.find((d) => d.touch.poolAddress === coEmitter);
+  assert.deepEqual(dep?.witnessLog?.topics, [feeTopic0, poolId]);
+});
+
+test("collectRule43CausalTargets isolates non-rate-oracle call-target trigger per family", () => {
+  const sharedVault = "0x4d5f47fa6a74757f35c14fd3a6ef8e3c9bc514e8";
+  const makeTestEdge = (key: string, selector: string, poolAddress: string): SqlPriceEdge =>
+    ({
+      candidateInstanceKey: key,
+      chainId: 1,
+      selector,
+      poolAddress,
+      poolId: null,
+      poolNamespace: null,
+      tokenIn: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      tokenOut: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+    }) as unknown as SqlPriceEdge;
+
+  const eV4 = makeTestEdge("v4-1", "0x48c89491", "0x0000000000000000000000000000000000001001");
+  const e4626A = makeTestEdge("dep-1", "0x6e553f65", "0x0000000000000000000000000000000000002001");
+  const e4626B = makeTestEdge("dep-2", "0x6e553f65", "0x0000000000000000000000000000000000002002");
+
+  const targets = collectRule43CausalTargets({
+    activeEdges: [eV4, e4626A, e4626B],
+    runtimeExtraPoolTouches: new Map([
+      [
+        "v4-1",
+        [{ poolAddress: sharedVault, poolId: null, activity: { on: ["call-target", "log-emitter"], assets: [] } }],
+      ],
+      [
+        "dep-1",
+        [{ poolAddress: sharedVault, poolId: null, activity: { on: ["rate-oracle-emitter"], assets: [] } }],
+      ],
+      [
+        "dep-2",
+        [{ poolAddress: sharedVault, poolId: null, activity: { on: ["rate-oracle-emitter"], assets: [] } }],
+      ],
+    ]),
+    edgeFacts: new Map(),
+    externalContractFacts: new Map([
+      [
+        sharedVault,
+        {
+          address: sharedVault,
+          logCount: 100,
+          nonErc20LogCount: 50,
+          wakeLogCount: 0,
+          distinctTransferTokens: 1,
+          sampleLog: null,
+        },
+      ],
+    ]),
+    scopedSingletonAddresses: new Set(),
+    assetScopedAddresses: new Set(),
+    windowBlocks: 500_000,
+  });
+
+  // 0x48c89491 has only 1 physical pool (< 2), and 0x6e553f65 has 0 wake logs and 0 non-rate-oracle triggers!
+  assert.equal(targets.length, 0);
 });

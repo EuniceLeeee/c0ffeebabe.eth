@@ -69,6 +69,7 @@ const RECORD_IFACE = new Interface([
   "function record(uint256 hop,uint256 amountIn,uint256 amountOut,uint256 amountSpent)",
 ]);
 const RECORD_HOP0_CALLDATA = getBytes(RECORD_IFACE.encodeFunctionData("record", [0n, 0n, 0n, 0n]));
+const ERC20_TRANSFER_TOPIC0 = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 
 export const RULE43_CACHE_FORMAT = "rule4-causal-replay-cache/v2" as const;
 export const RULE43_CACHE_SCHEMA_VERSION = 2 as const;
@@ -942,8 +943,127 @@ export function createRpcRule43CausalProbers(input: {
   const batchRecorderCode = buildBatchRecorderCode(executorLower, ownerLower);
   const blockCache = new Map<number, Promise<any>>();
   const identityCache = new Map<string, Promise<SelectorSourceIdentity | undefined>>();
+  const donorCache = new Map<string, Promise<{ readonly from: string; readonly to: string; readonly data: string } | null>>();
   const runLimited = <T>(fn: () => Promise<T>): Promise<T> =>
     input.runWithLimiter ? input.runWithLimiter(fn) : fn();
+
+  /**
+   * Rebasing / scaled-balance ERC-20 donor transfer fallback (mirrors Gate 3 `tryResolve5AScaledDonorTransfer`):
+   * when storage-slot `NodeInputFunding.prepare` fails on dynamic-balance tokens (e.g. `aDAI` / `aSUSD`),
+   * discovers an external token holder disjoint from all `excludedPools` at `parentBlockHash` so pool reserves
+   * remain 100% untouched.
+   */
+  const resolveScaledDonorTransferCall = (params: {
+    readonly token: string;
+    readonly targetAmount: bigint;
+    readonly parentBlockHash: string;
+    readonly parentBlockNumber: number;
+    readonly blockOverrides: Record<string, string>;
+    readonly baseFeeHex: string;
+    readonly witnessTxFrom?: string | null;
+    readonly excludedPools: ReadonlySet<string>;
+  }): Promise<{ readonly from: string; readonly to: string; readonly data: string } | null> => {
+    const tokenLower = params.token.toLowerCase();
+    const cacheKey = `${tokenLower}:${params.parentBlockHash}:${params.targetAmount.toString()}:${[...params.excludedPools].sort().join(",")}`;
+    let pending = donorCache.get(cacheKey);
+    if (pending) return pending;
+    pending = (async () => {
+      if (params.targetAmount <= 0n) return null;
+      const addrRe = /^0x[0-9a-f]{40}$/;
+      const seen = new Set<string>([ZeroAddress, executorLower, ownerLower, ...params.excludedPools]);
+      const donors: string[] = [];
+      const pushDonor = (raw: unknown): boolean => {
+        if (typeof raw !== "string") return false;
+        const low = raw.toLowerCase();
+        if (!addrRe.test(low) || seen.has(low)) return false;
+        seen.add(low);
+        donors.push(low);
+        return true;
+      };
+      pushDonor(params.witnessTxFrom);
+      let edgeDonors = 0;
+      for (const e of input.activeEdges) {
+        if (edgeDonors >= 10) break;
+        if (e.tokenIn.toLowerCase() === tokenLower || e.tokenOut.toLowerCase() === tokenLower) {
+          if (pushDonor(e.poolAddress)) edgeDonors++;
+        }
+      }
+      if (params.parentBlockNumber > 0) {
+        try {
+          const fromBlk = Math.max(0, params.parentBlockNumber - 9_999);
+          const logs = (await runLimited(() =>
+            input.rpcSend("eth_getLogs", [
+              {
+                address: tokenLower,
+                topics: [ERC20_TRANSFER_TOPIC0],
+                fromBlock: `0x${fromBlk.toString(16)}`,
+                toBlock: `0x${params.parentBlockNumber.toString(16)}`,
+              },
+            ]),
+          )) as Array<{ readonly topics?: readonly string[] }>;
+          for (let i = (Array.isArray(logs) ? logs.length : 0) - 1; i >= 0 && donors.length < 18; i--) {
+            const t2 = logs[i]?.topics?.[2];
+            if (typeof t2 === "string" && /^0x0{24}[0-9a-f]{40}$/i.test(t2)) {
+              pushDonor(`0x${t2.slice(26).toLowerCase()}`);
+            }
+          }
+        } catch (err) {
+          if (input.isRateLimitError(err)) throw err;
+        }
+      }
+      if (donors.length === 0) return null;
+      const balData = RUNTIME_ERC20.encodeFunctionData("balanceOf", [getAddress(executorLower)]);
+      const xferData = RUNTIME_ERC20.encodeFunctionData("transfer", [getAddress(executorLower), params.targetAmount]);
+      const blockSpec = { blockHash: params.parentBlockHash, requireCanonical: true };
+      for (const donor of donors) {
+        const donorCall = {
+          from: donor,
+          to: tokenLower,
+          data: xferData,
+          value: "0x0",
+          gas: "0x80000",
+          gasPrice: params.baseFeeHex,
+        };
+        try {
+          const sim = (await runLimited(() =>
+            input.rpcSend("eth_simulateV1", [
+              {
+                blockStateCalls: [
+                  {
+                    blockOverrides: params.blockOverrides,
+                    stateOverrides: {
+                      [donor]: { balance: toBeHex(10n ** 18n) },
+                    },
+                    calls: [
+                      { from: ownerLower, to: tokenLower, data: balData, gasPrice: params.baseFeeHex },
+                      donorCall,
+                      { from: ownerLower, to: tokenLower, data: balData, gasPrice: params.baseFeeHex },
+                    ],
+                  },
+                ],
+                validation: false,
+              },
+              blockSpec,
+            ]),
+          )) as Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>;
+          const calls = sim?.[0]?.calls ?? [];
+          if (calls[0]?.status !== "0x1" || calls[1]?.status !== "0x1" || calls[2]?.status !== "0x1") continue;
+          const b0 = calls[0].returnData && calls[0].returnData.length >= 66 ? BigInt(calls[0].returnData) : 0n;
+          const b1 = calls[2].returnData && calls[2].returnData.length >= 66 ? BigInt(calls[2].returnData) : 0n;
+          const funded = b1 > b0 ? b1 - b0 : 0n;
+          if (funded > 0n && funded + 4n >= params.targetAmount) {
+            return donorCall;
+          }
+        } catch (err) {
+          if (input.isRateLimitError(err)) throw err;
+        }
+      }
+      return null;
+    })();
+    donorCache.set(cacheKey, pending);
+    pending.catch(() => donorCache.delete(cacheKey));
+    return pending;
+  };
 
   // Reuse Live's exact per-family isolated Touch resolver builder (zero re-assembled custom scopes!).
   const { poolLogScopes: resolvedScopes, familyPoolLogScopes } = resolveFamilyPoolLogScopesMap({
@@ -1242,8 +1362,25 @@ export function createRpcRule43CausalProbers(input: {
       return emptyRes("0 sampled indirect edges compiled at parent block B-1", "compile_failed", skipBySelector);
     }
 
-    // Prepare ERC-20 funding storage overrides anchored strictly at parentBlockHash (B-1).
+    const prefixCallsPre = rawTxs.slice(0, k).map((t) => blockTxObjectToEthSimulateCall(t, baseFeeHex));
+    const txKCall = blockTxObjectToEthSimulateCall(rawTxs[k]!, baseFeeHex);
+    const prefixCallsPost = [...prefixCallsPre, txKCall];
+
+    // Prepare ERC-20 funding storage overrides anchored strictly at parentBlockHash (B-1),
+    // falling back to Gate 3's external donor-transfer probe for rebasing/scaled-balance tokens.
+    const probedPools = new Set<string>(uniqueEdges.map((e) => e.poolAddress.toLowerCase()));
+    const donorProbeBlockOverrides = buildLockedRule43BlockOverrides({
+      blockNumber,
+      blockTimestamp: blockTs,
+      baseFeePerGasHex: baseFeeHex,
+      blockGasLimitHex: typeof blk.gasLimit === "string" ? blk.gasLimit : undefined,
+      feeRecipient: typeof blk.miner === "string" ? blk.miner : undefined,
+      prefixCalls: [],
+      batchCallCount: 1,
+    });
     const mergedFundingOverrides: Record<string, Record<string, unknown>> = {};
+    const donorCalls: Array<{ readonly from: string; readonly to: string; readonly data: string }> = [];
+    const donorAddresses = new Set<string>();
     const failedTokens = new Set<string>();
     const fundingClient = new NodeInputFunding(
       input.rpcSend,
@@ -1259,7 +1396,22 @@ export function createRpcRule43CausalProbers(input: {
           mergeStateOverrideRecords(mergedFundingOverrides, res.overrides);
         } catch (err) {
           if (input.isRateLimitError(err)) throw err;
-          failedTokens.add(token);
+          const donorCall = await resolveScaledDonorTransferCall({
+            token,
+            targetAmount: maxAmt,
+            parentBlockHash,
+            parentBlockNumber: blockNumber - 1,
+            blockOverrides: donorProbeBlockOverrides,
+            baseFeeHex,
+            witnessTxFrom: tx.from,
+            excludedPools: probedPools,
+          });
+          if (donorCall) {
+            donorCalls.push(donorCall);
+            donorAddresses.add(donorCall.from);
+          } else {
+            failedTokens.add(token);
+          }
         }
       }),
     );
@@ -1279,10 +1431,6 @@ export function createRpcRule43CausalProbers(input: {
     if (runnableItems.length === 0) {
       return emptyRes("0 sampled indirect edges fundable at parent block B-1", "funding_failed", skipBySelector);
     }
-
-    const prefixCallsPre = rawTxs.slice(0, k).map((t) => blockTxObjectToEthSimulateCall(t, baseFeeHex));
-    const txKCall = blockTxObjectToEthSimulateCall(rawTxs[k]!, baseFeeHex);
-    const prefixCallsPost = [...prefixCallsPre, txKCall];
 
     const itemChunks: Rule43BatchProbeItem[][] = [];
     for (let i = 0; i < runnableItems.length; i += RULE43_ITEMS_PER_BATCH_CALL) {
@@ -1305,7 +1453,7 @@ export function createRpcRule43CausalProbers(input: {
       baseFeePerGasHex: baseFeeHex,
       blockGasLimitHex: typeof blk.gasLimit === "string" ? blk.gasLimit : undefined,
       feeRecipient: typeof blk.miner === "string" ? blk.miner : undefined,
-      prefixCalls: prefixCallsPost,
+      prefixCalls: [...prefixCallsPost, ...donorCalls],
       batchCallCount: batchCalls.length,
     });
 
@@ -1326,6 +1474,14 @@ export function createRpcRule43CausalProbers(input: {
         code: batchRecorderCode,
       },
     };
+    for (const donor of donorAddresses) {
+      if (donor !== ownerLower && donor !== executorLower) {
+        stateOverrides[donor] = {
+          ...(stateOverrides[donor] ?? {}),
+          balance: toBeHex(10n ** 18n),
+        };
+      }
+    }
 
     const runSim = async (calls: readonly Record<string, unknown>[]) =>
       runLimited(
@@ -1349,8 +1505,8 @@ export function createRpcRule43CausalProbers(input: {
     let postSim: Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>;
     try {
       [preSim, postSim] = await Promise.all([
-        runSim([...prefixCallsPre, ...batchCalls]),
-        runSim([...prefixCallsPost, ...batchCalls]),
+        runSim([...prefixCallsPre, ...donorCalls, ...batchCalls]),
+        runSim([...prefixCallsPost, ...donorCalls, ...batchCalls]),
       ]);
     } catch (err) {
       if (input.isRateLimitError(err)) throw err;
@@ -1363,12 +1519,14 @@ export function createRpcRule43CausalProbers(input: {
       return emptyRes("tx_k reverted during eth_simulateV1 prefix replay", "sim_failed", skipBySelector);
     }
 
+    const preBatchOffset = prefixCallsPre.length + donorCalls.length;
+    const postBatchOffset = prefixCallsPost.length + donorCalls.length;
     const preOutcomeByEdgeId = new Map<string, Rule43ProbeOutcome>();
     const postOutcomeByEdgeId = new Map<string, Rule43ProbeOutcome>();
     for (let cIdx = 0; cIdx < itemChunks.length; cIdx++) {
       const chunk = itemChunks[cIdx]!;
-      const preCall = preSimCalls[prefixCallsPre.length + cIdx];
-      const postCall = postSimCalls[prefixCallsPost.length + cIdx];
+      const preCall = preSimCalls[preBatchOffset + cIdx];
+      const postCall = postSimCalls[postBatchOffset + cIdx];
       const preDecoded =
         preCall?.status === "0x1" && typeof preCall.returnData === "string"
           ? decodeRule43BatchReturnData(preCall.returnData, chunk.length, STARTUP_BATCH_ITEM_GAS_CAP)
@@ -1544,7 +1702,23 @@ export function createRpcRule43CausalProbers(input: {
     );
     if (compiledByEdgeId.size === 0) return { pre: [], post: [] };
 
+    const prefixCallsPre = rawTxs.slice(0, k).map((t) => blockTxObjectToEthSimulateCall(t, baseFeeHex));
+    const txKCall = blockTxObjectToEthSimulateCall(rawTxs[k]!, baseFeeHex);
+    const prefixCallsPost = [...prefixCallsPre, txKCall];
+
+    const probedPools = new Set<string>(sampled.map((e) => e.poolAddress.toLowerCase()));
+    const donorProbeBlockOverrides = buildLockedRule43BlockOverrides({
+      blockNumber,
+      blockTimestamp: blockTs,
+      baseFeePerGasHex: baseFeeHex,
+      blockGasLimitHex: typeof blk.gasLimit === "string" ? blk.gasLimit : undefined,
+      feeRecipient: typeof blk.miner === "string" ? blk.miner : undefined,
+      prefixCalls: [],
+      batchCallCount: 1,
+    });
     const mergedFundingOverrides: Record<string, Record<string, unknown>> = {};
+    const donorCalls: Array<{ readonly from: string; readonly to: string; readonly data: string }> = [];
+    const donorAddresses = new Set<string>();
     const failedTokens = new Set<string>();
     const fundingClient = new NodeInputFunding(
       input.rpcSend,
@@ -1560,7 +1734,22 @@ export function createRpcRule43CausalProbers(input: {
           mergeStateOverrideRecords(mergedFundingOverrides, res.overrides);
         } catch (err) {
           if (input.isRateLimitError(err)) throw err;
-          failedTokens.add(token);
+          const donorCall = await resolveScaledDonorTransferCall({
+            token,
+            targetAmount: maxAmt,
+            parentBlockHash,
+            parentBlockNumber: blockNumber - 1,
+            blockOverrides: donorProbeBlockOverrides,
+            baseFeeHex,
+            witnessTxFrom: tx.from,
+            excludedPools: probedPools,
+          });
+          if (donorCall) {
+            donorCalls.push(donorCall);
+            donorAddresses.add(donorCall.from);
+          } else {
+            failedTokens.add(token);
+          }
         }
       }),
     );
@@ -1573,10 +1762,6 @@ export function createRpcRule43CausalProbers(input: {
       runnableItems.push(entry.item);
     }
     if (runnableItems.length === 0) return { pre: [], post: [] };
-
-    const prefixCallsPre = rawTxs.slice(0, k).map((t) => blockTxObjectToEthSimulateCall(t, baseFeeHex));
-    const txKCall = blockTxObjectToEthSimulateCall(rawTxs[k]!, baseFeeHex);
-    const prefixCallsPost = [...prefixCallsPre, txKCall];
 
     const itemChunks: Rule43BatchProbeItem[][] = [];
     for (let i = 0; i < runnableItems.length; i += RULE43_ITEMS_PER_BATCH_CALL) {
@@ -1596,7 +1781,7 @@ export function createRpcRule43CausalProbers(input: {
       baseFeePerGasHex: baseFeeHex,
       blockGasLimitHex: typeof blk.gasLimit === "string" ? blk.gasLimit : undefined,
       feeRecipient: typeof blk.miner === "string" ? blk.miner : undefined,
-      prefixCalls: prefixCallsPost,
+      prefixCalls: [...prefixCallsPost, ...donorCalls],
       batchCallCount: batchCalls.length,
     });
     const ownerBalance = maxNativeFund * 2n + 10_000n * 10n ** 18n;
@@ -1606,6 +1791,14 @@ export function createRpcRule43CausalProbers(input: {
       [executorLower]: { ...(mergedFundingOverrides[executorLower] ?? {}), balance: "0x0", code: botCode.code },
       [recorderAddress]: { code: batchRecorderCode },
     };
+    for (const donor of donorAddresses) {
+      if (donor !== ownerLower && donor !== executorLower) {
+        stateOverrides[donor] = {
+          ...(stateOverrides[donor] ?? {}),
+          balance: toBeHex(10n ** 18n),
+        };
+      }
+    }
     const runSim = async (calls: readonly Record<string, unknown>[]) =>
       runLimited(
         () =>
@@ -1621,8 +1814,8 @@ export function createRpcRule43CausalProbers(input: {
     let postSim: Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>;
     try {
       [preSim, postSim] = await Promise.all([
-        runSim([...prefixCallsPre, ...batchCalls]),
-        runSim([...prefixCallsPost, ...batchCalls]),
+        runSim([...prefixCallsPre, ...donorCalls, ...batchCalls]),
+        runSim([...prefixCallsPost, ...donorCalls, ...batchCalls]),
       ]);
     } catch (err) {
       if (input.isRateLimitError(err)) throw err;
@@ -1632,12 +1825,14 @@ export function createRpcRule43CausalProbers(input: {
     const postSimCalls = postSim?.[0]?.calls ?? [];
     if (postSimCalls[prefixCallsPre.length]?.status !== "0x1") return null;
 
+    const preBatchOffset = prefixCallsPre.length + donorCalls.length;
+    const postBatchOffset = prefixCallsPost.length + donorCalls.length;
     const preList: Rule43ProbeOutcome[] = [];
     const postList: Rule43ProbeOutcome[] = [];
     for (let cIdx = 0; cIdx < itemChunks.length; cIdx++) {
       const chunk = itemChunks[cIdx]!;
-      const preCall = preSimCalls[prefixCallsPre.length + cIdx];
-      const postCall = postSimCalls[prefixCallsPost.length + cIdx];
+      const preCall = preSimCalls[preBatchOffset + cIdx];
+      const postCall = postSimCalls[postBatchOffset + cIdx];
       const preDecoded =
         preCall?.status === "0x1" && typeof preCall.returnData === "string"
           ? decodeRule43BatchReturnData(preCall.returnData, chunk.length, STARTUP_BATCH_ITEM_GAS_CAP)
