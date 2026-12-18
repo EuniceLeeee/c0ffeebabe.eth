@@ -27,8 +27,14 @@
     ],
     "rateConservingVaultSelectors": [
       "0x07a2d13a",
+      "0x19208451",
+      "0x1ea7ca89",
       "0x561bddf8",
-      "0x99530b06"
+      "0x609c4c6c",
+      "0x7a28fb88",
+      "0x99530b06",
+      "0xa1903eab",
+      "0xd5002f2e"
     ],
     "rateConservingVaultEvents": [
       {
@@ -37,7 +43,8 @@
           "event Withdraw(address indexed sender, address indexed receiver, address indexed owner, uint256 assets, uint256 shares)",
           "event RoleGranted(bytes32 indexed role, address indexed account, address indexed sender)",
           "event RoleRevoked(bytes32 indexed role, address indexed account, address indexed sender)",
-          "event Submitted(address indexed sender, uint256 amount, address referral)"
+          "event Submitted(address indexed sender, uint256 amount, address referral)",
+          "event TransferShares(address indexed from, address indexed to, uint256 sharesValue)"
         ],
         "topics": [
           "0xad1e8a53178522eb68a9d94d862bf30c841f709d2115f743eb6b34528751c79f",
@@ -73,7 +80,11 @@
           "0x8c46ebcf63e62100063b73002864698a375020e7c2952d5ea006ac1643ba5051",
           "0xb6c22585684dd990935b9395908b0ee4813b361c0ca4d27ce0fdd1595c20f7d1",
           "0xbb28dd7cd6be6f61828ea9158a04c5182c716a946a6d2f31f4864edb87471aa6",
-          "0x89f5adc174562e07c9c9b1cae7109bbecb21cf9d1b2847e550042b8653c54a0e"
+          "0x89f5adc174562e07c9c9b1cae7109bbecb21cf9d1b2847e550042b8653c54a0e",
+          "0x257937ce49d8cbbe1d68a2be7297a18a6e2830528d9154a0f131e5094e894613",
+          "0x76a397bea5768d4fca97ef47792796e35f98dc81b16c1de84e28a818e1f97108",
+          "0xd87d7ff193e5d1560bdbe21e4e14d13dde0de4e49a03812517640af0a2d5c42c",
+          "0xe0aacfc334457703148118055ec794ac17654c6f918d29638ba3b18003cee5ff"
         ]
       }
     ],
@@ -83,6 +94,10 @@
           "event TransferShares(address indexed from, address indexed to, uint256 sharesValue)"
         ]
       }
+    ],
+    "ignoreTransitiveStaticCallsFromSelectors": [
+      "0xceb7f759",
+      "0xd5ed3933"
     ]
   }
 }

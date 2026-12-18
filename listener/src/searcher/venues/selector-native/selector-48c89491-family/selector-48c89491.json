@@ -483,6 +483,24 @@
         ]
       },
       {
+        "address": "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640",
+        "scopeKind": "non-price-external",
+        "rules": [
+          {
+            "kind": "ignore",
+            "topics": [
+              "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67",
+              "0x70935338e69775456a85ddef226c395fb668b63fa0115f5f20610b388e6ca9c0",
+              "0x0c396cd989a39f4459b5fa1aed6a9a8dcdbc45908acfd67e028cd568da98982c",
+              "0x7a53080ba414158be7ec69b987b5fb7d07dee101fe85488f0853ae16239d0bde",
+              "0x596b573906218d3411850b26a6b437d6c4522fdb43d2d2386263f86d50b8b151",
+              "0xbdbdb71d7860376ba52b25a5028beea23581364a40522f6bcfb86bb1f2dca633",
+              "0x98636036cb36a9c19a37435efc1e90142190214e8abeb821bdba3f2990dd4c95"
+            ]
+          }
+        ]
+      },
+      {
         "address": "0xa0df17b5ac76ababa36e1450e2cbcd18a620c845",
         "scopeKind": "non-price-external",
         "settlementBalanceOnly": true,
@@ -715,6 +733,8 @@
       "rateConservingVaultSelectors": [
         "0x07a2d13a",
         "0x0a28a477",
+        "0x19208451",
+        "0x1ea7ca89",
         "0x1eadd778",
         "0x38d52e0f",
         "0x402d267d",
@@ -722,12 +742,16 @@
         "0x4cdad506",
         "0x4e45f1ff",
         "0x56c07573",
+        "0x609c4c6c",
         "0x6e553f65",
+        "0x7a28fb88",
+        "0xa1903eab",
         "0xb460af94",
         "0xba087652",
         "0xc69507dd",
         "0xce96cb77",
         "0xd283e75f",
+        "0xd5002f2e",
         "0xd905777e",
         "0xef8b30f7"
       ],
@@ -738,7 +762,8 @@
             "event Withdraw(address indexed sender, address indexed receiver, address indexed owner, uint256 assets, uint256 shares)",
             "event RoleGranted(bytes32 indexed role, address indexed account, address indexed sender)",
             "event RoleRevoked(bytes32 indexed role, address indexed account, address indexed sender)",
-            "event Submitted(address indexed sender, uint256 amount, address referral)"
+            "event Submitted(address indexed sender, uint256 amount, address referral)",
+            "event TransferShares(address indexed from, address indexed to, uint256 sharesValue)"
           ],
           "topics": [
             "0xad1e8a53178522eb68a9d94d862bf30c841f709d2115f743eb6b34528751c79f",
@@ -792,7 +817,11 @@
             "0xc69392046c26324e9eee913208811542aabcbde6a41ce9ee3b45473b18eb3c76",
             "0xcbc04eca7e9da35cb1393a6135a199ca52e450d5e9251cbd99f7847d33a36750",
             "0xdf4edc1d288e7b3306b287d03fd77b2070b8b308c702bf7297f72d928175dfa5",
-            "0xe5f2a795fc5f8baf1b05659293834c88859298226d87422c88624b4c9f4d3a43"
+            "0xe5f2a795fc5f8baf1b05659293834c88859298226d87422c88624b4c9f4d3a43",
+            "0x257937ce49d8cbbe1d68a2be7297a18a6e2830528d9154a0f131e5094e894613",
+            "0x76a397bea5768d4fca97ef47792796e35f98dc81b16c1de84e28a818e1f97108",
+            "0xd87d7ff193e5d1560bdbe21e4e14d13dde0de4e49a03812517640af0a2d5c42c",
+            "0xe0aacfc334457703148118055ec794ac17654c6f918d29638ba3b18003cee5ff"
           ]
         }
       ],

@@ -297,6 +297,24 @@
       ]
     },
     {
+      "address": "0x4ebdf703948ddcea3b11f675b4d1fba9d2414a14",
+      "scopeKind": "non-price-external",
+      "rules": [
+        {
+          "kind": "ignore",
+          "topics": [
+            "0x143f1f8e861fbdeddd5b46e844b7d3ac7b86a122f36e8c463859ee6811b1f29c",
+            "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+            "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925",
+            "0x6059a38198b1dc42b3791087d1ff0fbd72b3179553c25f678cd246f52ffaaf59",
+            "0xe1b60455bd9e33720b547f60e4e0cfbf1252d0f2ee0147d53029945f39fe3c1a",
+            "0xe200e24d4a4c7cd367dd9befe394dc8a14e6d58c88ff5e2f512d65a9e0aa9c5c",
+            "0xd6cc314a0b1e3b2579f8e64248e82434072e8271290eef8ad0886709304195f5"
+          ]
+        }
+      ]
+    },
+    {
       "address": "0x52aa899454998be5b000ad077a46bbe360f4e497",
       "scopeKind": "pool-id-bytes32",
       "idFormat": "any-bytes32",
@@ -311,6 +329,23 @@
           ],
           "events": [
             "event LogOperate(address indexed user, address indexed token, int256 supplyAmount, int256 borrowAmount, address withdrawTo, address borrowTo, uint256 totalAmounts, uint256 exchangePricesAndConfig)"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x625e92624bc2d88619accc1788365a69767f6200",
+      "scopeKind": "non-price-external",
+      "rules": [
+        {
+          "kind": "ignore",
+          "topics": [
+            "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef",
+            "0x8b3e96f2b889fa771c53c981b40daf005f63f637f1869f707052d15a3dd97140",
+            "0x189c623b666b1b45b83d7178f39b8c087cb09774317ca2f53c2d3c3726f222a2",
+            "0x6f48129db1f37ccb9cc5dd7e119cb32750cabdf75b48375d730d26ce3659bbe1",
+            "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925",
+            "0x347ad828e58cbe534d8f6b67985d791360756b18f0d95fd9f197a66cc46480ea"
           ]
         }
       ]
@@ -804,12 +839,16 @@
     "sameBlockInvariantReadSelectors": [
       "0x0c46b72a",
       "0x3850c7bd",
+      "0x3ba0b9a9",
+      "0x516399df",
       "0x5c975abb",
+      "0x60e0a9e1",
       "0x68727653",
       "0x86fc88d3",
       "0x883bdbfd",
       "0xbb7b8b80",
       "0xc6610657",
+      "0xd2a3584e",
       "0xddca3f43"
     ],
     "anchoredInvariantReadBundles": [
@@ -819,10 +858,12 @@
           "0x0dfe1681",
           "0x1a686502",
           "0x252c09d7",
+          "0x2c8ce6bc",
           "0x3850c7bd",
           "0x883bdbfd",
           "0xd21220a7",
-          "0xddca3f43"
+          "0xddca3f43",
+          "0xe184c9be"
         ]
       }
     ],
@@ -833,7 +874,9 @@
       "0x03607ceb",
       "0x07a2d13a",
       "0x0a28a477",
+      "0x19208451",
       "0x1da24f3e",
+      "0x1ea7ca89",
       "0x1eadd778",
       "0x20950933",
       "0x22bbc2d2",
@@ -852,15 +895,18 @@
       "0x561bddf8",
       "0x568efc07",
       "0x56c07573",
+      "0x609c4c6c",
       "0x61325e18",
       "0x62518ddf",
       "0x6e553f65",
+      "0x7a28fb88",
       "0x94bf804d",
       "0x99530b06",
       "0x99f7e861",
       "0x9b8d6d38",
       "0x9cfd2f2e",
       "0x9d6c6351",
+      "0xa1903eab",
       "0xad207501",
       "0xb1bf962d",
       "0xb3d7f6b9",
@@ -876,6 +922,7 @@
       "0xce96cb77",
       "0xd04f6889",
       "0xd283e75f",
+      "0xd5002f2e",
       "0xd905777e",
       "0xe6aa216c",
       "0xe7c2a608",
@@ -888,7 +935,8 @@
           "event Withdraw(address indexed sender, address indexed receiver, address indexed owner, uint256 assets, uint256 shares)",
           "event RoleGranted(bytes32 indexed role, address indexed account, address indexed sender)",
           "event RoleRevoked(bytes32 indexed role, address indexed account, address indexed sender)",
-          "event Submitted(address indexed sender, uint256 amount, address referral)"
+          "event Submitted(address indexed sender, uint256 amount, address referral)",
+          "event TransferShares(address indexed from, address indexed to, uint256 sharesValue)"
         ],
         "topics": [
           "0xad1e8a53178522eb68a9d94d862bf30c841f709d2115f743eb6b34528751c79f",
@@ -942,7 +990,11 @@
           "0xc69392046c26324e9eee913208811542aabcbde6a41ce9ee3b45473b18eb3c76",
           "0xcbc04eca7e9da35cb1393a6135a199ca52e450d5e9251cbd99f7847d33a36750",
           "0xdf4edc1d288e7b3306b287d03fd77b2070b8b308c702bf7297f72d928175dfa5",
-          "0xe5f2a795fc5f8baf1b05659293834c88859298226d87422c88624b4c9f4d3a43"
+          "0xe5f2a795fc5f8baf1b05659293834c88859298226d87422c88624b4c9f4d3a43",
+          "0x257937ce49d8cbbe1d68a2be7297a18a6e2830528d9154a0f131e5094e894613",
+          "0x76a397bea5768d4fca97ef47792796e35f98dc81b16c1de84e28a818e1f97108",
+          "0xd87d7ff193e5d1560bdbe21e4e14d13dde0de4e49a03812517640af0a2d5c42c",
+          "0xe0aacfc334457703148118055ec794ac17654c6f918d29638ba3b18003cee5ff"
         ]
       }
     ],
@@ -952,6 +1004,10 @@
           "event TransferShares(address indexed from, address indexed to, uint256 sharesValue)"
         ]
       }
+    ],
+    "ignoreTransitiveStaticCallsFromSelectors": [
+      "0xceb7f759",
+      "0xd5ed3933"
     ]
   }
 }
