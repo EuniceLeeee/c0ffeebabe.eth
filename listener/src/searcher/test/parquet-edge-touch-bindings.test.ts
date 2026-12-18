@@ -1197,6 +1197,42 @@ test("Gate 4.3 Item 2 unified sampling: waking txs beat lower-txIndex suppressed
     assert.deepEqual(rpcFound, [txRpcOldWindow]);
     assert.ok(queriedRanges.length >= 2, "must expand beyond the first 2,000-block window");
     assert.ok(queriedRanges[1]![0] <= 26_635_000, "second window must reach 14,400 blocks back");
+
+    // 3. lookupTxIndices must execute inside runLimited when provided.
+    const txUncachedA = `0x${"41".repeat(32)}`;
+    const txUncachedB = `0x${"42".repeat(32)}`;
+    let runLimitedCalls = 0;
+    let lookupCalls = 0;
+    let inLimited = 0;
+    const rankedWithLimiter = await resolveSharedRule43CandidateTxs({
+      contractAddress: contractC,
+      anchorBlock: 26_641_268,
+      windowFromBlock: 26_600_000,
+      seedTxHashes: [txUncachedA, txUncachedB],
+      txIndexCache: new Map<string, number>(),
+      wouldWakeObservation: wouldWake,
+      isRateLimitError: () => false,
+      runLimited: async (fn) => {
+        runLimitedCalls += 1;
+        inLimited += 1;
+        try {
+          return await fn();
+        } finally {
+          inLimited -= 1;
+        }
+      },
+      lookupTxIndices: async (hashes) => {
+        lookupCalls += 1;
+        assert.equal(inLimited, 1, "lookupTxIndices must run inside runLimited");
+        return new Map(
+          hashes.map((h) => [h.toLowerCase(), h.toLowerCase() === txUncachedA ? 99 : 2]),
+        );
+      },
+      maxCandidates: 2,
+    });
+    assert.ok(lookupCalls >= 1, "lookupTxIndices must be invoked for uncached seeds");
+    assert.ok(runLimitedCalls >= lookupCalls, "runLimited must wrap lookupTxIndices");
+    assert.deepEqual(rankedWithLimiter, [txUncachedB, txUncachedA]);
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }

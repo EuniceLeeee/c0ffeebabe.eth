@@ -379,7 +379,9 @@ export async function resolveSharedRule43CandidateTxsWithDiagnostics(
       getStableId: (h) => h,
       sourceStore: input.sourceStore,
       txIndexCache: input.txIndexCache,
-      lookupTxIndices: input.lookupTxIndices,
+      lookupTxIndices: input.lookupTxIndices
+        ? (hashes) => runLimited(() => input.lookupTxIndices!(hashes))
+        : undefined,
       isRateLimitError: input.isRateLimitError,
       poolSize,
       maxCandidates: remaining,

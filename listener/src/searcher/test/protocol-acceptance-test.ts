@@ -3703,44 +3703,97 @@ export async function batchFetchTxIndicesByRpc(
 ): Promise<ReadonlyMap<string, number>> {
   const out = new Map<string, number>();
   if (txHashes.length === 0) return out;
-  const payload = txHashes.map((hash, i) => ({
-    jsonrpc: "2.0",
-    id: i + 1,
-    method: "eth_getTransactionByHash",
-    params: [hash],
-  }));
-  const prepared = prepareGzipJsonRpcFetchInit(rpcUrl, JSON.stringify(payload));
-  const res = await fetch(rpcUrl, {
-    method: "POST",
-    headers: prepared.headers,
-    body: prepared.body,
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (res.status === 429) {
-    await res.body?.cancel();
-    throw new Error("HTTP 429 Too Many Requests during eth_getTransactionByHash batch");
-  }
-  if (!res.ok) {
-    await res.body?.cancel();
-    return out;
-  }
-  const parsed = (await res.json()) as Array<{
-    readonly id?: number;
-    readonly result?: { readonly hash?: string; readonly transactionIndex?: string | number } | null;
-    readonly error?: { readonly code?: number; readonly message?: string };
-  }>;
-  if (!Array.isArray(parsed)) return out;
-  for (const item of parsed) {
-    if (item?.error && isRpcRateLimitError(item.error.message)) {
-      throw new Error(`RPC 429 rate limit: ${item.error.message}`);
-    }
-    const idxRaw = item?.result?.transactionIndex;
-    const reqIdx = typeof item?.id === "number" ? item.id - 1 : -1;
-    const hash = (item?.result?.hash ?? (reqIdx >= 0 ? txHashes[reqIdx] : undefined))?.toLowerCase();
-    if (!hash || idxRaw === undefined || idxRaw === null) continue;
-    const txIndex = typeof idxRaw === "number" ? idxRaw : Number(idxRaw);
-    if (Number.isSafeInteger(txIndex) && txIndex >= 0) {
-      out.set(hash, txIndex);
+  const CHUNK_SIZE = 12;
+  const MAX_ATTEMPTS = 6;
+  const sleepBackoff = async (attempt: number): Promise<void> => {
+    const delayMs = Math.min(6000, 350 * 2 ** attempt) + Math.floor(Math.random() * 150);
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+  };
+
+  for (let start = 0; start < txHashes.length; start += CHUNK_SIZE) {
+    let pending = txHashes.slice(start, start + CHUNK_SIZE);
+    let lastRateLimitError: Error | undefined;
+
+    for (let attempt = 0; attempt < MAX_ATTEMPTS && pending.length > 0; attempt++) {
+      const payload = pending.map((hash, i) => ({
+        jsonrpc: "2.0",
+        id: i + 1,
+        method: "eth_getTransactionByHash",
+        params: [hash],
+      }));
+      const prepared = prepareGzipJsonRpcFetchInit(rpcUrl, JSON.stringify(payload));
+      const res = await fetch(rpcUrl, {
+        method: "POST",
+        headers: prepared.headers,
+        body: prepared.body,
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (res.status === 429 || res.status >= 500) {
+        const status = res.status;
+        await res.body?.cancel();
+        if (status === 429) {
+          lastRateLimitError = new Error("HTTP 429 Too Many Requests during eth_getTransactionByHash batch");
+        }
+        if (attempt + 1 < MAX_ATTEMPTS) {
+          await sleepBackoff(attempt);
+          continue;
+        }
+        if (lastRateLimitError) throw lastRateLimitError;
+        break;
+      }
+      if (!res.ok) {
+        await res.body?.cancel();
+        break;
+      }
+      const parsed = (await res.json()) as
+        | Array<{
+            readonly id?: number;
+            readonly result?: { readonly hash?: string; readonly transactionIndex?: string | number } | null;
+            readonly error?: { readonly code?: number; readonly message?: string };
+          }>
+        | { readonly error?: { readonly code?: number; readonly message?: string } };
+      if (!Array.isArray(parsed)) {
+        const topMsg = parsed?.error?.message;
+        if (topMsg && isRpcRateLimitError(topMsg)) {
+          lastRateLimitError = new Error(`RPC 429 rate limit: ${topMsg}`);
+          if (attempt + 1 < MAX_ATTEMPTS) {
+            await sleepBackoff(attempt);
+            continue;
+          }
+          throw lastRateLimitError;
+        }
+        break;
+      }
+
+      const retryHashes: string[] = [];
+      for (let i = 0; i < parsed.length; i++) {
+        const item = parsed[i];
+        const reqIdx = typeof item?.id === "number" ? item.id - 1 : i;
+        const reqHash = reqIdx >= 0 ? pending[reqIdx] : undefined;
+        if (item?.error && isRpcRateLimitError(item.error.message)) {
+          lastRateLimitError = new Error(`RPC 429 rate limit: ${item.error.message}`);
+          if (reqHash) retryHashes.push(reqHash);
+          continue;
+        }
+        const idxRaw = item?.result?.transactionIndex;
+        const hash = (item?.result?.hash ?? reqHash)?.toLowerCase();
+        if (!hash || idxRaw === undefined || idxRaw === null) continue;
+        const txIndex = typeof idxRaw === "number" ? idxRaw : Number(idxRaw);
+        if (Number.isSafeInteger(txIndex) && txIndex >= 0) {
+          out.set(hash, txIndex);
+        }
+      }
+
+      if (retryHashes.length === 0) {
+        pending = [];
+        break;
+      }
+      pending = retryHashes;
+      if (attempt + 1 < MAX_ATTEMPTS) {
+        await sleepBackoff(attempt);
+      } else if (lastRateLimitError) {
+        throw lastRateLimitError;
+      }
     }
   }
   return out;
