@@ -730,6 +730,41 @@ export function redactLauncherLine(line, opts) {
   return redactOrderflowCredentials(line, opts);
 }
 
+export function buildRunConfigForStartAndSupervise({
+  isSql,
+  profile,
+  release,
+  run,
+  resumePrices,
+  profitMode = 'positive-ev',
+  catchupSource = 'rpc',
+  strategy = 'blockscan',
+  pammOverlay = undefined,
+  enabledOptionalSources = [],
+  sqlPolicy = undefined,
+}) {
+  const normalizedOptional = Array.isArray(enabledOptionalSources) ? enabledOptionalSources : [];
+  if (isSql) {
+    return makeRunConfig(profile, run, release, {
+      resumePrices,
+      strategy,
+      pammOverlay,
+      enabledOptionalSources: normalizedOptional,
+      ...(sqlPolicy === undefined ? {} : { sqlPolicy }),
+    });
+  }
+  return makeRunConfig(
+    release.config,
+    profile,
+    run,
+    resumePrices,
+    profitMode,
+    catchupSource,
+    strategy,
+    { pammOverlay, enabledOptionalSources: normalizedOptional },
+  );
+}
+
 async function start(options, profile, release) {
   assert.equal(process.getuid(), 0, 'root required');
   assert.equal(profile.runs, MANUAL_RUNS, 'cleanup is limited to the manual-live runs directory');
@@ -752,19 +787,19 @@ async function start(options, profile, release) {
     assert.equal(new check.ethers.Wallet(key).address.toLowerCase(), profile.wallet.toLowerCase(), 'signer mismatch');
     const { credentialFileRecord, enabledOptionalSources } =
       resolveEnabledOrderflowSourcesFromReceivedCredentials(strategy, received);
-    if (isSql) {
-      makeRunConfig(profile, join(profile.runs, 'preflight'), release, {
-        resumePrices,
+    if (isSql || release.scopedResume) {
+      buildRunConfigForStartAndSupervise({
+        isSql,
+        profile,
+        release,
+        run: join(profile.runs, 'preflight'),
+        resumePrices: isSql ? resumePrices : options.resumePrices,
+        profitMode: options.profitMode,
+        catchupSource: options.catchupSource,
         strategy,
         pammOverlay,
         enabledOptionalSources,
       });
-    } else if (release.scopedResume) {
-      makeRunConfig(release.config, profile, join(profile.runs, 'preflight'),
-        options.resumePrices, options.profitMode, options.catchupSource, strategy, {
-          pammOverlay,
-          enabledOptionalSources,
-        });
     }
     // Repeat after network/human input waits; never clean while a previous supervisor is starting/stopping.
     assertNoSearcher(); assert(!existsSync(MARKER), 'existing live marker');
@@ -811,9 +846,21 @@ async function start(options, profile, release) {
         ...(isSql ? { inputSha256: release.ready24.inputSha256 } : {}),
         credentialName: 'owner', userInitiated: true, requestedAt: new Date().toISOString(),
       });
-      exclusiveJson(join(run, 'config.json'), isSql
-        ? makeRunConfig(profile, run, release, { resumePrices, strategy, pammOverlay, enabledOptionalSources })
-        : makeRunConfig(release.config, profile, run, options.resumePrices, options.profitMode, options.catchupSource, strategy, { pammOverlay, enabledOptionalSources }));
+      exclusiveJson(
+        join(run, 'config.json'),
+        buildRunConfigForStartAndSupervise({
+          isSql,
+          profile,
+          release,
+          run,
+          resumePrices: isSql ? resumePrices : options.resumePrices,
+          profitMode: options.profitMode,
+          catchupSource: options.catchupSource,
+          strategy,
+          pammOverlay,
+          enabledOptionalSources,
+        }),
+      );
       const result = spawnSync('/usr/bin/systemd-run', ['--quiet', '--collect', '--unit=' + UNIT,
         '--property=Restart=no', '--property=Type=exec', '--property=RuntimeMaxSec=43200',
         '--property=TimeoutStopSec=75', '--property=KillMode=control-group', '--property=UMask=0077',
@@ -898,9 +945,21 @@ async function supervise(options, profile, release) {
   try {
     const resumePrices = isSql ? resolveResumePrices(release, request.resumePrices) : undefined;
     if (isSql) assert(request.resumePrices === undefined || request.resumePrices === resumePrices, 'resumePrices mismatch');
-    const config = isSql
-      ? makeRunConfig(profile, run, release, { resumePrices, strategy, pammOverlay })
-      : makeRunConfig(release.config, profile, run, request.resumePrices ?? undefined, request.profitMode ?? 'positive-ev', request.catchupSource ?? 'rpc', strategy, pammOverlay);
+    const enabledOptionalSources = Array.isArray(request.enabledOptionalSources)
+      ? request.enabledOptionalSources
+      : [];
+    const config = buildRunConfigForStartAndSupervise({
+      isSql,
+      profile,
+      release,
+      run,
+      resumePrices: isSql ? resumePrices : (request.resumePrices ?? undefined),
+      profitMode: request.profitMode ?? 'positive-ev',
+      catchupSource: request.catchupSource ?? 'rpc',
+      strategy,
+      pammOverlay,
+      enabledOptionalSources,
+    });
     assert.deepEqual(config, json(join(run, 'config.json')));
     assert(config.SEARCHER_CREDIT_LIVE_MARKER_PATH === permitPath || !existsSync(config.SEARCHER_CREDIT_LIVE_MARKER_PATH));
     if (isSql) verifySqlTables(release, shaFile);
@@ -948,9 +1007,6 @@ async function supervise(options, profile, release) {
     const credential = join(credentialDirectory, request.credentialName);
     privateRegular(credential);
     const credentialValue = json(credential);
-    const enabledOptionalSources = Array.isArray(request.enabledOptionalSources)
-      ? request.enabledOptionalSources
-      : [];
     const {
       owner: secret,
       mevBlockerKey,
