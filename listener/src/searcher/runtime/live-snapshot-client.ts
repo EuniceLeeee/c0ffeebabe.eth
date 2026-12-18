@@ -115,38 +115,19 @@ function buildExporterCommand(
   return { cmd: exporterPath, argv: fullArgs };
 }
 
-export function selectBestLiveEpoch(
-  epochs: readonly LiveEpochProbeEntry[],
+function selectEpochFromCandidates(
+  candidates: readonly LiveEpochProbeEntry[],
   criteria: {
-    readonly expectedEngineIdentity: string;
     readonly txBlock: number;
     readonly anchorBlock: number;
     readonly hasExplicitReadyDir: boolean;
     readonly strictCutoff: boolean;
     readonly maxCatchupBlocks?: number;
   },
+  l0MatchedCount: number,
 ): LiveEpochSelectionResult {
-  if (epochs.length === 0) {
-    return {
-      matched: null,
-      reason: "no-live-epochs",
-      catchupBlocks: null,
-      l0MatchedCount: 0,
-      rangeMatchedCount: 0,
-    };
-  }
   const maxCatchup = criteria.maxCatchupBlocks ?? CONTINUATION_RETAIN_WINDOW_BLOCKS;
-  const l0Matched = epochs.filter((e) => e.identity === criteria.expectedEngineIdentity);
-  if (l0Matched.length === 0) {
-    return {
-      matched: null,
-      reason: "l0-identity-mismatch",
-      catchupBlocks: null,
-      l0MatchedCount: 0,
-      rangeMatchedCount: 0,
-    };
-  }
-  const rangeMatched = l0Matched.filter(
+  const rangeMatched = candidates.filter(
     (e) =>
       e.baselineBlock <= criteria.anchorBlock &&
       criteria.anchorBlock <= e.headBlock + maxCatchup,
@@ -156,7 +137,7 @@ export function selectBestLiveEpoch(
       matched: null,
       reason: "out-of-range",
       catchupBlocks: null,
-      l0MatchedCount: l0Matched.length,
+      l0MatchedCount,
       rangeMatchedCount: 0,
     };
   }
@@ -169,7 +150,7 @@ export function selectBestLiveEpoch(
         matched: null,
         reason: "missing-ready",
         catchupBlocks: null,
-        l0MatchedCount: l0Matched.length,
+        l0MatchedCount,
         rangeMatchedCount: rangeMatched.length,
       };
     }
@@ -182,7 +163,7 @@ export function selectBestLiveEpoch(
         matched: null,
         reason: "causal-ready-future",
         catchupBlocks: null,
-        l0MatchedCount: l0Matched.length,
+        l0MatchedCount,
         rangeMatchedCount: rangeMatched.length,
       };
     }
@@ -209,9 +190,73 @@ export function selectBestLiveEpoch(
     matched: best,
     reason: "matched",
     catchupBlocks: Math.max(0, criteria.anchorBlock - best.headBlock),
-    l0MatchedCount: l0Matched.length,
+    l0MatchedCount,
     rangeMatchedCount: rangeMatched.length,
   };
+}
+
+export function selectBestLiveEpoch(
+  epochs: readonly LiveEpochProbeEntry[],
+  criteria: {
+    readonly expectedEngineIdentity: string;
+    readonly txBlock: number;
+    readonly anchorBlock: number;
+    readonly hasExplicitReadyDir: boolean;
+    readonly strictCutoff: boolean;
+    readonly maxCatchupBlocks?: number;
+  },
+): LiveEpochSelectionResult {
+  if (epochs.length === 0) {
+    return {
+      matched: null,
+      reason: "no-live-epochs",
+      catchupBlocks: null,
+      l0MatchedCount: 0,
+      rangeMatchedCount: 0,
+    };
+  }
+  const l0Matched = epochs.filter((e) => e.identity === criteria.expectedEngineIdentity);
+  if (l0Matched.length === 0) {
+    return {
+      matched: null,
+      reason: "l0-identity-mismatch",
+      catchupBlocks: null,
+      l0MatchedCount: 0,
+      rangeMatchedCount: 0,
+    };
+  }
+  return selectEpochFromCandidates(l0Matched, criteria, l0Matched.length);
+}
+
+/**
+ * Selects a live snapshot epoch solely for its sealed Ready edge table + touch bindings
+ * (ignoring L0 identity so newer workspace code can cold-warm prices on the exact same
+ * live edge universe instead of falling back to a narrower 7,200-block Parquet Ready).
+ * Callers MUST NOT reuse `unpacked.stateDir` / `current.bin` from an L0-mismatched epoch.
+ */
+export function selectBestLiveReadyEpoch(
+  epochs: readonly LiveEpochProbeEntry[],
+  criteria: {
+    readonly txBlock: number;
+    readonly anchorBlock: number;
+    readonly strictCutoff: boolean;
+    readonly maxCatchupBlocks?: number;
+  },
+): LiveEpochSelectionResult {
+  if (epochs.length === 0) {
+    return {
+      matched: null,
+      reason: "no-live-epochs",
+      catchupBlocks: null,
+      l0MatchedCount: 0,
+      rangeMatchedCount: 0,
+    };
+  }
+  return selectEpochFromCandidates(
+    epochs,
+    { ...criteria, hasExplicitReadyDir: false },
+    0,
+  );
 }
 
 export async function probeLiveSnapshotEpochs(

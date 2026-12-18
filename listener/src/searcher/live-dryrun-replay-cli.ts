@@ -1702,6 +1702,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       probeLiveSnapshotEpochs,
       resolveUnpackedSnapshotAcceptanceEnv,
       selectBestLiveEpoch,
+      selectBestLiveReadyEpoch,
     },
     {
       loadLiveRunOrderflowIndex,
@@ -1832,9 +1833,11 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       } = {},
     ) => {
       let remainingBlocks: number[] = [...targetBlocks];
+      let probedLiveEpochs: readonly import("./runtime/live-snapshot-client.js").LiveEpochProbeEntry[] = [];
       if (!noSharedLiveState && extraSeedStateDir === undefined && targetBlocks.length > 0) {
         const liveProbe = await probeLiveSnapshotEpochs();
         if (liveProbe.available && liveProbe.epochs.length > 0) {
+          probedLiveEpochs = liveProbe.epochs;
           const uniqueBlocks = [...new Set(targetBlocks)].sort((a, b) => a - b);
           const computeIdentityForOverride = async (overrideCand: "0" | "1", deployedCode?: string) => {
             const probeEnv: NodeJS.ProcessEnv = { ...process.env };
@@ -2002,6 +2005,93 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
               toBlock: fbPkg.toBlock,
             })}`,
           );
+        }
+      }
+
+      // When L0 identity mismatched (e.g., workspace ahead of live release) and no live-run
+      // fallbackReadyPkg covered the block (e.g., --tx / --tx-file / --address), reuse the
+      // live epoch's sealed Ready edge table + touch bindings WITHOUT current.bin continuation
+      // so prices cold-warm cleanly on the exact live edge universe instead of falling back to 7,200.
+      if (
+        probedLiveEpochs.length > 0 &&
+        !(extraReadyDir && extraReadyMeta) &&
+        remainingBlocks.length > 0
+      ) {
+        const readyOnlyByPointer = new Map<
+          string,
+          { blocks: number[]; baselineBlock: number }
+        >();
+        for (const blk of new Set(remainingBlocks)) {
+          const anchor = opts.isBackrunOnly ? blk - 1 : blk - 2;
+          const readySel = selectBestLiveReadyEpoch(probedLiveEpochs, {
+            txBlock: blk,
+            anchorBlock: anchor,
+            strictCutoff,
+          });
+          if (!readySel.matched) continue;
+          const group = readyOnlyByPointer.get(readySel.matched.pointerFile) ?? {
+            blocks: [],
+            baselineBlock: readySel.matched.baselineBlock,
+          };
+          group.blocks.push(blk);
+          readyOnlyByPointer.set(readySel.matched.pointerFile, group);
+        }
+        if (readyOnlyByPointer.size > 0) {
+          const readyOnlyMatchedSet = new Set<number>();
+          for (const [pointerFile, group] of readyOnlyByPointer.entries()) {
+            const pointerSlug = pointerFile.replace(/[^a-zA-Z0-9._-]/g, "_");
+            const exportTargetDir = join(outDir, "live-ready-only", pointerSlug);
+            try {
+              const unpacked = await exportAndUnpackLiveSnapshot({
+                pointerFile,
+                anchorBlock: group.baselineBlock,
+                includeReady: true,
+                targetDir: exportTargetDir,
+                orderflowTargetBlocks: group.blocks,
+              });
+              await rm(unpacked.stateDir, { recursive: true, force: true }).catch(() => {});
+              assert(unpacked.readyDir !== null, `live ready-only snapshot ${pointerFile} missing ready/`);
+              const verified = await verifyReadyPackage(unpacked.readyDir);
+              const readyOnlyPkg: ReadyPoolEntry = {
+                readyDir: unpacked.readyDir,
+                inputPath: verified.inputPath,
+                fromBlock: verified.fromBlock,
+                toBlock: verified.toBlock,
+                acceptanceDir: unpacked.acceptanceDir,
+                orderflowWindowPath: unpacked.orderflowWindowPath,
+              };
+              if (!readyPool.some((p) => resolve(p.readyDir) === resolve(readyOnlyPkg.readyDir))) {
+                readyPool.push(readyOnlyPkg);
+              }
+              for (const blk of group.blocks) {
+                liveReadyByBlock.set(blk, readyOnlyPkg);
+                readyOnlyMatchedSet.add(blk);
+              }
+              console.log(
+                `[searcher/replay-live] ${JSON.stringify({
+                  phase: "live-ready-only-fallback",
+                  pointerFile,
+                  boundBlocks: group.blocks.length,
+                  readyDir: readyOnlyPkg.readyDir,
+                  fromBlock: readyOnlyPkg.fromBlock,
+                  toBlock: readyOnlyPkg.toBlock,
+                  continuationReused: false,
+                })}`,
+              );
+            } catch (err) {
+              await rm(exportTargetDir, { recursive: true, force: true }).catch(() => {});
+              console.warn(
+                `[searcher/replay-live] ${JSON.stringify({
+                  phase: "live-ready-only-export-fallback",
+                  pointerFile,
+                  reason: redactSecrets(err instanceof Error ? err.message : String(err), rpcUrl),
+                })}`,
+              );
+            }
+          }
+          if (readyOnlyMatchedSet.size > 0) {
+            remainingBlocks = remainingBlocks.filter((b) => !readyOnlyMatchedSet.has(b));
+          }
         }
       }
 
@@ -3971,6 +4061,7 @@ async function main(): Promise<void> {
       probeLiveSnapshotEpochs,
       resolveUnpackedSnapshotAcceptanceEnv,
       selectBestLiveEpoch,
+      selectBestLiveReadyEpoch,
     },
     {
       loadLiveRunOrderflowIndex,
@@ -4225,6 +4316,7 @@ async function main(): Promise<void> {
           readonly pointerFile: string;
           readonly baselineBlock: number;
           readonly epochOverride: "0" | "1";
+          readonly reuseContinuationState: boolean;
         }
       | null = null;
 
@@ -4251,19 +4343,48 @@ async function main(): Promise<void> {
             pointerFile: sel.matched.pointerFile,
             baselineBlock: sel.matched.baselineBlock,
             epochOverride,
+            reuseContinuationState: true,
           };
         } else {
-          console.log(
-            `[searcher/replay-live] ${JSON.stringify({
-              phase: "live-snapshot-fallback",
-              reason: sel?.reason ?? "missing-executor-code",
-              targetBlock,
-              anchorBlock,
-              epochsProbed: liveProbe.epochs.length,
-              l0MatchedCount: sel?.l0MatchedCount ?? 0,
-              rangeMatchedCount: sel?.rangeMatchedCount ?? 0,
-            })}`,
-          );
+          const readyOnlySel = !values["ready-dir"]
+            ? selectBestLiveReadyEpoch(liveProbe.epochs, {
+                txBlock: targetBlock,
+                anchorBlock,
+                strictCutoff,
+              })
+            : null;
+          if (readyOnlySel?.matched) {
+            autoMatchedLiveEpoch = {
+              pointerFile: readyOnlySel.matched.pointerFile,
+              baselineBlock: readyOnlySel.matched.baselineBlock,
+              epochOverride,
+              reuseContinuationState: false,
+            };
+            console.log(
+              `[searcher/replay-live] ${JSON.stringify({
+                phase: "live-ready-only-fallback",
+                reason: sel?.reason ?? "missing-executor-code",
+                pointerFile: readyOnlySel.matched.pointerFile,
+                targetBlock,
+                anchorBlock,
+                readyFromBlock: readyOnlySel.matched.readyFromBlock,
+                readyToBlock: readyOnlySel.matched.readyToBlock,
+                continuationReused: false,
+              })}`,
+            );
+          } else {
+            console.log(
+              `[searcher/replay-live] ${JSON.stringify({
+                phase: "live-snapshot-fallback",
+                reason: sel?.reason ?? "missing-executor-code",
+                targetBlock,
+                anchorBlock,
+                epochsProbed: liveProbe.epochs.length,
+                l0MatchedCount: sel?.l0MatchedCount ?? 0,
+                rangeMatchedCount: sel?.rangeMatchedCount ?? 0,
+              })}`,
+            );
+          }
         }
       } else if (liveProbe.error) {
         console.log(
@@ -4906,7 +5027,9 @@ async function main(): Promise<void> {
                 const matchedEpoch = autoMatchedLiveEpoch!;
                 const unpacked = await exportAndUnpackLiveSnapshot({
                   pointerFile: matchedEpoch.pointerFile,
-                  anchorBlock,
+                  anchorBlock: matchedEpoch.reuseContinuationState
+                    ? anchorBlock
+                    : matchedEpoch.baselineBlock,
                   includeReady: !values["ready-dir"],
                   targetDir: join(runDir, "live-snapshot"),
                   orderflowTargetBlocks: [targetBlock],
@@ -4919,7 +5042,12 @@ async function main(): Promise<void> {
                 }
                 codeOverride = matchedEpoch.epochOverride;
                 process.env.SEARCHER_DRY_RUN_BOTVM_CODE_OVERRIDE = matchedEpoch.epochOverride;
-                liveSeedStateDir = unpacked.stateDir;
+                if (matchedEpoch.reuseContinuationState) {
+                  liveSeedStateDir = unpacked.stateDir;
+                } else {
+                  liveSeedStateDir = undefined;
+                  await rm(unpacked.stateDir, { recursive: true, force: true }).catch(() => {});
+                }
                 if (!values["ready-dir"]) {
                   assert(unpacked.readyDir !== null, `live snapshot ${matchedEpoch.pointerFile} missing ready/`);
                   liveReadySourceDir = unpacked.readyDir;

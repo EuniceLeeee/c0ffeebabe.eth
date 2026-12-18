@@ -20,6 +20,7 @@ import {
   exportAndUnpackLiveSnapshot,
   probeLiveSnapshotEpochs,
   selectBestLiveEpoch,
+  selectBestLiveReadyEpoch,
   type LiveEpochProbeEntry,
 } from "../runtime/live-snapshot-client.js";
 
@@ -378,6 +379,42 @@ test("Test 8: exporter blocks secrets/traversal/symlinks/root --live-root and Re
     });
     assert.equal(beyondTailWindow.matched, null);
     assert.equal(beyondTailWindow.reason, "out-of-range");
+
+    // 6. selectBestLiveReadyEpoch reuses the live Ready edge table on L0 mismatch while still enforcing range & causality.
+    const liveReadyOnL0Mismatch = selectBestLiveReadyEpoch([futureReadyEpoch], {
+      txBlock: 210,
+      anchorBlock: 209,
+      strictCutoff: false,
+    });
+    assert.equal(liveReadyOnL0Mismatch.matched?.pointerFile, "current.bin");
+    assert.equal(liveReadyOnL0Mismatch.reason, "matched");
+
+    const liveReadyFutureBlocked = selectBestLiveReadyEpoch([futureReadyEpoch], {
+      txBlock: 150,
+      anchorBlock: 149,
+      strictCutoff: false,
+    });
+    assert.equal(liveReadyFutureBlocked.matched, null);
+    assert.equal(liveReadyFutureBlocked.reason, "causal-ready-future");
+
+    const liveReadyMissing = selectBestLiveReadyEpoch(
+      [{ ...futureReadyEpoch, hasReady: false, readyFromBlock: null, readyToBlock: null }],
+      {
+        txBlock: 210,
+        anchorBlock: 209,
+        strictCutoff: false,
+      },
+    );
+    assert.equal(liveReadyMissing.matched, null);
+    assert.equal(liveReadyMissing.reason, "missing-ready");
+
+    const liveReadyOutOfRange = selectBestLiveReadyEpoch([futureReadyEpoch], {
+      txBlock: 205 + CONTINUATION_RETAIN_WINDOW_BLOCKS + 10,
+      anchorBlock: 205 + CONTINUATION_RETAIN_WINDOW_BLOCKS + 9,
+      strictCutoff: false,
+    });
+    assert.equal(liveReadyOutOfRange.matched, null);
+    assert.equal(liveReadyOutOfRange.reason, "out-of-range");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
