@@ -16,6 +16,7 @@ import {
   COINBASE_TIPPER_ADDRESS,
   COINBASE_TIPPER_RUNTIME_HEX,
   hasTrailingWethProfitGuard,
+  patchProfitDeltaGuardCalldata,
   PRIORITY_FEE_GAS_VARIANCE_BUFFER,
   type BribePaymentMode,
   type WethSweepEncodingMode,
@@ -603,6 +604,36 @@ export async function buildSignedBackrunTx(params: {
       });
       effectiveCalldataHex = guarded.calldataHex;
       sweepMode = guarded.mode;
+    }
+  } else if (
+    !useCoinbaseTransfer &&
+    !isWethProfit &&
+    typeof params.profitToken === "string" &&
+    params.expectedProfit !== undefined &&
+    params.expectedProfit > 0n &&
+    params.expectedProfitEth !== undefined &&
+    params.expectedProfitEth > 0n
+  ) {
+    // In-place atomic BotVM v4 `0x15 PROFIT_DELTA_GUARD` slippage floor for non-WETH settlement
+    // tokens (USDC / WBTC / USDT / DAI / ...): ensures intra-block slippage below EOA gas + bribe
+    // cost reverts atomically on-chain rather than consuming EOA ETH for a sub-cost fill.
+    const billedGasUpper = BigInt(gasUsed) + PRIORITY_FEE_GAS_VARIANCE_BUFFER;
+    const worstBilledEthSpent = billedGasUpper * fees.maxFeePerGas;
+    let minProfitRaw =
+      (params.expectedProfit * worstBilledEthSpent + params.expectedProfitEth - 1n) /
+      params.expectedProfitEth;
+    if (minProfitRaw > params.expectedProfit) {
+      minProfitRaw = params.expectedProfit;
+    }
+    if (minProfitRaw > 0n) {
+      const patched = patchProfitDeltaGuardCalldata({
+        executeCalldataHex: effectiveCalldataHex,
+        profitToken: params.profitToken,
+        minProfitRaw,
+      });
+      if (patched.patched) {
+        effectiveCalldataHex = patched.calldataHex;
+      }
     }
   }
 

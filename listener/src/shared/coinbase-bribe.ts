@@ -45,6 +45,10 @@ export const BOTVM_NATIVE_COINBASE_SWEEP_OPCODE = 0x10;
 export const BOTVM_V2_NATIVE_SWEEP_MAGIC_HEX = "424f54564d563210";
 export const BOTVM_FAST_WETH_SWEEP_OPCODE = 0x12;
 export const BOTVM_V3_FAST_OPCODES_MAGIC_HEX = "424f54564d563312";
+export const BOTVM_DYN_CALL_OPCODE = 0x13;
+export const BOTVM_DYN_CAPTURE_OPCODE = 0x14;
+export const BOTVM_PROFIT_DELTA_GUARD_OPCODE = 0x15;
+export const BOTVM_V4_DYNAMIC_OPCODES_MAGIC_HEX = "424f54564d563415";
 export const FAST_WETH_SWEEP_GAS_OVERHEAD = 15_000n;
 /**
  * Measured mainnet BotVM v3 gas overhead of appending trailing opcode `0x08`
@@ -70,6 +74,13 @@ export function supportsBotVmV3FastOpcodes(runtimeCodeHex: string | undefined): 
   return (
     typeof runtimeCodeHex === "string" &&
     runtimeCodeHex.toLowerCase().includes(BOTVM_V3_FAST_OPCODES_MAGIC_HEX)
+  );
+}
+
+export function supportsBotVmV4DynamicOpcodes(runtimeCodeHex: string | undefined): boolean {
+  return (
+    typeof runtimeCodeHex === "string" &&
+    runtimeCodeHex.toLowerCase().includes(BOTVM_V4_DYNAMIC_OPCODES_MAGIC_HEX)
   );
 }
 
@@ -288,7 +299,9 @@ export function buildNativeCoinbaseSweepCalldata(input: {
   if (bribeWei < 0n || bribeWei > grossProfitWeth) {
     throw new Error("coinbase sweep bribeWei must be in [0, grossProfitWeth]");
   }
-  const origScript = decodeBotVmExecuteScript(input.executeCalldataHex);
+  const decoded = decodeBotVmExecuteScript(input.executeCalldataHex);
+  const wethDelta = unwrapTopLevelProfitDeltaGuard(decoded, ADDR.WETH);
+  const origScript = wethDelta ? wethDelta.innerScript : decoded;
   const bribe12 = uint256ToBytes(bribeWei).slice(20);
   const minProfit12 = uint256ToBytes(grossProfitWeth).slice(20);
   const script = concatBytes(
@@ -341,7 +354,9 @@ export function buildFastWethSweepCalldata(input: {
   if (bribeWei < 0n || bribeWei > grossProfitWeth) {
     throw new Error("fast WETH sweep bribeWei must be in [0, grossProfitWeth]");
   }
-  const origScript = decodeBotVmExecuteScript(input.executeCalldataHex);
+  const decoded = decodeBotVmExecuteScript(input.executeCalldataHex);
+  const wethDelta = unwrapTopLevelProfitDeltaGuard(decoded, ADDR.WETH);
+  const origScript = wethDelta ? wethDelta.innerScript : decoded;
   const bribe12 = uint256ToBytes(bribeWei).slice(20);
   const minPost12 = uint256ToBytes(minPostWeth).slice(20);
   const withdraw12 = uint256ToBytes(grossProfitWeth).slice(20);
@@ -370,6 +385,71 @@ export type WethSweepEncodingMode =
   | "priority-fee-0x08";
 
 const WETH_ADDR_BYTES = ethers.getBytes(ADDR.WETH);
+
+export function unwrapTopLevelProfitDeltaGuard(
+  script: Uint8Array,
+  expectedToken?: string,
+): {
+  readonly tokenHex: string;
+  readonly minProfit: bigint;
+  readonly innerScript: Uint8Array;
+} | null {
+  if (script.length <= 33 || script[0] !== BOTVM_PROFIT_DELTA_GUARD_OPCODE) return null;
+  const tokenHex = "0x" + Buffer.from(script.buffer, script.byteOffset + 1, 20).toString("hex").toLowerCase();
+  if (expectedToken !== undefined && tokenHex !== expectedToken.toLowerCase()) return null;
+  let minProfit = 0n;
+  for (let i = 21; i < 33; i++) {
+    minProfit = (minProfit << 8n) | BigInt(script[i]!);
+  }
+  return {
+    tokenHex,
+    minProfit,
+    innerScript: script.subarray(33),
+  };
+}
+
+export function hasTopLevelWethProfitDeltaGuard(executeCalldataHex: string): boolean {
+  try {
+    const script = decodeBotVmExecuteScript(executeCalldataHex);
+    return unwrapTopLevelProfitDeltaGuard(script, ADDR.WETH) !== null;
+  } catch {
+    return false;
+  }
+}
+
+export function patchProfitDeltaGuardCalldata(input: {
+  readonly executeCalldataHex: string;
+  readonly profitToken: string;
+  readonly minProfitRaw: bigint;
+  readonly useRawEntry?: boolean;
+}): {
+  readonly calldataHex: string;
+  readonly script: Uint8Array;
+  readonly patched: boolean;
+  readonly minProfitRaw: bigint;
+} {
+  const { executeCalldataHex, profitToken, minProfitRaw } = input;
+  const origScript = decodeBotVmExecuteScript(executeCalldataHex);
+  const parsed = unwrapTopLevelProfitDeltaGuard(origScript, profitToken);
+  if (!parsed || minProfitRaw <= 0n) {
+    return { calldataHex: executeCalldataHex, script: origScript, patched: false, minProfitRaw: parsed?.minProfit ?? 0n };
+  }
+  const effectiveMin = minProfitRaw > MAX_UINT96 ? MAX_UINT96 : minProfitRaw < parsed.minProfit ? parsed.minProfit : minProfitRaw;
+  const script = new Uint8Array(origScript);
+  script.set(uint256ToBytes(effectiveMin).slice(20), 21);
+  const resolvedRawEntry =
+    input.useRawEntry ??
+    (executeCalldataHex.slice(0, 10).toLowerCase() === BOTVM_EXECUTE_RAW_SELECTOR);
+  const calldataHex = resolvedRawEntry
+    ? BOTVM_EXECUTE_RAW_SELECTOR + ethers.hexlify(script).slice(2)
+    : buildExecuteCalldata(script);
+  return {
+    calldataHex,
+    script,
+    patched: true,
+    minProfitRaw: effectiveMin,
+  };
+}
 
 function walkTopLevelDirectScriptForGuard(script: Uint8Array): {
   readonly appendable: boolean;
@@ -437,6 +517,7 @@ function walkTopLevelDirectScriptForGuard(script: Uint8Array): {
 export function canAppendWethProfitGuard(executeCalldataHex: string): boolean {
   try {
     const script = decodeBotVmExecuteScript(executeCalldataHex);
+    if (unwrapTopLevelProfitDeltaGuard(script, ADDR.WETH) !== null) return true;
     return walkTopLevelDirectScriptForGuard(script).appendable;
   } catch {
     return false;
@@ -446,6 +527,8 @@ export function canAppendWethProfitGuard(executeCalldataHex: string): boolean {
 export function hasTrailingWethProfitGuard(executeCalldataHex: string): boolean {
   try {
     const script = decodeBotVmExecuteScript(executeCalldataHex);
+    const delta = unwrapTopLevelProfitDeltaGuard(script, ADDR.WETH);
+    if (delta !== null) return delta.minProfit > 1n;
     const res = walkTopLevelDirectScriptForGuard(script);
     return res.appendable && res.endsWithWethAssert;
   } catch {
@@ -479,6 +562,21 @@ export function buildWethProfitGuardCalldata(input: {
     throw new Error("WETH profit guard minProfitWeth must be > 0");
   }
   const origScript = decodeBotVmExecuteScript(executeCalldataHex);
+  const deltaGuard = unwrapTopLevelProfitDeltaGuard(origScript, ADDR.WETH);
+  if (deltaGuard !== null && minProfitWeth <= MAX_UINT96) {
+    const patched = patchProfitDeltaGuardCalldata({
+      executeCalldataHex,
+      profitToken: ADDR.WETH,
+      minProfitRaw: minProfitWeth,
+      useRawEntry: input.useRawEntry,
+    });
+    return {
+      calldataHex: patched.calldataHex,
+      script: patched.script,
+      minPostWeth: preWethBalance + patched.minProfitRaw,
+      mode: "priority-fee-0x08",
+    };
+  }
   const walk = walkTopLevelDirectScriptForGuard(origScript);
   if (!walk.appendable) {
     throw new Error("executeCalldataHex is not eligible for trailing 0x08 WETH profit guard");

@@ -5,7 +5,11 @@ import {
   resolveBlockScanSolverTopKAfterP,
 } from "../blockscan-solver-search-config.js";
 import { readActivePermitMinimumBalanceWei } from "../../shared/submission-fees.js";
-import { supportsBotVmNativeCoinbaseSweep, supportsBotVmV3FastOpcodes } from "../../shared/coinbase-bribe.js";
+import {
+  supportsBotVmNativeCoinbaseSweep,
+  supportsBotVmV3FastOpcodes,
+  supportsBotVmV4DynamicOpcodes,
+} from "../../shared/coinbase-bribe.js";
 import { rawExecutionEntryEnabled, type BotVmRuntimeCode } from "../../shared/executor/botvm-executor.js";
 import { EthSimulateV1Simulator, executionSimulationOptions } from "../simulator/eth-simulate-v1.js";
 import { PRODUCTION_EXECUTION_SETTINGS } from "../production-startup-package.mjs";
@@ -166,6 +170,7 @@ export function createExecutionCore(input: {
   const code = override?.code ?? executorCode;
   const nativeCoinbaseSweep = supportsBotVmNativeCoinbaseSweep(code);
   const fastV3Sweep = nativeCoinbaseSweep && supportsBotVmV3FastOpcodes(code);
+  const v4DynamicOpcodes = supportsBotVmV4DynamicOpcodes(code);
   // Immutable for this startup generation. The signer still checks the active permit independently.
   const walletFloorWei = input.dryRun ? undefined : readActivePermitMinimumBalanceWei(env.SEARCHER_LIVE_SESSION_PATH);
   // A BlockScan-only session must not validate dormant trigger settings.
@@ -179,7 +184,7 @@ export function createExecutionCore(input: {
   let backrun: ReturnType<typeof backrunPolicy> & { readonly walletFloorWei: typeof walletFloorWei } | undefined;
   return Object.freeze({
     executor, owner, code, rawEntry, options,
-    walletFloorWei, nativeCoinbaseSweep, fastV3Sweep,
+    walletFloorWei, nativeCoinbaseSweep, fastV3Sweep, v4DynamicOpcodes,
     resolveLegOptimization: resolveExecutionLegOptimization,
     openSolverSearchSession(params: Parameters<typeof createSolverSearchSession>[0]) {
       return createSolverSearchSession(params);
@@ -231,7 +236,15 @@ export function createExecutionCore(input: {
       if (replayUrl !== undefined && (!input.dryRun || new URL(replayUrl).hostname !== "127.0.0.1")) {
         throw new Error("historical simulation transport requires isolated loopback dry-run");
       }
-      return new EthSimulateV1Simulator(replayUrl ?? rpcUrl, executor, owner, override, rawEntry, chainDiagnostics, options);
+      return new EthSimulateV1Simulator(
+        replayUrl ?? rpcUrl,
+        executor,
+        owner,
+        override,
+        rawEntry,
+        chainDiagnostics,
+        { ...options, v4DynamicOpcodes },
+      );
     },
     blockScan(params: BlockScanExecution) {
       const { policy, settings, simulator, simRejects, poolRevertAttributor, record, historicalReject } = params;
@@ -243,6 +256,7 @@ export function createExecutionCore(input: {
       return {
         simTrialConcurrency,
         loop: {
+          v4DynamicOpcodes,
           isRouteSimRejected,
           isPoolSimRejected: simRejects.poolPredicate(),
           ...(params.diagnosticSelector === "solver" ? {} : {

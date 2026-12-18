@@ -3,7 +3,9 @@ import { compilePlan } from "../../shared/compiler/compiler.js";
 import {
   supportsBotVmNativeCoinbaseSweep,
   supportsBotVmV3FastOpcodes,
+  supportsBotVmV4DynamicOpcodes,
 } from "../../shared/coinbase-bribe.js";
+import { isHop0ExactInFlashCapableProgram } from "../../shared/executor/botvm-v4-dynamic-compiler.js";
 import { ADDR } from "../../shared/constants/addresses.js";
 import {
   buildExecuteCalldata,
@@ -44,6 +46,7 @@ export interface CycleFlashRotationCandidate {
   readonly flashToken: string;
   readonly maxFlashAmount: bigint;
   readonly maxFlashAmountWeth: bigint;
+  readonly hop0FlashSwapCapable?: boolean;
 }
 
 export interface BackrunRouteCompilerOptions {
@@ -79,6 +82,7 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
   readonly preferRawEntry: boolean;
   readonly nativeCoinbaseSweepSupported: boolean;
   readonly fastV3SweepSupported: boolean;
+  readonly v4DynamicSupported: boolean;
   readonly simulator?: EthSimulateV1Simulator;
   private readonly quoteProbeWeth: bigint;
   private readonly quoteToleranceRawUnits: bigint;
@@ -103,6 +107,7 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
     this.quoteToleranceRawUnits = opts.quoteToleranceRawUnits ?? resolveBlockScanExecutionRounding();
     this.nativeCoinbaseSweepSupported = supportsBotVmNativeCoinbaseSweep(opts.executorRuntimeCode);
     this.fastV3SweepSupported = supportsBotVmV3FastOpcodes(opts.executorRuntimeCode);
+    this.v4DynamicSupported = supportsBotVmV4DynamicOpcodes(opts.executorRuntimeCode);
     this.simulator = opts.simulator;
   }
 
@@ -584,11 +589,42 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
           ? maxFlashAmount
           : this.opts.graph.valueTokenInWeth(tok, maxFlashAmount);
       if (valuedWeth === null || valuedWeth <= 0n) continue;
+
+      let hop0FlashSwapCapable = false;
+      if (this.v4DynamicSupported && tok !== "0x0000000000000000000000000000000000000000") {
+        const hop0EdgeId = rotatedEdgeIds[0]!;
+        const hop0Shadow = edges[i]!;
+        const hop0Res = new Set(hop0Shadow.resources.map((r) => r.toLowerCase()));
+        let restReusesHop0Pool = false;
+        for (let k = 1; k < rotatedEdgeIds.length; k++) {
+          const other = this.opts.graph.getEdge(rotatedEdgeIds[k]!);
+          if (
+            other &&
+            (other.instanceKey.toLowerCase() === hop0Shadow.instanceKey.toLowerCase() ||
+              other.resources.some((r) => hop0Res.has(r.toLowerCase())))
+          ) {
+            restReusesHop0Pool = true;
+            break;
+          }
+        }
+        if (!restReusesHop0Pool && this.isEdgeFastReady(hop0EdgeId)) {
+          const hop0Leg = this.compileLeg(hop0EdgeId, overrides?.get(hop0EdgeId));
+          if (
+            hop0Leg &&
+            hop0Leg.inputMode === undefined &&
+            isHop0ExactInFlashCapableProgram(hop0Leg.program, this.executorAddress)
+          ) {
+            hop0FlashSwapCapable = true;
+          }
+        }
+      }
+
       candidates.push({
         rotatedEdgeIds,
         flashToken: tok === WETH_LOWER ? ADDR.WETH : tok,
         maxFlashAmount,
         maxFlashAmountWeth: valuedWeth,
+        ...(hop0FlashSwapCapable ? { hop0FlashSwapCapable: true } : {}),
       });
     }
 
@@ -596,10 +632,21 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
     const nonDust = candidates.filter((c) => c.maxFlashAmountWeth >= MIN_NON_DUST_FLASH_WETH);
     const pool = nonDust.length > 0 ? nonDust : candidates;
 
+    const tierOf = (c: CycleFlashRotationCandidate): number => {
+      const isWeth = c.flashToken.toLowerCase() === WETH_LOWER;
+      if (this.v4DynamicSupported) {
+        if (isWeth && c.hop0FlashSwapCapable) return 0; // Tier 1: WETH + Hop-0 Flash-Swap
+        if (!isWeth && c.hop0FlashSwapCapable) return 1; // Tier 2: Allowed settlement asset + Hop-0 Flash-Swap
+        if (isWeth) return 2; // Tier 3: WETH + Morpho
+        return 3; // Tier 4: Allowed settlement asset + Morpho
+      }
+      return isWeth ? 0 : 1;
+    };
+
     pool.sort((a, b) => {
-      const aIsWeth = a.flashToken.toLowerCase() === WETH_LOWER;
-      const bIsWeth = b.flashToken.toLowerCase() === WETH_LOWER;
-      if (aIsWeth !== bIsWeth) return aIsWeth ? -1 : 1;
+      const ta = tierOf(a);
+      const tb = tierOf(b);
+      if (ta !== tb) return ta - tb;
       if (b.maxFlashAmountWeth !== a.maxFlashAmountWeth) {
         return b.maxFlashAmountWeth > a.maxFlashAmountWeth ? 1 : -1;
       }
@@ -745,7 +792,9 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
         ],
       });
 
-      const scriptBytes = compilePlan(root, this.executorAddress);
+      const scriptBytes = compilePlan(root, this.executorAddress, {
+        executorRuntimeCode: this.executorRuntimeCode,
+      });
       const executeCalldataHex =
         this.preferRawEntry && canUseRawExecuteCalldata(scriptBytes)
           ? buildRawExecuteCalldata(scriptBytes)

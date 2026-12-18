@@ -6,6 +6,7 @@ import {
   buildWethProfitGuardCalldata,
   canAppendWethProfitGuard,
   canUseFastV3WethSweep,
+  hasTopLevelWethProfitDeltaGuard,
   PRIORITY_FEE_GAS_VARIANCE_BUFFER,
   resolveBribePaymentMode,
   resolveCoinbaseSweepGasOverhead,
@@ -242,7 +243,10 @@ export function selectOptimalWethBribeMode(input: {
     preWethBalance >= 0n &&
     canAppendWethProfitGuard(executeCalldataHex)
   ) {
-    const pfGas = rawSwapGasUsed + WETH_PROFIT_GUARD_GAS_OVERHEAD;
+    const guardExtraGas = hasTopLevelWethProfitDeltaGuard(executeCalldataHex)
+      ? 0n
+      : WETH_PROFIT_GUARD_GAS_OVERHEAD;
+    const pfGas = rawSwapGasUsed + guardExtraGas;
     const billedGasUpper = pfGas + (gasVarianceBuffer > 0n ? gasVarianceBuffer : 0n);
     const pfBaseCostAtUpper = billedGasUpper * nextBaseFee;
     if (grossProfitWeth > pfBaseCostAtUpper + minNetProfitWei) {

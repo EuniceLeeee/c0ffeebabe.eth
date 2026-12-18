@@ -21,6 +21,7 @@ import { ADDR } from "../../shared/constants/addresses.js";
 import {
   buildExecuteCalldata,
   loadBotVmRuntimeCode,
+  loadBotVmV3RuntimeCode,
 } from "../../shared/executor/botvm-executor.js";
 import { EthSimulateV1Simulator } from "../simulator/eth-simulate-v1.js";
 import {
@@ -1657,7 +1658,7 @@ test("v3.1 Gate 2-2 & 2-3: EthSimulateV1Simulator prefixCalls cross-victim isola
     `http://127.0.0.1:${port}`,
     EXECUTOR,
     OWNER,
-    runtimeImg,
+    loadBotVmV3RuntimeCode(OWNER),
     true,
     undefined,
     { solverBatchProbe: true, staticLowering: true },

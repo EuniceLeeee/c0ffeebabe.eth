@@ -1,2 +1,2 @@
-export { compilePlan } from "../../compiler.js";
+export { compilePlan, type BotVmV4CompileOptions } from "../../compiler.js";
 

@@ -7,7 +7,7 @@ import test from "node:test";
 import { ethers } from "ethers";
 import { ADDR } from "../../shared/constants/addresses.js";
 import { RuntimeAmountProgram, runtimeProgramScript } from "../../adapters/runtime-amount-program.js";
-import { loadBotVmRuntimeCode } from "../../shared/executor/botvm-executor.js";
+import { loadBotVmRuntimeCode, loadBotVmV3RuntimeCode } from "../../shared/executor/botvm-executor.js";
 import type { EffectiveMidRow } from "../blockscan-effective-mid.js";
 import { deriveEdgeTaxonomy } from "../strategy-taxonomy.js";
 import {
@@ -469,7 +469,7 @@ test("EthSimulateV1Simulator: Schema 11/12 validation, 2ms batch groupKey isolat
     `http://127.0.0.1:${port}`,
     EXECUTOR,
     OWNER,
-    runtimeImg,
+    loadBotVmV3RuntimeCode(OWNER),
     true,
     undefined,
     { solverBatchProbe: true, staticLowering: true },
@@ -4022,7 +4022,7 @@ test("Async off-thread Rust overlay DFS matches sync parity, chunked prewarm war
 });
 
 test("LIVE-MODE P0 regression: EthSimulateV1Simulator with chainExecutorRuntimeCode (dryRun=false) forwards diagnosticKey so tryLowerProfitablePlan succeeds 100% AND Builder channels dispatch lowered Wave 1 directly", async () => {
-  const runtimeImg = loadBotVmRuntimeCode(OWNER);
+  const runtimeImg = loadBotVmV3RuntimeCode(OWNER);
   const diffLive = sanitizeExternalStateOverrides(
     { [ORACLE_DA7]: { stateDiff: { ["0x" + "1".repeat(64)]: "0x" + "a".repeat(64) } } },
     [],

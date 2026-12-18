@@ -8,6 +8,7 @@ import {
   type WethSweepEncodingMode,
 } from "../../shared/coinbase-bribe.js";
 import { ADDR } from "../../shared/constants/addresses.js";
+import { isBotVmV4CompactDynamicScript } from "../../shared/executor/botvm-v4-dynamic-compiler.js";
 import { prepareGzipJsonRpcFetchInit } from "../../shared/rpc/gzip-json-rpc-provider.js";
 import {
   encodeWethPayment,
@@ -2725,6 +2726,9 @@ export class VictimOverlayEvaluator {
             };
 
             try {
+              const isV4CompactWave1 = isBotVmV4CompactDynamicScript(
+                bestCoarse.simResult?.scriptHex ?? bestCoarse.trial.executeCalldataHex,
+              );
               const isStateStreamFast = ctx.victimSource === "builder-state-stream" && bestCoarse.simResult !== undefined;
               if (isStateStreamFast) {
                 // 1-RTT State-Stream Wave 1: dispatch immediately from `simulateBatch` (0 extra serial RPCs),
@@ -2747,11 +2751,18 @@ export class VictimOverlayEvaluator {
                   terminalFailedOutcome = batchWave1.failedOutcome;
                 }
 
-                // Skip all optional Round 3b work when < 90ms remain in the hard `receivedAtMs + 280ms` budget.
-                const lowerProfitableSimulation = pinnedQuotes(bestCoarse.trial.edgeIds).length
-                  ? undefined
-                  : compiler.simulator.tryLowerProfitablePlan?.bind(compiler.simulator);
-                if (!r3bController.signal.aborted && Date.now() + STATE_STREAM_MIN_R3B_REMAINING_MS <= r3bDeadlineAtMs) {
+                // On BotVM v4, Wave 1 already runs the final low-Gas dynamic script and completes all
+                // sizing search inside Wave 1's 1-RTT batch probe: retire Wave 2 completely (no static
+                // lowering, no last-hop flash-swap, and no Wave 2 refineBatch replacement wave).
+                const lowerProfitableSimulation =
+                  isV4CompactWave1 || pinnedQuotes(bestCoarse.trial.edgeIds).length
+                    ? undefined
+                    : compiler.simulator.tryLowerProfitablePlan?.bind(compiler.simulator);
+                if (
+                  !isV4CompactWave1 &&
+                  !r3bController.signal.aborted &&
+                  Date.now() + STATE_STREAM_MIN_R3B_REMAINING_MS <= r3bDeadlineAtMs
+                ) {
                   if (!winningWave) {
                     // Thin-margin rescue: raw batch gas missed threshold; if >= 90ms remain inside the
                     // hard budget, try standalone + Tier-1 lowering without extending deadline.
@@ -2974,9 +2985,11 @@ export class VictimOverlayEvaluator {
                   }
                   diagBestGasUsed = unloweredSim.gasUsed;
 
-                  // Static lowering can discard a runtime capacity/debit assertion.
-                  const lowerProfitableSimulation = pinnedQuotes(bestCoarse.trial.edgeIds).length
-                    ? undefined : compiler.simulator.tryLowerProfitablePlan?.bind(compiler.simulator);
+                  // Static lowering & Wave 2 are retired when Wave 1 already compiled to BotVM v4 compact dynamic bytecode.
+                  const lowerProfitableSimulation =
+                    isV4CompactWave1 || pinnedQuotes(bestCoarse.trial.edgeIds).length
+                      ? undefined
+                      : compiler.simulator.tryLowerProfitablePlan?.bind(compiler.simulator);
                   const useLowerFirst =
                     this.builderChannelLowerFirst &&
                     (ctx.victimSource === "builder-state-stream" || ctx.victimSource === "public-mempool");
@@ -3063,6 +3076,7 @@ export class VictimOverlayEvaluator {
                   }
 
                   if (
+                    !isV4CompactWave1 &&
                     this.enableWave2Refine &&
                     winningWave &&
                     !r3bController.signal.aborted &&
