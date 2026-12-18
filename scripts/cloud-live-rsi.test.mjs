@@ -89,7 +89,7 @@ test('Mode-B RSI loop waits while initial release is active, launches 2 new veri
     const logs = [];
 
     const out = await runRsiLoop(
-      ['--rounds', '2', '--blocks', '500', '--strategy', 'backrun', '--poll-seconds', '5', '--max-total-loss-eth', '0.005'],
+      ['--rounds', '2', '--blocks', '500', '--strategy', 'backrun', '--no-servo', '--poll-seconds', '5', '--max-total-loss-eth', '0.005'],
       {
         configDir: dir,
         isTTY: true,
@@ -146,7 +146,7 @@ test('Mode-B RSI circuit breaker halts before broadcast when cumulative wallet d
   let broadcastAttempted = false;
   await assert.rejects(
     runRsiLoop(
-      ['--rounds', '2', '--blocks', '500', '--strategy', 'backrun', '--max-total-loss-eth', '0.001'],
+      ['--rounds', '2', '--blocks', '500', '--strategy', 'backrun', '--no-servo', '--max-total-loss-eth', '0.001'],
       {
         configDir: '/tmp',
         isTTY: true,
@@ -246,7 +246,7 @@ test('publishRsiReadyTicket verifies inactive service + launchReady --check befo
   }
 });
 
-test('S01/S02 RSI parity: explicit --orderflow-sources servo forwards --orderflow-sources servo + SERVO_API_KEY via stdin only; default RSI preset never forwards SERVO_API_KEY; missing key rejects', async () => {
+test('S01/S02 RSI parity: default backrun enables SERVO (--orderflow-sources servo + SERVO_API_KEY via stdin only); --no-servo opts out; missing key rejects', async () => {
   const DUMMY_SERVO = '62305f56-be99-490d-abb2-6cbaf8dbef21';
   const runSingleRound = async (extraArgs, envExtra = '') => {
     const cmds = [];
@@ -295,23 +295,25 @@ test('S01/S02 RSI parity: explicit --orderflow-sources servo forwards --orderflo
     return { res, cmds, payloads };
   };
 
-  // 1. Default preset ignores SERVO_API_KEY in .env (S01/S02)
-  const def = await runSingleRound([], `SERVO_API_KEY=${DUMMY_SERVO}\n`);
-  assert.equal(def.res.completedAll, true);
-  assert.equal(def.payloads[0].SERVO_API_KEY, undefined);
-  assert.equal(def.cmds.some((c) => c.includes('--orderflow-sources')), false);
+  // 1. Explicit --no-servo ignores SERVO_API_KEY in .env (S01/S02)
+  const optedOut = await runSingleRound(['--no-servo'], `SERVO_API_KEY=${DUMMY_SERVO}\n`);
+  assert.equal(optedOut.res.completedAll, true);
+  assert.equal(optedOut.payloads[0].SERVO_API_KEY, undefined);
+  assert.equal(optedOut.cmds.some((c) => c.includes('--orderflow-sources')), false);
 
-  // 2. Explicit --enable-servo forwards --orderflow-sources servo on BOTH --check and --broadcast, and sends SERVO_API_KEY via stdin only
-  const opt = await runSingleRound(['--enable-servo'], `SERVO_API_KEY=${DUMMY_SERVO}\n`);
-  assert.equal(opt.res.completedAll, true);
-  assert.equal(opt.payloads[0].SERVO_API_KEY, DUMMY_SERVO);
-  assert(opt.cmds.some((c) => c.includes('--check') && c.includes('--orderflow-sources servo')));
-  assert(opt.cmds.some((c) => c.includes('--broadcast') && c.includes('--orderflow-sources servo')));
-  assert.equal(opt.cmds.some((c) => c.includes(DUMMY_SERVO)), false);
+  // 2. Default backrun (and explicit --enable-servo) forwards --orderflow-sources servo on BOTH --check and --broadcast, and sends SERVO_API_KEY via stdin only
+  for (const flags of [[], ['--enable-servo']]) {
+    const opt = await runSingleRound(flags, `SERVO_API_KEY=${DUMMY_SERVO}\n`);
+    assert.equal(opt.res.completedAll, true);
+    assert.equal(opt.payloads[0].SERVO_API_KEY, DUMMY_SERVO);
+    assert(opt.cmds.some((c) => c.includes('--check') && c.includes('--orderflow-sources servo')));
+    assert(opt.cmds.some((c) => c.includes('--broadcast') && c.includes('--orderflow-sources servo')));
+    assert.equal(opt.cmds.some((c) => c.includes(DUMMY_SERVO)), false);
+  }
 
-  // 3. Enabled SERVO with missing SERVO_API_KEY rejects before SSH
+  // 3. Default / enabled SERVO with missing SERVO_API_KEY rejects before SSH
   await assert.rejects(
-    runSingleRound(['--orderflow-sources', 'servo'], ''),
+    runSingleRound([], ''),
     /SERVO_API_KEY/,
   );
 });

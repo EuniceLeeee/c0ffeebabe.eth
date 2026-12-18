@@ -39,7 +39,7 @@ export function parseRsiArgs(args) {
   let catchupSource;
   let pammOverlay;
   let orderflowSources;
-  let enableServo = false;
+  let servoFlag;
   let launchCurrentFirst = false;
 
   const seen = new Set();
@@ -52,7 +52,13 @@ export function parseRsiArgs(args) {
       continue;
     }
     if (key === '--enable-servo') {
-      enableServo = true;
+      assert(servoFlag === undefined, 'conflicting servo flags');
+      servoFlag = true;
+      continue;
+    }
+    if (key === '--no-servo' || key === '--disable-servo') {
+      assert(servoFlag === undefined, 'conflicting servo flags');
+      servoFlag = false;
       continue;
     }
     const value = args[++i];
@@ -92,6 +98,8 @@ export function parseRsiArgs(args) {
   if (pammOverlay !== undefined) {
     resolveClientPammOverlayMode(strategy, pammOverlay);
   }
+  const enableServo =
+    servoFlag !== undefined ? servoFlag : strategy === 'backrun' && orderflowSources === undefined;
   const selectedOptionalSources = resolveSelectedOptionalOrderflowSources(strategy, {
     orderflowSources,
     enableServo,

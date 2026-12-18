@@ -860,11 +860,14 @@ export function verifyMacToCloudCliContract({
   assert(typeof macClientMod?.parseClientArgs === 'function', 'macClientMod.parseClientArgs is required');
   assert(typeof launcherMod?.parseArguments === 'function', 'launcherMod.parseArguments is required');
 
-  // Detect whether the Mac client script supports --enable-servo
+  // Detect whether the Mac client script supports --enable-servo and whether it enables servo by default on backrun
   let macSupportsExplicitServoFlag = false;
+  let macDefaultsServoOnBackrun = false;
   try {
     macClientMod.parseClientArgs(['--check', '--strategy', 'backrun', '--blocks', String(blocks), '--enable-servo']);
     macSupportsExplicitServoFlag = true;
+    const defaultParsed = macClientMod.parseClientArgs(['--check', '--strategy', 'backrun', '--blocks', String(blocks)]);
+    macDefaultsServoOnBackrun = Array.isArray(defaultParsed?.selectedOptionalSources) && defaultParsed.selectedOptionalSources.includes('servo');
   } catch {
     macSupportsExplicitServoFlag = false;
   }
@@ -885,7 +888,17 @@ export function verifyMacToCloudCliContract({
     '--blocks',
     String(blocks),
     ...(freshPrices ? ['--fresh-prices'] : []),
-    ...(enableServo && strategy === 'backrun' && macSupportsExplicitServoFlag ? ['--enable-servo'] : []),
+    ...(strategy === 'backrun'
+      ? enableServo
+        ? macDefaultsServoOnBackrun
+          ? []
+          : macSupportsExplicitServoFlag
+            ? ['--enable-servo']
+            : []
+        : macDefaultsServoOnBackrun
+          ? ['--no-servo']
+          : []
+      : []),
   ];
   const parsedMac = macClientMod.parseClientArgs(macArgs);
   assert.equal(parsedMac.mode, 'broadcast');

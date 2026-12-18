@@ -377,11 +377,28 @@ test('Gate 4: verifyMacToCloudCliContract enforces Mac <-> Cloud CLI parity and 
   assert.equal(freshServo.confirmation, 'START 100 BACKRUN');
   assert.equal(
     freshServo.macCommand,
-    'cd /Users/eunice/src/MEV && node scripts/cloud-live.mjs --broadcast --strategy backrun --blocks 100 --fresh-prices --enable-servo',
+    'cd /Users/eunice/src/MEV && node scripts/cloud-live.mjs --broadcast --strategy backrun --blocks 100 --fresh-prices',
   );
   assert(freshServo.remoteArgs.includes('--fresh-prices'));
   assert(freshServo.remoteArgs.includes('--orderflow-sources'));
   assert(freshServo.remoteArgs.includes('servo'));
+
+  // Backrun with enableServo=false emits --no-servo on Mac client
+  const backrunNoServo = verifyMacToCloudCliContract({
+    macClientMod,
+    launcherMod,
+    profilePath,
+    strategy: 'backrun',
+    blocks: 100,
+    freshPrices: false,
+    enableServo: false,
+    launcherCapabilities: caps,
+  });
+  assert.equal(
+    backrunNoServo.macCommand,
+    'cd /Users/eunice/src/MEV && node scripts/cloud-live.mjs --broadcast --strategy backrun --blocks 100 --no-servo',
+  );
+  assert(!backrunNoServo.remoteArgs.includes('--orderflow-sources'));
 
   // Blockscan without servo & without fresh-prices
   const blockscanResume = verifyMacToCloudCliContract({

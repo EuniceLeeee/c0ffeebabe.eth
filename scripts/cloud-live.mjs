@@ -38,7 +38,7 @@ export {
 
 export function parseClientArgs(args) {
   let mode = 'check', blocks = 2500, resumePrices, freshPrices = false, profitMode, catchupSource, strategy, pammOverlay;
-  let orderflowSources, enableServo = false;
+  let orderflowSources, servoFlag;
   const modes = args.filter(value => ['--check', '--broadcast', '--status', '--stop'].includes(value));
   assert(modes.length <= 1, 'choose one mode');
   if (modes.length) mode = modes[0].slice(2);
@@ -52,7 +52,13 @@ export function parseClientArgs(args) {
       continue;
     }
     if (key === '--enable-servo') {
-      enableServo = true;
+      assert(servoFlag === undefined, 'conflicting servo flags');
+      servoFlag = true;
+      continue;
+    }
+    if (key === '--no-servo' || key === '--disable-servo') {
+      assert(servoFlag === undefined, 'conflicting servo flags');
+      servoFlag = false;
       continue;
     }
     const value = other[++i];
@@ -87,11 +93,18 @@ export function parseClientArgs(args) {
   assert(catchupSource === undefined || ['check', 'broadcast'].includes(mode), 'catchup-source is a start/check option');
   assert(strategy === undefined || ['check', 'broadcast'].includes(mode), 'strategy is a start/check option');
   assert(pammOverlay === undefined || ['check', 'broadcast'].includes(mode), 'pamm-overlay is a start/check option');
-  assert((orderflowSources === undefined && !enableServo) || ['check', 'broadcast'].includes(mode), 'orderflow-sources is a start/check option');
+  assert((orderflowSources === undefined && servoFlag === undefined) || ['check', 'broadcast'].includes(mode), 'orderflow-sources is a start/check option');
   if (pammOverlay !== undefined) {
     resolveClientPammOverlayMode(strategy ?? 'blockscan', pammOverlay);
   }
-  const selectedOptionalSources = resolveSelectedOptionalOrderflowSources(strategy ?? 'blockscan', {
+  const effectiveStrategy = strategy ?? 'blockscan';
+  const enableServo =
+    servoFlag !== undefined
+      ? servoFlag
+      : ['check', 'broadcast'].includes(mode) &&
+        effectiveStrategy === 'backrun' &&
+        orderflowSources === undefined;
+  const selectedOptionalSources = resolveSelectedOptionalOrderflowSources(effectiveStrategy, {
     orderflowSources,
     enableServo,
   });
