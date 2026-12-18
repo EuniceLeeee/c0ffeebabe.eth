@@ -1,8 +1,6 @@
-# Handoff-relay status (the loop's OFF switch)
+# Handoff relay history (July 2026)
 
-> Read by `docs/research/autonomous-handoff-relay-round.md` Step 0a. Updated by every relay round at
-> Step 4b. Two consecutive independent "done" verifications flip `status` to COMPLETE, after which every
-> future round NO-OPs. Do not hand-edit `consecutive_done_confirmations` to skip the two-round bar.
+> 仅保留当时的进度和未决项。旧交接提示、执行计划和附录保存在 Git 提交 `b8189244` 中。重启交接须核实当前任务范围及代码，独立复验连续两轮后才可确认完成。
 
 status: IN_PROGRESS
 consecutive_done_confirmations: 0

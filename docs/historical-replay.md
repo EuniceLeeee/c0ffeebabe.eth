@@ -1,4 +1,6 @@
-# Historical Replay Plan — Block 24710788
+# wstUSR case study — Block 24710788
+
+For current replay commands and Ready selection see [unified replay](research/HISTORICAL-GAP.md).
 
 This document records the transaction order that creates the wstUSR depeg
 opportunity used by the reference MEV bot.

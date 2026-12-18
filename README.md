@@ -1,66 +1,21 @@
-## Foundry
+# MEV Flash Arbitrage
 
-**Foundry is a blazing fast, portable and modular toolkit for Ethereum application development written in Rust.**
+以太坊原子套利搜索器。区块扫描和 Backrun 使用同一套运行时。默认 `SEARCHER_DRY_RUN=1`。
 
-Foundry consists of:
+| 任务 | 入口 |
+| --- | --- |
+| 生产与回放共用模块 | [createProductionRuntime](listener/src/searcher/production-runtime.ts) · [Live 入口](listener/src/searcher/main.ts) |
+| 限额运行与策略选择 | [人工操作入口](scripts/cloud-live.mjs) · [单进程单策略](scripts/bounded-live-launcher.mjs) |
+| 历史交易、区块、地址或 Live Run | [统一回放](docs/research/HISTORICAL-GAP.md) · [CLI](listener/src/searcher/live-dryrun-replay-cli.ts) |
+| Family 发现、报价和执行 | [Selector 定义](listener/src/searcher/venues/selector-native/) · [验收](docs/research/gates.md) |
+| 链上执行器与本地测试 | [合约](src/) · [Foundry 测试](test/) |
 
-- **Forge**: Ethereum testing framework (like Truffle, Hardhat and DappTools).
-- **Cast**: Swiss army knife for interacting with EVM smart contracts, sending transactions and getting chain data.
-- **Anvil**: Local Ethereum node, akin to Ganache, Hardhat Network.
-- **Chisel**: Fast, utilitarian, and verbose solidity REPL.
+从仓库根目录查看当前参数或执行针对性检查。
 
-## Documentation
-
-https://book.getfoundry.sh/
-
-## Usage
-
-### Build
-
-```shell
-$ forge build
+```sh
+npm --prefix listener run searcher:replay-live -- --help
+npm --prefix listener run accept:protocols -- --help
+npm --prefix listener run build:live
 ```
 
-### Test
-
-```shell
-$ forge test
-```
-
-### Format
-
-```shell
-$ forge fmt
-```
-
-### Gas Snapshots
-
-```shell
-$ forge snapshot
-```
-
-### Anvil
-
-```shell
-$ anvil
-```
-
-### Deploy
-
-```shell
-$ forge script script/Counter.s.sol:CounterScript --rpc-url <your_rpc_url> --private-key <your_private_key>
-```
-
-### Cast
-
-```shell
-$ cast <subcommand>
-```
-
-### Help
-
-```shell
-$ forge --help
-$ anvil --help
-$ cast --help
-```
+[脚本清单](listener/package.json) · [实盘安全边界](docs/live-safety-envelope.md)

@@ -1,119 +1,33 @@
-# MEV Flash Arbitrage — Project Instructions
+# MEV Flash Arbitrage
 
-## 1. Scope
+## 1. 工作原则
 
-AGENTS.md and CLAUDE.md contain identical canonical instructions; update both together.
-Keep them concise. Case evidence, task-specific goals and detailed commands belong outside these files.
-Load applicable companions (§6) before acting. Historical documentation is not current implementation
-authority. Workflows never expand the active task's authorization.
+以当前工作区源码、实际配置和运行产物为准。只改任务范围内的文件，保留他人改动，运行对应检查并说明未验证项。
+`AGENTS.md` 与 `CLAUDE.md` 保持一致。修改 Markdown 时，当轮只提交并推送本次改动。
 
-## 2. Working discipline
+## 2. 架构边界
 
-- Think before coding: state material assumptions and choose the smallest testable change. Ask about
-  necessary out-of-scope choices; within authorized unattended work, decide, record and proceed.
-- Preserve unrelated user changes. No speculative frameworks, incidental refactors or unrelated cleanup.
-  Never use `rg -rn`/`-rln`: `-r` means replacement.
-- Verify remembered claims against current code/data. Work as change → check pairs.
-- Build/tests passing means `implemented`, not `fixed`. Use the claim-specific validation in gates.md.
-- Derive admission from reverse-verified on-chain identity, not hardcoded pool/factory/adapter allowlists.
-  Constants may supply infrastructure identity evidence or provenance, never per-instance admission.
-  Mandatory final sim remains fail-closed.
+- Live 和历史回放共用 `listener/src/searcher/production-runtime.ts`。
+- Family 负责链上身份反查、发现、状态依赖、报价、容量和执行编码。禁止按实例白名单准入。协议分支、ABI、存储布局和数学留在 Family 内。
+- 中央管线负责通用调度、图、枚举、选额和安全检查。估值和 gas 策略独立。缓存由所属模块维护。新增通用能力须有契约测试。
 
-### Decoupling contract
+## 3. 回放与验收
 
-- **Keep the central pipeline protocol-independent.** Main/runtime, coordinators, Graph, enumeration,
-  Exact/Solver, and shared simulation/EV code own generic orchestration, search, transport and safety.
-  Family IDs may be opaque registry keys, never semantic branch conditions.
-- **No protocol special cases in central code:** no named Family/protocol branches, pool/factory address
-  checks, protocol ABI/selectors/topics, storage layouts, fee curves or protocol math. Moving such logic
-  into a central helper, configuration table or protocol-shaped DTO does not make it decoupled.
-- **Family owns protocol meaning:** identity, state decoding, pricing model, amount-sensitive quotes,
-  capacity constraints and execution encoding. Shared protocol-math libraries are called by Families,
-  not imported by the central pipeline. Infrastructure identity constants stay with their owning module.
-- **Separate generic policy from protocol semantics.** Token valuation and gas/amount-reference policies
-  belong in reusable protocol-independent modules consuming generic inputs, not protocol state fields.
-  Central code passes inputs and consumes results; it does not duplicate these calculations.
-- **Keep module contracts stable.** Cache, incremental-search and internal algorithm changes must not
-  force unrelated producers or consumers to maintain module-private versions, invalidation signals or
-  result branches. Modules own their cache validity and fallback. Lifecycle wiring may be thin and generic;
-  readiness must not introduce protocol-specific startup gates or duplicate schedulers.
-- **Review the dependency direction.** Adding/changing a Family should touch only its implementation,
-  generated catalog artifacts and semantic tests. A genuinely missing universal capability requires an
-  explicit generic contract and contract tests, not a one-Family exception. Check imports and delegated
-  helpers as well as visible branches; final source/authority, simulation and EV gates remain intact.
+- 历史分析用 `searcher:replay-live`，按当时的 Ready 窗口和区块状态[统一回放](docs/research/HISTORICAL-GAP.md)。
+- 目标是资金守恒的 DEX ↔ DEX 或 DEX ↔ 无许可协议闭环。Backrun 需真实触发和因果证据。最终模拟、偿还、持仓和 EV 检查失败或缺证据时拒绝执行。
+- Family 验收用 `accept:protocols`。编译、单族验收、生产机会复现各按[验收标准](docs/research/gates.md)给出结论。
 
-## 3. Mission
+## 4. 安全规则（编号固定）
 
-Build a profitable, position-conserving arbitrage searcher. Study comparable competitor successes to find
-pool, path and execution gaps; close real gaps through replay/live evidence.
+1. 主网签名和广播须明确人工授权。限额实盘须满足节点标记、钱包上限、盈利模拟和 EV 门禁。使用真实资金密钥、追加资金、提高上限或越界广播须重新授权。历史授权不自动生效。见[实盘边界](docs/live-safety-envelope.md)。
+2. 默认 `SEARCHER_DRY_RUN=1`，改变运行模式须授权。
+3. 执行正确性测试在本地 fork 上进行。
+4. 禁止泄露或提交密钥、含凭据的 RPC 地址、`.env`、原始日志和 JSONL。原始数据放在忽略目录，报告须脱敏。
+5. 脚本默认关闭广播，广播须显式传入 `--broadcast`。
+6. 准确描述实际行为，禁止掩饰操作或规避控制。
 
-Production scope: DEX↔DEX or DEX↔permissionless-protocol closed loops. Keeper/reward, inventory, private
-paths, credit, sandwich and JIT-LP remain excluded. Production Hermes observes blockscan and public-mempool
-backrun; MEV-Share stays off. Backrun requires a real trigger and trusted causal replay. Narrow diagnostics
-are not full production acceptance or deployment authority.
+## 5. 专项流程
 
-## 4. Hard safety rules (never autonomous)
-
-Numbers are load-bearing; never renumber.
-
-1. **Mainnet signing/broadcast require explicit human authorization.** Dated bounded-live authority applies
-   only inside its script-enforced node-marker, wallet-cap, EV-gated profitable-sim envelope.
-   Real-funds keys, additional funding, higher caps or out-of-envelope broadcast need fresh approval.
-   See docs/live-safety-envelope.md; historical authorization is not automatic permission.
-2. **Default dry-run:** `SEARCHER_DRY_RUN=1`; change posture only with authorization.
-3. Correctness execution tests run on local forks, not mainnet submission.
-4. Never expose/commit secrets, credential-bearing RPC URLs, .env or raw logs/JSONL. Use ignored logs/;
-   only deliberately redacted review artifacts may enter docs/research/reports/.
-5. Scripts default `--broadcast` off and require it explicitly.
-6. Use accurate, neutral wording; never disguise actions or evade controls. See docs/agent-style.md.
-
-## 5. Repository and evidence habits
-
-- **Execute checks yourself.** Redact before sharing; preserve public on-chain evidence. Post-run analysis
-  starts automatically, using local evidence before RPC. Prefer structured events; `pipeline_dropped`
-  owns loss attribution. HERMES defines the no-candidate drill-down.
-- **Manual first, tools second.** Independently inspect primary evidence, then query the generated
-  `analysis` tool-index by capabilities. Inspect coverage/alternatives; execute selected IDs through
-  tool-run on the same window. Record query, successful IDs, manifest path/hash and execution receipts;
-  reconcile results. Remembered tools, printed commands, fixture-only/failed/skipped runs or partial
-  capability coverage are not execution evidence. Follow reconciliation hooks and HERMES rules 16–17.
-- **Tool defects close this round.** A fresh non-author reviewer adjudicates disagreements. Confirmed
-  defects require the exact tooling_defect case, fix, regression test and codify_commit before closure.
-  Only referenced defects block the round. The narrow legacy-harness exception in gates.md never excuses
-  canonical producer/verifier or safety defects.
-- **Keep verdicts separate.** adapter_fixed needs the same route-pinned Adapter Replay failure→pass;
-  adapter_merge_ready additionally needs conformance and independently proven family_local closure.
-  production_gap_fixed requires target-blind natural enumeration, Solver sizing, mandatory final sim and
-  production EV across all six stages. Systemic/live-distribution changes require cohort and Hermes A/B
-  evidence. No build, single-leg result or missing sample substitutes for these gates.
-- **Codex-first delegation.** Use scripts/codex-run.sh for generation/investigation. Read HERMES rule 11
-  for watchdog, timeout, output-file checks, fallback and genuine sandbox-limitation exceptions.
-  Do not edit global Codex configuration. Non-authors review; approval requires executed checks and
-  findings, not agreement. Preserve the three-pass cap.
-- **Every .md edit: commit and push in the same turn.** Inspect branch/worktree state; stage only intended
-  files. Preserve others' sections and changes; never commit secrets/raw logs.
-- **Branch lifecycle.** Family work uses codex/*; a scoped verdict permits only the Family-owned merge,
-  not deployment/deletion. Authorized unattended promotion/cleanup applies only to literal ab/* through
-  HERMES gates. Start each challenger from current origin/main, never an old challenger.
-  Guarded decisive win/lose closes the branch; unresolved work retains evidence/branch. Later resolution
-  requires durable main evidence, original validation and the authorized resolution sweep—not raw deletion.
-- **Learning capture is manual-triggered only.** When requested, generate session-evidence from the
-  transcript, never hidden reasoning; write supported Method Trace fields, leaving unknowns unknown.
-  Architecture reviews include the 12-axis matrix. Run method-trace-check and distill-harvest; report
-  capture/harvest, tooling-defect disposition and decision-log updates. HERMES-specific handoff
-  requirements still apply.
-
-## 6. Load-on-demand map
-
-- Autonomous/live/handoff/A-B: read docs/research/HERMES.md fully; preserve numbered rules 1–17,
-  resource caps, follow-up, review and branch-lifecycle gates.
-- Deterministic fixes/acceptance: docs/research/gates.md.
-- Family implementation/execution semantics: docs/research/design/s1-unified-adapter-family-plugin-architecture.md.
-  adapter-family-extension-boundary-and-six-step-acceptance.md is retired.
-- Pinned historical batches: docs/research/HISTORICAL-GAP.md.
-- One supplied landed transaction: docs/research/tx-gap-analysis-format.md.
-- Before reopening settled issues: docs/decision-log.md.
-- Broadcast envelope: docs/live-safety-envelope.md.
-- Replay / commands / case context: docs/historical-replay.md, docs/dev-commands.md,
-  docs/project-context.md.
-- Learning outputs / harvested library: docs/analysis/README.md, docs/distill/method-traces.md.
+- 交易归因先查原始证据，诊断工具按 `analysis` 的 `tool-index` 选取并通过 `tool-run` 核对。[学习记录](docs/analysis/README.md)仅按要求生成。
+- Claude Workflow 分派遵循[现有钩子](scripts/hooks/guard-workflow-codex-first.py)，调用 Codex CLI 用 `scripts/codex-run.sh`。
+- Family 开发用 `codex/*`。自主运行、实盘、交接和 A/B 先读 [HERMES](docs/research/HERMES.md)，遵守授权范围、资源上限、独立复核和分支门禁。

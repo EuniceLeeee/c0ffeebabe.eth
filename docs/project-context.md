@@ -1,6 +1,6 @@
 # Project Context — case study, arb flow, addresses
 
-> Not always-on constitution — read when you need the concrete case-study facts. CLAUDE.md points here.
+> Historical wstUSR case study. For other transactions see [unified replay](research/HISTORICAL-GAP.md).
 > Canonical addresses live in `src/Constants.sol`; this table is a convenience copy and may drift.
 
 ## Case study

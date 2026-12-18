@@ -1,9 +1,7 @@
 # Historical Gap `<gap_id>`
 
-> This markdown keeps the human classification/audit context and the legacy `historical_gap` record below
-> readable. New deterministic family/route work uses
-> `docs/research/templates/six-step-validation.md`: checkpoint before merge, full validation after exact-SHA
-> deployment, then trusted cleanup. A route-pinned `family_execution` result is supporting evidence only.
+> Record classification and branch audit here. Use the [six-step receipt](six-step-validation.md)
+> for formal [repair judgments](../gates.md). Deployment and branch cleanup require separate authority.
 
 ## Manual Classification
 
