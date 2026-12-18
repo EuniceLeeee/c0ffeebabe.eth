@@ -17,6 +17,7 @@ import {
   prepareRunDirectory,
   scrubText,
 } from './unified-acceptance-dryrun.mjs';
+import { PRODUCTION_BOTVM_ADDRESS } from './production-startup-package.mjs';
 
 function writeFamilyDir(venuesRoot, hex, { domain, enabled, adapted = true }) {
   const selector = `0x${hex.toLowerCase()}`;
@@ -242,7 +243,7 @@ test('buildDryRunEnvironment & prepareRunDirectory isolate bindings cache, enfor
   assert.equal(env.SEARCHER_DRY_RUN, '1');
   assert.equal(env.SEARCHER_SUBMIT, '0');
   assert.equal(env.SEARCHER_BLOCKSCAN_SUBMIT, '0');
-  assert.equal(env.BOTVM_ADDRESS, '0xfF09D458a414F624Ad2B9D6277e8b5f0AcB0d4aB');
+  assert.equal(env.BOTVM_ADDRESS, PRODUCTION_BOTVM_ADDRESS);
   assert.equal(env.SEARCHER_BOTVM_RAW_ENTRY, '1');
   assert.equal(env.SEARCHER_BRIBE_MODE, 'coinbase-transfer');
   assert.equal(env.SEARCHER_LIVE_BACKEND, 'rpc');

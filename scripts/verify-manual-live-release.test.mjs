@@ -7,7 +7,12 @@ import { test } from 'node:test';
 import { serialize } from 'node:v8';
 import * as launcherMod from './bounded-live-launcher.mjs';
 import * as macClientMod from './cloud-live.mjs';
-import { buildSealedLiveRunConfig, buildSealedLiveSettings } from './production-startup-package.mjs';
+import {
+  PRODUCTION_BOTVM_ADDRESS,
+  PRODUCTION_BOTVM_CODE_HASH,
+  buildSealedLiveRunConfig,
+  buildSealedLiveSettings,
+} from './production-startup-package.mjs';
 import { SqlPublications } from './sql-live-policy.mjs';
 import {
   assessContinuationState,
@@ -61,8 +66,8 @@ function makeFixtureProfileAndRelease() {
     release: releaseDir,
     runs: '/opt/mev-cloud/manual-live/runs',
     wallet: '0xb8578B6de173C8554FF0390dB5a7effA567DDA3c',
-    executor: '0xfF09D458a414F624Ad2B9D6277e8b5f0AcB0d4aB',
-    executorCodeHash: '0xe7d9e70e7d8097494e1b691af47fa108b9cf8494ac8840552a4207a9fc075ce3',
+    executor: PRODUCTION_BOTVM_ADDRESS,
+    executorCodeHash: PRODUCTION_BOTVM_CODE_HASH,
     node: join(releaseDir, 'bin/node'),
     rpcFile: '/opt/mev-cloud/manual-live/rpc-private.json',
     releaseSha256: 'a'.repeat(64),
