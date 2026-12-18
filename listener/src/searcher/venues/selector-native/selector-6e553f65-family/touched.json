@@ -196,6 +196,24 @@
       ]
     },
     {
+      "address": "0x390f3595bca2df7d23783dfd126427cceb997bf4",
+      "scopeKind": "non-price-external",
+      "rules": [
+        {
+          "kind": "ignore",
+          "topics": [
+            "0x26f55a85081d24974e85c6c00045d0f0453991e95873f52bff0d21af4079a768",
+            "0x2b5508378d7e19e0d5fa338419034731416c4f5b219a10379956f764317fd47e",
+            "0x5ad056f2e28a8cec232015406b843668c1e36cda598127ec3b8c59b8c72773a0",
+            "0x7c363854ccf79623411f8995b362bce5eddff18c927edc6f5dbbb5e05819a82c",
+            "0x8b3e96f2b889fa771c53c981b40daf005f63f637f1869f707052d15a3dd97140",
+            "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925",
+            "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+          ]
+        }
+      ]
+    },
+    {
       "address": "0x3c0f895007ca717aa01c8693e59df1e8c3777feb",
       "scopeKind": "non-price-external",
       "settlementBalanceOnly": true,
@@ -1021,8 +1039,10 @@
       }
     ],
     "ignoreTransitiveStaticCallsFromSelectors": [
+      "0x2c4e722e",
       "0xceb7f759",
-      "0xd5ed3933"
+      "0xd5ed3933",
+      "0xe91f2f4c"
     ]
   }
 }
