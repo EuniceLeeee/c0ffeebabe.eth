@@ -11,19 +11,31 @@
 
 import * as registry from "./adapters/registry.js";
 import { concatBytes } from "./encoder.js";
+import {
+  compileResolvedPlanForBotVmV4,
+  type BotVmV4CompileOptions,
+} from "./shared/executor/botvm-v4-dynamic-compiler.js";
 import type { ResolvedPlanNode } from "./types.js";
+
+export type { BotVmV4CompileOptions };
 
 /**
  * Compile a resolved plan tree into a BotVM opcode script.
  *
  * @param root - The plan tree root (all amounts must be concrete bigint).
  * @param executor - BotVM address (used as recipient in adapter encoding).
- * @returns Packed opcode bytes ready for BotVM.execute().
+ * @param options - Optional BotVM v4 dynamic execution capabilities & warm allowances.
+ * @returns Packed opcode bytes ready for BotVM.execute() / BotVM.executeRaw().
  */
 export function compilePlan(
   root: ResolvedPlanNode,
   executor: string,
+  options?: BotVmV4CompileOptions,
 ): Uint8Array {
+  if (options !== undefined) {
+    const v4 = compileResolvedPlanForBotVmV4(root, executor, compileNode, options);
+    if (v4 !== null) return v4;
+  }
   return compileNode(root, executor);
 }
 

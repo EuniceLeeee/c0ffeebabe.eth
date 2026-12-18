@@ -746,6 +746,7 @@ export interface BlockScanRuntimeLoopDependencies {
   readonly finalSimulationWorkers: readonly BlockScanExecutionWorker[];
   /** Alternative stateless S5 capability. Uses the same reserved-slot runtime. */
   readonly directFinalSimulation?: BlockScanDirectFinalSimulation;
+  readonly v4DynamicOpcodes?: boolean;
   /** Main installs execution-profit sizing; legacy callers may retain quote sizing.
    * The runtime supplies a source-bound trial capability, never S5 worker slots. */
   readonly amountSelectorFactory?: (context: {
@@ -4658,6 +4659,7 @@ export class BlockScanRuntimeLoop {
       const finalSimulationPlanCommitments = new WeakMap<ResolvedPlan, string>();
       const finalSimulationPlanIdentity = createBotVmFinalSimulationPlanIdentity({
         executor: this.deps.executorAddress,
+        v4DynamicOpcodes: this.deps.v4DynamicOpcodes,
         expectedSha256: (plan) => {
           const commitment = finalSimulationPlanCommitments.get(plan);
           if (commitment === undefined) {

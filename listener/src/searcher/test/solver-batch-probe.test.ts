@@ -8,7 +8,7 @@ import { register } from "../../adapters/registry.js";
 import { RuntimeAmountProgram, runtimeAmountFlowAdapter } from "../../adapters/runtime-amount-program.js";
 import { compilePlan } from "../../shared/compiler/compiler.js";
 import { bytesToHex } from "../../shared/compiler/encoder.js";
-import { loadBotVmRuntimeCode } from "../../shared/executor/botvm-executor.js";
+import { loadBotVmRuntimeCode, loadBotVmV3RuntimeCode } from "../../shared/executor/botvm-executor.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import type { ResolvedPlan } from "../solver/solver.js";
 import { directRevertedRuntimeHop, HOP_DIAGNOSTIC_SLOT } from "../simulator/direct-revert-hop.js";
@@ -349,7 +349,7 @@ test("SolverBatchProbe executes isolated child-frame BotVM trials in one eth_sim
         owner,
         undefined,
         false,
-        loadedRuntime,
+        loadBotVmV3RuntimeCode(owner),
         { solverBatchProbe: true },
       );
       const makeCtx = () => ({

@@ -4,7 +4,9 @@ import { randomBytes } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { getBytes, Interface, keccak256, toUtf8Bytes } from "ethers";
 import { fastKeccak256Bytes, fastKeccak256Utf8 } from "../fast-keccak.js";
-import { compilePlan } from "../../shared/compiler/compiler.js";
+import { compilePlan, type BotVmV4CompileOptions } from "../../shared/compiler/compiler.js";
+import { supportsBotVmV4DynamicOpcodes } from "../../shared/coinbase-bribe.js";
+import { isBotVmV4CompactDynamicScript } from "../../shared/executor/botvm-v4-dynamic-compiler.js";
 import { bytesToHex } from "../../shared/compiler/encoder.js";
 import { buildExecuteCalldata, buildRawExecuteCalldata, canUseRawExecuteCalldata, type BotVmRuntimeCode } from "../../shared/executor/botvm-executor.js";
 import {
@@ -650,6 +652,7 @@ export class EthSimulateV1Simulator {
   private readonly chainExecutorRuntimeCode: BotVmRuntimeCode | undefined;
   private readonly solverBatchProbeEnabled: boolean;
   private readonly staticLoweringEnabled: boolean;
+  private readonly v4DynamicOpcodesEnabled: boolean;
   private readonly warmAllowanceCache = new Set<string>();
   private readonly immutableStaticCallCache = new Map<string, string>();
   private readonly blockStaticCallCache = new Map<string, string>();
@@ -730,6 +733,7 @@ export class EthSimulateV1Simulator {
       readonly solverBatchItemsPerCall?: number;
       readonly solverBatchCallsPerSim?: number;
       readonly staticLowering?: boolean;
+      readonly v4DynamicOpcodes?: boolean;
     },
   ) {
     validateCaller(executor, owner);
@@ -742,6 +746,9 @@ export class EthSimulateV1Simulator {
     if (typeof preferRawEntry !== "boolean") throw new Error("invalid final simulation entry preference");
     this.solverBatchProbeEnabled = options?.solverBatchProbe === true;
     this.staticLoweringEnabled = options?.staticLowering ?? (process.env.SEARCHER_BOTVM_STATIC_LOWERING !== "0");
+    this.v4DynamicOpcodesEnabled =
+      options?.v4DynamicOpcodes ??
+      supportsBotVmV4DynamicOpcodes(this.executorRuntimeCode?.code ?? this.chainExecutorRuntimeCode?.code);
     this.solverBatchItemsPerCall = options?.solverBatchItemsPerCall !== undefined
       ? Math.max(1, Math.min(SOLVER_BATCH_MAX_ITEMS_PER_CALL, Math.floor(options.solverBatchItemsPerCall)))
       : boundedBatchEnvInt(process.env.SEARCHER_SOLVER_BATCH_ITEMS_PER_CALL, SOLVER_BATCH_MAX_ITEMS_PER_CALL, 1, SOLVER_BATCH_MAX_ITEMS_PER_CALL);
@@ -772,6 +779,10 @@ export class EthSimulateV1Simulator {
     }
   }
 
+  #v4CompileOptions(): BotVmV4CompileOptions | undefined {
+    return this.v4DynamicOpcodesEnabled ? { forceBotVmV4: true } : undefined;
+  }
+
   #preparePlanInput(plan: ResolvedPlan, context: Context, priorDiagnosticKey?: string) {
     const { source, header, signal, deadlineAtMs } = context;
     targetContext(source, header);
@@ -784,7 +795,7 @@ export class EthSimulateV1Simulator {
     if (signal.aborted) throw new StateCallAbortedError("final simulation signal aborted", "signal");
     if (Date.now() >= deadlineAtMs) throw new StateCallAbortedError("final simulation deadline aborted", "deadline");
     const compileStart = performance.now();
-    const scriptBytes = compilePlan(plan.root, this.executor);
+    const scriptBytes = compilePlan(plan.root, this.executor, this.#v4CompileOptions());
     const scriptHex = bytesToHex(scriptBytes);
     reportPhase(context, { phase: "compile", wallMs: performance.now() - compileStart });
     const prepareStart = performance.now();
@@ -928,10 +939,11 @@ export class EthSimulateV1Simulator {
       readonly dedupKey: string;
     }
     const compiledEntries: CompiledBatchEntry[] = [];
+    const v4CompileOpts = this.#v4CompileOptions();
     for (let i = 0; i < plans.length; i++) {
       const plan = plans[i]!;
       const compileStart = performance.now();
-      const scriptBytes = compilePlan(plan.root, this.executor);
+      const scriptBytes = compilePlan(plan.root, this.executor, v4CompileOpts);
       const scriptHex = bytesToHex(scriptBytes);
       reportPhase(context, { phase: "compile", wallMs: performance.now() - compileStart });
       const calldata = this.preferRawEntry && canUseRawExecuteCalldata(scriptBytes)
@@ -1038,7 +1050,7 @@ export class EthSimulateV1Simulator {
     if (signal.aborted) throw new StateCallAbortedError("final simulation signal aborted", "signal");
     if (Date.now() >= deadlineAtMs) throw new StateCallAbortedError("final simulation deadline aborted", "deadline");
     const compileStart = performance.now();
-    const scriptBytes = compilePlan(plan.root, this.executor);
+    const scriptBytes = compilePlan(plan.root, this.executor, this.#v4CompileOptions());
     const scriptHex = bytesToHex(scriptBytes);
     reportPhase(context, { phase: "compile", wallMs: performance.now() - compileStart });
 
@@ -1788,7 +1800,14 @@ export class EthSimulateV1Simulator {
     original: SimulationResult,
     control: { signal: AbortSignal; deadlineAtMs: number },
   ): Promise<SimulationResult> {
-    if (!this.staticLoweringEnabled || !original.success || original.netProfit <= 0n || original.gasUsed <= 0n) {
+    if (
+      !this.staticLoweringEnabled ||
+      this.v4DynamicOpcodesEnabled ||
+      isBotVmV4CompactDynamicScript(original.scriptHex) ||
+      !original.success ||
+      original.netProfit <= 0n ||
+      original.gasUsed <= 0n
+    ) {
       return original;
     }
     const meta = profitableSimMeta.get(original);

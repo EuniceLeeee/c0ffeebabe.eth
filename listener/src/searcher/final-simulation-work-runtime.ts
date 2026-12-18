@@ -1024,11 +1024,13 @@ export function createBlockScanWorkerFinalSimulationRunner<
  */
 export function createBotVmFinalSimulationPlanIdentity(input: {
   readonly executor: string;
+  readonly v4DynamicOpcodes?: boolean;
   readonly expectedSha256?: (plan: ResolvedPlan) => string | undefined;
 }): FinalSimulationPlanIdentity<ResolvedPlan, SimulationResult> {
+  const compileOpts = input.v4DynamicOpcodes ? { forceBotVmV4: true as const } : undefined;
   return Object.freeze({
     bytesHex(plan: ResolvedPlan): string {
-      return bytesToHex(compilePlan(plan.root, input.executor));
+      return bytesToHex(compilePlan(plan.root, input.executor, compileOpts));
     },
     expectedSha256: input.expectedSha256,
     resultBytesHex(result: SimulationResult): string | undefined {

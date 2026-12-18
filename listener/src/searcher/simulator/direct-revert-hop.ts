@@ -1,4 +1,5 @@
 import { AbiCoder, Interface, ZeroAddress, ZeroHash, getBytes, keccak256, toUtf8Bytes } from "ethers";
+import { isBotVmV4CompactDynamicScript } from "../../shared/executor/botvm-v4-dynamic-compiler.js";
 import { compilePlan } from "../../shared/compiler/compiler.js";
 import { bytesToHex } from "../../shared/compiler/encoder.js";
 import { runtimeSettlementFlowHash } from "../../adapters/runtime-amount-program.js";
@@ -41,6 +42,7 @@ export function directRevertedRuntimeHop(plan: ResolvedPlan, edges: readonly Tok
     // Rebuild the canonical snapshot: the route witness must bind the actual
     // calldata and simulation payload, not only a parallel scriptHex field.
     const input = validateEthSimulateV1ExecutionInput(saved.executionInput);
+    if (isBotVmV4CompactDynamicScript(input.scriptHex)) return null;
     const code = input.executorRuntimeCode ?? ("chainExecutorRuntimeCode" in input ? input.chainExecutorRuntimeCode : undefined);
     if (!("diagnosticKey" in input) || !input.diagnosticKey || /^0x0{64}$/i.test(input.diagnosticKey) ||
         !code || !supportsHopDiagnostics(code.code)) return null;

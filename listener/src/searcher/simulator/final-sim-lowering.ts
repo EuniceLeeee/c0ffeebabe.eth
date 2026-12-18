@@ -1,3 +1,4 @@
+import { isBotVmV4CompactDynamicScript } from "../../shared/executor/botvm-v4-dynamic-compiler.js";
 import type { ResolvedPlan } from "../solver/solver.js";
 import type { SimulationResult } from "./botvm-simulator.js";
 import { getStaticLoweringReceipt, type StaticLoweringSimReceipt } from "./eth-simulate-v1.js";
@@ -95,6 +96,18 @@ export async function runFinalSimWithLowering<EarlyWave = never>(
           );
       }
     }
+  }
+
+  // BotVM v4 native Wave-1 dynamic execution: Wave 1 is already compiled at final low-Gas parity,
+  // retiring static lowering, last-hop flash-swap, and Wave-2 lowering simulations completely.
+  if (isBotVmV4CompactDynamicScript(unloweredSim.scriptHex)) {
+    return {
+      unloweredSim,
+      finalSim: unloweredSim,
+      lowered: false,
+      ...(earlyWave !== undefined ? { earlyWave } : {}),
+      ...(earlyWaveDispatchPromise !== undefined ? { earlyWaveDispatchPromise } : {}),
+    };
   }
 
   // Zero-guesswork lowering eligibility:

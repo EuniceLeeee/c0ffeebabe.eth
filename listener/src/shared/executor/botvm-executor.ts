@@ -48,6 +48,12 @@ export function loadBotVmV3RuntimeCode(owner: string): BotVmRuntimeCode {
   return Object.freeze({ code, keccak256: ethers.keccak256(code) });
 }
 
+/** Load BotVM v4 runtime artifact (`out/BotVM.sol/BotVM.v4.json`) bound to `owner`. */
+export function loadBotVmV4RuntimeCode(owner: string): BotVmRuntimeCode {
+  const code = patchedBotVmRuntime(ethers.getAddress(owner), botVmArtifact("BotVM.v4.json").parsed).toLowerCase();
+  return Object.freeze({ code, keccak256: ethers.keccak256(code) });
+}
+
 export function forkBotVmInstallationEnabled(
   blindProductionAudit: boolean,
   flag: string | undefined,
@@ -198,6 +204,34 @@ export function canUseRawExecuteCalldata(script: Uint8Array): boolean {
       // BotVM v3 FAST_WETH_SWEEP: [0x12][bribeWei:12][minPostWeth:12][withdrawAmt:12][innerScript...]
       if (ip + 36 >= script.length) return false;
       return canUseRawExecuteCalldata(script.subarray(ip + 36));
+    } else if (op === 0x13) {
+      // BotVM v4 DYN_CALL: [0x13][flags:1][field2:2][target:20][patch1:2][patch2:2][retOff:2][len:2][payload:N]
+      if (ip + 31 > script.length) return false;
+      const flags = script[ip]!;
+      // Top-level executeRaw() frame has no protocol callback calldata, so LOAD_CB_DEBT (0x40) is invalid at top level.
+      if ((flags & 0x40) !== 0) return false;
+      if ((flags & 0x01) !== 0) {
+        const field2 = (script[ip + 1]! << 8) | script[ip + 2]!;
+        if (field2 === 0) return false;
+      }
+      const len = (script[ip + 29]! << 8) | script[ip + 30]!;
+      ip += 31 + len;
+      hasCall = true;
+    } else if (op === 0x14) {
+      // BotVM v4 DYN_CAPTURE: mode 0/1 = 21B, mode 4 = 17B; modes 2/3 read callback calldata (forbidden at top level).
+      if (ip + 1 > script.length) return false;
+      const mode = script[ip]!;
+      if (mode === 0 || mode === 1) {
+        ip += 21;
+      } else if (mode === 4) {
+        ip += 17;
+      } else {
+        return false;
+      }
+    } else if (op === 0x15) {
+      // BotVM v4 PROFIT_DELTA_GUARD: [0x15][token:20][minProfit:12][innerScript...]
+      if (ip + 32 >= script.length) return false;
+      return canUseRawExecuteCalldata(script.subarray(ip + 32));
     } else {
       return false;
     }

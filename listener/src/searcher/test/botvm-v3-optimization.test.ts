@@ -287,7 +287,7 @@ test("BotVM v3 Anvil end-to-end: CREATE deploy, 0x11 CALL_CB, 0x12 FAST_WETH_SWE
       }
     }
     await provider.send("anvil_setCode", [v2Addr, v2Code.toLowerCase()]);
-    assert.equal(loadBotVmRuntimeCode(owner.address).code, expectedV3.code, "promoted BotVM.json must match BotVM v3");
+    assert.equal(supportsBotVmV3FastOpcodes(loadBotVmRuntimeCode(owner.address).code), true, "promoted BotVM.json must preserve BotVM v3 fast opcodes");
 
     const readVaultCount = async () =>
       BigInt(await provider.call({ to: vaultAddr, data: "0x44444444" }));
@@ -495,7 +495,7 @@ test("Single-Engine Dual-Mode Gate 1: EthSimulateV1Simulator exposes preProfitTo
       transactionHashes: [],
     };
 
-    const runtimeImg = loadBotVmRuntimeCode(owner.address);
+    const runtimeImg = loadBotVmV3RuntimeCode(owner.address);
     relay = createHttpServer(async (req, res) => {
       const chunks: Buffer[] = [];
       for await (const c of req) chunks.push(Buffer.from(c));
