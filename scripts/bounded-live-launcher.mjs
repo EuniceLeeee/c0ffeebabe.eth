@@ -291,6 +291,43 @@ export const permitModeForStrategy = permitModeForLiveStrategy;
 
 export const EXIT_CONTINUATION_MISMATCH = 78;
 
+export function evaluateContinuationJournalCompatibility(release, journal, options = {}) {
+  const expectedIdentity =
+    typeof options.expectedIdentity === 'string' && /^[a-f0-9]{64}$/.test(options.expectedIdentity)
+      ? options.expectedIdentity
+      : typeof release?.continuationIdentity === 'string' && /^[a-f0-9]{64}$/.test(release.continuationIdentity)
+        ? release.continuationIdentity
+        : null;
+  if (!journal || journal.status !== 'ready') {
+    return {
+      status: journal?.status ?? 'empty',
+      compatible: true,
+      requiresFreshPrices: true,
+      expectedIdentity,
+      storedIdentity: journal?.identity ?? null,
+      reason: journal?.status === 'needs-seed' ? 'journal_needs_seed' : 'journal_empty',
+    };
+  }
+  if (expectedIdentity !== null && journal.identity !== expectedIdentity) {
+    return {
+      status: 'incompatible',
+      compatible: false,
+      requiresFreshPrices: true,
+      expectedIdentity,
+      storedIdentity: journal.identity ?? null,
+      reason: `continuation journal L0 identity mismatch (stored=${journal.identity ?? 'unknown'}, current=${expectedIdentity}); pass --fresh-prices to rebuild baseline`,
+    };
+  }
+  return {
+    status: 'ready',
+    compatible: true,
+    requiresFreshPrices: false,
+    expectedIdentity,
+    storedIdentity: journal.identity ?? null,
+    reason: expectedIdentity === null ? 'identity_unpinned_legacy_release' : 'identity_matched',
+  };
+}
+
 export function resolveResumePrices(release, requestedResumePrices, options = {}) {
   if (options.freshPrices === true) {
     assert(requestedResumePrices !== '1', 'cannot combine --fresh-prices with --resume-prices 1');
@@ -692,6 +729,8 @@ async function inspector(profile, releaseOrScoped, resumePrices = '0') {
       if (resumePrices === '1') {
         journal = inspectLiveContinuationJournal(SQL_CONTINUATION_DIR, null);
         if (journal.status === 'ready') {
+          const compat = evaluateContinuationJournalCompatibility(release, journal);
+          assert(compat.compatible, compat.reason);
           assert(head.number >= journal.tip.number, 'continuation journal tip is ahead of the head');
           const tipBlk = await provider.getBlock(journal.tip.number);
           assert.equal(
@@ -1276,10 +1315,29 @@ export async function main(args) {
   const resumePrices = isSql ? resolveResumePrices(release, options.resumePrices) : undefined;
   let preflightCfg;
   if (isSql) {
-    preflightCfg = makeRunConfig(profile, join(profile.runs, 'preflight'), release, { resumePrices, strategy });
+    preflightCfg = buildRunConfigForStartAndSupervise({
+      isSql: true,
+      profile,
+      release,
+      run: join(profile.runs, 'preflight'),
+      resumePrices,
+      strategy,
+      pammOverlay: options.pammOverlay,
+      enabledOptionalSources: options.selectedOptionalSources ?? [],
+    });
   } else if (release.scopedResume) {
-    makeRunConfig(release.config, profile, join(profile.runs, 'preflight'),
-      options.resumePrices, options.profitMode, options.catchupSource, strategy);
+    buildRunConfigForStartAndSupervise({
+      isSql: false,
+      profile,
+      release,
+      run: join(profile.runs, 'preflight'),
+      resumePrices: options.resumePrices,
+      profitMode: options.profitMode,
+      catchupSource: options.catchupSource,
+      strategy,
+      pammOverlay: options.pammOverlay,
+      enabledOptionalSources: options.selectedOptionalSources ?? [],
+    });
   }
   const cleanup = cleanupOldRunLogs(profile.runs);
   const check = await inspector(profile, isSql ? release : release.scopedResume, resumePrices);
@@ -1296,9 +1354,11 @@ export async function main(args) {
       gasLimitBufferBps: 3000, nodeHeapMiB: 11264, serviceMemoryMaxGiB: 13,
       ready24: release.ready24, releaseSha256: profile.releaseSha256, sourceBundleSha256: release.sourceBundleSha256,
       priceSource: release.priceSource, resumePrices,
+      continuationIdentity: release.continuationIdentity ?? null,
       continuationDir: preflightCfg.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
       restoredSourceBlock: resumePrices === '1' ? check.journal?.tip?.number ?? null : null,
       journalStatus: check.journal?.status ?? null, journalHeadSequence: check.journal?.headSequence ?? null,
+      journalIdentity: check.journal?.identity ?? null,
       receipt: null,
       startupLimitSeconds: SQL_STARTUP_MS / 1000, formalLimitSeconds: SQL_FORMAL_MS / 1000,
       idleLimitSeconds: SQL_IDLE_MS / 1000, automaticRestart: false,

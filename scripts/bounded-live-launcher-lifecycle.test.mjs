@@ -4,9 +4,12 @@ import { test } from 'node:test';
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { RunWindow, makeRunConfig, sha, shaFile, classifyStopReason, failureEvidence,
+import { RunWindow, makeRunConfig, buildRunConfigForStartAndSupervise, redactLauncherLine, sha, shaFile, classifyStopReason, failureEvidence,
   retryableBalanceFailure, RENEW_RPC_DEADLINE_MS, RENEW_RETRY_MS, RENEW_INTERVAL_MS,
   STRATEGIES, permitModeForStrategy, resolveResumePrices } from './bounded-live-launcher.mjs';
+import {
+  resolveEnabledOrderflowSourcesFromReceivedCredentials,
+} from './production-startup-package.mjs';
 
 const source = readFileSync(new URL('./bounded-live-launcher.mjs', import.meta.url), 'utf8');
 function between(start, end) {
@@ -81,6 +84,10 @@ async function lifecycle(scenario) {
     return 2_000_000_000_000_000n;
   };
   const deps = { dirname, join, assert, sha, shaFile: file => sha(files.get(file)), RunWindow, makeRunConfig,
+    buildRunConfigForStartAndSupervise, redactLauncherLine,
+    resolveSupervisorOrderflowCredentials: (_strategy, cred) => ({
+      owner: cred.OWNER_PRIVATE_KEY, mevBlockerKey: undefined, credentialEnv: {},
+    }),
     STRATEGIES, permitModeForStrategy, resolveResumePrices, SQL_BLOCKS: 3000, SQL_PROFIT_MODE: 'positive-ev',
     verifySqlTables() {}, inspectLiveContinuationJournal() {}, seedBindingsCacheFromContinuation() {},
     chmodSync() {}, rmSync() {},
@@ -277,6 +284,7 @@ for (const outcome of ['success', 'nonzero', 'throws', 'active-service', 'cleanu
     const files = new Map([[options.profile, 'profile'], [profile.ready, 'ready']]);
     let destroyed = 0, invoked = 0, cleaned = 0, diskChecked = 0; const logged = [];
     const deps = { assert, join, sha, shaFile: file => sha(files.get(file)), makeRunConfig,
+      buildRunConfigForStartAndSupervise, resolveEnabledOrderflowSourcesFromReceivedCredentials,
       STRATEGIES, permitModeForStrategy, resolveResumePrices, SQL_PROFIT_MODE: 'positive-ev',
       MARKER: '/mock/marker', UNIT: 'mock.service',
       MANUAL_RUNS: profile.runs,

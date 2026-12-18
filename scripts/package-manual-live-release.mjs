@@ -39,6 +39,11 @@ import {
   verifyRequiredFoundationGateRun,
 } from './protocol-acceptance-guard.mjs';
 import {
+  DEFAULT_HANDOFF_RECEIPTS_DIR,
+  computeContinuationIdentityFromDir,
+  verifyManualLiveRelease,
+} from './verify-manual-live-release.mjs';
+import {
   PRODUCTION_BOTVM_ADDRESS,
   PRODUCTION_BOTVM_CODE_HASH,
   PRODUCTION_BOTVM_DEPLOY_BLOCK,
@@ -372,6 +377,11 @@ export async function packageManualLiveRelease({
   discoveryToBlock,
   discoveryHash,
   disabledSelectors = [],
+  verifyHandoff = true,
+  skipLiveBootVerify = false,
+  handoffStrategy = 'backrun',
+  handoffBlocks = 100,
+  handoffEnableServo = true,
 }) {
   assert.equal(process.getuid(), 0, 'package-manual-live-release must run as root');
   assert(
@@ -691,12 +701,23 @@ export async function packageManualLiveRelease({
     requireCapabilityFingerprints: true,
   });
 
+  const policyMod = await import(pathToFileURL(join(stagingRelease, 'sql-live-policy.mjs')).href);
+  const { continuationIdentity } = computeContinuationIdentityFromDir(stagedListenerDir, {
+    nodeBin: join(stagingRelease, 'bin/node'),
+    config: policyMod.settings,
+    botvmAddress: PRODUCTION_BOTVM_ADDRESS,
+    walletAddress: PRODUCTION_BOTVM_OWNER,
+    executorCodeHash: PRODUCTION_BOTVM_CODE_HASH,
+    chainId: 1,
+  });
+
   mkdirSync(join(stagingRelease, 'evidence'), { mode: 0o700 });
   const qualificationBytes = Buffer.from(
     JSON.stringify(
       {
         sealedAt: new Date().toISOString(),
         headCommit,
+        continuationIdentity,
         deployTxHash: PRODUCTION_BOTVM_DEPLOY_TX_HASH,
         deployBlockNumber: PRODUCTION_BOTVM_DEPLOY_BLOCK,
         executor: PRODUCTION_BOTVM_ADDRESS,
@@ -776,7 +797,6 @@ export async function packageManualLiveRelease({
   sealWalk(stagingRelease, '');
   files.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 
-  const policyMod = await import(pathToFileURL(join(stagingRelease, 'sql-live-policy.mjs')).href);
   const sourceBundleSha256 = sha(
     JSON.stringify(files.filter(([name]) => name.startsWith('runtime/'))),
   );
@@ -784,6 +804,7 @@ export async function packageManualLiveRelease({
   const releaseDoc = {
     schemaVersion: 1,
     head: headCommit,
+    continuationIdentity,
     sourceBundleSha256,
     ready24: {
       inputPath: join(targetRelease, 'runtime-input/sql-live-input.json'),
@@ -822,8 +843,28 @@ export async function packageManualLiveRelease({
   chownSync(profileJsonPath, 0, 0);
   chmodSync(profileJsonPath, 0o400);
 
-  // 8. Atomically promote stagingRelease -> targetRelease and optionally switch /opt/mev-cloud/manual-live/current
+  // 8. Atomically promote stagingRelease -> targetRelease
   renameSync(stagingRelease, targetRelease);
+
+  // 9. Run mandatory post-seal pre-handoff factual verification BEFORE switching current
+  let handoffVerification = null;
+  let handoffReceiptPath = null;
+  if (verifyHandoff) {
+    handoffReceiptPath = join(DEFAULT_HANDOFF_RECEIPTS_DIR, `${releaseName}.json`);
+    handoffVerification = await verifyManualLiveRelease({
+      releaseDir: targetRelease,
+      strategy: handoffStrategy,
+      blocks: handoffBlocks,
+      enableServo: handoffEnableServo,
+      skipLiveBootVerify,
+      receiptPath: handoffReceiptPath,
+    });
+    assert.equal(
+      handoffVerification.passed,
+      true,
+      `post-seal handoff verification failed for ${targetRelease}; refusing to switch current`,
+    );
+  }
 
   let previousCurrent = existsSync(CURRENT_LINK) ? readlinkSync(CURRENT_LINK) : '';
   if (switchCurrent) {
@@ -854,6 +895,7 @@ export async function packageManualLiveRelease({
     sealed: true,
     release: targetRelease,
     priceSource: releaseDoc.priceSource,
+    continuationIdentity,
     switchedCurrent: switchCurrent,
     currentLinkTarget: existsSync(CURRENT_LINK) ? readlinkSync(CURRENT_LINK) : null,
     previousCurrent,
@@ -866,6 +908,13 @@ export async function packageManualLiveRelease({
     sqlToBlock: sqlInputDoc.swaps.toBlock,
     executor: PRODUCTION_BOTVM_ADDRESS,
     executorCodeHash: PRODUCTION_BOTVM_CODE_HASH,
+    ...(handoffVerification
+      ? {
+          handoffVerified: true,
+          handoffReceiptPath,
+          handoff: handoffVerification.handoff,
+        }
+      : { handoffVerified: false }),
   };
 }
 
@@ -880,6 +929,11 @@ if (process.argv[1] && pathToFileURL(realpathSync(resolve(process.argv[1]))).hre
       'discovery-hash': { type: 'string' },
       'disable-selectors': { type: 'string' },
       'switch-current': { type: 'boolean' },
+      'skip-handoff-verify': { type: 'boolean' },
+      'skip-live-boot-verify': { type: 'boolean' },
+      'handoff-strategy': { type: 'string' },
+      'handoff-blocks': { type: 'string' },
+      'handoff-no-servo': { type: 'boolean' },
     },
   });
   assert(values['release-name'], '--release-name is required');
@@ -892,6 +946,11 @@ if (process.argv[1] && pathToFileURL(realpathSync(resolve(process.argv[1]))).hre
     discoveryHash: values['discovery-hash'],
     disabledSelectors: values['disable-selectors'] ?? [],
     switchCurrent: values['switch-current'] === true,
+    verifyHandoff: values['skip-handoff-verify'] !== true,
+    skipLiveBootVerify: values['skip-live-boot-verify'] === true,
+    handoffStrategy: values['handoff-strategy'] ?? 'backrun',
+    handoffBlocks: values['handoff-blocks'] !== undefined ? Number(values['handoff-blocks']) : 100,
+    handoffEnableServo: values['handoff-no-servo'] !== true,
   });
   process.stdout.write(JSON.stringify(summary, null, 2) + '\n');
 }

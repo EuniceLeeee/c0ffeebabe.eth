@@ -15,6 +15,7 @@ import {
   STRATEGIES,
   buildRunConfigForStartAndSupervise,
   classifyStopReason,
+  evaluateContinuationJournalCompatibility,
   failureEvidence,
   makeRunConfig,
   parseArguments,
@@ -1150,4 +1151,30 @@ test('SQL-policy profile supports blockscan|backrun strategies, pin checks, and 
   } finally {
     rmSync(staging, { recursive: true, force: true });
   }
+});
+
+test('evaluateContinuationJournalCompatibility fails closed on L0 mismatch and passes on match or empty journal', () => {
+  const oldId = 'b'.repeat(64);
+  const newId = 'c'.repeat(64);
+  const mismatch = evaluateContinuationJournalCompatibility(
+    { continuationIdentity: newId },
+    { status: 'ready', identity: oldId, tip: { number: 26640000, hash: '0x' + '1'.repeat(64), generation: 1 } },
+  );
+  assert.equal(mismatch.compatible, false);
+  assert.equal(mismatch.requiresFreshPrices, true);
+  assert.match(mismatch.reason, /--fresh-prices/);
+
+  const match = evaluateContinuationJournalCompatibility(
+    { continuationIdentity: newId },
+    { status: 'ready', identity: newId, tip: { number: 26650000, hash: '0x' + '2'.repeat(64), generation: 2 } },
+  );
+  assert.equal(match.compatible, true);
+  assert.equal(match.requiresFreshPrices, false);
+
+  const empty = evaluateContinuationJournalCompatibility(
+    { continuationIdentity: newId },
+    { status: 'empty', identity: null, tip: null },
+  );
+  assert.equal(empty.compatible, true);
+  assert.equal(empty.requiresFreshPrices, true);
 });

@@ -84,6 +84,9 @@ export function assertTaskProfile(p, r) {
       hash(r.ready24.cutoffHash),
   );
   assert(/^[a-f0-9]{40}$/.test(r.head) && digest(r.sourceBundleSha256));
+  if (r.continuationIdentity !== undefined) {
+    assert(digest(r.continuationIdentity), 'invalid continuationIdentity');
+  }
   const expectedConfig =
     r.priceSource === 'native-fresh'
       ? buildSealedLiveSettings({ SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED: '0' })
