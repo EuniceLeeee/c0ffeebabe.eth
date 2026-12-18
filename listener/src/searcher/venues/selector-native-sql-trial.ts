@@ -16,7 +16,12 @@ import {contradictedCommittedRoute} from './selector-native-sql-param-guard.js';
 import type {AllowedTaxonomy} from './route-leg-adapter.js';
 import {selectorSourceParameters} from './selector-source-parameters.js';
 import {attachLiveCandidateExecutionOptimization,type LiveCandidateExecutionOptimization} from './declarative-immutable-topology.js';
-import {resolveExecutionLegOptimization,type ExecutionLegPurpose} from '../execution/execution-leg-policy.js';
+import {
+  assertExecutionLegPurpose,
+  resolveExecutionLegOptimization,
+  resolvePrevalidatedExecutionLegOptimization,
+  type ExecutionLegPurpose,
+} from '../execution/execution-leg-policy.js';
 
 type Data=Record<string,any>;
 type Edge=SqlLiveEdgeCoordinates & {readonly executionParamEvidence?:unknown};
@@ -33,10 +38,6 @@ const addr=fastLowerAddress;
 const isCreditDefinition=(d:SelectorNativeExecutionDefinition):boolean=>
   (d as {readonly domain?:string}).domain==='credit'||
   d.programs.some(p=>Object.hasOwn(p.values?.constants??{},'selectorCreditPolicyFingerprint'));
-const resolvedOptFor=(input:Input,d:SelectorNativeExecutionDefinition)=>
-  input.purpose!==undefined
-    ?resolveExecutionLegOptimization({purpose:input.purpose,isCredit:isCreditDefinition(d)})
-    :input.liveOptimization;
 const own=(v:any,k:string)=>v!=null&&Object.hasOwn(v,k);
 const dic=(v:any):v is Data=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const forbidden=new Set(['__proto__','constructor','prototype']);
@@ -122,7 +123,13 @@ function runtime(d:SelectorNativeExecutionDefinition,p:SelectorNativeProgram){
   let rs=runtimes.get(d);if(!rs){rs=new WeakMap();runtimes.set(d,rs);}
   let r=rs.get(p);if(!r){r=createSelectorNativeRuntime(d,p);rs.set(p,r);}return r;
 }
-function build(input:Input,p:SelectorNativeProgram,h?:SqlRecipeParamHints,identityBinding?:Readonly<Data>):SqlQuoteTrialLeg {
+function build(
+  input:Input,
+  p:SelectorNativeProgram,
+  resolvedOpt:LiveCandidateExecutionOptimization|undefined,
+  h?:SqlRecipeParamHints,
+  identityBinding?:Readonly<Data>,
+):SqlQuoteTrialLeg {
   const {definition,edge,source}=input,r=runtime(definition,p),ex=addr(input.executor),target=addr(edge.poolAddress);
  const projection=selectorProgramProjection(p);
   need(p.execution&&projection&&!p.runtimeEvidence&&!projection.descriptorReads&&!p.routes?.resources?.length,
@@ -144,7 +151,6 @@ function build(input:Input,p:SelectorNativeProgram,h?:SqlRecipeParamHints,identi
     executionPolicy:{executionRoundingRawUnits:input.executionRoundingRawUnits??MAX_EXECUTION_ROUNDING_RAW_UNITS},binding:strictBinding(binding,'binding')};
   const candidateAst=projection.stateBinding?.candidate;
   const candidate=candidateAst?r.values.evaluate(candidateAst,seed):{target,scope};
-  const resolvedOpt=resolvedOptFor(input,definition);
   if(resolvedOpt&&candidate&&typeof candidate==='object'){
     attachLiveCandidateExecutionOptimization(candidate,resolvedOpt);
   }
@@ -201,22 +207,12 @@ function build(input:Input,p:SelectorNativeProgram,h?:SqlRecipeParamHints,identi
   return Object.freeze({kind:'sql-quote-trial',programKey:r.key,leg,tokenIn,tokenOut,poolNamespace:ns,direction:d.id,taxonomy:d.taxonomy});
 }
 
-/** Candidate simulation ONLY: no transport, identity receipt, prepared instance
- * or transaction authority. Amount comes from the existing effective prefix. */
-export function compileSqlTrialLegs(input:Input):SqlQuoteTrialResult{
+function compileValidatedSqlTrialLegs(
+  input:Input,
+  resolvedOpt:LiveCandidateExecutionOptimization|undefined,
+):SqlQuoteTrialResult{
   const {edge,definition:d}=input;const legs:SqlQuoteTrialLeg[]=[],issues:string[]=[];let complete=true;
   try{
-    need(!(Object.hasOwn(input,'liveOptimization')&&input.liveOptimization===undefined),
-      'explicit liveOptimization: undefined is forbidden; pass purpose or a resolved optimization');
-    need(!(input.purpose!==undefined&&Object.hasOwn(input,'liveOptimization')),
-      'pass either purpose or liveOptimization, not both');
-    for(const badKey of ['skip','skipOptimization','skipChecks','exempt','exemption','allowWildcard','bypass']){
-      need(!Object.hasOwn(input,badKey),`caller-supplied optimization bypass key "${badKey}" is forbidden`);
-    }
-    if(input.purpose!==undefined){
-      // Validate purpose fail-closed up front so unknown purposes never silently compile unoptimized legs.
-      resolveExecutionLegOptimization({purpose:input.purpose,isCredit:isCreditDefinition(d)});
-    }
     assertDeclarativeExecutionSource(input.source);
     assertExecutionRounding(input.executionRoundingRawUnits??MAX_EXECUTION_ROUNDING_RAW_UNITS);
     need(addr(input.executor)!==ZeroAddress&&addr(input.transactionOrigin)!==ZeroAddress,'invalid trial actors');
@@ -236,12 +232,12 @@ export function compileSqlTrialLegs(input:Input):SqlQuoteTrialResult{
       if(input.sourceIdentity!==undefined){
         for(const {program,programKey} of selected){
           assertSelectorSourceIdentity(input.sourceIdentity,{definition:d,edge,source:input.source,programKey});
-          try{legs.push(build(input,program,undefined,input.sourceIdentity.binding));}
+          try{legs.push(build(input,program,resolvedOpt,undefined,input.sourceIdentity.binding));}
           catch(e){complete=false;issues.push(programKey+': '+(e instanceof Error?e.message:'unavailable'));}
         }
       }else if(edge.executionParamEvidence===undefined&&!d.programs.some(p=>p.type==='independentIdentity')){
         for(const {program,programKey} of selected){
-          try{legs.push(build(input,program,undefined,{}));}
+          try{legs.push(build(input,program,resolvedOpt,undefined,{}));}
           catch(e){complete=false;issues.push(programKey+': '+(e instanceof Error?e.message:'unavailable'));}
         }
       }else{
@@ -250,7 +246,7 @@ export function compileSqlTrialLegs(input:Input):SqlQuoteTrialResult{
           const hr=h.recipes.find(r=>r.programKey===programKey);
           if(!hr)continue;
           if(!contradictedCommittedRoute(program,hr.verifiedTuple)){
-            try{legs.push(build(input,program,hr));}catch(e){complete=false;issues.push(hr.programKey+': '+(e instanceof Error?e.message:'unavailable'));}
+            try{legs.push(build(input,program,resolvedOpt,hr));}catch(e){complete=false;issues.push(hr.programKey+': '+(e instanceof Error?e.message:'unavailable'));}
           }
         }
       }
@@ -259,8 +255,40 @@ export function compileSqlTrialLegs(input:Input):SqlQuoteTrialResult{
     const h=validateSqlExecutionParamHints({definition:d,edge,evidence:edge.executionParamEvidence});need(h,'no uniform SQL parameter evidence');
     for(const [i,p] of selectorExecutionPrograms(d).entries()){
       const hr=h.recipes[i]!;if(contradictedCommittedRoute(p,hr.verifiedTuple))continue;
-      try{legs.push(build(input,p,hr));}catch(e){complete=false;issues.push(hr.programKey+': '+(e instanceof Error?e.message:'unavailable'));}
+      try{legs.push(build(input,p,resolvedOpt,hr));}catch(e){complete=false;issues.push(hr.programKey+': '+(e instanceof Error?e.message:'unavailable'));}
     }
   }catch(e){return {legs:[],issues:[e instanceof Error?e.message:'invalid SQL trial parameters'],complete:false};}
   return {legs,issues,complete};
+}
+
+/** Internal trusted hot-path entry with fixed purpose (`P01`): validates purpose & real tx safety
+ * checks while reusing precomputed policy with zero per-leg caller-exemption key scans. */
+export function compileSqlTrialLegsForPurpose(
+  purpose:ExecutionLegPurpose,
+  input:Omit<Input,'purpose'|'liveOptimization'>,
+):SqlQuoteTrialResult{
+  try{
+    const validPurpose=assertExecutionLegPurpose(purpose);
+    const resolvedOpt=resolvePrevalidatedExecutionLegOptimization(validPurpose,isCreditDefinition(input.definition));
+    return compileValidatedSqlTrialLegs(input as Input,resolvedOpt);
+  }catch(e){return {legs:[],issues:[e instanceof Error?e.message:'invalid SQL trial parameters'],complete:false};}
+}
+
+/** Candidate simulation ONLY: no transport, identity receipt, prepared instance
+ * or transaction authority. Amount comes from the existing effective prefix. */
+export function compileSqlTrialLegs(input:Input):SqlQuoteTrialResult{
+  const {definition:d}=input;
+  try{
+    need(!(Object.hasOwn(input,'liveOptimization')&&input.liveOptimization===undefined),
+      'explicit liveOptimization: undefined is forbidden; pass purpose or a resolved optimization');
+    need(!(input.purpose!==undefined&&Object.hasOwn(input,'liveOptimization')),
+      'pass either purpose or liveOptimization, not both');
+    for(const badKey of ['skip','skipOptimization','skipChecks','exempt','exemption','allowWildcard','bypass']){
+      need(!Object.hasOwn(input,badKey),`caller-supplied optimization bypass key "${badKey}" is forbidden`);
+    }
+    const resolvedOpt=input.purpose!==undefined
+      ?resolveExecutionLegOptimization({purpose:input.purpose,isCredit:isCreditDefinition(d)})
+      :input.liveOptimization;
+    return compileValidatedSqlTrialLegs(input,resolvedOpt);
+  }catch(e){return {legs:[],issues:[e instanceof Error?e.message:'invalid SQL trial parameters'],complete:false};}
 }

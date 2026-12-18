@@ -2404,7 +2404,7 @@ export interface Rule43CausalContractTarget {
 }
 
 export type Rule43ProbeOutcome =
-  | { readonly kind: "quoted"; readonly amountOut: bigint }
+  | { readonly kind: "quoted"; readonly amountOut: bigint; readonly capacity?: bigint }
   | { readonly kind: "revert" }
   | { readonly kind: "unprobeable" };
 
@@ -2464,6 +2464,62 @@ export function primaryRule43SkipReason(skipCounts?: Rule43SkipCounts): Rule43Sk
   return bestKey;
 }
 
+export interface Rule43SuppressedAuditSummary {
+  readonly status: Rule43OutcomeStatus;
+  readonly sampledTxCount: number;
+  readonly evaluatedPools: number;
+  readonly driftedPools: number;
+  readonly bestTxHash: string | null;
+  readonly reason?: string;
+}
+
+export function scoreSuppressedRule43Outcomes(
+  pre: readonly Rule43ProbeOutcome[],
+  post: readonly Rule43ProbeOutcome[],
+): {
+  readonly status: Rule43OutcomeStatus;
+  readonly evaluated: number;
+  readonly drifted: number;
+  readonly reason?: string;
+} {
+  if (pre.length === 0 || post.length < pre.length) {
+    return { status: "INCONCLUSIVE", evaluated: 0, drifted: 0, reason: "missing_post_state" };
+  }
+  let evaluated = 0;
+  let drifted = 0;
+  let reason: string | undefined;
+  for (let i = 0; i < pre.length; i++) {
+    const a = pre[i]!;
+    const b = post[i]!;
+    if (a.kind === "unprobeable") continue;
+    if (b.kind === "unprobeable") continue;
+    if (a.kind === "revert" && b.kind === "revert") continue;
+    evaluated++;
+    if (a.kind === "quoted") {
+      if (b.kind === "revert") {
+        drifted++;
+        reason ??= "quoted_became_revert";
+      } else if (b.amountOut !== a.amountOut) {
+        drifted++;
+        reason ??= "quote_changed_under_suppression";
+      } else if (a.capacity !== undefined && b.capacity !== undefined && b.capacity < a.capacity) {
+        drifted++;
+        reason ??= "capacity_dropped_under_suppression";
+      }
+    } else if (a.kind === "revert" && b.kind === "quoted") {
+      drifted++;
+      reason ??= "revert_became_quoted_under_suppression";
+    }
+  }
+  if (drifted > 0) {
+    return { status: "FAIL", evaluated, drifted, ...(reason ? { reason } : {}) };
+  }
+  if (evaluated === 0) {
+    return { status: "INCONCLUSIVE", evaluated: 0, drifted: 0, reason: "no_quotable_pairs" };
+  }
+  return { status: "PASS", evaluated, drifted: 0 };
+}
+
 export interface Rule43FamilyContractOutcome {
   readonly contractAddress: string;
   readonly selector: string;
@@ -2483,6 +2539,9 @@ export interface Rule43FamilyContractOutcome {
   /** Structured per-family skip/failure reason breakdown (eliminates opaque `txs=0`). */
   readonly skipCounts?: Rule43SkipCounts;
   readonly primarySkipReason?: Rule43SkipCategory;
+  /** Independent offline audit of Live-suppressed events on this `(contract, selector)` (T03). */
+  readonly suppressedAudit?: Rule43SuppressedAuditSummary;
+  readonly suppressedAuditStatus?: Rule43OutcomeStatus;
 }
 
 /**

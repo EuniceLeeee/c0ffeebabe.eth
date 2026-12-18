@@ -32,7 +32,7 @@ import {
   collectCandidateImmutableTopologyCalls,
   type ImmutableTopologyCallSpec,
 } from "./venues/declarative-immutable-topology.js";
-import { resolveExecutionLegOptimization } from "./execution/execution-leg-policy.js";
+import { resolvePrevalidatedExecutionLegOptimization } from "./execution/execution-leg-policy.js";
 import type { StrictSessionPurpose } from "./strict-current-runtime-coordinator.js";
 import type { PreparedFamilyInstance } from "./venues/adapter-family-runtime.js";
 import type { StrictProductionRuntimeRoot } from "./strict-production-runtime-session.js";
@@ -611,11 +611,11 @@ export function createSqlSelectedAuthority(input: {
                 return [k, resolvedTopoValues.get(k)!] as const;
               }))
             : undefined;
-          const liveOptimization = resolveExecutionLegOptimization({
-            purpose: legPurpose,
+          const liveOptimization = resolvePrevalidatedExecutionLegOptimization(
+            legPurpose,
             isCredit,
-            ...(foldedStaticCallResults ? { foldedStaticCallResults } : {}),
-          });
+            foldedStaticCallResults,
+          );
           const resolvedV4Tuple = v4FallbackNeededEdges.has(sqlEdgeKey) && typeof edge.poolId === "string"
             ? resolvedV4PoolKeys.get(edge.poolId.toLowerCase())
             : undefined;

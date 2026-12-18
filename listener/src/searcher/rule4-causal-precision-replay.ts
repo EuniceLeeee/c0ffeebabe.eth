@@ -18,6 +18,7 @@ import {
   RULE43_MIN_CHANGE_RATIO,
   sampleIndirectEdgesForRule43,
   scoreRule43CausalOutcomes,
+  scoreSuppressedRule43Outcomes,
   type ExternalContractLogFact,
   type Rule43CausalContractTarget,
   type Rule43CausalTargetFamilySlice,
@@ -26,6 +27,7 @@ import {
   type Rule43ProbeOutcome,
   type Rule43SkipCategory,
   type Rule43SkipCounts,
+  type Rule43SuppressedAuditSummary,
 } from "./parquet-edge-touch-bindings.js";
 import type { BlockTouchedObservation } from "./blockscan-touched-state.js";
 import type {
@@ -130,6 +132,16 @@ export type Rule43ContractTxProbeFn = (input: {
 export type Rule43CandidateTxResolverFn = (input: {
   readonly target: Rule43CausalContractTarget;
 }) => Promise<readonly string[]>;
+
+export type Rule43SuppressedProbeFn = (input: {
+  readonly target: Rule43CausalContractTarget;
+  readonly slice: Rule43CausalTargetFamilySlice;
+  readonly selector: string;
+  readonly txHash: string;
+}) => Promise<{
+  readonly pre: readonly Rule43ProbeOutcome[];
+  readonly post: readonly Rule43ProbeOutcome[];
+} | null>;
 
 function writeUint256BE(buf: Buffer, offset: number, value: bigint): void {
   let v = value;
@@ -424,15 +436,18 @@ export async function runRule43CausalPrecisionGate(input: {
   readonly cacheFilePath?: string;
   readonly resolveCandidateTxs: Rule43CandidateTxResolverFn;
   readonly probeTx: Rule43ContractTxProbeFn;
+  readonly probeSuppressed?: Rule43SuppressedProbeFn;
   readonly minChangeRatio?: number;
   readonly maxWitnessTxsPerContract?: number;
   readonly maxCandidateTxsPerContract?: number;
+  readonly maxSuppressedAuditTxsPerFamily?: number;
   readonly maxConcurrency?: number;
   readonly log?: (line: string) => void;
 }): Promise<readonly Rule43FamilyContractOutcome[]> {
   const minChangeRatio = input.minChangeRatio ?? RULE43_MIN_CHANGE_RATIO;
   const maxValidTxs = input.maxWitnessTxsPerContract ?? RULE43_MAX_WITNESS_TXS_PER_CONTRACT;
   const maxCandidateTxs = input.maxCandidateTxsPerContract;
+  const maxSuppressedAuditTxs = Math.max(1, input.maxSuppressedAuditTxsPerFamily ?? 2);
   const sharedTouchedFingerprint = input.sharedTouchedFingerprint ?? computeSharedTouchedEngineFingerprint();
   const cache: Record<string, CachedRule43Proof> = input.cacheFilePath
     ? readRule43CausalCache(input.cacheFilePath)
@@ -535,9 +550,18 @@ export async function runRule43CausalPrecisionGate(input: {
       validTxCount: number;
       status: Rule43OutcomeStatus;
       readonly skipCounts: Partial<Record<Rule43SkipCategory, number>>;
+      readonly suppressedTxHashes: string[];
     };
-    const incSkip = (track: BestFamilyTrack, cat: Rule43SkipCategory): void => {
+    const incSkip = (track: BestFamilyTrack, cat: Rule43SkipCategory, txHash?: string): void => {
       track.skipCounts[cat] = (track.skipCounts[cat] ?? 0) + 1;
+      if (
+        cat === "suppressed" &&
+        txHash &&
+        track.suppressedTxHashes.length < maxSuppressedAuditTxs &&
+        !track.suppressedTxHashes.includes(txHash)
+      ) {
+        track.suppressedTxHashes.push(txHash);
+      }
     };
     const trackBySelector = new Map<string, BestFamilyTrack>();
     for (const slice of uncachedFamilies) {
@@ -550,6 +574,7 @@ export async function runRule43CausalPrecisionGate(input: {
         validTxCount: 0,
         status: "INCONCLUSIVE",
         skipCounts: {},
+        suppressedTxHashes: [],
       });
     }
 
@@ -573,7 +598,7 @@ export async function runRule43CausalPrecisionGate(input: {
             probeRes.skipCategoryBySelector?.get(slice.selector) ??
             probeRes.skipCategory ??
             "sim_failed";
-          incSkip(track, cat);
+          incSkip(track, cat, txHash);
         }
         continue;
       }
@@ -583,7 +608,7 @@ export async function runRule43CausalPrecisionGate(input: {
         const pair = probeRes.outcomesBySelector.get(slice.selector);
         if (!pair) {
           const cat = probeRes.skipCategoryBySelector?.get(slice.selector) ?? "suppressed";
-          incSkip(track, cat);
+          incSkip(track, cat, txHash);
           continue;
         }
         const score = scoreRule43CausalOutcomes(pair.pre, pair.post, minChangeRatio);
@@ -617,6 +642,75 @@ export async function runRule43CausalPrecisionGate(input: {
       const sel = track.slice.selector;
       const semDigest = input.familySemanticDigestBySelector.get(sel) ?? "";
       const cKey = rule43CacheKey(target.contractAddress, sel);
+      let suppressedAudit: Rule43SuppressedAuditSummary | undefined;
+      if (input.probeSuppressed && track.suppressedTxHashes.length > 0) {
+        let supSampled = 0;
+        let supPassEvaluated = 0;
+        let supPassTx: string | null = null;
+        let supFail: { evaluated: number; drifted: number; txHash: string; reason?: string } | null = null;
+        let lastIncReason: string | undefined;
+        for (const supTx of track.suppressedTxHashes) {
+          const pair = await input.probeSuppressed({
+            target,
+            slice: track.slice,
+            selector: sel,
+            txHash: supTx,
+          });
+          supSampled++;
+          if (!pair) {
+            lastIncReason = "missing_probe_result";
+            continue;
+          }
+          const scored = scoreSuppressedRule43Outcomes(pair.pre, pair.post);
+          if (scored.status === "FAIL") {
+            supFail = {
+              evaluated: scored.evaluated,
+              drifted: scored.drifted,
+              txHash: supTx,
+              ...(scored.reason ? { reason: scored.reason } : {}),
+            };
+            break;
+          }
+          if (scored.status === "PASS") {
+            if (scored.evaluated >= supPassEvaluated) {
+              supPassEvaluated = scored.evaluated;
+              supPassTx = supTx;
+            }
+          } else {
+            lastIncReason = scored.reason;
+          }
+        }
+        if (supFail) {
+          suppressedAudit = Object.freeze({
+            status: "FAIL",
+            sampledTxCount: supSampled,
+            evaluatedPools: supFail.evaluated,
+            driftedPools: supFail.drifted,
+            bestTxHash: supFail.txHash,
+            ...(supFail.reason ? { reason: supFail.reason } : {}),
+          });
+        } else if (supPassTx !== null && supPassEvaluated > 0) {
+          suppressedAudit = Object.freeze({
+            status: "PASS",
+            sampledTxCount: supSampled,
+            evaluatedPools: supPassEvaluated,
+            driftedPools: 0,
+            bestTxHash: supPassTx,
+          });
+        } else {
+          suppressedAudit = Object.freeze({
+            status: "INCONCLUSIVE",
+            sampledTxCount: supSampled,
+            evaluatedPools: 0,
+            driftedPools: 0,
+            bestTxHash: null,
+            ...(lastIncReason ? { reason: lastIncReason } : {}),
+          });
+        }
+      }
+      const suppressedExtras = suppressedAudit
+        ? { suppressedAudit, suppressedAuditStatus: suppressedAudit.status }
+        : {};
       const finalClassification = classifyRule43SliceOutcome({
         evaluated: track.evaluatedPools,
         changed: track.changedPools,
@@ -629,7 +723,34 @@ export async function runRule43CausalPrecisionGate(input: {
       const frozenSkips: Rule43SkipCounts | undefined =
         Object.keys(track.skipCounts).length > 0 ? Object.freeze({ ...track.skipCounts }) : undefined;
       const primarySkip = primaryRule43SkipReason(frozenSkips);
-      if (finalClassification.status === "FAIL") {
+      if (suppressedAudit?.status === "FAIL") {
+        // Missed refresh on a Live-suppressed event disqualifies THIS family only (never sibling families).
+        if (cache[cKey]) {
+          delete cache[cKey];
+          cacheDirty = true;
+        }
+        const failureReason =
+          `Rule 4.3 FAIL (SUPPRESSED_EVENT_MISSED_REFRESH): contract ${target.contractAddress} suppressed event in ${sel} ` +
+          `changed/degraded ${suppressedAudit.driftedPools}/${suppressedAudit.evaluatedPools} unrefreshed pool(s) ` +
+          `(${suppressedAudit.reason ?? "drift"}, tx=${suppressedAudit.bestTxHash?.slice(0, 14) ?? "n/a"}...)`;
+        jobOutcomes.push({
+          contractAddress: target.contractAddress,
+          selector: sel,
+          totalPhysicalPools: track.slice.totalPhysicalPools,
+          evaluatedPools: track.evaluatedPools,
+          changedPools: track.changedPools,
+          changeRatio: finalClassification.changeRatio,
+          sampledTxCount: track.validTxCount,
+          bestTxHash: track.bestTxHash ?? suppressedAudit.bestTxHash,
+          status: "FAIL",
+          passed: false,
+          failureReason,
+          candidateTxCount: txCandidates.length,
+          ...(frozenSkips ? { skipCounts: frozenSkips } : {}),
+          ...(primarySkip ? { primarySkipReason: primarySkip } : {}),
+          ...suppressedExtras,
+        });
+      } else if (finalClassification.status === "FAIL") {
         // Delete any stale passing entry so failing families always re-test until fixed.
         if (cache[cKey]) {
           delete cache[cKey];
@@ -652,6 +773,7 @@ export async function runRule43CausalPrecisionGate(input: {
           candidateTxCount: txCandidates.length,
           ...(frozenSkips ? { skipCounts: frozenSkips } : {}),
           ...(primarySkip ? { primarySkipReason: primarySkip } : {}),
+          ...suppressedExtras,
         });
       } else if (finalClassification.status === "PASS") {
         // Only proven PASS outcomes are eligible for permanent disk cache.
@@ -686,9 +808,11 @@ export async function runRule43CausalPrecisionGate(input: {
           passed: true,
           candidateTxCount: txCandidates.length,
           ...(frozenSkips ? { skipCounts: frozenSkips } : {}),
+          ...suppressedExtras,
         });
       } else {
         // INCONCLUSIVE (0 usable txs or 0/1 indirect sample): NOT formal PASS, NEVER cached!
+        // Note: a passing suppressedAudit verifies the ignore rule ONLY and never replaces Gate 4.3's waking PASS proof.
         if (cache[cKey]) {
           delete cache[cKey];
           cacheDirty = true;
@@ -707,6 +831,7 @@ export async function runRule43CausalPrecisionGate(input: {
           candidateTxCount: txCandidates.length,
           ...(frozenSkips ? { skipCounts: frozenSkips } : {}),
           ...(primarySkip ? { primarySkipReason: primarySkip } : {}),
+          ...suppressedExtras,
         });
       }
     }
@@ -804,6 +929,7 @@ export function createRpcRule43CausalProbers(input: {
 }): {
   readonly resolveCandidateTxs: Rule43CandidateTxResolverFn;
   readonly probeTx: Rule43ContractTxProbeFn;
+  readonly probeSuppressed: Rule43SuppressedProbeFn;
 } {
   const executorLower = input.executor.toLowerCase();
   const ownerLower = input.transactionOrigin.toLowerCase();
@@ -825,13 +951,14 @@ export function createRpcRule43CausalProbers(input: {
     poolLogScopes: input.poolLogScopes,
     selectorDefinitionsOverride: input.selectorDefinitions,
   });
-  const livePrimaryObserver = buildSqlPoolLegResolverFromActivity({
+  const fullLiveResolver = buildSqlPoolLegResolverFromActivity({
     edges: input.activeEdges,
     primaryPoolActivity: input.primaryPoolActivity,
-    extraPoolTouches: undefined,
+    extraPoolTouches: input.runtimeExtraPoolTouches,
     poolLogScopes: resolvedScopes,
     familyPoolLogScopes,
-  }).observePrimary;
+  });
+  const livePrimaryObserver = fullLiveResolver.observePrimary;
 
   const contractExtraObserverCache = new Map<string, (obs: BlockTouchedObservation) => ObservedPoolLegRefresh>();
   const getLiveContractExtraObserver = (
@@ -1279,5 +1406,251 @@ export function createRpcRule43CausalProbers(input: {
     };
   };
 
-  return { resolveCandidateTxs, probeTx };
+  const probeSuppressed: Rule43SuppressedProbeFn = async ({ target, slice, txHash }) => {
+    const loaded = await runLimited(() =>
+      loadOrFetchWitnessTxAndReceipt({
+        txHash,
+        sourceStore: input.sourceStore,
+        fetchTx: input.fetchTx,
+        fetchReceipt: input.fetchReceipt,
+      }),
+    );
+    if (!loaded.ok) return null;
+    const { tx, receipt } = loaded;
+    const cLower = target.contractAddress.toLowerCase();
+    const txHashLower = txHash.toLowerCase();
+    const contractLogs = receipt.logs.filter((l) => l.address.toLowerCase() === cLower);
+    const contractIsTxTo = tx.to?.toLowerCase() === cLower;
+    if (!contractIsTxTo && contractLogs.length === 0) return null;
+
+    // Identify edges already woken by Live on `tx_k` (via primary pool logs or other extra dependencies);
+    // only edges left unrefreshed by Live are vulnerable to a missed refresh from suppressing `cLower`.
+    const alreadyRefreshedByLive = new Set<string>();
+    if (typeof tx.to === "string" && tx.to.length > 0) {
+      const callObs: BlockTouchedObservation = {
+        kind: "call",
+        target: tx.to.toLowerCase(),
+        data: typeof tx.data === "string" ? tx.data : "0x",
+        transactionHash: txHashLower,
+      };
+      for (const id of fullLiveResolver.observePrimary(callObs).legIds) alreadyRefreshedByLive.add(id);
+      for (const id of fullLiveResolver.observeExtra(callObs).legIds) alreadyRefreshedByLive.add(id);
+    }
+    for (const l of receipt.logs) {
+      const logObs: BlockTouchedObservation = {
+        kind: "log",
+        address: l.address.toLowerCase(),
+        topics: l.topics.map((t) => t.toLowerCase()),
+        data: l.data,
+        transactionHash: txHashLower,
+      };
+      for (const id of fullLiveResolver.observePrimary(logObs).legIds) alreadyRefreshedByLive.add(id);
+      for (const id of fullLiveResolver.observeExtra(logObs).legIds) alreadyRefreshedByLive.add(id);
+    }
+
+    const unrefreshedEdges = slice.boundEdges.filter((e) => !alreadyRefreshedByLive.has(e.candidateInstanceKey));
+    const directHitPoolKeys = extractTxDirectHitPoolKeys({
+      receiptLogs: receipt.logs.map((l) => ({
+        address: l.address.toLowerCase(),
+        topics: l.topics.map((t) => t.toLowerCase()),
+        data: l.data,
+        logIndex: l.index,
+      })),
+      excludedContractAddress: cLower,
+      activeEdges: input.activeEdges,
+      primaryPoolActivity: input.primaryPoolActivity,
+      poolLogScopes: resolvedScopes,
+      familyPoolLogScopes,
+      observePrimary: livePrimaryObserver,
+    });
+    const sampled = sampleIndirectEdgesForRule43(
+      unrefreshedEdges,
+      directHitPoolKeys,
+      RULE43_MAX_SAMPLED_POOLS_PER_FAMILY,
+    );
+    if (sampled.length === 0) return { pre: [], post: [] };
+
+    const blk = await getFullBlockCached(receipt.blockNumber);
+    if (!blk || typeof blk.parentHash !== "string" || !/^0x[0-9a-f]{64}$/i.test(blk.parentHash)) {
+      return null;
+    }
+    const rawTxs = Array.isArray(blk.transactions) ? (blk.transactions as readonly Record<string, any>[]) : [];
+    const k = rawTxs.findIndex((t) => typeof t?.hash === "string" && t.hash.toLowerCase() === txHashLower);
+    if (k < 0) return null;
+
+    const parentBlockHash = blk.parentHash.toLowerCase();
+    const blockNumber = receipt.blockNumber;
+    const blockTs = typeof blk.timestamp === "string" ? Number(BigInt(blk.timestamp)) : Number(blk.timestamp ?? 0);
+    const baseFeeHex =
+      typeof blk.baseFeePerGas === "string" && /^0x[0-9a-f]+$/i.test(blk.baseFeePerGas)
+        ? blk.baseFeePerGas
+        : `0x${(1_000_000_000).toString(16)}`;
+    const preSource: CanonicalSource = {
+      number: blockNumber - 1,
+      hash: parentBlockHash,
+      generation: 1,
+    };
+
+    const compiledByEdgeId = new Map<
+      string,
+      { readonly item: Rule43BatchProbeItem; readonly tokenInLower: string; readonly amountIn: bigint }
+    >();
+    const maxTokenInAmounts = new Map<string, bigint>();
+    let maxNativeFund = 0n;
+    await Promise.all(
+      sampled.map(async (edge) => {
+        const sel = edge.selector.toLowerCase();
+        const def = input.selectorDefinitions.get(sel);
+        if (!def) return;
+        const qRow = input.continuation.quotedRows.get(edge.candidateInstanceKey);
+        const amountIn = qRow && qRow.amountIn > 0n ? qRow.amountIn : 10n ** 18n;
+        try {
+          const sourceIdentity = await getIdentityCached(def, edge, preSource, parentBlockHash);
+          const programKey = input.edgeProgramKeyByEdgeId.get(edge.candidateInstanceKey);
+          const trial = compileSqlTrialLegs({
+            definition: def,
+            edge,
+            source: preSource,
+            executor: input.executor,
+            transactionOrigin: input.transactionOrigin,
+            purpose: "quote-probe",
+            ...(programKey ? { programKey } : {}),
+            sourceIdentity,
+            ignoreBindingCache: true,
+          });
+          const forwardLeg = trial.legs[0]?.leg;
+          if (!forwardLeg) return;
+          const item = buildRule43SingleHopProbeItem({
+            edge,
+            forwardProgramHex: forwardLeg.program,
+            amountIn,
+            executor: input.executor,
+            recorderAddress,
+            flowTag: `sup:${cLower}:${txHash}`,
+          });
+          if (!item) return;
+          const tokenInLower = edge.tokenIn.toLowerCase();
+          compiledByEdgeId.set(edge.candidateInstanceKey, { item, tokenInLower, amountIn });
+          if (tokenInLower === ZeroAddress) {
+            if (amountIn > maxNativeFund) maxNativeFund = amountIn;
+          } else {
+            const prev = maxTokenInAmounts.get(tokenInLower) ?? 0n;
+            if (amountIn > prev) maxTokenInAmounts.set(tokenInLower, amountIn);
+          }
+        } catch (err) {
+          if (input.isRateLimitError(err)) throw err;
+        }
+      }),
+    );
+    if (compiledByEdgeId.size === 0) return { pre: [], post: [] };
+
+    const mergedFundingOverrides: Record<string, Record<string, unknown>> = {};
+    const failedTokens = new Set<string>();
+    const fundingClient = new NodeInputFunding(
+      input.rpcSend,
+      { blockHash: parentBlockHash, requireCanonical: true },
+      input.fundingCache,
+    );
+    await Promise.all(
+      [...maxTokenInAmounts.entries()].map(async ([token, maxAmt]) => {
+        try {
+          const res = await runLimited(() =>
+            fundingClient.prepare([{ token, to: executorLower, amount: (maxAmt * 2n).toString() }]),
+          );
+          mergeStateOverrideRecords(mergedFundingOverrides, res.overrides);
+        } catch (err) {
+          if (input.isRateLimitError(err)) throw err;
+          failedTokens.add(token);
+        }
+      }),
+    );
+
+    const runnableItems: Rule43BatchProbeItem[] = [];
+    for (const edge of sampled) {
+      const entry = compiledByEdgeId.get(edge.candidateInstanceKey);
+      if (!entry) continue;
+      if (entry.tokenInLower !== ZeroAddress && failedTokens.has(entry.tokenInLower)) continue;
+      runnableItems.push(entry.item);
+    }
+    if (runnableItems.length === 0) return { pre: [], post: [] };
+
+    const prefixCallsPre = rawTxs.slice(0, k).map((t) => blockTxObjectToEthSimulateCall(t, baseFeeHex));
+    const txKCall = blockTxObjectToEthSimulateCall(rawTxs[k]!, baseFeeHex);
+    const prefixCallsPost = [...prefixCallsPre, txKCall];
+
+    const itemChunks: Rule43BatchProbeItem[][] = [];
+    for (let i = 0; i < runnableItems.length; i += RULE43_ITEMS_PER_BATCH_CALL) {
+      itemChunks.push(runnableItems.slice(i, i + RULE43_ITEMS_PER_BATCH_CALL));
+    }
+    const batchCalls = itemChunks.map((chunk) => ({
+      from: ownerLower,
+      to: ownerLower,
+      data: encodeRule43BatchCalldata(chunk, STARTUP_BATCH_ITEM_GAS_CAP),
+      value: "0x0",
+      gas: "0x1000000",
+      gasPrice: baseFeeHex,
+    }));
+    const lockedBlockOverrides = buildLockedRule43BlockOverrides({
+      blockNumber,
+      blockTimestamp: blockTs,
+      baseFeePerGasHex: baseFeeHex,
+      blockGasLimitHex: typeof blk.gasLimit === "string" ? blk.gasLimit : undefined,
+      feeRecipient: typeof blk.miner === "string" ? blk.miner : undefined,
+      prefixCalls: prefixCallsPost,
+      batchCallCount: batchCalls.length,
+    });
+    const ownerBalance = maxNativeFund * 2n + 10_000n * 10n ** 18n;
+    const stateOverrides: Record<string, Record<string, unknown>> = {
+      ...mergedFundingOverrides,
+      [ownerLower]: { balance: toBeHex(ownerBalance), code: ownerProbeCode },
+      [executorLower]: { ...(mergedFundingOverrides[executorLower] ?? {}), balance: "0x0", code: botCode.code },
+      [recorderAddress]: { code: batchRecorderCode },
+    };
+    const runSim = async (calls: readonly Record<string, unknown>[]) =>
+      runLimited(
+        () =>
+          input.rpcSend("eth_simulateV1", [
+            {
+              blockStateCalls: [{ blockOverrides: lockedBlockOverrides, stateOverrides, calls }],
+              validation: false,
+            },
+            { blockHash: parentBlockHash, requireCanonical: true },
+          ]) as Promise<Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>>,
+      );
+    let preSim: Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>;
+    let postSim: Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>;
+    try {
+      [preSim, postSim] = await Promise.all([
+        runSim([...prefixCallsPre, ...batchCalls]),
+        runSim([...prefixCallsPost, ...batchCalls]),
+      ]);
+    } catch (err) {
+      if (input.isRateLimitError(err)) throw err;
+      return null;
+    }
+    const preSimCalls = preSim?.[0]?.calls ?? [];
+    const postSimCalls = postSim?.[0]?.calls ?? [];
+    if (postSimCalls[prefixCallsPre.length]?.status !== "0x1") return null;
+
+    const preList: Rule43ProbeOutcome[] = [];
+    const postList: Rule43ProbeOutcome[] = [];
+    for (let cIdx = 0; cIdx < itemChunks.length; cIdx++) {
+      const chunk = itemChunks[cIdx]!;
+      const preCall = preSimCalls[prefixCallsPre.length + cIdx];
+      const postCall = postSimCalls[prefixCallsPost.length + cIdx];
+      const preDecoded =
+        preCall?.status === "0x1" && typeof preCall.returnData === "string"
+          ? decodeRule43BatchReturnData(preCall.returnData, chunk.length, STARTUP_BATCH_ITEM_GAS_CAP)
+          : chunk.map(() => ({ kind: "unprobeable" as const }));
+      const postDecoded =
+        postCall?.status === "0x1" && typeof postCall.returnData === "string"
+          ? decodeRule43BatchReturnData(postCall.returnData, chunk.length, STARTUP_BATCH_ITEM_GAS_CAP)
+          : chunk.map(() => ({ kind: "unprobeable" as const }));
+      preList.push(...preDecoded);
+      postList.push(...postDecoded);
+    }
+    return { pre: preList, post: postList };
+  };
+
+  return { resolveCandidateTxs, probeTx, probeSuppressed };
 }

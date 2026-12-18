@@ -144,6 +144,7 @@ import {
   runRule43CausalPrecisionGate,
   type Rule43CandidateTxResolverFn,
   type Rule43ContractTxProbeFn,
+  type Rule43SuppressedProbeFn,
 } from "../rule4-causal-precision-replay.js";
 import {
   computeTouchedEngineFingerprint,
@@ -3813,6 +3814,7 @@ export interface UnifiedAcceptanceRunOptions {
   readonly rule43CausalProbers?: {
     readonly resolveCandidateTxs: Rule43CandidateTxResolverFn;
     readonly probeTx: Rule43ContractTxProbeFn;
+    readonly probeSuppressed?: Rule43SuppressedProbeFn;
   };
   readonly claimGate2Transport?: ClaimGate2Transport;
   readonly claimGate3Replay?: ClaimGate3ReplayFn;
@@ -5289,6 +5291,7 @@ export async function runUnifiedProtocolAcceptance(
                   cacheFilePath: rule43CacheFile,
                   resolveCandidateTxs: probers.resolveCandidateTxs,
                   probeTx: probers.probeTx,
+                  ...(probers.probeSuppressed ? { probeSuppressed: probers.probeSuppressed } : {}),
                   maxConcurrency: Math.min(4, Math.max(3, maxReplayConcurrency)),
                   log: (line) => console.error(line),
                 }),

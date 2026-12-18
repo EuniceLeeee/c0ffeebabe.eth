@@ -1,5 +1,6 @@
 import {
   PRODUCTION_ORDERFLOW_SOURCE_REGISTRY,
+  getEffectiveOrderflowSourceRegistry,
 } from "../production-startup-package.mjs";
 import { startPublicQuoteStream } from "./public-quote-stream.js";
 import { backrunMinimumNet } from "../execution/execution-core.js";
@@ -82,7 +83,8 @@ export type BackrunTriggerMode =
   | "mev-blocker,public-mempool,servo"
   | "mev-blocker,builder-state-stream,servo"
   | "public-mempool,builder-state-stream,servo"
-  | "mev-blocker,public-mempool,builder-state-stream,servo";
+  | "mev-blocker,public-mempool,builder-state-stream,servo"
+  | (string & {});
 
 export interface BackrunTriggerConfig {
   readonly mode: BackrunTriggerMode;
@@ -94,8 +96,8 @@ export interface BackrunTriggerConfig {
 
 /**
  * Parses `SEARCHER_BACKRUN_TRIGGER`.
- * Accepts `off` (or unset/empty), or any comma-separated combination of:
- *   `mev-blocker`, `public-mempool`, `builder-state-stream`, `servo`.
+ * Accepts `off` (or unset/empty), or any comma-separated combination of registered
+ * orderflow sources from `getEffectiveOrderflowSourceRegistry()` (`S04`).
  */
 export function parseBackrunTriggerConfig(raw: string | undefined): BackrunTriggerConfig {
   if (raw === undefined || raw.trim() === "" || raw.trim() === "off") {
@@ -120,16 +122,14 @@ export function parseBackrunTriggerConfig(raw: string | undefined): BackrunTrigg
       servo: false,
     });
   }
+  const registry = getEffectiveOrderflowSourceRegistry();
+  const registeredSpecs = Object.values(registry);
+  const allowedTokens = new Set<string>(registeredSpecs.map((spec) => spec.triggerToken));
   const seen = new Set<string>();
   for (const tok of tokens) {
-    if (
-      tok !== "mev-blocker" &&
-      tok !== "public-mempool" &&
-      tok !== "builder-state-stream" &&
-      tok !== "servo"
-    ) {
+    if (!allowedTokens.has(tok)) {
       throw new Error(
-        "SEARCHER_BACKRUN_TRIGGER must be off or a comma-separated subset of mev-blocker, public-mempool, builder-state-stream, servo",
+        `SEARCHER_BACKRUN_TRIGGER must be off or a comma-separated subset of ${[...allowedTokens].join(", ")}`,
       );
     }
     if (seen.has(tok)) {
@@ -142,12 +142,19 @@ export function parseBackrunTriggerConfig(raw: string | undefined): BackrunTrigg
   const builderStateStream = seen.has("builder-state-stream");
   const servo = seen.has("servo");
   const ordered: string[] = [];
-  if (mevBlocker) ordered.push("mev-blocker");
-  if (publicMempool) ordered.push("public-mempool");
-  if (builderStateStream) ordered.push("builder-state-stream");
-  if (servo) ordered.push("servo");
+  for (const spec of registeredSpecs) {
+    if (seen.has(spec.triggerToken) && !ordered.includes(spec.triggerToken)) {
+      ordered.push(spec.triggerToken);
+    }
+  }
   const mode = ordered.join(",") as BackrunTriggerMode;
-  return Object.freeze({ mode, mevBlocker, publicMempool, builderStateStream, servo });
+  return Object.freeze({
+    mode,
+    mevBlocker,
+    publicMempool,
+    builderStateStream,
+    servo,
+  });
 }
 
 function positiveInt(raw: string | undefined, fallback: number): number {
@@ -309,25 +316,31 @@ export function parsePublicMempoolTriggerEnv(input: {
 
 /** Routes evaluated waves strictly to the channel corresponding to the victim's orderflow source. */
 export async function routeBackrunWaveBySource(input: {
-  readonly tx: BackrunPendingTxEvent;
+  readonly tx: Omit<BackrunPendingTxEvent, "source"> & { readonly source: BackrunPendingTxEvent["source"] | (string & {}) };
   readonly wave: BackrunEvaluatedWave;
   readonly mevBlockerExecutor?: Pick<MevBlockerExecutor, "submitEvaluatedWave">;
   readonly servoExecutor?: Pick<ServoExecutor, "submitEvaluatedWave">;
   readonly builderExecutor?: Pick<BuilderBundleExecutor, "submitEvaluatedWave"> &
     Partial<Pick<BuilderBundleExecutor, "enqueueEvaluatedWave">>;
+  readonly executors?: ReadonlyMap<
+    string,
+    { readonly submitEvaluatedWave: (wave: BackrunEvaluatedWave, ...args: any[]) => Promise<unknown> }
+  >;
 }): Promise<void> {
   if (input.tx.source === "mev-blocker") {
-    if (!input.mevBlockerExecutor) {
+    const mevExec = input.mevBlockerExecutor ?? input.executors?.get("mev-blocker");
+    if (!mevExec) {
       throw new Error("MEV Blocker wave produced without MEV Blocker executor");
     }
-    await input.mevBlockerExecutor.submitEvaluatedWave(input.wave);
+    await mevExec.submitEvaluatedWave(input.wave);
     return;
   }
   if (input.tx.source === "servo") {
-    if (!input.servoExecutor) {
+    const servoExec = input.servoExecutor ?? input.executors?.get("servo");
+    if (!servoExec) {
       throw new Error("SERVO wave produced without SERVO executor");
     }
-    await input.servoExecutor.submitEvaluatedWave(input.wave, input.tx.bundleTxHashes);
+    await servoExec.submitEvaluatedWave(input.wave, input.tx.bundleTxHashes);
     return;
   }
   if (input.tx.source === "public-mempool") {
@@ -341,7 +354,7 @@ export async function routeBackrunWaveBySource(input: {
     ) {
       return;
     }
-    const rawTx = input.tx.rawSignedTx ?? serializeBackrunTxToRawHex(input.tx) ?? undefined;
+    const rawTx = (input.tx as BackrunPendingTxEvent).rawSignedTx ?? serializeBackrunTxToRawHex(input.tx as BackrunPendingTxEvent) ?? undefined;
     if (!rawTx) {
       return;
     }
@@ -350,6 +363,32 @@ export async function routeBackrunWaveBySource(input: {
     } else {
       await input.builderExecutor.submitEvaluatedWave(input.wave, rawTx);
     }
+    return;
+  }
+  const src = String(input.tx.source ?? "");
+  const registry = getEffectiveOrderflowSourceRegistry();
+  const registeredSpec =
+    registry[src] ??
+    Object.values(registry).find((spec) => spec.triggerToken === src);
+  if (registeredSpec && registeredSpec.id !== "builder-state-stream") {
+    const extExec =
+      input.executors?.get(src) ??
+      input.executors?.get(registeredSpec.id) ??
+      registeredSpec.adapter ??
+      undefined;
+    if (!extExec || typeof extExec.submitEvaluatedWave !== "function") {
+      throw new Error(`${src} wave produced without registered executor`);
+    }
+    if (
+      input.wave.victimSource !== undefined &&
+      input.wave.victimSource !== src &&
+      input.wave.victimSource !== registeredSpec.id
+    ) {
+      throw new Error(
+        `Cross-source wave routing rejected: tx.source=${src} wave.victimSource=${input.wave.victimSource}`,
+      );
+    }
+    await extExec.submitEvaluatedWave(input.wave, input.tx.bundleTxHashes);
     return;
   }
   throw new Error(`Unsupported live backrun tx source for channel routing: ${input.tx.source}`);
@@ -395,11 +434,23 @@ export async function startPublicMempoolBackrunTrigger(input: {
         })
       : undefined);
 
+  const hasExtensionTriggers =
+    triggerConfig.mode !== "off" &&
+    triggerConfig.mode
+      .split(",")
+      .some(
+        (tok) =>
+          tok !== "mev-blocker" &&
+          tok !== "public-mempool" &&
+          tok !== "builder-state-stream" &&
+          tok !== "servo",
+      );
   if (
     triggerConfig.builderStateStream &&
     !triggerConfig.mevBlocker &&
     !triggerConfig.publicMempool &&
-    !triggerConfig.servo
+    !triggerConfig.servo &&
+    !hasExtensionTriggers
   ) {
     const ssHandle = await startBuilderStateStreamTrigger({
       ...input,
@@ -418,7 +469,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
       },
     };
   }
-  if (triggerConfig.mevBlocker && !triggerConfig.publicMempool && !triggerConfig.servo) {
+  if (triggerConfig.mevBlocker && !triggerConfig.publicMempool && !triggerConfig.servo && !hasExtensionTriggers) {
     let stateStreamHandle: MevBlockerBackrunTrigger | undefined;
     const mevHandle = await startMevBlockerBackrunTrigger({
       ...input,

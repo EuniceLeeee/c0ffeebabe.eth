@@ -2349,7 +2349,12 @@ export function classifyReplaySubmissionSummary(summary: any): ReplaySubmissionE
   let channelRejectedCount = 0;
 
   const bundleRecords: any[] = [];
-  for (const list of [summary?.builderBundles, summary?.recordedBundles, summary?.dryRunBundles]) {
+  for (const list of [
+    summary?.builderBundles,
+    summary?.recordedBundles,
+    summary?.dryRunBundles,
+    summary?.channelRejections,
+  ]) {
     if (Array.isArray(list)) {
       for (const item of list) {
         if (item && typeof item === "object") bundleRecords.push(item);

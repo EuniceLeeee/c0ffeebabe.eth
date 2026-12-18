@@ -10,7 +10,7 @@ import { isCapableSqlSourceTemplateLeg, isEnabledSqlExecutionLeg } from "./sql-e
 import { sqlSelectorModules, type SqlTrialGraphMetadata, type SqlTrialMarket, type SqlLiveMaterializedRoute } from "./sql-edge-live-producer.js";
 import type { SqlStartupPriceTrials } from "./sql-startup-price-sessions.js";
 import type { SqlPriceEdge } from "./sql-edge-price-index.js";
-import { compileSqlTrialLegs } from "./venues/selector-native-sql-trial.js";
+import { compileSqlTrialLegsForPurpose } from "./venues/selector-native-sql-trial.js";
 import { selectorExecutionResourceKey } from "./venues/selector-execution-keys.js";
 import { selectorNativeProgramKey, type SelectorNativeExecutionDefinition } from "./venues/selector-native-definition.js";
 import type { CanonicalSource } from "./venues/adapter-request-program.js";
@@ -216,23 +216,21 @@ export async function prepareSqlSourceStartupInputs(input: {
         ...(boundKey === undefined ? {} : { programKey: boundKey }),
       });
       const result = direct.matches.length === 1
-        ? compileSqlTrialLegs({
+        ? compileSqlTrialLegsForPurpose("quote-probe", {
             definition: d,
             edge,
             source: currentSource,
             executor: input.executor,
             transactionOrigin: input.transactionOrigin,
             sourceIdentity: direct.matches[0]!,
-            purpose: "quote-probe",
             ...(boundKey === undefined ? {} : { programKey: boundKey }),
           })
-        : compileSqlTrialLegs({
+        : compileSqlTrialLegsForPurpose("quote-probe", {
             definition: d,
             edge,
             source: currentSource,
             executor: input.executor,
             transactionOrigin: input.transactionOrigin,
-            purpose: "quote-probe",
             ...(boundKey === undefined ? {} : { programKey: boundKey }),
           });
       if (!result.complete || result.legs.length === 0) return null;
@@ -413,13 +411,12 @@ export async function prepareSqlStartupPriceInputs(input: {
       };
     }
     const d = m.definition;
-    const result = compileSqlTrialLegs({
+    const result = compileSqlTrialLegsForPurpose("quote-probe", {
       definition: d,
       edge,
       source,
       executor: input.executor,
       transactionOrigin: input.transactionOrigin,
-      purpose: "quote-probe",
     });
     let graph: SqlTrialGraphMetadata | undefined, p = policies.get(d);
     if (!p) { p = new Map(selectorExecutionPrograms(d).map(a => [selectorNativeProgramKey(a), a.refreshPolicy === "on-touch" ? "on-touch" : "each-block"])); policies.set(d, p); }

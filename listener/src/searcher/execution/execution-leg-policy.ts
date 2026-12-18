@@ -192,6 +192,71 @@ export function resolveExecutionLegOptimization(input: {
   return resolveExecutionLegOptimizationWithPolicy(EXECUTION_LEG_PURPOSE_POLICY, input);
 }
 
+const PRECOMPUTED_BASE_OPTIMIZATIONS: Readonly<
+  Record<
+    ExecutionLegPurpose,
+    Readonly<{
+      readonly credit: LiveCandidateExecutionOptimization | undefined;
+      readonly nonCredit: LiveCandidateExecutionOptimization | undefined;
+    }>
+  >
+> = Object.freeze({
+  "quote-probe": Object.freeze({
+    credit: resolveExecutionLegOptimizationWithPolicy(EXECUTION_LEG_PURPOSE_POLICY, {
+      purpose: "quote-probe",
+      isCredit: true,
+    }),
+    nonCredit: resolveExecutionLegOptimizationWithPolicy(EXECUTION_LEG_PURPOSE_POLICY, {
+      purpose: "quote-probe",
+      isCredit: false,
+    }),
+  }),
+  "execution-flow": Object.freeze({
+    credit: resolveExecutionLegOptimizationWithPolicy(EXECUTION_LEG_PURPOSE_POLICY, {
+      purpose: "execution-flow",
+      isCredit: true,
+    }),
+    nonCredit: resolveExecutionLegOptimizationWithPolicy(EXECUTION_LEG_PURPOSE_POLICY, {
+      purpose: "execution-flow",
+      isCredit: false,
+    }),
+  }),
+  "acceptance-program-verify": Object.freeze({
+    credit: resolveExecutionLegOptimizationWithPolicy(EXECUTION_LEG_PURPOSE_POLICY, {
+      purpose: "acceptance-program-verify",
+      isCredit: true,
+    }),
+    nonCredit: resolveExecutionLegOptimizationWithPolicy(EXECUTION_LEG_PURPOSE_POLICY, {
+      purpose: "acceptance-program-verify",
+      isCredit: false,
+    }),
+  }),
+});
+
+/**
+ * Internal pre-resolved policy lookup for trusted hot-path compilers and authority issuers (`P01`).
+ * Enforces `assertExecutionLegPurpose` fail-closed while reusing the module-load precomputed
+ * policy table without repeating caller-exemption key enumeration on every leg.
+ */
+export function resolvePrevalidatedExecutionLegOptimization(
+  purpose: ExecutionLegPurpose,
+  isCredit: boolean,
+  foldedStaticCallResults?: ReadonlyMap<string, "reverted" | string>,
+): LiveCandidateExecutionOptimization | undefined {
+  const validPurpose = assertExecutionLegPurpose(purpose);
+  const bucket = PRECOMPUTED_BASE_OPTIMIZATIONS[validPurpose];
+  const base = isCredit ? bucket.credit : bucket.nonCredit;
+  const folded =
+    foldedStaticCallResults && foldedStaticCallResults.size > 0
+      ? foldedStaticCallResults
+      : undefined;
+  if (!folded) return base;
+  return Object.freeze({
+    ...(base ?? {}),
+    foldedStaticCallResults: folded,
+  });
+}
+
 declare const EXECUTION_LEG_BRAND: unique symbol;
 declare const EXECUTION_LEG_SESSION_BRAND: unique symbol;
 declare const QUOTE_PROBE_LEG_SESSION_BRAND: unique symbol;

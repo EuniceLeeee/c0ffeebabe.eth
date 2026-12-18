@@ -234,6 +234,7 @@ function normalizeOrderflowSourceSpec(raw) {
     optionalForStrategies: Object.freeze(
       Array.isArray(raw.optionalForStrategies) ? [...raw.optionalForStrategies] : [],
     ),
+    ...(raw.adapter && typeof raw.adapter === "object" ? { adapter: raw.adapter } : {}),
   });
 }
 

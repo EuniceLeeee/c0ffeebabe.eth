@@ -765,8 +765,8 @@ test("D02: capability fingerprints cover sampler, Gate 3, Claim, SERVO & catalog
   const realCmd = pkg.scripts?.["test:foundation-gates"] ?? "";
 
   const completePassingStdout = [
-    "✔ B02 + T01: sampler isolation and tx-level log merge (12ms)",
-    "✔ A01 + A06: strict proof ownership across 3 entrypoints (10ms)",
+    "✔ B02 + T01 + T02 + T03 + T04: sampler isolation, tx-level log merge, and suppressed audit (12ms)",
+    "✔ A01 + A03 + A04 + A05 + A06: strict proof ownership across 3 entrypoints (10ms)",
     "✔ A02: target completeness reconciliation (8ms)",
     "✔ S01 + S02 + S04: catalog single registration and credentials (9ms)",
     "✔ S03: SERVO & Builder shadow discovery (6ms)",

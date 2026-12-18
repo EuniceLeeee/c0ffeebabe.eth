@@ -55,12 +55,18 @@ export function backrunPolicy(env: NodeJS.ProcessEnv) {
     (env.SEARCHER_PUBLIC_MEMPOOL_TARGET_BLOCK_SPAN ?? env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN) === "2" ? 2 : 1;
   const mevBlockerTargetBlockSpan: 1 | 2 =
     env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN === "1" ? 1 : 2;
+  const rawServoSpan = env.SEARCHER_SERVO_TARGET_BLOCK_SPAN?.trim();
+  if (rawServoSpan !== undefined && rawServoSpan !== "" && rawServoSpan !== "1" && rawServoSpan !== "2") {
+    throw new Error("invalid backrun servo target block span: SEARCHER_SERVO_TARGET_BLOCK_SPAN");
+  }
+  const servoTargetBlockSpan: 1 | 2 = rawServoSpan === "2" ? 2 : 1;
   return Object.freeze({
     bribeBps,
     minNetProfitWei: backrunMinimumNet(env),
     evalBudgetMs,
     publicMempoolTargetBlockSpan,
     mevBlockerTargetBlockSpan,
+    servoTargetBlockSpan,
   });
 }
 
@@ -93,15 +99,17 @@ export function resolveBackrunChannelConfig(input: {
 }): ResolvedBackrunChannelConfig {
   const base = backrunPolicy(input.env);
   const baseSpan: 1 | 2 =
-    input.channel === "state-stream" || input.channel === "servo"
+    input.channel === "state-stream"
       ? 1
-      : input.channel === "mev-blocker"
-        ? base.mevBlockerTargetBlockSpan
-        : base.publicMempoolTargetBlockSpan;
+      : input.channel === "servo"
+        ? base.servoTargetBlockSpan
+        : input.channel === "mev-blocker"
+          ? base.mevBlockerTargetBlockSpan
+          : base.publicMempoolTargetBlockSpan;
 
   let minNetProfitWei = input.recordedMinNetProfitWei ?? base.minNetProfitWei;
   let targetBlockSpan: 1 | 2 =
-    input.channel === "state-stream" || input.channel === "servo"
+    input.channel === "state-stream"
       ? 1
       : (input.recordedTargetBlockSpan ?? baseSpan);
 
@@ -123,8 +131,7 @@ export function resolveBackrunChannelConfig(input: {
     }
     if (
       input.diagnosticOverrides?.targetBlockSpan !== undefined &&
-      input.channel !== "state-stream" &&
-      input.channel !== "servo"
+      input.channel !== "state-stream"
     ) {
       targetBlockSpan = input.diagnosticOverrides.targetBlockSpan;
       diagnosticOverridesApplied.push("targetBlockSpan");

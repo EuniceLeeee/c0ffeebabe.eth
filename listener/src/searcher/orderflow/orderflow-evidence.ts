@@ -261,6 +261,7 @@ export function extractReplayStateStreamEvidenceKeys(input: {
   readonly victimTxToOverride?: string | null;
   readonly pricedPoolAddressesOverride?: readonly string[];
   readonly verifiedStateDiffAddressesOverride?: readonly string[];
+  readonly matchedEdgeIdsOverride?: readonly string[];
 }): ReplayStateStreamEvidenceKeys {
   const rec = input.triageRecord;
   const oracleSels = input.oracleTouchSelectors ?? getProductionOracleTouchSelectors();
@@ -321,6 +322,29 @@ export function extractReplayStateStreamEvidenceKeys(input: {
         if (ADDRESS20_RE.test(addr)) {
           verifiedStateDiffs.add(addr);
         }
+      }
+    }
+  }
+
+  for (const edgeId of input.matchedEdgeIdsOverride ?? []) {
+    if (input.touchBindings?.quarantinedEdgeKeys.has(edgeId)) continue;
+    const edge = input.readyEdgesById?.get(edgeId);
+    if (edge?.selector && oracleSels.has(edge.selector.toLowerCase())) {
+      isPropAmmCandidate = true;
+      if (edge.poolAddress && ADDRESS20_RE.test(edge.poolAddress) && !edge.poolId) {
+        pricedPools.add(edge.poolAddress.toLowerCase());
+      }
+    }
+    if (!input.touchBindings) continue;
+    matchedEdgeCount++;
+    const extras = input.touchBindings.sqlExtraPoolTouches.get(edgeId);
+    if (!extras) continue;
+    for (const touch of extras) {
+      if (!touch.activity?.on.includes("oracle")) continue;
+      const addr = touch.poolAddress.toLowerCase();
+      if (ADDRESS20_RE.test(addr)) {
+        verifiedStateDiffs.add(addr);
+        isPropAmmCandidate = true;
       }
     }
   }
@@ -420,6 +444,7 @@ export function evaluateReplayOrderflowEvidence(input: {
   readonly victimTxToOverride?: string | null;
   readonly pricedPoolAddressesOverride?: readonly string[];
   readonly verifiedStateDiffAddressesOverride?: readonly string[];
+  readonly matchedEdgeIdsOverride?: readonly string[];
   readonly targetBlockOverride?: number | null;
   readonly expectedParentBlockHash?: string | null;
   readonly expectedTargetBlockHash?: string | null;
@@ -432,7 +457,8 @@ export function evaluateReplayOrderflowEvidence(input: {
     !input.victimHashOverride &&
     !input.victimTxToOverride &&
     !(input.pricedPoolAddressesOverride?.length) &&
-    !(input.verifiedStateDiffAddressesOverride?.length)
+    !(input.verifiedStateDiffAddressesOverride?.length) &&
+    !(input.matchedEdgeIdsOverride?.length)
   ) {
     return null;
   }
@@ -450,6 +476,7 @@ export function evaluateReplayOrderflowEvidence(input: {
     victimTxToOverride: effectiveVictimTxTo,
     pricedPoolAddressesOverride: input.pricedPoolAddressesOverride,
     verifiedStateDiffAddressesOverride: input.verifiedStateDiffAddressesOverride,
+    matchedEdgeIdsOverride: input.matchedEdgeIdsOverride,
   });
 
   if (rec?.strategyKind === "BLOCKSCAN" && !input.victimHashOverride) {

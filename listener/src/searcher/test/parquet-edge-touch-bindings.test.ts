@@ -1749,4 +1749,60 @@ test("T03 + T04: Deposit independent offline verification separates Family A (ig
   const injectedDrift = verifyOfflineSuppressedDeposit(1_000_000_000n, 1_050_000_000n);
   assert.equal(injectedDrift.suppressedInLive, true, "T03: offline diagnostic must not mutate Live behavior");
   assert.equal(injectedDrift.missedRefreshDetected, true, "T03: offline check must catch missed refresh when suppressed event changes quote");
+
+  // 3. End-to-end Gate 4.3 `probeSuppressed` audit across same / revert / capacity / missing without disqualifying sibling B
+  const supTx = `0x${"73".repeat(32)}`;
+  const targetObj = {
+    contractAddress: vault,
+    totalPhysicalPools: 4,
+    candidateTxHashes: [supTx],
+    families: [
+      { selector: "0x11111111", totalPhysicalPools: 2, boundEdges: [edgeA], bindingFingerprint: "fp-a" },
+      { selector: "0x22222222", totalPhysicalPools: 2, boundEdges: [edgeB], bindingFingerprint: "fp-b" },
+    ],
+  };
+  const auditRows: Array<[string, string | undefined, string]> = [];
+  for (const after of ["same", "revert", "capacity", "missing"] as const) {
+    const verdicts = await runRule43CausalPrecisionGate({
+      targets: [targetObj],
+      familySemanticDigestBySelector: new Map([
+        ["0x11111111", "sem-a"],
+        ["0x22222222", "sem-b"],
+      ]),
+      resolveCandidateTxs: async () => [supTx],
+      probeTx: async ({ txHash }) => ({
+        validTx: false,
+        txHash,
+        outcomesBySelector: new Map(),
+        skipCategory: "no_indirect_pools",
+        skipCategoryBySelector: new Map([
+          ["0x11111111", "suppressed"],
+          ["0x22222222", "no_indirect_pools"],
+        ]),
+      }),
+      probeSuppressed: async ({ selector, txHash }) => {
+        assert.equal(selector, "0x11111111", "T03: only suppressed Family A enters probeSuppressed");
+        assert.equal(txHash, supTx);
+        const pre = { kind: "quoted" as const, amountOut: 100n, capacity: 200n };
+        return {
+          pre: [pre],
+          post:
+            after === "missing"
+              ? []
+              : [after === "revert" ? { kind: "revert" as const } : { ...pre, capacity: after === "capacity" ? 1n : 200n }],
+        };
+      },
+    });
+    const resA = verdicts.find((v) => v.selector === "0x11111111")!;
+    const resB = verdicts.find((v) => v.selector === "0x22222222")!;
+    assert.notEqual(resB.status, "FAIL", "T03: Family A suppressed failure must never disqualify Family B");
+    if (after === "same") {
+      assert.equal(resA.status, "INCONCLUSIVE", "T03: passing suppressed audit must NOT replace Gate 4.3 waking PASS proof");
+    }
+    auditRows.push([after, resA.suppressedAudit?.status, resA.status]);
+  }
+  assert.deepEqual(
+    auditRows.map((r) => r[1]),
+    ["PASS", "FAIL", "FAIL", "INCONCLUSIVE"],
+  );
 });

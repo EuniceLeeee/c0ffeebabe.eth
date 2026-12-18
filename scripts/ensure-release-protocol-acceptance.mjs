@@ -16,6 +16,7 @@ import {
   readAcceptanceReceipt,
   resolveAcceptanceLayout,
   stampReceiptCapabilityFingerprints,
+  verifyRequiredFoundationGateRun,
 } from './protocol-acceptance-guard.mjs';
 
 const FULL_ACCEPTANCE_REQUIRED_CAPABILITIES = new Set(['compiler', 'pricing', 'touch']);
@@ -124,23 +125,43 @@ async function defaultRunCapabilityChecks({
 }) {
   const targets = recommendedTestTargets.filter((t) => !t.endsWith('protocol-acceptance-test.ts'));
   assert(targets.length > 0, 'capability verification requires >= 1 concrete test target');
+  const listenerDir = join(repoRoot, 'listener');
   const res = spawnSync(
     process.execPath,
     ['--import', tsxLoaderPath, '--test', ...targets],
     {
-      cwd: join(repoRoot, 'listener'),
+      cwd: listenerDir,
       env: { ...environment, SEARCHER_DRY_RUN: '1' },
       encoding: 'utf8',
-      stdio: 'inherit',
+      stdio: ['ignore', 'pipe', 'pipe'],
     },
   );
+  if (res.stdout) process.stdout.write(res.stdout);
+  if (res.stderr) process.stderr.write(res.stderr);
   if (res.error) throw res.error;
   if (res.status !== 0) {
     throw new Error(
       `targeted capability verification failed with code ${res.status} for targets: ${targets.join(', ')}`,
     );
   }
-  return Object.freeze({ passed: true, targets: Object.freeze(targets) });
+  const audit = verifyRequiredFoundationGateRun({
+    foundationScriptCommand: targets.join(' '),
+    listenerDir,
+    exitStatus: res.status,
+    stdout: res.stdout ?? '',
+    stderr: res.stderr ?? '',
+    requiredFiles: targets,
+    requiredAnchors: [],
+  });
+  if (!audit.ok || audit.passedTests < targets.length) {
+    const detail = audit.errors.length > 0
+      ? audit.errors.join('; ')
+      : `passedTests (${audit.passedTests}) < target file count (${targets.length})`;
+    throw new Error(
+      `targeted capability verification incomplete (0 pass or skipped tests forbidden) for targets [${targets.join(', ')}]: ${detail}`,
+    );
+  }
+  return Object.freeze({ passed: true, targets: Object.freeze(targets), passedTests: audit.passedTests });
 }
 
 /**

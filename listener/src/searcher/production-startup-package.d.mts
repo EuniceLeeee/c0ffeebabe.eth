@@ -244,6 +244,9 @@ export interface OrderflowSourceSpec {
   readonly companionShadowLogs: readonly OrderflowSourceCompanionShadowSpec[];
   readonly requiredForStrategies: readonly string[];
   readonly optionalForStrategies: readonly string[];
+  readonly adapter?: {
+    readonly submitEvaluatedWave: (...args: any[]) => Promise<unknown>;
+  } | null;
 }
 
 export declare const PRODUCTION_ORDERFLOW_SOURCE_REGISTRY: Readonly<

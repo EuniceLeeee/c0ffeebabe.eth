@@ -21,7 +21,9 @@ import type {
   ShadowWinnerSelection,
 } from "./competitor-triage.js";
 import type {
+  HistoricalStateStreamReplayBundle,
   LiveRunVictimMode,
+  LoadedLiveRunStateStreamFrames,
   LoadedLiveRunVictims,
   StateStreamShadowClue,
 } from "./live-run-victim-selector.js";
@@ -544,6 +546,7 @@ export type CompetitorCoreVerdict =
   | "GAP_UNCAPTURED_NON_SWAP_LEG"
   | "GAP_NO_PROTOCOL_LEGS"
   | "POSITIVE_EV_CAPTURED"
+  | "POSITIVE_EV_CANDIDATE_ONLY"
   | "SIM_POSITIVE_EV_GATED"
   | "GAP_ENUM_OR_SOLVER"
   | "ALL_COVERED_TRIAGE_ONLY"
@@ -572,6 +575,7 @@ export type DualColumnOrderflowVerdict =
   | "OBSERVED_BLOCKED_BY_ROUTE_GAP"
   | "OBSERVED_NOT_REPLAYED"
   | "OBSERVED_POSITIVE_EV"
+  | "OBSERVED_CANDIDATE_ONLY"
   | "OBSERVED_SIM_POSITIVE_EV_GATED"
   | "OBSERVED_MISSING_IN_BLOCK_PREDECESSOR"
   | "OBSERVED_NO_PROFIT";
@@ -581,7 +585,9 @@ export interface DualColumnObservedReplaySummary {
   readonly mode: "top-of-block-shared" | "pure-observed-victim" | "not-triggered";
   readonly outcome: string | null;
   readonly bestSimGrossWei: string | null;
+  readonly bestProductionNetEvWei?: string | null;
   readonly bestSubmittedNetEvWei: string | null;
+  readonly submissionStage?: ReplaySubmissionStage | null;
   readonly simPositiveCount: number;
   readonly replayRunDir: string | null;
   readonly error: string | null;
@@ -635,6 +641,12 @@ export function resolveDualColumnOrderflowVerdict(input: {
       if (BigInt(input.observedReplay.bestSubmittedNetEvWei ?? "0") > 0n) {
         return "OBSERVED_POSITIVE_EV";
       }
+      if (
+        input.observedReplay.submissionStage === "candidate_only" &&
+        BigInt(input.observedReplay.bestProductionNetEvWei ?? "0") > 0n
+      ) {
+        return "OBSERVED_CANDIDATE_ONLY";
+      }
       if (BigInt(input.observedReplay.bestSimGrossWei ?? "0") > 0n) {
         return "OBSERVED_SIM_POSITIVE_EV_GATED";
       }
@@ -661,6 +673,7 @@ export interface CompetitorGapDetail extends CompetitorTriageRecord {
   readonly replayError: string | null;
   readonly actualPrefixReplay: ReplayExecutionSummary | null;
   readonly liveObservedReplay: DualColumnObservedReplaySummary | null;
+  readonly stateStreamReplays?: readonly StateStreamBatchReplaySummary[];
 }
 
 export interface ShadowCompetitorGapDetail {
@@ -733,6 +746,7 @@ export interface ShadowCompetitorGapDetail {
   readonly orderflowVisibility: ReplayOrderflowVisibilitySummary | null;
   readonly actualPrefixReplay: ReplayExecutionSummary | null;
   readonly liveObservedReplay: DualColumnObservedReplaySummary | null;
+  readonly stateStreamReplays?: readonly StateStreamBatchReplaySummary[];
 }
 
 const HELP_TEXT = [
@@ -790,6 +804,8 @@ const HELP_TEXT = [
   "  --no-auto-build-ready       Do not auto-build missing 7,200-block Ready packages from GCS Parquet.",
   "  --allow-stale-ready         Fall back to closest pool Ready when txBlock is outside GCS Parquet bounds.",
   "  --max-replays <N>           Cap on number of unique replay groups executed in Stage 3.",
+  "  --state-stream-frames-file <FILE> Explicit recorded state-stream-frames.jsonl for batch State-Stream replay.",
+  "  --no-state-stream-replay    Disable automatic default State-Stream frame replay in --live-run / batch modes.",
   "  --out-dir <DIR>             Batch output root (default <repoRoot>/replay/runs/batch-<runId>).",
   "",
   "Shared Live / Runtime Options:",
@@ -1366,7 +1382,279 @@ export interface ReplayExecutionSummary {
   readonly bestSubmittedNetEvWei: string;
   readonly simPositiveCount: number;
   readonly canonicalWarmStateDir: string | null;
+  readonly stateStreamReplay?: StateStreamBatchReplaySummary | null;
   readonly error: string | null;
+}
+
+export interface StateStreamBatchReplaySummary {
+  readonly targetBlock: number;
+  readonly streamName: string;
+  readonly replayRunDir: string;
+  readonly replayable: boolean;
+  readonly refusalReason: string | null;
+  readonly framesInput: number;
+  readonly framesEvaluated: number;
+  readonly wavesDispatched: number;
+  readonly loweredWaveCount: number;
+  readonly loweredWaveRate: number | null;
+  readonly withinBudgetWaveCount: number;
+  readonly evalTimeoutMs: number;
+  readonly maxWaveEvalMs: number;
+  readonly bestGrossWei: string;
+  readonly bestBidWei: string;
+  readonly bestNetWei: string;
+  readonly bestGasUsed: string;
+  readonly bestLoweredMode: string | null;
+  readonly wallElapsedMs: number;
+  readonly error: string | null;
+}
+
+export interface StateStreamBatchReplayAggregate {
+  readonly enabled: boolean;
+  readonly framesAvailable: boolean;
+  readonly sourceRunId: string | null;
+  readonly sourcePath: string | null;
+  readonly truncated: boolean;
+  readonly bundlesRecorded: number;
+  readonly bundlesSelected: number;
+  readonly bundlesExecuted: number;
+  readonly bundlesReplayable: number;
+  readonly totalFramesInput: number;
+  readonly totalFramesEvaluated: number;
+  readonly totalWavesDispatched: number;
+  readonly totalLoweredWaves: number;
+  readonly loweredWaveRate: number | null;
+  readonly totalWithinBudgetWaves: number;
+  readonly withinBudgetWaveRate: number | null;
+  readonly maxWaveEvalMs: number;
+  readonly bestGrossWei: string;
+  readonly bestGrossEth: string;
+  readonly bestBidWei: string;
+  readonly bestBidEth: string;
+  readonly bestNetWei: string;
+  readonly bestNetEth: string;
+}
+
+/**
+ * Parse `logs/state-stream-replay-summary.json` emitted by single-block
+ * `--state-stream-replay-file` execution into a compact batch metrics summary.
+ */
+export function parseStateStreamReplaySummary(
+  summary: any,
+  replayRunDir: string,
+  fallback?: { readonly targetBlock?: number; readonly streamName?: string },
+): StateStreamBatchReplaySummary {
+  const targetBlock =
+    typeof summary?.targetBlock === "number" && Number.isSafeInteger(summary.targetBlock)
+      ? summary.targetBlock
+      : (fallback?.targetBlock ?? 0);
+  const streamName =
+    typeof summary?.streamName === "string" && summary.streamName.trim()
+      ? summary.streamName.trim()
+      : (fallback?.streamName ?? "bombora");
+  const evalTimeoutMs =
+    typeof summary?.effectivePolicy?.evalTimeoutMs === "number" && Number.isFinite(summary.effectivePolicy.evalTimeoutMs)
+      ? summary.effectivePolicy.evalTimeoutMs
+      : 280;
+  const rawWaves: readonly any[] = Array.isArray(summary?.waves) ? summary.waves : [];
+  const wavesDispatched =
+    typeof summary?.wavesDispatched === "number" && Number.isSafeInteger(summary.wavesDispatched)
+      ? summary.wavesDispatched
+      : rawWaves.length;
+
+  let loweredFromWaves = 0;
+  let withinBudgetWaveCount = 0;
+  let maxEvalFromWaves = 0;
+  let bestBidFromWaves = 0n;
+  let bestGasFromWaves = 0n;
+  let bestLoweredFromWaves: string | null = null;
+  let hasWave = false;
+
+  for (const w of rawWaves) {
+    const lm = typeof w?.loweredMode === "string" && w.loweredMode.length > 0 ? w.loweredMode : null;
+    if (lm !== null) loweredFromWaves++;
+    const em = typeof w?.evalMs === "number" && Number.isFinite(w.evalMs) ? w.evalMs : null;
+    if (em !== null) {
+      if (em <= evalTimeoutMs) withinBudgetWaveCount++;
+      if (em > maxEvalFromWaves) maxEvalFromWaves = em;
+    }
+    const bid = parseSafeBigIntField(w?.coinbaseBidWei);
+    const gas = parseSafeBigIntField(w?.gasUsed);
+    if (
+      !hasWave ||
+      bid > bestBidFromWaves ||
+      (bid === bestBidFromWaves &&
+        ((lm !== null && bestLoweredFromWaves === null) ||
+          (gas > 0n && (bestGasFromWaves === 0n || gas < bestGasFromWaves))))
+    ) {
+      hasWave = true;
+      bestBidFromWaves = bid;
+      bestGasFromWaves = gas;
+      bestLoweredFromWaves = lm;
+    }
+  }
+
+  const loweredWaveCount =
+    typeof summary?.loweredWaveCount === "number" && Number.isSafeInteger(summary.loweredWaveCount)
+      ? summary.loweredWaveCount
+      : loweredFromWaves;
+  const maxWaveEvalMs =
+    typeof summary?.maxWaveEvalMs === "number" && Number.isFinite(summary.maxWaveEvalMs)
+      ? summary.maxWaveEvalMs
+      : Math.round(maxEvalFromWaves * 10) / 10;
+  const bestGrossWei = parseSafeBigIntField(summary?.bestGrossWei).toString();
+  const bestNetWei = parseSafeBigIntField(summary?.bestNetWei).toString();
+  const bestBidWei =
+    summary?.bestBidWei !== undefined
+      ? parseSafeBigIntField(summary.bestBidWei).toString()
+      : bestBidFromWaves.toString();
+  const bestGasUsed =
+    summary?.bestGasUsed !== undefined
+      ? parseSafeBigIntField(summary.bestGasUsed).toString()
+      : bestGasFromWaves.toString();
+  const bestLoweredMode =
+    typeof summary?.bestLoweredMode === "string" && summary.bestLoweredMode.length > 0
+      ? summary.bestLoweredMode
+      : bestLoweredFromWaves;
+
+  return Object.freeze({
+    targetBlock,
+    streamName,
+    replayRunDir,
+    replayable: Boolean(summary?.replayable),
+    refusalReason: typeof summary?.refusalReason === "string" ? summary.refusalReason : null,
+    framesInput: Number(summary?.framesInput ?? 0),
+    framesEvaluated: Number(summary?.framesEvaluated ?? 0),
+    wavesDispatched,
+    loweredWaveCount,
+    loweredWaveRate: wavesDispatched > 0 ? Math.round((loweredWaveCount / wavesDispatched) * 1000) / 1000 : null,
+    withinBudgetWaveCount,
+    evalTimeoutMs,
+    maxWaveEvalMs,
+    bestGrossWei,
+    bestBidWei,
+    bestNetWei,
+    bestGasUsed,
+    bestLoweredMode,
+    wallElapsedMs: Number(summary?.wallElapsedMs ?? 0),
+    error: null,
+  });
+}
+
+/**
+ * Selects which recorded live State-Stream bundles `--live-run` should replay automatically:
+ *   1. Explicit `--from-block`/`--to-block` or explicit `--state-stream-frames-file`: all matching bundles.
+ *   2. Otherwise, bundles on blocks that had live `state-stream-shadow.jsonl` waves OR `SEEN_STATE_STREAM` victims.
+ *   3. If a live run recorded frames but dispatched 0 waves, falls back to the first `fallbackMaxBlocks`
+ *      recorded blocks so post-run replay still evaluates recorded frames against workspace changes.
+ */
+export function selectLiveRunStateStreamReplayBundles(input: {
+  readonly loaded: LoadedLiveRunStateStreamFrames;
+  readonly shadowClues: readonly StateStreamShadowClue[];
+  readonly seenStateStreamBlocks?: ReadonlySet<number>;
+  readonly explicitBlockFilter?: boolean;
+  readonly explicitFramesFile?: boolean;
+  readonly fallbackMaxBlocks?: number;
+}): readonly HistoricalStateStreamReplayBundle[] {
+  if (!input.loaded.available || input.loaded.bundles.length === 0) {
+    return Object.freeze([]);
+  }
+  if (input.explicitBlockFilter || input.explicitFramesFile) {
+    return input.loaded.bundles;
+  }
+  const priorityBlocks = new Set<number>();
+  for (const clue of input.shadowClues) {
+    if (Number.isSafeInteger(clue.targetBlock) && clue.targetBlock >= 1) {
+      priorityBlocks.add(clue.targetBlock);
+    }
+  }
+  if (input.seenStateStreamBlocks) {
+    for (const blk of input.seenStateStreamBlocks) {
+      if (Number.isSafeInteger(blk) && blk >= 1) priorityBlocks.add(blk);
+    }
+  }
+  if (priorityBlocks.size > 0) {
+    const matched = input.loaded.bundles.filter((b) => priorityBlocks.has(b.parentBlock + 1));
+    if (matched.length > 0) return Object.freeze(matched);
+  }
+  const maxBlocks = Math.max(1, Math.floor(input.fallbackMaxBlocks ?? 20));
+  const keptBlocks = new Set<number>();
+  const out: HistoricalStateStreamReplayBundle[] = [];
+  for (const b of input.loaded.bundles) {
+    const blk = b.parentBlock + 1;
+    if (!keptBlocks.has(blk)) {
+      if (keptBlocks.size >= maxBlocks) continue;
+      keptBlocks.add(blk);
+    }
+    out.push(b);
+  }
+  return Object.freeze(out);
+}
+
+export function summarizeStateStreamBatchReplays(input: {
+  readonly enabled: boolean;
+  readonly loaded: LoadedLiveRunStateStreamFrames | null;
+  readonly selectedCount: number;
+  readonly results: readonly StateStreamBatchReplaySummary[];
+}): StateStreamBatchReplayAggregate {
+  let bundlesReplayable = 0;
+  let totalFramesInput = 0;
+  let totalFramesEvaluated = 0;
+  let totalWavesDispatched = 0;
+  let totalLoweredWaves = 0;
+  let totalWithinBudgetWaves = 0;
+  let maxWaveEvalMs = 0;
+  let bestGrossWei = 0n;
+  let bestBidWei = 0n;
+  let bestNetWei = 0n;
+
+  for (const r of input.results) {
+    if (r.replayable) bundlesReplayable++;
+    totalFramesInput += r.framesInput;
+    totalFramesEvaluated += r.framesEvaluated;
+    totalWavesDispatched += r.wavesDispatched;
+    totalLoweredWaves += r.loweredWaveCount;
+    totalWithinBudgetWaves += r.withinBudgetWaveCount;
+    if (r.maxWaveEvalMs > maxWaveEvalMs) maxWaveEvalMs = r.maxWaveEvalMs;
+    const g = parseSafeBigIntField(r.bestGrossWei);
+    const b = parseSafeBigIntField(r.bestBidWei);
+    const n = parseSafeBigIntField(r.bestNetWei);
+    if (g > bestGrossWei) bestGrossWei = g;
+    if (b > bestBidWei) bestBidWei = b;
+    if (n > bestNetWei) bestNetWei = n;
+  }
+
+  return Object.freeze({
+    enabled: input.enabled,
+    framesAvailable: Boolean(input.loaded?.available),
+    sourceRunId: input.loaded?.sourceRunId ?? null,
+    sourcePath: input.loaded?.sourcePath ?? null,
+    truncated: Boolean(input.loaded?.truncated),
+    bundlesRecorded: input.loaded?.bundles.length ?? 0,
+    bundlesSelected: input.selectedCount,
+    bundlesExecuted: input.results.length,
+    bundlesReplayable,
+    totalFramesInput,
+    totalFramesEvaluated,
+    totalWavesDispatched,
+    totalLoweredWaves,
+    loweredWaveRate:
+      totalWavesDispatched > 0
+        ? Math.round((totalLoweredWaves / totalWavesDispatched) * 1000) / 1000
+        : null,
+    totalWithinBudgetWaves,
+    withinBudgetWaveRate:
+      totalWavesDispatched > 0
+        ? Math.round((totalWithinBudgetWaves / totalWavesDispatched) * 1000) / 1000
+        : null,
+    maxWaveEvalMs,
+    bestGrossWei: bestGrossWei.toString(),
+    bestGrossEth: formatEth(bestGrossWei.toString()),
+    bestBidWei: bestBidWei.toString(),
+    bestBidEth: formatEth(bestBidWei.toString()),
+    bestNetWei: bestNetWei.toString(),
+    bestNetEth: formatEth(bestNetWei.toString()),
+  });
 }
 
 /**
@@ -1542,6 +1830,11 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       : parseSafeBlock(addressToBlockRaw, "--address-to-block", 1);
 
   const noReplay = Boolean(values["no-replay"] || values["analyze-only"] || values["triage-only"]);
+  const noStateStreamReplay = values["no-state-stream-replay"] === true;
+  const stateStreamFramesFile =
+    typeof values["state-stream-frames-file"] === "string" && values["state-stream-frames-file"].trim().length > 0
+      ? resolve(values["state-stream-frames-file"])
+      : undefined;
   const strictCutoff = values["strict-cutoff"] === true;
   const noAutoBuildReady = values["no-auto-build-ready"] === true;
   const allowStaleReady = values["allow-stale-ready"] === true;
@@ -1705,8 +1998,11 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       selectBestLiveReadyEpoch,
     },
     {
+      findRecordedStateStreamBundlesForBlocks,
       loadLiveRunOrderflowIndex,
       loadLiveRunVictimGroups,
+      readStateStreamReplayBundlesForRun,
+      readStateStreamReplayBundlesFromFile,
       readStateStreamShadowCluesForRun,
       stageLiveRunReadyInput,
     },
@@ -2285,7 +2581,9 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           mode: "top-of-block-shared",
           outcome: input.actualReplay.outcome,
           bestSimGrossWei: input.actualReplay.bestSimGrossWei,
+          bestProductionNetEvWei: input.actualReplay.bestProductionNetEvWei ?? null,
           bestSubmittedNetEvWei: input.actualReplay.bestSubmittedNetEvWei,
+          submissionStage: input.actualReplay.submissionStage ?? null,
           simPositiveCount: input.actualReplay.simPositiveCount,
           replayRunDir: input.actualReplay.replayRunDir,
           error: input.actualReplay.error,
@@ -2297,7 +2595,9 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           mode: "pure-observed-victim",
           outcome: input.pureObservedReplay.outcome,
           bestSimGrossWei: input.pureObservedReplay.bestSimGrossWei,
+          bestProductionNetEvWei: input.pureObservedReplay.bestProductionNetEvWei ?? null,
           bestSubmittedNetEvWei: input.pureObservedReplay.bestSubmittedNetEvWei,
+          submissionStage: input.pureObservedReplay.submissionStage ?? null,
           simPositiveCount: input.pureObservedReplay.simPositiveCount,
           replayRunDir: input.pureObservedReplay.replayRunDir,
           error: input.pureObservedReplay.error,
@@ -2322,10 +2622,23 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       readonly prefixThroughIndex: number | null;
       readonly prefixTxIndices: readonly number[] | null;
       readonly backrunVictimTx: string | null;
+      readonly stateStreamReplayFile?: string | null;
+      readonly stateStreamStreamName?: string | null;
       readonly ignoreBlockPrefix?: boolean;
       readonly anchorBlock: number;
       readonly readyPkg: ReadyPoolEntry;
     }
+
+    const materializeStateStreamBundleFile = async (
+      bundle: HistoricalStateStreamReplayBundle,
+    ): Promise<string> => {
+      const bundleDir = join(outDir, "state-stream-bundles");
+      await mkdir(bundleDir, { recursive: true, mode: 0o700 });
+      const safeStream = bundle.streamName.replace(/[^a-zA-Z0-9._-]/g, "_");
+      const filePath = join(bundleDir, `b${bundle.parentBlock + 1}-${safeStream}.json`);
+      await writeFile(filePath, JSON.stringify(bundle, null, 2) + "\n", { mode: 0o600 });
+      return filePath;
+    };
 
     const executeBatchReplayGroups = async (
       sortedGroups: readonly BatchReplayGroup[],
@@ -2336,16 +2649,21 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       let replaysExecuted = 0;
       const replayCliPath = fileURLToPath(import.meta.url);
 
-      // A finite --max-replays must spend its budget on primary groups first.
-      for (const grp of [...sortedGroups].sort((a, b) => Number(!!a.ignoreBlockPrefix) - Number(!!b.ignoreBlockPrefix))) {
+      // A finite --max-replays must spend its budget on primary groups first,
+      // then State-Stream frame replays, then diagnostic pure-observed repeats.
+      const groupPriority = (g: BatchReplayGroup): number =>
+        g.ignoreBlockPrefix ? 2 : g.stateStreamReplayFile ? 1 : 0;
+      for (const grp of [...sortedGroups].sort((a, b) => groupPriority(a) - groupPriority(b))) {
         if (replaysExecuted >= maxReplays) break;
         replaysExecuted++;
 
-        const sliceTag = grp.backrunVictimTx
-          ? `${grp.ignoreBlockPrefix ? "bvpure" : "bv"}-${grp.backrunVictimTx.slice(2, 10)}-g${replaysExecuted}`
-          : grp.prefixTxIndices && grp.prefixTxIndices.length > 0
-            ? `s${grp.prefixTxIndices.length}-${grp.prefixTxIndices[grp.prefixTxIndices.length - 1]}-g${replaysExecuted}`
-            : `p${grp.prefixThroughIndex ?? "top"}-g${replaysExecuted}`;
+        const sliceTag = grp.stateStreamReplayFile
+          ? `ss-${(grp.stateStreamStreamName ?? "stream").replace(/[^a-zA-Z0-9._-]/g, "_")}-g${replaysExecuted}`
+          : grp.backrunVictimTx
+            ? `${grp.ignoreBlockPrefix ? "bvpure" : "bv"}-${grp.backrunVictimTx.slice(2, 10)}-g${replaysExecuted}`
+            : grp.prefixTxIndices && grp.prefixTxIndices.length > 0
+              ? `s${grp.prefixTxIndices.length}-${grp.prefixTxIndices[grp.prefixTxIndices.length - 1]}-g${replaysExecuted}`
+              : `p${grp.prefixThroughIndex ?? "top"}-g${replaysExecuted}`;
         const replayRunDir = join(outDir, "replays", `b${grp.targetBlock}-${sliceTag}`);
         console.log(
           `[searcher/replay-live] replay group=${grp.groupKey} anchor=${grp.anchorBlock} ready=${grp.readyPkg.fromBlock}..${grp.readyPkg.toBlock} strictCutoff=${strictCutoff} sharedLiveState=${!noSharedLiveState && !grp.readyPkg.seedStateDir}`,
@@ -2385,7 +2703,9 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
             batchCodeRoot.sourceMode,
             ...(batchCodeRoot.releaseDir ? ["--release-dir", batchCodeRoot.releaseDir] : []),
           ];
-          if (grp.backrunVictimTx !== null) {
+          if (grp.stateStreamReplayFile) {
+            attemptArgs.push("--state-stream-replay-file", grp.stateStreamReplayFile);
+          } else if (grp.backrunVictimTx !== null) {
             attemptArgs.push("--backrun-victim-tx", grp.backrunVictimTx);
             if (grp.ignoreBlockPrefix) {
               attemptArgs.push("--backrun-ignore-block-prefix");
@@ -2433,8 +2753,38 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
             attemptArgs,
             childEnv,
             rpcUrl,
-            grp.backrunVictimTx ? `Backrun replay ${grp.groupKey}` : `DryRun replay ${grp.groupKey}`,
+            grp.stateStreamReplayFile
+              ? `State-Stream replay ${grp.groupKey}`
+              : grp.backrunVictimTx
+                ? `Backrun replay ${grp.groupKey}`
+                : `DryRun replay ${grp.groupKey}`,
           );
+          if (grp.stateStreamReplayFile) {
+            const summaryPath = join(attemptRunDir, "logs", "state-stream-replay-summary.json");
+            assert(existsSync(summaryPath), `State-Stream replay finished without summary file: ${summaryPath}`);
+            const summary = JSON.parse(readFileSync(summaryPath, "utf8"));
+            const ss = parseStateStreamReplaySummary(summary, attemptRunDir, {
+              targetBlock: grp.targetBlock,
+              streamName: grp.stateStreamStreamName ?? undefined,
+            });
+            const defaultWarmState = join(attemptRunDir, "state");
+            return {
+              replayRunDir: attemptRunDir,
+              outcome: ss.replayable
+                ? ss.wavesDispatched > 0
+                  ? "profitable_opportunity"
+                  : "no_wave_dispatched"
+                : (ss.refusalReason ?? "not_replayable"),
+              bestSimGrossWei: ss.bestGrossWei,
+              bestSubmittedNetEvWei: ss.bestNetWei,
+              simPositiveCount: ss.wavesDispatched,
+              canonicalWarmStateDir: existsSync(join(defaultWarmState, "continuation", "current.bin"))
+                ? defaultWarmState
+                : null,
+              stateStreamReplay: ss,
+              error: ss.error,
+            };
+          }
           if (grp.backrunVictimTx !== null) {
             const summaryPath = join(attemptRunDir, "logs", "backrun-replay-summary.json");
             assert(existsSync(summaryPath), `Backrun replay finished without summary file: ${summaryPath}`);
@@ -2521,6 +2871,32 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
             bestSubmittedNetEvWei: "0",
             simPositiveCount: 0,
             canonicalWarmStateDir: null,
+            ...(grp.stateStreamReplayFile
+              ? {
+                  stateStreamReplay: Object.freeze({
+                    targetBlock: grp.targetBlock,
+                    streamName: grp.stateStreamStreamName ?? "bombora",
+                    replayRunDir,
+                    replayable: false,
+                    refusalReason: "replay_failed",
+                    framesInput: 0,
+                    framesEvaluated: 0,
+                    wavesDispatched: 0,
+                    loweredWaveCount: 0,
+                    loweredWaveRate: null,
+                    withinBudgetWaveCount: 0,
+                    evalTimeoutMs: 280,
+                    maxWaveEvalMs: 0,
+                    bestGrossWei: "0",
+                    bestBidWei: "0",
+                    bestNetWei: "0",
+                    bestGasUsed: "0",
+                    bestLoweredMode: null,
+                    wallElapsedMs: 0,
+                    error: safeMsg,
+                  }),
+                }
+              : {}),
             error: safeMsg,
           });
         }
@@ -2548,6 +2924,11 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           coreVerdict = "NO_IMPACTED_POOLS";
         } else if (BigInt(rep.bestSubmittedNetEvWei) > 0n) {
           coreVerdict = "POSITIVE_EV_CAPTURED";
+        } else if (
+          rep.submissionStage === "candidate_only" &&
+          BigInt(rep.bestProductionNetEvWei ?? "0") > 0n
+        ) {
+          coreVerdict = "POSITIVE_EV_CANDIDATE_ONLY";
         } else if (BigInt(rep.bestSimGrossWei) > 0n) {
           coreVerdict = "SIM_POSITIVE_EV_GATED";
         } else {
@@ -2629,6 +3010,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       let resolvedShadowPath: string | null = null;
       let liveRunLoaded: LoadedLiveRunVictims | null = null;
       let liveRunStateStreamShadowClues: readonly StateStreamShadowClue[] = [];
+      let liveRunStateStreamFrames: LoadedLiveRunStateStreamFrames | null = null;
       let shadowGroups: ShadowSubmissionGroup[];
 
       if (liveRunSpec !== undefined) {
@@ -2643,6 +3025,18 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           includeFilteredDrops,
         });
         liveRunStateStreamShadowClues = readStateStreamShadowCluesForRun(liveRunLoaded.runInfo);
+        if (!noStateStreamReplay) {
+          liveRunStateStreamFrames =
+            stateStreamFramesFile !== undefined
+              ? readStateStreamReplayBundlesFromFile(stateStreamFramesFile, {
+                  fromBlock: liveFromBlock,
+                  toBlock: liveToBlock,
+                })
+              : readStateStreamReplayBundlesForRun(liveRunLoaded.runInfo, {
+                  fromBlock: liveFromBlock,
+                  toBlock: liveToBlock,
+                });
+        }
         shadowGroups = [...liveRunLoaded.groups];
         console.log(
           `[searcher/replay-live] phase=live-run-loaded runId=${liveRunLoaded.runInfo.runId} ` +
@@ -2651,7 +3045,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
             `blockWindow=${liveRunLoaded.effectiveFromBlock ?? "-"}..${liveRunLoaded.effectiveToBlock ?? "-"} ` +
             `shadowFiles=${liveRunLoaded.stats.shadowFilesRead.join(",") || "none"} ` +
             `bundled=${liveRunLoaded.stats.bundledVictims} seenOnly=${liveRunLoaded.stats.seenOnlyVictims} ` +
-            `stateStreamShadowClues=${liveRunStateStreamShadowClues.length} total=${shadowGroups.length}`,
+            `stateStreamShadowClues=${liveRunStateStreamShadowClues.length} ` +
+            `stateStreamFrameBundles=${liveRunStateStreamFrames?.bundles.length ?? 0} total=${shadowGroups.length}`,
         );
       } else {
         resolvedShadowPath = resolve(shadowLogFile!);
@@ -2660,6 +3055,12 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           resolvedShadowPath,
           limitExplicit ? limit : undefined,
         );
+        if (!noStateStreamReplay && stateStreamFramesFile !== undefined) {
+          liveRunStateStreamFrames = readStateStreamReplayBundlesFromFile(stateStreamFramesFile, {
+            fromBlock: liveFromBlock,
+            toBlock: liveToBlock,
+          });
+        }
       }
 
       const victimReceipts: Array<any | null> = new Array(shadowGroups.length);
@@ -2744,18 +3145,35 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         }
       }
 
+      const initialSelectedStateStreamBundles =
+        !noReplay && !noStateStreamReplay && liveRunStateStreamFrames
+          ? selectLiveRunStateStreamReplayBundles({
+              loaded: liveRunStateStreamFrames,
+              shadowClues: liveRunStateStreamShadowClues,
+              explicitBlockFilter: liveFromBlock !== undefined || liveToBlock !== undefined,
+              explicitFramesFile: stateStreamFramesFile !== undefined,
+            })
+          : [];
+      const stateStreamInitialBlocks = [
+        ...new Set(initialSelectedStateStreamBundles.map((b) => b.parentBlock + 1)),
+      ];
+
       console.log(
         `[searcher/replay-live] phase=shadow-fetched victims=${shadowGroups.length} mined=${minedVictimBlocks.length} ` +
+          `stateStreamBlocks=${stateStreamInitialBlocks.length} ` +
           `victimRange=${minVictimBlk ?? "-"}..${maxVictimBlk ?? "-"} ` +
           `initialPool=${readyPool.map((p) => `${p.fromBlock}..${p.toBlock}`).join(",") || "none"} ` +
           `parquetBounds=${parquetBounds ? `${parquetBounds.fromBlock}..${parquetBounds.toBlock}` : "unavailable"} ` +
           `mode=${strictCutoff ? "strict-cutoff" : "forward-causal"} noReplay=${noReplay}`,
       );
 
-      const plannedWindows = await ensureReadyPoolWindowsForBlocks(minedVictimBlocks, {
-        isBackrunOnly: true,
-        fallbackReadyPkg: liveRunStagedReady?.pkg ?? null,
-      });
+      const plannedWindows = await ensureReadyPoolWindowsForBlocks(
+        [...minedVictimBlocks, ...stateStreamInitialBlocks],
+        {
+          isBackrunOnly: true,
+          fallbackReadyPkg: liveRunStagedReady?.pkg ?? null,
+        },
+      );
       const victimReadyResolutions: Array<{
         readonly status: TxReadyResolutionStatus;
         readonly pkg: ReadyPoolEntry | null;
@@ -2933,6 +3351,68 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         }
       }
 
+      const seenStateStreamVictimBlocks = new Set<number>();
+      for (let i = 0; i < shadowGroups.length; i++) {
+        const grp = shadowGroups[i]!;
+        const s0 = stage0Results[i]!;
+        const selection = winnerSelections[i]!;
+        const resolvedReady = victimReadyResolutions[i];
+        if (s0.victimBlockNumber !== null && liveRunStateStreamFrames?.bundlesByBlock.has(s0.victimBlockNumber)) {
+          const vis = evaluateOrderflowVisibility(
+            selection.winnerRecord,
+            resolvedReady?.pkg,
+            grp.victimTxHash,
+            s0.victimBlockNumber,
+          );
+          if (vis?.status === "SEEN_STATE_STREAM") {
+            seenStateStreamVictimBlocks.add(s0.victimBlockNumber);
+          }
+        }
+      }
+
+      const selectedStateStreamBundles =
+        !noReplay && !noStateStreamReplay && liveRunStateStreamFrames
+          ? selectLiveRunStateStreamReplayBundles({
+              loaded: liveRunStateStreamFrames,
+              shadowClues: liveRunStateStreamShadowClues,
+              seenStateStreamBlocks: seenStateStreamVictimBlocks,
+              explicitBlockFilter: liveFromBlock !== undefined || liveToBlock !== undefined,
+              explicitFramesFile: stateStreamFramesFile !== undefined,
+            })
+          : [];
+      if (selectedStateStreamBundles.length > 0) {
+        const ssReadyByBlock = new Map<number, ReadyPoolEntry | null>();
+        for (const bundle of selectedStateStreamBundles) {
+          const targetBlock = bundle.parentBlock + 1;
+          let pkg = ssReadyByBlock.get(targetBlock);
+          if (pkg === undefined) {
+            const resolved = await resolveReadyForTx(targetBlock);
+            pkg =
+              resolved.status === "COVERED" || resolved.status === "STALE_FALLBACK"
+                ? resolved.pkg
+                : null;
+            ssReadyByBlock.set(targetBlock, pkg);
+          }
+          if (!pkg) continue;
+          const groupKey = `${targetBlock}:state-stream:${bundle.streamName}`;
+          const mapKey = `${resolve(pkg.readyDir)}::${groupKey}`;
+          if (replayGroupsMap.has(mapKey)) continue;
+          const bundleFilePath = await materializeStateStreamBundleFile(bundle);
+          replayGroupsMap.set(mapKey, {
+            key: mapKey,
+            groupKey,
+            targetBlock,
+            prefixThroughIndex: null,
+            prefixTxIndices: null,
+            backrunVictimTx: null,
+            stateStreamReplayFile: bundleFilePath,
+            stateStreamStreamName: bundle.streamName,
+            anchorBlock: targetBlock - 1,
+            readyPkg: pkg,
+          });
+        }
+      }
+
       const sortedShadowReplayGroups = [...replayGroupsMap.values()].sort(
         (a, b) =>
           a.readyPkg.readyDir.localeCompare(b.readyPkg.readyDir) ||
@@ -2941,6 +3421,30 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           a.groupKey.localeCompare(b.groupKey),
       );
       const replayResultsByGroup = await executeBatchReplayGroups(sortedShadowReplayGroups);
+
+      const executedStateStreamReplays: StateStreamBatchReplaySummary[] = [];
+      const stateStreamReplaysByBlock = new Map<number, StateStreamBatchReplaySummary[]>();
+      for (const res of replayResultsByGroup.values()) {
+        if (!res.stateStreamReplay) continue;
+        executedStateStreamReplays.push(res.stateStreamReplay);
+      }
+      executedStateStreamReplays.sort(
+        (a, b) => a.targetBlock - b.targetBlock || a.streamName.localeCompare(b.streamName),
+      );
+      for (const ss of executedStateStreamReplays) {
+        let list = stateStreamReplaysByBlock.get(ss.targetBlock);
+        if (!list) {
+          list = [];
+          stateStreamReplaysByBlock.set(ss.targetBlock, list);
+        }
+        list.push(ss);
+      }
+      const stateStreamReplaySummary = summarizeStateStreamBatchReplays({
+        enabled: !noReplay && !noStateStreamReplay,
+        loaded: liveRunStateStreamFrames,
+        selectedCount: selectedStateStreamBundles.length,
+        results: executedStateStreamReplays,
+      });
 
       const detailsPath = join(outDir, "details.jsonl");
       await writeFile(detailsPath, "", { mode: 0o600 });
@@ -3160,6 +3664,10 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           orderflowVisibility,
           actualPrefixReplay: rep ?? null,
           liveObservedReplay,
+          stateStreamReplays:
+            s0.victimBlockNumber !== null
+              ? Object.freeze([...(stateStreamReplaysByBlock.get(s0.victimBlockNumber) ?? [])])
+              : Object.freeze([]),
         });
         shadowDetails.push(detail);
         await appendFile(detailsPath, JSON.stringify(detail) + "\n", { mode: 0o600 });
@@ -3216,10 +3724,14 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
                 seenStateStreamAddressesInWindow: liveRunLoaded.stats.seenStateStreamAddressesInWindow ?? 0,
                 stateStreamShadowClueCount: liveRunStateStreamShadowClues.length,
                 stateStreamShadowSummary: summarizeStateStreamShadowClues(liveRunStateStreamShadowClues),
+                stateStreamFramesAvailable: Boolean(liveRunStateStreamFrames?.available),
+                stateStreamFramesRecordedBundles: liveRunStateStreamFrames?.bundles.length ?? 0,
               },
               victimMode: liveRunLoaded.victimMode,
             }
           : {}),
+        stateStreamReplaySummary,
+        stateStreamReplays: executedStateStreamReplays,
         totalTxs: shadowDetails.length,
         shadowVictimsEvaluated: shadowDetails.length,
         victimOriginCounts: Object.fromEntries([...victimOriginCounts.entries()].sort()),
@@ -3297,6 +3809,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           orderflowVisibility: d.orderflowVisibility,
           actualPrefixReplay: d.actualPrefixReplay,
           liveObservedReplay: d.liveObservedReplay,
+          stateStreamReplays: d.stateStreamReplays ?? [],
         })),
       });
       await writeFile(join(outDir, "replay-analysis-report.json"), JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
@@ -3336,9 +3849,44 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           `| ${d.blockNumber ?? "-"} | \`${vShort}\` | ${originCol} | ${outCol} | \`${wShort}\` | ${ourCol} | ${compCol} | ${d.lossDimension ?? "-"} | ${d.coreVerdict ?? "-"} | ${repCol} |`,
         );
       }
+      if (executedStateStreamReplays.length > 0 || stateStreamReplaySummary.framesAvailable) {
+        mdLines.push(
+          "",
+          "## State-Stream Frame Replay (280ms Live-Faithful)",
+          "",
+          `- **Frames Available**: \`${stateStreamReplaySummary.framesAvailable}\` | **Bundles**: recorded=${stateStreamReplaySummary.bundlesRecorded}, selected=${stateStreamReplaySummary.bundlesSelected}, executed=${stateStreamReplaySummary.bundlesExecuted}, replayable=${stateStreamReplaySummary.bundlesReplayable}`,
+          `- **Waves**: dispatched=${stateStreamReplaySummary.totalWavesDispatched} | **Lowered**: ${stateStreamReplaySummary.totalLoweredWaves} (${stateStreamReplaySummary.loweredWaveRate !== null ? `${(stateStreamReplaySummary.loweredWaveRate * 100).toFixed(1)}%` : "-"}) | **Within Budget**: ${stateStreamReplaySummary.totalWithinBudgetWaves} | **Max EvalMs**: ${stateStreamReplaySummary.maxWaveEvalMs}ms`,
+          `- **Best Gross / Bid / Net (ETH)**: \`${stateStreamReplaySummary.bestGrossEth}\` / \`${stateStreamReplaySummary.bestBidEth}\` / \`${stateStreamReplaySummary.bestNetEth}\``,
+        );
+        if (executedStateStreamReplays.length > 0) {
+          mdLines.push(
+            "",
+            "| Block | Stream | Replayable | Frames (Eval/In) | Waves | Lowered (Mode) | Best Gas | Best Gross / Bid / Net (ETH) | Max EvalMs / Budget |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+          );
+          for (const ss of executedStateStreamReplays) {
+            const loweredCol =
+              ss.wavesDispatched > 0
+                ? `${ss.loweredWaveCount}/${ss.wavesDispatched}${ss.bestLoweredMode ? ` (${ss.bestLoweredMode})` : ""}`
+                : "-";
+            mdLines.push(
+              `| ${ss.targetBlock} | \`${ss.streamName}\` | ${ss.replayable ? "yes" : `no (${ss.refusalReason ?? ss.error ?? "-"})`} | ${ss.framesEvaluated}/${ss.framesInput} | ${ss.wavesDispatched} | ${loweredCol} | ${ss.bestGasUsed} | ${formatEth(ss.bestGrossWei)} / ${formatEth(ss.bestBidWei)} / ${formatEth(ss.bestNetWei)} | ${ss.maxWaveEvalMs}ms / ${ss.evalTimeoutMs}ms |`,
+            );
+          }
+        }
+      }
       await writeFile(join(outDir, "summary.md"), mdLines.join("\n") + "\n", { mode: 0o600 });
 
       console.log(`[searcher/replay-live] summary=${JSON.stringify(summary)}`);
+      for (const ss of executedStateStreamReplays.slice(0, 20)) {
+        console.log(
+          `  state-stream blk=${ss.targetBlock} stream=${ss.streamName} replayable=${ss.replayable}` +
+            `${ss.refusalReason ? `(${ss.refusalReason})` : ""} frames=${ss.framesEvaluated}/${ss.framesInput} ` +
+            `waves=${ss.wavesDispatched} lowered=${ss.loweredWaveCount}${ss.bestLoweredMode ? `(${ss.bestLoweredMode})` : ""} ` +
+            `gas=${ss.bestGasUsed} gross=${formatEth(ss.bestGrossWei)}ETH bid=${formatEth(ss.bestBidWei)}ETH ` +
+            `net=${formatEth(ss.bestNetWei)}ETH maxEval=${ss.maxWaveEvalMs}ms/${ss.evalTimeoutMs}ms`,
+        );
+      }
       for (const d of shadowDetails.slice(0, 20)) {
         const compGrossLabel = d.ethWethGrossWei !== null ? `${formatEth(d.ethWethGrossWei)}ETH` : "-";
         const compBidLabel = d.compBidWei !== null ? `${formatEth(d.compBidWei)}ETH` : "-";
@@ -3442,6 +3990,10 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       }),
     );
 
+    const txOrderflowVisibilities = triaged.map((rec, i) =>
+      evaluateOrderflowVisibility(rec, txReadyResolutions[i]?.pkg),
+    );
+
     const groupsMap = new Map<string, BatchReplayGroup>();
     for (let i = 0; i < triaged.length; i++) {
       const rec = triaged[i]!;
@@ -3461,7 +4013,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         });
       }
       if (rec.strategyKind === "BACKRUN" && rec.victimTxHash) {
-        const vis = evaluateOrderflowVisibility(rec, resolvedReady.pkg);
+        const vis = txOrderflowVisibilities[i] ?? null;
         if (vis?.status === "SEEN_ADMITTED") {
           const pureGroupKey = `${rec.replayTargetBlock}:backrun-pure:${rec.victimTxHash}`;
           const pureMapKey = `${resolve(resolvedReady.pkg.readyDir)}::${pureGroupKey}`;
@@ -3482,6 +4034,77 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       }
     }
 
+    let txStateStreamFrames: LoadedLiveRunStateStreamFrames | null = null;
+    let txStateStreamSelectedCount = 0;
+    if (!noReplay && !noStateStreamReplay) {
+      const candidateStateStreamBlocks = new Set<number>();
+      for (let i = 0; i < triaged.length; i++) {
+        const rec = triaged[i]!;
+        const vis = txOrderflowVisibilities[i];
+        const targetBlock = rec.replayTargetBlock ?? rec.blockNumber;
+        if (stateStreamFramesFile !== undefined || vis?.status === "SEEN_STATE_STREAM") {
+          candidateStateStreamBlocks.add(targetBlock);
+        }
+      }
+      if (candidateStateStreamBlocks.size > 0) {
+        txStateStreamFrames =
+          stateStreamFramesFile !== undefined
+            ? readStateStreamReplayBundlesFromFile(stateStreamFramesFile, {
+                targetBlocks: candidateStateStreamBlocks,
+              })
+            : findRecordedStateStreamBundlesForBlocks({
+                targetBlocks: [...candidateStateStreamBlocks],
+                expectedRunId,
+              });
+        if (txStateStreamFrames.available && txStateStreamFrames.bundlesByBlock.size > 0) {
+          for (let i = 0; i < triaged.length; i++) {
+            const rec = triaged[i]!;
+            const resolvedReady = txReadyResolutions[i]!;
+            const vis = txOrderflowVisibilities[i];
+            if (
+              !resolvedReady.pkg ||
+              (resolvedReady.status !== "COVERED" && resolvedReady.status !== "STALE_FALLBACK")
+            ) {
+              continue;
+            }
+            const targetBlock = rec.replayTargetBlock ?? rec.blockNumber;
+            if (!candidateStateStreamBlocks.has(targetBlock)) continue;
+            const blockBundles = txStateStreamFrames.bundlesByBlock.get(targetBlock);
+            if (!blockBundles || blockBundles.length === 0) continue;
+            const matchedStreams =
+              stateStreamFramesFile === undefined &&
+              Array.isArray(vis?.stateStreamMatchedStreams) &&
+              vis.stateStreamMatchedStreams.length > 0
+                ? new Set(vis.stateStreamMatchedStreams.map((s) => s.toLowerCase()))
+                : null;
+            const filteredBundles = matchedStreams
+              ? blockBundles.filter((b) => matchedStreams.has(b.streamName.toLowerCase()))
+              : blockBundles;
+            const bundlesToRun = filteredBundles.length > 0 ? filteredBundles : blockBundles;
+            for (const bundle of bundlesToRun) {
+              const ssGroupKey = `${targetBlock}:state-stream:${bundle.streamName}`;
+              const ssMapKey = `${resolve(resolvedReady.pkg.readyDir)}::${ssGroupKey}`;
+              if (groupsMap.has(ssMapKey)) continue;
+              const bundleFilePath = await materializeStateStreamBundleFile(bundle);
+              groupsMap.set(ssMapKey, {
+                key: ssMapKey,
+                groupKey: ssGroupKey,
+                targetBlock,
+                prefixThroughIndex: null,
+                prefixTxIndices: null,
+                backrunVictimTx: null,
+                stateStreamReplayFile: bundleFilePath,
+                stateStreamStreamName: bundle.streamName,
+                anchorBlock: targetBlock - 1,
+                readyPkg: resolvedReady.pkg,
+              });
+              txStateStreamSelectedCount++;
+            }
+          }
+        }
+      }
+    }
+
     const sortedGroups = [...groupsMap.values()].sort(
       (a, b) =>
         a.readyPkg.readyDir.localeCompare(b.readyPkg.readyDir) ||
@@ -3493,6 +4116,30 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
 
     // Stage 3: Execute historical DryRun replays via single-target entrypoint with lazy live-state/.
     const replayResultsByGroup = await executeBatchReplayGroups(sortedGroups);
+
+    const executedTxStateStreamReplays: StateStreamBatchReplaySummary[] = [];
+    const txStateStreamReplaysByBlock = new Map<number, StateStreamBatchReplaySummary[]>();
+    for (const res of replayResultsByGroup.values()) {
+      if (!res.stateStreamReplay) continue;
+      executedTxStateStreamReplays.push(res.stateStreamReplay);
+    }
+    executedTxStateStreamReplays.sort(
+      (a, b) => a.targetBlock - b.targetBlock || a.streamName.localeCompare(b.streamName),
+    );
+    for (const ss of executedTxStateStreamReplays) {
+      let list = txStateStreamReplaysByBlock.get(ss.targetBlock);
+      if (!list) {
+        list = [];
+        txStateStreamReplaysByBlock.set(ss.targetBlock, list);
+      }
+      list.push(ss);
+    }
+    const txStateStreamReplaySummary = summarizeStateStreamBatchReplays({
+      enabled: !noReplay && !noStateStreamReplay,
+      loaded: txStateStreamFrames,
+      selectedCount: txStateStreamSelectedCount,
+      results: executedTxStateStreamReplays,
+    });
 
     const detailsPath = join(outDir, "details.jsonl");
     await writeFile(detailsPath, "", { mode: 0o600 });
@@ -3518,7 +4165,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         staticVerdict === "ALL_COVERED_TRIAGE_ONLY" && mapKey
           ? replayResultsByGroup.get(mapKey)
           : undefined;
-      const orderflowVisibility = evaluateOrderflowVisibility(rec, resolvedReady.pkg);
+      const orderflowVisibility = txOrderflowVisibilities[i] ?? null;
       if (orderflowVisibility) {
         orderflowVisibilityCounts.set(
           orderflowVisibility.status,
@@ -3575,6 +4222,9 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         replayError: rep?.error ?? null,
         actualPrefixReplay: rep ?? null,
         liveObservedReplay,
+        stateStreamReplays: Object.freeze([
+          ...(txStateStreamReplaysByBlock.get(rec.replayTargetBlock ?? rec.blockNumber) ?? []),
+        ]),
       });
       details.push(detail);
       await appendFile(detailsPath, JSON.stringify(detail) + "\n", { mode: 0o600 });
@@ -3608,6 +4258,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       orderflowVisibilityCounts: Object.fromEntries([...orderflowVisibilityCounts.entries()].sort()),
       liveLaneCounts: Object.fromEntries([...laneCounts.entries()].sort()),
       replayGroupsExecuted: replayResultsByGroup.size,
+      stateStreamReplaySummary: txStateStreamReplaySummary,
+      stateStreamReplays: executedTxStateStreamReplays,
       topStaticGaps,
       topUncapturedNonSwapCalls,
     };
@@ -3644,12 +4296,22 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         dualColumnVerdict: d.dualColumnVerdict,
         orderflowVisibility: d.orderflowVisibility,
         liveObservedReplay: d.liveObservedReplay,
+        stateStreamReplays: d.stateStreamReplays ?? [],
       })),
     });
     const reportPath = join(outDir, "replay-analysis-report.json");
     await writeFile(reportPath, JSON.stringify(report, null, 2) + "\n", { mode: 0o600 });
 
     console.log(`[searcher/replay-live] summary=${JSON.stringify(summary)}`);
+    for (const ss of executedTxStateStreamReplays.slice(0, 20)) {
+      console.log(
+        `  state-stream blk=${ss.targetBlock} stream=${ss.streamName} replayable=${ss.replayable}` +
+          `${ss.refusalReason ? `(${ss.refusalReason})` : ""} frames=${ss.framesEvaluated}/${ss.framesInput} ` +
+          `waves=${ss.wavesDispatched} lowered=${ss.loweredWaveCount}${ss.bestLoweredMode ? `(${ss.bestLoweredMode})` : ""} ` +
+          `gas=${ss.bestGasUsed} gross=${formatEth(ss.bestGrossWei)}ETH bid=${formatEth(ss.bestBidWei)}ETH ` +
+          `net=${formatEth(ss.bestNetWei)}ETH maxEval=${ss.maxWaveEvalMs}ms/${ss.evalTimeoutMs}ms`,
+      );
+    }
     for (const d of details.slice(0, 20)) {
       const prefixLabel = d.prefixTxIndices
         ? `[${d.prefixTxIndices.join(",")}](${d.prefixMode})`
@@ -3708,6 +4370,8 @@ async function main(): Promise<void> {
       "runtime-source": { type: "string" },
       "release-dir": { type: "string" },
       "state-stream-replay-file": { type: "string" },
+      "state-stream-frames-file": { type: "string" },
+      "no-state-stream-replay": { type: "boolean" },
       tx: { type: "string" },
       "tx-file": { type: "string" },
       address: { type: "string" },
@@ -5356,6 +6020,7 @@ async function main(): Promise<void> {
 
       if (backrunVictimTx !== undefined) {
         const waves: BackrunEvaluatedWave[] = [];
+        const channelRejections: Array<Record<string, unknown>> = [];
         const evalBudgetMs =
           replayMode === "production"
             ? runtime!.executionCore.backrun.evalBudgetMs
@@ -5410,7 +6075,14 @@ async function main(): Promise<void> {
           onWaveReady: async (wave) => {
             waves.push(wave);
             if (builderExecutor && victimRawSignedTx) {
-              await builderExecutor.submitEvaluatedWave(wave, victimRawSignedTx);
+              const subRes = await builderExecutor.submitEvaluatedWave(wave, victimRawSignedTx);
+              if (!subRes.accepted) {
+                channelRejections.push({
+                  ...subRes,
+                  status: "rejected",
+                  expectedNetProfitWei: wave.expectedNetProfitWei.toString(),
+                });
+              }
             }
           },
           log: (line) => console.log(`[searcher/replay-live] backrun ${redactSecrets(line, rpcUrl)}`),
@@ -5454,7 +6126,10 @@ async function main(): Promise<void> {
           const report: import("./backrun/victim-evaluator.js").BackrunEvaluationReport = failed
             ? { victimTxHash: victim.tx.hash, outcome: failed, targetBlock, timingsMs: evaluated?.timingsMs ?? { total: 0 } }
             : evaluated!;
-          if (failed) waves.length = 0;
+          if (failed) {
+            waves.length = 0;
+            channelRejections.length = 0;
+          }
           const builderBundles = failed ? [] : builderExecutor?.dryRunBundles ?? [];
           const standaloneSingleOrderflowIdx =
             loadStandaloneSingleOrderflowIndex() ??
@@ -5466,11 +6141,69 @@ async function main(): Promise<void> {
             inputPath: readyRef.inputPath,
             strictProduction: replayMode === "production",
           });
+          const { loadLiveSqlTables: loadSingleLiveSqlTables } = await import("./sql-live-tables.js");
+          const singleReadyEdgesById = new Map<
+            string,
+            Pick<
+              SqlPriceEdge,
+              "candidateInstanceKey" | "poolAddress" | "poolId" | "selector" | "tokenIn" | "tokenOut"
+            >
+          >();
+          if (readyRef.inputPath && existsSync(readyRef.inputPath)) {
+            try {
+              const inputSha = createHash("sha256").update(readFileSync(readyRef.inputPath)).digest("hex");
+              const singleLoaded = await loadSingleLiveSqlTables(readyRef.inputPath, inputSha);
+              for (const edge of singleLoaded.edges ?? []) {
+                if (edge && typeof edge.candidateInstanceKey === "string") {
+                  singleReadyEdgesById.set(edge.candidateInstanceKey, edge);
+                }
+              }
+            } catch {
+              // Synthetic or partial Ready input falls back to runtime graph edges below.
+            }
+          }
+          const singleMatchedEdgeIdSet = new Set<string>();
+          for (const eid of report.winningWave?.edgeIds ?? []) {
+            if (typeof eid === "string" && eid.length > 0) singleMatchedEdgeIdSet.add(eid);
+          }
+          for (const w of waves) {
+            for (const eid of w.edgeIds ?? []) {
+              if (typeof eid === "string" && eid.length > 0) singleMatchedEdgeIdSet.add(eid);
+            }
+          }
+          for (const eid of (report as { impact?: { triggeredEdgeIds?: readonly string[] } }).impact?.triggeredEdgeIds ?? []) {
+            if (typeof eid === "string" && eid.length > 0) singleMatchedEdgeIdSet.add(eid);
+          }
+          for (const eid of singleMatchedEdgeIdSet) {
+            if (!singleReadyEdgesById.has(eid)) {
+              const te = victimRuntime.graph.getEdge(eid)?.tokenEdge as
+                | {
+                    readonly poolAddress?: string;
+                    readonly poolId?: string | null;
+                    readonly selector?: string;
+                    readonly tokenIn?: string;
+                    readonly tokenOut?: string;
+                  }
+                | undefined;
+              if (te && typeof te.poolAddress === "string" && typeof te.selector === "string") {
+                singleReadyEdgesById.set(eid, {
+                  candidateInstanceKey: eid,
+                  poolAddress: te.poolAddress,
+                  poolId: te.poolId ?? null,
+                  selector: te.selector,
+                  tokenIn: te.tokenIn ?? "",
+                  tokenOut: te.tokenOut ?? "",
+                });
+              }
+            }
+          }
           const backrunOrderflowVisibility = evaluateReplayOrderflowEvidence({
             triageRecord: null,
             windowIndex: standaloneSingleOrderflowIdx,
             touchBindings: singleTbOutcome.table,
             touchBindingsUnavailableReason: singleTbOutcome.unavailableReason,
+            readyEdgesById: singleReadyEdgesById.size > 0 ? singleReadyEdgesById : null,
+            matchedEdgeIdsOverride: [...singleMatchedEdgeIdSet],
             victimHashOverride: victim.tx.hash,
             victimTxToOverride: victim.tx.to ?? null,
             targetBlockOverride: targetBlock,
@@ -5481,7 +6214,7 @@ async function main(): Promise<void> {
             {
               report,
               waves,
-              ...(backrunChannel === "builder" ? { builderBundles } : {}),
+              ...(backrunChannel === "builder" ? { builderBundles, channelRejections } : {}),
             },
             runDir,
           );
@@ -5493,6 +6226,7 @@ async function main(): Promise<void> {
             orderflowVisibility: backrunOrderflowVisibility,
             submissionSummary,
             ...(replayChannel ? { channelPolicy: replayChannel.config } : {}),
+            ...(backrunChannel === "builder" ? { channelRejections } : {}),
             runDir,
             targetBlock,
             anchorBlock,

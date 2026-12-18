@@ -436,6 +436,7 @@ export function executionBoundaryViolations(file: string, text: string): string[
     forbidden.add("openStageBProbeSession");
     forbidden.add("startupPriceSessions");
     forbidden.add("compileSqlTrialLegs");
+    forbidden.add("compileSqlTrialLegsForPurpose");
     forbidden.add("DIRECT_SOURCE_EXACT_CLEAR_OPTIMIZATION");
     forbidden.add("buildRuntimeAmountLeg");
   }
@@ -468,6 +469,7 @@ export function executionBoundaryViolations(file: string, text: string): string[
     path === "quoted-edge-funnel-gate.ts" ||
     path === "rule4-causal-precision-replay.ts" ||
     text.includes("compileSqlTrialLegs") ||
+    text.includes("compileSqlTrialLegsForPurpose") ||
     text.includes("resolveExecutionLegOptimization");
   if (!required[path] && !runtime && !channel && !tradeCompilerOrTrigger && !protocolCandidateModule && !isGuardedAcceptanceHost && !mayHaveOptFlagLiteral &&
       !checkClaimImportBoundary && !checkClaimRootBoundary && !checkTrialPurposeCalls &&
@@ -699,6 +701,25 @@ export function executionBoundaryViolations(file: string, text: string): string[
             }
           }
         }
+        if (name === "compileSqlTrialLegsForPurpose") {
+          const arg0 = node.arguments[0];
+          const arg1 = node.arguments[1];
+          if (!arg0 || isUndefinedExpr(arg0)) {
+            failures.add(`${path} passes undefined purpose to ${name}`);
+          } else if (ts.isStringLiteralLike(arg0) && !VALID_EXECUTION_LEG_PURPOSE_LITERALS.has(arg0.text)) {
+            failures.add(`${path} passes unknown purpose "${arg0.text}" to ${name}`);
+          }
+          if (arg1 && ts.isObjectLiteralExpression(arg1)) {
+            for (const p of arg1.properties) {
+              const pName = ts.isPropertyAssignment(p)
+                ? (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name) ? p.name.text : "")
+                : ts.isShorthandPropertyAssignment(p) ? p.name.text : "";
+              if (pName && FORBIDDEN_CALLER_EXEMPTION_PROPS.has(pName)) {
+                failures.add(`${path} passes forbidden caller exemption switch "${pName}" to ${name}`);
+              }
+            }
+          }
+        }
         if (name === "compileSqlTrialLegs" || name === "resolveExecutionLegOptimization") {
           const arg0 = node.arguments[0];
           if (arg0 && ts.isObjectLiteralExpression(arg0)) {
@@ -760,9 +781,20 @@ export function executionBoundaryViolations(file: string, text: string): string[
   }
   visitAll(tree);
 
+  const requiredAlternatives: Record<string, Record<string, readonly string[]>> = {
+    "sql-live-selected-authority.ts": {
+      resolveExecutionLegOptimization: [
+        "resolveExecutionLegOptimization",
+        "resolvePrevalidatedExecutionLegOptimization",
+      ],
+    },
+  };
   const reachable = collectReachableSymbols(entryRoots);
   for (const name of required[path] ?? []) {
-    if (!reachable.used.has(name)) failures.add(`${path} missing shared execution call ${name}`);
+    const alts = requiredAlternatives[path]?.[name] ?? [name];
+    if (!alts.some((alt) => reachable.used.has(alt))) {
+      failures.add(`${path} missing shared execution call ${name}`);
+    }
   }
   for (const name of requiredSpreads[path] ?? []) {
     if (!reachable.spreads.has(name)) failures.add(`${path} missing shared execution settings ${name}`);
