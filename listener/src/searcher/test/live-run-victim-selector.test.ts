@@ -10,13 +10,22 @@ import {
   type CompetitorTriageRecord,
 } from "../competitor-triage.js";
 import {
+  findRecordedStateStreamBundlesForBlocks,
+  LIVE_RUN_STATE_STREAM_FRAMES_FILE,
   loadLiveRunOrderflowIndex,
   loadLiveRunVictimGroups,
   pickActiveLiveRun,
   pickLatestEndedLiveRun,
+  readStateStreamReplayBundlesForRun,
+  readStateStreamReplayBundlesFromFile,
   resolveLiveRunSelection,
   stageLiveRunReadyInput,
 } from "../live-run-victim-selector.js";
+import {
+  parseStateStreamReplaySummary,
+  selectLiveRunStateStreamReplayBundles,
+  summarizeStateStreamBatchReplays,
+} from "../live-dryrun-replay-cli.js";
 import {
   classifyVictimOrderflowVisibility,
   encodeOrderflowHeadFlags,
@@ -473,4 +482,213 @@ test("resolveShadowVictimWinner + selectShadowArbitrageWinner: detects sandwich 
   assert.equal(selection.reason, "sandwich_backrun_winner");
   assert.equal(selection.winnerTxHash, backHash);
   assert.equal(selection.competitorBot, botContract);
+});
+
+test("state-stream frame selector + batch replay summary helpers: reads live-run frames, auto-discovers covering runs, degrades cleanly when absent, and summarizes 280ms lowering metrics", () => {
+  const root = makeTempDir("ss-live-sel-");
+  try {
+    const runsRoot = join(root, "runs");
+    mkdirSync(runsRoot);
+
+    // Run 1 (older, NO state-stream-frames.jsonl -> graceful available=false)
+    const oldRunDir = join(runsRoot, "live-2026-12-17T01-00-00-000Z-aaaa1111");
+    mkdirSync(oldRunDir);
+    writeFileSync(
+      join(oldRunDir, "permit.json"),
+      JSON.stringify({
+        status: "completed",
+        mode: "backrun",
+        firstTargetBlock: 26_654_001,
+        lastTargetBlock: 26_654_050,
+        startedAtMs: 1_765_900_000_000,
+      }),
+    );
+    writeFileSync(join(oldRunDir, "window.json"), JSON.stringify({ activated: true, from: 26_654_000, to: 26_654_049 }));
+
+    // Run 2 (newer, WITH recorded state-stream-frames.jsonl across blocks 26654488 & 26654541)
+    const newRunDir = join(runsRoot, "live-2026-12-18T03-03-47-484Z-bbbb2222");
+    mkdirSync(newRunDir);
+    writeFileSync(
+      join(newRunDir, "permit.json"),
+      JSON.stringify({
+        status: "completed",
+        mode: "backrun",
+        firstTargetBlock: 26_654_442,
+        lastTargetBlock: 26_654_541,
+        startedAtMs: 1_766_027_000_000,
+      }),
+    );
+    writeFileSync(join(newRunDir, "window.json"), JSON.stringify({ activated: true, from: 26_654_441, to: 26_654_540 }));
+
+    const framesFilePath = join(newRunDir, LIVE_RUN_STATE_STREAM_FRAMES_FILE);
+    const lines = [
+      JSON.stringify({
+        type: "policy",
+        schema: "state-stream-frames/v1",
+        streamName: "titan-eu",
+        policy: { evalTimeoutMs: 280, maxProbeEdges: 60 },
+      }),
+      JSON.stringify({
+        type: "frame",
+        schema: "state-stream-frames/v1",
+        parentBlock: 26_654_487,
+        parentBlockHash: hexHash("48"),
+        parentTimestampSec: 1_766_027_500,
+        streamName: "titan-eu",
+        frame: {
+          streamName: "titan-eu",
+          seq: 10,
+          targetBlock: 26_654_488,
+          receivedAtMs: 1_766_027_502_000,
+          earliestExpiresAtMs: 1_766_027_503_500,
+          mergedStateDiff: {},
+        },
+      }),
+      JSON.stringify({
+        type: "frame",
+        schema: "state-stream-frames/v1",
+        parentBlock: 26_654_540,
+        parentBlockHash: hexHash("54"),
+        parentTimestampSec: 1_766_028_100,
+        streamName: "bombora",
+        frame: {
+          streamName: "bombora",
+          seq: 20,
+          targetBlock: 26_654_541,
+          receivedAtMs: 1_766_028_102_000,
+          earliestExpiresAtMs: 1_766_028_103_500,
+          mergedStateDiff: {},
+        },
+      }),
+    ];
+    writeFileSync(framesFilePath, lines.join("\n") + "\n");
+
+    const oldInfo = resolveLiveRunSelection({ spec: oldRunDir, runsRoot });
+    const oldFrames = readStateStreamReplayBundlesForRun(oldInfo);
+    assert.equal(oldFrames.available, false);
+    assert.equal(oldFrames.bundles.length, 0);
+
+    const newInfo = resolveLiveRunSelection({ spec: "latest", runsRoot });
+    const loadedAll = readStateStreamReplayBundlesForRun(newInfo);
+    assert.equal(loadedAll.available, true);
+    assert.equal(loadedAll.sourceRunId, "live-2026-12-18T03-03-47-484Z-bbbb2222");
+    assert.equal(loadedAll.bundles.length, 2);
+    assert.equal(loadedAll.bundlesByBlock.get(26_654_488)?.[0]?.policy?.evalTimeoutMs, 280);
+
+    // Filter by explicit block set + explicit file reader
+    const fromFileFiltered = readStateStreamReplayBundlesFromFile(framesFilePath, {
+      targetBlocks: new Set([26_654_541]),
+    });
+    assert.equal(fromFileFiltered.available, true);
+    assert.equal(fromFileFiltered.bundles.length, 1);
+    assert.equal(fromFileFiltered.bundles[0]!.streamName, "bombora");
+
+    // Auto-discovery across runsRoot for batch `--tx` / `--tx-file`
+    const discovered = findRecordedStateStreamBundlesForBlocks({
+      targetBlocks: [26_654_488, 26_654_999],
+      runsRoot,
+    });
+    assert.equal(discovered.available, true);
+    assert.equal(discovered.bundles.length, 1);
+    assert.equal(discovered.bundles[0]!.parentBlock, 26_654_487);
+
+    // Bundle selection: shadow-clue blocks prioritized; 0-clue fallback selects bounded recorded blocks
+    const selectedByClue = selectLiveRunStateStreamReplayBundles({
+      loaded: loadedAll,
+      shadowClues: [
+        {
+          targetBlock: 26_654_541,
+          streamName: "bombora",
+          signalId: "sig-1",
+          wave: 2,
+          mode: "live",
+          bestBidWei: "36930000000000",
+          grossWei: "65000000000000",
+          netWei: "10000000000000",
+          gasUsed: "559000",
+          loweredMode: "symbolic(2/2)",
+        } as never,
+      ],
+    });
+    assert.deepEqual(
+      selectedByClue.map((b) => b.parentBlock + 1),
+      [26_654_541],
+    );
+
+    const selectedFallback = selectLiveRunStateStreamReplayBundles({
+      loaded: loadedAll,
+      shadowClues: [],
+      fallbackMaxBlocks: 1,
+    });
+    assert.deepEqual(
+      selectedFallback.map((b) => b.parentBlock + 1),
+      [26_654_488],
+    );
+
+    // Parse single-block replay summary + aggregate across blocks
+    const parsedSummary = parseStateStreamReplaySummary(
+      {
+        replayable: true,
+        refusalReason: null,
+        streamName: "titan-eu",
+        targetBlock: 26_654_488,
+        framesInput: 3,
+        framesEvaluated: 3,
+        wavesDispatched: 2,
+        effectivePolicy: { evalTimeoutMs: 280 },
+        bestGrossWei: "1413000000000000",
+        bestNetWei: "65000000000000",
+        waves: [
+          {
+            seq: 10,
+            wave: 1,
+            targetBlock: 26_654_488,
+            grossProfitWei: "1413000000000000",
+            coinbaseBidWei: "1300000000000000",
+            netProfitWei: "48000000000000",
+            gasUsed: "1030000",
+            loweredMode: null,
+            evalMs: 140.2,
+          },
+          {
+            seq: 10,
+            wave: 2,
+            targetBlock: 26_654_488,
+            grossProfitWei: "1413000000000000",
+            coinbaseBidWei: "1355000000000000",
+            netProfitWei: "65000000000000",
+            gasUsed: "320000",
+            loweredMode: "symbolic(2/2)",
+            evalMs: 245.5,
+          },
+        ],
+        wallElapsedMs: 410,
+      },
+      "/tmp/replay-488",
+    );
+    assert.equal(parsedSummary.loweredWaveCount, 1);
+    assert.equal(parsedSummary.loweredWaveRate, 0.5);
+    assert.equal(parsedSummary.withinBudgetWaveCount, 2);
+    assert.equal(parsedSummary.bestGasUsed, "320000");
+    assert.equal(parsedSummary.bestLoweredMode, "symbolic(2/2)");
+    assert.equal(parsedSummary.bestBidWei, "1355000000000000");
+    assert.equal(parsedSummary.maxWaveEvalMs, 245.5);
+
+    const agg = summarizeStateStreamBatchReplays({
+      enabled: true,
+      loaded: loadedAll,
+      selectedCount: 1,
+      results: [parsedSummary],
+    });
+    assert.equal(agg.framesAvailable, true);
+    assert.equal(agg.bundlesRecorded, 2);
+    assert.equal(agg.bundlesExecuted, 1);
+    assert.equal(agg.bundlesReplayable, 1);
+    assert.equal(agg.totalLoweredWaves, 1);
+    assert.equal(agg.loweredWaveRate, 0.5);
+    assert.equal(agg.withinBudgetWaveRate, 1);
+    assert.equal(agg.bestBidEth, "0.001355");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

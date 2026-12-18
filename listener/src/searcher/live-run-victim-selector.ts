@@ -3,11 +3,15 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   accessSync,
+  closeSync,
   constants as fsConstants,
   existsSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
@@ -43,8 +47,14 @@ import {
   parseStateStreamShadowJsonl,
   type StateStreamShadowClue,
 } from "./orderflow/orderflow-evidence.js";
+import {
+  DEFAULT_STATE_STREAM_FRAMES_MAX_BYTES,
+  parseRecordedLiveStateStreamFramesJsonl,
+  type HistoricalStateStreamReplayBundle,
+  type ParsedRecordedLiveStateStreamFrames,
+} from "./backrun/state-stream-historical-replay.js";
 
-export type { StateStreamShadowClue };
+export type { HistoricalStateStreamReplayBundle, StateStreamShadowClue };
 
 export const DEFAULT_MANUAL_LIVE_RUNS_ROOT = "/opt/mev-cloud/manual-live/runs";
 export const DEFAULT_MANUAL_LIVE_ORDERFLOW_JOURNAL_DIR = "/opt/mev-cloud/manual-live/orderflow-journal";
@@ -110,6 +120,17 @@ export interface ResolvedLiveRunInfo extends LiveRunCatalogEntry {
 }
 
 export const LIVE_RUN_STATE_STREAM_SHADOW_FILE = "state-stream-shadow.jsonl";
+export const LIVE_RUN_STATE_STREAM_FRAMES_FILE = "state-stream-frames.jsonl";
+
+export interface LoadedLiveRunStateStreamFrames {
+  readonly available: boolean;
+  readonly sourceRunId: string | null;
+  readonly sourcePath: string | null;
+  readonly truncated: boolean;
+  readonly bundles: readonly HistoricalStateStreamReplayBundle[];
+  readonly bundlesByBlock: ReadonlyMap<number, readonly HistoricalStateStreamReplayBundle[]>;
+  readonly stats: ParsedRecordedLiveStateStreamFrames["stats"];
+}
 
 export interface LoadedLiveRunVictims {
   readonly runInfo: ResolvedLiveRunInfo;
@@ -431,6 +452,54 @@ for name in sys.argv[3:]:
 print(json.dumps(out))
 `;
 
+const SUDO_READ_STATE_STREAM_FRAMES_SCRIPT = `
+import json, os, sys
+run_dir = os.path.realpath(sys.argv[1])
+name = sys.argv[2]
+max_bytes = int(sys.argv[3])
+target_blocks = set(json.loads(sys.argv[4])) if len(sys.argv) > 4 and sys.argv[4] else None
+if name != "state-stream-frames.jsonl" or "/" in name or "\\\\" in name or ".." in name:
+    print(json.dumps({"available": False, "content": "", "truncated": False}))
+    sys.exit(0)
+p = os.path.join(run_dir, name)
+if not os.path.isfile(p) or os.path.islink(p):
+    print(json.dumps({"available": False, "content": "", "truncated": False}))
+    sys.exit(0)
+real_p = os.path.realpath(p)
+if not real_p.startswith(run_dir + os.sep):
+    print(json.dumps({"available": False, "content": "", "truncated": False}))
+    sys.exit(0)
+lines = []
+read_bytes = 0
+truncated = False
+with open(real_p, "rb") as fh:
+    for raw_line in fh:
+        if read_bytes + len(raw_line) > max_bytes:
+            truncated = True
+            break
+        read_bytes += len(raw_line)
+        text = raw_line.decode("utf-8", errors="replace").strip()
+        if not text:
+            continue
+        if target_blocks is not None:
+            try:
+                obj = json.loads(text)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if obj.get("type") == "policy":
+                lines.append(text)
+                continue
+            fr = obj.get("frame") if isinstance(obj.get("frame"), dict) else obj
+            tb = fr.get("targetBlock") if isinstance(fr, dict) else None
+            if tb in target_blocks:
+                lines.append(text)
+        else:
+            lines.append(text)
+print(json.dumps({"available": True, "content": "\\n".join(lines), "truncated": truncated}))
+`;
+
 const SUDO_READ_SEGMENTS_SCRIPT = `
 import base64, json, os, re, sys
 jdir = sys.argv[1]
@@ -613,6 +682,276 @@ export function readStateStreamShadowCluesForRun(
   }
   if (!raw.trim()) return [];
   return parseStateStreamShadowJsonl(raw).clues;
+}
+
+function emptyLoadedStateStreamFrames(
+  sourceRunId: string | null = null,
+  sourcePath: string | null = null,
+): LoadedLiveRunStateStreamFrames {
+  return Object.freeze({
+    available: false,
+    sourceRunId,
+    sourcePath,
+    truncated: false,
+    bundles: Object.freeze([]),
+    bundlesByBlock: new Map(),
+    stats: Object.freeze({
+      totalLines: 0,
+      policyLines: 0,
+      parsedFrames: 0,
+      malformedLines: 0,
+      skippedOutOfFilter: 0,
+      blocksCovered: 0,
+      streamsCovered: Object.freeze([]),
+    }),
+  });
+}
+
+function readBoundedRegularUtf8File(
+  filePath: string,
+  maxBytes: number,
+): { readonly available: boolean; readonly content: string; readonly truncated: boolean } {
+  if (!existsSync(filePath)) {
+    return { available: false, content: "", truncated: false };
+  }
+  const st = lstatSync(filePath);
+  if (!st.isFile() || st.isSymbolicLink()) {
+    return { available: false, content: "", truncated: false };
+  }
+  if (st.size <= maxBytes) {
+    return { available: true, content: readFileSync(filePath, "utf8"), truncated: false };
+  }
+  const buf = Buffer.allocUnsafe(maxBytes);
+  const fd = openSync(filePath, "r");
+  let bytesRead = 0;
+  try {
+    bytesRead = readSync(fd, buf, 0, maxBytes, 0);
+  } finally {
+    closeSync(fd);
+  }
+  const raw = buf.subarray(0, bytesRead).toString("utf8");
+  const lastNewline = raw.lastIndexOf("\n");
+  return {
+    available: true,
+    content: lastNewline >= 0 ? raw.slice(0, lastNewline) : raw,
+    truncated: true,
+  };
+}
+
+/**
+ * Read recorded `state-stream-frames.jsonl` directly from an explicit file path.
+ */
+export function readStateStreamReplayBundlesFromFile(
+  filePath: string,
+  opts?: {
+    readonly targetBlocks?: ReadonlySet<number>;
+    readonly fromBlock?: number;
+    readonly toBlock?: number;
+    readonly maxBytes?: number;
+  },
+): LoadedLiveRunStateStreamFrames {
+  const resolved = resolve(filePath);
+  const maxBytes = opts?.maxBytes ?? DEFAULT_STATE_STREAM_FRAMES_MAX_BYTES;
+  const loaded = readBoundedRegularUtf8File(resolved, maxBytes);
+  if (!loaded.available) return emptyLoadedStateStreamFrames(null, resolved);
+  const parsed = parseRecordedLiveStateStreamFramesJsonl(loaded.content, {
+    targetBlocks: opts?.targetBlocks,
+    fromBlock: opts?.fromBlock,
+    toBlock: opts?.toBlock,
+  });
+  return Object.freeze({
+    available: true,
+    sourceRunId: null,
+    sourcePath: resolved,
+    truncated: loaded.truncated,
+    bundles: parsed.bundles,
+    bundlesByBlock: parsed.bundlesByBlock,
+    stats: parsed.stats,
+  });
+}
+
+/**
+ * Read recorded `state-stream-frames.jsonl` for a live run (direct fs or read-only scoped sudo)
+ * and parse into single-block `HistoricalStateStreamReplayBundle` objects.
+ * Returns `available: false` cleanly for historical runs recorded before frame logging existed.
+ */
+export function readStateStreamReplayBundlesForRun(
+  runInfo: ResolvedLiveRunInfo,
+  opts?: {
+    readonly targetBlocks?: ReadonlySet<number>;
+    readonly fromBlock?: number;
+    readonly toBlock?: number;
+    readonly maxBytes?: number;
+  },
+): LoadedLiveRunStateStreamFrames {
+  const maxBytes = opts?.maxBytes ?? DEFAULT_STATE_STREAM_FRAMES_MAX_BYTES;
+  const fullPath = join(runInfo.runDir, LIVE_RUN_STATE_STREAM_FRAMES_FILE);
+  let loaded: { readonly available: boolean; readonly content: string; readonly truncated: boolean };
+
+  if (!runInfo.usedSudoReader && isReadableDirectly(runInfo.runDir)) {
+    loaded = readBoundedRegularUtf8File(fullPath, maxBytes);
+  } else {
+    const targetList =
+      opts?.targetBlocks && opts.targetBlocks.size > 0
+        ? JSON.stringify([...opts.targetBlocks].sort((a, b) => a - b))
+        : "";
+    loaded = runScopedSudoPythonJson<{
+      readonly available: boolean;
+      readonly content: string;
+      readonly truncated: boolean;
+    }>(SUDO_READ_STATE_STREAM_FRAMES_SCRIPT, [
+      runInfo.runDir,
+      LIVE_RUN_STATE_STREAM_FRAMES_FILE,
+      String(maxBytes),
+      targetList,
+    ]);
+  }
+  if (!loaded.available) {
+    return emptyLoadedStateStreamFrames(runInfo.runId, fullPath);
+  }
+  const parsed = parseRecordedLiveStateStreamFramesJsonl(loaded.content, {
+    targetBlocks: opts?.targetBlocks,
+    fromBlock: opts?.fromBlock,
+    toBlock: opts?.toBlock,
+  });
+  return Object.freeze({
+    available: true,
+    sourceRunId: runInfo.runId,
+    sourcePath: fullPath,
+    truncated: loaded.truncated,
+    bundles: parsed.bundles,
+    bundlesByBlock: parsed.bundlesByBlock,
+    stats: parsed.stats,
+  });
+}
+
+/**
+ * Best-effort read-only lookup of recorded `state-stream-frames.jsonl` bundles covering
+ * specific target blocks across live runs under `runsRoot` (or a pinned `expectedRunId`).
+ * Never throws if no live runs directory or frames file exists.
+ */
+export function findRecordedStateStreamBundlesForBlocks(input: {
+  readonly targetBlocks: readonly number[];
+  readonly runsRoot?: string;
+  readonly expectedRunId?: string;
+  readonly maxBytes?: number;
+}): LoadedLiveRunStateStreamFrames {
+  const uniqueBlocks = [...new Set(input.targetBlocks.filter((b) => Number.isSafeInteger(b) && b >= 1))];
+  if (uniqueBlocks.length === 0) {
+    return emptyLoadedStateStreamFrames();
+  }
+  const runsRoot = resolve(input.runsRoot ?? DEFAULT_MANUAL_LIVE_RUNS_ROOT);
+  const targetSet = new Set<number>(uniqueBlocks);
+
+  if (input.expectedRunId) {
+    try {
+      const runInfo = resolveLiveRunSelection({ spec: input.expectedRunId, runsRoot });
+      return readStateStreamReplayBundlesForRun(runInfo, {
+        targetBlocks: targetSet,
+        maxBytes: input.maxBytes,
+      });
+    } catch {
+      return emptyLoadedStateStreamFrames();
+    }
+  }
+
+  let entries: readonly LiveRunCatalogEntry[];
+  let usedSudoReader = false;
+  try {
+    const listed = listLiveRunCatalog(runsRoot);
+    entries = listed.entries;
+    usedSudoReader = listed.usedSudoReader;
+  } catch {
+    return emptyLoadedStateStreamFrames();
+  }
+
+  const overlapsTargetBlocks = (e: LiveRunCatalogEntry): boolean => {
+    const fromB = e.windowFromBlock ?? e.observedMinBlock;
+    const toB = e.windowToBlock ?? e.observedMaxBlock;
+    if (fromB === null || toB === null) return false;
+    const lo = Math.max(1, fromB - 1);
+    const hi = toB + 2;
+    for (const blk of targetSet) {
+      if (blk >= lo && blk <= hi) return true;
+    }
+    return false;
+  };
+
+  const candidates = entries.filter(overlapsTargetBlocks).slice(0, 8);
+  if (candidates.length === 0) {
+    return emptyLoadedStateStreamFrames();
+  }
+
+  const remaining = new Set<number>(targetSet);
+  const mergedByBlock = new Map<number, readonly HistoricalStateStreamReplayBundle[]>();
+  const matchedRunIds: string[] = [];
+  const matchedPaths: string[] = [];
+  let anyAvailable = false;
+  let anyTruncated = false;
+  let totalLines = 0;
+  let policyLines = 0;
+  let parsedFrames = 0;
+  let malformedLines = 0;
+  let skippedOutOfFilter = 0;
+  const streamsSet = new Set<string>();
+
+  for (const entry of candidates) {
+    if (remaining.size === 0) break;
+    const runInfo: ResolvedLiveRunInfo = Object.freeze({
+      ...entry,
+      selector: "explicit" as const,
+      usedSudoReader,
+    });
+    try {
+      const res = readStateStreamReplayBundlesForRun(runInfo, {
+        targetBlocks: remaining,
+        maxBytes: input.maxBytes,
+      });
+      if (!res.available) continue;
+      anyAvailable = true;
+      if (res.truncated) anyTruncated = true;
+      totalLines += res.stats.totalLines;
+      policyLines += res.stats.policyLines;
+      parsedFrames += res.stats.parsedFrames;
+      malformedLines += res.stats.malformedLines;
+      skippedOutOfFilter += res.stats.skippedOutOfFilter;
+      for (const s of res.stats.streamsCovered) streamsSet.add(s);
+      if (res.bundlesByBlock.size > 0) {
+        matchedRunIds.push(entry.runId);
+        if (res.sourcePath) matchedPaths.push(res.sourcePath);
+        for (const [blk, list] of res.bundlesByBlock.entries()) {
+          if (!mergedByBlock.has(blk)) {
+            mergedByBlock.set(blk, list);
+            remaining.delete(blk);
+          }
+        }
+      }
+    } catch {
+      // Non-fatal: continue searching other runs.
+    }
+  }
+
+  const mergedBundles: HistoricalStateStreamReplayBundle[] = [];
+  for (const blk of [...mergedByBlock.keys()].sort((a, b) => a - b)) {
+    mergedBundles.push(...mergedByBlock.get(blk)!);
+  }
+  return Object.freeze({
+    available: anyAvailable,
+    sourceRunId: matchedRunIds.length > 0 ? matchedRunIds.join(",") : null,
+    sourcePath: matchedPaths.length > 0 ? matchedPaths.join(",") : null,
+    truncated: anyTruncated,
+    bundles: Object.freeze(mergedBundles),
+    bundlesByBlock: mergedByBlock,
+    stats: Object.freeze({
+      totalLines,
+      policyLines,
+      parsedFrames,
+      malformedLines,
+      skippedOutOfFilter,
+      blocksCovered: mergedByBlock.size,
+      streamsCovered: Object.freeze([...streamsSet].sort()),
+    }),
+  });
 }
 
 function readOrderflowSegmentsInRangeWithIntegrity(

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { ethers } from "ethers";
@@ -59,9 +60,15 @@ import { ethSimulateV1AmountFeeBasis } from "../simulator/eth-simulate-v1.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import {
   LatestWinsStateStreamRunner,
+  LIVE_STATE_STREAM_FRAMES_SCHEMA,
+  LiveStateStreamFrameRecorder,
   parseBuilderStateStreamTriggerEnv,
   startBuilderStateStreamTrigger,
 } from "../runtime/builder-state-stream-trigger.js";
+import {
+  parseRecordedLiveStateStreamFramesJsonl,
+  replayHistoricalStateStream,
+} from "../backrun/state-stream-historical-replay.js";
 import {
   parseBackrunTriggerConfig,
   parsePublicMempoolPammOverlayMode,
@@ -5164,4 +5171,288 @@ test("Astra Fix #3: State-Stream Wave 2 prioritizes coarse Tier-1 lowering BEFOR
   assert.equal(wavesB.length, 2);
   assert.equal(wavesB[1]!.wave, 2);
   assert.ok(wavesB[1]!.coinbaseBidWei > wavesB[0]!.coinbaseBidWei);
+});
+
+test("default live State-Stream frame recording env config: enabled by default sibling to shadow log and supports opt-out/overrides", () => {
+  const defaultCfg = parseBuilderStateStreamTriggerEnv({
+    env: {
+      SEARCHER_STATE_STREAM_SHADOW_LOG: "/tmp/live-run-x/state-stream-shadow.jsonl",
+    },
+  });
+  assert.equal(defaultCfg.recordFrames, true);
+  assert.equal(defaultCfg.framesLogPath, "/tmp/live-run-x/state-stream-frames.jsonl");
+  assert.equal(defaultCfg.framesMaxPerBlock, 12);
+  assert.equal(defaultCfg.framesMaxBytes, 64 * 1024 * 1024);
+
+  const backrunSiblingCfg = parseBuilderStateStreamTriggerEnv({
+    env: {
+      SEARCHER_BACKRUN_SHADOW_LOG: "/tmp/live-run-y/backrun-shadow.jsonl",
+    },
+  });
+  assert.equal(backrunSiblingCfg.recordFrames, true);
+  assert.equal(backrunSiblingCfg.framesLogPath, "/tmp/live-run-y/state-stream-frames.jsonl");
+
+  const optOutCfg = parseBuilderStateStreamTriggerEnv({
+    env: {
+      SEARCHER_STATE_STREAM_SHADOW_LOG: "/tmp/live-run-x/state-stream-shadow.jsonl",
+      SEARCHER_STATE_STREAM_RECORD_FRAMES: "0",
+    },
+  });
+  assert.equal(optOutCfg.recordFrames, false);
+  assert.equal(optOutCfg.framesLogPath, null);
+
+  const customCfg = parseBuilderStateStreamTriggerEnv({
+    env: {
+      SEARCHER_STATE_STREAM_FRAMES_LOG: "/tmp/custom/frames.jsonl",
+      SEARCHER_STATE_STREAM_FRAMES_MAX_PER_BLOCK: "6",
+      SEARCHER_STATE_STREAM_FRAMES_MAX_BYTES: "2048",
+    },
+  });
+  assert.equal(customCfg.recordFrames, true);
+  assert.equal(customCfg.framesLogPath, "/tmp/custom/frames.jsonl");
+  assert.equal(customCfg.framesMaxPerBlock, 6);
+  assert.equal(customCfg.framesMaxBytes, 2048);
+});
+
+test("LiveStateStreamFrameRecorder -> parseRecordedLiveStateStreamFramesJsonl -> replayHistoricalStateStream round-trip with lowering metrics, dedup, caps, future-frame buffering, and secret-free wsUrl omission", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ss-frames-rt-"));
+  const framesPath = join(dir, "nested", "state-stream-frames.jsonl");
+  try {
+    const recorder = new LiveStateStreamFrameRecorder({
+      filePath: framesPath,
+      maxFramesPerBlock: 2,
+      maxTotalBytes: 256 * 1024,
+    });
+    recorder.setStreamPolicy("titan-eu", {
+      evalTimeoutMs: 280,
+      maxProbeEdges: 60,
+      slotCutoffGraceMs: 1200,
+      minNetProfitWei: "1000000000000",
+      minBidStepBps: 500,
+      minBidStepWei: "5000000000000",
+      maxReplacementsPerBlock: 24,
+      maxSameSnapshotUpgrades: 1,
+      requireTrustedMetadataForWave: true,
+    });
+
+    // Lazy creation: setting policy alone must NOT touch disk.
+    assert.equal(existsSync(framesPath), false);
+
+    const headN: BackrunBlockHeader = {
+      ...SAMPLE_HEAD,
+      number: 26_654_487,
+      hash: "0x" + "11".repeat(32),
+      timestamp: Math.floor(Date.now() / 1000) - 2,
+    };
+    const headNext: BackrunBlockHeader = {
+      ...headN,
+      number: 26_654_488,
+      hash: "0x" + "22".repeat(32),
+      parentHash: headN.hash,
+      timestamp: headN.timestamp + 12,
+    };
+
+    const makeSnap = (
+      seq: number,
+      targetBlock: number,
+      slotValHex: string | null,
+      receivedAtMs: number,
+    ): BuilderStateStreamSnapshot => {
+      const mergedStateDiff: SanitizedStateDiffOverrides =
+        slotValHex === null
+          ? Object.freeze({})
+          : Object.freeze({
+              [ORACLE_DA7]: Object.freeze({
+                ["0x" + "0".repeat(63) + "1"]: "0x" + slotValHex.padStart(64, "0"),
+              }),
+            });
+      const digest = computeStateDiffDigest(mergedStateDiff);
+      const active = slotValHex !== null;
+      return Object.freeze({
+        streamName: "titan-eu",
+        wsUrl: "wss://secret-host.example/ws?apiKey=SUPER_SECRET_TOKEN_123",
+        connectionEpoch: 1,
+        seq,
+        targetBlock,
+        targetSlot: null,
+        feeRecipient: DEFAULT_TITAN_FEE_RECIPIENT,
+        hasTrustedMetadata: active,
+        receivedAtMs,
+        earliestExpiresAtMs: receivedAtMs + 1500,
+        activeVenueCount: active ? 1 : 0,
+        venues: active
+          ? Object.freeze([
+              Object.freeze({
+                venueKey: "titan-eu:goliath",
+                quoteAddress: POOL_TEMPEST,
+                maker: "goliath",
+                pricedAddresses: Object.freeze([POOL_TEMPEST]),
+                stateDiffAddresses: Object.freeze([ORACLE_DA7]),
+                stateDiff: mergedStateDiff,
+                inputDigest: digest,
+                updatedAtMs: receivedAtMs,
+                expiresAtMs: receivedAtMs + 1500,
+              }),
+            ])
+          : Object.freeze([]),
+        pricedAddresses: active ? Object.freeze([POOL_TEMPEST]) : Object.freeze([]),
+        stateDiffAddresses: active ? Object.freeze([ORACLE_DA7]) : Object.freeze([]),
+        withdrawnAddresses: active ? Object.freeze([]) : Object.freeze([POOL_TEMPEST]),
+        conflictingAddresses: Object.freeze([]),
+        mergedStateDiff,
+        stateDiffDigest: digest,
+        slotCount: active ? 1 : 0,
+        venueInputDigests: active ? Object.freeze({ "titan-eu:goliath": digest }) : Object.freeze({}),
+      });
+    };
+
+    const baseTs = headN.timestamp * 1000 + 2_000;
+    // Frame 1: active
+    assert.equal(recorder.recordSnapshot({ streamName: "titan-eu", snap: makeSnap(1, 26_654_488, "a", baseTs), parentHead: headN }), true);
+    // Frame 2: duplicate digest -> dropped
+    assert.equal(recorder.recordSnapshot({ streamName: "titan-eu", snap: makeSnap(2, 26_654_488, "a", baseTs + 50), parentHead: headN }), false);
+    // Frame 3: changed active -> recorded (hits maxFramesPerBlock=2)
+    assert.equal(recorder.recordSnapshot({ streamName: "titan-eu", snap: makeSnap(3, 26_654_488, "b", baseTs + 100), parentHead: headN }), true);
+    // Frame 4: 3rd active frame -> dropped by block cap
+    assert.equal(recorder.recordSnapshot({ streamName: "titan-eu", snap: makeSnap(4, 26_654_488, "c", baseTs + 150), parentHead: headN }), false);
+    // Frame 5: withdrawal transition after active -> allowed via +1 withdrawal slot!
+    assert.equal(recorder.recordSnapshot({ streamName: "titan-eu", snap: makeSnap(5, 26_654_488, null, baseTs + 400), parentHead: headN }), true);
+    // Frame 6: early next-block frame arriving while head is still headN (targetBlock = headN + 2) -> buffered
+    assert.equal(recorder.recordSnapshot({ streamName: "titan-eu", snap: makeSnap(6, 26_654_489, "d", baseTs + 11_900), parentHead: headN }), true);
+    assert.equal(recorder.metrics().bufferedFutureFrames, 1);
+
+    // Canonical head advances to headNext -> flushes buffered frame 6 with exact headNext hash!
+    recorder.onCanonicalHead(headNext);
+    await recorder.close();
+
+    const m = recorder.metrics();
+    assert.equal(m.recordedPolicies, 1);
+    assert.equal(m.recordedFrames, 4); // seq 1, 3, 5 (block 26654488) + seq 6 (block 26654489)
+    assert.equal(m.droppedDuplicate, 1);
+    assert.equal(m.droppedBlockCap, 1);
+    assert.equal(m.writeErrors, 0);
+
+    const rawOnDisk = readFileSync(framesPath, "utf8");
+    assert.ok(rawOnDisk.includes(LIVE_STATE_STREAM_FRAMES_SCHEMA));
+    assert.ok(!rawOnDisk.includes("SUPER_SECRET_TOKEN_123"), "wsUrl/tokens MUST never be persisted into state-stream-frames.jsonl");
+
+    // Append a malformed trailing line to simulate process crash mid-write -> parser must tolerate it.
+    const parsed = parseRecordedLiveStateStreamFramesJsonl(rawOnDisk + '{"type":"frame","truncated":');
+    assert.equal(parsed.stats.policyLines, 1);
+    assert.equal(parsed.stats.parsedFrames, 4);
+    assert.equal(parsed.stats.malformedLines, 1);
+    assert.equal(parsed.stats.blocksCovered, 2);
+    assert.equal(parsed.bundles.length, 2);
+
+    const b488 = parsed.bundlesByBlock.get(26_654_488)![0]!;
+    assert.equal(b488.parentBlock, 26_654_487);
+    assert.equal(b488.parentBlockHash, headN.hash);
+    assert.equal(b488.streamName, "titan-eu");
+    assert.equal(b488.policy?.evalTimeoutMs, 280);
+    assert.deepEqual(b488.frames.map((f) => f.seq), [1, 3, 5]);
+
+    const b489 = parsed.bundlesByBlock.get(26_654_489)![0]!;
+    assert.equal(b489.parentBlock, 26_654_488);
+    assert.equal(b489.parentBlockHash, headNext.hash);
+    assert.deepEqual(b489.frames.map((f) => f.seq), [6]);
+
+    // Replay b488 through production replayHistoricalStateStream and verify lowering + timing metrics!
+    const fakeVictimRuntime = {
+      currentHead: () => headN,
+      graph: {
+        currentSourceBlock: headN.number,
+        currentSourceBlockHash: headN.hash,
+        currentSourceGeneration: headN.number,
+        quotedEdgeCount: 2,
+        standbyEdgeCount: 0,
+      },
+      resolveStateStreamEdges: () => ({
+        pricedEdgeIds: ["edge-pamm-1"],
+        stateDiffEdgeIds: ["edge-pamm-1"],
+        skippedBlockMismatch: false,
+      }),
+      evaluateStateOverride: async (evalInput: {
+        readonly snapshotSeq: number;
+        readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
+      }) => {
+        if (evalInput.snapshotSeq === 1) {
+          await evalInput.onWaveReady?.({
+            wave: 1,
+            victimTxHash: "0x" + "aa".repeat(32),
+            targetBlock: 26_654_488,
+            replacementUuid: "rep-1",
+            edgeIds: ["edge-pamm-1", "edge-back-2"],
+            amountInWeth: E18,
+            profitToken: ADDR.WETH,
+            bribeMode: "coinbase-transfer",
+            loweredMode: undefined,
+            executeCalldataHex: "0x061cf194",
+            sweepCalldataHex: "0x",
+            expectedGrossProfitWeth: 500_000_000_000_000n,
+            expectedBaseGasCostWei: 80_000_000_000_000n,
+            coinbaseBidWei: 380_000_000_000_000n,
+            expectedNetProfitWei: 40_000_000_000_000n,
+            gasUsed: 800_000n,
+            nextBaseFeePerGas: 100_000_000n,
+            evalMs: 112.4,
+          });
+          await evalInput.onWaveReady?.({
+            wave: 2,
+            victimTxHash: "0x" + "aa".repeat(32),
+            targetBlock: 26_654_488,
+            replacementUuid: "rep-1",
+            edgeIds: ["edge-pamm-1", "edge-back-2"],
+            amountInWeth: E18,
+            profitToken: ADDR.WETH,
+            bribeMode: "coinbase-transfer",
+            loweredMode: "symbolic(2/2)",
+            loweredSavedGas: 520_000n,
+            executeCalldataHex: "0x061cf194",
+            sweepCalldataHex: "0x",
+            expectedGrossProfitWeth: 500_000_000_000_000n,
+            expectedBaseGasCostWei: 28_000_000_000_000n,
+            coinbaseBidWei: 430_000_000_000_000n,
+            expectedNetProfitWei: 42_000_000_000_000n,
+            gasUsed: 280_000n,
+            nextBaseFeePerGas: 100_000_000n,
+            evalMs: 215.7,
+          });
+        }
+        return {
+          outcome: evalInput.snapshotSeq === 1 ? ("profitable_opportunity" as const) : ("no_overlay_cycles" as const),
+          targetBlock: 26_654_488,
+          overlayCandidatesCount: evalInput.snapshotSeq === 1 ? 3 : 0,
+          probedEdgesCount: 2,
+          timingsMs: { total: 215.7 },
+          diagnostics: {
+            cyclesTested: 1,
+            trialsSimulated: 4,
+            bestGrossWeth: evalInput.snapshotSeq === 1 ? 500_000_000_000_000n : 0n,
+            bestGasUsed: evalInput.snapshotSeq === 1 ? 280_000n : 0n,
+          },
+        };
+      },
+    };
+
+    const replayRes = await replayHistoricalStateStream({
+      bundle: b488,
+      victimRuntime: fakeVictimRuntime as never,
+      replayMode: "production",
+    });
+    assert.equal(replayRes.replayable, true);
+    assert.equal(replayRes.effectivePolicy.policySource, "recorded-bundle");
+    assert.equal(replayRes.withdrawnFrameCount, 1);
+    assert.equal(replayRes.wavesDispatched, 2);
+    assert.equal(replayRes.loweredWaveCount, 1);
+    assert.equal(replayRes.bestLoweredMode, "symbolic(2/2)");
+    assert.equal(replayRes.bestBidWei, "430000000000000");
+    assert.equal(replayRes.bestGasUsed, "280000");
+    assert.equal(replayRes.maxWaveEvalMs, 215.7);
+    assert.equal(replayRes.waves[0]!.loweredMode, null);
+    assert.equal(replayRes.waves[1]!.loweredMode, "symbolic(2/2)");
+    assert.equal(replayRes.waves[1]!.loweredSavedGas, "520000");
+    assert.equal(replayRes.waves[1]!.evalMs, 215.7);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
