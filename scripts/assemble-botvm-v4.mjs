@@ -16,7 +16,8 @@
  *   - New opcode `0x12 FAST_WETH_SWEEP`: `[0x12][bribeWei:12][minPostWeth:12][withdrawAmt:12][inner...]`
  *     skips cold pre-arb `WETH.balanceOf` (-2,534 gas) while preserving dust safety
  *   - Seamless handoff to legacy `runTopVM` for `0x04/0x06..0x09/0x0b..0x0d/0x0f`
- *   - Appends both `BOTVMV2\x10` and `BOTVMV3\x12` capability markers
+ *   - 0x16 TRY_SUBSCRIPT runs independent gas-capped self-calls under a profit guard.
+ *     Only the cold interpreter handles this opcode. Single routes keep the fast loop.
  */
 import { createRequire } from "node:module";
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
@@ -62,6 +63,7 @@ export const BOTVM_V3_MAGIC_BYTES = [
   0x42, 0x4f, 0x54, 0x56, 0x4d, 0x56, 0x32, 0x10,
   0x42, 0x4f, 0x54, 0x56, 0x4d, 0x56, 0x33, 0x12,
   0x42, 0x4f, 0x54, 0x56, 0x4d, 0x56, 0x34, 0x15,
+  0x42, 0x4f, 0x54, 0x56, 0x4d, 0x56, 0x34, 0x16,
 ];
 export const BOTVM_V4_MAGIC_BYTES = BOTVM_V3_MAGIC_BYTES;
 
@@ -1364,16 +1366,24 @@ function buildBotVmV2() {
   //   mode 2: [0x14][0x02][cdOff:2]  ( 3B after op) -> raw = calldataload(cdOff), require neg int256, TSTORE(DYN_AMT_SLOT, -raw)
   //   mode 3: [0x14][0x03][cdOff:2]  ( 3B after op) -> amt = calldataload(cdOff), require >0, TSTORE(DYN_AMT_SLOT, amt)
   //   mode 4: [0x14][0x04][amt:16]   (17B after op) -> TSTORE(DYN_AMT_SLOT, uint128(amt))
+  //   mode 5: [0x14][0x05][flags:1][cdOff:1][token:20] (23B after op = 24B total, 1 ABI word!) -> pay callback debt to CALLER
+  //   mode 6: [0x14][0x06][flags:1][cdOff:1][token:20][recipient:20] (43B after op = 44B total) -> pay callback debt to recipient
+  const LBL_14_M5 = asm.freshLabel("fast_14_m5");
+  const LBL_14_M6 = asm.freshLabel("fast_14_m6");
+  const LBL_14_PAY_DEBT = asm.freshLabel("fast_14_pay_debt");
+  const LBL_14_PAY_EXEC = asm.freshLabel("fast_14_pay_exec");
   asm.stackDepth = 4; // [ret, end, ip', 0x14]
   asm.markLabel(LBL_OP_14);
   pop1(); // [ret, end, ip']
   dup(2); dup(2); push(3n); raw(0x01, 2, 1); raw(0x11, 2, 1); jmpi(getFailStub("script size bounds"));
   dup(1); raw(0x35, 1, 1); // [ret, end, ip', w]
-  dup(1); push(248n); raw(0x1c, 2, 1); // [ret, end, ip', w, mode]
-  dup(1); push(1n); raw(0x14, 2, 1); jmpi(LBL_14_M1);
+  dup(1); push(0n); raw(0x1a, 2, 1); // [ret, end, ip', w, mode = byte(0, w)]
+  dup(1); push(5n); raw(0x14, 2, 1); jmpi(LBL_14_M5);
   dup(1); push(2n); raw(0x14, 2, 1); jmpi(LBL_14_M2);
-  dup(1); push(3n); raw(0x14, 2, 1); jmpi(LBL_14_M3);
   dup(1); push(4n); raw(0x14, 2, 1); jmpi(LBL_14_M4);
+  dup(1); push(1n); raw(0x14, 2, 1); jmpi(LBL_14_M1);
+  dup(1); push(3n); raw(0x14, 2, 1); jmpi(LBL_14_M3);
+  dup(1); push(6n); raw(0x14, 2, 1); jmpi(LBL_14_M6);
   // mode 0 require mode == 0:
   raw(0x15, 1, 1); raw(0x15, 1, 1); jmpi(getFailStub("invalid opcode")); // [ret, end, ip', w]
   swap(1); push(21n); raw(0x01, 2, 1); // [ret, end, w, nextIp]
@@ -1424,6 +1434,42 @@ function buildBotVmV2() {
   swap(1); push(8n); raw(0x1b, 2, 1); push(128n); raw(0x1c, 2, 1); // [ret, end, nextIp, amt]
   dup(1); raw(0x15, 1, 1); jmpi(getFailStub("min profit"));
   push(DYN_AMT_SLOT); raw(0x5d, 2, 0);
+  jmp(LBL_FAST_LOOP);
+
+  asm.stackDepth = 5; // [ret, end, ip', w, mode=5 (PAY_CB_DEBT_CALLER)]
+  asm.markLabel(LBL_14_M5);
+  pop1(); swap(1); push(23n); raw(0x01, 2, 1); // [ret, end, w, nextIp]
+  dup(3); dup(2); raw(0x11, 2, 1); jmpi(getFailStub("script size bounds"));
+  swap(1); raw(0x33, 0, 1); // [ret, end, nextIp, w, CALLER]
+  jmp(LBL_14_PAY_DEBT);
+
+  asm.stackDepth = 5; // [ret, end, ip', w, mode=6 (PAY_CB_DEBT_TO)]
+  asm.markLabel(LBL_14_M6);
+  pop1(); dup(2); push(43n); raw(0x01, 2, 1); // [ret, end, ip', w, nextIp]
+  dup(4); dup(2); raw(0x11, 2, 1); jmpi(getFailStub("script size bounds"));
+  swap(2); push(23n); raw(0x01, 2, 1); raw(0x35, 1, 1); push(96n); raw(0x1c, 2, 1); // [ret, end, nextIp, w, recipient]
+
+  asm.stackDepth = 5; // [ret, end, nextIp, w, recipient]
+  asm.markLabel(LBL_14_PAY_DEBT);
+  push(SEL_TRANSFER << 224n); push(0n); raw(0x52, 2, 0);
+  push(4n); raw(0x52, 2, 0); // mem[4] = recipient -> [ret, end, nextIp, w]
+  dup(1); push(2n); raw(0x1a, 2, 1); // [ret, end, nextIp, w, cdOff = byte(2, w)]
+  raw(0x36, 0, 1); dup(2); push(32n); raw(0x01, 2, 1); raw(0x11, 2, 1); jmpi(getFailStub("runtime calldata bounds"));
+  raw(0x35, 1, 1); // [ret, end, nextIp, w, debt]
+  dup(1); raw(0x15, 1, 1); jmpi(getFailStub("runtime amount mismatch"));
+  dup(1); push(255n); raw(0x1c, 2, 1); jmpi(getFailStub("runtime signed range"));
+  dup(2); push(1n); raw(0x1a, 2, 1); raw(0x15, 1, 1); jmpi(LBL_14_PAY_EXEC); // flags = byte(1, w) == 0 -> skip cap
+  dup(1); push(DYN_AMT_SLOT); raw(0x5c, 1, 1); raw(0x10, 2, 1); jmpi(getFailStub("runtime amount mismatch"));
+  asm.stackDepth = 5; // [ret, end, nextIp, w, debt]
+  asm.markLabel(LBL_14_PAY_EXEC);
+  push(0x24n); raw(0x52, 2, 0); // mem[0x24] = debt -> [ret, end, nextIp, w]
+  push(24n); raw(0x1b, 2, 1); push(96n); raw(0x1c, 2, 1); // [ret, end, nextIp, token]
+  push(0n); push(0n); push(0x44n); push(0n); push(0n); dup(6); raw(0x5a, 0, 1); raw(0xf1, 7, 1); // [ret, end, nextIp, token, ok]
+  swap(1); pop1(); // [ret, end, nextIp, ok]
+  raw(0x15, 1, 1); jmpi(LBL_FAST_BUBBLE_CALL);
+  push(32n); raw(0x3d, 0, 1); raw(0x10, 2, 1); jmpi(LBL_FAST_LOOP);
+  push(32n); push(0n); push(0n); raw(0x3e, 3, 0);
+  push(0n); raw(0x51, 1, 1); raw(0x15, 1, 1); jmpi(getFailStub("runtime external call"));
   jmp(LBL_FAST_LOOP);
 
   // ── 0x15 PROFIT_DELTA_GUARD: [token:20][minProfit:12][innerScript:remaining] ──
@@ -2623,6 +2669,48 @@ function buildBotVmV2() {
   // ═══════════════════════════════════════════════════════════════════════
   // 7. TOP-LEVEL VM INTERPRETER (Opcodes 0x00 .. 0x10 + 0x0e / 0x0f Fast Path)
   // ═══════════════════════════════════════════════════════════════════════
+  // Terminal 0x16 TRY_SUBSCRIPT: repeated [gasLimit:u24][size:u24][script:size].
+  // Keep the dispatch at the former invalid-opcode leaf so existing scripts
+  // execute exactly the same instructions. Only owner-issued, guarded programs
+  // may start groups. Each child has its own revert boundary and a gas ceiling.
+  function emitTrySubscripts() {
+    ifThen(iszero(eq(get("op"), 0x16n)), () => fail("invalid opcode"));
+    ifThen(iszero(and(get("inSweep"), eq(caller(), owner()))), () => fail("unguarded groups"));
+    ifThen(tload(STATE_SLOT), () => fail("active callback"));
+    set("scratch", mload(0x40n));
+    mstore(get("scratch"), shl(224n, SEL_EXEC_SUBSCRIPT));
+    mstore(add(get("scratch"), 4n), 32n);
+    set("ok", 0n);
+    // Token balances and pool state carry over, VM registers must not.
+    tstore(DYN_AMT_SLOT, 0n);
+    tstore(DYN_BASE_SLOT, 0n);
+    whileLoop(
+      () => lt(get("ip"), get("endPos")),
+      () => {
+        need(get("ip"), get("endPos"), 6n, "script size bounds");
+        set("val", u24At(get("ip")));
+        set("size", u24At(add(get("ip"), 3n)));
+        ifThen(or(iszero(get("size")), iszero(get("val"))), () => fail("empty group"));
+        set("ip", add(get("ip"), 6n));
+        need(get("ip"), get("endPos"), get("size"), "script slice bounds");
+        mstore(add(get("scratch"), 36n), get("size"));
+        copyToMem(add(get("scratch"), 68n), get("ip"), get("size"));
+        // execSubscript checks the explicit length. No ABI padding or returndata
+        // copy is needed. A failed call rolls back that group only.
+        const success = callExpr(get("val"), address(), 0n, get("scratch"), add(68n, get("size")), 0n, 0n);
+        ifThen(success, () => {
+          set("ok", 1n);
+          tstore(STATE_SLOT, 0n);
+          tstore(CALLBACK_HASH_SLOT, 0n);
+          tstore(DYN_AMT_SLOT, 0n);
+          tstore(DYN_BASE_SLOT, 0n);
+        });
+        set("ip", add(get("ip"), get("size")));
+      },
+    );
+    ifThen(iszero(get("ok")), () => fail("no successful group"));
+  }
+
   emitSubBody(subRunTopVM, (ret) => {
     set("len", sub(get("endPos"), get("startPos")));
     ifThen(iszero(get("len")), () => ret(get("endPos")));
@@ -2884,7 +2972,7 @@ function buildBotVmV2() {
                                                                 copyToMem(get("scratch"), add(get("ip"), 3n), get("size"));
                                                                 evmRevert(get("scratch"), get("size"));
                                                               },
-                                                              () => fail("invalid opcode"),
+                                                              emitTrySubscripts,
                                                             ),
                                                         ),
                                                     ),
@@ -3078,7 +3166,7 @@ export function writeBotVmV4Artifact(outputPath = resolve(root, "out/BotVM.sol/B
   };
 
   const metadataObj = {
-    compiler: { version: "botvm-v4-cancun-macro-asm/4.0.0" },
+    compiler: { version: "botvm-v4-cancun-macro-asm/4.1.0" },
     language: "Solidity",
     output: { abi },
     settings: {
@@ -3113,7 +3201,7 @@ export function writeBotVmV4Artifact(outputPath = resolve(root, "out/BotVM.sol/B
     rawMetadata,
     metadata: metadataObj,
     buildProvenance: {
-      compiler: "botvm-v4-cancun-macro-asm/4.0.0",
+      compiler: "botvm-v4-cancun-macro-asm/4.1.0",
       evmVersion: "cancun",
       zeroCopyCalldata: true,
       pureStackDirectEngine: true,
@@ -3123,6 +3211,7 @@ export function writeBotVmV4Artifact(outputPath = resolve(root, "out/BotVM.sol/B
       dynCallOpcode: "0x13",
       dynCaptureOpcode: "0x14",
       profitDeltaGuardOpcode: "0x15",
+      trySubscriptOpcode: "0x16",
       sourceHashes,
     },
   };

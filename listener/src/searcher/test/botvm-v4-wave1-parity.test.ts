@@ -48,10 +48,19 @@ import {
 } from "../../encoder.js";
 import { buildSignedBackrunTx } from "../../submitter.js";
 import { BackrunRouteCompilerImpl } from "../backrun/backrun-route-compiler.js";
+import { VictimOverlayEvaluator } from "../backrun/victim-evaluator.js";
+import type { BackrunEvaluatedWave } from "../backrun/types.js";
+import { PRODUCTION_EXECUTION_SETTINGS } from "../production-startup-package.mjs";
 import { directRevertedRuntimeHop, supportsHopDiagnostics } from "../simulator/direct-revert-hop.js";
-import { EthSimulateV1Simulator } from "../simulator/eth-simulate-v1.js";
+import { EthSimulateV1Simulator, executionSimulationOptions } from "../simulator/eth-simulate-v1.js";
 import { runFinalSimWithLowering } from "../simulator/final-sim-lowering.js";
+import { normalizeSelectorNativeExecutionDefinition } from "../venues/selector-native-definition.js";
+import { PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG as familyCatalog } from "../venues/production-family-composition.js";
+import { issueSelectorCurrentSourceRoutes } from "../venues/selector-source-issued-route.js";
+import { buildFamilyRuntimeAmountLeg } from "../venues/adapter-family-runtime.js";
+import { createStrictCentralAdapterRuntime } from "../strict-central-adapter-runtime.js";
 const SOLVER_BATCH_PROBE_SELECTOR = "0xba7c1000";
+const SOLVER_PARAMETRIC_PROBE_SELECTOR = "0xba7c2000";
 import type { ResolvedPlan } from "../solver/solver.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -332,10 +341,18 @@ function buildMockPrioPoolHex(): string {
   emit(0x81, 0x10); jmpTo("rev", true); // curBal < tracked + amountIn -> revert!
   push1(0x01); emit(0x55); // sload(1) = curBal
 
-  // outAmt = (amountIn(@36) * sload(0)) / 1_000_000
-  push3(1_000_000);
-  emit(0x5f, 0x54);
-  push1(0x24); emit(0x35, 0x02, 0x04); // [outAmt]
+  // effRate = sload(0) - (amountIn(@36) * sload(2)) / 1000 (when slot[2] == 0, effRate == sload(0))
+  push1(0x02); emit(0x54); push1(0x24); emit(0x35, 0x02); // [amountIn * sload(2)]
+  emit(0x61, 0x03, 0xe8, 0x90, 0x04); // [slip = (amountIn * sload(2)) / 1000]
+  emit(0x5f, 0x54); // [sload(0), slip]
+  emit(0x81, 0x81, 0x11); jmpTo("rateOk", true); // sload(0) > slip -> rateOk
+  jmpTo("rev", false);
+  mark("rateOk");
+  emit(0x03); // [effRate = sload(0) - slip]
+  // outAmt = (amountIn(@36) * effRate) / 1_000_000
+  push1(0x24); emit(0x35, 0x02); // [amountIn * effRate]
+  push3(1_000_000); emit(0x90, 0x04); // [outAmt]
+  emit(0x80, 0x15); jmpTo("rev", true);
   emit(0x80); push1(0x60); emit(0x52); // mem[0x60] = outAmt
 
   // tokenOut(@68).transfer(recipient(@100), outAmt)
@@ -530,6 +547,96 @@ function buildFamilyStyleUniV3Program(tokenIn: string, pool: string, executor: s
   return ethers.hexlify(outer.bytes());
 }
 
+const selector128Definition = normalizeSelectorNativeExecutionDefinition(
+  JSON.parse(
+    readFileSync(
+      new URL("../venues/selector-native/selector-128acb08-family/selector-128acb08.json", import.meta.url),
+      "utf8",
+    ),
+  ),
+);
+const selector5a8Definition = normalizeSelectorNativeExecutionDefinition(
+  JSON.parse(
+    readFileSync(
+      new URL("../venues/selector-native/selector-5a837efd-family/selector-5a837efd.json", import.meta.url),
+      "utf8",
+    ),
+  ),
+);
+
+async function compileRealProductionFamilyLeg(input: {
+  readonly selector: "0x128acb08" | "0x5a837efd";
+  readonly poolAddress: string;
+  readonly tokenIn: string;
+  readonly tokenOut: string;
+  readonly executor: string;
+  readonly origin: string;
+  readonly token0?: string;
+  readonly token1?: string;
+  readonly quoteToken?: string;
+  readonly rpcRead?: (to: string, data: string) => Promise<string>;
+  readonly rpcReadCode?: (addr: string) => Promise<string>;
+}) {
+  const def = input.selector === "0x128acb08" ? selector128Definition : selector5a8Definition;
+  const src = { number: 26654541, generation: 1, hash: "0x" + "11".repeat(32) };
+  const wordAddr = (a: string) => "0x" + "00".repeat(12) + a.toLowerCase().replace(/^0x/, "");
+  const issued = await issueSelectorCurrentSourceRoutes({
+    catalog: familyCatalog,
+    definition: def,
+    edge: {
+      chainId: 1 as const,
+      selector: input.selector,
+      poolAddress: input.poolAddress.toLowerCase(),
+      tokenIn: input.tokenIn.toLowerCase(),
+      tokenOut: input.tokenOut.toLowerCase(),
+    },
+    source: src,
+    executor: input.executor.toLowerCase(),
+    transactionOrigin: input.origin.toLowerCase(),
+    read:
+      input.rpcRead ??
+      (async (_to, data) => {
+        const sel = data.slice(0, 10).toLowerCase();
+        if (sel === "0x0dfe1681") return wordAddr(input.token0!);
+        if (sel === "0xd21220a7") return wordAddr(input.token1!);
+        if (sel === "0x78892cea") return wordAddr(input.quoteToken!);
+        return "0x" + "00".repeat(32);
+      }),
+    readCode: input.rpcReadCode ?? (async () => "0x6001"),
+  });
+  assert(issued.alternatives.length >= 1, `expected issued route for ${input.selector}: ${issued.issues.join("; ")}`);
+  const rt = createStrictCentralAdapterRuntime({
+    executor: input.executor.toLowerCase(),
+    transactionOrigin: input.origin.toLowerCase(),
+    provider: {
+      call: async () => { throw new Error("no unexpected rpc"); },
+      getCode: async () => { throw new Error("no unexpected rpc"); },
+      getStorage: async () => { throw new Error("no unexpected rpc"); },
+    },
+    generationFence: { assertCurrent() {} },
+  });
+  const compiledLegs = issued.alternatives
+    .map((alt) => {
+      const handle = alt.instance.routeHandles.find((h) => h.routeKey === alt.routeKey)!;
+      return buildFamilyRuntimeAmountLeg({
+        family: familyCatalog.forFamily(alt.instance.familyId),
+        route: handle,
+        source: src,
+        runtime: rt,
+        executor: input.executor.toLowerCase(),
+        runtimeEvidence: [],
+        actionOwnership: familyCatalog,
+      });
+    })
+    .filter((l): l is NonNullable<typeof l> => Boolean(l?.program));
+  const leg =
+    compiledLegs.find((l) => l.program.toLowerCase().includes("fa461e33")) ??
+    compiledLegs[0];
+  assert(leg?.program, `expected compiled FamilyRuntimeAmountLeg for ${input.selector}`);
+  assert.equal(leg.inputMode, "maximum", `real Family ${input.selector} leg must have inputMode='maximum'`);
+  return leg;
+}
+
 test("BotVM v4 Hard Gates 1..4: CREATE parity, Wave1 <= OriginalWave2 Gas, 4-Tier Cycle Rotation, M0..M4 Anti-Cheat + 2-wei Dust + 0x15 Non-WETH Floor, 0 Wave2, 1-RTT BatchProbe & <1ms Compile", async () => {
   register({
     ...morphoFlashAdapter,
@@ -631,13 +738,44 @@ test("BotVM v4 Hard Gates 1..4: CREATE parity, Wave1 <= OriginalWave2 Gas, 4-Tie
     await setSlot(UNIV3_2, 2, 1_005_000n);
     await setSlot(PRIO_POOL, 0, 1_020_000n);
 
-    const progPrio = buildFamilyStylePrioProgram(WBTC, USDC, PRIO_POOL, v4Addr);
-    const progV3_1 = buildFamilyStyleUniV3Program(USDC, UNIV3_1, v4Addr);
-    const progV3_2 = buildFamilyStyleUniV3Program(MID, UNIV3_2, v4Addr);
+    // Compile REAL production Family legs (`selector-128acb08` & `selector-5a837efd`, all carrying `inputMode: "maximum"`)!
+    // Note canonical UniV3 token0 < token1 ordering on UNIV3_1 (MID 0x72df.. < USDC 0xa0b8..) & UNIV3_2 (WBTC 0x2260.. < MID 0x72df..).
+    const realLegPrio = await compileRealProductionFamilyLeg({
+      selector: "0x5a837efd",
+      poolAddress: PRIO_POOL,
+      tokenIn: WBTC,
+      tokenOut: USDC,
+      executor: v4Addr,
+      origin: owner.address,
+      quoteToken: USDC,
+    });
+    const realLegV3_1 = await compileRealProductionFamilyLeg({
+      selector: "0x128acb08",
+      poolAddress: UNIV3_1,
+      tokenIn: USDC,
+      tokenOut: MID,
+      executor: v4Addr,
+      origin: owner.address,
+      token0: MID,
+      token1: USDC,
+    });
+    const realLegV3_2 = await compileRealProductionFamilyLeg({
+      selector: "0x128acb08",
+      poolAddress: UNIV3_2,
+      tokenIn: MID,
+      tokenOut: WBTC,
+      executor: v4Addr,
+      origin: owner.address,
+      token0: WBTC,
+      token1: MID,
+    });
+    const progPrio = realLegPrio.program;
+    const progV3_1 = realLegV3_1.program;
+    const progV3_2 = realLegV3_2.program;
 
-    assert.equal(isHop0ExactInFlashCapableProgram(progPrio, v4Addr), false, "Push-first Prio is NOT Hop-0 flash capable");
-    assert.equal(isHop0ExactInFlashCapableProgram(progV3_1, v4Addr), true, "UniV3 IS structurally Hop-0 flash capable");
-    assert.equal(isHop0ExactInFlashCapableProgram(progV3_2, v4Addr), true, "UniV3_2 IS structurally Hop-0 flash capable");
+    assert.equal(isHop0ExactInFlashCapableProgram(progPrio, v4Addr, realLegPrio.inputMode), false, "Push-first Prio is NOT Hop-0 flash capable");
+    assert.equal(isHop0ExactInFlashCapableProgram(progV3_1, v4Addr, realLegV3_1.inputMode), true, "Real Family maximum UniV3_1 MUST be Hop-0 flash capable");
+    assert.equal(isHop0ExactInFlashCapableProgram(progV3_2, v4Addr, realLegV3_2.inputMode), true, "Real Family maximum UniV3_2 MUST be Hop-0 flash capable");
 
     // ──────────────────────────────────────────────────────────────────────────
     // GATE 1a: 4-Tier Shared Flash-First Cycle Rotation Verification
@@ -646,11 +784,16 @@ test("BotVM v4 Hard Gates 1..4: CREATE parity, Wave1 <= OriginalWave2 Gas, 4-Tie
     const eV3_1 = "edge:v3:usdc-mid";
     const eV3_2 = "edge:v3:mid-wbtc";
     const edgeMap = new Map<string, any>([
-      [ePrio, { target: PRIO_POOL, tokenIn: WBTC, tokenOut: USDC, adapterId: "prio", slotKind: "swap", edgeKind: "swap", leavesStandingPosition: false, instanceKey: PRIO_POOL, resources: [PRIO_POOL] }],
-      [eV3_1, { target: UNIV3_1, tokenIn: USDC, tokenOut: MID, adapterId: "univ3", slotKind: "swap", edgeKind: "swap", leavesStandingPosition: false, instanceKey: UNIV3_1, resources: [UNIV3_1] }],
-      [eV3_2, { target: UNIV3_2, tokenIn: MID, tokenOut: WBTC, adapterId: "univ3", slotKind: "swap", edgeKind: "swap", leavesStandingPosition: false, instanceKey: UNIV3_2, resources: [UNIV3_2] }],
+      [ePrio, { edgeId: ePrio, target: PRIO_POOL, tokenIn: WBTC, tokenOut: USDC, adapterId: "prio", slotKind: "swap", edgeKind: "swap", leavesStandingPosition: false, instanceKey: PRIO_POOL, resources: [PRIO_POOL], tokenEdge: { target: PRIO_POOL, tokenIn: WBTC, tokenOut: USDC, adapterId: "prio", slotKind: "swap", edgeKind: "swap", leavesStandingPosition: false } }],
+      [eV3_1, { edgeId: eV3_1, target: UNIV3_1, tokenIn: USDC, tokenOut: MID, adapterId: "univ3", slotKind: "swap", edgeKind: "swap", leavesStandingPosition: false, instanceKey: UNIV3_1, resources: [UNIV3_1], tokenEdge: { target: UNIV3_1, tokenIn: USDC, tokenOut: MID, adapterId: "univ3", slotKind: "swap", edgeKind: "swap", leavesStandingPosition: false } }],
+      [eV3_2, { edgeId: eV3_2, target: UNIV3_2, tokenIn: MID, tokenOut: WBTC, adapterId: "univ3", slotKind: "swap", edgeKind: "swap", leavesStandingPosition: false, instanceKey: UNIV3_2, resources: [UNIV3_2], tokenEdge: { target: UNIV3_2, tokenIn: MID, tokenOut: WBTC, adapterId: "univ3", slotKind: "swap", edgeKind: "swap", leavesStandingPosition: false } }],
     ]);
-    const progByEdge = new Map<string, string>([[ePrio, progPrio], [eV3_1, progV3_1], [eV3_2, progV3_2]]);
+    const realLegByEdge = new Map<string, typeof realLegV3_1>([
+      [ePrio, realLegPrio],
+      [eV3_1, realLegV3_1],
+      [eV3_2, realLegV3_2],
+    ]);
+    let graphWethToUsdc = 1_000_000n;
     const routeCompiler = new BackrunRouteCompilerImpl({
       graph: {
         getEdge: (id: string) => edgeMap.get(id),
@@ -658,23 +801,50 @@ test("BotVM v4 Hard Gates 1..4: CREATE parity, Wave1 <= OriginalWave2 Gas, 4-Tie
         getPublicQuote: () => undefined,
         // Make WBTC borrow depth LARGER in WETH terms than USDC (just like 26654541!),
         // proving Tier-2 Flash-First Rotation beats deeper Tier-4 Morpho WBTC!
-        valueTokenInWeth: (tok: string) =>
-          tok.toLowerCase() === WBTC.toLowerCase() ? ethers.parseEther("5") : ethers.parseEther("2"),
-        wethToTokenAmount: () => 1_000_000n,
+        valueTokenInWeth: (tok: string, amtRaw: bigint) =>
+          tok.toLowerCase() === WBTC.toLowerCase()
+            ? amtRaw * 50_000_000_000_000n
+            : (amtRaw * 1_000_000_000_000_000_000n) / graphWethToUsdc,
+        wethToTokenAmount: (_tok: string, wethAmt: bigint) =>
+          (wethAmt * graphWethToUsdc) / 1_000_000_000_000_000_000n,
       } as any,
       getFundingSession: () =>
         ({
           fundingLiquidityView: () => ({
-            borrowable: (tok: string) => (tok.toLowerCase() === MID.toLowerCase() ? 0n : 10_000_000_000n),
+            borrowable: (tok: string) => (tok.toLowerCase() === MID.toLowerCase() ? 0n : 100_000_000_000n),
           }),
-          fundingChoices: (tok: string) =>
-            tok.toLowerCase() === MID.toLowerCase()
+          fundingChoices: (tok: string, reqAmt = 0n) =>
+            tok.toLowerCase() === MID.toLowerCase() || reqAmt > 100_000_000_000n
               ? [] // MID is NOT a settlement asset in funding.json!
-              : [{ actionAdapterId: "morpho-flash", fundingId: `morpho:${tok}`, maxBorrow: 10_000_000_000n }],
+              : [{ actionAdapterId: "morpho-flash", fundingId: `morpho:${tok}`, maxBorrow: 100_000_000_000n }],
+          buildFundingRoot: (req: { asset: string; amount: bigint; children: readonly ResolvedPlan["root"][] }): ResolvedPlan["root"] => ({
+            adapterId: "morpho-flash",
+            target: MORPHO,
+            tokenIn: req.asset,
+            tokenOut: req.asset,
+            amount: req.amount,
+            params: {},
+            children: [
+              ...req.children,
+              {
+                adapterId: "erc20-approve",
+                target: req.asset,
+                tokenIn: req.asset,
+                tokenOut: req.asset,
+                amount: ethers.MaxUint256,
+                params: { spender: MORPHO, amount: ethers.MaxUint256, minimumAllowance: req.amount },
+                children: [],
+              },
+            ],
+          }),
         }) as any,
       getLegSession: (edge: any) =>
         ({
-          compileExecutionLeg: () => ({ actionAdapterId: edge.adapterId, program: progByEdge.get(edge === edgeMap.get(ePrio) ? ePrio : edge === edgeMap.get(eV3_1) ? eV3_1 : eV3_2)! }),
+          compileExecutionLeg: () => {
+            const eid = edge === edgeMap.get(ePrio) ? ePrio : edge === edgeMap.get(eV3_1) ? eV3_1 : eV3_2;
+            const rl = realLegByEdge.get(eid)!;
+            return { actionAdapterId: edge.adapterId, program: rl.program, inputMode: rl.inputMode };
+          },
         }) as any,
       tokenEdgeById: edgeMap,
       executorAddress: v4Addr,
@@ -693,7 +863,10 @@ test("BotVM v4 Hard Gates 1..4: CREATE parity, Wave1 <= OriginalWave2 Gas, 4-Tie
     // GATE 1b: Wave 1 Gas <= Original Wave 2 Gas Parity (Morpho & Rotated Flash)
     // ──────────────────────────────────────────────────────────────────────────
     const amountIn = 1_000_000n;
-    const mkMorphoRoot = (flashTok: string, legs: Array<{ tokenIn: string; tokenOut: string; program: string }>): ResolvedPlan["root"] => ({
+    const mkMorphoRoot = (
+      flashTok: string,
+      legs: Array<{ tokenIn: string; tokenOut: string; program: string; inputMode?: "maximum" }>,
+    ): ResolvedPlan["root"] => ({
       adapterId: "morpho-flash",
       target: MORPHO,
       tokenIn: flashTok,
@@ -723,15 +896,20 @@ test("BotVM v4 Hard Gates 1..4: CREATE parity, Wave1 <= OriginalWave2 Gas, 4-Tie
     });
 
     const unrotatedRoot = mkMorphoRoot(WBTC, [
-      { tokenIn: WBTC, tokenOut: USDC, program: progPrio },
-      { tokenIn: USDC, tokenOut: MID, program: progV3_1 },
-      { tokenIn: MID, tokenOut: WBTC, program: progV3_2 },
+      { tokenIn: WBTC, tokenOut: USDC, program: progPrio, inputMode: realLegPrio.inputMode },
+      { tokenIn: USDC, tokenOut: MID, program: progV3_1, inputMode: realLegV3_1.inputMode },
+      { tokenIn: MID, tokenOut: WBTC, program: progV3_2, inputMode: realLegV3_2.inputMode },
     ]);
-    const rotatedRoot = mkMorphoRoot(USDC, [
-      { tokenIn: USDC, tokenOut: MID, program: progV3_1 },
-      { tokenIn: MID, tokenOut: WBTC, program: progV3_2 },
-      { tokenIn: WBTC, tokenOut: USDC, program: progPrio },
-    ]);
+    const compiledViaProdCompiler = routeCompiler.compileCycleExecution({
+      edgeIds: [ePrio, eV3_1, eV3_2],
+      amountInWeth: ethers.parseEther("1"),
+      amountIn,
+      sourceBlock: 100,
+      sourceBlockHash: "0x" + "11".repeat(32),
+    });
+    assert(compiledViaProdCompiler !== null, "BackrunRouteCompilerImpl.compileCycleExecution must succeed on real Family legs");
+    assert.equal(compiledViaProdCompiler.profitToken.toLowerCase(), USDC.toLowerCase());
+    const rotatedRoot = compiledViaProdCompiler.plan.root;
 
     // Build Original Wave 1 (exact production selector-native-funding 0x0e Morpho + 0x0c 3-hop)
     const unrotatedFlowScript = compilePlan(unrotatedRoot.children[0]!, v4Addr);
@@ -1048,6 +1226,7 @@ test("BotVM v4 Hard Gates 1..4: CREATE parity, Wave1 <= OriginalWave2 Gas, 4-Tie
     // ──────────────────────────────────────────────────────────────────────────
     const wireMethods: string[] = [];
     const wireBatchIncludesProbeSelector: boolean[] = [];
+    const wireBatchIncludesParametricSelector: boolean[] = [];
     relay = createHttpServer(async (req, res) => {
       const chunks: Buffer[] = [];
       for await (const c of req) chunks.push(Buffer.from(c));
@@ -1058,6 +1237,7 @@ test("BotVM v4 Hard Gates 1..4: CREATE parity, Wave1 <= OriginalWave2 Gas, 4-Tie
         wireMethods.push(it.method);
         if (it.method === "eth_simulateV1") {
           wireBatchIncludesProbeSelector.push(rawBody.toLowerCase().includes(SOLVER_BATCH_PROBE_SELECTOR.slice(2)));
+          wireBatchIncludesParametricSelector.push(rawBody.toLowerCase().includes(SOLVER_PARAMETRIC_PROBE_SELECTOR.slice(2)));
         }
       }
       const upstream = await fetch(url, {
@@ -1097,6 +1277,13 @@ test("BotVM v4 Hard Gates 1..4: CREATE parity, Wave1 <= OriginalWave2 Gas, 4-Tie
       gasLimit: BigInt(rawLatestBlk.gasLimit),
       transactionHashes: [],
     };
+    // Configure EthSimulateV1Simulator directly with unmodified `PRODUCTION_EXECUTION_SETTINGS`
+    // (`SEARCHER_SOLVER_BATCH_ITEMS_PER_CALL = "4"`, `SEARCHER_SOLVER_BATCH_CALLS_PER_SIM = "1"`).
+    const prodSimOpts = executionSimulationOptions(
+      PRODUCTION_EXECUTION_SETTINGS as unknown as NodeJS.ProcessEnv,
+    );
+    assert.equal(prodSimOpts.solverBatchItemsPerCall, 4);
+    assert.equal(prodSimOpts.solverBatchCallsPerSim, 1);
     const sim = new EthSimulateV1Simulator(
       `http://127.0.0.1:${relayPort}`,
       v4Addr,
@@ -1104,46 +1291,181 @@ test("BotVM v4 Hard Gates 1..4: CREATE parity, Wave1 <= OriginalWave2 Gas, 4-Tie
       undefined,
       true,
       expectedV4,
-      { solverBatchProbe: true, staticLowering: true },
+      prodSimOpts,
     );
+    (routeCompiler as any).simulator = sim;
 
     const gridAmounts = [400_000n, 600_000n, 800_000n, 1_000_000n, 1_200_000n, 1_500_000n];
-    const gridPlans: ResolvedPlan[] = gridAmounts.map((amt) => ({
-      root: {
-        ...rotatedRoot,
-        amount: amt,
-        children: [
-          {
-            ...rotatedRoot.children[0]!,
-            amount: amt,
-            params: { ...rotatedRoot.children[0]!.params, minimumReturn: amt + 1n },
-          },
-          rotatedRoot.children[1]!,
-        ],
-      },
-      flashAmount: amt,
-      profitToken: USDC,
-      netProfit: 0n,
-      templateName: "botvm-v4-batch-grid",
-    }));
+    const mkPlanAt = (amt: bigint): ResolvedPlan =>
+      routeCompiler.compileCycleExecution({
+        edgeIds: [eV3_1, eV3_2, ePrio],
+        amountInWeth: amt,
+        amountIn: amt,
+        sourceBlock: simSource.number,
+        sourceBlockHash: simSource.hash,
+        alreadyRotated: true,
+      })!.plan;
+    const gridPlans: ResolvedPlan[] = gridAmounts.map(mkPlanAt);
 
     wireMethods.length = 0;
+    wireBatchIncludesParametricSelector.length = 0;
     const ctrl = { signal: new AbortController().signal, deadlineAtMs: Date.now() + 10_000 };
-    const batchResults = await sim.simulateBatch(gridPlans, {
-      source: simSource,
-      header: simHeader,
-      captureAmountEvidence: true,
-      ...ctrl,
-    });
-    assert.equal(batchResults.length, 6);
-    assert.ok(batchResults.every((r) => r.success && r.netProfit > 0n && isBotVmV4CompactDynamicScript(r.scriptHex)));
+    // Under exact PRODUCTION_EXECUTION_SETTINGS (ITEMS_PER_CALL=4, CALLS_PER_SIM=1),
+    // 1..3 parametric candidate cycles (each doing 6 coarse + 4 parabolic fine = 10 trials!)
+    // MUST issue strictly 1 eth_simulateV1 RPC!
+    const paramReq = {
+      profitToken: USDC,
+      maxAmountIn: 100_000_000_000n,
+      fineCount: 4,
+      coarsePlans: gridPlans,
+      materializePlanAtAmount: (amt: bigint) => ({ plan: mkPlanAt(amt) }),
+    };
+    const paramOutcomes = await sim.simulateParametricCycles(
+      [paramReq, paramReq, paramReq],
+      {
+        source: simSource,
+        header: simHeader,
+        captureAmountEvidence: true,
+        ...ctrl,
+      },
+    );
+    assert.equal(paramOutcomes.length, 3);
+    assert.ok(paramOutcomes.every((o) => o.bestResult.success && o.bestResult.netProfit > 0n && o.trialsRun === 10));
     assert.equal(
       wireMethods.filter((m) => m === "eth_simulateV1").length,
       1,
-      "Gate-BatchLatency: 6-point Wave 1 coarse search must issue exactly 1 eth_simulateV1 RPC",
+      "Gate-BatchLatency (PRODUCTION_EXECUTION_SETTINGS): 3 cycles × (6 coarse + 4 parabolic fine) MUST issue strictly 1 eth_simulateV1 RPC",
     );
-    assert.equal(wireBatchIncludesProbeSelector[0], true, "Must pack inside SolverBatchProbe (0xba7c1000)");
+    assert.equal(wireBatchIncludesParametricSelector[0], true, "Must pack inside SolverBatchProbe 0xba7c2000");
     assert.equal(wireMethods.includes("debug_traceCall"), false, "Zero debug_traceCall allowed");
+
+    // End-to-End `VictimOverlayEvaluator` (`builder-state-stream`) Off-Grid Parabolic Peak Test:
+    // Use standard 6-point production coarse grid (0.01, 0.06, 0.35, 2, 11, 64 WETH -> 10k, 60k, 350k, 2M, 11M, 64M USDC).
+    // Configure PRIO_POOL concave quadratic slippage so true profit peaks strictly OFF-GRID between 0.01 and 0.06 WETH:
+    //   Subcase 1 (`slot[2] = 500`): both 0.01 (10k -> +247) and 0.06 (60k -> +4) are positive -> Zero-Anchored AMM Parabola solves vertex ~29,700 (+441 >> +247)!
+    //   Subcase 2 (`slot[2] = 667`): 0.01 (10k -> +230) is positive and 0.06 (60k) reverts -> 1-point AMM bracket hits 22,500 (0.0225 WETH -> +334 >> +230)!
+    const concSnap = await provider.send("evm_snapshot", []);
+    try {
+      graphWethToUsdc = 1_000_000n; // 1 WETH = 1,000,000 USDC raw -> 0.01 WETH = 10,000, 0.0225 WETH = 22,500, 0.06 WETH = 60,000!
+      const evaluatorGraph = {
+        currentSourceBlock: simSource.number,
+        currentSourceBlockHash: simSource.hash.toLowerCase(),
+        currentSourceGeneration: simSource.generation,
+        getEdge: (id: string) => edgeMap.get(id),
+        getEdgesByPool: () => [edgeMap.get(ePrio)!],
+        getQuote: () => ({ amountIn: 10_000n, amountOut: 10_300n }),
+        getPublicQuote: () => undefined,
+        valueTokenInWeth: (tok: string, amtRaw: bigint) =>
+          tok.toLowerCase() === USDC.toLowerCase()
+            ? amtRaw * 1_000_000_000_000n // 1 USDC raw = 1e12 wei (1e6 raw = 1 WETH)
+            : amtRaw * 50_000_000_000_000n,
+        wethToTokenAmount: (_tok: string, wethAmt: bigint) => wethAmt / 1_000_000_000_000n,
+        enumerateWithPostVictimOverlay: () => ({
+          candidates: [
+            {
+              edgeIds: [ePrio, eV3_1, eV3_2],
+              hopCount: 3,
+              estimatedCycleReturnBps: 150,
+              estimatedGrossProfitWei: ethers.parseUnits("0.0004", "ether"),
+            },
+          ],
+          visitedPaths: 3,
+          elapsedMs: 0.2,
+          seedMs: 0.1,
+          rustMs: 0.1,
+          seedDetail: { localMs: 0.1, endpointMs: 0 },
+          abortedByDeadline: false,
+        }),
+      };
+
+      for (const [slipCoeff, label, minExpectedProfitRaw] of [
+        [500n, "2pt-parabola", 400n],
+        [667n, "1pt-0.0225-peak", 310n],
+      ] as const) {
+        await setSlot(PRIO_POOL, 0, 1_045_000n);
+        await setSlot(PRIO_POOL, 2, slipCoeff);
+        const latestBlk = await provider.send("eth_getBlockByNumber", ["latest", false]);
+        const curHead = {
+          number: Number(BigInt(latestBlk.number)),
+          hash: latestBlk.hash as string,
+          parentHash: latestBlk.parentHash as string,
+          timestamp: Number(BigInt(latestBlk.timestamp)),
+          baseFeePerGas: 1_000_000n, // tiny baseFee so sub-milli-ETH test profit clears gas floor cleanly
+          gasLimit: BigInt(latestBlk.gasLimit),
+          gasUsed: BigInt(latestBlk.gasUsed),
+        };
+        simSource.number = curHead.number;
+        simSource.hash = curHead.hash;
+
+        const evaluator = new VictimOverlayEvaluator({
+          graph: evaluatorGraph as any,
+          rpc: {
+            postSingle: async () => {
+              throw new Error("unexpected legacy postSingle RPC");
+            },
+          } as any,
+          routeCompiler,
+          getOwnerAvailableEthWei: () => ethers.parseEther("10"),
+          minNetProfitWei: 1n,
+          bribeShareBps: 5000,
+          enableWave2Refine: true,
+        });
+
+        const emittedWaves: BackrunEvaluatedWave[] = [];
+        wireMethods.length = 0;
+        const evalRes = await evaluator.evaluateStateOverride({
+          streamName: "titan-eu",
+          snapshotSeq: Number(slipCoeff),
+          head: curHead,
+          stateDiff: {
+            [PRIO_POOL.toLowerCase()]: {
+              [ethers.toBeHex(0, 32)]: ethers.toBeHex(1_045_000n, 32),
+              [ethers.toBeHex(2, 32)]: ethers.toBeHex(slipCoeff, 32),
+            },
+          },
+          pricedEdgeIds: [ePrio],
+          preCachedQuotes: [
+            {
+              edgeId: ePrio,
+              tokenIn: WBTC,
+              tokenOut: USDC,
+              amountIn: 10_000n,
+              amountOut: 10_400n,
+              spotRateBps: 10_400,
+            } as any,
+          ],
+          onWaveReady: async (w) => {
+            emittedWaves.push(w);
+          },
+        });
+
+        assert.equal(evalRes.outcome, "profitable_opportunity", `${label}: outcome=${evalRes.outcome} err=${evalRes.errorMessage}`);
+        assert.equal(
+          wireMethods.filter((m) => m === "eth_simulateV1").length,
+          1,
+          `${label}: VictimOverlayEvaluator under PRODUCTION_EXECUTION_SETTINGS must issue strictly 1 eth_simulateV1 RPC`,
+        );
+        assert.equal(emittedWaves.length, 1, `${label}: strictly 1 Wave dispatched (0 Wave 2)`);
+        assert.equal(emittedWaves[0]!.wave, 1);
+        assert.equal(evalRes.diagnostics?.trialsSimulated, 10, `${label}: 6 coarse + 4 parabolic fine = 10 trials in 1 RPC`);
+        const chosenRaw = emittedWaves[0]!.amountInWeth / 1_000_000_000_000n;
+        assert.ok(
+          chosenRaw > 10_000n && chosenRaw < 60_000n,
+          `${label}: Wave 1 must pick off-grid parabolic peak inside (10_000, 60_000), got ${chosenRaw}`,
+        );
+        if (slipCoeff === 667n) {
+          assert.equal(chosenRaw, 22_500n, "1pt wide bracket must hit exact 0.0225 WETH (22,500) peak");
+        }
+        assert.ok(
+          emittedWaves[0]!.expectedGrossProfitRaw >= minExpectedProfitRaw,
+          `${label}: parabolic peak profit (${emittedWaves[0]!.expectedGrossProfitRaw}) must beat coarse grid (~240)`,
+        );
+      }
+    } finally {
+      graphWethToUsdc = 1_000_000n;
+      await provider.send("evm_revert", [concSnap]);
+    }
+    const batchResults = [paramOutcomes[0]!.bestResult, paramOutcomes[0]!.bestResult, paramOutcomes[0]!.bestResult, paramOutcomes[0]!.bestResult];
 
     // Verify tryLowerProfitablePlan & runFinalSimWithLowering issue ZERO RPCs and ZERO Wave 2!
     const rpcCountBeforeLowering = wireMethods.length;
@@ -1267,67 +1589,120 @@ test("BotVM v4 Mainnet eth_simulateV1 26654541 Historical Parity: Rotated Hop-0 
   const POOL1_541 = "0x09c5f9b273de8d41e5dce0867ca67e78c92a3a32";
   const POOL2_541 = "0xcceef8a17d01e0097bd1ab51687754c86456363b";
 
-  const progPrioMainnet = (() => {
-    const erc20 = new ethers.Interface([
-      "function transfer(address,uint256) returns (bool)",
-      "function balanceOf(address) view returns (uint256)",
-    ]);
-    const prio = new ethers.Interface([
-      "function swap(address tokenIn, uint256 amountIn, address tokenOut, address recipient) returns (uint256)",
-    ]);
-    const rawSwap = "0x5a837efd" + prio.encodeFunctionData("swap", [WBTC, 0n, USDC, synthExec]).slice(10);
-    const balData = erc20.encodeFunctionData("balanceOf", [synthExec]);
-    return ethers.hexlify(
-      new RuntimeAmountProgram()
-        .constant(15, 1n)
-        .call(USDC, balData, { static: true })
-        .load(1, 0)
-        .call(WBTC, erc20.encodeFunctionData("transfer", [PRIO_541, 0n]), { patches: [{ offset: 36, reg: 0 }] })
-        .call(PRIO_541, rawSwap, { patches: [{ offset: 36, reg: 0 }] })
-        .load(2, 0)
-        .call(USDC, balData, { static: true })
-        .load(3, 0)
-        .math("sub", 4, 3, 1)
-        .math("sub", 1, 4, 15)
-        .equal(4, 2)
-        .bytes(),
-    );
-  })();
+  const blk541 = await rpc("eth_getBlockByNumber", ["0x" + (26654541).toString(16), false]);
+  const mainnetRead = async (to: string, data: string): Promise<string> =>
+    rpc("eth_call", [{ to, data }, blk541.parentHash]);
+  const mainnetReadCode = async (addr: string): Promise<string> =>
+    rpc("eth_getCode", [addr, blk541.parentHash]);
 
-  const progPool1 = buildFamilyStyleUniV3Program(USDC, POOL1_541, synthExec);
-  const progPool2 = buildFamilyStyleUniV3Program(MID_541, POOL2_541, synthExec);
-  const usdcIn = 497_666_872n;
-
-  const rotatedMainnetRoot: ResolvedPlan["root"] = {
-    adapterId: "morpho-flash",
-    target: "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb",
+  // Compile all 3 legs of 26654541 via REAL Family `issueSelectorCurrentSourceRoutes` + `buildFamilyRuntimeAmountLeg`
+  // against live historical 26654541.parentHash state (producing `inputMode = "maximum"` on all 3 legs!).
+  const realPool1Leg = await compileRealProductionFamilyLeg({
+    selector: "0x128acb08",
+    poolAddress: POOL1_541,
     tokenIn: USDC,
+    tokenOut: MID_541,
+    executor: synthExec,
+    origin: synthOwner,
+    rpcRead: mainnetRead,
+    rpcReadCode: mainnetReadCode,
+  });
+  const realPool2Leg = await compileRealProductionFamilyLeg({
+    selector: "0x128acb08",
+    poolAddress: POOL2_541,
+    tokenIn: MID_541,
+    tokenOut: WBTC,
+    executor: synthExec,
+    origin: synthOwner,
+    rpcRead: mainnetRead,
+    rpcReadCode: mainnetReadCode,
+  });
+  const realPrioLeg = await compileRealProductionFamilyLeg({
+    selector: "0x5a837efd",
+    poolAddress: PRIO_541,
+    tokenIn: WBTC,
     tokenOut: USDC,
-    amount: usdcIn,
-    params: {},
-    children: [
-      {
-        adapterId: "runtime-amount-flow",
-        target: synthExec,
-        tokenIn: USDC,
-        tokenOut: USDC,
-        amount: usdcIn,
-        params: {
-          legs: JSON.stringify([
-            { tokenIn: USDC, tokenOut: MID_541, program: progPool1 },
-            { tokenIn: MID_541, tokenOut: WBTC, program: progPool2 },
-            { tokenIn: WBTC, tokenOut: USDC, program: progPrioMainnet },
-          ]),
-          quoteToleranceRawUnits: 0n,
-          minimumReturn: usdcIn + 1n,
-        },
-        children: [],
-      },
-    ],
-  };
+    executor: synthExec,
+    origin: synthOwner,
+    quoteToken: USDC,
+    rpcReadCode: async () => "0x6001",
+  });
 
-  const v4RotatedWave1 = compilePlan(rotatedMainnetRoot, synthExec, { executorRuntimeCode: v4Runtime.code });
+  const usdcIn = 497_666_872n;
+  const ePrio541 = "edge:541:prio";
+  const ePool1541 = "edge:541:pool1";
+  const ePool2541 = "edge:541:pool2";
+  const edgeMap541 = new Map<string, any>([
+    [ePrio541, { target: PRIO_541, tokenIn: WBTC, tokenOut: USDC, adapterId: "prio", slotKind: "swap", edgeKind: "swap", leavesStandingPosition: false, instanceKey: PRIO_541, resources: [PRIO_541] }],
+    [ePool1541, { target: POOL1_541, tokenIn: USDC, tokenOut: MID_541, adapterId: "univ3", slotKind: "swap", edgeKind: "swap", leavesStandingPosition: false, instanceKey: POOL1_541, resources: [POOL1_541] }],
+    [ePool2541, { target: POOL2_541, tokenIn: MID_541, tokenOut: WBTC, adapterId: "univ3", slotKind: "swap", edgeKind: "swap", leavesStandingPosition: false, instanceKey: POOL2_541, resources: [POOL2_541] }],
+  ]);
+  const legByEdge541 = new Map<string, typeof realPool1Leg>([
+    [ePrio541, realPrioLeg],
+    [ePool1541, realPool1Leg],
+    [ePool2541, realPool2Leg],
+  ]);
+  const MORPHO_ADDR = "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb";
+  const mainnetRouteCompiler = new BackrunRouteCompilerImpl({
+    graph: {
+      getEdge: (id: string) => edgeMap541.get(id),
+      getQuote: () => ({ amountIn: usdcIn, amountOut: usdcIn }),
+      getPublicQuote: () => undefined,
+      valueTokenInWeth: (tok: string) =>
+        tok.toLowerCase() === WBTC.toLowerCase() ? ethers.parseEther("5") : ethers.parseEther("2"),
+      wethToTokenAmount: () => usdcIn,
+    } as any,
+    getFundingSession: () =>
+      ({
+        fundingLiquidityView: () => ({
+          borrowable: (tok: string) => (tok.toLowerCase() === MID_541.toLowerCase() ? 0n : 50_000_000_000_000n),
+        }),
+        fundingChoices: (tok: string) =>
+          tok.toLowerCase() === MID_541.toLowerCase()
+            ? []
+            : [{ actionAdapterId: "morpho-flash", fundingId: `morpho:${tok}`, maxBorrow: 50_000_000_000_000n }],
+        buildFundingRoot: (req: { asset: string; amount: bigint; children: readonly ResolvedPlan["root"][] }): ResolvedPlan["root"] => ({
+          adapterId: "morpho-flash",
+          target: MORPHO_ADDR,
+          tokenIn: req.asset,
+          tokenOut: req.asset,
+          amount: req.amount,
+          params: {},
+          children: req.children as ResolvedPlan["root"][],
+        }),
+      }) as any,
+    getLegSession: (edge: any) =>
+      ({
+        compileExecutionLeg: () => {
+          const eid = edge === edgeMap541.get(ePrio541) ? ePrio541 : edge === edgeMap541.get(ePool1541) ? ePool1541 : ePool2541;
+          const rl = legByEdge541.get(eid)!;
+          return { actionAdapterId: edge.adapterId, program: rl.program, inputMode: rl.inputMode };
+        },
+      }) as any,
+    tokenEdgeById: edgeMap541,
+    executorAddress: synthExec,
+    ownerAddress: synthOwner,
+    executorRuntimeCode: v4Runtime.code,
+    supportedFundingTokens: [ADDR.WETH.toLowerCase(), WBTC.toLowerCase(), USDC.toLowerCase()],
+  });
+
+  // Pass unrotated [Prio(WBTC->USDC), Pool1(USDC->MID), Pool2(MID->WBTC)] into BackrunRouteCompilerImpl!
+  const mainnetCompiled = mainnetRouteCompiler.compileCycleExecution({
+    edgeIds: [ePrio541, ePool1541, ePool2541],
+    amountInWeth: ethers.parseEther("0.35"),
+    amountIn: usdcIn,
+    sourceBlock: 26654540,
+    sourceBlockHash: blk541.parentHash,
+  });
+  assert(mainnetCompiled !== null, "Mainnet 26654541 real Family compileCycleExecution must succeed");
+  assert.deepEqual(mainnetCompiled.rotatedEdgeIds, [ePool1541, ePool2541, ePrio541], "Auto-rotation must promote maximum UniV3 USDC leg to Hop 0");
+  const v4RotatedWave1 = compilePlan(mainnetCompiled.plan.root, synthExec, { executorRuntimeCode: v4Runtime.code });
   assert.equal(isBotVmV4CompactDynamicScript(v4RotatedWave1), true);
+  assert.equal(
+    ethers.hexlify(v4RotatedWave1).toLowerCase().includes(MORPHO_ADDR.slice(2).toLowerCase()),
+    false,
+    "Real Family 26654541 Wave 1 must completely eliminate Morpho!",
+  );
 
   // Build Original univ3-last-flash Wave 2 on exact 26654541 amounts (1,117,982 WBTC -> 497,666,872 USDC -> 1,119,893 MID -> 1,118,180 WBTC)
   const maxSqrtMinus1 = 1461446703485210103287273052203988822378723970341n;
@@ -1366,7 +1741,6 @@ test("BotVM v4 Mainnet eth_simulateV1 26654541 Historical Parity: Rotated Hop-0 
   const ops = [0x62, 0x11, 0x0f, 0x1e, 0x5f, 0x54, 0x60, 0x24, 0x35, 0x02, 0x04, 0x80, 0x60, 0x60, 0x52, 0x60, 0x24, 0x52, 0x63, 0xa9, 0x05, 0x9c, 0xbb, 0x60, 0xe0, 0x1b, 0x5f, 0x52, 0x60, 0x64, 0x35, 0x60, 0x04, 0x52, 0x60, 0x20, 0x5f, 0x60, 0x44, 0x5f, 0x5f, 0x73, ...usdcBytes, 0x5a, 0xf1, 0x60, 0x48, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x60, 0x20, 0x60, 0x60, 0xf3];
   ops[ops.indexOf(0x57) - 1] = ops.indexOf(0x5b);
   const prioMockCodeHex = "0x" + Buffer.from(ops).toString("hex");
-  const blk541 = await rpc("eth_getBlockByNumber", ["0x" + (26654541).toString(16), false]);
   const slotFor = (s: number, h: string) => ethers.solidityPackedKeccak256(["uint256", "uint256"], [h, s]);
 
   const simMainnet = async (script: Uint8Array) => {

@@ -14,6 +14,7 @@ import {
   encodeDynDeltaBalV4,
   encodeDynSnapBalV4,
   encodeProfitDeltaGuardV4,
+  uint128ToBytes,
   uint256ToBytes,
   V4_DYN_CAP_DEBT_BY_AMT,
   V4_DYN_CAP_RET_NEG_INT,
@@ -86,6 +87,37 @@ function encodeEnsureAllowanceOp(
     uint256ToBytes(minAllowance),
     uint256ToBytes(grantAmount),
   );
+}
+
+function encodeCompactCbDebtPayV4(input: {
+  readonly payToken: string;
+  readonly payRecipient: string;
+  readonly callbackCallerPool: string;
+  readonly debtCdOff: number;
+  readonly capByDynAmt: boolean;
+}): Uint8Array {
+  if (input.debtCdOff >= 0 && input.debtCdOff <= 0xff) {
+    const flags = input.capByDynAmt ? 0x80 : 0x00;
+    if (input.payRecipient.toLowerCase() === input.callbackCallerPool.toLowerCase()) {
+      // 24 bytes total -> fits in 1 single 32-byte ABI bytes word (vs 100B = 4 words)!
+      return concatBytes(
+        Uint8Array.of(0x14, 0x05, flags, input.debtCdOff),
+        addressToBytes(input.payToken),
+      );
+    }
+    return concatBytes(
+      Uint8Array.of(0x14, 0x06, flags, input.debtCdOff),
+      addressToBytes(input.payToken),
+      addressToBytes(input.payRecipient),
+    );
+  }
+  return encodeDynCallV4({
+    flags: V4_DYN_LOAD_CB_DEBT | (input.capByDynAmt ? V4_DYN_CAP_DEBT_BY_AMT : 0) | V4_DYN_PATCH_1,
+    target: input.payToken,
+    retOff: input.debtCdOff,
+    patch1: 36,
+    payload: buildErc20TransferCalldata(input.payRecipient, 0n),
+  });
 }
 
 function buildErc20TransferCalldata(to: string, amount: bigint): Uint8Array {
@@ -774,11 +806,12 @@ function analyzeLegForBotVmV4(input: {
   }
 
   // Hop-0 Native Flash-Swap capability: single output-first callback_call with no pre-transfers,
-  // exact-input (no partial-fill `maximum`), non-native ERC20 sides, and known callback output word.
+  // exact-input OR `maximum` with readable callback debt word (`debtCdOff !== null`),
+  // non-native ERC20 sides, and known callback output word.
   const canActAsHop0FlashSwap =
     steps.length === 1 &&
     steps[0]!.kind === "callback_call" &&
-    leg.inputMode === undefined &&
+    (leg.inputMode === undefined || (leg.inputMode === "maximum" && steps[0]!.cbSummary.debtCdOff !== null)) &&
     tokenInLower !== ZERO_ADDR_LOWER &&
     tokenOutLower !== ZERO_ADDR_LOWER &&
     steps[0]!.cbSummary.creditCbCapture !== null;
@@ -802,9 +835,13 @@ function analyzeLegForBotVmV4(input: {
  * supports zero-Morpho output-first exact-input flash-swap on BotVM v4.
  */
 const hop0FlashCapCache = new Map<string, boolean>();
-export function isHop0ExactInFlashCapableProgram(programHex: string, executor: string): boolean {
+export function isHop0ExactInFlashCapableProgram(
+  programHex: string,
+  executor: string,
+  inputMode?: "maximum",
+): boolean {
   const execLower = executor.toLowerCase();
-  const key = `${execLower}|${programHex}`;
+  const key = `${execLower}|${inputMode ?? "exact"}|${programHex}`;
   const hit = hop0FlashCapCache.get(key);
   if (hit !== undefined) return hit;
   // Dummy non-zero ERC20 endpoints to verify structural callback-swap shape
@@ -874,6 +911,7 @@ export function isHop0ExactInFlashCapableProgram(programHex: string, executor: s
       tokenIn: probeTokenIn,
       tokenOut: "0x00000000000000000000000000000000000000bb",
       program: programHex,
+      ...(inputMode !== undefined ? { inputMode } : {}),
     },
     executorLower: execLower,
     isFirstHop: true,
@@ -960,25 +998,20 @@ function emitAnalyzedLeg(
       let useOuterPatch2 = false;
 
       if (analyzed.inputMode === "maximum" && cbSummary.debtCdOff !== null) {
+        const payOp = encodeCompactCbDebtPayV4({
+          payToken: cbSummary.payToken,
+          payRecipient: cbSummary.payRecipient,
+          callbackCallerPool: step.target,
+          debtCdOff: cbSummary.debtCdOff,
+          capByDynAmt: true,
+        });
         if (analyzed.isFirstHop) {
           cbBytes = concatBytes(
             encodeDynConstV4(analyzed.fixedFirstHopAmount <= MAX_UINT128 ? analyzed.fixedFirstHopAmount : MAX_UINT128),
-            encodeDynCallV4({
-              flags: V4_DYN_LOAD_CB_DEBT | V4_DYN_CAP_DEBT_BY_AMT | V4_DYN_PATCH_1,
-              target: cbSummary.payToken,
-              retOff: cbSummary.debtCdOff,
-              patch1: 36,
-              payload: buildErc20TransferCalldata(cbSummary.payRecipient, 0n),
-            }),
+            payOp,
           );
         } else {
-          cbBytes = encodeDynCallV4({
-            flags: V4_DYN_LOAD_CB_DEBT | V4_DYN_CAP_DEBT_BY_AMT | V4_DYN_PATCH_1,
-            target: cbSummary.payToken,
-            retOff: cbSummary.debtCdOff,
-            patch1: 36,
-            payload: buildErc20TransferCalldata(cbSummary.payRecipient, 0n),
-          });
+          cbBytes = payOp;
         }
       } else if (analyzed.isFirstHop) {
         cbBytes = encodeCall(
@@ -1411,13 +1444,27 @@ export function compileResolvedPlanForBotVmV4(
     for (let i = 1; i < legs.length; i++) {
       downstreamChunks.push(emitHopChunk(i));
     }
-    // Repay Hop 0 exact known flashAmount
-    downstreamChunks.push(
-      encodeCall(
-        hop0Step.cbSummary.payToken,
-        buildErc20TransferCalldata(hop0Step.cbSummary.payRecipient, flashAmount),
-      ),
-    );
+    // Repay Hop 0: for `maximum` legs with verified callback debt offset, repay exact callback debt (<= flashAmount);
+    // otherwise repay exact known flashAmount.
+    if (hop0.inputMode === "maximum" && hop0Step.cbSummary.debtCdOff !== null) {
+      downstreamChunks.push(
+        encodeDynConstV4(flashAmount),
+        encodeCompactCbDebtPayV4({
+          payToken: hop0Step.cbSummary.payToken,
+          payRecipient: hop0Step.cbSummary.payRecipient,
+          callbackCallerPool: hop0Step.target,
+          debtCdOff: hop0Step.cbSummary.debtCdOff,
+          capByDynAmt: true,
+        }),
+      );
+    } else {
+      downstreamChunks.push(
+        encodeCall(
+          hop0Step.cbSummary.payToken,
+          buildErc20TransferCalldata(hop0Step.cbSummary.payRecipient, flashAmount),
+        ),
+      );
+    }
     const hop0CbScript = concatBytes(...downstreamChunks);
     const splicedHop0 = spliceTrailingAbiBytes(
       hop0Step.outerPatchedCalldata,
@@ -1475,4 +1522,138 @@ export function compileResolvedPlanForBotVmV4(
   return useTopDeltaGuard
     ? encodeProfitDeltaGuardV4(flowNode.tokenIn, rawMinProfit, outerCallCb)
     : outerCallCb;
+}
+
+export interface BotVmV4ParametricTemplate {
+  readonly templateCalldata: Uint8Array;
+  /** Byte offsets inside `templateCalldata` where big-endian `uint128(amountIn)` is patched. */
+  readonly patchOffsets16: readonly number[];
+}
+
+/**
+ * Applies `uint128(amountIn)` in-place onto a copy of `templateCalldata` at each `patchOffsets16`.
+ * Works identically for both 16-byte `uint128` fields (`0x14 0x04`) and 32-byte `uint256` ABI words
+ * (whose upper 16 bytes are zero in `templateCalldata` and `patchOffset` points to `wordOffset + 16`).
+ */
+export function applyBotVmV4ParametricPatches(
+  templateCalldata: Uint8Array,
+  patchOffsets16: readonly number[],
+  amountIn: bigint,
+): Uint8Array {
+  if (amountIn <= 0n || amountIn > MAX_UINT128) {
+    throw new Error(`parametric amountIn out of uint128 range: ${amountIn}`);
+  }
+  const out = new Uint8Array(templateCalldata);
+  const amt16 = uint128ToBytes(amountIn);
+  for (const off of patchOffsets16) {
+    out.set(amt16, off);
+  }
+  return out;
+}
+
+export function applyBotVmV4ParametricPatchesHex(
+  templateCalldata: Uint8Array,
+  patchOffsets16: readonly number[],
+  amountIn: bigint,
+): string {
+  return hexlify(applyBotVmV4ParametricPatches(templateCalldata, patchOffsets16, amountIn));
+}
+
+/**
+ * Extracts a fail-closed fixed-length parametric BotVM v4 template `T(X)` from a compiled cycle's
+ * coarse trials, using a valid in-domain 1-bit neighbor probe (`probeB = probeA ^ 1n <= maxAmountIn`)
+ * so `buildFundingRoot` / `selector-native-funding` never sees an out-of-range sentinel, and
+ * verifying 100% byte-for-byte identity against ALL supplied coarse trials.
+ * Returns `null` if any byte outside `1..16` exact `uint128` patch sites varies with `amountIn`.
+ */
+export function extractBotVmV4ParametricTemplate(input: {
+  readonly maxAmountIn?: bigint;
+  readonly compileAmountToCalldata: (amountIn: bigint) => string | null;
+  readonly verifiedTrials: ReadonlyArray<{ readonly amountIn: bigint; readonly calldataHex: string }>;
+}): BotVmV4ParametricTemplate | null {
+  const { compileAmountToCalldata, verifiedTrials } = input;
+  if (verifiedTrials.length < 2) return null;
+  const maxCap =
+    input.maxAmountIn !== undefined && input.maxAmountIn > 0n
+      ? (input.maxAmountIn > MAX_UINT128 ? MAX_UINT128 : input.maxAmountIn)
+      : MAX_UINT128;
+  if (maxCap < 3n) return null;
+
+  const sortedTrials = [...verifiedTrials].sort((a, b) =>
+    a.amountIn < b.amountIn ? -1 : a.amountIn > b.amountIn ? 1 : 0,
+  );
+  let probeA = 0n;
+  let cdAHex: string | null = null;
+  for (const t of sortedTrials) {
+    if (t.amountIn >= 2n && (t.amountIn ^ 1n) <= maxCap) {
+      probeA = t.amountIn;
+      cdAHex = t.calldataHex;
+      break;
+    }
+  }
+  if (probeA === 0n || cdAHex === null) {
+    probeA = 2n;
+    cdAHex = compileAmountToCalldata(probeA);
+    if (!cdAHex) return null;
+  }
+  const probeB = probeA ^ 1n;
+  if (probeB <= 0n || probeB > maxCap) return null;
+  const cdBHex = compileAmountToCalldata(probeB);
+  if (!cdBHex) return null;
+
+  let cdA: Uint8Array;
+  let cdB: Uint8Array;
+  try {
+    cdA = fastHexBytes(cdAHex);
+    cdB = fastHexBytes(cdBHex);
+  } catch {
+    return null;
+  }
+  if (cdA.length < 20 || cdA.length !== cdB.length || 68 + cdA.length > 0xfd00) {
+    return null;
+  }
+
+  const bytesA16 = uint128ToBytes(probeA);
+  const bytesB16 = uint128ToBytes(probeB);
+  const patchOffsets16: number[] = [];
+  for (let i = 0; i < cdA.length; i++) {
+    if (cdA[i] === cdB[i]) continue;
+    // Only bit 0 (the LSB at off16 + 15) differs between probeA and probeA ^ 1n.
+    const off16 = i - 15;
+    if (off16 < 0 || off16 + 16 > cdA.length || off16 > 0xffff) return null;
+    if (patchOffsets16.length > 0 && off16 < patchOffsets16[patchOffsets16.length - 1]! + 16) {
+      return null;
+    }
+    for (let k = 0; k < 16; k++) {
+      if (cdA[off16 + k] !== bytesA16[k] || cdB[off16 + k] !== bytesB16[k]) {
+        return null;
+      }
+    }
+    patchOffsets16.push(off16);
+  }
+  if (patchOffsets16.length === 0 || patchOffsets16.length > 16) {
+    return null;
+  }
+
+  const templateCalldata = new Uint8Array(cdA);
+  const zero16 = new Uint8Array(16);
+  for (const off of patchOffsets16) {
+    templateCalldata.set(zero16, off);
+  }
+
+  // Verify 100% byte-for-byte identity across ALL compiled multi-byte coarse trials.
+  for (const trial of verifiedTrials) {
+    if (trial.amountIn <= 0n || trial.amountIn > MAX_UINT128) return null;
+    const expected = fastHexBytes(trial.calldataHex);
+    if (expected.length !== templateCalldata.length) return null;
+    const patched = applyBotVmV4ParametricPatches(templateCalldata, patchOffsets16, trial.amountIn);
+    for (let b = 0; b < expected.length; b++) {
+      if (patched[b] !== expected[b]) return null;
+    }
+  }
+
+  return {
+    templateCalldata,
+    patchOffsets16,
+  };
 }

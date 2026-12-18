@@ -6,7 +6,12 @@ import { getBytes, Interface, keccak256, toUtf8Bytes } from "ethers";
 import { fastKeccak256Bytes, fastKeccak256Utf8 } from "../fast-keccak.js";
 import { compilePlan, type BotVmV4CompileOptions } from "../../shared/compiler/compiler.js";
 import { supportsBotVmV4DynamicOpcodes } from "../../shared/coinbase-bribe.js";
-import { isBotVmV4CompactDynamicScript } from "../../shared/executor/botvm-v4-dynamic-compiler.js";
+import {
+  applyBotVmV4ParametricPatchesHex,
+  extractBotVmV4ParametricTemplate,
+  isBotVmV4CompactDynamicScript,
+  type BotVmV4ParametricTemplate,
+} from "../../shared/executor/botvm-v4-dynamic-compiler.js";
 import { bytesToHex } from "../../shared/compiler/encoder.js";
 import { buildExecuteCalldata, buildRawExecuteCalldata, canUseRawExecuteCalldata, type BotVmRuntimeCode } from "../../shared/executor/botvm-executor.js";
 import {
@@ -44,15 +49,20 @@ import {
 import {
   buildSolverBatchItem,
   buildSolverBatchOwnerCode,
+  buildSolverParametricItem,
   decodeSolverBatchReturnData,
+  decodeSolverParametricBatchReturnData,
   deduplicateSolverBatchItems,
   encodeSolverBatchCalldata,
+  encodeSolverParametricBatchCalldata,
   SOLVER_BATCH_ITEM_GAS_CAP,
   SOLVER_BATCH_MAX_CALLS_PER_SIM,
   SOLVER_BATCH_MAX_ITEMS_PER_CALL,
   solverBatchExecutionDedupKey,
   type CompiledSolverBatchItem,
+  type CompiledSolverParametricItem,
 } from "./solver-batch-probe.js";
+import { selectRefinementBatch } from "./sim-amount-search.js";
 
 import {
   computeStateDiffDigest,
@@ -92,6 +102,30 @@ export interface StaticLoweringSimReceipt {
   readonly originalGasUsed: bigint;
   readonly loweredGasUsed: bigint;
   readonly savedGas: bigint;
+}
+
+export interface ParametricCycleSimulationRequest<TMeta = unknown> {
+  readonly profitToken: string;
+  readonly maxAmountIn?: bigint;
+  readonly fineCount?: number;
+  readonly coarsePlans: readonly ResolvedPlan[];
+  readonly coarseMetaByAmount?: ReadonlyMap<bigint, TMeta>;
+  readonly materializePlanAtAmount: (amountIn: bigint) => {
+    readonly plan: ResolvedPlan;
+    readonly meta?: TMeta;
+  } | null;
+}
+
+export interface ParametricCycleSimulationOutcome<TMeta = unknown> {
+  readonly bestAmount: bigint;
+  readonly bestPlan: ResolvedPlan;
+  readonly bestMeta?: TMeta;
+  readonly bestResult: EthSimulateV1SimulationResult;
+  readonly seedAmount: bigint;
+  readonly seedRevertResult?: EthSimulateV1SimulationResult;
+  readonly trialsRun: number;
+  readonly fineProbes: readonly bigint[];
+  readonly xVertex: bigint | null;
 }
 
 const profitableSimMeta = new WeakMap<SimulationResult, ProfitableSimMeta>();
@@ -1032,6 +1066,573 @@ export class EthSimulateV1Simulator {
       }
     }
     return results;
+  }
+
+  /**
+   * 1-RTT in-EVM coarse grid + 4-point parabolic fine search (`0xba7c2000` `runParametricBatch`)
+   * over parametric BotVM v4 cycle templates. Packs up to `solverBatchItemsPerCall` (`4` in
+   * production) candidate cycles into a single `eth_simulateV1` RPC (evaluating 6 coarse + 4
+   * parabolic fine trials per profitable cycle, or 6 coarse + 0 fine on unprofitable cycles),
+   * and verifies byte-for-byte identity between `compilePlan(bestPlan)` and the patched template.
+   */
+  async simulateParametricCycles<TMeta = unknown>(
+    requests: readonly ParametricCycleSimulationRequest<TMeta>[],
+    context: Context,
+  ): Promise<readonly ParametricCycleSimulationOutcome<TMeta>[]> {
+    if (requests.length === 0) return [];
+    const { source, header, signal, deadlineAtMs } = context;
+    targetContext(source, header);
+    if (!Number.isSafeInteger(deadlineAtMs) || !signal) {
+      throw new Error("invalid final simulation control or profit token");
+    }
+    for (const req of requests) {
+      if (!ADDRESS.test(req.profitToken) || req.coarsePlans.length === 0) {
+        throw new Error("invalid final simulation control or profit token");
+      }
+      if ([this.owner, this.executor, req.profitToken].some((address) =>
+        [OBSERVER, OBSERVER_SENDER].includes(address.toLowerCase()),
+      )) {
+        throw new Error("invalid final simulation observer collision");
+      }
+    }
+    if (signal.aborted) throw new StateCallAbortedError("final simulation signal aborted", "signal");
+    if (Date.now() >= deadlineAtMs) throw new StateCallAbortedError("final simulation deadline aborted", "deadline");
+
+    const v4CompileOpts = this.#v4CompileOptions();
+    const compilePlanEntry = (plan: ResolvedPlan) => {
+      const compileStart = performance.now();
+      const scriptBytes = compilePlan(plan.root, this.executor, v4CompileOpts);
+      const scriptHex = bytesToHex(scriptBytes);
+      reportPhase(context, { phase: "compile", wallMs: performance.now() - compileStart });
+      const calldata =
+        this.preferRawEntry && canUseRawExecuteCalldata(scriptBytes)
+          ? buildRawExecuteCalldata(scriptBytes)
+          : buildExecuteCalldata(scriptBytes);
+      return { plan, scriptBytes, scriptHex, calldata };
+    };
+
+    interface PreparedCycle {
+      readonly reqIndex: number;
+      readonly req: ParametricCycleSimulationRequest<TMeta>;
+      readonly sortedAmounts: readonly bigint[];
+      readonly seedAmount: bigint;
+      readonly coarseByAmount: ReadonlyMap<
+        bigint,
+        {
+          readonly plan: ResolvedPlan;
+          readonly meta?: TMeta;
+          readonly scriptBytes: Uint8Array;
+          readonly scriptHex: string;
+          readonly calldata: string;
+        }
+      >;
+      readonly template?: BotVmV4ParametricTemplate;
+      readonly item?: CompiledSolverParametricItem;
+    }
+
+    const preparedCycles: PreparedCycle[] = [];
+    const batchQueue: number[] = [];
+    const fallbackQueue: number[] = [];
+
+    for (let rIdx = 0; rIdx < requests.length; rIdx++) {
+      const req = requests[rIdx]!;
+      const coarseByAmount = new Map<
+        bigint,
+        {
+          readonly plan: ResolvedPlan;
+          readonly meta?: TMeta;
+          readonly scriptBytes: Uint8Array;
+          readonly scriptHex: string;
+          readonly calldata: string;
+        }
+      >();
+      let allV4Dynamic = this.solverBatchProbeEnabled;
+      for (const plan of req.coarsePlans) {
+        if (plan.flashAmount <= 0n || coarseByAmount.has(plan.flashAmount)) continue;
+        const compiled = compilePlanEntry(plan);
+        if (!isBotVmV4CompactDynamicScript(compiled.scriptHex)) allV4Dynamic = false;
+        const meta = req.coarseMetaByAmount?.get(plan.flashAmount);
+        coarseByAmount.set(plan.flashAmount, {
+          ...compiled,
+          ...(meta !== undefined ? { meta } : {}),
+        });
+      }
+      const sortedAmounts = [...coarseByAmount.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      const seedAmount = sortedAmounts[0] ?? req.coarsePlans[0]!.flashAmount;
+
+      let template: BotVmV4ParametricTemplate | undefined;
+      let item: CompiledSolverParametricItem | undefined;
+      if (allV4Dynamic && sortedAmounts.length >= 2) {
+        const extracted = extractBotVmV4ParametricTemplate({
+          maxAmountIn: req.maxAmountIn,
+          compileAmountToCalldata: (amt) => {
+            const hit = coarseByAmount.get(amt);
+            if (hit) return hit.calldata;
+            const mat = req.materializePlanAtAmount(amt);
+            if (!mat) return null;
+            return compilePlanEntry(mat.plan).calldata;
+          },
+          verifiedTrials: sortedAmounts.map((amt) => ({
+            amountIn: amt,
+            calldataHex: coarseByAmount.get(amt)!.calldata,
+          })),
+        });
+        if (extracted) {
+          const built = buildSolverParametricItem({
+            profitToken: req.profitToken,
+            maxAmountIn: req.maxAmountIn,
+            patchOffsets16: extracted.patchOffsets16,
+            coarseAmounts: sortedAmounts,
+            fineCount: req.fineCount ?? 4,
+            templateCalldataHex: bytesToHex(extracted.templateCalldata),
+          });
+          if (built) {
+            template = extracted;
+            item = built;
+          }
+        }
+      }
+
+      preparedCycles.push({
+        reqIndex: rIdx,
+        req,
+        sortedAmounts,
+        seedAmount,
+        coarseByAmount,
+        ...(template ? { template } : {}),
+        ...(item ? { item } : {}),
+      });
+      if (item && template) batchQueue.push(rIdx);
+      else fallbackQueue.push(rIdx);
+    }
+
+    const outcomes = new Array<ParametricCycleSimulationOutcome<TMeta> | undefined>(requests.length);
+    const codeEvidence =
+      this.executorRuntimeCode === undefined
+        ? {}
+        : {
+            counterfactualExecutorCode: {
+              address: this.executor.toLowerCase(),
+              keccak256: this.executorRuntimeCode.keccak256,
+            },
+          };
+    const supportsDiag = Boolean(
+      (this.executorRuntimeCode && supportsHopDiagnostics(this.executorRuntimeCode.code)) ||
+        this.chainExecutorRuntimeCode,
+    );
+    const batchDiagKey = supportsDiag ? `0x${randomBytes(32).toString("hex")}` : undefined;
+
+    const buildSavedForEntry = (
+      profitToken: string,
+      scriptBytes: Uint8Array,
+      scriptHex: string,
+    ): EthSimulateV1ExecutionInput =>
+      buildEthSimulateV1ExecutionInput({
+        source,
+        header,
+        executor: this.executor,
+        owner: this.owner,
+        profitToken,
+        scriptHex,
+        ...(this.preferRawEntry && canUseRawExecuteCalldata(scriptBytes) ? { executionEntry: "raw" as const } : {}),
+        ...(this.executorRuntimeCode === undefined ? {} : { executorRuntimeCode: this.executorRuntimeCode }),
+        ...(this.chainExecutorRuntimeCode ? { chainExecutorRuntimeCode: this.chainExecutorRuntimeCode } : {}),
+        ...(batchDiagKey === undefined ? {} : { diagnosticKey: batchDiagKey }),
+        ...(context.prefixCalls && context.prefixCalls.length > 0 ? { prefixCalls: context.prefixCalls } : {}),
+        ...(isNonEmptyStateDiffOverrides(context.extraStateDiffOverrides)
+          ? { extraStateDiffOverrides: context.extraStateDiffOverrides }
+          : {}),
+        ...(context.blockFeeRecipient ? { blockFeeRecipient: context.blockFeeRecipient } : {}),
+      });
+
+    if (batchQueue.length > 0) {
+      const defaultTargetBaseFeeHex = hex(nextBlockBaseFee(header) ?? 1n);
+      const normalizedPrefix = normalizePrefixCalls(context.prefixCalls, defaultTargetBaseFeeHex);
+      const prefixLen = normalizedPrefix.length;
+      const { maxCallsPerSim, perCallGas } = computeBatchBudgetAfterPrefix(
+        header.gasLimit,
+        normalizedPrefix,
+        this.solverBatchCallsPerSim,
+      );
+
+      let itemsPerCall = this.solverBatchItemsPerCall;
+      while (batchQueue.length > 0) {
+        if (signal.aborted) throw new StateCallAbortedError("final simulation signal aborted", "signal");
+        if (Date.now() >= deadlineAtMs) throw new StateCallAbortedError("final simulation deadline aborted", "deadline");
+
+        const envelopes: number[][][] = [];
+        while (batchQueue.length > 0) {
+          const callChunks: number[][] = [];
+          for (let c = 0; c < maxCallsPerSim && batchQueue.length > 0; c++) {
+            callChunks.push(batchQueue.splice(0, itemsPerCall));
+          }
+          if (callChunks.length > 0) envelopes.push(callChunks);
+        }
+        if (envelopes.length === 0) break;
+
+        const firstPrep = preparedCycles[envelopes[0]![0]![0]!]!;
+        const firstSeedEntry = firstPrep.coarseByAmount.get(firstPrep.seedAmount)!;
+        const templateSaved = buildSavedForEntry(
+          firstPrep.req.profitToken,
+          firstSeedEntry.scriptBytes,
+          firstSeedEntry.scriptHex,
+        );
+        const block = templateSaved.simulateParams[0].blockStateCalls[0];
+        const envPrefix = normalizePrefixCalls(context.prefixCalls, block.blockOverrides.baseFeePerGas);
+        const internalStateOverrides: Record<string, unknown> = {
+          [this.owner]: {
+            balance: hex(OWNER_GAS_BALANCE),
+            code: this.solverBatchOwnerCode,
+          },
+          ...(this.executorRuntimeCode || batchDiagKey
+            ? {
+                [this.executor]: {
+                  ...(this.executorRuntimeCode ? { code: this.executorRuntimeCode.code } : {}),
+                  ...(batchDiagKey ? { stateDiff: { [HOP_DIAGNOSTIC_SLOT]: batchDiagKey } } : {}),
+                },
+              }
+            : {}),
+        };
+        const stateOverrides: Record<string, unknown> = isNonEmptyStateDiffOverrides(context.extraStateDiffOverrides)
+          ? mergeExternalStateDiffWithInternal(
+              context.extraStateDiffOverrides,
+              internalStateOverrides,
+              [this.owner, this.executor, OBSERVER, OBSERVER_SENDER],
+            )
+          : internalStateOverrides;
+
+        const waveRetryTail: number[][] = await Promise.all(
+          envelopes.map(async (callChunks) => {
+            const batchCalls = callChunks.map((chunk) => ({
+              from: this.owner,
+              to: this.owner,
+              data: encodeSolverParametricBatchCalldata(
+                chunk.map((rIdx) => preparedCycles[rIdx]!.item!),
+                SOLVER_BATCH_ITEM_GAS_CAP,
+              ),
+              value: "0x0",
+              gas: hex(perCallGas),
+              gasPrice: block.blockOverrides.baseFeePerGas,
+            }));
+            const calls = prefixLen > 0 ? [...envPrefix, ...batchCalls] : batchCalls;
+            const params = [
+              {
+                ...templateSaved.simulateParams[0],
+                blockStateCalls: [{ ...block, stateOverrides, calls }],
+              },
+              templateSaved.simulateParams[1],
+            ];
+            const rpcStartedAt = performance.now();
+            const simBlock = await this.withRpc(
+              { signal, deadlineAtMs },
+              async (request) =>
+                checkedBlock(
+                  await request(1, "eth_simulateV1", params),
+                  templateSaved.source.hash,
+                  block.blockOverrides,
+                  calls.length,
+                ),
+            );
+            reportPhase(context, { phase: "rpc", wallMs: performance.now() - rpcStartedAt });
+
+            if (prefixLen > 0) {
+              let prefixReverted = false;
+              for (let p = 0; p < prefixLen; p++) {
+                const pRec = record(simBlock.calls[p]);
+                if (!pRec || (pRec.status !== "0x0" && pRec.status !== "0x1")) {
+                  throw new Error("invalid final simulation prefix call result");
+                }
+                if (pRec.status !== "0x1") {
+                  prefixReverted = true;
+                  break;
+                }
+              }
+              if (prefixReverted) {
+                const cause = Object.assign(new Error("prefix call reverted in simulation"), {
+                  kind: "revert",
+                  code: "PREFIX_CALL_REVERTED",
+                });
+                for (const rIdx of callChunks.flat()) {
+                  const prep = preparedCycles[rIdx]!;
+                  const seedEntry = prep.coarseByAmount.get(prep.seedAmount)!;
+                  const failRes: EthSimulateV1SimulationResult = {
+                    ...codeEvidence,
+                    success: false,
+                    profitToken: prep.req.profitToken,
+                    grossProfit: 0n,
+                    gasUsed: 0n,
+                    netProfit: 0n,
+                    calldata: seedEntry.calldata,
+                    scriptHex: seedEntry.scriptHex,
+                    revertReason: "prefix_call_reverted",
+                    failure: { kind: "revert", code: "PREFIX_CALL_REVERTED", cause },
+                  };
+                  outcomes[rIdx] = {
+                    bestAmount: prep.seedAmount,
+                    bestPlan: seedEntry.plan,
+                    ...(seedEntry.meta !== undefined ? { bestMeta: seedEntry.meta } : {}),
+                    bestResult: failRes,
+                    seedAmount: prep.seedAmount,
+                    trialsRun: 0,
+                    fineProbes: [],
+                    xVertex: null,
+                  };
+                }
+                return [];
+              }
+            }
+
+            const retryTail: number[] = [];
+            for (let c = 0; c < callChunks.length; c++) {
+              const chunk = callChunks[c]!;
+              const main = parseCall(simBlock.calls[prefixLen + c], perCallGas);
+              if (main.status !== "0x1") {
+                for (const rIdx of chunk) fallbackQueue.push(rIdx);
+                continue;
+              }
+              const decoded = decodeSolverParametricBatchReturnData(
+                main.returnData as string,
+                chunk.length,
+              );
+              for (let j = 0; j < decoded.length; j++) {
+                const rIdx = chunk[j]!;
+                const prep = preparedCycles[rIdx]!;
+                const out = decoded[j]!;
+                if (out.status === "observer-failed") {
+                  fallbackQueue.push(rIdx);
+                  continue;
+                }
+                const seedEntry = prep.coarseByAmount.get(prep.seedAmount)!;
+                const revCause = Object.assign(new Error("final simulation transaction reverted"), {
+                  kind: "revert",
+                  code: "TRANSACTION_REVERTED",
+                });
+                const seedRevertResult: EthSimulateV1SimulationResult | undefined =
+                  out.seedStatus === "revert"
+                    ? {
+                        ...codeEvidence,
+                        success: false,
+                        profitToken: prep.req.profitToken,
+                        grossProfit: 0n,
+                        gasUsed: 0n,
+                        netProfit: 0n,
+                        calldata: seedEntry.calldata,
+                        scriptHex: seedEntry.scriptHex,
+                        revertReason: revCause.message,
+                        failure: { kind: "revert", code: "TRANSACTION_REVERTED", cause: revCause },
+                      }
+                    : undefined;
+
+                if (out.status === "revert") {
+                  const bestRev = seedRevertResult ?? {
+                    ...codeEvidence,
+                    success: false,
+                    profitToken: prep.req.profitToken,
+                    grossProfit: 0n,
+                    gasUsed: 0n,
+                    netProfit: 0n,
+                    calldata: seedEntry.calldata,
+                    scriptHex: seedEntry.scriptHex,
+                    revertReason: revCause.message,
+                    failure: { kind: "revert", code: "TRANSACTION_REVERTED", cause: revCause },
+                  };
+                  outcomes[rIdx] = {
+                    bestAmount: prep.seedAmount,
+                    bestPlan: seedEntry.plan,
+                    ...(seedEntry.meta !== undefined ? { bestMeta: seedEntry.meta } : {}),
+                    bestResult: bestRev,
+                    seedAmount: prep.seedAmount,
+                    ...(seedRevertResult ? { seedRevertResult } : {}),
+                    trialsRun: out.trialsRun,
+                    fineProbes: out.fineProbes,
+                    xVertex: out.xVertex,
+                  };
+                  continue;
+                }
+
+                // Resolve & verify byte-for-byte identity at `out.bestAmount`.
+                let winnerEntry = prep.coarseByAmount.get(out.bestAmount);
+                if (!winnerEntry) {
+                  const mat = prep.req.materializePlanAtAmount(out.bestAmount);
+                  if (!mat) {
+                    fallbackQueue.push(rIdx);
+                    continue;
+                  }
+                  const compiled = compilePlanEntry(mat.plan);
+                  winnerEntry = {
+                    ...compiled,
+                    ...(mat.meta !== undefined ? { meta: mat.meta } : {}),
+                  };
+                }
+                const expectedPatchedHex = applyBotVmV4ParametricPatchesHex(
+                  prep.template!.templateCalldata,
+                  prep.template!.patchOffsets16,
+                  out.bestAmount,
+                );
+                if (winnerEntry.calldata.toLowerCase() !== expectedPatchedHex.toLowerCase()) {
+                  fallbackQueue.push(rIdx);
+                  continue;
+                }
+
+                const grossProfit = out.postBalance > out.preBalance ? out.postBalance - out.preBalance : 0n;
+                const approxGas = grossProfit > 0n ? out.gasUsed + 21_000n : 0n;
+                const saved = buildSavedForEntry(
+                  prep.req.profitToken,
+                  winnerEntry.scriptBytes,
+                  winnerEntry.scriptHex,
+                );
+                const simResult = createMeasuredSimResult({
+                  success: grossProfit > 0n,
+                  profitToken: prep.req.profitToken,
+                  preProfitTokenBalance: out.preBalance,
+                  grossProfit,
+                  gasUsed: approxGas,
+                  netProfit: grossProfit,
+                  calldata: saved.calldata,
+                  scriptHex: saved.scriptHex,
+                  codeEvidence,
+                  freezeResult: grossProfit > 0n && context.captureAmountEvidence === true,
+                });
+                if (grossProfit > 0n && context.captureAmountEvidence === true) {
+                  amountEvidence.set(simResult, {
+                    issuer: this,
+                    input: saved,
+                    amount: out.bestAmount,
+                    result: simResult,
+                    batchOnly: true,
+                  });
+                }
+                outcomes[rIdx] = {
+                  bestAmount: out.bestAmount,
+                  bestPlan: winnerEntry.plan,
+                  ...(winnerEntry.meta !== undefined ? { bestMeta: winnerEntry.meta } : {}),
+                  bestResult: simResult,
+                  seedAmount: prep.seedAmount,
+                  ...(seedRevertResult ? { seedRevertResult } : {}),
+                  trialsRun: out.trialsRun,
+                  fineProbes: out.fineProbes,
+                  xVertex: out.xVertex,
+                };
+              }
+
+              if (decoded.length === 0) {
+                fallbackQueue.push(chunk[0]!);
+                for (let j = 1; j < chunk.length; j++) retryTail.push(chunk[j]!);
+              } else if (decoded.length < chunk.length) {
+                for (let j = decoded.length; j < chunk.length; j++) retryTail.push(chunk[j]!);
+              }
+            }
+            return retryTail;
+          }),
+        );
+
+        const flatRetry = waveRetryTail.flat();
+        if (flatRetry.length > 0) {
+          itemsPerCall = Math.max(1, Math.floor(itemsPerCall / 2));
+          batchQueue.push(...flatRetry);
+        }
+      }
+    }
+
+    if (fallbackQueue.length > 0) {
+      await Promise.all(
+        fallbackQueue.map(async (rIdx) => {
+          const prep = preparedCycles[rIdx]!;
+          const orderedPlans = prep.sortedAmounts.map((a) => prep.coarseByAmount.get(a)!.plan);
+          const coarseResults = await this.simulateBatch(orderedPlans, context);
+          let bestIdx = 0;
+          let bestProfit = 0n;
+          for (let i = 0; i < coarseResults.length; i++) {
+            const res = coarseResults[i]!;
+            const prof = res.success && res.grossProfit > 0n ? res.grossProfit : 0n;
+            if (prof > bestProfit) {
+              bestProfit = prof;
+              bestIdx = i;
+            }
+          }
+          let bestAmount = prep.sortedAmounts[bestIdx]!;
+          let bestEntry = prep.coarseByAmount.get(bestAmount)!;
+          let bestResult = coarseResults[bestIdx]!;
+          const seedRes = coarseResults[0];
+          const seedRevertResult =
+            seedRes && !seedRes.success && seedRes.failure?.code === "TRANSACTION_REVERTED"
+              ? seedRes
+              : undefined;
+          let trialsRun = coarseResults.length;
+          let fineProbes: readonly bigint[] = [];
+
+          const fineCount = prep.req.fineCount ?? 4;
+          if (bestProfit > 0n && fineCount > 0 && prep.sortedAmounts.length >= 1) {
+            const lower = bestIdx > 0 ? prep.sortedAmounts[bestIdx - 1]! : bestAmount / 3n;
+            const rawUpper =
+              bestIdx + 1 < prep.sortedAmounts.length ? prep.sortedAmounts[bestIdx + 1]! : bestAmount * 3n;
+            const upper =
+              prep.req.maxAmountIn && prep.req.maxAmountIn > 0n && rawUpper > prep.req.maxAmountIn
+                ? prep.req.maxAmountIn
+                : rawUpper;
+            const ref = selectRefinementBatch({
+              curLo: lower,
+              curHi: upper,
+              curBest: bestAmount,
+              count: fineCount,
+              evaluated: new Set(prep.sortedAmounts),
+              samples: prep.sortedAmounts.map((amount, idx) => ({
+                amount,
+                profit: coarseResults[idx]!.success ? coarseResults[idx]!.grossProfit : 0n,
+              })),
+            });
+            const fineEntries: Array<{
+              readonly amount: bigint;
+              readonly plan: ResolvedPlan;
+              readonly meta?: TMeta;
+            }> = [];
+            for (const p of ref.points) {
+              const mat = prep.req.materializePlanAtAmount(p);
+              if (mat) fineEntries.push({ amount: p, plan: mat.plan, ...(mat.meta !== undefined ? { meta: mat.meta } : {}) });
+            }
+            fineProbes = fineEntries.map((e) => e.amount);
+            if (fineEntries.length > 0) {
+              const fineResults = await this.simulateBatch(
+                fineEntries.map((e) => e.plan),
+                context,
+              );
+              trialsRun += fineResults.length;
+              for (let k = 0; k < fineResults.length; k++) {
+                const fRes = fineResults[k]!;
+                const prof = fRes.success && fRes.grossProfit > 0n ? fRes.grossProfit : 0n;
+                if (prof > bestProfit) {
+                  bestProfit = prof;
+                  bestAmount = fineEntries[k]!.amount;
+                  const compiled = compilePlanEntry(fineEntries[k]!.plan);
+                  bestEntry = {
+                    ...compiled,
+                    ...(fineEntries[k]!.meta !== undefined ? { meta: fineEntries[k]!.meta } : {}),
+                  };
+                  bestResult = fRes;
+                }
+              }
+            }
+          }
+
+          outcomes[rIdx] = {
+            bestAmount,
+            bestPlan: bestEntry.plan,
+            ...(bestEntry.meta !== undefined ? { bestMeta: bestEntry.meta } : {}),
+            bestResult,
+            seedAmount: prep.seedAmount,
+            ...(seedRevertResult ? { seedRevertResult } : {}),
+            trialsRun,
+            fineProbes,
+            xVertex: null,
+          };
+        }),
+      );
+    }
+
+    return outcomes.map((out) => {
+      if (!out) throw new Error("missing parametric solver cycle outcome");
+      return out;
+    });
   }
 
   async simulate(plan: ResolvedPlan, context: Context): Promise<EthSimulateV1SimulationResult> {

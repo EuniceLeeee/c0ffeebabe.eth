@@ -611,8 +611,8 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
           const hop0Leg = this.compileLeg(hop0EdgeId, overrides?.get(hop0EdgeId));
           if (
             hop0Leg &&
-            hop0Leg.inputMode === undefined &&
-            isHop0ExactInFlashCapableProgram(hop0Leg.program, this.executorAddress)
+            (hop0Leg.inputMode === undefined || hop0Leg.inputMode === "maximum") &&
+            isHop0ExactInFlashCapableProgram(hop0Leg.program, this.executorAddress, hop0Leg.inputMode)
           ) {
             hop0FlashSwapCapable = true;
           }

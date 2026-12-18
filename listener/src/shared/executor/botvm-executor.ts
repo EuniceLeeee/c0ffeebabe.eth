@@ -54,6 +54,11 @@ export function loadBotVmV4RuntimeCode(owner: string): BotVmRuntimeCode {
   return Object.freeze({ code, keccak256: ethers.keccak256(code) });
 }
 
+/** Earlier V4 builds support dynamic calls but lack the optional group opcode. */
+export function supportsBotVmV4TrySubscripts(code: string | undefined): boolean {
+  return code?.toLowerCase().includes("424f54564d563416") ?? false;
+}
+
 export function forkBotVmInstallationEnabled(
   blindProductionAudit: boolean,
   flag: string | undefined,
@@ -232,6 +237,14 @@ export function canUseRawExecuteCalldata(script: Uint8Array): boolean {
       // BotVM v4 PROFIT_DELTA_GUARD: [0x15][token:20][minProfit:12][innerScript...]
       if (ip + 32 >= script.length) return false;
       return canUseRawExecuteCalldata(script.subarray(ip + 32));
+    } else if (op === 0x16) {
+      // Each child gets its own execSubscript ABI frame regardless of the outer entry.
+      if (ip === script.length) return false;
+      while (ip < script.length) {
+        if (ip + 6 > script.length || !u24(ip) || !u24(ip + 3)) return false;
+        ip += 6 + u24(ip + 3);
+      }
+      return ip === script.length;
     } else {
       return false;
     }

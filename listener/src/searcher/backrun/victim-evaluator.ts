@@ -26,6 +26,7 @@ import {
   getStaticLoweringReceipt,
   type EthSimulateV1PrefixCall,
   type EthSimulateV1Simulator,
+  type ParametricCycleSimulationRequest,
   type StaticLoweringSimReceipt,
 } from "../simulator/eth-simulate-v1.js";
 import {
@@ -2042,6 +2043,7 @@ export class VictimOverlayEvaluator {
             readonly highestGrossWeth: bigint;
             readonly highestGrossGasUsed: bigint;
             readonly highestGrossToken?: string;
+            readonly simulatedTrialCount: number;
           }> => {
             const winners: CoarseWinner[] = [];
             let highestGrossWeth = 0n;
@@ -2097,7 +2099,113 @@ export class VictimOverlayEvaluator {
             };
 
             const canUseSharedBatch = Boolean(compiler.simulator && trials.every((t) => t.plan !== undefined));
-            if (canUseSharedBatch) {
+            let simulatedTrialCount = trials.length;
+            const canUseParametricCycles =
+              canUseSharedBatch &&
+              trials === coarseTrials &&
+              typeof compiler.simulator!.simulateParametricCycles === "function" &&
+              trials.every((t) => isBotVmV4CompactDynamicScript(t.executeCalldataHex));
+
+            if (canUseParametricCycles) {
+              const groupsByCycle = new Map<number, SolverTrial[]>();
+              for (const t of trials) {
+                let g = groupsByCycle.get(t.cycleIndex);
+                if (!g) {
+                  g = [];
+                  groupsByCycle.set(t.cycleIndex, g);
+                }
+                g.push(t);
+              }
+              const cycleReqs: ParametricCycleSimulationRequest<SolverTrial>[] = [];
+              const cycleMetas: Array<ReadonlyMap<bigint, SolverTrial>> = [];
+              for (const groupTrials of groupsByCycle.values()) {
+                const first = groupTrials[0]!;
+                const metaByAmount = new Map<bigint, SolverTrial>();
+                for (const gt of groupTrials) {
+                  if (!metaByAmount.has(gt.amountInRaw)) metaByAmount.set(gt.amountInRaw, gt);
+                }
+                cycleMetas.push(metaByAmount);
+                cycleReqs.push({
+                  profitToken: first.profitToken,
+                  maxAmountIn: first.maxFlashAmount,
+                  fineCount: this.enableWave2Refine ? SOLVER_BATCH_MAX_ITEMS_PER_CALL : 0,
+                  coarsePlans: groupTrials.map((gt) => gt.plan!),
+                  coarseMetaByAmount: metaByAmount,
+                  materializePlanAtAmount: (amtRaw) => {
+                    const existing = metaByAmount.get(amtRaw);
+                    if (existing?.plan) return { plan: existing.plan, meta: existing };
+                    const amtWeth =
+                      first.profitToken.toLowerCase() === WETH_LOWER
+                        ? amtRaw
+                        : (this.opts.graph.valueTokenInWeth(first.profitToken, amtRaw) ?? first.amountInWeth);
+                    const compiled = compiler.compileCycleExecution({
+                      edgeIds: first.edgeIds,
+                      amountInWeth: amtWeth,
+                      amountIn: amtRaw,
+                      sourceBlock: head.number,
+                      sourceBlockHash: head.hash,
+                      alreadyRotated: true,
+                      quoteOverrides: mergedQuoteMap,
+                    });
+                    if (!compiled?.plan) return null;
+                    const refTrial: SolverTrial = {
+                      cycleIndex: first.cycleIndex,
+                      routeId: first.routeId,
+                      edgeIds: compiled.rotatedEdgeIds ?? first.edgeIds,
+                      profitToken: compiled.profitToken,
+                      amountInRaw: amtRaw,
+                      amountInWeth: amtWeth,
+                      seedAmountRaw: first.seedAmountRaw,
+                      maxFlashAmount: compiled.maxFlashAmount ?? first.maxFlashAmount,
+                      executeCalldataHex: compiled.executeCalldataHex,
+                      plan: compiled.plan,
+                    };
+                    return { plan: compiled.plan, meta: refTrial };
+                  },
+                });
+              }
+
+              const cycleOutcomes = await compiler.simulator!.simulateParametricCycles(cycleReqs, {
+                source: simSource,
+                header: simHeader,
+                captureAmountEvidence: true,
+                prefixCalls: ethPrefixCalls,
+                ...(bucketHasStateDiff ? { extraStateDiffOverrides: bucketCfg.extraStateDiff } : {}),
+                ...(bucketCfg.feeRecipient ? { blockFeeRecipient: bucketCfg.feeRecipient } : {}),
+                signal: control.signal,
+                deadlineAtMs: control.deadlineAtMs,
+                ...(!bucketCfg.requirePassiveEdge
+                  ? {
+                      onSimulationTiming: (timing) => {
+                        if (timing.phase === "rpc") round3aMaxRpc = Math.max(round3aMaxRpc ?? 0, timing.wallMs);
+                      },
+                    }
+                  : {}),
+              });
+
+              simulatedTrialCount = 0;
+              for (let c = 0; c < cycleOutcomes.length; c++) {
+                const out = cycleOutcomes[c]!;
+                simulatedTrialCount += out.trialsRun;
+                const metaByAmount = cycleMetas[c]!;
+                if (out.seedRevertResult) {
+                  const seedTrial = metaByAmount.get(out.seedAmount);
+                  if (seedTrial) {
+                    scoreSimOutcome(seedTrial, 0n, 0n, undefined, out.seedRevertResult);
+                  }
+                }
+                const winnerTrial = out.bestMeta ?? metaByAmount.get(out.bestAmount);
+                if (winnerTrial && !(out.seedRevertResult && !out.bestResult.success && winnerTrial.amountInRaw === out.seedAmount)) {
+                  scoreSimOutcome(
+                    winnerTrial,
+                    out.bestResult.success ? out.bestResult.grossProfit : 0n,
+                    out.bestResult.gasUsed,
+                    out.bestResult.preProfitTokenBalance,
+                    out.bestResult,
+                  );
+                }
+              }
+            } else if (canUseSharedBatch) {
               const simResults = await compiler.simulator!.simulateBatch(
                 trials.map((t) => t.plan!),
                 {
@@ -2241,7 +2349,7 @@ export class VictimOverlayEvaluator {
               if (b.grossProfitWeth !== a.grossProfitWeth) return b.grossProfitWeth > a.grossProfitWeth ? 1 : -1;
               return b.estNetWei > a.estNetWei ? 1 : b.estNetWei < a.estNetWei ? -1 : 0;
             });
-            return { winners, highestGrossWeth, highestGrossGasUsed, highestGrossToken };
+            return { winners, highestGrossWeth, highestGrossGasUsed, highestGrossToken, simulatedTrialCount };
           };
 
           // Overlap any cold balance read with the coarse batch. Observe errors even on early exits.
@@ -2261,7 +2369,7 @@ export class VictimOverlayEvaluator {
               distinctCycles,
               diagnostics: {
                 cyclesTested,
-                trialsSimulated: coarseTrials.length,
+                trialsSimulated: coarseBatchRes.simulatedTrialCount,
                 bestGrossWeth: coarseBatchRes.highestGrossWeth,
                 bestGasUsed: coarseBatchRes.highestGrossGasUsed,
                 ...(coarseBatchRes.highestGrossToken ? { flashToken: coarseBatchRes.highestGrossToken } : {}),
@@ -2690,7 +2798,7 @@ export class VictimOverlayEvaluator {
 
           let winningWave: BackrunEvaluatedWave | undefined;
           let terminalFailedOutcome: BackrunEvaluationOutcome = "final_verification_failed";
-          let totalTrialsSimulated = coarseTrials.length;
+          let totalTrialsSimulated = coarseBatchRes.simulatedTrialCount;
           let diagBestGrossWeth = bestCoarse.grossProfitWeth;
           let diagBestGasUsed = bestCoarse.gasUsed;
           let diagLoweredReceipt: StaticLoweringSimReceipt | undefined;

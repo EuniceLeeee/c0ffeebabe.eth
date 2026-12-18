@@ -275,3 +275,24 @@ export function encodeProfitDeltaGuardV4(
     innerScript,
   );
 }
+
+/**
+ * V4 0x16 TRY_SUBSCRIPT. Each gas-capped child is a complete, independently
+ * repayable script (no execute selector). The enclosing guard is mandatory.
+ * One failed group rolls back locally. The aggregate must still earn minProfit.
+ */
+export function encodeTrySubscriptsV4(
+  token: string,
+  minProfit: bigint,
+  groups: readonly { readonly gasLimit: number; readonly script: Uint8Array }[],
+): Uint8Array {
+  if (groups.length === 0) throw new Error("TRY_SUBSCRIPT needs at least one group");
+  const parts: Uint8Array[] = [Uint8Array.of(0x16)];
+  for (const { gasLimit, script } of groups) {
+    if (!Number.isInteger(gasLimit) || gasLimit <= 0 || script.length === 0) {
+      throw new Error("TRY_SUBSCRIPT needs positive gas and a nonempty script");
+    }
+    parts.push(uint24ToBytes(gasLimit), uint24ToBytes(script.length), script);
+  }
+  return encodeProfitDeltaGuardV4(token, minProfit, concatBytes(...parts));
+}
