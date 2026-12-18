@@ -1354,6 +1354,25 @@ test("A03/A04/A05/A06: strict refreshCompletenessOk, isolated vs global admissio
     assert.equal(c4.packaging.passed, false);
     assert.equal(c4.startup.passed, false);
 
+    // Case 5 (A06): Isolated `engineVerified: false` alone (0 singleton/reconciliation errors) -> ALL 3 REJECT
+    writeAcceptanceReceiptAtomic(receiptPath, baseReceipt({
+      globalTouchIntegrity: {
+        gate4Required: true,
+        reportPresent: true,
+        engineVerified: false,
+        globalSingletonViolations: [],
+        rule43Status: "INCONCLUSIVE",
+        rule43MissingCount: 0,
+        rule43DuplicateCount: 0,
+        rule43UnexpectedCount: 0,
+      },
+    }));
+    const c5 = await runThreeEntrypoints(envOnlyA, [famA.sel]);
+    assert.equal(c5.preflight.passed, false);
+    assert.equal(c5.packaging.passed, false);
+    assert.equal(c5.startup.passed, false);
+    assert.match(c5.startup.error ?? "", /global touch engine proof not verified/);
+
     // --- A05: editing Family B changes B's semanticDigest without invalidating Family A ---
     const digestABefore = computeFamilySemanticDigest(famA.dir);
     const digestBBefore = computeFamilySemanticDigest(famB.dir);
