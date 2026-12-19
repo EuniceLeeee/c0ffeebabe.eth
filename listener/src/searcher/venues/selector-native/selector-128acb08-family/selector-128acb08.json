@@ -347,6 +347,20 @@
             "topics": [
               "0x9f4bdd638532826142120abc3ff22f64c31f99e11adb912d32ce419d075132fd"
             ]
+          },
+          {
+            "kind": "ignore",
+            "topics": [
+              "0x48facc495729873b053d0ca6fbbc5c1fcef1280d18a866eea1b86979720571b8",
+              "0xdeb79622efcd129825cfa021a78e38b24556344bd1271715a2d635526f3d8084",
+              "0x3a46a0835e67345c3493baf8f195670ab88c6e94fa1e8e96edff16bab4ad0d89",
+              "0x27e9bd0d98db3d97b85ba38a5a604499371683fc733cb597e23664dc677d3b8c",
+              "0xaf98d39a4076ae846d3ef4e9004b2b3087b19b91a9d53b3fc59a3170397eb3c6",
+              "0xaa3c9e00f814e810044ad2cf05b706fab0055b0e070bdaf12e4c2dda01a47b77",
+              "0x2f50331f492287c32f8a15c73e174c033ae88b7feea233937d3abe007267f025",
+              "0xe148dacdefaf90cacf0fb45f544fa186a19b8bc9cf5441405e0ab8abf7460666",
+              "0x1f9f76ca475316d26d32b8aefe45ad0446a30863d5a6fffd1c0b6028c29bf153"
+            ]
           }
         ],
         "ignorePoolIdCalldataSelectors": [

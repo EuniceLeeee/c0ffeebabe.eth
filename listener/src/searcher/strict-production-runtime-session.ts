@@ -403,6 +403,8 @@ export class StrictProductionRuntimeRoot {
   readonly #extraSqlPoolLegs?: PoolLegRefreshIndex;
   readonly #primaryScopedDispatcher?: ScopedPoolLegDispatcher;
   readonly #extraScopedDispatcher?: ScopedPoolLegDispatcher;
+  readonly #invalidatedBindingEdgeIds = new Set<string>();
+  #invalidatedBindingVersion = 0;
   readonly #sqlPricePools=new Map<string,string>();
   readonly #sqlExtraPricePools=new Map<string,readonly string[]>();
   readonly #sqlEdgeIdsByPoolKey=new Map<string,string[]>();
@@ -837,6 +839,28 @@ export class StrictProductionRuntimeRoot {
     ])]);
   }
 
+  /** Edges whose dynamic Touch binding was invalidated (startup check mismatch or runtime rebind event). */
+  isBindingInvalidated(edgeId: string): boolean {
+    return this.#invalidatedBindingEdgeIds.has(edgeId);
+  }
+  invalidatedBindingVersion(): number {
+    return this.#invalidatedBindingVersion;
+  }
+  invalidatedBindingEdgeIds(): ReadonlySet<string> {
+    return this.#invalidatedBindingEdgeIds;
+  }
+  markDynamicBindingMismatch(edgeIds: Iterable<string>): number {
+    let added = 0;
+    for (const id of edgeIds) {
+      if (!this.#invalidatedBindingEdgeIds.has(id)) {
+        this.#invalidatedBindingEdgeIds.add(id);
+        added++;
+      }
+    }
+    if (added > 0) this.#invalidatedBindingVersion++;
+    return added;
+  }
+
   /** Physical pool observations only. A pool may have more than one published
    * resource key. Unscoped manager fallbacks remain refresh work, not pool hits. */
   sqlPoolTouches(observation: Parameters<BlockTouchedStateKeyResolver>[0]) {
@@ -849,9 +873,17 @@ export class StrictProductionRuntimeRoot {
       :this.#extraSqlPoolLegs
         ?observePoolLegRefresh(this.#extraSqlPoolLegs,observation,this.#poolLogScopes)
         :undefined;
-    if(!extra||(!extra.directLegIds.length&&!extra.fallbackLegIds.length&&!extra.fallbackManagers.length)){
+    if(
+      !extra||
+      (!extra.directLegIds.length&&
+        !extra.fallbackLegIds.length&&
+        !extra.fallbackManagers.length&&
+        !extra.invalidatedLegIds.length&&
+        !extra.invalidatedManagers.length)
+    ){
       return {directPools:h.directPools,poolKeys:h.directStateKeys,touchedPoolKeys:h.touchedPoolKeys,legIds:h.directLegIds,
-        unresolvedManagers:h.fallbackManagers,fallbackLegIds:h.fallbackLegIds};
+        unresolvedManagers:h.fallbackManagers,fallbackLegIds:h.fallbackLegIds,
+        invalidatedLegIds:h.invalidatedLegIds,invalidatedManagers:h.invalidatedManagers};
     }
     const poolMap=new Map<string,{poolAddress:string;poolId?:string}>();
     for(const p of h.directPools)poolMap.set(touchedPoolKey(p.poolAddress,p.poolId),p);
@@ -863,6 +895,8 @@ export class StrictProductionRuntimeRoot {
       legIds:[...new Set([...h.directLegIds,...extra.directLegIds])],
       unresolvedManagers:[...new Set([...h.fallbackManagers,...extra.fallbackManagers])],
       fallbackLegIds:[...new Set([...h.fallbackLegIds,...extra.fallbackLegIds])],
+      invalidatedLegIds:[...new Set([...h.invalidatedLegIds,...extra.invalidatedLegIds])],
+      invalidatedManagers:[...new Set([...h.invalidatedManagers,...extra.invalidatedManagers])],
     };
   }
 
@@ -881,6 +915,12 @@ export class StrictProductionRuntimeRoot {
             ?observePoolLegRefresh(this.#extraSqlPoolLegs,observation,this.#poolLogScopes)
             :undefined)
       :undefined;
+    if (pool.invalidatedLegIds.length > 0 || (extra?.invalidatedLegIds.length ?? 0) > 0) {
+      this.markDynamicBindingMismatch([
+        ...pool.invalidatedLegIds,
+        ...(extra?.invalidatedLegIds ?? []),
+      ]);
+    }
     const hitLegIds=extra?.legIds.length?[...new Set([...pool.legIds,...extra.legIds])]:pool.legIds;
     const hitPoolKeys=extra?.touchedPoolKeys.length?[...new Set([...pool.touchedPoolKeys,...extra.touchedPoolKeys])]:pool.touchedPoolKeys;
     // The wider set still belongs to Exact/receipt policy. Enumeration's

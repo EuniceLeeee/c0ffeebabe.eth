@@ -16,6 +16,7 @@ import {
   normalizeMevBlockerKey,
   normalizeOwnerPrivateKey,
   parseExplicitOrderflowSources,
+  resolveDefaultOptionalOrderflowSources,
   resolveSelectedOptionalOrderflowSources,
   resolveStrategyPammOverlayMode as resolveClientPammOverlayMode,
   strategyRequiresMevBlockerKey,
@@ -112,16 +113,11 @@ export function parseClientArgs(args) {
     resolveClientPammOverlayMode(strategy ?? 'blockscan', pammOverlay);
   }
   const effectiveStrategy = strategy ?? 'blockscan';
-  const defaultBackrunOptionals =
-    ['check', 'broadcast'].includes(mode) &&
-    effectiveStrategy === 'backrun' &&
-    orderflowSources === undefined;
-  const enableServo = servoFlag !== undefined ? servoFlag : defaultBackrunOptionals;
-  const enableMevShare = mevShareFlag !== undefined ? mevShareFlag : defaultBackrunOptionals;
-  const selectedOptionalSources = resolveSelectedOptionalOrderflowSources(effectiveStrategy, {
+  const selectedOptionalSources = resolveDefaultOptionalOrderflowSources(effectiveStrategy, {
     orderflowSources,
-    enableServo,
-    enableMevShare,
+    enableServo: servoFlag,
+    enableMevShare: mevShareFlag,
+    useStrategyDefaults: ['check', 'broadcast'].includes(mode),
   });
   return { mode, blocks, resumePrices, freshPrices, profitMode, catchupSource, strategy, pammOverlay, selectedOptionalSources };
 }

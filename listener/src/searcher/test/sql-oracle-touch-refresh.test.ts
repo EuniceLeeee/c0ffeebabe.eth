@@ -18,8 +18,7 @@ const [
   { touchedPoolKey },
   { buildSqlEdgeLiveProducer, sqlSelectorModules },
   { sqlDirectionId },
-  { resolveSqlOracleTouchDependencies },
-  { resolveUniswapV4CustomHookTouchDependencies },
+  { resolveSqlOracleTouchDependencies, resolveDeclarativeTraceProbeCalls },
   { createStrictCentralAdapterRuntime },
   { PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG: catalog },
   { readSelectorDiscoveryRuleHash },
@@ -38,7 +37,6 @@ const [
   import("../sql-edge-live-producer.js"),
   import("../sql-edge-price-index.js"),
   import("../sql-oracle-touch-dependencies.js"),
-  import("../venues/selector-native/selector-48c89491-family/custom-hook-touch-verifier.js"),
   import("../strict-central-adapter-runtime.js"),
   import("../venues/production-family-composition.js"),
   import("../venues/selector-discovery-rule-hash.js"),
@@ -807,7 +805,7 @@ test("resolveSqlOracleTouchDependencies resolves $tokenIn and $tokenOut getter t
   );
 });
 
-test("resolveUniswapV4CustomHookTouchDependencies discovers underlying V3 pools via PoolManager-stubbed beforeSwap trace with strict fan-out guard and zero each-block", async () => {
+test("resolveDeclarativeTraceProbeCalls executes pure JSON V4 touched.json traceProbes bidirectionally with precompile filtering and fan-out guard", async () => {
   const pm = "0x000000000004444c5dc75cb358380d2e3de08a90";
   const cur0 = addr(0x801);
   const cur1 = addr(0x802);
@@ -817,6 +815,8 @@ test("resolveUniswapV4CustomHookTouchDependencies discovers underlying V3 pools 
   const standardHook = "0x1111111100000000000000000000000000000040"; // bit 0x0008 unset
   const underlyingV3A = addr(0x901);
   const underlyingV3B = addr(0x902);
+  const underlyingDir2 = addr(0x903);
+  const precompile04 = addr(4);
 
   const mkV4Edge = (id: string, hook: string, fee: number, tickSpacing: number, tokenIn = cur0, tokenOut = cur1) => ({
     candidateInstanceKey: id,
@@ -846,62 +846,117 @@ test("resolveUniswapV4CustomHookTouchDependencies discovers underlying V3 pools 
     },
   });
 
-  // 2 edges for dedicated customHook (<=16), 18 edges for giant singletonHook (>16), 2 edges for standardHook / non-zero fee
+  // 2 edges for dedicated customHook (<=16), 18 edges for giant singletonHook (>16), 1 standardHook, 1 nonzero-fee hook, 1 undeclared family control
+  const nonzeroFeeHook = customHook.replace("e888", "c888");
   const edges = [
     mkV4Edge("custom-dir0", customHook, 0, 1, cur0, cur1),
     mkV4Edge("custom-dir1", customHook, 0, 1, cur1, cur0),
     mkV4Edge("standard-hook", standardHook, 0, 1),
-    mkV4Edge("nonzero-fee", customHook.replace("e888", "c888"), 3000, 60),
+    mkV4Edge("nonzero-fee", nonzeroFeeHook, 3000, 60),
     ...Array.from({ length: 18 }, (_, i) => mkV4Edge(`singleton-${i}`, singletonHook, 0, 1)),
+    {
+      candidateInstanceKey: "control-univ3",
+      selector: "0x128acb08",
+      poolAddress: addr(0x777),
+      tokenIn: cur0,
+      tokenOut: cur1,
+      hookData: null,
+      executionParamEvidence: undefined,
+    },
   ];
 
-  const tracedHooks: string[] = [];
+  const v4Def = sqlSelectorModules.get("0x48c89491")!.definition;
+  const v3Def = sqlSelectorModules.get("0x128acb08")!.definition;
+  const defs = new Map([
+    ["0x48c89491", v4Def],
+    ["0x128acb08", v3Def],
+  ]);
+
+  const callCountByHook = new Map<string, number>();
   const seenOverrides: Record<string, unknown>[] = [];
   const seenGas: string[] = [];
 
-  const resolved = await resolveUniswapV4CustomHookTouchDependencies({
+  const resolved = await resolveDeclarativeTraceProbeCalls({
     edges,
-    maxEdgesPerHook: 16,
+    definitions: defs,
     traceCall: async (to, _data, from, opts) => {
-      tracedHooks.push(to.toLowerCase());
-      assert.equal(from.toLowerCase(), pm);
+      const low = to.toLowerCase();
+      const idx = callCountByHook.get(low) ?? 0;
+      callCountByHook.set(low, idx + 1);
+      assert.equal(from?.toLowerCase(), pm);
       if (opts?.gas) seenGas.push(opts.gas);
       if (opts?.stateOverrides) seenOverrides.push(opts.stateOverrides);
+      if (idx === 0) {
+        return {
+          type: "CALL",
+          to,
+          input: "0x",
+          calls: [
+            { type: "STATICCALL", to: precompile04, input: "0x12345678" }, // precompile stripped!
+            { type: "STATICCALL", to: underlyingV3A, input: "0x3850c7bd" }, // slot0()
+            { type: "CALL", to: underlyingV3B, input: "0x128acb08" },       // swap()
+            { type: "CALL", to: pm, input: "0x00000000" },                  // PoolManager excluded
+            { type: "STATICCALL", to: cur0, input: "0x313ce567" },          // currency0 excluded
+          ],
+        };
+      }
+      // Second direction discovers an additional underlying pool!
       return {
         type: "CALL",
         to,
         input: "0x",
-        calls: [
-          { type: "STATICCALL", to: underlyingV3A, input: "0x3850c7bd" }, // slot0()
-          { type: "CALL", to: underlyingV3B, input: "0x128acb08" },       // swap()
-          { type: "CALL", to: pm, input: "0x00000000" },                  // PoolManager excluded
-          { type: "STATICCALL", to: cur0, input: "0x313ce567" },          // currency0 excluded
-        ],
+        calls: [{ type: "CALL", to: underlyingDir2, input: "0x128acb08" }],
       };
     },
   });
 
-  // Every low-fan-out BEFORE_SWAP_RETURNS_DELTA hook is traced once (incl. non-zero / dynamic fee, any tickSpacing).
-  const nonzeroFeeHook = customHook.replace("e888", "c888");
-  assert.deepEqual([...tracedHooks].sort(), [customHook, nonzeroFeeHook].sort());
-  assert.deepEqual(seenGas, ["0x100000", "0x100000"]);
+  // Bidirectional probing: each matching hook is traced twice (both zeroForOne=true & false), undeclared control family gets 0 traces!
+  assert.deepEqual([...callCountByHook.keys()].sort(), [customHook, nonzeroFeeHook].sort());
+  assert.equal(callCountByHook.get(customHook), 2);
+  assert.equal(callCountByHook.get(nonzeroFeeHook), 2);
   assert.equal((seenOverrides[0]?.[pm] as { code?: string } | undefined)?.code, "0x60406000f3");
+  assert.ok(seenGas.every((g) => g === "0x100000"));
+  assert.equal(resolved.unverifiedEdgeKeys.size, 0);
 
-  // Both directions of customHook receive the hook + discovered underlying V3 pools via event-driven call-target/log-emitter touches
+  // Both directions of customHook receive hook + BOTH directions' underlying pools, with precompile 0x04 stripped!
   for (const key of ["custom-dir0", "custom-dir1"]) {
-    const touches = resolved.get(key) ?? [];
+    const calls = resolved.tracedCallsByEdge.get(key) ?? [];
     assert.deepEqual(
-      touches.map(t => t.poolAddress).sort(),
-      [customHook, underlyingV3A, underlyingV3B].sort(),
+      [...new Set(calls.map((c) => c.target))].sort(),
+      [customHook, underlyingV3A, underlyingV3B, underlyingDir2].sort(),
     );
-    for (const t of touches) {
-      assert.equal(t.poolId, null);
-      assert.deepEqual(t.activity?.on, ["call-target", "log-emitter"]);
-    }
+    assert.equal(calls.some((c) => c.target === precompile04), false, "precompile 0x04 must be stripped");
+    assert.equal(calls.find((c) => c.target === underlyingV3A)?.kind, "staticcall");
+    assert.equal(calls.find((c) => c.target === underlyingV3B)?.kind, "call");
   }
-  // Giant singleton hook (>16 edges) and standard hook produce 0 bindings (no fan-out!); the
-  // non-zero-fee return-delta hook is now covered.
-  assert.equal(resolved.has("standard-hook"), false);
-  assert.ok(resolved.has("nonzero-fee"));
-  assert.equal(resolved.has("singleton-0"), false);
+  assert.equal(resolved.tracedCallsByEdge.has("standard-hook"), false);
+  assert.ok(resolved.tracedCallsByEdge.has("nonzero-fee"));
+  assert.equal(resolved.tracedCallsByEdge.has("singleton-0"), false);
+  assert.equal(resolved.tracedCallsByEdge.has("control-univ3"), false);
+
+  // When stopOnFirstHit=true and direction 1 ONLY hits precompile 0x04, direction 2 MUST still execute!
+  const stopOnFirstDef = {
+    ...v4Def,
+    touchedScopes: {
+      ...v4Def.touchedScopes!,
+      traceProbes: v4Def.touchedScopes!.traceProbes!.map((p) => ({ ...p, stopOnFirstHit: true })),
+    },
+  };
+  let dirCalls = 0;
+  const precompileFirstRes = await resolveDeclarativeTraceProbeCalls({
+    edges: [mkV4Edge("precompile-first", customHook, 0, 1)],
+    definitions: new Map([["0x48c89491", stopOnFirstDef]]),
+    traceCall: async (to) => {
+      dirCalls++;
+      if (dirCalls === 1) {
+        return { type: "CALL", to, calls: [{ type: "STATICCALL", to: precompile04, input: "0x12345678" }] };
+      }
+      return { type: "CALL", to, calls: [{ type: "CALL", to: underlyingDir2, input: "0x128acb08" }] };
+    },
+  });
+  assert.equal(dirCalls, 2, "precompile-only first direction must not stop probing before second direction");
+  assert.ok(
+    (precompileFirstRes.tracedCallsByEdge.get("precompile-first") ?? []).some((c) => c.target === underlyingDir2),
+    "second direction dependency must be captured when first direction only hit precompile",
+  );
 });

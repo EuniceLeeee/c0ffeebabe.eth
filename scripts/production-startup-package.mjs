@@ -65,6 +65,7 @@ export const {
   redactOrderflowCredentials,
   resolveAllowedRunShadowLogFiles,
   resolveContinuationPinnedDiscoveryToBlock,
+  resolveDefaultOptionalOrderflowSources,
   resolveDisabledSelectorEnvOverrides,
   resolveEnabledOrderflowSourcesFromReceivedCredentials,
   resolveHostSelectorScope,

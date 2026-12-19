@@ -75,6 +75,7 @@ import { loadLiveSqlTables } from "../sql-live-tables.js";
 import type { SqlExtraPoolTouch } from "../strict-production-runtime-session.js";
 import {
   computeTouchedEngineFingerprint,
+  familyTouchedScopeForSelector,
   productionPoolLogScopes,
 } from "../venues/production-pool-log-scopes.js";
 
@@ -536,17 +537,37 @@ export async function materializeReadyCompanionTables(input: {
   for (const spec of requiredSpecs) {
     const destPath = join(readyDir, spec.readyFileName);
     if (spec.id === "edgeTouchBindings") {
+      const expectedDigests: Record<string, string> = {};
+      for (const edge of input.edges) {
+        const sel = edge.selector.toLowerCase();
+        if (Object.hasOwn(expectedDigests, sel)) continue;
+        const fam = familyTouchedScopeForSelector(sel);
+        if (fam) expectedDigests[sel] = fam.touchedDigest;
+      }
+      let existingVerified: ReturnType<typeof loadVerifiedTouchBindingsTableSync> | undefined;
       if (existsSync(destPath)) {
-        const verified = loadVerifiedTouchBindingsTableSync(destPath, undefined, {
-          enforceSourceEdgesSha256: sourceEdgesSha256,
-          enforceChainId: 1,
-          enforceAnchorBlockHash: anchorBlockHash,
-          enforceEngineFingerprint: computeTouchedEngineFingerprint(),
-        });
+        try {
+          const candidate = loadVerifiedTouchBindingsTableSync(destPath, undefined, {
+            enforceSourceEdgesSha256: sourceEdgesSha256,
+            enforceChainId: 1,
+            enforceAnchorBlockHash: anchorBlockHash,
+            enforceEngineFingerprint: computeTouchedEngineFingerprint(),
+            enforceTouchedDigestBySelector: expectedDigests,
+          });
+          if ((candidate.header.probeOutageEdgeCount ?? 0) === 0) {
+            existingVerified = candidate;
+          }
+        } catch (err) {
+          if (!input.parquetStoreUri || input.offlineTouchesByEdgeKey) {
+            throw err;
+          }
+        }
+      }
+      if (existingVerified) {
         tables[spec.id] = Object.freeze({
           fileName: spec.readyFileName,
           path: destPath,
-          sha256: verified.sha256,
+          sha256: existingVerified.sha256,
           schemaVersion: spec.schemaVersion,
         });
       } else if (input.parquetStoreUri && !input.offlineTouchesByEdgeKey) {
@@ -562,44 +583,43 @@ export async function materializeReadyCompanionTables(input: {
           process.env.SEARCHER_LIVE_RPC_URL?.trim() ||
           process.env.MAINNET_RPC_URL?.trim() ||
           "";
-        const oracleTouchSelectors = new Set<string>();
-        for (const [sel, def] of definitions.entries()) {
-          if (def.oracleTouch) oracleTouchSelectors.add(sel.toLowerCase());
-        }
-        const oracleEdgesCount = input.edges.filter((e) =>
-          oracleTouchSelectors.has(e.selector.toLowerCase()),
-        ).length;
-        const oracleResolver = input.resolveOracleTouchFacts ?? resolveVerifiedOfflineOracleTouchFacts;
-        const verifiedOracleTouchTargetsByEdge =
-          input.verifiedOracleTouchTargetsByEdge ??
-          (oracleEdgesCount > 0 && effectiveRpcUrl && /^0x[0-9a-f]{64}$/i.test(anchorBlockHash)
-            ? await oracleResolver({
-                rpcUrl: effectiveRpcUrl,
-                anchorBlock: input.toBlock,
-                anchorBlockHash,
-                cacheDir: readyDir,
-                edges: input.edges,
-                definitions,
-              })
-            : undefined);
-        if (oracleEdgesCount > 0 && verifiedOracleTouchTargetsByEdge === undefined) {
-          throw new Error(
-            `Ready companion Touch materialization requires rpcUrl or verifiedOracleTouchTargetsByEdge for ${oracleEdgesCount} oracle-touch edges`,
-          );
-        }
         const extractFn = input.extractParquetTouchBindings ?? extractParquetTouchBindingsAndFacts;
+        let verifiedOracleTouchTargetsByEdge = input.verifiedOracleTouchTargetsByEdge;
+        if (
+          !verifiedOracleTouchTargetsByEdge &&
+          input.extractParquetTouchBindings &&
+          input.resolveOracleTouchFacts &&
+          effectiveRpcUrl
+        ) {
+          verifiedOracleTouchTargetsByEdge = await input.resolveOracleTouchFacts({
+            rpcUrl: effectiveRpcUrl,
+            anchorBlock: input.toBlock,
+            anchorBlockHash,
+            edges: input.edges,
+            definitions,
+            cacheDir: readyDir,
+          });
+        }
         const extracted = await extractFn({
           storeUri: input.parquetStoreUri,
           fromBlock: input.fromBlock,
           toBlock: input.toBlock,
           edges: input.edges,
           sourceEdgesSha256,
+          anchorBlock: input.toBlock,
           anchorBlockHash,
           ...(input.edgesDir ? { edgesDir: input.edgesDir } : {}),
           touchBindingsDir: readyDir,
+          cacheDir: readyDir,
+          ...(effectiveRpcUrl ? { rpcUrl: effectiveRpcUrl } : {}),
           definitions,
           poolLogScopes: productionPoolLogScopes(),
-          ...(verifiedOracleTouchTargetsByEdge ? { verifiedOracleTouchTargetsByEdge } : {}),
+          ...(verifiedOracleTouchTargetsByEdge
+            ? { verifiedOracleTouchTargetsByEdge }
+            : {}),
+          ...(input.resolveOracleTouchFacts
+            ? { resolveOracleTouchFacts: input.resolveOracleTouchFacts }
+            : {}),
         });
         await chmod(extracted.filePath, 0o444);
         tables[spec.id] = Object.freeze({

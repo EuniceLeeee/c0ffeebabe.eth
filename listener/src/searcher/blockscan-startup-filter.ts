@@ -31,6 +31,14 @@ export function applyStartupTargetFilters(input: {
       instanceKey: row.instanceKey, sourceBlock: row.sourceBlock, sourceBlockHash: row.sourceBlockHash,
       scriptHash: row.scriptHash, revertDataHash: row.revertDataHash,
       ...(typeof row.revertDataPrefix === "string" ? { revertDataPrefix: row.revertDataPrefix } : {}),
+      ...(typeof row.innerRevertAttributed === "boolean"
+        ? {
+            innerRevertAttributed: row.innerRevertAttributed,
+            innerRevertByteLength: row.innerRevertByteLength ?? null,
+            innerRevertSelector: row.innerRevertSelector ?? null,
+            innerRevertPrefix: row.innerRevertPrefix ?? null,
+          }
+        : {}),
       sampledAmountIn: row.expectedAmountIn, policy: "run-local-pool; shared-with-search-sim" });
     assert(input.cache.recordPool(edge, { success: false, profitToken: edge.tokenOut,
       netProfit: 0n, grossProfit: 0n, gasUsed: BigInt(String(row.gasUsed)), calldata: "0x",

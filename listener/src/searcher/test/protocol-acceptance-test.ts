@@ -64,6 +64,7 @@ import {
 } from "../live-sql-pricing-admission.js";
 import {
   resolveRequiredReadyTables,
+  resolveStartupRevertFilterDefault,
   validateReadyCompanionArtifactsContract,
 } from "../production-startup-package.mjs";
 import { materializeReadyCompanionTables } from "../runtime/sql-ready-builder.js";
@@ -208,8 +209,6 @@ import {
   sqlExecutionDefinitionForModule,
 } from "../venues/selector-native-credit-definition.js";
 import { createNodeStrictSourceSimulation } from "../node-strict-source-simulation.js";
-import { resolveVerifiedOfflineOracleTouchFacts } from "../sql-oracle-touch-dependencies.js";
-import { createPinnedRpcTraceCall, runFamilyTouchResolvers } from "../venues/family-touch-resolvers.js";
 import type { AdapterRequest, AdapterRequestResult } from "../venues/adapter-request-program.js";
 import { issueDirectSelectorSourceIdentity, readSelectorSourceIdentity, type SelectorSourceIdentity } from "../venues/selector-source-identity.js";
 
@@ -761,6 +760,14 @@ export const ACCEPTANCE_STARTUP_REVERT_FILTER_DEFAULT = LIVE_STARTUP_REVERT_FILT
 export const ACCEPTANCE_PRICE_TRANSPORT_CAPACITY = LIVE_PRICE_TRANSPORT_CAPACITY;
 export const ACCEPTANCE_PRICE_PRODUCER_RESERVED = LIVE_PRICE_PRODUCER_RESERVED;
 export const resolveAcceptanceStartupRevertFilter = resolveLiveStartupRevertFilter;
+/** The single acceptance run-env value for the startup filter: caller override or the production owner. */
+export function acceptanceStartupRevertFilterEnv(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): "0" | "1" {
+  const v = env.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER ?? resolveStartupRevertFilterDefault("acceptance");
+  if (v !== "0" && v !== "1") throw new Error("SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER must be 0 or 1");
+  return v;
+}
 export { buildPriorTokenEdgesForSnapshotRestore };
 
 function resolveAcceptanceLiveDirs(layout: AcceptanceLayout): {
@@ -887,9 +894,7 @@ async function warmAcceptancePricesViaLiveRuntime(input: {
     SEARCHER_SQL_LIVE_INPUT_PATH: sqlInputPath,
     SEARCHER_SQL_LIVE_INPUT_SHA256: sqlPin,
     SEARCHER_DISCOVERY_TO_BLOCK: String(input.anchorBlock),
-    SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER:
-      process.env.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER ??
-      (LIVE_STARTUP_REVERT_FILTER_DEFAULT ? "1" : "0"),
+    SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER: acceptanceStartupRevertFilterEnv(process.env),
     SEARCHER_BLOCKSCAN_STARTUP_PREWARM_BUDGET_MS:
       process.env.SEARCHER_BLOCKSCAN_STARTUP_PREWARM_BUDGET_MS ?? String(120 * 60 * 1000),
     SEARCHER_BLOCKSCAN_STARTUP_CATCHUP_SOURCE: "rpc",
@@ -5110,30 +5115,8 @@ export async function runUnifiedProtocolAcceptance(
           const resolvedWitnesses =
             bundle.upstreamWitnesses ??
             (bundle.getUpstreamWitnesses ? await bundle.getUpstreamWitnesses() : undefined);
-          const verifiedOracleTouchTargetsByEdge =
-            options.rpcUrl && /^0x[0-9a-f]{64}$/i.test(bundle.anchorBlockHash)
-              ? await resolveVerifiedOfflineOracleTouchFacts({
-                  rpcUrl: options.rpcUrl,
-                  anchorBlock: bundle.anchorBlock,
-                  anchorBlockHash: bundle.anchorBlockHash.toLowerCase(),
-                  cacheDir: layout.pricesDir,
-                  edges: bundle.edges,
-                  definitions: bundle.selectorDefinitions,
-                })
-              : undefined;
-          // Family-owned offline Touch resolvers (discovered by directory scan, never named here).
-          const familyResolvedTouchesByEdge =
-            options.rpcUrl && /^0x[0-9a-f]{64}$/i.test(bundle.anchorBlockHash)
-              ? await runFamilyTouchResolvers({
-                  edges: bundle.edges,
-                  anchorBlockHash: bundle.anchorBlockHash.toLowerCase(),
-                  traceCall: createPinnedRpcTraceCall(options.rpcUrl, bundle.anchorBlockHash.toLowerCase()),
-                  cacheDir: layout.pricesDir,
-                  log: (m) => console.error(m),
-                })
-              : undefined;
           console.error(
-            `[accept/gate4] Extracting 0-RPC Parquet TouchBindings & Rule 4 ground-truth facts for ${bundle.edges.length} edges from ${effectiveParquetStoreUri}...`,
+            `[accept/gate4] Extracting unified Parquet TouchBindings & Rule 4 ground-truth facts for ${bundle.edges.length} edges from ${effectiveParquetStoreUri}...`,
           );
           gate4Extracted = await extractParquetTouchBindingsAndFacts({
             storeUri: effectiveParquetStoreUri,
@@ -5143,16 +5126,18 @@ export async function runUnifiedProtocolAcceptance(
             sourceEdgesSha256:
               bundle.swapTableSha256 ??
               sha256Hex(JSON.stringify(bundle.edges.map((e) => e.candidateInstanceKey))),
+            anchorBlock: bundle.anchorBlock,
             ...(bundle.anchorBlockHash && /^0x[0-9a-f]{64}$/i.test(bundle.anchorBlockHash)
               ? { anchorBlockHash: bundle.anchorBlockHash.toLowerCase() }
               : {}),
             edgesDir: bundle.edgesDir ?? layout.edgesDir,
             touchBindingsDir: layout.touchBindingsDir,
+            cacheDir: layout.pricesDir,
+            ...(options.rpcUrl ? { rpcUrl: options.rpcUrl } : {}),
             fallbackWitnesses: resolvedWitnesses,
             definitions: bundle.selectorDefinitions,
             poolLogScopes: productionPoolLogScopes(),
-            ...(verifiedOracleTouchTargetsByEdge ? { verifiedOracleTouchTargetsByEdge } : {}),
-            ...(familyResolvedTouchesByEdge ? { familyResolvedTouchesByEdge } : {}),
+            log: (m) => console.error(m),
           });
           touchBindingsReceipt = {
             path: "tables/touch-bindings/edge-touch-bindings.ndjson.gz",
@@ -5214,6 +5199,7 @@ export async function runUnifiedProtocolAcceptance(
         edgeFacts: gate4Extracted.edgeFacts,
         externalContractFacts: gate4Extracted.externalContractFacts,
         singletonTopicFacts: gate4Extracted.singletonTopicFacts,
+        selectorDefinitions: bundle.selectorDefinitions,
       });
 
       const gate4WindowBlocks = Math.max(1, gate4Extracted.header.toBlock - gate4Extracted.header.fromBlock + 1);

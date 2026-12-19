@@ -1,5 +1,5 @@
-import { appendFileSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { AbiCoder, keccak256 } from "ethers";
 import { scrubBackrunSecrets } from "../backrun/types.js";
 import type { ObservedLogLike } from "../backrun/victim-touch.js";
@@ -386,6 +386,299 @@ export class LiveMevShareFrameRecorder {
       writeErrors: this.writeErrors,
     };
   }
+}
+
+export const MEV_SHARE_FRAMES_FILENAME = "mev-share-frames.jsonl" as const;
+
+export interface RecordedMevShareFrame {
+  readonly schema: typeof LIVE_MEV_SHARE_FRAMES_SCHEMA;
+  readonly type: "frame";
+  readonly targetBlock: number;
+  readonly parentBlockHash: string;
+  readonly receivedAtMs: number;
+  readonly hash: string;
+  readonly triggeredEdgeCount?: number;
+  readonly logs: readonly ObservedLogLike[];
+  readonly txs: readonly MevShareHintTx[];
+}
+
+export type MevShareFrameReplayStatus = "MATCHED" | "MISSING_FRAME" | "FRAME_MISMATCH";
+
+export interface MevShareFrameReplayMatch {
+  readonly status: MevShareFrameReplayStatus;
+  readonly reason: string;
+  readonly framesFilePath: string | null;
+  readonly targetBlock: number;
+  readonly expectedParentBlockHash: string;
+  readonly hintHash: string;
+  readonly frame: RecordedMevShareFrame | null;
+  readonly observedParentBlockHash?: string | null;
+}
+
+function normalizeRecordedLogs(rawLogs: unknown, fallbackTxHash: string): ObservedLogLike[] {
+  const logs: ObservedLogLike[] = [];
+  if (!Array.isArray(rawLogs)) return logs;
+  for (const item of rawLogs) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.address !== "string" || !ADDRESS20_RE.test(rec.address)) continue;
+    const topics: string[] = [];
+    if (Array.isArray(rec.topics)) {
+      let validTopics = true;
+      for (const t of rec.topics) {
+        if (typeof t !== "string" || !HASH32_RE.test(t)) {
+          validTopics = false;
+          break;
+        }
+        topics.push(t.toLowerCase());
+      }
+      if (!validTopics) continue;
+    }
+    const data =
+      typeof rec.data === "string" && HEX_BYTES_RE.test(rec.data)
+        ? rec.data.toLowerCase()
+        : "0x";
+    logs.push({
+      address: rec.address.toLowerCase(),
+      topics,
+      data,
+      transactionHash:
+        typeof rec.transactionHash === "string" && HASH32_RE.test(rec.transactionHash)
+          ? rec.transactionHash.toLowerCase()
+          : fallbackTxHash,
+    });
+  }
+  return logs;
+}
+
+function normalizeRecordedTxs(rawTxs: unknown): MevShareHintTx[] {
+  const txs: MevShareHintTx[] = [];
+  if (!Array.isArray(rawTxs)) return txs;
+  for (const item of rawTxs) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const to =
+      typeof rec.to === "string" && ADDRESS20_RE.test(rec.to) ? rec.to.toLowerCase() : null;
+    const functionSelector =
+      typeof rec.functionSelector === "string" && /^0x[0-9a-fA-F]{8}$/.test(rec.functionSelector)
+        ? rec.functionSelector.toLowerCase()
+        : null;
+    const callData =
+      typeof rec.callData === "string" && HEX_BYTES_RE.test(rec.callData) && rec.callData.length > 2
+        ? rec.callData.toLowerCase()
+        : null;
+    txs.push({ to, functionSelector, callData });
+  }
+  return txs;
+}
+
+/**
+ * Discover a canonical recorded `mev-share-frames.jsonl` artifact from explicit file paths or
+ * live-run / state / logs directories. Never guesses unrelated `.jsonl` files.
+ */
+export function discoverMevShareFramesFile(
+  candidatePaths: readonly (string | null | undefined)[],
+): string | null {
+  const seen = new Set<string>();
+  const checkFile = (p: string): string | null => {
+    if (!p || seen.has(p)) return null;
+    seen.add(p);
+    if (!existsSync(p)) return null;
+    try {
+      if (statSync(p).isFile()) return p;
+    } catch {
+      return null;
+    }
+    return null;
+  };
+  for (const raw of candidatePaths) {
+    if (typeof raw !== "string") continue;
+    const p = raw.trim();
+    if (!p || !existsSync(p)) continue;
+    let isDir = false;
+    try {
+      const st = statSync(p);
+      if (st.isFile()) return p;
+      isDir = st.isDirectory();
+    } catch {
+      continue;
+    }
+    if (isDir) {
+      const candidates = [
+        join(p, MEV_SHARE_FRAMES_FILENAME),
+        join(p, "logs", MEV_SHARE_FRAMES_FILENAME),
+        join(p, "state", "orderflow", MEV_SHARE_FRAMES_FILENAME),
+        join(dirname(p), "logs", MEV_SHARE_FRAMES_FILENAME),
+        join(dirname(p), MEV_SHARE_FRAMES_FILENAME),
+      ];
+      for (const c of candidates) {
+        const found = checkFile(c);
+        if (found) return found;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Strictly resolve a recorded MEV-Share SSE hint frame for historical replay.
+ * Requires exact `(targetBlock, parentBlockHash, hintHash)` alignment so a full mined
+ * transaction or a frame recorded on a forked parent block can never substitute for the
+ * exact hint `stateDiff` observed by Live.
+ */
+export function resolveRecordedMevShareHintForReplay(input: {
+  readonly framesFilePath?: string | null;
+  readonly candidatePaths?: readonly (string | null | undefined)[];
+  readonly targetBlock: number;
+  readonly expectedParentBlockHash: string;
+  readonly hintHash: string;
+}): MevShareFrameReplayMatch {
+  const hintHash = input.hintHash.toLowerCase();
+  const expectedParentBlockHash = input.expectedParentBlockHash.toLowerCase();
+  const explicitPath =
+    typeof input.framesFilePath === "string" && input.framesFilePath.trim().length > 0
+      ? input.framesFilePath.trim()
+      : null;
+
+  let resolvedPath: string | null = null;
+  if (explicitPath) {
+    if (!existsSync(explicitPath)) {
+      return Object.freeze({
+        status: "MISSING_FRAME",
+        reason: "mev_share_frames_file_not_found",
+        framesFilePath: explicitPath,
+        targetBlock: input.targetBlock,
+        expectedParentBlockHash,
+        hintHash,
+        frame: null,
+      });
+    }
+    resolvedPath = explicitPath;
+  } else {
+    resolvedPath = discoverMevShareFramesFile(input.candidatePaths ?? []);
+  }
+
+  if (!resolvedPath) {
+    return Object.freeze({
+      status: "MISSING_FRAME",
+      reason: "mev_share_frames_file_unavailable",
+      framesFilePath: null,
+      targetBlock: input.targetBlock,
+      expectedParentBlockHash,
+      hintHash,
+      frame: null,
+    });
+  }
+
+  let content = "";
+  try {
+    content = readFileSync(resolvedPath, "utf8");
+  } catch {
+    return Object.freeze({
+      status: "MISSING_FRAME",
+      reason: "mev_share_frames_read_failed",
+      framesFilePath: resolvedPath,
+      targetBlock: input.targetBlock,
+      expectedParentBlockHash,
+      hintHash,
+      frame: null,
+    });
+  }
+
+  let mismatchReason: string | null = null;
+  let observedParentBlockHash: string | null = null;
+
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+    const obj = parsed as Record<string, unknown>;
+    if (obj.schema !== LIVE_MEV_SHARE_FRAMES_SCHEMA || obj.type !== "frame") continue;
+    if (typeof obj.hash !== "string" || !HASH32_RE.test(obj.hash)) continue;
+    if (typeof obj.parentBlockHash !== "string" || !HASH32_RE.test(obj.parentBlockHash)) continue;
+    if (typeof obj.targetBlock !== "number" || !Number.isSafeInteger(obj.targetBlock)) continue;
+
+    const frameHash = obj.hash.toLowerCase();
+    const matchesHash =
+      frameHash === hintHash ||
+      (Array.isArray(obj.txs) &&
+        obj.txs.some(
+          (t) =>
+            t &&
+            typeof t === "object" &&
+            typeof (t as { hash?: unknown }).hash === "string" &&
+            (t as { hash: string }).hash.toLowerCase() === hintHash,
+        ));
+    if (!matchesHash) continue;
+
+    const frameParent = obj.parentBlockHash.toLowerCase();
+    if (obj.targetBlock !== input.targetBlock) {
+      mismatchReason ??= "target_block_mismatch";
+      observedParentBlockHash ??= frameParent;
+      continue;
+    }
+    if (frameParent !== expectedParentBlockHash) {
+      mismatchReason = "parent_block_hash_mismatch";
+      observedParentBlockHash = frameParent;
+      continue;
+    }
+
+    const frame: RecordedMevShareFrame = Object.freeze({
+      schema: LIVE_MEV_SHARE_FRAMES_SCHEMA,
+      type: "frame",
+      targetBlock: obj.targetBlock,
+      parentBlockHash: frameParent,
+      receivedAtMs:
+        typeof obj.receivedAtMs === "number" && Number.isFinite(obj.receivedAtMs)
+          ? obj.receivedAtMs
+          : 0,
+      hash: frameHash,
+      ...(typeof obj.triggeredEdgeCount === "number" && Number.isSafeInteger(obj.triggeredEdgeCount)
+        ? { triggeredEdgeCount: obj.triggeredEdgeCount }
+        : {}),
+      logs: Object.freeze(normalizeRecordedLogs(obj.logs, frameHash)),
+      txs: Object.freeze(normalizeRecordedTxs(obj.txs)),
+    });
+    return Object.freeze({
+      status: "MATCHED",
+      reason: "matched",
+      framesFilePath: resolvedPath,
+      targetBlock: input.targetBlock,
+      expectedParentBlockHash,
+      hintHash,
+      frame,
+      observedParentBlockHash: frameParent,
+    });
+  }
+
+  if (mismatchReason !== null) {
+    return Object.freeze({
+      status: "FRAME_MISMATCH",
+      reason: mismatchReason,
+      framesFilePath: resolvedPath,
+      targetBlock: input.targetBlock,
+      expectedParentBlockHash,
+      hintHash,
+      frame: null,
+      observedParentBlockHash,
+    });
+  }
+
+  return Object.freeze({
+    status: "MISSING_FRAME",
+    reason: "hint_frame_not_found_in_log",
+    framesFilePath: resolvedPath,
+    targetBlock: input.targetBlock,
+    expectedParentBlockHash,
+    hintHash,
+    frame: null,
+  });
 }
 
 export interface MevShareSseClientOptions {

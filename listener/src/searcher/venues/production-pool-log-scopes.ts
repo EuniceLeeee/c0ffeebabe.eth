@@ -3,7 +3,11 @@ import { readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { EventFragment, getAddress } from "ethers";
 import { GENERATED_PRODUCTION_FAMILY_ENTRIES } from "../generated/production-family-entries.generated.js";
-import type { PoolLogScopes } from "../pool-leg-refresh.js";
+import {
+  POOL_LOG_SCOPE_INVALIDATE_BINDINGS,
+  type PoolLogScopes,
+} from "../pool-leg-refresh.js";
+export { POOL_LOG_SCOPE_INVALIDATE_BINDINGS };
 import { hashCanonical } from "./canonical-value.js";
 import { createSqlEdgePriceLogScopes } from "./sql-edge-price-log-scopes.js";
 import {
@@ -17,6 +21,7 @@ import {
   type SelectorNativeExecutionDefinition,
   type SelectorTouchedDirectActivity,
   type SelectorTouchedInnerSubtreeMatch,
+  type SelectorTraceTouchProbe,
 } from "./selector-native-definition.js";
 import type { SelectorNativeCreditDefinition } from "./selector-native-credit-definition.js";
 
@@ -28,6 +33,7 @@ const ZERO_WORD_RE = /^0x0{64}$/i;
 
 type CompiledTopicAction =
   | { readonly kind: "ignore" }
+  | { readonly kind: "invalidate-bindings" }
   | { readonly kind: "topic-bytes32"; readonly topicIndex: number }
   | { readonly kind: "topic-bytes32-pair"; readonly topicIndices: readonly [number, number] }
   | { readonly kind: "topic-address-word"; readonly topicIndex: number }
@@ -51,6 +57,7 @@ interface CompiledContractScope {
   readonly settlementBalanceOnly: boolean;
   readonly unknownTopicBehavior: "fail-closed" | "ignore";
   readonly ignorePoolIdCalldataSelectors: ReadonlySet<string>;
+  readonly bindingCheckLookupSelector: string | undefined;
   readonly topicRules: ReadonlyMap<string, CompiledTopicAction>;
   readonly anonymousRules: readonly CompiledAnonymousSlice[];
 }
@@ -68,6 +75,7 @@ export interface CompiledTouchedScopeRegistry {
   readonly rateConservingVaultTopics: ReadonlySet<string>;
   readonly p2pShareTransferTopics: ReadonlySet<string>;
   readonly ignorePoolIdCalldataSelectorsByAddr: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly bindingCheckLookupSelectorByAddr: ReadonlyMap<string, string>;
   readonly contractsByAddr: ReadonlyMap<string, CompiledContractScope>;
   readonly assetEventRulesByTopic: ReadonlyMap<string, CompiledTopicAction>;
   readonly supportsContract: (addr: string, poolLogScopes: PoolLogScopes) => boolean;
@@ -92,6 +100,7 @@ export interface CompiledFamilyTouchedScope extends CompiledTouchedScopeRegistry
   readonly directActivity: SelectorTouchedDirectActivity | undefined;
   readonly innerSubtreeMatch: SelectorTouchedInnerSubtreeMatch | undefined;
   readonly precursorFixtures: readonly DeclarativeClaimPrecursorFixture[];
+  readonly traceProbes: readonly SelectorTraceTouchProbe[];
   readonly poolLogScopes: PoolLogScopes;
 }
 
@@ -118,6 +127,8 @@ function compileRuleAction(rule: DeclarativeLogScopeRule): CompiledTopicAction |
   switch (rule.kind) {
     case "ignore":
       return { kind: "ignore" };
+    case "invalidate-bindings":
+      return { kind: "invalidate-bindings" };
     case "topic-bytes32":
       return { kind: "topic-bytes32", topicIndex: rule.topicIndex };
     case "topic-bytes32-pair":
@@ -161,6 +172,8 @@ function evalPoolIdAction(
   switch (action.kind) {
     case "ignore":
       return [];
+    case "invalidate-bindings":
+      return [POOL_LOG_SCOPE_INVALIDATE_BINDINGS];
     case "topic-bytes32": {
       const id = log.topics[action.topicIndex];
       return typeof id === "string" && HEX_BYTES32_RE.test(id) ? [id.toLowerCase()] : null;
@@ -199,6 +212,8 @@ function evalAssetAction(
   switch (action.kind) {
     case "ignore":
       return [];
+    case "invalidate-bindings":
+      return [POOL_LOG_SCOPE_INVALIDATE_BINDINGS];
     case "topic-address": {
       const a = topicAddress(log.topics[action.topicIndex]);
       return a ? [a] : null;
@@ -259,6 +274,7 @@ function compileSingleContract(source: string, raw: DeclarativeLogScopeContract)
     settlementBalanceOnly: raw.settlementBalanceOnly === true,
     unknownTopicBehavior: raw.unknownTopicBehavior ?? (raw.scopeKind === "stateless-router" ? "ignore" : "fail-closed"),
     ignorePoolIdCalldataSelectors,
+    bindingCheckLookupSelector: raw.bindingCheck?.lookupSelector.toLowerCase(),
     topicRules,
     anonymousRules,
   };
@@ -291,6 +307,7 @@ function mergeCompiledContractForAggregate(
         ? "fail-closed"
         : "ignore",
     ignorePoolIdCalldataSelectors,
+    bindingCheckLookupSelector: existing.bindingCheckLookupSelector ?? incoming.bindingCheckLookupSelector,
     topicRules,
     anonymousRules,
   };
@@ -366,6 +383,7 @@ export function compileDeclarativeLogScopeRegistry(
   const auditedZeroLogAdapters = new Set<string>();
   const statelessRouters = new Set<string>(extraStatelessRouters);
   const ignorePoolIdCalldataSelectorsByAddr = new Map<string, ReadonlySet<string>>();
+  const bindingCheckLookupSelectorByAddr = new Map<string, string>();
 
   for (const [addr, c] of contractsByAddr) {
     if (c.scopeKind === "pool-id-bytes32" || c.scopeKind === "pool-id-address") {
@@ -389,6 +407,9 @@ export function compileDeclarativeLogScopeRegistry(
     if (c.ignorePoolIdCalldataSelectors.size > 0) {
       ignorePoolIdCalldataSelectorsByAddr.set(addr, c.ignorePoolIdCalldataSelectors);
     }
+    if (c.bindingCheckLookupSelector) {
+      bindingCheckLookupSelectorByAddr.set(addr, c.bindingCheckLookupSelector);
+    }
   }
 
   const supportsContract = (addr: string, poolLogScopes: PoolLogScopes): boolean => {
@@ -397,7 +418,7 @@ export function compileDeclarativeLogScopeRegistry(
     if (!compiled) return false;
     const dummyWord = "0x" + "0".repeat(24) + "1".repeat(40);
     for (const [topic0, action] of compiled.topicRules) {
-      if (action.kind === "ignore") continue;
+      if (action.kind === "ignore" || action.kind === "invalidate-bindings") continue;
       const res = poolLogScopes({
         address: low,
         topics: [topic0, dummyWord, dummyWord, dummyWord],
@@ -521,6 +542,7 @@ export function compileDeclarativeLogScopeRegistry(
     rateConservingVaultTopics,
     p2pShareTransferTopics,
     ignorePoolIdCalldataSelectorsByAddr,
+    bindingCheckLookupSelectorByAddr,
     contractsByAddr,
     assetEventRulesByTopic,
     supportsContract,
@@ -599,6 +621,7 @@ export function compileFamilyTouchedScope(def: TouchedAwareFamilyDefinition): Co
     directActivity: ts?.directActivity,
     innerSubtreeMatch: ts?.innerSubtreeMatch,
     precursorFixtures: Object.freeze([...(ts?.precursorFixtures ?? [])]),
+    traceProbes: Object.freeze([...(ts?.traceProbes ?? [])]),
     poolLogScopes,
     supportsContract: (addr: string, overrideScopes?: PoolLogScopes) =>
       registry.supportsContract(addr, overrideScopes ?? poolLogScopes),

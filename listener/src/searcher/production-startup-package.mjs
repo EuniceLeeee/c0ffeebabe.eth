@@ -49,6 +49,7 @@ export const {
   permitModeForLiveStrategy,
   redactOrderflowCredentials,
   resolveAllowedRunShadowLogFiles,
+  resolveDefaultOptionalOrderflowSources,
   resolveEnabledOrderflowSourcesFromReceivedCredentials,
   resolveSelectedOptionalOrderflowSources,
   resolveStrategyOrderflowSources,
@@ -1005,6 +1006,24 @@ export const STARTUP_REVERT_FILTER_PURPOSE_EXEMPTIONS = Object.freeze({
   }),
 });
 
+/**
+ * Effective Live startup filter of a sealed release. Exact reproduction of that release must inherit
+ * it (never the diagnostic replay exemption). Releases sealed before V3 carry no explicit field: their
+ * bounded-live-launcher makeRunConfig forced "1" regardless of the sealed settings value.
+ */
+export function readSealedReleaseStartupRevertFilter(releaseDir) {
+  const releaseJson = join(resolve(releaseDir), "release.json");
+  if (existsSync(releaseJson)) {
+    try {
+      const v = JSON.parse(readFileSync(releaseJson, "utf8"))?.effectiveStartupRevertFilter;
+      if (v === "0" || v === "1") return v;
+    } catch {
+      // fall through to the pre-V3 launcher behaviour
+    }
+  }
+  return "1";
+}
+
 /** @param {"live" | "acceptance" | "replay" | "single-block-diagnostic"} purpose */
 export function resolveStartupRevertFilterDefault(purpose) {
   const exemption = Object.hasOwn(STARTUP_REVERT_FILTER_PURPOSE_EXEMPTIONS, purpose)
@@ -1501,6 +1520,7 @@ export function applyReplayStartupEnvFromPackage({
   packageFamilyEnv,
   startupRevertFilter,
 }) {
+  const callerStartupRevertFilter = env.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER;
   const prefixConcurrencyOverrides = isPrefixReplay
     ? {
         SEARCHER_BLOCKSCAN_STATE_RPC_BATCH_CONCURRENCY: "4",
@@ -1567,6 +1587,10 @@ export function applyReplayStartupEnvFromPackage({
   }
   if (sealedReleaseActivation) {
     const pinnedEnv = {};
+    // Release-pinned reproduction inherits the release's effective Live startup filter.
+    if (startupRevertFilter === undefined && callerStartupRevertFilter === undefined) {
+      env.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER = readSealedReleaseStartupRevertFilter(releaseDir);
+    }
     if (venuesRoot && existsSync(resolve(venuesRoot))) {
       const resolvedVenuesRoot = resolve(venuesRoot);
       for (const entry of readdirSync(resolvedVenuesRoot, { withFileTypes: true }).sort((a, b) =>

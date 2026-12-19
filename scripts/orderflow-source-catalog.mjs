@@ -366,6 +366,35 @@ export function resolveSelectedOptionalOrderflowSources(
   return Object.freeze(optionalSelected);
 }
 
+/**
+ * Single authoritative strategy-default optional source resolver shared by Mac `cloud-live.mjs`
+ * and smoke `verify-manual-live-release.mjs` so both consume the exact same enabled source set
+ * while preserving explicit user opt-outs (`enableServo: false`, `enableMevShare: false`, or
+ * explicit `--orderflow-sources`).
+ */
+export function resolveDefaultOptionalOrderflowSources(
+  strategy = "blockscan",
+  {
+    orderflowSources = undefined,
+    enableServo = undefined,
+    enableMevShare = undefined,
+    useStrategyDefaults = true,
+  } = {},
+) {
+  assert(PRODUCTION_LIVE_STRATEGIES.includes(strategy), `invalid strategy: ${strategy}`);
+  const applyBackrunDefaults =
+    useStrategyDefaults &&
+    strategy === "backrun" &&
+    orderflowSources === undefined;
+  const effServo = enableServo !== undefined ? Boolean(enableServo) : applyBackrunDefaults;
+  const effMevShare = enableMevShare !== undefined ? Boolean(enableMevShare) : applyBackrunDefaults;
+  return resolveSelectedOptionalOrderflowSources(strategy, {
+    orderflowSources,
+    enableServo: effServo,
+    enableMevShare: effMevShare,
+  });
+}
+
 export function normalizeOwnerPrivateKey(value) {
   assert(
     typeof value === "string" && /^(?:0x)?[0-9a-f]{64}$/i.test(value),

@@ -3,7 +3,7 @@ import {
   getEffectiveOrderflowSourceRegistry,
 } from "../production-startup-package.mjs";
 import { startPublicQuoteStream } from "./public-quote-stream.js";
-import { backrunMinimumNet } from "../execution/execution-core.js";
+import { backrunMinimumNet, resolveBackrunChannelConfig } from "../execution/execution-core.js";
 import { dirname, join } from "node:path";
 import { ethers } from "ethers";
 import type { BuilderEvidenceSink } from "../../shared/builder-observations.js";
@@ -260,10 +260,10 @@ export function parsePublicMempoolTriggerEnv(input: {
   );
   const builders = resolveConfiguredBuilderEndpoints(env.SEARCHER_PUBLIC_MEMPOOL_BUILDERS);
   const minNetProfitWei = backrunMinimumNet(env);
-  const targetBlockSpan: 1 | 2 =
-    (env.SEARCHER_PUBLIC_MEMPOOL_TARGET_BLOCK_SPAN ?? env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN) === "2"
-      ? 2
-      : 1;
+  const targetBlockSpan: 1 | 2 = resolveBackrunChannelConfig({
+    env,
+    channel: "public-mempool",
+  }).targetBlockSpan;
   const allowOurTxRevert = env.SEARCHER_PUBLIC_MEMPOOL_ALLOW_OUR_REVERT === "1";
 
   const cwd = input.cwd ?? process.cwd();
@@ -530,7 +530,8 @@ export async function startPublicMempoolBackrunTrigger(input: {
       const currentHead = mevHandle.victimRuntime.currentHead();
       if (!currentHead || !orderflowJournal) return;
       const ssFlags = stateStreamHandle?.getStateStreamConnectionFlags?.() ?? failureSsFlags;
-      const mevSpan2 = env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN !== "1";
+      const mevSpan2 =
+        resolveBackrunChannelConfig({ env, channel: "mev-blocker" }).targetBlockSpan === 2;
       orderflowJournal.recordHeadObserved({
         headBlock: currentHead.number,
         blockHash: currentHead.hash,
@@ -682,9 +683,18 @@ export async function startPublicMempoolBackrunTrigger(input: {
     );
   }
 
-  const mevTargetBlockSpan: 1 | 2 = env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN === "1" ? 1 : 2;
-  const servoTargetBlockSpan: 1 | 2 = env.SEARCHER_SERVO_TARGET_BLOCK_SPAN === "2" ? 2 : 1;
-  const mevShareTargetBlockSpan: 1 | 2 = env.SEARCHER_MEV_SHARE_TARGET_BLOCK_SPAN === "2" ? 2 : 1;
+  const mevTargetBlockSpan: 1 | 2 = resolveBackrunChannelConfig({
+    env,
+    channel: "mev-blocker",
+  }).targetBlockSpan;
+  const servoTargetBlockSpan: 1 | 2 = resolveBackrunChannelConfig({
+    env,
+    channel: "servo",
+  }).targetBlockSpan;
+  const mevShareTargetBlockSpan: 1 | 2 = resolveBackrunChannelConfig({
+    env,
+    channel: "mev-share",
+  }).targetBlockSpan;
 
   let victimRuntime: BackrunVictimRuntime | undefined;
   const ownerStateReader = createPinnedOwnerStateReader({
@@ -1388,6 +1398,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
   let listenersActive = false;
   const metrics = (): Record<string, unknown> => {
     const sorted = [...evalMs].sort((a, b) => a - b);
+    const ssFlags = stateStreamHandle?.getStateStreamConnectionFlags?.() ?? failureStateStreamFlags;
     return {
       mode: triggerConfig.mode,
       // "active" only after every enabled orderflow listener started (activateOrderflowListeners resolved).
@@ -1399,6 +1410,16 @@ export async function startPublicMempoolBackrunTrigger(input: {
       ...(mevCollector ? { mevBlockerWsConnected: mevCollector.isConnected() } : {}),
       ...(servoCollector ? { servoWsConnected: servoCollector.isConnected() } : {}),
       ...(mevShareCollector ? { mevShareSseConnected: mevShareCollector.isConnected() } : {}),
+      ...(triggerConfig.builderStateStream
+        ? {
+            ...(stateStreamHandle ? { builderStateStream: stateStreamHandle.metrics() } : {}),
+            stateStreamBomboraConnected: ssFlags?.bomboraConnected ?? false,
+            stateStreamTitanEuConnected: ssFlags?.titanEuConnected ?? false,
+            ...(ssFlags?.otherConnected !== undefined
+              ? { stateStreamOtherConnected: ssFlags.otherConnected }
+              : {}),
+          }
+        : {}),
       ...(admissionFilter
         ? {
             admittedByDirect: admissionFilter.admittedByDirectCount,
@@ -1680,10 +1701,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
     ...(stateStreamHandle?.getStateStreamConnectionFlags
       ? { getStateStreamConnectionFlags: stateStreamHandle.getStateStreamConnectionFlags }
       : {}),
-    metrics: () => ({
-      ...metrics(),
-      ...(stateStreamHandle ? { builderStateStream: stateStreamHandle.metrics() } : {}),
-    }),
+    metrics: () => metrics(),
     async stop() {
       if (stopped) return;
       stopped = true;

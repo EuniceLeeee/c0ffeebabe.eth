@@ -220,7 +220,7 @@ test('Gate 3: createBootMilestoneTracker + official SqlPublications verifies ful
     '[searcher/source-header] {"sourceBlock":26654286,"sourceBlockHash":"0x' + '1'.repeat(64) + '"}',
     '[searcher/effective-mid-progress] {"sourceBlock":26654286,"generation":1,"phase":"preparing","totalDirections":102376,"processedDirections":1457}',
     `[searcher/backrun-mempool] progress {"mode":"${expectedTrigger}","phase":"waiting-for-catchup","elapsedMs":15000}`,
-    `[searcher/backrun-mempool] metrics {"mode":"${expectedTrigger}","phase":"active","head":26654286,"servoWsConnected":true}`,
+    `[searcher/backrun-mempool] metrics {"mode":"${expectedTrigger}","phase":"active","head":26654286,"publicWsConnected":true,"mevBlockerWsConnected":true,"servoWsConnected":true,"stateStreamBomboraConnected":true,"stateStreamTitanEuConnected":true,"builderStateStream":{"streams":{"bombora":{"stream":{"connected":true}},"titan-eu":{"stream":{"connected":true}}}}}`,
   ];
 
   // Happy path
@@ -242,6 +242,7 @@ test('Gate 3: createBootMilestoneTracker + official SqlPublications verifies ful
     assert.equal(res.milestones.routingGraphEdges, 102376);
     assert.equal(res.milestones.touchAddresses, 71299);
     assert.equal(res.milestones.observedTriggerMode, expectedTrigger);
+    assert.equal(res.milestones.backrunListenersVerified, true);
   }
 
   // Negative A: truncated sql-leg-disposition trips SqlPublications SyntaxError

@@ -3,6 +3,63 @@
   "selector": "0x48c89491",
   "logScopes": [
     {
+      "address": "0x00000000000014aa86c5d3c41765bb24e11bd701",
+      "scopeKind": "pool-id-bytes32",
+      "idFormat": "keccak-bytes32",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "anonymous-hex-slice",
+          "dataHexLength": 234,
+          "startHex": 42,
+          "endHex": 106
+        },
+        {
+          "kind": "data-word-bytes32",
+          "wordIndex": 0,
+          "events": [
+            "event PoolInitialized(bytes32 poolId,(address token0,address token1,bytes32 config) poolKey,int32 tick,uint96 sqrtRatio)",
+            "event FeesAccumulated(bytes32 poolId,uint128 amount0,uint128 amount1)",
+            "event PositionFeesCollected(bytes32 poolId,(bytes32 salt,address owner,(int32 lower,int32 upper) bounds) positionKey,uint128 amount0,uint128 amount1)",
+            "event PositionFeesCollected(bytes32 poolId,bytes32 positionId,uint128 amount0,uint128 amount1)",
+            "event ProtocolFeesPaid(bytes32 poolId,uint128 amount0,uint128 amount1)"
+          ]
+        },
+        {
+          "kind": "data-word-bytes32",
+          "wordIndex": 1,
+          "events": [
+            "event PositionUpdated(address locker,bytes32 poolId,bytes32 positionId,int128 liquidityDelta,bytes32 balanceUpdate,bytes32 stateAfter)",
+            "event PositionUpdated(address locker,bytes32 poolId,(bytes32 salt,address owner,(int32 lower,int32 upper) bounds) params,int128 liquidityDelta,bytes32 balanceUpdate)",
+            "event PositionUpdated(address locker,bytes32 poolId,(bytes32 salt,(int32 lower,int32 upper) bounds) params,int128 liquidityDelta,bytes32 balanceUpdate)"
+          ],
+          "topics": [
+            "0xa2d4008be4187c63684f323788e131e1370dbc2205499befe2834005a00c792c",
+            "0xd76ec32fbc3f07c70828b4f94343ee73279d0e8d4d2f28b018a4e67f37497753"
+          ]
+        },
+        {
+          "kind": "topic-bytes32",
+          "topicIndex": 1,
+          "events": [
+            "event PoolInitialized(bytes32 indexed poolId,address token0,address token1,bytes32 config)"
+          ]
+        },
+        {
+          "kind": "ignore",
+          "events": [
+            "event SavedBalance(address owner,address token,bytes32 salt,int128 delta)",
+            "event FeesWithdrawn(address recipient,address token,uint128 amount)",
+            "event ProtocolFeesWithdrawn(address recipient,address token,uint128 amount)",
+            "event ExtensionRegistered(address extension)"
+          ],
+          "topics": [
+            "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+          ]
+        }
+      ]
+    },
+    {
       "address": "0x000000000004444c5dc75cb358380d2e3de08a90",
       "scopeKind": "pool-id-bytes32",
       "idFormat": "keccak-bytes32",
@@ -42,6 +99,28 @@
             "0x2f8788117e7eff1d82e926ec794901d17c78024a50270940304540a733656f0d",
             "0xbc7cd75a20ee27fd9adebab32041f755214dbc6bffa90cc0225b39da2e5c2d3b",
             "0xc7f505b2f371ae2175ee4913f4499e1f2633a7b5936321eed1cdaeb6115181d2"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x0575b823c22585f1828bbc133d5e522a8499165c",
+      "scopeKind": "pool-id-address",
+      "idFormat": "address-word",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "topic-address-word",
+          "topicIndex": 1,
+          "topics": [
+            "0x4859474e3da3615295b4d1f6e4bee400f37c5c8b1c289fc230e1604a7c81220a"
+          ]
+        },
+        {
+          "kind": "ignore",
+          "topics": [
+            "0x8be0079c531659141344cd1fd0a4f28419497f9722a3daafe3b4186f6b6457e0",
+            "0x3d6d689a4f8f888adb43e38b2097e7bf428cec3a2ab972aca652327c1ba461a3"
           ]
         }
       ]
@@ -353,6 +432,25 @@
           "topics": [
             "0x0e64978d073561c3dfd4d4e3e4dce066cde2ab246a44f990fabb0a21a4a3bd95",
             "0xbc2a67d422c268da6fe45f3e7d194e1d98906d221f1cfad62a5c80f2cd209f4c"
+          ]
+        }
+      ]
+    },
+    {
+      "address": "0x52aa899454998be5b000ad077a46bbe360f4e497",
+      "scopeKind": "pool-id-bytes32",
+      "idFormat": "any-bytes32",
+      "settlementBalanceOnly": true,
+      "unknownTopicBehavior": "ignore",
+      "rules": [
+        {
+          "kind": "topic-bytes32-pair",
+          "topicIndices": [
+            1,
+            2
+          ],
+          "events": [
+            "event LogOperate(address indexed user, address indexed token, int256 supplyAmount, int256 borrowAmount, address withdrawTo, address borrowTo, uint256 totalAmounts, uint256 exchangePricesAndConfig)"
           ]
         }
       ]
@@ -790,6 +888,20 @@
           "topics": [
             "0x9f4bdd638532826142120abc3ff22f64c31f99e11adb912d32ce419d075132fd"
           ]
+        },
+        {
+          "kind": "ignore",
+          "topics": [
+            "0x48facc495729873b053d0ca6fbbc5c1fcef1280d18a866eea1b86979720571b8",
+            "0xdeb79622efcd129825cfa021a78e38b24556344bd1271715a2d635526f3d8084",
+            "0x3a46a0835e67345c3493baf8f195670ab88c6e94fa1e8e96edff16bab4ad0d89",
+            "0x27e9bd0d98db3d97b85ba38a5a604499371683fc733cb597e23664dc677d3b8c",
+            "0xaf98d39a4076ae846d3ef4e9004b2b3087b19b91a9d53b3fc59a3170397eb3c6",
+            "0xaa3c9e00f814e810044ad2cf05b706fab0055b0e070bdaf12e4c2dda01a47b77",
+            "0x2f50331f492287c32f8a15c73e174c033ae88b7feea233937d3abe007267f025",
+            "0xe148dacdefaf90cacf0fb45f544fa186a19b8bc9cf5441405e0ab8abf7460666",
+            "0x1f9f76ca475316d26d32b8aefe45ad0446a30863d5a6fffd1c0b6028c29bf153"
+          ]
         }
       ],
       "ignorePoolIdCalldataSelectors": [
@@ -1012,5 +1124,85 @@
         ]
       }
     ]
-  }
+  },
+  "traceProbes": [
+    {
+      "id": "v4-before-swap-returns-delta-hook",
+      "when": {
+        "poolAddressEquals": "0x000000000004444c5dc75cb358380d2e3de08a90",
+        "addressBitmask": {
+          "expr": "$descriptor.poolKey.hooks",
+          "lowBits": 14,
+          "mask": "0x0008"
+        },
+        "maxEdgesPerKey": {
+          "expr": "$descriptor.poolKey.hooks",
+          "max": 16
+        }
+      },
+      "to": "$descriptor.poolKey.hooks",
+      "from": "$pool",
+      "gas": "0x100000",
+      "stateOverrides": [
+        {
+          "address": "$pool",
+          "code": "0x60406000f3"
+        },
+        {
+          "address": "$to",
+          "balance": "0xde0b6b3a7640000"
+        }
+      ],
+      "calls": [
+        {
+          "call": "function beforeSwap(address sender, (address currency0, address currency1, uint24 fee, int24 tickSpacing, address hooks) key, (bool zeroForOne, int256 amountSpecified, uint160 sqrtPriceLimitX96) params, bytes hookData)",
+          "args": [
+            "0x1111111111111111111111111111111111111111",
+            [
+              "$descriptor.poolKey.currency0",
+              "$descriptor.poolKey.currency1",
+              "$descriptor.poolKey.fee",
+              "$descriptor.poolKey.tickSpacing",
+              "$descriptor.poolKey.hooks"
+            ],
+            [
+              true,
+              "-10000000000000000",
+              "4295128740"
+            ],
+            "$hookData"
+          ]
+        },
+        {
+          "call": "function beforeSwap(address sender, (address currency0, address currency1, uint24 fee, int24 tickSpacing, address hooks) key, (bool zeroForOne, int256 amountSpecified, uint160 sqrtPriceLimitX96) params, bytes hookData)",
+          "args": [
+            "0x1111111111111111111111111111111111111111",
+            [
+              "$descriptor.poolKey.currency0",
+              "$descriptor.poolKey.currency1",
+              "$descriptor.poolKey.fee",
+              "$descriptor.poolKey.tickSpacing",
+              "$descriptor.poolKey.hooks"
+            ],
+            [
+              false,
+              "-10000000000000000",
+              "1461446703485210103287273052203988822378723970341"
+            ],
+            "$hookData"
+          ]
+        }
+      ],
+      "stopOnFirstHit": false,
+      "maxDiscoveredTargets": 16,
+      "includeTargetInTouches": true,
+      "excludeAddresses": [
+        "$pool",
+        "$to",
+        "$descriptor.poolKey.currency0",
+        "$descriptor.poolKey.currency1",
+        "$weth"
+      ]
+    }
+  ]
 }

@@ -230,31 +230,32 @@ test("V3-4 SERVO collector: a remote that never completes the WS handshake canno
   await collector.stop();
 });
 
-test("V3-2 V4 hook verifier is actually invoked through the family resolver extension point", async () => {
-  const { discoverFamilyTouchResolvers, listFamilyTouchResolverFiles, runFamilyTouchResolvers } = await import(
-    "../venues/family-touch-resolvers.js"
-  );
-  const { mkdtempSync, rmSync, readFileSync } = await import("node:fs");
+test("V3-2 V4 pure JSON traceProbes executes through unified Touch pipeline (Acceptance & Ready 7200)", async () => {
+  const { resolveVerifiedOfflineTraceProbeCalls } = await import("../sql-oracle-touch-dependencies.js");
+  const { sqlSelectorModules } = await import("../sql-edge-live-producer.js");
+  const { mkdtempSync, rmSync, readFileSync, existsSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
-  // Discovery is a directory scan: UniV4 is found without central code naming it.
-  assert.ok(listFamilyTouchResolverFiles().some((r) => r.selector === "0x48c89491"));
-  const resolvers = await discoverFamilyTouchResolvers();
-  const v4 = resolvers.find((r) => r.selector === "0x48c89491");
-  assert.ok(v4, "UniV4 family resolver must be discovered");
+
+  // Selector directory is pure JSON (no legacy custom-hook-touch-verifier.ts or touch-dependency-resolver.ts).
+  const v4Dir = new URL("../venues/selector-native/selector-48c89491-family/", import.meta.url);
+  assert.equal(existsSync(new URL("custom-hook-touch-verifier.ts", v4Dir)), false);
+  assert.equal(existsSync(new URL("touch-dependency-resolver.ts", v4Dir)), false);
+  const v4Def = sqlSelectorModules.get("0x48c89491")!.definition;
+  assert.ok((v4Def.touchedScopes?.traceProbes?.length ?? 0) >= 1, "V4 must declare pure JSON traceProbes");
 
   const pm = "0x000000000004444c5dc75cb358380d2e3de08a90";
   const hook = "0x35fa67540000000000000000000000000000e888"; // BEFORE_SWAP_RETURNS_DELTA
   const underlying = "0x0000000000000000000000000000000000000901";
-  const edge = (id: string, fee: string, tickSpacing: string) => ({
+  const edge = (id: string, fee: string, tickSpacing: string, hookData = "0x") => ({
     candidateInstanceKey: id,
     selector: "0x48c89491",
     poolAddress: pm,
     tokenIn: "0x0000000000000000000000000000000000000801",
     tokenOut: "0x0000000000000000000000000000000000000802",
-    hookData: "0x",
+    hookData,
     executionParamEvidence: {
-      consensus: "uniform",
+      consensus: "uniform" as const,
       recipes: [{
         programKey: "v4",
         observed: [
@@ -267,36 +268,263 @@ test("V3-2 V4 hook verifier is actually invoked through the family resolver exte
       }],
     },
   }) as never;
+
+  const origFetch = globalThis.fetch;
   let traces = 0;
-  const traceCall = async () => {
-    traces++;
-    return { type: "CALL", calls: [{ type: "CALL", to: underlying, input: "0x128acb08" }] };
-  };
-  const dir = mkdtempSync(join(tmpdir(), "v3-family-resolver-"));
+  const dir = mkdtempSync(join(tmpdir(), "v3-trace-probes-"));
+  const defs = new Map([["0x48c89491", v4Def]]);
   try {
-    // Dynamic-fee (0x800000) + tickSpacing 60 hook is covered (previously filtered out).
-    const out = await runFamilyTouchResolvers({
-      edges: [edge("dyn-fee", String(0x800000), "60")],
+    globalThis.fetch = (async (_url: unknown, init: any) => {
+      const q = JSON.parse(init.body);
+      traces++;
+      return Response.json({
+        id: q.id,
+        jsonrpc: "2.0",
+        result: { type: "CALL", from: pm, to: hook, calls: [{ type: "CALL", from: hook, to: underlying, input: "0x128acb08" }] },
+      });
+    }) as typeof fetch;
+    // Dynamic-fee (0x800000) + tickSpacing 60 hook is covered bidirectionally.
+    const out = await resolveVerifiedOfflineTraceProbeCalls({
+      rpcUrl: "http://127.0.0.1:9",
+      anchorBlock: 26656516,
       anchorBlockHash: `0x${"aa".repeat(32)}`,
-      traceCall,
       cacheDir: dir,
+      edges: [edge("dyn-fee", String(0x800000), "60")],
+      definitions: defs,
     });
-    assert.ok(traces >= 1, "the verifier must actually trace (not merely be imported)");
-    assert.deepEqual((out.get("dyn-fee") ?? []).map((t) => t.poolAddress).sort(), [hook, underlying].sort());
-    // Cached rerun: zero additional RPC.
+    assert.equal(traces, 2, "bidirectional probe must trace both directions");
+    assert.deepEqual(
+      [...new Set((out.tracedCallsByEdge.get("dyn-fee") ?? []).map((c) => c.target))].sort(),
+      [hook, underlying].sort(),
+    );
+    assert.equal(out.unverifiedEdgeKeys.size, 0);
+    assert.equal(out.fromCache, false);
+
+    // Warm cache rerun: zero additional RPC.
     const before = traces;
-    await runFamilyTouchResolvers({ edges: [edge("dyn-fee", String(0x800000), "60")], anchorBlockHash: `0x${"aa".repeat(32)}`, traceCall, cacheDir: dir });
+    const warm = await resolveVerifiedOfflineTraceProbeCalls({
+      rpcUrl: "http://127.0.0.1:9",
+      anchorBlock: 26656516,
+      anchorBlockHash: `0x${"aa".repeat(32)}`,
+      cacheDir: dir,
+      edges: [edge("dyn-fee", String(0x800000), "60")],
+      definitions: defs,
+    });
     assert.equal(traces, before);
+    assert.equal(warm.fromCache, true);
+
+    // Changing hookData MUST invalidate the cache and re-probe!
+    const changed = await resolveVerifiedOfflineTraceProbeCalls({
+      rpcUrl: "http://127.0.0.1:9",
+      anchorBlock: 26656516,
+      anchorBlockHash: `0x${"aa".repeat(32)}`,
+      cacheDir: dir,
+      edges: [edge("dyn-fee", String(0x800000), "60", "0xdeadbeef")],
+      definitions: defs,
+    });
+    assert.ok(traces > before, "hookData change must invalidate traceProbes cache");
+    assert.equal(changed.fromCache, false);
   } finally {
+    globalThis.fetch = origFetch;
     rmSync(dir, { recursive: true, force: true });
   }
-  // The family resolver must call (not just import) the verifier.
-  const src = readFileSync(v4!.file, "utf8");
-  assert.match(src, /resolveUniswapV4CustomHookTouchDependencies\(/);
-  // The formal Gate 4 entry runs the resolvers and feeds the Touch table (Live input).
-  const acceptance = readFileSync(new URL("./protocol-acceptance-test.ts", import.meta.url), "utf8");
-  assert.match(acceptance, /await runFamilyTouchResolvers\(/);
-  assert.match(acceptance, /familyResolvedTouchesByEdge \? \{ familyResolvedTouchesByEdge \}/);
+
+  // Both Unified Acceptance and Ready 7200 invoke the unified Touch table pipeline (no bypass).
   const extractor = readFileSync(new URL("../parquet-edge-touch-bindings.ts", import.meta.url), "utf8");
-  assert.match(extractor, /options\.familyResolvedTouchesByEdge\?\.get\(edge\.candidateInstanceKey\)/);
+  assert.match(extractor, /resolveVerifiedOfflineTraceProbeCalls/);
+  assert.match(extractor, /probeExternalCalls: resolvedTraceProbeCallsByEdge\.get\(edge\.candidateInstanceKey\)/);
+  const ready = readFileSync(new URL("../runtime/sql-ready-builder.ts", import.meta.url), "utf8");
+  assert.match(ready, /extractParquetTouchBindingsAndFacts/);
+});
+
+test("V3-1b acceptance run env and release-pinned replay inherit the single startup filter owner", async () => {
+  const { acceptanceStartupRevertFilterEnv } = await import("./protocol-acceptance-test.js");
+  const pkg = await import("../production-startup-package.mjs");
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  // Acceptance run env == production owner unless explicitly overridden.
+  assert.equal(acceptanceStartupRevertFilterEnv({}), pkg.PRODUCTION_STARTUP_REVERT_FILTER);
+  assert.equal(acceptanceStartupRevertFilterEnv({ SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER: "0" }), "0");
+  // The formal runEnv must call the helper (a reversed inline default would bypass it).
+  const src = readFileSync(new URL("./protocol-acceptance-test.ts", import.meta.url), "utf8");
+  assert.match(src, /SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER: acceptanceStartupRevertFilterEnv\(process\.env\),/);
+
+  // Release-pinned exact reproduction inherits the release value (0 and 1 fixtures), not the replay exemption.
+  for (const releaseValue of ["0", "1"] as const) {
+    const rel = mkdtempSync(join(tmpdir(), "v3-release-"));
+    try {
+      mkdirSync(join(rel, "acceptance"), { recursive: true });
+      writeFileSync(join(rel, "acceptance", "activation.json"), JSON.stringify({
+        activeSelectors: ["0x128acb08"],
+        familyEnv: { SEARCHER_FAMILY_SELECTOR_128ACB08_ENABLED: "1" },
+        discoveryToBlock: 100,
+        discoveryHash: `0x${"ab".repeat(32)}`,
+      }));
+      writeFileSync(join(rel, "release.json"), JSON.stringify({ effectiveStartupRevertFilter: releaseValue }));
+      const env: Record<string, string | undefined> = {};
+      const act = pkg.applyReplayStartupEnvFromPackage({ env, releaseDir: rel, exactReproduction: true, venuesRoot: join(rel, "none") });
+      assert.equal(act.pinnedFromReleaseActivation, true);
+      assert.equal(env.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER, releaseValue, `pinned release value ${releaseValue}`);
+      // An explicit caller override still wins.
+      const env2: Record<string, string | undefined> = { SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER: releaseValue === "1" ? "0" : "1" };
+      pkg.applyReplayStartupEnvFromPackage({ env: env2, releaseDir: rel, exactReproduction: true, venuesRoot: join(rel, "none") });
+      assert.equal(env2.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER, releaseValue === "1" ? "0" : "1");
+    } finally {
+      rmSync(rel, { recursive: true, force: true });
+    }
+  }
+  // Pre-V3 release (no field): launcher forced "1".
+  const old = mkdtempSync(join(tmpdir(), "v3-release-old-"));
+  try {
+    writeFileSync(join(old, "release.json"), JSON.stringify({ config: { SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER: "0" } }));
+    assert.equal(pkg.readSealedReleaseStartupRevertFilter(old), "1");
+  } finally {
+    rmSync(old, { recursive: true, force: true });
+  }
+});
+
+test("V3-2b traceProbes cache never persists 429 infrastructure failures, SetDapiName invalidates bindings, and inner revert diagnostics are bounded", async () => {
+  const { resolveVerifiedOfflineTraceProbeCalls } = await import("../sql-oracle-touch-dependencies.js");
+  const { sqlSelectorModules } = await import("../sql-edge-live-producer.js");
+  const { computeFamilyTouchedDigest, familyTouchedScopeForSelector, POOL_LOG_SCOPE_INVALIDATE_BINDINGS } = await import("../venues/production-pool-log-scopes.js");
+  const { PoolLegRefreshIndex, observePoolLegRefresh } = await import("../pool-leg-refresh.js");
+  const { verifyDynamicTouchBindingChecks } = await import("../parquet-edge-touch-bindings.js");
+  const { extractBoundedInnerRevertDiagnostics } = await import("../blockscan-startup-execution-preflight.js");
+  const { EventFragment } = await import("ethers");
+  const { mkdtempSync, rmSync, existsSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+
+  // (1) Changing traceProbes declaration changes computeFamilyTouchedDigest.
+  const v4Def = sqlSelectorModules.get("0x48c89491")!.definition;
+  const d1 = computeFamilyTouchedDigest(v4Def);
+  const mutatedV4 = {
+    ...v4Def,
+    touchedScopes: {
+      ...v4Def.touchedScopes!,
+      traceProbes: v4Def.touchedScopes!.traceProbes!.map((p) => ({ ...p, maxDiscoveredTargets: 8 })),
+    },
+  };
+  assert.notEqual(computeFamilyTouchedDigest(mutatedV4), d1, "changing traceProbes must invalidate touchedDigest");
+
+  // (2) 429 infrastructure failure -> unverified, cache NOT written; recovery re-probes and succeeds.
+  const pm = "0x000000000004444c5dc75cb358380d2e3de08a90";
+  const hook = "0x35fa67540000000000000000000000000000e888";
+  const underlying = "0x0000000000000000000000000000000000000901";
+  const edge = {
+    candidateInstanceKey: "rl-edge",
+    selector: "0x48c89491",
+    poolAddress: pm,
+    tokenIn: "0x0000000000000000000000000000000000000801",
+    tokenOut: "0x0000000000000000000000000000000000000802",
+    hookData: "0x",
+    executionParamEvidence: { consensus: "uniform" as const, recipes: [{ programKey: "v4", observed: [
+      { key: "descriptor.poolKey.currency0", value: "0x0000000000000000000000000000000000000801" },
+      { key: "descriptor.poolKey.currency1", value: "0x0000000000000000000000000000000000000802" },
+      { key: "descriptor.poolKey.fee", value: "3000" },
+      { key: "descriptor.poolKey.tickSpacing", value: "60" },
+      { key: "descriptor.poolKey.hooks", value: hook },
+    ] }] },
+  } as never;
+  const origFetch = globalThis.fetch;
+  const dir = mkdtempSync(join(tmpdir(), "v3-trace-cache-"));
+  const defs = new Map([["0x48c89491", v4Def]]);
+  try {
+    globalThis.fetch = (async () => new Response(null, { status: 429 })) as typeof fetch;
+    const r1 = await resolveVerifiedOfflineTraceProbeCalls({
+      rpcUrl: "http://127.0.0.1:9",
+      anchorBlock: 26656516,
+      anchorBlockHash: `0x${"bb".repeat(32)}`,
+      cacheDir: dir,
+      edges: [edge],
+      definitions: defs,
+      maxRpcAttempts: 2,
+      retryBaseDelayMs: 5,
+    });
+    assert.ok(r1.unverifiedEdgeKeys.has("rl-edge"));
+    assert.equal(r1.tracedCallsByEdge.has("rl-edge"), false, "no hook-only result may be emitted as verified");
+    assert.equal(existsSync(join(dir, "verified-trace-probe-facts.json")), false, "429 failure must not be cached");
+
+    let traces = 0;
+    globalThis.fetch = (async (_u: unknown, init: any) => {
+      const q = JSON.parse(init.body);
+      traces++;
+      return Response.json({
+        id: q.id,
+        jsonrpc: "2.0",
+        result: { type: "CALL", from: pm, to: hook, calls: [{ type: "CALL", from: hook, to: underlying, input: "0x128acb08" }] },
+      });
+    }) as typeof fetch;
+    const r2 = await resolveVerifiedOfflineTraceProbeCalls({
+      rpcUrl: "http://127.0.0.1:9",
+      anchorBlock: 26656516,
+      anchorBlockHash: `0x${"bb".repeat(32)}`,
+      cacheDir: dir,
+      edges: [edge],
+      definitions: defs,
+      maxRpcAttempts: 2,
+      retryBaseDelayMs: 5,
+    });
+    assert.ok(traces >= 1, "recovery must re-probe");
+    assert.ok((r2.tracedCallsByEdge.get("rl-edge") ?? []).some((c) => c.target === underlying));
+    assert.equal(r2.unverifiedEdgeKeys.size, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // (3) API3 SetDapiName: immutable index invalidates affected manager legs without waking other managers,
+  // and startup dynamic binding consistency check disables edges whose mapping changed.
+  const api3 = "0x709944a48caf83535e43471680fda4905fb3920a";
+  const otherMgr = "0x870ac11d48b15db9a138cf899d20f13f79ba00bc";
+  const feedA = `0x${"aa".repeat(32)}`;
+  const feedB = `0x${"bb".repeat(32)}`;
+  const fam50d8 = familyTouchedScopeForSelector("0x50d8cd4b")!;
+  const setDapiTopic = EventFragment.from(
+    "event SetDapiName(bytes32 indexed dataFeedId, bytes32 indexed dapiName, address sender)",
+  ).topicHash.toLowerCase();
+  const rebindLog = { address: api3, topics: [setDapiTopic, feedB, `0x${"cc".repeat(32)}`], data: `0x${"00".repeat(32)}` };
+  assert.deepEqual(fam50d8.poolLogScopes(rebindLog), [POOL_LOG_SCOPE_INVALIDATE_BINDINGS]);
+  const idx = new PoolLegRefreshIndex([
+    { poolAddress: api3, poolId: feedA, legId: "edge-api3", stateKey: "s-api3", activity: { on: ["pool-id-event"], assets: [] } },
+    { poolAddress: otherMgr, poolId: feedA, legId: "edge-other", stateKey: "s-other", activity: { on: ["pool-id-event"], assets: [] } },
+  ]);
+  const rebindObs = observePoolLegRefresh(idx, { kind: "log", ...rebindLog }, fam50d8.poolLogScopes);
+  assert.deepEqual(rebindObs.invalidatedLegIds, ["edge-api3"]);
+  assert.deepEqual(rebindObs.invalidatedManagers, [api3]);
+  assert.deepEqual(rebindObs.fallbackManagers, [], "invalidate-bindings must not trigger unscoped fallback");
+  assert.deepEqual(rebindObs.legIds, [], "other manager legs remain unaffected");
+
+  const checkMatch = await verifyDynamicTouchBindingChecks({
+    bindingChecksByEdgeKey: new Map([
+      ["edge-api3", [{ contract: api3, calldata: `0x472c22f1${"11".repeat(32)}`, expectedWord: feedA }]],
+    ]),
+    call: async () => feedA,
+  });
+  assert.equal(checkMatch.mismatchedEdgeKeys.size, 0);
+  const checkRebound = await verifyDynamicTouchBindingChecks({
+    bindingChecksByEdgeKey: new Map([
+      ["edge-api3", [{ contract: api3, calldata: `0x472c22f1${"11".repeat(32)}`, expectedWord: feedA }]],
+    ]),
+    call: async () => feedB,
+  });
+  assert.deepEqual([...checkRebound.mismatchedEdgeKeys], ["edge-api3"]);
+
+  // (4) Bounded inner revert diagnostics: present, empty, and unattributed.
+  const present = extractBoundedInnerRevertDiagnostics(`0x08c379a0${"ab".repeat(200)}`);
+  assert.equal(present.innerRevertAttributed, true);
+  assert.equal(present.innerRevertByteLength, 204);
+  assert.equal(present.innerRevertSelector, "0x08c379a0");
+  assert.equal(present.innerRevertPrefix?.length, 138);
+  const empty = extractBoundedInnerRevertDiagnostics("0x");
+  assert.equal(empty.innerRevertAttributed, true);
+  assert.equal(empty.innerRevertByteLength, 0);
+  assert.equal(empty.innerRevertSelector, null);
+  assert.equal(empty.innerRevertPrefix, "0x");
+  const unattr = extractBoundedInnerRevertDiagnostics(undefined);
+  assert.equal(unattr.innerRevertAttributed, false);
+  assert.equal(unattr.innerRevertByteLength, null);
+  assert.equal(unattr.innerRevertSelector, null);
+  assert.equal(unattr.innerRevertPrefix, null);
 });

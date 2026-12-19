@@ -1078,9 +1078,26 @@ test('SQL-policy profile supports blockscan|backrun strategies, pin checks, and 
 
     // Notice bounded-live-ready.mjs and protocol-acceptance-guard.mjs are intentionally absent in staging,
     // matching what package-manual-live-release.mjs seals.
-    const packagedBoundary = spawnSync(process.execPath, ['--test', join(staging, 'fresh-boundary.test.mjs')], {
-      encoding: 'utf8',
-    });
+    // Strip NODE_TEST_CONTEXT and any inherited --test-reporter flags so the nested --test run executes
+    // cleanly even when the outer test runner sets NODE_OPTIONS="--test-reporter=tap".
+    const { NODE_TEST_CONTEXT: _ctx, NODE_OPTIONS: rawNodeOpts, ...childEnv } = process.env;
+    const cleanedNodeOpts = (rawNodeOpts ?? '')
+      .replace(/--test-reporter-destination(?:=\S+|\s+\S+)/g, '')
+      .replace(/--test-reporter(?:=\S+|\s+\S+)/g, '')
+      .trim();
+    if (cleanedNodeOpts) childEnv.NODE_OPTIONS = cleanedNodeOpts;
+    const packagedBoundary = spawnSync(
+      process.execPath,
+      ['--test', '--test-reporter=tap', join(staging, 'fresh-boundary.test.mjs')],
+      {
+        encoding: 'utf8',
+        env: childEnv,
+      },
+    );
+    const tapOut = `${packagedBoundary.stdout}${packagedBoundary.stderr}`;
+    assert.match(tapOut, /(?:#|ℹ) pass [1-9]/, 'nested fresh-boundary tests must actually run');
+    assert.match(tapOut, /(?:#|ℹ) fail 0\b/, 'nested fresh-boundary tests must have 0 failures');
+    assert.match(tapOut, /(?:#|ℹ) skipped 0\b/, 'nested fresh-boundary tests must have 0 skipped');
     assert.equal(packagedBoundary.status, 0, packagedBoundary.stderr || packagedBoundary.stdout);
 
     // Also verify packaged makeRunConfig for both blockscan and backrun strategies directly via Node

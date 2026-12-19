@@ -40,6 +40,8 @@ import { deserialize } from 'node:v8';
 import {
   PRODUCTION_LIVE_CONTINUATION_DIR,
   PRODUCTION_LIVE_STRATEGIES,
+  getEffectiveOrderflowSourceRegistry,
+  resolveDefaultOptionalOrderflowSources,
   resolveSelectedOptionalOrderflowSources,
 } from './production-startup-package.mjs';
 import {
@@ -429,6 +431,7 @@ export function verifyLauncherCheck({
   strategy,
   blocks,
   enableServo,
+  enabledOptionalSources,
   continuationState,
   launcherCapabilities,
 }) {
@@ -443,9 +446,15 @@ export function verifyLauncherCheck({
     '--profile',
     profilePath,
   ];
+  const resolvedOptional =
+    Array.isArray(enabledOptionalSources)
+      ? enabledOptionalSources
+      : enableServo && strategy === 'backrun'
+        ? resolveDefaultOptionalOrderflowSources(strategy)
+        : [];
   const servoArgs =
-    enableServo && launcherCapabilities.supportsExplicitOptionalFlags && strategy === 'backrun'
-      ? ['--orderflow-sources', 'servo']
+    resolvedOptional.length > 0 && launcherCapabilities.supportsExplicitOptionalFlags && strategy === 'backrun'
+      ? ['--orderflow-sources', resolvedOptional.join(',')]
       : [];
 
   let negativeIncompatibleBlocked = null;
@@ -633,15 +642,74 @@ export function createBootMilestoneTracker({
         if (typeof payload.mode === 'string') {
           state.backrunTriggerMetricsSeen = true;
           state.observedTriggerMode = payload.mode;
-          // Readiness evidence. phase=active: every enabled orderflow listener started.
-          // phase=starting-listeners with a head: catch-up finished and listeners are being started;
-          // credentialed WS readiness cannot be proven here (smoke has no real orderflow credentials).
-          if (payload.phase === 'active') {
+          const activeTokens = (expectedTriggerMode || payload.mode)
+            .split(',')
+            .map((t) => t.trim().toLowerCase())
+            .filter(Boolean);
+          const registry = getEffectiveOrderflowSourceRegistry();
+          const hasCredentialedSources = activeTokens.some((tok) => {
+            for (const spec of Object.values(registry)) {
+              if ((spec.triggerToken === tok || spec.id === tok) && spec.credentialEnvKey) {
+                return true;
+              }
+            }
+            return false;
+          });
+          const disconnectedSources = [];
+          for (const tok of activeTokens) {
+            if (tok === 'public-mempool') {
+              if (payload.publicWsConnected !== true) disconnectedSources.push('public-mempool');
+            } else if (tok === 'mev-blocker') {
+              if (payload.mevBlockerWsConnected !== true) disconnectedSources.push('mev-blocker');
+            } else if (tok === 'servo') {
+              if (payload.servoWsConnected !== true) disconnectedSources.push('servo');
+            } else if (tok === 'mev-share') {
+              if (payload.mevShareSseConnected !== true) disconnectedSources.push('mev-share');
+            } else if (tok === 'builder-state-stream') {
+              const streams = payload.builderStateStream?.streams;
+              const streamEntries =
+                streams && typeof streams === 'object' && !Array.isArray(streams)
+                  ? Object.entries(streams)
+                  : [];
+              if (streamEntries.length > 0) {
+                for (const [streamId, entry] of streamEntries) {
+                  if (entry?.stream?.connected !== true) disconnectedSources.push(`builder-state-stream:${streamId}`);
+                }
+                if (typeof payload.stateStreamBomboraConnected === 'boolean' && payload.stateStreamBomboraConnected !== true) {
+                  if (!disconnectedSources.includes('builder-state-stream:bombora')) {
+                    disconnectedSources.push('builder-state-stream:bombora');
+                  }
+                }
+                if (typeof payload.stateStreamTitanEuConnected === 'boolean' && payload.stateStreamTitanEuConnected !== true) {
+                  if (!disconnectedSources.includes('builder-state-stream:titan-eu')) {
+                    disconnectedSources.push('builder-state-stream:titan-eu');
+                  }
+                }
+              } else if (
+                typeof payload.stateStreamBomboraConnected === 'boolean' ||
+                typeof payload.stateStreamTitanEuConnected === 'boolean'
+              ) {
+                if (payload.stateStreamBomboraConnected !== true) disconnectedSources.push('builder-state-stream:bombora');
+                if (payload.stateStreamTitanEuConnected !== true) disconnectedSources.push('builder-state-stream:titan-eu');
+              } else {
+                disconnectedSources.push('builder-state-stream');
+              }
+            }
+          }
+          state.hasCredentialedSources = hasCredentialedSources;
+          state.disconnectedSources = disconnectedSources;
+          const headReady = Number.isSafeInteger(payload.head) && payload.head > 0;
+          if (payload.phase === 'active' && headReady) {
             state.backrunListenersActive = true;
-            state.backrunListenersVerified = true;
-          } else if (payload.phase === 'starting-listeners' && Number.isSafeInteger(payload.head) && payload.head > 0) {
+            state.backrunListenersVerified = disconnectedSources.length === 0;
+          } else if (
+            payload.phase === 'starting-listeners' &&
+            headReady &&
+            !requireListenersVerified &&
+            hasCredentialedSources
+          ) {
             state.backrunListenersActive = true;
-            state.backrunListenersVerified ??= false;
+            state.backrunListenersVerified = false;
           }
         }
       } catch {
@@ -689,12 +757,13 @@ export function createBootMilestoneTracker({
       return false;
     }
     const continuationDone = freshPrices ? Boolean(pub.newRound && pub.cold) : Boolean(pub.restored);
+    const mustVerifyListeners = requireListenersVerified || state.hasCredentialedSources === false;
     const backrunDone =
       strategy === 'blockscan'
         ? true
         : state.admissionPrefilterReady &&
           state.backrunListenersActive === true &&
-          (!requireListenersVerified || state.backrunListenersVerified === true) &&
+          (!mustVerifyListeners || state.backrunListenersVerified === true) &&
           (!expectedTriggerMode || state.observedTriggerMode === expectedTriggerMode);
     const pricingActivityDone =
       state.sourceHeaderObserved &&
@@ -755,8 +824,15 @@ export function createBootMilestoneTracker({
           );
         }
       }
-      if (requireListenersVerified && state.backrunListenersVerified !== true) {
-        failures.push('real orderflow credentials supplied but listeners never reached metrics phase=active (subscription not confirmed)');
+      const mustVerifyListeners = requireListenersVerified || state.hasCredentialedSources === false;
+      if (mustVerifyListeners && state.backrunListenersVerified !== true) {
+        const missingDetail =
+          Array.isArray(state.disconnectedSources) && state.disconnectedSources.length > 0
+            ? ` (unconnected/missing: ${state.disconnectedSources.join(', ')})`
+            : '';
+        failures.push(
+          `real orderflow credentials supplied or keyless strategy active but listeners never reached metrics phase=active with all enabled sources connected${missingDetail}`,
+        );
       }
       if (state.backrunListenersActive !== true) {
         failures.push(
@@ -1161,10 +1237,9 @@ export async function verifyManualLiveRelease({
   note(`Continuation status=${continuationState.journalStatus} compatible=${continuationState.compatible} freshPrices=${continuationState.recommendedFreshPrices}`);
 
   const launcherCapabilities = detectLauncherCliCapabilities(launcherMod, profileJsonPath);
-  const enabledOptionalSources =
-    enableServo && strategy === 'backrun'
-      ? resolveSelectedOptionalOrderflowSources(strategy, { enableServo: true })
-      : [];
+  const enabledOptionalSources = resolveDefaultOptionalOrderflowSources(strategy, {
+    enableServo: enableServo ? undefined : false,
+  });
 
   // Safety check before touching --check or spawning isolated main.ts
   const activeSession = detectActiveLiveSession();
@@ -1186,6 +1261,7 @@ export async function verifyManualLiveRelease({
         strategy,
         blocks,
         enableServo,
+        enabledOptionalSources,
         continuationState,
         launcherCapabilities,
       });

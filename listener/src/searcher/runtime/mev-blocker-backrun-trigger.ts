@@ -1,4 +1,4 @@
-import { backrunMinimumNet } from "../execution/execution-core.js";
+import { backrunMinimumNet, resolveBackrunChannelConfig } from "../execution/execution-core.js";
 import { join } from "node:path";
 import { ethers } from "ethers";
 import { resolveProfitMode } from "../../shared/profit-mode.js";
@@ -103,7 +103,10 @@ export async function startMevBlockerBackrunTrigger(input: {
   const minNetProfitWei = backrunMinimumNet(env);
   const ownerAddress = input.ownerAddress.toLowerCase();
 
-  const targetBlockSpan: 1 | 2 = env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN === "1" ? 1 : 2;
+  const targetBlockSpan: 1 | 2 = resolveBackrunChannelConfig({
+    env,
+    channel: "mev-blocker",
+  }).targetBlockSpan;
   const orderflowJournalDir = input.sharedOrderflowJournal
     ? null
     : resolveOrderflowJournalDirFromContinuationDir(

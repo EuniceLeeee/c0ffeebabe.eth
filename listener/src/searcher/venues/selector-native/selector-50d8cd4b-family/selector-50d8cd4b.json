@@ -2135,11 +2135,20 @@
               "event UpdatedOevProxyBeaconWithSignedData(bytes32 indexed beaconId, address indexed proxy, bytes32 indexed updateId, int224 value, uint32 timestamp)",
               "event UpdatedOevProxyBeaconSetWithSignedData(bytes32 indexed beaconSetId, address indexed proxy, bytes32 indexed updateId, int224 value, uint32 timestamp)"
             ]
+          },
+          {
+            "kind": "invalidate-bindings",
+            "events": [
+              "event SetDapiName(bytes32 indexed dataFeedId, bytes32 indexed dapiName, address sender)"
+            ]
           }
         ],
         "ignorePoolIdCalldataSelectors": [
           "0x472c22f1"
-        ]
+        ],
+        "bindingCheck": {
+          "lookupSelector": "0x472c22f1"
+        }
       },
       {
         "address": "0x870ac11d48b15db9a138cf899d20f13f79ba00bc",

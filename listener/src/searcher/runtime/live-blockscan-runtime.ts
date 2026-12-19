@@ -266,7 +266,10 @@ import {
   resolveVerifiedTouchBindingsFromEnvOrReceipt,
   scopeLoadedTouchBindingsToEdges,
 } from "../sql-live-intake.js";
-import type { LoadedTouchBindingsTable } from "../parquet-edge-touch-bindings.js";
+import {
+  verifyDynamicTouchBindingChecks,
+  type LoadedTouchBindingsTable,
+} from "../parquet-edge-touch-bindings.js";
 import { buildSqlPoolLegResolver } from "../sql-pool-leg-resolver.js";
 import { isCapableSqlSourceTemplateLeg, isEnabledSqlExecutionLeg } from "../sql-execution-selectors.js";
 import { buildSqlEdgeLiveProducer, sqlSelectorModules } from "../sql-edge-live-producer.js";
@@ -3620,6 +3623,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       return transitioned;
     };
   }
+  const basePoolSimRejected = blockScanSimRejects.poolPredicate();
   const priceRuntime = createBlockScanPriceRuntime({
     provider,
     rpcUrl,
@@ -3673,10 +3677,29 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         }
       }
     },
-    isPoolSimRejected: blockScanSimRejects.poolPredicate(),
-    poolSimRejectVersion: () => blockScanSimRejects.poolVersion,
+    isPoolSimRejected: (edge) =>
+      basePoolSimRejected(edge) || strictRuntimeRoot.isBindingInvalidated(blockScanEdgeKey(edge)),
+    poolSimRejectVersion: () =>
+      blockScanSimRejects.poolVersion + strictRuntimeRoot.invalidatedBindingVersion(),
     startupExecutionPreflight,
   });
+  const startupDynamicChecks = sqlProducer.touchBindings?.dynamicBindingChecks;
+  if (startupDynamicChecks && startupDynamicChecks.size > 0) {
+    const checkRes = await verifyDynamicTouchBindingChecks({
+      bindingChecksByEdgeKey: startupDynamicChecks,
+      call: (to, data) => provider.call({ to, data }),
+    });
+    if (checkRes.mismatchedEdgeKeys.size > 0) {
+      strictRuntimeRoot.markDynamicBindingMismatch(checkRes.mismatchedEdgeKeys);
+      console.warn(
+        `[searcher/touch-binding-check] ${JSON.stringify({
+          checkedPairs: checkRes.checkedPairs,
+          mismatchedEdges: checkRes.mismatchedEdgeKeys.size,
+          sample: checkRes.mismatches.slice(0, 5),
+        })}`,
+      );
+    }
+  }
   const { strictSessionFor, blockScanAmountReference } = priceRuntime;
   const currentRuntimeCoordinator = priceRuntime.currentRuntimeCoordinator;
 

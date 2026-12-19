@@ -189,6 +189,7 @@ export function createExecutionCore(input: {
     SEARCHER_PUBLIC_MEMPOOL_TARGET_BLOCK_SPAN: env.SEARCHER_PUBLIC_MEMPOOL_TARGET_BLOCK_SPAN,
     SEARCHER_BACKRUN_TARGET_BLOCK_SPAN: env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN,
     SEARCHER_SERVO_TARGET_BLOCK_SPAN: env.SEARCHER_SERVO_TARGET_BLOCK_SPAN,
+    SEARCHER_MEV_SHARE_TARGET_BLOCK_SPAN: env.SEARCHER_MEV_SHARE_TARGET_BLOCK_SPAN,
   };
   let backrun: ReturnType<typeof backrunPolicy> & { readonly walletFloorWei: typeof walletFloorWei } | undefined;
   return Object.freeze({

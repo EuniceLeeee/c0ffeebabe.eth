@@ -42,6 +42,43 @@ export interface StartupContinuationState {
   readonly version: 1;
   readonly rows: readonly (readonly [string, { readonly key: string; readonly observation: StartupPrefixObservation }])[];
 }
+export interface BoundedInnerRevertDiagnostics {
+  readonly innerRevertAttributed: boolean;
+  readonly innerRevertByteLength: number | null;
+  readonly innerRevertSelector: string | null;
+  readonly innerRevertPrefix: string | null;
+}
+
+/** Bounded inner-revert diagnostics extracted from an authenticated `RuntimeHopFailed` reason. */
+export function extractBoundedInnerRevertDiagnostics(
+  failureReason: string | null | undefined,
+): BoundedInnerRevertDiagnostics {
+  if (typeof failureReason !== "string") {
+    return Object.freeze({
+      innerRevertAttributed: false,
+      innerRevertByteLength: null,
+      innerRevertSelector: null,
+      innerRevertPrefix: null,
+    });
+  }
+  const hex = (failureReason.startsWith("0x") ? failureReason : `0x${failureReason}`).toLowerCase();
+  if (!/^0x(?:[0-9a-f]{2})*$/.test(hex)) {
+    return Object.freeze({
+      innerRevertAttributed: false,
+      innerRevertByteLength: null,
+      innerRevertSelector: null,
+      innerRevertPrefix: null,
+    });
+  }
+  const byteLength = (hex.length - 2) / 2;
+  return Object.freeze({
+    innerRevertAttributed: true,
+    innerRevertByteLength: byteLength,
+    innerRevertSelector: byteLength >= 4 ? hex.slice(0, 10) : null,
+    innerRevertPrefix: hex.slice(0, 138),
+  });
+}
+
 const digest = (value: unknown) => fastKeccak256Utf8(JSON.stringify(value));
 const sourcePolicyKey = (source: CanonicalSource, maxInputPathHops: number) =>
   `${source.number}:${source.hash.toLowerCase()}:${source.generation}:${maxInputPathHops}`;
@@ -309,8 +346,11 @@ export function createBlockScanStartupExecutionPreflight(input: {
         simulationMs: result.simulationMs, nodeQueueMs: result.nodeQueueMs,
         revertReasonHash: result.failure ? fastKeccak256Hex(result.failure.reason) : null,
         revertDataHash: result.kind === "revert" ? fastKeccak256Hex(result.returnData) : null,
-        // Diagnostics only: selector + first word of revert data (custom error / Error(string) head).
-        revertDataPrefix: result.kind === "revert" ? String(result.returnData).slice(0, 138) : null });
+        // Diagnostics only: outer selector/head + bounded authenticated inner revert reason.
+        revertDataPrefix: result.kind === "revert" ? String(result.returnData).slice(0, 138) : null,
+        ...(result.kind === "revert"
+          ? extractBoundedInnerRevertDiagnostics(result.failure?.reason)
+          : {}) });
       issued.set(edgeId, { requestKey, sourceKey: sourcePolicyKey(source, maxInputPathHops),
         key: rows && issuedKey(source, maxInputPathHops, rows), observation, result: priced });
       if (process.env.SEARCHER_VERBOSE_QUOTE_LOGS === "1") {
@@ -543,8 +583,11 @@ export function createBlockScanStartupExecutionPreflight(input: {
                   simulationMs: result.simulationMs, nodeQueueMs: result.nodeQueueMs,
                   revertReasonHash: result.failure ? fastKeccak256Hex(result.failure.reason) : null,
                   revertDataHash: result.kind === "revert" ? fastKeccak256Hex(result.returnData) : null,
-        // Diagnostics only: selector + first word of revert data (custom error / Error(string) head).
-        revertDataPrefix: result.kind === "revert" ? String(result.returnData).slice(0, 138) : null });
+        // Diagnostics only: outer selector/head + bounded authenticated inner revert reason.
+        revertDataPrefix: result.kind === "revert" ? String(result.returnData).slice(0, 138) : null,
+        ...(result.kind === "revert"
+          ? extractBoundedInnerRevertDiagnostics(result.failure?.reason)
+          : {}) });
                 reusable.set(row.edgeId, Object.freeze({ key: continuationKey(rows), observation }));
                 changes.set(row.edgeId, reusable.get(row.edgeId)!);
                 verifiedThisRun.push(observation);

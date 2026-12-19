@@ -42,6 +42,7 @@ import {
 } from "../simulator/state-diff-override.js";
 import { BuilderBundleExecutor } from "../execution/builder-bundle-channel.js";
 import { MevBlockerExecutor } from "../execution/mev-blocker-channel.js";
+import { MevShareExecutor } from "../execution/mev-share-channel.js";
 import { ServoExecutor } from "../execution/servo-channel.js";
 import { DEFAULT_MEV_BLOCKER_WS_URL } from "../orderflow/mev-blocker-source.js";
 import { DEFAULT_SERVO_WS_URL } from "../orderflow/servo-source.js";
@@ -1768,7 +1769,7 @@ export function pendingTxFromRpc(
  */
 export type ReplayDryRunBackrunChannelKind = Extract<
   BackrunChannelKind,
-  "builder" | "public-mempool" | "mev-blocker" | "servo"
+  "builder" | "public-mempool" | "mev-blocker" | "servo" | "mev-share"
 >;
 
 export interface ReplayDryRunBackrunChannelHandle {
@@ -1807,6 +1808,7 @@ export function createReplayDryRunBackrunChannel(input: {
     readonly targetBlockSpan?: 1 | 2;
   };
   readonly shadowLogPath: string;
+  readonly executorAddress?: string;
   readonly resolveEdgeForStandingGuard: (edgeId: string) => StandingGuardEdge | undefined;
   readonly onLog?: (level: "info" | "warn" | "error", msg: string) => void;
 }): ReplayDryRunBackrunChannelHandle {
@@ -1875,6 +1877,40 @@ export function createReplayDryRunBackrunChannel(input: {
           });
         }
         return { ...res, channel: "mev-blocker" };
+      },
+    });
+  }
+
+  if (input.channel === "mev-share") {
+    const executor = new MevShareExecutor({
+      dryRun: true,
+      allowLiveSubmission: false,
+      targetBlockSpan: config.targetBlockSpan,
+      minNetProfitWei: config.minNetProfitWei,
+      shadowLogPath: input.shadowLogPath,
+      ...(input.executorAddress ? { executorAddress: input.executorAddress } : {}),
+      resolveEdgeForStandingGuard: input.resolveEdgeForStandingGuard,
+      onLog: input.onLog,
+    });
+    return Object.freeze({
+      config,
+      dryRunBundles: recordedDryRunBundles,
+      submitWave: async (
+        wave: BackrunEvaluatedWave,
+        _victimRawSignedTx?: string,
+        victimTxHashes?: readonly string[],
+      ) => {
+        const res = await executor.submitEvaluatedWave(wave, victimTxHashes);
+        if (res.accepted) {
+          recordedDryRunBundles.push({
+            ...res,
+            channel: "mev-share",
+            mode: "dry-run",
+            accepted: true,
+            expectedNetProfitWei: wave.expectedNetProfitWei.toString(),
+          });
+        }
+        return { ...res, channel: "mev-share" };
       },
     });
   }

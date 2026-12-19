@@ -10,13 +10,16 @@ import type { BuilderEvidence } from "../../shared/builder-observations.js";
 import {
   assertMevShareSseEndpointAllowed,
   decodeMevShareLogsToStateDiff,
+  discoverMevShareFramesFile,
   LIVE_MEV_SHARE_FRAMES_SCHEMA,
   LiveMevShareFrameRecorder,
   MevShareSseCollector,
+  resolveRecordedMevShareHintForReplay,
   UNIV3_SWAP_TOPIC0,
   UNIV4_POOL_MANAGER_ADDRESS,
   UNIV4_SWAP_TOPIC0,
 } from "../orderflow/mev-share-source.js";
+import { createReplayDryRunBackrunChannel } from "../runtime/backrun-victim-runtime.js";
 import {
   assertMevShareRelayEndpointAllowed,
   encodeMevShareWireReplacementUuid,
@@ -508,4 +511,118 @@ test("parseBackrunTriggerConfig and routeBackrunWaveBySource support mev-share",
     },
   });
   assert.equal(routedHash, "0x" + "77".repeat(32));
+});
+
+test("resolveRecordedMevShareHintForReplay enforces (targetBlock, parentBlockHash, hintHash) alignment and createReplayDryRunBackrunChannel supports mev-share", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "mev-share-replay-unit-"));
+  try {
+    const logsDir = join(tmp, "logs");
+    const framesPath = join(logsDir, "mev-share-frames.jsonl");
+    const hash = "0x" + "ab".repeat(32);
+    const parentGood = "0x" + "12".repeat(32);
+    const parentFork = "0x" + "34".repeat(32);
+    const pool = "0x" + "ca".repeat(20);
+    const logs = [
+      {
+        address: pool,
+        topics: [UNIV3_SWAP_TOPIC0, "0x" + "01".repeat(32), "0x" + "02".repeat(32)],
+        data: abi.encode(
+          ["int256", "int256", "uint160", "uint128", "int24"],
+          [-1000n, 2000n, 2n ** 96n, 1_100_000n, 0n],
+        ),
+      },
+    ];
+    const rec = new LiveMevShareFrameRecorder({ filePath: framesPath });
+    assert.equal(
+      rec.recordFrame({
+        targetBlock: 26640810,
+        parentBlockHash: parentGood,
+        event: { hash, logs, txs: [], receivedAtMs: 1100 },
+        triggeredEdgeIds: ["edge:v3"],
+      }),
+      true,
+    );
+
+    assert.equal(discoverMevShareFramesFile([tmp]), framesPath);
+
+    const matched = resolveRecordedMevShareHintForReplay({
+      candidatePaths: [tmp],
+      targetBlock: 26640810,
+      expectedParentBlockHash: parentGood,
+      hintHash: hash,
+    });
+    assert.equal(matched.status, "MATCHED");
+    assert.equal(matched.frame?.hash, hash);
+    assert.equal(decodeMevShareLogsToStateDiff(matched.frame!.logs, []).slotCount, 2);
+
+    const forkMismatch = resolveRecordedMevShareHintForReplay({
+      framesFilePath: framesPath,
+      targetBlock: 26640810,
+      expectedParentBlockHash: parentFork,
+      hintHash: hash,
+    });
+    assert.equal(forkMismatch.status, "FRAME_MISMATCH");
+    assert.equal(forkMismatch.frame, null);
+
+    const missing = resolveRecordedMevShareHintForReplay({
+      candidatePaths: [join(tmp, "empty-dir")],
+      targetBlock: 26640810,
+      expectedParentBlockHash: parentGood,
+      hintHash: hash,
+    });
+    assert.equal(missing.status, "MISSING_FRAME");
+    assert.equal(missing.frame, null);
+
+    const shadowPath = join(tmp, "mev-share-dryrun.jsonl");
+    const wave: BackrunEvaluatedWave = {
+      wave: 1,
+      expectedNetProfitWei: 555n,
+      expectedGrossProfitWeth: 100_000_000_000_555n,
+      expectedBaseGasCostWei: 50_000_000_000_000n,
+      targetBlock: 26640810,
+      victimTxHash: hash,
+      victimSource: "mev-share",
+      replacementUuid: "replay-unit-555",
+      amountInWeth: 10_000_000_000_000_000n,
+      coinbaseBidWei: 50_000_000_000_000n,
+      gasUsed: 50_000n,
+      calldata: "0x1234",
+      executeCalldataHex: "0x1234",
+      sweepCalldataHex: "0x1234",
+      nextBaseFeePerGas: 1_000_000_000n,
+      bribeMode: "coinbase-transfer",
+      edgeIds: ["edge:v3"],
+      evalMs: 5,
+    };
+
+    const chAccept = createReplayDryRunBackrunChannel({
+      channel: "mev-share",
+      env: { SEARCHER_BACKRUN_MIN_NET_WEI: "555" },
+      replayMode: "production",
+      shadowLogPath: shadowPath,
+      executorAddress: "0x" + "96".repeat(20),
+      resolveEdgeForStandingGuard: () => ({ leavesStandingPosition: false, slotKind: "swap" }),
+    });
+    const resAccept = await chAccept.submitWave(wave, undefined, [hash]);
+    assert.equal(resAccept.mode, "dry-run");
+    assert.equal(resAccept.accepted, true);
+    assert.equal(resAccept.channel, "mev-share");
+    assert.equal(chAccept.dryRunBundles.length, 1);
+
+    const chReject = createReplayDryRunBackrunChannel({
+      channel: "mev-share",
+      env: { SEARCHER_BACKRUN_MIN_NET_WEI: "556" },
+      replayMode: "production",
+      shadowLogPath: shadowPath,
+      executorAddress: "0x" + "96".repeat(20),
+      resolveEdgeForStandingGuard: () => ({ leavesStandingPosition: false, slotKind: "swap" }),
+    });
+    const resReject = await chReject.submitWave(wave, undefined, [hash]);
+    assert.equal(resReject.mode, "dry-run");
+    assert.equal(resReject.accepted, false);
+    assert.equal(resReject.rejectedReason, "net_profit_below_min_threshold");
+    assert.equal(chReject.dryRunBundles.length, 0);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

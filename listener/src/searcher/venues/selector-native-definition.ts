@@ -219,7 +219,16 @@ export type DeclarativeLogScopeRule =
       readonly kind: "ignore";
       readonly events?: readonly string[];
       readonly topics?: readonly string[];
+    }
+  | {
+      readonly kind: "invalidate-bindings";
+      readonly events?: readonly string[];
+      readonly topics?: readonly string[];
     };
+
+export interface DeclarativeLogScopeBindingCheck {
+  readonly lookupSelector: string;
+}
 
 export interface DeclarativeLogScopeContract {
   readonly address: string;
@@ -228,6 +237,7 @@ export interface DeclarativeLogScopeContract {
   readonly settlementBalanceOnly?: boolean;
   readonly unknownTopicBehavior?: "fail-closed" | "ignore";
   readonly ignorePoolIdCalldataSelectors?: readonly string[];
+  readonly bindingCheck?: DeclarativeLogScopeBindingCheck;
   readonly rules?: readonly DeclarativeLogScopeRule[];
 }
 
@@ -322,6 +332,48 @@ export interface DeclarativeClaimPrecursorFixture {
   readonly logs: readonly DeclarativeClaimPrecursorFixtureLog[];
 }
 
+export interface SelectorTraceProbeAddressBitmask {
+  readonly expr: string;
+  readonly lowBits: number;
+  readonly mask: string;
+}
+
+export interface SelectorTraceProbeMaxEdgesPerKey {
+  readonly expr: string;
+  readonly max: number;
+}
+
+export interface SelectorTraceProbeWhen {
+  readonly poolAddressEquals?: string;
+  readonly addressBitmask?: SelectorTraceProbeAddressBitmask;
+  readonly maxEdgesPerKey?: SelectorTraceProbeMaxEdgesPerKey;
+}
+
+export interface SelectorTraceProbeStateOverride {
+  readonly address: string;
+  readonly code?: string;
+  readonly balance?: string;
+}
+
+export interface SelectorTraceProbeCallSpec {
+  readonly call: string;
+  readonly args: readonly unknown[];
+}
+
+export interface SelectorTraceTouchProbe {
+  readonly id: string;
+  readonly when?: SelectorTraceProbeWhen;
+  readonly to: string;
+  readonly from?: string;
+  readonly gas?: string;
+  readonly stateOverrides?: readonly SelectorTraceProbeStateOverride[];
+  readonly calls: readonly SelectorTraceProbeCallSpec[];
+  readonly stopOnFirstHit?: boolean;
+  readonly maxDiscoveredTargets?: number;
+  readonly includeTargetInTouches?: boolean;
+  readonly excludeAddresses?: readonly string[];
+}
+
 export interface SelectorTouchedScopesDeclaration {
   readonly format: "selector-touched/v1";
   readonly statelessRouters?: readonly string[];
@@ -331,6 +383,7 @@ export interface SelectorTouchedScopesDeclaration {
   readonly innerSubtreeMatch?: SelectorTouchedInnerSubtreeMatch;
   readonly externalCallFilters?: SelectorTouchedExternalCallFilters;
   readonly precursorFixtures?: readonly DeclarativeClaimPrecursorFixture[];
+  readonly traceProbes?: readonly SelectorTraceTouchProbe[];
 }
 
 export interface SelectorOracleTouchDeclaration {
@@ -499,6 +552,7 @@ export function validateDeclarativeLogScopeRule(value: unknown): asserts value i
       return;
     case "all-assets":
     case "ignore":
+    case "invalidate-bindings":
       shape(r, ["kind"], ["events", "topics"], `log scope ${r.kind}`);
       validateEventAndTopicRefs(r, `log scope ${r.kind}`);
       return;
@@ -515,7 +569,7 @@ export function validateDeclarativeLogScopeContract(value: unknown): asserts val
   shape(
     value,
     ["address", "scopeKind"],
-    ["idFormat", "settlementBalanceOnly", "unknownTopicBehavior", "ignorePoolIdCalldataSelectors", "rules"],
+    ["idFormat", "settlementBalanceOnly", "unknownTopicBehavior", "ignorePoolIdCalldataSelectors", "bindingCheck", "rules"],
     "declarative log scope contract",
   );
   const c = value as Record<string, any>;
@@ -541,6 +595,12 @@ export function validateDeclarativeLogScopeContract(value: unknown): asserts val
       c.ignorePoolIdCalldataSelectors.some((s: unknown) => typeof s !== "string" || !/^0x[0-9a-fA-F]{8}$/.test(s))
     ) {
       throw new Error("invalid declarative log scope ignorePoolIdCalldataSelectors");
+    }
+  }
+  if (c.bindingCheck !== undefined) {
+    shape(c.bindingCheck, ["lookupSelector"], [], "declarative log scope bindingCheck");
+    if (typeof c.bindingCheck.lookupSelector !== "string" || !/^0x[0-9a-fA-F]{8}$/.test(c.bindingCheck.lookupSelector)) {
+      throw new Error("invalid declarative log scope bindingCheck.lookupSelector");
     }
   }
   if (c.rules !== undefined) {
@@ -822,6 +882,134 @@ function validatePrecursorFixtures(value: unknown): void {
   }
 }
 
+const TRACE_PROBE_REF_RE = /^(?:\$pool|\$tokenIn|\$tokenOut|\$hookData|\$weth|\$to|\$descriptor\.[a-zA-Z0-9_.-]+)$/;
+
+function validateTraceProbeAddressExpr(val: unknown, label: string): void {
+  if (typeof val !== "string" || val.length === 0 || val.length > 128) {
+    throw new Error(`invalid ${label}`);
+  }
+  if (TRACE_PROBE_REF_RE.test(val)) return;
+  if (/^0x[0-9a-fA-F]{40}$/.test(val) && getAddress(val) !== ZeroAddress) return;
+  throw new Error(`invalid ${label}: ${val}`);
+}
+
+function validateTraceProbeArg(val: unknown, depth: number, label: string): void {
+  if (depth > 4) throw new Error(`${label} exceeds max nesting depth`);
+  if (typeof val === "boolean") return;
+  if (typeof val === "number") {
+    if (!Number.isSafeInteger(val)) throw new Error(`invalid numeric ${label}`);
+    return;
+  }
+  if (typeof val === "string") {
+    if (val.length > 256) throw new Error(`${label} string too long`);
+    return;
+  }
+  if (Array.isArray(val)) {
+    if (val.length > 32) throw new Error(`${label} tuple/array too long`);
+    for (const item of val) validateTraceProbeArg(item, depth + 1, label);
+    return;
+  }
+  throw new Error(`unsupported ${label} type`);
+}
+
+function validateTraceProbes(value: unknown): void {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 8) {
+    throw new Error("invalid touched traceProbes");
+  }
+  const seenIds = new Set<string>();
+  for (const item of value) {
+    shape(
+      item,
+      ["id", "to", "calls"],
+      ["when", "from", "gas", "stateOverrides", "stopOnFirstHit", "maxDiscoveredTargets", "includeTargetInTouches", "excludeAddresses"],
+      "touched traceProbe",
+    );
+    const p = item as Record<string, any>;
+    if (typeof p.id !== "string" || !/^[a-z][a-z0-9-]{0,79}$/.test(p.id) || seenIds.has(p.id)) {
+      throw new Error("invalid or duplicate traceProbe id");
+    }
+    seenIds.add(p.id);
+    validateTraceProbeAddressExpr(p.to, "traceProbe.to");
+    if (p.from !== undefined) validateTraceProbeAddressExpr(p.from, "traceProbe.from");
+    if (p.gas !== undefined && (typeof p.gas !== "string" || !/^0x[0-9a-fA-F]{1,16}$/.test(p.gas))) {
+      throw new Error("invalid traceProbe.gas");
+    }
+    if (p.stopOnFirstHit !== undefined && typeof p.stopOnFirstHit !== "boolean") {
+      throw new Error("invalid traceProbe.stopOnFirstHit");
+    }
+    if (p.includeTargetInTouches !== undefined && typeof p.includeTargetInTouches !== "boolean") {
+      throw new Error("invalid traceProbe.includeTargetInTouches");
+    }
+    if (
+      p.maxDiscoveredTargets !== undefined &&
+      (!Number.isSafeInteger(p.maxDiscoveredTargets) || p.maxDiscoveredTargets < 1 || p.maxDiscoveredTargets > 64)
+    ) {
+      throw new Error("invalid traceProbe.maxDiscoveredTargets");
+    }
+    if (p.when !== undefined) {
+      shape(p.when, [], ["poolAddressEquals", "addressBitmask", "maxEdgesPerKey"], "traceProbe.when");
+      const w = p.when as Record<string, any>;
+      if (w.poolAddressEquals !== undefined) {
+        if (typeof w.poolAddressEquals !== "string" || getAddress(w.poolAddressEquals) === ZeroAddress) {
+          throw new Error("invalid traceProbe.when.poolAddressEquals");
+        }
+      }
+      if (w.addressBitmask !== undefined) {
+        shape(w.addressBitmask, ["expr", "lowBits", "mask"], [], "traceProbe.when.addressBitmask");
+        validateTraceProbeAddressExpr(w.addressBitmask.expr, "traceProbe.when.addressBitmask.expr");
+        if (!Number.isSafeInteger(w.addressBitmask.lowBits) || w.addressBitmask.lowBits < 1 || w.addressBitmask.lowBits > 160) {
+          throw new Error("invalid traceProbe.when.addressBitmask.lowBits");
+        }
+        if (typeof w.addressBitmask.mask !== "string" || !/^0x[0-9a-fA-F]{1,40}$/.test(w.addressBitmask.mask)) {
+          throw new Error("invalid traceProbe.when.addressBitmask.mask");
+        }
+      }
+      if (w.maxEdgesPerKey !== undefined) {
+        shape(w.maxEdgesPerKey, ["expr", "max"], [], "traceProbe.when.maxEdgesPerKey");
+        validateTraceProbeAddressExpr(w.maxEdgesPerKey.expr, "traceProbe.when.maxEdgesPerKey.expr");
+        if (!Number.isSafeInteger(w.maxEdgesPerKey.max) || w.maxEdgesPerKey.max < 1 || w.maxEdgesPerKey.max > 1024) {
+          throw new Error("invalid traceProbe.when.maxEdgesPerKey.max");
+        }
+      }
+    }
+    if (p.stateOverrides !== undefined) {
+      if (!Array.isArray(p.stateOverrides) || p.stateOverrides.length === 0 || p.stateOverrides.length > 8) {
+        throw new Error("invalid traceProbe.stateOverrides");
+      }
+      for (const ov of p.stateOverrides) {
+        shape(ov, ["address"], ["code", "balance"], "traceProbe.stateOverride");
+        validateTraceProbeAddressExpr(ov.address, "traceProbe.stateOverride.address");
+        if (ov.code === undefined && ov.balance === undefined) {
+          throw new Error("traceProbe.stateOverride requires code or balance");
+        }
+        if (ov.code !== undefined && (typeof ov.code !== "string" || !/^0x(?:[0-9a-fA-F]{2})+$/.test(ov.code) || ov.code.length > 4098)) {
+          throw new Error("invalid traceProbe.stateOverride.code");
+        }
+        if (ov.balance !== undefined && (typeof ov.balance !== "string" || !/^0x[0-9a-fA-F]{1,64}$/.test(ov.balance))) {
+          throw new Error("invalid traceProbe.stateOverride.balance");
+        }
+      }
+    }
+    if (!Array.isArray(p.calls) || p.calls.length === 0 || p.calls.length > 4) {
+      throw new Error("invalid traceProbe.calls");
+    }
+    for (const c of p.calls) {
+      shape(c, ["call", "args"], [], "traceProbe.call");
+      const fn = FunctionFragment.from(String(c.call));
+      if (!Array.isArray(c.args) || c.args.length !== fn.inputs.length) {
+        throw new Error("traceProbe.call args length differs from ABI");
+      }
+      for (const a of c.args) validateTraceProbeArg(a, 0, "traceProbe.call.arg");
+    }
+    if (p.excludeAddresses !== undefined) {
+      if (!Array.isArray(p.excludeAddresses) || p.excludeAddresses.length > 16) {
+        throw new Error("invalid traceProbe.excludeAddresses");
+      }
+      for (const ex of p.excludeAddresses) validateTraceProbeAddressExpr(ex, "traceProbe.excludeAddresses");
+    }
+  }
+}
+
 export function validateSelectorTouchedScopes(value: unknown): asserts value is SelectorTouchedScopesDeclaration {
   shape(
     value,
@@ -834,6 +1022,7 @@ export function validateSelectorTouchedScopes(value: unknown): asserts value is 
       "innerSubtreeMatch",
       "externalCallFilters",
       "precursorFixtures",
+      "traceProbes",
     ],
     "selector touched scopes declaration",
   );
@@ -871,6 +1060,7 @@ export function validateSelectorTouchedScopes(value: unknown): asserts value is 
   if (d.innerSubtreeMatch !== undefined) validateInnerSubtreeMatch(d.innerSubtreeMatch);
   if (d.externalCallFilters !== undefined) validateExternalCallFilters(d.externalCallFilters);
   if (d.precursorFixtures !== undefined) validatePrecursorFixtures(d.precursorFixtures);
+  if (d.traceProbes !== undefined) validateTraceProbes(d.traceProbes);
   const hasAny =
     (d.logScopes?.length ?? 0) > 0 ||
     (d.statelessRouters?.length ?? 0) > 0 ||
@@ -878,7 +1068,8 @@ export function validateSelectorTouchedScopes(value: unknown): asserts value is 
     d.directActivity !== undefined ||
     d.innerSubtreeMatch !== undefined ||
     d.externalCallFilters !== undefined ||
-    (d.precursorFixtures?.length ?? 0) > 0;
+    (d.precursorFixtures?.length ?? 0) > 0 ||
+    (d.traceProbes?.length ?? 0) > 0;
   if (!hasAny) {
     throw new Error("selector touchedScopes must declare at least one touch scope, activity, filter, or fixture");
   }

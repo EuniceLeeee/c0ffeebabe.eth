@@ -91,6 +91,15 @@ export function scopeLoadedTouchBindingsToEdges(
   for (const [key, keys] of table.sqlExtraResourceKeys) {
     if (allowedEdgeIds.has(key)) sqlExtraResourceKeys.set(key, keys);
   }
+  const dynamicBindingChecks = new Map<
+    string,
+    readonly import("./parquet-edge-touch-bindings.js").DynamicTouchBindingCheck[]
+  >();
+  if (table.dynamicBindingChecks) {
+    for (const [key, checks] of table.dynamicBindingChecks) {
+      if (allowedEdgeIds.has(key)) dynamicBindingChecks.set(key, checks);
+    }
+  }
   return {
     header: table.header,
     sha256: table.sha256,
@@ -98,6 +107,7 @@ export function scopeLoadedTouchBindingsToEdges(
     quarantinedEdgeKeys,
     sqlExtraPoolTouches,
     sqlExtraResourceKeys,
+    dynamicBindingChecks,
   };
 }
 

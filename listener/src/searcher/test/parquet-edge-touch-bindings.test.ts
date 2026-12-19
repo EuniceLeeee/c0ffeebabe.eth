@@ -356,6 +356,42 @@ COPY (
     // Verify 0-whitelist callback pruning on UniV3: UNRELATED_POOL must NOT be bound!
     assert.equal(preOut.loaded.sqlExtraPoolTouches.has("edge-univ3"), false);
 
+    // Unified traceProbes output must flow through externalTargets -> scope resolution -> formal Touch table
+    // writer and be read back by the production reader (loadVerifiedTouchBindingsTableSync).
+    const famOut = await extractParquetTouchBindingsAndFacts({
+      storeUri: storeDir,
+      edges: allEdges,
+      sourceEdgesSha256: sourceSha,
+      touchBindingsDir: path.join(path.dirname(touchDir), "touch-family-resolved"),
+      definitions: defs,
+      poolLogScopes: preFixScopes,
+      localCacheDir: cacheDir,
+      traceProbeCallsByEdge: new Map([
+        [
+          "edge-univ3",
+          [
+            Object.freeze({
+              target: BASE_POOL,
+              kind: "call" as const,
+              sel: "0x128acb08",
+              inputHead: "0x128acb08",
+              sender: UNIV3_POOL,
+              fromProbe: true,
+            }),
+          ],
+        ],
+      ]),
+    });
+    assert.ok(
+      (famOut.loaded.sqlExtraPoolTouches.get("edge-univ3") ?? []).some((t) => t.poolAddress === BASE_POOL),
+      "traceProbe dependency must pass through Parquet facts and appear in the production-read Touch table",
+    );
+    assert.equal(
+      (famOut.loaded.sqlExtraPoolTouches.get("edge-meta") ?? []).some((t) => t.poolAddress === UNIV3_POOL),
+      false,
+      "traceProbe dependency must stay on its own edge",
+    );
+
     const preVaultSets = deriveKnownScopedVaultSets({
       definitions: defs,
       poolLogScopes: preFixScopes,

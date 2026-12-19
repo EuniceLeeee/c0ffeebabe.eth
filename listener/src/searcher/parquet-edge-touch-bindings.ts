@@ -21,6 +21,7 @@ import {
 import { EXT_ADDR_TABLE_PLACEHOLDER, WITNESS_TX_TABLE_PLACEHOLDER } from "./parquet-trace-worker.mjs";
 import type { BlockTouchedObservation } from "./blockscan-touched-state.js";
 import {
+  POOL_LOG_SCOPE_INVALIDATE_BINDINGS,
   canonicalPhysicalPoolId,
   isNonPriceErc20EmitterLog,
   isNonRateChangeVaultEmitterLog,
@@ -30,6 +31,11 @@ import {
   type PoolActivityRule,
   type PoolLogScopes,
 } from "./pool-leg-refresh.js";
+import {
+  isEvmPrecompileAddress,
+  resolveVerifiedOfflineOracleTouchFacts,
+  resolveVerifiedOfflineTraceProbeCalls,
+} from "./sql-oracle-touch-dependencies.js";
 import {
   buildSqlPoolLegResolverFromActivity,
   resolveFamilyPoolLogScopesMap,
@@ -142,6 +148,8 @@ export interface ExtractedExternalCall {
   readonly sel: string;
   readonly inputHead: string;
   readonly sender: string;
+  /** True when observed from an offline declarative `traceProbes` call rather than a Parquet tx witness. */
+  readonly fromProbe?: boolean;
 }
 
 export interface ExtractedSubtreeRecord {
@@ -221,6 +229,8 @@ export interface EdgeGroundTruthRefreshFact {
    * Touch (V3 B1): never borrowed, always reported as Rule 4.2 and quarantined.
    */
   readonly undeclaredSharedScopeTargets?: readonly string[];
+  /** A family-owned offline resolver could not verify this edge's dependencies (no evidence). */
+  readonly familyResolverUnverified?: true;
 }
 
 /** Families whose own touched.json declares `addr` as a scoped singleton / asset vault (hint only). */
@@ -247,8 +257,21 @@ export interface TouchBindingsTableHeader {
   readonly rowCount: number;
   readonly boundEdgeCount: number;
   readonly quarantinedEdgeCount?: number;
+  readonly probeOutageEdgeCount?: number;
   readonly totalExtraTouches: number;
   readonly totalExtraResourceKeys: number;
+}
+
+export interface DynamicTouchBindingCheck {
+  readonly contract: string;
+  readonly calldata: string;
+  readonly expectedWord: string;
+}
+
+export interface SerializedDynamicBindingCheck {
+  readonly a: string; // contract
+  readonly d: string; // lookup calldata
+  readonly e: string; // expected 32-byte word
 }
 
 export interface SerializedTouchEntry {
@@ -265,6 +288,7 @@ export interface SerializedEdgeTouchBindingRow {
   readonly t?: readonly SerializedTouchEntry[]; // sqlExtraPoolTouches
   readonly r?: readonly string[]; // extra stateResourceKeys (CALL-only liquidity pools/vaults)
   readonly q?: boolean; // quarantined due to untrackable silent external state
+  readonly bc?: readonly SerializedDynamicBindingCheck[]; // startup/resume binding consistency checks
 }
 
 export interface LoadedTouchBindingsTable {
@@ -274,6 +298,94 @@ export interface LoadedTouchBindingsTable {
   readonly quarantinedEdgeKeys: ReadonlySet<string>;
   readonly sqlExtraPoolTouches: ReadonlyMap<string, readonly SqlExtraPoolTouch[]>;
   readonly sqlExtraResourceKeys: ReadonlyMap<string, readonly string[]>;
+  readonly dynamicBindingChecks?: ReadonlyMap<string, readonly DynamicTouchBindingCheck[]>;
+}
+
+/**
+ * Startup/resume-only dynamic binding consistency checker for immutable Live indices.
+ * Executes at most 1 `eth_call` per unique `(contract, calldata)` pair; zero per-block RPC.
+ * Any edge whose dynamic mapping no longer matches its accepted `expectedWord` (or fails)
+ * is returned in `mismatchedEdgeKeys` so Live disables it until the next Unified Acceptance.
+ */
+export async function verifyDynamicTouchBindingChecks(input: {
+  readonly bindingChecksByEdgeKey: ReadonlyMap<string, readonly DynamicTouchBindingCheck[]>;
+  readonly call: (to: string, data: string) => Promise<string>;
+  readonly concurrency?: number;
+}): Promise<{
+  readonly mismatchedEdgeKeys: ReadonlySet<string>;
+  readonly checkedPairs: number;
+  readonly mismatches: readonly {
+    readonly edgeKey: string;
+    readonly contract: string;
+    readonly calldata: string;
+    readonly expectedWord: string;
+    readonly actualWord: string | null;
+  }[];
+}> {
+  const uniquePairs = new Map<string, { readonly contract: string; readonly calldata: string }>();
+  for (const checks of input.bindingChecksByEdgeKey.values()) {
+    for (const c of checks) {
+      const key = `${c.contract.toLowerCase()}|${c.calldata.toLowerCase()}`;
+      if (!uniquePairs.has(key)) {
+        uniquePairs.set(key, { contract: c.contract.toLowerCase(), calldata: c.calldata.toLowerCase() });
+      }
+    }
+  }
+  if (uniquePairs.size === 0) {
+    return { mismatchedEdgeKeys: new Set(), checkedPairs: 0, mismatches: [] };
+  }
+  const pairList = [...uniquePairs.entries()];
+  const actualByPair = new Map<string, string | null>();
+  const workersCount = Math.max(1, Math.min(input.concurrency ?? 8, pairList.length));
+  let cursor = 0;
+  await Promise.all(
+    Array.from({ length: workersCount }, async () => {
+      for (;;) {
+        const idx = cursor++;
+        if (idx >= pairList.length) return;
+        const [pairKey, pair] = pairList[idx]!;
+        try {
+          const raw = await input.call(pair.contract, pair.calldata);
+          if (typeof raw === "string" && /^0x[0-9a-f]{64,}$/i.test(raw)) {
+            actualByPair.set(pairKey, raw.slice(0, 66).toLowerCase());
+          } else {
+            actualByPair.set(pairKey, null);
+          }
+        } catch {
+          actualByPair.set(pairKey, null);
+        }
+      }
+    }),
+  );
+  const mismatchedEdgeKeys = new Set<string>();
+  const mismatches: Array<{
+    readonly edgeKey: string;
+    readonly contract: string;
+    readonly calldata: string;
+    readonly expectedWord: string;
+    readonly actualWord: string | null;
+  }> = [];
+  for (const [edgeKey, checks] of input.bindingChecksByEdgeKey.entries()) {
+    for (const c of checks) {
+      const pairKey = `${c.contract.toLowerCase()}|${c.calldata.toLowerCase()}`;
+      const actualWord = actualByPair.get(pairKey) ?? null;
+      if (actualWord !== c.expectedWord.toLowerCase()) {
+        mismatchedEdgeKeys.add(edgeKey);
+        mismatches.push({
+          edgeKey,
+          contract: c.contract.toLowerCase(),
+          calldata: c.calldata.toLowerCase(),
+          expectedWord: c.expectedWord.toLowerCase(),
+          actualWord,
+        });
+      }
+    }
+  }
+  return {
+    mismatchedEdgeKeys,
+    checkedPairs: uniquePairs.size,
+    mismatches,
+  };
 }
 
 export interface ParquetTouchBindingExtractionOutput {
@@ -504,7 +616,9 @@ function extractCandidatePoolIdsFromCalldata(
   familyScope: CompiledFamilyTouchedScope | null,
 ): Set<string> {
   const out = new Set<string>();
-  if (edge.poolId !== null) {
+  const targetLower = call.target.toLowerCase();
+  // Never project the primary edge's poolId onto a different external singleton contract.
+  if (edge.poolId !== null && targetLower === edge.poolAddress.toLowerCase()) {
     const canon = canonicalPhysicalPoolId(edge.poolId);
     if (canon) out.add(canon.toLowerCase());
   }
@@ -527,15 +641,15 @@ function extractCandidatePoolIdsFromCalldata(
   }
   const scopeReg = familyScope ?? productionLogScopeRegistry();
   // Pair-scoped liquidity singletons keyed by (sender, token)
-  if (scopeReg.pairScopedSingletons.has(call.target.toLowerCase())) {
+  if (call.fromProbe !== true && scopeReg.pairScopedSingletons.has(targetLower)) {
     if (isNonZeroAddress(call.sender)) out.add(padAssetPoolId(call.sender));
     for (const tok of [edge.tokenIn, edge.tokenOut]) {
       const normalized = /^0x0{40}$/i.test(tok) ? "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" : tok.toLowerCase();
       if (isNonZeroAddress(normalized)) out.add(padAssetPoolId(normalized));
     }
   }
-  // Per-pool / per-vault controllers keyed by `padAssetPoolId(poolOrVaultAddress)`
-  if (scopeReg.addressWordSingletons.has(call.target.toLowerCase())) {
+  // Per-pool / per-vault controllers keyed by `padAssetPoolId(poolOrVaultAddress)` (witness-only, never fabricated for probe-only calls)
+  if (call.fromProbe !== true && scopeReg.addressWordSingletons.has(targetLower)) {
     if (isNonZeroAddress(edge.poolAddress)) out.add(padAssetPoolId(edge.poolAddress));
     if (isNonZeroAddress(call.sender)) out.add(padAssetPoolId(call.sender));
   }
@@ -701,6 +815,7 @@ export function deriveKnownScopedVaultSets(options: {
 export function resolveEdgeGroundTruthFromSubtrees(input: {
   readonly edge: SqlPriceEdge;
   readonly subtrees: readonly ExtractedSubtreeRecord[];
+  readonly probeExternalCalls?: readonly ExtractedExternalCall[];
   readonly siblingPoolLogs?: readonly WitnessLogSample[];
   readonly externalContractFacts: ReadonlyMap<string, ExternalContractLogFact>;
   readonly leafWriteFacts: ReadonlyMap<string, ZeroLogLeafWriteFact>;
@@ -713,6 +828,7 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
 }): {
   readonly touches: readonly SqlExtraPoolTouch[];
   readonly resourceKeys: readonly string[];
+  readonly bindingChecks: readonly DynamicTouchBindingCheck[];
   readonly fact: EdgeGroundTruthRefreshFact;
 } {
   const { edge, subtrees } = input;
@@ -754,7 +870,7 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
 
   const callsByTarget = new Map<
     string,
-    { hasCall: boolean; calls: ExtractedExternalCall[] }
+    { hasCall: boolean; hasWitnessCall: boolean; calls: ExtractedExternalCall[] }
   >();
   const allSettledTokens = new Set<string>();
   const allSubtreeLogs: WitnessLogSample[] = [];
@@ -765,13 +881,17 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
     for (const l of st.subtreeLogs) allSubtreeLogs.push(l);
     for (const c of st.externalCalls) rawExternalCalls.push(c);
   }
+  const probeCalls = input.probeExternalCalls ?? [];
+  for (const pc of probeCalls) {
+    rawExternalCalls.push(pc);
+  }
 
   // Direct protocol call targets (e.g. CurveRouterNG calling `stETH.submit` or `scrvUSD.deposit`)
   // are active protocol pools even if `tokenOut` is the share token itself (standard ERC-20 transfer/balanceOf
   // selectors were already stripped by `parquet-trace-worker.mjs`).
   const directProtocolCallTargets = new Set<string>();
   for (const c of rawExternalCalls) {
-    if (c.kind === "call" && c.sel !== "0x" && c.sender.toLowerCase() === selfAddr) {
+    if (c.kind === "call" && c.sel !== "0x" && (c.sender.toLowerCase() === selfAddr || c.fromProbe === true)) {
       directProtocolCallTargets.add(c.target.toLowerCase());
     }
   }
@@ -843,33 +963,41 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
     }
   }
 
-  for (const st of subtrees) {
-    for (const c of st.externalCalls) {
-      const s = c.sender.toLowerCase();
-      const t = c.target.toLowerCase();
-      if (!isNonZeroAddress(t) || t === selfAddr || t === WETH_LOWER || t === PERMIT2_LOWER) continue;
-      // Skip sub-calls originating FROM inside settled ERC-20 token implementations.
-      if (tokenInternalActors.has(s)) continue;
-      // Skip `STATICCALL` oracle lookups originating inside family-declared non-causal actors.
-      if (c.kind === "staticcall" && ignoredStaticCallActors.has(s)) continue;
-      // Skip EIP-1967 Beacon Proxy `implementation()` code-pointer lookups.
-      if (c.kind === "staticcall" && c.sel.toLowerCase() === BEACON_IMPLEMENTATION_SEL) continue;
-      // Skip pure empty-calldata Native ETH transfer / fee payout (`receive()` fallback to any external address != selfAddr).
-      if (c.kind === "call" && c.sel === "0x") {
-        continue;
-      }
-      let entry = callsByTarget.get(t);
-      if (!entry) {
-        entry = { hasCall: false, calls: [] };
-        callsByTarget.set(t, entry);
-      }
-      if (c.kind === "call") entry.hasCall = true;
-      entry.calls.push(c);
+  const recordFilteredCall = (c: ExtractedExternalCall, isWitness: boolean) => {
+    const s = c.sender.toLowerCase();
+    const t = c.target.toLowerCase();
+    if (!isNonZeroAddress(t) || isEvmPrecompileAddress(t) || t === selfAddr || t === WETH_LOWER || t === PERMIT2_LOWER) return;
+    // Skip sub-calls originating FROM inside settled ERC-20 token implementations.
+    if (isWitness && tokenInternalActors.has(s)) return;
+    // Skip `STATICCALL` oracle lookups originating inside family-declared non-causal actors.
+    if (isWitness && c.kind === "staticcall" && ignoredStaticCallActors.has(s)) return;
+    // Skip EIP-1967 Beacon Proxy `implementation()` code-pointer lookups.
+    if (c.kind === "staticcall" && c.sel.toLowerCase() === BEACON_IMPLEMENTATION_SEL) return;
+    // Skip pure empty-calldata Native ETH transfer / fee payout (`receive()` fallback to any external address != selfAddr).
+    if (c.kind === "call" && c.sel === "0x") {
+      return;
     }
+    let entry = callsByTarget.get(t);
+    if (!entry) {
+      entry = { hasCall: false, hasWitnessCall: false, calls: [] };
+      callsByTarget.set(t, entry);
+    }
+    if (c.kind === "call") entry.hasCall = true;
+    if (isWitness) entry.hasWitnessCall = true;
+    entry.calls.push(c);
+  };
+
+  for (const st of subtrees) {
+    for (const c of st.externalCalls) recordFilteredCall(c, true);
+  }
+  for (const pc of probeCalls) {
+    recordFilteredCall(pc, false);
   }
 
   const touches: SqlExtraPoolTouch[] = [];
   const resourceKeys = new Set<string>();
+  const bindingChecks: DynamicTouchBindingCheck[] = [];
+  const seenBindingCheckKeys = new Set<string>();
   const dependencies: GroundTruthExternalDependency[] = [];
   const silentExternalTargets: string[] = [];
   const unresolvedSingletonTargets: string[] = [];
@@ -888,6 +1016,7 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
     if (familyScopedSingleton(target)) {
       const candidateIds = new Set<string>();
       for (const c of info.calls) {
+        if (c.fromProbe === true) continue;
         for (const id of extractCandidatePoolIdsFromCalldata(edge, c, familyScope)) {
           candidateIds.add(id);
         }
@@ -898,6 +1027,7 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
         const ids = activePoolLogScopes(l);
         if (Array.isArray(ids)) {
           for (const id of ids) {
+            if (id === POOL_LOG_SCOPE_INVALIDATE_BINDINGS) continue;
             const canon = canonicalPhysicalPoolId(id);
             if (canon && !decodedByPid.has(canon)) {
               decodedByPid.set(canon, l);
@@ -911,7 +1041,7 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
         // All logs in `allSubtreeLogs` were emitted inside this edge's pruned swap subtree.
         matchedPids = [...decodedByPid.keys()];
       }
-      if (matchedPids.length === 0 && kind === "staticcall" && candidateIds.size > 0) {
+      if (matchedPids.length === 0 && info.hasWitnessCall && kind === "staticcall" && candidateIds.size > 0) {
         // Exclude declared raw storage-slot selectors (e.g. `extsload`) where the bytes32 argument is a storage slot rather than a poolId.
         const ignoredCalldataSels =
           scopeFallbackRegistry.ignorePoolIdCalldataSelectorsByAddr.get(target);
@@ -919,6 +1049,7 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
         const isPerPoolAddrSingleton = scopeFallbackRegistry.addressWordSingletons.has(target);
         const nonExtsloadIds = new Set<string>();
         for (const c of info.calls) {
+          if (c.fromProbe === true) continue;
           if (ignoredCalldataSels?.has(c.sel.toLowerCase())) continue;
           for (const id of extractCandidatePoolIdsFromCalldata(edge, c, familyScope)) {
             if (!/^0x[0-9a-f]{64}$/i.test(id) || /^0x0{64}$/i.test(id)) continue;
@@ -933,15 +1064,46 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
       }
 
       if (matchedPids.length === 0) {
-        // Only flag unresolved if `target` actually emitted pool-state logs in this subtree (not pure `[]` custody/ERC6909 ledger logs).
+        // Probe-only hits on a known scoped singleton without Parquet witness scope proof MUST be
+        // quarantined (never fabricate a key and never silently drop!).
+        // For witness calls, only flag unresolved if `target` emitted non-ignored pool-state logs.
         const hasStateTargetLog = targetLogs.some((l) => {
           const ids = activePoolLogScopes(l);
           return ids === null || ids.length > 0;
         });
-        if (hasStateTargetLog) {
+        if (!info.hasWitnessCall || hasStateTargetLog) {
           unresolvedSingletonTargets.push(target);
         }
         continue;
+      }
+
+      // Record optional startup/resume dynamic binding consistency checks (e.g. API3 dapiNameHash -> dataFeedId).
+      const lookupSel = scopeFallbackRegistry.bindingCheckLookupSelectorByAddr.get(target);
+      if (lookupSel) {
+        const matchedSet = new Set(matchedPids.map((p) => p.toLowerCase()));
+        for (const c of info.calls) {
+          if (c.fromProbe === true || c.sel.toLowerCase() !== lookupSel || c.inputHead.length < 74) continue;
+          const lookupCalldata = c.inputHead.slice(0, 74).toLowerCase();
+          const senderLow = c.sender.toLowerCase();
+          for (const sib of info.calls) {
+            if (sib.fromProbe === true || sib.sel.toLowerCase() === lookupSel || sib.sender.toLowerCase() !== senderLow) continue;
+            for (const cand of extractCandidatePoolIdsFromCalldata(edge, sib, familyScope)) {
+              const candLow = cand.toLowerCase();
+              if (!matchedSet.has(candLow)) continue;
+              const ck = `${target}|${lookupCalldata}|${candLow}`;
+              if (!seenBindingCheckKeys.has(ck)) {
+                seenBindingCheckKeys.add(ck);
+                bindingChecks.push(
+                  Object.freeze({
+                    contract: target,
+                    calldata: lookupCalldata,
+                    expectedWord: candLow,
+                  }),
+                );
+              }
+            }
+          }
+        }
       }
 
       for (const pid of matchedPids.sort()) {
@@ -972,6 +1134,9 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
         if (!singletonWitnessLog) {
           const tryAdaptSample = (sample: WitnessLogSample): WitnessLogSample | null => {
             const origDec = activePoolLogScopes(sample);
+            if (Array.isArray(origDec) && origDec.includes(POOL_LOG_SCOPE_INVALIDATE_BINDINGS)) {
+              return null;
+            }
             if (Array.isArray(origDec) && origDec.some((d) => canonicalPhysicalPoolId(d) === pid)) {
               return sample;
             }
@@ -1035,7 +1200,7 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
       let chosenLog: WitnessLogSample | null = null;
       for (const l of targetLogs) {
         const assets = activePoolLogScopes.readAssets(l);
-        if (Array.isArray(assets) && assets.length > 0) {
+        if (Array.isArray(assets) && assets.length > 0 && !assets.includes(POOL_LOG_SCOPE_INVALIDATE_BINDINGS)) {
           if (assets.includes("*all*")) {
             for (const ca of candidateAssets) matchedAssets.add(ca);
             chosenLog ??= l;
@@ -1049,6 +1214,10 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
             }
           }
         }
+      }
+      if (matchedAssets.size === 0 && !info.hasWitnessCall) {
+        unresolvedSingletonTargets.push(target);
+        continue;
       }
       if (matchedAssets.size === 0) {
         for (const rawTok of [edge.tokenIn.toLowerCase(), edge.tokenOut.toLowerCase()]) {
@@ -1467,6 +1636,7 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
   return {
     touches: Object.freeze(touches),
     resourceKeys: Object.freeze([...resourceKeys].sort()),
+    bindingChecks: Object.freeze(bindingChecks),
     fact: Object.freeze({
       edgeKey: edge.candidateInstanceKey,
       selector: edge.selector.toLowerCase(),
@@ -1494,7 +1664,9 @@ export function writeTouchBindingsTableAtomic(options: {
   readonly edges: readonly SqlPriceEdge[];
   readonly touchesByEdgeKey: ReadonlyMap<string, readonly SqlExtraPoolTouch[]>;
   readonly resourceKeysByEdgeKey: ReadonlyMap<string, readonly string[]>;
+  readonly bindingChecksByEdgeKey?: ReadonlyMap<string, readonly DynamicTouchBindingCheck[]>;
   readonly quarantinedEdgeKeys?: ReadonlySet<string>;
+  readonly probeOutageEdgeCount?: number;
   readonly engineFingerprint?: string;
   readonly touchedDigestBySelector?: Readonly<Record<string, string>>;
   readonly chainId?: number;
@@ -1512,6 +1684,7 @@ export function writeTouchBindingsTableAtomic(options: {
     selectorsSeen.add(edge.selector.toLowerCase());
     const rawTouches = options.touchesByEdgeKey.get(k) ?? [];
     const rawRes = options.resourceKeysByEdgeKey.get(k) ?? [];
+    const rawChecks = options.bindingChecksByEdgeKey?.get(k) ?? [];
     const isQuarantined = options.quarantinedEdgeKeys?.has(k) === true;
     if (rawTouches.length > 0) boundEdgeCount += 1;
     if (isQuarantined) quarantinedEdgeCount += 1;
@@ -1534,6 +1707,15 @@ export function writeTouchBindingsTableAtomic(options: {
         : {}),
       ...(rawRes.length > 0 ? { r: rawRes } : {}),
       ...(isQuarantined ? { q: true } : {}),
+      ...(rawChecks.length > 0
+        ? {
+            bc: rawChecks.map((c) => ({
+              a: c.contract.toLowerCase(),
+              d: c.calldata.toLowerCase(),
+              e: c.expectedWord.toLowerCase(),
+            })),
+          }
+        : {}),
     };
     bodyLines.push(JSON.stringify(row));
   }
@@ -1564,6 +1746,7 @@ export function writeTouchBindingsTableAtomic(options: {
     rowCount: options.edges.length,
     boundEdgeCount,
     quarantinedEdgeCount,
+    ...(options.probeOutageEdgeCount ? { probeOutageEdgeCount: options.probeOutageEdgeCount } : {}),
     totalExtraTouches,
     totalExtraResourceKeys,
   });
@@ -1695,6 +1878,7 @@ export function loadVerifiedTouchBindingsTableSync(
   const quarantinedEdgeKeys = new Set<string>();
   const sqlExtraPoolTouches = new Map<string, readonly SqlExtraPoolTouch[]>();
   const sqlExtraResourceKeys = new Map<string, readonly string[]>();
+  const dynamicBindingChecks = new Map<string, readonly DynamicTouchBindingCheck[]>();
 
   let pos = firstNl + 1;
   while (pos < text.length) {
@@ -1731,6 +1915,19 @@ export function loadVerifiedTouchBindingsTableSync(
     if (Array.isArray(row.r) && row.r.length > 0) {
       sqlExtraResourceKeys.set(row.k, Object.freeze([...row.r]));
     }
+    if (Array.isArray(row.bc) && row.bc.length > 0) {
+      const checks: DynamicTouchBindingCheck[] = row.bc.map((c) => {
+        assert(isNonZeroAddress(c.a), `invalid dynamic binding check address in ${resolved}`);
+        assert(typeof c.d === "string" && /^0x[0-9a-f]{8,}$/i.test(c.d), `invalid dynamic binding check calldata in ${resolved}`);
+        assert(typeof c.e === "string" && /^0x[0-9a-f]{64}$/i.test(c.e), `invalid dynamic binding check expectedWord in ${resolved}`);
+        return Object.freeze({
+          contract: c.a.toLowerCase(),
+          calldata: c.d.toLowerCase(),
+          expectedWord: c.e.toLowerCase(),
+        });
+      });
+      dynamicBindingChecks.set(row.k, Object.freeze(checks));
+    }
   }
   assert.equal(seenEdgeKeys.size, header.rowCount, `touch bindings row count mismatch (${seenEdgeKeys.size} !== ${header.rowCount})`);
 
@@ -1741,12 +1938,16 @@ export function loadVerifiedTouchBindingsTableSync(
     quarantinedEdgeKeys,
     sqlExtraPoolTouches,
     sqlExtraResourceKeys,
+    dynamicBindingChecks,
   });
 }
 
 /**
- * Execute the 100% Zero-RPC GCS Parquet TouchBinding & Rule 4 Fact Extraction pipeline
- * on top of the shared `runParquetSegmentSchedule` scheduler.
+ * Unified offline Touch table production pipeline shared by BOTH Unified Acceptance
+ * (`protocol-acceptance-test.ts`) and Ready 7200 companion table materialization
+ * (`runtime/sql-ready-builder.ts`). Resolves declarative `oracleTouch` & `traceProbes`
+ * offline facts, executes Parquet witness/log/leaf-write extraction, passes ALL evidence
+ * through the single per-family scoped resolver, seals the v2 table, and verifies readback.
  */
 export async function extractParquetTouchBindingsAndFacts(options: {
   readonly storeUri?: string;
@@ -1755,20 +1956,32 @@ export async function extractParquetTouchBindingsAndFacts(options: {
   readonly toBlock?: number;
   readonly edges: readonly SqlPriceEdge[];
   readonly sourceEdgesSha256: string;
+  readonly anchorBlock?: number;
   readonly anchorBlockHash?: string;
   readonly edgesDir?: string;
   readonly touchBindingsDir: string;
+  /** Optional directory for offline RPC probe caches (defaults to `touchBindingsDir`). */
+  readonly cacheDir?: string;
+  /** Optional RPC URL for declarative `oracleTouch` and `traceProbes` offline resolution. */
+  readonly rpcUrl?: string;
   readonly fallbackWitnesses?: ReadonlyMap<string, { readonly txHash: string; readonly callPath: string; readonly innerSwapPath?: string | null }>;
   readonly definitions: ReadonlyMap<string, SelectorNativeExecutionDefinition>;
   readonly poolLogScopes: PoolLogScopes;
-  /** Sealed offline `oracleTouch` reachability facts (`edgeKey -> verified oracle target addresses`, 0 RPC in Gate 4). */
+  /** Optional pre-resolved offline `oracleTouch` facts (reused directly when supplied). */
   readonly verifiedOracleTouchTargetsByEdge?: ReadonlyMap<string, ReadonlySet<string>>;
-  /** Touches from family-owned offline resolvers (venues/family-touch-resolvers.ts), merged per edge. */
-  readonly familyResolvedTouchesByEdge?: ReadonlyMap<string, readonly SqlExtraPoolTouch[]>;
+  /** Optional custom `oracleTouch` resolver override for offline tests. */
+  readonly resolveOracleTouchFacts?: typeof resolveVerifiedOfflineOracleTouchFacts;
+  /** Optional pre-resolved declarative `traceProbes` external calls (reused directly when supplied). */
+  readonly traceProbeCallsByEdge?: ReadonlyMap<string, readonly ExtractedExternalCall[]>;
+  /** Optional custom `traceProbes` resolver override for offline tests. */
+  readonly resolveTraceProbeCalls?: typeof resolveVerifiedOfflineTraceProbeCalls;
+  /** Edges whose offline probe could not be verified (infrastructure failure): quarantined + Rule 4.2. */
+  readonly familyUnverifiedEdgeKeys?: ReadonlySet<string>;
   readonly extraScopedSingletonAddresses?: Iterable<string>;
   readonly extraAssetScopedAddresses?: Iterable<string>;
   readonly colabConfig?: Partial<ColabRunnerConfig>;
   readonly localCacheDir?: string | null;
+  readonly log?: (msg: string) => void;
 }): Promise<ParquetTouchBindingExtractionOutput> {
   const storeUri = options.storeUri ?? DEFAULT_PARQUET_STORE_URI;
   const manifest = options.manifest ?? (await readParquetStoreManifest(storeUri));
@@ -1779,6 +1992,66 @@ export async function extractParquetTouchBindingsAndFacts(options: {
   await fsp.mkdir(options.touchBindingsDir, { recursive: true });
   const subtreeCachePath = path.join(options.touchBindingsDir, "witness-subtrees-cache.ndjson.gz");
   const outBindingsPath = path.join(options.touchBindingsDir, "edge-touch-bindings.ndjson.gz");
+  const effectiveCacheDir = options.cacheDir ?? options.touchBindingsDir;
+  const effectiveAnchorBlock = options.anchorBlock ?? winTo;
+  const effectiveAnchorHash =
+    options.anchorBlockHash && /^0x[0-9a-f]{64}$/i.test(options.anchorBlockHash)
+      ? options.anchorBlockHash.toLowerCase()
+      : undefined;
+  const effectiveRpcUrl = options.rpcUrl?.trim() ?? "";
+
+  // 0a. Declarative `oracleTouch` offline resolution (single owner for Acceptance & Ready 7200).
+  let resolvedOracleTouchTargetsByEdge = options.verifiedOracleTouchTargetsByEdge;
+  if (resolvedOracleTouchTargetsByEdge === undefined) {
+    let oracleEdgeCount = 0;
+    for (const e of options.edges) {
+      if (options.definitions.get(e.selector.toLowerCase())?.oracleTouch) oracleEdgeCount++;
+    }
+    if (oracleEdgeCount > 0) {
+      if (!effectiveRpcUrl || !effectiveAnchorHash) {
+        throw new Error(
+          `Touch bindings production requires rpcUrl and anchorBlockHash (or verifiedOracleTouchTargetsByEdge) for ${oracleEdgeCount} oracle-touch edges`,
+        );
+      }
+      const oracleFn = options.resolveOracleTouchFacts ?? resolveVerifiedOfflineOracleTouchFacts;
+      resolvedOracleTouchTargetsByEdge = await oracleFn({
+        rpcUrl: effectiveRpcUrl,
+        anchorBlock: effectiveAnchorBlock,
+        anchorBlockHash: effectiveAnchorHash,
+        cacheDir: effectiveCacheDir,
+        edges: options.edges,
+        definitions: options.definitions,
+      });
+    }
+  }
+
+  // 0b. Declarative `touchedScopes.traceProbes` offline resolution (single owner for Acceptance & Ready 7200).
+  let resolvedTraceProbeCallsByEdge: ReadonlyMap<string, readonly ExtractedExternalCall[]> =
+    options.traceProbeCallsByEdge ?? new Map();
+  const unverifiedProbeEdgeKeys = new Set<string>(options.familyUnverifiedEdgeKeys ?? []);
+  if (options.traceProbeCallsByEdge === undefined) {
+    let hasAnyTraceProbesDecl = false;
+    for (const def of options.definitions.values()) {
+      if ((def.touchedScopes?.traceProbes?.length ?? 0) > 0) {
+        hasAnyTraceProbesDecl = true;
+        break;
+      }
+    }
+    if (hasAnyTraceProbesDecl) {
+      const traceProbeFn = options.resolveTraceProbeCalls ?? resolveVerifiedOfflineTraceProbeCalls;
+      const traceRes = await traceProbeFn({
+        ...(effectiveRpcUrl ? { rpcUrl: effectiveRpcUrl } : {}),
+        anchorBlock: effectiveAnchorBlock,
+        anchorBlockHash: effectiveAnchorHash ?? "0x" + "0".repeat(64),
+        cacheDir: effectiveCacheDir,
+        edges: options.edges,
+        definitions: options.definitions,
+        log: options.log,
+      });
+      resolvedTraceProbeCallsByEdge = traceRes.tracedCallsByEdge;
+      for (const ek of traceRes.unverifiedEdgeKeys) unverifiedProbeEdgeKeys.add(ek);
+    }
+  }
 
   const { scopedSingletonAddresses, assetScopedAddresses } = deriveKnownScopedVaultSets({
     definitions: options.definitions,
@@ -1993,6 +2266,27 @@ export async function extractParquetTouchBindingsAndFacts(options: {
   for (const list of multiTxRecordsByPool.values()) {
     for (const rec of list) recordExternalCalls(rec);
   }
+  for (const calls of resolvedTraceProbeCallsByEdge.values()) {
+    for (const c of calls) {
+      if (!isNonZeroAddress(c.target) || isEvmPrecompileAddress(c.target) || c.target === WETH_LOWER || c.target === PERMIT2_LOWER) {
+        continue;
+      }
+      externalTargets.add(c.target);
+      if (c.kind === "call") {
+        callTargetsSeen.add(c.target);
+      } else {
+        staticOnlyCandidates.add(c.target);
+        if (typeof c.sel === "string" && c.sel.length === 10 && c.sel.startsWith("0x")) {
+          let s = provenStaticSelectorsByTarget.get(c.target);
+          if (!s) {
+            s = new Set<string>();
+            provenStaticSelectorsByTarget.set(c.target, s);
+          }
+          s.add(c.sel.toLowerCase());
+        }
+      }
+    }
+  }
   // Also include `poolId: null` primary `poolAddress`es that settle >12 tokens in SQL edges so Rule 4.5 has exact token counts.
   const tokensByPrimaryNoIdPool = new Map<string, Set<string>>();
   for (const e of options.edges) {
@@ -2150,6 +2444,7 @@ GROUP BY 1, 2;\n`;
   // 4. Resolve per-edge TouchBindings + CALL-only stateResourceKeys + Ground-Truth facts for Rule 4.
   const touchesByEdgeKey = new Map<string, readonly SqlExtraPoolTouch[]>();
   const resourceKeysByEdgeKey = new Map<string, readonly string[]>();
+  const bindingChecksByEdgeKey = new Map<string, readonly DynamicTouchBindingCheck[]>();
   const quarantinedEdgeKeys = new Set<string>();
   const edgeFacts = new Map<string, EdgeGroundTruthRefreshFact>();
 
@@ -2232,42 +2527,39 @@ GROUP BY 1, 2;\n`;
     const resolved = resolveEdgeGroundTruthFromSubtrees({
       edge,
       subtrees: activeSubtrees,
+      probeExternalCalls: resolvedTraceProbeCallsByEdge.get(edge.candidateInstanceKey),
       siblingPoolLogs: nonTruncatedLogsByPoolKey.get(`${poolLower}|${(edge.poolId ?? "").toLowerCase()}`),
       externalContractFacts,
       leafWriteFacts,
       poolLogScopes: options.poolLogScopes,
       scopedSingletonAddresses,
       assetScopedAddresses,
-      verifiedOracleTouchTargets: options.verifiedOracleTouchTargetsByEdge?.get(edge.candidateInstanceKey),
+      verifiedOracleTouchTargets: resolvedOracleTouchTargetsByEdge?.get(edge.candidateInstanceKey),
       singletonTopicsByAddr,
       familyScope,
     });
-    const familyResolved = options.familyResolvedTouchesByEdge?.get(edge.candidateInstanceKey) ?? [];
-    const mergedTouches: SqlExtraPoolTouch[] = [...resolved.touches];
-    if (familyResolved.length > 0) {
-      const seenMerged = new Set(mergedTouches.map((t) => touchedPoolKey(t.poolAddress.toLowerCase(), t.poolId)));
-      seenMerged.add(touchedPoolKey(edge.poolAddress.toLowerCase(), edge.poolId));
-      for (const t of familyResolved) {
-        const k = touchedPoolKey(t.poolAddress.toLowerCase(), t.poolId);
-        if (seenMerged.has(k)) continue;
-        seenMerged.add(k);
-        mergedTouches.push(t);
-      }
-    }
-    if (mergedTouches.length > 0) {
-      touchesByEdgeKey.set(edge.candidateInstanceKey, Object.freeze(mergedTouches));
+    if (resolved.touches.length > 0) {
+      touchesByEdgeKey.set(edge.candidateInstanceKey, resolved.touches);
     }
     if (resolved.resourceKeys.length > 0) {
       resourceKeysByEdgeKey.set(edge.candidateInstanceKey, resolved.resourceKeys);
     }
+    if (resolved.bindingChecks.length > 0) {
+      bindingChecksByEdgeKey.set(edge.candidateInstanceKey, resolved.bindingChecks);
+    }
+    const familyUnverified = unverifiedProbeEdgeKeys.has(edge.candidateInstanceKey);
+    const edgeFact: EdgeGroundTruthRefreshFact = familyUnverified
+      ? Object.freeze({ ...resolved.fact, familyResolverUnverified: true as const })
+      : resolved.fact;
     if (
-      resolved.fact.silentExternalTargets.length > 0 ||
-      resolved.fact.unresolvedSingletonTargets.length > 0 ||
-      (resolved.fact.undeclaredSharedScopeTargets?.length ?? 0) > 0
+      edgeFact.silentExternalTargets.length > 0 ||
+      edgeFact.unresolvedSingletonTargets.length > 0 ||
+      (edgeFact.undeclaredSharedScopeTargets?.length ?? 0) > 0 ||
+      edgeFact.familyResolverUnverified === true
     ) {
       quarantinedEdgeKeys.add(edge.candidateInstanceKey);
     }
-    edgeFacts.set(edge.candidateInstanceKey, resolved.fact);
+    edgeFacts.set(edge.candidateInstanceKey, edgeFact);
   }
 
   const { sha256, header } = writeTouchBindingsTableAtomic({
@@ -2280,7 +2572,9 @@ GROUP BY 1, 2;\n`;
     edges: options.edges,
     touchesByEdgeKey,
     resourceKeysByEdgeKey,
+    ...(bindingChecksByEdgeKey.size > 0 ? { bindingChecksByEdgeKey } : {}),
     quarantinedEdgeKeys,
+    ...(unverifiedProbeEdgeKeys.size > 0 ? { probeOutageEdgeCount: unverifiedProbeEdgeKeys.size } : {}),
   });
 
   const loaded = loadVerifiedTouchBindingsTableSync(outBindingsPath, sha256, {
@@ -3038,6 +3332,7 @@ export function evaluateRule4RefreshCompleteness(input: {
   readonly edgeFacts: ReadonlyMap<string, EdgeGroundTruthRefreshFact>;
   readonly externalContractFacts: ReadonlyMap<string, ExternalContractLogFact>;
   readonly singletonTopicFacts: readonly SingletonTopicSampleFact[];
+  readonly selectorDefinitions?: ReadonlyMap<string, SelectorNativeExecutionDefinition>;
 }): Rule4AuditReport {
   // Build production-identical `#poolLegs` (`publishedPoolLegIndex`) and `#extraSqlPoolLegs`.
   const edgesByPhysicalPool = new Map<string, string[]>();
@@ -3127,7 +3422,7 @@ export function evaluateRule4RefreshCompleteness(input: {
     for (const e of input.activeEdges) {
       const sel = e.selector.toLowerCase();
       if (familyPoolLogScopes.has(sel)) continue;
-      const fam = familyTouchedScopeForSelector(sel);
+      const fam = familyTouchedScopeForSelector(sel, input.selectorDefinitions);
       if (fam) familyPoolLogScopes.set(sel, fam.poolLogScopes);
     }
   }
@@ -3215,7 +3510,12 @@ export function evaluateRule4RefreshCompleteness(input: {
     // Individual edges with untrackable external state are quarantined (`q: true` in `edge-touch-bindings.ndjson.gz`
     // and excluded from live runtime); if <85% of a family's quoted edges are trackable, the entire family fails Rule 4.2.
     const undeclaredShared = fact.undeclaredSharedScopeTargets ?? [];
-    if (fact.silentExternalTargets.length > 0 || fact.unresolvedSingletonTargets.length > 0 || undeclaredShared.length > 0) {
+    if (
+      fact.silentExternalTargets.length > 0 ||
+      fact.unresolvedSingletonTargets.length > 0 ||
+      undeclaredShared.length > 0 ||
+      fact.familyResolverUnverified === true
+    ) {
       let q = quarantinedReasonsBySelector.get(sel);
       if (!q) {
         q = { count: 0, samples: [], edgeIds: [] };
@@ -3242,6 +3542,11 @@ export function evaluateRule4RefreshCompleteness(input: {
           .join("; ");
         q.samples.push(
           `Rule 4.2 FAIL: shared scoped contract(s) ${hints} used by pool ${e.poolAddress} are not declared in selector-${sel.slice(2)}-family/touched.json`,
+        );
+      }
+      if (fact.familyResolverUnverified === true && q.samples.length < 4) {
+        q.samples.push(
+          `Rule 4.2 INCONCLUSIVE: family Touch resolver could not verify dependencies of pool ${e.poolAddress} (infrastructure failure; retried next run)`,
         );
       }
       continue;
@@ -3348,7 +3653,9 @@ export function evaluateRule4RefreshCompleteness(input: {
       // `rate-oracle-emitter`, or a `poolLogScopes(log) === []` non-price topic), substitute a
       // non-suppressed price-changing event on `depAddr` so Rule 4.1 tests true refresh completeness.
       const isRateOracleTouch = dep.touch.activity?.on.includes("rate-oracle-emitter") === true;
-      const edgeFamScope = usePerSelectorScopes ? familyTouchedScopeForSelector(sel) : null;
+      const edgeFamScope = usePerSelectorScopes
+        ? familyTouchedScopeForSelector(sel, input.selectorDefinitions)
+        : null;
       const edgeScopes = edgeFamScope?.poolLogScopes ?? input.poolLogScopes;
       const isSuppressedDepLog = (l: WitnessLogSample): boolean => {
         if (
@@ -3370,7 +3677,7 @@ export function evaluateRule4RefreshCompleteness(input: {
           return true;
         }
         const sc = edgeScopes(l);
-        if (Array.isArray(sc) && sc.length === 0) return true;
+        if (Array.isArray(sc) && (sc.length === 0 || sc.includes(POOL_LOG_SCOPE_INVALIDATE_BINDINGS))) return true;
         return false;
       };
       let probeLog: WitnessLogSample = dep.witnessLog;
@@ -3383,7 +3690,7 @@ export function evaluateRule4RefreshCompleteness(input: {
           for (const tf of input.singletonTopicFacts) {
             if (tf.address !== depAddr) continue;
             const dec = edgeScopes(tf.sampleLog);
-            if (!Array.isArray(dec) || dec.length === 0) continue;
+            if (!Array.isArray(dec) || dec.length === 0 || dec.includes(POOL_LOG_SCOPE_INVALIDATE_BINDINGS)) continue;
             if (wantPid && dec.some((d) => canonicalPhysicalPoolId(d) === wantPid)) {
               probeLog = tf.sampleLog;
               break;
@@ -3454,16 +3761,32 @@ export function evaluateRule4RefreshCompleteness(input: {
     }
   }
 
-  // Rule 4.2 (All-Topic0 0-null Gate): Every registered manager's real 58-day Parquet topic0 must decode to non-null!
+  // Rule 4.2 (All-Topic0 0-null Gate): Every registered manager's real 58-day Parquet topic0 must
+  // decode to non-null globally AND under every dependent family's own isolated touched.json scope!
   const globalSingletonViolations: string[] = [];
   for (const tf of input.singletonTopicFacts) {
     if (!input.scopedSingletonAddresses.has(tf.address)) continue;
     const decoded = input.poolLogScopes(tf.sampleLog);
+    const usingSelectors = selectorsByManagerAddr.get(tf.address);
     if (decoded === null) {
       const msg = `Rule 4.2 FAIL: registered singleton ${tf.address} emitted unclassified topic0 ${tf.topic0} (${tf.count} logs in Parquet) returning null in productionPoolLogScopes()`;
       globalSingletonViolations.push(msg);
-      for (const sel of selectorsByManagerAddr.get(tf.address) ?? []) {
+      for (const sel of usingSelectors ?? []) {
         addFailure(sel, null, msg);
+      }
+      continue;
+    }
+    if (usePerSelectorScopes && usingSelectors) {
+      for (const sel of usingSelectors) {
+        const famScope = familyTouchedScopeForSelector(sel, input.selectorDefinitions);
+        if (!famScope) continue;
+        if (famScope.poolLogScopes(tf.sampleLog) === null) {
+          addFailure(
+            sel,
+            null,
+            `Rule 4.2 FAIL: registered singleton ${tf.address} emitted unclassified topic0 ${tf.topic0} (${tf.count} logs in Parquet) returning null in family ${sel} touched.json`,
+          );
+        }
       }
     }
   }

@@ -11,6 +11,11 @@ export interface PoolActivityRule {
   readonly assets: readonly string[];
 }
 export interface PoolLegSelection { readonly legIds: readonly string[]; readonly stateKeys: readonly string[] }
+/** Sentinel returned by `PoolLogScopes` for binding-rebind events (`kind: "invalidate-bindings"`).
+ * Non-null (passes Rule 4.2 0-null gate); causes immutable Live index to invalidate affected legs
+ * without mutating the index or triggering unscoped fallback fan-out. */
+export const POOL_LOG_SCOPE_INVALIDATE_BINDINGS = "*invalidate*" as const;
+
 /** null = unknown; [] = positively identified non-price event; other IDs
  * identify logical pools. A transfer skip affects physical pool selection
  * only; the caller must still consult independent Family dependencies. */
@@ -235,6 +240,7 @@ export function publishedPoolLegIndex(rows:Iterable<PoolLegBinding>):PoolLegRefr
 function collect(
   index:PoolLegRefreshIndex,
   inputs:readonly {address:string;ids?:readonly string[]|null;assetIds?:readonly string[];rateOracle?:boolean}[],
+  invalidated?:{readonly legIds:readonly string[];readonly managers:readonly string[]},
 ){
   const direct=new Map<string,{poolAddress:string;poolId?:string}>(),fallback=new Set<string>();
   const groups:PoolLegSelection[]=[],unknown:PoolLegSelection[]=[];
@@ -273,7 +279,17 @@ function collect(
       if(scoped.legIds.length){direct.set(touchedPoolKey(a,id),{poolAddress:a,poolId:id});groups.push(scoped);}}
   }
   const known=combined(groups),other=combined(unknown);
-  return {...combined([known,other]),directLegIds:known.legIds,directStateKeys:known.stateKeys,directPools:[...direct.values()],touchedPoolKeys:[...direct.keys()],fallbackLegIds:other.legIds,fallbackManagers:[...fallback]};
+  return {
+    ...combined([known,other]),
+    directLegIds:known.legIds,
+    directStateKeys:known.stateKeys,
+    directPools:[...direct.values()],
+    touchedPoolKeys:[...direct.keys()],
+    fallbackLegIds:other.legIds,
+    fallbackManagers:[...fallback],
+    invalidatedLegIds:invalidated?.legIds??EMPTY_STRING_ARRAY,
+    invalidatedManagers:invalidated?.managers??EMPTY_STRING_ARRAY,
+  };
 }
 export function observePoolBalanceRefresh(index:PoolLegRefreshIndex,addresses:readonly string[]){
   const items:{address:string;assetIds?:readonly string[];rateOracle?:boolean}[]=[];
@@ -287,6 +303,7 @@ export function observePoolBalanceRefresh(index:PoolLegRefreshIndex,addresses:re
 /** No recursive invalidation through route hops. A transfer treats the two
  * balance owners as addresses, not every pool using the token. Unknown
  * singleton activity is explicit and confined to that manager. */
+const EMPTY_STRING_ARRAY: readonly string[] = Object.freeze([]);
 const EMPTY_OBSERVED_REFRESH = Object.freeze({
   legIds: Object.freeze([] as readonly string[]),
   stateKeys: Object.freeze([] as readonly string[]),
@@ -296,6 +313,8 @@ const EMPTY_OBSERVED_REFRESH = Object.freeze({
   touchedPoolKeys: Object.freeze([] as readonly string[]),
   fallbackLegIds: Object.freeze([] as readonly string[]),
   fallbackManagers: Object.freeze([] as readonly string[]),
+  invalidatedLegIds: Object.freeze([] as readonly string[]),
+  invalidatedManagers: Object.freeze([] as readonly string[]),
 });
 
 const ERC20_TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
@@ -367,26 +386,47 @@ export function observePoolLegRefresh(index:PoolLegRefreshIndex,obs:BlockTouched
   const ids=isMgr&&readIds?readIds({address:obs.address,topics:obs.topics,data:obs.data}):undefined;
   const canonicalAmount=anyEndpointKnown&&endpoints.length===2&&obs.data.length===66&&/^0x[0-9a-f]{64}$/i.test(obs.data);
   const items:{address:string;ids?:readonly string[]|null;assetIds?:readonly string[];rateOracle?:boolean}[]=[];
+  const invalidatedLegs=new Set<string>();
+  const invalidatedManagers=new Set<string>();
+  const recordManagerInvalidation=(addr:string)=>{
+    const low=addr.toLowerCase();
+    let added=false;
+    for(const lid of index.forUnscopedManager(low).legIds){invalidatedLegs.add(lid);added=true;}
+    for(const lid of index.forPool(low).legIds){invalidatedLegs.add(lid);added=true;}
+    for(const pid of index.assetPoolIdsFor(low)){
+      for(const lid of index.forAssetPool(low,pid).legIds){invalidatedLegs.add(lid);added=true;}
+    }
+    if(added)invalidatedManagers.add(low);
+  };
   if(hasEmitter){
-    const acceptsEmitter=index.acceptsActivity(obs.address,"log-emitter");
-    const acceptsRateOracle=index.acceptsActivity(obs.address,"rate-oracle-emitter");
-    const acceptsPoolId=ids!=null&&ids.length>0&&index.acceptsActivity(obs.address,"pool-id-event");
-    if(acceptsPoolId){
-      items.push({address:obs.address,ids});
-    }else if(acceptsEmitter){
-      if(isMgr){
+    const isInvalidateIds=Array.isArray(ids)&&ids.includes(POOL_LOG_SCOPE_INVALIDATE_BINDINGS);
+    if(isInvalidateIds){
+      recordManagerInvalidation(obs.address);
+    }else{
+      const acceptsEmitter=index.acceptsActivity(obs.address,"log-emitter");
+      const acceptsRateOracle=index.acceptsActivity(obs.address,"rate-oracle-emitter");
+      const acceptsPoolId=ids!=null&&ids.length>0&&index.acceptsActivity(obs.address,"pool-id-event");
+      if(acceptsPoolId){
         items.push({address:obs.address,ids});
-      }else if(!isNonPriceErc20EmitterLog(obs,readIds?.p2pShareTransferTopics)){
-        const nonMgrScope=readIds?readIds({address:obs.address,topics:obs.topics,data:obs.data}):null;
-        if(!Array.isArray(nonMgrScope)||nonMgrScope.length>0){
+      }else if(acceptsEmitter){
+        if(isMgr){
           items.push({address:obs.address,ids});
+        }else if(!isNonPriceErc20EmitterLog(obs,readIds?.p2pShareTransferTopics)){
+          const nonMgrScope=readIds?readIds({address:obs.address,topics:obs.topics,data:obs.data}):null;
+          if(Array.isArray(nonMgrScope)&&nonMgrScope.includes(POOL_LOG_SCOPE_INVALIDATE_BINDINGS)){
+            recordManagerInvalidation(obs.address);
+          }else if(!Array.isArray(nonMgrScope)||nonMgrScope.length>0){
+            items.push({address:obs.address,ids});
+          }
         }
       }
-    }
-    if(acceptsRateOracle&&!isNonRateChangeVaultEmitterLog(obs,readIds?.rateConservingVaultTopics,readIds?.p2pShareTransferTopics)){
-      const roScope=readIds?readIds({address:obs.address,topics:obs.topics,data:obs.data}):null;
-      if(!Array.isArray(roScope)||roScope.length>0){
-        items.push({address:obs.address,rateOracle:true});
+      if(acceptsRateOracle&&!isNonRateChangeVaultEmitterLog(obs,readIds?.rateConservingVaultTopics,readIds?.p2pShareTransferTopics)){
+        const roScope=readIds?readIds({address:obs.address,topics:obs.topics,data:obs.data}):null;
+        if(Array.isArray(roScope)&&roScope.includes(POOL_LOG_SCOPE_INVALIDATE_BINDINGS)){
+          recordManagerInvalidation(obs.address);
+        }else if(!Array.isArray(roScope)||roScope.length>0){
+          items.push({address:obs.address,rateOracle:true});
+        }
       }
     }
   }
@@ -394,6 +434,8 @@ export function observePoolLegRefresh(index:PoolLegRefreshIndex,obs:BlockTouched
     const decoded=readIds?.readAssets?.({address:obs.address,topics:obs.topics,data:obs.data});
     if(decoded==null){
       items.push({address:obs.address,assetIds:index.assetPoolIdsFor(obs.address)});
+    }else if(decoded.includes(POOL_LOG_SCOPE_INVALIDATE_BINDINGS)){
+      recordManagerInvalidation(obs.address);
     }else if(decoded.length>0){
       const all=decoded.includes("*all*");
       const assetIds=all?index.assetPoolIdsFor(obs.address):decoded.filter(address).map(padAssetPoolId);
@@ -415,7 +457,10 @@ export function observePoolLegRefresh(index:PoolLegRefreshIndex,obs:BlockTouched
       }
     }
   }
-  return items.length?collect(index,items):EMPTY_OBSERVED_REFRESH;
+  const inv=invalidatedLegs.size>0||invalidatedManagers.size>0
+    ? {legIds:Object.freeze([...invalidatedLegs]),managers:Object.freeze([...invalidatedManagers])}
+    : undefined;
+  return items.length||inv?collect(index,items,inv):EMPTY_OBSERVED_REFRESH;
 }
 
 export type ObservedPoolLegRefresh = ReturnType<typeof observePoolLegRefresh>;
@@ -491,7 +536,13 @@ export class ScopedPoolLegDispatcher {
     const results: ObservedPoolLegRefresh[] = [];
     for (const s of multi) {
       const r = observePoolLegRefresh(s.index, obs, s.poolLogScopes);
-      if (r.legIds.length > 0 || r.fallbackManagers.length > 0 || r.touchedPoolKeys.length > 0) {
+      if (
+        r.legIds.length > 0 ||
+        r.fallbackManagers.length > 0 ||
+        r.touchedPoolKeys.length > 0 ||
+        r.invalidatedLegIds.length > 0 ||
+        r.invalidatedManagers.length > 0
+      ) {
         results.push(r);
       }
     }
@@ -503,7 +554,15 @@ function mergeObservedRefreshes(results: readonly ObservedPoolLegRefresh[]): Obs
   let single: ObservedPoolLegRefresh | undefined;
   let nonEmpty = 0;
   for (const r of results) {
-    if (r.legIds.length === 0 && r.fallbackManagers.length === 0 && r.touchedPoolKeys.length === 0) continue;
+    if (
+      r.legIds.length === 0 &&
+      r.fallbackManagers.length === 0 &&
+      r.touchedPoolKeys.length === 0 &&
+      r.invalidatedLegIds.length === 0 &&
+      r.invalidatedManagers.length === 0
+    ) {
+      continue;
+    }
     nonEmpty++;
     if (nonEmpty === 1) single = r;
   }
@@ -517,6 +576,8 @@ function mergeObservedRefreshes(results: readonly ObservedPoolLegRefresh[]): Obs
   const touchedPoolKeys = new Set<string>();
   const fallbackLegIds = new Set<string>();
   const fallbackManagers = new Set<string>();
+  const invalidatedLegIds = new Set<string>();
+  const invalidatedManagers = new Set<string>();
   for (const r of results) {
     for (const x of r.legIds) legIds.add(x);
     for (const x of r.stateKeys) stateKeys.add(x);
@@ -526,6 +587,8 @@ function mergeObservedRefreshes(results: readonly ObservedPoolLegRefresh[]): Obs
     for (const x of r.touchedPoolKeys) touchedPoolKeys.add(x);
     for (const x of r.fallbackLegIds) fallbackLegIds.add(x);
     for (const x of r.fallbackManagers) fallbackManagers.add(x);
+    for (const x of r.invalidatedLegIds) invalidatedLegIds.add(x);
+    for (const x of r.invalidatedManagers) invalidatedManagers.add(x);
   }
   return {
     legIds: Object.freeze([...legIds]),
@@ -536,5 +599,7 @@ function mergeObservedRefreshes(results: readonly ObservedPoolLegRefresh[]): Obs
     touchedPoolKeys: [...touchedPoolKeys],
     fallbackLegIds: Object.freeze([...fallbackLegIds]),
     fallbackManagers: [...fallbackManagers],
+    invalidatedLegIds: Object.freeze([...invalidatedLegIds]),
+    invalidatedManagers: Object.freeze([...invalidatedManagers]),
   };
 }

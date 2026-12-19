@@ -56,6 +56,7 @@ import {
   PRODUCTION_RELEASE_ARTIFACT_SPECS,
   PRODUCTION_SQL_CLAIM_RUNTIME_INPUT_FILES,
   PRODUCTION_SQL_RUNTIME_INPUT_FILES,
+  PRODUCTION_STARTUP_REVERT_FILTER,
   buildSealedLiveSettings,
   copyRequiredAcceptanceTablesForRelease,
   resolveSealedPackageFamilyActivation,
@@ -111,7 +112,7 @@ export function buildFreshBoundaryTestSource(discoveryToBlock, sqlRows) {
   return `import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { parseArguments, RunWindow } from './bounded-live-launcher.mjs';
-import { PRODUCTION_BOTVM_ADDRESS, PRODUCTION_BOTVM_CODE_HASH, buildSealedLiveSettings } from './production-startup-package.mjs';
+import { PRODUCTION_BOTVM_ADDRESS, PRODUCTION_BOTVM_CODE_HASH, PRODUCTION_STARTUP_REVERT_FILTER, buildSealedLiveSettings } from './production-startup-package.mjs';
 import { BLOCKS, EXECUTOR, CODE, PROFIT_MODE, STARTUP_MS, FORMAL_MS, settings } from './sql-live-policy.mjs';
 const start = 1_000_000;
 const hash = digit => '0x' + digit.repeat(64);
@@ -172,7 +173,7 @@ test('sql-live-policy imports production-startup-package directly and enforces b
   assert.equal(CODE, PRODUCTION_BOTVM_CODE_HASH.toLowerCase());
   assert.deepEqual(settings, buildSealedLiveSettings());
       assert.equal(settings.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED, '1');
-  assert.equal(settings.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER, '0');
+  assert.equal(settings.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER, PRODUCTION_STARTUP_REVERT_FILTER);
   assert.equal(settings.SEARCHER_BLOCKSCAN_MAX_CANDIDATES, '256');
   assert.equal(settings.SEARCHER_BLOCKSCAN_SOLVER_TOP_K_AFTER_P, '32');
   assert.equal(settings.SEARCHER_BLOCKSCAN_EARLY_SUBMIT, '1');
@@ -572,10 +573,13 @@ export async function packageManualLiveRelease({
   );
 
   // 6. Run fresh-boundary.test.mjs inside stagingRelease before sealing
+  // Never inherit NODE_TEST_CONTEXT: under a parent node:test run Node would silently skip
+  // the nested test file and exit 0.
+  const { NODE_TEST_CONTEXT: _parentTestContext, ...selfTestEnv } = process.env;
   const testRun = spawnSync(
     join(stagingRelease, 'bin/node'),
     ['--test', join(stagingRelease, 'fresh-boundary.test.mjs')],
-    { encoding: 'utf8' },
+    { encoding: 'utf8', env: selfTestEnv },
   );
   if (testRun.status !== 0) {
     console.error(testRun.stdout);
@@ -817,6 +821,8 @@ export async function packageManualLiveRelease({
     priceSource: 'shared-live-journal',
     blocks: PRODUCTION_MAX_BLOCKS,
     config: policyMod.settings,
+    // Exact reproduction of this release inherits this value (single owner: production-startup-package).
+    effectiveStartupRevertFilter: PRODUCTION_STARTUP_REVERT_FILTER,
     files,
   };
   const releaseBytes = Buffer.from(JSON.stringify(releaseDoc, null, 2) + '\n');

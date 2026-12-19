@@ -33,6 +33,8 @@ export interface SqlPoolLegResolverActivityInput {
   readonly poolLogScopes: PoolLogScopes;
   /** Optional per-selector isolated `PoolLogScopes` map (used automatically when using production scopes). */
   readonly familyPoolLogScopes?: ReadonlyMap<string, PoolLogScopes>;
+  /** Optional Live runtime callback invoked when an `invalidate-bindings` log invalidates affected legs. */
+  readonly onInvalidateLegs?: (legIds: readonly string[], managers: readonly string[]) => void;
 }
 
 export interface SqlPoolLegResolverOutput {
@@ -54,6 +56,8 @@ const EMPTY_OBSERVED_SQL_REFRESH: ObservedPoolLegRefresh = Object.freeze({
   touchedPoolKeys: Object.freeze([] as readonly string[]),
   fallbackLegIds: Object.freeze([] as readonly string[]),
   fallbackManagers: Object.freeze([] as readonly string[]),
+  invalidatedLegIds: Object.freeze([] as readonly string[]),
+  invalidatedManagers: Object.freeze([] as readonly string[]),
 });
 
 /**
@@ -209,6 +213,18 @@ export function buildSqlPoolLegResolverFromActivity(
   const resolver: BlockTouchedStateKeyResolver = Object.freeze((observation, _block, countHit, physicalHit) => {
     const pool = observePrimary(observation);
     const extra = extraDispatcher || extraIndex ? observeExtra(observation) : undefined;
+    if (
+      input.onInvalidateLegs &&
+      (pool.invalidatedLegIds.length > 0 || (extra?.invalidatedLegIds.length ?? 0) > 0)
+    ) {
+      const invLegs = extra?.invalidatedLegIds.length
+        ? [...new Set([...pool.invalidatedLegIds, ...extra.invalidatedLegIds])]
+        : pool.invalidatedLegIds;
+      const invManagers = extra?.invalidatedManagers.length
+        ? [...new Set([...pool.invalidatedManagers, ...extra.invalidatedManagers])]
+        : pool.invalidatedManagers;
+      input.onInvalidateLegs(invLegs, invManagers);
+    }
     const hitLegIds = extra?.legIds.length ? [...new Set([...pool.legIds, ...extra.legIds])] : pool.legIds;
     const hitPoolKeys = extra?.touchedPoolKeys.length
       ? [...new Set([...pool.touchedPoolKeys, ...extra.touchedPoolKeys])]
@@ -247,6 +263,7 @@ export interface BuildSqlPoolLegResolverInput {
   readonly poolLogScopes?: PoolLogScopes;
   readonly admitCandidateSelectors?: boolean;
   readonly selectorDefinitionsOverride?: ReadonlyMap<string, SelectorNativeExecutionDefinition>;
+  readonly onInvalidateLegs?: (legIds: readonly string[], managers: readonly string[]) => void;
 }
 
 /**
@@ -284,5 +301,6 @@ export function buildSqlPoolLegResolver(
     extraPoolTouches: finalExtraPoolTouches,
     poolLogScopes,
     familyPoolLogScopes,
+    onInvalidateLegs: input.onInvalidateLegs,
   });
 }

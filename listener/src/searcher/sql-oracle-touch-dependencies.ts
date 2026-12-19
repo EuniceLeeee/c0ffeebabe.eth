@@ -1,4 +1,4 @@
-import { isRethEvmHaltError } from "../shared/rpc/execution-error-classifier.js";
+import { classifyRpcError, isRethEvmHaltError } from "../shared/rpc/execution-error-classifier.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -14,7 +14,24 @@ import type {
   SelectorOracleTouchDeclaration,
   SelectorOracleTouchProbe,
   SelectorRouteCalldataDecoder,
+  SelectorTraceTouchProbe,
 } from "./venues/selector-native-definition.js";
+
+export interface TraceProbeExternalCall {
+  readonly target: string;
+  readonly kind: "call" | "staticcall";
+  readonly sel: string;
+  readonly inputHead: string;
+  readonly sender: string;
+  readonly fromProbe: true;
+}
+
+const PRECOMPILE_MAX = 0x1fn;
+export function isEvmPrecompileAddress(raw: string | null | undefined): boolean {
+  if (!raw || !/^0x0{38}[0-9a-f]{2}$/i.test(raw)) return false;
+  const val = BigInt(raw);
+  return val >= 1n && val <= PRECOMPILE_MAX;
+}
 
 const abi = AbiCoder.defaultAbiCoder();
 const ADDRESS_RE = /^0x[0-9a-f]{40}$/i;
@@ -95,7 +112,7 @@ export function isEvmExecutionRevertError(err: unknown): boolean {
 function validAddr(raw: string | null | undefined): string | null {
   if (!raw || !ADDRESS_RE.test(raw)) return null;
   const lower = raw.toLowerCase();
-  if (lower === ZERO_ADDRESS || lower === NATIVE_SENTINEL) return null;
+  if (lower === ZERO_ADDRESS || lower === NATIVE_SENTINEL || isEvmPrecompileAddress(lower)) return null;
   return lower;
 }
 
@@ -170,6 +187,57 @@ export function collectTraceStatefulTargets(
   }
   if (Array.isArray(rec.calls)) {
     for (const child of rec.calls) collectTraceStatefulTargets(child, excluded, statelessRouters, sink, seenFrames);
+  }
+}
+
+export function collectTraceExternalCalls(
+  frame: unknown,
+  excluded: ReadonlySet<string>,
+  statelessRouters: ReadonlySet<string>,
+  sink: (call: TraceProbeExternalCall) => void,
+  options?: { readonly skipRoot?: boolean; readonly parentFrom?: string },
+  seenFrames = new Set<object>(),
+): void {
+  if (!frame || typeof frame !== "object" || Array.isArray(frame)) return;
+  if (seenFrames.has(frame)) return;
+  seenFrames.add(frame);
+  const rec = frame as Record<string, unknown>;
+  const type = typeof rec.type === "string" ? rec.type.toUpperCase() : "";
+  const input = typeof rec.input === "string" && rec.input.startsWith("0x") ? rec.input.toLowerCase() : "0x";
+  const to = typeof rec.to === "string" ? validAddr(rec.to) : null;
+  const from =
+    (typeof rec.from === "string" ? validAddr(rec.from) : null) ??
+    options?.parentFrom ??
+    undefined;
+  if (
+    options?.skipRoot !== true &&
+    to &&
+    (type === "CALL" || type === "STATICCALL") &&
+    !input.startsWith(DECIMALS_SEL) &&
+    !excluded.has(to) &&
+    !statelessRouters.has(to)
+  ) {
+    sink({
+      target: to,
+      kind: type === "STATICCALL" ? "staticcall" : "call",
+      sel: input.length >= 10 ? input.slice(0, 10) : "0x",
+      inputHead: input.slice(0, 522),
+      sender: from ?? to,
+      fromProbe: true,
+    });
+  }
+  if (Array.isArray(rec.calls)) {
+    const nextParentFrom = to ?? from;
+    for (const child of rec.calls) {
+      collectTraceExternalCalls(
+        child,
+        excluded,
+        statelessRouters,
+        sink,
+        { skipRoot: false, parentFrom: nextParentFrom },
+        seenFrames,
+      );
+    }
   }
 }
 
@@ -667,6 +735,139 @@ export async function resolveSqlOracleTouchDependencies(input: {
   return results;
 }
 
+function createPinnedOfflineTouchRpcClient(input: {
+  readonly rpcUrl: string;
+  readonly maxRpcAttempts?: number;
+  readonly retryBaseDelayMs?: number;
+  readonly timeoutMs?: number;
+  readonly errorLabel?: string;
+}): {
+  readonly rpcSingle: (method: string, params: unknown[]) => Promise<unknown>;
+} {
+  const maxRpcAttempts = Math.max(1, input.maxRpcAttempts ?? 8);
+  const retryBaseDelayMs = Math.max(1, input.retryBaseDelayMs ?? 400);
+  const timeoutMs = Math.max(1_000, input.timeoutMs ?? 20_000);
+  let rpcCounter = 1;
+  let throttleUntilMs = 0;
+
+  const sleepMs = (ms: number): Promise<void> =>
+    ms <= 0 ? Promise.resolve() : new Promise((resolve) => setTimeout(resolve, ms));
+
+  const parseRetryAfterMs = (headerVal: string | null): number | null => {
+    if (!headerVal) return null;
+    const secs = Number(headerVal);
+    if (Number.isFinite(secs) && secs >= 0) return Math.min(15_000, Math.ceil(secs * 1000));
+    const dateMs = Date.parse(headerVal);
+    if (Number.isFinite(dateMs)) return Math.min(15_000, Math.max(0, dateMs - Date.now()));
+    return null;
+  };
+
+  const isTransientRpcTransportError = (err: unknown): boolean => {
+    if (!err || typeof err !== "object") return false;
+    const rec = err as {
+      evmRevert?: boolean;
+      status?: number;
+      rpcCode?: number;
+      name?: string;
+      message?: string;
+    };
+    if (rec.evmRevert === true) return false;
+    if (rec.status === 429 || rec.status === 408 || rec.status === 500 || rec.status === 502 || rec.status === 503 || rec.status === 504) {
+      return true;
+    }
+    if (rec.rpcCode === 429 || rec.rpcCode === -32005 || rec.rpcCode === -32002 || rec.rpcCode === -32016) {
+      return true;
+    }
+    if (rec.name === "AbortError" || rec.name === "TimeoutError" || rec.name === "TypeError") {
+      return true;
+    }
+    const msg = typeof rec.message === "string" ? rec.message.toLowerCase() : "";
+    return (
+      msg.includes("429") ||
+      msg.includes("rate limit") ||
+      msg.includes("rate-limit") ||
+      msg.includes("too many requests") ||
+      msg.includes("compute units per second") ||
+      (msg.includes("exceeded") && msg.includes("capacity")) ||
+      msg.includes("throttl") ||
+      msg.includes("timeout") ||
+      msg.includes("timed out") ||
+      msg.includes("econnreset") ||
+      msg.includes("etimedout") ||
+      msg.includes("socket hang up") ||
+      msg.includes("fetch failed") ||
+      msg.includes("temporarily unavailable")
+    );
+  };
+
+  const rpcSingleUncached = async (method: string, params: unknown[]): Promise<unknown> => {
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= maxRpcAttempts; attempt++) {
+      const waitGateMs = throttleUntilMs - Date.now();
+      if (waitGateMs > 0) await sleepMs(waitGateMs);
+      let retryAfterHeaderMs: number | null = null;
+      try {
+        const res = await fetch(input.rpcUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: rpcCounter++, method, params }),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (!res.ok) {
+          retryAfterHeaderMs = parseRetryAfterMs(res.headers?.get?.("retry-after") ?? null);
+          const httpErr = new Error(`${input.errorLabel ?? "oracle fact RPC"} HTTP ${res.status}`) as Error & { status?: number };
+          httpErr.status = res.status;
+          throw httpErr;
+        }
+        const body = (await res.json()) as {
+          result?: unknown;
+          error?: { code?: number; message?: string; data?: unknown } | string | null;
+        };
+        if (body.error != null) {
+          const errObj = typeof body.error === "object" ? body.error : { message: String(body.error) };
+          const errMsg = typeof errObj.message === "string" ? errObj.message : String(body.error);
+          const rpcErr = new Error(errMsg) as Error & { rpcCode?: number; data?: unknown; evmRevert?: boolean };
+          if (typeof errObj.code === "number") rpcErr.rpcCode = errObj.code;
+          if (errObj.data !== undefined) rpcErr.data = errObj.data;
+          if (isEvmExecutionRevertError(rpcErr)) {
+            rpcErr.evmRevert = true;
+          }
+          throw rpcErr;
+        }
+        return body.result;
+      } catch (err) {
+        lastErr = err;
+        if (attempt >= maxRpcAttempts || !isTransientRpcTransportError(err)) {
+          throw err;
+        }
+        const expDelay = Math.min(10_000, retryBaseDelayMs * 2 ** (attempt - 1));
+        const jitter = Math.floor(Math.random() * Math.min(300, retryBaseDelayMs));
+        const delayMs = Math.max(retryAfterHeaderMs ?? 0, expDelay + jitter);
+        throttleUntilMs = Math.max(throttleUntilMs, Date.now() + delayMs);
+        await sleepMs(delayMs);
+      }
+    }
+    throw lastErr;
+  };
+
+  // Deduplicate identical (method, params) probes across sibling edges at the same anchor block.
+  // Never caches failures after retries are exhausted (strict fail-closed).
+  const rpcMemo = new Map<string, Promise<unknown>>();
+  const rpcSingle = (method: string, params: unknown[]): Promise<unknown> => {
+    const key = `${method}:${JSON.stringify(params)}`;
+    const existing = rpcMemo.get(key);
+    if (existing) return existing;
+    const pending = rpcSingleUncached(method, params).catch((err) => {
+      rpcMemo.delete(key);
+      throw err;
+    });
+    rpcMemo.set(key, pending);
+    return pending;
+  };
+
+  return { rpcSingle };
+}
+
 /**
  * Shared offline per-edge Oracle touch proof resolver used by both Unified Acceptance
  * (`protocol-acceptance-test.ts`) and Ready 7200 companion table materialization
@@ -737,126 +938,12 @@ export async function resolveVerifiedOfflineOracleTouchFacts(input: {
   }
 
   const blockTag = input.anchorBlockHash;
-  const maxRpcAttempts = Math.max(1, input.maxRpcAttempts ?? 8);
-  const retryBaseDelayMs = Math.max(1, input.retryBaseDelayMs ?? 400);
   const effectiveConcurrency = Math.max(1, Math.min(16, input.concurrency ?? 6));
-  let rpcCounter = 1;
-  let throttleUntilMs = 0;
-
-  const sleepMs = (ms: number): Promise<void> =>
-    ms <= 0 ? Promise.resolve() : new Promise((resolve) => setTimeout(resolve, ms));
-
-  const parseRetryAfterMs = (headerVal: string | null): number | null => {
-    if (!headerVal) return null;
-    const secs = Number(headerVal);
-    if (Number.isFinite(secs) && secs >= 0) return Math.min(15_000, Math.ceil(secs * 1000));
-    const dateMs = Date.parse(headerVal);
-    if (Number.isFinite(dateMs)) return Math.min(15_000, Math.max(0, dateMs - Date.now()));
-    return null;
-  };
-
-  const isTransientRpcTransportError = (err: unknown): boolean => {
-    if (!err || typeof err !== "object") return false;
-    const rec = err as {
-      evmRevert?: boolean;
-      status?: number;
-      rpcCode?: number;
-      name?: string;
-      message?: string;
-    };
-    if (rec.evmRevert === true) return false;
-    if (rec.status === 429 || rec.status === 408 || rec.status === 500 || rec.status === 502 || rec.status === 503 || rec.status === 504) {
-      return true;
-    }
-    if (rec.rpcCode === 429 || rec.rpcCode === -32005 || rec.rpcCode === -32002 || rec.rpcCode === -32016) {
-      return true;
-    }
-    if (rec.name === "AbortError" || rec.name === "TimeoutError" || rec.name === "TypeError") {
-      return true;
-    }
-    const msg = typeof rec.message === "string" ? rec.message.toLowerCase() : "";
-    return (
-      msg.includes("429") ||
-      msg.includes("rate limit") ||
-      msg.includes("rate-limit") ||
-      msg.includes("too many requests") ||
-      msg.includes("compute units per second") ||
-      msg.includes("exceeded") && msg.includes("capacity") ||
-      msg.includes("throttl") ||
-      msg.includes("timeout") ||
-      msg.includes("timed out") ||
-      msg.includes("econnreset") ||
-      msg.includes("etimedout") ||
-      msg.includes("socket hang up") ||
-      msg.includes("fetch failed") ||
-      msg.includes("temporarily unavailable")
-    );
-  };
-
-  const rpcSingleUncached = async (method: string, params: unknown[]): Promise<unknown> => {
-    let lastErr: unknown;
-    for (let attempt = 1; attempt <= maxRpcAttempts; attempt++) {
-      const waitGateMs = throttleUntilMs - Date.now();
-      if (waitGateMs > 0) await sleepMs(waitGateMs);
-      let retryAfterHeaderMs: number | null = null;
-      try {
-        const res = await fetch(input.rpcUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ jsonrpc: "2.0", id: rpcCounter++, method, params }),
-          signal: AbortSignal.timeout(20_000),
-        });
-        if (!res.ok) {
-          retryAfterHeaderMs = parseRetryAfterMs(res.headers?.get?.("retry-after") ?? null);
-          const httpErr = new Error(`oracle fact RPC HTTP ${res.status}`) as Error & { status?: number };
-          httpErr.status = res.status;
-          throw httpErr;
-        }
-        const body = (await res.json()) as {
-          result?: unknown;
-          error?: { code?: number; message?: string; data?: unknown } | string | null;
-        };
-        if (body.error != null) {
-          const errObj = typeof body.error === "object" ? body.error : { message: String(body.error) };
-          const errMsg = typeof errObj.message === "string" ? errObj.message : String(body.error);
-          const rpcErr = new Error(errMsg) as Error & { rpcCode?: number; data?: unknown; evmRevert?: boolean };
-          if (typeof errObj.code === "number") rpcErr.rpcCode = errObj.code;
-          if (errObj.data !== undefined) rpcErr.data = errObj.data;
-          if (isEvmExecutionRevertError(rpcErr)) {
-            rpcErr.evmRevert = true;
-          }
-          throw rpcErr;
-        }
-        return body.result;
-      } catch (err) {
-        lastErr = err;
-        if (attempt >= maxRpcAttempts || !isTransientRpcTransportError(err)) {
-          throw err;
-        }
-        const expDelay = Math.min(10_000, retryBaseDelayMs * 2 ** (attempt - 1));
-        const jitter = Math.floor(Math.random() * Math.min(300, retryBaseDelayMs));
-        const delayMs = Math.max(retryAfterHeaderMs ?? 0, expDelay + jitter);
-        throttleUntilMs = Math.max(throttleUntilMs, Date.now() + delayMs);
-        await sleepMs(delayMs);
-      }
-    }
-    throw lastErr;
-  };
-
-  // Deduplicate identical (method, params) probes across sibling edges at the same anchor block.
-  // Never caches failures after retries are exhausted (strict fail-closed).
-  const rpcMemo = new Map<string, Promise<unknown>>();
-  const rpcSingle = (method: string, params: unknown[]): Promise<unknown> => {
-    const key = `${method}:${JSON.stringify(params)}`;
-    const existing = rpcMemo.get(key);
-    if (existing) return existing;
-    const pending = rpcSingleUncached(method, params).catch((err) => {
-      rpcMemo.delete(key);
-      throw err;
-    });
-    rpcMemo.set(key, pending);
-    return pending;
-  };
+  const { rpcSingle } = createPinnedOfflineTouchRpcClient({
+    rpcUrl: input.rpcUrl,
+    maxRpcAttempts: input.maxRpcAttempts ?? 8,
+    retryBaseDelayMs: input.retryBaseDelayMs ?? 400,
+  });
 
   const resolvedTouches = await resolveSqlOracleTouchDependencies({
     edges: oracleEdges,
@@ -914,4 +1001,608 @@ export async function resolveVerifiedOfflineOracleTouchFacts(input: {
   }
 
   return out;
+}
+
+export type TraceProbeEdgeInput = Pick<
+  SqlPriceEdge,
+  "candidateInstanceKey" | "selector" | "poolAddress" | "tokenIn" | "tokenOut" | "hookData" | "executionParamEvidence"
+>;
+
+interface CompiledTraceProbeGroup {
+  readonly groupKey: string;
+  readonly selector: string;
+  readonly probeId: string;
+  readonly to: string;
+  readonly from: string | undefined;
+  readonly defaultSender: string;
+  readonly gas: string | undefined;
+  readonly stateOverrides: Record<string, Record<string, string>> | undefined;
+  readonly encodedCalls: readonly string[];
+  readonly stopOnFirstHit: boolean;
+  readonly maxDiscoveredTargets: number;
+  readonly includeTargetInTouches: boolean;
+  readonly excludedAddresses: ReadonlySet<string>;
+  readonly statelessRouters: ReadonlySet<string>;
+  readonly edgeIds: string[];
+}
+
+function readEdgeObservedDescriptorMap(
+  edge: Pick<SqlPriceEdge, "executionParamEvidence">,
+): ReadonlyMap<string, string> {
+  const out = new Map<string, string>();
+  const ev = edge.executionParamEvidence;
+  if (!ev || ev.consensus !== "uniform" || !Array.isArray(ev.recipes)) return out;
+  for (const recipe of ev.recipes) {
+    if (!recipe || !Array.isArray(recipe.observed)) continue;
+    for (const obs of recipe.observed) {
+      if (obs && typeof obs.key === "string" && typeof obs.value === "string") {
+        out.set(obs.key, obs.value);
+      }
+    }
+  }
+  return out;
+}
+
+function resolveTraceProbeValue(
+  expr: unknown,
+  ctx: {
+    readonly edge: TraceProbeEdgeInput;
+    readonly desc: ReadonlyMap<string, string>;
+    readonly to?: string;
+  },
+): { readonly ok: boolean; readonly value: unknown } {
+  if (typeof expr === "boolean" || typeof expr === "number") {
+    return { ok: true, value: expr };
+  }
+  if (Array.isArray(expr)) {
+    const out: unknown[] = [];
+    for (const item of expr) {
+      const r = resolveTraceProbeValue(item, ctx);
+      if (!r.ok) return { ok: false, value: undefined };
+      out.push(r.value);
+    }
+    return { ok: true, value: out };
+  }
+  if (typeof expr === "string") {
+    if (expr === "$pool") return { ok: true, value: ctx.edge.poolAddress.toLowerCase() };
+    if (expr === "$tokenIn") return { ok: true, value: ctx.edge.tokenIn.toLowerCase() };
+    if (expr === "$tokenOut") return { ok: true, value: ctx.edge.tokenOut.toLowerCase() };
+    if (expr === "$weth") return { ok: true, value: WETH_LOWER };
+    if (expr === "$to") return ctx.to ? { ok: true, value: ctx.to } : { ok: false, value: undefined };
+    if (expr === "$hookData") {
+      const hd =
+        typeof ctx.edge.hookData === "string" && /^0x(?:[0-9a-f]{2})*$/i.test(ctx.edge.hookData)
+          ? ctx.edge.hookData.toLowerCase()
+          : "0x";
+      return { ok: true, value: hd };
+    }
+    if (expr.startsWith("$descriptor.")) {
+      const key = expr.slice(1); // "descriptor.xxx"
+      const v = ctx.desc.get(key);
+      if (v === undefined) return { ok: false, value: undefined };
+      return { ok: true, value: v };
+    }
+    return { ok: true, value: expr };
+  }
+  return { ok: false, value: undefined };
+}
+
+function resolveTraceProbeAddress(
+  expr: string,
+  ctx: {
+    readonly edge: TraceProbeEdgeInput;
+    readonly desc: ReadonlyMap<string, string>;
+    readonly to?: string;
+  },
+): string | null {
+  const r = resolveTraceProbeValue(expr, ctx);
+  if (!r.ok || typeof r.value !== "string") return null;
+  return validAddr(r.value);
+}
+
+function buildDeclarativeTraceProbePlan(input: {
+  readonly edges: readonly TraceProbeEdgeInput[];
+  readonly definitions: ReadonlyMap<string, Pick<SelectorNativeExecutionDefinition, "touchedScopes" | "oracleTouch">>;
+}): {
+  readonly groups: readonly CompiledTraceProbeGroup[];
+  readonly matchedEdgeKeys: ReadonlySet<string>;
+  readonly declPayload: readonly [string, unknown][];
+} {
+  const probesBySelector = new Map<
+    string,
+    { readonly probes: readonly SelectorTraceTouchProbe[]; readonly stateless: ReadonlySet<string> }
+  >();
+  const declPayload: Array<[string, unknown]> = [];
+  for (const [sel, def] of [...input.definitions.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const tp = def.touchedScopes?.traceProbes;
+    if (!tp || tp.length === 0) continue;
+    const lowSel = sel.toLowerCase();
+    const stateless = new Set<string>([
+      ...(def.touchedScopes?.statelessRouters ?? []).map((a) => a.toLowerCase()),
+      ...(def.oracleTouch?.statelessRouters ?? []).map((a) => a.toLowerCase()),
+    ]);
+    probesBySelector.set(lowSel, { probes: tp, stateless });
+    declPayload.push([lowSel, { traceProbes: tp, stateless: [...stateless].sort() }]);
+  }
+  if (probesBySelector.size === 0) {
+    return { groups: [], matchedEdgeKeys: new Set(), declPayload };
+  }
+
+  const edgesBySelector = new Map<string, TraceProbeEdgeInput[]>();
+  for (const edge of input.edges) {
+    const lowSel = edge.selector.toLowerCase();
+    if (!probesBySelector.has(lowSel)) continue;
+    let list = edgesBySelector.get(lowSel);
+    if (!list) {
+      list = [];
+      edgesBySelector.set(lowSel, list);
+    }
+    list.push(edge);
+  }
+
+  const groupMap = new Map<string, CompiledTraceProbeGroup>();
+  const matchedEdgeKeys = new Set<string>();
+
+  for (const [sel, { probes, stateless }] of probesBySelector.entries()) {
+    const famEdges = edgesBySelector.get(sel);
+    if (!famEdges || famEdges.length === 0) continue;
+    const descByEdge = new Map<TraceProbeEdgeInput, ReadonlyMap<string, string>>();
+    for (const e of famEdges) descByEdge.set(e, readEdgeObservedDescriptorMap(e));
+
+    for (const probe of probes) {
+      // First pass: count maxEdgesPerKey across edges that satisfy poolAddressEquals + non-zero key.
+      const keyCounts = new Map<string, number>();
+      const preMatched: Array<{
+        readonly edge: TraceProbeEdgeInput;
+        readonly desc: ReadonlyMap<string, string>;
+        readonly countKey: string | null;
+      }> = [];
+      for (const edge of famEdges) {
+        if (probe.when?.poolAddressEquals && edge.poolAddress.toLowerCase() !== probe.when.poolAddressEquals.toLowerCase()) {
+          continue;
+        }
+        const desc = descByEdge.get(edge)!;
+        let countKey: string | null = null;
+        if (probe.when?.maxEdgesPerKey) {
+          const r = resolveTraceProbeValue(probe.when.maxEdgesPerKey.expr, { edge, desc });
+          if (!r.ok || typeof r.value !== "string") continue;
+          const normKey = ADDRESS_RE.test(r.value) ? validAddr(r.value) : r.value.toLowerCase();
+          if (!normKey) continue;
+          countKey = normKey;
+          keyCounts.set(countKey, (keyCounts.get(countKey) ?? 0) + 1);
+        }
+        preMatched.push({ edge, desc, countKey });
+      }
+
+      for (const { edge, desc, countKey } of preMatched) {
+        if (probe.when?.maxEdgesPerKey && countKey !== null) {
+          if ((keyCounts.get(countKey) ?? 0) > probe.when.maxEdgesPerKey.max) continue;
+        }
+        if (probe.when?.addressBitmask) {
+          const bitAddr = resolveTraceProbeAddress(probe.when.addressBitmask.expr, { edge, desc });
+          if (!bitAddr) continue;
+          const lowMask = (1n << BigInt(probe.when.addressBitmask.lowBits)) - 1n;
+          const maskVal = BigInt(probe.when.addressBitmask.mask);
+          if (((BigInt(bitAddr) & lowMask) & maskVal) === 0n) continue;
+        }
+        const to = resolveTraceProbeAddress(probe.to, { edge, desc });
+        if (!to) continue;
+        const from = probe.from !== undefined ? (resolveTraceProbeAddress(probe.from, { edge, desc, to }) ?? undefined) : undefined;
+        if (probe.from !== undefined && !from) continue;
+
+        const encodedCalls: string[] = [];
+        let encodeOk = true;
+        for (const callSpec of probe.calls) {
+          const resolvedArgs = resolveTraceProbeValue(callSpec.args, { edge, desc, to });
+          if (!resolvedArgs.ok || !Array.isArray(resolvedArgs.value)) {
+            encodeOk = false;
+            break;
+          }
+          try {
+            encodedCalls.push(encodeSignatureCall(callSpec.call, resolvedArgs.value).toLowerCase());
+          } catch {
+            encodeOk = false;
+            break;
+          }
+        }
+        if (!encodeOk || encodedCalls.length === 0) continue;
+
+        let stateOverrides: Record<string, Record<string, string>> | undefined;
+        if (probe.stateOverrides && probe.stateOverrides.length > 0) {
+          stateOverrides = {};
+          let ovOk = true;
+          for (const ov of probe.stateOverrides) {
+            const ovAddr = resolveTraceProbeAddress(ov.address, { edge, desc, to });
+            if (!ovAddr) {
+              ovOk = false;
+              break;
+            }
+            const entry: Record<string, string> = {};
+            if (ov.code !== undefined) entry.code = ov.code.toLowerCase();
+            if (ov.balance !== undefined) entry.balance = ov.balance.toLowerCase();
+            stateOverrides[ovAddr] = entry;
+          }
+          if (!ovOk) continue;
+        }
+
+        const excludedAddresses = new Set<string>([ZERO_ADDRESS, NATIVE_SENTINEL]);
+        for (const ex of probe.excludeAddresses ?? []) {
+          const exAddr = resolveTraceProbeAddress(ex, { edge, desc, to });
+          if (exAddr) excludedAddresses.add(exAddr);
+        }
+
+        const stopOnFirstHit = probe.stopOnFirstHit === true;
+        const maxDiscoveredTargets = probe.maxDiscoveredTargets ?? 16;
+        const includeTargetInTouches = probe.includeTargetInTouches !== false;
+        const groupKey = createHash("sha256")
+          .update(
+            JSON.stringify({
+              sel,
+              probeId: probe.id,
+              to,
+              from: from ?? null,
+              gas: probe.gas?.toLowerCase() ?? null,
+              stateOverrides: stateOverrides
+                ? Object.entries(stateOverrides).sort(([a], [b]) => a.localeCompare(b))
+                : null,
+              encodedCalls,
+              stopOnFirstHit,
+              maxDiscoveredTargets,
+              includeTargetInTouches,
+              excluded: [...excludedAddresses].sort(),
+            }),
+          )
+          .digest("hex");
+
+        let group = groupMap.get(groupKey);
+        if (!group) {
+          group = {
+            groupKey,
+            selector: sel,
+            probeId: probe.id,
+            to,
+            from,
+            defaultSender: from ?? edge.poolAddress.toLowerCase(),
+            gas: probe.gas?.toLowerCase(),
+            stateOverrides,
+            encodedCalls,
+            stopOnFirstHit,
+            maxDiscoveredTargets,
+            includeTargetInTouches,
+            excludedAddresses,
+            statelessRouters: stateless,
+            edgeIds: [],
+          };
+          groupMap.set(groupKey, group);
+        }
+        group.edgeIds.push(edge.candidateInstanceKey);
+        matchedEdgeKeys.add(edge.candidateInstanceKey);
+      }
+    }
+  }
+
+  const groups = [...groupMap.values()].sort((a, b) => a.groupKey.localeCompare(b.groupKey));
+  for (const g of groups) g.edgeIds.sort();
+  return { groups, matchedEdgeKeys, declPayload };
+}
+
+/**
+ * Pure protocol-agnostic declarative `traceProbes` executor (reads `touchedScopes.traceProbes`
+ * from selector family definitions). Preserves full `CALL`/`STATICCALL` metadata (`sender`,
+ * `target`, `sel`, `inputHead`) so discovered targets pass through the exact same Parquet fact
+ * & scoped-singleton pipeline as witness traces.
+ */
+export async function resolveDeclarativeTraceProbeCalls(input: {
+  readonly edges: readonly TraceProbeEdgeInput[];
+  readonly definitions: ReadonlyMap<string, Pick<SelectorNativeExecutionDefinition, "touchedScopes" | "oracleTouch">>;
+  readonly traceCall: (
+    to: string,
+    data: string,
+    from?: string,
+    options?: { readonly gas?: string; readonly stateOverrides?: Record<string, unknown> },
+  ) => Promise<unknown>;
+  readonly signal?: AbortSignal;
+  readonly concurrency?: number;
+  readonly onUnverified?: (edgeIds: readonly string[], reason: string) => void;
+}): Promise<{
+  readonly tracedCallsByEdge: ReadonlyMap<string, readonly TraceProbeExternalCall[]>;
+  readonly unverifiedEdgeKeys: ReadonlySet<string>;
+  readonly matchedEdgeCount: number;
+}> {
+  const plan = buildDeclarativeTraceProbePlan({
+    edges: input.edges,
+    definitions: input.definitions,
+  });
+  if (plan.groups.length === 0) {
+    return { tracedCallsByEdge: new Map(), unverifiedEdgeKeys: new Set(), matchedEdgeCount: 0 };
+  }
+
+  const byEdgeMutable = new Map<string, TraceProbeExternalCall[]>();
+  const unverifiedEdgeKeys = new Set<string>();
+  const workerCount = Math.max(1, Math.min(input.concurrency ?? 12, plan.groups.length));
+  let cursor = 0;
+
+  const workers = Array.from({ length: workerCount }, async () => {
+    for (;;) {
+      input.signal?.throwIfAborted();
+      const idx = cursor++;
+      if (idx >= plan.groups.length) return;
+      const group = plan.groups[idx]!;
+      const discoveredTargets = new Set<string>();
+      const seenCallKeys = new Set<string>();
+      const collected: TraceProbeExternalCall[] = [];
+      let infraFailure: string | undefined;
+
+      for (const data of group.encodedCalls) {
+        input.signal?.throwIfAborted();
+        let trace: unknown;
+        try {
+          trace = await input.traceCall(group.to, data, group.from, {
+            ...(group.gas ? { gas: group.gas } : {}),
+            ...(group.stateOverrides ? { stateOverrides: group.stateOverrides } : {}),
+          });
+        } catch (err) {
+          if (input.signal?.aborted) throw err;
+          const category = classifyRpcError(err);
+          if (
+            category === "quota" ||
+            category === "transient" ||
+            category === "deadline" ||
+            category === "malformed" ||
+            !isEvmExecutionRevertError(err)
+          ) {
+            infraFailure ??= category;
+          }
+          continue;
+        }
+        if (!trace) continue;
+        let hitInThisCall = 0;
+        collectTraceExternalCalls(
+          trace,
+          group.excludedAddresses,
+          group.statelessRouters,
+          (extCall) => {
+            if (!discoveredTargets.has(extCall.target) && discoveredTargets.size >= group.maxDiscoveredTargets) {
+              return;
+            }
+            discoveredTargets.add(extCall.target);
+            hitInThisCall++;
+            const ck = `${extCall.target}|${extCall.kind}|${extCall.sel}|${extCall.sender}|${extCall.inputHead}`;
+            if (!seenCallKeys.has(ck)) {
+              seenCallKeys.add(ck);
+              collected.push(Object.freeze(extCall));
+            }
+          },
+          { skipRoot: true, parentFrom: group.to },
+        );
+        if (group.stopOnFirstHit && hitInThisCall > 0) {
+          break;
+        }
+      }
+
+      if (infraFailure !== undefined) {
+        for (const eid of group.edgeIds) unverifiedEdgeKeys.add(eid);
+        input.onUnverified?.(
+          group.edgeIds,
+          `traceProbe ${group.selector}:${group.probeId} (${group.to}) failed on infrastructure (${infraFailure})`,
+        );
+        continue;
+      }
+
+      const finalCalls: TraceProbeExternalCall[] = [];
+      if (group.includeTargetInTouches) {
+        const firstData = group.encodedCalls[0] ?? "0x";
+        finalCalls.push(
+          Object.freeze({
+            target: group.to,
+            kind: "call",
+            sel: firstData.length >= 10 ? firstData.slice(0, 10) : "0x",
+            inputHead: firstData.slice(0, 522),
+            sender: group.defaultSender,
+            fromProbe: true,
+          }),
+        );
+      }
+      collected.sort(
+        (a, b) =>
+          a.target.localeCompare(b.target) ||
+          a.kind.localeCompare(b.kind) ||
+          a.sel.localeCompare(b.sel) ||
+          a.inputHead.localeCompare(b.inputHead),
+      );
+      for (const c of collected) finalCalls.push(c);
+
+      for (const eid of group.edgeIds) {
+        let arr = byEdgeMutable.get(eid);
+        if (!arr) {
+          arr = [];
+          byEdgeMutable.set(eid, arr);
+        }
+        arr.push(...finalCalls);
+      }
+    }
+  });
+
+  await Promise.all(workers);
+
+  const tracedCallsByEdge = new Map<string, readonly TraceProbeExternalCall[]>();
+  for (const [eid, list] of byEdgeMutable.entries()) {
+    if (unverifiedEdgeKeys.has(eid)) continue;
+    tracedCallsByEdge.set(eid, Object.freeze(list));
+  }
+  return {
+    tracedCallsByEdge,
+    unverifiedEdgeKeys,
+    matchedEdgeCount: plan.matchedEdgeKeys.size,
+  };
+}
+
+/**
+ * Shared anchor-pinned, cached offline `traceProbes` resolver called by the unified Touch
+ * production pipeline (used by both Unified Acceptance and Ready 7200).
+ * Cache key binds engineFingerprint + anchorBlockHash + traceProbes declarations + every matched
+ * probe group's inputs (descriptors, hookData, calls). Never writes cache when any edge is
+ * unverified due to infrastructure failure (fail-closed, clean retry on recovery).
+ */
+export async function resolveVerifiedOfflineTraceProbeCalls(input: {
+  readonly rpcUrl?: string;
+  readonly anchorBlock: number;
+  readonly anchorBlockHash: string;
+  readonly cacheDir: string;
+  readonly edges: readonly TraceProbeEdgeInput[];
+  readonly definitions: ReadonlyMap<string, Pick<SelectorNativeExecutionDefinition, "touchedScopes" | "oracleTouch">>;
+  readonly concurrency?: number;
+  readonly maxRpcAttempts?: number;
+  readonly retryBaseDelayMs?: number;
+  readonly log?: (msg: string) => void;
+}): Promise<{
+  readonly tracedCallsByEdge: ReadonlyMap<string, readonly TraceProbeExternalCall[]>;
+  readonly unverifiedEdgeKeys: ReadonlySet<string>;
+  readonly matchedEdgeCount: number;
+  readonly fromCache: boolean;
+}> {
+  const plan = buildDeclarativeTraceProbePlan({
+    edges: input.edges,
+    definitions: input.definitions,
+  });
+  if (plan.groups.length === 0) {
+    return {
+      tracedCallsByEdge: new Map(),
+      unverifiedEdgeKeys: new Set(),
+      matchedEdgeCount: 0,
+      fromCache: false,
+    };
+  }
+
+  const engineFingerprint = computeTouchedEngineFingerprint();
+  const cacheFingerprint = createHash("sha256")
+    .update(
+      JSON.stringify({
+        v: 1,
+        engineFingerprint,
+        anchorBlock: input.anchorBlock,
+        anchorBlockHash: input.anchorBlockHash.toLowerCase(),
+        decls: plan.declPayload,
+        groups: plan.groups.map((g) => [g.groupKey, g.edgeIds]),
+      }),
+    )
+    .digest("hex");
+
+  const cachePath = join(input.cacheDir, "verified-trace-probe-facts.json");
+  if (existsSync(cachePath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(cachePath, "utf8")) as {
+        format?: string;
+        fingerprint?: string;
+        callsByEdge?: Record<string, TraceProbeExternalCall[]>;
+      };
+      if (
+        parsed.format === "verified-trace-probe-facts/v1" &&
+        parsed.fingerprint === cacheFingerprint &&
+        parsed.callsByEdge &&
+        typeof parsed.callsByEdge === "object"
+      ) {
+        const restored = new Map<string, readonly TraceProbeExternalCall[]>();
+        for (const [ek, calls] of Object.entries(parsed.callsByEdge)) {
+          if (Array.isArray(calls) && calls.length > 0) {
+            restored.set(
+              ek,
+              Object.freeze(
+                calls.map((c) =>
+                  Object.freeze({
+                    target: String(c.target).toLowerCase(),
+                    kind: c.kind === "staticcall" ? "staticcall" : "call",
+                    sel: String(c.sel).toLowerCase(),
+                    inputHead: String(c.inputHead).toLowerCase(),
+                    sender: String(c.sender).toLowerCase(),
+                    fromProbe: true as const,
+                  }),
+                ),
+              ),
+            );
+          }
+        }
+        input.log?.(
+          `[trace-probes] Loaded warm verified cache (${restored.size}/${plan.matchedEdgeKeys.size} edges) from ${cachePath}`,
+        );
+        return {
+          tracedCallsByEdge: restored,
+          unverifiedEdgeKeys: new Set(),
+          matchedEdgeCount: plan.matchedEdgeKeys.size,
+          fromCache: true,
+        };
+      }
+    } catch {
+      // Recompute cleanly on corrupt cache.
+    }
+  }
+
+  const rpcUrl = input.rpcUrl?.trim() ?? "";
+  if (!rpcUrl) {
+    throw new Error(
+      `Touch traceProbes resolution requires rpcUrl or warm verified cache for ${plan.matchedEdgeKeys.size} matched edges`,
+    );
+  }
+
+  const blockTag = input.anchorBlockHash;
+  const effectiveConcurrency = Math.max(1, Math.min(16, input.concurrency ?? 8));
+  const { rpcSingle } = createPinnedOfflineTouchRpcClient({
+    rpcUrl,
+    maxRpcAttempts: input.maxRpcAttempts ?? 4,
+    retryBaseDelayMs: input.retryBaseDelayMs ?? 120,
+    errorLabel: "trace probe RPC",
+  });
+
+  const resolved = await resolveDeclarativeTraceProbeCalls({
+    edges: input.edges,
+    definitions: input.definitions,
+    concurrency: effectiveConcurrency,
+    traceCall: async (to, data, from, opts) => {
+      const txObj: Record<string, unknown> = { to, data };
+      if (from) txObj.from = from;
+      if (opts?.gas) txObj.gas = opts.gas;
+      const tracerCfg: Record<string, unknown> = { tracer: "callTracer" };
+      if (opts?.stateOverrides) tracerCfg.stateOverrides = opts.stateOverrides;
+      return rpcSingle("debug_traceCall", [txObj, blockTag, tracerCfg]);
+    },
+    onUnverified: (edgeIds, reason) => {
+      input.log?.(`[trace-probes] unverified (${edgeIds.length} edges): ${reason}`);
+    },
+  });
+
+  if (resolved.unverifiedEdgeKeys.size === 0) {
+    const callsByEdgeObj: Record<string, readonly TraceProbeExternalCall[]> = {};
+    for (const [ek, calls] of [...resolved.tracedCallsByEdge.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+      if (calls.length > 0) callsByEdgeObj[ek] = calls;
+    }
+    try {
+      mkdirSync(input.cacheDir, { recursive: true });
+      const tmp = `${cachePath}.tmp.${process.pid}.${randomUUID()}`;
+      writeFileSync(
+        tmp,
+        JSON.stringify(
+          {
+            format: "verified-trace-probe-facts/v1",
+            engineFingerprint,
+            anchorBlock: input.anchorBlock,
+            anchorBlockHash: input.anchorBlockHash.toLowerCase(),
+            fingerprint: cacheFingerprint,
+            callsByEdge: callsByEdgeObj,
+          },
+          null,
+          2,
+        ) + "\n",
+        "utf8",
+      );
+      renameSync(tmp, cachePath);
+    } catch {
+      // Non-fatal on read-only test fixtures.
+    }
+  } else {
+    input.log?.(
+      `[trace-probes] Skipped cache write because ${resolved.unverifiedEdgeKeys.size} edges failed verification on infrastructure`,
+    );
+  }
+
+  return { ...resolved, fromCache: false };
 }

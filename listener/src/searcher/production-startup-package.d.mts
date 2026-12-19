@@ -258,6 +258,13 @@ export function withScopedOrderflowSourceExtensions<T>(
   fn: () => T,
 ): T;
 export function parseExplicitOrderflowSources(raw: string): readonly string[];
+export function resolveDefaultOptionalOrderflowSources(
+  strategy?: string,
+  options?: {
+    readonly includeServo?: boolean;
+    readonly includeMevShare?: boolean;
+  },
+): readonly string[];
 export function resolveSelectedOptionalOrderflowSources(
   strategy?: string,
   options?: {
@@ -343,6 +350,7 @@ export declare const PRODUCTION_STARTUP_REVERT_FILTER: "0" | "1";
 export declare const STARTUP_REVERT_FILTER_PURPOSE_EXEMPTIONS: Readonly<
   Record<"replay" | "single-block-diagnostic", Readonly<{ value: "0" | "1"; rationale: string }>>
 >;
+export declare function readSealedReleaseStartupRevertFilter(releaseDir: string): "0" | "1";
 export declare function resolveStartupRevertFilterDefault(
   purpose: "live" | "acceptance" | "replay" | "single-block-diagnostic",
 ): "0" | "1";

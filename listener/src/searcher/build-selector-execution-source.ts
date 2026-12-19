@@ -1025,10 +1025,15 @@ function normalizeDeclarativeLogScopes(raw: unknown): readonly DeclarativeLogSco
       Array.isArray(item.ignorePoolIdCalldataSelectors)
         ? item.ignorePoolIdCalldataSelectors.map((s: unknown) => String(s).toLowerCase())
         : undefined;
+    const normBindingCheck =
+      obj(item.bindingCheck) && typeof item.bindingCheck.lookupSelector === "string"
+        ? { lookupSelector: item.bindingCheck.lookupSelector.toLowerCase() }
+        : item.bindingCheck;
     return {
       ...item,
       address: getAddress(String(item.address)).toLowerCase(),
       ...(normIgnoreSels !== undefined ? { ignorePoolIdCalldataSelectors: normIgnoreSels } : {}),
+      ...(normBindingCheck !== undefined ? { bindingCheck: normBindingCheck } : {}),
     } as DeclarativeLogScopeContract;
   });
 }
@@ -1103,6 +1108,68 @@ function normalizePrecursorFixtures(raw: unknown): readonly Data[] {
   });
 }
 
+function normalizeTraceProbeAddrOrRef(v: unknown): unknown {
+  if (typeof v === "string" && /^0x[0-9a-fA-F]{40}$/.test(v)) {
+    return getAddress(v).toLowerCase();
+  }
+  return v;
+}
+
+function normalizeTraceProbes(raw: unknown): readonly Data[] {
+  need(Array.isArray(raw), "touched.json traceProbes must be an array");
+  return raw.map((item: unknown) => {
+    need(obj(item), "invalid traceProbe entry");
+    const when = obj(item.when)
+      ? {
+          ...item.when,
+          ...(item.when.poolAddressEquals !== undefined
+            ? { poolAddressEquals: getAddress(String(item.when.poolAddressEquals)).toLowerCase() }
+            : {}),
+          ...(obj(item.when.addressBitmask)
+            ? {
+                addressBitmask: {
+                  ...item.when.addressBitmask,
+                  expr: normalizeTraceProbeAddrOrRef(item.when.addressBitmask.expr),
+                  mask: String(item.when.addressBitmask.mask).toLowerCase(),
+                },
+              }
+            : {}),
+          ...(obj(item.when.maxEdgesPerKey)
+            ? {
+                maxEdgesPerKey: {
+                  ...item.when.maxEdgesPerKey,
+                  expr: normalizeTraceProbeAddrOrRef(item.when.maxEdgesPerKey.expr),
+                },
+              }
+            : {}),
+        }
+      : item.when;
+    return {
+      ...item,
+      ...(when !== undefined ? { when } : {}),
+      to: normalizeTraceProbeAddrOrRef(item.to),
+      ...(item.from !== undefined ? { from: normalizeTraceProbeAddrOrRef(item.from) } : {}),
+      ...(typeof item.gas === "string" ? { gas: item.gas.toLowerCase() } : {}),
+      ...(Array.isArray(item.stateOverrides)
+        ? {
+            stateOverrides: item.stateOverrides.map((ov: unknown) => {
+              need(obj(ov), "invalid traceProbe stateOverride");
+              return {
+                ...ov,
+                address: normalizeTraceProbeAddrOrRef(ov.address),
+                ...(typeof ov.code === "string" ? { code: ov.code.toLowerCase() } : {}),
+                ...(typeof ov.balance === "string" ? { balance: ov.balance.toLowerCase() } : {}),
+              };
+            }),
+          }
+        : {}),
+      ...(Array.isArray(item.excludeAddresses)
+        ? { excludeAddresses: item.excludeAddresses.map((a: unknown) => normalizeTraceProbeAddrOrRef(a)) }
+        : {}),
+    };
+  });
+}
+
 export function compileTouchedSource(
   touchedSource: unknown,
   expected?: { readonly selector?: unknown },
@@ -1118,6 +1185,7 @@ export function compileTouchedSource(
     "innerSubtreeMatch",
     "externalCallFilters",
     "precursorFixtures",
+    "traceProbes",
   ].filter(k => Object.hasOwn(touchedSource, k));
   keys(touchedSource, ["format", "selector", ...optional]);
   need(touchedSource.format === "selector-touched/v1", "touched.json requires format selector-touched/v1");
@@ -1133,6 +1201,7 @@ export function compileTouchedSource(
   const hasInnerSubtreeMatch = touchedSource.innerSubtreeMatch !== undefined;
   const hasExternalCallFilters = touchedSource.externalCallFilters !== undefined;
   const hasPrecursorFixtures = touchedSource.precursorFixtures !== undefined;
+  const hasTraceProbes = touchedSource.traceProbes !== undefined;
   need(
     hasProbes ||
       hasLogScopes ||
@@ -1141,8 +1210,9 @@ export function compileTouchedSource(
       hasDirectActivity ||
       hasInnerSubtreeMatch ||
       hasExternalCallFilters ||
-      hasPrecursorFixtures,
-    "touched.json must declare at least one touch field (probes, logScopes, statelessRouters, assetEventRules, directActivity, innerSubtreeMatch, externalCallFilters, or precursorFixtures)",
+      hasPrecursorFixtures ||
+      hasTraceProbes,
+    "touched.json must declare at least one touch field (probes, logScopes, statelessRouters, assetEventRules, directActivity, innerSubtreeMatch, externalCallFilters, precursorFixtures, or traceProbes)",
   );
   const normRouters = hasStatelessRouters
     ? (touchedSource.statelessRouters as string[]).map(a => getAddress(a).toLowerCase())
@@ -1166,6 +1236,7 @@ export function compileTouchedSource(
     hasInnerSubtreeMatch ||
     hasExternalCallFilters ||
     hasPrecursorFixtures ||
+    hasTraceProbes ||
     (!hasProbes && hasStatelessRouters);
   if (hasScopeFields) {
     touchedScopes = {
@@ -1184,6 +1255,7 @@ export function compileTouchedSource(
         : {}),
       ...(hasExternalCallFilters ? { externalCallFilters: normalizeExternalCallFilters(touchedSource.externalCallFilters) } : {}),
       ...(hasPrecursorFixtures ? { precursorFixtures: normalizePrecursorFixtures(touchedSource.precursorFixtures) } : {}),
+      ...(hasTraceProbes ? { traceProbes: normalizeTraceProbes(touchedSource.traceProbes) } : {}),
     };
     validateSelectorTouchedScopes(touchedScopes);
   }

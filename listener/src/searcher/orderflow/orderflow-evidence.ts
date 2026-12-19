@@ -30,10 +30,27 @@ import {
   type StateStreamVisibilityMatch,
 } from "./observed-orderflow-journal.js";
 
+import {
+  discoverMevShareFramesFile,
+  LIVE_MEV_SHARE_FRAMES_SCHEMA,
+  MEV_SHARE_FRAMES_FILENAME,
+  resolveRecordedMevShareHintForReplay,
+  type MevShareFrameReplayMatch,
+  type MevShareFrameReplayStatus,
+  type RecordedMevShareFrame,
+} from "./mev-share-source.js";
+
 export {
   classifyReplaySubmissionSummary,
+  discoverMevShareFramesFile,
+  LIVE_MEV_SHARE_FRAMES_SCHEMA,
+  MEV_SHARE_FRAMES_FILENAME,
   persistOrderflowJournalCloseReceipt,
+  resolveRecordedMevShareHintForReplay,
+  type MevShareFrameReplayMatch,
+  type MevShareFrameReplayStatus,
   type PersistedCloseReceiptOutcome,
+  type RecordedMevShareFrame,
   type ReplaySubmissionEvidenceSummary,
   type ReplaySubmissionStage,
 };

@@ -43,7 +43,6 @@ import {
   parseDisabledSelectors,
   resolveContinuationPinnedDiscoveryToBlock,
   resolveHostSelectorScope,
-  resolveStartupRevertFilterDefault,
   type HostSelectorScopeDescriptor,
 } from "./production-startup-package.mjs";
 import { DEFAULT_PROTOCOL_ACCEPTANCE_ROOT } from "./protocol-acceptance-guard-core.mjs";
@@ -138,7 +137,7 @@ export function resolveReplaySelectorActivationAndScope(input: {
     releaseDir: input.releaseDir ?? undefined,
     exactReproduction: input.exactReproduction,
     disabledSelectors: input.disabledSelectors,
-    startupRevertFilter: input.startupRevertFilter ?? resolveStartupRevertFilterDefault("replay"),
+    ...(input.startupRevertFilter !== undefined ? { startupRevertFilter: input.startupRevertFilter } : {}),
   });
   const effectiveSelectorScope = resolveHostSelectorScope({
     hostKind: "replay",
@@ -586,7 +585,7 @@ export type DualColumnOrderflowVerdict =
 
 export interface DualColumnObservedReplaySummary {
   readonly executed: boolean;
-  readonly mode: "top-of-block-shared" | "pure-observed-victim" | "not-triggered";
+  readonly mode: "top-of-block-shared" | "pure-observed-victim" | "mev-share-hint" | "not-triggered";
   readonly outcome: string | null;
   readonly bestSimGrossWei: string | null;
   readonly bestProductionNetEvWei?: string | null;
@@ -813,6 +812,7 @@ const HELP_TEXT = [
   "  --allow-stale-ready         Fall back to closest pool Ready when txBlock is outside GCS Parquet bounds.",
   "  --max-replays <N>           Cap on number of unique replay groups executed in Stage 3.",
   "  --state-stream-frames-file <FILE> Explicit recorded state-stream-frames.jsonl for batch State-Stream replay.",
+  "  --mev-share-frames-file <FILE>    Explicit recorded mev-share-frames.jsonl for MEV-Share hint replay.",
   "  --no-state-stream-replay    Disable automatic default State-Stream frame replay in --live-run / batch modes.",
   "  --out-dir <DIR>             Batch output root (default <repoRoot>/replay/runs/batch-<runId>).",
   "",
@@ -1410,6 +1410,7 @@ export interface ReplayExecutionSummary {
   readonly simPositiveCount: number;
   readonly canonicalWarmStateDir: string | null;
   readonly stateStreamReplay?: StateStreamBatchReplaySummary | null;
+  readonly mevShareReplay?: Record<string, unknown> | null;
   readonly error: string | null;
 }
 
@@ -1722,6 +1723,9 @@ export function parseBackrunReplaySummary(
     bestSubmittedNetEvWei: classified.bestSubmittedNetEvWei,
     simPositiveCount: classified.simPositiveCount,
     canonicalWarmStateDir,
+    ...(summary?.mevShareReplay && typeof summary.mevShareReplay === "object"
+      ? { mevShareReplay: summary.mevShareReplay as Record<string, unknown> }
+      : {}),
     error: null,
   };
 }
@@ -1862,6 +1866,10 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
     typeof values["state-stream-frames-file"] === "string" && values["state-stream-frames-file"].trim().length > 0
       ? resolve(values["state-stream-frames-file"])
       : undefined;
+  const mevShareFramesFile =
+    typeof values["mev-share-frames-file"] === "string" && values["mev-share-frames-file"].trim().length > 0
+      ? resolve(values["mev-share-frames-file"])
+      : undefined;
   const strictCutoff = values["strict-cutoff"] === true;
   const noAutoBuildReady = values["no-auto-build-ready"] === true;
   const allowStaleReady = values["allow-stale-ready"] === true;
@@ -1983,7 +1991,6 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
     releaseDir: batchCodeRoot.releaseDir,
     exactReproduction: batchExactReproduction,
     disabledSelectors,
-    startupRevertFilter: resolveStartupRevertFilterDefault("replay"),
   });
 
   const [
@@ -2179,7 +2186,6 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
               releaseDir: batchCodeRoot.releaseDir ?? undefined,
               exactReproduction: batchExactReproduction,
               disabledSelectors,
-              startupRevertFilter: resolveStartupRevertFilterDefault("replay"),
             });
             return computeLiveEngineIdentity({
               env: probeEnv,
@@ -2631,6 +2637,24 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           error: input.pureObservedReplay.error,
         });
       }
+      if (
+        input.visibility?.status === "SEEN_ADMITTED" &&
+        input.visibility.source === "mev-share" &&
+        input.actualReplay?.mevShareReplay?.status === "MATCHED"
+      ) {
+        return Object.freeze({
+          executed: true,
+          mode: "mev-share-hint",
+          outcome: input.actualReplay.outcome,
+          bestSimGrossWei: input.actualReplay.bestSimGrossWei,
+          bestProductionNetEvWei: input.actualReplay.bestProductionNetEvWei ?? null,
+          bestSubmittedNetEvWei: input.actualReplay.bestSubmittedNetEvWei,
+          submissionStage: input.actualReplay.submissionStage ?? null,
+          simPositiveCount: input.actualReplay.simPositiveCount,
+          replayRunDir: input.actualReplay.replayRunDir,
+          error: input.actualReplay.error,
+        });
+      }
       return Object.freeze({
         executed: false,
         mode: "not-triggered",
@@ -2643,7 +2667,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       });
     };
 
-    type InferredBatchChannel = "public-mempool" | "mev-blocker" | "servo";
+    type InferredBatchChannel = "public-mempool" | "mev-blocker" | "servo" | "mev-share";
     interface BatchReplayGroup {
       readonly key: string;
       readonly groupKey: string;
@@ -2652,6 +2676,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       readonly prefixTxIndices: readonly number[] | null;
       readonly backrunVictimTx: string | null;
       inferredBackrunChannel?: InferredBatchChannel | null;
+      readonly mevShareFramesFile?: string | null;
       readonly stateStreamReplayFile?: string | null;
       readonly stateStreamStreamName?: string | null;
       readonly ignoreBlockPrefix?: boolean;
@@ -2667,7 +2692,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       if (
         vis.source === "public-mempool" ||
         vis.source === "mev-blocker" ||
-        vis.source === "servo"
+        vis.source === "servo" ||
+        vis.source === "mev-share"
       ) {
         return vis.source;
       }
@@ -2756,6 +2782,20 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
               attemptArgs.push("--backrun-ignore-block-prefix");
             } else if (grp.inferredBackrunChannel) {
               attemptArgs.push("--backrun-channel", grp.inferredBackrunChannel);
+              if (grp.inferredBackrunChannel === "mev-share") {
+                const { discoverMevShareFramesFile } = await import("./orderflow/mev-share-source.js");
+                const resolvedMevShareFramesFile =
+                  grp.mevShareFramesFile ??
+                  mevShareFramesFile ??
+                  discoverMevShareFramesFile([
+                    attemptReadyPkg.seedStateDir,
+                    attemptReadyPkg.readyDir,
+                    orderflowWindowFile ? dirname(orderflowWindowFile) : null,
+                  ]);
+                if (resolvedMevShareFramesFile) {
+                  attemptArgs.push("--mev-share-frames-file", resolvedMevShareFramesFile);
+                }
+              }
             }
           }
           if (orderflowWindowFile !== undefined) {
@@ -3371,6 +3411,15 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
                 prefixTxIndices: null,
                 backrunVictimTx: victimForReplay,
                 inferredBackrunChannel: inferredSource,
+                ...(inferredSource === "mev-share" && liveRunLoaded?.runInfo.runDir
+                  ? {
+                      mevShareFramesFile:
+                        mevShareFramesFile ??
+                        (await import("./orderflow/mev-share-source.js")).discoverMevShareFramesFile([
+                          liveRunLoaded.runInfo.runDir,
+                        ]),
+                    }
+                  : {}),
                 anchorBlock: s0.victimBlockNumber - 1,
                 readyPkg: resolvedReady.pkg,
               });
@@ -3380,7 +3429,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
                 existing.inferredBackrunChannel = null;
               }
             }
-            if (vis?.status === "SEEN_ADMITTED") {
+            if (vis?.status === "SEEN_ADMITTED" && vis.source !== "mev-share") {
               const pureGroupKey = `${s0.victimBlockNumber}:backrun-pure:${victimForReplay}`;
               const pureMapKey = `${resolve(resolvedReady.pkg.readyDir)}::${pureGroupKey}`;
               if (!replayGroupsMap.has(pureMapKey)) {
@@ -4100,7 +4149,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       }
       if (rec.strategyKind === "BACKRUN" && rec.victimTxHash) {
         const vis = txOrderflowVisibilities[i] ?? null;
-        if (vis?.status === "SEEN_ADMITTED") {
+        if (vis?.status === "SEEN_ADMITTED" && vis.source !== "mev-share") {
           const pureGroupKey = `${rec.replayTargetBlock}:backrun-pure:${rec.victimTxHash}`;
           const pureMapKey = `${resolve(resolvedReady.pkg.readyDir)}::${pureGroupKey}`;
           if (!groupsMap.has(pureMapKey)) {
@@ -4468,6 +4517,7 @@ async function main(): Promise<void> {
       "release-dir": { type: "string" },
       "state-stream-replay-file": { type: "string" },
       "state-stream-frames-file": { type: "string" },
+      "mev-share-frames-file": { type: "string" },
       "no-state-stream-replay": { type: "boolean" },
       tx: { type: "string" },
       "tx-file": { type: "string" },
@@ -4566,6 +4616,10 @@ async function main(): Promise<void> {
   const stateStreamReplayFile = values["state-stream-replay-file"]
     ? resolve(values["state-stream-replay-file"])
     : undefined;
+  const mevShareFramesFile =
+    typeof values["mev-share-frames-file"] === "string" && values["mev-share-frames-file"].trim().length > 0
+      ? resolve(values["mev-share-frames-file"])
+      : undefined;
   const backrunChannelRaw = values["backrun-channel"];
   if (stateStreamReplayFile !== undefined) {
     assert(
@@ -4593,8 +4647,9 @@ async function main(): Promise<void> {
       backrunChannelRaw === "mev-blocker" ||
         backrunChannelRaw === "builder" ||
         backrunChannelRaw === "servo" ||
-        backrunChannelRaw === "public-mempool",
-      `Invalid --backrun-channel: ${backrunChannelRaw} (expected mev-blocker, builder, servo, or public-mempool)`,
+        backrunChannelRaw === "public-mempool" ||
+        backrunChannelRaw === "mev-share",
+      `Invalid --backrun-channel: ${backrunChannelRaw} (expected mev-blocker, builder, servo, public-mempool, or mev-share)`,
     );
   }
   const explicitBackrunChannel: ReplayDryRunBackrunChannelKind | undefined =
@@ -4756,7 +4811,6 @@ async function main(): Promise<void> {
     releaseDir: resolvedCodeRoot.releaseDir,
     exactReproduction: singleExactReproduction,
     disabledSelectors,
-    startupRevertFilter: resolveStartupRevertFilterDefault("replay"),
   });
 
   let runtimeCommit = process.env.SEARCHER_RUNTIME_COMMIT ?? "";
@@ -6145,6 +6199,7 @@ async function main(): Promise<void> {
                 replayMode,
                 claimEnabled: runtime.claimEnabled,
                 shadowLogPath: builderShadowLogPath,
+                executorAddress: botvmAddress,
                 resolveEdgeForStandingGuard: (id) => {
                   const te = victimRuntimeRef?.graph.getEdge(id)?.tokenEdge;
                   return te
@@ -6162,7 +6217,11 @@ async function main(): Promise<void> {
         const { startHistoricalVictimRpc } = await import("./backrun/historical-victim-rpc.js");
         const historyRpc = createHttpBackrunRpcTransport(rpcUrl);
         const victim = await loadHistoricalVictim(historyRpc, backrunVictimTx);
-        const historicalReplay = await startHistoricalVictimRpc(historyRpc, victim, backrunIgnoreBlockPrefix);
+        const historicalReplay = await startHistoricalVictimRpc(
+          historyRpc,
+          victim,
+          explicitBackrunChannel === "mev-share" ? true : backrunIgnoreBlockPrefix,
+        );
         closeHistoricalRpc = historicalReplay.close;
         const victimRuntime = await productionRuntime.ensureBackrunRuntime({
           historicalReplay,
@@ -6178,6 +6237,7 @@ async function main(): Promise<void> {
               replayChannel &&
               (explicitBackrunChannel === "mev-blocker" ||
                 explicitBackrunChannel === "servo" ||
+                explicitBackrunChannel === "mev-share" ||
                 victimRawSignedTx)
             ) {
               const subRes = await replayChannel.submitWave(wave, victimRawSignedTx, [victim.tx.hash]);
@@ -6220,15 +6280,113 @@ async function main(): Promise<void> {
             );
           }
           const effectivePrefixTxs = historicalReplay.prefix;
-          const evaluated = historicalReplay.failure() ? undefined : await victimRuntime.evaluate({
-            tx: victim.tx,
-            head: victim.parentHead,
-            skipSenderNonceCheck: true,
-            ...(victim.targetBlockOverrides ? { targetBlockOverrides: victim.targetBlockOverrides } : {}),
-            evalBudgetMs,
-          });
+          type SingleBackrunReport = Omit<
+            import("./backrun/victim-evaluator.js").BackrunEvaluationReport,
+            "outcome"
+          > & {
+            readonly outcome:
+              | import("./backrun/victim-evaluator.js").BackrunEvaluationOutcome
+              | "mev_share_frame_mismatch"
+              | "mev_share_missing_frame";
+          };
+          let mevShareReplay: Record<string, unknown> | undefined;
+          let evaluated: SingleBackrunReport | undefined;
+          if (explicitBackrunChannel === "mev-share") {
+            const {
+              decodeMevShareLogsToStateDiff,
+              resolveRecordedMevShareHintForReplay,
+            } = await import("./orderflow/mev-share-source.js");
+            const frameMatch = resolveRecordedMevShareHintForReplay({
+              framesFilePath: mevShareFramesFile,
+              candidatePaths: [
+                seedStateDir,
+                stateDir,
+                standaloneSingleOrderflowWindowFile
+                  ? dirname(standaloneSingleOrderflowWindowFile)
+                  : null,
+              ],
+              targetBlock,
+              expectedParentBlockHash: victim.parentHead.hash,
+              hintHash: victim.tx.hash,
+            });
+            if (frameMatch.status !== "MATCHED" || !frameMatch.frame) {
+              mevShareReplay = {
+                status: frameMatch.status,
+                reason: frameMatch.reason,
+                framesFilePath: frameMatch.framesFilePath,
+                targetBlock,
+                expectedParentBlockHash: victim.parentHead.hash,
+                hintHash: victim.tx.hash,
+                ...(frameMatch.observedParentBlockHash
+                  ? { observedParentBlockHash: frameMatch.observedParentBlockHash }
+                  : {}),
+              };
+              evaluated = {
+                victimTxHash: victim.tx.hash,
+                outcome:
+                  frameMatch.status === "FRAME_MISMATCH"
+                    ? "mev_share_frame_mismatch"
+                    : "mev_share_missing_frame",
+                targetBlock,
+                timingsMs: { total: 0 },
+              };
+            } else {
+              const decoded = decodeMevShareLogsToStateDiff(frameMatch.frame.logs, [
+                wallet.address,
+                botvmAddress,
+              ]);
+              const impact =
+                decoded.slotCount > 0
+                  ? (victimRuntime.classifyHintLogs?.(frameMatch.frame.logs, victim.parentHead) ?? null)
+                  : null;
+              mevShareReplay = {
+                status: "MATCHED",
+                reason:
+                  decoded.slotCount === 0
+                    ? "no_decodable_state_diff"
+                    : !impact || impact.triggeredEdgeIds.length === 0
+                      ? "no_impacted_pools"
+                      : "matched",
+                framesFilePath: frameMatch.framesFilePath,
+                targetBlock,
+                expectedParentBlockHash: victim.parentHead.hash,
+                hintHash: frameMatch.frame.hash,
+                decodedSlotCount: decoded.slotCount,
+                decodedPoolCount: decoded.decodedPoolCount,
+                triggeredEdgeCount: impact?.triggeredEdgeIds.length ?? 0,
+              };
+              if (decoded.slotCount > 0 && impact && impact.triggeredEdgeIds.length > 0) {
+                evaluated = await victimRuntime.evaluateStateOverride({
+                  streamName: "mev-share",
+                  snapshotSeq: 1,
+                  head: victim.parentHead,
+                  stateDiff: decoded.stateDiff,
+                  pricedEdgeIds: impact.triggeredEdgeIds,
+                  victimTxHashOverride: frameMatch.frame.hash,
+                  replacementUuidOverride: `${frameMatch.frame.hash}:${targetBlock}`,
+                  victimSourceOverride: "mev-share",
+                  evalBudgetMs,
+                });
+              } else {
+                evaluated = {
+                  victimTxHash: victim.tx.hash,
+                  outcome: "no_impacted_pools",
+                  targetBlock,
+                  timingsMs: { total: 0 },
+                };
+              }
+            }
+          } else {
+            evaluated = historicalReplay.failure() ? undefined : await victimRuntime.evaluate({
+              tx: victim.tx,
+              head: victim.parentHead,
+              skipSenderNonceCheck: true,
+              ...(victim.targetBlockOverrides ? { targetBlockOverrides: victim.targetBlockOverrides } : {}),
+              evalBudgetMs,
+            });
+          }
           const failed = historicalReplay.failure();
-          const report: import("./backrun/victim-evaluator.js").BackrunEvaluationReport = failed
+          const report: SingleBackrunReport = failed
             ? { victimTxHash: victim.tx.hash, outcome: failed, targetBlock, timingsMs: evaluated?.timingsMs ?? { total: 0 } }
             : evaluated!;
           if (failed) {
@@ -6319,6 +6477,7 @@ async function main(): Promise<void> {
             {
               report,
               waves,
+              ...(mevShareReplay ? { mevShareReplay } : {}),
               ...(replayChannel ? { builderBundles: dryRunBundles, dryRunBundles, channelRejections } : {}),
             },
             runDir,
@@ -6330,6 +6489,7 @@ async function main(): Promise<void> {
             recoverySummary: singleRecoverySummary,
             orderflowVisibility: backrunOrderflowVisibility,
             submissionSummary,
+            ...(mevShareReplay ? { mevShareReplay } : {}),
             ...(replayChannel ? { channelPolicy: replayChannel.config, channelRejections } : {}),
             runDir,
             targetBlock,
