@@ -740,18 +740,34 @@ function createPinnedOfflineTouchRpcClient(input: {
   readonly maxRpcAttempts?: number;
   readonly retryBaseDelayMs?: number;
   readonly timeoutMs?: number;
+  readonly initialSpacingMs?: number;
+  readonly maxSpacingMs?: number;
   readonly errorLabel?: string;
 }): {
   readonly rpcSingle: (method: string, params: unknown[]) => Promise<unknown>;
+  readonly currentSpacingMs: () => number;
 } {
   const maxRpcAttempts = Math.max(1, input.maxRpcAttempts ?? 8);
   const retryBaseDelayMs = Math.max(1, input.retryBaseDelayMs ?? 400);
   const timeoutMs = Math.max(1_000, input.timeoutMs ?? 20_000);
+  const maxSpacingMs = Math.max(0, input.maxSpacingMs ?? 800);
+  let adaptiveSpacingMs = Math.max(0, Math.min(maxSpacingMs, input.initialSpacingMs ?? 0));
+  let consecutiveOk = 0;
+  let nextDispatchAtMs = 0;
   let rpcCounter = 1;
   let throttleUntilMs = 0;
 
   const sleepMs = (ms: number): Promise<void> =>
     ms <= 0 ? Promise.resolve() : new Promise((resolve) => setTimeout(resolve, ms));
+
+  // Reserve a monotonically spaced dispatch slot so concurrent workers never thundering-herd on 429 recovery.
+  const reserveDispatchSlot = async (): Promise<void> => {
+    const now = Date.now();
+    const slotAt = Math.max(now, throttleUntilMs, nextDispatchAtMs);
+    nextDispatchAtMs = slotAt + adaptiveSpacingMs;
+    const waitMs = slotAt - now;
+    if (waitMs > 0) await sleepMs(waitMs);
+  };
 
   const parseRetryAfterMs = (headerVal: string | null): number | null => {
     if (!headerVal) return null;
@@ -803,8 +819,7 @@ function createPinnedOfflineTouchRpcClient(input: {
   const rpcSingleUncached = async (method: string, params: unknown[]): Promise<unknown> => {
     let lastErr: unknown;
     for (let attempt = 1; attempt <= maxRpcAttempts; attempt++) {
-      const waitGateMs = throttleUntilMs - Date.now();
-      if (waitGateMs > 0) await sleepMs(waitGateMs);
+      await reserveDispatchSlot();
       let retryAfterHeaderMs: number | null = null;
       try {
         const res = await fetch(input.rpcUrl, {
@@ -834,11 +849,20 @@ function createPinnedOfflineTouchRpcClient(input: {
           }
           throw rpcErr;
         }
+        consecutiveOk++;
+        if (adaptiveSpacingMs > (input.initialSpacingMs ?? 0) && consecutiveOk >= 25) {
+          consecutiveOk = 0;
+          adaptiveSpacingMs = Math.max(input.initialSpacingMs ?? 0, Math.floor(adaptiveSpacingMs * 0.9));
+        }
         return body.result;
       } catch (err) {
         lastErr = err;
         if (attempt >= maxRpcAttempts || !isTransientRpcTransportError(err)) {
           throw err;
+        }
+        consecutiveOk = 0;
+        if (maxSpacingMs > 0) {
+          adaptiveSpacingMs = Math.min(maxSpacingMs, Math.max(220, Math.ceil(adaptiveSpacingMs * 1.35)));
         }
         const expDelay = Math.min(10_000, retryBaseDelayMs * 2 ** (attempt - 1));
         const jitter = Math.floor(Math.random() * Math.min(300, retryBaseDelayMs));
@@ -865,7 +889,7 @@ function createPinnedOfflineTouchRpcClient(input: {
     return pending;
   };
 
-  return { rpcSingle };
+  return { rpcSingle, currentSpacingMs: () => adaptiveSpacingMs };
 }
 
 /**
@@ -1304,6 +1328,7 @@ export async function resolveDeclarativeTraceProbeCalls(input: {
   readonly signal?: AbortSignal;
   readonly concurrency?: number;
   readonly onUnverified?: (edgeIds: readonly string[], reason: string) => void;
+  readonly onGroupDone?: () => void;
 }): Promise<{
   readonly tracedCallsByEdge: ReadonlyMap<string, readonly TraceProbeExternalCall[]>;
   readonly unverifiedEdgeKeys: ReadonlySet<string>;
@@ -1386,6 +1411,7 @@ export async function resolveDeclarativeTraceProbeCalls(input: {
           group.edgeIds,
           `traceProbe ${group.selector}:${group.probeId} (${group.to}) failed on infrastructure (${infraFailure})`,
         );
+        input.onGroupDone?.();
         continue;
       }
 
@@ -1420,6 +1446,7 @@ export async function resolveDeclarativeTraceProbeCalls(input: {
         }
         arr.push(...finalCalls);
       }
+      input.onGroupDone?.();
     }
   });
 
@@ -1545,14 +1572,30 @@ export async function resolveVerifiedOfflineTraceProbeCalls(input: {
   }
 
   const blockTag = input.anchorBlockHash;
-  const effectiveConcurrency = Math.max(1, Math.min(16, input.concurrency ?? 8));
-  const { rpcSingle } = createPinnedOfflineTouchRpcClient({
+  let isLoopbackRpc = false;
+  try {
+    const h = new URL(rpcUrl).hostname.toLowerCase();
+    isLoopbackRpc = h === "127.0.0.1" || h === "localhost" || h === "::1";
+  } catch {
+    isLoopbackRpc = false;
+  }
+  const effectiveConcurrency = Math.max(1, Math.min(16, input.concurrency ?? (isLoopbackRpc ? 4 : 3)));
+  const { rpcSingle, currentSpacingMs } = createPinnedOfflineTouchRpcClient({
     rpcUrl,
-    maxRpcAttempts: input.maxRpcAttempts ?? 4,
-    retryBaseDelayMs: input.retryBaseDelayMs ?? 120,
+    maxRpcAttempts: input.maxRpcAttempts ?? (isLoopbackRpc ? 4 : 10),
+    retryBaseDelayMs: input.retryBaseDelayMs ?? (isLoopbackRpc ? 120 : 400),
+    initialSpacingMs: isLoopbackRpc ? 0 : 180,
+    maxSpacingMs: isLoopbackRpc ? 0 : 900,
     errorLabel: "trace probe RPC",
   });
 
+  if (plan.groups.length >= 50) {
+    input.log?.(
+      `[trace-probes] Probing ${plan.groups.length} group(s) across ${plan.matchedEdgeKeys.size} edge(s) (concurrency=${effectiveConcurrency})...`,
+    );
+  }
+  let completedGroups = 0;
+  let failedGroups = 0;
   const resolved = await resolveDeclarativeTraceProbeCalls({
     edges: input.edges,
     definitions: input.definitions,
@@ -1566,7 +1609,16 @@ export async function resolveVerifiedOfflineTraceProbeCalls(input: {
       return rpcSingle("debug_traceCall", [txObj, blockTag, tracerCfg]);
     },
     onUnverified: (edgeIds, reason) => {
+      failedGroups++;
       input.log?.(`[trace-probes] unverified (${edgeIds.length} edges): ${reason}`);
+    },
+    onGroupDone: () => {
+      completedGroups++;
+      if (plan.groups.length >= 50 && (completedGroups % 250 === 0 || completedGroups === plan.groups.length)) {
+        input.log?.(
+          `[trace-probes] progress=${completedGroups}/${plan.groups.length} failedGroups=${failedGroups} spacingMs=${currentSpacingMs()}`,
+        );
+      }
     },
   });
 
