@@ -915,18 +915,34 @@ export class StrictProductionRuntimeRoot {
             ?observePoolLegRefresh(this.#extraSqlPoolLegs,observation,this.#poolLogScopes)
             :undefined)
       :undefined;
-    if (pool.invalidatedLegIds.length > 0 || (extra?.invalidatedLegIds.length ?? 0) > 0) {
-      this.markDynamicBindingMismatch([
-        ...pool.invalidatedLegIds,
-        ...(extra?.invalidatedLegIds ?? []),
-      ]);
-    }
     const hitLegIds=extra?.legIds.length?[...new Set([...pool.legIds,...extra.legIds])]:pool.legIds;
     const hitPoolKeys=extra?.touchedPoolKeys.length?[...new Set([...pool.touchedPoolKeys,...extra.touchedPoolKeys])]:pool.touchedPoolKeys;
+    const invalidatedLegIds =
+      pool.invalidatedLegIds.length > 0 || (extra?.invalidatedLegIds.length ?? 0) > 0
+        ? (extra?.invalidatedLegIds.length
+            ? [...new Set([...pool.invalidatedLegIds, ...extra.invalidatedLegIds])]
+            : pool.invalidatedLegIds)
+        : undefined;
+    const invalidatedManagers =
+      pool.invalidatedManagers.length > 0 || (extra?.invalidatedManagers.length ?? 0) > 0
+        ? (extra?.invalidatedManagers.length
+            ? [...new Set([...pool.invalidatedManagers, ...extra.invalidatedManagers])]
+            : pool.invalidatedManagers)
+        : undefined;
     // The wider set still belongs to Exact/receipt policy. Enumeration's
     // market keys require an actually identified physical pool.
     physicalHit?.(hitLegIds,hitPoolKeys);
-    countHit?.(pool);
+    if (countHit) {
+      countHit(
+        invalidatedLegIds || invalidatedManagers
+          ? {
+              ...pool,
+              ...(invalidatedLegIds ? { invalidatedLegIds } : {}),
+              ...(invalidatedManagers ? { invalidatedManagers } : {}),
+            }
+          : pool,
+      );
+    }
     if (indexes === undefined && !hitLegIds.length) return [];
     let source = this.#cachedActivitySource;
     if (
@@ -963,6 +979,8 @@ export class StrictProductionRuntimeRoot {
       },
       supportsPhysicalRankingScope:()=>!!this.#logical&&!!this.#assetRankActors&&this.#rankAssets.size>0,
       supportsSqlPoolPriceScope:()=>!!this.#logical,
+      commitCanonicalBindingInvalidations: (legIds: readonly string[]) =>
+        this.markDynamicBindingMismatch(legIds),
       rankAssetActors:(log:Extract<Parameters<BlockTouchedStateKeyResolver>[0],{kind:"log"}>)=>
         this.#rankAssets.has(log.address)?this.#assetRankActors?.(log)??null:undefined,
       passiveStateKeys: (addresses: readonly string[], block: { readonly number: number; readonly hash: string },countHit?:(hit:PhysicalHit)=>void,physicalHit?:(ids:readonly string[],poolKeys?:readonly string[])=>void): readonly string[] => {

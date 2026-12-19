@@ -1053,6 +1053,9 @@ export class VictimOverlayEvaluator {
         onChainNonce,
         chainedPriorNonce,
         impact,
+        ...(impact.invalidatedEdgeIds && impact.invalidatedEdgeIds.length > 0
+          ? { disabledOverlayEdgeIds: impact.invalidatedEdgeIds }
+          : {}),
         ...(hasUnquotedTriggeredEdge ? { ensureStandbyBeforeEnumerate: true } : {}),
         ...(target ? { historicalTarget: target } : {}),
         ...(historicalPrefix ? { historicalPrefix } : {}),

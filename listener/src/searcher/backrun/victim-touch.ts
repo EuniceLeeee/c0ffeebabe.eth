@@ -24,6 +24,12 @@ export interface VictimLogImpact {
   readonly rawTouchedPoolKeys?: readonly string[];
   /** Unfiltered lowercase contract addresses that emitted logs during victim simulation. */
   readonly rawTouchedAddresses?: readonly string[];
+  /**
+   * Edges whose dynamic bindings were invalidated by a simulated `invalidate-bindings` log
+   * in this victim transaction. Scoped strictly to this single evaluation overlay — never
+   * committed to Live global state until the transaction is mined in a canonical block.
+   */
+  readonly invalidatedEdgeIds?: readonly string[];
 }
 
 /**
@@ -56,6 +62,7 @@ export function classifyVictimLogs(input: {
   const rawEdges = new Set<string>();
   const rawPools = new Set<string>();
   const rawAddresses = new Set<string>();
+  const invalidatedEdges = new Set<string>();
   const block = { number: input.source.number, hash: input.source.hash.toLowerCase() };
   for (const raw of input.logs) {
     if (typeof raw.address !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(raw.address)) continue;
@@ -75,6 +82,9 @@ export function classifyVictimLogs(input: {
       observation,
       block,
       (poolObs) => {
+        if (poolObs.invalidatedLegIds && poolObs.invalidatedLegIds.length > 0) {
+          for (const invId of poolObs.invalidatedLegIds) invalidatedEdges.add(invId);
+        }
         if (poolObs.fallbackLegIds.length > 0) {
           const directSet = new Set(poolObs.directLegIds);
           for (const fid of poolObs.fallbackLegIds) {
@@ -137,6 +147,11 @@ export function classifyVictimLogs(input: {
       }
     }
   }
+  for (const id of invalidatedEdges) {
+    direct.delete(id);
+    dependency.delete(id);
+    callTargets.delete(id);
+  }
   for (const id of direct) dependency.delete(id);
   const directPhysicalEdgeIds = [...direct];
   const dependencyEdgeIds = [...dependency];
@@ -145,6 +160,7 @@ export function classifyVictimLogs(input: {
     directPhysicalEdgeIds,
     dependencyEdgeIds,
     ...(callTargets.size ? { callTargetEdgeIds: [...callTargets] } : {}),
+    ...(invalidatedEdges.size ? { invalidatedEdgeIds: [...invalidatedEdges] } : {}),
     rawTouchedEdgeIds: [...rawEdges],
     rawTouchedPoolKeys: [...rawPools],
     rawTouchedAddresses: [...rawAddresses],

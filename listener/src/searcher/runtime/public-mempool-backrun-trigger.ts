@@ -1128,6 +1128,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
     event: MevShareHintEvent;
     stateDiff: ReturnType<typeof decodeMevShareLogsToStateDiff>["stateDiff"];
     triggeredEdgeIds: readonly string[];
+    disabledOverlayEdgeIds?: readonly string[];
     queuedAtMs: number;
   }[] = [];
   let mevShareSeq = 0;
@@ -1272,6 +1273,9 @@ export async function startPublicMempoolBackrunTrigger(input: {
           head,
           stateDiff: item.stateDiff,
           pricedEdgeIds: item.triggeredEdgeIds,
+          ...(item.disabledOverlayEdgeIds && item.disabledOverlayEdgeIds.length > 0
+            ? { disabledOverlayEdgeIds: item.disabledOverlayEdgeIds }
+            : {}),
           victimTxHashOverride: item.event.hash,
           replacementUuidOverride: `${item.event.hash}:${head.number + 1}`,
           victimSourceOverride: "mev-share",
@@ -1335,11 +1339,11 @@ export async function startPublicMempoolBackrunTrigger(input: {
       decoded.slotCount > 0 ? (victimRuntime?.classifyHintLogs?.(ev.logs, head) ?? null) : null;
     if (!impact || impact.triggeredEdgeIds.length === 0 || decoded.slotCount === 0) {
       mevShareFilteredCount++;
-      mevShareCollector.recordOrderflowDecision(ev.hash, false, "unmatched_address");
+      mevShareCollector.recordOrderflowDecision(ev, false, "unmatched_address");
       return;
     }
     mevShareAdmittedCount++;
-    mevShareCollector.recordOrderflowDecision(ev.hash, true, "none");
+    mevShareCollector.recordOrderflowDecision(ev, true, "none");
     mevShareFramesRecorder?.recordFrame({
       targetBlock: head.number + 1,
       parentBlockHash: head.hash,
@@ -1354,6 +1358,9 @@ export async function startPublicMempoolBackrunTrigger(input: {
       event: ev,
       stateDiff: decoded.stateDiff,
       triggeredEdgeIds: impact.triggeredEdgeIds,
+      ...(impact.invalidatedEdgeIds && impact.invalidatedEdgeIds.length > 0
+        ? { disabledOverlayEdgeIds: impact.invalidatedEdgeIds }
+        : {}),
       queuedAtMs: Date.now(),
     });
     drain();

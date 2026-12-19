@@ -6240,7 +6240,11 @@ async function main(): Promise<void> {
                 explicitBackrunChannel === "mev-share" ||
                 victimRawSignedTx)
             ) {
-              const subRes = await replayChannel.submitWave(wave, victimRawSignedTx, [victim.tx.hash]);
+              const submitHashes =
+                explicitBackrunChannel === "mev-share" && wave.victimTxHash
+                  ? [wave.victimTxHash]
+                  : [victim.tx.hash];
+              const subRes = await replayChannel.submitWave(wave, victimRawSignedTx, submitHashes);
               if (!subRes.accepted) {
                 channelRejections.push({
                   ...subRes,
@@ -6362,6 +6366,9 @@ async function main(): Promise<void> {
                   head: victim.parentHead,
                   stateDiff: decoded.stateDiff,
                   pricedEdgeIds: impact.triggeredEdgeIds,
+                  ...(impact.invalidatedEdgeIds && impact.invalidatedEdgeIds.length > 0
+                    ? { disabledOverlayEdgeIds: impact.invalidatedEdgeIds }
+                    : {}),
                   victimTxHashOverride: frameMatch.frame.hash,
                   replacementUuidOverride: `${frameMatch.frame.hash}:${targetBlock}`,
                   victimSourceOverride: "mev-share",

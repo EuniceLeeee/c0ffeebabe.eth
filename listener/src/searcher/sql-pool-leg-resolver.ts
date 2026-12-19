@@ -210,49 +210,72 @@ export function buildSqlPoolLegResolverFromActivity(
         ? observePoolLegRefresh(extraIndex, observation, input.poolLogScopes)
         : EMPTY_OBSERVED_SQL_REFRESH;
 
-  const resolver: BlockTouchedStateKeyResolver = Object.freeze((observation, _block, countHit, physicalHit) => {
-    const pool = observePrimary(observation);
-    const extra = extraDispatcher || extraIndex ? observeExtra(observation) : undefined;
-    if (
-      input.onInvalidateLegs &&
-      (pool.invalidatedLegIds.length > 0 || (extra?.invalidatedLegIds.length ?? 0) > 0)
-    ) {
-      const invLegs = extra?.invalidatedLegIds.length
-        ? [...new Set([...pool.invalidatedLegIds, ...extra.invalidatedLegIds])]
-        : pool.invalidatedLegIds;
-      const invManagers = extra?.invalidatedManagers.length
-        ? [...new Set([...pool.invalidatedManagers, ...extra.invalidatedManagers])]
-        : pool.invalidatedManagers;
-      input.onInvalidateLegs(invLegs, invManagers);
-    }
-    const hitLegIds = extra?.legIds.length ? [...new Set([...pool.legIds, ...extra.legIds])] : pool.legIds;
-    const hitPoolKeys = extra?.touchedPoolKeys.length
-      ? [...new Set([...pool.touchedPoolKeys, ...extra.touchedPoolKeys])]
-      : pool.touchedPoolKeys;
-    physicalHit?.(hitLegIds, hitPoolKeys);
-    if (countHit) {
-      if (
-        !extra ||
-        (!extra.directPools.length &&
-          !extra.directLegIds.length &&
-          !extra.fallbackLegIds.length &&
-          !extra.fallbackManagers.length)
-      ) {
-        countHit(pool);
-      } else {
-        const poolMap = new Map<string, { poolAddress: string; poolId?: string }>();
-        for (const p of pool.directPools) poolMap.set(touchedPoolKey(p.poolAddress, p.poolId), p);
-        for (const p of extra.directPools) poolMap.set(touchedPoolKey(p.poolAddress, p.poolId), p);
-        countHit({
-          directPools: [...poolMap.values()],
-          directLegIds: [...new Set([...pool.directLegIds, ...extra.directLegIds])],
-          fallbackLegIds: [...new Set([...pool.fallbackLegIds, ...extra.fallbackLegIds])],
-          fallbackManagers: [...new Set([...pool.fallbackManagers, ...extra.fallbackManagers])],
-        });
-      }
-    }
-    return hitLegIds;
-  });
+  const resolver: BlockTouchedStateKeyResolver = Object.freeze(
+    Object.assign(
+      ((observation, _block, countHit, physicalHit) => {
+        const pool = observePrimary(observation);
+        const extra = extraDispatcher || extraIndex ? observeExtra(observation) : undefined;
+        const hitLegIds = extra?.legIds.length ? [...new Set([...pool.legIds, ...extra.legIds])] : pool.legIds;
+        const hitPoolKeys = extra?.touchedPoolKeys.length
+          ? [...new Set([...pool.touchedPoolKeys, ...extra.touchedPoolKeys])]
+          : pool.touchedPoolKeys;
+        const invalidatedLegIds =
+          pool.invalidatedLegIds.length > 0 || (extra?.invalidatedLegIds.length ?? 0) > 0
+            ? (extra?.invalidatedLegIds.length
+                ? [...new Set([...pool.invalidatedLegIds, ...extra.invalidatedLegIds])]
+                : pool.invalidatedLegIds)
+            : undefined;
+        const invalidatedManagers =
+          pool.invalidatedManagers.length > 0 || (extra?.invalidatedManagers.length ?? 0) > 0
+            ? (extra?.invalidatedManagers.length
+                ? [...new Set([...pool.invalidatedManagers, ...extra.invalidatedManagers])]
+                : pool.invalidatedManagers)
+            : undefined;
+        physicalHit?.(hitLegIds, hitPoolKeys);
+        if (countHit) {
+          if (
+            !extra ||
+            (!extra.directPools.length &&
+              !extra.directLegIds.length &&
+              !extra.fallbackLegIds.length &&
+              !extra.fallbackManagers.length &&
+              !extra.invalidatedLegIds.length &&
+              !extra.invalidatedManagers.length)
+          ) {
+            countHit(
+              invalidatedLegIds || invalidatedManagers
+                ? {
+                    ...pool,
+                    ...(invalidatedLegIds ? { invalidatedLegIds } : {}),
+                    ...(invalidatedManagers ? { invalidatedManagers } : {}),
+                  }
+                : pool,
+            );
+          } else {
+            const poolMap = new Map<string, { poolAddress: string; poolId?: string }>();
+            for (const p of pool.directPools) poolMap.set(touchedPoolKey(p.poolAddress, p.poolId), p);
+            for (const p of extra.directPools) poolMap.set(touchedPoolKey(p.poolAddress, p.poolId), p);
+            countHit({
+              directPools: [...poolMap.values()],
+              directLegIds: [...new Set([...pool.directLegIds, ...extra.directLegIds])],
+              fallbackLegIds: [...new Set([...pool.fallbackLegIds, ...extra.fallbackLegIds])],
+              fallbackManagers: [...new Set([...pool.fallbackManagers, ...extra.fallbackManagers])],
+              ...(invalidatedLegIds ? { invalidatedLegIds } : {}),
+              ...(invalidatedManagers ? { invalidatedManagers } : {}),
+            });
+          }
+        }
+        return hitLegIds;
+      }) as BlockTouchedStateKeyResolver,
+      {
+        commitCanonicalBindingInvalidations: (legIds: readonly string[]): number => {
+          if (legIds.length === 0) return 0;
+          input.onInvalidateLegs?.(legIds, []);
+          return legIds.length;
+        },
+      },
+    ),
+  );
 
   return { primaryIndex, extraIndex, resolver, observePrimary, observeExtra };
 }

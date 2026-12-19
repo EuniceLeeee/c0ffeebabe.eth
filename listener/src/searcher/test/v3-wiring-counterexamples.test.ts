@@ -528,3 +528,118 @@ test("V3-2b traceProbes cache never persists 429 infrastructure failures, SetDap
   assert.equal(unattr.innerRevertSelector, null);
   assert.equal(unattr.innerRevertPrefix, null);
 });
+
+test("V3-3b P0-1 Touch mutation boundary: unmined Backrun rebind simulation never poisons Live global invalidation state; only canonical blocks commit", async () => {
+  const { EventFragment } = await import("ethers");
+  const { buildSqlPoolLegResolverFromActivity } = await import("../sql-pool-leg-resolver.js");
+  const { familyTouchedScopeForSelector } = await import("../venues/production-pool-log-scopes.js");
+  const { classifyVictimLogs } = await import("../backrun/victim-touch.js");
+  const { readBlockTouchedStateKeys } = await import("../blockscan-touched-state.js");
+
+  const api3 = "0x709944a48caf83535e43471680fda4905fb3920a";
+  const poolNormal = "0x1111111111111111111111111111111111111111";
+  const feedA = `0x${"aa".repeat(32)}`;
+  const feedB = `0x${"bb".repeat(32)}`;
+  const blockHash = `0x${"44".repeat(32)}`;
+  const parentHash = `0x${"33".repeat(32)}`;
+  const txHash = `0x${"55".repeat(32)}`;
+  const setDapiTopic = EventFragment.from(
+    "event SetDapiName(bytes32 indexed dataFeedId, bytes32 indexed dapiName, address sender)",
+  ).topicHash.toLowerCase();
+  const updateTopic = `0x${"99".repeat(32)}`;
+
+  const fam50d8 = familyTouchedScopeForSelector("0x50d8cd4b")!;
+  const globalInvalidated = new Set<string>();
+  const { resolver } = buildSqlPoolLegResolverFromActivity({
+    edges: [
+      {
+        candidateInstanceKey: "edge-morpho-api3",
+        selector: "0x50d8cd4b",
+        poolAddress: poolNormal,
+        poolId: null,
+        tokenIn: "0x0000000000000000000000000000000000000001",
+        tokenOut: "0x0000000000000000000000000000000000000002",
+      } as never,
+    ],
+    primaryPoolActivity: new Map([
+      ["edge-morpho-api3", { on: ["log-emitter"], assets: [] }],
+    ]),
+    extraPoolTouches: new Map([
+      ["edge-morpho-api3", [{ poolAddress: api3, poolId: feedA, activity: { on: ["pool-id-event"], assets: [] } }]],
+    ]),
+    poolLogScopes: fam50d8.poolLogScopes,
+    familyPoolLogScopes: new Map([["0x50d8cd4b", fam50d8.poolLogScopes]]),
+    onInvalidateLegs: (ids) => {
+      for (const id of ids) globalInvalidated.add(id);
+    },
+  });
+
+  // 1) Normal Backrun victim simulation: no global invalidation, edge remains routable.
+  const normalImpact = classifyVictimLogs({
+    resolver,
+    source: { number: 100, hash: parentHash },
+    logs: [{ address: poolNormal, topics: [updateTopic], data: "0x" }],
+    isRoutable: () => true,
+  });
+  assert.deepEqual(normalImpact.triggeredEdgeIds, ["edge-morpho-api3"]);
+  assert.equal(normalImpact.invalidatedEdgeIds, undefined);
+  assert.equal(globalInvalidated.size, 0, "normal tx must not invalidate global state");
+
+  // 2) Simulated unmined rebind tx in Backrun: affects ONLY this evaluation, NEVER commits global invalidation!
+  const simRebindImpact = classifyVictimLogs({
+    resolver,
+    source: { number: 100, hash: parentHash },
+    logs: [
+      { address: api3, topics: [setDapiTopic, feedB, `0x${"cc".repeat(32)}`], data: `0x${"00".repeat(32)}` },
+      { address: poolNormal, topics: [updateTopic], data: "0x" },
+    ],
+    isRoutable: () => true,
+  });
+  assert.deepEqual(simRebindImpact.invalidatedEdgeIds, ["edge-morpho-api3"], "this evaluation marks affected edge invalidated");
+  assert.deepEqual(simRebindImpact.triggeredEdgeIds, [], "invalidated edge excluded from this evaluation's triggered set");
+  assert.equal(globalInvalidated.size, 0, "unmined Backrun simulation MUST NOT mutate Live global invalidation state");
+
+  // 2b) Next Backrun victim tx sees clean global state and routes normally.
+  const nextNormalImpact = classifyVictimLogs({
+    resolver,
+    source: { number: 100, hash: parentHash },
+    logs: [{ address: poolNormal, topics: [updateTopic], data: "0x" }],
+    isRoutable: () => true,
+  });
+  assert.deepEqual(nextNormalImpact.triggeredEdgeIds, ["edge-morpho-api3"]);
+  assert.equal(globalInvalidated.size, 0, "next tx after unmined simulation must still have clean global state");
+
+  // 3) Real mined canonical block containing SetDapiName commits global invalidation via fetchBlockTouchedStateKeys.
+  const fakeProvider = {
+    async getLogs() {
+      return [
+        {
+          address: api3,
+          topics: [setDapiTopic, feedB, `0x${"cc".repeat(32)}`],
+          data: `0x${"00".repeat(32)}`,
+          blockHash,
+          transactionHash: txHash,
+          removed: false,
+        },
+      ];
+    },
+    async send(method: string) {
+      throw new Error(`unexpected RPC ${method}`);
+    },
+  };
+  await readBlockTouchedStateKeys(
+    fakeProvider as never,
+    101,
+    "0x000000000004444c5dc75cb358380d2e3de08a90",
+    {
+      hash: blockHash,
+      parentHash,
+      transactionHashes: [txHash],
+      passiveTouchedAddresses: [],
+    },
+    undefined,
+    resolver,
+    { mode: "logs" },
+  );
+  assert.equal(globalInvalidated.has("edge-morpho-api3"), true, "mined canonical block MUST commit global invalidation");
+});

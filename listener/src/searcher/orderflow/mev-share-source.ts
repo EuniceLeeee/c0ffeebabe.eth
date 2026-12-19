@@ -3,7 +3,18 @@ import { dirname, join } from "node:path";
 import { AbiCoder, keccak256 } from "ethers";
 import { scrubBackrunSecrets } from "../backrun/types.js";
 import type { ObservedLogLike } from "../backrun/victim-touch.js";
-import type { ObservedTxJournalEvent } from "./observed-orderflow-journal.js";
+import {
+  computeMevShareSingleTxMatchingHash,
+  extractMevShareEventEvidenceHashes,
+  resolveMevShareEvidenceLookupHashes,
+  type ObservedTxJournalEvent,
+} from "./observed-orderflow-journal.js";
+
+export {
+  computeMevShareSingleTxMatchingHash,
+  extractMevShareEventEvidenceHashes,
+  resolveMevShareEvidenceLookupHashes,
+};
 import {
   sanitizeExternalStateOverrides,
   type SanitizedStateDiffOverrides,
@@ -70,6 +81,7 @@ export function assertMevShareSseEndpointAllowed(
 }
 
 export interface MevShareHintTx {
+  readonly hash?: string | null;
   readonly to: string | null;
   readonly functionSelector: string | null;
   readonly callData: string | null;
@@ -133,6 +145,8 @@ export function parseMevShareSsePayload(
     for (const item of obj.txs) {
       if (!item || typeof item !== "object") continue;
       const rec = item as Record<string, unknown>;
+      const txHash =
+        typeof rec.hash === "string" && HASH32_RE.test(rec.hash) ? rec.hash.toLowerCase() : null;
       const to =
         typeof rec.to === "string" && ADDRESS20_RE.test(rec.to) ? rec.to.toLowerCase() : null;
       const functionSelector =
@@ -143,7 +157,7 @@ export function parseMevShareSsePayload(
         typeof rec.callData === "string" && HEX_BYTES_RE.test(rec.callData) && rec.callData.length > 2
           ? rec.callData.toLowerCase()
           : null;
-      txs.push({ to, functionSelector, callData });
+      txs.push({ ...(txHash ? { hash: txHash } : {}), to, functionSelector, callData });
     }
   }
 
@@ -457,6 +471,8 @@ function normalizeRecordedTxs(rawTxs: unknown): MevShareHintTx[] {
   for (const item of rawTxs) {
     if (!item || typeof item !== "object") continue;
     const rec = item as Record<string, unknown>;
+    const txHash =
+      typeof rec.hash === "string" && HASH32_RE.test(rec.hash) ? rec.hash.toLowerCase() : null;
     const to =
       typeof rec.to === "string" && ADDRESS20_RE.test(rec.to) ? rec.to.toLowerCase() : null;
     const functionSelector =
@@ -467,7 +483,7 @@ function normalizeRecordedTxs(rawTxs: unknown): MevShareHintTx[] {
       typeof rec.callData === "string" && HEX_BYTES_RE.test(rec.callData) && rec.callData.length > 2
         ? rec.callData.toLowerCase()
         : null;
-    txs.push({ to, functionSelector, callData });
+    txs.push({ ...(txHash ? { hash: txHash } : {}), to, functionSelector, callData });
   }
   return txs;
 }
@@ -587,6 +603,8 @@ export function resolveRecordedMevShareHintForReplay(input: {
 
   let mismatchReason: string | null = null;
   let observedParentBlockHash: string | null = null;
+  const lookupHashes = new Set<string>(resolveMevShareEvidenceLookupHashes(hintHash));
+  if (lookupHashes.size === 0) lookupHashes.add(hintHash);
 
   for (const rawLine of content.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -606,14 +624,14 @@ export function resolveRecordedMevShareHintForReplay(input: {
 
     const frameHash = obj.hash.toLowerCase();
     const matchesHash =
-      frameHash === hintHash ||
+      lookupHashes.has(frameHash) ||
       (Array.isArray(obj.txs) &&
         obj.txs.some(
           (t) =>
             t &&
             typeof t === "object" &&
             typeof (t as { hash?: unknown }).hash === "string" &&
-            (t as { hash: string }).hash.toLowerCase() === hintHash,
+            lookupHashes.has((t as { hash: string }).hash.toLowerCase()),
         ));
     if (!matchesHash) continue;
 
@@ -750,14 +768,25 @@ export class MevShareSseCollector {
     };
   }
 
-  recordOrderflowDecision(hash: string, admitted: boolean, dropReason: "none" | "unmatched_address" = "none"): void {
-    this.opts.onOrderflowObserved?.({
-      kind: admitted ? "tx_admitted" : "tx_filtered_drop",
-      source: "mev-share",
-      txHash: hash.toLowerCase(),
-      dropReason: admitted ? "none" : dropReason,
-      seenAtMs: Date.now(),
-    });
+  recordOrderflowDecision(
+    hashOrEvent: string | Pick<MevShareHintEvent, "hash" | "txs">,
+    admitted: boolean,
+    dropReason: "none" | "unmatched_address" = "none",
+  ): void {
+    const hashes =
+      typeof hashOrEvent === "string"
+        ? [hashOrEvent.toLowerCase()]
+        : extractMevShareEventEvidenceHashes(hashOrEvent);
+    const seenAtMs = Date.now();
+    for (const txHash of hashes) {
+      this.opts.onOrderflowObserved?.({
+        kind: admitted ? "tx_admitted" : "tx_filtered_drop",
+        source: "mev-share",
+        txHash,
+        dropReason: admitted ? "none" : dropReason,
+        seenAtMs,
+      });
+    }
   }
 
   async start(): Promise<void> {

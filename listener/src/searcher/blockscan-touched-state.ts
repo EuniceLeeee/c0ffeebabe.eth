@@ -83,6 +83,12 @@ export type BlockTouchedStateKeyResolver = ((
   readonly supportsPhysicalRankingScope?:()=>boolean;
   readonly supportsSqlPoolPriceScope?:()=>boolean;
   readonly rankAssetActors?:(log:Extract<BlockTouchedObservation,{kind:"log"}>)=>readonly string[]|{readonly possibleSupplyHolder:string}|null|undefined;
+  /**
+   * Explicit canonical-only commit boundary for runtime `invalidate-bindings` events.
+   * Speculative / unmined callers (e.g. Backrun simulation) MUST NEVER invoke this;
+   * only completed canonical block processing commits global binding invalidations.
+   */
+  readonly commitCanonicalBindingInvalidations?: (legIds: readonly string[]) => number;
 };
 
 type Height={readonly number:number;readonly hash:string};
@@ -900,6 +906,16 @@ function processTouchedBlockActivity(
     retainedByProvider.set(provider, retained);
   }
   const measured = skipDiagnostics ? undefined : (pinned && beginOptionalPoolCounts(resolver, blockNumber, pinned, mode));
+  const canonicalInvalidatedLegIds = pinned !== undefined ? new Set<string>() : undefined;
+  const onCanonicalHit: ((h: PhysicalHit) => void) | undefined =
+    measured !== undefined || canonicalInvalidatedLegIds !== undefined
+      ? (h: PhysicalHit) => {
+          measured?.hit(h);
+          if (canonicalInvalidatedLegIds && h.invalidatedLegIds && h.invalidatedLegIds.length > 0) {
+            for (const id of h.invalidatedLegIds) canonicalInvalidatedLegIds.add(id);
+          }
+        }
+      : undefined;
   const touched = new Set<string>();
   const rank=pinned?.passiveTouchedAddresses!==undefined&&(resolver?.supportsPhysicalRankingScope?.()===true||resolver?.supportsSqlPoolPriceScope?.()===true)
     ?{blocked:new Set<string>(),poolKeys:new Set<string>(),changed:new Set<string>(),ownerPairs:new Set<string>(),uncertainAssets:new Set(pinned.passiveTouchedAddresses),possibleSupply:new Set<string>()}:undefined;
@@ -935,7 +951,7 @@ function processTouchedBlockActivity(
         else if(owners)for(const owner of owners)rank.ownerPairs.add(a+"/"+owner);
       }catch{rank.uncertainAssets.add(observation.address);}
     }
-    const keys = resolver(observation, { number: blockNumber, hash: pinned!.hash },measured?.hit,observed);
+    const keys = resolver(observation, { number: blockNumber, hash: pinned!.hash }, onCanonicalHit, observed);
     if (!Array.isArray(keys)) {
       throw new Error("activity resolver returned malformed state keys");
     }
@@ -1028,7 +1044,7 @@ function processTouchedBlockActivity(
 
   if (mode === "trace") {
     const traceUncertain = new Set<string>();
-    for (const key of collectTraceTouchedStateKeys(traces, blockNumber, pinned, resolver, assertOpen,measured?.hit,observed,traceUncertain)) touched.add(key);
+    for (const key of collectTraceTouchedStateKeys(traces, blockNumber, pinned, resolver, assertOpen, onCanonicalHit, observed, traceUncertain)) touched.add(key);
     for (const target of traceUncertain) {
       rank?.uncertainAssets.add(target);
       holderFacts?.uncertainAssets.add(target);
@@ -1095,6 +1111,9 @@ function processTouchedBlockActivity(
     } catch {
       /* Non-authoritative observer never interrupts canonical block processing. */
     }
+  }
+  if (pinned !== undefined && canonicalInvalidatedLegIds !== undefined && canonicalInvalidatedLegIds.size > 0) {
+    resolver?.commitCanonicalBindingInvalidations?.([...canonicalInvalidatedLegIds]);
   }
   measured?.seal(pinned?.passiveTouchedAddresses!==undefined);
   return touched;

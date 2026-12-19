@@ -9,11 +9,13 @@ import { COINBASE_TIPPER_RUNTIME_HEX } from "../../shared/coinbase-bribe.js";
 import type { BuilderEvidence } from "../../shared/builder-observations.js";
 import {
   assertMevShareSseEndpointAllowed,
+  computeMevShareSingleTxMatchingHash,
   decodeMevShareLogsToStateDiff,
   discoverMevShareFramesFile,
   LIVE_MEV_SHARE_FRAMES_SCHEMA,
   LiveMevShareFrameRecorder,
   MevShareSseCollector,
+  parseMevShareSsePayload,
   resolveRecordedMevShareHintForReplay,
   UNIV3_SWAP_TOPIC0,
   UNIV4_POOL_MANAGER_ADDRESS,
@@ -622,6 +624,142 @@ test("resolveRecordedMevShareHintForReplay enforces (targetBlock, parentBlockHas
     assert.equal(resReject.accepted, false);
     assert.equal(resReject.rejectedReason, "net_profit_below_min_threshold");
     assert.equal(chReject.dryRunBundles.length, 0);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("P0-2: MEV-Share Evidence maps official single-tx MatchingHash=keccak256(txHash) and disclosed txs[].hash consistently across Live write, journal lookup, and frame replay", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "mev-share-identity-p0-2-"));
+  try {
+    // 1) Official Flashbots mev-share-node single-tx rule: MatchingHash = keccak256(onChainTxHash).
+    const onChainSingleTxHash = "0xd2d662b8aa0e8d86ea75d363522c9ede42ef538ae353da564d501c044a885293";
+    const expectedMatchingHash = "0x90b4f5664cc201c3aa112d6bb2fa414c4aee10f00994692b282c1d14a1db6e4d";
+    assert.equal(computeMevShareSingleTxMatchingHash(onChainSingleTxHash), expectedMatchingHash);
+
+    // 2) Disclosed txs[].hash in SSE payload (e.g. bundle) is preserved instead of dropped.
+    const bundleMatchingHash = "0x" + "7e".repeat(32);
+    const bundleChildTxHash = "0x" + "8f".repeat(32);
+    const pool = "0x" + "ca".repeat(20);
+    const swapLog = {
+      address: pool,
+      topics: [UNIV3_SWAP_TOPIC0, "0x" + "01".repeat(32), "0x" + "02".repeat(32)],
+      data: abi.encode(
+        ["int256", "int256", "uint160", "uint128", "int24"],
+        [-1000n, 2000n, 2n ** 96n, 1_100_000n, 0n],
+      ),
+    };
+    const parsedSingle = parseMevShareSsePayload(
+      JSON.stringify({ hash: expectedMatchingHash, logs: [swapLog], txs: [] }),
+      1100,
+    )!;
+    assert.equal(parsedSingle.hash, expectedMatchingHash);
+
+    const parsedBundle = parseMevShareSsePayload(
+      JSON.stringify({
+        hash: bundleMatchingHash,
+        logs: [swapLog],
+        txs: [{ hash: bundleChildTxHash, to: pool, functionSelector: "0x128acb08" }],
+      }),
+      1150,
+    )!;
+    assert.equal(parsedBundle.hash, bundleMatchingHash);
+    assert.equal(parsedBundle.txs[0]?.hash, bundleChildTxHash);
+
+    // 3) Live writes both MatchingHash (single-tx) and MatchingHash+txs[].hash (bundle) via collector + frame recorder.
+    const journalDir = join(tmp, "journal");
+    const framesPath = join(tmp, "logs", "mev-share-frames.jsonl");
+    const targetBlock = 26656516;
+    const parentHash = "0x" + "12".repeat(32);
+    const targetHash = "0x" + "34".repeat(32);
+
+    const journal = new ObservedOrderflowJournal({ directory: journalDir, runId: "p0-2-test" });
+    journal.recordHeadObserved({
+      headBlock: targetBlock - 1,
+      blockHash: parentHash,
+      seenAtMs: 1000,
+      flags: { mevBlockerConnected: false, publicMempoolConnected: false, publicMempoolSpan2: false, mevBlockerSpan2: false, mevShareConnected: true },
+    });
+    const collector = new MevShareSseCollector({
+      sseUrl: "http://127.0.0.1:19999",
+      allowLocalhostForTests: true,
+      onOrderflowObserved: (ev) => journal.recordTxEvent(targetBlock - 1, { ...ev, seenAtMs: 1100 }),
+    });
+    collector.recordOrderflowDecision(parsedSingle, true, "none");
+    collector.recordOrderflowDecision(parsedBundle, true, "none");
+    journal.recordHeadObserved({
+      headBlock: targetBlock,
+      blockHash: targetHash,
+      seenAtMs: 2000,
+      flags: { mevBlockerConnected: false, publicMempoolConnected: false, publicMempoolSpan2: false, mevBlockerSpan2: false, mevShareConnected: true },
+    });
+    await journal.close();
+
+    const frameRec = new LiveMevShareFrameRecorder({ filePath: framesPath });
+    frameRec.recordFrame({ targetBlock, parentBlockHash: parentHash, event: parsedSingle, triggeredEdgeIds: ["e1"] });
+    frameRec.recordFrame({ targetBlock, parentBlockHash: parentHash, event: parsedBundle, triggeredEdgeIds: ["e1"] });
+
+    const segFile = join(journalDir, orderflowSegmentFileName(orderflowSegmentBaseBlock(targetBlock - 1)));
+    const idx = indexOrderflowWindowFile(segFile);
+    assert.ok(idx, "journal window must index");
+
+    // 4a) Single-tx: BOTH MatchingHash AND on-chain txHash resolve SEEN_ADMITTED (mev-share) + MATCHED frame,
+    // while matched frame preserves MatchingHash (`expectedMatchingHash`) for submission.
+    for (const qHash of [expectedMatchingHash, onChainSingleTxHash]) {
+      const vis = classifyVictimOrderflowVisibility(idx, targetBlock, qHash, { expectedParentBlockHash: parentHash });
+      assert.equal(vis.txVisibilityStatus, "SEEN_ADMITTED", `single-tx journal lookup failed for ${qHash}`);
+      assert.equal(vis.source, "mev-share");
+      const frameMatch = resolveRecordedMevShareHintForReplay({
+        framesFilePath: framesPath,
+        targetBlock,
+        expectedParentBlockHash: parentHash,
+        hintHash: qHash,
+      });
+      assert.equal(frameMatch.status, "MATCHED", `single-tx frame lookup failed for ${qHash}`);
+      assert.equal(frameMatch.frame?.hash, expectedMatchingHash, "submission MatchingHash must be preserved");
+    }
+
+    // 4b) Bundle with disclosed txs[].hash: BOTH bundleMatchingHash AND on-chain child txHash resolve identically.
+    for (const qHash of [bundleMatchingHash, bundleChildTxHash]) {
+      const vis = classifyVictimOrderflowVisibility(idx, targetBlock, qHash, { expectedParentBlockHash: parentHash });
+      assert.equal(vis.txVisibilityStatus, "SEEN_ADMITTED", `bundle journal lookup failed for ${qHash}`);
+      assert.equal(vis.source, "mev-share");
+      const frameMatch = resolveRecordedMevShareHintForReplay({
+        framesFilePath: framesPath,
+        targetBlock,
+        expectedParentBlockHash: parentHash,
+        hintHash: qHash,
+      });
+      assert.equal(frameMatch.status, "MATCHED", `bundle frame lookup failed for ${qHash}`);
+      assert.equal(frameMatch.frame?.hash, bundleMatchingHash, "bundle submission MatchingHash must be preserved");
+    }
+
+    // 4c) Negative: non-mev-share record at MatchingHash is NEVER matched when querying an unrelated on-chain hash.
+    const pubJournalDir = join(tmp, "pub-journal");
+    const pubJournal = new ObservedOrderflowJournal({ directory: pubJournalDir, runId: "p0-2-neg" });
+    pubJournal.recordHeadObserved({
+      headBlock: targetBlock - 1,
+      blockHash: parentHash,
+      seenAtMs: 1000,
+      flags: { mevBlockerConnected: false, publicMempoolConnected: true, publicMempoolSpan2: false, mevBlockerSpan2: false },
+    });
+    pubJournal.recordTxEvent(targetBlock - 1, {
+      kind: "tx_admitted",
+      source: "public-mempool",
+      txHash: expectedMatchingHash,
+      dropReason: "none",
+      seenAtMs: 1100,
+    });
+    pubJournal.recordHeadObserved({
+      headBlock: targetBlock,
+      blockHash: targetHash,
+      seenAtMs: 2000,
+      flags: { mevBlockerConnected: false, publicMempoolConnected: true, publicMempoolSpan2: false, mevBlockerSpan2: false },
+    });
+    await pubJournal.close();
+    const pubIdx = indexOrderflowWindowFile(join(pubJournalDir, orderflowSegmentFileName(orderflowSegmentBaseBlock(targetBlock - 1))));
+    const negVis = classifyVictimOrderflowVisibility(pubIdx, targetBlock, onChainSingleTxHash, { expectedParentBlockHash: parentHash });
+    assert.equal(negVis.txVisibilityStatus, "NOT_SEEN_IN_WINDOW", "derived MatchingHash fallback must be strictly scoped to source=mev-share");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

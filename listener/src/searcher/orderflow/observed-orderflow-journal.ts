@@ -4,10 +4,66 @@ import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, open as fsOpen, readdir, stat, unlink } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { keccak256 } from "ethers";
 import {
   CONTINUATION_GC_GRACE_MS,
   CONTINUATION_RETAIN_WINDOW_BLOCKS,
 } from "../blockscan-live-continuation.js";
+
+const MEV_SHARE_HASH32_RE = /^0x[0-9a-fA-F]{64}$/;
+
+/**
+ * Official Flashbots MEV-Share single-tx MatchingHash derivation (`mevshare/hints.go`):
+ * `MatchingHash = keccak256(onChainTxHashBytes32)`.
+ */
+export function computeMevShareSingleTxMatchingHash(onChainTxHash: string): string | null {
+  if (typeof onChainTxHash !== "string" || !MEV_SHARE_HASH32_RE.test(onChainTxHash)) return null;
+  return keccak256(onChainTxHash.toLowerCase()).toLowerCase();
+}
+
+/**
+ * Single Evidence identity lookup key expansion for MEV-Share:
+ * given either a MatchingHash or an on-chain transaction hash, returns `[exactHash, keccak256(exactHash)]`
+ * (deduplicated) so journal lookups and frame lookups resolve both identifiers identically.
+ */
+export function resolveMevShareEvidenceLookupHashes(queryHash: string): readonly string[] {
+  if (typeof queryHash !== "string") return Object.freeze([]);
+  const norm = queryHash.toLowerCase();
+  if (!MEV_SHARE_HASH32_RE.test(norm)) return Object.freeze([]);
+  const matching = computeMevShareSingleTxMatchingHash(norm);
+  if (matching && matching !== norm) {
+    return Object.freeze([norm, matching]);
+  }
+  return Object.freeze([norm]);
+}
+
+/**
+ * Single Evidence identity extraction for Live MEV-Share events:
+ * always preserves the top-level MatchingHash (`event.hash`, used for submission) and also
+ * includes any disclosed on-chain `event.txs[].hash` identifiers so journal attribution
+ * resolves both MatchingHash and on-chain tx hash queries.
+ */
+export function extractMevShareEventEvidenceHashes(event: {
+  readonly hash: string;
+  readonly txs?: readonly { readonly hash?: string | null }[];
+}): readonly string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (candidate: unknown): void => {
+    if (typeof candidate !== "string" || !MEV_SHARE_HASH32_RE.test(candidate)) return;
+    const norm = candidate.toLowerCase();
+    if (seen.has(norm)) return;
+    seen.add(norm);
+    out.push(norm);
+  };
+  add(event.hash);
+  if (Array.isArray(event.txs)) {
+    for (const tx of event.txs) {
+      add(tx?.hash);
+    }
+  }
+  return Object.freeze(out);
+}
 
 export const ORDERFLOW_RECORD_VERSION = 1;
 export const ORDERFLOW_RECORD_BYTES = 48;
@@ -1951,7 +2007,22 @@ export function classifyVictimOrderflowVisibility(
             : "STATE_STREAM_NOT_APPLICABLE";
 
   // Evaluate tx-hash observations independently (never gated out by stale parent flags!).
-  const txRecs = normHash ? (windowIndex.txRecordsByHash.get(normHash) ?? []) : [];
+  // For MEV-Share, a single private tx's SSE `hash` is MatchingHash = keccak256(onChainTxHash);
+  // check exact hash first and also resolve derived MatchingHash strictly for `source === "mev-share"`.
+  const directRecs = normHash ? (windowIndex.txRecordsByHash.get(normHash) ?? []) : [];
+  const mevShareDerivedHash = normHash ? computeMevShareSingleTxMatchingHash(normHash) : null;
+  const mevShareDerivedRecs =
+    mevShareDerivedHash && mevShareDerivedHash !== normHash
+      ? (windowIndex.txRecordsByHash.get(mevShareDerivedHash) ?? []).filter(
+          (r) => r.source === "mev-share",
+        )
+      : [];
+  const txRecs =
+    directRecs.length > 0 && mevShareDerivedRecs.length > 0
+      ? [...directRecs, ...mevShareDerivedRecs]
+      : directRecs.length > 0
+        ? directRecs
+        : mevShareDerivedRecs;
   if (txRecs.length > 0) {
     const headNm2Flags = windowIndex.headByBlock.get(targetBlock - 2)?.flags ?? parentFlags;
     const isBeforeTargetHead = (rec: { readonly headBlock: number; readonly seenAtMs: number }): boolean =>
@@ -2235,6 +2306,14 @@ export function selectUnconsumedObservedVictimsForBlock(input: {
 }> {
   const { windowIndex, targetBlock } = input;
   const consumed = input.consumedTxHashes;
+  let consumedMevShareMatchingHashes: Set<string> | undefined;
+  if (consumed && consumed.size > 0) {
+    consumedMevShareMatchingHashes = new Set<string>();
+    for (const h of consumed) {
+      const m = computeMevShareSingleTxMatchingHash(h);
+      if (m) consumedMevShareMatchingHashes.add(m);
+    }
+  }
   const headNSeenAtMs = windowIndex.headByBlock.get(targetBlock)?.seenAtMs ?? null;
   const parentFlags = windowIndex.headByBlock.get(targetBlock - 1)?.flags;
   const headNm2Flags = windowIndex.headByBlock.get(targetBlock - 2)?.flags ?? parentFlags;
@@ -2253,6 +2332,7 @@ export function selectUnconsumedObservedVictimsForBlock(input: {
     if (consumed?.has(txHash)) continue;
     for (const r of recs) {
       if (r.kind !== "tx_admitted") continue;
+      if (r.source === "mev-share" && consumedMevShareMatchingHashes?.has(txHash)) continue;
       if (headNSeenAtMs !== null && r.seenAtMs >= headNSeenAtMs) continue;
       const coversN =
         r.headBlock === targetBlock - 1 ||

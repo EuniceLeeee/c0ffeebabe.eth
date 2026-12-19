@@ -5,6 +5,8 @@ export interface PhysicalHit {
   readonly directLegIds:readonly string[];
   readonly fallbackLegIds:readonly string[];
   readonly fallbackManagers:readonly string[];
+  readonly invalidatedLegIds?:readonly string[];
+  readonly invalidatedManagers?:readonly string[];
 }
 type Anchor={number:number;hash:string};
 const bucket=()=>({pools:new Set<string>(),direct:new Set<string>(),fallback:new Set<string>(),managers:new Set<string>()});

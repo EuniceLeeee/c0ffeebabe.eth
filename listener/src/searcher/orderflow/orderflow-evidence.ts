@@ -15,7 +15,10 @@ import { sqlSelectorModules } from "../sql-edge-live-producer.js";
 import {
   classifyReplaySubmissionSummary,
   classifyVictimOrderflowVisibility,
+  computeMevShareSingleTxMatchingHash,
+  extractMevShareEventEvidenceHashes,
   persistOrderflowJournalCloseReceipt,
+  resolveMevShareEvidenceLookupHashes,
   type IndexedOrderflowWindow,
   type OrderflowDropReason,
   type OrderflowEvidenceGapReason,
@@ -42,10 +45,13 @@ import {
 
 export {
   classifyReplaySubmissionSummary,
+  computeMevShareSingleTxMatchingHash,
   discoverMevShareFramesFile,
+  extractMevShareEventEvidenceHashes,
   LIVE_MEV_SHARE_FRAMES_SCHEMA,
   MEV_SHARE_FRAMES_FILENAME,
   persistOrderflowJournalCloseReceipt,
+  resolveMevShareEvidenceLookupHashes,
   resolveRecordedMevShareHintForReplay,
   type MevShareFrameReplayMatch,
   type MevShareFrameReplayStatus,
