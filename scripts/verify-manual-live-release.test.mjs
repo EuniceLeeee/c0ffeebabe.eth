@@ -732,3 +732,17 @@ test('P0-2: standalone state-stream Gate 3 verifies dual-stream metrics without 
   assert.ok(badEval.failures.some((f) => f.includes('builder-state-stream:titan-eu')));
 });
 
+
+test('Gate 3 parity: Smoke isolated boot spawns main.ts with exactly the production launcher heap flags (no 4096 drift)', async () => {
+  const { PRODUCTION_LIVE_RUNTIME_NODE_ARGS } = await import('./production-startup-package.mjs');
+  assert.deepEqual([...PRODUCTION_LIVE_RUNTIME_NODE_ARGS], ['--expose-gc', '--max-old-space-size=11264', '--max-semi-space-size=128']);
+  const here = new URL('.', import.meta.url);
+  const verifySrc = readFileSync(new URL('verify-manual-live-release.mjs', here), 'utf8');
+  const launcherSrc = readFileSync(new URL('bounded-live-launcher.mjs', here), 'utf8');
+  assert.match(verifySrc, /\[\.\.\.PRODUCTION_LIVE_RUNTIME_NODE_ARGS, '--import', 'tsx', 'src\/searcher\/main\.ts'\]/, 'Smoke boot must spawn main.ts via shared PRODUCTION_LIVE_RUNTIME_NODE_ARGS');
+  assert.doesNotMatch(verifySrc, /'--max-old-space-size=\d+', '--import', 'tsx', 'src\/searcher\/main\.ts'/, 'Smoke boot must not hard-code a divergent heap flag');
+  const launcherFlags = /spawn\(profile\.node, \[([^\]]*?), '--import', 'tsx', 'src\/searcher\/main\.ts'\]/.exec(launcherSrc);
+  assert(launcherFlags, 'production launcher main.ts spawn must be locatable');
+  const launcherArgs = launcherFlags[1].split(',').map((s) => s.trim().replace(/^'|'$/g, ''));
+  assert.deepEqual(launcherArgs, [...PRODUCTION_LIVE_RUNTIME_NODE_ARGS], 'production launcher flags must equal Smoke boot flags');
+});

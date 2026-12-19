@@ -89,3 +89,14 @@ export const {
   withScopedOrderflowSourceExtensions,
   withScopedReadyTableExtensions,
 } = await import(coreUrl.href);
+
+/**
+ * Single source of truth for the Live runtime (`src/searcher/main.ts`) Node flags.
+ * Shared by the production launcher and the release Smoke isolated boot so the
+ * handoff check runs with exactly the production heap budget.
+ */
+export const PRODUCTION_LIVE_RUNTIME_NODE_ARGS = Object.freeze([
+  '--expose-gc',
+  '--max-old-space-size=11264',
+  '--max-semi-space-size=128',
+]);

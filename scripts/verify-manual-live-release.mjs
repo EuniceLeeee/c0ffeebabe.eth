@@ -39,6 +39,7 @@ import { parseArgs } from 'node:util';
 import { deserialize } from 'node:v8';
 import {
   PRODUCTION_LIVE_CONTINUATION_DIR,
+  PRODUCTION_LIVE_RUNTIME_NODE_ARGS,
   PRODUCTION_LIVE_STRATEGIES,
   getEffectiveOrderflowSourceRegistry,
   resolveDefaultOptionalOrderflowSources,
@@ -1007,7 +1008,7 @@ export async function verifyIsolatedBootWithSqlObserver({
     const startedAtMs = Date.now();
     child = spawn(
       nodeBin,
-      ['--expose-gc', '--max-old-space-size=4096', '--import', 'tsx', 'src/searcher/main.ts'],
+      [...PRODUCTION_LIVE_RUNTIME_NODE_ARGS, '--import', 'tsx', 'src/searcher/main.ts'],
       {
         cwd: join(releaseDir, 'runtime/listener'),
         env,
