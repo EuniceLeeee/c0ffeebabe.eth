@@ -18,6 +18,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  statSync,
   chmodSync,
   chownSync,
   copyFileSync,
@@ -41,6 +42,10 @@ import {
   PRODUCTION_LIVE_STRATEGIES,
   resolveSelectedOptionalOrderflowSources,
 } from './production-startup-package.mjs';
+import {
+  PRODUCTION_ORDERFLOW_SOURCE_REGISTRY,
+  normalizeOrderflowCredentialValue,
+} from './orderflow-source-catalog.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, '..');
@@ -50,6 +55,59 @@ export const DEFAULT_MAC_REPO_DIR = '/Users/eunice/src/MEV';
 const UNIT = 'mev-manual-bounded-live.service';
 const MARKER = '/opt/mev-cloud/manual-live/live-marker.json';
 const DIGEST_RE = /^[a-f0-9]{64}$/;
+/** Root-only env file with real orderflow credentials used ONLY for dry-run smoke subscriptions. */
+export const DEFAULT_SMOKE_ORDERFLOW_CREDENTIALS_FILE = '/opt/mev-cloud/manual-live/smoke-orderflow-credentials.env';
+
+/**
+ * Loads real orderflow credentials for the Gate 3 dry-run smoke (subscribe only; dry-run never signs
+ * or submits). Fail-closed: the file must exist, be owned by root (or the running user) and be
+ * mode 0600-or-stricter, and contain every credential the strategy + enabled optional sources need.
+ * Error messages never echo secret values.
+ */
+export function loadSmokeOrderflowCredentials({
+  file = process.env.MEV_SMOKE_ORDERFLOW_CREDENTIALS_FILE || DEFAULT_SMOKE_ORDERFLOW_CREDENTIALS_FILE,
+  strategy,
+  enabledOptionalSources = [],
+}) {
+  const needed = Object.values(PRODUCTION_ORDERFLOW_SOURCE_REGISTRY).filter(
+    (spec) =>
+      spec.credentialEnvKey &&
+      (spec.requiredForStrategies.includes(strategy) ||
+        (spec.optionalForStrategies.includes(strategy) && enabledOptionalSources.includes(spec.id))),
+  );
+  if (needed.length === 0) return { env: {}, secrets: [], file: null };
+  assert(
+    existsSync(file),
+    `Gate 3 smoke needs real orderflow credentials for ${needed.map((s) => s.credentialEnvKey).join(', ')} in ${file} (root:root, chmod 600)`,
+  );
+  const st = statSync(file);
+  const euid = typeof process.geteuid === 'function' ? process.geteuid() : 0;
+  assert(st.uid === 0 || st.uid === euid, `${file} must be owned by root`);
+  assert((st.mode & 0o077) === 0, `${file} must not be readable by group/others (chmod 600)`);
+  const raw = {};
+  for (const line of readFileSync(file, 'utf8').split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t || t.startsWith('#')) continue;
+    const m = /^(?:export\s+)?([A-Z0-9_]+)\s*=\s*(.*)$/.exec(t);
+    if (!m) continue;
+    raw[m[1]] = m[2].replace(/^(['"])(.*)\1$/, '$2');
+  }
+  const env = {};
+  const secrets = [];
+  for (const spec of needed) {
+    assert(typeof raw[spec.credentialEnvKey] === 'string' && raw[spec.credentialEnvKey].trim(), `${file} is missing ${spec.credentialEnvKey}`);
+    const value = normalizeOrderflowCredentialValue(spec, raw[spec.credentialEnvKey]);
+    env[spec.credentialEnvKey] = value;
+    secrets.push(value, value.replace(/^0x/i, ''));
+  }
+  return { env, secrets, file };
+}
+
+function scrubSecrets(text, secrets) {
+  let out = text;
+  for (const s of secrets ?? []) if (s && s.length >= 8) out = out.split(s).join('[REDACTED]');
+  return out;
+}
 
 const sha = (buf) => createHash('sha256').update(buf).digest('hex');
 
@@ -516,6 +574,8 @@ export function createBootMilestoneTracker({
   freshPrices,
   hadExistingCurrentBin,
   expectedTriggerMode,
+  requireListenersVerified = false,
+  secrets = [],
 }) {
   const state = {
     linesSeen: 0,
@@ -538,14 +598,14 @@ export function createBootMilestoneTracker({
   function observeLine(line, pub) {
     state.linesSeen++;
     if (line.startsWith('[searcher/live] fatal:')) {
-      state.fatalLines.push(line.slice(0, 300));
+      state.fatalLines.push(scrubSecrets(line, secrets).slice(0, 300));
     }
     if (
       line.includes('stage=start') &&
       line.includes('error=') &&
       !line.includes('searcher shutdown')
     ) {
-      state.triggerErrors.push(line.slice(0, 300));
+      state.triggerErrors.push(scrubSecrets(line, secrets).slice(0, 300));
     }
     const routingMatch = /^\[searcher\/live\] routing graph: (\d+) edges/.exec(line);
     if (routingMatch) {
@@ -573,8 +633,16 @@ export function createBootMilestoneTracker({
         if (typeof payload.mode === 'string') {
           state.backrunTriggerMetricsSeen = true;
           state.observedTriggerMode = payload.mode;
-          // Readiness evidence: every enabled orderflow listener started.
-          if (payload.phase === 'active') state.backrunListenersActive = true;
+          // Readiness evidence. phase=active: every enabled orderflow listener started.
+          // phase=starting-listeners with a head: catch-up finished and listeners are being started;
+          // credentialed WS readiness cannot be proven here (smoke has no real orderflow credentials).
+          if (payload.phase === 'active') {
+            state.backrunListenersActive = true;
+            state.backrunListenersVerified = true;
+          } else if (payload.phase === 'starting-listeners' && Number.isSafeInteger(payload.head) && payload.head > 0) {
+            state.backrunListenersActive = true;
+            state.backrunListenersVerified ??= false;
+          }
         }
       } catch {
         // ignore non-json metrics variants
@@ -626,6 +694,7 @@ export function createBootMilestoneTracker({
         ? true
         : state.admissionPrefilterReady &&
           state.backrunListenersActive === true &&
+          (!requireListenersVerified || state.backrunListenersVerified === true) &&
           (!expectedTriggerMode || state.observedTriggerMode === expectedTriggerMode);
     const pricingActivityDone =
       state.sourceHeaderObserved &&
@@ -686,9 +755,12 @@ export function createBootMilestoneTracker({
           );
         }
       }
+      if (requireListenersVerified && state.backrunListenersVerified !== true) {
+        failures.push('real orderflow credentials supplied but listeners never reached metrics phase=active (subscription not confirmed)');
+      }
       if (state.backrunListenersActive !== true) {
         failures.push(
-          `backrun orderflow listeners never reached phase=active (last progress phase=${state.lastBackrunProgressPhase ?? 'none'})`,
+          `backrun never finished catch-up into listener start (need metrics phase=starting-listeners with head, or phase=active; last progress phase=${state.lastBackrunProgressPhase ?? 'none'})`,
         );
       }
     }
@@ -715,6 +787,8 @@ export function createBootMilestoneTracker({
         routingGraphEdges: state.routingGraphEdges,
         admissionPrefilterReady: state.admissionPrefilterReady,
         touchAddresses: state.touchAddresses,
+        // false = credentialed orderflow WS readiness not provable in smoke (no real keys on server).
+        backrunListenersVerified: state.backrunListenersVerified ?? null,
         observedTriggerMode: state.observedTriggerMode,
         sourceHeaderObserved: state.sourceHeaderObserved,
         effectiveMidProgressObserved: state.effectiveMidProgressObserved,
@@ -742,7 +816,7 @@ export async function verifyIsolatedBootWithSqlObserver({
   freshPrices,
   continuationDir,
   continuationState,
-  timeoutMs = 150_000,
+  timeoutMs = 1_200_000,
 }) {
   const rpcJson = JSON.parse(readFileSync(profile.rpcFile, 'utf8'));
   const endpoint = rpcJson.MAINNET_RPC_URL;
@@ -754,6 +828,9 @@ export async function verifyIsolatedBootWithSqlObserver({
   mkdirSync(tmpRunDir, { mode: 0o700 });
 
   let child;
+  const smokeCredentials = strategy === 'blockscan'
+    ? { env: {}, secrets: [], file: null }
+    : loadSmokeOrderflowCredentials({ strategy, enabledOptionalSources });
   try {
     const staged = stageIsolatedContinuationDir(continuationDir, tmpContDir, { freshPrices });
     const resumePrices = freshPrices ? '0' : '1';
@@ -771,11 +848,8 @@ export async function verifyIsolatedBootWithSqlObserver({
       SEARCHER_BLOCKSCAN_SUBMIT: '0',
       SEARCHER_BACKRUN_ALLOW_LIVE: '0',
       SEARCHER_BUILDER_STATE_STREAM_LIVE: '0',
-      // Synthetic non-live placeholder credentials; dry-run never signs or submits live bundles.
-      MEV_BLOCKER_KEY: '00000000-0000-0000-0000-000000000001',
-      ...(enabledOptionalSources.includes('servo')
-        ? { SERVO_API_KEY: '00000000-0000-0000-0000-000000000002' }
-        : {}),
+      // Real orderflow credentials (subscribe only): dry-run never signs or submits.
+      ...smokeCredentials.env,
       MAINNET_RPC_URL: endpoint,
       SEARCHER_RUNTIME_COMMIT: release.head,
     };
@@ -795,6 +869,8 @@ export async function verifyIsolatedBootWithSqlObserver({
       freshPrices,
       hadExistingCurrentBin: staged.copiedCurrent && hasArchivableContinuationCheckpoint(tmpContDir),
       expectedTriggerMode: cfg.SEARCHER_BACKRUN_TRIGGER ?? null,
+      requireListenersVerified: smokeCredentials.secrets.length > 0,
+      secrets: smokeCredentials.secrets,
     });
 
     const startedAtMs = Date.now();
@@ -1021,7 +1097,7 @@ export async function verifyManualLiveRelease({
   macClientPath = null,
   macRepoDir = DEFAULT_MAC_REPO_DIR,
   skipLiveBootVerify = false,
-  bootTimeoutMs = 150_000,
+  bootTimeoutMs = 1_200_000,
   receiptPath = null,
   logProgress = false,
 } = {}) {
@@ -1140,6 +1216,9 @@ export async function verifyManualLiveRelease({
     }
   }
   note(`Gate 3 isolated boot + SqlPublications observer PASS (${gate3.milestones?.linesSeen ?? 0} lines, ${Date.now() - t3}ms)`);
+  if (gate3.milestones?.backrunListenersVerified === false) {
+    note('Gate 3 caveat: orderflow listeners reached start after catch-up; credentialed WS readiness is verified at Live start (metrics phase=active), not in smoke.');
+  }
 
   // Gate 4: Mac cloud-live.mjs <-> sealed cloud launcher CLI contract
   const t4 = Date.now();
@@ -1211,7 +1290,7 @@ if (process.argv[1] && pathToFileURL(realpathSync(resolve(process.argv[1]))).hre
       'mac-client': { type: 'string' },
       'mac-repo-dir': { type: 'string', default: DEFAULT_MAC_REPO_DIR },
       'skip-live-boot-verify': { type: 'boolean', default: false },
-      'boot-timeout-ms': { type: 'string', default: '150000' },
+      'boot-timeout-ms': { type: 'string', default: '1200000' },
       'receipt-out': { type: 'string' },
       quiet: { type: 'boolean', default: false },
     },

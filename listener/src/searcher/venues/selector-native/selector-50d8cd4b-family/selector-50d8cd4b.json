@@ -2116,6 +2116,32 @@
         ]
       },
       {
+        "address": "0x709944a48caf83535e43471680fda4905fb3920a",
+        "scopeKind": "pool-id-bytes32",
+        "idFormat": "keccak-bytes32",
+        "settlementBalanceOnly": true,
+        "rules": [
+          {
+            "kind": "topic-bytes32",
+            "topicIndex": 1,
+            "events": [
+              "event UpdatedBeaconWithSignedData(bytes32 indexed beaconId, int224 value, uint32 timestamp)",
+              "event UpdatedBeaconSetWithBeacons(bytes32 indexed beaconSetId, int224 value, uint32 timestamp)"
+            ]
+          },
+          {
+            "kind": "ignore",
+            "events": [
+              "event UpdatedOevProxyBeaconWithSignedData(bytes32 indexed beaconId, address indexed proxy, bytes32 indexed updateId, int224 value, uint32 timestamp)",
+              "event UpdatedOevProxyBeaconSetWithSignedData(bytes32 indexed beaconSetId, address indexed proxy, bytes32 indexed updateId, int224 value, uint32 timestamp)"
+            ]
+          }
+        ],
+        "ignorePoolIdCalldataSelectors": [
+          "0x472c22f1"
+        ]
+      },
+      {
         "address": "0x870ac11d48b15db9a138cf899d20f13f79ba00bc",
         "scopeKind": "pool-id-bytes32",
         "idFormat": "keccak-bytes32",

@@ -239,7 +239,7 @@ export interface DeclarativeEventTopicRef {
 export type DeclarativeDerivedExtraTouchRule =
   | {
       readonly kind: "pool-id-address-tail";
-      readonly on: readonly ("call-target" | "log-emitter" | "asset-transfer-endpoint")[];
+      readonly on: readonly ("call-target" | "log-emitter" | "asset-transfer-endpoint" | "rate-oracle-emitter")[];
       readonly assets: readonly ("edge.tokenIn" | "edge.tokenOut")[];
     }
   | {
@@ -619,7 +619,10 @@ function validateDirectActivity(value: unknown): void {
         if (
           !Array.isArray(r.on) ||
           r.on.length === 0 ||
-          r.on.some((k: unknown) => !["call-target", "log-emitter", "asset-transfer-endpoint"].includes(String(k)))
+          r.on.some(
+            (k: unknown) =>
+              !["call-target", "log-emitter", "asset-transfer-endpoint", "rate-oracle-emitter"].includes(String(k)),
+          )
         ) {
           throw new Error("invalid derivedExtraTouch pool-id-address-tail on");
         }

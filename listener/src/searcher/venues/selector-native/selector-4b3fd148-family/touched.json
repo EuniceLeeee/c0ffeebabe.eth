@@ -25,9 +25,7 @@
       {
         "kind": "pool-id-address-tail",
         "on": [
-          "call-target",
-          "log-emitter",
-          "asset-transfer-endpoint"
+          "rate-oracle-emitter"
         ],
         "assets": [
           "edge.tokenIn"

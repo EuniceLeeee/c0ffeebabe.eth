@@ -581,6 +581,48 @@
         ]
       },
       {
+        "address": "0xcccc62962d17b8914c62d74ffb843d73b2a3cccc",
+        "scopeKind": "asset-scoped",
+        "rules": [
+          {
+            "kind": "all-assets",
+            "events": [
+              "event Mint(address indexed minter, address indexed asset, address receiver, uint256 amountIn, uint256 amountOut, uint256 fee)",
+              "event Burn(address indexed burner, address indexed asset, address receiver, uint256 amountIn, uint256 amountOut, uint256 fee)"
+            ]
+          },
+          {
+            "kind": "topic-address",
+            "topicIndex": 2,
+            "events": [
+              "event Borrow(address indexed borrower, address indexed asset, uint256 amount)",
+              "event Repay(address indexed repayer, address indexed asset, uint256 amount)"
+            ]
+          },
+          {
+            "kind": "topic-address",
+            "topicIndex": 1,
+            "events": [
+              "event FractionalReserveInvested(address indexed asset, uint256 amount)",
+              "event FractionalReserveDivested(address indexed asset, uint256 amount)",
+              "event FractionalReserveInterestRealized(address indexed asset, uint256 amount)"
+            ]
+          },
+          {
+            "kind": "erc20-mint-burn-all-assets",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+            ]
+          },
+          {
+            "kind": "ignore",
+            "events": [
+              "event Approval(address indexed owner, address indexed spender, uint256 value)"
+            ]
+          }
+        ]
+      },
+      {
         "address": "0xd061d61a4d941c39e5453435b6345dc261c2fce0",
         "scopeKind": "non-price-external",
         "settlementBalanceOnly": true,

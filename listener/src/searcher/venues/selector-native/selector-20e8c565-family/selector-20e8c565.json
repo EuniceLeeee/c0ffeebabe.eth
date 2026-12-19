@@ -185,6 +185,48 @@
         ]
       },
       {
+        "address": "0xcccc62962d17b8914c62d74ffb843d73b2a3cccc",
+        "scopeKind": "asset-scoped",
+        "rules": [
+          {
+            "kind": "all-assets",
+            "events": [
+              "event Mint(address indexed minter, address indexed asset, address receiver, uint256 amountIn, uint256 amountOut, uint256 fee)",
+              "event Burn(address indexed burner, address indexed asset, address receiver, uint256 amountIn, uint256 amountOut, uint256 fee)"
+            ]
+          },
+          {
+            "kind": "topic-address",
+            "topicIndex": 2,
+            "events": [
+              "event Borrow(address indexed borrower, address indexed asset, uint256 amount)",
+              "event Repay(address indexed repayer, address indexed asset, uint256 amount)"
+            ]
+          },
+          {
+            "kind": "topic-address",
+            "topicIndex": 1,
+            "events": [
+              "event FractionalReserveInvested(address indexed asset, uint256 amount)",
+              "event FractionalReserveDivested(address indexed asset, uint256 amount)",
+              "event FractionalReserveInterestRealized(address indexed asset, uint256 amount)"
+            ]
+          },
+          {
+            "kind": "erc20-mint-burn-all-assets",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+            ]
+          },
+          {
+            "kind": "ignore",
+            "events": [
+              "event Approval(address indexed owner, address indexed spender, uint256 value)"
+            ]
+          }
+        ]
+      },
+      {
         "address": "0xd72a6ba4a87ddb33e801b3f1c7750b2d0911fc6c",
         "scopeKind": "pool-id-bytes32",
         "idFormat": "keccak-bytes32",
@@ -245,6 +287,7 @@
         "0x4cdad506",
         "0x561bddf8",
         "0x56c07573",
+        "0x59ddbab2",
         "0x6e553f65",
         "0x94bf804d",
         "0x9b8d6d38",
@@ -253,6 +296,8 @@
         "0xb3f1c93d",
         "0xc63d75b6",
         "0xc69507dd",
+        "0xc6e6f592",
+        "0xcb6d71bc",
         "0xce96cb77",
         "0xe6aa216c",
         "0xe7c2a608",

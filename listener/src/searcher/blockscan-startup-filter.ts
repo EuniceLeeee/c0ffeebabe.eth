@@ -30,6 +30,7 @@ export function applyStartupTargetFilters(input: {
     input.record({ origin: "startup-target-revert", filterApplied: true, edgeId: row.edgeId,
       instanceKey: row.instanceKey, sourceBlock: row.sourceBlock, sourceBlockHash: row.sourceBlockHash,
       scriptHash: row.scriptHash, revertDataHash: row.revertDataHash,
+      ...(typeof row.revertDataPrefix === "string" ? { revertDataPrefix: row.revertDataPrefix } : {}),
       sampledAmountIn: row.expectedAmountIn, policy: "run-local-pool; shared-with-search-sim" });
     assert(input.cache.recordPool(edge, { success: false, profitToken: edge.tokenOut,
       netProfit: 0n, grossProfit: 0n, gasUsed: BigInt(String(row.gasUsed)), calldata: "0x",

@@ -308,7 +308,9 @@ export function createBlockScanStartupExecutionPreflight(input: {
         targetBlock: result.targetBlock, scriptHash: result.scriptHash, gasUsed: String(result.gasUsed),
         simulationMs: result.simulationMs, nodeQueueMs: result.nodeQueueMs,
         revertReasonHash: result.failure ? fastKeccak256Hex(result.failure.reason) : null,
-        revertDataHash: result.kind === "revert" ? fastKeccak256Hex(result.returnData) : null });
+        revertDataHash: result.kind === "revert" ? fastKeccak256Hex(result.returnData) : null,
+        // Diagnostics only: selector + first word of revert data (custom error / Error(string) head).
+        revertDataPrefix: result.kind === "revert" ? String(result.returnData).slice(0, 138) : null });
       issued.set(edgeId, { requestKey, sourceKey: sourcePolicyKey(source, maxInputPathHops),
         key: rows && issuedKey(source, maxInputPathHops, rows), observation, result: priced });
       if (process.env.SEARCHER_VERBOSE_QUOTE_LOGS === "1") {
@@ -540,7 +542,9 @@ export function createBlockScanStartupExecutionPreflight(input: {
                   targetBlock: result.targetBlock, scriptHash: result.scriptHash, gasUsed: String(result.gasUsed),
                   simulationMs: result.simulationMs, nodeQueueMs: result.nodeQueueMs,
                   revertReasonHash: result.failure ? fastKeccak256Hex(result.failure.reason) : null,
-                  revertDataHash: result.kind === "revert" ? fastKeccak256Hex(result.returnData) : null });
+                  revertDataHash: result.kind === "revert" ? fastKeccak256Hex(result.returnData) : null,
+        // Diagnostics only: selector + first word of revert data (custom error / Error(string) head).
+        revertDataPrefix: result.kind === "revert" ? String(result.returnData).slice(0, 138) : null });
                 reusable.set(row.edgeId, Object.freeze({ key: continuationKey(rows), observation }));
                 changes.set(row.edgeId, reusable.get(row.edgeId)!);
                 verifiedThisRun.push(observation);

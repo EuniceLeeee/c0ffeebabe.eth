@@ -17,6 +17,7 @@ import { SqlPublications } from './sql-live-policy.mjs';
 import {
   assessContinuationState,
   createBootMilestoneTracker,
+  loadSmokeOrderflowCredentials,
   detectLauncherCliCapabilities,
   hasArchivableContinuationCheckpoint,
   stageIsolatedContinuationDir,
@@ -315,7 +316,7 @@ test('Gate 3: createBootMilestoneTracker + official SqlPublications verifies ful
     assert.equal(tracker.isReadyToComplete(pub), false, 'waiting heartbeat must not complete Gate 3');
     const res = tracker.evaluateFinal(pub);
     assert.equal(res.passed, false);
-    assert(res.failures.some((f) => f.includes('never reached phase=active')));
+    assert(res.failures.some((f) => f.includes('never finished catch-up into listener start')));
     // A progress-only stream (no metrics at all) also fails.
     const pub2 = new SqlPublications(Date.now(), ready, pin, { resumePrices: '0' });
     const tracker2 = createBootMilestoneTracker({
@@ -326,6 +327,26 @@ test('Gate 3: createBootMilestoneTracker + official SqlPublications verifies ful
     });
     for (const line of happyLines.filter((l) => !l.startsWith('[searcher/backrun-mempool] metrics '))) tracker2.observeLine(line, pub2);
     assert.equal(tracker2.evaluateFinal(pub2).passed, false);
+  }
+
+  // V3-4 positive: catch-up finished (starting-listeners + head) passes with an explicit "not verified" caveat.
+  {
+    const pub = new SqlPublications(Date.now(), ready, pin, { resumePrices: '0' });
+    const tracker = createBootMilestoneTracker({
+      strategy: 'backrun',
+      freshPrices: true,
+      hadExistingCurrentBin: true,
+      expectedTriggerMode: expectedTrigger,
+    });
+    const startingLines = happyLines.map((l) =>
+      l.startsWith('[searcher/backrun-mempool] metrics ')
+        ? `[searcher/backrun-mempool] metrics {"mode":"${expectedTrigger}","phase":"starting-listeners","head":26654286}`
+        : l,
+    );
+    for (const line of startingLines) tracker.observeLine(line, pub);
+    const res = tracker.evaluateFinal(pub);
+    assert.equal(res.passed, true, res.failures.join('; '));
+    assert.equal(res.milestones.backrunListenersVerified, false);
   }
 
   // Negative D: existing current.bin was NOT archived on fresh-prices -> fails Gate 3
@@ -493,3 +514,58 @@ if (process.env.MEV_RUN_LIVE_RELEASE_BOOT_TEST === '1') {
     assert.equal(report.gates.isolatedBootObserver.milestones.observerError, null);
   });
 }
+
+test('Gate 3 smoke credentials: real keys from a 0600 env file, fail-closed, never echoed', async () => {
+  const { chmodSync } = await import('node:fs');
+  const dir = mkdtempSync(join(tmpdir(), 'smoke-creds-'));
+  try {
+    const file = join(dir, 'smoke.env');
+    const mev = 'ab'.repeat(32);
+    const servo = '12345678-1234-1234-1234-1234567890ab';
+    // Missing file -> fail closed (names the file, not a secret).
+    assert.throws(() => loadSmokeOrderflowCredentials({ file, strategy: 'backrun', enabledOptionalSources: [] }), /smoke-creds-.*smoke\.env/);
+    writeFileSync(file, `# smoke\nMEV_BLOCKER_KEY=${mev}\nSERVO_API_KEY="${servo}"\n`);
+    chmodSync(file, 0o644);
+    assert.throws(() => loadSmokeOrderflowCredentials({ file, strategy: 'backrun' }), /chmod 600/);
+    chmodSync(file, 0o600);
+    const got = loadSmokeOrderflowCredentials({ file, strategy: 'backrun', enabledOptionalSources: ['servo'] });
+    assert.equal(got.env.MEV_BLOCKER_KEY, `0x${mev}`);
+    assert.equal(got.env.SERVO_API_KEY, servo);
+    // Blockscan needs no orderflow credentials.
+    assert.deepEqual(loadSmokeOrderflowCredentials({ file, strategy: 'blockscan' }).env, {});
+    // Missing a required key -> fail closed without echoing the other secret.
+    writeFileSync(file, `MEV_BLOCKER_KEY=${mev}\n`);
+    chmodSync(file, 0o600);
+    let msg = '';
+    try { loadSmokeOrderflowCredentials({ file, strategy: 'backrun', enabledOptionalSources: ['servo'] }); } catch (e) { msg = String(e.message); }
+    assert.match(msg, /missing SERVO_API_KEY/);
+    assert.ok(!msg.includes(mev));
+    // Bad format -> rejected without echo.
+    writeFileSync(file, 'MEV_BLOCKER_KEY=not-a-key\n');
+    chmodSync(file, 0o600);
+    assert.throws(() => loadSmokeOrderflowCredentials({ file, strategy: 'backrun' }), (e) => /invalid/.test(e.message) && !e.message.includes('not-a-key'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Gate 3 with real credentials requires phase=active and scrubs secrets from captured errors', () => {
+  const secret = '0x' + 'cd'.repeat(32);
+  const tracker = createBootMilestoneTracker({
+    strategy: 'backrun',
+    freshPrices: false,
+    hadExistingCurrentBin: false,
+    expectedTriggerMode: 'mev-blocker',
+    requireListenersVerified: true,
+    secrets: [secret, secret.slice(2)],
+  });
+  const pub = { observe() {}, active: true, indexed: true, intake: true, dispositions: true, coverage: true, ready: true, restored: true };
+  tracker.observeLine('[searcher/backrun-mempool] admission prefilter ready touchAddresses=10', pub);
+  tracker.observeLine('[searcher/backrun-mempool] metrics {"mode":"mev-blocker","phase":"starting-listeners","head":123}', pub);
+  tracker.observeLine(`[searcher/live] fatal: subscribe failed key=${secret}`, pub);
+  const res = tracker.evaluateFinal(pub);
+  assert.equal(res.passed, false);
+  assert.ok(res.failures.some((f) => f.includes('never reached metrics phase=active')));
+  assert.ok(res.failures.every((f) => !f.includes(secret.slice(2))), 'secret must be scrubbed');
+});
+

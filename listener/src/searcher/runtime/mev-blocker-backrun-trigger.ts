@@ -366,6 +366,9 @@ export async function startMevBlockerBackrunTrigger(input: {
       await victimRuntime?.shutdown().catch(() => {});
     }
   };
+  // Catch-up finished: one immediate metrics line (phase=starting-listeners, head set) before the
+  // credentialed listeners connect; phase=active follows once every listener has started.
+  log(`metrics ${JSON.stringify(metrics())}`);
   const { stopListeners } = await activateOrderflowListeners({
     listeners: [
       {

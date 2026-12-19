@@ -352,6 +352,31 @@
       "settlementBalanceOnly": true
     },
     {
+      "address": "0xdd1705e23762f4d6e44d8c31bd8ea80c54612239",
+      "scopeKind": "pool-id-address",
+      "idFormat": "address-word",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "topic-address-word",
+          "topicIndex": 1,
+          "topics": [
+            "0xc2772959c7d8d2b8db9eb70d179850c99c875ab14cc6768dcfbc8c1d1a5793b6"
+          ]
+        },
+        {
+          "kind": "topic-address-word",
+          "topicIndex": 3,
+          "topics": [
+            "0x9f4bdd638532826142120abc3ff22f64c31f99e11adb912d32ce419d075132fd"
+          ]
+        }
+      ],
+      "ignorePoolIdCalldataSelectors": [
+        "0x27a0100a"
+      ]
+    },
+    {
       "address": "0xf437f62053acb121665b8fdbfea8f214fb8e589d",
       "scopeKind": "pool-id-address",
       "idFormat": "address-word",
