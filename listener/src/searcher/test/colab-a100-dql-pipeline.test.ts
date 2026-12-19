@@ -18,6 +18,7 @@ import {
 } from "../colab-a100-runner.js";
 import {
   reconcileWarmPoolOnce,
+  summarizeColabCliError,
   writeWarmPoolStateAtomic,
 } from "../colab-warm-pool.js";
 import { main as parquetDqlCliMain } from "../parquet-dql-cli.js";
@@ -1667,6 +1668,285 @@ test("standalone us-east4 CPU-HM warm pool cleans [?]/non-use4 draws, reaps idle
         if (prevCacheEnv === undefined) delete process.env.MEV_COLAB_STAGE_CACHE_DIR;
         else process.env.MEV_COLAB_STAGE_CACHE_DIR = prevCacheEnv;
       }
+    } finally {
+      setColabCliTransportForTest(null);
+      if (prevPool === undefined) delete process.env.MEV_COLAB_POOL_SIZE;
+      else process.env.MEV_COLAB_POOL_SIZE = prevPool;
+    }
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("warm pool CLI error summary skips update/creating banners and dropped slot bypasses stale slot-3 backoff", async () => {
+  assert.equal(
+    summarizeColabCliError(
+      "[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)\n[colab] Creating session 'mev-pool-use4-3'...\n",
+      "[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)\nError: TooManyAssignments: usage or capacity limit reached\n",
+      1,
+    ),
+    "Error: TooManyAssignments: usage or capacity limit reached",
+  );
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "mev-test-warm-drop-backoff-"));
+  try {
+    const stateFile = path.join(tmpDir, "pool-state.json");
+    const nowClock = 1_700_000_000_000;
+
+    // Prior state: 2/3 live, stuck in 5-minute backoff because slot 3 repeatedly failed.
+    await writeWarmPoolStateAtomic(stateFile, {
+      schemaVersion: 1,
+      updatedAtMs: nowClock - 30_000,
+      targetCount: 3,
+      minReadyToSkipGrab: 1,
+      regionPrefix: "use4",
+      consecutiveRateLimitFailures: 10,
+      nextRetryNotBeforeMs: nowClock + 240_000,
+      sessions: [
+        {
+          slot: 1,
+          sessionName: "mev-pool-use4-1",
+          endpoint: "m-hm-use4b0-old1",
+          hardware: "CPU-HM",
+          shape: "High-RAM",
+          regionPrefix: "use4",
+          bootstrappedAtMs: nowClock - 3_600_000,
+          lastHeartbeatAtMs: nowClock - 60_000,
+        },
+        {
+          slot: 2,
+          sessionName: "mev-pool-use4-2",
+          endpoint: "m-hm-use4b0-good2",
+          hardware: "CPU-HM",
+          shape: "High-RAM",
+          regionPrefix: "use4",
+          bootstrappedAtMs: nowClock - 3_600_000,
+          lastHeartbeatAtMs: nowClock - 60_000,
+        },
+      ],
+    });
+
+    // Slot 1 disappeared (only slot 2 remains live -> 1/3 < prior 2/3).
+    const liveMap = new Map<string, { endpoint: string; hardware: string; shape: string; variant: string }>([
+      ["mev-pool-use4-2", { endpoint: "m-hm-use4b0-good2", hardware: "CPU", shape: "High-RAM", variant: "DEFAULT" }],
+    ]);
+    const grabbedSlots: string[] = [];
+
+    const transport: ColabCliTransport = {
+      async execCli({ args }) {
+        if (args.includes("sessions")) {
+          const lines = [...liveMap.entries()].map(
+            ([n, v]) => `[${n}] ${v.endpoint} | Hardware: ${v.hardware} | Shape: ${v.shape} | Variant: ${v.variant}`,
+          );
+          return { exitCode: 0, stdout: lines.join("\n") + "\n", stderr: "" };
+        }
+        if (args.includes("new")) {
+          const sName = args[args.indexOf("-s") + 1]!;
+          grabbedSlots.push(sName);
+          if (sName === "mev-pool-use4-1") {
+            liveMap.set(sName, { endpoint: "m-hm-use4b0-new1", hardware: "CPU", shape: "High-RAM", variant: "DEFAULT" });
+            return { exitCode: 0, stdout: "[colab] Session READY.\n", stderr: "" };
+          }
+          return {
+            exitCode: 1,
+            stdout: "[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)\n",
+            stderr: "[colab] Allocation refused (TooManyAssignments).\n",
+          };
+        }
+        if (args.includes("exec")) {
+          return {
+            exitCode: 0,
+            stdout: '__MEV_WARM_BOOTSTRAP_JSON__={"hostname":"use4-vm","cpus":8,"freeDiskGiB":200}\n',
+            stderr: "",
+          };
+        }
+        if (args.includes("stop")) {
+          const sIdx = args.indexOf("-s");
+          if (sIdx >= 0) liveMap.delete(args[sIdx + 1]!);
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        throw new Error(`Unexpected CLI call: ${args.join(" ")}`);
+      },
+    };
+
+    const next = await reconcileWarmPoolOnce({
+      stateFilePath: stateFile,
+      targetCount: 3,
+      minReadyToSkipGrab: 1,
+      baseBackoffMs: 60_000,
+      transport,
+      unassignEndpointFn: async () => {},
+      nowFn: () => nowClock,
+    });
+
+    assert.deepEqual(grabbedSlots, ["mev-pool-use4-1", "mev-pool-use4-3"]);
+    assert.equal(next.sessions.find((s) => s.slot === 1)?.endpoint, "m-hm-use4b0-new1");
+    assert.equal(next.consecutiveRateLimitFailures, 1, "backoff restarted fresh from slot-3 failure after slot-1 recovered");
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("warm-pool job hot-attaches replaced slot and newly ready slot mid-job without re-attaching retired or unbootstrapped endpoints", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "mev-test-warm-hot-attach-"));
+  try {
+    const stateFile = path.join(tmpDir, "pool-state.json");
+    const nowClock = Date.now();
+    const writeState = async (sessions: Array<{ slot: number; sessionName: string; endpoint: string }>) => {
+      await writeWarmPoolStateAtomic(stateFile, {
+        schemaVersion: 1,
+        updatedAtMs: Date.now(),
+        targetCount: 3,
+        minReadyToSkipGrab: 1,
+        regionPrefix: "use4",
+        consecutiveRateLimitFailures: 0,
+        nextRetryNotBeforeMs: 0,
+        sessions: sessions.map((s) => ({
+          ...s,
+          hardware: "CPU-HM",
+          shape: "High-RAM",
+          regionPrefix: "use4",
+          bootstrappedAtMs: nowClock,
+          lastHeartbeatAtMs: nowClock,
+        })),
+      });
+    };
+
+    const liveMap = new Map<string, string>([
+      ["mev-pool-use4-1", "m-hm-use4b0-old1"],
+      ["mev-pool-use4-2", "m-hm-use4b0-good2"],
+    ]);
+    await writeState([
+      { slot: 1, sessionName: "mev-pool-use4-1", endpoint: "m-hm-use4b0-old1" },
+      { slot: 2, sessionName: "mev-pool-use4-2", endpoint: "m-hm-use4b0-good2" },
+    ]);
+
+    let failSlot1Once = true;
+    let rescanCalls = 0;
+    const bundleUploadEvents: string[] = [];
+    const executedBySession = new Map<string, string[]>();
+
+    const transport: ColabCliTransport = {
+      async startSessionScript() {
+        throw new Error("must NEVER provision new VMs in warm-pool mode");
+      },
+      async stopSessionScript() {
+        throw new Error("must NEVER stop warm-pool VMs");
+      },
+      async execCli({ args }) {
+        if (args.includes("sessions")) {
+          rescanCalls += 1;
+          // Call 1: job startup (old1 + good2).
+          // Call 2: immediately after old1 fails -> old1 still listed (MUST be skipped as retired).
+          // Call 3: daemon grabbed new1 in `colab sessions`, NOT YET bootstrapped in pool-state.json (MUST be skipped).
+          // Call 4+: daemon finished bootstrapping new1 AND slot 3 good3 in pool-state.json (MUST hot-attach!).
+          if (rescanCalls === 3) {
+            liveMap.set("mev-pool-use4-1", "m-hm-use4b0-new1");
+          } else if (rescanCalls === 4) {
+            liveMap.set("mev-pool-use4-1", "m-hm-use4b0-new1");
+            liveMap.set("mev-pool-use4-3", "m-hm-use4b0-good3");
+            await writeState([
+              { slot: 1, sessionName: "mev-pool-use4-1", endpoint: "m-hm-use4b0-new1" },
+              { slot: 2, sessionName: "mev-pool-use4-2", endpoint: "m-hm-use4b0-good2" },
+              { slot: 3, sessionName: "mev-pool-use4-3", endpoint: "m-hm-use4b0-good3" },
+            ]);
+          }
+          const lines = [...liveMap.entries()].map(
+            ([name, ep]) => `[${name}] ${ep} | Hardware: CPU | Shape: High-RAM | Variant: DEFAULT`,
+          );
+          return { exitCode: 0, stdout: lines.join("\n") + "\n", stderr: "" };
+        }
+        if (args.includes("upload")) {
+          const sName = args[args.indexOf("-s") + 1]!;
+          const dst = args[args.length - 1] ?? "";
+          if (dst.endsWith(".tar.gz")) {
+            bundleUploadEvents.push(`${sName}@${liveMap.get(sName) ?? "?"}`);
+          }
+          return { exitCode: 0, stdout: "Uploaded\n", stderr: "" };
+        }
+        if (args.includes("exec")) {
+          const sName = args[args.indexOf("-s") + 1]!;
+          const ep = liveMap.get(sName) ?? "?";
+          const launcherFile = args[args.indexOf("-f") + 1]!;
+          const src = await fsp.readFile(launcherFile, "utf8");
+          const stageIdx = /STAGE_IDX = (\d+)/.exec(src)?.[1] ?? "?";
+          if (sName === "mev-pool-use4-1" && ep === "m-hm-use4b0-old1" && failSlot1Once) {
+            failSlot1Once = false;
+            return { exitCode: 1, stdout: "", stderr: "RuntimeError: Connection was lost." };
+          }
+          // Slow down slot 2 slightly so mid-job rescan ticks fire while remaining stages are still queued
+          if (sName === "mev-pool-use4-2") {
+            await new Promise((r) => setTimeout(r, 35));
+          } else {
+            await new Promise((r) => setTimeout(r, 15));
+          }
+          const list = executedBySession.get(`${sName}@${ep}`) ?? [];
+          list.push(stageIdx);
+          executedBySession.set(`${sName}@${ep}`, list);
+          return { exitCode: 0, stdout: `__MEV_COLAB_EXIT__=0 stage=${stageIdx}\n`, stderr: "" };
+        }
+        if (args.includes("download")) {
+          const localGz = args[args.length - 1]!;
+          const gz = zlib.gzipSync(
+            Buffer.from(
+              JSON.stringify({
+                ok: true,
+                hardware: { gpu: null, cpus: 8, ramGiB: 51.0 },
+                results: [{ ok: true }],
+              }),
+            ),
+          );
+          await fsp.writeFile(localGz, gz);
+          return { exitCode: 0, stdout: "Downloaded\n", stderr: "" };
+        }
+        throw new Error(`Unexpected CLI call: ${args.join(" ")}`);
+      },
+    };
+
+    const prevPool = process.env.MEV_COLAB_POOL_SIZE;
+    process.env.MEV_COLAB_POOL_SIZE = "4";
+    try {
+      setColabCliTransportForTest(transport);
+      const tasks = Array.from({ length: 8 * 16 }, (_, idx) => ({ id: idx }));
+      const jobRes = await runColabA100DqlJob({
+        payload: {
+          kind: "worker-batches",
+          name: "warm-pool-midjob-hot-attach",
+          workerInit: {},
+          tasks,
+          stageBatchLimit: 16,
+        },
+        getGcsToken: () => "tok-secret-warm-pool-hot-attach",
+        config: {
+          warmPoolStatePath: stateFile,
+          minWarmPoolReady: 1,
+          warmPoolRescanIntervalMs: 15,
+        },
+      });
+      assert.equal(jobRes.stages.length, 8, "all 8 stages must complete");
+      // Initial bundle uploads (old1, good2), followed by hot-attach uploads ONLY after bootstrapped (new1, good3)
+      assert.deepEqual(
+        bundleUploadEvents.filter((e) => e === "mev-pool-use4-1@m-hm-use4b0-old1"),
+        ["mev-pool-use4-1@m-hm-use4b0-old1"],
+        "retired endpoint old1 must NEVER be re-attached",
+      );
+      assert(
+        bundleUploadEvents.includes("mev-pool-use4-1@m-hm-use4b0-new1"),
+        `replaced slot 1 new1 must be hot-attached mid-job; uploads=${bundleUploadEvents.join(", ")}`,
+      );
+      assert(
+        bundleUploadEvents.includes("mev-pool-use4-3@m-hm-use4b0-good3"),
+        `newly ready slot 3 good3 must be hot-attached mid-job; uploads=${bundleUploadEvents.join(", ")}`,
+      );
+      assert.equal(
+        executedBySession.get("mev-pool-use4-1@m-hm-use4b0-old1"),
+        undefined,
+        "retired old1 must not execute any further stages",
+      );
+      const hotAttachedWork =
+        (executedBySession.get("mev-pool-use4-1@m-hm-use4b0-new1")?.length ?? 0) +
+        (executedBySession.get("mev-pool-use4-3@m-hm-use4b0-good3")?.length ?? 0);
+      assert(hotAttachedWork >= 2, `hot-attached sessions must take over queued work (took ${hotAttachedWork} stages)`);
     } finally {
       setColabCliTransportForTest(null);
       if (prevPool === undefined) delete process.env.MEV_COLAB_POOL_SIZE;

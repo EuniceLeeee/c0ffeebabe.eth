@@ -29,6 +29,7 @@ export interface ColabRunnerConfig {
   readonly stopScriptPath?: string;
   readonly warmPoolStatePath?: string;
   readonly minWarmPoolReady?: number;
+  readonly warmPoolRescanIntervalMs?: number;
   readonly disableWarmPool?: boolean;
 }
 
@@ -43,6 +44,7 @@ export interface ResolvedColabRunnerConfig {
   readonly stopScriptPath: string;
   readonly warmPoolStatePath?: string;
   readonly minWarmPoolReady?: number;
+  readonly warmPoolRescanIntervalMs?: number;
   readonly disableWarmPool?: boolean;
 }
 
@@ -179,6 +181,9 @@ export function resolveColabRunnerConfig(overrides: Partial<ColabRunnerConfig> =
     stopScriptPath: overrides.stopScriptPath ?? path.resolve(listenerDir, "scripts/stop-colab-a100.sh"),
     ...(overrides.warmPoolStatePath ? { warmPoolStatePath: overrides.warmPoolStatePath } : {}),
     ...(overrides.minWarmPoolReady !== undefined ? { minWarmPoolReady: overrides.minWarmPoolReady } : {}),
+    ...(overrides.warmPoolRescanIntervalMs !== undefined
+      ? { warmPoolRescanIntervalMs: overrides.warmPoolRescanIntervalMs }
+      : {}),
     ...(overrides.disableWarmPool !== undefined ? { disableWarmPool: overrides.disableWarmPool } : {}),
   };
 }
@@ -1793,6 +1798,9 @@ async function executeDqlJobOnActiveState(
           let usingWarmPool = false;
           let candidateSessions: string[] = [];
           let desiredSessions = Math.max(1, Math.min(maxPoolSize, workUnits.length));
+          let warmPoolTargetCount = 0;
+          const sessionEndpointByName = new Map<string, string>();
+          const retiredEndpoints = new Set<string>();
           let initialPoolThrottled = false;
 
           if (!warmPoolDisabled) {
@@ -1804,10 +1812,17 @@ async function executeDqlJobOnActiveState(
             });
             if (warmCheck.sufficientToSkipGrab) {
               usingWarmPool = true;
-              candidateSessions = warmCheck.readySessions
-                .slice(0, Math.max(1, maxPoolSize))
-                .map((s) => s.sessionName);
+              const selectedWarm = warmCheck.readySessions.slice(0, Math.max(1, maxPoolSize));
+              candidateSessions = selectedWarm.map((s) => s.sessionName);
+              for (const s of selectedWarm) {
+                sessionEndpointByName.set(s.sessionName, s.endpoint);
+              }
               desiredSessions = candidateSessions.length;
+              warmPoolTargetCount = Math.min(
+                Math.max(1, maxPoolSize),
+                workUnits.length,
+                Math.max(candidateSessions.length, warmCheck.targetCount),
+              );
               state.warmPoolSessionUsed = candidateSessions[0];
               console.error(
                 `[colab-a100] warm-pool ready (${candidateSessions.length} us-east4 session(s) >= ${warmCheck.minReady}: ${candidateSessions.join(", ")}) -> skipping VM provisioning, transferring job bundle to warm cache only`,
@@ -1849,6 +1864,8 @@ async function executeDqlJobOnActiveState(
               );
             } else {
               initialPoolThrottled = true;
+              const droppedEp = sessionEndpointByName.get(item.sessName);
+              if (droppedEp) retiredEndpoints.add(droppedEp);
               console.error(
                 `[colab-a100] dropping session '${item.sessName}' after bundle upload failure (${item.uploadTarRes.exitCode})`,
               );
@@ -2070,6 +2087,8 @@ async function executeDqlJobOnActiveState(
               } catch (err) {
                 if (attempt < 2 && activeHealthySet.size > 1) {
                   activeHealthySet.delete(sessName);
+                  const failedEp = sessionEndpointByName.get(sessName);
+                  if (failedEp) retiredEndpoints.add(failedEp);
                   activeSessionCount = activeHealthySet.size;
                   overflowQueue.push(uIdx);
                   if (affinitySlot >= 0 && affinitySlot < slotQueues.length) {
@@ -2106,9 +2125,120 @@ async function executeDqlJobOnActiveState(
           const baseBackoffEnv = Number(process.env.MEV_COLAB_REPLENISH_BASE_DELAY_MS ?? "");
           const replenishBaseDelayMs =
             Number.isFinite(baseBackoffEnv) && baseBackoffEnv > 0 ? baseBackoffEnv : 60_000;
+          const warmRescanEnv = Number(process.env.MEV_COLAB_WARM_POOL_RESCAN_MS ?? "");
+          const warmPoolRescanIntervalMs =
+            cfg.warmPoolRescanIntervalMs !== undefined && cfg.warmPoolRescanIntervalMs > 0
+              ? cfg.warmPoolRescanIntervalMs
+              : Number.isFinite(warmRescanEnv) && warmRescanEnv > 0
+                ? warmRescanEnv
+                : 30_000;
+
+          const sleepOrWake = (ms: number): Promise<void> =>
+            new Promise<void>((resolve) => {
+              if (jobAbort.signal.aborted || remainingUnits <= 0 || fatalError !== null) {
+                resolve();
+                return;
+              }
+              const timer = setTimeout(() => {
+                cleanup();
+                resolve();
+              }, ms);
+              const onWake = () => {
+                cleanup();
+                resolve();
+              };
+              const cleanup = () => {
+                clearTimeout(timer);
+                if (wakeReplenisher === onWake) wakeReplenisher = null;
+                jobAbort.signal.removeEventListener("abort", onWake);
+              };
+              wakeReplenisher = onWake;
+              jobAbort.signal.addEventListener("abort", onWake, { once: true });
+            });
 
           const replenishPoolLoop = async (): Promise<void> => {
-            if (usingWarmPool || sustainedTarget <= 1) return;
+            if (usingWarmPool) {
+              if (warmPoolTargetCount <= 1) return;
+              let skipNextSleep = false;
+              while (!jobAbort.signal.aborted && remainingUnits > 0 && fatalError === null) {
+                if (activeHealthySet.size >= warmPoolTargetCount || remainingUnits <= activeHealthySet.size) {
+                  await new Promise<void>((resolve) => {
+                    const done = () => {
+                      wakeReplenisher = null;
+                      resolve();
+                    };
+                    wakeReplenisher = done;
+                    jobAbort.signal.addEventListener("abort", done, { once: true });
+                  });
+                  skipNextSleep = true;
+                  continue;
+                }
+                if (!skipNextSleep) {
+                  await sleepOrWake(warmPoolRescanIntervalMs);
+                }
+                skipNextSleep = false;
+                if (jobAbort.signal.aborted || remainingUnits === 0 || fatalError !== null) break;
+                if (activeHealthySet.size >= warmPoolTargetCount || remainingUnits <= activeHealthySet.size) continue;
+
+                let rescan: Awaited<ReturnType<typeof resolveReadyWarmPoolSessions>>;
+                try {
+                  rescan = await resolveReadyWarmPoolSessions({
+                    stateFilePath: cfg.warmPoolStatePath,
+                    minReady: cfg.minWarmPoolReady,
+                    cfg,
+                    execCli: transport.execCli.bind(transport),
+                  });
+                } catch {
+                  continue;
+                }
+                if (jobAbort.signal.aborted || remainingUnits === 0 || fatalError !== null) break;
+
+                for (const s of rescan.readySessions) {
+                  if (
+                    activeHealthySet.size >= warmPoolTargetCount ||
+                    remainingUnits <= activeHealthySet.size ||
+                    jobAbort.signal.aborted ||
+                    fatalError !== null
+                  ) {
+                    break;
+                  }
+                  if (activeHealthySet.has(s.sessionName)) continue;
+                  if (rescan.hasSavedState && s.bootstrapped === false) continue;
+                  if (retiredEndpoints.has(s.endpoint)) continue;
+
+                  try {
+                    const upRes = await transport.execCli({
+                      bin: cfg.colabBin,
+                      args: [...globalArgs, "upload", "-s", s.sessionName, tarPath, remoteTarPath],
+                      env,
+                      timeoutMs: 120_000,
+                    });
+                    if (upRes.exitCode !== 0) {
+                      retiredEndpoints.add(s.endpoint);
+                      console.error(
+                        `[colab-a100] warm-pool hot-attach skipped '${s.sessionName}' (${s.endpoint}): bundle upload failed (${upRes.exitCode})`,
+                      );
+                      continue;
+                    }
+                  } catch {
+                    retiredEndpoints.add(s.endpoint);
+                    continue;
+                  }
+                  if (jobAbort.signal.aborted || remainingUnits === 0 || fatalError !== null) break;
+
+                  activeHealthySet.add(s.sessionName);
+                  sessionEndpointByName.set(s.sessionName, s.endpoint);
+                  activeSessionCount = activeHealthySet.size;
+                  console.error(
+                    `[colab-a100] warm-pool session '${s.sessionName}' (${s.endpoint}) hot-attached mid-job (${activeHealthySet.size}/${warmPoolTargetCount} active)!`,
+                  );
+                  dynamicWorkerPromises.push(consumeQueueOnSession(s.sessionName, -1));
+                  wakeIdleWorkers();
+                }
+              }
+              return;
+            }
+            if (sustainedTarget <= 1) return;
             let consecutiveFailures = initialPoolThrottled ? 1 : 0;
             let dynSeq = 0;
             while (!jobAbort.signal.aborted && remainingUnits > 0 && fatalError === null) {

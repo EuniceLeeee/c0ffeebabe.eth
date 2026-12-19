@@ -38,6 +38,7 @@ export interface WarmPoolSessionRecord {
   readonly prewarmCachedShards?: number;
   readonly prewarmTotalShards?: number;
   readonly prewarmComplete?: boolean;
+  readonly bootstrapped?: boolean;
 }
 
 export interface BurstLeaseRecord {
@@ -413,6 +414,23 @@ export function isRateLimitOrQuotaAllocationError(output: string): boolean {
   );
 }
 
+export function summarizeColabCliError(stdout: string, stderr: string, exitCode: number): string {
+  const isIgnorableLine = (line: string): boolean =>
+    /^\[colab\]\s*(?:A new version of Colab CLI is available|Creating session\b|Authenticating\b|Using cached\b)/i.test(
+      line,
+    );
+  const pickMeaningful = (raw: string): string[] =>
+    raw
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !isIgnorableLine(l));
+  const stderrLines = pickMeaningful(stderr);
+  const stdoutLines = pickMeaningful(stdout);
+  const lines = stderrLines.length > 0 ? stderrLines : stdoutLines;
+  if (lines.length === 0) return `exit=${exitCode}`;
+  return lines.slice(0, 2).join(" | ").slice(0, 220);
+}
+
 export function readWarmPoolStateSync(stateFilePath = resolveWarmPoolStatePath()): WarmPoolStateFile | null {
   try {
     if (!fs.existsSync(stateFilePath)) return null;
@@ -652,6 +670,8 @@ export async function resolveReadyWarmPoolSessions(options: {
   readonly readySessions: readonly WarmPoolSessionRecord[];
   readonly sufficientToSkipGrab: boolean;
   readonly minReady: number;
+  readonly targetCount: number;
+  readonly hasSavedState: boolean;
 }> {
   const statePath = resolveWarmPoolStatePath(options.stateFilePath);
   const saved = readWarmPoolStateSync(statePath);
@@ -659,6 +679,7 @@ export async function resolveReadyWarmPoolSessions(options: {
   const minReady =
     options.minReady ??
     (Number.isInteger(envMinRaw) && envMinRaw >= 1 ? envMinRaw : (saved?.minReadyToSkipGrab ?? DEFAULT_WARM_POOL_MIN_READY));
+  const targetCount = saved?.targetCount ?? DEFAULT_WARM_POOL_TARGET_COUNT;
   const regionPrefix = options.regionPrefix ?? saved?.regionPrefix ?? DEFAULT_WARM_POOL_REGION_PREFIX;
   const sessionPrefix = options.sessionPrefix ?? DEFAULT_WARM_POOL_SESSION_PREFIX;
 
@@ -669,7 +690,7 @@ export async function resolveReadyWarmPoolSessions(options: {
     timeoutMs: 30_000,
   });
   if (sessRes.exitCode !== 0) {
-    return { readySessions: [], sufficientToSkipGrab: false, minReady };
+    return { readySessions: [], sufficientToSkipGrab: false, minReady, targetCount, hasSavedState: saved !== null };
   }
 
   const liveAssignments = parseColabSessionsOutput(sessRes.stdout);
@@ -682,6 +703,7 @@ export async function resolveReadyWarmPoolSessions(options: {
     const prior = savedByName.get(live.name);
     const slotMatch = /(\d+)$/.exec(live.name);
     const slot = prior?.slot ?? (slotMatch ? Number(slotMatch[1]) : ready.length + 1);
+    const bootstrapped = saved === null ? true : prior?.endpoint === live.endpoint;
     ready.push({
       slot,
       sessionName: live.name,
@@ -691,6 +713,7 @@ export async function resolveReadyWarmPoolSessions(options: {
       regionPrefix,
       bootstrappedAtMs: prior?.bootstrappedAtMs ?? Date.now(),
       lastHeartbeatAtMs: Date.now(),
+      bootstrapped,
       ...(prior?.freeDiskGiB !== undefined ? { freeDiskGiB: prior.freeDiskGiB } : {}),
     });
   }
@@ -700,6 +723,8 @@ export async function resolveReadyWarmPoolSessions(options: {
     readySessions: ready,
     sufficientToSkipGrab: ready.length >= minReady,
     minReady,
+    targetCount,
+    hasSavedState: saved !== null,
   };
 }
 
@@ -747,7 +772,7 @@ export async function reconcileWarmPoolOnce(
   assert.equal(
     listRes.exitCode,
     0,
-    `colab sessions failed (${listRes.exitCode}): ${(listRes.stderr || listRes.stdout).trim()}`,
+    `colab sessions failed (${listRes.exitCode}): ${summarizeColabCliError(listRes.stdout, listRes.stderr, listRes.exitCode)}`,
   );
 
   const liveList = parseColabSessionsOutput(listRes.stdout);
@@ -903,7 +928,14 @@ export async function reconcileWarmPoolOnce(
     }
   }
 
-  // 4. Fill missing slots 1..targetCount if not currently inside rate-limit cooldown window
+  // 4. Fill missing slots 1..targetCount if not currently inside rate-limit cooldown window.
+  // If a previously live warm slot just dropped (e.g., 2/3 -> 1/3), clear any lingering
+  // backoff from an unfillable higher slot (e.g., slot 3) so the dropped slot is replaced immediately.
+  if (verifiedWarmBySlot.size < (prior?.sessions.length ?? 0)) {
+    consecutiveFailures = 0;
+    nextRetryNotBeforeMs = 0;
+  }
+
   for (let slot = 1; slot <= targetCount; slot++) {
     if (signal?.aborted) break;
     if (verifiedWarmBySlot.has(slot)) continue;
@@ -928,14 +960,14 @@ export async function reconcileWarmPoolOnce(
       });
 
       if (newRes.exitCode !== 0) {
-        const combined = `${newRes.stdout}\n${newRes.stderr}`.trim();
+        const errSummary = summarizeColabCliError(newRes.stdout, newRes.stderr, newRes.exitCode);
         await cleanupFailedAttempt(execCli, unassignFn, cfg, sessionName);
         consecutiveFailures += 1;
         const waitMs = computeColabReplenishBackoffMs(consecutiveFailures, baseBackoffMs);
         nextRetryNotBeforeMs = now() + waitMs;
         const waitLabel = baseBackoffMs === 60_000 ? `${Math.round(waitMs / 60_000)}m` : `${waitMs}ms`;
         console.error(
-          `[colab-warm-pool] slot ${slot} ('${sessionName}') grab throttled/failed (#${consecutiveFailures}: ${combined.split(/\r?\n/)[0] ?? "exit=" + newRes.exitCode}); backing off ${waitLabel}...`,
+          `[colab-warm-pool] slot ${slot} ('${sessionName}') grab throttled/failed (#${consecutiveFailures}: ${errSummary}); backing off ${waitLabel}...`,
         );
         throttled = true;
         break;
@@ -984,7 +1016,7 @@ export async function reconcileWarmPoolOnce(
       const bootRes = await execInlinePythonOnSession(execCli, cfg, sessionName, WARM_BOOTSTRAP_AND_IDLE_PY, 180_000);
       if (bootRes.exitCode !== 0 || !bootRes.stdout.includes("__MEV_WARM_BOOTSTRAP_JSON__=")) {
         console.error(
-          `[colab-warm-pool] bootstrap failed on '${sessionName}' (${(bootRes.stderr || bootRes.stdout).trim().slice(0, 200)}); closing...`,
+          `[colab-warm-pool] bootstrap failed on '${sessionName}' (${summarizeColabCliError(bootRes.stdout, bootRes.stderr, bootRes.exitCode)}); closing...`,
         );
         await execCli({
           bin: cfg.colabBin,
