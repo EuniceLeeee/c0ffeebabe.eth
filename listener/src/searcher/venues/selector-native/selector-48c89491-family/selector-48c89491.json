@@ -127,6 +127,50 @@
         ]
       },
       {
+        "address": "0x0246a4307c13bfe516139f55eaaedd3483882888",
+        "scopeKind": "pool-id-bytes32",
+        "idFormat": "keccak-bytes32",
+        "settlementBalanceOnly": true,
+        "rules": [
+          {
+            "kind": "topic-bytes32",
+            "topicIndex": 1,
+            "topics": [
+              "0x6150bb53cd76c5702d6074239fc7b6c2a5495d339eb122fdc06252f3efdbbc1b",
+              "0xe4e250d624b5ed2f65699d87988884c47eac735ffb1dcccead084c5254b14373"
+            ]
+          },
+          {
+            "kind": "ignore",
+            "topics": [
+              "0xdb249cf7a102711dda1beaba415bb011ee0e1402c7f67617236fed5739235d6c"
+            ]
+          }
+        ]
+      },
+      {
+        "address": "0x0359e30d4e8e098f1033f948182f88e43efd6888",
+        "scopeKind": "pool-id-bytes32",
+        "idFormat": "keccak-bytes32",
+        "settlementBalanceOnly": true,
+        "rules": [
+          {
+            "kind": "topic-bytes32",
+            "topicIndex": 1,
+            "topics": [
+              "0x6150bb53cd76c5702d6074239fc7b6c2a5495d339eb122fdc06252f3efdbbc1b",
+              "0xe4e250d624b5ed2f65699d87988884c47eac735ffb1dcccead084c5254b14373"
+            ]
+          },
+          {
+            "kind": "ignore",
+            "topics": [
+              "0xdb249cf7a102711dda1beaba415bb011ee0e1402c7f67617236fed5739235d6c"
+            ]
+          }
+        ]
+      },
+      {
         "address": "0x0575b823c22585f1828bbc133d5e522a8499165c",
         "scopeKind": "pool-id-address",
         "idFormat": "address-word",
@@ -634,6 +678,27 @@
         ]
       },
       {
+        "address": "0x8fb66c6e0f3cbb25001e0f1c0352cc888cff6444",
+        "scopeKind": "pool-id-bytes32",
+        "idFormat": "keccak-bytes32",
+        "settlementBalanceOnly": true,
+        "rules": [
+          {
+            "kind": "topic-bytes32",
+            "topicIndex": 1,
+            "topics": [
+              "0x444083dce778da1269b63671912c00569a2a58fa85827911902301f91793ffd7"
+            ]
+          },
+          {
+            "kind": "ignore",
+            "topics": [
+              "0x27300b82c01e0179c45496f0db3acf229175aa89a17334cbcb54198224f680c5"
+            ]
+          }
+        ]
+      },
+      {
         "address": "0x9759a6ac90977b93b58547b4a71c78317f391a28",
         "scopeKind": "non-price-external",
         "settlementBalanceOnly": true,
@@ -663,6 +728,10 @@
             ]
           }
         ]
+      },
+      {
+        "address": "0xa250cc729bb3323e7933022a67b52200fe354767",
+        "scopeKind": "constant-rate-rail"
       },
       {
         "address": "0xafed2c6e0d906520ca17143a8918ce6d54b128cc",
@@ -749,6 +818,31 @@
               "0xb4aff6d84751476c18a1e7ac0159fc81fa4736f181f0965a94afa7bf399fa956",
               "0x70b60681e4f254a4afc888c8ec3fc4840b79ec7d563add8918764d1c88d050b9",
               "0xe488c25f80d6734db6cedca65619d765a4aedd29a64578e7fd98e8cc8d179c80"
+            ]
+          }
+        ]
+      },
+      {
+        "address": "0xc0ed888afe87ed1acf01d9f19bb850159e3ce434",
+        "scopeKind": "pool-id-address",
+        "idFormat": "address-word",
+        "settlementBalanceOnly": true,
+        "rules": [
+          {
+            "kind": "topic-address-word",
+            "topicIndex": 1,
+            "topics": [
+              "0xe2150e4054ad34f299189d809c507f52c0c572bfef0504af03f43be0870cd354",
+              "0x580e5cae1c3e7e91049a0dce5893866a73af11163fd52389d95c2117d8df053b",
+              "0x30c247ef0dda66710b7fde1079bd6f5194755e8f285b64fb79d8124f7e421830"
+            ]
+          },
+          {
+            "kind": "invalidate-bindings",
+            "topics": [
+              "0xaccdee3168908f06c20b1d22a0720fc9310a4e0540bf5070d1f2cc3478ab4e36",
+              "0x7e32f98c3f8b49356115aabb08e354ae2bd994c337ff1ea63ad3e8424b346fd2",
+              "0xaf824dcaca0c9aba8d9e4e0c3b09ec0c1004b80744da519e996aa64377c23367"
             ]
           }
         ]
@@ -957,6 +1051,10 @@
             ]
           }
         ]
+      },
+      {
+        "address": "0xe8e1f50392bd61d0f8f48e8e7af51d3b8a52090a",
+        "scopeKind": "constant-rate-rail"
       },
       {
         "address": "0xf437f62053acb121665b8fdbfea8f214fb8e589d",

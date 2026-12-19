@@ -212,7 +212,9 @@
           "events": [
             "event Swap(bytes32 indexed id,address indexed sender,int128 amount0,int128 amount1,uint160 sqrtPriceX96,uint128 liquidity,int24 tick,uint24 fee)",
             "event Initialize(bytes32 indexed id,address indexed currency0,address indexed currency1,uint24 fee,int24 tickSpacing,address hooks,uint160 sqrtPriceX96,int24 tick)",
-            "event ModifyLiquidity(bytes32 indexed id,address indexed sender,int24 tickLower,int24 tickUpper,int256 liquidityDelta,bytes32 salt)"
+            "event ModifyLiquidity(bytes32 indexed id,address indexed sender,int24 tickLower,int24 tickUpper,int256 liquidityDelta,bytes32 salt)",
+            "event Donate(bytes32 indexed id,address indexed sender,uint256 amount0,uint256 amount1)",
+            "event ProtocolFeeUpdated(bytes32 indexed id,uint24 protocolFee)"
           ]
         },
         {
@@ -350,6 +352,31 @@
         }
       ],
       "settlementBalanceOnly": true
+    },
+    {
+      "address": "0xc0ed888afe87ed1acf01d9f19bb850159e3ce434",
+      "scopeKind": "pool-id-address",
+      "idFormat": "address-word",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "topic-address-word",
+          "topicIndex": 1,
+          "topics": [
+            "0xe2150e4054ad34f299189d809c507f52c0c572bfef0504af03f43be0870cd354",
+            "0x580e5cae1c3e7e91049a0dce5893866a73af11163fd52389d95c2117d8df053b",
+            "0x30c247ef0dda66710b7fde1079bd6f5194755e8f285b64fb79d8124f7e421830"
+          ]
+        },
+        {
+          "kind": "invalidate-bindings",
+          "topics": [
+            "0xaccdee3168908f06c20b1d22a0720fc9310a4e0540bf5070d1f2cc3478ab4e36",
+            "0x7e32f98c3f8b49356115aabb08e354ae2bd994c337ff1ea63ad3e8424b346fd2",
+            "0xaf824dcaca0c9aba8d9e4e0c3b09ec0c1004b80744da519e996aa64377c23367"
+          ]
+        }
+      ]
     },
     {
       "address": "0xdd1705e23762f4d6e44d8c31bd8ea80c54612239",

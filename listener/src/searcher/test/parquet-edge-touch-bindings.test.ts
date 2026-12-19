@@ -14,9 +14,11 @@ import {
   extractTxDirectHitPoolKeys,
   loadVerifiedTouchBindingsTableSync,
   mergeRule43IntoAuditReport,
+  resealTouchBindingsTableWithQuarantinedEdges,
   resolveEdgeGroundTruthFromSubtrees,
   sampleIndirectEdgesForRule43,
   scoreRule43CausalOutcomes,
+  writeTouchBindingsTableAtomic,
   type EdgeGroundTruthRefreshFact,
   type ExternalContractLogFact,
 } from "../parquet-edge-touch-bindings.js";
@@ -31,11 +33,15 @@ import {
   runRule43CausalPrecisionGate,
 } from "../rule4-causal-precision-replay.js";
 import { compileTouchedSource } from "../build-selector-execution-source.js";
-import { resolveFamilyPoolLogScopesMap } from "../sql-pool-leg-resolver.js";
+import { buildSqlPoolLegResolver, resolveFamilyPoolLogScopesMap } from "../sql-pool-leg-resolver.js";
 import {
   resolveSharedRule43CandidateTxsWithDiagnostics,
 } from "../witness-replay/rule43-candidate-sampler.js";
-import { PoolLegRefreshIndex, observePoolLegRefresh } from "../pool-leg-refresh.js";
+import {
+  POOL_LOG_SCOPE_INVALIDATE_BINDINGS,
+  PoolLegRefreshIndex,
+  observePoolLegRefresh,
+} from "../pool-leg-refresh.js";
 import { familyTouchedScopeForSelector, productionPoolLogScopes } from "../venues/production-pool-log-scopes.js";
 import { ethers } from "ethers";
 import ts from "typescript";
@@ -2068,4 +2074,378 @@ test("collectRule43CausalTargets isolates non-rate-oracle call-target trigger pe
 
   // 0x48c89491 has only 1 physical pool (< 2), and 0x6e553f65 has 0 wake logs and 0 non-rate-oracle triggers!
   assert.equal(targets.length, 0);
+});
+
+test("Rule 4.3 physical-pool drop enforces >= 85% surviving coverage, drops both directions from Live, and stays fail-closed on <85%/NOT_EXECUTED/Rule 4.2", async () => {
+  const sel = "0x128acb08";
+  const badContract = "0x000000000000000000000000000000000000dead";
+  const makeEdge = (id: string, poolIdx: number, rev: boolean) =>
+    ({
+      candidateInstanceKey: id,
+      chainId: 1,
+      selector: sel,
+      poolAddress: `0x${(0x1000 + poolIdx).toString(16).padStart(40, "0")}`,
+      poolId: null,
+      poolNamespace: null,
+      tokenIn: rev ? "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2" : "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      tokenOut: rev ? "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48" : "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+    }) as unknown as SqlPriceEdge;
+
+  // 10 physical pools (20 directional edges). Pool 0 forward edge depends on `badContract`, reverse does NOT.
+  const edges: SqlPriceEdge[] = [];
+  for (let i = 0; i < 10; i++) {
+    edges.push(makeEdge(`p${i}-fwd`, i, false));
+    edges.push(makeEdge(`p${i}-rev`, i, true));
+  }
+  const touches = new Map<string, readonly { poolAddress: string; poolId: null; activity: { on: readonly ["call-target", "log-emitter"]; assets: readonly [] } }[]>([
+    ["p0-fwd", [{ poolAddress: badContract, poolId: null, activity: { on: ["call-target", "log-emitter"], assets: [] } }]],
+  ]);
+  const basePass = {
+    passed: true,
+    familyResults: new Map([
+      [
+        sel,
+        {
+          selector: sel,
+          passed: true,
+          auditedEdges: edges.length,
+          failureReasons: [],
+          failedProgramKeys: new Map<string, string>(),
+        },
+      ],
+    ]),
+    globalSingletonViolations: [],
+  };
+  const failOutcome = {
+    contractAddress: badContract,
+    selector: sel,
+    totalPhysicalPools: 1,
+    evaluatedPools: 2,
+    changedPools: 0,
+    changeRatio: 0,
+    sampledTxCount: 4,
+    bestTxHash: "0x" + "11".repeat(32),
+    status: "FAIL" as const,
+    passed: false,
+  };
+
+  // 1) Positive: 1/10 physical pools dropped -> 18/20 (90% >= 85%) -> PASS, BOTH p0-fwd & p0-rev dropped!
+  const mergedPass = mergeRule43IntoAuditReport(basePass, [failOutcome], {
+    expectedTargets: [{ contractAddress: badContract, selector: sel }],
+    poolDropPolicy: {
+      enabled: true,
+      auditedEdges: edges,
+      quotedEdgeKeys: new Set(edges.map((e) => e.candidateInstanceKey)),
+      effectiveQuotableCountBySelector: new Map([[sel, edges.length]]),
+      allTableEdges: edges,
+      touchesByEdgeKey: touches,
+    },
+  });
+  const famPass = mergedPass.familyResults.get(sel)!;
+  assert.equal(famPass.passed, true, "90% surviving clean coverage must PASS");
+  assert.equal(famPass.rule43Status, "PASS");
+  assert.equal(famPass.rule43QuarantinedPoolCount, 1);
+  assert.deepEqual(famPass.rule43QuarantinedEdgeKeys, ["p0-fwd", "p0-rev"]);
+  assert.equal(mergedPass.rule43QuarantinedEdgeKeys?.has("p0-fwd"), true);
+  assert.equal(mergedPass.rule43QuarantinedEdgeKeys?.has("p0-rev"), true);
+
+  // Reseal touch table and verify production Live resolver drops BOTH directions of pool 0!
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "rule43-pooldrop-"));
+  try {
+    const filePath = path.join(tmpDir, "edge-touch-bindings.ndjson.gz");
+    const srcSha = "a".repeat(64);
+    const initial = writeTouchBindingsTableAtomic({
+      filePath,
+      sourceEdgesSha256: srcSha,
+      fromBlock: 100,
+      toBlock: 200,
+      edges,
+      touchesByEdgeKey: touches,
+      resourceKeysByEdgeKey: new Map(),
+    });
+    const loadedInit = loadVerifiedTouchBindingsTableSync(filePath, initial.sha256);
+    const resealed = resealTouchBindingsTableWithQuarantinedEdges({
+      filePath,
+      loaded: loadedInit,
+      edges,
+      quarantinedEdgeKeys: mergedPass.rule43QuarantinedEdgeKeys!,
+    });
+    assert.equal(resealed.header.quarantinedEdgeCount, 2);
+    assert.equal(resealed.loaded.quarantinedEdgeKeys.has("p0-fwd"), true);
+    assert.equal(resealed.loaded.quarantinedEdgeKeys.has("p0-rev"), true);
+    const liveRes = buildSqlPoolLegResolver({
+      edges,
+      touchBindings: resealed.loaded,
+      admitCandidateSelectors: true,
+    });
+    const hitPool0 = new Set<string>();
+    const hitPool1 = new Set<string>();
+    const evalBlk = { number: 1, hash: "0x" + "0".repeat(64) };
+    liveRes.resolver(
+      { kind: "log", address: edges[0]!.poolAddress, topics: ["0x" + "ff".repeat(32)], data: "0x" },
+      evalBlk,
+      () => {},
+      (ids) => { for (const id of ids) hitPool0.add(id); },
+    );
+    liveRes.resolver(
+      { kind: "log", address: edges[2]!.poolAddress, topics: ["0x" + "ff".repeat(32)], data: "0x" },
+      evalBlk,
+      () => {},
+      (ids) => { for (const id of ids) hitPool1.add(id); },
+    );
+    assert.equal(hitPool0.size, 0, "Live resolver must exclude both directions of dropped pool 0");
+    assert.deepEqual([...hitPool1].sort(), ["p1-fwd", "p1-rev"], "Clean sibling pool 1 must stay live");
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+
+  // 2) Counterexample A: 2/10 pools dropped (80% < 85%) -> MUST FAIL!
+  const touches2 = new Map(touches);
+  touches2.set("p1-fwd", [{ poolAddress: badContract, poolId: null, activity: { on: ["call-target", "log-emitter"], assets: [] } }]);
+  const mergedLow = mergeRule43IntoAuditReport(basePass, [failOutcome], {
+    expectedTargets: [{ contractAddress: badContract, selector: sel }],
+    poolDropPolicy: {
+      enabled: true,
+      auditedEdges: edges,
+      quotedEdgeKeys: new Set(edges.map((e) => e.candidateInstanceKey)),
+      effectiveQuotableCountBySelector: new Map([[sel, edges.length]]),
+      allTableEdges: edges,
+      touchesByEdgeKey: touches2,
+    },
+  });
+  assert.equal(mergedLow.familyResults.get(sel)?.passed, false, "80% surviving coverage (<85%) must FAIL");
+  assert.equal(mergedLow.rule43QuarantinedEdgeKeys, undefined);
+
+  // 3) Counterexample B: synthesized missing_rpc_or_prober or missing reconciliation target -> MUST FAIL even at 90%!
+  const mergedNoRpc = mergeRule43IntoAuditReport(
+    basePass,
+    [{ ...failOutcome, status: "INCONCLUSIVE", failureReason: "Rule 4.3 INCONCLUSIVE (missing_rpc_or_prober): skip" }],
+    {
+      expectedTargets: [{ contractAddress: badContract, selector: sel }],
+      poolDropPolicy: {
+        enabled: true,
+        auditedEdges: edges,
+        quotedEdgeKeys: new Set(edges.map((e) => e.candidateInstanceKey)),
+        allTableEdges: edges,
+        touchesByEdgeKey: touches,
+      },
+    },
+  );
+  assert.equal(mergedNoRpc.familyResults.get(sel)?.passed, false, "missing_rpc_or_prober must NEVER pass via pool drop");
+
+  const mergedMissing = mergeRule43IntoAuditReport(basePass, [failOutcome], {
+    expectedTargets: [
+      { contractAddress: badContract, selector: sel },
+      { contractAddress: "0x000000000000000000000000000000000000beef", selector: sel },
+    ],
+    poolDropPolicy: {
+      enabled: true,
+      auditedEdges: edges,
+      allTableEdges: edges,
+      touchesByEdgeKey: touches,
+    },
+  });
+  assert.equal(mergedMissing.familyResults.get(sel)?.passed, false, "missing target reconciliation defect must NEVER pass via pool drop");
+
+  // 4) Counterexample C: Rule 4.2 failure in baseReport -> MUST STAY FAIL even if Rule 4.3 pool drop >= 85%!
+  const baseFail42 = {
+    passed: false,
+    familyResults: new Map([
+      [
+        sel,
+        {
+          selector: sel,
+          passed: false,
+          auditedEdges: edges.length,
+          failureReasons: ["Rule 4.2 FAIL: unclassified topic0"],
+          failedProgramKeys: new Map<string, string>(),
+        },
+      ],
+    ]),
+    globalSingletonViolations: [],
+  };
+  const mergedWith42Fail = mergeRule43IntoAuditReport(baseFail42, [failOutcome], {
+    expectedTargets: [{ contractAddress: badContract, selector: sel }],
+    poolDropPolicy: {
+      enabled: true,
+      auditedEdges: edges,
+      allTableEdges: edges,
+      touchesByEdgeKey: touches,
+    },
+  });
+  assert.equal(mergedWith42Fail.familyResults.get(sel)?.passed, false, "Rule 4.2 failure must stay FAIL");
+});
+
+test("Declarative touched.json scopes cover V4 PoolManager Donate/ProtocolFeeUpdated, V4 shared hooks, fwWETH/fwUNI rails, and V3 0xc0ed888a controller", () => {
+  const poolManager = "0x000000000004444c5dc75cb358380d2e3de08a90";
+  const samplePoolId = "0x" + "ab".repeat(32);
+  const donateTopic = ethers.id("Donate(bytes32,address,uint256,uint256)");
+  const protoFeeTopic = ethers.id("ProtocolFeeUpdated(bytes32,uint24)");
+  for (const sel of ["0x6e553f65", "0xe24f0884", "0xdf791e50", "0x128acb08", "0xba087652"]) {
+    const scope = familyTouchedScopeForSelector(sel)!;
+    assert.deepEqual(
+      scope.poolLogScopes({ address: poolManager, topics: [donateTopic, samplePoolId], data: "0x" }),
+      [samplePoolId],
+      `${sel} must decode PoolManager Donate to exact poolId`,
+    );
+    assert.deepEqual(
+      scope.poolLogScopes({ address: poolManager, topics: [protoFeeTopic, samplePoolId], data: "0x" }),
+      [samplePoolId],
+      `${sel} must decode PoolManager ProtocolFeeUpdated to exact poolId`,
+    );
+  }
+
+  // V4 shared hooks (0x0246a430, 0x0359e30d, 0x8fb66c6e) & fwWETH/fwUNI constant-rate-rails
+  const v4Scope = familyTouchedScopeForSelector("0x48c89491")!;
+  for (const hook of [
+    "0x0246a4307c13bfe516139f55eaaedd3483882888",
+    "0x0359e30d4e8e098f1033f948182f88e43efd6888",
+  ]) {
+    assert.deepEqual(
+      v4Scope.poolLogScopes({
+        address: hook,
+        topics: ["0x6150bb53cd76c5702d6074239fc7b6c2a5495d339eb122fdc06252f3efdbbc1b", samplePoolId],
+        data: "0x",
+      }),
+      [samplePoolId],
+    );
+    assert.deepEqual(
+      v4Scope.poolLogScopes({
+        address: hook,
+        topics: ["0xe4e250d624b5ed2f65699d87988884c47eac735ffb1dcccead084c5254b14373", samplePoolId],
+        data: "0x",
+      }),
+      [samplePoolId],
+    );
+    assert.deepEqual(
+      v4Scope.poolLogScopes({
+        address: hook,
+        topics: ["0xdb249cf7a102711dda1beaba415bb011ee0e1402c7f67617236fed5739235d6c"],
+        data: "0x",
+      }),
+      [],
+    );
+  }
+  const hook8fb = "0x8fb66c6e0f3cbb25001e0f1c0352cc888cff6444";
+  assert.deepEqual(
+    v4Scope.poolLogScopes({
+      address: hook8fb,
+      topics: ["0x444083dce778da1269b63671912c00569a2a58fa85827911902301f91793ffd7", samplePoolId],
+      data: "0x",
+    }),
+    [samplePoolId],
+  );
+  assert.deepEqual(
+    v4Scope.poolLogScopes({
+      address: hook8fb,
+      topics: ["0x27300b82c01e0179c45496f0db3acf229175aa89a17334cbcb54198224f680c5"],
+      data: "0x",
+    }),
+    [],
+  );
+  assert.equal(v4Scope.constantRateRails.has("0xa250cc729bb3323e7933022a67b52200fe354767"), true);
+  assert.equal(v4Scope.constantRateRails.has("0xe8e1f50392bd61d0f8f48e8e7af51d3b8a52090a"), true);
+
+  // V3 0xc0ed888a per-pool CALL binding & topic decoding (exact 1-pool refresh + admin invalidate-bindings)
+  const c0ed = "0xc0ed888afe87ed1acf01d9f19bb850159e3ce434";
+  const v3Pool = "0xd661623947ef2ead12d577b47021c167d163b0c5";
+  const v3PoolWord = "0x000000000000000000000000d661623947ef2ead12d577b47021c167d163b0c5";
+  const v3Scope = familyTouchedScopeForSelector("0x128acb08")!;
+  for (const t0 of [
+    "0xe2150e4054ad34f299189d809c507f52c0c572bfef0504af03f43be0870cd354",
+    "0x580e5cae1c3e7e91049a0dce5893866a73af11163fd52389d95c2117d8df053b",
+    "0x30c247ef0dda66710b7fde1079bd6f5194755e8f285b64fb79d8124f7e421830",
+  ]) {
+    assert.deepEqual(v3Scope.poolLogScopes({ address: c0ed, topics: [t0, v3PoolWord], data: "0x" }), [v3PoolWord]);
+  }
+  assert.deepEqual(
+    v3Scope.poolLogScopes({
+      address: c0ed,
+      topics: ["0xaccdee3168908f06c20b1d22a0720fc9310a4e0540bf5070d1f2cc3478ab4e36"],
+      data: "0x",
+    }),
+    [POOL_LOG_SCOPE_INVALIDATE_BINDINGS],
+  );
+  const v3Edge = {
+    candidateInstanceKey: "v3-c0ed-edge",
+    chainId: 1,
+    selector: "0x128acb08",
+    poolAddress: v3Pool,
+    poolId: null,
+    poolNamespace: null,
+    tokenIn: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+    tokenOut: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+  } as unknown as SqlPriceEdge;
+  const resolved = resolveEdgeGroundTruthFromSubtrees({
+    edge: v3Edge,
+    subtrees: [
+      {
+        txHash: "0x" + "22".repeat(32),
+        blockNumber: 26650000,
+        txFrom: "0x0000000000000000000000000000000000000123",
+        rootPath: "0",
+        poolAddr: v3Pool,
+        rootTo: v3Pool,
+        rootSelector: "0x128acb08",
+        rootInputHead: "0x128acb08",
+        externalCalls: [
+          {
+            target: c0ed,
+            kind: "call",
+            sel: "0xd3e6bf58",
+            // Real-shape calldata: 0x20 ABI offset + external address word + plain numeric args.
+            inputHead:
+              "0xd3e6bf58" +
+              "0000000000000000000000000000000000000000000000000000000000000020" +
+              "000000000000000000000000ba9abfdfb7c28e232d853d85c619e4248971aa31" +
+              "00000000000000000000000000000000000000000000000000000000000001f4" +
+              "0000000000000000000000000000000000000000000000000de0b6b3a7640000",
+            sender: v3Pool,
+          },
+          {
+            target: c0ed,
+            kind: "call",
+            sel: "0xa991dd8b",
+            inputHead:
+              "0xa991dd8b" +
+              "0000000000000000000000000000000000000000000000000000000000000180" +
+              "000000000000000000000000a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            sender: v3Pool,
+          },
+        ],
+        settledTokens: [],
+        subtreeLogs: [],
+      },
+    ],
+    externalContractFacts: new Map([
+      [
+        c0ed,
+        {
+          address: c0ed,
+          logCount: 205,
+          nonErc20LogCount: 205,
+          wakeLogCount: 205,
+          distinctTransferTokens: 0,
+          sampleLog: {
+            address: c0ed,
+            topics: ["0xe2150e4054ad34f299189d809c507f52c0c572bfef0504af03f43be0870cd354", v3PoolWord],
+            data: "0x",
+          },
+        },
+      ],
+    ]),
+    leafWriteFacts: new Map(),
+    scopedSingletonAddresses: new Set([c0ed]),
+    assetScopedAddresses: new Set(),
+    poolLogScopes: v3Scope.poolLogScopes,
+  });
+  assert.equal(resolved.touches.length, 1);
+  assert.equal(resolved.touches[0]?.poolAddress, c0ed);
+  assert.equal(resolved.touches[0]?.poolId, v3PoolWord);
+  assert.equal(resolved.fact.unresolvedSingletonTargets.length, 0);
+  assert.deepEqual(
+    resolved.touches.filter((t) => t.poolAddress === c0ed).map((t) => t.poolId),
+    [v3PoolWord],
+    "log-less address-word CALL fallback must bind exactly ONE sender-pool key (no ABI offsets/args)",
+  );
 });

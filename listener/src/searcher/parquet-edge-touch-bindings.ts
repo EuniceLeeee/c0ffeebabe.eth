@@ -650,8 +650,20 @@ function extractCandidatePoolIdsFromCalldata(
   }
   // Per-pool / per-vault controllers keyed by `padAssetPoolId(poolOrVaultAddress)` (witness-only, never fabricated for probe-only calls)
   if (call.fromProbe !== true && scopeReg.addressWordSingletons.has(targetLower)) {
-    if (isNonZeroAddress(edge.poolAddress)) out.add(padAssetPoolId(edge.poolAddress));
-    if (isNonZeroAddress(call.sender)) out.add(padAssetPoolId(call.sender));
+    const senderLower = call.sender.toLowerCase();
+    const validSender =
+      isNonZeroAddress(senderLower) &&
+      senderLower !== targetLower &&
+      !scopeReg.knownScopedSingletons.has(senderLower);
+    if (validSender) {
+      out.add(padAssetPoolId(senderLower));
+    }
+    if (edge.poolId === null && isNonZeroAddress(edge.poolAddress)) {
+      const poolLower = edge.poolAddress.toLowerCase();
+      if (!validSender || poolLower === senderLower) {
+        out.add(padAssetPoolId(poolLower));
+      }
+    }
   }
   return out;
 }
@@ -1041,7 +1053,21 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
         // All logs in `allSubtreeLogs` were emitted inside this edge's pruned swap subtree.
         matchedPids = [...decodedByPid.keys()];
       }
-      if (matchedPids.length === 0 && info.hasWitnessCall && kind === "staticcall" && candidateIds.size > 0) {
+      const allowPerPoolAddrCallBinding =
+        scopeFallbackRegistry.addressWordSingletons.has(target) &&
+        targetLogs.length === 0 &&
+        info.calls.some(
+          (c) =>
+            c.fromProbe !== true &&
+            isNonZeroAddress(c.sender) &&
+            c.sender.toLowerCase() !== target,
+        );
+      if (
+        matchedPids.length === 0 &&
+        info.hasWitnessCall &&
+        (kind === "staticcall" || allowPerPoolAddrCallBinding) &&
+        candidateIds.size > 0
+      ) {
         // Exclude declared raw storage-slot selectors (e.g. `extsload`) where the bytes32 argument is a storage slot rather than a poolId.
         const ignoredCalldataSels =
           scopeFallbackRegistry.ignorePoolIdCalldataSelectorsByAddr.get(target);
@@ -1051,6 +1077,19 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
         for (const c of info.calls) {
           if (c.fromProbe === true) continue;
           if (ignoredCalldataSels?.has(c.sel.toLowerCase())) continue;
+          // Log-less address-word CALL fallback: bind ONLY the actual witness sender pool (never ABI offsets/args).
+          if (kind === "call" && allowPerPoolAddrCallBinding) {
+            const senderAddr = c.sender.toLowerCase();
+            if (
+              c.kind === "call" &&
+              isNonZeroAddress(senderAddr) &&
+              senderAddr !== target &&
+              !scopeFallbackRegistry.knownScopedSingletons.has(senderAddr)
+            ) {
+              nonExtsloadIds.add(padAssetPoolId(senderAddr));
+            }
+            continue;
+          }
           for (const id of extractCandidatePoolIdsFromCalldata(edge, c, familyScope)) {
             if (!/^0x[0-9a-f]{64}$/i.test(id) || /^0x0{64}$/i.test(id)) continue;
             if (isKeccakSingleton && /^0x0{56}[0-9a-f]{8}$/i.test(id)) continue;
@@ -1760,6 +1799,54 @@ export function writeTouchBindingsTableAtomic(options: {
   fs.writeFileSync(tmp, gzBytes, { mode: 0o644 });
   fs.renameSync(tmp, options.filePath);
   return { sha256: digest, header };
+}
+
+/**
+ * Atomically reseals an existing touch-bindings table on disk with an updated `quarantinedEdgeKeys`
+ * set (e.g., dropping physical pools whose Rule 4.3 causal precision check failed/was inconclusive),
+ * preserving every binding/resource/bindingCheck/header invariant and reloading the verified table.
+ */
+export function resealTouchBindingsTableWithQuarantinedEdges(options: {
+  readonly filePath: string;
+  readonly loaded: LoadedTouchBindingsTable;
+  readonly edges: readonly SqlPriceEdge[];
+  readonly quarantinedEdgeKeys: ReadonlySet<string>;
+}): {
+  readonly filePath: string;
+  readonly sha256: string;
+  readonly header: TouchBindingsTableHeader;
+  readonly loaded: LoadedTouchBindingsTable;
+} {
+  const prevHeader = options.loaded.header;
+  const written = writeTouchBindingsTableAtomic({
+    filePath: options.filePath,
+    sourceEdgesSha256: prevHeader.sourceEdgesSha256,
+    fromBlock: prevHeader.fromBlock,
+    toBlock: prevHeader.toBlock,
+    edges: options.edges,
+    touchesByEdgeKey: options.loaded.sqlExtraPoolTouches,
+    resourceKeysByEdgeKey: options.loaded.sqlExtraResourceKeys,
+    ...(options.loaded.dynamicBindingChecks ? { bindingChecksByEdgeKey: options.loaded.dynamicBindingChecks } : {}),
+    quarantinedEdgeKeys: options.quarantinedEdgeKeys,
+    ...(prevHeader.probeOutageEdgeCount ? { probeOutageEdgeCount: prevHeader.probeOutageEdgeCount } : {}),
+    engineFingerprint: prevHeader.engineFingerprint,
+    touchedDigestBySelector: prevHeader.touchedDigestBySelector,
+    ...(prevHeader.chainId !== undefined ? { chainId: prevHeader.chainId } : {}),
+    ...(prevHeader.anchorBlockHash !== undefined ? { anchorBlockHash: prevHeader.anchorBlockHash } : {}),
+  });
+  const reloaded = loadVerifiedTouchBindingsTableSync(options.filePath, written.sha256, {
+    enforceSourceEdgesSha256: prevHeader.sourceEdgesSha256,
+    enforceEngineFingerprint: prevHeader.engineFingerprint,
+    enforceTouchedDigestBySelector: prevHeader.touchedDigestBySelector,
+    ...(prevHeader.chainId !== undefined ? { enforceChainId: prevHeader.chainId } : {}),
+    ...(prevHeader.anchorBlockHash !== undefined ? { enforceAnchorBlockHash: prevHeader.anchorBlockHash } : {}),
+  });
+  return {
+    filePath: options.filePath,
+    sha256: written.sha256,
+    header: written.header,
+    loaded: reloaded,
+  };
 }
 
 export function loadVerifiedTouchBindingsTableSync(
@@ -3009,6 +3096,12 @@ export interface Rule4FamilyAuditResult {
   readonly failureReasons: readonly string[];
   readonly failedProgramKeys: ReadonlyMap<string, string>;
   readonly rule43Status?: Rule43AggregateStatus;
+  /** Unscoped shared contracts whose affected physical pools were dropped (`q: true`) under Rule 4.3 >= 85% coverage policy. */
+  readonly rule43QuarantinedContracts?: readonly string[];
+  readonly rule43QuarantinedPoolCount?: number;
+  readonly rule43QuarantinedEdgeCount?: number;
+  readonly rule43QuarantinedEdgeKeys?: readonly string[];
+  readonly rule43SurvivingRatio?: number;
 }
 
 export interface Rule43CausalTargetFamilySlice {
@@ -3235,6 +3328,31 @@ export interface Rule43ExpectedTargetKey {
   readonly selector: string;
 }
 
+export const RULE43_MIN_SURVIVING_COVERAGE_RATIO = 0.85;
+
+export interface Rule43PoolDropPolicy {
+  /**
+   * Only when true (actual executed Rule 4.3 causal replay with RPC/prober — NEVER for `NOT_EXECUTED`
+   * or synthesized `missing_rpc_or_prober`) may failing/inconclusive `(contract, selector)` targets
+   * drop their affected physical pools (`q: true`) when surviving clean coverage stays >= `minSurvivingRatio`.
+   */
+  readonly enabled: boolean;
+  /** Minimum surviving clean coverage ratio (defaults to 0.85, aligned with Gate 1 / Gate 2 / Rule 4.1). */
+  readonly minSurvivingRatio?: number;
+  /** All audited active edges for the Gate 4 pass (`activeAllQuotedEdges`). */
+  readonly auditedEdges: readonly SqlPriceEdge[];
+  /** Optional subset of `auditedEdges` that are actively quoted (excluding dormant standby edges). */
+  readonly quotedEdgeKeys?: ReadonlySet<string>;
+  /** Optional Gate 2 `effectiveQuotableEdges` count per selector so surviving live quoted / effectiveQuotable >= 85% too. */
+  readonly effectiveQuotableCountBySelector?: ReadonlyMap<string, number>;
+  /** All edges in the touch-bindings table so every direction/edge of a dropped physical pool is marked `q: true`. */
+  readonly allTableEdges?: readonly SqlPriceEdge[];
+  /** Extra pool touches per edge key used to locate every physical pool bound unscoped to a failing Rule 4.3 contract. */
+  readonly touchesByEdgeKey: ReadonlyMap<string, readonly SqlExtraPoolTouch[]>;
+  /** Edge keys already quarantined by Rule 4.1 / Rule 4.2 before Rule 4.3 runs. */
+  readonly alreadyQuarantinedEdgeKeys?: ReadonlySet<string>;
+}
+
 export interface Rule43MergeReconciliationOptions {
   /** Authoritative exact list of unique `(contractAddress, selector)` pairs required to be verified. */
   readonly expectedTargets?: readonly Rule43ExpectedTargetKey[];
@@ -3242,6 +3360,8 @@ export interface Rule43MergeReconciliationOptions {
   readonly expectedTargetCount?: number;
   /** Legacy compatibility list of expected selectors (duplicates indicate multiple contracts for the same selector). */
   readonly expectedSelectors?: readonly string[];
+  /** Optional physical-pool quarantine & unified 85% surviving coverage policy for executed Rule 4.3 outcomes. */
+  readonly poolDropPolicy?: Rule43PoolDropPolicy;
 }
 
 export interface Rule43TargetReconciliation {
@@ -3266,6 +3386,8 @@ export interface Rule4AuditReport {
   readonly rule43Status?: Rule43AggregateStatus;
   readonly causalPrecisionOutcomes?: readonly Rule43FamilyContractOutcome[];
   readonly reconciliation?: Rule43TargetReconciliation;
+  /** All edge keys (across both directions of every dropped physical pool) quarantined by Rule 4.3 pool drop. */
+  readonly rule43QuarantinedEdgeKeys?: ReadonlySet<string>;
 }
 
 const DUMMY_EXTERNAL_EOA_TOPIC = "0x0000000000000000000000000000000000000000000000000000000000000001";
@@ -4436,6 +4558,7 @@ export function mergeRule43IntoAuditReport(
   let globalHasFail = false;
   let globalHasNotExecuted = false;
   let globalHasInconclusive = false;
+  const allRule43QuarantinedEdgeKeys = new Set<string>();
 
   const promoteStatus = (
     cur: Rule43AggregateStatus | undefined,
@@ -4473,34 +4596,181 @@ export function mergeRule43IntoAuditReport(
     }
   };
 
+  const formatOutcomeReason = (o: Rule43FamilyContractOutcome, status: Rule43OutcomeStatus, sel: string): string => {
+    if (status === "FAIL") {
+      return (
+        o.failureReason ??
+        `Rule 4.3 FAIL (CAUSAL_TOUCH_NO_OP_FANOUT): unscoped shared contract ${o.contractAddress} woke ${o.totalPhysicalPools} physical pools in ${sel}, but only ${o.changedPools}/${o.evaluatedPools} (${((o.changeRatio ?? 0) * 100).toFixed(1)}%) sampled indirect pools changed quote across ${o.sampledTxCount} tx(s) (tx=${o.bestTxHash?.slice(0, 14) ?? "n/a"}...)`
+      );
+    }
+    const diagStr = formatRule43SkipCounts(o.skipCounts);
+    const diagSuffix = diagStr.length > 0 ? `, diag=${diagStr}` : "";
+    return (
+      o.failureReason ??
+      `Rule 4.3 INCONCLUSIVE: unscoped shared contract ${o.contractAddress} (${o.totalPhysicalPools} physical pools in ${sel}) could not complete causal replay verification (evaluated=${o.evaluatedPools}, sampledTxs=${o.sampledTxCount}${diagSuffix}); fail-closed until causal proof passes`
+    );
+  };
+
+  // Group outcomes by selector so pool-drop coverage can be evaluated coherently across ALL
+  // failing/inconclusive Rule 4.3 contracts affecting the same selector.
+  const nonPassOutcomesBySelector = new Map<
+    string,
+    Array<{ readonly outcome: Rule43FamilyContractOutcome; readonly status: Rule43OutcomeStatus }>
+  >();
+
   for (const o of outcomes) {
     const status: Rule43OutcomeStatus = o.status ?? (o.passed ? "PASS" : "FAIL");
     const sel = o.selector.toLowerCase();
-    const nextFamStatus = promoteStatus(familyRule43Status.get(sel), status);
-    familyRule43Status.set(sel, nextFamStatus);
     if (status === "PASS") {
+      const nextFamStatus = promoteStatus(familyRule43Status.get(sel), "PASS");
+      familyRule43Status.set(sel, nextFamStatus);
       const prev = familyResults.get(sel);
       if (prev && prev.rule43Status === undefined) {
         familyResults.set(sel, { ...prev, rule43Status: nextFamStatus });
       }
       continue;
     }
-    allPassed = false;
-    let reason: string;
-    if (status === "FAIL") {
-      globalHasFail = true;
-      reason =
-        o.failureReason ??
-        `Rule 4.3 FAIL (CAUSAL_TOUCH_NO_OP_FANOUT): unscoped shared contract ${o.contractAddress} woke ${o.totalPhysicalPools} physical pools in ${sel}, but only ${o.changedPools}/${o.evaluatedPools} (${((o.changeRatio ?? 0) * 100).toFixed(1)}%) sampled indirect pools changed quote across ${o.sampledTxCount} tx(s) (tx=${o.bestTxHash?.slice(0, 14) ?? "n/a"}...)`;
-    } else {
-      globalHasInconclusive = true;
-      const diagStr = formatRule43SkipCounts(o.skipCounts);
-      const diagSuffix = diagStr.length > 0 ? `, diag=${diagStr}` : "";
-      reason =
-        o.failureReason ??
-        `Rule 4.3 INCONCLUSIVE: unscoped shared contract ${o.contractAddress} (${o.totalPhysicalPools} physical pools in ${sel}) could not complete causal replay verification (evaluated=${o.evaluatedPools}, sampledTxs=${o.sampledTxCount}${diagSuffix}); fail-closed until causal proof passes`;
+    let arr = nonPassOutcomesBySelector.get(sel);
+    if (!arr) {
+      arr = [];
+      nonPassOutcomesBySelector.set(sel, arr);
     }
-    appendFamilyFailure(sel, status, reason);
+    arr.push({ outcome: o, status });
+  }
+
+  const dropPolicy = options?.poolDropPolicy?.enabled ? options.poolDropPolicy : undefined;
+  const minSurvivingRatio = dropPolicy?.minSurvivingRatio ?? RULE43_MIN_SURVIVING_COVERAGE_RATIO;
+  const auditedEdgesBySel = new Map<string, SqlPriceEdge[]>();
+  const allTableEdgesBySel = new Map<string, SqlPriceEdge[]>();
+  if (dropPolicy) {
+    for (const e of dropPolicy.auditedEdges) {
+      const sel = e.selector.toLowerCase();
+      let arr = auditedEdgesBySel.get(sel);
+      if (!arr) {
+        arr = [];
+        auditedEdgesBySel.set(sel, arr);
+      }
+      arr.push(e);
+    }
+    const tableSource = dropPolicy.allTableEdges ?? dropPolicy.auditedEdges;
+    for (const e of tableSource) {
+      const sel = e.selector.toLowerCase();
+      let arr = allTableEdgesBySel.get(sel);
+      if (!arr) {
+        arr = [];
+        allTableEdgesBySel.set(sel, arr);
+      }
+      arr.push(e);
+    }
+  }
+
+  const globalReconciliationUnattributedFail =
+    !reconciliation.passed && reconciliation.failureReasonsBySelector.size === 0;
+
+  for (const [sel, nonPassItems] of nonPassOutcomesBySelector.entries()) {
+    const hasMissingRpcSynthesized = nonPassItems.some(({ outcome }) =>
+      Boolean(outcome.failureReason?.includes("missing_rpc_or_prober")),
+    );
+    const hasReconciliationDefectForSel =
+      globalReconciliationUnattributedFail ||
+      reconciliation.missingBySelector.has(sel) ||
+      reconciliation.duplicateBySelector.has(sel) ||
+      reconciliation.unexpectedBySelector.has(sel);
+
+    let resolvedByPoolDrop = false;
+    if (dropPolicy && !hasMissingRpcSynthesized && !hasReconciliationDefectForSel) {
+      const badContracts = new Set(nonPassItems.map(({ outcome }) => outcome.contractAddress.toLowerCase()));
+      const selTableEdges = allTableEdgesBySel.get(sel) ?? [];
+      const selAuditedEdges = auditedEdgesBySel.get(sel) ?? [];
+      const badPhysicalPools = new Set<string>();
+      for (const e of selTableEdges) {
+        const touches = dropPolicy.touchesByEdgeKey.get(e.candidateInstanceKey) ?? [];
+        const hitsBad = touches.some(
+          (t) =>
+            t.poolId == null &&
+            !t.activity?.on.includes("asset-scoped-pool") &&
+            badContracts.has(t.poolAddress.toLowerCase()),
+        );
+        if (hitsBad) {
+          badPhysicalPools.add(touchedPoolKey(e.poolAddress.toLowerCase(), e.poolId));
+        }
+      }
+      // Drop EVERY edge (both directions & dormant) of every affected physical pool in this selector.
+      const droppedEdgeKeysForSel = new Set<string>();
+      for (const e of selTableEdges) {
+        const pk = touchedPoolKey(e.poolAddress.toLowerCase(), e.poolId);
+        if (badPhysicalPools.has(pk)) {
+          droppedEdgeKeysForSel.add(e.candidateInstanceKey);
+        }
+      }
+
+      if (selAuditedEdges.length > 0 && droppedEdgeKeysForSel.size > 0) {
+        const alreadyQ = dropPolicy.alreadyQuarantinedEdgeKeys;
+        let droppedOrAlreadyQAudited = 0;
+        let totalQuoted = 0;
+        let droppedOrAlreadyQQuoted = 0;
+        for (const e of selAuditedEdges) {
+          const k = e.candidateInstanceKey;
+          const isDropped = Boolean(alreadyQ?.has(k) || droppedEdgeKeysForSel.has(k));
+          if (isDropped) droppedOrAlreadyQAudited += 1;
+          if (dropPolicy.quotedEdgeKeys?.has(k)) {
+            totalQuoted += 1;
+            if (isDropped) droppedOrAlreadyQQuoted += 1;
+          }
+        }
+        const auditedSurvivingRatio = (selAuditedEdges.length - droppedOrAlreadyQAudited) / selAuditedEdges.length;
+        const quotedSurvivingCount = totalQuoted - droppedOrAlreadyQQuoted;
+        const quotedSurvivingRatio = totalQuoted > 0 ? quotedSurvivingCount / totalQuoted : 1;
+        const effQuotable = dropPolicy.effectiveQuotableCountBySelector?.get(sel) ?? 0;
+        const effectiveQuotableRatio =
+          effQuotable > 0 && totalQuoted > 0 ? quotedSurvivingCount / effQuotable : 1;
+        const worstRatio = Math.min(auditedSurvivingRatio, quotedSurvivingRatio, effectiveQuotableRatio);
+
+        if (worstRatio >= minSurvivingRatio) {
+          resolvedByPoolDrop = true;
+          for (const k of droppedEdgeKeysForSel) allRule43QuarantinedEdgeKeys.add(k);
+          const nextFamStatus = promoteStatus(familyRule43Status.get(sel), "PASS");
+          familyRule43Status.set(sel, nextFamStatus);
+          const prev = familyResults.get(sel);
+          const sortedContracts = Object.freeze([...badContracts].sort());
+          const sortedDroppedKeys = Object.freeze([...droppedEdgeKeysForSel].sort());
+          if (prev) {
+            familyResults.set(sel, {
+              ...prev,
+              rule43Status: nextFamStatus,
+              rule43QuarantinedContracts: sortedContracts,
+              rule43QuarantinedPoolCount: badPhysicalPools.size,
+              rule43QuarantinedEdgeCount: droppedEdgeKeysForSel.size,
+              rule43QuarantinedEdgeKeys: sortedDroppedKeys,
+              rule43SurvivingRatio: worstRatio,
+            });
+          } else {
+            familyResults.set(sel, {
+              selector: sel,
+              passed: true,
+              auditedEdges: selAuditedEdges.length,
+              failureReasons: Object.freeze([]),
+              failedProgramKeys: new Map(),
+              rule43Status: nextFamStatus,
+              rule43QuarantinedContracts: sortedContracts,
+              rule43QuarantinedPoolCount: badPhysicalPools.size,
+              rule43QuarantinedEdgeCount: droppedEdgeKeysForSel.size,
+              rule43QuarantinedEdgeKeys: sortedDroppedKeys,
+              rule43SurvivingRatio: worstRatio,
+            });
+          }
+        }
+      }
+    }
+
+    if (resolvedByPoolDrop) continue;
+
+    allPassed = false;
+    for (const { outcome, status } of nonPassItems) {
+      if (status === "FAIL") globalHasFail = true;
+      else globalHasInconclusive = true;
+      appendFamilyFailure(sel, status, formatOutcomeReason(outcome, status, sel));
+    }
   }
 
   if (!reconciliation.passed) {
@@ -4537,5 +4807,8 @@ export function mergeRule43IntoAuditReport(
     rule43Status,
     causalPrecisionOutcomes: Object.freeze([...outcomes]),
     reconciliation,
+    ...(allRule43QuarantinedEdgeKeys.size > 0
+      ? { rule43QuarantinedEdgeKeys: allRule43QuarantinedEdgeKeys }
+      : {}),
   };
 }

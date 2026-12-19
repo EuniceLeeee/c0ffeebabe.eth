@@ -26,6 +26,65 @@
     "format": "selector-touched/v1",
     "logScopes": [
       {
+        "address": "0x000000000004444c5dc75cb358380d2e3de08a90",
+        "scopeKind": "pool-id-bytes32",
+        "idFormat": "keccak-bytes32",
+        "rules": [
+          {
+            "kind": "ignore",
+            "events": [
+              "event OperatorSet(address indexed owner, address indexed operator, bool approved)",
+              "event Approval(address indexed owner, address indexed spender, uint256 indexed id, uint256 amount)"
+            ]
+          },
+          {
+            "kind": "topic-bytes32",
+            "topicIndex": 1,
+            "events": [
+              "event Swap(bytes32 indexed id,address indexed sender,int128 amount0,int128 amount1,uint160 sqrtPriceX96,uint128 liquidity,int24 tick,uint24 fee)",
+              "event Initialize(bytes32 indexed id,address indexed currency0,address indexed currency1,uint24 fee,int24 tickSpacing,address hooks,uint160 sqrtPriceX96,int24 tick)",
+              "event ModifyLiquidity(bytes32 indexed id,address indexed sender,int24 tickLower,int24 tickUpper,int256 liquidityDelta,bytes32 salt)",
+              "event Donate(bytes32 indexed id,address indexed sender,uint256 amount0,uint256 amount1)",
+              "event ProtocolFeeUpdated(bytes32 indexed id,uint24 protocolFee)"
+            ]
+          },
+          {
+            "kind": "ignore",
+            "events": [
+              "event Transfer(address caller,address indexed sender,address indexed receiver,uint256 indexed id,uint256 amount)"
+            ]
+          }
+        ],
+        "settlementBalanceOnly": true,
+        "ignorePoolIdCalldataSelectors": [
+          "0x35fd631a",
+          "0xdbd035ff",
+          "0xf135baaa"
+        ]
+      },
+      {
+        "address": "0x0575b823c22585f1828bbc133d5e522a8499165c",
+        "scopeKind": "pool-id-address",
+        "idFormat": "address-word",
+        "settlementBalanceOnly": true,
+        "rules": [
+          {
+            "kind": "topic-address-word",
+            "topicIndex": 1,
+            "topics": [
+              "0x4859474e3da3615295b4d1f6e4bee400f37c5c8b1c289fc230e1604a7c81220a"
+            ]
+          },
+          {
+            "kind": "ignore",
+            "topics": [
+              "0x8be0079c531659141344cd1fd0a4f28419497f9722a3daafe3b4186f6b6457e0",
+              "0x3d6d689a4f8f888adb43e38b2097e7bf428cec3a2ab972aca652327c1ba461a3"
+            ]
+          }
+        ]
+      },
+      {
         "address": "0x27d5eb73e7406675f6b0cbd037490ec3dba935a4",
         "scopeKind": "pool-id-address",
         "idFormat": "address-word",
@@ -85,91 +144,6 @@
               "0x2cc9c94d57cce6a79bc4bc58b8bd2991afe7a0a59d4a8639d917c73486f5c98d"
             ]
           }
-        ]
-      },
-      {
-        "address": "0xf437f62053acb121665b8fdbfea8f214fb8e589d",
-        "scopeKind": "pool-id-address",
-        "idFormat": "address-word",
-        "settlementBalanceOnly": true,
-        "rules": [
-          {
-            "kind": "topic-address-word",
-            "topicIndex": 1,
-            "topics": [
-              "0x0548dd0ba0714e5cad33d9c2aa99abc34a04416dc8cc7ae145c7bd7bdca6a117"
-            ]
-          },
-          {
-            "kind": "ignore",
-            "topics": [
-              "0x8be0079c531659141344cd1fd0a4f28419497f9722a3daafe3b4186f6b6457e0",
-              "0x2f8788117e7eff1d82e926ec794901d17c78024a50270940304540a733656f0d",
-              "0xf6391f5c32d9c69d2a47ea670b442974b53935d1edc7fd64eb21e047a839171b",
-              "0xbd79b86ffe0ab8e8776151514217cd7cacd52c909f66475c3af44e129f0b00ff",
-              "0x48d76a000cfbee1d96fdf362529f4acd7df000e201319bab27f019ec504f80b6",
-              "0x750db49b6ea7a6484614ced5ba6432c72df3023ac183fc9b92c3111a6dd559f9",
-              "0xe6024c43b25f4d45650ee10add05ca5b4c6c58717f34d0e006c28a87b9daa1a5",
-              "0xf3573e16523a33a64cb285ceccfdd62d1097390275c513bb31ca3fe1123577c5"
-            ]
-          }
-        ]
-      },
-      {
-        "address": "0x0575b823c22585f1828bbc133d5e522a8499165c",
-        "scopeKind": "pool-id-address",
-        "idFormat": "address-word",
-        "settlementBalanceOnly": true,
-        "rules": [
-          {
-            "kind": "topic-address-word",
-            "topicIndex": 1,
-            "topics": [
-              "0x4859474e3da3615295b4d1f6e4bee400f37c5c8b1c289fc230e1604a7c81220a"
-            ]
-          },
-          {
-            "kind": "ignore",
-            "topics": [
-              "0x8be0079c531659141344cd1fd0a4f28419497f9722a3daafe3b4186f6b6457e0",
-              "0x3d6d689a4f8f888adb43e38b2097e7bf428cec3a2ab972aca652327c1ba461a3"
-            ]
-          }
-        ]
-      },
-      {
-        "address": "0x000000000004444c5dc75cb358380d2e3de08a90",
-        "scopeKind": "pool-id-bytes32",
-        "idFormat": "keccak-bytes32",
-        "rules": [
-          {
-            "kind": "ignore",
-            "events": [
-              "event OperatorSet(address indexed owner, address indexed operator, bool approved)",
-              "event Approval(address indexed owner, address indexed spender, uint256 indexed id, uint256 amount)"
-            ]
-          },
-          {
-            "kind": "topic-bytes32",
-            "topicIndex": 1,
-            "events": [
-              "event Swap(bytes32 indexed id,address indexed sender,int128 amount0,int128 amount1,uint160 sqrtPriceX96,uint128 liquidity,int24 tick,uint24 fee)",
-              "event Initialize(bytes32 indexed id,address indexed currency0,address indexed currency1,uint24 fee,int24 tickSpacing,address hooks,uint160 sqrtPriceX96,int24 tick)",
-              "event ModifyLiquidity(bytes32 indexed id,address indexed sender,int24 tickLower,int24 tickUpper,int256 liquidityDelta,bytes32 salt)"
-            ]
-          },
-          {
-            "kind": "ignore",
-            "events": [
-              "event Transfer(address caller,address indexed sender,address indexed receiver,uint256 indexed id,uint256 amount)"
-            ]
-          }
-        ],
-        "settlementBalanceOnly": true,
-        "ignorePoolIdCalldataSelectors": [
-          "0x35fd631a",
-          "0xdbd035ff",
-          "0xf135baaa"
         ]
       },
       {
@@ -329,6 +303,31 @@
         ]
       },
       {
+        "address": "0xc0ed888afe87ed1acf01d9f19bb850159e3ce434",
+        "scopeKind": "pool-id-address",
+        "idFormat": "address-word",
+        "settlementBalanceOnly": true,
+        "rules": [
+          {
+            "kind": "topic-address-word",
+            "topicIndex": 1,
+            "topics": [
+              "0xe2150e4054ad34f299189d809c507f52c0c572bfef0504af03f43be0870cd354",
+              "0x580e5cae1c3e7e91049a0dce5893866a73af11163fd52389d95c2117d8df053b",
+              "0x30c247ef0dda66710b7fde1079bd6f5194755e8f285b64fb79d8124f7e421830"
+            ]
+          },
+          {
+            "kind": "invalidate-bindings",
+            "topics": [
+              "0xaccdee3168908f06c20b1d22a0720fc9310a4e0540bf5070d1f2cc3478ab4e36",
+              "0x7e32f98c3f8b49356115aabb08e354ae2bd994c337ff1ea63ad3e8424b346fd2",
+              "0xaf824dcaca0c9aba8d9e4e0c3b09ec0c1004b80744da519e996aa64377c23367"
+            ]
+          }
+        ]
+      },
+      {
         "address": "0xdd1705e23762f4d6e44d8c31bd8ea80c54612239",
         "scopeKind": "pool-id-address",
         "idFormat": "address-word",
@@ -365,6 +364,34 @@
         ],
         "ignorePoolIdCalldataSelectors": [
           "0x27a0100a"
+        ]
+      },
+      {
+        "address": "0xf437f62053acb121665b8fdbfea8f214fb8e589d",
+        "scopeKind": "pool-id-address",
+        "idFormat": "address-word",
+        "settlementBalanceOnly": true,
+        "rules": [
+          {
+            "kind": "topic-address-word",
+            "topicIndex": 1,
+            "topics": [
+              "0x0548dd0ba0714e5cad33d9c2aa99abc34a04416dc8cc7ae145c7bd7bdca6a117"
+            ]
+          },
+          {
+            "kind": "ignore",
+            "topics": [
+              "0x8be0079c531659141344cd1fd0a4f28419497f9722a3daafe3b4186f6b6457e0",
+              "0x2f8788117e7eff1d82e926ec794901d17c78024a50270940304540a733656f0d",
+              "0xf6391f5c32d9c69d2a47ea670b442974b53935d1edc7fd64eb21e047a839171b",
+              "0xbd79b86ffe0ab8e8776151514217cd7cacd52c909f66475c3af44e129f0b00ff",
+              "0x48d76a000cfbee1d96fdf362529f4acd7df000e201319bab27f019ec504f80b6",
+              "0x750db49b6ea7a6484614ced5ba6432c72df3023ac183fc9b92c3111a6dd559f9",
+              "0xe6024c43b25f4d45650ee10add05ca5b4c6c58717f34d0e006c28a87b9daa1a5",
+              "0xf3573e16523a33a64cb285ceccfdd62d1097390275c513bb31ca3fe1123577c5"
+            ]
+          }
         ]
       }
     ],

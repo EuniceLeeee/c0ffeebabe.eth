@@ -137,6 +137,7 @@ import {
   evaluateRule4RefreshCompleteness,
   extractParquetTouchBindingsAndFacts,
   mergeRule43IntoAuditReport,
+  resealTouchBindingsTableWithQuarantinedEdges,
   type ParquetTouchBindingExtractionOutput,
   type Rule4AuditReport,
 } from "../parquet-edge-touch-bindings.js";
@@ -5100,6 +5101,7 @@ export async function runUnifiedProtocolAcceptance(
     const effectiveParquetStoreUri = options.parquetStoreUri ?? bundle.parquetStoreUri;
     const shouldRunGate4 = !options.skipParquetGate4 && Boolean(effectiveParquetStoreUri);
     let gate4Extracted: ParquetTouchBindingExtractionOutput | undefined;
+    let baseGate4QuarantinedEdgeKeys: ReadonlySet<string> = new Set();
     let rule4Report: Rule4AuditReport | undefined;
     let touchBindingsReceipt: TouchBindingsReceiptEntry | undefined;
 
@@ -5146,6 +5148,7 @@ export async function runUnifiedProtocolAcceptance(
             rowCount: gate4Extracted.header.rowCount,
             boundEdgeCount: gate4Extracted.header.boundEdgeCount,
           };
+          baseGate4QuarantinedEdgeKeys = new Set(gate4Extracted.loaded.quarantinedEdgeKeys);
         } finally {
           if (prevStageCacheEnv === undefined) delete process.env.MEV_COLAB_STAGE_CACHE_DIR;
           else process.env.MEV_COLAB_STAGE_CACHE_DIR = prevStageCacheEnv;
@@ -5270,8 +5273,36 @@ export async function runUnifiedProtocolAcceptance(
                 selector: f.selector,
               })),
             );
+            const quotedEdgeKeys = new Set<string>();
+            const effectiveQuotableCountBySelector = new Map<string, number>();
+            for (const ctx of familyContexts) {
+              effectiveQuotableCountBySelector.set(ctx.sel, ctx.effectiveQuotableEdges);
+              for (const pEdges of ctx.edgesByProgramKey.values()) {
+                for (const e of pEdges) quotedEdgeKeys.add(e.candidateInstanceKey);
+              }
+            }
+            const combinedTouchesByEdgeKey = new Map<string, readonly SqlExtraPoolTouch[]>(
+              gate4Extracted.loaded.sqlExtraPoolTouches,
+            );
+            for (const [k, runtimeTouches] of runtimeRefresh.finalExtraPoolTouches.entries()) {
+              const tableTouches = combinedTouchesByEdgeKey.get(k);
+              if (!tableTouches || tableTouches.length === 0) {
+                combinedTouchesByEdgeKey.set(k, runtimeTouches);
+              } else if (runtimeTouches.length > 0) {
+                combinedTouchesByEdgeKey.set(k, [...tableTouches, ...runtimeTouches]);
+              }
+            }
             rule4Report = mergeRule43IntoAuditReport(baseRule4Report, causalOutcomes, {
               expectedTargets: expectedRule43Targets,
+              poolDropPolicy: {
+                enabled: true,
+                auditedEdges: activeAllQuotedEdges,
+                quotedEdgeKeys,
+                effectiveQuotableCountBySelector,
+                allTableEdges: bundle.edges,
+                touchesByEdgeKey: combinedTouchesByEdgeKey,
+                alreadyQuarantinedEdgeKeys: baseGate4QuarantinedEdgeKeys,
+              },
             });
           } finally {
             rpcFor43?.destroy();
@@ -5308,9 +5339,49 @@ export async function runUnifiedProtocolAcceptance(
         rule4Report = mergeRule43IntoAuditReport(baseRule4Report, [], { expectedTargets: [] });
       }
 
+      const nextQuarantinedEdgeKeys = new Set<string>(baseGate4QuarantinedEdgeKeys);
+      for (const k of rule4Report.rule43QuarantinedEdgeKeys ?? []) {
+        nextQuarantinedEdgeKeys.add(k);
+      }
+      const quarantinedSetChanged =
+        nextQuarantinedEdgeKeys.size !== gate4Extracted.loaded.quarantinedEdgeKeys.size ||
+        [...nextQuarantinedEdgeKeys].some((k) => !gate4Extracted!.loaded.quarantinedEdgeKeys.has(k));
+      if (quarantinedSetChanged) {
+        const resealed = resealTouchBindingsTableWithQuarantinedEdges({
+          filePath: gate4Extracted.filePath,
+          loaded: gate4Extracted.loaded,
+          edges: bundle.edges,
+          quarantinedEdgeKeys: nextQuarantinedEdgeKeys,
+        });
+        gate4Extracted = {
+          ...gate4Extracted,
+          sha256: resealed.sha256,
+          header: resealed.header,
+          loaded: resealed.loaded,
+        };
+        touchBindingsReceipt = {
+          path: "tables/touch-bindings/edge-touch-bindings.ndjson.gz",
+          sha256: resealed.sha256,
+          sourceEdgesSha256: resealed.header.sourceEdgesSha256,
+          rowCount: resealed.header.rowCount,
+          boundEdgeCount: resealed.header.boundEdgeCount,
+        };
+      }
+
       let failedRule4Count = 0;
+      let rule43DroppedFamiliesCount = 0;
+      let rule43DroppedPoolsTotal = 0;
+      let rule43DroppedEdgesTotal = 0;
       for (const ctx of familyContexts) {
         const famRes = rule4Report.familyResults.get(ctx.sel);
+        if (famRes?.rule43QuarantinedEdgeCount && famRes.rule43QuarantinedEdgeCount > 0) {
+          rule43DroppedFamiliesCount += 1;
+          rule43DroppedPoolsTotal += famRes.rule43QuarantinedPoolCount ?? 0;
+          rule43DroppedEdgesTotal += famRes.rule43QuarantinedEdgeCount;
+          console.error(
+            `[accept/gate4.3] ${ctx.sel} dropped ${famRes.rule43QuarantinedPoolCount ?? 0} failing physical pool(s) (${famRes.rule43QuarantinedEdgeCount} edge(s) marked q=true across ${famRes.rule43QuarantinedContracts?.length ?? 0} contract(s)); surviving clean ratio=${((famRes.rule43SurvivingRatio ?? 1) * 100).toFixed(2)}% >= 85.00%`,
+          );
+        }
         if (famRes && !famRes.passed) {
           ctx.refreshCompletenessOk = false;
           ctx.rule4FailureReasons = [...famRes.failureReasons];
@@ -5333,7 +5404,7 @@ export async function runUnifiedProtocolAcceptance(
         rule4Report.causalPrecisionOutcomes?.filter((o) => o.status === "INCONCLUSIVE").length ?? 0;
       const causalFailedCount = rule4Report.causalPrecisionOutcomes?.filter((o) => o.status === "FAIL").length ?? 0;
       console.error(
-        `[accept/gate4] Rule 4 refresh audit complete: auditedQuotedEdges=${activeAllQuotedEdges.length}, boundEdges=${gate4Extracted.header.boundEdgeCount}/${gate4Extracted.header.rowCount}, extraTouches=${gate4Extracted.header.totalExtraTouches}, rule43Targets=${rule43Targets.length}(checked=${causalOutcomesCount},passed=${causalPassedCount},inconclusive=${causalInconclusiveCount},failed=${causalFailedCount},cached=${causalCachedCount}), passed=${rule4Report.passed}, failedFamilies=${failedRule4Count}, globalSingletonViolations=${rule4Report.globalSingletonViolations.length}`,
+        `[accept/gate4] Rule 4 refresh audit complete: auditedQuotedEdges=${activeAllQuotedEdges.length}, boundEdges=${gate4Extracted.header.boundEdgeCount}/${gate4Extracted.header.rowCount}, quarantinedEdges=${gate4Extracted.loaded.quarantinedEdgeKeys.size}, extraTouches=${gate4Extracted.header.totalExtraTouches}, rule43Targets=${rule43Targets.length}(checked=${causalOutcomesCount},passed=${causalPassedCount},inconclusive=${causalInconclusiveCount},failed=${causalFailedCount},cached=${causalCachedCount},droppedFamilies=${rule43DroppedFamiliesCount},droppedPools=${rule43DroppedPoolsTotal},droppedEdges=${rule43DroppedEdgesTotal}), passed=${rule4Report.passed}, failedFamilies=${failedRule4Count}, globalSingletonViolations=${rule4Report.globalSingletonViolations.length}`,
       );
       for (const v of rule4Report.globalSingletonViolations) {
         console.error(`[accept/gate4] ! ${v}`);
@@ -5776,8 +5847,17 @@ export async function runUnifiedProtocolAcceptance(
           const famRes = rule4Report!.familyResults.get(rec.selector);
           const famPassed = famRes ? famRes.passed : true;
           const famRule43Status = famRes?.rule43Status ?? "PASS";
+          const quarantinedByRule43Contracts = new Set(
+            (famRes?.rule43QuarantinedContracts ?? []).map((c) => c.toLowerCase()),
+          );
+          const droppedKeysVerifiedInTable = (famRes?.rule43QuarantinedEdgeKeys ?? []).every((k) =>
+            gate4Extracted!.loaded.quarantinedEdgeKeys.has(k),
+          );
           const hasNonPassCausal = causalOutcomes.some(
-            (o) => o.selector.toLowerCase() === rec.selector && o.status !== "PASS",
+            (o) =>
+              o.selector.toLowerCase() === rec.selector &&
+              o.status !== "PASS" &&
+              !(quarantinedByRule43Contracts.has(o.contractAddress.toLowerCase()) && droppedKeysVerifiedInTable),
           );
           const hasMissingOrDupForFam = Boolean(
             rule43Reconciliation?.missingBySelector.has(rec.selector) ||
@@ -5788,6 +5868,7 @@ export async function runUnifiedProtocolAcceptance(
             rec.metrics.refreshCompletenessOk === true &&
             famPassed &&
             famRule43Status === "PASS" &&
+            droppedKeysVerifiedInTable &&
             !hasNonPassCausal &&
             !hasMissingOrDupForFam
           );
