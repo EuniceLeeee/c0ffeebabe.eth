@@ -1683,47 +1683,6 @@ export async function startBuilderStateStreamTrigger(input: {
   }, 500);
   headTimer.unref?.();
 
-  const primary = pipelines[0]!;
-  const metrics = (): Record<string, unknown> => ({
-    mode: "builder-state-stream",
-    effectiveDryRun,
-    head: victimRuntime?.currentHead()?.number ?? null,
-    overlayBlock: victimRuntime?.graph.currentSourceBlock ?? null,
-    timeline: victimRuntime?.timeline() ?? null,
-    quoted: victimRuntime?.graph.quotedEdgeCount ?? 0,
-    activeStreamCount: pipelines.length,
-    stream: primary.streamSource.metrics(),
-    runner: primary.runner.metrics(),
-    streams: Object.fromEntries(
-      pipelines.map((p) => [
-        p.config.streamName,
-        {
-          builders: p.config.builders.map((b) => b.name),
-          httpTimeoutMs: p.config.httpTimeoutMs,
-          stream: p.streamSource.metrics(),
-          runner: p.runner.metrics(),
-          builderDryRunLogged: p.builderExecutor.dryRunLoggedCount,
-          builderLiveSubmitted: p.builderExecutor.submittedCount,
-          builderRejected: p.builderExecutor.rejectedCount,
-          builderPendingDeliveries: p.builderExecutor.pendingDeliveryCount,
-          builderCoalescedPending: p.builderExecutor.coalescedPendingCount,
-          builderRemoteOrderUnknown: p.builderExecutor.remoteOrderUnknownCount,
-          waveDispositions: Object.fromEntries(p.builderExecutor.waveDispositionCounts),
-        },
-      ]),
-    ),
-    builderDryRunLogged: pipelines.reduce((sum, p) => sum + p.builderExecutor.dryRunLoggedCount, 0),
-    builderLiveSubmitted: pipelines.reduce((sum, p) => sum + p.builderExecutor.submittedCount, 0),
-    builderRejected: pipelines.reduce((sum, p) => sum + p.builderExecutor.rejectedCount, 0),
-    builderPendingDeliveries: pipelines.reduce((sum, p) => sum + p.builderExecutor.pendingDeliveryCount, 0),
-    builderCoalescedPending: pipelines.reduce((sum, p) => sum + p.builderExecutor.coalescedPendingCount, 0),
-    builderRemoteOrderUnknown: pipelines.reduce((sum, p) => sum + p.builderExecutor.remoteOrderUnknownCount, 0),
-    frameRecorder: frameRecorder?.metrics() ?? null,
-  });
-
-  const statsTimer = setInterval(() => log(`metrics ${JSON.stringify(metrics())}`), 15_000);
-  statsTimer.unref?.();
-
   const getStateStreamConnectionFlags = (): StateStreamConnectionFlags => {
     let bomboraConnected = false;
     let titanEuConnected = false;
@@ -1737,6 +1696,55 @@ export async function startBuilderStateStreamTrigger(input: {
     }
     return Object.freeze({ bomboraConnected, titanEuConnected, otherConnected });
   };
+
+  let listenersActivated = false;
+  const primary = pipelines[0]!;
+  const metrics = (): Record<string, unknown> => {
+    const ssFlags = getStateStreamConnectionFlags();
+    return {
+      mode: "builder-state-stream",
+      phase: listenersActivated ? "active" : "starting-listeners",
+      effectiveDryRun,
+      head: victimRuntime?.currentHead()?.number ?? null,
+      overlayBlock: victimRuntime?.graph.currentSourceBlock ?? null,
+      timeline: victimRuntime?.timeline() ?? null,
+      quoted: victimRuntime?.graph.quotedEdgeCount ?? 0,
+      activeStreamCount: pipelines.length,
+      stateStreamBomboraConnected: ssFlags.bomboraConnected,
+      stateStreamTitanEuConnected: ssFlags.titanEuConnected,
+      stateStreamOtherConnected: ssFlags.otherConnected,
+      stream: primary.streamSource.metrics(),
+      runner: primary.runner.metrics(),
+      streams: Object.fromEntries(
+        pipelines.map((p) => [
+          p.config.streamName,
+          {
+            builders: p.config.builders.map((b) => b.name),
+            httpTimeoutMs: p.config.httpTimeoutMs,
+            stream: p.streamSource.metrics(),
+            runner: p.runner.metrics(),
+            builderDryRunLogged: p.builderExecutor.dryRunLoggedCount,
+            builderLiveSubmitted: p.builderExecutor.submittedCount,
+            builderRejected: p.builderExecutor.rejectedCount,
+            builderPendingDeliveries: p.builderExecutor.pendingDeliveryCount,
+            builderCoalescedPending: p.builderExecutor.coalescedPendingCount,
+            builderRemoteOrderUnknown: p.builderExecutor.remoteOrderUnknownCount,
+            waveDispositions: Object.fromEntries(p.builderExecutor.waveDispositionCounts),
+          },
+        ]),
+      ),
+      builderDryRunLogged: pipelines.reduce((sum, p) => sum + p.builderExecutor.dryRunLoggedCount, 0),
+      builderLiveSubmitted: pipelines.reduce((sum, p) => sum + p.builderExecutor.submittedCount, 0),
+      builderRejected: pipelines.reduce((sum, p) => sum + p.builderExecutor.rejectedCount, 0),
+      builderPendingDeliveries: pipelines.reduce((sum, p) => sum + p.builderExecutor.pendingDeliveryCount, 0),
+      builderCoalescedPending: pipelines.reduce((sum, p) => sum + p.builderExecutor.coalescedPendingCount, 0),
+      builderRemoteOrderUnknown: pipelines.reduce((sum, p) => sum + p.builderExecutor.remoteOrderUnknownCount, 0),
+      frameRecorder: frameRecorder?.metrics() ?? null,
+    };
+  };
+
+  const statsTimer = setInterval(() => log(`metrics ${JSON.stringify(metrics())}`), 15_000);
+  statsTimer.unref?.();
 
   const shouldRecordHeads = Boolean(orderflowJournal && input.recordHeadInOrderflowJournal !== false);
   const recordHeadForJournal = (blockNumber: number, blockHash: string): void => {
@@ -1796,6 +1804,7 @@ export async function startBuilderStateStreamTrigger(input: {
     },
     onCleanupResources: cleanupPipelineResources,
   });
+  listenersActivated = true;
   unsubscribeOrderflowHead =
     shouldRecordHeads && typeof input.runtime?.onPricingPublished === "function"
       ? input.runtime.onPricingPublished((snap) => {
@@ -1811,6 +1820,7 @@ export async function startBuilderStateStreamTrigger(input: {
         `builders=${p.config.builders.map((b) => b.name).join(",")} head=${initialHead.number}`,
     );
   }
+  log(`metrics ${JSON.stringify(metrics())}`);
 
   return {
     victimRuntime,

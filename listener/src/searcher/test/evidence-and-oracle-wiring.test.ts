@@ -743,44 +743,80 @@ test("startBuilderStateStreamTrigger writes per-block deduplicated kind=4 record
   });
 
   const sockets = new Map<string, BuilderStateStreamWebSocketLike & { emitFrame(data: string): void }>();
-  const handle = await startBuilderStateStreamTrigger({
-    runtime: fakeRuntime as never,
-    provider: {} as never,
-    rpcUrl: "http://127.0.0.1:8545",
-    executorAddress: execAddr,
-    ownerAddress: ownerAddr,
-    dryRun: true,
-    env: {
-      SEARCHER_STATE_STREAM_SHADOW_LOG: join(root, "state-stream-shadow.jsonl"),
-      SEARCHER_BUILDER_STATE_STREAM_URLS: `${DEFAULT_BUILDER_STATE_STREAM_URL},${DEFAULT_TITAN_EU_STATE_STREAM_URL}`,
-    },
-    sharedVictimRuntime: fakeVictimRuntime as never,
-    sharedOwnerStateReader: sharedOwnerReader,
-    sharedOrderflowJournal: journal,
-    recordHeadInOrderflowJournal: true,
-    webSocketFactory: (url) => {
-      const sock = {
-        readyState: 1,
-        onopen: null as ((ev: unknown) => void) | null,
-        onmessage: null as ((ev: { data: unknown }) => void) | null,
-        onerror: null as ((ev: unknown) => void) | null,
-        onclose: null as ((ev: unknown) => void) | null,
-        close() {
-          this.readyState = 3;
-        },
-        emitFrame(data: string) {
-          this.onmessage?.({ data });
-        },
-      };
-      sockets.set(url, sock);
-      // Open synchronously in microtask before emit.
-      queueMicrotask(() => sock.onopen?.({}));
-      return sock;
-    },
-  });
+  const capturedLogs: string[] = [];
+  const origConsoleLog = console.log;
+  let handle: Awaited<ReturnType<typeof startBuilderStateStreamTrigger>>;
+  console.log = (...args: unknown[]) => {
+    capturedLogs.push(args.map((a) => String(a)).join(" "));
+    origConsoleLog(...args);
+  };
+  try {
+    handle = await startBuilderStateStreamTrigger({
+      runtime: fakeRuntime as never,
+      provider: {} as never,
+      rpcUrl: "http://127.0.0.1:8545",
+      executorAddress: execAddr,
+      ownerAddress: ownerAddr,
+      dryRun: true,
+      env: {
+        SEARCHER_STATE_STREAM_SHADOW_LOG: join(root, "state-stream-shadow.jsonl"),
+        SEARCHER_BUILDER_STATE_STREAM_URLS: `${DEFAULT_BUILDER_STATE_STREAM_URL},${DEFAULT_TITAN_EU_STATE_STREAM_URL}`,
+      },
+      sharedVictimRuntime: fakeVictimRuntime as never,
+      sharedOwnerStateReader: sharedOwnerReader,
+      sharedOrderflowJournal: journal,
+      recordHeadInOrderflowJournal: true,
+      webSocketFactory: (url) => {
+        const sock = {
+          readyState: 1,
+          onopen: null as ((ev: unknown) => void) | null,
+          onmessage: null as ((ev: { data: unknown }) => void) | null,
+          onerror: null as ((ev: unknown) => void) | null,
+          onclose: null as ((ev: unknown) => void) | null,
+          close() {
+            this.readyState = 3;
+          },
+          emitFrame(data: string) {
+            this.onmessage?.({ data });
+          },
+        };
+        sockets.set(url, sock);
+        // Open synchronously in microtask before emit.
+        queueMicrotask(() => sock.onopen?.({}));
+        return sock;
+      },
+    });
+  } finally {
+    console.log = origConsoleLog;
+  }
 
   try {
     await new Promise((r) => setTimeout(r, 20));
+    const { createBootMilestoneTracker } = await import("../../../../scripts/verify-manual-live-release.mjs");
+    const ssTracker = createBootMilestoneTracker({
+      strategy: "state-stream",
+      freshPrices: false,
+      hadExistingCurrentBin: false,
+      expectedTriggerMode: "builder-state-stream",
+      requireListenersVerified: false,
+    });
+    const fakePub = {
+      observe() {},
+      active: true,
+      indexed: true,
+      intake: true,
+      dispositions: true,
+      coverage: true,
+      ready: true,
+      restored: true,
+    };
+    ssTracker.observeLine("[searcher/live] routing graph: 100 edges", fakePub);
+    ssTracker.observeLine(`[searcher/source-header] {"number":${curHead.number}}`, fakePub);
+    for (const line of capturedLogs) {
+      ssTracker.observeLine(line, fakePub);
+    }
+    assert.equal(ssTracker.isReadyToComplete(fakePub), true, "P0-2: real standalone state-stream logs must satisfy Gate 3 readiness");
+    assert.deepEqual(ssTracker.evaluateFinal(fakePub).failures, [], "P0-2: real standalone state-stream logs must pass Gate 3");
     const ssFlags = handle.getStateStreamConnectionFlags?.();
     assert.equal(ssFlags?.bomboraConnected, true);
     assert.equal(ssFlags?.titanEuConnected, true);

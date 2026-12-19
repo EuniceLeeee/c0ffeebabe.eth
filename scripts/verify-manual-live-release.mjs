@@ -586,6 +586,41 @@ export function createBootMilestoneTracker({
   requireListenersVerified = false,
   secrets = [],
 }) {
+  const isStandaloneStateStream =
+    strategy === 'state-stream' || expectedTriggerMode === 'builder-state-stream';
+
+  function collectDisconnectedStateStreams(streams, payload) {
+    const missing = [];
+    const streamEntries =
+      streams && typeof streams === 'object' && !Array.isArray(streams)
+        ? Object.entries(streams)
+        : [];
+    if (streamEntries.length > 0) {
+      for (const [streamId, entry] of streamEntries) {
+        if (entry?.stream?.connected !== true) missing.push(`builder-state-stream:${streamId}`);
+      }
+      if (typeof payload.stateStreamBomboraConnected === 'boolean' && payload.stateStreamBomboraConnected !== true) {
+        if (!missing.includes('builder-state-stream:bombora')) {
+          missing.push('builder-state-stream:bombora');
+        }
+      }
+      if (typeof payload.stateStreamTitanEuConnected === 'boolean' && payload.stateStreamTitanEuConnected !== true) {
+        if (!missing.includes('builder-state-stream:titan-eu')) {
+          missing.push('builder-state-stream:titan-eu');
+        }
+      }
+    } else if (
+      typeof payload.stateStreamBomboraConnected === 'boolean' ||
+      typeof payload.stateStreamTitanEuConnected === 'boolean'
+    ) {
+      if (payload.stateStreamBomboraConnected !== true) missing.push('builder-state-stream:bombora');
+      if (payload.stateStreamTitanEuConnected !== true) missing.push('builder-state-stream:titan-eu');
+    } else {
+      missing.push('builder-state-stream');
+    }
+    return missing;
+  }
+
   const state = {
     linesSeen: 0,
     observerError: null,
@@ -597,6 +632,7 @@ export function createBootMilestoneTracker({
     touchAddresses: null,
     backrunTriggerMetricsSeen: false,
     observedTriggerMode: null,
+    stateStreamStartedStreams: [],
     sourceHeaderObserved: false,
     effectiveMidProgressObserved: false,
     sqlPricePublicationObserved: false,
@@ -666,34 +702,9 @@ export function createBootMilestoneTracker({
             } else if (tok === 'mev-share') {
               if (payload.mevShareSseConnected !== true) disconnectedSources.push('mev-share');
             } else if (tok === 'builder-state-stream') {
-              const streams = payload.builderStateStream?.streams;
-              const streamEntries =
-                streams && typeof streams === 'object' && !Array.isArray(streams)
-                  ? Object.entries(streams)
-                  : [];
-              if (streamEntries.length > 0) {
-                for (const [streamId, entry] of streamEntries) {
-                  if (entry?.stream?.connected !== true) disconnectedSources.push(`builder-state-stream:${streamId}`);
-                }
-                if (typeof payload.stateStreamBomboraConnected === 'boolean' && payload.stateStreamBomboraConnected !== true) {
-                  if (!disconnectedSources.includes('builder-state-stream:bombora')) {
-                    disconnectedSources.push('builder-state-stream:bombora');
-                  }
-                }
-                if (typeof payload.stateStreamTitanEuConnected === 'boolean' && payload.stateStreamTitanEuConnected !== true) {
-                  if (!disconnectedSources.includes('builder-state-stream:titan-eu')) {
-                    disconnectedSources.push('builder-state-stream:titan-eu');
-                  }
-                }
-              } else if (
-                typeof payload.stateStreamBomboraConnected === 'boolean' ||
-                typeof payload.stateStreamTitanEuConnected === 'boolean'
-              ) {
-                if (payload.stateStreamBomboraConnected !== true) disconnectedSources.push('builder-state-stream:bombora');
-                if (payload.stateStreamTitanEuConnected !== true) disconnectedSources.push('builder-state-stream:titan-eu');
-              } else {
-                disconnectedSources.push('builder-state-stream');
-              }
+              disconnectedSources.push(
+                ...collectDisconnectedStateStreams(payload.builderStateStream?.streams, payload),
+              );
             }
           }
           state.hasCredentialedSources = hasCredentialedSources;
@@ -710,6 +721,41 @@ export function createBootMilestoneTracker({
           ) {
             state.backrunListenersActive = true;
             state.backrunListenersVerified = false;
+          }
+        }
+      } catch {
+        // ignore non-json metrics variants
+      }
+    }
+    const ssStartedMatch = /^\[searcher\/state-stream\] started stream=([^\s]+)/.exec(line);
+    if (ssStartedMatch) {
+      if (!state.stateStreamStartedStreams.includes(ssStartedMatch[1])) {
+        state.stateStreamStartedStreams.push(ssStartedMatch[1]);
+      }
+    }
+    if (isStandaloneStateStream && line.startsWith('[searcher/state-stream] metrics {')) {
+      try {
+        const payload = JSON.parse(line.slice('[searcher/state-stream] metrics '.length));
+        if (payload.mode === 'builder-state-stream') {
+          state.backrunTriggerMetricsSeen = true;
+          state.observedTriggerMode = payload.mode;
+          state.hasCredentialedSources = false;
+          const disconnectedSources = collectDisconnectedStateStreams(payload.streams, payload);
+          if (
+            typeof payload.activeStreamCount === 'number' &&
+            payload.activeStreamCount <= 0 &&
+            !disconnectedSources.includes('builder-state-stream')
+          ) {
+            disconnectedSources.push('builder-state-stream');
+          }
+          state.disconnectedSources = disconnectedSources;
+          const headReady = Number.isSafeInteger(payload.head) && payload.head > 0;
+          const phaseActive = payload.phase === undefined || payload.phase === 'active';
+          if (phaseActive && headReady) {
+            state.backrunListenersActive = true;
+            state.backrunListenersVerified = disconnectedSources.length === 0;
+          } else if (typeof payload.phase === 'string') {
+            state.lastBackrunProgressPhase = payload.phase;
           }
         }
       } catch {
@@ -757,14 +803,19 @@ export function createBootMilestoneTracker({
       return false;
     }
     const continuationDone = freshPrices ? Boolean(pub.newRound && pub.cold) : Boolean(pub.restored);
-    const mustVerifyListeners = requireListenersVerified || state.hasCredentialedSources === false;
+    const mustVerifyListeners =
+      requireListenersVerified || isStandaloneStateStream || state.hasCredentialedSources === false;
     const backrunDone =
       strategy === 'blockscan'
         ? true
-        : state.admissionPrefilterReady &&
-          state.backrunListenersActive === true &&
-          (!mustVerifyListeners || state.backrunListenersVerified === true) &&
-          (!expectedTriggerMode || state.observedTriggerMode === expectedTriggerMode);
+        : isStandaloneStateStream
+          ? state.backrunListenersActive === true &&
+            state.backrunListenersVerified === true &&
+            state.observedTriggerMode === (expectedTriggerMode || 'builder-state-stream')
+          : state.admissionPrefilterReady &&
+            state.backrunListenersActive === true &&
+            (!mustVerifyListeners || state.backrunListenersVerified === true) &&
+            (!expectedTriggerMode || state.observedTriggerMode === expectedTriggerMode);
     const pricingActivityDone =
       state.sourceHeaderObserved &&
       (state.effectiveMidProgressObserved || state.sqlPricePublicationObserved || Boolean(pub.restored));
@@ -810,13 +861,14 @@ export function createBootMilestoneTracker({
     }
     if (!state.routingGraphLoaded) failures.push('missing [searcher/live] routing graph loaded');
     if (strategy !== 'blockscan') {
-      if (!state.admissionPrefilterReady) {
+      if (!isStandaloneStateStream && !state.admissionPrefilterReady) {
         failures.push('missing [searcher/backrun-mempool] admission prefilter ready');
       }
       if (expectedTriggerMode) {
+        const metricsTag = isStandaloneStateStream ? '[searcher/state-stream]' : '[searcher/backrun-mempool]';
         if (!state.observedTriggerMode) {
           failures.push(
-            `missing [searcher/backrun-mempool] metrics confirming trigger mode=${expectedTriggerMode}`,
+            `missing ${metricsTag} metrics confirming trigger mode=${expectedTriggerMode}`,
           );
         } else if (state.observedTriggerMode !== expectedTriggerMode) {
           failures.push(
@@ -824,7 +876,8 @@ export function createBootMilestoneTracker({
           );
         }
       }
-      const mustVerifyListeners = requireListenersVerified || state.hasCredentialedSources === false;
+      const mustVerifyListeners =
+        requireListenersVerified || isStandaloneStateStream || state.hasCredentialedSources === false;
       if (mustVerifyListeners && state.backrunListenersVerified !== true) {
         const missingDetail =
           Array.isArray(state.disconnectedSources) && state.disconnectedSources.length > 0
@@ -836,7 +889,9 @@ export function createBootMilestoneTracker({
       }
       if (state.backrunListenersActive !== true) {
         failures.push(
-          `backrun never finished catch-up into listener start (need metrics phase=starting-listeners with head, or phase=active; last progress phase=${state.lastBackrunProgressPhase ?? 'none'})`,
+          isStandaloneStateStream
+            ? `state-stream never reached active metrics with head and connected streams (last progress phase=${state.lastBackrunProgressPhase ?? 'none'})`
+            : `backrun never finished catch-up into listener start (need metrics phase=starting-listeners with head, or phase=active; last progress phase=${state.lastBackrunProgressPhase ?? 'none'})`,
         );
       }
     }
@@ -1218,12 +1273,16 @@ export async function verifyManualLiveRelease({
 
   // Gate 1: Start <-> Supervise config parity
   const t1 = Date.now();
-  const gate1 = verifyStartSuperviseParity({
-    launcherMod,
-    policyMod,
-    profile,
-    release,
-  });
+  const gate1 = {
+    ...verifyStartSuperviseParity({
+      launcherMod,
+      policyMod,
+      profile,
+      release,
+    }),
+    executed: true,
+    skipped: false,
+  };
   note(`Gate 1 start<->supervise parity PASS (${gate1.checkedCount} configs, ${Date.now() - t1}ms)`);
 
   // Assess continuation compatibility
@@ -1252,28 +1311,38 @@ export async function verifyManualLiveRelease({
   // Gate 2: Real launcher --check (including fail-closed L0 mismatch negative check)
   const t2 = Date.now();
   const gate2 = activeSession.active
-    ? { passed: true, skippedDueToActiveLive: true, reason: activeSession.reason }
-    : verifyLauncherCheck({
-        releaseDir: physicalReleaseDir,
-        nodeBin,
-        launcherMod,
-        profilePath: profileJsonPath,
-        strategy,
-        blocks,
-        enableServo,
-        enabledOptionalSources,
-        continuationState,
-        launcherCapabilities,
-      });
-  note(`Gate 2 launcher --check PASS (head=${gate2.head ?? 'skipped'}, ${Date.now() - t2}ms)`);
+    ? {
+        passed: false,
+        executed: false,
+        skipped: true,
+        skippedDueToActiveLive: true,
+        reason: activeSession.reason,
+      }
+    : {
+        ...verifyLauncherCheck({
+          releaseDir: physicalReleaseDir,
+          nodeBin,
+          launcherMod,
+          profilePath: profileJsonPath,
+          strategy,
+          blocks,
+          enableServo,
+          enabledOptionalSources,
+          continuationState,
+          launcherCapabilities,
+        }),
+        executed: true,
+        skipped: false,
+      };
+  note(`Gate 2 launcher --check ${gate2.executed ? 'PASS' : 'SKIPPED'} (head=${gate2.head ?? 'skipped'}, ${Date.now() - t2}ms)`);
 
   // Gate 3: Isolated real main.ts boot through sealed SqlPublications.observe()
   const t3 = Date.now();
   let gate3;
   if (skipLiveBootVerify) {
-    gate3 = { passed: true, skipped: true, reason: 'skipLiveBootVerify=true' };
+    gate3 = { passed: false, executed: false, skipped: true, reason: 'skipLiveBootVerify=true' };
   } else {
-    gate3 = await verifyIsolatedBootWithSqlObserver({
+    const rawGate3 = await verifyIsolatedBootWithSqlObserver({
       releaseDir: physicalReleaseDir,
       nodeBin,
       policyMod,
@@ -1287,34 +1356,53 @@ export async function verifyManualLiveRelease({
       continuationState,
       timeoutMs: bootTimeoutMs,
     });
+    gate3 = { ...rawGate3, executed: true, skipped: false };
     if (!gate3.passed) {
       throw new Error(`Gate 3 FAILED (isolated live boot + SqlPublications observer): ${gate3.failures.join('; ')}`);
     }
   }
-  note(`Gate 3 isolated boot + SqlPublications observer PASS (${gate3.milestones?.linesSeen ?? 0} lines, ${Date.now() - t3}ms)`);
+  note(`Gate 3 isolated boot + SqlPublications observer ${gate3.executed ? 'PASS' : 'SKIPPED'} (${gate3.milestones?.linesSeen ?? 0} lines, ${Date.now() - t3}ms)`);
   if (gate3.milestones?.backrunListenersVerified === false) {
     note('Gate 3 caveat: orderflow listeners reached start after catch-up; credentialed WS readiness is verified at Live start (metrics phase=active), not in smoke.');
   }
 
   // Gate 4: Mac cloud-live.mjs <-> sealed cloud launcher CLI contract
   const t4 = Date.now();
-  const gate4 = verifyMacToCloudCliContract({
-    macClientMod,
-    launcherMod,
-    profilePath: profileJsonPath,
-    strategy,
-    blocks,
-    freshPrices: continuationState.recommendedFreshPrices,
-    enableServo,
-    launcherCapabilities,
-    macRepoDir,
-  });
+  const gate4 = {
+    ...verifyMacToCloudCliContract({
+      macClientMod,
+      launcherMod,
+      profilePath: profileJsonPath,
+      strategy,
+      blocks,
+      freshPrices: continuationState.recommendedFreshPrices,
+      enableServo,
+      launcherCapabilities,
+      macRepoDir,
+    }),
+    executed: true,
+    skipped: false,
+  };
   note(`Gate 4 Mac<->Cloud CLI contract PASS (${Date.now() - t4}ms) -> ${gate4.macCommand}`);
+
+  const gates = {
+    startSuperviseParity: gate1,
+    launcherCheck: gate2,
+    isolatedBootObserver: gate3,
+    macCloudCliContract: gate4,
+  };
+  const executedGates = Object.values(gates).filter((g) => g.executed === true);
+  const executedGatesPassed = executedGates.length > 0 && executedGates.every((g) => g.passed === true);
+  const switchEligibility = evaluateHandoffSwitchEligibility({ passed: true, gates });
 
   const report = {
     schemaVersion: 1,
     verifiedAt: new Date().toISOString(),
-    passed: Boolean(gate1.passed && gate2.passed && gate3.passed && gate4.passed),
+    passed: switchEligibility.eligible,
+    allGatesExecuted: Object.values(gates).every((g) => g.executed === true),
+    executedGatesPassed,
+    eligibleForCurrentSwitch: switchEligibility.eligible,
+    ...(switchEligibility.eligible ? {} : { ineligibleReasons: switchEligibility.reasons }),
     releaseDir: physicalReleaseDir,
     releaseSha256,
     headCommit: release.head,
@@ -1324,12 +1412,7 @@ export async function verifyManualLiveRelease({
     blocks,
     enableServo,
     continuation: continuationState,
-    gates: {
-      startSuperviseParity: gate1,
-      launcherCheck: gate2,
-      isolatedBootObserver: gate3,
-      macCloudCliContract: gate4,
-    },
+    gates,
     handoff: {
       macCommand: gate4.macCommand,
       confirmation: gate4.confirmation,
@@ -1351,6 +1434,49 @@ export async function verifyManualLiveRelease({
   }
 
   return report;
+}
+
+/**
+ * Pure switch-current eligibility evaluator: ALL four handoff gates must be
+ * genuinely executed (never skipped) and passed before a release may replace `current`.
+ */
+export const REQUIRED_HANDOFF_GATE_KEYS = Object.freeze([
+  'startSuperviseParity',
+  'launcherCheck',
+  'isolatedBootObserver',
+  'macCloudCliContract',
+]);
+
+export function evaluateHandoffSwitchEligibility(report) {
+  const reasons = [];
+  if (!report || typeof report !== 'object') {
+    return Object.freeze({ eligible: false, reasons: Object.freeze(['handoff verification report missing']) });
+  }
+  if (report.passed !== true) {
+    reasons.push('handoff report.passed is not true');
+  }
+  const gates = report.gates;
+  if (!gates || typeof gates !== 'object') {
+    reasons.push('handoff report.gates missing');
+  } else {
+    for (const key of REQUIRED_HANDOFF_GATE_KEYS) {
+      const g = gates[key];
+      if (!g || typeof g !== 'object') {
+        reasons.push(`gate ${key} missing`);
+        continue;
+      }
+      if (g.skipped === true || g.skippedDueToActiveLive === true) {
+        reasons.push(`gate ${key} was skipped (${g.reason ?? 'skipped'})`);
+      }
+      if (g.executed !== true) {
+        reasons.push(`gate ${key} was not executed`);
+      }
+      if (g.passed !== true) {
+        reasons.push(`gate ${key} did not pass`);
+      }
+    }
+  }
+  return Object.freeze({ eligible: reasons.length === 0, reasons: Object.freeze(reasons) });
 }
 
 if (process.argv[1] && pathToFileURL(realpathSync(resolve(process.argv[1]))).href === import.meta.url) {

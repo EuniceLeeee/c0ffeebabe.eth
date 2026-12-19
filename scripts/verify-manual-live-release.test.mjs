@@ -17,6 +17,7 @@ import { SqlPublications } from './sql-live-policy.mjs';
 import {
   assessContinuationState,
   createBootMilestoneTracker,
+  evaluateHandoffSwitchEligibility,
   loadSmokeOrderflowCredentials,
   detectLauncherCliCapabilities,
   hasArchivableContinuationCheckpoint,
@@ -25,6 +26,7 @@ import {
   verifyManualLiveRelease,
   verifyStartSuperviseParity,
 } from './verify-manual-live-release.mjs';
+import { assertCurrentSwitchHandoffEligible } from './package-manual-live-release.mjs';
 
 const sha = (buf) => createHash('sha256').update(buf).digest('hex');
 
@@ -568,5 +570,165 @@ test('Gate 3 with real credentials requires phase=active and scrubs secrets from
   assert.equal(res.passed, false);
   assert.ok(res.failures.some((f) => f.includes('never reached metrics phase=active')));
   assert.ok(res.failures.every((f) => !f.includes(secret.slice(2))), 'secret must be scrubbed');
+});
+
+test('P0-1: switching current forbids skipped handoff or skipped Gate 3, while candidate sealing may skip', () => {
+  const fullPassReport = {
+    passed: true,
+    gates: {
+      startSuperviseParity: { passed: true, executed: true, skipped: false },
+      launcherCheck: { passed: true, executed: true, skipped: false },
+      isolatedBootObserver: { passed: true, executed: true, skipped: false },
+      macCloudCliContract: { passed: true, executed: true, skipped: false },
+    },
+  };
+  assert.equal(evaluateHandoffSwitchEligibility(fullPassReport).eligible, true);
+  assert.equal(
+    assertCurrentSwitchHandoffEligible({
+      switchCurrent: true,
+      verifyHandoff: true,
+      skipLiveBootVerify: false,
+      handoffVerification: fullPassReport,
+    }).allowed,
+    true,
+  );
+
+  // Candidate packages (switchCurrent=false) may skip handoff or Gate 3.
+  assert.equal(
+    assertCurrentSwitchHandoffEligible({
+      switchCurrent: false,
+      verifyHandoff: false,
+      skipLiveBootVerify: true,
+    }).candidateOnly,
+    true,
+  );
+
+  // Switching current while skipping all handoff verification MUST throw.
+  assert.throws(
+    () =>
+      assertCurrentSwitchHandoffEligible({
+        switchCurrent: true,
+        verifyHandoff: false,
+        skipLiveBootVerify: false,
+      }),
+    /--skip-handoff-verify is forbidden/,
+  );
+
+  // Switching current while skipping Gate 3 boot smoke MUST throw.
+  assert.throws(
+    () =>
+      assertCurrentSwitchHandoffEligible({
+        switchCurrent: true,
+        verifyHandoff: true,
+        skipLiveBootVerify: true,
+      }),
+    /--skip-live-boot-verify is forbidden/,
+  );
+
+  // Even if report.passed was forged true, a skipped Gate 3 or skipped Gate 2 MUST be rejected.
+  const skippedGate3Report = {
+    passed: true,
+    gates: {
+      ...fullPassReport.gates,
+      isolatedBootObserver: { passed: true, executed: false, skipped: true, reason: 'skipLiveBootVerify=true' },
+    },
+  };
+  assert.equal(evaluateHandoffSwitchEligibility(skippedGate3Report).eligible, false);
+  assert.throws(
+    () =>
+      assertCurrentSwitchHandoffEligible({
+        switchCurrent: true,
+        verifyHandoff: true,
+        skipLiveBootVerify: false,
+        handoffVerification: skippedGate3Report,
+      }),
+    /isolatedBootObserver/,
+  );
+
+  const skippedGate2Report = {
+    passed: true,
+    gates: {
+      ...fullPassReport.gates,
+      launcherCheck: { passed: true, executed: false, skipped: true, skippedDueToActiveLive: true },
+    },
+  };
+  assert.equal(evaluateHandoffSwitchEligibility(skippedGate2Report).eligible, false);
+});
+
+test('P0-2: standalone state-stream Gate 3 verifies dual-stream metrics without requiring mempool prefilter and rejects disconnected streams', () => {
+  const mkPub = () => ({
+    observe() {},
+    active: true,
+    indexed: true,
+    intake: true,
+    dispositions: true,
+    coverage: true,
+    ready: true,
+    restored: true,
+  });
+
+  // Positive: standalone state-stream emits [searcher/state-stream] metrics with Bombora + Titan EU connected, NO mempool prefilter.
+  const okTracker = createBootMilestoneTracker({
+    strategy: 'state-stream',
+    freshPrices: false,
+    hadExistingCurrentBin: false,
+    expectedTriggerMode: 'builder-state-stream',
+    requireListenersVerified: false,
+  });
+  const pubOk = mkPub();
+  okTracker.observeLine('[searcher/live] routing graph: 100 edges', pubOk);
+  okTracker.observeLine('[searcher/source-header] {"number":26656516}', pubOk);
+  okTracker.observeLine('[searcher/state-stream] started stream=bombora mode=dry-run head=26656516', pubOk);
+  okTracker.observeLine('[searcher/state-stream] started stream=titan-eu mode=dry-run head=26656516', pubOk);
+  okTracker.observeLine(
+    '[searcher/state-stream] metrics ' +
+      JSON.stringify({
+        mode: 'builder-state-stream',
+        phase: 'active',
+        head: 26656516,
+        activeStreamCount: 2,
+        stateStreamBomboraConnected: true,
+        stateStreamTitanEuConnected: true,
+        streams: {
+          bombora: { stream: { connected: true } },
+          'titan-eu': { stream: { connected: true } },
+        },
+      }),
+    pubOk,
+  );
+  assert.equal(okTracker.isReadyToComplete(pubOk), true);
+  assert.deepEqual(okTracker.evaluateFinal(pubOk).failures, []);
+
+  // Negative: if Titan EU is disconnected, standalone state-stream MUST fail closed.
+  const badTracker = createBootMilestoneTracker({
+    strategy: 'state-stream',
+    freshPrices: false,
+    hadExistingCurrentBin: false,
+    expectedTriggerMode: 'builder-state-stream',
+    requireListenersVerified: false,
+  });
+  const pubBad = mkPub();
+  badTracker.observeLine('[searcher/live] routing graph: 100 edges', pubBad);
+  badTracker.observeLine('[searcher/source-header] {"number":26656516}', pubBad);
+  badTracker.observeLine(
+    '[searcher/state-stream] metrics ' +
+      JSON.stringify({
+        mode: 'builder-state-stream',
+        phase: 'active',
+        head: 26656516,
+        activeStreamCount: 2,
+        stateStreamBomboraConnected: true,
+        stateStreamTitanEuConnected: false,
+        streams: {
+          bombora: { stream: { connected: true } },
+          'titan-eu': { stream: { connected: false } },
+        },
+      }),
+    pubBad,
+  );
+  assert.equal(badTracker.isReadyToComplete(pubBad), false);
+  const badEval = badTracker.evaluateFinal(pubBad);
+  assert.equal(badEval.passed, false);
+  assert.ok(badEval.failures.some((f) => f.includes('builder-state-stream:titan-eu')));
 });
 

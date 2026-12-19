@@ -41,6 +41,7 @@ import {
 import {
   DEFAULT_HANDOFF_RECEIPTS_DIR,
   computeContinuationIdentityFromDir,
+  evaluateHandoffSwitchEligibility,
   verifyManualLiveRelease,
 } from './verify-manual-live-release.mjs';
 import {
@@ -370,6 +371,41 @@ async function resolvePinBlock({ rpcFile = '/opt/mev-cloud/manual-live/rpc-priva
   return { number: fallbackBlock, hash: fallbackHash.toLowerCase() };
 }
 
+/**
+ * Pure current-switch guard (P0-1): candidate packages may skip handoff / Gate 3
+ * when `switchCurrent=false`, but switching `/opt/mev-cloud/manual-live/current`
+ * requires ALL 4 handoff gates to actually execute and pass.
+ */
+export function assertCurrentSwitchHandoffEligible({
+  switchCurrent = false,
+  verifyHandoff = true,
+  skipLiveBootVerify = false,
+  handoffVerification = undefined,
+}) {
+  if (!switchCurrent) {
+    return Object.freeze({ allowed: false, candidateOnly: true });
+  }
+  if (verifyHandoff !== true) {
+    throw new Error(
+      'refusing --switch-current: --skip-handoff-verify is forbidden when switching current (all 4 handoff gates must execute and pass)',
+    );
+  }
+  if (skipLiveBootVerify === true) {
+    throw new Error(
+      'refusing --switch-current: --skip-live-boot-verify is forbidden when switching current (all 4 handoff gates must execute and pass)',
+    );
+  }
+  if (handoffVerification !== undefined) {
+    const eligibility = evaluateHandoffSwitchEligibility(handoffVerification);
+    if (!eligibility.eligible) {
+      throw new Error(
+        `refusing --switch-current: incomplete or failed handoff verification (${eligibility.reasons.join('; ')})`,
+      );
+    }
+  }
+  return Object.freeze({ allowed: true, candidateOnly: false });
+}
+
 export async function packageManualLiveRelease({
   releaseName,
   baseRelease,
@@ -384,6 +420,11 @@ export async function packageManualLiveRelease({
   handoffBlocks = 100,
   handoffEnableServo = true,
 }) {
+  assertCurrentSwitchHandoffEligible({
+    switchCurrent,
+    verifyHandoff,
+    skipLiveBootVerify,
+  });
   assert.equal(process.getuid(), 0, 'package-manual-live-release must run as root');
   assert(
     typeof releaseName === 'string' && /^[a-z0-9][a-z0-9._-]{2,80}$/.test(releaseName),
@@ -865,15 +906,36 @@ export async function packageManualLiveRelease({
       skipLiveBootVerify,
       receiptPath: handoffReceiptPath,
     });
-    assert.equal(
-      handoffVerification.passed,
-      true,
-      `post-seal handoff verification failed for ${targetRelease}; refusing to switch current`,
-    );
+    if (switchCurrent) {
+      assertCurrentSwitchHandoffEligible({
+        switchCurrent: true,
+        verifyHandoff,
+        skipLiveBootVerify,
+        handoffVerification,
+      });
+    } else if (skipLiveBootVerify) {
+      assert.equal(
+        handoffVerification.executedGatesPassed,
+        true,
+        `post-seal candidate verification failed on executed gates for ${targetRelease}`,
+      );
+    } else {
+      assert.equal(
+        handoffVerification.passed,
+        true,
+        `post-seal handoff verification failed for ${targetRelease}; refusing to switch current`,
+      );
+    }
   }
 
   let previousCurrent = existsSync(CURRENT_LINK) ? readlinkSync(CURRENT_LINK) : '';
   if (switchCurrent) {
+    assertCurrentSwitchHandoffEligible({
+      switchCurrent: true,
+      verifyHandoff,
+      skipLiveBootVerify,
+      handoffVerification,
+    });
     if (!existsSync(BACKUP_NOTE)) {
       writeFileSync(
         BACKUP_NOTE,
@@ -916,7 +978,8 @@ export async function packageManualLiveRelease({
     executorCodeHash: PRODUCTION_BOTVM_CODE_HASH,
     ...(handoffVerification
       ? {
-          handoffVerified: true,
+          handoffVerified: Boolean(handoffVerification.eligibleForCurrentSwitch),
+          handoffPartialExecutedPassed: Boolean(handoffVerification.executedGatesPassed),
           handoffReceiptPath,
           handoff: handoffVerification.handoff,
         }
