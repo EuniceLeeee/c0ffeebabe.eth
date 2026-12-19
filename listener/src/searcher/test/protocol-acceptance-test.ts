@@ -209,6 +209,7 @@ import {
 } from "../venues/selector-native-credit-definition.js";
 import { createNodeStrictSourceSimulation } from "../node-strict-source-simulation.js";
 import { resolveVerifiedOfflineOracleTouchFacts } from "../sql-oracle-touch-dependencies.js";
+import { createPinnedRpcTraceCall, runFamilyTouchResolvers } from "../venues/family-touch-resolvers.js";
 import type { AdapterRequest, AdapterRequestResult } from "../venues/adapter-request-program.js";
 import { issueDirectSelectorSourceIdentity, readSelectorSourceIdentity, type SelectorSourceIdentity } from "../venues/selector-source-identity.js";
 
@@ -5120,6 +5121,17 @@ export async function runUnifiedProtocolAcceptance(
                   definitions: bundle.selectorDefinitions,
                 })
               : undefined;
+          // Family-owned offline Touch resolvers (discovered by directory scan, never named here).
+          const familyResolvedTouchesByEdge =
+            options.rpcUrl && /^0x[0-9a-f]{64}$/i.test(bundle.anchorBlockHash)
+              ? await runFamilyTouchResolvers({
+                  edges: bundle.edges,
+                  anchorBlockHash: bundle.anchorBlockHash.toLowerCase(),
+                  traceCall: createPinnedRpcTraceCall(options.rpcUrl, bundle.anchorBlockHash.toLowerCase()),
+                  cacheDir: layout.pricesDir,
+                  log: (m) => console.error(m),
+                })
+              : undefined;
           console.error(
             `[accept/gate4] Extracting 0-RPC Parquet TouchBindings & Rule 4 ground-truth facts for ${bundle.edges.length} edges from ${effectiveParquetStoreUri}...`,
           );
@@ -5140,6 +5152,7 @@ export async function runUnifiedProtocolAcceptance(
             definitions: bundle.selectorDefinitions,
             poolLogScopes: productionPoolLogScopes(),
             ...(verifiedOracleTouchTargetsByEdge ? { verifiedOracleTouchTargetsByEdge } : {}),
+            ...(familyResolvedTouchesByEdge ? { familyResolvedTouchesByEdge } : {}),
           });
           touchBindingsReceipt = {
             path: "tables/touch-bindings/edge-touch-bindings.ndjson.gz",

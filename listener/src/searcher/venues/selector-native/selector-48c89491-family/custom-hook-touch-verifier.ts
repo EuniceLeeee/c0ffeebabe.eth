@@ -62,8 +62,8 @@ function readObservedV4PoolKey(
 
 /**
  * Family-owned (`0x48c89491` Uniswap V4) startup/verification dependency discovery for dedicated
- * custom-curve / aggregator hooks (`BEFORE_SWAP_RETURNS_DELTA`, `fee == 0`, `tickSpacing == 1`,
- * low fan-out `<= maxEdgesPerHook`). Lives inside `selector-48c89491-family/` so central
+ * custom-curve / aggregator hooks (`BEFORE_SWAP_RETURNS_DELTA`, any fee incl. dynamic-fee, any
+ * tickSpacing, low fan-out `<= maxEdgesPerHook`). Lives inside `selector-48c89491-family/` so central
  * `sql-oracle-touch-dependencies.ts` remains 100% protocol-agnostic.
  */
 export async function resolveUniswapV4CustomHookTouchDependencies(input: {
@@ -113,7 +113,8 @@ export async function resolveUniswapV4CustomHookTouchDependencies(input: {
     if (count > maxEdgesPerHook) continue;
     const low14 = Number.parseInt(key.hooks.slice(-4), 16) & 0x3fff;
     if ((low14 & UNISWAP_V4_BEFORE_SWAP_RETURNS_DELTA_BIT) === 0) continue;
-    if (key.fee !== 0 || key.tickSpacing !== 1) continue;
+    // V3 B2: every BEFORE_SWAP_RETURNS_DELTA hook is probed, including dynamic-fee (0x800000) and
+    // non-unit tickSpacing pools; only the per-hook fan-out guard limits coverage.
     const hookData =
       typeof edge.hookData === "string" && /^0x(?:[0-9a-f]{2})*$/i.test(edge.hookData)
         ? edge.hookData.toLowerCase()

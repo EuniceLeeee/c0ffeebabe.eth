@@ -1260,6 +1260,11 @@ const CAPABILITY_SEED_FILES = Object.freeze({
     "searcher/venues/sql-edge-price-log-scopes.ts",
     "searcher/venues/selector-native-definition.ts",
     "searcher/venues/selector-native-credit-definition.ts",
+    // V3 shared owners: family resolver extension point, prefix replay, RPC error classification.
+    // Family-owned resolver files are deliberately NOT global seeds (family-scoped invalidation).
+    "searcher/venues/family-touch-resolvers.ts",
+    "searcher/simulator/prefix-replay.ts",
+    "shared/rpc/execution-error-classifier.ts",
   ]),
   pricing: Object.freeze([
     "searcher/live-sql-pricing-admission.ts",

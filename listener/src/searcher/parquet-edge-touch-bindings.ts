@@ -1763,6 +1763,8 @@ export async function extractParquetTouchBindingsAndFacts(options: {
   readonly poolLogScopes: PoolLogScopes;
   /** Sealed offline `oracleTouch` reachability facts (`edgeKey -> verified oracle target addresses`, 0 RPC in Gate 4). */
   readonly verifiedOracleTouchTargetsByEdge?: ReadonlyMap<string, ReadonlySet<string>>;
+  /** Touches from family-owned offline resolvers (venues/family-touch-resolvers.ts), merged per edge. */
+  readonly familyResolvedTouchesByEdge?: ReadonlyMap<string, readonly SqlExtraPoolTouch[]>;
   readonly extraScopedSingletonAddresses?: Iterable<string>;
   readonly extraAssetScopedAddresses?: Iterable<string>;
   readonly colabConfig?: Partial<ColabRunnerConfig>;
@@ -2240,8 +2242,20 @@ GROUP BY 1, 2;\n`;
       singletonTopicsByAddr,
       familyScope,
     });
-    if (resolved.touches.length > 0) {
-      touchesByEdgeKey.set(edge.candidateInstanceKey, resolved.touches);
+    const familyResolved = options.familyResolvedTouchesByEdge?.get(edge.candidateInstanceKey) ?? [];
+    const mergedTouches: SqlExtraPoolTouch[] = [...resolved.touches];
+    if (familyResolved.length > 0) {
+      const seenMerged = new Set(mergedTouches.map((t) => touchedPoolKey(t.poolAddress.toLowerCase(), t.poolId)));
+      seenMerged.add(touchedPoolKey(edge.poolAddress.toLowerCase(), edge.poolId));
+      for (const t of familyResolved) {
+        const k = touchedPoolKey(t.poolAddress.toLowerCase(), t.poolId);
+        if (seenMerged.has(k)) continue;
+        seenMerged.add(k);
+        mergedTouches.push(t);
+      }
+    }
+    if (mergedTouches.length > 0) {
+      touchesByEdgeKey.set(edge.candidateInstanceKey, Object.freeze(mergedTouches));
     }
     if (resolved.resourceKeys.length > 0) {
       resourceKeysByEdgeKey.set(edge.candidateInstanceKey, resolved.resourceKeys);

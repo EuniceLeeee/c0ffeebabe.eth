@@ -229,3 +229,74 @@ test("V3-4 SERVO collector: a remote that never completes the WS handshake canno
   assert.ok(closed >= 1, "stuck socket must be closed");
   await collector.stop();
 });
+
+test("V3-2 V4 hook verifier is actually invoked through the family resolver extension point", async () => {
+  const { discoverFamilyTouchResolvers, listFamilyTouchResolverFiles, runFamilyTouchResolvers } = await import(
+    "../venues/family-touch-resolvers.js"
+  );
+  const { mkdtempSync, rmSync, readFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  // Discovery is a directory scan: UniV4 is found without central code naming it.
+  assert.ok(listFamilyTouchResolverFiles().some((r) => r.selector === "0x48c89491"));
+  const resolvers = await discoverFamilyTouchResolvers();
+  const v4 = resolvers.find((r) => r.selector === "0x48c89491");
+  assert.ok(v4, "UniV4 family resolver must be discovered");
+
+  const pm = "0x000000000004444c5dc75cb358380d2e3de08a90";
+  const hook = "0x35fa67540000000000000000000000000000e888"; // BEFORE_SWAP_RETURNS_DELTA
+  const underlying = "0x0000000000000000000000000000000000000901";
+  const edge = (id: string, fee: string, tickSpacing: string) => ({
+    candidateInstanceKey: id,
+    selector: "0x48c89491",
+    poolAddress: pm,
+    tokenIn: "0x0000000000000000000000000000000000000801",
+    tokenOut: "0x0000000000000000000000000000000000000802",
+    hookData: "0x",
+    executionParamEvidence: {
+      consensus: "uniform",
+      recipes: [{
+        programKey: "v4",
+        observed: [
+          { key: "descriptor.poolKey.currency0", value: "0x0000000000000000000000000000000000000801" },
+          { key: "descriptor.poolKey.currency1", value: "0x0000000000000000000000000000000000000802" },
+          { key: "descriptor.poolKey.fee", value: fee },
+          { key: "descriptor.poolKey.tickSpacing", value: tickSpacing },
+          { key: "descriptor.poolKey.hooks", value: hook },
+        ],
+      }],
+    },
+  }) as never;
+  let traces = 0;
+  const traceCall = async () => {
+    traces++;
+    return { type: "CALL", calls: [{ type: "CALL", to: underlying, input: "0x128acb08" }] };
+  };
+  const dir = mkdtempSync(join(tmpdir(), "v3-family-resolver-"));
+  try {
+    // Dynamic-fee (0x800000) + tickSpacing 60 hook is covered (previously filtered out).
+    const out = await runFamilyTouchResolvers({
+      edges: [edge("dyn-fee", String(0x800000), "60")],
+      anchorBlockHash: `0x${"aa".repeat(32)}`,
+      traceCall,
+      cacheDir: dir,
+    });
+    assert.ok(traces >= 1, "the verifier must actually trace (not merely be imported)");
+    assert.deepEqual((out.get("dyn-fee") ?? []).map((t) => t.poolAddress).sort(), [hook, underlying].sort());
+    // Cached rerun: zero additional RPC.
+    const before = traces;
+    await runFamilyTouchResolvers({ edges: [edge("dyn-fee", String(0x800000), "60")], anchorBlockHash: `0x${"aa".repeat(32)}`, traceCall, cacheDir: dir });
+    assert.equal(traces, before);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  // The family resolver must call (not just import) the verifier.
+  const src = readFileSync(v4!.file, "utf8");
+  assert.match(src, /resolveUniswapV4CustomHookTouchDependencies\(/);
+  // The formal Gate 4 entry runs the resolvers and feeds the Touch table (Live input).
+  const acceptance = readFileSync(new URL("./protocol-acceptance-test.ts", import.meta.url), "utf8");
+  assert.match(acceptance, /await runFamilyTouchResolvers\(/);
+  assert.match(acceptance, /familyResolvedTouchesByEdge \? \{ familyResolvedTouchesByEdge \}/);
+  const extractor = readFileSync(new URL("../parquet-edge-touch-bindings.ts", import.meta.url), "utf8");
+  assert.match(extractor, /options\.familyResolvedTouchesByEdge\?\.get\(edge\.candidateInstanceKey\)/);
+});

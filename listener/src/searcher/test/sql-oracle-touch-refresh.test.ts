@@ -881,9 +881,10 @@ test("resolveUniswapV4CustomHookTouchDependencies discovers underlying V3 pools 
     },
   });
 
-  // Only the dedicated custom-curve hook (<=16 edges, fee=0, tickSpacing=1, BEFORE_SWAP_RETURNS_DELTA) is traced once for both directions!
-  assert.deepEqual(tracedHooks, [customHook]);
-  assert.deepEqual(seenGas, ["0x100000"]);
+  // Every low-fan-out BEFORE_SWAP_RETURNS_DELTA hook is traced once (incl. non-zero / dynamic fee, any tickSpacing).
+  const nonzeroFeeHook = customHook.replace("e888", "c888");
+  assert.deepEqual([...tracedHooks].sort(), [customHook, nonzeroFeeHook].sort());
+  assert.deepEqual(seenGas, ["0x100000", "0x100000"]);
   assert.equal((seenOverrides[0]?.[pm] as { code?: string } | undefined)?.code, "0x60406000f3");
 
   // Both directions of customHook receive the hook + discovered underlying V3 pools via event-driven call-target/log-emitter touches
@@ -898,8 +899,9 @@ test("resolveUniswapV4CustomHookTouchDependencies discovers underlying V3 pools 
       assert.deepEqual(t.activity?.on, ["call-target", "log-emitter"]);
     }
   }
-  // Giant singleton hook (>16 edges), standard hook, and non-zero fee hook produce 0 bindings (no fan-out!)
+  // Giant singleton hook (>16 edges) and standard hook produce 0 bindings (no fan-out!); the
+  // non-zero-fee return-delta hook is now covered.
   assert.equal(resolved.has("standard-hook"), false);
-  assert.equal(resolved.has("nonzero-fee"), false);
+  assert.ok(resolved.has("nonzero-fee"));
   assert.equal(resolved.has("singleton-0"), false);
 });
