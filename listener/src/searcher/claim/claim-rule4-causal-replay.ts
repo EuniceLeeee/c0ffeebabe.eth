@@ -1,3 +1,4 @@
+import { buildPrefixReplayBlockOverrides } from "../simulator/prefix-replay.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -9,6 +10,7 @@ import type { CanonicalSource } from "../venues/adapter-request-program.js";
 import type { CanonicalValue } from "../venues/canonical-value.js";
 import {
   classifyRule43SliceOutcome,
+  classifyRule43UnscoredPairs,
   formatRule43SkipCounts,
   primaryRule43SkipReason,
   type ExternalContractLogFact,
@@ -262,7 +264,7 @@ export async function runClaimRule43CausalPrecisionGate(input: {
       }
       const score = scoreClaimRule43CausalOutcomes(probeRes.pre, probeRes.post, minChangeRatio);
       if (score.evaluated === 0 || score.changeRatio === null || score.passed === null) {
-        incSkip("unquotable");
+        incSkip(classifyRule43UnscoredPairs(probeRes.pre, probeRes.post));
         continue;
       }
       validTxCount += 1;
@@ -653,25 +655,15 @@ export function createJsonRpcClaimRule43Probers(input: {
     const txKCall = claimBlockTxToSimCall(rawTxs[k]!, baseFeeHex);
     const prefixPost = [...prefixPre, txKCall];
 
-    const baseLimit = typeof blk.gasLimit === "string" ? BigInt(blk.gasLimit) : 36_000_000n;
-    let prefixGasSum = 0n;
-    for (const c of prefixPost) prefixGasSum += BigInt(String(c.gas ?? "0x1000000"));
-    const neededGas = prefixGasSum + BigInt(readCalls.length) * 300_000n + 20_000_000n;
-    const effectiveGasLimit = neededGas > baseLimit ? neededGas : baseLimit;
-    const feeRec =
-      typeof blk.miner === "string" &&
-      /^0x[0-9a-f]{40}$/i.test(blk.miner) &&
-      !/^0x0{40}$/i.test(blk.miner)
-        ? blk.miner.toLowerCase()
-        : undefined;
-
-    const lockedBlockOverrides = {
-      number: `0x${blockNumber.toString(16)}`,
-      time: `0x${blockTs.toString(16)}`,
-      baseFeePerGas: baseFeeHex,
-      gasLimit: `0x${effectiveGasLimit.toString(16)}`,
-      ...(feeRec ? { feeRecipient: feeRec } : {}),
-    };
+    const lockedBlockOverrides = buildPrefixReplayBlockOverrides({
+      blockNumber,
+      blockTimestamp: blockTs,
+      baseFeePerGasHex: baseFeeHex,
+      blockGasLimitHex: typeof blk.gasLimit === "string" ? blk.gasLimit : undefined,
+      feeRecipient: typeof blk.miner === "string" ? blk.miner : undefined,
+      prefixCalls: prefixPost,
+      extraCallGas: BigInt(readCalls.length) * 300_000n,
+    });
 
     const runSim = (calls: readonly Record<string, unknown>[]) =>
       rpcSend("eth_simulateV1", [

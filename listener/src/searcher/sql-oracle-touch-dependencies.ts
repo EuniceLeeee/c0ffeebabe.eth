@@ -1,3 +1,4 @@
+import { isRethEvmHaltError } from "../shared/rpc/execution-error-classifier.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -77,12 +78,7 @@ export function isEvmExecutionRevertError(err: unknown): boolean {
   if (e.evmRevert === true) return true;
   if (code === "CALL_EXCEPTION") return true;
   if (rpcCode === 3) return true;
-  if (
-    (rpcCode === -32000 || rpcCode === -32003 || rpcCode === -32015) &&
-    /^evm error:\s+[a-z][a-z0-9_]*$/.test(msg.trim())
-  ) {
-    return true;
-  }
+  if (isRethEvmHaltError({ code: rpcCode, message: msg })) return true;
   return (
     msg.includes("execution reverted") ||
     msg.includes("vm execution error") ||

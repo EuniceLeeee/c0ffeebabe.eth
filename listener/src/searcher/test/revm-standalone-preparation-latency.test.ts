@@ -198,7 +198,7 @@ test("funding failure remains redacted, waits for the header and does not poison
   });
   const first = f.invoke().finally(() => { returned = true; });
   const rejected = assert.rejects(first, (error: unknown) => {
-    assert(error instanceof RevmStrictError); assert.equal(error.message, "strict simulation transport failed");
+    assert(error instanceof RevmStrictError); assert.match(error.message, /^strict simulation transport failed \[[a-z-]+\]$/);
     assert.equal((error as Error & { code?: string }).code, undefined); return true;
   });
   try {

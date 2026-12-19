@@ -1,5 +1,7 @@
 import {
   executionBoundaryViolations,
+  sharedCapabilityOwnerViolations,
+  startupRevertFilterOwnerViolations,
   touchedDiskReadViolations,
   walkCentralTouchTransitiveViolations,
 } from "./execution-boundary.js";
@@ -679,6 +681,18 @@ function checkAuthoringAndClaimBypassBoundary(failures: string[]): void {
   }
 }
 
+function checkStartupRevertFilterSingleOwner(failures: string[]): void {
+  const repoRoot = resolve("..");
+  const files = [...walkSourceFiles(SEARCHER_ROOT), ...walkSourceFiles(SCRIPTS_ROOT)]
+    .filter((f) => /\.(?:ts|mts|mjs|js)$/.test(f))
+    .map((f) => ({ relFromRepo: relative(repoRoot, f).split("\\").join("/"), text: readFileSync(f, "utf8") }));
+  failures.push(...startupRevertFilterOwnerViolations(files));
+  const listenerFiles = walkSourceFiles(LISTENER_SRC_ROOT)
+    .filter((f) => /\.(?:ts|mts|mjs|js)$/.test(f))
+    .map((f) => ({ relFromRepo: relative(repoRoot, f).split("\\").join("/"), text: readFileSync(f, "utf8") }));
+  failures.push(...sharedCapabilityOwnerViolations(listenerFiles));
+}
+
 function main(): void {
   assertVictimFixturesAreNotArbs();
   const failures: string[] = [];
@@ -690,6 +704,7 @@ function main(): void {
   checkProjectWideBigQueryBanGate(failures);
   checkLegacyBackrunRemovalBoundary(failures);
   checkAuthoringAndClaimBypassBoundary(failures);
+  checkStartupRevertFilterSingleOwner(failures);
 
   // Swap L0 pricing-kernel isolation: no file hashed into liveContinuationFiles()
   // may import Claim runtime, Claim venue, or Claim table modules.

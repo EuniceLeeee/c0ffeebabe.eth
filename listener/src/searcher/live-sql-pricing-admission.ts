@@ -24,6 +24,7 @@ import { NATIVE_ETH_ENTRY_TOKEN, resolveEffectiveInputPathHops } from "./effecti
 import type { TokenEdge } from "./planner/token-graph.js";
 import type { RethTransportScheduler } from "./reth-transport-scheduler.js";
 import {
+  PRODUCTION_STARTUP_REVERT_FILTER,
   resolveHostSelectorScope,
   type HostSelectorAdmissionMode,
   type HostSelectorScopeDescriptor,
@@ -42,7 +43,7 @@ import { selectExecutionPrograms } from "./venues/selector-program-role.js";
 
 export const LIVE_WETH_ADDRESS = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
 export const LIVE_SQL_MAX_INPUT_PATH_HOPS = 4;
-export const LIVE_STARTUP_REVERT_FILTER_DEFAULT = true;
+export const LIVE_STARTUP_REVERT_FILTER_DEFAULT: boolean = PRODUCTION_STARTUP_REVERT_FILTER === "1";
 export const LIVE_STARTUP_PREFLIGHT_CONCURRENCY = 512;
 export const LIVE_EFFECTIVE_MID_CONCURRENCY = 1024;
 export const LIVE_PRICE_TRANSPORT_CAPACITY = 44;

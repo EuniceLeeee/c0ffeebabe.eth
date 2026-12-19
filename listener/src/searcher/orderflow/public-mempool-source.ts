@@ -1,3 +1,4 @@
+import { armPreOpenHandshakeTimeout } from "./ws-handshake-timeout.js";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -1351,7 +1352,26 @@ export class PublicMempoolWsCollector implements BackrunCollector {
       }
     };
 
+    const clearHandshakeTimeout = armPreOpenHandshakeTimeout({
+      ws,
+      isCurrent: () => this.ws === ws,
+      timeoutMs: this.opts.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS,
+      onTimeout: () => {
+        if (rejectInitial) {
+          const rej = rejectInitial;
+          rejectInitial = undefined;
+          rej(new Error("Public mempool WS handshake timeout"));
+        }
+        try {
+          ws.close();
+        } catch {
+          // Ignore: close/reconnect path handles teardown.
+        }
+      },
+    });
+
     ws.addEventListener("open", () => {
+      clearHandshakeTimeout();
       this.attempt = 0;
       const runSub = async (): Promise<{ subId: string; mode: PublicMempoolActiveSubscriptionMode }> => {
         if (this.subscribeFullTx) {
@@ -1457,6 +1477,7 @@ export class PublicMempoolWsCollector implements BackrunCollector {
     });
 
     ws.addEventListener("close", (evt) => {
+      clearHandshakeTimeout();
       if (this.ws === ws) this.ws = null;
       this.subscriptionId = null;
       this.failAllPendingRpc(new Error(`Public mempool WS closed code=${evt.code}`));

@@ -4,6 +4,7 @@ import { ethers } from "ethers";
 import { resolveProfitMode } from "../../shared/profit-mode.js";
 import {
   activateOrderflowListeners,
+  startCatchupProgressHeartbeat,
   assertStartupBoundedLivePermit,
   prepareSynchronizedVictimRuntime,
 } from "./orderflow-listener-lifecycle.js";
@@ -186,6 +187,7 @@ export async function startMevBlockerBackrunTrigger(input: {
 
   const ownsVictimRuntime = !input.ensureBackrunRuntime;
   let initialHead;
+  const stopCatchupProgress = startCatchupProgressHeartbeat({ log, mode: "mev-blocker" });
   try {
     const synced = await prepareSynchronizedVictimRuntime({
       runtime: input.runtime,
@@ -239,6 +241,8 @@ export async function startMevBlockerBackrunTrigger(input: {
       await victimRuntime?.shutdown().catch(() => {});
     }
     throw err;
+  } finally {
+    stopCatchupProgress();
   }
 
   const outcomeCounts = new Map<BackrunEvaluationOutcome, number>();
@@ -309,9 +313,12 @@ export async function startMevBlockerBackrunTrigger(input: {
   }, 500);
   headTimer.unref?.();
 
+  let listenersActive = false;
   const metrics = (): Record<string, unknown> => {
     const sorted = [...evalMs].sort((a, b) => a - b);
     return {
+      mode: "mev-blocker",
+      phase: listenersActive ? "active" : "starting-listeners",
       head: victimRuntime?.currentHead()?.number ?? null,
       overlayBlock: victimRuntime?.graph.currentSourceBlock ?? null,
       quoted: victimRuntime?.graph.quotedEdgeCount ?? 0,
@@ -376,6 +383,8 @@ export async function startMevBlockerBackrunTrigger(input: {
     },
     onCleanupResources: cleanupLocalResources,
   });
+  listenersActive = true;
+  log(`metrics ${JSON.stringify(metrics())}`);
   unsubscribeOrderflowHead = orderflowJournal
     ? input.runtime.onPricingPublished((snap) => {
         if (!snap.effectiveMids?.complete) return;

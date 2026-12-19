@@ -981,6 +981,41 @@ export const PRODUCTION_EXECUTION_SETTINGS = Object.freeze({
 });
 
 /**
+ * Single owner of the startup target-revert filter default. The real Live launcher
+ * (bounded-live-launcher.mjs makeRunConfig), sealed release settings, unified acceptance,
+ * historical replay and blockscan-at-block CLI all read this value; no other file may
+ * declare its own literal default (enforced by test/boundary.ts).
+ */
+export const PRODUCTION_STARTUP_REVERT_FILTER = "1";
+
+/**
+ * Centralised purpose exemptions for the startup target-revert filter. Live and unified
+ * acceptance are never exempt (they always use PRODUCTION_STARTUP_REVERT_FILTER); callers
+ * pass a purpose instead of a literal.
+ */
+export const STARTUP_REVERT_FILTER_PURPOSE_EXEMPTIONS = Object.freeze({
+  replay: Object.freeze({
+    value: "0",
+    rationale:
+      "historical replay starts from a pinned snapshot without a fresh startup preflight; reproduce a specific run through its manifest config instead",
+  }),
+  "single-block-diagnostic": Object.freeze({
+    value: "0",
+    rationale: "blockscan-at-block only filters against an existing-baseline benchmark",
+  }),
+});
+
+/** @param {"live" | "acceptance" | "replay" | "single-block-diagnostic"} purpose */
+export function resolveStartupRevertFilterDefault(purpose) {
+  const exemption = Object.hasOwn(STARTUP_REVERT_FILTER_PURPOSE_EXEMPTIONS, purpose)
+    ? STARTUP_REVERT_FILTER_PURPOSE_EXEMPTIONS[purpose]
+    : undefined;
+  if (exemption) return exemption.value;
+  assert(purpose === "live" || purpose === "acceptance", `unknown startup revert filter purpose: ${purpose}`);
+  return PRODUCTION_STARTUP_REVERT_FILTER;
+}
+
+/**
  * Single canonical BlockScan & StartupBatchProbe pipeline configuration shared across:
  *   1. Sealed live startup releases (/opt/mev-cloud/manual-live/current/sql-live-policy.mjs)
  *   2. Unified acceptance dry-run supervisor (scripts/unified-acceptance-dryrun.mjs)
@@ -1021,7 +1056,7 @@ export const PRODUCTION_STARTUP_PIPELINE_SETTINGS = Object.freeze({
   SEARCHER_BLOCKSCAN_ALLOW_REPEATED_POOLS_ENABLED: "0",
   SEARCHER_BLOCKSCAN_ALLOW_REPEATED_TOKENS_ENABLED: "0",
   SEARCHER_BLOCKSCAN_ALLOW_PROTOCOL_REPEATS_ENABLED: "1",
-  SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER: "1",
+  SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER: PRODUCTION_STARTUP_REVERT_FILTER,
   SEARCHER_BLOCKSCAN_POOL_REVERT_FILTER: "1",
   SEARCHER_EFFECTIVE_FAILURE_DISABLE_MODE: "startup-only",
   SEARCHER_RPC_THROTTLE_RETRIES_AT_ONE: "20",
@@ -1053,7 +1088,6 @@ export function buildSealedLiveSettings(overrides = {}) {
     SEARCHER_SUBMIT: "1",
     SEARCHER_BLOCKSCAN_SUBMIT: "1",
     SEARCHER_DRY_RUN_BOTVM_CODE_OVERRIDE: "0",
-    SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER: "0",
     MEV_LIVE_MAX_WALLET_ETH: PRODUCTION_MAX_WALLET_ETH,
     SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED: "1",
     ...overrides,
@@ -1490,7 +1524,7 @@ export function applyReplayStartupEnvFromPackage({
     profitMode,
     wethInput,
     overrides: {
-      SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER: startupRevertFilter ?? "0",
+      SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER: startupRevertFilter ?? resolveStartupRevertFilterDefault("replay"),
       ...prefixConcurrencyOverrides,
       ...replayOfflineBudgetDefaults,
     },
@@ -2010,7 +2044,7 @@ export function resolvePreferredStartupPackageBinding({
               familyEnv,
               activeFamilyCount,
               startupRevertFilter:
-                manifest.config.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER ?? "1",
+                manifest.config.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER ?? PRODUCTION_STARTUP_REVERT_FILTER,
               discoveryToBlock:
                 Number.isSafeInteger(disc) && disc > 0
                   ? disc

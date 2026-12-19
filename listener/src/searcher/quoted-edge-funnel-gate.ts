@@ -1,3 +1,4 @@
+import { buildPrefixReplayBlockOverrides, PREFIX_REPLAY_DEFAULT_CALL_GAS } from "./simulator/prefix-replay.js";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -2422,17 +2423,20 @@ export async function createRpcOnChainClassifier(config: {
                 }
                 const blkGasLim =
                   typeof fullBlk?.gasLimit === "string" ? BigInt(fullBlk.gasLimit) : preGasLim > 0n ? preGasLim : 36_000_000n;
+                // Shared prefix-replay overrides: budget covers the declared gas limits of the
+                // replayed prefix plus trailing probe calls (previously block limit + 20M only).
                 const intraOverrides: Record<string, unknown> = {
-                  number: typeof fullBlk?.number === "string" ? fullBlk.number : topOverrides.number,
-                  time: typeof fullBlk?.timestamp === "string" ? fullBlk.timestamp : topOverrides.time,
-                  gasLimit: `0x${(blkGasLim + 20_000_000n).toString(16)}`,
-                  baseFeePerGas: typeof fullBlk?.baseFeePerGas === "string" ? fullBlk.baseFeePerGas : topOverrides.baseFeePerGas,
-                  ...(typeof fullBlk?.miner === "string" && /^0x[0-9a-fA-F]{40}$/.test(fullBlk.miner)
-                    ? { feeRecipient: fullBlk.miner.toLowerCase() }
-                    : {}),
-                  ...(typeof fullBlk?.mixHash === "string" && /^0x[0-9a-fA-F]{64}$/.test(fullBlk.mixHash)
-                    ? { prevRandao: fullBlk.mixHash.toLowerCase() }
-                    : {}),
+                  ...buildPrefixReplayBlockOverrides({
+                    blockNumber: typeof fullBlk?.number === "string" ? fullBlk.number : topOverrides.number,
+                    blockTimestamp: typeof fullBlk?.timestamp === "string" ? fullBlk.timestamp : topOverrides.time,
+                    baseFeePerGasHex:
+                      typeof fullBlk?.baseFeePerGas === "string" ? fullBlk.baseFeePerGas : topOverrides.baseFeePerGas,
+                    blockGasLimitHex: `0x${blkGasLim.toString(16)}`,
+                    feeRecipient: typeof fullBlk?.miner === "string" ? fullBlk.miner : undefined,
+                    prevRandao: typeof fullBlk?.mixHash === "string" ? fullBlk.mixHash : undefined,
+                    prefixCalls,
+                    extraCallGas: 4n * PREFIX_REPLAY_DEFAULT_CALL_GAS,
+                  }),
                 };
                 const makePrefixSim = (prefixLen: number): HistSimFn => async (trailingCalls, stateOverrides) => {
                   const slice = prefixCalls.slice(0, prefixLen);

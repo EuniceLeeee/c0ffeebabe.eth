@@ -10,6 +10,7 @@ import type { BuilderEvidenceSink } from "../../shared/builder-observations.js";
 import { resolveProfitMode } from "../../shared/profit-mode.js";
 import {
   activateOrderflowListeners,
+  startCatchupProgressHeartbeat,
   assertStartupBoundedLivePermit,
   prepareSynchronizedVictimRuntime,
   type ManagedOrderflowListener,
@@ -1044,6 +1045,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
 
   const ownsVictimRuntime = !input.ensureBackrunRuntime;
   let initialHead;
+  const stopCatchupProgress = startCatchupProgressHeartbeat({ log, mode: triggerConfig.mode });
   try {
     const synced = await prepareSynchronizedVictimRuntime({
       runtime: input.runtime,
@@ -1091,6 +1093,8 @@ export async function startPublicMempoolBackrunTrigger(input: {
       await victimRuntime?.shutdown().catch(() => {});
     }
     throw err;
+  } finally {
+    stopCatchupProgress();
   }
 
   const publicQuotes = publicBuilderOptions
@@ -1381,10 +1385,13 @@ export async function startPublicMempoolBackrunTrigger(input: {
   }, 500);
   headTimer.unref?.();
 
+  let listenersActive = false;
   const metrics = (): Record<string, unknown> => {
     const sorted = [...evalMs].sort((a, b) => a - b);
     return {
       mode: triggerConfig.mode,
+      // "active" only after every enabled orderflow listener started (activateOrderflowListeners resolved).
+      phase: listenersActive ? "active" : "starting-listeners",
       head: victimRuntime?.currentHead()?.number ?? null,
       overlayBlock: victimRuntime?.graph.currentSourceBlock ?? null,
       quoted: victimRuntime?.graph.quotedEdgeCount ?? 0,
@@ -1643,6 +1650,8 @@ export async function startPublicMempoolBackrunTrigger(input: {
     },
     onCleanupResources: cleanupLocalResources,
   });
+  listenersActive = true;
+  log(`metrics ${JSON.stringify(metrics())}`);
 
   unsubscribeOrderflowHead = orderflowJournal
     ? input.runtime.onPricingPublished((snap) => {

@@ -595,6 +595,57 @@ test("Orthogonal Claim Gates 1-4: bytecode cluster revocation drops Gate 2, zero
   assert.ok(failedClusterWitness, "failed cluster must record its witness txHash");
   assert.equal(g3FailedCluster.programResults[0]!.witnessTxHash, failedClusterWitness);
 
+  // V3-3 counterexamples: infrastructure failures must never revoke a cluster.
+  // (a) First witness hits the simulator block gas limit, the next witness replays fine -> cluster passes.
+  const infraOnceSeen = new Set<string>();
+  const g3InfraThenOk = await evaluateClaimGate3({
+    selector: SKIM_SEL,
+    instances,
+    gate2: g2,
+    claimPlugin,
+    programs,
+    replay: async ({ binding }) => {
+      if (brokenTargets.has(binding.target) && infraOnceSeen.size === 0) {
+        infraOnceSeen.add(binding.target);
+        throw new Error("Block gas limit exceeded");
+      }
+      return { ok: true, mode: "5B", naturalSurplus: 500n, actualClaimed: 500n };
+    },
+  });
+  assert.equal(infraOnceSeen.size, 1, "the infra failure path must be exercised");
+  assert.equal(g3InfraThenOk.revokedInstanceKeys.length, 0, "an infra failure on witness #1 must not revoke the cluster");
+  assert.equal(g3InfraThenOk.passed, true, "witness #2 succeeding must pass the cluster");
+  // (b) Every witness fails on infrastructure -> INCONCLUSIVE, instances kept, family blocked.
+  const g3AllInfra = await evaluateClaimGate3({
+    selector: SKIM_SEL,
+    instances,
+    gate2: g2,
+    claimPlugin,
+    programs,
+    replay: async ({ binding }) => {
+      if (brokenTargets.has(binding.target)) throw new Error("HTTP 429: Monthly capacity limit exceeded");
+      return { ok: true, mode: "5B", naturalSurplus: 500n, actualClaimed: 500n };
+    },
+  });
+  assert.equal(g3AllInfra.passed, false);
+  assert.equal(g3AllInfra.revokedInstanceKeys.length, 0, "all-infra cluster must be INCONCLUSIVE, not revoked");
+  assert.ok(g3AllInfra.clusters.some((c) => c.inconclusive === true));
+  assert.ok(g3AllInfra.failureReasons.some((r) => r.includes("Gate 3 INCONCLUSIVE")));
+  assert.ok(!g3AllInfra.failureReasons.some((r) => r.includes("Gate 2+3 linked FAIL")));
+  // (c) A non-infrastructure throw is still a protocol verdict -> revoke as before.
+  const g3ProtocolThrow = await evaluateClaimGate3({
+    selector: SKIM_SEL,
+    instances,
+    gate2: g2,
+    claimPlugin,
+    programs,
+    replay: async ({ binding }) => {
+      if (brokenTargets.has(binding.target)) throw new Error("claim conservation mismatch: actualClaimed 0");
+      return { ok: true, mode: "5B", naturalSurplus: 500n, actualClaimed: 500n };
+    },
+  });
+  assert.equal(g3ProtocolThrow.revokedInstanceKeys.length, 2, "protocol-level throw must still revoke the failed cluster");
+
   // Full 4-gate PASS when all clusters pass + Gate 4 precursor fixture on Block 26591514 tx 244 eETH LiquidityPool!
   const preDeps = new Map([
     [
@@ -1209,8 +1260,8 @@ test("Claim Gate 4: Aave V3 asset-scoped extraction + Rule 4.2 unscoped rejectio
         post: [{ kind: "unprobeable" }, { kind: "unprobeable" }],
       }),
     });
-    assert.equal(claimDiagUnquotable[0]!.primarySkipReason, "unquotable");
-    assert.equal(claimDiagUnquotable[0]!.skipCounts?.unquotable, 1);
+    assert.equal(claimDiagUnquotable[0]!.primarySkipReason, "unprobeable");
+    assert.equal(claimDiagUnquotable[0]!.skipCounts?.unprobeable, 1);
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }

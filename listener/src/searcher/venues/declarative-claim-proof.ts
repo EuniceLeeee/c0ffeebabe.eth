@@ -445,6 +445,8 @@ export interface VerifyEthSimulateV1ClaimProofInput {
     readonly number: string;
     readonly time: string;
     readonly baseFeePerGas?: string;
+    readonly gasLimit?: string;
+    readonly feeRecipient?: string;
   };
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;

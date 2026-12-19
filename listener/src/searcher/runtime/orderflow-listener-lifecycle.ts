@@ -464,3 +464,26 @@ export async function activateOrderflowListeners(input: {
   }
   return { stopListeners };
 }
+
+/**
+ * Startup progress heartbeat shared by backrun triggers. Emitted while the victim runtime is still
+ * catching up (before any orderflow listener is started) so supervisors can tell "still working"
+ * from "hung". It is deliberately a `progress` line, never a `metrics` line: readiness checks must
+ * require the post-activation `metrics {"phase":"active"}` evidence instead.
+ */
+export function startCatchupProgressHeartbeat(input: {
+  readonly log: (msg: string) => void;
+  readonly mode: string;
+  readonly intervalMs?: number;
+  readonly now?: () => number;
+}): () => void {
+  const now = input.now ?? Date.now;
+  const startedAt = now();
+  const emit = (): void =>
+    input.log(`progress ${JSON.stringify({ mode: input.mode, phase: "waiting-for-catchup", elapsedMs: now() - startedAt })}`);
+  emit();
+  const timer = setInterval(emit, input.intervalMs ?? 15_000);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+

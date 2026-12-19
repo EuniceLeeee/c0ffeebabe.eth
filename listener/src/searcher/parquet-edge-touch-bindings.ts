@@ -42,6 +42,7 @@ import type { SelectorNativeExecutionDefinition } from "./venues/selector-native
 import {
   computeTouchedEngineFingerprint,
   familyTouchedScopeForSelector,
+  productionFamilyTouchedScopesBySelector,
   productionLogScopeRegistry,
   productionPoolLogScopes,
   type CompiledFamilyTouchedScope,
@@ -214,6 +215,22 @@ export interface EdgeGroundTruthRefreshFact {
   readonly dependencies: readonly GroundTruthExternalDependency[];
   readonly silentExternalTargets: readonly string[];
   readonly unresolvedSingletonTargets: readonly string[];
+  /**
+   * Known shared scoped singletons / asset vaults (declared by another family's touched.json)
+   * that this edge depends on while its own family does NOT declare them. Strict per-family
+   * Touch (V3 B1): never borrowed, always reported as Rule 4.2 and quarantined.
+   */
+  readonly undeclaredSharedScopeTargets?: readonly string[];
+}
+
+/** Families whose own touched.json declares `addr` as a scoped singleton / asset vault (hint only). */
+export function familiesDeclaringScopedContract(addr: string): string[] {
+  const low = addr.toLowerCase();
+  const out: string[] = [];
+  for (const [sel, scope] of productionFamilyTouchedScopesBySelector()) {
+    if (scope.knownScopedSingletons.has(low) || scope.knownAssetScopedPools.has(low)) out.push(sel);
+  }
+  return out.sort();
 }
 
 export interface TouchBindingsTableHeader {
@@ -710,6 +727,29 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
     familyScope && input.poolLogScopes === prodScopes
       ? familyScope.poolLogScopes
       : input.poolLogScopes;
+  // V3 B1 strict per-family Touch: a contract counts as a scoped singleton / asset vault for this
+  // edge only if this edge's own family declares it (or it is an edge-derived / extra scope that no
+  // family's touched.json owns). A registry-declared shared scope the family does not declare is
+  // never borrowed: it is reported as undeclared (Rule 4.2) instead of silently mis-decoded.
+  const sharedRegistry = productionLogScopeRegistry();
+  // Only when this edge decodes with its own family scopes (production run); callers that inject
+  // custom PoolLogScopes keep the caller-derived sets.
+  const useFamilySets = familyScope !== null && activePoolLogScopes === familyScope.poolLogScopes;
+  const familyScopedSingleton = (t: string): boolean =>
+    familyScope && useFamilySets
+      ? familyScope.knownScopedSingletons.has(t) ||
+        (input.scopedSingletonAddresses.has(t) && !sharedRegistry.knownScopedSingletons.has(t))
+      : input.scopedSingletonAddresses.has(t);
+  const familyAssetScoped = (t: string): boolean =>
+    familyScope && useFamilySets
+      ? familyScope.knownAssetScopedPools.has(t) ||
+        (input.assetScopedAddresses.has(t) && !sharedRegistry.knownAssetScopedPools.has(t))
+      : input.assetScopedAddresses.has(t);
+  const undeclaredSharedScope = (t: string): boolean =>
+    useFamilySets &&
+    ((input.scopedSingletonAddresses.has(t) && !familyScopedSingleton(t)) ||
+      (input.assetScopedAddresses.has(t) && !familyAssetScoped(t)));
+  const undeclaredSharedScopeTargets = new Set<string>();
   const primary = subtrees[0] ?? null;
 
   const callsByTarget = new Map<
@@ -838,8 +878,14 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
   for (const [target, info] of [...callsByTarget.entries()].sort(([a], [b]) => a.localeCompare(b))) {
     const kind: "call" | "staticcall" = info.hasCall ? "call" : "staticcall";
 
+    // Shared scope declared only by other families: report, never borrow (V3 B1).
+    if (undeclaredSharedScope(target)) {
+      undeclaredSharedScopeTargets.add(target);
+      continue;
+    }
+
     // Branch 1: Registered poolId-scoped Singleton Vault
-    if (input.scopedSingletonAddresses.has(target)) {
+    if (familyScopedSingleton(target)) {
       const candidateIds = new Set<string>();
       for (const c of info.calls) {
         for (const id of extractCandidatePoolIdsFromCalldata(edge, c, familyScope)) {
@@ -982,7 +1028,7 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
     }
 
     // Branch 2: Registered asset-scoped Shared Pool
-    if (input.assetScopedAddresses.has(target) && activePoolLogScopes.readAssets) {
+    if (familyAssetScoped(target) && activePoolLogScopes.readAssets) {
       const candidateAssets = extractCandidateAssetsFromCalldata(edge, info.calls, [...allSettledTokens]);
       const targetLogs = allSubtreeLogs.filter((l) => l.address === target);
       const matchedAssets = new Set<string>();
@@ -1085,7 +1131,11 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
           input.verifiedOracleTouchTargets?.has(target);
         if (selfEmits && !hasSilentOracleWrites) continue;
         const resolveScopedCoEmitterPid = (w: string): string | null => {
-          if (!input.scopedSingletonAddresses.has(w)) return null;
+          if (undeclaredSharedScope(w)) {
+            undeclaredSharedScopeTargets.add(w);
+            return null;
+          }
+          if (!familyScopedSingleton(w)) return null;
           if (scopeFallbackRegistry.keccakIdSingletons.has(w) && edge.poolId !== null) {
             const canon = canonicalPhysicalPoolId(edge.poolId);
             if (canon && /^0x[0-9a-f]{64}$/i.test(canon) && !/^0x0{64}$/i.test(canon) && !/^0x0{56}[0-9a-f]{8}$/i.test(canon)) {
@@ -1429,6 +1479,9 @@ export function resolveEdgeGroundTruthFromSubtrees(input: {
       dependencies: Object.freeze(dependencies),
       silentExternalTargets: Object.freeze(silentExternalTargets),
       unresolvedSingletonTargets: Object.freeze(unresolvedSingletonTargets),
+      ...(undeclaredSharedScopeTargets.size > 0
+        ? { undeclaredSharedScopeTargets: Object.freeze([...undeclaredSharedScopeTargets].sort()) }
+        : {}),
     }),
   };
 }
@@ -2195,7 +2248,8 @@ GROUP BY 1, 2;\n`;
     }
     if (
       resolved.fact.silentExternalTargets.length > 0 ||
-      resolved.fact.unresolvedSingletonTargets.length > 0
+      resolved.fact.unresolvedSingletonTargets.length > 0 ||
+      (resolved.fact.undeclaredSharedScopeTargets?.length ?? 0) > 0
     ) {
       quarantinedEdgeKeys.add(edge.candidateInstanceKey);
     }
@@ -2691,10 +2745,28 @@ export type Rule43SkipCategory =
   | "compile_failed"
   | "funding_failed"
   | "sim_failed"
-  | "unquotable"
+  /** Every pre/post pair had an unprobeable side (gas guard, decode failure, pool absent at B-1). */
+  | "unprobeable"
+  /** At least one pair reverted both before and after tx_k (size / liquidity mismatch at that block). */
+  | "both_reverted"
   | "quota_exhausted";
 
 export type Rule43SkipCounts = Readonly<Partial<Record<Rule43SkipCategory, number>>>;
+
+/**
+ * Diagnose why a probed tx produced zero scorable pairs (score.evaluated === 0). Diagnostics only:
+ * scoring and thresholds are unchanged.
+ */
+export function classifyRule43UnscoredPairs(
+  pre: readonly { readonly kind: string }[],
+  post: readonly { readonly kind: string }[],
+): "unprobeable" | "both_reverted" {
+  const n = Math.min(pre.length, post.length);
+  for (let i = 0; i < n; i++) {
+    if (pre[i]!.kind === "revert" && post[i]!.kind === "revert") return "both_reverted";
+  }
+  return "unprobeable";
+}
 
 export function formatRule43SkipCounts(skipCounts?: Rule43SkipCounts): string {
   if (!skipCounts) return "";
@@ -2706,7 +2778,8 @@ export function formatRule43SkipCounts(skipCounts?: Rule43SkipCounts): string {
     "compile_failed",
     "funding_failed",
     "sim_failed",
-    "unquotable",
+    "unprobeable",
+    "both_reverted",
     "fetch_failed",
     "quota_exhausted",
   ];
@@ -3127,7 +3200,8 @@ export function evaluateRule4RefreshCompleteness(input: {
     // Rule 4.2: Zero silent untrackable external state & zero unresolved singleton poolIds.
     // Individual edges with untrackable external state are quarantined (`q: true` in `edge-touch-bindings.ndjson.gz`
     // and excluded from live runtime); if <85% of a family's quoted edges are trackable, the entire family fails Rule 4.2.
-    if (fact.silentExternalTargets.length > 0 || fact.unresolvedSingletonTargets.length > 0) {
+    const undeclaredShared = fact.undeclaredSharedScopeTargets ?? [];
+    if (fact.silentExternalTargets.length > 0 || fact.unresolvedSingletonTargets.length > 0 || undeclaredShared.length > 0) {
       let q = quarantinedReasonsBySelector.get(sel);
       if (!q) {
         q = { count: 0, samples: [], edgeIds: [] };
@@ -3143,6 +3217,17 @@ export function evaluateRule4RefreshCompleteness(input: {
       if (fact.unresolvedSingletonTargets.length > 0 && q.samples.length < 4) {
         q.samples.push(
           `Rule 4.2 FAIL: unable to attribute exact poolId on singleton vault(s) ${fact.unresolvedSingletonTargets.join(", ")} for pool ${e.poolAddress}`,
+        );
+      }
+      if (undeclaredShared.length > 0 && q.samples.length < 4) {
+        const hints = undeclaredShared
+          .map((a) => {
+            const declarers = familiesDeclaringScopedContract(a).filter((d) => d !== sel).slice(0, 3);
+            return declarers.length > 0 ? `${a} (declared in ${declarers.map((d) => `selector-${d.slice(2)}-family`).join(", ")})` : a;
+          })
+          .join("; ");
+        q.samples.push(
+          `Rule 4.2 FAIL: shared scoped contract(s) ${hints} used by pool ${e.poolAddress} are not declared in selector-${sel.slice(2)}-family/touched.json`,
         );
       }
       continue;

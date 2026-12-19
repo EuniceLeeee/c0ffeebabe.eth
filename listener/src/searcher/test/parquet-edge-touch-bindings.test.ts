@@ -1041,7 +1041,7 @@ test("Gate 4.3 Item 3 counterexample: per-family independent valid quota prevent
   }
 });
 
-test("Gate 4.3 Item 4 diagnostics: distinguishes no_candidates, suppressed, no_indirect_pools, compile_failed, sim_failed, unquotable, and quota_exhausted", async () => {
+test("Gate 4.3 Item 4 diagnostics: distinguishes no_candidates, suppressed, no_indirect_pools, compile_failed, sim_failed, unprobeable/both_reverted, and quota_exhausted", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "rule43-item4-diag-"));
   try {
     const cacheFile = path.join(tmpDir, "cache.json");
@@ -1106,8 +1106,9 @@ test("Gate 4.3 Item 4 diagnostics: distinguishes no_candidates, suppressed, no_i
     assert.equal(bySel.get("0x00000003")!.primarySkipReason, "no_indirect_pools");
     assert.equal(bySel.get("0x00000004")!.primarySkipReason, "compile_failed");
     assert.equal(bySel.get("0x00000005")!.primarySkipReason, "sim_failed");
-    assert.equal(bySel.get("0x00000006")!.primarySkipReason, "unquotable");
-    assert.equal(bySel.get("0x00000006")!.skipCounts?.unquotable, 1);
+    // One pair reverted both before and after tx_k -> both_reverted (not a black-box "unquotable").
+    assert.equal(bySel.get("0x00000006")!.primarySkipReason, "both_reverted");
+    assert.equal(bySel.get("0x00000006")!.skipCounts?.both_reverted, 1);
     assert.equal(bySel.get("0x00000007")!.skipCounts?.suppressed, 2);
     assert.equal(bySel.get("0x00000007")!.skipCounts?.quota_exhausted, 1, "3rd candidate beyond maxCandidateTxsPerContract=2 records quota_exhausted");
 
@@ -1125,7 +1126,7 @@ test("Gate 4.3 Item 4 diagnostics: distinguishes no_candidates, suppressed, no_i
     const merged = mergeRule43IntoAuditReport(baseReport, outcomes);
     assert.match(merged.familyResults.get("0x00000002")!.failureReasons[0]!, /diag=suppressed:2/);
     assert.match(merged.familyResults.get("0x00000004")!.failureReasons[0]!, /diag=compile_failed:1/);
-    assert.match(merged.familyResults.get("0x00000006")!.failureReasons[0]!, /diag=unquotable:1/);
+    assert.match(merged.familyResults.get("0x00000006")!.failureReasons[0]!, /diag=both_reverted:1/);
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }

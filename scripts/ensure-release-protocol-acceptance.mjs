@@ -18,6 +18,7 @@ import {
   stampReceiptCapabilityFingerprints,
   verifyRequiredFoundationGateRun,
 } from './protocol-acceptance-guard.mjs';
+import { resolveStartupRevertFilterDefault } from './production-startup-package.mjs';
 
 const FULL_ACCEPTANCE_REQUIRED_CAPABILITIES = new Set(['compiler', 'pricing', 'touch']);
 
@@ -66,7 +67,7 @@ async function defaultRunAcceptance({
   const effectiveEnv = {
     ...environment,
     SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER:
-      environment?.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER ?? '1',
+      environment?.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER ?? resolveStartupRevertFilterDefault('acceptance'),
     ...(acceptanceRunId ? { MEV_ACCEPTANCE_RUN_ID: acceptanceRunId } : {}),
   };
   try {

@@ -1,3 +1,4 @@
+import { isRethExecutionFailure } from "../shared/rpc/execution-error-classifier.js";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, rename, writeFile } from "node:fs/promises";
@@ -119,16 +120,7 @@ function isContractRevertError(err: unknown): boolean {
   };
   if (!e || typeof e !== "object" || e.cause || Number(e.status) >= 400 || Number(e.statusCode) >= 400) return false;
   if (e.code === 3 || e.code === "CALL_EXCEPTION") return true;
-  if (
-    (e.code === -32000 || e.code === -32003 || e.code === -32015) &&
-    typeof e.message === "string" &&
-    (
-      /^EVM error:\s+[A-Za-z][A-Za-z0-9_]*$/.test(e.message) ||
-      /^(?:execution reverted|invalid opcode|invalid jump destination|stack (?:underflow|overflow)|out of gas)\b/i.test(e.message)
-    )
-  ) {
-    return true;
-  }
+  if (isRethExecutionFailure(e)) return true;
   return e.code === -32000 && typeof e.data === "string" && /^0x(?:[0-9a-f]{2})*$/i.test(e.data);
 }
 

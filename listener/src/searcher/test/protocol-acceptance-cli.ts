@@ -245,7 +245,6 @@ async function main(): Promise<void> {
     process.env.SEARCHER_BLOCKSCAN_ACTIVITY_MODE ??= "logs";
     process.env.SEARCHER_RPC_THROTTLE_RETRIES_AT_ONE ??= "20";
     process.env.SEARCHER_RPC_THROTTLE_MAX_DELAY_MS ??= "8000";
-    process.env.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER ??= "1";
     process.env.SEARCHER_BLOCKSCAN_STARTUP_PREWARM_BUDGET_MS ??= String(120 * 60 * 1000);
     process.env.SEARCHER_BLOCKSCAN_STARTUP_CATCHUP_SOURCE ??= "rpc";
     process.env.SEARCHER_RPC_TRANSPORT_MAX_CONCURRENCY ??=

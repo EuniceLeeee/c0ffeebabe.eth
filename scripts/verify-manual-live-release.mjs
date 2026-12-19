@@ -558,12 +558,23 @@ export function createBootMilestoneTracker({
       state.admissionPrefilterReady = true;
       state.touchAddresses = Number(prefilterMatch[1]);
     }
+    if (line.startsWith('[searcher/backrun-mempool] progress {')) {
+      // Catch-up heartbeat: proves the process is alive, never readiness.
+      try {
+        const payload = JSON.parse(line.slice('[searcher/backrun-mempool] progress '.length));
+        if (typeof payload.phase === 'string') state.lastBackrunProgressPhase = payload.phase;
+      } catch {
+        // ignore non-json progress variants
+      }
+    }
     if (line.startsWith('[searcher/backrun-mempool] metrics {')) {
       try {
         const payload = JSON.parse(line.slice('[searcher/backrun-mempool] metrics '.length));
         if (typeof payload.mode === 'string') {
           state.backrunTriggerMetricsSeen = true;
           state.observedTriggerMode = payload.mode;
+          // Readiness evidence: every enabled orderflow listener started.
+          if (payload.phase === 'active') state.backrunListenersActive = true;
         }
       } catch {
         // ignore non-json metrics variants
@@ -614,6 +625,7 @@ export function createBootMilestoneTracker({
       strategy === 'blockscan'
         ? true
         : state.admissionPrefilterReady &&
+          state.backrunListenersActive === true &&
           (!expectedTriggerMode || state.observedTriggerMode === expectedTriggerMode);
     const pricingActivityDone =
       state.sourceHeaderObserved &&
@@ -673,6 +685,11 @@ export function createBootMilestoneTracker({
             `backrun trigger mode mismatch: observed=${state.observedTriggerMode} expected=${expectedTriggerMode}`,
           );
         }
+      }
+      if (state.backrunListenersActive !== true) {
+        failures.push(
+          `backrun orderflow listeners never reached phase=active (last progress phase=${state.lastBackrunProgressPhase ?? 'none'})`,
+        );
       }
     }
     if (!state.sourceHeaderObserved && !state.effectiveMidProgressObserved && !state.sqlPricePublicationObserved) {

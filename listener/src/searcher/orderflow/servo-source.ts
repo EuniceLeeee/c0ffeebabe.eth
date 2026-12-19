@@ -1,3 +1,4 @@
+import { armPreOpenHandshakeTimeout } from "./ws-handshake-timeout.js";
 import { createHash } from "node:crypto";
 import {
   parseHexQuantity,
@@ -358,7 +359,27 @@ export class ServoWsCollector implements BackrunCollector {
         })
       : Promise.resolve();
 
+    const clearHandshakeTimeout = armPreOpenHandshakeTimeout({
+      ws,
+      isCurrent: () => this.ws === ws,
+      timeoutMs: this.opts.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS,
+      onTimeout: () => {
+        this.log("warn", `WebSocket handshake timeout on ${this.wsUrl}`);
+        if (rejectInitial) {
+          const rej = rejectInitial;
+          rejectInitial = undefined;
+          rej(new Error("SERVO WS handshake timeout"));
+        }
+        try {
+          ws.close();
+        } catch {
+          // Ignore: close/reconnect path handles teardown.
+        }
+      },
+    });
+
     ws.addEventListener("open", () => {
+      clearHandshakeTimeout();
       this.attempt = 0;
       const subId = this.nextRpcId++;
       this.registerPendingRpc(subId, "eth_subscribe", this.opts.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS)
@@ -434,6 +455,7 @@ export class ServoWsCollector implements BackrunCollector {
     });
 
     ws.addEventListener("close", (evt) => {
+      clearHandshakeTimeout();
       if (this.ws === ws) this.ws = null;
       this.subscriptionId = null;
       this.failAllPendingRpc(new Error(`SERVO WS closed code=${evt?.code ?? "?"}`));

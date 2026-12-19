@@ -339,6 +339,13 @@ export function buildStrategyLiveBackrunEnv(
 ): Record<string, string>;
 
 export declare const PRODUCTION_EXECUTION_SETTINGS: Readonly<Record<string, string>>;
+export declare const PRODUCTION_STARTUP_REVERT_FILTER: "0" | "1";
+export declare const STARTUP_REVERT_FILTER_PURPOSE_EXEMPTIONS: Readonly<
+  Record<"replay" | "single-block-diagnostic", Readonly<{ value: "0" | "1"; rationale: string }>>
+>;
+export declare function resolveStartupRevertFilterDefault(
+  purpose: "live" | "acceptance" | "replay" | "single-block-diagnostic",
+): "0" | "1";
 export declare const PRODUCTION_STARTUP_PIPELINE_SETTINGS: Readonly<Record<string, string>>;
 
 export function buildSealedLiveSettings(

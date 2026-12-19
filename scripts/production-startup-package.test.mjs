@@ -84,7 +84,7 @@ test('sql-live-policy, unified-acceptance-dryrun, and replay startup share one i
   assert.equal(PRODUCTION_STARTUP_PIPELINE_SETTINGS.SEARCHER_BLOCKSCAN_EARLY_SUBMIT, '1');
   assert.equal(PRODUCTION_STARTUP_PIPELINE_SETTINGS.SEARCHER_BLOCKSCAN_MAX_PREFIX_DRAWDOWN_BPS, '100');
   assert.equal(PRODUCTION_STARTUP_PIPELINE_SETTINGS.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER, '1');
-  assert.equal(livePolicySettings.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER, '0');
+  assert.equal(livePolicySettings.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER, '1');
   assert.equal(livePolicySettings.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED, '1');
   assert.equal(PRODUCTION_LIVE_CONTINUATION_DIR, '/opt/mev-cloud/manual-live/price-continuation');
 

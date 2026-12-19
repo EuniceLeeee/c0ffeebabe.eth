@@ -218,7 +218,8 @@ test('Gate 3: createBootMilestoneTracker + official SqlPublications verifies ful
     '[searcher/backrun-mempool] admission prefilter ready touchAddresses=71299 poolsAndDeps=71260 claimDeps=0 intake=0 routers=39 learnedCallers=32753 seededCallers=32753',
     '[searcher/source-header] {"sourceBlock":26654286,"sourceBlockHash":"0x' + '1'.repeat(64) + '"}',
     '[searcher/effective-mid-progress] {"sourceBlock":26654286,"generation":1,"phase":"preparing","totalDirections":102376,"processedDirections":1457}',
-    `[searcher/backrun-mempool] metrics {"mode":"${expectedTrigger}","head":null,"servoWsConnected":false}`,
+    `[searcher/backrun-mempool] progress {"mode":"${expectedTrigger}","phase":"waiting-for-catchup","elapsedMs":15000}`,
+    `[searcher/backrun-mempool] metrics {"mode":"${expectedTrigger}","phase":"active","head":26654286,"servoWsConnected":true}`,
   ];
 
   // Happy path
@@ -286,7 +287,7 @@ test('Gate 3: createBootMilestoneTracker + official SqlPublications verifies ful
     });
     const noServoLines = happyLines.map((l) =>
       l.startsWith('[searcher/backrun-mempool] metrics ')
-        ? '[searcher/backrun-mempool] metrics {"mode":"mev-blocker,public-mempool,builder-state-stream","head":null}'
+        ? '[searcher/backrun-mempool] metrics {"mode":"mev-blocker,public-mempool,builder-state-stream","phase":"active","head":null}'
         : l,
     );
     for (const line of noServoLines) tracker.observeLine(line, pub);
@@ -294,6 +295,37 @@ test('Gate 3: createBootMilestoneTracker + official SqlPublications verifies ful
     const res = tracker.evaluateFinal(pub);
     assert.equal(res.passed, false);
     assert(res.failures.some((f) => f.includes('backrun trigger mode mismatch')));
+  }
+
+  // Negative V3-4: still catching up (head=null, correct mode, listeners not started) must NOT pass.
+  {
+    const pub = new SqlPublications(Date.now(), ready, pin, { resumePrices: '0' });
+    const tracker = createBootMilestoneTracker({
+      strategy: 'backrun',
+      freshPrices: true,
+      hadExistingCurrentBin: true,
+      expectedTriggerMode: expectedTrigger,
+    });
+    const waitingLines = happyLines.map((l) =>
+      l.startsWith('[searcher/backrun-mempool] metrics ')
+        ? `[searcher/backrun-mempool] metrics {"mode":"${expectedTrigger}","phase":"starting-listeners","head":null,"servoWsConnected":false}`
+        : l,
+    );
+    for (const line of waitingLines) tracker.observeLine(line, pub);
+    assert.equal(tracker.isReadyToComplete(pub), false, 'waiting heartbeat must not complete Gate 3');
+    const res = tracker.evaluateFinal(pub);
+    assert.equal(res.passed, false);
+    assert(res.failures.some((f) => f.includes('never reached phase=active')));
+    // A progress-only stream (no metrics at all) also fails.
+    const pub2 = new SqlPublications(Date.now(), ready, pin, { resumePrices: '0' });
+    const tracker2 = createBootMilestoneTracker({
+      strategy: 'backrun',
+      freshPrices: true,
+      hadExistingCurrentBin: true,
+      expectedTriggerMode: expectedTrigger,
+    });
+    for (const line of happyLines.filter((l) => !l.startsWith('[searcher/backrun-mempool] metrics '))) tracker2.observeLine(line, pub2);
+    assert.equal(tracker2.evaluateFinal(pub2).passed, false);
   }
 
   // Negative D: existing current.bin was NOT archived on fresh-prices -> fails Gate 3

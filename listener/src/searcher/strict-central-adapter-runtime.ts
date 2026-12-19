@@ -1,3 +1,4 @@
+import { isRethExecutionFailure, RETH_EVM_HALT_MESSAGE_RE } from "../shared/rpc/execution-error-classifier.js";
 import type {
   AdapterGenerationFence,
   CentralScheduleDecision,
@@ -1026,12 +1027,7 @@ function isCallException(error: unknown): boolean {
   if (typeof error !== "object" || error === null) return false;
   const code = (error as { readonly code?: unknown }).code;
   if (code === -32000 || code === -32003 || code === -32015) {
-    const raw = error as { readonly message?: unknown; readonly cause?: unknown; readonly status?: unknown; readonly statusCode?: unknown };
-    return !raw.cause && !(Number(raw.status) >= 400) && !(Number(raw.statusCode) >= 400) &&
-      typeof raw.message === "string" && (
-        /^EVM error:\s+[A-Za-z][A-Za-z0-9_]*$/.test(raw.message) ||
-        /^(?:execution reverted|invalid opcode|invalid jump destination|stack (?:underflow|overflow)|out of gas)\b/i.test(raw.message)
-      );
+    return isRethExecutionFailure(error);
   }
   if (code !== "CALL_EXCEPTION") return false;
   const rpc = getEthersCallRpcError(error);
@@ -1040,7 +1036,7 @@ function isCallException(error: unknown): boolean {
   return !isRpcThrottleError(rpc) && (rpc.code === 3 ||
     typeof rpc.message === "string" && (
       /\bexecution revert(?:ed)?\b/i.test(rpc.message) ||
-      /^EVM error:\s+[A-Za-z][A-Za-z0-9_]*$/.test(rpc.message) ||
+      RETH_EVM_HALT_MESSAGE_RE.test(rpc.message.trim()) ||
       /\b(?:invalid opcode|invalid jump destination|stack (?:underflow|overflow)|out of gas)\b/i.test(rpc.message)
     ));
 }

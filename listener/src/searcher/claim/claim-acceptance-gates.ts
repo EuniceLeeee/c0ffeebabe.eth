@@ -22,6 +22,13 @@ import type { SqlExtraPoolTouch } from "../strict-production-runtime-session.js"
 import type { SelectorTxCensusEntry } from "../sql-incremental-window-cli.js";
 import type { EthSimulateV1PrefixCall } from "../simulator/eth-simulate-v1.js";
 import {
+  buildPrefixReplayBlockOverrides,
+  isInfrastructureReplayError,
+  PREFIX_REPLAY_DEFAULT_CALL_GAS,
+  type PrefixReplayBlockOverrides,
+} from "../simulator/prefix-replay.js";
+
+import {
   writeClaimBindingStoreSync,
   writeClaimTouchBindingsTableSync,
   type ClaimBindingEntry,
@@ -54,6 +61,9 @@ import {
   type ClaimRule43TxProbeFn,
 } from "./claim-rule4-causal-replay.js";
 import type { WitnessSourceStore } from "../witness-replay/witness-source-store.js";
+
+/** Gas budget appended after the 5B prefix: claim surplus reads + BotVM claim + balance reads. */
+const CLAIM_GATE3_PROBE_GAS_BUDGET = 4n * PREFIX_REPLAY_DEFAULT_CALL_GAS;
 
 const ZERO_ADDR = ZeroAddress.toLowerCase();
 const ERC20_BAL_IFACE = new Interface(["function balanceOf(address) view returns (uint256)"]);
@@ -824,7 +834,7 @@ export function createJsonRpcClaimGate3Replayer(options: {
 
   const simulateAtPreState = async (params: {
     readonly parentSource: CanonicalSource;
-    readonly blockOverrides?: { readonly number: string; readonly time: string; readonly baseFeePerGas?: string };
+    readonly blockOverrides?: PrefixReplayBlockOverrides;
     readonly prefixCalls: readonly EthSimulateV1PrefixCall[];
     readonly binding: ClaimBindingEntry;
     readonly claimPlugin: ClaimFamilyPlugin;
@@ -1151,11 +1161,17 @@ export function createJsonRpcClaimGate3Replayer(options: {
     for (let i = 0; i < txs.length && i < witness.transactionIndex; i++) {
       prefixCalls.push(blockTxToPrefixCall(txs[i]!));
     }
-    const blockOverrides = {
-      number: String(witnessBlk.number ?? `0x${witness.blockNumber.toString(16)}`),
-      time: String(witnessBlk.timestamp ?? "0x0"),
-      ...(typeof witnessBlk.baseFeePerGas === "string" ? { baseFeePerGas: witnessBlk.baseFeePerGas } : {}),
-    };
+    // Shared prefix-replay overrides: the prefix sums declared gas limits, so the block gas
+    // limit must be raised or the simulator rejects the replay ("Block gas limit exceeded").
+    const blockOverrides = buildPrefixReplayBlockOverrides({
+      blockNumber: String(witnessBlk.number ?? `0x${witness.blockNumber.toString(16)}`),
+      blockTimestamp: String(witnessBlk.timestamp ?? "0x0"),
+      baseFeePerGasHex: typeof witnessBlk.baseFeePerGas === "string" ? witnessBlk.baseFeePerGas : undefined,
+      blockGasLimitHex: typeof witnessBlk.gasLimit === "string" ? witnessBlk.gasLimit : undefined,
+      feeRecipient: typeof witnessBlk.miner === "string" ? witnessBlk.miner : undefined,
+      prefixCalls,
+      extraCallGas: CLAIM_GATE3_PROBE_GAS_BUDGET,
+    });
     return simulateAtPreState({
       parentSource,
       blockOverrides,
@@ -1181,6 +1197,8 @@ export interface ClaimClusterVerificationResult {
   readonly naturalSurplus: string;
   readonly actualClaimed: string;
   readonly failureReason?: string;
+  /** Every witness attempt failed on infrastructure; no protocol verdict, instances not revoked. */
+  readonly inconclusive?: true;
 }
 
 export interface ClaimGate3Result {
@@ -1315,6 +1333,11 @@ export async function evaluateClaimGate3(input: {
     const taxedTokensInBucket = new Set<string>();
     const maxAttempts = Math.min(8, candidates.length);
     let attemptsRun = 0;
+    // A protocol verdict is any replay that actually executed (pass, dust, mismatch, taxed) or a
+    // non-infrastructure throw. Infrastructure throws move on to the next witness.
+    let protocolVerdict = false;
+    let infraFailures = 0;
+    let lastInfraReason: string | undefined;
     for (let i = 0; i < candidates.length && attemptsRun < maxAttempts; i++) {
       const cand = candidates[i]!;
       const candTokenLow = cand.entry.tokenOut.toLowerCase();
@@ -1327,6 +1350,7 @@ export async function evaluateClaimGate3(input: {
           claimPlugin: input.claimPlugin,
           shareScaledTokens: input.shareScaledTokens,
         });
+        protocolVerdict = true;
         bestOutcome = outcome;
         if (outcome.ok) {
           passed = true;
@@ -1349,16 +1373,33 @@ export async function evaluateClaimGate3(input: {
           break;
         }
       } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        if (isInfrastructureReplayError(err)) {
+          infraFailures++;
+          lastInfraReason = `${cand.witness.txHash}: ${reason}`;
+          continue;
+        }
+        protocolVerdict = true;
         bestOutcome = {
           ok: false,
           mode: "none",
           naturalSurplus: 0n,
           actualClaimed: 0n,
-          reason: err instanceof Error ? err.message : String(err),
+          reason,
         };
         winningTxHash = cand.witness.txHash;
         break;
       }
+    }
+    const infraInconclusive = !passed && !protocolVerdict && infraFailures > 0;
+    if (infraInconclusive) {
+      bestOutcome = {
+        ok: false,
+        mode: "none",
+        naturalSurplus: 0n,
+        actualClaimed: 0n,
+        reason: `INCONCLUSIVE(infra): ${infraFailures}/${attemptsRun} witness replay(s) failed on infrastructure (last ${lastInfraReason})`,
+      };
     }
 
     const clusterKey = `${bucket.program.programId}:${bucket.sideKey}:${bucket.templateCodeHash.slice(0, 12)}`;
@@ -1376,12 +1417,21 @@ export async function evaluateClaimGate3(input: {
         naturalSurplus: bestOutcome.naturalSurplus.toString(),
         actualClaimed: bestOutcome.actualClaimed.toString(),
         ...(!passed && bestOutcome.reason ? { failureReason: bestOutcome.reason } : {}),
+        ...(infraInconclusive ? { inconclusive: true } : {}),
       }),
     );
 
     if (passed && winningTxHash && bestOutcome.mode !== "none") {
       if (!verifiedWitnessByProg.has(bucket.program.programId)) {
         verifiedWitnessByProg.set(bucket.program.programId, { txHash: winningTxHash, mode: bestOutcome.mode });
+      }
+    } else if (infraInconclusive) {
+      // Infrastructure-only failures are not protocol evidence: keep the cluster's instances,
+      // but block the family from PASS with an explicit INCONCLUSIVE reason.
+      const msg = `Gate 3 INCONCLUSIVE [${sel}/${clusterKey}] (${bucket.entries.length} instance(s) kept, not revoked): ${bestOutcome.reason}`;
+      failureReasons.push(msg);
+      if (!failedReasonByProg.has(bucket.program.programId)) {
+        failedReasonByProg.set(bucket.program.programId, msg);
       }
     } else {
       // Reverse invalidation: revoke EVERY instance in this failed cluster from Gate 2!

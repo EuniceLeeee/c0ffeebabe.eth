@@ -917,3 +917,78 @@ export function executionBoundaryViolations(file: string, text: string): string[
 
   return [...failures];
 }
+
+/**
+ * Startup target-revert filter: one owner (production-startup-package.mjs). Any other non-test
+ * source that hard-codes its own default, or passes a literal startupRevertFilter, bypasses the
+ * shared Live/acceptance policy (root cause of acceptance/replay/Live drift).
+ */
+const STARTUP_REVERT_FILTER_OWNER = "listener/src/searcher/production-startup-package.mjs";
+const STARTUP_REVERT_FILTER_LITERAL_RES: readonly RegExp[] = [
+  /SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER\s*(?:\?\?=?|:)\s*["'][01]["']/,
+  /startupRevertFilter\s*(?:\?\?=?|:)\s*["'][01]["']/,
+  /STARTUP_REVERT_FILTER_DEFAULT\s*(?::\s*boolean\s*)?=\s*(?:true|false)\b/,
+];
+export function startupRevertFilterOwnerViolations(files: ReadonlyArray<{ readonly relFromRepo: string; readonly text: string }>): string[] {
+  const out: string[] = [];
+  for (const { relFromRepo, text } of files) {
+    if (relFromRepo === STARTUP_REVERT_FILTER_OWNER) continue;
+    // Only pure unit tests / fixtures are exempt: src/searcher/test/ also hosts the real acceptance entrypoints.
+    if (/\.test\.(?:ts|mts|mjs|js)$/.test(relFromRepo) || /(?:^|\/)fixtures\//.test(relFromRepo)) continue;
+    for (const re of STARTUP_REVERT_FILTER_LITERAL_RES) {
+      if (re.test(text)) {
+        out.push(`[startup-revert-filter-owner] ${relFromRepo}: must read the default from ${STARTUP_REVERT_FILTER_OWNER} (PRODUCTION_STARTUP_REVERT_FILTER / resolveStartupRevertFilterDefault) instead of a literal (${re.source})`);
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Minimal owner checks for shared capabilities consolidated in V3. Each capability may only be
+ * hand-implemented inside its owner file; everyone else must call the owner's API.
+ */
+export const SHARED_CAPABILITY_OWNERS: ReadonlyArray<{
+  readonly id: string;
+  readonly owner: string;
+  readonly api: string;
+  /** Hand-rolled implementations forbidden outside the owner. */
+  readonly patterns: readonly RegExp[];
+  /** If a file matches `when`, it must also reference `token` (i.e. go through the owner). */
+  readonly requires?: { readonly when: RegExp; readonly token: string };
+}> = Object.freeze([
+  {
+    id: "rpc-error-classifier",
+    owner: "listener/src/shared/rpc/execution-error-classifier.ts",
+    api: "isRethEvmHaltError / isRethExecutionFailure / classifyRpcError",
+    patterns: [/EVM error:/i],
+  },
+  {
+    id: "prefix-replay-block-overrides",
+    owner: "listener/src/searcher/simulator/prefix-replay.ts",
+    api: "buildPrefixReplayBlockOverrides",
+    patterns: [/\bprefixGasSum\s*\+[^;\n]*20_000_000n/],
+    // Any entry that replays historical block transactions as a prefix must build its
+    // blockOverrides through the shared owner (gas budget covers declared prefix gas limits).
+    requires: { when: /[Bb]lockTxTo(?:Sim|Prefix)Call\b/, token: "buildPrefixReplayBlockOverrides" },
+  },
+]);
+
+export function sharedCapabilityOwnerViolations(files: ReadonlyArray<{ readonly relFromRepo: string; readonly text: string }>): string[] {
+  const out: string[] = [];
+  for (const { relFromRepo, text } of files) {
+    if (/\.test\.(?:ts|mts|mjs|js)$/.test(relFromRepo) || /(?:^|\/)fixtures\//.test(relFromRepo)) continue;
+    if (relFromRepo.endsWith("/test/execution-boundary.ts") || relFromRepo.endsWith("/test/boundary.ts")) continue;
+    for (const cap of SHARED_CAPABILITY_OWNERS) {
+      if (relFromRepo === cap.owner) continue;
+      const hit = cap.patterns.find((re) => re.test(text));
+      if (hit) out.push(`[shared-capability-owner:${cap.id}] ${relFromRepo}: hand-rolled ${cap.id} (${hit.source}); call ${cap.api} from ${cap.owner}`);
+      if (cap.requires && cap.requires.when.test(text) && !text.includes(cap.requires.token)) {
+        out.push(`[shared-capability-owner:${cap.id}] ${relFromRepo}: replays historical prefixes (${cap.requires.when.source}) without ${cap.requires.token} from ${cap.owner}`);
+      }
+    }
+  }
+  return out;
+}
+

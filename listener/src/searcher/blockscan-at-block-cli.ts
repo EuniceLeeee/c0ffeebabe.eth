@@ -41,7 +41,7 @@ import { parseBlockScanObservedHeader, readBlockScanObservedHeader, type BlockSc
 import { TemplatePlanner } from "./planner/planner.js";
 import { AnvilSolver } from "./solver/solver.js";
 import { BotVMSimulator } from "./simulator/botvm-simulator.js";
-import { PRODUCTION_EXECUTION_SETTINGS } from "./production-startup-package.mjs";
+import { PRODUCTION_EXECUTION_SETTINGS, resolveStartupRevertFilterDefault } from "./production-startup-package.mjs";
 import { createExecutionCore } from "./execution/execution-core.js";
 import { type EthSimulateV1Simulator, buildEthSimulateV1ExecutionInput } from "./simulator/eth-simulate-v1.js";
 import { SourceBlockSimulator } from "./simulator/source-block.js";
@@ -674,7 +674,7 @@ export async function runAtBlock(argv: string[]): Promise<void> {
     };
     await observeHeader(args.block);
     const simRejects = new BlockScanSimRejectCache();
-    const startupFilterFlag = args["startup-revert-filter"] ?? configEnv.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER ?? "0";
+    const startupFilterFlag = args["startup-revert-filter"] ?? configEnv.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER ?? resolveStartupRevertFilterDefault("single-block-diagnostic");
     assert(["0", "1"].includes(startupFilterFlag), "SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER must be 0 or 1");
     const startupFilterEnabled = startupFilterFlag === "1";
     assert(!startupFilterEnabled || benchmark, "startup filtering requires an existing-baseline benchmark");

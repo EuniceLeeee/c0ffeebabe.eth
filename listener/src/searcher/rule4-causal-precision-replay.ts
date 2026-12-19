@@ -1,3 +1,4 @@
+import { buildPrefixReplayBlockOverrides, PREFIX_REPLAY_DEFAULT_CALL_GAS } from "./simulator/prefix-replay.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -16,6 +17,7 @@ import {
   RULE43_MAX_SAMPLED_POOLS_PER_FAMILY,
   RULE43_MAX_WITNESS_TXS_PER_CONTRACT,
   RULE43_MIN_CHANGE_RATIO,
+  classifyRule43UnscoredPairs,
   sampleIndirectEdgesForRule43,
   scoreRule43CausalOutcomes,
   scoreSuppressedRule43Outcomes,
@@ -384,27 +386,15 @@ export function buildLockedRule43BlockOverrides(input: {
   readonly prefixCalls: readonly Record<string, unknown>[];
   readonly batchCallCount: number;
 }): Record<string, string> {
-  const baseLimit = input.blockGasLimitHex ? BigInt(input.blockGasLimitHex) : 36_000_000n;
-  let prefixGasSum = 0n;
-  for (const c of input.prefixCalls) {
-    const g = typeof c.gas === "string" ? BigInt(c.gas) : 16_777_216n;
-    prefixGasSum += g;
-  }
-  const needed = prefixGasSum + BigInt(Math.max(1, input.batchCallCount)) * 16_777_216n + 20_000_000n;
-  const effectiveGasLimit = needed > baseLimit ? needed : baseLimit;
-  const feeRec =
-    typeof input.feeRecipient === "string" &&
-    /^0x[0-9a-f]{40}$/i.test(input.feeRecipient) &&
-    !/^0x0{40}$/i.test(input.feeRecipient)
-      ? input.feeRecipient.toLowerCase()
-      : undefined;
-  return {
-    number: `0x${input.blockNumber.toString(16)}`,
-    time: `0x${input.blockTimestamp.toString(16)}`,
-    baseFeePerGas: input.baseFeePerGasHex,
-    gasLimit: `0x${effectiveGasLimit.toString(16)}`,
-    ...(feeRec ? { feeRecipient: feeRec } : {}),
-  };
+  return { ...buildPrefixReplayBlockOverrides({
+    blockNumber: input.blockNumber,
+    blockTimestamp: input.blockTimestamp,
+    baseFeePerGasHex: input.baseFeePerGasHex,
+    blockGasLimitHex: input.blockGasLimitHex,
+    feeRecipient: input.feeRecipient,
+    prefixCalls: input.prefixCalls,
+    extraCallGas: BigInt(Math.max(1, input.batchCallCount)) * PREFIX_REPLAY_DEFAULT_CALL_GAS,
+  }) };
 }
 
 function mergeStateOverrideRecords(
@@ -629,7 +619,7 @@ export async function runRule43CausalPrecisionGate(input: {
         }
         const score = scoreRule43CausalOutcomes(pair.pre, pair.post, minChangeRatio);
         if (score.evaluated === 0 || score.changeRatio === null || score.passed === null) {
-          incSkip(track, "unquotable");
+          incSkip(track, classifyRule43UnscoredPairs(pair.pre, pair.post));
           continue;
         }
         track.validTxCount += 1;

@@ -1,3 +1,4 @@
+import { isRethEvmHaltError } from "../../shared/rpc/execution-error-classifier.js";
 import {createHash} from 'node:crypto';
 import {AbiCoder,ZeroAddress,keccak256} from 'ethers';
 import {fastLowerAddress} from './address-fast.js';
@@ -147,7 +148,7 @@ export function createSelectorIdentityRequestReader(input:{source:CanonicalSourc
        if(typeof e?.data==='string'&&/^0x(?:[a-f0-9]{2})*$/i.test(e.data)&&
          (e.code===3||e.code==='CALL_EXCEPTION'||e.code===-32000&&/^execution reverted\b/i.test(e.message??'')))
         return {data:e.data.toLowerCase(),completion:'reverted-as-declared' as const};
-       if((e?.code===-32000||e?.code===-32003||e?.code===-32015)&&typeof e?.message==='string'&&/^EVM error:\s+[A-Za-z][A-Za-z0-9_]*$/.test(e.message))
+       if(isRethEvmHaltError(e))
         return {data:'0x',completion:'reverted-as-declared' as const};
       }
      throw error;

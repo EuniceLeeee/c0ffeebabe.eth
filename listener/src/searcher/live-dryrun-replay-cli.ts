@@ -43,6 +43,7 @@ import {
   parseDisabledSelectors,
   resolveContinuationPinnedDiscoveryToBlock,
   resolveHostSelectorScope,
+  resolveStartupRevertFilterDefault,
   type HostSelectorScopeDescriptor,
 } from "./production-startup-package.mjs";
 import { DEFAULT_PROTOCOL_ACCEPTANCE_ROOT } from "./protocol-acceptance-guard-core.mjs";
@@ -137,7 +138,7 @@ export function resolveReplaySelectorActivationAndScope(input: {
     releaseDir: input.releaseDir ?? undefined,
     exactReproduction: input.exactReproduction,
     disabledSelectors: input.disabledSelectors,
-    startupRevertFilter: input.startupRevertFilter ?? "0",
+    startupRevertFilter: input.startupRevertFilter ?? resolveStartupRevertFilterDefault("replay"),
   });
   const effectiveSelectorScope = resolveHostSelectorScope({
     hostKind: "replay",
@@ -1982,7 +1983,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
     releaseDir: batchCodeRoot.releaseDir,
     exactReproduction: batchExactReproduction,
     disabledSelectors,
-    startupRevertFilter: "0",
+    startupRevertFilter: resolveStartupRevertFilterDefault("replay"),
   });
 
   const [
@@ -2178,7 +2179,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
               releaseDir: batchCodeRoot.releaseDir ?? undefined,
               exactReproduction: batchExactReproduction,
               disabledSelectors,
-              startupRevertFilter: "0",
+              startupRevertFilter: resolveStartupRevertFilterDefault("replay"),
             });
             return computeLiveEngineIdentity({
               env: probeEnv,
@@ -4755,7 +4756,7 @@ async function main(): Promise<void> {
     releaseDir: resolvedCodeRoot.releaseDir,
     exactReproduction: singleExactReproduction,
     disabledSelectors,
-    startupRevertFilter: "0",
+    startupRevertFilter: resolveStartupRevertFilterDefault("replay"),
   });
 
   let runtimeCommit = process.env.SEARCHER_RUNTIME_COMMIT ?? "";

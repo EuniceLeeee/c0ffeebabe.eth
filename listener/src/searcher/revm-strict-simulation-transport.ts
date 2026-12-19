@@ -1,3 +1,4 @@
+import { classifyRpcError } from "../shared/rpc/execution-error-classifier.js";
 import { getBytes, keccak256 } from "ethers";
 import { isStateCallAbortedError } from "../shared/state/state-backend.js";
 import { applyStrictAssetBoundary, type StrictExecutionAssetBoundary } from "./execution-asset-boundary.js";
@@ -103,7 +104,7 @@ export function createRevmStrictSimulationTransport(input: {
           (isStateCallAbortedError(error) && error.kind === "signal")
           ? "strict simulation cancelled"
         : message !== undefined && SAFE_NODE_FUNDING_ERRORS.has(message) ? message
-        : "strict simulation transport failed";
+        : `strict simulation transport failed [${classifyRpcError(error)}]`;
       throw new RevmStrictError(error instanceof RevmStrictError ? error.kind : "execution",
         safeMessage);
     }
@@ -430,7 +431,8 @@ function responseSnapshot(value: unknown, request: StrictSimulateRequest, source
   if (r.ok === false) {
     if (typeof r.errorKind !== "string" || !["validation", "execution", "observation"].includes(r.errorKind) ||
       [r.strict, r.sourceAttestation, r.success, r.output, r.gasUsed, r.revertReason, r.fatal].some(v => v !== undefined)) bad();
-    throw new RevmStrictError(r.errorKind as "validation" | "execution" | "observation", "strict simulation transport failed");
+    throw new RevmStrictError(r.errorKind as "validation" | "execution" | "observation",
+      `strict simulation transport failed [node-${r.errorKind}]`);
   }
   if (r.ok !== true || r.fatal !== undefined) bad();
   const att = r.sourceAttestation, pin = request.sourcePin!;
