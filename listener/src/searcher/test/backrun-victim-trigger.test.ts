@@ -4646,17 +4646,18 @@ test("BuilderBundleExecutor enforces [victim, ours] ordering, revert protection,
 });
 
 test("PublicMempool trigger config parsing and per-source wave routing isolate MEV Blocker vs Public Mempool", async () => {
-  assert.deepEqual(parseBackrunTriggerConfig(undefined), { mode: "off", mevBlocker: false, publicMempool: false, builderStateStream: false, servo: false });
-  assert.deepEqual(parseBackrunTriggerConfig("off"), { mode: "off", mevBlocker: false, publicMempool: false, builderStateStream: false, servo: false });
-  assert.deepEqual(parseBackrunTriggerConfig("mev-blocker"), { mode: "mev-blocker", mevBlocker: true, publicMempool: false, builderStateStream: false, servo: false });
-  assert.deepEqual(parseBackrunTriggerConfig("public-mempool"), { mode: "public-mempool", mevBlocker: false, publicMempool: true, builderStateStream: false, servo: false });
-  assert.deepEqual(parseBackrunTriggerConfig("servo"), { mode: "servo", mevBlocker: false, publicMempool: false, builderStateStream: false, servo: true });
+  assert.deepEqual(parseBackrunTriggerConfig(undefined), { mode: "off", mevBlocker: false, publicMempool: false, builderStateStream: false, servo: false, mevShare: false });
+  assert.deepEqual(parseBackrunTriggerConfig("off"), { mode: "off", mevBlocker: false, publicMempool: false, builderStateStream: false, servo: false, mevShare: false });
+  assert.deepEqual(parseBackrunTriggerConfig("mev-blocker"), { mode: "mev-blocker", mevBlocker: true, publicMempool: false, builderStateStream: false, servo: false, mevShare: false });
+  assert.deepEqual(parseBackrunTriggerConfig("public-mempool"), { mode: "public-mempool", mevBlocker: false, publicMempool: true, builderStateStream: false, servo: false, mevShare: false });
+  assert.deepEqual(parseBackrunTriggerConfig("servo"), { mode: "servo", mevBlocker: false, publicMempool: false, builderStateStream: false, servo: true, mevShare: false });
   assert.deepEqual(parseBackrunTriggerConfig("mev-blocker,public-mempool"), {
     mode: "mev-blocker,public-mempool",
     mevBlocker: true,
     publicMempool: true,
     builderStateStream: false,
     servo: false,
+    mevShare: false,
   });
   assert.deepEqual(parseBackrunTriggerConfig("public-mempool, mev-blocker"), {
     mode: "mev-blocker,public-mempool",
@@ -4664,6 +4665,7 @@ test("PublicMempool trigger config parsing and per-source wave routing isolate M
     publicMempool: true,
     builderStateStream: false,
     servo: false,
+    mevShare: false,
   });
   assert.throws(() => parseBackrunTriggerConfig("ofa"), /SEARCHER_BACKRUN_TRIGGER/);
   assert.throws(() => parseBackrunTriggerConfig("mev-blocker,mev-blocker"), /duplicate/);

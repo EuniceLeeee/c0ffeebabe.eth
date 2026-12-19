@@ -29,6 +29,22 @@ const VALID_EXECUTION_LEG_PURPOSE_LITERALS = new Set([
   "acceptance-program-verify",
 ]);
 
+const UNIFIED_COMPILER_FORBIDDEN_LEGACY_FILES = new Set([
+  "rule4-causal-precision-replay.ts",
+  "quoted-edge-funnel-gate.ts",
+  "test/protocol-acceptance-test.ts",
+]);
+
+const LEGACY_TRIAL_COMPILER_SYMBOLS = new Set([
+  "compileSqlTrialLegs",
+  "compileSqlTrialLegsForPurpose",
+]);
+
+const PRODUCTION_COMPILER_SYMBOLS = new Set([
+  "compileProductionCandidateLegs",
+  "compileProductionDirectCandidateLegsSync",
+]);
+
 const CLAIM_ROOT_ADAPTER_ALLOWED_FILES = new Set([
   "claim/claim-exit-planner.ts",
   "templates/path-template.ts",
@@ -117,6 +133,7 @@ const TRANSITIVE_TOUCH_PLATFORM_BOUNDARY_FILES = new Set([
   "src/searcher/venues/blockscan-state-capability.ts",
   "src/searcher/venues/declarative-credit-domain.ts",
   "src/searcher/venues/declarative-execution.ts",
+  "src/searcher/venues/declarative-immutable-topology.ts",
   "src/searcher/venues/selector-native-discovery.ts",
   "src/searcher/venues/route-leg-adapter.ts",
 ]);
@@ -397,6 +414,7 @@ export function executionBoundaryViolations(file: string, text: string): string[
     "execution/builder-bundle-channel.ts": ["signBackrunTarget", "backrunTargets"],
     "execution/mev-blocker-channel.ts": ["signBackrunTarget", "backrunTargets"],
     "execution/servo-channel.ts": ["signBackrunTarget", "backrunTargets"],
+    "execution/mev-share-channel.ts": ["signBackrunTarget", "backrunTargets"],
     "execution/bundle-router.ts": ["paymentSigningParams"],
   };
   const requiredSpreads: Record<string, string[]> = {
@@ -458,6 +476,8 @@ export function executionBoundaryViolations(file: string, text: string): string[
     forbidden.add("MevBlockerChannel");
     forbidden.add("ServoExecutor");
     forbidden.add("ServoChannel");
+    forbidden.add("MevShareExecutor");
+    forbidden.add("MevShareChannel");
     forbidden.add("submit");
   }
   const checkOptFlagLiterals = !OPTIMIZATION_POLICY_ALLOWED_FILES.has(path);
@@ -465,11 +485,12 @@ export function executionBoundaryViolations(file: string, text: string): string[
   const checkClaimImportBoundary = path === "claim/claim-rule4-causal-replay.ts";
   const checkClaimRootBoundary = !CLAIM_ROOT_ADAPTER_ALLOWED_FILES.has(path) && text.includes("runtime-claim-exit-flow");
   const checkTrialPurposeCalls =
-    path === "test/protocol-acceptance-test.ts" ||
-    path === "quoted-edge-funnel-gate.ts" ||
-    path === "rule4-causal-precision-replay.ts" ||
+    UNIFIED_COMPILER_FORBIDDEN_LEGACY_FILES.has(path) ||
     text.includes("compileSqlTrialLegs") ||
     text.includes("compileSqlTrialLegsForPurpose") ||
+    text.includes("compileProductionCandidateLegs") ||
+    text.includes("compileProductionDirectCandidateLegsSync") ||
+    text.includes("selector-native-sql-trial") ||
     text.includes("resolveExecutionLegOptimization");
   if (!required[path] && !runtime && !channel && !tradeCompilerOrTrigger && !protocolCandidateModule && !isGuardedAcceptanceHost && !mayHaveOptFlagLiteral &&
       !checkClaimImportBoundary && !checkClaimRootBoundary && !checkTrialPurposeCalls &&
@@ -490,9 +511,20 @@ export function executionBoundaryViolations(file: string, text: string): string[
     },
   };
   const failures = new Set<string>();
+  const aliasedLegacyTrialSymbols = new Set<string>(LEGACY_TRIAL_COMPILER_SYMBOLS);
+  const aliasedProductionCompilerSymbols = new Set<string>(PRODUCTION_COMPILER_SYMBOLS);
+  const forbidLegacyTrialInThisHost = UNIFIED_COMPILER_FORBIDDEN_LEGACY_FILES.has(path);
   const reject = (name: string) => failures.add(`${path} bypasses shared execution via ${name}`);
   const checkImportSpecifier = (specifier: string) => {
     const normalizedSpec = specifier.replaceAll("\\", "/");
+    if (
+      forbidLegacyTrialInThisHost &&
+      /(?:^|\/)selector-native-sql-trial(?:\.(?:js|ts|mts|mjs|cjs))?$/.test(normalizedSpec)
+    ) {
+      failures.add(
+        `${path} imports legacy "${specifier}" directly; delegate to execution/production-leg-compiler.ts`,
+      );
+    }
     if (checkClaimImportBoundary) {
       if (
         /(?:^|\/)(?:rule4-causal-precision-replay|quoted-edge-funnel-gate|protocol-acceptance-test)(?:\.(?:js|ts|mjs))?$/.test(
@@ -667,9 +699,19 @@ export function executionBoundaryViolations(file: string, text: string): string[
     }
     if (ts.isImportSpecifier(node) || ts.isExportSpecifier(node)) {
       const name = (node.propertyName ?? node.name).text;
+      const localName = node.name.text;
       const compatibilityExport = ts.isExportSpecifier(node) &&
         path === "runtime/live-blockscan-runtime.ts" && name === "createBlockScanLiveAmountSelectorFactory";
       if (forbidden.has(name) && !compatibilityExport) reject(name);
+      if (LEGACY_TRIAL_COMPILER_SYMBOLS.has(name)) {
+        if (forbidLegacyTrialInThisHost) {
+          failures.add(`${path} references legacy ${name}; use production-leg-compiler.ts`);
+        }
+        if (ts.isImportSpecifier(node)) aliasedLegacyTrialSymbols.add(localName);
+      }
+      if (PRODUCTION_COMPILER_SYMBOLS.has(name) && ts.isImportSpecifier(node)) {
+        aliasedProductionCompilerSymbols.add(localName);
+      }
     }
     // Catch destructured/aliased forbidden payment or settlement symbols (e.g. `const { planExecutionPayment: fn } = ...`).
     if (ts.isBindingElement(node)) {
@@ -677,11 +719,39 @@ export function executionBoundaryViolations(file: string, text: string): string[
         ? (ts.isIdentifier(node.propertyName) || ts.isStringLiteral(node.propertyName) ? node.propertyName.text : "")
         : (ts.isIdentifier(node.name) ? node.name.text : "");
       if (orig && forbidden.has(orig)) reject(orig);
+      if (orig && LEGACY_TRIAL_COMPILER_SYMBOLS.has(orig)) {
+        if (forbidLegacyTrialInThisHost) {
+          failures.add(`${path} binds legacy ${orig}; use production-leg-compiler.ts`);
+        }
+        if (ts.isIdentifier(node.name)) aliasedLegacyTrialSymbols.add(node.name.text);
+      }
+      if (orig && PRODUCTION_COMPILER_SYMBOLS.has(orig) && ts.isIdentifier(node.name)) {
+        aliasedProductionCompilerSymbols.add(node.name.text);
+      }
+    }
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+      const initName = ts.isIdentifier(node.initializer)
+        ? node.initializer.text
+        : ts.isPropertyAccessExpression(node.initializer)
+          ? node.initializer.name.text
+          : "";
+      if (initName && aliasedLegacyTrialSymbols.has(initName)) {
+        if (forbidLegacyTrialInThisHost) {
+          failures.add(`${path} aliases legacy ${initName}; use production-leg-compiler.ts`);
+        }
+        aliasedLegacyTrialSymbols.add(node.name.text);
+      }
+      if (initName && aliasedProductionCompilerSymbols.has(initName)) {
+        aliasedProductionCompilerSymbols.add(node.name.text);
+      }
     }
     // Catch namespace property aliasing of forbidden payment or settlement symbols (e.g. `const f = fees.planExecutionPayment`).
     if (ts.isPropertyAccessExpression(node)) {
       const prop = node.name.text;
       if (forbidden.has(prop) && prop !== "submit") reject(prop);
+      if (forbidLegacyTrialInThisHost && LEGACY_TRIAL_COMPILER_SYMBOLS.has(prop)) {
+        failures.add(`${path} accesses legacy ${prop}; use production-leg-compiler.ts`);
+      }
     }
     if (ts.isStringLiteral(node) && path === "execution/backrun-targets.ts" && node.text === "claim:") {
       failures.add(`${path} branches on protocol-specific literal "claim:" instead of opaque replacementGroupKey`);
@@ -701,7 +771,12 @@ export function executionBoundaryViolations(file: string, text: string): string[
             }
           }
         }
-        if (name === "compileSqlTrialLegsForPurpose") {
+        const isAliasedLegacyPurpose = name === "compileSqlTrialLegsForPurpose" ||
+          (aliasedLegacyTrialSymbols.has(name) && name !== "compileSqlTrialLegs");
+        if (forbidLegacyTrialInThisHost && aliasedLegacyTrialSymbols.has(name)) {
+          failures.add(`${path} calls forbidden legacy ${name}; use compileProductionCandidateLegs / compileProductionDirectCandidateLegsSync`);
+        }
+        if (isAliasedLegacyPurpose) {
           const arg0 = node.arguments[0];
           const arg1 = node.arguments[1];
           if (!arg0 || isUndefinedExpr(arg0)) {
@@ -720,8 +795,15 @@ export function executionBoundaryViolations(file: string, text: string): string[
             }
           }
         }
-        if (name === "compileSqlTrialLegs" || name === "resolveExecutionLegOptimization") {
+        if (
+          aliasedLegacyTrialSymbols.has(name) ||
+          aliasedProductionCompilerSymbols.has(name) ||
+          name === "resolveExecutionLegOptimization"
+        ) {
           const arg0 = node.arguments[0];
+          if (forbidLegacyTrialInThisHost && aliasedProductionCompilerSymbols.has(name) && (!arg0 || !ts.isObjectLiteralExpression(arg0))) {
+            failures.add(`${path} calls ${name} without explicit options literal specifying centralized purpose`);
+          }
           if (arg0 && ts.isObjectLiteralExpression(arg0)) {
             for (const p of arg0.properties) {
               const pName = ts.isPropertyAssignment(p)
@@ -730,8 +812,14 @@ export function executionBoundaryViolations(file: string, text: string): string[
               if (pName && FORBIDDEN_CALLER_EXEMPTION_PROPS.has(pName)) {
                 failures.add(`${path} passes forbidden caller exemption switch "${pName}" to ${name}`);
               }
-              if (pName === "liveOptimization" && ts.isPropertyAssignment(p) && isUndefinedExpr(p.initializer)) {
-                failures.add(`${path} passes liveOptimization: undefined to ${name}`);
+              if (pName === "liveOptimization") {
+                if (
+                  ts.isPropertyAssignment(p) && isUndefinedExpr(p.initializer)
+                ) {
+                  failures.add(`${path} passes liveOptimization: undefined to ${name}`);
+                } else if (aliasedProductionCompilerSymbols.has(name)) {
+                  failures.add(`${path} passes hand-wired liveOptimization to ${name}; use centralized purpose`);
+                }
               }
               if (pName === "purpose" && ts.isPropertyAssignment(p)) {
                 if (isUndefinedExpr(p.initializer)) {
@@ -744,11 +832,12 @@ export function executionBoundaryViolations(file: string, text: string): string[
                 }
               }
             }
-            if (name === "compileSqlTrialLegs" && path === "test/protocol-acceptance-test.ts") {
+            const isCompilerCall = aliasedLegacyTrialSymbols.has(name) || aliasedProductionCompilerSymbols.has(name);
+            if (isCompilerCall && path === "test/protocol-acceptance-test.ts") {
               const purposeProp = findObjectProp(arg0, "purpose");
               const liveOptProp = findObjectProp(arg0, "liveOptimization");
               if (liveOptProp) {
-                failures.add(`${path} must pass purpose: "acceptance-program-verify" to compileSqlTrialLegs instead of hand-wired liveOptimization`);
+                failures.add(`${path} must pass purpose: "acceptance-program-verify" to ${name} instead of hand-wired liveOptimization`);
               }
               if (
                 !purposeProp ||
@@ -756,11 +845,11 @@ export function executionBoundaryViolations(file: string, text: string): string[
                 !ts.isStringLiteralLike(purposeProp.initializer) ||
                 purposeProp.initializer.text !== "acceptance-program-verify"
               ) {
-                failures.add(`${path} calls compileSqlTrialLegs without required purpose: "acceptance-program-verify"`);
+                failures.add(`${path} calls ${name} without required purpose: "acceptance-program-verify"`);
               }
             }
             if (
-              name === "compileSqlTrialLegs" &&
+              isCompilerCall &&
               (path === "quoted-edge-funnel-gate.ts" || path === "rule4-causal-precision-replay.ts")
             ) {
               const purposeProp = findObjectProp(arg0, "purpose");
@@ -770,7 +859,7 @@ export function executionBoundaryViolations(file: string, text: string): string[
                 !ts.isStringLiteralLike(purposeProp.initializer) ||
                 purposeProp.initializer.text !== "quote-probe"
               ) {
-                failures.add(`${path} calls compileSqlTrialLegs without required purpose: "quote-probe"`);
+                failures.add(`${path} calls ${name} without required purpose: "quote-probe"`);
               }
             }
           }

@@ -266,8 +266,60 @@ export interface ParquetTouchBindingExtractionOutput {
   readonly loaded: LoadedTouchBindingsTable;
   readonly edgeFacts: ReadonlyMap<string, EdgeGroundTruthRefreshFact>;
   readonly externalContractFacts: ReadonlyMap<string, ExternalContractLogFact>;
+  readonly leafWriteFacts?: ReadonlyMap<string, ZeroLogLeafWriteFact>;
   readonly singletonTopicFacts: readonly SingletonTopicSampleFact[];
   readonly colabSessions: readonly ColabSessionReceipt[];
+}
+
+export type ExternalDependencyTouchClass =
+  | "observable"
+  | "readonly-static"
+  | "silent-mutable"
+  | "unknown";
+
+/**
+ * Shared Touch dependency classifier (Claim + Ready + Unified Acceptance):
+ * - Emitted logs (`logCount > 0` or `nonErc20LogCount > 0`) => `"observable"`
+ * - Proven 0-log AND proven 0-write (`writeCount === 0`) => `"readonly-static"` (skip binding, no quarantine)
+ * - Proven 0-log AND nonzero writes (`writeCount > 0`) => `"silent-mutable"` (quarantine fail-closed)
+ * - Missing / incomplete facts (`coverageComplete === false` or lacking facts) => `"unknown"` (fail closed)
+ */
+export function classifyExternalDependencyTouchFact(input: {
+  readonly extFact?: Pick<ExternalContractLogFact, "logCount" | "nonErc20LogCount"> | null;
+  readonly leafWriteFact?: Pick<ZeroLogLeafWriteFact, "writeCount" | "zeroLogWriteCount"> | null;
+  readonly probeResult?: {
+    readonly observable: boolean;
+    readonly nonErc20LogCount: number;
+    readonly logCount?: number;
+    readonly writeCount?: number;
+    readonly zeroLogWriteCount?: number;
+    readonly coverageComplete?: boolean;
+  } | null;
+}): ExternalDependencyTouchClass {
+  const { extFact, leafWriteFact, probeResult } = input;
+  if (probeResult?.coverageComplete === false) {
+    return "unknown";
+  }
+  const logs = Math.max(
+    extFact?.logCount ?? 0,
+    extFact?.nonErc20LogCount ?? 0,
+    probeResult?.logCount ?? 0,
+    probeResult?.nonErc20LogCount ?? 0,
+  );
+  if (probeResult?.observable === true || logs > 0) {
+    return "observable";
+  }
+  const hasZeroLogProof =
+    (probeResult !== undefined && probeResult !== null) ||
+    (extFact !== undefined && extFact !== null);
+  const writes = probeResult?.writeCount ?? leafWriteFact?.writeCount;
+  if (writes !== undefined && writes >= 0 && hasZeroLogProof) {
+    return writes === 0 ? "readonly-static" : "silent-mutable";
+  }
+  if (probeResult !== undefined && probeResult !== null && probeResult.logCount === undefined) {
+    return probeResult.observable ? "observable" : "silent-mutable";
+  }
+  return "unknown";
 }
 
 export interface EdgeWitnessCoordinate {
@@ -2002,311 +2054,24 @@ GROUP BY 1, 2;\n`;
     if (sched.colabSession) colabSessions.push(sched.colabSession);
   }
 
-  // 3b. External dependency contract log & distinct-settled-token facts (`logs` column ONLY, temp CSV semi-join).
-  const externalContractFacts = new Map<string, ExternalContractLogFact>();
-  if (externalTargets.size > 0) {
-    const sortedExt = [...externalTargets].sort();
-    const extAddressesCompact = sortedExt.join("\n");
-    const nonErc20Topics = `'${ERC20_TRANSFER_TOPIC0}','${ERC20_APPROVAL_TOPIC0}','${WETH_DEPOSIT_TOPIC0}','${WETH_WITHDRAWAL_TOPIC0}'`;
-    const aggScopeReg = productionLogScopeRegistry();
-    const wakeExcludedSet = new Set<string>([
-      ERC20_TRANSFER_TOPIC0,
-      ERC20_APPROVAL_TOPIC0,
-      WETH_DEPOSIT_TOPIC0,
-      WETH_WITHDRAWAL_TOPIC0,
-    ]);
-    for (const t of aggScopeReg.rateConservingVaultTopics) wakeExcludedSet.add(t.toLowerCase());
-    for (const t of aggScopeReg.p2pShareTransferTopics) wakeExcludedSet.add(t.toLowerCase());
-    const wakeExcludedTopics = [...wakeExcludedSet].sort().map((t) => `'${t}'`).join(",");
-
-    const buildExtLogsSql = (shardUris: readonly string[], localFrom: number, localTo: number, remote: boolean) => {
-      const base = buildStreamingParquetSelectSql({
-        shardUris,
-        selectBodySql: `  tx_hash,\n  block_number,\n  unnest(logs) AS l`,
-        whereSql: `block_number BETWEEN ${localFrom} AND ${localTo}\n  AND receipt_status = 1\n  AND len(logs) > 0`,
-        threads: 4,
-        filesPerStatement: 16,
-        remoteSecretPlaceholder: remote,
-      });
-      const selIdx = base.indexOf("SELECT\n");
-      const pre = base.slice(0, selIdx);
-      const unionBody = base
-        .slice(selIdx)
-        .trim()
-        .replace(/;+\s*$/, "")
-        .split(/;\s*\n(?=SELECT\n)/)
-        .join("\nUNION ALL\n");
-      return `${EXT_ADDR_TABLE_PLACEHOLDER}\n${pre}WITH u AS (
-${unionBody}
-),
-raw_l AS (
-  SELECT tx_hash, block_number, l FROM u
-  WHERE l.log_address IN (SELECT addr FROM _mev_ext_addrs)
-     OR (coalesce(l.topics[1], '') = '${ERC20_TRANSFER_TOPIC0}'
-         AND (coalesce(l.topics[2], '') IN (SELECT padded FROM _mev_ext_addrs)
-              OR coalesce(l.topics[3], '') IN (SELECT padded FROM _mev_ext_addrs)))
-),
-emit_agg AS (
-  SELECT
-    l.log_address AS address,
-    count(*)::BIGINT AS log_cnt,
-    count(*) FILTER (WHERE coalesce(l.topics[1], '') NOT IN (${nonErc20Topics}))::BIGINT AS non_erc20_cnt,
-    count(*) FILTER (WHERE coalesce(l.topics[1], '') NOT IN (${wakeExcludedTopics}))::BIGINT AS wake_cnt,
-    any_value(l.topics) FILTER (WHERE coalesce(l.topics[1], '') NOT IN (${nonErc20Topics})) AS biz_topics,
-    left(coalesce(any_value(l.data) FILTER (WHERE coalesce(l.topics[1], '') NOT IN (${nonErc20Topics})), '0x'), 2050) AS biz_data,
-    any_value(l.topics) AS any_topics,
-    left(coalesce(any_value(l.data), '0x'), 2050) AS any_data
-  FROM raw_l
-  WHERE l.log_address IN (SELECT addr FROM _mev_ext_addrs)
-  GROUP BY 1
-),
-tx_per_addr AS (
-  SELECT
-    l.log_address AS address,
-    tx_hash,
-    max(block_number) AS max_blk,
-    max(CASE WHEN coalesce(l.topics[1], '') NOT IN (${nonErc20Topics}) THEN 1 ELSE 0 END) AS has_biz,
-    max(CASE WHEN coalesce(l.topics[1], '') NOT IN (${wakeExcludedTopics}) THEN 1 ELSE 0 END) AS has_wake
-  FROM raw_l
-  WHERE l.log_address IN (SELECT addr FROM _mev_ext_addrs)
-  GROUP BY 1, 2
-),
-tx_agg AS (
-  SELECT
-    address,
-    list(tx_hash ORDER BY has_wake DESC, has_biz DESC, max_blk DESC)[1:8] AS sample_tx_hashes,
-    list(tx_hash ORDER BY max_blk DESC) FILTER (WHERE has_wake = 1)[1:12] AS sample_wake_tx_hashes
-  FROM tx_per_addr
-  GROUP BY 1
-),
-tok_pairs AS (
-  SELECT DISTINCT '0x' || right(l.topics[2], 40) AS address, l.log_address AS tok
-  FROM raw_l
-  WHERE coalesce(l.topics[1], '') = '${ERC20_TRANSFER_TOPIC0}' AND coalesce(l.topics[2], '') IN (SELECT padded FROM _mev_ext_addrs)
-  UNION
-  SELECT DISTINCT '0x' || right(l.topics[3], 40) AS address, l.log_address AS tok
-  FROM raw_l
-  WHERE coalesce(l.topics[1], '') = '${ERC20_TRANSFER_TOPIC0}' AND coalesce(l.topics[3], '') IN (SELECT padded FROM _mev_ext_addrs)
-),
-tok_agg AS (
-  SELECT address, list(DISTINCT tok) AS tokens
-  FROM tok_pairs
-  GROUP BY 1
-)
-SELECT
-  coalesce(e.address, t.address) AS address,
-  coalesce(e.log_cnt, 0) AS log_cnt,
-  coalesce(e.non_erc20_cnt, 0) AS non_erc20_cnt,
-  coalesce(e.wake_cnt, 0) AS wake_cnt,
-  coalesce(e.biz_topics, e.any_topics) AS sample_topics,
-  IF(e.biz_topics IS NOT NULL, e.biz_data, e.any_data) AS sample_data,
-  coalesce(t.tokens, []::VARCHAR[]) AS settled_tokens,
-  coalesce(tx.sample_tx_hashes, []::VARCHAR[]) AS sample_tx_hashes,
-  coalesce(tx.sample_wake_tx_hashes, []::VARCHAR[]) AS sample_wake_tx_hashes
-FROM emit_agg e
-FULL OUTER JOIN tok_agg t USING (address)
-LEFT JOIN tx_agg tx ON tx.address = coalesce(e.address, t.address);\n`;
-    };
-
-    // Scan recent 14,400 blocks first (or full window on small fixtures) — fast & covers active oracles/pools;
-    // if any external target still shows 0 logs, fall back to full window for just those remaining targets.
-    const extTokensAcc = new Map<string, Set<string>>();
-    const extSampleTxsAcc = new Map<string, string[]>();
-    const extWakeSampleTxsAcc = new Map<string, string[]>();
-    const foldExtRow = (r: Record<string, any>) => {
-      const address = String(r.address ?? "").toLowerCase();
-      if (!isNonZeroAddress(address)) return;
-      const logCnt = Number(r.log_cnt ?? 0);
-      const nonErc20Cnt = Number(r.non_erc20_cnt ?? 0);
-      const hasWakeCnt = r.wake_cnt !== undefined && r.wake_cnt !== null;
-      const wakeCnt = hasWakeCnt ? Number(r.wake_cnt) : 0;
-      let tokSet = extTokensAcc.get(address);
-      if (!tokSet) {
-        tokSet = new Set<string>();
-        extTokensAcc.set(address, tokSet);
-      }
-      if (Array.isArray(r.settled_tokens)) {
-        for (const t of r.settled_tokens) {
-          if (typeof t === "string" && t.length === 42 && tokSet.size < 256) tokSet.add(t.toLowerCase());
-        }
-      }
-      let txList = extSampleTxsAcc.get(address);
-      if (!txList) {
-        txList = [];
-        extSampleTxsAcc.set(address, txList);
-      }
-      if (Array.isArray(r.sample_tx_hashes)) {
-        for (const h of r.sample_tx_hashes) {
-          if (typeof h === "string" && /^0x[0-9a-f]{64}$/i.test(h)) {
-            const hl = h.toLowerCase();
-            if (!txList.includes(hl) && txList.length < 16) txList.push(hl);
-          }
-        }
-      }
-      let wakeTxList = extWakeSampleTxsAcc.get(address);
-      if (!wakeTxList) {
-        wakeTxList = [];
-        extWakeSampleTxsAcc.set(address, wakeTxList);
-      }
-      if (Array.isArray(r.sample_wake_tx_hashes)) {
-        for (const h of r.sample_wake_tx_hashes) {
-          if (typeof h === "string" && /^0x[0-9a-f]{64}$/i.test(h)) {
-            const hl = h.toLowerCase();
-            if (!wakeTxList.includes(hl) && wakeTxList.length < 24) wakeTxList.push(hl);
-          }
-        }
-      }
-      const prev = externalContractFacts.get(address);
-      const sampleTopics = Array.isArray(r.sample_topics)
-        ? r.sample_topics.map((x: unknown) => String(x).toLowerCase())
-        : null;
-      const newSample: WitnessLogSample | null =
-        sampleTopics && logCnt > 0
-          ? { address, topics: sampleTopics, data: String(r.sample_data ?? "0x").toLowerCase() }
-          : null;
-      const chosenSample =
-        prev?.sampleLog && (prev.nonErc20LogCount > 0 || nonErc20Cnt === 0)
-          ? prev.sampleLog
-          : newSample ?? prev?.sampleLog ?? null;
-      const mergedWakeCnt =
-        hasWakeCnt || prev?.wakeLogCount !== undefined ? (prev?.wakeLogCount ?? 0) + wakeCnt : undefined;
-      externalContractFacts.set(address, {
-        address,
-        logCount: (prev?.logCount ?? 0) + logCnt,
-        nonErc20LogCount: (prev?.nonErc20LogCount ?? 0) + nonErc20Cnt,
-        ...(mergedWakeCnt !== undefined ? { wakeLogCount: mergedWakeCnt } : {}),
-        distinctTransferTokens: tokSet.size,
-        sampleLog: chosenSample,
-        ...(txList.length > 0 ? { sampleTxHashes: [...txList] } : {}),
-        ...(wakeTxList.length > 0 ? { sampleWakeTxHashes: [...wakeTxList] } : {}),
-      });
-    };
-
-    const sched = await runParquetSegmentSchedule<
-      Record<string, unknown>,
-      { batch: readonly string[]; localFrom: number; localTo: number; mode: string; duckdbSql?: string },
-      { rows: ReadonlyArray<Record<string, any>> }
-    >({
-      storeUri,
-      winFrom,
-      winTo,
-      manifest,
-      workloadKey: "external_contract_logs",
-      label: `parquet-ext-contract-logs ${winFrom}..${winTo} (${sortedExt.length} addrs)`,
-      shardsPerBatch: 64,
-      stageBatchLimit: 16,
-      colabConfig: options.colabConfig,
-      localCacheDir: options.localCacheDir,
-      workerInit: { extAddressesCompact },
-      buildCloudTask: ({ localFrom, localTo, shardUris }) => ({
-        mode: "sql_rows",
-        duckdbSql: buildExtLogsSql(shardUris, localFrom, localTo, true),
-      }),
-      buildLocalTask: ({ localFrom, localTo, shardUris }) => ({
-        batch: shardUris,
-        localFrom,
-        localTo,
-        mode: "sql_rows",
-      }),
-      prepareLocalTask: (t) => ({
-        ...t,
-        duckdbSql: buildExtLogsSql(t.batch, t.localFrom, t.localTo, false),
-      }),
-      onBatchResult: (res) => {
-        for (const r of res.rows ?? []) foldExtRow(r);
-      },
-    });
-    if (sched.colabSession) colabSessions.push(sched.colabSession);
-  }
-
-  // 3c. Targeted leaf-write check ONLY for 0-log `STATICCALL` targets (distinguishes static registries from RocketStorage).
-  const zeroLogStaticTargets = [...staticOnlyCandidates]
-    .filter((addr) => !callTargetsSeen.has(addr) && (externalContractFacts.get(addr)?.logCount ?? 0) === 0)
-    .sort();
-  const leafWriteFacts = new Map<string, ZeroLogLeafWriteFact>();
-  if (zeroLogStaticTargets.length > 0) {
-    const extAddressesCompact = zeroLogStaticTargets.join("\n");
-    const provenStaticLines: string[] = [];
-    for (const addr of zeroLogStaticTargets) {
-      const sels = provenStaticSelectorsByTarget.get(addr);
-      if (sels && sels.size > 0) {
-        provenStaticLines.push(`${addr}:${[...sels].sort().join(",")}`);
-      }
-    }
-    const provenStaticSelectorsCompact = provenStaticLines.join("\n");
-    const selectBodySql = `  to_address,
-  traces,
-  logs`;
-    const buildLeafWriteSql = (shardUris: readonly string[], localFrom: number, localTo: number, remote: boolean) =>
-      `${EXT_ADDR_TABLE_PLACEHOLDER}\n` +
-      buildStreamingParquetSelectSql({
-        shardUris,
-        selectBodySql,
-        whereSql: `block_number BETWEEN ${localFrom} AND ${localTo}\n  AND receipt_status = 1\n  AND list_bool_or(list_transform(traces, lambda _sf: coalesce(_mev_ext_map.m[_sf.to_address] AND _sf.status = 1 AND _sf.trace_type = 'call' AND _sf.call_type = 'call' AND _sf.subtraces = 0 AND length(_sf.input) >= 10, false)))`,
-        threads: 4,
-        filesPerStatement: 4,
-        remoteSecretPlaceholder: remote,
-      }).replaceAll("FROM read_parquet(", "FROM _mev_ext_map, read_parquet(");
-
-    const sched = await runParquetSegmentSchedule<
-      Record<string, unknown>,
-      { batch: readonly string[]; localFrom: number; localTo: number; mode: string; duckdbSql?: string },
-      { leafWrites: readonly ZeroLogLeafWriteFact[] }
-    >({
-      storeUri,
-      winFrom,
-      winTo,
-      manifest,
-      workloadKey: "touch_bindings_leaf_writes_v3",
-      label: `parquet-zero-log-leaf-writes ${winFrom}..${winTo} (${zeroLogStaticTargets.length} addrs)`,
-      shardsPerBatch: 64,
-      stageBatchLimit: 16,
-      colabConfig: options.colabConfig,
-      localCacheDir: options.localCacheDir,
-      workerInit: { extAddressesCompact, provenStaticSelectorsCompact },
-      buildCloudTask: ({ localFrom, localTo, shardUris }) => ({
-        mode: "touch_bindings_leaf_writes",
-        duckdbSql: buildLeafWriteSql(shardUris, localFrom, localTo, true),
-      }),
-      buildLocalTask: ({ localFrom, localTo, shardUris }) => ({
-        batch: shardUris,
-        localFrom,
-        localTo,
-        mode: "touch_bindings_leaf_writes",
-      }),
-      prepareLocalTask: (t) => ({
-        ...t,
-        duckdbSql: buildLeafWriteSql(t.batch, t.localFrom, t.localTo, false),
-      }),
-      onBatchResult: (res) => {
-        for (const item of res.leafWrites ?? []) {
-          const prev = leafWriteFacts.get(item.target);
-          if (!prev) {
-            leafWriteFacts.set(item.target, item);
-          } else {
-            leafWriteFacts.set(item.target, {
-              target: item.target,
-              writeCount: prev.writeCount + item.writeCount,
-              coEmittingLogAddrs: [...new Set([...prev.coEmittingLogAddrs, ...item.coEmittingLogAddrs])].sort(),
-              coEmittingSampleLogs: {
-                ...(prev.coEmittingSampleLogs ?? {}),
-                ...(item.coEmittingSampleLogs ?? {}),
-              },
-              zeroLogWriteCount: (prev.zeroLogWriteCount ?? 0) + (item.zeroLogWriteCount ?? 0),
-              zeroLogTopLevelTargets: [
-                ...new Set([...(prev.zeroLogTopLevelTargets ?? []), ...(item.zeroLogTopLevelTargets ?? [])]),
-              ]
-                .sort()
-                .slice(0, 32),
-              missingTopLevelZeroLogWrites:
-                (prev.missingTopLevelZeroLogWrites ?? 0) + (item.missingTopLevelZeroLogWrites ?? 0),
-            });
-          }
-        }
-      },
-    });
-    if (sched.colabSession) colabSessions.push(sched.colabSession);
-  }
+  const {
+    externalContractFacts,
+    leafWriteFacts,
+  } = await runExternalDependencyLogsAndLeafWrites({
+    storeUri,
+    manifest,
+    winFrom,
+    winTo,
+    externalTargets,
+    callTargetsSeen,
+    staticOnlyCandidates,
+    provenStaticSelectorsByTarget,
+    logsWorkloadKey: "external_contract_logs",
+    leafWritesWorkloadKey: "touch_bindings_leaf_writes_v3",
+    colabConfig: options.colabConfig,
+    localCacheDir: options.localCacheDir,
+    colabSessions,
+  });
 
   return {
     coordsByEdgeKey,
@@ -2463,9 +2228,414 @@ LEFT JOIN tx_agg tx ON tx.address = coalesce(e.address, t.address);\n`;
     loaded,
     edgeFacts,
     externalContractFacts,
+    leafWriteFacts,
     singletonTopicFacts,
     colabSessions,
   };
+}
+
+async function runExternalDependencyLogsAndLeafWrites(input: {
+  readonly storeUri: string;
+  readonly manifest: ParquetStoreManifest;
+  readonly winFrom: number;
+  readonly winTo: number;
+  readonly externalTargets: ReadonlySet<string>;
+  readonly callTargetsSeen: ReadonlySet<string>;
+  readonly staticOnlyCandidates: ReadonlySet<string>;
+  readonly provenStaticSelectorsByTarget: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly logsWorkloadKey: string;
+  readonly leafWritesWorkloadKey: string;
+  readonly colabConfig?: Partial<ColabRunnerConfig>;
+  readonly localCacheDir?: string | null;
+  readonly colabSessions: ColabSessionReceipt[];
+}): Promise<{
+  readonly externalContractFacts: Map<string, ExternalContractLogFact>;
+  readonly leafWriteFacts: Map<string, ZeroLogLeafWriteFact>;
+}> {
+  const { storeUri, manifest, winFrom, winTo } = input;
+  const externalContractFacts = new Map<string, ExternalContractLogFact>();
+  const sortedExt = [...input.externalTargets].sort();
+  if (sortedExt.length > 0) {
+    const extAddressesCompact = sortedExt.join("\n");
+    const nonErc20Topics = `'${ERC20_TRANSFER_TOPIC0}','${ERC20_APPROVAL_TOPIC0}','${WETH_DEPOSIT_TOPIC0}','${WETH_WITHDRAWAL_TOPIC0}'`;
+    const aggScopeReg = productionLogScopeRegistry();
+    const wakeExcludedSet = new Set<string>([
+      ERC20_TRANSFER_TOPIC0,
+      ERC20_APPROVAL_TOPIC0,
+      WETH_DEPOSIT_TOPIC0,
+      WETH_WITHDRAWAL_TOPIC0,
+    ]);
+    for (const t of aggScopeReg.rateConservingVaultTopics) wakeExcludedSet.add(t.toLowerCase());
+    for (const t of aggScopeReg.p2pShareTransferTopics) wakeExcludedSet.add(t.toLowerCase());
+    const wakeExcludedTopics = [...wakeExcludedSet].sort().map((t) => `'${t}'`).join(",");
+
+    const buildExtLogsSql = (shardUris: readonly string[], localFrom: number, localTo: number, remote: boolean) => {
+      const base = buildStreamingParquetSelectSql({
+        shardUris,
+        selectBodySql: `  tx_hash,\n  block_number,\n  unnest(logs) AS l`,
+        whereSql: `block_number BETWEEN ${localFrom} AND ${localTo}\n  AND receipt_status = 1\n  AND len(logs) > 0`,
+        threads: 4,
+        filesPerStatement: 16,
+        remoteSecretPlaceholder: remote,
+      });
+      const selIdx = base.indexOf("SELECT\n");
+      const pre = base.slice(0, selIdx);
+      const unionBody = base
+        .slice(selIdx)
+        .trim()
+        .replace(/;+\s*$/, "")
+        .split(/;\s*\n(?=SELECT\n)/)
+        .join("\nUNION ALL\n");
+      return `${EXT_ADDR_TABLE_PLACEHOLDER}\n${pre}WITH u AS (
+${unionBody}
+),
+raw_l AS (
+  SELECT tx_hash, block_number, l FROM u
+  WHERE l.log_address IN (SELECT addr FROM _mev_ext_addrs)
+     OR (coalesce(l.topics[1], '') = '${ERC20_TRANSFER_TOPIC0}'
+         AND (coalesce(l.topics[2], '') IN (SELECT padded FROM _mev_ext_addrs)
+              OR coalesce(l.topics[3], '') IN (SELECT padded FROM _mev_ext_addrs)))
+),
+emit_agg AS (
+  SELECT
+    l.log_address AS address,
+    count(*)::BIGINT AS log_cnt,
+    count(*) FILTER (WHERE coalesce(l.topics[1], '') NOT IN (${nonErc20Topics}))::BIGINT AS non_erc20_cnt,
+    count(*) FILTER (WHERE coalesce(l.topics[1], '') NOT IN (${wakeExcludedTopics}))::BIGINT AS wake_cnt,
+    any_value(l.topics) FILTER (WHERE coalesce(l.topics[1], '') NOT IN (${nonErc20Topics})) AS biz_topics,
+    left(coalesce(any_value(l.data) FILTER (WHERE coalesce(l.topics[1], '') NOT IN (${nonErc20Topics})), '0x'), 2050) AS biz_data,
+    any_value(l.topics) AS any_topics,
+    left(coalesce(any_value(l.data), '0x'), 2050) AS any_data
+  FROM raw_l
+  WHERE l.log_address IN (SELECT addr FROM _mev_ext_addrs)
+  GROUP BY 1
+),
+tx_per_addr AS (
+  SELECT
+    l.log_address AS address,
+    tx_hash,
+    max(block_number) AS max_blk,
+    max(CASE WHEN coalesce(l.topics[1], '') NOT IN (${nonErc20Topics}) THEN 1 ELSE 0 END) AS has_biz,
+    max(CASE WHEN coalesce(l.topics[1], '') NOT IN (${wakeExcludedTopics}) THEN 1 ELSE 0 END) AS has_wake
+  FROM raw_l
+  WHERE l.log_address IN (SELECT addr FROM _mev_ext_addrs)
+  GROUP BY 1, 2
+),
+tx_agg AS (
+  SELECT
+    address,
+    list(tx_hash ORDER BY has_wake DESC, has_biz DESC, max_blk DESC)[1:8] AS sample_tx_hashes,
+    list(tx_hash ORDER BY max_blk DESC) FILTER (WHERE has_wake = 1)[1:12] AS sample_wake_tx_hashes
+  FROM tx_per_addr
+  GROUP BY 1
+),
+tok_pairs AS (
+  SELECT DISTINCT '0x' || right(l.topics[2], 40) AS address, l.log_address AS tok
+  FROM raw_l
+  WHERE coalesce(l.topics[1], '') = '${ERC20_TRANSFER_TOPIC0}' AND coalesce(l.topics[2], '') IN (SELECT padded FROM _mev_ext_addrs)
+  UNION
+  SELECT DISTINCT '0x' || right(l.topics[3], 40) AS address, l.log_address AS tok
+  FROM raw_l
+  WHERE coalesce(l.topics[1], '') = '${ERC20_TRANSFER_TOPIC0}' AND coalesce(l.topics[3], '') IN (SELECT padded FROM _mev_ext_addrs)
+),
+tok_agg AS (
+  SELECT address, list(DISTINCT tok) AS tokens
+  FROM tok_pairs
+  GROUP BY 1
+)
+SELECT
+  coalesce(e.address, t.address) AS address,
+  coalesce(e.log_cnt, 0) AS log_cnt,
+  coalesce(e.non_erc20_cnt, 0) AS non_erc20_cnt,
+  coalesce(e.wake_cnt, 0) AS wake_cnt,
+  coalesce(e.biz_topics, e.any_topics) AS sample_topics,
+  IF(e.biz_topics IS NOT NULL, e.biz_data, e.any_data) AS sample_data,
+  coalesce(t.tokens, []::VARCHAR[]) AS settled_tokens,
+  coalesce(tx.sample_tx_hashes, []::VARCHAR[]) AS sample_tx_hashes,
+  coalesce(tx.sample_wake_tx_hashes, []::VARCHAR[]) AS sample_wake_tx_hashes
+FROM emit_agg e
+FULL OUTER JOIN tok_agg t USING (address)
+LEFT JOIN tx_agg tx ON tx.address = coalesce(e.address, t.address);\n`;
+    };
+
+    const extTokensAcc = new Map<string, Set<string>>();
+    const extSampleTxsAcc = new Map<string, string[]>();
+    const extWakeSampleTxsAcc = new Map<string, string[]>();
+    const foldExtRow = (r: Record<string, any>) => {
+      const address = String(r.address ?? "").toLowerCase();
+      if (!isNonZeroAddress(address)) return;
+      const logCnt = Number(r.log_cnt ?? 0);
+      const nonErc20Cnt = Number(r.non_erc20_cnt ?? 0);
+      const hasWakeCnt = r.wake_cnt !== undefined && r.wake_cnt !== null;
+      const wakeCnt = hasWakeCnt ? Number(r.wake_cnt) : 0;
+      let tokSet = extTokensAcc.get(address);
+      if (!tokSet) {
+        tokSet = new Set<string>();
+        extTokensAcc.set(address, tokSet);
+      }
+      if (Array.isArray(r.settled_tokens)) {
+        for (const t of r.settled_tokens) {
+          if (typeof t === "string" && t.length === 42 && tokSet.size < 256) tokSet.add(t.toLowerCase());
+        }
+      }
+      let txList = extSampleTxsAcc.get(address);
+      if (!txList) {
+        txList = [];
+        extSampleTxsAcc.set(address, txList);
+      }
+      if (Array.isArray(r.sample_tx_hashes)) {
+        for (const h of r.sample_tx_hashes) {
+          if (typeof h === "string" && /^0x[0-9a-f]{64}$/i.test(h)) {
+            const hl = h.toLowerCase();
+            if (!txList.includes(hl) && txList.length < 16) txList.push(hl);
+          }
+        }
+      }
+      let wakeTxList = extWakeSampleTxsAcc.get(address);
+      if (!wakeTxList) {
+        wakeTxList = [];
+        extWakeSampleTxsAcc.set(address, wakeTxList);
+      }
+      if (Array.isArray(r.sample_wake_tx_hashes)) {
+        for (const h of r.sample_wake_tx_hashes) {
+          if (typeof h === "string" && /^0x[0-9a-f]{64}$/i.test(h)) {
+            const hl = h.toLowerCase();
+            if (!wakeTxList.includes(hl) && wakeTxList.length < 24) wakeTxList.push(hl);
+          }
+        }
+      }
+      const prev = externalContractFacts.get(address);
+      const sampleTopics = Array.isArray(r.sample_topics)
+        ? r.sample_topics.map((x: unknown) => String(x).toLowerCase())
+        : null;
+      const newSample: WitnessLogSample | null =
+        sampleTopics && logCnt > 0
+          ? { address, topics: sampleTopics, data: String(r.sample_data ?? "0x").toLowerCase() }
+          : null;
+      const chosenSample =
+        prev?.sampleLog && (prev.nonErc20LogCount > 0 || nonErc20Cnt === 0)
+          ? prev.sampleLog
+          : newSample ?? prev?.sampleLog ?? null;
+      const mergedWakeCnt =
+        hasWakeCnt || prev?.wakeLogCount !== undefined ? (prev?.wakeLogCount ?? 0) + wakeCnt : undefined;
+      externalContractFacts.set(address, {
+        address,
+        logCount: (prev?.logCount ?? 0) + logCnt,
+        nonErc20LogCount: (prev?.nonErc20LogCount ?? 0) + nonErc20Cnt,
+        ...(mergedWakeCnt !== undefined ? { wakeLogCount: mergedWakeCnt } : {}),
+        distinctTransferTokens: tokSet.size,
+        sampleLog: chosenSample,
+        ...(txList.length > 0 ? { sampleTxHashes: [...txList] } : {}),
+        ...(wakeTxList.length > 0 ? { sampleWakeTxHashes: [...wakeTxList] } : {}),
+      });
+    };
+
+    const sched = await runParquetSegmentSchedule<
+      Record<string, unknown>,
+      { batch: readonly string[]; localFrom: number; localTo: number; mode: string; duckdbSql?: string },
+      { rows: ReadonlyArray<Record<string, any>> }
+    >({
+      storeUri,
+      winFrom,
+      winTo,
+      manifest,
+      workloadKey: input.logsWorkloadKey,
+      label: `parquet-ext-contract-logs ${winFrom}..${winTo} (${sortedExt.length} addrs)`,
+      shardsPerBatch: 64,
+      stageBatchLimit: 16,
+      colabConfig: input.colabConfig,
+      localCacheDir: input.localCacheDir,
+      workerInit: { extAddressesCompact },
+      buildCloudTask: ({ localFrom, localTo, shardUris }) => ({
+        mode: "sql_rows",
+        duckdbSql: buildExtLogsSql(shardUris, localFrom, localTo, true),
+      }),
+      buildLocalTask: ({ localFrom, localTo, shardUris }) => ({
+        batch: shardUris,
+        localFrom,
+        localTo,
+        mode: "sql_rows",
+      }),
+      prepareLocalTask: (t) => ({
+        ...t,
+        duckdbSql: buildExtLogsSql(t.batch, t.localFrom, t.localTo, false),
+      }),
+      onBatchResult: (res) => {
+        for (const r of res.rows ?? []) foldExtRow(r);
+      },
+    });
+    if (sched.colabSession) input.colabSessions.push(sched.colabSession);
+    for (const addr of sortedExt) {
+      if (!externalContractFacts.has(addr)) {
+        externalContractFacts.set(addr, {
+          address: addr,
+          logCount: 0,
+          nonErc20LogCount: 0,
+          wakeLogCount: 0,
+          distinctTransferTokens: 0,
+          sampleLog: null,
+        });
+      }
+    }
+  }
+
+  const zeroLogStaticTargets = [...input.staticOnlyCandidates]
+    .filter((addr) => !input.callTargetsSeen.has(addr) && (externalContractFacts.get(addr)?.logCount ?? 0) === 0)
+    .sort();
+  const leafWriteFacts = new Map<string, ZeroLogLeafWriteFact>();
+  if (zeroLogStaticTargets.length > 0) {
+    const extAddressesCompact = zeroLogStaticTargets.join("\n");
+    const provenStaticLines: string[] = [];
+    for (const addr of zeroLogStaticTargets) {
+      const sels = input.provenStaticSelectorsByTarget.get(addr);
+      if (sels && sels.size > 0) {
+        provenStaticLines.push(`${addr}:${[...sels].sort().join(",")}`);
+      }
+    }
+    const provenStaticSelectorsCompact = provenStaticLines.join("\n");
+    const selectBodySql = `  to_address,
+  traces,
+  logs`;
+    const buildLeafWriteSql = (shardUris: readonly string[], localFrom: number, localTo: number, remote: boolean) =>
+      `${EXT_ADDR_TABLE_PLACEHOLDER}\n` +
+      buildStreamingParquetSelectSql({
+        shardUris,
+        selectBodySql,
+        whereSql: `block_number BETWEEN ${localFrom} AND ${localTo}\n  AND receipt_status = 1\n  AND list_bool_or(list_transform(traces, lambda _sf: coalesce(_mev_ext_map.m[_sf.to_address] AND _sf.status = 1 AND _sf.trace_type = 'call' AND _sf.call_type = 'call' AND _sf.subtraces = 0 AND length(_sf.input) >= 10, false)))`,
+        threads: 4,
+        filesPerStatement: 4,
+        remoteSecretPlaceholder: remote,
+      }).replaceAll("FROM read_parquet(", "FROM _mev_ext_map, read_parquet(");
+
+    const sched = await runParquetSegmentSchedule<
+      Record<string, unknown>,
+      { batch: readonly string[]; localFrom: number; localTo: number; mode: string; duckdbSql?: string },
+      { leafWrites: readonly ZeroLogLeafWriteFact[] }
+    >({
+      storeUri,
+      winFrom,
+      winTo,
+      manifest,
+      workloadKey: input.leafWritesWorkloadKey,
+      label: `parquet-zero-log-leaf-writes ${winFrom}..${winTo} (${zeroLogStaticTargets.length} addrs)`,
+      shardsPerBatch: 64,
+      stageBatchLimit: 16,
+      colabConfig: input.colabConfig,
+      localCacheDir: input.localCacheDir,
+      workerInit: { extAddressesCompact, provenStaticSelectorsCompact },
+      buildCloudTask: ({ localFrom, localTo, shardUris }) => ({
+        mode: "touch_bindings_leaf_writes",
+        duckdbSql: buildLeafWriteSql(shardUris, localFrom, localTo, true),
+      }),
+      buildLocalTask: ({ localFrom, localTo, shardUris }) => ({
+        batch: shardUris,
+        localFrom,
+        localTo,
+        mode: "touch_bindings_leaf_writes",
+      }),
+      prepareLocalTask: (t) => ({
+        ...t,
+        duckdbSql: buildLeafWriteSql(t.batch, t.localFrom, t.localTo, false),
+      }),
+      onBatchResult: (res) => {
+        for (const item of res.leafWrites ?? []) {
+          const prev = leafWriteFacts.get(item.target);
+          if (!prev) {
+            leafWriteFacts.set(item.target, item);
+          } else {
+            leafWriteFacts.set(item.target, {
+              target: item.target,
+              writeCount: prev.writeCount + item.writeCount,
+              coEmittingLogAddrs: [...new Set([...prev.coEmittingLogAddrs, ...item.coEmittingLogAddrs])].sort(),
+              coEmittingSampleLogs: {
+                ...(prev.coEmittingSampleLogs ?? {}),
+                ...(item.coEmittingSampleLogs ?? {}),
+              },
+              zeroLogWriteCount: (prev.zeroLogWriteCount ?? 0) + (item.zeroLogWriteCount ?? 0),
+              zeroLogTopLevelTargets: [
+                ...new Set([...(prev.zeroLogTopLevelTargets ?? []), ...(item.zeroLogTopLevelTargets ?? [])]),
+              ]
+                .sort()
+                .slice(0, 32),
+              missingTopLevelZeroLogWrites:
+                (prev.missingTopLevelZeroLogWrites ?? 0) + (item.missingTopLevelZeroLogWrites ?? 0),
+            });
+          }
+        }
+      },
+    });
+    if (sched.colabSession) input.colabSessions.push(sched.colabSession);
+    for (const addr of zeroLogStaticTargets) {
+      if (!leafWriteFacts.has(addr)) {
+        leafWriteFacts.set(addr, {
+          target: addr,
+          writeCount: 0,
+          coEmittingLogAddrs: [],
+          zeroLogWriteCount: 0,
+        });
+      }
+    }
+  }
+
+  return { externalContractFacts, leafWriteFacts };
+}
+
+/**
+ * Shared Parquet dependency facts lookup for any target addresses not covered by the Swap/Protocol pass
+ * (e.g. Claim `surplusFlow` external `STATICCALL` dependencies or cold Ready companion builds).
+ */
+export async function queryParquetExternalDependencyFacts(input: {
+  readonly parquetStoreUri?: string;
+  readonly manifest?: ParquetStoreManifest;
+  readonly addresses: readonly string[];
+  readonly fromBlock: number;
+  readonly toBlock: number;
+  readonly colabConfig?: Partial<ColabRunnerConfig>;
+  readonly localCacheDir?: string | null;
+}): Promise<{
+  readonly externalContractFacts: ReadonlyMap<string, ExternalContractLogFact>;
+  readonly leafWriteFacts: ReadonlyMap<string, ZeroLogLeafWriteFact>;
+}> {
+  const uniqueAddrs = [...new Set(input.addresses.map((a) => a.toLowerCase()).filter(isNonZeroAddress))].sort();
+  if (uniqueAddrs.length === 0) {
+    return {
+      externalContractFacts: new Map(),
+      leafWriteFacts: new Map(),
+    };
+  }
+  const storeUri = input.parquetStoreUri ?? DEFAULT_PARQUET_STORE_URI;
+  const manifest = input.manifest ?? (await readParquetStoreManifest(storeUri));
+  const rawFrom = input.fromBlock < input.toBlock ? input.fromBlock : manifest.window.fromBlock;
+  const rawTo = input.fromBlock < input.toBlock ? input.toBlock : manifest.window.toBlock;
+  const winFrom = Math.max(manifest.window.fromBlock, rawFrom);
+  const winTo = Math.min(manifest.window.toBlock, rawTo);
+  if (winTo < winFrom) {
+    throw new Error(
+      `Parquet external dependency query window ${rawFrom}..${rawTo} does not overlap manifest window ${manifest.window.fromBlock}..${manifest.window.toBlock}`,
+    );
+  }
+  const addrHash = sha256Hex(uniqueAddrs.join(",")).slice(0, 16);
+  const targetSet = new Set(uniqueAddrs);
+  const colabSessions: ColabSessionReceipt[] = [];
+  const { result } = await withColabA100AutoSession(async () => {
+    const out = await runExternalDependencyLogsAndLeafWrites({
+      storeUri,
+      manifest,
+      winFrom,
+      winTo,
+      externalTargets: targetSet,
+      callTargetsSeen: new Set<string>(),
+      staticOnlyCandidates: targetSet,
+      provenStaticSelectorsByTarget: new Map(),
+      logsWorkloadKey: `claim_ext_logs_${addrHash}`,
+      leafWritesWorkloadKey: `claim_leaf_writes_${addrHash}`,
+      colabConfig: input.colabConfig,
+      localCacheDir: input.localCacheDir,
+      colabSessions,
+    });
+    return out;
+  });
+  return result;
 }
 
 export type Rule43AggregateStatus = "PASS" | "FAIL" | "INCONCLUSIVE" | "NOT_EXECUTED";
@@ -2515,6 +2685,7 @@ export type Rule43OutcomeStatus = "PASS" | "FAIL" | "INCONCLUSIVE";
 export type Rule43SkipCategory =
   | "no_candidates"
   | "fetch_failed"
+  | "not_touched"
   | "suppressed"
   | "no_indirect_pools"
   | "compile_failed"
@@ -2529,6 +2700,7 @@ export function formatRule43SkipCounts(skipCounts?: Rule43SkipCounts): string {
   if (!skipCounts) return "";
   const order: readonly Rule43SkipCategory[] = [
     "no_candidates",
+    "not_touched",
     "suppressed",
     "no_indirect_pools",
     "compile_failed",

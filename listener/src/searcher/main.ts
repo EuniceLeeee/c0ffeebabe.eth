@@ -908,6 +908,7 @@ async function main(): Promise<void> {
       },
     })
     : undefined;
+  let backrunTriggerStartup: Promise<void> | undefined;
   if (enableBlockScan && !blindProductionAudit) {
     if (!wsHeadPrimary) {
       // HTTP remains the fallback when WS is unavailable. Both feed the same
@@ -937,7 +938,7 @@ async function main(): Promise<void> {
       }
     };
     if (backrunTrigger !== "off") {
-      void startPublicMempoolBackrunTrigger({
+      backrunTriggerStartup = startPublicMempoolBackrunTrigger({
         runtime: liveBlockScan,
         ensureBackrunRuntime: productionRuntime.ensureBackrunRuntime,
         provider,
@@ -950,7 +951,8 @@ async function main(): Promise<void> {
         env: process.env,
         evidence: recordSubmissionEvidence,
         sharedOrderflowJournal,
-      }).then((handle) => {
+        signal: blockScanRuntimeAbort.signal,
+      }).then(async (handle) => {
         backrunTriggerHandle = {
           victimRuntime: handle.victimRuntime,
           getStateStreamConnectionFlags: handle.getStateStreamConnectionFlags,
@@ -960,9 +962,12 @@ async function main(): Promise<void> {
             await closeAndRecordOrderflowJournal();
           },
         };
-        if (shuttingDown) void backrunTriggerHandle.stop();
-      }).catch((error) => {
-        void closeAndRecordOrderflowJournal();
+        if (shuttingDown) {
+          await backrunTriggerHandle.stop();
+        }
+      }).catch(async (error) => {
+        await closeAndRecordOrderflowJournal();
+        if (shuttingDown && error === blockScanRuntimeAbort.signal.reason) return;
         requestRuntimeStop.fail(error instanceof Error ? error : new Error(String(error)));
       });
     } else if (sharedOrderflowJournal) {
@@ -1008,6 +1013,7 @@ async function main(): Promise<void> {
       blockScanHeadFeed?.close();
       provider.removeAllListeners("block");
       try {
+        await backrunTriggerStartup?.catch(() => {});
         await backrunTriggerHandle?.stop().catch(() => {});
         const settled = await Promise.allSettled([
           productionRuntime.shutdown(),

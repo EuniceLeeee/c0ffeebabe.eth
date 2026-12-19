@@ -27,6 +27,7 @@ import {
   type EthSimulateV1PrefixCall,
   type EthSimulateV1Simulator,
   type ParametricCycleSimulationRequest,
+  type StartupPrefixExecutionResult,
   type StaticLoweringSimReceipt,
 } from "../simulator/eth-simulate-v1.js";
 import {
@@ -1109,6 +1110,9 @@ export class VictimOverlayEvaluator {
     readonly preCachedQuotes?: readonly BackrunPostVictimEdgeQuote[];
     readonly disabledOverlayEdgeIds?: readonly string[];
     readonly blockFeeRecipient?: string;
+    readonly victimTxHashOverride?: string;
+    readonly replacementUuidOverride?: string;
+    readonly victimSourceOverride?: BackrunEvaluatedWave["victimSource"];
     readonly evalBudgetMs?: number;
     readonly maxProbeEdges?: number;
     readonly onRound2Measured?: (measured: Round2ProbeMeasurement) => void;
@@ -1119,8 +1123,9 @@ export class VictimOverlayEvaluator {
     const { head } = input;
     const targetBlock = head.number + 1;
     const nextBaseFee = nextBlockBaseFee(head) ?? head.baseFeePerGas;
-    const replacementUuid = input.publicQuotes ? `public-atomic:${targetBlock}` : `state-stream:${input.streamName}:${targetBlock}`;
-    const evalTxHash = ethers.id(`${replacementUuid}:${input.snapshotSeq}`);
+    const defaultReplacementUuid = input.publicQuotes ? `public-atomic:${targetBlock}` : `state-stream:${input.streamName}:${targetBlock}`;
+    const replacementUuid = input.replacementUuidOverride ?? defaultReplacementUuid;
+    const evalTxHash = input.victimTxHashOverride?.toLowerCase() ?? ethers.id(`${defaultReplacementUuid}:${input.snapshotSeq}`);
 
     const headHashLower = head.hash.toLowerCase();
     if (head.number !== this.lastRejectCacheBlock || headHashLower !== this.lastRejectCacheHash) {
@@ -1201,7 +1206,7 @@ export class VictimOverlayEvaluator {
       return await this.evaluateFromImpact({
         evalTxHash,
         replacementUuid,
-        victimSource: isPublic ? "public-atomic" : "builder-state-stream",
+        victimSource: input.victimSourceOverride ?? (isPublic ? "public-atomic" : "builder-state-stream"),
         head,
         targetBlock,
         nextBaseFee,
@@ -1553,29 +1558,18 @@ export class VictimOverlayEvaluator {
             };
           }
           if (probeInputs.length > 0) {
-            attemptedEdgeIds.push(...probeEdgeIds);
-            const simResults = await compiler.simulator!.simulateStartupPrefixBatch(
-              probeInputs,
-              {
-                source: simSource,
-                header: simHeader,
-                prefixCalls: ethPrefixCalls,
-                ...(hasExtraStateDiff ? { extraStateDiffOverrides } : {}),
-                ...(blockFeeRecipient ? { blockFeeRecipient } : {}),
-              },
-              {
-                signal: controller.signal, deadlineAtMs,
-                onSimulationTiming: timing => {
-                  if (timing.phase === "rpc") round2MaxRpc = Math.max(round2MaxRpc ?? 0, timing.wallMs);
-                },
-              },
-            );
-            for (let i = 0; i < simResults.length; i++) {
-              const res = simResults[i]!;
-              const eid = probeEdgeIds[i]!;
+            // Pack 12 probes per 12M-gas call (3 calls = 36 probes per eth_simulateV1 envelope)
+            // so ~450k-gas probes never hit the 1.6M gasleft loop guard and trigger a 2nd serial RTT.
+            const BACKRUN_R2_ITEMS_PER_CALL = 12;
+            const settledIndices = new Set<number>();
+            const ingestProbeResult = (idx: number, res: StartupPrefixExecutionResult): void => {
+              if (settledIndices.has(idx)) return;
+              settledIndices.add(idx);
+              const eid = probeEdgeIds[idx]!;
+              attemptedEdgeIds.push(eid);
               if (res.kind !== "success" || res.receipts.length === 0) {
                 failedEdgeIds.push(eid);
-                continue;
+                return;
               }
               const last = res.receipts[res.receipts.length - 1]!;
               if (last.amountIn > 0n && last.amountOut > 0n) {
@@ -1587,6 +1581,46 @@ export class VictimOverlayEvaluator {
               } else {
                 failedEdgeIds.push(eid);
               }
+            };
+            let simResults: readonly StartupPrefixExecutionResult[];
+            try {
+              simResults = await compiler.simulator!.simulateStartupPrefixBatch(
+                probeInputs,
+                {
+                  source: simSource,
+                  header: simHeader,
+                  prefixCalls: ethPrefixCalls,
+                  ...(hasExtraStateDiff ? { extraStateDiffOverrides } : {}),
+                  ...(blockFeeRecipient ? { blockFeeRecipient } : {}),
+                },
+                {
+                  signal: controller.signal,
+                  deadlineAtMs,
+                  onSimulationTiming: (timing) => {
+                    if (timing.phase === "rpc") round2MaxRpc = Math.max(round2MaxRpc ?? 0, timing.wallMs);
+                  },
+                  onItemResult: ingestProbeResult,
+                },
+                BACKRUN_R2_ITEMS_PER_CALL,
+              );
+            } catch (err) {
+              // Salvage any completed parallel envelope quotes into PropAmmBlockQuoteCache before rethrowing
+              // so an aborted/preempted frame warms the cache instead of leaving subsequent frames cold.
+              if (attemptedEdgeIds.length > 0 && onRound2Measured) {
+                const unfinished = probeEdgeIds.filter((_, idx) => !settledIndices.has(idx));
+                onRound2Measured({
+                  quotes: newlyProbedQuotes,
+                  attemptedEdgeIds,
+                  failedEdgeIds,
+                  deferredEdgeIds: [...coldIndirectWarmQueue, ...unfinished],
+                  cappedEdgeIds,
+                  round2Ms: performance.now() - r2Start,
+                });
+              }
+              throw err;
+            }
+            for (let i = 0; i < simResults.length; i++) {
+              ingestProbeResult(i, simResults[i]!);
             }
           }
         } else {

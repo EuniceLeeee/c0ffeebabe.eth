@@ -44,6 +44,7 @@ import {
 } from "../claim/claim-touch-bindings.js";
 import { GENERATED_PRODUCTION_FAMILY_ENTRIES } from "../generated/production-family-entries.generated.js";
 import { resolveVerifiedOfflineOracleTouchFacts } from "../sql-oracle-touch-dependencies.js";
+import type { ExternalContractLogFact, ZeroLogLeafWriteFact } from "../parquet-edge-touch-bindings.js";
 import { compileSelectorNativeClaimFamily } from "../venues/selector-native-claim.js";
 import {
   selectorNativeFamilyId,
@@ -491,6 +492,8 @@ export async function materializeReadyCompanionTables(input: {
   readonly claimGate2Transport?: ClaimGate2Transport;
   readonly claimTraceCall?: ClaimTraceCallFn;
   readonly claimProbeObservability?: ClaimExternalObservabilityProbeFn;
+  readonly externalContractFacts?: ReadonlyMap<string, ExternalContractLogFact>;
+  readonly leafWriteFacts?: ReadonlyMap<string, ZeroLogLeafWriteFact>;
   readonly offlineTouchesByEdgeKey?: ReadonlyMap<string, readonly SqlExtraPoolTouch[]>;
   readonly offlineResourceKeysByEdgeKey?: ReadonlyMap<string, readonly string[]>;
   readonly offlineQuarantinedEdgeKeys?: ReadonlySet<string>;
@@ -715,6 +718,9 @@ export async function materializeReadyCompanionTables(input: {
               ...(effectiveRpcUrl ? { rpcUrl: effectiveRpcUrl } : {}),
               ...(input.claimTraceCall ? { traceCall: input.claimTraceCall } : {}),
               ...(input.claimProbeObservability ? { probeObservability: input.claimProbeObservability } : {}),
+              ...(input.externalContractFacts ? { externalContractFacts: input.externalContractFacts } : {}),
+              ...(input.leafWriteFacts ? { leafWriteFacts: input.leafWriteFacts } : {}),
+              ...(input.parquetStoreUri ? { parquetStoreUri: input.parquetStoreUri } : {}),
             });
             const rule4 = evaluateClaimRule4({
               selector: sel,

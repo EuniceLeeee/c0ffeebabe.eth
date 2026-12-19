@@ -4,38 +4,534 @@
   "signature": "function debond(uint256, address[], uint8[])",
   "domain": "protocol",
   "activation": {
-    "enabled": false,
+    "enabled": true,
     "envKey": "SEARCHER_FAMILY_SELECTOR_EE9C79DA_ENABLED"
+  },
+  "directState": {
+    "pool": "edge.poolAddress",
+    "assets": [
+      "edge.tokenIn",
+      "edge.tokenOut"
+    ],
+    "watch": "pool-touch",
+    "on": [
+      "call-target",
+      "log-emitter",
+      "asset-transfer-endpoint"
+    ],
+    "unclassifiedWatch": "each-block",
+    "discoveryRuleHash": "d7c6350cd24589a95e1dc25cad02f211f28899af45ec1b257045b7e128fe2ec7"
   },
   "programs": [
     {
-      "parameters": [
-        {
-          "path": [
-            0
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function indexTokens(uint256) view returns (address token, uint256 weighting, uint256 basePriceUSDX96, address c1, uint256 q1)"
           ],
-          "role": "amountIn"
-        },
-        {
-          "path": [
-            1
+          "endpointRead1": [
+            "function indexType() view returns (uint8)"
           ],
-          "role": "bound"
-        },
-        {
-          "path": [
-            2
-          ],
-          "role": "bound"
+          "endpointRead2": [
+            "function indexTokens(uint256) view returns (address token, uint256 weighting, uint256 basePriceUSDX96, address c1, uint256 q1)"
+          ]
         }
-      ],
+      },
       "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "indexTokens(uint256)",
+                      [
+                        0
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                },
+                {
+                  "id": "identity:ep1",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead1",
+                      "indexType()",
+                      []
+                    ]
+                  },
+                  "completion": "return-data"
+                },
+                {
+                  "id": "identity:ep2",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead2",
+                      "indexTokens(uint256)",
+                      [
+                        0
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "indexTokens(uint256)",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "ep1": {
+                      "op": "decodeCanonical",
+                      "args": [
+                        "endpointRead1",
+                        "indexType()",
+                        {
+                          "op": "get",
+                          "args": [
+                            {
+                              "op": "returned",
+                              "args": [
+                                "identity:ep1"
+                              ]
+                            },
+                            "data"
+                          ]
+                        },
+                        0
+                      ]
+                    },
+                    "ep2": {
+                      "op": "decodeCanonical",
+                      "args": [
+                        "endpointRead2",
+                        "indexTokens(uint256)",
+                        {
+                          "op": "get",
+                          "args": [
+                            {
+                              "op": "returned",
+                              "args": [
+                                "identity:ep2"
+                              ]
+                            },
+                            "data"
+                          ]
+                        },
+                        1
+                      ]
+                    }
+                  }
+                },
+                {
+                  "assert": {
+                    "op": "eq",
+                    "args": [
+                      "$r.ep1",
+                      {
+                        "op": "uint",
+                        "args": [
+                          "0"
+                        ]
+                      }
+                    ]
+                  },
+                  "error": "identity check failed: indexType"
+                },
+                {
+                  "assert": {
+                    "op": "eq",
+                    "args": [
+                      "$r.ep2",
+                      {
+                        "op": "uint",
+                        "args": [
+                          "100000000000000000000"
+                        ]
+                      }
+                    ]
+                  },
+                  "error": "identity check failed: indexTokens"
+                },
+                {
+                  "return": {
+                    "direction": "peapods-debond-single-asset-v2",
+                    "tokenIn": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            "$target"
+                          ]
+                        }
+                      ]
+                    },
+                    "tokenOut": "$r.ep0"
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
         "descriptor": {
-          "tokenIn": "$target"
+          "direction": "peapods-debond-single-asset-v2",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          }
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "independentIdentity",
+      "values": {
+        "abi": {
+          "endpointRead0": [
+            "function indexTokens(uint256) view returns (address token, uint256 weighting, uint256 basePriceUSDX96, address c1, uint256 q1)"
+          ],
+          "endpointRead1": [
+            "function indexType() view returns (uint8)"
+          ],
+          "endpointRead2": [
+            "function indexTokens(uint256) view returns (address token, uint256 weighting, uint256 basePriceUSDX96, address c1, uint256 q1)"
+          ]
+        }
+      },
+      "binding": {
+        "flow": {
+          "version": 1,
+          "steps": [
+            {
+              "id": "identity",
+              "requirements": {
+                "transports": [
+                  "eth-call"
+                ]
+              },
+              "requests": [
+                {
+                  "id": "identity:ep0",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead0",
+                      "indexTokens(uint256)",
+                      [
+                        0
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                },
+                {
+                  "id": "identity:ep1",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead1",
+                      "indexType()",
+                      []
+                    ]
+                  },
+                  "completion": "return-data"
+                },
+                {
+                  "id": "identity:ep2",
+                  "kind": "eth-call",
+                  "to": "$target",
+                  "data": {
+                    "op": "encode",
+                    "args": [
+                      "endpointRead2",
+                      "indexTokens(uint256)",
+                      [
+                        0
+                      ]
+                    ]
+                  },
+                  "completion": "return-data"
+                }
+              ],
+              "decode": [
+                {
+                  "let": "r",
+                  "value": {
+                    "ep0": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            {
+                              "op": "decodeCanonical",
+                              "args": [
+                                "endpointRead0",
+                                "indexTokens(uint256)",
+                                {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "op": "returned",
+                                      "args": [
+                                        "identity:ep0"
+                                      ]
+                                    },
+                                    "data"
+                                  ]
+                                },
+                                0
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    "ep1": {
+                      "op": "decodeCanonical",
+                      "args": [
+                        "endpointRead1",
+                        "indexType()",
+                        {
+                          "op": "get",
+                          "args": [
+                            {
+                              "op": "returned",
+                              "args": [
+                                "identity:ep1"
+                              ]
+                            },
+                            "data"
+                          ]
+                        },
+                        0
+                      ]
+                    },
+                    "ep2": {
+                      "op": "decodeCanonical",
+                      "args": [
+                        "endpointRead2",
+                        "indexTokens(uint256)",
+                        {
+                          "op": "get",
+                          "args": [
+                            {
+                              "op": "returned",
+                              "args": [
+                                "identity:ep2"
+                              ]
+                            },
+                            "data"
+                          ]
+                        },
+                        1
+                      ]
+                    }
+                  }
+                },
+                {
+                  "assert": {
+                    "op": "eq",
+                    "args": [
+                      "$r.ep1",
+                      {
+                        "op": "uint",
+                        "args": [
+                          "0"
+                        ]
+                      }
+                    ]
+                  },
+                  "error": "identity check failed: indexType"
+                },
+                {
+                  "assert": {
+                    "op": "eq",
+                    "args": [
+                      "$r.ep2",
+                      {
+                        "op": "uint",
+                        "args": [
+                          "100"
+                        ]
+                      }
+                    ]
+                  },
+                  "error": "identity check failed: indexTokens"
+                },
+                {
+                  "return": {
+                    "direction": "peapods-debond-single-asset-v3",
+                    "tokenIn": {
+                      "op": "lower",
+                      "args": [
+                        {
+                          "op": "address",
+                          "args": [
+                            "$target"
+                          ]
+                        }
+                      ]
+                    },
+                    "tokenOut": "$r.ep0"
+                  }
+                }
+              ]
+            }
+          ],
+          "result": "$steps.identity"
+        },
+        "descriptor": {
+          "direction": "peapods-debond-single-asset-v3",
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$binding.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$binding.tokenOut"
+            ]
+          }
+        }
+      },
+      "checks": [
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenIn",
+              "$scope.tokenIn"
+            ]
+          },
+          "error": "identity input differs from edge"
+        },
+        {
+          "assert": {
+            "op": "sameAddress",
+            "args": [
+              "$descriptor.tokenOut",
+              "$scope.tokenOut"
+            ]
+          },
+          "error": "identity output differs from edge"
+        }
+      ]
+    },
+    {
+      "type": "execution",
+      "resourceValues": {
+        "inputs": [
+          "sqlEdge"
+        ]
+      },
+      "routes": {
+        "directions": [
+          {
+            "id": "debond",
+            "enabled": true,
+            "tokenIn": "$descriptor.tokenIn",
+            "tokenOut": "$descriptor.tokenOut",
+            "taxonomy": {
+              "slotKind": "protocol",
+              "protocolAction": "redeem"
+            }
+          }
+        ],
+        "resource": {
+          "target": "$descriptor.target"
         }
       },
       "execution": {
         "version": 2,
+        "requireCanonicalSource": true,
         "settlement": {
           "directOutput": false
         },
@@ -44,12 +540,23 @@
           "$route.tokenIn",
           "$route.tokenOut"
         ],
+        "contextChecks": [
+          {
+            "condition": {
+              "op": "not",
+              "args": [
+                "$externalRecipient"
+              ]
+            },
+            "error": "Peapods debond transfers underlying only to msg.sender"
+          }
+        ],
         "steps": [
           {
             "id": "debond",
             "call": {
               "target": "$target",
-              "signature": "function debond(uint256,address[],uint8[])",
+              "signature": "function debond(uint256, address[], uint8[])",
               "args": [
                 {
                   "runtime": "amountIn"
@@ -77,14 +584,14 @@
           },
           {
             "kind": "unchanged-token",
-            "token": "$route.tokenIn",
-            "account": "$recipient",
+            "token": "$route.tokenOut",
+            "account": "$executor",
             "when": "$externalRecipient"
           },
           {
             "kind": "unchanged-token",
-            "token": "$route.tokenOut",
-            "account": "$executor",
+            "token": "$route.tokenIn",
+            "account": "$recipient",
             "when": "$externalRecipient"
           },
           {
@@ -92,10 +599,23 @@
           }
         ]
       },
-      "meta": {
-        "sourceFamily": "peapods-debond",
-        "migrationKey": "typed:peapods-debond:single-asset",
-        "sourceCommit": "fdb859a9b9b606a38c3b7afa52452752849ee465"
+      "refreshPolicy": "on-touch",
+      "sourceRefreshPolicy": "on-touch",
+      "projection": {
+        "descriptor": {
+          "tokenIn": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenIn"
+            ]
+          },
+          "tokenOut": {
+            "op": "address",
+            "args": [
+              "$sqlEdge.tokenOut"
+            ]
+          }
+        }
       }
     }
   ]

@@ -51,7 +51,9 @@ export function isEvmExecutionRevertError(err: unknown): boolean {
   const isTransportFailure =
     msg.includes("429") ||
     msg.includes("rate limit") ||
+    msg.includes("rate-limit") ||
     msg.includes("too many requests") ||
+    msg.includes("compute units per second") ||
     msg.includes("timeout") ||
     msg.includes("timed out") ||
     msg.includes("econnreset") ||
@@ -75,10 +77,17 @@ export function isEvmExecutionRevertError(err: unknown): boolean {
   if (e.evmRevert === true) return true;
   if (code === "CALL_EXCEPTION") return true;
   if (rpcCode === 3) return true;
+  if (
+    (rpcCode === -32000 || rpcCode === -32003 || rpcCode === -32015) &&
+    /^evm error:\s+[a-z][a-z0-9_]*$/.test(msg.trim())
+  ) {
+    return true;
+  }
   return (
     msg.includes("execution reverted") ||
     msg.includes("vm execution error") ||
     msg.includes("invalid opcode") ||
+    msg.includes("invalidfeopcode") ||
     msg.includes("out of gas") ||
     msg.includes("stack underflow") ||
     msg.includes("stack overflow") ||
@@ -817,29 +826,7 @@ export async function resolveVerifiedOfflineOracleTouchFacts(input: {
           const rpcErr = new Error(errMsg) as Error & { rpcCode?: number; data?: unknown; evmRevert?: boolean };
           if (typeof errObj.code === "number") rpcErr.rpcCode = errObj.code;
           if (errObj.data !== undefined) rpcErr.data = errObj.data;
-          const lower = errMsg.toLowerCase();
-          const isNonRevertNodeErr =
-            lower.includes("429") ||
-            lower.includes("rate limit") ||
-            lower.includes("rate-limit") ||
-            lower.includes("too many requests") ||
-            lower.includes("compute units per second") ||
-            lower.includes("timeout") ||
-            lower.includes("header not found") ||
-            lower.includes("missing trie node") ||
-            lower.includes("internal error") ||
-            errObj.code === -32603 ||
-            errObj.code === -32005 ||
-            errObj.code === -32002;
-          if (
-            !isNonRevertNodeErr &&
-            (errObj.code === 3 ||
-              lower.includes("execution reverted") ||
-              lower.includes("vm execution error") ||
-              lower.includes("invalid opcode") ||
-              lower.includes("out of gas") ||
-              lower.includes("revert"))
-          ) {
+          if (isEvmExecutionRevertError(rpcErr)) {
             rpcErr.evmRevert = true;
           }
           throw rpcErr;

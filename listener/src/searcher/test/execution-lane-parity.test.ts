@@ -28,8 +28,20 @@ import {
   resolveExecutionLegOptimizationWithPolicy,
   type ExecutionLegSessionHandle,
 } from "../execution/execution-leg-policy.js";
+import {
+  compileProductionCandidateLegs,
+  ProductionCompilerWiringError,
+} from "../execution/production-leg-compiler.js";
+import { createNodeStrictSourceSimulation } from "../node-strict-source-simulation.js";
+import { createRpcRule43CausalProbers } from "../rule4-causal-precision-replay.js";
+import { createNodeFundingCache } from "../simulator/node-input-funding.js";
+import { PRODUCTION_BOTVM_ADDRESS, PRODUCTION_BOTVM_OWNER } from "../production-startup-package.mjs";
 import { compileSqlTrialLegs } from "../venues/selector-native-sql-trial.js";
-import { issueDirectSelectorSourceIdentity } from "../venues/selector-source-identity.js";
+import type { CanonicalSource } from "../venues/adapter-request-program.js";
+import { isSelfContainedBatchProbeCreditPlugin } from "../venues/declarative-execution.js";
+import { sqlExecutionDefinitionForModule } from "../venues/selector-native-credit-definition.js";
+import type { SelectorNativeExecutionDefinition } from "../venues/selector-native-definition.js";
+import { issueDirectSelectorSourceIdentity, readSelectorSourceIdentity } from "../venues/selector-source-identity.js";
 import { sqlSelectorModules } from "../sql-edge-live-producer.js";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -1018,4 +1030,352 @@ test("C01 + C03: purpose-sealed compilation separates quote-probe from execution
     gate3Violations.length > 0,
     "C03: weakening ONE Gate 3 compileSqlTrialLegs call to liveOptimization: undefined must be caught",
   );
+});
+
+test("INHERIT_QUOTE: unified compiler covers all 5 Credit families offline, enforces centralized purpose policy, and blocks AST bypasses", async () => {
+  const fixturePath = resolve(import.meta.dirname, "fixtures/credit-rule43-anchor-rpc.json");
+  const fix = JSON.parse(readFileSync(fixturePath, "utf8")) as {
+    readonly anchorBlock: number;
+    readonly parentBlock: number;
+    readonly parentHash: string;
+    readonly timestamp: string;
+    readonly baseFeePerGas: string;
+    readonly edges: Record<string, SqlPriceEdge>;
+    readonly responses: Record<string, unknown>;
+  };
+
+  const RECORDER_SENTINEL = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const normalizeRpc = (method: string, params: readonly unknown[]) => {
+    let recorder: string | null = null;
+    if (method === "eth_simulateV1" || method === "debug_traceCall") {
+      const p0 = params[0] as { blockStateCalls?: Array<{ stateOverrides?: Record<string, { code?: string }> }> };
+      const p2 = params[2] as { stateOverrides?: Record<string, { code?: string }> } | undefined;
+      const ov = method === "eth_simulateV1" ? p0?.blockStateCalls?.[0]?.stateOverrides : p2?.stateOverrides;
+      if (ov && typeof ov === "object") {
+        for (const [addr, val] of Object.entries(ov)) {
+          if (typeof val?.code === "string" && val.code.startsWith("0x3373")) {
+            recorder = addr.toLowerCase();
+            break;
+          }
+        }
+      }
+    }
+    const cloned = structuredClone(params) as any[];
+    if (recorder) {
+      const ov = method === "eth_simulateV1" ? cloned[0].blockStateCalls[0].stateOverrides : cloned[2].stateOverrides;
+      for (const val of Object.values(ov) as Array<{ stateDiff?: Record<string, string> }>) {
+        if (val?.stateDiff) {
+          for (const k of Object.keys(val.stateDiff)) val.stateDiff[k] = "0x__DIAG_KEY__";
+        }
+      }
+      return {
+        key: JSON.stringify([method, cloned]).replaceAll(recorder.slice(2), RECORDER_SENTINEL),
+        recorder,
+      };
+    }
+    return { key: JSON.stringify([method, params]), recorder: null };
+  };
+
+  const normalizedResponses = new Map<string, { readonly value: unknown; readonly recorder: string | null }>();
+  for (const [k, v] of Object.entries(fix.responses)) {
+    const [m, p] = JSON.parse(k) as [string, readonly unknown[]];
+    const { key, recorder } = normalizeRpc(m, p);
+    normalizedResponses.set(key, { value: v, recorder });
+  }
+
+  const offlineRpc = async (method: string, params: readonly unknown[]): Promise<unknown> => {
+    const { key, recorder } = normalizeRpc(method, params);
+    const hit = normalizedResponses.get(key);
+    if (hit) {
+      if (hit.recorder && recorder && hit.recorder !== recorder) {
+        return JSON.parse(JSON.stringify(hit.value).replaceAll(hit.recorder.slice(2), recorder.slice(2)));
+      }
+      return structuredClone(hit.value);
+    }
+    const tag = params[1] as { blockHash?: string } | undefined;
+    if (method === "eth_getCode" && typeof params[0] === "string" && tag?.blockHash === fix.parentHash) {
+      return "0x";
+    }
+    throw new Error(`Missing offline RPC mock in INHERIT_QUOTE: ${key.slice(0, 240)}`);
+  };
+
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    throw new Error("INHERIT_QUOTE forbids live network fetch");
+  };
+
+  const defs = new Map<string, SelectorNativeExecutionDefinition>();
+  for (const sel of Object.keys(fix.edges)) {
+    const mod = sqlSelectorModules.get(sel)!;
+    assert.ok(mod, `missing registered module for ${sel}`);
+    defs.set(
+      sel,
+      mod.definition.domain === "credit"
+        ? sqlExecutionDefinitionForModule(mod.definition)
+        : (mod.definition as SelectorNativeExecutionDefinition),
+    );
+  }
+
+  const resolveOfflineIdentity = async (
+    definition: SelectorNativeExecutionDefinition,
+    edge: SqlPriceEdge,
+    source: CanonicalSource,
+    pinnedBlockHash?: string,
+  ) => {
+    if (!definition.directState || sqlSelectorModules.get(edge.selector.toLowerCase())?.definition.domain === "credit") {
+      return undefined;
+    }
+    const coords = {
+      chainId: 1 as const,
+      selector: edge.selector.toLowerCase(),
+      poolAddress: edge.poolAddress.toLowerCase(),
+      ...(edge.poolId === null ? {} : { poolId: edge.poolId }),
+      ...(edge.poolNamespace === null ? {} : { poolNamespace: edge.poolNamespace }),
+      tokenIn: edge.tokenIn.toLowerCase(),
+      ...(edge.tokenInId === null ? {} : { tokenInId: edge.tokenInId }),
+      tokenOut: edge.tokenOut.toLowerCase(),
+      ...(edge.tokenOutId === null ? {} : { tokenOutId: edge.tokenOutId }),
+      ...(edge.hookData ? { hookData: edge.hookData } : {}),
+    };
+    if (definition.programs.some((p) => p.type === "independentIdentity")) {
+      const rRef = { blockHash: pinnedBlockHash ?? fix.parentHash, requireCanonical: true };
+      const rpcId = await readSelectorSourceIdentity({
+        definition,
+        edge: coords,
+        source,
+        readRequests: async (reqs) =>
+          Promise.all(
+            reqs.map(async (r) => {
+              try {
+                const raw =
+                  r.kind === "eth-call"
+                    ? await offlineRpc("eth_call", [{ to: r.to, data: r.data }, rRef])
+                    : r.kind === "get-storage"
+                      ? await offlineRpc("eth_getStorageAt", [r.address, r.slot, rRef])
+                      : await offlineRpc("eth_getCode", [r.address, rRef]);
+                return {
+                  id: r.id,
+                  ok: true as const,
+                  source,
+                  completion: "returned" as const,
+                  data: String(raw).toLowerCase(),
+                  provenance: { kind: "anvil-fork-rpc" as const, fingerprint: source.hash },
+                };
+              } catch {
+                if (r.kind !== "eth-call") throw new Error("non-call identity read failed offline");
+                return {
+                  id: r.id,
+                  ok: true as const,
+                  source,
+                  completion: "reverted-as-declared" as const,
+                  data: "0x",
+                  provenance: { kind: "anvil-fork-rpc" as const, fingerprint: source.hash },
+                };
+              }
+            }),
+          ),
+      });
+      if (rpcId.matches[0]) return rpcId.matches[0];
+    }
+    return issueDirectSelectorSourceIdentity({ definition, edge: coords, source }).matches[0];
+  };
+
+  const preSource: CanonicalSource = { number: fix.parentBlock, hash: fix.parentHash, generation: 1 };
+  const ref = { blockHash: fix.parentHash, requireCanonical: true };
+  const fundingCache = createNodeFundingCache();
+  const sim = createNodeStrictSourceSimulation({
+    identity: { source: preSource, chainId: 1, rpcUrl: "http://127.0.0.1:1" },
+    executionGasLimit: 0x1000000,
+    timeoutMs: 30_000,
+    executor: PRODUCTION_BOTVM_ADDRESS,
+    executorRuntimeCode: loadBotVmRuntimeCode(PRODUCTION_BOTVM_OWNER),
+    allowExecutorCodeOverride: true,
+    simulationMethod: "eth_simulateV1",
+    tracePolicy: "allow",
+    fundingCache,
+    rpcSend: offlineRpc,
+    onFatal() {},
+  });
+
+  try {
+    let batchedCredit = 0;
+    let exactCredit = 0;
+    for (const [sel, edge] of Object.entries(fix.edges)) {
+      const mod = sqlSelectorModules.get(sel)!;
+      const isCredit = mod.definition.domain === "credit";
+      const compiled = await compileProductionCandidateLegs({
+        purpose: "quote-probe",
+        edge,
+        source: preSource,
+        amountIn: sel === "0xf3fef3a3" ? 250_000_000n : 100_000_000n,
+        executor: PRODUCTION_BOTVM_ADDRESS,
+        transactionOrigin: PRODUCTION_BOTVM_OWNER,
+        selectorDefinitions: defs,
+        pinnedBlockHash: fix.parentHash,
+        resolveIdentity: resolveOfflineIdentity,
+        readCall: (to, data) => offlineRpc("eth_call", [{ to, data }, ref]).then(String),
+        readCode: (addr) => offlineRpc("eth_getCode", [addr, ref]).then(String),
+        readStorage: (addr, slot) => offlineRpc("eth_getStorageAt", [addr, slot, ref]).then(String),
+        simulationTransport: sim.transport,
+      });
+      assert.ok(compiled.legs.length >= 1, `${sel} must compile >=1 leg offline: ${compiled.issues.join("; ")}`);
+      assert.ok(compiled.legs[0]!.leg.program.startsWith("0x01"), `${sel} must emit valid BotVM program`);
+      if (isCredit) {
+        if (isSelfContainedBatchProbeCreditPlugin(mod.plugin)) {
+          batchedCredit++;
+          assert.equal(compiled.isBatchProbeCredit, true);
+        } else {
+          exactCredit++;
+          assert.equal(compiled.isBatchProbeCredit, false);
+          assert.equal(typeof compiled.quoteExactCreditAtPrefixState, "function");
+          const exactOut = await compiled.quoteExactCreditAtPrefixState!({
+            prefixCalls: [],
+            lockedBlockOverrides: {
+              number: `0x${fix.anchorBlock.toString(16)}`,
+              time: fix.timestamp,
+              baseFeePerGas: fix.baseFeePerGas,
+              gasLimit: "0x10000000",
+            },
+            parentBlockHash: fix.parentHash,
+            fundingCache,
+            rpcSend: offlineRpc,
+          });
+          assert.equal(exactOut.kind, "quoted");
+          if (exactOut.kind === "quoted") assert.ok(exactOut.amountOut > 0n);
+        }
+      }
+    }
+    assert.equal(batchedCredit, 4, "must cover all 4 BatchProbe Credit families");
+    assert.equal(exactCredit, 1, "must cover exact-quote ($creditQuote) Comet family");
+
+    // G04: unregistered selector must fail fast with ProductionCompilerWiringError
+    const rogueEdge = makeSqlEdge({
+      selector: "0xdeadbeef",
+      poolAddress: FERMI_POOL,
+      tokenIn: USDC,
+      tokenOut: WETH,
+    });
+    await assert.rejects(
+      () =>
+        compileProductionCandidateLegs({
+          purpose: "quote-probe",
+          edge: rogueEdge,
+          source: preSource,
+          executor: PRODUCTION_BOTVM_ADDRESS,
+          transactionOrigin: PRODUCTION_BOTVM_OWNER,
+          selectorDefinitions: new Map(),
+        }),
+      (err) => err instanceof ProductionCompilerWiringError,
+      "G04: unregistered selector must throw ProductionCompilerWiringError",
+    );
+
+    // G03: untouched tx_k receipt must classify strictly as not_touched (never suppressed)
+    const swapEdge = fix.edges["0x022c0d9f"]!;
+    const targetAddress = `0x${"6".repeat(40)}`;
+    const missedTxHash = `0x${"a".repeat(64)}`;
+    const missedTx = {
+      hash: missedTxHash,
+      blockNumber: fix.anchorBlock,
+      transactionIndex: 0,
+      nonce: 0,
+      from: `0x${"1".repeat(40)}`,
+      to: `0x${"2".repeat(40)}`,
+      data: "0x",
+      value: "0x0",
+    };
+    const missedReceipt = {
+      transactionHash: missedTxHash,
+      blockHash: `0x${"b".repeat(64)}`,
+      index: 0,
+      status: 1,
+      blockNumber: fix.anchorBlock,
+      logs: [{ address: `0x${"8".repeat(40)}`, topics: [`0x${"4".repeat(64)}`], data: "0x", index: 0 }],
+    };
+    const slice = {
+      selector: swapEdge.selector,
+      totalPhysicalPools: 1,
+      bindingFingerprint: "fixture",
+      boundEdges: [swapEdge],
+    };
+    const prober = createRpcRule43CausalProbers({
+      rpcSend: offlineRpc,
+      fetchTx: async () => {
+        throw new Error("unexpected fetchTx");
+      },
+      fetchReceipt: async () => {
+        throw new Error("unexpected fetchReceipt");
+      },
+      fetchFullBlockByNumber: async () => ({
+        parentHash: fix.parentHash,
+        timestamp: fix.timestamp,
+        baseFeePerGas: fix.baseFeePerGas,
+        transactions: [missedTx],
+      }),
+      anchorBlock: fix.anchorBlock,
+      activeEdges: [swapEdge],
+      edgeProgramKeyByEdgeId: new Map(),
+      primaryPoolActivity: new Map([[swapEdge.candidateInstanceKey, { on: ["log-emitter"], assets: [] }]]),
+      runtimeExtraPoolTouches: new Map([
+        [swapEdge.candidateInstanceKey, [{ poolAddress: targetAddress, activity: { on: ["log-emitter"], assets: [] } }]],
+      ]),
+      selectorDefinitions: defs,
+      continuation: { quotedRows: new Map([[swapEdge.candidateInstanceKey, { amountIn: 100_000_000n }]]) },
+      externalContractFacts: new Map(),
+      executor: PRODUCTION_BOTVM_ADDRESS,
+      transactionOrigin: PRODUCTION_BOTVM_OWNER,
+      sourceStore: { tx: missedTx, receipt: missedReceipt, read: () => ({ tx: missedTx, receipt: missedReceipt }) } as any,
+      txIndexCache: new Map([[missedTxHash, 0]]),
+      fundingCache,
+      isRateLimitError: () => false,
+      resolveIdentity: (d, edge, src, h) => resolveOfflineIdentity(d, edge, src, h),
+    });
+    const missedRes = await prober.probeTx({
+      target: {
+        contractAddress: targetAddress,
+        totalPhysicalPools: 1,
+        candidateTxHashes: [missedTxHash],
+        families: [slice],
+      },
+      pendingFamilies: [slice],
+      txHash: missedTxHash,
+    });
+    assert.equal(missedRes.validTx, false);
+    assert.equal(missedRes.skipCategory, "not_touched", "G03: missing touch must classify as not_touched, not suppressed");
+
+    // B01-B03: direct & aliased compileSqlTrialLegs bypasses rejected across all 3 compiler hosts
+    for (const [relPath, purpose] of [
+      ["rule4-causal-precision-replay.ts", "quote-probe"],
+      ["quoted-edge-funnel-gate.ts", "quote-probe"],
+      ["test/protocol-acceptance-test.ts", "acceptance-program-verify"],
+    ] as const) {
+      const fileRel = `src/searcher/${relPath}`;
+      const body = readFileSync(resolve(import.meta.dirname, "..", relPath), "utf8");
+      assert.deepEqual(executionBoundaryViolations(fileRel, body), [], `${fileRel} baseline must have 0 boundary violations`);
+      const aliasImport = `import { compileSqlTrialLegs as bypassedTrial } from "${relPath.startsWith("test/") ? "../" : "./"}venues/selector-native-sql-trial.js";\nexport function rogue(c: any) { return bypassedTrial({ purpose: "${purpose}", definition: c.d, edge: c.e, source: c.s, executor: c.x, transactionOrigin: c.o }); }\n`;
+      const directImport = aliasImport
+        .replace("compileSqlTrialLegs as bypassedTrial", "compileSqlTrialLegs")
+        .replace("return bypassedTrial(", "return compileSqlTrialLegs(");
+      assert.ok(executionBoundaryViolations(fileRel, `${body}\n${aliasImport}`).length > 0, `aliased bypass must fail ${fileRel}`);
+      assert.ok(executionBoundaryViolations(fileRel, `${body}\n${directImport}`).length > 0, `direct bypass must fail ${fileRel}`);
+    }
+
+    // P01-P03: policy exemption derivation covers both standard and credit quote-probe
+    const quoteEx = EXECUTION_LEG_PURPOSE_EXEMPTIONS.find((x) => x.purpose === "quote-probe")!;
+    const omitted = new Set<string>(quoteEx.omittedSteps);
+    for (const isCredit of [false, true]) {
+      const flow = (resolveExecutionLegOptimization({ purpose: "execution-flow", isCredit }) ?? {}) as Record<string, boolean>;
+      const qp = (resolveExecutionLegOptimization({ purpose: "quote-probe", isCredit }) ?? {}) as Record<string, boolean>;
+      for (const key of Object.keys(flow)) {
+        if (flow[key] && !qp[key]) {
+          assert.ok(
+            omitted.has(key) || omitted.has(`${key}${isCredit ? "Credit" : "NonCredit"}`),
+            `P03: ${key} omitted in quote-probe (credit=${isCredit}) must be declared in EXECUTION_LEG_PURPOSE_EXEMPTIONS`,
+          );
+        }
+      }
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+    await sim.closeAndDrain();
+  }
 });

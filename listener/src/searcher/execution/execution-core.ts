@@ -64,6 +64,11 @@ export function backrunPolicy(env: NodeJS.ProcessEnv) {
     throw new Error("invalid backrun servo target block span: SEARCHER_SERVO_TARGET_BLOCK_SPAN");
   }
   const servoTargetBlockSpan: 1 | 2 = rawServoSpan === "2" ? 2 : 1;
+  const rawMevShareSpan = env.SEARCHER_MEV_SHARE_TARGET_BLOCK_SPAN?.trim();
+  if (rawMevShareSpan !== undefined && rawMevShareSpan !== "" && rawMevShareSpan !== "1" && rawMevShareSpan !== "2") {
+    throw new Error("invalid backrun mev-share target block span: SEARCHER_MEV_SHARE_TARGET_BLOCK_SPAN");
+  }
+  const mevShareTargetBlockSpan: 1 | 2 = rawMevShareSpan === "2" ? 2 : 1;
   return Object.freeze({
     bribeBps,
     minNetProfitWei: backrunMinimumNet(env),
@@ -71,10 +76,11 @@ export function backrunPolicy(env: NodeJS.ProcessEnv) {
     publicMempoolTargetBlockSpan,
     mevBlockerTargetBlockSpan,
     servoTargetBlockSpan,
+    mevShareTargetBlockSpan,
   });
 }
 
-export type BackrunChannelKind = "public-mempool" | "builder" | "mev-blocker" | "servo" | "state-stream";
+export type BackrunChannelKind = "public-mempool" | "builder" | "mev-blocker" | "servo" | "mev-share" | "state-stream";
 
 export interface ResolvedBackrunChannelConfig {
   readonly channel: BackrunChannelKind;
@@ -107,7 +113,9 @@ export function resolveBackrunChannelConfig(input: {
       ? 1
       : input.channel === "servo"
         ? base.servoTargetBlockSpan
-        : input.channel === "mev-blocker"
+        : input.channel === "mev-share"
+          ? base.mevShareTargetBlockSpan
+          : input.channel === "mev-blocker"
           ? base.mevBlockerTargetBlockSpan
           : base.publicMempoolTargetBlockSpan;
 
@@ -180,6 +188,7 @@ export function createExecutionCore(input: {
     SEARCHER_BACKRUN_MIN_NET_WEI: env.SEARCHER_BACKRUN_MIN_NET_WEI,
     SEARCHER_PUBLIC_MEMPOOL_TARGET_BLOCK_SPAN: env.SEARCHER_PUBLIC_MEMPOOL_TARGET_BLOCK_SPAN,
     SEARCHER_BACKRUN_TARGET_BLOCK_SPAN: env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN,
+    SEARCHER_SERVO_TARGET_BLOCK_SPAN: env.SEARCHER_SERVO_TARGET_BLOCK_SPAN,
   };
   let backrun: ReturnType<typeof backrunPolicy> & { readonly walletFloorWei: typeof walletFloorWei } | undefined;
   return Object.freeze({

@@ -277,7 +277,7 @@ export class ServoWsCollector implements BackrunCollector {
   }
 
   isConnected(): boolean {
-    return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
+    return this.ws !== null && this.ws.readyState === WebSocket.OPEN && this.subscriptionId !== null;
   }
 
   getSubscriptionId(): string | null {
@@ -317,9 +317,17 @@ export class ServoWsCollector implements BackrunCollector {
     if (map.size === 0) this.senderPending.delete(from.toLowerCase());
   }
 
+  private startInFlight: Promise<void> | null = null;
+
   async start(): Promise<void> {
+    if (this.startInFlight) return this.startInFlight;
+    if (!this.stopped && (this.ws !== null || this.reconnectTimer !== null)) return;
     this.stopped = false;
-    await this.connectOnce(true);
+    const p = this.connectOnce(true).finally(() => {
+      if (this.startInFlight === p) this.startInFlight = null;
+    });
+    this.startInFlight = p;
+    await p;
   }
 
   private createSocket(): ServoWebSocketLike {

@@ -49,10 +49,18 @@ import {
 } from "./simulator/startup-prefix-batch-probe.js";
 import type { SqlPriceEdge } from "./sql-edge-price-index.js";
 import type { CanonicalSource } from "./venues/adapter-request-program.js";
+import { computeAcceptanceCapabilityFingerprints } from "./protocol-acceptance-guard-core.mjs";
 import { computeSharedTouchedEngineFingerprint } from "./venues/production-pool-log-scopes.js";
 import { RUNTIME_ERC20 } from "./venues/runtime-execution.js";
 import type { SelectorNativeExecutionDefinition } from "./venues/selector-native-definition.js";
-import { compileSqlTrialLegs } from "./venues/selector-native-sql-trial.js";
+import {
+  compileProductionCandidateLegs,
+  ProductionCompilerWiringError,
+  type PrefixCreditQuoteOutcome,
+} from "./execution/production-leg-compiler.js";
+import { createNodeStrictSourceSimulation } from "./node-strict-source-simulation.js";
+import { sqlSelectorModules } from "./sql-edge-live-producer.js";
+import type { StrictSimulationTransport } from "./strict-central-adapter-runtime.js";
 import type { SelectorSourceIdentity } from "./venues/selector-source-identity.js";
 import { loadOrFetchWitnessTxAndReceipt } from "./witness-replay/witness-replay-runner.js";
 import {
@@ -81,6 +89,8 @@ export interface CachedRule43Proof {
   readonly selector: string;
   /** Covers `shared-touched.json` + generic log-scope & Rule 4.3 engine sources. */
   readonly sharedTouchedFingerprint: string;
+  /** Covers the shared production compiler closure so quote/execution compiler changes invalidate warm proofs (K02). */
+  readonly compilerFingerprint?: string;
   /** Covers all semantic files under `selector-<hex>-family/` (invalidates when any family file changes). */
   readonly familySemanticDigest: string;
   /** Covers bound active edges, physical pool keys, and touch activity modes on `(contract, selector)`. */
@@ -434,6 +444,7 @@ export async function runRule43CausalPrecisionGate(input: {
   readonly targets: readonly Rule43CausalContractTarget[];
   readonly familySemanticDigestBySelector: ReadonlyMap<string, string>;
   readonly sharedTouchedFingerprint?: string;
+  readonly compilerFingerprint?: string;
   readonly cacheFilePath?: string;
   readonly resolveCandidateTxs: Rule43CandidateTxResolverFn;
   readonly probeTx: Rule43ContractTxProbeFn;
@@ -450,6 +461,8 @@ export async function runRule43CausalPrecisionGate(input: {
   const maxCandidateTxs = input.maxCandidateTxsPerContract;
   const maxSuppressedAuditTxs = Math.max(1, input.maxSuppressedAuditTxsPerFamily ?? 2);
   const sharedTouchedFingerprint = input.sharedTouchedFingerprint ?? computeSharedTouchedEngineFingerprint();
+  const compilerFingerprint =
+    input.compilerFingerprint ?? computeAcceptanceCapabilityFingerprints().capabilities.compiler ?? "";
   const cache: Record<string, CachedRule43Proof> = input.cacheFilePath
     ? readRule43CausalCache(input.cacheFilePath)
     : {};
@@ -476,6 +489,8 @@ export async function runRule43CausalPrecisionGate(input: {
         cached.passed === true &&
         sharedTouchedFingerprint.length > 0 &&
         cached.sharedTouchedFingerprint === sharedTouchedFingerprint &&
+        compilerFingerprint.length > 0 &&
+        cached.compilerFingerprint === compilerFingerprint &&
         semDigest.length > 0 &&
         cached.familySemanticDigest === semDigest &&
         cached.bindingFingerprint === slice.bindingFingerprint
@@ -778,12 +793,18 @@ export async function runRule43CausalPrecisionGate(input: {
         });
       } else if (finalClassification.status === "PASS") {
         // Only proven PASS outcomes are eligible for permanent disk cache.
-        if (track.evaluatedPools > 0 && semDigest.length > 0 && sharedTouchedFingerprint.length > 0) {
+        if (
+          track.evaluatedPools > 0 &&
+          semDigest.length > 0 &&
+          sharedTouchedFingerprint.length > 0 &&
+          compilerFingerprint.length > 0
+        ) {
           cache[cKey] = {
             schemaVersion: RULE43_CACHE_SCHEMA_VERSION,
             contractAddress: target.contractAddress,
             selector: sel,
             sharedTouchedFingerprint,
+            compilerFingerprint,
             familySemanticDigest: semDigest,
             bindingFingerprint: track.slice.bindingFingerprint,
             status: "PASS",
@@ -1145,6 +1166,150 @@ export function createRpcRule43CausalProbers(input: {
     return p;
   };
 
+  type PinnedCompileHelpers = {
+    readonly readCall: (to: string, data: string) => Promise<string>;
+    readonly readCode: (address: string) => Promise<string>;
+    readonly readStorage: (address: string, slot: string) => Promise<string>;
+    readonly getCreditSimulationTransport: (edge: SqlPriceEdge) => StrictSimulationTransport | undefined;
+    readonly close: () => Promise<void>;
+  };
+
+  const createPinnedCompileHelpers = (
+    preSource: CanonicalSource,
+    parentBlockHash: string,
+  ): PinnedCompileHelpers => {
+    const blockRef = { blockHash: parentBlockHash, requireCanonical: true };
+    const callCache = new Map<string, Promise<string>>();
+    const codeCache = new Map<string, Promise<string>>();
+    const storageCache = new Map<string, Promise<string>>();
+    let creditSim: ReturnType<typeof createNodeStrictSourceSimulation> | undefined;
+
+    const rpcWithLimit = (method: string, params: readonly unknown[]) =>
+      runLimited(() => input.rpcSend(method, [...params]));
+
+    const readCall = (to: string, data: string): Promise<string> => {
+      const k = `${to.toLowerCase()}:${data.toLowerCase()}`;
+      let p = callCache.get(k);
+      if (!p) {
+        p = rpcWithLimit("eth_call", [{ to: to.toLowerCase(), data: data.toLowerCase() }, blockRef]).then((r) =>
+          String(r ?? "0x").toLowerCase(),
+        );
+        callCache.set(k, p);
+        p.catch(() => callCache.delete(k));
+      }
+      return p;
+    };
+    const readCode = (addr: string): Promise<string> => {
+      const k = addr.toLowerCase();
+      let p = codeCache.get(k);
+      if (!p) {
+        p = rpcWithLimit("eth_getCode", [k, blockRef]).then((r) => String(r ?? "0x").toLowerCase());
+        codeCache.set(k, p);
+        p.catch(() => codeCache.delete(k));
+      }
+      return p;
+    };
+    const readStorage = (addr: string, slot: string): Promise<string> => {
+      const k = `${addr.toLowerCase()}:${slot.toLowerCase()}`;
+      let p = storageCache.get(k);
+      if (!p) {
+        p = rpcWithLimit("eth_getStorageAt", [addr.toLowerCase(), slot.toLowerCase(), blockRef]).then((r) =>
+          String(r ?? "0x").toLowerCase(),
+        );
+        storageCache.set(k, p);
+        p.catch(() => storageCache.delete(k));
+      }
+      return p;
+    };
+    const getCreditSimulationTransport = (edge: SqlPriceEdge): StrictSimulationTransport | undefined => {
+      if (sqlSelectorModules.get(edge.selector.toLowerCase())?.definition.domain !== "credit") {
+        return undefined;
+      }
+      if (!creditSim) {
+        creditSim = createNodeStrictSourceSimulation({
+          identity: { source: preSource, chainId: 1, rpcUrl: "http://127.0.0.1:1" },
+          executionGasLimit: 0x1000000,
+          timeoutMs: 30_000,
+          executor: input.executor,
+          executorRuntimeCode: botCode,
+          allowExecutorCodeOverride: true,
+          simulationMethod: "eth_simulateV1",
+          tracePolicy: "allow",
+          fundingCache: input.fundingCache,
+          rpcSend: (m, p) => rpcWithLimit(m, p),
+          onFatal() {},
+        });
+      }
+      return creditSim.transport;
+    };
+    return {
+      readCall,
+      readCode,
+      readStorage,
+      getCreditSimulationTransport,
+      close: async () => {
+        if (creditSim) await creditSim.closeAndDrain().catch(() => {});
+      },
+    };
+  };
+
+  type ExactCreditQuoteFn = NonNullable<
+    Awaited<ReturnType<typeof compileProductionCandidateLegs>>["quoteExactCreditAtPrefixState"]
+  >;
+
+  const compileEdgeProbeItem = async (
+    edge: SqlPriceEdge,
+    preSource: CanonicalSource,
+    parentBlockHash: string,
+    flowTag: string,
+    helpers: PinnedCompileHelpers,
+  ): Promise<{
+    readonly item: Rule43BatchProbeItem;
+    readonly tokenInLower: string;
+    readonly amountIn: bigint;
+    readonly quoteExactCreditAtPrefixState?: ExactCreditQuoteFn;
+  } | null> => {
+    const qRow = input.continuation.quotedRows.get(edge.candidateInstanceKey);
+    const amountIn = qRow && qRow.amountIn > 0n ? qRow.amountIn : 10n ** 18n;
+    const programKey = input.edgeProgramKeyByEdgeId.get(edge.candidateInstanceKey);
+    const compiled = await compileProductionCandidateLegs({
+      purpose: "quote-probe",
+      edge,
+      source: preSource,
+      amountIn,
+      executor: input.executor,
+      transactionOrigin: input.transactionOrigin,
+      ...(programKey ? { programKey } : {}),
+      selectorDefinitions: input.selectorDefinitions,
+      ignoreBindingCache: true,
+      pinnedBlockHash: parentBlockHash,
+      resolveIdentity: (def, e, src, h) => getIdentityCached(def, e, src, h ?? parentBlockHash),
+      readCall: helpers.readCall,
+      readCode: helpers.readCode,
+      readStorage: helpers.readStorage,
+      simulationTransport: helpers.getCreditSimulationTransport(edge),
+    });
+    const forwardLeg = compiled.legs[0]?.leg;
+    if (!forwardLeg) return null;
+    const item = buildRule43SingleHopProbeItem({
+      edge,
+      forwardProgramHex: forwardLeg.program,
+      amountIn,
+      executor: input.executor,
+      recorderAddress,
+      flowTag,
+    });
+    if (!item) return null;
+    return {
+      item,
+      tokenInLower: edge.tokenIn.toLowerCase(),
+      amountIn,
+      ...(compiled.quoteExactCreditAtPrefixState
+        ? { quoteExactCreditAtPrefixState: compiled.quoteExactCreditAtPrefixState }
+        : {}),
+    };
+  };
+
   const resolveCandidateTxs: Rule43CandidateTxResolverFn = async ({ target }) => {
     const observeExtra = getLiveContractExtraObserver(target);
     const maxCandidates = Math.min(24, Math.max(8, target.families.length * 4));
@@ -1195,7 +1360,7 @@ export function createRpcRule43CausalProbers(input: {
     const contractLogs = receipt.logs.filter((l) => l.address.toLowerCase() === cLower);
     const contractIsTxTo = tx.to?.toLowerCase() === cLower;
     if (!contractIsTxTo && contractLogs.length === 0) {
-      return emptyRes("contract not touched in tx_k receipt", "suppressed");
+      return emptyRes("contract not touched in tx_k receipt", "not_touched");
     }
 
     // Live-parity wake filter via Live's exact per-family isolated `buildSqlPoolLegResolverFromActivity`:
@@ -1303,55 +1468,43 @@ export function createRpcRule43CausalProbers(input: {
       string,
       { readonly item: Rule43BatchProbeItem; readonly tokenInLower: string; readonly amountIn: bigint }
     >();
+    const exactCreditQuoteByEdgeId = new Map<string, ExactCreditQuoteFn>();
     const maxTokenInAmounts = new Map<string, bigint>();
     let maxNativeFund = 0n;
+    const compileHelpers = createPinnedCompileHelpers(preSource, parentBlockHash);
 
-    await Promise.all(
-      uniqueEdges.map(async (edge) => {
-        const sel = edge.selector.toLowerCase();
-        const def = input.selectorDefinitions.get(sel);
-        if (!def) return;
-        const qRow = input.continuation.quotedRows.get(edge.candidateInstanceKey);
-        const amountIn = qRow && qRow.amountIn > 0n ? qRow.amountIn : 10n ** 18n;
-        try {
-          const sourceIdentity = await getIdentityCached(def, edge, preSource, parentBlockHash);
-          const programKey = input.edgeProgramKeyByEdgeId.get(edge.candidateInstanceKey);
-          const trial = compileSqlTrialLegs({
-            definition: def,
-            edge,
-            source: preSource,
-            executor: input.executor,
-            transactionOrigin: input.transactionOrigin,
-            purpose: "quote-probe",
-            ...(programKey ? { programKey } : {}),
-            sourceIdentity,
-            ignoreBindingCache: true,
-          });
-          const forwardLeg = trial.legs[0]?.leg;
-          if (!forwardLeg) return;
-          const item = buildRule43SingleHopProbeItem({
-            edge,
-            forwardProgramHex: forwardLeg.program,
-            amountIn,
-            executor: input.executor,
-            recorderAddress,
-            flowTag: `${cLower}:${txHash}`,
-          });
-          if (!item) return;
-          const tokenInLower = edge.tokenIn.toLowerCase();
-          compiledByEdgeId.set(edge.candidateInstanceKey, { item, tokenInLower, amountIn });
-          if (tokenInLower === ZeroAddress) {
-            if (amountIn > maxNativeFund) maxNativeFund = amountIn;
-          } else {
-            const prev = maxTokenInAmounts.get(tokenInLower) ?? 0n;
-            if (amountIn > prev) maxTokenInAmounts.set(tokenInLower, amountIn);
+    try {
+      await Promise.all(
+        uniqueEdges.map(async (edge) => {
+          try {
+            const built = await compileEdgeProbeItem(
+              edge,
+              preSource,
+              parentBlockHash,
+              `${cLower}:${txHash}`,
+              compileHelpers,
+            );
+            if (!built) return;
+            const { item, tokenInLower, amountIn, quoteExactCreditAtPrefixState } = built;
+            compiledByEdgeId.set(edge.candidateInstanceKey, { item, tokenInLower, amountIn });
+            if (quoteExactCreditAtPrefixState) {
+              exactCreditQuoteByEdgeId.set(edge.candidateInstanceKey, quoteExactCreditAtPrefixState);
+            }
+            if (tokenInLower === ZeroAddress) {
+              if (amountIn > maxNativeFund) maxNativeFund = amountIn;
+            } else {
+              const prev = maxTokenInAmounts.get(tokenInLower) ?? 0n;
+              if (amountIn > prev) maxTokenInAmounts.set(tokenInLower, amountIn);
+            }
+          } catch (err) {
+            if (input.isRateLimitError(err) || err instanceof ProductionCompilerWiringError) throw err;
+            // Pool may not yet exist or be uncompilable at historical block B-1 -> mark unprobeable.
           }
-        } catch (err) {
-          if (input.isRateLimitError(err)) throw err;
-          // Pool may not yet exist or be uncompilable at historical block B-1 -> mark unprobeable.
-        }
-      }),
-    );
+        }),
+      );
+    } finally {
+      await compileHelpers.close();
+    }
 
     for (const [sel, sampled] of sampledBySelector.entries()) {
       if (!sampled.some((e) => compiledByEdgeId.has(e.candidateInstanceKey))) {
@@ -1541,6 +1694,41 @@ export function createRpcRule43CausalProbers(input: {
       }
     }
 
+    if (exactCreditQuoteByEdgeId.size > 0) {
+      await Promise.all(
+        [...exactCreditQuoteByEdgeId.entries()].map(async ([edgeId, quoteAtPrefix]) => {
+          if (!runnableEdgeIds.has(edgeId)) return;
+          const edge = uniqueEdges.find((e) => e.candidateInstanceKey === edgeId);
+          if (!edge) return;
+          const commonArgs = {
+            lockedBlockOverrides,
+            parentBlockHash,
+            fundingCache: input.fundingCache,
+            rpcSend: (m: string, p: readonly unknown[]) => runLimited(() => input.rpcSend(m, [...p])),
+            resolveDonorTransfer: (tok: string, amt: bigint) =>
+              resolveScaledDonorTransferCall({
+                token: tok,
+                targetAmount: amt,
+                parentBlockHash,
+                parentBlockNumber: blockNumber - 1,
+                blockOverrides: donorProbeBlockOverrides,
+                baseFeeHex,
+                witnessTxFrom: tx.from,
+                excludedPools: probedPools,
+              }),
+          };
+          const [preExact, postExact]: readonly [PrefixCreditQuoteOutcome, PrefixCreditQuoteOutcome] = await Promise.all([
+            quoteAtPrefix({ ...commonArgs, prefixCalls: prefixCallsPre }),
+            quoteAtPrefix({ ...commonArgs, prefixCalls: prefixCallsPost }),
+          ]);
+          if (preExact.kind !== "unprobeable" || postExact.kind !== "unprobeable") {
+            preOutcomeByEdgeId.set(edgeId, preExact);
+            postOutcomeByEdgeId.set(edgeId, postExact);
+          }
+        }),
+      );
+    }
+
     const outcomesBySelector = new Map<
       string,
       { readonly pre: readonly Rule43ProbeOutcome[]; readonly post: readonly Rule43ProbeOutcome[] }
@@ -1653,53 +1841,41 @@ export function createRpcRule43CausalProbers(input: {
       string,
       { readonly item: Rule43BatchProbeItem; readonly tokenInLower: string; readonly amountIn: bigint }
     >();
+    const exactCreditQuoteByEdgeId = new Map<string, ExactCreditQuoteFn>();
     const maxTokenInAmounts = new Map<string, bigint>();
     let maxNativeFund = 0n;
-    await Promise.all(
-      sampled.map(async (edge) => {
-        const sel = edge.selector.toLowerCase();
-        const def = input.selectorDefinitions.get(sel);
-        if (!def) return;
-        const qRow = input.continuation.quotedRows.get(edge.candidateInstanceKey);
-        const amountIn = qRow && qRow.amountIn > 0n ? qRow.amountIn : 10n ** 18n;
-        try {
-          const sourceIdentity = await getIdentityCached(def, edge, preSource, parentBlockHash);
-          const programKey = input.edgeProgramKeyByEdgeId.get(edge.candidateInstanceKey);
-          const trial = compileSqlTrialLegs({
-            definition: def,
-            edge,
-            source: preSource,
-            executor: input.executor,
-            transactionOrigin: input.transactionOrigin,
-            purpose: "quote-probe",
-            ...(programKey ? { programKey } : {}),
-            sourceIdentity,
-            ignoreBindingCache: true,
-          });
-          const forwardLeg = trial.legs[0]?.leg;
-          if (!forwardLeg) return;
-          const item = buildRule43SingleHopProbeItem({
-            edge,
-            forwardProgramHex: forwardLeg.program,
-            amountIn,
-            executor: input.executor,
-            recorderAddress,
-            flowTag: `sup:${cLower}:${txHash}`,
-          });
-          if (!item) return;
-          const tokenInLower = edge.tokenIn.toLowerCase();
-          compiledByEdgeId.set(edge.candidateInstanceKey, { item, tokenInLower, amountIn });
-          if (tokenInLower === ZeroAddress) {
-            if (amountIn > maxNativeFund) maxNativeFund = amountIn;
-          } else {
-            const prev = maxTokenInAmounts.get(tokenInLower) ?? 0n;
-            if (amountIn > prev) maxTokenInAmounts.set(tokenInLower, amountIn);
+    const compileHelpers = createPinnedCompileHelpers(preSource, parentBlockHash);
+    try {
+      await Promise.all(
+        sampled.map(async (edge) => {
+          try {
+            const built = await compileEdgeProbeItem(
+              edge,
+              preSource,
+              parentBlockHash,
+              `sup:${cLower}:${txHash}`,
+              compileHelpers,
+            );
+            if (!built) return;
+            const { item, tokenInLower, amountIn, quoteExactCreditAtPrefixState } = built;
+            compiledByEdgeId.set(edge.candidateInstanceKey, { item, tokenInLower, amountIn });
+            if (quoteExactCreditAtPrefixState) {
+              exactCreditQuoteByEdgeId.set(edge.candidateInstanceKey, quoteExactCreditAtPrefixState);
+            }
+            if (tokenInLower === ZeroAddress) {
+              if (amountIn > maxNativeFund) maxNativeFund = amountIn;
+            } else {
+              const prev = maxTokenInAmounts.get(tokenInLower) ?? 0n;
+              if (amountIn > prev) maxTokenInAmounts.set(tokenInLower, amountIn);
+            }
+          } catch (err) {
+            if (input.isRateLimitError(err) || err instanceof ProductionCompilerWiringError) throw err;
           }
-        } catch (err) {
-          if (input.isRateLimitError(err)) throw err;
-        }
-      }),
-    );
+        }),
+      );
+    } finally {
+      await compileHelpers.close();
+    }
     if (compiledByEdgeId.size === 0) return { pre: [], post: [] };
 
     const prefixCallsPre = rawTxs.slice(0, k).map((t) => blockTxObjectToEthSimulateCall(t, baseFeeHex));
@@ -1829,6 +2005,38 @@ export function createRpcRule43CausalProbers(input: {
     const postBatchOffset = prefixCallsPost.length + donorCalls.length;
     const preList: Rule43ProbeOutcome[] = [];
     const postList: Rule43ProbeOutcome[] = [];
+    const exactOverrideByEdgeId = new Map<string, readonly [Rule43ProbeOutcome, Rule43ProbeOutcome]>();
+    if (exactCreditQuoteByEdgeId.size > 0) {
+      await Promise.all(
+        [...exactCreditQuoteByEdgeId.entries()].map(async ([edgeId, quoteAtPrefix]) => {
+          const commonArgs = {
+            lockedBlockOverrides,
+            parentBlockHash,
+            fundingCache: input.fundingCache,
+            rpcSend: (m: string, p: readonly unknown[]) => runLimited(() => input.rpcSend(m, [...p])),
+            resolveDonorTransfer: (tok: string, amt: bigint) =>
+              resolveScaledDonorTransferCall({
+                token: tok,
+                targetAmount: amt,
+                parentBlockHash,
+                parentBlockNumber: blockNumber - 1,
+                blockOverrides: donorProbeBlockOverrides,
+                baseFeeHex,
+                witnessTxFrom: tx.from,
+                excludedPools: probedPools,
+              }),
+          };
+          const [preExact, postExact] = await Promise.all([
+            quoteAtPrefix({ ...commonArgs, prefixCalls: prefixCallsPre }),
+            quoteAtPrefix({ ...commonArgs, prefixCalls: prefixCallsPost }),
+          ]);
+          if (preExact.kind !== "unprobeable" || postExact.kind !== "unprobeable") {
+            exactOverrideByEdgeId.set(edgeId, [preExact, postExact]);
+          }
+        }),
+      );
+    }
+    let itemIdx = 0;
     for (let cIdx = 0; cIdx < itemChunks.length; cIdx++) {
       const chunk = itemChunks[cIdx]!;
       const preCall = preSimCalls[preBatchOffset + cIdx];
@@ -1841,8 +2049,12 @@ export function createRpcRule43CausalProbers(input: {
         postCall?.status === "0x1" && typeof postCall.returnData === "string"
           ? decodeRule43BatchReturnData(postCall.returnData, chunk.length, STARTUP_BATCH_ITEM_GAS_CAP)
           : chunk.map(() => ({ kind: "unprobeable" as const }));
-      preList.push(...preDecoded);
-      postList.push(...postDecoded);
+      for (let i = 0; i < chunk.length; i++) {
+        const edgeId = runnableItems[itemIdx++]!.edgeId;
+        const ov = exactOverrideByEdgeId.get(edgeId);
+        preList.push(ov ? ov[0] : preDecoded[i]!);
+        postList.push(ov ? ov[1] : postDecoded[i]!);
+      }
     }
     return { pre: preList, post: postList };
   };

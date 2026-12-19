@@ -17,6 +17,7 @@ import {
   type Rule43SkipCounts,
 } from "../parquet-edge-touch-bindings.js";
 import { resolveSharedRule43CandidateTxs } from "../witness-replay/rule43-candidate-sampler.js";
+import { computeAcceptanceCapabilityFingerprints } from "../protocol-acceptance-guard-core.mjs";
 import {
   computeSharedTouchedEngineFingerprint,
   familyTouchedScopeForSelector,
@@ -49,6 +50,8 @@ export interface CachedClaimRule43Proof {
   readonly selector: string;
   /** Covers `shared-touched.json` + generic log-scope & Rule 4.3 engine sources. */
   readonly sharedTouchedFingerprint: string;
+  /** Covers the shared production compiler closure (K02). */
+  readonly compilerFingerprint?: string;
   /** Any semantic file change under `selector-<hex>-family/` invalidates the cache entry. */
   readonly familySemanticDigest: string;
   /** Any change to bound Claim targets/instances/activity on `(contract, selector)` invalidates the cache entry. */
@@ -162,6 +165,7 @@ export async function runClaimRule43CausalPrecisionGate(input: {
   readonly targets: readonly ClaimRule43CausalTarget[];
   readonly familySemanticDigest: string;
   readonly sharedTouchedFingerprint?: string;
+  readonly compilerFingerprint?: string;
   readonly cacheFilePath?: string;
   readonly resolveCandidateTxs: ClaimRule43CandidateTxResolverFn;
   readonly probeTx: ClaimRule43TxProbeFn;
@@ -172,6 +176,8 @@ export async function runClaimRule43CausalPrecisionGate(input: {
   const minChangeRatio = input.minChangeRatio ?? CLAIM_RULE43_MIN_CHANGE_RATIO;
   const maxValidTxs = input.maxWitnessTxsPerContract ?? CLAIM_RULE43_MAX_WITNESS_TXS_PER_CONTRACT;
   const sharedTouchedFingerprint = input.sharedTouchedFingerprint ?? computeSharedTouchedEngineFingerprint();
+  const compilerFingerprint =
+    input.compilerFingerprint ?? computeAcceptanceCapabilityFingerprints().capabilities.compiler ?? "";
   const cache: Record<string, CachedClaimRule43Proof> = input.cacheFilePath
     ? readClaimRule43CausalCache(input.cacheFilePath)
     : {};
@@ -188,6 +194,8 @@ export async function runClaimRule43CausalPrecisionGate(input: {
       cached.passed === true &&
       sharedTouchedFingerprint.length > 0 &&
       cached.sharedTouchedFingerprint === sharedTouchedFingerprint &&
+      compilerFingerprint.length > 0 &&
+      cached.compilerFingerprint === compilerFingerprint &&
       input.familySemanticDigest.length > 0 &&
       cached.familySemanticDigest === input.familySemanticDigest &&
       cached.bindingFingerprint === target.bindingFingerprint
@@ -313,12 +321,18 @@ export async function runClaimRule43CausalPrecisionGate(input: {
         ...(primarySkip ? { primarySkipReason: primarySkip } : {}),
       });
     } else if (finalClassification.status === "PASS") {
-      if (bestEvaluated > 0 && input.familySemanticDigest.length > 0 && sharedTouchedFingerprint.length > 0) {
+      if (
+        bestEvaluated > 0 &&
+        input.familySemanticDigest.length > 0 &&
+        sharedTouchedFingerprint.length > 0 &&
+        compilerFingerprint.length > 0
+      ) {
         cache[cKey] = {
           schemaVersion: CLAIM_RULE43_CACHE_SCHEMA_VERSION,
           contractAddress: target.contractAddress,
           selector: target.selector,
           sharedTouchedFingerprint,
+          compilerFingerprint,
           familySemanticDigest: input.familySemanticDigest,
           bindingFingerprint: target.bindingFingerprint,
           status: "PASS",
@@ -528,7 +542,7 @@ export function createJsonRpcClaimRule43Probers(input: {
     const contractLogs = receipt.logs.filter((l) => l.address.toLowerCase() === cLower);
     const contractIsTxTo = tx.to?.toLowerCase() === cLower;
     if (!contractIsTxTo && contractLogs.length === 0) {
-      return emptyRes("contract not touched in tx_k receipt", "suppressed");
+      return emptyRes("contract not touched in tx_k receipt", "not_touched");
     }
 
     // Evaluate `tx_k` through Live's exact Claim Touch module (`buildClaimRefreshIndicesFromTables`

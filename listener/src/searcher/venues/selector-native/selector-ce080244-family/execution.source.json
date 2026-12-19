@@ -1,0 +1,37 @@
+{
+  "format": "selector-execution-template/v1",
+  "selector": "0xce080244",
+  "signature": "function swapAllowPartialFill((address, address, bytes32), bytes32, address)",
+  "domain": "swap",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_CE080244_ENABLED"
+  },
+  "state": {
+    "pool": "edge.poolAddress",
+    "poolId": "edge.poolId",
+    "poolNamespace": "contract-pool-id",
+    "assets": [
+      "edge.tokenIn",
+      "edge.tokenOut"
+    ],
+    "watch": "pool-touch",
+    "on": [
+      "pool-id-event"
+    ],
+    "unclassifiedWatch": "each-block"
+  },
+  "managerCustody": {
+    "manager": "0xd26f20001a72a18c002b00e6710000d68700ce00",
+    "erc20Transfers": "settlement-only",
+    "physicalPoolEvents": [
+      {
+        "signature": "event PoolInitialized(bytes32 indexed poolId,address token0,address token1,bytes32 config)",
+        "indexedPoolId": "poolId"
+      }
+    ],
+    "ledgerEvents": [
+      "event Transfer(address indexed from,address indexed to,uint256 value)"
+    ]
+  }
+}

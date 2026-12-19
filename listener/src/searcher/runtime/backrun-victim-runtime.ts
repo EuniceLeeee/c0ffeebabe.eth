@@ -26,7 +26,7 @@ import {
   type PublicBucketBOptions,
   type Round2ProbeMeasurement,
 } from "../backrun/victim-evaluator.js";
-import { classifyVictimLogs } from "../backrun/victim-touch.js";
+import { classifyVictimLogs, type ObservedLogLike, type VictimLogImpact } from "../backrun/victim-touch.js";
 import type {
   BuilderStateStreamKeepaliveEvent,
   BuilderStateStreamSnapshot,
@@ -41,6 +41,10 @@ import {
   type SanitizedStateDiffOverrides,
 } from "../simulator/state-diff-override.js";
 import { BuilderBundleExecutor } from "../execution/builder-bundle-channel.js";
+import { MevBlockerExecutor } from "../execution/mev-blocker-channel.js";
+import { ServoExecutor } from "../execution/servo-channel.js";
+import { DEFAULT_MEV_BLOCKER_WS_URL } from "../orderflow/mev-blocker-source.js";
+import { DEFAULT_SERVO_WS_URL } from "../orderflow/servo-source.js";
 import {
   resolveBackrunChannelConfig,
   type BackrunChannelKind,
@@ -714,6 +718,8 @@ export interface BackrunVictimRuntime {
     readonly stateDiffEdgeIds: readonly string[];
     readonly skippedBlockMismatch: boolean;
   };
+  /** Classifies external hint logs (e.g. Flashbots MEV-Share SSE) against the shared BlockScan touch resolver. */
+  classifyHintLogs?(logs: readonly ObservedLogLike[], head?: BackrunBlockHeader): VictimLogImpact | null;
   /** Evaluates a 0-victim builder state-stream update (`prefixCalls = []`, `stateDiff` overlay). */
   evaluateStateOverride(input: {
     readonly publicQuotes?: readonly PublicOverlayQuote[];
@@ -726,6 +732,9 @@ export interface BackrunVictimRuntime {
     readonly preCachedQuotes?: readonly BackrunPostVictimEdgeQuote[];
     readonly disabledOverlayEdgeIds?: readonly string[];
     readonly blockFeeRecipient?: string;
+    readonly victimTxHashOverride?: string;
+    readonly replacementUuidOverride?: string;
+    readonly victimSourceOverride?: BackrunEvaluatedWave["victimSource"];
     readonly evalBudgetMs?: number;
     readonly maxProbeEdges?: number;
     readonly onRound2Measured?: (measured: Round2ProbeMeasurement) => void;
@@ -1140,7 +1149,9 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     const due =
       !authoritySource ||
       Math.abs(source.number - authoritySource.number) >= COMPILER_REFRESH_INTERVAL_BLOCKS ||
-      source.number < authoritySource.number;
+      source.number < authoritySource.number ||
+      (source.number === authoritySource.number &&
+        source.hash.toLowerCase() !== authoritySource.hash.toLowerCase());
     if (due && !authorityRefreshInFlight) {
       authorityRefreshInFlight = refreshAuthority(source)
         .catch((error) => {
@@ -1460,6 +1471,21 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     resolveStateStreamEdges(input) {
       return resolveStateStreamEdgesInternal(input);
     },
+    classifyHintLogs(logs, explicitHead) {
+      const evalHead = explicitHead ?? head;
+      if (!evalHead || !graph.ready || graph.currentSourceBlock !== evalHead.number) return null;
+      return classifyVictimLogs({
+        resolver: root.resolveBlockTouchedStateKeys,
+        source: { number: evalHead.number, hash: evalHead.hash },
+        logs,
+        isRoutable: (id) => {
+          const e = graph.getEdge(id);
+          return e !== undefined && e.conversion && graph.getQuote(id) !== undefined;
+        },
+        isNonPriceImpactEdge: (id) =>
+          graph.getEdge(id)?.tokenEdge.target.toLowerCase() === wethLower,
+      });
+    },
     async evaluateStateOverride(input) {
       const evalHead = input.head ?? head;
       if (!evalHead) throw new Error("backrun overlay has no published head yet");
@@ -1476,6 +1502,9 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         ...(input.preCachedQuotes ? { preCachedQuotes: input.preCachedQuotes } : {}),
         ...(input.disabledOverlayEdgeIds ? { disabledOverlayEdgeIds: input.disabledOverlayEdgeIds } : {}),
         ...(input.blockFeeRecipient ? { blockFeeRecipient: input.blockFeeRecipient } : {}),
+        ...(input.victimTxHashOverride ? { victimTxHashOverride: input.victimTxHashOverride } : {}),
+        ...(input.replacementUuidOverride ? { replacementUuidOverride: input.replacementUuidOverride } : {}),
+        ...(input.victimSourceOverride ? { victimSourceOverride: input.victimSourceOverride } : {}),
         ...(input.evalBudgetMs !== undefined ? { evalBudgetMs: input.evalBudgetMs } : {}),
         ...(input.maxProbeEdges !== undefined ? { maxProbeEdges: input.maxProbeEdges } : {}),
         ...(input.onRound2Measured ? { onRound2Measured: input.onRound2Measured } : {}),
@@ -1737,8 +1766,37 @@ export function pendingTxFromRpc(
  * production `minNetProfitWei` (`SEARCHER_BACKRUN_MIN_NET_WEI`), channel `targetBlockSpan`,
  * and standing-guard checks while hard-locking `dryRun: true, allowLiveSubmission: false`.
  */
+export type ReplayDryRunBackrunChannelKind = Extract<
+  BackrunChannelKind,
+  "builder" | "public-mempool" | "mev-blocker" | "servo"
+>;
+
+export interface ReplayDryRunBackrunChannelHandle {
+  readonly config: ResolvedBackrunChannelConfig;
+  readonly executor?: BuilderBundleExecutor;
+  readonly dryRunBundles: readonly Record<string, unknown>[];
+  submitWave(
+    wave: BackrunEvaluatedWave,
+    victimRawSignedTx?: string,
+    victimTxHashes?: readonly string[],
+  ): Promise<{
+    readonly mode: "dry-run" | "live";
+    readonly accepted: boolean;
+    readonly replacementUuid: string;
+    readonly targetBlock: number;
+    readonly rejectedReason?: string;
+    readonly channel?: string;
+  }>;
+}
+
+/**
+ * Shared dry-run-only Backrun replay channel assembler (R02/R03).
+ * Consumes `resolveBackrunChannelConfig` from `ExecutionCore` so replay inherits exact
+ * production `minNetProfitWei` (`SEARCHER_BACKRUN_MIN_NET_WEI`), channel `targetBlockSpan`,
+ * and standing-guard checks while hard-locking `dryRun: true, allowLiveSubmission: false`.
+ */
 export function createReplayDryRunBackrunChannel(input: {
-  readonly channel: Extract<BackrunChannelKind, "builder" | "public-mempool">;
+  readonly channel: ReplayDryRunBackrunChannelKind;
   readonly env: NodeJS.ProcessEnv;
   readonly replayMode: ReplayExecutionMode | "diagnostic-override";
   readonly claimEnabled?: boolean;
@@ -1751,10 +1809,7 @@ export function createReplayDryRunBackrunChannel(input: {
   readonly shadowLogPath: string;
   readonly resolveEdgeForStandingGuard: (edgeId: string) => StandingGuardEdge | undefined;
   readonly onLog?: (level: "info" | "warn" | "error", msg: string) => void;
-}): {
-  readonly config: ResolvedBackrunChannelConfig;
-  readonly executor: BuilderBundleExecutor;
-} {
+}): ReplayDryRunBackrunChannelHandle {
   const config = resolveBackrunChannelConfig({
     channel: input.channel,
     env: input.env,
@@ -1764,7 +1819,73 @@ export function createReplayDryRunBackrunChannel(input: {
     recordedTargetBlockSpan: input.recordedTargetBlockSpan,
     diagnosticOverrides: input.diagnosticOverrides,
   });
-  const executor = new BuilderBundleExecutor({
+
+  if (input.channel === "builder" || input.channel === "public-mempool") {
+    const executor = new BuilderBundleExecutor({
+      dryRun: true,
+      allowLiveSubmission: false,
+      targetBlockSpan: config.targetBlockSpan,
+      minNetProfitWei: config.minNetProfitWei,
+      shadowLogPath: input.shadowLogPath,
+      resolveEdgeForStandingGuard: input.resolveEdgeForStandingGuard,
+      onLog: input.onLog,
+    });
+    return Object.freeze({
+      config,
+      executor,
+      get dryRunBundles() {
+        return executor.dryRunBundles as unknown as readonly Record<string, unknown>[];
+      },
+      submitWave: (wave: BackrunEvaluatedWave, victimRawSignedTx?: string) =>
+        executor.submitEvaluatedWave(wave, victimRawSignedTx),
+    });
+  }
+
+  const recordedDryRunBundles: Record<string, unknown>[] = [];
+
+  if (input.channel === "mev-blocker") {
+    const executor = new MevBlockerExecutor({
+      transport: {
+        endpointUrl: DEFAULT_MEV_BLOCKER_WS_URL,
+        sendBundleOverWs: async () => {
+          throw new Error("dry-run forbids mev-blocker sendBundleOverWs");
+        },
+        cancelBundleOverWs: async () => false,
+      },
+      dryRun: true,
+      allowLiveSubmission: false,
+      targetBlockSpan: config.targetBlockSpan,
+      minNetProfitWei: config.minNetProfitWei,
+      shadowLogPath: input.shadowLogPath,
+      resolveEdgeForStandingGuard: input.resolveEdgeForStandingGuard,
+      onLog: input.onLog,
+    });
+    return Object.freeze({
+      config,
+      dryRunBundles: recordedDryRunBundles,
+      submitWave: async (wave: BackrunEvaluatedWave) => {
+        const res = await executor.submitEvaluatedWave(wave);
+        if (res.accepted) {
+          recordedDryRunBundles.push({
+            ...res,
+            channel: "mev-blocker",
+            mode: "dry-run",
+            accepted: true,
+            expectedNetProfitWei: wave.expectedNetProfitWei.toString(),
+          });
+        }
+        return { ...res, channel: "mev-blocker" };
+      },
+    });
+  }
+
+  const executor = new ServoExecutor({
+    transport: {
+      endpointUrl: DEFAULT_SERVO_WS_URL,
+      sendBundle: async () => {
+        throw new Error("dry-run forbids servo sendBundle");
+      },
+    },
     dryRun: true,
     allowLiveSubmission: false,
     targetBlockSpan: config.targetBlockSpan,
@@ -1773,5 +1894,27 @@ export function createReplayDryRunBackrunChannel(input: {
     resolveEdgeForStandingGuard: input.resolveEdgeForStandingGuard,
     onLog: input.onLog,
   });
-  return Object.freeze({ config, executor });
+  return Object.freeze({
+    config,
+    dryRunBundles: recordedDryRunBundles,
+    submitWave: async (
+      wave: BackrunEvaluatedWave,
+      _victimRawSignedTx?: string,
+      victimTxHashes?: readonly string[],
+    ) => {
+      const sWave: BackrunEvaluatedWave =
+        wave.victimSource === "public-atomic" ? wave : { ...wave, victimSource: "servo" };
+      const res = await executor.submitEvaluatedWave(sWave, victimTxHashes);
+      if (res.accepted) {
+        recordedDryRunBundles.push({
+          ...res,
+          channel: "servo",
+          mode: "dry-run",
+          accepted: true,
+          expectedNetProfitWei: wave.expectedNetProfitWei.toString(),
+        });
+      }
+      return { ...res, channel: "servo" };
+    },
+  });
 }

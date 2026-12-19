@@ -2740,13 +2740,21 @@ export class EthSimulateV1Simulator {
       extraStateDiffOverrides?: SanitizedStateDiffOverrides;
       blockFeeRecipient?: string;
     },
-    control: Pick<Context, "signal" | "deadlineAtMs" | "onSimulationTiming">,
+    control: Pick<Context, "signal" | "deadlineAtMs" | "onSimulationTiming"> & {
+      readonly onItemResult?: (index: number, result: StartupPrefixExecutionResult) => void;
+    },
     initialItemsPerCall = STARTUP_BATCH_MAX_ITEMS_PER_CALL,
   ): Promise<readonly StartupPrefixExecutionResult[]> {
     if (inputs.length === 0) return [];
     if (inputs.length === 1) {
-      return [await this.simulateStartupPrefix({ ...inputs[0]!, ...context }, control)];
+      const single = await this.simulateStartupPrefix({ ...inputs[0]!, ...context }, control);
+      control.onItemResult?.(0, single);
+      return [single];
     }
+    const recordItem = (idx: number, res: StartupPrefixExecutionResult): void => {
+      results[idx] = res;
+      control.onItemResult?.(idx, res);
+    };
     const results = new Array<StartupPrefixExecutionResult | undefined>(inputs.length);
     const prepared = new Map<number, CompiledStartupBatchItem>();
     const upfrontStandaloneIndices: number[] = [];
@@ -2767,7 +2775,7 @@ export class EthSimulateV1Simulator {
       upfrontStandaloneIndices.length > 0
         ? Promise.all(
             upfrontStandaloneIndices.map(async (idx) => {
-              results[idx] = await this.simulateStartupPrefix({ ...inputs[idx]!, ...context }, control);
+              recordItem(idx, await this.simulateStartupPrefix({ ...inputs[idx]!, ...context }, control));
             }),
           )
         : undefined;
@@ -2928,16 +2936,19 @@ export class EthSimulateV1Simulator {
             if (prefixReverted) {
               for (const idx of callChunks.flat()) {
                 const comp = prepared.get(idx)!.compiled;
-                results[idx] = Object.freeze({
-                  kind: "revert" as const,
-                  returnData: "0x",
-                  gasUsed: 0n,
-                  targetBlock: templateSaved!.source.number + 1,
-                  scriptHash: fastKeccak256Bytes(comp.scriptBytes),
-                  inputFundingMode: "native-prefix" as const,
-                  receipts: [],
-                  failure: { hop: -1, callTarget: ZERO_ADDRESS, reason: "prefix_call_reverted" },
-                });
+                recordItem(
+                  idx,
+                  Object.freeze({
+                    kind: "revert" as const,
+                    returnData: "0x",
+                    gasUsed: 0n,
+                    targetBlock: templateSaved!.source.number + 1,
+                    scriptHash: fastKeccak256Bytes(comp.scriptBytes),
+                    inputFundingMode: "native-prefix" as const,
+                    receipts: [],
+                    failure: { hop: -1, callTarget: ZERO_ADDRESS, reason: "prefix_call_reverted" },
+                  }),
+                );
               }
               return [];
             }
@@ -2966,16 +2977,19 @@ export class EthSimulateV1Simulator {
                 continue;
               }
               const comp = chunkItems[j]!.compiled;
-              results[idx] = Object.freeze({
-                kind: out.ok ? ("success" as const) : ("revert" as const),
-                returnData: out.returnData,
-                gasUsed: out.gasUsed,
-                targetBlock: templateSaved!.source.number + 1,
-                scriptHash: fastKeccak256Bytes(comp.scriptBytes),
-                inputFundingMode: "native-prefix" as const,
-                receipts: out.receipts,
-                ...(out.ok || !out.failure ? {} : { failure: out.failure }),
-              });
+              recordItem(
+                idx,
+                Object.freeze({
+                  kind: out.ok ? ("success" as const) : ("revert" as const),
+                  returnData: out.returnData,
+                  gasUsed: out.gasUsed,
+                  targetBlock: templateSaved!.source.number + 1,
+                  scriptHash: fastKeccak256Bytes(comp.scriptBytes),
+                  inputFundingMode: "native-prefix" as const,
+                  receipts: out.receipts,
+                  ...(out.ok || !out.failure ? {} : { failure: out.failure }),
+                }),
+              );
             }
             if (decoded.length === 0) {
               standaloneIndices.push(chunk[0]!);
@@ -2998,7 +3012,7 @@ export class EthSimulateV1Simulator {
       await Promise.all([
         ...(upfrontStandalonePromise ? [upfrontStandalonePromise] : []),
         ...standaloneIndices.map(async (idx) => {
-          results[idx] = await this.simulateStartupPrefix({ ...inputs[idx]!, ...context }, control);
+          recordItem(idx, await this.simulateStartupPrefix({ ...inputs[idx]!, ...context }, control));
         }),
       ]);
     }

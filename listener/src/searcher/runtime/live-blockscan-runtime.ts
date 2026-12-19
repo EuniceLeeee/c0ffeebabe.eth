@@ -107,6 +107,11 @@ import {
   type ObservedBlockTxTarget,
 } from "../blockscan-observed-header.js";
 import {
+  createInitialCatchupTracker,
+  readCanonicalHeadFromProvider,
+  type CanonicalHeadAnchor,
+} from "./orderflow-listener-lifecycle.js";
+import {
   awaitBlockScanDeadline,
   BlockScanPassDeadlineError,
 } from "../blockscan-pass-deadline.js";
@@ -3593,6 +3598,28 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
           ethers.ZeroAddress.toLowerCase(),
         ])
       : new Set<string>();
+  let latestRecordedSnapshotRef: BlockScanStateSnapshot | null = null;
+  const initialCatchupTracker = createInitialCatchupTracker({
+    enabled: enableBlockScan && !blindProductionAudit,
+    runtimeAbortSignal: blockScanRuntimeAbort.signal,
+    nMinusOneFallbackEnabled: blockScanNMinusOneFallback,
+    blindEnabled: blindProductionAudit,
+    historicalReadOnly,
+    startupWarmEnabled: enableBlockScan && !blindProductionAudit,
+    isRestoredContinuation: () => restoredContinuation,
+    latestPricingSnapshot: () =>
+      priceRuntime?.currentRuntimeCoordinator?.latestPricingSnapshot?.() ?? latestRecordedSnapshotRef,
+  });
+  if (blockScanRethTransportScheduler) {
+    const rawCompleteStartup = blockScanRethTransportScheduler.completeStartup.bind(
+      blockScanRethTransportScheduler,
+    );
+    blockScanRethTransportScheduler.completeStartup = () => {
+      const transitioned = rawCompleteStartup();
+      initialCatchupTracker.onCompleteStartup();
+      return transitioned;
+    };
+  }
   const priceRuntime = createBlockScanPriceRuntime({
     provider,
     rpcUrl,
@@ -3614,6 +3641,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     blockScanCfg,
     skipEffectiveEthView: priceWarmOnly,
     recordPricing: (publication) => {
+      latestRecordedSnapshotRef = publication.snapshot;
       if (publication.snapshot.effectiveMids?.complete) {
         syncRadarQuotedEdges(publication.snapshot.effectiveMids, publication.snapshot.graph.edges);
         pendingFreshStartupDirections = undefined;
@@ -3626,6 +3654,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
           samplePricesPublished = true;
         }
         reconciledCatchupCommitted = true;
+        initialCatchupTracker.onPricingRecorded(publication.snapshot);
         if (!priceWarmOnly || priceWarmCompleted) {
           continuationWriter?.capture({ fromHotRecordPricing: true });
         }
@@ -5081,6 +5110,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       deferredPriceWarmFreshRound = false;
     }
     reconciledCatchupCommitted = true;
+    initialCatchupTracker.markReady();
     continuationWriter?.capture();
     await continuationWriter?.flush();
     if (priceWarmOnly) {
@@ -5349,7 +5379,11 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     );
     if (!priceWarmOnly && verifiedClaimCount > 0 && (!input.pricesOnlyHeads || atomicPolicy.dryRun)) {
       unsubscribeClaimListener = onPricingPublished((snapshot) => {
-        if (!snapshot.effectiveMids?.complete || blockScanRuntimeAbort.signal.aborted) {
+        if (
+          !initialCatchupTracker.isReady() ||
+          !snapshot.effectiveMids?.complete ||
+          blockScanRuntimeAbort.signal.aborted
+        ) {
           return;
         }
         const h = snapshot.sourceBlockHash.toLowerCase();
@@ -5426,6 +5460,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     if (claimEnabled && pendingClaimPass) {
       await pendingClaimPass.catch(() => {});
     }
+    initialCatchupTracker.markReady();
 
     const rawNewSubmissions = dryRouter ? dryRouter.submissions.slice(beforeCount) : [];
     const recordedSubmissions = Object.freeze(
@@ -5520,6 +5555,15 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     updateReadyPackage,
     getRecordedDryRunSubmissions,
     onPricingPublished,
+    waitForInitialPriceCatchup: (signal?: AbortSignal) =>
+      initialCatchupTracker.waitForInitialPriceCatchup(signal),
+    isInitialPriceCatchupReady: () => initialCatchupTracker.isReady(),
+    readCanonicalLatestHead: () => readCanonicalHeadFromProvider(provider),
+    advanceToCanonicalHead: async (target: CanonicalHeadAnchor) => {
+      blockScanActivityProvider.noteHead(target.number, target.hash);
+      blockScanRuntimeLoop.schedule(target.number);
+      await blockScanRuntimeLoop.waitForIdle();
+    },
     headerFor: (hash: string): BlockScanObservedHeader | undefined =>
       verifiedObservedHeaders.get(hash.toLowerCase()),
     onCanonicalBlockLogs,

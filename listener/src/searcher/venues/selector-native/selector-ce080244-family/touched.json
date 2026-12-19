@@ -1,0 +1,63 @@
+{
+  "format": "selector-touched/v1",
+  "selector": "0xce080244",
+  "logScopes": [
+    {
+      "address": "0x00000000000014aa86c5d3c41765bb24e11bd701",
+      "scopeKind": "pool-id-bytes32",
+      "idFormat": "keccak-bytes32",
+      "settlementBalanceOnly": true,
+      "rules": [
+        {
+          "kind": "anonymous-hex-slice",
+          "dataHexLength": 234,
+          "startHex": 42,
+          "endHex": 106
+        },
+        {
+          "kind": "data-word-bytes32",
+          "wordIndex": 0,
+          "events": [
+            "event PoolInitialized(bytes32 poolId,(address token0,address token1,bytes32 config) poolKey,int32 tick,uint96 sqrtRatio)",
+            "event FeesAccumulated(bytes32 poolId,uint128 amount0,uint128 amount1)",
+            "event PositionFeesCollected(bytes32 poolId,(bytes32 salt,address owner,(int32 lower,int32 upper) bounds) positionKey,uint128 amount0,uint128 amount1)",
+            "event PositionFeesCollected(bytes32 poolId,bytes32 positionId,uint128 amount0,uint128 amount1)",
+            "event ProtocolFeesPaid(bytes32 poolId,uint128 amount0,uint128 amount1)"
+          ]
+        },
+        {
+          "kind": "data-word-bytes32",
+          "wordIndex": 1,
+          "events": [
+            "event PositionUpdated(address locker,bytes32 poolId,bytes32 positionId,int128 liquidityDelta,bytes32 balanceUpdate,bytes32 stateAfter)",
+            "event PositionUpdated(address locker,bytes32 poolId,(bytes32 salt,address owner,(int32 lower,int32 upper) bounds) params,int128 liquidityDelta,bytes32 balanceUpdate)",
+            "event PositionUpdated(address locker,bytes32 poolId,(bytes32 salt,(int32 lower,int32 upper) bounds) params,int128 liquidityDelta,bytes32 balanceUpdate)"
+          ],
+          "topics": [
+            "0xa2d4008be4187c63684f323788e131e1370dbc2205499befe2834005a00c792c",
+            "0xd76ec32fbc3f07c70828b4f94343ee73279d0e8d4d2f28b018a4e67f37497753"
+          ]
+        },
+        {
+          "kind": "topic-bytes32",
+          "topicIndex": 1,
+          "events": [
+            "event PoolInitialized(bytes32 indexed poolId,address token0,address token1,bytes32 config)"
+          ]
+        },
+        {
+          "kind": "ignore",
+          "events": [
+            "event SavedBalance(address owner,address token,bytes32 salt,int128 delta)",
+            "event FeesWithdrawn(address recipient,address token,uint128 amount)",
+            "event ProtocolFeesWithdrawn(address recipient,address token,uint128 amount)",
+            "event ExtensionRegistered(address extension)"
+          ],
+          "topics": [
+            "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1152,7 +1152,7 @@ export class PublicMempoolWsCollector implements BackrunCollector {
   }
 
   isConnected(): boolean {
-    return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
+    return this.ws !== null && this.ws.readyState === WebSocket.OPEN && this.subscriptionId !== null;
   }
 
   getSubscriptionId(): string | null {
@@ -1252,9 +1252,17 @@ export class PublicMempoolWsCollector implements BackrunCollector {
     };
   }
 
+  private startInFlight: Promise<void> | null = null;
+
   async start(): Promise<void> {
+    if (this.startInFlight) return this.startInFlight;
+    if (!this.stopped && (this.ws !== null || this.reconnectTimer !== null)) return;
     this.stopped = false;
-    await this.connectOnce(true);
+    const p = this.connectOnce(true).finally(() => {
+      if (this.startInFlight === p) this.startInFlight = null;
+    });
+    this.startInFlight = p;
+    await p;
   }
 
   private async connectOnce(awaitInitialAck: boolean): Promise<void> {

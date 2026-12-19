@@ -295,19 +295,23 @@ test('S01/S02 RSI parity: default backrun enables SERVO (--orderflow-sources ser
     return { res, cmds, payloads };
   };
 
-  // 1. Explicit --no-servo ignores SERVO_API_KEY in .env (S01/S02)
+  // 1. Explicit --no-servo ignores SERVO_API_KEY in .env while keeping credential-free mev-share (S01/S02)
   const optedOut = await runSingleRound(['--no-servo'], `SERVO_API_KEY=${DUMMY_SERVO}\n`);
   assert.equal(optedOut.res.completedAll, true);
   assert.equal(optedOut.payloads[0].SERVO_API_KEY, undefined);
-  assert.equal(optedOut.cmds.some((c) => c.includes('--orderflow-sources')), false);
+  assert(optedOut.cmds.some((c) => c.includes('--orderflow-sources mev-share')));
 
-  // 2. Default backrun (and explicit --enable-servo) forwards --orderflow-sources servo on BOTH --check and --broadcast, and sends SERVO_API_KEY via stdin only
+  const optedOutAll = await runSingleRound(['--no-servo', '--no-mev-share'], `SERVO_API_KEY=${DUMMY_SERVO}\n`);
+  assert.equal(optedOutAll.res.completedAll, true);
+  assert.equal(optedOutAll.cmds.some((c) => c.includes('--orderflow-sources')), false);
+
+  // 2. Default backrun (and explicit --enable-servo) forwards --orderflow-sources mev-share,servo on BOTH --check and --broadcast, and sends SERVO_API_KEY via stdin only
   for (const flags of [[], ['--enable-servo']]) {
     const opt = await runSingleRound(flags, `SERVO_API_KEY=${DUMMY_SERVO}\n`);
     assert.equal(opt.res.completedAll, true);
     assert.equal(opt.payloads[0].SERVO_API_KEY, DUMMY_SERVO);
-    assert(opt.cmds.some((c) => c.includes('--check') && c.includes('--orderflow-sources servo')));
-    assert(opt.cmds.some((c) => c.includes('--broadcast') && c.includes('--orderflow-sources servo')));
+    assert(opt.cmds.some((c) => c.includes('--check') && c.includes('--orderflow-sources mev-share,servo')));
+    assert(opt.cmds.some((c) => c.includes('--broadcast') && c.includes('--orderflow-sources mev-share,servo')));
     assert.equal(opt.cmds.some((c) => c.includes(DUMMY_SERVO)), false);
   }
 

@@ -1,5 +1,6 @@
 import { createExecutionCore } from "./execution/execution-core.js";
 import { resolveExecutionLegOptimization } from "./execution/execution-leg-policy.js";
+import { compileProductionCandidateLegs } from "./execution/production-leg-compiler.js";
 import {
   buildSettledBundleSubmission,
   buildSettledEvaluatedWave,
@@ -66,6 +67,7 @@ export interface ProductionModules {
   readonly executionCore: ReturnType<typeof createExecutionCore>;
   readonly compiler: {
     readonly resolveLegOptimization: typeof resolveExecutionLegOptimization;
+    readonly compileCandidateLegs: typeof compileProductionCandidateLegs;
     readonly createExecutionLegAuthority: ReturnType<typeof createExecutionCore>["createExecutionLegAuthority"];
   };
   readonly solver: {
@@ -100,6 +102,7 @@ export function createProductionModulesFromExecutionCore(
     executionCore,
     compiler: Object.freeze({
       resolveLegOptimization: executionCore.resolveLegOptimization,
+      compileCandidateLegs: compileProductionCandidateLegs,
       createExecutionLegAuthority: executionCore.createExecutionLegAuthority,
     }),
     solver: Object.freeze({

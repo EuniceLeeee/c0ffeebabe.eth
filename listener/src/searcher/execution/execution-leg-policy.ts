@@ -76,6 +76,41 @@ export const EXECUTION_LEG_PURPOSE_POLICY: Readonly<Record<ExecutionLegPurpose, 
     }),
   });
 
+const FORBIDDEN_CALLER_EXEMPTION_KEYS = [
+  "skip",
+  "skipOptimization",
+  "skipChecks",
+  "exempt",
+  "exemption",
+  "allowWildcard",
+  "bypass",
+] as const;
+
+function deriveQuoteProbeOmittedSteps(
+  policy: Readonly<Record<ExecutionLegPurpose, ExecutionLegPurposeRule>>,
+): readonly string[] {
+  const flowStd = resolveExecutionLegOptimizationWithPolicy(policy, { purpose: "execution-flow", isCredit: false });
+  const flowCred = resolveExecutionLegOptimizationWithPolicy(policy, { purpose: "execution-flow", isCredit: true });
+  const probeStd = resolveExecutionLegOptimizationWithPolicy(policy, { purpose: "quote-probe", isCredit: false });
+  const probeCred = resolveExecutionLegOptimizationWithPolicy(policy, { purpose: "quote-probe", isCredit: true });
+  const omitted: string[] = [];
+  const flags: ReadonlyArray<keyof NonNullable<typeof flowStd>> = [
+    "streamlineExactClearApproval",
+    "persistentEnsureAllowance",
+    "elideEnclosingFlowBoundaryChecks",
+  ];
+  for (const flag of flags) {
+    const offStd = Boolean(flowStd?.[flag]) && !Boolean(probeStd?.[flag]);
+    const offCred = Boolean(flowCred?.[flag]) && !Boolean(probeCred?.[flag]);
+    if (offStd) {
+      omitted.push(flag);
+    } else if (offCred) {
+      omitted.push(`${flag}Credit`);
+    }
+  }
+  return Object.freeze(omitted);
+}
+
 /**
  * Centralized module-owned purpose exemption registry (strictly by fixed purpose,
  * NEVER by file path, protocol name, caller name, or wildcard).
@@ -83,7 +118,7 @@ export const EXECUTION_LEG_PURPOSE_POLICY: Readonly<Record<ExecutionLegPurpose, 
 export const EXECUTION_LEG_PURPOSE_EXEMPTIONS: readonly ExecutionLegPurposeExemptionEntry[] = Object.freeze([
   Object.freeze({
     purpose: "quote-probe",
-    omittedSteps: Object.freeze(["persistentEnsureAllowance", "elideEnclosingFlowBoundaryChecks"]),
+    omittedSteps: deriveQuoteProbeOmittedSteps(EXECUTION_LEG_PURPOSE_POLICY),
     requiredProtections: Object.freeze(["boundedAllowance", "perLegBalanceBoundaryChecks", "creditFullBoundaryChecks"]),
     rationale: "Standalone quote probes have no enclosing flow balance guard and must retain per-leg balance and bounded allowance checks.",
     pairedTestIds: Object.freeze(["C01", "C03"]),
@@ -96,16 +131,6 @@ export const EXECUTION_LEG_PURPOSE_EXEMPTIONS: readonly ExecutionLegPurposeExemp
     pairedTestIds: Object.freeze(["C01", "C03"]),
   }),
 ]);
-
-const FORBIDDEN_CALLER_EXEMPTION_KEYS = [
-  "skip",
-  "skipOptimization",
-  "skipChecks",
-  "exempt",
-  "exemption",
-  "allowWildcard",
-  "bypass",
-] as const;
 
 export function assertExecutionLegPurpose(purpose: unknown): ExecutionLegPurpose {
   if (typeof purpose !== "string" || !VALID_EXECUTION_LEG_PURPOSES.has(purpose as ExecutionLegPurpose)) {

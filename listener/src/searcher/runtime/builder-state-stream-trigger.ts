@@ -3,12 +3,13 @@ import { mkdirSync } from "node:fs";
 import { appendFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { ethers } from "ethers";
-import {
-  assertPendingBoundedLiveSession,
-  captureBoundedLiveSession,
-} from "../../shared/bounded-live-session.js";
 import type { BuilderEvidenceSink } from "../../shared/builder-observations.js";
 import { resolveProfitMode } from "../../shared/profit-mode.js";
+import {
+  activateOrderflowListeners,
+  assertStartupBoundedLivePermit,
+  prepareSynchronizedVictimRuntime,
+} from "./orderflow-listener-lifecycle.js";
 import {
   type BuilderEndpoint,
 } from "../../submitter.js";
@@ -736,6 +737,10 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
   private pendingSnapshot: T | null = null;
   private deferredSnapshot: T | null = null;
   private activeAbort: AbortController | null = null;
+  private activeSnapshot: T | null = null;
+  private activeEvalStartedAtMs = 0;
+  private activeWaveProduced = false;
+  private consecutiveBurstPreemptions = 0;
   private stopped = false;
   private lastEvaluatedKey = "";
   private readonly outcomeCounts = new Map<BackrunEvaluationOutcome, number>();
@@ -758,6 +763,7 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
   public staleBlockPostEvalDropped = 0;
   public evaluatedCount = 0;
   public wavesDispatched = 0;
+  public preemptedInFlight = 0;
 
   private readonly clock: () => number;
 
@@ -767,6 +773,13 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
       readonly evalTimeoutMs: number;
       readonly maxProbeEdges: number;
       readonly slotCutoffGraceMs?: number;
+      /**
+       * Optional micro-burst preemption window (ms). When > 0, if a newer snapshot for the same
+       * targetBlock arrives within `[0, preemptMicroBurstMs]` after an evaluation started (and
+       * before any wave was emitted), the incomplete early burst frame is aborted once so the
+       * complete coalesced burst snapshot runs without waiting ~150ms in queue.
+       */
+      readonly preemptMicroBurstMs?: number;
       readonly nowMs?: () => number;
       readonly requireTrustedMetadataForWave?: boolean;
       readonly checkQuoteSourceValid?: (
@@ -804,15 +817,49 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
       if (this.pendingSnapshot && (snapshot.targetBlock === null || this.pendingSnapshot.targetBlock === snapshot.targetBlock)) {
         this.pendingSnapshot = null;
       }
+      if (
+        this.inFlight &&
+        this.activeSnapshot &&
+        !this.activeWaveProduced &&
+        (snapshot.targetBlock === null || this.activeSnapshot.targetBlock === snapshot.targetBlock)
+      ) {
+        this.preemptedInFlight++;
+        this.activeAbort?.abort(new Error("state-stream quotes cleared"));
+      }
       this.opts.victimRuntime.clearPropAmmOverlay?.(snapshot.streamName);
       return;
     }
-    this.queuedAt.set(snapshot, this.clock());
+    const now = this.clock();
+    this.queuedAt.set(snapshot, now);
     if (this.inFlight) {
       if (this.pendingSnapshot !== null) {
         this.coalescedReplaced++;
       }
       this.pendingSnapshot = snapshot;
+      const active = this.activeSnapshot;
+      if (active && !this.activeWaveProduced && this.activeAbort && !this.activeAbort.signal.aborted) {
+        const blockAdvanced =
+          snapshot.targetBlock !== null &&
+          active.targetBlock !== null &&
+          snapshot.targetBlock > active.targetBlock;
+        const activeInvalidated =
+          (this.opts.checkQuoteSourceValid?.(active, undefined, now) ?? null) !== null;
+        const burstWindowMs = this.opts.preemptMicroBurstMs ?? 0;
+        const sameBlockMicroBurst =
+          burstWindowMs > 0 &&
+          this.consecutiveBurstPreemptions < 1 &&
+          snapshot.targetBlock === active.targetBlock &&
+          snapshot.seq > active.seq &&
+          now >= this.activeEvalStartedAtMs &&
+          now - this.activeEvalStartedAtMs <= burstWindowMs;
+        if (blockAdvanced || activeInvalidated || sameBlockMicroBurst) {
+          this.preemptedInFlight++;
+          if (sameBlockMicroBurst && !blockAdvanced && !activeInvalidated) {
+            this.consecutiveBurstPreemptions++;
+          }
+          this.activeAbort.abort(new Error("state-stream frame superseded"));
+        }
+      }
       return;
     }
     void this.drain(snapshot);
@@ -897,6 +944,7 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
       staleBlockPostEvalDropped: this.staleBlockPostEvalDropped,
       evaluatedCount: this.evaluatedCount,
       wavesDispatched: this.wavesDispatched,
+      preemptedInFlight: this.preemptedInFlight,
       waveDrops: Object.fromEntries(this.waveDropCounts),
       standbyEdges: this.opts.victimRuntime.graph.standbyEdgeCount,
       evalP50Ms: sorted.length ? Math.round(sorted[Math.floor(sorted.length * 0.5)]!) : null,
@@ -1038,6 +1086,9 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
 
         const evalCtrl = new AbortController();
         this.activeAbort = evalCtrl;
+        this.activeSnapshot = currentSnap;
+        this.activeEvalStartedAtMs = drainStartMs;
+        this.activeWaveProduced = false;
         // Strict outer hard cutoff anchored at `receivedAtMs + evalTimeoutMs` (NO +350ms Round 3b
         // tail-budget inflation), keeping only a 15ms timer jitter margin (never exceeding quote/slot
         // deadline) so stale frames abort promptly instead of blocking fresher frames behind them.
@@ -1079,6 +1130,7 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
           let firstWaveReadyAtMs: number | undefined;
           const onWaveReady = async (wave: BackrunEvaluatedWave): Promise<void> => {
             if (this.stopped) return;
+            this.activeWaveProduced = true;
             firstWaveReadyAtMs ??= this.clock();
             // Pin the measured owners. The overlay may be replaced or cleared before dequeue.
             const owners = "publicQuotes" in currentSnap ? undefined : this.opts.victimRuntime.resolvePropAmmVenueKeysForEdges?.(
@@ -1149,7 +1201,15 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
           );
         } finally {
           clearTimeout(evalTimer);
-          if (this.activeAbort === evalCtrl) this.activeAbort = null;
+          const wasSuperseded =
+            evalCtrl.signal.aborted && String(evalCtrl.signal.reason ?? "").includes("superseded");
+          if (this.activeAbort === evalCtrl) {
+            this.activeAbort = null;
+            this.activeSnapshot = null;
+          }
+          if (!wasSuperseded) {
+            this.consecutiveBurstPreemptions = 0;
+          }
         }
 
         snap = this.pendingSnapshot;
@@ -1197,6 +1257,9 @@ export async function startBuilderStateStreamTrigger(input: {
   readonly recordFrames?: boolean;
   /** Override raw state-stream frames JSONL destination path (defaults sibling to `shadowLogPath`). */
   readonly framesLogPath?: string | null;
+  readonly signal?: AbortSignal;
+  readonly skipStartupSync?: boolean;
+  readonly onBeforeFailureCleanup?: (flags: StateStreamConnectionFlags) => void;
 }): Promise<MevBlockerBackrunTrigger> {
   const { env } = input;
   const settings = parseBuilderStateStreamTriggerEnv({ env });
@@ -1276,29 +1339,55 @@ export async function startBuilderStateStreamTrigger(input: {
       : { leavesStandingPosition: true };
   };
 
-  if (!victimRuntime) {
-    victimRuntime = input.ensureBackrunRuntime
-      ? await input.ensureBackrunRuntime({
-          provider: input.provider,
-          rpcUrl: input.rpcUrl,
-          executorAddress: input.executorAddress,
-          ownerAddress,
-          dryRun: input.dryRun,
-          minNetProfitWei: settings.minNetProfitWei,
-          evalBudgetMs: settings.evalTimeoutMs,
-          log,
-        })
-      : await createBackrunVictimRuntime({
-          runtime: input.runtime,
-          provider: input.provider,
-          rpcUrl: input.rpcUrl,
-          executorAddress: input.executorAddress,
-          ownerAddress,
-          dryRun: input.dryRun,
-          minNetProfitWei: settings.minNetProfitWei,
-          evalBudgetMs: settings.evalTimeoutMs,
-          log,
-        });
+  let initialHead: BackrunBlockHeader;
+  try {
+    const synced = await prepareSynchronizedVictimRuntime({
+      runtime: input.runtime,
+      signal: input.signal,
+      skipStartupSync: input.skipStartupSync,
+      createVictimRuntime: async () =>
+        victimRuntime ??
+        (input.ensureBackrunRuntime
+          ? input.ensureBackrunRuntime({
+              provider: input.provider,
+              rpcUrl: input.rpcUrl,
+              executorAddress: input.executorAddress,
+              ownerAddress,
+              dryRun: input.dryRun,
+              minNetProfitWei: settings.minNetProfitWei,
+              evalBudgetMs: settings.evalTimeoutMs,
+              log,
+            })
+          : createBackrunVictimRuntime({
+              runtime: input.runtime,
+              provider: input.provider,
+              rpcUrl: input.rpcUrl,
+              executorAddress: input.executorAddress,
+              ownerAddress,
+              dryRun: input.dryRun,
+              minNetProfitWei: settings.minNetProfitWei,
+              evalBudgetMs: settings.evalTimeoutMs,
+              log,
+            })),
+    });
+    victimRuntime = synced.victimRuntime;
+    initialHead = synced.syncedHead;
+    assertStartupBoundedLivePermit({
+      effectiveDryRun,
+      ownerAddress,
+      executorAddress: input.executorAddress,
+      targetBlock: initialHead.number + 1,
+      profitMode,
+      label: "builder-state-stream",
+    });
+  } catch (err) {
+    if (ownsOrderflowJournal) {
+      await orderflowJournal?.close().catch(() => {});
+    }
+    if (ownsVictimRuntime) {
+      await victimRuntime?.shutdown().catch(() => {});
+    }
+    throw err;
   }
 
   // Spawn 1 strictly isolated (BuilderStateStreamSource, LatestWinsStateStreamRunner, BuilderBundleExecutor)
@@ -1410,6 +1499,7 @@ export async function startBuilderStateStreamTrigger(input: {
       evalTimeoutMs: settings.evalTimeoutMs,
       maxProbeEdges: settings.maxProbeEdges,
       slotCutoffGraceMs: settings.slotCutoffGraceMs,
+      preemptMicroBurstMs: 25,
       nowMs: () => Date.now(),
       requireTrustedMetadataForWave: !effectiveDryRun,
       checkQuoteSourceValid: (snap, _edgeIds, nowWall, owners) =>
@@ -1548,36 +1638,6 @@ export async function startBuilderStateStreamTrigger(input: {
     };
   });
 
-  const initialHead = await victimRuntime.ready();
-  if (!effectiveDryRun) {
-    try {
-      const startupSession = captureBoundedLiveSession({
-        wallet: ownerAddress,
-        executor: input.executorAddress,
-        chainId: 1,
-        targetBlock: initialHead.number + 1,
-        mode: "backrun",
-        profitMode,
-      });
-      if (!startupSession) {
-        throw new Error("live builder-state-stream submission requires an active BoundedLiveSession permit");
-      }
-      startupSession.assertActive();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === "bounded-live:inactive") {
-        assertPendingBoundedLiveSession({
-          wallet: ownerAddress,
-          executor: input.executorAddress,
-          profitMode,
-          mode: "backrun",
-        });
-      } else {
-        throw err;
-      }
-    }
-  }
-
   let stopped = false;
   let lastHeadNumber = -1;
   let lastHeadHash = "";
@@ -1678,7 +1738,6 @@ export async function startBuilderStateStreamTrigger(input: {
     return Object.freeze({ bomboraConnected, titanEuConnected, otherConnected });
   };
 
-  await Promise.all(pipelines.map((p) => p.streamSource.start()));
   const shouldRecordHeads = Boolean(orderflowJournal && input.recordHeadInOrderflowJournal !== false);
   const recordHeadForJournal = (blockNumber: number, blockHash: string): void => {
     const ss = getStateStreamConnectionFlags();
@@ -1696,19 +1755,54 @@ export async function startBuilderStateStreamTrigger(input: {
       },
     });
   };
-  const unsubscribeOrderflowHead =
+  let unsubscribeOrderflowHead: (() => void) | undefined;
+  const cleanupPipelineResources = async (): Promise<void> => {
+    stopped = true;
+    unsubscribeHeadResolved();
+    unsubscribeOrderflowHead?.();
+    clearInterval(headTimer);
+    clearInterval(statsTimer);
+    for (const p of pipelines) {
+      p.unsubscribeKeepalive();
+      p.unsubscribeStream();
+      p.runner.stop();
+      p.builderExecutor.close();
+    }
+    await Promise.allSettled(pipelines.map((p) => p.builderExecutor.flushDeliveries()));
+    await frameRecorder?.close().catch(() => {});
+    if (ownsOrderflowJournal) {
+      await orderflowJournal?.close().catch(() => {});
+    }
+    if (ownsVictimRuntime) {
+      await victimRuntime?.shutdown().catch(() => {});
+    }
+  };
+  const { stopListeners } = await activateOrderflowListeners({
+    listeners: pipelines.map((p) => ({
+      id: `state-stream:${p.streamSource.streamName}`,
+      start: () => p.streamSource.start(),
+      stop: () => p.streamSource.stop(),
+      isConnected: () => p.streamSource.isConnected(),
+    })),
+    signal: input.signal,
+    isStopped: () => stopped,
+    recordCurrentHeadFlags: () => {
+      const flags = getStateStreamConnectionFlags();
+      input.onBeforeFailureCleanup?.(flags);
+      if (shouldRecordHeads) {
+        const cur = victimRuntime?.currentHead() ?? initialHead;
+        if (cur) recordHeadForJournal(cur.number, cur.hash);
+      }
+    },
+    onCleanupResources: cleanupPipelineResources,
+  });
+  unsubscribeOrderflowHead =
     shouldRecordHeads && typeof input.runtime?.onPricingPublished === "function"
       ? input.runtime.onPricingPublished((snap) => {
           if (!snap.effectiveMids?.complete) return;
           recordHeadForJournal(snap.sourceBlock, snap.sourceBlockHash);
         })
       : undefined;
-  if (shouldRecordHeads) {
-    const currentAfterStart = victimRuntime.currentHead();
-    if (currentAfterStart) {
-      recordHeadForJournal(currentAfterStart.number, currentAfterStart.hash);
-    }
-  }
   for (const p of pipelines) {
     log(
       `started stream=${p.streamSource.streamName} mode=${effectiveDryRun ? "dry-run" : "live"} ` +
@@ -1725,25 +1819,8 @@ export async function startBuilderStateStreamTrigger(input: {
     async stop() {
       if (stopped) return;
       stopped = true;
-      unsubscribeHeadResolved();
-      unsubscribeOrderflowHead?.();
-      clearInterval(headTimer);
-      clearInterval(statsTimer);
-      for (const p of pipelines) {
-        p.unsubscribeKeepalive();
-        p.unsubscribeStream();
-        p.runner.stop();
-        p.builderExecutor.close();
-      }
-      await Promise.allSettled(pipelines.map((p) => p.builderExecutor.flushDeliveries()));
-      await Promise.allSettled(pipelines.map((p) => p.streamSource.stop()));
-      await frameRecorder?.close().catch(() => {});
-      if (ownsOrderflowJournal) {
-        await orderflowJournal?.close().catch(() => {});
-      }
-      if (ownsVictimRuntime) {
-        await victimRuntime?.shutdown().catch(() => {});
-      }
+      await stopListeners();
+      await cleanupPipelineResources();
       log(`stopped final_metrics=${JSON.stringify(metrics())}`);
     },
   };

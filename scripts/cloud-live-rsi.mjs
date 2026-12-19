@@ -40,6 +40,7 @@ export function parseRsiArgs(args) {
   let pammOverlay;
   let orderflowSources;
   let servoFlag;
+  let mevShareFlag;
   let launchCurrentFirst = false;
 
   const seen = new Set();
@@ -59,6 +60,16 @@ export function parseRsiArgs(args) {
     if (key === '--no-servo' || key === '--disable-servo') {
       assert(servoFlag === undefined, 'conflicting servo flags');
       servoFlag = false;
+      continue;
+    }
+    if (key === '--enable-mev-share') {
+      assert(mevShareFlag === undefined, 'conflicting mev-share flags');
+      mevShareFlag = true;
+      continue;
+    }
+    if (key === '--no-mev-share' || key === '--disable-mev-share') {
+      assert(mevShareFlag === undefined, 'conflicting mev-share flags');
+      mevShareFlag = false;
       continue;
     }
     const value = args[++i];
@@ -98,11 +109,13 @@ export function parseRsiArgs(args) {
   if (pammOverlay !== undefined) {
     resolveClientPammOverlayMode(strategy, pammOverlay);
   }
-  const enableServo =
-    servoFlag !== undefined ? servoFlag : strategy === 'backrun' && orderflowSources === undefined;
+  const defaultBackrunOptionals = strategy === 'backrun' && orderflowSources === undefined;
+  const enableServo = servoFlag !== undefined ? servoFlag : defaultBackrunOptionals;
+  const enableMevShare = mevShareFlag !== undefined ? mevShareFlag : defaultBackrunOptionals;
   const selectedOptionalSources = resolveSelectedOptionalOrderflowSources(strategy, {
     orderflowSources,
     enableServo,
+    enableMevShare,
   });
   return {
     rounds,

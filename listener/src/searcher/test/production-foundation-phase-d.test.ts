@@ -777,8 +777,12 @@ test("D02: capability fingerprints cover sampler, Gate 3, Claim, SERVO & catalog
     "✔ C02: Claim shared plan assembly (9ms)",
     "✔ D01: AST reachability & bypass counterexamples (13ms)",
     "✔ D02: capability coverage & runner audit (7ms)",
-    "ℹ tests 12",
-    "ℹ pass 12",
+    "✔ INHERIT_QUOTE: unified compiler covers all 5 Credit families offline (100ms)",
+    "✔ INHERIT_CLAIM: Claim extraction + Ready7200 + Acceptance fail closed (50ms)",
+    "✔ INHERIT_REPLAY: createReplayDryRunBackrunChannel enforces minNetProfitWei (10ms)",
+    "✔ INHERIT_CACHE: capability fingerprint + compilerFingerprint cache invalidation (20ms)",
+    "ℹ tests 16",
+    "ℹ pass 16",
     "ℹ fail 0",
     "ℹ skipped 0",
     "ℹ cancelled 0",
@@ -818,7 +822,7 @@ test("D02: capability fingerprints cover sampler, Gate 3, Claim, SERVO & catalog
     foundationScriptCommand: realCmd,
     listenerDir,
     exitStatus: 0,
-    stdout: completePassingStdout.replace("ℹ skipped 0", "ℹ skipped 1").replace("ℹ tests 12", "ℹ tests 13"),
+    stdout: completePassingStdout.replace("ℹ skipped 0", "ℹ skipped 1").replace("ℹ tests 16", "ℹ tests 17"),
   });
   assert.equal(skippedRes.ok, false);
   assert.ok(skippedRes.errors.some((e) => e.includes("skipped")));
@@ -826,8 +830,8 @@ test("D02: capability fingerprints cover sampler, Gate 3, Claim, SERVO & catalog
   // Disconnect D: dropping a required group anchor (e.g. C02) even with exit 0 & pass === total -> REJECTED
   const droppedAnchorStdout = completePassingStdout
     .replace("✔ C02: Claim shared plan assembly (9ms)\n", "")
-    .replace("ℹ tests 12", "ℹ tests 11")
-    .replace("ℹ pass 12", "ℹ pass 11");
+    .replace("ℹ tests 16", "ℹ tests 15")
+    .replace("ℹ pass 16", "ℹ pass 15");
   const droppedAnchorRes = verifyRequiredFoundationGateRun({
     foundationScriptCommand: realCmd,
     listenerDir,

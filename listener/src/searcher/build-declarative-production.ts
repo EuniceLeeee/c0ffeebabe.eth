@@ -76,7 +76,6 @@ export const FROZEN_LEGACY_SINGLE_FILE_FAMILY_DIRS: ReadonlySet<string> = new Se
   "selector-cb70e273-family",
   "selector-d0e30db0-family",
   "selector-dfcd412e-family",
-  "selector-ee9c79da-family",
   "selector-f3cd914c-family",
   "selector-fa461e33-family",
   // Legacy swap (3)

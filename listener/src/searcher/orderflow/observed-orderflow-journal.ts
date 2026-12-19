@@ -24,6 +24,8 @@ export const ORDERFLOW_HEAD_FLAG_STATE_STREAM_OTHER_CONNECTED = 0x40;
 export const ORDERFLOW_HEAD_FLAG_SERVO_CONNECTED = 0x80;
 /** Stored in byte 3 of `head_observed` records (zero in older segments -> `false`). */
 export const ORDERFLOW_HEAD_EXT_FLAG_SERVO_SPAN2 = 0x01;
+export const ORDERFLOW_HEAD_EXT_FLAG_MEV_SHARE_CONNECTED = 0x02;
+export const ORDERFLOW_HEAD_EXT_FLAG_MEV_SHARE_SPAN2 = 0x04;
 
 export type OrderflowRecordKind =
   | "head_observed"
@@ -33,7 +35,7 @@ export type OrderflowRecordKind =
   | "journal_gap_marker"
   | "block_window_sealed"
   | "block_window_integrity";
-export type OrderflowTxSource = "mev-blocker" | "public-mempool" | "servo";
+export type OrderflowTxSource = "mev-blocker" | "public-mempool" | "servo" | "mev-share";
 export type OrderflowStateStreamName = "bombora" | "titan-eu" | "other";
 export type OrderflowStateStreamAddressRole = "priced" | "stateDiff" | "withdrawn";
 export type OrderflowJournalGapReason = "buffer_overflow" | "flush_error";
@@ -80,12 +82,14 @@ const SOURCE_TO_CODE: Record<OrderflowTxSource, number> = {
   "mev-blocker": 1,
   "public-mempool": 2,
   servo: 3,
+  "mev-share": 4,
 };
 
 const CODE_TO_SOURCE: Record<number, OrderflowTxSource | undefined> = {
   1: "mev-blocker",
   2: "public-mempool",
   3: "servo",
+  4: "mev-share",
 };
 
 const STREAM_TO_CODE: Record<OrderflowStateStreamName, number> = {
@@ -176,6 +180,8 @@ export interface OrderflowHeadFlags {
   readonly stateStreamOtherConnected?: boolean;
   readonly servoConnected?: boolean;
   readonly servoSpan2?: boolean;
+  readonly mevShareConnected?: boolean;
+  readonly mevShareSpan2?: boolean;
 }
 
 export function encodeOrderflowHeadFlags(flags: OrderflowHeadFlags): number {
@@ -194,6 +200,8 @@ export function encodeOrderflowHeadFlags(flags: OrderflowHeadFlags): number {
 export function encodeOrderflowHeadExtFlags(flags: OrderflowHeadFlags): number {
   let ext = 0;
   if (flags.servoSpan2) ext |= ORDERFLOW_HEAD_EXT_FLAG_SERVO_SPAN2;
+  if (flags.mevShareConnected) ext |= ORDERFLOW_HEAD_EXT_FLAG_MEV_SHARE_CONNECTED;
+  if (flags.mevShareSpan2) ext |= ORDERFLOW_HEAD_EXT_FLAG_MEV_SHARE_SPAN2;
   return ext & 0xff;
 }
 
@@ -208,6 +216,8 @@ export function decodeOrderflowHeadFlags(mask: number, extMask = 0): OrderflowHe
     stateStreamOtherConnected: (mask & ORDERFLOW_HEAD_FLAG_STATE_STREAM_OTHER_CONNECTED) !== 0,
     servoConnected: (mask & ORDERFLOW_HEAD_FLAG_SERVO_CONNECTED) !== 0,
     servoSpan2: (extMask & ORDERFLOW_HEAD_EXT_FLAG_SERVO_SPAN2) !== 0,
+    mevShareConnected: (extMask & ORDERFLOW_HEAD_EXT_FLAG_MEV_SHARE_CONNECTED) !== 0,
+    mevShareSpan2: (extMask & ORDERFLOW_HEAD_EXT_FLAG_MEV_SHARE_SPAN2) !== 0,
   });
 }
 
@@ -1905,7 +1915,8 @@ export function classifyVictimOrderflowVisibility(
   const txTriggerConnected =
     parentFlags.mevBlockerConnected ||
     parentFlags.publicMempoolConnected ||
-    Boolean(parentFlags.servoConnected);
+    Boolean(parentFlags.servoConnected) ||
+    Boolean(parentFlags.mevShareConnected);
   const stateStreamConnected = Boolean(
     parentFlags.stateStreamBomboraConnected ||
       parentFlags.stateStreamTitanEuConnected ||
@@ -1957,6 +1968,7 @@ export function classifyVictimOrderflowVisibility(
         if (r.headBlock === targetBlock - 2) {
           if (r.source === "mev-blocker") return headNm2Flags.mevBlockerSpan2;
           if (r.source === "servo") return Boolean(headNm2Flags.servoSpan2);
+          if (r.source === "mev-share") return Boolean(headNm2Flags.mevShareSpan2);
           return headNm2Flags.publicMempoolSpan2;
         }
         return false;
@@ -2250,7 +2262,9 @@ export function selectUnconsumedObservedVictimsForBlock(input: {
               ? headNm2Flags?.mevBlockerSpan2
               : r.source === "servo"
                 ? headNm2Flags?.servoSpan2
-                : headNm2Flags?.publicMempoolSpan2,
+                : r.source === "mev-share"
+                  ? headNm2Flags?.mevShareSpan2
+                  : headNm2Flags?.publicMempoolSpan2,
           ));
       if (!coversN) continue;
       if (!selected.has(txHash)) {

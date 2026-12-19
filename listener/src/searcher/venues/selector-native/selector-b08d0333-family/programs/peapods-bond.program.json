@@ -1,0 +1,42 @@
+{
+  "format": "selector-program/v1",
+  "id": "peapods-bond",
+  "route": {
+    "id": "bond",
+    "protocolAction": "mint"
+  },
+  "directOutput": false,
+  "callerOnlyError": "Peapods bond mints pod shares only to msg.sender",
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenIn",
+    "$route.tokenOut"
+  ],
+  "debitMaximum": {
+    "runtime": "amountIn"
+  },
+  "unchangedExternalTokens": true,
+  "unchangedNative": true,
+  "steps": [
+    {
+      "id": "bond",
+      "approval": {
+        "token": "$route.tokenIn",
+        "spender": "$target",
+        "mode": "exact-clear",
+        "verifyAllowance": true
+      },
+      "call": {
+        "target": "$target",
+        "signature": "function bond(address, uint256, uint256)",
+        "args": [
+          "$route.tokenIn",
+          {
+            "runtime": "amountIn"
+          },
+          0
+        ]
+      }
+    }
+  ]
+}

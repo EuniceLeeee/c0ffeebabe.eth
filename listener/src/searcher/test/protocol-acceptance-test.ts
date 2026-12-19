@@ -37,7 +37,7 @@ import {
   loadBotVmRuntimeCode,
 } from "../../shared/executor/botvm-executor.js";
 import { AnvilStateBackend } from "../../shared/state/state-backend.js";
-import { RuntimeAmountProgram, runtimeProgramScript, withRuntimeHopContext } from "../../adapters/runtime-amount-program.js";
+import { RuntimeAmountProgram, runtimeProgramScript, withRuntimeHopContext, type RuntimeAmountLeg } from "../../adapters/runtime-amount-program.js";
 import { compileStartupPrefix, startupPrefixReceipts, type StartupPrefixLeg } from "../simulator/startup-prefix-program.js";
 import { compileSelectorFamilyDirectorySync } from "../build-selector-execution-source.js";
 import {
@@ -190,7 +190,12 @@ import {
   selectExecutionPrograms,
   type SelectedExecutionProgram,
 } from "../venues/selector-program-role.js";
-import { compileSqlTrialLegs } from "../venues/selector-native-sql-trial.js";
+import {
+  compileProductionCandidateLegs,
+  compileProductionDirectCandidateLegsSync,
+  ProductionCompilerWiringError,
+} from "../execution/production-leg-compiler.js";
+import { sqlSelectorModules } from "../sql-edge-live-producer.js";
 import {
   normalizeSelectorNativeExecutionDefinition,
   selectorNativeFamilyId,
@@ -202,19 +207,6 @@ import {
   normalizeSelectorNativeCreditDefinition,
   sqlExecutionDefinitionForModule,
 } from "../venues/selector-native-credit-definition.js";
-import { selectorNativeStateCandidate } from "../venues/selector-native-discovery.js";
-import { CREDIT_FIXED_DEBT_BPS_VALUE } from "../venues/declarative-credit-domain.js";
-import { PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG } from "../venues/production-family-composition.js";
-import { asPricedFamily } from "../venues/family-capability-catalog.js";
-import { executeAdapterFamilyLifecycleBatch } from "../venues/adapter-family-runtime.js";
-import {
-  buildCreditExecutionFragment,
-  buildCreditRuntimeAmountLeg,
-  executeCreditRiskQuote,
-  issueCreditExecutionHandle,
-  prepareCreditFamilyRoutes,
-} from "../adapter-credit-runtime.js";
-import { isSelfContainedBatchProbeCreditPlugin } from "../venues/declarative-execution.js";
 import { createNodeStrictSourceSimulation } from "../node-strict-source-simulation.js";
 import { resolveVerifiedOfflineOracleTouchFacts } from "../sql-oracle-touch-dependencies.js";
 import type { AdapterRequest, AdapterRequestResult } from "../venues/adapter-request-program.js";
@@ -365,6 +357,7 @@ export interface AcceptanceTableProvider {
 export interface CachedBackrunProof {
   readonly programHash: string;
   readonly semanticDigest?: string;
+  readonly compilerFingerprint?: string;
   readonly selector: string;
   readonly programKey: string;
   readonly programId: string;
@@ -1925,6 +1918,12 @@ async function resolveAnvilEdgeSourceIdentity(
   provider: JsonRpcProvider,
   pinnedBlockHash?: string,
 ): Promise<SelectorSourceIdentity | undefined> {
+  if (
+    !definition.directState ||
+    sqlSelectorModules.get(edge.selector.toLowerCase())?.definition.domain === "credit"
+  ) {
+    return undefined;
+  }
   const coords = {
     chainId: 1 as const,
     selector: edge.selector.toLowerCase(),
@@ -2514,18 +2513,18 @@ export async function tryZeroAnvil5AReplay(input: {
     const preIdentity = input.resolveIdentity
       ? await input.resolveIdentity(witnessInput.definition, witnessInput.edge, preSource, parentBlockHash)
       : await resolveAnvilEdgeSourceIdentity(witnessInput.definition, witnessInput.edge, preSource, rpc, parentBlockHash);
-    const trialForward = compileSqlTrialLegs({
-      definition: witnessInput.definition,
+    const compiledForward = await compileProductionCandidateLegs({
+      purpose: "acceptance-program-verify",
       edge: witnessInput.edge,
       source: preSource,
       executor: witnessInput.executor,
       transactionOrigin: witnessInput.transactionOrigin,
       programKey: witnessInput.programEntry.programKey,
-      sourceIdentity: preIdentity,
+      ...(preIdentity ? { sourceIdentity: preIdentity } : {}),
       ignoreBindingCache: true,
-      purpose: "acceptance-program-verify",
+      selectorDefinitions: new Map([[witnessInput.edge.selector.toLowerCase(), witnessInput.definition]]),
     });
-    const forwardLeg = trialForward.legs[0]?.leg;
+    const forwardLeg = compiledForward.legs[0]?.leg;
     if (!forwardLeg) return null;
 
     const tokenInLower = witnessInput.edge.tokenIn.toLowerCase();
@@ -2705,42 +2704,11 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
       anvilSource: CanonicalSource,
       targetEdge: SqlPriceEdge,
       collateralAmount: bigint,
-    ): Promise<{ readonly program: string; readonly expectedOut: bigint } | { readonly error: string }> => {
+    ): Promise<
+      | { readonly program: string; readonly expectedOut: bigint; readonly expectedLowerTolerance: bigint }
+      | { readonly error: string }
+    > => {
       try {
-        const familyId = selectorNativeFamilyId(input.definition);
-        const strictFamily = PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG.forStrictFamily(familyId);
-        const candidate = selectorNativeStateCandidate(
-          input.definition,
-          {
-            chainId: 1,
-            target: targetEdge.poolAddress,
-            ...(targetEdge.poolId
-              ? {
-                  poolId: targetEdge.poolId,
-                  ...(targetEdge.poolNamespace ? { poolNamespace: targetEdge.poolNamespace } : {}),
-                }
-              : {}),
-            tokenIn: targetEdge.tokenIn,
-            tokenOut: targetEdge.tokenOut,
-          },
-          input.programEntry.programKey,
-        );
-        if (!candidate) return { error: "selectorNativeStateCandidate returned null" };
-        const [rev] = await (strictFamily.plugin.discovery.reverseBinding as any).reverseBinding({
-          nominations: [{ address: targetEdge.poolAddress, opaque: candidate }],
-          source: anvilSource,
-          provider: {
-            getCode: (addr: string) => state.provider.getCode(addr, "latest"),
-          },
-        });
-        if (rev?.status !== "verified") {
-          return { error: `reverseBinding ${String(rev?.reason ?? "unverified")}` };
-        }
-        const matches = PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG
-          .matches(rev.observation)
-          .filter((row) => row.familyId === familyId)
-          .map((row) => ({ matchedPatternId: row.patternId, observation: rev.observation }));
-        if (matches.length !== 1) return { error: `expected 1 pattern match, got ${matches.length}` };
         const anvilCtrl = { signal: new AbortController().signal, deadlineAtMs: Date.now() + 45_000 };
         const anvilSim = createNodeStrictSourceSimulation({
           identity: { source: anvilSource, chainId: 1, rpcUrl: anvilUrl },
@@ -2756,89 +2724,30 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
           onFatal() {},
         });
         try {
-          const runtime = createStrictCentralAdapterRuntime({
+          const compiled = await compileProductionCandidateLegs({
+            purpose: "acceptance-program-verify",
+            edge: targetEdge,
+            source: anvilSource,
             executor: input.executor,
             transactionOrigin: input.transactionOrigin,
-            generationFence: { assertCurrent() {} },
-            simulator: anvilSim.transport,
-            provider: {
-              getCode: (addr) => state.provider.getCode(addr, "latest"),
-              getStorage: (addr, slot) => state.provider.getStorage(addr, slot, "latest"),
-              call: (tx) => state.provider.call({ to: tx.to, data: tx.data, blockTag: "latest" }),
-            },
+            programKey: input.programEntry.programKey,
+            amountIn: collateralAmount,
+            includeCreditRiskQuote: true,
+            workControl: anvilCtrl,
+            simulationTransport: anvilSim.transport,
+            readCall: (to, data) => state.provider.call({ to, data, blockTag: "latest" }),
+            readCode: (addr) => state.provider.getCode(addr, "latest"),
+            readStorage: (addr, slot) => state.provider.getStorage(addr, slot, "latest"),
           });
-          const batch = await executeAdapterFamilyLifecycleBatch({
-            family: asPricedFamily(strictFamily),
-            source: anvilSource,
-            generation: anvilSource.generation,
-            runtime,
-            matches,
-            publisher: { publish() {} },
-            control: anvilCtrl,
-          });
-          const instance = batch.publication?.instances?.[0];
-          if (!instance) {
-            return { error: `credit lifecycle unpublished: ${JSON.stringify(batch.outcomes)}` };
+          const leg = compiled.legs[0];
+          if (!leg || leg.expectedOut === undefined) {
+            return { error: compiled.issues.join("; ") || "credit compilation failed" };
           }
-          const prepared = prepareCreditFamilyRoutes({
-            family: strictFamily,
-            instance,
-            source: anvilSource,
-            generation: anvilSource.generation,
-          });
-          const route = prepared.routes[0];
-          if (!route) return { error: "credit route missing" };
-          const risk = await executeCreditRiskQuote({
-            family: strictFamily,
-            route,
-            collateralAmount,
-            debtBps: CREDIT_FIXED_DEBT_BPS_VALUE,
-            executor: input.executor,
-            runtimeEvidence: [],
-            source: anvilSource,
-            generation: anvilSource.generation,
-            runtime,
-            control: anvilCtrl,
-          });
-          if (risk.status !== "resolved") {
-            return { error: `credit risk quote ${"reasonCode" in risk ? risk.reasonCode : risk.status}` };
-          }
-          if (isSelfContainedBatchProbeCreditPlugin(strictFamily.plugin)) {
-            const leg = buildCreditRuntimeAmountLeg({
-              family: strictFamily,
-              route,
-              source: anvilSource,
-              runtime,
-              executor: input.executor,
-              runtimeEvidence: [],
-              actionOwnership: PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG,
-            });
-            if (!leg) return { error: "self-contained credit runtime leg build failed" };
-            const tickTol = (risk.amountOut * 16n) / 10_000n;
-            return {
-              program: leg.program,
-              expectedOut: risk.amountOut,
-              expectedLowerTolerance: tickTol > 2n ? tickTol : 2n,
-            };
-          }
-          const handle = issueCreditExecutionHandle({
-            family: strictFamily,
-            route,
-            risk,
-            minAmountOut: risk.amountOut,
-            executor: input.executor,
-            runtimeEvidence: [],
-            source: anvilSource,
-            generation: anvilSource.generation,
-          });
-          const frag = buildCreditExecutionFragment({
-            family: strictFamily,
-            actionOwnership: PRODUCTION_STRICT_SHADOW_FAMILY_CAPABILITY_CATALOG,
-            handle,
-          });
-          if (frag.status !== "resolved") return { error: "credit fragment build failed" };
-          const programHex = String(frag.fragment.nodes[0]!.params.runtimeAmountProgram);
-          return { program: programHex, expectedOut: risk.amountOut, expectedLowerTolerance: 2n };
+          return {
+            program: leg.leg.program,
+            expectedOut: leg.expectedOut,
+            expectedLowerTolerance: leg.expectedLowerTolerance ?? 2n,
+          };
         } finally {
           await anvilSim.closeAndDrain().catch(() => {});
         }
@@ -2886,22 +2795,22 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
           creditLowerTol5A = credit5A.expectedLowerTolerance;
         } else {
           const preIdentity = await resolveAnvilEdgeSourceIdentity(input.definition, input.edge, preSource, state.provider);
-          const trialForward = compileSqlTrialLegs({
-            definition: input.definition,
+          const trialForward = await compileProductionCandidateLegs({
+            purpose: "acceptance-program-verify",
             edge: input.edge,
             source: preSource,
             executor: input.executor,
             transactionOrigin: input.transactionOrigin,
             programKey: input.programEntry.programKey,
-            sourceIdentity: preIdentity,
+            ...(preIdentity ? { sourceIdentity: preIdentity } : {}),
             ignoreBindingCache: true,
-            purpose: "acceptance-program-verify",
+            selectorDefinitions: new Map([[input.edge.selector.toLowerCase(), input.definition]]),
           });
           const forwardLeg = trialForward.legs[0]?.leg;
           if (!forwardLeg) {
             return {
               shortCircuit: false,
-              detail: `compileSqlTrialLegs produced no leg for programKey ${input.programEntry.programKey}: ${trialForward.issues.join("; ")}`,
+              detail: `compileProductionCandidateLegs produced no leg for programKey ${input.programEntry.programKey}: ${trialForward.issues.join("; ")}`,
             };
           }
           forwardProgramHex = forwardLeg.program;
@@ -2974,15 +2883,15 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
                 });
                 const supIdentity = await resolveAnvilEdgeSourceIdentity(supDef, supEdge, preSource, state.provider).catch(() => null);
                 if (!supIdentity) continue;
-                const supTrial = compileSqlTrialLegs({
-                  definition: supDef,
+                const supTrial = await compileProductionCandidateLegs({
+                  purpose: "acceptance-program-verify",
                   edge: supEdge,
                   source: preSource,
                   executor: SYNTHETIC_MINT_DONOR,
                   transactionOrigin: input.transactionOrigin,
                   sourceIdentity: supIdentity,
                   ignoreBindingCache: true,
-                  purpose: "acceptance-program-verify",
+                  selectorDefinitions: new Map([[supEdge.selector.toLowerCase(), supDef]]),
                 });
                 const supLeg = supTrial.legs[0]?.leg;
                 if (!supLeg) continue;
@@ -3166,7 +3075,7 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
           readonly edge: SqlPriceEdge;
           readonly isReverse: boolean;
           readonly programKey: string;
-          readonly leg: NonNullable<ReturnType<typeof compileSqlTrialLegs>["legs"][number]>["leg"];
+          readonly leg: RuntimeAmountLeg;
           readonly expectedOut?: bigint;
           readonly expectedLowerTolerance?: bigint;
         };
@@ -3200,16 +3109,16 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
         } else {
           if (input.reverseEdge) {
             const revIdentity = await resolveAnvilEdgeSourceIdentity(input.definition, input.reverseEdge, postSource, state.provider);
-            const trialRev = compileSqlTrialLegs({
-              definition: input.definition,
+            const trialRev = await compileProductionCandidateLegs({
+              purpose: "acceptance-program-verify",
               edge: input.reverseEdge,
               source: postSource,
               executor: input.executor,
               transactionOrigin: input.transactionOrigin,
               programKey: input.programEntry.programKey,
-              sourceIdentity: revIdentity,
+              ...(revIdentity ? { sourceIdentity: revIdentity } : {}),
               ignoreBindingCache: true,
-              purpose: "acceptance-program-verify",
+              selectorDefinitions: new Map([[input.definition.selector.toLowerCase(), input.definition]]),
             });
             if (trialRev.issues.length > 0) compileIssues5B.push(...trialRev.issues);
             for (const entry of trialRev.legs) {
@@ -3224,16 +3133,16 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
           }
 
           const fwdIdentity5B = await resolveAnvilEdgeSourceIdentity(input.definition, input.edge, postSource, state.provider);
-          const trialFwd5B = compileSqlTrialLegs({
-            definition: input.definition,
+          const trialFwd5B = await compileProductionCandidateLegs({
+            purpose: "acceptance-program-verify",
             edge: input.edge,
             source: postSource,
             executor: input.executor,
             transactionOrigin: input.transactionOrigin,
             programKey: input.programEntry.programKey,
-            sourceIdentity: fwdIdentity5B,
+            ...(fwdIdentity5B ? { sourceIdentity: fwdIdentity5B } : {}),
             ignoreBindingCache: true,
-            purpose: "acceptance-program-verify",
+            selectorDefinitions: new Map([[input.definition.selector.toLowerCase(), input.definition]]),
           });
           if (trialFwd5B.issues.length > 0) compileIssues5B.push(...trialFwd5B.issues);
           for (const entry of trialFwd5B.legs) {
@@ -3322,15 +3231,15 @@ export const defaultAnvilPrefixReplayer: PrefixReplayerFn = async (input) => {
               });
               const supIdentity = await resolveAnvilEdgeSourceIdentity(supDef, supEdge, postSource, state.provider).catch(() => null);
               if (!supIdentity) continue;
-              const supTrial = compileSqlTrialLegs({
-                definition: supDef,
+              const supTrial = await compileProductionCandidateLegs({
+                purpose: "acceptance-program-verify",
                 edge: supEdge,
                 source: postSource,
                 executor: input.executor,
                 transactionOrigin: input.transactionOrigin,
                 sourceIdentity: supIdentity,
                 ignoreBindingCache: true,
-                purpose: "acceptance-program-verify",
+                selectorDefinitions: new Map([[supEdge.selector.toLowerCase(), supDef]]),
               });
               const supLeg = supTrial.legs[0]?.leg;
               if (!supLeg) continue;
@@ -4946,10 +4855,13 @@ export async function runUnifiedProtocolAcceptance(
             const branches = partitionProgramEdgesIntoVerificationBranches(ctx.def, entry, evalEdges);
             const cacheKey = `${ctx.sel}:${programHash}`;
             const cached = replayCache[cacheKey];
+            const currentCompilerFingerprint = computeAcceptanceCapabilityFingerprints().capabilities.compiler ?? "";
             const branchesCached =
               cached !== undefined &&
               cached.passed &&
               cached.programHash === programHash &&
+              currentCompilerFingerprint.length > 0 &&
+              cached.compilerFingerprint === currentCompilerFingerprint &&
               (branches.length <= 1 ||
                 (Array.isArray(cached.verifiedBranchIds) &&
                   branches.every((b) => cached.verifiedBranchIds!.includes(b.branchId))));
@@ -5102,6 +5014,7 @@ export async function runUnifiedProtocolAcceptance(
                 replayCache[cacheKey] = {
                   programHash,
                   semanticDigest: family.semanticDigest,
+                  compilerFingerprint: computeAcceptanceCapabilityFingerprints().capabilities.compiler ?? "",
                   selector: sel,
                   programKey: entry.programKey,
                   programId,
@@ -5688,27 +5601,39 @@ export async function runUnifiedProtocolAcceptance(
               options.claimCensusOverride?.[sel] ??
               loadedClaimManifest?.claimCensus?.[sel] ??
               bundle.censusBySelector.get(sel);
-            const report = await runClaimFourGateAcceptance({
-              selector: sel,
-              instances: loadedClaimInstances,
-              census: censusEntry,
-              claimPlugin: compiledClaim,
-              programs: programDescriptors,
-              anchorSource,
-              fromBlock: loadedClaimManifest?.fromBlock ?? bundle.anchorBlock,
-              toBlock: loadedClaimManifest?.toBlock ?? bundle.anchorBlock,
-              gate2Transport: claimGate2Transport,
-              gate3Replay: claimGate3Replay,
-              rpcUrl: rpcUrlForClaim,
-              traceCall: options.claimTraceCall,
-              probeObservability: options.claimProbeObservability,
-              familySemanticDigest: claimFamily.semanticDigest,
-              rule43CacheFilePath: join(layout.root, "claim-rule4-causal-replay-cache.json"),
-              externalContractFacts: gate4Extracted?.externalContractFacts,
-              sourceStore: bundle.witnessSourceStore,
-              txIndexCache,
-              lookupTxIndices,
-            });
+            const prevStageCacheEnv = process.env.MEV_COLAB_STAGE_CACHE_DIR;
+            if (!prevStageCacheEnv || prevStageCacheEnv.trim().length === 0) {
+              process.env.MEV_COLAB_STAGE_CACHE_DIR = join(layout.root, "colab-stage-cache");
+            }
+            let report;
+            try {
+              report = await runClaimFourGateAcceptance({
+                selector: sel,
+                instances: loadedClaimInstances,
+                census: censusEntry,
+                claimPlugin: compiledClaim,
+                programs: programDescriptors,
+                anchorSource,
+                fromBlock: loadedClaimManifest?.fromBlock ?? bundle.anchorBlock,
+                toBlock: loadedClaimManifest?.toBlock ?? bundle.anchorBlock,
+                gate2Transport: claimGate2Transport,
+                gate3Replay: claimGate3Replay,
+                rpcUrl: rpcUrlForClaim,
+                traceCall: options.claimTraceCall,
+                probeObservability: options.claimProbeObservability,
+                familySemanticDigest: claimFamily.semanticDigest,
+                rule43CacheFilePath: join(layout.root, "claim-rule4-causal-replay-cache.json"),
+                externalContractFacts: gate4Extracted?.externalContractFacts,
+                leafWriteFacts: gate4Extracted?.leafWriteFacts,
+                ...(effectiveParquetStoreUri ? { parquetStoreUri: effectiveParquetStoreUri } : {}),
+                sourceStore: bundle.witnessSourceStore,
+                txIndexCache,
+                lookupTxIndices,
+              });
+            } finally {
+              if (prevStageCacheEnv === undefined) delete process.env.MEV_COLAB_STAGE_CACHE_DIR;
+              else process.env.MEV_COLAB_STAGE_CACHE_DIR = prevStageCacheEnv;
+            }
 
             failureReasons.push(...report.failureReasons);
             allProgramsVerified = report.gate3.allProgramsVerified;

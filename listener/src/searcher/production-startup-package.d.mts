@@ -250,7 +250,7 @@ export interface OrderflowSourceSpec {
 }
 
 export declare const PRODUCTION_ORDERFLOW_SOURCE_REGISTRY: Readonly<
-  Record<"mev-blocker" | "public-mempool" | "builder-state-stream" | "servo", OrderflowSourceSpec>
+  Record<"mev-blocker" | "public-mempool" | "builder-state-stream" | "servo" | "mev-share", OrderflowSourceSpec>
 >;
 export function getEffectiveOrderflowSourceRegistry(): Readonly<Record<string, OrderflowSourceSpec>>;
 export function withScopedOrderflowSourceExtensions<T>(
@@ -263,6 +263,7 @@ export function resolveSelectedOptionalOrderflowSources(
   options?: {
     readonly orderflowSources?: string | readonly string[];
     readonly enableServo?: boolean;
+    readonly enableMevShare?: boolean;
   },
 ): readonly string[];
 export function normalizeOwnerPrivateKey(value: unknown): string;

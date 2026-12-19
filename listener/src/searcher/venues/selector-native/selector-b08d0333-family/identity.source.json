@@ -1,0 +1,61 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0xb08d0333",
+  "signature": "function bond(address, uint256, uint256)",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_B08D0333_ENABLED"
+  },
+  "options": [
+    {
+      "id": "peapods-bond-single-asset-v2",
+      "tokenIn": {
+        "call": "function indexTokens(uint256) view returns (address token, uint256 weighting, uint256 basePriceUSDX96, address c1, uint256 q1)",
+        "args": [
+          0
+        ],
+        "output": 0
+      },
+      "tokenOut": "$target",
+      "checks": [
+        {
+          "call": "function indexType() view returns (uint8)",
+          "equals": 0
+        },
+        {
+          "call": "function indexTokens(uint256) view returns (address token, uint256 weighting, uint256 basePriceUSDX96, address c1, uint256 q1)",
+          "args": [
+            0
+          ],
+          "output": 1,
+          "equals": "100000000000000000000"
+        }
+      ]
+    },
+    {
+      "id": "peapods-bond-single-asset-v3",
+      "tokenIn": {
+        "call": "function indexTokens(uint256) view returns (address token, uint256 weighting, uint256 basePriceUSDX96, address c1, uint256 q1)",
+        "args": [
+          0
+        ],
+        "output": 0
+      },
+      "tokenOut": "$target",
+      "checks": [
+        {
+          "call": "function indexType() view returns (uint8)",
+          "equals": 0
+        },
+        {
+          "call": "function indexTokens(uint256) view returns (address token, uint256 weighting, uint256 basePriceUSDX96, address c1, uint256 q1)",
+          "args": [
+            0
+          ],
+          "output": 1,
+          "equals": "100"
+        }
+      ]
+    }
+  ]
+}

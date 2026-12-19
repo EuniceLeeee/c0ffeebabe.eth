@@ -8,7 +8,10 @@ import { createServer as createNetServer } from "node:net";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import type { BackrunEvaluatedWave } from "./backrun/victim-evaluator.js";
+import type {
+  ReplayDryRunBackrunChannelHandle,
+  ReplayDryRunBackrunChannelKind,
+} from "./runtime/backrun-victim-runtime.js";
 import { deserialize, getHeapStatistics, serialize } from "node:v8";
 import type {
   BlockRpcCache,
@@ -556,7 +559,7 @@ export type CompetitorCoreVerdict =
   | "NO_IMPACTED_POOLS"
   | "REPLAY_FAILED";
 
-export type LiveLaneStatus = "BLOCKSCAN_ENABLED" | "BACKRUN_ENABLED" | "BLOCKSCAN_DISABLED" | "BACKRUN_DISABLED" | "EXCLUDED";
+export type LiveLaneStatus = "BLOCKSCAN_ENABLED" | "BACKRUN_ENABLED" | "BLOCKSCAN_DISABLED" | "BACKRUN_DISABLED" | "EXCLUDED" | "UNKNOWN";
 
 export type DualColumnOrderflowVerdict =
   | "EXCLUDED"
@@ -601,6 +604,9 @@ export function resolveDualColumnOrderflowVerdict(input: {
   readonly observedReplay: DualColumnObservedReplaySummary | null;
 }): DualColumnOrderflowVerdict {
   if (!input.strategyKind || input.strategyKind === "EXCLUDED") return "EXCLUDED";
+  if (input.strategyKind === "UNKNOWN" && !input.visibilityStatus) {
+    return "ORDERFLOW_EVIDENCE_INCOMPLETE";
+  }
   if (input.strategyKind === "BLOCKSCAN") return "BLOCKSCAN_TOP_OF_BLOCK";
   switch (input.visibilityStatus) {
     case null:
@@ -723,6 +729,7 @@ export interface ShadowCompetitorGapDetail {
   readonly prefixThroughIndex: number | null;
   readonly prefixTxIndices: readonly number[] | null;
   readonly ethWethGrossWei: string | null;
+  readonly topEthWethGrossWei?: string | null;
   readonly coinbaseInternalBribeWei: string | null;
   readonly priorityFeeCostWei: string | null;
   readonly gasUsed: string | null;
@@ -1317,6 +1324,23 @@ function formatEth(weiStr: string): string {
   return `${sign}${whole}.${frac}`;
 }
 
+function formatTopGrossGainPct(
+  actualWeiStr: string,
+  topWeiStr: string | null | undefined,
+): string | null {
+  if (topWeiStr === null || topWeiStr === undefined) return null;
+  const top = BigInt(topWeiStr);
+  if (top <= 0n) return null;
+  const actual = BigInt(actualWeiStr);
+  const diff = actual - top;
+  const sign = diff < 0n ? "-" : "+";
+  const absDiff = diff < 0n ? -diff : diff;
+  const scaled = (absDiff * 1_000_000n + top / 2n) / top;
+  const whole = scaled / 10_000n;
+  const frac = (scaled % 10_000n).toString().padStart(4, "0");
+  return `${sign}${whole}.${frac}%`;
+}
+
 function primaryVictim(rec: CompetitorTriageRecord): string | null {
   return rec.strategyKind === "BACKRUN" && rec.backrunSubkind === "BACKRUN_PRIMARY" && rec.victimTxHash
     ? rec.victimTxHash : null;
@@ -1344,6 +1368,8 @@ export function replayGroupKey(rec: CompetitorTriageRecord): string {
 
 export function liveLaneForRecord(rec: CompetitorTriageRecord, strategy?: string | null): LiveLaneStatus {
   if (rec.strategyKind === "EXCLUDED") return "EXCLUDED";
+  if (rec.strategyKind === "UNKNOWN") return "UNKNOWN";
+  if (strategy === null) return "UNKNOWN";
   if (strategy && PRODUCTION_LIVE_STRATEGIES.some(name => name === strategy)) {
     const backrun = permitModeForLiveStrategy(strategy) === "backrun";
     if (rec.strategyKind === "BLOCKSCAN" && backrun) return "BLOCKSCAN_DISABLED";
@@ -2563,6 +2589,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       readonly pureObservedReplay: ReplayExecutionSummary | undefined;
     }): DualColumnObservedReplaySummary | null => {
       if (!input.strategyKind || input.strategyKind === "EXCLUDED") return null;
+      if (input.strategyKind === "UNKNOWN" && !input.visibility) return null;
       if (input.strategyKind === "BLOCKSCAN") {
         if (!input.actualReplay) {
           return Object.freeze({
@@ -2615,6 +2642,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       });
     };
 
+    type InferredBatchChannel = "public-mempool" | "mev-blocker" | "servo";
     interface BatchReplayGroup {
       readonly key: string;
       readonly groupKey: string;
@@ -2622,12 +2650,28 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       readonly prefixThroughIndex: number | null;
       readonly prefixTxIndices: readonly number[] | null;
       readonly backrunVictimTx: string | null;
+      inferredBackrunChannel?: InferredBatchChannel | null;
       readonly stateStreamReplayFile?: string | null;
       readonly stateStreamStreamName?: string | null;
       readonly ignoreBlockPrefix?: boolean;
       readonly anchorBlock: number;
       readonly readyPkg: ReadyPoolEntry;
     }
+    const resolveUnambiguousOrderflowChannel = (
+      vis: ReplayOrderflowVisibilitySummary | null | undefined,
+    ): InferredBatchChannel | null => {
+      if (!vis) return null;
+      if (vis.txVisibilityStatus !== "SEEN_ADMITTED") return null;
+      if (vis.stateStreamStatus === "SEEN_STATE_STREAM") return null;
+      if (
+        vis.source === "public-mempool" ||
+        vis.source === "mev-blocker" ||
+        vis.source === "servo"
+      ) {
+        return vis.source;
+      }
+      return null;
+    };
 
     const materializeStateStreamBundleFile = async (
       bundle: HistoricalStateStreamReplayBundle,
@@ -2709,7 +2753,15 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
             attemptArgs.push("--backrun-victim-tx", grp.backrunVictimTx);
             if (grp.ignoreBlockPrefix) {
               attemptArgs.push("--backrun-ignore-block-prefix");
+            } else if (grp.inferredBackrunChannel) {
+              attemptArgs.push("--backrun-channel", grp.inferredBackrunChannel);
             }
+          }
+          if (orderflowWindowFile !== undefined) {
+            attemptArgs.push("--orderflow-window", orderflowWindowFile);
+          }
+          if (expectedRunId !== undefined) {
+            attemptArgs.push("--expected-run-id", expectedRunId);
           } else {
             if (grp.prefixThroughIndex !== null) {
               attemptArgs.push("--prefix-through-index", String(grp.prefixThroughIndex));
@@ -3301,6 +3353,14 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
             const victimForReplay = grp.victimTxHash;
             const groupKey = `${s0.victimBlockNumber}:backrun:${victimForReplay}`;
             const mapKey = `${resolve(resolvedReady.pkg.readyDir)}::${groupKey}`;
+            const vis = evaluateOrderflowVisibility(
+              rec,
+              resolvedReady.pkg,
+              victimForReplay,
+              s0.victimBlockNumber,
+            );
+            const inferredSource =
+              batchReplayMode === "production" ? resolveUnambiguousOrderflowChannel(vis) : null;
             if (!replayGroupsMap.has(mapKey)) {
               replayGroupsMap.set(mapKey, {
                 key: mapKey,
@@ -3309,16 +3369,16 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
                 prefixThroughIndex: null,
                 prefixTxIndices: null,
                 backrunVictimTx: victimForReplay,
+                inferredBackrunChannel: inferredSource,
                 anchorBlock: s0.victimBlockNumber - 1,
                 readyPkg: resolvedReady.pkg,
               });
+            } else {
+              const existing = replayGroupsMap.get(mapKey)!;
+              if (existing.inferredBackrunChannel !== inferredSource) {
+                existing.inferredBackrunChannel = null;
+              }
             }
-            const vis = evaluateOrderflowVisibility(
-              rec,
-              resolvedReady.pkg,
-              victimForReplay,
-              s0.victimBlockNumber,
-            );
             if (vis?.status === "SEEN_ADMITTED") {
               const pureGroupKey = `${s0.victimBlockNumber}:backrun-pure:${victimForReplay}`;
               const pureMapKey = `${resolve(resolvedReady.pkg.readyDir)}::${pureGroupKey}`;
@@ -3523,7 +3583,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
             pureObservedRep = replayResultsByGroup.get(pureKey);
           }
           coreVerdict = await resolvePostReplayCoreVerdict(rec, resolvedReady, rep);
-          liveLaneStatus = liveLaneForRecord(rec, liveRunLoaded?.runInfo.strategy);
+          liveLaneStatus = liveLaneForRecord(rec, liveRunLoaded?.runInfo.strategy ?? null);
 
           verdictCounts.set(coreVerdict, (verdictCounts.get(coreVerdict) ?? 0) + 1);
           laneCounts.set(liveLaneStatus, (laneCounts.get(liveLaneStatus) ?? 0) + 1);
@@ -3639,6 +3699,9 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           prefixThroughIndex: rec?.prefixThroughIndex ?? null,
           prefixTxIndices: rec?.prefixTxIndices ?? null,
           ethWethGrossWei: rec?.ethWethGrossWei ?? null,
+          ...(rec && rec.topEthWethGrossWei !== undefined
+            ? { topEthWethGrossWei: rec.topEthWethGrossWei }
+            : {}),
           coinbaseInternalBribeWei: rec?.coinbaseInternalBribeWei ?? null,
           priorityFeeCostWei: rec?.priorityFeeCostWei ?? null,
           gasUsed: rec?.gasUsed ?? null,
@@ -3789,6 +3852,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           strategyKind: d.strategyKind,
           signedOrderLegs: d.signedOrderLegs ?? [],
           backrunSubkind: d.backrunSubkind,
+          victimTxHash: d.victimTxHash,
           victimTxIndex: d.victimTxIndex,
           victimTxTo: d.orderflowVisibility?.victimTxTo ?? null,
           readyStatus: d.readyStatus,
@@ -3796,6 +3860,16 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           coreVerdict: d.coreVerdict,
           liveLaneStatus: d.liveLaneStatus,
           compGrossEth: d.ethWethGrossWei !== null ? formatEth(d.ethWethGrossWei) : null,
+          ...(d.topEthWethGrossWei !== undefined
+            ? {
+                topEthWethGrossWei: d.topEthWethGrossWei,
+                compTopGrossEth: d.topEthWethGrossWei !== null ? formatEth(d.topEthWethGrossWei) : null,
+                compTopGrossGainPct:
+                  d.ethWethGrossWei !== null
+                    ? formatTopGrossGainPct(d.ethWethGrossWei, d.topEthWethGrossWei)
+                    : null,
+              }
+            : {}),
           compBidEth: d.compBidWei !== null ? formatEth(d.compBidWei) : null,
           compGasUsed: d.gasUsed,
           ourBestSimGrossEth: d.ourBestSimGrossWei !== null ? formatEth(d.ourBestSimGrossWei) : null,
@@ -3998,7 +4072,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
     for (let i = 0; i < triaged.length; i++) {
       const rec = triaged[i]!;
       const resolvedReady = txReadyResolutions[i]!;
-      if (rec.strategyKind === "EXCLUDED") continue;
+      if (rec.strategyKind === "EXCLUDED" || rec.strategyKind === "UNKNOWN") continue;
       if (resolvedReady.status !== "COVERED" && resolvedReady.status !== "STALE_FALLBACK") continue;
       if (!resolvedReady.pkg) continue;
       if (rec.coverage?.routeVerdict !== "ALL_COVERED") continue;
@@ -4006,11 +4080,22 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       if (rec.replayTargetBlock === null) continue;
       const baseKey = replayGroupKey(rec);
       const mapKey = `${resolve(resolvedReady.pkg.readyDir)}::${baseKey}`;
+      const visForGroup = txOrderflowVisibilities[i] ?? null;
+      const inferredSource =
+        batchReplayMode === "production" && rec.strategyKind === "BACKRUN" && rec.victimTxHash
+          ? resolveUnambiguousOrderflowChannel(visForGroup)
+          : null;
       if (!groupsMap.has(mapKey)) {
         groupsMap.set(mapKey, {
           key: mapKey, groupKey: baseKey, readyPkg: resolvedReady.pkg,
+          inferredBackrunChannel: inferredSource,
           ...stage3ReplayTarget(rec),
         });
+      } else if (rec.strategyKind === "BACKRUN") {
+        const existing = groupsMap.get(mapKey)!;
+        if (existing.inferredBackrunChannel !== inferredSource) {
+          existing.inferredBackrunChannel = null;
+        }
       }
       if (rec.strategyKind === "BACKRUN" && rec.victimTxHash) {
         const vis = txOrderflowVisibilities[i] ?? null;
@@ -4040,6 +4125,9 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       const candidateStateStreamBlocks = new Set<number>();
       for (let i = 0; i < triaged.length; i++) {
         const rec = triaged[i]!;
+        if (rec.strategyKind === "EXCLUDED" || rec.strategyKind === "UNKNOWN" || rec.replayTargetBlock === null) {
+          continue;
+        }
         const vis = txOrderflowVisibilities[i];
         const targetBlock = rec.replayTargetBlock ?? rec.blockNumber;
         if (stateStreamFramesFile !== undefined || vis?.status === "SEEN_STATE_STREAM") {
@@ -4203,7 +4291,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         (dualColumnVerdictCounts.get(dualColumnVerdict) ?? 0) + 1,
       );
 
-      const liveLaneStatus = liveLaneForRecord(rec);
+      const liveLaneStatus = liveLaneForRecord(rec, null);
       const detail: CompetitorGapDetail = Object.freeze({
         ...rec,
         coreVerdict,
@@ -4276,6 +4364,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         signedOrderLegs: d.signedOrderLegs ?? [],
         actualPrefixReplay: d.actualPrefixReplay,
         backrunSubkind: d.backrunSubkind,
+        victimTxHash: d.victimTxHash,
         victimTxIndex: d.victimTxIndex,
         victimTxTo: d.victimTxTo,
         prefixMode: d.prefixMode,
@@ -4286,6 +4375,13 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         coreVerdict: d.coreVerdict,
         liveLaneStatus: d.liveLaneStatus,
         compGrossEth: formatEth(d.ethWethGrossWei),
+        ...(d.topEthWethGrossWei !== undefined
+          ? {
+              topEthWethGrossWei: d.topEthWethGrossWei,
+              compTopGrossEth: d.topEthWethGrossWei !== null ? formatEth(d.topEthWethGrossWei) : null,
+              compTopGrossGainPct: formatTopGrossGainPct(d.ethWethGrossWei, d.topEthWethGrossWei),
+            }
+          : {}),
         ourBestSimGrossEth: d.ourBestSimGrossWei !== null ? formatEth(d.ourBestSimGrossWei) : null,
         ourBestSubmittedNetEvEth:
           d.ourBestSubmittedNetEvWei !== null ? formatEth(d.ourBestSubmittedNetEvWei) : null,
@@ -4493,12 +4589,16 @@ async function main(): Promise<void> {
   if (backrunChannelRaw !== undefined) {
     assert(backrunVictimTx !== undefined, "--backrun-channel requires --backrun-victim-tx");
     assert(
-      backrunChannelRaw === "mev-blocker" || backrunChannelRaw === "builder",
-      `Invalid --backrun-channel: ${backrunChannelRaw} (expected mev-blocker or builder)`,
+      backrunChannelRaw === "mev-blocker" ||
+        backrunChannelRaw === "builder" ||
+        backrunChannelRaw === "servo" ||
+        backrunChannelRaw === "public-mempool",
+      `Invalid --backrun-channel: ${backrunChannelRaw} (expected mev-blocker, builder, servo, or public-mempool)`,
     );
   }
-  const backrunChannel: "mev-blocker" | "builder" =
-    backrunChannelRaw === "builder" ? "builder" : "mev-blocker";
+  const explicitBackrunChannel: ReplayDryRunBackrunChannelKind | undefined =
+    backrunChannelRaw !== undefined ? (backrunChannelRaw as ReplayDryRunBackrunChannelKind) : undefined;
+  const backrunChannel: ReplayDryRunBackrunChannelKind = explicitBackrunChannel ?? "mev-blocker";
   if (warmOnly) {
     assert(!isPrefixReplay, "--warm-only cannot be combined with prefix replay flags");
   }
@@ -6036,10 +6136,10 @@ async function main(): Promise<void> {
         let victimRuntimeRef: Awaited<ReturnType<ProductionRuntime["ensureBackrunRuntime"]>> | undefined;
         let victimRawSignedTx: string | undefined;
         const builderShadowLogPath = join(logsDir, "backrun-builder-shadow.jsonl");
-        const replayChannel =
-          backrunChannel === "builder"
+        const replayChannel: ReplayDryRunBackrunChannelHandle | undefined =
+          explicitBackrunChannel !== undefined
             ? createReplayDryRunBackrunChannel({
-                channel: "builder",
+                channel: explicitBackrunChannel,
                 env: process.env,
                 replayMode,
                 claimEnabled: runtime.claimEnabled,
@@ -6054,10 +6154,9 @@ async function main(): Promise<void> {
                       }
                     : { leavesStandingPosition: true };
                 },
-                onLog: (_level, msg) => console.log(`[searcher/replay-live] builder-channel ${redactSecrets(msg, rpcUrl)}`),
+                onLog: (_level, msg) => console.log(`[searcher/replay-live] ${explicitBackrunChannel}-channel ${redactSecrets(msg, rpcUrl)}`),
               })
             : undefined;
-        const builderExecutor = replayChannel?.executor;
         const { createHttpBackrunRpcTransport } = await import("./backrun/victim-evaluator.js");
         const { startHistoricalVictimRpc } = await import("./backrun/historical-victim-rpc.js");
         const historyRpc = createHttpBackrunRpcTransport(rpcUrl);
@@ -6074,8 +6173,13 @@ async function main(): Promise<void> {
           evalBudgetMs,
           onWaveReady: async (wave) => {
             waves.push(wave);
-            if (builderExecutor && victimRawSignedTx) {
-              const subRes = await builderExecutor.submitEvaluatedWave(wave, victimRawSignedTx);
+            if (
+              replayChannel &&
+              (explicitBackrunChannel === "mev-blocker" ||
+                explicitBackrunChannel === "servo" ||
+                victimRawSignedTx)
+            ) {
+              const subRes = await replayChannel.submitWave(wave, victimRawSignedTx, [victim.tx.hash]);
               if (!subRes.accepted) {
                 channelRejections.push({
                   ...subRes,
@@ -6097,7 +6201,7 @@ async function main(): Promise<void> {
             `--backrun-victim-tx was mined in block ${victim.minedBlock}, not --target-block ${targetBlock}`);
           assert(victim.parentHead.hash === overlayHead.hash,
             `overlay head ${overlayHead.number}:${overlayHead.hash} differs from victim parent ${victim.parentHead.hash}`);
-          if (backrunChannel === "builder") {
+          if (explicitBackrunChannel === "builder" || explicitBackrunChannel === "public-mempool") {
             const rawRes = await victimRuntime.rpc.postSingle({
               jsonrpc: "2.0",
               id: 1,
@@ -6130,7 +6234,7 @@ async function main(): Promise<void> {
             waves.length = 0;
             channelRejections.length = 0;
           }
-          const builderBundles = failed ? [] : builderExecutor?.dryRunBundles ?? [];
+          const dryRunBundles = failed ? [] : replayChannel?.dryRunBundles ?? [];
           const standaloneSingleOrderflowIdx =
             loadStandaloneSingleOrderflowIndex() ??
             indexOrderflowWindowFile(join(stateDir, "orderflow", "window.bin"), {
@@ -6214,7 +6318,7 @@ async function main(): Promise<void> {
             {
               report,
               waves,
-              ...(backrunChannel === "builder" ? { builderBundles, channelRejections } : {}),
+              ...(replayChannel ? { builderBundles: dryRunBundles, dryRunBundles, channelRejections } : {}),
             },
             runDir,
           );
@@ -6225,8 +6329,7 @@ async function main(): Promise<void> {
             recoverySummary: singleRecoverySummary,
             orderflowVisibility: backrunOrderflowVisibility,
             submissionSummary,
-            ...(replayChannel ? { channelPolicy: replayChannel.config } : {}),
-            ...(backrunChannel === "builder" ? { channelRejections } : {}),
+            ...(replayChannel ? { channelPolicy: replayChannel.config, channelRejections } : {}),
             runDir,
             targetBlock,
             anchorBlock,
@@ -6250,10 +6353,11 @@ async function main(): Promise<void> {
             warm: warmSummary,
             report,
             waves,
-            ...(backrunChannel === "builder"
+            ...(replayChannel
               ? {
                   builderShadowLogPath,
-                  builderBundles,
+                  builderBundles: dryRunBundles,
+                  dryRunBundles,
                 }
               : {}),
           };
@@ -6269,7 +6373,7 @@ async function main(): Promise<void> {
             probedEdges: report.probedEdgesCount ?? 0,
             overlayCandidates: report.overlayCandidatesCount ?? 0,
             waves: waves.length,
-            ...(backrunChannel === "builder" ? { builderBundles } : {}),
+            ...(replayChannel ? { builderBundles: dryRunBundles } : {}),
             bestGrossWeth: report.diagnostics?.bestGrossWeth ?? 0n,
             timingsMs: report.timingsMs,
           })}`);

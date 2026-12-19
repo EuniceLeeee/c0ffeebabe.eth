@@ -6,8 +6,15 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { serialize } from "node:v8";
 import { createHash } from "node:crypto";
+import { Transaction, keccak256 } from "ethers";
 import type { CompetitorTriageRecord } from "../competitor-triage.js";
 import type { LoadedTouchBindingsTable } from "../parquet-edge-touch-bindings.js";
+import {
+  createReplayDryRunBackrunChannel,
+  type ReplayDryRunBackrunChannelKind,
+} from "../runtime/backrun-victim-runtime.js";
+import { liveLaneForRecord } from "../live-dryrun-replay-cli.js";
+import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
 import {
   encodeOrderflowRecord,
   indexOrderflowWindowFile,
@@ -928,4 +935,80 @@ test("R01 + R04 + R06: strict 6-stage submission separation (coarse/candidate/re
   });
   assert.equal(singleBroken?.evidenceIncomplete, true);
   assert.equal(singleBroken?.status, "EVIDENCE_INCOMPLETE");
+});
+
+test("INHERIT_REPLAY: createReplayDryRunBackrunChannel enforces dry-run minNetProfitWei threshold across all 4 channels with 0 keys, and liveLaneForRecord returns UNKNOWN without runInfo", async () => {
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    throw new Error("INHERIT_REPLAY forbids network fetch");
+  };
+  const tmpDir = mkdtempSync(join(tmpdir(), "inherit-replay-"));
+  try {
+    const rawVictimTx = Transaction.from({
+      type: 2,
+      chainId: 1,
+      nonce: 1,
+      to: ORACLE_FEEDER,
+      gasLimit: 21_000n,
+      maxFeePerGas: 2n,
+      maxPriorityFeePerGas: 1n,
+      signature: { r: "0x01", s: "0x01", yParity: 0 },
+    }).serialized;
+    const vHash = keccak256(rawVictimTx);
+
+    for (const channel of ["builder", "public-mempool", "mev-blocker", "servo"] as readonly ReplayDryRunBackrunChannelKind[]) {
+      const wave: BackrunEvaluatedWave = {
+        wave: 1,
+        victimTxHash: vHash,
+        targetBlock: 26_640_810,
+        replacementUuid: `inherit-${channel}-555`,
+        victimSource: channel === "servo" ? "servo" : channel === "mev-blocker" ? "mev-blocker" : "public-mempool",
+        edgeIds: ["edge:v2"],
+        amountInWeth: 10n ** 16n,
+        executeCalldataHex: "0x1234",
+        sweepCalldataHex: "0x1234",
+        expectedGrossProfitWeth: 100_000_000_000_555n,
+        expectedBaseGasCostWei: 50_000_000_000_000n,
+        coinbaseBidWei: 50_000_000_000_000n,
+        expectedNetProfitWei: 555n,
+        gasUsed: 50_000n,
+        nextBaseFeePerGas: 1_000_000_000n,
+        bribeMode: "coinbase-transfer",
+        evalMs: 5,
+      };
+
+      const acceptHandle = createReplayDryRunBackrunChannel({
+        channel,
+        env: { SEARCHER_BACKRUN_MIN_NET_WEI: "555" },
+        replayMode: "production",
+        shadowLogPath: join(tmpDir, `${channel}-accept.jsonl`),
+        resolveEdgeForStandingGuard: () => ({ candidateInstanceKey: "edge:v2", selector: ORACLE_SEL, slotKind: "swap", leavesStandingPosition: false } as any),
+      });
+      assert.equal(acceptHandle.config.minNetProfitWei, 555n);
+      const accRes = await acceptHandle.submitWave(wave, rawVictimTx, [vHash]);
+      assert.equal(accRes.mode, "dry-run");
+      assert.equal(accRes.accepted, true, `R01/R02: ${channel} must accept 555 wei at 555 floor`);
+      assert.equal(acceptHandle.dryRunBundles.length, 1);
+
+      const rejectHandle = createReplayDryRunBackrunChannel({
+        channel,
+        env: { SEARCHER_BACKRUN_MIN_NET_WEI: "556" },
+        replayMode: "production",
+        shadowLogPath: join(tmpDir, `${channel}-reject.jsonl`),
+        resolveEdgeForStandingGuard: () => ({ candidateInstanceKey: "edge:v2", selector: ORACLE_SEL, slotKind: "swap", leavesStandingPosition: false } as any),
+      });
+      assert.equal(rejectHandle.config.minNetProfitWei, 556n);
+      const rejRes = await rejectHandle.submitWave(wave, rawVictimTx, [vHash]);
+      assert.equal(rejRes.mode, "dry-run");
+      assert.equal(rejRes.accepted, false, `R01/R02/R06: ${channel} must reject 555 wei at 556 floor`);
+      assert.equal(rejectHandle.dryRunBundles.length, 0);
+    }
+
+    const backrunRec = makeTriageRecord({ strategyKind: "BACKRUN" });
+    assert.equal(liveLaneForRecord(backrunRec, null), "UNKNOWN", "R05: null runInfo must classify as UNKNOWN");
+    assert.equal(liveLaneForRecord(backrunRec, "backrun"), "BACKRUN_ENABLED", "R05: backrun runInfo must classify as BACKRUN_ENABLED");
+  } finally {
+    globalThis.fetch = prevFetch;
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

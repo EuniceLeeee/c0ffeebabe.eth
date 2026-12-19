@@ -1228,7 +1228,7 @@ export async function createRpcOnChainClassifier(config: {
   const { readBlockScanObservedHeader } = await import("./blockscan-observed-header.js");
   const { openStandaloneStageBProbeSession } = await import("./runtime/live-blockscan-runtime.js");
   const { sqlSelectorModules } = await import("./sql-edge-live-producer.js");
-  const { compileSqlTrialLegs } = await import("./venues/selector-native-sql-trial.js");
+  const { compileProductionDirectCandidateLegsSync } = await import("./execution/production-leg-compiler.js");
   const { selectExecutionPrograms } = await import("./venues/selector-program-role.js");
   const { defaultProgramBindingStore } = await import("./venues/selector-program-bindings.js");
 
@@ -1716,13 +1716,12 @@ export async function createRpcOnChainClassifier(config: {
           prefProgramKey ??
           (execEntries.length > 1 ? defaultProgramBindingStore.getValidProgramKey(def, edgeId) : execEntries[0]?.programKey);
         try {
-          const res = compileSqlTrialLegs({
-            definition: def,
+          const res = compileProductionDirectCandidateLegsSync({
+            purpose: "quote-probe",
             edge: fullEdge,
             source: config.source,
             executor: execId.executor,
             transactionOrigin: execId.transactionOrigin,
-            purpose: "quote-probe",
             ...(boundKey ? { programKey: boundKey } : {}),
           });
           if (!res.complete || res.legs.length === 0) return null;

@@ -872,22 +872,32 @@ export function verifyMacToCloudCliContract({
   blocks,
   freshPrices,
   enableServo,
+  enableMevShare = Boolean(enableServo),
   launcherCapabilities,
   macRepoDir = DEFAULT_MAC_REPO_DIR,
 }) {
   assert(typeof macClientMod?.parseClientArgs === 'function', 'macClientMod.parseClientArgs is required');
   assert(typeof launcherMod?.parseArguments === 'function', 'launcherMod.parseArguments is required');
 
-  // Detect whether the Mac client script supports --enable-servo and whether it enables servo by default on backrun
+  // Detect whether the Mac client script supports --enable-servo / --enable-mev-share and defaults on backrun
   let macSupportsExplicitServoFlag = false;
   let macDefaultsServoOnBackrun = false;
+  let macSupportsExplicitMevShareFlag = false;
+  let macDefaultsMevShareOnBackrun = false;
   try {
     macClientMod.parseClientArgs(['--check', '--strategy', 'backrun', '--blocks', String(blocks), '--enable-servo']);
     macSupportsExplicitServoFlag = true;
     const defaultParsed = macClientMod.parseClientArgs(['--check', '--strategy', 'backrun', '--blocks', String(blocks)]);
     macDefaultsServoOnBackrun = Array.isArray(defaultParsed?.selectedOptionalSources) && defaultParsed.selectedOptionalSources.includes('servo');
+    macDefaultsMevShareOnBackrun = Array.isArray(defaultParsed?.selectedOptionalSources) && defaultParsed.selectedOptionalSources.includes('mev-share');
   } catch {
     macSupportsExplicitServoFlag = false;
+  }
+  try {
+    macClientMod.parseClientArgs(['--check', '--strategy', 'backrun', '--blocks', String(blocks), '--enable-mev-share']);
+    macSupportsExplicitMevShareFlag = true;
+  } catch {
+    macSupportsExplicitMevShareFlag = false;
   }
 
   // Mac and sealed cloud release MUST agree on explicit optional flag protocol when servo is requested
@@ -907,15 +917,26 @@ export function verifyMacToCloudCliContract({
     String(blocks),
     ...(freshPrices ? ['--fresh-prices'] : []),
     ...(strategy === 'backrun'
-      ? enableServo
-        ? macDefaultsServoOnBackrun
-          ? []
-          : macSupportsExplicitServoFlag
-            ? ['--enable-servo']
-            : []
-        : macDefaultsServoOnBackrun
-          ? ['--no-servo']
-          : []
+      ? [
+          ...(enableServo
+            ? macDefaultsServoOnBackrun
+              ? []
+              : macSupportsExplicitServoFlag
+                ? ['--enable-servo']
+                : []
+            : macDefaultsServoOnBackrun
+              ? ['--no-servo']
+              : []),
+          ...(enableMevShare
+            ? macDefaultsMevShareOnBackrun
+              ? []
+              : macSupportsExplicitMevShareFlag
+                ? ['--enable-mev-share']
+                : []
+            : macDefaultsMevShareOnBackrun
+              ? ['--no-mev-share']
+              : []),
+        ]
       : []),
   ];
   const parsedMac = macClientMod.parseClientArgs(macArgs);

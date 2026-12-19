@@ -439,6 +439,7 @@ test("routeBackrunWaveBySource & parseBackrunTriggerConfig enforce strict SERVO 
     publicMempool: false,
     builderStateStream: false,
     servo: true,
+    mevShare: false,
   });
   assert.deepEqual(parseBackrunTriggerConfig("servo,mev-blocker"), {
     mode: "mev-blocker,servo",
@@ -446,6 +447,7 @@ test("routeBackrunWaveBySource & parseBackrunTriggerConfig enforce strict SERVO 
     publicMempool: false,
     builderStateStream: false,
     servo: true,
+    mevShare: false,
   });
   assert.throws(() => parseBackrunTriggerConfig("servo,servo"), /duplicate/);
 

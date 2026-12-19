@@ -209,7 +209,7 @@ export function parseArguments(args, { profileMode, defaultProfile, maxBlocks } 
   const effectiveMaxBlocks = maxBlocks ?? MAX_SOURCE_BLOCKS;
   let mode = 'check', blocks = sqlMode ? effectiveMaxBlocks : 2500, profile = expectedDefaultProfile;
   let run, resumePrices, freshPrices = false, profitMode, catchupSource, strategy, pammOverlay, releasePin;
-  let orderflowSources, servoFlag;
+  let orderflowSources, servoFlag, mevShareFlag;
   const seen = new Set();
   for (let i = 0; i < args.length; i++) {
     const key = args[i];
@@ -257,6 +257,12 @@ export function parseArguments(args, { profileMode, defaultProfile, maxBlocks } 
     } else if (key === '--no-servo' || key === '--disable-servo') {
       assert(servoFlag === undefined, 'conflicting servo flags');
       servoFlag = false;
+    } else if (key === '--enable-mev-share') {
+      assert(mevShareFlag === undefined, 'conflicting mev-share flags');
+      mevShareFlag = true;
+    } else if (key === '--no-mev-share' || key === '--disable-mev-share') {
+      assert(mevShareFlag === undefined, 'conflicting mev-share flags');
+      mevShareFlag = false;
     } else if (key === '--profile') profile = args[++i];
     else if (key === '--run') run = args[++i];
     else throw new Error('unknown option');
@@ -272,14 +278,20 @@ export function parseArguments(args, { profileMode, defaultProfile, maxBlocks } 
   assert(catchupSource === undefined || ['check', 'broadcast'].includes(mode), 'catchup-source is a start/check option');
   assert(strategy === undefined || ['check', 'broadcast'].includes(mode), 'strategy is a start/check option');
   assert(pammOverlay === undefined || ['check', 'broadcast'].includes(mode), 'pamm-overlay is a start/check option');
-  assert((orderflowSources === undefined && servoFlag === undefined) || ['check', 'broadcast'].includes(mode), 'orderflow-sources is a start/check option');
+  assert(
+    (orderflowSources === undefined && servoFlag === undefined && mevShareFlag === undefined) ||
+      ['check', 'broadcast'].includes(mode),
+    'orderflow-sources is a start/check option',
+  );
   if (pammOverlay !== undefined) {
     resolveStrategyPammOverlayMode(strategy ?? 'blockscan', pammOverlay);
   }
   const enableServo = servoFlag === true;
+  const enableMevShare = mevShareFlag === true;
   const selectedOptionalSources = resolveSelectedOptionalOrderflowSources(strategy ?? 'blockscan', {
     orderflowSources,
     enableServo,
+    enableMevShare,
   });
   return { mode, blocks, profile, run, resumePrices, freshPrices, profitMode, catchupSource, strategy, pammOverlay, selectedOptionalSources, releasePin };
 }

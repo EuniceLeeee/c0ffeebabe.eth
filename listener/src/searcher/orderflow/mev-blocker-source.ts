@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import WebSocket from "ws";
 import {
   parseHexQuantity,
   scrubBackrunSecrets,
@@ -19,6 +20,12 @@ const MAX_SEEN_HASHES = 16_384;
 const MAX_SENDER_CACHE = 4_096;
 const MAX_REVERT_CACHE_PER_BLOCK = 4_096;
 const DEFAULT_RPC_TIMEOUT_MS = 5_000;
+
+// After a long synchronous price pass the timer may be due while the reply is
+// already in the socket buffer. Let Node poll I/O before declaring a timeout.
+function afterSocketPoll(check: () => void, timeoutMs: number): NodeJS.Timeout {
+  return setTimeout(() => setImmediate(check), timeoutMs);
+}
 
 /**
  * Physical domain allowlist guard: per MEV Blocker Searcher Terms §4,
@@ -61,6 +68,8 @@ export interface MevBlockerWsClientOptions {
   readonly reconnectBaseMs?: number;
   readonly reconnectMaxMs?: number;
   readonly rpcTimeoutMs?: number;
+  readonly idlePingMs?: number;
+  readonly pongTimeoutMs?: number;
   readonly minContractGas?: bigint;
   readonly onOrderflowObserved?: (ev: ObservedTxJournalEvent) => void;
   readonly onLog?: (level: "info" | "warn" | "error", msg: string) => void;
@@ -140,7 +149,7 @@ export class MevBlockerWsCollector implements BackrunCollector {
   }
 
   isConnected(): boolean {
-    return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
+    return this.ws?.readyState === WebSocket.OPEN && this.subscriptionId !== null;
   }
 
   getSubscriptionId(): string | null {
@@ -180,14 +189,34 @@ export class MevBlockerWsCollector implements BackrunCollector {
     if (map.size === 0) this.senderPending.delete(from.toLowerCase());
   }
 
+  private startInFlight: Promise<void> | null = null;
+
   async start(): Promise<void> {
+    if (this.startInFlight) return this.startInFlight;
+    if (!this.stopped && (this.ws !== null || this.reconnectTimer !== null)) return;
     this.stopped = false;
-    await this.connectOnce(true);
+    const p = this.connectOnce(true).finally(() => {
+      if (this.startInFlight === p) this.startInFlight = null;
+    });
+    this.startInFlight = p;
+    await p;
   }
 
   private async connectOnce(awaitInitialAck: boolean): Promise<void> {
     if (this.stopped) return;
-    const ws = new WebSocket(this.wsUrl);
+    const startedAt = Date.now();
+    const timeoutMs = this.opts.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
+    const ws = new WebSocket(this.wsUrl, { perMessageDeflate: false });
+    const diag = { http: 0, transport: "unknown" };
+    let openedAt = 0;
+    let lastMessageAt = 0;
+    let lastPingAt = 0;
+    let localClose = "none";
+    let lastPongAt = 0;
+    let probeAt = 0;
+    let timer: NodeJS.Timeout;
+    const idleMs = this.opts.idlePingMs ?? 15_000;
+    const pongMs = this.opts.pongTimeoutMs ?? 3_000;
     this.ws = ws;
     this.subscriptionId = null;
 
@@ -200,29 +229,69 @@ export class MevBlockerWsCollector implements BackrunCollector {
         })
       : Promise.resolve();
 
+    const recordError = (err: NodeJS.ErrnoException) => {
+      if (err.code && /^[A-Z][A-Z0-9_]{1,40}$/.test(err.code)) diag.transport = err.code;
+      const status = /^Unexpected server response: (\d{3})$/.exec(err.message);
+      if (status) diag.http = Number(status[1]);
+    };
+    ws.on("error", recordError);
+    ws.on("upgrade", response => {
+      response.socket.once("error", recordError);
+      response.socket.once("end", () => { if (diag.transport === "unknown") diag.transport = "EOF"; });
+    });
+    // One timer per connection. A quiet feed is healthy if it answers a control Ping.
+    const checkIdle = () => {
+      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+      const now = Date.now();
+      const inbound = Math.max(lastMessageAt, lastPingAt, lastPongAt);
+      if (probeAt && inbound < probeAt) {
+        localClose = "pong_timeout";
+        ws.terminate();
+        return;
+      }
+      const remaining = idleMs - (now - inbound);
+      if (remaining <= 0) {
+        probeAt = now;
+        ws.ping();
+        timer = afterSocketPoll(checkIdle, pongMs);
+      } else {
+        timer = setTimeout(checkIdle, remaining);
+      }
+    };
+    ws.on("ping", () => { lastPingAt = Date.now(); });
+    ws.on("pong", () => { lastPongAt = Date.now(); });
+    timer = afterSocketPoll(() => {
+      if (this.ws !== ws || ws.readyState !== WebSocket.CONNECTING) return;
+      localClose = "handshake_timeout";
+      ws.terminate();
+    }, timeoutMs);
     ws.addEventListener("open", () => {
-      this.attempt = 0;
+      clearTimeout(timer);
+      if (this.ws !== ws) return;
+      openedAt = Date.now();
       const subId = this.nextRpcId++;
-      this.registerPendingRpc(subId, this.opts.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS)
+      this.registerPendingRpc(subId, Math.max(1, timeoutMs - (openedAt - startedAt)))
         .then((res) => {
-          if (typeof res === "string" && res.length > 0) {
-            this.subscriptionId = res;
-            this.log("info", `subscribed to ${this.wsUrl} subId=${res}`);
-            resolveInitial?.();
-          } else {
-            const err = new Error("MEV Blocker eth_subscribe returned invalid subscription id");
-            rejectInitial?.(err);
+          if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+          if (typeof res !== "string" || !res.trim()) {
+            throw new Error("MEV Blocker eth_subscribe returned invalid subscription id");
           }
+          this.subscriptionId = res;
+          this.attempt = 0;
+          timer = setTimeout(checkIdle, idleMs);
+          this.log("info", `subscribed to MEV Blocker atMs=${lastMessageAt} ` +
+            `handshakeMs=${openedAt - startedAt} subscribeMs=${lastMessageAt - openedAt}`);
+          resolveInitial?.();
         })
         .catch((err) => {
           const safe = err instanceof Error ? err : new Error(String(err));
-          this.log("error", `eth_subscribe failed: ${safe.message}`);
           rejectInitial?.(safe);
-          try {
-            ws.close();
-          } catch {
-            // Ignore.
-          }
+          if (this.ws !== ws) return;
+          localClose = safe.message.startsWith("MEV Blocker WS RPC timeout") ? "subscribe_timeout" : "subscribe_error";
+          const rpcCode = /^MEV Blocker RPC error code=(-?\d+) /.exec(safe.message)?.[1];
+          this.log("error", `eth_subscribe failed atMs=${Date.now()} local=${localClose} ` +
+            `handshakeMs=${openedAt - startedAt} rpcCode=${rpcCode ?? "none"}`);
+          ws.terminate();
         });
       // Send API key directly in eth_subscribe params (never log payload).
       ws.send(
@@ -236,6 +305,8 @@ export class MevBlockerWsCollector implements BackrunCollector {
     });
 
     ws.addEventListener("message", (evt) => {
+      if (this.ws !== ws) return;
+      lastMessageAt = Date.now();
       this.framesReceived++;
       let parsed: Record<string, unknown>;
       try {
@@ -262,24 +333,25 @@ export class MevBlockerWsCollector implements BackrunCollector {
       if (parsed.method === "eth_subscription" && parsed.params && typeof parsed.params === "object") {
         const result = (parsed.params as Record<string, unknown>).result;
         if (result && typeof result === "object") {
-          this.handleIncomingTx(result as Record<string, unknown>);
+          this.handleIncomingTx(result as Record<string, unknown>, lastMessageAt);
         }
       }
     });
 
-    ws.addEventListener("error", () => {
-      this.log("warn", `WebSocket error on ${this.wsUrl}`);
-    });
-
     ws.addEventListener("close", (evt) => {
-      if (this.ws === ws) this.ws = null;
+      clearTimeout(timer);
+      rejectInitial?.(new Error(`MEV Blocker WS closed before subscribe ack code=${evt.code}`));
+      if (this.ws !== ws) return;
+      const now = Date.now();
+      const phase = this.subscriptionId !== null ? "stream" : openedAt ? "subscribe" : "handshake";
+      this.log("warn", `WebSocket closed phase=${phase} atMs=${now} code=${evt.code} clean=${evt.wasClean} ` +
+        `local=${localClose} http=${openedAt ? 101 : diag.http || "unknown"} transport=${diag.transport} ` +
+        `ageMs=${now - startedAt} lastMessageAgoMs=${lastMessageAt ? now - lastMessageAt : "none"} ` +
+        `lastPingAgoMs=${lastPingAt ? now - lastPingAt : "none"} lastPongAgoMs=${lastPongAt ? now - lastPongAt : "none"} ` +
+        `pending=${this.pendingRpc.size}`);
+      this.ws = null;
       this.subscriptionId = null;
       this.failAllPendingRpc(new Error(`MEV Blocker WS closed code=${evt.code}`));
-      if (rejectInitial) {
-        const rej = rejectInitial;
-        rejectInitial = undefined;
-        rej(new Error(`MEV Blocker WS closed before subscribe ack code=${evt.code}`));
-      }
       if (!this.stopped) {
         this.scheduleReconnect();
       }
@@ -308,8 +380,8 @@ export class MevBlockerWsCollector implements BackrunCollector {
 
   private registerPendingRpc(id: number, timeoutMs: number): Promise<unknown> {
     return new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingRpc.delete(id);
+      const timer = afterSocketPoll(() => {
+        if (!this.pendingRpc.delete(id)) return;
         reject(new Error(`MEV Blocker WS RPC timeout after ${timeoutMs}ms (id=${id})`));
       }, timeoutMs);
       this.pendingRpc.set(id, { resolve, reject, timer });
@@ -324,7 +396,7 @@ export class MevBlockerWsCollector implements BackrunCollector {
     }
   }
 
-  private handleIncomingTx(raw: Record<string, unknown>): void {
+  private handleIncomingTx(raw: Record<string, unknown>, receivedAtMs: number): void {
     const hash = typeof raw.hash === "string" ? raw.hash.toLowerCase() : "";
     const from = typeof raw.from === "string" ? raw.from.toLowerCase() : "";
     if (!/^0x[0-9a-f]{64}$/.test(hash) || !/^0x[0-9a-f]{40}$/.test(from)) return;
@@ -347,7 +419,7 @@ export class MevBlockerWsCollector implements BackrunCollector {
 
     const ev: BackrunPendingTxEvent = {
       source: "mev-blocker",
-      receivedAtMs: Date.now(),
+      receivedAtMs,
       hash,
       from,
       to,
@@ -428,7 +500,7 @@ export class MevBlockerWsCollector implements BackrunCollector {
       allowLocalhostForTests: this.opts.allowLocalhostForTests,
     });
     const ws = this.ws;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
+    if (!ws || !this.isConnected()) {
       throw new Error("MEV Blocker WS is not connected");
     }
     if (!Number.isSafeInteger(params.blockNumber) || params.blockNumber <= 0) {
@@ -459,7 +531,7 @@ export class MevBlockerWsCollector implements BackrunCollector {
       allowLocalhostForTests: this.opts.allowLocalhostForTests,
     });
     const ws = this.ws;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
+    if (!ws || !this.isConnected()) {
       return false;
     }
     const id = this.nextRpcId++;

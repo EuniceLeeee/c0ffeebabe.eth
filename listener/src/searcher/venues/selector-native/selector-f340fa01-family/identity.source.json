@@ -1,0 +1,27 @@
+{
+  "format": "identity-options/v1",
+  "selector": "0xf340fa01",
+  "signature": "function deposit(address) payable",
+  "activation": {
+    "enabled": true,
+    "envKey": "SEARCHER_FAMILY_SELECTOR_F340FA01_ENABLED"
+  },
+  "allowNativeToken": true,
+  "options": [
+    {
+      "id": "wbeth-deposit-eth",
+      "tokenIn": "$native",
+      "tokenOut": "$target",
+      "checks": [
+        {
+          "call": "function exchangeRate() view returns (uint256)",
+          "min": "1"
+        },
+        {
+          "call": "function symbol() view returns (string)",
+          "equals": "wBETH"
+        }
+      ]
+    }
+  ]
+}

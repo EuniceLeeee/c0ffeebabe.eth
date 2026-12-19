@@ -539,3 +539,73 @@ test('Sky UsdsPsmWrapper sellGem (0x95991276) & buyGem (0x8d7ef9bb): nested wrap
  ];
  assert.deepEqual(discoverFamilyEventEdges(dupFrames,dupLogs,{'0x8d7ef9bb':buyRule},{}),[]);
 });
+
+test('Uniswap V4 (0x48c89491): BEFORE_SWAP_RETURNS_DELTA custom-hook pools with (0,0) Swap event and nested hook V4 hedge swap discover via PoolManager.swap BalanceDelta output',async()=>{
+ const v4Rule=JSON.parse(readFileSync(new URL('../listener/src/searcher/venues/selector-native/selector-48c89491-family/edge-discovery.json',import.meta.url),'utf8'));
+ assert.equal(v4Rule.source.outputs.includes('0xf3cd914c'),true);
+ const v4Mod=await import('../listener/src/searcher/venues/selector-native/selector-48c89491-family/discover.mjs');
+ const {keccak256,AbiCoder}=await import('../listener/node_modules/ethers/lib.esm/index.js');
+ const coder=AbiCoder.defaultAbiCoder();
+ const v4Iface=new Interface([
+  'function unlock(bytes) returns(bytes)',
+  'function swap((address currency0,address currency1,uint24 fee,int24 tickSpacing,address hooks) key,(bool zeroForOne,int256 amountSpecified,uint160 sqrtPriceLimitX96) params,bytes hookData) returns(int256)',
+  'function settle() payable returns(uint256)',
+  'event Transfer(address indexed from,address indexed to,uint256 amt)',
+  'event Swap(bytes32 indexed id,address indexed sender,int128 amount0,int128 amount1,uint160 sqrtPriceX96,uint128 liquidity,int24 tick,uint24 fee)',
+ ]);
+ const packDelta=(d0,d1)=>'0x'+BigInt.asUintN(128,d0).toString(16).padStart(32,'0')+BigInt.asUintN(128,d1).toString(16).padStart(32,'0');
+ const pm='0x000000000004444c5dc75cb358380d2e3de08a90';
+ const usdc='0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48';
+ const weth='0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2';
+ const hookDyn='0x33f88e94b600acd95a64ebfccc3c3979a3172888';
+ const hookNat='0xd121f1700bb9f93b6e5912f9d3d00c91d76e2888';
+ const poolKeyDyn=[usdc,weth,0x800000,1,hookDyn];
+ const poolIdDyn=keccak256(coder.encode(['address','address','uint24','int24','address'],poolKeyDyn)).toLowerCase();
+ const poolKeyNat=[zero,usdc,0,1,hookNat];
+ const poolIdNat=keccak256(coder.encode(['address','address','uint24','int24','address'],poolKeyNat)).toLowerCase();
+ const poolKeyHedge=[zero,usdc,500,10,zero];
+ const poolIdHedge=keccak256(coder.encode(['address','address','uint24','int24','address'],poolKeyHedge)).toLowerCase();
+
+ // 1) ERC20 dynamic-fee custom hook (0x800000): Swap event emits (0,0), BalanceDelta output carries (+99807700 USDC, -70881640576299824 WETH)
+ const amtWethIn=70881640576299824n,amtUsdcOut=99807700n;
+ const swapCallDyn=v4Iface.encodeFunctionData('swap',[poolKeyDyn,[false,-amtWethIn,1461446703485210103287273052203988822378723970341n],'0x']).toLowerCase();
+ const dynFrames=[
+  f('',payer,router,'0x00000008'),
+  f('0',router,pm,'0x48c89491'),
+  f('0,0',pm,router,'0x91dd7346'),
+  f('0,0,0',router,weth,'0xa9059cbb'),
+  {...f('0,0,1',router,pm,swapCallDyn),output:packDelta(amtUsdcOut,-amtWethIn)},
+  f('0,0,2',pm,usdc,'0xa9059cbb'),
+ ];
+ const dynLogs=[
+  {idx:1,emitter:weth,...v4Iface.encodeEventLog(v4Iface.getEvent('Transfer'),[router,pm,amtWethIn])},
+  {idx:2,emitter:pm,...v4Iface.encodeEventLog(v4Iface.getEvent('Swap'),[poolIdDyn,router,0n,0n,79228162514264337593543950336n,0n,0,0])},
+  {idx:3,emitter:usdc,...v4Iface.encodeEventLog(v4Iface.getEvent('Transfer'),[pm,router,amtUsdcOut])},
+ ].map(l=>({...l,topics:l.topics.map(t=>t.toLowerCase()),data:l.data.toLowerCase()}));
+ const dynEdges=discoverFamilyEventEdges(dynFrames,dynLogs,{'0x48c89491':v4Rule},{'0x48c89491':v4Mod.discover});
+ assert.equal(dynEdges.length,1);
+ assert.deepEqual([dynEdges[0].poolId,dynEdges[0].tokenIn,dynEdges[0].tokenOut,dynEdges[0].amountVenueInRaw,dynEdges[0].amountPoolOutRaw],[poolIdDyn,weth,usdc,String(amtWethIn),String(amtUsdcOut)]);
+
+ // 2) Native ETH custom hook whose beforeSwap internally executes a nested V4 hedge swap: only outer poolIdNat is discovered
+ const amtEthIn=315239181359397953n,amtEthHedge=315219940686707561n,amtNatUsdcOut=451100839n;
+ const swapCallNat=v4Iface.encodeFunctionData('swap',[poolKeyNat,[true,-amtEthIn,4295128740n],'0x']).toLowerCase();
+ const swapCallHedge=v4Iface.encodeFunctionData('swap',[poolKeyHedge,[true,-amtEthHedge,4295128740n],'0x']).toLowerCase();
+ const natFrames=[
+  f('',payer,router,'0x00000000'),
+  f('0',router,pm,'0x48c89491'),
+  f('0,0',pm,router,'0x91dd7346'),
+  {...f('0,0,0',router,pm,swapCallNat),output:packDelta(-amtEthIn,amtNatUsdcOut)},
+  f('0,0,0,0',pm,hookNat,'0x575e24b4'),
+  {...f('0,0,0,0,0',hookNat,pm,swapCallHedge),output:packDelta(-amtEthHedge,amtNatUsdcOut)},
+  {...f('0,0,1',router,pm,'0x11da60b4'),value:String(amtEthIn)},
+  f('0,0,2',pm,usdc,'0xa9059cbb'),
+ ];
+ const natLogs=[
+  {idx:1,emitter:pm,...v4Iface.encodeEventLog(v4Iface.getEvent('Swap'),[poolIdHedge,hookNat,-amtEthHedge,amtNatUsdcOut,79228162514264337593543950336n,1000n,0,500])},
+  {idx:2,emitter:pm,...v4Iface.encodeEventLog(v4Iface.getEvent('Swap'),[poolIdNat,router,0n,0n,79228162514264337593543950336n,0n,0,0])},
+  {idx:3,emitter:usdc,...v4Iface.encodeEventLog(v4Iface.getEvent('Transfer'),[pm,router,amtNatUsdcOut])},
+ ].map(l=>({...l,topics:l.topics.map(t=>t.toLowerCase()),data:l.data.toLowerCase()}));
+ const natEdges=discoverFamilyEventEdges(natFrames,natLogs,{'0x48c89491':v4Rule},{'0x48c89491':v4Mod.discover});
+ assert.equal(natEdges.length,1);
+ assert.deepEqual([natEdges[0].poolId,natEdges[0].tokenIn,natEdges[0].tokenOut,natEdges[0].amountVenueInRaw,natEdges[0].amountPoolOutRaw],[poolIdNat,zero,usdc,String(amtEthIn),String(amtNatUsdcOut)]);
+});

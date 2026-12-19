@@ -265,11 +265,13 @@
     "test:selector-programs:evm": "SELECTOR_NATIVE_EVM_TEST=1 SELECTOR_FUNDING_EVM_TEST=1 STARTUP_FUNDING_EVM_TEST=1 SELECTOR_TYPED_A_EVM_TEST=1 SELECTOR_V2_PIPELINE_EVM_TEST=1 node --import tsx --test --test-concurrency=1 src/searcher/test/selector-native-execution-evm.test.ts src/searcher/test/selector-native-funding-evm.test.ts src/searcher/test/startup-funding-evm.test.ts src/searcher/test/selector-typed-a-evm.test.ts src/searcher/test/selector-v2-live-pipeline-evm.test.ts"
   },
   "dependencies": {
-    "ethers": "^6.13.0"
+    "ethers": "^6.13.0",
+    "ws": "^8.21.0"
   },
   "devDependencies": {
     "typescript": "^5.5.0",
     "tsx": "^4.15.0",
-    "@types/node": "^20.14.0"
+    "@types/node": "^20.14.0",
+    "@types/ws": "^8.18.2"
   }
 }

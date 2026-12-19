@@ -24,7 +24,7 @@ export interface TxSignatureFields {
 }
 
 export interface BackrunPendingTxEvent {
-  readonly source: "mev-blocker" | "public-mempool" | "servo" | "historical-replay";
+  readonly source: "mev-blocker" | "public-mempool" | "servo" | "mev-share" | "historical-replay";
   readonly receivedAtMs: number;
   readonly hash: string;
   readonly from: string;
@@ -120,7 +120,7 @@ export interface BackrunBundleSubmissionRequest {
   readonly prefixTxCount?: number;
   readonly chainedPriorNonce?: bigint;
   readonly decisionId?: string;
-  readonly bucket?: "public-a" | "public-b-pamm" | "mev-blocker" | "servo" | "state-stream";
+  readonly bucket?: "public-a" | "public-b-pamm" | "mev-blocker" | "servo" | "mev-share" | "state-stream";
   readonly expectedGrossProfitWeth: bigint;
   readonly expectedBaseGasCostWei: bigint;
   readonly coinbaseBidWei: bigint;
@@ -143,6 +143,7 @@ export interface BackrunBundleSubmissionRequest {
 export interface BackrunBundleSubmissionResult {
   readonly mode: "dry-run" | "live";
   readonly accepted: boolean;
+  readonly dispatchStatus?: "ws_sent" | "submitted" | "dry_run" | "rejected";
   readonly bundleHash?: string;
   readonly replacementUuid: string;
   readonly targetBlock: number;

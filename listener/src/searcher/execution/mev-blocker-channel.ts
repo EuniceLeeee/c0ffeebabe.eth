@@ -27,6 +27,7 @@ export const MEV_BLOCKER_HTTP_CANCEL_URL = "https://rpc.mevblocker.io";
 
 export interface MevBlockerBundleTransport {
   readonly endpointUrl: string;
+  readonly isConnected?: () => boolean;
   sendBundleOverWs(params: MevBlockerSendBundleParams): Promise<string>;
   cancelBundleOverWs(replacementUuid: string): Promise<boolean>;
 }
@@ -105,14 +106,27 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
   private readonly creditMarkerPath: string;
   private readonly wallet?: ethers.Wallet;
   private readonly activeBundles = new Map<string, ActiveBundleRecord>();
+  private readonly pendingDeliveries = new Set<Promise<void>>();
 
+  public wsSentCount = 0;
   public submittedCount = 0;
+  public ackFailedCount = 0;
   public dryRunLoggedCount = 0;
   public rejectedCount = 0;
   public cancelledCount = 0;
   public expiredEvictedCount = 0;
   public cancelRequestedCount = 0;
   public cancelConfirmedCount = 0;
+
+  get pendingDeliveryCount(): number {
+    return this.pendingDeliveries.size;
+  }
+
+  async flushDeliveries(): Promise<void> {
+    while (this.pendingDeliveries.size > 0) {
+      await Promise.allSettled([...this.pendingDeliveries]);
+    }
+  }
 
   constructor(private readonly opts: MevBlockerExecutorOptions) {
     assertMevBlockerEndpointAllowed(opts.transport.endpointUrl || DEFAULT_MEV_BLOCKER_WS_URL, {
@@ -260,6 +274,23 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
    * for worst-case EIP-1559 +12.5% baseFee growth so delayed-inclusion victims still land safely.
    */
   async submitEvaluatedWave(wave: BackrunEvaluatedWave): Promise<BackrunBundleSubmissionResult> {
+    return this.dispatchEvaluatedWaveInternal(wave, true);
+  }
+
+  /**
+   * Signs and writes `eth_sendBundle` to the local MEV Blocker WebSocket synchronously
+   * (releasing the evaluation concurrency slot immediately with `dispatchStatus="ws_sent"`
+   * and `accepted=false`), while tracking each target block's remote ACK independently in
+   * the background. Remote confirmation is the sole authority for `submittedCount` / `submitted`.
+   */
+  async enqueueEvaluatedWave(wave: BackrunEvaluatedWave): Promise<BackrunBundleSubmissionResult> {
+    return this.dispatchEvaluatedWaveInternal(wave, false);
+  }
+
+  private async dispatchEvaluatedWaveInternal(
+    wave: BackrunEvaluatedWave,
+    waitForAck: boolean,
+  ): Promise<BackrunBundleSubmissionResult> {
     if (wave.victimSource === "public-atomic") throw new Error("atomic wave cannot carry a victim");
     const preSignHeadErr = wave.checkQuoteValidity?.() ?? this.checkHeadFreshness(
       wave.targetBlock,
@@ -386,27 +417,30 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
         mode: this.dryRun ? "dry-run" : "live", accepted: false, replacementUuid: target.replacementUuid,
         targetBlock: target.targetBlock, rejectedReason: stale,
       };
-      return this.submitBackrun({
-        victimTxHash: wave.victimTxHash,
-        signedBackrunRawTx: signedRawTx,
-        targetBlock: target.targetBlock,
-        replacementUuid: target.replacementUuid,
-        ...(wave.parentBlockHash ? { parentBlockHash: wave.parentBlockHash } : {}),
-        ...(wave.originHeadNumber !== undefined ? { originHeadNumber: wave.originHeadNumber } : {}),
-        expectedGrossProfitWeth: wave.expectedGrossProfitWeth,
-        expectedBaseGasCostWei: target.expectedBaseGasCostWei,
-        coinbaseBidWei: appliedCoinbaseBidWei,
-        expectedNetProfitWei: appliedNetProfitWei,
-        gasUsed: target.gasUsed,
-        edgeIds: wave.edgeIds,
-        amountInWeth: wave.amountInWeth,
-        profitToken: wave.profitToken,
-        expectedGrossProfitRaw: wave.expectedGrossProfitRaw,
-        bribeMode: target.bribeMode,
-        wave: wave.wave,
-        evalMs: wave.evalMs,
-        ...(targetSession ? { liveSession: targetSession } : {}),
-      });
+      return this.dispatchBackrunInternal(
+        {
+          victimTxHash: wave.victimTxHash,
+          signedBackrunRawTx: signedRawTx,
+          targetBlock: target.targetBlock,
+          replacementUuid: target.replacementUuid,
+          ...(wave.parentBlockHash ? { parentBlockHash: wave.parentBlockHash } : {}),
+          ...(wave.originHeadNumber !== undefined ? { originHeadNumber: wave.originHeadNumber } : {}),
+          expectedGrossProfitWeth: wave.expectedGrossProfitWeth,
+          expectedBaseGasCostWei: target.expectedBaseGasCostWei,
+          coinbaseBidWei: appliedCoinbaseBidWei,
+          expectedNetProfitWei: appliedNetProfitWei,
+          gasUsed: target.gasUsed,
+          edgeIds: wave.edgeIds,
+          amountInWeth: wave.amountInWeth,
+          profitToken: wave.profitToken,
+          expectedGrossProfitRaw: wave.expectedGrossProfitRaw,
+          bribeMode: target.bribeMode,
+          wave: wave.wave,
+          evalMs: wave.evalMs,
+          ...(targetSession ? { liveSession: targetSession } : {}),
+        },
+        waitForAck,
+      );
     };
 
     const targets = backrunTargets(wave, this.targetBlockSpan, this.minNetProfitWei);
@@ -416,6 +450,17 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
   }
 
   async submitBackrun(req: BackrunBundleSubmissionRequest): Promise<BackrunBundleSubmissionResult> {
+    return this.dispatchBackrunInternal(req, true);
+  }
+
+  async enqueueBackrun(req: BackrunBundleSubmissionRequest): Promise<BackrunBundleSubmissionResult> {
+    return this.dispatchBackrunInternal(req, false);
+  }
+
+  private async dispatchBackrunInternal(
+    req: BackrunBundleSubmissionRequest,
+    waitForAck: boolean,
+  ): Promise<BackrunBundleSubmissionResult> {
     // Always verify physical endpoint isolation before every submission.
     assertMevBlockerEndpointAllowed(this.opts.transport.endpointUrl, {
       allowLocalhostForTests: this.opts.allowLocalhostForTests,
@@ -516,26 +561,8 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
         profitMode: resolveProfitMode(this.opts.profitMode),
       });
     activeSession?.assertActive();
-    let bundleHash: string;
-    try {
-      bundleHash = await this.opts.transport.sendBundleOverWs({
-        txs: [req.victimTxHash, req.signedBackrunRawTx],
-        blockNumber: req.targetBlock,
-        replacementUuid: req.replacementUuid,
-      });
-    } catch (err) {
-      if (this.activeBundles.get(req.replacementUuid) === nextRec) {
-        if (priorRec) this.activeBundles.set(req.replacementUuid, priorRec);
-        else this.activeBundles.delete(req.replacementUuid);
-      }
-      throw err;
-    }
-    const rttMs = performance.now() - t0;
-    this.submittedCount++;
-    this.appendShadowRecord({
-      ts: new Date().toISOString(),
-      mode: "live",
-      bundleHash,
+
+    const baseShadowFields = {
       victimTxHash: req.victimTxHash,
       targetBlock: req.targetBlock,
       replacementUuid: req.replacementUuid,
@@ -551,8 +578,152 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
       gasUsed: req.gasUsed.toString(),
       hops: req.edgeIds.length,
       edgeIds: req.edgeIds,
-      rpcRttMs: Math.round(rttMs * 100) / 100,
       evalMs: Math.round(req.evalMs * 100) / 100,
+    };
+
+    const rollbackActiveRecord = (): void => {
+      if (this.activeBundles.get(req.replacementUuid) === nextRec) {
+        if (priorRec) this.activeBundles.set(req.replacementUuid, priorRec);
+        else this.activeBundles.delete(req.replacementUuid);
+      }
+    };
+
+    if (!waitForAck) {
+      if (typeof this.opts.transport.isConnected === "function" && !this.opts.transport.isConnected()) {
+        rollbackActiveRecord();
+        this.ackFailedCount++;
+        this.appendShadowRecord({
+          ts: new Date().toISOString(),
+          mode: "live",
+          status: "ws_disconnected",
+          accepted: false,
+          submitted: false,
+          rejectedReason: "ws_disconnected",
+          ...baseShadowFields,
+        });
+        this.log(
+          "warn",
+          `[LIVE] ws_disconnected wave=${req.wave} target=${req.targetBlock} victim=${req.victimTxHash.slice(0, 14)}`,
+        );
+        return {
+          mode: "live",
+          accepted: false,
+          dispatchStatus: "rejected",
+          replacementUuid: req.replacementUuid,
+          targetBlock: req.targetBlock,
+          rejectedReason: "ws_disconnected",
+        };
+      }
+
+      let ackPromise: Promise<string>;
+      try {
+        ackPromise = this.opts.transport.sendBundleOverWs({
+          txs: [req.victimTxHash, req.signedBackrunRawTx],
+          blockNumber: req.targetBlock,
+          replacementUuid: req.replacementUuid,
+        });
+      } catch (err) {
+        rollbackActiveRecord();
+        throw err;
+      }
+
+      this.wsSentCount++;
+      this.appendShadowRecord({
+        ts: new Date().toISOString(),
+        mode: "live",
+        status: "ws_sent",
+        ...baseShadowFields,
+      });
+      this.log(
+        "info",
+        `[LIVE] ws_sent wave=${req.wave} target=${req.targetBlock} victim=${req.victimTxHash.slice(0, 14)} ` +
+          `bid=${ethers.formatEther(req.coinbaseBidWei)} net=${ethers.formatEther(req.expectedNetProfitWei)} ETH`,
+      );
+
+      const tracked = ackPromise
+        .then((bundleHash) => {
+          const rttMs = performance.now() - t0;
+          this.submittedCount++;
+          this.appendShadowRecord({
+            ts: new Date().toISOString(),
+            mode: "live",
+            status: "submitted",
+            submitted: true,
+            bundleHash,
+            ...baseShadowFields,
+            rpcRttMs: Math.round(rttMs * 100) / 100,
+          });
+          this.log(
+            "info",
+            `[LIVE] submitted wave=${req.wave} target=${req.targetBlock} bundle=${bundleHash} ` +
+              `profitTok=${(req.profitToken ?? "WETH").slice(0, 10)} mode=${req.bribeMode ?? "coinbase-transfer"} ` +
+              `bid=${ethers.formatEther(req.coinbaseBidWei)} net=${ethers.formatEther(req.expectedNetProfitWei)} ETH rtt=${rttMs.toFixed(1)}ms`,
+          );
+        })
+        .catch((err) => {
+          const rttMs = performance.now() - t0;
+          this.ackFailedCount++;
+          const msg = err instanceof Error ? err.message : String(err);
+          const status = /timeout/i.test(msg)
+            ? "ack_timeout"
+            : /not connected|WS closed/i.test(msg)
+              ? "ws_disconnected"
+              : "rpc_rejected";
+          if (status !== "ack_timeout") {
+            rollbackActiveRecord();
+          }
+          this.appendShadowRecord({
+            ts: new Date().toISOString(),
+            mode: "live",
+            status,
+            ...(status === "rpc_rejected" || status === "ws_disconnected"
+              ? { accepted: false, submitted: false }
+              : {}),
+            rejectedReason: status,
+            ...baseShadowFields,
+            rpcRttMs: Math.round(rttMs * 100) / 100,
+          });
+          this.log(
+            "warn",
+            `[LIVE] ack_failed wave=${req.wave} target=${req.targetBlock} victim=${req.victimTxHash.slice(0, 14)} ` +
+              `status=${status} rtt=${rttMs.toFixed(1)}ms (${msg})`,
+          );
+        })
+        .finally(() => {
+          this.pendingDeliveries.delete(tracked);
+        });
+      this.pendingDeliveries.add(tracked);
+
+      return {
+        mode: "live",
+        accepted: false,
+        dispatchStatus: "ws_sent",
+        replacementUuid: req.replacementUuid,
+        targetBlock: req.targetBlock,
+      };
+    }
+
+    let bundleHash: string;
+    try {
+      bundleHash = await this.opts.transport.sendBundleOverWs({
+        txs: [req.victimTxHash, req.signedBackrunRawTx],
+        blockNumber: req.targetBlock,
+        replacementUuid: req.replacementUuid,
+      });
+    } catch (err) {
+      rollbackActiveRecord();
+      throw err;
+    }
+    const rttMs = performance.now() - t0;
+    this.submittedCount++;
+    this.appendShadowRecord({
+      ts: new Date().toISOString(),
+      mode: "live",
+      status: "submitted",
+      submitted: true,
+      bundleHash,
+      ...baseShadowFields,
+      rpcRttMs: Math.round(rttMs * 100) / 100,
     });
     this.log(
       "info",
@@ -563,6 +734,7 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
     return {
       mode: "live",
       accepted: true,
+      dispatchStatus: "submitted",
       bundleHash,
       replacementUuid: req.replacementUuid,
       targetBlock: req.targetBlock,

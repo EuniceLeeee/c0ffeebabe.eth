@@ -15,7 +15,9 @@ import {
 } from "../venues/production-pool-log-scopes.js";
 import type { BlockTouchedObservation } from "../blockscan-touched-state.js";
 import {
+  classifyExternalDependencyTouchFact,
   formatRule43SkipCounts,
+  queryParquetExternalDependencyFacts,
   reconcileRule43TargetOutcomes,
   type ExternalContractLogFact,
   type Rule43MergeReconciliationOptions,
@@ -23,6 +25,7 @@ import {
   type Rule43SkipCategory,
   type Rule43SkipCounts,
   type Rule43TargetReconciliation,
+  type ZeroLogLeafWriteFact,
 } from "../parquet-edge-touch-bindings.js";
 import type { SqlExtraPoolTouch } from "../strict-production-runtime-session.js";
 import type {
@@ -220,11 +223,20 @@ export function createJsonRpcTraceCallFn(rpcUrl: string): ClaimTraceCallFn {
   };
 }
 
+export type ClaimExternalObservabilityProbeResult = {
+  readonly observable: boolean;
+  readonly nonErc20LogCount: number;
+  readonly logCount?: number;
+  readonly writeCount?: number;
+  readonly zeroLogWriteCount?: number;
+  readonly coverageComplete?: boolean;
+};
+
 export type ClaimExternalObservabilityProbeFn = (input: {
   readonly address: string;
   readonly fromBlock: number;
   readonly toBlock: number;
-}) => Promise<{ readonly observable: boolean; readonly nonErc20LogCount: number }>;
+}) => Promise<ClaimExternalObservabilityProbeResult>;
 
 export function createJsonRpcObservabilityProbe(rpcUrl: string): ClaimExternalObservabilityProbeFn {
   return async ({ address, fromBlock, toBlock }) => {
@@ -273,6 +285,9 @@ export interface ExtractClaimTouchBindingsInput {
   readonly rpcUrl?: string;
   readonly traceCall?: ClaimTraceCallFn;
   readonly probeObservability?: ClaimExternalObservabilityProbeFn;
+  readonly externalContractFacts?: ReadonlyMap<string, Pick<ExternalContractLogFact, "logCount" | "nonErc20LogCount">>;
+  readonly leafWriteFacts?: ReadonlyMap<string, Pick<ZeroLogLeafWriteFact, "writeCount" | "zeroLogWriteCount">>;
+  readonly parquetStoreUri?: string;
   readonly oracleBySelector?: ReadonlyMap<string, SelectorOracleTouchDeclaration>;
   /** Optional pre-supplied external dependency map per claimInstanceKey (used by unit tests / Parquet subtree cache). */
   readonly precomputedDependenciesByKey?: ReadonlyMap<
@@ -319,23 +334,29 @@ export async function extractClaimTouchBindings(
     string,
     { readonly targets: readonly string[]; readonly callInputsByTarget: ReadonlyMap<string, readonly string[]> }
   >();
-  const obsCache = new Map<string, { readonly observable: boolean; readonly nonErc20LogCount: number }>();
+  const obsCache = new Map<string, ClaimExternalObservabilityProbeResult>();
 
-  const checkObservable = async (addr: string) => {
-    const low = addr.toLowerCase();
-    const cached = obsCache.get(low);
-    if (cached) return cached;
-    if (!probeObs) {
-      const fallback = { observable: true, nonErc20LogCount: 1 };
-      obsCache.set(low, fallback);
-      return fallback;
-    }
-    const res = await probeObs({ address: low, fromBlock: input.fromBlock, toBlock: input.toBlock });
-    obsCache.set(low, res);
-    return res;
-  };
+  type PreparedClaimInstance =
+    | {
+        readonly kind: "pre";
+        readonly inst: ClaimInstanceRow;
+        readonly binding: ClaimBindingEntry;
+        readonly pre: {
+          readonly touches: readonly SqlExtraPoolTouch[];
+          readonly silentExternalTargets?: readonly string[];
+        };
+      }
+    | {
+        readonly kind: "traced";
+        readonly inst: ClaimInstanceRow;
+        readonly binding: ClaimBindingEntry;
+        readonly candidateExternalAddrs: ReadonlySet<string>;
+        readonly candidateInputsByAddr: ReadonlyMap<string, readonly string[]>;
+      };
 
-  const rows: ClaimTouchBindingRow[] = [];
+  const prepared: PreparedClaimInstance[] = [];
+  const allCandidateExternalAddrs = new Set<string>();
+
   for (const inst of input.instances) {
     const binding = input.bindings[inst.claimInstanceKey];
     if (!binding) continue;
@@ -344,30 +365,7 @@ export async function extractClaimTouchBindings(
 
     const pre = input.precomputedDependenciesByKey?.get(inst.claimInstanceKey);
     if (pre) {
-      const silent = pre.silentExternalTargets ?? [];
-      const quarantined = silent.length > 0 && !input.allowEachBlockFallback;
-      const resourceKeys = Object.freeze(
-        [
-          ...new Set([
-            binding.actionGroupKey,
-            targetLow,
-            ...pre.touches.map((t) => t.poolAddress.toLowerCase()),
-          ]),
-        ].sort(),
-      );
-      rows.push(
-        Object.freeze({
-          claimInstanceKey: inst.claimInstanceKey,
-          selector: inst.selector.toLowerCase(),
-          target: targetLow,
-          tokenOut: tokenOutLow,
-          actionGroupKey: binding.actionGroupKey,
-          touches: Object.freeze([...pre.touches]),
-          resourceKeys,
-          quarantined,
-          ...(silent.length > 0 ? { silentExternalTargets: Object.freeze([...silent].sort()) } : {}),
-        }),
-      );
+      prepared.push({ kind: "pre", inst, binding, pre });
       continue;
     }
 
@@ -405,6 +403,7 @@ export async function extractClaimTouchBindings(
       for (const dep of cachedTokenDeps.targets) {
         if (!excludedSelf.has(dep)) {
           candidateExternalAddrs.add(dep);
+          allCandidateExternalAddrs.add(dep);
           recordDepInputs(dep, cachedTokenDeps.callInputsByTarget.get(dep));
         }
       }
@@ -445,6 +444,7 @@ export async function extractClaimTouchBindings(
           for (const dep of cachedDeps.targets) {
             if (!excludedSelf.has(dep)) {
               candidateExternalAddrs.add(dep);
+              allCandidateExternalAddrs.add(dep);
               recordDepInputs(dep, cachedDeps.callInputsByTarget.get(dep));
             }
           }
@@ -454,54 +454,153 @@ export async function extractClaimTouchBindings(
       }
     }
 
-    // 3. Classify each external address into observable touch dependency vs silent untrackable state.
+    prepared.push({
+      kind: "traced",
+      inst,
+      binding,
+      candidateExternalAddrs,
+      candidateInputsByAddr,
+    });
+  }
+
+  const resolvedExtFacts = new Map<string, Pick<ExternalContractLogFact, "logCount" | "nonErc20LogCount">>();
+  if (input.externalContractFacts) {
+    for (const [k, v] of input.externalContractFacts.entries()) {
+      resolvedExtFacts.set(k.toLowerCase(), v);
+    }
+  }
+  const resolvedLeafWrites = new Map<string, Pick<ZeroLogLeafWriteFact, "writeCount" | "zeroLogWriteCount">>();
+  if (input.leafWriteFacts) {
+    for (const [k, v] of input.leafWriteFacts.entries()) {
+      resolvedLeafWrites.set(k.toLowerCase(), v);
+    }
+  }
+
+  if (allCandidateExternalAddrs.size > 0) {
+    if (probeObs) {
+      for (const depAddr of [...allCandidateExternalAddrs].sort()) {
+        if (!obsCache.has(depAddr)) {
+          const res = await probeObs({ address: depAddr, fromBlock: input.fromBlock, toBlock: input.toBlock });
+          obsCache.set(depAddr, res);
+        }
+      }
+    } else if (input.parquetStoreUri) {
+      const missingParquetAddrs = [...allCandidateExternalAddrs]
+        .filter((addr) => {
+          const ext = resolvedExtFacts.get(addr);
+          if (!ext) return true;
+          const logs = Math.max(ext.logCount ?? 0, ext.nonErc20LogCount ?? 0);
+          return logs === 0 && !resolvedLeafWrites.has(addr);
+        })
+        .sort();
+      if (missingParquetAddrs.length > 0) {
+        const queried = await queryParquetExternalDependencyFacts({
+          parquetStoreUri: input.parquetStoreUri,
+          addresses: missingParquetAddrs,
+          fromBlock: input.fromBlock,
+          toBlock: input.toBlock,
+        });
+        for (const [k, v] of queried.externalContractFacts.entries()) resolvedExtFacts.set(k.toLowerCase(), v);
+        for (const [k, v] of queried.leafWriteFacts.entries()) resolvedLeafWrites.set(k.toLowerCase(), v);
+      }
+    }
+  }
+
+  const rows: ClaimTouchBindingRow[] = [];
+  for (const item of prepared) {
+    const { inst, binding } = item;
+    const targetLow = inst.target.toLowerCase();
+    const tokenOutLow = inst.tokenOut.toLowerCase();
+
+    if (item.kind === "pre") {
+      const pre = item.pre;
+      const silent = pre.silentExternalTargets ?? [];
+      const quarantined = silent.length > 0 && !input.allowEachBlockFallback;
+      const resourceKeys = Object.freeze(
+        [
+          ...new Set([
+            binding.actionGroupKey,
+            targetLow,
+            ...pre.touches.map((t) => t.poolAddress.toLowerCase()),
+          ]),
+        ].sort(),
+      );
+      rows.push(
+        Object.freeze({
+          claimInstanceKey: inst.claimInstanceKey,
+          selector: inst.selector.toLowerCase(),
+          target: targetLow,
+          tokenOut: tokenOutLow,
+          actionGroupKey: binding.actionGroupKey,
+          touches: Object.freeze([...pre.touches]),
+          resourceKeys,
+          quarantined,
+          ...(silent.length > 0 ? { silentExternalTargets: Object.freeze([...silent].sort()) } : {}),
+        }),
+      );
+      continue;
+    }
+
+    // 3. Classify each external address into observable, readonly-static, silent-mutable, or incomplete (fail-closed).
     const familyScope = familyTouchedScopeForSelector(inst.selector);
     const touches: SqlExtraPoolTouch[] = [];
     const silentExternalTargets: string[] = [];
-    for (const depAddr of [...candidateExternalAddrs].sort()) {
-      const obs = await checkObservable(depAddr);
-      if (obs.observable) {
-        if (
-          (familyScope?.knownAssetScopedPools.has(depAddr) ?? false) ||
-          productionLogScopeRegistry().knownAssetScopedPools.has(depAddr)
-        ) {
-          // Extract underlying reserve asset(s) from staticcall calldata (e.g. Aave V3 `getReserveNormalizedIncome(WETH)`)
-          // so unrelated reserve events on Aave/Spark/Compound never false-wake this claim target.
-          const extractedAssets = extractScopedAssetWordsFromInputs(
-            candidateInputsByAddr.get(depAddr) ?? [],
-            new Set([targetLow, depAddr, ZERO_ADDR]),
-          );
-          const scopedAssets =
-            extractedAssets.length > 0
-              ? extractedAssets
-              : tokenOutLow !== ZERO_ADDR
-                ? [tokenOutLow]
-                : [];
-          if (scopedAssets.length > 0) {
-            touches.push(
-              Object.freeze({
-                poolAddress: depAddr,
-                activity: {
-                  on: ["asset-scoped-pool"] as const,
-                  assets: Object.freeze(scopedAssets),
-                },
-              }),
-            );
-            continue;
-          }
-        }
-        touches.push(
-          Object.freeze({
-            poolAddress: depAddr,
-            activity: {
-              on: ["call-target", "log-emitter"] as const,
-              assets: [] as const,
-            },
-          }),
+    for (const depAddr of [...item.candidateExternalAddrs].sort()) {
+      const depClass = classifyExternalDependencyTouchFact({
+        extFact: resolvedExtFacts.get(depAddr),
+        leafWriteFact: resolvedLeafWrites.get(depAddr),
+        probeResult: obsCache.get(depAddr),
+      });
+      if (depClass === "unknown") {
+        throw new Error(
+          `Incomplete external dependency observability facts for ${depAddr} in ${input.fromBlock}..${input.toBlock}`,
         );
-      } else {
-        silentExternalTargets.push(depAddr);
       }
+      if (depClass === "readonly-static") {
+        continue;
+      }
+      if (depClass === "silent-mutable") {
+        silentExternalTargets.push(depAddr);
+        continue;
+      }
+      if (
+        (familyScope?.knownAssetScopedPools.has(depAddr) ?? false) ||
+        productionLogScopeRegistry().knownAssetScopedPools.has(depAddr)
+      ) {
+        // Extract underlying reserve asset(s) from staticcall calldata (e.g. Aave V3 `getReserveNormalizedIncome(WETH)`)
+        // so unrelated reserve events on Aave/Spark/Compound never false-wake this claim target.
+        const extractedAssets = extractScopedAssetWordsFromInputs(
+          item.candidateInputsByAddr.get(depAddr) ?? [],
+          new Set([targetLow, depAddr, ZERO_ADDR]),
+        );
+        const scopedAssets =
+          extractedAssets.length > 0
+            ? extractedAssets
+            : tokenOutLow !== ZERO_ADDR
+              ? [tokenOutLow]
+              : [];
+        if (scopedAssets.length > 0) {
+          touches.push(
+            Object.freeze({
+              poolAddress: depAddr,
+              activity: {
+                on: ["asset-scoped-pool"] as const,
+                assets: Object.freeze(scopedAssets),
+              },
+            }),
+          );
+          continue;
+        }
+      }
+      touches.push(
+        Object.freeze({
+          poolAddress: depAddr,
+          activity: {
+            on: ["call-target", "log-emitter"] as const,
+            assets: [] as const,
+          },
+        }),
+      );
     }
 
     const quarantined = silentExternalTargets.length > 0 && !input.allowEachBlockFallback;

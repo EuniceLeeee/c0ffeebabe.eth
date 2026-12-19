@@ -27,6 +27,8 @@ import { blockScanEdgeKey, createVerifiedGraphView, exactSetHash, type VerifiedG
 import { deriveEdgeTaxonomy } from "../strategy-taxonomy.js";
 import { AnvilSolver } from "../solver/solver.js";
 import { createTrialLimiter, SimAmountNoOpportunityError } from "../simulator/sim-amount-selector.js";
+import { RethTransportScheduler } from "../reth-transport-scheduler.js";
+import { createInitialCatchupTracker } from "../runtime/orderflow-listener-lifecycle.js";
 import { ADDR } from "../../shared/constants/addresses.js";
 
 const hash = (n: number) => `0x${n.toString(16).padStart(64, "0")}`;
@@ -364,8 +366,29 @@ function loopFixture(factory: SourceSimulationFactory, startupWarmEnabled = fals
     startFundingPreparation(input: any) { inputs.push({ kind: "funding", ...input }); return { settle: async () => {} }; },
     async prepare(input: any) { inputs.push({ kind: "runtime", ...input }); throw new Error("fixture prepared boundary"); },
   };
+  const catchup = createInitialCatchupTracker({
+    enabled: true,
+    runtimeAbortSignal: runtimeAbort.signal,
+    startupWarmEnabled,
+    latestPricingSnapshot: () => coordinator.latestPricingSnapshot(),
+  });
+  const transportScheduler = new RethTransportScheduler({
+    capacity: 16,
+    startupCapacity: 16,
+    producerReserved: 4,
+    maxRetriesAtOne: 1,
+    retryDelayMs: 1,
+    maxRetryDelayMs: 2,
+  });
+  const rawComplete = transportScheduler.completeStartup.bind(transportScheduler);
+  transportScheduler.completeStartup = () => {
+    const transitioned = rawComplete();
+    catchup.onCompleteStartup();
+    return transitioned;
+  };
   const deps: BlockScanRuntimeLoopDependencies = {
     enabled: true, runtimeAbort, rpcUrl: "http://127.0.0.1:1", sourceSimulationFactory: factory,
+    rethTransportScheduler: transportScheduler,
     executionWorkers: [worker], finalSimulationWorkers: [worker], sharedPlanner: { setFlashLiquidity() {} },
     backrunStatePublisher: { publish() {} }, frozenTopology: { topologyKey: "fixture",
       async observeHeader(number) { return { number, hash: hash(number), parentHash: hash(number - 1) }; } },
@@ -381,7 +404,7 @@ function loopFixture(factory: SourceSimulationFactory, startupWarmEnabled = fals
     readBlockHash: async () => hash(101), readBlockSwapTouched: async () => new Set(),
     formatRouteKey: () => "unused", formatRing: () => "unused", submitAtomic: async () => { throw new Error("unexpected submission"); },
   };
-  return { loop: new BlockScanRuntimeLoop(deps), deps, inputs, coordinator, runtimeAbort };
+  return { loop: new BlockScanRuntimeLoop(deps), deps, inputs, coordinator, runtimeAbort, catchup };
 }
 
 
@@ -392,6 +415,9 @@ test(`fresh prices join the shared long-budget catch-up before trading: ${mode}`
     async closeAndDrain() {} }), true);
   let latest: any = null;
   let warmCalls = 0, publications = 0;
+  const openedAt: number[] = [];
+  const startup = f.catchup.waitForInitialPriceCatchup().then(
+    () => openedAt.push(latest.sourceBlock), error => error);
   const ranges: number[][] = [];
   const end = 100 + MAX_ACTIVITY_TRANSITIONS * 2 + 1;
   Object.assign(f.deps, {
@@ -448,6 +474,12 @@ test(`fresh prices join the shared long-budget catch-up before trading: ${mode}`
     const failed = mode === "incomplete" || mode === "cancelled";
     assert.equal(latest.sourceBlock, failed ? 100 : end);
     assert.equal((f.loop as any).priceCatchupPending, failed);
+    assert.deepEqual(openedAt, failed ? [] : [end], "do not subscribe against the first stale publication");
+    if (failed) {
+      if (!f.runtimeAbort.signal.aborted) f.runtimeAbort.abort(new Error("stopped during startup"));
+      assert.equal(await startup, f.runtimeAbort.signal.reason);
+      assert.deepEqual(openedAt, []);
+    }
     if (!failed) {
       f.coordinator.prepare = async (input: any) => {
         assert(input.deadlineAtMs - Date.now() <= 10_000, "steady heads keep their ordinary budget");
@@ -483,10 +515,14 @@ test("cross-live resume uses the ordinary price/activity producer, defers startu
     return { status: "complete", snapshot: latest };
   };
   try {
+    f.catchup.noteRestoredContinuation();
     f.loop.restoreLiveContinuation();
+    const openedAt: number[] = [];
+    void f.catchup.waitForInitialPriceCatchup().then(() => openedAt.push(latest.sourceBlock));
     f.loop.schedule(103);
     await f.loop.waitForIdle();
     assert.deepEqual(ranges, [[100, 103], [103, 104]]);
+    assert.deepEqual(openedAt, [104], "subscribe after the head received during revalidation");
     assert.equal(revalidated, 1);
     assert.equal(f.inputs.length, 0, "neither Funding nor full runtime prepare runs during catch-up");
     assert.equal((f.loop as any).priceCatchupPending, false);

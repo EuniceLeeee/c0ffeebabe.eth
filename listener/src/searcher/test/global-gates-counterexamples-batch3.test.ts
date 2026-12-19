@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
+import { runRule43CausalPrecisionGate } from "../rule4-causal-precision-replay.js";
+import { runClaimRule43CausalPrecisionGate } from "../claim/claim-rule4-causal-replay.js";
 import {
   CENTRAL_ZERO_HARDCODE_TOUCH_ROOTS,
   centralTouchHardcodeViolations,
@@ -1475,4 +1477,170 @@ test("D01: AST reachability, per-entrypoint Evidence, every Gate 3 purpose call,
     manualBuilderInReplay.some((v) => v.includes("BuilderBundleExecutor")),
     `D01: hand-constructing BuilderBundleExecutor in live-dryrun-replay-cli.ts must be caught`,
   );
+});
+
+test("INHERIT_CACHE: capability fingerprint tracks all compiler/touch/evidence seed files and compilerFingerprint change invalidates both Rule 4.3 & Claim caches", async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "inherit-cache-"));
+  try {
+    const tmpSrc = join(tmpDir, "src");
+    cpSync(LISTENER_SRC_ROOT, tmpSrc, {
+      recursive: true,
+      filter: (src) => !src.includes("/searcher/test/fixtures") && !src.includes("/searcher/venues/selector-native"),
+    });
+
+    const baseFp = computeAcceptanceCapabilityFingerprints(tmpSrc);
+    for (const [id, relPath, expectedCap] of [
+      ["D00", "searcher/execution/execution-leg-policy.ts", "compiler"],
+      ["D01a", "searcher/execution/production-leg-compiler.ts", "compiler"],
+      ["D01b", "searcher/adapter-credit-runtime.ts", "compiler"],
+      ["D02", "searcher/venues/selector-source-identity.ts", "compiler"],
+      ["D03", "shared/executor/botvm-v4-dynamic-compiler.ts", "compiler"],
+      ["D04", "searcher/backrun/backrun-route-compiler.ts", "compiler"],
+      ["D05", "searcher/claim/claim-touch-bindings.ts", "touch"],
+      ["D06", "searcher/live-dryrun-replay-cli.ts", "evidence"],
+    ] as const) {
+      const target = join(tmpSrc, relPath);
+      const prev = readFileSync(target, "utf8");
+      try {
+        writeFileSync(target, `${prev}\nexport const __inheritCapTest = 1;\n`);
+        const nextFp = computeAcceptanceCapabilityFingerprints(tmpSrc);
+        const scope = classifyAcceptanceInvalidationScope(baseFp, nextFp);
+        assert.ok(
+          scope.changedCapabilities.includes(expectedCap),
+          `${id}: editing ${relPath} must change capability '${expectedCap}', got [${scope.changedCapabilities.join(",")}]`,
+        );
+        assert.ok(scope.invalidatedGates.length > 0, `${id}: invalidatedGates must be non-empty`);
+      } finally {
+        writeFileSync(target, prev);
+      }
+    }
+
+    // K01 / K02: Protocol Rule 4.3 causal cache hits when identical & invalidates when compilerFingerprint changes
+    const sel = "0x022c0d9f";
+    const contractAddr = `0x${"62".repeat(20)}`;
+    const txHash = `0x${"ab".repeat(32)}`;
+    const ruleCachePath = join(tmpDir, "rule4-cache.json");
+    let ruleSamples = 0;
+    const targetSlice = { selector: sel, totalPhysicalPools: 4, bindingFingerprint: "test-bindings", boundEdges: [] };
+    const [r1] = await runRule43CausalPrecisionGate({
+      targets: [{ contractAddress: contractAddr, totalPhysicalPools: 4, candidateTxHashes: [txHash], families: [targetSlice] }],
+      familySemanticDigestBySelector: new Map([[sel, "test-digest"]]),
+      compilerFingerprint: "compiler-fp-v1",
+      cacheFilePath: ruleCachePath,
+      resolveCandidateTxs: async () => [txHash],
+      probeTx: async () => {
+        ruleSamples++;
+        return {
+          validTx: true,
+          txHash,
+          outcomesBySelector: new Map([[sel, { pre: [{ kind: "quoted", amountOut: 200n }, { kind: "quoted", amountOut: 400n }], post: [{ kind: "quoted", amountOut: 210n }, { kind: "quoted", amountOut: 420n }] }]]),
+        };
+      },
+    });
+    assert.equal(r1!.status, "PASS");
+    assert.equal(ruleSamples, 1);
+
+    const [r2] = await runRule43CausalPrecisionGate({
+      targets: [{ contractAddress: contractAddr, totalPhysicalPools: 4, candidateTxHashes: [txHash], families: [targetSlice] }],
+      familySemanticDigestBySelector: new Map([[sel, "test-digest"]]),
+      compilerFingerprint: "compiler-fp-v1",
+      cacheFilePath: ruleCachePath,
+      resolveCandidateTxs: async () => [txHash],
+      probeTx: async () => {
+        ruleSamples++;
+        throw new Error("K01: should have hit cache");
+      },
+    });
+    assert.equal(r2!.status, "PASS");
+    assert.equal(Boolean(r2!.cached), true);
+    assert.equal(ruleSamples, 1);
+
+    const [r3] = await runRule43CausalPrecisionGate({
+      targets: [{ contractAddress: contractAddr, totalPhysicalPools: 4, candidateTxHashes: [txHash], families: [targetSlice] }],
+      familySemanticDigestBySelector: new Map([[sel, "test-digest"]]),
+      compilerFingerprint: "compiler-fp-v2-mutated",
+      cacheFilePath: ruleCachePath,
+      resolveCandidateTxs: async () => [txHash],
+      probeTx: async () => {
+        ruleSamples++;
+        const unchanged = [{ kind: "quoted" as const, amountOut: 200n }, { kind: "quoted" as const, amountOut: 400n }];
+        return {
+          validTx: true,
+          txHash,
+          outcomesBySelector: new Map([[sel, { pre: unchanged, post: unchanged }]]),
+        };
+      },
+    });
+    assert.equal(ruleSamples, 2, "K02: changed compilerFingerprint must invalidate cache and re-sample");
+    assert.equal(r3!.cached, undefined);
+    assert.equal(r3!.status, "FAIL");
+
+    // Claim Rule 4.3 causal cache hits when identical & invalidates when compilerFingerprint changes
+    const claimCachePath = join(tmpDir, "claim-rule4-cache.json");
+    let claimSamples = 0;
+    const claimTargets = [
+      {
+        selector: "0xbc25cf77",
+        contractAddress: contractAddr,
+        totalTargets: 2,
+        bindingFingerprint: "claim-fp-1",
+        boundInstances: [],
+      },
+    ];
+    const [c1] = await runClaimRule43CausalPrecisionGate({
+      targets: claimTargets,
+      familySemanticDigest: "claim-digest-1",
+      compilerFingerprint: "compiler-fp-v1",
+      cacheFilePath: claimCachePath,
+      resolveCandidateTxs: async () => [txHash],
+      probeTx: async () => {
+        claimSamples++;
+        return {
+          validTx: true,
+          txHash,
+          pre: [{ kind: "read", signature: "a1" }, { kind: "read", signature: "a2" }],
+          post: [{ kind: "read", signature: "b1" }, { kind: "read", signature: "b2" }],
+        };
+      },
+    });
+    assert.equal(c1!.status, "PASS");
+    assert.equal(claimSamples, 1);
+
+    const [c2] = await runClaimRule43CausalPrecisionGate({
+      targets: claimTargets,
+      familySemanticDigest: "claim-digest-1",
+      compilerFingerprint: "compiler-fp-v1",
+      cacheFilePath: claimCachePath,
+      resolveCandidateTxs: async () => [txHash],
+      probeTx: async () => {
+        claimSamples++;
+        throw new Error("K01: Claim Rule 4.3 should have hit cache");
+      },
+    });
+    assert.equal(c2!.status, "PASS");
+    assert.equal(Boolean(c2!.cached), true);
+    assert.equal(claimSamples, 1);
+
+    const [c3] = await runClaimRule43CausalPrecisionGate({
+      targets: claimTargets,
+      familySemanticDigest: "claim-digest-1",
+      compilerFingerprint: "compiler-fp-v2-mutated",
+      cacheFilePath: claimCachePath,
+      resolveCandidateTxs: async () => [txHash],
+      probeTx: async () => {
+        claimSamples++;
+        return {
+          validTx: true,
+          txHash,
+          pre: [{ kind: "read", signature: "a1" }, { kind: "read", signature: "a2" }],
+          post: [{ kind: "read", signature: "a1" }, { kind: "read", signature: "a2" }],
+        };
+      },
+    });
+    assert.equal(claimSamples, 2, "changed compilerFingerprint must invalidate Claim Rule 4.3 cache");
+    assert.equal(c3!.cached, undefined);
+    assert.equal(c3!.status, "FAIL");
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -141,7 +141,7 @@ export interface NonAtomicCheckResult {
   readonly detail?: string;
 }
 
-export type CompetitorStrategyKind = "EXCLUDED" | "BLOCKSCAN" | "BACKRUN";
+export type CompetitorStrategyKind = "EXCLUDED" | "BLOCKSCAN" | "BACKRUN" | "UNKNOWN";
 export type BackrunSubkind = "BACKRUN_PRIMARY" | "BACKRUN_BUNDLE_SWEEP";
 export type CausalPrefixMode = "none" | "sparse-edge-touch" | "sparse-transitive" | "full-prefix-fallback";
 
@@ -171,6 +171,7 @@ export interface CompetitorTriageRecord {
   readonly prefixTxIndices: readonly number[] | null;
   readonly prefixMode: CausalPrefixMode;
   readonly ethWethGrossWei: string;
+  readonly topEthWethGrossWei?: string | null;
   readonly coinbaseInternalBribeWei: string;
   readonly gasUsed: string;
   readonly baseFeeCostWei: string;
@@ -424,7 +425,7 @@ export function extractPoolResourcesFromLogs(
     ) {
       continue;
     }
-    if (addr === WETH_ADDRESS) continue;
+    if (addr === WETH_ADDRESS || addr === NATIVE_ETH_SENTINEL) continue;
     const topic1 = log.topics[1]?.toLowerCase();
     if (SINGLETON_POOL_VAULTS.has(addr)) {
       if (topic1 && TOPIC32_RE.test(topic1)) {
@@ -467,7 +468,7 @@ function receiptTouchesActivePools(
     ) {
       continue;
     }
-    if (addr === WETH_ADDRESS) continue;
+    if (addr === WETH_ADDRESS || addr === NATIVE_ETH_SENTINEL) continue;
     if (SINGLETON_POOL_VAULTS.has(addr) || addr === MORPHO_BLUE) {
       const topic1 = log.topics[1]?.toLowerCase();
       if (topic1 && TOPIC32_RE.test(topic1) && activeScopedPoolIds.has(`${addr}:${topic1}`)) {
@@ -491,6 +492,7 @@ function serializeMatchingPoolLogs(
   for (const log of logs) {
     if (!log || typeof log.address !== "string") continue;
     const addr = log.address.toLowerCase();
+    if (addr === NATIVE_ETH_SENTINEL) continue;
     const topics = Array.isArray(log.topics) ? log.topics.map((t: unknown) => String(t).toLowerCase()) : [];
     const topic0 = topics[0] ?? "";
     let matches = false;
@@ -1458,6 +1460,7 @@ export async function triageCompetitorTx(input: {
       prefixTxIndices: null,
       prefixMode: "none",
       ethWethGrossWei: profit.ethWethGrossWei.toString(),
+      topEthWethGrossWei: null,
       coinbaseInternalBribeWei: profit.coinbaseInternalBribeWei.toString(),
       gasUsed: gasUsed.toString(),
       baseFeeCostWei: baseFeeCostWei.toString(),
@@ -1500,43 +1503,124 @@ export async function triageCompetitorTx(input: {
     feeRecipient: block.miner,
   };
 
-  const simCache = new Map<string, boolean>();
+  type SimProbeOutcome =
+    | {
+        readonly kind: "ok";
+        readonly grossWei: bigint;
+        readonly profitMode: "ETH_WETH" | "TOKEN_RETAINED_OR_MIXED";
+        readonly touchedPools: boolean;
+      }
+    | { readonly kind: "reverted" }
+    | { readonly kind: "invalid" };
+
+  const parseSimCallStatus = (raw: unknown): 0 | 1 | null => {
+    if (typeof raw === "number") return raw === 1 ? 1 : raw === 0 ? 0 : null;
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed === "0x" || trimmed === "0X") return null;
+      try {
+        const n = BigInt(trimmed);
+        return n === 1n ? 1 : n === 0n ? 0 : null;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  };
+
+  const evaluateSimCompetitorCall = (lastCall: any): SimProbeOutcome => {
+    const rawLogs: readonly any[] = Array.isArray(lastCall.logs) ? lastCall.logs : [];
+    const erc20AndPoolLogs: RawLogLike[] = [];
+    const simParityFrames: ParityFrameLike[] = [];
+    for (const log of rawLogs) {
+      if (!log || typeof log.address !== "string") continue;
+      const addr = log.address.toLowerCase();
+      const topics = Array.isArray(log.topics) ? log.topics.map((t: unknown) => String(t)) : [];
+      const data = typeof log.data === "string" ? log.data : "0x";
+      if (addr === NATIVE_ETH_SENTINEL) {
+        if (topics[0]?.toLowerCase() === TRANSFER_TOPIC && topics.length >= 3) {
+          const sender = topicAddress(topics[1]);
+          const target = topicAddress(topics[2]);
+          if (sender && target) {
+            simParityFrames.push({
+              ok: true,
+              kind: "call",
+              sender,
+              target,
+              value: data,
+            });
+          }
+        }
+      } else {
+        erc20AndPoolLogs.push({ address: log.address, topics, data });
+      }
+    }
+    const simProfit = computeEthWethGrossProfit({
+      txFrom,
+      txTo,
+      blockMiner,
+      receiptLogs: erc20AndPoolLogs,
+      parityFrames: simParityFrames,
+    });
+    const touchedPools =
+      compResources.size === 0 ||
+      extractPoolResourcesFromLogs(erc20AndPoolLogs, actors).size > 0;
+    return {
+      kind: "ok",
+      grossWei: simProfit.ethWethGrossWei,
+      profitMode: simProfit.profitMode,
+      touchedPools,
+    };
+  };
+
+  const rawSimCallsCache = new Map<string, readonly any[] | null>();
+  const simCache = new Map<string, SimProbeOutcome>();
   const runEthSimWithIndices = async (
     indices: readonly number[],
     verifyPredecessorPoolLogs: boolean,
-  ): Promise<boolean> => {
-    const cacheKey = `${verifyPredecessorPoolLogs ? "S" : "F"}:${indices.join(",")}`;
+  ): Promise<SimProbeOutcome> => {
+    const indicesKey = indices.join(",");
+    const cacheKey = `${verifyPredecessorPoolLogs ? "S" : "F"}:${indicesKey}`;
     const cached = simCache.get(cacheKey);
     if (cached !== undefined) return cached;
 
-    const prefixCalls = indices.map((i) => toSimCallObject(block.transactions[i]));
-    const simRes = await invokeRpc("eth_simulateV1", [
-      {
-        blockStateCalls: [{ blockOverrides, calls: [...prefixCalls, toSimCallObject(txObj)] }],
-        validation: false,
-      },
-      parentTag,
-    ]);
-    const calls = Array.isArray(simRes) && simRes[0]?.calls ? simRes[0].calls : [];
-    if (calls.length !== indices.length + 1) {
-      simCache.set(cacheKey, false);
-      return false;
+    let calls = rawSimCallsCache.get(indicesKey);
+    if (calls === undefined) {
+      const prefixCalls = indices.map((i) => toSimCallObject(block.transactions[i]));
+      const simRes = await invokeRpc("eth_simulateV1", [
+        {
+          blockStateCalls: [{ blockOverrides, calls: [...prefixCalls, toSimCallObject(txObj)] }],
+          validation: false,
+          traceTransfers: true,
+        },
+        parentTag,
+      ]);
+      calls = Array.isArray(simRes) && Array.isArray(simRes[0]?.calls) ? simRes[0].calls : null;
+      rawSimCallsCache.set(indicesKey, calls);
     }
 
-    if (verifyPredecessorPoolLogs) {
-      for (let m = 0; m < indices.length; m++) {
-        const idx = indices[m]!;
-        const simCall = calls[m];
+    if (!calls || calls.length !== indices.length + 1) {
+      const invalid: SimProbeOutcome = { kind: "invalid" };
+      simCache.set(cacheKey, invalid);
+      return invalid;
+    }
+
+    for (let m = 0; m < indices.length; m++) {
+      const idx = indices[m]!;
+      const simCall = calls[m];
+      const simStatus = parseSimCallStatus(simCall?.status);
+      if (!simCall || simStatus === null) {
+        const invalid: SimProbeOutcome = { kind: "invalid" };
+        simCache.set(cacheKey, invalid);
+        return invalid;
+      }
+      if (verifyPredecessorPoolLogs) {
         const canonReceipt = receipts[idx];
-        if (!simCall || !canonReceipt) {
-          simCache.set(cacheKey, false);
-          return false;
-        }
-        const simStatus = Number(BigInt(simCall.status ?? "0x0"));
-        const canonStatus = Number(BigInt(canonReceipt.status ?? "0x0"));
-        if (simStatus !== canonStatus) {
-          simCache.set(cacheKey, false);
-          return false;
+        const canonStatus = parseSimCallStatus(canonReceipt?.status);
+        if (!canonReceipt || canonStatus === null || simStatus !== canonStatus) {
+          const invalid: SimProbeOutcome = { kind: "invalid" };
+          simCache.set(cacheKey, invalid);
+          return invalid;
         }
         const simFiltered = serializeMatchingPoolLogs(simCall.logs ?? [], targetPools, targetScopedPoolIds);
         const canonFiltered = serializeMatchingPoolLogs(canonReceipt.logs ?? [], targetPools, targetScopedPoolIds);
@@ -1544,27 +1628,92 @@ export async function triageCompetitorTx(input: {
           simFiltered.length !== canonFiltered.length ||
           simFiltered.some((entry, idxLog) => entry !== canonFiltered[idxLog])
         ) {
-          simCache.set(cacheKey, false);
-          return false;
+          const invalid: SimProbeOutcome = { kind: "invalid" };
+          simCache.set(cacheKey, invalid);
+          return invalid;
         }
       }
     }
 
     const lastCall = calls[calls.length - 1];
-    const ok =
-      lastCall !== undefined &&
-      Number(BigInt(lastCall.status ?? "0x0")) === 1 &&
-      (compResources.size === 0 ||
-        extractPoolResourcesFromLogs(lastCall.logs ?? [], actors).size > 0);
-    simCache.set(cacheKey, ok);
-    return ok;
+    const lastStatus = parseSimCallStatus(lastCall?.status);
+    if (!lastCall || lastStatus === null) {
+      const invalid: SimProbeOutcome = { kind: "invalid" };
+      simCache.set(cacheKey, invalid);
+      return invalid;
+    }
+    if (lastStatus === 0) {
+      const reverted: SimProbeOutcome = { kind: "reverted" };
+      simCache.set(cacheKey, reverted);
+      return reverted;
+    }
+    if (
+      (lastCall.logs !== undefined && !Array.isArray(lastCall.logs)) ||
+      (lastCall.logs === undefined && compResources.size > 0)
+    ) {
+      const invalid: SimProbeOutcome = { kind: "invalid" };
+      simCache.set(cacheKey, invalid);
+      return invalid;
+    }
+
+    const outcome = evaluateSimCompetitorCall(lastCall);
+    simCache.set(cacheKey, outcome);
+    return outcome;
   };
 
-  const simWithFullPrefix = async (throughIdx: number): Promise<boolean> => {
-    const fullIndices =
-      throughIdx >= 0 ? Array.from({ length: throughIdx + 1 }, (_, idx) => idx) : [];
+  const simWithFullPrefix = async (throughIdx: number): Promise<SimProbeOutcome> => {
+    if (throughIdx < 0) return runEthSimWithIndices([], true);
+    const fullIndices = Array.from({ length: throughIdx + 1 }, (_, idx) => idx);
     return runEthSimWithIndices(fullIndices, false);
   };
+
+  const topSim = await runEthSimWithIndices([], true);
+  simCache.set("F:", topSim);
+  if (topSim.kind === "invalid") {
+    return Object.freeze({
+      schema: "competitor-triage/v1",
+      txHash: txHashLower,
+      blockNumber,
+      txIndex,
+      txFrom,
+      txTo,
+      strategyKind: "UNKNOWN",
+      backrunSubkind: null,
+      exclusionReason: null,
+      exclusionDetail: null,
+      victimTxHash: null,
+      victimTxIndex: null,
+      victimTxTo: null,
+      causalMethod: "unresolved",
+      replayTargetBlock: null,
+      prefixThroughIndex: null,
+      prefixTxIndices: null,
+      prefixMode: "none",
+      ethWethGrossWei: profit.ethWethGrossWei.toString(),
+      topEthWethGrossWei: null,
+      coinbaseInternalBribeWei: profit.coinbaseInternalBribeWei.toString(),
+      gasUsed: gasUsed.toString(),
+      baseFeeCostWei: baseFeeCostWei.toString(),
+      priorityFeeCostWei: priorityFeeCostWei.toString(),
+      profitMode: profit.profitMode,
+      cycleClosed,
+      uncapturedCalls,
+      legs,
+      coverage,
+      ...(signedOrderLegs.length > 0 ? { signedOrderLegs } : {}),
+    });
+  }
+
+  const useEthWethGrossRule = profit.profitMode === "ETH_WETH";
+  const actualGrossWei = profit.ethWethGrossWei;
+  const topEthWethGrossWei: string | null =
+    topSim.kind === "ok" && (useEthWethGrossRule || topSim.profitMode === "ETH_WETH")
+      ? topSim.grossWei.toString()
+      : null;
+
+  const isBlockscanAtTop = useEthWethGrossRule
+    ? topSim.kind === "ok" && topSim.grossWei > 0n && 10n * actualGrossWei <= 11n * topSim.grossWei
+    : topSim.kind === "ok" && topSim.touchedPools;
 
   let strategyKind: CompetitorStrategyKind = "BLOCKSCAN";
   let backrunSubkind: BackrunSubkind | null = null;
@@ -1576,9 +1725,7 @@ export async function triageCompetitorTx(input: {
   let prefixTxIndices: readonly number[] | null = null;
   let prefixMode: CausalPrefixMode = "none";
 
-  const topOk = await runEthSimWithIndices([], true);
-  simCache.set("F:", topOk);
-  if (topOk) {
+  if (isBlockscanAtTop) {
     strategyKind = "BLOCKSCAN";
     causalMethod = "top-of-block";
     prefixMode = "none";
@@ -1586,8 +1733,95 @@ export async function triageCompetitorTx(input: {
     strategyKind = "BACKRUN";
     prefixThroughIndex = txIndex > 0 ? txIndex - 1 : null;
 
-    let activeSlice: number[] | null = null;
-    let expandForSlice = false;
+    const topPositiveBaseline =
+      useEthWethGrossRule && topSim.kind === "ok" && topSim.grossWei > 0n ? topSim.grossWei : null;
+
+    const isTargetMet = (sim: SimProbeOutcome): boolean => {
+      if (sim.kind !== "ok") return false;
+      if (!useEthWethGrossRule) return sim.touchedPools;
+      if (topPositiveBaseline !== null) {
+        return 10n * sim.grossWei > 11n * topPositiveBaseline;
+      }
+      if (actualGrossWei > 0n) {
+        return sim.grossWei > 0n && sim.touchedPools;
+      }
+      return sim.touchedPools;
+    };
+
+    const isBeforeNotMet = (sim: SimProbeOutcome): boolean => {
+      if (sim.kind === "invalid") return false;
+      if (sim.kind === "reverted") return true;
+      if (!useEthWethGrossRule) return !sim.touchedPools;
+      if (topPositiveBaseline !== null) {
+        return 10n * sim.grossWei <= 11n * topPositiveBaseline;
+      }
+      if (actualGrossWei > 0n || topSim.kind === "ok") {
+        return sim.grossWei <= 0n;
+      }
+      return false;
+    };
+
+    const isThirdPartyIdx = (idx: number): boolean => {
+      const r = receipts[idx];
+      if (!r || parseSimCallStatus(r.status ?? "0x1") !== 1) return false;
+      const rFrom = String(r.from ?? "").toLowerCase();
+      const rTo = String(r.to ?? "").toLowerCase();
+      return !actors.has(rFrom) && (rTo === "" || !actors.has(rTo));
+    };
+
+    let activeSelfBundleOnly = false;
+    let resolvedInClosure = false;
+    let fallbackVerifiedSlice: { readonly slice: readonly number[]; readonly mode: CausalPrefixMode } | null = null;
+
+    const tryAttributeInClosureSlice = async (
+      slice: readonly number[],
+      expand: boolean,
+      mode: "sparse-edge-touch" | "sparse-transitive",
+    ): Promise<boolean> => {
+      if (slice.length === 0) return false;
+      const sliceSim = await runEthSimWithIndices(slice, true);
+      if (!isTargetMet(sliceSim)) return false;
+      const frozenSlice = Object.freeze([...slice]);
+      if (!fallbackVerifiedSlice) {
+        fallbackVerifiedSlice = { slice: frozenSlice, mode };
+      }
+      const thirdPartyInSlice = slice.filter(isThirdPartyIdx);
+      if (thirdPartyInSlice.length === 0) {
+        prefixTxIndices = frozenSlice;
+        prefixMode = mode;
+        causalMethod = "resource-overlap-critical";
+        activeSelfBundleOnly = true;
+        return true;
+      }
+      for (let k = 0; k < thirdPartyInSlice.length; k++) {
+        const vCand = thirdPartyInSlice[k]!;
+        const atIndices = buildCausalPredecessorClosure({
+          transactions: block.transactions,
+          receipts,
+          throughIdx: vCand,
+          targetPools,
+          targetScopedPoolIds,
+          expandTransitivePools: expand,
+        });
+        if (!atIndices.includes(vCand)) continue;
+        const beforeIndices = atIndices.slice(0, -1);
+        let beforeSim =
+          beforeIndices.length === 0 ? topSim : await runEthSimWithIndices(beforeIndices, true);
+        let atSim = await runEthSimWithIndices(atIndices, true);
+        if (beforeSim.kind === "invalid" || atSim.kind === "invalid") {
+          beforeSim = vCand === 0 ? topSim : await simWithFullPrefix(vCand - 1);
+          atSim = await simWithFullPrefix(vCand);
+        }
+        if (isBeforeNotMet(beforeSim) && isTargetMet(atSim)) {
+          victimTxIndex = vCand;
+          causalMethod = "resource-overlap-critical";
+          prefixTxIndices = frozenSlice;
+          prefixMode = mode;
+          return true;
+        }
+      }
+      return false;
+    };
 
     if (txIndex > 0 && (targetPools.size > 0 || targetScopedPoolIds.size > 0)) {
       const tier1 = buildCausalPredecessorClosure({
@@ -1598,11 +1832,8 @@ export async function triageCompetitorTx(input: {
         targetScopedPoolIds,
         expandTransitivePools: false,
       });
-      if (tier1.length > 0 && (await runEthSimWithIndices(tier1, true))) {
-        activeSlice = tier1;
-        prefixMode = "sparse-edge-touch";
-        expandForSlice = false;
-      } else {
+      resolvedInClosure = await tryAttributeInClosureSlice(tier1, false, "sparse-edge-touch");
+      if (!resolvedInClosure) {
         const tier2 = buildCausalPredecessorClosure({
           transactions: block.transactions,
           receipts,
@@ -1611,60 +1842,14 @@ export async function triageCompetitorTx(input: {
           targetScopedPoolIds,
           expandTransitivePools: true,
         });
-        if (tier2.length > tier1.length && (await runEthSimWithIndices(tier2, true))) {
-          activeSlice = tier2;
-          prefixMode = "sparse-transitive";
-          expandForSlice = true;
+        if (tier2.length > tier1.length) {
+          resolvedInClosure = await tryAttributeInClosureSlice(tier2, true, "sparse-transitive");
         }
       }
     }
 
-    let activeSelfBundleOnly = false;
-    if (activeSlice) {
-      prefixTxIndices = Object.freeze(activeSlice);
-      const thirdPartyInSlice = activeSlice.filter((idx) => {
-        const r = receipts[idx];
-        if (!r || Number(BigInt(r.status ?? "0x0")) !== 1) return false;
-        const rFrom = String(r.from ?? "").toLowerCase();
-        const rTo = String(r.to ?? "").toLowerCase();
-        return !actors.has(rFrom) && (rTo === "" || !actors.has(rTo));
-      });
-      for (let k = thirdPartyInSlice.length - 1; k >= 0; k--) {
-        const vCand = thirdPartyInSlice[k]!;
-        const beforeIndices = buildCausalPredecessorClosure({
-          transactions: block.transactions,
-          receipts,
-          throughIdx: vCand - 1,
-          targetPools,
-          targetScopedPoolIds,
-          expandTransitivePools: expandForSlice,
-        });
-        const atIndices = buildCausalPredecessorClosure({
-          transactions: block.transactions,
-          receipts,
-          throughIdx: vCand,
-          targetPools,
-          targetScopedPoolIds,
-          expandTransitivePools: expandForSlice,
-        });
-        const beforeOk = beforeIndices.length === 0 ? topOk : await runEthSimWithIndices(beforeIndices, true);
-        const atOk = await runEthSimWithIndices(atIndices, true);
-        if (!beforeOk && atOk) {
-          victimTxIndex = vCand;
-          causalMethod = "resource-overlap-critical";
-          break;
-        }
-      }
-      if (victimTxIndex === null) {
-        if (thirdPartyInSlice.length === 0) {
-          causalMethod = "resource-overlap-critical";
-          activeSelfBundleOnly = true;
-        } else {
-          causalMethod = "unresolved";
-        }
-      }
-    } else if (txIndex > 0) {
-      // Tier 3a: O(1) prestateTracer / trace_block write-read intersection (catches silent 0-log PropAMM / oracle updates in 1 trace + 1 light eth_simulateV1!).
+    if (!resolvedInClosure && txIndex > 0) {
+      // Tier 3a: O(1) prestateTracer / trace_block write-read intersection (catches silent 0-log PropAMM / oracle updates).
       let prestateResolved = false;
       const prestateSlice = await resolvePrestateCausalSlice({
         rpcUrl: input.rpcUrl,
@@ -1678,58 +1863,90 @@ export async function triageCompetitorTx(input: {
         blockMiner,
         actors,
       });
-      if (prestateSlice && prestateSlice.length > 0 && (await runEthSimWithIndices(prestateSlice, false))) {
-        prestateResolved = true;
-        prefixMode = "sparse-transitive";
-        prefixTxIndices = Object.freeze(prestateSlice);
-        const thirdPartyInPrestate = prestateSlice.filter((idx) => {
-          const r = receipts[idx];
-          if (!r || Number(BigInt(r.status ?? "0x0")) !== 1) return false;
-          const rFrom = String(r.from ?? "").toLowerCase();
-          const rTo = String(r.to ?? "").toLowerCase();
-          return !actors.has(rFrom) && (rTo === "" || !actors.has(rTo));
-        });
-        for (let k = thirdPartyInPrestate.length - 1; k >= 0; k--) {
-          const vCand = thirdPartyInPrestate[k]!;
-          const withoutCand = prestateSlice.filter((idx) => idx < vCand);
-          const beforeOk = withoutCand.length === 0 ? topOk : await runEthSimWithIndices(withoutCand, false);
-          if (!beforeOk) {
-            victimTxIndex = vCand;
-            causalMethod = "prestate-write-intersection";
-            break;
-          }
+      if (
+        prestateSlice &&
+        prestateSlice.length > 0 &&
+        isTargetMet(await runEthSimWithIndices(prestateSlice, false))
+      ) {
+        const frozenPrestate = Object.freeze([...prestateSlice]);
+        if (!fallbackVerifiedSlice) {
+          fallbackVerifiedSlice = { slice: frozenPrestate, mode: "sparse-transitive" };
         }
-        if (victimTxIndex === null) {
-          if (thirdPartyInPrestate.length === 0) {
-            causalMethod = "prestate-write-intersection";
-            activeSelfBundleOnly = true;
-          } else {
-            victimTxIndex = thirdPartyInPrestate[thirdPartyInPrestate.length - 1]!;
-            causalMethod = "prestate-write-intersection";
+        const thirdPartyInPrestate = prestateSlice.filter(isThirdPartyIdx);
+        if (thirdPartyInPrestate.length === 0) {
+          prefixMode = "sparse-transitive";
+          prefixTxIndices = frozenPrestate;
+          causalMethod = "prestate-write-intersection";
+          activeSelfBundleOnly = true;
+          prestateResolved = true;
+        } else {
+          for (let k = 0; k < thirdPartyInPrestate.length; k++) {
+            const vCand = thirdPartyInPrestate[k]!;
+            const withoutCand = prestateSlice.filter((idx) => idx < vCand);
+            const withCand = prestateSlice.filter((idx) => idx <= vCand);
+            let beforeSim =
+              withoutCand.length === 0 ? topSim : await runEthSimWithIndices(withoutCand, false);
+            let atSim = await runEthSimWithIndices(withCand, false);
+            if (beforeSim.kind === "invalid" || atSim.kind === "invalid") {
+              beforeSim = vCand === 0 ? topSim : await simWithFullPrefix(vCand - 1);
+              atSim = await simWithFullPrefix(vCand);
+            }
+            if (isBeforeNotMet(beforeSim) && isTargetMet(atSim)) {
+              victimTxIndex = vCand;
+              causalMethod = "prestate-write-intersection";
+              prefixMode = "sparse-transitive";
+              prefixTxIndices = frozenPrestate;
+              prestateResolved = true;
+              break;
+            }
           }
         }
       }
 
       if (!prestateResolved) {
-        // Tier 3b fallback: full-prefix eth_simulateV1 binary search when trace RPC is unavailable.
-        prefixMode = "full-prefix-fallback";
-        prefixTxIndices = null;
-        const fullPrefixOk = await simWithFullPrefix(txIndex - 1);
-        if (fullPrefixOk) {
+        // Tier 3b fallback: full-prefix eth_simulateV1 search when sparse/trace RPC cannot prove attribution.
+        const fullPrefixSim = await simWithFullPrefix(txIndex - 1);
+        if (isTargetMet(fullPrefixSim)) {
           let lo = 0;
           let hi = txIndex - 1;
+          let invalidMid = false;
           while (lo < hi) {
             const mid = (lo + hi) >> 1;
-            if (await simWithFullPrefix(mid)) hi = mid;
+            const midSim = await simWithFullPrefix(mid);
+            if (midSim.kind === "invalid") {
+              invalidMid = true;
+              break;
+            }
+            if (isTargetMet(midSim)) hi = mid;
             else lo = mid + 1;
           }
-          victimTxIndex = lo;
-          causalMethod = "prefix-binary-search";
-        } else {
+          if (!invalidMid) {
+            const beforeLo = lo === 0 ? topSim : await simWithFullPrefix(lo - 1);
+            const atLo = await simWithFullPrefix(lo);
+            if (isBeforeNotMet(beforeLo) && isTargetMet(atLo)) {
+              prefixMode = "full-prefix-fallback";
+              prefixTxIndices = null;
+              causalMethod = "prefix-binary-search";
+              if (isThirdPartyIdx(lo)) {
+                victimTxIndex = lo;
+              } else {
+                activeSelfBundleOnly = true;
+              }
+            }
+          }
+        }
+        if (victimTxIndex === null && !activeSelfBundleOnly) {
           causalMethod = "unresolved";
+          if (fallbackVerifiedSlice) {
+            prefixMode = fallbackVerifiedSlice.mode;
+            prefixTxIndices = fallbackVerifiedSlice.slice;
+          } else {
+            prefixMode = "full-prefix-fallback";
+            prefixTxIndices = null;
+          }
         }
       }
-    } else {
+    } else if (!resolvedInClosure) {
       causalMethod = "unresolved";
     }
 
@@ -1739,11 +1956,7 @@ export async function triageCompetitorTx(input: {
       victimTxHash = rawVictimHash && rawVictimHash !== txHashLower ? rawVictimHash : null;
       const rawVictimTo = typeof victimTxObj?.to === "string" ? victimTxObj.to.toLowerCase() : "";
       victimTxTo =
-        victimTxHash && /^0x[0-9a-f]{40}$/.test(rawVictimTo) && rawVictimTo !== txTo?.toLowerCase()
-          ? rawVictimTo
-          : victimTxHash && /^0x[0-9a-f]{40}$/.test(rawVictimTo) && rawVictimTo === txTo?.toLowerCase() && !actors.has(rawVictimTo)
-            ? rawVictimTo
-            : null;
+        victimTxHash && /^0x[0-9a-f]{40}$/.test(rawVictimTo) ? rawVictimTo : null;
       let hasPriorSelfBundleLeg = false;
       for (let i = victimTxIndex + 1; i < txIndex; i++) {
         const r = receipts[i];
@@ -1787,6 +2000,7 @@ export async function triageCompetitorTx(input: {
     prefixTxIndices,
     prefixMode,
     ethWethGrossWei: profit.ethWethGrossWei.toString(),
+    topEthWethGrossWei,
     coinbaseInternalBribeWei: profit.coinbaseInternalBribeWei.toString(),
     gasUsed: gasUsed.toString(),
     baseFeeCostWei: baseFeeCostWei.toString(),

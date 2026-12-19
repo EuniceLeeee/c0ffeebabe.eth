@@ -48,7 +48,7 @@ export interface ReplayOrderflowTriageLegLike {
 }
 
 export interface ReplayOrderflowTriageInput {
-  readonly strategyKind: "EXCLUDED" | "BLOCKSCAN" | "BACKRUN";
+  readonly strategyKind: "EXCLUDED" | "BLOCKSCAN" | "BACKRUN" | "UNKNOWN";
   readonly blockNumber: number;
   readonly replayTargetBlock: number | null;
   readonly victimTxHash: string | null;
@@ -463,6 +463,7 @@ export function evaluateReplayOrderflowEvidence(input: {
     return null;
   }
   if (rec?.strategyKind === "EXCLUDED") return null;
+  if (rec?.strategyKind === "UNKNOWN" && !input.victimHashOverride) return null;
   const targetBlk = input.targetBlockOverride ?? rec?.replayTargetBlock ?? rec?.blockNumber ?? null;
   if (targetBlk === null) return null;
 

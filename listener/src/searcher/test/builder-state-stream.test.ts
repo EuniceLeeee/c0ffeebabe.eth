@@ -1395,6 +1395,7 @@ test("parseBackrunTriggerConfig & parseBuilderStateStreamTriggerEnv: all valid c
     publicMempool: false,
     builderStateStream: false,
     servo: false,
+    mevShare: false,
   });
   assert.deepEqual(parseBackrunTriggerConfig("builder-state-stream"), {
     mode: "builder-state-stream",
@@ -1402,6 +1403,7 @@ test("parseBackrunTriggerConfig & parseBuilderStateStreamTriggerEnv: all valid c
     publicMempool: false,
     builderStateStream: true,
     servo: false,
+    mevShare: false,
   });
   assert.deepEqual(parseBackrunTriggerConfig("builder-state-stream,mev-blocker"), {
     mode: "mev-blocker,builder-state-stream",
@@ -1409,6 +1411,7 @@ test("parseBackrunTriggerConfig & parseBuilderStateStreamTriggerEnv: all valid c
     publicMempool: false,
     builderStateStream: true,
     servo: false,
+    mevShare: false,
   });
   assert.deepEqual(parseBackrunTriggerConfig("public-mempool,builder-state-stream,mev-blocker"), {
     mode: "mev-blocker,public-mempool,builder-state-stream",
@@ -1416,6 +1419,7 @@ test("parseBackrunTriggerConfig & parseBuilderStateStreamTriggerEnv: all valid c
     publicMempool: true,
     builderStateStream: true,
     servo: false,
+    mevShare: false,
   });
   assert.deepEqual(parseBackrunTriggerConfig("servo,public-mempool,builder-state-stream,mev-blocker"), {
     mode: "mev-blocker,public-mempool,builder-state-stream,servo",
@@ -1423,6 +1427,7 @@ test("parseBackrunTriggerConfig & parseBuilderStateStreamTriggerEnv: all valid c
     publicMempool: true,
     builderStateStream: true,
     servo: true,
+    mevShare: false,
   });
   assert.throws(() => parseBackrunTriggerConfig("builder-state-stream,builder-state-stream"), /duplicate/);
   assert.throws(() => parseBackrunTriggerConfig("ofa"), /SEARCHER_BACKRUN_TRIGGER/);
@@ -5455,4 +5460,107 @@ test("LiveStateStreamFrameRecorder -> parseRecordedLiveStateStreamFramesJsonl ->
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("LatestWinsStateStreamRunner: preemptMicroBurstMs aborts incomplete early burst frame once without livelocking and preempts on targetBlock advance", async () => {
+  let clock = 1_797_602_377_000;
+  let headRef: BackrunBlockHeader = { ...SAMPLE_HEAD, number: 500 };
+  const startedSeqs: number[] = [];
+  const abortedSeqs: number[] = [];
+  const completedSeqs: number[] = [];
+  const signals = new Map<number, AbortSignal>();
+  const resolvers = new Map<number, () => void>();
+
+  const runner = new LatestWinsStateStreamRunner({
+    victimRuntime: {
+      currentHead: () => headRef,
+      graph: {
+        get currentSourceBlock() {
+          return headRef.number;
+        },
+        quotedEdgeCount: 100,
+        standbyEdgeCount: 0,
+      },
+      resolveStateStreamEdges: () => ({
+        pricedEdgeIds: ["edge-burst"],
+        stateDiffEdgeIds: [],
+        skippedBlockMismatch: false,
+      }),
+      evaluateStateOverride: async (input) => {
+        startedSeqs.push(input.snapshotSeq);
+        if (input.signal) signals.set(input.snapshotSeq, input.signal);
+        await new Promise<void>((resolve) => {
+          resolvers.set(input.snapshotSeq, resolve);
+          input.signal?.addEventListener("abort", () => {
+            abortedSeqs.push(input.snapshotSeq);
+            resolve();
+          }, { once: true });
+        });
+        if (!input.signal?.aborted) {
+          completedSeqs.push(input.snapshotSeq);
+        }
+        return {
+          victimTxHash: ethers.id(`burst:${input.snapshotSeq}`),
+          outcome: input.signal?.aborted ? ("deadline_or_aborted" as const) : ("no_overlay_cycles" as const),
+          targetBlock: input.head.number + 1,
+          timingsMs: { total: 10 },
+        };
+      },
+    },
+    evalTimeoutMs: 280,
+    maxProbeEdges: 60,
+    preemptMicroBurstMs: 25,
+    nowMs: () => clock,
+    onWave: async () => {},
+  });
+
+  const mkBurstSnap = (seq: number, targetBlock: number): BuilderStateStreamSnapshot => ({
+    streamName: "titan-eu",
+    wsUrl: DEFAULT_TITAN_EU_STATE_STREAM_URL,
+    connectionEpoch: 1,
+    seq,
+    targetBlock,
+    targetSlot: 1000,
+    hasTrustedMetadata: true,
+    receivedAtMs: clock,
+    earliestExpiresAtMs: clock + 1500,
+    activeVenueCount: 1,
+    venues: [],
+    pricedAddresses: [POOL_TEMPEST],
+    stateDiffAddresses: [],
+    withdrawnAddresses: [],
+    conflictingAddresses: [],
+    mergedStateDiff: {},
+    stateDiffDigest: `dig-${seq}`,
+    slotCount: 1,
+  });
+
+  // seq=1 starts at T+0ms; seq=2 arrives at T+2ms (within 25ms burst window) -> preempts seq=1!
+  runner.enqueue(mkBurstSnap(1, 501));
+  await new Promise((r) => setTimeout(r, 5));
+  clock += 2;
+  runner.enqueue(mkBurstSnap(2, 501));
+  await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(abortedSeqs, [1], "early incomplete burst frame seq=1 must be preempted immediately");
+  assert.equal(runner.preemptedInFlight, 1);
+
+  // seq=3 arrives 3ms after seq=2 started -> consecutiveBurstPreemptions cap (1) prevents livelock!
+  clock += 3;
+  runner.enqueue(mkBurstSnap(3, 501));
+  await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(abortedSeqs, [1], "seq=2 must NOT be preempted so continuous micro-bursts never livelock");
+  resolvers.get(2)?.();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(completedSeqs, [2]);
+
+  // Once seq=2 completes normally, seq=3 drains; advancing targetBlock to 502 preempts seq=3 immediately!
+  assert.equal(startedSeqs.includes(3), true);
+  clock += 40;
+  headRef = { ...SAMPLE_HEAD, number: 501 };
+  runner.enqueue(mkBurstSnap(4, 502));
+  await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(abortedSeqs, [1, 3], "next-block snapshot must immediately preempt stale-block in-flight frame");
+  resolvers.get(4)?.();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(completedSeqs, [2, 4]);
 });

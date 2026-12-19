@@ -1,0 +1,36 @@
+{
+  "format": "selector-program/v1",
+  "id": "peapods-debond",
+  "route": {
+    "id": "debond",
+    "protocolAction": "redeem"
+  },
+  "directOutput": false,
+  "callerOnlyError": "Peapods debond transfers underlying only to msg.sender",
+  "protectedAddresses": [
+    "$target",
+    "$route.tokenIn",
+    "$route.tokenOut"
+  ],
+  "debitEquals": {
+    "runtime": "amountIn"
+  },
+  "unchangedExternalTokens": true,
+  "unchangedNative": true,
+  "steps": [
+    {
+      "id": "debond",
+      "call": {
+        "target": "$target",
+        "signature": "function debond(uint256, address[], uint8[])",
+        "args": [
+          {
+            "runtime": "amountIn"
+          },
+          [],
+          []
+        ]
+      }
+    }
+  ]
+}

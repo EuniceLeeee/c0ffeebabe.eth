@@ -390,9 +390,9 @@ test('Gate 4: verifyMacToCloudCliContract enforces Mac <-> Cloud CLI parity and 
   );
   assert(freshServo.remoteArgs.includes('--fresh-prices'));
   assert(freshServo.remoteArgs.includes('--orderflow-sources'));
-  assert(freshServo.remoteArgs.includes('servo'));
+  assert(freshServo.remoteArgs.includes('mev-share,servo'));
 
-  // Backrun with enableServo=false emits --no-servo on Mac client
+  // Backrun with enableServo=false emits --no-servo --no-mev-share on Mac client
   const backrunNoServo = verifyMacToCloudCliContract({
     macClientMod,
     launcherMod,
@@ -405,7 +405,7 @@ test('Gate 4: verifyMacToCloudCliContract enforces Mac <-> Cloud CLI parity and 
   });
   assert.equal(
     backrunNoServo.macCommand,
-    'cd /Users/eunice/src/MEV && node scripts/cloud-live.mjs --broadcast --strategy backrun --blocks 100 --no-servo',
+    'cd /Users/eunice/src/MEV && node scripts/cloud-live.mjs --broadcast --strategy backrun --blocks 100 --no-servo --no-mev-share',
   );
   assert(!backrunNoServo.remoteArgs.includes('--orderflow-sources'));
 

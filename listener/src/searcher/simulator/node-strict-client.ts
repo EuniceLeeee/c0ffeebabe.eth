@@ -189,6 +189,8 @@ export class NodeStrictClient {
     batchTopLevelV1?: boolean;
     /** Optional process-wide immutable cache shared across live block passes. */
     sharedCache?: NodeStrictSharedCache;
+    /** Optional in-process JSON-RPC transport (used by Rule 4.3 & offline fixtures). */
+    rpcSend?: (method: string, params: readonly unknown[], signal?: AbortSignal) => Promise<unknown>;
   }) {
     if (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1) throw new Error("invalid node simulation timeout");
     if (options.simulationMethod !== undefined && !["debug_traceCall", "eth_simulateV1"].includes(options.simulationMethod))
@@ -759,6 +761,41 @@ export class NodeStrictClient {
           const initialParams = method === "eth_createAccessList" && this.accessListZeroGasPriceRejected
             ? (stripZeroGasPrice() ?? [...params])
             : [...params];
+          if (this.options.rpcSend) {
+            const callCustom = async (callParams: readonly unknown[]): Promise<any> => {
+              try {
+                return await this.options.rpcSend!(method, callParams, signal);
+              } catch (err) {
+                const e = err as { code?: unknown; message?: unknown; data?: unknown };
+                if (
+                  method === "eth_call" &&
+                  (e?.code === 3 || (e?.code === -32000 && /^execution reverted/i.test(String(e?.message ?? "")))) &&
+                  typeof e?.data === "string" &&
+                  /^0x(?:[a-f0-9]{2})*$/i.test(e.data)
+                ) {
+                  throw new NodeCallRevert(e.data);
+                }
+                throw err;
+              }
+            };
+            try {
+              return await callCustom(initialParams);
+            } catch (err) {
+              const e = err as { code?: unknown; message?: unknown };
+              if (
+                method === "eth_createAccessList" &&
+                e?.code === -32000 &&
+                /gasPrice must be non-zero/i.test(String(e?.message ?? ""))
+              ) {
+                const stripped = stripZeroGasPrice();
+                if (stripped) {
+                  this.accessListZeroGasPriceRejected = true;
+                  return await callCustom(stripped);
+                }
+              }
+              throw err;
+            }
+          }
           let response = await postJsonRpc(url, { jsonrpc: "2.0", id: 1, method, params: initialParams } as never, signal);
           signal.throwIfAborted();
           let b: any = response.body;

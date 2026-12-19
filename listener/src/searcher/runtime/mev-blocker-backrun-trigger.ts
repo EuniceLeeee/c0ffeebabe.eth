@@ -1,11 +1,12 @@
 import { backrunMinimumNet } from "../execution/execution-core.js";
 import { join } from "node:path";
 import { ethers } from "ethers";
-import {
-  assertPendingBoundedLiveSession,
-  captureBoundedLiveSession,
-} from "../../shared/bounded-live-session.js";
 import { resolveProfitMode } from "../../shared/profit-mode.js";
+import {
+  activateOrderflowListeners,
+  assertStartupBoundedLivePermit,
+  prepareSynchronizedVictimRuntime,
+} from "./orderflow-listener-lifecycle.js";
 import { MevBlockerExecutor } from "../execution/mev-blocker-channel.js";
 import { MevBlockerWsCollector } from "../orderflow/mev-blocker-source.js";
 import {
@@ -50,6 +51,7 @@ export interface StateStreamConnectionFlags {
 
 export interface MevBlockerBackrunTrigger {
   readonly victimRuntime: BackrunVictimRuntime;
+  readonly isConnected?: () => boolean;
   readonly getStateStreamConnectionFlags?: () => StateStreamConnectionFlags;
   metrics(): Record<string, unknown>;
   stop(): Promise<void>;
@@ -75,6 +77,8 @@ export async function startMevBlockerBackrunTrigger(input: {
   readonly sharedOrderflowJournal?: ObservedOrderflowJournal;
   /** Optional companion builder state-stream connectivity reader for unified head_observed flags. */
   readonly getStateStreamConnectionFlags?: () => StateStreamConnectionFlags | undefined;
+  readonly signal?: AbortSignal;
+  readonly skipStartupSync?: boolean;
 }): Promise<MevBlockerBackrunTrigger> {
   const { env } = input;
   const apiKey = env.MEV_BLOCKER_KEY?.trim();
@@ -144,6 +148,7 @@ export async function startMevBlockerBackrunTrigger(input: {
   const executor = new MevBlockerExecutor({
     transport: {
       endpointUrl: collector.wsUrl,
+      isConnected: () => collector.isConnected(),
       sendBundleOverWs: (p) => collector.sendBundleOverWs(p),
       cancelBundleOverWs: (u) => collector.cancelBundleOverWs(u),
     },
@@ -180,34 +185,61 @@ export async function startMevBlockerBackrunTrigger(input: {
   });
 
   const ownsVictimRuntime = !input.ensureBackrunRuntime;
-  victimRuntime = input.ensureBackrunRuntime
-    ? await input.ensureBackrunRuntime({
-        provider: input.provider,
-        rpcUrl: input.rpcUrl,
-        executorAddress: input.executorAddress,
-        ownerAddress,
-        dryRun: input.dryRun,
-        collector,
-        minNetProfitWei,
-        onWaveReady: async (wave) => {
-          await executor.submitEvaluatedWave(wave);
-        },
-        log,
-      })
-    : await createBackrunVictimRuntime({
-        runtime: input.runtime,
-        provider: input.provider,
-        rpcUrl: input.rpcUrl,
-        executorAddress: input.executorAddress,
-        ownerAddress,
-        dryRun: input.dryRun,
-        collector,
-        minNetProfitWei,
-        onWaveReady: async (wave) => {
-          await executor.submitEvaluatedWave(wave);
-        },
-        log,
-      });
+  let initialHead;
+  try {
+    const synced = await prepareSynchronizedVictimRuntime({
+      runtime: input.runtime,
+      signal: input.signal,
+      skipStartupSync: input.skipStartupSync,
+      createVictimRuntime: () =>
+        input.ensureBackrunRuntime
+          ? input.ensureBackrunRuntime({
+              provider: input.provider,
+              rpcUrl: input.rpcUrl,
+              executorAddress: input.executorAddress,
+              ownerAddress,
+              dryRun: input.dryRun,
+              collector,
+              minNetProfitWei,
+              onWaveReady: async (wave) => {
+                await executor.enqueueEvaluatedWave(wave);
+              },
+              log,
+            })
+          : createBackrunVictimRuntime({
+              runtime: input.runtime,
+              provider: input.provider,
+              rpcUrl: input.rpcUrl,
+              executorAddress: input.executorAddress,
+              ownerAddress,
+              dryRun: input.dryRun,
+              collector,
+              minNetProfitWei,
+              onWaveReady: async (wave) => {
+                await executor.enqueueEvaluatedWave(wave);
+              },
+              log,
+            }),
+    });
+    victimRuntime = synced.victimRuntime;
+    initialHead = synced.syncedHead;
+    assertStartupBoundedLivePermit({
+      effectiveDryRun: input.dryRun,
+      ownerAddress,
+      executorAddress: input.executorAddress,
+      targetBlock: initialHead.number + 1,
+      profitMode,
+      label: "backrun",
+    });
+  } catch (err) {
+    if (ownsOrderflowJournal) {
+      await orderflowJournal?.close().catch(() => {});
+    }
+    if (ownsVictimRuntime) {
+      await victimRuntime?.shutdown().catch(() => {});
+    }
+    throw err;
+  }
 
   const outcomeCounts = new Map<BackrunEvaluationOutcome, number>();
   const evalMs: number[] = [];
@@ -296,39 +328,6 @@ export async function startMevBlockerBackrunTrigger(input: {
   const statsTimer = setInterval(() => log(`metrics ${JSON.stringify(metrics())}`), 15_000);
   statsTimer.unref?.();
 
-  const initialHead = await victimRuntime.ready();
-  if (!input.dryRun) {
-    // Fail-closed at startup if permit.json is missing, expired, wrong mode, or identity-mismatched.
-    // Under bounded-live-launcher, permit.json starts in status='pending' until the first steady-state
-    // post-warm head arms it; MevBlockerExecutor still requires status='active' for every live bundle.
-    try {
-      const startupSession = captureBoundedLiveSession({
-        wallet: ownerAddress,
-        executor: input.executorAddress,
-        chainId: 1,
-        targetBlock: initialHead.number + 1,
-        mode: "backrun",
-        profitMode,
-      });
-      if (!startupSession) {
-        throw new Error("live backrun submission requires an active BoundedLiveSession permit");
-      }
-      startupSession.assertActive();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === "bounded-live:inactive") {
-        assertPendingBoundedLiveSession({
-          wallet: ownerAddress,
-          executor: input.executorAddress,
-          profitMode,
-          mode: "backrun",
-        });
-      } else {
-        throw err;
-      }
-    }
-  }
-  await collector.start();
   const recordHeadForJournal = (blockNumber: number, blockHash: string): void => {
     const ssFlags = input.getStateStreamConnectionFlags?.();
     orderflowJournal?.recordHeadObserved({
@@ -345,35 +344,55 @@ export async function startMevBlockerBackrunTrigger(input: {
       },
     });
   };
-  const unsubscribeOrderflowHead = orderflowJournal
+  let unsubscribeOrderflowHead: (() => void) | undefined;
+  const cleanupLocalResources = async (): Promise<void> => {
+    stopped = true;
+    unsubscribeHeadResolved();
+    unsubscribeOrderflowHead?.();
+    clearInterval(headTimer);
+    clearInterval(statsTimer);
+    await executor.flushDeliveries().catch(() => {});
+    if (ownsOrderflowJournal) {
+      await orderflowJournal?.close().catch(() => {});
+    }
+    if (ownsVictimRuntime) {
+      await victimRuntime?.shutdown().catch(() => {});
+    }
+  };
+  const { stopListeners } = await activateOrderflowListeners({
+    listeners: [
+      {
+        id: "mev-blocker",
+        start: () => collector.start(),
+        stop: () => collector.stop(),
+        isConnected: () => collector.isConnected(),
+      },
+    ],
+    signal: input.signal,
+    isStopped: () => stopped,
+    recordCurrentHeadFlags: () => {
+      const cur = victimRuntime?.currentHead() ?? initialHead;
+      if (cur) recordHeadForJournal(cur.number, cur.hash);
+    },
+    onCleanupResources: cleanupLocalResources,
+  });
+  unsubscribeOrderflowHead = orderflowJournal
     ? input.runtime.onPricingPublished((snap) => {
         if (!snap.effectiveMids?.complete) return;
         recordHeadForJournal(snap.sourceBlock, snap.sourceBlockHash);
       })
     : undefined;
-  const currentAfterStart = victimRuntime.currentHead();
-  if (currentAfterStart) {
-    recordHeadForJournal(currentAfterStart.number, currentAfterStart.hash);
-  }
   log(`started mode=${input.dryRun ? "dry-run" : "live"} concurrency=${concurrency} head=${victimRuntime.currentHead()?.number}`);
 
   return {
     victimRuntime,
+    isConnected: () => collector.isConnected(),
     metrics,
     async stop() {
       if (stopped) return;
       stopped = true;
-      unsubscribeHeadResolved();
-      unsubscribeOrderflowHead?.();
-      clearInterval(headTimer);
-      clearInterval(statsTimer);
-      await collector.stop().catch(() => {});
-      if (ownsOrderflowJournal) {
-        await orderflowJournal?.close().catch(() => {});
-      }
-      if (ownsVictimRuntime) {
-        await victimRuntime?.shutdown().catch(() => {});
-      }
+      await stopListeners();
+      await cleanupLocalResources();
       log(`stopped final_metrics=${JSON.stringify(metrics())}`);
     },
   };

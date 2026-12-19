@@ -17,7 +17,7 @@ import {
   CLAIM_ACCEPTANCE_SCHEMA_VERSION as GUARD_CLAIM_ACCEPTANCE_SCHEMA_VERSION,
   computeIndependentProgramHash,
 } from "../protocol-acceptance-receipt.js";
-import type { ExternalContractLogFact } from "../parquet-edge-touch-bindings.js";
+import type { ExternalContractLogFact, ZeroLogLeafWriteFact } from "../parquet-edge-touch-bindings.js";
 import type { SqlExtraPoolTouch } from "../strict-production-runtime-session.js";
 import type { SelectorTxCensusEntry } from "../sql-incremental-window-cli.js";
 import type { EthSimulateV1PrefixCall } from "../simulator/eth-simulate-v1.js";
@@ -1547,8 +1547,10 @@ export interface RunClaimFourGateAcceptanceInput {
   readonly shareScaledTokens?: ReadonlySet<string>;
   readonly familySemanticDigest?: string;
   readonly rule43CacheFilePath?: string;
-  /** Shared Parquet external-contract log facts passed from unified acceptance (optional). */
+  /** Shared Parquet external-contract log & leaf-write facts passed from unified acceptance (optional). */
   readonly externalContractFacts?: ReadonlyMap<string, ExternalContractLogFact>;
+  readonly leafWriteFacts?: ReadonlyMap<string, ZeroLogLeafWriteFact>;
+  readonly parquetStoreUri?: string;
   readonly sourceStore?: WitnessSourceStore;
   readonly txIndexCache?: Map<string, number>;
   readonly lookupTxIndices?: (txHashes: readonly string[]) => Promise<ReadonlyMap<string, number>>;
@@ -1658,6 +1660,9 @@ export async function runClaimFourGateAcceptance(
     rpcUrl: input.rpcUrl,
     traceCall: input.traceCall,
     probeObservability: input.probeObservability,
+    ...(input.externalContractFacts ? { externalContractFacts: input.externalContractFacts } : {}),
+    ...(input.leafWriteFacts ? { leafWriteFacts: input.leafWriteFacts } : {}),
+    ...(input.parquetStoreUri ? { parquetStoreUri: input.parquetStoreUri } : {}),
     precomputedDependenciesByKey: input.precomputedDependenciesByKey,
   });
   const derivedShareScaled = new Set<string>(

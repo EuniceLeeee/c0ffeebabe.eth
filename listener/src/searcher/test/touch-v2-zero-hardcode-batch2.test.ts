@@ -244,6 +244,8 @@ test("Batch 2 C1: virtual family externalCallFilters & generic routeDecoders exe
 test("Batch 2 C2: Oracle RPC distinguishes EVM revert (graceful null) from transient HTTP/429/timeout (fail-closed, no cache poison)", async () => {
   assert.equal(isEvmExecutionRevertError(Object.assign(new Error("execution reverted"), { code: "CALL_EXCEPTION" })), true);
   assert.equal(isEvmExecutionRevertError(Object.assign(new Error("execution reverted"), { rpcCode: 3 })), true);
+  assert.equal(isEvmExecutionRevertError(Object.assign(new Error("EVM error: InvalidFEOpcode"), { rpcCode: -32003 })), true);
+  assert.equal(isEvmExecutionRevertError(new Error("EVM error: InvalidFEOpcode")), true);
   assert.equal(isEvmExecutionRevertError(new Error("oracle fact RPC HTTP 429")), false);
   assert.equal(isEvmExecutionRevertError(Object.assign(new Error("Too Many Requests"), { rpcCode: -32005 })), false);
   assert.equal(isEvmExecutionRevertError(new Error("header not found")), false);

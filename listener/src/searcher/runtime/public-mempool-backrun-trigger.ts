@@ -6,12 +6,14 @@ import { startPublicQuoteStream } from "./public-quote-stream.js";
 import { backrunMinimumNet } from "../execution/execution-core.js";
 import { dirname, join } from "node:path";
 import { ethers } from "ethers";
-import {
-  assertPendingBoundedLiveSession,
-  captureBoundedLiveSession,
-} from "../../shared/bounded-live-session.js";
 import type { BuilderEvidenceSink } from "../../shared/builder-observations.js";
 import { resolveProfitMode } from "../../shared/profit-mode.js";
+import {
+  activateOrderflowListeners,
+  assertStartupBoundedLivePermit,
+  prepareSynchronizedVictimRuntime,
+  type ManagedOrderflowListener,
+} from "./orderflow-listener-lifecycle.js";
 import {
   type BuilderEndpoint,
 } from "../../submitter.js";
@@ -32,8 +34,15 @@ import {
   resolveConfiguredBuilderEndpoints,
 } from "../execution/builder-bundle-channel.js";
 import { MevBlockerExecutor } from "../execution/mev-blocker-channel.js";
+import { MevShareExecutor } from "../execution/mev-share-channel.js";
 import { ServoExecutor } from "../execution/servo-channel.js";
 import { MevBlockerWsCollector } from "../orderflow/mev-blocker-source.js";
+import {
+  decodeMevShareLogsToStateDiff,
+  LiveMevShareFrameRecorder,
+  MevShareSseCollector,
+  type MevShareHintEvent,
+} from "../orderflow/mev-share-source.js";
 import { ServoWsCollector } from "../orderflow/servo-source.js";
 import {
   ObservedOrderflowJournal,
@@ -92,6 +101,7 @@ export interface BackrunTriggerConfig {
   readonly publicMempool: boolean;
   readonly builderStateStream: boolean;
   readonly servo: boolean;
+  readonly mevShare: boolean;
 }
 
 /**
@@ -107,6 +117,7 @@ export function parseBackrunTriggerConfig(raw: string | undefined): BackrunTrigg
       publicMempool: false,
       builderStateStream: false,
       servo: false,
+      mevShare: false,
     });
   }
   const tokens = raw
@@ -120,6 +131,7 @@ export function parseBackrunTriggerConfig(raw: string | undefined): BackrunTrigg
       publicMempool: false,
       builderStateStream: false,
       servo: false,
+      mevShare: false,
     });
   }
   const registry = getEffectiveOrderflowSourceRegistry();
@@ -141,6 +153,7 @@ export function parseBackrunTriggerConfig(raw: string | undefined): BackrunTrigg
   const publicMempool = seen.has("public-mempool");
   const builderStateStream = seen.has("builder-state-stream");
   const servo = seen.has("servo");
+  const mevShare = seen.has("mev-share");
   const ordered: string[] = [];
   for (const spec of registeredSpecs) {
     if (seen.has(spec.triggerToken) && !ordered.includes(spec.triggerToken)) {
@@ -154,6 +167,7 @@ export function parseBackrunTriggerConfig(raw: string | undefined): BackrunTrigg
     publicMempool,
     builderStateStream,
     servo,
+    mevShare,
   });
 }
 
@@ -318,13 +332,18 @@ export function parsePublicMempoolTriggerEnv(input: {
 export async function routeBackrunWaveBySource(input: {
   readonly tx: Omit<BackrunPendingTxEvent, "source"> & { readonly source: BackrunPendingTxEvent["source"] | (string & {}) };
   readonly wave: BackrunEvaluatedWave;
-  readonly mevBlockerExecutor?: Pick<MevBlockerExecutor, "submitEvaluatedWave">;
+  readonly mevBlockerExecutor?: Pick<MevBlockerExecutor, "submitEvaluatedWave"> &
+    Partial<Pick<MevBlockerExecutor, "enqueueEvaluatedWave">>;
   readonly servoExecutor?: Pick<ServoExecutor, "submitEvaluatedWave">;
+  readonly mevShareExecutor?: Pick<MevShareExecutor, "submitEvaluatedWave">;
   readonly builderExecutor?: Pick<BuilderBundleExecutor, "submitEvaluatedWave"> &
     Partial<Pick<BuilderBundleExecutor, "enqueueEvaluatedWave">>;
   readonly executors?: ReadonlyMap<
     string,
-    { readonly submitEvaluatedWave: (wave: BackrunEvaluatedWave, ...args: any[]) => Promise<unknown> }
+    {
+      readonly submitEvaluatedWave: (wave: BackrunEvaluatedWave, ...args: any[]) => Promise<unknown>;
+      readonly enqueueEvaluatedWave?: (wave: BackrunEvaluatedWave, ...args: any[]) => Promise<unknown>;
+    }
   >;
 }): Promise<void> {
   if (input.tx.source === "mev-blocker") {
@@ -332,7 +351,11 @@ export async function routeBackrunWaveBySource(input: {
     if (!mevExec) {
       throw new Error("MEV Blocker wave produced without MEV Blocker executor");
     }
-    await mevExec.submitEvaluatedWave(input.wave);
+    if (typeof mevExec.enqueueEvaluatedWave === "function") {
+      await mevExec.enqueueEvaluatedWave(input.wave);
+    } else {
+      await mevExec.submitEvaluatedWave(input.wave);
+    }
     return;
   }
   if (input.tx.source === "servo") {
@@ -341,6 +364,14 @@ export async function routeBackrunWaveBySource(input: {
       throw new Error("SERVO wave produced without SERVO executor");
     }
     await servoExec.submitEvaluatedWave(input.wave, input.tx.bundleTxHashes);
+    return;
+  }
+  if (input.tx.source === "mev-share") {
+    const msExec = input.mevShareExecutor ?? input.executors?.get("mev-share");
+    if (!msExec) {
+      throw new Error("MEV-Share wave produced without MEV-Share executor");
+    }
+    await msExec.submitEvaluatedWave(input.wave, input.tx.bundleTxHashes);
     return;
   }
   if (input.tx.source === "public-mempool") {
@@ -413,6 +444,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
   readonly evidence?: BuilderEvidenceSink;
   /** Optional shared unified ObservedOrderflowJournal injected by top-level runtime coordinator. */
   readonly sharedOrderflowJournal?: ObservedOrderflowJournal;
+  readonly signal?: AbortSignal;
 }): Promise<MevBlockerBackrunTrigger> {
   const { env } = input;
   const triggerConfig = parseBackrunTriggerConfig(env.SEARCHER_BACKRUN_TRIGGER);
@@ -443,13 +475,15 @@ export async function startPublicMempoolBackrunTrigger(input: {
           tok !== "mev-blocker" &&
           tok !== "public-mempool" &&
           tok !== "builder-state-stream" &&
-          tok !== "servo",
+          tok !== "servo" &&
+          tok !== "mev-share",
       );
   if (
     triggerConfig.builderStateStream &&
     !triggerConfig.mevBlocker &&
     !triggerConfig.publicMempool &&
     !triggerConfig.servo &&
+    !triggerConfig.mevShare &&
     !hasExtensionTriggers
   ) {
     const ssHandle = await startBuilderStateStreamTrigger({
@@ -469,16 +503,19 @@ export async function startPublicMempoolBackrunTrigger(input: {
       },
     };
   }
-  if (triggerConfig.mevBlocker && !triggerConfig.publicMempool && !triggerConfig.servo && !hasExtensionTriggers) {
+  if (triggerConfig.mevBlocker && !triggerConfig.publicMempool && !triggerConfig.servo && !triggerConfig.mevShare && !hasExtensionTriggers) {
     let stateStreamHandle: MevBlockerBackrunTrigger | undefined;
+    let failureSsFlags: ReturnType<NonNullable<MevBlockerBackrunTrigger["getStateStreamConnectionFlags"]>> | undefined;
     const mevHandle = await startMevBlockerBackrunTrigger({
       ...input,
       sharedOrderflowJournal: orderflowJournal,
-      getStateStreamConnectionFlags: () => stateStreamHandle?.getStateStreamConnectionFlags?.(),
+      getStateStreamConnectionFlags: () =>
+        stateStreamHandle?.getStateStreamConnectionFlags?.() ?? failureSsFlags,
     });
     if (!triggerConfig.builderStateStream) {
       return {
         victimRuntime: mevHandle.victimRuntime,
+        isConnected: mevHandle.isConnected,
         metrics: () => mevHandle.metrics(),
         async stop() {
           await mevHandle.stop().catch(() => {});
@@ -488,21 +525,16 @@ export async function startPublicMempoolBackrunTrigger(input: {
         },
       };
     }
-    stateStreamHandle = await startBuilderStateStreamTrigger({
-      ...input,
-      sharedVictimRuntime: mevHandle.victimRuntime,
-      sharedOrderflowJournal: orderflowJournal,
-      recordHeadInOrderflowJournal: false,
-    });
-    const currentHeadAfterSs = mevHandle.victimRuntime.currentHead();
-    if (currentHeadAfterSs && orderflowJournal) {
-      const ssFlags = stateStreamHandle.getStateStreamConnectionFlags?.();
+    const recordMevAndSsFlags = (): void => {
+      const currentHead = mevHandle.victimRuntime.currentHead();
+      if (!currentHead || !orderflowJournal) return;
+      const ssFlags = stateStreamHandle?.getStateStreamConnectionFlags?.() ?? failureSsFlags;
       const mevSpan2 = env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN !== "1";
       orderflowJournal.recordHeadObserved({
-        headBlock: currentHeadAfterSs.number,
-        blockHash: currentHeadAfterSs.hash,
+        headBlock: currentHead.number,
+        blockHash: currentHead.hash,
         flags: {
-          mevBlockerConnected: true,
+          mevBlockerConnected: mevHandle.isConnected?.() ?? false,
           publicMempoolConnected: false,
           publicMempoolSpan2: false,
           mevBlockerSpan2: mevSpan2,
@@ -511,17 +543,42 @@ export async function startPublicMempoolBackrunTrigger(input: {
           stateStreamOtherConnected: ssFlags?.otherConnected ?? false,
         },
       });
+    };
+    try {
+      stateStreamHandle = await startBuilderStateStreamTrigger({
+        ...input,
+        sharedVictimRuntime: mevHandle.victimRuntime,
+        sharedOrderflowJournal: orderflowJournal,
+        recordHeadInOrderflowJournal: false,
+        skipStartupSync: true,
+        onBeforeFailureCleanup: (flags) => {
+          failureSsFlags = flags;
+        },
+      });
+    } catch (err) {
+      try {
+        recordMevAndSsFlags();
+      } catch {
+        // Ignore journal failure during startup teardown.
+      }
+      await mevHandle.stop().catch(() => {});
+      if (ownsOrderflowJournal) {
+        await orderflowJournal?.close().catch(() => {});
+      }
+      throw err;
     }
+    recordMevAndSsFlags();
     return {
       victimRuntime: mevHandle.victimRuntime,
+      isConnected: mevHandle.isConnected,
       getStateStreamConnectionFlags: stateStreamHandle.getStateStreamConnectionFlags,
       metrics: () => ({
         ...mevHandle.metrics(),
         mode: triggerConfig.mode,
-        builderStateStream: stateStreamHandle.metrics(),
+        builderStateStream: stateStreamHandle!.metrics(),
       }),
       async stop() {
-        await stateStreamHandle.stop().catch(() => {});
+        await stateStreamHandle?.stop().catch(() => {});
         await mevHandle.stop().catch(() => {});
         if (ownsOrderflowJournal) {
           await orderflowJournal?.close().catch(() => {});
@@ -626,6 +683,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
 
   const mevTargetBlockSpan: 1 | 2 = env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN === "1" ? 1 : 2;
   const servoTargetBlockSpan: 1 | 2 = env.SEARCHER_SERVO_TARGET_BLOCK_SPAN === "2" ? 2 : 1;
+  const mevShareTargetBlockSpan: 1 | 2 = env.SEARCHER_MEV_SHARE_TARGET_BLOCK_SPAN === "2" ? 2 : 1;
 
   let victimRuntime: BackrunVictimRuntime | undefined;
   const ownerStateReader = createPinnedOwnerStateReader({
@@ -694,6 +752,26 @@ export async function startPublicMempoolBackrunTrigger(input: {
           : {}),
         onLog: (level, msg) => {
           const line = `[searcher/servo-source] ${safe(msg)}`;
+          if (level === "error") console.error(line);
+          else if (level === "warn") console.warn(line);
+          else console.log(line);
+        },
+      })
+    : undefined;
+
+  const mevShareCollector = triggerConfig.mevShare
+    ? new MevShareSseCollector({
+        ...(env.MEV_SHARE_SSE_URL ? { sseUrl: env.MEV_SHARE_SSE_URL } : {}),
+        ...(orderflowJournal
+          ? {
+              onOrderflowObserved: (ev) => {
+                const headNum = victimRuntime?.currentHead()?.number ?? 0;
+                if (headNum > 0) orderflowJournal.recordTxEvent(headNum, ev);
+              },
+            }
+          : {}),
+        onLog: (level, msg) => {
+          const line = `[searcher/mev-share-source] ${safe(msg)}`;
           if (level === "error") console.error(line);
           else if (level === "warn") console.warn(line);
           else console.log(line);
@@ -822,6 +900,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
     ? new MevBlockerExecutor({
         transport: {
           endpointUrl: mevCollector.wsUrl,
+          isConnected: () => mevCollector.isConnected(),
           sendBundleOverWs: (p) => mevCollector.sendBundleOverWs(p),
           cancelBundleOverWs: (u) => mevCollector.cancelBundleOverWs(u),
         },
@@ -888,6 +967,51 @@ export async function startPublicMempoolBackrunTrigger(input: {
       })
     : undefined;
 
+  const defaultMevShareShadowFile = PRODUCTION_ORDERFLOW_SOURCE_REGISTRY["mev-share"].shadowLogFile;
+  if (!defaultMevShareShadowFile) {
+    throw new Error("missing mev-share shadowLogFile in PRODUCTION_ORDERFLOW_SOURCE_REGISTRY");
+  }
+  const mevShareShadowLogPath =
+    env.SEARCHER_MEV_SHARE_SHADOW_LOG?.trim() ||
+    (env.SEARCHER_BACKRUN_SHADOW_LOG?.trim()
+      ? join(dirname(env.SEARCHER_BACKRUN_SHADOW_LOG.trim()), defaultMevShareShadowFile)
+      : join(process.cwd(), "logs", defaultMevShareShadowFile));
+  const mevShareRecordFramesEnabled = env.SEARCHER_MEV_SHARE_RECORD_FRAMES?.trim() !== "0";
+  const mevShareFramesLogPath =
+    env.SEARCHER_MEV_SHARE_FRAMES_LOG?.trim() ||
+    join(dirname(mevShareShadowLogPath), "mev-share-frames.jsonl");
+  const mevShareFramesRecorder =
+    mevShareCollector && mevShareRecordFramesEnabled
+      ? new LiveMevShareFrameRecorder({ filePath: mevShareFramesLogPath })
+      : undefined;
+  const mevShareExecutor = mevShareCollector
+    ? new MevShareExecutor({
+        ...(env.MEV_SHARE_RELAY_URL ? { relayUrl: env.MEV_SHARE_RELAY_URL } : {}),
+        evidence: input.evidence,
+        dryRun: input.dryRun,
+        allowLiveSubmission: !input.dryRun && allowLive,
+        targetBlockSpan: mevShareTargetBlockSpan,
+        minNetProfitWei: settings.minNetProfitWei,
+        profitMode,
+        shadowLogPath: mevShareShadowLogPath,
+        ...(input.dryRun || !input.signerPrivateKey ? {} : { signerPrivateKey: input.signerPrivateKey }),
+        executorAddress: input.executorAddress,
+        redactionSecrets: secrets,
+        ...(env.SEARCHER_CREDIT_LIVE_MARKER_PATH
+          ? { creditLiveMarkerPath: env.SEARCHER_CREDIT_LIVE_MARKER_PATH }
+          : {}),
+        resolveEdgeForStandingGuard,
+        getCurrentHead: () => victimRuntime?.currentHead(),
+        ...backrunSigningState(input.provider, ownerStateReader),
+        onLog: (level, msg) => {
+          const line = `[searcher/mev-share-channel] ${safe(msg)}`;
+          if (level === "error") console.error(line);
+          else if (level === "warn") console.warn(line);
+          else console.log(line);
+        },
+      })
+    : undefined;
+
   const sharedCollectorView: Pick<
     BackrunCollector,
     "recordBlockRevert" | "isKnownBlockRevert" | "getPendingSenderTx"
@@ -919,28 +1043,55 @@ export async function startPublicMempoolBackrunTrigger(input: {
   };
 
   const ownsVictimRuntime = !input.ensureBackrunRuntime;
-  victimRuntime = input.ensureBackrunRuntime
-    ? await input.ensureBackrunRuntime({
-        provider: input.provider,
-        rpcUrl: input.rpcUrl,
-        executorAddress: input.executorAddress,
-        ownerAddress,
-        dryRun: input.dryRun,
-        collector: sharedCollectorView,
-        minNetProfitWei: settings.minNetProfitWei,
-        log,
-      })
-    : await createBackrunVictimRuntime({
-        runtime: input.runtime,
-        provider: input.provider,
-        rpcUrl: input.rpcUrl,
-        executorAddress: input.executorAddress,
-        ownerAddress,
-        dryRun: input.dryRun,
-        collector: sharedCollectorView,
-        minNetProfitWei: settings.minNetProfitWei,
-        log,
-      });
+  let initialHead;
+  try {
+    const synced = await prepareSynchronizedVictimRuntime({
+      runtime: input.runtime,
+      signal: input.signal,
+      createVictimRuntime: () =>
+        input.ensureBackrunRuntime
+          ? input.ensureBackrunRuntime({
+              provider: input.provider,
+              rpcUrl: input.rpcUrl,
+              executorAddress: input.executorAddress,
+              ownerAddress,
+              dryRun: input.dryRun,
+              collector: sharedCollectorView,
+              minNetProfitWei: settings.minNetProfitWei,
+              log,
+            })
+          : createBackrunVictimRuntime({
+              runtime: input.runtime,
+              provider: input.provider,
+              rpcUrl: input.rpcUrl,
+              executorAddress: input.executorAddress,
+              ownerAddress,
+              dryRun: input.dryRun,
+              collector: sharedCollectorView,
+              minNetProfitWei: settings.minNetProfitWei,
+              log,
+            }),
+    });
+    victimRuntime = synced.victimRuntime;
+    initialHead = synced.syncedHead;
+    assertStartupBoundedLivePermit({
+      effectiveDryRun: input.dryRun,
+      ownerAddress,
+      executorAddress: input.executorAddress,
+      targetBlock: initialHead.number + 1,
+      profitMode,
+      label: "backrun",
+    });
+  } catch (err) {
+    if (ownsOrderflowJournal) {
+      await orderflowJournal?.close().catch(() => {});
+    }
+    indirectCallerTracker?.flush();
+    if (ownsVictimRuntime) {
+      await victimRuntime?.shutdown().catch(() => {});
+    }
+    throw err;
+  }
 
   const publicQuotes = publicBuilderOptions
     ? startPublicQuoteStream(victimRuntime, publicBuilderOptions, env)
@@ -959,6 +1110,15 @@ export async function startPublicMempoolBackrunTrigger(input: {
   };
   const evalMs: number[] = [];
   const queue: { tx: BackrunPendingTxEvent; queuedAtMs: number }[] = [];
+  const mevShareQueue: {
+    event: MevShareHintEvent;
+    stateDiff: ReturnType<typeof decodeMevShareLogsToStateDiff>["stateDiff"];
+    triggeredEdgeIds: readonly string[];
+    queuedAtMs: number;
+  }[] = [];
+  let mevShareSeq = 0;
+  let mevShareAdmittedCount = 0;
+  let mevShareFilteredCount = 0;
   let active = 0;
   let noHeadDropped = 0;
   let queueDroppedOldest = 0;
@@ -1081,6 +1241,55 @@ export async function startPublicMempoolBackrunTrigger(input: {
           drain();
         });
     }
+    while (!stopped && active < settings.concurrency && mevShareQueue.length > 0) {
+      const item = mevShareQueue.shift()!;
+      const evalStartedAtMs = Date.now();
+      let firstWaveReadyAtMs: number | undefined;
+      const head = victimRuntime?.currentHead();
+      if (!head) {
+        noHeadDropped++;
+        continue;
+      }
+      active++;
+      void victimRuntime!
+        .evaluateStateOverride({
+          streamName: "mev-share",
+          snapshotSeq: ++mevShareSeq,
+          head,
+          stateDiff: item.stateDiff,
+          pricedEdgeIds: item.triggeredEdgeIds,
+          victimTxHashOverride: item.event.hash,
+          replacementUuidOverride: `${item.event.hash}:${head.number + 1}`,
+          victimSourceOverride: "mev-share",
+          onWaveReady: async (wave) => {
+            firstWaveReadyAtMs ??= Date.now();
+            await mevShareExecutor!.submitEvaluatedWave(wave);
+          },
+        })
+        .then((report) => {
+          outcomeCounts.set(report.outcome, (outcomeCounts.get(report.outcome) ?? 0) + 1);
+          evalMs.push(report.timingsMs.total);
+          if (evalMs.length > 2000) evalMs.shift();
+          const d = report.diagnostics;
+          log(
+            `source=mev-share victim=${item.event.hash.slice(0, 14)} outcome=${report.outcome} ` +
+              `edges=${item.triggeredEdgeIds.length} probed=${report.probedEdgesCount ?? 0} ` +
+              `cycles=${report.overlayCandidatesCount ?? 0} total=${report.timingsMs.total.toFixed(1)}ms` +
+              (d && d.bestGrossWeth > 0n ? ` bestGross=${d.bestGrossWeth} gas=${d.bestGasUsed}` : "") +
+              backrunLatencyFields(report, {
+                receivedAtMs: item.event.receivedAtMs,
+                queuedAtMs: item.queuedAtMs,
+                evalStartedAtMs,
+                firstWaveReadyAtMs,
+              }),
+          );
+        })
+        .catch((error) => log(`mev-share eval error: ${error instanceof Error ? error.message : String(error)}`))
+        .finally(() => {
+          active--;
+          drain();
+        });
+    }
   };
 
   const enqueueTx = (tx: BackrunPendingTxEvent): void => {
@@ -1100,6 +1309,41 @@ export async function startPublicMempoolBackrunTrigger(input: {
   publicCollector?.onPendingTx(enqueueTx);
   mevCollector?.onPendingTx(enqueueTx);
   servoCollector?.onPendingTx(enqueueTx);
+  mevShareCollector?.onHint((ev) => {
+    if (stopped) return;
+    const head = victimRuntime?.currentHead();
+    if (!head) {
+      noHeadDropped++;
+      return;
+    }
+    const decoded = decodeMevShareLogsToStateDiff(ev.logs, [ownerAddress, input.executorAddress]);
+    const impact =
+      decoded.slotCount > 0 ? (victimRuntime?.classifyHintLogs?.(ev.logs, head) ?? null) : null;
+    if (!impact || impact.triggeredEdgeIds.length === 0 || decoded.slotCount === 0) {
+      mevShareFilteredCount++;
+      mevShareCollector.recordOrderflowDecision(ev.hash, false, "unmatched_address");
+      return;
+    }
+    mevShareAdmittedCount++;
+    mevShareCollector.recordOrderflowDecision(ev.hash, true, "none");
+    mevShareFramesRecorder?.recordFrame({
+      targetBlock: head.number + 1,
+      parentBlockHash: head.hash,
+      event: ev,
+      triggeredEdgeIds: impact.triggeredEdgeIds,
+    });
+    while (mevShareQueue.length >= settings.queueSize) {
+      mevShareQueue.shift();
+      queueDroppedOldest++;
+    }
+    mevShareQueue.push({
+      event: ev,
+      stateDiff: decoded.stateDiff,
+      triggeredEdgeIds: impact.triggeredEdgeIds,
+      queuedAtMs: Date.now(),
+    });
+    drain();
+  });
 
   const onCanonicalHeadTransition = (headNumber: number, headHash: string): void => {
     const hashLower = headHash.toLowerCase();
@@ -1123,6 +1367,9 @@ export async function startPublicMempoolBackrunTrigger(input: {
     if (servoExecutor) {
       servoExecutor.evictExpiredBundles(headNumber, hashLower);
     }
+    if (mevShareExecutor) {
+      mevShareExecutor.evictExpiredBundles(headNumber, hashLower);
+    }
   };
   const unsubscribeHeadResolved = victimRuntime.onHeadResolved((head) => {
     onCanonicalHeadTransition(head.number, head.hash);
@@ -1144,6 +1391,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
       ...(publicCollector ? { publicWsConnected: publicCollector.isConnected() } : {}),
       ...(mevCollector ? { mevBlockerWsConnected: mevCollector.isConnected() } : {}),
       ...(servoCollector ? { servoWsConnected: servoCollector.isConnected() } : {}),
+      ...(mevShareCollector ? { mevShareSseConnected: mevShareCollector.isConnected() } : {}),
       ...(admissionFilter
         ? {
             admittedByDirect: admissionFilter.admittedByDirectCount,
@@ -1166,7 +1414,15 @@ export async function startPublicMempoolBackrunTrigger(input: {
             servoBundleReceived: servoCollector.bundleEventsReceived,
           }
         : {}),
-      evalQueueDepth: queue.length,
+      ...(mevShareCollector
+        ? {
+            mevShareHintsReceived: mevShareCollector.hintsReceived,
+            mevShareAdmitted: mevShareAdmittedCount,
+            mevShareFilteredOut: mevShareFilteredCount,
+            ...(mevShareFramesRecorder ? { mevShareFramesRecorder: mevShareFramesRecorder.metrics() } : {}),
+          }
+        : {}),
+      evalQueueDepth: queue.length + mevShareQueue.length,
       evalQueueDroppedOldest: queueDroppedOldest,
       noHeadDropped,
       ...(builderExecutor
@@ -1222,6 +1478,13 @@ export async function startPublicMempoolBackrunTrigger(input: {
             servoRejected: servoExecutor.rejectedCount,
           }
         : {}),
+      ...(mevShareExecutor
+        ? {
+            mevShareDryRunLogged: mevShareExecutor.dryRunLoggedCount,
+            mevShareLiveSubmitted: mevShareExecutor.submittedCount,
+            mevShareRejected: mevShareExecutor.rejectedCount,
+          }
+        : {}),
       evalP50Ms: sorted.length ? Math.round(sorted[Math.floor(sorted.length * 0.5)]!) : null,
       evalP90Ms: sorted.length ? Math.round(sorted[Math.floor(sorted.length * 0.9)]!) : null,
       outcomes: Object.fromEntries(outcomeCounts),
@@ -1230,55 +1493,12 @@ export async function startPublicMempoolBackrunTrigger(input: {
   const statsTimer = setInterval(() => log(`metrics ${JSON.stringify(metrics())}`), 15_000);
   statsTimer.unref?.();
 
-  const initialHead = await victimRuntime.ready();
-  if (!input.dryRun) {
-    try {
-      const startupSession = captureBoundedLiveSession({
-        wallet: ownerAddress,
-        executor: input.executorAddress,
-        chainId: 1,
-        targetBlock: initialHead.number + 1,
-        mode: "backrun",
-        profitMode,
-      });
-      if (!startupSession) {
-        throw new Error("live backrun submission requires an active BoundedLiveSession permit");
-      }
-      startupSession.assertActive();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === "bounded-live:inactive") {
-        assertPendingBoundedLiveSession({
-          wallet: ownerAddress,
-          executor: input.executorAddress,
-          profitMode,
-          mode: "backrun",
-        });
-      } else {
-        throw err;
-      }
-    }
-  }
-
-  await Promise.all([
-    ...(publicCollector ? [publicCollector.start()] : []),
-    ...(mevCollector ? [mevCollector.start()] : []),
-    ...(servoCollector ? [servoCollector.start()] : []),
-  ]);
-
   let stateStreamHandle: MevBlockerBackrunTrigger | undefined;
-  if (triggerConfig.builderStateStream) {
-    stateStreamHandle = await startBuilderStateStreamTrigger({
-      ...input,
-      sharedVictimRuntime: victimRuntime,
-      sharedOwnerStateReader: ownerStateReader,
-      sharedOrderflowJournal: orderflowJournal,
-      recordHeadInOrderflowJournal: false,
-    });
-  }
-
+  let failureStateStreamFlags:
+    | ReturnType<NonNullable<MevBlockerBackrunTrigger["getStateStreamConnectionFlags"]>>
+    | undefined;
   const recordHeadForJournal = (blockNumber: number, blockHash: string): void => {
-    const ssFlags = stateStreamHandle?.getStateStreamConnectionFlags?.();
+    const ssFlags = stateStreamHandle?.getStateStreamConnectionFlags?.() ?? failureStateStreamFlags;
     orderflowJournal?.recordHeadObserved({
       headBlock: blockNumber,
       blockHash,
@@ -1292,10 +1512,139 @@ export async function startPublicMempoolBackrunTrigger(input: {
         stateStreamOtherConnected: ssFlags?.otherConnected ?? false,
         servoConnected: servoCollector?.isConnected() ?? false,
         servoSpan2: triggerConfig.servo && servoTargetBlockSpan === 2,
+        mevShareConnected: mevShareCollector?.isConnected() ?? false,
+        mevShareSpan2: triggerConfig.mevShare && mevShareTargetBlockSpan === 2,
       },
     });
   };
-  const unsubscribeOrderflowHead = orderflowJournal
+  let unsubscribeOrderflowHead: (() => void) | undefined;
+  const cleanupLocalResources = async (): Promise<void> => {
+    stopped = true;
+    unsubscribeHeadResolved();
+    unsubscribeCanonicalLogs?.();
+    unsubscribeOrderflowHead?.();
+    clearInterval(headTimer);
+    clearInterval(statsTimer);
+    if (mevExecutor) {
+      await mevExecutor.flushDeliveries().catch(() => {});
+    }
+    if (builderExecutor) {
+      builderExecutor.close();
+      await builderExecutor.flushDeliveries().catch(() => {});
+    }
+    if (pammOverlayBuilderExecutor) {
+      pammOverlayBuilderExecutor.close();
+      await pammOverlayBuilderExecutor.flushDeliveries().catch(() => {});
+    }
+    if (titanEuPammOverlayBuilderExecutor) {
+      titanEuPammOverlayBuilderExecutor.close();
+      await titanEuPammOverlayBuilderExecutor.flushDeliveries().catch(() => {});
+    }
+    if (ownsOrderflowJournal) {
+      await orderflowJournal?.close().catch(() => {});
+    }
+    indirectCallerTracker?.flush();
+    if (ownsVictimRuntime) {
+      await victimRuntime?.shutdown().catch(() => {});
+    }
+  };
+
+  const managedListeners: ManagedOrderflowListener[] = [
+    ...(publicCollector
+      ? [
+          {
+            id: "public-mempool",
+            start: () => publicCollector.start(),
+            stop: () => publicCollector.stop(),
+            isConnected: () => publicCollector.isConnected(),
+          },
+        ]
+      : []),
+    ...(mevCollector
+      ? [
+          {
+            id: "mev-blocker",
+            start: () => mevCollector.start(),
+            stop: () => mevCollector.stop(),
+            isConnected: () => mevCollector.isConnected(),
+          },
+        ]
+      : []),
+    ...(servoCollector
+      ? [
+          {
+            id: "servo",
+            start: () => servoCollector.start(),
+            stop: () => servoCollector.stop(),
+            isConnected: () => servoCollector.isConnected(),
+          },
+        ]
+      : []),
+    ...(mevShareCollector
+      ? [
+          {
+            id: "mev-share",
+            start: () => mevShareCollector.start(),
+            stop: () => mevShareCollector.stop(),
+            isConnected: () => mevShareCollector.isConnected(),
+          },
+        ]
+      : []),
+    ...(triggerConfig.builderStateStream
+      ? [
+          {
+            id: "builder-state-stream",
+            start: async () => {
+              stateStreamHandle = await startBuilderStateStreamTrigger({
+                ...input,
+                sharedVictimRuntime: victimRuntime,
+                sharedOwnerStateReader: ownerStateReader,
+                sharedOrderflowJournal: orderflowJournal,
+                recordHeadInOrderflowJournal: false,
+                skipStartupSync: true,
+                onBeforeFailureCleanup: (flags) => {
+                  failureStateStreamFlags = flags;
+                },
+              });
+            },
+            stop: async () => {
+              await stateStreamHandle?.stop();
+            },
+            isConnected: () => {
+              const f = stateStreamHandle?.getStateStreamConnectionFlags?.();
+              return Boolean(f?.bomboraConnected || f?.titanEuConnected || f?.otherConnected);
+            },
+          },
+        ]
+      : []),
+    ...(publicQuotes
+      ? [
+          {
+            id: "public-quotes",
+            start: async () => {
+              publicQuotes.start();
+            },
+            stop: async () => {
+              await publicQuotes.stop();
+            },
+            isConnected: () => true,
+          },
+        ]
+      : []),
+  ];
+
+  const { stopListeners } = await activateOrderflowListeners({
+    listeners: managedListeners,
+    signal: input.signal,
+    isStopped: () => stopped,
+    recordCurrentHeadFlags: () => {
+      const cur = victimRuntime?.currentHead() ?? initialHead;
+      if (cur) recordHeadForJournal(cur.number, cur.hash);
+    },
+    onCleanupResources: cleanupLocalResources,
+  });
+
+  unsubscribeOrderflowHead = orderflowJournal
     ? input.runtime.onPricingPublished((snap) => {
         if (!snap.effectiveMids?.complete) return;
         recordHeadForJournal(snap.sourceBlock, snap.sourceBlockHash);
@@ -1304,17 +1653,16 @@ export async function startPublicMempoolBackrunTrigger(input: {
   const currentAfterStart = victimRuntime.currentHead();
   if (currentAfterStart) {
     onCanonicalHeadTransition(currentAfterStart.number, currentAfterStart.hash);
-    recordHeadForJournal(currentAfterStart.number, currentAfterStart.hash);
   }
   log(
     `started trigger=${triggerConfig.mode} mode=${input.dryRun ? "dry-run" : "live"} ` +
       `concurrency=${settings.concurrency} queueSize=${settings.queueSize} ` +
       `builders=${triggerConfig.publicMempool ? settings.builders.map((b) => b.name).join(",") : "none"} ` +
       `servo=${triggerConfig.servo ? `on(span=${servoTargetBlockSpan})` : "off"} ` +
+      `mevShare=${triggerConfig.mevShare ? `on(span=${mevShareTargetBlockSpan})` : "off"} ` +
       `head=${victimRuntime.currentHead()?.number}`,
   );
 
-  publicQuotes?.start();
   return {
     victimRuntime,
     ...(stateStreamHandle?.getStateStreamConnectionFlags
@@ -1327,35 +1675,8 @@ export async function startPublicMempoolBackrunTrigger(input: {
     async stop() {
       if (stopped) return;
       stopped = true;
-      await publicQuotes?.stop();
-      await stateStreamHandle?.stop().catch(() => {});
-      unsubscribeHeadResolved();
-      unsubscribeCanonicalLogs?.();
-      unsubscribeOrderflowHead?.();
-      clearInterval(headTimer);
-      clearInterval(statsTimer);
-      await publicCollector?.stop().catch(() => {});
-      await mevCollector?.stop().catch(() => {});
-      await servoCollector?.stop().catch(() => {});
-      if (builderExecutor) {
-        builderExecutor.close();
-        await builderExecutor.flushDeliveries().catch(() => {});
-      }
-      if (pammOverlayBuilderExecutor) {
-        pammOverlayBuilderExecutor.close();
-        await pammOverlayBuilderExecutor.flushDeliveries().catch(() => {});
-      }
-      if (titanEuPammOverlayBuilderExecutor) {
-        titanEuPammOverlayBuilderExecutor.close();
-        await titanEuPammOverlayBuilderExecutor.flushDeliveries().catch(() => {});
-      }
-      if (ownsOrderflowJournal) {
-        await orderflowJournal?.close().catch(() => {});
-      }
-      indirectCallerTracker?.flush();
-      if (ownsVictimRuntime) {
-        await victimRuntime?.shutdown().catch(() => {});
-      }
+      await stopListeners();
+      await cleanupLocalResources();
       log(`stopped final_metrics=${JSON.stringify(metrics())}`);
     },
   };

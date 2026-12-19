@@ -1174,6 +1174,7 @@ export class BuilderStateStreamSource {
   }
 
   async start(): Promise<void> {
+    if (!this.stopped && (this.ws !== null || this.reconnectTimer !== null)) return;
     this.stopped = false;
     this.connect();
     if (!this.watchdogTimer && this.watchdogTimeoutMs > 0) {

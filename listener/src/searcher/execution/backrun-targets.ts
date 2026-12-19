@@ -77,6 +77,8 @@ export async function signBackrunTarget(wave: BackrunEvaluatedWave, target: Back
   });
   return {
     signedBackrunTx: signed.signedBackrunTx,
+    backrunTxHash: signed.backrunTxHash,
+    submissionId: signed.submissionId,
     liveSession: signed.liveSession,
     bidWei: signed.fees.estimatedBribeWei,
     netWei: wave.expectedGrossProfitWeth - target.expectedBaseGasCostWei - signed.fees.estimatedBribeWei,

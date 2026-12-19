@@ -176,6 +176,23 @@ export const PRODUCTION_ORDERFLOW_SOURCE_REGISTRY = Object.freeze({
     requiredForStrategies: Object.freeze([]),
     optionalForStrategies: Object.freeze(["backrun", "backrun-all", "backrun-pamm"]),
   }),
+  "mev-share": Object.freeze({
+    id: "mev-share",
+    triggerToken: "mev-share",
+    credentialEnvKey: null,
+    receivedProp: null,
+    credentialLabel: null,
+    allowOptionalHexPrefix: false,
+    credentialPattern: null,
+    redactionToken: null,
+    enableEnvKey: null,
+    shadowLogEnvKey: "SEARCHER_MEV_SHARE_SHADOW_LOG",
+    shadowLogFile: "backrun-mev-share-shadow.jsonl",
+    victimReplayChannel: "mev-share",
+    companionShadowLogs: Object.freeze([]),
+    requiredForStrategies: Object.freeze([]),
+    optionalForStrategies: Object.freeze(["backrun", "backrun-all", "backrun-pamm"]),
+  }),
 });
 
 let scopedOrderflowSourceExtensions = Object.freeze([]);
@@ -310,7 +327,7 @@ export function parseExplicitOrderflowSources(raw) {
  */
 export function resolveSelectedOptionalOrderflowSources(
   strategy = "blockscan",
-  { orderflowSources = undefined, enableServo = false } = {},
+  { orderflowSources = undefined, enableServo = false, enableMevShare = false } = {},
 ) {
   assert(PRODUCTION_LIVE_STRATEGIES.includes(strategy), `invalid strategy: ${strategy}`);
   const registry = getEffectiveOrderflowSourceRegistry();
@@ -328,6 +345,9 @@ export function resolveSelectedOptionalOrderflowSources(
   }
   if (enableServo) {
     requested.add("servo");
+  }
+  if (enableMevShare) {
+    requested.add("mev-share");
   }
   const optionalSelected = [];
   for (const id of [...requested].sort()) {
@@ -632,6 +652,7 @@ const BACKRUN_AUTH_ENV_KEYS = Object.freeze([
   "SEARCHER_STATE_STREAM_SHADOW_LOG",
   "SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_SHADOW_LOG",
   "SEARCHER_SERVO_SHADOW_LOG",
+  "SEARCHER_MEV_SHARE_SHADOW_LOG",
 ]);
 
 export function stripInheritedBackrunLiveAuthEnv(record) {

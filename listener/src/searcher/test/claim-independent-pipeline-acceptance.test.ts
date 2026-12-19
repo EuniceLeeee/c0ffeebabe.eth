@@ -36,6 +36,7 @@ import {
   evaluateClaimGate1,
   evaluateClaimGate2,
   evaluateClaimGate3,
+  resolveSelectorNativeClaimProgramDescriptors,
   runClaimFourGateAcceptance,
   sealClaimAcceptanceTablesSync,
   type ClaimGate2Transport,
@@ -53,9 +54,12 @@ import {
 import { familyTouchedScopeForSelector } from "../venues/production-pool-log-scopes.js";
 import {
   claimRule43CacheKey,
+  createJsonRpcClaimRule43Probers,
   readClaimRule43CausalCache,
   runClaimRule43CausalPrecisionGate,
 } from "../claim/claim-rule4-causal-replay.js";
+import { materializeReadyCompanionTables } from "../runtime/sql-ready-builder.js";
+import type { SqlPriceEdge } from "../sql-edge-price-index.js";
 import { ClaimRegistry, loadRegisteredClaimFamiliesFromCatalog } from "../claim/claim-registry.js";
 import { PRODUCTION_STARTUP_PIPELINE_SETTINGS } from "../production-startup-package.mjs";
 import { readClaimSurplus } from "../claim/claim-surplus-reader.js";
@@ -1208,6 +1212,381 @@ test("Claim Gate 4: Aave V3 asset-scoped extraction + Rule 4.2 unscoped rejectio
     assert.equal(claimDiagUnquotable[0]!.primarySkipReason, "unquotable");
     assert.equal(claimDiagUnquotable[0]!.skipCounts?.unquotable, 1);
   } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("INHERIT_CLAIM: Claim extraction + Ready7200 + Acceptance fail closed on unknown deps, keep 0-log/0-write read-only clean, and separate not_touched from suppressed", async () => {
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    throw new Error("INHERIT_CLAIM forbids live network fetch");
+  };
+  const tmpDir = mkdtempSync(join(tmpdir(), "inherit-claim-"));
+  try {
+    const extTarget = `0x${"6".repeat(40)}`;
+    const baseInstances: ClaimInstanceRow[] = [
+      {
+        claimInstanceKey: "a",
+        familyId: "selector-native-0xbc25cf77",
+        chainId: 1,
+        selector: SKIM_SEL,
+        target: `0x${"4".repeat(40)}`,
+        poolNamespace: null,
+        poolId: null,
+        tokenOut: `0x${"5".repeat(40)}`,
+        observations: 1,
+        witnesses: [],
+      },
+    ];
+    const baseBindings = { a: { actionGroupKey: "g" } as any };
+    const baseInput = {
+      instances: baseInstances,
+      bindings: baseBindings,
+      anchorBlock: 20_001,
+      fromBlock: 1,
+      toBlock: 20_001,
+      traceCall: async () => [{ type: "call", action: { callType: "staticcall", to: extTarget, input: "0x12345678" } }],
+    };
+
+    // T01: missing facts must throw fail-closed error
+    await assert.rejects(
+      () => extractClaimTouchBindings(baseInput),
+      /incomplete external dependency observability facts/i,
+      "T01: missing external dependency facts must fail closed",
+    );
+
+    // T02-T04: readonly (0/0), silent (0/1), logged (1/1)
+    for (const [mode, logCount, writeCount] of [
+      ["readonly", 0, 0],
+      ["silent", 0, 1],
+      ["logged", 1, 1],
+    ] as const) {
+      const [row] = await extractClaimTouchBindings({
+        ...baseInput,
+        externalContractFacts: new Map([
+          [
+            extTarget,
+            {
+              address: extTarget,
+              logCount,
+              nonErc20LogCount: logCount,
+              wakeLogCount: logCount,
+              distinctTransferTokens: 0,
+              sampleLog: null,
+            },
+          ],
+        ]),
+        leafWriteFacts: new Map([
+          [
+            extTarget,
+            {
+              address: extTarget,
+              writeCount,
+              zeroLogWriteCount: logCount === 0 ? writeCount : 0,
+              coEmittingLogAddrs: [],
+            },
+          ],
+        ]),
+      });
+      const bound = row!.touches.some((t) => t.poolAddress === extTarget);
+      const silent = row!.silentExternalTargets?.includes(extTarget) ?? false;
+      if (mode === "readonly") {
+        assert.equal(bound, false);
+        assert.equal(row!.quarantined, false);
+        assert.equal(silent, false);
+      } else if (mode === "silent") {
+        assert.equal(bound, false);
+        assert.equal(row!.quarantined, true);
+        assert.equal(silent, true);
+      } else {
+        assert.equal(bound, true);
+        assert.equal(row!.quarantined, false);
+        assert.equal(silent, false);
+      }
+    }
+
+    // T05: Claim Rule 4.3 prober separates untouched receipt as not_touched
+    const txHash = `0x${"a".repeat(64)}`;
+    const tx = { hash: txHash, blockNumber: 26_641_268, transactionIndex: 0, nonce: 0, from: ROUTER, to: PAIR_1, data: "0x", value: "0x0" };
+    const receipt = {
+      transactionHash: txHash,
+      blockHash: `0x${"2".repeat(64)}`,
+      index: 0,
+      status: 1,
+      blockNumber: 26_641_268,
+      logs: [{ address: `0x${"8".repeat(40)}`, topics: [`0x${"4".repeat(64)}`], data: "0x", index: 0 }],
+    };
+    const claimProbers = createJsonRpcClaimRule43Probers({
+      rpcUrl: "http://127.0.0.1:9",
+      anchorBlock: 26_641_268,
+      claimPlugin: makeSkimPlugin(),
+      bindings: baseBindings,
+      sourceStore: { getTransaction: async () => tx, getTransactionReceipt: async () => receipt, read: () => ({ tx, receipt }) } as any,
+    });
+    const probeRes = await claimProbers.probeTx({
+      target: { contractAddress: extTarget, selector: SKIM_SEL, boundInstances: baseInstances },
+      txHash,
+    } as any);
+    assert.equal(probeRes.validTx, false);
+    assert.equal(probeRes.skipCategory, "not_touched", "T05: untouched Claim tx must classify as not_touched");
+
+    // H01 / H02: 10 real instances through both runClaimFourGateAcceptance and materializeReadyCompanionTables
+    const claimJson = JSON.parse(
+      readFileSync(new URL("../venues/selector-native/selector-bc25cf77-family/selector-bc25cf77.json", import.meta.url), "utf8"),
+    );
+    const claimPlugin = compileSelectorNativeClaimFamily(claimJson);
+    const programs: ClaimProgramDescriptor[] = resolveSelectorNativeClaimProgramDescriptors(claimJson);
+    const declaredPrecursor = familyTouchedScopeForSelector(SKIM_SEL)!.precursorFixtures![0]!;
+    const fixtureTarget = declaredPrecursor.target.toLowerCase();
+    const fixtureTokenOut = declaredPrecursor.tokenOut.toLowerCase();
+    const fixtureExt = declaredPrecursor.externalTouches[0]!.poolAddress.toLowerCase();
+    const readOnlyTok = `0x${"66".repeat(20)}`;
+    const anchorSource: CanonicalSource = { number: 26_591_514, hash: `0x${"ab".repeat(32)}`, generation: 26_591_514 };
+
+    const targets10 = [
+      fixtureTarget,
+      ...Array.from({ length: 9 }, (_, i) => `0x000000000000000000000000000000000000900${i}`),
+    ];
+    const codeA = "0x608060405273" + TOK_A.slice(2) + "60005500";
+    const codeB = "0x608060405273" + TOK_B.slice(2) + "60005500";
+    const instances10: ClaimInstanceRow[] = targets10.map((target, idx) => {
+      const tokenOut = idx === 0 ? fixtureTokenOut : TOK_A;
+      return {
+        claimInstanceKey: claimInstanceKey({
+          chainId: 1,
+          selector: SKIM_SEL,
+          target,
+          poolNamespace: null,
+          poolId: null,
+          tokenOut,
+        }),
+        familyId: "selector-native-0xbc25cf77",
+        chainId: 1,
+        selector: SKIM_SEL,
+        target,
+        poolNamespace: null,
+        poolId: null,
+        tokenOut,
+        observations: 3,
+        witnesses: [
+          {
+            blockNumber: 26_591_514,
+            blockHash: `0x${"5".repeat(64)}`,
+            txHash: `0x${String(idx + 1).padStart(64, "0")}`,
+            transactionIndex: 10,
+            traceAddress: "0",
+            calldata: skimData(RECIP),
+            recipient: RECIP,
+            amountOutRaw: "203240000000000",
+            netClaimRaw: "203240000000000",
+            prepaidInRaw: "0",
+          },
+        ],
+      };
+    });
+
+    const pairIface = new ethers.Interface([
+      "function token0() view returns (address)",
+      "function token1() view returns (address)",
+      "function getReserves() view returns (uint112,uint112,uint32)",
+    ]);
+    const balIface = new ethers.Interface(["function balanceOf(address) view returns (uint256)"]);
+    const gate2Transport: ClaimGate2Transport = {
+      async getCodeAtSource({ addresses }) {
+        const m = new Map<string, string>();
+        for (const a of addresses) {
+          const low = a.toLowerCase();
+          m.set(low, low === targets10[0] ? codeA : codeB);
+        }
+        return m;
+      },
+      async batchEthCallAtSource({ calls, source }) {
+        const prov = { kind: "revm-strict", fingerprint: "gate2" };
+        return calls.map((c) => {
+          const to = c.to.toLowerCase();
+          const sel = c.data.slice(0, 10).toLowerCase();
+          const t0 = to === targets10[0] ? fixtureTokenOut : TOK_A;
+          if (sel === pairIface.getFunction("token0")!.selector.toLowerCase()) {
+            return { id: c.id, ok: true as const, completion: "returned" as const, source, provenance: prov, data: pairIface.encodeFunctionResult("token0", [t0]) };
+          }
+          if (sel === pairIface.getFunction("token1")!.selector.toLowerCase()) {
+            return { id: c.id, ok: true as const, completion: "returned" as const, source, provenance: prov, data: pairIface.encodeFunctionResult("token1", [TOK_B]) };
+          }
+          if (sel === pairIface.getFunction("getReserves")!.selector.toLowerCase()) {
+            return { id: c.id, ok: true as const, completion: "returned" as const, source, provenance: prov, data: pairIface.encodeFunctionResult("getReserves", [1000n, 2000n, 1]) };
+          }
+          return { id: c.id, ok: true as const, completion: "returned" as const, source, provenance: prov, data: balIface.encodeFunctionResult("balanceOf", [1000n]) };
+        });
+      },
+    };
+
+    const trace = async ({ to }: { readonly to: string }) => {
+      if (to === fixtureTokenOut) return [{ type: "call", action: { callType: "staticcall", to: fixtureExt, input: "0x12345678" } }];
+      return to === TOK_A ? [{ type: "call", action: { callType: "staticcall", to: readOnlyTok, input: "0x87654321" } }] : [];
+    };
+    const proof = (k: string, logs: number) => ({
+      address: k,
+      logCount: logs,
+      nonErc20LogCount: logs,
+      wakeLogCount: logs,
+      distinctTransferTokens: 0,
+      sampleLog: null,
+    });
+    const sharedFacts = {
+      externalContractFacts: new Map([
+        [readOnlyTok, proof(readOnlyTok, 0)],
+        [fixtureExt, proof(fixtureExt, 5)],
+      ]),
+      leafWriteFacts: new Map([
+        [readOnlyTok, { address: readOnlyTok, writeCount: 0, zeroLogWriteCount: 0, coEmittingLogAddrs: [] }],
+        [fixtureExt, { address: fixtureExt, writeCount: 5, zeroLogWriteCount: 0, coEmittingLogAddrs: [] }],
+      ]),
+    };
+
+    const hostReport = await runClaimFourGateAcceptance({
+      selector: SKIM_SEL,
+      instances: instances10,
+      census: {
+        censusSchemaVersion: 2,
+        selectorTxCount: 100,
+        classifiedExcludedTxCount: 10,
+        coveredTxCount: 86,
+        fullyCoveredTxCount: 86,
+        preDedupDiscoveredCallCount: 86,
+      },
+      claimPlugin,
+      programs,
+      anchorSource,
+      fromBlock: anchorSource.number - 7199,
+      toBlock: anchorSource.number,
+      gate2Transport,
+      traceCall: trace,
+      gate3Replay: async () => ({
+        ok: true,
+        mode: "5B",
+        naturalSurplus: 203_240_000_000_000n,
+        actualClaimed: 203_240_000_000_000n,
+      }),
+      ...sharedFacts,
+    });
+    assert.equal(hostReport.touchRows.length, 10);
+    assert.equal(Object.keys(hostReport.approvedBindings).length, 10);
+    assert.equal(hostReport.touchRows.filter((r) => r.touches.some((t) => t.poolAddress === fixtureExt)).length, 1);
+    assert.equal(hostReport.touchRows.filter((r) => r.touches.some((t) => t.poolAddress === readOnlyTok)).length, 0);
+    assert.equal(hostReport.touchRows.filter((r) => r.quarantined).length, 0);
+
+    const readyDir = join(tmpDir, "ready-cold");
+    mkdirSync(readyDir, { recursive: true });
+    const dummyEdge = {
+      candidateInstanceKey: "candidate-edge:v1:" + "01".repeat(32),
+      chainId: 1,
+      selector: "0x022c0d9f",
+      poolAddress: PAIR_1,
+      poolNamespace: null,
+      poolId: null,
+      tokenIn: TOK_A,
+      tokenInId: null,
+      tokenOut: TOK_B,
+      tokenOutId: null,
+      observedTxCount: 1,
+      firstBlock: 26_590_000,
+      lastBlock: anchorSource.number,
+    } as unknown as SqlPriceEdge;
+    const edgeSha = createHash("sha256").update(JSON.stringify([dummyEdge])).digest("hex");
+    const claimsSha = createHash("sha256").update("claims-h02").digest("hex");
+
+    const mat = await materializeReadyCompanionTables({
+      readyDir,
+      readyFormat: "sql-live-input/v3",
+      hasClaimSelectors: true,
+      hostKind: "replay",
+      edges: [dummyEdge],
+      sourceEdgesSha256: edgeSha,
+      fromBlock: anchorSource.number - 7199,
+      toBlock: anchorSource.number,
+      anchorBlockHash: anchorSource.hash,
+      offlineTouchesByEdgeKey: new Map(),
+      claimInstances: instances10,
+      sourceClaimsSha256: claimsSha,
+      claimGate2Transport: gate2Transport,
+      claimTraceCall: trace,
+      ...sharedFacts,
+    });
+    const cb = loadVerifiedClaimBindingStoreSync(mat.tables.claimBindings!.path, mat.tables.claimBindings!.sha256, {
+      enforceSourceClaimsSha256: claimsSha,
+      enforceAnchorBlockHash: anchorSource.hash,
+    });
+    const ctb = loadVerifiedClaimTouchBindingsTableSync(
+      mat.tables.claimTouchBindings!.path,
+      mat.tables.claimTouchBindings!.sha256,
+      {
+        enforceSourceClaimsSha256: claimsSha,
+        enforceSourceClaimBindingsSha256: cb.sha256,
+        enforceChainId: 1,
+        enforceAnchorBlockHash: anchorSource.hash,
+      },
+    );
+    const readyRows = [...ctb.rowsByKey.values()];
+    assert.equal(readyRows.length, 10);
+    assert.equal(Object.keys(cb.doc.entries).length, 10);
+    assert.equal(readyRows.filter((r) => r.touches.some((t) => t.poolAddress === fixtureExt)).length, 1);
+    assert.equal(readyRows.filter((r) => r.touches.some((t) => t.poolAddress === readOnlyTok)).length, 0);
+    assert.equal(readyRows.filter((r) => r.quarantined).length, 0);
+
+    // Anti-bypass check: omitting external facts on either host must fail closed
+    await assert.rejects(
+      () =>
+        runClaimFourGateAcceptance({
+          selector: SKIM_SEL,
+          instances: instances10,
+          census: {
+            censusSchemaVersion: 2,
+            selectorTxCount: 100,
+            classifiedExcludedTxCount: 10,
+            coveredTxCount: 86,
+            fullyCoveredTxCount: 86,
+            preDedupDiscoveredCallCount: 86,
+          },
+          claimPlugin,
+          programs,
+          anchorSource,
+          fromBlock: anchorSource.number - 7199,
+          toBlock: anchorSource.number,
+          gate2Transport,
+          traceCall: trace,
+          gate3Replay: async () => ({
+            ok: true,
+            mode: "5B",
+            naturalSurplus: 203_240_000_000_000n,
+            actualClaimed: 203_240_000_000_000n,
+          }),
+        }),
+      /incomplete external dependency observability facts/i,
+    );
+    const readyDirNoFacts = join(tmpDir, "ready-no-facts");
+    mkdirSync(readyDirNoFacts, { recursive: true });
+    await assert.rejects(
+      () =>
+        materializeReadyCompanionTables({
+          readyDir: readyDirNoFacts,
+          readyFormat: "sql-live-input/v3",
+          hasClaimSelectors: true,
+          hostKind: "replay",
+          edges: [dummyEdge],
+          sourceEdgesSha256: edgeSha,
+          fromBlock: anchorSource.number - 7199,
+          toBlock: anchorSource.number,
+          anchorBlockHash: anchorSource.hash,
+          offlineTouchesByEdgeKey: new Map(),
+          claimInstances: instances10,
+          sourceClaimsSha256: claimsSha,
+          claimGate2Transport: gate2Transport,
+          claimTraceCall: trace,
+        }),
+      /incomplete external dependency observability facts/i,
+    );
+  } finally {
+    globalThis.fetch = prevFetch;
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });

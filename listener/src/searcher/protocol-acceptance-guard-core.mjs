@@ -1192,15 +1192,20 @@ const CAPABILITY_SEED_FILES = Object.freeze({
     "searcher/production-runtime.ts",
     "searcher/runtime/runtime-environment.ts",
     "searcher/execution/execution-core.ts",
+    "searcher/execution/production-leg-compiler.ts",
+    "searcher/adapter-credit-runtime.ts",
     "searcher/venues/declarative-execution.ts",
     "searcher/venues/declarative-immutable-topology.ts",
+    "searcher/venues/selector-source-identity.ts",
     "searcher/venues/selector-source-issued-route.ts",
     "searcher/venues/selector-native-sql-trial.ts",
     "searcher/execution/execution-leg-session.ts",
+    "searcher/backrun/backrun-route-compiler.ts",
     "searcher/claim/claim-exit-planner.ts",
     "searcher/claim/claim-acceptance-gates.ts",
     "searcher/test/protocol-acceptance-test.ts",
     "adapters/runtime-amount-program.ts",
+    "shared/executor/botvm-v4-dynamic-compiler.ts",
   ]),
   optimizationPolicy: Object.freeze([
     "searcher/execution/execution-leg-policy.ts",
@@ -1298,10 +1303,15 @@ const CAPABILITY_REPO_EXTRA_FILES = Object.freeze({
 
 const CAPABILITY_ALLOWED_TRANSITIVE_PREFIXES = Object.freeze({
   compiler: Object.freeze([
+    "searcher/execution/production-leg-",
+    "searcher/adapter-credit-runtime",
     "searcher/venues/declarative-",
-    "searcher/venues/selector-source-issued-route",
+    "searcher/venues/selector-source-",
+    "searcher/venues/selector-native-sql-trial",
     "searcher/execution/execution-leg-",
+    "searcher/backrun/backrun-route-compiler",
     "adapters/runtime-amount-",
+    "shared/executor/botvm-v4-dynamic-compiler",
   ]),
   optimizationPolicy: Object.freeze([
     "searcher/execution/execution-leg-policy",
@@ -1649,6 +1659,10 @@ export const REQUIRED_FOUNDATION_GATE_ANCHORS = Object.freeze([
   Object.freeze({ group: "C03", pattern: /\bC03\b/ }),
   Object.freeze({ group: "D01", pattern: /\bD01\b/ }),
   Object.freeze({ group: "D02", pattern: /\bD02\b/ }),
+  Object.freeze({ group: "INHERIT_QUOTE", pattern: /\bINHERIT_QUOTE\b/ }),
+  Object.freeze({ group: "INHERIT_CLAIM", pattern: /\bINHERIT_CLAIM\b/ }),
+  Object.freeze({ group: "INHERIT_REPLAY", pattern: /\bINHERIT_REPLAY\b/ }),
+  Object.freeze({ group: "INHERIT_CACHE", pattern: /\bINHERIT_CACHE\b/ }),
 ]);
 
 /**

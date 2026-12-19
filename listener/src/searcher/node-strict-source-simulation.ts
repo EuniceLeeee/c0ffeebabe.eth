@@ -13,10 +13,12 @@ export function createNodeStrictSourceSimulation(input:
     allowExecutorCodeOverride?: boolean; lane?: "exact" | "discovery"; executor?: string; fundingCache?: NodeFundingCache;
     simulationMethod?: "debug_traceCall" | "eth_simulateV1";
     tracePolicy?: "allow" | "forbid";
+    rpcSend?: (method: string, params: readonly unknown[], signal?: AbortSignal) => Promise<unknown>;
   }) {
   return createRevmStrictSourceSimulation({ ...input, preserveExecutorCode: !input.allowExecutorCodeOverride,
     ...(input.allowExecutorCodeOverride && input.executor ? { provisionedExecutor: input.executor } : {}),
     createClient: () => new NodeStrictClient({ timeoutMs: input.timeoutMs, scheduler: input.scheduler,
       executor: input.executor, executorRuntimeCode: input.executorRuntimeCode, allowExecutorCodeOverride: input.allowExecutorCodeOverride,
-      simulationMethod: input.simulationMethod, tracePolicy: input.tracePolicy, lane: input.lane, fundingCache: input.fundingCache }) });
+      simulationMethod: input.simulationMethod, tracePolicy: input.tracePolicy, lane: input.lane, fundingCache: input.fundingCache,
+      rpcSend: input.rpcSend }) });
 }
