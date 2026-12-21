@@ -84,7 +84,7 @@ const ERC20_TRANSFER_TOPIC0 = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11
 
 export const RULE43_CACHE_FORMAT = "rule4-causal-replay-cache/v2" as const;
 export const RULE43_CACHE_SCHEMA_VERSION = 2 as const;
-export const RULE43_ITEMS_PER_BATCH_CALL = 24;
+export const RULE43_ITEMS_PER_BATCH_CALL = 12;
 
 export interface CachedRule43Proof {
   readonly schemaVersion: typeof RULE43_CACHE_SCHEMA_VERSION;
@@ -1001,15 +1001,63 @@ export function createRpcRule43CausalProbers(input: {
         }
       }
       const blockSpec = { blockHash: params.parentBlockHash, requireCanonical: true };
-      // Pre-screen cheap candidate balances via 1 Multicall3 eth_call (26 CU) BEFORE paying
-      // 60 CU for eth_getLogs or burning 40 CU per empty donor in eth_simulateV1!
-      let rankedDonors: string[] = donors;
-      let hasRichPreDonor = false;
-      if (donors.length > 0) {
+      const balData = RUNTIME_ERC20.encodeFunctionData("balanceOf", [getAddress(executorLower)]);
+      const xferData = RUNTIME_ERC20.encodeFunctionData("transfer", [getAddress(executorLower), params.targetAmount]);
+      const trySimDonors = async (
+        candidates: readonly string[],
+      ): Promise<{ readonly from: string; readonly to: string; readonly data: string } | null> => {
+        for (const donor of candidates) {
+          const donorCall = {
+            from: donor,
+            to: tokenLower,
+            data: xferData,
+            value: "0x0",
+            gas: "0x80000",
+            gasPrice: params.baseFeeHex,
+          };
+          try {
+            const sim = (await runLimited(() =>
+              input.rpcSend("eth_simulateV1", [
+                {
+                  blockStateCalls: [
+                    {
+                      blockOverrides: params.blockOverrides,
+                      stateOverrides: {
+                        [donor]: { balance: toBeHex(10n ** 18n) },
+                      },
+                      calls: [
+                        { from: ownerLower, to: tokenLower, data: balData, gasPrice: params.baseFeeHex },
+                        donorCall,
+                        { from: ownerLower, to: tokenLower, data: balData, gasPrice: params.baseFeeHex },
+                      ],
+                    },
+                  ],
+                  validation: false,
+                },
+                blockSpec,
+              ]),
+            )) as Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>;
+            const calls = sim?.[0]?.calls ?? [];
+            if (calls[0]?.status !== "0x1" || calls[1]?.status !== "0x1" || calls[2]?.status !== "0x1") continue;
+            const b0 = calls[0].returnData && calls[0].returnData.length >= 66 ? BigInt(calls[0].returnData) : 0n;
+            const b1 = calls[2].returnData && calls[2].returnData.length >= 66 ? BigInt(calls[2].returnData) : 0n;
+            const funded = b1 > b0 ? b1 - b0 : 0n;
+            if (funded > 0n && funded + 4n >= params.targetAmount) {
+              return donorCall;
+            }
+          } catch (err) {
+            if (input.isRateLimitError(err)) throw err;
+          }
+        }
+        return null;
+      };
+
+      const screenRichByMulticall = async (candidates: readonly string[]): Promise<string[]> => {
+        if (candidates.length === 0) return [];
         try {
           const mcRes = await batchMulticall3Aggregate3({
             rpc: (m, p) => runLimited(() => input.rpcSend(m, [...p])),
-            calls: donors.map((d) => ({
+            calls: candidates.map((d) => ({
               target: tokenLower,
               callData: RUNTIME_ERC20.encodeFunctionData("balanceOf", [getAddress(d)]),
               allowFailure: true,
@@ -1019,24 +1067,35 @@ export function createRpcRule43CausalProbers(input: {
             concurrency: 1,
           });
           const rich: Array<{ donor: string; bal: bigint }> = [];
-          for (let i = 0; i < donors.length; i++) {
+          for (let i = 0; i < candidates.length; i++) {
             const r = mcRes[i];
             if (r?.success && r.returnData.length >= 66) {
               const bal = BigInt(r.returnData.slice(0, 66));
-              if (bal >= params.targetAmount) rich.push({ donor: donors[i]!, bal });
+              if (bal >= params.targetAmount) rich.push({ donor: candidates[i]!, bal });
             }
           }
-          if (rich.length > 0) {
-            rich.sort((a, b) => (b.bal > a.bal ? 1 : b.bal < a.bal ? -1 : 0));
-            rankedDonors = rich.map((r) => r.donor);
-            hasRichPreDonor = true;
-          }
+          rich.sort((a, b) => (b.bal > a.bal ? 1 : b.bal < a.bal ? -1 : 0));
+          return rich.map((r) => r.donor);
         } catch (err) {
           if (input.isRateLimitError(err)) throw err;
+          return [...candidates];
         }
+      };
+
+      // Stage 1: Pre-screen cheap candidate balances via 1 Multicall3 eth_call (26 CU) and verify
+      // transferability BEFORE paying 60 CU for eth_getLogs. If none of them can actually transfer
+      // (e.g. vault/restricted contract), seamlessly fall through to Stage 2 eth_getLogs below!
+      const triedDonors = new Set<string>();
+      if (donors.length > 0) {
+        const richInitial = await screenRichByMulticall(donors);
+        for (const d of richInitial) triedDonors.add(d);
+        const fastHit = await trySimDonors(richInitial);
+        if (fastHit) return fastHit;
       }
-      if (!hasRichPreDonor && params.parentBlockNumber > 0) {
-        const logDonors: string[] = [];
+
+      // Stage 2: Fall back to eth_getLogs Transfer recipients + Multicall3 balance screen + remaining untried donors.
+      const logDonors: string[] = [];
+      if (params.parentBlockNumber > 0) {
         try {
           const fromBlk = Math.max(0, params.parentBlockNumber - 9_999);
           const logs = (await runLimited(() =>
@@ -1059,86 +1118,18 @@ export function createRpcRule43CausalProbers(input: {
         } catch (err) {
           if (input.isRateLimitError(err)) throw err;
         }
-        if (logDonors.length > 0) {
-          try {
-            const mcRes = await batchMulticall3Aggregate3({
-              rpc: (m, p) => runLimited(() => input.rpcSend(m, [...p])),
-              calls: logDonors.map((d) => ({
-                target: tokenLower,
-                callData: RUNTIME_ERC20.encodeFunctionData("balanceOf", [getAddress(d)]),
-                allowFailure: true,
-              })),
-              blockTag: blockSpec,
-              chunkSize: 64,
-              concurrency: 1,
-            });
-            const rich: Array<{ donor: string; bal: bigint }> = [];
-            for (let i = 0; i < logDonors.length; i++) {
-              const r = mcRes[i];
-              if (r?.success && r.returnData.length >= 66) {
-                const bal = BigInt(r.returnData.slice(0, 66));
-                if (bal >= params.targetAmount) rich.push({ donor: logDonors[i]!, bal });
-              }
-            }
-            if (rich.length > 0) {
-              rich.sort((a, b) => (b.bal > a.bal ? 1 : b.bal < a.bal ? -1 : 0));
-              rankedDonors = rich.map((r) => r.donor);
-            } else {
-              rankedDonors = donors;
-            }
-          } catch (err) {
-            if (input.isRateLimitError(err)) throw err;
-            rankedDonors = donors;
-          }
-        } else {
-          rankedDonors = donors;
-        }
       }
-      if (rankedDonors.length === 0) return null;
-      const balData = RUNTIME_ERC20.encodeFunctionData("balanceOf", [getAddress(executorLower)]);
-      const xferData = RUNTIME_ERC20.encodeFunctionData("transfer", [getAddress(executorLower), params.targetAmount]);
-      for (const donor of rankedDonors) {
-        const donorCall = {
-          from: donor,
-          to: tokenLower,
-          data: xferData,
-          value: "0x0",
-          gas: "0x80000",
-          gasPrice: params.baseFeeHex,
-        };
-        try {
-          const sim = (await runLimited(() =>
-            input.rpcSend("eth_simulateV1", [
-              {
-                blockStateCalls: [
-                  {
-                    blockOverrides: params.blockOverrides,
-                    stateOverrides: {
-                      [donor]: { balance: toBeHex(10n ** 18n) },
-                    },
-                    calls: [
-                      { from: ownerLower, to: tokenLower, data: balData, gasPrice: params.baseFeeHex },
-                      donorCall,
-                      { from: ownerLower, to: tokenLower, data: balData, gasPrice: params.baseFeeHex },
-                    ],
-                  },
-                ],
-                validation: false,
-              },
-              blockSpec,
-            ]),
-          )) as Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>;
-          const calls = sim?.[0]?.calls ?? [];
-          if (calls[0]?.status !== "0x1" || calls[1]?.status !== "0x1" || calls[2]?.status !== "0x1") continue;
-          const b0 = calls[0].returnData && calls[0].returnData.length >= 66 ? BigInt(calls[0].returnData) : 0n;
-          const b1 = calls[2].returnData && calls[2].returnData.length >= 66 ? BigInt(calls[2].returnData) : 0n;
-          const funded = b1 > b0 ? b1 - b0 : 0n;
-          if (funded > 0n && funded + 4n >= params.targetAmount) {
-            return donorCall;
-          }
-        } catch (err) {
-          if (input.isRateLimitError(err)) throw err;
-        }
+      if (logDonors.length > 0) {
+        const richLog = await screenRichByMulticall(logDonors);
+        const logCandidates = richLog.length > 0 ? richLog : logDonors;
+        for (const d of logCandidates) triedDonors.add(d);
+        const logHit = await trySimDonors(logCandidates);
+        if (logHit) return logHit;
+      }
+      const remainingDonors = donors.filter((d) => !triedDonors.has(d));
+      if (remainingDonors.length > 0) {
+        const remHit = await trySimDonors(remainingDonors);
+        if (remHit) return remHit;
       }
       return null;
     })();
@@ -1779,10 +1770,10 @@ export function createRpcRule43CausalProbers(input: {
         );
         const allCalls = fusedSim?.[0]?.calls ?? [];
         const txKPos = prefixCallsPre.length + batchCalls.length;
-        if (allCalls.length === prefixCallsPre.length + batchCalls.length + 1 + batchCalls.length) {
-          if (allCalls[txKPos]?.status !== "0x1") {
-            return emptyRes("tx_k reverted during eth_simulateV1 prefix replay", "sim_failed", skipBySelector);
-          }
+        if (
+          allCalls.length === prefixCallsPre.length + batchCalls.length + 1 + batchCalls.length &&
+          allCalls[txKPos]?.status === "0x1"
+        ) {
           preSimCalls = allCalls;
           postSimCalls = allCalls;
           preBatchOffset = prefixCallsPre.length;
@@ -2160,8 +2151,10 @@ export function createRpcRule43CausalProbers(input: {
         const fusedSim = await runSim([...prefixCallsPre, ...batchCalls, txKCallSup, ...batchCalls], fusedOverrides);
         const allCalls = fusedSim?.[0]?.calls ?? [];
         const txKPos = prefixCallsPre.length + batchCalls.length;
-        if (allCalls.length === prefixCallsPre.length + batchCalls.length + 1 + batchCalls.length) {
-          if (allCalls[txKPos]?.status !== "0x1") return null;
+        if (
+          allCalls.length === prefixCallsPre.length + batchCalls.length + 1 + batchCalls.length &&
+          allCalls[txKPos]?.status === "0x1"
+        ) {
           preSimCalls = allCalls;
           postSimCalls = allCalls;
           preBatchOffset = prefixCallsPre.length;

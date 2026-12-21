@@ -2597,12 +2597,20 @@ export async function tryZeroAnvil5AReplay(input: {
           const rawTxs = Array.isArray(fullBlk.transactions) ? (fullBlk.transactions as Record<string, any>[]) : [];
           if (rawTxs.length > txIndex) {
             const parsedPrefix: Record<string, unknown>[] = [];
+            let incompletePrefix = false;
             for (let i = 0; i < txIndex; i++) {
-              const c = rawBlockTxToSimulateCall(rawTxs[i]!, blockBaseFee);
-              if (c) parsedPrefix.push(c);
+              const rawTx = rawTxs[i]!;
+              const txType = rawTx?.type != null ? Number(BigInt(rawTx.type)) : 0;
+              const c = rawBlockTxToSimulateCall(rawTx, blockBaseFee);
+              if (c) {
+                parsedPrefix.push(c);
+              } else if (txType !== 3) {
+                incompletePrefix = true;
+                break;
+              }
             }
             simTxK = rawBlockTxToSimulateCall(rawTxs[txIndex]!, blockBaseFee);
-            if (!hasActorCollision(parsedPrefix)) {
+            if (!incompletePrefix && !hasActorCollision(parsedPrefix)) {
               prefixTxs5A = parsedPrefix;
               usePrefixFor5A = true;
             }
@@ -2670,11 +2678,13 @@ export async function tryZeroAnvil5AReplay(input: {
       const flowHash5A = keccak256(toUtf8Bytes(`acceptance-5a:${txHash}:${witnessInput.programEntry.programKey}`));
       const prog5A = new RuntimeAmountProgram()
         .run(withRuntimeHopContext(0, flowHash5A, forwardLeg.program), 0, 1);
-      const baseOverrides5A = {
+      const baseOverrides5A: Record<string, string> = {
         number: `0x${blockNumber.toString(16)}`,
         time: `0x${blockTs.toString(16)}`,
         gasLimit: blockGasLimit ?? "0x1c9c380",
         baseFeePerGas: blockBaseFee ?? "0x3b9aca00",
+        ...(blockMiner && /^0x[0-9a-fA-F]{40}$/.test(blockMiner) ? { feeRecipient: blockMiner.toLowerCase() } : {}),
+        ...(blockPrevRandao && /^0x[0-9a-fA-F]{64}$/.test(blockPrevRandao) ? { prevRandao: blockPrevRandao.toLowerCase() } : {}),
       };
 
       let fundingOverrides5A: Record<string, unknown> = {};
@@ -2819,8 +2829,14 @@ export async function tryZeroAnvil5AReplay(input: {
     if (!usePrefixFor5A && txIndex > 0) {
       const parsed: Record<string, unknown>[] = [];
       for (let i = 0; i < txIndex; i++) {
-        const c = rawBlockTxToSimulateCall(rawTxs5B[i]!, blockBaseFee);
-        if (c) parsed.push(c);
+        const rawTx = rawTxs5B[i]!;
+        const txType = rawTx?.type != null ? Number(BigInt(rawTx.type)) : 0;
+        const c = rawBlockTxToSimulateCall(rawTx, blockBaseFee);
+        if (c) {
+          parsed.push(c);
+        } else if (txType !== 3) {
+          return null;
+        }
       }
       prefixTxs5A = parsed;
     }

@@ -536,18 +536,36 @@ export class AnvilStateBackend implements StateBackend {
   }
 
   /**
-   * Reuses an already-ready Anvil fork positioned immediately before `tx_k` (e.g. after Stage 5A
-   * forked `blockNumber - 1` and mined `0..txIndex-1`), applying ONLY `tx_k` on top without
-   * killing/restarting Anvil or re-replaying the historical prefix (cuts fallback 5B CU by ~50%).
+   * Reuses an already-forked Anvil at `blockNumber - 1` (txIndex === 0 only, where block `B`
+   * has not yet been mined!) by locking exact block `B` header context (`timestamp`, `baseFee`,
+   * `coinbase`, `prevRandao`) and applying `tx_k` directly without restarting Anvil.
    */
-  async applyVictimTxOnReadyPreFork(params: VictimStateParams): Promise<VictimStateResult> {
+  async applyVictimTxOnReadyPreFork(params: VictimStateParams, targetBlockHeader?: any): Promise<VictimStateResult> {
     if (!this.provider) throw new Error("Anvil backend not started");
+    if (params.transactionIndex !== 0) {
+      throw new Error("applyVictimTxOnReadyPreFork is restricted to txIndex === 0 to preserve single-block B context");
+    }
     const from = ethers.getAddress(params.from);
     const nonceBefore = await getTransactionCount(this.provider, from, "ready pre-fork check");
     if (nonceBefore !== params.nonce) {
       throw new Error(
         `ready pre-fork nonce mismatch for ${from}: got ${nonceBefore}, expected ${params.nonce}`,
       );
+    }
+    if (targetBlockHeader && typeof targetBlockHeader === "object") {
+      await setNextBlockContext(this.provider, targetBlockHeader);
+    } else {
+      const archive = new ethers.JsonRpcProvider(this.rpcUrl);
+      try {
+        const block = await withTimeout(
+          archive.send("eth_getBlockByNumber", ["0x" + params.blockNumber.toString(16), false]),
+          60_000,
+          `eth_getBlockByNumber ${params.blockNumber}`,
+        );
+        await setNextBlockContext(this.provider, block);
+      } finally {
+        archive.destroy();
+      }
     }
     const appliedTxHash = await this.applyRawTx(params.rawTx);
     if (appliedTxHash.toLowerCase() !== params.txHash.toLowerCase()) {

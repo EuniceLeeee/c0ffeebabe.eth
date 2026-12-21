@@ -1106,16 +1106,22 @@ export async function prepareAndRunAnvilWitnessSession<T>(input: {
   );
   if (!postLoadedFromDump) {
     let appliedOnReadyFork = false;
-    if (forkedAtPreParentAndStateReady && tx.serialized) {
+    // Only reuse the 5A fork directly when txIndex === 0 (block B not yet mined!) so tx_k executes
+    // inside exact block B context; for txIndex > 0, prepareVictimPostState mines 0..txIndex in one block B.
+    if (forkedAtPreParentAndStateReady && txIndex === 0 && tx.serialized) {
       try {
-        await input.state.applyVictimTxOnReadyPreFork({
-          txHash: tx.hash,
-          rawTx: tx.serialized,
-          blockNumber,
-          transactionIndex: txIndex,
-          from: tx.from,
-          nonce: tx.nonce,
-        });
+        const blkB = await input.fetchBlockByNumber(blockNumber).catch(() => undefined);
+        await input.state.applyVictimTxOnReadyPreFork(
+          {
+            txHash: tx.hash,
+            rawTx: tx.serialized,
+            blockNumber,
+            transactionIndex: txIndex,
+            from: tx.from,
+            nonce: tx.nonce,
+          },
+          blkB,
+        );
         appliedOnReadyFork = true;
         if (input.sourceStore) {
           const dumpPost = await tryCaptureAnvilDump(input.state);

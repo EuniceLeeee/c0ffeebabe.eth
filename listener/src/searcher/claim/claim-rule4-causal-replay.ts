@@ -692,10 +692,10 @@ export function createJsonRpcClaimRule43Probers(input: {
         const fusedSim = await runSim([...prefixPre, ...readCalls, txKCall, ...readCalls]);
         const allCalls = fusedSim?.[0]?.calls ?? [];
         const txKPos = prefixPre.length + readCalls.length;
-        if (allCalls.length === prefixPre.length + readCalls.length + 1 + readCalls.length) {
-          if (allCalls[txKPos]?.status !== "0x1") {
-            return emptyRes("tx_k reverted during eth_simulateV1 prefix replay", "sim_failed");
-          }
+        if (
+          allCalls.length === prefixPre.length + readCalls.length + 1 + readCalls.length &&
+          allCalls[txKPos]?.status === "0x1"
+        ) {
           preCalls = allCalls;
           postCalls = allCalls;
           preOffset = prefixPre.length;
