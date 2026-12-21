@@ -1254,10 +1254,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
   const triggerClosurePrewarmForHead = (targetHead: BackrunBlockHeader | undefined): void => {
     if (!localR2Runner || !targetHead || stopped || !graph.ready) return;
     void (async () => {
-      // Ensure frozen closure is built off-thread (up to maxHops - 1 base hops) before reading core counterparty pools.
       const maxBaseHops = Math.max(1, Math.min(5, Math.trunc((runtime.enumerationMaxHops ?? 4) - 1)));
-      await graph.buildFrozenClosureAsync({ allowProtocolRepeats: true, maxBaseHops }).catch(() => {});
-      if (stopped || head?.hash !== targetHead.hash) return;
       const obsHeader: BlockScanObservedHeader = {
         number: targetHead.number,
         hash: targetHead.hash,
@@ -1272,6 +1269,8 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         supportedFundingTokens.length > 0
           ? [...new Set([...supportedFundingTokens, ...fundingAssets])]
           : fundingAssets;
+      // Start local R2/R3a base-block prewarming IMMEDIATELY at t=0ms of the new block concurrently
+      // with the off-thread frozen closure rebuild (never stalling hot-slot prewarm behind closure).
       const coreClosureAddresses = collectClosurePrewarmAddresses({
         graph,
         fundingAssets: orderedFundingAssets,
@@ -1280,10 +1279,13 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         ownerAddress,
         maxCorePools: 80,
       });
-      await localR2Runner.prewarmBaseBlock({
-        header: obsHeader,
-        coreClosureAddresses,
-      });
+      await Promise.all([
+        graph.buildFrozenClosureAsync({ allowProtocolRepeats: true, maxBaseHops }).catch(() => {}),
+        localR2Runner.prewarmBaseBlock({
+          header: obsHeader,
+          coreClosureAddresses,
+        }),
+      ]);
     })().catch((err) => {
       log(
         `state-stream local r2/r3a prewarmBaseBlock error block=${targetHead.number}: ` +

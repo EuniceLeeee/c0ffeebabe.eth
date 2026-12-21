@@ -642,3 +642,103 @@ test("Track B1 Live Fix 3: 1-RTT debug_traceCall prestateTracer learns multi-slo
   assert.equal(warmOut.outcomes[0]!.ok, true);
   assert.equal(BigInt(warmOut.outcomes[0]!.calls[0]!.returnData), 40n, "StreamBaseCache must hold canonical 30 (never tainted 999)");
 });
+
+test("Track B1 Live Fix 4: background learner deduplicates by full calldata digest so distinct cycles sharing envelope id r3a-c0 and 0xba7c200000000001 prefix never collide", async (t) => {
+  const CALLER = addrN(0xe001);
+  const ROUTER = addrN(0xe002);
+  const FEE_RECIP = addrN(0xe003);
+  // ROUTER reads storage slot = calldataload(36) and returns it:
+  // push1 0x24 calldataload sload push1 0 mstore push1 32 push1 0 return
+  const routerCode = "0x6024355460005260206000f3";
+
+  const header: BlockScanObservedHeader = {
+    number: 26_680_050,
+    hash: "0x" + "55".repeat(32),
+    parentHash: "0x" + "54".repeat(32),
+    timestamp: 1_800_000_600,
+    baseFeePerGas: 1_000_000_000n,
+    gasLimit: 60_000_000n,
+    gasUsed: 15_000_000n,
+    transactionHashes: [],
+  };
+  const targetEnv = {
+    number: header.number + 1,
+    timestamp: header.timestamp + 12,
+    gasLimit: Number(header.gasLimit),
+    baseFeePerGas: Number(header.baseFeePerGas),
+    feeRecipient: FEE_RECIP,
+  };
+
+  const runner = new StateStreamLocalR2Runner({
+    mode: "on",
+    r3aMode: "on",
+    enableBackgroundLearner: true,
+    maxThreads: 2,
+    prewarmRpcBatch: async (calls) =>
+      calls.map((c) => {
+        if (c.method === "eth_getStorageAt") {
+          const slotBig = BigInt(String(c.params[1]));
+          return word32(slotBig * 100n);
+        }
+        if (c.method === "eth_getBalance") return "0x0";
+        if (c.method === "eth_getTransactionCount") return "0x1";
+        if (c.method === "eth_getCode") return routerCode;
+        throw new Error(`unexpected ${c.method}`);
+      }),
+  });
+  t.after(() => runner.close());
+
+  await runner.setBlock({
+    header,
+    feeRecipient: FEE_RECIP,
+    baseAccounts: [
+      { address: CALLER, balance: "0x1000000000000000", nonce: 1 },
+      { address: ROUTER, balance: "0x0", nonce: 1, code: routerCode },
+      { address: FEE_RECIP, balance: "0x0", nonce: 0, exists: false },
+    ],
+    baseStorage: [],
+    triggerPrewarm: false,
+  });
+
+  // 4 distinct cycles that ALL share id="r3a-probe-c0", to=ROUTER, and identical first 36 bytes (`0xba7c200000000001...`),
+  // differing ONLY at byte offset 36+ (exceeding MAX_INPROC_LEARNER_ATTEMPTS = 2 if keyed on id + data.slice(0, 18)!).
+  const shared36BytePrefix = "0xba7c2000" + "00000001" + "00".repeat(28);
+  for (let slotIdx = 1n; slotIdx <= 4n; slotIdx++) {
+    const calldata = shared36BytePrefix + word32(slotIdx).slice(2);
+    const missRes = await runner.runEnvelopes({
+      header,
+      targetEnv,
+      requiredCodeBundleIds: [],
+      skipWitness: true,
+      envelopes: [
+        {
+          id: "r3a-probe-c0",
+          stateOverrides: [],
+          calls: [{ from: CALLER, to: ROUTER, data: calldata, gasLimit: 150_000 }],
+        },
+      ],
+    });
+    assert.equal(missRes.outcomes[0]!.ok, false);
+    await runner.waitForLearner();
+
+    const hitRes = await runner.runEnvelopes({
+      header,
+      targetEnv,
+      requiredCodeBundleIds: [],
+      skipWitness: true,
+      envelopes: [
+        {
+          id: "r3a-probe-c0",
+          stateOverrides: [],
+          calls: [{ from: CALLER, to: ROUTER, data: calldata, gasLimit: 150_000 }],
+        },
+      ],
+    });
+    assert.equal(
+      hitRes.outcomes[0]!.ok,
+      true,
+      `cycle ${slotIdx} sharing id=r3a-probe-c0 and 36-byte prefix must still be learned without key collision`,
+    );
+    assert.equal(BigInt(hitRes.outcomes[0]!.calls[0]!.returnData), slotIdx * 100n);
+  }
+});

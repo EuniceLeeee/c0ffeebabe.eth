@@ -46,7 +46,7 @@ import type { BackrunOverlayCycleCandidate, BackrunPostVictimEdgeQuote } from ".
 const WETH_LOWER = ADDR.WETH.toLowerCase();
 const ZERO_ADDR = "0x0000000000000000000000000000000000000000";
 const SLOT_ORDER_STEP = 268_435_456; // 2^28, matches Rust SLOT_ORDER_STEP
-const MAX_DYNAMIC_CLOSURE_HUBS = 64;
+const MAX_DYNAMIC_CLOSURE_HUBS = 48;
 const AUTO_CORE_HUB_LIMIT = 16;
 
 export interface BackrunEdgeRecord {
@@ -456,6 +456,16 @@ export class BackrunOverlayGraph {
   private closureBuiltMaxBaseHops = 0;
   private readonly closureBuiltHubTokenIds = new Set<number>();
   private closureBuildInFlight: Promise<FrozenClosureBuildStats | undefined> | undefined;
+  private closureBuildInFlightMeta:
+    | {
+        readonly rev: number;
+        readonly allowProtocolRepeats: boolean;
+        readonly maxBaseHops: number;
+        readonly hubIds: ReadonlySet<number>;
+        readonly promise: Promise<FrozenClosureBuildStats | undefined>;
+      }
+    | undefined;
+  private lastClosureCorePoolAddresses: readonly string[] = [];
 
   private readonly buyOffersByToken = new Map<string, Map<string, Offer>>();
   private readonly sellOffersByToken = new Map<string, Map<string, Offer>>();
@@ -675,8 +685,25 @@ export class BackrunOverlayGraph {
       );
       this.closureBuiltHubTokenIds.clear();
       for (const id of hubIds) this.closureBuiltHubTokenIds.add(id);
+      this.refreshCachedClosureCorePools();
     }
     return stats;
+  }
+
+  private refreshCachedClosureCorePools(): void {
+    if (!this.session || typeof this.session.getClosureCorePools !== "function") return;
+    const rawPoolIds = this.session.getClosureCorePools(256);
+    const addrs: string[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < rawPoolIds.length; i++) {
+      const addr = this.poolAddressByPoolId.get(rawPoolIds[i]!);
+      if (!addr || seen.has(addr)) continue;
+      seen.add(addr);
+      addrs.push(addr);
+    }
+    if (addrs.length > 0) {
+      this.lastClosureCorePoolAddresses = Object.freeze(addrs);
+    }
   }
 
   /**
@@ -700,12 +727,17 @@ export class BackrunOverlayGraph {
       this.closureBuiltMaxBaseHops >= maxBaseHops &&
       hubIds.every((id) => this.closureBuiltHubTokenIds.has(id))
     ) {
-      if (typeof this.session.buildFrozenClosure === "function") {
-        return options.maxBaseHops !== undefined
-          ? this.session.buildFrozenClosure(Uint32Array.from(hubIds), this.closureBuiltAllowProtocolRepeats, maxBaseHops)
-          : this.session.buildFrozenClosure(Uint32Array.from(hubIds), this.closureBuiltAllowProtocolRepeats);
-      }
       return undefined;
+    }
+    if (
+      this.closureBuildInFlight !== undefined &&
+      this.closureBuildInFlightMeta?.promise === this.closureBuildInFlight &&
+      this.closureBuildInFlightMeta.rev === rev &&
+      (this.closureBuildInFlightMeta.allowProtocolRepeats || !allowProtocolRepeats) &&
+      this.closureBuildInFlightMeta.maxBaseHops >= maxBaseHops &&
+      hubIds.every((id) => this.closureBuildInFlightMeta!.hubIds.has(id))
+    ) {
+      return this.closureBuildInFlight;
     }
     if (typeof this.session.buildFrozenClosureAsync === "function") {
       const pending =
@@ -713,6 +745,13 @@ export class BackrunOverlayGraph {
           ? this.session.buildFrozenClosureAsync(Uint32Array.from(hubIds), allowProtocolRepeats, maxBaseHops)
           : this.session.buildFrozenClosureAsync(Uint32Array.from(hubIds), allowProtocolRepeats);
       this.closureBuildInFlight = pending;
+      this.closureBuildInFlightMeta = {
+        rev,
+        allowProtocolRepeats,
+        maxBaseHops,
+        hubIds: new Set(hubIds),
+        promise: pending,
+      };
       try {
         const stats = await pending;
         if (this.closureBaseRevision === rev) {
@@ -721,11 +760,13 @@ export class BackrunOverlayGraph {
           this.closureBuiltMaxBaseHops = Math.max(this.closureBuiltMaxBaseHops, maxBaseHops);
           this.closureBuiltHubTokenIds.clear();
           for (const id of hubIds) this.closureBuiltHubTokenIds.add(id);
+          this.refreshCachedClosureCorePools();
         }
         return stats;
       } finally {
         if (this.closureBuildInFlight === pending) {
           this.closureBuildInFlight = undefined;
+          this.closureBuildInFlightMeta = undefined;
         }
       }
     }
@@ -743,28 +784,36 @@ export class BackrunOverlayGraph {
     if (cap === 0 || !this.session) return Object.freeze([]);
 
     if (typeof this.session.getClosureCorePools === "function") {
+      // Never block the Node.js event loop building closure synchronously on live full-scale graphs
+      // (>5,000 edges) or while an async closure build is already in flight!
       if (
         this.closureBuiltRevision !== this.closureBaseRevision &&
-        typeof this.session.buildFrozenClosure === "function"
+        typeof this.session.buildFrozenClosure === "function" &&
+        this.edgesById.size <= 5_000 &&
+        this.closureBuildInFlight === undefined
       ) {
         const hubIds = this.collectClosureHubTokenIds();
         if (hubIds.length >= 2) {
           this.buildFrozenClosure({ allowProtocolRepeats: true, maxBaseHops: 3 });
         }
       }
-      const rawPoolIds = this.session.getClosureCorePools(Math.max(cap * 2, cap + 32));
-      const addrs: string[] = [];
-      const seen = new Set<string>();
-      for (let i = 0; i < rawPoolIds.length; i++) {
-        const pid = rawPoolIds[i]!;
-        const addr = this.poolAddressByPoolId.get(pid);
-        if (!addr || seen.has(addr)) continue;
-        seen.add(addr);
-        addrs.push(addr);
-        if (addrs.length >= cap) break;
-      }
-      if (addrs.length > 0) {
-        return Object.freeze(addrs);
+      if (this.closureBuiltRevision === this.closureBaseRevision) {
+        const rawPoolIds = this.session.getClosureCorePools(Math.max(cap * 2, cap + 32));
+        const addrs: string[] = [];
+        const seen = new Set<string>();
+        for (let i = 0; i < rawPoolIds.length; i++) {
+          const pid = rawPoolIds[i]!;
+          const addr = this.poolAddressByPoolId.get(pid);
+          if (!addr || seen.has(addr)) continue;
+          seen.add(addr);
+          addrs.push(addr);
+          if (addrs.length >= cap) break;
+        }
+        if (addrs.length > 0) {
+          return Object.freeze(addrs);
+        }
+      } else if (this.lastClosureCorePoolAddresses.length > 0) {
+        return Object.freeze(this.lastClosureCorePoolAddresses.slice(0, cap));
       }
     }
 

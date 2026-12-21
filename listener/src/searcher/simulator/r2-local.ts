@@ -1,5 +1,5 @@
 import { type ChildProcessByStdio, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
@@ -31,19 +31,21 @@ const HARD_MAX_LOCAL_THREADS = 2;
 const HARD_MAX_INPROC_THREADS = 3;
 const DEFAULT_MAX_WITNESS_ENTRIES = 1_024;
 const HARD_MAX_WITNESS_ENTRIES = 4_096;
-const MAX_INPROC_LEARNER_QUEUE = 8;
-const MAX_INPROC_R3A_LEARNER_QUEUE = 24;
+const MAX_INPROC_LEARNER_QUEUE = 64;
+const MAX_INPROC_R3A_LEARNER_QUEUE = 128;
+const INPROC_LEARNER_CONCURRENCY = 2;
 const MAX_INPROC_LEARNER_ATTEMPTS = 2;
 const MAX_INPROC_LEARNER_STEPS = 64;
 const MAX_INPROC_ANCESTOR_WALK = 8;
 const INPROC_LEARNER_RPC_TIMEOUT_MS = 2_500;
 const HARD_WATCHDOG_OVERFLOW_MS = 3_000;
 const PREWARM_BATCH_TIMEOUT_MS = 2_500;
-const DEFAULT_MAX_HOT_ACCOUNTS = 512;
-const DEFAULT_MAX_HOT_SLOTS = 2_048;
-const DEFAULT_R3A_MAX_HOT_ACCOUNTS = 1_024;
-const DEFAULT_R3A_MAX_HOT_SLOTS = 4_096;
+const DEFAULT_MAX_HOT_ACCOUNTS = 1_024;
+const DEFAULT_MAX_HOT_SLOTS = 4_096;
+const DEFAULT_R3A_MAX_HOT_ACCOUNTS = 2_048;
+const DEFAULT_R3A_MAX_HOT_SLOTS = 12_288;
 const PREWARM_RPC_CHUNK = 128;
+const PREWARM_STORAGE_RPC_CHUNK = 256;
 const PREWARM_YIELD_MAX_MS = 60;
 const PREWARM_YIELD_STEP_MS = 10;
 const PREWARM_BUSY_WAIT_MAX_MS = 80;
@@ -689,7 +691,7 @@ async function defaultHttpJsonRpcBatch(
       params: c.params,
     })),
   );
-  const maxAttempts = 3;
+  const maxAttempts = 4;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (signal?.aborted) throw signal.reason ?? new Error("prewarm RPC aborted");
     const res = await fetch(rpcUrl, {
@@ -699,7 +701,7 @@ async function defaultHttpJsonRpcBatch(
       ...(signal ? { signal } : {}),
     });
     if ((res.status === 429 || res.status === 502 || res.status === 503) && attempt + 1 < maxAttempts) {
-      await sleepMs(80 * (attempt + 1) + Math.floor(Math.random() * 40));
+      await sleepMs(180 * (1 << attempt) + Math.floor(Math.random() * 60));
       continue;
     }
     if (!res.ok) throw new Error(`prewarm RPC HTTP ${res.status}`);
@@ -733,7 +735,7 @@ async function defaultHttpJsonRpcBatch(
       byId.set(item.id, item.result);
     }
     if (sawTransientThrottle) {
-      await sleepMs(80 * (attempt + 1) + Math.floor(Math.random() * 40));
+      await sleepMs(180 * (1 << attempt) + Math.floor(Math.random() * 60));
       continue;
     }
     return calls.map((_, idx) => {
@@ -1935,8 +1937,8 @@ export class StateStreamLocalR2Runner {
     // Fetch storage slots in bounded chunks (ALWAYS refreshed per block; covers proxy implementation slots)
     // and commit each wave immediately (max 2 concurrent waves when clear to respect RPC CU/s limits).
     const storageChunks: Array<Array<[string, string]>> = [];
-    for (let i = 0; i < slotPairs.length; i += PREWARM_RPC_CHUNK) {
-      storageChunks.push(slotPairs.slice(i, i + PREWARM_RPC_CHUNK));
+    for (let i = 0; i < slotPairs.length; i += PREWARM_STORAGE_RPC_CHUNK) {
+      storageChunks.push(slotPairs.slice(i, i + PREWARM_STORAGE_RPC_CHUNK));
     }
     for (let i = 0; i < storageChunks.length; ) {
       const slotState = await this.waitForP2Slot(parentHash, seq);
@@ -2533,15 +2535,35 @@ export class StateStreamLocalR2Runner {
 
   private enqueueInProcLearnJob(job: InProcLearnJob): boolean {
     if (this.closed || (!this.prewarmRpcBatch && !this.rpcUrl)) return false;
-    const maxQueue = this.r3aMode !== "off" ? MAX_INPROC_R3A_LEARNER_QUEUE : MAX_INPROC_LEARNER_QUEUE;
+    const isPriorityR3a = job.skipWitness === true;
+    const maxQueue =
+      this.r3aMode !== "off"
+        ? isPriorityR3a
+          ? MAX_INPROC_R3A_LEARNER_QUEUE
+          : MAX_INPROC_LEARNER_QUEUE
+        : MAX_INPROC_LEARNER_QUEUE;
     if (this.inprocLearnerQueue.length >= maxQueue) return false;
-    const key = job.envelope
-      ? `${job.generation}:env:${job.envelope.id}:${job.envelope.calls.map((c) => `${c.to}:${c.data.slice(0, 18)}`).join(",")}`
-      : `${job.generation}:key:${job.initialMissKind ?? ""}:${job.initialMissAddress ?? ""}:${job.initialMissSlot ?? ""}`;
+    let key: string;
+    if (job.envelope && job.envelope.calls.length > 0) {
+      const h = createHash("sha256");
+      for (const c of job.envelope.calls) {
+        h.update(c.to.toLowerCase());
+        h.update(":");
+        h.update(c.data.toLowerCase());
+        h.update("|");
+      }
+      key = `${job.generation}:call:${h.digest("hex").slice(0, 24)}`;
+    } else {
+      key = `${job.generation}:key:${job.initialMissKind ?? ""}:${(job.initialMissAddress ?? "").toLowerCase()}:${(job.initialMissSlot ?? "").toLowerCase()}`;
+    }
     const attempts = this.inprocLearnerAttempts.get(key) ?? 0;
     if (attempts >= MAX_INPROC_LEARNER_ATTEMPTS) return false;
     this.inprocLearnerAttempts.set(key, attempts + 1);
-    this.inprocLearnerQueue.push(job);
+    if (isPriorityR3a) {
+      this.inprocLearnerQueue.unshift(job);
+    } else {
+      this.inprocLearnerQueue.push(job);
+    }
     if (!this.inprocLearnerRunning) {
       this.inprocLearnerRunning = true;
       const drain = this.drainInProcLearnerQueue().finally(() => {
@@ -2578,16 +2600,25 @@ export class StateStreamLocalR2Runner {
 
   private async drainInProcLearnerQueue(): Promise<void> {
     try {
-      while (!this.closed && this.inprocLearnerQueue.length > 0) {
-        const job = this.inprocLearnerQueue.shift()!;
-        if (job.generation !== this.inprocLearnerGeneration) continue;
-        try {
-          await this.executeInProcLearnJob(job);
-        } catch (err) {
-          this.onLog?.(
-            `[r2-local-inproc-learner] error: ${err instanceof Error ? err.message : String(err)}`,
-          );
+      const runWorker = async (): Promise<void> => {
+        while (!this.closed && this.inprocLearnerQueue.length > 0) {
+          const job = this.inprocLearnerQueue.shift();
+          if (!job || job.generation !== this.inprocLearnerGeneration) continue;
+          try {
+            await this.executeInProcLearnJob(job);
+          } catch (err) {
+            this.onLog?.(
+              `[r2-local-inproc-learner] error: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
         }
+      };
+      while (!this.closed && this.inprocLearnerQueue.length > 0) {
+        const workers: Promise<void>[] = [];
+        for (let w = 0; w < INPROC_LEARNER_CONCURRENCY; w++) {
+          workers.push(runWorker());
+        }
+        await Promise.all(workers);
       }
     } finally {
       this.inprocLearnerRunning = false;
@@ -2750,46 +2781,100 @@ export class StateStreamLocalR2Runner {
       }
       return;
     }
+    const env = job.envelope;
 
-    if (!(await this.waitForP3LearnerSlot(job))) return;
+    if (!isCurrent()) return;
 
-    // Collect external stateDiff pairs for post-convergence base prefetching.
+    const learnerSupportsSkipWitness =
+      typeof this.inprocEngine!.supportsSkipWitness === "function" &&
+      this.inprocEngine!.supportsSkipWitness();
+
+    // 0-RPC precheck: if an earlier learner job or block-start prewarm already populated the initial
+    // missing slot/account while this job sat in the queue, test locally first (~0.15ms, 0 CU)!
+    if (
+      (job.initialMissKind === "storage" &&
+        job.initialMissAddress &&
+        job.initialMissSlot &&
+        this.prewarmedSlotsForHead.has(
+          `${job.initialMissAddress.toLowerCase()}:${job.initialMissSlot.toLowerCase()}`,
+        )) ||
+      (job.initialMissKind === "account" &&
+        job.initialMissAddress &&
+        this.prewarmedAccountsForHead.has(job.initialMissAddress.toLowerCase()))
+    ) {
+      const quickJson = await this.inprocEngine!.executeEnvelopesAsync(
+        JSON.stringify({
+          chainId: this.chainId,
+          parentHash: job.parentHash,
+          targetEnv: {
+            ...job.targetEnv,
+            feeRecipient: job.targetEnv.feeRecipient.toLowerCase(),
+          },
+          requiredCodeBundleIds: [...job.requiredCodeBundleIds],
+          maxThreads: 1,
+          learnOnMiss: false,
+          ...(job.skipWitness && learnerSupportsSkipWitness ? { skipWitness: true } : {}),
+          envelopes: [env],
+        }),
+      );
+      if (!isCurrent()) return;
+      const quickParsed = JSON.parse(quickJson) as InProcStreamResponse;
+      const quickOut = quickParsed.outcomes?.[0];
+      if (quickOut?.ok) return;
+      if (quickOut?.cacheMiss) {
+        job = {
+          ...job,
+          ...(quickOut.missKind ? { initialMissKind: quickOut.missKind } : {}),
+          ...(quickOut.missAddress ? { initialMissAddress: quickOut.missAddress } : {}),
+          ...(quickOut.missSlot ? { initialMissSlot: quickOut.missSlot } : {}),
+        };
+      }
+    }
+
+    // Collect external stateDiff pairs for post-convergence base prefetching (only un-prewarmed slots!).
     const initialAddrs: string[] = [job.targetEnv.feeRecipient];
     const externalStateDiffPairs: Array<[string, string]> = [];
-    for (const ov of job.envelope.stateOverrides) {
+    for (const ov of env.stateOverrides) {
       if (ov.balance === undefined || ov.nonce === undefined || (ov.code === undefined && ov.codeBundleId === undefined)) {
         initialAddrs.push(ov.address);
       }
       if (ov.balance === undefined && ov.nonce === undefined && ov.code === undefined && ov.codeBundleId === undefined && ov.stateDiff) {
+        const addrLower = ov.address.toLowerCase();
         for (const [slot] of ov.stateDiff) {
-          externalStateDiffPairs.push([ov.address, slot]);
+          const slotLower = slot.toLowerCase();
+          if (!this.prewarmedSlotsForHead.has(`${addrLower}:${slotLower}`)) {
+            externalStateDiffPairs.push([addrLower, slotLower]);
+          }
         }
       }
     }
-    for (const c of job.envelope.calls) {
+    for (const c of env.calls) {
       initialAddrs.push(c.from, c.to);
     }
     if (job.initialMissAddress) initialAddrs.push(job.initialMissAddress);
 
-    // 1-RTT `debug_traceCall` (`prestateTracer`) fast path on live HTTP RPC:
-    // resolves ALL 40-80 touched accounts & storage slots (including explicit 0x00..00 zero slots)
-    // across multi-hop SolverBatchProbe / R2 probes in ONE round-trip instead of 40+ serial RTTs,
-    // strictly excluding any `stateOverrides` / `stateDiff`-tainted fields from `StreamBaseCache`!
-    let prestateWarmed = false;
-    if (
-      this.rpcUrl &&
-      !this.prewarmRpcBatch &&
-      !this.prestateTraceUnsupported &&
-      job.initialMissKind !== "block_hash" &&
-      job.envelope.calls.length > 0
-    ) {
+    // Helper: 1-RTT `debug_traceCall` (`prestateTracer`) multi-slot resolver (309 CU, 1 round-trip).
+    // Used immediately for multi-hop `r3a` `SolverBatchProbe` cycles (`job.skipWitness === true`)
+    // and account misses, and escalated to on step 2 for multi-slot `r2` probes (while 1-2 slot `r2`
+    // storage misses stay on 20-CU `eth_getStorageAt`).
+    const tryPrestateTrace = async (): Promise<boolean> => {
+      if (
+        !this.rpcUrl ||
+        this.prewarmRpcBatch ||
+        this.prestateTraceUnsupported ||
+        job.initialMissKind === "block_hash" ||
+        env.calls.length === 0 ||
+        !isCurrent()
+      ) {
+        return false;
+      }
       try {
-        const call0 = job.envelope.calls[0]!;
+        const call0 = env.calls[0]!;
         const taintedAccountAddrs = new Set<string>();
         const taintedSlotsByAddr = new Map<string, Set<string>>();
         const traceStateOverrides: Record<string, Record<string, unknown>> = {};
         let bundleMissing = false;
-        for (const ov of job.envelope.stateOverrides) {
+        for (const ov of env.stateOverrides) {
           const addrLower = ov.address.toLowerCase();
           const rec: Record<string, unknown> = {};
           if (ov.balance !== undefined) {
@@ -2829,123 +2914,124 @@ export class StateStreamLocalR2Runner {
             traceStateOverrides[addrLower] = rec;
           }
         }
-        if (!bundleMissing && isCurrent()) {
-          const traceParams = [
-            {
-              from: call0.from,
-              to: call0.to,
-              data: call0.data,
-              value: call0.value ?? "0x0",
-              gas: `0x${call0.gasLimit.toString(16)}`,
-              gasPrice: `0x${(call0.gasPrice ?? job.targetEnv.baseFeePerGas).toString(16)}`,
+        if (bundleMissing || !isCurrent()) return false;
+        const traceParams = [
+          {
+            from: call0.from,
+            to: call0.to,
+            data: call0.data,
+            value: call0.value ?? "0x0",
+            gas: `0x${call0.gasLimit.toString(16)}`,
+            gasPrice: `0x${(call0.gasPrice ?? job.targetEnv.baseFeePerGas).toString(16)}`,
+          },
+          blockTag,
+          {
+            tracer: "prestateTracer",
+            blockOverrides: {
+              number: `0x${job.targetEnv.number.toString(16)}`,
+              time: `0x${job.targetEnv.timestamp.toString(16)}`,
+              gasLimit: `0x${job.targetEnv.gasLimit.toString(16)}`,
+              baseFeePerGas: `0x${job.targetEnv.baseFeePerGas.toString(16)}`,
+              feeRecipient: job.targetEnv.feeRecipient.toLowerCase(),
+              ...(job.targetEnv.prevrandao ? { prevRandao: job.targetEnv.prevrandao.toLowerCase() } : {}),
             },
-            blockTag,
-            {
-              tracer: "prestateTracer",
-              blockOverrides: {
-                number: `0x${job.targetEnv.number.toString(16)}`,
-                time: `0x${job.targetEnv.timestamp.toString(16)}`,
-                gasLimit: `0x${job.targetEnv.gasLimit.toString(16)}`,
-                baseFeePerGas: `0x${job.targetEnv.baseFeePerGas.toString(16)}`,
-                feeRecipient: job.targetEnv.feeRecipient.toLowerCase(),
-                ...(job.targetEnv.prevrandao ? { prevRandao: job.targetEnv.prevrandao.toLowerCase() } : {}),
-              },
-              ...(Object.keys(traceStateOverrides).length > 0 ? { stateOverrides: traceStateOverrides } : {}),
-            },
-          ];
-          const traceArr = await fetcher(
-            [{ method: "debug_traceCall", params: traceParams }],
-            AbortSignal.timeout(INPROC_LEARNER_RPC_TIMEOUT_MS),
-          );
-          if (isCurrent() && Array.isArray(traceArr) && traceArr[0] && typeof traceArr[0] === "object") {
-            const prestate = traceArr[0] as Record<
-              string,
-              { balance?: unknown; nonce?: unknown; code?: unknown; storage?: Record<string, unknown> }
-            >;
-            const traceAccounts: LocalR2BaseAccount[] = [];
-            const traceStorage: LocalR2StorageEntry[] = [];
-            for (const [rawAddr, entry] of Object.entries(prestate)) {
-              const addr = rawAddr.toLowerCase();
-              if (!/^0x[0-9a-f]{40}$/.test(addr) || !entry || typeof entry !== "object") continue;
-              if (!taintedAccountAddrs.has(addr)) {
-                const balance =
-                  entry.balance !== undefined
-                    ? assertStrictHexQuantity(entry.balance, `prestate balance(${addr})`)
-                    : "0x0";
-                const nonce =
-                  entry.nonce === undefined
-                    ? 0
-                    : typeof entry.nonce === "number" && Number.isSafeInteger(entry.nonce) && entry.nonce >= 0
-                      ? entry.nonce
-                      : Number(BigInt(assertStrictHexQuantity(entry.nonce, `prestate nonce(${addr})`)));
-                const code =
-                  entry.code !== undefined ? assertStrictHexBytes(entry.code, `prestate code(${addr})`) : "0x";
-                if (code === "0x" && this.knownImmutableContractAddrs.has(addr)) {
-                  traceAccounts.push({ address: addr, balance, nonce, reuseCachedCode: true });
-                } else {
-                  const isZeroBal = BigInt(balance) === 0n;
-                  traceAccounts.push({
-                    address: addr,
-                    balance,
-                    nonce,
-                    ...(code !== "0x" ? { code } : {}),
-                    ...(isZeroBal && nonce === 0 && code === "0x" ? { exists: false } : {}),
-                  });
-                }
-                this.addHotAccount(addr);
-              }
-              if (entry.storage && typeof entry.storage === "object") {
-                const taintedSlots = taintedSlotsByAddr.get(addr);
-                for (const [rawSlot, rawVal] of Object.entries(entry.storage)) {
-                  const slot = rawSlot.toLowerCase();
-                  if (!HEX_WORD32_RE.test(slot) || taintedSlots?.has(slot)) continue;
-                  const val = assertStrictHexWord32(rawVal, `prestate storage(${addr}:${slot})`);
-                  traceStorage.push({ address: addr, slot, value: val });
-                  this.addHotSlot(addr, slot);
-                }
-              }
+            ...(Object.keys(traceStateOverrides).length > 0 ? { stateOverrides: traceStateOverrides } : {}),
+          },
+        ];
+        const traceArr = await fetcher(
+          [{ method: "debug_traceCall", params: traceParams }],
+          AbortSignal.timeout(INPROC_LEARNER_RPC_TIMEOUT_MS),
+        );
+        if (!isCurrent() || !Array.isArray(traceArr) || !traceArr[0] || typeof traceArr[0] !== "object") {
+          return false;
+        }
+        const prestate = traceArr[0] as Record<
+          string,
+          { balance?: unknown; nonce?: unknown; code?: unknown; storage?: Record<string, unknown> }
+        >;
+        const traceAccounts: LocalR2BaseAccount[] = [];
+        const traceStorage: LocalR2StorageEntry[] = [];
+        for (const [rawAddr, entry] of Object.entries(prestate)) {
+          const addr = rawAddr.toLowerCase();
+          if (!/^0x[0-9a-f]{40}$/.test(addr) || !entry || typeof entry !== "object") continue;
+          if (!taintedAccountAddrs.has(addr)) {
+            const balance =
+              entry.balance !== undefined
+                ? assertStrictHexQuantity(entry.balance, `prestate balance(${addr})`)
+                : "0x0";
+            const nonce =
+              entry.nonce === undefined
+                ? 0
+                : typeof entry.nonce === "number" && Number.isSafeInteger(entry.nonce) && entry.nonce >= 0
+                  ? entry.nonce
+                  : Number(BigInt(assertStrictHexQuantity(entry.nonce, `prestate nonce(${addr})`)));
+            const code =
+              entry.code !== undefined ? assertStrictHexBytes(entry.code, `prestate code(${addr})`) : "0x";
+            if (code === "0x" && this.knownImmutableContractAddrs.has(addr)) {
+              traceAccounts.push({ address: addr, balance, nonce, reuseCachedCode: true });
+            } else {
+              const isZeroBal = BigInt(balance) === 0n;
+              traceAccounts.push({
+                address: addr,
+                balance,
+                nonce,
+                ...(code !== "0x" ? { code } : {}),
+                ...(isZeroBal && nonce === 0 && code === "0x" ? { exists: false } : {}),
+              });
             }
-            if ((traceAccounts.length > 0 || traceStorage.length > 0) && isCurrent()) {
-              const raw = this.inprocEngine!.mergeLearnedPatch(
-                JSON.stringify({
-                  parentHash: job.parentHash,
-                  accounts: traceAccounts,
-                  storage: traceStorage,
-                  blockHashes: {},
-                }),
-              );
-              const parsed = JSON.parse(raw) as InProcStreamResponse;
-              if (!parsed.staleParent) {
-                this.learnedPatchesAppliedTotal++;
-                for (const acc of traceAccounts) this.prewarmedAccountsForHead.add(acc.address);
-                for (const st of traceStorage) this.prewarmedSlotsForHead.add(`${st.address}:${st.slot}`);
-                if (parsed.cachedCodeAddresses) {
-                  this.knownImmutableContractAddrs.clear();
-                  for (const a of parsed.cachedCodeAddresses) {
-                    this.knownImmutableContractAddrs.add(a.toLowerCase());
-                  }
-                }
-              }
+            this.addHotAccount(addr);
+          }
+          if (entry.storage && typeof entry.storage === "object") {
+            const taintedSlots = taintedSlotsByAddr.get(addr);
+            for (const [rawSlot, rawVal] of Object.entries(entry.storage)) {
+              const slot = rawSlot.toLowerCase();
+              if (!HEX_WORD32_RE.test(slot) || taintedSlots?.has(slot)) continue;
+              const val = assertStrictHexWord32(rawVal, `prestate storage(${addr}:${slot})`);
+              traceStorage.push({ address: addr, slot, value: val });
+              this.addHotSlot(addr, slot);
             }
-            // Also ensure any tainted/unwarmed initialAddrs (e.g. owner/executor/feeRecipient) have canonical base accounts.
-            const unwarmedInitial = initialAddrs.filter((a) => !this.prewarmedAccountsForHead.has(a.toLowerCase()));
-            if (unwarmedInitial.length > 0 && isCurrent()) {
-              await fetchAndMergeAccounts(unwarmedInitial);
-            }
-            prestateWarmed = true;
           }
         }
+        if ((traceAccounts.length > 0 || traceStorage.length > 0) && isCurrent()) {
+          const raw = this.inprocEngine!.mergeLearnedPatch(
+            JSON.stringify({
+              parentHash: job.parentHash,
+              accounts: traceAccounts,
+              storage: traceStorage,
+              blockHashes: {},
+            }),
+          );
+          const parsed = JSON.parse(raw) as InProcStreamResponse;
+          if (!parsed.staleParent) {
+            this.learnedPatchesAppliedTotal++;
+            for (const acc of traceAccounts) this.prewarmedAccountsForHead.add(acc.address);
+            for (const st of traceStorage) this.prewarmedSlotsForHead.add(`${st.address}:${st.slot}`);
+            if (parsed.cachedCodeAddresses) {
+              this.knownImmutableContractAddrs.clear();
+              for (const a of parsed.cachedCodeAddresses) {
+                this.knownImmutableContractAddrs.add(a.toLowerCase());
+              }
+            }
+          }
+        }
+        const unwarmedInitial = initialAddrs.filter((a) => !this.prewarmedAccountsForHead.has(a.toLowerCase()));
+        if (unwarmedInitial.length > 0 && isCurrent()) {
+          await fetchAndMergeAccounts(unwarmedInitial);
+        }
+        return true;
       } catch (traceErr) {
         const msg = (traceErr instanceof Error ? traceErr.message : String(traceErr)).toLowerCase();
         if (msg.includes("unsupported") || msg.includes("method not found") || msg.includes("does not exist")) {
           this.prestateTraceUnsupported = true;
         }
-        // Fall back seamlessly to iterative eth_getStorageAt / eth_getBalance learning below.
+        return false;
       }
-    }
+    };
 
-    // Fast path for storage/block_hash misses when prestateTracer was skipped or unavailable:
-    // fetch the exact missing key first without re-fetching already-cached accounts, then resolve iteratively.
+    const useImmediatePrestate = job.skipWitness === true || job.initialMissKind !== "storage";
+    let prestateWarmed = useImmediatePrestate ? await tryPrestateTrace() : false;
+
+    // Fast path for 1-2 slot storage/block_hash misses when immediate prestateTracer was deferred or unavailable:
     if (!prestateWarmed) {
       if (job.initialMissKind === "storage" && job.initialMissAddress && job.initialMissSlot) {
         const initSlots: Array<readonly [string, string]> = [[job.initialMissAddress, job.initialMissSlot]];
@@ -2964,11 +3050,7 @@ export class StateStreamLocalR2Runner {
     }
 
     let lastMissKey = "";
-    const learnerSupportsSkipWitness =
-      typeof this.inprocEngine!.supportsSkipWitness === "function" &&
-      this.inprocEngine!.supportsSkipWitness();
     for (let step = 0; step < MAX_INPROC_LEARNER_STEPS && isCurrent(); step++) {
-      if (!(await this.waitForP3LearnerSlot(job))) return;
       const rawJson = await this.inprocEngine!.executeEnvelopesAsync(
         JSON.stringify({
           chainId: this.chainId,
@@ -2981,7 +3063,7 @@ export class StateStreamLocalR2Runner {
           maxThreads: 1,
           learnOnMiss: false,
           ...(job.skipWitness && learnerSupportsSkipWitness ? { skipWitness: true } : {}),
-          envelopes: [job.envelope],
+          envelopes: [env],
         }),
       );
       if (!isCurrent()) return;
@@ -2991,6 +3073,12 @@ export class StateStreamLocalR2Runner {
       }
       const out = parsed.outcomes?.[0];
       if (!out || out.ok || !out.cacheMiss) break;
+
+      // Escalate multi-slot `r2` probes to 1-RTT `prestateTracer` after 2 individual slot fetches!
+      if (!prestateWarmed && step >= 1 && out.missKind !== "block_hash") {
+        prestateWarmed = await tryPrestateTrace();
+        if (prestateWarmed) continue;
+      }
 
       const missKey = `${out.missKind ?? ""}:${out.missAddress ?? ""}:${out.missSlot ?? ""}:${out.cacheMiss}`;
       if (missKey === lastMissKey) break;
@@ -3012,11 +3100,14 @@ export class StateStreamLocalR2Runner {
       }
     }
 
-    // Batch-prefetch canonical base values for external mergedStateDiff slots so future diff withdrawals stay warm.
-    if (externalStateDiffPairs.length > 0 && isCurrent()) {
-      for (let i = 0; i < externalStateDiffPairs.length; i += PREWARM_RPC_CHUNK) {
-        if (!(await this.waitForP3LearnerSlot(job))) return;
-        await fetchAndMergeStorage(externalStateDiffPairs.slice(i, i + PREWARM_RPC_CHUNK));
+    // Batch-prefetch canonical base values for un-prewarmed external mergedStateDiff slots once per block.
+    const remainingExt = externalStateDiffPairs.filter(
+      ([a, s]) => !this.prewarmedSlotsForHead.has(`${a}:${s}`),
+    );
+    if (remainingExt.length > 0 && isCurrent()) {
+      for (let i = 0; i < remainingExt.length; i += PREWARM_STORAGE_RPC_CHUNK) {
+        if (!isCurrent()) return;
+        await fetchAndMergeStorage(remainingExt.slice(i, i + PREWARM_STORAGE_RPC_CHUNK));
       }
     }
   }
