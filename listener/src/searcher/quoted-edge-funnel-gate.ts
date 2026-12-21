@@ -1937,7 +1937,32 @@ export async function createRpcOnChainClassifier(config: {
         label = "BatchProbe",
       ): Promise<StartupPrefixExecutionResult[]> => {
         const allResults: StartupPrefixExecutionResult[] = new Array(items.length);
-        const chunkSize = process.env.SEARCHER_STARTUP_BATCH_BULK_MODE === "1" ? 200 : 90;
+        const chunkSize = process.env.SEARCHER_STARTUP_BATCH_BULK_MODE === "1" ? 120 : 90;
+        const runSlice = async (slice: readonly StartupPrefixInput[]): Promise<StartupPrefixExecutionResult[]> => {
+          try {
+            return await simSem(() =>
+              withGentleRetry(
+                () =>
+                  sim.simulateStartupPrefixBatch(
+                    slice,
+                    { source: config.source, header },
+                    { signal: new AbortController().signal, deadlineAtMs: Date.now() + 90_000 },
+                  ),
+                simSem,
+              ),
+            );
+          } catch (err) {
+            if (slice.length > 1 && !isRpcQuotaExhaustedError(err)) {
+              const mid = Math.ceil(slice.length / 2);
+              const [left, right] = await Promise.all([
+                runSlice(slice.slice(0, mid)),
+                runSlice(slice.slice(mid)),
+              ]);
+              return [...left, ...right];
+            }
+            throw err;
+          }
+        };
         const tasks: Array<() => Promise<void>> = [];
         let settledCount = 0;
         const totalBatches = Math.ceil(items.length / chunkSize);
@@ -1945,16 +1970,7 @@ export async function createRpcOnChainClassifier(config: {
           const end = Math.min(items.length, start + chunkSize);
           tasks.push(async () => {
             const slice = items.slice(start, end);
-            const res = await simSem(() =>
-              withGentleRetry(() =>
-                sim.simulateStartupPrefixBatch(
-                  slice,
-                  { source: config.source, header },
-                  { signal: new AbortController().signal, deadlineAtMs: Date.now() + 90_000 },
-                ),
-                simSem,
-              ),
-            );
+            const res = await runSlice(slice);
             for (let j = 0; j < res.length; j++) allResults[start + j] = res[j]!;
             settledCount++;
             if (settledCount % 25 === 0 || settledCount === totalBatches) {

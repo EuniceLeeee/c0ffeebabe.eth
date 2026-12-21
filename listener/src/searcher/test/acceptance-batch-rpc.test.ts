@@ -911,3 +911,90 @@ test("Wave 4: triageCompetitorTx skips causal sim on non-closed cycle, uses bloc
   assert.equal(rec0Full.strategyKind, "BLOCKSCAN");
   assert.deepEqual(methodsCalled, ["trace_block"], "txIndex=0 must reuse canonical execution with 0 eth_simulateV1");
 });
+
+test("createStartupNodeSimulation bisects failing multi-item envelopes instead of dropping innocent peers", async () => {
+  const { createStartupNodeSimulation } = await import("../blockscan-startup-node-simulation.js");
+  const { RethTransportScheduler } = await import("../reth-transport-scheduler.js");
+  const { EthSimulateV1Simulator } = await import("../simulator/eth-simulate-v1.js");
+
+  const executor = "0x1111111111111111111111111111111111111111";
+  const txOrigin = "0x2222222222222222222222222222222222222222";
+  const blockHash = "0x" + "aa".repeat(32);
+  const header = {
+    number: 26_677_000,
+    hash: blockHash,
+    parentHash: "0x" + "bb".repeat(32),
+    timestamp: 1_797_830_000,
+    baseFeePerGas: 1_000_000_000n,
+    gasLimit: 60_000_000n,
+    gasUsed: 15_000_000n,
+  };
+  const source = { number: header.number, hash: blockHash, generation: 1 };
+
+  const batchSizesSeen: number[] = [];
+  const origBatch = EthSimulateV1Simulator.prototype.simulateStartupPrefixBatch;
+  const origSingle = EthSimulateV1Simulator.prototype.simulateStartupPrefix;
+  EthSimulateV1Simulator.prototype.simulateStartupPrefixBatch = async function (inputs) {
+    batchSizesSeen.push(inputs.length);
+    // Simulate Alchemy HTTP-200 JSON-RPC -32000 execution timeout whenever the batch contains
+    // poison amount 999n (and > 1 item) — must bisect cleanly until only 999n fails standalone!
+    if (inputs.some((x) => x.amount === 999n)) {
+      throw new Error("execution aborted (timeout = 10s)");
+    }
+    return inputs.map((x) => ({
+      kind: "success" as const,
+      returnData: "0x01",
+      gasUsed: 50_000n,
+      targetBlock: header.number + 1,
+      scriptHash: `0x${x.amount.toString(16).padStart(64, "0")}`,
+      inputFundingMode: "native-prefix" as const,
+      receipts: [],
+    }));
+  };
+  EthSimulateV1Simulator.prototype.simulateStartupPrefix = async function (inp) {
+    if (inp.amount === 999n) throw new Error("poison single item");
+    return {
+      kind: "success" as const,
+      returnData: "0x01",
+      gasUsed: 50_000n,
+      targetBlock: header.number + 1,
+      scriptHash: `0x${inp.amount.toString(16).padStart(64, "0")}`,
+      inputFundingMode: "native-prefix" as const,
+      receipts: [],
+    };
+  };
+
+  try {
+    const scheduler = new RethTransportScheduler({ capacity: 8, producerReserved: 4 });
+    const nodeSim = createStartupNodeSimulation({
+      rpcUrl: "http://127.0.0.1:1",
+      chainId: 1n,
+      executor,
+      transactionOrigin: txOrigin,
+      scheduler,
+      getVerifiedHeader: () => header,
+    });
+    const ac = new AbortController();
+    const amounts = [1n, 2n, 3n, 999n, 5n, 6n, 7n, 8n];
+    const settled = await Promise.allSettled(
+      amounts.map((amount) =>
+        nodeSim({
+          source,
+          control: { signal: ac.signal, deadlineAtMs: Date.now() + 15_000 },
+          callerAuthority: { executor, transactionOrigin: txOrigin },
+          amount,
+          legs: [{ tokenIn: executor, tokenOut: txOrigin, program: "0x05" }],
+          maxInputPathHops: 1,
+        }),
+      ),
+    );
+    const okCount = settled.filter((r) => r.status === "fulfilled").length;
+    const failIndices = settled.map((r, i) => (r.status === "rejected" ? i : -1)).filter((i) => i >= 0);
+    assert.equal(okCount, 7, "all 7 innocent peers must survive envelope bisection");
+    assert.deepEqual(failIndices, [3], "only the single poison item should fail");
+    assert.ok(batchSizesSeen.includes(8) && batchSizesSeen.includes(4), `expected 8->4 bisection, saw ${batchSizesSeen}`);
+  } finally {
+    EthSimulateV1Simulator.prototype.simulateStartupPrefixBatch = origBatch;
+    EthSimulateV1Simulator.prototype.simulateStartupPrefix = origSingle;
+  }
+});

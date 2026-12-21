@@ -2,6 +2,7 @@ import { StateCallAbortedError } from "../shared/state/state-backend.js";
 import { readBlockScanObservedHeader, type BlockScanObservedHeader } from "./blockscan-observed-header.js";
 import { RethTransportScheduler, type RethTransportLoad, type RethTransportAttempt,
   type RethTransportRetryState } from "./reth-transport-scheduler.js";
+import { isRpcQuotaExhaustedError } from "./rpc-throttle-guard.js";
 import { EthSimulateV1Simulator, type StartupPrefixExecutionResult } from "./simulator/eth-simulate-v1.js";
 import type { StartupPrefixInput } from "./simulator/startup-prefix-program.js";
 import type { BotVmRuntimeCode } from "../shared/executor/botvm-executor.js";
@@ -154,7 +155,7 @@ export function createStartupNodeSimulation(input: {
   };
   const coalescedByKey = new Map<string, CoalescedGroup>();
   const bulkBatchMode = process.env.SEARCHER_STARTUP_BATCH_BULK_MODE === "1";
-  const MAX_ENVELOPE_ITEMS = bulkBatchMode ? 250 : 90;
+  const MAX_ENVELOPE_ITEMS = bulkBatchMode ? 120 : 90;
 
   const boundedEnvInt = (raw: string | undefined, fallback: number, min: number, max: number) =>
     raw !== undefined && /^[1-9]\d*$/.test(raw) ? Math.max(min, Math.min(max, Number(raw))) : fallback;
@@ -165,17 +166,18 @@ export function createStartupNodeSimulation(input: {
   const hotMaxItemsPerCall = Math.max(hotItemsPerCall, boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_HOT_MAX_ITEMS_PER_CALL, 12, 2, 30));
   const coldItemsPerCall = boundedEnvInt(
     process.env.SEARCHER_STARTUP_BATCH_COLD_ITEMS_PER_CALL,
-    bulkBatchMode ? 50 : 30,
+    bulkBatchMode ? 40 : 30,
     2,
-    bulkBatchMode ? 64 : 30,
+    bulkBatchMode ? 48 : 30,
   );
   const coldCallsPerSim = boundedEnvInt(
     process.env.SEARCHER_STARTUP_BATCH_COLD_CALLS_PER_SIM,
-    bulkBatchMode ? 5 : 3,
+    3,
     1,
-    bulkBatchMode ? 5 : 3,
+    3,
   );
   const bulkCoalesceDelayMs = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_BULK_COALESCE_MS, 15, 1, 100);
+  let bisectLogCount = 0;
   // Family each-block refreshes: own coalescing group, smaller envelopes so the
   // fixed per-block set fans out across parallel eth_simulateV1 requests.
   const eachBlockItemsPerCall = boundedEnvInt(process.env.SEARCHER_EACH_BLOCK_BATCH_ITEMS_PER_CALL, 5, 2, 30);
@@ -263,6 +265,8 @@ export function createStartupNodeSimulation(input: {
     }
     const maxDeadline = Math.max(...live.map((it) => it.deadlineAtMs));
     let simMs = 0;
+    let envelopeErr: unknown;
+    let envelopeFailed = false;
     try {
       const inputs: StartupPrefixInput[] = live.map((it) => ({
         amount: it.invocation.amount,
@@ -297,13 +301,49 @@ export function createStartupNodeSimulation(input: {
       logEnvelope(lane, source, live, itemsPerCallOverride, simMs, finishedAt, true);
     } catch (err) {
       logEnvelope(lane, source, live, itemsPerCallOverride, simMs, performance.now(), false);
-      for (const item of live) {
-        if (item.settled) continue;
-        item.settled = true;
-        item.reject(item.signal.aborted ? item.signal.reason : err);
-      }
+      envelopeFailed = true;
+      envelopeErr = err;
     } finally {
       for (const detach of detachFns) detach();
+    }
+    if (!envelopeFailed) return;
+
+    const isCallerAbortOrDeadline =
+      envController.signal.aborted ||
+      (envelopeErr instanceof StateCallAbortedError &&
+        (envelopeErr.kind === "signal" || envelopeErr.kind === "deadline"));
+    const remaining = live.filter((it) => !it.settled && !it.signal.aborted);
+    // Isolate slow / poison items via deterministic bisection instead of failing up to 120 innocent
+    // peers in the same coalesced envelope into permanent `otherQuoteFailures`.
+    if (
+      remaining.length > 1 &&
+      !isCallerAbortOrDeadline &&
+      !isRpcQuotaExhaustedError(envelopeErr)
+    ) {
+      if (bisectLogCount < 25) {
+        bisectLogCount++;
+        const rawMsg = envelopeErr instanceof Error ? envelopeErr.message : String(envelopeErr);
+        const safeMsg = rawMsg.replace(/https?:\/\/\S+/gi, "[REDACTED]").slice(0, 180);
+        console.log(
+          `[searcher/startup-batch-bisect] sourceBlock=${source.number} lane=${lane} items=${remaining.length} reason=${safeMsg}`,
+        );
+      }
+      const mid = Math.ceil(remaining.length / 2);
+      const nextPerCall =
+        itemsPerCallOverride === undefined
+          ? undefined
+          : Math.max(2, Math.min(itemsPerCallOverride, mid));
+      await Promise.all([
+        runEnvelope(source, observed, remaining.slice(0, mid), nextPerCall, lane),
+        runEnvelope(source, observed, remaining.slice(mid), nextPerCall, lane),
+      ]);
+      return;
+    }
+
+    for (const item of live) {
+      if (item.settled) continue;
+      item.settled = true;
+      item.reject(item.signal.aborted ? item.signal.reason : envelopeErr);
     }
   };
 
@@ -339,15 +379,7 @@ export function createStartupNodeSimulation(input: {
         if (coalescedByKey.get(groupKey) !== group) return;
         coalescedByKey.delete(groupKey);
         const all = group!.items;
-        const gasCalls = bulkBatchMode
-          ? Math.max(
-              1,
-              Math.min(
-                5,
-                Number(group!.observed.gasLimit / (group!.observed.gasLimit >= 23_000_000n ? 11_500_000n : 16_777_216n)),
-              ),
-            )
-          : Math.max(1, Math.min(3, Number(group!.observed.gasLimit / 16_777_216n)));
+        const gasCalls = Math.max(1, Math.min(3, Number(group!.observed.gasLimit / 16_777_216n)));
         const isHotBatch =
           !bulkBatchMode &&
           !eachBlock &&
@@ -424,10 +456,7 @@ export function createStartupNodeSimulation(input: {
         }
       };
       if (bulkBatchMode && !eachBlock) {
-        const bulkGasCalls = Math.max(
-          1,
-          Math.min(5, Number(observed.gasLimit / (observed.gasLimit >= 23_000_000n ? 11_500_000n : 16_777_216n))),
-        );
+        const bulkGasCalls = Math.max(1, Math.min(3, Number(observed.gasLimit / 16_777_216n)));
         const bulkTarget = Math.min(MAX_ENVELOPE_ITEMS, Math.min(bulkGasCalls, coldCallsPerSim) * coldItemsPerCall);
         if (group.items.length >= bulkTarget) {
           flushGroup();
