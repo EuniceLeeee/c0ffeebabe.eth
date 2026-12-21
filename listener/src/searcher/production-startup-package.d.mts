@@ -355,7 +355,10 @@ export declare function resolveStartupRevertFilterDefault(
   purpose: "live" | "acceptance" | "replay" | "single-block-diagnostic",
 ): "0" | "1";
 export declare const PRODUCTION_STARTUP_PIPELINE_SETTINGS: Readonly<
-  Record<string, string> & { readonly SEARCHER_STATE_STREAM_R2_LOCAL: "on" }
+  Record<string, string> & {
+    readonly SEARCHER_STATE_STREAM_R2_LOCAL: "on";
+    readonly SEARCHER_STATE_STREAM_R3A_LOCAL: "shadow";
+  }
 >;
 
 export function buildSealedLiveSettings(

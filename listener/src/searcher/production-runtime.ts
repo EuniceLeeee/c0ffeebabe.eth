@@ -29,7 +29,7 @@ import {
   type BackrunVictimRuntime,
   type BackrunVictimRuntimeOptions,
 } from "./runtime/backrun-victim-runtime.js";
-import { parseStateStreamR2LocalMode } from "./simulator/r2-local.js";
+import { parseStateStreamR2LocalMode, parseStateStreamR3aLocalMode } from "./simulator/r2-local.js";
 import {
   ObservedOrderflowJournal,
   persistOrderflowJournalCloseReceipt,
@@ -197,6 +197,8 @@ export function assertCompatibleBackrunOverrides(
     "evalBudgetMs",
     "round3bTailBudgetMs",
     "lazyPropAmmPrewarm",
+    "stateStreamR2LocalMode",
+    "stateStreamR3aLocalMode",
   ] as const;
   for (const field of scalarFields) {
     if (overrides[field] !== undefined && overrides[field] !== initialized[field]) {
@@ -349,6 +351,10 @@ export async function createProductionRuntime(
         overrides?.stateStreamR2LocalMode ??
         base?.stateStreamR2LocalMode ??
         parseStateStreamR2LocalMode(environment.env.SEARCHER_STATE_STREAM_R2_LOCAL),
+      stateStreamR3aLocalMode:
+        overrides?.stateStreamR3aLocalMode ??
+        base?.stateStreamR3aLocalMode ??
+        parseStateStreamR3aLocalMode(environment.env.SEARCHER_STATE_STREAM_R3A_LOCAL),
     };
     initializedBackrunOpts = opts;
     backrunInitInFlight = createBackrunVictimRuntime(opts)

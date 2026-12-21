@@ -62,7 +62,7 @@ import {
   type CompiledSolverBatchItem,
   type CompiledSolverParametricItem,
 } from "./solver-batch-probe.js";
-import { selectRefinementBatch } from "./sim-amount-search.js";
+import { estimateParabolicVertex, selectRefinementBatch } from "./sim-amount-search.js";
 
 import {
   computeStateDiffDigest,
@@ -76,6 +76,9 @@ import type {
   LocalR2Envelope,
   LocalR2EnvelopeOutcome,
   LocalR2TargetEnv,
+  LocalR3aCycleInput,
+  LocalR3aTrialOutcome,
+  R3aShadowExpectedCycle,
   StateStreamLocalR2Runner,
 } from "./r2-local.js";
 
@@ -355,6 +358,10 @@ export interface ParametricCyclesBatchMetrics {
   readonly runtimeFallbackCount: number;
   readonly rpcCriticalPathMs: number;
   readonly rpcMaxMs: number;
+  readonly localHitCycles?: number;
+  readonly localMissCycles?: number;
+  readonly localFallbackCycles?: number;
+  readonly localExecMs?: number;
 }
 
 /**
@@ -508,6 +515,8 @@ export type EthSimulateV1Context = {
   extraStateDiffOverrides?: SanitizedStateDiffOverrides;
   /** Optional builder coinbase override for `blockOverrides.feeRecipient` (e.g. Bombora PropAMM simulation). */
   blockFeeRecipient?: string;
+  /** Optional per-call local REVM runner override (defaults to simulator's attached runner). */
+  localR2Runner?: StateStreamLocalR2Runner;
   onSimulationTiming?: (timing: SimulationPhaseTiming) => void;
   onParametricMetrics?: (metrics: ParametricCyclesBatchMetrics) => void;
   source: CanonicalSource;
@@ -1368,6 +1377,10 @@ export class EthSimulateV1Simulator {
     let metricRuntimeFallbackCount = 0;
     let metricRpcCriticalPathMs = 0;
     let metricRpcMaxMs = 0;
+    let metricLocalHitCycles = 0;
+    let metricLocalMissCycles = 0;
+    let metricLocalFallbackCycles = 0;
+    let metricLocalExecMs = 0;
     const emitParametricMetrics = () => {
       if (!context.onParametricMetrics) return;
       try {
@@ -1386,6 +1399,10 @@ export class EthSimulateV1Simulator {
           runtimeFallbackCount: metricRuntimeFallbackCount,
           rpcCriticalPathMs: metricRpcCriticalPathMs,
           rpcMaxMs: metricRpcMaxMs,
+          ...(metricLocalHitCycles > 0 ? { localHitCycles: metricLocalHitCycles } : {}),
+          ...(metricLocalMissCycles > 0 ? { localMissCycles: metricLocalMissCycles } : {}),
+          ...(metricLocalFallbackCycles > 0 ? { localFallbackCycles: metricLocalFallbackCycles } : {}),
+          ...(metricLocalExecMs > 0 ? { localExecMs: metricLocalExecMs } : {}),
         });
       } catch {
         /* Diagnostics cannot change execution. */
@@ -1544,11 +1561,471 @@ export class EthSimulateV1Simulator {
         ...(context.blockFeeRecipient ? { blockFeeRecipient: context.blockFeeRecipient } : {}),
       });
 
+    const defaultTargetBaseFeeHex = hex(nextBlockBaseFee(header) ?? 1n);
+    const normalizedTopPrefix = normalizePrefixCalls(context.prefixCalls, defaultTargetBaseFeeHex);
+    const topPrefixLen = normalizedTopPrefix.length;
+    const activeLocalRunner = context.localR2Runner ?? this.localR2Runner;
+    const MAX_U128 = (1n << 128n) - 1n;
+    const isLocalR3aEligible = (rIdx: number): boolean => {
+      const prep = preparedCycles[rIdx]!;
+      return Boolean(
+        prep.template &&
+          prep.item &&
+          prep.template.patchOffsets16.length > 0 &&
+          prep.sortedAmounts.length >= 1 &&
+          prep.sortedAmounts.every((a) => a > 0n && a <= MAX_U128),
+      );
+    };
+    const canUseLocalR3a = Boolean(
+      topPrefixLen === 0 &&
+        activeLocalRunner &&
+        activeLocalRunner.r3aMode !== "off" &&
+        activeLocalRunner.isInProcess &&
+        batchQueue.length > 0,
+    );
+
+    let localR3aTargetEnv: LocalR2TargetEnv | undefined;
+    let localR3aStateOverrides: LocalR2AccountOverride[] | undefined;
+    let validatedLocalExtraStateDiff: SanitizedStateDiffOverrides | undefined;
+    let requiredR3aBundleIds: string[] = [];
+    const shadowEligibleIndices: number[] = [];
+
+    if (canUseLocalR3a && activeLocalRunner) {
+      for (const rIdx of batchQueue) {
+        if (isLocalR3aEligible(rIdx)) shadowEligibleIndices.push(rIdx);
+      }
+      if (shadowEligibleIndices.length > 0) {
+        const targetOverrides = targetContext(source, header);
+        let normalizedFeeRecipient = ZERO_ADDRESS;
+        if (context.blockFeeRecipient !== undefined) {
+          if (
+            typeof context.blockFeeRecipient !== "string" ||
+            !ADDRESS.test(context.blockFeeRecipient) ||
+            context.blockFeeRecipient.toLowerCase() === ZERO_ADDRESS
+          ) {
+            throw new Error("invalid final simulation feeRecipient");
+          }
+          normalizedFeeRecipient = context.blockFeeRecipient.toLowerCase();
+        }
+        validatedLocalExtraStateDiff = validateSanitizedStateDiffOverrides(
+          context.extraStateDiffOverrides,
+          [this.owner, this.executor, OBSERVER, OBSERVER_SENDER],
+        );
+        const botvmBundleId = this.executorRuntimeCode
+          ? activeLocalRunner.registerCodeBundle(this.executorRuntimeCode.code)
+          : undefined;
+        requiredR3aBundleIds = botvmBundleId ? [botvmBundleId] : [];
+        const overrides: LocalR2AccountOverride[] = [
+          {
+            address: this.owner,
+            balance: hex(OWNER_GAS_BALANCE),
+          },
+        ];
+        if (botvmBundleId || batchDiagKey) {
+          overrides.push({
+            address: this.executor,
+            ...(botvmBundleId ? { codeBundleId: botvmBundleId } : {}),
+            ...(batchDiagKey ? { stateDiff: [[HOP_DIAGNOSTIC_SLOT, batchDiagKey]] } : {}),
+          });
+        }
+        if (validatedLocalExtraStateDiff) {
+          for (const [addr, slotMap] of Object.entries(validatedLocalExtraStateDiff)) {
+            const pairs = Object.entries(slotMap) as Array<[string, string]>;
+            if (pairs.length > 0) {
+              overrides.push({ address: addr, stateDiff: pairs });
+            }
+          }
+        }
+        localR3aStateOverrides = overrides;
+        localR3aTargetEnv = {
+          number: Number(BigInt(targetOverrides.number)),
+          timestamp: Number(BigInt(targetOverrides.time)),
+          gasLimit: Number(BigInt(targetOverrides.gasLimit)),
+          baseFeePerGas: Number(BigInt(targetOverrides.baseFeePerGas)),
+          feeRecipient: normalizedFeeRecipient,
+          excessBlobGas: 0,
+        };
+      }
+    }
+
+    // Step 3 ("on" mode): Closure-guided in-process local R3a execution (coarse + parabolic fine search).
+    // Strictly fail-closed: any cacheMiss / timedOut / evmError / parity mismatch leaves that cycle
+    // in `batchQueue` (or `runtimeFallbackQueue`) for remote Alchemy while enqueuing the missed cycle's
+    // call into the background learner so subsequent same-block frames hit 100% locally.
+    if (
+      canUseLocalR3a &&
+      activeLocalRunner?.r3aMode === "on" &&
+      localR3aTargetEnv &&
+      localR3aStateOverrides &&
+      shadowEligibleIndices.length > 0
+    ) {
+      const releaseP0Local = activeLocalRunner.enterPriorityWork("p0");
+      try {
+      const eligibleSet = new Set<number>(shadowEligibleIndices);
+      const nonLocalBatchIndices = batchQueue.filter((rIdx) => !eligibleSet.has(rIdx));
+      const remainingBatchQueue: number[] = [];
+      let localHitCycles = 0;
+      let localMissCycles = 0;
+      let localFallbackCycles = 0;
+      let totalLocalExecMs = 0;
+
+      const coarseCycles: LocalR3aCycleInput[] = shadowEligibleIndices.map((rIdx) => {
+        const prep = preparedCycles[rIdx]!;
+        return {
+          id: `r3a-c${rIdx}`,
+          profitToken: prep.req.profitToken,
+          executor: this.executor,
+          owner: this.owner,
+          templateCalldataHex: bytesToHex(prep.template!.templateCalldata),
+          patchOffsets16: prep.template!.patchOffsets16,
+          amountsHex: prep.sortedAmounts.map((a) => hex(a)),
+          gasLimit: Number(TX_GAS),
+          gasPrice: localR3aTargetEnv!.baseFeePerGas,
+        };
+      });
+
+      const coarseBatchRes = await activeLocalRunner.runR3aLocalBatch({
+        header,
+        targetEnv: localR3aTargetEnv,
+        requiredCodeBundleIds: requiredR3aBundleIds,
+        stateOverrides: localR3aStateOverrides,
+        ...(validatedLocalExtraStateDiff ? { extraStateDiffOverrides: validatedLocalExtraStateDiff } : {}),
+        cycles: coarseCycles,
+        signal,
+        deadlineAtMs,
+      });
+      totalLocalExecMs += coarseBatchRes.execMs;
+
+      const isCleanLocalTrial = (t: LocalR3aTrialOutcome): boolean =>
+        t.ok && !t.timedOut && !t.cacheMiss && !t.evmError && (t.status === "0x0" || t.status === "0x1");
+
+      if (coarseBatchRes.kind !== "executed" || coarseBatchRes.cycles.length !== shadowEligibleIndices.length) {
+        remainingBatchQueue.push(...shadowEligibleIndices);
+        localFallbackCycles += shadowEligibleIndices.length;
+      } else {
+        interface LocalCoarseCandidate {
+          readonly rIdx: number;
+          readonly prep: PreparedCycle;
+          readonly seedTrial: LocalR3aTrialOutcome;
+          anySuccess: boolean;
+          bestAmount: bigint;
+          bestProfit: bigint;
+          bestTrial: LocalR3aTrialOutcome;
+          trialsRun: number;
+          readonly fineProbes: readonly bigint[];
+          readonly xVertex: bigint | null;
+        }
+        const needsFine: LocalCoarseCandidate[] = [];
+        const readyToFinalize: LocalCoarseCandidate[] = [];
+
+        for (let i = 0; i < shadowEligibleIndices.length; i++) {
+          const rIdx = shadowEligibleIndices[i]!;
+          const prep = preparedCycles[rIdx]!;
+          const cycOut = coarseBatchRes.cycles[i]!;
+          const allCoarseOk =
+            cycOut.ok &&
+            cycOut.trials.length === prep.sortedAmounts.length &&
+            cycOut.trials.every(isCleanLocalTrial);
+          if (!allCoarseOk) {
+            if (cycOut.cacheMiss || cycOut.trials.some((t) => Boolean(t.cacheMiss))) {
+              localMissCycles++;
+            }
+            localFallbackCycles++;
+            remainingBatchQueue.push(rIdx);
+            continue;
+          }
+
+          let anySuccess = false;
+          let bestCoarseIdx = 0;
+          let bestAmount = prep.seedAmount;
+          let bestProfit = 0n;
+          let bestTrial = cycOut.trials[0]!;
+          const coarseSamples: Array<{ readonly amount: bigint; readonly profit: bigint }> = [];
+
+          for (let k = 0; k < cycOut.trials.length; k++) {
+            const t = cycOut.trials[k]!;
+            const amt = prep.sortedAmounts[k]!;
+            const txOk = t.status === "0x1";
+            const preBal = t.preBalance !== undefined ? BigInt(t.preBalance) : 0n;
+            const postBal = t.postBalance !== undefined ? BigInt(t.postBalance) : 0n;
+            const prof = txOk && postBal > preBal ? postBal - preBal : 0n;
+            coarseSamples.push({ amount: amt, profit: prof });
+            if (txOk) {
+              if (!anySuccess || prof > bestProfit) {
+                anySuccess = true;
+                bestCoarseIdx = k;
+                bestAmount = amt;
+                bestProfit = prof;
+                bestTrial = t;
+              }
+            }
+          }
+
+          const fineCount = Math.max(0, Math.min(4, Math.trunc(prep.req.fineCount ?? 4)));
+          let fineProbes: bigint[] = [];
+          let xVertex: bigint | null = null;
+          if (anySuccess && bestProfit > 0n && fineCount > 0 && prep.sortedAmounts.length >= 1) {
+            const lower = bestCoarseIdx > 0 ? prep.sortedAmounts[bestCoarseIdx - 1]! : bestAmount / 3n;
+            const rawUpper =
+              bestCoarseIdx + 1 < prep.sortedAmounts.length
+                ? prep.sortedAmounts[bestCoarseIdx + 1]!
+                : bestAmount * 3n;
+            let upper = rawUpper > MAX_U128 ? MAX_U128 : rawUpper;
+            if (prep.req.maxAmountIn && prep.req.maxAmountIn > 0n && upper > prep.req.maxAmountIn) {
+              upper = prep.req.maxAmountIn;
+            }
+            if (upper > lower + 1n) {
+              xVertex = estimateParabolicVertex({
+                samples: coarseSamples,
+                curLo: lower,
+                curHi: upper,
+                curBest: bestAmount,
+              });
+              const ref = selectRefinementBatch({
+                curLo: lower,
+                curHi: upper,
+                curBest: bestAmount,
+                count: fineCount,
+                evaluated: new Set(prep.sortedAmounts),
+                samples: coarseSamples,
+              });
+              fineProbes = ref.points.filter((p) => p > 0n && p <= MAX_U128);
+            }
+          }
+
+          const cand: LocalCoarseCandidate = {
+            rIdx,
+            prep,
+            seedTrial: cycOut.trials[0]!,
+            anySuccess,
+            bestAmount,
+            bestProfit,
+            bestTrial,
+            trialsRun: cycOut.trials.length,
+            fineProbes,
+            xVertex,
+          };
+          if (fineProbes.length > 0) needsFine.push(cand);
+          else readyToFinalize.push(cand);
+        }
+
+        if (needsFine.length > 0) {
+          const fineCycles: LocalR3aCycleInput[] = needsFine.map((cand) => ({
+            id: `r3a-fine-c${cand.rIdx}`,
+            profitToken: cand.prep.req.profitToken,
+            executor: this.executor,
+            owner: this.owner,
+            templateCalldataHex: bytesToHex(cand.prep.template!.templateCalldata),
+            patchOffsets16: cand.prep.template!.patchOffsets16,
+            amountsHex: cand.fineProbes.map((a) => hex(a)),
+            gasLimit: Number(TX_GAS),
+            gasPrice: localR3aTargetEnv!.baseFeePerGas,
+          }));
+          const fineBatchRes = await activeLocalRunner.runR3aLocalBatch({
+            header,
+            targetEnv: localR3aTargetEnv,
+            requiredCodeBundleIds: requiredR3aBundleIds,
+            stateOverrides: localR3aStateOverrides,
+            ...(validatedLocalExtraStateDiff ? { extraStateDiffOverrides: validatedLocalExtraStateDiff } : {}),
+            cycles: fineCycles,
+            signal,
+            deadlineAtMs,
+          });
+          totalLocalExecMs += fineBatchRes.execMs;
+
+          if (fineBatchRes.kind !== "executed" || fineBatchRes.cycles.length !== needsFine.length) {
+            for (const cand of needsFine) {
+              localFallbackCycles++;
+              remainingBatchQueue.push(cand.rIdx);
+            }
+          } else {
+            for (let j = 0; j < needsFine.length; j++) {
+              const cand = needsFine[j]!;
+              const cycOut = fineBatchRes.cycles[j]!;
+              const allFineOk =
+                cycOut.ok &&
+                cycOut.trials.length === cand.fineProbes.length &&
+                cycOut.trials.every(isCleanLocalTrial);
+              if (!allFineOk) {
+                if (cycOut.cacheMiss || cycOut.trials.some((t) => Boolean(t.cacheMiss))) {
+                  localMissCycles++;
+                }
+                localFallbackCycles++;
+                remainingBatchQueue.push(cand.rIdx);
+                continue;
+              }
+              for (let k = 0; k < cycOut.trials.length; k++) {
+                const t = cycOut.trials[k]!;
+                if (t.status !== "0x1") continue;
+                const preBal = t.preBalance !== undefined ? BigInt(t.preBalance) : 0n;
+                const postBal = t.postBalance !== undefined ? BigInt(t.postBalance) : 0n;
+                const prof = postBal > preBal ? postBal - preBal : 0n;
+                if (prof > cand.bestProfit) {
+                  cand.bestProfit = prof;
+                  cand.bestAmount = cand.fineProbes[k]!;
+                  cand.bestTrial = t;
+                  cand.anySuccess = true;
+                }
+              }
+              cand.trialsRun += cycOut.trials.length;
+              readyToFinalize.push(cand);
+            }
+          }
+        }
+
+        for (const cand of readyToFinalize) {
+          const { rIdx, prep } = cand;
+          const seedEntry = prep.coarseByAmount.get(prep.seedAmount)!;
+          const revCause = Object.assign(new Error("final simulation transaction reverted"), {
+            kind: "revert",
+            code: "TRANSACTION_REVERTED",
+          });
+          const seedRevertResult: EthSimulateV1SimulationResult | undefined =
+            cand.seedTrial.status === "0x0"
+              ? {
+                  ...codeEvidence,
+                  success: false,
+                  profitToken: prep.req.profitToken,
+                  grossProfit: 0n,
+                  gasUsed: 0n,
+                  netProfit: 0n,
+                  calldata: seedEntry.calldata,
+                  scriptHex: seedEntry.scriptHex,
+                  revertReason: revCause.message,
+                  failure: { kind: "revert", code: "TRANSACTION_REVERTED", cause: revCause },
+                }
+              : undefined;
+
+          if (!cand.anySuccess) {
+            const bestRev = seedRevertResult ?? {
+              ...codeEvidence,
+              success: false,
+              profitToken: prep.req.profitToken,
+              grossProfit: 0n,
+              gasUsed: 0n,
+              netProfit: 0n,
+              calldata: seedEntry.calldata,
+              scriptHex: seedEntry.scriptHex,
+              revertReason: revCause.message,
+              failure: { kind: "revert", code: "TRANSACTION_REVERTED", cause: revCause },
+            };
+            outcomes[rIdx] = {
+              bestAmount: prep.seedAmount,
+              bestPlan: seedEntry.plan,
+              ...(seedEntry.meta !== undefined ? { bestMeta: seedEntry.meta } : {}),
+              bestResult: bestRev,
+              seedAmount: prep.seedAmount,
+              ...(seedRevertResult ? { seedRevertResult } : {}),
+              trialsRun: cand.trialsRun,
+              fineProbes: cand.fineProbes,
+              xVertex: cand.xVertex,
+            };
+            localHitCycles++;
+            continue;
+          }
+
+          // Resolve & verify byte-for-byte template parity at `cand.bestAmount` (identical to remote path).
+          let winnerEntry = prep.coarseByAmount.get(cand.bestAmount);
+          if (!winnerEntry) {
+            const mat = prep.req.materializePlanAtAmount(cand.bestAmount);
+            if (!mat) {
+              localFallbackCycles++;
+              runtimeFallbackQueue.push(rIdx);
+              continue;
+            }
+            const compiled = compilePlanEntry(mat.plan);
+            winnerEntry = {
+              ...compiled,
+              ...(mat.meta !== undefined ? { meta: mat.meta } : {}),
+            };
+          }
+          const expectedPatchedHex = applyBotVmV4ParametricPatchesHex(
+            prep.template!.templateCalldata,
+            prep.template!.patchOffsets16,
+            cand.bestAmount,
+          );
+          if (winnerEntry.calldata.toLowerCase() !== expectedPatchedHex.toLowerCase()) {
+            localFallbackCycles++;
+            runtimeFallbackQueue.push(rIdx);
+            continue;
+          }
+
+          const preBalance = cand.bestTrial.preBalance !== undefined ? BigInt(cand.bestTrial.preBalance) : 0n;
+          const postBalance = cand.bestTrial.postBalance !== undefined ? BigInt(cand.bestTrial.postBalance) : 0n;
+          const grossProfit = postBalance > preBalance ? postBalance - preBalance : 0n;
+          const txGasUsed = cand.bestTrial.gasUsed !== undefined ? BigInt(cand.bestTrial.gasUsed) : 0n;
+          const preRefundInnerGas =
+            cand.bestTrial.preRefundInnerGasUsed !== undefined
+              ? BigInt(cand.bestTrial.preRefundInnerGasUsed)
+              : undefined;
+          const saved = buildSavedForEntry(
+            prep.req.profitToken,
+            winnerEntry.scriptBytes,
+            winnerEntry.scriptHex,
+          );
+          const simResult = createMeasuredSimResult({
+            success: grossProfit > 0n,
+            profitToken: prep.req.profitToken,
+            preProfitTokenBalance: preBalance,
+            preRefundInnerGasUsed:
+              grossProfit > 0n && preRefundInnerGas !== undefined && preRefundInnerGas > 0n
+                ? preRefundInnerGas
+                : undefined,
+            grossProfit,
+            gasUsed: grossProfit > 0n ? txGasUsed : 0n,
+            netProfit: grossProfit,
+            calldata: saved.calldata,
+            scriptHex: saved.scriptHex,
+            codeEvidence,
+            freezeResult: grossProfit > 0n && context.captureAmountEvidence === true,
+          });
+          if (grossProfit > 0n && context.captureAmountEvidence === true) {
+            amountEvidence.set(simResult, {
+              issuer: this,
+              input: saved,
+              amount: cand.bestAmount,
+              result: simResult,
+              batchOnly: true,
+            });
+          }
+          outcomes[rIdx] = {
+            bestAmount: cand.bestAmount,
+            bestPlan: winnerEntry.plan,
+            ...(winnerEntry.meta !== undefined ? { bestMeta: winnerEntry.meta } : {}),
+            bestResult: simResult,
+            seedAmount: prep.seedAmount,
+            ...(seedRevertResult ? { seedRevertResult } : {}),
+            trialsRun: cand.trialsRun,
+            fineProbes: cand.fineProbes,
+            xVertex: cand.xVertex,
+          };
+          localHitCycles++;
+        }
+      }
+
+      batchQueue.splice(0, batchQueue.length, ...nonLocalBatchIndices, ...remainingBatchQueue);
+      metricLocalHitCycles += localHitCycles;
+      metricLocalMissCycles += localMissCycles;
+      metricLocalFallbackCycles += localFallbackCycles;
+      metricLocalExecMs += totalLocalExecMs;
+      activeLocalRunner.recordR3aLocalStats({
+        hitCycles: localHitCycles,
+        missCycles: localMissCycles,
+        fallbackCycles: localFallbackCycles,
+        execMs: totalLocalExecMs,
+      });
+      } finally {
+        releaseP0Local();
+      }
+    }
+
     const runFallbackIndices = async (
       indices: readonly number[],
       execContext: Context = context,
     ): Promise<void> => {
       if (indices.length === 0) return;
+      const releaseP0Fb = activeLocalRunner?.enterPriorityWork("p0");
+      try {
       const fbStart = performance.now();
       let fbMaxRpc = 0;
       const fbContext: Context = {
@@ -1658,13 +2135,17 @@ export class EthSimulateV1Simulator {
         metricRpcWaves++;
         metricRpcCriticalPathMs += performance.now() - fbStart;
       }
+      } finally {
+        releaseP0Fb?.();
+      }
     };
 
     const runBatchWaves = async (waveSignal: AbortSignal = signal): Promise<void> => {
     if (batchQueue.length > 0) {
-      const defaultTargetBaseFeeHex = hex(nextBlockBaseFee(header) ?? 1n);
-      const normalizedPrefix = normalizePrefixCalls(context.prefixCalls, defaultTargetBaseFeeHex);
-      const prefixLen = normalizedPrefix.length;
+      const releaseP0Wave = activeLocalRunner?.enterPriorityWork("p0");
+      try {
+      const normalizedPrefix = normalizedTopPrefix;
+      const prefixLen = topPrefixLen;
       // Each parametric cycle executes `coarseCount + fineCount` trials inside a single outer call.
       // When cycles carry >= 8 trials (e.g. mainnet 6 coarse + 4 fine = 10 trials, ~5–12M gas/cycle)
       // and the block gas limit supports >= 3 full 16.77M calls per envelope (e.g. 60M mainnet blocks),
@@ -1977,6 +2458,9 @@ export class EthSimulateV1Simulator {
           batchQueue.push(...flatRetry);
         }
       }
+      } finally {
+        releaseP0Wave?.();
+      }
     }
     };
 
@@ -2029,10 +2513,71 @@ export class EthSimulateV1Simulator {
       await runFallbackIndices(runtimeFallbackQueue);
     }
 
-    return outcomes.map((out) => {
+    const finalOutcomes = outcomes.map((out) => {
       if (!out) throw new Error("missing parametric solver cycle outcome");
       return out;
     });
+
+    // Step 3 ("shadow" mode): Fire-and-forget independent single-flight verification comparing
+    // local in-process R3a outcomes at `[bestAmount]` against authoritative remote outcomes.
+    // NEVER blocks or mutates `finalOutcomes`.
+    if (
+      canUseLocalR3a &&
+      activeLocalRunner?.r3aMode === "shadow" &&
+      localR3aTargetEnv &&
+      localR3aStateOverrides &&
+      shadowEligibleIndices.length > 0
+    ) {
+      const shadowCycles: LocalR3aCycleInput[] = [];
+      const shadowExpected: R3aShadowExpectedCycle[] = [];
+      for (const rIdx of shadowEligibleIndices) {
+        const prep = preparedCycles[rIdx]!;
+        const remoteOut = finalOutcomes[rIdx]!;
+        if (remoteOut.bestAmount <= 0n || remoteOut.bestAmount > MAX_U128) continue;
+        // Skip shadow comparison if remote fell back to a non-parametric calldata at bestAmount.
+        const expectedPatchedHex = applyBotVmV4ParametricPatchesHex(
+          prep.template!.templateCalldata,
+          prep.template!.patchOffsets16,
+          remoteOut.bestAmount,
+        );
+        if (remoteOut.bestResult.calldata.toLowerCase() !== expectedPatchedHex.toLowerCase()) continue;
+        const cycleId = `r3a-c${rIdx}`;
+        const amountHex = hex(remoteOut.bestAmount);
+        shadowCycles.push({
+          id: cycleId,
+          profitToken: prep.req.profitToken,
+          executor: this.executor,
+          owner: this.owner,
+          templateCalldataHex: bytesToHex(prep.template!.templateCalldata),
+          patchOffsets16: prep.template!.patchOffsets16,
+          amountsHex: [amountHex],
+          gasLimit: Number(TX_GAS),
+          gasPrice: localR3aTargetEnv.baseFeePerGas,
+        });
+        shadowExpected.push({
+          cycleId,
+          amountHex,
+          success: remoteOut.bestResult.success,
+          grossProfit: remoteOut.bestResult.grossProfit,
+          ...(remoteOut.bestResult.preProfitTokenBalance !== undefined
+            ? { preProfitTokenBalance: remoteOut.bestResult.preProfitTokenBalance }
+            : {}),
+        });
+      }
+      if (shadowCycles.length > 0) {
+        activeLocalRunner.scheduleR3aShadowDiff({
+          header,
+          targetEnv: localR3aTargetEnv,
+          requiredCodeBundleIds: requiredR3aBundleIds,
+          stateOverrides: localR3aStateOverrides,
+          ...(validatedLocalExtraStateDiff ? { extraStateDiffOverrides: validatedLocalExtraStateDiff } : {}),
+          cycles: shadowCycles,
+          expected: shadowExpected,
+        });
+      }
+    }
+
+    return finalOutcomes;
     } finally {
       emitParametricMetrics();
     }

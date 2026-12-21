@@ -2,8 +2,10 @@ import { readPinnedWalletBalance } from "../../shared/pinned-wallet-balance.js";
 import { ethers } from "ethers";
 import {
   parseStateStreamR2LocalMode,
+  parseStateStreamR3aLocalMode,
   StateStreamLocalR2Runner,
   type StateStreamR2LocalMode,
+  type StateStreamR3aLocalMode,
 } from "../simulator/r2-local.js";
 import { ADDR } from "../../shared/constants/addresses.js";
 import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
@@ -103,6 +105,8 @@ export interface BackrunVictimRuntimeOptions {
   readonly lazyPropAmmPrewarm?: boolean;
   /** Optional explicit override for Stage 2 State-Stream local R2 mode (`off|shadow|on`). */
   readonly stateStreamR2LocalMode?: StateStreamR2LocalMode;
+  /** Optional explicit override for Step 3 State-Stream local R3a mode (`off|shadow|on`). */
+  readonly stateStreamR3aLocalMode?: StateStreamR3aLocalMode;
   readonly getOwnerAvailableEthWei?: (hash: string) => bigint | null | Promise<bigint>;
   readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
   readonly log?: (line: string) => void;
@@ -808,8 +812,81 @@ export interface BackrunVictimRuntime {
     },
   ): readonly PropAmmPublishedOverlay[];
   readonly propAmmCache: PropAmmBlockQuoteCache;
+  readonly localR2Runner?: StateStreamLocalR2Runner;
   getPropAmmCacheForStream(streamName: string): PropAmmBlockQuoteCache;
   shutdown(): Promise<void>;
+}
+
+const CLOSURE_ADDRESS_RE = /0x[0-9a-fA-F]{40}/g;
+
+/**
+ * Collects bounded block-start core addresses for closure-guided P2 local REVM prewarming:
+ *   1. `executorAddress`, `ownerAddress`, canonical `WETH`
+ *   2. Up to `maxCorePools` (default 80) counterparty pools from `graph.getClosureCorePools(80)`
+ *   3. Flashpool / vault addresses referenced by `fundingSession.fundingChoices(...)` (when available)
+ *   4. Funding assets (`WETH` + flash tokens) up to `maxTotalAddresses` (default 256)
+ */
+export function collectClosurePrewarmAddresses(input: {
+  readonly graph: Pick<BackrunOverlayGraph, "getClosureCorePools">;
+  readonly fundingAssets?: readonly string[];
+  readonly fundingSession?: Pick<StrictProductionRuntimeSession, "fundingChoices">;
+  readonly executorAddress: string;
+  readonly ownerAddress: string;
+  readonly maxCorePools?: number;
+  readonly maxTotalAddresses?: number;
+}): readonly string[] {
+  const maxCorePools = Math.max(0, Math.trunc(input.maxCorePools ?? 80));
+  const maxTotal = Math.max(16, Math.trunc(input.maxTotalAddresses ?? 256));
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const addAddr = (raw: string | undefined): void => {
+    if (!raw || out.length >= maxTotal) return;
+    const norm = raw.toLowerCase();
+    if (!/^0x[0-9a-f]{40}$/.test(norm) || isPrecompileOrZeroAddress(norm) || seen.has(norm)) return;
+    seen.add(norm);
+    out.push(norm);
+  };
+
+  addAddr(input.executorAddress);
+  addAddr(input.ownerAddress);
+  addAddr(ADDR.WETH);
+
+  if (maxCorePools > 0) {
+    for (const pool of input.graph.getClosureCorePools(maxCorePools)) {
+      addAddr(pool);
+    }
+  }
+
+  const assets = input.fundingAssets ?? [ADDR.WETH];
+  if (input.fundingSession) {
+    for (const asset of assets) {
+      if (out.length >= maxTotal) break;
+      let choices: readonly { readonly fundingId: string; readonly liquidityResourceKey?: string }[];
+      try {
+        choices = input.fundingSession.fundingChoices(asset);
+      } catch {
+        continue;
+      }
+      for (const choice of choices) {
+        if (choice.liquidityResourceKey) {
+          for (const m of choice.liquidityResourceKey.matchAll(CLOSURE_ADDRESS_RE)) {
+            addAddr(m[0]);
+          }
+        }
+        if (choice.fundingId) {
+          for (const m of choice.fundingId.matchAll(CLOSURE_ADDRESS_RE)) {
+            addAddr(m[0]);
+          }
+        }
+      }
+    }
+  }
+
+  for (const asset of assets) {
+    addAddr(asset);
+  }
+
+  return Object.freeze(out);
 }
 
 function toBackrunBlockHeader(
@@ -959,10 +1036,14 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
   const r2LocalMode: StateStreamR2LocalMode =
     options.stateStreamR2LocalMode ??
     parseStateStreamR2LocalMode(process.env.SEARCHER_STATE_STREAM_R2_LOCAL);
+  const r3aLocalMode: StateStreamR3aLocalMode =
+    options.stateStreamR3aLocalMode ??
+    parseStateStreamR3aLocalMode(process.env.SEARCHER_STATE_STREAM_R3A_LOCAL);
   const localR2Runner =
-    r2LocalMode !== "off"
+    r2LocalMode !== "off" || r3aLocalMode !== "off"
       ? new StateStreamLocalR2Runner({
           mode: r2LocalMode,
+          r3aMode: r3aLocalMode,
           rpcUrl: replay?.simulatorUrl ?? options.rpcUrl,
           staticHotAddresses: [ownerAddress, executorAddress],
           onLog: log,
@@ -970,7 +1051,9 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       : undefined;
   if (localR2Runner) {
     simulator.setLocalR2Runner(localR2Runner);
-    log(`state-stream local r2 enabled mode=${r2LocalMode} maxThreads=${localR2Runner.maxThreads}`);
+    log(
+      `state-stream local r2/r3a enabled r2=${r2LocalMode} r3a=${r3aLocalMode} inproc=${localR2Runner.isInProcess} maxThreads=${localR2Runner.maxThreads}`,
+    );
   }
 
   const graph = new BackrunOverlayGraph({ hopTokensPerStep: 0 });
@@ -1152,6 +1235,45 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
   // the block path, so the first victim of a block does not pay the hub scan.
   let prewarmInFlight: Promise<unknown> | undefined;
   let prewarmAgain = false;
+  const triggerClosurePrewarmForHead = (targetHead: BackrunBlockHeader | undefined): void => {
+    if (!localR2Runner || !targetHead || stopped || !graph.ready) return;
+    void (async () => {
+      // Ensure frozen closure is built off-thread before reading core counterparty pools.
+      await graph.buildFrozenClosureAsync({ allowProtocolRepeats: true }).catch(() => {});
+      if (stopped || head?.hash !== targetHead.hash) return;
+      const obsHeader: BlockScanObservedHeader = {
+        number: targetHead.number,
+        hash: targetHead.hash,
+        parentHash: targetHead.parentHash,
+        timestamp: targetHead.timestamp,
+        baseFeePerGas: targetHead.baseFeePerGas,
+        gasLimit: targetHead.gasLimit,
+        gasUsed: targetHead.gasUsed,
+        transactionHashes: [],
+      };
+      const orderedFundingAssets =
+        supportedFundingTokens.length > 0
+          ? [...new Set([...supportedFundingTokens, ...fundingAssets])]
+          : fundingAssets;
+      const coreClosureAddresses = collectClosurePrewarmAddresses({
+        graph,
+        fundingAssets: orderedFundingAssets,
+        fundingSession,
+        executorAddress,
+        ownerAddress,
+        maxCorePools: 80,
+      });
+      await localR2Runner.prewarmBaseBlock({
+        header: obsHeader,
+        coreClosureAddresses,
+      });
+    })().catch((err) => {
+      log(
+        `state-stream local r2/r3a prewarmBaseBlock error block=${targetHead.number}: ` +
+          `${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
+  };
   const schedulePrewarm = (): void => {
     if (prewarmInFlight) {
       prewarmAgain = true;
@@ -1161,6 +1283,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     prewarmInFlight = graph.prewarmEndpointSignals()
       .then((warmed) => {
         if (warmed > 0) log(`endpoint prewarm block=${graph.currentSourceBlock} tokens=${warmed} ms=${(performance.now() - prewarmStartedAt).toFixed(1)}`);
+        triggerClosurePrewarmForHead(head);
       })
       .catch((error) => {
         log(`endpoint prewarm failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -1201,22 +1324,26 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         cache.clear();
       }
       if (localR2Runner) {
-        void localR2Runner
-          .setBlock({
-            header: {
-              number: resolvedHead.number,
-              hash: resolvedHead.hash,
-              parentHash: resolvedHead.parentHash,
-              timestamp: resolvedHead.timestamp,
-              baseFeePerGas: resolvedHead.baseFeePerGas,
-              gasLimit: resolvedHead.gasLimit,
-              gasUsed: resolvedHead.gasUsed,
-              transactionHashes: [],
-            },
-          })
-          .catch((err) => {
-            log(`state-stream local r2 setBlock error: ${err instanceof Error ? err.message : String(err)}`);
-          });
+        if (graph.ready && !prewarmInFlight) {
+          triggerClosurePrewarmForHead(resolvedHead);
+        } else {
+          void localR2Runner
+            .setBlock({
+              header: {
+                number: resolvedHead.number,
+                hash: resolvedHead.hash,
+                parentHash: resolvedHead.parentHash,
+                timestamp: resolvedHead.timestamp,
+                baseFeePerGas: resolvedHead.baseFeePerGas,
+                gasLimit: resolvedHead.gasLimit,
+                gasUsed: resolvedHead.gasUsed,
+                transactionHashes: [],
+              },
+            })
+            .catch((err) => {
+              log(`state-stream local r2 setBlock error: ${err instanceof Error ? err.message : String(err)}`);
+            });
+        }
       }
     }
     lastObservedHeader = resolvedHead;
@@ -1527,6 +1654,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     graph,
     rpc,
     propAmmCache,
+    ...(localR2Runner ? { localR2Runner } : {}),
     getPropAmmCacheForStream(streamName) {
       return getOrCreatePropAmmCache(streamName);
     },

@@ -20,6 +20,7 @@ import type { StartupPrefixExecutionResult } from "./eth-simulate-v1.js";
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 
 export type StateStreamR2LocalMode = "off" | "shadow" | "on";
+export type StateStreamR3aLocalMode = "off" | "shadow" | "on";
 
 const VALID_MODES = new Set<StateStreamR2LocalMode>(["off", "shadow", "on"]);
 const HARD_MAX_LOCAL_THREADS = 2;
@@ -27,6 +28,7 @@ const HARD_MAX_INPROC_THREADS = 3;
 const DEFAULT_MAX_WITNESS_ENTRIES = 1_024;
 const HARD_MAX_WITNESS_ENTRIES = 4_096;
 const MAX_INPROC_LEARNER_QUEUE = 4;
+const MAX_INPROC_R3A_LEARNER_QUEUE = 8;
 const MAX_INPROC_LEARNER_ATTEMPTS = 2;
 const MAX_INPROC_LEARNER_STEPS = 32;
 const MAX_INPROC_ANCESTOR_WALK = 8;
@@ -35,6 +37,8 @@ const HARD_WATCHDOG_OVERFLOW_MS = 3_000;
 const PREWARM_BATCH_TIMEOUT_MS = 1_500;
 const DEFAULT_MAX_HOT_ACCOUNTS = 512;
 const DEFAULT_MAX_HOT_SLOTS = 2_048;
+const DEFAULT_R3A_MAX_HOT_ACCOUNTS = 1_024;
+const DEFAULT_R3A_MAX_HOT_SLOTS = 4_096;
 const PREWARM_RPC_CHUNK = 128;
 const PREWARM_YIELD_MAX_MS = 60;
 const PREWARM_YIELD_STEP_MS = 10;
@@ -43,6 +47,7 @@ const PREWARM_BUSY_WAIT_STEP_MS = 4;
 const HEX_QUANTITY_RE = /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]*|0+[0-9a-fA-F]*)$/;
 const HEX_BYTES_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
 const HEX_WORD32_RE = /^0x[0-9a-fA-F]{64}$/;
+const MAX_U128 = (1n << 128n) - 1n;
 
 type DaemonProc = ChildProcessByStdio<Writable, Readable, null>;
 
@@ -54,6 +59,19 @@ export function parseStateStreamR2LocalMode(
   if (!VALID_MODES.has(norm)) {
     throw new Error(
       `invalid SEARCHER_STATE_STREAM_R2_LOCAL=${JSON.stringify(raw)} (expected off, shadow, or on)`,
+    );
+  }
+  return norm;
+}
+
+export function parseStateStreamR3aLocalMode(
+  raw: string | undefined = process.env.SEARCHER_STATE_STREAM_R3A_LOCAL,
+): StateStreamR3aLocalMode {
+  if (raw === undefined || raw.trim() === "") return "off";
+  const norm = raw.trim().toLowerCase() as StateStreamR3aLocalMode;
+  if (!VALID_MODES.has(norm)) {
+    throw new Error(
+      `invalid SEARCHER_STATE_STREAM_R3A_LOCAL=${JSON.stringify(raw)} (expected off, shadow, or on)`,
     );
   }
   return norm;
@@ -168,6 +186,31 @@ export interface StateStreamR2ShadowStats {
   readonly lastMismatch?: ShadowMismatchSample;
 }
 
+export interface R3aShadowMismatchSample {
+  readonly parentHash: string;
+  readonly cycleId: string;
+  readonly amountHex: string;
+  readonly detail: string;
+}
+
+export interface StateStreamR3aShadowStats {
+  readonly framesScheduled: number;
+  readonly framesCompared: number;
+  readonly hitCycles: number;
+  readonly missCycles: number;
+  readonly matchedTrials: number;
+  readonly mismatchedTrials: number;
+  readonly lastMismatch?: R3aShadowMismatchSample;
+}
+
+export interface R3aShadowExpectedCycle {
+  readonly cycleId: string;
+  readonly amountHex: string;
+  readonly success: boolean;
+  readonly grossProfit: bigint;
+  readonly preProfitTokenBalance?: bigint;
+}
+
 export interface InProcessWitnessStats {
   readonly witnessHits: number;
   readonly witnessMisses: number;
@@ -259,6 +302,7 @@ export interface LocalR3aBatchResult {
 
 export interface StateStreamR2RunnerStats {
   readonly mode: StateStreamR2LocalMode;
+  readonly r3aMode: StateStreamR3aLocalMode;
   readonly inProcess?: boolean;
   readonly witnessHits?: number;
   readonly witnessMisses?: number;
@@ -277,7 +321,12 @@ export interface StateStreamR2RunnerStats {
   readonly learnerEnqueued: number;
   readonly hotAccountCount: number;
   readonly hotSlotCount: number;
+  readonly r3aLocalHitCycles: number;
+  readonly r3aLocalMissCycles: number;
+  readonly r3aLocalFallbackCycles: number;
+  readonly r3aLocalExecMs: number;
   readonly shadow: StateStreamR2ShadowStats;
+  readonly r3aShadow: StateStreamR3aShadowStats;
 }
 
 export interface LocalR2RpcFetcher {
@@ -289,6 +338,8 @@ export interface LocalR2RpcFetcher {
 
 export interface StateStreamLocalR2RunnerOptions {
   readonly mode?: StateStreamR2LocalMode;
+  /** Independent Step 3 local R3a execution mode (`off | shadow | on`, default `"off"`). */
+  readonly r3aMode?: StateStreamR3aLocalMode;
   readonly chainId?: number;
   readonly rpcUrl?: string;
   /** Optional custom JSON-RPC batch fetcher for P2 prewarm (defaults to HTTP POST to `rpcUrl`). */
@@ -317,7 +368,9 @@ interface NativeInProcessRevmEngine {
   applyBaseBlock(payloadJson: string): string;
   mergeLearnedPatch(payloadJson: string): string;
   executeEnvelopesAsync(payloadJson: string): Promise<string>;
-  executeR3aBatchAsync(payloadJson: string): Promise<string>;
+  /** napi-rs camelCases Rust `execute_r3a_batch_async` to `executeR3ABatchAsync`. */
+  executeR3ABatchAsync?(payloadJson: string): Promise<string>;
+  executeR3aBatchAsync?(payloadJson: string): Promise<string>;
   witnessStats(): string;
 }
 
@@ -374,6 +427,34 @@ interface InProcLearnJob {
   readonly initialMissKind?: string;
   readonly initialMissAddress?: string;
   readonly initialMissSlot?: string;
+  readonly initialMissDetail?: string;
+  readonly preBalanceStoragePair?: readonly [string, string];
+}
+
+function patchR3aTemplateCalldataHex(
+  templateHex: string,
+  patchOffsets16: readonly number[] | undefined,
+  patchOffsets32: readonly number[] | undefined,
+  amount: bigint,
+): string | null {
+  const clean =
+    templateHex.startsWith("0x") || templateHex.startsWith("0X") ? templateHex.slice(2) : templateHex;
+  if ((clean.length & 1) !== 0) return null;
+  const buf = Buffer.from(clean, "hex");
+  if (buf.length * 2 !== clean.length) return null;
+  if (amount < 0n) return null;
+  const be32Hex = amount.toString(16).padStart(64, "0");
+  if (be32Hex.length > 64) return null;
+  const be32 = Buffer.from(be32Hex, "hex");
+  for (const off of patchOffsets16 ?? []) {
+    if (amount > MAX_U128 || !Number.isInteger(off) || off < 0 || off + 16 > buf.length) return null;
+    be32.copy(buf, off, 16, 32);
+  }
+  for (const off of patchOffsets32 ?? []) {
+    if (!Number.isInteger(off) || off < 0 || off + 32 > buf.length) return null;
+    be32.copy(buf, off, 0, 32);
+  }
+  return `0x${buf.toString("hex")}`;
 }
 
 const requireNative = createRequire(import.meta.url);
@@ -641,6 +722,8 @@ export function diffStartupPrefixResults(
  */
 export class StateStreamLocalR2Runner {
   readonly mode: StateStreamR2LocalMode;
+  readonly r3aMode: StateStreamR3aLocalMode;
+  readonly isInProcess: boolean;
   readonly chainId: number;
   readonly maxThreads: number;
 
@@ -659,6 +742,7 @@ export class StateStreamLocalR2Runner {
   private inprocEngine: NativeInProcessRevmEngine | null = null;
   private inprocLearnerGeneration = 0;
   private inprocLearnerRunning = false;
+  private inprocLearnerDrainPromise: Promise<void> | null = null;
   private readonly inprocLearnerQueue: InProcLearnJob[] = [];
   private readonly inprocLearnerAttempts = new Map<string, number>();
   private witnessHitsTotal = 0;
@@ -678,6 +762,8 @@ export class StateStreamLocalR2Runner {
   private readonly hotAccounts = new Set<string>();
   private readonly hotSlots = new Map<string, Set<string>>();
   private hotSlotTotal = 0;
+  private readonly prewarmedAccountsForHead = new Set<string>();
+  private readonly prewarmedSlotsForHead = new Set<string>();
 
   private activeHead:
     | {
@@ -699,6 +785,7 @@ export class StateStreamLocalR2Runner {
   private prewarmAbort: AbortController | null = null;
   private prewarmInFlight: Promise<void> | null = null;
   private shadowInFlight: Promise<void> | null = null;
+  private r3aShadowInFlight: Promise<void> | null = null;
 
   // Priority scheduler counters: P0 (hot-path RPC) and P1 (BlockScan refresh) preempt P2 prewarm.
   private p0Active = 0;
@@ -719,6 +806,11 @@ export class StateStreamLocalR2Runner {
   private learnedPatchesAppliedTotal = 0;
   private learnerEnqueuedTotal = 0;
 
+  private r3aLocalHitCycles = 0;
+  private r3aLocalMissCycles = 0;
+  private r3aLocalFallbackCycles = 0;
+  private r3aLocalExecMs = 0;
+
   private shadowFramesScheduled = 0;
   private shadowFramesCompared = 0;
   private shadowFramesSkippedBusy = 0;
@@ -727,8 +819,17 @@ export class StateStreamLocalR2Runner {
   private shadowMismatchedProbes = 0;
   private shadowLastMismatch: ShadowMismatchSample | undefined;
 
+  private r3aShadowFramesScheduled = 0;
+  private r3aShadowFramesCompared = 0;
+  private r3aShadowHitCycles = 0;
+  private r3aShadowMissCycles = 0;
+  private r3aShadowMatchedTrials = 0;
+  private r3aShadowMismatchedTrials = 0;
+  private r3aShadowLastMismatch: R3aShadowMismatchSample | undefined;
+
   constructor(options: StateStreamLocalR2RunnerOptions = {}) {
     this.mode = options.mode ?? parseStateStreamR2LocalMode();
+    this.r3aMode = options.r3aMode ?? "off";
     this.chainId = options.chainId ?? 1;
     const explicitBinary = options.binaryPath !== undefined;
     const wantInProcess =
@@ -739,6 +840,7 @@ export class StateStreamLocalR2Runner {
           : !explicitBinary && process.env.SEARCHER_REVM_INPROC !== "0";
     this.inprocCtor = wantInProcess ? tryLoadInProcessRevmEngineCtor() : null;
     this.useInProcess = this.inprocCtor !== null;
+    this.isInProcess = this.useInProcess;
     const threadCap = this.useInProcess ? HARD_MAX_INPROC_THREADS : HARD_MAX_LOCAL_THREADS;
     this.maxThreads = Math.max(1, Math.min(threadCap, Math.trunc(options.maxThreads ?? threadCap)));
     this.maxWitnessEntries = Math.max(
@@ -750,8 +852,10 @@ export class StateStreamLocalR2Runner {
     this.binaryPath = options.binaryPath ?? defaultRevmBinaryPath();
     this.enableBackgroundLearner = options.enableBackgroundLearner ?? true;
     this.hardWatchdogOverflowMs = Math.max(50, options.hardWatchdogOverflowMs ?? HARD_WATCHDOG_OVERFLOW_MS);
-    this.maxHotAccounts = Math.max(16, options.maxHotAccounts ?? DEFAULT_MAX_HOT_ACCOUNTS);
-    this.maxHotSlots = Math.max(32, options.maxHotSlots ?? DEFAULT_MAX_HOT_SLOTS);
+    const defaultHotAccounts = this.r3aMode !== "off" ? DEFAULT_R3A_MAX_HOT_ACCOUNTS : DEFAULT_MAX_HOT_ACCOUNTS;
+    const defaultHotSlots = this.r3aMode !== "off" ? DEFAULT_R3A_MAX_HOT_SLOTS : DEFAULT_MAX_HOT_SLOTS;
+    this.maxHotAccounts = Math.max(16, options.maxHotAccounts ?? defaultHotAccounts);
+    this.maxHotSlots = Math.max(32, options.maxHotSlots ?? defaultHotSlots);
     this.onLog = options.onLog;
     if (this.useInProcess) {
       this.epoch = randomUUID();
@@ -763,9 +867,21 @@ export class StateStreamLocalR2Runner {
     }
   }
 
-  /** Whether this runner executes directly via in-process N-API `InProcessRevmEngine` (zero IPC). */
-  isInProcess(): boolean {
-    return this.useInProcess;
+  private get isAnyLocalEnabled(): boolean {
+    return this.mode !== "off" || this.r3aMode !== "off";
+  }
+
+  /** Record hot-path local R3a execution metrics (called by EthSimulateV1Simulator in `"on"` mode). */
+  recordR3aLocalStats(delta: {
+    readonly hitCycles?: number;
+    readonly missCycles?: number;
+    readonly fallbackCycles?: number;
+    readonly execMs?: number;
+  }): void {
+    if (delta.hitCycles) this.r3aLocalHitCycles += delta.hitCycles;
+    if (delta.missCycles) this.r3aLocalMissCycles += delta.missCycles;
+    if (delta.fallbackCycles) this.r3aLocalFallbackCycles += delta.fallbackCycles;
+    if (delta.execMs) this.r3aLocalExecMs += delta.execMs;
   }
 
   /** Live ProbeWitness LRU cache stats when running in-process (null in child-process mode). */
@@ -814,6 +930,7 @@ export class StateStreamLocalR2Runner {
   stats(): StateStreamR2RunnerStats {
     return {
       mode: this.mode,
+      r3aMode: this.r3aMode,
       ...(this.useInProcess
         ? {
             inProcess: true,
@@ -836,6 +953,10 @@ export class StateStreamLocalR2Runner {
       learnerEnqueued: this.learnerEnqueuedTotal,
       hotAccountCount: this.hotAccounts.size,
       hotSlotCount: this.hotSlotTotal,
+      r3aLocalHitCycles: this.r3aLocalHitCycles,
+      r3aLocalMissCycles: this.r3aLocalMissCycles,
+      r3aLocalFallbackCycles: this.r3aLocalFallbackCycles,
+      r3aLocalExecMs: this.r3aLocalExecMs,
       shadow: {
         framesScheduled: this.shadowFramesScheduled,
         framesCompared: this.shadowFramesCompared,
@@ -844,6 +965,15 @@ export class StateStreamLocalR2Runner {
         matchedProbes: this.shadowMatchedProbes,
         mismatchedProbes: this.shadowMismatchedProbes,
         ...(this.shadowLastMismatch ? { lastMismatch: this.shadowLastMismatch } : {}),
+      },
+      r3aShadow: {
+        framesScheduled: this.r3aShadowFramesScheduled,
+        framesCompared: this.r3aShadowFramesCompared,
+        hitCycles: this.r3aShadowHitCycles,
+        missCycles: this.r3aShadowMissCycles,
+        matchedTrials: this.r3aShadowMatchedTrials,
+        mismatchedTrials: this.r3aShadowMismatchedTrials,
+        ...(this.r3aShadowLastMismatch ? { lastMismatch: this.r3aShadowLastMismatch } : {}),
       },
     };
   }
@@ -1177,7 +1307,7 @@ export class StateStreamLocalR2Runner {
     readonly signal?: AbortSignal;
     readonly deadlineAtMs?: number;
   }): Promise<{ readonly ok: boolean; readonly isReorg: boolean; readonly skippedBusy?: boolean }> {
-    if (this.mode === "off" || this.closed) return { ok: false, isReorg: false };
+    if (!this.isAnyLocalEnabled || this.closed) return { ok: false, isReorg: false };
 
     const hashLower = input.header.hash.toLowerCase();
     const parentLower = input.header.parentHash.toLowerCase();
@@ -1207,7 +1337,14 @@ export class StateStreamLocalR2Runner {
     };
     const isNewBlock = this.syncedParentHash !== hashLower || effectiveReorg;
     if (this.activeHead?.hash !== hashLower || effectiveReorg) {
-      if (this.activeHead !== null && (this.hotCalls > 0 || this.shadowFramesScheduled > 0)) {
+      if (
+        this.activeHead !== null &&
+        (this.hotCalls > 0 ||
+          this.shadowFramesScheduled > 0 ||
+          this.r3aLocalHitCycles > 0 ||
+          this.r3aLocalMissCycles > 0 ||
+          this.r3aShadowFramesScheduled > 0)
+      ) {
         this.onLog?.(
           `[r2-local] block-stats prevBlock=${this.activeHead.number} ${JSON.stringify(this.stats())}`,
         );
@@ -1216,6 +1353,8 @@ export class StateStreamLocalR2Runner {
       this.prewarmSeq++;
       this.prewarmAbort?.abort();
       this.prewarmAbort = null;
+      this.prewarmedAccountsForHead.clear();
+      this.prewarmedSlotsForHead.clear();
     }
     this.activeHead = nextHead;
 
@@ -1314,6 +1453,11 @@ export class StateStreamLocalR2Runner {
     }
     this.ingestLearnedKeys(learnedAccounts, learnedStorage);
 
+    if (isNewBlock) {
+      this.prewarmedAccountsForHead.clear();
+      this.prewarmedSlotsForHead.clear();
+    }
+
     if (isNewBlock && input.triggerPrewarm !== false && (this.prewarmRpcBatch || this.rpcUrl)) {
       this.prewarmAbort?.abort();
       const prewarmCtrl = new AbortController();
@@ -1342,7 +1486,7 @@ export class StateStreamLocalR2Runner {
     readonly storage?: readonly LocalR2StorageEntry[];
     readonly blockHashes?: Readonly<Record<string, string>>;
   }): Promise<{ readonly ok: boolean; readonly staleParent: boolean }> {
-    if (this.mode === "off" || this.closed || this.isBusy()) {
+    if (!this.isAnyLocalEnabled || this.closed || this.isBusy()) {
       return { ok: false, staleParent: false };
     }
     if (this.useInProcess) {
@@ -1383,14 +1527,144 @@ export class StateStreamLocalR2Runner {
     return { ok: true, staleParent: Boolean(resp.stream?.staleParent) };
   }
 
+  /**
+   * Closure-guided P2 background prewarm for a canonical base block:
+   * ingests bounded `coreClosureAddresses` (core counterparty pools + flash pools + funding assets)
+   * into `hotAccounts`, syncs `header` if needed, and batch-prewarms all un-warmed hot accounts and
+   * previously learned slots for this block while strictly yielding to P0/P1 work and aborting on
+   * any new head or reorg.
+   */
+  async prewarmBaseBlock(input: {
+    readonly header: BlockScanObservedHeader;
+    readonly feeRecipient?: string;
+    readonly coreClosureAddresses?: readonly string[];
+    readonly maxCoreAddresses?: number;
+    readonly signal?: AbortSignal;
+    readonly deadlineAtMs?: number;
+  }): Promise<{ readonly ok: boolean; readonly addedAccounts: number; readonly skippedStale?: boolean }> {
+    if (!this.isAnyLocalEnabled || this.closed) {
+      return { ok: false, addedAccounts: 0 };
+    }
+    const hashLower = input.header.hash.toLowerCase();
+    // Never roll back to an older canonical block height.
+    if (this.activeHead !== null && input.header.number < this.activeHead.number) {
+      return { ok: false, addedAccounts: 0, skippedStale: true };
+    }
+    // Bound core closure addresses so rolling hotAccounts never overflows.
+    const defaultCap = Math.min(256, Math.floor(this.maxHotAccounts / 2));
+    const cap = Math.max(0, Math.min(input.maxCoreAddresses ?? defaultCap, this.maxHotAccounts));
+    let addedAccounts = 0;
+    if (input.coreClosureAddresses && cap > 0) {
+      const seen = new Set<string>();
+      for (const raw of input.coreClosureAddresses) {
+        if (seen.size >= cap) break;
+        const norm = raw.toLowerCase();
+        if (!/^0x[0-9a-f]{40}$/.test(norm) || seen.has(norm)) continue;
+        seen.add(norm);
+        const existed = this.hotAccounts.has(norm);
+        this.addHotAccount(norm);
+        if (!existed) addedAccounts++;
+      }
+    }
+
+    if (this.syncedParentHash !== hashLower || this.pendingReorg) {
+      const syncRes = await this.setBlock({
+        header: input.header,
+        ...(input.feeRecipient ? { feeRecipient: input.feeRecipient } : {}),
+        triggerPrewarm: false,
+        ...(input.signal ? { signal: input.signal } : {}),
+        ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
+      });
+      if (!syncRes.ok) {
+        return { ok: false, addedAccounts };
+      }
+    }
+
+    if (!this.prewarmRpcBatch && !this.rpcUrl) {
+      return { ok: true, addedAccounts };
+    }
+    if (this.closed || this.activeHead?.hash !== hashLower || this.syncedParentHash !== hashLower) {
+      return { ok: false, addedAccounts, skippedStale: true };
+    }
+
+    // If an earlier P2 prewarm pass is already in flight for this exact head, let it finish
+    // and then delta-prewarm only any newly added accounts/slots (0 wasted RPCs).
+    const existing = this.prewarmInFlight;
+    if (existing) {
+      await existing.catch(() => {});
+      if (this.closed || this.activeHead?.hash !== hashLower || this.syncedParentHash !== hashLower) {
+        return { ok: false, addedAccounts, skippedStale: true };
+      }
+    }
+
+    let hasUnwarmed = false;
+    for (const a of this.hotAccounts) {
+      if (!this.prewarmedAccountsForHead.has(a)) {
+        hasUnwarmed = true;
+        break;
+      }
+    }
+    if (!hasUnwarmed) {
+      outer: for (const [addr, slots] of this.hotSlots) {
+        for (const s of slots) {
+          if (!this.prewarmedSlotsForHead.has(`${addr}:${s}`)) {
+            hasUnwarmed = true;
+            break outer;
+          }
+        }
+      }
+    }
+    if (!hasUnwarmed) {
+      return { ok: true, addedAccounts };
+    }
+
+    this.prewarmAbort?.abort();
+    const prewarmCtrl = new AbortController();
+    this.prewarmAbort = prewarmCtrl;
+    const seq = ++this.prewarmSeq;
+    const startEpoch = this.epoch;
+    const combinedSignal = input.signal
+      ? AbortSignal.any([prewarmCtrl.signal, input.signal])
+      : prewarmCtrl.signal;
+    const tracked: Promise<void> = this.runPrewarmForHead(hashLower, seq, startEpoch, combinedSignal)
+      .catch((err) => {
+        if (combinedSignal.aborted) return;
+        this.onLog?.(
+          `[r2-local] prewarmBaseBlock error block=${input.header.number}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      })
+      .finally(() => {
+        if (this.prewarmInFlight === tracked) this.prewarmInFlight = null;
+        if (this.prewarmAbort === prewarmCtrl) this.prewarmAbort = null;
+      });
+    this.prewarmInFlight = tracked;
+    await tracked;
+    return { ok: true, addedAccounts };
+  }
+
   /** Wait until any in-flight P2 prewarm finishes (useful for tests/diagnostics). */
   async waitForPrewarm(): Promise<void> {
     if (this.prewarmInFlight) await this.prewarmInFlight;
   }
 
-  /** Wait until any in-flight shadow comparison finishes (useful for tests/diagnostics). */
+  /** Wait until any in-flight shadow comparison (R2 or R3a) finishes (useful for tests/diagnostics). */
   async waitForShadow(): Promise<void> {
-    if (this.shadowInFlight) await this.shadowInFlight;
+    const tasks: Promise<void>[] = [];
+    if (this.shadowInFlight) tasks.push(this.shadowInFlight);
+    if (this.r3aShadowInFlight) tasks.push(this.r3aShadowInFlight);
+    if (tasks.length > 0) await Promise.all(tasks);
+  }
+
+  /** Wait until any in-flight R3a shadow comparison finishes (useful for tests/diagnostics). */
+  async waitForR3aShadow(): Promise<void> {
+    if (this.r3aShadowInFlight) await this.r3aShadowInFlight;
+  }
+
+  /** Wait until any in-flight in-process background learner queue drains (useful for tests/diagnostics). */
+  async waitForLearner(): Promise<void> {
+    while (this.inprocLearnerDrainPromise) {
+      await this.inprocLearnerDrainPromise;
+    }
   }
 
   /**
@@ -1433,10 +1707,14 @@ export class StateStreamLocalR2Runner {
     if (initialSlot === "abort" || !isStillCurrent()) return;
 
     const blockTag = { blockHash: parentHash, requireCanonical: true };
-    const accounts = [...this.hotAccounts];
+    const accounts = [...this.hotAccounts].filter((a) => !this.prewarmedAccountsForHead.has(a));
     const slotPairs: Array<[string, string]> = [];
     for (const [addr, slots] of this.hotSlots) {
-      for (const s of slots) slotPairs.push([addr, s]);
+      for (const s of slots) {
+        if (!this.prewarmedSlotsForHead.has(`${addr}:${s}`)) {
+          slotPairs.push([addr, s]);
+        }
+      }
     }
     if (accounts.length === 0 && slotPairs.length === 0) return;
 
@@ -1561,6 +1839,10 @@ export class StateStreamLocalR2Runner {
     if (patchRes.ok && !patchRes.staleParent && isStillCurrent()) {
       for (const a of discoveredImmutableAddrs) this.knownImmutableContractAddrs.add(a);
       for (const a of discoveredNonImmutableAddrs) this.knownImmutableContractAddrs.delete(a);
+      for (const acc of patchedAccounts) this.prewarmedAccountsForHead.add(acc.address.toLowerCase());
+      for (const st of patchedStorage) {
+        this.prewarmedSlotsForHead.add(`${st.address.toLowerCase()}:${st.slot.toLowerCase()}`);
+      }
     }
   }
 
@@ -1772,7 +2054,7 @@ export class StateStreamLocalR2Runner {
     this.recordStateDiffKeys(input.extraStateDiffOverrides);
     this.addHotAccount(input.targetEnv.feeRecipient);
 
-    if (this.mode === "off" || this.closed) {
+    if (this.r3aMode === "off" || this.closed) {
       return { kind: "fallback", ok: false, reason: "disabled", execMs: 0, cycles: [] };
     }
     if (!this.useInProcess) {
@@ -1821,6 +2103,21 @@ export class StateStreamLocalR2Runner {
       input.deadlineAtMs !== undefined ? Math.max(1, Math.trunc(input.deadlineAtMs - Date.now())) : undefined;
     try {
       const engine = this.ensureInProcEngine();
+      const execR3a =
+        typeof engine.executeR3ABatchAsync === "function"
+          ? engine.executeR3ABatchAsync.bind(engine)
+          : typeof engine.executeR3aBatchAsync === "function"
+            ? engine.executeR3aBatchAsync.bind(engine)
+            : null;
+      if (!execR3a) {
+        return {
+          kind: "fallback",
+          ok: false,
+          reason: "inproc-r3a-method-unavailable",
+          execMs: performance.now() - started,
+          cycles: [],
+        };
+      }
       const payload = JSON.stringify({
         chainId: this.chainId,
         parentHash,
@@ -1835,7 +2132,7 @@ export class StateStreamLocalR2Runner {
         cycles: input.cycles,
       });
       const rawJson = await raceWithAbortAndDeadline(
-        engine.executeR3aBatchAsync(payload),
+        execR3a(payload),
         {
           ...(input.signal ? { signal: input.signal } : {}),
           ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
@@ -1866,23 +2163,85 @@ export class StateStreamLocalR2Runner {
       }
       const cycles = parsed.cycles ?? [];
       const shouldLearn = input.learnOnMiss ?? this.enableBackgroundLearner;
-      for (const cyc of cycles) {
-        for (const t of cyc.trials) {
+      for (let cIdx = 0; cIdx < cycles.length; cIdx++) {
+        const cyc = cycles[cIdx]!;
+        const cycIn = input.cycles[cIdx];
+        let enqueuedForCycle = false;
+        for (let tIdx = 0; tIdx < cyc.trials.length; tIdx++) {
+          const t = cyc.trials[tIdx]!;
           if (!t.ok && t.cacheMiss) {
             if (t.missAddress) this.addHotAccount(t.missAddress);
             if (t.missAddress && t.missSlot) this.addHotSlot(t.missAddress, t.missSlot);
-            if (shouldLearn && (t.missAddress || t.missKind === "block_hash")) {
+            if (!enqueuedForCycle && shouldLearn && (t.missAddress || t.missKind === "block_hash")) {
+              let learnEnvelope: LocalR2Envelope | undefined;
+              let preBalanceStoragePair: readonly [string, string] | undefined;
+              if (cycIn) {
+                let callDataHex: string | null = null;
+                const explicitCall = cycIn.calls?.[tIdx];
+                if (explicitCall?.data) {
+                  callDataHex = explicitCall.data;
+                } else if (cycIn.templateCalldataHex && t.amountHex) {
+                  try {
+                    callDataHex = patchR3aTemplateCalldataHex(
+                      cycIn.templateCalldataHex,
+                      cycIn.patchOffsets16,
+                      cycIn.patchOffsets32,
+                      BigInt(t.amountHex),
+                    );
+                  } catch {
+                    callDataHex = null;
+                  }
+                }
+                if (callDataHex) {
+                  const calls: LocalR2Call[] = [];
+                  if (cycIn.preBalanceSlot) {
+                    preBalanceStoragePair = [cycIn.profitToken.toLowerCase(), cycIn.preBalanceSlot.toLowerCase()];
+                  } else if (cycIn.profitToken.toLowerCase() !== ZERO_ADDRESS) {
+                    calls.push({
+                      from: cycIn.owner,
+                      to: cycIn.profitToken,
+                      data: `0x70a08231${cycIn.executor.toLowerCase().slice(2).padStart(64, "0")}`,
+                      value: "0x0",
+                      gasLimit: 200_000,
+                      gasPrice: input.targetEnv.baseFeePerGas,
+                    });
+                  }
+                  calls.push({
+                    from: cycIn.owner,
+                    to: cycIn.executor,
+                    data: callDataHex,
+                    value: explicitCall?.value ?? cycIn.value ?? "0x0",
+                    gasLimit: explicitCall?.gasLimit ?? cycIn.gasLimit ?? 16_777_216,
+                    gasPrice: explicitCall?.gasPrice ?? cycIn.gasPrice ?? input.targetEnv.baseFeePerGas,
+                  });
+                  const cycleOverrides =
+                    cycIn.stateOverrides && cycIn.stateOverrides.length > 0
+                      ? [...mergedStateOverrides, ...cycIn.stateOverrides]
+                      : mergedStateOverrides;
+                  learnEnvelope = {
+                    id: `r3a-learn:${cycIn.id}:${t.amountHex}`,
+                    stateOverrides: cycleOverrides,
+                    calls,
+                  };
+                }
+              }
               const enq = this.enqueueInProcLearnJob({
                 generation: this.inprocLearnerGeneration,
                 parentHash,
                 parentNumber: input.header.number,
                 targetEnv: input.targetEnv,
                 requiredCodeBundleIds: requiredIds,
+                ...(learnEnvelope ? { envelope: learnEnvelope } : {}),
+                ...(preBalanceStoragePair ? { preBalanceStoragePair } : {}),
                 ...(t.missKind ? { initialMissKind: t.missKind } : {}),
                 ...(t.missAddress ? { initialMissAddress: t.missAddress } : {}),
                 ...(t.missSlot ? { initialMissSlot: t.missSlot } : {}),
+                ...(t.cacheMiss ? { initialMissDetail: t.cacheMiss } : {}),
               });
-              if (enq) this.learnerEnqueuedTotal++;
+              if (enq) {
+                enqueuedForCycle = true;
+                this.learnerEnqueuedTotal++;
+              }
             }
           }
         }
@@ -1912,7 +2271,8 @@ export class StateStreamLocalR2Runner {
 
   private enqueueInProcLearnJob(job: InProcLearnJob): boolean {
     if (this.closed || (!this.prewarmRpcBatch && !this.rpcUrl)) return false;
-    if (this.inprocLearnerQueue.length >= MAX_INPROC_LEARNER_QUEUE) return false;
+    const maxQueue = this.r3aMode !== "off" ? MAX_INPROC_R3A_LEARNER_QUEUE : MAX_INPROC_LEARNER_QUEUE;
+    if (this.inprocLearnerQueue.length >= maxQueue) return false;
     const key = job.envelope
       ? `${job.generation}:env:${job.envelope.id}:${job.envelope.calls.map((c) => `${c.to}:${c.data.slice(0, 18)}`).join(",")}`
       : `${job.generation}:key:${job.initialMissKind ?? ""}:${job.initialMissAddress ?? ""}:${job.initialMissSlot ?? ""}`;
@@ -1922,9 +2282,36 @@ export class StateStreamLocalR2Runner {
     this.inprocLearnerQueue.push(job);
     if (!this.inprocLearnerRunning) {
       this.inprocLearnerRunning = true;
-      void this.drainInProcLearnerQueue();
+      const drain = this.drainInProcLearnerQueue().finally(() => {
+        if (this.inprocLearnerDrainPromise === drain) {
+          this.inprocLearnerDrainPromise = null;
+        }
+      });
+      this.inprocLearnerDrainPromise = drain;
     }
     return true;
+  }
+
+  private async waitForP3LearnerSlot(job: InProcLearnJob): Promise<boolean> {
+    let waited = 0;
+    while (this.p0Active > 0) {
+      if (
+        this.closed ||
+        job.generation !== this.inprocLearnerGeneration ||
+        this.syncedParentHash !== job.parentHash
+      ) {
+        return false;
+      }
+      if (waited >= PREWARM_YIELD_MAX_MS) break;
+      await sleepMs(PREWARM_YIELD_STEP_MS);
+      waited += PREWARM_YIELD_STEP_MS;
+    }
+    return (
+      !this.closed &&
+      job.generation === this.inprocLearnerGeneration &&
+      this.syncedParentHash === job.parentHash &&
+      this.inprocEngine !== null
+    );
   }
 
   private async drainInProcLearnerQueue(): Promise<void> {
@@ -2086,17 +2473,23 @@ export class StateStreamLocalR2Runner {
       if (!parsed.staleParent) this.learnedPatchesAppliedTotal++;
     };
 
-    // Lightweight key-only learn job (e.g. from R3a trial miss).
+    // Lightweight key-only learn job (fallback when no replay envelope is available).
     if (!job.envelope) {
+      if (!(await this.waitForP3LearnerSlot(job))) return;
       if (job.initialMissKind === "account" && job.initialMissAddress) {
         await fetchAndMergeAccounts([job.initialMissAddress]);
       } else if (job.initialMissKind === "storage" && job.initialMissAddress && job.initialMissSlot) {
         await fetchAndMergeStorage([[job.initialMissAddress, job.initialMissSlot]]);
+      } else if (job.initialMissKind === "block_hash" && job.initialMissDetail) {
+        const m = job.initialMissDetail.match(/blockhash miss (\d+)/);
+        if (m?.[1]) await fetchAndMergeBlockHash(Number(m[1]));
       }
       return;
     }
 
-    // Envelope learn job: batch-prefetch known call/override addresses first, then resolve remaining misses iteratively.
+    if (!(await this.waitForP3LearnerSlot(job))) return;
+
+    // Collect external stateDiff pairs for post-convergence base prefetching.
     const initialAddrs: string[] = [job.targetEnv.feeRecipient];
     const externalStateDiffPairs: Array<[string, string]> = [];
     for (const ov of job.envelope.stateOverrides) {
@@ -2113,10 +2506,27 @@ export class StateStreamLocalR2Runner {
       initialAddrs.push(c.from, c.to);
     }
     if (job.initialMissAddress) initialAddrs.push(job.initialMissAddress);
-    await fetchAndMergeAccounts(initialAddrs);
+
+    // Fast path for storage/block_hash misses: fetch the exact missing key first without
+    // re-fetching already-cached accounts, then resolve any subsequent cold misses iteratively.
+    if (job.initialMissKind === "storage" && job.initialMissAddress && job.initialMissSlot) {
+      const initSlots: Array<readonly [string, string]> = [[job.initialMissAddress, job.initialMissSlot]];
+      if (job.preBalanceStoragePair) {
+        initSlots.push(job.preBalanceStoragePair);
+      }
+      await fetchAndMergeStorage(initSlots);
+    } else if (job.initialMissKind === "block_hash" && job.initialMissDetail) {
+      const m = job.initialMissDetail.match(/blockhash miss (\d+)/);
+      if (m?.[1]) {
+        await fetchAndMergeBlockHash(Number(m[1]));
+      }
+    } else {
+      await fetchAndMergeAccounts(initialAddrs);
+    }
 
     let lastMissKey = "";
     for (let step = 0; step < MAX_INPROC_LEARNER_STEPS && isCurrent(); step++) {
+      if (!(await this.waitForP3LearnerSlot(job))) return;
       const rawJson = await this.inprocEngine!.executeEnvelopesAsync(
         JSON.stringify({
           chainId: this.chainId,
@@ -2162,7 +2572,7 @@ export class StateStreamLocalR2Runner {
     // Batch-prefetch canonical base values for external mergedStateDiff slots so future diff withdrawals stay warm.
     if (externalStateDiffPairs.length > 0 && isCurrent()) {
       for (let i = 0; i < externalStateDiffPairs.length; i += PREWARM_RPC_CHUNK) {
-        if (!isCurrent()) return;
+        if (!(await this.waitForP3LearnerSlot(job))) return;
         await fetchAndMergeStorage(externalStateDiffPairs.slice(i, i + PREWARM_RPC_CHUNK));
       }
     }
@@ -2236,8 +2646,126 @@ export class StateStreamLocalR2Runner {
     this.shadowInFlight = tracked;
   }
 
+  /**
+   * Independent pre-cache shadow verification for Step 3 local `r3a`
+   * (`SEARCHER_STATE_STREAM_R3A_LOCAL=shadow`):
+   * bounded single-flight, fire-and-forget, NEVER blocks or mutates remote `ParametricCycleOutcome`s.
+   * Compares every local cache-hit trial at `[bestAmount]` against authoritative remote
+   * `success`, `grossProfit` (exact bigint), and `preProfitTokenBalance` (exact bigint).
+   * Cache misses are counted under `r3aShadow.missCycles` and enqueued into the background learner
+   * so shadow hit-rate converges across the block.
+   */
+  scheduleR3aShadowDiff(input: {
+    readonly header: BlockScanObservedHeader;
+    readonly targetEnv: LocalR2TargetEnv;
+    readonly requiredCodeBundleIds?: readonly string[];
+    readonly stateOverrides?: readonly LocalR2AccountOverride[];
+    readonly extraStateDiffOverrides?: SanitizedStateDiffOverrides;
+    readonly cycles: readonly LocalR3aCycleInput[];
+    readonly expected: readonly R3aShadowExpectedCycle[];
+  }): void {
+    if (this.r3aMode !== "shadow" || !this.useInProcess || this.closed) return;
+    if (input.cycles.length === 0 || input.cycles.length !== input.expected.length) return;
+    if (this.r3aShadowInFlight || this.isBusy()) return;
+
+    this.r3aShadowFramesScheduled++;
+    const parentHash = input.header.hash.toLowerCase();
+    // Snapshot scalar expectations so downstream caller mutations cannot race with shadow diff.
+    const frozenExpected = input.expected.map((e) => ({ ...e }));
+
+    const task = (async () => {
+      try {
+        const res = await this.runR3aLocalBatch({
+          header: input.header,
+          targetEnv: input.targetEnv,
+          ...(input.requiredCodeBundleIds ? { requiredCodeBundleIds: input.requiredCodeBundleIds } : {}),
+          ...(input.stateOverrides ? { stateOverrides: input.stateOverrides } : {}),
+          ...(input.extraStateDiffOverrides ? { extraStateDiffOverrides: input.extraStateDiffOverrides } : {}),
+          cycles: input.cycles,
+          deadlineAtMs: Date.now() + 250,
+          learnOnMiss: this.enableBackgroundLearner,
+        });
+        if (res.kind !== "executed" || res.cycles.length !== frozenExpected.length) {
+          return;
+        }
+        let frameHits = 0;
+        for (let i = 0; i < res.cycles.length; i++) {
+          const cycOut = res.cycles[i]!;
+          const exp = frozenExpected[i]!;
+          const trial = cycOut.trials[0];
+          if (
+            !cycOut.ok ||
+            !trial ||
+            !trial.ok ||
+            trial.timedOut ||
+            trial.cacheMiss ||
+            trial.evmError ||
+            (trial.status !== "0x0" && trial.status !== "0x1")
+          ) {
+            this.r3aShadowMissCycles++;
+            continue;
+          }
+          frameHits++;
+          this.r3aShadowHitCycles++;
+
+          const localTxOk = trial.status === "0x1";
+          const localPreBal = trial.preBalance !== undefined ? BigInt(trial.preBalance) : 0n;
+          const localPostBal = trial.postBalance !== undefined ? BigInt(trial.postBalance) : 0n;
+          const localGrossProfit = localTxOk && localPostBal > localPreBal ? localPostBal - localPreBal : 0n;
+          const localSuccess = localTxOk && localGrossProfit > 0n;
+
+          let diff: string | undefined;
+          if (exp.success !== localSuccess) {
+            diff = `success remote=${exp.success} local=${localSuccess} (remoteProfit=${exp.grossProfit} localProfit=${localGrossProfit} status=${trial.status})`;
+          } else if (exp.grossProfit !== localGrossProfit) {
+            diff = `grossProfit remote=${exp.grossProfit} local=${localGrossProfit}`;
+          } else if (
+            exp.preProfitTokenBalance !== undefined &&
+            exp.preProfitTokenBalance !== localPreBal
+          ) {
+            diff = `preProfitTokenBalance remote=${exp.preProfitTokenBalance} local=${localPreBal}`;
+          }
+
+          if (diff) {
+            this.r3aShadowMismatchedTrials++;
+            this.r3aShadowLastMismatch = {
+              parentHash,
+              cycleId: exp.cycleId,
+              amountHex: exp.amountHex,
+              detail: diff,
+            };
+            this.onLog?.(
+              `[searcher/r3a-shadow-mismatch] block=${input.header.number} parent=${parentHash} cycle=${exp.cycleId} amount=${exp.amountHex} ${diff}`,
+            );
+          } else {
+            this.r3aShadowMatchedTrials++;
+          }
+        }
+        if (frameHits > 0) {
+          this.r3aShadowFramesCompared++;
+        }
+      } catch (err) {
+        this.onLog?.(
+          `[searcher/r3a-shadow-error] block=${input.header.number}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    })();
+
+    const tracked: Promise<void> = task.finally(() => {
+      if (this.r3aShadowInFlight === tracked) this.r3aShadowInFlight = null;
+    });
+    this.r3aShadowInFlight = tracked;
+  }
+
   async close(): Promise<void> {
-    if (!this.closed && (this.hotCalls > 0 || this.shadowFramesScheduled > 0)) {
+    if (
+      !this.closed &&
+      (this.hotCalls > 0 ||
+        this.shadowFramesScheduled > 0 ||
+        this.r3aLocalHitCycles > 0 ||
+        this.r3aLocalMissCycles > 0 ||
+        this.r3aShadowFramesScheduled > 0)
+    ) {
       this.onLog?.(`[r2-local] final-stats ${JSON.stringify(this.stats())}`);
     }
     this.closed = true;
