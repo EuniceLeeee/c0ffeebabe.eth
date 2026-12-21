@@ -23,6 +23,7 @@ import {
 } from "./shared/coinbase-bribe.js";
 import type { SubmitResult } from "./types.js";
 import { captureBoundedLiveSession, type BoundedLiveSession } from "./shared/bounded-live-session.js";
+import { signEip1559TransactionFast, signFlashbotsAuthHeaderFast } from "./shared/fast-native-signer.js";
 import { resolveProfitMode, type ProfitMode } from "./shared/profit-mode.js";
 
 const verifiedTipperProviders = new WeakSet<object>();
@@ -306,8 +307,9 @@ export async function submitMevShareBundle(params: {
     beforeSend: () => liveSession?.assertActive(),
     headers: async () => {
       liveSession?.assertActive();
-      const sig = await wallet.signMessage(ethers.id(body));
-      return { "Content-Type": "application/json", "X-Flashbots-Signature": `${wallet.address}:${sig}` };
+      const { headerValue } = await signFlashbotsAuthHeaderFast(wallet, body);
+      liveSession?.assertActive();
+      return { "Content-Type": "application/json", "X-Flashbots-Signature": headerValue };
     },
   });
 
@@ -706,9 +708,8 @@ export async function buildSignedBackrunTx(params: {
     net_at_gas_limit_wei: fees.netAtGasLimitWei?.toString() ?? null,
   });
   liveSession?.assertActive();
-  const signedBackrunTx = await wallet.signTransaction(backrunTx);
+  const { signedTx: signedBackrunTx, txHash: backrunTxHash } = await signEip1559TransactionFast(wallet, backrunTx);
   liveSession?.assertActive();
-  const backrunTxHash = ethers.keccak256(signedBackrunTx);
   params.evidence?.({ type: "submission_transaction", submission_id: submissionId,
     tx_hash: backrunTxHash, captured_at_ms: Date.now(), target_block: params.targetBlock ?? null });
   return {
@@ -805,10 +806,10 @@ export async function sendBundleToBuilder(
       liveSession?.assertActive();
       observation.beforeSend?.();
       if (builder.authSigner) {
-        const sig = await wallet.signMessage(ethers.id(body));
+        const { headerValue } = await signFlashbotsAuthHeaderFast(wallet, body);
         liveSession?.assertActive();
         observation.beforeSend?.();
-        headers["X-Flashbots-Signature"] = `${wallet.address}:${sig}`;
+        headers["X-Flashbots-Signature"] = headerValue;
       }
       return headers;
     },
@@ -863,8 +864,8 @@ export async function cancelBundleAtBuilder(
     headers: async () => {
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (builder.authSigner) {
-        const sig = await wallet.signMessage(ethers.id(body));
-        headers["X-Flashbots-Signature"] = `${wallet.address}:${sig}`;
+        const { headerValue } = await signFlashbotsAuthHeaderFast(wallet, body);
+        headers["X-Flashbots-Signature"] = headerValue;
       }
       return headers;
     },

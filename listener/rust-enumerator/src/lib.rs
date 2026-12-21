@@ -15,8 +15,14 @@ use napi_derive::napi;
 use num_bigint::BigUint;
 use num_integer::Integer;
 
+mod closure;
+mod fast_sign;
+mod inproc_revm;
 mod joint_dfs;
 mod keccak;
+
+pub use fast_sign::{AccessListItemInput, FastSignEip1559Input, FastSignEip1559Output};
+pub use inproc_revm::InProcessRevmEngine;
 
 const NONE: u32 = u32::MAX;
 const CHUNK: usize = 65_536;
@@ -1661,6 +1667,206 @@ impl JointGraphSession {
             required_role_mask: (overlay.required_role_mask.unwrap_or(0) & 0xff) as u8,
         })
     }
+
+    #[napi]
+    pub fn build_frozen_closure(
+        &self,
+        hub_tokens: Uint32Array,
+        allow_protocol_repeats: Option<bool>,
+    ) -> Result<FrozenClosureBuildStats> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| Error::from_reason("joint graph session lock poisoned"))?;
+        guard
+            .build_frozen_closure(hub_tokens.as_ref(), allow_protocol_repeats.unwrap_or(true))
+            .map(Into::into)
+    }
+
+    #[napi]
+    pub fn build_frozen_closure_async(
+        &self,
+        hub_tokens: Uint32Array,
+        allow_protocol_repeats: Option<bool>,
+    ) -> AsyncTask<BuildFrozenClosureTask> {
+        AsyncTask::new(BuildFrozenClosureTask {
+            session: Arc::clone(&self.inner),
+            hub_tokens: hub_tokens.as_ref().to_vec(),
+            allow_protocol_repeats: allow_protocol_repeats.unwrap_or(true),
+        })
+    }
+
+    #[napi]
+    pub fn get_closure_core_pools(&self, max_pools: Option<u32>) -> Result<Vec<u32>> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| Error::from_reason("joint graph session lock poisoned"))?;
+        Ok(guard.core_closure_pool_indices(
+            max_pools.unwrap_or(closure::DEFAULT_CORE_POOLS_LIMIT as u32) as usize,
+        ))
+    }
+
+    #[napi]
+    pub fn enumerate_with_frozen_closure(
+        &self,
+        env: Env,
+        overlay: CompactJointOverlayInput,
+        on_cycle: JsFunction,
+    ) -> Result<EnumerationStats> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| Error::from_reason("joint graph session lock poisoned"))?;
+        guard.enumerate_with_frozen_closure(overlay, |indices, n, d| {
+            emit_js_cycle(&env, &on_cycle, indices, n, d)
+        })
+    }
+
+    #[napi]
+    pub fn enumerate_with_frozen_closure_async(
+        &self,
+        overlay: CompactJointOverlayInput,
+    ) -> AsyncTask<FrozenClosureEnumerateTask> {
+        AsyncTask::new(FrozenClosureEnumerateTask {
+            inner: OverlayEnumerateTask {
+                session: Arc::clone(&self.inner),
+                indices: overlay.indices.as_ref().to_vec(),
+                has_value: overlay.has_value.as_ref().to_vec(),
+                val_float: overlay.val_float.as_ref().to_vec(),
+                quote_float: overlay.quote_float.as_ref().to_vec(),
+                bigint_words: overlay.bigint_words.as_ref().to_vec(),
+                bigint_offsets: overlay.bigint_offsets.as_ref().to_vec(),
+                signal_buys: overlay.signal_buys.as_ref().to_vec(),
+                signal_sells: overlay.signal_sells.as_ref().to_vec(),
+                funding_tokens: overlay.funding_tokens.as_ref().to_vec(),
+                funding_empty: overlay.funding_empty,
+                min_spread_bps: overlay.min_spread_bps,
+                max_hops: overlay.max_hops,
+                allow_repeated_pools: overlay.allow_repeated_pools,
+                allow_repeated_tokens: overlay.allow_repeated_tokens,
+                allow_protocol_repeats: overlay.allow_protocol_repeats.unwrap_or(false),
+                prefix_pruning_enabled: overlay.prefix_pruning_enabled,
+                max_prefix_drawdown_bps: overlay.max_prefix_drawdown_bps,
+                hop_tokens_per_step: overlay.hop_tokens_per_step,
+                deadline_at_ms: overlay.deadline_at_ms,
+                threads: overlay.threads,
+                memory_limit_bytes: overlay.memory_limit_bytes,
+                max_results: overlay.max_results,
+                require_overlay_edge: overlay.require_overlay_edge.unwrap_or(false),
+                overlay_role_mask: overlay.overlay_role_mask.map(|m| m.as_ref().to_vec()),
+                required_role_mask: (overlay.required_role_mask.unwrap_or(0) & 0xff) as u8,
+            },
+        })
+    }
+}
+
+#[napi(object)]
+pub struct FrozenClosureBuildStats {
+    pub base_revision: f64,
+    pub hub_count: u32,
+    pub bucket_count: u32,
+    pub total_paths: u32,
+    pub build_ms: f64,
+}
+
+impl From<closure::FrozenClosureStats> for FrozenClosureBuildStats {
+    fn from(s: closure::FrozenClosureStats) -> Self {
+        Self {
+            base_revision: s.base_revision as f64,
+            hub_count: s.hub_count,
+            bucket_count: s.bucket_count,
+            total_paths: s.total_paths,
+            build_ms: s.build_ms,
+        }
+    }
+}
+
+pub struct BuildFrozenClosureTask {
+    session: Arc<RwLock<joint_dfs::JointSessionState>>,
+    hub_tokens: Vec<u32>,
+    allow_protocol_repeats: bool,
+}
+
+#[napi]
+impl Task for BuildFrozenClosureTask {
+    type Output = FrozenClosureBuildStats;
+    type JsValue = FrozenClosureBuildStats;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let guard = self
+            .session
+            .read()
+            .map_err(|_| Error::from_reason("joint graph session lock poisoned"))?;
+        guard
+            .build_frozen_closure(&self.hub_tokens, self.allow_protocol_repeats)
+            .map(Into::into)
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+pub struct FrozenClosureEnumerateTask {
+    inner: OverlayEnumerateTask,
+}
+
+#[napi]
+impl Task for FrozenClosureEnumerateTask {
+    type Output = (EnumerationStats, Vec<(Vec<u32>, BigUint, BigUint)>);
+    type JsValue = AsyncOverlayResult;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let guard = self
+            .inner
+            .session
+            .read()
+            .map_err(|_| Error::from_reason("joint graph session lock poisoned"))?;
+        let mut cycles: Vec<(Vec<u32>, BigUint, BigUint)> = Vec::new();
+        let stats = guard.enumerate_with_frozen_closure_slices(
+            joint_dfs::CompactJointOverlaySlices {
+                indices: &self.inner.indices,
+                has_value: &self.inner.has_value,
+                val_float: &self.inner.val_float,
+                quote_float: &self.inner.quote_float,
+                bigint_words: &self.inner.bigint_words,
+                bigint_offsets: &self.inner.bigint_offsets,
+                signal_buys: &self.inner.signal_buys,
+                signal_sells: &self.inner.signal_sells,
+                funding_tokens: &self.inner.funding_tokens,
+                funding_empty: self.inner.funding_empty,
+                min_spread_bps: self.inner.min_spread_bps,
+                max_hops: self.inner.max_hops,
+                allow_repeated_pools: self.inner.allow_repeated_pools,
+                allow_repeated_tokens: self.inner.allow_repeated_tokens,
+                allow_protocol_repeats: self.inner.allow_protocol_repeats,
+                prefix_pruning_enabled: self.inner.prefix_pruning_enabled,
+                max_prefix_drawdown_bps: self.inner.max_prefix_drawdown_bps,
+                hop_tokens_per_step: self.inner.hop_tokens_per_step,
+                deadline_at_ms: self.inner.deadline_at_ms,
+                threads: self.inner.threads,
+                memory_limit_bytes: self.inner.memory_limit_bytes,
+                max_results: self.inner.max_results,
+                require_overlay_edge: self.inner.require_overlay_edge,
+                overlay_role_mask: self.inner.overlay_role_mask.as_deref(),
+                required_role_mask: self.inner.required_role_mask,
+            },
+            |path, n, d| {
+                cycles.push((
+                    path.iter().map(|&idx| idx as u32).collect(),
+                    n.clone(),
+                    d.clone(),
+                ));
+                Ok(())
+            },
+        )?;
+        Ok((stats, cycles))
+    }
+
+    fn resolve(&mut self, env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        self.inner.resolve(env, output)
+    }
 }
 
 #[napi]
@@ -1681,6 +1887,16 @@ pub fn keccak256_hex(hex: String) -> Result<String> {
 #[napi]
 pub fn keccak256_bytes(bytes: Uint8Array) -> String {
     keccak::keccak256_to_prefixed_hex(bytes.as_ref())
+}
+
+#[napi]
+pub fn fast_sign_eip1559_tx(input: FastSignEip1559Input) -> Result<FastSignEip1559Output> {
+    fast_sign::fast_sign_eip1559_tx_impl(input)
+}
+
+#[napi]
+pub fn fast_sign_flashbots_header(private_key_hex: String, body_utf8: String) -> Result<String> {
+    fast_sign::fast_sign_flashbots_header_impl(private_key_hex, body_utf8)
 }
 
 #[cfg(test)]

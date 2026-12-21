@@ -1,6 +1,7 @@
 import { type ChildProcessByStdio, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
@@ -8,6 +9,11 @@ import { keccak256 } from "ethers";
 import { ADDR } from "../../shared/constants/addresses.js";
 import { StateCallAbortedError } from "../../shared/state/state-backend.js";
 import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
+import {
+  RUST_ENUMERATOR_API_VERSION,
+  RUST_ENUMERATOR_BINARY,
+  verifyRustEnumerationArtifact,
+} from "../detector/blockscan-rust-artifact.js";
 import type { SanitizedStateDiffOverrides } from "./state-diff-override.js";
 import type { StartupPrefixExecutionResult } from "./eth-simulate-v1.js";
 
@@ -17,6 +23,14 @@ export type StateStreamR2LocalMode = "off" | "shadow" | "on";
 
 const VALID_MODES = new Set<StateStreamR2LocalMode>(["off", "shadow", "on"]);
 const HARD_MAX_LOCAL_THREADS = 2;
+const HARD_MAX_INPROC_THREADS = 3;
+const DEFAULT_MAX_WITNESS_ENTRIES = 1_024;
+const HARD_MAX_WITNESS_ENTRIES = 4_096;
+const MAX_INPROC_LEARNER_QUEUE = 4;
+const MAX_INPROC_LEARNER_ATTEMPTS = 2;
+const MAX_INPROC_LEARNER_STEPS = 32;
+const MAX_INPROC_ANCESTOR_WALK = 8;
+const INPROC_LEARNER_RPC_TIMEOUT_MS = 1_500;
 const HARD_WATCHDOG_OVERFLOW_MS = 3_000;
 const PREWARM_BATCH_TIMEOUT_MS = 1_500;
 const DEFAULT_MAX_HOT_ACCOUNTS = 512;
@@ -154,8 +168,100 @@ export interface StateStreamR2ShadowStats {
   readonly lastMismatch?: ShadowMismatchSample;
 }
 
+export interface InProcessWitnessStats {
+  readonly witnessHits: number;
+  readonly witnessMisses: number;
+  readonly witnessEntries: number;
+  readonly witnessEvictions: number;
+  readonly envMismatches: number;
+  readonly parentHash: string | null;
+}
+
+export interface LocalR3aExplicitCall {
+  readonly amountHex?: string;
+  readonly data: string;
+  readonly value?: string;
+  readonly gasLimit?: number;
+  readonly gasPrice?: number;
+}
+
+export interface LocalR3aCycleInput {
+  readonly id: string;
+  readonly profitToken: string;
+  readonly executor: string;
+  readonly owner: string;
+  readonly templateCalldataHex?: string;
+  readonly patchOffsets16?: readonly number[];
+  readonly patchOffsets32?: readonly number[];
+  readonly amountsHex?: readonly string[];
+  readonly calls?: readonly LocalR3aExplicitCall[];
+  readonly preBalanceSlot?: string;
+  readonly gasLimit?: number;
+  readonly gasPrice?: number;
+  readonly value?: string;
+  readonly stateOverrides?: readonly LocalR2AccountOverride[];
+}
+
+export interface LocalR3aTrialOutcome {
+  readonly amountHex: string;
+  readonly ok: boolean;
+  readonly timedOut?: boolean;
+  readonly cacheMiss?: string;
+  readonly missKind?: string;
+  readonly missAddress?: string;
+  readonly missSlot?: string;
+  readonly evmError?: string;
+  readonly status?: string;
+  readonly gasUsed?: string;
+  readonly preRefundInnerGasUsed?: string;
+  readonly preBalance?: string;
+  readonly postBalance?: string;
+  readonly grossProfit?: string;
+  readonly returnData?: string;
+  readonly error?: string;
+}
+
+export interface LocalR3aCycleOutcome {
+  readonly id: string;
+  readonly ok: boolean;
+  readonly cacheMiss?: string;
+  readonly missKind?: string;
+  readonly missAddress?: string;
+  readonly missSlot?: string;
+  readonly trials: readonly LocalR3aTrialOutcome[];
+}
+
+export interface LocalR3aBatchInput {
+  readonly header: BlockScanObservedHeader;
+  readonly targetEnv: LocalR2TargetEnv;
+  readonly requiredCodeBundleIds?: readonly string[];
+  readonly stateOverrides?: readonly LocalR2AccountOverride[];
+  readonly extraStateDiffOverrides?: SanitizedStateDiffOverrides;
+  readonly cycles: readonly LocalR3aCycleInput[];
+  readonly signal?: AbortSignal;
+  readonly deadlineAtMs?: number;
+  readonly learnOnMiss?: boolean;
+}
+
+export interface LocalR3aBatchResult {
+  readonly kind: "executed" | "fallback";
+  readonly ok: boolean;
+  readonly reason?: string;
+  readonly staleParent?: boolean;
+  readonly missingCodeBundleIds?: readonly string[];
+  readonly cacheMiss?: string;
+  readonly missKind?: string;
+  readonly missAddress?: string;
+  readonly missSlot?: string;
+  readonly execMs: number;
+  readonly cycles: readonly LocalR3aCycleOutcome[];
+}
+
 export interface StateStreamR2RunnerStats {
   readonly mode: StateStreamR2LocalMode;
+  readonly inProcess?: boolean;
+  readonly witnessHits?: number;
+  readonly witnessMisses?: number;
   readonly daemonSpawnCount: number;
   readonly daemonKillCount: number;
   readonly hotCalls: number;
@@ -188,15 +294,169 @@ export interface StateStreamLocalR2RunnerOptions {
   /** Optional custom JSON-RPC batch fetcher for P2 prewarm (defaults to HTTP POST to `rpcUrl`). */
   readonly prewarmRpcBatch?: LocalR2RpcFetcher;
   readonly binaryPath?: string;
+  /**
+   * Prefer zero-IPC in-process `InProcessRevmEngine` from `blockscan_enumerator.node`
+   * when available (default: true unless `SEARCHER_REVM_INPROC=0` or explicit `binaryPath` is given).
+   */
+  readonly inProcess?: boolean;
+  /** Bounded per-block ProbeWitness LRU capacity for in-process mode (default 1024, max 4096). */
+  readonly maxWitnessEntries?: number;
   readonly maxThreads?: number;
   readonly maxHotAccounts?: number;
   readonly maxHotSlots?: number;
   readonly staticHotAddresses?: readonly string[];
-  /** Disable Rust background learner RPC calls (e.g. offline/pure-cache tests). */
+  /** Disable Rust/TS background learner RPC calls (e.g. offline/pure-cache tests). */
   readonly enableBackgroundLearner?: boolean;
   /** Hard watchdog grace past deadline before recycling a wedged daemon (default 3000ms). */
   readonly hardWatchdogOverflowMs?: number;
   readonly onLog?: (msg: string) => void;
+}
+
+interface NativeInProcessRevmEngine {
+  registerCodeBundle(bundleId: string, codeHex: string): boolean;
+  applyBaseBlock(payloadJson: string): string;
+  mergeLearnedPatch(payloadJson: string): string;
+  executeEnvelopesAsync(payloadJson: string): Promise<string>;
+  executeR3aBatchAsync(payloadJson: string): Promise<string>;
+  witnessStats(): string;
+}
+
+type NativeInProcessRevmEngineCtor = new (
+  maxThreads?: number,
+  maxWitnessEntries?: number,
+) => NativeInProcessRevmEngine;
+
+interface NativeEnumeratorAddon {
+  readonly apiVersion?: () => number;
+  readonly InProcessRevmEngine?: NativeInProcessRevmEngineCtor;
+}
+
+interface InProcStreamResponse {
+  readonly op?: string;
+  readonly spec?: string;
+  readonly parentHash?: string;
+  readonly staleParent?: boolean;
+  readonly missingCodeBundleIds?: string[];
+  readonly knownCodeBundleIds?: string[];
+  readonly cachedCodeAddresses?: string[];
+  readonly appliedAccounts?: number;
+  readonly appliedStorage?: number;
+  readonly learnedPatchesApplied?: number;
+  readonly learnerEnqueued?: number;
+  readonly witnessHits?: number;
+  readonly witnessMisses?: number;
+  readonly execMs?: number;
+  readonly outcomes?: LocalR2EnvelopeOutcome[];
+}
+
+interface InProcR3aResponse {
+  readonly op?: string;
+  readonly ok?: boolean;
+  readonly spec?: string;
+  readonly parentHash?: string;
+  readonly staleParent?: boolean;
+  readonly missingCodeBundleIds?: string[];
+  readonly cacheMiss?: string;
+  readonly missKind?: string;
+  readonly missAddress?: string;
+  readonly missSlot?: string;
+  readonly execMs?: number;
+  readonly cycles?: LocalR3aCycleOutcome[];
+}
+
+interface InProcLearnJob {
+  readonly generation: number;
+  readonly parentHash: string;
+  readonly parentNumber: number;
+  readonly targetEnv: LocalR2TargetEnv;
+  readonly requiredCodeBundleIds: readonly string[];
+  readonly envelope?: LocalR2Envelope;
+  readonly initialMissKind?: string;
+  readonly initialMissAddress?: string;
+  readonly initialMissSlot?: string;
+}
+
+const requireNative = createRequire(import.meta.url);
+
+function tryLoadInProcessRevmEngineCtor(): NativeInProcessRevmEngineCtor | null {
+  if (process.env.SEARCHER_REVM_INPROC === "0") return null;
+  if (!existsSync(RUST_ENUMERATOR_BINARY)) return null;
+  try {
+    verifyRustEnumerationArtifact();
+    const loaded = requireNative(RUST_ENUMERATOR_BINARY) as NativeEnumeratorAddon;
+    if (
+      typeof loaded?.apiVersion === "function" &&
+      loaded.apiVersion() === RUST_ENUMERATOR_API_VERSION &&
+      typeof loaded.InProcessRevmEngine === "function"
+    ) {
+      return loaded.InProcessRevmEngine;
+    }
+  } catch {
+    // Clean fallback to revm-sim child process if native addon is missing or stale.
+  }
+  return null;
+}
+
+function raceWithAbortAndDeadline<T>(
+  promise: Promise<T>,
+  opts?: { readonly signal?: AbortSignal; readonly deadlineAtMs?: number },
+): Promise<T> {
+  if (opts?.signal?.aborted) {
+    return Promise.reject(new StateCallAbortedError("local r2 aborted", "signal"));
+  }
+  const now = Date.now();
+  if (opts?.deadlineAtMs !== undefined && now >= opts.deadlineAtMs) {
+    return Promise.reject(new StateCallAbortedError("local r2 deadline exceeded", "deadline"));
+  }
+  if (!opts?.signal && opts?.deadlineAtMs === undefined) {
+    return promise;
+  }
+  return new Promise<T>((resolvePromise, rejectPromise) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (opts.signal) {
+        opts.signal.removeEventListener("abort", onAbort);
+      }
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectPromise(new StateCallAbortedError("local r2 signal aborted", "signal"));
+    };
+    if (opts.signal) {
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
+    if (opts.deadlineAtMs !== undefined) {
+      const remainMs = Math.max(1, opts.deadlineAtMs - now);
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectPromise(new StateCallAbortedError("local r2 deadline exceeded", "deadline"));
+      }, remainMs);
+      timer.unref?.();
+    }
+    promise.then(
+      (val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolvePromise(val);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectPromise(err);
+      },
+    );
+  });
 }
 
 interface DaemonRawEnvelope {
@@ -391,7 +651,18 @@ export class StateStreamLocalR2Runner {
   private readonly hardWatchdogOverflowMs: number;
   private readonly maxHotAccounts: number;
   private readonly maxHotSlots: number;
+  private readonly maxWitnessEntries: number;
   private readonly onLog: ((msg: string) => void) | undefined;
+
+  private readonly inprocCtor: NativeInProcessRevmEngineCtor | null;
+  private readonly useInProcess: boolean;
+  private inprocEngine: NativeInProcessRevmEngine | null = null;
+  private inprocLearnerGeneration = 0;
+  private inprocLearnerRunning = false;
+  private readonly inprocLearnerQueue: InProcLearnJob[] = [];
+  private readonly inprocLearnerAttempts = new Map<string, number>();
+  private witnessHitsTotal = 0;
+  private witnessMissesTotal = 0;
 
   private proc: DaemonProc | null = null;
   private stdoutBuf = "";
@@ -459,7 +730,21 @@ export class StateStreamLocalR2Runner {
   constructor(options: StateStreamLocalR2RunnerOptions = {}) {
     this.mode = options.mode ?? parseStateStreamR2LocalMode();
     this.chainId = options.chainId ?? 1;
-    this.maxThreads = Math.max(1, Math.min(HARD_MAX_LOCAL_THREADS, Math.trunc(options.maxThreads ?? HARD_MAX_LOCAL_THREADS)));
+    const explicitBinary = options.binaryPath !== undefined;
+    const wantInProcess =
+      options.inProcess === true
+        ? true
+        : options.inProcess === false
+          ? false
+          : !explicitBinary && process.env.SEARCHER_REVM_INPROC !== "0";
+    this.inprocCtor = wantInProcess ? tryLoadInProcessRevmEngineCtor() : null;
+    this.useInProcess = this.inprocCtor !== null;
+    const threadCap = this.useInProcess ? HARD_MAX_INPROC_THREADS : HARD_MAX_LOCAL_THREADS;
+    this.maxThreads = Math.max(1, Math.min(threadCap, Math.trunc(options.maxThreads ?? threadCap)));
+    this.maxWitnessEntries = Math.max(
+      0,
+      Math.min(HARD_MAX_WITNESS_ENTRIES, Math.trunc(options.maxWitnessEntries ?? DEFAULT_MAX_WITNESS_ENTRIES)),
+    );
     this.rpcUrl = options.rpcUrl?.trim() || undefined;
     this.prewarmRpcBatch = options.prewarmRpcBatch;
     this.binaryPath = options.binaryPath ?? defaultRevmBinaryPath();
@@ -468,11 +753,45 @@ export class StateStreamLocalR2Runner {
     this.maxHotAccounts = Math.max(16, options.maxHotAccounts ?? DEFAULT_MAX_HOT_ACCOUNTS);
     this.maxHotSlots = Math.max(32, options.maxHotSlots ?? DEFAULT_MAX_HOT_SLOTS);
     this.onLog = options.onLog;
+    if (this.useInProcess) {
+      this.epoch = randomUUID();
+    }
 
     this.addHotAccount(ADDR.WETH);
     for (const addr of options.staticHotAddresses ?? []) {
       this.addHotAccount(addr);
     }
+  }
+
+  /** Whether this runner executes directly via in-process N-API `InProcessRevmEngine` (zero IPC). */
+  isInProcess(): boolean {
+    return this.useInProcess;
+  }
+
+  /** Live ProbeWitness LRU cache stats when running in-process (null in child-process mode). */
+  witnessStats(): InProcessWitnessStats | null {
+    if (!this.useInProcess || !this.inprocEngine) return null;
+    try {
+      return JSON.parse(this.inprocEngine.witnessStats()) as InProcessWitnessStats;
+    } catch {
+      return null;
+    }
+  }
+
+  private ensureInProcEngine(): NativeInProcessRevmEngine {
+    if (this.closed) throw new Error("StateStreamLocalR2Runner is closed");
+    if (this.inprocEngine) return this.inprocEngine;
+    if (!this.inprocCtor) {
+      throw new Error("InProcessRevmEngine unavailable on blockscan_enumerator.node");
+    }
+    const eng = new this.inprocCtor(this.maxThreads, this.maxWitnessEntries);
+    this.inprocEngine = eng;
+    this.sentCodeBundleIds.clear();
+    for (const [id, code] of this.codeBundleById) {
+      eng.registerCodeBundle(id, code);
+      this.sentCodeBundleIds.add(id);
+    }
+    return eng;
   }
 
   /** Priority lease for P0 (hot RPC / final sim) or P1 (BlockScan pricing refresh). */
@@ -495,6 +814,13 @@ export class StateStreamLocalR2Runner {
   stats(): StateStreamR2RunnerStats {
     return {
       mode: this.mode,
+      ...(this.useInProcess
+        ? {
+            inProcess: true,
+            witnessHits: this.witnessHitsTotal,
+            witnessMisses: this.witnessMissesTotal,
+          }
+        : {}),
       daemonSpawnCount: this.daemonSpawnCount,
       daemonKillCount: this.daemonKillCount,
       hotCalls: this.hotCalls,
@@ -527,6 +853,10 @@ export class StateStreamLocalR2Runner {
     const id = keccak256(normalized);
     if (!this.codeBundleById.has(id)) {
       this.codeBundleById.set(id, normalized);
+      if (this.inprocEngine) {
+        this.inprocEngine.registerCodeBundle(id, normalized);
+        this.sentCodeBundleIds.add(id);
+      }
     }
     return id;
   }
@@ -900,31 +1230,74 @@ export class StateStreamLocalR2Runner {
       }
     }
 
-    const resp = await this.sendIpc(
-      "streamSetBlock",
-      {
-        chainId: this.chainId,
-        parentHash: hashLower,
-        targetEnv: {
-          number: input.header.number + 1,
-          timestamp: input.header.timestamp + 12,
-          gasLimit: Number(input.header.gasLimit),
-          baseFeePerGas: Number(input.header.baseFeePerGas ?? 1n),
-          feeRecipient: (input.feeRecipient ?? ZERO_ADDRESS).toLowerCase(),
-          excessBlobGas: 0,
+    let cachedCodeAddresses: string[] | undefined;
+    let learnedAccounts: string[] | undefined;
+    let learnedStorage: [string, string][] | undefined;
+
+    if (this.useInProcess) {
+      if (input.signal?.aborted) {
+        throw new StateCallAbortedError("local r2 aborted", "signal");
+      }
+      if (input.deadlineAtMs !== undefined && Date.now() >= input.deadlineAtMs) {
+        throw new StateCallAbortedError("local r2 deadline exceeded", "deadline");
+      }
+      const engine = this.ensureInProcEngine();
+      const rawJson = engine.applyBaseBlock(
+        JSON.stringify({
+          chainId: this.chainId,
+          parentHash: hashLower,
+          targetEnv: {
+            number: input.header.number + 1,
+            timestamp: input.header.timestamp + 12,
+            gasLimit: Number(input.header.gasLimit),
+            baseFeePerGas: Number(input.header.baseFeePerGas ?? 1n),
+            feeRecipient: (input.feeRecipient ?? ZERO_ADDRESS).toLowerCase(),
+            excessBlobGas: 0,
+          },
+          codeBundles: unsentBundles,
+          baseAccounts: input.baseAccounts ?? [],
+          baseStorage: input.baseStorage ?? [],
+          baseBlockHashes: input.baseBlockHashes ?? {},
+          isReorg: effectiveReorg,
+        }),
+      );
+      const parsed = JSON.parse(rawJson) as InProcStreamResponse;
+      cachedCodeAddresses = parsed.cachedCodeAddresses;
+      if (isNewBlock) {
+        this.inprocLearnerGeneration++;
+        this.inprocLearnerQueue.length = 0;
+        this.inprocLearnerAttempts.clear();
+      }
+    } else {
+      const resp = await this.sendIpc(
+        "streamSetBlock",
+        {
+          chainId: this.chainId,
+          parentHash: hashLower,
+          targetEnv: {
+            number: input.header.number + 1,
+            timestamp: input.header.timestamp + 12,
+            gasLimit: Number(input.header.gasLimit),
+            baseFeePerGas: Number(input.header.baseFeePerGas ?? 1n),
+            feeRecipient: (input.feeRecipient ?? ZERO_ADDRESS).toLowerCase(),
+            excessBlobGas: 0,
+          },
+          codeBundles: unsentBundles,
+          baseAccounts: input.baseAccounts ?? [],
+          baseStorage: input.baseStorage ?? [],
+          baseBlockHashes: input.baseBlockHashes ?? {},
+          isReorg: effectiveReorg,
+          ...(this.enableBackgroundLearner && this.rpcUrl ? { rpcUrl: this.rpcUrl } : {}),
         },
-        codeBundles: unsentBundles,
-        baseAccounts: input.baseAccounts ?? [],
-        baseStorage: input.baseStorage ?? [],
-        baseBlockHashes: input.baseBlockHashes ?? {},
-        isReorg: effectiveReorg,
-        ...(this.enableBackgroundLearner && this.rpcUrl ? { rpcUrl: this.rpcUrl } : {}),
-      },
-      {
-        ...(input.signal ? { signal: input.signal } : {}),
-        ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
-      },
-    );
+        {
+          ...(input.signal ? { signal: input.signal } : {}),
+          ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
+        },
+      );
+      cachedCodeAddresses = resp.stream?.cachedCodeAddresses;
+      learnedAccounts = resp.stream?.learnedAccounts;
+      learnedStorage = resp.stream?.learnedStorage;
+    }
 
     for (const b of unsentBundles) this.sentCodeBundleIds.add(b.id);
     this.syncedParentHash = hashLower;
@@ -933,13 +1306,13 @@ export class StateStreamLocalR2Runner {
     if (effectiveReorg) {
       this.pendingReorg = false;
     }
-    if (resp.stream?.cachedCodeAddresses) {
+    if (cachedCodeAddresses) {
       this.knownImmutableContractAddrs.clear();
-      for (const a of resp.stream.cachedCodeAddresses) {
+      for (const a of cachedCodeAddresses) {
         this.knownImmutableContractAddrs.add(a.toLowerCase());
       }
     }
-    this.ingestLearnedKeys(resp.stream?.learnedAccounts, resp.stream?.learnedStorage);
+    this.ingestLearnedKeys(learnedAccounts, learnedStorage);
 
     if (isNewBlock && input.triggerPrewarm !== false && (this.prewarmRpcBatch || this.rpcUrl)) {
       this.prewarmAbort?.abort();
@@ -971,6 +1344,25 @@ export class StateStreamLocalR2Runner {
   }): Promise<{ readonly ok: boolean; readonly staleParent: boolean }> {
     if (this.mode === "off" || this.closed || this.isBusy()) {
       return { ok: false, staleParent: false };
+    }
+    if (this.useInProcess) {
+      const engine = this.ensureInProcEngine();
+      const rawJson = engine.mergeLearnedPatch(
+        JSON.stringify({
+          parentHash: input.parentHash.toLowerCase(),
+          accounts: input.accounts ?? [],
+          storage: input.storage ?? [],
+          blockHashes: input.blockHashes ?? {},
+        }),
+      );
+      const parsed = JSON.parse(rawJson) as InProcStreamResponse;
+      if (!parsed.staleParent && parsed.cachedCodeAddresses) {
+        this.knownImmutableContractAddrs.clear();
+        for (const a of parsed.cachedCodeAddresses) {
+          this.knownImmutableContractAddrs.add(a.toLowerCase());
+        }
+      }
+      return { ok: true, staleParent: Boolean(parsed.staleParent) };
     }
     const resp = await this.sendIpc("streamPatchBase", {
       parentHash: input.parentHash.toLowerCase(),
@@ -1232,9 +1624,10 @@ export class StateStreamLocalR2Runner {
     const remainMs =
       input.deadlineAtMs !== undefined ? Math.max(1, Math.trunc(input.deadlineAtMs - Date.now())) : undefined;
     try {
-      const resp = await this.sendIpc(
-        "streamRunR2",
-        {
+      let stream: InProcStreamResponse | DaemonRawEnvelope["stream"] | undefined;
+      if (this.useInProcess) {
+        const engine = this.ensureInProcEngine();
+        const payload = JSON.stringify({
           chainId: this.chainId,
           parentHash,
           targetEnv: {
@@ -1246,13 +1639,41 @@ export class StateStreamLocalR2Runner {
           ...(remainMs !== undefined ? { deadlineMsFromNow: remainMs } : {}),
           learnOnMiss: input.learnOnMiss ?? this.enableBackgroundLearner,
           envelopes: input.envelopes,
-        },
-        {
-          ...(input.signal ? { signal: input.signal } : {}),
-          ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
-        },
-      );
-      const stream = resp.stream;
+        });
+        const rawJson = await raceWithAbortAndDeadline(
+          engine.executeEnvelopesAsync(payload),
+          {
+            ...(input.signal ? { signal: input.signal } : {}),
+            ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
+          },
+        );
+        const parsedInProc = JSON.parse(rawJson) as InProcStreamResponse;
+        stream = parsedInProc;
+        if (parsedInProc.witnessHits) this.witnessHitsTotal += parsedInProc.witnessHits;
+        if (parsedInProc.witnessMisses) this.witnessMissesTotal += parsedInProc.witnessMisses;
+      } else {
+        const resp = await this.sendIpc(
+          "streamRunR2",
+          {
+            chainId: this.chainId,
+            parentHash,
+            targetEnv: {
+              ...input.targetEnv,
+              feeRecipient: input.targetEnv.feeRecipient.toLowerCase(),
+            },
+            requiredCodeBundleIds: [...input.requiredCodeBundleIds],
+            maxThreads: this.maxThreads,
+            ...(remainMs !== undefined ? { deadlineMsFromNow: remainMs } : {}),
+            learnOnMiss: input.learnOnMiss ?? this.enableBackgroundLearner,
+            envelopes: input.envelopes,
+          },
+          {
+            ...(input.signal ? { signal: input.signal } : {}),
+            ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
+          },
+        );
+        stream = resp.stream;
+      }
       if (!stream) {
         this.fallbackErrorCount++;
         return { kind: "fallback", reason: "missing-stream-payload", execMs: performance.now() - started, outcomes: [] };
@@ -1282,25 +1703,48 @@ export class StateStreamLocalR2Runner {
       if (stream.learnedPatchesApplied) {
         this.learnedPatchesAppliedTotal += stream.learnedPatchesApplied;
       }
-      if (stream.learnerEnqueued) {
-        this.learnerEnqueuedTotal += stream.learnerEnqueued;
+      let learnerEnqueuedNow = stream.learnerEnqueued ?? 0;
+      if (learnerEnqueuedNow > 0) {
+        this.learnerEnqueuedTotal += learnerEnqueuedNow;
       }
-      this.ingestLearnedKeys(stream.learnedAccounts, stream.learnedStorage);
+      if ("learnedAccounts" in stream || "learnedStorage" in stream) {
+        const daemonStream = stream as NonNullable<DaemonRawEnvelope["stream"]>;
+        this.ingestLearnedKeys(daemonStream.learnedAccounts, daemonStream.learnedStorage);
+      }
       const outcomes = stream.outcomes ?? [];
-      for (const out of outcomes) {
+      const shouldLearn = input.learnOnMiss ?? this.enableBackgroundLearner;
+      for (let i = 0; i < outcomes.length; i++) {
+        const out = outcomes[i]!;
         if (out.ok) {
           this.localHitEnvelopes++;
         } else {
           this.localMissEnvelopes++;
           if (out.missAddress) this.addHotAccount(out.missAddress);
           if (out.missAddress && out.missSlot) this.addHotSlot(out.missAddress, out.missSlot);
+          if (this.useInProcess && shouldLearn && out.cacheMiss && input.envelopes[i]) {
+            const enq = this.enqueueInProcLearnJob({
+              generation: this.inprocLearnerGeneration,
+              parentHash,
+              parentNumber: input.header.number,
+              targetEnv: input.targetEnv,
+              requiredCodeBundleIds: input.requiredCodeBundleIds,
+              envelope: input.envelopes[i]!,
+              ...(out.missKind ? { initialMissKind: out.missKind } : {}),
+              ...(out.missAddress ? { initialMissAddress: out.missAddress } : {}),
+              ...(out.missSlot ? { initialMissSlot: out.missSlot } : {}),
+            });
+            if (enq) {
+              learnerEnqueuedNow++;
+              this.learnerEnqueuedTotal++;
+            }
+          }
         }
       }
       return {
         kind: "executed",
         staleParent: false,
         learnedPatchesApplied: stream.learnedPatchesApplied ?? 0,
-        learnerEnqueued: stream.learnerEnqueued ?? 0,
+        learnerEnqueued: learnerEnqueuedNow,
         execMs: stream.execMs ?? performance.now() - started,
         outcomes,
       };
@@ -1315,6 +1759,412 @@ export class StateStreamLocalR2Runner {
         execMs: performance.now() - started,
         outcomes: [],
       };
+    }
+  }
+
+  /**
+   * Step 3 local R3a parametric batch execution directly on `InProcessRevmEngine`.
+   * Patches `amountIn` right in Rust memory and runs all cycle trials in parallel on
+   * the dedicated 3-thread compute pool with 100% strict fail-closed CacheMiss semantics.
+   */
+  async runR3aLocalBatch(input: LocalR3aBatchInput): Promise<LocalR3aBatchResult> {
+    const started = performance.now();
+    this.recordStateDiffKeys(input.extraStateDiffOverrides);
+    this.addHotAccount(input.targetEnv.feeRecipient);
+
+    if (this.mode === "off" || this.closed) {
+      return { kind: "fallback", ok: false, reason: "disabled", execMs: 0, cycles: [] };
+    }
+    if (!this.useInProcess) {
+      return { kind: "fallback", ok: false, reason: "inproc-unavailable", execMs: 0, cycles: [] };
+    }
+
+    const parentHash = input.header.hash.toLowerCase();
+    const requiredIds = input.requiredCodeBundleIds ?? [];
+    const needsCodeSync = requiredIds.some((id) => !this.sentCodeBundleIds.has(id));
+    if (this.syncedParentHash !== parentHash || this.pendingReorg || needsCodeSync) {
+      try {
+        const synced = await this.setBlock({
+          header: input.header,
+          feeRecipient: input.targetEnv.feeRecipient,
+          ...(input.signal ? { signal: input.signal } : {}),
+          ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
+        });
+        if (!synced.ok) {
+          return { kind: "fallback", ok: false, reason: "sync-busy", execMs: performance.now() - started, cycles: [] };
+        }
+      } catch (err) {
+        if (err instanceof StateCallAbortedError) throw err;
+        return {
+          kind: "fallback",
+          ok: false,
+          reason: `sync-error:${err instanceof Error ? err.message : String(err)}`,
+          execMs: performance.now() - started,
+          cycles: [],
+        };
+      }
+    }
+
+    const mergedStateOverrides: LocalR2AccountOverride[] = [...(input.stateOverrides ?? [])];
+    if (input.extraStateDiffOverrides) {
+      const existingAddrs = new Set(mergedStateOverrides.map((o) => o.address.toLowerCase()));
+      for (const [addr, slotMap] of Object.entries(input.extraStateDiffOverrides)) {
+        if (!slotMap || typeof slotMap !== "object" || existingAddrs.has(addr.toLowerCase())) continue;
+        const pairs = Object.entries(slotMap) as Array<[string, string]>;
+        if (pairs.length > 0) {
+          mergedStateOverrides.push({ address: addr, stateDiff: pairs });
+        }
+      }
+    }
+
+    const remainMs =
+      input.deadlineAtMs !== undefined ? Math.max(1, Math.trunc(input.deadlineAtMs - Date.now())) : undefined;
+    try {
+      const engine = this.ensureInProcEngine();
+      const payload = JSON.stringify({
+        chainId: this.chainId,
+        parentHash,
+        targetEnv: {
+          ...input.targetEnv,
+          feeRecipient: input.targetEnv.feeRecipient.toLowerCase(),
+        },
+        requiredCodeBundleIds: [...requiredIds],
+        stateOverrides: mergedStateOverrides,
+        maxThreads: this.maxThreads,
+        ...(remainMs !== undefined ? { deadlineMsFromNow: remainMs } : {}),
+        cycles: input.cycles,
+      });
+      const rawJson = await raceWithAbortAndDeadline(
+        engine.executeR3aBatchAsync(payload),
+        {
+          ...(input.signal ? { signal: input.signal } : {}),
+          ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
+        },
+      );
+      const parsed = JSON.parse(rawJson) as InProcR3aResponse;
+      if (parsed.staleParent) {
+        this.syncedParentHash = null;
+        return {
+          kind: "fallback",
+          ok: false,
+          reason: "stale-parent",
+          staleParent: true,
+          execMs: parsed.execMs ?? performance.now() - started,
+          cycles: [],
+        };
+      }
+      if (parsed.missingCodeBundleIds && parsed.missingCodeBundleIds.length > 0) {
+        for (const id of parsed.missingCodeBundleIds) this.sentCodeBundleIds.delete(id);
+        return {
+          kind: "fallback",
+          ok: false,
+          reason: "missing-code-bundle",
+          missingCodeBundleIds: parsed.missingCodeBundleIds,
+          execMs: parsed.execMs ?? performance.now() - started,
+          cycles: [],
+        };
+      }
+      const cycles = parsed.cycles ?? [];
+      const shouldLearn = input.learnOnMiss ?? this.enableBackgroundLearner;
+      for (const cyc of cycles) {
+        for (const t of cyc.trials) {
+          if (!t.ok && t.cacheMiss) {
+            if (t.missAddress) this.addHotAccount(t.missAddress);
+            if (t.missAddress && t.missSlot) this.addHotSlot(t.missAddress, t.missSlot);
+            if (shouldLearn && (t.missAddress || t.missKind === "block_hash")) {
+              const enq = this.enqueueInProcLearnJob({
+                generation: this.inprocLearnerGeneration,
+                parentHash,
+                parentNumber: input.header.number,
+                targetEnv: input.targetEnv,
+                requiredCodeBundleIds: requiredIds,
+                ...(t.missKind ? { initialMissKind: t.missKind } : {}),
+                ...(t.missAddress ? { initialMissAddress: t.missAddress } : {}),
+                ...(t.missSlot ? { initialMissSlot: t.missSlot } : {}),
+              });
+              if (enq) this.learnerEnqueuedTotal++;
+            }
+          }
+        }
+      }
+      return {
+        kind: "executed",
+        ok: Boolean(parsed.ok),
+        staleParent: false,
+        ...(parsed.cacheMiss ? { cacheMiss: parsed.cacheMiss } : {}),
+        ...(parsed.missKind ? { missKind: parsed.missKind } : {}),
+        ...(parsed.missAddress ? { missAddress: parsed.missAddress } : {}),
+        ...(parsed.missSlot ? { missSlot: parsed.missSlot } : {}),
+        execMs: parsed.execMs ?? performance.now() - started,
+        cycles,
+      };
+    } catch (err) {
+      if (err instanceof StateCallAbortedError) throw err;
+      return {
+        kind: "fallback",
+        ok: false,
+        reason: err instanceof Error ? err.message : String(err),
+        execMs: performance.now() - started,
+        cycles: [],
+      };
+    }
+  }
+
+  private enqueueInProcLearnJob(job: InProcLearnJob): boolean {
+    if (this.closed || (!this.prewarmRpcBatch && !this.rpcUrl)) return false;
+    if (this.inprocLearnerQueue.length >= MAX_INPROC_LEARNER_QUEUE) return false;
+    const key = job.envelope
+      ? `${job.generation}:env:${job.envelope.id}:${job.envelope.calls.map((c) => `${c.to}:${c.data.slice(0, 18)}`).join(",")}`
+      : `${job.generation}:key:${job.initialMissKind ?? ""}:${job.initialMissAddress ?? ""}:${job.initialMissSlot ?? ""}`;
+    const attempts = this.inprocLearnerAttempts.get(key) ?? 0;
+    if (attempts >= MAX_INPROC_LEARNER_ATTEMPTS) return false;
+    this.inprocLearnerAttempts.set(key, attempts + 1);
+    this.inprocLearnerQueue.push(job);
+    if (!this.inprocLearnerRunning) {
+      this.inprocLearnerRunning = true;
+      void this.drainInProcLearnerQueue();
+    }
+    return true;
+  }
+
+  private async drainInProcLearnerQueue(): Promise<void> {
+    try {
+      while (!this.closed && this.inprocLearnerQueue.length > 0) {
+        const job = this.inprocLearnerQueue.shift()!;
+        if (job.generation !== this.inprocLearnerGeneration) continue;
+        try {
+          await this.executeInProcLearnJob(job);
+        } catch (err) {
+          this.onLog?.(
+            `[r2-local-inproc-learner] error: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+    } finally {
+      this.inprocLearnerRunning = false;
+    }
+  }
+
+  private async executeInProcLearnJob(job: InProcLearnJob): Promise<void> {
+    const fetcher: LocalR2RpcFetcher | undefined =
+      this.prewarmRpcBatch ??
+      (this.rpcUrl ? (calls, sig) => defaultHttpJsonRpcBatch(this.rpcUrl!, calls, sig) : undefined);
+    if (!fetcher || !this.inprocEngine) return;
+
+    const isCurrent = (): boolean =>
+      !this.closed &&
+      job.generation === this.inprocLearnerGeneration &&
+      this.syncedParentHash === job.parentHash &&
+      this.inprocEngine !== null;
+    const blockTag = { blockHash: job.parentHash, requireCanonical: true };
+
+    const fetchAndMergeAccounts = async (addresses: readonly string[]): Promise<void> => {
+      const unique = [...new Set(addresses.map((a) => a.toLowerCase()).filter((a) => /^0x[0-9a-f]{40}$/.test(a)))];
+      if (unique.length === 0 || !isCurrent()) return;
+      const calls: Array<{ method: string; params: unknown[] }> = [];
+      const needsCode: boolean[] = [];
+      for (const addr of unique) {
+        const canReuse = this.knownImmutableContractAddrs.has(addr);
+        needsCode.push(!canReuse);
+        calls.push({ method: "eth_getBalance", params: [addr, blockTag] });
+        calls.push({ method: "eth_getTransactionCount", params: [addr, blockTag] });
+        if (!canReuse) {
+          calls.push({ method: "eth_getCode", params: [addr, blockTag] });
+        }
+      }
+      const results = await fetcher(calls, AbortSignal.timeout(INPROC_LEARNER_RPC_TIMEOUT_MS));
+      if (!isCurrent() || !Array.isArray(results) || results.length !== calls.length) return;
+      const accounts: LocalR2BaseAccount[] = [];
+      let cursor = 0;
+      for (let i = 0; i < unique.length; i++) {
+        const addr = unique[i]!;
+        const balance = assertStrictHexQuantity(results[cursor++], `learner balance(${addr})`);
+        const nonceHex = assertStrictHexQuantity(results[cursor++], `learner nonce(${addr})`);
+        const nonce = Number(BigInt(nonceHex));
+        if (needsCode[i]) {
+          const code = assertStrictHexBytes(results[cursor++], `learner code(${addr})`);
+          const isZeroBal = BigInt(balance) === 0n;
+          accounts.push({
+            address: addr,
+            balance,
+            nonce,
+            ...(code !== "0x" ? { code } : {}),
+            ...(isZeroBal && nonce === 0 && code === "0x" ? { exists: false } : {}),
+          });
+        } else {
+          accounts.push({ address: addr, balance, nonce, reuseCachedCode: true });
+        }
+        this.addHotAccount(addr);
+      }
+      const raw = this.inprocEngine!.mergeLearnedPatch(
+        JSON.stringify({ parentHash: job.parentHash, accounts, storage: [], blockHashes: {} }),
+      );
+      const parsed = JSON.parse(raw) as InProcStreamResponse;
+      if (!parsed.staleParent) {
+        this.learnedPatchesAppliedTotal++;
+        if (parsed.cachedCodeAddresses) {
+          this.knownImmutableContractAddrs.clear();
+          for (const a of parsed.cachedCodeAddresses) {
+            this.knownImmutableContractAddrs.add(a.toLowerCase());
+          }
+        }
+      }
+    };
+
+    const fetchAndMergeStorage = async (pairs: ReadonlyArray<readonly [string, string]>): Promise<void> => {
+      if (pairs.length === 0 || !isCurrent()) return;
+      const calls = pairs.map(([addr, slot]) => ({
+        method: "eth_getStorageAt",
+        params: [addr.toLowerCase(), slot.toLowerCase(), blockTag],
+      }));
+      const results = await fetcher(calls, AbortSignal.timeout(INPROC_LEARNER_RPC_TIMEOUT_MS));
+      if (!isCurrent() || !Array.isArray(results) || results.length !== calls.length) return;
+      const storage: LocalR2StorageEntry[] = [];
+      for (let i = 0; i < pairs.length; i++) {
+        const [addr, slot] = pairs[i]!;
+        const val = assertStrictHexWord32(results[i], `learner storage(${addr}:${slot})`);
+        storage.push({ address: addr.toLowerCase(), slot: slot.toLowerCase(), value: val });
+        this.addHotSlot(addr, slot);
+      }
+      const raw = this.inprocEngine!.mergeLearnedPatch(
+        JSON.stringify({ parentHash: job.parentHash, accounts: [], storage, blockHashes: {} }),
+      );
+      const parsed = JSON.parse(raw) as InProcStreamResponse;
+      if (!parsed.staleParent) {
+        this.learnedPatchesAppliedTotal++;
+      }
+    };
+
+    const fetchAndMergeBlockHash = async (targetNumber: number): Promise<void> => {
+      if (!isCurrent()) return;
+      if (targetNumber === job.parentNumber) {
+        const raw = this.inprocEngine!.mergeLearnedPatch(
+          JSON.stringify({
+            parentHash: job.parentHash,
+            accounts: [],
+            storage: [],
+            blockHashes: { [String(targetNumber)]: job.parentHash },
+          }),
+        );
+        const parsed = JSON.parse(raw) as InProcStreamResponse;
+        if (!parsed.staleParent) this.learnedPatchesAppliedTotal++;
+        return;
+      }
+      if (targetNumber > job.parentNumber || job.parentNumber - targetNumber > MAX_INPROC_ANCESTOR_WALK) {
+        return;
+      }
+      // P0-02: walk verified parentHash ancestry strictly via eth_getBlockByHash (NEVER eth_getBlockByNumber).
+      const hashes: Record<string, string> = { [String(job.parentNumber)]: job.parentHash };
+      let curNum = job.parentNumber;
+      let curHash = job.parentHash;
+      while (curNum > targetNumber) {
+        if (!isCurrent()) return;
+        const results = await fetcher(
+          [{ method: "eth_getBlockByHash", params: [curHash, false] }],
+          AbortSignal.timeout(INPROC_LEARNER_RPC_TIMEOUT_MS),
+        );
+        if (!isCurrent() || !Array.isArray(results) || results.length !== 1) return;
+        const blk = results[0] as { hash?: string; number?: string; parentHash?: string } | null;
+        if (
+          !blk ||
+          typeof blk.hash !== "string" ||
+          blk.hash.toLowerCase() !== curHash ||
+          typeof blk.number !== "string" ||
+          Number(BigInt(blk.number)) !== curNum ||
+          typeof blk.parentHash !== "string"
+        ) {
+          return;
+        }
+        curHash = blk.parentHash.toLowerCase();
+        curNum--;
+        hashes[String(curNum)] = curHash;
+      }
+      const raw = this.inprocEngine!.mergeLearnedPatch(
+        JSON.stringify({ parentHash: job.parentHash, accounts: [], storage: [], blockHashes: hashes }),
+      );
+      const parsed = JSON.parse(raw) as InProcStreamResponse;
+      if (!parsed.staleParent) this.learnedPatchesAppliedTotal++;
+    };
+
+    // Lightweight key-only learn job (e.g. from R3a trial miss).
+    if (!job.envelope) {
+      if (job.initialMissKind === "account" && job.initialMissAddress) {
+        await fetchAndMergeAccounts([job.initialMissAddress]);
+      } else if (job.initialMissKind === "storage" && job.initialMissAddress && job.initialMissSlot) {
+        await fetchAndMergeStorage([[job.initialMissAddress, job.initialMissSlot]]);
+      }
+      return;
+    }
+
+    // Envelope learn job: batch-prefetch known call/override addresses first, then resolve remaining misses iteratively.
+    const initialAddrs: string[] = [job.targetEnv.feeRecipient];
+    const externalStateDiffPairs: Array<[string, string]> = [];
+    for (const ov of job.envelope.stateOverrides) {
+      if (ov.balance === undefined || ov.nonce === undefined || (ov.code === undefined && ov.codeBundleId === undefined)) {
+        initialAddrs.push(ov.address);
+      }
+      if (ov.balance === undefined && ov.nonce === undefined && ov.code === undefined && ov.codeBundleId === undefined && ov.stateDiff) {
+        for (const [slot] of ov.stateDiff) {
+          externalStateDiffPairs.push([ov.address, slot]);
+        }
+      }
+    }
+    for (const c of job.envelope.calls) {
+      initialAddrs.push(c.from, c.to);
+    }
+    if (job.initialMissAddress) initialAddrs.push(job.initialMissAddress);
+    await fetchAndMergeAccounts(initialAddrs);
+
+    let lastMissKey = "";
+    for (let step = 0; step < MAX_INPROC_LEARNER_STEPS && isCurrent(); step++) {
+      const rawJson = await this.inprocEngine!.executeEnvelopesAsync(
+        JSON.stringify({
+          chainId: this.chainId,
+          parentHash: job.parentHash,
+          targetEnv: {
+            ...job.targetEnv,
+            feeRecipient: job.targetEnv.feeRecipient.toLowerCase(),
+          },
+          requiredCodeBundleIds: [...job.requiredCodeBundleIds],
+          maxThreads: 1,
+          learnOnMiss: false,
+          envelopes: [job.envelope],
+        }),
+      );
+      if (!isCurrent()) return;
+      const parsed = JSON.parse(rawJson) as InProcStreamResponse;
+      if (parsed.staleParent || (parsed.missingCodeBundleIds && parsed.missingCodeBundleIds.length > 0)) {
+        return;
+      }
+      const out = parsed.outcomes?.[0];
+      if (!out || out.ok || !out.cacheMiss) break;
+
+      const missKey = `${out.missKind ?? ""}:${out.missAddress ?? ""}:${out.missSlot ?? ""}:${out.cacheMiss}`;
+      if (missKey === lastMissKey) break;
+      lastMissKey = missKey;
+
+      if (out.missKind === "account" && out.missAddress) {
+        await fetchAndMergeAccounts([out.missAddress]);
+      } else if (out.missKind === "storage" && out.missAddress && out.missSlot) {
+        await fetchAndMergeStorage([[out.missAddress, out.missSlot]]);
+      } else if (out.missKind === "block_hash") {
+        const m = out.cacheMiss.match(/blockhash miss (\d+)/);
+        if (m?.[1]) {
+          await fetchAndMergeBlockHash(Number(m[1]));
+        } else {
+          break;
+        }
+      } else {
+        break;
+      }
+    }
+
+    // Batch-prefetch canonical base values for external mergedStateDiff slots so future diff withdrawals stay warm.
+    if (externalStateDiffPairs.length > 0 && isCurrent()) {
+      for (let i = 0; i < externalStateDiffPairs.length; i += PREWARM_RPC_CHUNK) {
+        if (!isCurrent()) return;
+        await fetchAndMergeStorage(externalStateDiffPairs.slice(i, i + PREWARM_RPC_CHUNK));
+      }
     }
   }
 
@@ -1394,6 +2244,10 @@ export class StateStreamLocalR2Runner {
     this.prewarmSeq++;
     this.prewarmAbort?.abort();
     this.prewarmAbort = null;
+    this.inprocLearnerGeneration++;
+    this.inprocLearnerQueue.length = 0;
+    this.inprocLearnerAttempts.clear();
+    this.inprocEngine = null;
     const child = this.proc;
     this.proc = null;
     const pending = this.activeRequest;
@@ -1431,4 +2285,12 @@ export class StateStreamLocalR2Runner {
       });
     }
   }
+}
+
+/** Step 3 helper: run an R3a parametric trial batch locally on `StateStreamLocalR2Runner`. */
+export async function executeR3aLocal(
+  runner: StateStreamLocalR2Runner,
+  input: LocalR3aBatchInput,
+): Promise<LocalR3aBatchResult> {
+  return runner.runR3aLocalBatch(input);
 }

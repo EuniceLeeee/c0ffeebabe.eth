@@ -3,7 +3,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::mem::size_of;
 use std::ops::{BitXor, Range};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -26,7 +26,7 @@ const JOINT_CYCLE_BATCH_SIZE: usize = 64;
 const JOINT_CHANNEL_SLOTS: usize = 4;
 
 #[derive(Default)]
-struct FxHasher {
+pub(crate) struct FxHasher {
     hash: u64,
 }
 
@@ -93,18 +93,18 @@ impl Hasher for FxHasher {
     }
 }
 
-type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
-type FxHashSet<V> = HashSet<V, BuildHasherDefault<FxHasher>>;
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub(crate) type FxHashSet<V> = HashSet<V, BuildHasherDefault<FxHasher>>;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-enum RouteKey {
+pub(crate) enum RouteKey {
     Small { len: u8, elems: [u32; 8] },
     Large(Vec<usize>),
 }
 
 impl RouteKey {
     #[inline]
-    fn from_slice(path: &[usize]) -> Self {
+    pub(crate) fn from_slice(path: &[usize]) -> Self {
         if path.len() <= 8 {
             let mut elems = [0u32; 8];
             for (i, &v) in path.iter().enumerate() {
@@ -139,7 +139,7 @@ fn biguint_top60(x: &BigUint) -> (f64, i32) {
 }
 
 #[inline]
-fn fast_positive_ratio_float(num: &BigUint, den: &BigUint) -> f64 {
+pub(crate) fn fast_positive_ratio_float(num: &BigUint, den: &BigUint) -> f64 {
     let (mn, sn) = biguint_top60(num);
     let (md, sd) = biguint_top60(den);
     if mn <= 0.0 || md <= 0.0 || !mn.is_finite() || !md.is_finite() {
@@ -187,33 +187,41 @@ fn memo_key_char_len(left: &[usize], right: &[usize]) -> usize {
 }
 
 #[derive(Clone, Copy)]
-struct WordRange {
-    start: u32,
-    end: u32,
+pub(crate) struct WordRange {
+    pub(crate) start: u32,
+    pub(crate) end: u32,
 }
 
 impl WordRange {
     #[inline]
-    fn load(self, words: &[u32]) -> BigUint {
+    pub(crate) fn load(self, words: &[u32]) -> BigUint {
         BigUint::from_slice(&words[self.start as usize..self.end as usize])
+    }
+
+    #[inline]
+    pub(crate) fn is_nonzero(self, words: &[u32]) -> bool {
+        self.start < self.end
+            && words[self.start as usize..self.end as usize]
+                .iter()
+                .any(|&w| w != 0)
     }
 }
 
 #[derive(Clone, Copy)]
-struct JointEdge {
-    from: u32,
-    to: u32,
-    pool: u32,
-    has_value: bool,
-    is_protocol: bool,
-    rate_n: WordRange,
-    rate_d: WordRange,
-    val_n: WordRange,
-    val_d: WordRange,
-    val_float: f64,
-    val_exact_only: bool,
-    quote_float: f64,
-    quote_exact_only: bool,
+pub(crate) struct JointEdge {
+    pub(crate) from: u32,
+    pub(crate) to: u32,
+    pub(crate) pool: u32,
+    pub(crate) has_value: bool,
+    pub(crate) is_protocol: bool,
+    pub(crate) rate_n: WordRange,
+    pub(crate) rate_d: WordRange,
+    pub(crate) val_n: WordRange,
+    pub(crate) val_d: WordRange,
+    pub(crate) val_float: f64,
+    pub(crate) val_exact_only: bool,
+    pub(crate) quote_float: f64,
+    pub(crate) quote_exact_only: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1977,7 +1985,7 @@ where
     Ok(())
 }
 
-fn validate_joint_options(
+pub(crate) fn validate_joint_options(
     hop_tokens_raw: f64,
     min_spread_bps: f64,
     max_hops: f64,
@@ -2111,62 +2119,62 @@ where
     Ok(())
 }
 
-struct CompactJointSlices<'a> {
-    from: &'a [u32],
-    to: &'a [u32],
-    pool: &'a [u32],
-    has_value: &'a [u8],
-    val_float: &'a [f64],
-    quote_float: &'a [f64],
-    bigint_words: &'a [u32],
-    bigint_offsets: &'a [u32],
-    token_names: Vec<String>,
-    pools_len: u32,
-    signal_buys: &'a [u32],
-    signal_sells: &'a [u32],
-    funding_tokens: &'a [u32],
-    funding_empty: bool,
-    min_spread_bps: f64,
-    max_hops: f64,
-    allow_repeated_pools: bool,
-    allow_repeated_tokens: bool,
-    prefix_pruning_enabled: bool,
-    max_prefix_drawdown_bps: f64,
-    hop_tokens_per_step: f64,
-    deadline_at_ms: f64,
-    threads: u32,
-    memory_limit_bytes: f64,
-    extra_resource_offsets: Option<&'a [u32]>,
-    extra_resource_pools: Option<&'a [u32]>,
-    is_protocol: Option<&'a [u8]>,
+pub(crate) struct CompactJointSlices<'a> {
+    pub(crate) from: &'a [u32],
+    pub(crate) to: &'a [u32],
+    pub(crate) pool: &'a [u32],
+    pub(crate) has_value: &'a [u8],
+    pub(crate) val_float: &'a [f64],
+    pub(crate) quote_float: &'a [f64],
+    pub(crate) bigint_words: &'a [u32],
+    pub(crate) bigint_offsets: &'a [u32],
+    pub(crate) token_names: Vec<String>,
+    pub(crate) pools_len: u32,
+    pub(crate) signal_buys: &'a [u32],
+    pub(crate) signal_sells: &'a [u32],
+    pub(crate) funding_tokens: &'a [u32],
+    pub(crate) funding_empty: bool,
+    pub(crate) min_spread_bps: f64,
+    pub(crate) max_hops: f64,
+    pub(crate) allow_repeated_pools: bool,
+    pub(crate) allow_repeated_tokens: bool,
+    pub(crate) prefix_pruning_enabled: bool,
+    pub(crate) max_prefix_drawdown_bps: f64,
+    pub(crate) hop_tokens_per_step: f64,
+    pub(crate) deadline_at_ms: f64,
+    pub(crate) threads: u32,
+    pub(crate) memory_limit_bytes: f64,
+    pub(crate) extra_resource_offsets: Option<&'a [u32]>,
+    pub(crate) extra_resource_pools: Option<&'a [u32]>,
+    pub(crate) is_protocol: Option<&'a [u8]>,
 }
 
-pub(super) struct CompactJointOverlaySlices<'a> {
-    pub(super) indices: &'a [u32],
-    pub(super) has_value: &'a [u8],
-    pub(super) val_float: &'a [f64],
-    pub(super) quote_float: &'a [f64],
-    pub(super) bigint_words: &'a [u32],
-    pub(super) bigint_offsets: &'a [u32],
-    pub(super) signal_buys: &'a [u32],
-    pub(super) signal_sells: &'a [u32],
-    pub(super) funding_tokens: &'a [u32],
-    pub(super) funding_empty: bool,
-    pub(super) min_spread_bps: f64,
-    pub(super) max_hops: f64,
-    pub(super) allow_repeated_pools: bool,
-    pub(super) allow_repeated_tokens: bool,
-    pub(super) allow_protocol_repeats: bool,
-    pub(super) prefix_pruning_enabled: bool,
-    pub(super) max_prefix_drawdown_bps: f64,
-    pub(super) hop_tokens_per_step: f64,
-    pub(super) deadline_at_ms: f64,
-    pub(super) threads: u32,
-    pub(super) memory_limit_bytes: f64,
-    pub(super) max_results: Option<u32>,
-    pub(super) require_overlay_edge: bool,
-    pub(super) overlay_role_mask: Option<&'a [u8]>,
-    pub(super) required_role_mask: u8,
+pub(crate) struct CompactJointOverlaySlices<'a> {
+    pub(crate) indices: &'a [u32],
+    pub(crate) has_value: &'a [u8],
+    pub(crate) val_float: &'a [f64],
+    pub(crate) quote_float: &'a [f64],
+    pub(crate) bigint_words: &'a [u32],
+    pub(crate) bigint_offsets: &'a [u32],
+    pub(crate) signal_buys: &'a [u32],
+    pub(crate) signal_sells: &'a [u32],
+    pub(crate) funding_tokens: &'a [u32],
+    pub(crate) funding_empty: bool,
+    pub(crate) min_spread_bps: f64,
+    pub(crate) max_hops: f64,
+    pub(crate) allow_repeated_pools: bool,
+    pub(crate) allow_repeated_tokens: bool,
+    pub(crate) allow_protocol_repeats: bool,
+    pub(crate) prefix_pruning_enabled: bool,
+    pub(crate) max_prefix_drawdown_bps: f64,
+    pub(crate) hop_tokens_per_step: f64,
+    pub(crate) deadline_at_ms: f64,
+    pub(crate) threads: u32,
+    pub(crate) memory_limit_bytes: f64,
+    pub(crate) max_results: Option<u32>,
+    pub(crate) require_overlay_edge: bool,
+    pub(crate) overlay_role_mask: Option<&'a [u8]>,
+    pub(crate) required_role_mask: u8,
 }
 
 struct OverlayHopNeighbor {
@@ -2852,8 +2860,10 @@ fn sorted_insert_by_order(vec: &mut Vec<u32>, value: u32, orders: &[u64]) {
 /// Keeps edges, bigint arena, per-token adjacency, top-K hop selection, CSR arrays,
 /// and worker search buffers resident in Rust so steady-state blocks only recompute
 /// touched tokens instead of repacking and resorting the entire graph.
-pub(super) struct JointSessionState {
+pub(crate) struct JointSessionState {
     valid: bool,
+    base_revision: u64,
+    frozen_closure: RwLock<Option<Arc<crate::closure::FrozenClosureTable>>>,
     edges: Vec<JointEdge>,
     extra_resources: Vec<Vec<u32>>,
     extra_non_empty_slots: usize,
@@ -2883,9 +2893,11 @@ pub(super) struct JointSessionState {
 }
 
 impl JointSessionState {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             valid: false,
+            base_revision: 0,
+            frozen_closure: RwLock::new(None),
             edges: Vec::new(),
             extra_resources: Vec::new(),
             extra_non_empty_slots: 0,
@@ -3263,7 +3275,7 @@ impl JointSessionState {
         )
     }
 
-    fn reset_and_enumerate_slices<F>(
+    pub(crate) fn reset_and_enumerate_slices<F>(
         &mut self,
         input: CompactJointSlices<'_>,
         emit: F,
@@ -3439,6 +3451,10 @@ impl JointSessionState {
             .rebuild_from_selected(&self.edges, &self.sel_out, false);
         self.incoming_csr
             .rebuild_from_selected(&self.edges, &self.sel_in, true);
+        self.base_revision = self.base_revision.wrapping_add(1);
+        if let Ok(mut guard) = self.frozen_closure.write() {
+            *guard = None;
+        }
         self.valid = true;
 
         self.run_search(
@@ -3663,6 +3679,7 @@ impl JointSessionState {
 
         let mut dirty_out: FxHashSet<usize> = FxHashSet::default();
         let mut dirty_in: FxHashSet<usize> = FxHashSet::default();
+        let mut base_graph_mutated = false;
 
         for &r in removed_indices {
             let idx = r as usize;
@@ -3674,6 +3691,9 @@ impl JointSessionState {
                 self.extra_non_empty_slots -= 1;
             }
             let old = self.edges[idx];
+            if old.has_value {
+                base_graph_mutated = true;
+            }
             if old.is_protocol {
                 self.token_in_protocol_count[old.to as usize] =
                     self.token_in_protocol_count[old.to as usize].saturating_sub(1);
@@ -3720,6 +3740,9 @@ impl JointSessionState {
 
             if value_only_slice.is_some_and(|s| s[i] != 0) {
                 let edge = &mut self.edges[idx];
+                if edge.has_value != has_value {
+                    base_graph_mutated = true;
+                }
                 self.live_words = self.live_words.saturating_sub(val_word_len(edge));
                 edge.has_value = has_value;
                 edge.val_n = WordRange { start: o2, end: o3 };
@@ -3734,6 +3757,9 @@ impl JointSessionState {
 
             let was_active = self.slot_active[idx];
             let old = self.edges[idx];
+            if has_value || (was_active && old.has_value) {
+                base_graph_mutated = true;
+            }
             if was_active {
                 self.live_words = self.live_words.saturating_sub(edge_word_len(&old));
             }
@@ -3849,6 +3875,12 @@ impl JointSessionState {
                 }
                 self.incoming_csr
                     .rebuild_from_selected(&self.edges, &self.sel_in, true);
+            }
+        }
+        if base_graph_mutated {
+            self.base_revision = self.base_revision.wrapping_add(1);
+            if let Ok(mut guard) = self.frozen_closure.write() {
+                *guard = None;
             }
         }
         self.valid = true;
@@ -4087,7 +4119,7 @@ impl JointSessionState {
         )
     }
 
-    pub(super) fn enumerate_with_overlay_slices<F>(
+    pub(crate) fn enumerate_with_overlay_slices<F>(
         &self,
         overlay: CompactJointOverlaySlices<'_>,
         mut emit: F,
@@ -4543,6 +4575,244 @@ impl JointSessionState {
             )?;
         }
         Ok(stats)
+    }
+
+    // -------------------------------------------------------------------------
+    // Frozen Base-Graph Closure Engine (P0-6) accessors & entry points
+    // -------------------------------------------------------------------------
+
+    #[inline]
+    pub(crate) fn is_valid(&self) -> bool {
+        self.valid
+    }
+
+    #[inline]
+    pub(crate) fn base_revision(&self) -> u64 {
+        self.base_revision
+    }
+
+    #[inline]
+    pub(crate) fn edges(&self) -> &[JointEdge] {
+        &self.edges
+    }
+
+    #[inline]
+    pub(crate) fn slot_active(&self) -> &[bool] {
+        &self.slot_active
+    }
+
+    #[inline]
+    pub(crate) fn bigint_words(&self) -> &[u32] {
+        &self.bigint_words
+    }
+
+    #[inline]
+    pub(crate) fn all_out(&self) -> &[Vec<u32>] {
+        &self.all_out
+    }
+
+    #[inline]
+    pub(crate) fn all_in(&self) -> &[Vec<u32>] {
+        &self.all_in
+    }
+
+    #[inline]
+    pub(crate) fn token_names(&self) -> &[String] {
+        &self.token_names
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn pools_len(&self) -> usize {
+        self.pools_len
+    }
+
+    #[inline]
+    pub(crate) fn has_extra_resources(&self) -> bool {
+        self.extra_non_empty_slots > 0
+    }
+
+    #[inline]
+    pub(crate) fn extra_resources_of(&self, id: usize) -> &[u32] {
+        if self.extra_non_empty_slots > 0 && id < self.extra_resources.len() {
+            &self.extra_resources[id]
+        } else {
+            &[]
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn frozen_closure(&self) -> Option<Arc<crate::closure::FrozenClosureTable>> {
+        let guard = self.frozen_closure.read().ok()?;
+        let table = guard.as_ref()?;
+        if table.base_revision() == self.base_revision {
+            Some(Arc::clone(table))
+        } else {
+            None
+        }
+    }
+
+    /// Build (or reuse if already cached for this `base_revision` and covering all `hub_tokens`)
+    /// the frozen base-graph closure table for the dynamic hub set `hub_tokens`.
+    pub(crate) fn build_frozen_closure(
+        &self,
+        hub_tokens: &[u32],
+        allow_protocol_repeats: bool,
+    ) -> Result<crate::closure::FrozenClosureStats> {
+        if !self.valid {
+            return Err(Error::from_reason(
+                "joint graph session must be initialized before building frozen closure",
+            ));
+        }
+        if let Ok(guard) = self.frozen_closure.read() {
+            if let Some(existing) = guard.as_ref() {
+                if existing.base_revision() == self.base_revision
+                    && existing.allow_protocol_repeats() == allow_protocol_repeats
+                    && existing.covers_all_hubs(hub_tokens, self.token_names.len())
+                {
+                    return Ok(existing.stats(0.0));
+                }
+            }
+        }
+        let (table, stats) =
+            crate::closure::build_frozen_closure_timed(self, hub_tokens, allow_protocol_repeats)?;
+        let mut guard = self
+            .frozen_closure
+            .write()
+            .map_err(|_| Error::from_reason("frozen closure lock poisoned"))?;
+        *guard = Some(Arc::new(table));
+        Ok(stats)
+    }
+
+    /// Return up to `max_pools` ranked core counterparty pool indices from the cached frozen
+    /// base-graph closure table for the current `base_revision`.
+    pub(crate) fn core_closure_pool_indices(&self, max_pools: usize) -> Vec<u32> {
+        if !self.valid || max_pools == 0 {
+            return Vec::new();
+        }
+        let Ok(guard) = self.frozen_closure.read() else {
+            return Vec::new();
+        };
+        let Some(table) = guard.as_ref() else {
+            return Vec::new();
+        };
+        if table.base_revision() != self.base_revision {
+            return Vec::new();
+        }
+        table.core_pool_indices(max_pools)
+    }
+
+    /// Enumerate overlay-anchored cycles via the frozen base-graph closure table (sync N-API).
+    pub(crate) fn enumerate_with_frozen_closure<F>(
+        &self,
+        overlay: CompactJointOverlayInput,
+        emit: F,
+    ) -> Result<EnumerationStats>
+    where
+        F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
+    {
+        self.enumerate_with_frozen_closure_slices(
+            CompactJointOverlaySlices {
+                indices: overlay.indices.as_ref(),
+                has_value: overlay.has_value.as_ref(),
+                val_float: overlay.val_float.as_ref(),
+                quote_float: overlay.quote_float.as_ref(),
+                bigint_words: overlay.bigint_words.as_ref(),
+                bigint_offsets: overlay.bigint_offsets.as_ref(),
+                signal_buys: overlay.signal_buys.as_ref(),
+                signal_sells: overlay.signal_sells.as_ref(),
+                funding_tokens: overlay.funding_tokens.as_ref(),
+                funding_empty: overlay.funding_empty,
+                min_spread_bps: overlay.min_spread_bps,
+                max_hops: overlay.max_hops,
+                allow_repeated_pools: overlay.allow_repeated_pools,
+                allow_repeated_tokens: overlay.allow_repeated_tokens,
+                allow_protocol_repeats: overlay.allow_protocol_repeats.unwrap_or(false),
+                prefix_pruning_enabled: overlay.prefix_pruning_enabled,
+                max_prefix_drawdown_bps: overlay.max_prefix_drawdown_bps,
+                hop_tokens_per_step: overlay.hop_tokens_per_step,
+                deadline_at_ms: overlay.deadline_at_ms,
+                threads: overlay.threads,
+                memory_limit_bytes: overlay.memory_limit_bytes,
+                max_results: overlay.max_results,
+                require_overlay_edge: overlay.require_overlay_edge.unwrap_or(false),
+                overlay_role_mask: overlay.overlay_role_mask.as_ref().map(|a| a.as_ref()),
+                required_role_mask: (overlay.required_role_mask.unwrap_or(0) & 0xff) as u8,
+            },
+            emit,
+        )
+    }
+
+    /// Enumerate overlay-anchored cycles via the frozen base-graph closure table (slice / async).
+    /// Lazily builds or expands the cached table for the current `base_revision` if absent,
+    /// stale, or missing any active overlay endpoint token.
+    pub(crate) fn enumerate_with_frozen_closure_slices<F>(
+        &self,
+        overlay: CompactJointOverlaySlices<'_>,
+        emit: F,
+    ) -> Result<EnumerationStats>
+    where
+        F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
+    {
+        if !self.valid {
+            return Err(Error::from_reason(
+                "joint graph session must be initialized with reset before closure enumeration",
+            ));
+        }
+
+        // Collect all endpoint tokens touched by active overlay edges so we verify hub coverage.
+        let mut required_hubs: Vec<u32> = Vec::with_capacity(overlay.indices.len() * 2);
+        let ov_count = overlay.indices.len();
+        if overlay.has_value.len() == ov_count {
+            for i in 0..ov_count {
+                if overlay.has_value[i] == 0 {
+                    continue;
+                }
+                let idx = overlay.indices[i] as usize;
+                if idx < self.edges.len() && self.slot_active[idx] {
+                    let e = &self.edges[idx];
+                    required_hubs.push(e.from);
+                    required_hubs.push(e.to);
+                }
+            }
+        }
+
+        let cached = self.frozen_closure();
+        let needs_rebuild = match cached.as_ref() {
+            Some(table) => {
+                (overlay.allow_protocol_repeats && !table.allow_protocol_repeats())
+                    || !table.covers_all_hubs(&required_hubs, self.token_names.len())
+            }
+            None => true,
+        };
+
+        let table: Arc<crate::closure::FrozenClosureTable> = if !needs_rebuild {
+            cached.unwrap()
+        } else {
+            let mut merged_hubs: Vec<u32> = Vec::with_capacity(
+                cached.as_ref().map_or(0, |t| t.hub_tokens().len())
+                    + required_hubs.len()
+                    + overlay.funding_tokens.len(),
+            );
+            if let Some(prev) = cached.as_ref() {
+                merged_hubs.extend_from_slice(prev.hub_tokens());
+            }
+            merged_hubs.extend_from_slice(&required_hubs);
+            merged_hubs.extend_from_slice(overlay.funding_tokens);
+            let eff_proto = overlay.allow_protocol_repeats
+                || cached.as_ref().is_some_and(|t| t.allow_protocol_repeats());
+            let built = Arc::new(crate::closure::FrozenClosureTable::build(
+                self,
+                &merged_hubs,
+                eff_proto,
+            )?);
+            if let Ok(mut guard) = self.frozen_closure.write() {
+                *guard = Some(Arc::clone(&built));
+            }
+            built
+        };
+
+        crate::closure::enumerate_with_frozen_closure_slices(self, &table, overlay, emit)
     }
 }
 
