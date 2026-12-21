@@ -3,6 +3,7 @@ import {
   BRIBE_WALLET_RESERVE,
   planExecutionPayment,
   type ExecutionPayment,
+  type MultiCycleSurvivalConstraint,
   type WethPaymentPlan,
 } from "../../shared/submission-fees.js";
 import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
@@ -28,6 +29,8 @@ export interface SettleVerifiedExecutionInput {
   readonly shareBps?: bigint;
   readonly allowPriorityFeeAutoSelect?: boolean;
   readonly useRawEntry?: boolean;
+  readonly requireDynamicShareSweep?: boolean;
+  readonly multiCycleSurvival?: MultiCycleSurvivalConstraint;
 }
 
 export interface SettledExecutionDecision {
@@ -88,6 +91,12 @@ export function settleVerifiedExecution(
     ...(input.shareBps !== undefined ? { shareBps: input.shareBps } : {}),
     allowPriorityFeeAutoSelect: input.allowPriorityFeeAutoSelect ?? true,
     ...(input.useRawEntry !== undefined ? { useRawEntry: input.useRawEntry } : {}),
+    ...(input.requireDynamicShareSweep !== undefined
+      ? { requireDynamicShareSweep: input.requireDynamicShareSweep }
+      : {}),
+    ...(input.multiCycleSurvival !== undefined
+      ? { multiCycleSurvival: input.multiCycleSurvival }
+      : {}),
   });
   if (!payment) return null;
   return Object.freeze({

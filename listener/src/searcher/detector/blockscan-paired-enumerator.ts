@@ -3,6 +3,7 @@ import { enumeratePairedDfs, enumeratePairedLayered, quoteResourceKeys, DEFAULT_
 import { enumerateRustPaired } from "./blockscan-paired-rust.js";
 import { enumerateJointDfs } from "./blockscan-joint-dfs.js";
 import { selectTopHopQuotesWithKept } from "./blockscan-hop-quotes.js";
+import { computeLossless2PoolCore } from "./lossless-2pool-core.js";
 
 export type PairedEnumerationBackend = "rust" | "typescript";
 export function isRustEnumerationEnabled(
@@ -42,10 +43,26 @@ export function enumeratePaired(input: PairedEnumerationInput, method: PairedEnu
   const started = performance.now();
   // Validate at dispatch too: a deserialized/explicit config cannot bypass the switch.
   resolvePairedEnumerationBackend(backend);
+  // Lossless 2-pool-core fixed-point reduction before top-M per-pair pool capping.
+  // Never mutate `input.quotes`.
+  const allowRepeatedPools = input.allowRepeatedPools ?? DEFAULT_ALLOW_REPEATED_POOLS;
+  const core = computeLossless2PoolCore(
+    input.quotes.map((q) => ({
+      id: q.id,
+      tokenIn: q.tokenIn,
+      tokenOut: q.tokenOut,
+      resources: quoteResourceKeys(q),
+    })),
+    { allowRepeatedPools },
+  );
+  const coreQuotes =
+    core.edgesAfter === input.quotes.length
+      ? input.quotes
+      : input.quotes.filter((q) => core.keptEdgeIds.has(q.id));
   // Pool and token limits have separate scopes. Every retained pair keeps its
   // best rate, so its best reference-value score for token ranking is unchanged.
   const hopPoolsPerPair = input.hopPoolsPerPair ?? BLOCKSCAN_ENUMERATION_DEFAULTS.hopPoolsPerPair;
-  const { quotes, keptIds: kept } = selectTopHopQuotesWithKept(input.quotes, hopPoolsPerPair);
+  const { quotes, keptIds: kept } = selectTopHopQuotesWithKept(coreQuotes, hopPoolsPerPair);
   // Anchor buy/sell legs obey the same per-hop pool cap as both frontiers.
   // Other signal policy (including its own top-K) remains unchanged.
   const signals = input.signals.filter(signal => kept.has(signal.buy) && kept.has(signal.sell));
@@ -74,7 +91,17 @@ export function enumeratePaired(input: PairedEnumerationInput, method: PairedEnu
       poolSelectionMs: selectedAt - started, enumerationMs: performance.now() - selectedAt,
     })}`); } catch { /* Diagnostic observers cannot alter enumeration. */ }
   }
-  return { ...stats, hopPoolsPerPair, hopQuotesBefore: input.quotes.length,
-    hopQuotesSelected: quotes.length, hopQuotesPruned: input.quotes.length - quotes.length,
-    hopSignalPairsAfterBestPool: signals.length };
+  return {
+    ...stats,
+    coreQuotesBefore: core.edgesBefore,
+    coreQuotesAfter: core.edgesAfter,
+    coreTokensBefore: core.tokensBefore,
+    coreTokensAfter: core.tokensAfter,
+    corePruneMs: core.elapsedMs,
+    hopPoolsPerPair,
+    hopQuotesBefore: input.quotes.length,
+    hopQuotesSelected: quotes.length,
+    hopQuotesPruned: input.quotes.length - quotes.length,
+    hopSignalPairsAfterBestPool: signals.length,
+  };
 }

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { ethers } from "ethers";
@@ -55,6 +55,8 @@ export interface BuilderBundleTransport {
     observation: {
       evidence?: BuilderEvidenceSink;
       txHash: string;
+      submissionId?: string;
+      cancelReason?: string;
       targetBlock?: number;
     },
   ): Promise<boolean>;
@@ -119,6 +121,7 @@ export interface StateStreamWaveDispositionEvent {
   readonly snapshotSeq?: number;
   readonly targetBlock: number;
   readonly signalId: string;
+  readonly submissionId?: string;
   readonly replacementUuid: string;
   readonly wave: 1 | 2;
   readonly revision?: number;
@@ -130,6 +133,7 @@ export interface StateStreamWaveDispositionEvent {
 
 export interface StateStreamBundleSubmissionRequest {
   readonly signalId: string;
+  readonly submissionId?: string;
   readonly signedArbRawTx: string;
   readonly targetBlock: number;
   readonly replacementUuid: string;
@@ -168,6 +172,7 @@ export interface StateStreamBundleSubmissionRequest {
 export interface BuilderBundleSubmissionResult extends BackrunBundleSubmissionResult {
   readonly channel: "builder";
   readonly bundleMode?: BuilderBundleMode;
+  readonly submissionId?: string;
   readonly queued?: boolean;
   readonly revision?: number;
   readonly wireReplacementUuid?: string;
@@ -182,6 +187,7 @@ export interface BuilderDryRunBundleRecord {
   readonly channel: "builder";
   readonly mode: "dry-run";
   readonly bundleMode?: BuilderBundleMode;
+  readonly submissionId?: string;
   readonly victimTxHash: string;
   readonly targetBlock: number;
   readonly replacementUuid: string;
@@ -246,6 +252,8 @@ export interface BuilderBundleExecutorOptions {
 interface ActiveBundleRecord {
   readonly replacementUuid: string;
   readonly wireReplacementUuid: string;
+  readonly submissionId: string;
+  readonly arbTxHash?: string;
   readonly revision: number;
   readonly targetBlock: number;
   readonly parentBlockHash?: string;
@@ -256,6 +264,8 @@ interface ActiveBundleRecord {
 
 interface ActiveStateStreamRecord {
   readonly signalId: string;
+  readonly submissionId: string;
+  readonly arbTxHash?: string;
   readonly streamName?: string;
   readonly connectionEpoch?: number;
   readonly snapshotSeq?: number;
@@ -294,6 +304,7 @@ interface QueuedEndpointTask {
   readonly laneKey: string;
   readonly builder: BuilderEndpoint;
   readonly logicalKey: string;
+  readonly submissionId: string;
   readonly wireUuid: string;
   readonly revision: number;
   readonly targetBlock: number;
@@ -316,6 +327,12 @@ interface QueuedEndpointTask {
 interface EndpointDeliveryLane {
   inFlight: boolean;
   everDispatchedOnWire: boolean;
+  lastDispatched?: {
+    readonly revision: number;
+    readonly submissionId: string;
+    readonly txHash: string;
+    readonly targetBlock: number;
+  };
   pending: QueuedEndpointTask | null;
 }
 
@@ -1121,6 +1138,14 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         const dispatched = () => {
           lane.everDispatchedOnWire = true;
           sentOnWire = true;
+          if (!lane.lastDispatched || task.revision >= lane.lastDispatched.revision) {
+            lane.lastDispatched = {
+              revision: task.revision,
+              submissionId: task.submissionId,
+              txHash: task.txHash,
+              targetBlock: task.targetBlock,
+            };
+          }
         };
         const wireAttemptStartedAtMs = Date.now();
         try {
@@ -1132,7 +1157,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
             {
               evidence: this.opts.evidence,
               txHash: task.txHash,
-              submissionId: task.logicalKey,
+              submissionId: task.submissionId,
               targetBlock: task.targetBlock,
               beforeSend: () => {
                 const preWireErr = this.checkTaskBeforeDequeue(task);
@@ -1191,7 +1216,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
                   evidence: this.opts.evidence,
                   fetch: this.opts.fetch,
                   targetBlock: task.targetBlock,
-                  submissionId: task.logicalKey,
+                  submissionId: task.submissionId,
                 }).catch(() => {});
               }, delayMs);
               statsTimer.unref?.();
@@ -1424,6 +1449,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
 
     const submitSingleTarget = async (target: BackrunTarget): Promise<BuilderBundleSubmissionResult> => {
       let signedRawTx = "0x";
+      let signedSubmissionId: string | undefined;
       let appliedCoinbaseBidWei = target.coinbaseBidWei;
       let appliedNetProfitWei = target.expectedNetProfitWei;
       let targetSession: BoundedLiveSession | null = this.opts.boundedSession ?? null;
@@ -1442,6 +1468,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
             evidence: this.opts.evidence,
           });
           signedRawTx = signed.signedBackrunTx;
+          signedSubmissionId = signed.submissionId;
           targetSession = signed.liveSession ?? this.opts.boundedSession ?? null;
           appliedCoinbaseBidWei = signed.bidWei;
           appliedNetProfitWei = signed.netWei;
@@ -1485,12 +1512,14 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         this.rejectedCount++;
         return {
           channel: "builder", mode: this.dryRun ? "dry-run" : "live", accepted: false,
+          ...(signedSubmissionId ? { submissionId: signedSubmissionId } : {}),
           replacementUuid: target.replacementUuid, targetBlock: target.targetBlock,
           rejectedReason: "cancelled_before_dequeue",
         };
       }
       return this.dispatchBackrunInternal(
         {
+          ...(signedSubmissionId ? { submissionId: signedSubmissionId } : {}),
           victimTxHash: wave.victimTxHash,
           victimRawSignedTx: resolvedVictimRawTx,
           signedBackrunRawTx: signedRawTx,
@@ -1542,7 +1571,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
   }
 
   private async dispatchBackrunInternal(
-    req: BackrunBundleSubmissionRequest,
+    req: BackrunBundleSubmissionRequest & { readonly submissionId?: string },
     waitForHttp: boolean,
     dequeueGuard?: () => string | null,
   ): Promise<BuilderBundleSubmissionResult> {
@@ -1556,20 +1585,25 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         channel: "builder",
         mode: this.dryRun ? "dry-run" : "live",
         accepted: false,
+        ...(req.submissionId ? { submissionId: req.submissionId } : {}),
         replacementUuid: req.replacementUuid,
         targetBlock: req.targetBlock,
         rejectedReason: rejectReason,
       };
     }
 
+    const submissionId = req.submissionId ?? randomUUID();
     const wireUuid = this.toWireReplacementUuid(req.replacementUuid);
     const revision = ++this.nextRevision;
     const builderNames = this.builders.map((b) => b.name);
     if (this.dryRun) {
       this.dryRunLoggedCount++;
+      const backrunDiagId = dryRunBackrunId(req);
       this.activeBundles.set(req.replacementUuid, {
         replacementUuid: req.replacementUuid,
         wireReplacementUuid: wireUuid,
+        submissionId,
+        arbTxHash: backrunDiagId,
         revision,
         targetBlock: req.targetBlock,
         ...(req.parentBlockHash ? { parentBlockHash: req.parentBlockHash.toLowerCase() } : {}),
@@ -1577,13 +1611,13 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         coinbaseBidWei: req.coinbaseBidWei,
         wave: req.wave,
       });
-      const backrunDiagId = dryRunBackrunId(req);
       const bundleOrder: readonly [string, string] = [req.victimTxHash.toLowerCase(), backrunDiagId];
       const revertingTxHashes: readonly string[] = this.allowOurTxRevert ? [backrunDiagId] : [];
       this.dryRunBundles.push(
         Object.freeze({
           channel: "builder",
           mode: "dry-run",
+          submissionId,
           victimTxHash: req.victimTxHash.toLowerCase(),
           targetBlock: req.targetBlock,
           replacementUuid: req.replacementUuid,
@@ -1603,6 +1637,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         ts: new Date().toISOString(),
         channel: "builder",
         mode: "dry-run",
+        submissionId,
         revision,
         ...(req.decisionId ? { decisionId: req.decisionId } : {}),
         ...(req.bucket ? { bucket: req.bucket } : {}),
@@ -1640,6 +1675,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         channel: "builder",
         mode: "dry-run",
         accepted: true,
+        submissionId,
         queued: false,
         revision,
         replacementUuid: req.replacementUuid,
@@ -1656,6 +1692,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         channel: "builder",
         mode: "live",
         accepted: false,
+        submissionId,
         replacementUuid: req.replacementUuid,
         wireReplacementUuid: wireUuid,
         targetBlock: req.targetBlock,
@@ -1689,6 +1726,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     const nextRec: ActiveBundleRecord = {
       replacementUuid: req.replacementUuid,
       wireReplacementUuid: wireUuid,
+      submissionId,
+      arbTxHash: backrunTxHash,
       revision,
       targetBlock: req.targetBlock,
       ...(req.parentBlockHash ? { parentBlockHash: req.parentBlockHash.toLowerCase() } : {}),
@@ -1709,6 +1748,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         laneKey: `${b.name.toLowerCase()}|${wireUuid}`,
         builder: b,
         logicalKey: req.replacementUuid,
+        submissionId,
         wireUuid,
         revision,
         targetBlock: req.targetBlock,
@@ -1762,6 +1802,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         ts: new Date().toISOString(),
         channel: "builder",
         mode: "live",
+        submissionId,
         revision,
         ...(req.decisionId ? { decisionId: req.decisionId } : {}),
         ...(req.bucket ? { bucket: req.bucket } : {}),
@@ -1814,6 +1855,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         channel: "builder",
         mode: "live",
         accepted: anyAccepted,
+        submissionId,
         revision,
         ...(bundleHash ? { bundleHash } : {}),
         replacementUuid: req.replacementUuid,
@@ -1835,6 +1877,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         channel: "builder",
         mode: "live",
         accepted: true,
+        submissionId,
         queued: true,
         revision,
         replacementUuid: req.replacementUuid,
@@ -1982,11 +2025,53 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     }
 
     this.dynamicReusedCount++;
+    this.appendShadowRecord({
+      ts: new Date().toISOString(),
+      ...((req.streamName ?? prior.streamName) ? { streamName: req.streamName ?? prior.streamName } : {}),
+      ...(req.snapshotSeq !== undefined
+        ? { snapshotSeq: req.snapshotSeq }
+        : prior.snapshotSeq !== undefined
+          ? { snapshotSeq: prior.snapshotSeq }
+          : {}),
+      disposition: "reused_dynamic_in_flight",
+      channel: "builder",
+      bundleMode: this.bundleMode,
+      mode: this.dryRun ? "dry-run" : "live",
+      submissionId: prior.submissionId,
+      ...(prior.arbTxHash ? { arbTxHash: prior.arbTxHash } : {}),
+      revision: prior.revision,
+      accepted: true,
+      signalId: req.signalId,
+      targetBlock: req.targetBlock,
+      replacementUuid: prior.replacementUuid,
+      wireReplacementUuid: prior.wireReplacementUuid,
+      wave: req.wave,
+      ...(prior.arbTxHash ? { bundleOrder: [prior.arbTxHash] } : {}),
+      txCount: 1,
+      revertingTxHashes: [],
+      builders: this.builders.map((b) => b.name),
+      builderResults: [],
+      profitToken: req.profitToken ?? "WETH",
+      bribeMode: req.bribeMode ?? "coinbase-transfer",
+      amountInWeth: req.amountInWeth.toString(),
+      grossProfitRaw: req.expectedGrossProfitRaw?.toString(),
+      grossProfitWeth: req.expectedGrossProfitWeth.toString(),
+      baseGasCostWei: req.expectedBaseGasCostWei.toString(),
+      coinbaseBidWei: req.coinbaseBidWei.toString(),
+      netProfitWei: req.expectedNetProfitWei.toString(),
+      gasUsed: req.gasUsed.toString(),
+      ...(req.loweredMode ? { loweredMode: req.loweredMode } : {}),
+      ...(req.loweredSavedGas !== undefined ? { loweredSavedGas: req.loweredSavedGas.toString() } : {}),
+      hops: req.edgeIds.length,
+      edgeIds: req.edgeIds,
+      evalMs: Math.round(req.evalMs * 100) / 100,
+    });
     this.recordWaveDisposition({
       streamName: req.streamName ?? prior.streamName,
       snapshotSeq: req.snapshotSeq ?? prior.snapshotSeq,
       targetBlock: req.targetBlock,
       signalId: req.signalId,
+      submissionId: prior.submissionId,
       replacementUuid: prior.replacementUuid,
       wave: req.wave,
       revision: prior.revision,
@@ -2003,6 +2088,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       bundleMode: this.bundleMode,
       mode: this.dryRun ? "dry-run" : "live",
       accepted: true,
+      submissionId: prior.submissionId,
       queued: false,
       revision: prior.revision,
       replacementUuid: prior.replacementUuid,
@@ -2370,6 +2456,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         : undefined;
 
     let signedRawTx = "0x";
+    let signedSubmissionId: string | undefined;
     let appliedCoinbaseBidWei = wave.coinbaseBidWei;
     let appliedNetProfitWei = wave.expectedNetProfitWei;
     let activeSession: BoundedLiveSession | null = this.opts.boundedSession ?? null;
@@ -2495,6 +2582,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
           evidence: this.opts.evidence,
         });
         signedRawTx = signed.signedBackrunTx;
+        signedSubmissionId = signed.submissionId;
         activeSession = signed.liveSession ?? primarySession ?? this.opts.boundedSession ?? null;
         appliedCoinbaseBidWei = signed.bidWei;
         appliedNetProfitWei = signed.netWei;
@@ -2551,6 +2639,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
           snapshotSeq: dequeueOpts?.snapshotSeq,
           targetBlock: wave.targetBlock,
           signalId: wave.victimTxHash,
+          ...(signedSubmissionId ? { submissionId: signedSubmissionId } : {}),
           replacementUuid: wave.replacementUuid,
           wave: wave.wave,
           disposition: this.classifyGuardDisposition(postSignGuard),
@@ -2561,6 +2650,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
           bundleMode: this.bundleMode,
           mode: "live",
           accepted: false,
+          ...(signedSubmissionId ? { submissionId: signedSubmissionId } : {}),
           replacementUuid: wave.replacementUuid,
           targetBlock: wave.targetBlock,
           rejectedReason: postSignGuard,
@@ -2571,6 +2661,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     return this.dispatchStateStreamBundleInternal(
       {
         signalId: wave.victimTxHash,
+        ...(signedSubmissionId ? { submissionId: signedSubmissionId } : {}),
         signedArbRawTx: signedRawTx,
         targetBlock: wave.targetBlock,
         replacementUuid: wave.replacementUuid,
@@ -2642,6 +2733,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         snapshotSeq: req.snapshotSeq,
         targetBlock: req.targetBlock,
         signalId: req.signalId,
+        ...(req.submissionId ? { submissionId: req.submissionId } : {}),
         replacementUuid: req.replacementUuid,
         wave: req.wave,
         disposition: this.classifyStateStreamGateDisposition(rejectReason),
@@ -2652,12 +2744,14 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         bundleMode: this.bundleMode,
         mode: this.dryRun ? "dry-run" : "live",
         accepted: false,
+        ...(req.submissionId ? { submissionId: req.submissionId } : {}),
         replacementUuid: req.replacementUuid,
         targetBlock: req.targetBlock,
         rejectedReason: rejectReason,
       };
     }
 
+    const submissionId = req.submissionId ?? randomUUID();
     const priorRec = this.activeStateStreamBundle;
     const sameBlockPrior = priorRec && priorRec.targetBlock === req.targetBlock ? priorRec : null;
     const nextSameSnapshotUpgrades =
@@ -2668,8 +2762,13 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     const wireUuid = this.toWireReplacementUuid(req.replacementUuid);
     const revision = ++this.nextRevision;
     const builderNames = this.builders.map((b) => b.name);
-    const buildActiveRecord = (deliveryState: ActiveStateStreamRecord["deliveryState"]): ActiveStateStreamRecord => ({
+    const buildActiveRecord = (
+      deliveryState: ActiveStateStreamRecord["deliveryState"],
+      arbTxHash?: string,
+    ): ActiveStateStreamRecord => ({
       signalId: req.signalId.toLowerCase(),
+      submissionId,
+      ...(arbTxHash ? { arbTxHash } : {}),
       ...(req.streamName ? { streamName: req.streamName } : {}),
       ...(req.connectionEpoch !== undefined ? { connectionEpoch: req.connectionEpoch } : {}),
       ...(req.snapshotSeq !== undefined ? { snapshotSeq: req.snapshotSeq } : {}),
@@ -2700,8 +2799,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     });
     if (this.dryRun) {
       this.dryRunLoggedCount++;
-      this.activeStateStreamBundle = buildActiveRecord("dry-run");
       const arbDiagId = dryRunStateStreamArbId(req);
+      this.activeStateStreamBundle = buildActiveRecord("dry-run", arbDiagId);
       const bundleOrder: readonly [string] = [arbDiagId];
       const revertingTxHashes: readonly string[] = [];
       this.dryRunBundles.push(
@@ -2709,6 +2808,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
           channel: "builder",
           bundleMode: this.bundleMode,
           mode: "dry-run",
+          submissionId,
           victimTxHash: req.signalId.toLowerCase(),
           targetBlock: req.targetBlock,
           replacementUuid: req.replacementUuid,
@@ -2726,9 +2826,15 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       );
       this.appendShadowRecord({
         ts: new Date().toISOString(),
+        ...(req.streamName ? { streamName: req.streamName } : {}),
+        ...(req.snapshotSeq !== undefined ? { snapshotSeq: req.snapshotSeq } : {}),
+        disposition: "dry_run_logged",
+        accepted: true,
         channel: "builder",
         bundleMode: this.bundleMode,
         mode: "dry-run",
+        submissionId,
+        arbTxHash: arbDiagId,
         revision,
         signalId: req.signalId,
         targetBlock: req.targetBlock,
@@ -2759,6 +2865,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         snapshotSeq: req.snapshotSeq,
         targetBlock: req.targetBlock,
         signalId: req.signalId,
+        submissionId,
         replacementUuid: req.replacementUuid,
         wave: req.wave,
         revision,
@@ -2777,6 +2884,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         bundleMode: this.bundleMode,
         mode: "dry-run",
         accepted: true,
+        submissionId,
         queued: false,
         revision,
         replacementUuid: req.replacementUuid,
@@ -2794,6 +2902,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         bundleMode: this.bundleMode,
         mode: "live",
         accepted: false,
+        submissionId,
         replacementUuid: req.replacementUuid,
         wireReplacementUuid: wireUuid,
         targetBlock: req.targetBlock,
@@ -2820,7 +2929,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       });
     activeSession?.assertActive();
 
-    const nextRec = buildActiveRecord("in-flight");
+    const nextRec = buildActiveRecord("in-flight", arbTxHash);
     this.activeStateStreamBundle = nextRec;
 
     const enqueuedAtMs = Date.now();
@@ -2833,6 +2942,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         laneKey: `${b.name.toLowerCase()}|${wireUuid}`,
         builder: b,
         logicalKey: req.replacementUuid,
+        submissionId,
         wireUuid,
         revision,
         targetBlock: req.targetBlock,
@@ -2910,6 +3020,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         snapshotSeq: req.snapshotSeq,
         targetBlock: req.targetBlock,
         signalId: req.signalId,
+        submissionId,
         replacementUuid: req.replacementUuid,
         wave: req.wave,
         revision,
@@ -2938,6 +3049,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         channel: "builder",
         bundleMode: this.bundleMode,
         mode: "live",
+        submissionId,
         revision,
         accepted: anyAccepted,
         ...(bundleHash ? { bundleHash } : {}),
@@ -2991,6 +3103,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         bundleMode: this.bundleMode,
         mode: "live",
         accepted: anyAccepted,
+        submissionId,
         revision,
         ...(bundleHash ? { bundleHash } : {}),
         replacementUuid: req.replacementUuid,
@@ -3013,6 +3126,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         bundleMode: this.bundleMode,
         mode: "live",
         accepted: true,
+        submissionId,
         queued: true,
         revision,
         replacementUuid: req.replacementUuid,
@@ -3037,7 +3151,11 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     );
   }
 
-  private async dispatchRemoteCancel(wireUuid: string, targetBlock?: number): Promise<boolean> {
+  private async dispatchRemoteCancel(
+    wireUuid: string,
+    rec?: ActiveBundleRecord | ActiveStateStreamRecord,
+    cancelReason?: string,
+  ): Promise<boolean> {
     if (this.dryRun) {
       this.cancelledCount++;
       return true;
@@ -3049,13 +3167,20 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     if (cancelTargets.length === 0) return false;
     this.cancelRequestedCount += cancelTargets.length;
     const settled = await Promise.allSettled(
-      cancelTargets.map((b) =>
-        this.transport.cancelAtBuilder!(b, wireUuid, this.wallet!, {
+      cancelTargets.map((b) => {
+        const lane = this.deliveryLanes.get(`${b.name.toLowerCase()}|${wireUuid}`);
+        const lastDispatched = lane?.lastDispatched;
+        const txHash = lastDispatched?.txHash ?? rec?.arbTxHash ?? wireUuid;
+        const submissionId = lastDispatched?.submissionId ?? rec?.submissionId;
+        const targetBlock = lastDispatched?.targetBlock ?? rec?.targetBlock;
+        return this.transport.cancelAtBuilder!(b, wireUuid, this.wallet!, {
           evidence: this.opts.evidence,
-          txHash: wireUuid,
+          txHash,
+          ...(submissionId !== undefined ? { submissionId } : {}),
+          ...(cancelReason !== undefined ? { cancelReason } : {}),
           ...(targetBlock !== undefined ? { targetBlock } : {}),
-        }),
-      ),
+        });
+      }),
     );
     const confirmedOnBuilders = settled.filter(
       (r) => r.status === "fulfilled" && r.value === true,
@@ -3066,7 +3191,11 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     return anyOk;
   }
 
-  private async cancelSlot(logicalKey: string, rec?: ActiveBundleRecord | ActiveStateStreamRecord): Promise<boolean> {
+  private async cancelSlot(
+    logicalKey: string,
+    rec?: ActiveBundleRecord | ActiveStateStreamRecord,
+    cancelReason?: string,
+  ): Promise<boolean> {
     const wireUuid = rec?.wireReplacementUuid ?? this.toWireReplacementUuid(logicalKey);
     this.cancelledFloorByLogicalKey.set(logicalKey, ++this.nextRevision);
     const dispatched = this.purgePendingForWireUuid(wireUuid);
@@ -3077,24 +3206,24 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       this.cancelledCount++;
       return true;
     }
-    return this.dispatchRemoteCancel(wireUuid, rec?.targetBlock);
+    return this.dispatchRemoteCancel(wireUuid, rec, cancelReason);
   }
 
-  async cancelBackrun(replacementUuid: string): Promise<boolean> {
+  async cancelBackrun(replacementUuid: string, cancelReason = "explicit_cancel"): Promise<boolean> {
     if (this.bundleMode !== "victim-backrun") return false;
     const rec = this.activeBundles.get(replacementUuid);
     this.activeBundles.delete(replacementUuid);
-    return this.cancelSlot(replacementUuid, rec);
+    return this.cancelSlot(replacementUuid, rec, cancelReason);
   }
 
   /** Cancels the active 1-tx state-stream bundle (if matching or any) and clears local bid floor. */
-  async cancelStateStreamBundle(replacementUuid?: string): Promise<boolean> {
+  async cancelStateStreamBundle(replacementUuid?: string, cancelReason = "explicit_cancel"): Promise<boolean> {
     if (this.bundleMode === "victim-backrun") return false;
     const rec = this.activeStateStreamBundle;
     const key = replacementUuid ?? rec?.replacementUuid;
     if (key === undefined) return false;
     if (rec?.replacementUuid === key) this.activeStateStreamBundle = null;
-    return this.cancelSlot(key, rec?.replacementUuid === key ? rec : undefined);
+    return this.cancelSlot(key, rec?.replacementUuid === key ? rec : undefined, cancelReason);
   }
 
   /**
@@ -3139,7 +3268,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       "info",
       `[STATE-STREAM] invalidating active rev=${rec.revision} target=${rec.targetBlock} uuid=${rec.replacementUuid} reason=${reason}`,
     );
-    return this.cancelSlot(rec.replacementUuid, rec);
+    return this.cancelSlot(rec.replacementUuid, rec, reason);
   }
 
   /**
@@ -3153,7 +3282,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     for (const [uuid, rec] of this.activeBundles) {
       if (isBundleStaleForCanonicalHead(rec, newHeadBlock, canonicalHeadHash)) {
         this.expiredEvictedCount++;
-        pending.push(this.cancelBackrun(uuid));
+        pending.push(this.cancelBackrun(uuid, "expired_canonical_head"));
       }
     }
     if (
@@ -3174,7 +3303,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       } else {
         const uuid = this.activeStateStreamBundle.replacementUuid;
         this.expiredEvictedCount++;
-        pending.push(this.cancelStateStreamBundle(uuid));
+        pending.push(this.cancelStateStreamBundle(uuid, "expired_canonical_head"));
       }
     }
     await Promise.allSettled(pending);

@@ -384,12 +384,17 @@ test("TS contract: closure fast-path skips JS signal seeding, caches per base re
   );
   assert.equal(forcedDfs.usedFrozenClosure, false);
 
-  // (b) maxHops > 4 falls back to DFS
+  // (b) maxHops > 6 (or endpointSignalsPerToken === 0) falls back to DFS
   const deepHops = await graph.enumerateWithPostVictimOverlayAsync(
     [{ edgeId: "prop:usdc->weth", amountIn: 3000n * E18, amountOut: bpsOut(200) }],
-    { fundingTokens: [WETH], maxHops: 5 },
+    { fundingTokens: [WETH], maxHops: 7 },
   );
   assert.equal(deepHops.usedFrozenClosure, false);
+  const noEndpointSignals = await graph.enumerateWithPostVictimOverlayAsync(
+    [{ edgeId: "prop:usdc->weth", amountIn: 3000n * E18, amountOut: bpsOut(200) }],
+    { fundingTokens: [WETH], endpointSignalsPerToken: 0 },
+  );
+  assert.equal(noEndpointSignals.usedFrozenClosure, false);
 
   // (c) requireOverlayEdge: false falls back to DFS
   const noOverlayReq = await graph.enumerateWithPostVictimOverlayAsync(
@@ -867,3 +872,5 @@ test("B-P0-3: updateStandbySlots invalidates closure revision and async slot rec
     assert.equal(res2.candidates.length, 0, "recycled regular base-graph slot during async enum MUST be rejected instead of emitting [a:weth->usdc, c:dai->wbtc]");
   }
 });
+
+export { makePricingPublication as frozenGraphPricing };

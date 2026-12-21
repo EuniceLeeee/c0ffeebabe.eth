@@ -17,6 +17,7 @@ import {
   RUST_ENUMERATOR_BINARY,
   verifyRustEnumerationArtifact,
 } from "../detector/blockscan-rust-artifact.js";
+import { computeLossless2PoolCore, type TwoPoolCoreEdgeLike } from "../detector/lossless-2pool-core.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import { isBlockScanConversionEdge } from "../strategy-taxonomy.js";
 import { blockScanEdgeKey } from "../venues/blockscan-state-capability.js";
@@ -45,6 +46,8 @@ import type { BackrunOverlayCycleCandidate, BackrunPostVictimEdgeQuote } from ".
 const WETH_LOWER = ADDR.WETH.toLowerCase();
 const ZERO_ADDR = "0x0000000000000000000000000000000000000000";
 const SLOT_ORDER_STEP = 268_435_456; // 2^28, matches Rust SLOT_ORDER_STEP
+const MAX_DYNAMIC_CLOSURE_HUBS = 24;
+const AUTO_CORE_HUB_LIMIT = 16;
 
 export interface BackrunEdgeRecord {
   readonly edgeId: string;
@@ -128,9 +131,9 @@ export interface OverlayEnumerateOptions {
   /**
    * Optional override for the P0-6 Frozen Base-Graph Closure fast path:
    * - `undefined` (default): automatically engages native frozen closure when available,
-   *   `requireOverlayEdge` is true, `maxHops <= 4`, `!allowRepeatedTokens`, `!onlyImprovedSignals`,
-   *   `endpointSignalsPerToken !== 0`, dynamic PropAMM/overlay hubs are registered, and all
-   *   active+passive overlay endpoints belong to the dynamic closure hub set `H`.
+   *   `requireOverlayEdge` is true, `maxHops <= 6`, `!allowRepeatedTokens`, `!onlyImprovedSignals`,
+   *   `endpointSignalsPerToken !== 0`, and all active+passive overlay endpoints belong to the
+   *   dynamic closure hub set `H` (registered PropAMM/overlay hubs + funding + Top-16 auto core hubs).
    * - `true`: explicitly build/expand the frozen closure for overlay endpoints and execute it
    *   (falling back gracefully only if the native closure binding is absent or options exceed
    *   the closure envelope).
@@ -439,6 +442,12 @@ export class BackrunOverlayGraph {
   private readonly slotOrder: number[] = [];
   private readonly freeSlots: number[] = [];
   private readonly standbyEdgeIds = new Set<string>();
+  private readonly requestedStandbyEdgeIds = new Set<string>();
+  private readonly coreRoutableEdgeIds = new Set<string>();
+  private readonly publicPromotedEdgeIds = new Set<string>();
+  private readonly coreKeptTokens = new Set<string>();
+  private baseCoreInput: readonly TwoPoolCoreEdgeLike[] = [];
+  private autoCoreHubTokens: readonly string[] = [];
   // Dynamic PropAMM / overlay hub tokens registered on the current block (never hardcoded).
   private readonly registeredClosureHubTokens = new Set<string>();
   private closureBaseRevision = 0;
@@ -560,28 +569,51 @@ export class BackrunOverlayGraph {
     return added;
   }
 
-  /** Current dynamic closure hub token set `H` (registered PropAMM/overlay endpoints + funding + liquidity hubs). */
+  /** Current dynamic closure hub token set `H` (funding + registered PropAMM/overlay endpoints + Top-16 auto core hubs, capped at 24). */
   getClosureHubTokens(): readonly string[] {
-    const out = new Set<string>();
-    for (const t of this.registeredClosureHubTokens) out.add(t);
-    for (const t of this.defaultFundingTokens) out.add(t);
-    for (const t of this.liquidityHubs) out.add(t);
-    return Object.freeze([...out].sort());
+    const ordered: string[] = [];
+    const seen = new Set<string>();
+    const add = (raw: string): void => {
+      const addr = raw.toLowerCase();
+      if (seen.has(addr) || ordered.length >= MAX_DYNAMIC_CLOSURE_HUBS) return;
+      seen.add(addr);
+      ordered.push(addr);
+    };
+    for (const t of this.defaultFundingTokens) add(t);
+    for (const t of this.registeredClosureHubTokens) add(t);
+    for (const t of this.autoCoreHubTokens) add(t);
+    for (const t of this.liquidityHubs) {
+      if (this.coreKeptTokens.has(t)) add(t);
+    }
+    return Object.freeze(ordered.sort());
   }
 
   private collectClosureHubTokenIds(extraTokens?: Iterable<string>): number[] {
     const ids = new Set<number>();
-    const addAddr = (addr: string) => {
+    const addAddr = (addr: string): void => {
       const tid = this.tokenIdByAddr.get(addr.toLowerCase());
-      if (tid !== undefined) ids.add(tid);
+      if (tid === undefined) return;
+      if (!ids.has(tid) && ids.size >= MAX_DYNAMIC_CLOSURE_HUBS) return;
+      ids.add(tid);
     };
-    for (const t of this.registeredClosureHubTokens) addAddr(t);
     for (const t of this.defaultFundingTokens) addAddr(t);
-    for (const t of this.liquidityHubs) addAddr(t);
+    for (const t of this.registeredClosureHubTokens) addAddr(t);
     if (extraTokens) {
       for (const t of extraTokens) addAddr(t);
     }
+    for (const t of this.autoCoreHubTokens) addAddr(t);
+    for (const t of this.liquidityHubs) {
+      if (this.coreKeptTokens.has(t)) addAddr(t);
+    }
     return [...ids].sort((a, b) => a - b);
+  }
+
+  private isNativeRoutableEdge(edgeId: string): boolean {
+    return (
+      this.coreRoutableEdgeIds.has(edgeId) ||
+      this.publicPromotedEdgeIds.has(edgeId) ||
+      this.publicQuotes.has(edgeId)
+    );
   }
 
   /**
@@ -739,11 +771,16 @@ export class BackrunOverlayGraph {
   /** Only allocate dormant adjacency. Recycle withdrawn slots on the same native update. */
   replacePublicQuotes(quotes: readonly PublicOverlayQuote[]): void {
     if (!this.session) return;
+    const hasBaseToken = (t: string): boolean =>
+      t === WETH_LOWER ||
+      this.tokenIdByAddr.has(t) ||
+      this.outgoingEdgesByToken.has(t) ||
+      this.incomingEdgesByToken.has(t);
     const next = new Map<string, PublicOverlayQuote>();
     for (const q of quotes) {
       if (q.edgeId !== q.edge.edgeId || !q.edge.conversion || q.edge.leavesStandingPosition ||
           q.amountIn <= 0n || q.amountIn > q.maxInput || q.amountOut <= 0n ||
-          !this.tokenIdByAddr.has(q.edge.tokenIn) || !this.tokenIdByAddr.has(q.edge.tokenOut) ||
+          !hasBaseToken(q.edge.tokenIn) || !hasBaseToken(q.edge.tokenOut) ||
           (this.edgesById.has(q.edgeId) && !this.publicQuotes.has(q.edgeId))) continue;
       next.set(q.edgeId, q);
     }
@@ -767,7 +804,176 @@ export class BackrunOverlayGraph {
       this.publicQuotes.set(id, quote);
       this.edgesById.set(id, quote.edge);
     }
-    this.updateStandbySlots([...next.keys()], retired);
+
+    // Dynamically promote/demote any 1-pool base-graph edges that now close a 2-pool cycle
+    // alongside an active PublicOverlayQuote (e.g. KyberSwap DSLO order on a 1-pool token).
+    let needsPromotionSync = this.publicPromotedEdgeIds.size > 0;
+    if (!needsPromotionSync) {
+      for (const q of next.values()) {
+        if (!this.coreKeptTokens.has(q.edge.tokenIn) || !this.coreKeptTokens.has(q.edge.tokenOut)) {
+          needsPromotionSync = true;
+          break;
+        }
+      }
+    }
+    const newlyPromotedQuotedIds: string[] = [];
+    const standbyIdsToSync: string[] = [...next.keys()];
+    let hadDemotion = false;
+    if (needsPromotionSync) {
+      const desiredPromoted = new Set<string>();
+      if (next.size > 0) {
+        const combined: TwoPoolCoreEdgeLike[] = this.baseCoreInput.slice();
+        for (const q of next.values()) {
+          combined.push({
+            id: q.edgeId,
+            tokenIn: q.edge.tokenIn,
+            tokenOut: q.edge.tokenOut,
+            resources: [`public-overlay:${q.edgeId}`],
+          });
+        }
+        const core = computeLossless2PoolCore(combined, { allowRepeatedPools: false });
+        for (const eid of core.keptEdgeIds) {
+          if (!this.coreRoutableEdgeIds.has(eid) && !next.has(eid) && this.edgesById.has(eid)) {
+            desiredPromoted.add(eid);
+          }
+        }
+      }
+      for (const eid of [...this.publicPromotedEdgeIds]) {
+        if (!desiredPromoted.has(eid)) {
+          this.publicPromotedEdgeIds.delete(eid);
+          hadDemotion = true;
+          const edge = this.edgesById.get(eid);
+          if (edge) this.removeOffers(edge);
+          this.standbyEdgeIds.delete(eid);
+          const slot = this.slotByEdgeId.get(eid);
+          if (slot !== undefined) {
+            retired.push(slot);
+            this.slotByEdgeId.delete(eid);
+            this.edgeIdBySlot[slot] = undefined;
+            this.freeSlots.push(slot);
+          }
+        }
+      }
+      for (const eid of desiredPromoted) {
+        if (!this.publicPromotedEdgeIds.has(eid)) {
+          this.publicPromotedEdgeIds.add(eid);
+          if (this.quotesById.has(eid)) {
+            newlyPromotedQuotedIds.push(eid);
+          } else if (this.requestedStandbyEdgeIds.has(eid)) {
+            standbyIdsToSync.push(eid);
+          }
+        }
+      }
+    }
+    if (hadDemotion || newlyPromotedQuotedIds.length > 0) {
+      this.endpointPairsCache.clear();
+    }
+    if (newlyPromotedQuotedIds.length > 0) {
+      this.activatePromotedQuotedEdges(
+        newlyPromotedQuotedIds,
+        standbyIdsToSync.length === 0 ? retired : [],
+      );
+      this.updateStandbySlots(standbyIdsToSync, []);
+    } else {
+      this.updateStandbySlots(standbyIdsToSync, retired);
+    }
+  }
+
+  private activatePromotedQuotedEdges(edgeIds: readonly string[], retired: readonly number[]): void {
+    if (!this.session || edgeIds.length === 0) return;
+    const prevTokenCount = this.tokenNames.length;
+    const m = edgeIds.length;
+    const indices = new Uint32Array(m);
+    const fromArr = new Uint32Array(m);
+    const toArr = new Uint32Array(m);
+    const poolArr = new Uint32Array(m);
+    const extraResourceOffsets = new Uint32Array(m + 1);
+    const extraResourcePoolsList: number[] = [];
+    const hasValArr = new Uint8Array(m);
+    const isProtocolArr = new Uint8Array(m);
+    const valFloatArr = new Float64Array(m);
+    const quoteFloatArr = new Float64Array(m);
+    const valueOnlyArr = new Uint8Array(m);
+    const slotOrdersArr = new Float64Array(m);
+    const offsets = new Uint32Array(m * 4 + 1);
+    const words: number[] = [];
+
+    for (let i = 0; i < m; i++) {
+      const edgeId = edgeIds[i]!;
+      const edge = this.edgesById.get(edgeId)!;
+      const q = this.quotesById.get(edgeId)!;
+      let slot = this.slotByEdgeId.get(edgeId);
+      if (slot === undefined) {
+        slot = this.freeSlots.length > 0 ? this.freeSlots.pop()! : this.edgeIdBySlot.length;
+        this.slotByEdgeId.set(edgeId, slot);
+        if (slot === this.edgeIdBySlot.length) {
+          this.edgeIdBySlot.push(edgeId);
+          this.slotOrder.push((this.slotOrder.length + 1) * SLOT_ORDER_STEP);
+        } else {
+          this.edgeIdBySlot[slot] = edgeId;
+        }
+      }
+      indices[i] = slot;
+      fromArr[i] = this.getOrAddTokenId(edge.tokenIn);
+      toArr[i] = this.getOrAddTokenId(edge.tokenOut);
+      const { primaryPoolId, extraPoolIds } = this.resolveEdgePoolIds(edge);
+      poolArr[i] = primaryPoolId;
+      extraResourceOffsets[i] = extraResourcePoolsList.length;
+      for (const ep of extraPoolIds) extraResourcePoolsList.push(ep);
+      isProtocolArr[i] = edge.tokenEdge.slotKind === "protocol" ? 1 : 0;
+      valueOnlyArr[i] = 0;
+      slotOrdersArr[i] = this.slotOrder[slot]!;
+      const base = i * 4;
+      const v = this.computeValuation(edge, q.amountIn, q.amountOut);
+      hasValArr[i] = v.hasValue ? 1 : 0;
+      valFloatArr[i] = v.valFloat;
+      quoteFloatArr[i] = v.quoteFloat;
+      offsets[base] = words.length;
+      pushBigUintWords(words, q.amountOut);
+      offsets[base + 1] = words.length;
+      pushBigUintWords(words, q.amountIn);
+      offsets[base + 2] = words.length;
+      if (v.hasValue) {
+        pushBigUintWords(words, v.valNum);
+        offsets[base + 3] = words.length;
+        pushBigUintWords(words, v.valDen);
+      } else {
+        offsets[base + 3] = words.length;
+      }
+      offsets[base + 4] = words.length;
+      this.upsertOffersForSlot(slot, edge, q.amountIn, q.amountOut, v.mIn, v.mOut);
+    }
+    extraResourceOffsets[m] = extraResourcePoolsList.length;
+    offsets[m * 4] = words.length;
+    const removed = retired.filter((slot) => this.edgeIdBySlot[slot] === undefined);
+    this.session.updateAndEnumerate(
+      {
+        ...(removed.length ? { removedIndices: Uint32Array.from(removed) } : {}),
+        indices,
+        from: fromArr,
+        to: toArr,
+        pool: poolArr,
+        extraResourceOffsets,
+        extraResourcePools: Uint32Array.from(extraResourcePoolsList),
+        isProtocol: isProtocolArr,
+        hasValue: hasValArr,
+        valFloat: valFloatArr,
+        quoteFloat: quoteFloatArr,
+        bigintWords: Uint32Array.from(words),
+        bigintOffsets: offsets,
+        newTokenNames: this.tokenNames.slice(prevTokenCount),
+        poolsLen: Math.max(1, this.poolIdByInstance.size),
+        ...this.sessionOptions(),
+        valueOnly: valueOnlyArr,
+        slotOrders: slotOrdersArr,
+        slotsLen: this.edgeIdBySlot.length,
+      },
+      () => {},
+    );
+    this.closureBaseRevision++;
+    this.closureBuiltRevision = -1;
+    this.closureBuiltHubTokenIds.clear();
+    this.closureBuildInFlight = undefined;
   }
 
   getEdge(edgeId: string): BackrunEdgeRecord | undefined {
@@ -910,6 +1116,11 @@ export class BackrunOverlayGraph {
     this.edgeIdBySlot.length = 0;
     this.slotOrder.length = 0;
     this.freeSlots.length = 0;
+    this.coreRoutableEdgeIds.clear();
+    this.publicPromotedEdgeIds.clear();
+    this.coreKeptTokens.clear();
+    this.baseCoreInput = [];
+    this.autoCoreHubTokens = [];
     this.closureBaseRevision++;
     this.closureBuiltRevision = -1;
     this.closureBuiltHubTokenIds.clear();
@@ -934,6 +1145,48 @@ export class BackrunOverlayGraph {
       rawRecords.push(record);
     }
     const refinedRecords = refineMultiCoinLpConflictRecords(rawRecords);
+    const coreInput: TwoPoolCoreEdgeLike[] = [];
+    for (const record of refinedRecords) {
+      if (!record.conversion) continue;
+      coreInput.push({
+        id: record.edgeId,
+        tokenIn: record.tokenIn,
+        tokenOut: record.tokenOut,
+        resources:
+          record.conflictResources.length > 0
+            ? record.conflictResources
+            : [record.instanceKey, ...record.resources],
+      });
+    }
+    this.baseCoreInput = coreInput;
+    const core = computeLossless2PoolCore(coreInput, { allowRepeatedPools: false });
+    for (const eid of core.keptEdgeIds) this.coreRoutableEdgeIds.add(eid);
+    for (const tok of core.keptTokens) this.coreKeptTokens.add(tok);
+
+    const incidentResourcesByToken = new Map<string, Set<string>>();
+    const recordTokenResources = (tok: string, resKeys: readonly string[]): void => {
+      let s = incidentResourcesByToken.get(tok);
+      if (!s) incidentResourcesByToken.set(tok, (s = new Set()));
+      for (const rk of resKeys) s.add(rk);
+    };
+    for (const record of refinedRecords) {
+      if (!record.conversion || !this.coreRoutableEdgeIds.has(record.edgeId)) continue;
+      const resKeys =
+        record.conflictResources.length > 0
+          ? record.conflictResources
+          : [record.instanceKey, ...record.resources];
+      recordTokenResources(record.tokenIn, resKeys);
+      recordTokenResources(record.tokenOut, resKeys);
+    }
+    this.autoCoreHubTokens = Object.freeze(
+      [...core.keptTokens]
+        .sort((a, b) => {
+          const diff = (incidentResourcesByToken.get(b)?.size ?? 0) - (incidentResourcesByToken.get(a)?.size ?? 0);
+          return diff !== 0 ? diff : a < b ? -1 : a > b ? 1 : 0;
+        })
+        .slice(0, AUTO_CORE_HUB_LIMIT),
+    );
+
     const routable: TokenEdge[] = [];
     for (const record of refinedRecords) {
       this.edgesById.set(record.edgeId, record);
@@ -958,9 +1211,15 @@ export class BackrunOverlayGraph {
         if (quote.historical) this.historicalQuoteCount++;
       }
     }
-    for (const eid of [...this.standbyEdgeIds]) {
+    for (const eid of [...this.requestedStandbyEdgeIds]) {
       const e = this.edgesById.get(eid);
       if (!e || !e.conversion) {
+        this.requestedStandbyEdgeIds.delete(eid);
+      }
+    }
+    for (const eid of [...this.standbyEdgeIds]) {
+      const e = this.edgesById.get(eid);
+      if (!e || !e.conversion || !this.isNativeRoutableEdge(eid)) {
         this.standbyEdgeIds.delete(eid);
       } else {
         this.registeredClosureHubTokens.add(e.tokenIn);
@@ -1350,6 +1609,11 @@ export class BackrunOverlayGraph {
    * can wake them up (`has_value = 1`) without rebuilding the base graph or touching base DFS offers.
    */
   ensureStandbySlots(edgeIds: readonly string[]): number {
+    for (const eid of edgeIds) {
+      if (!this.publicQuotes.has(eid) && this.edgesById.get(eid)?.conversion) {
+        this.requestedStandbyEdgeIds.add(eid);
+      }
+    }
     return this.updateStandbySlots(edgeIds, []);
   }
 
@@ -1361,7 +1625,7 @@ export class BackrunOverlayGraph {
       if (seen.has(edgeId)) continue;
       seen.add(edgeId);
       const edge = this.edgesById.get(edgeId);
-      if (!edge || !edge.conversion) continue;
+      if (!edge || !edge.conversion || !this.isNativeRoutableEdge(edgeId)) continue;
       this.standbyEdgeIds.add(edgeId);
       // Dynamically register all PropAMM / overlay edge endpoints into the closure hub set `H`.
       this.registeredClosureHubTokens.add(edge.tokenIn);
@@ -1465,7 +1729,11 @@ export class BackrunOverlayGraph {
     this.getOrAddTokenId(WETH_LOWER);
     const activeIds: string[] = [];
     for (const [edgeId, edge] of this.edgesById) {
-      if (edge.conversion && (this.quotesById.has(edgeId) || this.standbyEdgeIds.has(edgeId))) {
+      if (
+        edge.conversion &&
+        this.isNativeRoutableEdge(edgeId) &&
+        (this.quotesById.has(edgeId) || this.standbyEdgeIds.has(edgeId))
+      ) {
         activeIds.push(edgeId);
       }
     }
@@ -1560,24 +1828,27 @@ export class BackrunOverlayGraph {
     for (const { edgeId, quote } of changes) {
       const edge = this.edgesById.get(edgeId);
       if (!edge || !edge.conversion) continue;
+      const routableSlot = this.isNativeRoutableEdge(edgeId);
       const previous = this.quotesById.get(edgeId);
       if (quote === undefined) {
         if (this.quotesById.delete(edgeId)) {
           if (previous?.historical) this.historicalQuoteCount--;
           rateChanges.set(edgeId, undefined);
-          this.removeOffers(edge);
-          const slot = this.slotByEdgeId.get(edgeId);
-          if (slot !== undefined) {
-            if (this.standbyEdgeIds.has(edgeId)) {
-              demotedStandbyEdgeIds.add(edgeId);
-            } else {
-              removedSlots.push(slot);
-              this.slotByEdgeId.delete(edgeId);
-              this.edgeIdBySlot[slot] = undefined;
-              this.freeSlots.push(slot);
+          if (routableSlot || this.slotByEdgeId.has(edgeId)) {
+            this.removeOffers(edge);
+            const slot = this.slotByEdgeId.get(edgeId);
+            if (slot !== undefined) {
+              if (this.standbyEdgeIds.has(edgeId) && routableSlot) {
+                demotedStandbyEdgeIds.add(edgeId);
+              } else {
+                removedSlots.push(slot);
+                this.slotByEdgeId.delete(edgeId);
+                this.edgeIdBySlot[slot] = undefined;
+                this.freeSlots.push(slot);
+              }
             }
+            updatedEdgeIds.delete(edgeId);
           }
-          updatedEdgeIds.delete(edgeId);
           removed++;
         }
         continue;
@@ -1588,17 +1859,14 @@ export class BackrunOverlayGraph {
       // A provenance-only change must not churn Rust slots, token marks or offer caches.
       if (previous?.amountIn === quote.amountIn && previous.amountOut === quote.amountOut) continue;
       rateChanges.set(edgeId, { num: quote.amountOut, den: quote.amountIn });
-      demotedStandbyEdgeIds.delete(edgeId);
-      updatedEdgeIds.add(edgeId);
+      if (routableSlot) {
+        demotedStandbyEdgeIds.delete(edgeId);
+        updatedEdgeIds.add(edgeId);
+      }
       applied++;
     }
     if (rateChanges.size === 0) return { applied: 0, removed: 0 };
     this.valuationPathCache.clear();
-    this.endpointPairsCache.clear();
-    this.closureBaseRevision++;
-    this.closureBuiltRevision = -1;
-    this.closureBuiltHubTokenIds.clear();
-    this.closureBuildInFlight = undefined;
 
     const refUpdate = this.refIndex!.update(rateChanges, "dependencies");
     const valueOnlyEdgeIds = new Set<string>();
@@ -1613,8 +1881,17 @@ export class BackrunOverlayGraph {
       }
     }
 
-    const prevTokenCount = this.tokenNames.length;
     const allDeltaIds = [...updatedEdgeIds, ...valueOnlyEdgeIds, ...demotedStandbyEdgeIds];
+    if (allDeltaIds.length === 0 && removedSlots.length === 0) {
+      return { applied, removed };
+    }
+    this.endpointPairsCache.clear();
+    this.closureBaseRevision++;
+    this.closureBuiltRevision = -1;
+    this.closureBuiltHubTokenIds.clear();
+    this.closureBuildInFlight = undefined;
+
+    const prevTokenCount = this.tokenNames.length;
     const m = allDeltaIds.length;
     const indices = new Uint32Array(m);
     const fromArr = new Uint32Array(m);
@@ -2062,6 +2339,7 @@ export class BackrunOverlayGraph {
         elapsedMs: performance.now() - t0,
         seedMs: performance.now() - t0, rustMs: 0,
         seedDetail: { localMs: 0, endpointMs: 0, endpointTokens: 0, endpointCacheMisses: 0, endpointCached: false },
+        usedFrozenClosure: false,
       },
     });
     if (!this.session) return empty();
@@ -2349,6 +2627,7 @@ export class BackrunOverlayGraph {
             seedMs,
             seedDetail,
             rustMs: 0,
+            usedFrozenClosure: false,
           },
         };
       }
@@ -2417,7 +2696,7 @@ export class BackrunOverlayGraph {
       hasNativeClosure &&
       options.useFrozenClosure !== false &&
       requireOverlayEdge &&
-      maxHops <= 4 &&
+      maxHops <= 6 &&
       !allowRepeatedTokens &&
       !onlyImprovedSignals &&
       (options.useFrozenClosure === true || options.endpointSignalsPerToken !== 0);
@@ -2427,14 +2706,21 @@ export class BackrunOverlayGraph {
         overlayHubSet.add(item.edge.tokenIn);
         overlayHubSet.add(item.edge.tokenOut);
       }
-      let closureEligible = options.useFrozenClosure === true;
-      if (!closureEligible && this.registeredClosureHubTokens.size > 0) {
-        const dynamicHubs = new Set<string>(this.getClosureHubTokens());
-        closureEligible = true;
-        for (const tok of overlayHubSet) {
-          if (!dynamicHubs.has(tok)) {
-            closureEligible = false;
-            break;
+      let closureEligible =
+        options.useFrozenClosure === true && overlayHubSet.size <= MAX_DYNAMIC_CLOSURE_HUBS;
+      if (!closureEligible && options.useFrozenClosure === undefined) {
+        const mappedHubAddrs = new Set<string>();
+        for (const tid of this.collectClosureHubTokenIds()) {
+          const addr = this.tokenNames[tid];
+          if (addr) mappedHubAddrs.add(addr);
+        }
+        if (mappedHubAddrs.size >= 2) {
+          closureEligible = true;
+          for (const tok of overlayHubSet) {
+            if (!mappedHubAddrs.has(tok)) {
+              closureEligible = false;
+              break;
+            }
           }
         }
       }

@@ -15,6 +15,10 @@ import {
   verifyRustEnumerationArtifact,
 } from "../detector/blockscan-rust-artifact.js";
 import type { SanitizedStateDiffOverrides } from "./state-diff-override.js";
+import {
+  decodeSolverParametricBatchReturnData,
+  type DecodedSolverParametricOutcome,
+} from "./solver-batch-probe.js";
 import type { StartupPrefixExecutionResult } from "./eth-simulate-v1.js";
 
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
@@ -126,6 +130,7 @@ export interface LocalR2Envelope {
 export interface LocalR2CallOutcome {
   readonly status: string;
   readonly gasUsed: string;
+  readonly preRefundInnerGasUsed?: string;
   readonly returnData: string;
   readonly error?: string;
 }
@@ -209,6 +214,8 @@ export interface R3aShadowExpectedCycle {
   readonly success: boolean;
   readonly grossProfit: bigint;
   readonly preProfitTokenBalance?: bigint;
+  readonly fineProbes?: readonly bigint[];
+  readonly trialsRun?: number;
 }
 
 export interface InProcessWitnessStats {
@@ -362,10 +369,12 @@ export interface StateStreamLocalR2RunnerOptions {
   readonly enableBackgroundLearner?: boolean;
   /** Hard watchdog grace past deadline before recycling a wedged daemon (default 3000ms). */
   readonly hardWatchdogOverflowMs?: number;
+  /** Optional custom in-process REVM engine constructor (for deterministic unit/Anvil tests). */
+  readonly inprocEngineCtor?: NativeInProcessRevmEngineCtor;
   readonly onLog?: (msg: string) => void;
 }
 
-interface NativeInProcessRevmEngine {
+export interface NativeInProcessRevmEngine {
   registerCodeBundle(bundleId: string, codeHex: string): boolean;
   applyBaseBlock(payloadJson: string): string;
   mergeLearnedPatch(payloadJson: string): string;
@@ -374,9 +383,10 @@ interface NativeInProcessRevmEngine {
   executeR3ABatchAsync?(payloadJson: string): Promise<string>;
   executeR3aBatchAsync?(payloadJson: string): Promise<string>;
   witnessStats(): string;
+  supportsSkipWitness?(): boolean;
 }
 
-type NativeInProcessRevmEngineCtor = new (
+export type NativeInProcessRevmEngineCtor = new (
   maxThreads?: number,
   maxWitnessEntries?: number,
 ) => NativeInProcessRevmEngine;
@@ -431,6 +441,53 @@ interface InProcLearnJob {
   readonly initialMissSlot?: string;
   readonly initialMissDetail?: string;
   readonly preBalanceStoragePair?: readonly [string, string];
+  readonly skipWitness?: boolean;
+}
+
+function mergeExtraStateDiffIntoEnvelopes(
+  envelopes: readonly LocalR2Envelope[],
+  extra?: SanitizedStateDiffOverrides,
+): readonly LocalR2Envelope[] {
+  if (!extra) return envelopes;
+  const extraEntries: Array<{ readonly addrLower: string; readonly address: string; readonly pairs: ReadonlyArray<readonly [string, string]> }> = [];
+  for (const [address, slotMap] of Object.entries(extra)) {
+    if (!slotMap || typeof slotMap !== "object") continue;
+    const pairs = Object.entries(slotMap) as Array<[string, string]>;
+    if (pairs.length > 0) {
+      extraEntries.push({ addrLower: address.toLowerCase(), address, pairs });
+    }
+  }
+  if (extraEntries.length === 0) return envelopes;
+
+  return envelopes.map((env) => {
+    const nextOverrides: LocalR2AccountOverride[] = env.stateOverrides.map((ov) => ({ ...ov }));
+    const indexByAddr = new Map<string, number>();
+    for (let i = 0; i < nextOverrides.length; i++) {
+      indexByAddr.set(nextOverrides[i]!.address.toLowerCase(), i);
+    }
+    let changed = false;
+    for (const ext of extraEntries) {
+      const existingIdx = indexByAddr.get(ext.addrLower);
+      if (existingIdx === undefined) {
+        indexByAddr.set(ext.addrLower, nextOverrides.length);
+        nextOverrides.push({ address: ext.address, stateDiff: ext.pairs });
+        changed = true;
+      } else {
+        const existing = nextOverrides[existingIdx]!;
+        const currentDiff = existing.stateDiff ?? [];
+        const presentSlots = new Set(currentDiff.map(([s]) => s.toLowerCase()));
+        const additions = ext.pairs.filter(([s]) => !presentSlots.has(s.toLowerCase()));
+        if (additions.length > 0) {
+          nextOverrides[existingIdx] = {
+            ...existing,
+            stateDiff: [...currentDiff, ...additions],
+          };
+          changed = true;
+        }
+      }
+    }
+    return changed ? { ...env, stateOverrides: nextOverrides } : env;
+  });
 }
 
 function patchR3aTemplateCalldataHex(
@@ -840,7 +897,9 @@ export class StateStreamLocalR2Runner {
         : options.inProcess === false
           ? false
           : !explicitBinary && process.env.SEARCHER_REVM_INPROC !== "0";
-    this.inprocCtor = wantInProcess ? tryLoadInProcessRevmEngineCtor() : null;
+    this.inprocCtor = wantInProcess
+      ? (options.inprocEngineCtor ?? tryLoadInProcessRevmEngineCtor())
+      : null;
     this.useInProcess = this.inprocCtor !== null;
     this.isInProcess = this.useInProcess;
     const threadCap = this.useInProcess ? HARD_MAX_INPROC_THREADS : HARD_MAX_LOCAL_THREADS;
@@ -1862,19 +1921,24 @@ export class StateStreamLocalR2Runner {
     readonly signal?: AbortSignal;
     readonly deadlineAtMs?: number;
     readonly learnOnMiss?: boolean;
+    /** When true (local R3a / standalone gas verification), bypasses ProbeWitnessLru lookup & insertion. */
+    readonly skipWitness?: boolean;
     /** When false (shadow diffing), NEVER call `setBlock` or mutate shared runner head/cache state. */
     readonly allowSetBlock?: boolean;
   }): Promise<LocalR2RunResult> {
     const started = performance.now();
-    this.hotCalls++;
+    const skipWitness = input.skipWitness === true;
+    if (!skipWitness) {
+      this.hotCalls++;
+    }
     this.recordStateDiffKeys(input.extraStateDiffOverrides);
     this.addHotAccount(input.targetEnv.feeRecipient);
 
-    if (this.mode === "off" || this.closed) {
+    if (this.closed || (skipWitness ? !this.isAnyLocalEnabled : this.mode === "off")) {
       return { kind: "fallback", reason: "disabled", execMs: 0, outcomes: [] };
     }
     if (this.isBusy()) {
-      this.fallbackBusyCount++;
+      if (!skipWitness) this.fallbackBusyCount++;
       return { kind: "fallback", reason: "busy", execMs: performance.now() - started, outcomes: [] };
     }
 
@@ -1930,12 +1994,18 @@ export class StateStreamLocalR2Runner {
       }
     }
 
+    const effectiveEnvelopes = mergeExtraStateDiffIntoEnvelopes(
+      input.envelopes,
+      input.extraStateDiffOverrides,
+    );
     const remainMs =
       input.deadlineAtMs !== undefined ? Math.max(1, Math.trunc(input.deadlineAtMs - Date.now())) : undefined;
     try {
       let stream: InProcStreamResponse | DaemonRawEnvelope["stream"] | undefined;
       if (this.useInProcess) {
         const engine = this.ensureInProcEngine();
+        const engineSupportsSkipWitness =
+          typeof engine.supportsSkipWitness === "function" && engine.supportsSkipWitness();
         const payload = JSON.stringify({
           chainId: this.chainId,
           parentHash,
@@ -1947,7 +2017,8 @@ export class StateStreamLocalR2Runner {
           maxThreads: this.maxThreads,
           ...(remainMs !== undefined ? { deadlineMsFromNow: remainMs } : {}),
           learnOnMiss: input.learnOnMiss ?? this.enableBackgroundLearner,
-          envelopes: input.envelopes,
+          ...(skipWitness && engineSupportsSkipWitness ? { skipWitness: true } : {}),
+          envelopes: effectiveEnvelopes,
         });
         const rawJson = await raceWithAbortAndDeadline(
           engine.executeEnvelopesAsync(payload),
@@ -1958,8 +2029,10 @@ export class StateStreamLocalR2Runner {
         );
         const parsedInProc = JSON.parse(rawJson) as InProcStreamResponse;
         stream = parsedInProc;
-        if (parsedInProc.witnessHits) this.witnessHitsTotal += parsedInProc.witnessHits;
-        if (parsedInProc.witnessMisses) this.witnessMissesTotal += parsedInProc.witnessMisses;
+        if (!skipWitness) {
+          if (parsedInProc.witnessHits) this.witnessHitsTotal += parsedInProc.witnessHits;
+          if (parsedInProc.witnessMisses) this.witnessMissesTotal += parsedInProc.witnessMisses;
+        }
       } else {
         const resp = await this.sendIpc(
           "streamRunR2",
@@ -1974,7 +2047,7 @@ export class StateStreamLocalR2Runner {
             maxThreads: this.maxThreads,
             ...(remainMs !== undefined ? { deadlineMsFromNow: remainMs } : {}),
             learnOnMiss: input.learnOnMiss ?? this.enableBackgroundLearner,
-            envelopes: input.envelopes,
+            envelopes: effectiveEnvelopes,
           },
           {
             ...(input.signal ? { signal: input.signal } : {}),
@@ -2027,19 +2100,20 @@ export class StateStreamLocalR2Runner {
       for (let i = 0; i < outcomes.length; i++) {
         const out = outcomes[i]!;
         if (out.ok) {
-          this.localHitEnvelopes++;
+          if (!skipWitness) this.localHitEnvelopes++;
         } else {
-          this.localMissEnvelopes++;
+          if (!skipWitness) this.localMissEnvelopes++;
           if (out.missAddress) this.addHotAccount(out.missAddress);
           if (out.missAddress && out.missSlot) this.addHotSlot(out.missAddress, out.missSlot);
-          if (this.useInProcess && shouldLearn && out.cacheMiss && input.envelopes[i]) {
+          if (this.useInProcess && shouldLearn && out.cacheMiss && effectiveEnvelopes[i]) {
             const enq = this.enqueueInProcLearnJob({
               generation: this.inprocLearnerGeneration,
               parentHash,
               parentNumber: input.header.number,
               targetEnv: input.targetEnv,
               requiredCodeBundleIds: input.requiredCodeBundleIds,
-              envelope: input.envelopes[i]!,
+              envelope: effectiveEnvelopes[i]!,
+              ...(skipWitness ? { skipWitness: true } : {}),
               ...(out.missKind ? { initialMissKind: out.missKind } : {}),
               ...(out.missAddress ? { initialMissAddress: out.missAddress } : {}),
               ...(out.missSlot ? { initialMissSlot: out.missSlot } : {}),
@@ -2579,6 +2653,9 @@ export class StateStreamLocalR2Runner {
     }
 
     let lastMissKey = "";
+    const learnerSupportsSkipWitness =
+      typeof this.inprocEngine!.supportsSkipWitness === "function" &&
+      this.inprocEngine!.supportsSkipWitness();
     for (let step = 0; step < MAX_INPROC_LEARNER_STEPS && isCurrent(); step++) {
       if (!(await this.waitForP3LearnerSlot(job))) return;
       const rawJson = await this.inprocEngine!.executeEnvelopesAsync(
@@ -2592,6 +2669,7 @@ export class StateStreamLocalR2Runner {
           requiredCodeBundleIds: [...job.requiredCodeBundleIds],
           maxThreads: 1,
           learnOnMiss: false,
+          ...(job.skipWitness && learnerSupportsSkipWitness ? { skipWitness: true } : {}),
           envelopes: [job.envelope],
         }),
       );
@@ -2706,8 +2784,10 @@ export class StateStreamLocalR2Runner {
    * Independent pre-cache shadow verification for Step 3 local `r3a`
    * (`SEARCHER_STATE_STREAM_R3A_LOCAL=shadow`):
    * bounded single-flight, fire-and-forget, NEVER blocks or mutates remote `ParametricCycleOutcome`s.
-   * Compares every local cache-hit trial at `[bestAmount]` against authoritative remote
-   * `success`, `grossProfit` (exact bigint), and `preProfitTokenBalance` (exact bigint).
+   * Executes the exact same `SolverBatchProbe` (`0xba7c2000`) calldata locally via
+   * `runEnvelopes({ skipWitness: true, allowSetBlock: false })`, decodes with
+   * `decodeSolverParametricBatchReturnData`, and compares ALL decoded fields (`success`,
+   * `grossProfit`, `bestAmount`, `preProfitTokenBalance`, `trialsRun`, and `fineProbes`).
    * Cache misses are counted under `r3aShadow.missCycles` and enqueued into the background learner
    * so shadow hit-rate converges across the block.
    */
@@ -2717,28 +2797,192 @@ export class StateStreamLocalR2Runner {
     readonly requiredCodeBundleIds?: readonly string[];
     readonly stateOverrides?: readonly LocalR2AccountOverride[];
     readonly extraStateDiffOverrides?: SanitizedStateDiffOverrides;
-    readonly cycles: readonly LocalR3aCycleInput[];
+    readonly envelopes?: readonly LocalR2Envelope[];
+    readonly cycles?: readonly LocalR3aCycleInput[];
     readonly expected: readonly R3aShadowExpectedCycle[];
   }): void {
     if (this.r3aMode !== "shadow" || !this.useInProcess || this.closed) return;
-    if (input.cycles.length === 0 || input.cycles.length !== input.expected.length) return;
+    const hasEnvelopes = input.envelopes !== undefined && input.envelopes.length > 0;
+    const itemCount = hasEnvelopes ? input.envelopes!.length : (input.cycles?.length ?? 0);
+    if (itemCount === 0 || itemCount !== input.expected.length) return;
     const parentHash = input.header.hash.toLowerCase();
     if (this.activeHead !== null && parentHash !== this.activeHead.hash) return;
     if (this.r3aShadowInFlight || this.isBusy()) return;
 
     this.r3aShadowFramesScheduled++;
-    // Snapshot scalar expectations so downstream caller mutations cannot race with shadow diff.
-    const frozenExpected = input.expected.map((e) => ({ ...e }));
+    // Snapshot expectations (including fineProbes copy) so downstream caller mutations cannot race with shadow diff.
+    const frozenExpected = input.expected.map((e) => ({
+      ...e,
+      ...(e.fineProbes ? { fineProbes: [...e.fineProbes] } : {}),
+    }));
 
     const task = (async () => {
       try {
+        if (hasEnvelopes) {
+          // Run each SolverBatchProbe call in its own 1-call envelope so 1st-probe and 2nd-whale-probe
+          // execute against isolated fresh CacheDB instances identical to remote eth_simulateV1 & local "on" mode.
+          const flatEnvelopes: LocalR2Envelope[] = [];
+          const envCallRanges: Array<{ readonly start: number; readonly count: number }> = [];
+          for (const env of input.envelopes!) {
+            const start = flatEnvelopes.length;
+            if (env.calls.length <= 1) {
+              flatEnvelopes.push(env);
+              envCallRanges.push({ start, count: env.calls.length });
+            } else {
+              for (let k = 0; k < env.calls.length; k++) {
+                flatEnvelopes.push({
+                  ...env,
+                  id: k === 0 ? env.id : `${env.id}#whale${k}`,
+                  calls: [env.calls[k]!],
+                });
+              }
+              envCallRanges.push({ start, count: env.calls.length });
+            }
+          }
+          const res = await this.runEnvelopes({
+            header: input.header,
+            targetEnv: input.targetEnv,
+            requiredCodeBundleIds: input.requiredCodeBundleIds ?? [],
+            envelopes: flatEnvelopes,
+            ...(input.extraStateDiffOverrides ? { extraStateDiffOverrides: input.extraStateDiffOverrides } : {}),
+            deadlineAtMs: Date.now() + 250,
+            learnOnMiss: this.enableBackgroundLearner,
+            allowSetBlock: false,
+            skipWitness: true,
+          });
+          if (res.kind !== "executed" || res.outcomes.length !== flatEnvelopes.length) {
+            return;
+          }
+          let frameHits = 0;
+          for (let i = 0; i < envCallRanges.length; i++) {
+            const range = envCallRanges[i]!;
+            const exp = frozenExpected[i]!;
+            if (range.count === 0) {
+              this.r3aShadowMissCycles++;
+              continue;
+            }
+            const subOutcomes = res.outcomes.slice(range.start, range.start + range.count);
+            if (
+              subOutcomes.some(
+                (envOut) =>
+                  !envOut.ok ||
+                  envOut.timedOut ||
+                  envOut.cacheMiss ||
+                  envOut.evmError ||
+                  envOut.calls.length !== 1 ||
+                  envOut.calls[0]!.status !== "0x1",
+              )
+            ) {
+              this.r3aShadowMissCycles++;
+              continue;
+            }
+            let merged: DecodedSolverParametricOutcome | null = null;
+            let observerAnomaly = false;
+            for (const subOut of subOutcomes) {
+              const callOut = subOut.calls[0]!;
+              let decodedList: DecodedSolverParametricOutcome[];
+              try {
+                decodedList = decodeSolverParametricBatchReturnData(callOut.returnData, 1);
+              } catch {
+                observerAnomaly = true;
+                break;
+              }
+              if (decodedList.length !== 1 || decodedList[0]!.status === "observer-failed") {
+                observerAnomaly = true;
+                break;
+              }
+              const cur = decodedList[0]!;
+              if (!merged) {
+                merged = cur;
+              } else {
+                const prevMerged: DecodedSolverParametricOutcome = merged;
+                const prevProfit =
+                  prevMerged.status === "success" && prevMerged.postBalance > prevMerged.preBalance
+                    ? prevMerged.postBalance - prevMerged.preBalance
+                    : 0n;
+                const curProfit =
+                  cur.status === "success" && cur.postBalance > cur.preBalance
+                    ? cur.postBalance - cur.preBalance
+                    : 0n;
+                if (cur.status === "success" && curProfit > prevProfit) {
+                  merged = {
+                    ...cur,
+                    seedStatus: prevMerged.seedStatus,
+                    trialsRun: prevMerged.trialsRun + cur.trialsRun,
+                  };
+                } else {
+                  merged = {
+                    ...prevMerged,
+                    trialsRun: prevMerged.trialsRun + cur.trialsRun,
+                  };
+                }
+              }
+            }
+            if (observerAnomaly || !merged) {
+              this.r3aShadowMissCycles++;
+              continue;
+            }
+
+            frameHits++;
+            this.r3aShadowHitCycles++;
+
+            const localGrossProfit =
+              merged.status === "success" && merged.postBalance > merged.preBalance
+                ? merged.postBalance - merged.preBalance
+                : 0n;
+            const localSuccess = merged.status === "success" && localGrossProfit > 0n;
+
+            let diff: string | undefined;
+            if (exp.success !== localSuccess) {
+              diff = `success remote=${exp.success} local=${localSuccess} (remoteProfit=${exp.grossProfit} localProfit=${localGrossProfit} status=${merged.status})`;
+            } else if (exp.grossProfit !== localGrossProfit) {
+              diff = `grossProfit remote=${exp.grossProfit} local=${localGrossProfit}`;
+            } else if (localSuccess && BigInt(exp.amountHex) !== merged.bestAmount) {
+              diff = `bestAmount remote=${BigInt(exp.amountHex)} local=${merged.bestAmount}`;
+            } else if (
+              exp.preProfitTokenBalance !== undefined &&
+              merged.status === "success" &&
+              exp.preProfitTokenBalance !== merged.preBalance
+            ) {
+              diff = `preProfitTokenBalance remote=${exp.preProfitTokenBalance} local=${merged.preBalance}`;
+            } else if (exp.trialsRun !== undefined && exp.trialsRun !== merged.trialsRun) {
+              diff = `trialsRun remote=${exp.trialsRun} local=${merged.trialsRun}`;
+            } else if (
+              exp.fineProbes !== undefined &&
+              (exp.fineProbes.length !== merged.fineProbes.length ||
+                exp.fineProbes.some((p, k) => p !== merged!.fineProbes[k]))
+            ) {
+              diff = `fineProbes remote=[${exp.fineProbes.join(",")}] local=[${merged.fineProbes.join(",")}]`;
+            }
+
+            if (diff) {
+              this.r3aShadowMismatchedTrials++;
+              this.r3aShadowLastMismatch = {
+                parentHash,
+                cycleId: exp.cycleId,
+                amountHex: exp.amountHex,
+                detail: diff,
+              };
+              this.onLog?.(
+                `[searcher/r3a-shadow-mismatch] block=${input.header.number} parent=${parentHash} cycle=${exp.cycleId} amount=${exp.amountHex} ${diff}`,
+              );
+            } else {
+              this.r3aShadowMatchedTrials++;
+            }
+          }
+          if (frameHits > 0) {
+            this.r3aShadowFramesCompared++;
+          }
+          return;
+        }
+
         const res = await this.runR3aLocalBatch({
           header: input.header,
           targetEnv: input.targetEnv,
           ...(input.requiredCodeBundleIds ? { requiredCodeBundleIds: input.requiredCodeBundleIds } : {}),
           ...(input.stateOverrides ? { stateOverrides: input.stateOverrides } : {}),
           ...(input.extraStateDiffOverrides ? { extraStateDiffOverrides: input.extraStateDiffOverrides } : {}),
-          cycles: input.cycles,
+          cycles: input.cycles!,
           deadlineAtMs: Date.now() + 250,
           learnOnMiss: this.enableBackgroundLearner,
           allowSetBlock: false,

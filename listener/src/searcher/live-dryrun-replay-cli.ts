@@ -83,6 +83,7 @@ export type {
   StateStreamShadowBlockSummary,
 };
 import type { ProductionRuntime } from "./production-runtime.js";
+import { computeLossless2PoolCore, type TwoPoolCoreEdgeLike } from "./detector/lossless-2pool-core.js";
 import {
   collectAndValidateReplayOverrides,
   negotiateReleaseCliArgs,
@@ -669,8 +670,171 @@ export function resolveDualColumnOrderflowVerdict(input: {
   }
 }
 
+export type ReplayEnumerationFunnelStage =
+  | "NOT_IN_FULL_PRICE_TABLE"
+  | "PRUNED_BY_LOSSLESS_2POOL_CORE"
+  | "PRUNED_BY_ENUMERATION_FRONTIER"
+  | "IN_ENUMERATION_FRONTIER";
+
+export interface ReplayThreeLayerFunnelEdgeLike extends TwoPoolCoreEdgeLike {
+  readonly quoted?: boolean;
+}
+
+export interface ReplayThreeLayerFunnelAttribution {
+  readonly inFullPriceTable: boolean;
+  readonly inLossless2PoolCore: boolean;
+  readonly inEnumerationFrontier: boolean;
+  readonly funnelStage: ReplayEnumerationFunnelStage;
+  readonly totalLegs: number;
+  readonly quotedLegs: number;
+  readonly coreLegs: number;
+  readonly frontierLegs: number;
+}
+
+const FUNNEL_WETH_ADDR = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+const FUNNEL_ZERO_ADDR = "0x0000000000000000000000000000000000000000";
+const FUNNEL_ETH_SENTINEL = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+function normalizeFunnelAsset(token: string | undefined): string {
+  const low = (token ?? "").toLowerCase();
+  if (low === FUNNEL_ZERO_ADDR || low === FUNNEL_ETH_SENTINEL) return FUNNEL_WETH_ADDR;
+  return low;
+}
+
+/**
+ * 3-Layer C3 Enumeration Funnel Attribution:
+ *   1. `inFullPriceTable`: every target leg exists and is quoted in the full price/valuation table.
+ *   2. `inLossless2PoolCore`: `inFullPriceTable` AND every target leg survives `computeLossless2PoolCore`.
+ *   3. `inEnumerationFrontier`: `inLossless2PoolCore` AND every target leg enters the active enumeration frontier.
+ */
+export function attributeReplayThreeLayerFunnel(input: {
+  readonly priceTableEdges: readonly ReplayThreeLayerFunnelEdgeLike[];
+  readonly targetEdgeIds: readonly string[];
+  readonly frontierEdgeIds?: Iterable<string>;
+  readonly allowRepeatedPools?: boolean;
+}): ReplayThreeLayerFunnelAttribution {
+  const totalLegs = input.targetEdgeIds.length;
+  if (totalLegs === 0) {
+    return Object.freeze({
+      inFullPriceTable: false,
+      inLossless2PoolCore: false,
+      inEnumerationFrontier: false,
+      funnelStage: "NOT_IN_FULL_PRICE_TABLE" as const,
+      totalLegs: 0,
+      quotedLegs: 0,
+      coreLegs: 0,
+      frontierLegs: 0,
+    });
+  }
+  const quotedEdges = input.priceTableEdges.filter((e) => e.quoted !== false);
+  const quotedSet = new Set<string>(quotedEdges.map((e) => e.id));
+  const core = computeLossless2PoolCore(quotedEdges, {
+    allowRepeatedPools: input.allowRepeatedPools ?? false,
+  });
+  const explicitFrontier = input.frontierEdgeIds ? new Set<string>(input.frontierEdgeIds) : null;
+
+  let quotedLegs = 0;
+  let coreLegs = 0;
+  let frontierLegs = 0;
+  for (const id of input.targetEdgeIds) {
+    if (quotedSet.has(id)) quotedLegs++;
+    if (core.keptEdgeIds.has(id)) {
+      coreLegs++;
+      if (!explicitFrontier || explicitFrontier.has(id)) {
+        frontierLegs++;
+      }
+    }
+  }
+
+  const inFullPriceTable = quotedLegs === totalLegs;
+  const inLossless2PoolCore = inFullPriceTable && coreLegs === totalLegs;
+  const inEnumerationFrontier = inLossless2PoolCore && frontierLegs === totalLegs;
+  const funnelStage: ReplayEnumerationFunnelStage = !inFullPriceTable
+    ? "NOT_IN_FULL_PRICE_TABLE"
+    : !inLossless2PoolCore
+      ? "PRUNED_BY_LOSSLESS_2POOL_CORE"
+      : !inEnumerationFrontier
+        ? "PRUNED_BY_ENUMERATION_FRONTIER"
+        : "IN_ENUMERATION_FRONTIER";
+
+  return Object.freeze({
+    inFullPriceTable,
+    inLossless2PoolCore,
+    inEnumerationFrontier,
+    funnelStage,
+    totalLegs,
+    quotedLegs,
+    coreLegs,
+    frontierLegs,
+  });
+}
+
+export function attributeCompetitorRecordFunnel(input: {
+  readonly rec: CompetitorTriageRecord;
+  readonly coreVerdict: CompetitorCoreVerdict;
+  readonly replayExecuted: boolean;
+}): ReplayThreeLayerFunnelAttribution {
+  const { rec, coreVerdict, replayExecuted } = input;
+  const covLegs = rec.coverage?.legs.filter((l) => l.status !== "FUNDING_CALL") ?? [];
+  const totalLegs = covLegs.length > 0 ? covLegs.length : rec.legs.length;
+  if (totalLegs === 0 || !rec.coverage) {
+    return Object.freeze({
+      inFullPriceTable: false,
+      inLossless2PoolCore: false,
+      inEnumerationFrontier: false,
+      funnelStage: "NOT_IN_FULL_PRICE_TABLE" as const,
+      totalLegs,
+      quotedLegs: 0,
+      coreLegs: 0,
+      frontierLegs: 0,
+    });
+  }
+
+  const selectorsByPool = new Map<string, Set<string>>();
+  for (const l of covLegs) {
+    const pk = (l.poolId ? `${l.pool}:${l.poolId}` : l.pool).toLowerCase();
+    let s = selectorsByPool.get(pk);
+    if (!s) selectorsByPool.set(pk, (s = new Set()));
+    s.add(l.selector.toLowerCase());
+  }
+
+  const legEdges: ReplayThreeLayerFunnelEdgeLike[] = [];
+  const targetIds: string[] = [];
+  for (let i = 0; i < covLegs.length; i++) {
+    const l = covLegs[i]!;
+    const id = `leg:${i}`;
+    targetIds.push(id);
+    const pk = (l.poolId ? `${l.pool}:${l.poolId}` : l.pool).toLowerCase();
+    const distinctSelectorsOnPool = (selectorsByPool.get(pk)?.size ?? 0) >= 2;
+    const resourceKey = distinctSelectorsOnPool ? `${pk}#${l.selector.toLowerCase()}` : pk;
+    const quoted =
+      l.status === "ADAPTED_QUOTED" &&
+      coreVerdict !== "GAP_UNQUOTED_EDGE" &&
+      coreVerdict !== "GAP_UNADAPTED_SELECTOR" &&
+      coreVerdict !== "GAP_UNDISCOVERED_EDGE";
+    const tokenIn = normalizeFunnelAsset(l.tokenIn);
+    const tokenOut = normalizeFunnelAsset(l.tokenOut);
+    legEdges.push({
+      id,
+      tokenIn: tokenIn || `unknown_in_${i}`,
+      tokenOut: tokenOut || `unknown_out_${i}`,
+      resources: [resourceKey],
+      quoted,
+    });
+  }
+
+  const frontierRejected =
+    replayExecuted && (coreVerdict === "GAP_ENUM_OR_SOLVER" || coreVerdict === "NO_IMPACTED_POOLS");
+  return attributeReplayThreeLayerFunnel({
+    priceTableEdges: legEdges,
+    targetEdgeIds: targetIds,
+    ...(frontierRejected ? { frontierEdgeIds: [] } : {}),
+  });
+}
+
 export interface CompetitorGapDetail extends CompetitorTriageRecord {
   readonly coreVerdict: CompetitorCoreVerdict;
+  readonly funnelAttribution?: ReplayThreeLayerFunnelAttribution | null;
   readonly dualColumnVerdict: DualColumnOrderflowVerdict;
   readonly orderflowVisibility: ReplayOrderflowVisibilitySummary | null;
   readonly liveLaneStatus: LiveLaneStatus;
@@ -745,6 +909,7 @@ export interface ShadowCompetitorGapDetail {
   readonly coverage: CompetitorTriageRecord["coverage"];
   readonly signedOrderLegs?: CompetitorTriageRecord["signedOrderLegs"];
   readonly coreVerdict: CompetitorCoreVerdict | null;
+  readonly funnelAttribution?: ReplayThreeLayerFunnelAttribution | null;
   readonly liveLaneStatus: LiveLaneStatus | null;
   readonly readyStatus: TxReadyResolutionStatus | null;
   readonly readyWindow: { readonly fromBlock: number; readonly toBlock: number } | null;
@@ -3883,6 +4048,15 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
             ? (BigInt(rec.priorityFeeCostWei) + BigInt(rec.coinbaseInternalBribeWei)).toString()
             : null);
 
+        const funnelAttribution =
+          rec && coreVerdict
+            ? attributeCompetitorRecordFunnel({
+                rec,
+                coreVerdict,
+                replayExecuted: rep !== undefined,
+              })
+            : null;
+
         const detail: ShadowCompetitorGapDetail = Object.freeze({
           shadowVictimTxHash: grp.victimTxHash,
           victimTxHash: grp.victimTxHash,
@@ -3943,6 +4117,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           coverage: rec?.coverage ?? null,
           signedOrderLegs: rec?.signedOrderLegs ?? [],
           coreVerdict,
+          funnelAttribution,
           liveLaneStatus,
           readyStatus: resolvedReady?.status ?? null,
           readyWindow: resolvedReady?.pkg
@@ -3984,6 +4159,15 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         }));
 
       const { topStaticGaps, topUncapturedNonSwapCalls } = summarizeStaticGapBuckets(winnerVerdictRecords);
+      const shadowFunnelStageCounts = new Map<string, number>();
+      for (const d of shadowDetails) {
+        if (d.funnelAttribution) {
+          shadowFunnelStageCounts.set(
+            d.funnelAttribution.funnelStage,
+            (shadowFunnelStageCounts.get(d.funnelAttribution.funnelStage) ?? 0) + 1,
+          );
+        }
+      }
 
       const summary = {
         schema: "competitor-gap-summary/v1",
@@ -4042,6 +4226,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         readyPool: summarizeReadyPoolEntries(),
         readyStatusCounts: Object.fromEntries([...readyStatusCounts.entries()].sort()),
         verdictCounts: Object.fromEntries([...verdictCounts.entries()].sort()),
+        funnelStageCounts: Object.fromEntries([...shadowFunnelStageCounts.entries()].sort()),
         dualColumnVerdictCounts: Object.fromEntries([...dualColumnVerdictCounts.entries()].sort()),
         orderflowVisibilityCounts: Object.fromEntries([...orderflowVisibilityCounts.entries()].sort()),
         liveLaneCounts: Object.fromEntries([...laneCounts.entries()].sort()),
@@ -4528,9 +4713,15 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       );
 
       const liveLaneStatus = liveLaneForRecord(rec, null);
+      const funnelAttribution = attributeCompetitorRecordFunnel({
+        rec,
+        coreVerdict,
+        replayExecuted: rep !== undefined,
+      });
       const detail: CompetitorGapDetail = Object.freeze({
         ...rec,
         coreVerdict,
+        funnelAttribution,
         dualColumnVerdict,
         orderflowVisibility,
         liveLaneStatus,
@@ -4560,6 +4751,15 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
     }
 
     const { topStaticGaps, topUncapturedNonSwapCalls } = summarizeStaticGapBuckets(verdictRecords);
+    const txFunnelStageCounts = new Map<string, number>();
+    for (const d of details) {
+      if (d.funnelAttribution) {
+        txFunnelStageCounts.set(
+          d.funnelAttribution.funnelStage,
+          (txFunnelStageCounts.get(d.funnelAttribution.funnelStage) ?? 0) + 1,
+        );
+      }
+    }
 
     const summary = {
       schema: "competitor-gap-summary/v1",
@@ -4578,6 +4778,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       readyPool: summarizeReadyPoolEntries(),
       readyStatusCounts: Object.fromEntries([...readyStatusCounts.entries()].sort()),
       verdictCounts: Object.fromEntries([...verdictCounts.entries()].sort()),
+      funnelStageCounts: Object.fromEntries([...txFunnelStageCounts.entries()].sort()),
       dualColumnVerdictCounts: Object.fromEntries([...dualColumnVerdictCounts.entries()].sort()),
       orderflowVisibilityCounts: Object.fromEntries([...orderflowVisibilityCounts.entries()].sort()),
       liveLaneCounts: Object.fromEntries([...laneCounts.entries()].sort()),

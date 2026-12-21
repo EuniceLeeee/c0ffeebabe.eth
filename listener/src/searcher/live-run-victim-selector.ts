@@ -48,7 +48,7 @@ import {
   type StateStreamShadowClue,
 } from "./orderflow/orderflow-evidence.js";
 import {
-  DEFAULT_STATE_STREAM_FRAMES_MAX_BYTES,
+  DEFAULT_STATE_STREAM_FRAMES_READ_MAX_BYTES,
   parseRecordedLiveStateStreamFramesJsonl,
   type HistoricalStateStreamReplayBundle,
   type ParsedRecordedLiveStateStreamFrames,
@@ -751,7 +751,7 @@ export function readStateStreamReplayBundlesFromFile(
   },
 ): LoadedLiveRunStateStreamFrames {
   const resolved = resolve(filePath);
-  const maxBytes = opts?.maxBytes ?? DEFAULT_STATE_STREAM_FRAMES_MAX_BYTES;
+  const maxBytes = opts?.maxBytes ?? DEFAULT_STATE_STREAM_FRAMES_READ_MAX_BYTES;
   const loaded = readBoundedRegularUtf8File(resolved, maxBytes);
   if (!loaded.available) return emptyLoadedStateStreamFrames(null, resolved);
   const parsed = parseRecordedLiveStateStreamFramesJsonl(loaded.content, {
@@ -784,7 +784,7 @@ export function readStateStreamReplayBundlesForRun(
     readonly maxBytes?: number;
   },
 ): LoadedLiveRunStateStreamFrames {
-  const maxBytes = opts?.maxBytes ?? DEFAULT_STATE_STREAM_FRAMES_MAX_BYTES;
+  const maxBytes = opts?.maxBytes ?? DEFAULT_STATE_STREAM_FRAMES_READ_MAX_BYTES;
   const fullPath = join(runInfo.runDir, LIVE_RUN_STATE_STREAM_FRAMES_FILE);
   let loaded: { readonly available: boolean; readonly content: string; readonly truncated: boolean };
 

@@ -20,6 +20,7 @@ import {
   DEFAULT_STATE_STREAM_FRAMES_MAX_PER_BLOCK,
   DEFAULT_STATE_STREAM_MAX_PROBE_EDGES,
   DEFAULT_STATE_STREAM_SLOT_CUTOFF_GRACE_MS,
+  DEFAULT_STATE_STREAM_SUBMITTED_FRAMES_MAX_BYTES,
   LatestWinsStateStreamRunner,
   LIVE_STATE_STREAM_FRAMES_SCHEMA,
   LiveStateStreamFrameRecorder,
@@ -30,11 +31,18 @@ import {
 export {
   DEFAULT_STATE_STREAM_FRAMES_MAX_BYTES,
   DEFAULT_STATE_STREAM_FRAMES_MAX_PER_BLOCK,
+  DEFAULT_STATE_STREAM_SUBMITTED_FRAMES_MAX_BYTES,
   LIVE_STATE_STREAM_FRAMES_SCHEMA,
   LiveStateStreamFrameRecorder,
   type LiveStateStreamFrameRecorderMetrics,
   type StateStreamFrameRecorderPolicy,
 };
+
+/** Combined read ceiling covering the 32 MiB sampled pool + 64 MiB submitted pool + 4 MiB policy/mark headroom. */
+export const DEFAULT_STATE_STREAM_FRAMES_READ_MAX_BYTES =
+  DEFAULT_STATE_STREAM_FRAMES_MAX_BYTES +
+  DEFAULT_STATE_STREAM_SUBMITTED_FRAMES_MAX_BYTES +
+  4 * 1024 * 1024;
 import {
   BuilderBundleExecutor,
   resolveStreamBuilderEndpoints,
@@ -65,6 +73,8 @@ export interface HistoricalStateStreamFrameInput {
   readonly stateDiff?: SanitizedStateDiffOverrides | Record<string, unknown>;
   readonly stateDiffDigest?: string;
   readonly venueInputDigests?: Readonly<Record<string, string>>;
+  readonly submitted?: boolean;
+  readonly submissionIds?: readonly string[];
   /** Optional simulated evaluation clock delta (ms) applied before wave dispatch check. */
   readonly simulatedEvalAdvanceMs?: number;
   /** Optional wait before enqueueing next frame (if <= 0, coalesces back-to-back into Latest-Wins). */
@@ -414,15 +424,57 @@ export function parseRecordedLiveStateStreamFramesJsonl(
 ): ParsedRecordedLiveStateStreamFrames {
   const lines = raw.split(/\r?\n/);
   const policiesByStream = new Map<string, StateStreamRecordedReplayPolicy>();
+  interface MutableFrameEntry {
+    baseFrame: HistoricalStateStreamFrameInput;
+    submitted: boolean;
+    readonly submissionIds: Set<string>;
+  }
   interface RawBucket {
     readonly targetBlock: number;
     readonly parentBlock: number;
     readonly parentBlockHash: string;
     readonly parentTimestampSec?: number;
     readonly streamName: string;
-    readonly frames: HistoricalStateStreamFrameInput[];
+    readonly framesBySeq: Map<number, MutableFrameEntry>;
+    readonly pendingMarksBySeq: Map<number, Set<string>>;
     maxReceivedAtMs: number;
   }
+  const collectSubmissionIds = (target: Set<string>, ...sources: unknown[]): void => {
+    for (const src of sources) {
+      if (typeof src === "string" && src.trim()) {
+        target.add(src.trim());
+      } else if (Array.isArray(src)) {
+        for (const item of src) {
+          if (typeof item === "string" && item.trim()) target.add(item.trim());
+        }
+      }
+    }
+  };
+  const getOrCreateBucket = (
+    targetBlock: number,
+    parentBlock: number,
+    hashLower: string,
+    streamName: string,
+    parentTimestampSec: number | undefined,
+    initialReceivedAtMs: number,
+  ): RawBucket => {
+    const bucketKey = `${targetBlock}|${streamName}|${hashLower}`;
+    let bucket = buckets.get(bucketKey);
+    if (!bucket) {
+      bucket = {
+        targetBlock,
+        parentBlock,
+        parentBlockHash: hashLower,
+        ...(parentTimestampSec !== undefined ? { parentTimestampSec } : {}),
+        streamName,
+        framesBySeq: new Map(),
+        pendingMarksBySeq: new Map(),
+        maxReceivedAtMs: initialReceivedAtMs,
+      };
+      buckets.set(bucketKey, bucket);
+    }
+    return bucket;
+  };
   const buckets = new Map<string, RawBucket>();
   const streamsSeen = new Set<string>();
   let totalLines = 0;
@@ -455,6 +507,57 @@ export function parseRecordedLiveStateStreamFramesJsonl(
       } else {
         malformedLines++;
       }
+      continue;
+    }
+
+    if (obj.type === "frame_submitted_mark") {
+      const targetBlock = obj.targetBlock;
+      const parentBlock = obj.parentBlock;
+      const parentBlockHash = obj.parentBlockHash;
+      const seq = obj.seq;
+      if (
+        typeof targetBlock !== "number" ||
+        !Number.isSafeInteger(targetBlock) ||
+        targetBlock < 1 ||
+        typeof parentBlock !== "number" ||
+        parentBlock !== targetBlock - 1 ||
+        typeof parentBlockHash !== "string" ||
+        !/^0x[0-9a-fA-F]{64}$/.test(parentBlockHash) ||
+        typeof seq !== "number" ||
+        !Number.isSafeInteger(seq)
+      ) {
+        malformedLines++;
+        continue;
+      }
+      if (opts?.targetBlocks && !opts.targetBlocks.has(targetBlock)) {
+        skippedOutOfFilter++;
+        continue;
+      }
+      if (opts?.fromBlock !== undefined && targetBlock < opts.fromBlock) {
+        skippedOutOfFilter++;
+        continue;
+      }
+      if (opts?.toBlock !== undefined && targetBlock > opts.toBlock) {
+        skippedOutOfFilter++;
+        continue;
+      }
+      const streamName =
+        (typeof obj.streamName === "string" && obj.streamName.trim()) || "bombora";
+      const hashLower = parentBlockHash.toLowerCase();
+      const bucket = getOrCreateBucket(targetBlock, parentBlock, hashLower, streamName, undefined, -Infinity);
+      const existingEntry = bucket.framesBySeq.get(seq);
+      if (existingEntry) {
+        existingEntry.submitted = true;
+        collectSubmissionIds(existingEntry.submissionIds, obj.submissionId, obj.submissionIds);
+      } else {
+        let pendingIds = bucket.pendingMarksBySeq.get(seq);
+        if (!pendingIds) {
+          pendingIds = new Set();
+          bucket.pendingMarksBySeq.set(seq, pendingIds);
+        }
+        collectSubmissionIds(pendingIds, obj.submissionId, obj.submissionIds);
+      }
+      streamsSeen.add(streamName);
       continue;
     }
 
@@ -503,38 +606,58 @@ export function parseRecordedLiveStateStreamFramesJsonl(
       (typeof frameObj.streamName === "string" && frameObj.streamName.trim()) ||
       "bombora";
     const hashLower = parentBlockHash.toLowerCase();
-    const bucketKey = `${targetBlock}|${streamName}|${hashLower}`;
-    let bucket = buckets.get(bucketKey);
-    if (!bucket) {
-      bucket = {
-        targetBlock,
-        parentBlock,
-        parentBlockHash: hashLower,
-        ...(typeof obj.parentTimestampSec === "number" && Number.isSafeInteger(obj.parentTimestampSec)
-          ? { parentTimestampSec: obj.parentTimestampSec }
-          : {}),
-        streamName,
-        frames: [],
-        maxReceivedAtMs: receivedAtMs,
-      };
-      buckets.set(bucketKey, bucket);
+    const parentTs =
+      typeof obj.parentTimestampSec === "number" && Number.isSafeInteger(obj.parentTimestampSec)
+        ? obj.parentTimestampSec
+        : undefined;
+    const bucket = getOrCreateBucket(targetBlock, parentBlock, hashLower, streamName, parentTs, receivedAtMs);
+    const isSubmitted = obj.submitted === true || frameObj.submitted === true;
+    const existingEntry = bucket.framesBySeq.get(seq);
+    if (existingEntry) {
+      if (isSubmitted) existingEntry.submitted = true;
+      collectSubmissionIds(
+        existingEntry.submissionIds,
+        obj.submissionId,
+        obj.submissionIds,
+        frameObj.submissionId,
+        frameObj.submissionIds,
+      );
+    } else {
+      const submissionIds = new Set<string>();
+      collectSubmissionIds(
+        submissionIds,
+        obj.submissionId,
+        obj.submissionIds,
+        frameObj.submissionId,
+        frameObj.submissionIds,
+      );
+      const pendingMarkIds = bucket.pendingMarksBySeq.get(seq);
+      if (pendingMarkIds) {
+        for (const id of pendingMarkIds) submissionIds.add(id);
+        bucket.pendingMarksBySeq.delete(seq);
+      }
+      bucket.framesBySeq.set(seq, {
+        baseFrame: frameObj as unknown as HistoricalStateStreamFrameInput,
+        submitted: isSubmitted || pendingMarkIds !== undefined,
+        submissionIds,
+      });
+      parsedFrames++;
     }
-    bucket.frames.push(frameObj as unknown as HistoricalStateStreamFrameInput);
     if (receivedAtMs > bucket.maxReceivedAtMs) bucket.maxReceivedAtMs = receivedAtMs;
     streamsSeen.add(streamName);
-    parsedFrames++;
   }
 
   // If a reorg produced two parentBlockHashes for the same (targetBlock, streamName),
   // pick the bucket with the latest receivedAtMs (tie-break by frame count).
   const canonicalByBlockStream = new Map<string, RawBucket>();
   for (const bucket of buckets.values()) {
+    if (bucket.framesBySeq.size === 0) continue;
     const key = `${bucket.targetBlock}|${bucket.streamName}`;
     const existing = canonicalByBlockStream.get(key);
     if (
       !existing ||
       bucket.maxReceivedAtMs > existing.maxReceivedAtMs ||
-      (bucket.maxReceivedAtMs === existing.maxReceivedAtMs && bucket.frames.length > existing.frames.length)
+      (bucket.maxReceivedAtMs === existing.maxReceivedAtMs && bucket.framesBySeq.size > existing.framesBySeq.size)
     ) {
       canonicalByBlockStream.set(key, bucket);
     }
@@ -548,9 +671,39 @@ export function parseRecordedLiveStateStreamFramesJsonl(
   const bundles: HistoricalStateStreamReplayBundle[] = [...canonicalByBlockStream.values()]
     .sort((a, b) => a.targetBlock - b.targetBlock || a.streamName.localeCompare(b.streamName))
     .map((bucket) => {
-      const sortedFrames = [...bucket.frames]
-        .sort((a, b) => a.receivedAtMs - b.receivedAtMs || a.seq - b.seq)
-        .slice(0, maxPerBundle);
+      const materialized: HistoricalStateStreamFrameInput[] = [];
+      for (const entry of bucket.framesBySeq.values()) {
+        const ids = [...entry.submissionIds];
+        if (entry.submitted || ids.length > 0) {
+          materialized.push(
+            Object.freeze({
+              ...entry.baseFrame,
+              ...(entry.submitted ? { submitted: true } : {}),
+              ...(ids.length > 0 ? { submissionIds: Object.freeze(ids) } : {}),
+            }),
+          );
+        } else {
+          materialized.push(entry.baseFrame);
+        }
+      }
+      const chronological = materialized.sort(
+        (a, b) => a.receivedAtMs - b.receivedAtMs || a.seq - b.seq,
+      );
+      let retainedFrames: HistoricalStateStreamFrameInput[];
+      if (!Number.isFinite(maxPerBundle) || chronological.length <= maxPerBundle) {
+        retainedFrames = chronological;
+      } else {
+        const submittedFrames = chronological.filter((f) => f.submitted === true);
+        if (submittedFrames.length >= maxPerBundle) {
+          retainedFrames = submittedFrames.slice(0, maxPerBundle);
+        } else {
+          const remaining = maxPerBundle - submittedFrames.length;
+          const nonSubmitted = chronological.filter((f) => f.submitted !== true).slice(0, remaining);
+          retainedFrames = [...submittedFrames, ...nonSubmitted].sort(
+            (a, b) => a.receivedAtMs - b.receivedAtMs || a.seq - b.seq,
+          );
+        }
+      }
       const policy = policiesByStream.get(bucket.streamName);
       return Object.freeze({
         schema: "state-stream-replay-bundle/v1" as const,
@@ -559,7 +712,7 @@ export function parseRecordedLiveStateStreamFramesJsonl(
         ...(bucket.parentTimestampSec !== undefined ? { parentTimestampSec: bucket.parentTimestampSec } : {}),
         streamName: bucket.streamName,
         ...(policy ? { policy } : {}),
-        frames: Object.freeze(sortedFrames),
+        frames: Object.freeze(retainedFrames),
       });
     });
 

@@ -358,6 +358,7 @@ export declare const PRODUCTION_STARTUP_PIPELINE_SETTINGS: Readonly<
   Record<string, string> & {
     readonly SEARCHER_STATE_STREAM_R2_LOCAL: "on";
     readonly SEARCHER_STATE_STREAM_R3A_LOCAL: "shadow";
+    readonly SEARCHER_MULTI_CYCLE_PACKING: "on";
   }
 >;
 

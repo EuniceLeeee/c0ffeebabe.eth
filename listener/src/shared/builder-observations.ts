@@ -212,6 +212,8 @@ export async function observedBuilderRequest(input: {
   readonly targetBlock?: number;
   readonly bundleHash?: string;
   readonly submissionId?: string;
+  readonly cancelReason?: string;
+  readonly replacementUuid?: string;
   readonly headers?: () => Promise<Record<string, string>>;
   readonly beforeSend?: () => void;
   readonly evidence?: BuilderEvidenceSink;
@@ -238,6 +240,8 @@ export async function observedBuilderRequest(input: {
     endpoint_id: input.endpointId ?? input.builder,
     tx_hash: input.txHash, target_block: input.targetBlock ?? null,
     bundle_hash: input.bundleHash ?? null, request_started_at_ms: Date.now(),
+    ...(input.cancelReason !== undefined ? { cancel_reason: input.cancelReason } : {}),
+    ...(input.replacementUuid !== undefined ? { replacement_uuid: input.replacementUuid } : {}),
     request_started_at_monotonic_ms: started, monotonic_time_origin_ms: performance.timeOrigin,
   };
   input.evidence?.({ ...base, phase: "started" });

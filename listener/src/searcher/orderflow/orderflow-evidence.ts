@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { parseRecordedLiveStateStreamFramesJsonl } from "../backrun/state-stream-historical-replay.js";
 import {
   loadVerifiedTouchBindingsTableSync,
   type LoadedTouchBindingsTable,
@@ -736,9 +738,24 @@ export function evaluateSingleTxReplayOrderflowEvidence(input: {
 // Shared State-Stream Shadow Record Codec & Coherent Best-Wave Summarizer
 // ---------------------------------------------------------------------------
 
+export interface StateStreamShadowBuilderResult {
+  readonly builder: string;
+  readonly accepted: boolean;
+  readonly receiptStatus?: string;
+  readonly bundleHash?: string;
+  readonly sendStartedAtMs?: number;
+  readonly responseAtMs?: number;
+  readonly error?: string;
+}
+
 export interface StateStreamShadowClue {
   readonly targetBlock: number;
   readonly signalId: string;
+  readonly submissionId: string | null;
+  readonly arbTxHash: string | null;
+  readonly replacementUuid: string | null;
+  readonly wireReplacementUuid: string | null;
+  readonly builderResults: readonly StateStreamShadowBuilderResult[];
   readonly streamName: string | null;
   readonly snapshotSeq: number | null;
   readonly wave: number | null;
@@ -829,10 +846,60 @@ export function parseStateStreamShadowJsonl(raw: string): ParsedStateStreamShado
       const edgeIds = Array.isArray(obj.edgeIds)
         ? obj.edgeIds.filter((e): e is string => typeof e === "string")
         : [];
+      const submissionId =
+        typeof obj.submissionId === "string" && obj.submissionId.trim()
+          ? obj.submissionId.trim()
+          : typeof obj.submission_id === "string" && obj.submission_id.trim()
+            ? obj.submission_id.trim()
+            : null;
+      const arbTxHash =
+        typeof obj.arbTxHash === "string" && obj.arbTxHash.trim()
+          ? obj.arbTxHash.trim()
+          : typeof obj.backrunTxHash === "string" && obj.backrunTxHash.trim()
+            ? obj.backrunTxHash.trim()
+            : null;
+      const replacementUuid =
+        typeof obj.replacementUuid === "string" && obj.replacementUuid.trim()
+          ? obj.replacementUuid.trim()
+          : null;
+      const wireReplacementUuid =
+        typeof obj.wireReplacementUuid === "string" && obj.wireReplacementUuid.trim()
+          ? obj.wireReplacementUuid.trim()
+          : null;
+      const builderResults: StateStreamShadowBuilderResult[] = [];
+      if (Array.isArray(obj.builderResults)) {
+        for (const item of obj.builderResults) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+          const rec = item as Record<string, unknown>;
+          if (typeof rec.builder !== "string" || !rec.builder.trim() || typeof rec.accepted !== "boolean") {
+            continue;
+          }
+          const sendStartedAtMs = parseOptionalTimestampMs(rec.sendStartedAtMs);
+          const responseAtMs = parseOptionalTimestampMs(rec.responseAtMs);
+          builderResults.push(
+            Object.freeze({
+              builder: rec.builder.trim(),
+              accepted: rec.accepted,
+              ...(typeof rec.receiptStatus === "string" && rec.receiptStatus
+                ? { receiptStatus: rec.receiptStatus }
+                : {}),
+              ...(typeof rec.bundleHash === "string" && rec.bundleHash ? { bundleHash: rec.bundleHash } : {}),
+              ...(sendStartedAtMs !== null ? { sendStartedAtMs } : {}),
+              ...(responseAtMs !== null ? { responseAtMs } : {}),
+              ...(typeof rec.error === "string" && rec.error ? { error: rec.error } : {}),
+            }),
+          );
+        }
+      }
       out.push(
         Object.freeze({
           targetBlock,
           signalId,
+          submissionId,
+          arbTxHash,
+          replacementUuid,
+          wireReplacementUuid,
+          builderResults: Object.freeze(builderResults),
           streamName: typeof obj.streamName === "string" ? obj.streamName : null,
           snapshotSeq: parseOptionalInt(obj.snapshotSeq),
           wave: parseOptionalInt(obj.wave),
@@ -1114,4 +1181,366 @@ export function buildValidatedReplayAnalysisReport<
     readonly generatedAt: string;
     readonly transactions: readonly TTx[];
   };
+}
+
+// ---------------------------------------------------------------------------
+// Offline Submission & Frame Retention Accounting (Track A — C2)
+// ---------------------------------------------------------------------------
+
+export interface PerBuilderAccountingCounts {
+  readonly sent: number;
+  readonly accepted: number;
+  readonly rejected: number;
+  readonly cancelled: number;
+  readonly uniqueSubmissions: number;
+}
+
+export interface RunSubmissionAndFrameAccountingInput {
+  readonly runDir?: string;
+  readonly shadowJsonl?: string;
+  readonly shadowLogPath?: string;
+  readonly framesJsonl?: string;
+  readonly framesLogPath?: string;
+  readonly builderEvidenceJsonl?: string;
+  readonly builderEvidenceLogPath?: string;
+}
+
+export interface RunSubmissionAndFrameAccountingSummary {
+  readonly uniqueSubmissions: number;
+  readonly dynamicReusedWaves: number;
+  readonly perBuilderCounts: Readonly<Record<string, PerBuilderAccountingCounts>>;
+  readonly cancelledSubmissions: number;
+  readonly submittedStateStreamWaves: number;
+  readonly matchedSubmittedFrames: number;
+  readonly submittedFrameCoveragePct: number;
+  readonly unmatchedSubmissionIds: readonly string[];
+}
+
+function readRegularUtf8IfExists(filePath: string): string {
+  const resolved = resolve(filePath);
+  if (!existsSync(resolved)) return "";
+  const st = lstatSync(resolved);
+  if (!st.isFile()) return "";
+  return readFileSync(resolved, "utf8");
+}
+
+function resolveRawOrPathJsonl(
+  rawOrPath: string | undefined,
+  explicitPath: string | undefined,
+  fallbackPaths: readonly string[],
+): string {
+  if (explicitPath !== undefined && explicitPath.trim()) {
+    return readRegularUtf8IfExists(explicitPath.trim());
+  }
+  if (rawOrPath !== undefined) {
+    const trimmed = rawOrPath.trim();
+    if (
+      trimmed.length > 0 &&
+      !trimmed.startsWith("{") &&
+      !rawOrPath.includes("\n") &&
+      existsSync(trimmed)
+    ) {
+      return readRegularUtf8IfExists(trimmed);
+    }
+    return rawOrPath;
+  }
+  for (const cand of fallbackPaths) {
+    if (existsSync(cand)) {
+      return readRegularUtf8IfExists(cand);
+    }
+  }
+  return "";
+}
+
+function isLocalPreWireDropError(err: string | undefined, sendStartedAtMs: number | undefined): boolean {
+  if (sendStartedAtMs !== undefined) return false;
+  return (
+    err === "superseded_by_newer_revision" ||
+    err === "cancelled_before_dequeue" ||
+    err === "executor_closed"
+  );
+}
+
+/**
+ * Computes offline submission ID tracing, dynamic-0x17 reuse deduplication, per-builder delivery &
+ * cancellation counts, and submitted State-Stream frame retention coverage from raw JSONL texts or
+ * run directory / file paths.
+ */
+export function summarizeRunSubmissionAndFrameAccounting(
+  input: RunSubmissionAndFrameAccountingInput,
+): RunSubmissionAndFrameAccountingSummary {
+  const baseDir = input.runDir ? resolve(input.runDir) : null;
+  const shadowText = resolveRawOrPathJsonl(
+    input.shadowJsonl,
+    input.shadowLogPath,
+    baseDir ? [join(baseDir, "state-stream-shadow.jsonl")] : [],
+  );
+  const framesText = resolveRawOrPathJsonl(
+    input.framesJsonl,
+    input.framesLogPath,
+    baseDir ? [join(baseDir, "state-stream-frames.jsonl")] : [],
+  );
+  const evidenceText = resolveRawOrPathJsonl(
+    input.builderEvidenceJsonl,
+    input.builderEvidenceLogPath,
+    baseDir ? [join(baseDir, "events.jsonl"), join(baseDir, "builder-evidence.jsonl")] : [],
+  );
+
+  const parsedShadow = parseStateStreamShadowJsonl(shadowText);
+  const parsedFrames = parseRecordedLiveStateStreamFramesJsonl(framesText);
+
+  const uniqueSubmissionKeys = new Set<string>();
+  const builderAttempts = new Map<
+    string,
+    Map<string, { accepted: boolean; submissionId: string | null }>
+  >();
+  const builderCancelRequests = new Map<string, Set<string>>();
+  const cancelledSubmissionKeys = new Set<string>();
+
+  const ensureBuilderAttempts = (builder: string) => {
+    const key = builder.toLowerCase();
+    let map = builderAttempts.get(key);
+    if (!map) {
+      map = new Map();
+      builderAttempts.set(key, map);
+    }
+    return map;
+  };
+  const ensureBuilderCancels = (builder: string) => {
+    const key = builder.toLowerCase();
+    let set = builderCancelRequests.get(key);
+    if (!set) {
+      set = new Set();
+      builderCancelRequests.set(key, set);
+    }
+    return set;
+  };
+
+  let dynamicReusedWaves = 0;
+  const submittedWaves: StateStreamShadowClue[] = [];
+
+  for (let idx = 0; idx < parsedShadow.clues.length; idx++) {
+    const clue = parsedShadow.clues[idx]!;
+    const isReused = clue.disposition === "reused_dynamic_in_flight";
+    if (isReused) {
+      dynamicReusedWaves++;
+    }
+    if (clue.submissionId) {
+      uniqueSubmissionKeys.add(clue.submissionId);
+    } else if (
+      !isReused &&
+      (clue.accepted === true ||
+        clue.disposition === "submitted_ack" ||
+        clue.disposition === "dry_run_logged")
+    ) {
+      uniqueSubmissionKeys.add(
+        `legacy:${clue.targetBlock}:${clue.streamName ?? ""}:${clue.revision ?? idx}:${clue.signalId}`,
+      );
+    }
+
+    const isSubmittedStateStreamWave =
+      clue.accepted === true ||
+      clue.disposition === "submitted_ack" ||
+      clue.disposition === "dry_run_logged" ||
+      isReused;
+    if (isSubmittedStateStreamWave) {
+      submittedWaves.push(clue);
+    }
+
+    for (const br of clue.builderResults) {
+      if (!br.accepted && isLocalPreWireDropError(br.error, br.sendStartedAtMs)) {
+        continue;
+      }
+      const attemptKey = clue.submissionId ?? `shadow:${idx}`;
+      const byAttempt = ensureBuilderAttempts(br.builder);
+      const prev = byAttempt.get(attemptKey);
+      byAttempt.set(attemptKey, {
+        accepted: Boolean(prev?.accepted || br.accepted),
+        submissionId: clue.submissionId,
+      });
+    }
+  }
+
+  if (evidenceText.trim()) {
+    interface TrackedBuilderRequest {
+      readonly requestId: string;
+      readonly builder: string;
+      readonly method: string;
+      readonly submissionId: string | null;
+      readonly txHash: string | null;
+      failed: boolean;
+      httpOk: boolean;
+      rpcError: boolean;
+    }
+    const requestsById = new Map<string, TrackedBuilderRequest>();
+    let syntheticReqIdx = 0;
+
+    for (const rawLine of evidenceText.split(/\r?\n/)) {
+      const t = rawLine.trim();
+      if (!t) continue;
+      let obj: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(t);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+        obj = parsed as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      const evType = typeof obj.type === "string" ? obj.type : "";
+      const subId =
+        typeof obj.submission_id === "string" && obj.submission_id.trim()
+          ? obj.submission_id.trim()
+          : typeof obj.submissionId === "string" && obj.submissionId.trim()
+            ? obj.submissionId.trim()
+            : null;
+      if (evType === "submission_transaction" && subId) {
+        uniqueSubmissionKeys.add(subId);
+        continue;
+      }
+      if (evType !== "builder_request") continue;
+      const builder = typeof obj.builder === "string" && obj.builder.trim() ? obj.builder.trim() : "";
+      const method = typeof obj.method === "string" ? obj.method : "";
+      if (!builder || !method) continue;
+      const reqId =
+        typeof obj.request_id === "string" && obj.request_id.trim()
+          ? obj.request_id.trim()
+          : `ev:${syntheticReqIdx++}`;
+      const txHash =
+        typeof obj.tx_hash === "string" && obj.tx_hash.trim() ? obj.tx_hash.trim() : null;
+      let tracked = requestsById.get(reqId);
+      if (!tracked) {
+        tracked = {
+          requestId: reqId,
+          builder,
+          method,
+          submissionId: subId,
+          txHash,
+          failed: false,
+          httpOk: true,
+          rpcError: false,
+        };
+        requestsById.set(reqId, tracked);
+      }
+      const phase = typeof obj.phase === "string" ? obj.phase : "";
+      if (phase === "failed") {
+        tracked.failed = true;
+        tracked.httpOk = false;
+      } else if (phase === "completed") {
+        if (obj.http_ok === false) tracked.httpOk = false;
+        if (typeof obj.response_body === "string" && obj.response_body.trim().startsWith("{")) {
+          try {
+            const bodyJson = JSON.parse(obj.response_body) as { error?: unknown };
+            if (bodyJson.error != null) tracked.rpcError = true;
+          } catch {
+            // Keep http_ok verdict.
+          }
+        }
+      }
+    }
+
+    for (const req of requestsById.values()) {
+      if (req.method === "eth_sendBundle" || req.method === "mev_sendBundle") {
+        if (req.submissionId) uniqueSubmissionKeys.add(req.submissionId);
+        const attemptKey = req.submissionId ?? `req:${req.requestId}`;
+        const byAttempt = ensureBuilderAttempts(req.builder);
+        if (!byAttempt.has(attemptKey)) {
+          const accepted = !req.failed && req.httpOk && !req.rpcError;
+          byAttempt.set(attemptKey, {
+            accepted,
+            submissionId: req.submissionId,
+          });
+        }
+      } else if (req.method === "eth_cancelBundle") {
+        if (!req.failed && req.httpOk && !req.rpcError) {
+          ensureBuilderCancels(req.builder).add(req.requestId);
+          cancelledSubmissionKeys.add(req.submissionId ?? req.txHash ?? req.requestId);
+        }
+      }
+    }
+  }
+
+  let matchedSubmittedFrames = 0;
+  const unmatchedIdsSet = new Set<string>();
+
+  for (const clue of submittedWaves) {
+    const blockBundles = parsedFrames.bundlesByBlock.get(clue.targetBlock) ?? [];
+    const candidateBundles = clue.streamName
+      ? blockBundles.filter((b) => b.streamName === clue.streamName)
+      : blockBundles;
+    let matched = false;
+    for (const bundle of candidateBundles) {
+      for (const frame of bundle.frames) {
+        if (clue.snapshotSeq !== null && frame.seq !== clue.snapshotSeq) continue;
+        const hasFrameIds = Array.isArray(frame.submissionIds) && frame.submissionIds.length > 0;
+        const idMatched =
+          clue.submissionId !== null &&
+          hasFrameIds &&
+          frame.submissionIds!.includes(clue.submissionId);
+        const seqSubmittedMatched =
+          clue.snapshotSeq !== null &&
+          frame.submitted === true &&
+          (clue.submissionId === null || !hasFrameIds);
+        if (idMatched || seqSubmittedMatched) {
+          matched = true;
+          break;
+        }
+      }
+      if (matched) break;
+    }
+    if (matched) {
+      matchedSubmittedFrames++;
+    } else if (clue.submissionId) {
+      unmatchedIdsSet.add(clue.submissionId);
+    }
+  }
+
+  const submittedStateStreamWaves = submittedWaves.length;
+  const submittedFrameCoveragePct =
+    submittedStateStreamWaves === 0
+      ? 100
+      : Math.round((matchedSubmittedFrames / submittedStateStreamWaves) * 10_000) / 100;
+
+  const allBuilders = new Set<string>([
+    ...builderAttempts.keys(),
+    ...builderCancelRequests.keys(),
+  ]);
+  const perBuilderEntries: [string, PerBuilderAccountingCounts][] = [...allBuilders]
+    .sort()
+    .map((builder) => {
+      const attempts = builderAttempts.get(builder);
+      const cancels = builderCancelRequests.get(builder);
+      let sent = 0;
+      let accepted = 0;
+      let rejected = 0;
+      const subIds = new Set<string>();
+      if (attempts) {
+        for (const [key, item] of attempts.entries()) {
+          sent++;
+          if (item.accepted) accepted++;
+          else rejected++;
+          subIds.add(item.submissionId ?? key);
+        }
+      }
+      return [
+        builder,
+        Object.freeze({
+          sent,
+          accepted,
+          rejected,
+          cancelled: cancels?.size ?? 0,
+          uniqueSubmissions: subIds.size,
+        }),
+      ];
+    });
+
+  return Object.freeze({
+    uniqueSubmissions: uniqueSubmissionKeys.size,
+    dynamicReusedWaves,
+    perBuilderCounts: Object.freeze(Object.fromEntries(perBuilderEntries)),
+    cancelledSubmissions: cancelledSubmissionKeys.size,
+    submittedStateStreamWaves,
+    matchedSubmittedFrames,
+    submittedFrameCoveragePct,
+    unmatchedSubmissionIds: Object.freeze([...unmatchedIdsSet]),
+  });
 }

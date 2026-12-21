@@ -67,7 +67,8 @@ export const DEFAULT_STATE_STREAM_SLOT_CUTOFF_GRACE_MS = 1_200;
 export const MAX_STATE_STREAM_SLOT_CUTOFF_GRACE_MS = 12_000;
 export const LIVE_STATE_STREAM_FRAMES_SCHEMA = "state-stream-frames/v1" as const;
 export const DEFAULT_STATE_STREAM_FRAMES_MAX_PER_BLOCK = 12;
-export const DEFAULT_STATE_STREAM_FRAMES_MAX_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_STATE_STREAM_FRAMES_MAX_BYTES = 32 * 1024 * 1024;
+export const DEFAULT_STATE_STREAM_SUBMITTED_FRAMES_MAX_BYTES = 64 * 1024 * 1024;
 export const DEFAULT_STATE_STREAM_FRAMES_MAX_QUEUE = 256;
 const MAINNET_BEACON_GENESIS_TIME_SEC = 1_606_824_023;
 const MAINNET_SLOT_DURATION_SEC = 12;
@@ -88,13 +89,17 @@ export interface StateStreamFrameRecorderPolicy {
 export interface LiveStateStreamFrameRecorderMetrics {
   readonly filePath: string;
   readonly recordedFrames: number;
+  readonly recordedSubmittedFrames: number;
+  readonly recordedSubmittedMarks: number;
   readonly recordedPolicies: number;
   readonly bufferedFutureFrames: number;
   readonly droppedDuplicate: number;
   readonly droppedBlockCap: number;
   readonly droppedByteCap: number;
+  readonly droppedSubmittedByteCap: number;
   readonly droppedQueueFull: number;
   readonly droppedInvalidParent: number;
+  readonly submittedBytesQueuedOrWritten: number;
   readonly bytesWritten: number;
   readonly writeErrors: number;
   readonly closed: boolean;
@@ -106,6 +111,7 @@ interface RecorderStreamBlockState {
   lastWasWithdrawal: boolean;
   sawActiveFrame: boolean;
   withdrawalRecordedAfterActive: boolean;
+  readonly emittedFrameKeys: Set<string>;
 }
 
 interface PendingFutureFrameBucket {
@@ -135,6 +141,7 @@ export class LiveStateStreamFrameRecorder {
   private readonly filePath: string;
   private readonly maxFramesPerBlock: number;
   private readonly maxTotalBytes: number;
+  private readonly maxSubmittedBytes: number;
   private readonly maxQueue: number;
   private readonly onError?: (err: Error) => void;
 
@@ -149,13 +156,17 @@ export class LiveStateStreamFrameRecorder {
   private closed = false;
 
   private recordedFrames = 0;
+  private recordedSubmittedFrames = 0;
+  private recordedSubmittedMarks = 0;
   private recordedPolicies = 0;
   private droppedDuplicate = 0;
   private droppedBlockCap = 0;
   private droppedByteCap = 0;
+  private droppedSubmittedByteCap = 0;
   private droppedQueueFull = 0;
   private droppedInvalidParent = 0;
   private bytesQueuedOrWritten = 0;
+  private submittedBytesQueuedOrWritten = 0;
   private bytesWritten = 0;
   private writeErrors = 0;
 
@@ -163,12 +174,17 @@ export class LiveStateStreamFrameRecorder {
     readonly filePath: string;
     readonly maxFramesPerBlock?: number;
     readonly maxTotalBytes?: number;
+    readonly maxSubmittedBytes?: number;
     readonly maxQueue?: number;
     readonly onError?: (err: Error) => void;
   }) {
     this.filePath = opts.filePath;
     this.maxFramesPerBlock = Math.max(1, Math.floor(opts.maxFramesPerBlock ?? DEFAULT_STATE_STREAM_FRAMES_MAX_PER_BLOCK));
     this.maxTotalBytes = Math.max(1024, Math.floor(opts.maxTotalBytes ?? DEFAULT_STATE_STREAM_FRAMES_MAX_BYTES));
+    this.maxSubmittedBytes = Math.max(
+      1024,
+      Math.floor(opts.maxSubmittedBytes ?? DEFAULT_STATE_STREAM_SUBMITTED_FRAMES_MAX_BYTES),
+    );
     this.maxQueue = Math.max(4, Math.floor(opts.maxQueue ?? DEFAULT_STATE_STREAM_FRAMES_MAX_QUEUE));
     this.onError = opts.onError;
   }
@@ -229,6 +245,85 @@ export class LiveStateStreamFrameRecorder {
     return false;
   }
 
+  recordSubmittedSnapshot(input: {
+    readonly streamName: string;
+    readonly snap: BuilderStateStreamSnapshot;
+    readonly parentHead: BackrunBlockHeader | undefined;
+    readonly submissionId?: string;
+    readonly wave?: 1 | 2;
+  }): boolean {
+    if (this.closed) return false;
+    const { snap, parentHead, submissionId, wave } = input;
+    const streamName = (input.streamName || snap.streamName || "bombora").trim() || "bombora";
+    if (snap.targetBlock === null || !Number.isSafeInteger(snap.targetBlock) || snap.targetBlock < 1) {
+      this.droppedInvalidParent++;
+      return false;
+    }
+    if (!parentHead || !FULL_HASH_RE.test(parentHead.hash) || parentHead.number !== snap.targetBlock - 1) {
+      this.droppedInvalidParent++;
+      return false;
+    }
+    if (this.queue.length >= Math.max(this.maxQueue * 4, 1024)) {
+      this.droppedQueueFull++;
+      return false;
+    }
+    const targetBlock = snap.targetBlock;
+    const parentHashLower = parentHead.hash.toLowerCase();
+    const state = this.getBlockState(streamName, targetBlock);
+    const emittedKey = `${parentHashLower}|${snap.seq}`;
+    const cleanSubmissionId = typeof submissionId === "string" && submissionId.trim() ? submissionId.trim() : undefined;
+
+    if (state.emittedFrameKeys.has(emittedKey)) {
+      const markLine =
+        JSON.stringify({
+          type: "frame_submitted_mark",
+          schema: LIVE_STATE_STREAM_FRAMES_SCHEMA,
+          streamName,
+          targetBlock,
+          parentBlock: parentHead.number,
+          parentBlockHash: parentHashLower,
+          seq: snap.seq,
+          submitted: true,
+          ...(cleanSubmissionId ? { submissionId: cleanSubmissionId } : {}),
+          ...(wave !== undefined ? { wave } : {}),
+        }) + "\n";
+      const byteLen = Buffer.byteLength(markLine, "utf8");
+      if (this.submittedBytesQueuedOrWritten + byteLen > this.maxSubmittedBytes) {
+        this.droppedSubmittedByteCap++;
+        return false;
+      }
+      this.submittedBytesQueuedOrWritten += byteLen;
+      this.recordedSubmittedMarks++;
+      this.queue.push(markLine);
+      this.scheduleDrain();
+      return true;
+    }
+
+    const { policyLine, emittingPolicy } = this.preparePolicyLine(streamName);
+    const frameLine = this.serializeFrameLine(streamName, snap, parentHead, {
+      submitted: true,
+      ...(cleanSubmissionId ? { submissionId: cleanSubmissionId } : {}),
+      ...(wave !== undefined ? { wave } : {}),
+    });
+    const payload = policyLine + frameLine;
+    const byteLen = Buffer.byteLength(payload, "utf8");
+    if (this.submittedBytesQueuedOrWritten + byteLen > this.maxSubmittedBytes) {
+      this.droppedSubmittedByteCap++;
+      return false;
+    }
+    if (emittingPolicy) {
+      this.policyEmittedStreams.add(streamName);
+      this.recordedPolicies++;
+    }
+    state.emittedFrameKeys.add(emittedKey);
+    this.submittedBytesQueuedOrWritten += byteLen;
+    this.recordedFrames++;
+    this.recordedSubmittedFrames++;
+    this.queue.push(payload);
+    this.scheduleDrain();
+    return true;
+  }
+
   onCanonicalHead(head: BackrunBlockHeader): void {
     if (this.closed || !FULL_HASH_RE.test(head.hash) || this.pendingFuture.size === 0) return;
     const readyBuckets: PendingFutureFrameBucket[] = [];
@@ -269,6 +364,7 @@ export class LiveStateStreamFrameRecorder {
         lastWasWithdrawal: false,
         sawActiveFrame: false,
         withdrawalRecordedAfterActive: false,
+        emittedFrameKeys: new Set(),
       };
       byBlock.set(targetBlock, state);
       if (byBlock.size > 16) {
@@ -279,45 +375,38 @@ export class LiveStateStreamFrameRecorder {
     return state;
   }
 
-  private enqueueFrameWithParent(
+  private preparePolicyLine(streamName: string): {
+    readonly policyLine: string;
+    readonly emittingPolicy: boolean;
+  } {
+    const streamPolicy = this.policiesByStream.get(streamName);
+    if (streamPolicy && !this.policyEmittedStreams.has(streamName)) {
+      return {
+        policyLine:
+          JSON.stringify({
+            type: "policy",
+            schema: LIVE_STATE_STREAM_FRAMES_SCHEMA,
+            streamName,
+            policy: streamPolicy,
+          }) + "\n",
+        emittingPolicy: true,
+      };
+    }
+    return { policyLine: "", emittingPolicy: false };
+  }
+
+  private serializeFrameLine(
     streamName: string,
     snap: BuilderStateStreamSnapshot,
     parentHead: BackrunBlockHeader,
-  ): boolean {
+    submittedMeta?: {
+      readonly submitted: true;
+      readonly submissionId?: string;
+      readonly wave?: 1 | 2;
+    },
+  ): string {
     const targetBlock = snap.targetBlock!;
-    const state = this.getBlockState(streamName, targetBlock);
-    const isWithdrawal = snap.activeVenueCount === 0 || snap.slotCount === 0;
-    if (state.lastDigest === snap.stateDiffDigest && state.lastWasWithdrawal === isWithdrawal) {
-      this.droppedDuplicate++;
-      return false;
-    }
-    if (state.framesRecorded >= this.maxFramesPerBlock) {
-      const allowExtraWithdrawal = isWithdrawal && state.sawActiveFrame && !state.withdrawalRecordedAfterActive;
-      if (!allowExtraWithdrawal) {
-        this.droppedBlockCap++;
-        return false;
-      }
-    }
-    if (this.queue.length >= this.maxQueue) {
-      this.droppedQueueFull++;
-      return false;
-    }
-
-    let policyLine = "";
-    let emittingPolicy = false;
-    const streamPolicy = this.policiesByStream.get(streamName);
-    if (streamPolicy && !this.policyEmittedStreams.has(streamName)) {
-      policyLine =
-        JSON.stringify({
-          type: "policy",
-          schema: LIVE_STATE_STREAM_FRAMES_SCHEMA,
-          streamName,
-          policy: streamPolicy,
-        }) + "\n";
-      emittingPolicy = true;
-    }
-
-    const frameLine =
+    return (
       JSON.stringify({
         type: "frame",
         schema: LIVE_STATE_STREAM_FRAMES_SCHEMA,
@@ -325,6 +414,9 @@ export class LiveStateStreamFrameRecorder {
         parentBlockHash: parentHead.hash.toLowerCase(),
         parentTimestampSec: parentHead.timestamp,
         streamName,
+        ...(submittedMeta?.submitted ? { submitted: true } : {}),
+        ...(submittedMeta?.submissionId ? { submissionId: submittedMeta.submissionId } : {}),
+        ...(submittedMeta?.wave !== undefined ? { wave: submittedMeta.wave } : {}),
         frame: {
           streamName: snap.streamName,
           connectionEpoch: snap.connectionEpoch,
@@ -343,8 +435,45 @@ export class LiveStateStreamFrameRecorder {
           mergedStateDiff: snap.mergedStateDiff,
           stateDiffDigest: snap.stateDiffDigest,
           ...(snap.venueInputDigests ? { venueInputDigests: snap.venueInputDigests } : {}),
+          ...(submittedMeta?.submitted ? { submitted: true } : {}),
+          ...(submittedMeta?.submissionId ? { submissionIds: [submittedMeta.submissionId] } : {}),
         },
-      }) + "\n";
+      }) + "\n"
+    );
+  }
+
+  private enqueueFrameWithParent(
+    streamName: string,
+    snap: BuilderStateStreamSnapshot,
+    parentHead: BackrunBlockHeader,
+  ): boolean {
+    const targetBlock = snap.targetBlock!;
+    const parentHashLower = parentHead.hash.toLowerCase();
+    const state = this.getBlockState(streamName, targetBlock);
+    const emittedKey = `${parentHashLower}|${snap.seq}`;
+    if (state.emittedFrameKeys.has(emittedKey)) {
+      this.droppedDuplicate++;
+      return false;
+    }
+    const isWithdrawal = snap.activeVenueCount === 0 || snap.slotCount === 0;
+    if (state.lastDigest === snap.stateDiffDigest && state.lastWasWithdrawal === isWithdrawal) {
+      this.droppedDuplicate++;
+      return false;
+    }
+    if (state.framesRecorded >= this.maxFramesPerBlock) {
+      const allowExtraWithdrawal = isWithdrawal && state.sawActiveFrame && !state.withdrawalRecordedAfterActive;
+      if (!allowExtraWithdrawal) {
+        this.droppedBlockCap++;
+        return false;
+      }
+    }
+    if (this.queue.length >= this.maxQueue) {
+      this.droppedQueueFull++;
+      return false;
+    }
+
+    const { policyLine, emittingPolicy } = this.preparePolicyLine(streamName);
+    const frameLine = this.serializeFrameLine(streamName, snap, parentHead);
 
     const payload = policyLine + frameLine;
     const byteLen = Buffer.byteLength(payload, "utf8");
@@ -357,6 +486,7 @@ export class LiveStateStreamFrameRecorder {
       this.policyEmittedStreams.add(streamName);
       this.recordedPolicies++;
     }
+    state.emittedFrameKeys.add(emittedKey);
     state.framesRecorded++;
     state.lastDigest = snap.stateDiffDigest;
     state.lastWasWithdrawal = isWithdrawal;
@@ -424,13 +554,17 @@ export class LiveStateStreamFrameRecorder {
     return Object.freeze({
       filePath: this.filePath,
       recordedFrames: this.recordedFrames,
+      recordedSubmittedFrames: this.recordedSubmittedFrames,
+      recordedSubmittedMarks: this.recordedSubmittedMarks,
       recordedPolicies: this.recordedPolicies,
       bufferedFutureFrames,
       droppedDuplicate: this.droppedDuplicate,
       droppedBlockCap: this.droppedBlockCap,
       droppedByteCap: this.droppedByteCap,
+      droppedSubmittedByteCap: this.droppedSubmittedByteCap,
       droppedQueueFull: this.droppedQueueFull,
       droppedInvalidParent: this.droppedInvalidParent,
+      submittedBytesQueuedOrWritten: this.submittedBytesQueuedOrWritten,
       bytesWritten: this.bytesWritten,
       writeErrors: this.writeErrors,
       closed: this.closed,
@@ -514,6 +648,7 @@ export interface BuilderStateStreamTriggerEnvSettings {
   readonly framesLogPath: string | null;
   readonly framesMaxPerBlock: number;
   readonly framesMaxBytes: number;
+  readonly submittedFramesMaxBytes: number;
 }
 
 function positiveBigInt(raw: string | undefined, fallback: bigint): bigint {
@@ -674,6 +809,10 @@ export function parseBuilderStateStreamTriggerEnv(input: {
     env.SEARCHER_STATE_STREAM_FRAMES_MAX_BYTES,
     DEFAULT_STATE_STREAM_FRAMES_MAX_BYTES,
   );
+  const submittedFramesMaxBytes = positiveInt(
+    env.SEARCHER_STATE_STREAM_SUBMITTED_FRAMES_MAX_BYTES,
+    DEFAULT_STATE_STREAM_SUBMITTED_FRAMES_MAX_BYTES,
+  );
 
   return {
     wsUrl,
@@ -697,6 +836,7 @@ export function parseBuilderStateStreamTriggerEnv(input: {
     framesLogPath,
     framesMaxPerBlock,
     framesMaxBytes,
+    submittedFramesMaxBytes,
   };
 }
 
@@ -797,6 +937,7 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
         wave: BackrunEvaluatedWave,
         context: {
           readonly snapshot: T;
+          readonly evalHead: BackrunBlockHeader;
           readonly checkStillValid: () => string | null;
           readonly pinnedVenueKeys?: ReadonlySet<string>;
         },
@@ -1153,6 +1294,7 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
             this.wavesDispatched++;
             await this.opts.onWave(wave, {
               snapshot: currentSnap,
+              evalHead: head,
               checkStillValid,
               ...(owners ? { pinnedVenueKeys: owners } : {}),
             });
@@ -1414,6 +1556,7 @@ export async function startBuilderStateStreamTrigger(input: {
         filePath: effectiveFramesLogPath,
         maxFramesPerBlock: settings.framesMaxPerBlock,
         maxTotalBytes: settings.framesMaxBytes,
+        maxSubmittedBytes: settings.submittedFramesMaxBytes,
         onError: (err) => log(`frame recorder error: ${err.message}`),
       })
     : null;
@@ -1521,7 +1664,7 @@ export async function startBuilderStateStreamTrigger(input: {
           }
           if (Object.keys(pinnedVenueDigests).length === 0) pinnedVenueDigests = undefined;
         }
-        await builderExecutor.enqueueStateStreamWave(wave, {
+        const submitRes = await builderExecutor.enqueueStateStreamWave(wave, {
           streamName: ctx.snapshot.streamName,
           connectionEpoch: ctx.snapshot.connectionEpoch,
           snapshotSeq: ctx.snapshot.seq,
@@ -1530,6 +1673,30 @@ export async function startBuilderStateStreamTrigger(input: {
           ...(currentVenueDigests ? { currentVenueDigests } : {}),
           dequeueGuard: () => ctx.checkStillValid(),
         });
+        if (submitRes.accepted && frameRecorder) {
+          const originNum = wave.originHeadNumber ?? ctx.evalHead.number;
+          const originHash = wave.parentBlockHash ?? ctx.evalHead.hash;
+          if (
+            originNum === ctx.evalHead.number &&
+            originHash.toLowerCase() === ctx.evalHead.hash.toLowerCase()
+          ) {
+            const evalParentHead: BackrunBlockHeader =
+              wave.originHeadNumber === undefined && wave.parentBlockHash === undefined
+                ? ctx.evalHead
+                : {
+                    ...ctx.evalHead,
+                    number: originNum,
+                    hash: originHash,
+                  };
+            frameRecorder.recordSubmittedSnapshot({
+              streamName: streamCfg.streamName,
+              snap: ctx.snapshot,
+              parentHead: evalParentHead,
+              ...(submitRes.submissionId ? { submissionId: submitRes.submissionId } : {}),
+              wave: wave.wave,
+            });
+          }
+        }
       },
       onReport: (snap, report, times) => {
         const d = report.diagnostics;

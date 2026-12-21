@@ -34,8 +34,14 @@ const PAIR_EDGE_CAP_3HOP: usize = 4;
 /// `allow_protocol_repeats` is enabled.
 const PAIR_PROTOCOL_EDGE_EXTRA: usize = 2;
 
-/// Number of valid 1-hop base paths pulled from each bridge bucket in Mode B bridged 4-hop joins.
-const BRIDGED_1HOP_TOP_K: usize = 4;
+/// Number of valid base paths pulled from each bridge bucket in Mode B bridged joins.
+const BRIDGED_PATH_TOP_K: usize = 6;
+
+/// Maximum frontier paths retained per `(hub_src, curr_tok)` during 4/5-hop synthesis.
+const FRONTIER_MAX_PATHS: usize = 12;
+const FRONTIER_MAX_PER_POOL: usize = 3;
+const FRONTIER_MAX_NON_HUB_OUT_NEIGHBORS: usize = 24;
+const FRONTIER_MAX_CELLS_PER_HUB: usize = 128;
 
 /// Compact raw multi-hop candidates inside a `(src, dst)` bucket builder whenever the buffer
 /// grows past this threshold, preserving pool diversity with generous headroom.
@@ -49,20 +55,20 @@ const FLOAT_SPREAD_SLACK: f64 = 1.0 - 1e-9;
 /// Extra safety margin used only when breaking early out of a descending-sorted bucket.
 const FLOAT_EARLY_BREAK_MARGIN: f64 = 0.999;
 
-/// One precomputed simple (or protocol-repeat-eligible) 1/2/3-hop path in the frozen base graph.
+/// One precomputed simple (or protocol-repeat-eligible) 1..=5-hop path in the frozen base graph.
 #[derive(Clone, Debug)]
 pub(crate) struct FrozenBasePath {
     /// Base-graph edge slot indices along the path (`edge_indices[0..len as usize]`).
-    pub(crate) edge_indices: [u32; 3],
-    /// Number of hops (`1 | 2 | 3`).
+    pub(crate) edge_indices: [u32; 5],
+    /// Number of hops (`1..=5`).
     pub(crate) len: u8,
     /// Intermediate token IDs strictly between `src` and `dst` (`intermediate_tokens[0..inter_len as usize]`).
-    pub(crate) intermediate_tokens: [u32; 2],
-    /// Number of intermediate tokens (`0 | 1 | 2`, always `len - 1`).
+    pub(crate) intermediate_tokens: [u32; 4],
+    /// Number of intermediate tokens (`0..=4`, always `len - 1`).
     pub(crate) inter_len: u8,
     /// All tokens touched along the path `[src, ...intermediate_tokens, dst]` (`tokens[0..tokens_len as usize]`).
-    pub(crate) tokens: [u32; 4],
-    /// Number of tokens in `tokens` (`2 | 3 | 4`, always `len + 1`).
+    pub(crate) tokens: [u32; 6],
+    /// Number of tokens in `tokens` (`2..=6`, always `len + 1`).
     pub(crate) tokens_len: u8,
     /// Sorted deduplicated pool and extra-resource conflict IDs across all edges in this path.
     pub(crate) pools: Vec<u32>,
@@ -283,9 +289,9 @@ impl FrozenClosureTable {
                     for &eid in &edge_ids {
                         let e = &edges[eid as usize];
                         builder.direct.push(RawCandidate {
-                            edges: [eid, 0, 0],
+                            edges: [eid, 0, 0, 0, 0],
                             len: 1,
-                            primary_pools: [e.pool, 0, 0],
+                            primary_pools: [e.pool, 0, 0, 0, 0],
                             ratio_f64: e.quote_float,
                             exact_only: e.quote_exact_only,
                             has_internal_token_repeat: false,
@@ -360,9 +366,9 @@ impl FrozenClosureTable {
                                 || !prod.is_finite()
                                 || prod <= 0.0;
                             builder.push_multi(RawCandidate {
-                                edges: [e1_id, e2_id, 0],
+                                edges: [e1_id, e2_id, 0, 0, 0],
                                 len: 2,
-                                primary_pools: [e1.pool, e2.pool, 0],
+                                primary_pools: [e1.pool, e2.pool, 0, 0, 0],
                                 ratio_f64: if exact_only { f64::NAN } else { prod },
                                 exact_only,
                                 has_internal_token_repeat: false,
@@ -431,7 +437,6 @@ impl FrozenClosureTable {
                             &edges_1,
                             &bridge_edges,
                             &edges_3,
-                            repeat_m2_src,
                             repeat_m1_dst,
                             has_internal_repeat,
                             builder,
@@ -440,6 +445,18 @@ impl FrozenClosureTable {
                 }
             }
         }
+
+        // Pass 4b: 4-hop and 5-hop base paths via bounded iterative frontier DP.
+        synthesize_4_and_5_hop_paths(
+            session,
+            &is_hub,
+            &is_out1_of_hub,
+            &is_in1_of_hub,
+            &from_hubs_by_tok,
+            &to_hubs_by_tok,
+            allow_protocol_repeats,
+            &mut raw_buckets,
+        );
 
         // Pass 5: Exact BigUint materialization, descending sort, and P0-6 pool-diversity selection.
         let mut buckets: FxHashMap<(u32, u32), Vec<FrozenBasePath>> =
@@ -503,9 +520,9 @@ impl FrozenClosureTable {
 
 #[derive(Clone, Copy)]
 struct RawCandidate {
-    edges: [u32; 3],
+    edges: [u32; 5],
     len: u8,
-    primary_pools: [u32; 3],
+    primary_pools: [u32; 5],
     ratio_f64: f64,
     exact_only: bool,
     has_internal_token_repeat: bool,
@@ -541,11 +558,11 @@ impl BucketBuilder {
 
         let mut kept: Vec<RawCandidate> = Vec::with_capacity(BUCKET_RAW_COMPACT_KEEP);
         let mut pool_counts: FxHashMap<u32, usize> = FxHashMap::default();
-        let mut seen_edges: FxHashSet<[u32; 3]> = FxHashSet::default();
+        let mut seen_edges: FxHashSet<(u8, [u32; 5])> = FxHashSet::default();
         let mut non_exact_kept = 0usize;
 
         for cand in self.multi.drain(..) {
-            if !seen_edges.insert(cand.edges) {
+            if !seen_edges.insert((cand.len, cand.edges)) {
                 continue;
             }
             if cand.exact_only {
@@ -711,8 +728,7 @@ fn emit_3hop_combinations(
     edges_1: &[u32],
     bridge_edges: &[u32],
     edges_3: &[u32],
-    require_e2_protocol: bool,
-    require_e3_protocol: bool,
+    repeat_m1_dst: bool,
     has_internal_repeat: bool,
     builder: &mut BucketBuilder,
 ) {
@@ -721,10 +737,12 @@ fn emit_3hop_combinations(
         let e1 = edges_1[i];
         let e2 = bridge_edges[j];
         let e3 = edges_3[k];
-        if require_e2_protocol && !edges[e2 as usize].is_protocol {
-            return false;
-        }
-        if require_e3_protocol && !edges[e3 as usize].is_protocol {
+        // When `m1 == dst` (`src -> m1 -> m2 -> m1`), both edges entering `m1` (`e1` and `e3`)
+        // belong to this base path, so at least one of `e1` or `e3` must be a protocol edge.
+        // (`m2 == src` needs no intra-base protocol constraint because the closing overlay edge
+        // entering `src` can be the protocol edge; `is_protocol_repeat_eligible_closure` validates
+        // the full rotated cycle at join time.)
+        if repeat_m1_dst && !edges[e1 as usize].is_protocol && !edges[e3 as usize].is_protocol {
             return false;
         }
         !edges_conflict(session, e1, e2)
@@ -737,9 +755,6 @@ fn emit_3hop_combinations(
     'find_best: for i in 0..edges_1.len() {
         for j in 0..bridge_edges.len() {
             let e2 = bridge_edges[j];
-            if require_e2_protocol && !edges[e2 as usize].is_protocol {
-                continue;
-            }
             if edges_conflict(session, edges_1[i], e2) {
                 continue;
             }
@@ -780,9 +795,9 @@ fn emit_3hop_combinations(
             || !prod.is_finite()
             || prod <= 0.0;
         b.push_multi(RawCandidate {
-            edges: [e1_id, e2_id, e3_id],
+            edges: [e1_id, e2_id, e3_id, 0, 0],
             len: 3,
-            primary_pools: [e1.pool, e2.pool, e3.pool],
+            primary_pools: [e1.pool, e2.pool, e3.pool, 0, 0],
             ratio_f64: if exact_only { f64::NAN } else { prod },
             exact_only,
             has_internal_token_repeat: has_internal_repeat,
@@ -866,6 +881,537 @@ fn emit_3hop_combinations(
     }
 }
 
+#[derive(Clone, Copy)]
+struct FrontierPath {
+    edges: [u32; 4],
+    tokens: [u32; 5],
+    primary_pools: [u32; 4],
+    len: u8,
+    protocol_enter_mask: u8,
+    has_internal_token_repeat: bool,
+    ratio_f64: f64,
+    val_f64: f64,
+    exact_only: bool,
+}
+
+fn compact_frontier_cell(paths: &mut Vec<FrontierPath>) {
+    if paths.len() <= 1 {
+        return;
+    }
+    paths.sort_by(|a, b| match (a.exact_only, b.exact_only) {
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (true, true) => a.len.cmp(&b.len).then_with(|| a.edges.cmp(&b.edges)),
+        (false, false) => b
+            .ratio_f64
+            .partial_cmp(&a.ratio_f64)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.len.cmp(&b.len))
+            .then_with(|| a.edges.cmp(&b.edges)),
+    });
+    let mut kept: Vec<FrontierPath> = Vec::with_capacity(paths.len().min(FRONTIER_MAX_PATHS));
+    let mut pool_counts: FxHashMap<u32, usize> = FxHashMap::default();
+    let mut seen_edges: FxHashSet<(u8, [u32; 4])> = FxHashSet::default();
+    for fp in paths.drain(..) {
+        if kept.len() >= FRONTIER_MAX_PATHS {
+            if !fp.exact_only {
+                continue;
+            }
+        }
+        if !seen_edges.insert((fp.len, fp.edges)) {
+            continue;
+        }
+        let len = fp.len as usize;
+        let mut capped = false;
+        for i in 0..len {
+            if pool_counts.get(&fp.primary_pools[i]).copied().unwrap_or(0) >= FRONTIER_MAX_PER_POOL
+            {
+                capped = true;
+                break;
+            }
+        }
+        if capped {
+            continue;
+        }
+        for i in 0..len {
+            *pool_counts.entry(fp.primary_pools[i]).or_insert(0) += 1;
+        }
+        kept.push(fp);
+        if kept.len() >= FRONTIER_MAX_PATHS * 2 {
+            break;
+        }
+    }
+    *paths = kept;
+}
+
+fn select_hub_frontier_keys(
+    frontier: &FxHashMap<(u32, u32), Vec<FrontierPath>>,
+    is_hub: &[bool],
+) -> Vec<(u32, u32)> {
+    let mut by_hub: FxHashMap<u32, Vec<(u32, f64)>> = FxHashMap::default();
+    for (&(src, tok), list) in frontier {
+        if list.is_empty() {
+            continue;
+        }
+        let best_val = list
+            .iter()
+            .map(|fp| if fp.val_f64.is_finite() { fp.val_f64 } else { 1.0 })
+            .fold(0.0_f64, f64::max);
+        by_hub.entry(src).or_default().push((tok, best_val));
+    }
+    let mut hubs: Vec<u32> = by_hub.keys().copied().collect();
+    hubs.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(frontier.len());
+    for src in hubs {
+        let mut cells = by_hub.remove(&src).unwrap();
+        if cells.len() <= FRONTIER_MAX_CELLS_PER_HUB {
+            cells.sort_unstable_by_key(|c| c.0);
+            for (tok, _) in cells {
+                out.push((src, tok));
+            }
+        } else {
+            let mut hub_toks: Vec<u32> = Vec::new();
+            let mut non_hub_toks: Vec<(u32, f64)> = Vec::with_capacity(cells.len());
+            for (tok, val) in cells {
+                if (tok as usize) < is_hub.len() && is_hub[tok as usize] {
+                    hub_toks.push(tok);
+                } else {
+                    non_hub_toks.push((tok, val));
+                }
+            }
+            non_hub_toks.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            let budget = FRONTIER_MAX_CELLS_PER_HUB.saturating_sub(hub_toks.len()).max(32);
+            non_hub_toks.truncate(budget);
+            let mut kept_toks: Vec<u32> = hub_toks;
+            kept_toks.extend(non_hub_toks.into_iter().map(|(t, _)| t));
+            kept_toks.sort_unstable();
+            for tok in kept_toks {
+                out.push((src, tok));
+            }
+        }
+    }
+    out
+}
+
+fn check_frontier_step_admissible(
+    session: &JointSessionState,
+    fp: &FrontierPath,
+    eid: u32,
+    next_tok: u32,
+    allow_protocol_repeats: bool,
+) -> Option<(bool, bool, f64, f64, bool)> {
+    let len = fp.len as usize;
+    for k in 0..len {
+        if edges_conflict(session, fp.edges[k], eid) {
+            return None;
+        }
+    }
+    let e = &session.edges()[eid as usize];
+    let next_is_proto = e.is_protocol;
+    let mut count = 0u8;
+    let mut prev_pos = 0usize;
+    for k in 0..=len {
+        if fp.tokens[k] == next_tok {
+            count += 1;
+            prev_pos = k;
+            if count >= 2 {
+                return None;
+            }
+        }
+    }
+    let mut has_repeat = fp.has_internal_token_repeat;
+    if count == 1 {
+        if !allow_protocol_repeats {
+            return None;
+        }
+        // If `prev_pos > 0`, both edges entering `next_tok` belong to this base path, so at
+        // least one of them MUST be a protocol edge for any cycle rotation to be valid.
+        if prev_pos > 0 {
+            let prev_was_proto = (fp.protocol_enter_mask & (1u8 << prev_pos)) != 0;
+            if !prev_was_proto && !next_is_proto {
+                return None;
+            }
+        }
+        has_repeat = true;
+    }
+    let prod = fp.ratio_f64 * e.quote_float;
+    let exact_only = fp.exact_only || e.quote_exact_only || !prod.is_finite() || prod <= 0.0;
+    let ratio_f64 = if exact_only { f64::NAN } else { prod };
+    let e_val = if e.val_float.is_finite() && e.val_float > 0.0 {
+        e.val_float
+    } else {
+        1.0
+    };
+    let val_f64 = fp.val_f64 * e_val;
+    Some((next_is_proto, has_repeat, ratio_f64, val_f64, exact_only))
+}
+
+fn try_extend_to_frontier(
+    session: &JointSessionState,
+    fp: &FrontierPath,
+    eid: u32,
+    next_tok: u32,
+    allow_protocol_repeats: bool,
+) -> Option<FrontierPath> {
+    let len = fp.len as usize;
+    if len >= 4 {
+        return None;
+    }
+    let (next_is_proto, has_repeat, ratio_f64, val_f64, exact_only) =
+        check_frontier_step_admissible(session, fp, eid, next_tok, allow_protocol_repeats)?;
+    let e = &session.edges()[eid as usize];
+    let mut edges = fp.edges;
+    edges[len] = eid;
+    let mut tokens = fp.tokens;
+    tokens[len + 1] = next_tok;
+    let mut primary_pools = fp.primary_pools;
+    primary_pools[len] = e.pool;
+    let new_len = (len + 1) as u8;
+    let protocol_enter_mask =
+        fp.protocol_enter_mask | if next_is_proto { 1u8 << new_len } else { 0 };
+    Some(FrontierPath {
+        edges,
+        tokens,
+        primary_pools,
+        len: new_len,
+        protocol_enter_mask,
+        has_internal_token_repeat: has_repeat,
+        ratio_f64,
+        val_f64,
+        exact_only,
+    })
+}
+
+fn try_extend_to_candidate(
+    session: &JointSessionState,
+    fp: &FrontierPath,
+    eid: u32,
+    next_tok: u32,
+    allow_protocol_repeats: bool,
+) -> Option<RawCandidate> {
+    let len = fp.len as usize;
+    if len >= 5 {
+        return None;
+    }
+    let (_next_is_proto, has_repeat, ratio_f64, _val_f64, exact_only) =
+        check_frontier_step_admissible(session, fp, eid, next_tok, allow_protocol_repeats)?;
+    let e = &session.edges()[eid as usize];
+    let mut cand_edges = [0u32; 5];
+    let mut cand_pools = [0u32; 5];
+    for k in 0..len {
+        cand_edges[k] = fp.edges[k];
+        cand_pools[k] = fp.primary_pools[k];
+    }
+    cand_edges[len] = eid;
+    cand_pools[len] = e.pool;
+    Some(RawCandidate {
+        edges: cand_edges,
+        len: (len + 1) as u8,
+        primary_pools: cand_pools,
+        ratio_f64,
+        exact_only,
+        has_internal_token_repeat: has_repeat,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synthesize_4_and_5_hop_paths(
+    session: &JointSessionState,
+    is_hub: &[bool],
+    is_out1_of_hub: &[bool],
+    is_in1_of_hub: &[bool],
+    from_hubs_by_tok: &[Vec<(u32, Vec<u32>)>],
+    to_hubs_by_tok: &[Vec<(u32, Vec<u32>)>],
+    allow_protocol_repeats: bool,
+    raw_buckets: &mut FxHashMap<(u32, u32), BucketBuilder>,
+) {
+    let tokens_len = session.token_names().len();
+    let edges = session.edges();
+    let slot_active = session.slot_active();
+    let words = session.bigint_words();
+    let all_out = session.all_out();
+    let all_in = session.all_in();
+
+    let is_valid_base_edge = |edge_id: u32| -> bool {
+        let idx = edge_id as usize;
+        if idx >= edges.len() || !slot_active[idx] {
+            return false;
+        }
+        let e = &edges[idx];
+        e.has_value
+            && e.from != e.to
+            && e.rate_n.is_nonzero(words)
+            && e.rate_d.is_nonzero(words)
+    };
+
+    let mut is_in2_of_hub = vec![false; tokens_len];
+    let mut any_in2 = false;
+    for t in 0..tokens_len {
+        if !is_in1_of_hub[t] {
+            continue;
+        }
+        for &eid in &all_in[t] {
+            if is_valid_base_edge(eid) {
+                is_in2_of_hub[edges[eid as usize].from as usize] = true;
+                any_in2 = true;
+            }
+        }
+    }
+    if !any_in2 {
+        return;
+    }
+
+    let mut is_in3_of_hub = vec![false; tokens_len];
+    for t in 0..tokens_len {
+        if !is_in2_of_hub[t] {
+            continue;
+        }
+        for &eid in &all_in[t] {
+            if is_valid_base_edge(eid) {
+                is_in3_of_hub[edges[eid as usize].from as usize] = true;
+            }
+        }
+    }
+
+    let mut condensed_out_cache: Vec<Option<Vec<(u32, Vec<u32>)>>> = vec![None; tokens_len];
+    let mut grouped: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+
+    let get_condensed_out = |u: usize,
+                             cache: &mut [Option<Vec<(u32, Vec<u32>)>>],
+                             scratch: &mut FxHashMap<u32, Vec<u32>>| {
+        if cache[u].is_none() {
+            scratch.clear();
+            for &eid in &all_out[u] {
+                if !is_valid_base_edge(eid) {
+                    continue;
+                }
+                scratch.entry(edges[eid as usize].to).or_default().push(eid);
+            }
+            let mut next_keys: Vec<u32> = scratch.keys().copied().collect();
+            next_keys.sort_unstable();
+            let mut hub_pairs: Vec<(u32, Vec<u32>)> = Vec::new();
+            let mut non_hub_pairs: Vec<(u32, f64, Vec<u32>)> = Vec::with_capacity(next_keys.len());
+            for nxt in next_keys {
+                let mut eids = scratch.remove(&nxt).unwrap();
+                sort_edge_ids_desc(session, &mut eids);
+                let sel = select_diverse_pair_edges(
+                    session,
+                    &eids,
+                    PAIR_EDGE_CAP_3HOP,
+                    allow_protocol_repeats,
+                );
+                if sel.is_empty() {
+                    continue;
+                }
+                if (nxt as usize) < is_hub.len() && is_hub[nxt as usize] {
+                    hub_pairs.push((nxt, sel));
+                } else {
+                    let best_val = sel
+                        .iter()
+                        .map(|&id| {
+                            let vf = edges[id as usize].val_float;
+                            if vf.is_finite() { vf } else { 1.0 }
+                        })
+                        .fold(0.0_f64, f64::max);
+                    non_hub_pairs.push((nxt, best_val, sel));
+                }
+            }
+            if non_hub_pairs.len() > FRONTIER_MAX_NON_HUB_OUT_NEIGHBORS {
+                non_hub_pairs.sort_by(|a, b| {
+                    b.1.partial_cmp(&a.1)
+                        .unwrap_or(Ordering::Equal)
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+                non_hub_pairs.truncate(FRONTIER_MAX_NON_HUB_OUT_NEIGHBORS);
+            }
+            let mut pairs = hub_pairs;
+            pairs.extend(non_hub_pairs.into_iter().map(|(nxt, _, sel)| (nxt, sel)));
+            pairs.sort_unstable_by_key(|p| p.0);
+            cache[u] = Some(pairs);
+        }
+    };
+
+    // Build 2-hop frontier `hub_src -> t1 -> t2` for tokens `t2` within 2 or 3 hops of a hub.
+    let mut frontier2: FxHashMap<(u32, u32), Vec<FrontierPath>> = FxHashMap::default();
+    for t1 in 0..tokens_len {
+        if !is_out1_of_hub[t1] {
+            continue;
+        }
+        get_condensed_out(t1, &mut condensed_out_cache, &mut grouped);
+        let out_pairs = condensed_out_cache[t1].as_ref().unwrap();
+        if out_pairs.is_empty() {
+            continue;
+        }
+        let from_list = &from_hubs_by_tok[t1];
+        let t1_u32 = t1 as u32;
+        for &(t2, ref e2_list) in out_pairs {
+            let t2_idx = t2 as usize;
+            if !is_in2_of_hub[t2_idx] && !is_in3_of_hub[t2_idx] {
+                continue;
+            }
+            for (src, edges_1_full) in from_list {
+                let edges_1 = trim_for_3hop(session, edges_1_full, allow_protocol_repeats);
+                for &e1_id in &edges_1 {
+                    let e1 = &edges[e1_id as usize];
+                    let e1_val = if e1.val_float.is_finite() && e1.val_float > 0.0 {
+                        e1.val_float
+                    } else {
+                        1.0
+                    };
+                    let fp1 = FrontierPath {
+                        edges: [e1_id, 0, 0, 0],
+                        tokens: [*src, t1_u32, 0, 0, 0],
+                        primary_pools: [e1.pool, 0, 0, 0],
+                        len: 1,
+                        protocol_enter_mask: if e1.is_protocol { 1u8 << 1 } else { 0 },
+                        has_internal_token_repeat: false,
+                        ratio_f64: e1.quote_float,
+                        val_f64: e1_val,
+                        exact_only: e1.quote_exact_only,
+                    };
+                    for &e2_id in e2_list {
+                        if let Some(fp2) = try_extend_to_frontier(
+                            session,
+                            &fp1,
+                            e2_id,
+                            t2,
+                            allow_protocol_repeats,
+                        ) {
+                            frontier2.entry((*src, t2)).or_default().push(fp2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if frontier2.is_empty() {
+        return;
+    }
+    for list in frontier2.values_mut() {
+        compact_frontier_cell(list);
+    }
+
+    // Extend `frontier2` -> `frontier3` (`hub_src -> t1 -> t2 -> t3`).
+    let f2_keys = select_hub_frontier_keys(&frontier2, is_hub);
+    let mut frontier3: FxHashMap<(u32, u32), Vec<FrontierPath>> = FxHashMap::default();
+    for (src, t2) in f2_keys {
+        get_condensed_out(t2 as usize, &mut condensed_out_cache, &mut grouped);
+        let out_pairs = condensed_out_cache[t2 as usize].as_ref().unwrap();
+        if out_pairs.is_empty() {
+            continue;
+        }
+        let paths2 = &frontier2[&(src, t2)];
+        for &(t3, ref e3_list) in out_pairs {
+            let t3_idx = t3 as usize;
+            if !is_in1_of_hub[t3_idx] && !is_in2_of_hub[t3_idx] {
+                continue;
+            }
+            for fp2 in paths2 {
+                for &e3_id in e3_list {
+                    if let Some(fp3) =
+                        try_extend_to_frontier(session, fp2, e3_id, t3, allow_protocol_repeats)
+                    {
+                        frontier3.entry((src, t3)).or_default().push(fp3);
+                    }
+                }
+            }
+        }
+    }
+    if frontier3.is_empty() {
+        return;
+    }
+    for list in frontier3.values_mut() {
+        compact_frontier_cell(list);
+    }
+
+    // Emit 4-hop hub-to-hub candidates from `frontier3`, and extend `frontier3` -> `frontier4`.
+    let f3_keys = select_hub_frontier_keys(&frontier3, is_hub);
+    let mut frontier4: FxHashMap<(u32, u32), Vec<FrontierPath>> = FxHashMap::default();
+    for (src, t3) in f3_keys {
+        let t3_idx = t3 as usize;
+        let paths3 = &frontier3[&(src, t3)];
+
+        if is_in1_of_hub[t3_idx] {
+            for (dst, edges_4_full) in &to_hubs_by_tok[t3_idx] {
+                if *dst == src {
+                    continue;
+                }
+                let edges_4 = trim_for_3hop(session, edges_4_full, allow_protocol_repeats);
+                let builder = raw_buckets.entry((src, *dst)).or_default();
+                for fp3 in paths3 {
+                    for &e4_id in &edges_4 {
+                        if let Some(cand4) = try_extend_to_candidate(
+                            session,
+                            fp3,
+                            e4_id,
+                            *dst,
+                            allow_protocol_repeats,
+                        ) {
+                            builder.push_multi(cand4);
+                        }
+                    }
+                }
+            }
+        }
+
+        if is_in2_of_hub[t3_idx] {
+            get_condensed_out(t3_idx, &mut condensed_out_cache, &mut grouped);
+            let out_pairs = condensed_out_cache[t3_idx].as_ref().unwrap();
+            for &(t4, ref e4_list) in out_pairs {
+                if !is_in1_of_hub[t4 as usize] {
+                    continue;
+                }
+                for fp3 in paths3 {
+                    for &e4_id in e4_list {
+                        if let Some(fp4) =
+                            try_extend_to_frontier(session, fp3, e4_id, t4, allow_protocol_repeats)
+                        {
+                            frontier4.entry((src, t4)).or_default().push(fp4);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if frontier4.is_empty() {
+        return;
+    }
+    for list in frontier4.values_mut() {
+        compact_frontier_cell(list);
+    }
+
+    // Emit 5-hop hub-to-hub candidates from `frontier4`.
+    let f4_keys = select_hub_frontier_keys(&frontier4, is_hub);
+    for (src, t4) in f4_keys {
+        let t4_idx = t4 as usize;
+        let paths4 = &frontier4[&(src, t4)];
+        for (dst, edges_5_full) in &to_hubs_by_tok[t4_idx] {
+            if *dst == src {
+                continue;
+            }
+            let edges_5 = trim_for_3hop(session, edges_5_full, allow_protocol_repeats);
+            let builder = raw_buckets.entry((src, *dst)).or_default();
+            for fp4 in paths4 {
+                for &e5_id in &edges_5 {
+                    if let Some(cand5) = try_extend_to_candidate(
+                        session,
+                        fp4,
+                        e5_id,
+                        *dst,
+                        allow_protocol_repeats,
+                    ) {
+                        builder.push_multi(cand5);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn materialize_base_path(
     session: &JointSessionState,
     src: u32,
@@ -880,8 +1426,8 @@ fn materialize_base_path(
     let mut den = BigUint::from(1u32);
     let mut pools: Vec<u32> = Vec::with_capacity(len * 2);
     let mut protocol_mask = 0u8;
-    let mut intermediate_tokens = [0u32; 2];
-    let mut tokens = [0u32; 4];
+    let mut intermediate_tokens = [0u32; 4];
+    let mut tokens = [0u32; 6];
     tokens[0] = src;
 
     for i in 0..len {
@@ -954,13 +1500,13 @@ fn finalize_bucket(
     dst: u32,
     builder: BucketBuilder,
 ) -> Vec<FrozenBasePath> {
-    let mut seen_edge_tuples: FxHashSet<[u32; 3]> =
+    let mut seen_edge_tuples: FxHashSet<(u8, [u32; 5])> =
         FxHashSet::with_capacity_and_hasher(builder.direct.len() + builder.multi.len(), Default::default());
     let mut materialized: Vec<FrozenBasePath> =
         Vec::with_capacity(builder.direct.len() + builder.multi.len());
 
     for raw in builder.direct.iter().chain(builder.multi.iter()) {
-        if !seen_edge_tuples.insert(raw.edges) {
+        if !seen_edge_tuples.insert((raw.len, raw.edges)) {
             continue;
         }
         let path = materialize_base_path(session, src, dst, raw);
@@ -1020,6 +1566,9 @@ struct OverlayEdge {
     pools: Vec<u32>,
     num: BigUint,
     den: BigUint,
+    has_val: bool,
+    val_num: BigUint,
+    val_den: BigUint,
     quote_float: f64,
     quote_exact_only: bool,
 }
@@ -1090,6 +1639,11 @@ where
     funding_set: &'a FxHashSet<u32>,
     funding_empty: bool,
     threshold: &'a BigUint,
+    prefix_pruning_enabled: bool,
+    prefix_floor: &'a BigUint,
+    overlay_by_idx: &'a FxHashMap<u32, usize>,
+    active_overlays: &'a [OverlayEdge],
+    victim_tokens: &'a FxHashSet<u32>,
     allow_repeated_tokens: bool,
     allow_protocol_repeats: bool,
     effective_required_mask: u8,
@@ -1106,6 +1660,117 @@ impl<'a, F> ClosureCycleCollector<'a, F>
 where
     F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
 {
+    fn passes_prefix_pruning(&self, raw_edges: &[u32]) -> bool {
+        if !self.prefix_pruning_enabled {
+            return true;
+        }
+        let k = raw_edges.len();
+        if k <= 2 || k > 6 {
+            return true;
+        }
+        let edges = self.session.edges();
+        let words = self.session.bigint_words();
+        let one = BigUint::from(1u32);
+        let mut vn: Vec<BigUint> = Vec::with_capacity(k);
+        let mut vd: Vec<BigUint> = Vec::with_capacity(k);
+        let mut is_active_victim = [false; 6];
+
+        for (i, &eid) in raw_edges.iter().enumerate() {
+            if let Some(&ov_pos) = self.overlay_by_idx.get(&eid) {
+                let ov = &self.active_overlays[ov_pos];
+                is_active_victim[i] = (ov.role & 1) != 0;
+                if ov.has_val {
+                    vn.push(ov.val_num.clone());
+                    vd.push(ov.val_den.clone());
+                } else {
+                    vn.push(one.clone());
+                    vd.push(one.clone());
+                }
+            } else {
+                let e = &edges[eid as usize];
+                if e.has_value {
+                    vn.push(e.val_n.load(words));
+                    vd.push(e.val_d.load(words));
+                } else {
+                    vn.push(one.clone());
+                    vd.push(one.clone());
+                }
+            }
+        }
+
+        let mut victim_seeds: Vec<usize> = Vec::with_capacity(k);
+        let mut any_pos_seeds: Vec<usize> = Vec::with_capacity(k);
+        for s in 0..k {
+            let s2 = (s + 1) % k;
+            let seed_vn = &vn[s] * &vn[s2];
+            let seed_vd = &vd[s] * &vd[s2];
+            if seed_vn <= seed_vd {
+                continue;
+            }
+            any_pos_seeds.push(s);
+            let open_start = edges[raw_edges[s] as usize].from;
+            let open_end = edges[raw_edges[s2] as usize].to;
+            if is_active_victim[s]
+                || is_active_victim[s2]
+                || self.victim_tokens.contains(&open_start)
+                || self.victim_tokens.contains(&open_end)
+            {
+                victim_seeds.push(s);
+            }
+        }
+        let seeds = if !victim_seeds.is_empty() {
+            &victim_seeds
+        } else {
+            &any_pos_seeds
+        };
+        if seeds.is_empty() {
+            return false;
+        }
+
+        // Memoized contiguous-arc reachability `memo[start][len]`:
+        // 0 = unknown, 1 = pruned/unreachable, 2 = reaches full length `k` within drawdown floor.
+        let mut memo = [[0u8; 7]; 6];
+        fn can_expand(
+            start: usize,
+            len: usize,
+            k: usize,
+            vn: &[BigUint],
+            vd: &[BigUint],
+            prefix_floor: &BigUint,
+            memo: &mut [[u8; 7]; 6],
+        ) -> bool {
+            if memo[start][len] != 0 {
+                return memo[start][len] == 2;
+            }
+            let mut prod_n = BigUint::from(1u32);
+            let mut prod_d = BigUint::from(1u32);
+            for off in 0..len {
+                let idx = (start + off) % k;
+                prod_n *= &vn[idx];
+                prod_d *= &vd[idx];
+            }
+            if &prod_n * 10_000u32 < &prod_d * prefix_floor {
+                memo[start][len] = 1;
+                return false;
+            }
+            if len == k {
+                memo[start][len] = 2;
+                return true;
+            }
+            let left_start = (start + k - 1) % k;
+            let ok = can_expand(left_start, len + 1, k, vn, vd, prefix_floor, memo)
+                || can_expand(start, len + 1, k, vn, vd, prefix_floor, memo);
+            memo[start][len] = if ok { 2 } else { 1 };
+            ok
+        }
+
+        for &s in seeds {
+            if can_expand(s, 2, k, &vn, &vd, self.prefix_floor, &mut memo) {
+                return true;
+            }
+        }
+        false
+    }
     fn admit_cycle(
         &mut self,
         raw_edges: &[u32],
@@ -1122,6 +1787,9 @@ where
         }
         let k = raw_edges.len();
         if k < 2 {
+            return Ok(());
+        }
+        if !self.passes_prefix_pruning(raw_edges) {
             return Ok(());
         }
 
@@ -1378,6 +2046,17 @@ where
             active_by_idx.remove(&idx_u32);
             continue;
         }
+        let val_num = if o2 < o3 {
+            WordRange { start: o2, end: o3 }.load(overlay.bigint_words)
+        } else {
+            BigUint::from(0u32)
+        };
+        let val_den = if o3 < o4 {
+            WordRange { start: o3, end: o4 }.load(overlay.bigint_words)
+        } else {
+            BigUint::from(0u32)
+        };
+        let has_val = val_num.bits() > 0 && val_den.bits() > 0;
         let mut pools: Vec<u32> = Vec::with_capacity(2);
         pools.push(prev.pool);
         if session.has_extra_resources() {
@@ -1405,6 +2084,9 @@ where
                 pools,
                 num,
                 den,
+                has_val,
+                val_num,
+                val_den,
                 quote_float: if quote_exact_only {
                     f64::NAN
                 } else {
@@ -1431,8 +2113,22 @@ where
         return Ok(stats);
     }
 
-    let max_hops = overlay.max_hops as usize;
+    let mut overlay_by_idx: FxHashMap<u32, usize> =
+        FxHashMap::with_capacity_and_hasher(active_overlays.len() + 4, Default::default());
+    let mut victim_tokens: FxHashSet<u32> =
+        FxHashSet::with_capacity_and_hasher(active_overlays.len() * 2 + 4, Default::default());
+    let has_role1 = active_overlays.iter().any(|ov| (ov.role & 1) != 0);
+    for (pos, ov) in active_overlays.iter().enumerate() {
+        overlay_by_idx.insert(ov.idx, pos);
+        if !has_role1 || (ov.role & 1) != 0 {
+            victim_tokens.insert(ov.from);
+            victim_tokens.insert(ov.to);
+        }
+    }
+
+    let max_hops = (overlay.max_hops as usize).min(6);
     let threshold = BigUint::from((10_000.0 + overlay.min_spread_bps) as u64);
+    let prefix_floor = BigUint::from((10_000.0 - overlay.max_prefix_drawdown_bps).max(0.0) as u64);
     let min_ratio_f64 = (10_000.0 + overlay.min_spread_bps) / 10_000.0;
     let float_threshold = min_ratio_f64 * FLOAT_SPREAD_SLACK;
     let float_break_threshold = min_ratio_f64 * FLOAT_EARLY_BREAK_MARGIN;
@@ -1452,6 +2148,11 @@ where
         funding_set: &funding_set,
         funding_empty: overlay.funding_empty,
         threshold: &threshold,
+        prefix_pruning_enabled: overlay.prefix_pruning_enabled,
+        prefix_floor: &prefix_floor,
+        overlay_by_idx: &overlay_by_idx,
+        active_overlays: &active_overlays,
+        victim_tokens: &victim_tokens,
         allow_repeated_tokens,
         allow_protocol_repeats,
         effective_required_mask,
@@ -1523,7 +2224,7 @@ where
             }
             let num = &e.num * &p.num;
             let den = &e.den * &p.den;
-            let mut cycle = [0u32; 4];
+            let mut cycle = [0u32; 6];
             cycle[0] = e.idx;
             for i in 0..(p.len as usize) {
                 cycle[1 + i] = p.edge_indices[i];
@@ -1634,7 +2335,7 @@ where
                                 .get_or_insert_with(|| (&e1.num * &e2.num, &e1.den * &e2.den));
                             let num = &*pn * &p.num;
                             let den = &*pd * &p.den;
-                            let mut cycle = [0u32; 4];
+                            let mut cycle = [0u32; 6];
                             cycle[0] = e1.idx;
                             cycle[1] = e2.idx;
                             for k in 0..(p.len as usize) {
@@ -1705,7 +2406,7 @@ where
                                 .get_or_insert_with(|| (&e1.num * &e2.num, &e1.den * &e2.den));
                             let num = &*pn * &p.num;
                             let den = &*pd * &p.den;
-                            let mut cycle = [0u32; 4];
+                            let mut cycle = [0u32; 6];
                             cycle[0] = e2.idx;
                             cycle[1] = e1.idx;
                             for k in 0..(p.len as usize) {
@@ -1716,18 +2417,10 @@ where
                     }
                 }
             } else if max_hops >= 4 {
-                // B3: Bridged 4-hop `e1(u1->v1) -> p1(v1->u2) -> e2(u2->v2) -> p2(v2->u1)`.
+                // B3: Bridged `e1(u1->v1) -> p1(v1->u2) -> e2(u2->v2) -> p2(v2->u1)` (`2 + p1.len + p2.len <= max_hops`).
                 if !allow_repeated_tokens
                     && !allow_protocol_repeats
                     && (e1.from == e2.from || e1.to == e2.to)
-                {
-                    continue;
-                }
-                if !overlay.funding_empty
-                    && !funding_set.contains(&e1.from)
-                    && !funding_set.contains(&e1.to)
-                    && !funding_set.contains(&e2.from)
-                    && !funding_set.contains(&e2.to)
                 {
                     continue;
                 }
@@ -1735,22 +2428,52 @@ where
                 else {
                     continue;
                 };
-                let mut top_p1: [Option<&FrozenBasePath>; BRIDGED_1HOP_TOP_K] =
-                    [None; BRIDGED_1HOP_TOP_K];
-                let mut top_p1_len = 0usize;
-                for p in b1 {
-                    if p.len != 1 || p.uses_any_edge(&stale_or_disabled_base_edges) {
-                        continue;
+                let max_bridge_len = max_hops - 3;
+                let endpoints_funded = overlay.funding_empty
+                    || funding_set.contains(&e1.from)
+                    || funding_set.contains(&e1.to)
+                    || funding_set.contains(&e2.from)
+                    || funding_set.contains(&e2.to);
+
+                let valid_bridge = |p: &FrozenBasePath| -> bool {
+                    if (p.len as usize) > max_bridge_len
+                        || p.uses_any_edge(&stale_or_disabled_base_edges)
+                    {
+                        return false;
+                    }
+                    if !allow_repeated_tokens
+                        && !allow_protocol_repeats
+                        && p.has_internal_token_repeat
+                    {
+                        return false;
                     }
                     if !allow_repeated_pools
                         && (pools_conflict(&e1.pools, &p.pools)
                             || pools_conflict(&e2.pools, &p.pools))
                     {
+                        return false;
+                    }
+                    if !allow_repeated_tokens && !allow_protocol_repeats {
+                        for k in 0..(p.inter_len as usize) {
+                            let tok = p.intermediate_tokens[k];
+                            if tok == e1.from || tok == e1.to || tok == e2.from || tok == e2.to {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                };
+
+                let mut top_p1: [Option<&FrozenBasePath>; BRIDGED_PATH_TOP_K] =
+                    [None; BRIDGED_PATH_TOP_K];
+                let mut top_p1_len = 0usize;
+                for p in b1 {
+                    if !valid_bridge(p) {
                         continue;
                     }
                     top_p1[top_p1_len] = Some(p);
                     top_p1_len += 1;
-                    if top_p1_len >= BRIDGED_1HOP_TOP_K {
+                    if top_p1_len >= BRIDGED_PATH_TOP_K {
                         break;
                     }
                 }
@@ -1758,22 +2481,16 @@ where
                     continue;
                 }
 
-                let mut top_p2: [Option<&FrozenBasePath>; BRIDGED_1HOP_TOP_K] =
-                    [None; BRIDGED_1HOP_TOP_K];
+                let mut top_p2: [Option<&FrozenBasePath>; BRIDGED_PATH_TOP_K] =
+                    [None; BRIDGED_PATH_TOP_K];
                 let mut top_p2_len = 0usize;
                 for p in b2 {
-                    if p.len != 1 || p.uses_any_edge(&stale_or_disabled_base_edges) {
-                        continue;
-                    }
-                    if !allow_repeated_pools
-                        && (pools_conflict(&e1.pools, &p.pools)
-                            || pools_conflict(&e2.pools, &p.pools))
-                    {
+                    if !valid_bridge(p) {
                         continue;
                     }
                     top_p2[top_p2_len] = Some(p);
                     top_p2_len += 1;
-                    if top_p2_len >= BRIDGED_1HOP_TOP_K {
+                    if top_p2_len >= BRIDGED_PATH_TOP_K {
                         break;
                     }
                 }
@@ -1783,11 +2500,38 @@ where
 
                 for a_idx in 0..top_p1_len {
                     let p1 = top_p1[a_idx].unwrap();
+                    let l1 = p1.len as usize;
                     for b_idx in 0..top_p2_len {
-                        expanded += 1;
                         let p2 = top_p2[b_idx].unwrap();
+                        let l2 = p2.len as usize;
+                        let total_hops = 2 + l1 + l2;
+                        if total_hops > max_hops {
+                            continue;
+                        }
+                        expanded += 1;
+                        if !endpoints_funded
+                            && !p1.touches_any_token(&funding_set)
+                            && !p2.touches_any_token(&funding_set)
+                        {
+                            continue;
+                        }
                         if !allow_repeated_pools && pools_conflict(&p1.pools, &p2.pools) {
                             continue;
+                        }
+                        if !allow_repeated_tokens && !allow_protocol_repeats {
+                            let mut inter_hit = false;
+                            'inter_cmp: for k1 in 0..(p1.inter_len as usize) {
+                                let t1 = p1.intermediate_tokens[k1];
+                                for k2 in 0..(p2.inter_len as usize) {
+                                    if t1 == p2.intermediate_tokens[k2] {
+                                        inter_hit = true;
+                                        break 'inter_cmp;
+                                    }
+                                }
+                            }
+                            if inter_hit {
+                                continue;
+                            }
                         }
                         if !pair_exact_only && !p1.exact_only && !p2.exact_only {
                             let prod = pair_f * p1.ratio_f64 * p2.ratio_f64;
@@ -1799,12 +2543,16 @@ where
                             .get_or_insert_with(|| (&e1.num * &e2.num, &e1.den * &e2.den));
                         let num = &*pn * &p1.num * &p2.num;
                         let den = &*pd * &p1.den * &p2.den;
-                        collector.admit_cycle(
-                            &[e1.idx, p1.edge_indices[0], e2.idx, p2.edge_indices[0]],
-                            pair_role,
-                            &num,
-                            &den,
-                        )?;
+                        let mut cycle = [0u32; 6];
+                        cycle[0] = e1.idx;
+                        for k in 0..l1 {
+                            cycle[1 + k] = p1.edge_indices[k];
+                        }
+                        cycle[1 + l1] = e2.idx;
+                        for k in 0..l2 {
+                            cycle[2 + l1 + k] = p2.edge_indices[k];
+                        }
+                        collector.admit_cycle(&cycle[..total_hops], pair_role, &num, &den)?;
                     }
                 }
             }
@@ -1955,15 +2703,25 @@ where
                         }
                     }
 
-                    // C3: 3-overlay + 1-hop base close `[e1, e2, e3, p]` (`p: e3.to -> e1.from`).
-                    if chain_funded && (role123 & effective_required_mask) == effective_required_mask
-                    {
+                    // C3: 3-overlay + base close `[e1, e2, e3, ...p]` (`p: e3.to -> e1.from`, `3 + p.len <= max_hops`).
+                    if (role123 & effective_required_mask) == effective_required_mask {
                         if let Some(bucket) = table.bucket(e3.to, e1.from) {
                             for p in bucket {
-                                if p.len != 1 {
+                                let plen = p.len as usize;
+                                let total_hops = 3 + plen;
+                                if total_hops > max_hops {
                                     continue;
                                 }
                                 expanded += 1;
+                                if !chain_funded && !p.touches_any_token(&funding_set) {
+                                    continue;
+                                }
+                                if !allow_repeated_tokens
+                                    && !allow_protocol_repeats
+                                    && p.has_internal_token_repeat
+                                {
+                                    continue;
+                                }
                                 if p.uses_any_edge(&stale_or_disabled_base_edges) {
                                     continue;
                                 }
@@ -1973,6 +2731,23 @@ where
                                         || pools_conflict(&e3.pools, &p.pools))
                                 {
                                     continue;
+                                }
+                                if !allow_repeated_tokens && !allow_protocol_repeats {
+                                    let mut token_hit = false;
+                                    for k in 0..(p.inter_len as usize) {
+                                        let tok = p.intermediate_tokens[k];
+                                        if tok == e1.from
+                                            || tok == e1.to
+                                            || tok == e2.to
+                                            || tok == e3.to
+                                        {
+                                            token_hit = true;
+                                            break;
+                                        }
+                                    }
+                                    if token_hit {
+                                        continue;
+                                    }
                                 }
                                 if !exact123 && !p.exact_only {
                                     let prod = f123 * p.ratio_f64;
@@ -1985,8 +2760,15 @@ where
                                 });
                                 let num = &*n123 * &p.num;
                                 let den = &*d123 * &p.den;
+                                let mut cycle = [0u32; 6];
+                                cycle[0] = e1.idx;
+                                cycle[1] = e2.idx;
+                                cycle[2] = e3.idx;
+                                for k in 0..plen {
+                                    cycle[3 + k] = p.edge_indices[k];
+                                }
                                 collector.admit_cycle(
-                                    &[e1.idx, e2.idx, e3.idx, p.edge_indices[0]],
+                                    &cycle[..total_hops],
                                     role123,
                                     &num,
                                     &den,
@@ -2313,5 +3095,163 @@ mod tests {
         );
         assert_eq!(cycles.len(), 1);
         assert_eq!(cycles[0].0, vec![2, 0, 3, 1]);
+    }
+
+    #[test]
+    fn c3_5hop_frozen_closure_finds_6hop_cycle_and_respects_prefix_drawdown() {
+        // Tokens: 0=WETH, 1=T1, 2=T2, 3=T3, 4=T4, 5=MID
+        let tokens = ["WETH", "T1", "T2", "T3", "T4", "MID"];
+        let edges = vec![
+            // 0: fast WETH -> MID (1:1, pool 0)
+            (0, 5, 0, 100, 100, Some((100, 100))),
+            // 1..=5: 5-hop base chain WETH -> T1 -> T2 -> T3 -> T4 -> MID
+            (0, 1, 1, 9_940, 10_000, Some((9_940, 10_000))), // -60 bps
+            (1, 2, 2, 10_010, 10_000, Some((10_010, 10_000))),
+            (2, 3, 3, 10_010, 10_000, Some((10_010, 10_000))),
+            (3, 4, 4, 9_940, 10_000, Some((9_940, 10_000))), // -60 bps
+            (4, 5, 5, 10_070, 10_000, Some((10_070, 10_000))),
+            // 6: hit MID -> WETH (base 1:1, overlay +70 bps -> 10_070/10_000, pool 6)
+            (5, 0, 6, 10_000, 10_000, Some((10_000, 10_000))),
+        ];
+        let session = init_session(&edges, &tokens, 7, None);
+        // Build closure with ONLY endpoints [0 (WETH), 5 (MID)] in H -- intermediate T1..T4 are non-hub tokens!
+        session.build_frozen_closure(&[0, 5], true).unwrap();
+        let table = session.frozen_closure().unwrap();
+        let bucket = table.bucket(0, 5).expect("bucket (0, 5) must exist");
+        assert!(
+            bucket.iter().any(|p| p.len == 5 && p.edge_indices == [1, 2, 3, 4, 5]),
+            "5-hop base path must be synthesized into bucket (WETH, MID)"
+        );
+
+        // With prefix_pruning_enabled = false and max_hops = 6, BOTH 2-hop [0, 6] and 6-hop [1, 2, 3, 4, 5, 6] close!
+        let all_cycles = run_closure_overlay(
+            &session,
+            &[(6, true, 10_070, 10_000, 1)],
+            &[0],
+            false,
+            1.0,
+            6.0,
+            true,
+            1,
+        );
+        let paths: Vec<Vec<usize>> = all_cycles.iter().map(|c| c.0.clone()).collect();
+        assert!(paths.contains(&vec![0, 6]));
+        assert!(paths.contains(&vec![1, 2, 3, 4, 5, 6]));
+
+        // With prefix_pruning_enabled = true on overlay edge 2 (T1 -> T2 at +25 bps),
+        // the unique positive victim seed is (e2, e3) at +35.0 bps; expanding either left (e1=-80 bps)
+        // or right (e4=-80 bps) dips to -45.3 bps before e5 (+170 bps) lifts the full 6-hop cycle to +43.0 bps.
+        // Thus strict 30 bps drawdown prunes the -45.3 bps dip while 100 bps drawdown admits it!
+        let drawdown_edges = vec![
+            (0, 5, 0, 100, 100, Some((100, 100))),
+            (0, 1, 1, 9_920, 10_000, Some((9_920, 10_000))), // -80 bps
+            (1, 2, 2, 10_025, 10_000, Some((10_025, 10_000))), // +25 bps
+            (2, 3, 3, 10_010, 10_000, Some((10_010, 10_000))), // +10 bps
+            (3, 4, 4, 9_920, 10_000, Some((9_920, 10_000))), // -80 bps
+            (4, 5, 5, 10_170, 10_000, Some((10_170, 10_000))), // +170 bps
+            (5, 0, 6, 10_000, 10_000, Some((10_000, 10_000))), // 0 bps
+        ];
+        let session_all_hubs = init_session(&drawdown_edges, &tokens, 7, None);
+        session_all_hubs
+            .build_frozen_closure(&[0, 1, 2, 3, 4, 5], true)
+            .unwrap();
+        let (words, offsets) = pack_u32_words(&[(10_025, 10_000, Some((10_025, 10_000)))]);
+        let run_with_drawdown = |drawdown_bps: f64| -> Vec<Vec<usize>> {
+            let mut out = Vec::new();
+            session_all_hubs
+                .enumerate_with_frozen_closure_slices(
+                    CompactJointOverlaySlices {
+                        indices: &[2],
+                        has_value: &[1],
+                        val_float: &[1.0025],
+                        quote_float: &[1.0025],
+                        bigint_words: &words,
+                        bigint_offsets: &offsets,
+                        signal_buys: &[],
+                        signal_sells: &[],
+                        funding_tokens: &[0],
+                        funding_empty: false,
+                        min_spread_bps: 10.0,
+                        max_hops: 6.0,
+                        allow_repeated_pools: false,
+                        allow_repeated_tokens: false,
+                        allow_protocol_repeats: true,
+                        prefix_pruning_enabled: true,
+                        max_prefix_drawdown_bps: drawdown_bps,
+                        hop_tokens_per_step: 0.0,
+                        deadline_at_ms: f64::INFINITY,
+                        threads: 1,
+                        memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
+                        max_results: None,
+                        require_overlay_edge: true,
+                        overlay_role_mask: Some(&[1]),
+                        required_role_mask: 1,
+                    },
+                    |p, _, _| {
+                        out.push(p.to_vec());
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            out
+        };
+        assert!(
+            !run_with_drawdown(30.0).contains(&vec![1, 2, 3, 4, 5, 6]),
+            "30 bps drawdown must prune 6-hop branch dipping past -30 bps"
+        );
+        assert!(
+            run_with_drawdown(100.0).contains(&vec![1, 2, 3, 4, 5, 6]),
+            "100 bps drawdown must admit 6-hop branch staying within -100 bps"
+        );
+    }
+
+    #[test]
+    fn p02_3hop_closure_preserves_4hop_erc4626_protocol_reentry_for_m1_dst_and_m2_src() {
+        // Tokens: 0=WETH, 1=USDC, 2=sUSDC
+        // 0: WETH -> USDC (swap, pool 0)
+        // 1: USDC -> sUSDC (swap, pool 1)
+        // 2: sUSDC -> USDC (protocol redeem, pool 2, is_protocol = true)
+        // 3: USDC -> WETH (swap, pool 3)
+        let tokens = ["WETH", "USDC", "sUSDC"];
+        let edges = vec![
+            (0, 1, 0, 10_000, 10_000, Some((10_000, 10_000))),
+            (1, 2, 1, 10_000, 10_000, Some((10_000, 10_000))),
+            (2, 1, 2, 10_000, 10_000, Some((10_000, 10_000))),
+            (1, 0, 3, 10_000, 10_000, Some((10_000, 10_000))),
+        ];
+        let session = init_session(&edges, &tokens, 4, Some(&[0, 0, 1, 0]));
+        session.build_frozen_closure(&[0, 1, 2], true).unwrap();
+
+        // Case A (`m1 == dst`): overlay on edge 1 (USDC -> sUSDC, +500 bps), 3-hop base path [2, 3, 0] (`sUSDC -> USDC -> WETH -> USDC`).
+        let cycles_a = run_closure_overlay(
+            &session,
+            &[(1, true, 10_500, 10_000, 1)],
+            &[0],
+            false,
+            10.0,
+            6.0,
+            true,
+            1,
+        );
+        assert!(
+            cycles_a.iter().any(|c| c.0 == vec![0, 1, 2, 3]),
+            "3-hop closure must preserve 4-hop ERC-4626 cycle when overlay is on USDC->sUSDC (m1 == dst)"
+        );
+
+        // Case B (`m2 == src`): overlay on protocol edge 2 (sUSDC -> USDC, +500 bps), 3-hop base path [3, 0, 1] (`USDC -> WETH -> USDC -> sUSDC`).
+        let cycles_b = run_closure_overlay(
+            &session,
+            &[(2, true, 10_500, 10_000, 1)],
+            &[0],
+            false,
+            10.0,
+            6.0,
+            true,
+            1,
+        );
+        assert!(
+            cycles_b.iter().any(|c| c.0 == vec![0, 1, 2, 3]),
+            "3-hop closure must preserve 4-hop ERC-4626 cycle when overlay is on protocol sUSDC->USDC (m2 == src)"
+        );
     }
 }

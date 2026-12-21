@@ -9,6 +9,7 @@ import {
   type WethSweepEncodingMode,
 } from "../../shared/coinbase-bribe.js";
 import { ADDR } from "../../shared/constants/addresses.js";
+import { supportsBotVmV4TrySubscripts } from "../../shared/executor/botvm-executor.js";
 import { isBotVmV4CompactDynamicScript } from "../../shared/executor/botvm-v4-dynamic-compiler.js";
 import { prepareGzipJsonRpcFetchInit } from "../../shared/rpc/gzip-json-rpc-provider.js";
 import {
@@ -16,6 +17,13 @@ import {
   type WethPaymentPlan,
   type ExecutionPaymentInput,
 } from "../../shared/submission-fees.js";
+import {
+  buildPackedMultiCyclePayload,
+  evaluatePackedMultiCycleSettlement,
+  isMultiCyclePackingEnabled,
+  selectDisjointWethCycles,
+  type PackableCycleCandidate,
+} from "../execution/disjoint-cycle-packer.js";
 import { settleVerifiedExecution } from "../execution/execution-settlement.js";
 import { createSolverSearchSession } from "../execution/solver-search-session.js";
 import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
@@ -1895,6 +1903,12 @@ export class VictimOverlayEvaluator {
       const v5DynamicSweep =
         nativeSweep &&
         (compiler.dynamicShareSweepSupported ?? supportsBotVmV5DynamicSweep(compiler.executorRuntimeCode));
+      const v4TrySubscripts = compiler.executorRuntimeCode
+        ? supportsBotVmV4TrySubscripts(compiler.executorRuntimeCode)
+        : v5DynamicSweep;
+      const multiCyclePackingEnabled = isMultiCyclePackingEnabled(
+        process.env.SEARCHER_MULTI_CYCLE_PACKING,
+      );
 
       type BucketPipelineResult = {
         readonly outcome: BackrunEvaluationOutcome;
@@ -3046,15 +3060,181 @@ export class VictimOverlayEvaluator {
               return p;
             };
 
+            const tryUpgradeWaveWithDisjointPacking = async (
+              primaryWave: BackrunEvaluatedWave,
+              waveNum: 1 | 2,
+            ): Promise<BackrunEvaluatedWave> => {
+              if (
+                !multiCyclePackingEnabled ||
+                !v5DynamicSweep ||
+                !v4TrySubscripts ||
+                coarseBatchRes.winners.length < 2 ||
+                primaryWave.profitToken?.toLowerCase() !== WETH_LOWER ||
+                r3bController.signal.aborted ||
+                Date.now() >= r3bDeadlineAtMs
+              ) {
+                return primaryWave;
+              }
+
+              const packCandidates: PackableCycleCandidate<CoarseWinner>[] = [];
+              for (const w of coarseBatchRes.winners) {
+                if (
+                  w.trial.profitToken.toLowerCase() !== WETH_LOWER ||
+                  w.grossProfitWeth <= 0n ||
+                  w.estNetWei <= 0n ||
+                  !standingAllowed(w.trial.edgeIds) ||
+                  quoteGuard(w.trial.edgeIds).checkQuoteValidity?.()
+                ) {
+                  continue;
+                }
+                const resSet = new Set<string>();
+                for (const eid of w.trial.edgeIds) {
+                  const edgeRec = this.opts.graph.getEdge(eid);
+                  if (edgeRec) {
+                    resSet.add(edgeRec.instanceKey);
+                    for (const r of edgeRec.resources) resSet.add(r);
+                    for (const cr of edgeRec.conflictResources) resSet.add(cr);
+                  } else {
+                    resSet.add(eid);
+                  }
+                }
+                packCandidates.push({
+                  cycleIndex: w.trial.cycleIndex,
+                  edgeIds: w.trial.edgeIds,
+                  conflictResources: [...resSet],
+                  profitToken: w.trial.profitToken,
+                  amountInWeth: w.trial.amountInWeth,
+                  grossProfitWeth: w.grossProfitWeth,
+                  estNetWei: w.estNetWei,
+                  gasUsed: w.simResult?.gasUsed ?? w.gasUsed,
+                  ...(w.preRefundInnerGasUsed !== undefined
+                    ? { preRefundInnerGasUsed: w.preRefundInnerGasUsed }
+                    : {}),
+                  ...(w.simResult?.standaloneTxGasMeasured
+                    ? { standaloneTxGasMeasured: true }
+                    : {}),
+                  executeCalldataHex: w.simResult?.calldata ?? w.trial.executeCalldataHex,
+                  meta: w,
+                });
+              }
+
+              const selected = selectDisjointWethCycles({
+                multiCyclePackingEnabled,
+                v5DynamicSweep,
+                v4TrySubscripts,
+                candidates: packCandidates,
+                primaryCycleIndex: bestCoarse.trial.cycleIndex,
+              });
+              if (!selected) return primaryWave;
+
+              try {
+                const packedPayload = buildPackedMultiCyclePayload(
+                  selected,
+                  compiler.preferRawEntry ?? true,
+                );
+                const mergedGuard = quoteGuard(packedPayload.mergedEdgeIds);
+                if (
+                  mergedGuard.checkQuoteValidity?.() ||
+                  !standingAllowed(packedPayload.mergedEdgeIds)
+                ) {
+                  return primaryWave;
+                }
+
+                const packedSim = await compiler.simulator!.simulateScriptExecution(
+                  {
+                    profitToken: ADDR.WETH,
+                    scriptHex: packedPayload.packedScriptHex,
+                  },
+                  {
+                    source: simSource,
+                    header: simHeader,
+                    captureAmountEvidence: false,
+                    prefixCalls: ethPrefixCalls,
+                    ...(bucketHasStateDiff ? { extraStateDiffOverrides: bucketCfg.extraStateDiff } : {}),
+                    ...(bucketCfg.feeRecipient ? { blockFeeRecipient: bucketCfg.feeRecipient } : {}),
+                    signal: r3bController.signal,
+                    deadlineAtMs: r3bDeadlineAtMs,
+                  },
+                );
+                totalTrialsSimulated++;
+                if (!packedSim.success || packedSim.grossProfit <= 0n || packedSim.gasUsed <= 0n) {
+                  return primaryWave;
+                }
+
+                const packedEval = evaluatePackedMultiCycleSettlement({
+                  payload: packedPayload,
+                  packedGrossWeth: packedSim.grossProfit,
+                  packedBilledTxGas: packedSim.gasUsed,
+                  packedPreRefundInnerGas: getPreRefundInnerGasUsed(packedSim),
+                  preWethBalance: packedSim.preProfitTokenBalance ?? primaryWave.preWethBalance,
+                  primarySingleBidWei: primaryWave.coinbaseBidWei,
+                  primarySingleNetWei: primaryWave.expectedNetProfitWei,
+                  ...(primaryWave.wethPayment?.input !== undefined
+                    ? { primarySingleInput: primaryWave.wethPayment.input }
+                    : {}),
+                  nextBaseFee,
+                  minNetProfitWei: this.minNetProfitWei,
+                  bribeBps: this.bribeBps,
+                  walletBalance: effectiveWalletBalance,
+                  ...(this.opts.walletFloorWei !== undefined
+                    ? { walletFloorWei: this.opts.walletFloorWei }
+                    : {}),
+                  executorAddress: compiler.executorAddress,
+                  ownerAddress: compiler.ownerAddress,
+                  nativeSweepSupported: nativeSweep,
+                  fastV3SweepSupported: fastV3Sweep,
+                  ...(compiler.preferRawEntry !== undefined
+                    ? { useRawEntry: compiler.preferRawEntry }
+                    : {}),
+                });
+                if (!packedEval || mergedGuard.checkQuoteValidity?.()) {
+                  return primaryWave;
+                }
+
+                recordFinalGross(packedSim.grossProfit);
+                return {
+                  wave: waveNum,
+                  victimTxHash: tx.hash,
+                  targetBlock,
+                  replacementUuid,
+                  ...bucketWaveMeta,
+                  ...mergedGuard,
+                  edgeIds: packedPayload.mergedEdgeIds,
+                  amountInWeth: packedPayload.totalAmountInWeth,
+                  profitToken: ADDR.WETH,
+                  expectedGrossProfitRaw: packedSim.grossProfit,
+                  expectedGrossProfitWeth: packedSim.grossProfit,
+                  wethPayment: packedEval.wethPayment,
+                  bribeMode: packedEval.decision.bribeMode,
+                  maxPriorityFeePerGas: packedEval.decision.maxPriorityFeePerGas,
+                  nativeSweepSupported: nativeSweep,
+                  fastV3SweepSupported: fastV3Sweep,
+                  dynamicShareSweepSupported: true,
+                  preWethBalance: packedEval.wethPayment.input.preWethBalance,
+                  executeCalldataHex: packedPayload.packedExecuteCalldataHex,
+                  sweepCalldataHex: packedEval.sweepCalldataHex,
+                  sweepMode: packedEval.sweepMode,
+                  expectedBaseGasCostWei: packedEval.decision.baseGasCostWei,
+                  coinbaseBidWei: packedEval.decision.coinbaseBidWei,
+                  expectedNetProfitWei: packedEval.decision.expectedNetProfitWei,
+                  gasUsed: packedEval.decision.totalGasUsed,
+                  nextBaseFeePerGas: nextBaseFee,
+                  evalMs: performance.now() - startedAt,
+                };
+              } catch {
+                return primaryWave;
+              }
+            };
+
             try {
               const isV4CompactWave1 = isBotVmV4CompactDynamicScript(
                 bestCoarse.simResult?.scriptHex ?? bestCoarse.trial.executeCalldataHex,
               );
               const isStateStreamFast = ctx.victimSource === "builder-state-stream" && bestCoarse.simResult !== undefined;
               if (isStateStreamFast) {
-                // 1-RTT State-Stream Wave 1: dispatch immediately from `simulateBatch` (0 extra serial RPCs),
-                // using conservative EIP-2028/EIP-7623 standalone gas padding so net-profit/priority-fee
-                // guards never underestimate L1 gas.
+                // 1-RTT State-Stream Wave 1: dispatch immediately from `simulateBatch` (0 extra serial RPCs).
+                // When C1 local standalone gas verification measured exact tx gas (`standaloneTxGasMeasured`),
+                // use `gasUsed` directly without conservative batch padding.
                 const batchWaveSim: EthSimulateV1SimulationResult = {
                   ...bestCoarse.simResult!,
                   ...(bestCoarse.simResult!.preProfitTokenBalance !== undefined
@@ -3065,10 +3245,12 @@ export class VictimOverlayEvaluator {
                   ...(bestCoarse.preRefundInnerGasUsed !== undefined
                     ? { preRefundInnerGasUsed: bestCoarse.preRefundInnerGasUsed }
                     : {}),
-                  gasUsed: conservativeStandaloneGasFromBatch(
-                    bestCoarse.simResult!.gasUsed,
-                    bestCoarse.simResult!.calldata,
-                  ),
+                  gasUsed: bestCoarse.simResult!.standaloneTxGasMeasured
+                    ? bestCoarse.simResult!.gasUsed
+                    : conservativeStandaloneGasFromBatch(
+                        bestCoarse.simResult!.gasUsed,
+                        bestCoarse.simResult!.calldata,
+                      ),
                 };
                 const batchWave1 = buildEvaluatedWaveFromSimResult(
                   bestCoarse.trial,
@@ -3078,10 +3260,15 @@ export class VictimOverlayEvaluator {
                   bestCoarse.preRefundInnerGasUsed,
                 );
                 if (!("failedOutcome" in batchWave1)) {
-                  diagSweepMode = batchWave1.sweepMode;
-                  diagBestGasUsed = batchWaveSim.gasUsed;
-                  dispatchWaveAsync(batchWave1);
-                  winningWave = batchWave1;
+                  const chosenWave1 = await tryUpgradeWaveWithDisjointPacking(batchWave1, 1);
+                  diagSweepMode = chosenWave1.sweepMode;
+                  diagBestGasUsed =
+                    chosenWave1.wethPayment?.input.rawSwapGasUsed ?? batchWaveSim.gasUsed;
+                  if (chosenWave1.expectedGrossProfitWeth > diagBestGrossWeth) {
+                    diagBestGrossWeth = chosenWave1.expectedGrossProfitWeth;
+                  }
+                  dispatchWaveAsync(chosenWave1);
+                  winningWave = chosenWave1;
                 } else {
                   terminalFailedOutcome = batchWave1.failedOutcome;
                 }
@@ -3286,10 +3473,12 @@ export class VictimOverlayEvaluator {
                               ...(bestRefine.preRefundInnerGasUsed !== undefined
                                 ? { preRefundInnerGasUsed: bestRefine.preRefundInnerGasUsed }
                                 : {}),
-                              gasUsed: conservativeStandaloneGasFromBatch(
-                                bestRefine.simResult.gasUsed,
-                                bestRefine.simResult.calldata,
-                              ),
+                              gasUsed: bestRefine.simResult.standaloneTxGasMeasured
+                                ? bestRefine.simResult.gasUsed
+                                : conservativeStandaloneGasFromBatch(
+                                    bestRefine.simResult.gasUsed,
+                                    bestRefine.simResult.calldata,
+                                  ),
                             };
                             const refWave = buildEvaluatedWaveFromSimResult(
                               bestRefine.trial,
@@ -3373,11 +3562,38 @@ export class VictimOverlayEvaluator {
                       bestCoarse.preRefundInnerGasUsed,
                     );
                     if (!("failedOutcome" in wave1)) {
-                      diagSweepMode = wave1.sweepMode;
-                      dispatchWaveAsync(wave1);
-                      winningWave = wave1;
+                      const chosenWave1 = await tryUpgradeWaveWithDisjointPacking(wave1, 1);
+                      diagSweepMode = chosenWave1.sweepMode;
+                      diagBestGasUsed =
+                        chosenWave1.wethPayment?.input.rawSwapGasUsed ?? loweringOutcome.finalSim.gasUsed;
+                      if (chosenWave1.expectedGrossProfitWeth > diagBestGrossWeth) {
+                        diagBestGrossWeth = chosenWave1.expectedGrossProfitWeth;
+                      }
+                      dispatchWaveAsync(chosenWave1);
+                      winningWave = chosenWave1;
                     } else {
                       terminalFailedOutcome = wave1.failedOutcome;
+                    }
+                  } else if (!lowerProfitableSimulation && multiCyclePackingEnabled && v5DynamicSweep && v4TrySubscripts) {
+                    const wave1Candidate = buildEvaluatedWaveFromSimResult(
+                      bestCoarse.trial,
+                      unloweredSim,
+                      1,
+                      undefined,
+                      bestCoarse.preRefundInnerGasUsed,
+                    );
+                    if (!("failedOutcome" in wave1Candidate)) {
+                      const chosenWave1 = await tryUpgradeWaveWithDisjointPacking(wave1Candidate, 1);
+                      diagSweepMode = chosenWave1.sweepMode;
+                      diagBestGasUsed =
+                        chosenWave1.wethPayment?.input.rawSwapGasUsed ?? unloweredSim.gasUsed;
+                      if (chosenWave1.expectedGrossProfitWeth > diagBestGrossWeth) {
+                        diagBestGrossWeth = chosenWave1.expectedGrossProfitWeth;
+                      }
+                      dispatchWaveAsync(chosenWave1);
+                      winningWave = chosenWave1;
+                    } else {
+                      terminalFailedOutcome = wave1Candidate.failedOutcome;
                     }
                   } else {
                     const loweringOutcome = await runFinalSimWithLowering<BackrunEvaluatedWave>({

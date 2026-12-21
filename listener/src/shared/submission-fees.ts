@@ -405,12 +405,22 @@ export function cappedBribeWei(distributable: bigint, bribeBps: bigint, minimumN
   return bid < ceiling ? bid : ceiling;
 }
 
+export interface MultiCycleSurvivalConstraint {
+  readonly primaryGrossProfitWeth: bigint;
+  readonly worstPrimaryAloneGasUnits: bigint;
+  readonly primarySingleInput?: WethPaymentInput;
+}
+
 export type WethPaymentInput = Omit<Parameters<typeof selectOptimalWethBribeMode>[0],
   "computeBribeWei" | "gasVarianceBuffer"> & {
   readonly bribeBps: bigint;
   /** The actual simulation delta may exceed the haircut-adjusted EV valuation. */
   readonly simulatedProfitWeth?: bigint;
   readonly useRawEntry?: boolean;
+  /** Require 0x17 dynamic share sweep (forbids downgrade to fixed 0x10 or EIP-1559 priority-fee mode on N+2 repricing). */
+  readonly requireDynamicShareSweep?: boolean;
+  /** Multi-cycle survival & Pareto dominance constraints preserved across multi-block target repricing. */
+  readonly multiCycleSurvival?: MultiCycleSurvivalConstraint;
 };
 
 export interface WethPaymentPlan extends OptimalWethBribeSelection {
@@ -429,7 +439,36 @@ function planWethPayment(input: WethPaymentInput): WethPaymentPlan | null {
     preferDynamicShareSweep,
     computeBribeWei: dist => cappedBribeWei(dist, input.bribeBps, input.minNetProfitWei),
   });
-  return selection && Object.freeze({ ...selection, input: Object.freeze({ ...input }) });
+  if (!selection) return null;
+  if (input.requireDynamicShareSweep && !selection.dynamicShareSweep) {
+    return null;
+  }
+  if (input.multiCycleSurvival) {
+    const { primaryGrossProfitWeth, worstPrimaryAloneGasUnits, primarySingleInput } =
+      input.multiCycleSurvival;
+    const effectiveMinNetWei = input.minNetProfitWei > 0n ? input.minNetProfitWei : 1n;
+    const minBribeDist = shareBps > 0n ? (9_999n + shareBps) / shareBps : 1n;
+    const reqDist =
+      effectiveMinNetWei + 1n >= minBribeDist ? effectiveMinNetWei + 1n : minBribeDist;
+    if (primaryGrossProfitWeth < worstPrimaryAloneGasUnits * input.nextBaseFee + reqDist) {
+      return null;
+    }
+    if (primarySingleInput) {
+      const singlePlan = planWethPayment({
+        ...primarySingleInput,
+        nextBaseFee: input.nextBaseFee,
+        minNetProfitWei: input.minNetProfitWei,
+      });
+      if (
+        singlePlan &&
+        (selection.coinbaseBidWei <= singlePlan.coinbaseBidWei ||
+          selection.expectedNetProfitWei < singlePlan.expectedNetProfitWei)
+      ) {
+        return null;
+      }
+    }
+  }
+  return Object.freeze({ ...selection, input: Object.freeze({ ...input }) });
 }
 
 /** Transport-neutral mapping from the approved plan to signer inputs. */

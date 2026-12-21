@@ -1135,6 +1135,8 @@ struct StreamRunR2Request {
     #[serde(default)]
     #[allow(dead_code)]
     learn_on_miss: Option<bool>,
+    #[serde(default)]
+    skip_witness: bool,
     envelopes: Vec<StreamEnvelope>,
 }
 
@@ -1170,6 +1172,8 @@ struct ParsedEnvelope {
 struct StreamCallOutcome {
     status: String,
     gas_used: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pre_refund_inner_gas_used: Option<String>,
     return_data: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -1613,6 +1617,7 @@ fn parse_envelopes(
     envelopes: &[StreamEnvelope],
     code_bundles: &HashMap<String, Bytecode>,
     default_base_fee: u64,
+    skip_witness: bool,
 ) -> Result<(Vec<ParsedEnvelope>, Vec<String>)> {
     let mut missing_bundles: HashSet<String> = HashSet::new();
     let mut parsed = Vec::with_capacity(envelopes.len());
@@ -1634,7 +1639,11 @@ fn parse_envelopes(
                 gas_price: u128::from(call.gas_price.unwrap_or(default_base_fee)),
             });
         }
-        let probe_calls_hash = compute_probe_calls_hash(chain_id, &calls);
+        let probe_calls_hash = if skip_witness {
+            B256::ZERO
+        } else {
+            compute_probe_calls_hash(chain_id, &calls)
+        };
         parsed.push(ParsedEnvelope {
             id: env.id.clone().unwrap_or_else(|| format!("env-{idx}")),
             probe_calls_hash,
@@ -1788,18 +1797,21 @@ fn run_envelope_with_witness(
                     ExecutionResult::Success { output, .. } => StreamCallOutcome {
                         status: "0x1".to_string(),
                         gas_used: format!("{gas_used:#x}"),
+                        pre_refund_inner_gas_used: None,
                         return_data: format!("0x{}", hex::encode(output.data().as_ref())),
                         error: None,
                     },
                     ExecutionResult::Revert { output, .. } => StreamCallOutcome {
                         status: "0x0".to_string(),
                         gas_used: format!("{gas_used:#x}"),
+                        pre_refund_inner_gas_used: None,
                         return_data: format!("0x{}", hex::encode(output.as_ref())),
                         error: Some("revert".to_string()),
                     },
                     ExecutionResult::Halt { reason, .. } => StreamCallOutcome {
                         status: "0x0".to_string(),
                         gas_used: format!("{gas_used:#x}"),
+                        pre_refund_inner_gas_used: None,
                         return_data: "0x".to_string(),
                         error: Some(format!("halt: {reason:?}")),
                     },
@@ -1924,6 +1936,169 @@ fn run_envelope_with_witness(
     }
 
     (final_outcome, false)
+}
+
+/// Direct zero-witness envelope execution (`skipWitness == true`):
+/// bypasses `ProbeWitnessLru`, `TrackingStreamDb`, and `ProbeWitnessInspector` completely
+/// (zero witness evictions, zero per-opcode inspector overhead) while running directly on
+/// `CacheDB<OverlayStreamDb>` and reporting `pre_refund_inner_gas_used` alongside `gas_used`.
+fn run_envelope_direct(
+    base: &Arc<StreamBaseCache>,
+    chain_id: u64,
+    block_env: &BlockEnv,
+    profile: MainnetProfile,
+    env: &ParsedEnvelope,
+    deadline: Option<Instant>,
+) -> StreamEnvelopeOutcome {
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return StreamEnvelopeOutcome {
+            id: env.id.clone(),
+            ok: false,
+            timed_out: Some(true),
+            cache_miss: None,
+            miss_kind: None,
+            miss_address: None,
+            miss_slot: None,
+            evm_error: None,
+            calls: Vec::new(),
+        };
+    }
+
+    let overlay = match OverlayStreamDb::new(Arc::clone(base), &env.overrides) {
+        Ok(ov) => ov,
+        Err(miss) => {
+            return StreamEnvelopeOutcome {
+                id: env.id.clone(),
+                ok: false,
+                timed_out: None,
+                cache_miss: Some(miss.to_string()),
+                miss_kind: Some(miss.kind().to_string()),
+                miss_address: miss.address(),
+                miss_slot: miss.slot(),
+                evm_error: None,
+                calls: Vec::new(),
+            };
+        }
+    };
+
+    let mut db = CacheDB::new(overlay);
+    let mut outcomes = Vec::with_capacity(env.calls.len());
+
+    for call in &env.calls {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return StreamEnvelopeOutcome {
+                id: env.id.clone(),
+                ok: false,
+                timed_out: Some(true),
+                cache_miss: None,
+                miss_kind: None,
+                miss_address: None,
+                miss_slot: None,
+                evm_error: None,
+                calls: outcomes,
+            };
+        }
+
+        let intrinsic_gas = tx_intrinsic_gas(call.data.as_ref());
+        let tx = TxEnv::builder()
+            .tx_type(Some(0))
+            .caller(call.from)
+            .to(call.to)
+            .gas_limit(call.gas_limit)
+            .gas_price(call.gas_price)
+            .gas_priority_fee(None)
+            .value(call.value)
+            .data(call.data.clone())
+            .chain_id(Some(chain_id))
+            .build_fill();
+
+        let ctx = Context::mainnet()
+            .modify_cfg_chained(|cfg| {
+                cfg.chain_id = chain_id;
+                cfg.set_spec_and_mainnet_gas_params(profile.spec);
+                cfg.blob_base_fee_update_fraction = Some(profile.blob_fraction);
+                cfg.max_blobs_per_tx = Some(if profile.spec == SpecId::OSAKA { 6 } else { 9 });
+                cfg.disable_eip3607 = true;
+                cfg.disable_nonce_check = true;
+                cfg.tx_chain_id_check = false;
+            })
+            .with_block(block_env.clone())
+            .with_db(&mut db);
+        let mut evm = ctx.build_mainnet();
+        match evm.transact(tx) {
+            Ok(res_and_state) => {
+                let gas_used = res_and_state.result.tx_gas_used();
+                let pre_refund_inner = res_and_state
+                    .result
+                    .gas()
+                    .total_gas_spent()
+                    .saturating_sub(intrinsic_gas);
+                let outcome = match &res_and_state.result {
+                    ExecutionResult::Success { output, .. } => StreamCallOutcome {
+                        status: "0x1".to_string(),
+                        gas_used: format!("{gas_used:#x}"),
+                        pre_refund_inner_gas_used: Some(format!("{pre_refund_inner:#x}")),
+                        return_data: format!("0x{}", hex::encode(output.data().as_ref())),
+                        error: None,
+                    },
+                    ExecutionResult::Revert { output, .. } => StreamCallOutcome {
+                        status: "0x0".to_string(),
+                        gas_used: format!("{gas_used:#x}"),
+                        pre_refund_inner_gas_used: Some(format!("{pre_refund_inner:#x}")),
+                        return_data: format!("0x{}", hex::encode(output.as_ref())),
+                        error: Some("revert".to_string()),
+                    },
+                    ExecutionResult::Halt { reason, .. } => StreamCallOutcome {
+                        status: "0x0".to_string(),
+                        gas_used: format!("{gas_used:#x}"),
+                        pre_refund_inner_gas_used: Some(format!("{pre_refund_inner:#x}")),
+                        return_data: "0x".to_string(),
+                        error: Some(format!("halt: {reason:?}")),
+                    },
+                };
+                db.commit(res_and_state.state);
+                outcomes.push(outcome);
+            }
+            Err(EVMError::Database(miss)) => {
+                return StreamEnvelopeOutcome {
+                    id: env.id.clone(),
+                    ok: false,
+                    timed_out: None,
+                    cache_miss: Some(miss.to_string()),
+                    miss_kind: Some(miss.kind().to_string()),
+                    miss_address: miss.address(),
+                    miss_slot: miss.slot(),
+                    evm_error: None,
+                    calls: outcomes,
+                };
+            }
+            Err(err) => {
+                return StreamEnvelopeOutcome {
+                    id: env.id.clone(),
+                    ok: false,
+                    timed_out: None,
+                    cache_miss: None,
+                    miss_kind: None,
+                    miss_address: None,
+                    miss_slot: None,
+                    evm_error: Some(format!("evm-error: {err}")),
+                    calls: outcomes,
+                };
+            }
+        }
+    }
+
+    StreamEnvelopeOutcome {
+        id: env.id.clone(),
+        ok: true,
+        timed_out: None,
+        cache_miss: None,
+        miss_kind: None,
+        miss_address: None,
+        miss_slot: None,
+        evm_error: None,
+        calls: outcomes,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2329,6 +2504,7 @@ impl EngineCore {
                 &req.envelopes,
                 &guard.code_bundles,
                 block_env.basefee,
+                req.skip_witness,
             )?;
             missing_required.append(&mut missing_inline);
             missing_required.sort();
@@ -2369,39 +2545,50 @@ impl EngineCore {
 
         let parsed_arc = Arc::new(parsed_envelopes);
         let snap_arc = snapshot;
-        let witness_arc = Arc::clone(&self.witness_cache);
         let benv_arc = Arc::new(block_env);
         let chain_id = req.chain_id;
 
-        let pairs = self.pool.execute_parallel(
-            parsed_arc.len(),
-            workers,
-            Arc::new(move |idx| {
-                let env = &parsed_arc[idx];
-                run_envelope_with_witness(
-                    &snap_arc,
-                    &witness_arc,
-                    parent_hash,
-                    chain_id,
-                    &benv_arc,
-                    profile,
-                    env,
-                    deadline,
-                )
-            }),
-        );
-
         let mut witness_hits = 0usize;
         let mut witness_misses = 0usize;
-        let mut outcomes = Vec::with_capacity(pairs.len());
-        for (out, was_hit) in pairs {
-            if was_hit {
-                witness_hits += 1;
-            } else {
-                witness_misses += 1;
+        let outcomes = if req.skip_witness {
+            self.pool.execute_parallel(
+                parsed_arc.len(),
+                workers,
+                Arc::new(move |idx| {
+                    let env = &parsed_arc[idx];
+                    run_envelope_direct(&snap_arc, chain_id, &benv_arc, profile, env, deadline)
+                }),
+            )
+        } else {
+            let witness_arc = Arc::clone(&self.witness_cache);
+            let pairs = self.pool.execute_parallel(
+                parsed_arc.len(),
+                workers,
+                Arc::new(move |idx| {
+                    let env = &parsed_arc[idx];
+                    run_envelope_with_witness(
+                        &snap_arc,
+                        &witness_arc,
+                        parent_hash,
+                        chain_id,
+                        &benv_arc,
+                        profile,
+                        env,
+                        deadline,
+                    )
+                }),
+            );
+            let mut out_vec = Vec::with_capacity(pairs.len());
+            for (out, was_hit) in pairs {
+                if was_hit {
+                    witness_hits += 1;
+                } else {
+                    witness_misses += 1;
+                }
+                out_vec.push(out);
             }
-            outcomes.push(out);
-        }
+            out_vec
+        };
 
         let resp = StreamR2Response {
             op: "streamRunR2".to_string(),
@@ -3053,6 +3240,11 @@ impl InProcessRevmEngine {
             .unwrap_or_else(|e| e.into_inner())
             .stats_snapshot();
         serde_json::to_string(&stats).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    #[napi]
+    pub fn supports_skip_witness(&self) -> bool {
+        true
     }
 }
 
@@ -3967,5 +4159,94 @@ mod tests {
             p3["witnessHits"], 0,
             "zero-tip -> non-zero-tip multi-call transition MUST miss witness via EnvMismatch"
         );
+    }
+
+    #[test]
+    fn skip_witness_bypasses_probe_witness_lru_and_reports_pre_refund_inner_gas() {
+        // Capacity = 1 witness entry so any accidental insertion would evict the seeded R2 entry!
+        let eng = InProcessRevmEngine::new(Some(3), Some(1));
+        assert!(eng.supports_skip_witness());
+        // SSTORE(slot 1, 0) clears pre-seeded non-zero slot 1 (generating EIP-3529 4,800 gas refund)
+        // and returns 0x2a: PUSH0 PUSH1 1 SSTORE PUSH1 0x2a PUSH0 MSTORE PUSH1 32 PUSH0 RETURN
+        let clear_and_return_code = "0x5f600155602a5f5260205ff3";
+        let env_json = base_env_json(COINBASE_BOMBORA);
+
+        eng.apply_base_block(
+            json!({
+                "chainId": 1,
+                "parentHash": PARENT_A,
+                "targetEnv": env_json,
+                "baseAccounts": [
+                    { "address": OWNER, "balance": "0x21e19e0c9bab2400000", "nonce": 1 },
+                    { "address": COINBASE_BOMBORA, "balance": "0x0", "nonce": 0, "exists": true },
+                    { "address": TARGET, "balance": "0x0", "nonce": 1, "code": clear_and_return_code }
+                ],
+                "baseStorage": [
+                    { "address": TARGET, "slot": slot_hex(1), "value": slot_hex(7) }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Seed 1 R2 witness entry so LRU is at full capacity (1/1).
+        let seeded = run_r2_sync(
+            &eng,
+            json!({
+                "parentHash": PARENT_A,
+                "targetEnv": env_json,
+                "envelopes": [{
+                    "id": "r2-seed",
+                    "stateOverrides": [],
+                    "calls": [{ "from": OWNER, "to": TARGET, "data": "0x0102", "gasLimit": 200_000 }]
+                }]
+            }),
+        );
+        assert_eq!(seeded["outcomes"][0]["ok"], true);
+        let before: Value = serde_json::from_str(&eng.witness_stats()).unwrap();
+        assert_eq!(before["witnessEntries"], 1);
+        assert_eq!(before["witnessEvictions"], 0);
+
+        // Execute 2 parallel direct envelopes with `skipWitness: true`.
+        let direct = run_r2_sync(
+            &eng,
+            json!({
+                "parentHash": PARENT_A,
+                "targetEnv": env_json,
+                "skipWitness": true,
+                "envelopes": [
+                    {
+                        "id": "r3a-direct-0",
+                        "stateOverrides": [],
+                        "calls": [{ "from": OWNER, "to": TARGET, "data": "0xba7c2000", "gasLimit": 200_000 }]
+                    },
+                    {
+                        "id": "r3a-direct-1",
+                        "stateOverrides": [],
+                        "calls": [{ "from": OWNER, "to": TARGET, "data": "0x061cf194", "gasLimit": 200_000 }]
+                    }
+                ]
+            }),
+        );
+        assert_eq!(direct["witnessHits"], 0);
+        assert_eq!(direct["witnessMisses"], 0);
+        let after: Value = serde_json::from_str(&eng.witness_stats()).unwrap();
+        assert_eq!(after["witnessEntries"], before["witnessEntries"]);
+        assert_eq!(after["witnessEvictions"], before["witnessEvictions"]);
+        assert_eq!(after["witnessHits"], before["witnessHits"]);
+        assert_eq!(after["witnessMisses"], before["witnessMisses"]);
+
+        let c0 = &direct["outcomes"][0]["calls"][0];
+        assert_eq!(c0["status"], "0x1");
+        assert_eq!(c0["returnData"], slot_hex(0x2a));
+        let gas_used = u64::from_str_radix(c0["gasUsed"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
+        let pre_refund_inner = u64::from_str_radix(
+            c0["preRefundInnerGasUsed"].as_str().unwrap().trim_start_matches("0x"),
+            16,
+        )
+        .unwrap();
+        assert!(pre_refund_inner > 0);
+        // SSTORE clear refunded gas at tx end, so intrinsic (21052) + pre_refund_inner > gas_used!
+        assert!(21_052 + pre_refund_inner > gas_used);
     }
 }

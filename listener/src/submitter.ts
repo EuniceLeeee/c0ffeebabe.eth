@@ -842,6 +842,8 @@ export async function cancelBundleAtBuilder(
   observation: {
     evidence?: BuilderEvidenceSink;
     txHash: string;
+    submissionId?: string;
+    cancelReason?: string;
     targetBlock?: number;
     fetch?: typeof fetch;
     timeoutMs?: number;
@@ -855,6 +857,7 @@ export async function cancelBundleAtBuilder(
   });
   const res = await observedBuilderRequest({
     ...observation,
+    replacementUuid,
     builder: builder.name,
     purpose: "submission",
     method: "eth_cancelBundle",
