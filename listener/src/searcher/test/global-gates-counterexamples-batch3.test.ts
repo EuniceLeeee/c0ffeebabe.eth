@@ -46,6 +46,7 @@ import { mergeClaimRule43IntoAuditResult } from "../claim/claim-touch-bindings.j
 import { createExecutionCore } from "../execution/execution-core.js";
 import { resolveExecutionLegOptimization } from "../execution/execution-leg-policy.js";
 import {
+  ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS,
   assertProtocolAcceptanceLaunchReady,
   classifyAcceptanceInvalidationScope,
   computeAcceptanceCapabilityFingerprints,
@@ -1332,7 +1333,7 @@ test("A03/A04/A05/A06: strict refreshCompletenessOk, isolated vs global admissio
     assert.equal(readAcceptanceReceipt(receiptPath)?.capabilityFingerprints?.capabilities.touch, undefined);
 
     // Case 3 (A06): Expired anchor -> ALL 3 REJECT
-    writeAcceptanceReceiptAtomic(receiptPath, baseReceipt({ tableAnchorBlock: head - 20_000 }));
+    writeAcceptanceReceiptAtomic(receiptPath, baseReceipt({ tableAnchorBlock: head - (ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS + 1) }));
     const c3 = await runThreeEntrypoints(envOnlyA, [famA.sel]);
     assert.equal(c3.preflight.passed, false);
     assert.equal(c3.packaging.passed, false);
