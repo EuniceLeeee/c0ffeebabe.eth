@@ -477,7 +477,7 @@ test("simulateParametricCycles balances 3 cycles across 2 calls in 1 HTTP RPC, o
                 hash: "0x" + "cc".repeat(32),
                 parentHash: header.hash,
                 timestamp: `0x${(header.timestamp + 12).toString(16)}`,
-                gasLimit: `0x${header.gasLimit.toString(16)}`,
+                gasLimit: (bsc.blockOverrides as { gasLimit?: string }).gasLimit ?? `0x${header.gasLimit.toString(16)}`,
                 baseFeePerGas: bsc.blockOverrides.baseFeePerGas,
                 calls: callResults,
               },
@@ -608,6 +608,36 @@ test("simulateParametricCycles balances 3 cycles across 2 calls in 1 HTTP RPC, o
     assert.ok(
       observedParametricItemCounts.length <= 1,
       `expected 0 orphan retry waves after sibling failure, saw ${JSON.stringify(observedParametricItemCounts)}`,
+    );
+
+    // Case E: heavy mainnet-sized parametric cycles (6 coarse + 4 fine = 10 trials >= 8) MUST run
+    // 1 cycle per outer call and pack up to 3 calls per 60M-gas envelope so Wave 1 completes with
+    // zero retryTail (eliminating the 62%-of-frames serial Wave 2 seen on live mainnet).
+    observedParametricItemCounts.length = 0;
+    truncateTwoItemParametricCalls = true;
+    failFallbackRpcFast = false;
+    const sixAmounts = [10n ** 15n, 3n * 10n ** 15n, 10n ** 16n, 3n * 10n ** 16n, 5n * 10n ** 16n, 10n ** 17n];
+    const reqsE = [
+      mkCycleReq(POOL_A, sixAmounts),
+      mkCycleReq("0x3333333333333333333333333333333333333333", sixAmounts),
+      mkCycleReq("0x4444444444444444444444444444444444444444", sixAmounts),
+    ];
+    let mE: ParametricCyclesBatchMetrics | undefined;
+    const outE = await sim.simulateParametricCycles(reqsE, {
+      source,
+      header: { ...header, gasLimit: 60_000_000n },
+      signal: new AbortController().signal,
+      deadlineAtMs: Date.now() + 5000,
+      onParametricMetrics: (m) => { mE = m; },
+    });
+    assert.equal(outE.length, 3);
+    assert.ok(mE, "Case E metrics must be emitted");
+    assert.equal(mE!.rpcWaves, 1, "3 heavy 10-trial cycles on 60M block must complete in 1 wave");
+    assert.equal(mE!.retryTailCount, 0, "1 cycle per call must incur 0 retryTail");
+    assert.deepEqual(
+      observedParametricItemCounts,
+      [[1, 1, 1]],
+      "3 heavy cycles on 60M block must pack as 3 single-cycle calls in 1 HTTP envelope",
     );
     assert.ok(encodeSolverParametricBatchCalldata.length >= 1);
   } finally {

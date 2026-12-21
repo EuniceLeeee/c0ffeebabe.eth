@@ -448,6 +448,10 @@ pub(crate) struct StreamR2Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) learner_enqueued: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) learned_accounts: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) learned_storage: Option<Vec<[String; 2]>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) exec_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) outcomes: Option<Vec<StreamEnvelopeOutcome>>,
@@ -912,24 +916,40 @@ fn run_stream_envelope_cache_only(
 }
 
 impl StreamR2State {
-    fn drain_learned_patches(&mut self) -> usize {
+    fn drain_learned_patches(&mut self) -> (usize, Vec<String>, Vec<[String; 2]>) {
         let Some(active) = self.active.as_mut() else {
-            return 0;
+            return (0, Vec::new(), Vec::new());
         };
         let Some(learner) = self.learner.as_ref() else {
-            return 0;
+            return (0, Vec::new(), Vec::new());
         };
         let current_gen = learner.current_generation();
         let patches = learner.drain_patches(active.parent_hash, current_gen);
         if patches.is_empty() {
-            return 0;
+            return (0, Vec::new(), Vec::new());
         }
         let count = patches.len();
+        let mut addrs: HashSet<Address> = HashSet::new();
+        let mut slots: HashSet<(Address, U256)> = HashSet::new();
         for patch in patches {
+            for (addr, _) in &patch.accounts {
+                addrs.insert(*addr);
+            }
+            for ((addr, slot), _) in &patch.storage {
+                addrs.insert(*addr);
+                slots.insert((*addr, *slot));
+            }
             apply_canonical_patch(&mut active.base_cache, &mut self.persistent_codes, patch);
         }
         active.snapshot = Arc::new(active.base_cache.clone());
-        count
+        let mut out_addrs: Vec<String> = addrs.into_iter().map(|a| format!("{a:#x}")).collect();
+        out_addrs.sort();
+        let mut out_slots: Vec<[String; 2]> = slots
+            .into_iter()
+            .map(|(a, s)| [format!("{a:#x}"), format!("{s:#066x}")])
+            .collect();
+        out_slots.sort();
+        (count, out_addrs, out_slots)
     }
 
     pub(crate) fn set_block(&mut self, req: StreamSetBlockRequest) -> Result<StreamR2Response> {
@@ -986,6 +1006,8 @@ impl StreamR2State {
                 && a.target_number == req.target_env.number
         });
 
+        let mut harvested_addrs: Vec<String> = Vec::new();
+        let mut harvested_slots: Vec<[String; 2]> = Vec::new();
         let (applied_accounts, applied_storage) = if same_block && !req.is_reorg {
             let active = self.active.as_mut().expect("checked same_block");
             if let Some(url) = req.rpc_url {
@@ -1003,8 +1025,11 @@ impl StreamR2State {
         } else {
             // Advance generation immediately so any in-flight background learner work
             // for an old parentHash is cancelled/dropped before its next RPC call.
+            // Harvest ONLY key names (never old-block values!) so next-block prewarm refreshes them.
             if let Some(learner) = self.learner.as_mut() {
-                learner.advance_generation();
+                let (_next_gen, addrs, slots) = learner.advance_generation_and_harvest_keys();
+                harvested_addrs = addrs;
+                harvested_slots = slots;
             } else if let Some(current_gen) = self.generation.as_ref() {
                 current_gen.fetch_add(1, Ordering::AcqRel);
             }
@@ -1058,6 +1083,8 @@ impl StreamR2State {
             applied_storage: Some(applied_storage),
             learned_patches_applied: None,
             learner_enqueued: None,
+            learned_accounts: if harvested_addrs.is_empty() { None } else { Some(harvested_addrs) },
+            learned_storage: if harvested_slots.is_empty() { None } else { Some(harvested_slots) },
             exec_ms: None,
             outcomes: None,
         })
@@ -1065,7 +1092,7 @@ impl StreamR2State {
 
     pub(crate) fn patch_base(&mut self, req: StreamPatchBaseRequest) -> Result<StreamR2Response> {
         let parent_hash = parse_b256(&req.parent_hash)?;
-        let learned = self.drain_learned_patches();
+        let (learned, learned_addrs, learned_slots) = self.drain_learned_patches();
         let active_matches = self
             .active
             .as_ref()
@@ -1088,6 +1115,8 @@ impl StreamR2State {
                 applied_storage: Some(0),
                 learned_patches_applied: Some(learned),
                 learner_enqueued: None,
+                learned_accounts: if learned_addrs.is_empty() { None } else { Some(learned_addrs) },
+                learned_storage: if learned_slots.is_empty() { None } else { Some(learned_slots) },
                 exec_ms: None,
                 outcomes: None,
             });
@@ -1123,6 +1152,8 @@ impl StreamR2State {
             applied_storage: Some(applied_storage),
             learned_patches_applied: Some(learned),
             learner_enqueued: None,
+            learned_accounts: if learned_addrs.is_empty() { None } else { Some(learned_addrs) },
+            learned_storage: if learned_slots.is_empty() { None } else { Some(learned_slots) },
             exec_ms: None,
             outcomes: None,
         })
@@ -1140,7 +1171,7 @@ impl StreamR2State {
         }
         let parent_hash = parse_b256(&req.parent_hash)?;
         let (block_env, profile) = build_stream_block_env(&req.target_env)?;
-        let learned = self.drain_learned_patches();
+        let (learned, learned_addrs, learned_slots) = self.drain_learned_patches();
 
         let (snapshot, rpc_url, active_ok) = match &self.active {
             Some(a)
@@ -1166,6 +1197,8 @@ impl StreamR2State {
                 applied_storage: None,
                 learned_patches_applied: Some(learned),
                 learner_enqueued: Some(0),
+                learned_accounts: if learned_addrs.is_empty() { None } else { Some(learned_addrs) },
+                learned_storage: if learned_slots.is_empty() { None } else { Some(learned_slots) },
                 exec_ms: Some(started.elapsed().as_secs_f64() * 1000.0),
                 outcomes: Some(Vec::new()),
             });
@@ -1195,6 +1228,8 @@ impl StreamR2State {
                 applied_storage: None,
                 learned_patches_applied: Some(learned),
                 learner_enqueued: Some(0),
+                learned_accounts: if learned_addrs.is_empty() { None } else { Some(learned_addrs) },
+                learned_storage: if learned_slots.is_empty() { None } else { Some(learned_slots) },
                 exec_ms: Some(started.elapsed().as_secs_f64() * 1000.0),
                 outcomes: Some(Vec::new()),
             });
@@ -1297,6 +1332,8 @@ impl StreamR2State {
             applied_storage: None,
             learned_patches_applied: Some(learned),
             learner_enqueued: Some(learner_enqueued),
+            learned_accounts: if learned_addrs.is_empty() { None } else { Some(learned_addrs) },
+            learned_storage: if learned_slots.is_empty() { None } else { Some(learned_slots) },
             exec_ms: Some(started.elapsed().as_secs_f64() * 1000.0),
             outcomes: Some(outcomes),
         })

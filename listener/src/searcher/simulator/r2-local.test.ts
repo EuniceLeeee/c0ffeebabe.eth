@@ -1206,3 +1206,133 @@ test("Stage 2 Astra P0 regressions: busy-reorg latch (P0-01), verified BLOCKHASH
     child.kill("SIGKILL");
   }
 });
+
+test("Stage 2 learner-to-prewarm feedback loop: Block N learned keys auto-prewarm Block N+1 for frame-1 hit", async () => {
+  const TARGET_A = "0x9999000000000000000000000000000000000001";
+  const SLOT_1 = "0x" + "0".repeat(63) + "1";
+  const SLOT_2 = "0x" + "0".repeat(63) + "2";
+  // Bytecode: SLOAD(1) + SLOAD(2) -> return 32-byte sum
+  const sumSlotsCode = "0x6001546002540160005260206000f3";
+  const h1 = "0x" + "71".repeat(32);
+  const h2 = "0x" + "72".repeat(32);
+
+  let storageReadsH2 = 0;
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      const replies = items.map((item: { id: number; method: string; params: unknown[] }) => {
+        const tag = item.params?.[item.params.length - 1] as { blockHash?: string } | undefined;
+        const isH2 = tag?.blockHash?.toLowerCase() === h2;
+        if (item.method === "eth_getBalance") return { jsonrpc: "2.0", id: item.id, result: "0xde0b6b3a7640000" };
+        if (item.method === "eth_getTransactionCount") return { jsonrpc: "2.0", id: item.id, result: "0x1" };
+        if (item.method === "eth_getCode") {
+          const addr = String(item.params[0]).toLowerCase();
+          return { jsonrpc: "2.0", id: item.id, result: addr === TARGET_A ? sumSlotsCode : "0x" };
+        }
+        if (item.method === "eth_getStorageAt") {
+          if (isH2) storageReadsH2++;
+          const slot = String(item.params[1]).toLowerCase();
+          const val = isH2
+            ? slot === SLOT_1 ? 100n : 200n
+            : slot === SLOT_1 ? 10n : 20n;
+          return { jsonrpc: "2.0", id: item.id, result: ABI.encode(["uint256"], [val]) };
+        }
+        return { jsonrpc: "2.0", id: item.id, error: { code: -32601, message: item.method } };
+      });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(Array.isArray(parsed) ? replies : replies[0]));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const addr = server.address() as { port: number };
+  const rpcUrl = `http://127.0.0.1:${addr.port}`;
+
+  const mkHdr = (number: number, hash: string, parentHash = "0x" + "70".repeat(32)) => ({
+    number,
+    hash,
+    parentHash,
+    timestamp: 1_797_840_000 + (number - 26_677_500) * 12,
+    gasLimit: 60_000_000n,
+    baseFeePerGas: 1_000_000_000n,
+  });
+  const mkTEnv = (h: ReturnType<typeof mkHdr>) => ({
+    number: h.number + 1,
+    timestamp: h.timestamp + 12,
+    gasLimit: Number(h.gasLimit),
+    baseFeePerGas: Number(h.baseFeePerGas),
+    feeRecipient: FEE_RECIPIENT,
+    excessBlobGas: 0,
+  });
+
+  const runner = new StateStreamLocalR2Runner({
+    mode: "on",
+    rpcUrl,
+    binaryPath: REVM_RELEASE_BIN,
+    staticHotAddresses: [OWNER],
+  });
+  try {
+    const header1 = mkHdr(26_677_500, h1);
+    await runner.setBlock({ header: header1, feeRecipient: FEE_RECIPIENT });
+    await runner.waitForPrewarm();
+
+    const env = [{
+      id: "multi-slot",
+      stateOverrides: [],
+      calls: [{ from: OWNER, to: TARGET_A, data: "0x", gasLimit: 100_000 }],
+    }];
+    // Frame 1 on Block 1: cold miss -> triggers background learner to learn TARGET_A + SLOT_1 + SLOT_2.
+    const r1 = await runner.runEnvelopes({
+      header: header1,
+      targetEnv: mkTEnv(header1),
+      requiredCodeBundleIds: [],
+      envelopes: env,
+    });
+    assert.equal(r1.kind, "executed");
+    assert.equal(r1.outcomes[0]!.ok, false, "Block 1 frame 1 must miss cold contract");
+
+    // Wait briefly for single-pass learner to finish and drain patch on Frame 2 of Block 1.
+    let hitOnBlock1 = false;
+    for (let attempt = 0; attempt < 25; attempt++) {
+      await new Promise((r) => setTimeout(r, 25));
+      const r2 = await runner.runEnvelopes({
+        header: header1,
+        targetEnv: mkTEnv(header1),
+        requiredCodeBundleIds: [],
+        envelopes: env,
+      });
+      if (r2.kind === "executed" && r2.outcomes[0]?.ok) {
+        const [sum1] = ABI.decode(["uint256"], r2.outcomes[0]!.calls[0]!.returnData);
+        assert.equal(sum1, 30n, "Block 1 learned sum must equal 10 + 20");
+        hitOnBlock1 = true;
+        break;
+      }
+    }
+    assert.equal(hitOnBlock1, true, "Block 1 must converge via background learner");
+    assert.ok(runner.stats().hotSlotCount >= 2, "learned slots must feed back into rolling hotSlots");
+
+    // Advance to Block 2 -> batched P2 prewarm MUST refresh TARGET_A + SLOT_1 + SLOT_2 automatically!
+    const header2 = mkHdr(26_677_501, h2, h1);
+    await runner.setBlock({ header: header2, feeRecipient: FEE_RECIPIENT });
+    await runner.waitForPrewarm();
+    assert.ok(storageReadsH2 >= 2, "Block 2 prewarm must batch-refresh learned storage slots");
+
+    // Frame 1 on Block 2 MUST hit locally with 0 misses and updated Block 2 values (100 + 200 = 300)!
+    const rBlock2 = await runner.runEnvelopes({
+      header: header2,
+      targetEnv: mkTEnv(header2),
+      requiredCodeBundleIds: [],
+      envelopes: env,
+      learnOnMiss: false,
+    });
+    assert.equal(rBlock2.kind, "executed");
+    assert.equal(rBlock2.outcomes[0]!.ok, true, "Block 2 frame 1 must hit local cache immediately after batched prewarm");
+    const [sum2] = ABI.decode(["uint256"], rBlock2.outcomes[0]!.calls[0]!.returnData);
+    assert.equal(sum2, 300n, "Block 2 must reflect fresh Block 2 storage values (100 + 200)");
+  } finally {
+    await runner.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

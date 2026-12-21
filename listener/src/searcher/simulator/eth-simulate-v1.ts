@@ -1648,13 +1648,29 @@ export class EthSimulateV1Simulator {
       const defaultTargetBaseFeeHex = hex(nextBlockBaseFee(header) ?? 1n);
       const normalizedPrefix = normalizePrefixCalls(context.prefixCalls, defaultTargetBaseFeeHex);
       const prefixLen = normalizedPrefix.length;
+      // Each parametric cycle executes `coarseCount + fineCount` trials inside a single outer call.
+      // When cycles carry >= 8 trials (e.g. mainnet 6 coarse + 4 fine = 10 trials, ~5–12M gas/cycle)
+      // and the block gas limit supports >= 3 full 16.77M calls per envelope (e.g. 60M mainnet blocks),
+      // run 1 heavy cycle per call across up to 3 calls/envelope so 1..3 cycles fit in strictly 1 RPC
+      // and 4 cycles run in 1 parallel wave with zero serial Wave-2 retryTail.
+      let maxTrialsPerCycle = 0;
+      for (const rIdx of batchQueue) {
+        const prep = preparedCycles[rIdx]!;
+        const trials = prep.sortedAmounts.length + Math.max(0, prep.req.fineCount ?? 4);
+        if (trials > maxTrialsPerCycle) maxTrialsPerCycle = trials;
+      }
+      const heavyParametric = maxTrialsPerCycle >= 8;
+      const configuredCallsPerSim = heavyParametric
+        ? Math.max(this.solverBatchCallsPerSim, 3)
+        : this.solverBatchCallsPerSim;
       const { maxCallsPerSim, perCallGas } = computeBatchBudgetAfterPrefix(
         header.gasLimit,
         normalizedPrefix,
-        this.solverBatchCallsPerSim,
+        configuredCallsPerSim,
       );
 
-      let itemsPerCall = this.solverBatchItemsPerCall;
+      let itemsPerCall =
+        heavyParametric && maxCallsPerSim >= 3 ? 1 : this.solverBatchItemsPerCall;
       while (batchQueue.length > 0) {
         if (waveSignal.aborted) throw new StateCallAbortedError("final simulation signal aborted", "signal");
         if (Date.now() >= deadlineAtMs) throw new StateCallAbortedError("final simulation deadline aborted", "deadline");
@@ -3280,22 +3296,19 @@ export class EthSimulateV1Simulator {
       : [];
     const prefixLen = normalizedPrefix.length;
     const bulkBatchMode = prefixLen === 0 && process.env.SEARCHER_STARTUP_BATCH_BULK_MODE === "1";
-    const bulkPerCallGas = bulkBatchMode && context.header.gasLimit >= 23_000_000n ? 11_500_000n : TX_GAS;
-    const { maxCallsPerSim, perCallGas: startupPerCallGas } = bulkBatchMode
-      ? {
-          maxCallsPerSim: Math.max(1, Math.min(5, Number(context.header.gasLimit / bulkPerCallGas))),
-          perCallGas: bulkPerCallGas,
-        }
-      : computeBatchBudgetAfterPrefix(
-          context.header.gasLimit,
-          normalizedPrefix,
-          STARTUP_BATCH_MAX_CALLS_PER_SIM,
-        );
+    // Keep full 16.77M per-call EIP-7825 TX_GAS headroom (max 3 calls = 50.3M total) even in bulk
+    // mode so heavy multi-hop swaps never starve or trigger Alchemy RPC execution timeouts, while
+    // allowing up to 40 items/call (120 items/envelope) for offline CU efficiency.
+    const { maxCallsPerSim, perCallGas: startupPerCallGas } = computeBatchBudgetAfterPrefix(
+      context.header.gasLimit,
+      normalizedPrefix,
+      STARTUP_BATCH_MAX_CALLS_PER_SIM,
+    );
 
-    const maxItemsCap = bulkBatchMode ? 64 : STARTUP_BATCH_MAX_ITEMS_PER_CALL;
+    const maxItemsCap = bulkBatchMode ? 48 : STARTUP_BATCH_MAX_ITEMS_PER_CALL;
     let itemsPerCall = Math.max(
       2,
-      Math.min(maxItemsCap, bulkBatchMode && initialItemsPerCall === STARTUP_BATCH_MAX_ITEMS_PER_CALL ? 50 : initialItemsPerCall),
+      Math.min(maxItemsCap, bulkBatchMode && initialItemsPerCall === STARTUP_BATCH_MAX_ITEMS_PER_CALL ? 40 : initialItemsPerCall),
     );
     const recorderCode = batchQueue.length > 0 ? buildBatchRecorderCode(this.executor, this.owner) : "";
     const ownerProbeCode = batchQueue.length > 0 ? buildBatchProbeOwnerCode(this.executor) : "";

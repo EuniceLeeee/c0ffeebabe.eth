@@ -28,7 +28,10 @@ use crate::r2_stream::{
 };
 
 const MAX_LEARNER_QUEUE: usize = 4;
-const MAX_LEARNER_FETCHES_PER_JOB: usize = 192;
+const MAX_LEARNER_FETCHES_PER_JOB: usize = 512;
+const MAX_LEARNER_ATTEMPTS_PER_FINGERPRINT: u8 = 2;
+const LEARNER_ACCOUNT_BATCH_SIZE: usize = 24;
+const LEARNER_STORAGE_BATCH_SIZE: usize = 64;
 const MAX_LEARNER_ANCESTOR_WALK: u64 = 8;
 const LEARNER_RPC_TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -201,6 +204,128 @@ impl<'a> LearnerRemoteDb<'a> {
         raw.get("result")
             .cloned()
             .ok_or_else(|| LearnerDbError::Rpc("missing RPC result".to_string()))
+    }
+
+    /// Fetch multiple missing canonical account basics in bounded JSON-RPC batches (1 HTTP RTT per chunk)
+    /// instead of 1 serial HTTP call per override address.
+    fn prefetch_accounts_batch(&self, addresses: &[Address]) -> Result<(), LearnerDbError> {
+        let mut missing: Vec<Address> = Vec::new();
+        {
+            let inner = self.inner.borrow();
+            let mut seen = HashSet::new();
+            for &addr in addresses {
+                if !seen.insert(addr) {
+                    continue;
+                }
+                if self.base_snapshot.accounts.contains_key(&addr)
+                    || self.thread_learned.accounts.contains_key(&addr)
+                    || inner.fetched_accounts.contains_key(&addr)
+                {
+                    continue;
+                }
+                missing.push(addr);
+            }
+        }
+        for chunk in missing.chunks(LEARNER_ACCOUNT_BATCH_SIZE) {
+            let mut calls: Vec<(&str, Value)> = Vec::with_capacity(chunk.len() * 3);
+            let mut cached_codes: Vec<Option<Bytecode>> = Vec::with_capacity(chunk.len());
+            for &addr in chunk {
+                let addr_hex = format!("{addr:#x}");
+                let cached = self.persistent_codes.get(&addr).cloned();
+                calls.push(("eth_getBalance", json!([addr_hex, self.block_tag])));
+                calls.push(("eth_getTransactionCount", json!([addr_hex, self.block_tag])));
+                if cached.is_none() {
+                    calls.push(("eth_getCode", json!([addr_hex, self.block_tag])));
+                }
+                cached_codes.push(cached);
+            }
+            let results = self.rpc_batch(&calls)?;
+            let mut cursor = 0usize;
+            let mut inner = self.inner.borrow_mut();
+            for (idx, &addr) in chunk.iter().enumerate() {
+                let bal_str = results[cursor]
+                    .as_str()
+                    .ok_or_else(|| LearnerDbError::Rpc("invalid balance hex".to_string()))?;
+                cursor += 1;
+                let nonce_str = results[cursor]
+                    .as_str()
+                    .ok_or_else(|| LearnerDbError::Rpc("invalid nonce hex".to_string()))?;
+                cursor += 1;
+                let balance = parse_u256(bal_str).map_err(|e| LearnerDbError::Rpc(e.to_string()))?;
+                let nonce = parse_u64(nonce_str).map_err(|e| LearnerDbError::Rpc(e.to_string()))?;
+                let bytecode = match cached_codes[idx].clone() {
+                    Some(bc) => Some(bc),
+                    None => {
+                        let code_str = results[cursor]
+                            .as_str()
+                            .ok_or_else(|| LearnerDbError::Rpc("invalid code hex".to_string()))?;
+                        cursor += 1;
+                        let bytes = parse_hex_bytes(code_str)
+                            .map_err(|e| LearnerDbError::Rpc(e.to_string()))?;
+                        if bytes.is_empty() {
+                            None
+                        } else {
+                            Some(Bytecode::new_raw(Bytes::from(bytes)))
+                        }
+                    }
+                };
+                let account = if balance.is_zero() && nonce == 0 && bytecode.is_none() {
+                    None
+                } else {
+                    let mut info = AccountInfo::default().with_balance(balance).with_nonce(nonce);
+                    if let Some(bc) = bytecode {
+                        let hash = keccak256(bc.original_byte_slice());
+                        info = info.with_code(bc.clone());
+                        inner.fetched_codes_by_hash.insert(hash, bc);
+                    }
+                    Some(info)
+                };
+                inner.fetched_accounts.insert(addr, account);
+            }
+        }
+        Ok(())
+    }
+
+    /// Batch-fetch canonical base values for storage slots in chunks of 64 (1 HTTP RTT per chunk).
+    fn prefetch_storage_batch(&self, pairs: &[(Address, U256)]) -> Result<(), LearnerDbError> {
+        let mut missing: Vec<(Address, U256)> = Vec::new();
+        {
+            let inner = self.inner.borrow();
+            let mut seen = HashSet::new();
+            for &pair in pairs {
+                if !seen.insert(pair) {
+                    continue;
+                }
+                if self.base_snapshot.storage.contains_key(&pair)
+                    || self.thread_learned.storage.contains_key(&pair)
+                    || inner.fetched_storage.contains_key(&pair)
+                {
+                    continue;
+                }
+                missing.push(pair);
+            }
+        }
+        for chunk in missing.chunks(LEARNER_STORAGE_BATCH_SIZE) {
+            let calls: Vec<(&str, Value)> = chunk
+                .iter()
+                .map(|&(addr, slot)| {
+                    (
+                        "eth_getStorageAt",
+                        json!([format!("{addr:#x}"), format!("{slot:#066x}"), self.block_tag]),
+                    )
+                })
+                .collect();
+            let results = self.rpc_batch(&calls)?;
+            let mut inner = self.inner.borrow_mut();
+            for (idx, &pair) in chunk.iter().enumerate() {
+                let val_str = results[idx]
+                    .as_str()
+                    .ok_or_else(|| LearnerDbError::Rpc("invalid storage hex".to_string()))?;
+                let val = parse_u256(val_str).map_err(|e| LearnerDbError::Rpc(e.to_string()))?;
+                inner.fetched_storage.insert(pair, val);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -419,53 +544,59 @@ fn execute_learn_job(
         }),
     };
 
+    // Batch-prefetch all missing override base accounts in 1 HTTP batch before executing `job.calls`.
+    let override_base_addrs: Vec<Address> = job
+        .overrides
+        .iter()
+        .filter(|ov| ov.balance.is_none() || ov.nonce.is_none() || ov.code.is_none())
+        .map(|ov| ov.address)
+        .collect();
+    let mut overrides_ok = remote.prefetch_accounts_batch(&override_base_addrs).is_ok();
+
     let mut db = CacheDB::new(&remote);
+    let mut external_state_diff_slots: Vec<(Address, U256)> = Vec::new();
     // Apply exact frame overrides into CacheDB ONLY (never into `remote.inner`).
-    let mut overrides_ok = true;
-    for ov in &job.overrides {
-        let needs_base = ov.balance.is_none() || ov.nonce.is_none() || ov.code.is_none();
-        let mut info = if needs_base {
-            match db.db.basic_ref(ov.address) {
-                Ok(existing) => existing.unwrap_or_default(),
-                Err(_) => {
-                    overrides_ok = false;
-                    break;
+    if overrides_ok {
+        for ov in &job.overrides {
+            let needs_base = ov.balance.is_none() || ov.nonce.is_none() || ov.code.is_none();
+            let mut info = if needs_base {
+                match db.db.basic_ref(ov.address) {
+                    Ok(existing) => existing.unwrap_or_default(),
+                    Err(_) => {
+                        overrides_ok = false;
+                        break;
+                    }
+                }
+            } else {
+                AccountInfo::default()
+            };
+            if let Some(bal) = ov.balance {
+                info.balance = bal;
+            }
+            if let Some(nonce) = ov.nonce {
+                info.nonce = nonce;
+            }
+            if let Some(code) = &ov.code {
+                info = info.with_code(code.clone());
+            }
+            if ov.code.is_none() && ov.balance.is_none() && ov.nonce.is_none() {
+                // Record external `mergedStateDiff` slots to batch-fetch AFTER `job.calls` completes,
+                // so `job.calls` is NEVER starved by 100+ external diff slots and withdrawals still stay warm!
+                for &(slot, _) in &ov.state_diff {
+                    external_state_diff_slots.push((ov.address, slot));
                 }
             }
-        } else {
-            AccountInfo::default()
-        };
-        if let Some(bal) = ov.balance {
-            info.balance = bal;
-        }
-        if let Some(nonce) = ov.nonce {
-            info.nonce = nonce;
-        }
-        if let Some(code) = &ov.code {
-            info = info.with_code(code.clone());
-        }
-        if ov.code.is_none() && ov.balance.is_none() && ov.nonce.is_none() {
-            // Pre-learn canonical base values for external `mergedStateDiff` slots so
-            // subsequent frames stay warm if a maker withdraws its stateDiff override.
-            for &(slot, _) in &ov.state_diff {
-                if db.db.storage_ref(ov.address, slot).is_err() {
-                    overrides_ok = false;
-                    break;
+            db.insert_account_info(ov.address, info);
+            if let Some(acc) = db.cache.accounts.get_mut(&ov.address) {
+                acc.account_state = AccountState::Touched;
+                for &(slot, val) in &ov.state_diff {
+                    acc.storage.insert(slot, val);
                 }
-            }
-            if !overrides_ok {
-                break;
-            }
-        }
-        db.insert_account_info(ov.address, info);
-        if let Some(acc) = db.cache.accounts.get_mut(&ov.address) {
-            acc.account_state = AccountState::Touched;
-            for &(slot, val) in &ov.state_diff {
-                acc.storage.insert(slot, val);
             }
         }
     }
 
+    let mut calls_completed = overrides_ok;
     if overrides_ok {
         for call in &job.calls {
             if current_generation.load(Ordering::Acquire) != job.generation {
@@ -502,10 +633,18 @@ fn execute_learn_job(
                 }
                 Err(_) => {
                     // Stop on error/cancel/budget; still export whatever canonical base state we already learned!
+                    calls_completed = false;
                     break;
                 }
             }
         }
+    }
+
+    // Drop `db` borrow so we can batch-prefetch canonical base values for external `mergedStateDiff`
+    // slots (in fast 64-slot JSON-RPC batches) without delaying or starving `job.calls`.
+    drop(db);
+    if calls_completed && !external_state_diff_slots.is_empty() {
+        let _ = remote.prefetch_storage_batch(&external_state_diff_slots);
     }
 
     if current_generation.load(Ordering::Acquire) != job.generation {
@@ -550,7 +689,7 @@ pub(crate) struct BackgroundLearner {
     tx: SyncSender<LearnJob>,
     rx: Receiver<LearnedBasePatch>,
     generation: Arc<AtomicU64>,
-    seen_fingerprints: HashSet<(u64, u64)>,
+    seen_attempts: HashMap<(u64, u64), u8>,
 }
 
 impl BackgroundLearner {
@@ -580,16 +719,35 @@ impl BackgroundLearner {
             tx: job_tx,
             rx: patch_rx,
             generation,
-            seen_fingerprints: HashSet::new(),
+            seen_attempts: HashMap::new(),
         })
     }
 
-    pub(crate) fn advance_generation(&mut self) -> u64 {
+    /// Advance generation for a new block/reorg and return ONLY the key names (addresses & slots,
+    /// NEVER old-block values!) from any completed prior-block patches still sitting in `rx` so
+    /// next-block prewarm can immediately batch-refresh them at the new `parentHash`.
+    pub(crate) fn advance_generation_and_harvest_keys(&mut self) -> (u64, Vec<String>, Vec<[String; 2]>) {
         let next = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        self.seen_fingerprints.clear();
-        // Drain and discard any stale patches from previous blocks.
-        while self.rx.try_recv().is_ok() {}
-        next
+        self.seen_attempts.clear();
+        let mut addrs: HashSet<Address> = HashSet::new();
+        let mut slots: HashSet<(Address, U256)> = HashSet::new();
+        while let Ok(patch) = self.rx.try_recv() {
+            for (addr, _) in patch.accounts {
+                addrs.insert(addr);
+            }
+            for ((addr, slot), _) in patch.storage {
+                addrs.insert(addr);
+                slots.insert((addr, slot));
+            }
+        }
+        let mut out_addrs: Vec<String> = addrs.into_iter().map(|a| format!("{a:#x}")).collect();
+        out_addrs.sort();
+        let mut out_slots: Vec<[String; 2]> = slots
+            .into_iter()
+            .map(|(a, s)| [format!("{a:#x}"), format!("{s:#066x}")])
+            .collect();
+        out_slots.sort();
+        (next, out_addrs, out_slots)
     }
 
     pub(crate) fn current_generation(&self) -> u64 {
@@ -597,17 +755,22 @@ impl BackgroundLearner {
     }
 
     pub(crate) fn can_enqueue(&self, generation: u64, fingerprint: u64) -> bool {
-        !self.seen_fingerprints.contains(&(generation, fingerprint))
+        self.seen_attempts
+            .get(&(generation, fingerprint))
+            .copied()
+            .unwrap_or(0)
+            < MAX_LEARNER_ATTEMPTS_PER_FINGERPRINT
     }
 
     pub(crate) fn try_enqueue(&mut self, fingerprint: u64, job: LearnJob) -> bool {
         let key = (job.generation, fingerprint);
-        if self.seen_fingerprints.contains(&key) {
+        let attempts = self.seen_attempts.get(&key).copied().unwrap_or(0);
+        if attempts >= MAX_LEARNER_ATTEMPTS_PER_FINGERPRINT {
             return false;
         }
         match self.tx.try_send(job) {
             Ok(()) => {
-                self.seen_fingerprints.insert(key);
+                self.seen_attempts.insert(key, attempts + 1);
                 true
             }
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,

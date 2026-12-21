@@ -19,11 +19,13 @@ const VALID_MODES = new Set<StateStreamR2LocalMode>(["off", "shadow", "on"]);
 const HARD_MAX_LOCAL_THREADS = 2;
 const HARD_WATCHDOG_OVERFLOW_MS = 3_000;
 const PREWARM_BATCH_TIMEOUT_MS = 1_500;
-const DEFAULT_MAX_HOT_ACCOUNTS = 128;
-const DEFAULT_MAX_HOT_SLOTS = 512;
-const PREWARM_RPC_CHUNK = 32;
-const PREWARM_YIELD_MAX_MS = 120;
+const DEFAULT_MAX_HOT_ACCOUNTS = 512;
+const DEFAULT_MAX_HOT_SLOTS = 2_048;
+const PREWARM_RPC_CHUNK = 128;
+const PREWARM_YIELD_MAX_MS = 60;
 const PREWARM_YIELD_STEP_MS = 10;
+const PREWARM_BUSY_WAIT_MAX_MS = 80;
+const PREWARM_BUSY_WAIT_STEP_MS = 4;
 const HEX_QUANTITY_RE = /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]*|0+[0-9a-fA-F]*)$/;
 const HEX_BYTES_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
 const HEX_WORD32_RE = /^0x[0-9a-fA-F]{64}$/;
@@ -165,6 +167,10 @@ export interface StateStreamR2RunnerStats {
   readonly prewarmRuns: number;
   readonly prewarmDeferredByPriority: number;
   readonly reorgResets: number;
+  readonly learnedPatchesApplied: number;
+  readonly learnerEnqueued: number;
+  readonly hotAccountCount: number;
+  readonly hotSlotCount: number;
   readonly shadow: StateStreamR2ShadowStats;
 }
 
@@ -210,6 +216,8 @@ interface DaemonRawEnvelope {
     readonly appliedStorage?: number;
     readonly learnedPatchesApplied?: number;
     readonly learnerEnqueued?: number;
+    readonly learnedAccounts?: string[];
+    readonly learnedStorage?: [string, string][];
     readonly execMs?: number;
     readonly outcomes?: LocalR2EnvelopeOutcome[];
   };
@@ -398,6 +406,7 @@ export class StateStreamLocalR2Runner {
   private readonly knownImmutableContractAddrs = new Set<string>();
   private readonly hotAccounts = new Set<string>();
   private readonly hotSlots = new Map<string, Set<string>>();
+  private hotSlotTotal = 0;
 
   private activeHead:
     | {
@@ -436,6 +445,8 @@ export class StateStreamLocalR2Runner {
   private prewarmRuns = 0;
   private prewarmDeferredByPriority = 0;
   private reorgResets = 0;
+  private learnedPatchesAppliedTotal = 0;
+  private learnerEnqueuedTotal = 0;
 
   private shadowFramesScheduled = 0;
   private shadowFramesCompared = 0;
@@ -495,6 +506,10 @@ export class StateStreamLocalR2Runner {
       prewarmRuns: this.prewarmRuns,
       prewarmDeferredByPriority: this.prewarmDeferredByPriority,
       reorgResets: this.reorgResets,
+      learnedPatchesApplied: this.learnedPatchesAppliedTotal,
+      learnerEnqueued: this.learnerEnqueuedTotal,
+      hotAccountCount: this.hotAccounts.size,
+      hotSlotCount: this.hotSlotTotal,
       shadow: {
         framesScheduled: this.shadowFramesScheduled,
         framesCompared: this.shadowFramesCompared,
@@ -537,20 +552,38 @@ export class StateStreamLocalR2Runner {
     const s = slot.toLowerCase();
     if (!/^0x[0-9a-f]{40}$/.test(addr) || !/^0x[0-9a-f]{64}$/.test(s)) return;
     this.addHotAccount(addr);
-    let totalSlots = 0;
-    for (const set of this.hotSlots.values()) totalSlots += set.size;
     const set = this.hotSlots.get(addr) ?? new Set<string>();
     if (!set.has(s)) {
-      if (totalSlots >= this.maxHotSlots) {
+      if (this.hotSlotTotal >= this.maxHotSlots) {
         const firstEntry = this.hotSlots.entries().next().value as [string, Set<string>] | undefined;
         if (firstEntry) {
           const dropSlot = firstEntry[1].values().next().value;
-          if (dropSlot) firstEntry[1].delete(dropSlot);
+          if (dropSlot) {
+            firstEntry[1].delete(dropSlot);
+            this.hotSlotTotal = Math.max(0, this.hotSlotTotal - 1);
+          }
           if (firstEntry[1].size === 0) this.hotSlots.delete(firstEntry[0]);
         }
       }
       set.add(s);
+      this.hotSlotTotal++;
       this.hotSlots.set(addr, set);
+    }
+  }
+
+  private ingestLearnedKeys(
+    accounts?: readonly string[],
+    storage?: readonly [string, string][],
+  ): void {
+    if (accounts) {
+      for (const a of accounts) this.addHotAccount(a);
+    }
+    if (storage) {
+      for (const pair of storage) {
+        if (Array.isArray(pair) && pair.length === 2) {
+          this.addHotSlot(pair[0], pair[1]);
+        }
+      }
     }
   }
 
@@ -844,6 +877,11 @@ export class StateStreamLocalR2Runner {
     };
     const isNewBlock = this.syncedParentHash !== hashLower || effectiveReorg;
     if (this.activeHead?.hash !== hashLower || effectiveReorg) {
+      if (this.activeHead !== null && (this.hotCalls > 0 || this.shadowFramesScheduled > 0)) {
+        this.onLog?.(
+          `[r2-local] block-stats prevBlock=${this.activeHead.number} ${JSON.stringify(this.stats())}`,
+        );
+      }
       // P0-08: Cancel any stale-block prewarm HTTP fetches immediately on head change or reorg.
       this.prewarmSeq++;
       this.prewarmAbort?.abort();
@@ -901,6 +939,7 @@ export class StateStreamLocalR2Runner {
         this.knownImmutableContractAddrs.add(a.toLowerCase());
       }
     }
+    this.ingestLearnedKeys(resp.stream?.learnedAccounts, resp.stream?.learnedStorage);
 
     if (isNewBlock && input.triggerPrewarm !== false && (this.prewarmRpcBatch || this.rpcUrl)) {
       this.prewarmAbort?.abort();
@@ -945,6 +984,10 @@ export class StateStreamLocalR2Runner {
         this.knownImmutableContractAddrs.add(a.toLowerCase());
       }
     }
+    if (resp.stream?.learnedPatchesApplied) {
+      this.learnedPatchesAppliedTotal += resp.stream.learnedPatchesApplied;
+    }
+    this.ingestLearnedKeys(resp.stream?.learnedAccounts, resp.stream?.learnedStorage);
     return { ok: true, staleParent: Boolean(resp.stream?.staleParent) };
   }
 
@@ -958,16 +1001,24 @@ export class StateStreamLocalR2Runner {
     if (this.shadowInFlight) await this.shadowInFlight;
   }
 
-  private async waitForP2Slot(parentHash: string, seq: number): Promise<boolean> {
+  /**
+   * Yield politely to active P0/P1 work up to `PREWARM_YIELD_MAX_MS`.
+   * Returns `"clear"` when P0/P1 is idle (safe to issue concurrent chunks), `"trickle"` when P0/P1
+   * remained busy past the yield window (caller falls back to 1 lightweight batch chunk instead of
+   * abandoning the entire 12-second block cold), or `"abort"` when closed/stale.
+   */
+  private async waitForP2Slot(parentHash: string, seq: number): Promise<"clear" | "trickle" | "abort"> {
     let waited = 0;
     while (this.p0Active > 0 || this.p1Active > 0) {
-      if (this.closed || seq !== this.prewarmSeq || this.activeHead?.hash !== parentHash) return false;
+      if (this.closed || seq !== this.prewarmSeq || this.activeHead?.hash !== parentHash) return "abort";
       this.prewarmDeferredByPriority++;
-      if (waited >= PREWARM_YIELD_MAX_MS) return false;
+      if (waited >= PREWARM_YIELD_MAX_MS) return "trickle";
       await sleepMs(PREWARM_YIELD_STEP_MS);
       waited += PREWARM_YIELD_STEP_MS;
     }
-    return !this.closed && seq === this.prewarmSeq && this.activeHead?.hash === parentHash;
+    return !this.closed && seq === this.prewarmSeq && this.activeHead?.hash === parentHash
+      ? "clear"
+      : "abort";
   }
 
   private async runPrewarmForHead(
@@ -986,7 +1037,8 @@ export class StateStreamLocalR2Runner {
       seq === this.prewarmSeq &&
       this.epoch === startEpoch &&
       this.syncedParentHash === parentHash;
-    if (!(await this.waitForP2Slot(parentHash, seq)) || !isStillCurrent()) return;
+    const initialSlot = await this.waitForP2Slot(parentHash, seq);
+    if (initialSlot === "abort" || !isStillCurrent()) return;
 
     const blockTag = { blockHash: parentHash, requireCanonical: true };
     const accounts = [...this.hotAccounts];
@@ -1004,7 +1056,8 @@ export class StateStreamLocalR2Runner {
 
     // Fetch accounts in bounded chunks (P2 priority yield + per-batch AbortSignal timeout).
     for (let i = 0; i < accounts.length; i += PREWARM_RPC_CHUNK) {
-      if (!(await this.waitForP2Slot(parentHash, seq)) || !isStillCurrent()) return;
+      const slotState = await this.waitForP2Slot(parentHash, seq);
+      if (slotState === "abort" || !isStillCurrent()) return;
       const slice = accounts.slice(i, i + PREWARM_RPC_CHUNK);
       const calls: Array<{ method: string; params: unknown[] }> = [];
       const needsCode: boolean[] = [];
@@ -1062,27 +1115,51 @@ export class StateStreamLocalR2Runner {
     }
 
     // Fetch storage slots in bounded chunks (ALWAYS refreshed per block; covers proxy implementation slots).
+    // Up to 4 concurrent chunks when P0/P1 is idle (~80ms for 700 slots); trickle 1 chunk at a time
+    // under sustained P0 load so a busy start-of-block NEVER leaves the entire 12s block cold.
+    const storageChunks: Array<Array<[string, string]>> = [];
     for (let i = 0; i < slotPairs.length; i += PREWARM_RPC_CHUNK) {
-      if (!(await this.waitForP2Slot(parentHash, seq)) || !isStillCurrent()) return;
-      const slice = slotPairs.slice(i, i + PREWARM_RPC_CHUNK);
-      const calls = slice.map(([addr, slot]) => ({
-        method: "eth_getStorageAt",
-        params: [addr, slot, blockTag],
-      }));
-      const batchSignal = AbortSignal.any([prewarmSignal, AbortSignal.timeout(PREWARM_BATCH_TIMEOUT_MS)]);
-      const results = await fetcher(calls, batchSignal);
+      storageChunks.push(slotPairs.slice(i, i + PREWARM_RPC_CHUNK));
+    }
+    for (let i = 0; i < storageChunks.length; ) {
+      const slotState = await this.waitForP2Slot(parentHash, seq);
+      if (slotState === "abort" || !isStillCurrent()) return;
+      const concurrency = slotState === "clear" ? 4 : 1;
+      const wave = storageChunks.slice(i, i + concurrency);
+      i += wave.length;
+      const waveResults = await Promise.all(
+        wave.map(async (slice) => {
+          const calls = slice.map(([addr, slot]) => ({
+            method: "eth_getStorageAt",
+            params: [addr, slot, blockTag],
+          }));
+          const batchSignal = AbortSignal.any([prewarmSignal, AbortSignal.timeout(PREWARM_BATCH_TIMEOUT_MS)]);
+          const results = await fetcher(calls, batchSignal);
+          return { slice, calls, results };
+        }),
+      );
       if (!isStillCurrent()) return;
-      if (!Array.isArray(results) || results.length !== calls.length) {
-        throw new Error(`prewarm storage RPC length mismatch: expected ${calls.length}, got ${results?.length}`);
-      }
-      for (let j = 0; j < slice.length; j++) {
-        const [addr, slot] = slice[j]!;
-        // P0-03: Strict 32-byte word check — NEVER fabricate 0x00..00 on null/missing response.
-        const val = assertStrictHexWord32(results[j], `storage(${addr}:${slot})`);
-        patchedStorage.push({ address: addr, slot, value: val });
+      for (const { slice, calls, results } of waveResults) {
+        if (!Array.isArray(results) || results.length !== calls.length) {
+          throw new Error(`prewarm storage RPC length mismatch: expected ${calls.length}, got ${results?.length}`);
+        }
+        for (let j = 0; j < slice.length; j++) {
+          const [addr, slot] = slice[j]!;
+          // P0-03: Strict 32-byte word check — NEVER fabricate 0x00..00 on null/missing response.
+          const val = assertStrictHexWord32(results[j], `storage(${addr}:${slot})`);
+          patchedStorage.push({ address: addr, slot, value: val });
+        }
       }
     }
 
+    if (patchedAccounts.length === 0 && patchedStorage.length === 0) return;
+    // Wait briefly if a fast (~4ms) hot IPC call is currently in flight instead of throwing away all fetched prewarm data!
+    let busyWaited = 0;
+    while (this.isBusy() && busyWaited < PREWARM_BUSY_WAIT_MAX_MS) {
+      if (!isStillCurrent()) return;
+      await sleepMs(PREWARM_BUSY_WAIT_STEP_MS);
+      busyWaited += PREWARM_BUSY_WAIT_STEP_MS;
+    }
     if (!isStillCurrent() || this.isBusy()) return;
     const patchRes = await this.patchBase({
       parentHash,
@@ -1202,6 +1279,13 @@ export class StateStreamLocalR2Runner {
           outcomes: [],
         };
       }
+      if (stream.learnedPatchesApplied) {
+        this.learnedPatchesAppliedTotal += stream.learnedPatchesApplied;
+      }
+      if (stream.learnerEnqueued) {
+        this.learnerEnqueuedTotal += stream.learnerEnqueued;
+      }
+      this.ingestLearnedKeys(stream.learnedAccounts, stream.learnedStorage);
       const outcomes = stream.outcomes ?? [];
       for (const out of outcomes) {
         if (out.ok) {
@@ -1303,6 +1387,9 @@ export class StateStreamLocalR2Runner {
   }
 
   async close(): Promise<void> {
+    if (!this.closed && (this.hotCalls > 0 || this.shadowFramesScheduled > 0)) {
+      this.onLog?.(`[r2-local] final-stats ${JSON.stringify(this.stats())}`);
+    }
     this.closed = true;
     this.prewarmSeq++;
     this.prewarmAbort?.abort();
