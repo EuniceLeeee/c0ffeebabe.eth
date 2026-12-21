@@ -103,6 +103,36 @@ export function createGzipJsonRpcProvider(
 }
 
 /**
+ * Helper for raw `node:http` / `node:https` JSON-RPC POST callers (e.g. `postJsonRpc`).
+ * Returns a `Buffer` (gzip-compressed when target is non-loopback, gzip is enabled,
+ * payload >= `minBytes`, and compressed bytes are strictly smaller) plus `compressed`.
+ */
+export function prepareGzipJsonRpcBuffer(
+  url: string,
+  jsonBody: string,
+  opts?: GzipRpcOptions,
+): {
+  readonly body: Buffer;
+  readonly compressed: boolean;
+  readonly rawBytes: number;
+} {
+  const raw = Buffer.from(jsonBody, "utf8");
+  if (!shouldGzipRpcUrl(url, opts?.env)) {
+    return { body: raw, compressed: false, rawBytes: raw.byteLength };
+  }
+  const minBytes = opts?.minBytes ?? DEFAULT_RPC_GZIP_MIN_BYTES;
+  const level = opts?.level ?? DEFAULT_RPC_GZIP_LEVEL;
+  if (raw.byteLength < minBytes) {
+    return { body: raw, compressed: false, rawBytes: raw.byteLength };
+  }
+  const gz = gzipSync(raw, { level });
+  if (gz.byteLength >= raw.byteLength) {
+    return { body: raw, compressed: false, rawBytes: raw.byteLength };
+  }
+  return { body: gz, compressed: true, rawBytes: raw.byteLength };
+}
+
+/**
  * Helper for raw `fetch(rpcUrl, ...)` JSON-RPC POST callers.
  * Returns `{ body, headers }` with `content-encoding: gzip` applied whenever
  * the target is non-loopback, gzip is enabled, and the compressed body is smaller.
@@ -113,7 +143,7 @@ export function prepareGzipJsonRpcFetchInit(
   extraHeaders?: Readonly<Record<string, string>>,
   opts?: GzipRpcOptions,
 ): {
-  readonly body: string | Uint8Array;
+  readonly body: string | Uint8Array<ArrayBuffer>;
   readonly headers: Record<string, string>;
   readonly compressed: boolean;
 } {
@@ -121,22 +151,15 @@ export function prepareGzipJsonRpcFetchInit(
     "content-type": "application/json",
     ...(extraHeaders ?? {}),
   };
-  if (!shouldGzipRpcUrl(url, opts?.env)) {
-    return { body: jsonBody, headers, compressed: false };
-  }
-  const minBytes = opts?.minBytes ?? DEFAULT_RPC_GZIP_MIN_BYTES;
-  const level = opts?.level ?? DEFAULT_RPC_GZIP_LEVEL;
-  const raw = Buffer.from(jsonBody, "utf8");
-  if (raw.byteLength < minBytes) {
-    return { body: jsonBody, headers, compressed: false };
-  }
-  const gz = gzipSync(raw, { level });
-  if (gz.byteLength >= raw.byteLength) {
+  const prepared = prepareGzipJsonRpcBuffer(url, jsonBody, opts);
+  if (!prepared.compressed) {
     return { body: jsonBody, headers, compressed: false };
   }
   headers["content-encoding"] = "gzip";
+  const body = new Uint8Array(new ArrayBuffer(prepared.body.byteLength));
+  body.set(prepared.body);
   return {
-    body: new Uint8Array(gz.buffer, gz.byteOffset, gz.byteLength),
+    body,
     headers,
     compressed: true,
   };

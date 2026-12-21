@@ -10,6 +10,7 @@ import type {
 } from "./reth-transport-scheduler.js";
 import { isRethTransportTimeout } from "./reth-transport-scheduler.js";
 import { StateCallAbortedError } from "../shared/state/state-backend.js";
+import { prepareGzipJsonRpcFetchInit } from "../shared/rpc/gzip-json-rpc-provider.js";
 import { recordAlchemyJsonRpcPayload } from "../shared/state/alchemy-rpc-meter.js";
 import type {
   BlockSource,
@@ -72,6 +73,12 @@ export interface JsonRpcBlockScanStateReadBackendOptions {
     | "eth-block"
     | "debug-raw-header-with-fallback";
   readonly fetchImpl?: typeof fetch;
+  /**
+   * Compress >=1 KiB JSON-RPC POST bodies with gzip on non-loopback endpoints.
+   * Defaults to true for real fetch transport and false when a custom mock `fetchImpl`
+   * is injected in unit tests (unless explicitly set to true).
+   */
+  readonly gzipRequests?: boolean;
   /**
    * Logical wall-clock bound for one HTTP request including body parsing.
    * Timing out stops the consumer from waiting, but local/shared transport
@@ -254,6 +261,7 @@ export class JsonRpcBlockScanStateReadBackend
    */
   private readonly stateTransportPriority = new LiveRethReadPriority();
   private readonly fetchImpl: typeof fetch;
+  private readonly gzipRequests: boolean;
   private readonly onMutationProofTelemetry:
     | ((telemetry: MutationProofTransportTelemetry) => void)
     | undefined;
@@ -325,6 +333,7 @@ export class JsonRpcBlockScanStateReadBackend
     this.mutationFinalCasSlots = new AbortableSemaphore(1);
     this.addressTouchSlots = new AbortableSemaphore(1);
     this.fetchImpl = options.fetchImpl ?? fetch;
+    this.gzipRequests = options.gzipRequests ?? (options.fetchImpl === undefined);
     this.hardRequestTimeoutMs = Math.max(
       1_000,
       options.hardRequestTimeoutMs ?? 45_000,
@@ -2059,10 +2068,14 @@ export class JsonRpcBlockScanStateReadBackend
     }, timeoutMs);
     try {
       recordAlchemyJsonRpcPayload(body, this.rpcUrl);
+      const jsonBody = JSON.stringify(body);
+      const prepared = this.gzipRequests
+        ? prepareGzipJsonRpcFetchInit(this.rpcUrl, jsonBody)
+        : { body: jsonBody, headers: { "content-type": "application/json" } };
       const response = await this.fetchImpl(this.rpcUrl, {
         method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(body),
+        headers: prepared.headers,
+        body: prepared.body,
         signal: timeoutMs === undefined ? signal : wire.signal,
       });
       if (!response.ok) {

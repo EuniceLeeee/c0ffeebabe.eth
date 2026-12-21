@@ -3,6 +3,7 @@ import {
   type JsonRpcError,
   type JsonRpcPayload,
 } from "ethers";
+import { prepareGzipJsonRpcFetchInit } from "../shared/rpc/gzip-json-rpc-provider.js";
 
 export interface DexDiscoveryReadControl {
   /** Absolute wall-clock deadline shared by the enclosing discovery generation. */
@@ -87,10 +88,15 @@ export async function sendDexDiscoveryRpc<T>(
       }, deadlineDelay)
     : null;
   try {
+    const prepared = prepareGzipJsonRpcFetchInit(
+      connection.url,
+      JSON.stringify(payload),
+      connection.headers,
+    );
     const response = await fetch(connection.url, {
       method: "POST",
-      headers: { ...connection.headers, "content-type": "application/json" },
-      body: JSON.stringify(payload),
+      headers: prepared.headers,
+      body: prepared.body,
       signal: controller.signal,
     });
     throwIfDexDiscoveryCancelled(control);

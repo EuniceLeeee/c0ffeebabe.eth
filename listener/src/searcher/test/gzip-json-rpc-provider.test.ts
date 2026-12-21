@@ -7,9 +7,12 @@ import {
   createGzipRpcFetchRequest,
   isGzipRpcRequestsEnabled,
   isLoopbackRpcUrl,
+  prepareGzipJsonRpcBuffer,
   prepareGzipJsonRpcFetchInit,
   shouldGzipRpcUrl,
 } from "../../shared/rpc/gzip-json-rpc-provider.js";
+import { postJsonRpc, type JsonRpcHttpTiming } from "../../shared/state/state-backend.js";
+import { JsonRpcBlockScanStateReadBackend } from "../blockscan-state-read-backend.js";
 
 test("isLoopbackRpcUrl classifies local vs external endpoints", () => {
   assert.equal(isLoopbackRpcUrl("http://127.0.0.1:8545"), true);
@@ -128,4 +131,143 @@ test("createGzipJsonRpcProvider skips gzip on local loopback HTTP server", async
     provider.destroy();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test("prepareGzipJsonRpcBuffer returns gzipped Buffer for large external JSON-RPC and raw Buffer for small/loopback", () => {
+  const extUrl = "https://eth-mainnet.g.alchemy.com/v2/demo";
+  const largeBody = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "eth_simulateV1",
+    params: [{ stateOverrides: { "0x1234": { code: "0x" + "60806040525f80fd".repeat(3000) } } }],
+  });
+
+  const gz = prepareGzipJsonRpcBuffer(extUrl, largeBody);
+  assert.equal(gz.compressed, true);
+  assert.ok(Buffer.isBuffer(gz.body));
+  assert.equal(gz.rawBytes, Buffer.byteLength(largeBody, "utf8"));
+  assert.ok(gz.body.byteLength < gz.rawBytes * 0.25);
+  assert.equal(gunzipSync(gz.body).toString("utf8"), largeBody);
+
+  const local = prepareGzipJsonRpcBuffer("http://127.0.0.1:8545", largeBody);
+  assert.equal(local.compressed, false);
+  assert.equal(local.body.toString("utf8"), largeBody);
+
+  const disabled = prepareGzipJsonRpcBuffer(extUrl, largeBody, {
+    env: { SEARCHER_RPC_GZIP_REQUESTS: "0" },
+  });
+  assert.equal(disabled.compressed, false);
+  assert.equal(disabled.body.toString("utf8"), largeBody);
+});
+
+test("postJsonRpc skips gzip on loopback server and preserves exact wire requestBytes timing", async () => {
+  const seenEncodings: Array<string | undefined> = [];
+  const server = createServer((req, res) => {
+    seenEncodings.push(req.headers["content-encoding"]);
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { id: number };
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: "0x1" }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === "object");
+  const payload = {
+    jsonrpc: "2.0" as const,
+    id: 42,
+    method: "eth_simulateV1",
+    params: [{ data: "0x" + "ab".repeat(2500) }],
+  };
+  let timing: JsonRpcHttpTiming | undefined;
+  try {
+    const res = await postJsonRpc(
+      `http://127.0.0.1:${addr.port}`,
+      payload,
+      AbortSignal.timeout(5_000),
+      (t) => { timing = t; },
+    );
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.body, { jsonrpc: "2.0", id: 42, result: "0x1" });
+    assert.deepEqual(seenEncodings, [undefined]);
+    assert.equal(timing?.requestBytes, Buffer.byteLength(JSON.stringify(payload), "utf8"));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("JsonRpcBlockScanStateReadBackend compresses large external RPC batches with gzip when enabled", async () => {
+  const sourceBlockHash = "0x" + "11".repeat(32);
+  const observed: Array<{ method: string; encoding: string | undefined; wireBytes: number; decodedLen: number }> = [];
+  const fakeFetch: typeof fetch = (async (_url, init) => {
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    const encoding = headers["content-encoding"];
+    const rawBuf =
+      typeof init?.body === "string"
+        ? Buffer.from(init.body, "utf8")
+        : Buffer.from(init?.body as Uint8Array);
+    const jsonText = encoding === "gzip" ? gunzipSync(rawBuf).toString("utf8") : rawBuf.toString("utf8");
+    const parsed = JSON.parse(jsonText) as Array<{ id: number; method: string }>;
+    observed.push({
+      method: parsed[0]?.method ?? "",
+      encoding,
+      wireBytes: rawBuf.byteLength,
+      decodedLen: jsonText.length,
+    });
+    return new Response(
+      JSON.stringify(
+        parsed.map((item) => ({
+          jsonrpc: "2.0",
+          id: item.id,
+          result: item.method === "eth_getBlockByNumber" ? { hash: sourceBlockHash } : "0x1234",
+        })),
+      ),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  }) as typeof fetch;
+
+  const extBackend = new JsonRpcBlockScanStateReadBackend("https://eth-mainnet.g.alchemy.com/v2/demo", {
+    maxBatchSize: 50,
+    multicallMode: "rpc-batch",
+    fetchImpl: fakeFetch,
+    gzipRequests: true,
+  });
+  const reads = Array.from({ length: 20 }, (_, i) => ({
+    id: `r-${i}`,
+    sourceBlock: 26_000_000,
+    sourceBlockHash,
+    to: "0x" + String(i + 1).padStart(40, "0"),
+    data: "0x70a08231" + "00".repeat(64),
+    transport: "rpc-batch" as const,
+  }));
+  const results = await extBackend.readBatch("effective-mid", reads, {
+    sourceBlock: 26_000_000,
+    sourceBlockHash,
+    sourceGeneration: 1,
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(results.length, 20);
+  assert.ok(results.every((r) => r.ok && r.data === "0x1234"));
+  const extCallBatch = observed.find((x) => x.method === "eth_call");
+  assert.ok(extCallBatch, "expected external eth_call batch");
+  assert.equal(extCallBatch.encoding, "gzip");
+  assert.ok(extCallBatch.wireBytes < extCallBatch.decodedLen * 0.35);
+
+  const localBackend = new JsonRpcBlockScanStateReadBackend("http://127.0.0.1:8545", {
+    maxBatchSize: 50,
+    multicallMode: "rpc-batch",
+    fetchImpl: fakeFetch,
+    gzipRequests: true,
+  });
+  await localBackend.readBatch("effective-mid", reads, {
+    sourceBlock: 26_000_000,
+    sourceBlockHash,
+    sourceGeneration: 1,
+    signal: AbortSignal.timeout(5_000),
+  });
+  const callBatches = observed.filter((x) => x.method === "eth_call");
+  assert.equal(callBatches.length, 2);
+  assert.equal(callBatches[1]!.encoding, undefined);
 });

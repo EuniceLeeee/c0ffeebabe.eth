@@ -5,6 +5,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ethers } from "ethers";
 import { ADDR } from "../../shared/constants/addresses.js";
+import { prepareGzipJsonRpcFetchInit } from "../../shared/rpc/gzip-json-rpc-provider.js";
 import { recordAlchemyWsEvent } from "../../shared/state/alchemy-rpc-meter.js";
 import type { ObservedTxJournalEvent } from "./observed-orderflow-journal.js";
 import {
@@ -1573,10 +1574,14 @@ export class PublicMempoolWsCollector implements BackrunCollector {
         method: req.method,
         params: req.params,
       }));
+      const prepared = prepareGzipJsonRpcFetchInit(
+        this.opts.httpRpcUrl,
+        JSON.stringify(payload),
+      );
       const res = await fetch(this.opts.httpRpcUrl, {
         method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(payload),
+        headers: prepared.headers,
+        body: prepared.body,
         signal: AbortSignal.timeout(this.opts.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS),
       });
       if (!res.ok) throw new Error(`HTTP RPC ${res.status}`);
