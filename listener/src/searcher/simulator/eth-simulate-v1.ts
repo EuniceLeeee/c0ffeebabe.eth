@@ -273,6 +273,7 @@ function createMeasuredSimResult(input: {
   readonly success: boolean;
   readonly profitToken: string;
   readonly preProfitTokenBalance: bigint;
+  readonly preRefundInnerGasUsed?: bigint;
   readonly grossProfit: bigint;
   readonly gasUsed: bigint;
   readonly netProfit: bigint;
@@ -299,6 +300,14 @@ function createMeasuredSimResult(input: {
     writable: false,
     configurable: false,
   });
+  if (input.preRefundInnerGasUsed !== undefined && input.preRefundInnerGasUsed > 0n) {
+    Object.defineProperty(obj, "preRefundInnerGasUsed", {
+      value: input.preRefundInnerGasUsed,
+      enumerable: false,
+      writable: false,
+      configurable: false,
+    });
+  }
   return input.freezeResult ? Object.freeze(obj) : obj;
 }
 
@@ -546,7 +555,13 @@ export type EthSimulateV1ExecutionInput = DeepReadonly<ReturnType<typeof prepare
   ReturnType<typeof prepareLegacyExecutionInput>>;
 export type EthSimulateV1SimulationResult = SimulationResult & {
   readonly counterfactualExecutorCode?: { readonly address: string; readonly keccak256: string };
+  readonly preRefundInnerGasUsed?: bigint;
 };
+
+export function getPreRefundInnerGasUsed(result: SimulationResult | undefined): bigint | undefined {
+  const val = (result as EthSimulateV1SimulationResult | undefined)?.preRefundInnerGasUsed;
+  return typeof val === "bigint" && val > 0n ? val : undefined;
+}
 
 // Only the real next-block amount execution path mints these weak identity keys.
 // An EV consumer may read the pinned fee evidence; only the issuing simulator
@@ -1108,6 +1123,7 @@ export class EthSimulateV1Simulator {
       success: true,
       profitToken: result.profitToken,
       preProfitTokenBalance: result.preProfitTokenBalance ?? 0n,
+      preRefundInnerGasUsed: result.preRefundInnerGasUsed,
       grossProfit: result.grossProfit,
       netProfit: result.netProfit,
       gasUsed: result.gasUsed,
@@ -1159,6 +1175,7 @@ export class EthSimulateV1Simulator {
         success: true,
         profitToken: leaderResult.profitToken,
         preProfitTokenBalance: leaderResult.preProfitTokenBalance ?? 0n,
+        preRefundInnerGasUsed: leaderResult.preRefundInnerGasUsed,
         grossProfit: leaderResult.grossProfit,
         netProfit: leaderResult.netProfit,
         gasUsed: leaderResult.gasUsed,
@@ -1909,6 +1926,7 @@ export class EthSimulateV1Simulator {
                   success: grossProfit > 0n,
                   profitToken: prep.req.profitToken,
                   preProfitTokenBalance: out.preBalance,
+                  preRefundInnerGasUsed: grossProfit > 0n ? out.gasUsed : undefined,
                   grossProfit,
                   gasUsed: approxGas,
                   netProfit: grossProfit,
@@ -2497,6 +2515,7 @@ export class EthSimulateV1Simulator {
                     success: grossProfit > 0n,
                     profitToken,
                     preProfitTokenBalance: out.preBalance,
+                    preRefundInnerGasUsed: grossProfit > 0n ? out.gasUsed : undefined,
                     grossProfit,
                     gasUsed: approxGas,
                     netProfit: grossProfit,
@@ -2516,6 +2535,7 @@ export class EthSimulateV1Simulator {
                       success: true,
                       profitToken: simResult.profitToken,
                       preProfitTokenBalance: out.preBalance,
+                      preRefundInnerGasUsed: out.gasUsed,
                       grossProfit: simResult.grossProfit,
                       netProfit: simResult.netProfit,
                       gasUsed: simResult.gasUsed,
@@ -2977,6 +2997,17 @@ export class EthSimulateV1Simulator {
       }
       if (best) {
         const { cand, sim: loweredSim } = best;
+        const origPreRefund = getPreRefundInnerGasUsed(original);
+        if (origPreRefund !== undefined && getPreRefundInnerGasUsed(loweredSim) === undefined && !Object.isFrozen(loweredSim)) {
+          const loweredUpperBound = (loweredSim.gasUsed * 5n + 3n) / 4n;
+          const preservedPreRefund = origPreRefund < loweredUpperBound ? origPreRefund : loweredUpperBound;
+          Object.defineProperty(loweredSim, "preRefundInnerGasUsed", {
+            value: preservedPreRefund,
+            enumerable: false,
+            writable: false,
+            configurable: false,
+          });
+        }
         const savedGas = original.gasUsed - loweredSim.gasUsed;
         staticLoweringReceipts.set(loweredSim, Object.freeze({
           mode: cand.label,

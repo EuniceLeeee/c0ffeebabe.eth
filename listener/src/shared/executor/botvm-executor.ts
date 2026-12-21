@@ -54,9 +54,20 @@ export function loadBotVmV4RuntimeCode(owner: string): BotVmRuntimeCode {
   return Object.freeze({ code, keccak256: ethers.keccak256(code) });
 }
 
+/** Load BotVM v5 runtime artifact (`out/BotVM.sol/BotVM.v5.json`) bound to `owner`. */
+export function loadBotVmV5RuntimeCode(owner: string): BotVmRuntimeCode {
+  const code = patchedBotVmRuntime(ethers.getAddress(owner), botVmArtifact("BotVM.v5.json").parsed).toLowerCase();
+  return Object.freeze({ code, keccak256: ethers.keccak256(code) });
+}
+
 /** Earlier V4 builds support dynamic calls but lack the optional group opcode. */
 export function supportsBotVmV4TrySubscripts(code: string | undefined): boolean {
   return code?.toLowerCase().includes("424f54564d563416") ?? false;
+}
+
+/** BotVM v5 builds support opcode 0x17 DYNAMIC_WETH_SWEEP. */
+export function supportsBotVmV5DynamicSweep(code: string | undefined): boolean {
+  return code?.toLowerCase().includes("424f54564d563517") ?? false;
 }
 
 export function forkBotVmInstallationEnabled(
@@ -245,6 +256,10 @@ export function canUseRawExecuteCalldata(script: Uint8Array): boolean {
         ip += 6 + u24(ip + 3);
       }
       return ip === script.length;
+    } else if (op === 0x17) {
+      // BotVM v5 DYNAMIC_WETH_SWEEP: [0x17][gasBudgetFloorWei:12][baseBilledGas:4][expectedInnerGas:4][minNetProfitWei:8][shareBps:2][innerScript...]
+      if (ip + 30 >= script.length) return false;
+      return canUseRawExecuteCalldata(script.subarray(ip + 30));
     } else {
       return false;
     }

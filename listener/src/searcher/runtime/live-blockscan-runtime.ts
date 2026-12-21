@@ -249,6 +249,8 @@ import {
   buildEthSimulateV1ExecutionInput,
   EthSimulateV1Simulator,
   ethSimulateV1AmountFeeBasis,
+  getPreRefundInnerGasUsed,
+  type EthSimulateV1SimulationResult,
 } from "../simulator/eth-simulate-v1.js";
 import { runFinalSimWithLowering } from "../simulator/final-sim-lowering.js";
 import {
@@ -609,6 +611,7 @@ export interface BlockScanAtomicPolicy {
   bribePaymentMode?: BribePaymentMode;
   nativeCoinbaseSweep?: boolean;
   fastV3Sweep?: boolean;
+  v5DynamicSweep?: boolean;
   evGate: boolean;
   minNetEth: bigint;
   blockScanSubmit: boolean;
@@ -1850,10 +1853,11 @@ export async function maybeSubmitBlockScanAtomic(params: {
     }
   };
   try {
+    const selectedAmountSim = selectedBlockScanAmountSimulation(resolved);
     const feeBasis =
       !params.historicalReadOnly &&
       (config.evGate || config.bribeAllAboveGas || profitTokenValuation.source !== undefined)
-        ? ethSimulateV1AmountFeeBasis(selectedBlockScanAmountSimulation(resolved), {
+        ? ethSimulateV1AmountFeeBasis(selectedAmountSim, {
             number: sourceBlock,
             hash: sourceBlockHash,
             generation: sourceGeneration,
@@ -2031,7 +2035,7 @@ export async function maybeSubmitBlockScanAtomic(params: {
       signal,
       loweringDeadlineAtMs: passDeadlineAtMs,
     });
-    let sim = loweringOutcome.finalSim;
+    let sim: EthSimulateV1SimulationResult = loweringOutcome.finalSim;
     if (preparationResult.status === "fulfilled") {
       initialHeaderReused = preparationResult.value.initialHeaderReused;
       oraclePrefetched = preparationResult.value.oraclePrefetched;
@@ -2098,13 +2102,16 @@ export async function maybeSubmitBlockScanAtomic(params: {
       : undefined;
     const useFastV3Sweep = profitableSim && resolved.profitToken.toLowerCase() === ADDR.WETH.toLowerCase() &&
       canUseFastV3WethSweep(config.fastV3Sweep, sim.preProfitTokenBalance, sim.netProfit);
+    const useDynamicV5Sweep = profitableSim && Boolean(config.v5DynamicSweep) &&
+      resolved.profitToken.toLowerCase() === ADDR.WETH.toLowerCase() &&
+      config.bribeBps > 0;
     if (profitableSim) {
       if (preparationResult.status === "rejected") throw preparationResult.reason;
       timing.evStartedAtMs = timing.finalSimFinishedAtMs ?? Date.now();
       evStartedAt = simFinishedAt ?? performance.now();
       const atomicEvGasUsed =
         sim.gasUsed > 0n && canPayBribeViaCoinbase(config.bribePaymentMode, resolved.profitToken)
-          ? sim.gasUsed + resolveCoinbaseSweepGasOverhead(config.nativeCoinbaseSweep, useFastV3Sweep)
+          ? sim.gasUsed + resolveCoinbaseSweepGasOverhead(config.nativeCoinbaseSweep, useFastV3Sweep, useDynamicV5Sweep)
           : sim.gasUsed;
       evaluatedEv = await preparationResult.value
         .evaluate(sim.netProfit, atomicEvGasUsed, readDecisionHead)
@@ -2253,6 +2260,16 @@ export async function maybeSubmitBlockScanAtomic(params: {
       initial.feeStateAvailable && initial.gasMeasurementAvailable && initial.valuationAvailable &&
       initial.expectedProfitEth > 0n && initial.maxBaseFeePerGas > 0n && sim.gasUsed > 0n &&
       (!!params.walletAddress || !config.dryRun);
+    const preRefundInnerGasUsed =
+      getPreRefundInnerGasUsed(sim) ??
+      (loweringOutcome.lowered
+        ? (() => {
+            const unloweredPre = getPreRefundInnerGasUsed(selectedAmountSim);
+            if (unloweredPre === undefined) return undefined;
+            const loweredUpper = (sim.gasUsed * 5n + 3n) / 4n;
+            return unloweredPre < loweredUpper ? unloweredPre : loweredUpper;
+          })()
+        : getPreRefundInnerGasUsed(selectedAmountSim));
     const settlementOutcome = comparePayments
       ? evaluateVerifiedSettlement({
           profitToken: resolved.profitToken,
@@ -2268,6 +2285,9 @@ export async function maybeSubmitBlockScanAtomic(params: {
           executeCalldataHex: sim.calldata,
           nativeSweepSupported: Boolean(config.nativeCoinbaseSweep),
           fastV3SweepSupported: useFastV3Sweep,
+          dynamicShareSweepSupported: Boolean(config.v5DynamicSweep),
+          preferDynamicShareSweep: Boolean(config.v5DynamicSweep),
+          ...(preRefundInnerGasUsed !== undefined ? { preRefundInnerGasUsed } : {}),
           bribeBps: BigInt(config.bribeBps),
         })
       : null;

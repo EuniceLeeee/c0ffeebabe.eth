@@ -6,12 +6,18 @@ import {
   buildWethProfitGuardCalldata,
   canAppendWethProfitGuard,
   canUseFastV3WethSweep,
+  DYNAMIC_WETH_SWEEP_GAS_OVERHEAD,
   hasTopLevelWethProfitDeltaGuard,
+  MAX_DYNAMIC_WETH_SWEEP_GAS_FLOOR_WEI,
+  MAX_DYNAMIC_WETH_SWEEP_GAS_U32,
+  MAX_DYNAMIC_WETH_SWEEP_MIN_NET_WEI,
+  MAX_DYNAMIC_WETH_SWEEP_SHARE_BPS,
   PRIORITY_FEE_GAS_VARIANCE_BUFFER,
   resolveBribePaymentMode,
   resolveCoinbaseSweepGasOverhead,
   WETH_PROFIT_GUARD_GAS_OVERHEAD,
   type BribePaymentMode,
+  type DynamicWethSweepParams,
 } from "./coinbase-bribe.js";
 
 export type BribeGasBasis = "gas-limit" | "measured-gas";
@@ -124,6 +130,29 @@ export function computeSubmissionFees(input: {
   };
 }
 
+/**
+ * Resolves `expectedInnerGas` for BotVM v5 opcode `0x17` (`DYNAMIC_WETH_SWEEP`)
+ * without ever feeding post-refund `final_sim.gasUsed` directly into `0x17`.
+ *
+ * When a pre-refund inner gas measurement (`SolverBatchProbe` / `ParametricCycleRunner`)
+ * is available, returns it clamped to `uint32`. Otherwise conservatively inverts
+ * EIP-3529's 20% max refund via `ceil(rawSwapGasUsed / 0.8) = (rawSwapGasUsed * 5 + 3) / 4`
+ * so EIP-3529 SSTORE refunds are never misclassified as `extraInnerGas`.
+ */
+export function resolveDynamicExpectedInnerGas(
+  rawSwapGasUsed: bigint,
+  preRefundInnerGasUsed?: bigint,
+): bigint {
+  if (preRefundInnerGasUsed !== undefined && preRefundInnerGasUsed > 0n) {
+    return preRefundInnerGasUsed > MAX_DYNAMIC_WETH_SWEEP_GAS_U32
+      ? MAX_DYNAMIC_WETH_SWEEP_GAS_U32
+      : preRefundInnerGasUsed;
+  }
+  if (rawSwapGasUsed <= 0n) return 0n;
+  const upper = (rawSwapGasUsed * 5n + 3n) / 4n;
+  return upper > MAX_DYNAMIC_WETH_SWEEP_GAS_U32 ? MAX_DYNAMIC_WETH_SWEEP_GAS_U32 : upper;
+}
+
 export interface OptimalWethBribeSelection {
   readonly bribeMode: BribePaymentMode;
   readonly totalGasUsed: bigint;
@@ -134,6 +163,8 @@ export interface OptimalWethBribeSelection {
   readonly gasLimit: bigint;
   /** Minimum WETH profit asserted on-chain by opcode `0x08` when `bribeMode === "gas-priority-fee"`. */
   readonly minGuardProfitWeth?: bigint;
+  /** BotVM v5 opcode `0x17` dynamic profit-sharing parameters when selected under `coinbase-transfer`. */
+  readonly dynamicShareSweep?: DynamicWethSweepParams;
   /** Diagnostic bids under both modes so callers/replays can audit the decision. */
   readonly coinbaseComparisonBidWei: bigint | null;
   readonly priorityFeeComparisonBidWei: bigint | null;
@@ -143,8 +174,9 @@ export interface OptimalWethBribeSelection {
  * Dual-mode bribe selector for WETH-profit backrun opportunities across all channels.
  *
  * Compares:
- *   A) `coinbase-transfer` (`v3-fast-0x12` / `v2-native-0x10` / legacy): fixed exact
- *      coinbase bribe immune to gas drift, pays sweep gas overhead (~15k–39k).
+ *   A) `coinbase-transfer` (`v5-dynamic-0x17` / `v3-fast-0x12` / `v2-native-0x10` / legacy):
+ *      direct coinbase payout immune to priority-fee gas drift; on BotVM v5 (`0x17`) computes
+ *      exact on-chain profit-sharing over actual realized WETH profit & `block.basefee`.
  *   B) `gas-priority-fee` + trailing BotVM `0x08` (`ASSERT_BALANCE_GTE`): skips
  *      `WETH.withdraw` + `COINBASE.call` + owner sweep (~3.5k guard overhead, saving
  *      ~11.5k–24k gas), keeps WETH profit in Executor, enforces atomic zero-loss
@@ -152,9 +184,9 @@ export interface OptimalWethBribeSelection {
  *      and budgets `priorityFee` over `pfGas + gasVarianceBuffer` (+2k gas) while
  *      requiring full EIP-3529 `1.3x` wallet affordability + `BRIBE_WALLET_RESERVE`.
  *
- * Picks `gas-priority-fee` whenever it is wallet-affordable, guard-eligible, and
- * delivers an equal-or-higher builder bid than `coinbase-transfer` (or rescues a
- * thin deal that `coinbase-transfer` cannot clear).
+ * When `optA.dynamicShareSweep` is active and `preferDynamicShareSweep` is true, selects
+ * `0x17` dynamic profit-sharing over `0x08`, falling back to `0x08` only if `0x17` cannot
+ * clear `minNetProfitWei` (thin-deal rescue). Otherwise preserves legacy `optB >= optA`.
  */
 export function selectOptimalWethBribeMode(input: {
   readonly rawSwapGasUsed: bigint;
@@ -166,6 +198,10 @@ export function selectOptimalWethBribeMode(input: {
   readonly executeCalldataHex: string;
   readonly nativeSweepSupported: boolean;
   readonly fastV3SweepSupported: boolean;
+  readonly dynamicShareSweepSupported?: boolean;
+  readonly preferDynamicShareSweep?: boolean;
+  readonly preRefundInnerGasUsed?: bigint;
+  readonly shareBps?: bigint;
   readonly computeBribeWei: (distributableWei: bigint) => bigint;
   readonly allowPriorityFeeAutoSelect?: boolean;
   readonly gasVarianceBuffer?: bigint;
@@ -182,6 +218,10 @@ export function selectOptimalWethBribeMode(input: {
     executeCalldataHex,
     nativeSweepSupported,
     fastV3SweepSupported,
+    dynamicShareSweepSupported = false,
+    preferDynamicShareSweep = false,
+    preRefundInnerGasUsed,
+    shareBps,
     computeBribeWei,
     allowPriorityFeeAutoSelect = true,
     gasVarianceBuffer = PRIORITY_FEE_GAS_VARIANCE_BUFFER,
@@ -195,11 +235,28 @@ export function selectOptimalWethBribeMode(input: {
     return null;
   }
 
-  // Option A: coinbase-transfer (0x12 / 0x10 / legacy)
+  // Option A: coinbase-transfer (0x17 dynamic / 0x12 fast / 0x10 native / legacy)
   let optA: OptimalWethBribeSelection | null = null;
   {
-    const useFast0x12 = canUseFastV3WethSweep(fastV3SweepSupported, preWethBalance, grossProfitWeth);
-    const sweepOverhead = resolveCoinbaseSweepGasOverhead(nativeSweepSupported, useFast0x12);
+    const dynamicMinNetWei = minNetProfitWei > 0n ? minNetProfitWei : 1n;
+    const dynamicShareBps = shareBps ?? 0n;
+    const dynamicTotalGas = rawSwapGasUsed + DYNAMIC_WETH_SWEEP_GAS_OVERHEAD;
+    const dynamicBaseGasCostWei = dynamicTotalGas * nextBaseFee;
+    const useDynamic0x17 =
+      dynamicShareSweepSupported === true &&
+      dynamicShareBps >= 1n &&
+      dynamicShareBps <= MAX_DYNAMIC_WETH_SWEEP_SHARE_BPS &&
+      dynamicMinNetWei >= 1n &&
+      dynamicMinNetWei <= MAX_DYNAMIC_WETH_SWEEP_MIN_NET_WEI &&
+      dynamicTotalGas >= 1n &&
+      dynamicTotalGas <= MAX_DYNAMIC_WETH_SWEEP_GAS_U32 &&
+      dynamicBaseGasCostWei >= 0n &&
+      dynamicBaseGasCostWei <= MAX_DYNAMIC_WETH_SWEEP_GAS_FLOOR_WEI;
+    const useFast0x12 =
+      !useDynamic0x17 && canUseFastV3WethSweep(fastV3SweepSupported, preWethBalance, grossProfitWeth);
+    const sweepOverhead = useDynamic0x17
+      ? DYNAMIC_WETH_SWEEP_GAS_OVERHEAD
+      : resolveCoinbaseSweepGasOverhead(nativeSweepSupported, useFast0x12);
     const totalGasUsed = rawSwapGasUsed + sweepOverhead;
     const baseGasCostWei = totalGasUsed * nextBaseFee;
     if (grossProfitWeth > baseGasCostWei + minNetProfitWei) {
@@ -217,17 +274,29 @@ export function selectOptimalWethBribeMode(input: {
             paymentMode: "coinbase-transfer",
             expectedProfitEth: grossProfitWeth,
           });
-          if (walletBalance >= cbFees.worstGasCostWei + effectiveWalletFloor) optA = {
-            bribeMode: "coinbase-transfer",
-            totalGasUsed,
-            baseGasCostWei,
-            coinbaseBidWei,
-            expectedNetProfitWei,
-            maxPriorityFeePerGas: 0n,
-            gasLimit: cbFees.gasLimit,
-            coinbaseComparisonBidWei: coinbaseBidWei,
-            priorityFeeComparisonBidWei: null,
-          };
+          if (walletBalance >= cbFees.worstGasCostWei + effectiveWalletFloor) {
+            const dynamicShareSweep: DynamicWethSweepParams | undefined = useDynamic0x17
+              ? Object.freeze({
+                  gasBudgetFloorWei: baseGasCostWei,
+                  baseBilledGas: totalGasUsed,
+                  expectedInnerGas: resolveDynamicExpectedInnerGas(rawSwapGasUsed, preRefundInnerGasUsed),
+                  minNetProfitWei: dynamicMinNetWei,
+                  shareBps: dynamicShareBps,
+                })
+              : undefined;
+            optA = {
+              bribeMode: "coinbase-transfer",
+              totalGasUsed,
+              baseGasCostWei,
+              coinbaseBidWei,
+              expectedNetProfitWei,
+              maxPriorityFeePerGas: 0n,
+              gasLimit: cbFees.gasLimit,
+              ...(dynamicShareSweep ? { dynamicShareSweep } : {}),
+              coinbaseComparisonBidWei: coinbaseBidWei,
+              priorityFeeComparisonBidWei: null,
+            };
+          }
         } catch {
           // wallet cannot cover coinbase-transfer base gas + reserve
         }
@@ -304,6 +373,13 @@ export function selectOptimalWethBribeMode(input: {
   }
 
   if (optA && optB) {
+    if (optA.dynamicShareSweep && preferDynamicShareSweep) {
+      return {
+        ...optA,
+        coinbaseComparisonBidWei: optA.coinbaseBidWei,
+        priorityFeeComparisonBidWei: optB.coinbaseBidWei,
+      };
+    }
     if (optB.coinbaseBidWei >= optA.coinbaseBidWei) {
       return {
         ...optB,
@@ -344,8 +420,13 @@ export interface WethPaymentPlan extends OptimalWethBribeSelection {
 /** Single positive-EV policy for all lanes. Keep the pinned inputs for repricing a second target. */
 function planWethPayment(input: WethPaymentInput): WethPaymentPlan | null {
   if (input.simulatedProfitWeth !== undefined && input.grossProfitWeth > input.simulatedProfitWeth) return null;
+  const shareBps = input.shareBps ?? input.bribeBps;
+  const preferDynamicShareSweep =
+    input.preferDynamicShareSweep ?? Boolean(input.dynamicShareSweepSupported);
   const selection = selectOptimalWethBribeMode({
     ...input,
+    shareBps,
+    preferDynamicShareSweep,
     computeBribeWei: dist => cappedBribeWei(dist, input.bribeBps, input.minNetProfitWei),
   });
   return selection && Object.freeze({ ...selection, input: Object.freeze({ ...input }) });
@@ -357,6 +438,7 @@ export function paymentSigningParams(plan: WethPaymentPlan | undefined, fallback
   bribePaymentMode: BribePaymentMode;
   nativeCoinbaseSweep: boolean;
   fastV3SweepSupported: boolean;
+  dynamicShareSweepSupported?: boolean;
   preWethBalance: bigint | undefined;
 }) {
   if (!plan) return fallback;
@@ -366,6 +448,9 @@ export function paymentSigningParams(plan: WethPaymentPlan | undefined, fallback
     bribePaymentMode: plan.bribeMode,
     nativeCoinbaseSweep: plan.input.nativeSweepSupported,
     fastV3SweepSupported: plan.input.fastV3SweepSupported,
+    ...(plan.input.dynamicShareSweepSupported !== undefined
+      ? { dynamicShareSweepSupported: plan.input.dynamicShareSweepSupported }
+      : {}),
     preWethBalance: plan.input.preWethBalance,
   };
 }
@@ -388,6 +473,8 @@ export function encodeWethPayment(plan: WethPaymentPlan, botvmAddress: string, o
     grossProfitWeth: input.simulatedProfitWeth ?? input.grossProfitWeth,
     bribeWei: plan.coinbaseBidWei, preWethBalance: input.preWethBalance,
     nativeSweepSupported: input.nativeSweepSupported, fastV3SweepSupported: input.fastV3SweepSupported,
+    dynamicShareSweepSupported: Boolean(input.dynamicShareSweepSupported && plan.dynamicShareSweep),
+    dynamicShareParams: plan.dynamicShareSweep,
   });
 }
 

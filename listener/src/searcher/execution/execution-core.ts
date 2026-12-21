@@ -9,6 +9,7 @@ import {
   supportsBotVmNativeCoinbaseSweep,
   supportsBotVmV3FastOpcodes,
   supportsBotVmV4DynamicOpcodes,
+  supportsBotVmV5DynamicSweep,
 } from "../../shared/coinbase-bribe.js";
 import { rawExecutionEntryEnabled, type BotVmRuntimeCode } from "../../shared/executor/botvm-executor.js";
 import { EthSimulateV1Simulator, executionSimulationOptions } from "../simulator/eth-simulate-v1.js";
@@ -179,6 +180,7 @@ export function createExecutionCore(input: {
   const nativeCoinbaseSweep = supportsBotVmNativeCoinbaseSweep(code);
   const fastV3Sweep = nativeCoinbaseSweep && supportsBotVmV3FastOpcodes(code);
   const v4DynamicOpcodes = supportsBotVmV4DynamicOpcodes(code);
+  const v5DynamicSweep = nativeCoinbaseSweep && supportsBotVmV5DynamicSweep(code);
   // Immutable for this startup generation. The signer still checks the active permit independently.
   const walletFloorWei = input.dryRun ? undefined : readActivePermitMinimumBalanceWei(env.SEARCHER_LIVE_SESSION_PATH);
   // A BlockScan-only session must not validate dormant trigger settings.
@@ -194,7 +196,7 @@ export function createExecutionCore(input: {
   let backrun: ReturnType<typeof backrunPolicy> & { readonly walletFloorWei: typeof walletFloorWei } | undefined;
   return Object.freeze({
     executor, owner, code, rawEntry, options,
-    walletFloorWei, nativeCoinbaseSweep, fastV3Sweep, v4DynamicOpcodes,
+    walletFloorWei, nativeCoinbaseSweep, fastV3Sweep, v4DynamicOpcodes, v5DynamicSweep,
     resolveLegOptimization: resolveExecutionLegOptimization,
     openSolverSearchSession(params: Parameters<typeof createSolverSearchSession>[0]) {
       return createSolverSearchSession(params);
@@ -202,19 +204,24 @@ export function createExecutionCore(input: {
     settleExecution(
       params: Omit<
         SettleVerifiedExecutionInput,
-        "walletFloorWei" | "nativeSweepSupported" | "fastV3SweepSupported" | "useRawEntry"
+        "walletFloorWei" | "nativeSweepSupported" | "fastV3SweepSupported" | "dynamicShareSweepSupported" | "preferDynamicShareSweep" | "useRawEntry"
       > & {
         readonly walletFloorWei?: bigint;
         readonly nativeSweepSupported?: boolean;
         readonly fastV3SweepSupported?: boolean;
+        readonly dynamicShareSweepSupported?: boolean;
+        readonly preferDynamicShareSweep?: boolean;
         readonly useRawEntry?: boolean;
       },
     ): SettledExecutionDecision | null {
+      const dynamicShareSweepSupported = params.dynamicShareSweepSupported ?? v5DynamicSweep;
       return settleVerifiedExecution({
         ...params,
         walletFloorWei: params.walletFloorWei ?? walletFloorWei,
         nativeSweepSupported: params.nativeSweepSupported ?? nativeCoinbaseSweep,
         fastV3SweepSupported: params.fastV3SweepSupported ?? fastV3Sweep,
+        dynamicShareSweepSupported,
+        preferDynamicShareSweep: params.preferDynamicShareSweep ?? dynamicShareSweepSupported,
         useRawEntry: params.useRawEntry ?? rawEntry,
       });
     },
@@ -259,7 +266,7 @@ export function createExecutionCore(input: {
     blockScan(params: BlockScanExecution) {
       const { policy, settings, simulator, simRejects, poolRevertAttributor, record, historicalReject } = params;
       const search = settings.solverSearch;
-      const config = { ...policy, nativeCoinbaseSweep, fastV3Sweep };
+      const config = { ...policy, nativeCoinbaseSweep, fastV3Sweep, v5DynamicSweep };
       const simTrialConcurrency = Math.min(search.quoteConcurrency, params.trialConcurrencyCap ?? Infinity);
       const isRouteSimRejected = historicalReject === undefined ? simRejects.rejectsOpportunity
         : (opp: Parameters<typeof historicalReject>[0]) => historicalReject(opp) || simRejects.rejectsOpportunity(opp);

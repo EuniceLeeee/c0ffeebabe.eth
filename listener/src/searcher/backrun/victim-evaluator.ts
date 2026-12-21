@@ -5,6 +5,7 @@ import {
   minimumPaymentGasOverhead,
   supportsBotVmNativeCoinbaseSweep,
   supportsBotVmV3FastOpcodes,
+  supportsBotVmV5DynamicSweep,
   type WethSweepEncodingMode,
 } from "../../shared/coinbase-bribe.js";
 import { ADDR } from "../../shared/constants/addresses.js";
@@ -23,8 +24,10 @@ import { nextBlockBaseFee } from "../ev-evaluator.js";
 import { evaluateStandingGuard } from "../standing-guard.js";
 import type { SimulationResult } from "../simulator/botvm-simulator.js";
 import {
+  getPreRefundInnerGasUsed,
   getStaticLoweringReceipt,
   type EthSimulateV1PrefixCall,
+  type EthSimulateV1SimulationResult,
   type EthSimulateV1Simulator,
   type ParametricCycleSimulationRequest,
   type StartupPrefixExecutionResult,
@@ -222,6 +225,7 @@ export interface BackrunRouteCompiler {
   readonly preferRawEntry?: boolean;
   readonly nativeCoinbaseSweepSupported?: boolean;
   readonly fastV3SweepSupported?: boolean;
+  readonly dynamicShareSweepSupported?: boolean;
   readonly supportedFundingTokens?: readonly string[];
   readonly simulator?: EthSimulateV1Simulator;
   advanceHeadSource?(source: CanonicalSource): void;
@@ -318,6 +322,7 @@ export interface BackrunEvaluatedWave {
   readonly wethPayment?: WethPaymentPlan;
   readonly tokenPaymentInput?: ExecutionPaymentInput;
   readonly nativeSweepSupported?: boolean;
+  readonly dynamicShareSweepSupported?: boolean;
   readonly sweepMode?: WethSweepEncodingMode;
   readonly loweredMode?: string;
   readonly loweredSavedGas?: bigint;
@@ -680,9 +685,10 @@ interface CoarseWinner {
   readonly grossProfitRaw: bigint;
   readonly grossProfitWeth: bigint;
   readonly preProfitTokenBalance?: bigint;
+  readonly preRefundInnerGasUsed?: bigint;
   readonly gasUsed: bigint;
   readonly estNetWei: bigint;
-  readonly simResult?: SimulationResult;
+  readonly simResult?: EthSimulateV1SimulationResult;
 }
 
 export class VictimOverlayEvaluator {
@@ -1886,6 +1892,9 @@ export class VictimOverlayEvaluator {
         compiler.nativeCoinbaseSweepSupported ?? supportsBotVmNativeCoinbaseSweep(compiler.executorRuntimeCode);
       const fastV3Sweep =
         compiler.fastV3SweepSupported ?? supportsBotVmV3FastOpcodes(compiler.executorRuntimeCode);
+      const v5DynamicSweep =
+        nativeSweep &&
+        (compiler.dynamicShareSweepSupported ?? supportsBotVmV5DynamicSweep(compiler.executorRuntimeCode));
 
       type BucketPipelineResult = {
         readonly outcome: BackrunEvaluationOutcome;
@@ -2207,7 +2216,8 @@ export class VictimOverlayEvaluator {
               grossRaw: bigint,
               gasUsed: bigint,
               preBalance?: bigint,
-              simForRejectCache?: SimulationResult,
+              simForRejectCache?: EthSimulateV1SimulationResult,
+              explicitPreRefundInnerGasUsed?: bigint,
             ) => {
               if (
                 !bucketHasStateDiff && ctx.victimSource !== "public-atomic" &&
@@ -2239,11 +2249,16 @@ export class VictimOverlayEvaluator {
               const sweepGas = minimumPaymentGasOverhead("coinbase-transfer", trial.profitToken);
               const gasLowerBound = minPostRefundGasUnits(gasUsed) + sweepGas;
               const estNet = grossWeth - gasLowerBound * nextBaseFee;
+              const preRefundInnerGasUsed =
+                explicitPreRefundInnerGasUsed ?? getPreRefundInnerGasUsed(simForRejectCache);
               winners.push({
                 trial,
                 grossProfitRaw: grossRaw,
                 grossProfitWeth: grossWeth,
                 ...(preBalance !== undefined ? { preProfitTokenBalance: preBalance } : {}),
+                ...(preRefundInnerGasUsed !== undefined && preRefundInnerGasUsed > 0n
+                  ? { preRefundInnerGasUsed }
+                  : {}),
                 gasUsed,
                 estNetWei: estNet,
                 ...(simForRejectCache ? { simResult: simForRejectCache } : {}),
@@ -2493,7 +2508,7 @@ export class VictimOverlayEvaluator {
                     if (d.status !== "success") continue;
                     const grossRaw = d.postBalance > d.preBalance ? d.postBalance - d.preBalance : 0n;
                     for (const member of chunk[i]!.members) {
-                      scoreSimOutcome(member, grossRaw, d.gasUsed, d.preBalance);
+                      scoreSimOutcome(member, grossRaw, d.gasUsed, d.preBalance, undefined, d.gasUsed);
                     }
                   }
                 }),
@@ -2580,9 +2595,10 @@ export class VictimOverlayEvaluator {
           };
           const buildEvaluatedWaveFromSimResult = (
             trial: SolverTrial,
-            sim: SimulationResult,
+            sim: EthSimulateV1SimulationResult,
             waveNum: 1 | 2,
             loweringReceipt?: StaticLoweringSimReceipt,
+            candidatePreRefundInnerGasUsed?: bigint,
           ): BackrunEvaluatedWave | { readonly failedOutcome: BackrunEvaluationOutcome } => {
             const guard = quoteGuard(trial.edgeIds);
             if (guard.checkQuoteValidity?.() || !sim.success || sim.grossProfit <= 0n || sim.gasUsed <= 0n) {
@@ -2597,11 +2613,31 @@ export class VictimOverlayEvaluator {
               return { failedOutcome: "final_verification_failed" };
             }
             recordFinalGross(grossWeth);
+            const simPreRefund = getPreRefundInnerGasUsed(sim);
+            let resolvedPreRefundInnerGasUsed: bigint | undefined;
+            if (loweringReceipt) {
+              if (simPreRefund !== undefined) {
+                resolvedPreRefundInnerGasUsed = simPreRefund;
+              } else if (candidatePreRefundInnerGasUsed !== undefined && candidatePreRefundInnerGasUsed > 0n) {
+                const loweredUpper = (sim.gasUsed * 5n + 3n) / 4n;
+                resolvedPreRefundInnerGasUsed =
+                  candidatePreRefundInnerGasUsed < loweredUpper
+                    ? candidatePreRefundInnerGasUsed
+                    : loweredUpper;
+              }
+            } else {
+              resolvedPreRefundInnerGasUsed = candidatePreRefundInnerGasUsed ?? simPreRefund;
+            }
             const paymentInput = {
               profitToken, rawSwapGasUsed: sim.gasUsed, nextBaseFee, grossProfitWeth: grossWeth,
               minNetProfitWei: this.minNetProfitWei, walletBalance: effectiveWalletBalance,
               preWethBalance: sim.preProfitTokenBalance, executeCalldataHex: sim.calldata,
               nativeSweepSupported: nativeSweep, fastV3SweepSupported: fastV3Sweep,
+              dynamicShareSweepSupported: v5DynamicSweep,
+              preferDynamicShareSweep: v5DynamicSweep,
+              ...(resolvedPreRefundInnerGasUsed !== undefined
+                ? { preRefundInnerGasUsed: resolvedPreRefundInnerGasUsed }
+                : {}),
               bribeBps: this.bribeBps, walletFloorWei: this.opts.walletFloorWei,
             };
             const selected = settleVerifiedExecution(paymentInput);
@@ -2618,7 +2654,10 @@ export class VictimOverlayEvaluator {
                 : { tokenPaymentInput: Object.freeze(paymentInput) }),
               bribeMode: selected.bribeMode,
               maxPriorityFeePerGas: selected.maxPriorityFeePerGas,
-              fastV3SweepSupported: fastV3Sweep, preWethBalance: selected.wethPayment?.input.preWethBalance,
+              nativeSweepSupported: nativeSweep,
+              fastV3SweepSupported: fastV3Sweep,
+              dynamicShareSweepSupported: v5DynamicSweep,
+              preWethBalance: selected.wethPayment?.input.preWethBalance,
               ...(loweringReceipt
                 ? { loweredMode: loweringReceipt.mode, loweredSavedGas: loweringReceipt.savedGas }
                 : {}),
@@ -2642,6 +2681,11 @@ export class VictimOverlayEvaluator {
               profitToken, nextBaseFee, walletBalance: effectiveWalletBalance,
               walletFloorWei: this.opts.walletFloorWei, minNetProfitWei: this.minNetProfitWei,
               bribeBps: this.bribeBps, nativeSweepSupported: nativeSweep, fastV3SweepSupported: fastV3Sweep,
+              dynamicShareSweepSupported: v5DynamicSweep,
+              preferDynamicShareSweep: v5DynamicSweep,
+              ...(candidate.preRefundInnerGasUsed !== undefined
+                ? { preRefundInnerGasUsed: candidate.preRefundInnerGasUsed }
+                : {}),
               executeCalldataHex: candidate.trial.executeCalldataHex, preWethBalance: candidate.preProfitTokenBalance,
               allowPriorityFeeAutoSelect: false, useRawEntry: compiler.preferRawEntry,
             };
@@ -2744,14 +2788,19 @@ export class VictimOverlayEvaluator {
                 return { failedOutcome: "final_verification_failed" };
               }
               const actualCoinbaseDelta = postBal.coinbaseBal - preBal.coinbaseBal;
-              if (actualCoinbaseDelta !== coinbaseBidWei) {
+              const isDynamicSweep = sweep.mode === "v5-dynamic-0x17";
+              if (isDynamicSweep ? actualCoinbaseDelta < 0n : actualCoinbaseDelta !== coinbaseBidWei) {
                 return { failedOutcome: "final_verification_failed" };
               }
               const actualBaseGasCost = actualGasUsed * nextBaseFee;
               const actualOwnerNetDelta = postBal.ownerBal - preBal.ownerBal;
-              recordFinalGross(actualOwnerNetDelta + coinbaseBidWei + actualBaseGasCost);
+              const actualBidWei = isDynamicSweep ? actualCoinbaseDelta : coinbaseBidWei;
+              recordFinalGross(actualOwnerNetDelta + actualBidWei + actualBaseGasCost);
               const expectedOwnerNet = candidate.grossProfitWeth - coinbaseBidWei - actualBaseGasCost;
-              if (actualOwnerNetDelta < expectedOwnerNet || actualOwnerNetDelta < this.minNetProfitWei) {
+              if (
+                actualOwnerNetDelta < this.minNetProfitWei ||
+                (!isDynamicSweep && actualOwnerNetDelta < expectedOwnerNet)
+              ) {
                 return { failedOutcome: "net_profit_below_threshold" };
               }
               return {
@@ -2767,6 +2816,7 @@ export class VictimOverlayEvaluator {
                 bribeMode: "coinbase-transfer", nativeSweepSupported: nativeSweep,
                 maxPriorityFeePerGas: 0n,
                 fastV3SweepSupported: fastV3Sweep,
+                dynamicShareSweepSupported: v5DynamicSweep,
                 ...(candidate.preProfitTokenBalance !== undefined
                   ? { preWethBalance: candidate.preProfitTokenBalance }
                   : {}),
@@ -2775,7 +2825,7 @@ export class VictimOverlayEvaluator {
                 sweepCalldataHex: sweep.calldataHex,
                 expectedGrossProfitWeth: candidate.grossProfitWeth,
                 expectedBaseGasCostWei: actualBaseGasCost,
-                coinbaseBidWei,
+                coinbaseBidWei: actualBidWei,
                 expectedNetProfitWei: actualOwnerNetDelta,
                 gasUsed: actualGasUsed,
                 nextBaseFeePerGas: nextBaseFee,
@@ -2923,6 +2973,7 @@ export class VictimOverlayEvaluator {
               bribeMode: "gas-priority-fee",
               maxPriorityFeePerGas: actualPayment.maxPriorityFeePerGas,
               fastV3SweepSupported: fastV3Sweep,
+              dynamicShareSweepSupported: v5DynamicSweep,
               executeCalldataHex: candidate.trial.executeCalldataHex,
               sweepCalldataHex: candidate.trial.executeCalldataHex,
               expectedGrossProfitWeth: actualGrossWeth,
@@ -3004,14 +3055,28 @@ export class VictimOverlayEvaluator {
                 // 1-RTT State-Stream Wave 1: dispatch immediately from `simulateBatch` (0 extra serial RPCs),
                 // using conservative EIP-2028/EIP-7623 standalone gas padding so net-profit/priority-fee
                 // guards never underestimate L1 gas.
-                const batchWaveSim: SimulationResult = {
+                const batchWaveSim: EthSimulateV1SimulationResult = {
                   ...bestCoarse.simResult!,
+                  ...(bestCoarse.simResult!.preProfitTokenBalance !== undefined
+                    ? { preProfitTokenBalance: bestCoarse.simResult!.preProfitTokenBalance }
+                    : bestCoarse.preProfitTokenBalance !== undefined
+                      ? { preProfitTokenBalance: bestCoarse.preProfitTokenBalance }
+                      : {}),
+                  ...(bestCoarse.preRefundInnerGasUsed !== undefined
+                    ? { preRefundInnerGasUsed: bestCoarse.preRefundInnerGasUsed }
+                    : {}),
                   gasUsed: conservativeStandaloneGasFromBatch(
                     bestCoarse.simResult!.gasUsed,
                     bestCoarse.simResult!.calldata,
                   ),
                 };
-                const batchWave1 = buildEvaluatedWaveFromSimResult(bestCoarse.trial, batchWaveSim, 1);
+                const batchWave1 = buildEvaluatedWaveFromSimResult(
+                  bestCoarse.trial,
+                  batchWaveSim,
+                  1,
+                  undefined,
+                  bestCoarse.preRefundInnerGasUsed,
+                );
                 if (!("failedOutcome" in batchWave1)) {
                   diagSweepMode = batchWave1.sweepMode;
                   diagBestGasUsed = batchWaveSim.gasUsed;
@@ -3080,6 +3145,7 @@ export class VictimOverlayEvaluator {
                           loweringOutcome.finalSim,
                           1,
                           receipt,
+                          bestCoarse.preRefundInnerGasUsed,
                         );
                         if (!("failedOutcome" in rescuedWave)) {
                           diagSweepMode = rescuedWave.sweepMode;
@@ -3147,6 +3213,7 @@ export class VictimOverlayEvaluator {
                               loweringOutcome.finalSim,
                               2,
                               receipt,
+                              bestCoarse.preRefundInnerGasUsed,
                             );
                             if (
                               !("failedOutcome" in loweredWave) &&
@@ -3209,14 +3276,28 @@ export class VictimOverlayEvaluator {
                           });
                           const bestRefine = refineBatchRes.winners[0];
                           if (bestRefine?.simResult && bestRefine.grossProfitWeth > winningWave.expectedGrossProfitWeth) {
-                            const refBatchSim: SimulationResult = {
+                            const refBatchSim: EthSimulateV1SimulationResult = {
                               ...bestRefine.simResult,
+                              ...(bestRefine.simResult.preProfitTokenBalance !== undefined
+                                ? { preProfitTokenBalance: bestRefine.simResult.preProfitTokenBalance }
+                                : bestRefine.preProfitTokenBalance !== undefined
+                                  ? { preProfitTokenBalance: bestRefine.preProfitTokenBalance }
+                                  : {}),
+                              ...(bestRefine.preRefundInnerGasUsed !== undefined
+                                ? { preRefundInnerGasUsed: bestRefine.preRefundInnerGasUsed }
+                                : {}),
                               gasUsed: conservativeStandaloneGasFromBatch(
                                 bestRefine.simResult.gasUsed,
                                 bestRefine.simResult.calldata,
                               ),
                             };
-                            const refWave = buildEvaluatedWaveFromSimResult(bestRefine.trial, refBatchSim, 2);
+                            const refWave = buildEvaluatedWaveFromSimResult(
+                              bestRefine.trial,
+                              refBatchSim,
+                              2,
+                              undefined,
+                              bestRefine.preRefundInnerGasUsed,
+                            );
                             if (!("failedOutcome" in refWave) && refWave.coinbaseBidWei > winningWave.coinbaseBidWei) {
                               diagSweepMode = refWave.sweepMode ?? diagSweepMode;
                               diagBestGasUsed = refBatchSim.gasUsed;
@@ -3289,6 +3370,7 @@ export class VictimOverlayEvaluator {
                       loweringOutcome.finalSim,
                       1,
                       receipt,
+                      bestCoarse.preRefundInnerGasUsed,
                     );
                     if (!("failedOutcome" in wave1)) {
                       diagSweepMode = wave1.sweepMode;
@@ -3308,7 +3390,13 @@ export class VictimOverlayEvaluator {
                       signal: r3bController.signal,
                       loweringDeadlineAtMs: r3bDeadlineAtMs,
                       buildEarlyWave: (sim) => {
-                        const wave1Candidate = buildEvaluatedWaveFromSimResult(bestCoarse.trial, sim, 1);
+                        const wave1Candidate = buildEvaluatedWaveFromSimResult(
+                          bestCoarse.trial,
+                          sim,
+                          1,
+                          undefined,
+                          bestCoarse.preRefundInnerGasUsed,
+                        );
                         if ("failedOutcome" in wave1Candidate) {
                           terminalFailedOutcome = wave1Candidate.failedOutcome;
                           return null;
@@ -3332,6 +3420,7 @@ export class VictimOverlayEvaluator {
                         loweringOutcome.finalSim,
                         winningWave ? 2 : 1,
                         receipt,
+                        bestCoarse.preRefundInnerGasUsed,
                       );
                       if (!("failedOutcome" in loweredWave)) {
                         diagSweepMode = loweredWave.sweepMode ?? diagSweepMode;
@@ -3416,7 +3505,13 @@ export class VictimOverlayEvaluator {
                         const refSim = refLowered.finalSim;
                         const refReceipt = refLowered.loweringReceipt ?? getStaticLoweringReceipt(refSim);
                         if (refReceipt) diagLoweredReceipt = refReceipt;
-                        const refWave = buildEvaluatedWaveFromSimResult(bestRefine.trial, refSim, 2, refReceipt);
+                        const refWave = buildEvaluatedWaveFromSimResult(
+                          bestRefine.trial,
+                          refSim,
+                          2,
+                          refReceipt,
+                          bestRefine.preRefundInnerGasUsed,
+                        );
                         if (!("failedOutcome" in refWave) && refWave.coinbaseBidWei > winningWave.coinbaseBidWei) {
                           diagSweepMode = refWave.sweepMode ?? diagSweepMode;
                           dispatchWaveAsync(refWave);

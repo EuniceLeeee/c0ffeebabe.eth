@@ -100,6 +100,7 @@ export interface BuilderDequeueOptions {
 export type StateStreamWaveTerminalDisposition =
   | "submitted_ack"
   | "dry_run_logged"
+  | "reused_dynamic_in_flight"
   | "rejected_unconfirmed"
   | "superseded_in_queue"
   | "dropped_standing_guard"
@@ -158,6 +159,10 @@ export interface StateStreamBundleSubmissionRequest {
   readonly evalMs: number;
   readonly loweredMode?: string;
   readonly loweredSavedGas?: bigint;
+  readonly sweepMode?: string;
+  readonly innerExecuteCalldataHex?: string;
+  readonly gasLimit?: bigint;
+  readonly maxFeePerGas?: bigint;
 }
 
 export interface BuilderBundleSubmissionResult extends BackrunBundleSubmissionResult {
@@ -261,6 +266,10 @@ interface ActiveStateStreamRecord {
   readonly originHeadNumber?: number;
   readonly replacementUuid: string;
   readonly wireReplacementUuid: string;
+  readonly sweepMode?: string;
+  readonly innerExecuteCalldataHex?: string;
+  readonly gasLimit?: bigint;
+  readonly maxFeePerGas?: bigint;
   readonly expectedGrossProfitWeth: bigint;
   readonly expectedBaseGasCostWei: bigint;
   readonly coinbaseBidWei: bigint;
@@ -272,7 +281,7 @@ interface ActiveStateStreamRecord {
   readonly blockReplacementCount: number;
   readonly invalidated: boolean;
   readonly invalidatedReason?: string;
-  readonly deliveryState: "dry-run" | "in-flight" | "accepted" | "invalidated";
+  readonly deliveryState: "dry-run" | "in-flight" | "accepted" | "invalidated" | "failed";
 }
 
 interface EndpointDeliveryOutcome {
@@ -611,6 +620,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
   public enqueueAcceptedCount = 0;
   public wireSentCount = 0;
   public dryRunLoggedCount = 0;
+  public dynamicReusedCount = 0;
   public rejectedCount = 0;
   public cancelledCount = 0;
   public expiredEvictedCount = 0;
@@ -886,6 +896,27 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     return n;
   }
 
+  stats() {
+    return {
+      submittedCount: this.submittedCount,
+      enqueueAcceptedCount: this.enqueueAcceptedCount,
+      wireSentCount: this.wireSentCount,
+      dryRunLoggedCount: this.dryRunLoggedCount,
+      dynamicReusedCount: this.dynamicReusedCount,
+      rejectedCount: this.rejectedCount,
+      cancelledCount: this.cancelledCount,
+      expiredEvictedCount: this.expiredEvictedCount,
+      cancelRequestedCount: this.cancelRequestedCount,
+      cancelConfirmedCount: this.cancelConfirmedCount,
+      coalescedPendingCount: this.coalescedPendingCount,
+      pendingCancelledCount: this.pendingCancelledCount,
+      dequeueDroppedCount: this.dequeueDroppedCount,
+      remoteOrderUnknownCount: this.remoteOrderUnknownCount,
+      pendingDeliveryCount: this.pendingDeliveryCount,
+      waveDispositionCounts: Object.fromEntries(this.waveDispositionCounts),
+    };
+  }
+
   async flushDeliveries(): Promise<void> {
     while (this.backgroundDeliveries.size > 0 || this.activeLaneRuns.size > 0) {
       const pending = [...this.backgroundDeliveries, ...this.activeLaneRuns];
@@ -1129,10 +1160,19 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
             const prev = this.endpointAcceptedByLane.get(task.laneKey);
             const floor = this.cancelledFloorByLogicalKey.get(task.logicalKey) ?? 0;
             if (task.revision > floor && (!prev || prev.revision <= floor || task.revision > prev.revision)) {
+              const activeStream = this.activeStateStreamBundle;
+              const effectiveCoinbaseBidWei =
+                this.bundleMode === "state-stream-atomic" &&
+                activeStream &&
+                activeStream.revision === task.revision &&
+                activeStream.wireReplacementUuid === task.wireUuid &&
+                activeStream.targetBlock === task.targetBlock
+                  ? activeStream.coinbaseBidWei
+                  : task.coinbaseBidWei;
               this.endpointAcceptedByLane.set(task.laneKey, {
                 revision: task.revision,
                 targetBlock: task.targetBlock,
-                coinbaseBidWei: task.coinbaseBidWei,
+                coinbaseBidWei: effectiveCoinbaseBidWei,
                 ...(res.bundleHash ? { bundleHash: res.bundleHash } : {}),
               });
             }
@@ -1808,6 +1848,167 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     return finalizePromise;
   }
 
+  private assertStateStreamRegionMatches(
+    req: Pick<StateStreamBundleSubmissionRequest, "streamName" | "replacementUuid">,
+  ): void {
+    const sourceStream = req.streamName ?? /^state-stream:([^:]+):/.exec(req.replacementUuid)?.[1];
+    if (
+      sourceStream &&
+      /^titan-eu(?:-\d+)?$/i.test(sourceStream) !== this.builders.some((b) => b.name === "titan-eu")
+    ) {
+      throw new Error("state-stream source and builder region disagree");
+    }
+  }
+
+  /**
+   * P0-3: Safe same-`innerScript` dynamic `0x17` in-flight reuse without high-water-mark poisoning.
+   * When a live `v5-dynamic-0x17` bundle with the identical `innerExecuteCalldataHex` and sufficient
+   * `gasLimit` / `maxFeePerGas` is already in-flight or accepted for `req.targetBlock`, skip
+   * signing / nonce read / HTTP replacement AND synchronously refresh the active record's current
+   * dynamic valuation so subsequent better routes compare against live value rather than stale peaks.
+   */
+  private tryReuseDynamicInFlight(
+    req: StateStreamBundleSubmissionRequest,
+  ): BuilderBundleSubmissionResult | null {
+    if (this.bundleMode !== "state-stream-atomic") return null;
+    const prior = this.activeStateStreamBundle;
+    if (!prior || prior.targetBlock !== req.targetBlock) return null;
+    if (
+      prior.invalidated ||
+      prior.deliveryState === "invalidated" ||
+      prior.deliveryState === "failed"
+    ) {
+      return null;
+    }
+    const cancelFloor = this.cancelledFloorByLogicalKey.get(prior.replacementUuid) ?? 0;
+    if (prior.revision <= cancelFloor) return null;
+    if (prior.sweepMode !== "v5-dynamic-0x17" || req.sweepMode !== "v5-dynamic-0x17") {
+      return null;
+    }
+    if (
+      prior.innerExecuteCalldataHex === undefined ||
+      req.innerExecuteCalldataHex === undefined ||
+      prior.innerExecuteCalldataHex.length <= 2 ||
+      prior.innerExecuteCalldataHex.toLowerCase() !== req.innerExecuteCalldataHex.toLowerCase()
+    ) {
+      return null;
+    }
+    if (
+      req.connectionEpoch !== undefined &&
+      prior.connectionEpoch !== undefined &&
+      req.connectionEpoch !== prior.connectionEpoch
+    ) {
+      return null;
+    }
+    if (
+      req.snapshotSeq !== undefined &&
+      prior.snapshotSeq !== undefined &&
+      req.snapshotSeq < prior.snapshotSeq
+    ) {
+      return null;
+    }
+    const reqSignalLower = req.signalId.toLowerCase();
+    if (
+      req.snapshotSeq !== undefined &&
+      prior.snapshotSeq !== undefined &&
+      req.snapshotSeq === prior.snapshotSeq &&
+      reqSignalLower === prior.signalId &&
+      req.wave < prior.wave
+    ) {
+      return null;
+    }
+    if (
+      req.gasLimit === undefined ||
+      prior.gasLimit === undefined ||
+      req.gasLimit > prior.gasLimit
+    ) {
+      return null;
+    }
+    if (
+      req.maxFeePerGas === undefined ||
+      prior.maxFeePerGas === undefined ||
+      req.maxFeePerGas > prior.maxFeePerGas
+    ) {
+      return null;
+    }
+    if (!HASH_RE.test(req.signalId)) return null;
+    if (!Number.isSafeInteger(req.targetBlock) || req.targetBlock <= 0) return null;
+    if (
+      this.checkHeadFreshness(req.targetBlock, req.parentBlockHash, req.originHeadNumber) !== null
+    ) {
+      return null;
+    }
+    if (
+      this.checkLiveStandingGuard(req.edgeIds, req.tokenEdges, req.leavesStandingPosition) !== null
+    ) {
+      return null;
+    }
+    if (req.dequeueGuard && req.dequeueGuard() !== null) {
+      return null;
+    }
+    if (req.expectedGrossProfitWeth <= 0n) return null;
+    if (req.coinbaseBidWei <= 0n || req.coinbaseBidWei >= req.expectedGrossProfitWeth) {
+      return null;
+    }
+    const computedNet =
+      req.expectedGrossProfitWeth - req.expectedBaseGasCostWei - req.coinbaseBidWei;
+    if (computedNet !== req.expectedNetProfitWei || computedNet < this.minNetProfitWei) {
+      return null;
+    }
+
+    this.activeStateStreamBundle = {
+      ...prior,
+      signalId: reqSignalLower,
+      wave: req.wave,
+      ...(req.snapshotSeq !== undefined ? { snapshotSeq: req.snapshotSeq } : {}),
+      expectedGrossProfitWeth: req.expectedGrossProfitWeth,
+      expectedBaseGasCostWei: req.expectedBaseGasCostWei,
+      coinbaseBidWei: req.coinbaseBidWei,
+      gasUsed: req.gasUsed,
+      ...(req.pinnedVenueDigests !== undefined ? { pinnedVenueDigests: req.pinnedVenueDigests } : {}),
+      ...(req.earliestExpiresAtMs !== undefined ? { earliestExpiresAtMs: req.earliestExpiresAtMs } : {}),
+    };
+    for (const b of this.builders) {
+      const laneKey = `${b.name.toLowerCase()}|${prior.wireReplacementUuid}`;
+      const prevEp = this.endpointAcceptedByLane.get(laneKey);
+      if (prevEp && prevEp.revision === prior.revision && prevEp.targetBlock === prior.targetBlock) {
+        this.endpointAcceptedByLane.set(laneKey, {
+          ...prevEp,
+          coinbaseBidWei: req.coinbaseBidWei,
+        });
+      }
+    }
+
+    this.dynamicReusedCount++;
+    this.recordWaveDisposition({
+      streamName: req.streamName ?? prior.streamName,
+      snapshotSeq: req.snapshotSeq ?? prior.snapshotSeq,
+      targetBlock: req.targetBlock,
+      signalId: req.signalId,
+      replacementUuid: prior.replacementUuid,
+      wave: req.wave,
+      revision: prior.revision,
+      disposition: "reused_dynamic_in_flight",
+    });
+    this.log(
+      "info",
+      `[STATE-STREAM ${this.dryRun ? "DRY-RUN" : "LIVE"}] reused_dynamic_in_flight wave=${req.wave} rev=${prior.revision} ` +
+        `target=${req.targetBlock} uuid=${prior.replacementUuid} bid=${ethers.formatEther(req.coinbaseBidWei)} ` +
+        `net=${ethers.formatEther(req.expectedNetProfitWei)} ETH`,
+    );
+    return {
+      channel: "builder",
+      bundleMode: this.bundleMode,
+      mode: this.dryRun ? "dry-run" : "live",
+      accepted: true,
+      queued: false,
+      revision: prior.revision,
+      replacementUuid: prior.replacementUuid,
+      wireReplacementUuid: prior.wireReplacementUuid,
+      targetBlock: req.targetBlock,
+    };
+  }
+
   private evaluateStateStreamEconomicGate(req: StateStreamBundleSubmissionRequest): {
     readonly reject: string | null;
     readonly allowNonMonotonicBid: boolean;
@@ -1855,6 +2056,35 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     }
     const prior = this.activeStateStreamBundle;
     if (prior && prior.targetBlock === req.targetBlock) {
+      if (prior.deliveryState === "failed") {
+        if (this.bundleMode === "state-stream-atomic") {
+          if (
+            req.connectionEpoch !== undefined &&
+            prior.connectionEpoch !== undefined &&
+            req.connectionEpoch < prior.connectionEpoch
+          ) {
+            return reject("stale_state_stream_snapshot");
+          }
+          const sameEpoch =
+            req.connectionEpoch === undefined ||
+            prior.connectionEpoch === undefined ||
+            req.connectionEpoch === prior.connectionEpoch;
+          if (
+            sameEpoch &&
+            req.snapshotSeq !== undefined &&
+            prior.snapshotSeq !== undefined &&
+            req.snapshotSeq < prior.snapshotSeq
+          ) {
+            return reject("stale_state_stream_snapshot");
+          }
+        }
+        return {
+          reject: null,
+          allowNonMonotonicBid: true,
+          isSameSnapshotUpgrade: false,
+          isCrossSnapshotReplacement: false,
+        };
+      }
       const reqSignalLower = req.signalId.toLowerCase();
       if (this.bundleMode === "public-atomic") {
         if (prior.signalId === reqSignalLower) {
@@ -1906,6 +2136,16 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         }
       }
 
+      const dynamicGasOrFeeInsufficient =
+        prior.sweepMode === "v5-dynamic-0x17" &&
+        req.sweepMode === "v5-dynamic-0x17" &&
+        prior.innerExecuteCalldataHex !== undefined &&
+        req.innerExecuteCalldataHex !== undefined &&
+        prior.innerExecuteCalldataHex.length > 2 &&
+        prior.innerExecuteCalldataHex.toLowerCase() === req.innerExecuteCalldataHex.toLowerCase() &&
+        ((req.gasLimit !== undefined && prior.gasLimit !== undefined && req.gasLimit > prior.gasLimit) ||
+          (req.maxFeePerGas !== undefined && prior.maxFeePerGas !== undefined && req.maxFeePerGas > prior.maxFeePerGas));
+
       // 2. Same-snapshot optimization upgrade (strictly higher bid, or equal bid + materially lower gas).
       if (!epochAdvanced && prior.signalId === reqSignalLower) {
         if (prior.invalidated) {
@@ -1922,7 +2162,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
           req.expectedBaseGasCostWei <= prior.expectedBaseGasCostWei &&
           (baseGasSaved >= this.stateStreamMinBidStepWei ||
             (prior.gasUsed - req.gasUsed) * 100n >= prior.gasUsed * 5n);
-        if (!bidImproved && !gasReducedMaterially) {
+        if (!bidImproved && !gasReducedMaterially && !dynamicGasOrFeeInsufficient) {
           return reject("non_improving_replacement_bid");
         }
         if (prior.sameSnapshotUpgrades >= this.stateStreamMaxSameSnapshotUpgrades) {
@@ -1950,6 +2190,15 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
 
       if (prior.blockReplacementCount >= this.stateStreamMaxReplacementsPerBlock) {
         return reject("state_stream_replacement_cap_reached");
+      }
+
+      if (dynamicGasOrFeeInsufficient) {
+        return {
+          reject: null,
+          allowNonMonotonicBid: true,
+          isSameSnapshotUpgrade: false,
+          isCrossSnapshotReplacement: true,
+        };
       }
 
       const bpsStep = (prior.coinbaseBidWei * this.stateStreamMinBidStepBps + 9_999n) / 10_000n;
@@ -2106,6 +2355,18 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       }
     }
 
+    const innerExecuteCalldataHex = wave.executeCalldataHex
+      ? wave.executeCalldataHex.toLowerCase()
+      : undefined;
+    const sweepMode = (wave as { sweepMode?: string }).sweepMode;
+    const gasLimit =
+      wave.wethPayment?.gasLimit ??
+      (typeof wave.gasUsed === "bigint" ? (wave.gasUsed * 13n + 9n) / 10n : undefined);
+    const maxFeePerGas =
+      typeof wave.nextBaseFeePerGas === "bigint"
+        ? wave.nextBaseFeePerGas + (wave.maxPriorityFeePerGas ?? 0n)
+        : undefined;
+
     let signedRawTx = "0x";
     let appliedCoinbaseBidWei = wave.coinbaseBidWei;
     let appliedNetProfitWei = wave.expectedNetProfitWei;
@@ -2115,8 +2376,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       if (!this.wallet || !this.opts.executorAddress || !this.opts.getOwnerNonce) {
         throw new Error("live state-stream signing requires wallet, executorAddress, and getOwnerNonce");
       }
-      // Check bid-step BEFORE signing / hitting RPC nonce.
-      const preGateReject = this.validateStateStreamEconomicGate({
+      const preGateReq: StateStreamBundleSubmissionRequest = {
         signalId: wave.victimTxHash,
         signedArbRawTx: "0x",
         targetBlock: wave.targetBlock,
@@ -2133,6 +2393,11 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         profitToken: wave.profitToken,
         expectedGrossProfitRaw: wave.expectedGrossProfitRaw,
         bribeMode: wave.bribeMode,
+        ...(sweepMode !== undefined ? { sweepMode } : {}),
+        ...(innerExecuteCalldataHex !== undefined ? { innerExecuteCalldataHex } : {}),
+        ...(gasLimit !== undefined ? { gasLimit } : {}),
+        ...(maxFeePerGas !== undefined ? { maxFeePerGas } : {}),
+        ...(dequeueOpts?.dequeueGuard ? { dequeueGuard: dequeueOpts.dequeueGuard } : {}),
         ...(dequeueOpts?.streamName ? { streamName: dequeueOpts.streamName } : {}),
         ...(dequeueOpts?.connectionEpoch !== undefined ? { connectionEpoch: dequeueOpts.connectionEpoch } : {}),
         ...(dequeueOpts?.snapshotSeq !== undefined ? { snapshotSeq: dequeueOpts.snapshotSeq } : {}),
@@ -2141,7 +2406,17 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         ...(dequeueOpts?.currentVenueDigests ? { currentVenueDigests: dequeueOpts.currentVenueDigests } : {}),
         wave: wave.wave,
         evalMs: wave.evalMs,
-      });
+      };
+      if (this.bundleMode === "state-stream-atomic") {
+        this.assertStateStreamRegionMatches(preGateReq);
+      }
+      // P0-3: Check dynamic 0x17 in-flight reuse BEFORE signing / RPC nonce read.
+      const reused = this.tryReuseDynamicInFlight(preGateReq);
+      if (reused) {
+        return reused;
+      }
+      // Check bid-step BEFORE signing / hitting RPC nonce.
+      const preGateReject = this.validateStateStreamEconomicGate(preGateReq);
       if (preGateReject) {
         this.rejectedCount++;
         this.recordWaveDisposition({
@@ -2313,6 +2588,10 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         evalMs: wave.evalMs,
         ...(wave.loweredMode ? { loweredMode: wave.loweredMode } : {}),
         ...(wave.loweredSavedGas !== undefined ? { loweredSavedGas: wave.loweredSavedGas } : {}),
+        ...(sweepMode !== undefined ? { sweepMode } : {}),
+        ...(innerExecuteCalldataHex !== undefined ? { innerExecuteCalldataHex } : {}),
+        ...(gasLimit !== undefined ? { gasLimit } : {}),
+        ...(maxFeePerGas !== undefined ? { maxFeePerGas } : {}),
         ...(activeSession ? { liveSession: activeSession } : {}),
         ...(dequeueOpts?.dequeueGuard ? { dequeueGuard: dequeueOpts.dequeueGuard } : {}),
         ...(dequeueOpts?.streamName ? { streamName: dequeueOpts.streamName } : {}),
@@ -2347,9 +2626,10 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     if (this.bundleMode !== "state-stream-atomic" && !evaluatedPublic) {
       throw new Error("submitStateStreamBundle requires bundleMode=state-stream-atomic");
     }
-    const sourceStream = req.streamName ?? /^state-stream:([^:]+):/.exec(req.replacementUuid)?.[1];
-    if (sourceStream && /^titan-eu(?:-\d+)?$/i.test(sourceStream) !== this.builders.some(b => b.name === "titan-eu")) {
-      throw new Error("state-stream source and builder region disagree");
+    this.assertStateStreamRegionMatches(req);
+    const reused = this.tryReuseDynamicInFlight(req);
+    if (reused) {
+      return reused;
     }
     const gate = this.evaluateStateStreamEconomicGate(req);
     const rejectReason = gate.reject;
@@ -2398,6 +2678,12 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       ...(req.originHeadNumber !== undefined ? { originHeadNumber: req.originHeadNumber } : {}),
       replacementUuid: req.replacementUuid,
       wireReplacementUuid: wireUuid,
+      ...(req.sweepMode !== undefined ? { sweepMode: req.sweepMode } : {}),
+      ...(req.innerExecuteCalldataHex !== undefined
+        ? { innerExecuteCalldataHex: req.innerExecuteCalldataHex.toLowerCase() }
+        : {}),
+      ...(req.gasLimit !== undefined ? { gasLimit: req.gasLimit } : {}),
+      ...(req.maxFeePerGas !== undefined ? { maxFeePerGas: req.maxFeePerGas } : {}),
       expectedGrossProfitWeth: req.expectedGrossProfitWeth,
       expectedBaseGasCostWei: req.expectedBaseGasCostWei,
       coinbaseBidWei: req.coinbaseBidWei,
@@ -2585,6 +2871,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
           if (
             priorRec &&
             !priorRec.invalidated &&
+            priorRec.deliveryState !== "failed" &&
             priorRec.wireReplacementUuid === wireUuid &&
             priorRec.revision > floor &&
             priorRec.targetBlock === req.targetBlock
@@ -2593,6 +2880,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
           } else if (priorRec && priorRec.invalidated && priorRec.targetBlock === req.targetBlock) {
             // Retain invalidated ordering record rather than clearing to null.
             this.activeStateStreamBundle = priorRec;
+          } else if (!allSuperseded) {
+            this.activeStateStreamBundle = { ...cur, deliveryState: "failed" };
           } else {
             this.activeStateStreamBundle = null;
           }
@@ -2869,7 +3158,16 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       this.activeStateStreamBundle &&
       isBundleStaleForCanonicalHead(this.activeStateStreamBundle, newHeadBlock, canonicalHeadHash)
     ) {
-      if (this.activeStateStreamBundle.invalidated) {
+      if (
+        this.activeStateStreamBundle.invalidated ||
+        (this.activeStateStreamBundle.deliveryState === "failed" &&
+          !this.builders.some((b) => {
+            const uk = this.remoteOrderUnknownByLane.get(
+              `${b.name.toLowerCase()}|${this.activeStateStreamBundle!.wireReplacementUuid}`,
+            );
+            return uk !== undefined && uk.revision === this.activeStateStreamBundle!.revision;
+          }))
+      ) {
         this.activeStateStreamBundle = null;
       } else {
         const uuid = this.activeStateStreamBundle.replacementUuid;

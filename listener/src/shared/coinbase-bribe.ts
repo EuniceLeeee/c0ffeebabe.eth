@@ -49,7 +49,15 @@ export const BOTVM_DYN_CALL_OPCODE = 0x13;
 export const BOTVM_DYN_CAPTURE_OPCODE = 0x14;
 export const BOTVM_PROFIT_DELTA_GUARD_OPCODE = 0x15;
 export const BOTVM_V4_DYNAMIC_OPCODES_MAGIC_HEX = "424f54564d563415";
+export const BOTVM_DYNAMIC_WETH_SWEEP_OPCODE = 0x17;
+export const BOTVM_V5_DYNAMIC_SWEEP_MAGIC_HEX = "424f54564d563517";
 export const FAST_WETH_SWEEP_GAS_OVERHEAD = 15_000n;
+/**
+ * Measured gas delta for BotVM v5 opcode `0x17` (`DYNAMIC_WETH_SWEEP`: pre/post
+ * WETH delta + dynamic gas/profit-sharing coinbase payout + owner ETH sweep,
+ * ~18.2k measured vs `0x10`'s 18k).
+ */
+export const DYNAMIC_WETH_SWEEP_GAS_OVERHEAD = 18_500n;
 /**
  * Measured mainnet BotVM v3 gas overhead of appending trailing opcode `0x08`
  * (`ASSERT_BALANCE_GTE(WETH, preWeth + requiredProfit)`): 3,275 gas measured
@@ -84,10 +92,19 @@ export function supportsBotVmV4DynamicOpcodes(runtimeCodeHex: string | undefined
   );
 }
 
+export function supportsBotVmV5DynamicSweep(runtimeCodeHex: string | undefined): boolean {
+  return (
+    typeof runtimeCodeHex === "string" &&
+    runtimeCodeHex.toLowerCase().includes(BOTVM_V5_DYNAMIC_SWEEP_MAGIC_HEX)
+  );
+}
+
 export function resolveCoinbaseSweepGasOverhead(
   nativeSweepSupported = false,
   fastV3SweepSupported = false,
+  dynamicShareSweepSupported = false,
 ): bigint {
+  if (dynamicShareSweepSupported) return DYNAMIC_WETH_SWEEP_GAS_OVERHEAD;
   if (fastV3SweepSupported) return FAST_WETH_SWEEP_GAS_OVERHEAD;
   return nativeSweepSupported ? NATIVE_COINBASE_SWEEP_GAS_OVERHEAD : COINBASE_SWEEP_GAS_OVERHEAD;
 }
@@ -112,6 +129,10 @@ const BOTVM_EXECUTE_SELECTOR = "0x09c5eabe";
 const BOTVM_EXECUTE_RAW_SELECTOR = ethers.id("executeRaw()").slice(0, 10).toLowerCase();
 const BOTVM_SUBSCRIPT_SELECTOR = ethers.id("execSubscript(bytes)").slice(0, 10);
 const MAX_UINT96 = (1n << 96n) - 1n;
+export const MAX_DYNAMIC_WETH_SWEEP_GAS_FLOOR_WEI = MAX_UINT96;
+export const MAX_DYNAMIC_WETH_SWEEP_GAS_U32 = (1n << 32n) - 1n;
+export const MAX_DYNAMIC_WETH_SWEEP_MIN_NET_WEI = (1n << 64n) - 1n;
+export const MAX_DYNAMIC_WETH_SWEEP_SHARE_BPS = 10_000n;
 
 export function resolveBribePaymentMode(value: string | undefined): BribePaymentMode {
   if (
@@ -378,7 +399,114 @@ export function buildFastWethSweepCalldata(input: {
   };
 }
 
+export interface DynamicWethSweepParams {
+  readonly gasBudgetFloorWei: bigint;
+  readonly baseBilledGas: bigint;
+  readonly expectedInnerGas: bigint;
+  readonly minNetProfitWei: bigint;
+  readonly shareBps: bigint;
+}
+
+/**
+ * Encodes BotVM v5 dynamic WETH profit-sharing sweep envelope (opcode 0x17):
+ *   [0x17:1][gasBudgetFloorWei:12][baseBilledGas:4][expectedInnerGas:4][minNetProfitWei:8][shareBps:2][origScript...]
+ * Strips any top-level WETH `0x15` profit delta guard before wrapping so WETH
+ * balances are never read twice.
+ */
+export function buildDynamicWethSweepCalldata(input: {
+  readonly executeCalldataHex: string;
+  readonly gasBudgetFloorWei: bigint;
+  readonly baseBilledGas: bigint;
+  readonly expectedInnerGas: bigint;
+  readonly minNetProfitWei: bigint;
+  readonly shareBps: bigint;
+  readonly grossProfitWeth?: bigint;
+  readonly bribeWei?: bigint;
+  readonly useRawEntry?: boolean;
+}): {
+  readonly calldataHex: string;
+  readonly script: Uint8Array;
+  readonly ownerPayoutWei: bigint;
+  readonly mode: "v5-dynamic-0x17";
+} {
+  const {
+    executeCalldataHex,
+    gasBudgetFloorWei,
+    baseBilledGas,
+    expectedInnerGas,
+    minNetProfitWei,
+    shareBps,
+    grossProfitWeth,
+    bribeWei,
+  } = input;
+  if (gasBudgetFloorWei < 0n || gasBudgetFloorWei > MAX_DYNAMIC_WETH_SWEEP_GAS_FLOOR_WEI) {
+    throw new Error("dynamic WETH sweep gasBudgetFloorWei must be in [0, 2^96 - 1]");
+  }
+  if (baseBilledGas < 1n || baseBilledGas > MAX_DYNAMIC_WETH_SWEEP_GAS_U32) {
+    throw new Error("dynamic WETH sweep baseBilledGas must be in [1, 2^32 - 1]");
+  }
+  if (expectedInnerGas < 0n || expectedInnerGas > MAX_DYNAMIC_WETH_SWEEP_GAS_U32) {
+    throw new Error("dynamic WETH sweep expectedInnerGas must be in [0, 2^32 - 1]");
+  }
+  if (minNetProfitWei < 1n || minNetProfitWei > MAX_DYNAMIC_WETH_SWEEP_MIN_NET_WEI) {
+    throw new Error("dynamic WETH sweep minNetProfitWei must be in [1, 2^64 - 1]");
+  }
+  if (shareBps < 1n || shareBps > MAX_DYNAMIC_WETH_SWEEP_SHARE_BPS) {
+    throw new Error("dynamic WETH sweep shareBps must be in [1, 10000]");
+  }
+  const decoded = decodeBotVmExecuteScript(executeCalldataHex);
+  const wethDelta = unwrapTopLevelProfitDeltaGuard(decoded, ADDR.WETH);
+  const origScript = wethDelta ? wethDelta.innerScript : decoded;
+
+  const gasBudgetFloor12 = uint256ToBytes(gasBudgetFloorWei).slice(20);
+  const baseBilledGas4 = uint256ToBytes(baseBilledGas).slice(28);
+  const expectedInnerGas4 = uint256ToBytes(expectedInnerGas).slice(28);
+  const minNetProfit8 = uint256ToBytes(minNetProfitWei).slice(24);
+  const shareBps2 = uint256ToBytes(shareBps).slice(30);
+
+  const script = concatBytes(
+    Uint8Array.of(BOTVM_DYNAMIC_WETH_SWEEP_OPCODE),
+    gasBudgetFloor12,
+    baseBilledGas4,
+    expectedInnerGas4,
+    minNetProfit8,
+    shareBps2,
+    origScript,
+  );
+  const resolvedRawEntry =
+    input.useRawEntry ??
+    (executeCalldataHex.slice(0, 10).toLowerCase() === BOTVM_EXECUTE_RAW_SELECTOR);
+  const calldataHex = resolvedRawEntry
+    ? BOTVM_EXECUTE_RAW_SELECTOR + ethers.hexlify(script).slice(2)
+    : buildExecuteCalldata(script);
+
+  let ownerPayoutWei: bigint;
+  if (grossProfitWeth !== undefined && bribeWei !== undefined) {
+    ownerPayoutWei = grossProfitWeth >= bribeWei ? grossProfitWeth - bribeWei : 0n;
+  } else if (grossProfitWeth !== undefined) {
+    if (grossProfitWeth > gasBudgetFloorWei) {
+      const distributable = grossProfitWeth - gasBudgetFloorWei;
+      const cap = distributable > minNetProfitWei ? distributable - minNetProfitWei : 0n;
+      const rawBid = (distributable * shareBps) / MAX_DYNAMIC_WETH_SWEEP_SHARE_BPS;
+      const estBid = rawBid < cap ? rawBid : cap;
+      ownerPayoutWei = grossProfitWeth - estBid;
+    } else {
+      ownerPayoutWei = 0n;
+    }
+  } else {
+    ownerPayoutWei = gasBudgetFloorWei + minNetProfitWei;
+  }
+
+  return {
+    calldataHex,
+    script,
+    ownerPayoutWei,
+    mode: "v5-dynamic-0x17",
+  };
+}
+
 export type WethSweepEncodingMode =
+  | "v5-dynamic-0x17"
   | "v3-fast-0x12"
   | "v2-native-0x10"
   | "legacy-tipper"
@@ -501,7 +629,7 @@ function walkTopLevelDirectScriptForGuard(script: Uint8Array): {
       ip += 24 + len;
     } else {
       // Reject 0x03 (top-level RETURN would skip trailing guard), 0x0f (unbounded envelope),
-      // 0x10/0x12 (already wrapped in sweep), and any unknown opcode.
+      // 0x10/0x12/0x17 (already wrapped in sweep), and any unknown opcode.
       return { appendable: false, endsWithWethAssert: false };
     }
     if (ip > script.length) return { appendable: false, endsWithWethAssert: false };
@@ -600,12 +728,34 @@ export function buildWethProfitGuardCalldata(input: {
 
 /**
  * Unified WETH coinbase-sweep encoder shared across BlockScan, OFA-Backrun, and Replay.
- * Automatically picks the lowest-gas supported BotVM envelope:
- *   1. BotVM v3 `0x12` FAST_WETH_SWEEP when `fastV3SweepSupported` and `preWethBalance` is known
+ * Automatically picks the optimal supported BotVM envelope:
+ *   1. BotVM v5 `0x17` DYNAMIC_WETH_SWEEP when `dynamicShareSweepSupported` and valid
+ *      `dynamicShareParams` are provided (~18.5k gas, on-chain profit-sharing resilient to drift).
+ *   2. BotVM v3 `0x12` FAST_WETH_SWEEP when `fastV3SweepSupported` and `preWethBalance` is known
  *      (and `preWethBalance + grossProfitWeth <= uint96`), skipping cold pre-balance reads (~15k gas).
- *   2. BotVM v2 `0x10` NATIVE_COINBASE_SWEEP when `nativeSweepSupported || fastV3SweepSupported` (~18k gas).
- *   3. Legacy external CoinbaseTipper envelope otherwise (~39k gas).
+ *   3. BotVM v2 `0x10` NATIVE_COINBASE_SWEEP when `nativeSweepSupported || fastV3SweepSupported || dynamicShareSweepSupported` (~18k gas).
+ *   4. Legacy external CoinbaseTipper envelope otherwise (~39k gas).
  */
+export function canUseDynamicV5WethSweep(
+  dynamicShareSweepSupported: boolean | undefined,
+  params: DynamicWethSweepParams | undefined,
+): params is DynamicWethSweepParams {
+  return (
+    dynamicShareSweepSupported === true &&
+    params !== undefined &&
+    params.gasBudgetFloorWei >= 0n &&
+    params.gasBudgetFloorWei <= MAX_DYNAMIC_WETH_SWEEP_GAS_FLOOR_WEI &&
+    params.baseBilledGas >= 1n &&
+    params.baseBilledGas <= MAX_DYNAMIC_WETH_SWEEP_GAS_U32 &&
+    params.expectedInnerGas >= 0n &&
+    params.expectedInnerGas <= MAX_DYNAMIC_WETH_SWEEP_GAS_U32 &&
+    params.minNetProfitWei >= 1n &&
+    params.minNetProfitWei <= MAX_DYNAMIC_WETH_SWEEP_MIN_NET_WEI &&
+    params.shareBps >= 1n &&
+    params.shareBps <= MAX_DYNAMIC_WETH_SWEEP_SHARE_BPS
+  );
+}
+
 export function canUseFastV3WethSweep(
   fastV3SweepSupported: boolean | undefined,
   preWethBalance: bigint | undefined,
@@ -629,6 +779,8 @@ export function buildOptimalWethSweepCalldata(input: {
   readonly preWethBalance?: bigint;
   readonly nativeSweepSupported?: boolean;
   readonly fastV3SweepSupported?: boolean;
+  readonly dynamicShareSweepSupported?: boolean;
+  readonly dynamicShareParams?: DynamicWethSweepParams;
   readonly useRawEntry?: boolean;
   readonly tipperAddress?: string;
 }): {
@@ -647,12 +799,24 @@ export function buildOptimalWethSweepCalldata(input: {
     preWethBalance,
     nativeSweepSupported = false,
     fastV3SweepSupported = false,
+    dynamicShareSweepSupported = false,
+    dynamicShareParams,
     useRawEntry,
     tipperAddress,
   } = input;
   const resolvedRawEntry =
     useRawEntry ??
     (executeCalldataHex.slice(0, 10).toLowerCase() === BOTVM_EXECUTE_RAW_SELECTOR);
+
+  if (canUseDynamicV5WethSweep(dynamicShareSweepSupported, dynamicShareParams)) {
+    return buildDynamicWethSweepCalldata({
+      executeCalldataHex,
+      ...dynamicShareParams,
+      grossProfitWeth,
+      bribeWei,
+      useRawEntry: resolvedRawEntry,
+    });
+  }
 
   if (canUseFastV3WethSweep(fastV3SweepSupported, preWethBalance, grossProfitWeth)) {
     const fast = buildFastWethSweepCalldata({
@@ -665,7 +829,7 @@ export function buildOptimalWethSweepCalldata(input: {
     return { ...fast, mode: "v3-fast-0x12" };
   }
 
-  if (nativeSweepSupported || fastV3SweepSupported) {
+  if (nativeSweepSupported || fastV3SweepSupported || dynamicShareSweepSupported) {
     const native = buildNativeCoinbaseSweepCalldata({
       executeCalldataHex,
       grossProfitWeth,

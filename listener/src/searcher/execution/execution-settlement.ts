@@ -22,6 +22,10 @@ export interface SettleVerifiedExecutionInput {
   readonly executeCalldataHex: string;
   readonly nativeSweepSupported: boolean;
   readonly fastV3SweepSupported: boolean;
+  readonly dynamicShareSweepSupported?: boolean;
+  readonly preferDynamicShareSweep?: boolean;
+  readonly preRefundInnerGasUsed?: bigint;
+  readonly shareBps?: bigint;
   readonly allowPriorityFeeAutoSelect?: boolean;
   readonly useRawEntry?: boolean;
 }
@@ -72,6 +76,16 @@ export function settleVerifiedExecution(
     executeCalldataHex: input.executeCalldataHex,
     nativeSweepSupported: input.nativeSweepSupported,
     fastV3SweepSupported: input.fastV3SweepSupported,
+    ...(input.dynamicShareSweepSupported !== undefined
+      ? { dynamicShareSweepSupported: input.dynamicShareSweepSupported }
+      : {}),
+    ...(input.preferDynamicShareSweep !== undefined
+      ? { preferDynamicShareSweep: input.preferDynamicShareSweep }
+      : {}),
+    ...(input.preRefundInnerGasUsed !== undefined
+      ? { preRefundInnerGasUsed: input.preRefundInnerGasUsed }
+      : {}),
+    ...(input.shareBps !== undefined ? { shareBps: input.shareBps } : {}),
     allowPriorityFeeAutoSelect: input.allowPriorityFeeAutoSelect ?? true,
     ...(input.useRawEntry !== undefined ? { useRawEntry: input.useRawEntry } : {}),
   });
@@ -188,6 +202,9 @@ export function buildSettledEvaluatedWave(input: {
     bribeMode: decision.bribeMode,
     maxPriorityFeePerGas: decision.maxPriorityFeePerGas,
     ...(decision.payment.wethPayment ? { wethPayment: decision.payment.wethPayment } : {}),
+    ...(decision.payment.wethPayment?.input.dynamicShareSweepSupported !== undefined
+      ? { dynamicShareSweepSupported: decision.payment.wethPayment.input.dynamicShareSweepSupported }
+      : {}),
     ...(input.preWethBalance !== undefined ? { preWethBalance: input.preWethBalance } : {}),
     executeCalldataHex: input.executeCalldataHex,
     sweepCalldataHex: input.executeCalldataHex,

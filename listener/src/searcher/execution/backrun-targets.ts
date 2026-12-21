@@ -69,6 +69,9 @@ export async function signBackrunTarget(wave: BackrunEvaluatedWave, target: Back
       bribePaymentMode: target.bribeMode ?? "coinbase-transfer",
       nativeCoinbaseSweep: wave.nativeSweepSupported ?? true,
       fastV3SweepSupported: wave.fastV3SweepSupported ?? true,
+      ...(wave.dynamicShareSweepSupported !== undefined
+        ? { dynamicShareSweepSupported: wave.dynamicShareSweepSupported }
+        : {}),
       preWethBalance: wave.preWethBalance,
     }),
     profitToken: wave.profitToken ?? ADDR.WETH,

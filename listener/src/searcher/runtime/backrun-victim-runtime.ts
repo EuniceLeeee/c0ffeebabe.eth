@@ -24,6 +24,7 @@ import {
   createHttpBackrunRpcTransport,
   VictimOverlayEvaluator,
   type BackrunEvaluatedWave,
+  type BackrunEvaluationOutcome,
   type BackrunEvaluationReport,
   type BackrunRpcTransport,
   type HistoricalPredecessor,
@@ -699,6 +700,10 @@ export class PropAmmBlockQuoteCache {
   }
 }
 
+export type StateStreamSnapshotEvaluationReport = BackrunEvaluationReport & {
+  readonly shortCircuitedEmptyFrame?: boolean;
+};
+
 export interface BackrunVictimRuntime {
   readonly graph: BackrunOverlayGraph;
   readonly rpc: BackrunRpcTransport;
@@ -776,7 +781,7 @@ export interface BackrunVictimRuntime {
     readonly maxProbeEdges?: number;
     readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
     readonly signal?: AbortSignal;
-  }): Promise<BackrunEvaluationReport>;
+  }): Promise<StateStreamSnapshotEvaluationReport>;
   /** Renews same-block PropAMM venue deadlines on 0-RPC keepalive frames. */
   applyPropAmmKeepalive(ev: BuilderStateStreamKeepaliveEvent): void;
   /** Clears cached PropAMM overlay state immediately (for a specific `streamName`, or all streams when omitted). */
@@ -972,6 +977,39 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
   const normalizeStreamCacheKey = (streamName?: string): string =>
     streamName && streamName.trim() ? streamName.trim().toLowerCase() : "bombora";
   const propAmmCachesByStream = new Map<string, PropAmmBlockQuoteCache>();
+  interface ConvergedStateStreamSnapshot {
+    readonly headHash: string;
+    readonly graphGeneration: number;
+    readonly targetBlock: number;
+    readonly feeRecipient: string;
+    readonly stateDiffDigest: string;
+    readonly activeEdgeIdsKey: string;
+    readonly disabledEdgeIdsKey: string;
+    readonly outcome: BackrunEvaluationOutcome;
+  }
+  const CONVERGED_SHORT_CIRCUIT_OUTCOMES = new Set<string>([
+    "no_impacted_pools",
+    "no_probeable_edges",
+    "no_overlay_cycles",
+    "no_profitable_cycle",
+    "no_profitable_amount",
+    "final_verification_failed",
+    "net_profit_below_threshold",
+    "evaluated",
+  ]);
+  const NON_CONVERGED_OUTCOMES = new Set<string>([
+    "deadline_or_aborted",
+    "rpc_error",
+    "budget_exhausted",
+    "error",
+    "stale_head",
+    "head_not_ready",
+    "prefix_incomplete",
+    "prefix_diverged",
+  ]);
+  const lastConvergedSnapshotByStream = new Map<string, ConvergedStateStreamSnapshot>();
+  const streamClearEpochByStream = new Map<string, number>();
+  let globalClearEpoch = 0;
   const getOrCreatePropAmmCache = (streamName?: string): PropAmmBlockQuoteCache => {
     const key = normalizeStreamCacheKey(streamName);
     let cache = propAmmCachesByStream.get(key);
@@ -1157,6 +1195,8 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     const changedHead = !head || head.number !== resolvedHead.number || head.hash !== resolvedHead.hash;
     head = resolvedHead;
     if (changedHead) {
+      globalClearEpoch++;
+      lastConvergedSnapshotByStream.clear();
       for (const cache of propAmmCachesByStream.values()) {
         cache.clear();
       }
@@ -1229,7 +1269,10 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
           authorityRefreshInFlight = undefined;
         });
     }
-    if (result.mode !== "unchanged") schedulePrewarm();
+    if (result.mode !== "unchanged") {
+      lastConvergedSnapshotByStream.clear();
+      schedulePrewarm();
+    }
     log(`overlay ${result.mode} block=${result.sourceBlock} applied=${result.applied} removed=${result.removed} ` +
       `quoted=${graph.quotedEdgeCount} historical=${graph.historicalEdgeCount} ` +
       `current=${graph.quotedEdgeCount - graph.historicalEdgeCount} projectionMs=${projectionMs.toFixed(2)}`);
@@ -1589,11 +1632,16 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       const evalTxHash = ethers.id(
         `state-stream:${input.snapshot.streamName}:${targetBlock}:${input.snapshot.seq}`,
       );
+      const streamKey = normalizeStreamCacheKey(input.snapshot.streamName);
+      const headHashLower = evalHead.hash.toLowerCase();
+      const startGraphGen = graph.currentSourceGeneration;
+      const feeRecipientLower = (input.snapshot.feeRecipient ?? "").toLowerCase();
+      const currentStateDiffDigest = computeStateDiffDigest(input.snapshot.mergedStateDiff);
       const streamCache = getOrCreatePropAmmCache(input.snapshot.streamName);
       const prepared = streamCache.prepareSnapshot({
         snapshot: input.snapshot,
         head: evalHead,
-        graphGeneration: graph.currentSourceGeneration,
+        graphGeneration: startGraphGen,
         expandRelatedEdgeIds: (ids) => graph.expandRelatedEdgeIds(ids),
         resolveEdgesForAddresses: (addresses, opts) => {
           const r = resolveStateStreamEdgesInternal({
@@ -1606,6 +1654,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         },
       });
       if (prepared.status !== "ready") {
+        lastConvergedSnapshotByStream.delete(streamKey);
         return {
           victimTxHash: evalTxHash,
           outcome: "no_impacted_pools",
@@ -1630,36 +1679,176 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
           timingsMs: { total: performance.now() - startedAt, round1: 0 },
         };
       }
+
+      const currentActiveEdgeIdsKey = prepared.preCachedQuotes
+        .map((q) => q.edgeId)
+        .sort()
+        .join(",");
+      const currentDisabledEdgeIdsKey = [...prepared.disabledEdgeIds].sort().join(",");
+
+      // P0-5: Strict sound empty-frame short-circuit. Only fires when 0 edges are dirty AND
+      // head/generation/targetBlock/feeRecipient, full mergedStateDiff digest, active edge set,
+      // and disabled edge set are all identical to the last cleanly converged evaluation.
+      if (
+        prepared.dirtyPricedEdgeIds.length === 0 &&
+        prepared.dirtyStateDiffEdgeIds.length === 0
+      ) {
+        const prevConverged = lastConvergedSnapshotByStream.get(streamKey);
+        if (
+          prevConverged &&
+          prevConverged.headHash === headHashLower &&
+          prevConverged.graphGeneration === startGraphGen &&
+          prevConverged.targetBlock === targetBlock &&
+          prevConverged.feeRecipient === feeRecipientLower &&
+          prevConverged.stateDiffDigest === currentStateDiffDigest &&
+          prevConverged.activeEdgeIdsKey === currentActiveEdgeIdsKey &&
+          prevConverged.disabledEdgeIdsKey === currentDisabledEdgeIdsKey
+        ) {
+          streamCache.commitMeasurement(
+            prepared,
+            { quotes: [], attemptedEdgeIds: [], failedEdgeIds: [], deferredEdgeIds: [], cappedEdgeIds: [], round2Ms: 0 },
+            (ids) => graph.expandRelatedEdgeIds(ids),
+          );
+          return {
+            victimTxHash: evalTxHash,
+            outcome: prevConverged.outcome,
+            targetBlock,
+            timingsMs: {
+              total: performance.now() - startedAt,
+              round1: 0,
+              round2: 0,
+              enumerate: 0,
+              round3a: 0,
+            },
+            shortCircuitedEmptyFrame: true,
+          };
+        }
+      }
+
+      const startGlobalClearEpoch = globalClearEpoch;
+      const startStreamClearEpoch = streamClearEpochByStream.get(streamKey) ?? 0;
+      const evalState: {
+        committedOverlay: PropAmmPublishedOverlay | null;
+        measuredIncomplete: boolean;
+        round2MeasuredCalled: boolean;
+        waveEmitted: boolean;
+      } = {
+        committedOverlay: null,
+        measuredIncomplete: false,
+        round2MeasuredCalled: false,
+        waveEmitted: false,
+      };
+      const isStillSameEpoch = () =>
+        globalClearEpoch === startGlobalClearEpoch &&
+        (streamClearEpochByStream.get(streamKey) ?? 0) === startStreamClearEpoch &&
+        graph.currentSourceGeneration === startGraphGen &&
+        (!head || head.hash.toLowerCase() === headHashLower);
+
       const evaluator = input.evalBudgetMs !== undefined ? evaluatorFor(input.evalBudgetMs) : defaultEvaluator;
-      return evaluator.evaluateStateOverride({
-        streamName: input.snapshot.streamName,
-        snapshotSeq: input.snapshot.seq,
-        head: evalHead,
-        stateDiff: input.snapshot.mergedStateDiff,
-        pricedEdgeIds: prepared.dirtyPricedEdgeIds,
-        stateDiffEdgeIds: prepared.dirtyStateDiffEdgeIds,
-        preCachedQuotes: prepared.preCachedQuotes,
-        disabledOverlayEdgeIds: prepared.disabledEdgeIds,
-        ...(input.snapshot.feeRecipient ? { blockFeeRecipient: input.snapshot.feeRecipient } : {}),
-        ...(input.evalBudgetMs !== undefined ? { evalBudgetMs: input.evalBudgetMs } : {}),
-        ...(input.maxProbeEdges !== undefined ? { maxProbeEdges: input.maxProbeEdges } : {}),
-        onRound2Measured: (measured) => {
-          streamCache.commitMeasurement(prepared, measured, (ids) => graph.expandRelatedEdgeIds(ids));
-        },
-        ...(input.onWaveReady ? { onWaveReady: input.onWaveReady } : {}),
-        ...(input.signal ? { signal: input.signal } : {}),
-      });
+      let result: BackrunEvaluationReport;
+      try {
+        result = await evaluator.evaluateStateOverride({
+          streamName: input.snapshot.streamName,
+          snapshotSeq: input.snapshot.seq,
+          head: evalHead,
+          stateDiff: input.snapshot.mergedStateDiff,
+          pricedEdgeIds: prepared.dirtyPricedEdgeIds,
+          stateDiffEdgeIds: prepared.dirtyStateDiffEdgeIds,
+          preCachedQuotes: prepared.preCachedQuotes,
+          disabledOverlayEdgeIds: prepared.disabledEdgeIds,
+          ...(input.snapshot.feeRecipient ? { blockFeeRecipient: input.snapshot.feeRecipient } : {}),
+          ...(input.evalBudgetMs !== undefined ? { evalBudgetMs: input.evalBudgetMs } : {}),
+          ...(input.maxProbeEdges !== undefined ? { maxProbeEdges: input.maxProbeEdges } : {}),
+          onRound2Measured: (measured) => {
+            evalState.round2MeasuredCalled = true;
+            if (measured.cappedEdgeIds.length > 0 || measured.deferredEdgeIds.length > 0) {
+              evalState.measuredIncomplete = true;
+            }
+            evalState.committedOverlay = streamCache.commitMeasurement(
+              prepared,
+              measured,
+              (ids) => graph.expandRelatedEdgeIds(ids),
+            );
+          },
+          ...(input.onWaveReady
+            ? {
+                onWaveReady: async (wave) => {
+                  evalState.waveEmitted = true;
+                  await input.onWaveReady!(wave);
+                },
+              }
+            : {}),
+          ...(input.signal ? { signal: input.signal } : {}),
+        });
+      } catch (err) {
+        if (isStillSameEpoch()) {
+          lastConvergedSnapshotByStream.delete(streamKey);
+        }
+        throw err;
+      }
+
+      const stillSameEpoch = isStillSameEpoch();
+      const outcomeStr = String(result.outcome);
+      const convergedCleanly =
+        stillSameEpoch &&
+        !input.signal?.aborted &&
+        !evalState.measuredIncomplete &&
+        !evalState.waveEmitted &&
+        !result.winningWave &&
+        !NON_CONVERGED_OUTCOMES.has(outcomeStr) &&
+        CONVERGED_SHORT_CIRCUIT_OUTCOMES.has(outcomeStr);
+
+      if (convergedCleanly) {
+        let finalActiveEdgeIdsKey: string | null = null;
+        let finalDisabledEdgeIdsKey: string | null = null;
+        if (evalState.committedOverlay) {
+          finalActiveEdgeIdsKey = evalState.committedOverlay.quotes
+            .map((q) => q.edgeId)
+            .sort()
+            .join(",");
+          finalDisabledEdgeIdsKey = [...evalState.committedOverlay.disabledEdgeIds].sort().join(",");
+        } else if (
+          !evalState.round2MeasuredCalled &&
+          prepared.dirtyPricedEdgeIds.length === 0 &&
+          prepared.dirtyStateDiffEdgeIds.length === 0
+        ) {
+          finalActiveEdgeIdsKey = currentActiveEdgeIdsKey;
+          finalDisabledEdgeIdsKey = currentDisabledEdgeIdsKey;
+        }
+        if (finalActiveEdgeIdsKey !== null && finalDisabledEdgeIdsKey !== null) {
+          lastConvergedSnapshotByStream.set(streamKey, {
+            headHash: headHashLower,
+            graphGeneration: startGraphGen,
+            targetBlock,
+            feeRecipient: feeRecipientLower,
+            stateDiffDigest: currentStateDiffDigest,
+            activeEdgeIdsKey: finalActiveEdgeIdsKey,
+            disabledEdgeIdsKey: finalDisabledEdgeIdsKey,
+            outcome: result.outcome,
+          });
+        }
+      } else if (stillSameEpoch) {
+        lastConvergedSnapshotByStream.delete(streamKey);
+      }
+
+      return result;
     },
     applyPropAmmKeepalive(ev) {
       propAmmCachesByStream.get(normalizeStreamCacheKey(ev.streamName))?.applyKeepalive(ev);
     },
     clearPropAmmOverlay(streamName?: string) {
       if (streamName !== undefined) {
-        propAmmCachesByStream.get(normalizeStreamCacheKey(streamName))?.clear();
+        const key = normalizeStreamCacheKey(streamName);
+        propAmmCachesByStream.get(key)?.clear();
+        lastConvergedSnapshotByStream.delete(key);
+        streamClearEpochByStream.set(key, (streamClearEpochByStream.get(key) ?? 0) + 1);
         return;
       }
-      for (const cache of propAmmCachesByStream.values()) {
+      globalClearEpoch++;
+      lastConvergedSnapshotByStream.clear();
+      for (const [key, cache] of propAmmCachesByStream) {
         cache.clear();
+        streamClearEpochByStream.set(key, (streamClearEpochByStream.get(key) ?? 0) + 1);
       }
     },
     resolvePropAmmVenueKeysForEdges(streamName: string, edgeIds: readonly string[]) {

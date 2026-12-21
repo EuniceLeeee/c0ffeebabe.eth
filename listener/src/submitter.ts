@@ -133,6 +133,7 @@ export async function submitBundle(params: {
   bribePaymentMode?: BribePaymentMode;
   nativeCoinbaseSweep?: boolean;
   fastV3SweepSupported?: boolean;
+  dynamicShareSweepSupported?: boolean;
   preWethBalance?: bigint;
   wethPayment?: WethPaymentPlan;
   profitToken?: string;
@@ -166,6 +167,9 @@ export async function submitBundle(params: {
     evidence: params.evidence, bribeGasBasis: params.bribeGasBasis, bribePaymentMode: params.bribePaymentMode,
     nativeCoinbaseSweep: params.nativeCoinbaseSweep,
     fastV3SweepSupported: params.fastV3SweepSupported,
+    ...(params.dynamicShareSweepSupported !== undefined
+      ? { dynamicShareSweepSupported: params.dynamicShareSweepSupported }
+      : {}),
     preWethBalance: params.preWethBalance,
     wethPayment: params.wethPayment,
     profitToken: params.profitToken, expectedProfit: params.expectedProfit, expectedProfitEth: params.expectedProfitEth,
@@ -225,6 +229,7 @@ export async function submitMevShareBundle(params: {
   bribePaymentMode?: BribePaymentMode;
   nativeCoinbaseSweep?: boolean;
   fastV3SweepSupported?: boolean;
+  dynamicShareSweepSupported?: boolean;
   preWethBalance?: bigint;
   wethPayment?: WethPaymentPlan;
   profitToken?: string;
@@ -258,6 +263,9 @@ export async function submitMevShareBundle(params: {
     evidence: params.evidence, bribeGasBasis: params.bribeGasBasis, bribePaymentMode: params.bribePaymentMode,
     nativeCoinbaseSweep: params.nativeCoinbaseSweep,
     fastV3SweepSupported: params.fastV3SweepSupported,
+    ...(params.dynamicShareSweepSupported !== undefined
+      ? { dynamicShareSweepSupported: params.dynamicShareSweepSupported }
+      : {}),
     preWethBalance: params.preWethBalance,
     wethPayment: params.wethPayment,
     profitToken: params.profitToken, expectedProfit: params.expectedProfit, expectedProfitEth: params.expectedProfitEth,
@@ -343,6 +351,7 @@ export async function submitStandaloneBundle(params: {
   bribePaymentMode?: BribePaymentMode;
   nativeCoinbaseSweep?: boolean;
   fastV3SweepSupported?: boolean;
+  dynamicShareSweepSupported?: boolean;
   preWethBalance?: bigint;
   wethPayment?: WethPaymentPlan;
   profitToken?: string;
@@ -377,6 +386,9 @@ export async function submitStandaloneBundle(params: {
     evidence: params.evidence, bribeGasBasis: params.bribeGasBasis, bribePaymentMode: params.bribePaymentMode,
     nativeCoinbaseSweep: params.nativeCoinbaseSweep,
     fastV3SweepSupported: params.fastV3SweepSupported,
+    ...(params.dynamicShareSweepSupported !== undefined
+      ? { dynamicShareSweepSupported: params.dynamicShareSweepSupported }
+      : {}),
     preWethBalance: params.preWethBalance,
     wethPayment: params.wethPayment,
     profitToken: params.profitToken, expectedProfit: params.expectedProfit, expectedProfitEth: params.expectedProfitEth,
@@ -431,6 +443,7 @@ export async function buildSignedBackrunTx(params: {
   bribePaymentMode?: BribePaymentMode;
   nativeCoinbaseSweep?: boolean;
   fastV3SweepSupported?: boolean;
+  dynamicShareSweepSupported?: boolean;
   preWethBalance?: bigint;
   wethPayment?: WethPaymentPlan;
   profitToken?: string;
@@ -493,7 +506,10 @@ export async function buildSignedBackrunTx(params: {
   );
   const useNativeSweep =
     useCoinbaseTransfer &&
-    (params.nativeCoinbaseSweep === true || params.fastV3SweepSupported === true);
+    (params.nativeCoinbaseSweep === true ||
+      params.fastV3SweepSupported === true ||
+      params.dynamicShareSweepSupported === true ||
+      params.wethPayment?.dynamicShareSweep !== undefined);
   let effectiveCalldataHex = calldataHex;
   let sweepMode: WethSweepEncodingMode | undefined;
   if (useCoinbaseTransfer && !params.wethPayment) {
@@ -509,6 +525,7 @@ export async function buildSignedBackrunTx(params: {
       preWethBalance: params.preWethBalance,
       nativeSweepSupported: params.nativeCoinbaseSweep === true,
       fastV3SweepSupported: params.fastV3SweepSupported === true,
+      dynamicShareSweepSupported: params.dynamicShareSweepSupported === true,
       useRawEntry:
         calldataHex.slice(0, 10).toLowerCase() ===
         ethers.id("executeRaw()").slice(0, 10).toLowerCase(),
@@ -565,10 +582,20 @@ export async function buildSignedBackrunTx(params: {
         approved.preWethBalance !== params.preWethBalance || approved.grossProfitWeth !== params.expectedProfitEth ||
         approved.nativeSweepSupported !== Boolean(params.nativeCoinbaseSweep) ||
         approved.fastV3SweepSupported !== Boolean(params.fastV3SweepSupported) ||
+        (params.dynamicShareSweepSupported !== undefined &&
+          Boolean(approved.dynamicShareSweepSupported) !== Boolean(params.dynamicShareSweepSupported)) ||
         plan.coinbaseBidWei !== bribeWei || fees.estimatedBribeWei !== bribeWei ||
         plan.maxPriorityFeePerGas !== fees.priorityFee || plan.gasLimit !== fees.gasLimit ||
         walletBal < fees.worstGasCostWei + (approved.walletFloorWei ?? BRIBE_WALLET_RESERVE)) {
       throw new Error("signed fees disagree with approved WETH payment");
+    }
+    if (useCoinbaseTransfer && plan.dynamicShareSweep) {
+      if (
+        plan.dynamicShareSweep.baseBilledGas !== plan.totalGasUsed ||
+        plan.dynamicShareSweep.gasBudgetFloorWei !== plan.totalGasUsed * targetBaseFee
+      ) {
+        throw new Error("signed fees disagree with approved WETH payment");
+      }
     }
     if (!useCoinbaseTransfer) {
       const minimum = plan.minGuardProfitWeth;
