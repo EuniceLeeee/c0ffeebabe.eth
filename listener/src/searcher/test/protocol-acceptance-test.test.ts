@@ -554,7 +554,7 @@ test("ensureReleaseProtocolAcceptance skips clean receipts, auto-reruns on activ
     assert.equal(res4.reran, true);
     assert.equal(runCount, 3);
 
-    // 1ms read-only launcher gate works within ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS (15600) from anchor and throws beyond
+    // 1ms read-only launcher gate works within ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS (21600) from anchor and throws beyond
     const receiptPath = resolveAcceptanceLayout(acceptanceRoot).receiptFile;
     const latestReceipt = readAcceptanceReceipt(receiptPath)!;
     assert.equal(
@@ -764,7 +764,7 @@ test("acceptance cold-pricing defaults permanently pin startup revert filter ON,
   assert.equal(ACCEPTANCE_MAX_INPUT_PATH_HOPS, 4);
   assert.equal(ACCEPTANCE_PRICE_TRANSPORT_CAPACITY >= 32, true);
   assert.equal(ACCEPTANCE_REFRESH_INTERVAL_BLOCKS, 14400);
-  assert.equal(ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS, 15600);
+  assert.equal(ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS, 21600);
 });
 
 test("generic AcceptanceGate pipeline triggers prior gates without hardcoded indices and reconciles cross-family (address, poolId, selector) buckets", async () => {

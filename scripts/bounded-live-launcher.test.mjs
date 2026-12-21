@@ -574,8 +574,8 @@ test('verifyLaunchProtocolAcceptance blocks launch on missing, failed, expired (
       },
     });
 
-    // Expired (> 15600 blocks)
-    assert.throws(() => verifyLaunchProtocolAcceptance(testProfile, 22_015_601), /expired/);
+    // Expired (> 21600 blocks)
+    assert.throws(() => verifyLaunchProtocolAcceptance(testProfile, 22_021_601), /expired/);
     // Promoting failing candidate blocks immediately
     assert.throws(() => verifyLaunchProtocolAcceptance(testProfile, 22_000_100, { ENV_BBBBBBBB: '1' }), /status=FAIL/);
     // Editing .program.json without re-running acceptance blocks via semanticDigest drift

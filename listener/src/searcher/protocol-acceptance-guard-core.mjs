@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 export const DEFAULT_PROTOCOL_ACCEPTANCE_ROOT = "/opt/mev-cloud/protocol-acceptance";
 export const ACCEPTANCE_REFRESH_INTERVAL_BLOCKS = 14400;
-export const ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS = 15600;
+export const ACCEPTANCE_MAX_LAUNCH_AGE_BLOCKS = 21600;
 export const ACCEPTANCE_RECEIPT_FILENAME = "protocol-acceptance-receipt.json";
 export const PRICING_HASH_SCHEMA_VERSION = 2;
 export const ACCEPTANCE_GATE1_MIN_DISCOVERY_PCT = 85;
