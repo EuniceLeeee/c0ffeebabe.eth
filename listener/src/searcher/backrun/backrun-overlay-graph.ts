@@ -482,6 +482,14 @@ export class BackrunOverlayGraph {
   private prewarmInProgress = false;
   private defaultFundingSet: ReadonlySet<string> = new Set([WETH_LOWER]);
   private defaultFundingTokens: readonly string[] = [WETH_LOWER];
+  private cachedMappedClosureHubs?: {
+    readonly rev: number;
+    readonly regCount: number;
+    readonly fundingRef: readonly string[];
+    readonly hubsRef: readonly string[];
+    readonly addrs: ReadonlySet<string>;
+  };
+  private cachedSlotSnapshot?: readonly (string | undefined)[];
 
   private historicalQuoteCount = 0;
   private appliedPricing?: EffectiveMidSnapshot;
@@ -646,6 +654,32 @@ export class BackrunOverlayGraph {
       addAddr(t);
     }
     return [...ids].sort((a, b) => a - b);
+  }
+
+  private getMappedClosureHubAddrs(): ReadonlySet<string> {
+    const cached = this.cachedMappedClosureHubs;
+    if (
+      cached &&
+      cached.rev === this.closureBaseRevision &&
+      cached.regCount === this.registeredClosureHubTokens.size &&
+      cached.fundingRef === this.defaultFundingTokens &&
+      cached.hubsRef === this.liquidityHubs
+    ) {
+      return cached.addrs;
+    }
+    const mapped = new Set<string>();
+    for (const tid of this.collectClosureHubTokenIds()) {
+      const addr = this.tokenNames[tid];
+      if (addr) mapped.add(addr);
+    }
+    this.cachedMappedClosureHubs = {
+      rev: this.closureBaseRevision,
+      regCount: this.registeredClosureHubTokens.size,
+      fundingRef: this.defaultFundingTokens,
+      hubsRef: this.liquidityHubs,
+      addrs: mapped,
+    };
+    return mapped;
   }
 
   private isNativeRoutableEdge(edgeId: string): boolean {
@@ -882,6 +916,7 @@ export class BackrunOverlayGraph {
       next.set(q.edgeId, q);
     }
     const retired: number[] = [];
+    this.cachedSlotSnapshot = undefined;
     for (const [id, old] of this.publicQuotes) {
       const replacement = next.get(id);
       if (replacement && replacement.edge.tokenIn === old.edge.tokenIn &&
@@ -1212,6 +1247,7 @@ export class BackrunOverlayGraph {
     this.poolAddressByPoolId.clear();
     this.slotByEdgeId.clear();
     this.edgeIdBySlot.length = 0;
+    this.cachedSlotSnapshot = undefined;
     this.slotOrder.length = 0;
     this.freeSlots.length = 0;
     this.coreRoutableEdgeIds.clear();
@@ -1753,6 +1789,7 @@ export class BackrunOverlayGraph {
     const words: number[] = [];
 
     for (let i = 0; i < m; i++) {
+      this.cachedSlotSnapshot = undefined;
       const edgeId = toAllocate[i]!;
       const edge = this.edgesById.get(edgeId)!;
       const slot = this.freeSlots.length > 0 ? this.freeSlots.pop()! : this.edgeIdBySlot.length;
@@ -1837,6 +1874,7 @@ export class BackrunOverlayGraph {
       }
     }
     const n = activeIds.length;
+    this.cachedSlotSnapshot = undefined;
     const fromArr = new Uint32Array(n);
     const toArr = new Uint32Array(n);
     const poolArr = new Uint32Array(n);
@@ -1943,6 +1981,7 @@ export class BackrunOverlayGraph {
                 removedSlots.push(slot);
                 this.slotByEdgeId.delete(edgeId);
                 this.edgeIdBySlot[slot] = undefined;
+                this.cachedSlotSnapshot = undefined;
                 this.freeSlots.push(slot);
               }
             }
@@ -1985,6 +2024,7 @@ export class BackrunOverlayGraph {
       return { applied, removed };
     }
     this.endpointPairsCache.clear();
+    this.cachedSlotSnapshot = undefined;
     this.closureBaseRevision++;
     this.closureBuiltRevision = -1;
     this.closureBuiltMaxBaseHops = 0;
@@ -2262,6 +2302,13 @@ export class BackrunOverlayGraph {
    * gracefully to Rust joint-DFS (`enumerateWithOverlayAsync` / `enumerateWithOverlay`) on a
    * libuv worker thread with 0ms Node.js main-thread blocking.
    */
+  private getSlotSnapshot(): readonly (string | undefined)[] {
+    if (this.cachedSlotSnapshot === undefined) {
+      this.cachedSlotSnapshot = [...this.edgeIdBySlot];
+    }
+    return this.cachedSlotSnapshot;
+  }
+
   async enumerateWithPostVictimOverlayAsync(
     updates: readonly BackrunPostVictimEdgeQuote[],
     options: OverlayEnumerateOptions = {},
@@ -2271,7 +2318,7 @@ export class BackrunOverlayGraph {
     const tRust = performance.now();
     const startSession = this.session;
     const startRev = this.closureBaseRevision;
-    const slotSnapshot = [...this.edgeIdBySlot];
+    const slotSnapshot = this.getSlotSnapshot();
     const collected = this.createOverlayCycleCollector(prepared, slotSnapshot, startSession);
     if (
       prepared.mode === "closure" &&
@@ -2830,11 +2877,7 @@ export class BackrunOverlayGraph {
       let closureEligible =
         options.useFrozenClosure === true && overlayHubSet.size <= MAX_DYNAMIC_CLOSURE_HUBS;
       if (!closureEligible && options.useFrozenClosure === undefined) {
-        const mappedHubAddrs = new Set<string>();
-        for (const tid of this.collectClosureHubTokenIds()) {
-          const addr = this.tokenNames[tid];
-          if (addr) mappedHubAddrs.add(addr);
-        }
+        const mappedHubAddrs = this.getMappedClosureHubAddrs();
         if (mappedHubAddrs.size >= 2) {
           closureEligible = true;
           for (const tok of overlayHubSet) {

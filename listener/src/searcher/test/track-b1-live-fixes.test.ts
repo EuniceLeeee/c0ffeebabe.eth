@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
+import "../../adapters/index.js";
 import { RuntimeAmountProgram } from "../../adapters/runtime-amount-program.js";
 import { bytesToHex } from "../../shared/compiler/encoder.js";
 import { ADDR } from "../../shared/constants/addresses.js";
@@ -741,4 +742,135 @@ test("Track B1 Live Fix 4: background learner deduplicates by full calldata dige
     );
     assert.equal(BigInt(hitRes.outcomes[0]!.calls[0]!.returnData), slotIdx * 100n);
   }
+});
+
+test("Track B1 Live Fix 5: seedPrecompiledPlan guarantees byte-for-byte raw & ABI parity and dual-coinbase witnesses coexist across bombora/titan-eu streams", async (t) => {
+  const OWNER = addrN(0xf001);
+  const EXECUTOR = addrN(0xf002);
+  const BOMBORA = addrN(0xf0b0);
+  const TITAN = addrN(0xf0b1);
+  const TARGET_CB = addrN(0xf0c0);
+  const botvm = loadBotVmV4RuntimeCode(OWNER);
+
+  const prog1 = new RuntimeAmountProgram().directCall(
+    WETH,
+    "0xa9059cbb" + TARGET_CB.slice(2).padStart(64, "0") + E18.toString(16).padStart(64, "0"),
+  );
+  const prog2 = new RuntimeAmountProgram().directCall(
+    USDC,
+    "0xa9059cbb" + TARGET_CB.slice(2).padStart(64, "0") + E18.toString(16).padStart(64, "0"),
+  );
+  const makePlan = (amt: bigint) => ({
+    root: {
+      adapterId: "runtime-amount-flow",
+      target: EXECUTOR,
+      tokenIn: WETH,
+      tokenOut: WETH,
+      amount: amt,
+      params: {
+        legs: JSON.stringify([
+          { tokenIn: WETH, tokenOut: USDC, program: bytesToHex(prog1.bytes()) },
+          { tokenIn: USDC, tokenOut: WETH, program: bytesToHex(prog2.bytes()) },
+        ]),
+        quoteToleranceRawUnits: 0n,
+        minimumReturn: amt + 1n,
+      },
+      children: [],
+    },
+    netProfit: 0n,
+    profitToken: WETH,
+    flashAmount: amt,
+    templateName: "test:b1-fix5",
+  });
+
+  for (const preferRaw of [true, false]) {
+    const simRef = new EthSimulateV1Simulator("http://127.0.0.1:1", EXECUTOR, OWNER, botvm, preferRaw);
+    const simSeeded = new EthSimulateV1Simulator("http://127.0.0.1:1", EXECUTOR, OWNER, botvm, preferRaw);
+    const pRef = makePlan(2n * E18);
+    const expected = simRef.compileResolvedPlan(pRef);
+
+    // Tampered calldata MUST be rejected fail-closed.
+    const pBad = makePlan(2n * E18);
+    assert.equal(simSeeded.seedPrecompiledPlan(pBad, "0xdeadbeef0011"), false);
+
+    // Valid raw or ABI calldata MUST seed and match `compileResolvedPlan` byte-for-byte.
+    const pGood = makePlan(2n * E18);
+    assert.equal(simSeeded.seedPrecompiledPlan(pGood, expected.calldata), true);
+    const actual = simSeeded.compileResolvedPlan(pGood);
+    assert.equal(actual.calldata, expected.calldata);
+    assert.equal(actual.scriptHex, expected.scriptHex);
+    assert.deepEqual(Buffer.from(actual.scriptBytes), Buffer.from(expected.scriptBytes));
+  }
+
+  // Verify dual-stream COINBASE-reading PropAMM probes hit 100% across alternating bombora/titan-eu frames via N-API!
+  // Bytecode: COINBASE (0x41) PUSH0 MSTORE PUSH1 32 PUSH0 RETURN
+  const cbEchoCode = "0x415f5260205ff3";
+  const header: BlockScanObservedHeader = {
+    number: 26_680_090,
+    hash: "0x" + "99".repeat(32),
+    parentHash: "0x" + "98".repeat(32),
+    timestamp: 1_800_000_900,
+    baseFeePerGas: 1_000_000_000n,
+    gasLimit: 60_000_000n,
+    gasUsed: 15_000_000n,
+    transactionHashes: [],
+  };
+  const runner = new StateStreamLocalR2Runner({
+    mode: "on",
+    enableBackgroundLearner: false,
+    maxThreads: 3,
+  });
+  t.after(() => runner.close());
+  assert.equal(runner.isInProcess, true, "InProcessRevmEngine N-API addon must be active");
+
+  await runner.setBlock({
+    header,
+    feeRecipient: BOMBORA,
+    baseAccounts: [
+      { address: OWNER, balance: "0xde0b6b3a7640000", nonce: 1 },
+      { address: BOMBORA, balance: "0x0", nonce: 0, exists: true },
+      { address: TITAN, balance: "0x0", nonce: 0, exists: true },
+      { address: TARGET_CB, balance: "0x0", nonce: 1, code: cbEchoCode },
+    ],
+    baseStorage: [],
+    triggerPrewarm: false,
+  });
+
+  const runForBuilder = (feeRecipient: string) =>
+    runner.runEnvelopes({
+      header,
+      targetEnv: {
+        number: header.number + 1,
+        timestamp: header.timestamp + 12,
+        gasLimit: Number(header.gasLimit),
+        baseFeePerGas: Number(header.baseFeePerGas),
+        feeRecipient,
+      },
+      requiredCodeBundleIds: [],
+      envelopes: [
+        {
+          id: "prop-cb",
+          stateOverrides: [],
+          calls: [{ from: OWNER, to: TARGET_CB, data: "0x", gasLimit: 100_000 }],
+        },
+      ],
+    });
+
+  // Frame 1 (bombora) + Frame 2 (titan-eu): warm both variants.
+  const f1 = await runForBuilder(BOMBORA);
+  const f2 = await runForBuilder(TITAN);
+  assert.equal(f1.outcomes[0]!.ok, true);
+  assert.equal(f2.outcomes[0]!.ok, true);
+  const hitsAfterWarm = runner.stats().witnessHits ?? 0;
+
+  // Frame 3 (bombora) + Frame 4 (titan-eu): BOTH alternating frames MUST hit ProbeWitnessLru!
+  const f3 = await runForBuilder(BOMBORA);
+  const f4 = await runForBuilder(TITAN);
+  assert.ok(f3.outcomes[0]!.calls[0]!.returnData.toLowerCase().endsWith(BOMBORA.slice(2)));
+  assert.ok(f4.outcomes[0]!.calls[0]!.returnData.toLowerCase().endsWith(TITAN.slice(2)));
+  assert.equal(
+    (runner.stats().witnessHits ?? 0) - hitsAfterWarm,
+    2,
+    "alternating bombora and titan-eu COINBASE probes must both hit 2-variant ProbeWitnessLru without ping-pong eviction",
+  );
 });

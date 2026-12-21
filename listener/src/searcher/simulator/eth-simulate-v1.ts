@@ -1009,8 +1009,24 @@ export class EthSimulateV1Simulator {
   // This instance owns one executor, recorder policy and execution entry mode.
   // Cache only deterministic bytecode. Every request still constructs its own
   // overrides, simulation, receipt verification and source-bound quote.
-  private readonly probePrograms = new Map<string, { item: CompiledStartupBatchItem; bytes: number }>();
+  private readonly probePrograms = new Map<
+    string,
+    { item: CompiledStartupBatchItem; singleCalldataHex: string; bytes: number }
+  >();
   private probeProgramBytes = 0;
+  readonly #startupItemByInput = new WeakMap<
+    StartupPrefixInput,
+    { readonly item: CompiledStartupBatchItem; readonly singleCalldataHex: string }
+  >();
+  readonly #singleProbeCalldataByItem = new WeakMap<CompiledStartupBatchItem, string>();
+  private readonly parametricCycleItemCache = new Map<
+    string,
+    {
+      readonly template: BotVmV4ParametricTemplate;
+      readonly item: CompiledSolverParametricItem;
+      readonly singleProbeCalldataHex: string;
+    }
+  >();
   private readonly forbiddenRecorders: ReadonlySet<string>;
   private localR2Runner: StateStreamLocalR2Runner | undefined;
   readonly #compiledPlanCache = new WeakMap<
@@ -1054,6 +1070,75 @@ export class EthSimulateV1Simulator {
     return entry;
   }
 
+  /**
+   * Seeds `#compiledPlanCache` for a parametrically materialized `ResolvedPlan` whose exact
+   * `executeCalldataHex` was patched from a verified 2-point binary template compiled by this
+   * simulator, avoiding 18 redundant `compilePlan` invocations across coarse grids per frame.
+   * Re-encodes `scriptBytes` via `buildRawExecuteCalldata` / `buildExecuteCalldata` and verifies
+   * byte-for-byte identity with `executeCalldataHex` before admitting to `#compiledPlanCache`.
+   */
+  seedPrecompiledPlan(plan: ResolvedPlan, executeCalldataHex: string): boolean {
+    if (this.#compiledPlanCache.has(plan)) return true;
+    if (!HEX_DATA_RE.test(executeCalldataHex) || executeCalldataHex.length < 10) return false;
+    const calldataBytes = fastHexBytes(executeCalldataHex);
+    const lowerCalldata = executeCalldataHex.toLowerCase();
+
+    if (this.preferRawEntry && calldataBytes.length >= 4) {
+      const candidateScript = calldataBytes.slice(4);
+      if (canUseRawExecuteCalldata(candidateScript)) {
+        const expectedRaw = buildRawExecuteCalldata(candidateScript);
+        if (expectedRaw.toLowerCase() === lowerCalldata) {
+          this.#compiledPlanCache.set(
+            plan,
+            Object.freeze({
+              scriptBytes: candidateScript,
+              scriptHex: bytesToHex(candidateScript),
+              calldata: expectedRaw,
+            }),
+          );
+          return true;
+        }
+      }
+    }
+
+    // ABI-wrapped `execute(bytes)`: 4B selector + 32B offset (0x20) + 32B length + scriptBytes + pad.
+    if (calldataBytes.length >= 68) {
+      let offsetAndLenHighZero = calldataBytes[35] === 0x20;
+      for (let i = 4; i < 35 && offsetAndLenHighZero; i++) {
+        if (calldataBytes[i] !== 0) offsetAndLenHighZero = false;
+      }
+      for (let i = 36; i < 64 && offsetAndLenHighZero; i++) {
+        if (calldataBytes[i] !== 0) offsetAndLenHighZero = false;
+      }
+      if (offsetAndLenHighZero) {
+        const scriptLen =
+          ((calldataBytes[64]! << 24) >>> 0) +
+          (calldataBytes[65]! << 16) +
+          (calldataBytes[66]! << 8) +
+          calldataBytes[67]!;
+        if (68 + scriptLen <= calldataBytes.length) {
+          const scriptBytes = calldataBytes.slice(68, 68 + scriptLen);
+          const expectedAbi =
+            this.preferRawEntry && canUseRawExecuteCalldata(scriptBytes)
+              ? buildRawExecuteCalldata(scriptBytes)
+              : buildExecuteCalldata(scriptBytes);
+          if (expectedAbi.toLowerCase() === lowerCalldata) {
+            this.#compiledPlanCache.set(
+              plan,
+              Object.freeze({
+                scriptBytes,
+                scriptHex: bytesToHex(scriptBytes),
+                calldata: expectedAbi,
+              }),
+            );
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
   #compileResolvedPlanTracked(
     plan: ResolvedPlan,
     context: Pick<Context, "onSimulationTiming">,
@@ -1078,6 +1163,10 @@ export class EthSimulateV1Simulator {
   }
 
   private prepareStartupItem(input: StartupPrefixInput): CompiledStartupBatchItem | null {
+    const refHit = this.#startupItemByInput.get(input);
+    if (refHit !== undefined) {
+      return refHit.item;
+    }
     let key: string | undefined;
     const hops = input.maxInputPathHops;
     if ((hops === undefined || Number.isSafeInteger(hops)) && typeof input.amount === "bigint" &&
@@ -1089,6 +1178,7 @@ export class EthSimulateV1Simulator {
       if (hit) {
         this.probePrograms.delete(key);
         this.probePrograms.set(key, hit);
+        this.#startupItemByInput.set(input, { item: hit.item, singleCalldataHex: hit.singleCalldataHex });
         return hit.item;
       }
     }
@@ -1097,19 +1187,24 @@ export class EthSimulateV1Simulator {
       throw new Error("startup prefix observer collision");
     }
     const item = buildStartupBatchItem(compiled, this.preferRawEntry);
-    if (item && key && key.length <= 16_384) {
-      // Bound both entry count and retained payload (including the encoded key,
-      // compiled legs, script hex, binary script and calldata).
-      const bytes = 2 * (key.length + compiled.scriptHex.length) + compiled.scriptBytes.byteLength +
-        item.executeCalldata.byteLength + 1024;
-      while (this.probePrograms.size >= 4096 || this.probeProgramBytes + bytes > 64 * 1024 * 1024) {
-        const oldest = this.probePrograms.keys().next();
-        if (oldest.done) return item;
-        this.probeProgramBytes -= this.probePrograms.get(oldest.value)!.bytes;
-        this.probePrograms.delete(oldest.value);
+    if (item) {
+      const singleCalldataHex = encodeStartupBatchCalldata([item], STARTUP_BATCH_ITEM_GAS_CAP);
+      this.#singleProbeCalldataByItem.set(item, singleCalldataHex);
+      this.#startupItemByInput.set(input, { item, singleCalldataHex });
+      if (key && key.length <= 16_384) {
+        // Bound both entry count and retained payload (including the encoded key,
+        // compiled legs, script hex, binary script and calldata).
+        const bytes = 2 * (key.length + compiled.scriptHex.length + singleCalldataHex.length) +
+          compiled.scriptBytes.byteLength + item.executeCalldata.byteLength + 1024;
+        while (this.probePrograms.size >= 4096 || this.probeProgramBytes + bytes > 64 * 1024 * 1024) {
+          const oldest = this.probePrograms.keys().next();
+          if (oldest.done) return item;
+          this.probeProgramBytes -= this.probePrograms.get(oldest.value)!.bytes;
+          this.probePrograms.delete(oldest.value);
+        }
+        this.probePrograms.set(key, { item, singleCalldataHex, bytes });
+        this.probeProgramBytes += bytes;
       }
-      this.probePrograms.set(key, { item, bytes });
-      this.probeProgramBytes += bytes;
     }
     return item;
   }
@@ -1533,6 +1628,7 @@ export class EthSimulateV1Simulator {
       >;
       readonly template?: BotVmV4ParametricTemplate;
       readonly item?: CompiledSolverParametricItem;
+      readonly singleProbeCalldataHex?: string;
     }
 
     const preparedCycles: PreparedCycle[] = [];
@@ -1568,34 +1664,60 @@ export class EthSimulateV1Simulator {
 
       let template: BotVmV4ParametricTemplate | undefined;
       let item: CompiledSolverParametricItem | undefined;
+      let singleProbeCalldataHex: string | undefined;
       if (allV4Dynamic && sortedAmounts.length >= 2) {
         const tmplStart = performance.now();
-        const extracted = extractBotVmV4ParametricTemplate({
-          maxAmountIn: req.maxAmountIn,
-          compileAmountToCalldata: (amt) => {
-            const hit = coarseByAmount.get(amt);
-            if (hit) return hit.calldata;
-            const mat = req.materializePlanAtAmount(amt);
-            if (!mat) return null;
-            return compilePlanEntry(mat.plan).calldata;
-          },
-          verifiedTrials: sortedAmounts.map((amt) => ({
-            amountIn: amt,
-            calldataHex: coarseByAmount.get(amt)!.calldata,
-          })),
-        });
-        if (extracted) {
-          const built = buildSolverParametricItem({
-            profitToken: req.profitToken,
+        const fineCount = req.fineCount ?? 4;
+        const tmplCacheKey = `${req.profitToken.toLowerCase()}|${req.maxAmountIn?.toString(16) ?? ""}|${fineCount}|${sortedAmounts.map((a) => `${a.toString(16)}:${coarseByAmount.get(a)!.calldata.toLowerCase()}`).join(",")}`;
+        const cachedTmpl = this.parametricCycleItemCache.get(tmplCacheKey);
+        if (cachedTmpl !== undefined) {
+          this.parametricCycleItemCache.delete(tmplCacheKey);
+          this.parametricCycleItemCache.set(tmplCacheKey, cachedTmpl);
+          template = cachedTmpl.template;
+          item = cachedTmpl.item;
+          singleProbeCalldataHex = cachedTmpl.singleProbeCalldataHex;
+        } else {
+          const extracted = extractBotVmV4ParametricTemplate({
             maxAmountIn: req.maxAmountIn,
-            patchOffsets16: extracted.patchOffsets16,
-            coarseAmounts: sortedAmounts,
-            fineCount: req.fineCount ?? 4,
-            templateCalldataHex: bytesToHex(extracted.templateCalldata),
+            compileAmountToCalldata: (amt) => {
+              const hit = coarseByAmount.get(amt);
+              if (hit) return hit.calldata;
+              const mat = req.materializePlanAtAmount(amt);
+              if (!mat) return null;
+              return compilePlanEntry(mat.plan).calldata;
+            },
+            verifiedTrials: sortedAmounts.map((amt) => ({
+              amountIn: amt,
+              calldataHex: coarseByAmount.get(amt)!.calldata,
+            })),
           });
-          if (built) {
-            template = extracted;
-            item = built;
+          if (extracted) {
+            const built = buildSolverParametricItem({
+              profitToken: req.profitToken,
+              maxAmountIn: req.maxAmountIn,
+              patchOffsets16: extracted.patchOffsets16,
+              coarseAmounts: sortedAmounts,
+              fineCount,
+              templateCalldataHex: bytesToHex(extracted.templateCalldata),
+            });
+            if (built) {
+              template = extracted;
+              item = built;
+              singleProbeCalldataHex = encodeSolverParametricBatchCalldata(
+                [built],
+                SOLVER_BATCH_ITEM_GAS_CAP,
+              );
+              while (this.parametricCycleItemCache.size >= 256) {
+                const oldest = this.parametricCycleItemCache.keys().next();
+                if (oldest.done) break;
+                this.parametricCycleItemCache.delete(oldest.value);
+              }
+              this.parametricCycleItemCache.set(tmplCacheKey, {
+                template: extracted,
+                item: built,
+                singleProbeCalldataHex,
+              });
+            }
           }
         }
         metricTemplateMs += performance.now() - tmplStart;
@@ -1609,6 +1731,7 @@ export class EthSimulateV1Simulator {
         coarseByAmount,
         ...(template ? { template } : {}),
         ...(item ? { item } : {}),
+        ...(singleProbeCalldataHex ? { singleProbeCalldataHex } : {}),
       });
       if (item && template) batchQueue.push(rIdx);
       else upfrontFallbackQueue.push(rIdx);
@@ -1957,7 +2080,9 @@ export class EthSimulateV1Simulator {
               {
                 from: this.owner,
                 to: this.owner,
-                data: encodeSolverParametricBatchCalldata([prep.item!], SOLVER_BATCH_ITEM_GAS_CAP),
+                data:
+                  prep.singleProbeCalldataHex ??
+                  encodeSolverParametricBatchCalldata([prep.item!], SOLVER_BATCH_ITEM_GAS_CAP),
                 value: "0x0",
                 gasLimit: Number(TX_GAS),
                 gasPrice: localR3aTargetEnv!.baseFeePerGas,
@@ -4347,7 +4472,9 @@ export class EthSimulateV1Simulator {
             {
               from: this.owner,
               to: this.owner,
-              data: encodeStartupBatchCalldata([item], STARTUP_BATCH_ITEM_GAS_CAP),
+              data:
+                this.#singleProbeCalldataByItem.get(item) ??
+                encodeStartupBatchCalldata([item], STARTUP_BATCH_ITEM_GAS_CAP),
               value: "0x0",
               gasLimit: Number(startupPerCallGas),
               gasPrice: callGasPrice,

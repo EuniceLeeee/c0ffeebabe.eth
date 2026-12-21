@@ -465,6 +465,7 @@ struct ResolvedOverride {
 
 struct OverlayStreamDb {
     base: Arc<StreamBaseCache>,
+    parent: Option<Arc<OverlayStreamDb>>,
     overrides: HashMap<Address, ResolvedOverride>,
     override_codes: HashMap<B256, Bytecode>,
 }
@@ -472,6 +473,30 @@ struct OverlayStreamDb {
 impl OverlayStreamDb {
     fn new(
         base: Arc<StreamBaseCache>,
+        overrides: &[ParsedOverride],
+    ) -> std::result::Result<Self, StreamDbError> {
+        Self::build(base, None, overrides)
+    }
+
+    fn new_child(
+        parent: Arc<OverlayStreamDb>,
+        local_overrides: &[ParsedOverride],
+    ) -> std::result::Result<Self, StreamDbError> {
+        if local_overrides.is_empty() {
+            return Ok(Self {
+                base: Arc::clone(&parent.base),
+                parent: Some(parent),
+                overrides: HashMap::new(),
+                override_codes: HashMap::new(),
+            });
+        }
+        let base = Arc::clone(&parent.base);
+        Self::build(base, Some(parent), local_overrides)
+    }
+
+    fn build(
+        base: Arc<StreamBaseCache>,
+        parent: Option<Arc<OverlayStreamDb>>,
         overrides: &[ParsedOverride],
     ) -> std::result::Result<Self, StreamDbError> {
         let mut resolved_map: HashMap<Address, ResolvedOverride> =
@@ -500,11 +525,15 @@ impl OverlayStreamDb {
                 ov.balance.is_none() || ov.nonce.is_none() || ov.code.is_none();
             let mut info = if needs_base_account {
                 // Strictly fail closed on missing base account even when `ov.code` is set.
-                base.accounts
-                    .get(&ov.address)
-                    .cloned()
-                    .ok_or(StreamDbError::AccountMiss(ov.address))?
-                    .unwrap_or_default()
+                if let Some(p) = &parent {
+                    p.basic_ref(ov.address)?.unwrap_or_default()
+                } else {
+                    base.accounts
+                        .get(&ov.address)
+                        .cloned()
+                        .ok_or(StreamDbError::AccountMiss(ov.address))?
+                        .unwrap_or_default()
+                }
             } else {
                 AccountInfo::default()
             };
@@ -527,6 +556,7 @@ impl OverlayStreamDb {
 
         Ok(Self {
             base,
+            parent,
             overrides: resolved_map,
             override_codes,
         })
@@ -539,6 +569,9 @@ impl DatabaseRef for OverlayStreamDb {
     fn basic_ref(&self, address: Address) -> std::result::Result<Option<AccountInfo>, Self::Error> {
         if let Some(ov) = self.overrides.get(&address) {
             return Ok(Some(ov.info.clone()));
+        }
+        if let Some(p) = &self.parent {
+            return p.basic_ref(address);
         }
         self.base
             .accounts
@@ -554,6 +587,9 @@ impl DatabaseRef for OverlayStreamDb {
         if let Some(bc) = self.override_codes.get(&code_hash) {
             return Ok(bc.clone());
         }
+        if let Some(p) = &self.parent {
+            return p.code_by_hash_ref(code_hash);
+        }
         self.base
             .codes_by_hash
             .get(&code_hash)
@@ -567,6 +603,9 @@ impl DatabaseRef for OverlayStreamDb {
                 return Ok(val);
             }
         }
+        if let Some(p) = &self.parent {
+            return p.storage_ref(address, index);
+        }
         self.base
             .storage
             .get(&(address, index))
@@ -575,6 +614,9 @@ impl DatabaseRef for OverlayStreamDb {
     }
 
     fn block_hash_ref(&self, number: u64) -> std::result::Result<B256, Self::Error> {
+        if let Some(p) = &self.parent {
+            return p.block_hash_ref(number);
+        }
         self.base
             .block_hashes
             .get(&number)
@@ -861,11 +903,15 @@ impl ProbeWitnessEntry {
     }
 }
 
+/// Up to 2 witness variants per `(parentHash, probeCallsHash)` so `bombora` and `titan-eu`
+/// `COINBASE`-gated exclusive PropAMM witnesses coexist without ping-pong eviction.
+const MAX_WITNESS_VARIANTS_PER_KEY: usize = 2;
+
 struct ProbeWitnessLru {
     max_entries: usize,
     seq: u64,
     parent_hash: Option<B256>,
-    map: HashMap<WitnessKey, (u64, ProbeWitnessEntry)>,
+    map: HashMap<WitnessKey, (u64, Vec<ProbeWitnessEntry>)>,
     order: BTreeMap<u64, WitnessKey>,
     witness_hits: u64,
     witness_misses: u64,
@@ -911,36 +957,46 @@ impl ProbeWitnessLru {
             self.witness_misses += 1;
             return None;
         }
-        let check = match self.map.get(key) {
+        let mut saw_env_mismatch = false;
+        let matched = match self.map.get(key) {
             None => {
                 self.witness_misses += 1;
                 return None;
             }
-            Some((_, entry)) => entry.verify(overlay, block_env, profile, calls),
-        };
-        match check {
-            WitnessCheckResult::Hit => {
-                let new_seq = self.next_seq();
-                if let Some((old_seq, entry)) = self.map.get_mut(key) {
-                    self.order.remove(old_seq);
-                    *old_seq = new_seq;
-                    self.order.insert(new_seq, key.clone());
-                    self.witness_hits += 1;
-                    return Some(entry.outcome.clone());
+            Some((_, variants)) => {
+                let mut hit: Option<StreamEnvelopeOutcome> = None;
+                for entry in variants {
+                    match entry.verify(overlay, block_env, profile, calls) {
+                        WitnessCheckResult::Hit => {
+                            hit = Some(entry.outcome.clone());
+                            break;
+                        }
+                        WitnessCheckResult::EnvMismatch => {
+                            saw_env_mismatch = true;
+                        }
+                        WitnessCheckResult::StateMismatch => {}
+                    }
                 }
-                self.witness_misses += 1;
-                None
+                hit
             }
-            WitnessCheckResult::EnvMismatch => {
-                self.env_mismatches += 1;
-                self.witness_misses += 1;
-                None
+        };
+        if let Some(outcome) = matched {
+            let new_seq = self.next_seq();
+            if let Some((old_seq, _)) = self.map.get_mut(key) {
+                self.order.remove(old_seq);
+                *old_seq = new_seq;
+                self.order.insert(new_seq, key.clone());
+                self.witness_hits += 1;
+                return Some(outcome);
             }
-            WitnessCheckResult::StateMismatch => {
-                self.witness_misses += 1;
-                None
-            }
+            self.witness_misses += 1;
+            return None;
         }
+        if saw_env_mismatch {
+            self.env_mismatches += 1;
+        }
+        self.witness_misses += 1;
+        None
     }
 
     fn insert(&mut self, key: WitnessKey, entry: ProbeWitnessEntry) {
@@ -952,10 +1008,26 @@ impl ProbeWitnessLru {
             return;
         }
         let new_seq = self.next_seq();
-        if let Some((old_seq, slot)) = self.map.get_mut(&key) {
+        if let Some((old_seq, variants)) = self.map.get_mut(&key) {
             self.order.remove(old_seq);
             *old_seq = new_seq;
-            *slot = entry;
+            let is_pure = (entry.env_mask & ENV_BIT_COINBASE) == 0
+                && variants.iter().all(|v| (v.env_mask & ENV_BIT_COINBASE) == 0);
+            if is_pure {
+                variants.clear();
+                variants.push(entry);
+            } else if let Some(pos) = variants
+                .iter()
+                .position(|v| v.env_values.beneficiary == entry.env_values.beneficiary)
+            {
+                variants.remove(pos);
+                variants.insert(0, entry);
+            } else {
+                if variants.len() >= MAX_WITNESS_VARIANTS_PER_KEY {
+                    variants.pop();
+                }
+                variants.insert(0, entry);
+            }
             self.order.insert(new_seq, key);
             return;
         }
@@ -969,7 +1041,7 @@ impl ProbeWitnessLru {
             }
         }
         self.order.insert(new_seq, key.clone());
-        self.map.insert(key, (new_seq, entry));
+        self.map.insert(key, (new_seq, vec![entry]));
     }
 
     fn stats_snapshot(&self) -> WitnessStatsResponse {
@@ -1683,7 +1755,7 @@ fn parse_envelopes(
     code_bundles: &HashMap<String, (B256, Bytecode)>,
     default_base_fee: u64,
     skip_witness: bool,
-) -> Result<(Vec<ParsedEnvelope>, Vec<String>)> {
+) -> Result<(Vec<ParsedOverride>, Vec<ParsedEnvelope>, Vec<String>)> {
     let mut missing_bundles: HashSet<String> = HashSet::new();
     let shared_parsed =
         parse_overrides(shared_raw_overrides, code_bundles, &mut missing_bundles)?;
@@ -1691,7 +1763,6 @@ fn parse_envelopes(
 
     for (idx, env) in envelopes.iter().enumerate() {
         let local_overrides = parse_overrides(&env.state_overrides, code_bundles, &mut missing_bundles)?;
-        let overrides = merge_shared_and_local_overrides(&shared_parsed, &local_overrides);
         let mut calls = Vec::with_capacity(env.calls.len());
         for call in &env.calls {
             let value = match call.value.as_deref() {
@@ -1715,14 +1786,31 @@ fn parse_envelopes(
         parsed.push(ParsedEnvelope {
             id: env.id.clone().unwrap_or_else(|| format!("env-{idx}")),
             probe_calls_hash,
-            overrides,
+            overrides: local_overrides,
             calls,
         });
     }
 
     let mut missing: Vec<String> = missing_bundles.into_iter().collect();
     missing.sort();
-    Ok((parsed, missing))
+    Ok((shared_parsed, parsed, missing))
+}
+
+#[inline]
+fn build_envelope_overlay(
+    base: &Arc<StreamBaseCache>,
+    shared_overlay: Option<&Arc<OverlayStreamDb>>,
+    shared_fallback: &[ParsedOverride],
+    local_overrides: &[ParsedOverride],
+) -> std::result::Result<OverlayStreamDb, StreamDbError> {
+    if let Some(shared_ov) = shared_overlay {
+        return OverlayStreamDb::new_child(Arc::clone(shared_ov), local_overrides);
+    }
+    if !shared_fallback.is_empty() {
+        let merged = merge_shared_and_local_overrides(shared_fallback, local_overrides);
+        return OverlayStreamDb::new(Arc::clone(base), &merged);
+    }
+    OverlayStreamDb::new(Arc::clone(base), local_overrides)
 }
 
 #[inline]
@@ -1740,6 +1828,8 @@ fn tx_intrinsic_gas(data: &[u8]) -> u64 {
 
 fn run_envelope_with_witness(
     base: &Arc<StreamBaseCache>,
+    shared_overlay: Option<&Arc<OverlayStreamDb>>,
+    shared_fallback: &[ParsedOverride],
     witness_cache: &Arc<Mutex<ProbeWitnessLru>>,
     parent_hash: B256,
     chain_id: u64,
@@ -1765,9 +1855,10 @@ fn run_envelope_with_witness(
         );
     }
 
-    let overlay = match OverlayStreamDb::new(Arc::clone(base), &env.overrides) {
-        Ok(ov) => ov,
-        Err(miss) => {
+    let overlay =
+        match build_envelope_overlay(base, shared_overlay, shared_fallback, &env.overrides) {
+            Ok(ov) => ov,
+            Err(miss) => {
             return (
                 StreamEnvelopeOutcome {
                     id: env.id.clone(),
@@ -2012,6 +2103,8 @@ fn run_envelope_with_witness(
 /// `CacheDB<OverlayStreamDb>` and reporting `pre_refund_inner_gas_used` alongside `gas_used`.
 fn run_envelope_direct(
     base: &Arc<StreamBaseCache>,
+    shared_overlay: Option<&Arc<OverlayStreamDb>>,
+    shared_fallback: &[ParsedOverride],
     chain_id: u64,
     block_env: &BlockEnv,
     profile: MainnetProfile,
@@ -2032,9 +2125,10 @@ fn run_envelope_direct(
         };
     }
 
-    let overlay = match OverlayStreamDb::new(Arc::clone(base), &env.overrides) {
-        Ok(ov) => ov,
-        Err(miss) => {
+    let overlay =
+        match build_envelope_overlay(base, shared_overlay, shared_fallback, &env.overrides) {
+            Ok(ov) => ov,
+            Err(miss) => {
             return StreamEnvelopeOutcome {
                 id: env.id.clone(),
                 ok: false,
@@ -2524,7 +2618,7 @@ impl EngineCore {
         let (block_env, profile) = build_stream_block_env(&req.target_env)?;
 
         // Acquire brief read lock to grab immutable snapshot + parse envelopes against code bundles.
-        let (snapshot, active_ok, parsed_envelopes, missing_required) = {
+        let (snapshot, active_ok, shared_parsed, parsed_envelopes, missing_required) = {
             let guard = self
                 .state
                 .read()
@@ -2567,7 +2661,7 @@ impl EngineCore {
                 .map(|id| id.trim().to_ascii_lowercase())
                 .filter(|id| !guard.code_bundles.contains_key(id.as_str()))
                 .collect();
-            let (parsed, mut missing_inline) = parse_envelopes(
+            let (shared_ovs, parsed, mut missing_inline) = parse_envelopes(
                 req.chain_id,
                 &req.shared_state_overrides,
                 &req.envelopes,
@@ -2578,7 +2672,7 @@ impl EngineCore {
             missing_required.append(&mut missing_inline);
             missing_required.sort();
             missing_required.dedup();
-            (snap, true, parsed, missing_required)
+            (snap, true, shared_ovs, parsed, missing_required)
         };
         let _ = active_ok;
 
@@ -2612,6 +2706,19 @@ impl EngineCore {
             .unwrap_or(self.max_threads)
             .clamp(1, self.max_threads);
 
+        let shared_overlay_opt: Option<Arc<OverlayStreamDb>> = if shared_parsed.is_empty() {
+            None
+        } else {
+            OverlayStreamDb::new(Arc::clone(&snapshot), &shared_parsed)
+                .ok()
+                .map(Arc::new)
+        };
+        let shared_fallback_arc = Arc::new(if shared_overlay_opt.is_some() {
+            Vec::new()
+        } else {
+            shared_parsed
+        });
+
         let parsed_arc = Arc::new(parsed_envelopes);
         let snap_arc = snapshot;
         let benv_arc = Arc::new(block_env);
@@ -2625,7 +2732,16 @@ impl EngineCore {
                 workers,
                 Arc::new(move |idx| {
                     let env = &parsed_arc[idx];
-                    run_envelope_direct(&snap_arc, chain_id, &benv_arc, profile, env, deadline)
+                    run_envelope_direct(
+                        &snap_arc,
+                        shared_overlay_opt.as_ref(),
+                        &shared_fallback_arc,
+                        chain_id,
+                        &benv_arc,
+                        profile,
+                        env,
+                        deadline,
+                    )
                 }),
             )
         } else {
@@ -2637,6 +2753,8 @@ impl EngineCore {
                     let env = &parsed_arc[idx];
                     run_envelope_with_witness(
                         &snap_arc,
+                        shared_overlay_opt.as_ref(),
+                        &shared_fallback_arc,
                         &witness_arc,
                         parent_hash,
                         chain_id,
@@ -3285,6 +3403,11 @@ impl InProcessRevmEngine {
     }
 
     #[napi]
+    pub fn execute_envelopes(&self, payload_json: String) -> Result<String> {
+        self.core.execute_envelopes(&payload_json)
+    }
+
+    #[napi]
     pub fn execute_envelopes_async(&self, payload_json: String) -> AsyncTask<ExecuteEnvelopesTask> {
         AsyncTask::new(ExecuteEnvelopesTask {
             core: Arc::clone(&self.core),
@@ -3614,6 +3737,129 @@ mod tests {
         assert_eq!(r2["witnessMisses"], 1);
         let stats = parse_stats(&eng);
         assert_eq!(stats["envMismatches"], 1);
+    }
+
+    #[test]
+    fn witness_dual_coinbase_variants_coexist_without_ping_pong_thrashing() {
+        let eng = InProcessRevmEngine::new(Some(3), Some(1024));
+        // TARGET reads COINBASE (0x41) XOR SLOAD(0) so it depends on BOTH coinbase AND storage slot 0!
+        // Bytecode: COINBASE PUSH0 SLOAD XOR PUSH0 MSTORE PUSH1 32 PUSH0 RETURN
+        let cb_and_slot_code = "0x415f54185f5260205ff3";
+        // OTHER reads SLOAD(0) (does NOT read COINBASE).
+        let pure_code = "0x5f545f5260205ff3";
+
+        eng.apply_base_block(
+            json!({
+                "chainId": 1,
+                "parentHash": PARENT_A,
+                "targetEnv": base_env_json(COINBASE_BOMBORA),
+                "baseAccounts": [
+                    { "address": OWNER, "balance": "0x21e19e0c9bab2400000", "nonce": 1 },
+                    { "address": COINBASE_BOMBORA, "balance": "0x0", "nonce": 0, "exists": true },
+                    { "address": COINBASE_TITAN, "balance": "0x0", "nonce": 0, "exists": true },
+                    { "address": TARGET, "balance": "0x0", "nonce": 1, "code": cb_and_slot_code },
+                    { "address": OTHER, "balance": "0x0", "nonce": 1, "code": pure_code }
+                ],
+                "baseStorage": [
+                    { "address": TARGET, "slot": slot_hex(0), "value": slot_hex(0) },
+                    { "address": OTHER, "slot": slot_hex(0), "value": slot_hex(77) }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let env_cb = json!({ "id": "cb", "stateOverrides": [], "calls": [{ "from": OWNER, "to": TARGET, "data": "0x", "gasLimit": 100_000 }] });
+        let env_pure = json!({ "id": "pure", "stateOverrides": [], "calls": [{ "from": OWNER, "to": OTHER, "data": "0x", "gasLimit": 100_000 }] });
+
+        // Frame 1 (bombora): warms bombora variant + pure probe.
+        let r1 = run_r2_sync(
+            &eng,
+            json!({
+                "parentHash": PARENT_A,
+                "targetEnv": base_env_json(COINBASE_BOMBORA),
+                "sharedStateOverrides": [{ "address": OTHER, "stateDiff": [[slot_hex(0), slot_hex(77)]] }],
+                "envelopes": [env_cb.clone(), env_pure.clone()]
+            }),
+        );
+        assert_eq!(r1["witnessHits"], 0);
+
+        // Frame 2 (titan-eu): warms titan-eu variant without evicting bombora variant!
+        let r2 = run_r2_sync(
+            &eng,
+            json!({
+                "parentHash": PARENT_A,
+                "targetEnv": base_env_json(COINBASE_TITAN),
+                "sharedStateOverrides": [{ "address": OTHER, "stateDiff": [[slot_hex(0), slot_hex(77)]] }],
+                "envelopes": [env_cb.clone(), env_pure.clone()]
+            }),
+        );
+        assert_eq!(r2["witnessHits"], 1);
+        assert_eq!(r2["witnessMisses"], 1);
+
+        // Frame 3 (bombora again): BOTH cb AND pure MUST HIT (0 ping-pong thrashing)!
+        let r3 = serde_json::from_str::<Value>(
+            &eng.execute_envelopes(
+                json!({
+                    "parentHash": PARENT_A,
+                    "targetEnv": base_env_json(COINBASE_BOMBORA),
+                    "sharedStateOverrides": [{ "address": OTHER, "stateDiff": [[slot_hex(0), slot_hex(77)]] }],
+                    "envelopes": [env_cb.clone(), env_pure.clone()]
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r3["witnessHits"], 2);
+        assert_eq!(r3["witnessMisses"], 0);
+        assert!(r3["outcomes"][0]["calls"][0]["returnData"]
+            .as_str()
+            .unwrap()
+            .ends_with(&COINBASE_BOMBORA[2..]));
+
+        // Frame 4 (titan-eu again): BOTH cb AND pure MUST HIT!
+        let r4 = run_r2_sync(
+            &eng,
+            json!({
+                "parentHash": PARENT_A,
+                "targetEnv": base_env_json(COINBASE_TITAN),
+                "sharedStateOverrides": [{ "address": OTHER, "stateDiff": [[slot_hex(0), slot_hex(77)]] }],
+                "envelopes": [env_cb.clone(), env_pure.clone()]
+            }),
+        );
+        assert_eq!(r4["witnessHits"], 2);
+        assert_eq!(r4["witnessMisses"], 0);
+        assert!(r4["outcomes"][0]["calls"][0]["returnData"]
+            .as_str()
+            .unwrap()
+            .ends_with(&COINBASE_TITAN[2..]));
+
+        // Frame 5 (bombora with TARGET slot 0 changed to 1): MUST invalidate bombora variant cleanly,
+        // and Frame 6 (titan-eu with TARGET slot 0 changed to 1) MUST also invalidate titan variant!
+        let r5 = run_r2_sync(
+            &eng,
+            json!({
+                "parentHash": PARENT_A,
+                "targetEnv": base_env_json(COINBASE_BOMBORA),
+                "sharedStateOverrides": [{ "address": TARGET, "stateDiff": [[slot_hex(0), slot_hex(1)]] }],
+                "envelopes": [env_cb.clone(), env_pure.clone()]
+            }),
+        );
+        assert_eq!(r5["witnessHits"], 1); // pure still hits, cb invalidates
+        assert_eq!(r5["witnessMisses"], 1);
+
+        let r6 = run_r2_sync(
+            &eng,
+            json!({
+                "parentHash": PARENT_A,
+                "targetEnv": base_env_json(COINBASE_TITAN),
+                "sharedStateOverrides": [{ "address": TARGET, "stateDiff": [[slot_hex(0), slot_hex(1)]] }],
+                "envelopes": [env_cb, env_pure]
+            }),
+        );
+        assert_eq!(r6["witnessHits"], 1); // pure still hits, titan cb also invalidates on slot 0 change!
+        assert_eq!(r6["witnessMisses"], 1);
     }
 
     #[test]

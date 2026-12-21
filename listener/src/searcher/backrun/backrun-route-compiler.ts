@@ -581,6 +581,8 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
   private parametricTemplateBlockHash = "";
   private readonly parametricTemplateCache = new Map<string, ParametricTemplateCacheEntry>();
   private readonly pendingTemplateProbes = new Map<string, PendingTemplateProbe>();
+  private startupPrefixBlockKey = "";
+  private readonly startupPrefixInputCache = new Map<string, StartupPrefixInput>();
   private compileErrorWarnCount = 0;
 
   constructor(private readonly opts: BackrunRouteCompilerOptions) {
@@ -609,6 +611,8 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
     this.parametricTemplateCache.clear();
     this.pendingTemplateProbes.clear();
     this.parametricTemplateBlockHash = "";
+    this.startupPrefixInputCache.clear();
+    this.startupPrefixBlockKey = "";
   }
 
   private ensureParametricCacheBlock(sourceBlockHash: string): string {
@@ -1053,6 +1057,45 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
     const shadow = this.opts.graph.getEdge(edgeId);
     if (!shadow) return null;
 
+    const hasPublicQuote = Boolean(this.opts.graph.getPublicQuote(edgeId));
+    const blockKey = `${this.opts.graph.currentSourceBlockHash}:${this.opts.graph.currentSourceGeneration}`;
+    if (this.startupPrefixBlockKey !== blockKey) {
+      this.startupPrefixInputCache.clear();
+      this.startupPrefixBlockKey = blockKey;
+    }
+    if (!hasPublicQuote) {
+      const baseVariant = this.opts.graph.getQuote(edgeId)?.variantId ?? "";
+      const mKey = `${edgeId}\u001f${baseVariant}`;
+      const hit = this.startupPrefixInputCache.get(mKey);
+      if (hit !== undefined) return hit;
+
+      const targetLeg = this.compileLeg(edgeId);
+      if (!targetLeg) return null;
+
+      const prefixEdgeIds = this.findWethPrefix(shadow.tokenIn, shadow.instanceKey);
+      if (prefixEdgeIds === null) return null;
+
+      let prefixHasPublicQuote = false;
+      const legs: StartupPrefixLeg[] = [];
+      for (const pid of prefixEdgeIds) {
+        if (this.opts.graph.getPublicQuote(pid)) prefixHasPublicQuote = true;
+        const pLeg = this.compileLeg(pid);
+        if (!pLeg) return null;
+        legs.push({ tokenIn: pLeg.tokenIn, tokenOut: pLeg.tokenOut, program: pLeg.program });
+      }
+      legs.push({ tokenIn: targetLeg.tokenIn, tokenOut: targetLeg.tokenOut, program: targetLeg.program });
+
+      const built: StartupPrefixInput = Object.freeze({
+        amount: this.quoteProbeWeth,
+        legs: Object.freeze(legs),
+      });
+      if (!prefixHasPublicQuote) {
+        if (this.startupPrefixInputCache.size >= 8192) this.startupPrefixInputCache.clear();
+        this.startupPrefixInputCache.set(mKey, built);
+      }
+      return built;
+    }
+
     const targetLeg = this.compileLeg(edgeId);
     if (!targetLeg) return null;
 
@@ -1274,14 +1317,18 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
     return this.resolveCycleFlashRotations(edgeIds, 1)[0] ?? null;
   }
 
-  private compilePlanCalldata(plan: ResolvedPlan): string {
-    if (
+  private canDelegateCompileToSimulator(): boolean {
+    return Boolean(
       this.simulator &&
-      this.simulator.v4DynamicEnabled === this.v4DynamicSupported &&
-      this.simulator.preferRawEntryEnabled === this.preferRawEntry &&
-      this.simulator.executor.toLowerCase() === this.executorAddress.toLowerCase()
-    ) {
-      return this.simulator.compileResolvedPlan(plan).calldata;
+        this.simulator.v4DynamicEnabled === this.v4DynamicSupported &&
+        this.simulator.preferRawEntryEnabled === this.preferRawEntry &&
+        this.simulator.executor.toLowerCase() === this.executorAddress.toLowerCase(),
+    );
+  }
+
+  private compilePlanCalldata(plan: ResolvedPlan): string {
+    if (this.canDelegateCompileToSimulator()) {
+      return this.simulator!.compileResolvedPlan(plan).calldata;
     }
     const scriptBytes = compilePlan(plan.root, this.executorAddress, {
       executorRuntimeCode: this.executorRuntimeCode,
@@ -1886,12 +1933,19 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
       }
     };
 
+    const canSeedSimulatorCache =
+      this.canDelegateCompileToSimulator() &&
+      typeof this.simulator!.seedPrecompiledPlan === "function";
+
     const materializeOrDirect = (
       cand: BatchCandidate,
       entry: ParametricTemplateEntry,
     ): void => {
       if (cand.amountIn <= entry.maxValidAmount && cand.amountIn + 1n <= MAX_UINT256) {
         const { executeCalldataHex, plan } = this.materializeFromParametricTemplate(entry, cand.amountIn);
+        if (canSeedSimulatorCache) {
+          this.simulator!.seedPrecompiledPlan(plan, executeCalldataHex);
+        }
         resultsByIndex.set(cand.index, makeResultItem(cand, executeCalldataHex, plan));
       } else {
         compileCandidateDirect(cand);

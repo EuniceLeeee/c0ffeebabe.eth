@@ -44,10 +44,11 @@ const DEFAULT_MAX_HOT_ACCOUNTS = 1_024;
 const DEFAULT_MAX_HOT_SLOTS = 4_096;
 const DEFAULT_R3A_MAX_HOT_ACCOUNTS = 2_048;
 const DEFAULT_R3A_MAX_HOT_SLOTS = 12_288;
-const PREWARM_RPC_CHUNK = 128;
-const PREWARM_STORAGE_RPC_CHUNK = 256;
-const PREWARM_YIELD_MAX_MS = 60;
-const PREWARM_YIELD_STEP_MS = 10;
+const PREWARM_RPC_CHUNK = 200;
+const PREWARM_STORAGE_RPC_CHUNK = 500;
+const PREWARM_WAVE_CONCURRENCY = 4;
+const PREWARM_YIELD_MAX_MS = 30;
+const PREWARM_YIELD_STEP_MS = 5;
 const PREWARM_BUSY_WAIT_MAX_MS = 80;
 const PREWARM_BUSY_WAIT_STEP_MS = 4;
 const HEX_QUANTITY_RE = /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]*|0+[0-9a-fA-F]*)$/;
@@ -380,6 +381,7 @@ export interface NativeInProcessRevmEngine {
   registerCodeBundle(bundleId: string, codeHex: string): boolean;
   applyBaseBlock(payloadJson: string): string;
   mergeLearnedPatch(payloadJson: string): string;
+  executeEnvelopes?(payloadJson: string): string;
   executeEnvelopesAsync(payloadJson: string): Promise<string>;
   /** napi-rs camelCases Rust `execute_r3a_batch_async` to `executeR3ABatchAsync`. */
   executeR3ABatchAsync?(payloadJson: string): Promise<string>;
@@ -1868,84 +1870,94 @@ export class StateStreamLocalR2Runner {
       return false;
     };
 
-    // Fetch accounts in bounded chunks and commit incrementally so a late timeout or block
-    // advance never discards already-fetched core pool / hot account state!
+    // Fetch accounts in bounded concurrent HTTP waves (`PREWARM_WAVE_CONCURRENCY = 4`, `200` accounts/chunk)
+    // and commit each wave incrementally so ~800 hot accounts warm in 1 round-trip (~65ms) at block start.
+    const accountChunks: string[][] = [];
     for (let i = 0; i < accounts.length; i += PREWARM_RPC_CHUNK) {
-      const slotState = await this.waitForP2Slot(parentHash, seq);
-      if (slotState === "abort" || !isStillCurrent()) return;
-      const slice = accounts.slice(i, i + PREWARM_RPC_CHUNK).filter((a) => !this.prewarmedAccountsForHead.has(a));
-      if (slice.length === 0) continue;
-      const calls: Array<{ method: string; params: unknown[] }> = [];
-      const needsCode: boolean[] = [];
-      for (const addr of slice) {
-        const canReuseCode = this.knownImmutableContractAddrs.has(addr);
-        needsCode.push(!canReuseCode);
-        calls.push({ method: "eth_getBalance", params: [addr, blockTag] });
-        calls.push({ method: "eth_getTransactionCount", params: [addr, blockTag] });
-        if (!canReuseCode) {
-          calls.push({ method: "eth_getCode", params: [addr, blockTag] });
-        }
-      }
-      const batchSignal = AbortSignal.any([prewarmSignal, AbortSignal.timeout(PREWARM_BATCH_TIMEOUT_MS)]);
-      const results = await fetcher(calls, batchSignal);
+      accountChunks.push(accounts.slice(i, i + PREWARM_RPC_CHUNK));
+    }
+    for (let i = 0; i < accountChunks.length; i += PREWARM_WAVE_CONCURRENCY) {
+      if (!isStillCurrent()) return;
+      const rawWave = accountChunks.slice(i, i + PREWARM_WAVE_CONCURRENCY);
+      const wave = rawWave
+        .map((chunk) => chunk.filter((a) => !this.prewarmedAccountsForHead.has(a)))
+        .filter((chunk) => chunk.length > 0);
+      if (wave.length === 0) continue;
+      const waveResults = await Promise.all(
+        wave.map(async (slice) => {
+          const calls: Array<{ method: string; params: unknown[] }> = [];
+          const needsCode: boolean[] = [];
+          for (const addr of slice) {
+            const canReuseCode = this.knownImmutableContractAddrs.has(addr);
+            needsCode.push(!canReuseCode);
+            calls.push({ method: "eth_getBalance", params: [addr, blockTag] });
+            calls.push({ method: "eth_getTransactionCount", params: [addr, blockTag] });
+            if (!canReuseCode) {
+              calls.push({ method: "eth_getCode", params: [addr, blockTag] });
+            }
+          }
+          const batchSignal = AbortSignal.any([prewarmSignal, AbortSignal.timeout(PREWARM_BATCH_TIMEOUT_MS)]);
+          const results = await fetcher(calls, batchSignal);
+          return { slice, calls, needsCode, results };
+        }),
+      );
       // P0-08: Re-verify staleness immediately after `await` BEFORE touching any shared state!
       if (!isStillCurrent()) return;
-      if (!Array.isArray(results) || results.length !== calls.length) {
-        throw new Error(`prewarm account RPC length mismatch: expected ${calls.length}, got ${results?.length}`);
-      }
       const chunkAccounts: LocalR2BaseAccount[] = [];
       const chunkImmutable: string[] = [];
       const chunkNonImmutable: string[] = [];
-      let cursor = 0;
-      for (let j = 0; j < slice.length; j++) {
-        const addr = slice[j]!;
-        // P0-03: Strict fail-closed validation — NEVER fabricate zero balance, nonce, or code.
-        const balance = assertStrictHexQuantity(results[cursor++], `balance(${addr})`);
-        const nonceHex = assertStrictHexQuantity(results[cursor++], `nonce(${addr})`);
-        const nonceBig = BigInt(nonceHex);
-        if (nonceBig > BigInt(Number.MAX_SAFE_INTEGER)) {
-          throw new Error(`prewarm RPC nonce out of safe range for ${addr}`);
+      for (const { slice, calls, needsCode, results } of waveResults) {
+        if (!Array.isArray(results) || results.length !== calls.length) {
+          throw new Error(`prewarm account RPC length mismatch: expected ${calls.length}, got ${results?.length}`);
         }
-        const nonce = Number(nonceBig);
-        if (needsCode[j]) {
-          const code = assertStrictHexBytes(results[cursor++], `code(${addr})`);
-          if (isCacheableContractCodeHex(code)) {
-            chunkImmutable.push(addr);
-          } else {
-            chunkNonImmutable.push(addr);
+        let cursor = 0;
+        for (let j = 0; j < slice.length; j++) {
+          const addr = slice[j]!;
+          // P0-03: Strict fail-closed validation — NEVER fabricate zero balance, nonce, or code.
+          const balance = assertStrictHexQuantity(results[cursor++], `balance(${addr})`);
+          const nonceHex = assertStrictHexQuantity(results[cursor++], `nonce(${addr})`);
+          const nonceBig = BigInt(nonceHex);
+          if (nonceBig > BigInt(Number.MAX_SAFE_INTEGER)) {
+            throw new Error(`prewarm RPC nonce out of safe range for ${addr}`);
           }
-          const isZeroBal = BigInt(balance) === 0n;
-          chunkAccounts.push({
-            address: addr,
-            balance,
-            nonce,
-            ...(code !== "0x" ? { code } : {}),
-            ...(isZeroBal && nonce === 0 && code === "0x" ? { exists: false } : {}),
-          });
-        } else {
-          chunkAccounts.push({
-            address: addr,
-            balance,
-            nonce,
-            reuseCachedCode: true,
-          });
+          const nonce = Number(nonceBig);
+          if (needsCode[j]) {
+            const code = assertStrictHexBytes(results[cursor++], `code(${addr})`);
+            if (isCacheableContractCodeHex(code)) {
+              chunkImmutable.push(addr);
+            } else {
+              chunkNonImmutable.push(addr);
+            }
+            const isZeroBal = BigInt(balance) === 0n;
+            chunkAccounts.push({
+              address: addr,
+              balance,
+              nonce,
+              ...(code !== "0x" ? { code } : {}),
+              ...(isZeroBal && nonce === 0 && code === "0x" ? { exists: false } : {}),
+            });
+          } else {
+            chunkAccounts.push({
+              address: addr,
+              balance,
+              nonce,
+              reuseCachedCode: true,
+            });
+          }
         }
       }
       if (!(await flushPrewarmDelta(chunkAccounts, [], chunkImmutable, chunkNonImmutable))) return;
     }
 
-    // Fetch storage slots in bounded chunks (ALWAYS refreshed per block; covers proxy implementation slots)
-    // and commit each wave immediately (max 2 concurrent waves when clear to respect RPC CU/s limits).
+    // Fetch storage slots in bounded concurrent waves (`PREWARM_WAVE_CONCURRENCY = 4`, `500` slots/chunk;
+    // ALWAYS refreshed per block, covering proxy implementation slots) so ~5,500 hot slots warm in ~3 waves (~160ms).
     const storageChunks: Array<Array<[string, string]>> = [];
     for (let i = 0; i < slotPairs.length; i += PREWARM_STORAGE_RPC_CHUNK) {
       storageChunks.push(slotPairs.slice(i, i + PREWARM_STORAGE_RPC_CHUNK));
     }
-    for (let i = 0; i < storageChunks.length; ) {
-      const slotState = await this.waitForP2Slot(parentHash, seq);
-      if (slotState === "abort" || !isStillCurrent()) return;
-      const concurrency = slotState === "clear" ? 2 : 1;
-      const rawWave = storageChunks.slice(i, i + concurrency);
-      i += rawWave.length;
+    for (let i = 0; i < storageChunks.length; i += PREWARM_WAVE_CONCURRENCY) {
+      if (!isStillCurrent()) return;
+      const rawWave = storageChunks.slice(i, i + PREWARM_WAVE_CONCURRENCY);
       const wave = rawWave
         .map((chunk) => chunk.filter(([addr, s]) => !this.prewarmedSlotsForHead.has(`${addr}:${s}`)))
         .filter((chunk) => chunk.length > 0);
@@ -2802,6 +2814,7 @@ export class StateStreamLocalR2Runner {
         job.initialMissAddress &&
         this.prewarmedAccountsForHead.has(job.initialMissAddress.toLowerCase()))
     ) {
+      if (!(await this.waitForP3LearnerSlot(job))) return;
       const quickJson = await this.inprocEngine!.executeEnvelopesAsync(
         JSON.stringify({
           chainId: this.chainId,
@@ -3051,6 +3064,7 @@ export class StateStreamLocalR2Runner {
 
     let lastMissKey = "";
     for (let step = 0; step < MAX_INPROC_LEARNER_STEPS && isCurrent(); step++) {
+      if (!(await this.waitForP3LearnerSlot(job))) return;
       const rawJson = await this.inprocEngine!.executeEnvelopesAsync(
         JSON.stringify({
           chainId: this.chainId,
