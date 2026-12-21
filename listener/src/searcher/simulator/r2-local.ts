@@ -284,6 +284,8 @@ export interface LocalR3aBatchInput {
   readonly signal?: AbortSignal;
   readonly deadlineAtMs?: number;
   readonly learnOnMiss?: boolean;
+  /** When false (shadow diffing), NEVER call `setBlock` or mutate shared runner head/cache state. */
+  readonly allowSetBlock?: boolean;
 }
 
 export interface LocalR3aBatchResult {
@@ -1860,6 +1862,8 @@ export class StateStreamLocalR2Runner {
     readonly signal?: AbortSignal;
     readonly deadlineAtMs?: number;
     readonly learnOnMiss?: boolean;
+    /** When false (shadow diffing), NEVER call `setBlock` or mutate shared runner head/cache state. */
+    readonly allowSetBlock?: boolean;
   }): Promise<LocalR2RunResult> {
     const started = performance.now();
     this.hotCalls++;
@@ -1875,13 +1879,36 @@ export class StateStreamLocalR2Runner {
     }
 
     const parentHash = input.header.hash.toLowerCase();
+    // Never let a lagging frame from an older block roll the live engine backwards via fake reorg.
+    if (this.activeHead !== null && input.header.number < this.activeHead.number) {
+      this.fallbackStaleCount++;
+      return {
+        kind: "fallback",
+        reason: "stale-parent",
+        staleParent: true,
+        execMs: performance.now() - started,
+        outcomes: [],
+      };
+    }
     // Ensure block & required code bundles are confirmed on the live daemon first (P0-05: bound by caller signal/deadline!).
+    const blockMismatch = this.syncedParentHash !== parentHash || this.pendingReorg;
     const needsCodeSync = input.requiredCodeBundleIds.some((id) => !this.sentCodeBundleIds.has(id));
-    if (this.syncedParentHash !== parentHash || this.pendingReorg || needsCodeSync) {
+    if (blockMismatch || needsCodeSync) {
+      if (input.allowSetBlock === false && blockMismatch) {
+        this.fallbackStaleCount++;
+        return {
+          kind: "fallback",
+          reason: "stale-parent",
+          staleParent: true,
+          execMs: performance.now() - started,
+          outcomes: [],
+        };
+      }
       try {
         const synced = await this.setBlock({
           header: input.header,
           feeRecipient: input.targetEnv.feeRecipient,
+          ...(input.allowSetBlock === false ? { triggerPrewarm: false } : {}),
           ...(input.signal ? { signal: input.signal } : {}),
           ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
         });
@@ -1961,7 +1988,9 @@ export class StateStreamLocalR2Runner {
         return { kind: "fallback", reason: "missing-stream-payload", execMs: performance.now() - started, outcomes: [] };
       }
       if (stream.staleParent) {
-        this.syncedParentHash = null;
+        if (input.allowSetBlock !== false && this.syncedParentHash === parentHash) {
+          this.syncedParentHash = null;
+        }
         this.fallbackStaleCount++;
         return {
           kind: "fallback",
@@ -2062,13 +2091,36 @@ export class StateStreamLocalR2Runner {
     }
 
     const parentHash = input.header.hash.toLowerCase();
+    // Never let a lagging frame or detached shadow diff from an older block roll back the live engine.
+    if (this.activeHead !== null && input.header.number < this.activeHead.number) {
+      return {
+        kind: "fallback",
+        ok: false,
+        reason: "stale-parent",
+        staleParent: true,
+        execMs: performance.now() - started,
+        cycles: [],
+      };
+    }
     const requiredIds = input.requiredCodeBundleIds ?? [];
+    const blockMismatch = this.syncedParentHash !== parentHash || this.pendingReorg;
     const needsCodeSync = requiredIds.some((id) => !this.sentCodeBundleIds.has(id));
-    if (this.syncedParentHash !== parentHash || this.pendingReorg || needsCodeSync) {
+    if (blockMismatch || needsCodeSync) {
+      if (input.allowSetBlock === false && blockMismatch) {
+        return {
+          kind: "fallback",
+          ok: false,
+          reason: "stale-parent",
+          staleParent: true,
+          execMs: performance.now() - started,
+          cycles: [],
+        };
+      }
       try {
         const synced = await this.setBlock({
           header: input.header,
           feeRecipient: input.targetEnv.feeRecipient,
+          ...(input.allowSetBlock === false ? { triggerPrewarm: false } : {}),
           ...(input.signal ? { signal: input.signal } : {}),
           ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
         });
@@ -2140,7 +2192,9 @@ export class StateStreamLocalR2Runner {
       );
       const parsed = JSON.parse(rawJson) as InProcR3aResponse;
       if (parsed.staleParent) {
-        this.syncedParentHash = null;
+        if (input.allowSetBlock !== false && this.syncedParentHash === parentHash) {
+          this.syncedParentHash = null;
+        }
         return {
           kind: "fallback",
           ok: false,
@@ -2596,12 +2650,13 @@ export class StateStreamLocalR2Runner {
     ) => readonly StartupPrefixExecutionResult[] | null;
   }): void {
     if (this.mode !== "shadow" || this.closed) return;
+    const parentHash = input.header.hash.toLowerCase();
+    if (this.activeHead !== null && parentHash !== this.activeHead.hash) return;
     if (this.shadowInFlight || this.isBusy()) {
       this.shadowFramesSkippedBusy++;
       return;
     }
     this.shadowFramesScheduled++;
-    const parentHash = input.header.hash.toLowerCase();
     // Deep-snapshot remote results so downstream mutation (if any) cannot race with shadow diff.
     const frozenRemote = input.remoteResults.map((r) => ({ ...r, receipts: [...r.receipts] }));
     const task = (async () => {
@@ -2613,6 +2668,7 @@ export class StateStreamLocalR2Runner {
           envelopes: input.envelopes,
           ...(input.extraStateDiffOverrides ? { extraStateDiffOverrides: input.extraStateDiffOverrides } : {}),
           deadlineAtMs: Date.now() + 200,
+          allowSetBlock: false,
         });
         if (res.kind !== "executed" || res.outcomes.length !== input.envelopes.length) {
           this.shadowFramesLocalIncomplete++;
@@ -2666,10 +2722,11 @@ export class StateStreamLocalR2Runner {
   }): void {
     if (this.r3aMode !== "shadow" || !this.useInProcess || this.closed) return;
     if (input.cycles.length === 0 || input.cycles.length !== input.expected.length) return;
+    const parentHash = input.header.hash.toLowerCase();
+    if (this.activeHead !== null && parentHash !== this.activeHead.hash) return;
     if (this.r3aShadowInFlight || this.isBusy()) return;
 
     this.r3aShadowFramesScheduled++;
-    const parentHash = input.header.hash.toLowerCase();
     // Snapshot scalar expectations so downstream caller mutations cannot race with shadow diff.
     const frozenExpected = input.expected.map((e) => ({ ...e }));
 
@@ -2684,6 +2741,7 @@ export class StateStreamLocalR2Runner {
           cycles: input.cycles,
           deadlineAtMs: Date.now() + 250,
           learnOnMiss: this.enableBackgroundLearner,
+          allowSetBlock: false,
         });
         if (res.kind !== "executed" || res.cycles.length !== frozenExpected.length) {
           return;

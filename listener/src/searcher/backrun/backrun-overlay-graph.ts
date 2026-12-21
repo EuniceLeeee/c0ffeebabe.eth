@@ -1450,6 +1450,14 @@ export class BackrunOverlayGraph {
       slotOrders: slotOrdersArr,
       slotsLen: this.edgeIdBySlot.length,
     }, () => {});
+    if (m > 0 || removed.length > 0) {
+      // `updateAndEnumerate` clears Rust `frozen_closure = None` and increments base revision;
+      // keep JS closure revision strictly synchronized.
+      this.closureBaseRevision++;
+      this.closureBuiltRevision = -1;
+      this.closureBuiltHubTokenIds.clear();
+      this.closureBuildInFlight = undefined;
+    }
     return m;
   }
 
@@ -1852,7 +1860,8 @@ export class BackrunOverlayGraph {
     const prepared = this.prepareOverlayEnumerate(updates, options, false);
     if ("early" in prepared) return prepared.early;
     const tRust = performance.now();
-    const collected = this.createOverlayCycleCollector(prepared);
+    const startSession = this.session;
+    const collected = this.createOverlayCycleCollector(prepared, this.edgeIdBySlot, startSession);
     if (prepared.mode === "closure" && typeof this.session!.enumerateWithFrozenClosure === "function") {
       this.ensureClosureReadySync(prepared.overlayHubTokens, prepared.allowProtocolRepeats);
       this.session!.enumerateWithFrozenClosure(prepared.rustInput, collected.onCycle);
@@ -1875,30 +1884,44 @@ export class BackrunOverlayGraph {
     const prepared = this.prepareOverlayEnumerate(updates, options, true);
     if ("early" in prepared) return prepared.early;
     const tRust = performance.now();
-    const collected = this.createOverlayCycleCollector(prepared);
+    const startSession = this.session;
+    const startRev = this.closureBaseRevision;
+    const slotSnapshot = [...this.edgeIdBySlot];
+    const collected = this.createOverlayCycleCollector(prepared, slotSnapshot, startSession);
     if (
       prepared.mode === "closure" &&
-      (typeof this.session!.enumerateWithFrozenClosureAsync === "function" ||
-        typeof this.session!.enumerateWithFrozenClosure === "function")
+      (typeof startSession!.enumerateWithFrozenClosureAsync === "function" ||
+        typeof startSession!.enumerateWithFrozenClosure === "function")
     ) {
       await this.ensureClosureReadyAsync(prepared.overlayHubTokens, prepared.allowProtocolRepeats);
-      if (typeof this.session!.enumerateWithFrozenClosureAsync === "function") {
-        const asyncRes = await this.session!.enumerateWithFrozenClosureAsync(prepared.rustInput);
+      if (this.session !== startSession || this.closureBaseRevision !== startRev) {
+        // Base graph slots/session mutated while building closure; fail closed rather than feeding
+        // stale `prepared.rustInput` slot indices into mutated Rust state.
+        return collected.finalize(performance.now() - tRust, true);
+      }
+      if (typeof startSession!.enumerateWithFrozenClosureAsync === "function") {
+        const asyncRes = await startSession!.enumerateWithFrozenClosureAsync(prepared.rustInput);
+        if (this.session !== startSession) {
+          return collected.finalize(performance.now() - tRust, true);
+        }
         for (const cycle of asyncRes.cycles) {
           collected.onCycle(cycle.indices, cycle.num, cycle.den);
         }
       } else {
-        this.session!.enumerateWithFrozenClosure!(prepared.rustInput, collected.onCycle);
+        startSession!.enumerateWithFrozenClosure!(prepared.rustInput, collected.onCycle);
       }
       return collected.finalize(performance.now() - tRust, true);
     }
-    if (typeof this.session!.enumerateWithOverlayAsync === "function") {
-      const asyncRes = await this.session!.enumerateWithOverlayAsync(prepared.rustInput);
+    if (typeof startSession!.enumerateWithOverlayAsync === "function") {
+      const asyncRes = await startSession!.enumerateWithOverlayAsync(prepared.rustInput);
+      if (this.session !== startSession) {
+        return collected.finalize(performance.now() - tRust, false);
+      }
       for (const cycle of asyncRes.cycles) {
         collected.onCycle(cycle.indices, cycle.num, cycle.den);
       }
     } else {
-      this.session!.enumerateWithOverlay(prepared.rustInput, collected.onCycle);
+      startSession!.enumerateWithOverlay(prepared.rustInput, collected.onCycle);
     }
     return collected.finalize(performance.now() - tRust, false);
   }
@@ -1919,9 +1942,10 @@ export class BackrunOverlayGraph {
     readonly activeByEdgeId: ReadonlyMap<string, unknown>;
     readonly passiveByEdgeId: ReadonlyMap<string, unknown>;
     readonly disabledEdgeSet: ReadonlySet<string>;
-  }) {
-    // Native results contain slot numbers. A refresh may retire and reuse a slot
-    // while an async search is in flight. Never reinterpret its previous contents.
+  }, slotSnapshot: readonly (string | undefined)[], startSession: NativeJointGraphSession | undefined) {
+    // Native results contain slot numbers. A pricing/standby refresh may retire and reuse ANY slot
+    // (regular base-graph OR public/standby) while an async search is in flight. Validate EVERY
+    // slot against its pre-await snapshot and active session so recycled slots are never misread.
     const pinnedSlots = new Map<number, string>();
     for (const id of this.publicQuotes.keys()) {
       const slot = this.slotByEdgeId.get(id);
@@ -1934,10 +1958,11 @@ export class BackrunOverlayGraph {
     let rawEmittedFromRust = 0;
     const onCycle = (slotPath: readonly number[], num: bigint, den: bigint): void => {
       rawEmittedFromRust++;
+      if (this.session !== startSession) return;
       const edgeIds: string[] = [];
       for (const s of slotPath) {
-        const eid = this.edgeIdBySlot[s];
-        if (!eid) return;
+        const eid = slotSnapshot[s];
+        if (!eid || this.edgeIdBySlot[s] !== eid) return;
         if (prepared.disabledEdgeSet.has(eid)) return;
         if (pinnedSlots.get(s) !== (this.publicQuotes.has(eid) ? eid : undefined)) return;
         if (this.publicQuotes.has(eid) && !prepared.activeByEdgeId.has(eid) && !prepared.passiveByEdgeId.has(eid)) return;

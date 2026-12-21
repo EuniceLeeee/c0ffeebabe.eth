@@ -1861,11 +1861,14 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
   }
 
   /**
-   * P0-3: Safe same-`innerScript` dynamic `0x17` in-flight reuse without high-water-mark poisoning.
-   * When a live `v5-dynamic-0x17` bundle with the identical `innerExecuteCalldataHex` and sufficient
-   * `gasLimit` / `maxFeePerGas` is already in-flight or accepted for `req.targetBlock`, skip
-   * signing / nonce read / HTTP replacement AND synchronously refresh the active record's current
-   * dynamic valuation so subsequent better routes compare against live value rather than stale peaks.
+   * P0-3: Safe same-`innerScript` dynamic `0x17` confirmed-bundle reuse without high-water-mark poisoning.
+   * When a confirmed (`accepted` or `dry-run`) `v5-dynamic-0x17` bundle with the identical
+   * `innerExecuteCalldataHex` and sufficient `gasLimit` / `maxFeePerGas` is already active for
+   * `req.targetBlock`, skip signing / nonce read / HTTP replacement AND synchronously refresh the
+   * active record's current dynamic valuation so subsequent better routes compare against live value
+   * rather than stale peaks. Unconfirmed `in-flight` / queued `lane.pending` revisions are NEVER
+   * reused so expiring `dequeueGuard`s, transient HTTP rejections, and `endpointAcceptedByLane`
+   * bid floors cannot silently drop refreshed snapshots.
    */
   private tryReuseDynamicInFlight(
     req: StateStreamBundleSubmissionRequest,
@@ -1875,8 +1878,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     if (!prior || prior.targetBlock !== req.targetBlock) return null;
     if (
       prior.invalidated ||
-      prior.deliveryState === "invalidated" ||
-      prior.deliveryState === "failed"
+      (prior.deliveryState !== "accepted" && prior.deliveryState !== "dry-run")
     ) {
       return null;
     }

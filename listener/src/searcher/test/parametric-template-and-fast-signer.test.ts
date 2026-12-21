@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { AbiCoder, concat, ethers, keccak256 } from "ethers";
 import "../../adapters/index.js";
 import { morphoFlashAdapter } from "../../adapters/morpho-flash.js";
@@ -18,6 +22,7 @@ import {
   scrubSecretFromMessage,
   signEip1559TransactionFast,
   signFlashbotsAuthHeaderFast,
+  verifyNativeSignerArtifact,
   type FastSignEip1559TxInput,
 } from "../../shared/fast-native-signer.js";
 import {
@@ -1166,4 +1171,48 @@ test("native Rust secp256k1 fast signer matches ethers.Wallet 100% byte-for-byte
   }
   assert.ok(sawLeadingZeroR, "expected to exercise leading-zero r byte RLP trimming");
   assert.ok(sawLeadingZeroS, "expected to exercise leading-zero s byte RLP trimming");
+});
+
+test("A-P0-3: verifyNativeSignerArtifact pins binary + sources and fails closed on stale or tampered files", () => {
+  const realRoot = fileURLToPath(new URL("../../../rust-enumerator/", import.meta.url));
+  const verified = verifyNativeSignerArtifact(realRoot);
+  assert.match(verified.sourceSha256, /^[0-9a-f]{64}$/);
+  assert.match(verified.binarySha256, /^[0-9a-f]{64}$/);
+
+  const tempDir = mkdtempSync(join(tmpdir(), "fast-signer-pin-"));
+  try {
+    for (const file of [
+      "Cargo.toml",
+      "Cargo.lock",
+      "build.rs",
+      "blockscan_enumerator.node",
+      "blockscan_enumerator.build.json",
+    ]) {
+      cpSync(join(realRoot, file), join(tempDir, file));
+    }
+    cpSync(join(realRoot, "src"), join(tempDir, "src"), { recursive: true });
+
+    // Clean copy passes
+    assert.deepEqual(verifyNativeSignerArtifact(tempDir), verified);
+
+    // Tamper src/fast_sign.rs -> MUST fail closed
+    writeFileSync(join(tempDir, "src", "fast_sign.rs"), "// tampered\n");
+    assert.throws(
+      () => verifyNativeSignerArtifact(tempDir),
+      /stale or incompatible/,
+      "modified Rust source must fail verifyNativeSignerArtifact",
+    );
+
+    // Restore src/fast_sign.rs, tamper binary -> MUST fail closed
+    cpSync(join(realRoot, "src", "fast_sign.rs"), join(tempDir, "src", "fast_sign.rs"));
+    assert.deepEqual(verifyNativeSignerArtifact(tempDir), verified);
+    writeFileSync(join(tempDir, "blockscan_enumerator.node"), Buffer.from("not-a-valid-addon"));
+    assert.throws(
+      () => verifyNativeSignerArtifact(tempDir),
+      /stale or incompatible/,
+      "tampered native .node binary must fail verifyNativeSignerArtifact",
+    );
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
 });

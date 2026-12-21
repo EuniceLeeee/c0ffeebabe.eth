@@ -770,6 +770,14 @@ impl ProbeWitnessEntry {
                 return WitnessCheckResult::EnvMismatch;
             }
         }
+        // Zero-tip -> non-zero-tip transition in a multi-call envelope credits beneficiary
+        // after Call 0, invalidating any cached zero-tip witness where ENV_BIT_BASEFEE was unset.
+        if calls.len() > 1
+            && (self.env_mask & ENV_BIT_BASEFEE) == 0
+            && calls.iter().any(|c| c.gas_price > u128::from(block_env.basefee))
+        {
+            return WitnessCheckResult::EnvMismatch;
+        }
         if (self.env_mask & ENV_BIT_BLOCKHASH) != 0 {
             if block_env.number != self.env_values.number {
                 return WitnessCheckResult::EnvMismatch;
@@ -1797,6 +1805,32 @@ fn run_envelope_with_witness(
                     },
                 };
                 db.commit(res_and_state.state);
+                if env.calls.len() > 1 {
+                    if call.gas_price == u128::from(block_env.basefee)
+                        && !db.db.recorded.borrow().exec_touched_beneficiary
+                    {
+                        // Post-exec `reward_beneficiary` (with 0 tip) loads `beneficiary` into
+                        // `CacheDB::cache.accounts` while `in_evm_exec == false`. Evict it so any
+                        // subsequent call reading `beneficiary` goes through `TrackingStreamDb`
+                        // with `in_evm_exec == true` and records both `exec_touched_beneficiary`
+                        // and `witness.accounts`.
+                        db.cache.accounts.remove(&block_env.beneficiary);
+                    } else if call.gas_price > u128::from(block_env.basefee) {
+                        // Multi-call non-zero tip credits `beneficiary` before Call 1+; record its
+                        // pre-envelope account snapshot so same-coinbase `stateOverrides` cannot
+                        // poison the witness cache.
+                        if let Ok(pre_ben) = overlay.basic_ref(block_env.beneficiary) {
+                            db.db
+                                .recorded
+                                .borrow_mut()
+                                .accounts
+                                .entry(block_env.beneficiary)
+                                .or_insert_with(|| {
+                                    pre_ben.as_ref().map(|i| (i.balance, i.nonce, i.code_hash))
+                                });
+                        }
+                    }
+                }
                 outcomes.push(outcome);
             }
             Err(EVMError::Database(miss)) => {
@@ -3801,5 +3835,137 @@ mod tests {
                 .to_string(),
             )
             .is_err());
+    }
+
+    #[test]
+    fn multicall_probe_witness_tracks_beneficiary_read_in_call1_and_blocks_zero_to_tip_transition() {
+        let eng = InProcessRevmEngine::new(Some(3), Some(1024));
+        // Call 0 target: simple pure return (0x60015f5260205ff3) — does NOT touch coinbase.
+        let noop_code = "0x60015f5260205ff3";
+        // Call 1 target: reads BALANCE(COINBASE_BOMBORA) directly WITHOUT executing opcode 0x41 COINBASE!
+        // PUSH20 <COINBASE_BOMBORA> BALANCE PUSH0 MSTORE PUSH1 32 PUSH0 RETURN
+        let ben_hex = COINBASE_BOMBORA.trim_start_matches("0x");
+        let read_ben_balance_code = format!("0x73{ben_hex}315f5260205ff3");
+        let target2 = "0x0000000000000000000000000000000000001002";
+
+        let mut env_10gwei = base_env_json(COINBASE_BOMBORA);
+        env_10gwei["baseFeePerGas"] = json!(10_000_000_000u64);
+
+        eng.apply_base_block(
+            json!({
+                "chainId": 1,
+                "parentHash": PARENT_A,
+                "targetEnv": env_10gwei,
+                "baseAccounts": [
+                    { "address": OWNER, "balance": "0x21e19e0c9bab2400000", "nonce": 1 },
+                    { "address": COINBASE_BOMBORA, "balance": "0x100", "nonce": 0, "exists": true },
+                    { "address": COINBASE_TITAN, "balance": "0x200", "nonce": 0, "exists": true },
+                    { "address": TARGET, "balance": "0x0", "nonce": 1, "code": noop_code },
+                    { "address": target2, "balance": "0x0", "nonce": 1, "code": read_ben_balance_code }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Path A: Multi-call envelope with 0 tip (`gasPrice == baseFee == 10 gwei`).
+        // Call 0 ends and triggers post-exec `reward_beneficiary`, which previously cached
+        // `COINBASE_BOMBORA` in `CacheDB::cache.accounts` and masked Call 1's `BALANCE(COINBASE_BOMBORA)`.
+        let make_mc_env = |overrides: Value| {
+            json!({
+                "id": "mc-ben",
+                "stateOverrides": overrides,
+                "calls": [
+                    { "from": OWNER, "to": TARGET, "data": "0x", "gasLimit": 100_000, "gasPrice": 10_000_000_000u64 },
+                    { "from": OWNER, "to": target2, "data": "0x", "gasLimit": 100_000, "gasPrice": 10_000_000_000u64 }
+                ]
+            })
+        };
+
+        let r1 = run_r2_sync(
+            &eng,
+            json!({
+                "parentHash": PARENT_A,
+                "targetEnv": env_10gwei,
+                "envelopes": [make_mc_env(json!([]))]
+            }),
+        );
+        assert_eq!(r1["witnessHits"], 0);
+        assert_eq!(r1["outcomes"][0]["calls"][1]["returnData"], slot_hex(0x100));
+
+        // Re-run with stateOverride modifying COINBASE_BOMBORA balance to 0x999 -> MUST MISS witness cache!
+        let r2 = run_r2_sync(
+            &eng,
+            json!({
+                "parentHash": PARENT_A,
+                "targetEnv": env_10gwei,
+                "envelopes": [make_mc_env(json!([{ "address": COINBASE_BOMBORA, "balance": "0x999" }]))]
+            }),
+        );
+        assert_eq!(r2["witnessHits"], 0, "stateOverride on beneficiary read in Call 1 MUST miss witness");
+        assert_eq!(r2["outcomes"][0]["calls"][1]["returnData"], slot_hex(0x999));
+
+        // Re-run on another stream (`COINBASE_TITAN`, same basefee) -> MUST MISS (EIP-3651 + ENV_BIT_COINBASE)!
+        let mut env_titan = base_env_json(COINBASE_TITAN);
+        env_titan["baseFeePerGas"] = json!(10_000_000_000u64);
+        let r3 = run_r2_sync(
+            &eng,
+            json!({
+                "parentHash": PARENT_A,
+                "targetEnv": env_titan,
+                "envelopes": [make_mc_env(json!([]))]
+            }),
+        );
+        assert_eq!(r3["witnessHits"], 0, "different coinbase when Call 1 read beneficiary MUST miss witness");
+        assert_eq!(r3["outcomes"][0]["calls"][1]["returnData"], slot_hex(0x100));
+
+        // Path B: Zero-tip -> non-zero-tip basefee drop in multi-call envelope!
+        // First prime a clean multi-call envelope where NEITHER Call 0 nor Call 1 touches beneficiary
+        // at gasPrice == baseFee == 10 gwei (so ENV_BIT_BASEFEE == 0).
+        let noop_mc = json!({
+            "id": "mc-zero-to-tip",
+            "stateOverrides": [],
+            "calls": [
+                { "from": OWNER, "to": TARGET, "data": "0x", "gasLimit": 100_000, "gasPrice": 10_000_000_000u64 },
+                { "from": OWNER, "to": TARGET, "data": "0x", "gasLimit": 100_000, "gasPrice": 10_000_000_000u64 }
+            ]
+        });
+        let p1 = run_r2_sync(
+            &eng,
+            json!({
+                "parentHash": PARENT_A,
+                "targetEnv": env_10gwei,
+                "envelopes": [noop_mc]
+            }),
+        );
+        assert_eq!(p1["witnessHits"], 0);
+
+        // Same basefee -> cache hit.
+        let p2 = run_r2_sync(
+            &eng,
+            json!({
+                "parentHash": PARENT_A,
+                "targetEnv": env_10gwei,
+                "envelopes": [noop_mc]
+            }),
+        );
+        assert_eq!(p2["witnessHits"], 1);
+
+        // Lower basefee to 2 gwei while calls still have gasPrice = 10 gwei (now 8 gwei tip!):
+        // MUST return EnvMismatch instead of falsely hitting cached zero-tip witness!
+        let mut env_2gwei = base_env_json(COINBASE_BOMBORA);
+        env_2gwei["baseFeePerGas"] = json!(2_000_000_000u64);
+        let p3 = run_r2_sync(
+            &eng,
+            json!({
+                "parentHash": PARENT_A,
+                "targetEnv": env_2gwei,
+                "envelopes": [noop_mc]
+            }),
+        );
+        assert_eq!(
+            p3["witnessHits"], 0,
+            "zero-tip -> non-zero-tip multi-call transition MUST miss witness via EnvMismatch"
+        );
     }
 }

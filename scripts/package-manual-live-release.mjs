@@ -474,6 +474,48 @@ export async function packageManualLiveRelease({
   }
   copyTreeFiltered(join(rustSrcDir, 'src'), join(rustDstDir, 'src'));
 
+  // Hash-pin staged native Rust enumerator/signer artifact against Cargo.toml, Cargo.lock, build.rs, and src/**
+  {
+    const rustReceipt = JSON.parse(
+      readFileSync(join(rustDstDir, 'blockscan_enumerator.build.json'), 'utf8'),
+    );
+    const sha256Hex = (buf) => createHash('sha256').update(buf).digest('hex');
+    const sourceFiles = ['Cargo.toml', 'Cargo.lock', 'build.rs'];
+    const visitRustSrc = (rel) => {
+      for (const entry of readdirSync(join(rustDstDir, rel), { withFileTypes: true })) {
+        const name = `${rel}/${entry.name}`;
+        if (entry.isDirectory()) visitRustSrc(name);
+        else if (entry.isFile()) sourceFiles.push(name);
+        else throw new Error(`Rust enumeration source contains non-regular file: ${name}`);
+      }
+    };
+    visitRustSrc('src');
+    const expectedSourceSha256 = sha256Hex(
+      JSON.stringify(
+        sourceFiles
+          .sort()
+          .map((name) => [name, sha256Hex(readFileSync(join(rustDstDir, name)))]),
+      ),
+    );
+    const expectedBinarySha256 = sha256Hex(
+      readFileSync(join(rustDstDir, 'blockscan_enumerator.node')),
+    );
+    assert.equal(rustReceipt.apiVersion, 2, 'blockscan_enumerator.build.json apiVersion mismatch');
+    assert.equal(rustReceipt.profile, 'release', 'blockscan_enumerator.build.json profile must be release');
+    assert.equal(rustReceipt.platform, process.platform, 'blockscan_enumerator.build.json platform mismatch');
+    assert.equal(rustReceipt.arch, process.arch, 'blockscan_enumerator.build.json arch mismatch');
+    assert.equal(
+      rustReceipt.sourceSha256,
+      expectedSourceSha256,
+      'blockscan_enumerator.node is stale: sourceSha256 mismatch (run npm run build:enumerator)',
+    );
+    assert.equal(
+      rustReceipt.binarySha256,
+      expectedBinarySha256,
+      'blockscan_enumerator.node binarySha256 mismatch against build receipt',
+    );
+  }
+
   // 2. Copy updated runtime source, BotVM v2 artifact, and scripts from REPO_ROOT
   for (const f of ['package.json', 'package-lock.json', 'tsconfig.json', 'tsconfig.live.json']) {
     copyFileSync(join(REPO_ROOT, 'listener', f), join(stagingRelease, 'runtime/listener', f));

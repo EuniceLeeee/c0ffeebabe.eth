@@ -720,3 +720,150 @@ test("Native Rust P0-6: overridden active overlay edge masks its stale pre-victi
   );
   assert.equal(exactTie.candidates.length, 0);
 });
+
+test("B-P0-3: updateStandbySlots invalidates closure revision and async slot recycling never emits corrupted edgeIds", async () => {
+  const POOL_A = addrN(0x7001);
+  const POOL_B = addrN(0x7002);
+  const POOL_C = addrN(0x7003);
+  const POOL_P = addrN(0x7004);
+  let buildClosureCalls = 0;
+  let enumClosureCalls = 0;
+  let releaseAsyncClosureBuild: (() => void) | undefined;
+  let releaseAsyncEnum: (() => void) | undefined;
+
+  // Part 1: `updateStandbySlots` (via `registerStandbyEdgeIds`) MUST bump closureBaseRevision so
+  // subsequent enumeration rebuilds the invalidated closure instead of assuming it's still valid!
+  {
+    const mockSession: NativeJointGraphSession = {
+      resetAndEnumerate: () => ({}),
+      updateAndEnumerate: () => ({}),
+      enumerateWithOverlay: () => ({}),
+      buildFrozenClosure: (hubs) => {
+        buildClosureCalls++;
+        return { baseRevision: buildClosureCalls, hubCount: hubs.length, bucketCount: 1, totalPaths: 1, buildMs: 0.1 };
+      },
+      enumerateWithFrozenClosure: () => {
+        enumClosureCalls++;
+        return {};
+      },
+    };
+    const specs: TestEdgeSpec[] = [
+      { edgeId: "e:weth->usdc", poolAddress: POOL_A, tokenIn: WETH, tokenOut: USDC, quote: { amountIn: E18, amountOut: E18 } },
+      { edgeId: "e:usdc->weth", poolAddress: POOL_B, tokenIn: USDC, tokenOut: WETH, quote: { amountIn: E18, amountOut: E18 } },
+      // Standby-eligible edge without initial quote
+      { edgeId: "p:usdc->weth", poolAddress: POOL_P, tokenIn: USDC, tokenOut: WETH },
+    ];
+    const graph = new BackrunOverlayGraph({ sessionFactory: () => mockSession });
+    graph.applyPricing(makePricingPublication(specs));
+    graph.registerClosureHubTokens([WETH, USDC]);
+
+    graph.enumerateWithPostVictimOverlay(
+      [{ edgeId: "e:usdc->weth", amountIn: E18, amountOut: bpsOut(100) }],
+      { fundingTokens: [WETH], useFrozenClosure: true },
+    );
+    assert.equal(buildClosureCalls, 1);
+
+    // Calling ensureStandbySlots calls updateStandbySlots -> updateAndEnumerate (which clears Rust frozen_closure)
+    graph.ensureStandbySlots(["p:usdc->weth"]);
+    graph.enumerateWithPostVictimOverlay(
+      [{ edgeId: "e:usdc->weth", amountIn: E18, amountOut: bpsOut(100) }],
+      { fundingTokens: [WETH], useFrozenClosure: true },
+    );
+    assert.equal(buildClosureCalls, 2, "updateStandbySlots MUST invalidate JS closureBuiltRevision and trigger rebuild");
+    assert.equal(enumClosureCalls, 2);
+  }
+
+  // Part 2: Mid-await base-graph slot retirement + reuse during BOTH `await ensureClosureReadyAsync`
+  // AND `await enumerateWithFrozenClosureAsync` MUST fail closed with 0 corrupted edgeIds!
+  {
+    let receivedEnumAfterBuild = 0;
+    const mockSession: NativeJointGraphSession = {
+      resetAndEnumerate: () => ({}),
+      updateAndEnumerate: () => ({}),
+      enumerateWithOverlay: () => ({}),
+      buildFrozenClosureAsync: async (hubs) => {
+        await new Promise<void>((r) => {
+          releaseAsyncClosureBuild = r;
+        });
+        return { baseRevision: 1, hubCount: hubs.length, bucketCount: 1, totalPaths: 1, buildMs: 0.1 };
+      },
+      enumerateWithFrozenClosureAsync: async () => {
+        receivedEnumAfterBuild++;
+        return { stats: {}, cycles: [{ indices: [0, 1], num: 105n, den: 100n }] };
+      },
+    };
+    const specs1: TestEdgeSpec[] = [
+      { edgeId: "a:weth->usdc", poolAddress: POOL_A, tokenIn: WETH, tokenOut: USDC, quote: { amountIn: E18, amountOut: E18 } },
+      { edgeId: "b:usdc->weth", poolAddress: POOL_B, tokenIn: USDC, tokenOut: WETH, quote: { amountIn: E18, amountOut: E18 } },
+      { edgeId: "c:dai->wbtc", poolAddress: POOL_C, tokenIn: DAI, tokenOut: WBTC },
+    ];
+    const graph = new BackrunOverlayGraph({ sessionFactory: () => mockSession });
+    graph.applyPricing(makePricingPublication(specs1, 1));
+    graph.registerClosureHubTokens([WETH, USDC]);
+
+    const inFlight = graph.enumerateWithPostVictimOverlayAsync(
+      [{ edgeId: "a:weth->usdc", amountIn: E18, amountOut: bpsOut(200) }],
+      { fundingTokens: [WETH], useFrozenClosure: true },
+    );
+    // While suspended in `await ensureClosureReadyAsync`, retire slot 1 (`b:usdc->weth`) and recycle slot 1 for `c:dai->wbtc`!
+    graph.applyPricing(
+      makePricingPublication(
+        [
+          { edgeId: "a:weth->usdc", poolAddress: POOL_A, tokenIn: WETH, tokenOut: USDC, quote: { amountIn: E18, amountOut: E18 } },
+          { edgeId: "b:usdc->weth", poolAddress: POOL_B, tokenIn: USDC, tokenOut: WETH },
+          { edgeId: "c:dai->wbtc", poolAddress: POOL_C, tokenIn: DAI, tokenOut: WBTC, quote: { amountIn: E18, amountOut: E18 } },
+        ],
+        2,
+      ),
+    );
+    releaseAsyncClosureBuild?.();
+    const res1 = await inFlight;
+    assert.equal(receivedEnumAfterBuild, 0, "mutated base revision during ensureClosureReadyAsync MUST abort before feeding stale slot indices to Rust");
+    assert.equal(res1.candidates.length, 0);
+  }
+
+  // Part 3: Regular base-graph slot recycled WHILE suspended inside `await enumerateWithFrozenClosureAsync`
+  {
+    const mockSession: NativeJointGraphSession = {
+      resetAndEnumerate: () => ({}),
+      updateAndEnumerate: () => ({}),
+      enumerateWithOverlay: () => ({}),
+      buildFrozenClosureAsync: async (hubs) => ({ baseRevision: 1, hubCount: hubs.length, bucketCount: 1, totalPaths: 1, buildMs: 0.1 }),
+      enumerateWithFrozenClosureAsync: async () => {
+        await new Promise<void>((r) => {
+          releaseAsyncEnum = r;
+        });
+        // Returns pre-mutation slot path [0, 1] where slot 1 used to be `b:usdc->weth`!
+        return { stats: {}, cycles: [{ indices: [0, 1], num: 105n, den: 100n }] };
+      },
+    };
+    const specs: TestEdgeSpec[] = [
+      { edgeId: "a:weth->usdc", poolAddress: POOL_A, tokenIn: WETH, tokenOut: USDC, quote: { amountIn: E18, amountOut: E18 } },
+      { edgeId: "b:usdc->weth", poolAddress: POOL_B, tokenIn: USDC, tokenOut: WETH, quote: { amountIn: E18, amountOut: E18 } },
+      { edgeId: "c:dai->wbtc", poolAddress: POOL_C, tokenIn: DAI, tokenOut: WBTC },
+    ];
+    const graph = new BackrunOverlayGraph({ sessionFactory: () => mockSession });
+    graph.applyPricing(makePricingPublication(specs, 1));
+    graph.registerClosureHubTokens([WETH, USDC]);
+    await graph.buildFrozenClosureAsync({ extraHubTokens: [WETH, USDC] });
+
+    const inFlight = graph.enumerateWithPostVictimOverlayAsync(
+      [{ edgeId: "a:weth->usdc", amountIn: E18, amountOut: bpsOut(200) }],
+      { fundingTokens: [WETH], useFrozenClosure: true },
+    );
+    // While Rust worker is running, retire `b:usdc->weth` (slot 1) and recycle slot 1 to `c:dai->wbtc`!
+    graph.applyPricing(
+      makePricingPublication(
+        [
+          { edgeId: "a:weth->usdc", poolAddress: POOL_A, tokenIn: WETH, tokenOut: USDC, quote: { amountIn: E18, amountOut: E18 } },
+          { edgeId: "b:usdc->weth", poolAddress: POOL_B, tokenIn: USDC, tokenOut: WETH },
+          { edgeId: "c:dai->wbtc", poolAddress: POOL_C, tokenIn: DAI, tokenOut: WBTC, quote: { amountIn: E18, amountOut: E18 } },
+        ],
+        2,
+      ),
+    );
+    releaseAsyncEnum?.();
+    const res2 = await inFlight;
+    assert.equal(res2.candidates.length, 0, "recycled regular base-graph slot during async enum MUST be rejected instead of emitting [a:weth->usdc, c:dai->wbtc]");
+  }
+});

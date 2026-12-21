@@ -305,7 +305,7 @@ test("P0-3: high-water-mark anti-poisoning in live & dry-run (0x17 Route A 0.001
     assert.equal(f5.accepted, false);
     assert.equal(f5.rejectedReason, "state_stream_bid_below_step_threshold");
 
-    // --- Part 2: Live in-flight race via enqueueStateStreamWave — ZERO RPC nonce / balance / sign calls on Frame 2 reuse! ---
+    // --- Part 2: Confirmed-only reuse via enqueueStateStreamWave + Astra A-P0-2 unconfirmed in-flight regressions ---
     let nonceCalls = 0;
     let balanceCalls = 0;
     let holdFirstSend: (() => void) | undefined;
@@ -371,12 +371,42 @@ test("P0-3: high-water-mark anti-poisoning in live & dry-run (0x17 Route A 0.001
     assert.equal(nonceCalls, 1);
     assert.equal(balanceCalls, 1);
 
-    // Wait briefly so HTTP #1 is actively in-flight
+    // Wait briefly so HTTP #1 is actively in-flight (unconfirmed)
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(waveSentCount, 1);
 
-    // Frame 2 arrives WHILE Frame 1 is still in-flight: identical innerExecuteCalldataHex, bid drops to 0.0003!
-    // MUST skip BEFORE getOwnerNonce / getOwnerBalanceWei / signBackrunTarget AND refresh active valuation!
+    // Astra A-P0-2: While Rev 1 is still unconfirmed `deliveryState === "in-flight"`, Frame 1b MUST NOT
+    // prematurely return `reused_dynamic_in_flight` (protects against HTTP 5xx loss, expiring queued
+    // `dequeueGuard`s, and `endpointAcceptedByLane` bid-floor traps).
+    const wUnconfirmed = await waveLiveExec.enqueueStateStreamWave(
+      makeWave({
+        victimTxHash: ethers.id("race:seq1b"),
+        coinbaseBidWei: 1_100_000_000_000_000n,
+        sweepMode: "v5-dynamic-0x17",
+        executeCalldataHex: INNER_ROUTE_A,
+      }),
+      {
+        streamName: "bombora",
+        connectionEpoch: 1,
+        snapshotSeq: 2,
+        pinnedVenueDigests: { [venueA]: "dig1b" },
+        currentVenueDigests: { [venueA]: "dig1b" },
+      },
+    );
+    assert.equal(wUnconfirmed.accepted, true);
+    assert.equal(wUnconfirmed.queued, true, "unconfirmed in-flight rev must NOT short-circuit reuse");
+    assert.equal(wUnconfirmed.revision, 2);
+    assert.equal(waveLiveExec.stats().dynamicReusedCount, 0);
+
+    // Confirm delivery so `activeStateStreamBundle.deliveryState === "accepted"`!
+    holdFirstSend?.();
+    await waveLiveExec.flushDeliveries();
+    const nonceAfterConfirm = nonceCalls;
+    const balanceAfterConfirm = balanceCalls;
+    const sentAfterConfirm = waveSentCount;
+
+    // Frame 2 arrives AFTER Rev 2 is confirmed `"accepted"`: identical innerExecuteCalldataHex, bid drops to 0.0003!
+    // MUST skip BEFORE getOwnerNonce / getOwnerBalanceWei / signBackrunTarget AND refresh active valuation + endpointAcceptedByLane!
     const w2 = await waveLiveExec.enqueueStateStreamWave(
       makeWave({
         victimTxHash: ethers.id("race:seq2"),
@@ -387,23 +417,20 @@ test("P0-3: high-water-mark anti-poisoning in live & dry-run (0x17 Route A 0.001
       {
         streamName: "bombora",
         connectionEpoch: 1,
-        snapshotSeq: 2,
+        snapshotSeq: 3,
         pinnedVenueDigests: { [venueA]: "dig2" },
         currentVenueDigests: { [venueA]: "dig2" },
       },
     );
     assert.equal(w2.accepted, true);
     assert.equal(w2.queued, false);
-    assert.equal(w2.revision, 1);
-    assert.equal(nonceCalls, 1, "reused dynamic wave MUST NOT hit RPC getOwnerNonce");
-    assert.equal(balanceCalls, 1, "reused dynamic wave MUST NOT hit RPC getOwnerBalanceWei");
+    assert.equal(w2.revision, 2);
+    assert.equal(nonceCalls, nonceAfterConfirm, "reused dynamic wave MUST NOT hit RPC getOwnerNonce");
+    assert.equal(balanceCalls, balanceAfterConfirm, "reused dynamic wave MUST NOT hit RPC getOwnerBalanceWei");
+    assert.equal(waveSentCount, sentAfterConfirm, "reused dynamic wave MUST NOT send HTTP replacement");
     assert.equal(waveLiveExec.stats().dynamicReusedCount, 1);
 
-    // Now Frame 1's HTTP ACK resolves AFTER Frame 2 refreshed valuation to 0.0003!
-    holdFirstSend?.();
-    await waveLiveExec.flushDeliveries();
-
-    // Frame 3 (Route B at 0.0006) MUST replace on wire (proving delayed ACK from Frame 1 did NOT poison endpointAcceptedByLane with 0.0010)!
+    // Frame 3 (Route B at 0.0006) MUST replace on wire (proving confirmed dynamic refresh updated both activeStateStreamBundle and endpointAcceptedByLane)!
     const w3 = await waveLiveExec.submitStateStreamWave(
       makeWave({
         victimTxHash: ethers.id("race:seq3"),
@@ -414,15 +441,127 @@ test("P0-3: high-water-mark anti-poisoning in live & dry-run (0x17 Route A 0.001
       {
         streamName: "bombora",
         connectionEpoch: 1,
-        snapshotSeq: 3,
+        snapshotSeq: 4,
         pinnedVenueDigests: { [venueB]: "digB2" },
         currentVenueDigests: { [venueA]: "dig2", [venueB]: "digB2" },
       },
     );
-    assert.equal(w3.accepted, true, "Route B (0.0006) MUST replace after in-flight dynamic refresh + delayed ACK");
-    assert.equal(w3.revision, 2);
-    assert.equal(nonceCalls, 2);
-    assert.equal(waveSentCount, 2);
+    assert.equal(w3.accepted, true, "Route B (0.0006) MUST replace after confirmed dynamic refresh");
+    assert.equal(w3.revision, 3);
+    assert.equal(nonceCalls, nonceAfterConfirm + 1);
+    assert.equal(waveSentCount, sentAfterConfirm + 1);
+
+    // --- Part 3: Astra A-P0-2 Path A & Path B regressions (queued lane.pending + expiring dequeueGuard & bid-floor trap) ---
+    {
+      let releaseRev0b: (() => void) | undefined;
+      const deliveredTxHashes: string[] = [];
+      let sendIdx = 0;
+      const laneExec = new BuilderBundleExecutor({
+        bundleMode: "state-stream-atomic",
+        builderNames: "bombora",
+        dryRun: false,
+        allowLiveSubmission: true,
+        signerPrivateKey: liveWallet.privateKey,
+        executorAddress: EXECUTOR,
+        creditLiveMarkerPath: MISSING_CREDIT_MARKER,
+        stateStreamMinBidStepBps: 500,
+        stateStreamMinBidStepWei: 5_000_000_000_000n,
+        transport: {
+          async sendToBuilder(builder, _bundle, _w, _s, obs) {
+            obs.beforeSend?.();
+            obs.onDispatch?.();
+            sendIdx++;
+            if (sendIdx === 2) {
+              await new Promise<void>((r) => {
+                releaseRev0b = r;
+              });
+            }
+            deliveredTxHashes.push(obs.txHash);
+            return { builder: builder.name, accepted: true, bundleHash: `0x${sendIdx.toString(16).padStart(64, "0")}` };
+          },
+          async cancelAtBuilder() {
+            return true;
+          },
+        },
+      });
+
+      // Rev 0 accepted at 0.008 ETH -> seeds endpointAcceptedByLane = { rev: 0, bid: 0.008 }
+      const r0 = await laneExec.submitStateStreamBundle(
+        makeBundleReq({
+          signalId: ethers.id("ap02:rev0"),
+          snapshotSeq: 1,
+          signedArbRawTx: rawA1,
+          coinbaseBidWei: 8_000_000_000_000_000n,
+          sweepMode: "v5-dynamic-0x17",
+          innerExecuteCalldataHex: INNER_ROUTE_B,
+          pinnedVenueDigests: { [venueB]: "v0" },
+          currentVenueDigests: { [venueA]: "a0", [venueB]: "v0" },
+        }),
+      );
+      assert.equal(r0.accepted, true);
+
+      // Rev 0b (different sweepMode so it genuinely goes on wire & blocks lane.inFlight at 0.009 ETH)
+      const r0b = await laneExec.enqueueStateStreamBundle(
+        makeBundleReq({
+          signalId: ethers.id("ap02:rev0b"),
+          snapshotSeq: 2,
+          signedArbRawTx: rawA2,
+          coinbaseBidWei: 9_000_000_000_000_000n,
+          sweepMode: "v2-native-0x10",
+          innerExecuteCalldataHex: INNER_ROUTE_B,
+          pinnedVenueDigests: { [venueB]: "v0b" },
+          currentVenueDigests: { [venueA]: "a0", [venueB]: "v0b" },
+        }),
+      );
+      assert.equal(r0b.accepted, true);
+      await new Promise((r) => setTimeout(r, 15));
+
+      // Snapshot 1 enqueues Rev 1 (0x17 Route A, bid=0.010) into lane.pending with an EXPIRING dequeueGuard!
+      let snap1Expired = false;
+      const r1 = await laneExec.enqueueStateStreamBundle(
+        makeBundleReq({
+          signalId: ethers.id("ap02:snap1"),
+          snapshotSeq: 3,
+          signedArbRawTx: rawB,
+          coinbaseBidWei: 10_000_000_000_000_000n,
+          sweepMode: "v5-dynamic-0x17",
+          innerExecuteCalldataHex: INNER_ROUTE_A,
+          pinnedVenueDigests: { [venueA]: "a1" },
+          currentVenueDigests: { [venueA]: "a1", [venueB]: "v0b" },
+          dequeueGuard: () => (snap1Expired ? "quote_expired" : null),
+        }),
+      );
+      assert.equal(r1.accepted, true);
+
+      // Snapshot 2 refreshes quote (non-expiring dequeueGuard, same innerScript A, bid=0.011):
+      // Because Rev 1 is NOT yet confirmed ("in-flight" in lane.pending), Snapshot 2 MUST coalesce
+      // lane.pending with its fresh dequeueGuard instead of short-circuiting via reused_dynamic_in_flight!
+      const rawSnap2 = await signRaw("55");
+      const r2 = await laneExec.enqueueStateStreamBundle(
+        makeBundleReq({
+          signalId: ethers.id("ap02:snap2"),
+          snapshotSeq: 4,
+          signedArbRawTx: rawSnap2,
+          coinbaseBidWei: 11_000_000_000_000_000n,
+          sweepMode: "v5-dynamic-0x17",
+          innerExecuteCalldataHex: INNER_ROUTE_A,
+          pinnedVenueDigests: { [venueA]: "a2" },
+          currentVenueDigests: { [venueA]: "a2", [venueB]: "v0b" },
+          dequeueGuard: () => null,
+        }),
+      );
+      assert.equal(r2.accepted, true);
+      assert.equal(laneExec.stats().dynamicReusedCount, 0, "queued lane.pending rev must NEVER trigger dynamic reuse");
+
+      // Expire Snapshot 1 BEFORE releasing Rev 0b -> Snapshot 2 MUST still be delivered on wire!
+      snap1Expired = true;
+      releaseRev0b?.();
+      await laneExec.flushDeliveries();
+      assert.ok(
+        deliveredTxHashes.includes(ethers.keccak256(rawSnap2)),
+        "Snapshot 2 MUST reach builder even after Snapshot 1's dequeueGuard expires",
+      );
+    }
   } finally {
     permit.restore();
   }

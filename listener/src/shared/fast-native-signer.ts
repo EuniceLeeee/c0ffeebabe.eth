@@ -1,4 +1,7 @@
+import { createHash } from "node:crypto";
+import { readFileSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ethers } from "ethers";
 
@@ -55,9 +58,58 @@ const HASH_32_HEX_RE = /^0x[0-9a-fA-F]{64}$/;
 const SIG_65_HEX_RE = /^0x[0-9a-fA-F]{130}$/;
 
 const require = createRequire(import.meta.url);
-const NATIVE_ADDON_PATH = fileURLToPath(
-  new URL("../../rust-enumerator/blockscan_enumerator.node", import.meta.url),
+const RUST_ENUMERATOR_ROOT = fileURLToPath(
+  new URL("../../rust-enumerator/", import.meta.url),
 );
+const RUST_ENUMERATOR_API_VERSION = 2;
+const NATIVE_ADDON_PATH = join(RUST_ENUMERATOR_ROOT, "blockscan_enumerator.node");
+
+function sha256Hex(bytes: string | Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+/**
+ * Hash-pins `blockscan_enumerator.node` against `blockscan_enumerator.build.json` and the
+ * complete local Rust sources (`Cargo.toml`, `Cargo.lock`, `build.rs`, `src/**`) before passing
+ * live signing private keys across the native C-ABI boundary. Kept self-contained in `shared/`
+ * to preserve module boundaries.
+ */
+export function verifyNativeSignerArtifact(
+  rustRootDir: string = RUST_ENUMERATOR_ROOT,
+): { readonly sourceSha256: string; readonly binarySha256: string } {
+  const receiptPath = join(rustRootDir, "blockscan_enumerator.build.json");
+  const binaryPath = join(rustRootDir, "blockscan_enumerator.node");
+  const receipt = JSON.parse(readFileSync(receiptPath, "utf8")) as Record<string, unknown>;
+  const files = ["Cargo.toml", "Cargo.lock", "build.rs"];
+  const visit = (relative: string): void => {
+    for (const entry of readdirSync(join(rustRootDir, relative), { withFileTypes: true })) {
+      const name = `${relative}/${entry.name}`;
+      if (entry.isDirectory()) visit(name);
+      else if (entry.isFile()) files.push(name);
+      else throw new Error("Rust native signer source must contain regular files only");
+    }
+  };
+  visit("src");
+  const sourceSha256 = sha256Hex(
+    JSON.stringify(
+      files
+        .sort()
+        .map((name) => [name, sha256Hex(readFileSync(join(rustRootDir, name)))]),
+    ),
+  );
+  const binarySha256 = sha256Hex(readFileSync(binaryPath));
+  if (
+    receipt.apiVersion !== RUST_ENUMERATOR_API_VERSION ||
+    receipt.profile !== "release" ||
+    receipt.platform !== process.platform ||
+    receipt.arch !== process.arch ||
+    receipt.sourceSha256 !== sourceSha256 ||
+    receipt.binarySha256 !== binarySha256
+  ) {
+    throw new Error("Native signer Rust artifact is stale or incompatible");
+  }
+  return { sourceSha256, binarySha256 };
+}
 
 let nativeLoadAttempted = false;
 let cachedNativeAddon: FastNativeSignerAddon | null = null;
@@ -69,6 +121,7 @@ function loadDefaultNativeAddon(): FastNativeSignerAddon | null {
   if (!nativeLoadAttempted) {
     nativeLoadAttempted = true;
     try {
+      verifyNativeSignerArtifact(RUST_ENUMERATOR_ROOT);
       const loaded = require(NATIVE_ADDON_PATH) as FastNativeSignerAddon | null | undefined;
       cachedNativeAddon = loaded && typeof loaded === "object" ? loaded : null;
     } catch {

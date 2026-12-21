@@ -119,7 +119,7 @@ test("0x17 wire spec: magic detection, exact 31-byte header layout, 0x15 strippi
   assert.equal(BOTVM_DYNAMIC_WETH_SWEEP_OPCODE, 0x17);
   assert.equal(BOTVM_V5_DYNAMIC_SWEEP_MAGIC_HEX, "424f54564d563517");
   assert.equal(Buffer.from(BOTVM_V5_DYNAMIC_SWEEP_MAGIC_HEX, "hex").toString("binary"), "BOTVMV5\x17");
-  assert.equal(DYNAMIC_WETH_SWEEP_GAS_OVERHEAD, 18_500n);
+  assert.equal(DYNAMIC_WETH_SWEEP_GAS_OVERHEAD, 25_000n);
 
   assert.equal(supportsBotVmV5DynamicSweep(undefined), false);
   assert.equal(supportsBotVmV5DynamicSweep("0x"), false);
@@ -373,9 +373,9 @@ test("P0-2: v5DynamicSweep prefers 0x17 over 0x08 even with rich wallet, falls b
     "0x08 had a higher static bid, yet 0x17 dynamic profit-sharing must still be preferred",
   );
 
-  // 2) Thin deal that FAILS under 0x17 (18.5k gas) but CLEARS minNet under 0x08 (3.5k + 2k buffer):
+  // 2) Thin deal that FAILS under 0x17 (25k gas) but CLEARS minNet under 0x08 (3.5k + 2k buffer):
   const highBaseFee = 3_000_000_000n; // 3 gwei
-  // 0x17 base = (182_000 + 18_500) * 3 gwei = 601_500_000_000_000 wei
+  // 0x17 base = (182_000 + 25_000) * 3 gwei = 621_000_000_000_000 wei
   // 0x08 upper base = (182_000 + 3_500 + 2_000) * 3 gwei = 562_500_000_000_000 wei
   // gross = 585_000_000_000_000 wei -> negative under 0x17, positive under 0x08!
   const thinRescue = selectOptimalWethBribeMode({

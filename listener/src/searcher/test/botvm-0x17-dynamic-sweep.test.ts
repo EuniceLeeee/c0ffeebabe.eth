@@ -12,6 +12,8 @@ import {
 import {
   buildFastWethSweepCalldata,
   buildNativeCoinbaseSweepCalldata,
+  buildOptimalWethSweepCalldata,
+  DYNAMIC_WETH_SWEEP_GAS_OVERHEAD,
   supportsBotVmNativeCoinbaseSweep,
   supportsBotVmV3FastOpcodes,
   supportsBotVmV4DynamicOpcodes,
@@ -26,7 +28,7 @@ import {
   supportsBotVmV4TrySubscripts,
   supportsBotVmV5DynamicSweep,
 } from "../../shared/executor/botvm-executor.js";
-import { cappedBribeWei } from "../../shared/submission-fees.js";
+import { cappedBribeWei, selectOptimalWethBribeMode } from "../../shared/submission-fees.js";
 
 const OWNER = "0x1000000000000000000000000000000000000001";
 const EXECUTOR = "0x1000000000000000000000000000000000000002";
@@ -1285,6 +1287,206 @@ test("BotVM v5 0x17 DYNAMIC_WETH_SWEEP full Anvil osaka EVM suite", { timeout: 6
       assert.equal(res.ok, true, `0x16 inside 0x17 failed: ${res.revertReason}`);
       assert.equal(res.coinbaseDelta, exp.bribeWei);
       assert.equal(res.executorWethAfter, 0n);
+    }
+
+    // A-P0-1 Regression: realistic WETH9 (keccak256(addr, 3) mapping + SSTORE non-zero->non-zero->original
+    // + LOG2(Withdrawal) + 2300-gas transfer) + dust-seeded preWeth + non-empty EOA coinbase on thin arbs
+    // (both with top-level 0x15 guard stripped and legacy unwrapped inner script).
+    // Asserts ownerNetDelta >= minNetProfitWei (ZERO net EOA ETH loss at 99% bribe).
+    {
+      const WITHDRAWAL_TOPIC = BigInt(ethers.id("Withdrawal(address,uint256)"));
+      const REALISTIC_WETH9_CODE = assembleMini((b) => {
+        // if calldatasize() == 32 -> credit(caller, cd[0..32]) at keccak256(caller, 3)
+        b.op(0x36); b.push(32); b.op(0x14); b.pushLbl("credit"); b.op(0x57);
+        // sel = calldataload(0) >> 224
+        b.push(0); b.op(0x35); b.push(224); b.op(0x1c);
+        b.op(0x80); b.push(0x2e1a7d4dn); b.op(0x14); b.pushLbl("withdraw"); b.op(0x57);
+        b.push(0x70a08231n); b.op(0x14); b.pushLbl("balanceOf"); b.op(0x57);
+        b.pushLbl("rev"); b.op(0x56);
+
+        b.label("balanceOf");
+        b.push(4); b.op(0x35); b.push(0x00); b.op(0x52);
+        b.push(3); b.push(0x20); b.op(0x52);
+        b.push(0x40); b.push(0x00); b.op(0x20, 0x54);
+        b.push(0x00); b.op(0x52); b.push(0x20); b.push(0x00); b.op(0xf3);
+
+        b.label("credit");
+        b.op(0x33); b.push(0x00); b.op(0x52);
+        b.push(3); b.push(0x20); b.op(0x52);
+        b.push(0x40); b.push(0x00); b.op(0x20); // [slot]
+        b.op(0x80, 0x54); b.push(0); b.op(0x35, 0x01); b.op(0x90, 0x55, 0x00);
+
+        b.label("withdraw");
+        b.op(0x50); // pop sel
+        b.op(0x33); b.push(0x00); b.op(0x52);
+        b.push(3); b.push(0x20); b.op(0x52);
+        b.push(0x40); b.push(0x00); b.op(0x20); // [slot]
+        b.op(0x80, 0x54); // [slot, bal]
+        b.push(4); b.op(0x35); // [slot, bal, wad]
+        b.op(0x80, 0x82, 0x10); b.pushLbl("rev"); b.op(0x57); // bal < wad -> rev
+        b.op(0x80, 0x91, 0x03); // [slot, wad, bal-wad]
+        b.op(0x90, 0x91, 0x55); // sstore(slot, bal-wad) -> stack: [wad]
+        // 2300-gas transfer(caller, wad)
+        b.push(0); b.push(0); b.push(0); b.push(0); b.op(0x84); b.op(0x33); b.push(2300); b.op(0xf1);
+        b.op(0x15); b.pushLbl("rev"); b.op(0x57);
+        // LOG2(Withdrawal(caller, wad))
+        b.push(0x00); b.op(0x52); // mem[0] = wad
+        b.op(0x33); b.push(WITHDRAWAL_TOPIC); b.push(0x20); b.push(0x00); b.op(0xa2, 0x00);
+
+        b.label("rev");
+        b.push(0); b.push(0); b.op(0xfd);
+      });
+
+      const wethExecSlot = ethers.keccak256(
+        ethers.AbiCoder.defaultAbiCoder().encode(["address", "uint256"], [EXECUTOR, 3n]),
+      );
+      const realisticBaseFee = 10_000_000_000n; // 10 gwei
+      const dustPreWeth = 50_000_000_000_000_000n; // 0.05 WETH dust
+      const minNet = 1_000_000_000_000n; // 1e12 wei
+      const thinDistributable = 6_000_000_000_000n; // 6e12 wei
+
+      const runRealisticSim = async (data: string) => {
+        const httpResp = await fetch(rpcUrl, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 901,
+            method: "eth_simulateV1",
+            params: [
+              {
+                validation: true,
+                blockStateCalls: [
+                  {
+                    blockOverrides: {
+                      feeRecipient: COINBASE,
+                      baseFeePerGas: ethers.toBeHex(realisticBaseFee),
+                      gasLimit: ethers.toBeHex(30_000_000n),
+                    },
+                    stateOverrides: {
+                      [OWNER]: { balance: ethers.toBeHex(ownerStartBal) },
+                      [INSPECTOR_CALLER]: { balance: ethers.toBeHex(ownerStartBal) },
+                      [COINBASE]: { balance: "0x1" }, // non-empty warm EOA coinbase
+                      [EXECUTOR]: { code: vm5.code, balance: "0x0" },
+                      [WETH]: {
+                        code: REALISTIC_WETH9_CODE,
+                        balance: ethers.toBeHex(10_000_000_000_000_000_000n),
+                        stateDiff: { [wethExecSlot]: ethers.toBeHex(dustPreWeth, 32) },
+                      },
+                      [INSPECTOR]: { code: INSPECTOR_CODE },
+                    },
+                    calls: [
+                      {
+                        from: OWNER,
+                        to: EXECUTOR,
+                        data,
+                        gas: ethers.toBeHex(1_000_000n),
+                        maxFeePerGas: ethers.toBeHex(realisticBaseFee),
+                        maxPriorityFeePerGas: "0x0",
+                      },
+                      {
+                        from: INSPECTOR_CALLER,
+                        to: INSPECTOR,
+                        data: ethers.AbiCoder.defaultAbiCoder().encode(["address", "address"], [OWNER, EXECUTOR]),
+                        gas: "0x40000",
+                        maxFeePerGas: ethers.toBeHex(realisticBaseFee),
+                        maxPriorityFeePerGas: "0x0",
+                      },
+                    ],
+                  },
+                ],
+              },
+              "latest",
+            ],
+          }),
+        });
+        const res = (await httpResp.json()) as {
+          error?: { message: string };
+          result?: Array<{ calls: Array<{ status: string; gasUsed: string; returnData: string }> }>;
+        };
+        assert.ifError(res.error);
+        const [tx, inspect] = res.result![0]!.calls;
+        assert.equal(tx!.status, "0x1", `realistic WETH9 tx reverted: ${decodeRevertReason(tx!.returnData)}`);
+        assert.equal(inspect!.status, "0x1");
+        const [cbBal, ownBal, wethBal] = ethers.AbiCoder.defaultAbiCoder().decode(
+          ["uint256", "uint256", "uint256"],
+          inspect!.returnData,
+        ) as unknown as [bigint, bigint, bigint];
+        return {
+          gasUsed: BigInt(tx!.gasUsed),
+          coinbaseDelta: cbBal - 1n,
+          ownerNetDelta: ownBal - ownerStartBal,
+          executorWethAfter: wethBal,
+        };
+      };
+
+      // Test BOTH (a) top-level 0x15 wrapped executeRaw and (b) legacy unwrapped executeRaw
+      const probeGross = 500_000_000_000_000n;
+      const innerRaw = encodeCreditWeth(probeGross);
+      const wrapped0x15 = concatBytes(
+        Uint8Array.of(0x15),
+        ethers.getBytes(WETH),
+        ethers.getBytes(ethers.toBeHex(1n, 12)),
+        innerRaw,
+      );
+
+      for (const [label, probeScript] of [
+        ["with top-level 0x15", wrapped0x15],
+        ["legacy without 0x15", innerRaw],
+      ] as const) {
+        const probeSim = await runRealisticSim(buildRawExecuteCalldata(probeScript));
+        const rawSwapGasUsed = probeSim.gasUsed;
+        const thinGross = (rawSwapGasUsed + DYNAMIC_WETH_SWEEP_GAS_OVERHEAD) * realisticBaseFee + thinDistributable;
+        const thinInner = encodeCreditWeth(thinGross);
+        const thinExecCalldata = buildRawExecuteCalldata(
+          label === "with top-level 0x15"
+            ? concatBytes(
+                Uint8Array.of(0x15),
+                ethers.getBytes(WETH),
+                ethers.getBytes(ethers.toBeHex(1n, 12)),
+                thinInner,
+              )
+            : thinInner,
+        );
+
+        const sel = selectOptimalWethBribeMode({
+          rawSwapGasUsed,
+          nextBaseFee: realisticBaseFee,
+          grossProfitWeth: thinGross,
+          minNetProfitWei: minNet,
+          walletBalance: ownerStartBal,
+          preWethBalance: dustPreWeth,
+          executeCalldataHex: thinExecCalldata,
+          nativeSweepSupported: true,
+          fastV3SweepSupported: true,
+          dynamicShareSweepSupported: true,
+          preferDynamicShareSweep: true,
+          shareBps: 9900n,
+          computeBribeWei: (d) => cappedBribeWei(d, 9900n, minNet),
+        });
+        assert.ok(sel && sel.dynamicShareSweep, `${label}: expected 0x17 selection`);
+        const built = buildOptimalWethSweepCalldata({
+          executeCalldataHex: thinExecCalldata,
+          botvmAddress: EXECUTOR,
+          ownerAddress: OWNER,
+          preWethBalance: dustPreWeth,
+          grossProfitWeth: thinGross,
+          bribeWei: sel.coinbaseBidWei,
+          nativeSweepSupported: true,
+          fastV3SweepSupported: true,
+          dynamicShareSweepSupported: true,
+          dynamicShareParams: sel.dynamicShareSweep,
+        });
+        assert.equal(built.mode, "v5-dynamic-0x17");
+
+        const actual = await runRealisticSim(built.calldataHex);
+        assert.ok(
+          actual.ownerNetDelta >= minNet,
+          `${label}: thin 0x17 trade suffered net EOA ETH underpayment! actualGas=${actual.gasUsed} ` +
+            `budgetedGas=${sel.dynamicShareSweep.baseBilledGas} ownerNetDelta=${actual.ownerNetDelta} < minNet=${minNet}`,
+        );
+        assert.equal(actual.executorWethAfter, dustPreWeth, `${label}: dust preWeth must remain untouched`);
+      }
     }
   });
 });

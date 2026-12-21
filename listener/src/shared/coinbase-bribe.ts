@@ -53,11 +53,15 @@ export const BOTVM_DYNAMIC_WETH_SWEEP_OPCODE = 0x17;
 export const BOTVM_V5_DYNAMIC_SWEEP_MAGIC_HEX = "424f54564d563517";
 export const FAST_WETH_SWEEP_GAS_OVERHEAD = 15_000n;
 /**
- * Measured gas delta for BotVM v5 opcode `0x17` (`DYNAMIC_WETH_SWEEP`: pre/post
- * WETH delta + dynamic gas/profit-sharing coinbase payout + owner ETH sweep,
- * ~18.2k measured vs `0x10`'s 18k).
+ * Mainnet-safe gas overhead for BotVM v5 opcode `0x17` (`DYNAMIC_WETH_SWEEP`:
+ * pre/post WETH.balanceOf + WETH.withdraw on dust-seeded slot + LOG2(Withdrawal)
+ * + 3 non-zero ETH transfers + dynamic gas/profit-sharing arithmetic + variance
+ * buffer for Solidity 0.4.18 WETH9 & smart-contract builder coinbases).
+ * Empirically measured on Anvil Osaka: ~20.3k (0x15 stripped) to ~22.0k (legacy
+ * inner script), + ~0.5k Solidity 0.4.18 WETH9 + ~2.5k contract coinbase margin.
+ * Ultra-thin trades below this threshold cleanly fall back to `gas-priority-fee` + `0x08`.
  */
-export const DYNAMIC_WETH_SWEEP_GAS_OVERHEAD = 18_500n;
+export const DYNAMIC_WETH_SWEEP_GAS_OVERHEAD = 25_000n;
 /**
  * Measured mainnet BotVM v3 gas overhead of appending trailing opcode `0x08`
  * (`ASSERT_BALANCE_GTE(WETH, preWeth + requiredProfit)`): 3,275 gas measured

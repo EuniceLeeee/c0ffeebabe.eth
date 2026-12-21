@@ -1634,3 +1634,124 @@ test("6. Closure-Guided Block-Start Prewarm Wiring: BackrunOverlayGraph.getClosu
     await runner.close();
   }
 });
+
+test("7. B-P0-2: Stale-block r3a=shadow & lagging r2/r3a frames NEVER trigger fake reorg or wipe live Block N+1 caches", async () => {
+  const hN = makeHeader(26_676_600, "a0", "90");
+  const hN1 = makeHeader(26_676_601, "b1", "a0");
+  const world = buildConcaveArbWorld({ includeColdTickSlot: true });
+
+  const runner = new StateStreamLocalR2Runner({
+    mode: "on",
+    r3aMode: "shadow",
+    enableBackgroundLearner: false,
+  });
+
+  try {
+    // Sync runner cleanly to Block N, then advance canonically to Block N+1.
+    await runner.setBlock({
+      header: hN,
+      feeRecipient: FEE_RECIPIENT,
+      baseAccounts: world.baseAccounts,
+      baseStorage: world.baseStorage,
+      triggerPrewarm: false,
+    });
+    const setN1 = await runner.setBlock({
+      header: hN1,
+      feeRecipient: FEE_RECIPIENT,
+      baseAccounts: world.baseAccounts,
+      baseStorage: world.baseStorage,
+      triggerPrewarm: false,
+    });
+    assert.equal(setN1.ok, true);
+    assert.equal(setN1.isReorg, false);
+    assert.equal(runner.stats().reorgResets, 0);
+
+    const targetEnvN = {
+      number: hN.number + 1,
+      timestamp: hN.timestamp + 12,
+      gasLimit: Number(hN.gasLimit),
+      baseFeePerGas: Number(hN.baseFeePerGas ?? 1n),
+      feeRecipient: FEE_RECIPIENT,
+      excessBlobGas: 0,
+    };
+    const targetEnvN1 = {
+      number: hN1.number + 1,
+      timestamp: hN1.timestamp + 12,
+      gasLimit: Number(hN1.gasLimit),
+      baseFeePerGas: Number(hN1.baseFeePerGas ?? 1n),
+      feeRecipient: FEE_RECIPIENT,
+      excessBlobGas: 0,
+    };
+
+    // (1) Detached Block N `scheduleR3aShadowDiff` fires AFTER head moved to N+1 -> MUST drop without calling setBlock!
+    runner.scheduleR3aShadowDiff({
+      header: hN,
+      targetEnv: targetEnvN,
+      cycles: [
+        {
+          id: "stale-shadow-cycle",
+          profitToken: WETH,
+          executor: EXECUTOR,
+          owner: OWNER,
+          calls: [{ amountHex: "0x1000", data: "0x" }],
+        },
+      ],
+      expected: [{ cycleId: "stale-shadow-cycle", amountHex: "0x1000", success: true, grossProfit: 1n }],
+    });
+    await runner.waitForR3aShadow();
+    assert.equal(runner.stats().r3aShadow.framesScheduled, 0, "stale-block shadow diff must drop immediately");
+    assert.equal(runner.stats().reorgResets, 0, "stale shadow diff must NEVER trigger fake reorg");
+
+    // (2) Lagging Block N `runEnvelopes` AND `runR3aLocalBatch` MUST return stale-parent fallback WITHOUT calling setBlock!
+    const staleR2 = await runner.runEnvelopes({
+      header: hN,
+      targetEnv: targetEnvN,
+      requiredCodeBundleIds: [],
+      envelopes: [
+        {
+          id: "stale-env",
+          stateOverrides: [],
+          calls: [{ from: OWNER, to: WETH, data: `0x70a08231${EXECUTOR.slice(2).padStart(64, "0")}`, gasLimit: 100_000 }],
+        },
+      ],
+    });
+    assert.equal(staleR2.kind, "fallback");
+    assert.equal(staleR2.staleParent, true);
+
+    const staleR3a = await runner.runR3aLocalBatch({
+      header: hN,
+      targetEnv: targetEnvN,
+      cycles: [
+        {
+          id: "stale-r3a-cycle",
+          profitToken: WETH,
+          executor: EXECUTOR,
+          owner: OWNER,
+          calls: [{ amountHex: "0x1000", data: "0x" }],
+        },
+      ],
+    });
+    assert.equal(staleR3a.kind, "fallback");
+    assert.equal(staleR3a.staleParent, true);
+    assert.equal(runner.stats().reorgResets, 0, "lagging Block N frames must NEVER trigger fake reorg");
+
+    // (3) Live Block N+1 `runEnvelopes` STILL hits the warm Block N+1 in-process cache directly!
+    const liveN1 = await runner.runEnvelopes({
+      header: hN1,
+      targetEnv: targetEnvN1,
+      requiredCodeBundleIds: [],
+      envelopes: [
+        {
+          id: "live-n1-env",
+          stateOverrides: [],
+          calls: [{ from: OWNER, to: WETH, data: `0x70a08231${EXECUTOR.slice(2).padStart(64, "0")}`, gasLimit: 100_000 }],
+        },
+      ],
+    });
+    assert.equal(liveN1.kind, "executed", "live Block N+1 local R2 cache must remain intact after stale Block N arrivals");
+    assert.equal(liveN1.outcomes[0]?.ok, true);
+    assert.equal(runner.stats().reorgResets, 0);
+  } finally {
+    await runner.close();
+  }
+});
