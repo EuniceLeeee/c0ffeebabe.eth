@@ -1,0 +1,1347 @@
+import { type ChildProcessByStdio, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import type { Readable, Writable } from "node:stream";
+import { fileURLToPath } from "node:url";
+import { keccak256 } from "ethers";
+import { ADDR } from "../../shared/constants/addresses.js";
+import { StateCallAbortedError } from "../../shared/state/state-backend.js";
+import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
+import type { SanitizedStateDiffOverrides } from "./state-diff-override.js";
+import type { StartupPrefixExecutionResult } from "./eth-simulate-v1.js";
+
+const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
+
+export type StateStreamR2LocalMode = "off" | "shadow" | "on";
+
+const VALID_MODES = new Set<StateStreamR2LocalMode>(["off", "shadow", "on"]);
+const HARD_MAX_LOCAL_THREADS = 2;
+const HARD_WATCHDOG_OVERFLOW_MS = 3_000;
+const PREWARM_BATCH_TIMEOUT_MS = 1_500;
+const DEFAULT_MAX_HOT_ACCOUNTS = 128;
+const DEFAULT_MAX_HOT_SLOTS = 512;
+const PREWARM_RPC_CHUNK = 32;
+const PREWARM_YIELD_MAX_MS = 120;
+const PREWARM_YIELD_STEP_MS = 10;
+const HEX_QUANTITY_RE = /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]*|0+[0-9a-fA-F]*)$/;
+const HEX_BYTES_RE = /^0x(?:[0-9a-fA-F]{2})*$/;
+const HEX_WORD32_RE = /^0x[0-9a-fA-F]{64}$/;
+
+type DaemonProc = ChildProcessByStdio<Writable, Readable, null>;
+
+export function parseStateStreamR2LocalMode(
+  raw: string | undefined = process.env.SEARCHER_STATE_STREAM_R2_LOCAL,
+): StateStreamR2LocalMode {
+  if (raw === undefined || raw.trim() === "") return "off";
+  const norm = raw.trim().toLowerCase() as StateStreamR2LocalMode;
+  if (!VALID_MODES.has(norm)) {
+    throw new Error(
+      `invalid SEARCHER_STATE_STREAM_R2_LOCAL=${JSON.stringify(raw)} (expected off, shadow, or on)`,
+    );
+  }
+  return norm;
+}
+
+/** EIP-7702 delegation designator is exactly 23 bytes (`0xef0100` + 20-byte target). */
+export function isEip7702DelegationCode(codeHex: string): boolean {
+  const lower = codeHex.toLowerCase();
+  return lower.length === 2 + 23 * 2 && lower.startsWith("0xef0100");
+}
+
+/** EIP-6780 allows cross-block caching ONLY for verified non-empty non-EIP-7702 contract bytecode. */
+export function isCacheableContractCodeHex(codeHex: string): boolean {
+  const lower = codeHex.toLowerCase();
+  return lower.length > 2 && lower.startsWith("0x") && !isEip7702DelegationCode(lower);
+}
+
+export interface LocalR2TargetEnv {
+  readonly number: number;
+  readonly timestamp: number;
+  readonly gasLimit: number;
+  readonly baseFeePerGas: number;
+  readonly feeRecipient: string;
+  readonly prevrandao?: string;
+  readonly excessBlobGas?: number;
+}
+
+export interface LocalR2AccountOverride {
+  readonly address: string;
+  readonly balance?: string;
+  readonly nonce?: number;
+  readonly code?: string;
+  readonly codeBundleId?: string;
+  readonly stateDiff?: ReadonlyArray<readonly [string, string]>;
+}
+
+export interface LocalR2Call {
+  readonly from: string;
+  readonly to: string;
+  readonly data: string;
+  readonly value?: string;
+  readonly gasLimit: number;
+  readonly gasPrice?: number;
+}
+
+export interface LocalR2Envelope {
+  readonly id: string;
+  readonly stateOverrides: readonly LocalR2AccountOverride[];
+  readonly calls: readonly LocalR2Call[];
+}
+
+export interface LocalR2CallOutcome {
+  readonly status: string;
+  readonly gasUsed: string;
+  readonly returnData: string;
+  readonly error?: string;
+}
+
+export interface LocalR2EnvelopeOutcome {
+  readonly id: string;
+  readonly ok: boolean;
+  readonly timedOut?: boolean;
+  readonly cacheMiss?: string;
+  readonly missKind?: string;
+  readonly missAddress?: string;
+  readonly missSlot?: string;
+  readonly evmError?: string;
+  readonly calls: readonly LocalR2CallOutcome[];
+}
+
+export interface LocalR2RunResult {
+  readonly kind: "executed" | "fallback";
+  readonly reason?: string;
+  readonly staleParent?: boolean;
+  readonly missingCodeBundleIds?: readonly string[];
+  readonly learnedPatchesApplied?: number;
+  readonly learnerEnqueued?: number;
+  readonly execMs: number;
+  readonly outcomes: readonly LocalR2EnvelopeOutcome[];
+}
+
+export interface LocalR2BaseAccount {
+  readonly address: string;
+  readonly exists?: boolean;
+  readonly balance?: string;
+  readonly nonce?: number;
+  readonly code?: string;
+  readonly reuseCachedCode?: boolean;
+}
+
+export interface LocalR2StorageEntry {
+  readonly address: string;
+  readonly slot: string;
+  readonly value: string;
+}
+
+export interface ShadowMismatchSample {
+  readonly parentHash: string;
+  readonly probeIndex: number;
+  readonly remoteKind: StartupPrefixExecutionResult["kind"];
+  readonly localKind: StartupPrefixExecutionResult["kind"];
+  readonly detail: string;
+}
+
+export interface StateStreamR2ShadowStats {
+  readonly framesScheduled: number;
+  readonly framesCompared: number;
+  readonly framesSkippedBusy: number;
+  readonly framesLocalIncomplete: number;
+  readonly matchedProbes: number;
+  readonly mismatchedProbes: number;
+  readonly lastMismatch?: ShadowMismatchSample;
+}
+
+export interface StateStreamR2RunnerStats {
+  readonly mode: StateStreamR2LocalMode;
+  readonly daemonSpawnCount: number;
+  readonly daemonKillCount: number;
+  readonly hotCalls: number;
+  readonly localHitEnvelopes: number;
+  readonly localMissEnvelopes: number;
+  readonly fallbackBusyCount: number;
+  readonly fallbackStaleCount: number;
+  readonly fallbackErrorCount: number;
+  readonly prewarmRuns: number;
+  readonly prewarmDeferredByPriority: number;
+  readonly reorgResets: number;
+  readonly shadow: StateStreamR2ShadowStats;
+}
+
+export interface LocalR2RpcFetcher {
+  (
+    calls: readonly { readonly method: string; readonly params: readonly unknown[] }[],
+    signal?: AbortSignal,
+  ): Promise<readonly unknown[]>;
+}
+
+export interface StateStreamLocalR2RunnerOptions {
+  readonly mode?: StateStreamR2LocalMode;
+  readonly chainId?: number;
+  readonly rpcUrl?: string;
+  /** Optional custom JSON-RPC batch fetcher for P2 prewarm (defaults to HTTP POST to `rpcUrl`). */
+  readonly prewarmRpcBatch?: LocalR2RpcFetcher;
+  readonly binaryPath?: string;
+  readonly maxThreads?: number;
+  readonly maxHotAccounts?: number;
+  readonly maxHotSlots?: number;
+  readonly staticHotAddresses?: readonly string[];
+  /** Disable Rust background learner RPC calls (e.g. offline/pure-cache tests). */
+  readonly enableBackgroundLearner?: boolean;
+  /** Hard watchdog grace past deadline before recycling a wedged daemon (default 3000ms). */
+  readonly hardWatchdogOverflowMs?: number;
+  readonly onLog?: (msg: string) => void;
+}
+
+interface DaemonRawEnvelope {
+  readonly epoch?: string | null;
+  readonly requestId?: string | null;
+  readonly ok?: boolean;
+  readonly error?: string;
+  readonly stream?: {
+    readonly op?: string;
+    readonly spec?: string;
+    readonly parentHash?: string;
+    readonly staleParent?: boolean;
+    readonly missingCodeBundleIds?: string[];
+    readonly knownCodeBundleIds?: string[];
+    readonly cachedCodeAddresses?: string[];
+    readonly appliedAccounts?: number;
+    readonly appliedStorage?: number;
+    readonly learnedPatchesApplied?: number;
+    readonly learnerEnqueued?: number;
+    readonly execMs?: number;
+    readonly outcomes?: LocalR2EnvelopeOutcome[];
+  };
+}
+
+interface InFlightIpc {
+  readonly requestId: string;
+  readonly op: string;
+  readonly startedAtMs: number;
+  readonly hardWatchdogAtMs: number;
+  hardWatchdogTimer: ReturnType<typeof setTimeout> | undefined;
+  abandoned: boolean;
+  resolve: (env: DaemonRawEnvelope) => void;
+  reject: (err: Error) => void;
+}
+
+function defaultRevmBinaryPath(): string {
+  if (process.env.REVM_SIM_BIN?.trim()) return process.env.REVM_SIM_BIN.trim();
+  const here = dirname(fileURLToPath(import.meta.url));
+  const release = resolve(here, "../../../revm-sim/target/release/revm-sim");
+  if (existsSync(release)) return release;
+  return resolve(here, "../../../revm-sim/target/debug/revm-sim");
+}
+
+function assertStrictHexQuantity(val: unknown, label: string): string {
+  if (typeof val !== "string" || !HEX_QUANTITY_RE.test(val)) {
+    throw new Error(`prewarm RPC invalid ${label}: ${String(val)}`);
+  }
+  return val;
+}
+
+function assertStrictHexBytes(val: unknown, label: string): string {
+  if (typeof val !== "string" || !HEX_BYTES_RE.test(val)) {
+    throw new Error(`prewarm RPC invalid ${label}: ${String(val)}`);
+  }
+  return val.toLowerCase();
+}
+
+function assertStrictHexWord32(val: unknown, label: string): string {
+  if (typeof val !== "string" || !HEX_WORD32_RE.test(val)) {
+    throw new Error(`prewarm RPC invalid ${label}: ${String(val)}`);
+  }
+  return val.toLowerCase();
+}
+
+async function defaultHttpJsonRpcBatch(
+  rpcUrl: string,
+  calls: readonly { readonly method: string; readonly params: readonly unknown[] }[],
+  signal?: AbortSignal,
+): Promise<readonly unknown[]> {
+  if (calls.length === 0) return [];
+  const body = calls.map((c, idx) => ({
+    jsonrpc: "2.0",
+    id: idx + 1,
+    method: c.method,
+    params: c.params,
+  }));
+  const res = await fetch(rpcUrl, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+    ...(signal ? { signal } : {}),
+  });
+  if (!res.ok) throw new Error(`prewarm RPC HTTP ${res.status}`);
+  const parsed = (await res.json()) as Array<{ id?: unknown; result?: unknown; error?: { message?: string } }>;
+  if (!Array.isArray(parsed) || parsed.length !== calls.length) {
+    throw new Error("prewarm RPC batch response length mismatch");
+  }
+  const byId = new Map<number, unknown>();
+  for (const item of parsed) {
+    if (!item || typeof item !== "object" || typeof item.id !== "number" || !Number.isSafeInteger(item.id)) {
+      throw new Error("prewarm RPC invalid batch item id");
+    }
+    if (byId.has(item.id)) {
+      throw new Error(`prewarm RPC duplicate response id ${item.id}`);
+    }
+    if (item.error) throw new Error(`prewarm RPC error: ${item.error.message ?? "unknown"}`);
+    if (!("result" in item) || item.result === null || item.result === undefined) {
+      throw new Error(`prewarm RPC null/missing result for id ${item.id}`);
+    }
+    byId.set(item.id, item.result);
+  }
+  return calls.map((_, idx) => {
+    if (!byId.has(idx + 1)) throw new Error(`prewarm RPC missing response id ${idx + 1}`);
+    return byId.get(idx + 1);
+  });
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+export function diffStartupPrefixResults(
+  remote: readonly StartupPrefixExecutionResult[],
+  local: readonly StartupPrefixExecutionResult[],
+  parentHash: string,
+): { readonly matched: number; readonly mismatched: number; readonly firstMismatch?: ShadowMismatchSample } {
+  const n = Math.min(remote.length, local.length);
+  let matched = 0;
+  let mismatched = Math.abs(remote.length - local.length);
+  let firstMismatch: ShadowMismatchSample | undefined;
+
+  for (let i = 0; i < n; i++) {
+    const r = remote[i]!;
+    const l = local[i]!;
+    let diff: string | undefined;
+    if (r.kind !== l.kind) {
+      diff = `kind remote=${r.kind} local=${l.kind}`;
+    } else if (r.receipts.length !== l.receipts.length) {
+      diff = `receipts.length remote=${r.receipts.length} local=${l.receipts.length}`;
+    } else {
+      for (let h = 0; h < r.receipts.length; h++) {
+        const rr = r.receipts[h]!;
+        const lr = l.receipts[h]!;
+        if (
+          rr.hop !== lr.hop ||
+          rr.amountIn !== lr.amountIn ||
+          rr.amountSpent !== lr.amountSpent ||
+          rr.amountOut !== lr.amountOut
+        ) {
+          diff = `hop=${rr.hop} remote=(${rr.amountIn},${rr.amountSpent},${rr.amountOut}) local=(${lr.amountIn},${lr.amountSpent},${lr.amountOut})`;
+          break;
+        }
+      }
+      if (!diff && r.kind === "revert" && r.failure?.hop !== l.failure?.hop) {
+        diff = `failure.hop remote=${r.failure?.hop ?? "none"} local=${l.failure?.hop ?? "none"}`;
+      }
+    }
+    if (diff) {
+      mismatched++;
+      if (!firstMismatch) {
+        firstMismatch = {
+          parentHash,
+          probeIndex: i,
+          remoteKind: r.kind,
+          localKind: l.kind,
+          detail: diff,
+        };
+      }
+    } else {
+      matched++;
+    }
+  }
+  return { matched, mismatched, ...(firstMismatch ? { firstMismatch } : {}) };
+}
+
+/**
+ * Slim persistent single-child `revm-sim` controller for State-Stream `r2`.
+ *
+ * Design invariants:
+ * - Single switch `SEARCHER_STATE_STREAM_R2_LOCAL = off | shadow | on` (default `off`).
+ * - Hot path is strictly cache-only (0 synchronous RPCs); any miss/busy/stale/error falls
+ *   back fail-closed to remote Alchemy `eth_simulateV1`.
+ * - Non-destructive preemption: caller `AbortSignal` / deadline NEVER SIGKILLs the daemon
+ *   or wipes block cache; daemon is recycled ONLY on real crash or hard watchdog wedge.
+ * - Content-hash `codeBundleId` registry sends BotVM v4 / ownerProbe / recorder code once.
+ * - Cross-block contract code reuse obeys EIP-6780/EIP-7702 and clears completely on reorg.
+ * - P0 (hot RPC) > P1 (BlockScan refresh) > P2 (rolling hot-key prewarm) > P3 (Rust learner).
+ * - Shadow mode diffs raw decoded receipts BEFORE `PropAmmBlockQuoteCache` writes and NEVER
+ *   mutates production quotes.
+ */
+export class StateStreamLocalR2Runner {
+  readonly mode: StateStreamR2LocalMode;
+  readonly chainId: number;
+  readonly maxThreads: number;
+
+  private readonly rpcUrl: string | undefined;
+  private readonly prewarmRpcBatch: LocalR2RpcFetcher | undefined;
+  private readonly binaryPath: string;
+  private readonly enableBackgroundLearner: boolean;
+  private readonly hardWatchdogOverflowMs: number;
+  private readonly maxHotAccounts: number;
+  private readonly maxHotSlots: number;
+  private readonly onLog: ((msg: string) => void) | undefined;
+
+  private proc: DaemonProc | null = null;
+  private stdoutBuf = "";
+  private epoch = "";
+  private nextRequestId = 0;
+  private activeRequest: InFlightIpc | null = null;
+  private closed = false;
+
+  private readonly codeBundleById = new Map<string, string>();
+  private readonly sentCodeBundleIds = new Set<string>();
+  /** Addresses with verified EIP-6780 immutable non-EIP-7702 contract bytecode across blocks. */
+  private readonly knownImmutableContractAddrs = new Set<string>();
+  private readonly hotAccounts = new Set<string>();
+  private readonly hotSlots = new Map<string, Set<string>>();
+
+  private activeHead:
+    | {
+        readonly number: number;
+        readonly hash: string;
+        readonly parentHash: string;
+        readonly timestamp: number;
+        readonly gasLimit: number;
+        readonly baseFeePerGas: number;
+      }
+    | null = null;
+  /** Last `parentHash` confirmed accepted by the live daemon via `streamSetBlock`. */
+  private syncedParentHash: string | null = null;
+  /** Last head metadata confirmed on the live daemon (used for reorg detection across busy skips). */
+  private syncedHead: { readonly number: number; readonly hash: string; readonly parentHash: string } | null = null;
+  /** Latched reorg flag — only cleared after Rust confirms `streamSetBlock(isReorg: true)` (P0-01). */
+  private pendingReorg = false;
+  private prewarmSeq = 0;
+  private prewarmAbort: AbortController | null = null;
+  private prewarmInFlight: Promise<void> | null = null;
+  private shadowInFlight: Promise<void> | null = null;
+
+  // Priority scheduler counters: P0 (hot-path RPC) and P1 (BlockScan refresh) preempt P2 prewarm.
+  private p0Active = 0;
+  private p1Active = 0;
+
+  // Telemetry counters
+  private daemonSpawnCount = 0;
+  private daemonKillCount = 0;
+  private hotCalls = 0;
+  private localHitEnvelopes = 0;
+  private localMissEnvelopes = 0;
+  private fallbackBusyCount = 0;
+  private fallbackStaleCount = 0;
+  private fallbackErrorCount = 0;
+  private prewarmRuns = 0;
+  private prewarmDeferredByPriority = 0;
+  private reorgResets = 0;
+
+  private shadowFramesScheduled = 0;
+  private shadowFramesCompared = 0;
+  private shadowFramesSkippedBusy = 0;
+  private shadowFramesLocalIncomplete = 0;
+  private shadowMatchedProbes = 0;
+  private shadowMismatchedProbes = 0;
+  private shadowLastMismatch: ShadowMismatchSample | undefined;
+
+  constructor(options: StateStreamLocalR2RunnerOptions = {}) {
+    this.mode = options.mode ?? parseStateStreamR2LocalMode();
+    this.chainId = options.chainId ?? 1;
+    this.maxThreads = Math.max(1, Math.min(HARD_MAX_LOCAL_THREADS, Math.trunc(options.maxThreads ?? HARD_MAX_LOCAL_THREADS)));
+    this.rpcUrl = options.rpcUrl?.trim() || undefined;
+    this.prewarmRpcBatch = options.prewarmRpcBatch;
+    this.binaryPath = options.binaryPath ?? defaultRevmBinaryPath();
+    this.enableBackgroundLearner = options.enableBackgroundLearner ?? true;
+    this.hardWatchdogOverflowMs = Math.max(50, options.hardWatchdogOverflowMs ?? HARD_WATCHDOG_OVERFLOW_MS);
+    this.maxHotAccounts = Math.max(16, options.maxHotAccounts ?? DEFAULT_MAX_HOT_ACCOUNTS);
+    this.maxHotSlots = Math.max(32, options.maxHotSlots ?? DEFAULT_MAX_HOT_SLOTS);
+    this.onLog = options.onLog;
+
+    this.addHotAccount(ADDR.WETH);
+    for (const addr of options.staticHotAddresses ?? []) {
+      this.addHotAccount(addr);
+    }
+  }
+
+  /** Priority lease for P0 (hot RPC / final sim) or P1 (BlockScan pricing refresh). */
+  enterPriorityWork(level: "p0" | "p1"): () => void {
+    if (level === "p0") this.p0Active++;
+    else this.p1Active++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (level === "p0") this.p0Active = Math.max(0, this.p0Active - 1);
+      else this.p1Active = Math.max(0, this.p1Active - 1);
+    };
+  }
+
+  isBusy(): boolean {
+    return this.activeRequest !== null;
+  }
+
+  stats(): StateStreamR2RunnerStats {
+    return {
+      mode: this.mode,
+      daemonSpawnCount: this.daemonSpawnCount,
+      daemonKillCount: this.daemonKillCount,
+      hotCalls: this.hotCalls,
+      localHitEnvelopes: this.localHitEnvelopes,
+      localMissEnvelopes: this.localMissEnvelopes,
+      fallbackBusyCount: this.fallbackBusyCount,
+      fallbackStaleCount: this.fallbackStaleCount,
+      fallbackErrorCount: this.fallbackErrorCount,
+      prewarmRuns: this.prewarmRuns,
+      prewarmDeferredByPriority: this.prewarmDeferredByPriority,
+      reorgResets: this.reorgResets,
+      shadow: {
+        framesScheduled: this.shadowFramesScheduled,
+        framesCompared: this.shadowFramesCompared,
+        framesSkippedBusy: this.shadowFramesSkippedBusy,
+        framesLocalIncomplete: this.shadowFramesLocalIncomplete,
+        matchedProbes: this.shadowMatchedProbes,
+        mismatchedProbes: this.shadowMismatchedProbes,
+        ...(this.shadowLastMismatch ? { lastMismatch: this.shadowLastMismatch } : {}),
+      },
+    };
+  }
+
+  registerCodeBundle(codeHex: string): string {
+    const normalized = codeHex.toLowerCase();
+    const id = keccak256(normalized);
+    if (!this.codeBundleById.has(id)) {
+      this.codeBundleById.set(id, normalized);
+    }
+    return id;
+  }
+
+  addHotAccount(address: string): void {
+    const norm = address.toLowerCase();
+    if (!/^0x[0-9a-f]{40}$/.test(norm)) return;
+    if (this.hotAccounts.has(norm)) {
+      // Refresh recency
+      this.hotAccounts.delete(norm);
+      this.hotAccounts.add(norm);
+      return;
+    }
+    if (this.hotAccounts.size >= this.maxHotAccounts) {
+      const oldest = this.hotAccounts.values().next().value;
+      if (oldest) this.hotAccounts.delete(oldest);
+    }
+    this.hotAccounts.add(norm);
+  }
+
+  addHotSlot(address: string, slot: string): void {
+    const addr = address.toLowerCase();
+    const s = slot.toLowerCase();
+    if (!/^0x[0-9a-f]{40}$/.test(addr) || !/^0x[0-9a-f]{64}$/.test(s)) return;
+    this.addHotAccount(addr);
+    let totalSlots = 0;
+    for (const set of this.hotSlots.values()) totalSlots += set.size;
+    const set = this.hotSlots.get(addr) ?? new Set<string>();
+    if (!set.has(s)) {
+      if (totalSlots >= this.maxHotSlots) {
+        const firstEntry = this.hotSlots.entries().next().value as [string, Set<string>] | undefined;
+        if (firstEntry) {
+          const dropSlot = firstEntry[1].values().next().value;
+          if (dropSlot) firstEntry[1].delete(dropSlot);
+          if (firstEntry[1].size === 0) this.hotSlots.delete(firstEntry[0]);
+        }
+      }
+      set.add(s);
+      this.hotSlots.set(addr, set);
+    }
+  }
+
+  recordStateDiffKeys(extraStateDiffOverrides?: SanitizedStateDiffOverrides): void {
+    if (!extraStateDiffOverrides) return;
+    for (const [addr, slotMap] of Object.entries(extraStateDiffOverrides)) {
+      if (!slotMap || typeof slotMap !== "object") continue;
+      this.addHotAccount(addr);
+      for (const slot of Object.keys(slotMap)) {
+        this.addHotSlot(addr, slot);
+      }
+    }
+  }
+
+  private ensureDaemon(): DaemonProc {
+    if (this.closed) throw new Error("StateStreamLocalR2Runner is closed");
+    if (this.proc && this.proc.exitCode === null && !this.proc.killed) {
+      return this.proc;
+    }
+    if (!existsSync(this.binaryPath)) {
+      throw new Error(`revm-sim binary missing at ${this.binaryPath}`);
+    }
+    const child = spawn(this.binaryPath, ["serve"], {
+      stdio: ["pipe", "pipe", "ignore"],
+    }) as DaemonProc;
+    this.daemonSpawnCount++;
+    this.proc = child;
+    this.stdoutBuf = "";
+    this.epoch = randomUUID();
+    this.nextRequestId = 0;
+    this.sentCodeBundleIds.clear();
+    this.knownImmutableContractAddrs.clear();
+    this.syncedParentHash = null;
+    this.syncedHead = null;
+    this.pendingReorg = false;
+
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      // P0-06: ignore late stdout chunks from a previously recycled child process.
+      if (this.proc !== child) return;
+      this.stdoutBuf += chunk;
+      let nl = this.stdoutBuf.indexOf("\n");
+      while (nl !== -1) {
+        const line = this.stdoutBuf.slice(0, nl).trim();
+        this.stdoutBuf = this.stdoutBuf.slice(nl + 1);
+        if (line.length > 0) this.handleDaemonLine(line);
+        nl = this.stdoutBuf.indexOf("\n");
+      }
+    });
+
+    const onExit = (reason: string) => {
+      if (this.proc !== child) return;
+      this.proc = null;
+      this.stdoutBuf = "";
+      this.sentCodeBundleIds.clear();
+      this.knownImmutableContractAddrs.clear();
+      this.syncedParentHash = null;
+      this.syncedHead = null;
+      this.pendingReorg = false;
+      const pending = this.activeRequest;
+      this.activeRequest = null;
+      if (pending) {
+        if (pending.hardWatchdogTimer) {
+          clearTimeout(pending.hardWatchdogTimer);
+          pending.hardWatchdogTimer = undefined;
+        }
+        if (!pending.abandoned) {
+          pending.reject(new Error(`revm-sim r2 daemon exited: ${reason}`));
+        }
+      }
+    };
+    // P0-06: handle async EPIPE / stream errors on stdin & stdout so they can never crash Node.
+    child.stdin.on("error", (err) => onExit(`stdin:${err.message}`));
+    child.stdout.on("error", (err) => onExit(`stdout:${err.message}`));
+    child.once("exit", (code, sig) => onExit(`code=${code} signal=${sig}`));
+    child.once("error", (err) => onExit(err.message));
+    return child;
+  }
+
+  private recycleDaemon(reason: string): void {
+    const child = this.proc;
+    this.proc = null;
+    this.stdoutBuf = "";
+    this.sentCodeBundleIds.clear();
+    this.knownImmutableContractAddrs.clear();
+    this.syncedParentHash = null;
+    this.syncedHead = null;
+    this.pendingReorg = false;
+    const pending = this.activeRequest;
+    this.activeRequest = null;
+    if (pending) {
+      if (pending.hardWatchdogTimer) {
+        clearTimeout(pending.hardWatchdogTimer);
+        pending.hardWatchdogTimer = undefined;
+      }
+      if (!pending.abandoned) {
+        pending.reject(new Error(`revm-sim r2 daemon recycled: ${reason}`));
+      }
+    }
+    if (child && child.exitCode === null && !child.killed) {
+      this.daemonKillCount++;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  private handleDaemonLine(line: string): void {
+    let parsed: DaemonRawEnvelope;
+    try {
+      parsed = JSON.parse(line) as DaemonRawEnvelope;
+    } catch {
+      this.recycleDaemon("malformed JSON line from revm-sim");
+      return;
+    }
+    const pending = this.activeRequest;
+    if (!pending) return;
+    if (parsed.epoch !== this.epoch || parsed.requestId !== pending.requestId) {
+      this.recycleDaemon("requestId/epoch framing mismatch");
+      return;
+    }
+    this.activeRequest = null;
+    if (pending.hardWatchdogTimer) {
+      clearTimeout(pending.hardWatchdogTimer);
+      pending.hardWatchdogTimer = undefined;
+    }
+    if (pending.abandoned) {
+      // Caller already moved on (preempted/deadline); discard cleanly without killing daemon!
+      return;
+    }
+    if (!parsed.ok) {
+      pending.reject(new Error(parsed.error ?? `revm-sim ${pending.op} failed`));
+      return;
+    }
+    pending.resolve(parsed);
+  }
+
+  private sendIpc(
+    op: string,
+    payload: Record<string, unknown>,
+    opts?: { readonly signal?: AbortSignal; readonly deadlineAtMs?: number },
+  ): Promise<DaemonRawEnvelope> {
+    if (this.activeRequest) {
+      if (Date.now() > this.activeRequest.hardWatchdogAtMs) {
+        this.recycleDaemon(`hard watchdog exceeded on ${this.activeRequest.op}`);
+      } else {
+        return Promise.reject(new Error("revm-sim r2 daemon busy"));
+      }
+    }
+    if (opts?.signal?.aborted) {
+      return Promise.reject(new StateCallAbortedError("local r2 aborted", "signal"));
+    }
+    const now = Date.now();
+    if (opts?.deadlineAtMs !== undefined && now >= opts.deadlineAtMs) {
+      return Promise.reject(new StateCallAbortedError("local r2 deadline exceeded", "deadline"));
+    }
+
+    const proc = this.ensureDaemon();
+    const boundEpoch = this.epoch;
+    const requestId = String(++this.nextRequestId);
+    const hardWatchdogDelayMs =
+      (opts?.deadlineAtMs !== undefined ? Math.max(50, opts.deadlineAtMs - now) : 2_000) +
+      this.hardWatchdogOverflowMs;
+    const hardWatchdogAtMs = now + hardWatchdogDelayMs;
+
+    return new Promise<DaemonRawEnvelope>((resolvePromise, rejectPromise) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let settled = false;
+      const cleanupCallerWait = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        if (opts?.signal) {
+          opts.signal.removeEventListener("abort", onAbort);
+        }
+      };
+      const entry: InFlightIpc = {
+        requestId,
+        op,
+        startedAtMs: now,
+        hardWatchdogAtMs,
+        hardWatchdogTimer: undefined,
+        abandoned: false,
+        resolve: (env) => {
+          if (settled) return;
+          settled = true;
+          cleanupCallerWait();
+          resolvePromise(env);
+        },
+        reject: (err) => {
+          if (settled) return;
+          settled = true;
+          cleanupCallerWait();
+          rejectPromise(err);
+        },
+      };
+      // P0-05: Active per-request hard watchdog timer — stays armed even if caller abandons via
+      // AbortSignal/deadline, and recycles a genuinely wedged daemon even when callers short-circuit on isBusy().
+      entry.hardWatchdogTimer = setTimeout(() => {
+        if (this.proc === proc && this.epoch === boundEpoch && this.activeRequest === entry) {
+          this.recycleDaemon(`hard watchdog timeout on ${op} req=${requestId}`);
+        }
+      }, hardWatchdogDelayMs);
+      entry.hardWatchdogTimer.unref?.();
+
+      const abandon = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        entry.abandoned = true;
+        cleanupCallerWait();
+        // NON-DESTRUCTIVE: do NOT kill the daemon or wipe cache on caller abort/deadline!
+        // Keep `entry.hardWatchdogTimer` armed until the fast in-flight Rust reply drains.
+        rejectPromise(err);
+      };
+      const onAbort = () => abandon(new StateCallAbortedError("local r2 signal aborted", "signal"));
+
+      if (opts?.signal) {
+        opts.signal.addEventListener("abort", onAbort, { once: true });
+      }
+      if (opts?.deadlineAtMs !== undefined) {
+        const remainMs = Math.max(1, opts.deadlineAtMs - Date.now());
+        timer = setTimeout(
+          () => abandon(new StateCallAbortedError("local r2 deadline exceeded", "deadline")),
+          remainMs,
+        );
+      }
+
+      this.activeRequest = entry;
+      const wire = JSON.stringify({ epoch: boundEpoch, requestId, op, ...payload }) + "\n";
+      try {
+        proc.stdin.write(wire);
+      } catch (err) {
+        if (entry.hardWatchdogTimer) {
+          clearTimeout(entry.hardWatchdogTimer);
+          entry.hardWatchdogTimer = undefined;
+        }
+        if (this.activeRequest === entry) this.activeRequest = null;
+        const e = err instanceof Error ? err : new Error(String(err));
+        this.recycleDaemon(`stdin write failed: ${e.message}`);
+        entry.reject(e);
+      }
+    });
+  }
+
+  /**
+   * Synchronize daemon block cache to a new canonical head. Detects reorgs automatically
+   * (latching `pendingReorg` across busy/failed syncs per P0-01) and triggers bounded P2
+   * hot-key prewarming when no P0/P1 work is active.
+   */
+  async setBlock(input: {
+    readonly header: BlockScanObservedHeader;
+    readonly feeRecipient?: string;
+    readonly isReorg?: boolean;
+    readonly baseAccounts?: readonly LocalR2BaseAccount[];
+    readonly baseStorage?: readonly LocalR2StorageEntry[];
+    readonly baseBlockHashes?: Readonly<Record<string, string>>;
+    readonly triggerPrewarm?: boolean;
+    readonly signal?: AbortSignal;
+    readonly deadlineAtMs?: number;
+  }): Promise<{ readonly ok: boolean; readonly isReorg: boolean; readonly skippedBusy?: boolean }> {
+    if (this.mode === "off" || this.closed) return { ok: false, isReorg: false };
+
+    const hashLower = input.header.hash.toLowerCase();
+    const parentLower = input.header.parentHash.toLowerCase();
+    const reorgVsObserved =
+      this.activeHead !== null &&
+      this.activeHead.hash !== hashLower &&
+      (input.header.number <= this.activeHead.number || parentLower !== this.activeHead.hash);
+    const reorgVsSynced =
+      this.syncedHead !== null &&
+      this.syncedHead.hash !== hashLower &&
+      (input.header.number <= this.syncedHead.number || parentLower !== this.syncedHead.hash);
+    const newlyDetectedReorg = input.isReorg === true || reorgVsObserved || reorgVsSynced;
+    if (newlyDetectedReorg) {
+      if (!this.pendingReorg) this.reorgResets++;
+      this.pendingReorg = true;
+      this.knownImmutableContractAddrs.clear();
+    }
+    const effectiveReorg = this.pendingReorg;
+
+    const nextHead = {
+      number: input.header.number,
+      hash: hashLower,
+      parentHash: parentLower,
+      timestamp: input.header.timestamp,
+      gasLimit: Number(input.header.gasLimit),
+      baseFeePerGas: Number(input.header.baseFeePerGas ?? 1n),
+    };
+    const isNewBlock = this.syncedParentHash !== hashLower || effectiveReorg;
+    if (this.activeHead?.hash !== hashLower || effectiveReorg) {
+      // P0-08: Cancel any stale-block prewarm HTTP fetches immediately on head change or reorg.
+      this.prewarmSeq++;
+      this.prewarmAbort?.abort();
+      this.prewarmAbort = null;
+    }
+    this.activeHead = nextHead;
+
+    if (this.isBusy()) {
+      return { ok: false, isReorg: effectiveReorg, skippedBusy: true };
+    }
+
+    const unsentBundles: Array<{ id: string; code: string }> = [];
+    for (const [id, code] of this.codeBundleById) {
+      if (!this.sentCodeBundleIds.has(id)) {
+        unsentBundles.push({ id, code });
+      }
+    }
+
+    const resp = await this.sendIpc(
+      "streamSetBlock",
+      {
+        chainId: this.chainId,
+        parentHash: hashLower,
+        targetEnv: {
+          number: input.header.number + 1,
+          timestamp: input.header.timestamp + 12,
+          gasLimit: Number(input.header.gasLimit),
+          baseFeePerGas: Number(input.header.baseFeePerGas ?? 1n),
+          feeRecipient: (input.feeRecipient ?? ZERO_ADDRESS).toLowerCase(),
+          excessBlobGas: 0,
+        },
+        codeBundles: unsentBundles,
+        baseAccounts: input.baseAccounts ?? [],
+        baseStorage: input.baseStorage ?? [],
+        baseBlockHashes: input.baseBlockHashes ?? {},
+        isReorg: effectiveReorg,
+        ...(this.enableBackgroundLearner && this.rpcUrl ? { rpcUrl: this.rpcUrl } : {}),
+      },
+      {
+        ...(input.signal ? { signal: input.signal } : {}),
+        ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
+      },
+    );
+
+    for (const b of unsentBundles) this.sentCodeBundleIds.add(b.id);
+    this.syncedParentHash = hashLower;
+    this.syncedHead = { number: input.header.number, hash: hashLower, parentHash: parentLower };
+    // Clear `pendingReorg` ONLY after Rust confirmed `streamSetBlock` with `effectiveReorg`!
+    if (effectiveReorg) {
+      this.pendingReorg = false;
+    }
+    if (resp.stream?.cachedCodeAddresses) {
+      this.knownImmutableContractAddrs.clear();
+      for (const a of resp.stream.cachedCodeAddresses) {
+        this.knownImmutableContractAddrs.add(a.toLowerCase());
+      }
+    }
+
+    if (isNewBlock && input.triggerPrewarm !== false && (this.prewarmRpcBatch || this.rpcUrl)) {
+      this.prewarmAbort?.abort();
+      const prewarmCtrl = new AbortController();
+      this.prewarmAbort = prewarmCtrl;
+      const seq = ++this.prewarmSeq;
+      const startEpoch = this.epoch;
+      const tracked: Promise<void> = this.runPrewarmForHead(hashLower, seq, startEpoch, prewarmCtrl.signal)
+        .catch((err) => {
+          if (prewarmCtrl.signal.aborted) return;
+          this.onLog?.(`[r2-local] prewarm error block=${input.header.number}: ${err instanceof Error ? err.message : String(err)}`);
+        })
+        .finally(() => {
+          if (this.prewarmInFlight === tracked) this.prewarmInFlight = null;
+          if (this.prewarmAbort === prewarmCtrl) this.prewarmAbort = null;
+        });
+      this.prewarmInFlight = tracked;
+    }
+
+    return { ok: true, isReorg: effectiveReorg };
+  }
+
+  /** Apply canonical base accounts/storage at `parentHash` (never `mergedStateDiff`!). */
+  async patchBase(input: {
+    readonly parentHash: string;
+    readonly accounts?: readonly LocalR2BaseAccount[];
+    readonly storage?: readonly LocalR2StorageEntry[];
+    readonly blockHashes?: Readonly<Record<string, string>>;
+  }): Promise<{ readonly ok: boolean; readonly staleParent: boolean }> {
+    if (this.mode === "off" || this.closed || this.isBusy()) {
+      return { ok: false, staleParent: false };
+    }
+    const resp = await this.sendIpc("streamPatchBase", {
+      parentHash: input.parentHash.toLowerCase(),
+      accounts: input.accounts ?? [],
+      storage: input.storage ?? [],
+      blockHashes: input.blockHashes ?? {},
+    });
+    if (!resp.stream?.staleParent && resp.stream?.cachedCodeAddresses) {
+      this.knownImmutableContractAddrs.clear();
+      for (const a of resp.stream.cachedCodeAddresses) {
+        this.knownImmutableContractAddrs.add(a.toLowerCase());
+      }
+    }
+    return { ok: true, staleParent: Boolean(resp.stream?.staleParent) };
+  }
+
+  /** Wait until any in-flight P2 prewarm finishes (useful for tests/diagnostics). */
+  async waitForPrewarm(): Promise<void> {
+    if (this.prewarmInFlight) await this.prewarmInFlight;
+  }
+
+  /** Wait until any in-flight shadow comparison finishes (useful for tests/diagnostics). */
+  async waitForShadow(): Promise<void> {
+    if (this.shadowInFlight) await this.shadowInFlight;
+  }
+
+  private async waitForP2Slot(parentHash: string, seq: number): Promise<boolean> {
+    let waited = 0;
+    while (this.p0Active > 0 || this.p1Active > 0) {
+      if (this.closed || seq !== this.prewarmSeq || this.activeHead?.hash !== parentHash) return false;
+      this.prewarmDeferredByPriority++;
+      if (waited >= PREWARM_YIELD_MAX_MS) return false;
+      await sleepMs(PREWARM_YIELD_STEP_MS);
+      waited += PREWARM_YIELD_STEP_MS;
+    }
+    return !this.closed && seq === this.prewarmSeq && this.activeHead?.hash === parentHash;
+  }
+
+  private async runPrewarmForHead(
+    parentHash: string,
+    seq: number,
+    startEpoch: string,
+    prewarmSignal: AbortSignal,
+  ): Promise<void> {
+    const fetcher: LocalR2RpcFetcher | undefined =
+      this.prewarmRpcBatch ??
+      (this.rpcUrl ? (calls, sig) => defaultHttpJsonRpcBatch(this.rpcUrl!, calls, sig) : undefined);
+    if (!fetcher) return;
+    const isStillCurrent = (): boolean =>
+      !this.closed &&
+      !prewarmSignal.aborted &&
+      seq === this.prewarmSeq &&
+      this.epoch === startEpoch &&
+      this.syncedParentHash === parentHash;
+    if (!(await this.waitForP2Slot(parentHash, seq)) || !isStillCurrent()) return;
+
+    const blockTag = { blockHash: parentHash, requireCanonical: true };
+    const accounts = [...this.hotAccounts];
+    const slotPairs: Array<[string, string]> = [];
+    for (const [addr, slots] of this.hotSlots) {
+      for (const s of slots) slotPairs.push([addr, s]);
+    }
+    if (accounts.length === 0 && slotPairs.length === 0) return;
+
+    this.prewarmRuns++;
+    const patchedAccounts: LocalR2BaseAccount[] = [];
+    const patchedStorage: LocalR2StorageEntry[] = [];
+    const discoveredImmutableAddrs: string[] = [];
+    const discoveredNonImmutableAddrs: string[] = [];
+
+    // Fetch accounts in bounded chunks (P2 priority yield + per-batch AbortSignal timeout).
+    for (let i = 0; i < accounts.length; i += PREWARM_RPC_CHUNK) {
+      if (!(await this.waitForP2Slot(parentHash, seq)) || !isStillCurrent()) return;
+      const slice = accounts.slice(i, i + PREWARM_RPC_CHUNK);
+      const calls: Array<{ method: string; params: unknown[] }> = [];
+      const needsCode: boolean[] = [];
+      for (const addr of slice) {
+        const canReuseCode = this.knownImmutableContractAddrs.has(addr);
+        needsCode.push(!canReuseCode);
+        calls.push({ method: "eth_getBalance", params: [addr, blockTag] });
+        calls.push({ method: "eth_getTransactionCount", params: [addr, blockTag] });
+        if (!canReuseCode) {
+          calls.push({ method: "eth_getCode", params: [addr, blockTag] });
+        }
+      }
+      const batchSignal = AbortSignal.any([prewarmSignal, AbortSignal.timeout(PREWARM_BATCH_TIMEOUT_MS)]);
+      const results = await fetcher(calls, batchSignal);
+      // P0-08: Re-verify staleness immediately after `await` BEFORE touching any shared state!
+      if (!isStillCurrent()) return;
+      if (!Array.isArray(results) || results.length !== calls.length) {
+        throw new Error(`prewarm account RPC length mismatch: expected ${calls.length}, got ${results?.length}`);
+      }
+      let cursor = 0;
+      for (let j = 0; j < slice.length; j++) {
+        const addr = slice[j]!;
+        // P0-03: Strict fail-closed validation — NEVER fabricate zero balance, nonce, or code.
+        const balance = assertStrictHexQuantity(results[cursor++], `balance(${addr})`);
+        const nonceHex = assertStrictHexQuantity(results[cursor++], `nonce(${addr})`);
+        const nonceBig = BigInt(nonceHex);
+        if (nonceBig > BigInt(Number.MAX_SAFE_INTEGER)) {
+          throw new Error(`prewarm RPC nonce out of safe range for ${addr}`);
+        }
+        const nonce = Number(nonceBig);
+        if (needsCode[j]) {
+          const code = assertStrictHexBytes(results[cursor++], `code(${addr})`);
+          if (isCacheableContractCodeHex(code)) {
+            discoveredImmutableAddrs.push(addr);
+          } else {
+            discoveredNonImmutableAddrs.push(addr);
+          }
+          const isZeroBal = BigInt(balance) === 0n;
+          patchedAccounts.push({
+            address: addr,
+            balance,
+            nonce,
+            ...(code !== "0x" ? { code } : {}),
+            ...(isZeroBal && nonce === 0 && code === "0x" ? { exists: false } : {}),
+          });
+        } else {
+          patchedAccounts.push({
+            address: addr,
+            balance,
+            nonce,
+            reuseCachedCode: true,
+          });
+        }
+      }
+    }
+
+    // Fetch storage slots in bounded chunks (ALWAYS refreshed per block; covers proxy implementation slots).
+    for (let i = 0; i < slotPairs.length; i += PREWARM_RPC_CHUNK) {
+      if (!(await this.waitForP2Slot(parentHash, seq)) || !isStillCurrent()) return;
+      const slice = slotPairs.slice(i, i + PREWARM_RPC_CHUNK);
+      const calls = slice.map(([addr, slot]) => ({
+        method: "eth_getStorageAt",
+        params: [addr, slot, blockTag],
+      }));
+      const batchSignal = AbortSignal.any([prewarmSignal, AbortSignal.timeout(PREWARM_BATCH_TIMEOUT_MS)]);
+      const results = await fetcher(calls, batchSignal);
+      if (!isStillCurrent()) return;
+      if (!Array.isArray(results) || results.length !== calls.length) {
+        throw new Error(`prewarm storage RPC length mismatch: expected ${calls.length}, got ${results?.length}`);
+      }
+      for (let j = 0; j < slice.length; j++) {
+        const [addr, slot] = slice[j]!;
+        // P0-03: Strict 32-byte word check — NEVER fabricate 0x00..00 on null/missing response.
+        const val = assertStrictHexWord32(results[j], `storage(${addr}:${slot})`);
+        patchedStorage.push({ address: addr, slot, value: val });
+      }
+    }
+
+    if (!isStillCurrent() || this.isBusy()) return;
+    const patchRes = await this.patchBase({
+      parentHash,
+      accounts: patchedAccounts,
+      storage: patchedStorage,
+    });
+    if (patchRes.ok && !patchRes.staleParent && isStillCurrent()) {
+      for (const a of discoveredImmutableAddrs) this.knownImmutableContractAddrs.add(a);
+      for (const a of discoveredNonImmutableAddrs) this.knownImmutableContractAddrs.delete(a);
+    }
+  }
+
+  /**
+   * Execute R2 envelopes locally against the immutable block cache (0 synchronous RPCs).
+   * Returns `{ kind: "fallback" }` immediately if daemon is busy, block is stale, or
+   * code bundles need re-sync — NEVER queues unboundedly or invents missing state.
+   */
+  async runEnvelopes(input: {
+    readonly header: BlockScanObservedHeader;
+    readonly targetEnv: LocalR2TargetEnv;
+    readonly requiredCodeBundleIds: readonly string[];
+    readonly envelopes: readonly LocalR2Envelope[];
+    readonly extraStateDiffOverrides?: SanitizedStateDiffOverrides;
+    readonly signal?: AbortSignal;
+    readonly deadlineAtMs?: number;
+    readonly learnOnMiss?: boolean;
+  }): Promise<LocalR2RunResult> {
+    const started = performance.now();
+    this.hotCalls++;
+    this.recordStateDiffKeys(input.extraStateDiffOverrides);
+    this.addHotAccount(input.targetEnv.feeRecipient);
+
+    if (this.mode === "off" || this.closed) {
+      return { kind: "fallback", reason: "disabled", execMs: 0, outcomes: [] };
+    }
+    if (this.isBusy()) {
+      this.fallbackBusyCount++;
+      return { kind: "fallback", reason: "busy", execMs: performance.now() - started, outcomes: [] };
+    }
+
+    const parentHash = input.header.hash.toLowerCase();
+    // Ensure block & required code bundles are confirmed on the live daemon first (P0-05: bound by caller signal/deadline!).
+    const needsCodeSync = input.requiredCodeBundleIds.some((id) => !this.sentCodeBundleIds.has(id));
+    if (this.syncedParentHash !== parentHash || this.pendingReorg || needsCodeSync) {
+      try {
+        const synced = await this.setBlock({
+          header: input.header,
+          feeRecipient: input.targetEnv.feeRecipient,
+          ...(input.signal ? { signal: input.signal } : {}),
+          ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
+        });
+        if (!synced.ok) {
+          this.fallbackBusyCount++;
+          return { kind: "fallback", reason: "sync-busy", execMs: performance.now() - started, outcomes: [] };
+        }
+      } catch (err) {
+        if (err instanceof StateCallAbortedError) {
+          throw err;
+        }
+        this.fallbackErrorCount++;
+        return {
+          kind: "fallback",
+          reason: `sync-error:${err instanceof Error ? err.message : String(err)}`,
+          execMs: performance.now() - started,
+          outcomes: [],
+        };
+      }
+    }
+
+    const remainMs =
+      input.deadlineAtMs !== undefined ? Math.max(1, Math.trunc(input.deadlineAtMs - Date.now())) : undefined;
+    try {
+      const resp = await this.sendIpc(
+        "streamRunR2",
+        {
+          chainId: this.chainId,
+          parentHash,
+          targetEnv: {
+            ...input.targetEnv,
+            feeRecipient: input.targetEnv.feeRecipient.toLowerCase(),
+          },
+          requiredCodeBundleIds: [...input.requiredCodeBundleIds],
+          maxThreads: this.maxThreads,
+          ...(remainMs !== undefined ? { deadlineMsFromNow: remainMs } : {}),
+          learnOnMiss: input.learnOnMiss ?? this.enableBackgroundLearner,
+          envelopes: input.envelopes,
+        },
+        {
+          ...(input.signal ? { signal: input.signal } : {}),
+          ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
+        },
+      );
+      const stream = resp.stream;
+      if (!stream) {
+        this.fallbackErrorCount++;
+        return { kind: "fallback", reason: "missing-stream-payload", execMs: performance.now() - started, outcomes: [] };
+      }
+      if (stream.staleParent) {
+        this.syncedParentHash = null;
+        this.fallbackStaleCount++;
+        return {
+          kind: "fallback",
+          reason: "stale-parent",
+          staleParent: true,
+          execMs: performance.now() - started,
+          outcomes: [],
+        };
+      }
+      if (stream.missingCodeBundleIds && stream.missingCodeBundleIds.length > 0) {
+        for (const id of stream.missingCodeBundleIds) this.sentCodeBundleIds.delete(id);
+        this.fallbackStaleCount++;
+        return {
+          kind: "fallback",
+          reason: "missing-code-bundle",
+          missingCodeBundleIds: stream.missingCodeBundleIds,
+          execMs: performance.now() - started,
+          outcomes: [],
+        };
+      }
+      const outcomes = stream.outcomes ?? [];
+      for (const out of outcomes) {
+        if (out.ok) {
+          this.localHitEnvelopes++;
+        } else {
+          this.localMissEnvelopes++;
+          if (out.missAddress) this.addHotAccount(out.missAddress);
+          if (out.missAddress && out.missSlot) this.addHotSlot(out.missAddress, out.missSlot);
+        }
+      }
+      return {
+        kind: "executed",
+        staleParent: false,
+        learnedPatchesApplied: stream.learnedPatchesApplied ?? 0,
+        learnerEnqueued: stream.learnerEnqueued ?? 0,
+        execMs: stream.execMs ?? performance.now() - started,
+        outcomes,
+      };
+    } catch (err) {
+      if (err instanceof StateCallAbortedError) {
+        throw err;
+      }
+      this.fallbackErrorCount++;
+      return {
+        kind: "fallback",
+        reason: err instanceof Error ? err.message : String(err),
+        execMs: performance.now() - started,
+        outcomes: [],
+      };
+    }
+  }
+
+  /**
+   * Independent pre-cache shadow diffing (`SEARCHER_STATE_STREAM_R2_LOCAL=shadow`):
+   * runs at most 1 non-blocking local execution on the exact same envelopes and compares
+   * decoded raw `StartupPrefixExecutionResult[]` against the authoritative remote results.
+   * NEVER mutates `remoteResults` or `PropAmmBlockQuoteCache`.
+   */
+  scheduleShadowDiff(input: {
+    readonly header: BlockScanObservedHeader;
+    readonly targetEnv: LocalR2TargetEnv;
+    readonly requiredCodeBundleIds: readonly string[];
+    readonly envelopes: readonly LocalR2Envelope[];
+    readonly extraStateDiffOverrides?: SanitizedStateDiffOverrides;
+    readonly remoteResults: readonly StartupPrefixExecutionResult[];
+    readonly decodeLocalOutcomes: (
+      outcomes: readonly LocalR2EnvelopeOutcome[],
+    ) => readonly StartupPrefixExecutionResult[] | null;
+  }): void {
+    if (this.mode !== "shadow" || this.closed) return;
+    if (this.shadowInFlight || this.isBusy()) {
+      this.shadowFramesSkippedBusy++;
+      return;
+    }
+    this.shadowFramesScheduled++;
+    const parentHash = input.header.hash.toLowerCase();
+    // Deep-snapshot remote results so downstream mutation (if any) cannot race with shadow diff.
+    const frozenRemote = input.remoteResults.map((r) => ({ ...r, receipts: [...r.receipts] }));
+    const task = (async () => {
+      try {
+        const res = await this.runEnvelopes({
+          header: input.header,
+          targetEnv: input.targetEnv,
+          requiredCodeBundleIds: input.requiredCodeBundleIds,
+          envelopes: input.envelopes,
+          ...(input.extraStateDiffOverrides ? { extraStateDiffOverrides: input.extraStateDiffOverrides } : {}),
+          deadlineAtMs: Date.now() + 200,
+        });
+        if (res.kind !== "executed" || res.outcomes.length !== input.envelopes.length) {
+          this.shadowFramesLocalIncomplete++;
+          return;
+        }
+        const decodedLocal = input.decodeLocalOutcomes(res.outcomes);
+        if (!decodedLocal) {
+          this.shadowFramesLocalIncomplete++;
+          return;
+        }
+        const diff = diffStartupPrefixResults(frozenRemote, decodedLocal, parentHash);
+        this.shadowFramesCompared++;
+        this.shadowMatchedProbes += diff.matched;
+        this.shadowMismatchedProbes += diff.mismatched;
+        if (diff.firstMismatch) {
+          this.shadowLastMismatch = diff.firstMismatch;
+          this.onLog?.(
+            `[r2-local-shadow] MISMATCH block=${input.header.number} probe=${diff.firstMismatch.probeIndex} ${diff.firstMismatch.detail}`,
+          );
+        }
+      } catch (err) {
+        this.shadowFramesLocalIncomplete++;
+        this.onLog?.(
+          `[r2-local-shadow] error block=${input.header.number}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    })();
+    const tracked: Promise<void> = task.finally(() => {
+      if (this.shadowInFlight === tracked) this.shadowInFlight = null;
+    });
+    this.shadowInFlight = tracked;
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    this.prewarmSeq++;
+    this.prewarmAbort?.abort();
+    this.prewarmAbort = null;
+    const child = this.proc;
+    this.proc = null;
+    const pending = this.activeRequest;
+    this.activeRequest = null;
+    if (pending) {
+      if (pending.hardWatchdogTimer) {
+        clearTimeout(pending.hardWatchdogTimer);
+        pending.hardWatchdogTimer = undefined;
+      }
+      if (!pending.abandoned) {
+        pending.reject(new Error("StateStreamLocalR2Runner closed"));
+      }
+    }
+    if (child && child.exitCode === null && !child.killed) {
+      try {
+        child.stdin.end();
+      } catch {
+        /* ignore */
+      }
+      await new Promise<void>((resolveExit) => {
+        const timer = setTimeout(() => {
+          if (child.exitCode === null && !child.killed) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              /* ignore */
+            }
+          }
+          resolveExit();
+        }, 250);
+        child.once("exit", () => {
+          clearTimeout(timer);
+          resolveExit();
+        });
+      });
+    }
+  }
+}

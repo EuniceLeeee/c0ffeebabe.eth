@@ -1,5 +1,10 @@
 import { readPinnedWalletBalance } from "../../shared/pinned-wallet-balance.js";
 import { ethers } from "ethers";
+import {
+  parseStateStreamR2LocalMode,
+  StateStreamLocalR2Runner,
+  type StateStreamR2LocalMode,
+} from "../simulator/r2-local.js";
 import { ADDR } from "../../shared/constants/addresses.js";
 import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
 import type { ReplayExecutionMode } from "./runtime-environment.js";
@@ -95,6 +100,8 @@ export interface BackrunVictimRuntimeOptions {
   readonly round3bTailBudgetMs?: number;
   /** Offline diagnostic replay only: defer eager PropAMM prewarm to on-demand prepareEdges while keeping identical cycle ranking. */
   readonly lazyPropAmmPrewarm?: boolean;
+  /** Optional explicit override for Stage 2 State-Stream local R2 mode (`off|shadow|on`). */
+  readonly stateStreamR2LocalMode?: StateStreamR2LocalMode;
   readonly getOwnerAvailableEthWei?: (hash: string) => bigint | null | Promise<bigint>;
   readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
   readonly log?: (line: string) => void;
@@ -123,6 +130,9 @@ export function backrunLatencyFields(report: BackrunEvaluationReport, times: Bac
     (t.round2RpcWaves !== undefined && t.round2RpcWaves > 1 ? ` r2Waves=${t.round2RpcWaves}` : "") +
     (t.round2RetryTail !== undefined && t.round2RetryTail > 0 ? ` r2Retry=${t.round2RetryTail}` : "") +
     (t.round2Standalone !== undefined && t.round2Standalone > 0 ? ` r2Solo=${t.round2Standalone}` : "") +
+    (t.round2LocalHitEnvelopes !== undefined && t.round2LocalHitEnvelopes > 0 ? ` r2LocHit=${t.round2LocalHitEnvelopes}` : "") +
+    (t.round2LocalFallbackEnvelopes !== undefined && t.round2LocalFallbackEnvelopes > 0 ? ` r2LocFb=${t.round2LocalFallbackEnvelopes}` : "") +
+    (t.round2LocalExecMs !== undefined && t.round2LocalExecMs > 0 ? ` r2LocMs=${t.round2LocalExecMs.toFixed(1)}ms` : "") +
     (t.round3aMaxRpc !== undefined ? ` r3aMaxRpc=${t.round3aMaxRpc.toFixed(1)}ms` : "") +
     (t.round3aRpcCriticalPathMs !== undefined ? ` r3aRpcCrit=${t.round3aRpcCriticalPathMs.toFixed(1)}ms` : "") +
     (t.round3aPrepareMs !== undefined && t.round3aPrepareMs >= 1 ? ` r3aPrep=${t.round3aPrepareMs.toFixed(1)}ms` : "") +
@@ -941,6 +951,22 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
   if (replay && !options.dryRun) throw new Error("historical replay requires dry-run");
   const simulator = core.createSimulator(replay?.simulatorUrl);
   const preferRawEntry = core.rawEntry;
+  const r2LocalMode: StateStreamR2LocalMode =
+    options.stateStreamR2LocalMode ??
+    parseStateStreamR2LocalMode(process.env.SEARCHER_STATE_STREAM_R2_LOCAL);
+  const localR2Runner =
+    r2LocalMode !== "off"
+      ? new StateStreamLocalR2Runner({
+          mode: r2LocalMode,
+          rpcUrl: replay?.simulatorUrl ?? options.rpcUrl,
+          staticHotAddresses: [ownerAddress, executorAddress],
+          onLog: log,
+        })
+      : undefined;
+  if (localR2Runner) {
+    simulator.setLocalR2Runner(localR2Runner);
+    log(`state-stream local r2 enabled mode=${r2LocalMode} maxThreads=${localR2Runner.maxThreads}`);
+  }
 
   const graph = new BackrunOverlayGraph({ hopTokensPerStep: 0 });
   const normalizeStreamCacheKey = (streamName?: string): string =>
@@ -1133,6 +1159,24 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     if (changedHead) {
       for (const cache of propAmmCachesByStream.values()) {
         cache.clear();
+      }
+      if (localR2Runner) {
+        void localR2Runner
+          .setBlock({
+            header: {
+              number: resolvedHead.number,
+              hash: resolvedHead.hash,
+              parentHash: resolvedHead.parentHash,
+              timestamp: resolvedHead.timestamp,
+              baseFeePerGas: resolvedHead.baseFeePerGas,
+              gasLimit: resolvedHead.gasLimit,
+              gasUsed: resolvedHead.gasUsed,
+              transactionHashes: [],
+            },
+          })
+          .catch((err) => {
+            log(`state-stream local r2 setBlock error: ${err instanceof Error ? err.message : String(err)}`);
+          });
       }
     }
     lastObservedHeader = resolvedHead;
@@ -1652,6 +1696,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       await prewarmInFlight;
       await legSessions?.close().catch(() => {});
       await fundingBackend?.closeAndDrain().catch(() => {});
+      await localR2Runner?.close().catch(() => {});
     },
   };
 }

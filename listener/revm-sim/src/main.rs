@@ -31,6 +31,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 mod diagnostic;
 mod r2_bench;
+mod r2_learner;
+mod r2_stream;
 use diagnostic::Phase;
 
 const BALANCE_OF_SELECTOR: [u8; 4] = [0x70, 0xa0, 0x82, 0x31];
@@ -1831,6 +1833,9 @@ enum DaemonRequest {
         #[serde(default)]
         gas_limit: Option<u64>,
     },
+    StreamSetBlock(r2_stream::StreamSetBlockRequest),
+    StreamPatchBase(r2_stream::StreamPatchBaseRequest),
+    StreamRunR2(r2_stream::StreamRunR2Request),
 }
 
 #[derive(Debug, Deserialize)]
@@ -2030,6 +2035,8 @@ struct DaemonResponse {
     seed_stats: Option<SeedStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
     strict: Option<StrictSimulateEffects>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<r2_stream::StreamR2Response>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2104,6 +2111,7 @@ impl DaemonResponse {
             cache_stats: None,
             seed_stats: None,
             strict: None,
+            stream: None,
         }
     }
 }
@@ -2150,6 +2158,8 @@ struct Daemon {
     /// Daemon-lifetime HTTP client. Clones share reqwest's connection pool, so
     /// new blocks no longer rebuild the TCP/TLS/proxy tunnel.
     http: Option<Client>,
+    /// Stage 2 State-Stream local R2 block-scoped cache & background learner state.
+    stream_r2: r2_stream::StreamR2State,
 }
 
 fn write_daemon_response(out: &mut impl IoWrite, response: &DaemonResponseEnvelope) -> Result<()> {
@@ -2335,6 +2345,7 @@ impl Daemon {
                 cache_stats: None,
                 seed_stats: None,
                 strict: None,
+                stream: None,
             }),
             DaemonRequest::Reset => {
                 self.prepared = None;
@@ -2395,6 +2406,18 @@ impl Daemon {
                 profit_token,
                 gas_limit,
             } => self.simulate(owner, executor, calldata, profit_token, gas_limit, started),
+            DaemonRequest::StreamSetBlock(req) => {
+                let res = self.stream_r2.set_block(req)?;
+                Ok(stream_response(res, started))
+            }
+            DaemonRequest::StreamPatchBase(req) => {
+                let res = self.stream_r2.patch_base(req)?;
+                Ok(stream_response(res, started))
+            }
+            DaemonRequest::StreamRunR2(req) => {
+                let res = self.stream_r2.run_r2(req)?;
+                Ok(stream_response(res, started))
+            }
         }
     }
 
@@ -2512,6 +2535,7 @@ impl Daemon {
             cache_stats: None,
             seed_stats: Some(seed_stats),
             strict: None,
+            stream: None,
         })
     }
 
@@ -2800,6 +2824,7 @@ impl Daemon {
             cache_stats: Some(stats),
             seed_stats,
             strict: None,
+            stream: None,
         })
     }
 
@@ -2861,6 +2886,7 @@ impl Daemon {
             cache_stats: Some(stats),
             seed_stats: None,
             strict: None,
+            stream: None,
         })
     }
 
@@ -2927,6 +2953,7 @@ impl Daemon {
             cache_stats: Some(stats),
             seed_stats: None,
             strict: None,
+            stream: None,
         })
     }
 
@@ -3146,7 +3173,8 @@ impl Daemon {
                     counterfactual_executor_code: plan.executor_code.as_ref().map(|(target, code)| CounterfactualExecutorCode {
                         address: format!("{target:#x}"), keccak256: format!("{:#x}", code.hash_slow()),
                     }),
-                }) });
+                }),
+                stream: None });
         }
         for call in &plan.calls[..plan.calls.len() - 1] {
             if decode_approve_spender(&call.calldata).is_some() {
@@ -3232,7 +3260,7 @@ impl Daemon {
         }
         Ok(DaemonResponse { ok: true, error: None, success: Some(success), output, profit: None,
             gas_used: Some(gas_used.to_string()), revert_reason, latency_ms: started.elapsed().as_millis(),
-            missing_state_keys: Vec::new(), cache_stats: None, seed_stats: None, strict: Some(effects) })
+            missing_state_keys: Vec::new(), cache_stats: None, seed_stats: None, strict: Some(effects), stream: None })
     }
 }
 
@@ -3821,6 +3849,25 @@ fn ok_response(started: Instant) -> DaemonResponse {
         cache_stats: None,
         seed_stats: None,
         strict: None,
+        stream: None,
+    }
+}
+
+fn stream_response(stream: r2_stream::StreamR2Response, started: Instant) -> DaemonResponse {
+    DaemonResponse {
+        ok: true,
+        error: None,
+        success: Some(true),
+        output: None,
+        profit: None,
+        gas_used: None,
+        revert_reason: None,
+        latency_ms: started.elapsed().as_millis(),
+        missing_state_keys: Vec::new(),
+        cache_stats: None,
+        seed_stats: None,
+        strict: None,
+        stream: Some(stream),
     }
 }
 

@@ -478,6 +478,10 @@ export interface BackrunEvaluationReport {
     readonly round2RetryTail?: number;
     readonly round2Standalone?: number;
     readonly round2RpcCriticalPathMs?: number;
+    readonly round2LocalHitEnvelopes?: number;
+    readonly round2LocalMissEnvelopes?: number;
+    readonly round2LocalFallbackEnvelopes?: number;
+    readonly round2LocalExecMs?: number;
     readonly enumerate?: number;
     /** TS seed-pair phase / Rust DFS phase of `enumerate`. */
     readonly enumerateSeed?: number;
@@ -1446,6 +1450,10 @@ export class VictimOverlayEvaluator {
       let round2RetryTail: number | undefined;
       let round2Standalone: number | undefined;
       let round2RpcCriticalPathMs: number | undefined;
+      let round2LocalHitEnvelopes: number | undefined;
+      let round2LocalMissEnvelopes: number | undefined;
+      let round2LocalFallbackEnvelopes: number | undefined;
+      let round2LocalExecMs: number | undefined;
       const maxRound2Edges =
         maxRound2EdgesOverride ??
         (hasSharedSimProbe
@@ -1649,6 +1657,10 @@ export class VictimOverlayEvaluator {
                     round2RetryTail = m.retryTailCount;
                     round2Standalone = m.standaloneCount;
                     round2RpcCriticalPathMs = m.rpcCriticalPathMs;
+                    if (m.localHitEnvelopes !== undefined) round2LocalHitEnvelopes = m.localHitEnvelopes;
+                    if (m.localMissEnvelopes !== undefined) round2LocalMissEnvelopes = m.localMissEnvelopes;
+                    if (m.localFallbackEnvelopes !== undefined) round2LocalFallbackEnvelopes = m.localFallbackEnvelopes;
+                    if (m.localExecMs !== undefined) round2LocalExecMs = m.localExecMs;
                   },
                   onItemResult: ingestProbeResult,
                 },
@@ -3976,6 +3988,10 @@ export class VictimOverlayEvaluator {
         ...(round2RetryTail !== undefined ? { round2RetryTail } : {}),
         ...(round2Standalone !== undefined ? { round2Standalone } : {}),
         ...(round2RpcCriticalPathMs !== undefined ? { round2RpcCriticalPathMs } : {}),
+        ...(round2LocalHitEnvelopes !== undefined ? { round2LocalHitEnvelopes } : {}),
+        ...(round2LocalMissEnvelopes !== undefined ? { round2LocalMissEnvelopes } : {}),
+        ...(round2LocalFallbackEnvelopes !== undefined ? { round2LocalFallbackEnvelopes } : {}),
+        ...(round2LocalExecMs !== undefined ? { round2LocalExecMs } : {}),
         ...(round3aMaxRpc !== undefined ? { round3aMaxRpc } : {}),
         ...(round3aPrepareMs !== undefined ? { round3aPrepareMs } : {}),
         ...(round3aBuildMs !== undefined ? { round3aBuildMs } : {}),

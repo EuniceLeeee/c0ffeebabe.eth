@@ -29,6 +29,7 @@ import {
   type BackrunVictimRuntime,
   type BackrunVictimRuntimeOptions,
 } from "./runtime/backrun-victim-runtime.js";
+import { parseStateStreamR2LocalMode } from "./simulator/r2-local.js";
 import {
   ObservedOrderflowJournal,
   persistOrderflowJournalCloseReceipt,
@@ -336,14 +337,18 @@ export async function createProductionRuntime(
     }
     const base = input.backrun;
     const opts: BackrunVictimRuntimeOptions = {
+      ...(base ?? {}),
+      ...(overrides ?? {}),
       runtime: blockScanRuntime,
       provider: overrides?.provider ?? base?.provider ?? input.blockScan.provider,
       rpcUrl: overrides?.rpcUrl ?? base?.rpcUrl ?? input.blockScan.rpcUrl,
       executorAddress: overrides?.executorAddress ?? base?.executorAddress ?? input.blockScan.botvmAddress,
       ownerAddress: overrides?.ownerAddress ?? base?.ownerAddress ?? input.blockScan.walletAddress,
       dryRun: overrides?.dryRun ?? base?.dryRun ?? Boolean(input.blockScan.dryRunRecordOnly),
-      ...(base ?? {}),
-      ...(overrides ?? {}),
+      stateStreamR2LocalMode:
+        overrides?.stateStreamR2LocalMode ??
+        base?.stateStreamR2LocalMode ??
+        parseStateStreamR2LocalMode(environment.env.SEARCHER_STATE_STREAM_R2_LOCAL),
     };
     initializedBackrunOpts = opts;
     backrunInitInFlight = createBackrunVictimRuntime(opts)
