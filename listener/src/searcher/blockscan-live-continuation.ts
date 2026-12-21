@@ -139,8 +139,13 @@ export async function validateLiveContinuationAnchors(
   checkedAnchors.delete(data);
   amounts.restoreHistoricalBaseline(data.amounts);
   amounts.takeContinuationDelta(); // Start recording post-baseline anchor observations.
+  const observedByBlock = new Map<number, { readonly hash: string }>();
   for (const at of [data.pricing.pricing, data.pricing.raw]) {
-    const header = await observeHeader(at.sourceBlock);
+    let header = observedByBlock.get(at.sourceBlock);
+    if (!header) {
+      header = await observeHeader(at.sourceBlock);
+      observedByBlock.set(at.sourceBlock, header);
+    }
     assert(header.hash.toLowerCase() === at.sourceBlockHash.toLowerCase(),
       "live continuation anchor reorged; use fresh-prices explicitly");
   }

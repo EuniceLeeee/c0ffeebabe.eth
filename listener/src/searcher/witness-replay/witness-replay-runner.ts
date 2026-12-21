@@ -1018,12 +1018,16 @@ export async function prepareAndRunAnvilWitnessSession<T>(input: {
       let loadedFromDump = false;
       if (txIndex === 0) {
         await input.state.forkAt(blockNumber - 1);
+        forkedAtPreParentAndStateReady = true;
       } else {
         loadedFromDump = await tryLoadAnvilDumpOnParentFork(
           input.state,
           blockNumber - 1,
           cachedRecord?.chainStateDumps?.preTxAnvilStateHex,
         );
+        if (loadedFromDump) {
+          forkedAtPreParentAndStateReady = true;
+        }
         if (!loadedFromDump) {
           try {
             const priorHashes = await input.state.queueHistoricalBlockPrefix(blockNumber, txIndex - 1);
@@ -1094,25 +1098,26 @@ export async function prepareAndRunAnvilWitnessSession<T>(input: {
     }
   }
 
-  // Stage 5B: Post-Victim state preparation (reuse cached postTxAnvilStateHex if present)
+  // Stage 5B: Post-Victim state preparation (reuse cached postTxAnvilStateHex, OR reuse already-ready 5A Anvil fork!)
   const postLoadedFromDump = await tryLoadAnvilDumpOnParentFork(
     input.state,
     blockNumber - 1,
     cachedRecord?.chainStateDumps?.postTxAnvilStateHex,
   );
   if (!postLoadedFromDump) {
-    if (tx.serialized) {
+    let appliedOnReadyFork = false;
+    if (forkedAtPreParentAndStateReady && tx.serialized) {
       try {
-        const postRes = await input.state.prepareVictimPostState({
+        await input.state.applyVictimTxOnReadyPreFork({
           txHash: tx.hash,
           rawTx: tx.serialized,
           blockNumber,
           transactionIndex: txIndex,
           from: tx.from,
           nonce: tx.nonce,
-          preferSequentialPrefix: true,
         });
-        if (postRes.mode === "sequential-prefix" && input.sourceStore) {
+        appliedOnReadyFork = true;
+        if (input.sourceStore) {
           const dumpPost = await tryCaptureAnvilDump(input.state);
           if (dumpPost) {
             input.sourceStore.upsert(tx.hash, {
@@ -1120,12 +1125,38 @@ export async function prepareAndRunAnvilWitnessSession<T>(input: {
             });
           }
         }
-      } catch (postErr) {
-        if (input.isRateLimitError(postErr)) throw postErr;
+      } catch (reuseErr) {
+        if (input.isRateLimitError(reuseErr)) throw reuseErr;
+        appliedOnReadyFork = false;
+      }
+    }
+    if (!appliedOnReadyFork) {
+      if (tx.serialized) {
+        try {
+          const postRes = await input.state.prepareVictimPostState({
+            txHash: tx.hash,
+            rawTx: tx.serialized,
+            blockNumber,
+            transactionIndex: txIndex,
+            from: tx.from,
+            nonce: tx.nonce,
+            preferSequentialPrefix: true,
+          });
+          if (postRes.mode === "sequential-prefix" && input.sourceStore) {
+            const dumpPost = await tryCaptureAnvilDump(input.state);
+            if (dumpPost) {
+              input.sourceStore.upsert(tx.hash, {
+                chainStateDumps: { postTxAnvilStateHex: dumpPost },
+              });
+            }
+          }
+        } catch (postErr) {
+          if (input.isRateLimitError(postErr)) throw postErr;
+          await input.state.forkAfterTx(tx.hash);
+        }
+      } else {
         await input.state.forkAfterTx(tx.hash);
       }
-    } else {
-      await input.state.forkAfterTx(tx.hash);
     }
   }
 

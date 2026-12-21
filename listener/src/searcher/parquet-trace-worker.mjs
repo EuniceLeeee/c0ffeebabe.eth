@@ -346,6 +346,12 @@ export async function runEdgesAndCensusTask(task, workerInit = {}) {
   const onTraceRow = (row) => {
     if (!Array.isArray(row.frames)) return;
     const txHash = row.txHash;
+    const rawBlk = row.blockNumber;
+    const blockNumber =
+      typeof rawBlk === "number" ? rawBlk : typeof rawBlk === "bigint" ? Number(rawBlk) : null;
+    const rawTxIdx = row.transactionIndex;
+    const transactionIndex =
+      typeof rawTxIdx === "number" ? rawTxIdx : typeof rawTxIdx === "bigint" ? Number(rawTxIdx) : null;
     const frames = row.frames;
     const logs = row.logs || [];
 
@@ -571,6 +577,10 @@ export async function runEdgesAndCensusTask(task, workerInit = {}) {
 
       const ex = {
         txHash,
+        ...(blockNumber !== null && Number.isSafeInteger(blockNumber) && blockNumber >= 0 ? { blockNumber } : {}),
+        ...(transactionIndex !== null && Number.isSafeInteger(transactionIndex) && transactionIndex >= 0
+          ? { transactionIndex }
+          : {}),
         selectorTarget,
         observedPoolAddress,
         callPath: e.callPath ?? null,

@@ -153,7 +153,8 @@ export function createStartupNodeSimulation(input: {
     scheduled: boolean;
   };
   const coalescedByKey = new Map<string, CoalescedGroup>();
-  const MAX_ENVELOPE_ITEMS = 90;
+  const bulkBatchMode = process.env.SEARCHER_STARTUP_BATCH_BULK_MODE === "1";
+  const MAX_ENVELOPE_ITEMS = bulkBatchMode ? 250 : 90;
 
   const boundedEnvInt = (raw: string | undefined, fallback: number, min: number, max: number) =>
     raw !== undefined && /^[1-9]\d*$/.test(raw) ? Math.max(min, Math.min(max, Number(raw))) : fallback;
@@ -162,8 +163,19 @@ export function createStartupNodeSimulation(input: {
   const hotMaxItems = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_HOT_MAX_ITEMS, 2048, 64, 8192);
   const hotTargetEnvelopes = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_HOT_TARGET_ENVELOPES, 88, 8, 256);
   const hotMaxItemsPerCall = Math.max(hotItemsPerCall, boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_HOT_MAX_ITEMS_PER_CALL, 12, 2, 30));
-  const coldItemsPerCall = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_COLD_ITEMS_PER_CALL, 30, 2, 30);
-  const coldCallsPerSim = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_COLD_CALLS_PER_SIM, 3, 1, 3);
+  const coldItemsPerCall = boundedEnvInt(
+    process.env.SEARCHER_STARTUP_BATCH_COLD_ITEMS_PER_CALL,
+    bulkBatchMode ? 50 : 30,
+    2,
+    bulkBatchMode ? 64 : 30,
+  );
+  const coldCallsPerSim = boundedEnvInt(
+    process.env.SEARCHER_STARTUP_BATCH_COLD_CALLS_PER_SIM,
+    bulkBatchMode ? 5 : 3,
+    1,
+    bulkBatchMode ? 5 : 3,
+  );
+  const bulkCoalesceDelayMs = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_BULK_COALESCE_MS, 15, 1, 100);
   // Family each-block refreshes: own coalescing group, smaller envelopes so the
   // fixed per-block set fans out across parallel eth_simulateV1 requests.
   const eachBlockItemsPerCall = boundedEnvInt(process.env.SEARCHER_EACH_BLOCK_BATCH_ITEMS_PER_CALL, 5, 2, 30);
@@ -323,86 +335,109 @@ export function createStartupNodeSimulation(input: {
         reject,
       };
       group.items.push(entry);
-      if (!group.scheduled) {
+      const flushGroup = () => {
+        if (coalescedByKey.get(groupKey) !== group) return;
+        coalescedByKey.delete(groupKey);
+        const all = group!.items;
+        const gasCalls = bulkBatchMode
+          ? Math.max(
+              1,
+              Math.min(
+                5,
+                Number(group!.observed.gasLimit / (group!.observed.gasLimit >= 23_000_000n ? 11_500_000n : 16_777_216n)),
+              ),
+            )
+          : Math.max(1, Math.min(3, Number(group!.observed.gasLimit / 16_777_216n)));
+        const isHotBatch =
+          !bulkBatchMode &&
+          !eachBlock &&
+          all.some((it) => it.invocation.steadyState === true) &&
+          all.length <= hotMaxItems;
+        let callsPerSim = eachBlock
+          ? Math.min(gasCalls, eachBlockCallsPerSim)
+          : isHotBatch
+            ? Math.min(gasCalls, hotCallsPerSim)
+            : Math.min(gasCalls, coldCallsPerSim);
+        let perCall = eachBlock
+          ? eachBlockItemsPerCall
+          : isHotBatch
+            ? hotItemsPerCall
+            : coldItemsPerCall;
+        // On large steady-state blocks, first scale items/call smoothly up to
+        // min(hotMaxItemsPerCall, 10) while keeping callsPerSim = 1 so every
+        // eth_simulateV1 runs on its own parallel Alchemy worker without 2-call
+        // serialization; only bump callsPerSim to 2 when even 10 items/call
+        // would exceed hotTargetEnvelopes (88 -> >880 items).
+        if (isHotBatch && all.length > perCall * callsPerSim * hotTargetEnvelopes) {
+          const singleCallCap = Math.min(hotMaxItemsPerCall, 10);
+          if (callsPerSim === 1 && singleCallCap > perCall) {
+            perCall = Math.min(
+              singleCallCap,
+              Math.ceil(all.length / hotTargetEnvelopes),
+            );
+          }
+          if (all.length > perCall * callsPerSim * hotTargetEnvelopes) {
+            callsPerSim = Math.min(gasCalls, Math.max(callsPerSim, 2));
+            perCall = Math.min(
+              hotMaxItemsPerCall,
+              Math.max(hotItemsPerCall, Math.ceil(all.length / (callsPerSim * hotTargetEnvelopes))),
+            );
+          }
+        }
+        const envCap = Math.min(MAX_ENVELOPE_ITEMS, callsPerSim * perCall);
+        const envelopes: PendingBatchItem[][] = [];
+        const envelopeCount = Math.ceil(all.length / envCap);
+        if (isHotBatch && envelopeCount > 1) {
+          // Balance prefix hop lengths across envelopes (snake draft) so
+          // slow 4-hop prefixes never cluster into a single straggler RPC.
+          const ordered = all.slice().sort((a, b) => b.invocation.legs.length - a.invocation.legs.length);
+          for (let e = 0; e < envelopeCount; e++) envelopes.push([]);
+          for (let i = 0; i < ordered.length; i++) {
+            const row = Math.floor(i / envelopeCount);
+            const col = i % envelopeCount;
+            const slot = (row & 1) === 0 ? col : envelopeCount - 1 - col;
+            envelopes[slot]!.push(ordered[i]!);
+          }
+        } else {
+          for (let i = 0; i < all.length; i += envCap) {
+            envelopes.push(all.slice(i, i + envCap));
+          }
+        }
+        const laneLabel = eachBlock ? "each-block" : "default";
+        const DISPATCH_SLICE = 6;
+        if (envelopes.length <= DISPATCH_SLICE) {
+          for (const env of envelopes) {
+            void runEnvelope(group!.source, group!.observed, env, perCall, laneLabel);
+          }
+        } else {
+          // Yield between small slices of envelopes so compilation/JSON serialization
+          // finishes socket writes promptly without starving concurrent funding or timers.
+          let offset = 0;
+          const dispatchNextSlice = () => {
+            const end = Math.min(offset + DISPATCH_SLICE, envelopes.length);
+            for (; offset < end; offset++) {
+              void runEnvelope(group!.source, group!.observed, envelopes[offset]!, perCall, laneLabel);
+            }
+            if (offset < envelopes.length) setImmediate(dispatchNextSlice);
+          };
+          dispatchNextSlice();
+        }
+      };
+      if (bulkBatchMode && !eachBlock) {
+        const bulkGasCalls = Math.max(
+          1,
+          Math.min(5, Number(observed.gasLimit / (observed.gasLimit >= 23_000_000n ? 11_500_000n : 16_777_216n))),
+        );
+        const bulkTarget = Math.min(MAX_ENVELOPE_ITEMS, Math.min(bulkGasCalls, coldCallsPerSim) * coldItemsPerCall);
+        if (group.items.length >= bulkTarget) {
+          flushGroup();
+        } else if (!group.scheduled) {
+          group.scheduled = true;
+          setTimeout(flushGroup, bulkCoalesceDelayMs);
+        }
+      } else if (!group.scheduled) {
         group.scheduled = true;
-        setImmediate(() => {
-          coalescedByKey.delete(groupKey);
-          const all = group!.items;
-          const gasCalls = Math.max(1, Math.min(3, Number(group!.observed.gasLimit / 16_777_216n)));
-          const isHotBatch =
-            !eachBlock &&
-            all.some((it) => it.invocation.steadyState === true) &&
-            all.length <= hotMaxItems;
-          let callsPerSim = eachBlock
-            ? Math.min(gasCalls, eachBlockCallsPerSim)
-            : isHotBatch
-              ? Math.min(gasCalls, hotCallsPerSim)
-              : Math.min(gasCalls, coldCallsPerSim);
-          let perCall = eachBlock
-            ? eachBlockItemsPerCall
-            : isHotBatch
-              ? hotItemsPerCall
-              : coldItemsPerCall;
-          // On large steady-state blocks, first scale items/call smoothly up to
-          // min(hotMaxItemsPerCall, 10) while keeping callsPerSim = 1 so every
-          // eth_simulateV1 runs on its own parallel Alchemy worker without 2-call
-          // serialization; only bump callsPerSim to 2 when even 10 items/call
-          // would exceed hotTargetEnvelopes (88 -> >880 items).
-          if (isHotBatch && all.length > perCall * callsPerSim * hotTargetEnvelopes) {
-            const singleCallCap = Math.min(hotMaxItemsPerCall, 10);
-            if (callsPerSim === 1 && singleCallCap > perCall) {
-              perCall = Math.min(
-                singleCallCap,
-                Math.ceil(all.length / hotTargetEnvelopes),
-              );
-            }
-            if (all.length > perCall * callsPerSim * hotTargetEnvelopes) {
-              callsPerSim = Math.min(gasCalls, Math.max(callsPerSim, 2));
-              perCall = Math.min(
-                hotMaxItemsPerCall,
-                Math.max(hotItemsPerCall, Math.ceil(all.length / (callsPerSim * hotTargetEnvelopes))),
-              );
-            }
-          }
-          const envCap = Math.min(MAX_ENVELOPE_ITEMS, callsPerSim * perCall);
-          const envelopes: PendingBatchItem[][] = [];
-          const envelopeCount = Math.ceil(all.length / envCap);
-          if (isHotBatch && envelopeCount > 1) {
-            // Balance prefix hop lengths across envelopes (snake draft) so
-            // slow 4-hop prefixes never cluster into a single straggler RPC.
-            const ordered = all.slice().sort((a, b) => b.invocation.legs.length - a.invocation.legs.length);
-            for (let e = 0; e < envelopeCount; e++) envelopes.push([]);
-            for (let i = 0; i < ordered.length; i++) {
-              const row = Math.floor(i / envelopeCount);
-              const col = i % envelopeCount;
-              const slot = (row & 1) === 0 ? col : envelopeCount - 1 - col;
-              envelopes[slot]!.push(ordered[i]!);
-            }
-          } else {
-            for (let i = 0; i < all.length; i += envCap) {
-              envelopes.push(all.slice(i, i + envCap));
-            }
-          }
-          const laneLabel = eachBlock ? "each-block" : "default";
-          const DISPATCH_SLICE = 6;
-          if (envelopes.length <= DISPATCH_SLICE) {
-            for (const env of envelopes) {
-              void runEnvelope(group!.source, group!.observed, env, perCall, laneLabel);
-            }
-          } else {
-            // Yield between small slices of envelopes so compilation/JSON serialization
-            // finishes socket writes promptly without starving concurrent funding or timers.
-            let offset = 0;
-            const dispatchNextSlice = () => {
-              const end = Math.min(offset + DISPATCH_SLICE, envelopes.length);
-              for (; offset < end; offset++) {
-                void runEnvelope(group!.source, group!.observed, envelopes[offset]!, perCall, laneLabel);
-              }
-              if (offset < envelopes.length) setImmediate(dispatchNextSlice);
-            };
-            dispatchNextSlice();
-          }
-        });
+        setImmediate(flushGroup);
       }
     });
 

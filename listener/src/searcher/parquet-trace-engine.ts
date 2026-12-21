@@ -2071,7 +2071,9 @@ export async function runParquetCombinedEdgesAndCensus(options: {
   );
 
   const batchSize = options.shardsPerBatch ?? (isCloud ? 32 : 64);
-  const selectBodySql = `  tx_hash AS txHash,
+  const selectBodySql = `  block_number AS blockNumber,
+  transaction_index AS transactionIndex,
+  tx_hash AS txHash,
   list_transform(traces, lambda _f: ${plan.frameStructDuckSql}) AS frames,
   list_transform(logs, lambda _l: ${plan.logStructDuckSql}) AS logs`;
   const buildSegmentWhereSql = (localFrom: number, localTo: number) =>

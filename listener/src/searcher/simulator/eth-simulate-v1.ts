@@ -2829,13 +2829,24 @@ export class EthSimulateV1Simulator {
       ? normalizePrefixCalls(context.prefixCalls, templateSaved.simulateParams[0].blockStateCalls[0].blockOverrides.baseFeePerGas)
       : [];
     const prefixLen = normalizedPrefix.length;
-    const { maxCallsPerSim, perCallGas: startupPerCallGas } = computeBatchBudgetAfterPrefix(
-      context.header.gasLimit,
-      normalizedPrefix,
-      STARTUP_BATCH_MAX_CALLS_PER_SIM,
-    );
+    const bulkBatchMode = prefixLen === 0 && process.env.SEARCHER_STARTUP_BATCH_BULK_MODE === "1";
+    const bulkPerCallGas = bulkBatchMode && context.header.gasLimit >= 23_000_000n ? 11_500_000n : TX_GAS;
+    const { maxCallsPerSim, perCallGas: startupPerCallGas } = bulkBatchMode
+      ? {
+          maxCallsPerSim: Math.max(1, Math.min(5, Number(context.header.gasLimit / bulkPerCallGas))),
+          perCallGas: bulkPerCallGas,
+        }
+      : computeBatchBudgetAfterPrefix(
+          context.header.gasLimit,
+          normalizedPrefix,
+          STARTUP_BATCH_MAX_CALLS_PER_SIM,
+        );
 
-    let itemsPerCall = Math.max(2, Math.min(STARTUP_BATCH_MAX_ITEMS_PER_CALL, initialItemsPerCall));
+    const maxItemsCap = bulkBatchMode ? 64 : STARTUP_BATCH_MAX_ITEMS_PER_CALL;
+    let itemsPerCall = Math.max(
+      2,
+      Math.min(maxItemsCap, bulkBatchMode && initialItemsPerCall === STARTUP_BATCH_MAX_ITEMS_PER_CALL ? 50 : initialItemsPerCall),
+    );
     const recorderCode = batchQueue.length > 0 ? buildBatchRecorderCode(this.executor, this.owner) : "";
     const ownerProbeCode = batchQueue.length > 0 ? buildBatchProbeOwnerCode(this.executor) : "";
     while (batchQueue.length > 0) {
@@ -2854,7 +2865,16 @@ export class EthSimulateV1Simulator {
           callChunks.push(batchQueue.splice(0, itemsPerCall));
         }
         if (callChunks.length === 1 && callChunks[0]!.length === 1) {
-          standaloneIndices.push(callChunks[0]![0]!);
+          const prevEnv = envelopes.length > 0 ? envelopes[envelopes.length - 1] : undefined;
+          if (prevEnv && prevEnv.length < maxCallsPerSim) {
+            prevEnv.push(callChunks[0]!);
+          } else if (prevEnv && prevEnv[prevEnv.length - 1]!.length > 2) {
+            // Rebalance 1 item from the previous chunk so no 1-item standalone RPC is wasted.
+            const stolen = prevEnv[prevEnv.length - 1]!.pop()!;
+            envelopes.push([[stolen, callChunks[0]![0]!]]);
+          } else {
+            standaloneIndices.push(callChunks[0]![0]!);
+          }
         } else {
           envelopes.push(callChunks);
         }

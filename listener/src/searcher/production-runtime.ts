@@ -195,6 +195,7 @@ export function assertCompatibleBackrunOverrides(
     "minSpreadBps",
     "evalBudgetMs",
     "round3bTailBudgetMs",
+    "lazyPropAmmPrewarm",
   ] as const;
   for (const field of scalarFields) {
     if (overrides[field] !== undefined && overrides[field] !== initialized[field]) {

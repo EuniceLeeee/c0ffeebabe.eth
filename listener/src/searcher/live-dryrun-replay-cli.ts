@@ -32,8 +32,13 @@ import type {
 } from "./live-run-victim-selector.js";
 import {
   createGzipJsonRpcProvider,
+  isLoopbackRpcUrl,
   prepareGzipJsonRpcFetchInit,
 } from "../shared/rpc/gzip-json-rpc-provider.js";
+import {
+  startHistoricalRpcCachingProxy,
+  type HistoricalRpcCachingProxyHandle,
+} from "./simulator/acceptance-batch-rpc.js";
 import {
   PRODUCTION_BOTVM_ADDRESS,
   PRODUCTION_BOTVM_OWNER,
@@ -1746,15 +1751,72 @@ function classifyTriageStaticGap(
   return "ALL_COVERED_TRIAGE_ONLY";
 }
 
-export async function readReplayExecutorCode(rpcUrl: string, address: string, anchor: number): Promise<string | undefined> {
+const EIP6780_CANCUN_BLOCK = 19_426_587;
+
+export async function readReplayExecutorCode(
+  rpcUrl: string,
+  address: string,
+  anchor: number,
+  cache?: Map<string, string | undefined>,
+): Promise<string | undefined> {
+  const cacheKey = `${rpcUrl}|${address.toLowerCase()}|${anchor}`;
+  if (cache?.has(cacheKey)) {
+    return cache.get(cacheKey);
+  }
   const resp = await postJsonRpc(rpcUrl, {
     jsonrpc: "2.0", id: 1, method: "eth_getCode", params: [address, `0x${anchor.toString(16)}`],
   });
   assert(typeof resp?.result === "string" && /^0x(?:[0-9a-f]{2})*$/i.test(resp.result), "eth_getCode failed at replay anchor");
-  return resp.result === "0x" ? undefined : resp.result.toLowerCase();
+  const code = resp.result === "0x" ? undefined : resp.result.toLowerCase();
+  cache?.set(cacheKey, code);
+  return code;
 }
 
-async function fetchTxBlockNumber(rpcUrl: string, txHash: string): Promise<number> {
+/**
+ * EIP-6780 (Cancun, block >= 19,426,587) guarantees existing contract bytecode cannot be
+ * destroyed or replaced across blocks. When minAnchor and maxAnchor have identical non-empty
+ * deployed bytecode post-Cancun, all intermediate anchors share that exact bytecode in 2 RPCs.
+ */
+async function primePostCancunExecutorCodeRange(
+  rpcUrl: string,
+  address: string,
+  anchors: readonly number[],
+  cache: Map<string, string | undefined>,
+): Promise<void> {
+  const postCancun = anchors.filter((a) => Number.isSafeInteger(a) && a >= EIP6780_CANCUN_BLOCK);
+  if (postCancun.length < 3) return;
+  const minAnchor = Math.min(...postCancun);
+  const maxAnchor = Math.max(...postCancun);
+  if (minAnchor === maxAnchor) return;
+  const [minCode, maxCode] = await Promise.all([
+    readReplayExecutorCode(rpcUrl, address, minAnchor, cache),
+    readReplayExecutorCode(rpcUrl, address, maxAnchor, cache),
+  ]);
+  if (minCode !== undefined && minCode === maxCode) {
+    const addrLower = address.toLowerCase();
+    for (const a of postCancun) {
+      cache.set(`${rpcUrl}|${addrLower}|${a}`, minCode);
+    }
+  }
+}
+
+async function fetchTxBlockNumber(
+  rpcUrl: string,
+  txHash: string,
+  blockCache?: BlockRpcCache,
+): Promise<number> {
+  if (blockCache && blockCache.size > 0) {
+    const hashLower = txHash.toLowerCase();
+    for (const [blkNum, entry] of blockCache.entries()) {
+      const txs = Array.isArray(entry.block?.transactions) ? entry.block.transactions : [];
+      if (txs.some((t: any) => String(typeof t === "string" ? t : t?.hash ?? "").toLowerCase() === hashLower)) {
+        return blkNum;
+      }
+      if (entry.receipts.some((r: any) => String(r?.transactionHash ?? "").toLowerCase() === hashLower)) {
+        return blkNum;
+      }
+    }
+  }
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
       const res = await fetch(rpcUrl, {
@@ -2059,6 +2121,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       : process.env.MEV_SHARED_READY_7200_DIR
         ? resolve(process.env.MEV_SHARED_READY_7200_DIR)
         : DEFAULT_SHARED_READY_7200_ROOT;
+  process.env.SEARCHER_NODE_FUNDING_CACHE_PATH ??= join(readyPoolDir, "node-funding-cache.json");
 
   const runId = `${Date.now()}-${randomUUID().slice(0, 8)}`;
   const outDir =
@@ -2092,6 +2155,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       toBlock: pkg.toBlock,
     }));
     const epochCodeByBlock = new Map<number, { override: "0" | "1"; anchor: number; deployedCode?: string }>();
+    const batchExecutorCodeCache = new Map<string, string | undefined>();
     const liveReadyByBlock = new Map<number, ReadyPoolEntry>();
     let extraReadyMeta: { readonly inputPath: string; readonly fromBlock: number; readonly toBlock: number } | null = null;
     if (extraReadyDir) {
@@ -2199,6 +2263,14 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           const fallbackReasons = new Map<string, number>();
           const matches = new Map<number, { override: "0" | "1"; anchor: number; deployedCode?: string }>();
           let localIdentity: string | undefined;
+          if (!codeOverrideExplicit || codeOverride === "0") {
+            await primePostCancunExecutorCodeRange(
+              rpcUrl,
+              botvmAddress,
+              uniqueBlocks.map((blk) => (opts.isBackrunOnly ? blk - 1 : blk - 2)),
+              batchExecutorCodeCache,
+            );
+          }
           for (const blk of uniqueBlocks) {
             const anchor = opts.isBackrunOnly ? blk - 1 : blk - 2;
             const select = (expectedEngineIdentity: string) => selectBestLiveEpoch(liveProbe.epochs, {
@@ -2208,7 +2280,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
             // Automatic epoch reuse is anchored to deployed code, even when
             // the local image happens to have the same digest.
             const override = codeOverrideExplicit ? codeOverride : "0";
-            const deployedCode = override === "0" ? await readReplayExecutorCode(rpcUrl, botvmAddress, anchor) : undefined;
+            const deployedCode = override === "0" ? await readReplayExecutorCode(rpcUrl, botvmAddress, anchor, batchExecutorCodeCache) : undefined;
             const sel = override === "1"
               ? select(localIdentity ??= await computeIdentityForOverride("1"))
               : deployedCode ? select(await computeIdentityForOverride("0", deployedCode)) : undefined;
@@ -2720,279 +2792,349 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       let replaysExecuted = 0;
       const replayCliPath = fileURLToPath(import.meta.url);
 
-      // A finite --max-replays must spend its budget on primary groups first,
+      // Step 1: A finite --max-replays spends its budget on primary groups first,
       // then State-Stream frame replays, then diagnostic pure-observed repeats.
+      // Step 2: Sort the SELECTED groups monotonically by (readyDir, anchorBlock ASC) so
+      // continuation checkpoints chain O(N) forward and same-block groups share exact warm state.
       const groupPriority = (g: BatchReplayGroup): number =>
         g.ignoreBlockPrefix ? 2 : g.stateStreamReplayFile ? 1 : 0;
-      for (const grp of [...sortedGroups].sort((a, b) => groupPriority(a) - groupPriority(b))) {
-        if (replaysExecuted >= maxReplays) break;
-        replaysExecuted++;
+      const budgetedGroups = [...sortedGroups]
+        .sort((a, b) => groupPriority(a) - groupPriority(b))
+        .slice(0, Number.isFinite(maxReplays) ? maxReplays : sortedGroups.length);
+      const executionOrderedGroups = [...budgetedGroups].sort(
+        (a, b) =>
+          resolve(a.readyPkg.readyDir).localeCompare(resolve(b.readyPkg.readyDir)) ||
+          a.anchorBlock - b.anchorBlock ||
+          a.targetBlock - b.targetBlock ||
+          groupPriority(a) - groupPriority(b) ||
+          a.groupKey.localeCompare(b.groupKey),
+      );
+      if (executionOrderedGroups.length === 0) return replayResultsByGroup;
 
-        const sliceTag = grp.stateStreamReplayFile
-          ? `ss-${(grp.stateStreamStreamName ?? "stream").replace(/[^a-zA-Z0-9._-]/g, "_")}-g${replaysExecuted}`
-          : grp.backrunVictimTx
-            ? `${grp.ignoreBlockPrefix ? "bvpure" : "bv"}-${grp.backrunVictimTx.slice(2, 10)}-g${replaysExecuted}`
-            : grp.prefixTxIndices && grp.prefixTxIndices.length > 0
-              ? `s${grp.prefixTxIndices.length}-${grp.prefixTxIndices[grp.prefixTxIndices.length - 1]}-g${replaysExecuted}`
-              : `p${grp.prefixThroughIndex ?? "top"}-g${replaysExecuted}`;
-        const replayRunDir = join(outDir, "replays", `b${grp.targetBlock}-${sliceTag}`);
-        console.log(
-          `[searcher/replay-live] replay group=${grp.groupKey} anchor=${grp.anchorBlock} ready=${grp.readyPkg.fromBlock}..${grp.readyPkg.toBlock} strictCutoff=${strictCutoff} sharedLiveState=${!noSharedLiveState && !grp.readyPkg.seedStateDir}`,
-        );
+      const rawUpstreamIsLoopback = isLoopbackRpcUrl(rpcUrl);
+      const readyPoolPrefix = readyPoolDir.endsWith("/") ? readyPoolDir : `${readyPoolDir}/`;
+      const batchSharedStateDirByKey = new Map<string, string>();
+      const batchRpcProxy: HistoricalRpcCachingProxyHandle = await startHistoricalRpcCachingProxy({
+        upstreamRpcUrl: rpcUrl,
+        initialBlockCache: blockCache,
+      });
+      const childRpcUrl = batchRpcProxy.url;
+      try {
+        for (const grp of executionOrderedGroups) {
+          replaysExecuted++;
 
-        const runChildReplayAttempt = async (
-          attemptReadyPkg: ReadyPoolEntry,
-          attemptRunDir: string,
-        ): Promise<ReplayExecutionSummary> => {
-          const attemptArgs = [
-            "--import",
-            "tsx",
-            replayCliPath,
-            "--target-block",
-            String(grp.targetBlock),
-            "--run-dir",
-            attemptRunDir,
-            "--ready-dir",
-            attemptReadyPkg.readyDir,
-            "--ready-pool-dir",
-            readyPoolDir,
-            "--ready-window-blocks",
-            String(readyWindowBlocks),
-            "--profit-mode",
-            profitMode,
-            "--weth-input",
-            wethInput,
-            "--botvm-address",
-            botvmAddress,
-            "--botvm-owner",
-            botvmOwner,
-            "--botvm-code-override",
-            epochCodeByBlock.get(grp.targetBlock)?.override ?? codeOverride,
-            "--replay-mode",
-            grp.ignoreBlockPrefix ? "diagnostic" : batchReplayMode,
-            "--runtime-source",
-            batchCodeRoot.sourceMode,
-            ...(batchCodeRoot.releaseDir ? ["--release-dir", batchCodeRoot.releaseDir] : []),
-          ];
-          if (grp.stateStreamReplayFile) {
-            attemptArgs.push("--state-stream-replay-file", grp.stateStreamReplayFile);
-          } else if (grp.backrunVictimTx !== null) {
-            attemptArgs.push("--backrun-victim-tx", grp.backrunVictimTx);
-            if (grp.ignoreBlockPrefix) {
-              attemptArgs.push("--backrun-ignore-block-prefix");
-            } else if (grp.inferredBackrunChannel) {
-              attemptArgs.push("--backrun-channel", grp.inferredBackrunChannel);
-              if (grp.inferredBackrunChannel === "mev-share") {
-                const { discoverMevShareFramesFile } = await import("./orderflow/mev-share-source.js");
-                const resolvedMevShareFramesFile =
-                  grp.mevShareFramesFile ??
-                  mevShareFramesFile ??
-                  discoverMevShareFramesFile([
-                    attemptReadyPkg.seedStateDir,
-                    attemptReadyPkg.readyDir,
-                    orderflowWindowFile ? dirname(orderflowWindowFile) : null,
-                  ]);
-                if (resolvedMevShareFramesFile) {
-                  attemptArgs.push("--mev-share-frames-file", resolvedMevShareFramesFile);
+          const sliceTag = grp.stateStreamReplayFile
+            ? `ss-${(grp.stateStreamStreamName ?? "stream").replace(/[^a-zA-Z0-9._-]/g, "_")}-g${replaysExecuted}`
+            : grp.backrunVictimTx
+              ? `${grp.ignoreBlockPrefix ? "bvpure" : "bv"}-${grp.backrunVictimTx.slice(2, 10)}-g${replaysExecuted}`
+              : grp.prefixTxIndices && grp.prefixTxIndices.length > 0
+                ? `s${grp.prefixTxIndices.length}-${grp.prefixTxIndices[grp.prefixTxIndices.length - 1]}-g${replaysExecuted}`
+                : `p${grp.prefixThroughIndex ?? "top"}-g${replaysExecuted}`;
+          const replayRunDir = join(outDir, "replays", `b${grp.targetBlock}-${sliceTag}`);
+
+          const resolveBatchSharedStateDir = async (
+            attemptReadyPkg: ReadyPoolEntry,
+            effectiveCodeOverride: "0" | "1",
+          ): Promise<{ readonly dir: string; readonly seededFromSnapshot: boolean } | null> => {
+            if (noSharedLiveState) return null;
+            const absReadyDir = resolve(attemptReadyPkg.readyDir);
+            // Shared 7200 pool packages without snapshot seeds already share `<readyDir>/live-state` across runs.
+            if (!attemptReadyPkg.seedStateDir && absReadyDir.startsWith(readyPoolPrefix)) {
+              return null;
+            }
+            const stateKey = `${absReadyDir}|${attemptReadyPkg.seedStateDir ? resolve(attemptReadyPkg.seedStateDir) : ""}|${effectiveCodeOverride}`;
+            let batchStateDir = batchSharedStateDirByKey.get(stateKey);
+            if (!batchStateDir) {
+              const slug = createHash("sha256").update(stateKey).digest("hex").slice(0, 12);
+              batchStateDir = join(outDir, "batch-live-state", slug);
+              await mkdir(batchStateDir, { recursive: true, mode: 0o700 });
+              if (attemptReadyPkg.seedStateDir && !existsSync(join(batchStateDir, "continuation", "current.bin"))) {
+                await cp(attemptReadyPkg.seedStateDir, batchStateDir, { recursive: true, force: true });
+              }
+              batchSharedStateDirByKey.set(stateKey, batchStateDir);
+            }
+            return { dir: batchStateDir, seededFromSnapshot: Boolean(attemptReadyPkg.seedStateDir) };
+          };
+
+          console.log(
+            `[searcher/replay-live] replay group=${grp.groupKey} anchor=${grp.anchorBlock} ready=${grp.readyPkg.fromBlock}..${grp.readyPkg.toBlock} strictCutoff=${strictCutoff} sharedLiveState=${!noSharedLiveState}`,
+          );
+
+          const runChildReplayAttempt = async (
+            attemptReadyPkg: ReadyPoolEntry,
+            attemptRunDir: string,
+          ): Promise<ReplayExecutionSummary> => {
+            const effectiveCodeOverride = epochCodeByBlock.get(grp.targetBlock)?.override ?? codeOverride;
+            const batchSharedState = await resolveBatchSharedStateDir(attemptReadyPkg, effectiveCodeOverride);
+            const attemptArgs = [
+              "--import",
+              "tsx",
+              replayCliPath,
+              "--target-block",
+              String(grp.targetBlock),
+              "--run-dir",
+              attemptRunDir,
+              "--ready-dir",
+              attemptReadyPkg.readyDir,
+              "--ready-pool-dir",
+              readyPoolDir,
+              "--ready-window-blocks",
+              String(readyWindowBlocks),
+              "--profit-mode",
+              profitMode,
+              "--weth-input",
+              wethInput,
+              "--botvm-address",
+              botvmAddress,
+              "--botvm-owner",
+              botvmOwner,
+              "--botvm-code-override",
+              effectiveCodeOverride,
+              "--replay-mode",
+              grp.ignoreBlockPrefix ? "diagnostic" : batchReplayMode,
+              "--runtime-source",
+              batchCodeRoot.sourceMode,
+              ...(batchCodeRoot.releaseDir ? ["--release-dir", batchCodeRoot.releaseDir] : []),
+            ];
+            if (grp.stateStreamReplayFile) {
+              attemptArgs.push("--state-stream-replay-file", grp.stateStreamReplayFile);
+            } else if (grp.backrunVictimTx !== null) {
+              attemptArgs.push("--backrun-victim-tx", grp.backrunVictimTx);
+              if (grp.ignoreBlockPrefix) {
+                attemptArgs.push("--backrun-ignore-block-prefix");
+              } else if (grp.inferredBackrunChannel) {
+                attemptArgs.push("--backrun-channel", grp.inferredBackrunChannel);
+                if (grp.inferredBackrunChannel === "mev-share") {
+                  const { discoverMevShareFramesFile } = await import("./orderflow/mev-share-source.js");
+                  const resolvedMevShareFramesFile =
+                    grp.mevShareFramesFile ??
+                    mevShareFramesFile ??
+                    discoverMevShareFramesFile([
+                      attemptReadyPkg.seedStateDir,
+                      attemptReadyPkg.readyDir,
+                      orderflowWindowFile ? dirname(orderflowWindowFile) : null,
+                    ]);
+                  if (resolvedMevShareFramesFile) {
+                    attemptArgs.push("--mev-share-frames-file", resolvedMevShareFramesFile);
+                  }
                 }
               }
             }
-          }
-          if (orderflowWindowFile !== undefined) {
-            attemptArgs.push("--orderflow-window", orderflowWindowFile);
-          }
-          if (expectedRunId !== undefined) {
-            attemptArgs.push("--expected-run-id", expectedRunId);
-          } else {
-            if (grp.prefixThroughIndex !== null) {
-              attemptArgs.push("--prefix-through-index", String(grp.prefixThroughIndex));
+            if (orderflowWindowFile !== undefined) {
+              attemptArgs.push("--orderflow-window", orderflowWindowFile);
             }
-            if (grp.prefixTxIndices !== null && grp.prefixTxIndices.length > 0) {
-              attemptArgs.push("--prefix-tx-indices", grp.prefixTxIndices.join(","));
+            if (expectedRunId !== undefined) {
+              attemptArgs.push("--expected-run-id", expectedRunId);
+            } else {
+              if (grp.prefixThroughIndex !== null) {
+                attemptArgs.push("--prefix-through-index", String(grp.prefixThroughIndex));
+              }
+              if (grp.prefixTxIndices !== null && grp.prefixTxIndices.length > 0) {
+                attemptArgs.push("--prefix-tx-indices", grp.prefixTxIndices.join(","));
+              }
             }
-          }
-          if (attemptReadyPkg.seedStateDir) {
-            attemptArgs.push("--seed-state-dir", attemptReadyPkg.seedStateDir);
-          }
-          if (noSharedLiveState) {
-            attemptArgs.push("--no-shared-live-state");
-          }
-          if (strictCutoff) {
-            attemptArgs.push("--strict-cutoff");
-          }
-          if (maxHopsRaw !== undefined) {
-            attemptArgs.push("--max-hops", maxHopsRaw);
-          }
-          if (disabledSelectors.length > 0) {
-            attemptArgs.push("--disable-selectors", disabledSelectors.join(","));
-          }
-          const epoch = epochCodeByBlock.get(grp.targetBlock);
-          if (epoch?.deployedCode && epoch.anchor !== grp.anchorBlock) {
-            assert.equal(await readReplayExecutorCode(rpcUrl, botvmAddress, grp.anchorBlock), epoch.deployedCode,
-              "executor changed between epoch probe and replay anchor");
-          }
-          const childEnv: NodeJS.ProcessEnv = {
-            ...process.env,
-            SEARCHER_LIVE_RPC_URL: rpcUrl,
-            MAINNET_RPC_URL: rpcUrl,
-          };
-          if (attemptReadyPkg.acceptanceDir) {
-            applyLiveSnapshotAcceptanceEnv(
+            if (batchSharedState) {
+              attemptArgs.push("--shared-live-state-dir", batchSharedState.dir);
+            } else if (attemptReadyPkg.seedStateDir) {
+              attemptArgs.push("--seed-state-dir", attemptReadyPkg.seedStateDir);
+            }
+            if (noSharedLiveState) {
+              attemptArgs.push("--no-shared-live-state");
+            }
+            if (strictCutoff) {
+              attemptArgs.push("--strict-cutoff");
+            }
+            if (maxHopsRaw !== undefined) {
+              attemptArgs.push("--max-hops", maxHopsRaw);
+            }
+            if (disabledSelectors.length > 0) {
+              attemptArgs.push("--disable-selectors", disabledSelectors.join(","));
+            }
+            const epoch = epochCodeByBlock.get(grp.targetBlock);
+            if (epoch?.deployedCode && epoch.anchor !== grp.anchorBlock) {
+              assert.equal(await readReplayExecutorCode(rpcUrl, botvmAddress, grp.anchorBlock, batchExecutorCodeCache), epoch.deployedCode,
+                "executor changed between epoch probe and replay anchor");
+            }
+            const childEnv: NodeJS.ProcessEnv = {
+              ...process.env,
+              SEARCHER_LIVE_RPC_URL: childRpcUrl,
+              MAINNET_RPC_URL: childRpcUrl,
+              ...(batchSharedState ? { SEARCHER_REPLAY_BATCH_SHARED_STATE: "1" } : {}),
+              ...(!rawUpstreamIsLoopback
+                ? {
+                    SEARCHER_PINNED_QUOTE_MULTICALL3: process.env.SEARCHER_PINNED_QUOTE_MULTICALL3 ?? "1",
+                    SEARCHER_PINNED_QUOTE_MULTICALL3_CHUNK_SIZE:
+                      process.env.SEARCHER_PINNED_QUOTE_MULTICALL3_CHUNK_SIZE ?? "200",
+                  }
+                : {}),
+            };
+            if (attemptReadyPkg.acceptanceDir) {
+              applyLiveSnapshotAcceptanceEnv(
+                childEnv,
+                resolveUnpackedSnapshotAcceptanceEnv(attemptReadyPkg.acceptanceDir, attemptReadyPkg.readyDir),
+              );
+            }
+            await runChildTsxProcess(
+              attemptArgs,
               childEnv,
-              resolveUnpackedSnapshotAcceptanceEnv(attemptReadyPkg.acceptanceDir, attemptReadyPkg.readyDir),
+              rpcUrl,
+              grp.stateStreamReplayFile
+                ? `State-Stream replay ${grp.groupKey}`
+                : grp.backrunVictimTx
+                  ? `Backrun replay ${grp.groupKey}`
+                  : `DryRun replay ${grp.groupKey}`,
             );
-          }
-          await runChildTsxProcess(
-            attemptArgs,
-            childEnv,
-            rpcUrl,
-            grp.stateStreamReplayFile
-              ? `State-Stream replay ${grp.groupKey}`
-              : grp.backrunVictimTx
-                ? `Backrun replay ${grp.groupKey}`
-                : `DryRun replay ${grp.groupKey}`,
-          );
-          if (grp.stateStreamReplayFile) {
-            const summaryPath = join(attemptRunDir, "logs", "state-stream-replay-summary.json");
-            assert(existsSync(summaryPath), `State-Stream replay finished without summary file: ${summaryPath}`);
+            if (grp.stateStreamReplayFile) {
+              const summaryPath = join(attemptRunDir, "logs", "state-stream-replay-summary.json");
+              assert(existsSync(summaryPath), `State-Stream replay finished without summary file: ${summaryPath}`);
+              const summary = JSON.parse(readFileSync(summaryPath, "utf8"));
+              const ss = parseStateStreamReplaySummary(summary, attemptRunDir, {
+                targetBlock: grp.targetBlock,
+                streamName: grp.stateStreamStreamName ?? undefined,
+              });
+              const defaultWarmState = join(attemptRunDir, "state");
+              return {
+                replayRunDir: attemptRunDir,
+                outcome: ss.replayable
+                  ? ss.wavesDispatched > 0
+                    ? "profitable_opportunity"
+                    : "no_wave_dispatched"
+                  : (ss.refusalReason ?? "not_replayable"),
+                bestSimGrossWei: ss.bestGrossWei,
+                bestSubmittedNetEvWei: ss.bestNetWei,
+                simPositiveCount: ss.wavesDispatched,
+                canonicalWarmStateDir: existsSync(join(defaultWarmState, "continuation", "current.bin"))
+                  ? defaultWarmState
+                  : null,
+                stateStreamReplay: ss,
+                error: ss.error,
+              };
+            }
+            if (grp.backrunVictimTx !== null) {
+              const summaryPath = join(attemptRunDir, "logs", "backrun-replay-summary.json");
+              assert(existsSync(summaryPath), `Backrun replay finished without summary file: ${summaryPath}`);
+              const summary = JSON.parse(readFileSync(summaryPath, "utf8"));
+              return parseBackrunReplaySummary(summary, attemptRunDir);
+            }
+            const summaryPath = join(attemptRunDir, "logs", "replay-summary.json");
+            assert(existsSync(summaryPath), `Replay finished without summary file: ${summaryPath}`);
             const summary = JSON.parse(readFileSync(summaryPath, "utf8"));
-            const ss = parseStateStreamReplaySummary(summary, attemptRunDir, {
-              targetBlock: grp.targetBlock,
-              streamName: grp.stateStreamStreamName ?? undefined,
-            });
-            const defaultWarmState = join(attemptRunDir, "state");
             return {
               replayRunDir: attemptRunDir,
-              outcome: ss.replayable
-                ? ss.wavesDispatched > 0
-                  ? "profitable_opportunity"
-                  : "no_wave_dispatched"
-                : (ss.refusalReason ?? "not_replayable"),
-              bestSimGrossWei: ss.bestGrossWei,
-              bestSubmittedNetEvWei: ss.bestNetWei,
-              simPositiveCount: ss.wavesDispatched,
-              canonicalWarmStateDir: existsSync(join(defaultWarmState, "continuation", "current.bin"))
-                ? defaultWarmState
-                : null,
-              stateStreamReplay: ss,
-              error: ss.error,
+              outcome: summary?.steps?.[0]?.outcome ?? null,
+              bestSimGrossWei: String(summary?.bestSimGrossProfitWei ?? "0"),
+              bestSubmittedNetEvWei: String(summary?.bestSubmittedNetEvWei ?? "0"),
+              simPositiveCount: Number(summary?.simPositiveCount ?? 0),
+              canonicalWarmStateDir:
+                typeof summary?.canonicalWarmStateDir === "string"
+                  ? summary.canonicalWarmStateDir
+                  : null,
+              error: null,
             };
-          }
-          if (grp.backrunVictimTx !== null) {
-            const summaryPath = join(attemptRunDir, "logs", "backrun-replay-summary.json");
-            assert(existsSync(summaryPath), `Backrun replay finished without summary file: ${summaryPath}`);
-            const summary = JSON.parse(readFileSync(summaryPath, "utf8"));
-            return parseBackrunReplaySummary(summary, attemptRunDir);
-          }
-          const summaryPath = join(attemptRunDir, "logs", "replay-summary.json");
-          assert(existsSync(summaryPath), `Replay finished without summary file: ${summaryPath}`);
-          const summary = JSON.parse(readFileSync(summaryPath, "utf8"));
-          return {
-            replayRunDir: attemptRunDir,
-            outcome: summary?.steps?.[0]?.outcome ?? null,
-            bestSimGrossWei: String(summary?.bestSimGrossProfitWei ?? "0"),
-            bestSubmittedNetEvWei: String(summary?.bestSubmittedNetEvWei ?? "0"),
-            simPositiveCount: Number(summary?.simPositiveCount ?? 0),
-            canonicalWarmStateDir:
-              typeof summary?.canonicalWarmStateDir === "string"
-                ? summary.canonicalWarmStateDir
-                : null,
-            error: null,
           };
-        };
 
-        try {
-          const isGroupAutoLiveSnapshot =
-            Boolean(grp.readyPkg.seedStateDir) &&
-            extraReadyDir === undefined &&
-            extraSeedStateDir === undefined;
-          const isGroupExactPinned =
-            batchReplayMode === "production" ||
-            extraReadyDir !== undefined ||
-            extraSeedStateDir !== undefined;
-          const recovered = await executeReplayRecoveryPlan<ReplayExecutionSummary>({
-            anchorBlock: grp.anchorBlock,
-            isExactPinned: isGroupExactPinned,
-            hasAutoSelectedLiveSnapshot: isGroupAutoLiveSnapshot,
-            ...(isGroupAutoLiveSnapshot
-              ? { tryLiveSnapshot: async () => runChildReplayAttempt(grp.readyPkg, replayRunDir) }
-              : {}),
-            onSnapshotFallback: async (reason) => {
-              await rm(replayRunDir, { recursive: true, force: true }).catch(() => {});
-              console.warn(
-                `[searcher/replay-live] ${JSON.stringify({
-                  phase: "batch-replay-snapshot-fallback-ready7200",
-                  groupKey: grp.groupKey,
-                  anchorBlock: grp.anchorBlock,
-                  reason: redactSecrets(reason, rpcUrl),
-                })}`,
-              );
-            },
-            tryReady7200Fallback: async (fallbackReason) => {
-              if (fallbackReason === null) {
-                return runChildReplayAttempt(grp.readyPkg, replayRunDir);
-              }
-              const bounds = await getParquetBounds();
-              const idealTo = strictCutoff ? grp.anchorBlock : grp.targetBlock;
-              const targetTo = bounds ? Math.min(idealTo, bounds.toBlock) : idealTo;
-              const fromBlock = Math.max(bounds?.fromBlock ?? 1, targetTo - (readyWindowBlocks - 1));
-              const fallbackRef = await ensureSharedReady7200Window({
-                fromBlock,
-                toBlock: targetTo,
-                poolRoot: readyPoolDir,
-                rpcUrl,
-                ...(strictCutoff ? { strictMaxToBlock: grp.anchorBlock } : {}),
-              });
-              const fallbackPkg: ReadyPoolEntry = {
-                readyDir: fallbackRef.readyDir,
-                inputPath: fallbackRef.inputPath,
-                fromBlock: fallbackRef.fromBlock,
-                toBlock: fallbackRef.toBlock,
-              };
-              const fallbackRunDir = `${replayRunDir}-ready7200-fallback`;
-              return runChildReplayAttempt(fallbackPkg, fallbackRunDir);
-            },
-          });
-          batchRecoveryEvents.push(recovered.summary);
-          replayResultsByGroup.set(grp.key, recovered.result);
-        } catch (err) {
-          const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err), rpcUrl);
-          replayResultsByGroup.set(grp.key, {
-            replayRunDir,
-            outcome: "failed",
-            bestSimGrossWei: "0",
-            bestSubmittedNetEvWei: "0",
-            simPositiveCount: 0,
-            canonicalWarmStateDir: null,
-            ...(grp.stateStreamReplayFile
-              ? {
-                  stateStreamReplay: Object.freeze({
-                    targetBlock: grp.targetBlock,
-                    streamName: grp.stateStreamStreamName ?? "bombora",
-                    replayRunDir,
-                    replayable: false,
-                    refusalReason: "replay_failed",
-                    framesInput: 0,
-                    framesEvaluated: 0,
-                    wavesDispatched: 0,
-                    loweredWaveCount: 0,
-                    loweredWaveRate: null,
-                    withinBudgetWaveCount: 0,
-                    evalTimeoutMs: 280,
-                    maxWaveEvalMs: 0,
-                    bestGrossWei: "0",
-                    bestBidWei: "0",
-                    bestNetWei: "0",
-                    bestGasUsed: "0",
-                    bestLoweredMode: null,
-                    wallElapsedMs: 0,
-                    error: safeMsg,
-                  }),
+          try {
+            const isGroupAutoLiveSnapshot =
+              Boolean(grp.readyPkg.seedStateDir) &&
+              extraReadyDir === undefined &&
+              extraSeedStateDir === undefined;
+            const isGroupExactPinned =
+              batchReplayMode === "production" ||
+              extraReadyDir !== undefined ||
+              extraSeedStateDir !== undefined;
+            const recovered = await executeReplayRecoveryPlan<ReplayExecutionSummary>({
+              anchorBlock: grp.anchorBlock,
+              isExactPinned: isGroupExactPinned,
+              hasAutoSelectedLiveSnapshot: isGroupAutoLiveSnapshot,
+              ...(isGroupAutoLiveSnapshot
+                ? { tryLiveSnapshot: async () => runChildReplayAttempt(grp.readyPkg, replayRunDir) }
+                : {}),
+              onSnapshotFallback: async (reason) => {
+                await rm(replayRunDir, { recursive: true, force: true }).catch(() => {});
+                console.warn(
+                  `[searcher/replay-live] ${JSON.stringify({
+                    phase: "batch-replay-snapshot-fallback-ready7200",
+                    groupKey: grp.groupKey,
+                    anchorBlock: grp.anchorBlock,
+                    reason: redactSecrets(reason, rpcUrl),
+                  })}`,
+                );
+              },
+              tryReady7200Fallback: async (fallbackReason) => {
+                if (fallbackReason === null) {
+                  return runChildReplayAttempt(grp.readyPkg, replayRunDir);
                 }
-              : {}),
-            error: safeMsg,
-          });
+                const bounds = await getParquetBounds();
+                const idealTo = strictCutoff ? grp.anchorBlock : grp.targetBlock;
+                const targetTo = bounds ? Math.min(idealTo, bounds.toBlock) : idealTo;
+                const fromBlock = Math.max(bounds?.fromBlock ?? 1, targetTo - (readyWindowBlocks - 1));
+                const fallbackRef = await ensureSharedReady7200Window({
+                  fromBlock,
+                  toBlock: targetTo,
+                  poolRoot: readyPoolDir,
+                  rpcUrl,
+                  ...(strictCutoff ? { strictMaxToBlock: grp.anchorBlock } : {}),
+                });
+                const fallbackPkg: ReadyPoolEntry = {
+                  readyDir: fallbackRef.readyDir,
+                  inputPath: fallbackRef.inputPath,
+                  fromBlock: fallbackRef.fromBlock,
+                  toBlock: fallbackRef.toBlock,
+                };
+                const fallbackRunDir = `${replayRunDir}-ready7200-fallback`;
+                return runChildReplayAttempt(fallbackPkg, fallbackRunDir);
+              },
+            });
+            batchRecoveryEvents.push(recovered.summary);
+            replayResultsByGroup.set(grp.key, recovered.result);
+          } catch (err) {
+            const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err), rpcUrl);
+            replayResultsByGroup.set(grp.key, {
+              replayRunDir,
+              outcome: "failed",
+              bestSimGrossWei: "0",
+              bestSubmittedNetEvWei: "0",
+              simPositiveCount: 0,
+              canonicalWarmStateDir: null,
+              ...(grp.stateStreamReplayFile
+                ? {
+                    stateStreamReplay: Object.freeze({
+                      targetBlock: grp.targetBlock,
+                      streamName: grp.stateStreamStreamName ?? "bombora",
+                      replayRunDir,
+                      replayable: false,
+                      refusalReason: "replay_failed",
+                      framesInput: 0,
+                      framesEvaluated: 0,
+                      wavesDispatched: 0,
+                      loweredWaveCount: 0,
+                      loweredWaveRate: null,
+                      withinBudgetWaveCount: 0,
+                      evalTimeoutMs: 280,
+                      maxWaveEvalMs: 0,
+                      bestGrossWei: "0",
+                      bestBidWei: "0",
+                      bestNetWei: "0",
+                      bestGasUsed: "0",
+                      bestLoweredMode: null,
+                      wallElapsedMs: 0,
+                      error: safeMsg,
+                    }),
+                  }
+                : {}),
+              error: safeMsg,
+            });
+          }
         }
+      } finally {
+        const proxyStats = batchRpcProxy.stats();
+        await batchRpcProxy.close();
+        console.log(
+          `[searcher/replay-live] ${JSON.stringify({
+            phase: "batch-rpc-cache-stats",
+            ...proxyStats,
+          })}`,
+        );
       }
 
       return replayResultsByGroup;
@@ -3298,47 +3440,86 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         }),
       );
 
-      // Stage 1/2 triage over all candidate txs (deduplicated by txHash + readyInputPath + continuationDir).
-      interface CandidateTriageTask {
+      // Stage 1/2 triage over candidate txs in block order per victim, stopping as soon as an
+      // earlier candidate wins (`cycleClosed && strategyKind !== "EXCLUDED"`), skipping causal
+      // simulations on non-sandwich `!cycleClosed` txs, and using block-cached `trace_block` when
+      // >= 2 distinct candidates share a block.
+      const candidateBlockCounts = new Map<number, Set<string>>();
+      for (let i = 0; i < stage0Results.length; i++) {
+        const s0 = stage0Results[i]!;
+        if (s0.status !== "CANDIDATES" || s0.victimBlockNumber === null) continue;
+        let seen = candidateBlockCounts.get(s0.victimBlockNumber);
+        if (!seen) {
+          seen = new Set();
+          candidateBlockCounts.set(s0.victimBlockNumber, seen);
+        }
+        for (const cand of s0.candidates) seen.add(cand.txHash.toLowerCase());
+      }
+      const triagedByCacheKey = new Map<string, CompetitorTriageRecord>();
+      const inFlightTriageByCacheKey = new Map<string, Promise<CompetitorTriageRecord>>();
+      const getOrTriageCandidate = (args: {
         readonly cacheKey: string;
         readonly txHash: string;
         readonly readyInputPath: string | undefined;
         readonly continuationDir: string | undefined;
-      }
-      const candidateTasksMap = new Map<string, CandidateTriageTask>();
+        readonly skipCausalIfNotClosedCycle: boolean;
+        readonly preferBlockTrace: boolean;
+      }): Promise<CompetitorTriageRecord> => {
+        const existing = triagedByCacheKey.get(args.cacheKey);
+        if (existing) return Promise.resolve(existing);
+        const pending = inFlightTriageByCacheKey.get(args.cacheKey);
+        if (pending) return pending;
+        const promise = triageCompetitorTx({
+          rpcUrl,
+          txHash: args.txHash,
+          readyInputPath: args.readyInputPath,
+          continuationDir: args.continuationDir,
+          blockCache,
+          skipCausalIfNotClosedCycle: args.skipCausalIfNotClosedCycle,
+          preferBlockTrace: args.preferBlockTrace,
+        }).then((rec) => {
+          triagedByCacheKey.set(args.cacheKey, rec);
+          inFlightTriageByCacheKey.delete(args.cacheKey);
+          return rec;
+        });
+        inFlightTriageByCacheKey.set(args.cacheKey, promise);
+        return promise;
+      };
+      const candidateVictimIndices: number[] = [];
       for (let i = 0; i < stage0Results.length; i++) {
-        const s0 = stage0Results[i]!;
-        if (s0.status !== "CANDIDATES") continue;
-        const pkg = victimReadyResolutions[i]?.pkg;
-        const readyInputPath = pkg?.inputPath;
-        const continuationDir = resolveContinuationDirForPkg(pkg);
-        for (const cand of s0.candidates) {
-          const cacheKey = `${cand.txHash.toLowerCase()}::${readyInputPath ?? ""}::${continuationDir ?? ""}`;
-          if (!candidateTasksMap.has(cacheKey)) {
-            candidateTasksMap.set(cacheKey, {
-              cacheKey,
-              txHash: cand.txHash.toLowerCase(),
-              readyInputPath,
-              continuationDir,
-            });
-          }
-        }
+        if (stage0Results[i]!.status === "CANDIDATES") candidateVictimIndices.push(i);
       }
-      const candidateTasks = [...candidateTasksMap.values()];
-      const triagedByCacheKey = new Map<string, CompetitorTriageRecord>();
-      let cNext = 0;
+      let vCursor = 0;
       await Promise.all(
-        Array.from({ length: Math.min(4, Math.max(1, candidateTasks.length)) }, async () => {
-          while (cNext < candidateTasks.length) {
-            const task = candidateTasks[cNext++]!;
-            const rec = await triageCompetitorTx({
-              rpcUrl,
-              txHash: task.txHash,
-              readyInputPath: task.readyInputPath,
-              continuationDir: task.continuationDir,
-              blockCache,
-            });
-            triagedByCacheKey.set(task.cacheKey, rec);
+        Array.from({ length: Math.min(4, Math.max(1, candidateVictimIndices.length)) }, async () => {
+          while (vCursor < candidateVictimIndices.length) {
+            const idx = candidateVictimIndices[vCursor++]!;
+            const s0 = stage0Results[idx]!;
+            const pkg = victimReadyResolutions[idx]?.pkg;
+            const readyInputPath = pkg?.inputPath;
+            const continuationDir = resolveContinuationDirForPkg(pkg);
+            const sandwichBackHash = s0.sandwichBackrunTxHash?.toLowerCase() ?? null;
+            const preferBlockTrace =
+              s0.victimBlockNumber !== null &&
+              (candidateBlockCounts.get(s0.victimBlockNumber)?.size ?? 0) >= 2;
+            for (const cand of s0.candidates) {
+              const candHash = cand.txHash.toLowerCase();
+              const isSandwichBack = sandwichBackHash !== null && candHash === sandwichBackHash;
+              const cacheKey = `${candHash}::${readyInputPath ?? ""}::${continuationDir ?? ""}`;
+              const rec = await getOrTriageCandidate({
+                cacheKey,
+                txHash: candHash,
+                readyInputPath,
+                continuationDir,
+                skipCausalIfNotClosedCycle: !isSandwichBack,
+                preferBlockTrace,
+              });
+              // `selectShadowArbitrageWinner` picks the first candidate in block order with
+              // `cycleClosed && strategyKind !== "EXCLUDED"`, so trailing candidates are dead work.
+              if (rec.cycleClosed && rec.strategyKind !== "EXCLUDED") {
+                break;
+              }
+            }
           }
         }),
       );
@@ -4058,7 +4239,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         while (blkNext < txHashes.length) {
           const i = blkNext++;
           const txHash = txHashes[i]!;
-          const blockNumber = await fetchTxBlockNumber(rpcUrl, txHash);
+          const blockNumber = await fetchTxBlockNumber(rpcUrl, txHash, blockCache);
           txEntries[i] = { txHash, blockNumber };
         }
       }),
@@ -4095,6 +4276,10 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
     // Stage 2: Triage BLOCKSCAN vs BACKRUN vs EXCLUDED & inspect static 7,200 Ready coverage.
     // Note: Do NOT read shared companion live-state/ during Stage 2 so --no-replay stays pure
     // and newly created pools aren't mislabeled UNQUOTED before Stage 3 warms at exact anchorBlock.
+    const txCountByBlock = new Map<number, number>();
+    for (const entry of txEntries) {
+      txCountByBlock.set(entry.blockNumber, (txCountByBlock.get(entry.blockNumber) ?? 0) + 1);
+    }
     const triaged: CompetitorTriageRecord[] = new Array(txEntries.length);
     let nextIdx = 0;
     const triageConcurrency = Math.min(4, Math.max(1, txEntries.length));
@@ -4109,6 +4294,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
             readyInputPath: resolvedReady.pkg?.inputPath,
             continuationDir: resolveContinuationDirForPkg(resolvedReady.pkg),
             blockCache,
+            preferBlockTrace: (txCountByBlock.get(txEntries[i]!.blockNumber) ?? 0) >= 2,
           });
         }
       }),
@@ -5020,7 +5206,7 @@ async function main(): Promise<void> {
             sparseTransactions.push({ rawTx, expectedHash });
             expectedSparseStatuses.push(Number(BigInt(receiptList[idx]?.status ?? "0x0")));
           }
-          queued = await backend.queueHistoricalRawTransactions(prefixBlock, sparseTransactions);
+          queued = await backend.queueHistoricalRawTransactions(prefixBlock, sparseTransactions, blockResp?.result);
           await backend.mineQueuedHistoricalBlock(
             queued,
             `sparse-prefix-${prefixBlock}-${prefixTxIndices.join("_")}`,
@@ -5038,7 +5224,7 @@ async function main(): Promise<void> {
               .slice(0, prefixThroughIndex + 1)
               .map((r: any) => [String(r?.transactionHash ?? "").toLowerCase(), Number(BigInt(r?.status ?? "0x0"))]),
           );
-          queued = await backend.queueHistoricalBlockPrefix(prefixBlock, prefixThroughIndex);
+          queued = await backend.queueHistoricalBlockPrefix(prefixBlock, prefixThroughIndex, undefined, blockResp?.result);
           await backend.mineQueuedHistoricalBlock(
             queued,
             `prefix-${prefixBlock}-${prefixThroughIndex}`,
@@ -5053,7 +5239,7 @@ async function main(): Promise<void> {
             .slice(0, prefixThroughIndex! + 1)
             .map((r: any) => [String(r?.transactionHash ?? "").toLowerCase(), Number(BigInt(r?.status ?? "0x0"))]),
         );
-        queued = await backend.queueHistoricalBlockPrefix(prefixBlock, prefixThroughIndex!);
+        queued = await backend.queueHistoricalBlockPrefix(prefixBlock, prefixThroughIndex!, undefined, blockResp?.result);
         await backend.mineQueuedHistoricalBlock(
           queued,
           `prefix-${prefixBlock}-${prefixThroughIndex}`,
@@ -5077,6 +5263,12 @@ async function main(): Promise<void> {
       });
       prefixMuxServer = mux.server;
       revealPrefixBlock = mux.revealPrefixBlock;
+      // The local prefix mux forwards pre-prefix `warm()` calls straight to upstreamRpcUrl.
+      // Explicitly enable Multicall3 so PinnedRethQuoteBackend does not treat 127.0.0.1 mux as local Reth.
+      if (!isLoopbackRpcUrl(upstreamRpcUrl)) {
+        process.env.SEARCHER_PINNED_QUOTE_MULTICALL3 ??= "1";
+        process.env.SEARCHER_PINNED_QUOTE_MULTICALL3_CHUNK_SIZE ??= "200";
+      }
       rpcUrl = `http://127.0.0.1:${muxPort}`;
       process.env.SEARCHER_LIVE_RPC_URL = rpcUrl;
       process.env.MAINNET_RPC_URL = rpcUrl;
@@ -5107,6 +5299,7 @@ async function main(): Promise<void> {
         : process.env.MEV_SHARED_READY_7200_DIR
           ? resolve(process.env.MEV_SHARED_READY_7200_DIR)
           : DEFAULT_SHARED_READY_7200_ROOT;
+    process.env.SEARCHER_NODE_FUNDING_CACHE_PATH ??= join(readyPoolDir, "node-funding-cache.json");
     const readyWindowBlocks =
       values["ready-window-blocks"] !== undefined
         ? parseSafeBlock(values["ready-window-blocks"], "--ready-window-blocks", 100)
@@ -5447,7 +5640,8 @@ async function main(): Promise<void> {
 
     if (sharedLiveStateDir !== undefined) {
       const sharedCurrent = join(sharedLiveStateDir, "continuation", "current.bin");
-      if (!existsSync(sharedCurrent) && anchorBlock > baseAnchor) {
+      const skipZeroBaseBootstrap = process.env.SEARCHER_REPLAY_BATCH_SHARED_STATE === "1";
+      if (!existsSync(sharedCurrent) && anchorBlock > baseAnchor && !skipZeroBaseBootstrap) {
         await bootstrapZeroBaseSharedLiveState();
       }
       if (existsSync(sharedCurrent)) {
@@ -5779,6 +5973,7 @@ async function main(): Promise<void> {
             const warmMsg = warmErr instanceof Error ? warmErr.message : String(warmErr);
             const canRebuildSharedContinuation =
               contAttempt === 1 &&
+              replayMode !== "production" &&
               sharedLiveStateDir !== undefined &&
               effectiveSeedStateDir === undefined &&
               seededStateInfo.seededContinuation &&
@@ -6216,181 +6411,238 @@ async function main(): Promise<void> {
         const { createHttpBackrunRpcTransport } = await import("./backrun/victim-evaluator.js");
         const { startHistoricalVictimRpc } = await import("./backrun/historical-victim-rpc.js");
         const historyRpc = createHttpBackrunRpcTransport(rpcUrl);
-        const victim = await loadHistoricalVictim(historyRpc, backrunVictimTx);
+        const triggerOnlyBackrun = explicitBackrunChannel === "mev-share" ? true : backrunIgnoreBlockPrefix;
+        const victim = await loadHistoricalVictim(historyRpc, backrunVictimTx, {
+          knownTargetBlock: targetBlock,
+          skipReceipts: triggerOnlyBackrun,
+        });
+        assert(victim.minedBlock === targetBlock,
+          `--backrun-victim-tx was mined in block ${victim.minedBlock}, not --target-block ${targetBlock}`);
         const historicalReplay = await startHistoricalVictimRpc(
           historyRpc,
           victim,
-          explicitBackrunChannel === "mev-share" ? true : backrunIgnoreBlockPrefix,
+          triggerOnlyBackrun,
         );
         closeHistoricalRpc = historicalReplay.close;
-        const victimRuntime = await productionRuntime.ensureBackrunRuntime({
-          historicalReplay,
-          provider,
-          rpcUrl,
-          executorAddress: botvmAddress,
-          ownerAddress: wallet.address,
-          dryRun: true,
-          evalBudgetMs,
-          onWaveReady: async (wave) => {
-            waves.push(wave);
-            if (
-              replayChannel &&
-              (explicitBackrunChannel === "mev-blocker" ||
-                explicitBackrunChannel === "servo" ||
-                explicitBackrunChannel === "mev-share" ||
-                victimRawSignedTx)
-            ) {
-              const submitHashes =
-                explicitBackrunChannel === "mev-share" && wave.victimTxHash
-                  ? [wave.victimTxHash]
-                  : [victim.tx.hash];
-              const subRes = await replayChannel.submitWave(wave, victimRawSignedTx, submitHashes);
-              if (!subRes.accepted) {
-                channelRejections.push({
-                  ...subRes,
-                  status: "rejected",
-                  expectedNetProfitWei: wave.expectedNetProfitWei.toString(),
-                });
-              }
-            }
-          },
-          log: (line) => console.log(`[searcher/replay-live] backrun ${redactSecrets(line, rpcUrl)}`),
-        });
-        victimRuntimeRef = victimRuntime;
-        try {
-          const overlayHead = await victimRuntime.ready();
-          // Live evaluates against a settled block (authority + endpoint prewarm done
-          // between blocks); replay waits for the same state instead of racing it.
-          await victimRuntime.settled();
-          assert(victim.minedBlock === targetBlock,
-            `--backrun-victim-tx was mined in block ${victim.minedBlock}, not --target-block ${targetBlock}`);
-          assert(victim.parentHead.hash === overlayHead.hash,
-            `overlay head ${overlayHead.number}:${overlayHead.hash} differs from victim parent ${victim.parentHead.hash}`);
-          if (explicitBackrunChannel === "builder" || explicitBackrunChannel === "public-mempool") {
-            const rawRes = await victimRuntime.rpc.postSingle({
-              jsonrpc: "2.0",
-              id: 1,
-              method: "eth_getRawTransactionByHash",
-              params: [backrunVictimTx],
-            });
-            if (typeof rawRes.result === "string" && /^0x[0-9a-fA-F]{10,}$/.test(rawRes.result)) {
-              victimRawSignedTx = rawRes.result.toLowerCase();
-            } else {
-              victimRawSignedTx = serializeBackrunTxToRawHex(victim.tx) ?? undefined;
-            }
-            assert(
-              victimRawSignedTx && /^0x[0-9a-fA-F]{10,}$/.test(victimRawSignedTx),
-              `Failed to resolve raw signed tx for historical victim ${backrunVictimTx}`,
-            );
-          }
-          const effectivePrefixTxs = historicalReplay.prefix;
-          type SingleBackrunReport = Omit<
-            import("./backrun/victim-evaluator.js").BackrunEvaluationReport,
-            "outcome"
-          > & {
-            readonly outcome:
-              | import("./backrun/victim-evaluator.js").BackrunEvaluationOutcome
-              | "mev_share_frame_mismatch"
-              | "mev_share_missing_frame";
-          };
-          let mevShareReplay: Record<string, unknown> | undefined;
-          let evaluated: SingleBackrunReport | undefined;
-          if (explicitBackrunChannel === "mev-share") {
-            const {
-              decodeMevShareLogsToStateDiff,
-              resolveRecordedMevShareHintForReplay,
-            } = await import("./orderflow/mev-share-source.js");
-            const frameMatch = resolveRecordedMevShareHintForReplay({
-              framesFilePath: mevShareFramesFile,
-              candidatePaths: [
-                seedStateDir,
-                stateDir,
-                standaloneSingleOrderflowWindowFile
-                  ? dirname(standaloneSingleOrderflowWindowFile)
-                  : null,
-              ],
+        type SingleBackrunReport = Omit<
+          import("./backrun/victim-evaluator.js").BackrunEvaluationReport,
+          "outcome"
+        > & {
+          readonly outcome:
+            | import("./backrun/victim-evaluator.js").BackrunEvaluationOutcome
+            | "mev_share_frame_mismatch"
+            | "mev_share_missing_frame";
+        };
+        let mevShareReplay: Record<string, unknown> | undefined;
+        let evaluated: SingleBackrunReport | undefined;
+        let preResolvedMevShareMatch:
+          | ReturnType<typeof import("./orderflow/mev-share-source.js").resolveRecordedMevShareHintForReplay>
+          | undefined;
+        let earlyBailout = historicalReplay.failure() !== null;
+        if (!earlyBailout && explicitBackrunChannel === "mev-share") {
+          const { resolveRecordedMevShareHintForReplay } = await import("./orderflow/mev-share-source.js");
+          preResolvedMevShareMatch = resolveRecordedMevShareHintForReplay({
+            framesFilePath: mevShareFramesFile,
+            candidatePaths: [
+              seedStateDir,
+              stateDir,
+              standaloneSingleOrderflowWindowFile
+                ? dirname(standaloneSingleOrderflowWindowFile)
+                : null,
+            ],
+            targetBlock,
+            expectedParentBlockHash: victim.parentHead.hash,
+            hintHash: victim.tx.hash,
+          });
+          if (preResolvedMevShareMatch.status !== "MATCHED" || !preResolvedMevShareMatch.frame) {
+            mevShareReplay = {
+              status: preResolvedMevShareMatch.status,
+              reason: preResolvedMevShareMatch.reason,
+              framesFilePath: preResolvedMevShareMatch.framesFilePath,
               targetBlock,
               expectedParentBlockHash: victim.parentHead.hash,
               hintHash: victim.tx.hash,
+              ...(preResolvedMevShareMatch.observedParentBlockHash
+                ? { observedParentBlockHash: preResolvedMevShareMatch.observedParentBlockHash }
+                : {}),
+            };
+            evaluated = {
+              victimTxHash: victim.tx.hash,
+              outcome:
+                preResolvedMevShareMatch.status === "FRAME_MISMATCH"
+                  ? "mev_share_frame_mismatch"
+                  : "mev_share_missing_frame",
+              targetBlock,
+              timingsMs: { total: 0 },
+            };
+            earlyBailout = true;
+          }
+        }
+        const victimRuntime = earlyBailout
+          ? undefined
+          : await productionRuntime.ensureBackrunRuntime({
+              historicalReplay,
+              provider,
+              rpcUrl,
+              executorAddress: botvmAddress,
+              ownerAddress: wallet.address,
+              dryRun: true,
+              evalBudgetMs,
+              ...(replayMode !== "production" && evalBudgetMs >= 5000 ? { lazyPropAmmPrewarm: true } : {}),
+              onWaveReady: async (wave) => {
+                waves.push(wave);
+                if (
+                  replayChannel &&
+                  (explicitBackrunChannel === "mev-blocker" ||
+                    explicitBackrunChannel === "servo" ||
+                    explicitBackrunChannel === "mev-share" ||
+                    victimRawSignedTx)
+                ) {
+                  const submitHashes =
+                    explicitBackrunChannel === "mev-share" && wave.victimTxHash
+                      ? [wave.victimTxHash]
+                      : [victim.tx.hash];
+                  const subRes = await replayChannel.submitWave(wave, victimRawSignedTx, submitHashes);
+                  if (!subRes.accepted) {
+                    channelRejections.push({
+                      ...subRes,
+                      status: "rejected",
+                      expectedNetProfitWei: wave.expectedNetProfitWei.toString(),
+                    });
+                  }
+                }
+              },
+              log: (line) => console.log(`[searcher/replay-live] backrun ${redactSecrets(line, rpcUrl)}`),
             });
-            if (frameMatch.status !== "MATCHED" || !frameMatch.frame) {
-              mevShareReplay = {
-                status: frameMatch.status,
-                reason: frameMatch.reason,
-                framesFilePath: frameMatch.framesFilePath,
-                targetBlock,
-                expectedParentBlockHash: victim.parentHead.hash,
-                hintHash: victim.tx.hash,
-                ...(frameMatch.observedParentBlockHash
-                  ? { observedParentBlockHash: frameMatch.observedParentBlockHash }
-                  : {}),
-              };
-              evaluated = {
-                victimTxHash: victim.tx.hash,
-                outcome:
-                  frameMatch.status === "FRAME_MISMATCH"
-                    ? "mev_share_frame_mismatch"
-                    : "mev_share_missing_frame",
-                targetBlock,
-                timingsMs: { total: 0 },
-              };
-            } else {
-              const decoded = decodeMevShareLogsToStateDiff(frameMatch.frame.logs, [
-                wallet.address,
-                botvmAddress,
-              ]);
-              const impact =
-                decoded.slotCount > 0
-                  ? (victimRuntime.classifyHintLogs?.(frameMatch.frame.logs, victim.parentHead) ?? null)
-                  : null;
-              mevShareReplay = {
-                status: "MATCHED",
-                reason:
-                  decoded.slotCount === 0
-                    ? "no_decodable_state_diff"
-                    : !impact || impact.triggeredEdgeIds.length === 0
-                      ? "no_impacted_pools"
-                      : "matched",
-                framesFilePath: frameMatch.framesFilePath,
-                targetBlock,
-                expectedParentBlockHash: victim.parentHead.hash,
-                hintHash: frameMatch.frame.hash,
-                decodedSlotCount: decoded.slotCount,
-                decodedPoolCount: decoded.decodedPoolCount,
-                triggeredEdgeCount: impact?.triggeredEdgeIds.length ?? 0,
-              };
-              if (decoded.slotCount > 0 && impact && impact.triggeredEdgeIds.length > 0) {
-                evaluated = await victimRuntime.evaluateStateOverride({
-                  streamName: "mev-share",
-                  snapshotSeq: 1,
-                  head: victim.parentHead,
-                  stateDiff: decoded.stateDiff,
-                  pricedEdgeIds: impact.triggeredEdgeIds,
-                  ...(impact.invalidatedEdgeIds && impact.invalidatedEdgeIds.length > 0
-                    ? { disabledOverlayEdgeIds: impact.invalidatedEdgeIds }
-                    : {}),
-                  victimTxHashOverride: frameMatch.frame.hash,
-                  replacementUuidOverride: `${frameMatch.frame.hash}:${targetBlock}`,
-                  victimSourceOverride: "mev-share",
-                  evalBudgetMs,
+        victimRuntimeRef = victimRuntime;
+        try {
+          if (victimRuntime) {
+            const overlayHead = await victimRuntime.ready();
+            // Live evaluates against a settled block (authority + endpoint prewarm done
+            // between blocks); replay waits for the same state instead of racing it.
+            await victimRuntime.settled();
+            assert(victim.parentHead.hash === overlayHead.hash,
+              `overlay head ${overlayHead.number}:${overlayHead.hash} differs from victim parent ${victim.parentHead.hash}`);
+            if (explicitBackrunChannel === "builder" || explicitBackrunChannel === "public-mempool") {
+              victimRawSignedTx = victim.rawSignedTx ?? serializeBackrunTxToRawHex(victim.tx) ?? undefined;
+              if (!victimRawSignedTx || !/^0x[0-9a-fA-F]{10,}$/.test(victimRawSignedTx)) {
+                const rawRes = await victimRuntime.rpc.postSingle({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  method: "eth_getRawTransactionByHash",
+                  params: [backrunVictimTx],
                 });
-              } else {
+                if (typeof rawRes.result === "string" && /^0x[0-9a-fA-F]{10,}$/.test(rawRes.result)) {
+                  victimRawSignedTx = rawRes.result.toLowerCase();
+                }
+              }
+              assert(
+                victimRawSignedTx && /^0x[0-9a-fA-F]{10,}$/.test(victimRawSignedTx),
+                `Failed to resolve raw signed tx for historical victim ${backrunVictimTx}`,
+              );
+            }
+          }
+          const effectivePrefixTxs = historicalReplay.prefix;
+          if (!earlyBailout && victimRuntime) {
+            if (explicitBackrunChannel === "mev-share") {
+              const {
+                decodeMevShareLogsToStateDiff,
+                resolveRecordedMevShareHintForReplay,
+              } = await import("./orderflow/mev-share-source.js");
+              const frameMatch =
+                preResolvedMevShareMatch ??
+                resolveRecordedMevShareHintForReplay({
+                  framesFilePath: mevShareFramesFile,
+                  candidatePaths: [
+                    seedStateDir,
+                    stateDir,
+                    standaloneSingleOrderflowWindowFile
+                      ? dirname(standaloneSingleOrderflowWindowFile)
+                      : null,
+                  ],
+                  targetBlock,
+                  expectedParentBlockHash: victim.parentHead.hash,
+                  hintHash: victim.tx.hash,
+                });
+              if (frameMatch.status !== "MATCHED" || !frameMatch.frame) {
+                mevShareReplay = {
+                  status: frameMatch.status,
+                  reason: frameMatch.reason,
+                  framesFilePath: frameMatch.framesFilePath,
+                  targetBlock,
+                  expectedParentBlockHash: victim.parentHead.hash,
+                  hintHash: victim.tx.hash,
+                  ...(frameMatch.observedParentBlockHash
+                    ? { observedParentBlockHash: frameMatch.observedParentBlockHash }
+                    : {}),
+                };
                 evaluated = {
                   victimTxHash: victim.tx.hash,
-                  outcome: "no_impacted_pools",
+                  outcome:
+                    frameMatch.status === "FRAME_MISMATCH"
+                      ? "mev_share_frame_mismatch"
+                      : "mev_share_missing_frame",
                   targetBlock,
                   timingsMs: { total: 0 },
                 };
+              } else {
+                const decoded = decodeMevShareLogsToStateDiff(frameMatch.frame.logs, [
+                  wallet.address,
+                  botvmAddress,
+                ]);
+                const impact =
+                  decoded.slotCount > 0
+                    ? (victimRuntime.classifyHintLogs?.(frameMatch.frame.logs, victim.parentHead) ?? null)
+                    : null;
+                mevShareReplay = {
+                  status: "MATCHED",
+                  reason:
+                    decoded.slotCount === 0
+                      ? "no_decodable_state_diff"
+                      : !impact || impact.triggeredEdgeIds.length === 0
+                        ? "no_impacted_pools"
+                        : "matched",
+                  framesFilePath: frameMatch.framesFilePath,
+                  targetBlock,
+                  expectedParentBlockHash: victim.parentHead.hash,
+                  hintHash: frameMatch.frame.hash,
+                  decodedSlotCount: decoded.slotCount,
+                  decodedPoolCount: decoded.decodedPoolCount,
+                  triggeredEdgeCount: impact?.triggeredEdgeIds.length ?? 0,
+                };
+                if (decoded.slotCount > 0 && impact && impact.triggeredEdgeIds.length > 0) {
+                  evaluated = await victimRuntime.evaluateStateOverride({
+                    streamName: "mev-share",
+                    snapshotSeq: 1,
+                    head: victim.parentHead,
+                    stateDiff: decoded.stateDiff,
+                    pricedEdgeIds: impact.triggeredEdgeIds,
+                    ...(impact.invalidatedEdgeIds && impact.invalidatedEdgeIds.length > 0
+                      ? { disabledOverlayEdgeIds: impact.invalidatedEdgeIds }
+                      : {}),
+                    victimTxHashOverride: frameMatch.frame.hash,
+                    replacementUuidOverride: `${frameMatch.frame.hash}:${targetBlock}`,
+                    victimSourceOverride: "mev-share",
+                    evalBudgetMs,
+                  });
+                } else {
+                  evaluated = {
+                    victimTxHash: victim.tx.hash,
+                    outcome: "no_impacted_pools",
+                    targetBlock,
+                    timingsMs: { total: 0 },
+                  };
+                }
               }
+            } else {
+              evaluated = historicalReplay.failure() ? undefined : await victimRuntime.evaluate({
+                tx: victim.tx,
+                head: victim.parentHead,
+                skipSenderNonceCheck: true,
+                ...(victim.targetBlockOverrides ? { targetBlockOverrides: victim.targetBlockOverrides } : {}),
+                evalBudgetMs,
+              });
             }
-          } else {
-            evaluated = historicalReplay.failure() ? undefined : await victimRuntime.evaluate({
-              tx: victim.tx,
-              head: victim.parentHead,
-              skipSenderNonceCheck: true,
-              ...(victim.targetBlockOverrides ? { targetBlockOverrides: victim.targetBlockOverrides } : {}),
-              evalBudgetMs,
-            });
           }
           const failed = historicalReplay.failure();
           const report: SingleBackrunReport = failed
@@ -6446,7 +6698,7 @@ async function main(): Promise<void> {
           }
           for (const eid of singleMatchedEdgeIdSet) {
             if (!singleReadyEdgesById.has(eid)) {
-              const te = victimRuntime.graph.getEdge(eid)?.tokenEdge as
+              const te = victimRuntime?.graph.getEdge(eid)?.tokenEdge as
                 | {
                     readonly poolAddress?: string;
                     readonly poolId?: string | null;
@@ -6515,8 +6767,8 @@ async function main(): Promise<void> {
             skippedRevertedPrefixTxs: victim.skippedRevertedPrefixTxs,
             truncatedPrefixTxs: victim.truncatedPrefixTxs,
             overlay: {
-              sourceBlock: victimRuntime.graph.currentSourceBlock,
-              quotedEdges: victimRuntime.graph.quotedEdgeCount,
+              sourceBlock: victimRuntime ? victimRuntime.graph.currentSourceBlock : warmSummary.anchorBlock,
+              quotedEdges: victimRuntime ? victimRuntime.graph.quotedEdgeCount : warmSummary.pricedEdges,
             },
             warm: warmSummary,
             report,
@@ -6546,7 +6798,7 @@ async function main(): Promise<void> {
             timingsMs: report.timingsMs,
           })}`);
         } finally {
-          await victimRuntime.shutdown();
+          await victimRuntime?.shutdown();
         }
         return;
       }
@@ -6687,7 +6939,7 @@ async function main(): Promise<void> {
             })}`,
           );
         } finally {
-          await victimRuntime.shutdown();
+          await victimRuntime?.shutdown();
         }
         return;
       }

@@ -1,4 +1,5 @@
 import { buildPrefixReplayBlockOverrides, PREFIX_REPLAY_DEFAULT_CALL_GAS } from "./simulator/prefix-replay.js";
+import { batchMulticall3Aggregate3 } from "./simulator/acceptance-batch-rpc.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -83,7 +84,7 @@ const ERC20_TRANSFER_TOPIC0 = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11
 
 export const RULE43_CACHE_FORMAT = "rule4-causal-replay-cache/v2" as const;
 export const RULE43_CACHE_SCHEMA_VERSION = 2 as const;
-export const RULE43_ITEMS_PER_BATCH_CALL = 12;
+export const RULE43_ITEMS_PER_BATCH_CALL = 24;
 
 export interface CachedRule43Proof {
   readonly schemaVersion: typeof RULE43_CACHE_SCHEMA_VERSION;
@@ -999,7 +1000,43 @@ export function createRpcRule43CausalProbers(input: {
           if (pushDonor(e.poolAddress)) edgeDonors++;
         }
       }
-      if (params.parentBlockNumber > 0) {
+      const blockSpec = { blockHash: params.parentBlockHash, requireCanonical: true };
+      // Pre-screen cheap candidate balances via 1 Multicall3 eth_call (26 CU) BEFORE paying
+      // 60 CU for eth_getLogs or burning 40 CU per empty donor in eth_simulateV1!
+      let rankedDonors: string[] = donors;
+      let hasRichPreDonor = false;
+      if (donors.length > 0) {
+        try {
+          const mcRes = await batchMulticall3Aggregate3({
+            rpc: (m, p) => runLimited(() => input.rpcSend(m, [...p])),
+            calls: donors.map((d) => ({
+              target: tokenLower,
+              callData: RUNTIME_ERC20.encodeFunctionData("balanceOf", [getAddress(d)]),
+              allowFailure: true,
+            })),
+            blockTag: blockSpec,
+            chunkSize: 64,
+            concurrency: 1,
+          });
+          const rich: Array<{ donor: string; bal: bigint }> = [];
+          for (let i = 0; i < donors.length; i++) {
+            const r = mcRes[i];
+            if (r?.success && r.returnData.length >= 66) {
+              const bal = BigInt(r.returnData.slice(0, 66));
+              if (bal >= params.targetAmount) rich.push({ donor: donors[i]!, bal });
+            }
+          }
+          if (rich.length > 0) {
+            rich.sort((a, b) => (b.bal > a.bal ? 1 : b.bal < a.bal ? -1 : 0));
+            rankedDonors = rich.map((r) => r.donor);
+            hasRichPreDonor = true;
+          }
+        } catch (err) {
+          if (input.isRateLimitError(err)) throw err;
+        }
+      }
+      if (!hasRichPreDonor && params.parentBlockNumber > 0) {
+        const logDonors: string[] = [];
         try {
           const fromBlk = Math.max(0, params.parentBlockNumber - 9_999);
           const logs = (await runLimited(() =>
@@ -1015,18 +1052,52 @@ export function createRpcRule43CausalProbers(input: {
           for (let i = (Array.isArray(logs) ? logs.length : 0) - 1; i >= 0 && donors.length < 18; i--) {
             const t2 = logs[i]?.topics?.[2];
             if (typeof t2 === "string" && /^0x0{24}[0-9a-f]{40}$/i.test(t2)) {
-              pushDonor(`0x${t2.slice(26).toLowerCase()}`);
+              const cand = `0x${t2.slice(26).toLowerCase()}`;
+              if (pushDonor(cand)) logDonors.push(cand);
             }
           }
         } catch (err) {
           if (input.isRateLimitError(err)) throw err;
         }
+        if (logDonors.length > 0) {
+          try {
+            const mcRes = await batchMulticall3Aggregate3({
+              rpc: (m, p) => runLimited(() => input.rpcSend(m, [...p])),
+              calls: logDonors.map((d) => ({
+                target: tokenLower,
+                callData: RUNTIME_ERC20.encodeFunctionData("balanceOf", [getAddress(d)]),
+                allowFailure: true,
+              })),
+              blockTag: blockSpec,
+              chunkSize: 64,
+              concurrency: 1,
+            });
+            const rich: Array<{ donor: string; bal: bigint }> = [];
+            for (let i = 0; i < logDonors.length; i++) {
+              const r = mcRes[i];
+              if (r?.success && r.returnData.length >= 66) {
+                const bal = BigInt(r.returnData.slice(0, 66));
+                if (bal >= params.targetAmount) rich.push({ donor: logDonors[i]!, bal });
+              }
+            }
+            if (rich.length > 0) {
+              rich.sort((a, b) => (b.bal > a.bal ? 1 : b.bal < a.bal ? -1 : 0));
+              rankedDonors = rich.map((r) => r.donor);
+            } else {
+              rankedDonors = donors;
+            }
+          } catch (err) {
+            if (input.isRateLimitError(err)) throw err;
+            rankedDonors = donors;
+          }
+        } else {
+          rankedDonors = donors;
+        }
       }
-      if (donors.length === 0) return null;
+      if (rankedDonors.length === 0) return null;
       const balData = RUNTIME_ERC20.encodeFunctionData("balanceOf", [getAddress(executorLower)]);
       const xferData = RUNTIME_ERC20.encodeFunctionData("transfer", [getAddress(executorLower), params.targetAmount]);
-      const blockSpec = { blockHash: params.parentBlockHash, requireCanonical: true };
-      for (const donor of donors) {
+      for (const donor of rankedDonors) {
         const donorCall = {
           from: donor,
           to: tokenLower,
@@ -1164,14 +1235,39 @@ export function createRpcRule43CausalProbers(input: {
     readonly close: () => Promise<void>;
   };
 
+  // Share readCall/readCode/readStorage caches across all Rule 4.3 targets & txs pinned to the same parentBlockHash.
+  const sharedReadCachesByParentBlock = new Map<
+    string,
+    {
+      readonly callCache: Map<string, Promise<string>>;
+      readonly codeCache: Map<string, Promise<string>>;
+      readonly storageCache: Map<string, Promise<string>>;
+    }
+  >();
+  const getSharedBlockReadCaches = (parentBlockHash: string) => {
+    const k = parentBlockHash.toLowerCase();
+    let entry = sharedReadCachesByParentBlock.get(k);
+    if (!entry) {
+      if (sharedReadCachesByParentBlock.size > 128) {
+        const oldest = sharedReadCachesByParentBlock.keys().next().value;
+        if (oldest !== undefined) sharedReadCachesByParentBlock.delete(oldest);
+      }
+      entry = {
+        callCache: new Map<string, Promise<string>>(),
+        codeCache: new Map<string, Promise<string>>(),
+        storageCache: new Map<string, Promise<string>>(),
+      };
+      sharedReadCachesByParentBlock.set(k, entry);
+    }
+    return entry;
+  };
+
   const createPinnedCompileHelpers = (
     preSource: CanonicalSource,
     parentBlockHash: string,
   ): PinnedCompileHelpers => {
     const blockRef = { blockHash: parentBlockHash, requireCanonical: true };
-    const callCache = new Map<string, Promise<string>>();
-    const codeCache = new Map<string, Promise<string>>();
-    const storageCache = new Map<string, Promise<string>>();
+    const { callCache, codeCache, storageCache } = getSharedBlockReadCaches(parentBlockHash);
     let creditSim: ReturnType<typeof createNodeStrictSourceSimulation> | undefined;
 
     const rpcWithLimit = (method: string, params: readonly unknown[]) =>
@@ -1626,14 +1722,14 @@ export function createRpcRule43CausalProbers(input: {
       }
     }
 
-    const runSim = async (calls: readonly Record<string, unknown>[]) =>
+    const runSim = async (calls: readonly Record<string, unknown>[], blockOverridesOverride?: Record<string, string>) =>
       runLimited(
         () =>
           input.rpcSend("eth_simulateV1", [
             {
               blockStateCalls: [
                 {
-                  blockOverrides: lockedBlockOverrides,
+                  blockOverrides: blockOverridesOverride ?? lockedBlockOverrides,
                   stateOverrides,
                   calls,
                 },
@@ -1644,26 +1740,81 @@ export function createRpcRule43CausalProbers(input: {
           ]) as Promise<Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>>,
       );
 
-    let preSim: Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>;
-    let postSim: Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>;
-    try {
-      [preSim, postSim] = await Promise.all([
-        runSim([...prefixCallsPre, ...donorCalls, ...batchCalls]),
-        runSim([...prefixCallsPost, ...donorCalls, ...batchCalls]),
-      ]);
-    } catch (err) {
-      if (input.isRateLimitError(err)) throw err;
-      return emptyRes(`eth_simulateV1 error: ${err instanceof Error ? err.message : String(err)}`, "sim_failed", skipBySelector);
+    // Every BatchProbe item reverts internally (0 persistent/transient state delta outside ownerLower nonce).
+    // When donorCalls is empty and tx_k does not collide with synthetic actors, fuse Pre + Post into ONE
+    // eth_simulateV1 (`[...prefixPre, ...batchCalls, txKCall, ...batchCalls]` -> 50% CU reduction!).
+    const txKCallForFuse = prefixCallsPost[prefixCallsPre.length]!;
+    const txKFrom = typeof txKCallForFuse?.from === "string" ? txKCallForFuse.from.toLowerCase() : "";
+    const txKTo = typeof txKCallForFuse?.to === "string" ? txKCallForFuse.to.toLowerCase() : "";
+    const canFusePrePost =
+      donorCalls.length === 0 &&
+      txKCallForFuse !== undefined &&
+      txKFrom !== ownerLower &&
+      txKFrom !== executorLower &&
+      txKFrom !== recorderAddress &&
+      txKTo !== ownerLower &&
+      txKTo !== executorLower &&
+      txKTo !== recorderAddress;
+
+    let preSimCalls: readonly { readonly status?: string; readonly returnData?: string }[] = [];
+    let postSimCalls: readonly { readonly status?: string; readonly returnData?: string }[] = [];
+    let preBatchOffset = prefixCallsPre.length + donorCalls.length;
+    let postBatchOffset = prefixCallsPost.length + donorCalls.length;
+    let usedFused = false;
+
+    if (canFusePrePost) {
+      const fusedBlockOverrides = buildLockedRule43BlockOverrides({
+        blockNumber,
+        blockTimestamp: blockTs,
+        baseFeePerGasHex: baseFeeHex,
+        blockGasLimitHex: typeof blk.gasLimit === "string" ? blk.gasLimit : undefined,
+        feeRecipient: typeof blk.miner === "string" ? blk.miner : undefined,
+        prefixCalls: prefixCallsPost,
+        batchCallCount: batchCalls.length * 2,
+      });
+      try {
+        const fusedSim = await runSim(
+          [...prefixCallsPre, ...batchCalls, txKCallForFuse, ...batchCalls],
+          fusedBlockOverrides,
+        );
+        const allCalls = fusedSim?.[0]?.calls ?? [];
+        const txKPos = prefixCallsPre.length + batchCalls.length;
+        if (allCalls.length === prefixCallsPre.length + batchCalls.length + 1 + batchCalls.length) {
+          if (allCalls[txKPos]?.status !== "0x1") {
+            return emptyRes("tx_k reverted during eth_simulateV1 prefix replay", "sim_failed", skipBySelector);
+          }
+          preSimCalls = allCalls;
+          postSimCalls = allCalls;
+          preBatchOffset = prefixCallsPre.length;
+          postBatchOffset = txKPos + 1;
+          usedFused = true;
+        }
+      } catch (err) {
+        if (input.isRateLimitError(err)) throw err;
+        usedFused = false;
+      }
     }
 
-    const preSimCalls = preSim?.[0]?.calls ?? [];
-    const postSimCalls = postSim?.[0]?.calls ?? [];
-    if (postSimCalls[prefixCallsPre.length]?.status !== "0x1") {
-      return emptyRes("tx_k reverted during eth_simulateV1 prefix replay", "sim_failed", skipBySelector);
+    if (!usedFused) {
+      let preSim: Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>;
+      let postSim: Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>;
+      try {
+        [preSim, postSim] = await Promise.all([
+          runSim([...prefixCallsPre, ...donorCalls, ...batchCalls]),
+          runSim([...prefixCallsPost, ...donorCalls, ...batchCalls]),
+        ]);
+      } catch (err) {
+        if (input.isRateLimitError(err)) throw err;
+        return emptyRes(`eth_simulateV1 error: ${err instanceof Error ? err.message : String(err)}`, "sim_failed", skipBySelector);
+      }
+      preSimCalls = preSim?.[0]?.calls ?? [];
+      postSimCalls = postSim?.[0]?.calls ?? [];
+      preBatchOffset = prefixCallsPre.length + donorCalls.length;
+      postBatchOffset = prefixCallsPost.length + donorCalls.length;
+      if (postSimCalls[prefixCallsPre.length]?.status !== "0x1") {
+        return emptyRes("tx_k reverted during eth_simulateV1 prefix replay", "sim_failed", skipBySelector);
+      }
     }
-
-    const preBatchOffset = prefixCallsPre.length + donorCalls.length;
-    const postBatchOffset = prefixCallsPost.length + donorCalls.length;
     const preOutcomeByEdgeId = new Map<string, Rule43ProbeOutcome>();
     const postOutcomeByEdgeId = new Map<string, Rule43ProbeOutcome>();
     for (let cIdx = 0; cIdx < itemChunks.length; cIdx++) {
@@ -1965,34 +2116,82 @@ export function createRpcRule43CausalProbers(input: {
         };
       }
     }
-    const runSim = async (calls: readonly Record<string, unknown>[]) =>
+    const runSim = async (calls: readonly Record<string, unknown>[], blockOverridesOverride?: Record<string, string>) =>
       runLimited(
         () =>
           input.rpcSend("eth_simulateV1", [
             {
-              blockStateCalls: [{ blockOverrides: lockedBlockOverrides, stateOverrides, calls }],
+              blockStateCalls: [{ blockOverrides: blockOverridesOverride ?? lockedBlockOverrides, stateOverrides, calls }],
               validation: false,
             },
             { blockHash: parentBlockHash, requireCanonical: true },
           ]) as Promise<Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>>,
       );
-    let preSim: Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>;
-    let postSim: Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>;
-    try {
-      [preSim, postSim] = await Promise.all([
-        runSim([...prefixCallsPre, ...donorCalls, ...batchCalls]),
-        runSim([...prefixCallsPost, ...donorCalls, ...batchCalls]),
-      ]);
-    } catch (err) {
-      if (input.isRateLimitError(err)) throw err;
-      return null;
-    }
-    const preSimCalls = preSim?.[0]?.calls ?? [];
-    const postSimCalls = postSim?.[0]?.calls ?? [];
-    if (postSimCalls[prefixCallsPre.length]?.status !== "0x1") return null;
+    const txKCallSup = prefixCallsPost[prefixCallsPre.length]!;
+    const txKFromSup = typeof txKCallSup?.from === "string" ? txKCallSup.from.toLowerCase() : "";
+    const txKToSup = typeof txKCallSup?.to === "string" ? txKCallSup.to.toLowerCase() : "";
+    const canFuseSup =
+      donorCalls.length === 0 &&
+      txKCallSup !== undefined &&
+      txKFromSup !== ownerLower &&
+      txKFromSup !== executorLower &&
+      txKFromSup !== recorderAddress &&
+      txKToSup !== ownerLower &&
+      txKToSup !== executorLower &&
+      txKToSup !== recorderAddress;
 
-    const preBatchOffset = prefixCallsPre.length + donorCalls.length;
-    const postBatchOffset = prefixCallsPost.length + donorCalls.length;
+    let preSimCalls: readonly { readonly status?: string; readonly returnData?: string }[] = [];
+    let postSimCalls: readonly { readonly status?: string; readonly returnData?: string }[] = [];
+    let preBatchOffset = prefixCallsPre.length + donorCalls.length;
+    let postBatchOffset = prefixCallsPost.length + donorCalls.length;
+    let usedFusedSup = false;
+
+    if (canFuseSup) {
+      const fusedOverrides = buildLockedRule43BlockOverrides({
+        blockNumber,
+        blockTimestamp: blockTs,
+        baseFeePerGasHex: baseFeeHex,
+        blockGasLimitHex: typeof blk.gasLimit === "string" ? blk.gasLimit : undefined,
+        feeRecipient: typeof blk.miner === "string" ? blk.miner : undefined,
+        prefixCalls: prefixCallsPost,
+        batchCallCount: batchCalls.length * 2,
+      });
+      try {
+        const fusedSim = await runSim([...prefixCallsPre, ...batchCalls, txKCallSup, ...batchCalls], fusedOverrides);
+        const allCalls = fusedSim?.[0]?.calls ?? [];
+        const txKPos = prefixCallsPre.length + batchCalls.length;
+        if (allCalls.length === prefixCallsPre.length + batchCalls.length + 1 + batchCalls.length) {
+          if (allCalls[txKPos]?.status !== "0x1") return null;
+          preSimCalls = allCalls;
+          postSimCalls = allCalls;
+          preBatchOffset = prefixCallsPre.length;
+          postBatchOffset = txKPos + 1;
+          usedFusedSup = true;
+        }
+      } catch (err) {
+        if (input.isRateLimitError(err)) throw err;
+        usedFusedSup = false;
+      }
+    }
+
+    if (!usedFusedSup) {
+      let preSim: Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>;
+      let postSim: Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>;
+      try {
+        [preSim, postSim] = await Promise.all([
+          runSim([...prefixCallsPre, ...donorCalls, ...batchCalls]),
+          runSim([...prefixCallsPost, ...donorCalls, ...batchCalls]),
+        ]);
+      } catch (err) {
+        if (input.isRateLimitError(err)) throw err;
+        return null;
+      }
+      preSimCalls = preSim?.[0]?.calls ?? [];
+      postSimCalls = postSim?.[0]?.calls ?? [];
+      preBatchOffset = prefixCallsPre.length + donorCalls.length;
+      postBatchOffset = prefixCallsPost.length + donorCalls.length;
+      if (postSimCalls[prefixCallsPre.length]?.status !== "0x1") return null;
+    }
     const preList: Rule43ProbeOutcome[] = [];
     const postList: Rule43ProbeOutcome[] = [];
     const exactOverrideByEdgeId = new Map<string, readonly [Rule43ProbeOutcome, Rule43ProbeOutcome]>();

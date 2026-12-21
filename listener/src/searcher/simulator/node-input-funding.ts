@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { Interface, toBeHex } from "ethers";
 import { RevmFatalError, RevmStrictError, type InputFundingOverrides } from "../revm-sim-client.js";
 
@@ -47,8 +50,8 @@ function tracedSlots(trace: unknown, token: string): ReadonlyMap<string, bigint>
  * exact source and retain all existing account-isolation proofs below.
  * API: ethereum/go-ethereum internal/ethapi/api.go CreateAccessList/AccessList.
  */
-async function accessListSlots(rpc: PinnedNodeRpc, call: Record<string, string>, block: unknown,
-  token: string): Promise<ReadonlyMap<string, bigint>> {
+async function accessListKeys(rpc: PinnedNodeRpc, call: Record<string, string>, block: unknown,
+  token: string): Promise<ReadonlySet<string>> {
   const result: unknown = await rpc("eth_createAccessList", [call, block]);
   if (!record(result) || Object.keys(result).some(key => !["accessList", "gasUsed", "error"].includes(key)) ||
       !Array.isArray(result.accessList) || result.accessList.length > TRACE_LIMIT ||
@@ -57,7 +60,7 @@ async function accessListSlots(rpc: PinnedNodeRpc, call: Record<string, string>,
       BigInt(result.gasUsed) <= 0n || BigInt(result.gasUsed) > BigInt(call.gas!))
     throw new RevmStrictError("observation", "node input funding access list incomplete");
   const addresses = new Set<string>();
-  let keys: string[] = [];
+  let keys = new Set<string>();
   for (const row of result.accessList) {
     if (!record(row) || Object.keys(row).some(key => !["address", "storageKeys"].includes(key)) ||
         typeof row.address !== "string" || !ADDRESS.test(row.address) ||
@@ -70,10 +73,19 @@ async function accessListSlots(rpc: PinnedNodeRpc, call: Record<string, string>,
         throw new RevmStrictError("observation", "invalid node input funding access list slot");
       slots.add(slot.toLowerCase());
     }
-    if (normalized === token) keys = [...slots];
+    if (normalized === token) keys = slots;
   }
+  return keys;
+}
+
+async function readAccessListSlotValues(rpc: PinnedNodeRpc, token: string, keys: readonly string[],
+  block: unknown): Promise<ReadonlyMap<string, bigint>> {
+  if (keys.length === 0) return new Map();
   const reads = await Promise.allSettled(keys.map(async slot =>
     [slot, uint(await rpc("eth_getStorageAt", [token, slot, block]))] as const));
+  for (const read of reads) {
+    if (read.status === "rejected" && read.reason instanceof RevmFatalError) throw read.reason;
+  }
   return new Map(reads.map(read => {
     if (read.status === "rejected") throw read.reason;
     return read.value;
@@ -106,6 +118,55 @@ export function createNodeFundingCache(options?: { readonly reuseBindingsAcrossB
     bindings: new Map(),
     ...(options?.reuseBindingsAcrossBlocks ? { reuseBindingsAcrossBlocks: true } : {}),
   };
+}
+
+/**
+ * Loads previously proven `(token:account) -> { slot, mask }` bindings into a `NodeFundingCache`.
+ * Every loaded binding is still self-verified via pinned `eth_getStorageAt` and execution observation
+ * (auto-reproving on any proxy upgrade or overflow).
+ */
+export function loadNodeFundingCacheFromFile(filePath: string, target: NodeFundingCache): number {
+  if (!existsSync(filePath)) return 0;
+  let loaded = 0;
+  try {
+    const raw = JSON.parse(readFileSync(filePath, "utf8")) as {
+      format?: string;
+      bindings?: Record<string, { slot?: string; mask?: string }>;
+    };
+    if (raw?.format !== "node-funding-cache/v1" || !raw.bindings || typeof raw.bindings !== "object") return 0;
+    for (const [k, v] of Object.entries(raw.bindings)) {
+      if (!v || typeof v.slot !== "string" || !WORD.test(v.slot) || typeof v.mask !== "string" || !/^0x[0-9a-f]+$/i.test(v.mask)) {
+        continue;
+      }
+      const mask = BigInt(v.mask);
+      if (mask <= 0n || mask > FULL_WORD) continue;
+      const slot = v.slot.toLowerCase();
+      target.slots.set(k, slot);
+      target.bindings?.set(k, { slot, mask });
+      loaded++;
+      if (loaded >= CACHE_LIMIT) break;
+    }
+  } catch {
+    return 0;
+  }
+  return loaded;
+}
+
+export function saveNodeFundingCacheToFile(filePath: string, cache: NodeFundingCache): void {
+  const bindings: Record<string, { slot: string; mask: string }> = {};
+  if (cache.bindings) {
+    for (const [k, v] of cache.bindings.entries()) {
+      bindings[k] = { slot: v.slot, mask: `0x${v.mask.toString(16)}` };
+    }
+  }
+  try {
+    mkdirSync(dirname(filePath), { recursive: true });
+    const tmp = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
+    writeFileSync(tmp, JSON.stringify({ format: "node-funding-cache/v1", bindings }) + "\n", "utf8");
+    renameSync(tmp, filePath);
+  } catch {
+    // Non-fatal on read-only fixtures.
+  }
 }
 function uint(data: unknown): bigint {
   if (typeof data !== "string" || !WORD.test(data)) throw new RevmStrictError("observation", "node input balance unavailable");
@@ -202,37 +263,63 @@ export class NodeInputFunding {
         throw error;
       }
     };
-    const accessedSlots = async (owner: string) => this.tracePolicy === "forbid"
-      ? accessListSlots(candidateRpc, call(owner), this.block, token)
-      : tracedSlots(await rpc("debug_traceCall", [call(owner), this.block, {
-        tracer: "prestateTracer", tracerConfig: { diffMode: false, disableCode: true, disableStorage: false }, timeout: "5s",
-      }]), token);
-    // balanceOf(token) observes a different account without protocol/pool lists.
-    // Shared scalar/configuration/proxy slots are excluded before any write.
-    // This witness is a direct-slot contract check, not a proof about arbitrary
-    // adversarial getter code. Execution still independently checks the balance.
+    let balance: bigint;
+    let witnessBalance: bigint;
+    let accessed: ReadonlyMap<string, bigint>;
+    let sharedKeys: ReadonlySet<string>;
     const witness = token, hint = this.cache.slots.get(key);
     this.cache.slots.delete(key);
-    // All four reads use the same pinned, unmodified source and have no data
-    // dependency. Let the existing transport scheduler bound their overlap.
-    // Settle the whole cohort before returning (including on failure). A
-    // concurrent source-integrity fault must still reach the source owner;
-    // ordinary failures retain their original precedence.
-    const sourceReads = await Promise.allSettled([
-      read(account), read(witness), accessedSlots(account), accessedSlots(witness),
-    ] as const);
-    for (const result of sourceReads)
-      if (result.status === "rejected" && result.reason instanceof RevmFatalError) throw result.reason;
-    const [balanceRead, witnessRead, accessedRead, sharedRead] = sourceReads;
-    if (balanceRead.status === "rejected") throw balanceRead.reason;
-    if (witnessRead.status === "rejected") throw witnessRead.reason;
-    if (accessedRead.status === "rejected") throw accessedRead.reason;
-    if (sharedRead.status === "rejected") throw sharedRead.reason;
-    const balance = balanceRead.value, witnessBalance = witnessRead.value;
-    const accessed = accessedRead.value, shared = sharedRead.value;
+
+    if (this.tracePolicy === "forbid") {
+      // Access-list mode: discover nominated keys for account & witness first (0 eth_getStorageAt),
+      // subtract shared/proxy/config keys BEFORE reading storage, then read eth_getStorageAt ONLY
+      // for account-exclusive candidate keys (typically 1 slot vs 6-14 slots on proxy tokens).
+      const sourceReads = await Promise.allSettled([
+        read(account),
+        read(witness),
+        accessListKeys(candidateRpc, call(account), this.block, token),
+        accessListKeys(candidateRpc, call(witness), this.block, token),
+      ] as const);
+      for (const result of sourceReads)
+        if (result.status === "rejected" && result.reason instanceof RevmFatalError) throw result.reason;
+      const [balanceRead, witnessRead, accountKeysRead, witnessKeysRead] = sourceReads;
+      if (balanceRead.status === "rejected") throw balanceRead.reason;
+      if (witnessRead.status === "rejected") throw witnessRead.reason;
+      if (accountKeysRead.status === "rejected") throw accountKeysRead.reason;
+      if (witnessKeysRead.status === "rejected") throw witnessKeysRead.reason;
+      balance = balanceRead.value;
+      witnessBalance = witnessRead.value;
+      sharedKeys = witnessKeysRead.value;
+      const exclusiveKeys = [...accountKeysRead.value].filter(slot => !sharedKeys.has(slot));
+      accessed = await readAccessListSlotValues(candidateRpc, token, exclusiveKeys, this.block);
+    } else {
+      const tracedFor = async (owner: string) =>
+        tracedSlots(await rpc("debug_traceCall", [call(owner), this.block, {
+          tracer: "prestateTracer", tracerConfig: { diffMode: false, disableCode: true, disableStorage: false }, timeout: "5s",
+        }]), token);
+      // All four reads use the same pinned, unmodified source and have no data
+      // dependency. Let the existing transport scheduler bound their overlap.
+      // Settle the whole cohort before returning (including on failure). A
+      // concurrent source-integrity fault must still reach the source owner;
+      // ordinary failures retain their original precedence.
+      const sourceReads = await Promise.allSettled([
+        read(account), read(witness), tracedFor(account), tracedFor(witness),
+      ] as const);
+      for (const result of sourceReads)
+        if (result.status === "rejected" && result.reason instanceof RevmFatalError) throw result.reason;
+      const [balanceRead, witnessRead, accessedRead, sharedRead] = sourceReads;
+      if (balanceRead.status === "rejected") throw balanceRead.reason;
+      if (witnessRead.status === "rejected") throw witnessRead.reason;
+      if (accessedRead.status === "rejected") throw accessedRead.reason;
+      if (sharedRead.status === "rejected") throw sharedRead.reason;
+      balance = balanceRead.value;
+      witnessBalance = witnessRead.value;
+      accessed = accessedRead.value;
+      sharedKeys = new Set(sharedRead.value.keys());
+    }
     // A packed word can contain flags above the observed balance. Its field is
     // learned below, never supplied by a token-specific slot or width hint.
-    const slots = [...accessed].filter(([slot, word]) => word >= balance && !shared.has(slot)).map(([slot]) => slot);
+    const slots = [...accessed].filter(([slot, word]) => word >= balance && !sharedKeys.has(slot)).map(([slot]) => slot);
     if (hint && slots.includes(hint)) slots.splice(0, 0, ...slots.splice(slots.indexOf(hint), 1));
     const verify = async (slot: string, mask: bigint, word: bigint) => {
       // Isolated writes only: changing all traced keys together can corrupt a

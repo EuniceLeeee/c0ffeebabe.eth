@@ -251,7 +251,12 @@ import {
   ethSimulateV1AmountFeeBasis,
 } from "../simulator/eth-simulate-v1.js";
 import { runFinalSimWithLowering } from "../simulator/final-sim-lowering.js";
-import { createNodeFundingCache } from "../simulator/node-input-funding.js";
+import {
+  createNodeFundingCache,
+  loadNodeFundingCacheFromFile,
+  saveNodeFundingCacheToFile,
+  type NodeFundingCache,
+} from "../simulator/node-input-funding.js";
 import { NodeStrictClient, NodeStrictSharedCache } from "../simulator/node-strict-client.js";
 export { createBlockScanLiveAmountSelectorFactory } from "../simulator/blockscan-sim-amount-selector.js";
 import {
@@ -702,6 +707,7 @@ export function createLiveSourceSimulationFactory(input: {
   readonly runtimeAbort: AbortController;
   readonly onFatal: (reason: RevmFatalReason) => void;
   readonly sharedCache?: NodeStrictSharedCache;
+  readonly fundingCache?: NodeFundingCache;
   readonly createClient?: Parameters<typeof createRevmStrictSourceSimulation>[0]["createClient"];
   readonly executorRuntimeCode?: Parameters<
     typeof createRevmStrictSourceSimulation
@@ -716,9 +722,11 @@ export function createLiveSourceSimulationFactory(input: {
   ) {
     throw new Error("SEARCHER_SIMULATION_TRACE_POLICY must be allow or forbid");
   }
-  const fundingCache = createNodeFundingCache({
-    reuseBindingsAcrossBlocks: process.env.SEARCHER_NODE_FUNDING_PROCESS_SLOT_CACHE !== "0",
-  });
+  const fundingCache =
+    input.fundingCache ??
+    createNodeFundingCache({
+      reuseBindingsAcrossBlocks: process.env.SEARCHER_NODE_FUNDING_PROCESS_SLOT_CACHE !== "0",
+    });
   const sharedCache = input.sharedCache ?? new NodeStrictSharedCache();
   if (
     !Number.isSafeInteger(chainId) ||
@@ -1096,7 +1104,7 @@ export function createBlockScanPriceRuntime(input: {
                   onRpcThrottle: (error) => blockScanRuntimeAbort.abort(error),
                   scopeLabel: "effective mid",
                   allowSingleCallFallback: false,
-                  maxBatchSize: 64,
+                  maxBatchSize: process.env.SEARCHER_STARTUP_BATCH_BULK_MODE === "1" ? 256 : 64,
                   maxConcurrentBatches: input.stateRpcBatchConcurrency ?? 8,
                   retryRpcThrottle: true,
                   transportScheduler: blockScanRethTransportScheduler,
@@ -1291,7 +1299,10 @@ export function createBlockScanPriceRuntime(input: {
                       quoteEdges,
                       control: effectiveControl,
                       executor: config.botvmAddress,
-                      steadyState: reuse?.previous !== undefined,
+                      steadyState:
+                        process.env.SEARCHER_STARTUP_BATCH_BULK_MODE === "1"
+                          ? false
+                          : reuse?.previous !== undefined,
                       startupExecutionPreflight: input.startupExecutionPreflight,
                       sessions,
                       strictQuotes,
@@ -1569,6 +1580,7 @@ function coalescedReadUncachedDecisionHead(
 export async function maybeSubmitBlockScanAtomic(params: {
   historicalReadOnly?: boolean;
   historicalExecutionMode?: "source-block";
+  observedSourceHeader?: BlockScanObservedHeader;
   /** Explicit dry-run replay recording mode: keeps submission disabled while executing full standing-guard, submissionCoordinator, and DryRunBundleRouter adjudication. */
   dryRunRecordOnly?: boolean;
   onHistoricalEv?: (input: {
@@ -1847,10 +1859,31 @@ export async function maybeSubmitBlockScanAtomic(params: {
             generation: sourceGeneration,
           })
         : null;
+    const verifiedHistoricalHeader =
+      params.historicalReadOnly &&
+      params.observedSourceHeader &&
+      params.observedSourceHeader.number === sourceBlock &&
+      params.observedSourceHeader.hash.toLowerCase() === sourceBlockHash.toLowerCase()
+        ? params.observedSourceHeader
+        : undefined;
     let feeParent: EvBlockObservation | undefined;
     if (feeBasis) {
       feeParent = feeBasis.parent;
       simulationFeeBasisUsed = true;
+    } else if (verifiedHistoricalHeader) {
+      feeParent = snapshotEvBlockObservation(
+        {
+          number: verifiedHistoricalHeader.number,
+          hash: verifiedHistoricalHeader.hash.toLowerCase(),
+          timestamp: verifiedHistoricalHeader.timestamp,
+          baseFeePerGas: verifiedHistoricalHeader.baseFeePerGas,
+          gasUsed: verifiedHistoricalHeader.gasUsed,
+          gasLimit: verifiedHistoricalHeader.gasLimit,
+        },
+        sourceBlock,
+        sourceBlockHash.toLowerCase(),
+      );
+      initialHeaderReused = true;
     } else {
       const head = await awaitBlockScanDeadline(
         readUncachedLatestBlock(provider, params.historicalReadOnly ? sourceBlock : "latest"),
@@ -1878,6 +1911,9 @@ export async function maybeSubmitBlockScanAtomic(params: {
         getBlock: async (tag) => {
           checkEvActive();
           if (tag !== sourceBlock) throw new Error("prepared EV escaped its source");
+          if (verifiedHistoricalHeader) {
+            return verifiedHistoricalHeader;
+          }
           return ownEvRead(
             params.historicalExecutionMode === "source-block"
               ? provider
@@ -2033,6 +2069,15 @@ export async function maybeSubmitBlockScanAtomic(params: {
       const started = performance.now();
       try {
         signal.throwIfAborted();
+        if (verifiedHistoricalHeader) {
+          latestAfterSim = {
+            number: sourceBlock,
+            hash: sourceBlockHash.toLowerCase(),
+            ...(feeParent === undefined ? {} : { feeObservation: feeParent }),
+          };
+          finalCanonicalCheckPerformed = true;
+          return latestAfterSim;
+        }
         latestAfterSim = await ownEvRead(
           coalescedReadUncachedDecisionHead(
             provider,
@@ -2724,7 +2769,9 @@ export async function openStandaloneStageBProbeSession(input: {
         allowExecutorCodeOverride: true,
         simulationMethod: "eth_simulateV1",
         tracePolicy: "forbid",
-        fundingCache: createNodeFundingCache(),
+        fundingCache: createNodeFundingCache({
+          reuseBindingsAcrossBlocks: process.env.SEARCHER_NODE_FUNDING_PROCESS_SLOT_CACHE !== "0",
+        }),
         onFatal() {},
       })
     : undefined;
@@ -3461,6 +3508,13 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     keccak256: ethers.keccak256(simulationCode),
   };
   const nodeStrictSharedCache = new NodeStrictSharedCache();
+  const nodeFundingCachePath = (env.SEARCHER_NODE_FUNDING_CACHE_PATH ?? "").trim() || undefined;
+  const nodeFundingCache = createNodeFundingCache({
+    reuseBindingsAcrossBlocks: env.SEARCHER_NODE_FUNDING_PROCESS_SLOT_CACHE !== "0",
+  });
+  if (nodeFundingCachePath) {
+    loadNodeFundingCacheFromFile(nodeFundingCachePath, nodeFundingCache);
+  }
   const sourceSimulationFactory = createLiveSourceSimulationFactory({
     rpcUrl,
     chainId: Number(blockScanChainId),
@@ -3472,6 +3526,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     timeoutMs: blockScanStageSettings.sourceSimulationTimeoutMs,
     runtimeAbort: blockScanRuntimeAbort,
     sharedCache: nodeStrictSharedCache,
+    fundingCache: nodeFundingCache,
     onFatal: onSimulationFatal,
   });
 
@@ -3688,6 +3743,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     const checkRes = await verifyDynamicTouchBindingChecks({
       bindingChecksByEdgeKey: startupDynamicChecks,
       call: (to, data) => provider.call({ to, data }),
+      rpcCall: (method, params) => provider.send(method, params),
     });
     if (checkRes.mismatchedEdgeKeys.size > 0) {
       strictRuntimeRoot.markDynamicBindingMismatch(checkRes.mismatchedEdgeKeys);
@@ -4883,6 +4939,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
           );
           if (
             env.SEARCHER_UNADAPTED_RADAR_TX_ENRICH === "1" &&
+            !historicalReadOnly &&
             includeTopLists &&
             !blindProductionAudit &&
             !input.isShuttingDown() &&
@@ -4941,10 +4998,14 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     formatRouteKey: formatBlockScanRouteKey,
     formatRing: formatBlockScanRing,
     submitAtomic(atomicInput) {
+      const observedSourceHeader = historicalReadOnly
+        ? verifiedObservedHeaders.get(atomicInput.sourceBlockHash.toLowerCase())
+        : undefined;
       return maybeSubmitBlockScanAtomic({
         ...atomicInput,
         ...execution.atomic,
         ...(historicalReadOnly ? { historicalReadOnly: true } : {}),
+        ...(observedSourceHeader ? { observedSourceHeader } : {}),
         ...(dryRunRecordOnly ? { dryRunRecordOnly: true } : {}),
         provider,
         bundleRouter,
@@ -5009,6 +5070,13 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
           `[searcher/solver-inputs] closed ${JSON.stringify(solverInputRecorder.snapshot())}`,
         );
       }
+      if (nodeFundingCachePath) {
+        try {
+          saveNodeFundingCacheToFile(nodeFundingCachePath, nodeFundingCache);
+        } catch {
+          /* Best-effort offline cache persistence. */
+        }
+      }
       for (const worker of [
         ...blockScanExecutionWorkers,
         ...blockScanFinalSimulationWorkers,
@@ -5019,6 +5087,15 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     return shutdownPromise;
   };
 
+  const resolveKnownOrReadBlockHash = async (blockNumber: number): Promise<string> => {
+    if (historicalReadOnly) {
+      for (const obs of verifiedObservedHeaders.values()) {
+        if (obs.number === blockNumber) return obs.hash;
+      }
+    }
+    return readBlockHash(provider, blockNumber);
+  };
+
   const warm = async (anchorBlockNumber: number): Promise<WarmBlockResult> => {
     assert(enableBlockScan, "warm() requires SEARCHER_ENABLE_BLOCK_SCAN=1");
     assert(
@@ -5026,7 +5103,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       `invalid warm anchor block ${anchorBlockNumber}`,
     );
     const startedAtMs = Date.now();
-    const anchorBlockHash = await readBlockHash(provider, anchorBlockNumber);
+    const anchorBlockHash = await resolveKnownOrReadBlockHash(anchorBlockNumber);
     blockScanActivityProvider.noteHead(anchorBlockNumber, anchorBlockHash);
     let priorForWarmCheck: ReturnType<typeof currentRuntimeCoordinator.latestPricingSnapshot> = null;
     let expectedUpdatedSnapshot = false;
@@ -5165,7 +5242,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
             transportScheduler: blockScanRethTransportScheduler,
             transportLane: "producer-bulk",
             allowSingleCallFallback: false,
-            maxBatchSize: 64,
+            maxBatchSize: process.env.SEARCHER_STARTUP_BATCH_BULK_MODE === "1" ? 256 : 64,
             maxConcurrentBatches: 16,
             retryRpcThrottle: true,
             scopeLabel: "execution-leg-authority",
@@ -5206,7 +5283,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       transportScheduler: blockScanRethTransportScheduler,
       transportLane: "producer-bulk",
       allowSingleCallFallback: false,
-      maxBatchSize: 64,
+      maxBatchSize: process.env.SEARCHER_STARTUP_BATCH_BULK_MODE === "1" ? 256 : 64,
       maxConcurrentBatches: 16,
       retryRpcThrottle: true,
       scopeLabel: "stage-b-probe",
@@ -5447,7 +5524,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       Number.isSafeInteger(sourceBlockNumber) && sourceBlockNumber >= 0,
       `invalid source block ${sourceBlockNumber}`,
     );
-    const sourceBlockHash = await readBlockHash(provider, sourceBlockNumber);
+    const sourceBlockHash = await resolveKnownOrReadBlockHash(sourceBlockNumber);
     blockScanActivityProvider.noteHead(sourceBlockNumber, sourceBlockHash);
     submissionCoordinator.onBlock(sourceBlockNumber);
 

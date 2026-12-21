@@ -662,7 +662,7 @@ export function createJsonRpcClaimRule43Probers(input: {
       blockGasLimitHex: typeof blk.gasLimit === "string" ? blk.gasLimit : undefined,
       feeRecipient: typeof blk.miner === "string" ? blk.miner : undefined,
       prefixCalls: prefixPost,
-      extraCallGas: BigInt(readCalls.length) * 300_000n,
+      extraCallGas: BigInt(readCalls.length * 2) * 300_000n,
     });
 
     const runSim = (calls: readonly Record<string, unknown>[]) =>
@@ -674,22 +674,59 @@ export function createJsonRpcClaimRule43Probers(input: {
         { blockHash: parentBlockHash, requireCanonical: true },
       ]) as Promise<Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>>;
 
-    let preSim: Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>;
-    let postSim: Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>;
-    try {
-      [preSim, postSim] = await Promise.all([
-        runSim([...prefixPre, ...readCalls]),
-        runSim([...prefixPost, ...readCalls]),
-      ]);
-    } catch (err) {
-      if (/429|rate.?limit/i.test(String(err))) throw err;
-      return emptyRes(`eth_simulateV1 error: ${err instanceof Error ? err.message : String(err)}`, "sim_failed");
+    // All Claim surplus reads are pure view calls from CLAIM_READ_SENDER (gasPrice 0), so
+    // fusing `[...prefixPre, ...readCalls, txKCall, ...readCalls]` into 1 eth_simulateV1 cuts
+    // CU and prefix replay compute by 50% with bit-for-bit identical Pre & Post state!
+    const txKFrom = typeof txKCall.from === "string" ? txKCall.from.toLowerCase() : "";
+    const txKTo = typeof txKCall.to === "string" ? txKCall.to.toLowerCase() : "";
+    const canFusePrePost = txKFrom !== CLAIM_READ_SENDER && txKTo !== CLAIM_READ_SENDER;
+
+    let preCalls: readonly { readonly status?: string; readonly returnData?: string }[] = [];
+    let postCalls: readonly { readonly status?: string; readonly returnData?: string }[] = [];
+    let preOffset = prefixPre.length;
+    let postOffset = prefixPost.length;
+    let usedFused = false;
+
+    if (canFusePrePost) {
+      try {
+        const fusedSim = await runSim([...prefixPre, ...readCalls, txKCall, ...readCalls]);
+        const allCalls = fusedSim?.[0]?.calls ?? [];
+        const txKPos = prefixPre.length + readCalls.length;
+        if (allCalls.length === prefixPre.length + readCalls.length + 1 + readCalls.length) {
+          if (allCalls[txKPos]?.status !== "0x1") {
+            return emptyRes("tx_k reverted during eth_simulateV1 prefix replay", "sim_failed");
+          }
+          preCalls = allCalls;
+          postCalls = allCalls;
+          preOffset = prefixPre.length;
+          postOffset = txKPos + 1;
+          usedFused = true;
+        }
+      } catch (err) {
+        if (/429|rate.?limit/i.test(String(err))) throw err;
+        usedFused = false;
+      }
     }
 
-    const preCalls = preSim?.[0]?.calls ?? [];
-    const postCalls = postSim?.[0]?.calls ?? [];
-    if (postCalls[prefixPre.length]?.status !== "0x1") {
-      return emptyRes("tx_k reverted during eth_simulateV1 prefix replay", "sim_failed");
+    if (!usedFused) {
+      let preSim: Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>;
+      let postSim: Array<{ readonly calls?: readonly { readonly status?: string; readonly returnData?: string }[] }>;
+      try {
+        [preSim, postSim] = await Promise.all([
+          runSim([...prefixPre, ...readCalls]),
+          runSim([...prefixPost, ...readCalls]),
+        ]);
+      } catch (err) {
+        if (/429|rate.?limit/i.test(String(err))) throw err;
+        return emptyRes(`eth_simulateV1 error: ${err instanceof Error ? err.message : String(err)}`, "sim_failed");
+      }
+      preCalls = preSim?.[0]?.calls ?? [];
+      postCalls = postSim?.[0]?.calls ?? [];
+      preOffset = prefixPre.length;
+      postOffset = prefixPost.length;
+      if (postCalls[prefixPre.length]?.status !== "0x1") {
+        return emptyRes("tx_k reverted during eth_simulateV1 prefix replay", "sim_failed");
+      }
     }
 
     const buildOutcomes = (
@@ -717,8 +754,8 @@ export function createJsonRpcClaimRule43Probers(input: {
     return {
       validTx: true,
       txHash,
-      pre: buildOutcomes(preCalls, prefixPre.length),
-      post: buildOutcomes(postCalls, prefixPost.length),
+      pre: buildOutcomes(preCalls, preOffset),
+      post: buildOutcomes(postCalls, postOffset),
     };
   };
 

@@ -446,10 +446,11 @@ export function createBlockScanStartupExecutionPreflight(input: {
       report("started");
       const timer = setInterval(() => report("running"), 5000);
       try {
-        for (let offset = 0; offset < pending.length; offset += 64) {
+        const preflightChunkSize = process.env.SEARCHER_STARTUP_BATCH_BULK_MODE === "1" ? 256 : 64;
+        for (let offset = 0; offset < pending.length; offset += preflightChunkSize) {
           open();
           const batch: { row: EffectiveMidRow; rows: readonly EffectiveMidRow[] }[] = [];
-          for (const row of pending.slice(offset, offset + 64)) {
+          for (const row of pending.slice(offset, offset + preflightChunkSize)) {
             if (input.simRejects.hasPool(graph.get(row.edgeId)!)) { counts.skippedFiltered++; record(row, { status: "filtered-by-existing-live-sim" }); continue; }
             const rows = lineage(row);
             if (!rows) { counts.unavailable++; record(row, { status: "unverified", reason: "recorded-lineage-unavailable" }); continue; }

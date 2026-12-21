@@ -427,9 +427,10 @@ test("Test 5: 3 consecutive atomic rotations preserve previous-*.bin history and
     const e2 = await mkBaseline(15_000);
     await store.rotateReconciledBaseline(e2.data, { nextMeta: { readyDir: "/ready/v2", readyFromBlock: 5000, readyToBlock: 14900 } });
 
-    // Rotation 3: block 20,000 (now epoch 0 at block 100 is > 15,600 blocks behind -> expired!)
-    const e3 = await mkBaseline(20_000);
-    await store.rotateReconciledBaseline(e3.data, { nextMeta: { readyDir: "/ready/v3", readyFromBlock: 10000, readyToBlock: 19900 } });
+    // Rotation 3: beyond CONTINUATION_RETAIN_WINDOW_BLOCKS so epoch 0 at block 100 is expired!
+    const rot3Block = Math.max(20_000, CONTINUATION_RETAIN_WINDOW_BLOCKS + 1_000);
+    const e3 = await mkBaseline(rot3Block);
+    await store.rotateReconciledBaseline(e3.data, { nextMeta: { readyDir: "/ready/v3", readyFromBlock: 10000, readyToBlock: rot3Block - 100 } });
 
     // Immediately after rotation 3, expired epoch 0 is still inside the 10-minute grace window so concurrent tar exports succeed!
     const epochsRightAfter = listContinuationEpochs(dir);
@@ -448,7 +449,7 @@ test("Test 5: 3 consecutive atomic rotations preserve previous-*.bin history and
     const futureNowMs = nowMs + CONTINUATION_GC_GRACE_MS + 60_000;
     const gcStep1 = await gcContinuationDirectory({
       directory: dir,
-      currentHead: 20_000,
+      currentHead: rot3Block,
       retainBlocks: CONTINUATION_RETAIN_WINDOW_BLOCKS,
       graceMs: CONTINUATION_GC_GRACE_MS,
       nowMs: futureNowMs,
@@ -458,7 +459,7 @@ test("Test 5: 3 consecutive atomic rotations preserve previous-*.bin history and
 
     const epochsAfterGc = listContinuationEpochs(dir);
     assert.equal(epochsAfterGc.length, 3, "current + 2 in-window previous epochs must remain");
-    assert.deepEqual(epochsAfterGc.map((e) => e.baselineBlock), [20_000, 15_000, 10_000]);
+    assert.deepEqual(epochsAfterGc.map((e) => e.baselineBlock), [rot3Block, 15_000, 10_000]);
     assert.equal(epochsAfterGc[2]!.headBlock, 10_001);
 
     // Also verify fresh unreachable orphan (< 10min old) is NOT deleted during concurrent export grace window!
@@ -468,7 +469,7 @@ test("Test 5: 3 consecutive atomic rotations preserve previous-*.bin history and
     await utimes(freshOrphan, freshSec, freshSec);
     const gcFresh = await gcContinuationDirectory({
       directory: dir,
-      currentHead: 20_000,
+      currentHead: rot3Block,
       retainBlocks: CONTINUATION_RETAIN_WINDOW_BLOCKS,
       graceMs: CONTINUATION_GC_GRACE_MS,
       nowMs: futureNowMs,
@@ -479,7 +480,7 @@ test("Test 5: 3 consecutive atomic rotations preserve previous-*.bin history and
     await utimes(freshOrphan, oldSec, oldSec);
     const gcAged = await gcContinuationDirectory({
       directory: dir,
-      currentHead: 20_000,
+      currentHead: rot3Block,
       retainBlocks: CONTINUATION_RETAIN_WINDOW_BLOCKS,
       graceMs: CONTINUATION_GC_GRACE_MS,
       nowMs: futureNowMs,
@@ -488,7 +489,7 @@ test("Test 5: 3 consecutive atomic rotations preserve previous-*.bin history and
     const filesAfterAgedGc = readdirSync(dir).filter((f) => f.startsWith("baseline-"));
     assert.equal(filesAfterAgedGc.length, 3, "all 3 referenced baselines remain intact even when older than 10min");
     const finalRead = await store.read();
-    assert.equal(finalRead?.pricing.pricing.sourceBlock, 20_000);
+    assert.equal(finalRead?.pricing.pricing.sourceBlock, rot3Block);
 
     // Fail-closed GC test: corrupting a delta on a surviving chain MUST abort GC and delete 0 files (even aged orphans).
     const deltaFile = readdirSync(dir).find((f) => f.startsWith("delta-"));
@@ -499,7 +500,7 @@ test("Test 5: 3 consecutive atomic rotations preserve previous-*.bin history and
     await writeFile(join(dir, deltaFile), "corrupted-delta-checksum-mismatch");
     const gcCorrupt = await gcContinuationDirectory({
       directory: dir,
-      currentHead: 20_000, // keeps epoch 1 (10,000..10,001) surviving; corrupt delta must abort GC fail-closed
+      currentHead: rot3Block, // keeps epoch 1 (10,000..10,001) surviving; corrupt delta must abort GC fail-closed
       retainBlocks: CONTINUATION_RETAIN_WINDOW_BLOCKS,
       graceMs: CONTINUATION_GC_GRACE_MS,
       nowMs: futureNowMs,

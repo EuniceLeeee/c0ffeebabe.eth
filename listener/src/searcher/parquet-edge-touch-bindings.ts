@@ -36,6 +36,7 @@ import {
   resolveVerifiedOfflineOracleTouchFacts,
   resolveVerifiedOfflineTraceProbeCalls,
 } from "./sql-oracle-touch-dependencies.js";
+import { batchMulticall3Aggregate3 } from "./simulator/acceptance-batch-rpc.js";
 import {
   buildSqlPoolLegResolverFromActivity,
   resolveFamilyPoolLogScopesMap,
@@ -310,6 +311,8 @@ export interface LoadedTouchBindingsTable {
 export async function verifyDynamicTouchBindingChecks(input: {
   readonly bindingChecksByEdgeKey: ReadonlyMap<string, readonly DynamicTouchBindingCheck[]>;
   readonly call: (to: string, data: string) => Promise<string>;
+  readonly rpcCall?: (method: string, params: unknown[]) => Promise<unknown>;
+  readonly blockTag?: string | { readonly blockHash: string; readonly requireCanonical?: boolean };
   readonly concurrency?: number;
 }): Promise<{
   readonly mismatchedEdgeKeys: ReadonlySet<string>;
@@ -336,27 +339,54 @@ export async function verifyDynamicTouchBindingChecks(input: {
   }
   const pairList = [...uniquePairs.entries()];
   const actualByPair = new Map<string, string | null>();
-  const workersCount = Math.max(1, Math.min(input.concurrency ?? 8, pairList.length));
-  let cursor = 0;
-  await Promise.all(
-    Array.from({ length: workersCount }, async () => {
-      for (;;) {
-        const idx = cursor++;
-        if (idx >= pairList.length) return;
-        const [pairKey, pair] = pairList[idx]!;
-        try {
-          const raw = await input.call(pair.contract, pair.calldata);
-          if (typeof raw === "string" && /^0x[0-9a-f]{64,}$/i.test(raw)) {
-            actualByPair.set(pairKey, raw.slice(0, 66).toLowerCase());
+  let batchedOk = false;
+  if (input.rpcCall && pairList.length >= 2) {
+    try {
+      const batched = await batchMulticall3Aggregate3({
+        rpc: (m, p) => input.rpcCall!(m, [...p]),
+        blockTag: input.blockTag ?? "latest",
+        calls: pairList.map(([, pair]) => ({ target: pair.contract, callData: pair.calldata })),
+        chunkSize: 200,
+      });
+      if (batched.length === pairList.length) {
+        for (let i = 0; i < pairList.length; i++) {
+          const [pairKey] = pairList[i]!;
+          const item = batched[i]!;
+          if (item.success && typeof item.returnData === "string" && /^0x[0-9a-f]{64,}$/i.test(item.returnData)) {
+            actualByPair.set(pairKey, item.returnData.slice(0, 66).toLowerCase());
           } else {
             actualByPair.set(pairKey, null);
           }
-        } catch {
-          actualByPair.set(pairKey, null);
         }
+        batchedOk = true;
       }
-    }),
-  );
+    } catch {
+      actualByPair.clear();
+    }
+  }
+  if (!batchedOk) {
+    const workersCount = Math.max(1, Math.min(input.concurrency ?? 8, pairList.length));
+    let cursor = 0;
+    await Promise.all(
+      Array.from({ length: workersCount }, async () => {
+        for (;;) {
+          const idx = cursor++;
+          if (idx >= pairList.length) return;
+          const [pairKey, pair] = pairList[idx]!;
+          try {
+            const raw = await input.call(pair.contract, pair.calldata);
+            if (typeof raw === "string" && /^0x[0-9a-f]{64,}$/i.test(raw)) {
+              actualByPair.set(pairKey, raw.slice(0, 66).toLowerCase());
+            } else {
+              actualByPair.set(pairKey, null);
+            }
+          } catch {
+            actualByPair.set(pairKey, null);
+          }
+        }
+      }),
+    );
+  }
   const mismatchedEdgeKeys = new Set<string>();
   const mismatches: Array<{
     readonly edgeKey: string;

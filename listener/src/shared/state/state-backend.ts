@@ -11,6 +11,7 @@ import {
 } from "node:https";
 import { createServer as createNetServer } from "node:net";
 import { ethers, type JsonRpcError, type JsonRpcPayload } from "ethers";
+import { prepareGzipJsonRpcBuffer } from "../rpc/gzip-json-rpc-provider.js";
 import { recordAlchemyJsonRpcPayload } from "./alchemy-rpc-meter.js";
 
 // Anvil forks mainnet, so its chainId is always 1. Pinning a static network
@@ -535,6 +536,39 @@ export class AnvilStateBackend implements StateBackend {
   }
 
   /**
+   * Reuses an already-ready Anvil fork positioned immediately before `tx_k` (e.g. after Stage 5A
+   * forked `blockNumber - 1` and mined `0..txIndex-1`), applying ONLY `tx_k` on top without
+   * killing/restarting Anvil or re-replaying the historical prefix (cuts fallback 5B CU by ~50%).
+   */
+  async applyVictimTxOnReadyPreFork(params: VictimStateParams): Promise<VictimStateResult> {
+    if (!this.provider) throw new Error("Anvil backend not started");
+    const from = ethers.getAddress(params.from);
+    const nonceBefore = await getTransactionCount(this.provider, from, "ready pre-fork check");
+    if (nonceBefore !== params.nonce) {
+      throw new Error(
+        `ready pre-fork nonce mismatch for ${from}: got ${nonceBefore}, expected ${params.nonce}`,
+      );
+    }
+    const appliedTxHash = await this.applyRawTx(params.rawTx);
+    if (appliedTxHash.toLowerCase() !== params.txHash.toLowerCase()) {
+      throw new Error(`victim apply hash mismatch on ready pre-fork: ${appliedTxHash} != ${params.txHash}`);
+    }
+    const nonceAfter = await getTransactionCount(this.provider, from, "ready pre-fork post");
+    if (nonceAfter !== params.nonce + 1) {
+      throw new Error(
+        `victim post-state nonce mismatch on ready pre-fork: ${from} nonce=${nonceAfter}, expected ${params.nonce + 1}`,
+      );
+    }
+    return {
+      mode: "sequential-prefix",
+      appliedTxHash,
+      nonceBefore,
+      nonceAfter,
+      replayedPrefixCount: params.transactionIndex,
+    };
+  }
+
+  /**
    * Fork the parent and queue the real historical FIFO prefix without mining it.
    * No account balance or nonce is rewritten: a transaction that was valid in
    * the historical block must be accepted from the historical parent state.
@@ -544,6 +578,7 @@ export class AnvilStateBackend implements StateBackend {
     blockNumber: number,
     throughIndex: number,
     override?: { index: number; rawTx: string; expectedHash: string },
+    prefetchedBlock?: any,
   ): Promise<string[]> {
     if (!Number.isSafeInteger(blockNumber) || blockNumber <= 0) {
       throw new Error(`invalid historical block ${blockNumber}`);
@@ -553,13 +588,20 @@ export class AnvilStateBackend implements StateBackend {
     }
     await this.restartForkAt(blockNumber - 1);
 
-    const archive = new ethers.JsonRpcProvider(this.rpcUrl);
+    let archive: ethers.JsonRpcProvider | undefined;
+    const ensureArchive = (): ethers.JsonRpcProvider => {
+      if (!archive) archive = new ethers.JsonRpcProvider(this.rpcUrl);
+      return archive;
+    };
     try {
-      const block = await withTimeout(
-        archive.send("eth_getBlockByNumber", ["0x" + blockNumber.toString(16), true]),
-        60_000,
-        `eth_getBlockByNumber ${blockNumber}`,
-      );
+      const block =
+        prefetchedBlock && Array.isArray(prefetchedBlock.transactions)
+          ? prefetchedBlock
+          : await withTimeout(
+              ensureArchive().send("eth_getBlockByNumber", ["0x" + blockNumber.toString(16), true]),
+              60_000,
+              `eth_getBlockByNumber ${blockNumber}`,
+            );
       const txs = Array.isArray(block?.transactions) ? block.transactions : [];
       if (throughIndex >= txs.length) {
         throw new Error(`block ${blockNumber} missing tx index ${throughIndex}`);
@@ -575,7 +617,7 @@ export class AnvilStateBackend implements StateBackend {
           : undefined;
         const raw = override?.index === i
           ? override.rawTx
-          : (serializeStandardBlockTx(txEntry, expectedHash) ?? await rawTxByHash(archive, expectedHash));
+          : (serializeStandardBlockTx(txEntry, expectedHash) ?? await rawTxByHash(ensureArchive(), expectedHash));
         const requiredHash = override?.index === i ? override.expectedHash : expectedHash;
         if (requiredHash.toLowerCase() !== expectedHash.toLowerCase()) {
           throw new Error(`historical override hash mismatch at index ${i}`);
@@ -595,7 +637,7 @@ export class AnvilStateBackend implements StateBackend {
       }
       return rawTxs;
     } finally {
-      archive.destroy();
+      archive?.destroy();
     }
   }
 
@@ -608,19 +650,26 @@ export class AnvilStateBackend implements StateBackend {
   async queueHistoricalRawTransactions(
     blockNumber: number,
     transactions: Array<{ rawTx: string; expectedHash: string }>,
+    prefetchedBlock?: any,
   ): Promise<string[]> {
     if (!Number.isSafeInteger(blockNumber) || blockNumber <= 0) {
       throw new Error(`invalid historical block ${blockNumber}`);
     }
     await this.restartForkAt(blockNumber - 1);
 
-    const archive = new ethers.JsonRpcProvider(this.rpcUrl);
+    let archive: ethers.JsonRpcProvider | undefined;
     try {
-      const block = await withTimeout(
-        archive.send("eth_getBlockByNumber", ["0x" + blockNumber.toString(16), false]),
-        60_000,
-        `eth_getBlockByNumber ${blockNumber}`,
-      );
+      const block =
+        prefetchedBlock && typeof prefetchedBlock === "object"
+          ? prefetchedBlock
+          : await (async () => {
+              archive = new ethers.JsonRpcProvider(this.rpcUrl);
+              return withTimeout(
+                archive.send("eth_getBlockByNumber", ["0x" + blockNumber.toString(16), false]),
+                60_000,
+                `eth_getBlockByNumber ${blockNumber}`,
+              );
+            })();
       await setNextBlockContext(this.provider, block);
       const hashes: string[] = [];
       for (const transaction of transactions) {
@@ -632,7 +681,7 @@ export class AnvilStateBackend implements StateBackend {
       }
       return hashes;
     } finally {
-      archive.destroy();
+      archive?.destroy();
     }
   }
 
@@ -1396,7 +1445,8 @@ export function postJsonRpc(
   }
   recordAlchemyJsonRpcPayload(payload, endpoint);
   const startedAtMs = onTiming === undefined ? 0 : Date.now();
-  const encoded = Buffer.from(JSON.stringify(payload));
+  const prepared = prepareGzipJsonRpcBuffer(endpoint, JSON.stringify(payload));
+  const encoded = prepared.body;
 
   return new Promise<JsonRpcHttpResponse>((resolve, reject) => {
     let settled = false;
@@ -1439,6 +1489,7 @@ export function postJsonRpc(
       method: "POST",
       headers: {
         "content-type": "application/json",
+        ...(prepared.compressed ? { "content-encoding": "gzip" } : {}),
         "content-length": String(encoded.length),
         connection: "keep-alive",
       },

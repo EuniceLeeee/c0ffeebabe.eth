@@ -74,11 +74,32 @@ test("trace-forbidden cold funding observes access-list keys and re-proves a new
   const model = fundingModel(), cache = createNodeFundingCache();
   const first = await fund(model.rpc, PIN, cache).prepare([{ token: T, to: A, amount: "100" }]);
   assert.deepEqual(first.overrides, { [T]: { stateDiff: { [slot(A)]: toBeHex(177n, 32) } } });
-  assert.deepEqual(model.counts, { eth_call: 6, eth_createAccessList: 2, eth_getStorageAt: 2 });
+  assert.deepEqual(model.counts, { eth_call: 6, eth_createAccessList: 2, eth_getStorageAt: 1 });
   const changed = await fund(model.rpc, model.changeSource(), cache).prepare([{ token: T, to: A, amount: "20" }]);
   assert.deepEqual(changed.overrides[T]!.stateDiff, { [slot(A, 7)]: toBeHex(97n, 32) });
   assert.equal(cache.slots.get(`${T}:${A}`), slot(A, 7));
-  assert.deepEqual(model.counts, { eth_call: 12, eth_createAccessList: 4, eth_getStorageAt: 4 });
+  assert.deepEqual(model.counts, { eth_call: 12, eth_createAccessList: 4, eth_getStorageAt: 2 });
+});
+
+test("access-list funding subtracts shared proxy/config keys before calling eth_getStorageAt", async () => {
+  const implSlot = toBeHex(0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbcn, 32);
+  const pausedSlot = toBeHex(1, 32);
+  const readSlots: string[] = [];
+  const model = fundingModel({
+    storage: (owner) => ({
+      [implSlot]: toBeHex(0x1234n, 32),
+      [pausedSlot]: toBeHex(0n, 32),
+      [slot(owner)]: toBeHex(owner === A ? 77n : 19n, 32),
+    }),
+    balance: (owner, overrides) => BigInt(overrides[slot(owner)] ?? (owner === A ? 77n : 19n)),
+  });
+  const rpc: PinnedNodeRpc = async (method, params) => {
+    if (method === "eth_getStorageAt") readSlots.push(String(params[1]).toLowerCase());
+    return model.rpc(method, params);
+  };
+  const res = await fund(rpc).prepare([{ token: T, to: A, amount: "50" }]);
+  assert.deepEqual(res.overrides, { [T]: { stateDiff: { [slot(A)]: toBeHex(127n, 32) } } });
+  assert.deepEqual(readSlots, [slot(A)], "must NOT call eth_getStorageAt on witness or shared proxy/config slots");
 });
 
 test("access-list funding retains packed metadata and separately proves the distinct witness", async () => {
@@ -191,7 +212,7 @@ test("mock RPC transport: strict canonical success funds a cold source and decod
     const result = await client.strictSimulate(request(server.url));
     assert.equal(result.success, true); assert.equal(result.strict?.outcome.kind, "Success");
     assert.deepEqual(result.strict?.tokenDeltas, [{ token: T, account: A, delta: "-10" }, { token: U, account: A, delta: "30" }]);
-    assert.equal(server.counts.eth_createAccessList, 2); assert.equal(server.counts.eth_getStorageAt, 2);
+    assert.equal(server.counts.eth_createAccessList, 2); assert.equal(server.counts.eth_getStorageAt, 1);
     assert.equal(server.counts.eth_call, 7); assert.equal(server.counts.debug_traceCall, undefined);
   } finally { await client.closeAndDrain(); await server.close(); }
 });

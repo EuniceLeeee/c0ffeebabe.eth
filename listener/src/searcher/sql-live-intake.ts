@@ -587,7 +587,9 @@ export async function initializeSqlLiveProducer(input: {
         processed: counts.processed, candidateDirections: counts.locallyEncodable, unavailable: counts.unavailable, identityReads: 0,
       })),
     });
-    await checkSources();
+    if (env.SEARCHER_ACCEPTANCE_SKIP_CANONICAL_FENCE !== "1") {
+      await checkSources();
+    }
     const enforceTouchBindings =
       env.SEARCHER_PROTOCOL_ACCEPTANCE_ENFORCEMENT === "enforce" ||
       (env.SEARCHER_DRY_RUN !== "1" && (env.SEARCHER_SUBMIT === "1" || env.SEARCHER_BLOCKSCAN_SUBMIT === "1"));

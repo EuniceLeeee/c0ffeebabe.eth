@@ -191,6 +191,8 @@ export class NodeStrictClient {
     sharedCache?: NodeStrictSharedCache;
     /** Optional in-process JSON-RPC transport (used by Rule 4.3 & offline fixtures). */
     rpcSend?: (method: string, params: readonly unknown[], signal?: AbortSignal) => Promise<unknown>;
+    /** Skip redundant per-call eth_getBlockByNumber canonical fences on immutable finalized blocks (offline Acceptance). */
+    skipCanonicalFence?: boolean;
   }) {
     if (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1) throw new Error("invalid node simulation timeout");
     if (options.simulationMethod !== undefined && !["debug_traceCall", "eth_simulateV1"].includes(options.simulationMethod))
@@ -236,8 +238,13 @@ export class NodeStrictClient {
     const signal = AbortSignal.any([this.abort.signal, deadline.signal, ...(control?.signal ? [control.signal] : [])]);
     const block = { blockHash: pin.blockHash, requireCanonical: true };
     const blockHex = hex(req.blockNumber);
+    const skipCanonicalFence =
+      this.options.skipCanonicalFence ?? process.env.SEARCHER_ACCEPTANCE_SKIP_CANONICAL_FENCE === "1";
     const canonicalBlockRpc = (callerSignal: AbortSignal) => (method: string, params: readonly unknown[]) => {
       if (method === "eth_getBlockByNumber" && params.length === 2 && params[0] === blockHex && params[1] === false) {
+        if (skipCanonicalFence && this.header) {
+          return Promise.resolve(this.header);
+        }
         const epoch = this.canonicalCheckEpoch;
         return this.sourceRead(`canonical:${epoch}`, callerSignal, async (sharedSignal) => {
           try {
@@ -638,8 +645,13 @@ export class NodeStrictClient {
       return () => i.signal.removeEventListener("abort", fn);
     });
     const batchSignal = AbortSignal.any([this.abort.signal, batchController.signal]);
+    const skipCanonicalFence =
+      this.options.skipCanonicalFence ?? process.env.SEARCHER_ACCEPTANCE_SKIP_CANONICAL_FENCE === "1";
     const canonicalRpc = (method: string, params: readonly unknown[]) => {
       if (method === "eth_getBlockByNumber" && params.length === 2 && params[0] === head.blockHex && params[1] === false) {
+        if (skipCanonicalFence && head.header) {
+          return Promise.resolve(head.header);
+        }
         const epoch = this.canonicalCheckEpoch;
         return this.sourceRead(`canonical:${epoch}`, batchSignal, async (sharedSignal) => {
           try {

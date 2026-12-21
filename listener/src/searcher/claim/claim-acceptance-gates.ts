@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getAddress, Interface, ZeroAddress } from "ethers";
@@ -21,6 +21,11 @@ import type { ExternalContractLogFact, ZeroLogLeafWriteFact } from "../parquet-e
 import type { SqlExtraPoolTouch } from "../strict-production-runtime-session.js";
 import type { SelectorTxCensusEntry } from "../sql-incremental-window-cli.js";
 import type { EthSimulateV1PrefixCall } from "../simulator/eth-simulate-v1.js";
+import {
+  batchMulticall3Aggregate3,
+  batchReadExtCodeHashes,
+  isEmptyExtCodeHash,
+} from "../simulator/acceptance-batch-rpc.js";
 import {
   buildPrefixReplayBlockOverrides,
   isInfrastructureReplayError,
@@ -305,32 +310,65 @@ export function createJsonRpcClaimGate2Transport(rpcUrl: string): ClaimGate2Tran
         reqMap.push(idx);
       }
       const dedupRes: Array<{ ok: boolean; data: string }> = new Array(dedup.length);
-      for (let start = 0; start < dedup.length; start += DEFAULT_BATCH_SIZE) {
-        const slice = dedup.slice(start, start + DEFAULT_BATCH_SIZE);
-        const simCalls = await postEthSimulateV1({
+      const claimRpcSend = async (method: string, params: readonly unknown[]): Promise<unknown> => {
+        const res = await postJsonRpc(
           rpcUrl,
-          blockStateCalls: [
-            {
-              calls: slice.map((c) => ({
-                from: PROBE_SENDER,
-                to: c.to,
-                data: c.data,
-                value: "0x0",
-                gas: CLAIM_PROBE_GAS,
-                gasPrice: "0x0",
-              })),
-            },
-          ],
-          sourceHash: source.hash,
-          timeoutMs: 15_000,
+          { jsonrpc: "2.0", id: 1, method, params },
+          AbortSignal.timeout(25_000),
+        );
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          throw new Error(`claim gate2 ${method} HTTP ${res.statusCode}`);
+        }
+        const body = (res.body ?? {}) as { readonly error?: { readonly message?: string }; readonly result?: unknown };
+        if (body.error) {
+          throw new Error(`claim gate2 ${method} error: ${body.error.message ?? JSON.stringify(body.error)}`);
+        }
+        return body.result;
+      };
+      let usedMulticall = false;
+      try {
+        const mcRes = await batchMulticall3Aggregate3({
+          rpc: claimRpcSend,
+          calls: dedup.map((c) => ({ target: c.to, callData: c.data, allowFailure: true })),
+          blockTag: { blockHash: source.hash, requireCanonical: true },
+          chunkSize: 200,
+          concurrency: 4,
         });
-        assert.equal(simCalls.length, slice.length, "claim gate2 eth_simulateV1 length mismatch");
-        for (let i = 0; i < slice.length; i++) {
-          const r = simCalls[i]!;
-          dedupRes[start + i] = {
-            ok: r.status === "0x1",
-            data: typeof r.returnData === "string" ? r.returnData.toLowerCase() : "0x",
-          };
+        for (let i = 0; i < dedup.length; i++) {
+          dedupRes[i] = { ok: mcRes[i]!.success, data: mcRes[i]!.returnData };
+        }
+        usedMulticall = true;
+      } catch {
+        usedMulticall = false;
+      }
+      if (!usedMulticall) {
+        for (let start = 0; start < dedup.length; start += DEFAULT_BATCH_SIZE) {
+          const slice = dedup.slice(start, start + DEFAULT_BATCH_SIZE);
+          const simCalls = await postEthSimulateV1({
+            rpcUrl,
+            blockStateCalls: [
+              {
+                calls: slice.map((c) => ({
+                  from: PROBE_SENDER,
+                  to: c.to,
+                  data: c.data,
+                  value: "0x0",
+                  gas: CLAIM_PROBE_GAS,
+                  gasPrice: "0x0",
+                })),
+              },
+            ],
+            sourceHash: source.hash,
+            timeoutMs: 15_000,
+          });
+          assert.equal(simCalls.length, slice.length, "claim gate2 eth_simulateV1 length mismatch");
+          for (let i = 0; i < slice.length; i++) {
+            const r = simCalls[i]!;
+            dedupRes[start + i] = {
+              ok: r.status === "0x1",
+              data: typeof r.returnData === "string" ? r.returnData.toLowerCase() : "0x",
+            };
+          }
         }
       }
       const provenance = Object.freeze({
@@ -359,31 +397,91 @@ export function createJsonRpcClaimGate2Transport(rpcUrl: string): ClaimGate2Tran
     async getCodeAtSource({ addresses, source }) {
       const unique = [...new Set(addresses.map((a) => a.toLowerCase()))].sort();
       const out = new Map<string, string>();
+      if (unique.length === 0) return out;
       const blockRef = { blockHash: source.hash, requireCanonical: true };
-      const chunkSize = 64;
-      for (let start = 0; start < unique.length; start += chunkSize) {
-        const slice = unique.slice(start, start + chunkSize);
-        const batch = slice.map((addr, idx) => ({
-          jsonrpc: "2.0",
-          id: idx + 1,
-          method: "eth_getCode",
-          params: [addr, blockRef],
-        }));
-        const res = await postJsonRpc(
-          rpcUrl,
-          batch as unknown as Parameters<typeof postJsonRpc>[1],
-          AbortSignal.timeout(30_000),
-        );
-        if (res.statusCode < 200 || res.statusCode >= 300) {
-          throw new Error(`claim gate2 eth_getCode HTTP ${res.statusCode}`);
+      const fetchCodeBatch = async (addrsToFetch: readonly string[]): Promise<Map<string, string>> => {
+        const fetched = new Map<string, string>();
+        const chunkSize = 64;
+        for (let start = 0; start < addrsToFetch.length; start += chunkSize) {
+          const slice = addrsToFetch.slice(start, start + chunkSize);
+          const batch = slice.map((addr, idx) => ({
+            jsonrpc: "2.0",
+            id: idx + 1,
+            method: "eth_getCode",
+            params: [addr, blockRef],
+          }));
+          const res = await postJsonRpc(
+            rpcUrl,
+            batch as unknown as Parameters<typeof postJsonRpc>[1],
+            AbortSignal.timeout(30_000),
+          );
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            throw new Error(`claim gate2 eth_getCode HTTP ${res.statusCode}`);
+          }
+          const items = Array.isArray(res.body) ? (res.body as Array<{ id: number; result?: string }>) : [];
+          const byId = new Map(items.map((x) => [x.id, x.result]));
+          for (let i = 0; i < slice.length; i++) {
+            const code = byId.get(i + 1);
+            fetched.set(slice[i]!, typeof code === "string" ? code.toLowerCase() : "0x");
+          }
         }
-        const items = Array.isArray(res.body) ? (res.body as Array<{ id: number; result?: string }>) : [];
-        const byId = new Map(items.map((x) => [x.id, x.result]));
-        for (let i = 0; i < slice.length; i++) {
-          const code = byId.get(i + 1);
-          out.set(slice[i]!, typeof code === "string" ? code.toLowerCase() : "0x");
+        return fetched;
+      };
+      // Deduplicate factory clones via 1-call BatchExtCodeHash (26 CU per 300 addresses)
+      // and only invoke eth_getCode ONCE per unique non-empty EXTCODEHASH.
+      if (unique.length >= 4) {
+        try {
+          const claimRpcSend = async (method: string, params: readonly unknown[]): Promise<unknown> => {
+            const res = await postJsonRpc(
+              rpcUrl,
+              { jsonrpc: "2.0", id: 1, method, params },
+              AbortSignal.timeout(25_000),
+            );
+            if (res.statusCode < 200 || res.statusCode >= 300) {
+              throw new Error(`claim gate2 ${method} HTTP ${res.statusCode}`);
+            }
+            const body = (res.body ?? {}) as { readonly error?: { readonly message?: string }; readonly result?: unknown };
+            if (body.error) {
+              throw new Error(`claim gate2 ${method} error: ${body.error.message ?? JSON.stringify(body.error)}`);
+            }
+            return body.result;
+          };
+          const hashByAddr = await batchReadExtCodeHashes({
+            rpc: claimRpcSend,
+            addresses: unique,
+            blockTag: blockRef,
+            chunkSize: 300,
+            concurrency: 4,
+          });
+          const repByHash = new Map<string, string>();
+          const membersByHash = new Map<string, string[]>();
+          for (const addr of unique) {
+            const ch = hashByAddr.get(addr);
+            if (!ch || isEmptyExtCodeHash(ch)) {
+              out.set(addr, "0x");
+              continue;
+            }
+            if (!repByHash.has(ch)) {
+              repByHash.set(ch, addr);
+              membersByHash.set(ch, [addr]);
+            } else {
+              membersByHash.get(ch)!.push(addr);
+            }
+          }
+          if (repByHash.size > 0) {
+            const repCodes = await fetchCodeBatch([...repByHash.values()]);
+            for (const [ch, members] of membersByHash.entries()) {
+              const code = repCodes.get(repByHash.get(ch)!) ?? "0x";
+              for (const m of members) out.set(m, code);
+            }
+          }
+          return out;
+        } catch {
+          out.clear();
         }
       }
+      const fallback = await fetchCodeBatch(unique);
+      for (const [k, v] of fallback.entries()) out.set(k, v);
       return out;
     },
   };
@@ -807,6 +905,33 @@ export function createJsonRpcClaimGate3Replayer(options: {
   const executor = getAddress(options.executor ?? DEFAULT_GATE3_EXECUTOR).toLowerCase();
   const botVmCode = loadBotVmRuntimeCode(owner).code;
   const blockCache = new Map<number, Record<string, any>>();
+  const headerCache = new Map<number, Record<string, any>>();
+
+  const getBlockHeader = async (blockNumber: number): Promise<Record<string, any>> => {
+    const cachedFull = blockCache.get(blockNumber);
+    if (cachedFull) return cachedFull;
+    const cachedHdr = headerCache.get(blockNumber);
+    if (cachedHdr) return cachedHdr;
+    const res = await postJsonRpc(
+      options.rpcUrl,
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "eth_getBlockByNumber",
+        params: [`0x${blockNumber.toString(16)}`, false],
+      },
+      AbortSignal.timeout(30_000),
+    );
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      throw new Error(`eth_getBlockByNumber(${blockNumber}, false) HTTP ${res.statusCode}`);
+    }
+    const blk = (res.body as { readonly result?: Record<string, any> })?.result;
+    if (!blk || typeof blk.hash !== "string") {
+      throw new Error(`eth_getBlockByNumber(${blockNumber}, false) returned null`);
+    }
+    headerCache.set(blockNumber, blk);
+    return blk;
+  };
 
   const getBlockWithTxs = async (blockNumber: number): Promise<Record<string, any>> => {
     const cached = blockCache.get(blockNumber);
@@ -829,6 +954,7 @@ export function createJsonRpcClaimGate3Replayer(options: {
       throw new Error(`eth_getBlockByNumber(${blockNumber}) returned null`);
     }
     blockCache.set(blockNumber, blk);
+    headerCache.set(blockNumber, blk);
     return blk;
   };
 
@@ -1126,7 +1252,7 @@ export function createJsonRpcClaimGate3Replayer(options: {
   };
 
   return async ({ witness, binding, claimPlugin, shareScaledTokens, maxRoundingRawUnits }) => {
-    const parentBlk = await getBlockWithTxs(witness.blockNumber - 1);
+    const parentBlk = await getBlockHeader(witness.blockNumber - 1);
     const parentSource: CanonicalSource = Object.freeze({
       number: witness.blockNumber - 1,
       hash: String(parentBlk.hash).toLowerCase(),
@@ -1240,11 +1366,35 @@ export async function evaluateClaimGate3(input: {
   readonly replay: ClaimGate3ReplayFn;
   readonly shareScaledTokens?: ReadonlySet<string>;
   readonly minQuotedPct?: number;
+  readonly familySemanticDigest?: string;
+  readonly cacheFilePath?: string;
 }): Promise<ClaimGate3Result> {
   const minQuotedPct = input.minQuotedPct ?? 85;
   const sel = input.selector.toLowerCase();
   const instanceByKey = new Map(input.instances.map((i) => [i.claimInstanceKey, i]));
   const failureReasons: string[] = [];
+
+  type CachedClusterPass = {
+    readonly mode: "5A" | "5B";
+    readonly witnessTxHash: string;
+    readonly naturalSurplus: string;
+    readonly actualClaimed: string;
+  };
+  let diskCache: Record<string, CachedClusterPass> = {};
+  let diskCacheDirty = false;
+  if (input.cacheFilePath && existsSync(input.cacheFilePath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(input.cacheFilePath, "utf8")) as {
+        format?: string;
+        entries?: Record<string, CachedClusterPass>;
+      };
+      if (parsed?.format === "claim-gate3-replay-cache/v1" && parsed.entries && typeof parsed.entries === "object") {
+        diskCache = { ...parsed.entries };
+      }
+    } catch {
+      diskCache = {};
+    }
+  }
 
   // Group candidate bindings by (programId, sideKey) -> templateCodeHash -> entries[].
   type Bucket = {
@@ -1338,7 +1488,42 @@ export async function evaluateClaimGate3(input: {
     let protocolVerdict = false;
     let infraFailures = 0;
     let lastInfraReason: string | undefined;
-    for (let i = 0; i < candidates.length && attemptsRun < maxAttempts; i++) {
+
+    const clusterCacheKey = input.cacheFilePath
+      ? createHash("sha256")
+          .update(
+            JSON.stringify({
+              v: 1,
+              sel,
+              programId: bucket.program.programId,
+              programKey: bucket.program.programKey,
+              programHash: bucket.program.programHash,
+              sideKey: bucket.sideKey,
+              templateCodeHash: bucket.templateCodeHash,
+              digest: input.familySemanticDigest ?? "",
+            }),
+          )
+          .digest("hex")
+      : undefined;
+    const cachedPass = clusterCacheKey ? diskCache[clusterCacheKey] : undefined;
+    if (
+      cachedPass &&
+      (cachedPass.mode === "5A" || cachedPass.mode === "5B") &&
+      typeof cachedPass.witnessTxHash === "string" &&
+      candidates.some((c) => c.witness.txHash.toLowerCase() === cachedPass.witnessTxHash.toLowerCase())
+    ) {
+      passed = true;
+      protocolVerdict = true;
+      winningTxHash = cachedPass.witnessTxHash;
+      bestOutcome = {
+        ok: true,
+        mode: cachedPass.mode,
+        naturalSurplus: BigInt(cachedPass.naturalSurplus),
+        actualClaimed: BigInt(cachedPass.actualClaimed),
+      };
+    }
+
+    for (let i = 0; !passed && i < candidates.length && attemptsRun < maxAttempts; i++) {
       const cand = candidates[i]!;
       const candTokenLow = cand.entry.tokenOut.toLowerCase();
       if (taxedTokensInBucket.has(candTokenLow)) continue;
@@ -1355,6 +1540,15 @@ export async function evaluateClaimGate3(input: {
         if (outcome.ok) {
           passed = true;
           winningTxHash = cand.witness.txHash;
+          if (clusterCacheKey && taxedTokensInBucket.size === 0 && (outcome.mode === "5A" || outcome.mode === "5B")) {
+            diskCache[clusterCacheKey] = {
+              mode: outcome.mode,
+              witnessTxHash: cand.witness.txHash,
+              naturalSurplus: outcome.naturalSurplus.toString(),
+              actualClaimed: outcome.actualClaimed.toString(),
+            };
+            diskCacheDirty = true;
+          }
           break;
         }
         if (outcome.tokenTransferTaxed === true) {
@@ -1559,6 +1753,21 @@ export async function evaluateClaimGate3(input: {
     });
   });
 
+  if (diskCacheDirty && input.cacheFilePath) {
+    try {
+      mkdirSync(dirname(input.cacheFilePath), { recursive: true });
+      const tmp = `${input.cacheFilePath}.tmp.${process.pid}.${randomUUID()}`;
+      writeFileSync(
+        tmp,
+        JSON.stringify({ format: "claim-gate3-replay-cache/v1", entries: diskCache }, null, 2) + "\n",
+        "utf8",
+      );
+      renameSync(tmp, input.cacheFilePath);
+    } catch {
+      // Non-fatal on read-only fixtures.
+    }
+  }
+
   const allProgramsVerified = programResults.length > 0 && programResults.every((p) => p.verified);
   return Object.freeze({
     passed: failureReasons.length === 0 && allProgramsVerified,
@@ -1585,6 +1794,7 @@ export interface RunClaimFourGateAcceptanceInput {
   readonly gate2Transport: ClaimGate2Transport;
   readonly gate3Replay: ClaimGate3ReplayFn;
   readonly rpcUrl?: string;
+  readonly cacheDir?: string;
   readonly traceCall?: ClaimTraceCallFn;
   readonly probeObservability?: ClaimExternalObservabilityProbeFn;
   readonly precomputedDependenciesByKey?: ReadonlyMap<
@@ -1596,6 +1806,7 @@ export interface RunClaimFourGateAcceptanceInput {
   >;
   readonly shareScaledTokens?: ReadonlySet<string>;
   readonly familySemanticDigest?: string;
+  readonly gate3CacheFilePath?: string;
   readonly rule43CacheFilePath?: string;
   /** Shared Parquet external-contract log & leaf-write facts passed from unified acceptance (optional). */
   readonly externalContractFacts?: ReadonlyMap<string, ExternalContractLogFact>;
@@ -1708,6 +1919,7 @@ export async function runClaimFourGateAcceptance(
     fromBlock: input.fromBlock,
     toBlock: input.toBlock,
     rpcUrl: input.rpcUrl,
+    ...(input.cacheDir ? { cacheDir: input.cacheDir } : {}),
     traceCall: input.traceCall,
     probeObservability: input.probeObservability,
     ...(input.externalContractFacts ? { externalContractFacts: input.externalContractFacts } : {}),
@@ -1732,6 +1944,8 @@ export async function runClaimFourGateAcceptance(
     programs: input.programs,
     replay: input.gate3Replay,
     shareScaledTokens: derivedShareScaled,
+    familySemanticDigest: input.familySemanticDigest,
+    cacheFilePath: input.gate3CacheFilePath,
   });
 
   // Keep touch rows strictly scoped to Gate-3-surviving instances before running Gate 4.

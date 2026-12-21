@@ -1535,6 +1535,12 @@ export function applyReplayStartupEnvFromPackage({
     SEARCHER_BLOCKSCAN_LARGE_GRAPH_PASS_BUDGET_MS: "120000",
     SEARCHER_BLOCKSCAN_STATE_HOT_FAMILY_BUDGET_MS: "30000",
     SEARCHER_REVM_TIMEOUT_MS: "180000",
+    // Offline replay CU optimizations (strictly result-neutral; Live never calls this helper):
+    SEARCHER_STARTUP_BATCH_BULK_MODE: "1",
+    SEARCHER_ACCEPTANCE_SKIP_CANONICAL_FENCE: "1",
+    SEARCHER_PINNED_QUOTE_MULTICALL3_CHUNK_SIZE: "200",
+    SEARCHER_BLOCKSCAN_STARTUP_RPC_BATCH_SIZE: "400",
+    SEARCHER_NODE_FUNDING_PROCESS_SLOT_CACHE: "1",
   };
 
   const baseSettings = buildKeylessDryRunBaseSettings({

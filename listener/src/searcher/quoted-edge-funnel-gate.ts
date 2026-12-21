@@ -16,7 +16,13 @@ import {
 import { postJsonRpc } from "../shared/state/state-backend.js";
 import { isPartialFillQuote } from "./blockscan-effective-mid.js";
 import { EthSimulateV1Simulator, type StartupPrefixExecutionResult } from "./simulator/eth-simulate-v1.js";
-import { createNodeFundingCache, NodeInputFunding } from "./simulator/node-input-funding.js";
+import {
+  batchCheckCodePresence,
+  batchMulticall3Aggregate3,
+  encodeMulticall3GetEthBalance,
+  MULTICALL3_ADDRESS as BATCH_MULTICALL3_ADDRESS,
+} from "./simulator/acceptance-batch-rpc.js";
+import { createNodeFundingCache, NodeInputFunding, type NodeFundingCache } from "./simulator/node-input-funding.js";
 import { compileStartupPrefix, startupPrefixReceipts, type StartupPrefixInput, type StartupPrefixLeg } from "./simulator/startup-prefix-program.js";
 import type { BlockScanObservedHeader } from "./blockscan-observed-header.js";
 import { hasPreparatoryFlashSeed, NATIVE_ETH_ENTRY_TOKEN, normalizeEffectiveEntryTokens } from "./effective-input-path-policy.js";
@@ -1151,6 +1157,7 @@ export async function createRpcOnChainClassifier(config: {
   readonly runHistoricalBackrun?: HistoricalBackrunProbeFn;
   readonly fundingAssets: any;
   readonly fundingTableSha256: string;
+  readonly fundingCache?: NodeFundingCache;
   readonly witnessSourceStore?: WitnessSourceStore;
   readonly openStageBProbeSession?: (
     source: CanonicalSource,
@@ -1178,7 +1185,7 @@ export async function createRpcOnChainClassifier(config: {
   );
   const rpcSem = createAdaptiveSemaphore(rpcLimit, rpcLimit, Math.min(6, rpcLimit));
   const simSem = createAdaptiveSemaphore(simLimit, simLimit, Math.min(4, simLimit));
-  const sharedFundingCache = createNodeFundingCache({ reuseBindingsAcrossBlocks: true });
+  const sharedFundingCache = config.fundingCache ?? createNodeFundingCache({ reuseBindingsAcrossBlocks: true });
   let memoizedWitnesses: ReadonlyMap<string, FunnelWitnessInfo> | undefined = config.upstreamWitnesses;
   let witnessLoadPromise: Promise<ReadonlyMap<string, FunnelWitnessInfo> | undefined> | undefined;
   const ensureUpstreamWitnesses = async (): Promise<ReadonlyMap<string, FunnelWitnessInfo> | undefined> => {
@@ -1300,7 +1307,26 @@ export async function createRpcOnChainClassifier(config: {
     );
   }
 
-  /** Batch read standard `ERC-20.balanceOf(account)` / native ETH balance (via Multicall3) for `(account, token)` pairs. */
+  const anchorBatchRpc = (method: string, params: readonly unknown[]): Promise<unknown> =>
+    rpcSem(() =>
+      withGentleRetry(async () => {
+        const resp = await postJsonRpc(
+          config.rpcUrl,
+          { jsonrpc: "2.0", id: 1, method, params },
+          AbortSignal.timeout(30_000),
+        );
+        const body = resp.body as any;
+        if (resp.statusCode === 429 || resp.statusCode >= 500 || isRpcThrottleError(body?.error)) {
+          throw Object.assign(new Error(`HTTP ${resp.statusCode}`), { statusCode: resp.statusCode });
+        }
+        if (resp.statusCode < 200 || resp.statusCode >= 300 || body?.error) {
+          throw new Error(`${method} failed: ${body?.error?.message ?? resp.statusCode}`);
+        }
+        return body.result;
+      }, rpcSem),
+    );
+
+  /** Batch read standard `ERC-20.balanceOf(account)` / native ETH balance (via Multicall3 aggregate3 eth_call: 26 CU per 250 pairs). */
   async function batchReadBalances(pairs: readonly { account: string; token: string }[]): Promise<Map<string, bigint | null>> {
     const out = new Map<string, bigint | null>();
     const unique: { key: string; account: string; token: string }[] = [];
@@ -1313,44 +1339,75 @@ export async function createRpcOnChainClassifier(config: {
         unique.push({ key: k, account: a, token: t });
       }
     }
+    if (unique.length === 0) return out;
 
-    const chunkSize = 75;
-    const chunks: Array<typeof unique> = [];
-    for (let i = 0; i < unique.length; i += chunkSize) {
-      chunks.push(unique.slice(i, i + chunkSize));
-    }
-    const chunkResults = await Promise.all(
-      chunks.map(async (slice) => {
-        const calls = slice.map((u) =>
-          u.token === ZERO_ADDRESS
-            ? {
-                from: ZERO_ADDRESS,
-                to: MULTICALL3_ADDRESS,
-                data: MULTICALL3_IFACE.encodeFunctionData("getEthBalance", [u.account]),
-                gas: "0x30d40",
-                gasPrice: "0x0",
-              }
-            : {
-                from: ZERO_ADDRESS,
-                to: u.token,
-                data: ERC20_IFACE.encodeFunctionData("balanceOf", [u.account]),
-                gas: "0x30d40",
-                gasPrice: "0x0",
-              },
-        );
-        const res = await simRawCalls(calls);
-        return { slice, res };
-      }),
-    );
     const failedNative: typeof unique = [];
-    for (const { slice, res } of chunkResults) {
-      for (let j = 0; j < slice.length; j++) {
-        const u = slice[j]!;
-        const r = res[j];
-        if (r?.status === "0x1" && typeof r.returnData === "string" && /^0x[0-9a-fA-F]{64}$/.test(r.returnData)) {
+    let usedMulticall = false;
+    try {
+      const mcCalls = unique.map((u) =>
+        u.token === ZERO_ADDRESS
+          ? { target: BATCH_MULTICALL3_ADDRESS, callData: encodeMulticall3GetEthBalance(u.account), allowFailure: true }
+          : { target: u.token, callData: ERC20_IFACE.encodeFunctionData("balanceOf", [u.account]), allowFailure: true },
+      );
+      const mcRes = await batchMulticall3Aggregate3({
+        rpc: anchorBatchRpc,
+        calls: mcCalls,
+        blockTag: { blockHash: config.source.hash, requireCanonical: true },
+        chunkSize: 250,
+        concurrency: Math.min(8, rpcLimit),
+      });
+      for (let j = 0; j < unique.length; j++) {
+        const u = unique[j]!;
+        const r = mcRes[j];
+        if (r?.success && typeof r.returnData === "string" && /^0x[0-9a-fA-F]{64}$/.test(r.returnData)) {
           out.set(u.key, BigInt(r.returnData));
         } else if (u.token === ZERO_ADDRESS) {
           failedNative.push(u);
+        }
+      }
+      usedMulticall = true;
+    } catch {
+      usedMulticall = false;
+    }
+
+    if (!usedMulticall) {
+      const chunkSize = 75;
+      const chunks: Array<typeof unique> = [];
+      for (let i = 0; i < unique.length; i += chunkSize) {
+        chunks.push(unique.slice(i, i + chunkSize));
+      }
+      const chunkResults = await Promise.all(
+        chunks.map(async (slice) => {
+          const calls = slice.map((u) =>
+            u.token === ZERO_ADDRESS
+              ? {
+                  from: ZERO_ADDRESS,
+                  to: MULTICALL3_ADDRESS,
+                  data: MULTICALL3_IFACE.encodeFunctionData("getEthBalance", [u.account]),
+                  gas: "0x30d40",
+                  gasPrice: "0x0",
+                }
+              : {
+                  from: ZERO_ADDRESS,
+                  to: u.token,
+                  data: ERC20_IFACE.encodeFunctionData("balanceOf", [u.account]),
+                  gas: "0x30d40",
+                  gasPrice: "0x0",
+                },
+          );
+          const res = await simRawCalls(calls);
+          return { slice, res };
+        }),
+      );
+      for (const { slice, res } of chunkResults) {
+        for (let j = 0; j < slice.length; j++) {
+          const u = slice[j]!;
+          const r = res[j];
+          if (r?.status === "0x1" && typeof r.returnData === "string" && /^0x[0-9a-fA-F]{64}$/.test(r.returnData)) {
+            out.set(u.key, BigInt(r.returnData));
+          } else if (u.token === ZERO_ADDRESS) {
+            failedNative.push(u);
+          }
         }
       }
     }
@@ -1507,17 +1564,41 @@ export async function createRpcOnChainClassifier(config: {
           standaloneBalancePairs.push({ account: e.poolAddress, token: e.tokenOut });
         }
       }
+      const checkStageAEmptyCodes = async (addrs: readonly string[]): Promise<Map<string, boolean>> => {
+        if (addrs.length === 0) return new Map();
+        try {
+          const presence = await batchCheckCodePresence({
+            rpc: anchorBatchRpc,
+            addresses: addrs,
+            blockTag: { blockHash: config.source.hash, requireCanonical: true },
+            chunkSize: 500,
+            concurrency: Math.min(8, rpcLimit),
+          });
+          for (const [addr, hasCode] of presence.entries()) {
+            if (!hasCode && !codeMemo.has(addr)) {
+              codeMemo.set(addr, Promise.resolve("0x"));
+            }
+          }
+          return presence;
+        } catch {
+          const codes = await batchReadCodes(addrs);
+          const fallback = new Map<string, boolean>();
+          for (const [addr, code] of codes.entries()) {
+            if (code !== null) fallback.set(addr, code !== "0x");
+          }
+          return fallback;
+        }
+      };
       config.progress?.(`Stage A: checking ${standaloneBalancePairs.length} pool tokenOut balances & ${uniqueTargetPools.size} pool codes...`);
-      const [poolBalances, poolCodeByAddr] = await Promise.all([
+      const [poolBalances, poolHasCodeByAddr] = await Promise.all([
         batchReadBalances(standaloneBalancePairs),
-        batchReadCodes([...uniqueTargetPools]),
+        checkStageAEmptyCodes([...uniqueTargetPools]),
       ]);
       const remainingTargets: OnChainTargetRequest[] = [];
       for (const req of targets) {
         const e = req.edge;
         const poolLower = e.poolAddress.toLowerCase();
-        const code = poolCodeByAddr.get(poolLower);
-        if (code === "0x") {
+        if (poolHasCodeByAddr.get(poolLower) === false) {
           outcomes.set(e.candidateInstanceKey, {
             kind: "exclude",
             reason: "pool-inactive-at-anchor",
@@ -1856,7 +1937,7 @@ export async function createRpcOnChainClassifier(config: {
         label = "BatchProbe",
       ): Promise<StartupPrefixExecutionResult[]> => {
         const allResults: StartupPrefixExecutionResult[] = new Array(items.length);
-        const chunkSize = 80;
+        const chunkSize = process.env.SEARCHER_STARTUP_BATCH_BULK_MODE === "1" ? 200 : 90;
         const tasks: Array<() => Promise<void>> = [];
         let settledCount = 0;
         const totalBatches = Math.ceil(items.length / chunkSize);
@@ -2395,6 +2476,15 @@ export async function createRpcOnChainClassifier(config: {
             readonly postHash?: string;
             readonly simPreWitness?: HistSimFn;
             readonly simPostWitness?: HistSimFn;
+            readonly simFusedPrePost?: (
+              preCalls: readonly Record<string, unknown>[],
+              postCalls: readonly Record<string, unknown>[],
+              stateOverrides?: Record<string, unknown>,
+            ) => Promise<{
+              readonly preRes: Array<{ status: string; returnData: string; logs?: any[] }>;
+              readonly txKOk: boolean;
+              readonly postRes: Array<{ status: string; returnData: string; logs?: any[] }>;
+            } | null>;
           };
           let intraPromise: Promise<IntraBlockCtx | null> | undefined;
           const loadIntraBlock = (): Promise<IntraBlockCtx | null> => {
@@ -2443,11 +2533,54 @@ export async function createRpcOnChainClassifier(config: {
                   const allRes = await simAtHistoricalPin(preHash, intraOverrides, [...slice, ...trailingCalls], stateOverrides);
                   return allRes.length >= slice.length ? allRes.slice(slice.length) : [];
                 };
+                const txKCall = prefixCalls[witnessIdx];
+                const txKFrom = typeof txKCall?.from === "string" ? txKCall.from.toLowerCase() : "";
+                const txKTo = typeof txKCall?.to === "string" ? txKCall.to.toLowerCase() : "";
+                const canFuseIntra =
+                  witnessIdx > 0 &&
+                  prefixCalls.length >= witnessIdx + 1 &&
+                  txKCall !== undefined &&
+                  txKFrom !== execId.executor &&
+                  txKFrom !== execId.transactionOrigin &&
+                  txKTo !== execId.executor &&
+                  txKTo !== execId.transactionOrigin;
+                const fusedIntraOverrides = canFuseIntra
+                  ? {
+                      ...buildPrefixReplayBlockOverrides({
+                        blockNumber: typeof fullBlk?.number === "string" ? fullBlk.number : topOverrides.number,
+                        blockTimestamp: typeof fullBlk?.timestamp === "string" ? fullBlk.timestamp : topOverrides.time,
+                        baseFeePerGasHex:
+                          typeof fullBlk?.baseFeePerGas === "string" ? fullBlk.baseFeePerGas : topOverrides.baseFeePerGas,
+                        blockGasLimitHex: `0x${blkGasLim.toString(16)}`,
+                        feeRecipient: typeof fullBlk?.miner === "string" ? fullBlk.miner : undefined,
+                        prevRandao: typeof fullBlk?.mixHash === "string" ? fullBlk.mixHash : undefined,
+                        prefixCalls,
+                        extraCallGas: 8n * PREFIX_REPLAY_DEFAULT_CALL_GAS,
+                      }),
+                    }
+                  : undefined;
+                const simFusedPrePost: IntraBlockCtx["simFusedPrePost"] =
+                  canFuseIntra && fusedIntraOverrides
+                    ? async (preCalls, postCalls, stateOverrides) => {
+                        const preSlice = prefixCalls.slice(0, witnessIdx);
+                        const combined = [...preSlice, ...preCalls, txKCall!, ...postCalls];
+                        const allRes = await simAtHistoricalPin(preHash, fusedIntraOverrides, combined, stateOverrides);
+                        if (allRes.length !== combined.length) return null;
+                        const preStart = preSlice.length;
+                        const txKPos = preStart + preCalls.length;
+                        return {
+                          preRes: allRes.slice(preStart, txKPos),
+                          txKOk: allRes[txKPos]?.status === "0x1",
+                          postRes: allRes.slice(txKPos + 1),
+                        };
+                      }
+                    : undefined;
                 return {
                   witnessIdx,
                   ...(typeof fullBlk?.hash === "string" ? { postHash: fullBlk.hash.toLowerCase() } : {}),
                   ...(witnessIdx > 0 && prefixCalls.length >= witnessIdx ? { simPreWitness: makePrefixSim(witnessIdx) } : {}),
                   ...(prefixCalls.length >= witnessIdx + 1 ? { simPostWitness: makePrefixSim(witnessIdx + 1) } : {}),
+                  ...(simFusedPrePost ? { simFusedPrePost } : {}),
                 };
               })();
             }
@@ -2546,6 +2679,7 @@ export async function createRpcOnChainClassifier(config: {
 
         // Lazy compact ERC-20 transferability check: ONLY invoked on residual edges whose BotVM also failed at B_hist!
         const fundedProbeHolderMemo = new Map<string, Promise<{ readonly holder: string; readonly overrides: Record<string, unknown> } | null>>();
+        const singleTransferMemo = new Map<string, Promise<string | null>>();
         let probeHolderSeq = 1;
         const checkSingleTransfer = async (
           side: "tokenOut" | "tokenIn",
@@ -2555,37 +2689,48 @@ export async function createRpcOnChainClassifier(config: {
           amt: bigint,
           extraOverrides?: Record<string, unknown>,
         ): Promise<string | null> => {
-          const res = await simRawCalls(
-            [
-              { from: ZERO_ADDRESS, to: token, data: ERC20_IFACE.encodeFunctionData("balanceOf", [toSink]), gas: "0x30d40", gasPrice: "0x0" },
-              { from: fromHolder, to: token, data: ERC20_IFACE.encodeFunctionData("transfer", [toSink, amt]), gas: "0x493e0", gasPrice: "0x0" },
-              { from: ZERO_ADDRESS, to: token, data: ERC20_IFACE.encodeFunctionData("balanceOf", [toSink]), gas: "0x30d40", gasPrice: "0x0" },
-            ],
-            {
-              ...(extraOverrides ?? {}),
-              [fromHolder]: {
-                ...(((extraOverrides ?? {})[fromHolder] as Record<string, unknown> | undefined) ?? {}),
-                balance: "0xde0b6b3a7640000",
-              },
-            },
-          );
-          const pre = res[0];
-          const xfer = res[1];
-          const post = res[2];
-          if (xfer?.status !== "0x1") return `${side} ERC20 transfer reverted`;
-          if (typeof xfer.returnData === "string" && xfer.returnData.length === 66 && BigInt(xfer.returnData) === 0n) {
-            return `${side} ERC20 transfer returned false`;
+          const memoKey = `${side}:${token}:${fromHolder}:${toSink}:${amt.toString()}:${extraOverrides ? Object.keys(extraOverrides).sort().join(",") : ""}`;
+          let p = singleTransferMemo.get(memoKey);
+          if (!p) {
+            p = (async () => {
+              const res = await simRawCalls(
+                [
+                  { from: ZERO_ADDRESS, to: token, data: ERC20_IFACE.encodeFunctionData("balanceOf", [toSink]), gas: "0x30d40", gasPrice: "0x0" },
+                  { from: fromHolder, to: token, data: ERC20_IFACE.encodeFunctionData("transfer", [toSink, amt]), gas: "0x493e0", gasPrice: "0x0" },
+                  { from: ZERO_ADDRESS, to: token, data: ERC20_IFACE.encodeFunctionData("balanceOf", [toSink]), gas: "0x30d40", gasPrice: "0x0" },
+                ],
+                {
+                  ...(extraOverrides ?? {}),
+                  [fromHolder]: {
+                    ...(((extraOverrides ?? {})[fromHolder] as Record<string, unknown> | undefined) ?? {}),
+                    balance: "0xde0b6b3a7640000",
+                  },
+                },
+              );
+              const pre = res[0];
+              const xfer = res[1];
+              const post = res[2];
+              if (xfer?.status !== "0x1") return `${side} ERC20 transfer reverted`;
+              if (typeof xfer.returnData === "string" && xfer.returnData.length === 66 && BigInt(xfer.returnData) === 0n) {
+                return `${side} ERC20 transfer returned false`;
+              }
+              if (
+                pre?.status === "0x1" &&
+                post?.status === "0x1" &&
+                /^0x[0-9a-fA-F]{64}$/.test(pre.returnData) &&
+                /^0x[0-9a-fA-F]{64}$/.test(post.returnData)
+              ) {
+                const delta = BigInt(post.returnData) - BigInt(pre.returnData);
+                if (delta < amt) return `${side} fee-on-transfer/tax (${delta}/${amt})`;
+              }
+              return null;
+            })();
+            singleTransferMemo.set(memoKey, p);
+            void p.catch(() => {
+              if (singleTransferMemo.get(memoKey) === p) singleTransferMemo.delete(memoKey);
+            });
           }
-          if (
-            pre?.status === "0x1" &&
-            post?.status === "0x1" &&
-            /^0x[0-9a-fA-F]{64}$/.test(pre.returnData) &&
-            /^0x[0-9a-fA-F]{64}$/.test(post.returnData)
-          ) {
-            const delta = BigInt(post.returnData) - BigInt(pre.returnData);
-            if (delta < amt) return `${side} fee-on-transfer/tax (${delta}/${amt})`;
-          }
-          return null;
+          return p;
         };
 
         const checkEdgeTokenTransferIssue = async (e: FunnelEdgeInput): Promise<string | null> => {
@@ -2956,12 +3101,110 @@ export async function createRpcOnChainClassifier(config: {
                   };
 
                   // Universal BotVM proof at historical witness state:
-                  // 1) Fast 0-prefix top-of-block B_hist -> 2) Exact pre-witness tx_0..tx_{k-1} -> 3) Intra-block post-witness tx_0..tx_k
+                  // 1) Fast 0-prefix top-of-block B_hist -> 2) Exact pre-witness tx_0..tx_{k-1} + post-witness tx_0..tx_k
+                  //    (fused into ONE 40-CU eth_simulateV1 when direct funding succeeds and all pre-witness attempts revert!)
                   const topStateKey = env.preHash.toLowerCase();
                   let proved = await tryBotVmAtSim(env.simTopOfBlock, topStateKey, "top-of-block");
                   const intra = proved ? null : await env.loadIntraBlock();
                   const preSimBalanceReader = intra?.simPreWitness ? makeSimBalanceReader(intra.simPreWitness) : undefined;
-                  if (!proved && intra?.simPreWitness) {
+                  let fusedClearedBoth = false;
+                  if (!proved && intra?.simFusedPrePost && work.targetPrograms.length > 0) {
+                    const preAttempts: Array<{ readonly testInAmt: bigint; readonly prog: string; readonly callHex: string }> = [];
+                    const postAttempts: Array<{ readonly testInAmt: bigint; readonly prog: string; readonly callHex: string }> = [];
+                    for (const testInAmt of testHistAmounts) {
+                      for (const prog of work.targetPrograms) {
+                        const fhPre = keccak256(
+                          toUtf8Bytes(`funnel-univ:${id}:${witness.txHash}:intra-pre-witness(txIndex=${intra.witnessIdx}):${testInAmt}`),
+                        );
+                        const rtPre = new RuntimeAmountProgram().run(withRuntimeHopContext(0, fhPre, prog), 0, 1);
+                        preAttempts.push({ testInAmt, prog, callHex: buildExecuteCalldata(runtimeProgramScript(rtPre.bytes(), testInAmt)) });
+                        const fhPost = keccak256(
+                          toUtf8Bytes(`funnel-univ:${id}:${witness.txHash}:intra-post-witness(txIndex=${intra.witnessIdx}):${testInAmt}`),
+                        );
+                        const rtPost = new RuntimeAmountProgram().run(withRuntimeHopContext(0, fhPost, prog), 0, 1);
+                        postAttempts.push({ testInAmt, prog, callHex: buildExecuteCalldata(runtimeProgramScript(rtPost.bytes(), testInAmt)) });
+                      }
+                    }
+                    const totalIn = preAttempts.reduce((s, a) => s + a.testInAmt, 0n);
+                    const directFund = await prepareBotVmFundingAtPin(env.preHash, totalIn, topStateKey);
+                    if (directFund !== null && directFund.prependCalls.length === 0) {
+                      const pack = (subset: typeof preAttempts) => {
+                        const calls: Record<string, unknown>[] = [];
+                        const offsets: number[] = [];
+                        for (const att of subset) {
+                          offsets.push(calls.length);
+                          calls.push(
+                            { from: execId.transactionOrigin, to: balTarget, data: balData, gas: "0x30d40", gasPrice: "0x0" },
+                            { from: execId.transactionOrigin, to: execId.executor, data: att.callHex, gas: "0x1c9c380", gasPrice: "0x0" },
+                            { from: execId.transactionOrigin, to: balTarget, data: balData, gas: "0x30d40", gasPrice: "0x0" },
+                          );
+                        }
+                        return { calls, offsets };
+                      };
+                      const packedPre = pack(preAttempts);
+                      const packedPost = pack(postAttempts);
+                      const fused = await intra
+                        .simFusedPrePost(packedPre.calls, packedPost.calls, {
+                          ...directFund.overrides,
+                          [execId.transactionOrigin]: { balance: "0x21e19e0c9bab2400000" },
+                          [execId.executor]: {
+                            ...((directFund.overrides[execId.executor] as Record<string, unknown> | undefined) ?? {}),
+                            balance: isNatIn ? toBeHex(totalIn) : "0x0",
+                            code: executorRuntimeCode.code,
+                          },
+                        })
+                        .catch(() => null);
+                      if (fused) {
+                        let anyPreNonRevert = false;
+                        for (let ai = 0; ai < preAttempts.length; ai++) {
+                          const off = packedPre.offsets[ai]!;
+                          const cPre = fused.preRes[off];
+                          const cBot = fused.preRes[off + 1];
+                          const cPost = fused.preRes[off + 2];
+                          if (cBot?.status === "0x1") anyPreNonRevert = true;
+                          if (cPre?.status === "0x1" && cBot?.status === "0x1" && cPost?.status === "0x1") {
+                            if (BigInt(cPost.returnData) - BigInt(cPre.returnData) > 0n) {
+                              await recordProvedBotVm(
+                                preAttempts[ai]!.prog,
+                                preAttempts[ai]!.testInAmt,
+                                `intra-pre-witness(txIndex=${intra.witnessIdx})`,
+                              );
+                              proved = true;
+                              fusedClearedBoth = true;
+                              break;
+                            }
+                          }
+                        }
+                        // Only inspect fused postRes when EVERY pre-witness BotVM call reverted (zero state footprint before tx_k)
+                        // AND tx_k succeeded — 100% bit-for-bit identical to separate simPostWitness!
+                        if (!proved && !anyPreNonRevert && fused.txKOk) {
+                          let anyPostZeroOutClean = false;
+                          for (let ai = 0; ai < postAttempts.length; ai++) {
+                            const off = packedPost.offsets[ai]!;
+                            const cPre = fused.postRes[off];
+                            const cBot = fused.postRes[off + 1];
+                            const cPost = fused.postRes[off + 2];
+                            if (cPre?.status === "0x1" && cBot?.status === "0x1" && cPost?.status === "0x1") {
+                              if (BigInt(cPost.returnData) - BigInt(cPre.returnData) > 0n) {
+                                await recordProvedBotVm(
+                                  postAttempts[ai]!.prog,
+                                  postAttempts[ai]!.testInAmt,
+                                  `intra-post-witness(txIndex=${intra.witnessIdx})`,
+                                );
+                                proved = true;
+                                break;
+                              }
+                              anyPostZeroOutClean = true;
+                            }
+                          }
+                          if (proved || !anyPostZeroOutClean) {
+                            fusedClearedBoth = true;
+                          }
+                        }
+                      }
+                    }
+                  }
+                  if (!proved && !fusedClearedBoth && intra?.simPreWitness) {
                     proved = await tryBotVmAtSim(
                       intra.simPreWitness,
                       `${topStateKey}:pre:${intra.witnessIdx}`,
@@ -2969,7 +3212,7 @@ export async function createRpcOnChainClassifier(config: {
                       preSimBalanceReader,
                     );
                   }
-                  if (!proved && intra?.simPostWitness) {
+                  if (!proved && !fusedClearedBoth && intra?.simPostWitness) {
                     proved = await tryBotVmAtSim(
                       intra.simPostWitness,
                       `${topStateKey}:post:${intra.witnessIdx}`,

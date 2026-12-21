@@ -1,9 +1,17 @@
 import { classifyRpcError, isRethEvmHaltError } from "../shared/rpc/execution-error-classifier.js";
+import { prepareGzipJsonRpcFetchInit } from "../shared/rpc/gzip-json-rpc-provider.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AbiCoder, FunctionFragment, Interface } from "ethers";
 import { ADDR } from "../shared/constants/addresses.js";
+import {
+  ACCEPTANCE_BATCH_HARNESS_ADDRESS,
+  batchMulticall3Aggregate3,
+  isEmbeddableBatchTraceCallbackStub,
+  runRevertIsolatedBatchTrace,
+  type BatchTraceItem,
+} from "./simulator/acceptance-batch-rpc.js";
 import type { SqlPriceEdge } from "./sql-edge-price-index.js";
 import { touchedPoolKey } from "./pool-leg-refresh.js";
 import type { SqlExtraPoolTouch } from "./strict-production-runtime-session.js";
@@ -822,10 +830,14 @@ function createPinnedOfflineTouchRpcClient(input: {
       await reserveDispatchSlot();
       let retryAfterHeaderMs: number | null = null;
       try {
+        const prepared = prepareGzipJsonRpcFetchInit(
+          input.rpcUrl,
+          JSON.stringify({ jsonrpc: "2.0", id: rpcCounter++, method, params }),
+        );
         const res = await fetch(input.rpcUrl, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ jsonrpc: "2.0", id: rpcCounter++, method, params }),
+          headers: prepared.headers,
+          body: prepared.body,
           signal: AbortSignal.timeout(timeoutMs),
         });
         if (!res.ok) {
@@ -922,6 +934,10 @@ export async function resolveVerifiedOfflineOracleTouchFacts(input: {
   if (oracleEdges.length === 0) return new Map();
 
   const engineFingerprint = computeTouchedEngineFingerprint();
+  const declHashBySelector = new Map<string, string>();
+  for (const [sel, decl] of declarationsBySelector.entries()) {
+    declHashBySelector.set(sel, createHash("sha256").update(JSON.stringify(decl)).digest("hex"));
+  }
   const cacheFingerprint = createHash("sha256")
     .update(
       JSON.stringify({
@@ -935,15 +951,20 @@ export async function resolveVerifiedOfflineOracleTouchFacts(input: {
     )
     .digest("hex");
   const cachePath = join(input.cacheDir, "verified-oracle-touch-facts.json");
+  const cachedByEdge = new Map<string, { readonly declHash: string; readonly targets: readonly string[] }>();
   if (existsSync(cachePath)) {
     try {
       const parsed = JSON.parse(readFileSync(cachePath, "utf8")) as {
         format?: string;
+        engineFingerprint?: string;
+        anchorBlock?: number;
+        anchorBlockHash?: string;
         fingerprint?: string;
         targetsByEdge?: Record<string, string[]>;
+        byEdge?: Record<string, { declHash?: string; targets?: string[] }>;
       };
       if (
-        parsed.format === "verified-oracle-touch-facts/v2" &&
+        (parsed.format === "verified-oracle-touch-facts/v2" || parsed.format === "verified-oracle-touch-facts/v3") &&
         parsed.fingerprint === cacheFingerprint &&
         parsed.targetsByEdge &&
         typeof parsed.targetsByEdge === "object"
@@ -956,48 +977,242 @@ export async function resolveVerifiedOfflineOracleTouchFacts(input: {
         }
         return restored;
       }
+      if (
+        parsed.format === "verified-oracle-touch-facts/v3" &&
+        parsed.engineFingerprint === engineFingerprint &&
+        parsed.anchorBlock === input.anchorBlock &&
+        parsed.anchorBlockHash?.toLowerCase() === input.anchorBlockHash.toLowerCase() &&
+        parsed.byEdge &&
+        typeof parsed.byEdge === "object"
+      ) {
+        for (const [ek, entry] of Object.entries(parsed.byEdge)) {
+          if (entry && typeof entry.declHash === "string" && Array.isArray(entry.targets)) {
+            cachedByEdge.set(ek, {
+              declHash: entry.declHash,
+              targets: entry.targets.map((a) => String(a).toLowerCase()),
+            });
+          }
+        }
+      }
     } catch {
       // Recompute cleanly on corrupt cache.
     }
   }
 
-  const blockTag = input.anchorBlockHash;
-  const effectiveConcurrency = Math.max(1, Math.min(16, input.concurrency ?? 6));
-  const { rpcSingle } = createPinnedOfflineTouchRpcClient({
-    rpcUrl: input.rpcUrl,
-    maxRpcAttempts: input.maxRpcAttempts ?? 8,
-    retryBaseDelayMs: input.retryBaseDelayMs ?? 400,
-  });
+  const out = new Map<string, ReadonlySet<string>>();
+  const uncachedEdges: typeof oracleEdges = [];
+  for (const edge of oracleEdges) {
+    const expectedDeclHash = declHashBySelector.get(edge.selector.toLowerCase());
+    const hit = cachedByEdge.get(edge.candidateInstanceKey);
+    if (hit && expectedDeclHash && hit.declHash === expectedDeclHash) {
+      if (hit.targets.length > 0) out.set(edge.candidateInstanceKey, new Set(hit.targets));
+    } else {
+      uncachedEdges.push(edge);
+    }
+  }
 
-  const resolvedTouches = await resolveSqlOracleTouchDependencies({
-    edges: oracleEdges,
-    declarationsBySelector,
-    concurrency: effectiveConcurrency,
-    call: async (to, data) => {
-      const out = await rpcSingle("eth_call", [{ to, data }, blockTag]);
-      return typeof out === "string" ? out : "0x";
-    },
-    traceCall: async (to, data, from) => {
-      return rpcSingle("debug_traceCall", [
-        { ...(from ? { from } : {}), to, data },
-        blockTag,
-        { tracer: "callTracer" },
-      ]);
-    },
-  });
+  if (uncachedEdges.length > 0) {
+    const blockTag = input.anchorBlockHash;
+    const effectiveConcurrency = Math.max(1, Math.min(32, input.concurrency ?? 16));
+    const { rpcSingle } = createPinnedOfflineTouchRpcClient({
+      rpcUrl: input.rpcUrl,
+      maxRpcAttempts: input.maxRpcAttempts ?? 8,
+      retryBaseDelayMs: input.retryBaseDelayMs ?? 400,
+    });
+
+    // Deduplicate identical (to, data) eth_call reads and micro-coalesce via Multicall3.aggregate3 (26 CU per 100 calls).
+    const callMemo = new Map<string, Promise<string>>();
+    type PendingCall = { to: string; data: string; resolve: (v: string) => void; reject: (e: unknown) => void };
+    let pendingCalls: PendingCall[] = [];
+    let callFlushScheduled = false;
+    const flushPendingCalls = () => {
+      callFlushScheduled = false;
+      const batch = pendingCalls;
+      pendingCalls = [];
+      if (batch.length === 0) return;
+      if (batch.length === 1) {
+        const one = batch[0]!;
+        void rpcSingle("eth_call", [{ to: one.to, data: one.data }, blockTag]).then(
+          (r) => one.resolve(typeof r === "string" ? r : "0x"),
+          (e) => one.reject(e),
+        );
+        return;
+      }
+      void (async () => {
+        try {
+          const mcRes = await batchMulticall3Aggregate3({
+            rpc: (m, p) => rpcSingle(m, [...p]),
+            calls: batch.map((b) => ({ target: b.to, callData: b.data, allowFailure: true })),
+            blockTag,
+            chunkSize: 100,
+            concurrency: 4,
+          });
+          for (let i = 0; i < batch.length; i++) {
+            const r = mcRes[i]!;
+            if (r.success) {
+              batch[i]!.resolve(r.returnData);
+            } else {
+              const revErr = new Error("execution reverted") as Error & { evmRevert?: boolean; rpcCode?: number };
+              revErr.evmRevert = true;
+              revErr.rpcCode = 3;
+              batch[i]!.reject(revErr);
+            }
+          }
+        } catch {
+          await Promise.all(
+            batch.map(async (b) => {
+              try {
+                const r = await rpcSingle("eth_call", [{ to: b.to, data: b.data }, blockTag]);
+                b.resolve(typeof r === "string" ? r : "0x");
+              } catch (e) {
+                b.reject(e);
+              }
+            }),
+          );
+        }
+      })();
+    };
+
+    // Deduplicate identical (from, to, data) debug_traceCall probes and micro-coalesce via revert-isolated BatchTrace.
+    const traceMemo = new Map<string, Promise<unknown>>();
+    type PendingTrace = { to: string; data: string; from?: string; resolve: (v: unknown) => void; reject: (e: unknown) => void };
+    let pendingTraces: PendingTrace[] = [];
+    let traceFlushScheduled = false;
+    const runStandaloneTrace = (t: PendingTrace) =>
+      rpcSingle("debug_traceCall", [{ ...(t.from ? { from: t.from } : {}), to: t.to, data: t.data }, blockTag, { tracer: "callTracer" }]);
+    const flushPendingTraces = () => {
+      traceFlushScheduled = false;
+      const batch = pendingTraces;
+      pendingTraces = [];
+      if (batch.length === 0) return;
+      const byFrom = new Map<string, PendingTrace[]>();
+      const standalone: PendingTrace[] = [];
+      for (const item of batch) {
+        const effFrom = item.from ? item.from.toLowerCase() : ACCEPTANCE_BATCH_HARNESS_ADDRESS;
+        if (isEvmPrecompileAddress(effFrom)) {
+          standalone.push(item);
+        } else {
+          const arr = byFrom.get(effFrom) ?? [];
+          arr.push(item);
+          byFrom.set(effFrom, arr);
+        }
+      }
+      for (const item of standalone) {
+        void runStandaloneTrace(item).then(item.resolve, item.reject);
+      }
+      for (const [effFrom, group] of byFrom.entries()) {
+        if (group.length === 1) {
+          const one = group[0]!;
+          void runStandaloneTrace(one).then(one.resolve, one.reject);
+          continue;
+        }
+        const CHUNK = 16;
+        for (let start = 0; start < group.length; start += CHUNK) {
+          const slice = group.slice(start, start + CHUNK);
+          void (async () => {
+            try {
+              const trees = await runRevertIsolatedBatchTrace({
+                rpc: (m, p) => rpcSingle(m, [...p]),
+                blockTag,
+                from: effFrom,
+                items: slice.map((s) => ({ to: s.to, data: s.data, gasCap: 1_500_000n })),
+              });
+              await Promise.all(
+                slice.map(async (s, i) => {
+                  const tree = trees[i];
+                  if (tree) {
+                    s.resolve(tree);
+                    return;
+                  }
+                  try {
+                    s.resolve(await runStandaloneTrace(s));
+                  } catch (e) {
+                    s.reject(e);
+                  }
+                }),
+              );
+            } catch {
+              await Promise.all(
+                slice.map(async (s) => {
+                  try {
+                    s.resolve(await runStandaloneTrace(s));
+                  } catch (e) {
+                    s.reject(e);
+                  }
+                }),
+              );
+            }
+          })();
+        }
+      }
+    };
+
+    const resolvedTouches = await resolveSqlOracleTouchDependencies({
+      edges: uncachedEdges,
+      declarationsBySelector,
+      concurrency: effectiveConcurrency,
+      call: (to, data) => {
+        const k = `${to.toLowerCase()}:${data.toLowerCase()}`;
+        let p = callMemo.get(k);
+        if (!p) {
+          p = new Promise<string>((resolve, reject) => {
+            pendingCalls.push({ to: to.toLowerCase(), data: data.toLowerCase(), resolve, reject });
+            if (pendingCalls.length >= 100) {
+              flushPendingCalls();
+            } else if (!callFlushScheduled) {
+              callFlushScheduled = true;
+              setTimeout(flushPendingCalls, 10);
+            }
+          });
+          callMemo.set(k, p);
+          void p.catch(() => {
+            if (callMemo.get(k) === p) callMemo.delete(k);
+          });
+        }
+        return p;
+      },
+      traceCall: (to, data, from) => {
+        const k = `${(from ?? "").toLowerCase()}:${to.toLowerCase()}:${data.toLowerCase()}`;
+        let p = traceMemo.get(k);
+        if (!p) {
+          p = new Promise<unknown>((resolve, reject) => {
+            pendingTraces.push({ to: to.toLowerCase(), data: data.toLowerCase(), ...(from ? { from: from.toLowerCase() } : {}), resolve, reject });
+            if (pendingTraces.length >= 16) {
+              flushPendingTraces();
+            } else if (!traceFlushScheduled) {
+              traceFlushScheduled = true;
+              setTimeout(flushPendingTraces, 10);
+            }
+          });
+          traceMemo.set(k, p);
+          void p.catch(() => {
+            if (traceMemo.get(k) === p) traceMemo.delete(k);
+          });
+        }
+        return p;
+      },
+    });
+
+    for (const edge of uncachedEdges) {
+      const touches = resolvedTouches.get(edge.candidateInstanceKey) ?? [];
+      const set = new Set<string>();
+      for (const t of touches) {
+        if (t.poolAddress) set.add(t.poolAddress.toLowerCase());
+      }
+      const sorted = [...set].sort();
+      const declHash = declHashBySelector.get(edge.selector.toLowerCase()) ?? "";
+      cachedByEdge.set(edge.candidateInstanceKey, { declHash, targets: sorted });
+      if (sorted.length > 0) out.set(edge.candidateInstanceKey, new Set(sorted));
+    }
+  }
 
   const targetsByEdgeObj: Record<string, string[]> = {};
-  const out = new Map<string, ReadonlySet<string>>();
-  for (const [edgeKey, touches] of resolvedTouches.entries()) {
-    const set = new Set<string>();
-    for (const t of touches) {
-      if (t.poolAddress) set.add(t.poolAddress.toLowerCase());
-    }
-    if (set.size > 0) {
-      const sorted = [...set].sort();
-      targetsByEdgeObj[edgeKey] = sorted;
-      out.set(edgeKey, new Set(sorted));
-    }
+  for (const [ek, set] of [...out.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    targetsByEdgeObj[ek] = [...set].sort();
+  }
+  const byEdgeObj: Record<string, { declHash: string; targets: readonly string[] }> = {};
+  for (const [ek, entry] of [...cachedByEdge.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    byEdgeObj[ek] = { declHash: entry.declHash, targets: entry.targets };
   }
 
   try {
@@ -1007,12 +1222,13 @@ export async function resolveVerifiedOfflineOracleTouchFacts(input: {
       tmp,
       JSON.stringify(
         {
-          format: "verified-oracle-touch-facts/v2",
+          format: "verified-oracle-touch-facts/v3",
           engineFingerprint,
           anchorBlock: input.anchorBlock,
           anchorBlockHash: input.anchorBlockHash.toLowerCase(),
           fingerprint: cacheFingerprint,
           targetsByEdge: targetsByEdgeObj,
+          byEdge: byEdgeObj,
         },
         null,
         2,
@@ -1516,15 +1732,33 @@ export async function resolveVerifiedOfflineTraceProbeCalls(input: {
     .digest("hex");
 
   const cachePath = join(input.cacheDir, "verified-trace-probe-facts.json");
+  const normalizeCalls = (calls: readonly TraceProbeExternalCall[]): readonly TraceProbeExternalCall[] =>
+    Object.freeze(
+      calls.map((c) =>
+        Object.freeze({
+          target: String(c.target).toLowerCase(),
+          kind: c.kind === "staticcall" ? "staticcall" : "call",
+          sel: String(c.sel).toLowerCase(),
+          inputHead: String(c.inputHead).toLowerCase(),
+          sender: String(c.sender).toLowerCase(),
+          fromProbe: true as const,
+        }),
+      ),
+    );
+  const cachedByGroupKey = new Map<string, readonly TraceProbeExternalCall[]>();
   if (existsSync(cachePath)) {
     try {
       const parsed = JSON.parse(readFileSync(cachePath, "utf8")) as {
         format?: string;
+        engineFingerprint?: string;
+        anchorBlock?: number;
+        anchorBlockHash?: string;
         fingerprint?: string;
         callsByEdge?: Record<string, TraceProbeExternalCall[]>;
+        byGroup?: Record<string, TraceProbeExternalCall[]>;
       };
       if (
-        parsed.format === "verified-trace-probe-facts/v1" &&
+        (parsed.format === "verified-trace-probe-facts/v1" || parsed.format === "verified-trace-probe-facts/v2") &&
         parsed.fingerprint === cacheFingerprint &&
         parsed.callsByEdge &&
         typeof parsed.callsByEdge === "object"
@@ -1532,21 +1766,7 @@ export async function resolveVerifiedOfflineTraceProbeCalls(input: {
         const restored = new Map<string, readonly TraceProbeExternalCall[]>();
         for (const [ek, calls] of Object.entries(parsed.callsByEdge)) {
           if (Array.isArray(calls) && calls.length > 0) {
-            restored.set(
-              ek,
-              Object.freeze(
-                calls.map((c) =>
-                  Object.freeze({
-                    target: String(c.target).toLowerCase(),
-                    kind: c.kind === "staticcall" ? "staticcall" : "call",
-                    sel: String(c.sel).toLowerCase(),
-                    inputHead: String(c.inputHead).toLowerCase(),
-                    sender: String(c.sender).toLowerCase(),
-                    fromProbe: true as const,
-                  }),
-                ),
-              ),
-            );
+            restored.set(ek, normalizeCalls(calls));
           }
         }
         input.log?.(
@@ -1559,9 +1779,48 @@ export async function resolveVerifiedOfflineTraceProbeCalls(input: {
           fromCache: true,
         };
       }
+      if (
+        parsed.format === "verified-trace-probe-facts/v2" &&
+        parsed.engineFingerprint === engineFingerprint &&
+        parsed.anchorBlock === input.anchorBlock &&
+        parsed.anchorBlockHash?.toLowerCase() === input.anchorBlockHash.toLowerCase() &&
+        parsed.byGroup &&
+        typeof parsed.byGroup === "object"
+      ) {
+        for (const [gk, calls] of Object.entries(parsed.byGroup)) {
+          if (Array.isArray(calls)) {
+            cachedByGroupKey.set(gk, normalizeCalls(calls));
+          }
+        }
+      }
     } catch {
       // Recompute cleanly on corrupt cache.
     }
+  }
+
+  const uncachedGroups = plan.groups.filter((g) => !cachedByGroupKey.has(g.groupKey));
+  if (uncachedGroups.length === 0) {
+    const restored = new Map<string, TraceProbeExternalCall[]>();
+    for (const g of plan.groups) {
+      const calls = cachedByGroupKey.get(g.groupKey) ?? [];
+      if (calls.length === 0) continue;
+      for (const eid of g.edgeIds) {
+        const arr = restored.get(eid) ?? [];
+        arr.push(...calls);
+        restored.set(eid, arr);
+      }
+    }
+    const frozenOut = new Map<string, readonly TraceProbeExternalCall[]>();
+    for (const [ek, arr] of restored.entries()) frozenOut.set(ek, Object.freeze(arr));
+    input.log?.(
+      `[trace-probes] Loaded incremental per-group verified cache (${plan.groups.length}/${plan.groups.length} groups, 0 RPCs) from ${cachePath}`,
+    );
+    return {
+      tracedCallsByEdge: frozenOut,
+      unverifiedEdgeKeys: new Set(),
+      matchedEdgeCount: plan.matchedEdgeKeys.size,
+      fromCache: true,
+    };
   }
 
   const rpcUrl = input.rpcUrl?.trim() ?? "";
@@ -1584,49 +1843,317 @@ export async function resolveVerifiedOfflineTraceProbeCalls(input: {
     rpcUrl,
     maxRpcAttempts: input.maxRpcAttempts ?? (isLoopbackRpc ? 4 : 10),
     retryBaseDelayMs: input.retryBaseDelayMs ?? (isLoopbackRpc ? 120 : 400),
-    initialSpacingMs: isLoopbackRpc ? 0 : 180,
+    initialSpacingMs: isLoopbackRpc ? 0 : 120,
     maxSpacingMs: isLoopbackRpc ? 0 : 900,
     errorLabel: "trace probe RPC",
   });
 
-  if (plan.groups.length >= 50) {
+  if (uncachedGroups.length >= 20) {
     input.log?.(
-      `[trace-probes] Probing ${plan.groups.length} group(s) across ${plan.matchedEdgeKeys.size} edge(s) (concurrency=${effectiveConcurrency})...`,
+      `[trace-probes] Probing ${uncachedGroups.length} uncached group(s) (${plan.groups.length - uncachedGroups.length} cached) across ${plan.matchedEdgeKeys.size} edge(s) via revert-isolated BatchTrace (concurrency=${effectiveConcurrency})...`,
     );
   }
-  let completedGroups = 0;
+
+  const standaloneTraceCall = (
+    to: string,
+    data: string,
+    from?: string,
+    opts?: { readonly gas?: string; readonly stateOverrides?: Record<string, unknown> },
+  ) => {
+    const txObj: Record<string, unknown> = { to, data };
+    if (from) txObj.from = from;
+    if (opts?.gas) txObj.gas = opts.gas;
+    const tracerCfg: Record<string, unknown> = { tracer: "callTracer" };
+    if (opts?.stateOverrides) tracerCfg.stateOverrides = opts.stateOverrides;
+    return rpcSingle("debug_traceCall", [txObj, blockTag, tracerCfg]);
+  };
+
+  // Pre-execute homogeneous batchable groups via revert-isolated BatchTrace (up to 16 calls per 40-CU debug_traceCall!).
+  // Any item returning null (gas cap / cross-item stateOverride collision / batch error) falls back cleanly to standalone.
+  const preTracedResults = new Map<string, unknown>();
+  const traceItemKey = (groupKey: string, callIdx: number) => `${groupKey}:${callIdx}`;
+  type BatchEntry = {
+    readonly groupKey: string;
+    readonly callIdx: number;
+    readonly item: BatchTraceItem;
+    readonly from: string;
+    readonly callbackStubCode?: string;
+  };
+  const batchBuckets = new Map<string, BatchEntry[]>();
+  for (const g of uncachedGroups) {
+    if (!g.from || g.stopOnFirstHit || isEvmPrecompileAddress(g.from)) continue;
+    const fromLow = g.from.toLowerCase();
+    const fromOv = g.stateOverrides?.[fromLow];
+    if (fromOv && Object.keys(fromOv).some((k) => k !== "code")) continue;
+    const callbackStubCode = typeof fromOv?.code === "string" ? fromOv.code.toLowerCase() : undefined;
+    if (!isEmbeddableBatchTraceCallbackStub(callbackStubCode)) continue;
+    const gasCap = g.gas && /^0x[0-9a-f]+$/i.test(g.gas) ? BigInt(g.gas) : 2_000_000n;
+    const nonFromOverrides: Record<string, Record<string, unknown>> = {};
+    if (g.stateOverrides) {
+      for (const [addr, ov] of Object.entries(g.stateOverrides)) {
+        if (addr.toLowerCase() !== fromLow) nonFromOverrides[addr.toLowerCase()] = { ...ov };
+      }
+    }
+    const bucketKey = `${fromLow}|${callbackStubCode ?? ""}`;
+    let bucket = batchBuckets.get(bucketKey);
+    if (!bucket) {
+      bucket = [];
+      batchBuckets.set(bucketKey, bucket);
+    }
+    for (let cIdx = 0; cIdx < g.encodedCalls.length; cIdx++) {
+      bucket.push({
+        groupKey: g.groupKey,
+        callIdx: cIdx,
+        from: fromLow,
+        ...(callbackStubCode ? { callbackStubCode } : {}),
+        item: {
+          to: g.to,
+          data: g.encodedCalls[cIdx]!,
+          gasCap,
+          ...(Object.keys(nonFromOverrides).length > 0 ? { stateOverrides: nonFromOverrides } : {}),
+        },
+      });
+    }
+  }
+
+  const batchJobs: Array<{ from: string; callbackStubCode?: string; entries: BatchEntry[] }> = [];
+  for (const entries of batchBuckets.values()) {
+    if (entries.length < 3) continue;
+    let current: BatchEntry[] = [];
+    let currentGasSum = 500_000n;
+    let currentOvMap = new Map<string, string>();
+    const flushCurrent = () => {
+      if (current.length >= 2) {
+        batchJobs.push({
+          from: current[0]!.from,
+          ...(current[0]!.callbackStubCode ? { callbackStubCode: current[0]!.callbackStubCode } : {}),
+          entries: current,
+        });
+      }
+      current = [];
+      currentGasSum = 500_000n;
+      currentOvMap = new Map<string, string>();
+    };
+    for (const entry of entries) {
+      let conflict = false;
+      if (entry.item.stateOverrides) {
+        for (const [addr, patch] of Object.entries(entry.item.stateOverrides)) {
+          const serialized = JSON.stringify(patch);
+          const existing = currentOvMap.get(addr);
+          if (existing !== undefined && existing !== serialized) {
+            conflict = true;
+            break;
+          }
+        }
+      }
+      const entryGas = entry.item.gasCap + 150_000n;
+      if (conflict || current.length >= 28 || (current.length > 0 && currentGasSum + entryGas > 34_000_000n)) {
+        flushCurrent();
+      }
+      current.push(entry);
+      currentGasSum += entryGas;
+      if (entry.item.stateOverrides) {
+        for (const [addr, patch] of Object.entries(entry.item.stateOverrides)) {
+          currentOvMap.set(addr, JSON.stringify(patch));
+        }
+      }
+    }
+    flushCurrent();
+  }
+
+  if (batchJobs.length > 0) {
+    let jobCursor = 0;
+    let batchesDone = 0;
+    let batchHits = 0;
+    const batchWorkers = Array.from({ length: Math.min(effectiveConcurrency, batchJobs.length) }, async () => {
+      for (;;) {
+        const jIdx = jobCursor++;
+        if (jIdx >= batchJobs.length) return;
+        const job = batchJobs[jIdx]!;
+        try {
+          const trees = await runRevertIsolatedBatchTrace({
+            rpc: (m, p) => rpcSingle(m, [...p]),
+            blockTag,
+            from: job.from,
+            ...(job.callbackStubCode ? { callbackStubCode: job.callbackStubCode } : {}),
+            items: job.entries.map((e) => e.item),
+          });
+          for (let i = 0; i < job.entries.length; i++) {
+            const tree = trees[i];
+            if (tree) {
+              preTracedResults.set(traceItemKey(job.entries[i]!.groupKey, job.entries[i]!.callIdx), tree);
+              batchHits++;
+            }
+          }
+        } catch {
+          // Any batch-level failure falls back cleanly to standalone resolution & fail-closed infra tracking below.
+        }
+        batchesDone++;
+        if (batchJobs.length >= 20 && (batchesDone % 50 === 0 || batchesDone === batchJobs.length)) {
+          input.log?.(
+            `[trace-probes] batch-progress=${batchesDone}/${batchJobs.length} hits=${batchHits} spacingMs=${currentSpacingMs()}`,
+          );
+        }
+      }
+    });
+    await Promise.all(batchWorkers);
+  }
+
+  const byEdgeMutable = new Map<string, TraceProbeExternalCall[]>();
+  const unverifiedEdgeKeys = new Set<string>();
+  const newlyVerifiedByGroup = new Map<string, readonly TraceProbeExternalCall[]>();
+
+  // Restore already-cached groups immediately (0 RPCs).
+  for (const g of plan.groups) {
+    const cached = cachedByGroupKey.get(g.groupKey);
+    if (!cached) continue;
+    if (cached.length > 0) {
+      for (const eid of g.edgeIds) {
+        let arr = byEdgeMutable.get(eid);
+        if (!arr) {
+          arr = [];
+          byEdgeMutable.set(eid, arr);
+        }
+        arr.push(...cached);
+      }
+    }
+  }
+
+  let completedGroups = plan.groups.length - uncachedGroups.length;
   let failedGroups = 0;
-  const resolved = await resolveDeclarativeTraceProbeCalls({
-    edges: input.edges,
-    definitions: input.definitions,
-    concurrency: effectiveConcurrency,
-    traceCall: async (to, data, from, opts) => {
-      const txObj: Record<string, unknown> = { to, data };
-      if (from) txObj.from = from;
-      if (opts?.gas) txObj.gas = opts.gas;
-      const tracerCfg: Record<string, unknown> = { tracer: "callTracer" };
-      if (opts?.stateOverrides) tracerCfg.stateOverrides = opts.stateOverrides;
-      return rpcSingle("debug_traceCall", [txObj, blockTag, tracerCfg]);
-    },
-    onUnverified: (edgeIds, reason) => {
-      failedGroups++;
-      input.log?.(`[trace-probes] unverified (${edgeIds.length} edges): ${reason}`);
-    },
-    onGroupDone: () => {
+  let groupCursor = 0;
+  const finalizeWorkers = Array.from({ length: Math.min(effectiveConcurrency, uncachedGroups.length) }, async () => {
+    for (;;) {
+      const idx = groupCursor++;
+      if (idx >= uncachedGroups.length) return;
+      const group = uncachedGroups[idx]!;
+      const discoveredTargets = new Set<string>();
+      const seenCallKeys = new Set<string>();
+      const collected: TraceProbeExternalCall[] = [];
+      let infraFailure: string | undefined;
+
+      for (let cIdx = 0; cIdx < group.encodedCalls.length; cIdx++) {
+        const data = group.encodedCalls[cIdx]!;
+        let trace: unknown = preTracedResults.get(traceItemKey(group.groupKey, cIdx));
+        if (trace === undefined) {
+          try {
+            trace = await standaloneTraceCall(group.to, data, group.from, {
+              ...(group.gas ? { gas: group.gas } : {}),
+              ...(group.stateOverrides ? { stateOverrides: group.stateOverrides } : {}),
+            });
+          } catch (err) {
+            const category = classifyRpcError(err);
+            if (
+              category === "quota" ||
+              category === "transient" ||
+              category === "deadline" ||
+              category === "malformed" ||
+              !isEvmExecutionRevertError(err)
+            ) {
+              infraFailure ??= category;
+            }
+            continue;
+          }
+        }
+        if (!trace) continue;
+        let hitInThisCall = 0;
+        collectTraceExternalCalls(
+          trace,
+          group.excludedAddresses,
+          group.statelessRouters,
+          (extCall) => {
+            if (!discoveredTargets.has(extCall.target) && discoveredTargets.size >= group.maxDiscoveredTargets) {
+              return;
+            }
+            discoveredTargets.add(extCall.target);
+            hitInThisCall++;
+            const ck = `${extCall.target}|${extCall.kind}|${extCall.sel}|${extCall.sender}|${extCall.inputHead}`;
+            if (!seenCallKeys.has(ck)) {
+              seenCallKeys.add(ck);
+              collected.push(Object.freeze(extCall));
+            }
+          },
+          { skipRoot: true, parentFrom: group.to },
+        );
+        if (group.stopOnFirstHit && hitInThisCall > 0) {
+          break;
+        }
+      }
+
+      if (infraFailure !== undefined) {
+        failedGroups++;
+        for (const eid of group.edgeIds) unverifiedEdgeKeys.add(eid);
+        input.log?.(
+          `[trace-probes] unverified (${group.edgeIds.length} edges): traceProbe ${group.selector}:${group.probeId} (${group.to}) failed on infrastructure (${infraFailure})`,
+        );
+        completedGroups++;
+        continue;
+      }
+
+      const finalCalls: TraceProbeExternalCall[] = [];
+      if (group.includeTargetInTouches) {
+        const firstData = group.encodedCalls[0] ?? "0x";
+        finalCalls.push(
+          Object.freeze({
+            target: group.to,
+            kind: "call",
+            sel: firstData.length >= 10 ? firstData.slice(0, 10) : "0x",
+            inputHead: firstData.slice(0, 522),
+            sender: group.defaultSender,
+            fromProbe: true,
+          }),
+        );
+      }
+      collected.sort(
+        (a, b) =>
+          a.target.localeCompare(b.target) ||
+          a.kind.localeCompare(b.kind) ||
+          a.sel.localeCompare(b.sel) ||
+          a.inputHead.localeCompare(b.inputHead),
+      );
+      for (const c of collected) finalCalls.push(c);
+
+      const frozenFinal = Object.freeze(finalCalls);
+      newlyVerifiedByGroup.set(group.groupKey, frozenFinal);
+      if (frozenFinal.length > 0) {
+        for (const eid of group.edgeIds) {
+          let arr = byEdgeMutable.get(eid);
+          if (!arr) {
+            arr = [];
+            byEdgeMutable.set(eid, arr);
+          }
+          arr.push(...frozenFinal);
+        }
+      }
       completedGroups++;
       if (plan.groups.length >= 50 && (completedGroups % 250 === 0 || completedGroups === plan.groups.length)) {
         input.log?.(
           `[trace-probes] progress=${completedGroups}/${plan.groups.length} failedGroups=${failedGroups} spacingMs=${currentSpacingMs()}`,
         );
       }
-    },
+    }
   });
+  await Promise.all(finalizeWorkers);
+
+  const tracedCallsByEdge = new Map<string, readonly TraceProbeExternalCall[]>();
+  for (const [eid, list] of byEdgeMutable.entries()) {
+    if (unverifiedEdgeKeys.has(eid)) continue;
+    tracedCallsByEdge.set(eid, Object.freeze(list));
+  }
+  const resolved = {
+    tracedCallsByEdge,
+    unverifiedEdgeKeys,
+    matchedEdgeCount: plan.matchedEdgeKeys.size,
+  };
 
   if (resolved.unverifiedEdgeKeys.size === 0) {
     const callsByEdgeObj: Record<string, readonly TraceProbeExternalCall[]> = {};
     for (const [ek, calls] of [...resolved.tracedCallsByEdge.entries()].sort(([a], [b]) => a.localeCompare(b))) {
       if (calls.length > 0) callsByEdgeObj[ek] = calls;
     }
+    const byGroupObj: Record<string, readonly TraceProbeExternalCall[]> = {};
+    for (const [gk, calls] of cachedByGroupKey.entries()) byGroupObj[gk] = calls;
+    for (const [gk, calls] of newlyVerifiedByGroup.entries()) byGroupObj[gk] = calls;
     try {
       mkdirSync(input.cacheDir, { recursive: true });
       const tmp = `${cachePath}.tmp.${process.pid}.${randomUUID()}`;
@@ -1634,12 +2161,13 @@ export async function resolveVerifiedOfflineTraceProbeCalls(input: {
         tmp,
         JSON.stringify(
           {
-            format: "verified-trace-probe-facts/v1",
+            format: "verified-trace-probe-facts/v2",
             engineFingerprint,
             anchorBlock: input.anchorBlock,
             anchorBlockHash: input.anchorBlockHash.toLowerCase(),
             fingerprint: cacheFingerprint,
             callsByEdge: callsByEdgeObj,
+            byGroup: byGroupObj,
           },
           null,
           2,

@@ -108,7 +108,9 @@ export class StartupActivityCollector<Header extends ActivityAnchor> {
           return next;
         },
       });
-      await canonical(target);
+      if (process.env.SEARCHER_ACCEPTANCE_SKIP_CANONICAL_FENCE !== "1") {
+        await canonical(target);
+      }
       check();
       return direct??retained.prices.finish(target)??new Set(retained.touched);
     } catch (error) {

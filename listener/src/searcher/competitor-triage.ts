@@ -911,6 +911,45 @@ function findReceiptInBlockCache(cache: BlockRpcCache | undefined, txHashLower: 
 }
 
 const blockPrestateCacheByBlockCache = new WeakMap<BlockRpcCache, Map<number, Promise<readonly any[] | null>>>();
+const blockParityTracesCacheByBlockCache = new WeakMap<
+  BlockRpcCache,
+  Map<number, Promise<ReadonlyMap<string, readonly any[]> | null>>
+>();
+
+async function loadBlockParityTracesMap(input: {
+  readonly rpcUrl: string;
+  readonly blockNumber: number;
+  readonly blockCache: BlockRpcCache;
+  readonly rpcCall?: (method: string, params: unknown[]) => Promise<any>;
+}): Promise<ReadonlyMap<string, readonly any[]> | null> {
+  let perBlock = blockParityTracesCacheByBlockCache.get(input.blockCache);
+  if (!perBlock) {
+    perBlock = new Map();
+    blockParityTracesCacheByBlockCache.set(input.blockCache, perBlock);
+  }
+  let pending = perBlock.get(input.blockNumber);
+  if (!pending) {
+    const tag = `0x${input.blockNumber.toString(16)}`;
+    pending = (async () => {
+      const raw = await tryOptionalTraceRpc(input.rpcUrl, input.rpcCall, "trace_block", [tag]);
+      if (!Array.isArray(raw)) return null;
+      const byTx = new Map<string, any[]>();
+      for (const item of raw) {
+        const h = typeof item?.transactionHash === "string" ? item.transactionHash.toLowerCase() : "";
+        if (!h) continue;
+        let list = byTx.get(h);
+        if (!list) {
+          list = [];
+          byTx.set(h, list);
+        }
+        list.push(item);
+      }
+      return byTx;
+    })();
+    perBlock.set(input.blockNumber, pending);
+  }
+  return pending;
+}
 
 async function tryOptionalTraceRpc(
   rpcUrl: string,
@@ -1334,6 +1373,10 @@ export async function triageCompetitorTx(input: {
   readonly continuationDir?: string;
   readonly blockCache?: BlockRpcCache;
   readonly rpcCall?: (method: string, params: unknown[]) => Promise<any>;
+  /** When true, skip causal eth_simulateV1 / prestateTracer if `!cycleClosed` (shadow winner selection only admits closed cycles). */
+  readonly skipCausalIfNotClosedCycle?: boolean;
+  /** When true (e.g. >= 2 triaged txs in the same block), fetch block-cached `trace_block` once instead of N × `trace_transaction`. */
+  readonly preferBlockTrace?: boolean;
 }): Promise<CompetitorTriageRecord> {
   const txHashLower = input.txHash.toLowerCase();
   const blockCache = input.blockCache ?? new Map<number, BlockRpcCacheEntry>();
@@ -1347,9 +1390,24 @@ export async function triageCompetitorTx(input: {
   const txIndex = Number(receipt.transactionIndex);
   assert(Number.isSafeInteger(blockNumber) && blockNumber >= 3, `Unsupported block ${blockNumber}`);
 
+  const loadTxTraces = async (): Promise<any> => {
+    if (input.preferBlockTrace) {
+      const byTx = await loadBlockParityTracesMap({
+        rpcUrl: input.rpcUrl,
+        blockNumber,
+        blockCache,
+        rpcCall: input.rpcCall,
+      });
+      if (byTx !== null) {
+        return byTx.get(txHashLower) ?? [];
+      }
+    }
+    return invokeRpc("trace_transaction", [txHashLower]);
+  };
+
   const [{ block, receipts }, rawTraces, extractor] = await Promise.all([
     loadBlockAndReceipts(input.rpcUrl, blockNumber, blockCache, invokeRpc),
-    invokeRpc("trace_transaction", [txHashLower]),
+    loadTxTraces(),
     getOrCreateLiveTxEdgeExtractor({ sqlInputPath: input.readyInputPath }),
   ]);
 
@@ -1455,6 +1513,41 @@ export async function triageCompetitorTx(input: {
       victimTxIndex: null,
       victimTxTo: null,
       causalMethod: "excluded",
+      replayTargetBlock: null,
+      prefixThroughIndex: null,
+      prefixTxIndices: null,
+      prefixMode: "none",
+      ethWethGrossWei: profit.ethWethGrossWei.toString(),
+      topEthWethGrossWei: null,
+      coinbaseInternalBribeWei: profit.coinbaseInternalBribeWei.toString(),
+      gasUsed: gasUsed.toString(),
+      baseFeeCostWei: baseFeeCostWei.toString(),
+      priorityFeeCostWei: priorityFeeCostWei.toString(),
+      profitMode: profit.profitMode,
+      cycleClosed,
+      uncapturedCalls,
+      legs,
+      coverage,
+      ...(signedOrderLegs.length > 0 ? { signedOrderLegs } : {}),
+    });
+  }
+
+  if (input.skipCausalIfNotClosedCycle && !cycleClosed) {
+    return Object.freeze({
+      schema: "competitor-triage/v1",
+      txHash: txHashLower,
+      blockNumber,
+      txIndex,
+      txFrom,
+      txTo,
+      strategyKind: "UNKNOWN",
+      backrunSubkind: null,
+      exclusionReason: null,
+      exclusionDetail: null,
+      victimTxHash: null,
+      victimTxIndex: null,
+      victimTxTo: null,
+      causalMethod: "unresolved",
       replayTargetBlock: null,
       prefixThroughIndex: null,
       prefixTxIndices: null,
@@ -1667,7 +1760,15 @@ export async function triageCompetitorTx(input: {
     return runEthSimWithIndices(fullIndices, false);
   };
 
-  const topSim = await runEthSimWithIndices([], true);
+  const topSim: SimProbeOutcome =
+    txIndex === 0 && parseSimCallStatus(compReceipt.status ?? "0x1") === 1
+      ? {
+          kind: "ok",
+          grossWei: profit.ethWethGrossWei,
+          profitMode: profit.profitMode,
+          touchedPools: compResources.size === 0 || compResources.size > 0,
+        }
+      : await runEthSimWithIndices([], true);
   simCache.set("F:", topSim);
   if (topSim.kind === "invalid") {
     return Object.freeze({
@@ -1807,9 +1908,15 @@ export async function triageCompetitorTx(input: {
         const beforeIndices = atIndices.slice(0, -1);
         let beforeSim =
           beforeIndices.length === 0 ? topSim : await runEthSimWithIndices(beforeIndices, true);
+        if (beforeSim.kind !== "invalid" && !isBeforeNotMet(beforeSim)) {
+          continue;
+        }
         let atSim = await runEthSimWithIndices(atIndices, true);
         if (beforeSim.kind === "invalid" || atSim.kind === "invalid") {
           beforeSim = vCand === 0 ? topSim : await simWithFullPrefix(vCand - 1);
+          if (beforeSim.kind !== "invalid" && !isBeforeNotMet(beforeSim)) {
+            continue;
+          }
           atSim = await simWithFullPrefix(vCand);
         }
         if (isBeforeNotMet(beforeSim) && isTargetMet(atSim)) {
@@ -1886,9 +1993,15 @@ export async function triageCompetitorTx(input: {
             const withCand = prestateSlice.filter((idx) => idx <= vCand);
             let beforeSim =
               withoutCand.length === 0 ? topSim : await runEthSimWithIndices(withoutCand, false);
+            if (beforeSim.kind !== "invalid" && !isBeforeNotMet(beforeSim)) {
+              continue;
+            }
             let atSim = await runEthSimWithIndices(withCand, false);
             if (beforeSim.kind === "invalid" || atSim.kind === "invalid") {
               beforeSim = vCand === 0 ? topSim : await simWithFullPrefix(vCand - 1);
+              if (beforeSim.kind !== "invalid" && !isBeforeNotMet(beforeSim)) {
+                continue;
+              }
               atSim = await simWithFullPrefix(vCand);
             }
             if (isBeforeNotMet(beforeSim) && isTargetMet(atSim)) {

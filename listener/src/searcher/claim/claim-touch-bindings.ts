@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { getAddress, Interface, keccak256, toUtf8Bytes, ZeroAddress } from "ethers";
 import { postJsonRpc } from "../../shared/state/state-backend.js";
+import {
+  ACCEPTANCE_BATCH_HARNESS_ADDRESS,
+  callTracerTreeToParityTraces,
+  runRevertIsolatedBatchTrace,
+} from "../simulator/acceptance-batch-rpc.js";
 import {
   PoolLegRefreshIndex,
   observePoolLegRefresh,
@@ -283,6 +290,7 @@ export interface ExtractClaimTouchBindingsInput {
   readonly fromBlock: number;
   readonly toBlock: number;
   readonly rpcUrl?: string;
+  readonly cacheDir?: string;
   readonly traceCall?: ClaimTraceCallFn;
   readonly probeObservability?: ClaimExternalObservabilityProbeFn;
   readonly externalContractFacts?: ReadonlyMap<string, Pick<ExternalContractLogFact, "logCount" | "nonErc20LogCount">>;
@@ -310,7 +318,8 @@ export interface ExtractClaimTouchBindingsInput {
 export async function extractClaimTouchBindings(
   input: ExtractClaimTouchBindingsInput,
 ): Promise<readonly ClaimTouchBindingRow[]> {
-  const traceCall = input.traceCall ?? (input.rpcUrl ? createJsonRpcTraceCallFn(input.rpcUrl) : undefined);
+  const customTraceCall = input.traceCall;
+  const fallbackTraceCall = customTraceCall ?? (input.rpcUrl ? createJsonRpcTraceCallFn(input.rpcUrl) : undefined);
   // Only quarantine via probeObservability when explicitly supplied with zero-log-write proof;
   // idle/immutable proxy kernels emit 0 logs in short
   // windows and must be bound as normal call-target/log-emitter touches rather than quarantined.
@@ -323,6 +332,147 @@ export async function extractClaimTouchBindings(
       hash: "0x" + "0".repeat(64),
       generation: input.anchorBlock,
     });
+
+  // Pre-batch & disk-cache all unique (to, data) Claim read traces via revert-isolated BatchTrace
+  // (`debug_traceCall` 40 CU per 16 calls = 2.5 CU/call vs 75 CU/call Parity `trace_call` -> -96.7% CU!).
+  const preBatchedTraces = new Map<string, readonly ParityTraceEntry[]>();
+  const traceCachePath = input.cacheDir ? join(input.cacheDir, "verified-claim-trace-facts.json") : undefined;
+  let diskTraceCache: Record<string, ParityTraceEntry[]> = {};
+  let diskTraceCacheDirty = false;
+  if (!customTraceCall && input.rpcUrl) {
+    if (traceCachePath && existsSync(traceCachePath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(traceCachePath, "utf8")) as {
+          format?: string;
+          anchorBlock?: number;
+          entries?: Record<string, ParityTraceEntry[]>;
+        };
+        if (
+          parsed.format === "verified-claim-trace-facts/v1" &&
+          parsed.anchorBlock === input.anchorBlock &&
+          parsed.entries &&
+          typeof parsed.entries === "object"
+        ) {
+          diskTraceCache = { ...parsed.entries };
+          for (const [k, v] of Object.entries(diskTraceCache)) {
+            if (Array.isArray(v)) preBatchedTraces.set(k, v);
+          }
+        }
+      } catch {
+        // Recompute cleanly on corrupt cache.
+      }
+    }
+
+    const neededCalls = new Map<string, { to: string; data: string }>();
+    const seenTokenOuts = new Set<string>();
+    for (const inst of input.instances) {
+      const binding = input.bindings[inst.claimInstanceKey];
+      if (!binding || input.precomputedDependenciesByKey?.get(inst.claimInstanceKey)) continue;
+      const targetLow = inst.target.toLowerCase();
+      const tokenOutLow = inst.tokenOut.toLowerCase();
+      if (tokenOutLow !== ZERO_ADDR && !seenTokenOuts.has(tokenOutLow)) {
+        seenTokenOuts.add(tokenOutLow);
+        const balData = ERC20_BAL_IFACE.encodeFunctionData("balanceOf", [getAddress(targetLow)]).toLowerCase();
+        const k = `${tokenOutLow}:${balData}`;
+        if (!preBatchedTraces.has(k)) neededCalls.set(k, { to: tokenOutLow, data: balData });
+      }
+      if (input.claimPlugin) {
+        try {
+          const surplusReqs = input.claimPlugin.claim.pricing.buildRequests({
+            target: targetLow,
+            tokenOut: tokenOutLow,
+            sideKey: binding.sideKey,
+            metadata: binding.metadata as CanonicalValue,
+            source: effectiveAnchorSource,
+          });
+          for (const req of surplusReqs) {
+            if (req.kind !== "eth-call") continue;
+            const reqTo = req.to.toLowerCase();
+            const reqData = req.data.toLowerCase();
+            if (reqTo === tokenOutLow && reqData.startsWith(ERC20_BALANCE_OF_SEL)) continue;
+            const k = `${reqTo}:${reqData}`;
+            if (!preBatchedTraces.has(k)) neededCalls.set(k, { to: reqTo, data: reqData });
+          }
+        } catch {
+          // Non-fatal
+        }
+      }
+    }
+
+    if (neededCalls.size > 0) {
+      const rpcUrl = input.rpcUrl;
+      const claimTraceRpc = async (method: string, params: readonly unknown[]): Promise<unknown> => {
+        const res = await postJsonRpc(
+          rpcUrl,
+          { jsonrpc: "2.0", id: 1, method, params },
+          AbortSignal.timeout(30_000),
+        );
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          throw new Error(`claim batch trace ${method} HTTP ${res.statusCode}`);
+        }
+        const body = (res.body ?? {}) as { readonly error?: { readonly message?: string }; readonly result?: unknown };
+        if (body.error) {
+          throw new Error(`claim batch trace ${method} error: ${body.error.message ?? JSON.stringify(body.error)}`);
+        }
+        return body.result;
+      };
+      const entries = [...neededCalls.entries()];
+      const BATCH_SIZE = 16;
+      for (let start = 0; start < entries.length; start += BATCH_SIZE) {
+        const slice = entries.slice(start, start + BATCH_SIZE);
+        try {
+          const batchTrees = await runRevertIsolatedBatchTrace({
+            rpc: claimTraceRpc,
+            blockTag,
+            from: ACCEPTANCE_BATCH_HARNESS_ADDRESS,
+            items: slice.map(([, req]) => ({ to: req.to, data: req.data, gasCap: 1_500_000n })),
+          });
+          for (let i = 0; i < slice.length; i++) {
+            const tree = batchTrees[i];
+            if (!tree) continue;
+            const [k] = slice[i]!;
+            const parity = callTracerTreeToParityTraces(tree);
+            preBatchedTraces.set(k, parity);
+            diskTraceCache[k] = parity;
+            diskTraceCacheDirty = true;
+          }
+        } catch {
+          // Individual items fall back cleanly to fallbackTraceCall below.
+        }
+      }
+      if (diskTraceCacheDirty && traceCachePath) {
+        try {
+          mkdirSync(input.cacheDir!, { recursive: true });
+          const tmp = `${traceCachePath}.tmp.${process.pid}.${randomUUID()}`;
+          writeFileSync(
+            tmp,
+            JSON.stringify({
+              format: "verified-claim-trace-facts/v1",
+              anchorBlock: input.anchorBlock,
+              entries: diskTraceCache,
+            }) + "\n",
+            "utf8",
+          );
+          renameSync(tmp, traceCachePath);
+        } catch {
+          // Non-fatal on read-only fixtures.
+        }
+      }
+    }
+  }
+
+  const traceCall: ClaimTraceCallFn | undefined = fallbackTraceCall
+    ? async (req) => {
+        const k = `${req.to.toLowerCase()}:${req.data.toLowerCase()}`;
+        const hit = preBatchedTraces.get(k);
+        if (hit !== undefined) return hit;
+        const fresh = await fallbackTraceCall(req);
+        if (!customTraceCall && traceCachePath && fresh.length > 0) {
+          preBatchedTraces.set(k, fresh);
+        }
+        return fresh;
+      }
+    : undefined;
 
   // Cache per-token balanceOf(holder) staticcall dependencies (deduped per tokenOut across all Claim instances)
   // and per-(to, data) surplusFlow read traces.

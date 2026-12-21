@@ -93,6 +93,8 @@ export interface BackrunVictimRuntimeOptions {
   readonly minSpreadBps?: number;
   readonly evalBudgetMs?: number;
   readonly round3bTailBudgetMs?: number;
+  /** Offline diagnostic replay only: defer eager PropAMM prewarm to on-demand prepareEdges while keeping identical cycle ranking. */
+  readonly lazyPropAmmPrewarm?: boolean;
   readonly getOwnerAvailableEthWei?: (hash: string) => bigint | null | Promise<bigint>;
   readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
   readonly log?: (line: string) => void;
@@ -974,7 +976,10 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       await current.prepareEdges(ids);
     },
     isLegPrepared: (id) => Boolean(legSessions?.isPrepared(id)),
-    isFastLegReady: (id) => Boolean(legSessions?.isPrepared(id)) || directFastIds.has(id),
+    isFastLegReady: (id) =>
+      Boolean(legSessions?.isPrepared(id)) ||
+      directFastIds.has(id) ||
+      Boolean(options.lazyPropAmmPrewarm && propAmmPrewarmSeedIds.has(id)),
     simulator,
     get tokenEdgeById() {
       return tokenEdgeById;
@@ -995,7 +1000,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       transportScheduler: runtime.rethTransportScheduler,
       transportLane: "producer-bulk",
       allowSingleCallFallback: false,
-      maxBatchSize: 64,
+      maxBatchSize: process.env.SEARCHER_STARTUP_BATCH_BULK_MODE === "1" ? 256 : 64,
       maxConcurrentBatches: 8,
       retryRpcThrottle: true,
       scopeLabel: "backrun-funding",
@@ -1019,26 +1024,30 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     // Prewarm PropAMM / State-Stream active edges (+ WETH prefix hops) and recent hot
     // edges from the previous authority epoch so State-Stream Wave 1 hits the synchronous
     // ExecutionLegSession cache with 0 async wait and 0 RPC.
+    // Offline diagnostic single-victim replay (lazyPropAmmPrewarm=true) prepares touched legs
+    // on demand instead of spending CU prewarming all 128 PropAMM seeds for a single tx.
     const prewarmStartMs = performance.now();
-    const prewarmCandidates = compiler.collectEdgeIdsWithWethPrefixes(propAmmPrewarmSeedIds);
-    if (previousLegs) {
-      let carried = 0;
-      for (const id of previousLegs.preparedEdgeIds()) {
-        if (carried >= MAX_PREWARM_HOT_EDGES) break;
-        if (tokenEdgeById.has(id) && !prewarmCandidates.has(id)) {
-          prewarmCandidates.add(id);
-          carried++;
+    if (!options.lazyPropAmmPrewarm) {
+      const prewarmCandidates = compiler.collectEdgeIdsWithWethPrefixes(propAmmPrewarmSeedIds);
+      if (previousLegs) {
+        let carried = 0;
+        for (const id of previousLegs.preparedEdgeIds()) {
+          if (carried >= MAX_PREWARM_HOT_EDGES) break;
+          if (tokenEdgeById.has(id) && !prewarmCandidates.has(id)) {
+            prewarmCandidates.add(id);
+            carried++;
+          }
         }
       }
-    }
-    if (prewarmCandidates.size > 0) {
-      try {
-        await nextLegs.prepareEdges(prewarmCandidates);
-      } catch (error) {
-        log(
-          `execution leg prewarm partial failure block=${source.number}: ` +
-            `${error instanceof Error ? error.message : String(error)}`,
-        );
+      if (prewarmCandidates.size > 0) {
+        try {
+          await nextLegs.prepareEdges(prewarmCandidates);
+        } catch (error) {
+          log(
+            `execution leg prewarm partial failure block=${source.number}: ` +
+              `${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
       }
     }
     const prewarmMs = performance.now() - prewarmStartMs;
@@ -1638,9 +1647,15 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
 export async function loadHistoricalVictim(
   rpc: BackrunRpcTransport,
   txHash: string,
-  opts: { readonly maxBlockPrefixTxs?: number } = {},
+  opts: {
+    readonly maxBlockPrefixTxs?: number;
+    readonly knownTargetBlock?: number;
+    readonly knownParentHead?: BackrunBlockHeader;
+    readonly skipReceipts?: boolean;
+  } = {},
 ): Promise<{
   readonly tx: BackrunPendingTxEvent;
+  readonly rawSignedTx?: string;
   readonly minedBlock: number;
   readonly txIndex: number;
   readonly parentHead: BackrunBlockHeader;
@@ -1651,32 +1666,139 @@ export async function loadHistoricalVictim(
   readonly truncatedPrefixTxs: number;
 }> {
   if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) throw new Error(`invalid victim tx hash: ${txHash}`);
-  const txRes = await rpc.postSingle({ jsonrpc: "2.0", id: 1, method: "eth_getTransactionByHash", params: [txHash] });
-  if (txRes.error || !txRes.result || typeof txRes.result !== "object") {
-    throw new Error(`eth_getTransactionByHash failed: ${txRes.error?.message ?? "not found"}`);
+  const txHashLower = txHash.toLowerCase();
+  const skipReceipts = Boolean(opts.skipReceipts);
+  let raw: Record<string, unknown> | undefined;
+  let minedBlock: number;
+  let txIndex: number;
+  let rawBlock: Record<string, unknown>;
+  let receipts: Array<Record<string, unknown>> = [];
+
+  if (opts.knownTargetBlock !== undefined && Number.isSafeInteger(opts.knownTargetBlock) && opts.knownTargetBlock > 1) {
+    const knownTag = toHexQuantity(opts.knownTargetBlock);
+    const batchReqs = [
+      { jsonrpc: "2.0" as const, id: 1, method: "eth_getBlockByNumber", params: [knownTag, true] },
+      ...(skipReceipts
+        ? []
+        : [{ jsonrpc: "2.0" as const, id: 2, method: "eth_getBlockReceipts", params: [knownTag] }]),
+    ];
+    const batchRes = batchReqs.length === 1
+      ? [await rpc.postSingle(batchReqs[0]!)]
+      : await rpc.postBatch(batchReqs);
+    const blockRes = batchRes[0];
+    const receiptsRes = skipReceipts ? undefined : batchRes[1];
+    if (blockRes?.error || !blockRes?.result || (!skipReceipts && (receiptsRes?.error || !Array.isArray(receiptsRes?.result)))) {
+      throw new Error("historical block or receipt RPC failed");
+    }
+    rawBlock = (blockRes.result as Record<string, unknown> | undefined) ?? {};
+    const candidateTxs = (rawBlock.transactions as Array<Record<string, unknown>> | undefined) ?? [];
+    const foundIdx = candidateTxs.findIndex((btx) => String(btx?.hash ?? "").toLowerCase() === txHashLower);
+    if (foundIdx >= 0) {
+      raw = candidateTxs[foundIdx]!;
+      minedBlock = opts.knownTargetBlock;
+      txIndex = foundIdx;
+      receipts = skipReceipts ? [] : ((receiptsRes?.result as Array<Record<string, unknown>> | undefined) ?? []);
+    } else {
+      // Fall back to eth_getTransactionByHash so mismatched --target-block still reports exact minedBlock.
+      const txRes = await rpc.postSingle({ jsonrpc: "2.0", id: 1, method: "eth_getTransactionByHash", params: [txHash] });
+      if (txRes.error || !txRes.result || typeof txRes.result !== "object") {
+        throw new Error(`eth_getTransactionByHash failed: ${txRes.error?.message ?? "not found"}`);
+      }
+      raw = txRes.result as Record<string, unknown>;
+      minedBlock = Number(parseHexQuantity(typeof raw.blockNumber === "string" ? raw.blockNumber : undefined) ?? 0n);
+      txIndex = Number(parseHexQuantity(typeof raw.transactionIndex === "string" ? raw.transactionIndex : undefined) ?? -1n);
+      if (minedBlock <= 1 || txIndex < 0) throw new Error(`victim ${txHash} is not mined in a canonical block`);
+      const fbBatchReqs = [
+        { jsonrpc: "2.0" as const, id: 1, method: "eth_getBlockByNumber", params: [toHexQuantity(minedBlock), true] },
+        ...(skipReceipts
+          ? []
+          : [{ jsonrpc: "2.0" as const, id: 2, method: "eth_getBlockReceipts", params: [toHexQuantity(minedBlock)] }]),
+      ];
+      const fbRes = fbBatchReqs.length === 1
+        ? [await rpc.postSingle(fbBatchReqs[0]!)]
+        : await rpc.postBatch(fbBatchReqs);
+      if (fbRes[0]?.error || !fbRes[0]?.result || (!skipReceipts && (fbRes[1]?.error || !Array.isArray(fbRes[1]?.result)))) {
+        throw new Error("historical block or receipt RPC failed");
+      }
+      rawBlock = (fbRes[0].result as Record<string, unknown> | undefined) ?? {};
+      receipts = skipReceipts ? [] : ((fbRes[1]?.result as Array<Record<string, unknown>> | undefined) ?? []);
+    }
+  } else {
+    const txRes = await rpc.postSingle({ jsonrpc: "2.0", id: 1, method: "eth_getTransactionByHash", params: [txHash] });
+    if (txRes.error || !txRes.result || typeof txRes.result !== "object") {
+      throw new Error(`eth_getTransactionByHash failed: ${txRes.error?.message ?? "not found"}`);
+    }
+    raw = txRes.result as Record<string, unknown>;
+    minedBlock = Number(parseHexQuantity(typeof raw.blockNumber === "string" ? raw.blockNumber : undefined) ?? 0n);
+    txIndex = Number(parseHexQuantity(typeof raw.transactionIndex === "string" ? raw.transactionIndex : undefined) ?? -1n);
+    if (minedBlock <= 1 || txIndex < 0) throw new Error(`victim ${txHash} is not mined in a canonical block`);
+    const batchReqs = [
+      { jsonrpc: "2.0" as const, id: 1, method: "eth_getBlockByNumber", params: [toHexQuantity(minedBlock), true] },
+      ...(skipReceipts
+        ? []
+        : [{ jsonrpc: "2.0" as const, id: 2, method: "eth_getBlockReceipts", params: [toHexQuantity(minedBlock)] }]),
+    ];
+    const batchRes = batchReqs.length === 1
+      ? [await rpc.postSingle(batchReqs[0]!)]
+      : await rpc.postBatch(batchReqs);
+    if (batchRes[0]?.error || !batchRes[0]?.result || (!skipReceipts && (batchRes[1]?.error || !Array.isArray(batchRes[1]?.result)))) {
+      throw new Error("historical block or receipt RPC failed");
+    }
+    rawBlock = (batchRes[0].result as Record<string, unknown> | undefined) ?? {};
+    receipts = skipReceipts ? [] : ((batchRes[1]?.result as Array<Record<string, unknown>> | undefined) ?? []);
   }
-  const raw = txRes.result as Record<string, unknown>;
-  const minedBlock = Number(parseHexQuantity(typeof raw.blockNumber === "string" ? raw.blockNumber : undefined) ?? 0n);
-  const txIndex = Number(parseHexQuantity(typeof raw.transactionIndex === "string" ? raw.transactionIndex : undefined) ?? -1n);
-  if (minedBlock <= 1 || txIndex < 0) throw new Error(`victim ${txHash} is not mined in a canonical block`);
+
   const tx = pendingTxFromRpc(raw);
   if (!tx.to) throw new Error(`victim ${txHash} is a contract creation`);
-  const parentHead = await readBackrunHeader(rpc, toHexQuantity(minedBlock - 1));
-  const [blockRes, receiptsRes] = await rpc.postBatch([
-    { jsonrpc: "2.0", id: 1, method: "eth_getBlockByNumber", params: [toHexQuantity(minedBlock), true] },
-    { jsonrpc: "2.0", id: 2, method: "eth_getBlockReceipts", params: [toHexQuantity(minedBlock)] },
-  ]);
-  if (blockRes?.error || receiptsRes?.error || !blockRes?.result || !Array.isArray(receiptsRes?.result)) {
-    throw new Error("historical block or receipt RPC failed");
+  let rawSignedTx: string | undefined;
+  try {
+    const txType = raw.type != null ? Number(BigInt(String(raw.type))) : undefined;
+    if (
+      txType !== 3 &&
+      txType !== 4 &&
+      typeof raw.r === "string" &&
+      typeof raw.s === "string" &&
+      (raw.yParity != null || raw.v != null)
+    ) {
+      const sig =
+        raw.yParity != null
+          ? { r: raw.r, s: raw.s, yParity: Number(BigInt(String(raw.yParity))) as 0 | 1 }
+          : { r: raw.r, s: raw.s, v: Number(BigInt(String(raw.v))) };
+      const rebuilt = ethers.Transaction.from({
+        type: txType,
+        chainId: raw.chainId != null ? BigInt(String(raw.chainId)) : 1n,
+        nonce: Number(BigInt(String(raw.nonce ?? "0x0"))),
+        gasLimit: raw.gas != null ? BigInt(String(raw.gas)) : 0n,
+        gasPrice: raw.gasPrice != null ? BigInt(String(raw.gasPrice)) : undefined,
+        maxFeePerGas: raw.maxFeePerGas != null ? BigInt(String(raw.maxFeePerGas)) : undefined,
+        maxPriorityFeePerGas: raw.maxPriorityFeePerGas != null ? BigInt(String(raw.maxPriorityFeePerGas)) : undefined,
+        to: typeof raw.to === "string" ? raw.to : null,
+        value: raw.value != null ? BigInt(String(raw.value)) : 0n,
+        data: typeof raw.input === "string" ? raw.input : typeof raw.data === "string" ? raw.data : "0x",
+        accessList: Array.isArray(raw.accessList) ? (raw.accessList as ethers.AccessListish) : undefined,
+        signature: sig,
+      });
+      if (rebuilt.hash?.toLowerCase() === tx.hash) {
+        rawSignedTx = rebuilt.serialized.toLowerCase();
+      }
+    }
+  } catch {
+    rawSignedTx = undefined;
   }
-  const rawBlock = (blockRes?.result as Record<string, unknown> | undefined) ?? {};
+  const parentHead =
+    opts.knownParentHead &&
+    opts.knownParentHead.number === minedBlock - 1 &&
+    opts.knownParentHead.hash.toLowerCase() === String(rawBlock.parentHash ?? "").toLowerCase()
+      ? opts.knownParentHead
+      : await readBackrunHeader(rpc, toHexQuantity(minedBlock - 1));
   const blockTxs = (rawBlock.transactions as Array<Record<string, unknown>> | undefined) ?? [];
   const blockHash = String(rawBlock.hash).toLowerCase();
   if (!Array.isArray(blockTxs) || String(blockTxs[txIndex]?.hash).toLowerCase() !== tx.hash ||
       !/^0x[0-9a-f]{64}$/.test(blockHash) || parentHead.number !== minedBlock - 1 ||
       parseHexQuantity(String(rawBlock.number)) !== BigInt(minedBlock) ||
       String(rawBlock.parentHash).toLowerCase() !== parentHead.hash ||
-      String(raw.blockHash).toLowerCase() !== blockHash || tx.hash !== txHash.toLowerCase()) {
+      (raw.blockHash !== undefined && String(raw.blockHash).toLowerCase() !== blockHash) ||
+      tx.hash !== txHashLower) {
     throw new Error("historical victim block identity mismatch");
   }
   const blockGasLimit = parseHexQuantity(typeof rawBlock.gasLimit === "string" ? rawBlock.gasLimit : undefined);
@@ -1699,7 +1821,20 @@ export async function loadHistoricalVictim(
     ...(blockMiner ? { feeRecipient: blockMiner } : {}),
     ...(blockPrevRandao ? { prevRandao: blockPrevRandao } : {}),
   };
-  const receipts = (receiptsRes?.result as Array<Record<string, unknown>> | undefined) ?? [];
+  if (skipReceipts) {
+    return {
+      tx,
+      ...(rawSignedTx ? { rawSignedTx } : {}),
+      minedBlock,
+      txIndex,
+      parentHead,
+      blockPrefixTxs: [],
+      targetBlockOverrides,
+      prefixComplete: true,
+      skippedRevertedPrefixTxs: 0,
+      truncatedPrefixTxs: txIndex,
+    };
+  }
   const statusByHash = new Map<string, "0x0" | "0x1" | null>();
   for (const r of receipts) {
     if (typeof r.transactionHash !== "string") continue;
@@ -1724,7 +1859,13 @@ export async function loadHistoricalVictim(
     return { ...pending, transactionIndex, receiptStatus: valid ? statusByHash.get(pending.hash) ?? null : null };
   });
   return {
-    tx, minedBlock, txIndex, parentHead, blockPrefixTxs: prefix, targetBlockOverrides,
+    tx,
+    ...(rawSignedTx ? { rawSignedTx } : {}),
+    minedBlock,
+    txIndex,
+    parentHead,
+    blockPrefixTxs: prefix,
+    targetBlockOverrides,
     prefixComplete: prefix.length === txIndex && prefix.every(p => p.receiptStatus !== null),
     skippedRevertedPrefixTxs: 0,
     truncatedPrefixTxs: txIndex - prefix.length,
