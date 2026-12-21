@@ -6,7 +6,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import {
-  computeColabReplenishBackoffMs,
   resolveColabRunnerConfig,
   type ColabCliExecResult,
   type ColabCliTransport,
@@ -23,6 +22,24 @@ export const DEFAULT_WARM_POOL_SESSION_PREFIX = "mev-pool-use4-";
 export const DEFAULT_WARM_POOL_HEARTBEAT_MS = 20 * 60_000;
 export const DEFAULT_WARM_POOL_POLL_MS = 60_000;
 export const DEFAULT_BURST_IDLE_STOP_MS = 15 * 60_000;
+export const DEFAULT_WARM_POOL_BACKOFF_STEP_MS = 5 * 60_000;
+export const DEFAULT_WARM_POOL_BACKOFF_MAX_MS = 120 * 60_000;
+
+/**
+ * Progressive linear backoff for warm-pool slot grabs on allocation refusal / rate limit:
+ * +5m per consecutive failure (5m -> 10m -> 15m -> ... -> 120m / 2h cap) so Colab's
+ * assignment cooldown actually recovers instead of being re-triggered every 5m.
+ */
+export function computeWarmPoolGrabBackoffMs(
+  consecutiveFailures: number,
+  stepMs = DEFAULT_WARM_POOL_BACKOFF_STEP_MS,
+  maxMs = DEFAULT_WARM_POOL_BACKOFF_MAX_MS,
+): number {
+  const safeStep = Math.max(1, stepMs);
+  const safeMax = Math.max(safeStep, maxMs);
+  const count = Math.max(1, Math.floor(consecutiveFailures));
+  return Math.min(safeMax, count * safeStep);
+}
 
 export interface WarmPoolSessionRecord {
   readonly slot: number;
@@ -80,6 +97,7 @@ export interface WarmPoolManagerOptions {
   readonly pollIntervalMs?: number;
   readonly burstIdleStopMs?: number;
   readonly baseBackoffMs?: number;
+  readonly maxBackoffMs?: number;
   readonly nonTargetRedrawPauseMs?: number;
   readonly maxDrawsPerTick?: number;
   readonly colabConfig?: Partial<ColabRunnerConfig>;
@@ -756,9 +774,11 @@ export async function reconcileWarmPoolOnce(
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_WARM_POOL_HEARTBEAT_MS;
   const burstIdleStopMs = options.burstIdleStopMs ?? DEFAULT_BURST_IDLE_STOP_MS;
   const baseBackoffMs =
-    options.baseBackoffMs ?? (Number(process.env.MEV_COLAB_REPLENISH_BASE_DELAY_MS) || 60_000);
-  const nonTargetRedrawPauseMs = options.nonTargetRedrawPauseMs ?? 2_000;
-  const maxDrawsPerTick = options.maxDrawsPerTick ?? 8;
+    options.baseBackoffMs ?? (Number(process.env.MEV_COLAB_WARM_POOL_BACKOFF_STEP_MS) || DEFAULT_WARM_POOL_BACKOFF_STEP_MS);
+  const maxBackoffMs =
+    options.maxBackoffMs ?? (Number(process.env.MEV_COLAB_WARM_POOL_BACKOFF_MAX_MS) || DEFAULT_WARM_POOL_BACKOFF_MAX_MS);
+  const nonTargetRedrawPauseMs = options.nonTargetRedrawPauseMs ?? 5_000;
+  const maxDrawsPerTick = options.maxDrawsPerTick ?? 4;
 
   let consecutiveFailures = prior?.consecutiveRateLimitFailures ?? 0;
   let nextRetryNotBeforeMs = prior?.nextRetryNotBeforeMs ?? 0;
@@ -963,9 +983,9 @@ export async function reconcileWarmPoolOnce(
         const errSummary = summarizeColabCliError(newRes.stdout, newRes.stderr, newRes.exitCode);
         await cleanupFailedAttempt(execCli, unassignFn, cfg, sessionName);
         consecutiveFailures += 1;
-        const waitMs = computeColabReplenishBackoffMs(consecutiveFailures, baseBackoffMs);
+        const waitMs = computeWarmPoolGrabBackoffMs(consecutiveFailures, baseBackoffMs, maxBackoffMs);
         nextRetryNotBeforeMs = now() + waitMs;
-        const waitLabel = baseBackoffMs === 60_000 ? `${Math.round(waitMs / 60_000)}m` : `${waitMs}ms`;
+        const waitLabel = waitMs >= 60_000 ? `${Math.round(waitMs / 60_000)}m` : `${waitMs}ms`;
         console.error(
           `[colab-warm-pool] slot ${slot} ('${sessionName}') grab throttled/failed (#${consecutiveFailures}: ${errSummary}); backing off ${waitLabel}...`,
         );
@@ -986,7 +1006,7 @@ export async function reconcileWarmPoolOnce(
       if (!assigned) {
         await cleanupFailedAttempt(execCli, unassignFn, cfg, sessionName);
         consecutiveFailures += 1;
-        const waitMs = computeColabReplenishBackoffMs(consecutiveFailures, baseBackoffMs);
+        const waitMs = computeWarmPoolGrabBackoffMs(consecutiveFailures, baseBackoffMs, maxBackoffMs);
         nextRetryNotBeforeMs = now() + waitMs;
         throttled = true;
         break;
@@ -1026,7 +1046,7 @@ export async function reconcileWarmPoolOnce(
         }).catch(() => {});
         await unassignFn(assigned.endpoint, cfg);
         consecutiveFailures += 1;
-        nextRetryNotBeforeMs = now() + computeColabReplenishBackoffMs(consecutiveFailures, baseBackoffMs);
+        nextRetryNotBeforeMs = now() + computeWarmPoolGrabBackoffMs(consecutiveFailures, baseBackoffMs, maxBackoffMs);
         throttled = true;
         break;
       }

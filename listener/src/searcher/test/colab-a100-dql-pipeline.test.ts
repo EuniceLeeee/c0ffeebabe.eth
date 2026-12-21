@@ -17,6 +17,9 @@ import {
   type ColabCliTransport,
 } from "../colab-a100-runner.js";
 import {
+  computeWarmPoolGrabBackoffMs,
+  DEFAULT_WARM_POOL_BACKOFF_MAX_MS,
+  DEFAULT_WARM_POOL_BACKOFF_STEP_MS,
   reconcileWarmPoolOnce,
   summarizeColabCliError,
   writeWarmPoolStateAtomic,
@@ -1293,6 +1296,15 @@ test("runtime pool replenishment enforces 1m -> 2m -> 3m -> 4m -> 5m -> 5m backo
   assert.equal(computeColabReplenishBackoffMs(5, 60_000), 300_000);
   assert.equal(computeColabReplenishBackoffMs(6, 60_000), 300_000);
   assert.equal(computeColabReplenishBackoffMs(99, 60_000), 300_000);
+
+  // Warm-pool daemon backoff: +5m per consecutive failure up to 2h (120m) cap
+  assert.equal(DEFAULT_WARM_POOL_BACKOFF_STEP_MS, 5 * 60_000);
+  assert.equal(DEFAULT_WARM_POOL_BACKOFF_MAX_MS, 120 * 60_000);
+  assert.equal(computeWarmPoolGrabBackoffMs(1), 5 * 60_000);
+  assert.equal(computeWarmPoolGrabBackoffMs(2), 10 * 60_000);
+  assert.equal(computeWarmPoolGrabBackoffMs(6), 30 * 60_000);
+  assert.equal(computeWarmPoolGrabBackoffMs(24), 120 * 60_000);
+  assert.equal(computeWarmPoolGrabBackoffMs(119), 120 * 60_000);
 
   const prevPool = process.env.MEV_COLAB_POOL_SIZE;
   const prevSustained = process.env.MEV_COLAB_MIN_SUSTAINED_SESSIONS;
