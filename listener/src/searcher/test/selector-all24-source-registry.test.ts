@@ -47,7 +47,6 @@ test("every swap/protocol selector family with discover.mjs + edge-discovery.jso
     "selector-ce7d6503-family": 2,
     "selector-db006a75-family": 3,
     "selector-ddc1f59d-family": 7,
-    "selector-de0e9a3e-family": 3,
     "selector-e2ad025a-family": 2,
     "selector-ea598cb0-family": 2,
     "selector-f1dc3cc9-family": 3,

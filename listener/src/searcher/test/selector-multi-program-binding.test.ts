@@ -161,7 +161,6 @@ test("all 51 active swap/protocol families use header-only execution.source.json
     "0xce7d6503",
     "0xdb006a75",
     "0xddc1f59d",
-    "0xde0e9a3e",
     "0xe24f0884",
     "0xe2ad025a",
     "0xea598cb0",

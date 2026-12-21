@@ -424,7 +424,7 @@ test("0xde0e9a3e & 0xea598cb0 wstETH Transfer-only variable-rate wrappers with 1
 
   const unwrapEdge = { chainId: 1 as const, selector: "0xde0e9a3e", poolAddress: wstEth, tokenIn: wstEth, tokenOut: stEth, executionParamEvidence: uniformEvidence(fUnwrap.definition) };
   const unwrapTrial = compileSqlTrialLegs({ source: SOURCE, definition: fUnwrap.definition, executor: EXECUTOR, transactionOrigin: ORIGIN, edge: unwrapEdge });
-  assert.equal(unwrapTrial.legs.length, 2);
+  assert.equal(unwrapTrial.legs.length, 1);
   let varPassed = 0;
   for (const item of unwrapTrial.legs) {
     let wstBal = amtIn * 2n, stBal = 0n;

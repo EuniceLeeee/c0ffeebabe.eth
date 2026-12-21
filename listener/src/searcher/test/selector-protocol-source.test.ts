@@ -38,7 +38,7 @@ for (const spec of BATCH1) {
     assert.deepEqual(generated, compiled);
 
     const def = normalize(compiled);
-    const isMultiExec = spec.tag === "de0e9a3e" || spec.tag === "ea598cb0" || spec.tag === "db006a75";
+    const isMultiExec = spec.tag === "ea598cb0" || spec.tag === "db006a75";
     const expectedExecCount = spec.tag === "db006a75" ? 3 : isMultiExec ? 2 : 1;
     const isWrapperVar = spec.tag === "de0e9a3e" || spec.tag === "ea598cb0";
     const execPrograms = selectExecutionPrograms(def);
