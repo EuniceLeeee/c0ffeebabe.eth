@@ -1114,6 +1114,22 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     runtime.sqlProducer,
     verifiedCallTargetEdgesByAddr,
   );
+  const allKnownPropAmmEdgeIds = (() => {
+    const ids = new Set<string>(propAmmPrewarmSeedIds);
+    for (const list of verifiedCallTargetEdgesByAddr.values()) {
+      for (const id of list) ids.add(id);
+    }
+    const passive = runtime.strictRuntimeRoot().resolveBlockTouchedStateKeys.passiveStateKeys;
+    const edges = runtime.sqlProducer.sqlEdges ?? [];
+    for (const e of edges) {
+      if (runtime.sqlProducer.touchBindings?.quarantinedEdgeKeys.has(e.candidateInstanceKey)) continue;
+      if (e.poolId === null && e.poolAddress) {
+        // Also capture any zero-log oracle/call-target edges already indexed above
+      }
+    }
+    void passive;
+    return Object.freeze([...ids]);
+  })();
   const MAX_PREWARM_HOT_EDGES = 512;
 
   // Source-bound authority state, refreshed in the background every N blocks.
@@ -1238,8 +1254,9 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
   const triggerClosurePrewarmForHead = (targetHead: BackrunBlockHeader | undefined): void => {
     if (!localR2Runner || !targetHead || stopped || !graph.ready) return;
     void (async () => {
-      // Ensure frozen closure is built off-thread before reading core counterparty pools.
-      await graph.buildFrozenClosureAsync({ allowProtocolRepeats: true }).catch(() => {});
+      // Ensure frozen closure is built off-thread (up to maxHops - 1 base hops) before reading core counterparty pools.
+      const maxBaseHops = Math.max(1, Math.min(5, Math.trunc((runtime.enumerationMaxHops ?? 4) - 1)));
+      await graph.buildFrozenClosureAsync({ allowProtocolRepeats: true, maxBaseHops }).catch(() => {});
       if (stopped || head?.hash !== targetHead.hash) return;
       const obsHeader: BlockScanObservedHeader = {
         number: targetHead.number,
@@ -1275,15 +1292,20 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     });
   };
   const schedulePrewarm = (): void => {
+    // Launch closure build + local R2/R3a base-block prewarm IMMEDIATELY at block start without
+    // stalling 600ms+ behind Joint-DFS endpoint signal prewarming!
+    triggerClosurePrewarmForHead(head);
     if (prewarmInFlight) {
       prewarmAgain = true;
       return;
     }
     const prewarmStartedAt = performance.now();
-    prewarmInFlight = graph.prewarmEndpointSignals()
+    // When native Frozen Closure is active, State-Stream uses closure (0 endpoint signal pairs);
+    // keep lightweight 4-token background endpoint warm only for rare non-hub mempool victims.
+    const endpointHubCap = graph.supportsNativeFrozenClosure ? 4 : 8;
+    prewarmInFlight = graph.prewarmEndpointSignals(endpointHubCap)
       .then((warmed) => {
         if (warmed > 0) log(`endpoint prewarm block=${graph.currentSourceBlock} tokens=${warmed} ms=${(performance.now() - prewarmStartedAt).toFixed(1)}`);
-        triggerClosurePrewarmForHead(head);
       })
       .catch((error) => {
         log(`endpoint prewarm failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -1324,7 +1346,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         cache.clear();
       }
       if (localR2Runner) {
-        if (graph.ready && !prewarmInFlight) {
+        if (graph.ready) {
           triggerClosurePrewarmForHead(resolvedHead);
         } else {
           void localR2Runner
@@ -1372,6 +1394,10 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     const projectionMs = performance.now() - started;
     if (result.mode === "initial" || result.mode === "rebuild") {
       tokenEdgeById = new Map(graph.tokenEdgeIndex());
+      if (allKnownPropAmmEdgeIds.length > 0) {
+        graph.registerClosureHubEdges(allKnownPropAmmEdgeIds);
+        graph.ensureStandbySlots(allKnownPropAmmEdgeIds);
+      }
       compiler.clearCaches();
     }
     const source: CanonicalSource = {

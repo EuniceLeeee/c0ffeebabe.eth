@@ -4659,6 +4659,16 @@ impl JointSessionState {
         hub_tokens: &[u32],
         allow_protocol_repeats: bool,
     ) -> Result<crate::closure::FrozenClosureStats> {
+        self.build_frozen_closure_with_hops(hub_tokens, allow_protocol_repeats, 5)
+    }
+
+    pub(crate) fn build_frozen_closure_with_hops(
+        &self,
+        hub_tokens: &[u32],
+        allow_protocol_repeats: bool,
+        max_base_hops: u8,
+    ) -> Result<crate::closure::FrozenClosureStats> {
+        let clamped_hops = max_base_hops.clamp(1, 5);
         if !self.valid {
             return Err(Error::from_reason(
                 "joint graph session must be initialized before building frozen closure",
@@ -4667,15 +4677,20 @@ impl JointSessionState {
         if let Ok(guard) = self.frozen_closure.read() {
             if let Some(existing) = guard.as_ref() {
                 if existing.base_revision() == self.base_revision
-                    && existing.allow_protocol_repeats() == allow_protocol_repeats
+                    && (existing.allow_protocol_repeats() || !allow_protocol_repeats)
+                    && existing.max_base_hops() >= clamped_hops
                     && existing.covers_all_hubs(hub_tokens, self.token_names.len())
                 {
                     return Ok(existing.stats(0.0));
                 }
             }
         }
-        let (table, stats) =
-            crate::closure::build_frozen_closure_timed(self, hub_tokens, allow_protocol_repeats)?;
+        let (table, stats) = crate::closure::build_frozen_closure_timed(
+            self,
+            hub_tokens,
+            allow_protocol_repeats,
+            clamped_hops,
+        )?;
         let mut guard = self
             .frozen_closure
             .write()
@@ -4777,10 +4792,18 @@ impl JointSessionState {
             }
         }
 
+        let req_max_hops = if overlay.max_hops.is_finite() && overlay.max_hops >= 2.0 {
+            (overlay.max_hops as usize).clamp(2, 6)
+        } else {
+            4
+        };
+        let needed_base_hops = (req_max_hops.saturating_sub(1) as u8).clamp(1, 5);
+
         let cached = self.frozen_closure();
         let needs_rebuild = match cached.as_ref() {
             Some(table) => {
                 (overlay.allow_protocol_repeats && !table.allow_protocol_repeats())
+                    || table.max_base_hops() < needed_base_hops
                     || !table.covers_all_hubs(&required_hubs, self.token_names.len())
             }
             None => true,
@@ -4792,19 +4815,37 @@ impl JointSessionState {
             let mut merged_hubs: Vec<u32> = Vec::with_capacity(
                 cached.as_ref().map_or(0, |t| t.hub_tokens().len())
                     + required_hubs.len()
-                    + overlay.funding_tokens.len(),
+                    + 16,
             );
-            if let Some(prev) = cached.as_ref() {
-                merged_hubs.extend_from_slice(prev.hub_tokens());
+            let mut seen_hubs: FxHashSet<u32> = FxHashSet::default();
+            let mut push_capped = |tid: u32| {
+                if merged_hubs.len() < 64 && seen_hubs.insert(tid) {
+                    merged_hubs.push(tid);
+                }
+            };
+            for &tid in &required_hubs {
+                push_capped(tid);
             }
-            merged_hubs.extend_from_slice(&required_hubs);
-            merged_hubs.extend_from_slice(overlay.funding_tokens);
+            if let Some(prev) = cached.as_ref() {
+                for &tid in prev.hub_tokens() {
+                    push_capped(tid);
+                }
+            }
+            // Never let 200+ mainnet flash tokens blow up H x H closure buckets; fundability is
+            // checked on every cycle vertex (including intermediate base tokens) at emission.
+            for &tid in overlay.funding_tokens.iter().take(16) {
+                push_capped(tid);
+            }
             let eff_proto = overlay.allow_protocol_repeats
                 || cached.as_ref().is_some_and(|t| t.allow_protocol_repeats());
+            let eff_base_hops = cached
+                .as_ref()
+                .map_or(needed_base_hops, |t| t.max_base_hops().max(needed_base_hops));
             let built = Arc::new(crate::closure::FrozenClosureTable::build(
                 self,
                 &merged_hubs,
                 eff_proto,
+                eff_base_hops,
             )?);
             if let Ok(mut guard) = self.frozen_closure.write() {
                 *guard = Some(Arc::clone(&built));

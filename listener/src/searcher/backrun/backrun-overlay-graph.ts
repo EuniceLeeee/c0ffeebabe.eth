@@ -46,7 +46,7 @@ import type { BackrunOverlayCycleCandidate, BackrunPostVictimEdgeQuote } from ".
 const WETH_LOWER = ADDR.WETH.toLowerCase();
 const ZERO_ADDR = "0x0000000000000000000000000000000000000000";
 const SLOT_ORDER_STEP = 268_435_456; // 2^28, matches Rust SLOT_ORDER_STEP
-const MAX_DYNAMIC_CLOSURE_HUBS = 24;
+const MAX_DYNAMIC_CLOSURE_HUBS = 64;
 const AUTO_CORE_HUB_LIMIT = 16;
 
 export interface BackrunEdgeRecord {
@@ -223,8 +223,8 @@ export interface NativeJointGraphSession {
   updateAndEnumerate(input: Record<string, unknown>, onCycle: (indices: number[], num: bigint, den: bigint) => void): unknown;
   enumerateWithOverlay(input: Record<string, unknown>, onCycle: (indices: number[], num: bigint, den: bigint) => void): unknown;
   enumerateWithOverlayAsync?(input: Record<string, unknown>): Promise<NativeAsyncOverlayResult>;
-  buildFrozenClosure?(hubTokens: Uint32Array, allowProtocolRepeats?: boolean): FrozenClosureBuildStats;
-  buildFrozenClosureAsync?(hubTokens: Uint32Array, allowProtocolRepeats?: boolean): Promise<FrozenClosureBuildStats>;
+  buildFrozenClosure?(hubTokens: Uint32Array, allowProtocolRepeats?: boolean, maxBaseHops?: number): FrozenClosureBuildStats;
+  buildFrozenClosureAsync?(hubTokens: Uint32Array, allowProtocolRepeats?: boolean, maxBaseHops?: number): Promise<FrozenClosureBuildStats>;
   getClosureCorePools?(maxPools?: number): Uint32Array | readonly number[];
   enumerateWithFrozenClosure?(input: Record<string, unknown>, onCycle: (indices: number[], num: bigint, den: bigint) => void): unknown;
   enumerateWithFrozenClosureAsync?(input: Record<string, unknown>): Promise<NativeAsyncOverlayResult>;
@@ -453,6 +453,7 @@ export class BackrunOverlayGraph {
   private closureBaseRevision = 0;
   private closureBuiltRevision = -1;
   private closureBuiltAllowProtocolRepeats = true;
+  private closureBuiltMaxBaseHops = 0;
   private readonly closureBuiltHubTokenIds = new Set<number>();
   private closureBuildInFlight: Promise<FrozenClosureBuildStats | undefined> | undefined;
 
@@ -569,7 +570,7 @@ export class BackrunOverlayGraph {
     return added;
   }
 
-  /** Current dynamic closure hub token set `H` (funding + registered PropAMM/overlay endpoints + Top-16 auto core hubs, capped at 24). */
+  /** Current dynamic closure hub token set `H` (registered PropAMM/overlay endpoints + Top-16 auto core hubs + core funding, capped at 64). */
   getClosureHubTokens(): readonly string[] {
     const ordered: string[] = [];
     const seen = new Set<string>();
@@ -579,13 +580,32 @@ export class BackrunOverlayGraph {
       seen.add(addr);
       ordered.push(addr);
     };
-    for (const t of this.defaultFundingTokens) add(t);
+    if (this.defaultFundingSet.has(WETH_LOWER)) add(WETH_LOWER);
+    // Prioritize active PropAMM/standby overlay endpoints and Top-16 2-Pool-Core hubs FIRST so
+    // 200+ long-tail flash tokens in `defaultFundingTokens` can NEVER starve active overlay hubs.
     for (const t of this.registeredClosureHubTokens) add(t);
     for (const t of this.autoCoreHubTokens) add(t);
     for (const t of this.liquidityHubs) {
       if (this.coreKeptTokens.has(t)) add(t);
     }
+    const coreFunding = this.defaultFundingTokens
+      .filter((t) => this.coreKeptTokens.has(t.toLowerCase()))
+      .sort((a, b) => this.tokenDegree(b.toLowerCase()) - this.tokenDegree(a.toLowerCase()));
+    for (const t of coreFunding) add(t);
+    for (const t of this.defaultFundingTokens) {
+      if (ordered.length >= 2 && this.coreKeptTokens.size > 0 && !this.coreKeptTokens.has(t.toLowerCase())) {
+        continue;
+      }
+      add(t);
+    }
     return Object.freeze(ordered.sort());
+  }
+
+  private tokenDegree(addrLower: string): number {
+    return (
+      (this.outgoingEdgesByToken.get(addrLower)?.length ?? 0) +
+      (this.incomingEdgesByToken.get(addrLower)?.length ?? 0)
+    );
   }
 
   private collectClosureHubTokenIds(extraTokens?: Iterable<string>): number[] {
@@ -596,14 +616,24 @@ export class BackrunOverlayGraph {
       if (!ids.has(tid) && ids.size >= MAX_DYNAMIC_CLOSURE_HUBS) return;
       ids.add(tid);
     };
-    for (const t of this.defaultFundingTokens) addAddr(t);
-    for (const t of this.registeredClosureHubTokens) addAddr(t);
+    if (this.defaultFundingSet.has(WETH_LOWER)) addAddr(WETH_LOWER);
     if (extraTokens) {
       for (const t of extraTokens) addAddr(t);
     }
+    for (const t of this.registeredClosureHubTokens) addAddr(t);
     for (const t of this.autoCoreHubTokens) addAddr(t);
     for (const t of this.liquidityHubs) {
       if (this.coreKeptTokens.has(t)) addAddr(t);
+    }
+    const coreFunding = this.defaultFundingTokens
+      .filter((t) => this.coreKeptTokens.has(t.toLowerCase()))
+      .sort((a, b) => this.tokenDegree(b.toLowerCase()) - this.tokenDegree(a.toLowerCase()));
+    for (const t of coreFunding) addAddr(t);
+    for (const t of this.defaultFundingTokens) {
+      if (ids.size >= 2 && this.coreKeptTokens.size > 0 && !this.coreKeptTokens.has(t.toLowerCase())) {
+        continue;
+      }
+      addAddr(t);
     }
     return [...ids].sort((a, b) => a - b);
   }
@@ -624,16 +654,25 @@ export class BackrunOverlayGraph {
   buildFrozenClosure(options: {
     readonly extraHubTokens?: Iterable<string>;
     readonly allowProtocolRepeats?: boolean;
+    readonly maxBaseHops?: number;
   } = {}): FrozenClosureBuildStats | undefined {
     if (!this.session || typeof this.session.buildFrozenClosure !== "function") return undefined;
     const hubIds = this.collectClosureHubTokenIds(options.extraHubTokens);
     if (hubIds.length < 2) return undefined;
     const allowProtocolRepeats = options.allowProtocolRepeats ?? true;
+    const maxBaseHops = Math.max(1, Math.min(5, Math.trunc(options.maxBaseHops ?? 5)));
     const rev = this.closureBaseRevision;
-    const stats = this.session.buildFrozenClosure(Uint32Array.from(hubIds), allowProtocolRepeats);
+    const stats =
+      options.maxBaseHops !== undefined
+        ? this.session.buildFrozenClosure(Uint32Array.from(hubIds), allowProtocolRepeats, maxBaseHops)
+        : this.session.buildFrozenClosure(Uint32Array.from(hubIds), allowProtocolRepeats);
     if (this.closureBaseRevision === rev) {
       this.closureBuiltRevision = rev;
       this.closureBuiltAllowProtocolRepeats = allowProtocolRepeats;
+      this.closureBuiltMaxBaseHops = Math.max(
+        this.closureBuiltRevision === rev ? this.closureBuiltMaxBaseHops : 0,
+        maxBaseHops,
+      );
       this.closureBuiltHubTokenIds.clear();
       for (const id of hubIds) this.closureBuiltHubTokenIds.add(id);
     }
@@ -647,30 +686,39 @@ export class BackrunOverlayGraph {
   async buildFrozenClosureAsync(options: {
     readonly extraHubTokens?: Iterable<string>;
     readonly allowProtocolRepeats?: boolean;
+    readonly maxBaseHops?: number;
   } = {}): Promise<FrozenClosureBuildStats | undefined> {
     if (!this.session) return undefined;
     const hubIds = this.collectClosureHubTokenIds(options.extraHubTokens);
     if (hubIds.length < 2) return undefined;
     const allowProtocolRepeats = options.allowProtocolRepeats ?? true;
+    const maxBaseHops = Math.max(1, Math.min(5, Math.trunc(options.maxBaseHops ?? 5)));
     const rev = this.closureBaseRevision;
     if (
       this.closureBuiltRevision === rev &&
       (this.closureBuiltAllowProtocolRepeats || !allowProtocolRepeats) &&
+      this.closureBuiltMaxBaseHops >= maxBaseHops &&
       hubIds.every((id) => this.closureBuiltHubTokenIds.has(id))
     ) {
       if (typeof this.session.buildFrozenClosure === "function") {
-        return this.session.buildFrozenClosure(Uint32Array.from(hubIds), this.closureBuiltAllowProtocolRepeats);
+        return options.maxBaseHops !== undefined
+          ? this.session.buildFrozenClosure(Uint32Array.from(hubIds), this.closureBuiltAllowProtocolRepeats, maxBaseHops)
+          : this.session.buildFrozenClosure(Uint32Array.from(hubIds), this.closureBuiltAllowProtocolRepeats);
       }
       return undefined;
     }
     if (typeof this.session.buildFrozenClosureAsync === "function") {
-      const pending = this.session.buildFrozenClosureAsync(Uint32Array.from(hubIds), allowProtocolRepeats);
+      const pending =
+        options.maxBaseHops !== undefined
+          ? this.session.buildFrozenClosureAsync(Uint32Array.from(hubIds), allowProtocolRepeats, maxBaseHops)
+          : this.session.buildFrozenClosureAsync(Uint32Array.from(hubIds), allowProtocolRepeats);
       this.closureBuildInFlight = pending;
       try {
         const stats = await pending;
         if (this.closureBaseRevision === rev) {
           this.closureBuiltRevision = rev;
           this.closureBuiltAllowProtocolRepeats = allowProtocolRepeats;
+          this.closureBuiltMaxBaseHops = Math.max(this.closureBuiltMaxBaseHops, maxBaseHops);
           this.closureBuiltHubTokenIds.clear();
           for (const id of hubIds) this.closureBuiltHubTokenIds.add(id);
         }
@@ -701,7 +749,7 @@ export class BackrunOverlayGraph {
       ) {
         const hubIds = this.collectClosureHubTokenIds();
         if (hubIds.length >= 2) {
-          this.buildFrozenClosure({ allowProtocolRepeats: true });
+          this.buildFrozenClosure({ allowProtocolRepeats: true, maxBaseHops: 3 });
         }
       }
       const rawPoolIds = this.session.getClosureCorePools(Math.max(cap * 2, cap + 32));
@@ -972,6 +1020,7 @@ export class BackrunOverlayGraph {
     );
     this.closureBaseRevision++;
     this.closureBuiltRevision = -1;
+    this.closureBuiltMaxBaseHops = 0;
     this.closureBuiltHubTokenIds.clear();
     this.closureBuildInFlight = undefined;
   }
@@ -1123,6 +1172,7 @@ export class BackrunOverlayGraph {
     this.autoCoreHubTokens = [];
     this.closureBaseRevision++;
     this.closureBuiltRevision = -1;
+    this.closureBuiltMaxBaseHops = 0;
     this.closureBuiltHubTokenIds.clear();
     this.closureBuildInFlight = undefined;
     this.buyOffersByToken.clear();
@@ -1543,7 +1593,7 @@ export class BackrunOverlayGraph {
           typeof this.session.buildFrozenClosure === "function")
       ) {
         try {
-          await this.buildFrozenClosureAsync({ allowProtocolRepeats: true });
+          await this.buildFrozenClosureAsync({ allowProtocolRepeats: true, maxBaseHops: 3 });
         } catch {
           // Never fail endpoint prewarm if native closure build encounters an unexpected state.
         }
@@ -1888,6 +1938,7 @@ export class BackrunOverlayGraph {
     this.endpointPairsCache.clear();
     this.closureBaseRevision++;
     this.closureBuiltRevision = -1;
+    this.closureBuiltMaxBaseHops = 0;
     this.closureBuiltHubTokenIds.clear();
     this.closureBuildInFlight = undefined;
 
@@ -2091,9 +2142,11 @@ export class BackrunOverlayGraph {
   private closureCoversOverlayTokens(
     overlayHubTokens: readonly string[],
     allowProtocolRepeats: boolean,
+    neededBaseHops: number,
   ): boolean {
     if (this.closureBuiltRevision !== this.closureBaseRevision) return false;
     if (allowProtocolRepeats && !this.closureBuiltAllowProtocolRepeats) return false;
+    if (this.closureBuiltMaxBaseHops < neededBaseHops) return false;
     for (const tok of overlayHubTokens) {
       const tid = this.tokenIdByAddr.get(tok);
       if (tid !== undefined && !this.closureBuiltHubTokenIds.has(tid)) return false;
@@ -2104,12 +2157,15 @@ export class BackrunOverlayGraph {
   private ensureClosureReadySync(
     overlayHubTokens: readonly string[],
     allowProtocolRepeats: boolean,
+    maxHops: number,
   ): void {
-    if (this.closureCoversOverlayTokens(overlayHubTokens, allowProtocolRepeats)) return;
+    const neededBaseHops = Math.max(1, Math.min(5, Math.trunc(maxHops) - 1));
+    if (this.closureCoversOverlayTokens(overlayHubTokens, allowProtocolRepeats, neededBaseHops)) return;
     if (typeof this.session?.buildFrozenClosure === "function") {
       this.buildFrozenClosure({
         extraHubTokens: overlayHubTokens,
         allowProtocolRepeats: allowProtocolRepeats || this.closureBuiltAllowProtocolRepeats,
+        maxBaseHops: Math.max(neededBaseHops, this.closureBuiltMaxBaseHops),
       });
     }
   }
@@ -2117,8 +2173,10 @@ export class BackrunOverlayGraph {
   private async ensureClosureReadyAsync(
     overlayHubTokens: readonly string[],
     allowProtocolRepeats: boolean,
+    maxHops: number,
   ): Promise<void> {
-    if (this.closureCoversOverlayTokens(overlayHubTokens, allowProtocolRepeats)) return;
+    const neededBaseHops = Math.max(1, Math.min(5, Math.trunc(maxHops) - 1));
+    if (this.closureCoversOverlayTokens(overlayHubTokens, allowProtocolRepeats, neededBaseHops)) return;
     if (
       typeof this.session?.buildFrozenClosureAsync === "function" ||
       typeof this.session?.buildFrozenClosure === "function"
@@ -2126,6 +2184,7 @@ export class BackrunOverlayGraph {
       await this.buildFrozenClosureAsync({
         extraHubTokens: overlayHubTokens,
         allowProtocolRepeats: allowProtocolRepeats || this.closureBuiltAllowProtocolRepeats,
+        maxBaseHops: Math.max(neededBaseHops, this.closureBuiltMaxBaseHops),
       });
     }
   }
@@ -2140,7 +2199,7 @@ export class BackrunOverlayGraph {
     const startSession = this.session;
     const collected = this.createOverlayCycleCollector(prepared, this.edgeIdBySlot, startSession);
     if (prepared.mode === "closure" && typeof this.session!.enumerateWithFrozenClosure === "function") {
-      this.ensureClosureReadySync(prepared.overlayHubTokens, prepared.allowProtocolRepeats);
+      this.ensureClosureReadySync(prepared.overlayHubTokens, prepared.allowProtocolRepeats, Number(prepared.rustInput.maxHops ?? 4));
       this.session!.enumerateWithFrozenClosure(prepared.rustInput, collected.onCycle);
       return collected.finalize(performance.now() - tRust, true);
     }
@@ -2170,14 +2229,27 @@ export class BackrunOverlayGraph {
       (typeof startSession!.enumerateWithFrozenClosureAsync === "function" ||
         typeof startSession!.enumerateWithFrozenClosure === "function")
     ) {
-      await this.ensureClosureReadyAsync(prepared.overlayHubTokens, prepared.allowProtocolRepeats);
+      await this.ensureClosureReadyAsync(
+        prepared.overlayHubTokens,
+        prepared.allowProtocolRepeats,
+        Number(prepared.rustInput.maxHops ?? 4),
+      );
       if (this.session !== startSession || this.closureBaseRevision !== startRev) {
         // Base graph slots/session mutated while building closure; fail closed rather than feeding
         // stale `prepared.rustInput` slot indices into mutated Rust state.
         return collected.finalize(performance.now() - tRust, true);
       }
+      const postBuildRustInput = options.strictDeadline
+        ? prepared.rustInput
+        : {
+            ...prepared.rustInput,
+            deadlineAtMs: Math.max(
+              Number(prepared.rustInput.deadlineAtMs ?? 0),
+              Date.now() + Math.max(10, options.minRustBudgetMs ?? 10),
+            ),
+          };
       if (typeof startSession!.enumerateWithFrozenClosureAsync === "function") {
-        const asyncRes = await startSession!.enumerateWithFrozenClosureAsync(prepared.rustInput);
+        const asyncRes = await startSession!.enumerateWithFrozenClosureAsync(postBuildRustInput);
         if (this.session !== startSession) {
           return collected.finalize(performance.now() - tRust, true);
         }
@@ -2185,7 +2257,7 @@ export class BackrunOverlayGraph {
           collected.onCycle(cycle.indices, cycle.num, cycle.den);
         }
       } else {
-        startSession!.enumerateWithFrozenClosure!(prepared.rustInput, collected.onCycle);
+        startSession!.enumerateWithFrozenClosure!(postBuildRustInput, collected.onCycle);
       }
       return collected.finalize(performance.now() - tRust, true);
     }

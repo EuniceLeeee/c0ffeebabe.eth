@@ -136,6 +136,7 @@ pub(crate) struct FrozenClosureTable {
     hub_tokens: Vec<u32>,
     hub_set: FxHashSet<u32>,
     allow_protocol_repeats: bool,
+    max_base_hops: u8,
     buckets: FxHashMap<(u32, u32), Vec<FrozenBasePath>>,
     total_paths: usize,
 }
@@ -170,6 +171,11 @@ impl FrozenClosureTable {
     #[inline]
     pub(crate) fn allow_protocol_repeats(&self) -> bool {
         self.allow_protocol_repeats
+    }
+
+    #[inline]
+    pub(crate) fn max_base_hops(&self) -> u8 {
+        self.max_base_hops
     }
 
     #[inline]
@@ -210,7 +216,9 @@ impl FrozenClosureTable {
         session: &JointSessionState,
         hub_tokens: &[u32],
         allow_protocol_repeats: bool,
+        max_base_hops: u8,
     ) -> Result<Self> {
+        let clamped_max_base_hops = max_base_hops.clamp(1, 5);
         if !session.is_valid() {
             return Err(Error::from_reason(
                 "joint graph session must be initialized before building frozen closure",
@@ -234,6 +242,7 @@ impl FrozenClosureTable {
                 hub_tokens: hubs,
                 hub_set,
                 allow_protocol_repeats,
+                max_base_hops: clamped_max_base_hops,
                 buckets: FxHashMap::default(),
                 total_paths: 0,
             });
@@ -341,6 +350,7 @@ impl FrozenClosureTable {
 
         // Pass 3: 2-hop base paths (`src -> m -> dst`).
         // All 2-hop paths with `src != dst` are guaranteed simple (`m != src && m != dst`).
+        if clamped_max_base_hops >= 2 {
         for m in 0..tokens_len {
             if !is_out1_of_hub[m] || !is_in1_of_hub[m] {
                 continue;
@@ -378,8 +388,10 @@ impl FrozenClosureTable {
                 }
             }
         }
+        }
 
         // Pass 4: 3-hop base paths (`src -> m1 -> m2 -> dst`).
+        if clamped_max_base_hops >= 3 {
         for m1 in 0..tokens_len {
             if !is_out1_of_hub[m1] {
                 continue;
@@ -445,18 +457,22 @@ impl FrozenClosureTable {
                 }
             }
         }
+        }
 
-        // Pass 4b: 4-hop and 5-hop base paths via bounded iterative frontier DP.
-        synthesize_4_and_5_hop_paths(
-            session,
-            &is_hub,
-            &is_out1_of_hub,
-            &is_in1_of_hub,
-            &from_hubs_by_tok,
-            &to_hubs_by_tok,
-            allow_protocol_repeats,
-            &mut raw_buckets,
-        );
+        // Pass 4b: 4-hop and 5-hop base paths via bounded iterative frontier DP (only when maxHops >= 5).
+        if clamped_max_base_hops >= 4 {
+            synthesize_4_and_5_hop_paths(
+                session,
+                &is_hub,
+                &is_out1_of_hub,
+                &is_in1_of_hub,
+                &from_hubs_by_tok,
+                &to_hubs_by_tok,
+                allow_protocol_repeats,
+                clamped_max_base_hops >= 5,
+                &mut raw_buckets,
+            );
+        }
 
         // Pass 5: Exact BigUint materialization, descending sort, and P0-6 pool-diversity selection.
         let mut buckets: FxHashMap<(u32, u32), Vec<FrozenBasePath>> =
@@ -476,6 +492,7 @@ impl FrozenClosureTable {
             hub_tokens: hubs,
             hub_set,
             allow_protocol_repeats,
+            max_base_hops: clamped_max_base_hops,
             buckets,
             total_paths,
         })
@@ -1127,6 +1144,7 @@ fn synthesize_4_and_5_hop_paths(
     from_hubs_by_tok: &[Vec<(u32, Vec<u32>)>],
     to_hubs_by_tok: &[Vec<(u32, Vec<u32>)>],
     allow_protocol_repeats: bool,
+    include_5hop: bool,
     raw_buckets: &mut FxHashMap<(u32, u32), BucketBuilder>,
 ) {
     let tokens_len = session.token_names().len();
@@ -1358,7 +1376,7 @@ fn synthesize_4_and_5_hop_paths(
             }
         }
 
-        if is_in2_of_hub[t3_idx] {
+        if include_5hop && is_in2_of_hub[t3_idx] {
             get_condensed_out(t3_idx, &mut condensed_out_cache, &mut grouped);
             let out_pairs = condensed_out_cache[t3_idx].as_ref().unwrap();
             for &(t4, ref e4_list) in out_pairs {
@@ -2800,9 +2818,11 @@ pub(crate) fn build_frozen_closure_timed(
     session: &JointSessionState,
     hub_tokens: &[u32],
     allow_protocol_repeats: bool,
+    max_base_hops: u8,
 ) -> Result<(FrozenClosureTable, FrozenClosureStats)> {
     let started = Instant::now();
-    let table = FrozenClosureTable::build(session, hub_tokens, allow_protocol_repeats)?;
+    let table =
+        FrozenClosureTable::build(session, hub_tokens, allow_protocol_repeats, max_base_hops)?;
     let build_ms = started.elapsed().as_secs_f64() * 1000.0;
     let stats = table.stats(build_ms);
     Ok((table, stats))

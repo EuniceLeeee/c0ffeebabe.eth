@@ -1673,13 +1673,19 @@ impl JointGraphSession {
         &self,
         hub_tokens: Uint32Array,
         allow_protocol_repeats: Option<bool>,
+        max_base_hops: Option<u32>,
     ) -> Result<FrozenClosureBuildStats> {
         let guard = self
             .inner
             .read()
             .map_err(|_| Error::from_reason("joint graph session lock poisoned"))?;
+        let hops = max_base_hops.unwrap_or(5).clamp(1, 5) as u8;
         guard
-            .build_frozen_closure(hub_tokens.as_ref(), allow_protocol_repeats.unwrap_or(true))
+            .build_frozen_closure_with_hops(
+                hub_tokens.as_ref(),
+                allow_protocol_repeats.unwrap_or(true),
+                hops,
+            )
             .map(Into::into)
     }
 
@@ -1688,11 +1694,13 @@ impl JointGraphSession {
         &self,
         hub_tokens: Uint32Array,
         allow_protocol_repeats: Option<bool>,
+        max_base_hops: Option<u32>,
     ) -> AsyncTask<BuildFrozenClosureTask> {
         AsyncTask::new(BuildFrozenClosureTask {
             session: Arc::clone(&self.inner),
             hub_tokens: hub_tokens.as_ref().to_vec(),
             allow_protocol_repeats: allow_protocol_repeats.unwrap_or(true),
+            max_base_hops: max_base_hops.unwrap_or(5).clamp(1, 5) as u8,
         })
     }
 
@@ -1786,6 +1794,7 @@ pub struct BuildFrozenClosureTask {
     session: Arc<RwLock<joint_dfs::JointSessionState>>,
     hub_tokens: Vec<u32>,
     allow_protocol_repeats: bool,
+    max_base_hops: u8,
 }
 
 #[napi]
@@ -1799,7 +1808,11 @@ impl Task for BuildFrozenClosureTask {
             .read()
             .map_err(|_| Error::from_reason("joint graph session lock poisoned"))?;
         guard
-            .build_frozen_closure(&self.hub_tokens, self.allow_protocol_repeats)
+            .build_frozen_closure_with_hops(
+                &self.hub_tokens,
+                self.allow_protocol_repeats,
+                self.max_base_hops,
+            )
             .map(Into::into)
     }
 

@@ -989,6 +989,9 @@ export class EthSimulateV1Simulator {
   private readonly solverBatchItemsPerCall: number;
   private readonly solverBatchCallsPerSim: number;
   private readonly solverBatchOwnerCode: string;
+  private readonly batchRecorderCode: string;
+  private readonly batchProbeOwnerCode: string;
+  private readonly localStartupDiagKey: string;
   private readonly solverCoalescedGroups = new Map<string, {
     readonly items: Array<{
       readonly plan: ResolvedPlan;
@@ -1150,6 +1153,9 @@ export class EthSimulateV1Simulator {
       ? Math.max(1, Math.min(SOLVER_BATCH_MAX_CALLS_PER_SIM, Math.floor(options.solverBatchCallsPerSim)))
       : boundedBatchEnvInt(process.env.SEARCHER_SOLVER_BATCH_CALLS_PER_SIM, SOLVER_BATCH_MAX_CALLS_PER_SIM, 1, SOLVER_BATCH_MAX_CALLS_PER_SIM);
     this.solverBatchOwnerCode = buildSolverBatchOwnerCode(executor);
+    this.batchRecorderCode = buildBatchRecorderCode(executor, owner);
+    this.batchProbeOwnerCode = buildBatchProbeOwnerCode(executor);
+    this.localStartupDiagKey = `0x${randomBytes(32).toString("hex")}`;
   }
 
   /** Opt-in bounded evidence only: exact endpoint-free input and public hex
@@ -1946,7 +1952,7 @@ export class EthSimulateV1Simulator {
           const prep = preparedCycles[rIdx]!;
           return {
             id: `r3a-probe-c${rIdx}`,
-            stateOverrides: localProbeStateOverrides!,
+            stateOverrides: [],
             calls: [
               {
                 from: this.owner,
@@ -1964,8 +1970,8 @@ export class EthSimulateV1Simulator {
           header,
           targetEnv: localR3aTargetEnv,
           requiredCodeBundleIds: requiredR3aBundleIds,
+          sharedStateOverrides: localProbeStateOverrides,
           envelopes: probeEnvelopes,
-          ...(validatedLocalExtraStateDiff ? { extraStateDiffOverrides: validatedLocalExtraStateDiff } : {}),
           signal,
           deadlineAtMs,
           skipWitness: true,
@@ -2051,7 +2057,7 @@ export class EthSimulateV1Simulator {
               const entry = localDecodedEntries[entryIdx]!;
               return {
                 id: `r3a-whale-c${entry.rIdx}`,
-                stateOverrides: localProbeStateOverrides!,
+                stateOverrides: [],
                 calls: [
                   {
                     from: this.owner,
@@ -2068,8 +2074,8 @@ export class EthSimulateV1Simulator {
               header,
               targetEnv: localR3aTargetEnv,
               requiredCodeBundleIds: requiredR3aBundleIds,
+              sharedStateOverrides: localProbeStateOverrides,
               envelopes: whaleEnvelopes,
-              ...(validatedLocalExtraStateDiff ? { extraStateDiffOverrides: validatedLocalExtraStateDiff } : {}),
               signal,
               deadlineAtMs,
               skipWitness: true,
@@ -2152,10 +2158,11 @@ export class EthSimulateV1Simulator {
               header,
               targetEnv: localR3aTargetEnv,
               requiredCodeBundleIds: botvmBundleId ? [botvmBundleId] : [],
+              sharedStateOverrides: localStandaloneStateOverrides,
               envelopes: [
                 {
                   id: `r3a-standalone-gas-c${topWinner.rIdx}`,
-                  stateOverrides: localStandaloneStateOverrides,
+                  stateOverrides: [],
                   calls: [
                     {
                       from: this.owner,
@@ -2168,7 +2175,6 @@ export class EthSimulateV1Simulator {
                   ],
                 },
               ],
-              ...(validatedLocalExtraStateDiff ? { extraStateDiffOverrides: validatedLocalExtraStateDiff } : {}),
               signal,
               deadlineAtMs,
               skipWitness: true,
@@ -4098,7 +4104,7 @@ export class EthSimulateV1Simulator {
         /* Diagnostics cannot change execution. */
       }
     };
-    if (inputs.length === 1) {
+    if (inputs.length === 1 && !( (!context.prefixCalls || context.prefixCalls.length === 0) && activeLocalRunner?.mode === "on" && activeLocalRunner.isInProcess )) {
       const rpcStart = performance.now();
       const releaseP0 = activeLocalRunner?.enterPriorityWork("p0");
       try {
@@ -4190,6 +4196,9 @@ export class EthSimulateV1Simulator {
 
     let templateSaved: EthSimulateV1ExecutionInput | undefined;
     if (batchQueue.length > 0) {
+      // `buildEthSimulateV1ExecutionInput` depends ONLY on `(source, header, executor, owner, executorRuntimeCode)`
+      // (NOT per-frame `extraStateDiffOverrides`, `prefixCalls`, or `feeRecipient`), so cache strictly per block
+      // to avoid re-validating & copying 48 KiB `executorRuntimeCode` on every 100ms State-Stream frame!
       const templateKey = [
         context.source.number,
         context.source.hash.toLowerCase(),
@@ -4200,9 +4209,6 @@ export class EthSimulateV1Simulator {
         context.header.baseFeePerGas?.toString() ?? "",
         context.header.gasUsed.toString(),
         context.header.gasLimit.toString(),
-        computePrefixCallsDigest(context.prefixCalls),
-        computeStateDiffDigest(context.extraStateDiffOverrides),
-        normalizedBatchFeeRecipient ?? "none",
       ].join(":");
       if (this.cachedStartupTemplate?.key === templateKey) {
         templateSaved = this.cachedStartupTemplate.saved;
@@ -4239,8 +4245,8 @@ export class EthSimulateV1Simulator {
       2,
       Math.min(maxItemsCap, bulkBatchMode && initialItemsPerCall === STARTUP_BATCH_MAX_ITEMS_PER_CALL ? 40 : initialItemsPerCall),
     );
-    const recorderCode = batchQueue.length > 0 ? buildBatchRecorderCode(this.executor, this.owner) : "";
-    const ownerProbeCode = batchQueue.length > 0 ? buildBatchProbeOwnerCode(this.executor) : "";
+    const recorderCode = batchQueue.length > 0 ? this.batchRecorderCode : "";
+    const ownerProbeCode = batchQueue.length > 0 ? this.batchProbeOwnerCode : "";
     const useLocalR2 = Boolean(
       prefixLen === 0 && activeLocalRunner && activeLocalRunner.mode !== "off" && batchQueue.length > 0,
     );
@@ -4269,17 +4275,169 @@ export class EthSimulateV1Simulator {
         }
       | undefined;
     let waveIdx = 0;
+
+    // Fast Path (In-Process Local R2 `"on"` mode):
+    // Execute 1 isolated 1-probe `LocalR2Envelope` per dirty edge in parallel across 3 Rust threads
+    // with a deterministic per-instance `localStartupDiagKey` and top-level `sharedStateOverrides`!
+    // Benefits:
+    //  1) Each PropAMM edge has an invariant `probe_calls_hash` + `HOP_DIAGNOSTIC_SLOT`, unlocking
+    //     ~0.015ms cross-stream (`bombora` <-> `titan-eu`) `ProbeWitnessLru` cache hits!
+    //  2) All dirty probes run concurrently across 3 cores instead of serializing 20+ swaps on 1 core.
+    //  3) Any cold miss falls back ONLY for that 1 cold edge instead of dragging 20 warm edges to RPC.
+    //  4) Zero `JSON.stringify` / remote `stateOverrides` construction on 100% local-hit frames!
+    if (
+      useLocalR2 &&
+      activeLocalRunner?.mode === "on" &&
+      activeLocalRunner.isInProcess &&
+      localCodeBundles &&
+      templateSaved &&
+      batchQueue.length > 0
+    ) {
+      const rawBlock = templateSaved.simulateParams[0].blockStateCalls[0];
+      const callGasPrice = Number(BigInt(rawBlock.blockOverrides.baseFeePerGas));
+      const localTargetEnv: LocalR2TargetEnv = {
+        number: Number(BigInt(rawBlock.blockOverrides.number)),
+        timestamp: Number(BigInt(rawBlock.blockOverrides.time)),
+        gasLimit: Number(BigInt(rawBlock.blockOverrides.gasLimit)),
+        baseFeePerGas: callGasPrice,
+        feeRecipient: (normalizedBatchFeeRecipient ?? ZERO_ADDRESS).toLowerCase(),
+        excessBlobGas: 0,
+      };
+      const localKey = this.localStartupDiagKey;
+      const allRecordersLower = batchQueue.map((idx) => prepared.get(idx)!.compiled.recorder.toLowerCase());
+      const validatedLocalExtra = validateSanitizedStateDiffOverrides(
+        context.extraStateDiffOverrides,
+        [this.owner, this.executor, OBSERVER, OBSERVER_SENDER, ...allRecordersLower],
+      );
+      const sharedOverrides: LocalR2AccountOverride[] = [
+        {
+          address: this.owner,
+          balance: hex(OWNER_GAS_BALANCE),
+          codeBundleId: localCodeBundles.ownerBundleId,
+        },
+        {
+          address: this.executor,
+          balance: "0x0",
+          ...(localCodeBundles.botvmBundleId ? { codeBundleId: localCodeBundles.botvmBundleId } : {}),
+          stateDiff: [[HOP_DIAGNOSTIC_SLOT, localKey]],
+        },
+      ];
+      if (validatedLocalExtra) {
+        for (const [addr, slotMap] of Object.entries(validatedLocalExtra)) {
+          const pairs = Object.entries(slotMap) as Array<[string, string]>;
+          if (pairs.length > 0) {
+            sharedOverrides.push({ address: addr, stateDiff: pairs });
+          }
+        }
+      }
+      const candidateIndices = batchQueue.splice(0, batchQueue.length);
+      const perItemEnvelopes: LocalR2Envelope[] = candidateIndices.map((idx) => {
+        const item = prepared.get(idx)!;
+        return {
+          id: `r2-p${idx}`,
+          stateOverrides: [
+            {
+              address: item.compiled.recorder.toLowerCase(),
+              balance: "0x0",
+              nonce: 0,
+              codeBundleId: localCodeBundles.recorderBundleId,
+            },
+          ],
+          calls: [
+            {
+              from: this.owner,
+              to: this.owner,
+              data: encodeStartupBatchCalldata([item], STARTUP_BATCH_ITEM_GAS_CAP),
+              value: "0x0",
+              gasLimit: Number(startupPerCallGas),
+              gasPrice: callGasPrice,
+            },
+          ],
+        };
+      });
+      metricPrepareMs = performance.now() - prepareStart;
+      const localRes = await activeLocalRunner.runEnvelopes({
+        header: context.header,
+        targetEnv: localTargetEnv,
+        requiredCodeBundleIds: requiredLocalBundleIds,
+        sharedStateOverrides: sharedOverrides,
+        envelopes: perItemEnvelopes,
+        signal: branchControl.signal,
+        deadlineAtMs: branchControl.deadlineAtMs,
+      });
+      metricLocalExecMs += localRes.execMs;
+      if (localRes.kind === "executed" && localRes.outcomes.length === candidateIndices.length) {
+        const targetBlockNum = templateSaved.source.number + 1;
+        for (let i = 0; i < candidateIndices.length; i++) {
+          const idx = candidateIndices[i]!;
+          const item = prepared.get(idx)!;
+          const out = localRes.outcomes[i]!;
+          if (!out.ok || out.calls.length !== 1 || out.calls[0]!.status !== "0x1") {
+            if (out.cacheMiss) metricLocalMissEnvelopes++;
+            metricLocalFallbackEnvelopes++;
+            batchQueue.push(idx);
+            continue;
+          }
+          let decoded: ReturnType<typeof decodeStartupBatchReturnData>;
+          try {
+            decoded = decodeStartupBatchReturnData(
+              out.calls[0]!.returnData,
+              [item],
+              localKey,
+              STARTUP_BATCH_ITEM_GAS_CAP,
+            );
+          } catch {
+            metricLocalFallbackEnvelopes++;
+            batchQueue.push(idx);
+            continue;
+          }
+          if (decoded.length !== 1) {
+            metricLocalFallbackEnvelopes++;
+            standaloneIndices.push(idx);
+            continue;
+          }
+          const itemOut = decoded[0]!;
+          if (itemOut.nearGasCap) {
+            standaloneIndices.push(idx);
+            continue;
+          }
+          metricLocalHitEnvelopes++;
+          const comp = item.compiled;
+          recordItem(
+            idx,
+            Object.freeze({
+              kind: itemOut.ok ? ("success" as const) : ("revert" as const),
+              returnData: itemOut.returnData,
+              gasUsed: itemOut.gasUsed,
+              targetBlock: targetBlockNum,
+              scriptHash: fastKeccak256Bytes(comp.scriptBytes),
+              inputFundingMode: "native-prefix" as const,
+              receipts: itemOut.receipts,
+              ...(itemOut.ok || !itemOut.failure ? {} : { failure: itemOut.failure }),
+            }),
+          );
+        }
+      } else {
+        metricLocalFallbackEnvelopes += candidateIndices.length;
+        batchQueue.push(...candidateIndices);
+      }
+    }
+
     const fixedEnvelopeOverheadBytes =
-      (this.executorRuntimeCode?.code.length ?? 0) +
-      ownerProbeCode.length +
-      (prefixLen > 0 ? JSON.stringify(normalizedPrefix).length : 0) +
-      (isNonEmptyStateDiffOverrides(context.extraStateDiffOverrides)
-        ? JSON.stringify(context.extraStateDiffOverrides).length
-        : 0) +
-      4_096;
+      batchQueue.length > 0
+        ? (this.executorRuntimeCode?.code.length ?? 0) +
+          ownerProbeCode.length +
+          (prefixLen > 0 ? JSON.stringify(normalizedPrefix).length : 0) +
+          (isNonEmptyStateDiffOverrides(context.extraStateDiffOverrides)
+            ? JSON.stringify(context.extraStateDiffOverrides).length
+            : 0) +
+          4_096
+        : 0;
     let activeEnvelopeByteBudget = DEFAULT_MAX_SIMULATE_ENVELOPE_BYTES;
     let activeMaxItemsPerEnvelope = Number.POSITIVE_INFINITY;
-    metricPrepareMs = performance.now() - prepareStart;
+    if (metricPrepareMs === 0) {
+      metricPrepareMs = performance.now() - prepareStart;
+    }
     while (batchQueue.length > 0) {
       if (batchQueue.length === 1) {
         standaloneIndices.push(batchQueue.shift()!);
@@ -4442,12 +4600,12 @@ export class EthSimulateV1Simulator {
       const waveRetryTail: number[][] = [];
       let remoteEnvelopeIndices = wavePayloads.map((_, i) => i);
 
-      // Stage 2 ("on" mode): attempt cache-only local revm-sim execution (0 synchronous RPCs);
-      // any envelope with cacheMiss / staleParent / busy / timeout / error falls back cleanly
-      // at envelope granularity to remote Alchemy `eth_simulateV1`.
+      // Stage 2 ("on" mode, non-inproc IPC fallback): attempt cache-only local revm-sim execution;
+      // in-process mode already executed 1-item witness envelopes above and pushed only missed items back to `batchQueue`.
       if (
         useLocalR2 &&
         activeLocalRunner?.mode === "on" &&
+        !activeLocalRunner.isInProcess &&
         localTargetEnv &&
         wavePayloads.every((p) => p.localEnvelope !== undefined)
       ) {

@@ -1,0 +1,644 @@
+import assert from "node:assert/strict";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import test from "node:test";
+import { RuntimeAmountProgram } from "../../adapters/runtime-amount-program.js";
+import { bytesToHex } from "../../shared/compiler/encoder.js";
+import { ADDR } from "../../shared/constants/addresses.js";
+import { loadBotVmV4RuntimeCode } from "../../shared/executor/botvm-executor.js";
+import type { EffectiveMidRow } from "../blockscan-effective-mid.js";
+import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
+import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
+import { BackrunOverlayGraph } from "../backrun/backrun-overlay-graph.js";
+import type { TokenEdge } from "../planner/token-graph.js";
+import { EthSimulateV1Simulator, type StartupPrefixInput } from "../simulator/eth-simulate-v1.js";
+import {
+  StateStreamLocalR2Runner,
+  type LocalR2BaseAccount,
+  type LocalR2StorageEntry,
+} from "../simulator/r2-local.js";
+import { deriveEdgeTaxonomy } from "../strategy-taxonomy.js";
+
+const E18 = 10n ** 18n;
+const WETH = ADDR.WETH.toLowerCase();
+const USDC = ADDR.USDC.toLowerCase();
+
+const addrN = (n: number): string => `0x${n.toString(16).padStart(40, "0")}`;
+const word32 = (n: bigint): string => `0x${n.toString(16).padStart(64, "0")}`;
+
+interface TestEdgeSpec {
+  readonly edgeId: string;
+  readonly poolAddress: string;
+  readonly tokenIn: string;
+  readonly tokenOut: string;
+  readonly quote?: { readonly amountIn: bigint; readonly amountOut: bigint };
+}
+
+function makeTokenEdge(spec: TestEdgeSpec): TokenEdge {
+  return {
+    adapterId: "test:swap",
+    target: spec.poolAddress.toLowerCase(),
+    instanceKey: spec.poolAddress.toLowerCase(),
+    tokenIn: spec.tokenIn.toLowerCase(),
+    tokenOut: spec.tokenOut.toLowerCase(),
+    canonicalEdgeId: spec.edgeId,
+    slotKind: "swap",
+    ...deriveEdgeTaxonomy("swap", undefined),
+  } as unknown as TokenEdge;
+}
+
+function makePricingPublication(specs: readonly TestEdgeSpec[], block = 26_680_000): BlockScanStateSnapshot {
+  const edges = Object.freeze(specs.map(makeTokenEdge));
+  const hash = `0x${block.toString(16).padStart(64, "0")}`;
+  const rows = new Map<string, EffectiveMidRow>();
+  specs.forEach((spec, idx) => {
+    if (!spec.quote) return;
+    const edge = edges[idx]!;
+    rows.set(spec.edgeId, {
+      edgeId: spec.edgeId,
+      status: "quoted",
+      effectiveMid: Number(spec.quote.amountOut) / Number(spec.quote.amountIn),
+      amountIn: spec.quote.amountIn,
+      amountOut: spec.quote.amountOut,
+      instanceKey: edge.target.toLowerCase(),
+      tokenIn: edge.tokenIn,
+      tokenOut: edge.tokenOut,
+    } as EffectiveMidRow);
+  });
+  return {
+    graph: { edges },
+    sourceBlock: block,
+    sourceBlockHash: hash,
+    generation: 1,
+    effectiveMids: {
+      source: { number: block, hash, generation: 1 },
+      reference: "default",
+      referenceWethInput: 1n,
+      complete: true,
+      wallMs: 0,
+      rows,
+    },
+  } as unknown as BlockScanStateSnapshot;
+}
+
+test("Track B1 Live Fix 1: 228 flash tokens never starve PropAMM closure hubs; maxBaseHops=3 skips 4/5-hop build and auto-upgrades on maxHops=6", async () => {
+  const flashTokens: string[] = [WETH];
+  for (let i = 1; i <= 227; i++) {
+    flashTokens.push(addrN(0x70_000 + i));
+  }
+  const propTokens: string[] = [];
+  for (let i = 1; i <= 26; i++) {
+    propTokens.push(addrN(0x80_000 + i));
+  }
+
+  const specs: TestEdgeSpec[] = [];
+  // 227 long-tail flash tokens (2-pool core connected to WETH so they have native tokenIds)
+  for (let i = 1; i < flashTokens.length; i++) {
+    const ft = flashTokens[i]!;
+    const p1 = addrN(0x90_000 + i * 2);
+    const p2 = addrN(0x90_000 + i * 2 + 1);
+    specs.push(
+      { edgeId: `ft-in-${i}`, poolAddress: p1, tokenIn: WETH, tokenOut: ft, quote: { amountIn: E18, amountOut: E18 } },
+      { edgeId: `ft-out-${i}`, poolAddress: p2, tokenIn: ft, tokenOut: WETH, quote: { amountIn: E18, amountOut: (E18 * 99n) / 100n } },
+    );
+  }
+  // 26 active PropAMM tokens with 1 base counterparty pool + 1 dormant standby PropAMM pool each
+  const standbyIds: string[] = [];
+  for (let i = 0; i < propTokens.length; i++) {
+    const pt = propTokens[i]!;
+    const pBase = addrN(0xa0_000 + i * 2);
+    const pProp = addrN(0xa0_000 + i * 2 + 1);
+    const sbId = `prop-${i}:pt->weth`;
+    standbyIds.push(sbId);
+    specs.push(
+      { edgeId: `base-${i}:weth->pt`, poolAddress: pBase, tokenIn: WETH, tokenOut: pt, quote: { amountIn: E18, amountOut: E18 } },
+      { edgeId: `base-${i}:pt->weth`, poolAddress: pBase, tokenIn: pt, tokenOut: WETH, quote: { amountIn: E18, amountOut: (E18 * 99n) / 100n } },
+      { edgeId: sbId, poolAddress: pProp, tokenIn: pt, tokenOut: WETH },
+    );
+  }
+  // Add a 5-hop chain between WETH -> m1 -> m2 -> m3 -> m4 -> propTokens[25] for maxHops=6 upgrade test
+  const m1 = addrN(0xb1001);
+  const m2 = addrN(0xb1002);
+  const m3 = addrN(0xb1003);
+  const m4 = addrN(0xb1004);
+  const chainToks = [WETH, m1, m2, m3, m4, propTokens[25]!];
+  for (let h = 0; h < chainToks.length - 1; h++) {
+    const u = chainToks[h]!;
+    const v = chainToks[h + 1]!;
+    const pA = addrN(0xb2000 + h * 2);
+    const pB = addrN(0xb2000 + h * 2 + 1);
+    specs.push(
+      { edgeId: `ch5-f-${h}`, poolAddress: pA, tokenIn: u, tokenOut: v, quote: { amountIn: E18, amountOut: E18 } },
+      { edgeId: `ch5-b-${h}`, poolAddress: pB, tokenIn: v, tokenOut: u, quote: { amountIn: E18, amountOut: (E18 * 95n) / 100n } },
+    );
+  }
+
+  const graph = new BackrunOverlayGraph();
+  graph.applyPricing(makePricingPublication(specs));
+  graph.setDefaultFundingTokens(flashTokens);
+  assert.equal(graph.ensureStandbySlots(standbyIds), standbyIds.length);
+
+  const hubs = graph.getClosureHubTokens();
+  assert.ok(hubs.length <= 64, `hubs length ${hubs.length} must respect MAX_DYNAMIC_CLOSURE_HUBS=64`);
+  assert.ok(hubs.includes(WETH));
+  for (const pt of propTokens) {
+    assert.ok(hubs.includes(pt), `PropAMM token ${pt} must NOT be starved by 228 flash tokens`);
+  }
+
+  // Prebuild with maxBaseHops=3 (production maxHops=4 fast build)
+  await graph.buildFrozenClosureAsync({ allowProtocolRepeats: true, maxBaseHops: 3 });
+
+  // PropAMM token #25 (was past old cap 24!) MUST engage Frozen Closure with maxHops=4
+  const res4 = await graph.enumerateWithPostVictimOverlayAsync(
+    [{ edgeId: standbyIds[25]!, amountIn: E18, amountOut: (E18 * 105n) / 100n }],
+    { fundingTokens: flashTokens, maxHops: 4, minSpreadBps: 10 },
+  );
+  assert.equal(res4.usedFrozenClosure, true, "26th PropAMM token must hit Frozen Closure instead of 28ms Joint-DFS");
+  assert.ok(res4.candidates.some((c) => c.edgeIds.join("->") === `base-25:weth->pt->${standbyIds[25]}`));
+
+  // Querying maxHops=6 on the same revision must automatically upgrade maxBaseHops from 3 to 5 and find the 6-hop cycle!
+  const res6 = await graph.enumerateWithPostVictimOverlayAsync(
+    [{ edgeId: standbyIds[25]!, amountIn: E18, amountOut: (E18 * 105n) / 100n }],
+    { fundingTokens: [WETH], maxHops: 6, minSpreadBps: 10 },
+  );
+  assert.equal(res6.usedFrozenClosure, true);
+  assert.ok(
+    res6.candidates.some((c) => c.hops === 6 && c.edgeIds[c.edgeIds.length - 1] === standbyIds[25]),
+    "upgraded maxBaseHops=5 closure must discover 6-hop cycle",
+  );
+});
+
+test("Track B1 Live Fix 2: In-process local R2 1-item witness envelopes hit ProbeWitnessLru across bombora & titan-eu (including 1-probe frames) and isolate single cold misses", async (t) => {
+  // Minimal mock ERC20 + Constant-Rate Pool bytecode:
+  // Pool contract at POOL_A & POOL_B: when called with any calldata, reads storage slot 0 (rate),
+  // then transfers `rate` of TOKEN_OUT from itself to EXECUTOR by calling TOKEN_OUT.transfer(EXECUTOR, rate).
+  // Even simpler: use a real BotVM v4 startup prefix probe on a minimal 2-token ERC-20 mock!
+  const OWNER = addrN(0xc001);
+  const EXECUTOR = addrN(0xc002);
+  const BOMBORA = addrN(0xc0b0);
+  const TITAN = addrN(0xc0b1);
+  const TOK_IN = WETH;
+  const TOK_OUT = USDC;
+  const POOL_WARM = addrN(0xc101);
+  const POOL_COLD = addrN(0xc102);
+
+  // Minimal ERC20 bytecode supporting:
+  // - balanceOf(addr) [0x70a08231]: returns SLOAD(keccak256(abi.encode(addr, 0))) -> simplify: SLOAD(addr)!
+  // - transfer(to, amt) [0xa9059cbb]: SSTORE(caller, SLOAD(caller) - amt), SSTORE(to, SLOAD(to) + amt), return 1
+  // - approve(spender, amt) [0x095ea7b3]: return 1
+  // Bytecode (pure EVM, < 90 bytes):
+  // selector = shr(224, calldataload(0))
+  // if selector == 0x70a08231: mstore(0, sload(calldataload(4))); return(0, 32)
+  // if selector == 0xa9059cbb:
+  //   to = calldataload(4); amt = calldataload(36)
+  //   sstore(caller, sub(sload(caller), amt))
+  //   sstore(to, add(sload(to), amt))
+  //   mstore(0, 1); return(0, 32)
+  // default: mstore(0, 1); return(0, 32)
+  const bBalanceOf = "5b6004355460005260206000f3";
+  const bTransfer = "5b60243560043581335403335580548201905550600160005260206000f3";
+  const bDeposit = "5b33543401335500";
+  const bDefault = "600160005260206000f3";
+  // header length: 6 + 10 + 10 + 9 = 35 (0x23) + bDefault (10) -> bBalanceOf at 45 (0x2d)
+  const offBal = 35 + bDefault.length / 2;
+  const offTrf = offBal + bBalanceOf.length / 2;
+  const offDep = offTrf + bTransfer.length / 2;
+  const simpleErc20Code =
+    "0x60003560e01c" +
+    `806370a082311460${offBal.toString(16).padStart(2, "0")}57` +
+    `8063a9059cbb1460${offTrf.toString(16).padStart(2, "0")}57` +
+    `63d0e30db01460${offDep.toString(16).padStart(2, "0")}57` +
+    bDefault +
+    bBalanceOf +
+    bTransfer +
+    bDeposit;
+
+  // Pool swap(recipient): selector 0x11111111 + abi.encode(recipient)
+  // Reads rate = SLOAD(0), calls TOK_OUT.transfer(recipient, rate), returns rate.
+  const makePoolCode = (tokOut: string): string => {
+    const tokPush = `73${tokOut.slice(2)}`;
+    return (
+      "0x63a9059cbb60e01b600052" +
+      "600435600452" +
+      "600054" + // [rate]
+      "80602452" + // [rate]
+      "602060006044600080" +
+      tokPush +
+      "5af1" + // [ok, rate]
+      "603f57600080fd5b" +
+      "60005260206000f3"
+    );
+  };
+
+  const botvm = loadBotVmV4RuntimeCode(OWNER);
+  const header: BlockScanObservedHeader = {
+    number: 26_680_010,
+    hash: "0x" + "11".repeat(32),
+    parentHash: "0x" + "10".repeat(32),
+    timestamp: 1_800_000_000,
+    baseFeePerGas: 1_000_000_000n,
+    gasLimit: 60_000_000n,
+    gasUsed: 15_000_000n,
+    transactionHashes: [],
+  };
+
+  const baseAccounts: LocalR2BaseAccount[] = [
+    { address: OWNER, balance: "0xde0b6b3a7640000", nonce: 1 },
+    { address: EXECUTOR, balance: "0x0", nonce: 1, code: botvm.code },
+    { address: BOMBORA, balance: "0x0", nonce: 0, exists: false },
+    { address: TITAN, balance: "0x0", nonce: 0, exists: false },
+    { address: TOK_IN, balance: "0x0", nonce: 1, code: simpleErc20Code },
+    { address: TOK_OUT, balance: "0x0", nonce: 1, code: simpleErc20Code },
+    { address: POOL_WARM, balance: "0x0", nonce: 1, code: makePoolCode(TOK_OUT) },
+    // Intentionally OMIT POOL_COLD from runner so POOL_COLD triggers a single-item cacheMiss!
+  ];
+  const slotAddr = (a: string) => `0x${a.slice(2).padStart(64, "0")}`;
+  const baseStorage: LocalR2StorageEntry[] = [
+    { address: TOK_IN, slot: slotAddr(EXECUTOR), value: word32(0n) },
+    { address: TOK_IN, slot: slotAddr(POOL_WARM), value: word32(100n * E18) },
+    { address: TOK_OUT, slot: slotAddr(EXECUTOR), value: word32(0n) },
+    { address: TOK_OUT, slot: slotAddr(POOL_WARM), value: word32(1_000_000n * E18) },
+    { address: POOL_WARM, slot: word32(0n), value: word32(3100n * E18) },
+  ];
+
+  // Reference oracle has POOL_COLD too so remote eth_simulateV1 fallback succeeds for POOL_COLD!
+  const refRunner = new StateStreamLocalR2Runner({
+    mode: "on",
+    enableBackgroundLearner: false,
+    maxThreads: 1,
+  });
+  t.after(() => refRunner.close());
+  await refRunner.setBlock({
+    header,
+    feeRecipient: BOMBORA,
+    baseAccounts: [
+      ...baseAccounts,
+      { address: POOL_COLD, balance: "0x0", nonce: 1, code: makePoolCode(TOK_OUT) },
+    ],
+    baseStorage: [
+      ...baseStorage,
+      { address: TOK_IN, slot: slotAddr(POOL_COLD), value: word32(100n * E18) },
+      { address: TOK_OUT, slot: slotAddr(POOL_COLD), value: word32(1_000_000n * E18) },
+      { address: POOL_COLD, slot: word32(0n), value: word32(3200n * E18) },
+    ],
+    triggerPrewarm: false,
+  });
+
+  let remoteSimRpcCalls = 0;
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", async () => {
+      const rpc = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const handle = async (item: { id: number; method: string; params: unknown[] }) => {
+        assert.equal(item.method, "eth_simulateV1");
+        remoteSimRpcCalls++;
+        const bsc = (item.params[0] as { blockStateCalls: Array<Record<string, unknown>> }).blockStateCalls[0]!;
+        const bo = bsc.blockOverrides as Record<string, string>;
+        const rawOv = (bsc.stateOverrides ?? {}) as Record<
+          string,
+          { balance?: string; code?: string; stateDiff?: Record<string, string> }
+        >;
+        const calls = bsc.calls as Array<{ from: string; to: string; data: string; gas: string; gasPrice: string }>;
+        const knownSet = new Set([...baseAccounts.map((a) => a.address.toLowerCase()), POOL_COLD]);
+        const ovs = Object.entries(rawOv).map(([addr, ov]) => ({
+          address: addr,
+          ...(ov.balance !== undefined
+            ? { balance: ov.balance }
+            : !knownSet.has(addr.toLowerCase())
+              ? { balance: "0x0", nonce: 0 }
+              : {}),
+          ...(ov.code !== undefined ? { code: ov.code } : {}),
+          ...(ov.stateDiff ? { stateDiff: Object.entries(ov.stateDiff) as Array<[string, string]> } : {}),
+        }));
+        const out = await refRunner.runEnvelopes({
+          header,
+          targetEnv: {
+            number: Number(BigInt(bo.number!)),
+            timestamp: Number(BigInt(bo.time!)),
+            gasLimit: Number(BigInt(bo.gasLimit!)),
+            baseFeePerGas: Number(BigInt(bo.baseFeePerGas!)),
+            feeRecipient: (bo.feeRecipient ?? BOMBORA).toLowerCase(),
+            excessBlobGas: 0,
+          },
+          requiredCodeBundleIds: [],
+          envelopes: [
+            {
+              id: "remote-fb",
+              stateOverrides: ovs,
+              calls: calls.map((c) => ({
+                from: c.from,
+                to: c.to,
+                data: c.data,
+                value: "0x0",
+                gasLimit: Number(BigInt(c.gas)),
+                gasPrice: Number(BigInt(c.gasPrice)),
+              })),
+            },
+          ],
+          skipWitness: true,
+        });
+        return {
+          jsonrpc: "2.0",
+          id: item.id,
+          result: [
+            {
+              number: bo.number,
+              hash: "0x" + "ee".repeat(32),
+              parentHash: header.hash,
+              timestamp: bo.time,
+              gasLimit: bo.gasLimit,
+              baseFeePerGas: bo.baseFeePerGas,
+              gasUsed: "0x5208",
+              calls: (out.outcomes[0]?.calls ?? []).map((c) => ({
+                status: c.status,
+                gasUsed: c.gasUsed,
+                returnData: c.returnData,
+                logs: [],
+              })),
+            },
+          ],
+        };
+      };
+      const outJson = Array.isArray(rpc) ? await Promise.all(rpc.map(handle)) : await handle(rpc);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(outJson));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  t.after(() => new Promise<void>((r) => server.close(() => r())));
+  const rpcUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  const runner = new StateStreamLocalR2Runner({
+    mode: "on",
+    enableBackgroundLearner: false,
+    maxThreads: 3,
+  });
+  t.after(() => runner.close());
+  await runner.setBlock({
+    header,
+    feeRecipient: BOMBORA,
+    baseAccounts,
+    baseStorage,
+    triggerPrewarm: false,
+  });
+
+  const sim = new EthSimulateV1Simulator(rpcUrl, EXECUTOR, OWNER, botvm, false, undefined, {
+    localR2Runner: runner,
+  });
+
+  // Encode simple BotVM leg program: transfer amountIn of TOK_IN to pool, then call pool.swap(EXECUTOR)
+  const makeSwapProbeInput = (pool: string): StartupPrefixInput => {
+    const transferCalldata =
+      "0xa9059cbb" + pool.slice(2).padStart(64, "0") + E18.toString(16).padStart(64, "0");
+    const swapCalldata = "0x11111111" + EXECUTOR.slice(2).padStart(64, "0");
+    const prog = new RuntimeAmountProgram()
+      .directCall(TOK_IN, transferCalldata)
+      .directCall(pool, swapCalldata);
+    return {
+      amount: E18,
+      legs: [{ tokenIn: TOK_IN, tokenOut: TOK_OUT, program: bytesToHex(prog.bytes()) }],
+    };
+  };
+
+  const warmProbe = makeSwapProbeInput(POOL_WARM);
+  const coldProbe = makeSwapProbeInput(POOL_COLD);
+  const source = { number: header.number, hash: header.hash, generation: 1 };
+  const ctrl = { signal: new AbortController().signal, deadlineAtMs: Date.now() + 5_000 };
+
+  // 1. Single-item (`inputs.length === 1`) warm probe MUST execute locally with 0 remote RPCs!
+  const resBombora = await sim.simulateStartupPrefixBatch(
+    [warmProbe],
+    {
+      source,
+      header,
+      blockFeeRecipient: BOMBORA,
+      extraStateDiffOverrides: { [POOL_WARM]: { [word32(0n)]: word32(3150n * E18) } },
+    },
+    ctrl,
+  );
+  assert.equal(remoteSimRpcCalls, 0, "1-item warm R2 probe must execute locally with 0 remote RPCs");
+  assert.equal(resBombora.length, 1);
+  assert.equal(resBombora[0]!.kind, "success");
+  assert.equal(resBombora[0]!.receipts[1]!.amountOut, 3150n * E18);
+
+  // 2. Cross-stream titan-eu frame with identical POOL_WARM slot value MUST hit ProbeWitnessLru!
+  const beforeWitness = runner.witnessStats()!;
+  const resTitan = await sim.simulateStartupPrefixBatch(
+    [warmProbe],
+    {
+      source,
+      header,
+      blockFeeRecipient: TITAN,
+      extraStateDiffOverrides: { [POOL_WARM]: { [word32(0n)]: word32(3150n * E18) } },
+    },
+    ctrl,
+  );
+  const afterWitness = runner.witnessStats()!;
+  assert.equal(remoteSimRpcCalls, 0);
+  assert.equal(resTitan[0]!.receipts[1]!.amountOut, 3150n * E18);
+  assert.equal(
+    afterWitness.witnessHits,
+    beforeWitness.witnessHits + 1,
+    "cross-stream titan-eu probe must hit ProbeWitnessLru",
+  );
+
+  // 3. Mixed [warmProbe, coldProbe, coldProbe2]: warmProbe hits locally (0 RPC), ONLY the 2 cold probes fall back to 1 remote BatchProbe RPC!
+  let hitEnvs = 0;
+  let missEnvs = 0;
+  const resMixed = await sim.simulateStartupPrefixBatch(
+    [warmProbe, coldProbe, structuredClone(coldProbe)],
+    {
+      source,
+      header,
+      blockFeeRecipient: TITAN,
+      extraStateDiffOverrides: { [POOL_WARM]: { [word32(0n)]: word32(3150n * E18) } },
+    },
+    {
+      ...ctrl,
+      onBatchMetrics: (m) => {
+        hitEnvs = m.localHitEnvelopes ?? 0;
+        missEnvs = m.localMissEnvelopes ?? 0;
+      },
+    },
+  );
+  assert.equal(hitEnvs, 1, "warm sibling probe must succeed locally");
+  assert.equal(missEnvs, 2, "only the cold probes must miss locally");
+  assert.equal(remoteSimRpcCalls, 1, "only 1 remote fallback RPC for the cold probes");
+  assert.equal(resMixed[0]!.receipts[1]!.amountOut, 3150n * E18);
+  assert.equal(resMixed[1]!.receipts[1]!.amountOut, 3200n * E18);
+  assert.equal(resMixed[2]!.receipts[1]!.amountOut, 3200n * E18);
+});
+
+test("Track B1 Live Fix 3: 1-RTT debug_traceCall prestateTracer learns multi-slot contracts without stateOverrides/stateDiff taint, and incremental prewarm survives transient 429", async (t) => {
+  const CALLER = addrN(0xd001);
+  const TARGET = addrN(0xd002);
+  const FEE_RECIP = addrN(0xd003);
+  const SLOT_CANON_A = word32(1n);
+  const SLOT_CANON_ZERO = word32(2n);
+  const SLOT_TAINTED = word32(3n);
+
+  // TARGET contract returns SLOAD(1) + SLOAD(2) + SLOAD(3):
+  // push1 1 sload; push1 2 sload add; push1 3 sload add; push1 0 mstore; push1 32 push1 0 return
+  const targetCode = "0x600154600254016003540160005260206000f3";
+
+  const header: BlockScanObservedHeader = {
+    number: 26_680_020,
+    hash: "0x" + "22".repeat(32),
+    parentHash: "0x" + "21".repeat(32),
+    timestamp: 1_800_000_120,
+    baseFeePerGas: 1_000_000_000n,
+    gasLimit: 60_000_000n,
+    gasUsed: 15_000_000n,
+    transactionHashes: [],
+  };
+
+  let traceCalls = 0;
+  let throttledOnce = false;
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const batch = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Array<{
+        id: number;
+        method: string;
+        params: unknown[];
+      }>;
+      // Inject 1 transient Alchemy CU/s throttle response to verify automatic backoff retry!
+      if (!throttledOnce) {
+        throttledOnce = true;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify(
+            batch.map((b) => ({
+              jsonrpc: "2.0",
+              id: b.id,
+              error: {
+                code: 429,
+                message: "Your app has exceeded its compute units per second capacity.",
+              },
+            })),
+          ),
+        );
+        return;
+      }
+      const replies = batch.map((item) => {
+        if (item.method === "debug_traceCall") {
+          traceCalls++;
+          // Return prestate including OVERRIDDEN caller balance (must be ignored!) and OVERRIDDEN
+          // SLOT_TAINTED value 999 (must be ignored and fetched canonically as 30 via eth_getStorageAt!)
+          return {
+            jsonrpc: "2.0",
+            id: item.id,
+            result: {
+              [CALLER]: { balance: word32(999_999n * E18) },
+              [TARGET]: {
+                balance: "0x0",
+                nonce: 1,
+                code: targetCode,
+                storage: {
+                  [SLOT_CANON_A]: word32(10n),
+                  [SLOT_CANON_ZERO]: word32(0n),
+                  [SLOT_TAINTED]: word32(999n),
+                },
+              },
+            },
+          };
+        }
+        if (item.method === "eth_getBalance") {
+          return { jsonrpc: "2.0", id: item.id, result: "0x1000000000000000" };
+        }
+        if (item.method === "eth_getTransactionCount") {
+          return { jsonrpc: "2.0", id: item.id, result: "0x1" };
+        }
+        if (item.method === "eth_getCode") {
+          const a = String(item.params[0]).toLowerCase();
+          return { jsonrpc: "2.0", id: item.id, result: a === TARGET ? targetCode : "0x" };
+        }
+        if (item.method === "eth_getStorageAt") {
+          const slot = String(item.params[1]).toLowerCase();
+          const val =
+            slot === SLOT_CANON_A
+              ? word32(10n)
+              : slot === SLOT_TAINTED
+                ? word32(30n)
+                : word32(0n);
+          return { jsonrpc: "2.0", id: item.id, result: val };
+        }
+        return { jsonrpc: "2.0", id: item.id, error: { code: -32601, message: "method not found" } };
+      });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(replies));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  t.after(() => new Promise<void>((r) => server.close(() => r())));
+  const rpcUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  const runner = new StateStreamLocalR2Runner({
+    mode: "on",
+    rpcUrl,
+    enableBackgroundLearner: true,
+    maxThreads: 2,
+  });
+  t.after(() => runner.close());
+
+  await runner.setBlock({
+    header,
+    feeRecipient: FEE_RECIP,
+    baseAccounts: [
+      { address: CALLER, balance: "0x1000000000000000", nonce: 1 },
+      { address: FEE_RECIP, balance: "0x0", nonce: 0, exists: false },
+    ],
+    baseStorage: [],
+    triggerPrewarm: false,
+  });
+
+  const targetEnv = {
+    number: header.number + 1,
+    timestamp: header.timestamp + 12,
+    gasLimit: Number(header.gasLimit),
+    baseFeePerGas: Number(header.baseFeePerGas),
+    feeRecipient: FEE_RECIP,
+  };
+
+  // Frame 1: Cold miss on TARGET (with stateDiff overriding SLOT_TAINTED = 999) triggers 1-RTT prestateTracer learner
+  const coldOut = await runner.runEnvelopes({
+    header,
+    targetEnv,
+    requiredCodeBundleIds: [],
+    sharedStateOverrides: [{ address: CALLER, balance: "0xde0b6b3a7640000" }],
+    extraStateDiffOverrides: { [TARGET]: { [SLOT_TAINTED]: word32(999n) } },
+    envelopes: [
+      {
+        id: "e1",
+        stateOverrides: [],
+        calls: [{ from: CALLER, to: TARGET, data: "0x", gasLimit: 200_000 }],
+      },
+    ],
+  });
+  assert.equal(coldOut.kind, "executed");
+  assert.equal(coldOut.outcomes[0]!.ok, false);
+  assert.ok(coldOut.outcomes[0]!.cacheMiss);
+
+  await runner.waitForLearner();
+  assert.equal(traceCalls, 1, "learner must use 1-RTT debug_traceCall prestateTracer and survive initial 429 throttle");
+
+  // Frame 2: WITHOUT extraStateDiffOverrides (withdrawal!), TARGET must read canonical base SLOT_TAINTED = 30 (10 + 0 + 30 = 40), NEVER tainted 999!
+  const warmOut = await runner.runEnvelopes({
+    header,
+    targetEnv,
+    requiredCodeBundleIds: [],
+    sharedStateOverrides: [{ address: CALLER, balance: "0xde0b6b3a7640000" }],
+    envelopes: [
+      {
+        id: "e2",
+        stateOverrides: [],
+        calls: [{ from: CALLER, to: TARGET, data: "0x", gasLimit: 200_000 }],
+      },
+    ],
+  });
+  assert.equal(warmOut.kind, "executed");
+  assert.equal(warmOut.outcomes[0]!.ok, true);
+  assert.equal(BigInt(warmOut.outcomes[0]!.calls[0]!.returnData), 40n, "StreamBaseCache must hold canonical 30 (never tainted 999)");
+});

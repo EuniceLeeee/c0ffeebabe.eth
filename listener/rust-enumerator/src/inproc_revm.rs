@@ -486,10 +486,9 @@ impl OverlayStreamDb {
                 if let Some(nonce) = ov.nonce {
                     existing.info.nonce = nonce;
                 }
-                if let Some(code) = &ov.code {
-                    let hash = code.hash_slow();
-                    override_codes.insert(hash, code.clone());
-                    existing.info = existing.info.clone().with_code(code.clone());
+                if let Some((hash, code)) = &ov.code {
+                    override_codes.insert(*hash, code.clone());
+                    existing.info = existing.info.clone().with_code_and_hash(code.clone(), *hash);
                 }
                 for &(slot, val) in &ov.state_diff {
                     existing.state_diff.insert(slot, val);
@@ -515,10 +514,9 @@ impl OverlayStreamDb {
             if let Some(nonce) = ov.nonce {
                 info.nonce = nonce;
             }
-            if let Some(code) = &ov.code {
-                let hash = code.hash_slow();
-                override_codes.insert(hash, code.clone());
-                info = info.with_code(code.clone());
+            if let Some((hash, code)) = &ov.code {
+                override_codes.insert(*hash, code.clone());
+                info = info.with_code_and_hash(code.clone(), *hash);
             }
             let mut state_diff = HashMap::with_capacity(ov.state_diff.len());
             for &(slot, val) in &ov.state_diff {
@@ -1129,6 +1127,8 @@ struct StreamRunR2Request {
     #[serde(default)]
     required_code_bundle_ids: Vec<String>,
     #[serde(default)]
+    shared_state_overrides: Vec<StreamAccountOverride>,
+    #[serde(default)]
     max_threads: Option<usize>,
     #[serde(default)]
     deadline_ms_from_now: Option<u64>,
@@ -1145,7 +1145,7 @@ struct ParsedOverride {
     address: Address,
     balance: Option<U256>,
     nonce: Option<u64>,
-    code: Option<Bytecode>,
+    code: Option<(B256, Bytecode)>,
     state_diff: Vec<(U256, U256)>,
 }
 
@@ -1548,7 +1548,7 @@ fn commit_base_changeset(
 
 fn parse_overrides(
     raw_overrides: &[StreamAccountOverride],
-    code_bundles: &HashMap<String, Bytecode>,
+    code_bundles: &HashMap<String, (B256, Bytecode)>,
     missing_bundles: &mut HashSet<String>,
 ) -> Result<Vec<ParsedOverride>> {
     let mut overrides = Vec::with_capacity(raw_overrides.len());
@@ -1563,12 +1563,13 @@ fn parse_overrides(
             }
             (Some(hex_code), None) => {
                 let bytes = parse_hex_bytes(hex_code)?;
-                Some(build_bytecode(bytes)?)
+                let hash = keccak256(&bytes);
+                Some((hash, build_bytecode(bytes)?))
             }
             (None, Some(bid)) => {
                 let norm_id = bid.trim().to_ascii_lowercase();
                 match code_bundles.get(&norm_id) {
-                    Some(bc) => Some(bc.clone()),
+                    Some((hash, bc)) => Some((*hash, bc.clone())),
                     None => {
                         missing_bundles.insert(norm_id);
                         None
@@ -1594,6 +1595,69 @@ fn parse_overrides(
     Ok(overrides)
 }
 
+/// Merge batch-wide `shared` overrides with per-envelope `local` overrides (`local` fields & slots
+/// take precedence over `shared` on the same address, matching `mergeExtraStateDiffIntoEnvelopes`).
+fn merge_shared_and_local_overrides(
+    shared: &[ParsedOverride],
+    local: &[ParsedOverride],
+) -> Vec<ParsedOverride> {
+    if shared.is_empty() {
+        return local.to_vec();
+    }
+    if local.is_empty() {
+        return shared.to_vec();
+    }
+    let mut out: Vec<ParsedOverride> = Vec::with_capacity(local.len() + shared.len());
+    let mut idx_by_addr: HashMap<Address, usize> = HashMap::with_capacity(local.len() + shared.len());
+    for ov in local {
+        if let Some(&pos) = idx_by_addr.get(&ov.address) {
+            let cur = &mut out[pos];
+            if ov.balance.is_some() {
+                cur.balance = ov.balance;
+            }
+            if ov.nonce.is_some() {
+                cur.nonce = ov.nonce;
+            }
+            if ov.code.is_some() {
+                cur.code = ov.code.clone();
+            }
+            for &(s, v) in &ov.state_diff {
+                if let Some(pair) = cur.state_diff.iter_mut().find(|p| p.0 == s) {
+                    pair.1 = v;
+                } else {
+                    cur.state_diff.push((s, v));
+                }
+            }
+        } else {
+            idx_by_addr.insert(ov.address, out.len());
+            out.push(ov.clone());
+        }
+    }
+    for ext in shared {
+        if let Some(&pos) = idx_by_addr.get(&ext.address) {
+            let cur = &mut out[pos];
+            if cur.balance.is_none() {
+                cur.balance = ext.balance;
+            }
+            if cur.nonce.is_none() {
+                cur.nonce = ext.nonce;
+            }
+            if cur.code.is_none() {
+                cur.code = ext.code.clone();
+            }
+            for &(s, v) in &ext.state_diff {
+                if !cur.state_diff.iter().any(|p| p.0 == s) {
+                    cur.state_diff.push((s, v));
+                }
+            }
+        } else {
+            idx_by_addr.insert(ext.address, out.len());
+            out.push(ext.clone());
+        }
+    }
+    out
+}
+
 /// Cryptographic 256-bit hash of the probe call sequence (independent of `streamName`
 /// and `stateOverrides`) for cross-stream `ProbeWitness` cache lookup.
 fn compute_probe_calls_hash(chain_id: u64, calls: &[ParsedCall]) -> B256 {
@@ -1614,16 +1678,20 @@ fn compute_probe_calls_hash(chain_id: u64, calls: &[ParsedCall]) -> B256 {
 
 fn parse_envelopes(
     chain_id: u64,
+    shared_raw_overrides: &[StreamAccountOverride],
     envelopes: &[StreamEnvelope],
-    code_bundles: &HashMap<String, Bytecode>,
+    code_bundles: &HashMap<String, (B256, Bytecode)>,
     default_base_fee: u64,
     skip_witness: bool,
 ) -> Result<(Vec<ParsedEnvelope>, Vec<String>)> {
     let mut missing_bundles: HashSet<String> = HashSet::new();
+    let shared_parsed =
+        parse_overrides(shared_raw_overrides, code_bundles, &mut missing_bundles)?;
     let mut parsed = Vec::with_capacity(envelopes.len());
 
     for (idx, env) in envelopes.iter().enumerate() {
-        let overrides = parse_overrides(&env.state_overrides, code_bundles, &mut missing_bundles)?;
+        let local_overrides = parse_overrides(&env.state_overrides, code_bundles, &mut missing_bundles)?;
+        let overrides = merge_shared_and_local_overrides(&shared_parsed, &local_overrides);
         let mut calls = Vec::with_capacity(env.calls.len());
         for call in &env.calls {
             let value = match call.value.as_deref() {
@@ -2429,7 +2497,7 @@ struct ActiveStreamBlock {
 
 #[derive(Default)]
 struct EngineState {
-    code_bundles: HashMap<String, Bytecode>,
+    code_bundles: HashMap<String, (B256, Bytecode)>,
     persistent_codes: BoundedPersistentCodes,
     active: Option<ActiveStreamBlock>,
 }
@@ -2501,6 +2569,7 @@ impl EngineCore {
                 .collect();
             let (parsed, mut missing_inline) = parse_envelopes(
                 req.chain_id,
+                &req.shared_state_overrides,
                 &req.envelopes,
                 &guard.code_bundles,
                 block_env.basefee,
@@ -2993,10 +3062,10 @@ impl InProcessRevmEngine {
             return Err(err_msg("registerCodeBundle: empty bundle_id"));
         }
         let bytes = parse_hex_bytes(&code_hex)?;
+        let actual = keccak256(&bytes);
         // Enforce strict keccak256 content-hash integrity when bundle_id is a 32-byte hash (P0-10).
         if norm_id.starts_with("0x") && norm_id.len() == 66 {
             let declared = parse_b256(&norm_id)?;
-            let actual = keccak256(&bytes);
             if actual != declared {
                 return Err(err_msg(format!(
                     "codeBundleId mismatch: declared {declared:#x} != keccak256(code) {actual:#x}"
@@ -3009,7 +3078,7 @@ impl InProcessRevmEngine {
             .state
             .write()
             .map_err(|_| err_msg("inproc revm state lock poisoned"))?;
-        guard.code_bundles.insert(norm_id, bc);
+        guard.code_bundles.insert(norm_id, (actual, bc));
         Ok(true)
     }
 
@@ -3027,7 +3096,7 @@ impl InProcessRevmEngine {
         let (_block_env, profile) = build_stream_block_env(&req.target_env)?;
 
         // Validate ALL codeBundles (strict keccak256 match) before mutating state (P0-10 / P0-11).
-        let mut validated_bundles: Vec<(String, Bytecode)> =
+        let mut validated_bundles: Vec<(String, (B256, Bytecode))> =
             Vec::with_capacity(req.code_bundles.len());
         for bundle in &req.code_bundles {
             let declared_id = parse_b256(&bundle.id)?;
@@ -3038,7 +3107,7 @@ impl InProcessRevmEngine {
                     "codeBundleId mismatch: declared {declared_id:#x} != keccak256(code) {actual_hash:#x}"
                 )));
             }
-            validated_bundles.push((format!("{declared_id:#x}"), build_bytecode(bytes)?));
+            validated_bundles.push((format!("{declared_id:#x}"), (actual_hash, build_bytecode(bytes)?)));
         }
 
         let mut guard = self

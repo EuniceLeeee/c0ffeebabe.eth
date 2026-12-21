@@ -31,14 +31,14 @@ const HARD_MAX_LOCAL_THREADS = 2;
 const HARD_MAX_INPROC_THREADS = 3;
 const DEFAULT_MAX_WITNESS_ENTRIES = 1_024;
 const HARD_MAX_WITNESS_ENTRIES = 4_096;
-const MAX_INPROC_LEARNER_QUEUE = 4;
-const MAX_INPROC_R3A_LEARNER_QUEUE = 8;
+const MAX_INPROC_LEARNER_QUEUE = 8;
+const MAX_INPROC_R3A_LEARNER_QUEUE = 24;
 const MAX_INPROC_LEARNER_ATTEMPTS = 2;
-const MAX_INPROC_LEARNER_STEPS = 32;
+const MAX_INPROC_LEARNER_STEPS = 64;
 const MAX_INPROC_ANCESTOR_WALK = 8;
-const INPROC_LEARNER_RPC_TIMEOUT_MS = 1_500;
+const INPROC_LEARNER_RPC_TIMEOUT_MS = 2_500;
 const HARD_WATCHDOG_OVERFLOW_MS = 3_000;
-const PREWARM_BATCH_TIMEOUT_MS = 1_500;
+const PREWARM_BATCH_TIMEOUT_MS = 2_500;
 const DEFAULT_MAX_HOT_ACCOUNTS = 512;
 const DEFAULT_MAX_HOT_SLOTS = 2_048;
 const DEFAULT_R3A_MAX_HOT_ACCOUNTS = 1_024;
@@ -663,47 +663,85 @@ function assertStrictHexWord32(val: unknown, label: string): string {
   return val.toLowerCase();
 }
 
+function isTransientRpcThrottleMessage(msg: string | undefined, code?: number): boolean {
+  if (code === 429 || code === -32005) return true;
+  if (!msg) return false;
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes("compute units per second") ||
+    lower.includes("rate limit") ||
+    lower.includes("too many requests") ||
+    lower.includes("capacity")
+  );
+}
+
 async function defaultHttpJsonRpcBatch(
   rpcUrl: string,
   calls: readonly { readonly method: string; readonly params: readonly unknown[] }[],
   signal?: AbortSignal,
 ): Promise<readonly unknown[]> {
   if (calls.length === 0) return [];
-  const body = calls.map((c, idx) => ({
-    jsonrpc: "2.0",
-    id: idx + 1,
-    method: c.method,
-    params: c.params,
-  }));
-  const res = await fetch(rpcUrl, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-    ...(signal ? { signal } : {}),
-  });
-  if (!res.ok) throw new Error(`prewarm RPC HTTP ${res.status}`);
-  const parsed = (await res.json()) as Array<{ id?: unknown; result?: unknown; error?: { message?: string } }>;
-  if (!Array.isArray(parsed) || parsed.length !== calls.length) {
-    throw new Error("prewarm RPC batch response length mismatch");
+  const bodyStr = JSON.stringify(
+    calls.map((c, idx) => ({
+      jsonrpc: "2.0",
+      id: idx + 1,
+      method: c.method,
+      params: c.params,
+    })),
+  );
+  const maxAttempts = 3;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (signal?.aborted) throw signal.reason ?? new Error("prewarm RPC aborted");
+    const res = await fetch(rpcUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: bodyStr,
+      ...(signal ? { signal } : {}),
+    });
+    if ((res.status === 429 || res.status === 502 || res.status === 503) && attempt + 1 < maxAttempts) {
+      await sleepMs(80 * (attempt + 1) + Math.floor(Math.random() * 40));
+      continue;
+    }
+    if (!res.ok) throw new Error(`prewarm RPC HTTP ${res.status}`);
+    const parsed = (await res.json()) as Array<{
+      id?: unknown;
+      result?: unknown;
+      error?: { code?: number; message?: string };
+    }>;
+    if (!Array.isArray(parsed) || parsed.length !== calls.length) {
+      throw new Error("prewarm RPC batch response length mismatch");
+    }
+    let sawTransientThrottle = false;
+    const byId = new Map<number, unknown>();
+    for (const item of parsed) {
+      if (!item || typeof item !== "object" || typeof item.id !== "number" || !Number.isSafeInteger(item.id)) {
+        throw new Error("prewarm RPC invalid batch item id");
+      }
+      if (byId.has(item.id)) {
+        throw new Error(`prewarm RPC duplicate response id ${item.id}`);
+      }
+      if (item.error) {
+        if (attempt + 1 < maxAttempts && isTransientRpcThrottleMessage(item.error.message, item.error.code)) {
+          sawTransientThrottle = true;
+          break;
+        }
+        throw new Error(`prewarm RPC error: ${item.error.message ?? "unknown"}`);
+      }
+      if (!("result" in item) || item.result === null || item.result === undefined) {
+        throw new Error(`prewarm RPC null/missing result for id ${item.id}`);
+      }
+      byId.set(item.id, item.result);
+    }
+    if (sawTransientThrottle) {
+      await sleepMs(80 * (attempt + 1) + Math.floor(Math.random() * 40));
+      continue;
+    }
+    return calls.map((_, idx) => {
+      if (!byId.has(idx + 1)) throw new Error(`prewarm RPC missing response id ${idx + 1}`);
+      return byId.get(idx + 1);
+    });
   }
-  const byId = new Map<number, unknown>();
-  for (const item of parsed) {
-    if (!item || typeof item !== "object" || typeof item.id !== "number" || !Number.isSafeInteger(item.id)) {
-      throw new Error("prewarm RPC invalid batch item id");
-    }
-    if (byId.has(item.id)) {
-      throw new Error(`prewarm RPC duplicate response id ${item.id}`);
-    }
-    if (item.error) throw new Error(`prewarm RPC error: ${item.error.message ?? "unknown"}`);
-    if (!("result" in item) || item.result === null || item.result === undefined) {
-      throw new Error(`prewarm RPC null/missing result for id ${item.id}`);
-    }
-    byId.set(item.id, item.result);
-  }
-  return calls.map((_, idx) => {
-    if (!byId.has(idx + 1)) throw new Error(`prewarm RPC missing response id ${idx + 1}`);
-    return byId.get(idx + 1);
-  });
+  throw new Error("prewarm RPC retry attempts exhausted");
 }
 
 function sleepMs(ms: number): Promise<void> {
@@ -815,6 +853,8 @@ export class StateStreamLocalR2Runner {
   private closed = false;
 
   private readonly codeBundleById = new Map<string, string>();
+  private readonly codeBundleIdByRawRef = new Map<string, string>();
+  private prestateTraceUnsupported = false;
   private readonly sentCodeBundleIds = new Set<string>();
   /** Addresses with verified EIP-6780 immutable non-EIP-7702 contract bytecode across blocks. */
   private readonly knownImmutableContractAddrs = new Set<string>();
@@ -1040,14 +1080,28 @@ export class StateStreamLocalR2Runner {
   }
 
   registerCodeBundle(codeHex: string): string {
+    const cachedId = this.codeBundleIdByRawRef.get(codeHex);
+    if (cachedId !== undefined) {
+      if (this.inprocEngine && !this.sentCodeBundleIds.has(cachedId)) {
+        const norm = this.codeBundleById.get(cachedId)!;
+        this.inprocEngine.registerCodeBundle(cachedId, norm);
+        this.sentCodeBundleIds.add(cachedId);
+      }
+      return cachedId;
+    }
     const normalized = codeHex.toLowerCase();
-    const id = keccak256(normalized);
+    const cachedNormId = this.codeBundleIdByRawRef.get(normalized);
+    const id = cachedNormId ?? keccak256(normalized);
     if (!this.codeBundleById.has(id)) {
       this.codeBundleById.set(id, normalized);
       if (this.inprocEngine) {
         this.inprocEngine.registerCodeBundle(id, normalized);
         this.sentCodeBundleIds.add(id);
       }
+    }
+    if (this.codeBundleIdByRawRef.size < 64) {
+      this.codeBundleIdByRawRef.set(codeHex, id);
+      this.codeBundleIdByRawRef.set(normalized, id);
     }
     return id;
   }
@@ -1780,16 +1834,45 @@ export class StateStreamLocalR2Runner {
     if (accounts.length === 0 && slotPairs.length === 0) return;
 
     this.prewarmRuns++;
-    const patchedAccounts: LocalR2BaseAccount[] = [];
-    const patchedStorage: LocalR2StorageEntry[] = [];
-    const discoveredImmutableAddrs: string[] = [];
-    const discoveredNonImmutableAddrs: string[] = [];
 
-    // Fetch accounts in bounded chunks (P2 priority yield + per-batch AbortSignal timeout).
+    const flushPrewarmDelta = async (
+      accountsDelta: readonly LocalR2BaseAccount[],
+      storageDelta: readonly LocalR2StorageEntry[],
+      immutableAddrs: readonly string[],
+      nonImmutableAddrs: readonly string[],
+    ): Promise<boolean> => {
+      if (accountsDelta.length === 0 && storageDelta.length === 0) return true;
+      let busyWaited = 0;
+      while (this.isBusy() && busyWaited < PREWARM_BUSY_WAIT_MAX_MS) {
+        if (!isStillCurrent()) return false;
+        await sleepMs(PREWARM_BUSY_WAIT_STEP_MS);
+        busyWaited += PREWARM_BUSY_WAIT_STEP_MS;
+      }
+      if (!isStillCurrent() || this.isBusy()) return false;
+      const patchRes = await this.patchBase({
+        parentHash,
+        accounts: accountsDelta,
+        storage: storageDelta,
+      });
+      if (patchRes.ok && !patchRes.staleParent && isStillCurrent()) {
+        for (const a of immutableAddrs) this.knownImmutableContractAddrs.add(a);
+        for (const a of nonImmutableAddrs) this.knownImmutableContractAddrs.delete(a);
+        for (const acc of accountsDelta) this.prewarmedAccountsForHead.add(acc.address.toLowerCase());
+        for (const st of storageDelta) {
+          this.prewarmedSlotsForHead.add(`${st.address.toLowerCase()}:${st.slot.toLowerCase()}`);
+        }
+        return true;
+      }
+      return false;
+    };
+
+    // Fetch accounts in bounded chunks and commit incrementally so a late timeout or block
+    // advance never discards already-fetched core pool / hot account state!
     for (let i = 0; i < accounts.length; i += PREWARM_RPC_CHUNK) {
       const slotState = await this.waitForP2Slot(parentHash, seq);
       if (slotState === "abort" || !isStillCurrent()) return;
-      const slice = accounts.slice(i, i + PREWARM_RPC_CHUNK);
+      const slice = accounts.slice(i, i + PREWARM_RPC_CHUNK).filter((a) => !this.prewarmedAccountsForHead.has(a));
+      if (slice.length === 0) continue;
       const calls: Array<{ method: string; params: unknown[] }> = [];
       const needsCode: boolean[] = [];
       for (const addr of slice) {
@@ -1808,6 +1891,9 @@ export class StateStreamLocalR2Runner {
       if (!Array.isArray(results) || results.length !== calls.length) {
         throw new Error(`prewarm account RPC length mismatch: expected ${calls.length}, got ${results?.length}`);
       }
+      const chunkAccounts: LocalR2BaseAccount[] = [];
+      const chunkImmutable: string[] = [];
+      const chunkNonImmutable: string[] = [];
       let cursor = 0;
       for (let j = 0; j < slice.length; j++) {
         const addr = slice[j]!;
@@ -1822,12 +1908,12 @@ export class StateStreamLocalR2Runner {
         if (needsCode[j]) {
           const code = assertStrictHexBytes(results[cursor++], `code(${addr})`);
           if (isCacheableContractCodeHex(code)) {
-            discoveredImmutableAddrs.push(addr);
+            chunkImmutable.push(addr);
           } else {
-            discoveredNonImmutableAddrs.push(addr);
+            chunkNonImmutable.push(addr);
           }
           const isZeroBal = BigInt(balance) === 0n;
-          patchedAccounts.push({
+          chunkAccounts.push({
             address: addr,
             balance,
             nonce,
@@ -1835,7 +1921,7 @@ export class StateStreamLocalR2Runner {
             ...(isZeroBal && nonce === 0 && code === "0x" ? { exists: false } : {}),
           });
         } else {
-          patchedAccounts.push({
+          chunkAccounts.push({
             address: addr,
             balance,
             nonce,
@@ -1843,11 +1929,11 @@ export class StateStreamLocalR2Runner {
           });
         }
       }
+      if (!(await flushPrewarmDelta(chunkAccounts, [], chunkImmutable, chunkNonImmutable))) return;
     }
 
-    // Fetch storage slots in bounded chunks (ALWAYS refreshed per block; covers proxy implementation slots).
-    // Up to 4 concurrent chunks when P0/P1 is idle (~80ms for 700 slots); trickle 1 chunk at a time
-    // under sustained P0 load so a busy start-of-block NEVER leaves the entire 12s block cold.
+    // Fetch storage slots in bounded chunks (ALWAYS refreshed per block; covers proxy implementation slots)
+    // and commit each wave immediately (max 2 concurrent waves when clear to respect RPC CU/s limits).
     const storageChunks: Array<Array<[string, string]>> = [];
     for (let i = 0; i < slotPairs.length; i += PREWARM_RPC_CHUNK) {
       storageChunks.push(slotPairs.slice(i, i + PREWARM_RPC_CHUNK));
@@ -1855,9 +1941,13 @@ export class StateStreamLocalR2Runner {
     for (let i = 0; i < storageChunks.length; ) {
       const slotState = await this.waitForP2Slot(parentHash, seq);
       if (slotState === "abort" || !isStillCurrent()) return;
-      const concurrency = slotState === "clear" ? 4 : 1;
-      const wave = storageChunks.slice(i, i + concurrency);
-      i += wave.length;
+      const concurrency = slotState === "clear" ? 2 : 1;
+      const rawWave = storageChunks.slice(i, i + concurrency);
+      i += rawWave.length;
+      const wave = rawWave
+        .map((chunk) => chunk.filter(([addr, s]) => !this.prewarmedSlotsForHead.has(`${addr}:${s}`)))
+        .filter((chunk) => chunk.length > 0);
+      if (wave.length === 0) continue;
       const waveResults = await Promise.all(
         wave.map(async (slice) => {
           const calls = slice.map(([addr, slot]) => ({
@@ -1870,6 +1960,7 @@ export class StateStreamLocalR2Runner {
         }),
       );
       if (!isStillCurrent()) return;
+      const waveStorage: LocalR2StorageEntry[] = [];
       for (const { slice, calls, results } of waveResults) {
         if (!Array.isArray(results) || results.length !== calls.length) {
           throw new Error(`prewarm storage RPC length mismatch: expected ${calls.length}, got ${results?.length}`);
@@ -1878,32 +1969,10 @@ export class StateStreamLocalR2Runner {
           const [addr, slot] = slice[j]!;
           // P0-03: Strict 32-byte word check — NEVER fabricate 0x00..00 on null/missing response.
           const val = assertStrictHexWord32(results[j], `storage(${addr}:${slot})`);
-          patchedStorage.push({ address: addr, slot, value: val });
+          waveStorage.push({ address: addr, slot, value: val });
         }
       }
-    }
-
-    if (patchedAccounts.length === 0 && patchedStorage.length === 0) return;
-    // Wait briefly if a fast (~4ms) hot IPC call is currently in flight instead of throwing away all fetched prewarm data!
-    let busyWaited = 0;
-    while (this.isBusy() && busyWaited < PREWARM_BUSY_WAIT_MAX_MS) {
-      if (!isStillCurrent()) return;
-      await sleepMs(PREWARM_BUSY_WAIT_STEP_MS);
-      busyWaited += PREWARM_BUSY_WAIT_STEP_MS;
-    }
-    if (!isStillCurrent() || this.isBusy()) return;
-    const patchRes = await this.patchBase({
-      parentHash,
-      accounts: patchedAccounts,
-      storage: patchedStorage,
-    });
-    if (patchRes.ok && !patchRes.staleParent && isStillCurrent()) {
-      for (const a of discoveredImmutableAddrs) this.knownImmutableContractAddrs.add(a);
-      for (const a of discoveredNonImmutableAddrs) this.knownImmutableContractAddrs.delete(a);
-      for (const acc of patchedAccounts) this.prewarmedAccountsForHead.add(acc.address.toLowerCase());
-      for (const st of patchedStorage) {
-        this.prewarmedSlotsForHead.add(`${st.address.toLowerCase()}:${st.slot.toLowerCase()}`);
-      }
+      if (!(await flushPrewarmDelta([], waveStorage, [], []))) return;
     }
   }
 
@@ -1917,6 +1986,7 @@ export class StateStreamLocalR2Runner {
     readonly targetEnv: LocalR2TargetEnv;
     readonly requiredCodeBundleIds: readonly string[];
     readonly envelopes: readonly LocalR2Envelope[];
+    readonly sharedStateOverrides?: readonly LocalR2AccountOverride[];
     readonly extraStateDiffOverrides?: SanitizedStateDiffOverrides;
     readonly signal?: AbortSignal;
     readonly deadlineAtMs?: number;
@@ -1994,10 +2064,70 @@ export class StateStreamLocalR2Runner {
       }
     }
 
-    const effectiveEnvelopes = mergeExtraStateDiffIntoEnvelopes(
-      input.envelopes,
-      input.extraStateDiffOverrides,
-    );
+    // Build sharedStateOverrides once for in-process REVM instead of duplicating 150+ stateDiff slots
+    // across 30-50 per-probe envelopes on every 100ms frame!
+    let inprocSharedOverrides: LocalR2AccountOverride[] | undefined;
+    if (this.useInProcess) {
+      const baseShared = input.sharedStateOverrides ? [...input.sharedStateOverrides] : [];
+      if (input.extraStateDiffOverrides) {
+        const mergedShared = mergeExtraStateDiffIntoEnvelopes(
+          [{ id: "__shared__", stateOverrides: baseShared, calls: [] }],
+          input.extraStateDiffOverrides,
+        );
+        inprocSharedOverrides = [...mergedShared[0]!.stateOverrides];
+      } else if (baseShared.length > 0) {
+        inprocSharedOverrides = baseShared;
+      }
+    }
+    const materializeFullEnvelope = (env: LocalR2Envelope): LocalR2Envelope => {
+      let cur: LocalR2Envelope = env;
+      if (input.sharedStateOverrides && input.sharedStateOverrides.length > 0) {
+        const byAddr = new Map<string, LocalR2AccountOverride>();
+        for (const ov of cur.stateOverrides) {
+          byAddr.set(ov.address.toLowerCase(), ov);
+        }
+        const combined: LocalR2AccountOverride[] = [...cur.stateOverrides];
+        for (const sh of input.sharedStateOverrides) {
+          const addrLower = sh.address.toLowerCase();
+          const ex = byAddr.get(addrLower);
+          if (!ex) {
+            byAddr.set(addrLower, sh);
+            combined.push(sh);
+          } else {
+            const exDiff = ex.stateDiff ?? [];
+            const present = new Set(exDiff.map(([s]) => s.toLowerCase()));
+            const extraSlots = (sh.stateDiff ?? []).filter(([s]) => !present.has(s.toLowerCase()));
+            const mergedOv: LocalR2AccountOverride = {
+              address: ex.address,
+              ...(ex.balance !== undefined ? { balance: ex.balance } : sh.balance !== undefined ? { balance: sh.balance } : {}),
+              ...(ex.nonce !== undefined ? { nonce: ex.nonce } : sh.nonce !== undefined ? { nonce: sh.nonce } : {}),
+              ...(ex.code !== undefined
+                ? { code: ex.code }
+                : ex.codeBundleId !== undefined
+                  ? { codeBundleId: ex.codeBundleId }
+                  : sh.code !== undefined
+                    ? { code: sh.code }
+                    : sh.codeBundleId !== undefined
+                      ? { codeBundleId: sh.codeBundleId }
+                      : {}),
+              ...(exDiff.length + extraSlots.length > 0 ? { stateDiff: [...exDiff, ...extraSlots] } : {}),
+            };
+            const idx = combined.findIndex((c) => c.address.toLowerCase() === addrLower);
+            if (idx >= 0) combined[idx] = mergedOv;
+            byAddr.set(addrLower, mergedOv);
+          }
+        }
+        cur = { ...cur, stateOverrides: combined };
+      }
+      if (input.extraStateDiffOverrides) {
+        cur = mergeExtraStateDiffIntoEnvelopes([cur], input.extraStateDiffOverrides)[0]!;
+      }
+      return cur;
+    };
+
+    const effectiveEnvelopes = this.useInProcess
+      ? input.envelopes
+      : input.envelopes.map(materializeFullEnvelope);
     const remainMs =
       input.deadlineAtMs !== undefined ? Math.max(1, Math.trunc(input.deadlineAtMs - Date.now())) : undefined;
     try {
@@ -2014,6 +2144,9 @@ export class StateStreamLocalR2Runner {
             feeRecipient: input.targetEnv.feeRecipient.toLowerCase(),
           },
           requiredCodeBundleIds: [...input.requiredCodeBundleIds],
+          ...(inprocSharedOverrides && inprocSharedOverrides.length > 0
+            ? { sharedStateOverrides: inprocSharedOverrides }
+            : {}),
           maxThreads: this.maxThreads,
           ...(remainMs !== undefined ? { deadlineMsFromNow: remainMs } : {}),
           learnOnMiss: input.learnOnMiss ?? this.enableBackgroundLearner,
@@ -2105,14 +2238,15 @@ export class StateStreamLocalR2Runner {
           if (!skipWitness) this.localMissEnvelopes++;
           if (out.missAddress) this.addHotAccount(out.missAddress);
           if (out.missAddress && out.missSlot) this.addHotSlot(out.missAddress, out.missSlot);
-          if (this.useInProcess && shouldLearn && out.cacheMiss && effectiveEnvelopes[i]) {
+          if (this.useInProcess && shouldLearn && out.cacheMiss && input.envelopes[i]) {
+            const fullLearnEnv = materializeFullEnvelope(input.envelopes[i]!);
             const enq = this.enqueueInProcLearnJob({
               generation: this.inprocLearnerGeneration,
               parentHash,
               parentNumber: input.header.number,
               targetEnv: input.targetEnv,
               requiredCodeBundleIds: input.requiredCodeBundleIds,
-              envelope: effectiveEnvelopes[i]!,
+              envelope: fullLearnEnv,
               ...(skipWitness ? { skipWitness: true } : {}),
               ...(out.missKind ? { initialMissKind: out.missKind } : {}),
               ...(out.missAddress ? { initialMissAddress: out.missAddress } : {}),
@@ -2517,6 +2651,7 @@ export class StateStreamLocalR2Runner {
       const parsed = JSON.parse(raw) as InProcStreamResponse;
       if (!parsed.staleParent) {
         this.learnedPatchesAppliedTotal++;
+        for (const acc of accounts) this.prewarmedAccountsForHead.add(acc.address.toLowerCase());
         if (parsed.cachedCodeAddresses) {
           this.knownImmutableContractAddrs.clear();
           for (const a of parsed.cachedCodeAddresses) {
@@ -2547,6 +2682,7 @@ export class StateStreamLocalR2Runner {
       const parsed = JSON.parse(raw) as InProcStreamResponse;
       if (!parsed.staleParent) {
         this.learnedPatchesAppliedTotal++;
+        for (const st of storage) this.prewarmedSlotsForHead.add(`${st.address}:${st.slot}`);
       }
     };
 
@@ -2635,21 +2771,196 @@ export class StateStreamLocalR2Runner {
     }
     if (job.initialMissAddress) initialAddrs.push(job.initialMissAddress);
 
-    // Fast path for storage/block_hash misses: fetch the exact missing key first without
-    // re-fetching already-cached accounts, then resolve any subsequent cold misses iteratively.
-    if (job.initialMissKind === "storage" && job.initialMissAddress && job.initialMissSlot) {
-      const initSlots: Array<readonly [string, string]> = [[job.initialMissAddress, job.initialMissSlot]];
-      if (job.preBalanceStoragePair) {
-        initSlots.push(job.preBalanceStoragePair);
+    // 1-RTT `debug_traceCall` (`prestateTracer`) fast path on live HTTP RPC:
+    // resolves ALL 40-80 touched accounts & storage slots (including explicit 0x00..00 zero slots)
+    // across multi-hop SolverBatchProbe / R2 probes in ONE round-trip instead of 40+ serial RTTs,
+    // strictly excluding any `stateOverrides` / `stateDiff`-tainted fields from `StreamBaseCache`!
+    let prestateWarmed = false;
+    if (
+      this.rpcUrl &&
+      !this.prewarmRpcBatch &&
+      !this.prestateTraceUnsupported &&
+      job.initialMissKind !== "block_hash" &&
+      job.envelope.calls.length > 0
+    ) {
+      try {
+        const call0 = job.envelope.calls[0]!;
+        const taintedAccountAddrs = new Set<string>();
+        const taintedSlotsByAddr = new Map<string, Set<string>>();
+        const traceStateOverrides: Record<string, Record<string, unknown>> = {};
+        let bundleMissing = false;
+        for (const ov of job.envelope.stateOverrides) {
+          const addrLower = ov.address.toLowerCase();
+          const rec: Record<string, unknown> = {};
+          if (ov.balance !== undefined) {
+            rec.balance = ov.balance;
+            taintedAccountAddrs.add(addrLower);
+          }
+          if (ov.nonce !== undefined) {
+            rec.nonce = `0x${ov.nonce.toString(16)}`;
+            taintedAccountAddrs.add(addrLower);
+          }
+          const resolvedCode =
+            ov.code !== undefined
+              ? ov.code
+              : ov.codeBundleId !== undefined
+                ? this.codeBundleById.get(ov.codeBundleId.toLowerCase())
+                : undefined;
+          if (ov.codeBundleId !== undefined && resolvedCode === undefined) {
+            bundleMissing = true;
+            break;
+          }
+          if (resolvedCode !== undefined) {
+            rec.code = resolvedCode;
+            taintedAccountAddrs.add(addrLower);
+          }
+          if (ov.stateDiff && ov.stateDiff.length > 0) {
+            const diffMap: Record<string, string> = {};
+            let tSet = taintedSlotsByAddr.get(addrLower);
+            if (!tSet) taintedSlotsByAddr.set(addrLower, (tSet = new Set()));
+            for (const [s, v] of ov.stateDiff) {
+              const sLower = s.toLowerCase();
+              diffMap[sLower] = v;
+              tSet.add(sLower);
+            }
+            rec.stateDiff = diffMap;
+          }
+          if (Object.keys(rec).length > 0) {
+            traceStateOverrides[addrLower] = rec;
+          }
+        }
+        if (!bundleMissing && isCurrent()) {
+          const traceParams = [
+            {
+              from: call0.from,
+              to: call0.to,
+              data: call0.data,
+              value: call0.value ?? "0x0",
+              gas: `0x${call0.gasLimit.toString(16)}`,
+              gasPrice: `0x${(call0.gasPrice ?? job.targetEnv.baseFeePerGas).toString(16)}`,
+            },
+            blockTag,
+            {
+              tracer: "prestateTracer",
+              blockOverrides: {
+                number: `0x${job.targetEnv.number.toString(16)}`,
+                time: `0x${job.targetEnv.timestamp.toString(16)}`,
+                gasLimit: `0x${job.targetEnv.gasLimit.toString(16)}`,
+                baseFeePerGas: `0x${job.targetEnv.baseFeePerGas.toString(16)}`,
+                feeRecipient: job.targetEnv.feeRecipient.toLowerCase(),
+                ...(job.targetEnv.prevrandao ? { prevRandao: job.targetEnv.prevrandao.toLowerCase() } : {}),
+              },
+              ...(Object.keys(traceStateOverrides).length > 0 ? { stateOverrides: traceStateOverrides } : {}),
+            },
+          ];
+          const traceArr = await fetcher(
+            [{ method: "debug_traceCall", params: traceParams }],
+            AbortSignal.timeout(INPROC_LEARNER_RPC_TIMEOUT_MS),
+          );
+          if (isCurrent() && Array.isArray(traceArr) && traceArr[0] && typeof traceArr[0] === "object") {
+            const prestate = traceArr[0] as Record<
+              string,
+              { balance?: unknown; nonce?: unknown; code?: unknown; storage?: Record<string, unknown> }
+            >;
+            const traceAccounts: LocalR2BaseAccount[] = [];
+            const traceStorage: LocalR2StorageEntry[] = [];
+            for (const [rawAddr, entry] of Object.entries(prestate)) {
+              const addr = rawAddr.toLowerCase();
+              if (!/^0x[0-9a-f]{40}$/.test(addr) || !entry || typeof entry !== "object") continue;
+              if (!taintedAccountAddrs.has(addr)) {
+                const balance =
+                  entry.balance !== undefined
+                    ? assertStrictHexQuantity(entry.balance, `prestate balance(${addr})`)
+                    : "0x0";
+                const nonce =
+                  entry.nonce === undefined
+                    ? 0
+                    : typeof entry.nonce === "number" && Number.isSafeInteger(entry.nonce) && entry.nonce >= 0
+                      ? entry.nonce
+                      : Number(BigInt(assertStrictHexQuantity(entry.nonce, `prestate nonce(${addr})`)));
+                const code =
+                  entry.code !== undefined ? assertStrictHexBytes(entry.code, `prestate code(${addr})`) : "0x";
+                if (code === "0x" && this.knownImmutableContractAddrs.has(addr)) {
+                  traceAccounts.push({ address: addr, balance, nonce, reuseCachedCode: true });
+                } else {
+                  const isZeroBal = BigInt(balance) === 0n;
+                  traceAccounts.push({
+                    address: addr,
+                    balance,
+                    nonce,
+                    ...(code !== "0x" ? { code } : {}),
+                    ...(isZeroBal && nonce === 0 && code === "0x" ? { exists: false } : {}),
+                  });
+                }
+                this.addHotAccount(addr);
+              }
+              if (entry.storage && typeof entry.storage === "object") {
+                const taintedSlots = taintedSlotsByAddr.get(addr);
+                for (const [rawSlot, rawVal] of Object.entries(entry.storage)) {
+                  const slot = rawSlot.toLowerCase();
+                  if (!HEX_WORD32_RE.test(slot) || taintedSlots?.has(slot)) continue;
+                  const val = assertStrictHexWord32(rawVal, `prestate storage(${addr}:${slot})`);
+                  traceStorage.push({ address: addr, slot, value: val });
+                  this.addHotSlot(addr, slot);
+                }
+              }
+            }
+            if ((traceAccounts.length > 0 || traceStorage.length > 0) && isCurrent()) {
+              const raw = this.inprocEngine!.mergeLearnedPatch(
+                JSON.stringify({
+                  parentHash: job.parentHash,
+                  accounts: traceAccounts,
+                  storage: traceStorage,
+                  blockHashes: {},
+                }),
+              );
+              const parsed = JSON.parse(raw) as InProcStreamResponse;
+              if (!parsed.staleParent) {
+                this.learnedPatchesAppliedTotal++;
+                for (const acc of traceAccounts) this.prewarmedAccountsForHead.add(acc.address);
+                for (const st of traceStorage) this.prewarmedSlotsForHead.add(`${st.address}:${st.slot}`);
+                if (parsed.cachedCodeAddresses) {
+                  this.knownImmutableContractAddrs.clear();
+                  for (const a of parsed.cachedCodeAddresses) {
+                    this.knownImmutableContractAddrs.add(a.toLowerCase());
+                  }
+                }
+              }
+            }
+            // Also ensure any tainted/unwarmed initialAddrs (e.g. owner/executor/feeRecipient) have canonical base accounts.
+            const unwarmedInitial = initialAddrs.filter((a) => !this.prewarmedAccountsForHead.has(a.toLowerCase()));
+            if (unwarmedInitial.length > 0 && isCurrent()) {
+              await fetchAndMergeAccounts(unwarmedInitial);
+            }
+            prestateWarmed = true;
+          }
+        }
+      } catch (traceErr) {
+        const msg = (traceErr instanceof Error ? traceErr.message : String(traceErr)).toLowerCase();
+        if (msg.includes("unsupported") || msg.includes("method not found") || msg.includes("does not exist")) {
+          this.prestateTraceUnsupported = true;
+        }
+        // Fall back seamlessly to iterative eth_getStorageAt / eth_getBalance learning below.
       }
-      await fetchAndMergeStorage(initSlots);
-    } else if (job.initialMissKind === "block_hash" && job.initialMissDetail) {
-      const m = job.initialMissDetail.match(/blockhash miss (\d+)/);
-      if (m?.[1]) {
-        await fetchAndMergeBlockHash(Number(m[1]));
+    }
+
+    // Fast path for storage/block_hash misses when prestateTracer was skipped or unavailable:
+    // fetch the exact missing key first without re-fetching already-cached accounts, then resolve iteratively.
+    if (!prestateWarmed) {
+      if (job.initialMissKind === "storage" && job.initialMissAddress && job.initialMissSlot) {
+        const initSlots: Array<readonly [string, string]> = [[job.initialMissAddress, job.initialMissSlot]];
+        if (job.preBalanceStoragePair) {
+          initSlots.push(job.preBalanceStoragePair);
+        }
+        await fetchAndMergeStorage(initSlots);
+      } else if (job.initialMissKind === "block_hash" && job.initialMissDetail) {
+        const m = job.initialMissDetail.match(/blockhash miss (\d+)/);
+        if (m?.[1]) {
+          await fetchAndMergeBlockHash(Number(m[1]));
+        }
+      } else {
+        await fetchAndMergeAccounts(initialAddrs);
       }
-    } else {
-      await fetchAndMergeAccounts(initialAddrs);
     }
 
     let lastMissKey = "";
