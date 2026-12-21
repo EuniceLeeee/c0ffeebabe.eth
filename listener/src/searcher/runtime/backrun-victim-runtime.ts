@@ -118,7 +118,21 @@ export function backrunLatencyFields(report: BackrunEvaluationReport, times: Bac
     (d?.coarseAmountsByCycle ? ` coarseCounts=${d.coarseAmountsByCycle.join(",")}` : "") +
     (d?.coarseWinnerEnumRank !== undefined ? ` coarseWinnerRank=${d.coarseWinnerEnumRank}` : "") +
     (t.round2MaxRpc !== undefined ? ` r2MaxRpc=${t.round2MaxRpc.toFixed(1)}ms` : "") +
-    (t.round3aMaxRpc !== undefined ? ` r3aMaxRpc=${t.round3aMaxRpc.toFixed(1)}ms` : "");
+    (t.round2RpcCriticalPathMs !== undefined ? ` r2RpcCrit=${t.round2RpcCriticalPathMs.toFixed(1)}ms` : "") +
+    (t.round2PrepareMs !== undefined && t.round2PrepareMs >= 1 ? ` r2Prep=${t.round2PrepareMs.toFixed(1)}ms` : "") +
+    (t.round2RpcWaves !== undefined && t.round2RpcWaves > 1 ? ` r2Waves=${t.round2RpcWaves}` : "") +
+    (t.round2RetryTail !== undefined && t.round2RetryTail > 0 ? ` r2Retry=${t.round2RetryTail}` : "") +
+    (t.round2Standalone !== undefined && t.round2Standalone > 0 ? ` r2Solo=${t.round2Standalone}` : "") +
+    (t.round3aMaxRpc !== undefined ? ` r3aMaxRpc=${t.round3aMaxRpc.toFixed(1)}ms` : "") +
+    (t.round3aRpcCriticalPathMs !== undefined ? ` r3aRpcCrit=${t.round3aRpcCriticalPathMs.toFixed(1)}ms` : "") +
+    (t.round3aPrepareMs !== undefined && t.round3aPrepareMs >= 1 ? ` r3aPrep=${t.round3aPrepareMs.toFixed(1)}ms` : "") +
+    (t.round3aBuildMs !== undefined ? ` r3aBuild=${t.round3aBuildMs.toFixed(1)}ms` : "") +
+    (t.round3aCompileMs !== undefined ? ` r3aComp=${t.round3aCompileMs.toFixed(1)}ms` : "") +
+    (t.round3aTemplateMs !== undefined ? ` r3aTmpl=${t.round3aTemplateMs.toFixed(1)}ms` : "") +
+    (t.round3aDecodeMs !== undefined && t.round3aDecodeMs >= 0.5 ? ` r3aDec=${t.round3aDecodeMs.toFixed(1)}ms` : "") +
+    (t.round3aRpcWaves !== undefined && t.round3aRpcWaves > 1 ? ` r3aWaves=${t.round3aRpcWaves}` : "") +
+    (t.round3aRetryTail !== undefined && t.round3aRetryTail > 0 ? ` r3aRetry=${t.round3aRetryTail}` : "") +
+    (t.round3aFallbackCount !== undefined && t.round3aFallbackCount > 0 ? ` r3aFb=${t.round3aFallbackCount}` : "");
 }
 
 export interface PinnedOwnerHeadState {

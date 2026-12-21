@@ -249,6 +249,8 @@ export interface BackrunRouteCompiler {
     readonly sourceBlock: number;
     readonly sourceBlockHash: string;
     readonly alreadyRotated?: boolean;
+    readonly knownMaxFlashAmount?: bigint;
+    readonly knownMaxFlashAmountWeth?: bigint;
     readonly quoteOverrides?: ReadonlyMap<string, { readonly amountIn: bigint; readonly amountOut: bigint }>;
   }): {
     readonly executeCalldataHex: string;
@@ -259,6 +261,25 @@ export interface BackrunRouteCompiler {
     readonly plan?: ResolvedPlan;
     readonly leavesStandingPosition?: boolean;
   } | null;
+  compileCycleExecutionBatch?(input: {
+    readonly edgeIds: readonly string[];
+    readonly amounts: ReadonlyArray<{ readonly amountInWeth: bigint; readonly amountIn: bigint }>;
+    readonly sourceBlock: number;
+    readonly sourceBlockHash: string;
+    readonly knownMaxFlashAmount?: bigint;
+    readonly knownMaxFlashAmountWeth?: bigint;
+    readonly quoteOverrides?: ReadonlyMap<string, { readonly amountIn: bigint; readonly amountOut: bigint }>;
+  }): ReadonlyArray<{
+    readonly amountInWeth: bigint;
+    readonly amountIn: bigint;
+    readonly executeCalldataHex: string;
+    readonly profitToken: string;
+    readonly rotatedEdgeIds?: readonly string[];
+    readonly maxFlashAmount?: bigint;
+    readonly maxFlashAmountWeth?: bigint;
+    readonly plan?: ResolvedPlan;
+    readonly leavesStandingPosition?: boolean;
+  }>;
 }
 
 export interface Round2ProbeMeasurement {
@@ -452,6 +473,11 @@ export interface BackrunEvaluationReport {
     readonly round1?: number;
     readonly round2?: number;
     readonly round2MaxRpc?: number;
+    readonly round2PrepareMs?: number;
+    readonly round2RpcWaves?: number;
+    readonly round2RetryTail?: number;
+    readonly round2Standalone?: number;
+    readonly round2RpcCriticalPathMs?: number;
     readonly enumerate?: number;
     /** TS seed-pair phase / Rust DFS phase of `enumerate`. */
     readonly enumerateSeed?: number;
@@ -460,6 +486,15 @@ export interface BackrunEvaluationReport {
     readonly enumerateSeedEndpoint?: number;
     readonly round3a?: number;
     readonly round3aMaxRpc?: number;
+    readonly round3aPrepareMs?: number;
+    readonly round3aBuildMs?: number;
+    readonly round3aCompileMs?: number;
+    readonly round3aTemplateMs?: number;
+    readonly round3aRpcWaves?: number;
+    readonly round3aRetryTail?: number;
+    readonly round3aFallbackCount?: number;
+    readonly round3aRpcCriticalPathMs?: number;
+    readonly round3aDecodeMs?: number;
     readonly round3b?: number;
   };
   readonly errorMessage?: string;
@@ -1406,6 +1441,11 @@ export class VictimOverlayEvaluator {
       //    in parallel batches within a single RTT while deferring cold slow router-wrappers asynchronously.
       const r2Start = performance.now();
       let round2MaxRpc: number | undefined;
+      let round2PrepareMs: number | undefined;
+      let round2RpcWaves: number | undefined;
+      let round2RetryTail: number | undefined;
+      let round2Standalone: number | undefined;
+      let round2RpcCriticalPathMs: number | undefined;
       const maxRound2Edges =
         maxRound2EdgesOverride ??
         (hasSharedSimProbe
@@ -1489,7 +1529,9 @@ export class VictimOverlayEvaluator {
       }
       for (const eid of coldIndirectWarmQueue) deferredBackgroundWarmEdges.add(eid);
       if (targetSlice.length > 0 && compiler.prepareEdges) {
+        const r2PrepStart = performance.now();
         await compiler.prepareEdges(targetSlice, controller.signal);
+        round2PrepareMs = performance.now() - r2PrepStart;
       }
 
       const newlyProbedQuotes: BackrunPostVictimEdgeQuote[] = [];
@@ -1601,6 +1643,12 @@ export class VictimOverlayEvaluator {
                   deadlineAtMs,
                   onSimulationTiming: (timing) => {
                     if (timing.phase === "rpc") round2MaxRpc = Math.max(round2MaxRpc ?? 0, timing.wallMs);
+                  },
+                  onBatchMetrics: (m) => {
+                    round2RpcWaves = m.rpcWaves;
+                    round2RetryTail = m.retryTailCount;
+                    round2Standalone = m.standaloneCount;
+                    round2RpcCriticalPathMs = m.rpcCriticalPathMs;
                   },
                   onItemResult: ingestProbeResult,
                 },
@@ -1844,6 +1892,15 @@ export class VictimOverlayEvaluator {
       let coarseAmountsByCycle: number[] | undefined;
       let coarseWinnerEnumRank: number | undefined;
       let round3aMaxRpc: number | undefined;
+      let round3aPrepareMs: number | undefined;
+      let round3aBuildMs: number | undefined;
+      let round3aCompileMs: number | undefined;
+      let round3aTemplateMs: number | undefined;
+      let round3aRpcWaves: number | undefined;
+      let round3aRetryTail: number | undefined;
+      let round3aFallbackCount: number | undefined;
+      let round3aRpcCriticalPathMs: number | undefined;
+      let round3aDecodeMs: number | undefined;
       const executeOverlayBucket = async (bucketCfg: {
         readonly bucketTag?: "public-a" | "public-b-pamm" | "mev-blocker" | "state-stream";
         readonly includeDecisionMeta: boolean;
@@ -1956,9 +2013,14 @@ export class VictimOverlayEvaluator {
             for (const c of distinctCycles) {
               for (const eid of c.edgeIds) allCycleEdges.add(eid);
             }
+            const prepStart = performance.now();
             await compiler.prepareEdges([...allCycleEdges], bucketCfg.solverSignal);
+            if (!bucketCfg.requirePassiveEdge) {
+              round3aPrepareMs = performance.now() - prepStart;
+            }
           }
 
+          const buildStart = performance.now();
           for (let cIdx = 0; cIdx < distinctCycles.length; cIdx++) {
             const candidateCycle = distinctCycles[cIdx]!;
             const rotations = compiler.resolveCycleFlashRotations
@@ -2004,36 +2066,74 @@ export class VictimOverlayEvaluator {
               convertWethToToken: (amount) => this.opts.graph.wethToTokenAmount(flashToken, amount) ?? 0n,
               valueTokenInWeth: (amountRaw) => this.opts.graph.valueTokenInWeth(flashToken, amountRaw),
             });
-            for (const { amountInRaw, effectiveWethAmount: effectiveWethAmt } of grid) {
-              const compiled = compiler.compileCycleExecution({
+            const knownMaxFlash = primaryRot.maxFlashAmount > 0n ? primaryRot.maxFlashAmount : undefined;
+            const knownMaxFlashWeth = primaryRot.maxFlashAmountWeth > 0n ? primaryRot.maxFlashAmountWeth : undefined;
+            if (compiler.compileCycleExecutionBatch && Boolean(compiler.resolveCycleFlashRotations)) {
+              const compiledBatch = compiler.compileCycleExecutionBatch({
                 edgeIds: cycleEdgeIds,
-                amountInWeth: effectiveWethAmt,
-                amountIn: amountInRaw,
+                amounts: grid.map(({ amountInRaw, effectiveWethAmount }) => ({
+                  amountInWeth: effectiveWethAmount,
+                  amountIn: amountInRaw,
+                })),
                 sourceBlock: head.number,
                 sourceBlockHash: head.hash,
-                alreadyRotated: Boolean(compiler.resolveCycleFlashRotations),
+                ...(knownMaxFlash !== undefined ? { knownMaxFlashAmount: knownMaxFlash } : {}),
+                ...(knownMaxFlashWeth !== undefined ? { knownMaxFlashAmountWeth: knownMaxFlashWeth } : {}),
                 quoteOverrides: mergedQuoteMap,
               });
-              if (!compiled) continue;
+              for (const compiled of compiledBatch) {
+                const item = compiler.simulator
+                  ? undefined
+                  : (buildSolverBatchItem(compiled.profitToken, compiled.executeCalldataHex) ?? undefined);
+                if (!compiler.simulator && !item) continue;
+                cycleTrials.push({
+                  cycleIndex: cIdx,
+                  routeId,
+                  edgeIds: compiled.rotatedEdgeIds ?? cycleEdgeIds,
+                  profitToken: compiled.profitToken,
+                  amountInRaw: compiled.amountIn,
+                  amountInWeth: compiled.amountInWeth,
+                  seedAmountRaw: 0n,
+                  maxFlashAmount: compiled.maxFlashAmount ?? primaryRot.maxFlashAmount,
+                  executeCalldataHex: compiled.executeCalldataHex,
+                  ...(compiled.plan ? { plan: compiled.plan } : {}),
+                  ...(item ? { item } : {}),
+                });
+              }
+            } else {
+              for (const { amountInRaw, effectiveWethAmount: effectiveWethAmt } of grid) {
+                const compiled = compiler.compileCycleExecution({
+                  edgeIds: cycleEdgeIds,
+                  amountInWeth: effectiveWethAmt,
+                  amountIn: amountInRaw,
+                  sourceBlock: head.number,
+                  sourceBlockHash: head.hash,
+                  alreadyRotated: Boolean(compiler.resolveCycleFlashRotations),
+                  ...(knownMaxFlash !== undefined ? { knownMaxFlashAmount: knownMaxFlash } : {}),
+                  ...(knownMaxFlashWeth !== undefined ? { knownMaxFlashAmountWeth: knownMaxFlashWeth } : {}),
+                  quoteOverrides: mergedQuoteMap,
+                });
+                if (!compiled) continue;
 
-              const item = compiler.simulator
-                ? undefined
-                : (buildSolverBatchItem(compiled.profitToken, compiled.executeCalldataHex) ?? undefined);
-              if (!compiler.simulator && !item) continue;
+                const item = compiler.simulator
+                  ? undefined
+                  : (buildSolverBatchItem(compiled.profitToken, compiled.executeCalldataHex) ?? undefined);
+                if (!compiler.simulator && !item) continue;
 
-              cycleTrials.push({
-                cycleIndex: cIdx,
-                routeId,
-                edgeIds: compiled.rotatedEdgeIds ?? cycleEdgeIds,
-                profitToken: compiled.profitToken,
-                amountInRaw,
-                amountInWeth: effectiveWethAmt,
-                seedAmountRaw: 0n,
-                maxFlashAmount: compiled.maxFlashAmount ?? primaryRot.maxFlashAmount,
-                executeCalldataHex: compiled.executeCalldataHex,
-                ...(compiled.plan ? { plan: compiled.plan } : {}),
-                ...(item ? { item } : {}),
-              });
+                cycleTrials.push({
+                  cycleIndex: cIdx,
+                  routeId,
+                  edgeIds: compiled.rotatedEdgeIds ?? cycleEdgeIds,
+                  profitToken: compiled.profitToken,
+                  amountInRaw,
+                  amountInWeth: effectiveWethAmt,
+                  seedAmountRaw: 0n,
+                  maxFlashAmount: compiled.maxFlashAmount ?? primaryRot.maxFlashAmount,
+                  executeCalldataHex: compiled.executeCalldataHex,
+                  ...(compiled.plan ? { plan: compiled.plan } : {}),
+                  ...(item ? { item } : {}),
+                });
+              }
             }
 
             if (cycleTrials.length > 0) {
@@ -2046,6 +2146,9 @@ export class VictimOverlayEvaluator {
                 coarseTrials.push({ ...ct, seedAmountRaw: seedRaw });
               }
             }
+          }
+          if (!bucketCfg.requirePassiveEdge) {
+            round3aBuildMs = performance.now() - buildStart;
           }
 
           if (!bucketCfg.requirePassiveEdge) {
@@ -2182,6 +2285,7 @@ export class VictimOverlayEvaluator {
                       sourceBlock: head.number,
                       sourceBlockHash: head.hash,
                       alreadyRotated: true,
+                      ...(first.maxFlashAmount > 0n ? { knownMaxFlashAmount: first.maxFlashAmount } : {}),
                       quoteOverrides: mergedQuoteMap,
                     });
                     if (!compiled?.plan) return null;
@@ -2215,6 +2319,15 @@ export class VictimOverlayEvaluator {
                   ? {
                       onSimulationTiming: (timing) => {
                         if (timing.phase === "rpc") round3aMaxRpc = Math.max(round3aMaxRpc ?? 0, timing.wallMs);
+                      },
+                      onParametricMetrics: (m) => {
+                        round3aCompileMs = m.compileMs;
+                        round3aTemplateMs = m.templateMs;
+                        round3aRpcWaves = m.rpcWaves;
+                        round3aRetryTail = m.retryTailCount;
+                        round3aFallbackCount = m.upfrontFallbackCount + m.runtimeFallbackCount;
+                        round3aRpcCriticalPathMs = m.rpcCriticalPathMs;
+                        round3aDecodeMs = m.decodeMs;
                       },
                     }
                   : {}),
@@ -3858,7 +3971,21 @@ export class VictimOverlayEvaluator {
         round1: round1Ms,
         round2: round2Ms,
         ...(round2MaxRpc !== undefined ? { round2MaxRpc } : {}),
+        ...(round2PrepareMs !== undefined ? { round2PrepareMs } : {}),
+        ...(round2RpcWaves !== undefined ? { round2RpcWaves } : {}),
+        ...(round2RetryTail !== undefined ? { round2RetryTail } : {}),
+        ...(round2Standalone !== undefined ? { round2Standalone } : {}),
+        ...(round2RpcCriticalPathMs !== undefined ? { round2RpcCriticalPathMs } : {}),
         ...(round3aMaxRpc !== undefined ? { round3aMaxRpc } : {}),
+        ...(round3aPrepareMs !== undefined ? { round3aPrepareMs } : {}),
+        ...(round3aBuildMs !== undefined ? { round3aBuildMs } : {}),
+        ...(round3aCompileMs !== undefined ? { round3aCompileMs } : {}),
+        ...(round3aTemplateMs !== undefined ? { round3aTemplateMs } : {}),
+        ...(round3aRpcWaves !== undefined ? { round3aRpcWaves } : {}),
+        ...(round3aRetryTail !== undefined ? { round3aRetryTail } : {}),
+        ...(round3aFallbackCount !== undefined ? { round3aFallbackCount } : {}),
+        ...(round3aRpcCriticalPathMs !== undefined ? { round3aRpcCriticalPathMs } : {}),
+        ...(round3aDecodeMs !== undefined ? { round3aDecodeMs } : {}),
         enumerate: resA.enumRes.elapsedMs,
         enumerateSeed: resA.enumRes.seedMs,
         enumerateRust: resA.enumRes.rustMs,

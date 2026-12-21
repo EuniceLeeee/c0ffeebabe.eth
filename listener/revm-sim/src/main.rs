@@ -30,6 +30,7 @@ use revm::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 mod diagnostic;
+mod r2_bench;
 use diagnostic::Phase;
 
 const BALANCE_OF_SELECTOR: [u8; 4] = [0x70, 0xa0, 0x82, 0x31];
@@ -104,6 +105,20 @@ enum Command {
     ServeReady {
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=8))]
         batch_max_count: u8,
+    },
+    /// Offline cache-only R2 benchmark & equivalence runner (0 RPCs).
+    BenchR2 {
+        /// JSON benchmark fixture path.
+        input: PathBuf,
+        /// Execution mode: `bench` (multi-thread latency sweep) or `run-once` (full outcomes).
+        #[arg(long, default_value = "bench")]
+        mode: String,
+        /// Comma-separated thread counts to benchmark (e.g. `1,2,4`).
+        #[arg(long, default_value = "1,2,4")]
+        threads: String,
+        /// Measured iterations per thread count.
+        #[arg(long, default_value_t = 20)]
+        iterations: usize,
     },
 }
 
@@ -1658,6 +1673,12 @@ fn main() -> Result<()> {
             READY_RPC_BATCH_LIMIT.with(|limit| limit.set(Some(usize::from(batch_max_count))));
             serve()
         }
+        Command::BenchR2 {
+            input,
+            mode,
+            threads,
+            iterations,
+        } => r2_bench::run_bench_r2(&input, &mode, &threads, iterations),
     }
 }
 

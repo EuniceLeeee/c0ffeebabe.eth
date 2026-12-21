@@ -667,6 +667,23 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
     return this.resolveCycleFlashRotations(edgeIds, 1)[0] ?? null;
   }
 
+  private compilePlanCalldata(plan: ResolvedPlan): string {
+    if (
+      this.simulator &&
+      this.simulator.v4DynamicEnabled === this.v4DynamicSupported &&
+      this.simulator.preferRawEntryEnabled === this.preferRawEntry &&
+      this.simulator.executor.toLowerCase() === this.executorAddress.toLowerCase()
+    ) {
+      return this.simulator.compileResolvedPlan(plan).calldata;
+    }
+    const scriptBytes = compilePlan(plan.root, this.executorAddress, {
+      executorRuntimeCode: this.executorRuntimeCode,
+    });
+    return this.preferRawEntry && canUseRawExecuteCalldata(scriptBytes)
+      ? buildRawExecuteCalldata(scriptBytes)
+      : buildExecuteCalldata(scriptBytes);
+  }
+
   compileCycleExecution(input: {
     readonly edgeIds: readonly string[];
     readonly amountInWeth: bigint;
@@ -674,6 +691,8 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
     readonly sourceBlock: number;
     readonly sourceBlockHash: string;
     readonly alreadyRotated?: boolean;
+    readonly knownMaxFlashAmount?: bigint;
+    readonly knownMaxFlashAmountWeth?: bigint;
     readonly quoteOverrides?: ReadonlyMap<string, { readonly amountIn: bigint; readonly amountOut: bigint }>;
   }): {
     readonly executeCalldataHex: string;
@@ -688,8 +707,12 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
     if (!fundingSession || input.edgeIds.length < 2) return null;
 
     let targetEdgeIds: readonly string[] = input.edgeIds;
-    let maxFlashAmount = 0n;
-    let maxFlashAmountWeth: bigint | undefined;
+    let maxFlashAmount =
+      input.alreadyRotated && input.knownMaxFlashAmount !== undefined && input.knownMaxFlashAmount > 0n
+        ? input.knownMaxFlashAmount
+        : 0n;
+    let maxFlashAmountWeth: bigint | undefined =
+      maxFlashAmount > 0n ? input.knownMaxFlashAmountWeth : undefined;
 
     if (!input.alreadyRotated) {
       const rotations = this.resolveCycleFlashRotations(input.edgeIds, 3, input.quoteOverrides);
@@ -792,14 +815,6 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
         ],
       });
 
-      const scriptBytes = compilePlan(root, this.executorAddress, {
-        executorRuntimeCode: this.executorRuntimeCode,
-      });
-      const executeCalldataHex =
-        this.preferRawEntry && canUseRawExecuteCalldata(scriptBytes)
-          ? buildRawExecuteCalldata(scriptBytes)
-          : buildExecuteCalldata(scriptBytes);
-
       const plan: ResolvedPlan = {
         root,
         netProfit: 0n,
@@ -807,6 +822,7 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
         flashAmount: amountIn,
         templateName: `backrun:${chosen.actionAdapterId}`,
       };
+      const executeCalldataHex = this.compilePlanCalldata(plan);
 
       return {
         executeCalldataHex,
@@ -827,6 +843,157 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
       }
       return null;
     }
+  }
+
+  /**
+   * Compiles multiple coarse-grid amounts for a single already-rotated cycle while
+   * resolving legs, pool sets, serialized leg JSON, and `maxFlashAmount` once instead
+   * of repeating identical leg/borrow work per amount. Produces byte-for-byte identical
+   * `ResolvedPlan` and `executeCalldataHex` outputs to calling `compileCycleExecution`
+   * for each amount individually.
+   */
+  compileCycleExecutionBatch(input: {
+    readonly edgeIds: readonly string[];
+    readonly amounts: ReadonlyArray<{ readonly amountInWeth: bigint; readonly amountIn: bigint }>;
+    readonly sourceBlock: number;
+    readonly sourceBlockHash: string;
+    readonly knownMaxFlashAmount?: bigint;
+    readonly knownMaxFlashAmountWeth?: bigint;
+    readonly quoteOverrides?: ReadonlyMap<string, { readonly amountIn: bigint; readonly amountOut: bigint }>;
+  }): ReadonlyArray<{
+    readonly amountInWeth: bigint;
+    readonly amountIn: bigint;
+    readonly executeCalldataHex: string;
+    readonly profitToken: string;
+    readonly rotatedEdgeIds: readonly string[];
+    readonly maxFlashAmount: bigint;
+    readonly maxFlashAmountWeth?: bigint;
+    readonly plan: ResolvedPlan;
+    readonly leavesStandingPosition: boolean;
+  }> {
+    const fundingSession = this.opts.getFundingSession();
+    if (!fundingSession || input.edgeIds.length < 2 || input.amounts.length === 0) return [];
+
+    const targetEdgeIds = input.edgeIds;
+    const runtimeLegs: Array<{
+      tokenIn: string;
+      tokenOut: string;
+      program: string;
+      inputMode?: "maximum";
+    }> = [];
+    const usedInstances = new Set<string>();
+    const usedPools = new Set<string>();
+    let leavesStandingPosition = false;
+
+    for (const eid of targetEdgeIds) {
+      const leg = this.compileLeg(eid, input.quoteOverrides?.get(eid));
+      const shadow = this.opts.graph.getEdge(eid);
+      if (!leg || !shadow) return [];
+      if (shadow.leavesStandingPosition) leavesStandingPosition = true;
+      runtimeLegs.push({
+        tokenIn: leg.tokenIn,
+        tokenOut: leg.tokenOut,
+        program: leg.program,
+        ...(leg.inputMode !== undefined ? { inputMode: leg.inputMode } : {}),
+      });
+      usedInstances.add(shadow.instanceKey.toLowerCase());
+      for (const r of shadow.resources) usedPools.add(r.toLowerCase());
+    }
+
+    const flashToken = runtimeLegs[0]!.tokenIn;
+    if (runtimeLegs[runtimeLegs.length - 1]!.tokenOut.toLowerCase() !== flashToken.toLowerCase()) {
+      return [];
+    }
+
+    let maxFlashAmount =
+      input.knownMaxFlashAmount !== undefined && input.knownMaxFlashAmount > 0n
+        ? input.knownMaxFlashAmount
+        : 0n;
+    let maxFlashAmountWeth: bigint | undefined =
+      maxFlashAmount > 0n ? input.knownMaxFlashAmountWeth : undefined;
+    if (maxFlashAmount <= 0n) {
+      maxFlashAmount = this.cappedBorrow(
+        targetEdgeIds,
+        this.resolveMaxNonConflictingBorrow(flashToken, usedInstances, usedPools),
+        input.quoteOverrides,
+      );
+      maxFlashAmountWeth =
+        flashToken.toLowerCase() === WETH_LOWER
+          ? maxFlashAmount
+          : (this.opts.graph.valueTokenInWeth(flashToken, maxFlashAmount) ?? undefined);
+    }
+    if (maxFlashAmount <= 0n) return [];
+
+    const legsJson = JSON.stringify(runtimeLegs);
+    const out: Array<{
+      readonly amountInWeth: bigint;
+      readonly amountIn: bigint;
+      readonly executeCalldataHex: string;
+      readonly profitToken: string;
+      readonly rotatedEdgeIds: readonly string[];
+      readonly maxFlashAmount: bigint;
+      readonly maxFlashAmountWeth?: bigint;
+      readonly plan: ResolvedPlan;
+      readonly leavesStandingPosition: boolean;
+    }> = [];
+
+    for (const { amountInWeth, amountIn } of input.amounts) {
+      if (amountIn <= 0n || amountIn > maxFlashAmount) continue;
+      const chosen = this.nonConflictingFundingChoices(flashToken, amountIn, usedInstances, usedPools)[0];
+      if (!chosen) continue;
+      try {
+        const root = fundingSession.buildFundingRoot({
+          actionAdapterId: chosen.actionAdapterId,
+          fundingId: chosen.fundingId,
+          asset: flashToken,
+          amount: amountIn,
+          minProfit: 1n,
+          children: [
+            {
+              adapterId: "runtime-amount-flow",
+              target: this.executorAddress,
+              tokenIn: flashToken,
+              tokenOut: flashToken,
+              amount: amountIn,
+              params: {
+                legs: legsJson,
+                quoteToleranceRawUnits: this.quoteToleranceRawUnits,
+                minimumReturn: amountIn + 1n,
+              },
+              children: [],
+            },
+          ],
+        });
+        const plan: ResolvedPlan = {
+          root,
+          netProfit: 0n,
+          profitToken: flashToken,
+          flashAmount: amountIn,
+          templateName: `backrun:${chosen.actionAdapterId}`,
+        };
+        const executeCalldataHex = this.compilePlanCalldata(plan);
+        out.push({
+          amountInWeth,
+          amountIn,
+          executeCalldataHex,
+          profitToken: flashToken,
+          rotatedEdgeIds: targetEdgeIds,
+          maxFlashAmount,
+          ...(maxFlashAmountWeth !== undefined ? { maxFlashAmountWeth } : {}),
+          plan,
+          leavesStandingPosition,
+        });
+      } catch (err) {
+        if (this.compileErrorWarnCount < 5) {
+          this.compileErrorWarnCount++;
+          console.warn(
+            `[backrun/compiler] compileCycleExecutionBatch failed (flash=${flashToken.slice(0, 10)}): ` +
+              `${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+    }
+    return out;
   }
 
   /** Optional post-simulation static lowering using verified execution logs. */

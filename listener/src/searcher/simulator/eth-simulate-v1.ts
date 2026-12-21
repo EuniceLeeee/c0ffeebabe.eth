@@ -308,6 +308,113 @@ function observerCode(profitToken: string, executor: string): string {
     `5b7f${BALANCE_TAG.slice(2)}60005260406000f3`;
 }
 
+export interface StartupPrefixBatchMetrics {
+  readonly prepareMs: number;
+  readonly envelopes: number;
+  readonly calls: number;
+  readonly rpcCount: number;
+  readonly rpcWaves: number;
+  readonly retryTailCount: number;
+  readonly standaloneCount: number;
+  readonly rpcCriticalPathMs: number;
+  readonly rpcMaxMs: number;
+}
+
+export interface ParametricCyclesBatchMetrics {
+  readonly compileMs: number;
+  readonly compileHits: number;
+  readonly compileMisses: number;
+  readonly templateMs: number;
+  readonly decodeMs: number;
+  readonly envelopes: number;
+  readonly calls: number;
+  readonly rpcCount: number;
+  readonly rpcWaves: number;
+  readonly retryTailCount: number;
+  readonly upfrontFallbackCount: number;
+  readonly runtimeFallbackCount: number;
+  readonly rpcCriticalPathMs: number;
+  readonly rpcMaxMs: number;
+}
+
+/**
+ * Evenly distributes parametric cycle indices across `min(maxCallsPerSim, envItems.length)`
+ * calls within each `eth_simulateV1` envelope so every cycle gets maximum EIP-7825 per-tx
+ * gas headroom without adding any extra HTTP requests.
+ */
+export function balanceParametricCallChunks(
+  indices: readonly number[],
+  maxCallsPerSim: number,
+  itemsPerCall: number,
+): number[][][] {
+  if (indices.length === 0) return [];
+  const safeCalls = Math.max(1, Math.floor(maxCallsPerSim));
+  const safeItems = Math.max(1, Math.floor(itemsPerCall));
+  const envCap = safeCalls * safeItems;
+  const numEnvelopes = Math.ceil(indices.length / envCap);
+  const envelopes: number[][][] = [];
+  let cursor = 0;
+  for (let e = 0; e < numEnvelopes; e++) {
+    const remaining = indices.length - cursor;
+    const remainingEnvs = numEnvelopes - e;
+    const envSize = Math.ceil(remaining / remainingEnvs);
+    const numCalls = Math.min(safeCalls, envSize);
+    const callChunks: number[][] = [];
+    let envLeft = envSize;
+    for (let c = 0; c < numCalls; c++) {
+      const chunkSize = Math.min(safeItems, Math.ceil(envLeft / (numCalls - c)));
+      callChunks.push(indices.slice(cursor, cursor + chunkSize));
+      cursor += chunkSize;
+      envLeft -= chunkSize;
+    }
+    if (callChunks.length > 0) envelopes.push(callChunks);
+  }
+  return envelopes;
+}
+
+/**
+ * Evenly balances startup-prefix probe indices across the minimal number of parallel
+ * `eth_simulateV1` envelopes (`ceil(N / (maxCallsPerSim * itemsPerCall))`) and across calls
+ * inside each envelope so Alchemy executes balanced sequential EVM work per HTTP request
+ * with zero extra envelopes or RPC calls. Preserves standalone routing for single-item remainders.
+ */
+export function balanceStartupPrefixEnvelopes(
+  indices: readonly number[],
+  maxCallsPerSim: number,
+  itemsPerCall: number,
+): { readonly envelopes: number[][][]; readonly standalone: number[] } {
+  if (indices.length === 0) return { envelopes: [], standalone: [] };
+  if (indices.length === 1) return { envelopes: [], standalone: [indices[0]!] };
+  const safeCalls = Math.max(1, Math.floor(maxCallsPerSim));
+  const safeItems = Math.max(2, Math.floor(itemsPerCall));
+  const envCap = safeCalls * safeItems;
+  const numEnvelopes = Math.ceil(indices.length / envCap);
+  const envelopes: number[][][] = [];
+  const standalone: number[] = [];
+  let cursor = 0;
+  for (let e = 0; e < numEnvelopes; e++) {
+    const remaining = indices.length - cursor;
+    const remainingEnvs = numEnvelopes - e;
+    const envSize = Math.ceil(remaining / remainingEnvs);
+    if (envSize === 1) {
+      standalone.push(indices[cursor]!);
+      cursor += 1;
+      continue;
+    }
+    const numCalls = Math.max(1, Math.min(safeCalls, Math.ceil(envSize / safeItems)));
+    const callChunks: number[][] = [];
+    let envLeft = envSize;
+    for (let c = 0; c < numCalls; c++) {
+      const chunkSize = Math.min(safeItems, Math.ceil(envLeft / (numCalls - c)));
+      callChunks.push(indices.slice(cursor, cursor + chunkSize));
+      cursor += chunkSize;
+      envLeft -= chunkSize;
+    }
+    envelopes.push(callChunks);
+  }
+  return { envelopes, standalone };
+}
+
 export type EthSimulateV1Context = {
   /** Only the live amount search requests an in-process execution receipt. */
   captureAmountEvidence?: boolean;
@@ -318,6 +425,7 @@ export type EthSimulateV1Context = {
   /** Optional builder coinbase override for `blockOverrides.feeRecipient` (e.g. Bombora PropAMM simulation). */
   blockFeeRecipient?: string;
   onSimulationTiming?: (timing: SimulationPhaseTiming) => void;
+  onParametricMetrics?: (metrics: ParametricCyclesBatchMetrics) => void;
   source: CanonicalSource;
   header: BlockScanObservedHeader;
   signal: AbortSignal;
@@ -715,6 +823,64 @@ export class EthSimulateV1Simulator {
   private readonly probePrograms = new Map<string, { item: CompiledStartupBatchItem; bytes: number }>();
   private probeProgramBytes = 0;
   private readonly forbiddenRecorders: ReadonlySet<string>;
+  readonly #compiledPlanCache = new WeakMap<
+    ResolvedPlan,
+    { readonly scriptBytes: Uint8Array; readonly scriptHex: string; readonly calldata: string }
+  >();
+
+  get v4DynamicEnabled(): boolean {
+    return this.v4DynamicOpcodesEnabled;
+  }
+
+  get preferRawEntryEnabled(): boolean {
+    return this.preferRawEntry;
+  }
+
+  /**
+   * Compiles `plan.root` using this simulator's exact executor, BotVM v4 capability,
+   * and raw-entry settings, memoizing the immutable result per `ResolvedPlan` object
+   * so caller + `simulateParametricCycles` / `simulateBatch` never double-compile.
+   */
+  compileResolvedPlan(plan: ResolvedPlan): {
+    readonly scriptBytes: Uint8Array;
+    readonly scriptHex: string;
+    readonly calldata: string;
+  } {
+    const cached = this.#compiledPlanCache.get(plan);
+    if (cached !== undefined) return cached;
+    const scriptBytes = compilePlan(plan.root, this.executor, this.#v4CompileOptions());
+    const scriptHex = bytesToHex(scriptBytes);
+    const calldata =
+      this.preferRawEntry && canUseRawExecuteCalldata(scriptBytes)
+        ? buildRawExecuteCalldata(scriptBytes)
+        : buildExecuteCalldata(scriptBytes);
+    const entry = Object.freeze({ scriptBytes, scriptHex, calldata });
+    this.#compiledPlanCache.set(plan, entry);
+    return entry;
+  }
+
+  #compileResolvedPlanTracked(
+    plan: ResolvedPlan,
+    context: Pick<Context, "onSimulationTiming">,
+  ): {
+    readonly scriptBytes: Uint8Array;
+    readonly scriptHex: string;
+    readonly calldata: string;
+    readonly cacheHit: boolean;
+    readonly wallMs: number;
+  } {
+    const start = performance.now();
+    const cached = this.#compiledPlanCache.get(plan);
+    if (cached !== undefined) {
+      const wallMs = performance.now() - start;
+      reportPhase(context, { phase: "compile", wallMs });
+      return { ...cached, cacheHit: true, wallMs };
+    }
+    const entry = this.compileResolvedPlan(plan);
+    const wallMs = performance.now() - start;
+    reportPhase(context, { phase: "compile", wallMs });
+    return { ...entry, cacheHit: false, wallMs };
+  }
 
   private prepareStartupItem(input: StartupPrefixInput): CompiledStartupBatchItem | null {
     let key: string | undefined;
@@ -828,10 +994,7 @@ export class EthSimulateV1Simulator {
     // compilation needs no timer/listener; replay checks the deadline again.
     if (signal.aborted) throw new StateCallAbortedError("final simulation signal aborted", "signal");
     if (Date.now() >= deadlineAtMs) throw new StateCallAbortedError("final simulation deadline aborted", "deadline");
-    const compileStart = performance.now();
-    const scriptBytes = compilePlan(plan.root, this.executor, this.#v4CompileOptions());
-    const scriptHex = bytesToHex(scriptBytes);
-    reportPhase(context, { phase: "compile", wallMs: performance.now() - compileStart });
+    const { scriptBytes, scriptHex } = this.#compileResolvedPlanTracked(plan, context);
     const prepareStart = performance.now();
     const input = buildEthSimulateV1ExecutionInput({ source, header, executor: this.executor,
       owner: this.owner, profitToken, scriptHex,
@@ -973,16 +1136,9 @@ export class EthSimulateV1Simulator {
       readonly dedupKey: string;
     }
     const compiledEntries: CompiledBatchEntry[] = [];
-    const v4CompileOpts = this.#v4CompileOptions();
     for (let i = 0; i < plans.length; i++) {
       const plan = plans[i]!;
-      const compileStart = performance.now();
-      const scriptBytes = compilePlan(plan.root, this.executor, v4CompileOpts);
-      const scriptHex = bytesToHex(scriptBytes);
-      reportPhase(context, { phase: "compile", wallMs: performance.now() - compileStart });
-      const calldata = this.preferRawEntry && canUseRawExecuteCalldata(scriptBytes)
-        ? buildRawExecuteCalldata(scriptBytes)
-        : buildExecuteCalldata(scriptBytes);
+      const { scriptBytes, scriptHex, calldata } = this.#compileResolvedPlanTracked(plan, context);
       compiledEntries.push({
         originalIndex: i,
         plan,
@@ -1098,19 +1254,58 @@ export class EthSimulateV1Simulator {
     if (signal.aborted) throw new StateCallAbortedError("final simulation signal aborted", "signal");
     if (Date.now() >= deadlineAtMs) throw new StateCallAbortedError("final simulation deadline aborted", "deadline");
 
-    const v4CompileOpts = this.#v4CompileOptions();
-    const compilePlanEntry = (plan: ResolvedPlan) => {
-      const compileStart = performance.now();
-      const scriptBytes = compilePlan(plan.root, this.executor, v4CompileOpts);
-      const scriptHex = bytesToHex(scriptBytes);
-      reportPhase(context, { phase: "compile", wallMs: performance.now() - compileStart });
-      const calldata =
-        this.preferRawEntry && canUseRawExecuteCalldata(scriptBytes)
-          ? buildRawExecuteCalldata(scriptBytes)
-          : buildExecuteCalldata(scriptBytes);
-      return { plan, scriptBytes, scriptHex, calldata };
+    let metricCompileMs = 0;
+    let metricCompileHits = 0;
+    let metricCompileMisses = 0;
+    let metricTemplateMs = 0;
+    let metricDecodeMs = 0;
+    let metricEnvelopes = 0;
+    let metricCalls = 0;
+    let metricRpcCount = 0;
+    let metricRpcWaves = 0;
+    let metricRetryTailCount = 0;
+    let metricUpfrontFallbackCount = 0;
+    let metricRuntimeFallbackCount = 0;
+    let metricRpcCriticalPathMs = 0;
+    let metricRpcMaxMs = 0;
+    const emitParametricMetrics = () => {
+      if (!context.onParametricMetrics) return;
+      try {
+        context.onParametricMetrics({
+          compileMs: metricCompileMs,
+          compileHits: metricCompileHits,
+          compileMisses: metricCompileMisses,
+          templateMs: metricTemplateMs,
+          decodeMs: metricDecodeMs,
+          envelopes: metricEnvelopes,
+          calls: metricCalls,
+          rpcCount: metricRpcCount,
+          rpcWaves: metricRpcWaves,
+          retryTailCount: metricRetryTailCount,
+          upfrontFallbackCount: metricUpfrontFallbackCount,
+          runtimeFallbackCount: metricRuntimeFallbackCount,
+          rpcCriticalPathMs: metricRpcCriticalPathMs,
+          rpcMaxMs: metricRpcMaxMs,
+        });
+      } catch {
+        /* Diagnostics cannot change execution. */
+      }
     };
 
+    const compilePlanEntry = (plan: ResolvedPlan) => {
+      const compiled = this.#compileResolvedPlanTracked(plan, context);
+      metricCompileMs += compiled.wallMs;
+      if (compiled.cacheHit) metricCompileHits++;
+      else metricCompileMisses++;
+      return {
+        plan,
+        scriptBytes: compiled.scriptBytes,
+        scriptHex: compiled.scriptHex,
+        calldata: compiled.calldata,
+      };
+    };
+
+    try {
     interface PreparedCycle {
       readonly reqIndex: number;
       readonly req: ParametricCycleSimulationRequest<TMeta>;
@@ -1132,7 +1327,8 @@ export class EthSimulateV1Simulator {
 
     const preparedCycles: PreparedCycle[] = [];
     const batchQueue: number[] = [];
-    const fallbackQueue: number[] = [];
+    const upfrontFallbackQueue: number[] = [];
+    const runtimeFallbackQueue: number[] = [];
 
     for (let rIdx = 0; rIdx < requests.length; rIdx++) {
       const req = requests[rIdx]!;
@@ -1163,6 +1359,7 @@ export class EthSimulateV1Simulator {
       let template: BotVmV4ParametricTemplate | undefined;
       let item: CompiledSolverParametricItem | undefined;
       if (allV4Dynamic && sortedAmounts.length >= 2) {
+        const tmplStart = performance.now();
         const extracted = extractBotVmV4ParametricTemplate({
           maxAmountIn: req.maxAmountIn,
           compileAmountToCalldata: (amt) => {
@@ -1191,6 +1388,7 @@ export class EthSimulateV1Simulator {
             item = built;
           }
         }
+        metricTemplateMs += performance.now() - tmplStart;
       }
 
       preparedCycles.push({
@@ -1203,8 +1401,9 @@ export class EthSimulateV1Simulator {
         ...(item ? { item } : {}),
       });
       if (item && template) batchQueue.push(rIdx);
-      else fallbackQueue.push(rIdx);
+      else upfrontFallbackQueue.push(rIdx);
     }
+    metricUpfrontFallbackCount = upfrontFallbackQueue.length;
 
     const outcomes = new Array<ParametricCycleSimulationOutcome<TMeta> | undefined>(requests.length);
     const codeEvidence =
@@ -1245,6 +1444,123 @@ export class EthSimulateV1Simulator {
         ...(context.blockFeeRecipient ? { blockFeeRecipient: context.blockFeeRecipient } : {}),
       });
 
+    const runFallbackIndices = async (
+      indices: readonly number[],
+      execContext: Context = context,
+    ): Promise<void> => {
+      if (indices.length === 0) return;
+      const fbStart = performance.now();
+      let fbMaxRpc = 0;
+      const fbContext: Context = {
+        ...execContext,
+        onSimulationTiming: (timing) => {
+          reportPhase(execContext, timing);
+          if (timing.phase === "rpc") {
+            metricRpcCount++;
+            metricRpcMaxMs = Math.max(metricRpcMaxMs, timing.wallMs);
+            fbMaxRpc = Math.max(fbMaxRpc, timing.wallMs);
+          }
+        },
+      };
+      await Promise.all(
+        indices.map(async (rIdx) => {
+          const prep = preparedCycles[rIdx]!;
+          const orderedPlans = prep.sortedAmounts.map((a) => prep.coarseByAmount.get(a)!.plan);
+          const coarseResults = await this.simulateBatch(orderedPlans, fbContext);
+          let bestIdx = 0;
+          let bestProfit = 0n;
+          for (let i = 0; i < coarseResults.length; i++) {
+            const res = coarseResults[i]!;
+            const prof = res.success && res.grossProfit > 0n ? res.grossProfit : 0n;
+            if (prof > bestProfit) {
+              bestProfit = prof;
+              bestIdx = i;
+            }
+          }
+          let bestAmount = prep.sortedAmounts[bestIdx]!;
+          let bestEntry = prep.coarseByAmount.get(bestAmount)!;
+          let bestResult = coarseResults[bestIdx]!;
+          const seedRes = coarseResults[0];
+          const seedRevertResult =
+            seedRes && !seedRes.success && seedRes.failure?.code === "TRANSACTION_REVERTED"
+              ? seedRes
+              : undefined;
+          let trialsRun = coarseResults.length;
+          let fineProbes: readonly bigint[] = [];
+
+          const fineCount = prep.req.fineCount ?? 4;
+          if (bestProfit > 0n && fineCount > 0 && prep.sortedAmounts.length >= 1) {
+            const lower = bestIdx > 0 ? prep.sortedAmounts[bestIdx - 1]! : bestAmount / 3n;
+            const rawUpper =
+              bestIdx + 1 < prep.sortedAmounts.length ? prep.sortedAmounts[bestIdx + 1]! : bestAmount * 3n;
+            const upper =
+              prep.req.maxAmountIn && prep.req.maxAmountIn > 0n && rawUpper > prep.req.maxAmountIn
+                ? prep.req.maxAmountIn
+                : rawUpper;
+            const ref = selectRefinementBatch({
+              curLo: lower,
+              curHi: upper,
+              curBest: bestAmount,
+              count: fineCount,
+              evaluated: new Set(prep.sortedAmounts),
+              samples: prep.sortedAmounts.map((amount, idx) => ({
+                amount,
+                profit: coarseResults[idx]!.success ? coarseResults[idx]!.grossProfit : 0n,
+              })),
+            });
+            const fineEntries: Array<{
+              readonly amount: bigint;
+              readonly plan: ResolvedPlan;
+              readonly meta?: TMeta;
+            }> = [];
+            for (const p of ref.points) {
+              const mat = prep.req.materializePlanAtAmount(p);
+              if (mat) fineEntries.push({ amount: p, plan: mat.plan, ...(mat.meta !== undefined ? { meta: mat.meta } : {}) });
+            }
+            fineProbes = fineEntries.map((e) => e.amount);
+            if (fineEntries.length > 0) {
+              const fineResults = await this.simulateBatch(
+                fineEntries.map((e) => e.plan),
+                fbContext,
+              );
+              trialsRun += fineResults.length;
+              for (let k = 0; k < fineResults.length; k++) {
+                const fRes = fineResults[k]!;
+                const prof = fRes.success && fRes.grossProfit > 0n ? fRes.grossProfit : 0n;
+                if (prof > bestProfit) {
+                  bestProfit = prof;
+                  bestAmount = fineEntries[k]!.amount;
+                  const compiled = compilePlanEntry(fineEntries[k]!.plan);
+                  bestEntry = {
+                    ...compiled,
+                    ...(fineEntries[k]!.meta !== undefined ? { meta: fineEntries[k]!.meta } : {}),
+                  };
+                  bestResult = fRes;
+                }
+              }
+            }
+          }
+
+          outcomes[rIdx] = {
+            bestAmount,
+            bestPlan: bestEntry.plan,
+            ...(bestEntry.meta !== undefined ? { bestMeta: bestEntry.meta } : {}),
+            bestResult,
+            seedAmount: prep.seedAmount,
+            ...(seedRevertResult ? { seedRevertResult } : {}),
+            trialsRun,
+            fineProbes,
+            xVertex: null,
+          };
+        }),
+      );
+      if (fbMaxRpc > 0) {
+        metricRpcWaves++;
+        metricRpcCriticalPathMs += performance.now() - fbStart;
+      }
+    };
+
+    const runBatchWaves = async (waveSignal: AbortSignal = signal): Promise<void> => {
     if (batchQueue.length > 0) {
       const defaultTargetBaseFeeHex = hex(nextBlockBaseFee(header) ?? 1n);
       const normalizedPrefix = normalizePrefixCalls(context.prefixCalls, defaultTargetBaseFeeHex);
@@ -1257,18 +1573,21 @@ export class EthSimulateV1Simulator {
 
       let itemsPerCall = this.solverBatchItemsPerCall;
       while (batchQueue.length > 0) {
-        if (signal.aborted) throw new StateCallAbortedError("final simulation signal aborted", "signal");
+        if (waveSignal.aborted) throw new StateCallAbortedError("final simulation signal aborted", "signal");
         if (Date.now() >= deadlineAtMs) throw new StateCallAbortedError("final simulation deadline aborted", "deadline");
 
-        const envelopes: number[][][] = [];
-        while (batchQueue.length > 0) {
-          const callChunks: number[][] = [];
-          for (let c = 0; c < maxCallsPerSim && batchQueue.length > 0; c++) {
-            callChunks.push(batchQueue.splice(0, itemsPerCall));
-          }
-          if (callChunks.length > 0) envelopes.push(callChunks);
-        }
+        const waveIndices = batchQueue.splice(0, batchQueue.length);
+        const envelopes = balanceParametricCallChunks(waveIndices, maxCallsPerSim, itemsPerCall);
         if (envelopes.length === 0) break;
+        metricRpcWaves++;
+        metricEnvelopes += envelopes.length;
+        let maxActualChunk = 1;
+        for (const env of envelopes) {
+          metricCalls += env.length;
+          for (const ch of env) {
+            if (ch.length > maxActualChunk) maxActualChunk = ch.length;
+          }
+        }
 
         const firstPrep = preparedCycles[envelopes[0]![0]![0]!]!;
         const firstSeedEntry = firstPrep.coarseByAmount.get(firstPrep.seedAmount)!;
@@ -1301,6 +1620,7 @@ export class EthSimulateV1Simulator {
             )
           : internalStateOverrides;
 
+        let waveMaxRpcMs = 0;
         const waveRetryTail: number[][] = await Promise.all(
           envelopes.map(async (callChunks) => {
             const batchCalls = callChunks.map((chunk) => ({
@@ -1323,8 +1643,9 @@ export class EthSimulateV1Simulator {
               templateSaved.simulateParams[1],
             ];
             const rpcStartedAt = performance.now();
+            metricRpcCount++;
             const simBlock = await this.withRpc(
-              { signal, deadlineAtMs },
+              { signal: waveSignal, deadlineAtMs },
               async (request) =>
                 checkedBlock(
                   await request(1, "eth_simulateV1", params),
@@ -1333,7 +1654,10 @@ export class EthSimulateV1Simulator {
                   calls.length,
                 ),
             );
-            reportPhase(context, { phase: "rpc", wallMs: performance.now() - rpcStartedAt });
+            const rpcWallMs = performance.now() - rpcStartedAt;
+            waveMaxRpcMs = Math.max(waveMaxRpcMs, rpcWallMs);
+            metricRpcMaxMs = Math.max(metricRpcMaxMs, rpcWallMs);
+            reportPhase(context, { phase: "rpc", wallMs: rpcWallMs });
 
             if (prefixLen > 0) {
               let prefixReverted = false;
@@ -1382,12 +1706,13 @@ export class EthSimulateV1Simulator {
               }
             }
 
+            const decodeStart = performance.now();
             const retryTail: number[] = [];
             for (let c = 0; c < callChunks.length; c++) {
               const chunk = callChunks[c]!;
               const main = parseCall(simBlock.calls[prefixLen + c], perCallGas);
               if (main.status !== "0x1") {
-                for (const rIdx of chunk) fallbackQueue.push(rIdx);
+                for (const rIdx of chunk) runtimeFallbackQueue.push(rIdx);
                 continue;
               }
               const decoded = decodeSolverParametricBatchReturnData(
@@ -1399,7 +1724,7 @@ export class EthSimulateV1Simulator {
                 const prep = preparedCycles[rIdx]!;
                 const out = decoded[j]!;
                 if (out.status === "observer-failed") {
-                  fallbackQueue.push(rIdx);
+                  runtimeFallbackQueue.push(rIdx);
                   continue;
                 }
                 const seedEntry = prep.coarseByAmount.get(prep.seedAmount)!;
@@ -1455,7 +1780,7 @@ export class EthSimulateV1Simulator {
                 if (!winnerEntry) {
                   const mat = prep.req.materializePlanAtAmount(out.bestAmount);
                   if (!mat) {
-                    fallbackQueue.push(rIdx);
+                    runtimeFallbackQueue.push(rIdx);
                     continue;
                   }
                   const compiled = compilePlanEntry(mat.plan);
@@ -1470,7 +1795,7 @@ export class EthSimulateV1Simulator {
                   out.bestAmount,
                 );
                 if (winnerEntry.calldata.toLowerCase() !== expectedPatchedHex.toLowerCase()) {
-                  fallbackQueue.push(rIdx);
+                  runtimeFallbackQueue.push(rIdx);
                   continue;
                 }
 
@@ -1516,123 +1841,84 @@ export class EthSimulateV1Simulator {
               }
 
               if (decoded.length === 0) {
-                fallbackQueue.push(chunk[0]!);
+                runtimeFallbackQueue.push(chunk[0]!);
                 for (let j = 1; j < chunk.length; j++) retryTail.push(chunk[j]!);
               } else if (decoded.length < chunk.length) {
                 for (let j = decoded.length; j < chunk.length; j++) retryTail.push(chunk[j]!);
               }
             }
+            metricDecodeMs += performance.now() - decodeStart;
             return retryTail;
           }),
         );
+        metricRpcCriticalPathMs += waveMaxRpcMs;
 
         const flatRetry = waveRetryTail.flat();
         if (flatRetry.length > 0) {
-          itemsPerCall = Math.max(1, Math.floor(itemsPerCall / 2));
+          metricRetryTailCount += flatRetry.length;
+          itemsPerCall = Math.max(1, Math.floor(Math.min(itemsPerCall, maxActualChunk) / 2));
           batchQueue.push(...flatRetry);
         }
       }
     }
+    };
 
-    if (fallbackQueue.length > 0) {
-      await Promise.all(
-        fallbackQueue.map(async (rIdx) => {
-          const prep = preparedCycles[rIdx]!;
-          const orderedPlans = prep.sortedAmounts.map((a) => prep.coarseByAmount.get(a)!.plan);
-          const coarseResults = await this.simulateBatch(orderedPlans, context);
-          let bestIdx = 0;
-          let bestProfit = 0n;
-          for (let i = 0; i < coarseResults.length; i++) {
-            const res = coarseResults[i]!;
-            const prof = res.success && res.grossProfit > 0n ? res.grossProfit : 0n;
-            if (prof > bestProfit) {
-              bestProfit = prof;
-              bestIdx = i;
-            }
-          }
-          let bestAmount = prep.sortedAmounts[bestIdx]!;
-          let bestEntry = prep.coarseByAmount.get(bestAmount)!;
-          let bestResult = coarseResults[bestIdx]!;
-          const seedRes = coarseResults[0];
-          const seedRevertResult =
-            seedRes && !seedRes.success && seedRes.failure?.code === "TRANSACTION_REVERTED"
-              ? seedRes
-              : undefined;
-          let trialsRun = coarseResults.length;
-          let fineProbes: readonly bigint[] = [];
+    // Run upfront non-parametric fallback cycles concurrently with parametric batch waves
+    // instead of serializing an extra RTT behind `batchQueue`. Link both branches to a shared
+    // local AbortController so if either branch fails, the sibling cancels immediately and settles
+    // before we propagate the first error (zero orphan RPC waves or post-failure refinement).
+    const primaryRpcStart = performance.now();
+    const critBeforePrimary = metricRpcCriticalPathMs;
+    if (batchQueue.length > 0 && upfrontFallbackQueue.length > 0) {
+      const parallelCtrl = new AbortController();
+      const onParentAbort = () => parallelCtrl.abort(signal.reason);
+      if (signal.aborted) {
+        parallelCtrl.abort(signal.reason);
+      } else {
+        signal.addEventListener("abort", onParentAbort, { once: true });
+      }
+      let firstError: unknown;
+      let hasFirstError = false;
+      const recordAndAbortSibling = (err: unknown) => {
+        if (!hasFirstError) {
+          hasFirstError = true;
+          firstError = err;
+        }
+        if (!parallelCtrl.signal.aborted) parallelCtrl.abort(err);
+        throw err;
+      };
+      try {
+        const parallelContext: Context = { ...context, signal: parallelCtrl.signal };
+        await Promise.allSettled([
+          runBatchWaves(parallelCtrl.signal).catch(recordAndAbortSibling),
+          runFallbackIndices(upfrontFallbackQueue, parallelContext).catch(recordAndAbortSibling),
+        ]);
+        if (hasFirstError) throw firstError;
+      } finally {
+        signal.removeEventListener("abort", onParentAbort);
+      }
+    } else if (batchQueue.length > 0) {
+      await runBatchWaves(signal);
+    } else if (upfrontFallbackQueue.length > 0) {
+      await runFallbackIndices(upfrontFallbackQueue, context);
+    }
+    // When both parametric and upfront fallback ran in parallel, cap critical path to actual wall time.
+    if (upfrontFallbackQueue.length > 0 && metricEnvelopes > 0) {
+      metricRpcCriticalPathMs = critBeforePrimary + (performance.now() - primaryRpcStart);
+    }
 
-          const fineCount = prep.req.fineCount ?? 4;
-          if (bestProfit > 0n && fineCount > 0 && prep.sortedAmounts.length >= 1) {
-            const lower = bestIdx > 0 ? prep.sortedAmounts[bestIdx - 1]! : bestAmount / 3n;
-            const rawUpper =
-              bestIdx + 1 < prep.sortedAmounts.length ? prep.sortedAmounts[bestIdx + 1]! : bestAmount * 3n;
-            const upper =
-              prep.req.maxAmountIn && prep.req.maxAmountIn > 0n && rawUpper > prep.req.maxAmountIn
-                ? prep.req.maxAmountIn
-                : rawUpper;
-            const ref = selectRefinementBatch({
-              curLo: lower,
-              curHi: upper,
-              curBest: bestAmount,
-              count: fineCount,
-              evaluated: new Set(prep.sortedAmounts),
-              samples: prep.sortedAmounts.map((amount, idx) => ({
-                amount,
-                profit: coarseResults[idx]!.success ? coarseResults[idx]!.grossProfit : 0n,
-              })),
-            });
-            const fineEntries: Array<{
-              readonly amount: bigint;
-              readonly plan: ResolvedPlan;
-              readonly meta?: TMeta;
-            }> = [];
-            for (const p of ref.points) {
-              const mat = prep.req.materializePlanAtAmount(p);
-              if (mat) fineEntries.push({ amount: p, plan: mat.plan, ...(mat.meta !== undefined ? { meta: mat.meta } : {}) });
-            }
-            fineProbes = fineEntries.map((e) => e.amount);
-            if (fineEntries.length > 0) {
-              const fineResults = await this.simulateBatch(
-                fineEntries.map((e) => e.plan),
-                context,
-              );
-              trialsRun += fineResults.length;
-              for (let k = 0; k < fineResults.length; k++) {
-                const fRes = fineResults[k]!;
-                const prof = fRes.success && fRes.grossProfit > 0n ? fRes.grossProfit : 0n;
-                if (prof > bestProfit) {
-                  bestProfit = prof;
-                  bestAmount = fineEntries[k]!.amount;
-                  const compiled = compilePlanEntry(fineEntries[k]!.plan);
-                  bestEntry = {
-                    ...compiled,
-                    ...(fineEntries[k]!.meta !== undefined ? { meta: fineEntries[k]!.meta } : {}),
-                  };
-                  bestResult = fRes;
-                }
-              }
-            }
-          }
-
-          outcomes[rIdx] = {
-            bestAmount,
-            bestPlan: bestEntry.plan,
-            ...(bestEntry.meta !== undefined ? { bestMeta: bestEntry.meta } : {}),
-            bestResult,
-            seedAmount: prep.seedAmount,
-            ...(seedRevertResult ? { seedRevertResult } : {}),
-            trialsRun,
-            fineProbes,
-            xVertex: null,
-          };
-        }),
-      );
+    if (runtimeFallbackQueue.length > 0) {
+      metricRuntimeFallbackCount = runtimeFallbackQueue.length;
+      await runFallbackIndices(runtimeFallbackQueue);
     }
 
     return outcomes.map((out) => {
       if (!out) throw new Error("missing parametric solver cycle outcome");
       return out;
     });
+    } finally {
+      emitParametricMetrics();
+    }
   }
 
   async simulate(plan: ResolvedPlan, context: Context): Promise<EthSimulateV1SimulationResult> {
@@ -2742,15 +3028,61 @@ export class EthSimulateV1Simulator {
     },
     control: Pick<Context, "signal" | "deadlineAtMs" | "onSimulationTiming"> & {
       readonly onItemResult?: (index: number, result: StartupPrefixExecutionResult) => void;
+      readonly onBatchMetrics?: (metrics: StartupPrefixBatchMetrics) => void;
     },
     initialItemsPerCall = STARTUP_BATCH_MAX_ITEMS_PER_CALL,
   ): Promise<readonly StartupPrefixExecutionResult[]> {
     if (inputs.length === 0) return [];
+    let metricPrepareMs = 0;
+    let metricEnvelopes = 0;
+    let metricCalls = 0;
+    let metricRpcCount = 0;
+    let metricRpcWaves = 0;
+    let metricRetryTailCount = 0;
+    let metricStandaloneCount = 0;
+    let metricRpcCriticalPathMs = 0;
+    let metricRpcMaxMs = 0;
+    const emitBatchMetrics = () => {
+      if (!control.onBatchMetrics) return;
+      try {
+        control.onBatchMetrics({
+          prepareMs: metricPrepareMs,
+          envelopes: metricEnvelopes,
+          calls: metricCalls,
+          rpcCount: metricRpcCount,
+          rpcWaves: metricRpcWaves,
+          retryTailCount: metricRetryTailCount,
+          standaloneCount: metricStandaloneCount,
+          rpcCriticalPathMs: metricRpcCriticalPathMs,
+          rpcMaxMs: metricRpcMaxMs,
+        });
+      } catch {
+        /* Diagnostics cannot change execution. */
+      }
+    };
     if (inputs.length === 1) {
-      const single = await this.simulateStartupPrefix({ ...inputs[0]!, ...context }, control);
-      control.onItemResult?.(0, single);
-      return [single];
+      const rpcStart = performance.now();
+      try {
+        const single = await this.simulateStartupPrefix({ ...inputs[0]!, ...context }, control);
+        const wallMs = performance.now() - rpcStart;
+        metricRpcCount = 1;
+        metricRpcWaves = 1;
+        metricStandaloneCount = 1;
+        metricRpcCriticalPathMs = wallMs;
+        metricRpcMaxMs = wallMs;
+        control.onItemResult?.(0, single);
+        return [single];
+      } finally {
+        emitBatchMetrics();
+      }
     }
+    let parallelCtrl: AbortController | undefined;
+    let onParentStartupAbort: (() => void) | undefined;
+    let upfrontFirstError: unknown;
+    let hasUpfrontError = false;
+    let upfrontStandalonePromise: Promise<unknown> | undefined;
+    try {
+    const prepareStart = performance.now();
     const recordItem = (idx: number, res: StartupPrefixExecutionResult): void => {
       results[idx] = res;
       control.onItemResult?.(idx, res);
@@ -2770,14 +3102,37 @@ export class EthSimulateV1Simulator {
         batchQueue.push(i);
       }
     }
+    metricStandaloneCount += upfrontStandaloneIndices.length;
 
-    const upfrontStandalonePromise =
+    parallelCtrl = upfrontStandaloneIndices.length > 0 && batchQueue.length > 0
+      ? new AbortController()
+      : undefined;
+    onParentStartupAbort = parallelCtrl
+      ? () => parallelCtrl!.abort(control.signal.reason)
+      : undefined;
+    if (parallelCtrl && onParentStartupAbort) {
+      if (control.signal.aborted) parallelCtrl.abort(control.signal.reason);
+      else control.signal.addEventListener("abort", onParentStartupAbort, { once: true });
+    }
+    const branchControl = parallelCtrl ? { ...control, signal: parallelCtrl.signal } : control;
+    upfrontStandalonePromise =
       upfrontStandaloneIndices.length > 0
         ? Promise.all(
             upfrontStandaloneIndices.map(async (idx) => {
-              recordItem(idx, await this.simulateStartupPrefix({ ...inputs[idx]!, ...context }, control));
+              const rpcStart = performance.now();
+              metricRpcCount++;
+              const res = await this.simulateStartupPrefix({ ...inputs[idx]!, ...context }, branchControl);
+              metricRpcMaxMs = Math.max(metricRpcMaxMs, performance.now() - rpcStart);
+              recordItem(idx, res);
             }),
-          )
+          ).catch((err) => {
+            if (!hasUpfrontError) {
+              hasUpfrontError = true;
+              upfrontFirstError = err;
+            }
+            if (parallelCtrl && !parallelCtrl.signal.aborted) parallelCtrl.abort(err);
+            throw err;
+          })
         : undefined;
     upfrontStandalonePromise?.catch(() => {});
 
@@ -2849,42 +3204,34 @@ export class EthSimulateV1Simulator {
     );
     const recorderCode = batchQueue.length > 0 ? buildBatchRecorderCode(this.executor, this.owner) : "";
     const ownerProbeCode = batchQueue.length > 0 ? buildBatchProbeOwnerCode(this.executor) : "";
+    metricPrepareMs = performance.now() - prepareStart;
     while (batchQueue.length > 0) {
       if (batchQueue.length === 1) {
         standaloneIndices.push(batchQueue.shift()!);
         break;
       }
-      const envelopes: number[][][] = [];
-      while (batchQueue.length > 0) {
-        if (batchQueue.length === 1 && envelopes.length === 0) {
-          standaloneIndices.push(batchQueue.shift()!);
-          break;
-        }
-        const callChunks: number[][] = [];
-        for (let c = 0; c < maxCallsPerSim && batchQueue.length > 0; c++) {
-          callChunks.push(batchQueue.splice(0, itemsPerCall));
-        }
-        if (callChunks.length === 1 && callChunks[0]!.length === 1) {
-          const prevEnv = envelopes.length > 0 ? envelopes[envelopes.length - 1] : undefined;
-          if (prevEnv && prevEnv.length < maxCallsPerSim) {
-            prevEnv.push(callChunks[0]!);
-          } else if (prevEnv && prevEnv[prevEnv.length - 1]!.length > 2) {
-            // Rebalance 1 item from the previous chunk so no 1-item standalone RPC is wasted.
-            const stolen = prevEnv[prevEnv.length - 1]!.pop()!;
-            envelopes.push([[stolen, callChunks[0]![0]!]]);
-          } else {
-            standaloneIndices.push(callChunks[0]![0]!);
-          }
-        } else {
-          envelopes.push(callChunks);
+      const waveIndices = batchQueue.splice(0, batchQueue.length);
+      const balanced = balanceStartupPrefixEnvelopes(waveIndices, maxCallsPerSim, itemsPerCall);
+      if (balanced.standalone.length > 0) {
+        standaloneIndices.push(...balanced.standalone);
+      }
+      const envelopes = balanced.envelopes;
+      if (envelopes.length === 0) break;
+      metricRpcWaves++;
+      metricEnvelopes += envelopes.length;
+      let maxActualChunk = 2;
+      for (const env of envelopes) {
+        metricCalls += env.length;
+        for (const ch of env) {
+          if (ch.length > maxActualChunk) maxActualChunk = ch.length;
         }
       }
-      if (envelopes.length === 0) break;
 
       const rawBlock = templateSaved!.simulateParams[0].blockStateCalls[0];
       const block = normalizedBatchFeeRecipient
         ? { ...rawBlock, blockOverrides: { ...rawBlock.blockOverrides, feeRecipient: normalizedBatchFeeRecipient } }
         : rawBlock;
+      let waveMaxRpcMs = 0;
       const waveRetryTail = await Promise.all(
         envelopes.map(async (callChunks) => {
           const key = `0x${randomBytes(32).toString("hex")}`;
@@ -2932,7 +3279,9 @@ export class EthSimulateV1Simulator {
             templateSaved!.simulateParams[1],
           ];
 
-          const simBlock = await this.withRpc(control, async (request) =>
+          const rpcStartedAt = performance.now();
+          metricRpcCount++;
+          const simBlock = await this.withRpc(branchControl, async (request) =>
             checkedBlock(
               await request(1, "eth_simulateV1", params),
               templateSaved!.source.hash,
@@ -2940,6 +3289,9 @@ export class EthSimulateV1Simulator {
               calls.length,
             ),
           );
+          const rpcWallMs = performance.now() - rpcStartedAt;
+          waveMaxRpcMs = Math.max(waveMaxRpcMs, rpcWallMs);
+          metricRpcMaxMs = Math.max(metricRpcMaxMs, rpcWallMs);
 
           if (prefixLen > 0) {
             let prefixReverted = false;
@@ -3021,25 +3373,50 @@ export class EthSimulateV1Simulator {
           return retryTail;
         }),
       );
+      metricRpcCriticalPathMs += waveMaxRpcMs;
       const flatRetry = waveRetryTail.flat();
       if (flatRetry.length > 0) {
-        itemsPerCall = Math.max(2, Math.ceil(itemsPerCall / 2));
+        metricRetryTailCount += flatRetry.length;
+        itemsPerCall = Math.max(2, Math.ceil(Math.min(itemsPerCall, maxActualChunk) / 2));
         batchQueue.push(...flatRetry);
       }
     }
 
     if (standaloneIndices.length > 0 || upfrontStandalonePromise !== undefined) {
+      const soloStart = performance.now();
+      if (standaloneIndices.length > 0) {
+        metricRpcWaves++;
+        metricStandaloneCount += standaloneIndices.length;
+      }
       await Promise.all([
         ...(upfrontStandalonePromise ? [upfrontStandalonePromise] : []),
         ...standaloneIndices.map(async (idx) => {
-          recordItem(idx, await this.simulateStartupPrefix({ ...inputs[idx]!, ...context }, control));
+          const rpcStart = performance.now();
+          metricRpcCount++;
+          const res = await this.simulateStartupPrefix({ ...inputs[idx]!, ...context }, control);
+          metricRpcMaxMs = Math.max(metricRpcMaxMs, performance.now() - rpcStart);
+          recordItem(idx, res);
         }),
       ]);
+      if (standaloneIndices.length > 0) {
+        metricRpcCriticalPathMs += performance.now() - soloStart;
+      } else if (metricRpcWaves === 0 && upfrontStandaloneIndices.length > 0) {
+        metricRpcWaves = 1;
+        metricRpcCriticalPathMs = metricRpcMaxMs;
+      }
     }
     return results.map((r) => {
       if (!r) throw new Error("missing batch startup prefix simulation result");
       return r;
     });
+    } catch (err) {
+      if (parallelCtrl && !parallelCtrl.signal.aborted) parallelCtrl.abort(err);
+      if (upfrontStandalonePromise) await Promise.allSettled([upfrontStandalonePromise]);
+      throw hasUpfrontError ? upfrontFirstError : err;
+    } finally {
+      if (onParentStartupAbort) control.signal.removeEventListener("abort", onParentStartupAbort);
+      emitBatchMetrics();
+    }
   }
 
   /** Same production transaction entry, source/target check and RPC. No Exact
