@@ -8,6 +8,12 @@ import {
 
 export const DEFAULT_RPC_GZIP_MIN_BYTES = 1024;
 export const DEFAULT_RPC_GZIP_LEVEL = 1;
+/**
+ * Alchemy's reverse proxy rejects gzipped JSON-RPC bodies whose uncompressed/compressed
+ * ratio exceeds ~35x with HTTP 400 Parse error (zip-bomb guard). Skip gzip above 25x so
+ * highly zero-padded ABI payloads are always sent safely uncompressed.
+ */
+export const DEFAULT_RPC_GZIP_MAX_RATIO = 25;
 
 export interface GzipRpcOptions {
   /** Minimum UTF-8 payload byte size before compressing. Defaults to 1024. */
@@ -79,7 +85,10 @@ export function createGzipRpcFetchRequest(
       !outgoing.getHeader("content-encoding")
     ) {
       const compressed = gzipSync(body, { level });
-      if (compressed.byteLength < body.byteLength) {
+      if (
+        compressed.byteLength < body.byteLength &&
+        body.byteLength / compressed.byteLength <= DEFAULT_RPC_GZIP_MAX_RATIO
+      ) {
         outgoing.body = new Uint8Array(
           compressed.buffer,
           compressed.byteOffset,
@@ -126,7 +135,10 @@ export function prepareGzipJsonRpcBuffer(
     return { body: raw, compressed: false, rawBytes: raw.byteLength };
   }
   const gz = gzipSync(raw, { level });
-  if (gz.byteLength >= raw.byteLength) {
+  if (
+    gz.byteLength >= raw.byteLength ||
+    raw.byteLength / gz.byteLength > DEFAULT_RPC_GZIP_MAX_RATIO
+  ) {
     return { body: raw, compressed: false, rawBytes: raw.byteLength };
   }
   return { body: gz, compressed: true, rawBytes: raw.byteLength };

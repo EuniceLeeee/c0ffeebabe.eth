@@ -48,19 +48,33 @@ test("prepareGzipJsonRpcFetchInit compresses large external JSON-RPC bodies and 
   assert.equal(small.headers["content-encoding"], undefined);
   assert.equal(small.body, smallBody);
 
-  // Realistic ~50 KB hex bytecode stateOverrides payload
+  // Realistic ~50 KB varied hex bytecode stateOverrides payload (4-8x compressibility, like real BotVM)
+  const realisticBytecode =
+    "0x" +
+    Array.from({ length: 3000 }, (_, i) => ((i * 2654435761) >>> 0).toString(16).padStart(8, "0") + "6040525f").join("");
   const largeBody = JSON.stringify({
     jsonrpc: "2.0",
     id: 2,
     method: "eth_simulateV1",
-    params: [{ stateOverrides: { "0x1234": { code: "0x" + "60806040525f80fd".repeat(3000) } } }],
+    params: [{ stateOverrides: { "0x1234": { code: realisticBytecode } } }],
   });
   const large = prepareGzipJsonRpcFetchInit(extUrl, largeBody);
   assert.equal(large.compressed, true);
   assert.equal(large.headers["content-encoding"], "gzip");
   assert.ok(large.body instanceof Uint8Array);
-  assert.ok(large.body.byteLength < largeBody.length * 0.25);
+  assert.ok(large.body.byteLength < largeBody.length * 0.5);
   assert.equal(gunzipSync(large.body).toString("utf8"), largeBody);
+
+  // Zip-bomb guard: >25x compression ratio (e.g. massive zero-padded ABI) skips gzip to avoid Alchemy HTTP 400
+  const zipBombBody = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "eth_simulateV1",
+    params: [{ data: "0x" + "00".repeat(50_000) }],
+  });
+  const zipBomb = prepareGzipJsonRpcFetchInit(extUrl, zipBombBody);
+  assert.equal(zipBomb.compressed, false);
+  assert.equal(zipBomb.headers["content-encoding"], undefined);
 
   const localLarge = prepareGzipJsonRpcFetchInit("http://127.0.0.1:8545", largeBody);
   assert.equal(localLarge.compressed, false);
@@ -82,14 +96,14 @@ test("createGzipRpcFetchRequest preflightFunc survives clone() and avoids double
     jsonrpc: "2.0",
     id: 7,
     method: "eth_simulateV1",
-    params: [{ code: "0x" + "ab12cd34".repeat(1500) }],
+    params: [{ code: "0x" + Array.from({ length: 1200 }, (_, i) => ((i * 2654435761) >>> 0).toString(16).padStart(8, "0") + "ab12").join("") }],
   });
   cloned.body = Buffer.from(largeJson, "utf8");
   const afterFirst = await cloned.preflightFunc!(cloned);
   assert.equal(afterFirst.getHeader("content-encoding"), "gzip");
   assert.ok(afterFirst.body !== null);
   const compressedLen = afterFirst.body.byteLength;
-  assert.ok(compressedLen < largeJson.length * 0.25);
+  assert.ok(compressedLen < largeJson.length * 0.6);
   assert.equal(gunzipSync(afterFirst.body).toString("utf8"), largeJson);
 
   // Calling preflightFunc a second time must not double-compress.
@@ -139,14 +153,14 @@ test("prepareGzipJsonRpcBuffer returns gzipped Buffer for large external JSON-RP
     jsonrpc: "2.0",
     id: 1,
     method: "eth_simulateV1",
-    params: [{ stateOverrides: { "0x1234": { code: "0x" + "60806040525f80fd".repeat(3000) } } }],
+    params: [{ stateOverrides: { "0x1234": { code: "0x" + Array.from({ length: 3000 }, (_, i) => ((i * 2654435761) >>> 0).toString(16).padStart(8, "0") + "6040525f").join("") } } }],
   });
 
   const gz = prepareGzipJsonRpcBuffer(extUrl, largeBody);
   assert.equal(gz.compressed, true);
   assert.ok(Buffer.isBuffer(gz.body));
   assert.equal(gz.rawBytes, Buffer.byteLength(largeBody, "utf8"));
-  assert.ok(gz.body.byteLength < gz.rawBytes * 0.25);
+  assert.ok(gz.body.byteLength < gz.rawBytes * 0.5);
   assert.equal(gunzipSync(gz.body).toString("utf8"), largeBody);
 
   const local = prepareGzipJsonRpcBuffer("http://127.0.0.1:8545", largeBody);

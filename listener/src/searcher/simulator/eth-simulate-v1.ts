@@ -426,6 +426,70 @@ export function balanceStartupPrefixEnvelopes(
   return { envelopes, standalone };
 }
 
+/**
+ * Uncompressed JSON-RPC body budget per `eth_simulateV1` startup-prefix envelope.
+ * Alchemy enforces a hard ~2.5 MiB post-decompression body cap (HTTP 413 Payload Too Large);
+ * capping proactively at 1.5 MiB leaves ~1 MiB headroom while keeping small-script bulk
+ * batches packed into a single envelope.
+ */
+export const DEFAULT_MAX_SIMULATE_ENVELOPE_BYTES = 1_500_000;
+
+/**
+ * Partitions startup-prefix probe indices into byte-bounded groups before calling
+ * `balanceStartupPrefixEnvelopes` so bulk batches with long multi-hop scripts never
+ * exceed upstream RPC uncompressed request limits (HTTP 413). When the full wave fits
+ * within `maxEnvelopeBytes` and `maxItemsPerEnvelope`, returns identical envelopes to
+ * `balanceStartupPrefixEnvelopes` with zero extra RPCs.
+ */
+export function partitionStartupPrefixEnvelopesByByteBudget(
+  indices: readonly number[],
+  getItemBytes: (idx: number) => number,
+  maxCallsPerSim: number,
+  itemsPerCall: number,
+  maxEnvelopeBytes: number = DEFAULT_MAX_SIMULATE_ENVELOPE_BYTES,
+  fixedOverheadBytes: number = 0,
+  maxItemsPerEnvelope: number = Number.POSITIVE_INFINITY,
+): { readonly envelopes: number[][][]; readonly standalone: number[] } {
+  if (indices.length === 0) return { envelopes: [], standalone: [] };
+  if (indices.length === 1) return { envelopes: [], standalone: [indices[0]!] };
+  const safeBudget = Math.max(1, Math.floor(maxEnvelopeBytes));
+  const safeMaxItems = Number.isFinite(maxItemsPerEnvelope)
+    ? Math.max(1, Math.floor(maxItemsPerEnvelope))
+    : Number.POSITIVE_INFINITY;
+  const baseOverhead = Math.max(0, Math.floor(fixedOverheadBytes));
+
+  const groups: number[][] = [];
+  let cur: number[] = [];
+  let curBytes = baseOverhead;
+  for (const idx of indices) {
+    const itemBytes = Math.max(0, Math.floor(getItemBytes(idx)));
+    if (
+      cur.length > 0 &&
+      (cur.length >= safeMaxItems || curBytes + itemBytes > safeBudget)
+    ) {
+      groups.push(cur);
+      cur = [idx];
+      curBytes = baseOverhead + itemBytes;
+    } else {
+      cur.push(idx);
+      curBytes += itemBytes;
+    }
+  }
+  if (cur.length > 0) groups.push(cur);
+
+  if (groups.length === 1) {
+    return balanceStartupPrefixEnvelopes(groups[0]!, maxCallsPerSim, itemsPerCall);
+  }
+  const envelopes: number[][][] = [];
+  const standalone: number[] = [];
+  for (const g of groups) {
+    const part = balanceStartupPrefixEnvelopes(g, maxCallsPerSim, itemsPerCall);
+    envelopes.push(...part.envelopes);
+    standalone.push(...part.standalone);
+  }
+  return { envelopes, standalone };
+}
+
 export type EthSimulateV1Context = {
   /** Only the live amount search requests an in-process execution receipt. */
   captureAmountEvidence?: boolean;
@@ -3263,6 +3327,16 @@ export class EthSimulateV1Simulator {
         }
       | undefined;
     let waveIdx = 0;
+    const fixedEnvelopeOverheadBytes =
+      (this.executorRuntimeCode?.code.length ?? 0) +
+      ownerProbeCode.length +
+      (prefixLen > 0 ? JSON.stringify(normalizedPrefix).length : 0) +
+      (isNonEmptyStateDiffOverrides(context.extraStateDiffOverrides)
+        ? JSON.stringify(context.extraStateDiffOverrides).length
+        : 0) +
+      4_096;
+    let activeEnvelopeByteBudget = DEFAULT_MAX_SIMULATE_ENVELOPE_BYTES;
+    let activeMaxItemsPerEnvelope = Number.POSITIVE_INFINITY;
     metricPrepareMs = performance.now() - prepareStart;
     while (batchQueue.length > 0) {
       if (batchQueue.length === 1) {
@@ -3270,7 +3344,15 @@ export class EthSimulateV1Simulator {
         break;
       }
       const waveIndices = batchQueue.splice(0, batchQueue.length);
-      const balanced = balanceStartupPrefixEnvelopes(waveIndices, maxCallsPerSim, itemsPerCall);
+      const balanced = partitionStartupPrefixEnvelopesByByteBudget(
+        waveIndices,
+        (idx) => prepared.get(idx)!.compiled.scriptBytes.length * 2 + recorderCode.length + 512,
+        maxCallsPerSim,
+        itemsPerCall,
+        activeEnvelopeByteBudget,
+        fixedEnvelopeOverheadBytes,
+        activeMaxItemsPerEnvelope,
+      );
       if (balanced.standalone.length > 0) {
         standaloneIndices.push(...balanced.standalone);
       }
@@ -3519,6 +3601,7 @@ export class EthSimulateV1Simulator {
       }
 
       let waveMaxRpcMs = 0;
+      let saw413MaxItems = Number.POSITIVE_INFINITY;
       if (remoteEnvelopeIndices.length > 0) {
       const releaseP0 = activeLocalRunner?.enterPriorityWork("p0");
       try {
@@ -3536,14 +3619,29 @@ export class EthSimulateV1Simulator {
 
           const rpcStartedAt = performance.now();
           metricRpcCount++;
-          const simBlock = await this.withRpc(branchControl, async (request) =>
-            checkedBlock(
-              await request(1, "eth_simulateV1", params),
-              templateSaved!.source.hash,
-              block.blockOverrides,
-              calls.length,
-            ),
-          );
+          let simBlock;
+          try {
+            simBlock = await this.withRpc(branchControl, async (request) =>
+              checkedBlock(
+                await request(1, "eth_simulateV1", params),
+                templateSaved!.source.hash,
+                block.blockOverrides,
+                calls.length,
+              ),
+            );
+          } catch (err) {
+            const statusCode = Number((err as { statusCode?: unknown })?.statusCode ?? 0);
+            const envItems = callChunks.flat();
+            if (statusCode === 413 && envItems.length > 1) {
+              if (envItems.length === 2) {
+                standaloneIndices.push(envItems[0]!, envItems[1]!);
+                return [];
+              }
+              saw413MaxItems = Math.min(saw413MaxItems, Math.max(2, Math.floor(envItems.length / 2)));
+              return envItems;
+            }
+            throw err;
+          }
           const rpcWallMs = performance.now() - rpcStartedAt;
           waveMaxRpcMs = Math.max(waveMaxRpcMs, rpcWallMs);
           metricRpcMaxMs = Math.max(metricRpcMaxMs, rpcWallMs);
@@ -3635,9 +3733,19 @@ export class EthSimulateV1Simulator {
       }
       metricRpcCriticalPathMs += waveMaxRpcMs;
       const flatRetry = waveRetryTail.flat();
+      if (saw413MaxItems < Number.POSITIVE_INFINITY) {
+        activeMaxItemsPerEnvelope = Math.min(activeMaxItemsPerEnvelope, saw413MaxItems);
+        activeEnvelopeByteBudget = Math.max(256_000, Math.floor(activeEnvelopeByteBudget / 2));
+      }
       if (flatRetry.length > 0) {
         metricRetryTailCount += flatRetry.length;
-        itemsPerCall = Math.max(2, Math.ceil(Math.min(itemsPerCall, maxActualChunk) / 2));
+        itemsPerCall = Math.max(
+          2,
+          Math.min(
+            activeMaxItemsPerEnvelope,
+            Math.ceil(Math.min(itemsPerCall, maxActualChunk) / 2),
+          ),
+        );
         batchQueue.push(...flatRetry);
       }
     }

@@ -8,7 +8,10 @@ import { keccak256, AbiCoder, concat } from "ethers";
 import { RuntimeAmountProgram } from "../../adapters/runtime-amount-program.js";
 import { bytesToHex } from "../../shared/compiler/encoder.js";
 import { loadBotVmV4RuntimeCode } from "../../shared/executor/botvm-executor.js";
-import { balanceStartupPrefixEnvelopes } from "../simulator/eth-simulate-v1.js";
+import {
+  balanceStartupPrefixEnvelopes,
+  partitionStartupPrefixEnvelopesByByteBudget,
+} from "../simulator/eth-simulate-v1.js";
 import { HOP_DIAGNOSTIC_SLOT } from "../simulator/direct-revert-hop.js";
 import {
   buildBatchProbeOwnerCode,
@@ -62,6 +65,31 @@ test("balanceStartupPrefixEnvelopes evenly balances 48 and 56 probes across 2 en
   const b3 = balanceStartupPrefixEnvelopes([0, 1, 2], 1, 2);
   assert.deepEqual(b3.envelopes, [[[0, 1]]]);
   assert.deepEqual(b3.standalone, [2]);
+});
+
+test("partitionStartupPrefixEnvelopesByByteBudget splits oversized bulk waves under budget and preserves normal waves", () => {
+  // Small items under budget -> identical to balanceStartupPrefixEnvelopes (0 extra envelopes)
+  const idx48 = Array.from({ length: 48 }, (_, i) => i);
+  const normal = partitionStartupPrefixEnvelopesByByteBudget(idx48, () => 2_000, 3, 12, 1_500_000, 70_000);
+  assert.deepEqual(normal, balanceStartupPrefixEnvelopes(idx48, 3, 12));
+
+  // Heavy multi-hop scripts: 200 items * 20 KB = 4 MB -> must split into <= 1.5 MB envelopes (no 413!)
+  const idx200 = Array.from({ length: 200 }, (_, i) => i);
+  const heavy = partitionStartupPrefixEnvelopesByByteBudget(idx200, () => 20_000, 5, 50, 1_500_000, 70_000);
+  assert.ok(heavy.envelopes.length >= 3, `expected >=3 envelopes, got ${heavy.envelopes.length}`);
+  for (const env of heavy.envelopes) {
+    const itemsInEnv = env.flat().length;
+    assert.ok(70_000 + itemsInEnv * 20_000 <= 1_500_000, `envelope exceeded 1.5MB cap: ${itemsInEnv} items`);
+  }
+  const allIndices = [...heavy.envelopes.flat(2), ...heavy.standalone].sort((a, b) => a - b);
+  assert.deepEqual(allIndices, idx200);
+
+  // Explicit maxItemsPerEnvelope cap (used by HTTP 413 reactive bisect) strictly shrinks envelopes
+  const capped = partitionStartupPrefixEnvelopesByByteBudget(idx48, () => 2_000, 5, 50, 1_500_000, 70_000, 10);
+  for (const env of capped.envelopes) {
+    assert.ok(env.flat().length <= 10);
+  }
+  assert.deepEqual([...capped.envelopes.flat(2), ...capped.standalone].sort((a, b) => a - b), idx48);
 });
 
 /**
