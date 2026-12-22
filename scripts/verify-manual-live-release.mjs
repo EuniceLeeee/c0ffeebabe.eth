@@ -581,14 +581,35 @@ export function stageIsolatedContinuationDir(sourceContDir, tmpContDir, { freshP
 /**
  * Pure line-tracker for Gate 3 factual boot milestones (unit-testable without spawning).
  */
+export const VALID_BOOT_VERIFY_MODES = Object.freeze(['fast', 'full']);
+
+/**
+ * Resolves Gate 3 live-boot verification mode:
+ * - 'fast' (default): spawns the real sealed main.ts through SqlPublications.observe() up to
+ *   full startup readiness (SQL catalog, Touch bindings, continuation, routing graph, backrun
+ *   admission prefilter, and first live source header) in ~10-15s without running a redundant
+ *   14-minute 178k-edge pricing warmup that gets discarded on exit.
+ * - 'full': waits through the entire cold-start pricing warmup until backrun listeners reach
+ *   metrics phase=active with real orderflow WS subscriptions verified.
+ */
+export function resolveBootVerifyMode(explicitMode = undefined, env = process.env) {
+  const raw = explicitMode ?? env?.MEV_HANDOFF_BOOT_VERIFY ?? 'fast';
+  const normalized = String(raw).trim().toLowerCase();
+  if (normalized === 'fast' || normalized === 'full') return normalized;
+  throw new Error(`invalid --boot-verify / MEV_HANDOFF_BOOT_VERIFY value: ${String(raw)} (expected fast or full)`);
+}
+
 export function createBootMilestoneTracker({
   strategy,
   freshPrices,
   hadExistingCurrentBin,
   expectedTriggerMode,
   requireListenersVerified = false,
+  bootVerifyMode = 'full',
   secrets = [],
 }) {
+  const effectiveBootVerifyMode = resolveBootVerifyMode(bootVerifyMode);
+  const isFastBootMode = effectiveBootVerifyMode === 'fast';
   const isStandaloneStateStream =
     strategy === 'state-stream' || expectedTriggerMode === 'builder-state-stream';
 
@@ -806,6 +827,20 @@ export function createBootMilestoneTracker({
       return false;
     }
     const continuationDone = freshPrices ? Boolean(pub.newRound && pub.cold) : Boolean(pub.restored);
+    const baseStartupDone =
+      Boolean(pub.active) &&
+      Boolean(pub.indexed) &&
+      Boolean(pub.intake) &&
+      Boolean(pub.dispositions) &&
+      Boolean(pub.coverage) &&
+      Boolean(pub.ready) &&
+      continuationDone &&
+      state.routingGraphLoaded;
+    if (isFastBootMode) {
+      const fastBackrunReady =
+        strategy === 'blockscan' || isStandaloneStateStream ? true : state.admissionPrefilterReady;
+      return baseStartupDone && fastBackrunReady && state.sourceHeaderObserved;
+    }
     const mustVerifyListeners =
       requireListenersVerified || isStandaloneStateStream || state.hasCredentialedSources === false;
     const backrunDone =
@@ -822,18 +857,7 @@ export function createBootMilestoneTracker({
     const pricingActivityDone =
       state.sourceHeaderObserved &&
       (state.effectiveMidProgressObserved || state.sqlPricePublicationObserved || Boolean(pub.restored));
-    return (
-      Boolean(pub.active) &&
-      Boolean(pub.indexed) &&
-      Boolean(pub.intake) &&
-      Boolean(pub.dispositions) &&
-      Boolean(pub.coverage) &&
-      Boolean(pub.ready) &&
-      continuationDone &&
-      state.routingGraphLoaded &&
-      backrunDone &&
-      pricingActivityDone
-    );
+    return baseStartupDone && backrunDone && pricingActivityDone;
   }
 
   function evaluateFinal(pub) {
@@ -867,42 +891,49 @@ export function createBootMilestoneTracker({
       if (!isStandaloneStateStream && !state.admissionPrefilterReady) {
         failures.push('missing [searcher/backrun-mempool] admission prefilter ready');
       }
-      if (expectedTriggerMode) {
-        const metricsTag = isStandaloneStateStream ? '[searcher/state-stream]' : '[searcher/backrun-mempool]';
-        if (!state.observedTriggerMode) {
+      if (!isFastBootMode) {
+        if (expectedTriggerMode) {
+          const metricsTag = isStandaloneStateStream ? '[searcher/state-stream]' : '[searcher/backrun-mempool]';
+          if (!state.observedTriggerMode) {
+            failures.push(
+              `missing ${metricsTag} metrics confirming trigger mode=${expectedTriggerMode}`,
+            );
+          } else if (state.observedTriggerMode !== expectedTriggerMode) {
+            failures.push(
+              `backrun trigger mode mismatch: observed=${state.observedTriggerMode} expected=${expectedTriggerMode}`,
+            );
+          }
+        }
+        const mustVerifyListeners =
+          requireListenersVerified || isStandaloneStateStream || state.hasCredentialedSources === false;
+        if (mustVerifyListeners && state.backrunListenersVerified !== true) {
+          const missingDetail =
+            Array.isArray(state.disconnectedSources) && state.disconnectedSources.length > 0
+              ? ` (unconnected/missing: ${state.disconnectedSources.join(', ')})`
+              : '';
           failures.push(
-            `missing ${metricsTag} metrics confirming trigger mode=${expectedTriggerMode}`,
+            `real orderflow credentials supplied or keyless strategy active but listeners never reached metrics phase=active with all enabled sources connected${missingDetail}`,
           );
-        } else if (state.observedTriggerMode !== expectedTriggerMode) {
+        }
+        if (state.backrunListenersActive !== true) {
           failures.push(
-            `backrun trigger mode mismatch: observed=${state.observedTriggerMode} expected=${expectedTriggerMode}`,
+            isStandaloneStateStream
+              ? `state-stream never reached active metrics with head and connected streams (last progress phase=${state.lastBackrunProgressPhase ?? 'none'})`
+              : `backrun never finished catch-up into listener start (need metrics phase=starting-listeners with head, or phase=active; last progress phase=${state.lastBackrunProgressPhase ?? 'none'})`,
           );
         }
       }
-      const mustVerifyListeners =
-        requireListenersVerified || isStandaloneStateStream || state.hasCredentialedSources === false;
-      if (mustVerifyListeners && state.backrunListenersVerified !== true) {
-        const missingDetail =
-          Array.isArray(state.disconnectedSources) && state.disconnectedSources.length > 0
-            ? ` (unconnected/missing: ${state.disconnectedSources.join(', ')})`
-            : '';
-        failures.push(
-          `real orderflow credentials supplied or keyless strategy active but listeners never reached metrics phase=active with all enabled sources connected${missingDetail}`,
-        );
-      }
-      if (state.backrunListenersActive !== true) {
-        failures.push(
-          isStandaloneStateStream
-            ? `state-stream never reached active metrics with head and connected streams (last progress phase=${state.lastBackrunProgressPhase ?? 'none'})`
-            : `backrun never finished catch-up into listener start (need metrics phase=starting-listeners with head, or phase=active; last progress phase=${state.lastBackrunProgressPhase ?? 'none'})`,
-        );
-      }
     }
-    if (!state.sourceHeaderObserved && !state.effectiveMidProgressObserved && !state.sqlPricePublicationObserved) {
+    if (isFastBootMode) {
+      if (!state.sourceHeaderObserved) {
+        failures.push('did not observe live [searcher/source-header] after startup');
+      }
+    } else if (!state.sourceHeaderObserved && !state.effectiveMidProgressObserved && !state.sqlPricePublicationObserved) {
       failures.push('did not reach active block header / pricing progress after startup');
     }
     return {
       passed: failures.length === 0,
+      bootVerifyMode: effectiveBootVerifyMode,
       failures,
       milestones: {
         linesSeen: state.linesSeen,
@@ -950,8 +981,10 @@ export async function verifyIsolatedBootWithSqlObserver({
   freshPrices,
   continuationDir,
   continuationState,
+  bootVerifyMode = 'fast',
   timeoutMs = 1_200_000,
 }) {
+  const effectiveBootVerifyMode = resolveBootVerifyMode(bootVerifyMode);
   const rpcJson = JSON.parse(readFileSync(profile.rpcFile, 'utf8'));
   const { endpoint, wsEndpoint, publicMempoolWsEndpoint, builderRegion } = parseRpcFileEndpoints(rpcJson);
 
@@ -1006,6 +1039,7 @@ export async function verifyIsolatedBootWithSqlObserver({
       hadExistingCurrentBin: staged.copiedCurrent && hasArchivableContinuationCheckpoint(tmpContDir),
       expectedTriggerMode: cfg.SEARCHER_BACKRUN_TRIGGER ?? null,
       requireListenersVerified: smokeCredentials.secrets.length > 0,
+      bootVerifyMode: effectiveBootVerifyMode,
       secrets: [
         ...smokeCredentials.secrets,
         ...[endpoint, wsEndpoint, publicMempoolWsEndpoint].filter(Boolean),
@@ -1238,10 +1272,12 @@ export async function verifyManualLiveRelease({
   macClientPath = null,
   macRepoDir = DEFAULT_MAC_REPO_DIR,
   skipLiveBootVerify = false,
+  bootVerifyMode = undefined,
   bootTimeoutMs = 1_200_000,
   receiptPath = null,
   logProgress = false,
 } = {}) {
+  const effectiveBootVerifyMode = resolveBootVerifyMode(bootVerifyMode);
   const note = (msg) => {
     if (logProgress) process.stderr.write(`[verify-release] ${msg}\n`);
   };
@@ -1364,14 +1400,15 @@ export async function verifyManualLiveRelease({
       freshPrices: continuationState.recommendedFreshPrices,
       continuationDir,
       continuationState,
+      bootVerifyMode: effectiveBootVerifyMode,
       timeoutMs: bootTimeoutMs,
     });
     gate3 = { ...rawGate3, executed: true, skipped: false };
     if (!gate3.passed) {
-      throw new Error(`Gate 3 FAILED (isolated live boot + SqlPublications observer): ${gate3.failures.join('; ')}`);
+      throw new Error(`Gate 3 FAILED (isolated live boot [${effectiveBootVerifyMode}] + SqlPublications observer): ${gate3.failures.join('; ')}`);
     }
   }
-  note(`Gate 3 isolated boot + SqlPublications observer ${gate3.executed ? 'PASS' : 'SKIPPED'} (${gate3.milestones?.linesSeen ?? 0} lines, ${Date.now() - t3}ms)`);
+  note(`Gate 3 isolated boot [${effectiveBootVerifyMode}] + SqlPublications observer ${gate3.executed ? 'PASS' : 'SKIPPED'} (${gate3.milestones?.linesSeen ?? 0} lines, ${Date.now() - t3}ms)`);
   if (gate3.milestones?.backrunListenersVerified === false) {
     note('Gate 3 caveat: orderflow listeners reached start after catch-up; credentialed WS readiness is verified at Live start (metrics phase=active), not in smoke.');
   }
@@ -1413,6 +1450,7 @@ export async function verifyManualLiveRelease({
     allGatesExecuted: Object.values(gates).every((g) => g.executed === true),
     executedGatesPassed,
     eligibleForCurrentSwitch: switchEligibility.eligible,
+    bootVerifyMode: skipLiveBootVerify ? 'skipped' : effectiveBootVerifyMode,
     ...(switchEligibility.eligible ? {} : { ineligibleReasons: switchEligibility.reasons }),
     releaseDir: physicalReleaseDir,
     releaseSha256,
@@ -1503,6 +1541,7 @@ if (process.argv[1] && pathToFileURL(realpathSync(resolve(process.argv[1]))).hre
       'mac-client': { type: 'string' },
       'mac-repo-dir': { type: 'string', default: DEFAULT_MAC_REPO_DIR },
       'skip-live-boot-verify': { type: 'boolean', default: false },
+      'boot-verify': { type: 'string' },
       'boot-timeout-ms': { type: 'string', default: '1200000' },
       'receipt-out': { type: 'string' },
       quiet: { type: 'boolean', default: false },
@@ -1528,6 +1567,7 @@ if (process.argv[1] && pathToFileURL(realpathSync(resolve(process.argv[1]))).hre
     macClientPath,
     macRepoDir: values['mac-repo-dir'],
     skipLiveBootVerify: values['skip-live-boot-verify'] === true,
+    bootVerifyMode: values['boot-verify'],
     bootTimeoutMs,
     receiptPath: values['receipt-out'] ?? null,
     logProgress: values.quiet !== true,

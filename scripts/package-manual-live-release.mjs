@@ -43,6 +43,7 @@ import {
   DEFAULT_HANDOFF_RECEIPTS_DIR,
   computeContinuationIdentityFromDir,
   evaluateHandoffSwitchEligibility,
+  resolveBootVerifyMode,
   verifyManualLiveRelease,
 } from './verify-manual-live-release.mjs';
 import {
@@ -420,12 +421,14 @@ export async function packageManualLiveRelease({
   disabledSelectors = [],
   verifyHandoff = true,
   skipLiveBootVerify = false,
+  bootVerifyMode = undefined,
   handoffStrategy = 'backrun',
   handoffBlocks = 100,
   handoffEnableServo = true,
 }) {
   const effectiveAcceptanceGate = resolveAcceptanceGateMode(acceptanceGate, process.env);
   const advisoryFullAcceptance = effectiveAcceptanceGate === 'advisory';
+  const effectiveBootVerifyMode = resolveBootVerifyMode(bootVerifyMode, process.env);
   assertCurrentSwitchHandoffEligible({
     switchCurrent,
     verifyHandoff,
@@ -995,6 +998,7 @@ export async function packageManualLiveRelease({
       blocks: handoffBlocks,
       enableServo: handoffEnableServo,
       skipLiveBootVerify,
+      bootVerifyMode: effectiveBootVerifyMode,
       receiptPath: handoffReceiptPath,
     });
     if (switchCurrent) {
@@ -1074,6 +1078,7 @@ export async function packageManualLiveRelease({
       ? {
           handoffVerified: Boolean(handoffVerification.eligibleForCurrentSwitch),
           handoffPartialExecutedPassed: Boolean(handoffVerification.executedGatesPassed),
+          bootVerifyMode: handoffVerification.bootVerifyMode ?? effectiveBootVerifyMode,
           handoffReceiptPath,
           handoff: handoffVerification.handoff,
         }
@@ -1096,6 +1101,7 @@ if (process.argv[1] && pathToFileURL(realpathSync(resolve(process.argv[1]))).hre
       'switch-current': { type: 'boolean' },
       'skip-handoff-verify': { type: 'boolean' },
       'skip-live-boot-verify': { type: 'boolean' },
+      'boot-verify': { type: 'string' },
       'handoff-strategy': { type: 'string' },
       'handoff-blocks': { type: 'string' },
       'handoff-no-servo': { type: 'boolean' },
@@ -1115,6 +1121,7 @@ if (process.argv[1] && pathToFileURL(realpathSync(resolve(process.argv[1]))).hre
     switchCurrent: values['switch-current'] === true,
     verifyHandoff: values['skip-handoff-verify'] !== true,
     skipLiveBootVerify: values['skip-live-boot-verify'] === true,
+    bootVerifyMode: values['boot-verify'],
     handoffStrategy: values['handoff-strategy'] ?? 'backrun',
     handoffBlocks: values['handoff-blocks'] !== undefined ? Number(values['handoff-blocks']) : 100,
     handoffEnableServo: values['handoff-no-servo'] !== true,

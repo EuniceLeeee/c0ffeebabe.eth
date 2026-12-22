@@ -8,6 +8,7 @@ import {join} from "node:path";
 import {AbiCoder,FunctionFragment,Interface,JsonRpcProvider,id} from "ethers";
 import {loadBotVmRuntimeCode} from "../../shared/executor/botvm-executor.js";
 import {initializeSqlLiveProducer} from "../sql-live-intake.js";
+import {writeTouchBindingsTableAtomic} from "../parquet-edge-touch-bindings.js";
 import {sqlSelectorModules} from "../sql-edge-live-producer.js";
 import {sealSqlLiveInput} from "../sql-live-input-cli.js";
 import {loadLiveSqlTables} from "../sql-live-tables.js";
@@ -176,4 +177,148 @@ test("SQL startup projects candidate topology with zero RPC, then binds reachabl
   assert.match(selected.buildRuntimeAmountLeg({edge:legEdge,variantId:variantIds[0]!,executor:identity.executor,runtimeEvidence:[]})?.program??"",/^0x01/);
   await assert.rejects(initializeSqlLiveProducer({...input,env:{...env,SEARCHER_BLOCKSCAN_SUBMIT:"1"}}),/override is dry-run only/);
   await assert.rejects(initializeSqlLiveProducer({...input,provider:chain([],true)}),/source is not canonical/);
+});
+
+test("small-table offline intake: strict blocks stale touch engineFingerprint, advisory warns & keeps SHA/edge binding fail-closed, and Reth minimal header fallback works", async () => {
+  const { dir, env, meta, records } = await makeFiles();
+  const blob = loadBotVmRuntimeCode(identity.transactionOrigin).code;
+  const touchPath = join(dir, "edge-touch-bindings.ndjson.gz");
+  const staleEngineFp = "0".repeat(64);
+  const sampleEdges = records.slice(0, 2) as unknown as readonly SqlPriceEdge[];
+  const written = writeTouchBindingsTableAtomic({
+    filePath: touchPath,
+    sourceEdgesSha256: meta.edgeSha256,
+    fromBlock: meta.fromBlock,
+    toBlock: meta.toBlock,
+    edges: sampleEdges,
+    touchesByEdgeKey: new Map(),
+    resourceKeysByEdgeKey: new Map(),
+    chainId: 1,
+    anchorBlockHash: cutoff,
+    engineFingerprint: staleEngineFp,
+    touchedDigestBySelector: { "0x128acb08": "1".repeat(64) },
+  });
+  const baseEnv = {
+    ...env,
+    SEARCHER_PROTOCOL_ACCEPTANCE_ENFORCEMENT: "enforce",
+    SEARCHER_TOUCH_BINDINGS_PATH: touchPath,
+    SEARCHER_TOUCH_BINDINGS_SHA256: written.sha256,
+  };
+
+  // 1) Strict mode (default) MUST fail closed on stale touch bindings engineFingerprint.
+  await assert.rejects(
+    initializeSqlLiveProducer({
+      ...args,
+      env: baseEnv,
+      scheduler: scheduler(),
+      provider: chain([]),
+      configuredRuntimeCode: blob,
+    }),
+    /touch bindings engineFingerprint.*differs from active engine/,
+  );
+
+  // 2) Advisory mode warns and reuses verified prior Touch table, while Reth --minimal
+  //    falls back cleanly to eth_getHeaderByNumber when eth_getBlockByNumber returns null.
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...parts: unknown[]) => warnings.push(parts.map(String).join(" "));
+  let headerFallbackHits = 0;
+  const rethMinimalProvider = {
+    async send(method: string, params: unknown[]) {
+      if (method === "eth_chainId") return "0x1";
+      if (method === "eth_getBlockByNumber") {
+        const [tag] = params;
+        if (tag === "0x65") return null; // simulates pruned bodies_history > 10,064 blocks
+        return { number: tag, hash: head };
+      }
+      if (method === "eth_getHeaderByNumber") {
+        headerFallbackHits++;
+        const [tag] = params;
+        return { number: tag, hash: tag === "0x65" ? cutoff : head };
+      }
+      throw new Error(`unexpected RPC method: ${method}`);
+    },
+  };
+  try {
+    const res = await initializeSqlLiveProducer({
+      ...args,
+      env: { ...baseEnv, SEARCHER_PROTOCOL_ACCEPTANCE_STALENESS_MODE: "advisory" },
+      scheduler: scheduler(),
+      provider: rethMinimalProvider,
+      configuredRuntimeCode: blob,
+    });
+    assert.ok(res.touchBindings, "advisory mode must load verified prior touch bindings");
+    assert.equal(res.touchBindings.sha256, written.sha256);
+    assert.ok(headerFallbackHits >= 1, "Reth --minimal must fall back to eth_getHeaderByNumber");
+    assert.ok(
+      warnings.some((w) => w.includes("[searcher/protocol-acceptance-reminder]") && w.includes("edge-touch-bindings")),
+      "advisory mode must emit reminder warning when engineFingerprint differs",
+    );
+  } finally {
+    console.warn = origWarn;
+  }
+
+  // 3) Advisory mode MUST STILL fail closed on tampered SHA-256 or mismatched sourceEdgesSha256.
+  await assert.rejects(
+    initializeSqlLiveProducer({
+      ...args,
+      env: {
+        ...baseEnv,
+        SEARCHER_PROTOCOL_ACCEPTANCE_STALENESS_MODE: "advisory",
+        SEARCHER_TOUCH_BINDINGS_SHA256: "f".repeat(64),
+      },
+      scheduler: scheduler(),
+      provider: chain([]),
+      configuredRuntimeCode: blob,
+    }),
+    /sha256|digest|mismatch|differs/i,
+  );
+  const wrongEdgesPath = join(dir, "wrong-edges-touch.ndjson.gz");
+  const wrongEdges = writeTouchBindingsTableAtomic({
+    filePath: wrongEdgesPath,
+    sourceEdgesSha256: "e".repeat(64),
+    fromBlock: meta.fromBlock,
+    toBlock: meta.toBlock,
+    edges: sampleEdges,
+    touchesByEdgeKey: new Map(),
+    resourceKeysByEdgeKey: new Map(),
+    chainId: 1,
+    anchorBlockHash: cutoff,
+    engineFingerprint: staleEngineFp,
+    touchedDigestBySelector: { "0x128acb08": "1".repeat(64) },
+  });
+  await assert.rejects(
+    initializeSqlLiveProducer({
+      ...args,
+      env: {
+        ...baseEnv,
+        SEARCHER_PROTOCOL_ACCEPTANCE_STALENESS_MODE: "advisory",
+        SEARCHER_TOUCH_BINDINGS_PATH: wrongEdgesPath,
+        SEARCHER_TOUCH_BINDINGS_SHA256: wrongEdges.sha256,
+      },
+      scheduler: scheduler(),
+      provider: chain([]),
+      configuredRuntimeCode: blob,
+    }),
+    /sourceEdgesSha256/,
+  );
+
+  // 4) Reth --minimal header fallback MUST still fail closed on non-canonical hash mismatch.
+  await assert.rejects(
+    initializeSqlLiveProducer({
+      ...args,
+      env: { ...baseEnv, SEARCHER_PROTOCOL_ACCEPTANCE_STALENESS_MODE: "advisory" },
+      scheduler: scheduler(),
+      provider: {
+        async send(method: string, params: unknown[]) {
+          if (method === "eth_chainId") return "0x1";
+          if (method === "eth_getBlockByNumber") return null;
+          if (method === "eth_getHeaderByNumber") return { number: params[0], hash: "0x" + "99".repeat(32) };
+          throw new Error(`unexpected method: ${method}`);
+        },
+      },
+      configuredRuntimeCode: blob,
+    }),
+    /not canonical/,
+  );
 });

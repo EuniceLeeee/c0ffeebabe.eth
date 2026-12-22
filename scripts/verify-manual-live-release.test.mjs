@@ -21,6 +21,7 @@ import {
   loadSmokeOrderflowCredentials,
   detectLauncherCliCapabilities,
   hasArchivableContinuationCheckpoint,
+  resolveBootVerifyMode,
   stageIsolatedContinuationDir,
   verifyMacToCloudCliContract,
   verifyManualLiveRelease,
@@ -785,4 +786,73 @@ test('Astra P0-3 regression: Gate 3 createBootMilestoneTracker scrubs http/https
   assert.match(verifySrc, /parseRpcFileEndpoints\(rpcJson\)/, 'Gate 3 boot must parse rpcFile via parseRpcFileEndpoints');
   assert.match(verifySrc, /MAINNET_WS_URL:\s*wsEndpoint/, 'Gate 3 boot must forward MAINNET_WS_URL when configured');
   assert.match(verifySrc, /SEARCHER_PUBLIC_MEMPOOL_WS_URL:\s*publicMempoolWsEndpoint/, 'Gate 3 boot must forward SEARCHER_PUBLIC_MEMPOOL_WS_URL when configured');
+  assert.match(verifySrc, /SEARCHER_BUILDER_REGION:\s*builderRegion/, 'Gate 3 boot must forward SEARCHER_BUILDER_REGION when configured');
+});
+
+test('Gate 3 boot-verify switch: fast mode defaults on, verifies startup milestones without 14m warmup, and fails closed on fatal/missing milestones', () => {
+  assert.equal(resolveBootVerifyMode(undefined, {}), 'fast');
+  assert.equal(resolveBootVerifyMode(undefined, { MEV_HANDOFF_BOOT_VERIFY: 'full' }), 'full');
+  assert.equal(resolveBootVerifyMode('fast', { MEV_HANDOFF_BOOT_VERIFY: 'full' }), 'fast');
+  assert.throws(() => resolveBootVerifyMode('invalid', {}), /invalid --boot-verify/);
+
+  const mkPub = () => ({
+    observe() {},
+    active: true,
+    indexed: true,
+    intake: true,
+    dispositions: true,
+    coverage: true,
+    ready: true,
+    newRound: true,
+    cold: true,
+  });
+
+  // Fast mode completes immediately on startup preflight milestones (no 14m warmup or phase=active required).
+  const fastTracker = createBootMilestoneTracker({
+    strategy: 'backrun',
+    freshPrices: true,
+    hadExistingCurrentBin: false,
+    expectedTriggerMode: 'mev-blocker,public-mempool,builder-state-stream,servo,mev-share',
+    requireListenersVerified: true,
+    bootVerifyMode: 'fast',
+  });
+  const pubFast = mkPub();
+  fastTracker.observeLine('[searcher/live] routing graph: 100 edges', pubFast);
+  fastTracker.observeLine('[searcher/backrun-mempool] admission prefilter ready touchAddresses=50', pubFast);
+  assert.equal(fastTracker.isReadyToComplete(pubFast), false, 'fast mode must still wait for live source-header');
+  fastTracker.observeLine('[searcher/source-header] {"number":26685000}', pubFast);
+  assert.equal(fastTracker.isReadyToComplete(pubFast), true);
+  const fastEval = fastTracker.evaluateFinal(pubFast);
+  assert.equal(fastEval.passed, true);
+  assert.equal(fastEval.bootVerifyMode, 'fast');
+
+  // Fast mode MUST still fail closed on fatal startup errors (e.g. engineFingerprint mismatch).
+  const fatalFast = createBootMilestoneTracker({
+    strategy: 'backrun',
+    freshPrices: true,
+    hadExistingCurrentBin: false,
+    expectedTriggerMode: 'mev-blocker,public-mempool,builder-state-stream',
+    requireListenersVerified: true,
+    bootVerifyMode: 'fast',
+  });
+  const pubFatal = mkPub();
+  fatalFast.observeLine('[searcher/live] fatal: touch bindings engineFingerprint differs from active engine', pubFatal);
+  assert.equal(fatalFast.isReadyToComplete(pubFatal), false);
+  assert.equal(fatalFast.evaluateFinal(pubFatal).passed, false);
+
+  // Full mode with the exact same startup lines does NOT complete yet (still requires phase=active + pricing progress).
+  const fullTracker = createBootMilestoneTracker({
+    strategy: 'backrun',
+    freshPrices: true,
+    hadExistingCurrentBin: false,
+    expectedTriggerMode: 'mev-blocker,public-mempool,builder-state-stream,servo,mev-share',
+    requireListenersVerified: true,
+    bootVerifyMode: 'full',
+  });
+  const pubFull = mkPub();
+  fullTracker.observeLine('[searcher/live] routing graph: 100 edges', pubFull);
+  fullTracker.observeLine('[searcher/backrun-mempool] admission prefilter ready touchAddresses=50', pubFull);
+  fullTracker.observeLine('[searcher/source-header] {"number":26685000}', pubFull);
+  assert.equal(fullTracker.isReadyToComplete(pubFull), false);
+  assert.equal(fullTracker.evaluateFinal(pubFull).passed, false);
 });
