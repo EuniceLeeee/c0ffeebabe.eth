@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import { ethers } from "ethers";
 import type { BuilderEvidenceSink } from "../../shared/builder-observations.js";
 import { resolveProfitMode } from "../../shared/profit-mode.js";
+import { isLoopbackRpcUrl } from "../../shared/rpc/gzip-json-rpc-provider.js";
 import {
   activateOrderflowListeners,
   startCatchupProgressHeartbeat,
@@ -250,15 +251,16 @@ export function parsePublicMempoolTriggerEnv(input: {
   readonly cwd?: string;
 }): PublicMempoolTriggerEnvSettings {
   const { env } = input;
+  const defaultConcurrency = isLoopbackRpcUrl(input.rpcUrl) ? 16 : 6;
   const concurrency = positiveInt(
     env.SEARCHER_PUBLIC_MEMPOOL_CONCURRENCY ?? env.SEARCHER_BACKRUN_CONCURRENCY,
-    6,
+    defaultConcurrency,
   );
   const queueSize = positiveInt(
     env.SEARCHER_PUBLIC_MEMPOOL_QUEUE_SIZE,
     Math.max(256, concurrency * 32),
   );
-  const builders = resolveConfiguredBuilderEndpoints(env.SEARCHER_PUBLIC_MEMPOOL_BUILDERS);
+  const builders = resolveConfiguredBuilderEndpoints(env.SEARCHER_PUBLIC_MEMPOOL_BUILDERS, undefined, env);
   const minNetProfitWei = backrunMinimumNet(env);
   const targetBlockSpan: 1 | 2 = resolveBackrunChannelConfig({
     env,
@@ -279,7 +281,7 @@ export function parsePublicMempoolTriggerEnv(input: {
   const pammBuildersRaw =
     env.SEARCHER_PUBLIC_MEMPOOL_PAMM_BUILDERS?.trim() ||
     env.SEARCHER_STATE_STREAM_BUILDERS?.trim();
-  const pammOverlayBuilders = resolveStreamBuilderEndpoints(pammBuildersRaw);
+  const pammOverlayBuilders = resolveStreamBuilderEndpoints(pammBuildersRaw, false, env);
   const explicitHttpTimeout = env.SEARCHER_STATE_STREAM_HTTP_TIMEOUT_MS?.trim();
   const pammOverlayHttpTimeoutMs = positiveInt(
     explicitHttpTimeout,
@@ -288,7 +290,7 @@ export function parsePublicMempoolTriggerEnv(input: {
   const titanEuPammBuildersRaw =
     env.SEARCHER_PUBLIC_MEMPOOL_TITAN_EU_PAMM_BUILDERS?.trim() ||
     env.SEARCHER_STATE_STREAM_TITAN_EU_BUILDERS?.trim();
-  const titanEuPammOverlayBuilders = resolveStreamBuilderEndpoints(titanEuPammBuildersRaw, true);
+  const titanEuPammOverlayBuilders = resolveStreamBuilderEndpoints(titanEuPammBuildersRaw, true, env);
   const titanEuPammOverlayHttpTimeoutMs = positiveInt(
     env.SEARCHER_STATE_STREAM_TITAN_EU_HTTP_TIMEOUT_MS?.trim() || explicitHttpTimeout,
     DEFAULT_TITAN_EU_STATE_STREAM_HTTP_TIMEOUT_MS,

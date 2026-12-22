@@ -95,6 +95,37 @@ export const TITAN_EU_BUILDER_ENDPOINT: BuilderEndpoint = Object.freeze({
   supportsCancel: true,
 });
 
+export type BuilderRegion = "us" | "eu";
+
+const TITAN_REGIONAL_EU_DEFAULT_ENDPOINT: BuilderEndpoint = Object.freeze({
+  name: "titan",
+  url: "https://eu.rpc.titanbuilder.xyz",
+  endpointId: "titan-eu",
+  authSigner: false,
+  supportsCancel: true,
+});
+
+export function parseBuilderRegion(
+  raw: string | undefined = process.env.SEARCHER_BUILDER_REGION,
+): BuilderRegion {
+  if (raw === undefined || raw.trim() === "") return "us";
+  const norm = raw.trim().toLowerCase();
+  if (norm === "us" || norm === "eu") return norm;
+  throw new Error(`invalid SEARCHER_BUILDER_REGION=${JSON.stringify(raw)} (expected us or eu)`);
+}
+
+/** Resolve regional routing for default public builders (`eu` routes `titan` -> `eu.rpc.titanbuilder.xyz`). */
+export function getDefaultBuilderEndpoints(
+  region: BuilderRegion = parseBuilderRegion(),
+): readonly BuilderEndpoint[] {
+  if (region !== "eu") return DEFAULT_BUILDER_ENDPOINTS;
+  return Object.freeze(
+    DEFAULT_BUILDER_ENDPOINTS.map((ep) =>
+      ep.name === "titan" ? TITAN_REGIONAL_EU_DEFAULT_ENDPOINT : ep,
+    ),
+  );
+}
+
 export const ALL_KNOWN_BUILDER_ENDPOINTS: readonly BuilderEndpoint[] = Object.freeze([
   ...DEFAULT_BUILDER_ENDPOINTS,
   TITAN_EU_BUILDER_ENDPOINT,
@@ -199,15 +230,16 @@ export async function submitBundle(params: {
   };
 
   // 3. Submit to all builders in parallel
+  const builders = getDefaultBuilderEndpoints();
   const results = await Promise.allSettled(
-    BUILDERS.map((b) => sendToBuilder(b, bundleParams, wallet, liveSession,
+    builders.map((b) => sendToBuilder(b, bundleParams, wallet, liveSession,
       { evidence: params.evidence, txHash: backrunTxHash, submissionId, targetBlock }))
   );
 
   return results.map((r, i) => {
     if (r.status === "fulfilled") return { ...r.value, backrunTxHash };
     return {
-      builder: BUILDERS[i].name,
+      builder: builders[i].name,
       accepted: false,
       receiptStatus: "unconfirmed" as const,
       backrunTxHash,
@@ -422,15 +454,16 @@ export async function submitStandaloneBundle(params: {
     ...(params.replacementUuid ? { replacementUuid: params.replacementUuid } : {}),
   };
 
+  const builders = getDefaultBuilderEndpoints();
   const results = await Promise.allSettled(
-    BUILDERS.map((b) => sendToBuilder(b, bundleParams, wallet, liveSession,
+    builders.map((b) => sendToBuilder(b, bundleParams, wallet, liveSession,
       { evidence: params.evidence, txHash: backrunTxHash, submissionId, targetBlock }))
   );
 
   return results.map((r, i) => {
     if (r.status === "fulfilled") return { ...r.value, backrunTxHash };
     return {
-      builder: BUILDERS[i].name,
+      builder: builders[i].name,
       accepted: false,
       receiptStatus: "unconfirmed" as const,
       backrunTxHash,

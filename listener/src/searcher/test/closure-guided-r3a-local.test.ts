@@ -29,6 +29,14 @@ import {
   buildSealedLiveSettings,
 } from "../production-startup-package.mjs";
 import { collectClosurePrewarmAddresses } from "../runtime/backrun-victim-runtime.js";
+import { parsePublicMempoolTriggerEnv } from "../runtime/public-mempool-backrun-trigger.js";
+import { parseBuilderStateStreamTriggerEnv } from "../runtime/builder-state-stream-trigger.js";
+import {
+  BuilderBundleExecutor,
+  resolveConfiguredBuilderEndpoints,
+  resolveStreamBuilderEndpoints,
+} from "../execution/builder-bundle-channel.js";
+import { parseBuilderRegion } from "../../submitter.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import type { ResolvedPlan } from "../solver/solver.js";
 import {
@@ -825,7 +833,7 @@ function makeCycleReq(
   };
 }
 
-test("1. parseStateStreamR3aLocalMode validation, PRODUCTION_STARTUP_PIPELINE_SETTINGS='shadow', and independent hot-key caps", async () => {
+test("1. parseStateStreamR3aLocalMode validation, PRODUCTION_STARTUP_PIPELINE_SETTINGS='on', and independent hot-key caps", async () => {
   assert.equal(parseStateStreamR3aLocalMode(undefined), "off");
   assert.equal(parseStateStreamR3aLocalMode(""), "off");
   assert.equal(parseStateStreamR3aLocalMode("   "), "off");
@@ -843,11 +851,13 @@ test("1. parseStateStreamR3aLocalMode validation, PRODUCTION_STARTUP_PIPELINE_SE
     /invalid SEARCHER_STATE_STREAM_R3A_LOCAL/,
   );
 
-  assert.equal(PRODUCTION_STARTUP_PIPELINE_SETTINGS.SEARCHER_STATE_STREAM_R3A_LOCAL, "shadow");
-  assert.equal(buildSealedLiveSettings().SEARCHER_STATE_STREAM_R3A_LOCAL, "shadow");
+  assert.equal(PRODUCTION_STARTUP_PIPELINE_SETTINGS.SEARCHER_STATE_STREAM_R3A_LOCAL, "on");
+  assert.equal(PRODUCTION_STARTUP_PIPELINE_SETTINGS.SEARCHER_STATE_STREAM_OBSERVE_TITAN_STATS, "1");
+  assert.equal(buildSealedLiveSettings().SEARCHER_STATE_STREAM_R3A_LOCAL, "on");
+  assert.equal(buildSealedLiveSettings().SEARCHER_STATE_STREAM_OBSERVE_TITAN_STATS, "1");
   assert.equal(
-    buildSealedLiveSettings({ SEARCHER_STATE_STREAM_R3A_LOCAL: "on" }).SEARCHER_STATE_STREAM_R3A_LOCAL,
-    "on",
+    buildSealedLiveSettings({ SEARCHER_STATE_STREAM_R3A_LOCAL: "shadow" }).SEARCHER_STATE_STREAM_R3A_LOCAL,
+    "shadow",
   );
   assert.equal(
     buildSealedLiveSettings({ SEARCHER_STATE_STREAM_R3A_LOCAL: "off" }).SEARCHER_STATE_STREAM_R3A_LOCAL,
@@ -1754,4 +1764,67 @@ test("7. B-P0-2: Stale-block r3a=shadow & lagging r2/r3a frames NEVER trigger fa
   } finally {
     await runner.close();
   }
+});
+
+test("11. Reth loopback unlock (threads/mempool concurrency) & SEARCHER_BUILDER_REGION=eu routing without breaking titan-eu isolation", async () => {
+  // Remote RPC keeps strict cloud caps (3 threads, 6 mempool concurrency).
+  const remoteRunner = new StateStreamLocalR2Runner({
+    mode: "on",
+    r3aMode: "on",
+    rpcUrl: "https://eth-mainnet.g.alchemy.com/v2/example",
+    maxThreads: 6,
+    enableBackgroundLearner: false,
+  });
+  const loopbackRunner = new StateStreamLocalR2Runner({
+    mode: "on",
+    r3aMode: "on",
+    rpcUrl: "http://127.0.0.1:8545",
+    maxThreads: 6,
+    enableBackgroundLearner: false,
+  });
+  try {
+    assert.equal(remoteRunner.isLoopbackRpc, false);
+    assert.equal(remoteRunner.maxThreads, 3);
+    assert.equal(loopbackRunner.isLoopbackRpc, true);
+    assert.equal(loopbackRunner.maxThreads, 6);
+  } finally {
+    await remoteRunner.close();
+    await loopbackRunner.close();
+  }
+
+  const remoteMempool = parsePublicMempoolTriggerEnv({
+    env: {},
+    rpcUrl: "https://eth-mainnet.g.alchemy.com/v2/example",
+  });
+  const localMempool = parsePublicMempoolTriggerEnv({
+    env: {},
+    rpcUrl: "http://127.0.0.1:8545",
+  });
+  assert.equal(remoteMempool.concurrency, 6);
+  assert.equal(localMempool.concurrency, 16);
+
+  assert.equal(parseBuilderRegion(undefined), "us");
+  assert.equal(parseBuilderRegion("EU"), "eu");
+  assert.throws(() => parseBuilderRegion("ap"), /invalid SEARCHER_BUILDER_REGION/);
+
+  const euPublic = resolveConfiguredBuilderEndpoints(undefined, undefined, { SEARCHER_BUILDER_REGION: "eu" });
+  const euTitan = euPublic.find((b) => b.name === "titan");
+  assert.ok(euTitan);
+  assert.equal(euTitan.url, "https://eu.rpc.titanbuilder.xyz");
+  assert.equal(euTitan.endpointId, "titan-eu");
+
+  const euStream = parseBuilderStateStreamTriggerEnv({ env: { SEARCHER_BUILDER_REGION: "eu" } });
+  const bomboraStream = euStream.streams.find((s) => s.streamName === "bombora")!;
+  const titanEuStream = euStream.streams.find((s) => s.streamName === "titan-eu")!;
+  assert.equal(bomboraStream.builders.find((b) => b.name === "titan")?.url, "https://eu.rpc.titanbuilder.xyz");
+  assert.equal(bomboraStream.builders.some((b) => b.name === "titan-eu"), false);
+  assert.deepEqual(titanEuStream.builders.map((b) => [b.name, b.url]), [["titan-eu", "https://eu.rpc.titanbuilder.xyz"]]);
+
+  // Regional EU Bombora builders pass BuilderBundleExecutor validation cleanly.
+  const execBomboraEu = new BuilderBundleExecutor({
+    dryRun: true,
+    bundleMode: "state-stream-atomic",
+    builders: resolveStreamBuilderEndpoints(undefined, false, { SEARCHER_BUILDER_REGION: "eu" }),
+  });
+  assert.equal(execBomboraEu.builders.find((b) => b.name === "titan")?.url, "https://eu.rpc.titanbuilder.xyz");
 });

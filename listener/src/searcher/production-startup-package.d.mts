@@ -196,6 +196,7 @@ export interface SealedReleaseActivationDocument {
   readonly familyEnv: Readonly<Record<string, "0" | "1">>;
   readonly discoveryToBlock: number | null;
   readonly discoveryHash: string | null;
+  readonly acceptanceGateMode: "strict" | "advisory";
 }
 export function readSealedReleaseActivation(
   releaseDir?: string | null,
@@ -357,7 +358,8 @@ export declare function resolveStartupRevertFilterDefault(
 export declare const PRODUCTION_STARTUP_PIPELINE_SETTINGS: Readonly<
   Record<string, string> & {
     readonly SEARCHER_STATE_STREAM_R2_LOCAL: "on";
-    readonly SEARCHER_STATE_STREAM_R3A_LOCAL: "shadow";
+    readonly SEARCHER_STATE_STREAM_R3A_LOCAL: "on";
+    readonly SEARCHER_STATE_STREAM_OBSERVE_TITAN_STATS: "1";
     readonly SEARCHER_MULTI_CYCLE_PACKING: "on";
   }
 >;

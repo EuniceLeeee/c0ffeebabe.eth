@@ -716,9 +716,9 @@ export function parseBuilderStateStreamTriggerEnv(input: {
   const wsUrls = parseConfiguredStateStreamWsUrls(env);
   const wsUrl = wsUrls[0]!;
   const buildersRaw = env.SEARCHER_STATE_STREAM_BUILDERS?.trim();
-  const builders = resolveStreamBuilderEndpoints(buildersRaw);
+  const builders = resolveStreamBuilderEndpoints(buildersRaw, false, env);
   const titanEuBuildersRaw = env.SEARCHER_STATE_STREAM_TITAN_EU_BUILDERS?.trim();
-  const titanEuBuilders = resolveStreamBuilderEndpoints(titanEuBuildersRaw, true);
+  const titanEuBuilders = resolveStreamBuilderEndpoints(titanEuBuildersRaw, true, env);
   const liveRequested = env.SEARCHER_BUILDER_STATE_STREAM_LIVE === "1";
   const evalTimeoutMs = positiveInt(
     env.SEARCHER_STATE_STREAM_EVAL_TIMEOUT_MS,

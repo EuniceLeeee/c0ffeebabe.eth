@@ -6,12 +6,14 @@ import { captureBoundedLiveSession, type BoundedLiveSession } from "../../shared
 import { queryTitanBundleStats, type BuilderEvidenceSink } from "../../shared/builder-observations.js";
 import { resolveProfitMode, type ProfitMode } from "../../shared/profit-mode.js";
 import {
-  ALL_KNOWN_BUILDER_ENDPOINTS,
   cancelBundleAtBuilder,
   DEFAULT_BUILDER_ENDPOINTS,
   DEFAULT_STATE_STREAM_BUILDER_NAMES,
   DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES,
+  getDefaultBuilderEndpoints,
+  parseBuilderRegion,
   sendBundleToBuilder,
+  TITAN_EU_BUILDER_ENDPOINT,
   type BuilderBundlePayload,
   type BuilderEndpoint,
 } from "../../submitter.js";
@@ -388,7 +390,11 @@ const HASH_RE = /^0x[0-9a-fA-F]{64}$/;
 export function resolveConfiguredBuilderEndpoints(
   names?: string | readonly string[],
   catalog?: readonly BuilderEndpoint[],
+  env?: Readonly<Record<string, string | undefined>>,
 ): readonly BuilderEndpoint[] {
+  const defaultEndpoints = getDefaultBuilderEndpoints(
+    parseBuilderRegion(env !== undefined ? env.SEARCHER_BUILDER_REGION : process.env.SEARCHER_BUILDER_REGION),
+  );
   const tokens =
     typeof names === "string"
       ? names
@@ -398,8 +404,8 @@ export function resolveConfiguredBuilderEndpoints(
       : Array.isArray(names)
         ? names.map((s) => s.trim().toLowerCase()).filter(Boolean)
         : [];
-  if (tokens.length === 0) return catalog ?? DEFAULT_BUILDER_ENDPOINTS;
-  const lookupCatalog = catalog ?? ALL_KNOWN_BUILDER_ENDPOINTS;
+  if (tokens.length === 0) return catalog ?? defaultEndpoints;
+  const lookupCatalog = catalog ?? [...defaultEndpoints, TITAN_EU_BUILDER_ENDPOINT];
   const byName = new Map(lookupCatalog.map((b) => [b.name.toLowerCase(), b]));
   const out: BuilderEndpoint[] = [];
   const seen = new Set<string>();
@@ -417,9 +423,13 @@ export function resolveConfiguredBuilderEndpoints(
 }
 
 /** Regional configuration may narrow the sharing set, never expand it. */
-export function resolveStreamBuilderEndpoints(names: string | undefined, titanEu = false): readonly BuilderEndpoint[] {
+export function resolveStreamBuilderEndpoints(
+  names: string | undefined,
+  titanEu = false,
+  env?: Readonly<Record<string, string | undefined>>,
+): readonly BuilderEndpoint[] {
   const allowed = titanEu ? DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES : DEFAULT_STATE_STREAM_BUILDER_NAMES;
-  return resolveConfiguredBuilderEndpoints(names, resolveConfiguredBuilderEndpoints(allowed));
+  return resolveConfiguredBuilderEndpoints(names, resolveConfiguredBuilderEndpoints(allowed, undefined, env), env);
 }
 
 /**
@@ -662,13 +672,20 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     this.builders = opts.builders ?? resolveConfiguredBuilderEndpoints(
       opts.builderNames ?? (euOverlay ? DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES : stream ? DEFAULT_STATE_STREAM_BUILDER_NAMES : undefined),
     );
-    if (this.bundleMode === "public-atomic" &&
-        this.builders.some(b => !DEFAULT_BUILDER_ENDPOINTS.some(a => a.name === b.name && a.url === b.url))) {
-      throw new Error("invalid public atomic builder set");
+    if (this.bundleMode === "public-atomic") {
+      const allowedPublic = [...DEFAULT_BUILDER_ENDPOINTS, ...getDefaultBuilderEndpoints("eu")];
+      if (this.builders.some(b => !allowedPublic.some(a => a.name === b.name && a.url === b.url))) {
+        throw new Error("invalid public atomic builder set");
+      }
     }
     if (stream) {
       const eu = euOverlay || (this.bundleMode === "state-stream-atomic" && this.builders.some(b => b.name === "titan-eu"));
-      const allowed = resolveStreamBuilderEndpoints(undefined, eu);
+      const allowed = eu
+        ? resolveStreamBuilderEndpoints(undefined, true)
+        : [
+            ...resolveStreamBuilderEndpoints(undefined, false, { SEARCHER_BUILDER_REGION: "us" }),
+            ...resolveStreamBuilderEndpoints(undefined, false, { SEARCHER_BUILDER_REGION: "eu" }),
+          ];
       if (this.builders.some(b => !allowed.some(a => a.name === b.name && a.url === b.url))) {
         throw new Error("invalid stream builder set");
       }

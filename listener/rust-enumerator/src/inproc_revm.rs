@@ -24,9 +24,10 @@ use revm::{Context, DatabaseCommit, ExecuteEvm, MainBuilder, MainContext};
 use revm_inspector::{InspectEvm, Inspector};
 use serde::{Deserialize, Serialize};
 
-/// Hard cap on in-process compute threads (P0-3): leaves 1 physical core free on a 4-vCPU VM
-/// for Node.js libuv main thread WebSocket + HTTP I/O.
-pub const MAX_INPROC_COMPUTE_THREADS: usize = 3;
+/// Default in-process compute threads when caller omits `max_threads`: leaves 1 core free on a 4-vCPU VM.
+pub const DEFAULT_INPROC_COMPUTE_THREADS: usize = 3;
+/// Hard ceiling on in-process compute threads (allows dedicated multi-core Reth hosts to scale up).
+pub const MAX_INPROC_COMPUTE_THREADS: usize = 8;
 pub const DEFAULT_MAX_WITNESS_ENTRIES: usize = 1024;
 pub const HARD_MAX_WITNESS_ENTRIES: usize = 4096;
 
@@ -3158,7 +3159,7 @@ impl InProcessRevmEngine {
     pub fn new(max_threads: Option<u32>, max_witness_entries: Option<u32>) -> Self {
         let clamped_threads = max_threads
             .map(|t| t as usize)
-            .unwrap_or(MAX_INPROC_COMPUTE_THREADS)
+            .unwrap_or(DEFAULT_INPROC_COMPUTE_THREADS)
             .clamp(1, MAX_INPROC_COMPUTE_THREADS);
         let clamped_witness = max_witness_entries
             .map(|w| (w as usize).min(HARD_MAX_WITNESS_ENTRIES))
@@ -3499,11 +3500,15 @@ mod tests {
         );
 
         let eng_default = InProcessRevmEngine::new(None, None);
-        assert_eq!(eng_default.core.max_threads, 3);
+        assert_eq!(eng_default.core.max_threads, DEFAULT_INPROC_COMPUTE_THREADS);
         assert_eq!(
             eng_default.core.witness_cache.lock().unwrap().max_entries,
             DEFAULT_MAX_WITNESS_ENTRIES
         );
+
+        let eng_six = InProcessRevmEngine::new(Some(6), None);
+        assert_eq!(eng_six.core.max_threads, 6);
+        assert_eq!(eng_six.core.pool.max_threads, 6);
     }
 
     #[test]

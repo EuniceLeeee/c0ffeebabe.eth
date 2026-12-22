@@ -732,10 +732,19 @@ export function parseRpcFileEndpoints(rpcDoc) {
     rpcDoc.SEARCHER_PUBLIC_MEMPOOL_WS_URL,
     'SEARCHER_PUBLIC_MEMPOOL_WS_URL',
   );
+  const rawRegion = rpcDoc.SEARCHER_BUILDER_REGION;
+  let builderRegion;
+  if (rawRegion !== undefined && rawRegion !== null && rawRegion !== '') {
+    assert(typeof rawRegion === 'string', 'invalid SEARCHER_BUILDER_REGION in rpcFile');
+    const normRegion = rawRegion.trim().toLowerCase();
+    assert(normRegion === 'us' || normRegion === 'eu', 'invalid SEARCHER_BUILDER_REGION in rpcFile (expected us or eu)');
+    builderRegion = normRegion;
+  }
   return Object.freeze({
     endpoint,
     ...(wsEndpoint ? { wsEndpoint } : {}),
     ...(publicMempoolWsEndpoint ? { publicMempoolWsEndpoint } : {}),
+    ...(builderRegion ? { builderRegion } : {}),
   });
 }
 
@@ -744,7 +753,7 @@ async function inspector(profile, releaseOrScoped, resumePrices = '0') {
   const release = isSql ? releaseOrScoped : null;
   const scopedResume = isSql ? null : releaseOrScoped;
   privateRegular(profile.rpcFile);
-  const { endpoint, wsEndpoint, publicMempoolWsEndpoint } = parseRpcFileEndpoints(json(profile.rpcFile));
+  const { endpoint, wsEndpoint, publicMempoolWsEndpoint, builderRegion } = parseRpcFileEndpoints(json(profile.rpcFile));
   const ethers = await import(pathToFileURL(join(profile.release, 'runtime/listener/node_modules/ethers/lib.esm/index.js')).href);
   const req = new ethers.FetchRequest(endpoint); req.timeout = 20000;
   const provider = new ethers.JsonRpcProvider(req);
@@ -773,7 +782,9 @@ async function inspector(profile, releaseOrScoped, resumePrices = '0') {
           const compat = evaluateContinuationJournalCompatibility(release, journal);
           assert(compat.compatible, compat.reason);
           assert(head.number >= journal.tip.number, 'continuation journal tip is ahead of the head');
-          const tipBlk = await provider.getBlock(journal.tip.number);
+          const tipBlk =
+            (await provider.getBlock(journal.tip.number)) ??
+            (await provider.send('eth_getHeaderByNumber', ['0x' + journal.tip.number.toString(16)]).catch(() => null));
           assert.equal(
             tipBlk?.hash?.toLowerCase(),
             journal.tip.hash.toLowerCase(),
@@ -787,8 +798,10 @@ async function inspector(profile, releaseOrScoped, resumePrices = '0') {
     } else {
       verifyLaunchProtocolAcceptance(profile, head.number);
       if (scopedResume) {
-        const anchor = await provider.getBlock(scopedResume.sourceBlock);
-        assert.equal(anchor?.hash, scopedResume.sourceBlockHash, 'price checkpoint reorged');
+        const anchor =
+          (await provider.getBlock(scopedResume.sourceBlock)) ??
+          (await provider.send('eth_getHeaderByNumber', ['0x' + scopedResume.sourceBlock.toString(16)]).catch(() => null));
+        assert.equal(anchor?.hash?.toLowerCase(), scopedResume.sourceBlockHash?.toLowerCase(), 'price checkpoint reorged');
       }
     }
     const pin = { blockHash: head.hash, requireCanonical: true };
@@ -808,6 +821,7 @@ async function inspector(profile, releaseOrScoped, resumePrices = '0') {
       provider, endpoint, ethers, balance: BigInt(balance), head: head.number,
       ...(wsEndpoint ? { wsEndpoint } : {}),
       ...(publicMempoolWsEndpoint ? { publicMempoolWsEndpoint } : {}),
+      ...(builderRegion ? { builderRegion } : {}),
       ...(isSql ? { readiness, journal, startupPin } : {}),
     };
   } catch (error) { provider.destroy(); throw error; }
@@ -1154,6 +1168,7 @@ async function supervise(options, profile, release) {
       PATH: '/usr/local/bin:/usr/bin:/bin', ...config, MAINNET_RPC_URL: check.endpoint,
       ...(check.wsEndpoint ? { MAINNET_WS_URL: check.wsEndpoint } : {}),
       ...(check.publicMempoolWsEndpoint ? { SEARCHER_PUBLIC_MEMPOOL_WS_URL: check.publicMempoolWsEndpoint } : {}),
+      ...(check.builderRegion ? { SEARCHER_BUILDER_REGION: check.builderRegion } : {}),
       OWNER_PRIVATE_KEY: secret, ...credentialEnv,
       SEARCHER_RUNTIME_COMMIT: release.head,
       ...(isSql ? {} : {

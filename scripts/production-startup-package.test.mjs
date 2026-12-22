@@ -24,6 +24,7 @@ import {
   buildStrategyLiveBackrunEnv,
   inspectLiveContinuationJournal,
   parseDisabledSelectors,
+  readSealedReleaseActivation,
   resolveBestPriorAcceptanceSource,
   resolvePreferredStartupPackageBinding,
   resolveSealedPackageFamilyActivation,
@@ -771,4 +772,28 @@ test('toggleable acceptance gate switch: strict blocks staleness while advisory 
   });
   assert.equal(cfg.SEARCHER_PROTOCOL_ACCEPTANCE_STALENESS_MODE, 'advisory');
   assert.equal(cfg.SEARCHER_PROTOCOL_ACCEPTANCE_ENFORCEMENT, 'enforce');
+  assert.equal(PRODUCTION_STARTUP_PIPELINE_SETTINGS.SEARCHER_STATE_STREAM_R3A_LOCAL, 'on');
+  assert.equal(PRODUCTION_STARTUP_PIPELINE_SETTINGS.SEARCHER_STATE_STREAM_OBSERVE_TITAN_STATS, '1');
+
+  // Verify readSealedReleaseActivation surfaces acceptanceGateMode and replay inherits advisory mode.
+  writeFileSync(
+    join(mirrorRelease, 'acceptance/activation.json'),
+    JSON.stringify({
+      activeSelectors: [famA.selector, famB.selector],
+      familyEnv: advisoryAct.familyEnv,
+      discoveryToBlock: anchorBlock,
+      discoveryHash: '0x' + '22'.repeat(32),
+      acceptanceGateMode: 'advisory',
+    }),
+  );
+  const sealedAct = readSealedReleaseActivation(mirrorRelease);
+  assert.equal(sealedAct?.acceptanceGateMode, 'advisory');
+  const replayEnv = {};
+  applyReplayStartupEnvFromPackage({
+    env: replayEnv,
+    venuesRoot,
+    releaseDir: mirrorRelease,
+    exactReproduction: true,
+  });
+  assert.equal(replayEnv.SEARCHER_PROTOCOL_ACCEPTANCE_STALENESS_MODE, 'advisory');
 });

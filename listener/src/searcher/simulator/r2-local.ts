@@ -2,11 +2,13 @@ import { type ChildProcessByStdio, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
+import { availableParallelism } from "node:os";
 import { dirname, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { keccak256 } from "ethers";
 import { ADDR } from "../../shared/constants/addresses.js";
+import { isLoopbackRpcUrl } from "../../shared/rpc/gzip-json-rpc-provider.js";
 import { StateCallAbortedError } from "../../shared/state/state-backend.js";
 import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
 import {
@@ -29,11 +31,13 @@ export type StateStreamR3aLocalMode = "off" | "shadow" | "on";
 const VALID_MODES = new Set<StateStreamR2LocalMode>(["off", "shadow", "on"]);
 const HARD_MAX_LOCAL_THREADS = 2;
 const HARD_MAX_INPROC_THREADS = 3;
+const LOOPBACK_HARD_MAX_INPROC_THREADS = 6;
 const DEFAULT_MAX_WITNESS_ENTRIES = 1_024;
 const HARD_MAX_WITNESS_ENTRIES = 4_096;
 const MAX_INPROC_LEARNER_QUEUE = 64;
 const MAX_INPROC_R3A_LEARNER_QUEUE = 128;
 const INPROC_LEARNER_CONCURRENCY = 2;
+const LOOPBACK_INPROC_LEARNER_CONCURRENCY = 6;
 const MAX_INPROC_LEARNER_ATTEMPTS = 2;
 const MAX_INPROC_LEARNER_STEPS = 64;
 const MAX_INPROC_ANCESTOR_WALK = 8;
@@ -47,7 +51,9 @@ const DEFAULT_R3A_MAX_HOT_SLOTS = 16_384;
 const PREWARM_RPC_CHUNK = 100;
 const PREWARM_STORAGE_RPC_CHUNK = 250;
 const PREWARM_ACCOUNT_CONCURRENCY = 2;
+const LOOPBACK_PREWARM_ACCOUNT_CONCURRENCY = 8;
 const PREWARM_STORAGE_FALLBACK_CONCURRENCY = 2;
+const LOOPBACK_PREWARM_STORAGE_FALLBACK_CONCURRENCY = 8;
 const MAX_SLOTS_PER_BULK_ETH_CALL = 2_000;
 const BULK_STORAGE_DISPATCHER = "0x0000000000000000000000004d4556534c4f5452";
 const BULK_STORAGE_CALLER = "0x0000000000000000000000004d4556534c4f5443";
@@ -834,6 +840,7 @@ export class StateStreamLocalR2Runner {
   readonly mode: StateStreamR2LocalMode;
   readonly r3aMode: StateStreamR3aLocalMode;
   readonly isInProcess: boolean;
+  readonly isLoopbackRpc: boolean;
   readonly chainId: number;
   readonly maxThreads: number;
 
@@ -956,13 +963,27 @@ export class StateStreamLocalR2Runner {
       : null;
     this.useInProcess = this.inprocCtor !== null;
     this.isInProcess = this.useInProcess;
-    const threadCap = this.useInProcess ? HARD_MAX_INPROC_THREADS : HARD_MAX_LOCAL_THREADS;
-    this.maxThreads = Math.max(1, Math.min(threadCap, Math.trunc(options.maxThreads ?? threadCap)));
+    this.rpcUrl = options.rpcUrl?.trim() || undefined;
+    this.isLoopbackRpc = Boolean(this.rpcUrl && isLoopbackRpcUrl(this.rpcUrl));
+    const defaultLoopbackThreads = Math.min(
+      LOOPBACK_HARD_MAX_INPROC_THREADS,
+      Math.max(HARD_MAX_INPROC_THREADS, availableParallelism() - 2),
+    );
+    const threadCap = this.useInProcess
+      ? this.isLoopbackRpc
+        ? LOOPBACK_HARD_MAX_INPROC_THREADS
+        : HARD_MAX_INPROC_THREADS
+      : HARD_MAX_LOCAL_THREADS;
+    const defaultThreads = this.useInProcess
+      ? this.isLoopbackRpc
+        ? defaultLoopbackThreads
+        : HARD_MAX_INPROC_THREADS
+      : HARD_MAX_LOCAL_THREADS;
+    this.maxThreads = Math.max(1, Math.min(threadCap, Math.trunc(options.maxThreads ?? defaultThreads)));
     this.maxWitnessEntries = Math.max(
       0,
       Math.min(HARD_MAX_WITNESS_ENTRIES, Math.trunc(options.maxWitnessEntries ?? DEFAULT_MAX_WITNESS_ENTRIES)),
     );
-    this.rpcUrl = options.rpcUrl?.trim() || undefined;
     this.prewarmRpcBatch = options.prewarmRpcBatch;
     this.binaryPath = options.binaryPath ?? defaultRevmBinaryPath();
     this.enableBackgroundLearner = options.enableBackgroundLearner ?? true;
@@ -1948,8 +1969,11 @@ export class StateStreamLocalR2Runner {
       for (let i = 0; i < fallbackPairs.length; i += PREWARM_STORAGE_RPC_CHUNK) {
         chunks.push(fallbackPairs.slice(i, i + PREWARM_STORAGE_RPC_CHUNK));
       }
-      for (let i = 0; i < chunks.length; i += PREWARM_STORAGE_FALLBACK_CONCURRENCY) {
-        const wave = chunks.slice(i, i + PREWARM_STORAGE_FALLBACK_CONCURRENCY);
+      const storageConcurrency = this.isLoopbackRpc
+        ? LOOPBACK_PREWARM_STORAGE_FALLBACK_CONCURRENCY
+        : PREWARM_STORAGE_FALLBACK_CONCURRENCY;
+      for (let i = 0; i < chunks.length; i += storageConcurrency) {
+        const wave = chunks.slice(i, i + storageConcurrency);
         const waveRes = await Promise.all(
           wave.map(async (slice) => {
             const calls = slice.map(([addr, slot]) => ({
@@ -2048,14 +2072,17 @@ export class StateStreamLocalR2Runner {
     };
 
     const prewarmAccountsTask = async (): Promise<void> => {
-      // Bounded CU-safe account waves (`PREWARM_ACCOUNT_CONCURRENCY = 2`, `100` accounts/chunk => ~9,000 CU/wave, 0 429s).
+      // Bounded CU-safe account waves on remote RPC (2 chunks/wave); 8 chunks/wave on loopback Reth.
+      const accountConcurrency = this.isLoopbackRpc
+        ? LOOPBACK_PREWARM_ACCOUNT_CONCURRENCY
+        : PREWARM_ACCOUNT_CONCURRENCY;
       const accountChunks: string[][] = [];
       for (let i = 0; i < accounts.length; i += PREWARM_RPC_CHUNK) {
         accountChunks.push(accounts.slice(i, i + PREWARM_RPC_CHUNK));
       }
-      for (let i = 0; i < accountChunks.length; i += PREWARM_ACCOUNT_CONCURRENCY) {
+      for (let i = 0; i < accountChunks.length; i += accountConcurrency) {
         if (!isStillCurrent()) return;
-        const rawWave = accountChunks.slice(i, i + PREWARM_ACCOUNT_CONCURRENCY);
+        const rawWave = accountChunks.slice(i, i + accountConcurrency);
         const wave = rawWave
           .map((chunk) => chunk.filter((a) => !this.prewarmedAccountsForHead.has(a)))
           .filter((chunk) => chunk.length > 0);
@@ -2775,9 +2802,12 @@ export class StateStreamLocalR2Runner {
           }
         }
       };
+      const learnerConcurrency = this.isLoopbackRpc
+        ? LOOPBACK_INPROC_LEARNER_CONCURRENCY
+        : INPROC_LEARNER_CONCURRENCY;
       while (!this.closed && this.inprocLearnerQueue.length > 0) {
         const workers: Promise<void>[] = [];
-        for (let w = 0; w < INPROC_LEARNER_CONCURRENCY; w++) {
+        for (let w = 0; w < learnerConcurrency; w++) {
           workers.push(runWorker());
         }
         await Promise.all(workers);

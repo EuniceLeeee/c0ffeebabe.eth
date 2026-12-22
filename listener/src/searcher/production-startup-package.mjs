@@ -899,6 +899,7 @@ export function readSealedReleaseActivation(releaseDir) {
       typeof parsed.discoveryHash === "string" && /^0x[a-f0-9]{64}$/i.test(parsed.discoveryHash)
         ? parsed.discoveryHash.toLowerCase()
         : null,
+    acceptanceGateMode: parsed.acceptanceGateMode === "advisory" ? "advisory" : "strict",
   });
 }
 
@@ -1084,7 +1085,8 @@ export const PRODUCTION_STARTUP_PIPELINE_SETTINGS = Object.freeze({
   SEARCHER_BLOCKSCAN_STARTUP_PREWARM_BUDGET_MS: String(PRODUCTION_STARTUP_PREWARM_BUDGET_MS),
   SEARCHER_BLOCKSCAN_STARTUP_CATCHUP_SOURCE: "rpc",
   SEARCHER_STATE_STREAM_R2_LOCAL: "on",
-  SEARCHER_STATE_STREAM_R3A_LOCAL: "shadow",
+  SEARCHER_STATE_STREAM_R3A_LOCAL: "on",
+  SEARCHER_STATE_STREAM_OBSERVE_TITAN_STATS: "1",
   SEARCHER_MULTI_CYCLE_PACKING: "on",
   SEARCHER_PROTOCOL_ACCEPTANCE_ENFORCEMENT: "enforce",
 });
@@ -1736,6 +1738,9 @@ export function applyReplayStartupEnvFromPackage({
   }
   if (sealedReleaseActivation) {
     const pinnedEnv = {};
+    if (sealedReleaseActivation.acceptanceGateMode === "advisory") {
+      env.SEARCHER_PROTOCOL_ACCEPTANCE_STALENESS_MODE ??= "advisory";
+    }
     // Release-pinned reproduction inherits the release's effective Live startup filter.
     if (startupRevertFilter === undefined && callerStartupRevertFilter === undefined) {
       env.SEARCHER_BLOCKSCAN_STARTUP_REVERT_FILTER = readSealedReleaseStartupRevertFilter(releaseDir);

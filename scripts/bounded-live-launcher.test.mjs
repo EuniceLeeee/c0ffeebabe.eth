@@ -1212,11 +1212,13 @@ test('P0-2: parseRpcFileEndpoints validates optional Reth MAINNET_WS_URL & SEARC
     MAINNET_RPC_URL: 'http://127.0.0.1:8545',
     MAINNET_WS_URL: 'ws://127.0.0.1:8546',
     SEARCHER_PUBLIC_MEMPOOL_WS_URL: 'wss://eth-mainnet.g.alchemy.com/v2/SUPER_SECRET_WS_TOKEN_123456',
+    SEARCHER_BUILDER_REGION: 'EU',
   });
   assert.deepEqual(rethHybrid, {
     endpoint: 'http://127.0.0.1:8545',
     wsEndpoint: 'ws://127.0.0.1:8546',
     publicMempoolWsEndpoint: 'wss://eth-mainnet.g.alchemy.com/v2/SUPER_SECRET_WS_TOKEN_123456',
+    builderRegion: 'eu',
   });
 
   for (const badDoc of [
@@ -1225,9 +1227,13 @@ test('P0-2: parseRpcFileEndpoints validates optional Reth MAINNET_WS_URL & SEARC
     { MAINNET_RPC_URL: 'http://127.0.0.1:8545', MAINNET_WS_URL: 'http://127.0.0.1:8546' },
     { MAINNET_RPC_URL: 'http://127.0.0.1:8545', SEARCHER_PUBLIC_MEMPOOL_WS_URL: 'https://example.com/v2/abc' },
     { MAINNET_RPC_URL: 'http://127.0.0.1:8545', MAINNET_WS_URL: 'ws://127.0.0.1:8546 with spaces' },
+    { MAINNET_RPC_URL: 'http://127.0.0.1:8545', SEARCHER_BUILDER_REGION: 'ap' },
   ]) {
     assert.throws(() => parseRpcFileEndpoints(badDoc));
   }
+
+  const launcherSource = readFileSync(new URL('./bounded-live-launcher.mjs', import.meta.url), 'utf8');
+  assert.equal((launcherSource.match(/eth_getHeaderByNumber/g) ?? []).length >= 3, true);
 
   const scrubbed = redactLauncherLine(
     'connected ws://127.0.0.1:8546/secret and wss://eth-mainnet.g.alchemy.com/v2/SUPER_SECRET_WS_TOKEN_123456',

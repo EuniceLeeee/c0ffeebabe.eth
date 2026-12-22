@@ -1,4 +1,4 @@
-import { DEFAULT_BUILDER_ENDPOINTS } from "../../submitter.js";
+import { DEFAULT_BUILDER_ENDPOINTS, getDefaultBuilderEndpoints, parseBuilderRegion } from "../../submitter.js";
 import type { PublicOverlayQuote } from "../backrun/backrun-overlay-graph.js";
 import { BuilderBundleExecutor, type BuilderBundleExecutorOptions } from "../execution/builder-bundle-channel.js";
 import { DsloSource } from "../orderflow/kyberswap-dslo-source.js";
@@ -16,7 +16,9 @@ export function startPublicQuoteStream(
 ) {
   const enabled = env.SEARCHER_KYBERSWAP_DSLO_ENABLED ?? (options.dryRun === false ? "1" : "0");
   if (enabled !== "1" || !options.executorAddress) return;
-  const builders = (options.builders ?? DEFAULT_BUILDER_ENDPOINTS).filter(b =>
+  const regionalDefaults = getDefaultBuilderEndpoints(parseBuilderRegion(env.SEARCHER_BUILDER_REGION));
+  const builders = (options.builders ?? regionalDefaults).filter(b =>
+    regionalDefaults.some(d => b.name === d.name && b.url === d.url) ||
     DEFAULT_BUILDER_ENDPOINTS.some(d => b.name === d.name && b.url === d.url));
   if (!builders.length) return;
   const executor = new BuilderBundleExecutor({
