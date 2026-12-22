@@ -343,12 +343,12 @@ export function assertStartupBoundedLivePermit(input: {
   readonly label: string;
 }): void {
   if (input.effectiveDryRun) return;
-  try {
+  const checkActive = (targetBlock: number): void => {
     const startupSession = captureBoundedLiveSession({
       wallet: input.ownerAddress,
       executor: input.executorAddress,
       chainId: 1,
-      targetBlock: input.targetBlock,
+      targetBlock,
       mode: "backrun",
       profitMode: input.profitMode,
     });
@@ -356,6 +356,9 @@ export function assertStartupBoundedLivePermit(input: {
       throw new Error(`live ${input.label} submission requires an active BoundedLiveSession permit`);
     }
     startupSession.assertActive();
+  };
+  try {
+    checkActive(input.targetBlock);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (msg === "bounded-live:inactive") {
@@ -365,6 +368,12 @@ export function assertStartupBoundedLivePermit(input: {
         profitMode: input.profitMode,
         mode: "backrun",
       });
+    } else if (msg === "bounded-live:target-outside-window") {
+      // Fast local Reth confirms head N and activates permit.json with firstTargetBlock = N + 2
+      // (authorizing source N + 1 -> target N + 2) while listener startup is still finishing
+      // prewarm on head N (targetBlock = N + 1). Allow ONLY that exact 1-block pre-activation
+      // boundary; expired windows (targetBlock > lastTargetBlock) and >1-block gaps still fail closed.
+      checkActive(input.targetBlock + 1);
     } else {
       throw err;
     }

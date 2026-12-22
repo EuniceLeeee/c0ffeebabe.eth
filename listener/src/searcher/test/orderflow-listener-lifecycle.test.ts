@@ -9,6 +9,7 @@ import { liveContinuationFiles } from "../blockscan-live-continuation.js";
 import { MevBlockerExecutor } from "../execution/mev-blocker-channel.js";
 import {
   activateOrderflowListeners,
+  assertStartupBoundedLivePermit,
   createInitialCatchupTracker,
   prepareSynchronizedVictimRuntime,
   type CanonicalHeadAnchor,
@@ -463,6 +464,95 @@ test("MevBlockerExecutor.enqueueEvaluatedWave separates local ws_sent from remot
       "501:submitted:true",
       "502:ack_timeout:false",
     ]);
+  } finally {
+    if (prevPath === undefined) delete process.env.SEARCHER_LIVE_SESSION_PATH;
+    else process.env.SEARCHER_LIVE_SESSION_PATH = prevPath;
+    if (prevId === undefined) delete process.env.SEARCHER_LIVE_SESSION_ID;
+    else process.env.SEARCHER_LIVE_SESSION_ID = prevId;
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("assertStartupBoundedLivePermit allows exact 1-block post-confirmHead activation boundary (N+1 vs firstTargetBlock=N+2) and fails closed on expired or >1-block gaps", () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "permit-startup-boundary-"));
+  const permitPath = join(tmpDir, "permit.json");
+  const ownerAddr = "0xb8578B6de173C8554FF0390dB5a7effA567DDA3c";
+  const executorAddr = "0xC02FC3e648d963F146f60bcEb3C5A5488EB333e9";
+  const now = Date.now();
+  writeFileSync(
+    permitPath,
+    JSON.stringify({
+      schemaVersion: 1,
+      runId: "boundary-test",
+      mode: "backrun",
+      profitMode: "positive-ev",
+      wallet: ownerAddr,
+      executor: executorAddr,
+      chainId: 1,
+      status: "active",
+      firstTargetBlock: 26_685_163,
+      lastTargetBlock: 26_685_262,
+      maxBlocks: 100,
+      startedAtMs: now - 10_000,
+      deadlineAtMs: now + 3_600_000,
+      validUntilMs: now + 20_000,
+      baselineBalanceWei: "2730123595390777",
+      minimumBalanceWei: "1365061797695389",
+      maxWalletWei: "200000000000000000",
+    }),
+    { mode: 0o600 },
+  );
+  chmodSync(permitPath, 0o600);
+  const prevPath = process.env.SEARCHER_LIVE_SESSION_PATH;
+  const prevId = process.env.SEARCHER_LIVE_SESSION_ID;
+  process.env.SEARCHER_LIVE_SESSION_PATH = permitPath;
+  process.env.SEARCHER_LIVE_SESSION_ID = "boundary-test";
+  try {
+    // Exact Frankfurt race: supervisor confirmed head 26685161 -> firstTargetBlock=26685163 while
+    // listener startup still validates initialHead+1 = 26685162. Must succeed.
+    assertStartupBoundedLivePermit({
+      effectiveDryRun: false,
+      ownerAddress: ownerAddr,
+      executorAddress: executorAddr,
+      targetBlock: 26_685_162,
+      profitMode: "positive-ev",
+      label: "backrun",
+    });
+    // Inside window also succeeds.
+    assertStartupBoundedLivePermit({
+      effectiveDryRun: false,
+      ownerAddress: ownerAddr,
+      executorAddress: executorAddr,
+      targetBlock: 26_685_163,
+      profitMode: "positive-ev",
+      label: "backrun",
+    });
+    // >1 block before window MUST fail closed.
+    assert.throws(
+      () =>
+        assertStartupBoundedLivePermit({
+          effectiveDryRun: false,
+          ownerAddress: ownerAddr,
+          executorAddress: executorAddr,
+          targetBlock: 26_685_161,
+          profitMode: "positive-ev",
+          label: "backrun",
+        }),
+      /target-outside-window/,
+    );
+    // Past end of window MUST fail closed (targetBlock+1 is even further past lastTargetBlock).
+    assert.throws(
+      () =>
+        assertStartupBoundedLivePermit({
+          effectiveDryRun: false,
+          ownerAddress: ownerAddr,
+          executorAddress: executorAddr,
+          targetBlock: 26_685_263,
+          profitMode: "positive-ev",
+          label: "backrun",
+        }),
+      /target-outside-window/,
+    );
   } finally {
     if (prevPath === undefined) delete process.env.SEARCHER_LIVE_SESSION_PATH;
     else process.env.SEARCHER_LIVE_SESSION_PATH = prevPath;

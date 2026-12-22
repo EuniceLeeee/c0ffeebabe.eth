@@ -700,6 +700,11 @@ export function createLiveRuntimeStop({
     },
     shutdown: () => request(0),
     fail(error: Error): void {
+      try {
+        console.error(`[searcher/live] fatal: ${error instanceof Error ? error.message : String(error)}`);
+      } catch {
+        /* Reporting cannot prevent shutdown. */
+      }
       if (!runtimeAbort.signal.aborted) runtimeAbort.abort(error);
       request(1);
     },
