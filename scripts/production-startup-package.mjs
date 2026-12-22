@@ -64,6 +64,7 @@ export const {
   readSealedReleaseActivation,
   redactOrderflowCredentials,
   resolveAllowedRunShadowLogFiles,
+  resolveBestPriorAcceptanceSource,
   resolveContinuationPinnedDiscoveryToBlock,
   resolveDefaultOptionalOrderflowSources,
   resolveDisabledSelectorEnvOverrides,

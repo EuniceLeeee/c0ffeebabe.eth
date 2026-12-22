@@ -382,6 +382,7 @@ export function buildSealedLiveRunConfig(input: {
   readonly strategy?: string;
   readonly pammOverlayMode?: string;
   readonly enabledOptionalSources?: readonly string[];
+  readonly acceptanceGateMode?: "strict" | "advisory";
 }): Record<string, string>;
 
 export function buildKeylessDryRunBaseSettings(options?: {
@@ -425,6 +426,27 @@ export function resolveDisabledSelectorEnvOverrides(
   disabledSelectors?: string | Iterable<string> | null,
 ): Readonly<Record<string, "0">>;
 
+export interface PriorAcceptanceSourceDescriptor {
+  readonly kind: "sealed-release" | "acceptance-root";
+  readonly rootDir: string;
+  readonly edgesDir: string;
+  readonly receiptPath: string;
+  readonly programBindingsDir: string;
+  readonly tablesRoot: string;
+  readonly tableAnchorBlock: number;
+  readonly eligibleCount: number;
+}
+
+export function resolveBestPriorAcceptanceSource(input: {
+  readonly venuesRoot: string;
+  readonly acceptanceRoot?: string;
+  readonly reuseAcceptanceFrom?: string;
+  readonly manualLiveCurrent?: string;
+  readonly environment?: Readonly<Record<string, string | undefined>>;
+  readonly disabledSelectors?: string | Iterable<string> | null;
+  readonly allowCredit?: boolean;
+}): PriorAcceptanceSourceDescriptor;
+
 export interface SealedPackageFamilyActivationResult {
   readonly activeSelectors: readonly string[];
   readonly familyEnv: Readonly<Record<string, "0" | "1">>;
@@ -437,6 +459,7 @@ export interface SealedPackageFamilyActivationResult {
     readonly violations: readonly string[];
     readonly globalViolations: readonly string[];
     readonly familyViolations: readonly string[];
+    readonly warnings: readonly string[];
     readonly allowedSelectors: readonly string[];
     readonly excludedBySelector: Readonly<Record<string, readonly string[]>>;
     readonly activeCount: number;
@@ -444,6 +467,8 @@ export interface SealedPackageFamilyActivationResult {
     readonly ageBlocks: number;
   } | null;
   readonly excludedBySelector: Readonly<Record<string, readonly string[]>>;
+  readonly acceptanceGateMode: "strict" | "advisory";
+  readonly acceptanceWarnings: readonly string[];
 }
 
 export function resolveSealedPackageFamilyActivation(input: {
@@ -459,6 +484,7 @@ export function resolveSealedPackageFamilyActivation(input: {
   readonly requireCapabilityFingerprints?: boolean;
   readonly selectionMode?: "explicit" | "auto";
   readonly explicitSelectors?: readonly string[];
+  readonly advisoryFullAcceptance?: boolean;
 }): SealedPackageFamilyActivationResult;
 
 export function verifySealedPackageAcceptedFamilies(input: {
@@ -466,16 +492,19 @@ export function verifySealedPackageAcceptedFamilies(input: {
   readonly activationDoc: {
     readonly activeSelectors: readonly string[];
     readonly familyEnv: Readonly<Record<string, "0" | "1">>;
+    readonly acceptanceGateMode?: "strict" | "advisory";
   };
   readonly currentHead: number;
   readonly listenerSrcRoot?: string;
   readonly requireCapabilityFingerprints?: boolean;
+  readonly advisoryFullAcceptance?: boolean;
 }): {
   readonly passed: boolean;
   readonly enforcement: "enforce" | "advisory";
   readonly violations: readonly string[];
   readonly globalViolations: readonly string[];
   readonly familyViolations: readonly string[];
+  readonly warnings: readonly string[];
   readonly allowedSelectors: readonly string[];
   readonly excludedBySelector: Readonly<Record<string, readonly string[]>>;
   readonly activeCount: number;

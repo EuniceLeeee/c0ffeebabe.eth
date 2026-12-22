@@ -1045,7 +1045,28 @@ test("INHERIT_QUOTE: unified compiler covers all 5 Credit families offline, enfo
   };
 
   const RECORDER_SENTINEL = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-  const normalizeRpc = (method: string, params: readonly unknown[]) => {
+  const EXECUTOR_SENTINEL = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+  let fixtureExecutor: string | null = null;
+  for (const k of Object.keys(fix.responses)) {
+    const [m, p] = JSON.parse(k) as [string, readonly unknown[]];
+    if (m === "eth_simulateV1" || m === "debug_traceCall") {
+      const ov = m === "eth_simulateV1"
+        ? (p[0] as { blockStateCalls?: Array<{ stateOverrides?: Record<string, { code?: string }> }> })?.blockStateCalls?.[0]?.stateOverrides
+        : (p[2] as { stateOverrides?: Record<string, { code?: string }> } | undefined)?.stateOverrides;
+      if (ov && typeof ov === "object") {
+        for (const [addr, val] of Object.entries(ov)) {
+          if (typeof val?.code === "string" && val.code.length > 20_000) {
+            fixtureExecutor = addr.toLowerCase();
+            break;
+          }
+        }
+      }
+    }
+    if (fixtureExecutor) break;
+  }
+  const activeExecutor = fixtureExecutor ?? PRODUCTION_BOTVM_ADDRESS.toLowerCase();
+  const testExecutor = fixtureExecutor ?? PRODUCTION_BOTVM_ADDRESS;
+  const normalizeRpc = (method: string, params: readonly unknown[], knownExecutor: string | null) => {
     let recorder: string | null = null;
     if (method === "eth_simulateV1" || method === "debug_traceCall") {
       const p0 = params[0] as { blockStateCalls?: Array<{ stateOverrides?: Record<string, { code?: string }> }> };
@@ -1061,36 +1082,44 @@ test("INHERIT_QUOTE: unified compiler covers all 5 Credit families offline, enfo
       }
     }
     const cloned = structuredClone(params) as any[];
-    if (recorder) {
-      const ov = method === "eth_simulateV1" ? cloned[0].blockStateCalls[0].stateOverrides : cloned[2].stateOverrides;
-      for (const val of Object.values(ov) as Array<{ stateDiff?: Record<string, string> }>) {
-        if (val?.stateDiff) {
-          for (const k of Object.keys(val.stateDiff)) val.stateDiff[k] = "0x__DIAG_KEY__";
+    if (method === "eth_simulateV1" || method === "debug_traceCall") {
+      const ov = method === "eth_simulateV1" ? cloned[0]?.blockStateCalls?.[0]?.stateOverrides : cloned[2]?.stateOverrides;
+      if (ov && typeof ov === "object") {
+        for (const [addr, val] of Object.entries(ov) as Array<[string, { code?: string; stateDiff?: Record<string, string> }]>) {
+          if (recorder && val?.stateDiff) {
+            for (const k of Object.keys(val.stateDiff)) val.stateDiff[k] = "0x__DIAG_KEY__";
+          }
+          if (knownExecutor && addr.toLowerCase() === knownExecutor && typeof val?.code === "string") {
+            val.code = "0x__EXECUTOR_CODE__";
+          }
         }
       }
-      return {
-        key: JSON.stringify([method, cloned]).replaceAll(recorder.slice(2), RECORDER_SENTINEL),
-        recorder,
-      };
     }
-    return { key: JSON.stringify([method, params]), recorder: null };
+    let key = JSON.stringify([method, cloned]);
+    if (recorder) key = key.replace(new RegExp(recorder.slice(2), "gi"), RECORDER_SENTINEL);
+    if (knownExecutor) key = key.replace(new RegExp(knownExecutor.slice(2), "gi"), EXECUTOR_SENTINEL);
+    return { key, recorder };
   };
 
   const normalizedResponses = new Map<string, { readonly value: unknown; readonly recorder: string | null }>();
   for (const [k, v] of Object.entries(fix.responses)) {
     const [m, p] = JSON.parse(k) as [string, readonly unknown[]];
-    const { key, recorder } = normalizeRpc(m, p);
+    const { key, recorder } = normalizeRpc(m, p, fixtureExecutor);
     normalizedResponses.set(key, { value: v, recorder });
   }
 
   const offlineRpc = async (method: string, params: readonly unknown[]): Promise<unknown> => {
-    const { key, recorder } = normalizeRpc(method, params);
+    const { key, recorder } = normalizeRpc(method, params, activeExecutor);
     const hit = normalizedResponses.get(key);
     if (hit) {
+      let serialized = JSON.stringify(hit.value);
       if (hit.recorder && recorder && hit.recorder !== recorder) {
-        return JSON.parse(JSON.stringify(hit.value).replaceAll(hit.recorder.slice(2), recorder.slice(2)));
+        serialized = serialized.replace(new RegExp(hit.recorder.slice(2), "gi"), recorder.slice(2));
       }
-      return structuredClone(hit.value);
+      if (fixtureExecutor && fixtureExecutor !== activeExecutor) {
+        serialized = serialized.replace(new RegExp(fixtureExecutor.slice(2), "gi"), activeExecutor.slice(2));
+      }
+      return JSON.parse(serialized);
     }
     const tag = params[1] as { blockHash?: string } | undefined;
     if (method === "eth_getCode" && typeof params[0] === "string" && tag?.blockHash === fix.parentHash) {
@@ -1187,7 +1216,7 @@ test("INHERIT_QUOTE: unified compiler covers all 5 Credit families offline, enfo
     identity: { source: preSource, chainId: 1, rpcUrl: "http://127.0.0.1:1" },
     executionGasLimit: 0x1000000,
     timeoutMs: 30_000,
-    executor: PRODUCTION_BOTVM_ADDRESS,
+    executor: testExecutor,
     executorRuntimeCode: loadBotVmRuntimeCode(PRODUCTION_BOTVM_OWNER),
     allowExecutorCodeOverride: true,
     simulationMethod: "eth_simulateV1",
@@ -1208,7 +1237,7 @@ test("INHERIT_QUOTE: unified compiler covers all 5 Credit families offline, enfo
         edge,
         source: preSource,
         amountIn: sel === "0xf3fef3a3" ? 250_000_000n : 100_000_000n,
-        executor: PRODUCTION_BOTVM_ADDRESS,
+        executor: testExecutor,
         transactionOrigin: PRODUCTION_BOTVM_OWNER,
         selectorDefinitions: defs,
         pinnedBlockHash: fix.parentHash,

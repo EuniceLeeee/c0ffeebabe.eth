@@ -1461,7 +1461,7 @@ export class BackrunOverlayGraph {
     readonly primaryPoolId: number;
     readonly extraPoolIds: readonly number[];
   } {
-    const targetAddr = edge.tokenEdge.target.toLowerCase();
+    const targetAddr = (edge.tokenEdge.target ?? edge.tokenEdge.pool ?? "").toLowerCase();
     const validTarget = /^0x[0-9a-f]{40}$/.test(targetAddr) ? targetAddr : undefined;
     const primaryKey = edge.conflictResources[0] ?? edge.conflictKey;
     const primaryPoolId = this.getOrAddPoolId(primaryKey);

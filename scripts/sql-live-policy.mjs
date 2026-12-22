@@ -214,6 +214,7 @@ export function configFor(p, run, r, options = {}) {
     strategy,
     pammOverlayMode,
     enabledOptionalSources,
+    acceptanceGateMode: a.acceptanceGateMode === 'advisory' ? 'advisory' : 'strict',
   });
 }
 

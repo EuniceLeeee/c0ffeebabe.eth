@@ -21,6 +21,7 @@ import {
   discoverAdaptedSelectorFamilies,
   evaluateAcceptanceReleaseAdmission,
   readAcceptanceReceipt,
+  resolveAcceptanceGateMode,
   resolveAcceptanceLayout,
 } from "./protocol-acceptance-guard-core.mjs";
 
@@ -1134,6 +1135,7 @@ export function buildSealedLiveRunConfig({
   strategy = "blockscan",
   pammOverlayMode = undefined,
   enabledOptionalSources = [],
+  acceptanceGateMode = "strict",
 }) {
   assert(
     resumePrices === "0" || resumePrices === "1",
@@ -1142,6 +1144,10 @@ export function buildSealedLiveRunConfig({
   assert(
     PRODUCTION_LIVE_STRATEGIES.includes(strategy),
     `invalid strategy: ${strategy}`,
+  );
+  assert(
+    acceptanceGateMode === "strict" || acceptanceGateMode === "advisory",
+    `invalid acceptanceGateMode: ${acceptanceGateMode}`,
   );
   const sanitizedBase = stripInheritedBackrunLiveAuthEnv(baseSettings);
   const strategyEnv = buildStrategyLiveBackrunEnv(strategy, runDir, {
@@ -1152,6 +1158,9 @@ export function buildSealedLiveRunConfig({
   const config = {
     ...sanitizedBase,
     ...familyEnv,
+    ...(acceptanceGateMode === "advisory"
+      ? { SEARCHER_PROTOCOL_ACCEPTANCE_STALENESS_MODE: "advisory" }
+      : {}),
     BOTVM_OWNER: wallet,
     BOTVM_ADDRESS: executor,
     SEARCHER_DISCOVERY_TO_BLOCK: String(discoveryToBlock),
@@ -1308,6 +1317,112 @@ export function resolveDisabledSelectorEnvOverrides(venuesRoot, disabledSelector
 }
 
 /**
+ * Locate the best prior PASS acceptance artifacts across BOTH local acceptance roots
+ * (e.g. `/opt/mev-cloud/protocol-acceptance`) AND sealed/mirror releases
+ * (e.g. `/opt/mev-cloud/manual-live/current` or explicit `--reuse-acceptance-from`).
+ * Used when full-acceptance gate is in `advisory` mode so repeated code iterations reuse
+ * the richest set of previously PASS selectors & pools instead of forcing a full rerun.
+ */
+export function resolveBestPriorAcceptanceSource({
+  venuesRoot,
+  acceptanceRoot = DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
+  reuseAcceptanceFrom = undefined,
+  manualLiveCurrent = "/opt/mev-cloud/manual-live/current",
+  environment = {},
+  disabledSelectors = [],
+  allowCredit = environment.SEARCHER_ALLOW_CREDIT_FAMILIES !== "0",
+}) {
+  const resolvedVenuesRoot = resolve(venuesRoot);
+  const inspectCandidate = (dirPath) => {
+    if (!dirPath) return null;
+    const abs = resolve(dirPath);
+    try {
+      if (!existsSync(abs)) return null;
+      // 1. Sealed release / mirror layout: runtime-input/ + acceptance/
+      const sealedSqlInput = join(abs, "runtime-input/sql-live-input.json");
+      const sealedReceipt = join(abs, "acceptance/protocol-acceptance-receipt.json");
+      const sealedProgramBindings = join(abs, "acceptance/program-bindings");
+      if (existsSync(sealedSqlInput) && existsSync(sealedReceipt) && existsSync(sealedProgramBindings)) {
+        const rec = readAcceptanceReceipt(sealedReceipt);
+        if (!rec) return null;
+        const adm = evaluateAcceptanceReleaseAdmission({
+          venuesRoot: resolvedVenuesRoot,
+          receiptPath: sealedReceipt,
+          currentHead: rec.tableAnchorBlock,
+          environment,
+          selectionMode: "auto",
+          disabledSelectors,
+          allowCredit,
+          advisoryStaleness: true,
+        });
+        return Object.freeze({
+          kind: "sealed-release",
+          rootDir: abs,
+          edgesDir: join(abs, "runtime-input"),
+          receiptPath: sealedReceipt,
+          programBindingsDir: sealedProgramBindings,
+          tablesRoot: join(abs, "acceptance"),
+          tableAnchorBlock: rec.tableAnchorBlock,
+          eligibleCount: adm.allowedSelectors.length,
+        });
+      }
+      // 2. Local acceptance root layout: tables/edges/ + protocol-acceptance-receipt.json
+      const localSqlInput = join(abs, "tables/edges/sql-live-input.json");
+      const localReceipt = join(abs, "protocol-acceptance-receipt.json");
+      const localProgramBindings = join(abs, "tables/program-bindings");
+      if (existsSync(localSqlInput) && existsSync(localReceipt) && existsSync(localProgramBindings)) {
+        const rec = readAcceptanceReceipt(localReceipt);
+        if (!rec) return null;
+        const adm = evaluateAcceptanceReleaseAdmission({
+          venuesRoot: resolvedVenuesRoot,
+          receiptPath: localReceipt,
+          currentHead: rec.tableAnchorBlock,
+          environment,
+          selectionMode: "auto",
+          disabledSelectors,
+          allowCredit,
+          advisoryStaleness: true,
+        });
+        return Object.freeze({
+          kind: "acceptance-root",
+          rootDir: abs,
+          edgesDir: join(abs, "tables/edges"),
+          receiptPath: localReceipt,
+          programBindingsDir: localProgramBindings,
+          tablesRoot: abs,
+          tableAnchorBlock: rec.tableAnchorBlock,
+          eligibleCount: adm.allowedSelectors.length,
+        });
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+
+  if (reuseAcceptanceFrom) {
+    const explicit = inspectCandidate(reuseAcceptanceFrom);
+    assert(
+      explicit !== null,
+      `unable to locate valid acceptance receipt + SQL tables under --reuse-acceptance-from ${reuseAcceptanceFrom}`,
+    );
+    return explicit;
+  }
+
+  const candidates = [inspectCandidate(acceptanceRoot), inspectCandidate(manualLiveCurrent)].filter(Boolean);
+  assert(
+    candidates.length > 0,
+    `unable to locate valid acceptance receipt + SQL tables in local (${acceptanceRoot}) or sealed release (${manualLiveCurrent})`,
+  );
+  candidates.sort((a, b) => {
+    if (b.eligibleCount !== a.eligibleCount) return b.eligibleCount - a.eligibleCount;
+    if (b.tableAnchorBlock !== a.tableAnchorBlock) return b.tableAnchorBlock - a.tableAnchorBlock;
+    return a.kind === "acceptance-root" ? -1 : 1;
+  });
+  return candidates[0];
+}
+
+/**
  * Derive family activation flags aligned 1:1 with the sealed startup package:
  * - swap/protocol/credit: enabled iff PASS in protocol-acceptance-receipt.json with matching semanticDigest (credit can be disabled via allowCredit=false or SEARCHER_ALLOW_CREDIT_FAMILIES=0)
  * - funding: retains manifest activation default
@@ -1327,6 +1442,7 @@ export function resolveSealedPackageFamilyActivation({
   requireCapabilityFingerprints = false,
   selectionMode = "auto",
   explicitSelectors = undefined,
+  advisoryFullAcceptance = false,
 }) {
   const resolvedVenuesRoot = resolve(venuesRoot);
   const disabledTokens = new Set(parseDisabledSelectors(disabledSelectors));
@@ -1359,6 +1475,7 @@ export function resolveSealedPackageFamilyActivation({
         explicitSelectors,
         disabledSelectors,
         allowCredit,
+        advisoryStaleness: advisoryFullAcceptance,
       })
     : null;
   const admittedSet = new Set(receiptAdmission?.allowedSelectors ?? []);
@@ -1434,6 +1551,7 @@ export function resolveSealedPackageFamilyActivation({
       explicitSelectors: activeSelectors,
       disabledSelectors,
       allowCredit,
+      advisoryStaleness: advisoryFullAcceptance,
       ...(listenerSrcRoot !== undefined ? { listenerSrcRoot } : {}),
       ...(requireCapabilityFingerprints ? { requireCapabilityFingerprints: true } : {}),
     });
@@ -1445,6 +1563,14 @@ export function resolveSealedPackageFamilyActivation({
       `protocol acceptance launch readiness failed (${readiness.violations.join("; ")})`,
     );
   }
+  const acceptanceWarnings = Object.freeze([
+    ...new Set([...(receiptAdmission?.warnings ?? []), ...(readiness?.warnings ?? [])]),
+  ]);
+  if (advisoryFullAcceptance && acceptanceWarnings.length > 0) {
+    console.warn(
+      `[protocol-acceptance-reminder] Full acceptance gate is ADVISORY (reusing ${activeSelectors.length} previously PASS selectors & pools):\n- ${acceptanceWarnings.join("\n- ")}`,
+    );
+  }
 
   return Object.freeze({
     activeSelectors: Object.freeze(activeSelectors),
@@ -1454,6 +1580,8 @@ export function resolveSealedPackageFamilyActivation({
     discoveryHash: receipt?.tableAnchorBlockHash ?? null,
     receipt,
     readiness,
+    acceptanceGateMode: advisoryFullAcceptance ? "advisory" : "strict",
+    acceptanceWarnings,
   });
 }
 
@@ -1463,11 +1591,17 @@ export function verifySealedPackageAcceptedFamilies({
   currentHead,
   listenerSrcRoot = undefined,
   requireCapabilityFingerprints = false,
+  advisoryFullAcceptance = undefined,
 }) {
   const venuesRoot = join(releaseDir, "runtime/listener/src/searcher/venues/selector-native");
   const receiptPath = join(releaseDir, "acceptance/protocol-acceptance-receipt.json");
   const candidateSrcRoot = listenerSrcRoot ?? join(releaseDir, "runtime/listener/src");
   const effectiveListenerSrcRoot = existsSync(candidateSrcRoot) ? candidateSrcRoot : undefined;
+  const advisoryStaleness =
+    advisoryFullAcceptance !== undefined
+      ? Boolean(advisoryFullAcceptance)
+      : activationDoc?.acceptanceGateMode === "advisory" ||
+        resolveAcceptanceGateMode(undefined, process.env) === "advisory";
   const readiness = assertProtocolAcceptanceLaunchReady({
     venuesRoot,
     receiptPath,
@@ -1475,9 +1609,15 @@ export function verifySealedPackageAcceptedFamilies({
     environment: activationDoc.familyEnv,
     explicitSelectors: activationDoc.activeSelectors,
     enforcement: "enforce",
+    advisoryStaleness,
     ...(effectiveListenerSrcRoot !== undefined ? { listenerSrcRoot: effectiveListenerSrcRoot } : {}),
     ...(requireCapabilityFingerprints ? { requireCapabilityFingerprints: true } : {}),
   });
+  if (advisoryStaleness && readiness.warnings.length > 0) {
+    console.warn(
+      `[protocol-acceptance-reminder] Full acceptance gate is ADVISORY for ${releaseDir} (running ${activationDoc.activeSelectors.length} previously PASS selectors):\n- ${readiness.warnings.join("\n- ")}`,
+    );
+  }
   const active = discoverAdaptedSelectorFamilies(venuesRoot, activationDoc.familyEnv).filter(
     (f) => f.enabled,
   );

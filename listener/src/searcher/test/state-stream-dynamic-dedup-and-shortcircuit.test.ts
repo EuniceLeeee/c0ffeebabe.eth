@@ -1306,12 +1306,12 @@ test("P0-5: strict sound empty-frame short-circuit in evaluateStateStreamSnapsho
   }
 });
 
-test("Production startup package defaults SEARCHER_STATE_STREAM_R2_LOCAL='on' while keeping BotVM v4 coordinates pinned", () => {
+test("Production startup package defaults SEARCHER_STATE_STREAM_R2_LOCAL='on' with BotVM v5 coordinates pinned", () => {
   assert.equal(PRODUCTION_STARTUP_PIPELINE_SETTINGS.SEARCHER_STATE_STREAM_R2_LOCAL, "on");
   assert.equal(buildSealedLiveSettings().SEARCHER_STATE_STREAM_R2_LOCAL, "on");
   assert.equal(
     buildSealedLiveSettings({ SEARCHER_STATE_STREAM_R2_LOCAL: "off" }).SEARCHER_STATE_STREAM_R2_LOCAL,
     "off",
   );
-  assert.equal(PRODUCTION_BOTVM_ADDRESS, "0x23EcDaAF655Ac720220B470aDD210138c6Fa45b9");
+  assert.equal(PRODUCTION_BOTVM_ADDRESS, "0xC02FC3e648d963F146f60bcEb3C5A5488EB333e9");
 });

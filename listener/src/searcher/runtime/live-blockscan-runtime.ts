@@ -229,7 +229,10 @@ import { PinnedRethQuoteBackend } from "../pinned-reth-quote-backend.js";
 import { TemplatePlanner } from "../planner/planner.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import type { ProfitTokenValuation } from "../profit-token-valuation.js";
-import { assertProtocolAcceptanceLaunchReady } from "../protocol-acceptance-receipt.js";
+import {
+  assertProtocolAcceptanceLaunchReady,
+  resolveAcceptanceGateMode,
+} from "../protocol-acceptance-receipt.js";
 import { RethTransportScheduler } from "../reth-transport-scheduler.js";
 import { RevmFatalError, type RevmFatalReason } from "../revm-sim-client.js";
 import { createRevmStrictSourceSimulation } from "../revm-strict-source-simulation.js";
@@ -417,10 +420,16 @@ export async function readBlockHash(
   blockNumber: number,
 ): Promise<string> {
   const block = await provider.getBlock(blockNumber);
-  if (block?.hash === null || block?.hash === undefined) {
-    throw new Error(`missing canonical hash for block ${blockNumber}`);
+  if (block?.hash !== null && block?.hash !== undefined) {
+    return block.hash.toLowerCase();
   }
-  return block.hash.toLowerCase();
+  const header = (await provider
+    .send("eth_getHeaderByNumber", ["0x" + blockNumber.toString(16)])
+    .catch(() => null)) as { hash?: unknown } | null;
+  if (typeof header?.hash === "string" && header.hash.length > 0) {
+    return header.hash.toLowerCase();
+  }
+  throw new Error(`missing canonical hash for block ${blockNumber}`);
 }
 
 export function buildBlockScanPricedTokens(): BlockScanCoreConfig["pricedTokens"] {
@@ -3451,15 +3460,29 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     if (enforcement === "advisory" && submitting) {
       throw new Error("advisory protocol acceptance is dry-run only; live submission requires enforce");
     }
+    const advisoryStaleness =
+      env.SEARCHER_PROTOCOL_ACCEPTANCE_STALENESS_MODE === "advisory" ||
+      resolveAcceptanceGateMode(undefined, env) === "advisory";
     const readiness = assertProtocolAcceptanceLaunchReady({
       venuesRoot: fileURLToPath(new URL("../venues/selector-native", import.meta.url)),
       receiptPath: env.SEARCHER_PROTOCOL_ACCEPTANCE_RECEIPT_PATH,
       currentHead: discoveryToBlock,
       environment: env,
       enforcement,
+      advisoryStaleness,
       listenerSrcRoot: fileURLToPath(new URL("../../", import.meta.url)),
       requireCapabilityFingerprints: enforcement === "enforce",
     });
+    if (readiness.warnings.length > 0) {
+      console.warn(
+        `[searcher/protocol-acceptance-reminder] ${JSON.stringify({
+          stalenessMode: "advisory",
+          warnings: readiness.warnings.length,
+          ageBlocks: readiness.ageBlocks,
+          detail: readiness.warnings.slice(0, 50),
+        })}`,
+      );
+    }
     if (readiness.violations.length > 0) {
       console.warn(
         `[searcher/protocol-acceptance-advisory] ${JSON.stringify({

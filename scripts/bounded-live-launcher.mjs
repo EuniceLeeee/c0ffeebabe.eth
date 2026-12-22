@@ -711,6 +711,7 @@ export function verifyLaunchProtocolAcceptance(profile, currentHead, environment
     receiptPath,
     currentHead,
     environment: releaseEnv,
+    advisoryStaleness: releaseEnv.SEARCHER_PROTOCOL_ACCEPTANCE_STALENESS_MODE === 'advisory',
     ...(effectiveListenerSrcRoot !== undefined
       ? { listenerSrcRoot: effectiveListenerSrcRoot, requireCapabilityFingerprints: true }
       : {}),
@@ -761,7 +762,9 @@ async function inspector(profile, releaseOrScoped, resumePrices = '0') {
       }
       anchors.set(a.discoveryToBlock, a.discoveryHash);
       for (const [number, expected] of anchors) {
-        const historical = await provider.getBlock(number);
+        const historical =
+          (await provider.getBlock(number)) ??
+          (await provider.send('eth_getHeaderByNumber', ['0x' + number.toString(16)]).catch(() => null));
         assert.equal(historical?.hash?.toLowerCase(), expected.toLowerCase(), 'startup/SQL anchor is not canonical at ' + number);
       }
       if (resumePrices === '1') {

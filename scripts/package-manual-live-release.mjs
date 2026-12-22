@@ -35,6 +35,7 @@ import {
   computeAcceptanceCapabilityFingerprints,
   mergeVerifiedCapabilityFingerprints,
   readAcceptanceReceipt,
+  resolveAcceptanceGateMode,
   stampReceiptCapabilityFingerprints,
   verifyRequiredFoundationGateRun,
 } from './protocol-acceptance-guard.mjs';
@@ -60,6 +61,7 @@ import {
   PRODUCTION_STARTUP_REVERT_FILTER,
   buildSealedLiveSettings,
   copyRequiredAcceptanceTablesForRelease,
+  resolveBestPriorAcceptanceSource,
   resolveSealedPackageFamilyActivation,
 } from './production-startup-package.mjs';
 
@@ -410,6 +412,8 @@ export async function packageManualLiveRelease({
   releaseName,
   baseRelease,
   acceptanceRoot = DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
+  acceptanceGate,
+  reuseAcceptanceFrom,
   switchCurrent = false,
   discoveryToBlock,
   discoveryHash,
@@ -420,6 +424,8 @@ export async function packageManualLiveRelease({
   handoffBlocks = 100,
   handoffEnableServo = true,
 }) {
+  const effectiveAcceptanceGate = resolveAcceptanceGateMode(acceptanceGate, process.env);
+  const advisoryFullAcceptance = effectiveAcceptanceGate === 'advisory';
   assertCurrentSwitchHandoffEligible({
     switchCurrent,
     verifyHandoff,
@@ -559,17 +565,38 @@ export async function packageManualLiveRelease({
   );
 
   // 3. Copy SQL runtime-input files (plus v3 claim instances & manifest when sealed as sql-live-input/v3)
+  const stagedVenuesRoot = join(
+    stagingRelease,
+    'runtime/listener/src/searcher/venues/selector-native',
+  );
+  const acceptanceSource =
+    advisoryFullAcceptance || reuseAcceptanceFrom
+      ? resolveBestPriorAcceptanceSource({
+          venuesRoot: stagedVenuesRoot,
+          acceptanceRoot,
+          reuseAcceptanceFrom,
+          manualLiveCurrent: CURRENT_LINK,
+          disabledSelectors,
+        })
+      : Object.freeze({
+          kind: 'acceptance-root',
+          rootDir: resolve(acceptanceRoot),
+          edgesDir: join(resolve(acceptanceRoot), 'tables/edges'),
+          receiptPath: join(resolve(acceptanceRoot), PRODUCTION_RELEASE_ARTIFACT_SPECS.acceptanceReceiptFileName),
+          programBindingsDir: join(resolve(acceptanceRoot), 'tables/program-bindings'),
+          tablesRoot: resolve(acceptanceRoot),
+        });
   const runtimeInputDir = join(stagingRelease, PRODUCTION_RELEASE_ARTIFACT_SPECS.runtimeInputDirRel);
   mkdirSync(runtimeInputDir, { mode: 0o700 });
   for (const name of PRODUCTION_SQL_RUNTIME_INPUT_FILES) {
-    copyFileSync(join(acceptanceRoot, 'tables/edges', name), join(runtimeInputDir, name));
+    copyFileSync(join(acceptanceSource.edgesDir, name), join(runtimeInputDir, name));
   }
   const sqlInputDoc = JSON.parse(
     readFileSync(join(runtimeInputDir, 'sql-live-input.json'), 'utf8'),
   );
   if (sqlInputDoc.format === 'sql-live-input/v3') {
     for (const name of PRODUCTION_SQL_CLAIM_RUNTIME_INPUT_FILES) {
-      copyFileSync(join(acceptanceRoot, 'tables/edges', name), join(runtimeInputDir, name));
+      copyFileSync(join(acceptanceSource.edgesDir, name), join(runtimeInputDir, name));
     }
   }
   const sqlInputSha256 = shaFile(join(runtimeInputDir, 'sql-live-input.json'));
@@ -580,25 +607,18 @@ export async function packageManualLiveRelease({
   );
   mkdirSync(join(stagingRelease, PRODUCTION_RELEASE_ARTIFACT_SPECS.acceptanceDirRel), { mode: 0o700 });
   const stagedReceiptPath = join(stagingRelease, companionById.acceptanceReceipt.releaseRelPath);
-  copyFileSync(
-    join(acceptanceRoot, PRODUCTION_RELEASE_ARTIFACT_SPECS.acceptanceReceiptFileName),
-    stagedReceiptPath,
-  );
+  copyFileSync(acceptanceSource.receiptPath, stagedReceiptPath);
   copyTreeFiltered(
-    join(acceptanceRoot, 'tables/program-bindings'),
+    acceptanceSource.programBindingsDir,
     join(stagingRelease, PRODUCTION_RELEASE_ARTIFACT_SPECS.acceptanceDirRel, 'program-bindings'),
   );
   copyRequiredAcceptanceTablesForRelease({
-    acceptanceRoot,
+    acceptanceRoot: acceptanceSource.tablesRoot,
     stagingRelease,
     readyFormat: sqlInputDoc.format,
     hasClaimSelectors: sqlInputDoc.format === 'sql-live-input/v3',
   });
 
-  const stagedVenuesRoot = join(
-    stagingRelease,
-    'runtime/listener/src/searcher/venues/selector-native',
-  );
   const receiptDoc = JSON.parse(readFileSync(stagedReceiptPath, 'utf8'));
   const pin = await resolvePinBlock({
     discoveryToBlock,
@@ -608,26 +628,40 @@ export async function packageManualLiveRelease({
   });
   const activationResult = resolveSealedPackageFamilyActivation({
     venuesRoot: stagedVenuesRoot,
-    acceptanceRoot,
+    acceptanceRoot: acceptanceSource.tablesRoot,
     receiptPath: stagedReceiptPath,
     currentHead: pin.number,
     enforceLaunchReady: true,
     disabledSelectors,
+    advisoryFullAcceptance,
   });
-  writeFileSync(
-    join(stagingRelease, 'acceptance/activation.json'),
-    JSON.stringify(
-      {
-        activeSelectors: activationResult.activeSelectors,
-        excludedBySelector: activationResult.excludedBySelector,
-        familyEnv: activationResult.familyEnv,
-        discoveryToBlock: pin.number,
-        discoveryHash: pin.hash,
-      },
-      null,
-      2,
-    ) + '\n',
-  );
+  const activationPath = join(stagingRelease, 'acceptance/activation.json');
+  const writeActivationDoc = (extraWarnings = []) => {
+    const mergedWarnings = [...new Set([...(activationResult.acceptanceWarnings ?? []), ...extraWarnings])];
+    writeFileSync(
+      activationPath,
+      JSON.stringify(
+        {
+          activeSelectors: activationResult.activeSelectors,
+          excludedBySelector: activationResult.excludedBySelector,
+          familyEnv: activationResult.familyEnv,
+          discoveryToBlock: pin.number,
+          discoveryHash: pin.hash,
+          ...(advisoryFullAcceptance
+            ? {
+                acceptanceGateMode: 'advisory',
+                acceptanceSource: acceptanceSource.rootDir,
+                acceptanceWarnings: mergedWarnings,
+              }
+            : { acceptanceGateMode: 'strict' }),
+        },
+        null,
+        2,
+      ) + '\n',
+    );
+    return mergedWarnings;
+  };
+  let sealedAcceptanceWarnings = writeActivationDoc();
 
   const headCommit = execFileSync('git', ['-C', REPO_ROOT, 'rev-parse', 'HEAD'], {
     encoding: 'utf8',
@@ -745,37 +779,51 @@ export async function packageManualLiveRelease({
   }
 
   const stagedReceipt = readAcceptanceReceipt(stagedReceiptPath);
+  const capabilityReminderWarnings = [];
   if (!stagedReceipt?.capabilityFingerprints) {
-    throw new Error(
-      `packaging BLOCKED: staged acceptance receipt at ${stagedReceiptPath} is missing capabilityFingerprints (required for strict v2/capability release sealing)`,
-    );
-  }
-  const capDiff = classifyAcceptanceInvalidationScope(
-    stagedReceipt.capabilityFingerprints,
-    currentCapabilityFingerprints,
-  );
-  const acceptanceRequiredCaps = new Set(['compiler', 'pricing', 'touch']);
-  const unverifiedAcceptanceCaps = capDiff.changedCapabilities.filter(
-    (c) => acceptanceRequiredCaps.has(c),
-  );
-  if (capDiff.requiresFullFamilyReacceptance || unverifiedAcceptanceCaps.length > 0) {
-    throw new Error(
-      `packaging BLOCKED: acceptance receipt capabilityFingerprints stale for [${capDiff.changedCapabilities.join(', ')}] (requires protocol acceptance / Gate 4 rerun; gates: ${capDiff.invalidatedGates.join(', ')})`,
-    );
-  }
-  if (capDiff.changedCapabilities.length > 0) {
-    // Remaining changed capabilities (optimizationPolicy / lowering / settlement / sizing / evidence)
-    // were just verified by unprivileged npm run test:foundation-gates above; merge-stamp ONLY those.
-    const mergedFp = mergeVerifiedCapabilityFingerprints(
+    const msg = `staged acceptance receipt at ${stagedReceiptPath} is missing capabilityFingerprints (required for strict v2/capability release sealing)`;
+    if (advisoryFullAcceptance) {
+      capabilityReminderWarnings.push(msg);
+      console.warn(`[package-manual-live-release] REMINDER: ${msg}`);
+    } else {
+      throw new Error(`packaging BLOCKED: ${msg}`);
+    }
+  } else {
+    const capDiff = classifyAcceptanceInvalidationScope(
       stagedReceipt.capabilityFingerprints,
       currentCapabilityFingerprints,
-      capDiff.changedCapabilities,
     );
-    stampReceiptCapabilityFingerprints(stagedReceiptPath, mergedFp, {
-      changedCapabilities: capDiff.changedCapabilities,
-      verifiedTargets: ['npm run test:foundation-gates'],
-      fullAcceptanceReran: false,
-    });
+    const acceptanceRequiredCaps = new Set(['compiler', 'pricing', 'touch']);
+    const unverifiedAcceptanceCaps = capDiff.changedCapabilities.filter(
+      (c) => acceptanceRequiredCaps.has(c),
+    );
+    if (capDiff.requiresFullFamilyReacceptance || unverifiedAcceptanceCaps.length > 0) {
+      const msg = `acceptance receipt capabilityFingerprints stale for [${capDiff.changedCapabilities.join(', ')}] (recommended full protocol acceptance rerun; gates: ${capDiff.invalidatedGates.join(', ')})`;
+      if (advisoryFullAcceptance) {
+        capabilityReminderWarnings.push(msg);
+        console.warn(
+          `[package-manual-live-release] REMINDER (--acceptance-gate advisory): ${msg}; continuing with ${activationResult.activeSelectors.length} previously PASS selectors from ${acceptanceSource.rootDir}`,
+        );
+      } else {
+        throw new Error(`packaging BLOCKED: ${msg}`);
+      }
+    } else if (capDiff.changedCapabilities.length > 0) {
+      // Remaining changed capabilities (optimizationPolicy / lowering / settlement / sizing / evidence)
+      // were just verified by unprivileged npm run test:foundation-gates above; merge-stamp ONLY those.
+      const mergedFp = mergeVerifiedCapabilityFingerprints(
+        stagedReceipt.capabilityFingerprints,
+        currentCapabilityFingerprints,
+        capDiff.changedCapabilities,
+      );
+      stampReceiptCapabilityFingerprints(stagedReceiptPath, mergedFp, {
+        changedCapabilities: capDiff.changedCapabilities,
+        verifiedTargets: ['npm run test:foundation-gates'],
+        fullAcceptanceReran: false,
+      });
+    }
+  }
+  if (capabilityReminderWarnings.length > 0) {
+    sealedAcceptanceWarnings = writeActivationDoc(capabilityReminderWarnings);
   }
   assertProtocolAcceptanceLaunchReady({
     venuesRoot: stagedVenuesRoot,
@@ -784,6 +832,7 @@ export async function packageManualLiveRelease({
     environment: activationResult.familyEnv,
     explicitSelectors: activationResult.activeSelectors,
     enforcement: 'enforce',
+    advisoryStaleness: advisoryFullAcceptance,
     listenerSrcRoot: stagedListenerSrcRoot,
     requireCapabilityFingerprints: true,
   });
@@ -1013,6 +1062,9 @@ export async function packageManualLiveRelease({
     sourceBundleSha256,
     filesSealed: files.length,
     activeSelectors: activationResult.activeSelectors.length,
+    acceptanceGateMode: effectiveAcceptanceGate,
+    acceptanceSource: acceptanceSource.rootDir,
+    acceptanceWarnings: sealedAcceptanceWarnings,
     discoveryToBlock: pin.number,
     sqlRows: sqlInputDoc.swaps.rows,
     sqlToBlock: sqlInputDoc.swaps.toBlock,
@@ -1036,6 +1088,8 @@ if (process.argv[1] && pathToFileURL(realpathSync(resolve(process.argv[1]))).hre
       'release-name': { type: 'string' },
       'base-release': { type: 'string' },
       'acceptance-root': { type: 'string' },
+      'acceptance-gate': { type: 'string' },
+      'reuse-acceptance-from': { type: 'string' },
       'discovery-to-block': { type: 'string' },
       'discovery-hash': { type: 'string' },
       'disable-selectors': { type: 'string' },
@@ -1052,6 +1106,8 @@ if (process.argv[1] && pathToFileURL(realpathSync(resolve(process.argv[1]))).hre
     releaseName: values['release-name'],
     baseRelease: values['base-release'],
     acceptanceRoot: values['acceptance-root'] ?? DEFAULT_PROTOCOL_ACCEPTANCE_ROOT,
+    acceptanceGate: values['acceptance-gate'],
+    reuseAcceptanceFrom: values['reuse-acceptance-from'],
     discoveryToBlock:
       values['discovery-to-block'] !== undefined ? Number(values['discovery-to-block']) : undefined,
     discoveryHash: values['discovery-hash'],

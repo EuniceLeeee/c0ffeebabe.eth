@@ -31,6 +31,7 @@ export const {
   evaluateAcceptanceReleaseAdmission,
   mergeVerifiedCapabilityFingerprints,
   readAcceptanceReceipt,
+  resolveAcceptanceGateMode,
   resolveAcceptanceLayout,
   resolveUnifiedAcceptanceRuntimeInputs,
   stampReceiptCapabilityFingerprints,

@@ -191,6 +191,12 @@ export function diffAcceptanceWork(input: {
   readonly capabilityInvalidation?: AcceptanceInvalidationScope;
 };
 export type AcceptanceSelectionMode = "explicit" | "auto";
+export type AcceptanceGateMode = "strict" | "advisory";
+
+export function resolveAcceptanceGateMode(
+  explicitMode?: string | null,
+  environment?: Readonly<Record<string, string | undefined>>,
+): AcceptanceGateMode;
 
 export interface AcceptanceReleaseAdmissionResult {
   readonly passed: boolean;
@@ -199,6 +205,7 @@ export interface AcceptanceReleaseAdmissionResult {
   readonly violations: readonly string[];
   readonly globalViolations: readonly string[];
   readonly familyViolations: readonly string[];
+  readonly warnings: readonly string[];
   readonly allowedSelectors: readonly string[];
   readonly excludedBySelector: Readonly<Record<string, readonly string[]>>;
   readonly activeCount: number;
@@ -220,6 +227,7 @@ export function evaluateAcceptanceReleaseAdmission(input: {
   readonly explicitSelectors?: readonly string[];
   readonly disabledSelectors?: readonly string[];
   readonly allowCredit?: boolean;
+  readonly advisoryStaleness?: boolean;
 }): AcceptanceReleaseAdmissionResult;
 
 export function assertProtocolAcceptanceLaunchReady(input: {
@@ -236,6 +244,7 @@ export function assertProtocolAcceptanceLaunchReady(input: {
   readonly explicitSelectors?: readonly string[];
   readonly disabledSelectors?: readonly string[];
   readonly allowCredit?: boolean;
+  readonly advisoryStaleness?: boolean;
 }): {
   readonly passed: boolean;
   readonly enforcement: AcceptanceEnforcement;
@@ -243,6 +252,7 @@ export function assertProtocolAcceptanceLaunchReady(input: {
   readonly violations: readonly string[];
   readonly globalViolations: readonly string[];
   readonly familyViolations: readonly string[];
+  readonly warnings: readonly string[];
   readonly allowedSelectors: readonly string[];
   readonly excludedBySelector: Readonly<Record<string, readonly string[]>>;
   readonly activeCount: number;

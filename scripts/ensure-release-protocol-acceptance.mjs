@@ -91,7 +91,7 @@ async function defaultRunAcceptance({
     }
   } catch (err) {
     const code = err && typeof err === 'object' ? err.code : '';
-    if (code !== 'ERR_UNKNOWN_FILE_EXTENSION') throw err;
+    if (code !== 'ERR_UNKNOWN_FILE_EXTENSION' && code !== 'ERR_MODULE_NOT_FOUND') throw err;
   }
 
   const args = [

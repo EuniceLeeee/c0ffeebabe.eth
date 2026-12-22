@@ -7,6 +7,7 @@ import test from 'node:test';
 import { serialize } from 'node:v8';
 import {
   computeFamilySemanticDigest,
+  resolveAcceptanceGateMode,
   resolveAcceptanceLayout,
   writeAcceptanceReceiptAtomic,
 } from './protocol-acceptance-guard.mjs';
@@ -23,6 +24,7 @@ import {
   buildStrategyLiveBackrunEnv,
   inspectLiveContinuationJournal,
   parseDisabledSelectors,
+  resolveBestPriorAcceptanceSource,
   resolvePreferredStartupPackageBinding,
   resolveSealedPackageFamilyActivation,
   verifySealedPackageAcceptedFamilies,
@@ -651,4 +653,122 @@ test('verifySealedPackageAcceptedFamilies accepts PASS claim alongside swap/prot
     const maxCap = Number(merged.SEARCHER_RPC_TRANSPORT_MAX_CONCURRENCY);
     assert(maxCap >= 1 && maxCap <= stateC + exactC, `strategy ${strat}: transport cap ${maxCap} > ${stateC} + ${exactC}`);
   }
+});
+
+test('toggleable acceptance gate switch: strict blocks staleness while advisory warns and reuses best local/mirror PASS selectors', (t) => {
+  assert.equal(resolveAcceptanceGateMode(undefined, {}), 'strict');
+  assert.equal(resolveAcceptanceGateMode('advisory', {}), 'advisory');
+  assert.equal(resolveAcceptanceGateMode(undefined, { MEV_ACCEPTANCE_STRICT_GATE: '0' }), 'advisory');
+  assert.equal(resolveAcceptanceGateMode(undefined, { MEV_ACCEPTANCE_STRICT_GATE: '1' }), 'strict');
+  assert.equal(resolveAcceptanceGateMode('strict', { MEV_ACCEPTANCE_STRICT_GATE: '0' }), 'strict');
+
+  const tmp = mkdtempSync(join(tmpdir(), 'acceptance-gate-toggle-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+
+  const venuesRoot = join(tmp, 'venues');
+  mkdirSync(venuesRoot, { recursive: true });
+  const famA = writeFamily(venuesRoot, 'aaaa1111', { domain: 'swap', enabled: true });
+  const famB = writeFamily(venuesRoot, 'bbbb2222', { domain: 'swap', enabled: true });
+  const famFail = writeFamily(venuesRoot, 'cccc3333', { domain: 'swap', enabled: true });
+  famA.digest = computeFamilySemanticDigest(famA.familyDir);
+  famB.digest = computeFamilySemanticDigest(famB.familyDir);
+  famFail.digest = computeFamilySemanticDigest(famFail.familyDir);
+  const passMetrics = {
+    selectorTxCount: 10,
+    physicalExcludedTxCount: 0,
+    validSelectorTxCount: 10,
+    coveredTxCount: 10,
+    txDiscoveryPct: 100,
+    discoveredEdges: 5,
+    objectiveExcludedEdges: 0,
+    effectiveQuotableEdges: 5,
+    quotedEdges: 5,
+    effectiveQuotedPct: 100,
+    allProgramsVerified: true,
+    refreshCompletenessOk: true,
+  };
+  const anchorBlock = 26_600_000;
+  const expiredHead = anchorBlock + 30_000;
+
+  const localRoot = join(tmp, 'local-acceptance');
+  mkdirSync(join(localRoot, 'tables/edges'), { recursive: true });
+  mkdirSync(join(localRoot, 'tables/program-bindings'), { recursive: true });
+  writeFileSync(join(localRoot, 'tables/edges/sql-live-input.json'), JSON.stringify({ format: 'sql-live-input/v2', swaps: { rows: 10, toBlock: anchorBlock, cutoffHash: '0x' + '11'.repeat(32) } }));
+  writeAcceptanceReceiptAtomic(join(localRoot, 'protocol-acceptance-receipt.json'), {
+    schemaVersion: 1,
+    tableAnchorBlock: anchorBlock,
+    tableAnchorBlockHash: '0x' + '11'.repeat(32),
+    tableUpdatedAtMs: 1,
+    refreshIntervalBlocks: 14400,
+    families: {
+      [famA.selector]: { selector: famA.selector, status: 'PASS', semanticDigest: famA.digest, metrics: passMetrics, programs: [], failureReasons: [] },
+      [famFail.selector]: { selector: famFail.selector, status: 'FAIL', semanticDigest: famFail.digest, metrics: passMetrics, programs: [], failureReasons: ['broken'] },
+    },
+  });
+
+  const mirrorRelease = join(tmp, 'mirror-release');
+  mkdirSync(join(mirrorRelease, 'runtime-input'), { recursive: true });
+  mkdirSync(join(mirrorRelease, 'acceptance/program-bindings'), { recursive: true });
+  writeFileSync(join(mirrorRelease, 'runtime-input/sql-live-input.json'), JSON.stringify({ format: 'sql-live-input/v2', swaps: { rows: 20, toBlock: anchorBlock, cutoffHash: '0x' + '22'.repeat(32) } }));
+  const mirrorReceiptPath = join(mirrorRelease, 'acceptance/protocol-acceptance-receipt.json');
+  writeAcceptanceReceiptAtomic(mirrorReceiptPath, {
+    schemaVersion: 1,
+    tableAnchorBlock: anchorBlock,
+    tableAnchorBlockHash: '0x' + '22'.repeat(32),
+    tableUpdatedAtMs: 1,
+    refreshIntervalBlocks: 14400,
+    families: {
+      [famA.selector]: { selector: famA.selector, status: 'PASS', semanticDigest: famA.digest, metrics: passMetrics, programs: [], failureReasons: [] },
+      [famB.selector]: { selector: famB.selector, status: 'PASS', semanticDigest: famB.digest, metrics: passMetrics, programs: [], failureReasons: [] },
+      [famFail.selector]: { selector: famFail.selector, status: 'FAIL', semanticDigest: famFail.digest, metrics: passMetrics, programs: [], failureReasons: ['broken'] },
+    },
+  });
+
+  const chosen = resolveBestPriorAcceptanceSource({
+    venuesRoot,
+    acceptanceRoot: localRoot,
+    manualLiveCurrent: mirrorRelease,
+  });
+  assert.equal(chosen.kind, 'sealed-release');
+  assert.equal(chosen.eligibleCount, 2);
+
+  assert.throws(
+    () =>
+      resolveSealedPackageFamilyActivation({
+        venuesRoot,
+        acceptanceRoot: chosen.tablesRoot,
+        receiptPath: chosen.receiptPath,
+        currentHead: expiredHead,
+        enforceLaunchReady: true,
+        advisoryFullAcceptance: false,
+      }),
+    /acceptance receipt expired/,
+  );
+
+  const advisoryAct = resolveSealedPackageFamilyActivation({
+    venuesRoot,
+    acceptanceRoot: chosen.tablesRoot,
+    receiptPath: chosen.receiptPath,
+    currentHead: expiredHead,
+    enforceLaunchReady: true,
+    advisoryFullAcceptance: true,
+  });
+  assert.equal(advisoryAct.acceptanceGateMode, 'advisory');
+  assert.deepEqual(advisoryAct.activeSelectors, [famA.selector, famB.selector]);
+  assert.equal(advisoryAct.familyEnv[`SEARCHER_FAMILY_SELECTOR_CCCC3333_ENABLED`], '0');
+  assert.ok(advisoryAct.acceptanceWarnings.some((w) => w.includes('acceptance receipt expired')));
+
+  const cfg = buildSealedLiveRunConfig({
+    releaseDir: mirrorRelease,
+    runDir: '/runs/advisory-test',
+    wallet: PRODUCTION_BOTVM_OWNER,
+    executor: PRODUCTION_BOTVM_ADDRESS,
+    discoveryToBlock: anchorBlock,
+    sqlInputPath: '/release/runtime-input/sql-live-input.json',
+    sqlInputSha256: 'a'.repeat(64),
+    familyEnv: advisoryAct.familyEnv,
+    acceptanceGateMode: 'advisory',
+  });
+  assert.equal(cfg.SEARCHER_PROTOCOL_ACCEPTANCE_STALENESS_MODE, 'advisory');
+  assert.equal(cfg.SEARCHER_PROTOCOL_ACCEPTANCE_ENFORCEMENT, 'enforce');
 });

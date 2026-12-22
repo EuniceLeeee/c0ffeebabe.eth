@@ -489,6 +489,28 @@ export function diffAcceptanceWork({
  * isolated per-family failures (which exclude only the affected family in `auto` mode
  * while blocking if explicitly requested or if no eligible families remain).
  */
+export function resolveAcceptanceGateMode(explicitMode, environment = process.env) {
+  if (explicitMode !== undefined && explicitMode !== null && explicitMode !== "") {
+    const norm = String(explicitMode).trim().toLowerCase();
+    assert(norm === "strict" || norm === "advisory", `invalid acceptance gate mode: ${String(explicitMode)}`);
+    return norm;
+  }
+  const envMode = environment?.MEV_ACCEPTANCE_GATE_MODE;
+  if (typeof envMode === "string" && envMode.trim().length > 0) {
+    const norm = envMode.trim().toLowerCase();
+    assert(norm === "strict" || norm === "advisory", `invalid MEV_ACCEPTANCE_GATE_MODE: ${envMode}`);
+    return norm;
+  }
+  const strictFlag = environment?.MEV_ACCEPTANCE_STRICT_GATE;
+  if (typeof strictFlag === "string" && strictFlag.trim().length > 0) {
+    const norm = strictFlag.trim().toLowerCase();
+    if (norm === "1" || norm === "true" || norm === "on" || norm === "strict") return "strict";
+    if (norm === "0" || norm === "false" || norm === "off" || norm === "advisory") return "advisory";
+    throw new Error(`invalid MEV_ACCEPTANCE_STRICT_GATE: ${strictFlag}`);
+  }
+  return "strict";
+}
+
 export function evaluateAcceptanceReleaseAdmission({
   venuesRoot,
   receiptPath,
@@ -501,6 +523,7 @@ export function evaluateAcceptanceReleaseAdmission({
   explicitSelectors = undefined,
   disabledSelectors = [],
   allowCredit = environment?.SEARCHER_ALLOW_CREDIT_FAMILIES !== "0",
+  advisoryStaleness = false,
 }) {
   assert(
     selectionMode === "explicit" || selectionMode === "auto",
@@ -511,6 +534,7 @@ export function evaluateAcceptanceReleaseAdmission({
   const receipt = readAcceptanceReceipt(fullReceiptPath);
   const globalViolations = [];
   const familyViolations = [];
+  const warnings = [];
   const excludedBySelector = {};
 
   if (!receipt) {
@@ -522,6 +546,7 @@ export function evaluateAcceptanceReleaseAdmission({
       violations: Object.freeze([...globalViolations]),
       globalViolations: Object.freeze([...globalViolations]),
       familyViolations: Object.freeze([]),
+      warnings: Object.freeze([]),
       allowedSelectors: Object.freeze([]),
       excludedBySelector: Object.freeze({}),
       activeCount: 0,
@@ -535,9 +560,12 @@ export function evaluateAcceptanceReleaseAdmission({
   if (currentHead < receipt.tableAnchorBlock) {
     globalViolations.push(`currentHead (${currentHead}) < receipt.tableAnchorBlock (${receipt.tableAnchorBlock})`);
   } else if (currentHead - receipt.tableAnchorBlock > maxAgeBlocks) {
-    globalViolations.push(
-      `acceptance receipt expired: age=${currentHead - receipt.tableAnchorBlock} blocks > max=${maxAgeBlocks} (anchor=${receipt.tableAnchorBlock}, head=${currentHead})`,
-    );
+    const msg = `acceptance receipt expired: age=${currentHead - receipt.tableAnchorBlock} blocks > max=${maxAgeBlocks} (anchor=${receipt.tableAnchorBlock}, head=${currentHead})`;
+    if (advisoryStaleness) {
+      warnings.push(msg);
+    } else {
+      globalViolations.push(msg);
+    }
   }
 
   const gti = receipt.globalTouchIntegrity;
@@ -572,17 +600,23 @@ export function evaluateAcceptanceReleaseAdmission({
     capabilityFingerprintsChecked = true;
     if (!receipt.capabilityFingerprints) {
       if (requireCapabilityFingerprints) {
-        globalViolations.push(
-          `acceptance receipt missing capabilityFingerprints (required for strict capability verification; overall=${currentFp.overallSha256.slice(0, 12)})`,
-        );
+        const msg = `acceptance receipt missing capabilityFingerprints (required for strict capability verification; overall=${currentFp.overallSha256.slice(0, 12)})`;
+        if (advisoryStaleness) {
+          warnings.push(msg);
+        } else {
+          globalViolations.push(msg);
+        }
       }
     } else {
       const capScope = classifyAcceptanceInvalidationScope(receipt.capabilityFingerprints, currentFp);
       capabilityChanged = [...capScope.changedCapabilities];
       if (capScope.changedCapabilities.length > 0) {
-        globalViolations.push(
-          `capability fingerprints stale since acceptance (changed: ${capScope.changedCapabilities.join(", ")}; invalidated gates: ${capScope.invalidatedGates.join(", ")})`,
-        );
+        const msg = `capability fingerprints stale since acceptance (changed: ${capScope.changedCapabilities.join(", ")}; invalidated gates: ${capScope.invalidatedGates.join(", ")})`;
+        if (advisoryStaleness) {
+          warnings.push(msg);
+        } else {
+          globalViolations.push(msg);
+        }
       }
     }
   }
@@ -694,6 +728,7 @@ export function evaluateAcceptanceReleaseAdmission({
     violations: Object.freeze(violations),
     globalViolations: Object.freeze(globalViolations),
     familyViolations: Object.freeze(familyViolations),
+    warnings: Object.freeze(warnings),
     allowedSelectors: Object.freeze(allowedSelectors),
     excludedBySelector: Object.freeze(excludedBySelector),
     activeCount: selectionMode === "auto" ? allowedSelectors.length : requestedCount,
@@ -722,6 +757,7 @@ export function assertProtocolAcceptanceLaunchReady({
   explicitSelectors = undefined,
   disabledSelectors = [],
   allowCredit = environment?.SEARCHER_ALLOW_CREDIT_FAMILIES !== "0",
+  advisoryStaleness = false,
 }) {
   assert(enforcement === "enforce" || enforcement === "advisory", `invalid acceptance enforcement: ${enforcement}`);
   const fullReceiptPath = resolve(receiptPath);
@@ -737,6 +773,7 @@ export function assertProtocolAcceptanceLaunchReady({
     explicitSelectors,
     disabledSelectors,
     allowCredit,
+    advisoryStaleness,
   });
   if (admission.receiptMissing) {
     throw new Error(`Protocol acceptance launch gate failed: missing receipt at ${fullReceiptPath}`);
@@ -753,6 +790,7 @@ export function assertProtocolAcceptanceLaunchReady({
     violations: admission.violations,
     globalViolations: admission.globalViolations,
     familyViolations: admission.familyViolations,
+    warnings: admission.warnings,
     allowedSelectors: admission.allowedSelectors,
     excludedBySelector: admission.excludedBySelector,
     activeCount: admission.activeCount,
@@ -1076,6 +1114,7 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
     maxAgeBlocks,
     environment: familyEnv,
     enforcement,
+    advisoryStaleness: resolveAcceptanceGateMode(undefined, environment) === "advisory",
   });
 
   let touchBindingsPath;
