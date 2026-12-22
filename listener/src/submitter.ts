@@ -105,6 +105,13 @@ const TITAN_REGIONAL_EU_DEFAULT_ENDPOINT: BuilderEndpoint = Object.freeze({
   supportsCancel: true,
 });
 
+const ULTRASOUND_REGIONAL_EU_DEFAULT_ENDPOINT: BuilderEndpoint = Object.freeze({
+  name: "ultrasound",
+  url: "https://builder-rpc-eu.ultrasound.money",
+  authSigner: false,
+  supportsCancel: true,
+});
+
 export function parseBuilderRegion(
   raw: string | undefined = process.env.SEARCHER_BUILDER_REGION,
 ): BuilderRegion {
@@ -114,14 +121,18 @@ export function parseBuilderRegion(
   throw new Error(`invalid SEARCHER_BUILDER_REGION=${JSON.stringify(raw)} (expected us or eu)`);
 }
 
-/** Resolve regional routing for default public builders (`eu` routes `titan` -> `eu.rpc.titanbuilder.xyz`). */
+/** Resolve regional routing for default public builders (`eu` routes `titan` & `ultrasound` to EU endpoints). */
 export function getDefaultBuilderEndpoints(
   region: BuilderRegion = parseBuilderRegion(),
 ): readonly BuilderEndpoint[] {
   if (region !== "eu") return DEFAULT_BUILDER_ENDPOINTS;
   return Object.freeze(
     DEFAULT_BUILDER_ENDPOINTS.map((ep) =>
-      ep.name === "titan" ? TITAN_REGIONAL_EU_DEFAULT_ENDPOINT : ep,
+      ep.name === "titan"
+        ? TITAN_REGIONAL_EU_DEFAULT_ENDPOINT
+        : ep.name === "ultrasound"
+          ? ULTRASOUND_REGIONAL_EU_DEFAULT_ENDPOINT
+          : ep,
     ),
   );
 }

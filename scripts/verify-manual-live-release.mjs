@@ -953,7 +953,7 @@ export async function verifyIsolatedBootWithSqlObserver({
   timeoutMs = 1_200_000,
 }) {
   const rpcJson = JSON.parse(readFileSync(profile.rpcFile, 'utf8'));
-  const { endpoint, wsEndpoint, publicMempoolWsEndpoint } = parseRpcFileEndpoints(rpcJson);
+  const { endpoint, wsEndpoint, publicMempoolWsEndpoint, builderRegion } = parseRpcFileEndpoints(rpcJson);
 
   const tmp = mkdtempSync('/tmp/verify-manual-live-boot-');
   const tmpContDir = join(tmp, 'continuation');
@@ -986,6 +986,7 @@ export async function verifyIsolatedBootWithSqlObserver({
       MAINNET_RPC_URL: endpoint,
       ...(wsEndpoint ? { MAINNET_WS_URL: wsEndpoint } : {}),
       ...(publicMempoolWsEndpoint ? { SEARCHER_PUBLIC_MEMPOOL_WS_URL: publicMempoolWsEndpoint } : {}),
+      ...(builderRegion ? { SEARCHER_BUILDER_REGION: builderRegion } : {}),
       SEARCHER_RUNTIME_COMMIT: release.head,
     };
 

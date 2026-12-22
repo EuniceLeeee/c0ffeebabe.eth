@@ -1812,6 +1812,9 @@ test("11. Reth loopback unlock (threads/mempool concurrency) & SEARCHER_BUILDER_
   assert.ok(euTitan);
   assert.equal(euTitan.url, "https://eu.rpc.titanbuilder.xyz");
   assert.equal(euTitan.endpointId, "titan-eu");
+  const euUltrasound = euPublic.find((b) => b.name === "ultrasound");
+  assert.ok(euUltrasound);
+  assert.equal(euUltrasound.url, "https://builder-rpc-eu.ultrasound.money");
 
   const euStream = parseBuilderStateStreamTriggerEnv({ env: { SEARCHER_BUILDER_REGION: "eu" } });
   const bomboraStream = euStream.streams.find((s) => s.streamName === "bombora")!;

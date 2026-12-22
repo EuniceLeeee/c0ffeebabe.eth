@@ -23,6 +23,7 @@ import {
   type ReadyCompanionContractValidationResult,
   type ReadyTableRegistrySpec,
 } from "./production-startup-package.mjs";
+import { resolveAcceptanceGateMode } from "./protocol-acceptance-guard-core.mjs";
 import { computeTouchedEngineFingerprint } from "./venues/production-pool-log-scopes.js";
 import { prepareSqlSourceStartupInputs } from "./sql-startup-price-input.js";
 import { createSqlSelectedAuthority } from "./sql-live-selected-authority.js";
@@ -554,7 +555,10 @@ export async function initializeSqlLiveProducer(input: {
   async function checkHeight(n: number, expected: string) {
     signal.throwIfAborted();
     const tag = "0x" + n.toString(16);
-    const b = await provider.send("eth_getBlockByNumber", [tag, false]) as { number?: string; hash?: string } | null;
+    let b = await provider.send("eth_getBlockByNumber", [tag, false]) as { number?: string; hash?: string } | null;
+    if (!b) {
+      b = await provider.send("eth_getHeaderByNumber", [tag]).catch(() => null) as { number?: string; hash?: string } | null;
+    }
     assert(b?.number === tag && b.hash?.toLowerCase() === expected, "SQL discovery or runtime binding source is not canonical at " + n);
   }
   async function checkSources() {
@@ -593,6 +597,10 @@ export async function initializeSqlLiveProducer(input: {
     const enforceTouchBindings =
       env.SEARCHER_PROTOCOL_ACCEPTANCE_ENFORCEMENT === "enforce" ||
       (env.SEARCHER_DRY_RUN !== "1" && (env.SEARCHER_SUBMIT === "1" || env.SEARCHER_BLOCKSCAN_SUBMIT === "1"));
+    const advisoryStaleness =
+      env.SEARCHER_PROTOCOL_ACCEPTANCE_STALENESS_MODE === "advisory" ||
+      resolveAcceptanceGateMode(undefined, env) === "advisory";
+    const activeTouchEngineFingerprint = computeTouchedEngineFingerprint();
     const hasActiveClaimTable = Boolean(claimTableSha256 && (claimInstances?.length ?? 0) > 0);
     if (enforceTouchBindings) {
       assertRequiredReadyTablesForStartup({
@@ -612,10 +620,27 @@ export async function initializeSqlLiveProducer(input: {
       sqlInputPath: path,
       enforceTouchBindings,
       enforceSourceEdgesSha256: manifest.edgeSha256,
-      ...(enforceTouchBindings ? { enforceEngineFingerprint: computeTouchedEngineFingerprint() } : {}),
+      ...(enforceTouchBindings && !advisoryStaleness
+        ? { enforceEngineFingerprint: activeTouchEngineFingerprint }
+        : {}),
       logLoaded: true,
       sourceBlock: source.number,
     });
+    if (
+      advisoryStaleness &&
+      rawTouchBindings &&
+      rawTouchBindings.header.engineFingerprint.toLowerCase() !== activeTouchEngineFingerprint.toLowerCase()
+    ) {
+      console.warn(
+        "[searcher/protocol-acceptance-reminder] " +
+          JSON.stringify({
+            stalenessMode: "advisory",
+            artifact: "edge-touch-bindings",
+            tableEngineFingerprint: rawTouchBindings.header.engineFingerprint,
+            activeEngineFingerprint: activeTouchEngineFingerprint,
+          }),
+      );
+    }
     const touchBindings = rawTouchBindings
       ? scopeLoadedTouchBindingsToEdges(
           rawTouchBindings,
@@ -698,9 +723,26 @@ export async function initializeSqlLiveProducer(input: {
                 enforceAnchorBlockHash: claimBindingsLoaded.doc.anchorBlockHash,
               }
             : {}),
-          ...(enforceTouchBindings ? { enforceEngineFingerprint: computeTouchedEngineFingerprint() } : {}),
+          ...(enforceTouchBindings && !advisoryStaleness
+            ? { enforceEngineFingerprint: activeTouchEngineFingerprint }
+            : {}),
         })
       : undefined;
+    if (
+      advisoryStaleness &&
+      claimTouchBindingsLoaded &&
+      claimTouchBindingsLoaded.header.engineFingerprint.toLowerCase() !== activeTouchEngineFingerprint.toLowerCase()
+    ) {
+      console.warn(
+        "[searcher/protocol-acceptance-reminder] " +
+          JSON.stringify({
+            stalenessMode: "advisory",
+            artifact: "claim-touch-bindings",
+            tableEngineFingerprint: claimTouchBindingsLoaded.header.engineFingerprint,
+            activeEngineFingerprint: activeTouchEngineFingerprint,
+          }),
+      );
+    }
     return {
       ...producer,
       ...(touchBindings ? { touchBindings } : {}),
