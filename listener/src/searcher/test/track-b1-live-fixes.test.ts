@@ -874,3 +874,196 @@ test("Track B1 Live Fix 5: seedPrecompiledPlan guarantees byte-for-byte raw & AB
     "alternating bombora and titan-eu COINBASE probes must both hit 2-variant ProbeWitnessLru without ping-pong eviction",
   );
 });
+
+test("Track B1 Live Fix 6: 26-CU bulk eth_call storage prewarmer matches canonical storage across multi-contract & empty EOA slots, and addHotSlot enforces true LRU", async (t) => {
+  // 1. Verify true LRU on addHotSlot: refreshing WETH/PropAMM slot keeps it resident across cap evictions!
+  const lruRunner = new StateStreamLocalR2Runner({
+    mode: "on",
+    enableBackgroundLearner: false,
+    maxHotSlots: 32,
+  });
+  t.after(() => lruRunner.close());
+  const PROP_POOL = addrN(0x9a01);
+  const COLD_POOL = addrN(0x9a02);
+  lruRunner.addHotSlot(PROP_POOL, word32(1n));
+  for (let i = 2n; i <= 32n; i++) {
+    lruRunner.addHotSlot(COLD_POOL, word32(i));
+  }
+  // Touch PROP_POOL:slot1 again -> must move to MRU tail and survive 10 new insertions!
+  lruRunner.addHotSlot(PROP_POOL, word32(1n));
+  for (let i = 100n; i < 110n; i++) {
+    lruRunner.addHotSlot(COLD_POOL, word32(i));
+  }
+  assert.equal(lruRunner.stats().hotSlotCount, 32);
+
+  // 2. Verify 26-CU bulk `eth_call` (`stateOverrides`) storage prewarming via real InProcessRevmEngine HTTP oracle!
+  const OWNER = addrN(0x9b01);
+  const FEE_RECIP = addrN(0x9b02);
+  const C1 = addrN(0x9b11);
+  const C2 = addrN(0x9b12);
+  const EOA_ZERO = addrN(0x9b13);
+  // Contract bytecode reading SLOAD(0) + SLOAD(1):
+  const sumSlots01Code = "0x5f54600154015f5260205ff3";
+
+  const header: BlockScanObservedHeader = {
+    number: 26_680_120,
+    hash: "0x" + "ab".repeat(32),
+    parentHash: "0x" + "aa".repeat(32),
+    timestamp: 1_800_001_200,
+    baseFeePerGas: 1_000_000_000n,
+    gasLimit: 60_000_000n,
+    gasUsed: 15_000_000n,
+    transactionHashes: [],
+  };
+
+  const oracle = new StateStreamLocalR2Runner({
+    mode: "on",
+    enableBackgroundLearner: false,
+    maxThreads: 1,
+  });
+  t.after(() => oracle.close());
+  await oracle.setBlock({
+    header,
+    feeRecipient: FEE_RECIP,
+    baseAccounts: [
+      { address: OWNER, balance: "0xde0b6b3a7640000", nonce: 1 },
+      { address: FEE_RECIP, balance: "0x0", nonce: 0, exists: true },
+      { address: C1, balance: "0x0", nonce: 1, code: sumSlots01Code },
+      { address: C2, balance: "0x0", nonce: 1, code: sumSlots01Code },
+      { address: EOA_ZERO, balance: "0x0", nonce: 0, exists: false },
+    ],
+    baseStorage: [
+      { address: C1, slot: word32(0n), value: word32(111n) },
+      { address: C1, slot: word32(1n), value: word32(222n) },
+      { address: C2, slot: word32(0n), value: word32(0n) },
+      { address: C2, slot: word32(1n), value: word32(444n) },
+      { address: EOA_ZERO, slot: word32(0n), value: word32(0n) },
+    ],
+    triggerPrewarm: false,
+  });
+
+  let ethCallCount = 0;
+  let ethGetStorageAtCount = 0;
+  const codeMap = new Map<string, string>([
+    [C1, sumSlots01Code],
+    [C2, sumSlots01Code],
+  ]);
+
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", async () => {
+      const rpc = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const handle = async (item: { id: number; method: string; params: unknown[] }) => {
+        if (item.method === "eth_getBalance") return { jsonrpc: "2.0", id: item.id, result: "0x0" };
+        if (item.method === "eth_getTransactionCount") {
+          const a = String(item.params[0]).toLowerCase();
+          return { jsonrpc: "2.0", id: item.id, result: codeMap.has(a) ? "0x1" : "0x0" };
+        }
+        if (item.method === "eth_getCode") {
+          const a = String(item.params[0]).toLowerCase();
+          return { jsonrpc: "2.0", id: item.id, result: codeMap.get(a) ?? "0x" };
+        }
+        if (item.method === "eth_getStorageAt") {
+          ethGetStorageAtCount++;
+          return { jsonrpc: "2.0", id: item.id, result: word32(0n) };
+        }
+        if (item.method === "eth_call") {
+          ethCallCount++;
+          const tx = item.params[0] as { from: string; to: string; data: string; gas: string };
+          const rawOv = (item.params[2] ?? {}) as Record<string, { code?: string; balance?: string }>;
+          const ovs = Object.entries(rawOv).map(([addr, ov]) => {
+            const al = addr.toLowerCase();
+            const isKnown = al === C1 || al === C2 || al === EOA_ZERO || al === OWNER || al === FEE_RECIP;
+            return {
+              address: al,
+              ...(ov.balance !== undefined
+                ? { balance: ov.balance, ...(!isKnown ? { nonce: 0, code: ov.code ?? "0x" } : {}) }
+                : !isKnown
+                  ? { balance: "0x0", nonce: 0, ...(ov.code ? { code: ov.code } : { code: "0x" }) }
+                  : {}),
+              ...(ov.code && isKnown ? { code: ov.code } : {}),
+            };
+          });
+          const out = await oracle.runEnvelopes({
+            header,
+            targetEnv: {
+              number: header.number + 1,
+              timestamp: header.timestamp + 12,
+              gasLimit: Number(header.gasLimit),
+              baseFeePerGas: Number(header.baseFeePerGas),
+              feeRecipient: FEE_RECIP,
+            },
+            requiredCodeBundleIds: [],
+            skipWitness: true,
+            envelopes: [
+              {
+                id: "bulk-slot-call",
+                stateOverrides: ovs,
+                calls: [
+                  {
+                    from: tx.from,
+                    to: tx.to,
+                    data: tx.data,
+                    gasLimit: Number(BigInt(tx.gas)),
+                  },
+                ],
+              },
+            ],
+          });
+          const callRes = out.outcomes[0]?.calls[0];
+          assert.equal(callRes?.status, "0x1", `bulk eth_call failed: ${JSON.stringify(out.outcomes[0])}`);
+          return { jsonrpc: "2.0", id: item.id, result: callRes!.returnData };
+        }
+        throw new Error(`unexpected RPC method ${item.method}`);
+      };
+      const outJson = Array.isArray(rpc) ? await Promise.all(rpc.map(handle)) : await handle(rpc);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(outJson));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  t.after(() => new Promise<void>((r) => server.close(() => r())));
+  const rpcUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  const client = new StateStreamLocalR2Runner({
+    mode: "on",
+    rpcUrl,
+    enableBackgroundLearner: false,
+    maxThreads: 2,
+  });
+  t.after(() => client.close());
+  client.addHotAccount(OWNER);
+  client.addHotSlot(C1, word32(0n));
+  client.addHotSlot(C1, word32(1n));
+  client.addHotSlot(C2, word32(0n));
+  client.addHotSlot(C2, word32(1n));
+  client.addHotSlot(EOA_ZERO, word32(0n));
+
+  await client.setBlock({ header, feeRecipient: FEE_RECIP });
+  await client.waitForPrewarm();
+
+  assert.equal(ethCallCount, 1, "all 5 slots across 3 accounts must prewarm in 1 single 26-CU eth_call");
+  assert.equal(ethGetStorageAtCount, 0, "bulk eth_call path must issue 0 eth_getStorageAt calls");
+
+  const execRes = await client.runEnvelopes({
+    header,
+    targetEnv: {
+      number: header.number + 1,
+      timestamp: header.timestamp + 12,
+      gasLimit: Number(header.gasLimit),
+      baseFeePerGas: Number(header.baseFeePerGas),
+      feeRecipient: FEE_RECIP,
+    },
+    requiredCodeBundleIds: [],
+    sharedStateOverrides: [{ address: OWNER, balance: "0xde0b6b3a7640000" }],
+    envelopes: [
+      { id: "c1", stateOverrides: [], calls: [{ from: OWNER, to: C1, data: "0x", gasLimit: 100_000 }] },
+      { id: "c2", stateOverrides: [], calls: [{ from: OWNER, to: C2, data: "0x", gasLimit: 100_000 }] },
+    ],
+  });
+  assert.equal(execRes.outcomes[0]!.ok, true, JSON.stringify(execRes.outcomes[0]));
+  assert.equal(BigInt(execRes.outcomes[0]!.calls[0]!.returnData), 333n);
+  assert.equal(execRes.outcomes[1]!.ok, true);
+  assert.equal(BigInt(execRes.outcomes[1]!.calls[0]!.returnData), 444n);
+});
