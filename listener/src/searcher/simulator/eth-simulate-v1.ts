@@ -69,6 +69,7 @@ import {
   computeStateDiffDigest,
   isNonEmptyStateDiffOverrides,
   mergeExternalStateDiffWithInternal,
+  toLocalStateDiffAccountOverrides,
   validateSanitizedStateDiffOverrides,
   type SanitizedStateDiffOverrides,
 } from "./state-diff-override.js";
@@ -1019,6 +1020,16 @@ export class EthSimulateV1Simulator {
     { readonly item: CompiledStartupBatchItem; readonly singleCalldataHex: string }
   >();
   readonly #singleProbeCalldataByItem = new WeakMap<CompiledStartupBatchItem, string>();
+  readonly #scriptHashByBytes = new WeakMap<Uint8Array, string>();
+
+  #scriptHashFor(scriptBytes: Uint8Array): string {
+    let h = this.#scriptHashByBytes.get(scriptBytes);
+    if (h === undefined) {
+      h = fastKeccak256Bytes(scriptBytes);
+      this.#scriptHashByBytes.set(scriptBytes, h);
+    }
+    return h;
+  }
   private readonly parametricCycleItemCache = new Map<
     string,
     {
@@ -1190,6 +1201,7 @@ export class EthSimulateV1Simulator {
     if (item) {
       const singleCalldataHex = encodeStartupBatchCalldata([item], STARTUP_BATCH_ITEM_GAS_CAP);
       this.#singleProbeCalldataByItem.set(item, singleCalldataHex);
+      this.#scriptHashFor(compiled.scriptBytes);
       this.#startupItemByInput.set(input, { item, singleCalldataHex });
       if (key && key.length <= 16_384) {
         // Bound both entry count and retained payload (including the encoded key,
@@ -1864,12 +1876,13 @@ export class EthSimulateV1Simulator {
           });
         }
         if (validatedLocalExtraStateDiff) {
-          for (const [addr, slotMap] of Object.entries(validatedLocalExtraStateDiff)) {
-            const pairs = Object.entries(slotMap) as Array<[string, string]>;
-            if (pairs.length > 0) {
-              probeOverrides.push({ address: addr, stateDiff: pairs });
-              standaloneOverrides.push({ address: addr, stateDiff: pairs });
-            }
+          for (const entry of toLocalStateDiffAccountOverrides(validatedLocalExtraStateDiff)) {
+            const ov: LocalR2AccountOverride = {
+              address: entry.address,
+              stateDiff: entry.stateDiff as Array<[string, string]>,
+            };
+            probeOverrides.push(ov);
+            standaloneOverrides.push(ov);
           }
         }
         localProbeStateOverrides = probeOverrides;
@@ -2277,8 +2290,22 @@ export class EthSimulateV1Simulator {
             }
           }
 
-          // Top-1 winning cycle standalone direct tx gas verification (real EOA owner, 0ms on unprofitable frames).
-          if (topWinner?.saved) {
+          // Top-1 winning cycle standalone direct tx gas verification (real EOA owner, 0ms on unprofitable/dust frames).
+          // Under EIP-3529 (refund <= 1/5 of gas used), post-refund standalone tx gas is strictly >= floor(((21000 + innerGas) * 4) / 5).
+          // For WETH profitToken with positive baseFee, any grossProfit strictly below that mathematical physical baseFee floor
+          // can never achieve positive net profit — skip the 2nd serial N-API round-trip with 0 false negatives.
+          const passesPhysicalGasFloor = (() => {
+            if (!topWinner?.saved) return false;
+            const bf = BigInt(localR3aTargetEnv.baseFeePerGas);
+            if (bf <= 0n || topWinner.prep.req.profitToken.toLowerCase() !== WETH_ADDR_LOWER) {
+              return true;
+            }
+            const innerFloor =
+              topWinner.decoded.gasUsed > 10_000n ? topWinner.decoded.gasUsed - 10_000n : 0n;
+            const minPossibleBilledGas = ((21_000n + innerFloor) * 4n) / 5n;
+            return topWinner.grossProfit >= minPossibleBilledGas * bf;
+          })();
+          if (topWinner?.saved && passesPhysicalGasFloor) {
             const gasRes = await activeLocalRunner.runEnvelopes({
               header,
               targetEnv: localR3aTargetEnv,
@@ -4448,11 +4475,11 @@ export class EthSimulateV1Simulator {
         },
       ];
       if (validatedLocalExtra) {
-        for (const [addr, slotMap] of Object.entries(validatedLocalExtra)) {
-          const pairs = Object.entries(slotMap) as Array<[string, string]>;
-          if (pairs.length > 0) {
-            sharedOverrides.push({ address: addr, stateDiff: pairs });
-          }
+        for (const entry of toLocalStateDiffAccountOverrides(validatedLocalExtra)) {
+          sharedOverrides.push({
+            address: entry.address,
+            stateDiff: entry.stateDiff as Array<[string, string]>,
+          });
         }
       }
       const candidateIndices = batchQueue.splice(0, batchQueue.length);
@@ -4537,7 +4564,7 @@ export class EthSimulateV1Simulator {
               returnData: itemOut.returnData,
               gasUsed: itemOut.gasUsed,
               targetBlock: targetBlockNum,
-              scriptHash: fastKeccak256Bytes(comp.scriptBytes),
+              scriptHash: this.#scriptHashFor(comp.scriptBytes),
               inputFundingMode: "native-prefix" as const,
               receipts: itemOut.receipts,
               ...(itemOut.ok || !itemOut.failure ? {} : { failure: itemOut.failure }),
@@ -4805,7 +4832,7 @@ export class EthSimulateV1Simulator {
                     returnData: itemOut.returnData,
                     gasUsed: itemOut.gasUsed,
                     targetBlock: templateSaved!.source.number + 1,
-                    scriptHash: fastKeccak256Bytes(comp.scriptBytes),
+                    scriptHash: this.#scriptHashFor(comp.scriptBytes),
                     inputFundingMode: "native-prefix" as const,
                     receipts: itemOut.receipts,
                     ...(itemOut.ok || !itemOut.failure ? {} : { failure: itemOut.failure }),
@@ -4895,7 +4922,7 @@ export class EthSimulateV1Simulator {
                     returnData: "0x",
                     gasUsed: 0n,
                     targetBlock: templateSaved!.source.number + 1,
-                    scriptHash: fastKeccak256Bytes(comp.scriptBytes),
+                    scriptHash: this.#scriptHashFor(comp.scriptBytes),
                     inputFundingMode: "native-prefix" as const,
                     receipts: [],
                     failure: { hop: -1, callTarget: ZERO_ADDRESS, reason: "prefix_call_reverted" },
@@ -4936,7 +4963,7 @@ export class EthSimulateV1Simulator {
                   returnData: out.returnData,
                   gasUsed: out.gasUsed,
                   targetBlock: templateSaved!.source.number + 1,
-                  scriptHash: fastKeccak256Bytes(comp.scriptBytes),
+                  scriptHash: this.#scriptHashFor(comp.scriptBytes),
                   inputFundingMode: "native-prefix" as const,
                   receipts: out.receipts,
                   ...(out.ok || !out.failure ? {} : { failure: out.failure }),
@@ -5054,7 +5081,7 @@ export class EthSimulateV1Simulator {
                   returnData: itemOut.returnData,
                   gasUsed: itemOut.gasUsed,
                   targetBlock: targetBlockNum,
-                  scriptHash: fastKeccak256Bytes(comp.scriptBytes),
+                  scriptHash: this.#scriptHashFor(comp.scriptBytes),
                   inputFundingMode: "native-prefix" as const,
                   receipts: itemOut.receipts,
                   ...(itemOut.ok || !itemOut.failure ? {} : { failure: itemOut.failure }),

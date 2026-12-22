@@ -46,7 +46,8 @@ import type { BackrunOverlayCycleCandidate, BackrunPostVictimEdgeQuote } from ".
 const WETH_LOWER = ADDR.WETH.toLowerCase();
 const ZERO_ADDR = "0x0000000000000000000000000000000000000000";
 const SLOT_ORDER_STEP = 268_435_456; // 2^28, matches Rust SLOT_ORDER_STEP
-const MAX_DYNAMIC_CLOSURE_HUBS = 48;
+const MAX_DYNAMIC_CLOSURE_HUBS = 64;
+const MAX_PRIORITY_CLOSURE_HUBS = MAX_DYNAMIC_CLOSURE_HUBS - 1;
 const AUTO_CORE_HUB_LIMIT = 16;
 
 export interface BackrunEdgeRecord {
@@ -448,8 +449,13 @@ export class BackrunOverlayGraph {
   private readonly coreKeptTokens = new Set<string>();
   private baseCoreInput: readonly TwoPoolCoreEdgeLike[] = [];
   private autoCoreHubTokens: readonly string[] = [];
+  // High-priority live overlay / State-Stream hub tokens (never evicted by zero-log call-target seeds).
+  private readonly priorityClosureHubTokens = new Set<string>();
   // Dynamic PropAMM / overlay hub tokens registered on the current block (never hardcoded).
   private readonly registeredClosureHubTokens = new Set<string>();
+  // Standby edge IDs explicitly excluded from auto-registering into `registeredClosureHubTokens`.
+  private readonly closureHubExcludedStandbyEdgeIds = new Set<string>();
+  private closureHubRegistryRevision = 0;
   private closureBaseRevision = 0;
   private closureBuiltRevision = -1;
   private closureBuiltAllowProtocolRepeats = true;
@@ -484,7 +490,7 @@ export class BackrunOverlayGraph {
   private defaultFundingTokens: readonly string[] = [WETH_LOWER];
   private cachedMappedClosureHubs?: {
     readonly rev: number;
-    readonly regCount: number;
+    readonly regRev: number;
     readonly fundingRef: readonly string[];
     readonly hubsRef: readonly string[];
     readonly addrs: ReadonlySet<string>;
@@ -549,6 +555,57 @@ export class BackrunOverlayGraph {
     );
   }
 
+  private touchPriorityClosureHubToken(rawAddr: string): boolean {
+    const addr = rawAddr.toLowerCase();
+    if (!/^0x[0-9a-f]{40}$/.test(addr) || addr === WETH_LOWER) return false;
+    if (this.priorityClosureHubTokens.has(addr)) {
+      if (this.priorityClosureHubTokens.size >= MAX_PRIORITY_CLOSURE_HUBS) {
+        this.priorityClosureHubTokens.delete(addr);
+        this.priorityClosureHubTokens.add(addr);
+      }
+      return false;
+    }
+    while (this.priorityClosureHubTokens.size >= MAX_PRIORITY_CLOSURE_HUBS) {
+      const oldest = this.priorityClosureHubTokens.values().next();
+      if (oldest.done) break;
+      this.priorityClosureHubTokens.delete(oldest.value);
+    }
+    this.priorityClosureHubTokens.add(addr);
+    return true;
+  }
+
+  /**
+   * Dynamically register high-priority live overlay hub token addresses (e.g. active State-Stream
+   * PropAMM endpoints) so static zero-log call-target seeds can never evict live stream tokens.
+   */
+  registerPriorityClosureHubTokens(tokens: Iterable<string>): number {
+    let added = 0;
+    for (const raw of tokens) {
+      if (typeof raw !== "string") continue;
+      if (this.touchPriorityClosureHubToken(raw)) {
+        added++;
+      }
+    }
+    if (added > 0) this.closureHubRegistryRevision++;
+    return added;
+  }
+
+  /**
+   * Dynamically register `tokenIn` / `tokenOut` endpoints of active live overlay conversion edges
+   * into the high-priority closure hub set ahead of background prewarm seeds.
+   */
+  registerPriorityClosureHubEdges(edgeIds: Iterable<string>): number {
+    let added = 0;
+    for (const eid of edgeIds) {
+      const edge = this.edgesById.get(eid);
+      if (!edge || !edge.conversion) continue;
+      if (this.touchPriorityClosureHubToken(edge.tokenIn)) added++;
+      if (this.touchPriorityClosureHubToken(edge.tokenOut)) added++;
+    }
+    if (added > 0) this.closureHubRegistryRevision++;
+    return added;
+  }
+
   /**
    * Dynamically register hub token addresses (e.g. PropAMM / overlay endpoints) into the
    * frozen base-graph closure hub set `H` for the current block.
@@ -564,6 +621,7 @@ export class BackrunOverlayGraph {
         added++;
       }
     }
+    if (added > 0) this.closureHubRegistryRevision++;
     return added;
   }
 
@@ -585,10 +643,11 @@ export class BackrunOverlayGraph {
         added++;
       }
     }
+    if (added > 0) this.closureHubRegistryRevision++;
     return added;
   }
 
-  /** Current dynamic closure hub token set `H` (registered PropAMM/overlay endpoints + Top-16 auto core hubs + core funding, capped at 64). */
+  /** Current dynamic closure hub token set `H` (priority live overlay endpoints + registered PropAMM endpoints + Top-16 auto core hubs + core funding, capped at 64). */
   getClosureHubTokens(): readonly string[] {
     const ordered: string[] = [];
     const seen = new Set<string>();
@@ -599,8 +658,9 @@ export class BackrunOverlayGraph {
       ordered.push(addr);
     };
     if (this.defaultFundingSet.has(WETH_LOWER)) add(WETH_LOWER);
-    // Prioritize active PropAMM/standby overlay endpoints and Top-16 2-Pool-Core hubs FIRST so
-    // 200+ long-tail flash tokens in `defaultFundingTokens` can NEVER starve active overlay hubs.
+    // Prioritize active live State-Stream overlay endpoints FIRST, then bounded PropAMM seeds & Top-16 2-Pool-Core hubs
+    // so neither 400+ static zero-log call-targets nor 200+ long-tail flash tokens can starve active overlay hubs.
+    for (const t of this.priorityClosureHubTokens) add(t);
     for (const t of this.registeredClosureHubTokens) add(t);
     for (const t of this.autoCoreHubTokens) add(t);
     for (const t of this.liquidityHubs) {
@@ -638,6 +698,7 @@ export class BackrunOverlayGraph {
     if (extraTokens) {
       for (const t of extraTokens) addAddr(t);
     }
+    for (const t of this.priorityClosureHubTokens) addAddr(t);
     for (const t of this.registeredClosureHubTokens) addAddr(t);
     for (const t of this.autoCoreHubTokens) addAddr(t);
     for (const t of this.liquidityHubs) {
@@ -661,7 +722,7 @@ export class BackrunOverlayGraph {
     if (
       cached &&
       cached.rev === this.closureBaseRevision &&
-      cached.regCount === this.registeredClosureHubTokens.size &&
+      cached.regRev === this.closureHubRegistryRevision &&
       cached.fundingRef === this.defaultFundingTokens &&
       cached.hubsRef === this.liquidityHubs
     ) {
@@ -674,7 +735,7 @@ export class BackrunOverlayGraph {
     }
     this.cachedMappedClosureHubs = {
       rev: this.closureBaseRevision,
-      regCount: this.registeredClosureHubTokens.size,
+      regRev: this.closureHubRegistryRevision,
       fundingRef: this.defaultFundingTokens,
       hubsRef: this.liquidityHubs,
       addrs: mapped,
@@ -1356,9 +1417,14 @@ export class BackrunOverlayGraph {
       const e = this.edgesById.get(eid);
       if (!e || !e.conversion || !this.isNativeRoutableEdge(eid)) {
         this.standbyEdgeIds.delete(eid);
-      } else {
+        this.closureHubExcludedStandbyEdgeIds.delete(eid);
+      } else if (!this.closureHubExcludedStandbyEdgeIds.has(eid)) {
+        const prevSize = this.registeredClosureHubTokens.size;
         this.registeredClosureHubTokens.add(e.tokenIn);
         this.registeredClosureHubTokens.add(e.tokenOut);
+        if (this.registeredClosureHubTokens.size !== prevSize) {
+          this.closureHubRegistryRevision++;
+        }
       }
     }
     this.graphEdges = edges;
@@ -1665,8 +1731,9 @@ export class BackrunOverlayGraph {
     const degree = new Map<string, number>();
     for (const [t, out] of this.outgoingEdgesByToken) degree.set(t, out.length);
     for (const [t, inc] of this.incomingEdgesByToken) degree.set(t, (degree.get(t) ?? 0) + inc.length);
-    const hubs = [...degree].sort((a, b) => b[1] - a[1]).slice(0, Math.max(0, maxTokens)).map(([t]) => t);
-    this.liquidityHubs = hubs;
+    const sortedByDegree = [...degree].sort((a, b) => b[1] - a[1]);
+    this.liquidityHubs = sortedByDegree.slice(0, Math.max(8, Math.max(0, maxTokens))).map(([t]) => t);
+    const hubs = sortedByDegree.slice(0, Math.max(0, maxTokens)).map(([t]) => t);
     let warmed = 0;
     this.prewarmInProgress = true;
     try {
@@ -1743,32 +1810,60 @@ export class BackrunOverlayGraph {
    * conversion edges (e.g. same-block oracle PropAMM pools) so lock-free `enumerateWithPostVictimOverlay`
    * can wake them up (`has_value = 1`) without rebuilding the base graph or touching base DFS offers.
    */
-  ensureStandbySlots(edgeIds: readonly string[]): number {
+  ensureStandbySlots(
+    edgeIds: readonly string[],
+    options?: { readonly registerClosureHubs?: boolean; readonly priorityClosureHubs?: boolean },
+  ): number {
+    const registerHubs = options?.registerClosureHubs !== false;
+    const priorityHubs = options?.priorityClosureHubs === true;
     for (const eid of edgeIds) {
       if (!this.publicQuotes.has(eid) && this.edgesById.get(eid)?.conversion) {
         this.requestedStandbyEdgeIds.add(eid);
+        if (priorityHubs || registerHubs) {
+          this.closureHubExcludedStandbyEdgeIds.delete(eid);
+        } else {
+          this.closureHubExcludedStandbyEdgeIds.add(eid);
+        }
       }
     }
-    return this.updateStandbySlots(edgeIds, []);
+    return this.updateStandbySlots(edgeIds, [], { registerHubs, priorityHubs });
   }
 
-  private updateStandbySlots(edgeIds: readonly string[], retired: readonly number[]): number {
+  private updateStandbySlots(
+    edgeIds: readonly string[],
+    retired: readonly number[],
+    hubOpts?: { readonly registerHubs?: boolean; readonly priorityHubs?: boolean },
+  ): number {
     if (!this.session || (!edgeIds.length && !retired.length)) return 0;
+    const registerHubs = hubOpts?.registerHubs !== false;
+    const priorityHubs = hubOpts?.priorityHubs === true;
     const toAllocate: string[] = [];
     const seen = new Set<string>();
+    let hubRegistryMutated = false;
     for (const edgeId of edgeIds) {
       if (seen.has(edgeId)) continue;
       seen.add(edgeId);
       const edge = this.edgesById.get(edgeId);
       if (!edge || !edge.conversion || !this.isNativeRoutableEdge(edgeId)) continue;
       this.standbyEdgeIds.add(edgeId);
-      // Dynamically register all PropAMM / overlay edge endpoints into the closure hub set `H`.
-      this.registeredClosureHubTokens.add(edge.tokenIn);
-      this.registeredClosureHubTokens.add(edge.tokenOut);
+      if (priorityHubs) {
+        if (this.touchPriorityClosureHubToken(edge.tokenIn)) hubRegistryMutated = true;
+        if (this.touchPriorityClosureHubToken(edge.tokenOut)) hubRegistryMutated = true;
+      } else if (registerHubs) {
+        if (!this.registeredClosureHubTokens.has(edge.tokenIn)) {
+          this.registeredClosureHubTokens.add(edge.tokenIn);
+          hubRegistryMutated = true;
+        }
+        if (!this.registeredClosureHubTokens.has(edge.tokenOut)) {
+          this.registeredClosureHubTokens.add(edge.tokenOut);
+          hubRegistryMutated = true;
+        }
+      }
       if (!this.slotByEdgeId.has(edgeId)) {
         toAllocate.push(edgeId);
       }
     }
+    if (hubRegistryMutated) this.closureHubRegistryRevision++;
     if (!toAllocate.length && !retired.length) return 0;
 
     const prevTokenCount = this.tokenNames.length;

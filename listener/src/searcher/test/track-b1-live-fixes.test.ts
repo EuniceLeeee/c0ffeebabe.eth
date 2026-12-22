@@ -11,6 +11,8 @@ import type { EffectiveMidRow } from "../blockscan-effective-mid.js";
 import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
 import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
 import { BackrunOverlayGraph } from "../backrun/backrun-overlay-graph.js";
+import { isStandaloneStateStreamTrigger } from "../runtime/backrun-victim-runtime.js";
+import { buildStrategyLiveBackrunEnv } from "../../../../scripts/orderflow-source-catalog.mjs";
 import type { TokenEdge } from "../planner/token-graph.js";
 import { EthSimulateV1Simulator, type StartupPrefixInput } from "../simulator/eth-simulate-v1.js";
 import {
@@ -18,6 +20,12 @@ import {
   type LocalR2BaseAccount,
   type LocalR2StorageEntry,
 } from "../simulator/r2-local.js";
+import {
+  computeStateDiffDigest,
+  sanitizeExternalStateOverrides,
+  toLocalStateDiffAccountOverrides,
+  validateSanitizedStateDiffOverrides,
+} from "../simulator/state-diff-override.js";
 import { deriveEdgeTaxonomy } from "../strategy-taxonomy.js";
 
 const E18 = 10n ** 18n;
@@ -1066,4 +1074,145 @@ test("Track B1 Live Fix 6: 26-CU bulk eth_call storage prewarmer matches canonic
   assert.equal(BigInt(execRes.outcomes[0]!.calls[0]!.returnData), 333n);
   assert.equal(execRes.outcomes[1]!.ok, true);
   assert.equal(BigInt(execRes.outcomes[1]!.calls[0]!.returnData), 444n);
+});
+
+test("Track B1 Live Fix 6: 120+ zero-log call-target standby tokens never starve 43 live State-Stream priority closure hubs (including across graph rebuild & endpointHubCap=0)", async () => {
+  const specs: TestEdgeSpec[] = [];
+  const callTargetStandbyIds: string[] = [];
+  // 130 non-stream zero-log call-target tokens (each with 1 base pool + 1 dormant standby pool)
+  for (let i = 1; i <= 130; i++) {
+    const ctTok = addrN(0xd1_000 + i);
+    const pBase = addrN(0xd2_000 + i * 2);
+    const pZeroLog = addrN(0xd2_000 + i * 2 + 1);
+    const sbId = `zerolog-${i}:tok->weth`;
+    callTargetStandbyIds.push(sbId);
+    specs.push(
+      { edgeId: `ctbase-${i}:weth->tok`, poolAddress: pBase, tokenIn: WETH, tokenOut: ctTok, quote: { amountIn: E18, amountOut: E18 } },
+      { edgeId: `ctbase-${i}:tok->weth`, poolAddress: pBase, tokenIn: ctTok, tokenOut: WETH, quote: { amountIn: E18, amountOut: (E18 * 99n) / 100n } },
+      { edgeId: sbId, poolAddress: pZeroLog, tokenIn: ctTok, tokenOut: WETH },
+    );
+  }
+
+  // 43 real live State-Stream PropAMM maker tokens (matching mainnet 43-token footprint)
+  const streamTokens: string[] = [];
+  const streamStandbyIds: string[] = [];
+  for (let i = 1; i <= 43; i++) {
+    const stTok = addrN(0xe1_000 + i);
+    streamTokens.push(stTok);
+    const pBase = addrN(0xe2_000 + i * 2);
+    const pStream = addrN(0xe2_000 + i * 2 + 1);
+    const sbId = `stream-${i}:tok->weth`;
+    streamStandbyIds.push(sbId);
+    specs.push(
+      { edgeId: `stbase-${i}:weth->tok`, poolAddress: pBase, tokenIn: WETH, tokenOut: stTok, quote: { amountIn: E18, amountOut: E18 } },
+      { edgeId: `stbase-${i}:tok->weth`, poolAddress: pBase, tokenIn: stTok, tokenOut: WETH, quote: { amountIn: E18, amountOut: (E18 * 99n) / 100n } },
+      { edgeId: sbId, poolAddress: pStream, tokenIn: stTok, tokenOut: WETH },
+    );
+  }
+
+  const graph = new BackrunOverlayGraph();
+  graph.applyPricing(makePricingPublication(specs, 26_683_700));
+  graph.setDefaultFundingTokens([WETH]);
+
+  // Simulate `applyPricingSnapshot`: bulk-allocate all 130+43 standby slots with `registerClosureHubs: false`
+  // while registering 64 bounded prewarm seeds from the non-stream call-targets first.
+  graph.registerClosureHubEdges(callTargetStandbyIds.slice(0, 64));
+  assert.equal(
+    graph.ensureStandbySlots([...callTargetStandbyIds, ...streamStandbyIds], { registerClosureHubs: false }),
+    callTargetStandbyIds.length + streamStandbyIds.length,
+  );
+
+  // `isStandaloneStateStreamTrigger` MUST match the canonical `SEARCHER_BACKRUN_TRIGGER="builder-state-stream"`
+  // emitted by `buildStrategyLiveBackrunEnv("state-stream", ...)` while rejecting mixed/off triggers.
+  const ssEnv = buildStrategyLiveBackrunEnv("state-stream", "/tmp/track-b1-ss");
+  assert.equal(ssEnv.SEARCHER_BACKRUN_TRIGGER, "builder-state-stream");
+  assert.equal(isStandaloneStateStreamTrigger(ssEnv.SEARCHER_BACKRUN_TRIGGER), true);
+  const mixedEnv = buildStrategyLiveBackrunEnv("backrun", "/tmp/track-b1-br");
+  assert.equal(isStandaloneStateStreamTrigger(mixedEnv.SEARCHER_BACKRUN_TRIGGER), false);
+  assert.equal(isStandaloneStateStreamTrigger("off"), false);
+  assert.equal(isStandaloneStateStreamTrigger(""), false);
+
+  // `prewarmEndpointSignals(0)` (standalone State-Stream mode) must warm 0 endpoint pairs in ~0ms
+  // while still populating `publicPairHubs` (`>= 8`).
+  const warmed = await graph.prewarmEndpointSignals(0);
+  assert.equal(warmed, 0);
+  assert.ok(graph.publicPairHubs.length >= 8);
+
+  // Live State-Stream frame arrives touching all 43 stream edges -> promote to priority hubs!
+  graph.ensureStandbySlots(streamStandbyIds, { priorityClosureHubs: true });
+  const hubs = graph.getClosureHubTokens();
+  assert.ok(hubs.length <= 64);
+  for (const stTok of streamTokens) {
+    assert.ok(hubs.includes(stTok), `live State-Stream token ${stTok} must be in priority closure hubs`);
+  }
+
+  const activeQuotes = streamStandbyIds.map((edgeId, idx) => ({
+    edgeId,
+    amountIn: E18,
+    amountOut: idx === 42 ? (E18 * 104n) / 100n : (E18 * 99n) / 100n,
+  }));
+  const res1 = await graph.enumerateWithPostVictimOverlayAsync(activeQuotes, {
+    fundingTokens: [WETH],
+    maxHops: 4,
+    minSpreadBps: 10,
+  });
+  assert.equal(res1.usedFrozenClosure, true, "all 43 live State-Stream tokens must hit Frozen Closure");
+  assert.ok(res1.candidates.some((c) => c.edgeIds.includes(streamStandbyIds[42]!)));
+
+  // Trigger a full graph rebuild (new `edges` array instance) and verify non-stream standby edges
+  // STILL do not pollute `registeredClosureHubTokens` or evict the 43 priority stream tokens!
+  const rebuildRes = graph.applyPricing(makePricingPublication(specs, 26_683_701));
+  assert.equal(rebuildRes.mode, "rebuild");
+  graph.registerPriorityClosureHubTokens(streamTokens);
+  graph.registerClosureHubEdges(callTargetStandbyIds.slice(0, 64));
+  graph.ensureStandbySlots([...callTargetStandbyIds, ...streamStandbyIds], { registerClosureHubs: false });
+
+  const res2 = await graph.enumerateWithPostVictimOverlayAsync(activeQuotes, {
+    fundingTokens: [WETH],
+    maxHops: 4,
+    minSpreadBps: 10,
+  });
+  assert.equal(res2.usedFrozenClosure, true, "Frozen Closure must remain 100% eligible after rebuild");
+  assert.ok(res2.candidates.some((c) => c.edgeIds.includes(streamStandbyIds[42]!)));
+});
+
+test("Track B1 Live Fix 7: trusted frozen SanitizedStateDiffOverrides fast-paths validation/digest/pairs while enforcing protected collisions and never caching mutated plain objects", () => {
+  const makerA = addrN(0xf101);
+  const makerB = addrN(0xf102);
+  const recorder = addrN(0xf999);
+  const sanitized = sanitizeExternalStateOverrides({
+    [makerA]: { stateDiff: { "0x1": "0x2a", [word32(2n)]: word32(99n) } },
+    [makerB]: { stateDiff: { [word32(7n)]: "0xff" } },
+  });
+  assert.equal(sanitized.addressCount, 2);
+  assert.equal(sanitized.slotCount, 3);
+
+  // Fast-path validation returns exact frozen reference when no protected address collides
+  const validated = validateSanitizedStateDiffOverrides(sanitized.stateDiff, [recorder]);
+  assert.equal(validated, sanitized.stateDiff);
+
+  // Protected collision (e.g. R2 recorder address) MUST still throw fail-closed!
+  assert.throws(
+    () => validateSanitizedStateDiffOverrides(sanitized.stateDiff, [makerB]),
+    /protected stateDiff collision/,
+  );
+
+  // Digest and flattened local overrides are deterministic and reusable
+  const d1 = computeStateDiffDigest(sanitized.stateDiff);
+  const d2 = computeStateDiffDigest(sanitized.stateDiff);
+  assert.equal(d1, d2);
+  assert.notEqual(d1, "none");
+  const pairs1 = toLocalStateDiffAccountOverrides(sanitized.stateDiff);
+  const pairs2 = toLocalStateDiffAccountOverrides(sanitized.stateDiff);
+  assert.equal(pairs1, pairs2);
+  assert.equal(pairs1.length, 2);
+
+  // Unfrozen plain object mutated in place by unit tests MUST never return stale cached digest
+  const mutablePlain: Record<string, Record<string, string>> = {
+    [makerA]: { [word32(1n)]: word32(10n) },
+  };
+  const plainDig1 = computeStateDiffDigest(mutablePlain);
+  mutablePlain[makerA]![word32(1n)] = word32(20n);
+  const plainDig2 = computeStateDiffDigest(mutablePlain);
+  assert.notEqual(plainDig1, plainDig2);
 });

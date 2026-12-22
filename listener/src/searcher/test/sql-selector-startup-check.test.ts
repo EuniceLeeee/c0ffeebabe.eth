@@ -69,7 +69,7 @@ test("assertSqlSourcePricePublication requires a complete producer-owned usable 
   const market = markets.get(key);
   assert(market && market.variants.size > 0);
   const variantId = [...market.variants.keys()][0]!;
-  const edge: TokenEdge = {
+  const edge: TokenEdge = Object.freeze({
     instanceKey: key,
     canonicalEdgeId: key as TokenEdge["canonicalEdgeId"],
     adapterId: "fixture",
@@ -80,13 +80,14 @@ test("assertSqlSourcePricePublication requires a complete producer-owned usable 
     edgeKind: "swap",
     leavesStandingPosition: false,
     executionVerification: "startup-simulation",
-  };
+  });
+  const frozenEdges = Object.freeze([edge]);
   const effective = await buildEffectiveMids({
     pricing: {
       sourceBlock: src.number,
       sourceBlockHash: src.hash,
       generation: src.generation,
-      graph: { edges: [edge] },
+      graph: { edges: frozenEdges },
       coverage: { resolvedEdgeKeys: [key] },
       mids: new Map(),
       pricingStateKeyByEdgeKey: new Map([[key, "pool"]]),
@@ -141,4 +142,55 @@ test("assertSqlSourcePricePublication requires a complete producer-owned usable 
   const lineage = structuredClone(exportEffectiveMidReplayState(effective));
   restoreEffectiveMidReplayState(disk, lineage, [edge], a);
   assert.throws(() => assertSqlSourcePricePublication(disk, [edge]), /complete producer-owned|no usable funded simulation prices/);
+
+  // Forward `poolPlan` catchup onto an untouched/empty block (`shouldRefresh: () => false`):
+  // `effectiveMids.rows` resets the clean untouched edge to `"missing-valuation"` while preserving
+  // producer-owned `historical-ranking-only` carry in `rankingState`. Cold-start mode MUST reject,
+  // whereas authenticated continuation catchup (`allowRestoredSearchableCarry: true`) MUST succeed
+  // with `{ usable: 1, currentUsable: 0 }` and still fail closed on unverified disk clones.
+  const srcNext = { number: src.number + 1, generation: src.generation + 1, hash: sha("9") };
+  const emptyCatchupEffective = await buildEffectiveMids({
+    pricing: {
+      sourceBlock: srcNext.number,
+      sourceBlockHash: srcNext.hash,
+      generation: srcNext.generation,
+      graph: { edges: frozenEdges },
+      coverage: { resolvedEdgeKeys: [key] },
+      mids: new Map(),
+      pricingStateKeyByEdgeKey: new Map([[key, "pool"]]),
+    },
+    previous: effective,
+    touchedStateKeys: new Set<string>(),
+    poolPriceRefreshPlan: {
+      shouldRefresh: () => false,
+    },
+    weth: a,
+    fixedWethInput: 100n,
+    maxInputPathHops: 4,
+    gasCostWei: null,
+    enumerationSpreadBps: 0,
+    control: {},
+    concurrency: 1,
+    quote: async () => {
+      throw new Error("untouched pool must not be re-quoted on empty catchup block");
+    },
+  });
+  assert.equal(emptyCatchupEffective.rows.get(key)?.status, "missing-valuation");
+  assert.throws(
+    () => assertSqlSourcePricePublication(emptyCatchupEffective, frozenEdges),
+    /no usable funded simulation prices/,
+  );
+  assert.deepEqual(
+    assertSqlSourcePricePublication(emptyCatchupEffective, frozenEdges, {
+      allowRestoredSearchableCarry: true,
+    }),
+    { usable: 1, currentUsable: 0 },
+  );
+  assert.throws(
+    () =>
+      assertSqlSourcePricePublication(disk, frozenEdges, {
+        allowRestoredSearchableCarry: true,
+      }),
+    /complete producer-owned|no usable funded simulation prices/,
+  );
 });

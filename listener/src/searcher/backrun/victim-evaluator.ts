@@ -1929,7 +1929,10 @@ export class VictimOverlayEvaluator {
         ...allDedupCandidates.filter((eid) => !postVictimQuotes.some((q) => q.edgeId === eid)),
       ]);
       if (ensureStandbyBeforeEnumerate && postVictimQuotes.length > 0) {
-        this.opts.graph.ensureStandbySlots(postVictimQuotes.map((q) => q.edgeId));
+        this.opts.graph.ensureStandbySlots(
+          postVictimQuotes.map((q) => q.edgeId),
+          { priorityClosureHubs: ctx.victimSource === "builder-state-stream" },
+        );
       }
 
       const fundingTokens =

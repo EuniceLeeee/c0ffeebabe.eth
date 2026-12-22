@@ -3627,11 +3627,24 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     const { number, hash, generation } = effective.source;
     const sourceKey = number + ":" + hash + ":" + generation;
     try {
-      const { usable } = assertSqlSourcePricePublication(effective, edges);
+      const allowRestoredCarry = restoredContinuation && restoredVerifiedQuotedCount > 0;
+      const pub = assertSqlSourcePricePublication(
+        effective,
+        edges,
+        allowRestoredCarry ? { allowRestoredSearchableCarry: true } : undefined,
+      );
+      const { usable } = pub;
       if (lastSampleReportSource !== sourceKey) {
         console.log(
           "[searcher/sql-price-publication] " +
-            JSON.stringify({ sourceBlock: number, usable, complete: true }),
+            JSON.stringify({
+              sourceBlock: number,
+              usable,
+              ...(pub.currentUsable !== undefined
+                ? { currentUsable: pub.currentUsable, restored: true }
+                : {}),
+              complete: true,
+            }),
         );
       }
       sampleChecked.add(effective);

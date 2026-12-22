@@ -13,6 +13,17 @@ const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const HEX_WORD_RE = /^0x[0-9a-fA-F]{1,64}$/;
 const WETH_LOWER = ADDR.WETH.toLowerCase();
 
+// Deeply frozen `SanitizedStateDiffOverrides` instances constructed by `sanitizeExternalStateOverrides`
+// or `validateSanitizedStateDiffOverrides` are strictly immutable (both outer map and every inner slot map
+// are `Object.freeze`d). Memoize their digest & pre-flattened `[slot, val]` pairs in WeakMaps so hot 100ms
+// State-Stream R2 + R3a frames avoid re-validating, re-cloning, and re-hashing 170+ slots 3x per frame.
+const trustedFrozenStateDiffs = new WeakSet<SanitizedStateDiffOverrides>();
+const cachedTrustedDigest = new WeakMap<SanitizedStateDiffOverrides, string>();
+const cachedTrustedPairs = new WeakMap<
+  SanitizedStateDiffOverrides,
+  ReadonlyArray<{ readonly address: string; readonly stateDiff: ReadonlyArray<readonly [string, string]> }>
+>();
+
 /** Normalizes 1..64 hex-digit quantities (including stripped leading zeros) into canonical 64-hex `bytes32`. */
 export function normalizeStateDiffWord(raw: unknown): string | null {
   if (typeof raw !== "string" || !HEX_WORD_RE.test(raw)) return null;
@@ -145,8 +156,10 @@ export function sanitizeExternalStateOverrides(
     out[addr] = Object.freeze(frozenSlots);
   }
 
+  const frozenOut = Object.freeze(out);
+  trustedFrozenStateDiffs.add(frozenOut);
   return {
-    stateDiff: Object.freeze(out),
+    stateDiff: frozenOut,
     addressCount: Object.keys(out).length,
     slotCount,
     droppedAccounts,
@@ -168,6 +181,17 @@ export function validateSanitizedStateDiffOverrides(
     throw new Error("invalid final simulation stateDiff overrides");
   }
   const protectedSet = buildProtectedAddressSet(protectedAddresses);
+  if (trustedFrozenStateDiffs.has(raw as SanitizedStateDiffOverrides)) {
+    const trusted = raw as SanitizedStateDiffOverrides;
+    const keys = Object.keys(trusted);
+    if (keys.length === 0) return undefined;
+    for (let i = 0; i < keys.length; i++) {
+      if (protectedSet.has(keys[i]!)) {
+        throw new Error("invalid final simulation protected stateDiff collision");
+      }
+    }
+    return trusted;
+  }
   const entries = Object.entries(raw as Record<string, unknown>);
   if (entries.length === 0) return undefined;
 
@@ -214,12 +238,41 @@ export function validateSanitizedStateDiffOverrides(
   for (const addr of sortedAddrs) {
     canonicalOut[addr] = out[addr]!;
   }
-  return Object.freeze(canonicalOut);
+  const frozenCanonical = Object.freeze(canonicalOut);
+  trustedFrozenStateDiffs.add(frozenCanonical);
+  return frozenCanonical;
+}
+
+/** Pre-flattened immutable `{ address, stateDiff: [slot, val][] }` list for hot in-process REVM calls. */
+export function toLocalStateDiffAccountOverrides(
+  stateDiff: SanitizedStateDiffOverrides | undefined,
+): ReadonlyArray<{ readonly address: string; readonly stateDiff: ReadonlyArray<readonly [string, string]> }> {
+  if (!stateDiff) return [];
+  if (trustedFrozenStateDiffs.has(stateDiff)) {
+    const hit = cachedTrustedPairs.get(stateDiff);
+    if (hit !== undefined) return hit;
+  }
+  const built: Array<{ readonly address: string; readonly stateDiff: ReadonlyArray<readonly [string, string]> }> = [];
+  for (const [addr, slotMap] of Object.entries(stateDiff)) {
+    const pairs = Object.entries(slotMap) as Array<[string, string]>;
+    if (pairs.length > 0) {
+      built.push(Object.freeze({ address: addr, stateDiff: Object.freeze(pairs) }));
+    }
+  }
+  const frozenBuilt = Object.freeze(built);
+  if (trustedFrozenStateDiffs.has(stateDiff)) {
+    cachedTrustedPairs.set(stateDiff, frozenBuilt);
+  }
+  return frozenBuilt;
 }
 
 /** Deterministic digest for batch coalescing keys (`groupKey`, `cachedStartupTemplate.key`). */
 export function computeStateDiffDigest(stateDiff: SanitizedStateDiffOverrides | undefined): string {
   if (!isNonEmptyStateDiffOverrides(stateDiff)) return "none";
+  if (trustedFrozenStateDiffs.has(stateDiff)) {
+    const cached = cachedTrustedDigest.get(stateDiff);
+    if (cached !== undefined) return cached;
+  }
   const addrs = Object.keys(stateDiff).sort();
   const canonical: Record<string, Record<string, string>> = {};
   for (const addr of addrs) {
@@ -233,8 +286,11 @@ export function computeStateDiffDigest(stateDiff: SanitizedStateDiffOverrides | 
     }
     canonical[addr.toLowerCase()] = sortedSlots;
   }
-  if (Object.keys(canonical).length === 0) return "none";
-  return fastKeccak256Utf8(JSON.stringify(canonical));
+  const digest = Object.keys(canonical).length === 0 ? "none" : fastKeccak256Utf8(JSON.stringify(canonical));
+  if (trustedFrozenStateDiffs.has(stateDiff)) {
+    cachedTrustedDigest.set(stateDiff, digest);
+  }
+  return digest;
 }
 
 /**

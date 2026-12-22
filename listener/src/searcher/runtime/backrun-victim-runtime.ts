@@ -1016,6 +1016,14 @@ export function selectBoundedPropAmmPrewarmSeeds(
   return seeds;
 }
 
+export function isStandaloneStateStreamTrigger(rawTriggerEnv: string | undefined): boolean {
+  const tokens = (rawTriggerEnv ?? "")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  return tokens.length > 0 && tokens.every((t) => t === "builder-state-stream" || t === "state-stream");
+}
+
 export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOptions): Promise<BackrunVictimRuntime> {
   const { runtime } = options;
   const log = options.log ?? ((line: string) => console.log(`[searcher/backrun] ${line}`));
@@ -1293,6 +1301,26 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       );
     });
   };
+  const stateStreamOnlyTrigger = isStandaloneStateStreamTrigger(process.env.SEARCHER_BACKRUN_TRIGGER);
+  const MAX_OBSERVED_STREAM_HUB_TOKENS = 63;
+  const observedStateStreamHubTokens = new Set<string>();
+  const touchObservedStreamToken = (tok: string): void => {
+    if (tok === ADDR.WETH.toLowerCase()) return;
+    if (observedStateStreamHubTokens.has(tok)) {
+      if (observedStateStreamHubTokens.size >= MAX_OBSERVED_STREAM_HUB_TOKENS) {
+        observedStateStreamHubTokens.delete(tok);
+        observedStateStreamHubTokens.add(tok);
+      }
+      return;
+    }
+    while (observedStateStreamHubTokens.size >= MAX_OBSERVED_STREAM_HUB_TOKENS) {
+      const oldest = observedStateStreamHubTokens.values().next();
+      if (oldest.done) break;
+      observedStateStreamHubTokens.delete(oldest.value);
+    }
+    observedStateStreamHubTokens.add(tok);
+  };
+
   const schedulePrewarm = (): void => {
     // Launch closure build + local R2/R3a base-block prewarm IMMEDIATELY at block start without
     // stalling 600ms+ behind Joint-DFS endpoint signal prewarming!
@@ -1302,9 +1330,14 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       return;
     }
     const prewarmStartedAt = performance.now();
-    // When native Frozen Closure is active, State-Stream uses closure (0 endpoint signal pairs);
-    // keep lightweight 4-token background endpoint warm only for rare non-hub mempool victims.
-    const endpointHubCap = graph.supportsNativeFrozenClosure ? 4 : 8;
+    // When native Frozen Closure is active in standalone State-Stream mode, 100% of frames route
+    // through Frozen Closure (0 Joint-DFS endpoint signal pairs needed — saves ~1,078ms/block of
+    // Node.js main-thread offer-pair scanning while still refreshing `liquidityHubs`).
+    const endpointHubCap = graph.supportsNativeFrozenClosure
+      ? stateStreamOnlyTrigger
+        ? 0
+        : 2
+      : 8;
     prewarmInFlight = graph.prewarmEndpointSignals(endpointHubCap)
       .then((warmed) => {
         if (warmed > 0) log(`endpoint prewarm block=${graph.currentSourceBlock} tokens=${warmed} ms=${(performance.now() - prewarmStartedAt).toFixed(1)}`);
@@ -1396,9 +1429,16 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     const projectionMs = performance.now() - started;
     if (result.mode === "initial" || result.mode === "rebuild") {
       tokenEdgeById = new Map(graph.tokenEdgeIndex());
+      if (observedStateStreamHubTokens.size > 0) {
+        graph.registerPriorityClosureHubTokens(observedStateStreamHubTokens);
+      }
+      if (propAmmPrewarmSeedIds.size > 0) {
+        graph.registerClosureHubEdges(propAmmPrewarmSeedIds);
+      }
       if (allKnownPropAmmEdgeIds.length > 0) {
-        graph.registerClosureHubEdges(allKnownPropAmmEdgeIds);
-        graph.ensureStandbySlots(allKnownPropAmmEdgeIds);
+        // Allocate dormant Rust slots for all 400+ zero-log call-targets without polluting
+        // the bounded closure hub set `H` with 120+ non-stream long-tail tokens.
+        graph.ensureStandbySlots(allKnownPropAmmEdgeIds, { registerClosureHubs: false });
       }
       compiler.clearCaches();
     }
@@ -1834,6 +1874,29 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
           targetBlock,
           timingsMs: { total: performance.now() - startedAt, round1: 0 },
         };
+      }
+
+      // Promote all actively observed live State-Stream PropAMM endpoints into `priorityClosureHubTokens`
+      // so Frozen Closure hits on 100% of live State-Stream frames (~43 real maker tokens < 64 hub cap).
+      const recordLiveStreamEdges = (edgeIds: Iterable<string>): void => {
+        for (const eid of edgeIds) {
+          const e = graph.getEdge(eid);
+          if (!e || !e.conversion) continue;
+          touchObservedStreamToken(e.tokenIn);
+          touchObservedStreamToken(e.tokenOut);
+        }
+      };
+      recordLiveStreamEdges(prepared.dirtyPricedEdgeIds);
+      recordLiveStreamEdges(prepared.dirtyStateDiffEdgeIds);
+      for (const q of prepared.preCachedQuotes) {
+        const e = graph.getEdge(q.edgeId);
+        if (e && e.conversion) {
+          touchObservedStreamToken(e.tokenIn);
+          touchObservedStreamToken(e.tokenOut);
+        }
+      }
+      if (observedStateStreamHubTokens.size > 0) {
+        graph.registerPriorityClosureHubTokens(observedStateStreamHubTokens);
       }
 
       const currentActiveEdgeIdsKey = prepared.preCachedQuotes
