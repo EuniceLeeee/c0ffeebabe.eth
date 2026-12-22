@@ -29,7 +29,6 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -517,9 +516,10 @@ export function verifyLauncherCheck({
 }
 
 /**
- * Stages an isolated read-only shadow copy of the continuation directory into tmpContDir:
- * - In freshPrices mode: copies only current.bin (747 bytes) so archival (new-logical-round) is factually tested.
- * - In resume mode: copies current.bin and read-only symlinks only the referenced immutable baseline/delta files.
+ * Stages an isolated shadow copy of the continuation directory into tmpContDir:
+ * - In freshPrices mode: copies only current.bin (mode 0600) so archival (new-logical-round) is factually tested.
+ * - In resume mode: copies current.bin and the active baseline + v2 delta chain (pointer.head -> previous -> ...)
+ *   as regular private files (mode 0600, nlink === 1, non-symlink) to satisfy blockscan-live-continuation privatePath().
  */
 export function hasArchivableContinuationCheckpoint(sourceContDir) {
   const srcCurrent = join(sourceContDir, 'current.bin');
@@ -541,34 +541,62 @@ export function hasArchivableContinuationCheckpoint(sourceContDir) {
 
 export function stageIsolatedContinuationDir(sourceContDir, tmpContDir, { freshPrices }) {
   mkdirSync(tmpContDir, { mode: 0o700, recursive: true });
+  chmodSync(tmpContDir, 0o700);
   const srcCurrent = join(sourceContDir, 'current.bin');
   if (!existsSync(srcCurrent)) {
     return { copiedCurrent: false, linkedFiles: 0 };
   }
-  copyFileSync(srcCurrent, join(tmpContDir, 'current.bin'));
+  const dstCurrent = join(tmpContDir, 'current.bin');
+  copyFileSync(srcCurrent, dstCurrent);
+  chmodSync(dstCurrent, 0o600);
   if (freshPrices) {
     return { copiedCurrent: true, linkedFiles: 0 };
   }
   let linkedFiles = 0;
-  try {
-    const raw = readFileSync(srcCurrent);
+  const decodeContinuationFile = (filePath) => {
+    const raw = readFileSync(filePath);
     const payload = raw.length > 65 && raw[64] === 10 ? raw.subarray(65) : raw;
-    const envelope = deserialize(payload);
+    return deserialize(payload);
+  };
+  try {
+    const envelope = decodeContinuationFile(srcCurrent);
     const ptr = envelope?.pointer;
-    const toLink = new Set();
-    if (typeof ptr?.baseline?.file === 'string') toLink.add(ptr.baseline.file);
-    if (typeof ptr?.baseline?.historical?.file === 'string') toLink.add(ptr.baseline.historical.file);
-    if (Array.isArray(ptr?.deltas)) {
-      for (const d of ptr.deltas) {
-        if (typeof d?.file === 'string') toLink.add(d.file);
+    const toCopy = new Set();
+    if (typeof ptr?.baseline?.file === 'string') toCopy.add(ptr.baseline.file);
+    if (typeof ptr?.baseline?.historical?.file === 'string') toCopy.add(ptr.baseline.historical.file);
+    // v2 linked delta chain: ptr.head -> rec.previous -> ... -> sequence 1 (previous: null)
+    const visitedDeltas = new Set();
+    let deltaRef = ptr?.head;
+    while (
+      deltaRef &&
+      typeof deltaRef.file === 'string' &&
+      /^[a-zA-Z0-9.-]+$/.test(deltaRef.file) &&
+      !visitedDeltas.has(deltaRef.file)
+    ) {
+      visitedDeltas.add(deltaRef.file);
+      toCopy.add(deltaRef.file);
+      const deltaPath = join(sourceContDir, deltaRef.file);
+      if (!existsSync(deltaPath)) break;
+      try {
+        const rec = decodeContinuationFile(deltaPath);
+        deltaRef = rec?.previous ?? null;
+      } catch {
+        break;
       }
     }
-    for (const file of toLink) {
+    // Legacy array shape fallback (if ever encountered in synthetic fixtures)
+    if (Array.isArray(ptr?.deltas)) {
+      for (const d of ptr.deltas) {
+        if (typeof d?.file === 'string') toCopy.add(d.file);
+      }
+    }
+    for (const file of toCopy) {
       if (!/^[a-zA-Z0-9.-]+$/.test(file)) continue;
       const src = join(sourceContDir, file);
       const dst = join(tmpContDir, file);
       if (existsSync(src) && !existsSync(dst)) {
-        symlinkSync(src, dst);
+        copyFileSync(src, dst);
+        chmodSync(dst, 0o600);
         linkedFiles++;
       }
     }

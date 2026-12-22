@@ -374,47 +374,72 @@ test('Gate 3: createBootMilestoneTracker + official SqlPublications verifies ful
   }
 });
 
-test('Gate 3 helper: stageIsolatedContinuationDir copies only current.bin on freshPrices and symlinks active chain on resume', () => {
+test('Gate 3 helper: stageIsolatedContinuationDir copies only current.bin on freshPrices and private v2 head->previous chain on resume', () => {
   const root = mkdtempSync(join(tmpdir(), 'mev-stage-cont-'));
   try {
     const src = join(root, 'src');
     mkdirSync(src, { mode: 0o700 });
+    const wrap = (obj) => {
+      const payload = serialize(obj);
+      return Buffer.concat([Buffer.from(sha(payload) + '\n', 'utf8'), payload]);
+    };
+    const delta1Bytes = wrap({
+      version: 2,
+      identity: 'c'.repeat(64),
+      sequence: 1,
+      baseline: 'b'.repeat(64),
+      previous: null,
+      delta: {},
+    });
+    const delta2Bytes = wrap({
+      version: 2,
+      identity: 'c'.repeat(64),
+      sequence: 2,
+      baseline: 'b'.repeat(64),
+      previous: { file: 'delta-1-active.bin', digest: '2'.repeat(64), sequence: 1 },
+      delta: {},
+    });
     const envelope = {
       version: 2,
       pointer: {
         version: 2,
         identity: 'c'.repeat(64),
         baseline: { file: 'baseline-active.bin', digest: '1'.repeat(64) },
-        deltas: [{ file: 'delta-1-active.bin', digest: '2'.repeat(64) }],
+        head: { file: 'delta-2-active.bin', digest: '3'.repeat(64), sequence: 2 },
       },
     };
-    const payload = serialize(envelope);
-    const wrapped = Buffer.concat([Buffer.from(sha(payload) + '\n', 'utf8'), payload]);
-    writeFileSync(join(src, 'current.bin'), wrapped);
+    writeFileSync(join(src, 'current.bin'), wrap(envelope));
     writeFileSync(join(src, 'baseline-active.bin'), 'base');
-    writeFileSync(join(src, 'delta-1-active.bin'), 'delta');
+    writeFileSync(join(src, 'delta-1-active.bin'), delta1Bytes);
+    writeFileSync(join(src, 'delta-2-active.bin'), delta2Bytes);
     writeFileSync(join(src, 'baseline-old-unused.bin'), 'unused');
 
     const freshDst = join(root, 'fresh');
     const freshRes = stageIsolatedContinuationDir(src, freshDst, { freshPrices: true });
     assert.deepEqual(freshRes, { copiedCurrent: true, linkedFiles: 0 });
-    assert.equal(existsSync(join(freshDst, 'current.bin')), true);
+    const freshCurStat = lstatSync(join(freshDst, 'current.bin'));
+    assert.equal(freshCurStat.isFile(), true);
+    assert.equal(freshCurStat.isSymbolicLink(), false);
+    assert.equal(freshCurStat.mode & 0o077, 0);
     assert.equal(existsSync(join(freshDst, 'baseline-active.bin')), false);
     assert.equal(hasArchivableContinuationCheckpoint(freshDst), true);
 
     const tombstoneDir = join(root, 'tombstone');
     mkdirSync(tombstoneDir, { mode: 0o700 });
-    const tombPayload = serialize({ version: 2, pointer: null });
-    const tombWrapped = Buffer.concat([Buffer.from(sha(tombPayload) + '\n', 'utf8'), tombPayload]);
-    writeFileSync(join(tombstoneDir, 'current.bin'), tombWrapped);
+    writeFileSync(join(tombstoneDir, 'current.bin'), wrap({ version: 2, pointer: null }));
     assert.equal(hasArchivableContinuationCheckpoint(tombstoneDir), false);
 
     const resumeDst = join(root, 'resume');
     const resumeRes = stageIsolatedContinuationDir(src, resumeDst, { freshPrices: false });
-    assert.deepEqual(resumeRes, { copiedCurrent: true, linkedFiles: 2 });
-    assert.equal(lstatSync(join(resumeDst, 'current.bin')).isFile(), true);
-    assert.equal(lstatSync(join(resumeDst, 'baseline-active.bin')).isSymbolicLink(), true);
-    assert.equal(lstatSync(join(resumeDst, 'delta-1-active.bin')).isSymbolicLink(), true);
+    assert.deepEqual(resumeRes, { copiedCurrent: true, linkedFiles: 3 });
+    assert.equal(lstatSync(resumeDst).mode & 0o077, 0);
+    for (const file of ['current.bin', 'baseline-active.bin', 'delta-1-active.bin', 'delta-2-active.bin']) {
+      const st = lstatSync(join(resumeDst, file));
+      assert.equal(st.isFile(), true, `${file} must be a regular file`);
+      assert.equal(st.isSymbolicLink(), false, `${file} must not be a symlink`);
+      assert.equal(st.nlink, 1, `${file} must have nlink === 1`);
+      assert.equal(st.mode & 0o077, 0, `${file} must be private (0600)`);
+    }
     assert.equal(existsSync(join(resumeDst, 'baseline-old-unused.bin')), false);
     // Source directory must remain untouched
     assert.equal(readFileSync(join(src, 'baseline-old-unused.bin'), 'utf8'), 'unused');
