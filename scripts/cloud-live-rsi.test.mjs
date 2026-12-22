@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
+  defaultRunSsh,
   evaluateRsiLaunchGate,
   expectedRsiConfirmation,
   parseEthToWei,
@@ -320,4 +321,49 @@ test('S01/S02 RSI parity: default backrun enables SERVO (--orderflow-sources ser
     runSingleRound([], ''),
     /SERVO_API_KEY/,
   );
+});
+
+test('P0-2/P0-3 RSI: --ssh-target / config.sshTarget spawns plain ssh without gcloud, rejects injection, and defaults mev-share on backrun-all/backrun-pamm', async () => {
+  assert.deepEqual(parseRsiArgs(['--strategy', 'backrun-all']).selectedOptionalSources, ['mev-share']);
+  assert.deepEqual(parseRsiArgs(['--strategy', 'backrun-pamm']).selectedOptionalSources, ['mev-share']);
+  assert.deepEqual(parseRsiArgs(['--strategy', 'backrun-all', '--no-mev-share']).selectedOptionalSources, []);
+  assert.equal(
+    parseRsiArgs(['--strategy', 'backrun-all', '--ssh-target', 'ubuntu@ovh.example.com:2202']).sshTarget,
+    'ubuntu@ovh.example.com:2202',
+  );
+  for (const bad of ['-oProxyCommand=id', 'user@-oProxyCommand=id', 'user@host:0', 'user@host:65536']) {
+    assert.throws(() => parseRsiArgs(['--ssh-target', bad]));
+  }
+
+  const { EventEmitter } = await import('node:events');
+  const spawned = [];
+  const res = await defaultRunSsh(
+    { sshTarget: 'ubuntu@ovh-fra.example.com:2202', node: '/usr/bin/node', launcher: '/opt/launcher.mjs' },
+    'sudo -n /usr/bin/node /opt/launcher.mjs --check',
+    undefined,
+    undefined,
+    (cmd, argv, opts) => {
+      spawned.push({ cmd, argv, opts });
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      queueMicrotask(() => {
+        child.stdout.emit('data', Buffer.from('{"ok":true}\n'));
+        child.emit('close', 0);
+      });
+      return child;
+    },
+  );
+  assert.equal(res.code, 0);
+  assert.equal(spawned.length, 1);
+  assert.equal(spawned[0].cmd, 'ssh');
+  assert.deepEqual(spawned[0].argv, [
+    '-T',
+    '-o',
+    'BatchMode=yes',
+    '-p',
+    '2202',
+    'ubuntu@ovh-fra.example.com',
+    'sudo -n /usr/bin/node /opt/launcher.mjs --check',
+  ]);
 });

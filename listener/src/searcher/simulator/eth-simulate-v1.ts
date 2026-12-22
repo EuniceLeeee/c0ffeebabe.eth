@@ -327,7 +327,7 @@ const MIN_WHALE_TOP_COARSE_WETH = 32n * 10n ** 18n;
 const WETH_ADDR_LOWER = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
 
 function buildWhaleExtrapolationGrid(
-  profitToken: string,
+  amountToken: string,
   sortedAmounts: readonly bigint[],
   maxAmountIn: bigint | undefined,
   firstOutcome: DecodedSolverParametricOutcome,
@@ -340,9 +340,9 @@ function buildWhaleExtrapolationGrid(
   const topCoarse = sortedAmounts[sortedAmounts.length - 1]!;
   if (seedCoarse <= 0n || topCoarse <= 0n) return null;
   // Whale > 64 WETH extrapolation applies only to full-range whale grids (topCoarse >= 32 WETH
-  // for WETH, or >= 500x dynamic range for non-WETH grids scaled from DEFAULT_COARSE_GRID_WETH),
-  // never narrow sub-whale grids.
-  if (profitToken.toLowerCase() === WETH_ADDR_LOWER) {
+  // when borrow/amountToken is WETH, or >= 500x dynamic range for non-WETH borrow grids scaled
+  // from DEFAULT_COARSE_GRID_WETH, even when profitTail converts output to WETH).
+  if (amountToken.toLowerCase() === WETH_ADDR_LOWER) {
     if (topCoarse < MIN_WHALE_TOP_COARSE_WETH) return null;
   } else if (topCoarse < seedCoarse * 500n) {
     return null;
@@ -2157,7 +2157,7 @@ export class EthSimulateV1Simulator {
           for (let i = 0; i < localDecodedEntries.length; i++) {
             const entry = localDecodedEntries[i]!;
             const whale = buildWhaleExtrapolationGrid(
-              entry.prep.req.profitToken,
+              entry.prep.req.coarsePlans[0]?.root.tokenIn ?? entry.prep.req.profitToken,
               entry.prep.sortedAmounts,
               entry.prep.req.maxAmountIn,
               entry.decoded,
@@ -2660,7 +2660,7 @@ export class EthSimulateV1Simulator {
                   out = mergeWhaleParametricOutcome(firstOut, out);
                 } else if (!remoteWhaleItemsByRIdx.has(rIdx)) {
                   const whale = buildWhaleExtrapolationGrid(
-                    prep.req.profitToken,
+                    prep.req.coarsePlans[0]?.root.tokenIn ?? prep.req.profitToken,
                     prep.sortedAmounts,
                     prep.req.maxAmountIn,
                     out,

@@ -48,7 +48,9 @@ import {
 import {
   PRODUCTION_ORDERFLOW_SOURCE_REGISTRY,
   normalizeOrderflowCredentialValue,
+  redactOrderflowCredentials,
 } from './orderflow-source-catalog.mjs';
+import { parseRpcFileEndpoints } from './bounded-live-launcher.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, '..');
@@ -107,9 +109,9 @@ export function loadSmokeOrderflowCredentials({
 }
 
 function scrubSecrets(text, secrets) {
-  let out = text;
+  let out = String(text ?? '');
   for (const s of secrets ?? []) if (s && s.length >= 8) out = out.split(s).join('[REDACTED]');
-  return out;
+  return redactOrderflowCredentials(out);
 }
 
 const sha = (buf) => createHash('sha256').update(buf).digest('hex');
@@ -792,8 +794,8 @@ export function createBootMilestoneTracker({
     } catch (err) {
       if (!state.observerError) {
         state.observerError = {
-          line: line.slice(0, 280),
-          message: err instanceof Error ? err.message : String(err),
+          line: scrubSecrets(line, secrets).slice(0, 280),
+          message: scrubSecrets(err instanceof Error ? err.message : String(err), secrets).slice(0, 280),
         };
       }
     }
@@ -951,8 +953,7 @@ export async function verifyIsolatedBootWithSqlObserver({
   timeoutMs = 1_200_000,
 }) {
   const rpcJson = JSON.parse(readFileSync(profile.rpcFile, 'utf8'));
-  const endpoint = rpcJson.MAINNET_RPC_URL;
-  assert(typeof endpoint === 'string' && endpoint.length > 0, `missing MAINNET_RPC_URL in ${profile.rpcFile}`);
+  const { endpoint, wsEndpoint, publicMempoolWsEndpoint } = parseRpcFileEndpoints(rpcJson);
 
   const tmp = mkdtempSync('/tmp/verify-manual-live-boot-');
   const tmpContDir = join(tmp, 'continuation');
@@ -983,6 +984,8 @@ export async function verifyIsolatedBootWithSqlObserver({
       // Real orderflow credentials (subscribe only): dry-run never signs or submits.
       ...smokeCredentials.env,
       MAINNET_RPC_URL: endpoint,
+      ...(wsEndpoint ? { MAINNET_WS_URL: wsEndpoint } : {}),
+      ...(publicMempoolWsEndpoint ? { SEARCHER_PUBLIC_MEMPOOL_WS_URL: publicMempoolWsEndpoint } : {}),
       SEARCHER_RUNTIME_COMMIT: release.head,
     };
 
@@ -1002,7 +1005,10 @@ export async function verifyIsolatedBootWithSqlObserver({
       hadExistingCurrentBin: staged.copiedCurrent && hasArchivableContinuationCheckpoint(tmpContDir),
       expectedTriggerMode: cfg.SEARCHER_BACKRUN_TRIGGER ?? null,
       requireListenersVerified: smokeCredentials.secrets.length > 0,
-      secrets: smokeCredentials.secrets,
+      secrets: [
+        ...smokeCredentials.secrets,
+        ...[endpoint, wsEndpoint, publicMempoolWsEndpoint].filter(Boolean),
+      ],
     });
 
     const startedAtMs = Date.now();
@@ -1104,29 +1110,31 @@ export function verifyMacToCloudCliContract({
   assert(typeof macClientMod?.parseClientArgs === 'function', 'macClientMod.parseClientArgs is required');
   assert(typeof launcherMod?.parseArguments === 'function', 'launcherMod.parseArguments is required');
 
-  // Detect whether the Mac client script supports --enable-servo / --enable-mev-share and defaults on backrun
+  // Detect whether the Mac client script supports --enable-servo / --enable-mev-share and defaults on strategy
+  const supportsOptionalBackrunSources = ['backrun', 'backrun-all', 'backrun-pamm'].includes(strategy);
+  const probeStrategy = supportsOptionalBackrunSources ? strategy : 'backrun';
   let macSupportsExplicitServoFlag = false;
   let macDefaultsServoOnBackrun = false;
   let macSupportsExplicitMevShareFlag = false;
   let macDefaultsMevShareOnBackrun = false;
   try {
-    macClientMod.parseClientArgs(['--check', '--strategy', 'backrun', '--blocks', String(blocks), '--enable-servo']);
+    macClientMod.parseClientArgs(['--check', '--strategy', probeStrategy, '--blocks', String(blocks), '--enable-servo']);
     macSupportsExplicitServoFlag = true;
-    const defaultParsed = macClientMod.parseClientArgs(['--check', '--strategy', 'backrun', '--blocks', String(blocks)]);
+    const defaultParsed = macClientMod.parseClientArgs(['--check', '--strategy', probeStrategy, '--blocks', String(blocks)]);
     macDefaultsServoOnBackrun = Array.isArray(defaultParsed?.selectedOptionalSources) && defaultParsed.selectedOptionalSources.includes('servo');
     macDefaultsMevShareOnBackrun = Array.isArray(defaultParsed?.selectedOptionalSources) && defaultParsed.selectedOptionalSources.includes('mev-share');
   } catch {
     macSupportsExplicitServoFlag = false;
   }
   try {
-    macClientMod.parseClientArgs(['--check', '--strategy', 'backrun', '--blocks', String(blocks), '--enable-mev-share']);
+    macClientMod.parseClientArgs(['--check', '--strategy', probeStrategy, '--blocks', String(blocks), '--enable-mev-share']);
     macSupportsExplicitMevShareFlag = true;
   } catch {
     macSupportsExplicitMevShareFlag = false;
   }
 
   // Mac and sealed cloud release MUST agree on explicit optional flag protocol when servo is requested
-  if (enableServo && strategy === 'backrun') {
+  if (enableServo && supportsOptionalBackrunSources) {
     assert.equal(
       macSupportsExplicitServoFlag,
       launcherCapabilities.supportsExplicitOptionalFlags,
@@ -1141,7 +1149,7 @@ export function verifyMacToCloudCliContract({
     '--blocks',
     String(blocks),
     ...(freshPrices ? ['--fresh-prices'] : []),
-    ...(strategy === 'backrun'
+    ...(supportsOptionalBackrunSources
       ? [
           ...(enableServo
             ? macDefaultsServoOnBackrun
@@ -1378,6 +1386,7 @@ export async function verifyManualLiveRelease({
       blocks,
       freshPrices: continuationState.recommendedFreshPrices,
       enableServo,
+      enableMevShare: enabledOptionalSources.includes('mev-share'),
       launcherCapabilities,
       macRepoDir,
     }),

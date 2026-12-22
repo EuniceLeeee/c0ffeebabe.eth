@@ -15,6 +15,7 @@ import {
   normalizeOwnerPrivateKey,
   parseExplicitOrderflowSources,
   resolveClientPammOverlayMode,
+  resolveDefaultOptionalOrderflowSources,
   resolveSelectedOptionalOrderflowSources,
   strategyRequiresMevBlockerKey,
 } from './cloud-live.mjs';
@@ -41,6 +42,7 @@ export function parseRsiArgs(args) {
   let orderflowSources;
   let servoFlag;
   let mevShareFlag;
+  let sshTarget;
   let launchCurrentFirst = false;
 
   const seen = new Set();
@@ -102,6 +104,18 @@ export function parseRsiArgs(args) {
       pammOverlay = value === '0' ? 'off' : value === '1' ? 'live' : value;
     } else if (key === '--orderflow-sources') {
       orderflowSources = parseExplicitOrderflowSources(value);
+    } else if (key === '--ssh-target') {
+      assert(
+        typeof value === 'string' &&
+          /^(?:[a-zA-Z0-9][a-zA-Z0-9._-]*@)?[a-zA-Z0-9][a-zA-Z0-9._-]*(?::[1-9][0-9]{0,4})?$/.test(value),
+        'invalid --ssh-target',
+      );
+      const colonIdx = value.lastIndexOf(':');
+      if (colonIdx > 0) {
+        const portNum = Number(value.slice(colonIdx + 1));
+        assert(Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535, 'invalid --ssh-target port');
+      }
+      sshTarget = value;
     } else {
       throw new Error(`unknown option: ${key}`);
     }
@@ -109,13 +123,11 @@ export function parseRsiArgs(args) {
   if (pammOverlay !== undefined) {
     resolveClientPammOverlayMode(strategy, pammOverlay);
   }
-  const defaultBackrunOptionals = strategy === 'backrun' && orderflowSources === undefined;
-  const enableServo = servoFlag !== undefined ? servoFlag : defaultBackrunOptionals;
-  const enableMevShare = mevShareFlag !== undefined ? mevShareFlag : defaultBackrunOptionals;
-  const selectedOptionalSources = resolveSelectedOptionalOrderflowSources(strategy, {
+  const selectedOptionalSources = resolveDefaultOptionalOrderflowSources(strategy, {
     orderflowSources,
-    enableServo,
-    enableMevShare,
+    enableServo: servoFlag,
+    enableMevShare: mevShareFlag,
+    useStrategyDefaults: true,
   });
   return {
     rounds,
@@ -129,6 +141,7 @@ export function parseRsiArgs(args) {
     pammOverlay,
     selectedOptionalSources,
     launchCurrentFirst,
+    ...(sshTarget === undefined ? {} : { sshTarget }),
   };
 }
 
@@ -181,9 +194,30 @@ export function evaluateRsiLaunchGate(state, consumedReleaseShas, opts) {
   };
 }
 
-function validateClientConfig(config) {
-  for (const key of ['configuration', 'instance', 'project', 'zone']) {
-    assert(/^[a-zA-Z0-9._-]+$/.test(config[key]), `invalid client config ${key}`);
+function parseValidatedSshTarget(raw) {
+  assert(
+    typeof raw === 'string' &&
+      /^(?:[a-zA-Z0-9][a-zA-Z0-9._-]*@)?[a-zA-Z0-9][a-zA-Z0-9._-]*(?::[1-9][0-9]{0,4})?$/.test(raw),
+    'invalid sshTarget',
+  );
+  const colonIdx = raw.lastIndexOf(':');
+  const host = colonIdx > 0 ? raw.slice(0, colonIdx) : raw;
+  const port = colonIdx > 0 ? raw.slice(colonIdx + 1) : undefined;
+  if (port !== undefined) {
+    const portNum = Number(port);
+    assert(Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535, 'invalid sshTarget port');
+  }
+  return { host, port };
+}
+
+function validateClientConfig(config, sshTargetOverride = undefined) {
+  const effectiveSshTarget = sshTargetOverride ?? config.sshTarget;
+  if (effectiveSshTarget !== undefined) {
+    parseValidatedSshTarget(effectiveSshTarget);
+  } else {
+    for (const key of ['configuration', 'instance', 'project', 'zone']) {
+      assert(/^[a-zA-Z0-9._-]+$/.test(config[key]), `invalid client config ${key}`);
+    }
   }
   for (const key of ['node', 'launcher']) {
     assert(/^\/[a-zA-Z0-9/_.-]+$/.test(config[key]), `invalid client config ${key}`);
@@ -193,25 +227,36 @@ function validateClientConfig(config) {
   }
 }
 
-function defaultRunSsh(config, remoteCommand, stdinPayload = undefined) {
+export function defaultRunSsh(config, remoteCommand, stdinPayload = undefined, sshTargetOverride = undefined, spawnImpl = spawn) {
+  const effectiveSshTarget = sshTargetOverride ?? config.sshTarget;
   return new Promise((resolveResult, reject) => {
-    const child = spawn(
-      'gcloud',
-      [
-        '--configuration=' + config.configuration,
-        'compute',
+    let child;
+    if (effectiveSshTarget !== undefined) {
+      const { host, port } = parseValidatedSshTarget(effectiveSshTarget);
+      child = spawnImpl(
         'ssh',
-        config.instance,
-        '--project=' + config.project,
-        '--zone=' + config.zone,
-        '--tunnel-through-iap',
-        '--quiet',
-        '--command=' + remoteCommand,
-        '--',
-        '-T',
-      ],
-      { stdio: [stdinPayload === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] },
-    );
+        ['-T', '-o', 'BatchMode=yes', ...(port ? ['-p', port] : []), host, remoteCommand],
+        { stdio: [stdinPayload === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] },
+      );
+    } else {
+      child = spawnImpl(
+        'gcloud',
+        [
+          '--configuration=' + config.configuration,
+          'compute',
+          'ssh',
+          config.instance,
+          '--project=' + config.project,
+          '--zone=' + config.zone,
+          '--tunnel-through-iap',
+          '--quiet',
+          '--command=' + remoteCommand,
+          '--',
+          '-T',
+        ],
+        { stdio: [stdinPayload === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] },
+      );
+    }
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (chunk) => { stdout += chunk.toString('utf8'); });
@@ -268,7 +313,7 @@ export async function runRsiLoop(args, deps = {}) {
   const folder = deps.configDir ?? dirname(new URL(import.meta.url).pathname);
   const readFile = deps.readFileSync ?? ((p) => readFileSync(p, 'utf8'));
   const config = JSON.parse(readFile(join(folder, 'cloud-live-client.json')));
-  validateClientConfig(config);
+  validateClientConfig(config, opts.sshTarget);
 
   failureStage = 'human confirmation';
   const isTTY = deps.isTTY ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
@@ -297,7 +342,7 @@ export async function runRsiLoop(args, deps = {}) {
     }),
   );
 
-  const runSsh = deps.runSsh ?? ((cmd, input) => defaultRunSsh(config, cmd, input));
+  const runSsh = deps.runSsh ?? ((cmd, input) => defaultRunSsh(config, cmd, input, opts.sshTarget));
   const sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
 
   const consumedReleaseShas = new Set();

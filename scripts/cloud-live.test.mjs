@@ -31,9 +31,9 @@ assert(start >= 0 && end > start);
 const mainSource = source.slice(start, end).replace('export ', '')
   .replaceAll('import.meta.url', JSON.stringify(new URL('./cloud-live.mjs', import.meta.url).href));
 
-async function runMock({ args, key = dummyKey, mevKey = 'ab'.repeat(24), includeMevKey = false, servoKey = undefined, answer = 'START 2500', tty = true, envReadable = true }) {
+async function runMock({ args, key = dummyKey, mevKey = 'ab'.repeat(24), includeMevKey = false, servoKey = undefined, answer = 'START 2500', tty = true, envReadable = true, customProfile = undefined }) {
   const reads = [], commands = [], payloads = [];
-  const profile = { configuration: 'fixture', instance: 'fixture', project: 'fixture', zone: 'fixture',
+  const profile = customProfile ?? { configuration: 'fixture', instance: 'fixture', project: 'fixture', zone: 'fixture',
     node: '/fixture/node', launcher: '/fixture/launcher.mjs', envFile: '/fixture/owner.env' };
   const deps = {
     assert, dirname, join, URL, JSON, Promise, parseEnv, normalizeOwnerPrivateKey, normalizeMevBlockerKey, buildClientCredentialPayload, parseClientArgs,
@@ -270,12 +270,81 @@ test('S01/Mac standalone isolation: cloud-live.mjs & cloud-live-rsi.mjs load in 
           `import { parseRsiArgs } from ${JSON.stringify(join(tmp, 'cloud-live-rsi.mjs'))};` +
           `const a = parseClientArgs(['--check', '--strategy', 'backrun']);` +
           `const b = parseRsiArgs(['--strategy', 'backrun']);` +
-          `console.log(JSON.stringify({ client: a.selectedOptionalSources, rsi: b.selectedOptionalSources }));`,
+          `const c = parseClientArgs(['--check', '--strategy', 'backrun-all']);` +
+          `const d = parseRsiArgs(['--strategy', 'backrun-pamm']);` +
+          `console.log(JSON.stringify({ client: a.selectedOptionalSources, rsi: b.selectedOptionalSources, clientAll: c.selectedOptionalSources, rsiPamm: d.selectedOptionalSources }));`,
       ],
       { encoding: 'utf8' },
     );
-    assert.deepEqual(JSON.parse(out.trim()), { client: ['mev-share', 'servo'], rsi: ['mev-share', 'servo'] });
+    assert.deepEqual(JSON.parse(out.trim()), {
+      client: ['mev-share', 'servo'],
+      rsi: ['mev-share', 'servo'],
+      clientAll: ['mev-share'],
+      rsiPamm: ['mev-share'],
+    });
   } finally {
     rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('P0-2/P0-3: plain --ssh-target / config.sshTarget spawns ssh without gcloud, blocks option injection, and defaults zero-credential mev-share across backrun-all & backrun-pamm', async () => {
+  // 1. CLI --ssh-target user@host:2222 spawns plain ssh with -p 2222 and forwards stdin credentials
+  const sshCli = await runMock({
+    args: ['--broadcast', '--blocks', '500', '--strategy', 'backrun-all', '--ssh-target', 'ubuntu@ovh-fra.example.com:2222'],
+    answer: 'START 500 BACKRUN',
+    includeMevKey: true,
+    mevKey: 'cd'.repeat(24),
+  });
+  assert.equal(sshCli.error, undefined);
+  assert.equal(sshCli.commands.length, 1);
+  assert.equal(sshCli.commands[0].command, 'ssh');
+  assert.deepEqual(sshCli.commands[0].argv.slice(0, 6), [
+    '-T',
+    '-o',
+    'BatchMode=yes',
+    '-p',
+    '2222',
+    'ubuntu@ovh-fra.example.com',
+  ]);
+  assert(sshCli.commands[0].argv[6].includes('--strategy backrun-all --orderflow-sources mev-share'));
+  assert.equal(sshCli.commands[0].argv.join(' ').includes(dummyKey), false);
+  assert.deepEqual(JSON.parse(sshCli.payloads[0]), {
+    OWNER_PRIVATE_KEY: '0x' + dummyKey,
+    MEV_BLOCKER_KEY: '0x' + 'cd'.repeat(24),
+    confirmation: 'human-start',
+  });
+
+  // 2. OVH-only cloud-live-client.json (config.sshTarget without gcloud fields) + --no-mev-share opt-out
+  const ovhConfigRes = await runMock({
+    args: ['--check', '--strategy', 'backrun-all', '--no-mev-share'],
+    envReadable: false,
+    customProfile: {
+      sshTarget: 'searcher@198.51.100.42',
+      node: '/opt/mev-cloud/manual-live/current/bin/node',
+      launcher: '/opt/mev-cloud/manual-live/current/bounded-live-launcher.mjs',
+      envFile: '/fixture/owner.env',
+    },
+  });
+  assert.equal(ovhConfigRes.error, undefined);
+  assert.equal(ovhConfigRes.commands[0].command, 'ssh');
+  assert.deepEqual(ovhConfigRes.commands[0].argv.slice(0, 4), ['-T', '-o', 'BatchMode=yes', 'searcher@198.51.100.42']);
+  assert.equal(ovhConfigRes.commands[0].argv[4].includes('--orderflow-sources'), false);
+
+  // 3. SSH argument injection & bad ports are rejected before reading credentials or spawning ssh
+  for (const badTarget of [
+    '-oProxyCommand=id',
+    '--option=evil',
+    'ubuntu@-oProxyCommand=id',
+    'ubuntu@host:0',
+    'ubuntu@host:70000',
+    'ubuntu@host;id',
+    'ubuntu@host name',
+  ]) {
+    const bad = await runMock({
+      args: ['--check', '--ssh-target', badTarget],
+      envReadable: false,
+    });
+    assert(bad.error, `expected rejection for --ssh-target ${badTarget}`);
+    assert.equal(bad.commands.length, 0);
   }
 });

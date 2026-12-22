@@ -717,13 +717,33 @@ export function verifyLaunchProtocolAcceptance(profile, currentHead, environment
   });
 }
 
+export function parseRpcFileEndpoints(rpcDoc) {
+  assert(rpcDoc && typeof rpcDoc === 'object' && !Array.isArray(rpcDoc), 'invalid rpcFile JSON');
+  const endpoint = rpcDoc.MAINNET_RPC_URL;
+  assert(typeof endpoint === 'string' && endpoint.length > 0, 'missing MAINNET_RPC_URL in rpcFile');
+  const parseOptionalWs = (raw, label) => {
+    if (raw === undefined || raw === null || raw === '') return undefined;
+    assert(typeof raw === 'string' && /^wss?:\/\/\S+$/i.test(raw), `invalid ${label} in rpcFile`);
+    return raw;
+  };
+  const wsEndpoint = parseOptionalWs(rpcDoc.MAINNET_WS_URL, 'MAINNET_WS_URL');
+  const publicMempoolWsEndpoint = parseOptionalWs(
+    rpcDoc.SEARCHER_PUBLIC_MEMPOOL_WS_URL,
+    'SEARCHER_PUBLIC_MEMPOOL_WS_URL',
+  );
+  return Object.freeze({
+    endpoint,
+    ...(wsEndpoint ? { wsEndpoint } : {}),
+    ...(publicMempoolWsEndpoint ? { publicMempoolWsEndpoint } : {}),
+  });
+}
+
 async function inspector(profile, releaseOrScoped, resumePrices = '0') {
   const isSql = Boolean(releaseOrScoped?.ready24);
   const release = isSql ? releaseOrScoped : null;
   const scopedResume = isSql ? null : releaseOrScoped;
   privateRegular(profile.rpcFile);
-  const endpoint = json(profile.rpcFile).MAINNET_RPC_URL;
-  assert(typeof endpoint === 'string' && endpoint.length > 0);
+  const { endpoint, wsEndpoint, publicMempoolWsEndpoint } = parseRpcFileEndpoints(json(profile.rpcFile));
   const ethers = await import(pathToFileURL(join(profile.release, 'runtime/listener/node_modules/ethers/lib.esm/index.js')).href);
   const req = new ethers.FetchRequest(endpoint); req.timeout = 20000;
   const provider = new ethers.JsonRpcProvider(req);
@@ -783,6 +803,8 @@ async function inspector(profile, releaseOrScoped, resumePrices = '0') {
     assert(BigInt(balance) > 2n * RESERVE && BigInt(balance) <= MAX_WALLET, 'wallet outside bounded range');
     return {
       provider, endpoint, ethers, balance: BigInt(balance), head: head.number,
+      ...(wsEndpoint ? { wsEndpoint } : {}),
+      ...(publicMempoolWsEndpoint ? { publicMempoolWsEndpoint } : {}),
       ...(isSql ? { readiness, journal, startupPin } : {}),
     };
   } catch (error) { provider.destroy(); throw error; }
@@ -1127,6 +1149,8 @@ async function supervise(options, profile, release) {
         });
     const env = {
       PATH: '/usr/local/bin:/usr/bin:/bin', ...config, MAINNET_RPC_URL: check.endpoint,
+      ...(check.wsEndpoint ? { MAINNET_WS_URL: check.wsEndpoint } : {}),
+      ...(check.publicMempoolWsEndpoint ? { SEARCHER_PUBLIC_MEMPOOL_WS_URL: check.publicMempoolWsEndpoint } : {}),
       OWNER_PRIVATE_KEY: secret, ...credentialEnv,
       SEARCHER_RUNTIME_COMMIT: release.head,
       ...(isSql ? {} : {
@@ -1142,6 +1166,8 @@ async function supervise(options, profile, release) {
     const redact = line => redactLauncherLine(line, {
       secret,
       endpoint: check.endpoint,
+      wsEndpoint: check.wsEndpoint,
+      publicMempoolWsEndpoint: check.publicMempoolWsEndpoint,
       mevBlockerKey,
       credentialEnv,
     });

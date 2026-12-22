@@ -558,10 +558,11 @@ impl FrozenClosureTable {
                                 continue;
                             }
                             let builder = &mut flat_builders[row_base + *dst_hi];
+                            let cutoff_3hop = builder.cutoff_ratio_f64[multi_len_bucket(3)];
                             if !prefix_exact
                                 && !*e3_exact
-                                && builder.cutoff_ratio_f64 > 0.0
-                                && !(prefix_upper * *max_e3_q >= builder.cutoff_ratio_f64)
+                                && cutoff_3hop > 0.0
+                                && !(prefix_upper * *max_e3_q >= cutoff_3hop)
                             {
                                 continue;
                             }
@@ -675,18 +676,30 @@ struct RawCandidate {
     has_internal_token_repeat: bool,
 }
 
+const MULTI_LEN_BUCKETS: usize = 3;
+
+#[inline]
+fn multi_len_bucket(len: u8) -> usize {
+    match len {
+        0..=2 => 0,
+        3 => 1,
+        _ => 2,
+    }
+}
+
 #[derive(Default)]
 struct BucketBuilder {
     direct: Vec<RawCandidate>,
     multi: Vec<RawCandidate>,
-    cutoff_ratio_f64: f64,
+    cutoff_ratio_f64: [f64; MULTI_LEN_BUCKETS],
 }
 
 impl BucketBuilder {
     #[inline]
     fn push_multi(&mut self, cand: RawCandidate) {
-        if !cand.exact_only && self.cutoff_ratio_f64 > 0.0 && cand.ratio_f64 < self.cutoff_ratio_f64
-        {
+        let lb = multi_len_bucket(cand.len);
+        let cutoff = self.cutoff_ratio_f64[lb];
+        if !cand.exact_only && cutoff > 0.0 && cand.ratio_f64 < cutoff {
             return;
         }
         self.multi.push(cand);
@@ -708,11 +721,13 @@ impl BucketBuilder {
                 .then_with(|| a.edges.cmp(&b.edges)),
         });
 
-        let mut kept: Vec<RawCandidate> = Vec::with_capacity(BUCKET_RAW_COMPACT_KEEP);
-        let mut pool_counts: FxHashMap<u32, usize> = FxHashMap::default();
+        let per_len_keep = (BUCKET_RAW_COMPACT_KEEP / 2).max(16);
+        let mut kept: Vec<RawCandidate> = Vec::with_capacity(per_len_keep * MULTI_LEN_BUCKETS);
+        let mut pool_counts: [FxHashMap<u32, usize>; MULTI_LEN_BUCKETS] =
+            std::array::from_fn(|_| FxHashMap::default());
         let mut seen_edges: FxHashSet<(u8, [u32; 5])> = FxHashSet::default();
-        let mut non_exact_kept = 0usize;
-        let mut min_kept_ratio = f64::INFINITY;
+        let mut non_exact_kept = [0usize; MULTI_LEN_BUCKETS];
+        let mut min_kept_ratio = [f64::INFINITY; MULTI_LEN_BUCKETS];
 
         for cand in self.multi.drain(..) {
             if !seen_edges.insert((cand.len, cand.edges)) {
@@ -722,13 +737,17 @@ impl BucketBuilder {
                 kept.push(cand);
                 continue;
             }
-            if non_exact_kept >= BUCKET_RAW_COMPACT_KEEP {
+            let lb = multi_len_bucket(cand.len);
+            if non_exact_kept[lb] >= per_len_keep {
                 continue;
             }
             let len = cand.len as usize;
             let mut capped = false;
             for i in 0..len {
-                if pool_counts.get(&cand.primary_pools[i]).copied().unwrap_or(0)
+                if pool_counts[lb]
+                    .get(&cand.primary_pools[i])
+                    .copied()
+                    .unwrap_or(0)
                     >= BUCKET_RAW_COMPACT_PER_POOL
                 {
                     capped = true;
@@ -739,20 +758,24 @@ impl BucketBuilder {
                 continue;
             }
             for i in 0..len {
-                *pool_counts.entry(cand.primary_pools[i]).or_insert(0) += 1;
+                *pool_counts[lb].entry(cand.primary_pools[i]).or_insert(0) += 1;
             }
-            if cand.ratio_f64.is_finite() && cand.ratio_f64 > 0.0 && cand.ratio_f64 < min_kept_ratio
+            if cand.ratio_f64.is_finite()
+                && cand.ratio_f64 > 0.0
+                && cand.ratio_f64 < min_kept_ratio[lb]
             {
-                min_kept_ratio = cand.ratio_f64;
+                min_kept_ratio[lb] = cand.ratio_f64;
             }
-            non_exact_kept += 1;
+            non_exact_kept[lb] += 1;
             kept.push(cand);
         }
-        if non_exact_kept >= BUCKET_MAX_PATHS + 8
-            && min_kept_ratio.is_finite()
-            && min_kept_ratio > 0.0
-        {
-            self.cutoff_ratio_f64 = min_kept_ratio * FLOAT_SPREAD_SLACK;
+        for lb in 0..MULTI_LEN_BUCKETS {
+            if non_exact_kept[lb] >= per_len_keep
+                && min_kept_ratio[lb].is_finite()
+                && min_kept_ratio[lb] > 0.0
+            {
+                self.cutoff_ratio_f64[lb] = min_kept_ratio[lb] * FLOAT_SPREAD_SLACK;
+            }
         }
         self.multi = kept;
     }
@@ -1687,41 +1710,60 @@ fn finalize_bucket(
         return Vec::new();
     }
 
-    // Sort strictly descending by exact BigUint ratio.
+    // Partition materialized paths into 4 base-hop buckets (`1`, `2`, `3`, `4..=5`) and select
+    // round-robin up to `BUCKET_MAX_PATHS = 24` so higher-raw-spread 4..=5-hop base paths can
+    // never evict 1/2/3-hop short base paths at closure build time, while unused seats roll over.
+    let mut by_len: [std::collections::VecDeque<FrozenBasePath>; 4] =
+        std::array::from_fn(|_| std::collections::VecDeque::new());
     materialized.sort_by(cmp_base_path_desc);
+    for path in materialized {
+        let lb = match path.len {
+            0..=1 => 0,
+            2 => 1,
+            3 => 2,
+            _ => 3,
+        };
+        by_len[lb].push_back(path);
+    }
 
-    // P0-6 Per-Bucket Pool Diversity Cap:
-    // Keep up to `BUCKET_MAX_PATHS = 24`, with at most `MAX_PATHS_PER_POOL_IN_BUCKET = 3` paths
-    // referencing any single pool/conflict resource, EXCEPT allow at least 1 pure 1-hop direct
-    // path per unique primary pool up to `BUCKET_MAX_PATHS`.
     let mut selected: Vec<FrozenBasePath> = Vec::with_capacity(BUCKET_MAX_PATHS);
     let mut pool_counts: FxHashMap<u32, usize> = FxHashMap::default();
     let mut seen_direct_primary_pool: FxHashSet<u32> = FxHashSet::default();
 
-    for path in materialized {
-        if selected.len() >= BUCKET_MAX_PATHS {
+    while selected.len() < BUCKET_MAX_PATHS {
+        let mut progressed = false;
+        for queue in &mut by_len {
+            while let Some(path) = queue.pop_front() {
+                let primary_pool = path.primary_first_pool(session);
+                let is_new_direct_pool =
+                    path.len == 1 && !seen_direct_primary_pool.contains(&primary_pool);
+                let within_cap = path.pools.iter().all(|p| {
+                    pool_counts.get(p).copied().unwrap_or(0) < MAX_PATHS_PER_POOL_IN_BUCKET
+                });
+                if !within_cap && !is_new_direct_pool {
+                    continue;
+                }
+                for &p in &path.pools {
+                    *pool_counts.entry(p).or_insert(0) += 1;
+                }
+                if path.len == 1 {
+                    seen_direct_primary_pool.insert(primary_pool);
+                }
+                selected.push(path);
+                progressed = true;
+                break;
+            }
+            if selected.len() >= BUCKET_MAX_PATHS {
+                break;
+            }
+        }
+        if !progressed {
             break;
         }
-        let primary_pool = path.primary_first_pool(session);
-        let is_new_direct_pool =
-            path.len == 1 && !seen_direct_primary_pool.contains(&primary_pool);
-        let within_cap = path
-            .pools
-            .iter()
-            .all(|p| pool_counts.get(p).copied().unwrap_or(0) < MAX_PATHS_PER_POOL_IN_BUCKET);
-
-        if !within_cap && !is_new_direct_pool {
-            continue;
-        }
-        for &p in &path.pools {
-            *pool_counts.entry(p).or_insert(0) += 1;
-        }
-        if path.len == 1 {
-            seen_direct_primary_pool.insert(primary_pool);
-        }
-        selected.push(path);
     }
 
+    // Re-sort final selected bucket paths descending by exact ratio so downstream joins keep monotonic order.
+    selected.sort_by(cmp_base_path_desc);
     selected
 }
 
@@ -1798,6 +1840,18 @@ fn is_protocol_repeat_eligible_closure(session: &JointSessionState, rotated: &[u
     true
 }
 
+const HOP_BUCKET_COUNT: usize = 4;
+
+#[inline]
+fn hop_bucket_index(hops: usize) -> usize {
+    match hops {
+        0..=2 => 0, // 2-hop
+        3 => 1,     // 3-hop
+        4 => 2,     // 4-hop
+        _ => 3,     // 5..=6-hop
+    }
+}
+
 struct ClosureCycleCollector<'a, F>
 where
     F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
@@ -1816,8 +1870,8 @@ where
     effective_required_mask: u8,
     max_results_cap: Option<usize>,
     emitted_keys: FxHashSet<RouteKey>,
-    best_by_pool_set: FxHashMap<Vec<u32>, (Vec<usize>, BigUint, BigUint, f64)>,
-    min_kept_ratio: f64,
+    best_by_pool_set: [FxHashMap<Vec<u32>, (Vec<usize>, BigUint, BigUint, f64)>; HOP_BUCKET_COUNT],
+    min_kept_ratio: [f64; HOP_BUCKET_COUNT],
     joins: u64,
     closed: u64,
     emit: F,
@@ -2040,10 +2094,12 @@ where
             return (self.emit)(rotated, num, den);
         };
 
+        let bucket_idx = hop_bucket_index(rotated.len());
+        let bucket_cap = cap.max(4);
         let ratio = fast_positive_ratio_float(num, den);
-        if self.best_by_pool_set.len() >= cap
+        if self.best_by_pool_set[bucket_idx].len() >= bucket_cap
             && ratio.is_finite()
-            && ratio < self.min_kept_ratio * 0.9999
+            && ratio < self.min_kept_ratio[bucket_idx] * 0.9999
         {
             return Ok(());
         }
@@ -2059,26 +2115,27 @@ where
         pool_key.sort_unstable();
         pool_key.dedup();
 
-        match self.best_by_pool_set.get_mut(&pool_key) {
+        let bucket = &mut self.best_by_pool_set[bucket_idx];
+        match bucket.get_mut(&pool_key) {
             Some(prev) => {
                 if (num * &prev.2) > (&prev.1 * den) {
                     *prev = (rotated.to_vec(), num.clone(), den.clone(), ratio);
                 }
             }
             None => {
-                self.best_by_pool_set
-                    .insert(pool_key, (rotated.to_vec(), num.clone(), den.clone(), ratio));
-                if self.best_by_pool_set.len() >= cap * 4 {
-                    let mut entries: Vec<_> = self.best_by_pool_set.drain().collect();
+                bucket.insert(pool_key, (rotated.to_vec(), num.clone(), den.clone(), ratio));
+                if bucket.len() >= bucket_cap * 4 {
+                    let mut entries: Vec<_> = bucket.drain().collect();
                     entries.sort_by(|a, b| {
                         b.1 .3
                             .partial_cmp(&a.1 .3)
                             .unwrap_or(Ordering::Equal)
                     });
-                    entries.truncate(cap);
-                    self.min_kept_ratio = entries.last().map(|e| e.1 .3).unwrap_or(0.0);
+                    entries.truncate(bucket_cap);
+                    self.min_kept_ratio[bucket_idx] =
+                        entries.last().map(|e| e.1 .3).unwrap_or(0.0);
                     for (k, v) in entries {
-                        self.best_by_pool_set.insert(k, v);
+                        bucket.insert(k, v);
                     }
                 }
             }
@@ -2088,19 +2145,41 @@ where
 
     fn flush(mut self) -> Result<(u64, u64)> {
         if let Some(cap) = self.max_results_cap {
-            let best_map = std::mem::take(&mut self.best_by_pool_set);
-            let mut final_list: Vec<(Vec<usize>, BigUint, BigUint, f64)> =
-                best_map.into_values().collect();
-            final_list.sort_by(|a, b| {
-                let lhs = &a.1 * &b.2;
-                let rhs = &b.1 * &a.2;
-                rhs.cmp(&lhs)
-                    .then_with(|| a.0.len().cmp(&b.0.len()))
-                    .then_with(|| a.0.cmp(&b.0))
-            });
-            final_list.truncate(cap);
-            for (path, n, d, _) in &final_list {
-                (self.emit)(path, n, d)?;
+            let mut sorted_buckets: [Vec<(Vec<usize>, BigUint, BigUint, f64)>; HOP_BUCKET_COUNT] =
+                std::array::from_fn(|_| Vec::new());
+            for (b_idx, bucket_map) in self.best_by_pool_set.iter_mut().enumerate() {
+                let mut list: Vec<(Vec<usize>, BigUint, BigUint, f64)> =
+                    std::mem::take(bucket_map).into_values().collect();
+                list.sort_by(|a, b| {
+                    let lhs = &a.1 * &b.2;
+                    let rhs = &b.1 * &a.2;
+                    rhs.cmp(&lhs)
+                        .then_with(|| a.0.len().cmp(&b.0.len()))
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+                sorted_buckets[b_idx] = list;
+            }
+
+            // Emit round-robin across hop buckets (2-hop, 3-hop, 4-hop, 5..=6-hop) up to `cap`
+            // so higher raw-spread 5..=6-hop cycles can never evict 2-hop / 3-hop short cycles.
+            let mut emitted = 0usize;
+            let mut rank = 0usize;
+            while emitted < cap {
+                let mut progressed = false;
+                for bucket_list in &sorted_buckets {
+                    if let Some((path, n, d, _)) = bucket_list.get(rank) {
+                        (self.emit)(path, n, d)?;
+                        emitted += 1;
+                        progressed = true;
+                        if emitted >= cap {
+                            break;
+                        }
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+                rank += 1;
             }
         }
         Ok((self.joins, self.closed))
@@ -2325,8 +2404,8 @@ where
         effective_required_mask,
         max_results_cap: overlay.max_results.filter(|&k| k > 0).map(|k| k as usize),
         emitted_keys: FxHashSet::default(),
-        best_by_pool_set: FxHashMap::default(),
-        min_kept_ratio: 0.0,
+        best_by_pool_set: std::array::from_fn(|_| FxHashMap::default()),
+        min_kept_ratio: [0.0; HOP_BUCKET_COUNT],
         joins: 0,
         closed: 0,
         emit,
@@ -3505,6 +3584,105 @@ mod tests {
                 .iter()
                 .any(|c| c.0 == vec![winning_e1, winning_e2, winning_e3, close_edge]),
             "exact cutoff pruning must never drop the superior 3-hop path"
+        );
+    }
+
+    #[test]
+    fn hop_bucketed_collector_preserves_2hop_and_3hop_against_deep_cycles() {
+        // Token 0 = WETH (funded), 1 = USDC, 2..30 = intermediate tokens.
+        let token_names: Vec<String> = (0..32).map(|i| format!("t{i}")).collect();
+        let token_refs: Vec<&str> = token_names.iter().map(|s| s.as_str()).collect();
+        let mut edges = Vec::new();
+        let mut pool_id = 0u32;
+
+        // Active overlay trigger edge: 0 -> 1 (rate 1.005)
+        let ov_edge = edges.len();
+        edges.push((0, 1, pool_id, 10_000, 10_000, Some((10_000, 10_000))));
+        pool_id += 1;
+
+        // 2-hop return edge: 1 -> 0 (rate 1.002 -> 2-hop total ~1.00701, +70 bps)
+        let ret_2hop = edges.len();
+        edges.push((1, 0, pool_id, 10_020, 10_000, Some((10_020, 10_000))));
+        pool_id += 1;
+
+        // 3-hop return path: 1 -> 2 -> 0 (rate 1.003 * 1.003 -> 3-hop total ~1.01105, +110 bps)
+        let e3_a = edges.len();
+        edges.push((1, 2, pool_id, 10_030, 10_000, Some((10_030, 10_000))));
+        pool_id += 1;
+        let e3_b = edges.len();
+        edges.push((2, 0, pool_id, 10_030, 10_000, Some((10_030, 10_000))));
+        pool_id += 1;
+
+        // Twelve distinct 4-hop paths: 1 -> m1 -> m2 -> 0 with higher raw spread (+250 bps each!)
+        for k in 0..12u32 {
+            let m1 = 3 + k * 2;
+            let m2 = 4 + k * 2;
+            edges.push((1, m1, pool_id, 10_080, 10_000, Some((10_080, 10_000))));
+            pool_id += 1;
+            edges.push((m1, m2, pool_id, 10_080, 10_000, Some((10_080, 10_000))));
+            pool_id += 1;
+            edges.push((m2, 0, pool_id, 10_080, 10_000, Some((10_080, 10_000))));
+            pool_id += 1;
+        }
+
+        let session = init_session(&edges, &token_refs, pool_id, None);
+        let hubs: Vec<u32> = vec![0, 1, 2];
+        session
+            .build_frozen_closure_with_hops(&hubs, true, 3)
+            .unwrap();
+
+        let overlays = [(ov_edge as u32, true, 10_050u32, 10_000u32, 1u8)];
+        let indices: Vec<u32> = vec![overlays[0].0];
+        let has_value: Vec<u8> = vec![1];
+        let val_float: Vec<f64> = vec![1.005];
+        let quote_float: Vec<f64> = vec![1.005];
+        let role_mask: Vec<u8> = vec![1];
+        let (words, offsets) = pack_u32_words(&[(10_050, 10_000, Some((10_050, 10_000)))]);
+        let mut out: Vec<Vec<usize>> = Vec::new();
+        session
+            .enumerate_with_frozen_closure_slices(
+                CompactJointOverlaySlices {
+                    indices: &indices,
+                    has_value: &has_value,
+                    val_float: &val_float,
+                    quote_float: &quote_float,
+                    bigint_words: &words,
+                    bigint_offsets: &offsets,
+                    signal_buys: &[],
+                    signal_sells: &[],
+                    funding_tokens: &[0],
+                    funding_empty: false,
+                    min_spread_bps: 10.0,
+                    max_hops: 4.0,
+                    allow_repeated_pools: false,
+                    allow_repeated_tokens: false,
+                    allow_protocol_repeats: true,
+                    prefix_pruning_enabled: false,
+                    max_prefix_drawdown_bps: 100.0,
+                    hop_tokens_per_step: 0.0,
+                    deadline_at_ms: f64::INFINITY,
+                    threads: 1,
+                    memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
+                    max_results: Some(8),
+                    require_overlay_edge: true,
+                    overlay_role_mask: Some(&role_mask),
+                    required_role_mask: 1,
+                },
+                |path, _, _| {
+                    out.push(path.to_vec());
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        assert!(out.len() <= 8, "emitted cycles must obey max_results=8");
+        assert!(
+            out.iter().any(|p| p == &vec![ov_edge, ret_2hop]),
+            "2-hop short cycle must survive despite 12 higher-spread 4-hop cycles"
+        );
+        assert!(
+            out.iter().any(|p| p == &vec![ov_edge, e3_a, e3_b]),
+            "3-hop short cycle must survive despite 12 higher-spread 4-hop cycles"
         );
     }
 }

@@ -4405,17 +4405,33 @@ impl JointSessionState {
         };
 
         if let Some(max_res) = overlay.max_results.filter(|&k| k > 0) {
+            const JOINT_HOP_BUCKETS: usize = 4;
+            #[inline]
+            fn joint_hop_bucket(hops: usize) -> usize {
+                match hops {
+                    0..=2 => 0,
+                    3 => 1,
+                    4 => 2,
+                    _ => 3,
+                }
+            }
             let cap = max_res as usize;
-            let mut best_by_pool_set: FxHashMap<Vec<u32>, (Vec<usize>, BigUint, BigUint, f64)> =
-                FxHashMap::with_capacity_and_hasher(cap * 2, Default::default());
-            let mut min_kept_ratio = 0.0f64;
+            let mut best_by_pool_set: [FxHashMap<Vec<u32>, (Vec<usize>, BigUint, BigUint, f64)>;
+                JOINT_HOP_BUCKETS] = std::array::from_fn(|_| {
+                FxHashMap::with_capacity_and_hasher(cap, Default::default())
+            });
+            let mut min_kept_ratio = [0.0f64; JOINT_HOP_BUCKETS];
 
             let mut collect = |g: &JointGraph<'_>, path: &[usize], n: &BigUint, d: &BigUint| {
                 if !path_satisfies_roles(g.overlay, path) {
                     return;
                 }
+                let b_idx = joint_hop_bucket(path.len());
                 let ratio = fast_positive_ratio_float(n, d);
-                if best_by_pool_set.len() >= cap && ratio.is_finite() && ratio < min_kept_ratio * 0.9999 {
+                if best_by_pool_set[b_idx].len() >= cap
+                    && ratio.is_finite()
+                    && ratio < min_kept_ratio[b_idx] * 0.9999
+                {
                     return;
                 }
                 let mut pool_key: Vec<u32> = Vec::with_capacity(path.len() * 2);
@@ -4425,7 +4441,8 @@ impl JointSessionState {
                 }
                 pool_key.sort_unstable();
                 pool_key.dedup();
-                match best_by_pool_set.get_mut(&pool_key) {
+                let bucket = &mut best_by_pool_set[b_idx];
+                match bucket.get_mut(&pool_key) {
                     Some(prev) => {
                         let better = (n * &prev.2) > (&prev.1 * d);
                         if better {
@@ -4433,18 +4450,18 @@ impl JointSessionState {
                         }
                     }
                     None => {
-                        best_by_pool_set.insert(pool_key, (path.to_vec(), n.clone(), d.clone(), ratio));
-                        if best_by_pool_set.len() >= cap * 4 {
-                            let mut entries: Vec<_> = best_by_pool_set.drain().collect();
+                        bucket.insert(pool_key, (path.to_vec(), n.clone(), d.clone(), ratio));
+                        if bucket.len() >= cap * 4 {
+                            let mut entries: Vec<_> = bucket.drain().collect();
                             entries.sort_by(|a, b| {
                                 b.1 .3
                                     .partial_cmp(&a.1 .3)
                                     .unwrap_or(std::cmp::Ordering::Equal)
                             });
                             entries.truncate(cap);
-                            min_kept_ratio = entries.last().map(|e| e.1 .3).unwrap_or(0.0);
+                            min_kept_ratio[b_idx] = entries.last().map(|e| e.1 .3).unwrap_or(0.0);
                             for (k, v) in entries {
-                                best_by_pool_set.insert(k, v);
+                                bucket.insert(k, v);
                             }
                         }
                     }
@@ -4537,18 +4554,38 @@ impl JointSessionState {
                 )?;
             }
 
-            let mut final_list: Vec<(Vec<usize>, BigUint, BigUint, f64)> =
-                best_by_pool_set.into_values().collect();
-            final_list.sort_by(|a, b| {
-                let lhs = &a.1 * &b.2;
-                let rhs = &b.1 * &a.2;
-                rhs.cmp(&lhs)
-                    .then_with(|| a.0.len().cmp(&b.0.len()))
-                    .then_with(|| a.0.cmp(&b.0))
-            });
-            final_list.truncate(cap);
-            for (path, n, d, _) in &final_list {
-                emit(path, n, d)?;
+            let mut sorted_buckets: [Vec<(Vec<usize>, BigUint, BigUint, f64)>; JOINT_HOP_BUCKETS] =
+                std::array::from_fn(|_| Vec::new());
+            for (b_idx, bucket_map) in best_by_pool_set.into_iter().enumerate() {
+                let mut list: Vec<(Vec<usize>, BigUint, BigUint, f64)> =
+                    bucket_map.into_values().collect();
+                list.sort_by(|a, b| {
+                    let lhs = &a.1 * &b.2;
+                    let rhs = &b.1 * &a.2;
+                    rhs.cmp(&lhs)
+                        .then_with(|| a.0.len().cmp(&b.0.len()))
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+                sorted_buckets[b_idx] = list;
+            }
+            let mut emitted = 0usize;
+            let mut rank = 0usize;
+            while emitted < cap {
+                let mut progressed = false;
+                for bucket_list in &sorted_buckets {
+                    if let Some((path, n, d, _)) = bucket_list.get(rank) {
+                        emit(path, n, d)?;
+                        emitted += 1;
+                        progressed = true;
+                        if emitted >= cap {
+                            break;
+                        }
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+                rank += 1;
             }
         } else if effective_required_mask != 0 {
             execute_joint_graph(

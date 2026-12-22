@@ -752,6 +752,7 @@ export interface BlockScanRuntimeLoopDependencies {
   readonly amountSelectorFactory?: (context: {
     readonly source: CanonicalSource;
     readonly effectiveMids?: import("./blockscan-effective-mid.js").EffectiveMidSnapshot;
+    readonly graphEdges?: readonly TokenEdge[];
     readonly workerIndex: number;
     readonly simulate: (plan: ResolvedPlan, control: TrialControl) => Promise<SimulationResult>;
     readonly simulateBatch?: (plans: readonly ResolvedPlan[], control: TrialControl) => Promise<readonly SimulationResult[]>;
@@ -4733,6 +4734,7 @@ export class BlockScanRuntimeLoop {
         { length: solverQuoteWorkers },
         (_, workerIndex) => this.deps.amountSelectorFactory
           ? this.deps.amountSelectorFactory({ source: exactSource, workerIndex, effectiveMids: amountPricingSnapshot?.effectiveMids,
+              graphEdges: amountPricingSnapshot?.graph.edges,
               simulate: (plan, control) => simulateAmount(plan, control),
               ...(directFinalSimulation?.simulateBatch
                 ? { simulateBatch: (plans, control) => simulateAmountBatch(plans, control) }

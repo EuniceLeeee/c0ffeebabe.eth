@@ -27,13 +27,28 @@ export type { BotVmV4CompileOptions };
  * @param options - Optional BotVM v4 dynamic execution capabilities & warm allowances.
  * @returns Packed opcode bytes ready for BotVM.execute() / BotVM.executeRaw().
  */
+function rootHasProfitTailLegs(node: ResolvedPlanNode): boolean {
+  if (node.adapterId === "runtime-amount-flow" && node.params.profitTailLegs !== undefined) {
+    return true;
+  }
+  for (const child of node.children) {
+    if (rootHasProfitTailLegs(child)) return true;
+  }
+  return false;
+}
+
 export function compilePlan(
   root: ResolvedPlanNode,
   executor: string,
   options?: BotVmV4CompileOptions,
 ): Uint8Array {
-  if (options !== undefined) {
-    const v4 = compileResolvedPlanForBotVmV4(root, executor, compileNode, options);
+  if (options !== undefined || rootHasProfitTailLegs(root)) {
+    const v4 = compileResolvedPlanForBotVmV4(
+      root,
+      executor,
+      compileNode,
+      options ?? { forceBotVmV4: true },
+    );
     if (v4 !== null) return v4;
   }
   return compileNode(root, executor);

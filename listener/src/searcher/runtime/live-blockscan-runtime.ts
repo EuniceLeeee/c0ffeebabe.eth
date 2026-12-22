@@ -1800,7 +1800,11 @@ export async function maybeSubmitBlockScanAtomic(params: {
     });
   };
 
-  if (!shouldRunFinalVerify(resolved.netProfit, resolved.flashAmount, config.finalVerifyFloorBps)) {
+  const flashBasisForProfitBps =
+    resolved.flashAmountWeth !== undefined && resolved.flashAmountWeth > 0n
+      ? resolved.flashAmountWeth
+      : resolved.flashAmount;
+  if (!shouldRunFinalVerify(resolved.netProfit, flashBasisForProfitBps, config.finalVerifyFloorBps)) {
     const error =
       `quoteProfit ${resolved.netProfit} below final verify floor ` +
       `${config.finalVerifyFloorBps}bps`;
@@ -2227,8 +2231,8 @@ export async function maybeSubmitBlockScanAtomic(params: {
     }
 
     if (
-      resolved.flashAmount > 0n &&
-      sim.netProfit * 10000n > resolved.flashAmount * config.maxProfitBpsOfFlash
+      flashBasisForProfitBps > 0n &&
+      sim.netProfit * 10000n > flashBasisForProfitBps * config.maxProfitBpsOfFlash
     ) {
       const error =
         `phantom profit ${sim.netProfit} > ${config.maxProfitBpsOfFlash}bps of ` +

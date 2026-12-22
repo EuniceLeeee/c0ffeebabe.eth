@@ -33,13 +33,14 @@ export {
   normalizeOwnerPrivateKey,
   parseExplicitOrderflowSources,
   resolveClientPammOverlayMode,
+  resolveDefaultOptionalOrderflowSources,
   resolveSelectedOptionalOrderflowSources,
   strategyRequiresMevBlockerKey,
 };
 
 export function parseClientArgs(args) {
   let mode = 'check', blocks = 2500, resumePrices, freshPrices = false, profitMode, catchupSource, strategy, pammOverlay;
-  let orderflowSources, servoFlag, mevShareFlag;
+  let orderflowSources, servoFlag, mevShareFlag, sshTarget;
   const modes = args.filter(value => ['--check', '--broadcast', '--status', '--stop'].includes(value));
   assert(modes.length <= 1, 'choose one mode');
   if (modes.length) mode = modes[0].slice(2);
@@ -94,6 +95,18 @@ export function parseClientArgs(args) {
       pammOverlay = value === '0' ? 'off' : value === '1' ? 'live' : value;
     } else if (key === '--orderflow-sources') {
       orderflowSources = parseExplicitOrderflowSources(value);
+    } else if (key === '--ssh-target') {
+      assert(
+        typeof value === 'string' &&
+          /^(?:[a-zA-Z0-9][a-zA-Z0-9._-]*@)?[a-zA-Z0-9][a-zA-Z0-9._-]*(?::[1-9][0-9]{0,4})?$/.test(value),
+        'invalid --ssh-target',
+      );
+      const colonIdx = value.lastIndexOf(':');
+      if (colonIdx > 0) {
+        const portNum = Number(value.slice(colonIdx + 1));
+        assert(Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535, 'invalid --ssh-target port');
+      }
+      sshTarget = value;
     } else throw new Error('unknown option');
   }
   assert(!(freshPrices && resumePrices === '1'), 'cannot combine --fresh-prices with --resume-prices 1');
@@ -119,18 +132,38 @@ export function parseClientArgs(args) {
     enableMevShare: mevShareFlag,
     useStrategyDefaults: ['check', 'broadcast'].includes(mode),
   });
-  return { mode, blocks, resumePrices, freshPrices, profitMode, catchupSource, strategy, pammOverlay, selectedOptionalSources };
+  return {
+    mode,
+    blocks,
+    resumePrices,
+    freshPrices,
+    profitMode,
+    catchupSource,
+    strategy,
+    pammOverlay,
+    selectedOptionalSources,
+    ...(sshTarget === undefined ? {} : { sshTarget }),
+  };
 }
 
 export async function main(args) {
   failureStage = 'argument validation';
-  const { mode, blocks, resumePrices, freshPrices, profitMode, catchupSource, strategy, pammOverlay, selectedOptionalSources } = parseClientArgs(args);
+  const { mode, blocks, resumePrices, freshPrices, profitMode, catchupSource, strategy, pammOverlay, selectedOptionalSources, sshTarget } = parseClientArgs(args);
   const isBackrunPermit = strategy !== undefined && strategy !== 'blockscan';
   failureStage = 'reading public launcher configuration';
   const folder = dirname(new URL(import.meta.url).pathname);
   const config = JSON.parse(readFileSync(join(folder, 'cloud-live-client.json'), 'utf8'));
+  const effectiveSshTarget = sshTarget ?? config.sshTarget;
   // Only public deployment coordinates are read for check/status/stop.
-  for (const key of ['configuration', 'instance', 'project', 'zone']) assert(/^[a-zA-Z0-9._-]+$/.test(config[key]));
+  if (effectiveSshTarget !== undefined) {
+    assert(
+      typeof effectiveSshTarget === 'string' &&
+        /^(?:[a-zA-Z0-9][a-zA-Z0-9._-]*@)?[a-zA-Z0-9][a-zA-Z0-9._-]*(?::[1-9][0-9]{0,4})?$/.test(effectiveSshTarget),
+      'invalid sshTarget',
+    );
+  } else {
+    for (const key of ['configuration', 'instance', 'project', 'zone']) assert(/^[a-zA-Z0-9._-]+$/.test(config[key]));
+  }
   for (const key of ['node', 'launcher']) assert(/^\/[a-zA-Z0-9/_.-]+$/.test(config[key]));
   if (config.profile !== undefined) assert(/^\/[a-zA-Z0-9/_.-]+$/.test(config.profile));
   let input;
@@ -161,9 +194,22 @@ export async function main(args) {
     ...(pammOverlay === undefined ? [] : ['--pamm-overlay', pammOverlay]),
     ...(selectedOptionalSources.length === 0 ? [] : ['--orderflow-sources', selectedOptionalSources.join(',')]),
     ...(config.profile === undefined ? [] : ['--profile', config.profile])].join(' ');
-  const child = spawn('gcloud', ['--configuration=' + config.configuration, 'compute', 'ssh', config.instance,
-    '--project=' + config.project, '--zone=' + config.zone, '--tunnel-through-iap', '--quiet', '--command=' + remote, '--', '-T'],
-    { stdio: [input === undefined ? 'ignore' : 'pipe', 'inherit', 'inherit'] });
+  let child;
+  if (effectiveSshTarget !== undefined) {
+    const colonIdx = effectiveSshTarget.lastIndexOf(':');
+    const sshHost = colonIdx > 0 ? effectiveSshTarget.slice(0, colonIdx) : effectiveSshTarget;
+    const sshPort = colonIdx > 0 ? effectiveSshTarget.slice(colonIdx + 1) : undefined;
+    if (sshPort !== undefined) {
+      const portNum = Number(sshPort);
+      assert(Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535, 'invalid sshTarget port');
+    }
+    child = spawn('ssh', ['-T', '-o', 'BatchMode=yes', ...(sshPort ? ['-p', sshPort] : []), sshHost, remote],
+      { stdio: [input === undefined ? 'ignore' : 'pipe', 'inherit', 'inherit'] });
+  } else {
+    child = spawn('gcloud', ['--configuration=' + config.configuration, 'compute', 'ssh', config.instance,
+      '--project=' + config.project, '--zone=' + config.zone, '--tunnel-through-iap', '--quiet', '--command=' + remote, '--', '-T'],
+      { stdio: [input === undefined ? 'ignore' : 'pipe', 'inherit', 'inherit'] });
+  }
   if (input !== undefined) child.stdin.end(input);
   const result = await new Promise((done, fail) => { child.once('close', done); child.once('error', fail); });
   failureStage = 'cloud command response';

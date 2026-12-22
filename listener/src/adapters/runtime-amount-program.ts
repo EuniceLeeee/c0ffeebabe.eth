@@ -390,6 +390,9 @@ export const runtimeAmountFlowAdapter: ActionAdapter = {
   matchTrace: () => false,
   encode(node, executor) {
     if (typeof node.params.legs !== "string" || node.children.length || node.amount <= 0n) throw new Error("runtime flow shape");
+    if (node.params.profitTailLegs !== undefined) {
+      throw new Error("runtime flow profitTailLegs requires BotVM v4 dynamic lowering");
+    }
     const tolerance = node.params.quoteToleranceRawUnits ?? 0n;
     if (typeof tolerance !== "bigint") throw new Error("runtime flow tolerance type");
     assertExecutionRounding(tolerance);

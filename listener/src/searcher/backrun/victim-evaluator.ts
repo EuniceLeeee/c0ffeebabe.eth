@@ -267,6 +267,7 @@ export interface BackrunRouteCompiler {
   }): {
     readonly executeCalldataHex: string;
     readonly profitToken: string;
+    readonly tailConversionEdgeId?: string;
     readonly rotatedEdgeIds?: readonly string[];
     readonly maxFlashAmount?: bigint;
     readonly maxFlashAmountWeth?: bigint;
@@ -286,6 +287,7 @@ export interface BackrunRouteCompiler {
     readonly amountIn: bigint;
     readonly executeCalldataHex: string;
     readonly profitToken: string;
+    readonly tailConversionEdgeId?: string;
     readonly rotatedEdgeIds?: readonly string[];
     readonly maxFlashAmount?: bigint;
     readonly maxFlashAmountWeth?: bigint;
@@ -674,11 +676,57 @@ function decodeBalancePair(returnData: string): { ownerBal: bigint; coinbaseBal:
   };
 }
 
+/**
+ * Reserves hard guaranteed R3a evaluation seats for 2–3 hop low-gas short cycles
+ * (`shortQuota = min(shortCount, max(1, maxCycles - 1))` when `maxCycles >= 2`),
+ * preventing 771k–2.1M gas 5–6 hop cycles with higher theoretical mid-price spread
+ * from crowding out 200k–380k gas 2–3 hop cycles before EVM gas simulation.
+ */
+export function selectShortProtectedR3aCycles(
+  distinctPoolCandidates: readonly BackrunOverlayCycleCandidate[],
+  maxCycles: number,
+): BackrunOverlayCycleCandidate[] {
+  if (maxCycles <= 0 || distinctPoolCandidates.length === 0) return [];
+  if (distinctPoolCandidates.length <= maxCycles) {
+    return distinctPoolCandidates.slice(0, maxCycles);
+  }
+  if (maxCycles === 1) {
+    const firstShort = distinctPoolCandidates.find((c) => c.edgeIds.length <= 3);
+    return [firstShort ?? distinctPoolCandidates[0]!];
+  }
+  const shortCycles = distinctPoolCandidates.filter((c) => c.edgeIds.length <= 3);
+  if (shortCycles.length === 0) {
+    return distinctPoolCandidates.slice(0, maxCycles);
+  }
+
+  const shortQuota = Math.min(shortCycles.length, Math.max(1, maxCycles - 1));
+  const picked = new Set<BackrunOverlayCycleCandidate>();
+
+  if (shortQuota >= 2) {
+    const best2Hop = shortCycles.find((c) => c.edgeIds.length <= 2);
+    const best3Hop = shortCycles.find((c) => c.edgeIds.length === 3);
+    if (best2Hop) picked.add(best2Hop);
+    if (best3Hop && picked.size < shortQuota) picked.add(best3Hop);
+  }
+  for (const sc of shortCycles) {
+    if (picked.size >= shortQuota) break;
+    picked.add(sc);
+  }
+  for (const cand of distinctPoolCandidates) {
+    if (picked.size >= maxCycles) break;
+    picked.add(cand);
+  }
+  // Preserve input spread-descending order among the selected R3a candidates.
+  return distinctPoolCandidates.filter((c) => picked.has(c)).slice(0, maxCycles);
+}
+
 interface SolverTrial {
   readonly cycleIndex: number;
   readonly routeId: string;
   readonly edgeIds: readonly string[];
+  readonly flashToken?: string;
   readonly profitToken: string;
+  readonly tailConversionEdgeId?: string;
   readonly amountInRaw: bigint;
   readonly amountInWeth: bigint;
   readonly seedAmountRaw: bigint;
@@ -1978,7 +2026,7 @@ export class VictimOverlayEvaluator {
           allowRepeatedPools: this.allowRepeatedPools,
           allowRepeatedTokens: this.allowRepeatedTokens,
           allowProtocolRepeats: this.allowProtocolRepeats,
-          maxCandidates: Math.max(8, bucketCfg.maxCycles * 2),
+          maxCandidates: Math.max(16, bucketCfg.maxCycles * 4),
           deadlineAtMs: bucketCfg.enumDeadlineAtMs,
           skipColdEndpointScan: true,
           ...(bucketCfg.strictEnumDeadline ? { strictDeadline: true } : {}),
@@ -2008,6 +2056,7 @@ export class VictimOverlayEvaluator {
         const fastDistinctCycles: BackrunOverlayCycleCandidate[] = [];
         const slowWrapperCycles: BackrunOverlayCycleCandidate[] = [];
         const seenPoolSets = new Set<string>();
+        const distinctScanCap = Math.max(16, bucketCfg.maxCycles * 4);
         for (const cand of enumRes.candidates) {
           const poolSetKey = cand.edgeIds
             .map((id) => this.opts.graph.getEdge(id)?.instanceKey ?? id)
@@ -2022,14 +2071,15 @@ export class VictimOverlayEvaluator {
           } else {
             slowWrapperCycles.push(cand);
           }
-          if (fastDistinctCycles.length >= bucketCfg.maxCycles) break;
+          if (fastDistinctCycles.length >= distinctScanCap) break;
         }
         for (const c of slowWrapperCycles.slice(0, 2)) {
           for (const eid of c.edgeIds) deferredBackgroundWarmEdges.add(eid);
         }
-        const distinctCycles: BackrunOverlayCycleCandidate[] = (
-          fastDistinctCycles.length > 0 ? fastDistinctCycles : slowWrapperCycles
-        ).slice(0, bucketCfg.maxCycles);
+        const distinctCycles: BackrunOverlayCycleCandidate[] = selectShortProtectedR3aCycles(
+          fastDistinctCycles.length > 0 ? fastDistinctCycles : slowWrapperCycles,
+          bucketCfg.maxCycles,
+        );
 
         const r3aStart = performance.now();
         const coarseTrials: SolverTrial[] = [];
@@ -2125,7 +2175,11 @@ export class VictimOverlayEvaluator {
                   cycleIndex: cIdx,
                   routeId,
                   edgeIds: compiled.rotatedEdgeIds ?? cycleEdgeIds,
+                  flashToken,
                   profitToken: compiled.profitToken,
+                  ...(compiled.tailConversionEdgeId !== undefined
+                    ? { tailConversionEdgeId: compiled.tailConversionEdgeId }
+                    : {}),
                   amountInRaw: compiled.amountIn,
                   amountInWeth: compiled.amountInWeth,
                   seedAmountRaw: 0n,
@@ -2159,7 +2213,11 @@ export class VictimOverlayEvaluator {
                   cycleIndex: cIdx,
                   routeId,
                   edgeIds: compiled.rotatedEdgeIds ?? cycleEdgeIds,
+                  flashToken,
                   profitToken: compiled.profitToken,
+                  ...(compiled.tailConversionEdgeId !== undefined
+                    ? { tailConversionEdgeId: compiled.tailConversionEdgeId }
+                    : {}),
                   amountInRaw,
                   amountInWeth: effectiveWethAmt,
                   seedAmountRaw: 0n,
@@ -2315,10 +2373,11 @@ export class VictimOverlayEvaluator {
                   materializePlanAtAmount: (amtRaw) => {
                     const existing = metaByAmount.get(amtRaw);
                     if (existing?.plan) return { plan: existing.plan, meta: existing };
+                    const borrowTok = first.flashToken ?? first.profitToken;
                     const amtWeth =
-                      first.profitToken.toLowerCase() === WETH_LOWER
+                      borrowTok.toLowerCase() === WETH_LOWER
                         ? amtRaw
-                        : (this.opts.graph.valueTokenInWeth(first.profitToken, amtRaw) ?? first.amountInWeth);
+                        : (this.opts.graph.valueTokenInWeth(borrowTok, amtRaw) ?? first.amountInWeth);
                     const compiled = compiler.compileCycleExecution({
                       edgeIds: first.edgeIds,
                       amountInWeth: amtWeth,
@@ -2334,7 +2393,11 @@ export class VictimOverlayEvaluator {
                       cycleIndex: first.cycleIndex,
                       routeId: first.routeId,
                       edgeIds: compiled.rotatedEdgeIds ?? first.edgeIds,
+                      ...(first.flashToken !== undefined ? { flashToken: first.flashToken } : {}),
                       profitToken: compiled.profitToken,
+                      ...(compiled.tailConversionEdgeId !== undefined
+                        ? { tailConversionEdgeId: compiled.tailConversionEdgeId }
+                        : {}),
                       amountInRaw: amtRaw,
                       amountInWeth: amtWeth,
                       seedAmountRaw: first.seedAmountRaw,
@@ -2614,7 +2677,11 @@ export class VictimOverlayEvaluator {
             loweringReceipt?: StaticLoweringSimReceipt,
             candidatePreRefundInnerGasUsed?: bigint,
           ): BackrunEvaluatedWave | { readonly failedOutcome: BackrunEvaluationOutcome } => {
-            const guard = quoteGuard(trial.edgeIds);
+            const executedEdgeIds =
+              trial.tailConversionEdgeId !== undefined
+                ? [...trial.edgeIds, trial.tailConversionEdgeId]
+                : trial.edgeIds;
+            const guard = quoteGuard(executedEdgeIds);
             if (guard.checkQuoteValidity?.() || !sim.success || sim.grossProfit <= 0n || sim.gasUsed <= 0n) {
               return { failedOutcome: "final_verification_failed" };
             }
@@ -2662,7 +2729,7 @@ export class VictimOverlayEvaluator {
             return {
               wave: waveNum, victimTxHash: tx.hash, targetBlock, replacementUuid, ...bucketWaveMeta,
               ...guard,
-              edgeIds: trial.edgeIds, amountInWeth: trial.amountInWeth, profitToken,
+              edgeIds: executedEdgeIds, amountInWeth: trial.amountInWeth, profitToken,
               expectedGrossProfitRaw: sim.grossProfit, expectedGrossProfitWeth: grossWeth,
               ...(selected.wethPayment ? { wethPayment: selected.wethPayment }
                 : { tokenPaymentInput: Object.freeze(paymentInput) }),
@@ -3078,17 +3145,21 @@ export class VictimOverlayEvaluator {
 
               const packCandidates: PackableCycleCandidate<CoarseWinner>[] = [];
               for (const w of coarseBatchRes.winners) {
+                const conflictEdgeIds =
+                  w.trial.tailConversionEdgeId !== undefined
+                    ? [...w.trial.edgeIds, w.trial.tailConversionEdgeId]
+                    : w.trial.edgeIds;
                 if (
                   w.trial.profitToken.toLowerCase() !== WETH_LOWER ||
                   w.grossProfitWeth <= 0n ||
                   w.estNetWei <= 0n ||
-                  !standingAllowed(w.trial.edgeIds) ||
-                  quoteGuard(w.trial.edgeIds).checkQuoteValidity?.()
+                  !standingAllowed(conflictEdgeIds) ||
+                  quoteGuard(conflictEdgeIds).checkQuoteValidity?.()
                 ) {
                   continue;
                 }
                 const resSet = new Set<string>();
-                for (const eid of w.trial.edgeIds) {
+                for (const eid of conflictEdgeIds) {
                   const edgeRec = this.opts.graph.getEdge(eid);
                   if (edgeRec) {
                     resSet.add(edgeRec.instanceKey);
@@ -3100,7 +3171,7 @@ export class VictimOverlayEvaluator {
                 }
                 packCandidates.push({
                   cycleIndex: w.trial.cycleIndex,
-                  edgeIds: w.trial.edgeIds,
+                  edgeIds: conflictEdgeIds,
                   conflictResources: [...resSet],
                   profitToken: w.trial.profitToken,
                   amountInWeth: w.trial.amountInWeth,
@@ -3428,10 +3499,11 @@ export class VictimOverlayEvaluator {
                         const refineTrials: SolverTrial[] = [];
                         for (const amtRaw of probeAmountsRaw) {
                           if (amtRaw <= 0n) continue;
+                          const borrowTok = bestTrial.flashToken ?? bestTrial.profitToken;
                           const amtWeth =
-                            bestTrial.profitToken.toLowerCase() === WETH_LOWER
+                            borrowTok.toLowerCase() === WETH_LOWER
                               ? amtRaw
-                              : (this.opts.graph.valueTokenInWeth(bestTrial.profitToken, amtRaw) ?? bestTrial.amountInWeth);
+                              : (this.opts.graph.valueTokenInWeth(borrowTok, amtRaw) ?? bestTrial.amountInWeth);
                           const compiled = compiler.compileCycleExecution({
                             edgeIds: bestTrial.edgeIds,
                             amountInWeth: amtWeth,
@@ -3446,7 +3518,11 @@ export class VictimOverlayEvaluator {
                             cycleIndex: bestTrial.cycleIndex,
                             routeId: bestTrial.routeId,
                             edgeIds: compiled.rotatedEdgeIds ?? bestTrial.edgeIds,
+                            ...(bestTrial.flashToken !== undefined ? { flashToken: bestTrial.flashToken } : {}),
                             profitToken: compiled.profitToken,
+                            ...(compiled.tailConversionEdgeId !== undefined
+                              ? { tailConversionEdgeId: compiled.tailConversionEdgeId }
+                              : {}),
                             amountInRaw: amtRaw,
                             amountInWeth: amtWeth,
                             seedAmountRaw: 0n,

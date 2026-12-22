@@ -1,5 +1,5 @@
-import { MaxUint256, ZeroAddress, getBytes, hexlify } from "ethers";
-import { runtimeProgramScript } from "../../adapters/runtime-amount-program.js";
+import { AbiCoder, MaxUint256, ZeroAddress, getBytes, hexlify, id as keccakId } from "ethers";
+import { RuntimeAmountProgram, runtimeProgramScript } from "../../adapters/runtime-amount-program.js";
 import {
   addressToBytes,
   concatBytes,
@@ -29,6 +29,8 @@ import type { ResolvedPlanNode } from "../../types.js";
 import { decodeBotVmExecuteScript, supportsBotVmV4DynamicOpcodes } from "../coinbase-bribe.js";
 
 const ZERO_ADDR_LOWER = ZeroAddress.toLowerCase();
+const WETH_MAINNET_LOWER = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+const BOTVM_SUBSCRIPT_SELECTOR = keccakId("execSubscript(bytes)").slice(0, 10);
 const MAX_UINT96 = (1n << 96n) - 1n;
 const MAX_UINT128 = (1n << 128n) - 1n;
 const TWO_POW_120 = 1n << 120n;
@@ -1248,6 +1250,7 @@ function scriptContainsV4DynamicOps(buf: Uint8Array, depth = 0): boolean {
   if (depth > 2 || buf.length === 0) return false;
   let pos = 0;
   if (buf[0] === 0x12 && buf.length > 37) pos = 37;
+  else if (buf[0] === 0x17 && buf.length > 31) pos = 31;
   else if (buf[0] === 0x10 && buf.length > 25) pos = 25;
 
   while (pos < buf.length) {
@@ -1385,6 +1388,36 @@ export function compileResolvedPlanForBotVmV4(
   }
   if (cursorTok !== flashTokenLower) return null;
 
+  // Optional 1-hop tail conversion (`flashToken -> WETH`) that swaps ONLY the realized dynamic
+  // `flashToken` profit delta (`postBal - preBal`) into WETH after flashloan principal repayment,
+  // enabling zero-capital-padding `0x17 DYNAMIC_WETH_SWEEP` settlement on pure non-WETH cycles.
+  let profitTailLeg: ParsedFlowLeg | undefined;
+  if (flowNode.params.profitTailLegs !== undefined) {
+    if (typeof flowNode.params.profitTailLegs !== "string" || flashTokenLower === WETH_MAINNET_LOWER) {
+      return null;
+    }
+    let parsedTail: ParsedFlowLeg[];
+    try {
+      parsedTail = JSON.parse(flowNode.params.profitTailLegs) as ParsedFlowLeg[];
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(parsedTail) || parsedTail.length !== 1) return null;
+    const t0 = parsedTail[0];
+    if (
+      !t0 ||
+      typeof t0.tokenIn !== "string" ||
+      typeof t0.tokenOut !== "string" ||
+      typeof t0.program !== "string" ||
+      (t0.inputMode !== undefined && t0.inputMode !== "maximum") ||
+      t0.tokenIn.toLowerCase() !== flashTokenLower ||
+      t0.tokenOut.toLowerCase() !== WETH_MAINNET_LOWER
+    ) {
+      return null;
+    }
+    profitTailLeg = t0;
+  }
+
   const executorLower = executor.toLowerCase();
   const analyzedLegs = legs.map((leg, idx) =>
     analyzeLegForBotVmV4({
@@ -1395,6 +1428,15 @@ export function compileResolvedPlanForBotVmV4(
       warmAllowances: options?.warmAllowances,
     }),
   );
+  const analyzedTail = profitTailLeg
+    ? analyzeLegForBotVmV4({
+        leg: profitTailLeg,
+        executorLower,
+        isFirstHop: false,
+        fixedFirstHopAmount: 0n,
+        warmAllowances: options?.warmAllowances,
+      })
+    : null;
 
   // Check Hop-0 Native Flash-Swap eligibility (0 Morpho!)
   const hop0 = analyzedLegs[0];
@@ -1406,32 +1448,72 @@ export function compileResolvedPlanForBotVmV4(
         hop0Step &&
         hop0Step.kind === "callback_call" &&
         flashAmount <= MAX_UINT128 &&
-        rawMinProfit <= MAX_UINT96 &&
-        legs.slice(1).every((leg, idx) => !legMentionsAddress(leg, analyzedLegs[idx + 1] ?? null, hop0Step.target)),
+        (profitTailLeg !== undefined || rawMinProfit <= MAX_UINT96) &&
+        legs.slice(1).every((leg, idx) => !legMentionsAddress(leg, analyzedLegs[idx + 1] ?? null, hop0Step.target)) &&
+        (!profitTailLeg || !legMentionsAddress(profitTailLeg, analyzedTail, hop0Step.target)),
     );
 
-  // Apply Pool-to-Pool direct piping (`recipient = nextPushPool`) across consecutive hops
+  // Apply Pool-to-Pool direct piping (`recipient = nextPushPool`) across consecutive cycle hops
   applyPoolToPoolDirectPiping(analyzedLegs, legs, executorLower, canUseHop0FlashSwap);
 
-  // Emit hops 1 .. K-1 (with automatic per-leg `0x0e(MaxUint256)` dynamic fallback for exotic legs!)
+  let cycleUsesDynBaseSlot = false;
+  // Emit hops 0 .. K-1 (with automatic per-leg `0x0e(MaxUint256)` dynamic fallback for exotic legs!)
   const emitHopChunk = (idx: number): Uint8Array => {
     const leg = legs[idx]!;
     const analyzed = analyzedLegs[idx];
     const isLast = idx === legs.length - 1;
     if (analyzed) {
       const emitted = emitAnalyzedLeg(analyzed, !isLast);
-      if (emitted) return emitted;
+      if (emitted) {
+        if (!isLast && analyzed.returnCapture.mode === "delta_bal") {
+          cycleUsesDynBaseSlot = true;
+        }
+        return emitted;
+      }
     }
     const progBytes = fastHexBytes(leg.program);
     const seedAmt = idx === 0 ? flashAmount : MaxUint256;
     if (isLast) {
       return runtimeProgramScript(progBytes, seedAmt);
     }
+    cycleUsesDynBaseSlot = true;
     return concatBytes(
       encodeDynSnapBalV4(leg.tokenOut),
       runtimeProgramScript(progBytes, seedAmt),
       encodeDynDeltaBalV4(leg.tokenOut),
     );
+  };
+
+  const wrapWithOptionalWethTail = (cycleCoreBytes: Uint8Array): Uint8Array | null => {
+    if (!profitTailLeg) return null;
+    if (!cycleUsesDynBaseSlot) {
+      const tailChunk =
+        (analyzedTail ? emitAnalyzedLeg(analyzedTail, false) : null) ??
+        runtimeProgramScript(fastHexBytes(profitTailLeg.program), MaxUint256);
+      const converted = concatBytes(
+        encodeDynSnapBalV4(flowNode.tokenIn),
+        cycleCoreBytes,
+        encodeDynDeltaBalV4(flowNode.tokenIn),
+        tailChunk,
+      );
+      return encodeProfitDeltaGuardV4(WETH_MAINNET_LOWER, 1n, converted);
+    }
+    // Cycle touched DYN_BASE_SLOT internally: snapshot pre/post flashToken balance in isolated
+    // RuntimeAmountProgram memory registers (`r[1]`, `r[2]`) and run `cycleCoreBytes` via execSubscript.
+    const balanceOfBotVm = "0x70a08231" + "000000000000000000000000" + executorLower.slice(2);
+    const execSubscriptPayload =
+      BOTVM_SUBSCRIPT_SELECTOR + AbiCoder.defaultAbiCoder().encode(["bytes"], [cycleCoreBytes]).slice(2);
+    const prog = new RuntimeAmountProgram()
+      .call(flowNode.tokenIn, balanceOfBotVm, { static: true })
+      .load(1, 0)
+      .directCall(executorLower, execSubscriptPayload)
+      .call(flowNode.tokenIn, balanceOfBotVm, { static: true })
+      .load(2, 0)
+      .math("sub", 3, 2, 1)
+      .constant(4, 1n)
+      .math("sub", 4, 3, 4)
+      .run(profitTailLeg.program, 3, 5);
+    return encodeProfitDeltaGuardV4(WETH_MAINNET_LOWER, 1n, runtimeProgramScript(prog.bytes(), 1n));
   };
 
   if (canUseHop0FlashSwap && hop0 && hop0Step && hop0Step.kind === "callback_call") {
@@ -1473,8 +1555,13 @@ export function compileResolvedPlanForBotVmV4(
     );
     if (splicedHop0 && splicedHop0.length <= 0xffff) {
       const hop0Call = encodeCallCb(hop0Step.incomingOffset, hop0Step.target, splicedHop0);
+      if (profitTailLeg) {
+        return wrapWithOptionalWethTail(hop0Call);
+      }
       return encodeProfitDeltaGuardV4(flowNode.tokenIn, rawMinProfit, hop0Call);
     }
+    // Reset cycleUsesDynBaseSlot before building full allHopChunks fallback
+    cycleUsesDynBaseSlot = false;
   }
 
   // Standard funded (Morpho / Balancer / Aave) or direct unfunded flow
@@ -1485,6 +1572,9 @@ export function compileResolvedPlanForBotVmV4(
 
   if (isDirectFlow) {
     const body = concatBytes(...allHopChunks);
+    if (profitTailLeg) {
+      return wrapWithOptionalWethTail(body);
+    }
     if (rawMinProfit <= MAX_UINT96) {
       return encodeProfitDeltaGuardV4(flowNode.tokenIn, rawMinProfit, body);
     }
@@ -1508,6 +1598,14 @@ export function compileResolvedPlanForBotVmV4(
   }
   const outer = parseOuterFundingWrapper(root, flowNode, legacyOuterScript, options?.warmAllowances);
   if (!outer || outer.incomingOffset > 0xffff) return null;
+
+  if (profitTailLeg) {
+    const innerCbBody = concatBytes(...allHopChunks, ...outer.repaymentChunks);
+    const splicedOuter = spliceTrailingAbiBytes(outer.callData, outer.outgoingOffset, innerCbBody);
+    if (!splicedOuter || splicedOuter.length > 0xffff) return null;
+    const outerCallCb = encodeCallCb(outer.incomingOffset, outer.provider, splicedOuter);
+    return wrapWithOptionalWethTail(outerCallCb);
+  }
 
   const useTopDeltaGuard = rawMinProfit <= MAX_UINT96;
   const innerCbBody = concatBytes(

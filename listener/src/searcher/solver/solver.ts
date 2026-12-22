@@ -53,6 +53,8 @@ export interface ResolvedPlan {
   netProfit: bigint;
   profitToken: string;
   flashAmount: bigint;
+  /** Optional WETH-equivalent flash notional when non-WETH cycle profit is converted to WETH in-contract. */
+  flashAmountWeth?: bigint;
   templateName: string;
 }
 

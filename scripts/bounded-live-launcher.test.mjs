@@ -19,6 +19,7 @@ import {
   failureEvidence,
   makeRunConfig,
   parseArguments,
+  parseRpcFileEndpoints,
   permitModeForStrategy,
   readWalletBalance,
   receiveKey,
@@ -1194,4 +1195,44 @@ test('evaluateContinuationJournalCompatibility fails closed on L0 mismatch and p
   );
   assert.equal(empty.compatible, true);
   assert.equal(empty.requiresFreshPrices, true);
+});
+
+test('P0-2: parseRpcFileEndpoints validates optional Reth MAINNET_WS_URL & SEARCHER_PUBLIC_MEMPOOL_WS_URL and redactLauncherLine scrubs ws/wss secrets', () => {
+  const minimal = parseRpcFileEndpoints({ MAINNET_RPC_URL: 'http://127.0.0.1:8545' });
+  assert.deepEqual(minimal, { endpoint: 'http://127.0.0.1:8545' });
+
+  const withBlankOptionals = parseRpcFileEndpoints({
+    MAINNET_RPC_URL: 'http://127.0.0.1:8545',
+    MAINNET_WS_URL: '',
+    SEARCHER_PUBLIC_MEMPOOL_WS_URL: null,
+  });
+  assert.deepEqual(withBlankOptionals, { endpoint: 'http://127.0.0.1:8545' });
+
+  const rethHybrid = parseRpcFileEndpoints({
+    MAINNET_RPC_URL: 'http://127.0.0.1:8545',
+    MAINNET_WS_URL: 'ws://127.0.0.1:8546',
+    SEARCHER_PUBLIC_MEMPOOL_WS_URL: 'wss://eth-mainnet.g.alchemy.com/v2/SUPER_SECRET_WS_TOKEN_123456',
+  });
+  assert.deepEqual(rethHybrid, {
+    endpoint: 'http://127.0.0.1:8545',
+    wsEndpoint: 'ws://127.0.0.1:8546',
+    publicMempoolWsEndpoint: 'wss://eth-mainnet.g.alchemy.com/v2/SUPER_SECRET_WS_TOKEN_123456',
+  });
+
+  for (const badDoc of [
+    {},
+    { MAINNET_RPC_URL: '' },
+    { MAINNET_RPC_URL: 'http://127.0.0.1:8545', MAINNET_WS_URL: 'http://127.0.0.1:8546' },
+    { MAINNET_RPC_URL: 'http://127.0.0.1:8545', SEARCHER_PUBLIC_MEMPOOL_WS_URL: 'https://example.com/v2/abc' },
+    { MAINNET_RPC_URL: 'http://127.0.0.1:8545', MAINNET_WS_URL: 'ws://127.0.0.1:8546 with spaces' },
+  ]) {
+    assert.throws(() => parseRpcFileEndpoints(badDoc));
+  }
+
+  const scrubbed = redactLauncherLine(
+    'connected ws://127.0.0.1:8546/secret and wss://eth-mainnet.g.alchemy.com/v2/SUPER_SECRET_WS_TOKEN_123456',
+    [rethHybrid.endpoint, rethHybrid.wsEndpoint, rethHybrid.publicMempoolWsEndpoint],
+  );
+  assert.equal(scrubbed.includes('SUPER_SECRET_WS_TOKEN_123456'), false);
+  assert.equal(scrubbed.includes('8546/secret'), false);
 });

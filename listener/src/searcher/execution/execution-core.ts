@@ -280,6 +280,7 @@ export function createExecutionCore(input: {
             amountSelectorFactory: createBlockScanLiveAmountSelectorFactory({
               executor, quoteConcurrency: simTrialConcurrency, singleFunding: settings.singleFunding,
               simRejects, poolRevertAttributor, record,
+              convertNonWethProfitToWeth: v4DynamicOpcodes && nativeCoinbaseSweep,
             }),
           }),
           solverGridHalfWidth: search.gridHalfWidth,

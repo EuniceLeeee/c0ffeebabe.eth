@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { ADDR } from "../../shared/constants/addresses.js";
 import { assertExecutionRounding } from "../../shared/executor/amount-rounding.js";
 import { blockScanRouteId } from "../blockscan-route-identity.js";
 import { isStateCallAbortedError, withStateCallControl } from "../../shared/state/state-backend.js";
@@ -16,7 +17,10 @@ import { createSimAmountSelector, createTrialLimiter, SimAmountNoOpportunityErro
 import type { AmountSimulation } from "./sim-amount-search.js";
 import { prepareRuntimeSettlement } from "./runtime-settlement.js";
 import {effectiveRowExecutionVerified,effectiveHistoricalRankingHint,type EffectiveMidSnapshot} from "../blockscan-effective-mid.js";
+import { edgeInstanceKey, explicitStateResourceKeys } from "../venues/route-instance-identity.js";
 import type {TokenEdge} from "../planner/token-graph.js";
+
+const WETH_LOWER = ADDR.WETH.toLowerCase();
 
 /** No transport and no mutable last-winner lookup: use the receipt published
  * for this pass, including the authenticated original receipt on a carry.
@@ -54,6 +58,7 @@ export function matchesHistoricalAmountTrial(plan:ResolvedPlan,source:CanonicalS
 export function createBlockScanSimAmountSelector(input: {
   source: CanonicalSource;
   effectiveMids?: EffectiveMidSnapshot;
+  graphEdges?: readonly TokenEdge[];
   executor: string;
   simulate(plan: ResolvedPlan, control: TrialControl): Promise<SimulationResult>;
   /** Shared zero-timer-wait multi-plan SolverBatchProbe execution (same path as Backrun/State-Stream). */
@@ -67,14 +72,23 @@ export function createBlockScanSimAmountSelector(input: {
   fundingId?: string;
   /** Paired execution benchmark control, not an independent search policy. */
   callbackSettlement?: boolean;
+  /** When true (BotVM v4/v5), appends a 1-hop deepest `flashToken -> WETH` tail conversion on non-WETH cycles. */
+  convertNonWethProfitToWeth?: boolean;
 }) {
   // createSimAmountSelector issues fresh options for each solve. Weak ownership
   // prevents reuse across sources, concurrent solves or changed runtime evidence.
+  type PreparedProfitTail = {
+    readonly legsJson: string;
+    readonly amountIn: bigint;
+    readonly amountOut: bigint;
+    readonly resourceKeys: ReadonlySet<string>;
+  };
   type PreparedRoute = {
     legs: Array<import("../../adapters/runtime-amount-program.js").RuntimeAmountLeg & { tokenIn: string; tokenOut: string }> | null;
     legsJson: string; unsupported: number | null;
     recipes: readonly (string | undefined)[];
     settlement: ReturnType<typeof prepareRuntimeSettlement>;
+    profitTail: PreparedProfitTail | null;
     callbackRejectedAtSeed: boolean;
     hintTrial: boolean;
   };
@@ -136,6 +150,124 @@ export function createBlockScanSimAmountSelector(input: {
       if (hintTrial && !runtimeLegs && !creditOnlyRuntimeGap) {
         throw Error("historical screen requires current runtime amount legs");
       }
+      let profitTail: PreparedProfitTail | null = null;
+      const flashTokenLower =
+        plan.opportunity.kind === "block-scan-arb"
+          ? plan.opportunity.flashToken.toLowerCase()
+          : "";
+      if (
+        input.convertNonWethProfitToWeth === true &&
+        runtimeLegs !== null &&
+        flashTokenLower.length > 0 &&
+        flashTokenLower !== WETH_LOWER &&
+        session.buildRuntimeAmountLeg &&
+        input.effectiveMids?.complete &&
+        isDeepStrictEqual(input.effectiveMids.source, input.source)
+      ) {
+        const snap = input.effectiveMids;
+        const usedRes = new Set<string>();
+        for (const ce of plan.tokenPath.edges) {
+          usedRes.add(edgeInstanceKey(ce).toLowerCase());
+          for (const rk of explicitStateResourceKeys(ce) ?? []) usedRes.add(rk.toLowerCase());
+        }
+        type TailCand = {
+          readonly edge: TokenEdge;
+          readonly variantId?: string;
+          readonly amountIn: bigint;
+          readonly amountOut: bigint;
+          readonly resSet: ReadonlySet<string>;
+          readonly backbone: boolean;
+          readonly score: number;
+        };
+        const tailCands: TailCand[] = [];
+        for (const edge of input.graphEdges ?? []) {
+          if (
+            edge.leavesStandingPosition ||
+            edge.edgeKind === "credit" ||
+            edge.tokenIn.toLowerCase() !== flashTokenLower ||
+            edge.tokenOut.toLowerCase() !== WETH_LOWER ||
+            !edge.canonicalEdgeId
+          ) {
+            continue;
+          }
+          const row = snap.rows.get(edge.canonicalEdgeId);
+          if (
+            !row ||
+            row.status !== "quoted" ||
+            typeof row.amountIn !== "bigint" ||
+            row.amountIn <= 0n ||
+            typeof row.amountOut !== "bigint" ||
+            row.amountOut <= 0n ||
+            !effectiveRowExecutionVerified(snap, row, edge)
+          ) {
+            continue;
+          }
+          const instLow = edgeInstanceKey(edge).toLowerCase();
+          if (usedRes.has(instLow)) continue;
+          const resSet = new Set<string>([instLow]);
+          let conflict = false;
+          for (const rk of explicitStateResourceKeys(edge) ?? []) {
+            const rl = rk.toLowerCase();
+            if (usedRes.has(rl)) {
+              conflict = true;
+              break;
+            }
+            resSet.add(rl);
+          }
+          if (conflict) continue;
+          let variantId: string | undefined;
+          if (session.needsPublishedExecutionVariant?.(edge)) {
+            variantId = row.executionVerification?.variantId;
+            if (!variantId) continue;
+          }
+          tailCands.push({
+            edge,
+            variantId,
+            amountIn: row.amountIn,
+            amountOut: row.amountOut,
+            resSet,
+            backbone: edge.score === undefined || edge.score >= 25,
+            score: edge.score ?? 1_000_000,
+          });
+        }
+        tailCands.sort((a, b) => {
+          if (a.backbone !== b.backbone) {
+            if (a.backbone && a.amountOut * b.amountIn * 100n >= b.amountOut * a.amountIn * 98n) return -1;
+            if (b.backbone && b.amountOut * a.amountIn * 100n >= a.amountOut * b.amountIn * 98n) return 1;
+          }
+          const diff = a.amountOut * b.amountIn - b.amountOut * a.amountIn;
+          if (diff !== 0n) return diff > 0n ? -1 : 1;
+          return b.score - a.score;
+        });
+        for (const tc of tailCands.slice(0, 4)) {
+          try {
+            const builtTail = session.buildRuntimeAmountLeg({
+              edge: tc.edge,
+              executor: input.executor,
+              runtimeEvidence: opts.runtimeEvidence ?? [],
+              ...(tc.variantId !== undefined ? { variantId: tc.variantId } : {}),
+            });
+            if (builtTail) {
+              profitTail = {
+                legsJson: JSON.stringify([
+                  {
+                    tokenIn: tc.edge.tokenIn,
+                    tokenOut: ADDR.WETH,
+                    program: builtTail.program,
+                    ...(builtTail.inputMode !== undefined ? { inputMode: builtTail.inputMode } : {}),
+                  },
+                ]),
+                amountIn: tc.amountIn,
+                amountOut: tc.amountOut,
+                resourceKeys: tc.resSet,
+              };
+              break;
+            }
+          } catch {
+            // Try next candidate tail pool cleanly.
+          }
+        }
+      }
       prepared = {
         callbackRejectedAtSeed: false,
         hintTrial,
@@ -143,7 +275,8 @@ export function createBlockScanSimAmountSelector(input: {
         legsJson: JSON.stringify(runtimeLegs),
         unsupported: legs?.filter(leg => leg === null).length ?? null,
         recipes,
-        settlement: hintTrial || input.callbackSettlement === false || !runtimeLegs ||
+        profitTail,
+        settlement: profitTail !== null || hintTrial || input.callbackSettlement === false || !runtimeLegs ||
           !runtimeLegs.at(-1)?.settlement?.deferredInput ||
           plan.tokenPath.edges.some(edge => session.blocksPrefixInversion(edge)) ? null : prepareRuntimeSettlement({
             legs: runtimeLegs, executor: input.executor,
@@ -215,17 +348,40 @@ export function createBlockScanSimAmountSelector(input: {
           for (const action of [...(settlement ? [null] : []), ...actions]) {
             control.signal.throwIfAborted();
             const buildStart = performance.now();
+            const activeTail =
+              action !== null &&
+              runtimeLegs !== null &&
+              prepared.profitTail !== null &&
+              (!action.liquidityResourceKey ||
+                !prepared.profitTail.resourceKeys.has(action.liquidityResourceKey.toLowerCase()))
+                ? prepared.profitTail
+                : null;
             const root = action === null ? settlement! : runtimeLegs ? session.buildFundingRoot({ actionAdapterId: action.actionAdapterId, fundingId: action.fundingId,
               asset: plan.opportunity.flashToken, amount, minProfit: plan.opportunity.targetNetProfit ?? 1n,
               children: [{ adapterId: "runtime-amount-flow", target: input.executor,
                 tokenIn: plan.opportunity.flashToken, tokenOut: plan.opportunity.flashToken, amount,
-                params: { legs: prepared.legsJson, quoteToleranceRawUnits: tolerance, minimumReturn: amount + (plan.opportunity.targetNetProfit ?? 1n) }, children: [] }],
+                params: {
+                  legs: prepared.legsJson,
+                  ...(activeTail ? { profitTailLegs: activeTail.legsJson } : {}),
+                  quoteToleranceRawUnits: tolerance,
+                  minimumReturn: amount + (plan.opportunity.targetNetProfit ?? 1n),
+                }, children: [] }],
             }) : await buildResolvedPlanFromPath(plan.tokenPath, plan.opportunity.flashToken, amount,
               propagated!.amounts, input.executor, controlledState, plan.opportunity.targetNetProfit ?? 1n,
               action.actionAdapterId, propagated!.rawOutputs, session, propagated!.exactHandles, tolerance, action.fundingId);
             if (opts.timing) opts.timing.planBuildMs += performance.now() - buildStart;
-            const candidate: ResolvedPlan = { root, flashAmount: amount, profitToken: plan.opportunity.profitToken,
-              netProfit: 0n, templateName: plan.templateName };
+            const tailFlashWeth =
+              activeTail && activeTail.amountIn > 0n
+                ? (amount * activeTail.amountOut) / activeTail.amountIn
+                : undefined;
+            const candidate: ResolvedPlan = {
+              root,
+              flashAmount: amount,
+              ...(tailFlashWeth !== undefined && tailFlashWeth > 0n ? { flashAmountWeth: tailFlashWeth } : {}),
+              profitToken: activeTail ? ADDR.WETH : plan.opportunity.profitToken,
+              netProfit: 0n,
+              templateName: plan.templateName,
+            };
             const simStart = performance.now();
             let sim: SimulationResult;
             try { sim = await input.simulate(candidate, { ...control,
@@ -394,32 +550,46 @@ export function createBlockScanSimAmountSelector(input: {
                 readonly action: (typeof actionsByIdx)[number][number] | null;
                 readonly candidate: ResolvedPlan;
               }
-              const makeFundedCandidate = (amount: bigint, action: (typeof actionsByIdx)[number][number]): ResolvedPlan => ({
-                root: session.buildFundingRoot({
-                  actionAdapterId: action.actionAdapterId,
-                  fundingId: action.fundingId,
-                  asset: flashToken,
-                  amount,
-                  minProfit,
-                  children: [{
-                    adapterId: "runtime-amount-flow",
-                    target: input.executor,
-                    tokenIn: flashToken,
-                    tokenOut: flashToken,
+              const makeFundedCandidate = (amount: bigint, action: (typeof actionsByIdx)[number][number]): ResolvedPlan => {
+                const activeTail =
+                  prepared.profitTail !== null &&
+                  (!action.liquidityResourceKey ||
+                    !prepared.profitTail.resourceKeys.has(action.liquidityResourceKey.toLowerCase()))
+                    ? prepared.profitTail
+                    : null;
+                const tailFlashWeth =
+                  activeTail && activeTail.amountIn > 0n
+                    ? (amount * activeTail.amountOut) / activeTail.amountIn
+                    : undefined;
+                return {
+                  root: session.buildFundingRoot({
+                    actionAdapterId: action.actionAdapterId,
+                    fundingId: action.fundingId,
+                    asset: flashToken,
                     amount,
-                    params: {
-                      legs: prepared.legsJson,
-                      quoteToleranceRawUnits: tolerance,
-                      minimumReturn: amount + minProfit,
-                    },
-                    children: [],
-                  }],
-                }),
-                flashAmount: amount,
-                profitToken: plan.opportunity.profitToken,
-                netProfit: 0n,
-                templateName: plan.templateName,
-              });
+                    minProfit,
+                    children: [{
+                      adapterId: "runtime-amount-flow",
+                      target: input.executor,
+                      tokenIn: flashToken,
+                      tokenOut: flashToken,
+                      amount,
+                      params: {
+                        legs: prepared.legsJson,
+                        ...(activeTail ? { profitTailLegs: activeTail.legsJson } : {}),
+                        quoteToleranceRawUnits: tolerance,
+                        minimumReturn: amount + minProfit,
+                      },
+                      children: [],
+                    }],
+                  }),
+                  flashAmount: amount,
+                  ...(tailFlashWeth !== undefined && tailFlashWeth > 0n ? { flashAmountWeth: tailFlashWeth } : {}),
+                  profitToken: activeTail ? ADDR.WETH : plan.opportunity.profitToken,
+                  netProfit: 0n,
+                  templateName: plan.templateName,
+                };
+              };
 
               for (let i = 0; i < amounts.length; i++) {
                 input.record?.({
@@ -595,6 +765,7 @@ export function createBlockScanLiveAmountSelectorFactory(input: {
   executor: string;
   quoteConcurrency: number;
   singleFunding?: boolean;
+  convertNonWethProfitToWeth?: boolean;
   simRejects: BlockScanSimRejectCache;
   poolRevertAttributor?: BlockScanPoolRevertAttributor;
   record?(input: {
@@ -604,7 +775,7 @@ export function createBlockScanLiveAmountSelectorFactory(input: {
   }): void;
 }): BlockScanAmountSelectorFactory {
   const runTrial = createTrialLimiter(input.quoteConcurrency);
-  return ({ source, workerIndex, simulate, simulateBatch, effectiveMids }) => {
+  return ({ source, workerIndex, simulate, simulateBatch, effectiveMids, graphEdges }) => {
     let sequence = 0;
     return {
       async solve(plan, state, probe, opts) {
@@ -647,8 +818,10 @@ export function createBlockScanLiveAmountSelectorFactory(input: {
           executor: input.executor,
           runTrial,
           effectiveMids,
+          graphEdges,
           fundingActionId: funding?.adapterId,
           fundingId: funding?.fundingId,
+          convertNonWethProfitToWeth: input.convertNonWethProfitToWeth,
           async simulate(candidate, control) {
             const sim = await simulate(candidate, control);
             if (p > 0n && candidate.flashAmount === p) pTrials.push({ plan: candidate, sim });

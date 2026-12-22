@@ -382,12 +382,16 @@ export function resolveDefaultOptionalOrderflowSources(
   } = {},
 ) {
   assert(PRODUCTION_LIVE_STRATEGIES.includes(strategy), `invalid strategy: ${strategy}`);
-  const applyBackrunDefaults =
+  const applyServoDefault =
     useStrategyDefaults &&
     strategy === "backrun" &&
     orderflowSources === undefined;
-  const effServo = enableServo !== undefined ? Boolean(enableServo) : applyBackrunDefaults;
-  const effMevShare = enableMevShare !== undefined ? Boolean(enableMevShare) : applyBackrunDefaults;
+  const applyMevShareDefault =
+    useStrategyDefaults &&
+    ["backrun", "backrun-all", "backrun-pamm"].includes(strategy) &&
+    orderflowSources === undefined;
+  const effServo = enableServo !== undefined ? Boolean(enableServo) : applyServoDefault;
+  const effMevShare = enableMevShare !== undefined ? Boolean(enableMevShare) : applyMevShareDefault;
   return resolveSelectedOptionalOrderflowSources(strategy, {
     orderflowSources,
     enableServo: effServo,
@@ -573,7 +577,14 @@ export function resolveSupervisorOrderflowCredentials(
 
 export function redactOrderflowCredentials(
   line,
-  { secret, endpoint, mevBlockerKey = undefined, credentialEnv = undefined } = {},
+  {
+    secret,
+    endpoint,
+    wsEndpoint = undefined,
+    publicMempoolWsEndpoint = undefined,
+    mevBlockerKey = undefined,
+    credentialEnv = undefined,
+  } = {},
 ) {
   let out = String(line);
   const registry = getEffectiveOrderflowSourceRegistry();
@@ -601,7 +612,13 @@ export function redactOrderflowCredentials(
   if (typeof endpoint === "string" && endpoint.length > 0) {
     out = out.replaceAll(endpoint, "[RPC_REDACTED]");
   }
-  return out.replace(/https?:\/\/[^\s"<>]+/g, "[URL_REDACTED]");
+  if (typeof wsEndpoint === "string" && wsEndpoint.length > 0) {
+    out = out.replaceAll(wsEndpoint, "[WS_REDACTED]");
+  }
+  if (typeof publicMempoolWsEndpoint === "string" && publicMempoolWsEndpoint.length > 0) {
+    out = out.replaceAll(publicMempoolWsEndpoint, "[MEMPOOL_WS_REDACTED]");
+  }
+  return out.replace(/(?:https?|wss?):\/\/[^\s"<>]+/gi, "[URL_REDACTED]");
 }
 
 export function resolveStrategyOrderflowSources(

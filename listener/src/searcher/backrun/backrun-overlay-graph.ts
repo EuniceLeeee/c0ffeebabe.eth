@@ -2448,13 +2448,46 @@ export class BackrunOverlayGraph {
       });
     };
     const finalize = (rustMs: number, usedFrozenClosure = false): OverlayEnumerateResult => {
-      const candidates = [...dedup.values()]
-        .sort((a, b) => {
-          const diff = b.spreadNum * a.spreadDen - a.spreadNum * b.spreadDen;
-          if (diff !== 0n) return diff > 0n ? 1 : -1;
-          return a.hops - b.hops;
-        })
-        .slice(0, prepared.maxCandidates);
+      const cmpSpreadDesc = (a: BackrunOverlayCycleCandidate, b: BackrunOverlayCycleCandidate): number => {
+        const diff = b.spreadNum * a.spreadDen - a.spreadNum * b.spreadDen;
+        if (diff !== 0n) return diff > 0n ? 1 : -1;
+        return a.hops - b.hops;
+      };
+      const allDeduped = [...dedup.values()];
+      let candidates: BackrunOverlayCycleCandidate[];
+      if (allDeduped.length <= prepared.maxCandidates) {
+        candidates = allDeduped.sort(cmpSpreadDesc);
+      } else {
+        // Bucket by hop count (2-hop, 3-hop, 4-hop, 5..=6-hop) before applying `maxCandidates`
+        // so high-ratio 5..=6-hop cycles can never evict 2-hop / 3-hop short cycles on either
+        // the frozen-closure or Joint-DFS path.
+        const buckets: [
+          BackrunOverlayCycleCandidate[],
+          BackrunOverlayCycleCandidate[],
+          BackrunOverlayCycleCandidate[],
+          BackrunOverlayCycleCandidate[],
+        ] = [[], [], [], []];
+        for (const c of allDeduped) {
+          const bIdx = c.hops <= 2 ? 0 : c.hops === 3 ? 1 : c.hops === 4 ? 2 : 3;
+          buckets[bIdx]!.push(c);
+        }
+        for (const b of buckets) b.sort(cmpSpreadDesc);
+        const selected: BackrunOverlayCycleCandidate[] = [];
+        let rank = 0;
+        while (selected.length < prepared.maxCandidates) {
+          let progressed = false;
+          for (const b of buckets) {
+            if (rank < b.length) {
+              selected.push(b[rank]!);
+              progressed = true;
+              if (selected.length >= prepared.maxCandidates) break;
+            }
+          }
+          if (!progressed) break;
+          rank++;
+        }
+        candidates = selected.sort(cmpSpreadDesc);
+      }
       return {
         candidates,
         signalPairs: prepared.signalPairs,

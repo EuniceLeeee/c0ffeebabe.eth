@@ -746,3 +746,43 @@ test('Gate 3 parity: Smoke isolated boot spawns main.ts with exactly the product
   const launcherArgs = launcherFlags[1].split(',').map((s) => s.trim().replace(/^'|'$/g, ''));
   assert.deepEqual(launcherArgs, [...PRODUCTION_LIVE_RUNTIME_NODE_ARGS], 'production launcher flags must equal Smoke boot flags');
 });
+
+test('Astra P0-3 regression: Gate 3 createBootMilestoneTracker scrubs http/https/ws/wss URLs and rpcFile endpoints across fatalLines, triggerErrors, and observerError', () => {
+  const ready = {
+    inputPath: '/release/runtime-input/sql-live-input.json',
+    inputSha256: 'd'.repeat(64),
+    rows: 10,
+    fromBlock: 26654270,
+    toBlock: 26654285,
+    cutoffHash: '0x' + 'e'.repeat(64),
+  };
+  const pin = { number: 26654285, hash: '0x' + 'e'.repeat(64) };
+  const pub = new SqlPublications(Date.now(), ready, pin, { resumePrices: '0' });
+  const secretRpc = 'https://eth-mainnet.g.alchemy.com/v2/TOP_SECRET_HTTP_TOKEN_999';
+  const secretWs = 'ws://127.0.0.1:8546/LOCAL_RETH_TOKEN';
+  const secretMempoolWs = 'wss://eth-mainnet.g.alchemy.com/v2/TOP_SECRET_MEMPOOL_WS_TOKEN_888';
+
+  const tracker = createBootMilestoneTracker({
+    strategy: 'backrun',
+    freshPrices: true,
+    hadExistingCurrentBin: false,
+    expectedTriggerMode: 'mev-blocker,public-mempool,builder-state-stream',
+    requireListenersVerified: true,
+    secrets: [secretRpc, secretWs, secretMempoolWs],
+  });
+
+  tracker.observeLine(`[searcher/live] fatal: failed dialing ${secretRpc} and ${secretWs}`, pub);
+  tracker.observeLine(`[searcher/public-mempool] stage=start error=connect ${secretMempoolWs} 401`, pub);
+  // Malformed JSON triggers SqlPublications observerError containing a raw wss:// URL
+  tracker.observeLine(`[searcher/sql-price-publication] {broken json ${secretMempoolWs}`, pub);
+
+  const out = JSON.stringify(tracker.evaluateFinal(pub));
+  assert.equal(out.includes('TOP_SECRET_HTTP_TOKEN_999'), false, 'HTTP RPC token must be redacted');
+  assert.equal(out.includes('LOCAL_RETH_TOKEN'), false, 'MAINNET_WS_URL token must be redacted');
+  assert.equal(out.includes('TOP_SECRET_MEMPOOL_WS_TOKEN_888'), false, 'SEARCHER_PUBLIC_MEMPOOL_WS_URL token must be redacted');
+
+  const verifySrc = readFileSync(new URL('./verify-manual-live-release.mjs', import.meta.url), 'utf8');
+  assert.match(verifySrc, /parseRpcFileEndpoints\(rpcJson\)/, 'Gate 3 boot must parse rpcFile via parseRpcFileEndpoints');
+  assert.match(verifySrc, /MAINNET_WS_URL:\s*wsEndpoint/, 'Gate 3 boot must forward MAINNET_WS_URL when configured');
+  assert.match(verifySrc, /SEARCHER_PUBLIC_MEMPOOL_WS_URL:\s*publicMempoolWsEndpoint/, 'Gate 3 boot must forward SEARCHER_PUBLIC_MEMPOOL_WS_URL when configured');
+});
