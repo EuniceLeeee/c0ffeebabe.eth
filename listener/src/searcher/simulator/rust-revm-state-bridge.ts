@@ -14,8 +14,20 @@ import {
   encodeMdbxR3aReqBin,
   EncodedMdbxOverridesCache,
   HexBytesLruCache,
+  type MdbxR3aPrunedStage,
+  type MdbxR3aTwoStageConfig,
   type MdbxWireR3aCycleInput,
+  type MdbxWireR3aCycleOutcome,
+  type MdbxWireR3aTrialOutcome,
 } from "./hot-wire-codec.js";
+
+export type {
+  MdbxR3aPrunedStage,
+  MdbxR3aTwoStageConfig,
+  MdbxWireR3aCycleInput,
+  MdbxWireR3aCycleOutcome,
+  MdbxWireR3aTrialOutcome,
+};
 
 const DEFAULT_RETH_MDBX_PATH = "/mnt/reth/mainnet/db";
 const DEFAULT_MAX_TIP_DELTA_GAP = 2;
@@ -237,27 +249,14 @@ export type MdbxR2Result =
       readonly stateMaskingActive?: boolean;
     };
 
+export type MdbxR3aTrialOutcome = MdbxWireR3aTrialOutcome;
+
+export type MdbxR3aCycleOutcome = MdbxWireR3aCycleOutcome;
+
 export type MdbxR3aResult =
   | {
       readonly kind: "executed";
-      readonly cycles: ReadonlyArray<{
-        readonly id: string;
-        readonly ok: boolean;
-        readonly trials: ReadonlyArray<{
-          readonly amountHex: string;
-          readonly ok: boolean;
-          readonly timedOut?: boolean;
-          readonly evmError?: string;
-          readonly status?: "0x1" | "0x0";
-          readonly gasUsed?: string;
-          readonly preRefundInnerGasUsed?: string;
-          readonly preBalance?: string;
-          readonly postBalance?: string;
-          readonly grossProfit?: string;
-          readonly returnData?: string;
-          readonly error?: string;
-        }>;
-      }>;
+      readonly cycles: readonly MdbxR3aCycleOutcome[];
       readonly l2MdbxReads: number;
       readonly execMs: number;
     }
@@ -833,9 +832,10 @@ export class RustRevmStateBridge {
     readonly targetEnv: MdbxTargetBlockEnv;
     readonly requiredCodeBundleIds?: readonly string[];
     readonly stateOverrides?: readonly MdbxAccountOverride[];
-    readonly cycles: readonly Record<string, unknown>[];
+    readonly cycles: readonly (MdbxWireR3aCycleInput | Record<string, unknown>)[];
     readonly maxThreads?: number;
     readonly deadlineMsFromNow?: number;
+    readonly twoStage?: MdbxR3aTwoStageConfig;
   }): Promise<MdbxR3aResult> {
     if (!this.engine) {
       this.r3aFallbacks++;
@@ -874,6 +874,13 @@ export class RustRevmStateBridge {
         feeRecipient: input.targetEnv.feeRecipient.toLowerCase(),
         excessBlobGas: input.targetEnv.excessBlobGas ?? 0,
       };
+      const twoStageNorm =
+        input.twoStage !== undefined
+          ? {
+              ...input.twoStage,
+              wethAddress: input.twoStage.wethAddress.toLowerCase(),
+            }
+          : undefined;
       if (binFn) {
         const typedCycles = input.cycles as unknown as readonly MdbxWireR3aCycleInput[];
         const cycleIds = typedCycles.map((c, idx) => (typeof c.id === "string" ? c.id : `c-${idx}`));
@@ -889,6 +896,7 @@ export class RustRevmStateBridge {
             ...(input.deadlineMsFromNow !== undefined
               ? { deadlineMsFromNow: input.deadlineMsFromNow }
               : {}),
+            ...(twoStageNorm !== undefined ? { twoStage: twoStageNorm } : {}),
             omitIds: true,
           },
           { hexBytesCache: this.hexBytesCache, overridesCache: this.overridesCache },
@@ -928,6 +936,7 @@ export class RustRevmStateBridge {
           ...(input.deadlineMsFromNow !== undefined
             ? { deadlineMsFromNow: input.deadlineMsFromNow }
             : {}),
+          ...(twoStageNorm !== undefined ? { twoStage: twoStageNorm } : {}),
         }),
       );
       const parsed = JSON.parse(raw) as {
@@ -935,7 +944,7 @@ export class RustRevmStateBridge {
         staleTip?: boolean;
         stateMaskingActive?: boolean;
         fallbackReason?: string;
-        cycles?: MdbxR3aResult extends { kind: "executed"; cycles: infer C } ? C : never;
+        cycles?: MdbxR3aCycleOutcome[];
         l2MdbxReads?: number;
         execMs?: number;
       };

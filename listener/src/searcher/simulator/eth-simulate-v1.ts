@@ -13,6 +13,7 @@ import {
   type BotVmV4ParametricTemplate,
 } from "../../shared/executor/botvm-v4-dynamic-compiler.js";
 import { bytesToHex } from "../../shared/compiler/encoder.js";
+import { ADDR } from "../../shared/constants/addresses.js";
 import { buildExecuteCalldata, buildRawExecuteCalldata, canUseRawExecuteCalldata, type BotVmRuntimeCode } from "../../shared/executor/botvm-executor.js";
 import {
   buildLoweredBotVmCandidates,
@@ -35,8 +36,11 @@ import {
   type MdbxAccountOverride,
   type MdbxDirtyEdgeProbeInput,
   type MdbxR2EnvelopeInput,
+  type MdbxR3aCycleOutcome,
+  type MdbxR3aTwoStageConfig,
   type RustRevmStateBridge,
 } from "./rust-revm-state-bridge.js";
+import type { MdbxWireR3aCycleInput } from "./hot-wire-codec.js";
 import { RevmStrictError, validateInputFundingOverrides, type InputFundingOverrides } from "../revm-sim-client.js";
 import type { RevertCallFrame, RevertTraceEvidence } from "./revert-hop.js";
 import { HOP_DIAGNOSTIC_SLOT, supportsHopDiagnostics } from "./direct-revert-hop.js";
@@ -163,6 +167,11 @@ function fastHexBytes(hexStr: string): Uint8Array {
 function boundedBatchEnvInt(raw: string | undefined, fallback: number, min: number, max: number): number {
   return raw !== undefined && /^[1-9]\d*$/.test(raw) ? Math.max(min, Math.min(max, Number(raw))) : fallback;
 }
+/** Rollback switch for native Rust MDBX two-stage R3a sizing (`SEARCHER_R3A_TWO_STAGE=0` disables). */
+export function isR3aTwoStageEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.SEARCHER_R3A_TWO_STAGE?.trim() !== "0";
+}
+
 /** Resolve the entire simulation profile once from the runtime's environment. */
 export function executionSimulationOptions(env: NodeJS.ProcessEnv) {
   return Object.freeze({
@@ -405,6 +414,36 @@ function mergeWhaleParametricOutcome(
   };
 }
 
+const MAX_U256 = (1n << 256n) - 1n;
+
+function parseUnsignedBigInt(raw: string | number | bigint | undefined): bigint | null {
+  if (typeof raw === "bigint") return raw >= 0n && raw <= MAX_U256 ? raw : null;
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw >= 0 ? BigInt(raw) : null;
+  }
+  if (typeof raw !== "string") return null;
+  const s = raw.trim();
+  if (/^0x[0-9a-fA-F]{1,64}$/.test(s) || /^(?:0|[1-9][0-9]{0,77})$/.test(s)) {
+    const v = BigInt(s);
+    return v <= MAX_U256 ? v : null;
+  }
+  return null;
+}
+
+function parseSignedBigInt(raw: string | number | bigint | undefined): bigint | null {
+  if (typeof raw === "bigint") return raw >= -MAX_U256 && raw <= MAX_U256 ? raw : null;
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) ? BigInt(raw) : null;
+  }
+  if (typeof raw !== "string") return null;
+  const s = raw.trim();
+  if (s.startsWith("-")) {
+    const abs = parseUnsignedBigInt(s.slice(1));
+    return abs === null ? null : -abs;
+  }
+  return parseUnsignedBigInt(s);
+}
+
 /** STATICCALL balanceOf(executor), require success and exactly 32 bytes, then
  * RETURN(tag || balance). Failure always reverts empty; token revert bytes are
  * never forwarded. No SSTORE, transfer, deployment or retained logs are possible.
@@ -608,6 +647,8 @@ export type EthSimulateV1Context = {
   blockFeeRecipient?: string;
   /** Optional per-call local REVM runner override (defaults to simulator's attached runner). */
   localR2Runner?: StateStreamLocalR2Runner;
+  /** Optional minimum net profit floor in wei forwarded to native Rust two-stage R3a Step B-2 EV gate. */
+  minNetProfitWei?: bigint;
   onSimulationTiming?: (timing: SimulationPhaseTiming) => void;
   onParametricMetrics?: (metrics: ParametricCyclesBatchMetrics) => void;
   source: CanonicalSource;
@@ -1067,6 +1108,19 @@ export class EthSimulateV1Simulator {
   /** Attach or clear the optional Stage 2 local revm-sim State-Stream R2 runner. */
   setLocalR2Runner(runner: StateStreamLocalR2Runner | undefined): void {
     this.localR2Runner = runner;
+  }
+
+  #getActiveMdbxBridge(): RustRevmStateBridge | null {
+    return this.mdbxBridge !== undefined ? this.mdbxBridge : getConfiguredRustRevmStateBridge();
+  }
+
+  /** True when native Rust MDBX two-stage R3a sizing is enabled and the MDBX bridge is available. */
+  isTwoStageMdbxR3aActive(): boolean {
+    return (
+      isR3aTwoStageEnabled() &&
+      this.v4DynamicOpcodesEnabled &&
+      this.#getActiveMdbxBridge()?.available === true
+    );
   }
 
   /**
@@ -2112,6 +2166,7 @@ export class EthSimulateV1Simulator {
     const normalizedTopPrefix = normalizePrefixCalls(context.prefixCalls, defaultTargetBaseFeeHex);
     const topPrefixLen = normalizedTopPrefix.length;
     const activeLocalRunner = context.localR2Runner ?? this.localR2Runner;
+    const activeMdbxBridge = this.#getActiveMdbxBridge();
     const MAX_U128 = (1n << 128n) - 1n;
     const isLocalR3aEligible = (rIdx: number): boolean => {
       const prep = preparedCycles[rIdx]!;
@@ -2123,6 +2178,12 @@ export class EthSimulateV1Simulator {
           prep.sortedAmounts.every((a) => a > 0n && a <= MAX_U128),
       );
     };
+    const canUseMdbxTwoStageR3a = Boolean(
+      topPrefixLen === 0 &&
+        isR3aTwoStageEnabled() &&
+        activeMdbxBridge?.available === true &&
+        batchQueue.length > 0,
+    );
     const canUseLocalR3a = Boolean(
       topPrefixLen === 0 &&
         activeLocalRunner &&
@@ -2139,7 +2200,7 @@ export class EthSimulateV1Simulator {
     let requiredR3aBundleIds: string[] = [];
     const shadowEligibleIndices: number[] = [];
 
-    if (canUseLocalR3a && activeLocalRunner) {
+    if (canUseMdbxTwoStageR3a || canUseLocalR3a) {
       for (const rIdx of batchQueue) {
         if (isLocalR3aEligible(rIdx)) shadowEligibleIndices.push(rIdx);
       }
@@ -2160,52 +2221,6 @@ export class EthSimulateV1Simulator {
           context.extraStateDiffOverrides,
           [this.owner, this.executor, OBSERVER, OBSERVER_SENDER],
         );
-        botvmBundleId = this.executorRuntimeCode
-          ? activeLocalRunner.registerCodeBundle(this.executorRuntimeCode.code)
-          : undefined;
-        const solverProbeBundleId = activeLocalRunner.registerCodeBundle(this.solverBatchOwnerCode);
-        requiredR3aBundleIds = botvmBundleId
-          ? [botvmBundleId, solverProbeBundleId]
-          : [solverProbeBundleId];
-
-        const probeOverrides: LocalR2AccountOverride[] = [
-          {
-            address: this.owner,
-            balance: hex(OWNER_GAS_BALANCE),
-            codeBundleId: solverProbeBundleId,
-          },
-        ];
-        if (botvmBundleId || batchDiagKey) {
-          probeOverrides.push({
-            address: this.executor,
-            ...(botvmBundleId ? { codeBundleId: botvmBundleId } : {}),
-            ...(batchDiagKey ? { stateDiff: [[HOP_DIAGNOSTIC_SLOT, batchDiagKey]] } : {}),
-          });
-        }
-        const standaloneOverrides: LocalR2AccountOverride[] = [
-          {
-            address: this.owner,
-            balance: hex(OWNER_GAS_BALANCE),
-          },
-        ];
-        if (botvmBundleId) {
-          standaloneOverrides.push({
-            address: this.executor,
-            codeBundleId: botvmBundleId,
-          });
-        }
-        if (validatedLocalExtraStateDiff) {
-          for (const entry of toLocalStateDiffAccountOverrides(validatedLocalExtraStateDiff)) {
-            const ov: LocalR2AccountOverride = {
-              address: entry.address,
-              stateDiff: entry.stateDiff as Array<[string, string]>,
-            };
-            probeOverrides.push(ov);
-            standaloneOverrides.push(ov);
-          }
-        }
-        localProbeStateOverrides = probeOverrides;
-        localStandaloneStateOverrides = standaloneOverrides;
         localR3aTargetEnv = {
           number: Number(BigInt(targetOverrides.number)),
           timestamp: Number(BigInt(targetOverrides.time)),
@@ -2214,7 +2229,60 @@ export class EthSimulateV1Simulator {
           feeRecipient: normalizedFeeRecipient,
           excessBlobGas: 0,
         };
+        if (canUseLocalR3a && activeLocalRunner) {
+          botvmBundleId = this.executorRuntimeCode
+            ? activeLocalRunner.registerCodeBundle(this.executorRuntimeCode.code)
+            : undefined;
+          const solverProbeBundleId = activeLocalRunner.registerCodeBundle(this.solverBatchOwnerCode);
+          requiredR3aBundleIds = botvmBundleId
+            ? [botvmBundleId, solverProbeBundleId]
+            : [solverProbeBundleId];
+
+          const probeOverrides: LocalR2AccountOverride[] = [
+            {
+              address: this.owner,
+              balance: hex(OWNER_GAS_BALANCE),
+              codeBundleId: solverProbeBundleId,
+            },
+          ];
+          if (botvmBundleId || batchDiagKey) {
+            probeOverrides.push({
+              address: this.executor,
+              ...(botvmBundleId ? { codeBundleId: botvmBundleId } : {}),
+              ...(batchDiagKey ? { stateDiff: [[HOP_DIAGNOSTIC_SLOT, batchDiagKey]] } : {}),
+            });
+          }
+          const standaloneOverrides: LocalR2AccountOverride[] = [
+            {
+              address: this.owner,
+              balance: hex(OWNER_GAS_BALANCE),
+            },
+          ];
+          if (botvmBundleId) {
+            standaloneOverrides.push({
+              address: this.executor,
+              codeBundleId: botvmBundleId,
+            });
+          }
+          if (validatedLocalExtraStateDiff) {
+            for (const entry of toLocalStateDiffAccountOverrides(validatedLocalExtraStateDiff)) {
+              const ov: LocalR2AccountOverride = {
+                address: entry.address,
+                stateDiff: entry.stateDiff as Array<[string, string]>,
+              };
+              probeOverrides.push(ov);
+              standaloneOverrides.push(ov);
+            }
+          }
+          localProbeStateOverrides = probeOverrides;
+          localStandaloneStateOverrides = standaloneOverrides;
+        }
       }
+    }
+
+    interface SeedRevertEvidenceMeta {
+      readonly returnData: string;
+      readonly gasUsed: bigint;
     }
 
     interface ResolvedParametricCycleCandidate {
@@ -2234,6 +2302,7 @@ export class EthSimulateV1Simulator {
     const resolveDecodedCycleCandidate = (
       rIdx: number,
       out: DecodedSolverParametricOutcome,
+      seedRevertMeta?: SeedRevertEvidenceMeta,
     ): ResolvedParametricCycleCandidate | null => {
       const prep = preparedCycles[rIdx]!;
       const seedEntry = prep.coarseByAmount.get(prep.seedAmount)!;
@@ -2256,6 +2325,50 @@ export class EthSimulateV1Simulator {
               failure: { kind: "revert", code: "TRANSACTION_REVERTED", cause: revCause },
             }
           : undefined;
+      if (seedRevertResult && seedRevertMeta) {
+        let lazySaved: EthSimulateV1ExecutionInput | undefined;
+        const getSeedSaved = (): EthSimulateV1ExecutionInput => {
+          lazySaved ??= buildSavedForEntry(
+            prep.req.profitToken,
+            seedEntry.scriptBytes,
+            seedEntry.scriptHex,
+          );
+          return lazySaved;
+        };
+        if (this.revertDiagnosticsPath && this.recordedReverts < 64) {
+          this.recordRevert(getSeedSaved(), {
+            gasUsed: hex(seedRevertMeta.gasUsed),
+            returnData: seedRevertMeta.returnData,
+            error: { code: 3, data: seedRevertMeta.returnData },
+          });
+        }
+        let lazyEvidence: import("./direct-revert-hop.js").DirectRevertEvidence | undefined;
+        Object.defineProperty(seedRevertResult, "revertEvidence", {
+          get: () => {
+            lazyEvidence ??= Object.freeze({
+              executionInput: getSeedSaved(),
+              returnData: seedRevertMeta.returnData,
+              ...(seedRevertMeta.returnData !== "0x"
+                ? { errorData: seedRevertMeta.returnData }
+                : {}),
+              gasUsed: seedRevertMeta.gasUsed.toString(),
+            });
+            return lazyEvidence;
+          },
+        });
+        Object.defineProperty(seedRevertResult, "traceRevert", {
+          value: (work: Pick<Context, "signal" | "deadlineAtMs">) =>
+            this.traceRevert(
+              getSeedSaved(),
+              {
+                gasUsed: hex(seedRevertMeta.gasUsed),
+                returnData: seedRevertMeta.returnData,
+                error: { code: 3, data: seedRevertMeta.returnData },
+              },
+              work,
+            ),
+        });
+      }
 
       if (out.status === "revert") {
         return {
@@ -2380,6 +2493,549 @@ export class EthSimulateV1Simulator {
       };
     };
 
+    let localRunnerEligibleIndices: number[] = shadowEligibleIndices;
+
+    // Wave 4 Fast Path: Native Rust MDBX Two-Stage R3a (`execute_r3a_sizing_bin_async`).
+    // Runs Step A (seed screen) -> Step B-1 (coarse grid) -> Step B-2 (concave EV gate) ->
+    // Step B-3 (top-K parabolic fine search) inside ONE native MDBX call with 0 SolverBatchProbe
+    // wrapper overhead and 0 HTTP RPCs, failing closed per-cycle to SolverBatchProbe / HTTP.
+    if (
+      canUseMdbxTwoStageR3a &&
+      activeMdbxBridge &&
+      localR3aTargetEnv &&
+      shadowEligibleIndices.length > 0
+    ) {
+      const mdbxBotvmBundleId = this.executorRuntimeCode
+        ? activeMdbxBridge.registerCodeBundle(this.executorRuntimeCode.code)
+        : null;
+      if (!this.executorRuntimeCode || mdbxBotvmBundleId) {
+        const releaseP0Mdbx = activeLocalRunner?.enterPriorityWork("p0");
+        try {
+          const eligibleSet = new Set<number>(shadowEligibleIndices);
+          const nonLocalBatchIndices = batchQueue.filter((rIdx) => !eligibleSet.has(rIdx));
+          const remainingBatchQueue: number[] = [];
+          let localHitCycles = 0;
+          let localFallbackCycles = 0;
+          let totalLocalExecMs = 0;
+
+          const mdbxR3aStateOverrides: MdbxAccountOverride[] = [
+            { address: this.owner, balance: hex(OWNER_GAS_BALANCE) },
+            ...(mdbxBotvmBundleId || batchDiagKey
+              ? [
+                  {
+                    address: this.executor,
+                    ...(mdbxBotvmBundleId ? { codeBundleId: mdbxBotvmBundleId } : {}),
+                    ...(batchDiagKey
+                      ? { stateDiff: [[HOP_DIAGNOSTIC_SLOT, batchDiagKey] as const] }
+                      : {}),
+                  },
+                ]
+              : []),
+          ];
+          const mdbxStandaloneStateOverrides: MdbxAccountOverride[] = [
+            { address: this.owner, balance: hex(OWNER_GAS_BALANCE) },
+            ...(mdbxBotvmBundleId
+              ? [{ address: this.executor, codeBundleId: mdbxBotvmBundleId }]
+              : []),
+          ];
+          if (validatedLocalExtraStateDiff) {
+            for (const entry of toLocalStateDiffAccountOverrides(validatedLocalExtraStateDiff)) {
+              const ov: MdbxAccountOverride = {
+                address: entry.address,
+                stateDiff: entry.stateDiff,
+              };
+              mdbxR3aStateOverrides.push(ov);
+              mdbxStandaloneStateOverrides.push(ov);
+            }
+          }
+          const mdbxRequiredBundles = mdbxBotvmBundleId ? [mdbxBotvmBundleId] : [];
+          const wethAddressLower = ADDR.WETH.toLowerCase();
+          const minNetProfitWeiHex =
+            context.minNetProfitWei !== undefined && context.minNetProfitWei > 0n
+              ? hex(context.minNetProfitWei)
+              : "0x0";
+
+          const resolveFineCount = (indices: readonly number[]): number => {
+            let maxFine = 0;
+            for (const idx of indices) {
+              const rawFine = preparedCycles[idx]!.req.fineCount;
+              const clamped =
+                rawFine === undefined ? 4 : Math.max(0, Math.min(8, Math.trunc(rawFine)));
+              if (clamped > maxFine) maxFine = clamped;
+            }
+            return maxFine;
+          };
+
+          const clampMaxAmountHex = (cap: bigint | undefined): string | undefined => {
+            if (cap === undefined || cap <= 0n) return undefined;
+            return hex(cap > MAX_PARAMETRIC_U128 ? MAX_PARAMETRIC_U128 : cap);
+          };
+
+          const decodeMdbxTwoStageCycle = (
+            cycOut: MdbxR3aCycleOutcome,
+            expectedSeedAmount: bigint,
+          ): {
+            readonly decoded: DecodedSolverParametricOutcome;
+            readonly seedRevertMeta?: SeedRevertEvidenceMeta;
+          } | null => {
+            if (!cycOut.ok) return null;
+            for (const tr of cycOut.trials) {
+              if (!tr.ok || tr.timedOut || tr.evmError !== undefined) return null;
+              if (tr.status !== "0x1" && tr.status !== "0x0") return null;
+              // Non-revert EVM halts (e.g. OutOfGas) or missing error MUST fail closed.
+              if (tr.status === "0x0" && tr.error !== "revert") return null;
+            }
+
+            const trial0 = cycOut.trials[0];
+            if (trial0 !== undefined) {
+              const trial0Amt = parseUnsignedBigInt(trial0.amountHex);
+              if (trial0Amt !== expectedSeedAmount) return null;
+            }
+
+            const trialsRun = cycOut.trialsRun ?? cycOut.trials.length;
+            if (!Number.isSafeInteger(trialsRun) || trialsRun < 1) return null;
+
+            const fineProbes: bigint[] = [];
+            if (cycOut.fineProbes !== undefined) {
+              for (const rawP of cycOut.fineProbes) {
+                const p = parseUnsignedBigInt(rawP);
+                if (p === null || p <= 0n || p > MAX_PARAMETRIC_U128) return null;
+                fineProbes.push(p);
+              }
+            }
+            let xVertex: bigint | null = null;
+            if (cycOut.xVertex !== undefined) {
+              const xv = parseUnsignedBigInt(cycOut.xVertex);
+              if (xv === null) return null;
+              xVertex = xv > 0n ? xv : null;
+            }
+
+            const bestGross =
+              cycOut.bestGrossProfit !== undefined
+                ? parseSignedBigInt(cycOut.bestGrossProfit)
+                : null;
+            if (cycOut.bestGrossProfit !== undefined && bestGross === null) return null;
+
+            if (cycOut.prunedStage === "stage_a" || bestGross === null || bestGross <= 0n) {
+              if (!trial0) return null;
+              if (trial0.status === "0x0") {
+                if (typeof trial0.returnData !== "string" || !HEX_DATA_RE.test(trial0.returnData)) {
+                  return null;
+                }
+                const trial0Gas = parseUnsignedBigInt(trial0.gasUsed);
+                if (trial0Gas === null || trial0Gas > TX_GAS) return null;
+                const trial0Pre =
+                  trial0.preBalance !== undefined ? parseUnsignedBigInt(trial0.preBalance) : 0n;
+                if (trial0Pre === null) return null;
+                return {
+                  decoded: {
+                    status: "revert",
+                    bestAmount: expectedSeedAmount,
+                    gasUsed: trial0Gas,
+                    preBalance: trial0Pre,
+                    postBalance: trial0Pre,
+                    trialsRun,
+                    seedStatus: "revert",
+                    fineProbes: [],
+                    xVertex: null,
+                  },
+                  seedRevertMeta: {
+                    returnData: trial0.returnData,
+                    gasUsed: trial0Gas,
+                  },
+                };
+              }
+              if (trial0.grossProfit !== undefined) {
+                const t0Gross = parseSignedBigInt(trial0.grossProfit);
+                if (t0Gross === null || t0Gross > 0n) return null;
+              }
+              const preBal = parseUnsignedBigInt(trial0.preBalance ?? cycOut.bestPreBalance);
+              if (preBal === null) return null;
+              const postBal = parseUnsignedBigInt(
+                trial0.postBalance ??
+                  cycOut.bestPostBalance ??
+                  trial0.preBalance ??
+                  cycOut.bestPreBalance,
+              );
+              if (postBal === null || postBal > preBal) return null;
+              return {
+                decoded: {
+                  status: "success",
+                  bestAmount: expectedSeedAmount,
+                  gasUsed: 0n,
+                  preBalance: preBal,
+                  postBalance: postBal,
+                  trialsRun,
+                  seedStatus: "success",
+                  fineProbes,
+                  xVertex,
+                },
+              };
+            }
+
+            // Positive bestGrossProfit > 0n
+            const bestAmount = parseUnsignedBigInt(cycOut.bestAmountHex);
+            if (bestAmount === null || bestAmount <= 0n || bestAmount > MAX_PARAMETRIC_U128) {
+              return null;
+            }
+            const bestTrial = cycOut.trials.find(
+              (t) => t.status === "0x1" && parseUnsignedBigInt(t.amountHex) === bestAmount,
+            );
+            const bestGasUsed = parseUnsignedBigInt(cycOut.bestGasUsed ?? bestTrial?.gasUsed);
+            if (bestGasUsed === null || bestGasUsed <= 0n || bestGasUsed > TX_GAS) return null;
+            const bestPreRefund =
+              bestTrial?.preRefundInnerGasUsed !== undefined
+                ? parseUnsignedBigInt(bestTrial.preRefundInnerGasUsed)
+                : null;
+            const preBal = parseUnsignedBigInt(cycOut.bestPreBalance ?? bestTrial?.preBalance);
+            if (preBal === null) return null;
+            let postBal: bigint;
+            const rawPost = cycOut.bestPostBalance ?? bestTrial?.postBalance;
+            if (rawPost !== undefined) {
+              const parsedPost = parseUnsignedBigInt(rawPost);
+              if (parsedPost === null || parsedPost < preBal || parsedPost - preBal !== bestGross) {
+                return null;
+              }
+              postBal = parsedPost;
+            } else {
+              postBal = preBal + bestGross;
+            }
+
+            let seedStatus: DecodedSolverParametricOutcome["seedStatus"] = "success";
+            let seedRevertMeta: SeedRevertEvidenceMeta | undefined;
+            if (trial0?.status === "0x0") {
+              if (typeof trial0.returnData !== "string" || !HEX_DATA_RE.test(trial0.returnData)) {
+                return null;
+              }
+              const trial0Gas = parseUnsignedBigInt(trial0.gasUsed);
+              if (trial0Gas === null || trial0Gas > TX_GAS) return null;
+              seedStatus = "revert";
+              seedRevertMeta = { returnData: trial0.returnData, gasUsed: trial0Gas };
+            }
+
+            const decodedGasUsed =
+              bestPreRefund !== null && bestPreRefund > 0n ? bestPreRefund : bestGasUsed;
+            return {
+              decoded: {
+                status: "success",
+                bestAmount,
+                gasUsed: decodedGasUsed,
+                preBalance: preBal,
+                postBalance: postBal,
+                trialsRun,
+                seedStatus,
+                fineProbes,
+                xVertex,
+              },
+              ...(seedRevertMeta ? { seedRevertMeta } : {}),
+            };
+          };
+
+          if (signal.aborted) {
+            throw new StateCallAbortedError("final simulation signal aborted", "signal");
+          }
+          const initialRemainMs = Math.trunc(deadlineAtMs - Date.now());
+          if (initialRemainMs <= 0) {
+            throw new StateCallAbortedError("final simulation deadline aborted", "deadline");
+          }
+
+          const initialTwoStage: MdbxR3aTwoStageConfig = {
+            enabled: true,
+            wethAddress: wethAddressLower,
+            minNetProfitWei: minNetProfitWeiHex,
+            fineTopK: 3,
+            fineCount: resolveFineCount(shadowEligibleIndices),
+          };
+          const initialCycles: MdbxWireR3aCycleInput[] = shadowEligibleIndices.map((rIdx) => {
+            const prep = preparedCycles[rIdx]!;
+            const maxAmtHex = clampMaxAmountHex(prep.req.maxAmountIn);
+            return {
+              id: `r3a-2s-c${rIdx}`,
+              profitToken: prep.req.profitToken,
+              executor: this.executor,
+              owner: this.owner,
+              patchOffsets16: [...prep.template!.patchOffsets16],
+              templateCalldataHex: bytesToHex(prep.template!.templateCalldata),
+              amountsHex: prep.sortedAmounts.map(hex),
+              ...(maxAmtHex !== undefined ? { maxAmountIn: maxAmtHex } : {}),
+              gasLimit: Number(SOLVER_BATCH_ITEM_GAS_CAP),
+              gasPrice: localR3aTargetEnv!.baseFeePerGas,
+            };
+          });
+
+          const r3aRes = await this.#raceMdbxPromise(
+            activeMdbxBridge.tryExecuteR3aBatch({
+              chainId: 1,
+              parentNumber: header.number,
+              parentHash: header.hash,
+              targetEnv: localR3aTargetEnv,
+              requiredCodeBundleIds: mdbxRequiredBundles,
+              stateOverrides: mdbxR3aStateOverrides,
+              cycles: initialCycles,
+              twoStage: initialTwoStage,
+              maxThreads: 8,
+              deadlineMsFromNow: Math.max(1, initialRemainMs),
+            }),
+            signal,
+            deadlineAtMs,
+            "final simulation signal aborted",
+            "final simulation deadline aborted",
+          );
+          if (r3aRes.kind === "executed") {
+            totalLocalExecMs += r3aRes.execMs;
+          }
+
+          if (r3aRes.kind !== "executed" || r3aRes.cycles.length !== shadowEligibleIndices.length) {
+            remainingBatchQueue.push(...shadowEligibleIndices);
+            localFallbackCycles += shadowEligibleIndices.length;
+          } else {
+            const localDecodedEntries: Array<{
+              readonly rIdx: number;
+              readonly prep: PreparedCycle;
+              decoded: DecodedSolverParametricOutcome;
+              readonly seedRevertMeta?: SeedRevertEvidenceMeta;
+            }> = [];
+
+            for (let i = 0; i < shadowEligibleIndices.length; i++) {
+              const rIdx = shadowEligibleIndices[i]!;
+              const prep = preparedCycles[rIdx]!;
+              const cycOut = r3aRes.cycles[i]!;
+              const mapped = decodeMdbxTwoStageCycle(cycOut, prep.seedAmount);
+              if (!mapped) {
+                localFallbackCycles++;
+                remainingBatchQueue.push(rIdx);
+                continue;
+              }
+              localDecodedEntries.push({
+                rIdx,
+                prep,
+                decoded: mapped.decoded,
+                ...(mapped.seedRevertMeta ? { seedRevertMeta: mapped.seedRevertMeta } : {}),
+              });
+            }
+
+            // Whale > 64 WETH on-demand 2nd bounded probe inside credit/flash limit.
+            const whaleTargets: Array<{
+              readonly entryIdx: number;
+              readonly effCap: bigint;
+              readonly whaleGrid: readonly bigint[];
+            }> = [];
+            for (let i = 0; i < localDecodedEntries.length; i++) {
+              const entry = localDecodedEntries[i]!;
+              const whale = buildWhaleExtrapolationGrid(
+                entry.prep.req.coarsePlans[0]?.root.tokenIn ?? entry.prep.req.profitToken,
+                entry.prep.sortedAmounts,
+                entry.prep.req.maxAmountIn,
+                entry.decoded,
+              );
+              if (!whale) continue;
+              whaleTargets.push({ entryIdx: i, effCap: whale.effCap, whaleGrid: whale.whaleGrid });
+            }
+
+            const failedWhaleEntryIndices = new Set<number>();
+            if (whaleTargets.length > 0) {
+              if (signal.aborted) {
+                throw new StateCallAbortedError("final simulation signal aborted", "signal");
+              }
+              const whaleRemainMs = Math.trunc(deadlineAtMs - Date.now());
+              if (whaleRemainMs <= 0) {
+                throw new StateCallAbortedError("final simulation deadline aborted", "deadline");
+              }
+              const whaleCycles: MdbxWireR3aCycleInput[] = whaleTargets.map(
+                ({ entryIdx, effCap, whaleGrid }) => {
+                  const entry = localDecodedEntries[entryIdx]!;
+                  return {
+                    id: `r3a-2s-whale-c${entry.rIdx}`,
+                    profitToken: entry.prep.req.profitToken,
+                    executor: this.executor,
+                    owner: this.owner,
+                    patchOffsets16: [...entry.prep.template!.patchOffsets16],
+                    templateCalldataHex: bytesToHex(entry.prep.template!.templateCalldata),
+                    amountsHex: whaleGrid.map(hex),
+                    maxAmountIn: hex(effCap),
+                    gasLimit: Number(SOLVER_BATCH_ITEM_GAS_CAP),
+                    gasPrice: localR3aTargetEnv!.baseFeePerGas,
+                  };
+                },
+              );
+              const whaleTwoStage: MdbxR3aTwoStageConfig = {
+                enabled: true,
+                wethAddress: wethAddressLower,
+                minNetProfitWei: minNetProfitWeiHex,
+                fineTopK: 3,
+                fineCount: resolveFineCount(
+                  whaleTargets.map((w) => localDecodedEntries[w.entryIdx]!.rIdx),
+                ),
+              };
+              const whaleRes = await this.#raceMdbxPromise(
+                activeMdbxBridge.tryExecuteR3aBatch({
+                  chainId: 1,
+                  parentNumber: header.number,
+                  parentHash: header.hash,
+                  targetEnv: localR3aTargetEnv,
+                  requiredCodeBundleIds: mdbxRequiredBundles,
+                  stateOverrides: mdbxR3aStateOverrides,
+                  cycles: whaleCycles,
+                  twoStage: whaleTwoStage,
+                  maxThreads: 8,
+                  deadlineMsFromNow: Math.max(1, whaleRemainMs),
+                }),
+                signal,
+                deadlineAtMs,
+                "final simulation signal aborted",
+                "final simulation deadline aborted",
+              );
+              if (whaleRes.kind === "executed") {
+                totalLocalExecMs += whaleRes.execMs;
+              }
+
+              if (whaleRes.kind === "executed" && whaleRes.cycles.length === whaleTargets.length) {
+                for (let wIdx = 0; wIdx < whaleTargets.length; wIdx++) {
+                  const { entryIdx, whaleGrid } = whaleTargets[wIdx]!;
+                  const entry = localDecodedEntries[entryIdx]!;
+                  const mappedWhale = decodeMdbxTwoStageCycle(
+                    whaleRes.cycles[wIdx]!,
+                    whaleGrid[0]!,
+                  );
+                  if (!mappedWhale) {
+                    localFallbackCycles++;
+                    remainingBatchQueue.push(entry.rIdx);
+                    failedWhaleEntryIndices.add(entryIdx);
+                    continue;
+                  }
+                  entry.decoded = mergeWhaleParametricOutcome(entry.decoded, mappedWhale.decoded);
+                }
+              } else {
+                for (const { entryIdx } of whaleTargets) {
+                  const entry = localDecodedEntries[entryIdx]!;
+                  localFallbackCycles++;
+                  remainingBatchQueue.push(entry.rIdx);
+                  failedWhaleEntryIndices.add(entryIdx);
+                }
+              }
+            }
+
+            const resolvedLocalCandidates: ResolvedParametricCycleCandidate[] = [];
+            let topWinner: ResolvedParametricCycleCandidate | undefined;
+            for (let i = 0; i < localDecodedEntries.length; i++) {
+              if (failedWhaleEntryIndices.has(i)) continue;
+              const entry = localDecodedEntries[i]!;
+              const resolved = resolveDecodedCycleCandidate(
+                entry.rIdx,
+                entry.decoded,
+                entry.seedRevertMeta,
+              );
+              if (!resolved) {
+                localFallbackCycles++;
+                runtimeFallbackQueue.push(entry.rIdx);
+                continue;
+              }
+              resolvedLocalCandidates.push(resolved);
+              if (
+                resolved.grossProfit > 0n &&
+                resolved.saved &&
+                (!topWinner || resolved.grossProfit > topWinner.grossProfit)
+              ) {
+                topWinner = resolved;
+              }
+            }
+
+            // Top-1 winning cycle standalone direct tx gas verification via MDBX (real EOA owner, 0 HTTP RPCs).
+            const passesPhysicalGasFloor = (() => {
+              if (!topWinner?.saved) return false;
+              const bf = BigInt(localR3aTargetEnv.baseFeePerGas);
+              if (bf <= 0n || topWinner.prep.req.profitToken.toLowerCase() !== WETH_ADDR_LOWER) {
+                return true;
+              }
+              const innerFloor =
+                topWinner.decoded.gasUsed > 10_000n ? topWinner.decoded.gasUsed - 10_000n : 0n;
+              const minPossibleBilledGas = ((21_000n + innerFloor) * 4n) / 5n;
+              return topWinner.grossProfit >= minPossibleBilledGas * bf;
+            })();
+            if (topWinner?.saved && passesPhysicalGasFloor) {
+              if (signal.aborted) {
+                throw new StateCallAbortedError("final simulation signal aborted", "signal");
+              }
+              const gasRemainMs = Math.trunc(deadlineAtMs - Date.now());
+              if (gasRemainMs <= 0) {
+                throw new StateCallAbortedError("final simulation deadline aborted", "deadline");
+              }
+              const gasRes = await this.#raceMdbxPromise(
+                activeMdbxBridge.tryExecuteR2Envelopes({
+                  chainId: 1,
+                  parentNumber: header.number,
+                  parentHash: header.hash,
+                  targetEnv: localR3aTargetEnv,
+                  requiredCodeBundleIds: mdbxRequiredBundles,
+                  sharedStateOverrides: mdbxStandaloneStateOverrides,
+                  envelopes: [
+                    {
+                      id: `r3a-standalone-gas-c${topWinner.rIdx}`,
+                      stateOverrides: [],
+                      calls: [
+                        {
+                          from: this.owner,
+                          to: this.executor,
+                          data: topWinner.saved.calldata,
+                          value: "0x0",
+                          gasLimit: Number(TX_GAS),
+                          gasPrice: localR3aTargetEnv.baseFeePerGas,
+                        },
+                      ],
+                    },
+                  ],
+                  maxThreads: 1,
+                  deadlineMsFromNow: Math.max(1, gasRemainMs),
+                }),
+                signal,
+                deadlineAtMs,
+                "final simulation signal aborted",
+                "final simulation deadline aborted",
+              );
+              if (gasRes.kind === "executed") {
+                totalLocalExecMs += gasRes.execMs;
+              }
+              const gasCall =
+                gasRes.kind === "executed" &&
+                gasRes.outcomes.length === 1 &&
+                gasRes.outcomes[0]?.ok &&
+                !gasRes.outcomes[0].timedOut &&
+                !gasRes.outcomes[0].evmError &&
+                gasRes.outcomes[0].calls.length === 1
+                  ? gasRes.outcomes[0].calls[0]
+                  : undefined;
+              if (gasCall && gasCall.status === "0x1") {
+                const parsedGas = parseUnsignedBigInt(gasCall.gasUsed);
+                if (parsedGas !== null && parsedGas > 0n && parsedGas <= TX_GAS) {
+                  topWinner.measuredGasUsed = parsedGas;
+                  if (gasCall.preRefundInnerGasUsed !== undefined) {
+                    const parsedPre = parseUnsignedBigInt(gasCall.preRefundInnerGasUsed);
+                    if (parsedPre !== null && parsedPre > 0n) {
+                      topWinner.preRefundInnerGasUsed = parsedPre;
+                    }
+                  }
+                  topWinner.standaloneTxGasMeasured = true;
+                }
+              }
+            }
+
+            for (const cand of resolvedLocalCandidates) {
+              commitResolvedCycleCandidate(cand);
+              localHitCycles++;
+            }
+          }
+
+          batchQueue.splice(0, batchQueue.length, ...nonLocalBatchIndices, ...remainingBatchQueue);
+          localRunnerEligibleIndices = remainingBatchQueue;
+          metricLocalHitCycles += localHitCycles;
+          metricLocalFallbackCycles += localFallbackCycles;
+          metricLocalExecMs += totalLocalExecMs;
+        } finally {
+          releaseP0Mdbx?.();
+        }
+      }
+    }
+
     // Module C1 ("on" mode): Unified `SolverBatchProbe` (`0xba7c2000`) in-process local R3a execution.
     // Runs 1 independent 1-call `0xba7c2000` envelope per cycle in parallel across 3 threads with
     // `skipWitness: true` (0 `ProbeWitnessLru` evictions, byte-for-byte identical to remote `SolverBatchProbe`),
@@ -2391,11 +3047,11 @@ export class EthSimulateV1Simulator {
       localR3aTargetEnv &&
       localProbeStateOverrides &&
       localStandaloneStateOverrides &&
-      shadowEligibleIndices.length > 0
+      localRunnerEligibleIndices.length > 0
     ) {
       const releaseP0Local = activeLocalRunner.enterPriorityWork("p0");
       try {
-        const eligibleSet = new Set<number>(shadowEligibleIndices);
+        const eligibleSet = new Set<number>(localRunnerEligibleIndices);
         const nonLocalBatchIndices = batchQueue.filter((rIdx) => !eligibleSet.has(rIdx));
         const remainingBatchQueue: number[] = [];
         let localHitCycles = 0;
@@ -2403,7 +3059,7 @@ export class EthSimulateV1Simulator {
         let localFallbackCycles = 0;
         let totalLocalExecMs = 0;
 
-        const probeEnvelopes: LocalR2Envelope[] = shadowEligibleIndices.map((rIdx) => {
+        const probeEnvelopes: LocalR2Envelope[] = localRunnerEligibleIndices.map((rIdx) => {
           const prep = preparedCycles[rIdx]!;
           return {
             id: `r3a-probe-c${rIdx}`,
@@ -2435,9 +3091,9 @@ export class EthSimulateV1Simulator {
         });
         totalLocalExecMs += probeRes.execMs;
 
-        if (probeRes.kind !== "executed" || probeRes.outcomes.length !== shadowEligibleIndices.length) {
-          remainingBatchQueue.push(...shadowEligibleIndices);
-          localFallbackCycles += shadowEligibleIndices.length;
+        if (probeRes.kind !== "executed" || probeRes.outcomes.length !== localRunnerEligibleIndices.length) {
+          remainingBatchQueue.push(...localRunnerEligibleIndices);
+          localFallbackCycles += localRunnerEligibleIndices.length;
         } else {
           const localDecodedEntries: Array<{
             readonly rIdx: number;
@@ -2445,8 +3101,8 @@ export class EthSimulateV1Simulator {
             decoded: DecodedSolverParametricOutcome;
           }> = [];
 
-          for (let i = 0; i < shadowEligibleIndices.length; i++) {
-            const rIdx = shadowEligibleIndices[i]!;
+          for (let i = 0; i < localRunnerEligibleIndices.length; i++) {
+            const rIdx = localRunnerEligibleIndices[i]!;
             const prep = preparedCycles[rIdx]!;
             const envOut = probeRes.outcomes[i]!;
             if (

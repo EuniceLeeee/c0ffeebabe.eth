@@ -78,6 +78,7 @@ const OV_MASK_STATE_CLEAR = 1 << 5;
 const MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE = 1 << 0;
 const MDBX_REQ_FLAG_HAS_DEFAULT_RECORDER_BUNDLE = 1 << 1;
 const MDBX_REQ_FLAG_HAS_HARNESS_ADDRS = 1 << 2;
+const MDBX_REQ_FLAG_HAS_TWO_STAGE = 1 << 3; // msg 15
 
 // MDBX common response header flags (msgs 12, 14, 16)
 const MDBX_RESP_FLAG_OK = 1 << 0;
@@ -108,10 +109,28 @@ const MDBX_R2_ENV_HAS_ID = 1 << 3;
 
 // MDBX R3a request cycle body flag extension (msg 15)
 const MDBX_R3A_CYC_HAS_INLINE_TEMPLATE = 1 << 4;
+const MDBX_R3A_CYC_HAS_MAX_AMOUNT_IN = 1 << 5;
+
+// MDBX R3a two-stage request config flags (msg 15)
+const MDBX_R3A_TS_CFG_ENABLED = 1 << 0;
+const MDBX_R3A_TS_CFG_HAS_MIN_NET_PROFIT = 1 << 1;
+const MDBX_R3A_TS_CFG_HAS_FINE_TOP_K = 1 << 2;
+const MDBX_R3A_TS_CFG_HAS_FINE_COUNT = 1 << 3;
 
 // MDBX R3a response cycle outcome flags (msg 16)
 const MDBX_R3A_CYC_OUT_OK = 1 << 0;
 const MDBX_R3A_CYC_OUT_HAS_ID = 1 << 1;
+const MDBX_R3A_CYC_OUT_HAS_TWO_STAGE = 1 << 2;
+
+// MDBX R3a response two-stage summary flags (msg 16)
+const MDBX_R3A_TS_OUT_PRUNED_MASK = 0x03;
+const MDBX_R3A_TS_OUT_HAS_BEST = 1 << 2;
+const MDBX_R3A_TS_OUT_BEST_GROSS_NEG = 1 << 3;
+const MDBX_R3A_TS_OUT_HAS_FINE_PROBES = 1 << 4;
+const MDBX_R3A_TS_OUT_HAS_X_VERTEX = 1 << 5;
+const MDBX_R3A_TS_OUT_HAS_TRIALS_RUN = 1 << 6;
+
+export const MAX_R3A_FINE_PROBES = 64;
 
 // MDBX R3a response trial outcome flags (msg 16, u16)
 const MDBX_R3A_TRIAL_OK = 1 << 0;
@@ -2223,6 +2242,20 @@ export interface MdbxWireR2Resp {
   readonly execMs: number;
 }
 
+export type MdbxR3aPrunedStage = "stage_a" | "stage_b_ev" | "stage_b_topk";
+
+export interface MdbxR3aTwoStageConfig {
+  readonly enabled: boolean;
+  /** Lowercase 20-byte WETH address. Step B-2 gasFloor EV gate applies ONLY when cycle.profitToken === wethAddress (non-WETH fails open). */
+  readonly wethAddress: string;
+  /** Optional min net profit in wei added to gasFloor in Step B-2 (default 0n, hex/dec string). */
+  readonly minNetProfitWei?: string;
+  /** Max surviving WETH cycles entering Step B-3 parabolic fine search (default 3; 0 = skip fine search). */
+  readonly fineTopK?: number;
+  /** Number of fine probes per selected cycle in Step B-3 (default 4, capped at 8). */
+  readonly fineCount?: number;
+}
+
 export interface MdbxWireR3aExplicitCallInput {
   readonly amountHex?: string;
   readonly data: string;
@@ -2240,6 +2273,7 @@ export interface MdbxWireR3aCycleInput {
   readonly patchOffsets16?: readonly number[];
   readonly patchOffsets32?: readonly number[];
   readonly amountsHex?: readonly string[];
+  readonly maxAmountIn?: string;
   readonly calls?: readonly MdbxWireR3aExplicitCallInput[];
   readonly preBalanceSlot?: string;
   readonly gasLimit?: number;
@@ -2258,6 +2292,7 @@ export interface MdbxWireR3aReq {
   readonly maxThreads?: number;
   readonly deadlineMsFromNow?: number;
   readonly omitIds?: boolean;
+  readonly twoStage?: MdbxR3aTwoStageConfig;
 }
 
 export interface MdbxWireR3aTrialOutcome {
@@ -2279,6 +2314,15 @@ export interface MdbxWireR3aCycleOutcome {
   readonly id: string;
   readonly ok: boolean;
   readonly trials: readonly MdbxWireR3aTrialOutcome[];
+  readonly prunedStage?: MdbxR3aPrunedStage;
+  readonly bestAmountHex?: string;
+  readonly bestGrossProfit?: string;
+  readonly bestGasUsed?: number;
+  readonly bestPreBalance?: string;
+  readonly bestPostBalance?: string;
+  readonly fineProbes?: readonly string[];
+  readonly xVertex?: string;
+  readonly trialsRun?: number;
 }
 
 export interface MdbxWireR3aResp {
@@ -2867,6 +2911,21 @@ export function decodeMdbxR2RespBin(
 
 // --- MSG 15 / 16: MDBX R3a Sizing ---
 
+const PRUNED_STAGE_BY_TAG: readonly (MdbxR3aPrunedStage | undefined)[] = [
+  undefined,
+  "stage_a",
+  "stage_b_ev",
+  "stage_b_topk",
+];
+
+function prunedStageToTag(stage: MdbxR3aPrunedStage | undefined): number {
+  if (stage === undefined) return 0;
+  if (stage === "stage_a") return 1;
+  if (stage === "stage_b_ev") return 2;
+  if (stage === "stage_b_topk") return 3;
+  throw new Error(`hot-wire-codec: invalid prunedStage ${String(stage)}`);
+}
+
 export function encodeMdbxR3aReqBin(
   req: MdbxWireR3aReq,
   caches?: MdbxWireEncodeCaches,
@@ -2874,7 +2933,9 @@ export function encodeMdbxR3aReqBin(
   const shared = req.stateOverrides ?? [];
   const reqBundles = req.requiredCodeBundleIds ?? [];
   const w = new WireBufWriter(256 + shared.length * 64 + req.cycles.length * 192);
-  const flags = req.targetEnv.blobBaseFee !== undefined ? MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE : 0;
+  let flags = 0;
+  if (req.targetEnv.blobBaseFee !== undefined) flags |= MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE;
+  if (req.twoStage !== undefined) flags |= MDBX_REQ_FLAG_HAS_TWO_STAGE;
   w.writeHeader(MSG_MDBX_R3A_REQ, flags);
   w.writeU64(req.chainId);
   w.writeB256Hex(req.parentHash);
@@ -2895,6 +2956,25 @@ export function encodeMdbxR3aReqBin(
 
   w.writeU16(reqBundles.length);
   for (let i = 0; i < reqBundles.length; i++) w.writeBundleId(reqBundles[i]!);
+
+  if (req.twoStage !== undefined) {
+    const ts = req.twoStage;
+    let tsFlags = 0;
+    if (ts.enabled) tsFlags |= MDBX_R3A_TS_CFG_ENABLED;
+    if (ts.minNetProfitWei !== undefined) tsFlags |= MDBX_R3A_TS_CFG_HAS_MIN_NET_PROFIT;
+    if (ts.fineTopK !== undefined) tsFlags |= MDBX_R3A_TS_CFG_HAS_FINE_TOP_K;
+    if (ts.fineCount !== undefined) tsFlags |= MDBX_R3A_TS_CFG_HAS_FINE_COUNT;
+    w.writeU8(tsFlags);
+    w.writeAddressHex(ts.wethAddress);
+    if (ts.minNetProfitWei !== undefined) w.writeU256HexOrDec(ts.minNetProfitWei);
+    if (ts.fineTopK !== undefined) {
+      w.writeU16(Math.max(0, Math.min(0xffff, Math.trunc(ts.fineTopK))));
+    }
+    if (ts.fineCount !== undefined) {
+      w.writeU16(Math.max(0, Math.min(0xffff, Math.trunc(ts.fineCount))));
+    }
+  }
+
   writeMdbxOverridesSection(w, shared, caches);
 
   w.writeU32(req.cycles.length);
@@ -2909,6 +2989,7 @@ export function encodeMdbxR3aReqBin(
     const hasExplicitCalls = Boolean(cyc.calls && cyc.calls.length > 0);
     const hasInlineTemplate = !hasExplicitCalls && cyc.templateCalldataHex !== undefined;
     const hasNonZeroVal = isNonZeroU256Str(cyc.value);
+    const hasMaxAmt = cyc.maxAmountIn !== undefined;
 
     let cf = 0;
     if (cyc.preBalanceSlot !== undefined) cf |= R3A_CYC_HAS_PRE_BALANCE_SLOT;
@@ -2916,12 +2997,14 @@ export function encodeMdbxR3aReqBin(
     if (hasNonZeroVal) cf |= R3A_CYC_HAS_VALUE;
     if (hasExplicitCalls) cf |= R3A_CYC_EXPLICIT_CALLS;
     else if (hasInlineTemplate) cf |= MDBX_R3A_CYC_HAS_INLINE_TEMPLATE;
+    if (hasMaxAmt) cf |= MDBX_R3A_CYC_HAS_MAX_AMOUNT_IN;
     w.writeU8(cf);
 
     if (cyc.preBalanceSlot !== undefined) w.writeU256HexOrDec(cyc.preBalanceSlot);
     if (cyc.gasPrice !== undefined) w.writeU64(cyc.gasPrice);
     if (hasNonZeroVal) w.writeU256HexOrDec(cyc.value!);
     w.writeU64(cyc.gasLimit ?? DEFAULT_CALL_GAS_LIMIT);
+    if (hasMaxAmt) w.writeU256HexOrDec(cyc.maxAmountIn!);
 
     const loc = cyc.stateOverrides ?? [];
     w.writeU16(loc.length);
@@ -2971,7 +3054,7 @@ export function encodeMdbxR3aReqBin(
 export function decodeMdbxR3aReqBin(buf: Buffer): MdbxWireR3aReq {
   const r = new WireBufReader(buf);
   const flags = r.readHeader(MSG_MDBX_R3A_REQ);
-  if ((flags & ~MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE) !== 0) {
+  if ((flags & ~(MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE | MDBX_REQ_FLAG_HAS_TWO_STAGE)) !== 0) {
     throw new Error(`hot-wire-codec: invalid mdbx_r3a_req_flags ${flags}`);
   }
   const chainId = Number(r.readU64BigInt());
@@ -2992,6 +3075,26 @@ export function decodeMdbxR3aReqBin(buf: Buffer): MdbxWireR3aReq {
   const requiredCodeBundleIds: string[] = new Array(reqBundleCount);
   for (let i = 0; i < reqBundleCount; i++) requiredCodeBundleIds[i] = r.readBundleId();
 
+  let twoStage: MdbxR3aTwoStageConfig | undefined;
+  if ((flags & MDBX_REQ_FLAG_HAS_TWO_STAGE) !== 0) {
+    const tsFlags = r.readU8();
+    if ((tsFlags & ~0x0f) !== 0) {
+      throw new Error(`hot-wire-codec: invalid mdbx_r3a_two_stage_flags ${tsFlags}`);
+    }
+    const wethAddress = r.readAddressHex();
+    const minNetProfitWei =
+      (tsFlags & MDBX_R3A_TS_CFG_HAS_MIN_NET_PROFIT) !== 0 ? r.readU256Hex() : undefined;
+    const fineTopK = (tsFlags & MDBX_R3A_TS_CFG_HAS_FINE_TOP_K) !== 0 ? r.readU16() : undefined;
+    const fineCount = (tsFlags & MDBX_R3A_TS_CFG_HAS_FINE_COUNT) !== 0 ? r.readU16() : undefined;
+    twoStage = {
+      enabled: (tsFlags & MDBX_R3A_TS_CFG_ENABLED) !== 0,
+      wethAddress,
+      ...(minNetProfitWei !== undefined ? { minNetProfitWei } : {}),
+      ...(fineTopK !== undefined ? { fineTopK } : {}),
+      ...(fineCount !== undefined ? { fineCount } : {}),
+    };
+  }
+
   const sharedCount = r.readCountU32("mdbx_r3a_state_overrides");
   const stateOverrides: MdbxWireAccountOverride[] = new Array(sharedCount);
   for (let i = 0; i < sharedCount; i++) stateOverrides[i] = r.readMdbxAccountOverride();
@@ -3005,7 +3108,7 @@ export function decodeMdbxR3aReqBin(buf: Buffer): MdbxWireR3aReq {
     const owner = r.readAddressHex();
     const cf = r.readU8();
     if (
-      (cf & ~0x1f) !== 0 ||
+      (cf & ~0x3f) !== 0 ||
       ((cf & R3A_CYC_EXPLICIT_CALLS) !== 0 && (cf & MDBX_R3A_CYC_HAS_INLINE_TEMPLATE) !== 0)
     ) {
       throw new Error(`hot-wire-codec: invalid mdbx_r3a_cycle_flags ${cf}`);
@@ -3015,6 +3118,7 @@ export function decodeMdbxR3aReqBin(buf: Buffer): MdbxWireR3aReq {
     const gasPrice = (cf & R3A_CYC_HAS_GAS_PRICE) !== 0 ? Number(r.readU64BigInt()) : undefined;
     const value = (cf & R3A_CYC_HAS_VALUE) !== 0 ? r.readU256Hex() : "0x0";
     const gasLimit = Number(r.readU64BigInt());
+    const maxAmountIn = (cf & MDBX_R3A_CYC_HAS_MAX_AMOUNT_IN) !== 0 ? r.readU256Hex() : undefined;
     const locCount = r.readU16();
     const locOverrides: MdbxWireAccountOverride[] = new Array(locCount);
     for (let j = 0; j < locCount; j++) locOverrides[j] = r.readMdbxAccountOverride();
@@ -3076,6 +3180,7 @@ export function decodeMdbxR3aReqBin(buf: Buffer): MdbxWireR3aReq {
       gasLimit,
       ...(gasPrice !== undefined ? { gasPrice } : {}),
       value,
+      ...(maxAmountIn !== undefined ? { maxAmountIn } : {}),
       stateOverrides: locOverrides,
       ...(calls !== undefined ? { calls } : {}),
       ...(templateCalldataHex !== undefined ? { templateCalldataHex } : {}),
@@ -3095,6 +3200,7 @@ export function decodeMdbxR3aReqBin(buf: Buffer): MdbxWireR3aReq {
     cycles,
     ...(maxThreadsRaw > 0 ? { maxThreads: maxThreadsRaw } : {}),
     ...(deadlineRaw > 0 ? { deadlineMsFromNow: deadlineRaw } : {}),
+    ...(twoStage !== undefined ? { twoStage } : {}),
   };
 }
 
@@ -3116,9 +3222,29 @@ export function encodeMdbxR3aRespBin(resp: MdbxWireR3aResp): Buffer {
   w.writeU32(resp.cycles.length);
   for (let i = 0; i < resp.cycles.length; i++) {
     const cyc = resp.cycles[i]!;
+    const hasBest =
+      cyc.bestAmountHex !== undefined ||
+      cyc.bestGrossProfit !== undefined ||
+      cyc.bestGasUsed !== undefined ||
+      cyc.bestPreBalance !== undefined ||
+      cyc.bestPostBalance !== undefined;
+    const hasFineProbes = Boolean(cyc.fineProbes && cyc.fineProbes.length > 0);
+    if (hasFineProbes && cyc.fineProbes!.length > MAX_R3A_FINE_PROBES) {
+      throw new Error(
+        `hot-wire-codec: fineProbes count ${cyc.fineProbes!.length} exceeds ${MAX_R3A_FINE_PROBES}`,
+      );
+    }
+    const hasTwoStageSummary =
+      cyc.prunedStage !== undefined ||
+      hasBest ||
+      hasFineProbes ||
+      cyc.xVertex !== undefined ||
+      cyc.trialsRun !== undefined;
+
     let cf = 0;
     if (cyc.ok) cf |= MDBX_R3A_CYC_OUT_OK;
     if (cyc.id.length > 0) cf |= MDBX_R3A_CYC_OUT_HAS_ID;
+    if (hasTwoStageSummary) cf |= MDBX_R3A_CYC_OUT_HAS_TWO_STAGE;
     w.writeU8(cf);
     if (cyc.id.length > 0) w.writeStringU16(cyc.id);
     w.writeU16(cyc.trials.length);
@@ -3131,8 +3257,8 @@ export function encodeMdbxR3aRespBin(resp: MdbxWireR3aResp): Buffer {
       if (hasExec && tr.grossProfit !== undefined) {
         const gp = tr.grossProfit.trim();
         if (gp.startsWith("-")) {
-          grossNeg = true;
           grossAbs = BigInt(gp.slice(1));
+          grossNeg = grossAbs > 0n;
         } else {
           grossAbs = BigInt(gp);
         }
@@ -3165,6 +3291,46 @@ export function encodeMdbxR3aRespBin(resp: MdbxWireR3aResp): Buffer {
         if (tr.error !== undefined) w.writeStringU16(tr.error);
       }
     }
+    if (hasTwoStageSummary) {
+      let bestGrossNeg = false;
+      let bestGrossAbs = 0n;
+      if (hasBest && cyc.bestGrossProfit !== undefined) {
+        const gp = cyc.bestGrossProfit.trim();
+        if (gp.startsWith("-")) {
+          bestGrossAbs = BigInt(gp.slice(1));
+          bestGrossNeg = bestGrossAbs > 0n;
+        } else {
+          bestGrossAbs = BigInt(gp);
+        }
+      }
+      let sf = prunedStageToTag(cyc.prunedStage) & MDBX_R3A_TS_OUT_PRUNED_MASK;
+      if (hasBest) sf |= MDBX_R3A_TS_OUT_HAS_BEST;
+      if (hasBest && bestGrossNeg) sf |= MDBX_R3A_TS_OUT_BEST_GROSS_NEG;
+      if (hasFineProbes) sf |= MDBX_R3A_TS_OUT_HAS_FINE_PROBES;
+      if (cyc.xVertex !== undefined) sf |= MDBX_R3A_TS_OUT_HAS_X_VERTEX;
+      if (cyc.trialsRun !== undefined) sf |= MDBX_R3A_TS_OUT_HAS_TRIALS_RUN;
+      w.writeU8(sf);
+      if (hasBest) {
+        w.writeU256HexOrDec(cyc.bestAmountHex ?? "0x0");
+        w.writeU256BigInt(bestGrossAbs);
+        w.writeU64(cyc.bestGasUsed ?? 0);
+        w.writeU256HexOrDec(cyc.bestPreBalance ?? "0x0");
+        w.writeU256HexOrDec(cyc.bestPostBalance ?? "0x0");
+      }
+      if (hasFineProbes) {
+        const probes = cyc.fineProbes!;
+        w.writeU16(probes.length);
+        for (let p = 0; p < probes.length; p++) {
+          w.writeU256HexOrDec(probes[p]!);
+        }
+      }
+      if (cyc.xVertex !== undefined) {
+        w.writeU256HexOrDec(cyc.xVertex);
+      }
+      if (cyc.trialsRun !== undefined) {
+        w.writeU32(Math.max(0, Math.min(0xffffffff, Math.trunc(cyc.trialsRun))));
+      }
+    }
   }
   return w.finish();
 }
@@ -3190,7 +3356,7 @@ export function decodeMdbxR3aRespBin(
   const cycles: MdbxWireR3aCycleOutcome[] = new Array(cycCount);
   for (let i = 0; i < cycCount; i++) {
     const cf = r.readU8();
-    if ((cf & ~0x03) !== 0) {
+    if ((cf & ~0x07) !== 0) {
       throw new Error(`hot-wire-codec: invalid mdbx_r3a_cyc_out_flags ${cf}`);
     }
     const id =
@@ -3252,10 +3418,68 @@ export function decodeMdbxR3aRespBin(
         ...(execFields ? execFields : {}),
       };
     }
+
+    let prunedStage: MdbxR3aPrunedStage | undefined;
+    let bestAmountHex: string | undefined;
+    let bestGrossProfit: string | undefined;
+    let bestGasUsed: number | undefined;
+    let bestPreBalance: string | undefined;
+    let bestPostBalance: string | undefined;
+    let fineProbes: string[] | undefined;
+    let xVertex: string | undefined;
+    let trialsRun: number | undefined;
+
+    if ((cf & MDBX_R3A_CYC_OUT_HAS_TWO_STAGE) !== 0) {
+      const sf = r.readU8();
+      if (
+        (sf & ~0x7f) !== 0 ||
+        ((sf & MDBX_R3A_TS_OUT_BEST_GROSS_NEG) !== 0 && (sf & MDBX_R3A_TS_OUT_HAS_BEST) === 0)
+      ) {
+        throw new Error(`hot-wire-codec: invalid mdbx_r3a_ts_summary_flags ${sf}`);
+      }
+      prunedStage = PRUNED_STAGE_BY_TAG[sf & MDBX_R3A_TS_OUT_PRUNED_MASK];
+      if ((sf & MDBX_R3A_TS_OUT_HAS_BEST) !== 0) {
+        bestAmountHex = r.readU256Hex();
+        const bestGrossAbs = r.readU256BigInt();
+        bestGrossProfit =
+          (sf & MDBX_R3A_TS_OUT_BEST_GROSS_NEG) !== 0
+            ? `-${bestGrossAbs.toString(10)}`
+            : `0x${bestGrossAbs.toString(16)}`;
+        bestGasUsed = Number(r.readU64BigInt());
+        bestPreBalance = r.readU256Hex();
+        bestPostBalance = r.readU256Hex();
+      }
+      if ((sf & MDBX_R3A_TS_OUT_HAS_FINE_PROBES) !== 0) {
+        const fpCount = r.readU16();
+        if (fpCount > MAX_R3A_FINE_PROBES) {
+          throw new Error(
+            `hot-wire-codec: fine_probes count ${fpCount} exceeds ${MAX_R3A_FINE_PROBES}`,
+          );
+        }
+        fineProbes = new Array(fpCount);
+        for (let p = 0; p < fpCount; p++) fineProbes[p] = r.readU256Hex();
+      }
+      if ((sf & MDBX_R3A_TS_OUT_HAS_X_VERTEX) !== 0) {
+        xVertex = r.readU256Hex();
+      }
+      if ((sf & MDBX_R3A_TS_OUT_HAS_TRIALS_RUN) !== 0) {
+        trialsRun = r.readU32();
+      }
+    }
+
     cycles[i] = {
       id,
       ok: (cf & MDBX_R3A_CYC_OUT_OK) !== 0,
       trials,
+      ...(prunedStage !== undefined ? { prunedStage } : {}),
+      ...(bestAmountHex !== undefined ? { bestAmountHex } : {}),
+      ...(bestGrossProfit !== undefined ? { bestGrossProfit } : {}),
+      ...(bestGasUsed !== undefined ? { bestGasUsed } : {}),
+      ...(bestPreBalance !== undefined ? { bestPreBalance } : {}),
+      ...(bestPostBalance !== undefined ? { bestPostBalance } : {}),
+      ...(fineProbes !== undefined && fineProbes.length > 0 ? { fineProbes } : {}),
+      ...(xVertex !== undefined ? { xVertex } : {}),
+      ...(trialsRun !== undefined ? { trialsRun } : {}),
     };
   }
   r.finish();

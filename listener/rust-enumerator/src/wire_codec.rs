@@ -67,6 +67,7 @@ pub const OV_MASK_STATE_CLEAR: u8 = 1 << 5;
 pub const MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE: u8 = 1 << 0;
 pub const MDBX_REQ_FLAG_HAS_DEFAULT_RECORDER_BUNDLE: u8 = 1 << 1; // msg 11
 pub const MDBX_REQ_FLAG_HAS_HARNESS_ADDRS: u8 = 1 << 2; // msg 11
+pub const MDBX_REQ_FLAG_HAS_TWO_STAGE: u8 = 1 << 3; // msg 15
 
 // MDBX common response header flags (msgs 12, 14, 16)
 pub const MDBX_RESP_FLAG_OK: u8 = 1 << 0;
@@ -97,10 +98,27 @@ pub const MDBX_R2_ENV_HAS_ID: u8 = 1 << 3;
 
 // MDBX R3a request cycle body flag extension (msg 15)
 pub const MDBX_R3A_CYC_HAS_INLINE_TEMPLATE: u8 = 1 << 4;
+pub const MDBX_R3A_CYC_HAS_MAX_AMOUNT_IN: u8 = 1 << 5;
+
+// MDBX R3a two-stage request config flags (msg 15)
+pub const MDBX_R3A_TS_CFG_ENABLED: u8 = 1 << 0;
+pub const MDBX_R3A_TS_CFG_HAS_MIN_NET_PROFIT: u8 = 1 << 1;
+pub const MDBX_R3A_TS_CFG_HAS_FINE_TOP_K: u8 = 1 << 2;
+pub const MDBX_R3A_TS_CFG_HAS_FINE_COUNT: u8 = 1 << 3;
 
 // MDBX R3a response cycle outcome flags (msg 16)
 pub const MDBX_R3A_CYC_OUT_OK: u8 = 1 << 0;
 pub const MDBX_R3A_CYC_OUT_HAS_ID: u8 = 1 << 1;
+pub const MDBX_R3A_CYC_OUT_HAS_TWO_STAGE: u8 = 1 << 2;
+
+// MDBX R3a response two-stage summary flags (msg 16)
+pub const MDBX_R3A_TS_OUT_PRUNED_MASK: u8 = 0x03;
+pub const MDBX_R3A_TS_OUT_HAS_BEST: u8 = 1 << 2;
+pub const MDBX_R3A_TS_OUT_BEST_GROSS_NEG: u8 = 1 << 3;
+pub const MDBX_R3A_TS_OUT_HAS_FINE_PROBES: u8 = 1 << 4;
+pub const MDBX_R3A_TS_OUT_HAS_X_VERTEX: u8 = 1 << 5;
+pub const MDBX_R3A_TS_OUT_HAS_TRIALS_RUN: u8 = 1 << 6;
+pub const MAX_R3A_FINE_PROBES: usize = 64;
 
 // MDBX R3a response trial outcome flags (msg 16, u16)
 pub const MDBX_R3A_TRIAL_OK: u16 = 1 << 0;
@@ -2461,6 +2479,71 @@ pub struct WireMdbxR2Resp {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireMdbxR3aTwoStageConfig {
+    pub enabled: bool,
+    pub weth_address: Address,
+    pub min_net_profit_wei: Option<U256>,
+    pub fine_top_k: Option<u16>,
+    pub fine_count: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WireMdbxR3aPrunedStage {
+    StageA = 1,
+    StageBEv = 2,
+    StageBTopk = 3,
+}
+
+impl WireMdbxR3aPrunedStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StageA => "stage_a",
+            Self::StageBEv => "stage_b_ev",
+            Self::StageBTopk => "stage_b_topk",
+        }
+    }
+
+    pub fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            1 => Some(Self::StageA),
+            2 => Some(Self::StageBEv),
+            3 => Some(Self::StageBTopk),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireMdbxR3aBestSummary {
+    pub best_amount: U256,
+    pub best_gross_negative: bool,
+    pub best_gross_abs: U256,
+    pub best_gas_used: u64,
+    pub best_pre_balance: U256,
+    pub best_post_balance: U256,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WireMdbxR3aTwoStageSummary {
+    pub pruned_stage: Option<WireMdbxR3aPrunedStage>,
+    pub best: Option<WireMdbxR3aBestSummary>,
+    pub fine_probes: Vec<U256>,
+    pub x_vertex: Option<U256>,
+    pub trials_run: Option<u32>,
+}
+
+impl WireMdbxR3aTwoStageSummary {
+    pub fn is_non_empty(&self) -> bool {
+        self.pruned_stage.is_some()
+            || self.best.is_some()
+            || !self.fine_probes.is_empty()
+            || self.x_vertex.is_some()
+            || self.trials_run.is_some()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireMdbxR3aCycleBody {
     Empty,
     ExplicitCalls(Vec<WireR3aExplicitCall>),
@@ -2482,6 +2565,7 @@ pub struct WireMdbxR3aCycleInput {
     pub gas_limit: u64,
     pub gas_price: Option<u64>,
     pub value: U256,
+    pub max_amount_in: Option<U256>,
     pub state_overrides: Vec<WireMdbxAccountOverride>,
     pub body: WireMdbxR3aCycleBody,
 }
@@ -2497,6 +2581,7 @@ pub struct WireMdbxR3aReq {
     pub cycles: Vec<WireMdbxR3aCycleInput>,
     pub max_threads: Option<usize>,
     pub deadline_ms_from_now: Option<u64>,
+    pub two_stage: Option<WireMdbxR3aTwoStageConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2513,6 +2598,7 @@ pub struct WireMdbxR3aCycleOutcome {
     pub id: Option<String>,
     pub ok: bool,
     pub trials: Vec<WireMdbxR3aTrialOutcome>,
+    pub two_stage: Option<WireMdbxR3aTwoStageSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3362,11 +3448,13 @@ pub fn encode_mdbx_r3a_req(req: &WireMdbxR3aReq) -> Vec<u8> {
     let mut w = WireWriter::with_capacity(
         256 + req.state_overrides.len() * 64 + req.cycles.len() * 192,
     );
-    let flags = if req.blob_base_fee.is_some() {
-        MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE
-    } else {
-        0
-    };
+    let mut flags = 0u8;
+    if req.blob_base_fee.is_some() {
+        flags |= MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE;
+    }
+    if req.two_stage.is_some() {
+        flags |= MDBX_REQ_FLAG_HAS_TWO_STAGE;
+    }
     w.write_header(MSG_MDBX_R3A_REQ, flags);
     w.write_u64(req.chain_id);
     w.write_b256(&req.parent_hash);
@@ -3381,6 +3469,34 @@ pub fn encode_mdbx_r3a_req(req: &WireMdbxR3aReq) -> Vec<u8> {
     for bid in &req.required_code_bundle_ids {
         write_bundle_id(&mut w, bid);
     }
+
+    if let Some(ts) = &req.two_stage {
+        let mut ts_flags = 0u8;
+        if ts.enabled {
+            ts_flags |= MDBX_R3A_TS_CFG_ENABLED;
+        }
+        if ts.min_net_profit_wei.is_some() {
+            ts_flags |= MDBX_R3A_TS_CFG_HAS_MIN_NET_PROFIT;
+        }
+        if ts.fine_top_k.is_some() {
+            ts_flags |= MDBX_R3A_TS_CFG_HAS_FINE_TOP_K;
+        }
+        if ts.fine_count.is_some() {
+            ts_flags |= MDBX_R3A_TS_CFG_HAS_FINE_COUNT;
+        }
+        w.write_u8(ts_flags);
+        w.write_address(&ts.weth_address);
+        if let Some(min_net) = &ts.min_net_profit_wei {
+            w.write_u256(min_net);
+        }
+        if let Some(top_k) = ts.fine_top_k {
+            w.write_u16(top_k);
+        }
+        if let Some(fc) = ts.fine_count {
+            w.write_u16(fc);
+        }
+    }
+
     w.write_u32(req.state_overrides.len() as u32);
     for ov in &req.state_overrides {
         write_mdbx_account_override(&mut w, ov);
@@ -3410,6 +3526,9 @@ pub fn encode_mdbx_r3a_req(req: &WireMdbxR3aReq) -> Vec<u8> {
             WireMdbxR3aCycleBody::ExplicitCalls(_) => cf |= R3A_CYC_EXPLICIT_CALLS,
             WireMdbxR3aCycleBody::InlineTemplate { .. } => cf |= MDBX_R3A_CYC_HAS_INLINE_TEMPLATE,
         }
+        if cyc.max_amount_in.is_some() {
+            cf |= MDBX_R3A_CYC_HAS_MAX_AMOUNT_IN;
+        }
         w.write_u8(cf);
         if let Some(s) = &cyc.pre_balance_slot {
             w.write_u256(s);
@@ -3421,6 +3540,9 @@ pub fn encode_mdbx_r3a_req(req: &WireMdbxR3aReq) -> Vec<u8> {
             w.write_u256(&cyc.value);
         }
         w.write_u64(cyc.gas_limit);
+        if let Some(max_amt) = &cyc.max_amount_in {
+            w.write_u256(max_amt);
+        }
         w.write_u16(cyc.state_overrides.len() as u16);
         for ov in &cyc.state_overrides {
             write_mdbx_account_override(&mut w, ov);
@@ -3491,7 +3613,7 @@ pub fn encode_mdbx_r3a_req(req: &WireMdbxR3aReq) -> Vec<u8> {
 pub fn decode_mdbx_r3a_req(buf: &[u8]) -> WireResult<WireMdbxR3aReq> {
     let mut r = WireReader::new(buf)?;
     let flags = r.read_header(MSG_MDBX_R3A_REQ)?;
-    if (flags & !MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE) != 0 {
+    if (flags & !(MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE | MDBX_REQ_FLAG_HAS_TWO_STAGE)) != 0 {
         return Err(WireError::InvalidEnumTag {
             label: "mdbx_r3a_req_flags",
             tag: flags,
@@ -3525,6 +3647,41 @@ pub fn decode_mdbx_r3a_req(buf: &[u8]) -> WireResult<WireMdbxR3aReq> {
         required_code_bundle_ids.push(read_bundle_id(&mut r)?);
     }
 
+    let two_stage = if (flags & MDBX_REQ_FLAG_HAS_TWO_STAGE) != 0 {
+        let ts_flags = r.read_u8()?;
+        if (ts_flags & !0x0f) != 0 {
+            return Err(WireError::InvalidEnumTag {
+                label: "mdbx_r3a_two_stage_flags",
+                tag: ts_flags,
+            });
+        }
+        let weth_address = r.read_address()?;
+        let min_net_profit_wei = if (ts_flags & MDBX_R3A_TS_CFG_HAS_MIN_NET_PROFIT) != 0 {
+            Some(r.read_u256()?)
+        } else {
+            None
+        };
+        let fine_top_k = if (ts_flags & MDBX_R3A_TS_CFG_HAS_FINE_TOP_K) != 0 {
+            Some(r.read_u16()?)
+        } else {
+            None
+        };
+        let fine_count = if (ts_flags & MDBX_R3A_TS_CFG_HAS_FINE_COUNT) != 0 {
+            Some(r.read_u16()?)
+        } else {
+            None
+        };
+        Some(WireMdbxR3aTwoStageConfig {
+            enabled: (ts_flags & MDBX_R3A_TS_CFG_ENABLED) != 0,
+            weth_address,
+            min_net_profit_wei,
+            fine_top_k,
+            fine_count,
+        })
+    } else {
+        None
+    };
+
     let shared_count = r.read_count_u32("mdbx_r3a_state_overrides")?;
     let mut state_overrides = Vec::with_capacity(bounded_cap(shared_count, r.remaining(), 21));
     for _ in 0..shared_count {
@@ -3540,7 +3697,7 @@ pub fn decode_mdbx_r3a_req(buf: &[u8]) -> WireResult<WireMdbxR3aReq> {
         let executor = r.read_address()?;
         let owner = r.read_address()?;
         let cf = r.read_u8()?;
-        if (cf & !0x1f) != 0
+        if (cf & !0x3f) != 0
             || ((cf & R3A_CYC_EXPLICIT_CALLS) != 0 && (cf & MDBX_R3A_CYC_HAS_INLINE_TEMPLATE) != 0)
         {
             return Err(WireError::InvalidEnumTag {
@@ -3564,6 +3721,11 @@ pub fn decode_mdbx_r3a_req(buf: &[u8]) -> WireResult<WireMdbxR3aReq> {
             U256::ZERO
         };
         let gas_limit = r.read_u64()?;
+        let max_amount_in = if (cf & MDBX_R3A_CYC_HAS_MAX_AMOUNT_IN) != 0 {
+            Some(r.read_u256()?)
+        } else {
+            None
+        };
         let loc_ov_count = r.read_u16()? as usize;
         let mut loc_overrides = Vec::with_capacity(bounded_cap(loc_ov_count, r.remaining(), 21));
         for _ in 0..loc_ov_count {
@@ -3651,6 +3813,7 @@ pub fn decode_mdbx_r3a_req(buf: &[u8]) -> WireResult<WireMdbxR3aReq> {
             gas_limit,
             gas_price,
             value,
+            max_amount_in,
             state_overrides: loc_overrides,
             body,
         });
@@ -3667,6 +3830,7 @@ pub fn decode_mdbx_r3a_req(buf: &[u8]) -> WireResult<WireMdbxR3aReq> {
         cycles,
         max_threads,
         deadline_ms_from_now,
+        two_stage,
     })
 }
 
@@ -3698,12 +3862,16 @@ pub fn encode_mdbx_r3a_resp(resp: &WireMdbxR3aResp) -> Vec<u8> {
 
     w.write_u32(resp.cycles.len() as u32);
     for cyc in &resp.cycles {
+        let ts_opt = cyc.two_stage.as_ref().filter(|ts| ts.is_non_empty());
         let mut cf = 0u8;
         if cyc.ok {
             cf |= MDBX_R3A_CYC_OUT_OK;
         }
         if cyc.id.is_some() {
             cf |= MDBX_R3A_CYC_OUT_HAS_ID;
+        }
+        if ts_opt.is_some() {
+            cf |= MDBX_R3A_CYC_OUT_HAS_TWO_STAGE;
         }
         w.write_u8(cf);
         if let Some(id) = &cyc.id {
@@ -3726,7 +3894,7 @@ pub fn encode_mdbx_r3a_resp(resp: &WireMdbxR3aResp) -> Vec<u8> {
                 if ex.status_ok {
                     tf |= MDBX_R3A_TRIAL_STATUS_OK;
                 }
-                if ex.gross_profit_negative {
+                if ex.gross_profit_negative && !ex.gross_profit_abs.is_zero() {
                     tf |= MDBX_R3A_TRIAL_GROSS_NEG;
                 }
                 if ex.error.is_some() {
@@ -3761,6 +3929,45 @@ pub fn encode_mdbx_r3a_resp(resp: &WireMdbxR3aResp) -> Vec<u8> {
                 }
             }
         }
+        if let Some(ts) = ts_opt {
+            let fp_len = ts.fine_probes.len().min(MAX_R3A_FINE_PROBES);
+            let mut sf = ts.pruned_stage.map_or(0u8, |p| p as u8) & MDBX_R3A_TS_OUT_PRUNED_MASK;
+            if let Some(best) = &ts.best {
+                sf |= MDBX_R3A_TS_OUT_HAS_BEST;
+                if best.best_gross_negative && !best.best_gross_abs.is_zero() {
+                    sf |= MDBX_R3A_TS_OUT_BEST_GROSS_NEG;
+                }
+            }
+            if fp_len > 0 {
+                sf |= MDBX_R3A_TS_OUT_HAS_FINE_PROBES;
+            }
+            if ts.x_vertex.is_some() {
+                sf |= MDBX_R3A_TS_OUT_HAS_X_VERTEX;
+            }
+            if ts.trials_run.is_some() {
+                sf |= MDBX_R3A_TS_OUT_HAS_TRIALS_RUN;
+            }
+            w.write_u8(sf);
+            if let Some(best) = &ts.best {
+                w.write_u256(&best.best_amount);
+                w.write_u256(&best.best_gross_abs);
+                w.write_u64(best.best_gas_used);
+                w.write_u256(&best.best_pre_balance);
+                w.write_u256(&best.best_post_balance);
+            }
+            if fp_len > 0 {
+                w.write_u16(fp_len as u16);
+                for p in &ts.fine_probes[..fp_len] {
+                    w.write_u256(p);
+                }
+            }
+            if let Some(xv) = &ts.x_vertex {
+                w.write_u256(xv);
+            }
+            if let Some(tr) = ts.trials_run {
+                w.write_u32(tr);
+            }
+        }
     }
     w.into_vec()
 }
@@ -3792,7 +3999,7 @@ pub fn decode_mdbx_r3a_resp(buf: &[u8]) -> WireResult<WireMdbxR3aResp> {
     let mut cycles = Vec::with_capacity(bounded_cap(cyc_count, r.remaining(), 3));
     for _ in 0..cyc_count {
         let cf = r.read_u8()?;
-        if (cf & !0x03) != 0 {
+        if (cf & !0x07) != 0 {
             return Err(WireError::InvalidEnumTag {
                 label: "mdbx_r3a_cyc_out_flags",
                 tag: cf,
@@ -3861,10 +4068,79 @@ pub fn decode_mdbx_r3a_resp(buf: &[u8]) -> WireResult<WireMdbxR3aResp> {
                 exec,
             });
         }
+
+        let two_stage = if (cf & MDBX_R3A_CYC_OUT_HAS_TWO_STAGE) != 0 {
+            let sf = r.read_u8()?;
+            if (sf & !0x7f) != 0
+                || ((sf & MDBX_R3A_TS_OUT_BEST_GROSS_NEG) != 0
+                    && (sf & MDBX_R3A_TS_OUT_HAS_BEST) == 0)
+            {
+                return Err(WireError::InvalidEnumTag {
+                    label: "mdbx_r3a_ts_summary_flags",
+                    tag: sf,
+                });
+            }
+            let pruned_stage = WireMdbxR3aPrunedStage::from_tag(sf & MDBX_R3A_TS_OUT_PRUNED_MASK);
+            let best = if (sf & MDBX_R3A_TS_OUT_HAS_BEST) != 0 {
+                let best_amount = r.read_u256()?;
+                let best_gross_abs = r.read_u256()?;
+                let best_gas_used = r.read_u64()?;
+                let best_pre_balance = r.read_u256()?;
+                let best_post_balance = r.read_u256()?;
+                Some(WireMdbxR3aBestSummary {
+                    best_amount,
+                    best_gross_negative: (sf & MDBX_R3A_TS_OUT_BEST_GROSS_NEG) != 0,
+                    best_gross_abs,
+                    best_gas_used,
+                    best_pre_balance,
+                    best_post_balance,
+                })
+            } else {
+                None
+            };
+            let fine_probes = if (sf & MDBX_R3A_TS_OUT_HAS_FINE_PROBES) != 0 {
+                let fp_count = r.read_u16()? as usize;
+                if fp_count > MAX_R3A_FINE_PROBES {
+                    return Err(WireError::CountLimitExceeded {
+                        label: "mdbx_r3a_fine_probes",
+                        count: fp_count,
+                        max: MAX_R3A_FINE_PROBES,
+                    });
+                }
+                let mut probes = Vec::with_capacity(bounded_cap(fp_count, r.remaining(), 32));
+                for _ in 0..fp_count {
+                    probes.push(r.read_u256()?);
+                }
+                probes
+            } else {
+                Vec::new()
+            };
+            let x_vertex = if (sf & MDBX_R3A_TS_OUT_HAS_X_VERTEX) != 0 {
+                Some(r.read_u256()?)
+            } else {
+                None
+            };
+            let trials_run = if (sf & MDBX_R3A_TS_OUT_HAS_TRIALS_RUN) != 0 {
+                Some(r.read_u32()?)
+            } else {
+                None
+            };
+            Some(WireMdbxR3aTwoStageSummary {
+                pruned_stage,
+                best,
+                fine_probes,
+                x_vertex,
+                trials_run,
+            })
+        } else {
+            None
+        };
+
         cycles.push(WireMdbxR3aCycleOutcome {
             id,
             ok: (cf & MDBX_R3A_CYC_OUT_OK) != 0,
             trials,
+            two_stage,
         });
     }
     r.finish()?;
@@ -4509,6 +4785,7 @@ mod tests {
                     gas_limit: 1_500_000,
                     gas_price: Some(1_000_000_000),
                     value: U256::ZERO,
+                    max_amount_in: None,
                     state_overrides: vec![],
                     body: WireMdbxR3aCycleBody::InlineTemplate {
                         patch_offsets16: vec![20],
@@ -4526,6 +4803,7 @@ mod tests {
                     gas_limit: 800_000,
                     gas_price: None,
                     value: U256::from(10u64),
+                    max_amount_in: None,
                     state_overrides: vec![],
                     body: WireMdbxR3aCycleBody::ExplicitCalls(vec![
                         WireR3aExplicitCall {
@@ -4553,12 +4831,14 @@ mod tests {
                     gas_limit: 800_000,
                     gas_price: None,
                     value: U256::ZERO,
+                    max_amount_in: None,
                     state_overrides: vec![],
                     body: WireMdbxR3aCycleBody::Empty,
                 },
             ],
             max_threads: Some(4),
             deadline_ms_from_now: Some(90),
+            two_stage: None,
         };
         let enc_r3a_req = encode_mdbx_r3a_req(&r3a_req);
         assert_eq!(decode_mdbx_r3a_req(&enc_r3a_req).unwrap(), r3a_req);
@@ -4608,6 +4888,7 @@ mod tests {
                         }),
                     },
                 ],
+                two_stage: None,
             }],
             l2_mdbx_reads: 99,
             exec_ms: 2.25,
@@ -4799,6 +5080,279 @@ mod tests {
         assert_eq!(d16.cycles[0].trials[0].exec.as_ref().unwrap().gross_profit_abs, U256::from(150u64));
         assert_eq!(d16.cycles[0].trials[1].exec.as_ref().unwrap().gross_profit_negative, true);
         assert_eq!(d16.cycles[0].trials[1].exec.as_ref().unwrap().gross_profit_abs, U256::from(60u64));
+        assert_eq!(d16.cycles[0].two_stage, None);
         assert_eq!(encode_mdbx_r3a_resp(&d16), m16_ts);
+    }
+
+    #[test]
+    fn mdbx_r3a_two_stage_round_trip_bounds_and_fuzz() {
+        let weth = Address::repeat_byte(0xc0);
+        let req_on = WireMdbxR3aReq {
+            chain_id: 1,
+            parent_hash: B256::repeat_byte(0xab),
+            target_env: sample_env(),
+            blob_base_fee: Some(123u128),
+            required_code_bundle_ids: vec![WireBundleId::Text("b_exec".to_string())],
+            state_overrides: vec![],
+            cycles: vec![
+                WireMdbxR3aCycleInput {
+                    id: Some("ts-cyc-0".to_string()),
+                    profit_token: weth,
+                    executor: Address::repeat_byte(0x20),
+                    owner: Address::repeat_byte(0x10),
+                    pre_balance_slot: Some(U256::ZERO),
+                    gas_limit: 1_200_000,
+                    gas_price: Some(1_000_000_000),
+                    value: U256::ZERO,
+                    max_amount_in: Some(U256::from(64_000_000_000_000_000_000u128)),
+                    state_overrides: vec![],
+                    body: WireMdbxR3aCycleBody::InlineTemplate {
+                        patch_offsets16: vec![20],
+                        patch_offsets32: vec![],
+                        template_calldata: vec![0x11; 36],
+                        amounts: vec![U256::from(10_000u64), U256::from(60_000u64)],
+                    },
+                },
+                WireMdbxR3aCycleInput {
+                    id: Some("ts-cyc-1".to_string()),
+                    profit_token: Address::repeat_byte(0xd0),
+                    executor: Address::repeat_byte(0x20),
+                    owner: Address::repeat_byte(0x10),
+                    pre_balance_slot: None,
+                    gas_limit: 800_000,
+                    gas_price: None,
+                    value: U256::ZERO,
+                    max_amount_in: None,
+                    state_overrides: vec![],
+                    body: WireMdbxR3aCycleBody::Empty,
+                },
+            ],
+            max_threads: Some(6),
+            deadline_ms_from_now: Some(150),
+            two_stage: Some(WireMdbxR3aTwoStageConfig {
+                enabled: true,
+                weth_address: weth,
+                min_net_profit_wei: Some(U256::from(50_000_000_000_000u128)),
+                fine_top_k: Some(3),
+                fine_count: Some(4),
+            }),
+        };
+        let enc_req = encode_mdbx_r3a_req(&req_on);
+        assert_eq!(decode_mdbx_r3a_req(&enc_req).unwrap(), req_on);
+
+        // Two-stage disabled config also round-trips cleanly
+        let mut req_off = req_on.clone();
+        req_off.two_stage = Some(WireMdbxR3aTwoStageConfig {
+            enabled: false,
+            weth_address: weth,
+            min_net_profit_wei: None,
+            fine_top_k: None,
+            fine_count: None,
+        });
+        let enc_req_off = encode_mdbx_r3a_req(&req_off);
+        assert_eq!(decode_mdbx_r3a_req(&enc_req_off).unwrap(), req_off);
+
+        let resp_on = WireMdbxR3aResp {
+            ok: true,
+            stale_tip: false,
+            state_masking_active: false,
+            fallback_reason: None,
+            missing_code_bundle_ids: vec![],
+            cycles: vec![
+                WireMdbxR3aCycleOutcome {
+                    id: Some("c-stage-a".to_string()),
+                    ok: true,
+                    trials: vec![WireMdbxR3aTrialOutcome {
+                        amount: WireR3aAmount::U256(U256::from(10_000u64)),
+                        ok: true,
+                        timed_out: false,
+                        evm_error: None,
+                        exec: Some(WireR3aExecFields {
+                            status_ok: false,
+                            gas_used: 45_000,
+                            pre_refund_inner_gas_used: Some(23_000),
+                            pre_balance: U256::from(100u64),
+                            post_balance: U256::from(100u64),
+                            gross_profit_negative: false,
+                            gross_profit_abs: U256::ZERO,
+                            return_data: Bytes::from_static(&[0xde, 0xad, 0xc0, 0xde]),
+                            error: Some("revert".to_string()),
+                        }),
+                    }],
+                    two_stage: Some(WireMdbxR3aTwoStageSummary {
+                        pruned_stage: Some(WireMdbxR3aPrunedStage::StageA),
+                        best: None,
+                        fine_probes: vec![],
+                        x_vertex: None,
+                        trials_run: Some(1),
+                    }),
+                },
+                WireMdbxR3aCycleOutcome {
+                    id: Some("c-stage-b-ev".to_string()),
+                    ok: true,
+                    trials: vec![],
+                    two_stage: Some(WireMdbxR3aTwoStageSummary {
+                        pruned_stage: Some(WireMdbxR3aPrunedStage::StageBEv),
+                        best: Some(WireMdbxR3aBestSummary {
+                            best_amount: U256::from(10_000u64),
+                            best_gross_negative: false,
+                            best_gross_abs: U256::from(4_000u64),
+                            best_gas_used: 180_000,
+                            best_pre_balance: U256::from(1_000_000u64),
+                            best_post_balance: U256::from(1_004_000u64),
+                        }),
+                        fine_probes: vec![],
+                        x_vertex: None,
+                        trials_run: Some(2),
+                    }),
+                },
+                WireMdbxR3aCycleOutcome {
+                    id: Some("c-fine-winner".to_string()),
+                    ok: true,
+                    trials: vec![],
+                    two_stage: Some(WireMdbxR3aTwoStageSummary {
+                        pruned_stage: None,
+                        best: Some(WireMdbxR3aBestSummary {
+                            best_amount: U256::from(5_000u64),
+                            best_gross_negative: false,
+                            best_gross_abs: U256::from(500_000_000_000_000u128),
+                            best_gas_used: 215_000,
+                            best_pre_balance: U256::from(1_000u64),
+                            best_post_balance: U256::from(500_000_000_001_000u128),
+                        }),
+                        fine_probes: vec![
+                            U256::from(5_000u64),
+                            U256::from(4_400u64),
+                            U256::from(5_600u64),
+                            U256::from(3_500u64),
+                        ],
+                        x_vertex: Some(U256::from(5_000u64)),
+                        trials_run: Some(8),
+                    }),
+                },
+                WireMdbxR3aCycleOutcome {
+                    id: Some("c-topk-drop".to_string()),
+                    ok: true,
+                    trials: vec![],
+                    two_stage: Some(WireMdbxR3aTwoStageSummary {
+                        pruned_stage: Some(WireMdbxR3aPrunedStage::StageBTopk),
+                        best: Some(WireMdbxR3aBestSummary {
+                            best_amount: U256::from(2_000u64),
+                            best_gross_negative: true,
+                            best_gross_abs: U256::from(42u64),
+                            best_gas_used: 190_000,
+                            best_pre_balance: U256::from(500u64),
+                            best_post_balance: U256::from(458u64),
+                        }),
+                        fine_probes: vec![],
+                        x_vertex: None,
+                        trials_run: Some(4),
+                    }),
+                },
+            ],
+            l2_mdbx_reads: 77,
+            exec_ms: 1.75,
+        };
+        let enc_resp = encode_mdbx_r3a_resp(&resp_on);
+        assert_eq!(decode_mdbx_r3a_resp(&enc_resp).unwrap(), resp_on);
+
+        // Truncation at every byte offset + trailing byte rejection
+        for cut in 0..enc_req.len() {
+            assert!(decode_mdbx_r3a_req(&enc_req[..cut]).is_err());
+        }
+        for cut in 0..enc_resp.len() {
+            assert!(decode_mdbx_r3a_resp(&enc_resp[..cut]).is_err());
+        }
+        let mut req_tail = enc_req.clone();
+        req_tail.push(0);
+        assert!(decode_mdbx_r3a_req(&req_tail).is_err());
+        let mut resp_tail = enc_resp.clone();
+        resp_tail.push(0);
+        assert!(decode_mdbx_r3a_resp(&resp_tail).is_err());
+
+        // Bounds & invalid flag checks on MSG 16 two-stage summary
+        // 1. fine_probes count > MAX_R3A_FINE_PROBES (65 > 64) rejected cleanly!
+        let mut ov_w = WireWriter::with_capacity(64);
+        ov_w.write_header(MSG_MDBX_R3A_RESP, MDBX_RESP_FLAG_OK);
+        ov_w.write_u64(0);
+        ov_w.write_f64(0.1);
+        ov_w.write_u16(0);
+        ov_w.write_u32(1);
+        ov_w.write_u8(MDBX_R3A_CYC_OUT_OK | MDBX_R3A_CYC_OUT_HAS_TWO_STAGE);
+        ov_w.write_u16(0); // 0 trials
+        ov_w.write_u8(MDBX_R3A_TS_OUT_HAS_FINE_PROBES);
+        ov_w.write_u16((MAX_R3A_FINE_PROBES + 1) as u16);
+        assert!(matches!(
+            decode_mdbx_r3a_resp(&ov_w.into_vec()),
+            Err(WireError::CountLimitExceeded {
+                label: "mdbx_r3a_fine_probes",
+                count: 65,
+                max: 64
+            })
+        ));
+
+        // 2. BEST_GROSS_NEG without HAS_BEST rejected cleanly!
+        let mut bad_sf = WireWriter::with_capacity(64);
+        bad_sf.write_header(MSG_MDBX_R3A_RESP, MDBX_RESP_FLAG_OK);
+        bad_sf.write_u64(0);
+        bad_sf.write_f64(0.1);
+        bad_sf.write_u16(0);
+        bad_sf.write_u32(1);
+        bad_sf.write_u8(MDBX_R3A_CYC_OUT_OK | MDBX_R3A_CYC_OUT_HAS_TWO_STAGE);
+        bad_sf.write_u16(0);
+        bad_sf.write_u8(MDBX_R3A_TS_OUT_BEST_GROSS_NEG); // missing HAS_BEST!
+        assert!(matches!(
+            decode_mdbx_r3a_resp(&bad_sf.into_vec()),
+            Err(WireError::InvalidEnumTag {
+                label: "mdbx_r3a_ts_summary_flags",
+                ..
+            })
+        ));
+
+        // 3. Invalid two-stage request header flags rejected cleanly!
+        let mut bad_req = enc_req.clone();
+        bad_req[7] |= 0x02; // reserved bit on msg 15
+        assert!(matches!(
+            decode_mdbx_r3a_req(&bad_req),
+            Err(WireError::InvalidEnumTag {
+                label: "mdbx_r3a_req_flags",
+                ..
+            })
+        ));
+
+        // 4. Bit-for-bit cross-language golden parity with TS `hot-wire-codec.ts` for two-stage MSG 15 & MSG 16!
+        let m15_ts2 = hex::decode(
+            "4d56573101000f090100000000000000abababababababababababababababababababababababababababababababab59559701000000002cd42c6b00000000008793030000000000ca9a3b00000000484848484848484848484848484848484848484800000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000004000000780000000100010600625f657865630fc0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c000000000000000000000000000000000000000000000000000002d79883d20000300040000000000010000000300747330c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c02020202020202020202020202020202020202020101010101010101010101010101010101010101033000000000000000000000000000000000000000000000000000000000000000000ca9a3b0000000020a107000000000000000000000000000000000000000000000000000000000000000000001000000000010014000000000024000000aabbccdd000000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000002710000000000000000000000000000000000000000000000000000000000000ea60",
+        )
+        .unwrap();
+        let m16_ts2 = hex::decode(
+            "4d565731010010010b00000000000000000000000000f83f0000020000000703007473300100990000000000000000000000000000000000000000000000000000000000000027100000030000000000008002000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000005000000000000000000000000000000000000000000000000000000000000000400001000000017400000000000000000000000000000000000000000000000000000000000013880000000000000000000000000000000000000000000000000001c6bf52634000503403000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000001c6bf5263500002000000000000000000000000000000000000000000000000000000000000001388000000000000000000000000000000000000000000000000000000000000113000000000000000000000000000000000000000000000000000000000000013880600000007030074733100004101000000",
+        )
+        .unwrap();
+        let d15_ts2 = decode_mdbx_r3a_req(&m15_ts2).unwrap();
+        assert_eq!(d15_ts2.two_stage.as_ref().unwrap().enabled, true);
+        assert_eq!(d15_ts2.two_stage.as_ref().unwrap().weth_address, weth);
+        assert_eq!(
+            d15_ts2.two_stage.as_ref().unwrap().min_net_profit_wei,
+            Some(U256::from(50_000_000_000_000u128))
+        );
+        assert_eq!(d15_ts2.two_stage.as_ref().unwrap().fine_top_k, Some(3));
+        assert_eq!(d15_ts2.two_stage.as_ref().unwrap().fine_count, Some(4));
+        assert_eq!(d15_ts2.cycles[0].max_amount_in, Some(U256::from(0x100000u64)));
+        assert_eq!(encode_mdbx_r3a_req(&d15_ts2), m15_ts2);
+
+        let d16_ts2 = decode_mdbx_r3a_resp(&m16_ts2).unwrap();
+        assert_eq!(d16_ts2.cycles.len(), 2);
+        let ts_c0 = d16_ts2.cycles[0].two_stage.as_ref().unwrap();
+        assert_eq!(ts_c0.pruned_stage, None);
+        assert_eq!(ts_c0.best.as_ref().unwrap().best_amount, U256::from(5_000u64));
+        assert_eq!(ts_c0.best.as_ref().unwrap().best_gas_used, 210_000);
+        assert_eq!(ts_c0.fine_probes, vec![U256::from(5_000u64), U256::from(4_400u64)]);
+        assert_eq!(ts_c0.x_vertex, Some(U256::from(5_000u64)));
+        assert_eq!(ts_c0.trials_run, Some(6));
+        let ts_c1 = d16_ts2.cycles[1].two_stage.as_ref().unwrap();
+        assert_eq!(ts_c1.pruned_stage, Some(WireMdbxR3aPrunedStage::StageA));
+        assert_eq!(ts_c1.trials_run, Some(1));
+        assert_eq!(encode_mdbx_r3a_resp(&d16_ts2), m16_ts2);
     }
 }

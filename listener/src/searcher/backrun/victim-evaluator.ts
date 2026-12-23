@@ -27,10 +27,15 @@ import {
 import { settleVerifiedExecution } from "../execution/execution-settlement.js";
 import { createSolverSearchSession } from "../execution/solver-search-session.js";
 import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
-import { BlockScanSimRejectCache } from "../blockscan-sim-reject-cache.js";
+import {
+  BlockScanSimRejectCache,
+  isPRevert,
+  type PRevertAmount,
+} from "../blockscan-sim-reject-cache.js";
 import { nextBlockBaseFee } from "../ev-evaluator.js";
 import { evaluateStandingGuard } from "../standing-guard.js";
 import type { SimulationResult } from "../simulator/botvm-simulator.js";
+import { directRevertedRuntimeHop } from "../simulator/direct-revert-hop.js";
 import {
   getConfiguredRustRevmStateBridge,
   type MdbxSimCallInput,
@@ -78,7 +83,7 @@ import {
 } from "../simulator/state-diff-override.js";
 import type { CanonicalSource } from "../venues/adapter-request-program.js";
 import type { CycleFlashRotationCandidate } from "./backrun-route-compiler.js";
-import type { BackrunOverlayGraph, PublicOverlayQuote } from "./backrun-overlay-graph.js";
+import type { BackrunEdgeRecord, BackrunOverlayGraph, PublicOverlayQuote } from "./backrun-overlay-graph.js";
 import type { ObservedLogLike, VictimLogImpact } from "./victim-touch.js";
 import {
   parseHexQuantity,
@@ -240,7 +245,9 @@ export interface BackrunRouteCompiler {
   readonly fastV3SweepSupported?: boolean;
   readonly dynamicShareSweepSupported?: boolean;
   readonly supportedFundingTokens?: readonly string[];
-  readonly simulator?: EthSimulateV1Simulator;
+  readonly simulator?: EthSimulateV1Simulator & {
+    isTwoStageMdbxR3aActive?(): boolean;
+  };
   advanceHeadSource?(source: CanonicalSource): void;
   isEdgeFastReady?(edgeId: string): boolean;
   prepareEdges?(edgeIds: readonly string[], signal?: AbortSignal): Promise<void>;
@@ -405,6 +412,8 @@ export interface BackrunEvaluationDiagnostics {
   readonly loweredMode?: string;
   readonly loweredSavedGas?: bigint;
   readonly sweepMode?: WethSweepEncodingMode;
+  readonly rejectCacheSkippedPools?: number;
+  readonly rejectCacheSkippedOverlayWatermark?: number;
   readonly round2Funnel?: BackrunRound2FunnelStats;
 }
 
@@ -604,6 +613,7 @@ export interface VictimOverlayEvaluatorOptions {
   readonly allowProtocolRepeats?: boolean;
   readonly maxCyclesToEvaluate?: number;
   readonly stateStreamMaxCyclesToEvaluate?: number;
+  readonly stateStreamTwoStageMaxCyclesToEvaluate?: number;
   readonly coarseGridWeth?: readonly bigint[];
   readonly evalBudgetMs?: number;
   readonly round3bTailBudgetMs?: number;
@@ -841,6 +851,151 @@ interface CoarseWinner {
   readonly simResult?: EthSimulateV1SimulationResult;
 }
 
+export interface SingleOverlayBasePathMatch {
+  readonly basePathKey: string;
+  readonly overlayEdgeId: string;
+  readonly overlayAmountIn: bigint;
+  readonly overlayAmountOut: bigint;
+  readonly staticBaseEdgeIds: readonly string[];
+}
+
+const ETH_ADDR_IN_RESOURCE_RE = /(?<![0-9a-fA-F])0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/g;
+const CANONICAL_ADDR_40_RE = /^0x[0-9a-f]{40}$/;
+const edgeRelevantAddressCache = new WeakMap<BackrunEdgeRecord, ReadonlySet<string>>();
+
+function getEdgeRelevantAddresses(edgeRec: BackrunEdgeRecord): ReadonlySet<string> {
+  if (Object.isFrozen(edgeRec)) {
+    const cached = edgeRelevantAddressCache.get(edgeRec);
+    if (cached) return cached;
+  }
+  const addrs = new Set<string>();
+  const addExact = (raw: string | undefined): void => {
+    if (!raw || raw.length !== 42) return;
+    const low = raw.toLowerCase();
+    if (CANONICAL_ADDR_40_RE.test(low)) addrs.add(low);
+  };
+  const addExtracted = (raw: string | undefined): void => {
+    if (!raw || !raw.includes("0x")) return;
+    for (const m of raw.matchAll(ETH_ADDR_IN_RESOURCE_RE)) {
+      addrs.add(m[0].toLowerCase());
+    }
+  };
+  const te = edgeRec.tokenEdge;
+  addExact(te.target);
+  addExact(te.observationTarget);
+  addExact(te.factory);
+  addExact(te.v4PoolKey?.hooks);
+  addExact(edgeRec.tokenIn);
+  addExact(edgeRec.tokenOut);
+  addExtracted(edgeRec.instanceKey);
+  addExtracted(te.stateResourceKey);
+  for (const r of edgeRec.resources) addExtracted(r);
+  for (const r of edgeRec.conflictResources) addExtracted(r);
+  const depAddresses =
+    (edgeRec as { readonly depAddresses?: readonly string[] }).depAddresses ??
+    (te as { readonly depAddresses?: readonly string[] }).depAddresses;
+  if (Array.isArray(depAddresses)) {
+    for (const dep of depAddresses) addExact(dep);
+  }
+  if (Object.isFrozen(edgeRec)) {
+    edgeRelevantAddressCache.set(edgeRec, addrs);
+  }
+  return addrs;
+}
+
+function edgeTouchesAddressSet(
+  edgeRec: BackrunEdgeRecord,
+  addresses: ReadonlySet<string>,
+): boolean {
+  if (addresses.size === 0) return false;
+  const edgeAddrs = getEdgeRelevantAddresses(edgeRec);
+  for (const addr of edgeAddrs) {
+    if (addresses.has(addr)) return true;
+  }
+  return false;
+}
+
+/**
+ * Pure Level 1 cycle classifier: identifies cycles where:
+ *  1. `prefixLen === 0` (no victim tx prefix);
+ *  2. Exactly ONE edge in `edgeIds` is a dynamic overlay edge (present in `overlayQuotes` and not an
+ *     unprobed signed `PublicOverlayQuote`);
+ *  3. Every OTHER edge in `edgeIds` is strictly an untouched static base edge whose `instanceKey` is
+ *     not in `impactedInstances`, does not alias the overlay edge's `instanceKey`, and whose pool /
+ *     dependency addresses do not intersect `stateDiffAddresses`.
+ *
+ * Returns a rotation-invariant `basePathKey` encoding `(overlayTokenIn -> overlayTokenOut)` plus the
+ * canonical ordered static base edges from `overlayTokenOut` back to `overlayTokenIn`, or `null` (fail-open).
+ */
+export function extractSingleOverlayBasePath(input: {
+  readonly edgeIds: readonly string[];
+  readonly prefixLen: number;
+  readonly overlayQuotes: ReadonlyMap<string, BackrunPostVictimEdgeQuote>;
+  readonly stateDiffAddresses: ReadonlySet<string>;
+  readonly impactedInstances: ReadonlySet<string>;
+  readonly feeRecipient?: string;
+  readonly getEdge: (edgeId: string) => BackrunEdgeRecord | undefined;
+}): SingleOverlayBasePathMatch | null {
+  if (input.prefixLen !== 0 || input.edgeIds.length < 2) return null;
+  let ovIdx = -1;
+  let ovQuote: BackrunPostVictimEdgeQuote | undefined;
+  for (let i = 0; i < input.edgeIds.length; i++) {
+    const eid = input.edgeIds[i]!;
+    const q = input.overlayQuotes.get(eid);
+    if (q !== undefined) {
+      if (ovIdx !== -1) return null;
+      ovIdx = i;
+      ovQuote = q;
+    }
+  }
+  if (ovIdx === -1 || !ovQuote || ovQuote.amountIn <= 0n || ovQuote.amountOut <= 0n) {
+    return null;
+  }
+  if ("program" in ovQuote) {
+    return null;
+  }
+  const overlayEdgeId = input.edgeIds[ovIdx]!;
+  const ovEdgeRec = input.getEdge(overlayEdgeId);
+  if (!ovEdgeRec) return null;
+
+  const k = input.edgeIds.length;
+  const staticBaseEdgeIds: string[] = [];
+  for (let step = 1; step < k; step++) {
+    const eid = input.edgeIds[(ovIdx + step) % k]!;
+    const edgeRec = input.getEdge(eid);
+    if (!edgeRec) return null;
+    if (edgeRec.instanceKey === ovEdgeRec.instanceKey) return null;
+    if (input.impactedInstances.has(edgeRec.instanceKey) || input.impactedInstances.has(eid)) {
+      return null;
+    }
+    if (edgeTouchesAddressSet(edgeRec, input.stateDiffAddresses)) {
+      return null;
+    }
+    staticBaseEdgeIds.push(eid);
+  }
+  if (staticBaseEdgeIds.length === 0) return null;
+  const normFeeRecipient = input.feeRecipient?.trim().toLowerCase() ?? "";
+  const basePathKey = `${normFeeRecipient}|${ovEdgeRec.tokenIn}->${ovEdgeRec.tokenOut}|${staticBaseEdgeIds.join("->")}`;
+  return {
+    basePathKey,
+    overlayEdgeId,
+    overlayAmountIn: ovQuote.amountIn,
+    overlayAmountOut: ovQuote.amountOut,
+    staticBaseEdgeIds,
+  };
+}
+
+function isAuthenticEvmSeedFailure(
+  sim: SimulationResult | undefined,
+  input: PRevertAmount,
+): boolean {
+  if (!sim || input.p <= 0n || input.amount !== input.p) return false;
+  if (isPRevert(sim, input)) return true;
+  if (sim.failure !== undefined) return false;
+  if (sim.revertReason !== undefined) return false;
+  return sim.grossProfit <= 0n && (sim.success || sim.preProfitTokenBalance !== undefined);
+}
+
 export class VictimOverlayEvaluator {
   private readonly bribeBps: bigint;
   private readonly minNetProfitWei: bigint;
@@ -852,6 +1007,7 @@ export class VictimOverlayEvaluator {
   private readonly allowProtocolRepeats: boolean;
   private readonly maxCyclesToEvaluate: number;
   private readonly stateStreamMaxCyclesToEvaluate: number;
+  private readonly stateStreamTwoStageMaxCyclesToEvaluate: number;
   private readonly coarseGridWeth: readonly bigint[];
   private readonly evalBudgetMs: number;
   private readonly round3bTailBudgetMs: number;
@@ -879,6 +1035,13 @@ export class VictimOverlayEvaluator {
     this.stateStreamMaxCyclesToEvaluate = Math.max(
       1,
       Math.min(6, opts.stateStreamMaxCyclesToEvaluate ?? 5),
+    );
+    const envTwoStageRaw = process.env.SEARCHER_STATE_STREAM_TWO_STAGE_MAX_CYCLES?.trim();
+    const envTwoStageParsed =
+      envTwoStageRaw && /^[1-9]\d*$/.test(envTwoStageRaw) ? Number(envTwoStageRaw) : undefined;
+    this.stateStreamTwoStageMaxCyclesToEvaluate = Math.max(
+      1,
+      Math.min(32, opts.stateStreamTwoStageMaxCyclesToEvaluate ?? envTwoStageParsed ?? 28),
     );
     this.coarseGridWeth = opts.coarseGridWeth ?? DEFAULT_COARSE_GRID_WETH;
     this.evalBudgetMs = opts.evalBudgetMs ?? 450;
@@ -911,7 +1074,7 @@ export class VictimOverlayEvaluator {
 
     const headHashLower = head.hash.toLowerCase();
     if (head.number !== this.lastRejectCacheBlock || headHashLower !== this.lastRejectCacheHash) {
-      this.simRejectCache.clear();
+      this.simRejectCache.advanceBlock(headHashLower);
       this.lastRejectCacheBlock = head.number;
       this.lastRejectCacheHash = headHashLower;
     }
@@ -1380,7 +1543,7 @@ export class VictimOverlayEvaluator {
 
     const headHashLower = head.hash.toLowerCase();
     if (head.number !== this.lastRejectCacheBlock || headHashLower !== this.lastRejectCacheHash) {
-      this.simRejectCache.clear();
+      this.simRejectCache.advanceBlock(headHashLower);
       this.lastRejectCacheBlock = head.number;
       this.lastRejectCacheHash = headHashLower;
     }
@@ -1600,8 +1763,9 @@ export class VictimOverlayEvaluator {
       }
       return null;
     };
+    const headHashLower = head.hash.toLowerCase();
     const waveOriginMeta = {
-      parentBlockHash: head.hash.toLowerCase(),
+      parentBlockHash: headHashLower,
       originHeadNumber: head.number,
       sourceGeneration: simSource.generation,
       ...(ctx.victimSource ? { victimSource: ctx.victimSource } : {}),
@@ -2228,9 +2392,41 @@ export class VictimOverlayEvaluator {
           };
         }
 
+        const stateDiffAddresses = new Set<string>();
+        if (bucketCfg.extraStateDiff) {
+          for (const addr of Object.keys(bucketCfg.extraStateDiff)) {
+            stateDiffAddresses.add(addr.toLowerCase());
+          }
+        }
+        const effectiveTouchedInstances = new Set<string>(impactedInstances);
+        for (const qEdgeId of mergedQuoteMap.keys()) {
+          const qRec = this.opts.graph.getEdge(qEdgeId);
+          if (qRec) effectiveTouchedInstances.add(qRec.instanceKey);
+          effectiveTouchedInstances.add(qEdgeId);
+        }
+        if (prefixVictimCalls.length > 0 && impact.rawTouchedPoolKeys) {
+          for (const k of impact.rawTouchedPoolKeys) effectiveTouchedInstances.add(k);
+        }
+        if (prefixVictimCalls.length > 0 && impact.rawTouchedEdgeIds) {
+          for (const id of impact.rawTouchedEdgeIds) {
+            effectiveTouchedInstances.add(this.opts.graph.getEdge(id)?.instanceKey ?? id);
+          }
+        }
+        const effectiveTouchedAddresses = new Set<string>(stateDiffAddresses);
+        if (prefixVictimCalls.length > 0) {
+          if (impact.rawTouchedAddresses) {
+            for (const a of impact.rawTouchedAddresses) effectiveTouchedAddresses.add(a.toLowerCase());
+          }
+          if (ctx.victimTarget) {
+            effectiveTouchedAddresses.add(ctx.victimTarget.toLowerCase());
+          }
+        }
+
         const distinctPoolCandidates: BackrunOverlayCycleCandidate[] = [];
         const seenPoolSets = new Set<string>();
         const distinctScanCap = Math.max(16, bucketCfg.maxCycles * 4);
+        let rejectCacheSkippedPools = 0;
+        let rejectCacheSkippedOverlayWatermark = 0;
         for (const cand of enumRes.candidates) {
           const poolSetKey = cand.edgeIds
             .map((id) => this.opts.graph.getEdge(id)?.instanceKey ?? id)
@@ -2238,6 +2434,74 @@ export class VictimOverlayEvaluator {
             .join("|");
           if (seenPoolSets.has(poolSetKey)) continue;
           seenPoolSets.add(poolSetKey);
+
+          // O(1) Pre-Selection Reject Cache Filtering BEFORE selectShortProtectedR3aCycles:
+          // 1. Drop any candidate whose untouched static base edge hits persistent simRejectCache.hasPool.
+          let skippedByPool = false;
+          for (let i = 0; i < cand.edgeIds.length; i++) {
+            const eid = cand.edgeIds[i]!;
+            if (mergedQuoteMap.has(eid)) continue;
+            const edgeRec = this.opts.graph.getEdge(eid);
+            if (!edgeRec) continue;
+            if (
+              effectiveTouchedInstances.has(edgeRec.instanceKey) ||
+              effectiveTouchedInstances.has(eid) ||
+              edgeTouchesAddressSet(edgeRec, effectiveTouchedAddresses)
+            ) {
+              continue;
+            }
+            if (this.simRejectCache.hasPool(edgeRec.tokenEdge)) {
+              skippedByPool = true;
+              break;
+            }
+          }
+          if (skippedByPool) {
+            rejectCacheSkippedPools++;
+            continue;
+          }
+
+          // 2. Level 1: Drop single-overlay static-base cycles whose quote rate <= failed watermark in this block.
+          if (prefixVictimCalls.length === 0 && ctx.victimSource !== "public-atomic") {
+            const ovMatch = extractSingleOverlayBasePath({
+              edgeIds: cand.edgeIds,
+              prefixLen: prefixVictimCalls.length,
+              overlayQuotes: mergedQuoteMap,
+              stateDiffAddresses,
+              impactedInstances: effectiveTouchedInstances,
+              ...(bucketCfg.feeRecipient ? { feeRecipient: bucketCfg.feeRecipient } : {}),
+              getEdge: (id) => this.opts.graph.getEdge(id),
+            });
+            if (
+              ovMatch &&
+              this.simRejectCache.isOverlayBasePathWatermarked({
+                headHash: headHashLower,
+                basePathKey: ovMatch.basePathKey,
+                overlayEdgeId: ovMatch.overlayEdgeId,
+                overlayAmountOut: ovMatch.overlayAmountOut,
+                overlayAmountIn: ovMatch.overlayAmountIn,
+              })
+            ) {
+              rejectCacheSkippedOverlayWatermark++;
+              continue;
+            }
+          }
+
+          // 3. Ephemeral + persistent route reject check for non-stateDiff / non-public-atomic / non-impacted candidates.
+          if (ctx.victimSource !== "public-atomic" && !bucketHasStateDiff) {
+            const touchesImpacted = cand.edgeIds.some((id) =>
+              effectiveTouchedInstances.has(this.opts.graph.getEdge(id)?.instanceKey ?? id),
+            );
+            if (!touchesImpacted) {
+              const candRouteId = cand.edgeIds.join("->");
+              if (
+                this.simRejectCache.hasEphemeralRoute(headHashLower, candRouteId) ||
+                this.simRejectCache.has(candRouteId)
+              ) {
+                continue;
+              }
+            }
+          }
+
           distinctPoolCandidates.push(cand);
           if (distinctPoolCandidates.length >= distinctScanCap) break;
         }
@@ -2276,7 +2540,7 @@ export class VictimOverlayEvaluator {
         let cyclesTested = 0;
 
         try {
-          if (compiler.prepareEdges) {
+          if (compiler.prepareEdges && distinctCycles.length > 0) {
             const allCycleEdges = new Set<string>();
             for (const c of distinctCycles) {
               for (const eid of c.edgeIds) allCycleEdges.add(eid);
@@ -2320,9 +2584,14 @@ export class VictimOverlayEvaluator {
             const flashToken = primaryRot.flashToken;
             const routeId = cycleEdgeIds.join("->");
             const touchesImpactedPool = cycleEdgeIds.some((id) =>
-              impactedInstances.has(this.opts.graph.getEdge(id)?.instanceKey ?? id),
+              effectiveTouchedInstances.has(this.opts.graph.getEdge(id)?.instanceKey ?? id),
             );
-            if (ctx.victimSource !== "public-atomic" && !bucketHasStateDiff && !touchesImpactedPool && this.simRejectCache.has(routeId)) {
+            if (
+              ctx.victimSource !== "public-atomic" &&
+              !bucketHasStateDiff &&
+              !touchesImpactedPool &&
+              (this.simRejectCache.hasEphemeralRoute(headHashLower, routeId) || this.simRejectCache.has(routeId))
+            ) {
               continue;
             }
 
@@ -2440,6 +2709,8 @@ export class VictimOverlayEvaluator {
                 trialsSimulated: 0,
                 bestGrossWeth: 0n,
                 bestGasUsed: 0n,
+                ...(rejectCacheSkippedPools > 0 ? { rejectCacheSkippedPools } : {}),
+                ...(rejectCacheSkippedOverlayWatermark > 0 ? { rejectCacheSkippedOverlayWatermark } : {}),
               },
               standingBlocked: false,
               standingAllowedWinning: true,
@@ -2473,21 +2744,167 @@ export class VictimOverlayEvaluator {
               preBalance?: bigint,
               simForRejectCache?: EthSimulateV1SimulationResult,
               explicitPreRefundInnerGasUsed?: bigint,
+              skipRejectFeedback = false,
+              explicitSeedAmountRaw?: bigint,
             ) => {
+              const effectiveSeedRaw = explicitSeedAmountRaw ?? trial.seedAmountRaw;
               if (
-                !bucketHasStateDiff && ctx.victimSource !== "public-atomic" &&
-                simForRejectCache &&
-                trial.seedAmountRaw > 0n &&
-                trial.amountInRaw === trial.seedAmountRaw
+                !skipRejectFeedback &&
+                effectiveSeedRaw > 0n &&
+                trial.amountInRaw === effectiveSeedRaw &&
+                grossRaw <= 0n
               ) {
-                const touchesVictim = trial.edgeIds.some((id) =>
-                  impactedInstances.has(this.opts.graph.getEdge(id)?.instanceKey ?? id),
-                );
-                if (!touchesVictim) {
-                  this.simRejectCache.record(trial.routeId, simForRejectCache, {
-                    amount: trial.amountInRaw,
-                    p: trial.seedAmountRaw,
+                const seedAmountInput: PRevertAmount = {
+                  amount: trial.amountInRaw,
+                  p: effectiveSeedRaw,
+                };
+                const isAuthenticRevert =
+                  simForRejectCache !== undefined && isPRevert(simForRejectCache, seedAmountInput);
+                const isAuthenticNonPositive =
+                  !isAuthenticRevert &&
+                  (isAuthenticEvmSeedFailure(simForRejectCache, seedAmountInput) ||
+                    (simForRejectCache === undefined && preBalance !== undefined));
+
+                // Block-scoped ephemeral route reject for non-stateDiff / non-public-atomic / non-impacted cycles.
+                if (
+                  isAuthenticRevert &&
+                  !bucketHasStateDiff &&
+                  ctx.victimSource !== "public-atomic"
+                ) {
+                  const touchesVictim = trial.edgeIds.some((id) =>
+                    effectiveTouchedInstances.has(this.opts.graph.getEdge(id)?.instanceKey ?? id),
+                  );
+                  if (!touchesVictim) {
+                    this.simRejectCache.recordEphemeralRoute(
+                      headHashLower,
+                      trial.routeId,
+                      simForRejectCache!,
+                      seedAmountInput,
+                    );
+                  }
+                }
+
+                // Level 1: Single-overlay static-base exact rational rate watermark (prefixLen === 0).
+                // Requires tailConversionEdgeId === undefined, active head match, and overlay quote scale >= seed p.
+                // Executed gross <= 0n promotes cross-overlay immediately (1-strike); unattributed reverts use 2-strike corroboration.
+                if (
+                  (isAuthenticRevert || isAuthenticNonPositive) &&
+                  prefixVictimCalls.length === 0 &&
+                  ctx.victimSource !== "public-atomic" &&
+                  headHashLower === this.lastRejectCacheHash &&
+                  trial.tailConversionEdgeId === undefined
+                ) {
+                  const ovMatch = extractSingleOverlayBasePath({
+                    edgeIds: trial.edgeIds,
+                    prefixLen: prefixVictimCalls.length,
+                    overlayQuotes: mergedQuoteMap,
+                    stateDiffAddresses,
+                    impactedInstances: effectiveTouchedInstances,
+                    ...(bucketCfg.feeRecipient ? { feeRecipient: bucketCfg.feeRecipient } : {}),
+                    getEdge: (id) => this.opts.graph.getEdge(id),
                   });
+                  if (ovMatch) {
+                    const ovEdgeRec = this.opts.graph.getEdge(ovMatch.overlayEdgeId);
+                    const flashTokLower = (trial.flashToken ?? trial.profitToken).toLowerCase();
+                    const overlayCoversSeed =
+                      ovEdgeRec !== undefined &&
+                      (ovEdgeRec.tokenIn === flashTokLower
+                        ? ovMatch.overlayAmountIn >= trial.amountInRaw
+                        : trial.amountInWeth > 0n &&
+                          (ovEdgeRec.tokenIn === WETH_LOWER
+                            ? ovMatch.overlayAmountIn
+                            : (this.opts.graph.valueTokenInWeth(ovEdgeRec.tokenIn, ovMatch.overlayAmountIn) ?? 0n)) >=
+                            trial.amountInWeth);
+                    if (overlayCoversSeed) {
+                      this.simRejectCache.recordOverlayBasePathFailure({
+                        headHash: headHashLower,
+                        basePathKey: ovMatch.basePathKey,
+                        overlayEdgeId: ovMatch.overlayEdgeId,
+                        overlayAmountOut: ovMatch.overlayAmountOut,
+                        overlayAmountIn: ovMatch.overlayAmountIn,
+                        unattributedRevert: isAuthenticRevert,
+                      });
+                    }
+                  }
+                }
+
+                // Level 2: Authenticated unique hop attribution -> persistent `revertedPools`
+                // ONLY on canonical prefixLen === 0 authentic `TRANSACTION_REVERTED` reverts with
+                // verified `DirectRevertEvidence` uniquely attributed to an untouched static base hop
+                // with ZERO upstream dynamic/overlay/stateDiff-touched hops and matching active head.
+                if (
+                  isAuthenticRevert &&
+                  prefixVictimCalls.length === 0 &&
+                  headHashLower === this.lastRejectCacheHash &&
+                  process.env.SEARCHER_BLOCKSCAN_POOL_REVERT_FILTER !== "0" &&
+                  trial.plan !== undefined &&
+                  simForRejectCache?.revertEvidence !== undefined
+                ) {
+                  const saved = simForRejectCache.revertEvidence;
+                  if (
+                    saved.executionInput.source.number === simSource.number &&
+                    saved.executionInput.source.hash.toLowerCase() === simSource.hash.toLowerCase() &&
+                    saved.executionInput.source.generation === simSource.generation &&
+                    saved.executionInput.calldata.toLowerCase() === simForRejectCache.calldata.toLowerCase()
+                  ) {
+                    const resolvedRecs: BackrunEdgeRecord[] = [];
+                    let allResolved = true;
+                    for (const eid of trial.edgeIds) {
+                      const rec = this.opts.graph.getEdge(eid);
+                      if (!rec) {
+                        allResolved = false;
+                        break;
+                      }
+                      resolvedRecs.push(rec);
+                    }
+                    if (allResolved && resolvedRecs.length === trial.edgeIds.length) {
+                      const attr = directRevertedRuntimeHop(
+                        trial.plan,
+                        resolvedRecs.map((r) => r.tokenEdge),
+                        saved,
+                      );
+                      if (attr !== null && attr.hopIndex >= 0 && attr.hopIndex < resolvedRecs.length) {
+                        const failedEdgeId = trial.edgeIds[attr.hopIndex]!;
+                        const failedRec = resolvedRecs[attr.hopIndex]!;
+                        let hasUpstreamDynamicHop = false;
+                        for (let idx = 0; idx < attr.hopIndex; idx++) {
+                          const upId = trial.edgeIds[idx]!;
+                          const upRec = resolvedRecs[idx]!;
+                          if (
+                            mergedQuoteMap.has(upId) ||
+                            effectiveTouchedInstances.has(upRec.instanceKey) ||
+                            effectiveTouchedInstances.has(upId) ||
+                            edgeTouchesAddressSet(upRec, stateDiffAddresses)
+                          ) {
+                            hasUpstreamDynamicHop = true;
+                            break;
+                          }
+                        }
+                        const sharesInstanceWithDynamic = resolvedRecs.some(
+                          (r, idx) =>
+                            r.instanceKey === failedRec.instanceKey &&
+                            (mergedQuoteMap.has(trial.edgeIds[idx]!) ||
+                              effectiveTouchedInstances.has(r.instanceKey) ||
+                              effectiveTouchedInstances.has(trial.edgeIds[idx]!) ||
+                              edgeTouchesAddressSet(r, stateDiffAddresses)),
+                        );
+                        if (
+                          !hasUpstreamDynamicHop &&
+                          !mergedQuoteMap.has(failedEdgeId) &&
+                          !effectiveTouchedInstances.has(failedRec.instanceKey) &&
+                          !effectiveTouchedInstances.has(failedEdgeId) &&
+                          !edgeTouchesAddressSet(failedRec, stateDiffAddresses) &&
+                          !sharesInstanceWithDynamic
+                        ) {
+                          this.simRejectCache.recordPool(
+                            failedRec.tokenEdge,
+                            simForRejectCache,
+                            seedAmountInput,
+                          );
+                        }
+                      }
+                    }
+                  }
                 }
               }
               if (grossRaw <= 0n) return;
@@ -2597,6 +3014,7 @@ export class VictimOverlayEvaluator {
                 source: simSource,
                 header: simHeader,
                 captureAmountEvidence: true,
+                minNetProfitWei: this.minNetProfitWei,
                 prefixCalls: ethPrefixCalls,
                 ...(bucketHasStateDiff ? { extraStateDiffOverrides: bucketCfg.extraStateDiff } : {}),
                 ...(bucketCfg.feeRecipient ? { blockFeeRecipient: bucketCfg.feeRecipient } : {}),
@@ -2625,10 +3043,21 @@ export class VictimOverlayEvaluator {
                 const out = cycleOutcomes[c]!;
                 simulatedTrialCount += out.trialsRun;
                 const metaByAmount = cycleMetas[c]!;
+                const skipCycleRejectFeedback =
+                  out.trialsRun <= 0 || (out.bestResult.success && out.bestResult.grossProfit > 0n);
                 if (out.seedRevertResult) {
                   const seedTrial = metaByAmount.get(out.seedAmount);
                   if (seedTrial) {
-                    scoreSimOutcome(seedTrial, 0n, 0n, undefined, out.seedRevertResult);
+                    scoreSimOutcome(
+                      seedTrial,
+                      0n,
+                      0n,
+                      undefined,
+                      out.seedRevertResult,
+                      undefined,
+                      skipCycleRejectFeedback,
+                      out.seedAmount,
+                    );
                   }
                 }
                 const winnerTrial = out.bestMeta ?? metaByAmount.get(out.bestAmount);
@@ -2639,6 +3068,9 @@ export class VictimOverlayEvaluator {
                     out.bestResult.gasUsed,
                     out.bestResult.preProfitTokenBalance,
                     out.bestResult,
+                    undefined,
+                    skipCycleRejectFeedback,
+                    out.seedAmount,
                   );
                 }
               }
@@ -2662,6 +3094,13 @@ export class VictimOverlayEvaluator {
                   } : {}),
                 },
               );
+              const positiveCycles = new Set<number>();
+              for (let i = 0; i < simResults.length; i++) {
+                const r = simResults[i]!;
+                if (r.success && r.grossProfit > 0n) {
+                  positiveCycles.add(trials[i]!.cycleIndex);
+                }
+              }
               for (let i = 0; i < simResults.length; i++) {
                 const r = simResults[i]!;
                 const trial = trials[i]!;
@@ -2671,6 +3110,8 @@ export class VictimOverlayEvaluator {
                   r.gasUsed,
                   r.preProfitTokenBalance,
                   r,
+                  undefined,
+                  positiveCycles.has(trial.cycleIndex),
                 );
               }
             } else {
@@ -2810,6 +3251,8 @@ export class VictimOverlayEvaluator {
                 bestGrossWeth: coarseBatchRes.highestGrossWeth,
                 bestGasUsed: coarseBatchRes.highestGrossGasUsed,
                 ...(coarseBatchRes.highestGrossToken ? { flashToken: coarseBatchRes.highestGrossToken } : {}),
+                ...(rejectCacheSkippedPools > 0 ? { rejectCacheSkippedPools } : {}),
+                ...(rejectCacheSkippedOverlayWatermark > 0 ? { rejectCacheSkippedOverlayWatermark } : {}),
               },
               standingBlocked: false,
               standingAllowedWinning: true,
@@ -4078,6 +4521,8 @@ export class VictimOverlayEvaluator {
               ? { loweredMode: diagLoweredReceipt.mode, loweredSavedGas: diagLoweredReceipt.savedGas }
               : {}),
             ...(diagSweepMode ? { sweepMode: diagSweepMode } : {}),
+            ...(rejectCacheSkippedPools > 0 ? { rejectCacheSkippedPools } : {}),
+            ...(rejectCacheSkippedOverlayWatermark > 0 ? { rejectCacheSkippedOverlayWatermark } : {}),
           };
           const abortedNow = !winningWave && bucketCfg.solverSignal.aborted;
           return {
@@ -4162,6 +4607,11 @@ export class VictimOverlayEvaluator {
             ? disabledOverlayEdgeIds
             : undefined;
       const isStateStreamSource = ctx.victimSource === "builder-state-stream";
+      const isTwoStageStateStreamActive =
+        isStateStreamSource &&
+        prefixVictimCalls.length === 0 &&
+        process.env.SEARCHER_R3A_TWO_STAGE?.trim() !== "0" &&
+        compiler.simulator?.isTwoStageMdbxR3aActive?.() === true;
       const promiseA = executeOverlayBucket({
         ...(bucketBCfg ? { bucketTag: "public-a" as const } : {}),
         includeDecisionMeta: Boolean(bucketBCfg),
@@ -4173,7 +4623,9 @@ export class VictimOverlayEvaluator {
         ...(hasExtraStateDiff ? { extraStateDiff: extraStateDiffOverrides } : {}),
         ...(blockFeeRecipient ? { feeRecipient: blockFeeRecipient } : {}),
         maxCycles: isStateStreamSource
-          ? Math.min(this.maxCyclesToEvaluate, this.stateStreamMaxCyclesToEvaluate)
+          ? isTwoStageStateStreamActive
+            ? this.stateStreamTwoStageMaxCyclesToEvaluate
+            : Math.min(this.maxCyclesToEvaluate, this.stateStreamMaxCyclesToEvaluate)
           : this.maxCyclesToEvaluate,
         strictEnumDeadline: false,
         enumDeadlineAtMs: Date.now() + enumBudgetMs,

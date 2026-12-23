@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use alloy_primitives::U512;
 use napi::bindgen_prelude::{AsyncTask, Buffer};
 use napi::{Env, Error, Result, Task};
 use napi_derive::napi;
@@ -47,8 +48,9 @@ use crate::wire_codec::{
     self, WireBundleId, WireCallOutcome, WireMdbxAccountOverride, WireMdbxDirtyEdgeInput,
     WireMdbxDirtyEdgeOutcome, WireMdbxDirtyEdgeReq, WireMdbxDirtyEdgeResp, WireMdbxR2CallInput,
     WireMdbxR2EnvelopeInput, WireMdbxR2EnvelopeOutcome, WireMdbxR2Req, WireMdbxR2Resp,
-    WireMdbxR3aCycleBody, WireMdbxR3aCycleInput, WireMdbxR3aCycleOutcome, WireMdbxR3aReq,
-    WireMdbxR3aResp, WireMdbxR3aTrialOutcome, WireR3aAmount, WireR3aExecFields,
+    WireMdbxR3aBestSummary, WireMdbxR3aCycleBody, WireMdbxR3aCycleInput, WireMdbxR3aCycleOutcome,
+    WireMdbxR3aPrunedStage, WireMdbxR3aReq, WireMdbxR3aResp, WireMdbxR3aTrialOutcome,
+    WireMdbxR3aTwoStageConfig, WireMdbxR3aTwoStageSummary, WireR3aAmount, WireR3aExecFields,
     WireR3aExplicitCall, WireTargetEnv, MAX_WITNESSED_SLOTS,
 };
 
@@ -627,6 +629,20 @@ pub struct R3aExplicitCallInput {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct R3aTwoStageConfigInput {
+    #[serde(default)]
+    pub enabled: bool,
+    pub weth_address: String,
+    #[serde(default)]
+    pub min_net_profit_wei: Option<String>,
+    #[serde(default)]
+    pub fine_top_k: Option<u32>,
+    #[serde(default)]
+    pub fine_count: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct R3aCycleSizingInput {
     pub id: String,
     pub profit_token: String,
@@ -640,6 +656,8 @@ pub struct R3aCycleSizingInput {
     pub patch_offsets32: Vec<usize>,
     #[serde(default)]
     pub amounts_hex: Vec<String>,
+    #[serde(default)]
+    pub max_amount_in: Option<String>,
     #[serde(default)]
     pub calls: Vec<R3aExplicitCallInput>,
     #[serde(default)]
@@ -670,6 +688,8 @@ pub struct R3aSizingRequest {
     pub max_threads: Option<usize>,
     #[serde(default)]
     pub deadline_ms_from_now: Option<u64>,
+    #[serde(default)]
+    pub two_stage: Option<R3aTwoStageConfigInput>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -705,6 +725,24 @@ pub struct R3aCycleOutcomeOut {
     pub id: String,
     pub ok: bool,
     pub trials: Vec<R3aTrialOutcomeOut>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pruned_stage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_amount_hex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_gross_profit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_gas_used: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_pre_balance: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_post_balance: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fine_probes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x_vertex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trials_run: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1324,6 +1362,471 @@ fn patch_u128_and_u256_amounts(
         buf[off..off + 32].copy_from_slice(&be32);
     }
     Ok(Bytes::from(buf))
+}
+
+// ---------------------------------------------------------------------------
+// Two-Stage R3a Sizing Math Helpers (Zero-Float Exact U256/U512)
+// ---------------------------------------------------------------------------
+
+const R3A_TWO_STAGE_DEFAULT_FINE_TOP_K: usize = 3;
+const R3A_TWO_STAGE_DEFAULT_FINE_COUNT: usize = 4;
+const R3A_TWO_STAGE_MAX_FINE_COUNT: usize = 8;
+const R3A_PARABOLIC_SCALE: u128 = 1_000_000_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum R3aTrialClass {
+    /// `status_ok == true && !gross_profit_negative && gross_profit_abs > 0`
+    Positive(U256),
+    /// `status_ok == true && (gross_profit_negative || gross_profit_abs == 0)`
+    NonPositive,
+    /// `status_ok == false && error == Some("revert")`
+    AuthenticRevert,
+    /// `timed_out || !ok || evm_error.is_some() || exec.is_none() || non-revert Halt`
+    InfraOrHaltError,
+}
+
+#[inline]
+fn classify_r3a_trial(t: &WireMdbxR3aTrialOutcome) -> R3aTrialClass {
+    if !t.ok || t.timed_out || t.evm_error.is_some() {
+        return R3aTrialClass::InfraOrHaltError;
+    }
+    let Some(ex) = &t.exec else {
+        return R3aTrialClass::InfraOrHaltError;
+    };
+    if ex.status_ok {
+        if !ex.gross_profit_negative && !ex.gross_profit_abs.is_zero() {
+            R3aTrialClass::Positive(ex.gross_profit_abs)
+        } else {
+            R3aTrialClass::NonPositive
+        }
+    } else if ex.error.as_deref() == Some("revert") {
+        R3aTrialClass::AuthenticRevert
+    } else {
+        // Non-revert Halt (e.g. OutOfGas, InvalidFEOpcode) must fail closed.
+        R3aTrialClass::InfraOrHaltError
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SignedU256 {
+    neg: bool,
+    abs: U256,
+}
+
+impl SignedU256 {
+    #[inline]
+    fn diff(pos: U256, sub: U256) -> Self {
+        if pos >= sub {
+            Self {
+                neg: false,
+                abs: pos - sub,
+            }
+        } else {
+            Self {
+                neg: true,
+                abs: sub - pos,
+            }
+        }
+    }
+}
+
+impl Ord for SignedU256 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self.neg, other.neg) {
+            (false, true) => std::cmp::Ordering::Greater,
+            (true, false) => std::cmp::Ordering::Less,
+            (false, false) => self.abs.cmp(&other.abs),
+            (true, true) => other.abs.cmp(&self.abs),
+        }
+    }
+}
+
+impl PartialOrd for SignedU256 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[inline]
+fn u512_to_u256(v: U512) -> Option<U256> {
+    let limbs = v.as_limbs();
+    if limbs[4] != 0 || limbs[5] != 0 || limbs[6] != 0 || limbs[7] != 0 {
+        return None;
+    }
+    Some(U256::from_limbs([limbs[0], limbs[1], limbs[2], limbs[3]]))
+}
+
+/// Exact `ceil((a * b) / d)` using 512-bit integer arithmetic.
+/// Returns `None` on zero denominator or if the quotient overflows `U256::MAX`.
+#[inline]
+fn mul_ceil_div_u256(a: U256, b: U256, d: U256) -> Option<U256> {
+    if d.is_zero() {
+        return None;
+    }
+    if a.is_zero() || b.is_zero() {
+        return Some(U256::ZERO);
+    }
+    let prod: U512 = a.widening_mul(b);
+    let denom = U512::from(d);
+    let (q, rem) = prod.div_rem(denom);
+    let q_ceil = if rem.is_zero() {
+        q
+    } else {
+        q.checked_add(U512::from(1u64))?
+    };
+    u512_to_u256(q_ceil)
+}
+
+/// Exact `floor((a * b) / d)` using 512-bit integer arithmetic.
+#[inline]
+fn mul_floor_div_u256(a: U256, b: U256, d: U256) -> Option<U256> {
+    if d.is_zero() {
+        return None;
+    }
+    if a.is_zero() || b.is_zero() {
+        return Some(U256::ZERO);
+    }
+    let prod: U512 = a.widening_mul(b);
+    let q = prod / U512::from(d);
+    u512_to_u256(q)
+}
+
+/// Step B-2 exact integer ceiling concave-envelope upper bound `u_concave` over `[0, infinity)`.
+///
+/// Returns `None` (caller MUST fail open) whenever:
+/// - `best_idx + 1 >= trials.len()` (curve is still rising / unbracketed at top of coarse grid),
+/// - coarse amounts in `0..=best_idx + 1` are non-numeric or not strictly positive increasing,
+/// - any coarse point `<= best_idx` is not strictly positive,
+/// - `trials[best_idx + 1]` beat `best_idx` or hit `InfraOrHaltError`,
+/// - `best_idx == 0` and `trials[1]` reverted (concave curve is unbounded above on `(0, x_0)`), or
+/// - any bound overflows `U256::MAX`.
+fn compute_concave_upper_bound(
+    trials: &[WireMdbxR3aTrialOutcome],
+    best_idx: usize,
+) -> Option<U256> {
+    if best_idx + 1 >= trials.len() {
+        return None;
+    }
+    let mut xs = Vec::with_capacity(best_idx + 2);
+    for (i, t) in trials.iter().enumerate().take(best_idx + 2) {
+        let WireR3aAmount::U256(x) = t.amount else {
+            return None;
+        };
+        if x.is_zero() {
+            return None;
+        }
+        if i > 0 && x <= xs[i - 1] {
+            return None;
+        }
+        xs.push(x);
+    }
+    let mut fs = Vec::with_capacity(best_idx + 1);
+    for t in trials.iter().take(best_idx + 1) {
+        let R3aTrialClass::Positive(f) = classify_r3a_trial(t) else {
+            return None;
+        };
+        fs.push(f);
+    }
+    let k = best_idx;
+    let x_k = xs[k];
+    let f_k = fs[k];
+    let x_next = xs[k + 1];
+    let dx_right = x_next - x_k;
+
+    let diff_k_next: Option<U256> = match classify_r3a_trial(&trials[k + 1]) {
+        R3aTrialClass::InfraOrHaltError => return None,
+        R3aTrialClass::AuthenticRevert => None,
+        R3aTrialClass::Positive(next_f) => {
+            if next_f > f_k {
+                // Point k+1 actually beat k -> not peaked -> fail open.
+                return None;
+            }
+            Some(f_k - next_f)
+        }
+        R3aTrialClass::NonPositive => {
+            let ex = trials[k + 1].exec.as_ref()?;
+            if ex.gross_profit_negative {
+                Some(f_k.checked_add(ex.gross_profit_abs)?)
+            } else if f_k >= ex.gross_profit_abs {
+                Some(f_k - ex.gross_profit_abs)
+            } else {
+                return None;
+            }
+        }
+    };
+
+    // Right side `[x_k, x_{k+1}]`: bounded above by left secant slope `s_curr` into `x_k`.
+    let (sc_num, sc_den) = if k == 0 {
+        (f_k, x_k)
+    } else if f_k > fs[k - 1] {
+        (f_k - fs[k - 1], x_k - xs[k - 1])
+    } else {
+        (U256::ZERO, U256::from(1u64))
+    };
+    let u_right = f_k.checked_add(mul_ceil_div_u256(sc_num, dx_right, sc_den)?)?;
+
+    // Left side `[x_{k-1}, x_k]` (with `(x_{-1}, f_{-1}) = (0, 0)`).
+    let u_left = if k == 0 {
+        // With only `(0, 0)`, `(x_0, f_0 > 0)`, and a revert at `x_1` (`diff_k_next == None`),
+        // a concave curve `f` (`f(0) = 0`) is unbounded above on `(0, x_0)` -> MUST fail open!
+        let diff = diff_k_next?;
+        // Exact right-backward concave secant bound on `[0, x_0]`:
+        // `f(x) <= f_0 + ((f_0 - f_1) / (x_1 - x_0)) * (x_0 - x) <= f_0 + ceil((f_0 - f_1) * x_0 / (x_1 - x_0))`.
+        f_k.checked_add(mul_ceil_div_u256(diff, x_k, dx_right)?)?
+    } else {
+        let dx_left = x_k - xs[k - 1];
+        let (sp_num, sp_den) = if k == 1 {
+            (fs[0], xs[0])
+        } else if fs[k - 1] > fs[k - 2] {
+            (fs[k - 1] - fs[k - 2], xs[k - 1] - xs[k - 2])
+        } else {
+            (U256::ZERO, U256::from(1u64))
+        };
+        let u_left_l = fs[k - 1].checked_add(mul_ceil_div_u256(sp_num, dx_left, sp_den)?)?;
+        if let Some(diff) = diff_k_next {
+            let u_left_r = f_k.checked_add(mul_ceil_div_u256(diff, dx_left, dx_right)?)?;
+            u_left_l.min(u_left_r)
+        } else {
+            u_left_l
+        }
+    };
+
+    Some(u_left.max(u_right).max(f_k))
+}
+
+/// Conservative Step B-2 `gas_floor` using `min(gas_used)` across positive coarse trials `0..=best_idx`
+/// with diagnostic overhead (`-10_000`) and 20% EIP-3529 refund margin (`* 4 / 5`), matching
+/// `eth-simulate-v1.ts` so smaller-`x*` tick savings + standalone execution never cause false kills.
+#[inline]
+fn compute_conservative_gas_floor_wei(
+    trials: &[WireMdbxR3aTrialOutcome],
+    best_idx: usize,
+    fallback_gas_used: u64,
+    basefee: U256,
+    min_net_profit_wei: U256,
+) -> U256 {
+    let min_pos_gas = trials
+        .iter()
+        .take(best_idx + 1)
+        .filter_map(|t| {
+            if matches!(classify_r3a_trial(t), R3aTrialClass::Positive(_)) {
+                t.exec.as_ref().map(|ex| ex.gas_used)
+            } else {
+                None
+            }
+        })
+        .min()
+        .unwrap_or(fallback_gas_used);
+    let conservative_gas_units = min_pos_gas.saturating_sub(10_000).saturating_mul(4) / 5;
+    U256::from(conservative_gas_units)
+        .saturating_mul(basefee)
+        .saturating_add(min_net_profit_wei)
+}
+
+/// Exact 1e12 fixed-point concave parabolic vertex estimator matching `solver-batch-probe.ts`
+/// (`L791-901`) and `sim-amount-search.ts` (`estimateParabolicVertex`).
+fn estimate_parabolic_vertex_u256(
+    positives: &[(U256, U256)],
+    cur_lo: U256,
+    cur_hi: U256,
+    cur_best: U256,
+) -> Option<U256> {
+    if cur_hi <= cur_lo.saturating_add(U256::from(1u64))
+        || cur_best.is_zero()
+        || positives.len() < 2
+    {
+        return None;
+    }
+    let pos_best_idx = positives.iter().position(|(a, _)| *a == cur_best)?;
+    let s = U512::from(R3A_PARABOLIC_SCALE);
+    let s_sq = s * s;
+    let two = U512::from(2u64);
+
+    // Case 1: 3-point interior parabola bracketing `pos_best_idx`.
+    if pos_best_idx > 0 && pos_best_idx + 1 < positives.len() {
+        let (x0, y0) = positives[pos_best_idx - 1];
+        let (x1, y1) = positives[pos_best_idx];
+        let (x2, y2) = positives[pos_best_idx + 1];
+        let x0w = U512::from(x0);
+        let x1w = U512::from(x1);
+        let x2w = U512::from(x2);
+        let y0w = U512::from(y0);
+        let y1w = U512::from(y1);
+        let y2w = U512::from(y2);
+        if x1w > x0w && x2w > x1w && y1w > U512::ZERO {
+            let dx0 = ((x1w - x0w) * s) / x2w;
+            let dx2 = ((x2w - x1w) * s) / x2w;
+            let dy10 = s.saturating_sub((y0w * s) / y1w);
+            let dy12 = s.saturating_sub((y2w * s) / y1w);
+            let denom = two * (dx0 * dy12 + dx2 * dy10);
+            if denom > s {
+                let term_a = dx0 * dx0 * dy12;
+                let term_b = dx2 * dx2 * dy10;
+                let x1s = (x1w * s) / x2w;
+                let cand_w = if term_a >= term_b {
+                    let delta = ((term_a - term_b) + denom / two) / denom;
+                    if x1s > delta {
+                        Some((x2w * (x1s - delta)) / s)
+                    } else {
+                        None
+                    }
+                } else {
+                    let delta = ((term_b - term_a) + denom / two) / denom;
+                    Some((x2w * (x1s + delta)) / s)
+                };
+                if let Some(cw) = cand_w {
+                    if let Some(cand) = u512_to_u256(cw) {
+                        if cand > cur_lo && cand < cur_hi {
+                            return Some(cand);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Case 2: Zero-anchored AMM parabola through `(0, 0), (x1, y1), (x2, y2)`.
+    let ((x1, y1), (x2, y2)) = if pos_best_idx > 0 {
+        (positives[pos_best_idx - 1], positives[pos_best_idx])
+    } else {
+        (positives[0], positives[1])
+    };
+    let scale_y = y1.max(y2);
+    if x1.is_zero() || x2 <= x1 || scale_y.is_zero() {
+        return None;
+    }
+    let x1w = U512::from(x1);
+    let x2w = U512::from(x2);
+    let y1w = U512::from(y1);
+    let y2w = U512::from(y2);
+    let syw = U512::from(scale_y);
+
+    let x1s = (x1w * s) / x2w;
+    if x1s > U512::ZERO && x1s < s {
+        let y1s = (y1w * s) / syw;
+        let y2s = (y2w * s) / syw;
+        let term_a = y1s * s;
+        let term_b = y2s * x1s;
+        if term_a > term_b + x1s {
+            let denom = two * (term_a - term_b);
+            let num2 = y1s * s_sq - y2s * (x1s * x1s);
+            let delta = (num2 + denom / two) / denom;
+            let cand_w = (x2w * delta) / s;
+            if let Some(cand) = u512_to_u256(cand_w) {
+                if cand > cur_lo && cand < cur_hi {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parabolic-guided + parallel-section fine-probe selector matching `solver-batch-probe.ts`
+/// (`L903-1020`) and `sim-amount-search.ts` (`selectParabolicGuidedProbes`).
+fn select_parabolic_guided_probes_u256(
+    positives: &[(U256, U256)],
+    evaluated: &HashSet<U256>,
+    cur_lo: U256,
+    cur_hi: U256,
+    cur_best: U256,
+    fine_count: usize,
+) -> (Option<U256>, Vec<U256>) {
+    if fine_count == 0 || cur_hi <= cur_lo.saturating_add(U256::from(1u64)) {
+        return (None, Vec::new());
+    }
+    let mut chosen = Vec::with_capacity(fine_count);
+    let try_add = |x: U256, chosen: &mut Vec<U256>| {
+        if x > cur_lo
+            && x < cur_hi
+            && !evaluated.contains(&x)
+            && !chosen.contains(&x)
+            && chosen.len() < fine_count
+        {
+            chosen.push(x);
+        }
+    };
+
+    let wide_right = U512::from(cur_hi) >= U512::from(cur_best) * U512::from(4u64);
+    let x_vertex = estimate_parabolic_vertex_u256(positives, cur_lo, cur_hi, cur_best);
+
+    if let Some(v) = x_vertex {
+        try_add(v, &mut chosen);
+        if let Some(v_lo) = mul_floor_div_u256(v, U256::from(88u64), U256::from(100u64)) {
+            try_add(v_lo, &mut chosen);
+        }
+        if let Some(v_hi) = mul_floor_div_u256(v, U256::from(112u64), U256::from(100u64)) {
+            try_add(v_hi, &mut chosen);
+        }
+        if v < cur_best && cur_hi > cur_best {
+            let right_span = cur_hi - cur_best;
+            let step = if wide_right {
+                right_span / U256::from(6u64)
+            } else {
+                right_span / U256::from(3u64)
+            };
+            try_add(cur_best.saturating_add(step), &mut chosen);
+        } else if cur_best > cur_lo {
+            let left_span = cur_best - cur_lo;
+            try_add(cur_lo.saturating_add(left_span / U256::from(2u64)), &mut chosen);
+        }
+    } else if cur_lo < cur_best && cur_best < cur_hi && wide_right && fine_count >= 4 {
+        let hi_is_positive = positives.iter().any(|(a, _)| *a == cur_hi);
+        if positives.len() == 1 && !hi_is_positive {
+            let left_span = cur_best - cur_lo;
+            let right_span = cur_hi - cur_best;
+            try_add(cur_lo.saturating_add(left_span / U256::from(2u64)), &mut chosen);
+            try_add(cur_best.saturating_add(right_span / U256::from(8u64)), &mut chosen);
+            try_add(cur_best.saturating_add(right_span / U256::from(4u64)), &mut chosen);
+            if let Some(s7) = mul_floor_div_u256(right_span, U256::from(7u64), U256::from(16u64)) {
+                try_add(cur_best.saturating_add(s7), &mut chosen);
+            }
+        }
+    }
+
+    // Fallback to `selectParallelSectionProbes` for any remaining slots.
+    if chosen.len() < fine_count {
+        if cur_lo < cur_best && cur_best < cur_hi && fine_count >= 4 {
+            let left_span = cur_best - cur_lo;
+            try_add(cur_lo.saturating_add(left_span / U256::from(3u64)), &mut chosen);
+            if let Some(l2) = mul_floor_div_u256(left_span, U256::from(2u64), U256::from(3u64)) {
+                try_add(cur_lo.saturating_add(l2), &mut chosen);
+            }
+            let right_span = cur_hi - cur_best;
+            if wide_right {
+                try_add(cur_best.saturating_add(right_span / U256::from(6u64)), &mut chosen);
+                try_add(cur_best.saturating_add(right_span / U256::from(2u64)), &mut chosen);
+            } else {
+                try_add(cur_best.saturating_add(right_span / U256::from(3u64)), &mut chosen);
+                if let Some(r2) = mul_floor_div_u256(right_span, U256::from(2u64), U256::from(3u64)) {
+                    try_add(cur_best.saturating_add(r2), &mut chosen);
+                }
+            }
+        }
+        if chosen.len() < fine_count {
+            let span = cur_hi - cur_lo;
+            let parts = U256::from((fine_count + 1) as u64);
+            for k in 1..=fine_count {
+                if chosen.len() >= fine_count {
+                    break;
+                }
+                if let Some(step) = mul_floor_div_u256(span, U256::from(k as u64), parts) {
+                    try_add(cur_lo.saturating_add(step), &mut chosen);
+                }
+            }
+        }
+        if chosen.len() < fine_count
+            && (cur_hi - cur_lo) <= U256::from((fine_count * 4 + 4) as u64)
+        {
+            let mut x = cur_lo.saturating_add(U256::from(1u64));
+            while x < cur_hi && chosen.len() < fine_count {
+                try_add(x, &mut chosen);
+                x = x.saturating_add(U256::from(1u64));
+            }
+        }
+    }
+
+    (x_vertex, chosen)
 }
 
 fn mode_label(mode: &VerifiedReadMode) -> String {
@@ -2132,10 +2635,25 @@ impl RevmCoreInner {
                     .map(parse_u256)
                     .transpose()?
                     .unwrap_or(U256::ZERO),
+                max_amount_in: cyc.max_amount_in.as_deref().map(parse_u256).transpose()?,
                 state_overrides: loc_overrides,
                 body,
             });
         }
+        let two_stage = match &req.two_stage {
+            Some(ts) => Some(WireMdbxR3aTwoStageConfig {
+                enabled: ts.enabled,
+                weth_address: parse_address(&ts.weth_address)?,
+                min_net_profit_wei: ts
+                    .min_net_profit_wei
+                    .as_deref()
+                    .map(parse_u256)
+                    .transpose()?,
+                fine_top_k: ts.fine_top_k.map(|v| v.min(u16::MAX as u32) as u16),
+                fine_count: ts.fine_count.map(|v| v.min(u16::MAX as u32) as u16),
+            }),
+            None => None,
+        };
         let wire_req = WireMdbxR3aReq {
             chain_id: req.chain_id,
             parent_hash,
@@ -2146,6 +2664,7 @@ impl RevmCoreInner {
             cycles,
             max_threads: req.max_threads,
             deadline_ms_from_now: req.deadline_ms_from_now,
+            two_stage,
         };
         let resp = self.execute_r3a_sizing_core(&wire_req)?;
         Ok(R3aSizingResponse {
@@ -2157,58 +2676,91 @@ impl RevmCoreInner {
             cycles: resp
                 .cycles
                 .into_iter()
-                .map(|c| R3aCycleOutcomeOut {
-                    id: c.id.unwrap_or_default(),
-                    ok: c.ok,
-                    trials: c
-                        .trials
-                        .into_iter()
-                        .map(|t| {
-                            let amount_hex = format_wire_r3a_amount(&t.amount);
-                            match t.exec {
-                                Some(ex) => R3aTrialOutcomeOut {
-                                    amount_hex,
-                                    ok: t.ok,
-                                    timed_out: t.timed_out.then_some(true),
-                                    evm_error: t.evm_error,
-                                    status: Some(if ex.status_ok {
-                                        "0x1".to_string()
-                                    } else {
-                                        "0x0".to_string()
-                                    }),
-                                    gas_used: Some(format!("{:#x}", ex.gas_used)),
-                                    pre_refund_inner_gas_used: ex
-                                        .pre_refund_inner_gas_used
-                                        .map(|g| format!("{g:#x}")),
-                                    pre_balance: Some(format!("{:#x}", ex.pre_balance)),
-                                    post_balance: Some(format!("{:#x}", ex.post_balance)),
-                                    gross_profit: Some(format_signed_profit_parts(
-                                        ex.gross_profit_negative,
-                                        ex.gross_profit_abs,
-                                    )),
-                                    return_data: Some(format!(
-                                        "0x{}",
-                                        hex::encode(ex.return_data.as_ref())
-                                    )),
-                                    error: ex.error,
-                                },
-                                None => R3aTrialOutcomeOut {
-                                    amount_hex,
-                                    ok: t.ok,
-                                    timed_out: t.timed_out.then_some(true),
-                                    evm_error: t.evm_error,
-                                    status: None,
-                                    gas_used: None,
-                                    pre_refund_inner_gas_used: None,
-                                    pre_balance: None,
-                                    post_balance: None,
-                                    gross_profit: None,
-                                    return_data: None,
-                                    error: None,
-                                },
-                            }
-                        })
-                        .collect(),
+                .map(|c| {
+                    let ts = c.two_stage;
+                    let pruned_stage = ts
+                        .as_ref()
+                        .and_then(|s| s.pruned_stage)
+                        .map(|p| p.as_str().to_string());
+                    let best = ts.as_ref().and_then(|s| s.best.as_ref());
+                    let best_amount_hex = best.map(|b| format!("{:#x}", b.best_amount));
+                    let best_gross_profit = best.map(|b| {
+                        format_signed_profit_parts(b.best_gross_negative, b.best_gross_abs)
+                    });
+                    let best_gas_used = best.map(|b| b.best_gas_used);
+                    let best_pre_balance = best.map(|b| format!("{:#x}", b.best_pre_balance));
+                    let best_post_balance = best.map(|b| format!("{:#x}", b.best_post_balance));
+                    let fine_probes = ts.as_ref().and_then(|s| {
+                        if s.fine_probes.is_empty() {
+                            None
+                        } else {
+                            Some(s.fine_probes.iter().map(|a| format!("{a:#x}")).collect())
+                        }
+                    });
+                    let x_vertex = ts.as_ref().and_then(|s| s.x_vertex).map(|v| format!("{v:#x}"));
+                    let trials_run = ts.as_ref().and_then(|s| s.trials_run);
+                    R3aCycleOutcomeOut {
+                        id: c.id.unwrap_or_default(),
+                        ok: c.ok,
+                        trials: c
+                            .trials
+                            .into_iter()
+                            .map(|t| {
+                                let amount_hex = format_wire_r3a_amount(&t.amount);
+                                match t.exec {
+                                    Some(ex) => R3aTrialOutcomeOut {
+                                        amount_hex,
+                                        ok: t.ok,
+                                        timed_out: t.timed_out.then_some(true),
+                                        evm_error: t.evm_error,
+                                        status: Some(if ex.status_ok {
+                                            "0x1".to_string()
+                                        } else {
+                                            "0x0".to_string()
+                                        }),
+                                        gas_used: Some(format!("{:#x}", ex.gas_used)),
+                                        pre_refund_inner_gas_used: ex
+                                            .pre_refund_inner_gas_used
+                                            .map(|g| format!("{g:#x}")),
+                                        pre_balance: Some(format!("{:#x}", ex.pre_balance)),
+                                        post_balance: Some(format!("{:#x}", ex.post_balance)),
+                                        gross_profit: Some(format_signed_profit_parts(
+                                            ex.gross_profit_negative,
+                                            ex.gross_profit_abs,
+                                        )),
+                                        return_data: Some(format!(
+                                            "0x{}",
+                                            hex::encode(ex.return_data.as_ref())
+                                        )),
+                                        error: ex.error,
+                                    },
+                                    None => R3aTrialOutcomeOut {
+                                        amount_hex,
+                                        ok: t.ok,
+                                        timed_out: t.timed_out.then_some(true),
+                                        evm_error: t.evm_error,
+                                        status: None,
+                                        gas_used: None,
+                                        pre_refund_inner_gas_used: None,
+                                        pre_balance: None,
+                                        post_balance: None,
+                                        gross_profit: None,
+                                        return_data: None,
+                                        error: None,
+                                    },
+                                }
+                            })
+                            .collect(),
+                        pruned_stage,
+                        best_amount_hex,
+                        best_gross_profit,
+                        best_gas_used,
+                        best_pre_balance,
+                        best_post_balance,
+                        fine_probes,
+                        x_vertex,
+                        trials_run,
+                    }
                 })
                 .collect(),
             l2_mdbx_reads: resp.l2_mdbx_reads,
@@ -2223,7 +2775,216 @@ impl RevmCoreInner {
         Ok(wire_codec::encode_mdbx_r3a_resp(&resp))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn run_single_r3a_trial(
+        state_db: &StateDb,
+        parent_hash: B256,
+        mode: &VerifiedReadMode,
+        base_l0: &L0Overlay,
+        chain_id: u64,
+        block_env: &BlockEnv,
+        profile: MainnetProfile,
+        deadline: Option<Instant>,
+        concurrent_mutation: &AtomicBool,
+        amount: &WireR3aAmount,
+        profit_token: Address,
+        executor: Address,
+        owner: Address,
+        pre_balance_slot: Option<U256>,
+        calldata: &Bytes,
+        value: U256,
+        gas_limit: u64,
+        gas_price: u128,
+    ) -> WireMdbxR3aTrialOutcome {
+        if concurrent_mutation.load(Ordering::Relaxed) {
+            return WireMdbxR3aTrialOutcome {
+                amount: amount.clone(),
+                ok: false,
+                timed_out: false,
+                evm_error: Some("concurrent_mdbx_commit".to_string()),
+                exec: None,
+            };
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return WireMdbxR3aTrialOutcome {
+                amount: amount.clone(),
+                ok: false,
+                timed_out: true,
+                evm_error: None,
+                exec: None,
+            };
+        }
+        let view = state_db.view_with_verified_mode(parent_hash, mode.clone(), base_l0);
+        let mut db = CacheDB::new(view);
+
+        let pre_balance = match read_profit_token_balance_generic(
+            &mut db,
+            chain_id,
+            block_env,
+            profile,
+            profit_token,
+            executor,
+            owner,
+            pre_balance_slot,
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                if err.is_concurrent_mutation() {
+                    concurrent_mutation.store(true, Ordering::Relaxed);
+                }
+                return WireMdbxR3aTrialOutcome {
+                    amount: amount.clone(),
+                    ok: false,
+                    timed_out: false,
+                    evm_error: Some(err.into_message()),
+                    exec: None,
+                };
+            }
+        };
+
+        let intrinsic_gas = tx_intrinsic_gas(calldata.as_ref());
+        let tx = TxEnv::builder()
+            .tx_type(Some(0))
+            .caller(owner)
+            .to(executor)
+            .gas_limit(gas_limit)
+            .gas_price(gas_price)
+            .gas_priority_fee(None)
+            .value(value)
+            .data(calldata.clone())
+            .chain_id(Some(chain_id))
+            .build_fill();
+        let ctx = Context::mainnet()
+            .modify_cfg_chained(|cfg| {
+                cfg.chain_id = chain_id;
+                cfg.set_spec_and_mainnet_gas_params(profile.spec);
+                cfg.blob_base_fee_update_fraction = Some(profile.blob_fraction);
+                cfg.max_blobs_per_tx = Some(if profile.spec == SpecId::OSAKA { 6 } else { 9 });
+                cfg.disable_eip3607 = true;
+                cfg.disable_nonce_check = true;
+                cfg.tx_chain_id_check = false;
+            })
+            .with_block(block_env.clone())
+            .with_db(&mut db);
+        let mut evm = ctx.build_mainnet();
+
+        match evm.transact(tx) {
+            Ok(res_and_state) => {
+                let gas_used = res_and_state.result.tx_gas_used();
+                let pre_refund_inner = res_and_state
+                    .result
+                    .gas()
+                    .total_gas_spent()
+                    .saturating_sub(intrinsic_gas);
+                match &res_and_state.result {
+                    ExecutionResult::Success { output, .. } => {
+                        let ret_bytes = output.data().clone();
+                        db.commit(res_and_state.state);
+                        match read_profit_token_balance_generic(
+                            &mut db,
+                            chain_id,
+                            block_env,
+                            profile,
+                            profit_token,
+                            executor,
+                            owner,
+                            pre_balance_slot,
+                        ) {
+                            Ok(post_balance) => {
+                                let (gross_profit_negative, gross_profit_abs) =
+                                    if post_balance >= pre_balance {
+                                        (false, post_balance - pre_balance)
+                                    } else {
+                                        (true, pre_balance - post_balance)
+                                    };
+                                WireMdbxR3aTrialOutcome {
+                                    amount: amount.clone(),
+                                    ok: true,
+                                    timed_out: false,
+                                    evm_error: None,
+                                    exec: Some(WireR3aExecFields {
+                                        status_ok: true,
+                                        gas_used,
+                                        pre_refund_inner_gas_used: Some(pre_refund_inner),
+                                        pre_balance,
+                                        post_balance,
+                                        gross_profit_negative,
+                                        gross_profit_abs,
+                                        return_data: ret_bytes,
+                                        error: None,
+                                    }),
+                                }
+                            }
+                            Err(err) => {
+                                if err.is_concurrent_mutation() {
+                                    concurrent_mutation.store(true, Ordering::Relaxed);
+                                }
+                                WireMdbxR3aTrialOutcome {
+                                    amount: amount.clone(),
+                                    ok: false,
+                                    timed_out: false,
+                                    evm_error: Some(err.into_message()),
+                                    exec: None,
+                                }
+                            }
+                        }
+                    }
+                    ExecutionResult::Revert { output, .. } => WireMdbxR3aTrialOutcome {
+                        amount: amount.clone(),
+                        ok: true,
+                        timed_out: false,
+                        evm_error: None,
+                        exec: Some(WireR3aExecFields {
+                            status_ok: false,
+                            gas_used,
+                            pre_refund_inner_gas_used: Some(pre_refund_inner),
+                            pre_balance,
+                            post_balance: pre_balance,
+                            gross_profit_negative: false,
+                            gross_profit_abs: U256::ZERO,
+                            return_data: output.clone(),
+                            error: Some("revert".to_string()),
+                        }),
+                    },
+                    ExecutionResult::Halt { reason, .. } => WireMdbxR3aTrialOutcome {
+                        amount: amount.clone(),
+                        ok: true,
+                        timed_out: false,
+                        evm_error: None,
+                        exec: Some(WireR3aExecFields {
+                            status_ok: false,
+                            gas_used,
+                            pre_refund_inner_gas_used: Some(pre_refund_inner),
+                            pre_balance,
+                            post_balance: pre_balance,
+                            gross_profit_negative: false,
+                            gross_profit_abs: U256::ZERO,
+                            return_data: Bytes::new(),
+                            error: Some(format!("halt: {reason:?}")),
+                        }),
+                    },
+                }
+            }
+            Err(err) => {
+                if matches!(err, EVMError::Database(StateDbError::ConcurrentMutation(_))) {
+                    concurrent_mutation.store(true, Ordering::Relaxed);
+                }
+                WireMdbxR3aTrialOutcome {
+                    amount: amount.clone(),
+                    ok: false,
+                    timed_out: false,
+                    evm_error: Some(format!("{err}")),
+                    exec: None,
+                }
+            }
+        }
+    }
+
     fn execute_r3a_sizing_core(&self, req: &WireMdbxR3aReq) -> Result<WireMdbxR3aResp> {
+        if let Some(ts_cfg) = req.two_stage.as_ref().filter(|cfg| cfg.enabled) {
+            return self.execute_r3a_sizing_two_stage(req, ts_cfg);
+        }
+
         let started = Instant::now();
         let parent_hash = req.parent_hash;
         let (block_env, profile) = build_block_env_wire(&req.target_env, req.blob_base_fee)?;
@@ -2384,205 +3145,27 @@ impl RevmCoreInner {
         let flat_outcomes: Vec<(usize, usize, WireMdbxR3aTrialOutcome)> =
             run_bounded_parallel(&self.pool, flat_trials.len(), threads_used, |flat_idx| {
                 let tr = &flat_trials[flat_idx];
-                if concurrent_mutation.load(Ordering::Relaxed) {
-                    return (
-                        tr.cycle_idx,
-                        tr.trial_idx,
-                        WireMdbxR3aTrialOutcome {
-                            amount: tr.amount.clone(),
-                            ok: false,
-                            timed_out: false,
-                            evm_error: Some("concurrent_mdbx_commit".to_string()),
-                            exec: None,
-                        },
-                    );
-                }
-                if deadline.is_some_and(|d| Instant::now() >= d) {
-                    return (
-                        tr.cycle_idx,
-                        tr.trial_idx,
-                        WireMdbxR3aTrialOutcome {
-                            amount: tr.amount.clone(),
-                            ok: false,
-                            timed_out: true,
-                            evm_error: None,
-                            exec: None,
-                        },
-                    );
-                }
                 let base_l0 = cycle_l0s[tr.cycle_idx].as_ref().unwrap_or(&shared_l0);
-                let view = state_db.view_with_verified_mode(parent_hash, mode.clone(), base_l0);
-                let mut db = CacheDB::new(view);
-
-                let pre_balance = match read_profit_token_balance_generic(
-                    &mut db,
+                let out = Self::run_single_r3a_trial(
+                    &state_db,
+                    parent_hash,
+                    &mode,
+                    base_l0,
                     chain_id,
                     &block_env,
                     profile,
+                    deadline,
+                    &concurrent_mutation,
+                    &tr.amount,
                     tr.profit_token,
                     tr.executor,
                     tr.owner,
                     tr.pre_balance_slot,
-                ) {
-                    Ok(b) => b,
-                    Err(err) => {
-                        if err.is_concurrent_mutation() {
-                            concurrent_mutation.store(true, Ordering::Relaxed);
-                        }
-                        return (
-                            tr.cycle_idx,
-                            tr.trial_idx,
-                            WireMdbxR3aTrialOutcome {
-                                amount: tr.amount.clone(),
-                                ok: false,
-                                timed_out: false,
-                                evm_error: Some(err.into_message()),
-                                exec: None,
-                            },
-                        );
-                    }
-                };
-
-                let intrinsic_gas = tx_intrinsic_gas(tr.calldata.as_ref());
-                let tx = TxEnv::builder()
-                    .tx_type(Some(0))
-                    .caller(tr.owner)
-                    .to(tr.executor)
-                    .gas_limit(tr.gas_limit)
-                    .gas_price(tr.gas_price)
-                    .gas_priority_fee(None)
-                    .value(tr.value)
-                    .data(tr.calldata.clone())
-                    .chain_id(Some(chain_id))
-                    .build_fill();
-                let ctx = Context::mainnet()
-                    .modify_cfg_chained(|cfg| {
-                        cfg.chain_id = chain_id;
-                        cfg.set_spec_and_mainnet_gas_params(profile.spec);
-                        cfg.blob_base_fee_update_fraction = Some(profile.blob_fraction);
-                        cfg.max_blobs_per_tx =
-                            Some(if profile.spec == SpecId::OSAKA { 6 } else { 9 });
-                        cfg.disable_eip3607 = true;
-                        cfg.disable_nonce_check = true;
-                        cfg.tx_chain_id_check = false;
-                    })
-                    .with_block(block_env.clone())
-                    .with_db(&mut db);
-                let mut evm = ctx.build_mainnet();
-
-                let out = match evm.transact(tx) {
-                    Ok(res_and_state) => {
-                        let gas_used = res_and_state.result.tx_gas_used();
-                        let pre_refund_inner = res_and_state
-                            .result
-                            .gas()
-                            .total_gas_spent()
-                            .saturating_sub(intrinsic_gas);
-                        match &res_and_state.result {
-                            ExecutionResult::Success { output, .. } => {
-                                let ret_bytes = output.data().clone();
-                                db.commit(res_and_state.state);
-                                match read_profit_token_balance_generic(
-                                    &mut db,
-                                    chain_id,
-                                    &block_env,
-                                    profile,
-                                    tr.profit_token,
-                                    tr.executor,
-                                    tr.owner,
-                                    tr.pre_balance_slot,
-                                ) {
-                                    Ok(post_balance) => {
-                                        let (gross_profit_negative, gross_profit_abs) =
-                                            if post_balance >= pre_balance {
-                                                (false, post_balance - pre_balance)
-                                            } else {
-                                                (true, pre_balance - post_balance)
-                                            };
-                                        WireMdbxR3aTrialOutcome {
-                                            amount: tr.amount.clone(),
-                                            ok: true,
-                                            timed_out: false,
-                                            evm_error: None,
-                                            exec: Some(WireR3aExecFields {
-                                                status_ok: true,
-                                                gas_used,
-                                                pre_refund_inner_gas_used: Some(pre_refund_inner),
-                                                pre_balance,
-                                                post_balance,
-                                                gross_profit_negative,
-                                                gross_profit_abs,
-                                                return_data: ret_bytes,
-                                                error: None,
-                                            }),
-                                        }
-                                    }
-                                    Err(err) => {
-                                        if err.is_concurrent_mutation() {
-                                            concurrent_mutation.store(true, Ordering::Relaxed);
-                                        }
-                                        WireMdbxR3aTrialOutcome {
-                                            amount: tr.amount.clone(),
-                                            ok: false,
-                                            timed_out: false,
-                                            evm_error: Some(err.into_message()),
-                                            exec: None,
-                                        }
-                                    }
-                                }
-                            }
-                            ExecutionResult::Revert { output, .. } => WireMdbxR3aTrialOutcome {
-                                amount: tr.amount.clone(),
-                                ok: true,
-                                timed_out: false,
-                                evm_error: None,
-                                exec: Some(WireR3aExecFields {
-                                    status_ok: false,
-                                    gas_used,
-                                    pre_refund_inner_gas_used: Some(pre_refund_inner),
-                                    pre_balance,
-                                    post_balance: pre_balance,
-                                    gross_profit_negative: false,
-                                    gross_profit_abs: U256::ZERO,
-                                    return_data: output.clone(),
-                                    error: Some("revert".to_string()),
-                                }),
-                            },
-                            ExecutionResult::Halt { reason, .. } => WireMdbxR3aTrialOutcome {
-                                amount: tr.amount.clone(),
-                                ok: true,
-                                timed_out: false,
-                                evm_error: None,
-                                exec: Some(WireR3aExecFields {
-                                    status_ok: false,
-                                    gas_used,
-                                    pre_refund_inner_gas_used: Some(pre_refund_inner),
-                                    pre_balance,
-                                    post_balance: pre_balance,
-                                    gross_profit_negative: false,
-                                    gross_profit_abs: U256::ZERO,
-                                    return_data: Bytes::new(),
-                                    error: Some(format!("halt: {reason:?}")),
-                                }),
-                            },
-                        }
-                    }
-                    Err(err) => {
-                        if matches!(
-                            err,
-                            EVMError::Database(StateDbError::ConcurrentMutation(_))
-                        ) {
-                            concurrent_mutation.store(true, Ordering::Relaxed);
-                        }
-                        WireMdbxR3aTrialOutcome {
-                            amount: tr.amount.clone(),
-                            ok: false,
-                            timed_out: false,
-                            evm_error: Some(format!("{err}")),
-                            exec: None,
-                        }
-                    }
-                };
+                    &tr.calldata,
+                    tr.value,
+                    tr.gas_limit,
+                    tr.gas_price,
+                );
                 (tr.cycle_idx, tr.trial_idx, out)
             });
 
@@ -2626,6 +3209,7 @@ impl RevmCoreInner {
                     id: cyc.id.clone(),
                     ok: cyc_ok,
                     trials,
+                    two_stage: None,
                 }
             })
             .collect();
@@ -2640,6 +3224,838 @@ impl RevmCoreInner {
             l2_mdbx_reads: l2_reads,
             exec_ms: started.elapsed().as_secs_f64() * 1000.0,
         })
+    }
+
+    /// Single-call Two-Stage R3a Sizing:
+    /// `Step A (small-probe screen) -> Step B-1 (adaptive coarse grid + early-break)
+    ///  -> Step B-2 (concave-envelope EV gate) -> Step B-3 (top-K parabolic fine search)`.
+    fn execute_r3a_sizing_two_stage(
+        &self,
+        req: &WireMdbxR3aReq,
+        ts_cfg: &WireMdbxR3aTwoStageConfig,
+    ) -> Result<WireMdbxR3aResp> {
+        let started = Instant::now();
+        let parent_hash = req.parent_hash;
+        let (block_env, profile) = build_block_env_wire(&req.target_env, req.blob_base_fee)?;
+        let deadline = req
+            .deadline_ms_from_now
+            .map(|ms| Instant::now() + Duration::from_millis(ms.max(1)));
+        let l2_before = self.state_db.metrics.l2_mdbx_reads.load(Ordering::Relaxed);
+
+        // 1. Shared setup ONCE per call: tip verify + L0 + code bundles.
+        let mode = match self.state_db.verify_tip_for_parent(parent_hash) {
+            Ok(m) => m,
+            Err(e) => {
+                let (stale_tip, state_masking_active, reason) = classify_verify_err(e);
+                return Ok(WireMdbxR3aResp {
+                    ok: false,
+                    stale_tip: stale_tip.unwrap_or(false),
+                    state_masking_active: state_masking_active.unwrap_or(false),
+                    fallback_reason: Some(reason),
+                    missing_code_bundle_ids: Vec::new(),
+                    cycles: Vec::new(),
+                    l2_mdbx_reads: 0,
+                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                });
+            }
+        };
+
+        let mut shared_l0 = L0Overlay::new();
+        let mut missing_bundles = Vec::new();
+        let bundle_snapshot: HashMap<String, (B256, Bytecode)> = {
+            let bundles = self.code_bundles.read().unwrap_or_else(|e| e.into_inner());
+            for req_id in &req.required_code_bundle_ids {
+                let norm = req_id.normalized_string();
+                if !bundles.contains_key(&norm) {
+                    missing_bundles.push(norm);
+                }
+            }
+            apply_wire_overrides_to_l0(
+                &mut shared_l0,
+                &req.state_overrides,
+                &bundles,
+                &mut missing_bundles,
+            )?;
+            bundles.clone()
+        };
+
+        enum PreparedCycleBody {
+            Empty,
+            Explicit(Vec<(WireR3aAmount, Bytes, U256, u64, u128)>),
+            Template {
+                p16: Vec<usize>,
+                p32: Vec<usize>,
+                template: Vec<u8>,
+                amounts: Vec<U256>,
+                default_val: U256,
+                default_gl: u64,
+                default_gp: u128,
+            },
+        }
+
+        impl PreparedCycleBody {
+            fn coarse_len(&self) -> usize {
+                match self {
+                    Self::Empty => 0,
+                    Self::Explicit(calls) => calls.len(),
+                    Self::Template { amounts, .. } => amounts.len(),
+                }
+            }
+
+            fn trial_spec(&self, t_idx: usize) -> Result<(WireR3aAmount, Bytes, U256, u64, u128)> {
+                match self {
+                    Self::Empty => Err(err_msg("empty cycle body")),
+                    Self::Explicit(calls) => Ok(calls[t_idx].clone()),
+                    Self::Template {
+                        p16,
+                        p32,
+                        template,
+                        amounts,
+                        default_val,
+                        default_gl,
+                        default_gp,
+                    } => {
+                        let amt = amounts[t_idx];
+                        let cd = patch_u128_and_u256_amounts(template, p16, p32, amt)?;
+                        Ok((
+                            WireR3aAmount::U256(amt),
+                            cd,
+                            *default_val,
+                            *default_gl,
+                            *default_gp,
+                        ))
+                    }
+                }
+            }
+        }
+
+        struct PreparedCycleMeta {
+            body: PreparedCycleBody,
+        }
+
+        let mut cycle_l0s: Vec<Option<L0Overlay>> = Vec::with_capacity(req.cycles.len());
+        let mut prepared_cycles: Vec<PreparedCycleMeta> = Vec::with_capacity(req.cycles.len());
+
+        for cyc in &req.cycles {
+            let cyc_l0 = if cyc.state_overrides.is_empty() {
+                None
+            } else {
+                let mut l0 = shared_l0.clone();
+                apply_wire_overrides_to_l0(
+                    &mut l0,
+                    &cyc.state_overrides,
+                    &bundle_snapshot,
+                    &mut missing_bundles,
+                )?;
+                Some(l0)
+            };
+            cycle_l0s.push(cyc_l0);
+
+            let default_val = cyc.value;
+            let default_gp = u128::from(cyc.gas_price.unwrap_or(block_env.basefee));
+            let body = match &cyc.body {
+                WireMdbxR3aCycleBody::Empty => PreparedCycleBody::Empty,
+                WireMdbxR3aCycleBody::ExplicitCalls(calls) => {
+                    let mut specs = Vec::with_capacity(calls.len());
+                    for (t_idx, ec) in calls.iter().enumerate() {
+                        specs.push((
+                            ec.amount
+                                .clone()
+                                .unwrap_or_else(|| WireR3aAmount::U256(U256::from(t_idx as u64))),
+                            ec.data.clone(),
+                            ec.value.unwrap_or(default_val),
+                            ec.gas_limit.unwrap_or(cyc.gas_limit),
+                            ec.gas_price.map(u128::from).unwrap_or(default_gp),
+                        ));
+                    }
+                    PreparedCycleBody::Explicit(specs)
+                }
+                WireMdbxR3aCycleBody::InlineTemplate {
+                    patch_offsets16,
+                    patch_offsets32,
+                    template_calldata,
+                    amounts,
+                } => {
+                    let p16: Vec<usize> = patch_offsets16.iter().map(|&o| o as usize).collect();
+                    let p32: Vec<usize> = patch_offsets32.iter().map(|&o| o as usize).collect();
+                    // Validate patch offsets & coarse amounts upfront for deterministic error Parity.
+                    for &off in &p16 {
+                        if off + 16 > template_calldata.len() {
+                            return Err(err_msg(format!(
+                                "patch_offsets16 OOB: {off}+16 > {}",
+                                template_calldata.len()
+                            )));
+                        }
+                    }
+                    for &off in &p32 {
+                        if off + 32 > template_calldata.len() {
+                            return Err(err_msg(format!(
+                                "patch_offsets32 OOB: {off}+32 > {}",
+                                template_calldata.len()
+                            )));
+                        }
+                    }
+                    if !p16.is_empty() {
+                        for &amt in amounts {
+                            if amt > U256::from(u128::MAX) {
+                                return Err(err_msg(format!(
+                                    "r3a patch_offsets16 amount overflow: {amt:#x} exceeds u128::MAX"
+                                )));
+                            }
+                        }
+                    }
+                    PreparedCycleBody::Template {
+                        p16,
+                        p32,
+                        template: template_calldata.clone(),
+                        amounts: amounts.clone(),
+                        default_val,
+                        default_gl: cyc.gas_limit,
+                        default_gp,
+                    }
+                }
+            };
+            prepared_cycles.push(PreparedCycleMeta { body });
+        }
+
+        if !missing_bundles.is_empty() {
+            missing_bundles.sort();
+            missing_bundles.dedup();
+            return Ok(WireMdbxR3aResp {
+                ok: false,
+                stale_tip: false,
+                state_masking_active: false,
+                fallback_reason: Some("missing_code_bundle".to_string()),
+                missing_code_bundle_ids: missing_bundles,
+                cycles: Vec::new(),
+                l2_mdbx_reads: 0,
+                exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+
+        let chain_id = req.chain_id;
+        let state_db = Arc::clone(&self.state_db);
+        let threads_used = req
+            .max_threads
+            .unwrap_or(self.max_threads)
+            .clamp(1, self.max_threads);
+        let concurrent_mutation = AtomicBool::new(false);
+
+        let make_concurrent_abort = || {
+            let l2_reads = self
+                .state_db
+                .metrics
+                .l2_mdbx_reads
+                .load(Ordering::Relaxed)
+                .saturating_sub(l2_before);
+            WireMdbxR3aResp {
+                ok: false,
+                stale_tip: true,
+                state_masking_active: false,
+                fallback_reason: Some("concurrent_mdbx_commit".to_string()),
+                missing_code_bundle_ids: Vec::new(),
+                cycles: Vec::new(),
+                l2_mdbx_reads: l2_reads,
+                exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+            }
+        };
+
+        struct CycleState {
+            ok: bool,
+            trials: Vec<WireMdbxR3aTrialOutcome>,
+            pruned_stage: Option<WireMdbxR3aPrunedStage>,
+            best_coarse_idx: Option<usize>,
+            best: Option<WireMdbxR3aBestSummary>,
+            fine_probes: Vec<U256>,
+            x_vertex: Option<U256>,
+        }
+
+        let mut states: Vec<CycleState> = (0..req.cycles.len())
+            .map(|_| CycleState {
+                ok: true,
+                trials: Vec::new(),
+                pruned_stage: None,
+                best_coarse_idx: None,
+                best: None,
+                fine_probes: Vec::new(),
+                x_vertex: None,
+            })
+            .collect();
+
+        // -------------------------------------------------------------------
+        // Step A: Equal Small-Probe Screen (`trial_idx = 0`) across ALL cycles in parallel
+        // -------------------------------------------------------------------
+        let mut step_a_specs: Vec<(usize, WireR3aAmount, Bytes, U256, u64, u128)> =
+            Vec::with_capacity(req.cycles.len());
+        for (c_idx, meta) in prepared_cycles.iter().enumerate() {
+            if meta.body.coarse_len() >= 1 {
+                let (amt, cd, val, gl, gp) = meta.body.trial_spec(0)?;
+                step_a_specs.push((c_idx, amt, cd, val, gl, gp));
+            }
+        }
+
+        let step_a_results: Vec<(usize, WireMdbxR3aTrialOutcome)> = run_bounded_parallel(
+            &self.pool,
+            step_a_specs.len(),
+            threads_used,
+            |idx| {
+                let (c_idx, ref amt, ref cd, val, gl, gp) = step_a_specs[idx];
+                let cyc = &req.cycles[c_idx];
+                let base_l0 = cycle_l0s[c_idx].as_ref().unwrap_or(&shared_l0);
+                let out = Self::run_single_r3a_trial(
+                    &state_db,
+                    parent_hash,
+                    &mode,
+                    base_l0,
+                    chain_id,
+                    &block_env,
+                    profile,
+                    deadline,
+                    &concurrent_mutation,
+                    amt,
+                    cyc.profit_token,
+                    cyc.executor,
+                    cyc.owner,
+                    cyc.pre_balance_slot,
+                    cd,
+                    val,
+                    gl,
+                    gp,
+                );
+                (c_idx, out)
+            },
+        );
+
+        if concurrent_mutation.load(Ordering::Relaxed) {
+            return Ok(make_concurrent_abort());
+        }
+
+        let mut b_survivors: Vec<usize> = Vec::new();
+        for (c_idx, trial0) in step_a_results {
+            let st = &mut states[c_idx];
+            match classify_r3a_trial(&trial0) {
+                R3aTrialClass::InfraOrHaltError => {
+                    st.ok = false;
+                    st.trials.push(trial0);
+                }
+                R3aTrialClass::AuthenticRevert | R3aTrialClass::NonPositive => {
+                    st.ok = true;
+                    st.pruned_stage = Some(WireMdbxR3aPrunedStage::StageA);
+                    st.trials.push(trial0);
+                }
+                R3aTrialClass::Positive(gross0) => {
+                    // NEVER check EV > 0 at probe `p`; any strictly positive gross survives Step A!
+                    let ex = trial0.exec.as_ref().expect("positive trial has exec");
+                    let best_amt = match &trial0.amount {
+                        WireR3aAmount::U256(a) => *a,
+                        WireR3aAmount::Text(_) => U256::ZERO,
+                    };
+                    st.ok = true;
+                    st.best_coarse_idx = Some(0);
+                    st.best = Some(WireMdbxR3aBestSummary {
+                        best_amount: best_amt,
+                        best_gross_negative: false,
+                        best_gross_abs: gross0,
+                        best_gas_used: ex.gas_used,
+                        best_pre_balance: ex.pre_balance,
+                        best_post_balance: ex.post_balance,
+                    });
+                    st.trials.push(trial0);
+                    b_survivors.push(c_idx);
+                }
+            }
+        }
+
+        // Dead frame fast return: NO cycle passed Step A -> return immediately!
+        let finalize_resp = |states: Vec<CycleState>| {
+            let l2_reads = self
+                .state_db
+                .metrics
+                .l2_mdbx_reads
+                .load(Ordering::Relaxed)
+                .saturating_sub(l2_before);
+            let cycles: Vec<WireMdbxR3aCycleOutcome> = req
+                .cycles
+                .iter()
+                .zip(states)
+                .map(|(cyc, st)| {
+                    let trials_run = st.trials.len() as u32;
+                    WireMdbxR3aCycleOutcome {
+                        id: cyc.id.clone(),
+                        ok: st.ok,
+                        trials: st.trials,
+                        two_stage: Some(WireMdbxR3aTwoStageSummary {
+                            pruned_stage: st.pruned_stage,
+                            best: st.best,
+                            fine_probes: st.fine_probes,
+                            x_vertex: st.x_vertex,
+                            trials_run: Some(trials_run),
+                        }),
+                    }
+                })
+                .collect();
+            WireMdbxR3aResp {
+                ok: true,
+                stale_tip: false,
+                state_masking_active: false,
+                fallback_reason: None,
+                missing_code_bundle_ids: Vec::new(),
+                cycles,
+                l2_mdbx_reads: l2_reads,
+                exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+            }
+        };
+
+        if b_survivors.is_empty() {
+            return Ok(finalize_resp(states));
+        }
+
+        // -------------------------------------------------------------------
+        // Step B-1: Surviving Cycles Coarse Grid + Adaptive Parallelism & Early-Break
+        // -------------------------------------------------------------------
+        let b1_cycles: Vec<usize> = b_survivors
+            .iter()
+            .copied()
+            .filter(|&c_idx| prepared_cycles[c_idx].body.coarse_len() > 1)
+            .collect();
+
+        if !b1_cycles.is_empty() {
+            if b1_cycles.len() <= 2 {
+                // Intra-cycle parallelism: fan out ALL remaining coarse amounts `1..K-1`
+                // across Rayon cores so 1-2 surviving cycles pay ~1 REVM round-trip.
+                let mut flat_b1: Vec<(usize, usize, WireR3aAmount, Bytes, U256, u64, u128)> =
+                    Vec::new();
+                for &c_idx in &b1_cycles {
+                    let k = prepared_cycles[c_idx].body.coarse_len();
+                    for t_idx in 1..k {
+                        let (amt, cd, val, gl, gp) = prepared_cycles[c_idx].body.trial_spec(t_idx)?;
+                        flat_b1.push((c_idx, t_idx, amt, cd, val, gl, gp));
+                    }
+                }
+                let flat_b1_out: Vec<(usize, usize, WireMdbxR3aTrialOutcome)> =
+                    run_bounded_parallel(&self.pool, flat_b1.len(), threads_used, |idx| {
+                        let (c_idx, t_idx, ref amt, ref cd, val, gl, gp) = flat_b1[idx];
+                        let cyc = &req.cycles[c_idx];
+                        let base_l0 = cycle_l0s[c_idx].as_ref().unwrap_or(&shared_l0);
+                        let out = Self::run_single_r3a_trial(
+                            &state_db,
+                            parent_hash,
+                            &mode,
+                            base_l0,
+                            chain_id,
+                            &block_env,
+                            profile,
+                            deadline,
+                            &concurrent_mutation,
+                            amt,
+                            cyc.profit_token,
+                            cyc.executor,
+                            cyc.owner,
+                            cyc.pre_balance_slot,
+                            cd,
+                            val,
+                            gl,
+                            gp,
+                        );
+                        (c_idx, t_idx, out)
+                    });
+
+                if concurrent_mutation.load(Ordering::Relaxed) {
+                    return Ok(make_concurrent_abort());
+                }
+
+                // Group per cycle in ascending `t_idx` order and stop at the first post-peak
+                // non-positive drop or revert (prevents OOG/timeout noise past the break point).
+                let mut per_cyc: HashMap<usize, Vec<(usize, WireMdbxR3aTrialOutcome)>> =
+                    HashMap::with_capacity(b1_cycles.len());
+                for (c_idx, t_idx, out) in flat_b1_out {
+                    per_cyc.entry(c_idx).or_default().push((t_idx, out));
+                }
+                for &c_idx in &b1_cycles {
+                    let Some(mut list) = per_cyc.remove(&c_idx) else {
+                        continue;
+                    };
+                    list.sort_by_key(|(t_idx, _)| *t_idx);
+                    let st = &mut states[c_idx];
+                    for (t_idx, out) in list {
+                        match classify_r3a_trial(&out) {
+                            R3aTrialClass::InfraOrHaltError => {
+                                st.ok = false;
+                                st.trials.push(out);
+                                break;
+                            }
+                            R3aTrialClass::AuthenticRevert | R3aTrialClass::NonPositive => {
+                                // `t_idx = 0` was positive and every prior kept trial was positive,
+                                // so `cur <= 0 < prev_gross` or authentic revert after positive!
+                                st.trials.push(out);
+                                break;
+                            }
+                            R3aTrialClass::Positive(g) => {
+                                if let Some(ref mut best) = st.best {
+                                    if g > best.best_gross_abs {
+                                        let ex = out.exec.as_ref().expect("positive has exec");
+                                        let best_amt = match &out.amount {
+                                            WireR3aAmount::U256(a) => *a,
+                                            WireR3aAmount::Text(_) => U256::ZERO,
+                                        };
+                                        st.best_coarse_idx = Some(t_idx);
+                                        *best = WireMdbxR3aBestSummary {
+                                            best_amount: best_amt,
+                                            best_gross_negative: false,
+                                            best_gross_abs: g,
+                                            best_gas_used: ex.gas_used,
+                                            best_pre_balance: ex.pre_balance,
+                                            best_post_balance: ex.post_balance,
+                                        };
+                                    }
+                                }
+                                st.trials.push(out);
+                            }
+                        }
+                    }
+                }
+            } else {
+                // `b1_cycles.len() >= 3`: parallel across surviving cycles, serial ascending
+                // early-break inside each cycle!
+                let cyc_results: Vec<(usize, bool, Vec<WireMdbxR3aTrialOutcome>)> =
+                    run_bounded_parallel(&self.pool, b1_cycles.len(), threads_used, |idx| {
+                        let c_idx = b1_cycles[idx];
+                        let cyc = &req.cycles[c_idx];
+                        let meta = &prepared_cycles[c_idx];
+                        let base_l0 = cycle_l0s[c_idx].as_ref().unwrap_or(&shared_l0);
+                        let k = meta.body.coarse_len();
+                        let mut cyc_ok = true;
+                        let mut ran = Vec::with_capacity(k.saturating_sub(1));
+                        for t_idx in 1..k {
+                            let (amt, cd, val, gl, gp) = match meta.body.trial_spec(t_idx) {
+                                Ok(spec) => spec,
+                                Err(e) => {
+                                    cyc_ok = false;
+                                    ran.push(WireMdbxR3aTrialOutcome {
+                                        amount: WireR3aAmount::U256(U256::ZERO),
+                                        ok: false,
+                                        timed_out: false,
+                                        evm_error: Some(e.to_string()),
+                                        exec: None,
+                                    });
+                                    break;
+                                }
+                            };
+                            let out = Self::run_single_r3a_trial(
+                                &state_db,
+                                parent_hash,
+                                &mode,
+                                base_l0,
+                                chain_id,
+                                &block_env,
+                                profile,
+                                deadline,
+                                &concurrent_mutation,
+                                &amt,
+                                cyc.profit_token,
+                                cyc.executor,
+                                cyc.owner,
+                                cyc.pre_balance_slot,
+                                &cd,
+                                val,
+                                gl,
+                                gp,
+                            );
+                            match classify_r3a_trial(&out) {
+                                R3aTrialClass::InfraOrHaltError => {
+                                    cyc_ok = false;
+                                    ran.push(out);
+                                    break;
+                                }
+                                R3aTrialClass::AuthenticRevert | R3aTrialClass::NonPositive => {
+                                    // Early-Break immediately on first revert or non-positive
+                                    // profit (`<= 0 < prev_gross`) after positive prior trial!
+                                    ran.push(out);
+                                    break;
+                                }
+                                R3aTrialClass::Positive(_) => {
+                                    ran.push(out);
+                                }
+                            }
+                        }
+                        (c_idx, cyc_ok, ran)
+                    });
+
+                if concurrent_mutation.load(Ordering::Relaxed) {
+                    return Ok(make_concurrent_abort());
+                }
+
+                for (c_idx, cyc_ok, ran) in cyc_results {
+                    let st = &mut states[c_idx];
+                    if !cyc_ok {
+                        st.ok = false;
+                    }
+                    for (offset, out) in ran.into_iter().enumerate() {
+                        let t_idx = offset + 1;
+                        if let R3aTrialClass::Positive(g) = classify_r3a_trial(&out) {
+                            if let Some(ref mut best) = st.best {
+                                if g > best.best_gross_abs {
+                                    let ex = out.exec.as_ref().expect("positive has exec");
+                                    let best_amt = match &out.amount {
+                                        WireR3aAmount::U256(a) => *a,
+                                        WireR3aAmount::Text(_) => U256::ZERO,
+                                    };
+                                    st.best_coarse_idx = Some(t_idx);
+                                    *best = WireMdbxR3aBestSummary {
+                                        best_amount: best_amt,
+                                        best_gross_negative: false,
+                                        best_gross_abs: g,
+                                        best_gas_used: ex.gas_used,
+                                        best_pre_balance: ex.pre_balance,
+                                        best_post_balance: ex.post_balance,
+                                    };
+                                }
+                            }
+                        }
+                        st.trials.push(out);
+                    }
+                }
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // Step B-2: Mathematically Proven Concave-Envelope Upper-Bound EV Gate
+        // -------------------------------------------------------------------
+        let weth_address = ts_cfg.weth_address;
+        let min_net_profit_wei = ts_cfg.min_net_profit_wei.unwrap_or(U256::ZERO);
+        let basefee = U256::from(block_env.basefee);
+
+        let mut b2_weth_candidates: Vec<(usize, SignedU256)> = Vec::new();
+        let mut b2_non_weth_candidates: Vec<usize> = Vec::new();
+
+        for &c_idx in &b_survivors {
+            let st = &mut states[c_idx];
+            if !st.ok {
+                continue;
+            }
+            let (Some(best_idx), Some(ref best)) = (st.best_coarse_idx, st.best.as_ref()) else {
+                continue;
+            };
+            let cyc = &req.cycles[c_idx];
+            let is_weth = cyc.profit_token == weth_address;
+            if is_weth {
+                let gas_floor = compute_conservative_gas_floor_wei(
+                    &st.trials,
+                    best_idx,
+                    best.best_gas_used,
+                    basefee,
+                    min_net_profit_wei,
+                );
+                if let Some(u_concave) = compute_concave_upper_bound(&st.trials, best_idx) {
+                    if u_concave < gas_floor {
+                        st.pruned_stage = Some(WireMdbxR3aPrunedStage::StageBEv);
+                        continue;
+                    }
+                }
+                if matches!(prepared_cycles[c_idx].body, PreparedCycleBody::Template { .. }) {
+                    let ev = SignedU256::diff(best.best_gross_abs, gas_floor);
+                    b2_weth_candidates.push((c_idx, ev));
+                }
+            } else if matches!(prepared_cycles[c_idx].body, PreparedCycleBody::Template { .. }) {
+                // Non-WETH profit tokens MUST fail open through Step B-2 AND Step B-3 top-K!
+                b2_non_weth_candidates.push(c_idx);
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // Step B-3: Cross-Cycle Top-K Parabolic Fine Search inside Rust (Same Call!)
+        // -------------------------------------------------------------------
+        let fine_top_k = ts_cfg
+            .fine_top_k
+            .map(usize::from)
+            .unwrap_or(R3A_TWO_STAGE_DEFAULT_FINE_TOP_K);
+        let fine_count = ts_cfg
+            .fine_count
+            .map(usize::from)
+            .unwrap_or(R3A_TWO_STAGE_DEFAULT_FINE_COUNT)
+            .min(R3A_TWO_STAGE_MAX_FINE_COUNT);
+
+        if fine_count > 0 {
+            let mut selected_for_fine: Vec<usize> = Vec::new();
+            // Non-WETH surviving cycles NEVER get dropped by WETH top-K!
+            selected_for_fine.extend(b2_non_weth_candidates);
+
+            if fine_top_k > 0 && !b2_weth_candidates.is_empty() {
+                b2_weth_candidates
+                    .sort_by(|(ia, eva), (ib, evb)| evb.cmp(eva).then_with(|| ia.cmp(ib)));
+                for (rank, (c_idx, _)) in b2_weth_candidates.into_iter().enumerate() {
+                    if rank < fine_top_k {
+                        selected_for_fine.push(c_idx);
+                    } else {
+                        states[c_idx].pruned_stage = Some(WireMdbxR3aPrunedStage::StageBTopk);
+                    }
+                }
+            }
+
+            // Build fine probes for every selected InlineTemplate cycle.
+            let mut flat_fine: Vec<(usize, usize, U256, Bytes, U256, u64, u128)> = Vec::new();
+            for &c_idx in &selected_for_fine {
+                let cyc = &req.cycles[c_idx];
+                let st = &mut states[c_idx];
+                let (Some(best_idx), Some(ref best)) = (st.best_coarse_idx, st.best.as_ref())
+                else {
+                    continue;
+                };
+                let PreparedCycleBody::Template {
+                    ref p16,
+                    ref p32,
+                    ref template,
+                    default_val,
+                    default_gl,
+                    default_gp,
+                    ..
+                } = prepared_cycles[c_idx].body
+                else {
+                    continue;
+                };
+
+                let coarse_len = st.trials.len();
+                let cur_best = best.best_amount;
+                if cur_best.is_zero() {
+                    continue;
+                }
+                let cur_lo = if best_idx > 0 {
+                    match st.trials[best_idx - 1].amount {
+                        WireR3aAmount::U256(a) => a,
+                        WireR3aAmount::Text(_) => cur_best / U256::from(3u64),
+                    }
+                } else {
+                    cur_best / U256::from(3u64)
+                };
+                let mut cur_hi = if best_idx + 1 < coarse_len {
+                    match st.trials[best_idx + 1].amount {
+                        WireR3aAmount::U256(a) => a,
+                        WireR3aAmount::Text(_) => cur_best.saturating_mul(U256::from(3u64)),
+                    }
+                } else {
+                    cur_best.saturating_mul(U256::from(3u64))
+                };
+                if !p16.is_empty() && cur_hi > U256::from(u128::MAX) {
+                    cur_hi = U256::from(u128::MAX);
+                }
+                if let Some(max_amt) = cyc.max_amount_in {
+                    if !max_amt.is_zero() && cur_hi > max_amt {
+                        cur_hi = max_amt;
+                    }
+                }
+
+                let mut evaluated: HashSet<U256> = HashSet::with_capacity(coarse_len);
+                let mut by_amt: BTreeMap<U256, U256> = BTreeMap::new();
+                for t in &st.trials {
+                    if let WireR3aAmount::U256(a) = t.amount {
+                        evaluated.insert(a);
+                        if !a.is_zero() {
+                            if let R3aTrialClass::Positive(p) = classify_r3a_trial(t) {
+                                by_amt
+                                    .entry(a)
+                                    .and_modify(|prev| {
+                                        if p > *prev {
+                                            *prev = p;
+                                        }
+                                    })
+                                    .or_insert(p);
+                            }
+                        }
+                    }
+                }
+                let positives: Vec<(U256, U256)> = by_amt.into_iter().collect();
+                let (x_vertex, probes) = select_parabolic_guided_probes_u256(
+                    &positives,
+                    &evaluated,
+                    cur_lo,
+                    cur_hi,
+                    cur_best,
+                    fine_count,
+                );
+                st.x_vertex = x_vertex;
+                st.fine_probes = probes.clone();
+
+                for (f_idx, amt) in probes.into_iter().enumerate() {
+                    let cd = patch_u128_and_u256_amounts(template, p16, p32, amt)?;
+                    flat_fine.push((c_idx, f_idx, amt, cd, default_val, default_gl, default_gp));
+                }
+            }
+
+            if !flat_fine.is_empty() {
+                let fine_outcomes: Vec<(usize, usize, WireMdbxR3aTrialOutcome)> =
+                    run_bounded_parallel(&self.pool, flat_fine.len(), threads_used, |idx| {
+                        let (c_idx, f_idx, amt, ref cd, val, gl, gp) = flat_fine[idx];
+                        let cyc = &req.cycles[c_idx];
+                        let base_l0 = cycle_l0s[c_idx].as_ref().unwrap_or(&shared_l0);
+                        let amt_wire = WireR3aAmount::U256(amt);
+                        let out = Self::run_single_r3a_trial(
+                            &state_db,
+                            parent_hash,
+                            &mode,
+                            base_l0,
+                            chain_id,
+                            &block_env,
+                            profile,
+                            deadline,
+                            &concurrent_mutation,
+                            &amt_wire,
+                            cyc.profit_token,
+                            cyc.executor,
+                            cyc.owner,
+                            cyc.pre_balance_slot,
+                            cd,
+                            val,
+                            gl,
+                            gp,
+                        );
+                        (c_idx, f_idx, out)
+                    });
+
+                if concurrent_mutation.load(Ordering::Relaxed) {
+                    return Ok(make_concurrent_abort());
+                }
+
+                let mut per_cyc_fine: HashMap<usize, Vec<(usize, WireMdbxR3aTrialOutcome)>> =
+                    HashMap::new();
+                for (c_idx, f_idx, out) in fine_outcomes {
+                    per_cyc_fine.entry(c_idx).or_default().push((f_idx, out));
+                }
+                for (c_idx, mut list) in per_cyc_fine {
+                    list.sort_by_key(|(f_idx, _)| *f_idx);
+                    let st = &mut states[c_idx];
+                    for (_, out) in list {
+                        match classify_r3a_trial(&out) {
+                            R3aTrialClass::InfraOrHaltError => {
+                                st.ok = false;
+                            }
+                            R3aTrialClass::Positive(g) => {
+                                if let Some(ref mut best) = st.best {
+                                    if g > best.best_gross_abs {
+                                        let ex = out.exec.as_ref().expect("positive has exec");
+                                        let best_amt = match &out.amount {
+                                            WireR3aAmount::U256(a) => *a,
+                                            WireR3aAmount::Text(_) => U256::ZERO,
+                                        };
+                                        *best = WireMdbxR3aBestSummary {
+                                            best_amount: best_amt,
+                                            best_gross_negative: false,
+                                            best_gross_abs: g,
+                                            best_gas_used: ex.gas_used,
+                                            best_pre_balance: ex.pre_balance,
+                                            best_post_balance: ex.post_balance,
+                                        };
+                                    }
+                                }
+                            }
+                            R3aTrialClass::AuthenticRevert | R3aTrialClass::NonPositive => {}
+                        }
+                        st.trials.push(out);
+                    }
+                }
+            }
+        }
+
+        Ok(finalize_resp(states))
     }
 
     fn price_dirty_edges_parallel(
@@ -4874,6 +6290,7 @@ mod tests {
                     patch_offsets16: vec![20],
                     patch_offsets32: vec![],
                     amounts_hex: vec!["0xfa".to_string(), "0x28".to_string()], // 250 (+150), 40 (-60)
+                    max_amount_in: None,
                     calls: vec![],
                     pre_balance_slot: Some("0x0".to_string()),
                     gas_limit: 300_000,
@@ -4883,6 +6300,7 @@ mod tests {
                 }],
                 max_threads: Some(2),
                 deadline_ms_from_now: Some(5_000),
+                two_stage: None,
             })
             .unwrap();
         let r3a_bin_bytes = core
@@ -4902,6 +6320,7 @@ mod tests {
                     gas_limit: 300_000,
                     gas_price: Some(1_000_000_000),
                     value: U256::ZERO,
+                    max_amount_in: None,
                     state_overrides: vec![],
                     body: WireMdbxR3aCycleBody::InlineTemplate {
                         patch_offsets16: vec![20],
@@ -4912,6 +6331,7 @@ mod tests {
                 }],
                 max_threads: Some(2),
                 deadline_ms_from_now: Some(5_000),
+                two_stage: None,
             }))
             .unwrap();
         let r3a_bin = wire_codec::decode_mdbx_r3a_resp(&r3a_bin_bytes).unwrap();
@@ -4944,5 +6364,1076 @@ mod tests {
         }
         assert_eq!(r3a_json.cycles[0].trials[0].gross_profit.as_deref(), Some("0x96")); // +150
         assert_eq!(r3a_json.cycles[0].trials[1].gross_profit.as_deref(), Some("-60"));  // -60
+    }
+
+    /// Parameterized concave curve contract for Two-Stage R3a REVM tests.
+    ///
+    /// Storage layout on `pool` (which also serves as `profit_token` + `executor` with `pre_balance_slot = Some(0)`):
+    /// - slot 0: `balance` (initialized to e.g. `10e18` wei)
+    /// - slot 1: `mode`:
+    ///     - `0` => authentic REVERT with 4-byte sentinel `0xdeadc0de`
+    ///     - `1` => `INVALID` opcode (0xfe -> `ExecutionResult::Halt`)
+    ///     - `2` => concave parabola: reads `x = CALLDATALOAD(4)`, computes:
+    ///              `lin = SLOAD(2) * x`, `quad = (SLOAD(3) * x * x) / SLOAD(4)`.
+    ///              If `lin >= quad`: `SSTORE(0, SLOAD(0) + (lin - quad))` and returns `lin - quad`.
+    ///              Else if `SLOAD(5) != 0`: REVERT with `0xdeadc0de`.
+    ///              Else: `SSTORE(0, SLOAD(0) - (quad - lin))` and returns `0`.
+    fn concave_r3a_test_contract_bytecode() -> Vec<u8> {
+        let mut ops = Vec::new();
+        // mode = SLOAD(1)
+        ops.extend_from_slice(&[0x60, 0x01, 0x54]);
+        // if mode == 0 -> jump revert_lbl
+        ops.extend_from_slice(&[0x80, 0x15, 0x61, 0x00, 0x00, 0x57]);
+        let j_rev0 = ops.len() - 3;
+        // if mode == 1 -> jump halt_lbl
+        ops.extend_from_slice(&[0x80, 0x60, 0x01, 0x14, 0x61, 0x00, 0x00, 0x57]);
+        let j_halt = ops.len() - 3;
+        // POP mode; mode == 2 parabola:
+        ops.push(0x50);
+        // x = CALLDATALOAD(4); MSTORE(0x40, x)
+        ops.extend_from_slice(&[0x60, 0x04, 0x35, 0x60, 0x40, 0x52]);
+        // lin = SLOAD(2) * x; MSTORE(0x60, lin)
+        ops.extend_from_slice(&[0x60, 0x40, 0x51, 0x60, 0x02, 0x54, 0x02, 0x60, 0x60, 0x52]);
+        // quad = (SLOAD(3) * x * x) / SLOAD(4); MSTORE(0x80, quad)
+        // Stack for DIV: DIV pops a (top), b (second) -> a / b.
+        // Push SLOAD(4) first (denom), then SLOAD(3)*x*x on top -> DIV computes (SLOAD(3)*x*x) / SLOAD(4).
+        ops.extend_from_slice(&[
+            0x60, 0x04, 0x54, // denom
+            0x60, 0x40, 0x51, // x
+            0x80, 0x02, // x * x
+            0x60, 0x03, 0x54, 0x02, // SLOAD(3) * x * x
+            0x04, // DIV -> quad
+            0x60, 0x80, 0x52, // MSTORE(0x80, quad)
+        ]);
+        // Check if lin < quad -> jump neg_lbl. LT pops a (top=lin), b (second=quad) -> lin < quad
+        ops.extend_from_slice(&[
+            0x60, 0x80, 0x51, // quad
+            0x60, 0x60, 0x51, // lin
+            0x10, // lin < quad
+            0x61, 0x00, 0x00, 0x57, // JUMPI neg_lbl
+        ]);
+        let j_neg = ops.len() - 3;
+
+        // Positive/zero profit: profit = lin - quad. SUB pops a (top=lin), b (second=quad) -> lin - quad
+        ops.extend_from_slice(&[
+            0x60, 0x80, 0x51, // quad
+            0x60, 0x60, 0x51, // lin
+            0x03, // profit = lin - quad
+            0x80, // dup profit
+            0x60, 0x00, 0x54, 0x01, // pre + profit
+            0x60, 0x00, 0x55, // SSTORE(0, pre + profit)
+            0x60, 0x00, 0x52, // MSTORE(0, profit)
+            0x60, 0x20, 0x60, 0x00, 0xf3, // RETURN(0, 32)
+        ]);
+
+        // neg_lbl:
+        let off_neg = ops.len();
+        ops.push(0x5b); // JUMPDEST
+        // if SLOAD(5) != 0 -> jump revert_lbl
+        ops.extend_from_slice(&[0x60, 0x05, 0x54, 0x61, 0x00, 0x00, 0x57]);
+        let j_rev_neg = ops.len() - 3;
+        // loss = quad - lin; SSTORE(0, SLOAD(0) - loss); RETURN(0, 32) with 0
+        ops.extend_from_slice(&[
+            0x60, 0x60, 0x51, // lin
+            0x60, 0x80, 0x51, // quad
+            0x03, // loss = quad - lin
+            0x60, 0x00, 0x54, // pre (top), loss (second)
+            0x03, // pre - loss
+            0x60, 0x00, 0x55, // SSTORE(0, pre - loss)
+            0x60, 0x00, 0x60, 0x00, 0x52, // MSTORE(0, 0)
+            0x60, 0x20, 0x60, 0x00, 0xf3, // RETURN(0, 32)
+        ]);
+
+        // revert_lbl: MSTORE(0, 0xdeadc0de << 224); REVERT(0, 4)
+        let off_rev = ops.len();
+        ops.push(0x5b); // JUMPDEST
+        ops.extend_from_slice(&[
+            0x63, 0xde, 0xad, 0xc0, 0xde, // PUSH4 0xdeadc0de
+            0x60, 0xe0, 0x1b, // SHL 224
+            0x60, 0x00, 0x52, // MSTORE(0)
+            0x60, 0x04, 0x60, 0x00, 0xfd, // REVERT(0, 4)
+        ]);
+
+        // halt_lbl: INVALID (0xfe)
+        let off_halt = ops.len();
+        ops.push(0x5b); // JUMPDEST
+        ops.push(0xfe); // INVALID
+
+        ops[j_rev0] = (off_rev >> 8) as u8;
+        ops[j_rev0 + 1] = (off_rev & 0xff) as u8;
+        ops[j_rev_neg] = (off_rev >> 8) as u8;
+        ops[j_rev_neg + 1] = (off_rev & 0xff) as u8;
+        ops[j_halt] = (off_halt >> 8) as u8;
+        ops[j_halt + 1] = (off_halt & 0xff) as u8;
+        ops[j_neg] = (off_neg >> 8) as u8;
+        ops[j_neg + 1] = (off_neg & 0xff) as u8;
+        ops
+    }
+
+    fn make_curve_template() -> Vec<u8> {
+        let mut tmpl = vec![0xaa, 0xbb, 0xcc, 0xdd];
+        tmpl.extend_from_slice(&[0u8; 32]);
+        tmpl
+    }
+
+    fn make_trial_ok(amt: u128, profit: i128) -> WireMdbxR3aTrialOutcome {
+        let (neg, abs) = if profit < 0 {
+            (true, U256::from((-profit) as u128))
+        } else {
+            (false, U256::from(profit as u128))
+        };
+        WireMdbxR3aTrialOutcome {
+            amount: WireR3aAmount::U256(U256::from(amt)),
+            ok: true,
+            timed_out: false,
+            evm_error: None,
+            exec: Some(WireR3aExecFields {
+                status_ok: true,
+                gas_used: 150_000,
+                pre_refund_inner_gas_used: Some(120_000),
+                pre_balance: U256::from(10_000_000_000_000_000_000u128),
+                post_balance: U256::from(10_000_000_000_000_000_000u128),
+                gross_profit_negative: neg,
+                gross_profit_abs: abs,
+                return_data: Bytes::new(),
+                error: None,
+            }),
+        }
+    }
+
+    fn make_trial_revert(amt: u128) -> WireMdbxR3aTrialOutcome {
+        WireMdbxR3aTrialOutcome {
+            amount: WireR3aAmount::U256(U256::from(amt)),
+            ok: true,
+            timed_out: false,
+            evm_error: None,
+            exec: Some(WireR3aExecFields {
+                status_ok: false,
+                gas_used: 50_000,
+                pre_refund_inner_gas_used: Some(30_000),
+                pre_balance: U256::from(10_000_000_000_000_000_000u128),
+                post_balance: U256::from(10_000_000_000_000_000_000u128),
+                gross_profit_negative: false,
+                gross_profit_abs: U256::ZERO,
+                return_data: Bytes::from_static(&[0xde, 0xad, 0xc0, 0xde]),
+                error: Some("revert".to_string()),
+            }),
+        }
+    }
+
+    #[test]
+    fn concave_upper_bound_zero_false_kills_property_and_edge_cases() {
+        // 1. Worked thin-pool example: k=0, f(0.01)=4uETH, f(0.06)=1uETH => u_concave = 24uETH
+        let t_thin = vec![
+            make_trial_ok(10_000_000_000_000_000, 4_000_000_000_000),
+            make_trial_ok(60_000_000_000_000_000, 1_000_000_000_000),
+        ];
+        assert_eq!(
+            compute_concave_upper_bound(&t_thin, 0),
+            Some(U256::from(24_000_000_000_000u128))
+        );
+
+        // 2. Adversarial steep plunge at k=0: f(x) = 100*x - 99*x^2 => true peak f(0.505) = 25.25
+        // Measured at x0=100 (f=100) and x1=200 (f=-19600): right-backward bound protects (0, x0)!
+        let t_steep = vec![make_trial_ok(100, 100), make_trial_ok(200, -19_600)];
+        let u_steep = compute_concave_upper_bound(&t_steep, 0).unwrap();
+        assert!(
+            u_steep >= U256::from(2_526u64),
+            "u_concave ({u_steep}) must upper-bound true peak 2525 on (0, x0)"
+        );
+
+        // 3. Rising/unpeaked curve (`best_idx == trials.len() - 1`) MUST return None (fail open).
+        let t_rising = vec![make_trial_ok(100, 10), make_trial_ok(500, 40)];
+        assert_eq!(compute_concave_upper_bound(&t_rising, 1), None);
+
+        // 4. Exhaustive sweep across 60 concave quadratics `f(x) = a*x - b*x^2 / 1_000_000`:
+        //    Verify `u_concave >= true_peak` for EVERY single bracketed curve (ZERO false kills!).
+        let grids: [&[u128]; 3] = [
+            &[10, 60, 250, 1_000, 4_000, 16_000],
+            &[50, 200, 800, 3_200, 12_800],
+            &[100, 150, 400, 1_500, 6_000],
+        ];
+        for grid in grids {
+            for a in [20u128, 100, 500, 2_000, 10_000] {
+                for b in [50u128, 400, 2_000, 20_000] {
+                    // True continuous peak x* = (a * 1_000_000) / (2 * b), f(x*) = a^2 * 1_000_000 / (4 * b)
+                    let true_peak = (a * a * 1_000_000) / (4 * b);
+                    let mut trials = Vec::new();
+                    let mut best_idx = None;
+                    let mut best_val = 0i128;
+                    for (idx, &x) in grid.iter().enumerate() {
+                        let lin = (a * x) as i128;
+                        let quad = ((b * x * x) / 1_000_000) as i128;
+                        let prof = lin - quad;
+                        trials.push(make_trial_ok(x, prof));
+                        if prof > best_val {
+                            best_val = prof;
+                            best_idx = Some(idx);
+                        }
+                        if idx > 0 && prof <= 0 {
+                            break;
+                        }
+                    }
+                    if let Some(k) = best_idx {
+                        if let Some(u) = compute_concave_upper_bound(&trials, k) {
+                            assert!(
+                                u >= U256::from(true_peak),
+                                "FALSE KILL! grid={grid:?} a={a} b={b} k={k} u={u} < true_peak={true_peak}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Also verify `trial_{k+1}` revert at k >= 1 STILL upper-bounds true_peak!
+        // f(x) = 1000*x - x^2 => peak at x=500, f(500) = 250_000
+        let t_rev_after = vec![
+            make_trial_ok(100, 90_000),
+            make_trial_ok(300, 210_000),
+            make_trial_revert(1_200),
+        ];
+        let u_rev = compute_concave_upper_bound(&t_rev_after, 1).unwrap();
+        assert!(u_rev >= U256::from(250_000u64), "u_rev={u_rev} < 250_000");
+
+        // 6. P0 #1 Regression (Astra exact UniV2 counterexample):
+        //    f(x) = 0.01503 * x / (0.00501 + x) - x
+        //    At x_0 = 0.01 WETH (1e16): f(0.01) = 13_324_450_366_422 wei (~13.32 uETH > 0)
+        //    At x_1 = 0.05 WETH (5e16): f(0.05) < 0 -> BotVM authentic revert!
+        //    True peak x* = 0.003667 WETH yields 2_685 uETH >> 200 uETH gas_floor!
+        //    compute_concave_upper_bound MUST return None (fail open) when k == 0 and trials[1] reverts!
+        let t_univ2_k0_revert = vec![
+            make_trial_ok(10_000_000_000_000_000, 13_324_450_366_422),
+            make_trial_revert(50_000_000_000_000_000),
+        ];
+        assert_eq!(
+            compute_concave_upper_bound(&t_univ2_k0_revert, 0),
+            None,
+            "k==0 with trials[1] revert MUST fail open (unbounded above on (0, x_0))"
+        );
+
+        // 7. P0 #1 Regression: InfraOrHaltError at trials[k+1] MUST fail open (return None).
+        let mut t_halt_next = make_trial_revert(1_200);
+        t_halt_next.exec.as_mut().unwrap().error = Some("halt: OutOfGas".to_string());
+        let t_with_halt = vec![
+            make_trial_ok(100, 90_000),
+            make_trial_ok(300, 210_000),
+            t_halt_next,
+        ];
+        assert_eq!(
+            compute_concave_upper_bound(&t_with_halt, 1),
+            None,
+            "InfraOrHaltError at trials[k+1] MUST fail open"
+        );
+
+        // 8. P0 #2 Regression: conservative gas_floor uses min_pos_gas over 0..=best_idx with (g - 10_000)*4/5.
+        let mut g_small = make_trial_ok(100, 50_000_000_000_000);
+        g_small.exec.as_mut().unwrap().gas_used = 150_000;
+        let mut g_large = make_trial_ok(300, 120_000_000_000_000);
+        g_large.exec.as_mut().unwrap().gas_used = 260_000;
+        let basefee = U256::from(1_000_000_000u64); // 1 gwei
+        let gas_floor = compute_conservative_gas_floor_wei(
+            &[g_small, g_large],
+            1,
+            260_000,
+            basefee,
+            U256::ZERO,
+        );
+        // min_pos_gas = 150_000 => conservative_gas_units = (150_000 - 10_000) * 4 / 5 = 112_000 => 112 uETH
+        assert_eq!(gas_floor, U256::from(112_000_000_000_000u128));
+        // A curve with u_concave = 180 uETH satisfies: best_gas_used*basefee (260 uETH) > u_concave >= gas_floor (112 uETH)
+        let u_mid = U256::from(180_000_000_000_000u128);
+        assert!(U256::from(260_000u64) * basefee > u_mid);
+        assert!(gas_floor <= u_mid);
+    }
+
+    /// Exact UniV2 counterexample contract from Astra P0 #1:
+    /// `out = (1503 * 1e13 * x) / (501 * 1e13 + x)`:
+    /// - If `out > x`: `SSTORE(0, SLOAD(0) + (out - x))` and returns `out - x`.
+    /// - Else: authentic REVERT (`0xdeadc0de`) matching BotVM `minimumReturn = amountIn + 1`.
+    fn univ2_k0_revert_counterexample_bytecode() -> Vec<u8> {
+        let mut ops = Vec::new();
+        // x = CALLDATALOAD(4); MSTORE(0x40, x)
+        ops.extend_from_slice(&[0x60, 0x04, 0x35, 0x60, 0x40, 0x52]);
+        // denom = 5_010_000_000_000_000 + x (0x0011cca4d6f82000 + x)
+        // num   = 15_030_000_000_000_000 * x (0x003565ee84e86000 * x)
+        // Stack for DIV: push denom first, then num on top -> num / denom
+        ops.push(0x67); // PUSH8 5_010_000_000_000_000
+        ops.extend_from_slice(&5_010_000_000_000_000u64.to_be_bytes());
+        ops.extend_from_slice(&[0x60, 0x40, 0x51, 0x01]); // denom = 5.01e15 + x
+        ops.push(0x67); // PUSH8 15_030_000_000_000_000
+        ops.extend_from_slice(&15_030_000_000_000_000u64.to_be_bytes());
+        ops.extend_from_slice(&[0x60, 0x40, 0x51, 0x02]); // num = 15.03e15 * x
+        ops.push(0x04); // out = num / denom
+        ops.extend_from_slice(&[0x60, 0x60, 0x52]); // MSTORE(0x60, out)
+        // If !(out > x) -> jump rev (i.e. GT(out, x) == 0 -> JUMPI rev). GT pops a(top=out), b(second=x) -> out > x
+        ops.extend_from_slice(&[
+            0x60, 0x40, 0x51, // x
+            0x60, 0x60, 0x51, // out
+            0x11, // out > x
+            0x15, // ISZERO
+            0x61, 0x00, 0x00, 0x57, // JUMPI rev
+        ]);
+        let j_rev = ops.len() - 3;
+        // profit = out - x; SSTORE(0, SLOAD(0) + profit); RETURN(profit)
+        ops.extend_from_slice(&[
+            0x60, 0x40, 0x51, // x
+            0x60, 0x60, 0x51, // out
+            0x03, // profit = out - x
+            0x80,
+            0x60, 0x00, 0x54, 0x01,
+            0x60, 0x00, 0x55,
+            0x60, 0x00, 0x52,
+            0x60, 0x20, 0x60, 0x00, 0xf3,
+        ]);
+        let off_rev = ops.len();
+        ops.push(0x5b); // JUMPDEST
+        ops.extend_from_slice(&[
+            0x63, 0xde, 0xad, 0xc0, 0xde,
+            0x60, 0xe0, 0x1b,
+            0x60, 0x00, 0x52,
+            0x60, 0x04, 0x60, 0x00, 0xfd,
+        ]);
+        ops[j_rev] = (off_rev >> 8) as u8;
+        ops[j_rev + 1] = (off_rev & 0xff) as u8;
+        ops
+    }
+
+    #[test]
+    fn two_stage_r3a_p0_regressions_univ2_k0_revert_and_conservative_gas_floor() {
+        let state_db = Arc::new(StateDb::new_memory_only(StateDbConfig::default()));
+        let tip_num = 26_696_000u64;
+        let tip_hash = B256::repeat_byte(0x95);
+        let owner = Address::repeat_byte(0x11);
+        let weth = Address::repeat_byte(0xc0);
+        let pre_bal = U256::from(10_000_000_000_000_000_000u128);
+        let base_fee = 1_000_000_000u64; // 1 gwei
+
+        let univ2_code = univ2_k0_revert_counterexample_bytecode();
+        let curve_code = concave_r3a_test_contract_bytecode();
+
+        state_db.seed_verified_block_state(
+            tip_num,
+            tip_hash,
+            vec![(
+                owner,
+                Some(AccountInfo {
+                    balance: U256::from(100_000_000_000_000_000_000u128),
+                    nonce: 1,
+                    code_hash: KECCAK_EMPTY,
+                    code: None,
+                    account_id: None,
+                }),
+            )],
+            vec![],
+            vec![],
+            &[(tip_num, tip_hash)],
+        );
+        let core = RevmCoreInner::new(state_db, 4).unwrap();
+        let tmpl = make_curve_template();
+        let target_env = WireTargetEnv {
+            number: tip_num + 1,
+            timestamp: 1_798_200_000,
+            gas_limit: 60_000_000,
+            base_fee_per_gas: base_fee,
+            fee_recipient: Address::ZERO,
+            prevrandao: None,
+            excess_blob_gas: 0,
+        };
+
+        // 1. P0 #1 E2E REVM Regression: Exact UniV2 counterexample at x_0 = 0.01 WETH, x_1 = 0.05 WETH (reverts!)
+        //    with gas_floor ~ 200 uETH (min_net_profit_wei = 175 uETH).
+        //    MUST fail open in Step B-2 (pruned_stage == None) and Step B-3 MUST find profit > 2_500 uETH!
+        let resp_p0_1 = core
+            .execute_r3a_sizing_core(&WireMdbxR3aReq {
+                chain_id: 1,
+                parent_hash: tip_hash,
+                target_env: target_env.clone(),
+                blob_base_fee: None,
+                required_code_bundle_ids: vec![],
+                state_overrides: vec![],
+                cycles: vec![WireMdbxR3aCycleInput {
+                    id: Some("univ2-k0-rev".to_string()),
+                    profit_token: weth,
+                    executor: weth,
+                    owner,
+                    pre_balance_slot: Some(U256::ZERO),
+                    gas_limit: 400_000,
+                    gas_price: Some(base_fee),
+                    value: U256::ZERO,
+                    max_amount_in: None,
+                    state_overrides: vec![WireMdbxAccountOverride {
+                        address: weth,
+                        balance: None,
+                        nonce: None,
+                        inline_code: Some(univ2_code),
+                        code_bundle_id: None,
+                        state_clear: false,
+                        state_diff: vec![(U256::ZERO, pre_bal)],
+                    }],
+                    body: WireMdbxR3aCycleBody::InlineTemplate {
+                        patch_offsets16: vec![20],
+                        patch_offsets32: vec![],
+                        template_calldata: tmpl.clone(),
+                        amounts: vec![
+                            U256::from(10_000_000_000_000_000u128), // 0.01 WETH -> +13.32 uETH
+                            U256::from(50_000_000_000_000_000u128), // 0.05 WETH -> reverts!
+                        ],
+                    },
+                }],
+                max_threads: Some(2),
+                deadline_ms_from_now: Some(5_000),
+                two_stage: Some(WireMdbxR3aTwoStageConfig {
+                    enabled: true,
+                    weth_address: weth,
+                    min_net_profit_wei: Some(U256::from(175_000_000_000_000u128)),
+                    fine_top_k: Some(3),
+                    fine_count: Some(4),
+                }),
+            })
+            .unwrap();
+        assert!(resp_p0_1.ok);
+        let c1 = &resp_p0_1.cycles[0];
+        assert!(c1.ok);
+        let ts1 = c1.two_stage.as_ref().unwrap();
+        assert_eq!(ts1.pruned_stage, None, "UniV2 k==0 revert MUST survive Step B-2!");
+        assert!(!ts1.fine_probes.is_empty(), "UniV2 k==0 revert MUST enter Step B-3!");
+        // Coarse trial 0 = ~13.32 uETH, trial 1 = revert; Step B-3 probes left midpoint 0.00667 WETH -> ~1_914.5 uETH (>> 200 uETH gas_floor)!
+        assert_eq!(c1.trials[1].exec.as_ref().unwrap().error.as_deref(), Some("revert"));
+        let best1 = ts1.best.as_ref().unwrap();
+        assert!(
+            best1.best_gross_abs > U256::from(1_900_000_000_000_000u128),
+            "Step B-3 must discover profitable peak > 1900 uETH (>> 200 uETH gas_floor), got {}",
+            best1.best_gross_abs
+        );
+
+        // 2. P0 #2 E2E REVM Regression: conservative gas_floor `(min_pos_gas - 10_000) * 4 / 5`
+        //    prevents pruning a cycle where `best_gas_used * basefee > u_concave >= conservative_gas_units * basefee`.
+        //    Our curve contract executes in ~31_000 gas -> at basefee = 10 gwei:
+        //      - raw best_gas_used * basefee ~ 310 uETH
+        //      - conservative_gas_units = (31_000 - 10_000) * 4 / 5 ~ 16_800 -> ~168 uETH!
+        //    Pick curve f(x) = 800_000_000_000 * x - 800_000_000 * x^2 (peak at x=500 -> 200 uETH)
+        //    with coarse grid [200, 500, 800]:
+        //      f(200) = 128 uETH, f(500) = 200 uETH, f(800) = 128 uETH
+        //      u_concave = 200 + ceil((200 - 128) * 300 / 300) = 272 uETH!
+        //    Notice: raw gas (~310 uETH) > u_concave (272 uETH) >= conservative gas_floor (~168 uETH)!
+        let high_base_fee = 10_000_000_000u64; // 10 gwei
+        let mut target_env_hi = target_env;
+        target_env_hi.base_fee_per_gas = high_base_fee;
+        let resp_p0_2 = core
+            .execute_r3a_sizing_core(&WireMdbxR3aReq {
+                chain_id: 1,
+                parent_hash: tip_hash,
+                target_env: target_env_hi,
+                blob_base_fee: None,
+                required_code_bundle_ids: vec![],
+                state_overrides: vec![],
+                cycles: vec![WireMdbxR3aCycleInput {
+                    id: Some("margin-survive".to_string()),
+                    profit_token: weth,
+                    executor: weth,
+                    owner,
+                    pre_balance_slot: Some(U256::ZERO),
+                    gas_limit: 400_000,
+                    gas_price: Some(high_base_fee),
+                    value: U256::ZERO,
+                    max_amount_in: None,
+                    state_overrides: vec![WireMdbxAccountOverride {
+                        address: weth,
+                        balance: None,
+                        nonce: None,
+                        inline_code: Some(curve_code),
+                        code_bundle_id: None,
+                        state_clear: false,
+                        state_diff: vec![
+                            (U256::ZERO, pre_bal),
+                            (U256::from(1u64), U256::from(2u64)),
+                            (U256::from(2u64), U256::from(800_000_000_000u128)),
+                            (U256::from(3u64), U256::from(800_000_000u128)),
+                            (U256::from(4u64), U256::from(1u64)),
+                            (U256::from(5u64), U256::ZERO),
+                        ],
+                    }],
+                    body: WireMdbxR3aCycleBody::InlineTemplate {
+                        patch_offsets16: vec![20],
+                        patch_offsets32: vec![],
+                        template_calldata: tmpl,
+                        amounts: vec![U256::from(200u64), U256::from(500u64), U256::from(800u64)],
+                    },
+                }],
+                max_threads: Some(2),
+                deadline_ms_from_now: Some(5_000),
+                two_stage: Some(WireMdbxR3aTwoStageConfig {
+                    enabled: true,
+                    weth_address: weth,
+                    min_net_profit_wei: Some(U256::ZERO),
+                    fine_top_k: Some(3),
+                    fine_count: Some(4),
+                }),
+            })
+            .unwrap();
+        assert!(resp_p0_2.ok);
+        let c2 = &resp_p0_2.cycles[0];
+        assert!(c2.ok);
+        let ts2 = c2.two_stage.as_ref().unwrap();
+        let raw_best_gas_cost = U256::from(ts2.best.as_ref().unwrap().best_gas_used) * U256::from(high_base_fee);
+        let cons_gas_cost = compute_conservative_gas_floor_wei(
+            &c2.trials[..3],
+            1,
+            ts2.best.as_ref().unwrap().best_gas_used,
+            U256::from(high_base_fee),
+            U256::ZERO,
+        );
+        let u_conc = compute_concave_upper_bound(&c2.trials[..3], 1).unwrap();
+        assert!(
+            raw_best_gas_cost > u_conc && cons_gas_cost <= u_conc,
+            "test precondition: raw={raw_best_gas_cost} > u={u_conc} >= cons={cons_gas_cost}"
+        );
+        assert_eq!(ts2.pruned_stage, None, "cycle must survive Step B-2 under conservative gas_floor!");
+        assert!(!ts2.fine_probes.is_empty());
+    }
+
+    #[test]
+    fn two_stage_r3a_step_a_pruning_deep_pool_early_break_concave_gate_and_fine_search() {
+        let state_db = Arc::new(StateDb::new_memory_only(StateDbConfig::default()));
+        let tip_num = 26_695_000u64;
+        let tip_hash = B256::repeat_byte(0x91);
+        let owner = Address::repeat_byte(0x11);
+        let weth_pool = Address::repeat_byte(0xaa);
+        let non_weth_pool = Address::repeat_byte(0xbb);
+
+        let curve_bc = build_bytecode(concave_r3a_test_contract_bytecode()).unwrap();
+        let curve_ch = curve_bc.hash_slow();
+
+        let pre_bal = U256::from(10_000_000_000_000_000_000u128); // 10 WETH
+        let base_fee = 1_000_000_000u64; // 1 gwei => ~55k gas = ~55 uETH gas_floor
+
+        // Helper to seed an address with our parameterized curve bytecode + slots.
+        let mut accounts = vec![(
+            owner,
+            Some(AccountInfo {
+                balance: U256::from(100_000_000_000_000_000_000u128),
+                nonce: 1,
+                code_hash: KECCAK_EMPTY,
+                code: None,
+                account_id: None,
+            }),
+        )];
+        let mut storages: Vec<((Address, U256), U256)> = Vec::new();
+        let mut add_pool = |addr: Address, mode: u64, a: u128, b: u128, d: u128, rev_neg: u64| {
+            accounts.push((
+                addr,
+                Some(AccountInfo {
+                    balance: U256::ZERO,
+                    nonce: 1,
+                    code_hash: curve_ch,
+                    code: Some(curve_bc.clone()),
+                    account_id: None,
+                }),
+            ));
+            storages.push(((addr, U256::ZERO), pre_bal));
+            storages.push(((addr, U256::from(1u64)), U256::from(mode)));
+            storages.push(((addr, U256::from(2u64)), U256::from(a)));
+            storages.push(((addr, U256::from(3u64)), U256::from(b)));
+            storages.push(((addr, U256::from(4u64)), U256::from(d)));
+            storages.push(((addr, U256::from(5u64)), U256::from(rev_neg)));
+        };
+
+        // Pools for Test 1 (Step A: revert, gross<=0, halt) + Test 2 (deep-pool winner)
+        let p_rev = Address::repeat_byte(0x31);
+        let p_zero = Address::repeat_byte(0x32);
+        let p_halt = Address::repeat_byte(0x33);
+        let p_deep = Address::repeat_byte(0x34);
+        // Pools for Test 3 (Step B-1 early-break across 3+ cycles)
+        let p_eb1 = Address::repeat_byte(0x41);
+        let p_eb2 = Address::repeat_byte(0x42);
+        let p_eb3 = Address::repeat_byte(0x43);
+        // Pools for Test 4 (Step B-2: thin WETH, borderline concave WETH, thin non-WETH, rising WETH)
+        let p_thin_weth = Address::repeat_byte(0x51);
+        let p_borderline = Address::repeat_byte(0x52);
+        let p_thin_nonweth = Address::repeat_byte(0x53);
+        let p_rising = Address::repeat_byte(0x54);
+        // Pools for Test 5 (Step B-3 top-K ranking across 5 WETH + 1 non-WETH)
+        let p_tk1 = Address::repeat_byte(0x61);
+        let p_tk2 = Address::repeat_byte(0x62);
+        let p_tk3 = Address::repeat_byte(0x63);
+        let p_tk4 = Address::repeat_byte(0x64);
+        let p_tk5 = Address::repeat_byte(0x65);
+
+        // Mode 0: authentic revert (0xdeadc0de)
+        add_pool(p_rev, 0, 0, 0, 1, 0);
+        // Mode 2: gross(x) <= 0 for all x >= 1 (A=0, B=1, D=1)
+        add_pool(p_zero, 2, 0, 1, 1, 0);
+        // Mode 1: INVALID opcode (Halt)
+        add_pool(p_halt, 1, 0, 0, 1, 0);
+
+        // Deep-pool winner: f(x) = 200_000_000_000 * x - 20_000_000 * x^2 / 1
+        // With x in [10, 600, 2_000, 8_000, 20_000]:
+        //   x=10: f(10) = 2e12 - 2e9 = 1.998e12 wei (~2 uETH << gas_floor ~ 50 uETH!)
+        //   Peak at x* = 2e11 / 4e7 = 5_000! f(5_000) = 500e12 (500 uETH >> gas_floor!)
+        //   Coarse at x=2_000: 320 uETH; at x=8_000: 320 uETH; at x=20_000: -4_000 uETH!
+        add_pool(p_deep, 2, 200_000_000_000, 20_000_000, 1, 0);
+
+        // Early-break pools (3 cycles): f(x) = 200_000_000 * x - 200_000 * x^2
+        //   Peak at x* = 500, zero at x = 1_000.
+        //   Grid: [100, 400, 1_200, 3_000, 6_000, 12_000]
+        //   x=100 (+18e9), x=400 (+48e9), x=1200 (-48e9 <= 0 => EARLY BREAK! 3000/6000/12000 skipped!)
+        add_pool(p_eb1, 2, 200_000_000, 200_000, 1, 0); // negative profit early-break
+        add_pool(p_eb2, 2, 200_000_000, 200_000, 1, 1); // revert early-break
+        add_pool(p_eb3, 2, 200_000_000, 200_000, 1, 0);
+
+        // Hopeless thin WETH: f(x) = 1_000_000 * x - 1_000 * x^2 (peak at x=500, f(500) = 250e6 wei = 0.00025 uETH << 50 uETH gas_floor!)
+        add_pool(p_thin_weth, 2, 1_000_000, 1_000, 1, 0);
+        // Same thin curve for non-WETH profit_token (MUST fail open through Step B-2!)
+        add_pool(p_thin_nonweth, 2, 1_000_000, 1_000, 1, 0);
+
+        // Borderline concave WETH winner:
+        // Gas ~ 55_000 * 1 gwei = ~55 uETH (55e12 wei). Set min_net_profit_wei = 100e12 => gas_floor ~ 155 uETH!
+        // Curve: f(x) = 1_000_000_000 * x - 1_000_000 * x^2
+        //   Peak at x* = 500, f(500) = 250_000_000_000_000 (250 uETH > 155 uETH gas_floor!)
+        //   Coarse grid: [10, 80, 900, 1_200]
+        //     f(10)  =  9.9e12 ( 9.9 uETH < 155 uETH)
+        //     f(80)  = 73.6e12 (73.6 uETH < 155 uETH)
+        //     f(900) = 90.0e12 (90.0 uETH < 155 uETH)  <-- ALL coarse points < gas_floor!
+        //     f(1200)= -240e12 (< 0)
+        //   Concave upper bound at k=2 (x=900) covers peak 250 uETH > 155 uETH -> MUST NOT PRUNE!
+        //   Step B-3 parabolic fine search finds x* ~ 500 -> profit ~ 250 uETH > gas_floor!
+        add_pool(p_borderline, 2, 1_000_000_000, 1_000_000, 1, 0);
+
+        // Rising / unpeaked WETH curve: f(x) = 100_000_000 * x - 1 * x^2
+        // On grid [10, 50, 200]: still rising at x=200 with f(200) = 20e9 << gas_floor,
+        // MUST fail open in Step B-2 (not bracketed!) and run Step B-3!
+        add_pool(p_rising, 2, 100_000_000, 1, 1, 0);
+
+        // Top-K WETH cycles with distinct peaks (500, 400, 300, 200, 180 uETH):
+        add_pool(p_tk1, 2, 2_000_000_000, 2_000_000, 1, 0); // peak 500 uETH at x=500
+        add_pool(p_tk2, 2, 1_600_000_000, 1_600_000, 1, 0); // peak 400 uETH at x=500
+        add_pool(p_tk3, 2, 1_200_000_000, 1_200_000, 1, 0); // peak 300 uETH at x=500
+        add_pool(p_tk4, 2, 800_000_000, 800_000, 1, 0); // peak 200 uETH at x=500
+        add_pool(p_tk5, 2, 720_000_000, 720_000, 1, 0); // peak 180 uETH at x=500
+
+        state_db.seed_verified_block_state(
+            tip_num,
+            tip_hash,
+            accounts,
+            storages,
+            vec![(curve_ch, curve_bc)],
+            &[(tip_num, tip_hash)],
+        );
+        let core = RevmCoreInner::new(state_db, 4).unwrap();
+        let tmpl = make_curve_template();
+        let target_env = WireTargetEnv {
+            number: tip_num + 1,
+            timestamp: 1_798_100_000,
+            gas_limit: 60_000_000,
+            base_fee_per_gas: base_fee,
+            fee_recipient: Address::ZERO,
+            prevrandao: None,
+            excess_blob_gas: 0,
+        };
+
+        let mk_cyc = |id: &str, pool: Address, profit_token: Address, amounts: &[u128], max_in: Option<u128>| {
+            WireMdbxR3aCycleInput {
+                id: Some(id.to_string()),
+                profit_token,
+                executor: pool,
+                owner,
+                pre_balance_slot: Some(U256::ZERO),
+                gas_limit: 400_000,
+                gas_price: Some(base_fee),
+                value: U256::ZERO,
+                max_amount_in: max_in.map(U256::from),
+                state_overrides: vec![],
+                body: WireMdbxR3aCycleBody::InlineTemplate {
+                    patch_offsets16: vec![20],
+                    patch_offsets32: vec![],
+                    template_calldata: tmpl.clone(),
+                    amounts: amounts.iter().copied().map(U256::from).collect(),
+                },
+            }
+        };
+
+        // --- Case A: Dead frame (Step A prunes revert + gross<=0, Halt fails closed) ---
+        let resp_a = core
+            .execute_r3a_sizing_core(&WireMdbxR3aReq {
+                chain_id: 1,
+                parent_hash: tip_hash,
+                target_env: target_env.clone(),
+                blob_base_fee: None,
+                required_code_bundle_ids: vec![],
+                state_overrides: vec![],
+                cycles: vec![
+                    mk_cyc("rev", p_rev, p_rev, &[10, 100, 1_000], None),
+                    mk_cyc("zero", p_zero, p_zero, &[10, 100, 1_000], None),
+                    mk_cyc("halt", p_halt, p_halt, &[10, 100, 1_000], None),
+                ],
+                max_threads: Some(4),
+                deadline_ms_from_now: Some(5_000),
+                two_stage: Some(WireMdbxR3aTwoStageConfig {
+                    enabled: true,
+                    weth_address: p_rev,
+                    min_net_profit_wei: None,
+                    fine_top_k: Some(3),
+                    fine_count: Some(4),
+                }),
+            })
+            .unwrap();
+        assert!(resp_a.ok);
+        // Revert cycle: ok=true, pruned=StageA, 1 trial, preserves exact returnData & "revert"
+        let c_rev = &resp_a.cycles[0];
+        assert!(c_rev.ok);
+        assert_eq!(c_rev.trials.len(), 1);
+        assert_eq!(c_rev.two_stage.as_ref().unwrap().pruned_stage, Some(WireMdbxR3aPrunedStage::StageA));
+        assert_eq!(c_rev.two_stage.as_ref().unwrap().trials_run, Some(1));
+        let rev_ex = c_rev.trials[0].exec.as_ref().unwrap();
+        assert!(!rev_ex.status_ok);
+        assert_eq!(rev_ex.error.as_deref(), Some("revert"));
+        assert_eq!(rev_ex.return_data.as_ref(), &[0xde, 0xad, 0xc0, 0xde]);
+        // Non-positive cycle: ok=true, pruned=StageA, 1 trial
+        let c_zero = &resp_a.cycles[1];
+        assert!(c_zero.ok);
+        assert_eq!(c_zero.trials.len(), 1);
+        assert_eq!(c_zero.two_stage.as_ref().unwrap().pruned_stage, Some(WireMdbxR3aPrunedStage::StageA));
+        // Halt cycle: fails closed (ok=false, pruned_stage=None)
+        let c_halt = &resp_a.cycles[2];
+        assert!(!c_halt.ok);
+        assert_eq!(c_halt.trials.len(), 1);
+        assert_eq!(c_halt.two_stage.as_ref().unwrap().pruned_stage, None);
+
+        // --- Case B: Deep-pool winner passes Step A even when gross(p) << gas_floor, then fine-searches to peak! ---
+        let resp_deep = core
+            .execute_r3a_sizing_core(&WireMdbxR3aReq {
+                chain_id: 1,
+                parent_hash: tip_hash,
+                target_env: target_env.clone(),
+                blob_base_fee: None,
+                required_code_bundle_ids: vec![],
+                state_overrides: vec![],
+                cycles: vec![mk_cyc("deep", p_deep, p_deep, &[10, 600, 2_000, 8_000, 20_000], None)],
+                max_threads: Some(4),
+                deadline_ms_from_now: Some(5_000),
+                two_stage: Some(WireMdbxR3aTwoStageConfig {
+                    enabled: true,
+                    weth_address: p_deep,
+                    min_net_profit_wei: Some(U256::ZERO),
+                    fine_top_k: Some(3),
+                    fine_count: Some(4),
+                }),
+            })
+            .unwrap();
+        assert!(resp_deep.ok);
+        let cd = &resp_deep.cycles[0];
+        assert!(cd.ok);
+        let cd_ts = cd.two_stage.as_ref().unwrap();
+        assert_eq!(cd_ts.pruned_stage, None);
+        // Probe p=10 had gross = 1.998e12 (~2 uETH) << gas_floor (~50 uETH), yet MUST survive Step A!
+        assert_eq!(
+            cd.trials[0].exec.as_ref().unwrap().gross_profit_abs,
+            U256::from(1_998_000_000_000u128)
+        );
+        // Parabolic vertex must land right on true peak x* = 5_000!
+        let xv = cd_ts.x_vertex.expect("x_vertex computed");
+        assert!(
+            xv >= U256::from(4_990u64) && xv <= U256::from(5_010u64),
+            "expected x_vertex ~ 5000, got {xv}"
+        );
+        assert!(!cd_ts.fine_probes.is_empty());
+        // Best gross from Step B-3 (~500 uETH) MUST strictly beat coarse best (320 uETH at x=2000/8000)!
+        let best = cd_ts.best.as_ref().unwrap();
+        assert!(
+            best.best_gross_abs > U256::from(499_000_000_000_000u128),
+            "fine search must find true peak ~500 uETH > 320 uETH coarse best, got {}",
+            best.best_gross_abs
+        );
+
+        // --- Case C: Step B-1 Early-Break across >= 3 surviving cycles ---
+        let resp_eb = core
+            .execute_r3a_sizing_core(&WireMdbxR3aReq {
+                chain_id: 1,
+                parent_hash: tip_hash,
+                target_env: target_env.clone(),
+                blob_base_fee: None,
+                required_code_bundle_ids: vec![],
+                state_overrides: vec![],
+                cycles: vec![
+                    mk_cyc("eb1", p_eb1, p_eb1, &[100, 400, 1_200, 3_000, 6_000, 12_000], None),
+                    mk_cyc("eb2", p_eb2, p_eb2, &[100, 400, 1_200, 3_000, 6_000, 12_000], None),
+                    mk_cyc("eb3", p_eb3, p_eb3, &[100, 400, 1_200, 3_000, 6_000, 12_000], None),
+                ],
+                max_threads: Some(4),
+                deadline_ms_from_now: Some(5_000),
+                two_stage: Some(WireMdbxR3aTwoStageConfig {
+                    enabled: true,
+                    weth_address: weth_pool, // non-WETH -> skip B-2; fine_count=0 -> skip B-3
+                    min_net_profit_wei: None,
+                    fine_top_k: Some(3),
+                    fine_count: Some(0),
+                }),
+            })
+            .unwrap();
+        assert!(resp_eb.ok);
+        for c in &resp_eb.cycles {
+            assert!(c.ok);
+            // Must have stopped after 3 trials (100, 400, 1200) skipping 3000, 6000, 12000!
+            assert_eq!(c.trials.len(), 3, "cycle {:?} must early-break at index 2", c.id);
+            assert_eq!(c.two_stage.as_ref().unwrap().trials_run, Some(3));
+            assert_eq!(c.two_stage.as_ref().unwrap().best.as_ref().unwrap().best_amount, U256::from(400u64));
+        }
+
+        // --- Case D: Step B-2 Concave EV Gate (thin WETH pruned, borderline concave SURVIVES, non-WETH fails open, rising fails open + maxAmountIn clamping) ---
+        // Note: all WETH cycles here use `profit_token = p_*`, so set `weth_address` by using a shared WETH storage override?
+        // Instead, give each test cycle `profit_token = weth_pool`? Wait: our test contract writes slot 0 on SELF (`executor`).
+        // So set `weth_address = p_thin_weth` for thin test, OR even better: use `state_overrides` on `weth_pool` per cycle!
+        // Look: `cyc.state_overrides` supports per-cycle storage overrides on `weth_pool`!
+        let mk_shared_token_cyc = |id: &str, token_addr: Address, a: u128, b: u128, amounts: &[u128], max_in: Option<u128>| {
+            WireMdbxR3aCycleInput {
+                id: Some(id.to_string()),
+                profit_token: token_addr,
+                executor: token_addr,
+                owner,
+                pre_balance_slot: Some(U256::ZERO),
+                gas_limit: 400_000,
+                gas_price: Some(base_fee),
+                value: U256::ZERO,
+                max_amount_in: max_in.map(U256::from),
+                state_overrides: vec![WireMdbxAccountOverride {
+                    address: token_addr,
+                    balance: None,
+                    nonce: None,
+                    inline_code: Some(concave_r3a_test_contract_bytecode()),
+                    code_bundle_id: None,
+                    state_clear: false,
+                    state_diff: vec![
+                        (U256::ZERO, pre_bal),
+                        (U256::from(1u64), U256::from(2u64)),
+                        (U256::from(2u64), U256::from(a)),
+                        (U256::from(3u64), U256::from(b)),
+                        (U256::from(4u64), U256::from(1u64)),
+                        (U256::from(5u64), U256::ZERO),
+                    ],
+                }],
+                body: WireMdbxR3aCycleBody::InlineTemplate {
+                    patch_offsets16: vec![20],
+                    patch_offsets32: vec![],
+                    template_calldata: tmpl.clone(),
+                    amounts: amounts.iter().copied().map(U256::from).collect(),
+                },
+            }
+        };
+
+        let b2_req = WireMdbxR3aReq {
+            chain_id: 1,
+            parent_hash: tip_hash,
+            target_env: target_env.clone(),
+            blob_base_fee: None,
+            required_code_bundle_ids: vec![],
+            state_overrides: vec![],
+            cycles: vec![
+                // 0. Hopeless thin WETH: peak 0.25 uETH << 155 uETH -> MUST prune at StageBEv
+                mk_shared_token_cyc("thin-weth", weth_pool, 1_000_000_000, 1_000_000, &[10, 80, 900, 1_200], None),
+                // 1. Borderline concave WETH: all coarse points < 155 uETH (9.9, 73.6, 90 uETH), true peak 250 uETH > 155 uETH -> MUST survive & find ~250 uETH!
+                mk_shared_token_cyc("borderline-weth", weth_pool, 1_000_000_000_000, 1_000_000_000, &[10, 80, 900, 1_200], None),
+                // 2. Non-WETH thin curve: MUST fail open (never pruned at StageBEv, runs fine search!)
+                mk_shared_token_cyc("thin-nonweth", non_weth_pool, 1_000_000_000, 1_000_000, &[10, 80, 900, 1_200], None),
+                // 3. Rising WETH curve with max_amount_in = 350: MUST fail open in B-2 and clamp fine probes <= 350!
+                mk_shared_token_cyc("rising-weth", weth_pool, 100_000_000, 1, &[10, 50, 200], Some(350)),
+            ],
+            max_threads: Some(4),
+            deadline_ms_from_now: Some(5_000),
+            two_stage: Some(WireMdbxR3aTwoStageConfig {
+                enabled: true,
+                weth_address: weth_pool,
+                min_net_profit_wei: Some(U256::from(100_000_000_000_000u128)), // +100 uETH => gas_floor ~ 155 uETH
+                fine_top_k: Some(3),
+                fine_count: Some(4),
+            }),
+        };
+        let resp_b2 = core.execute_r3a_sizing_core(&b2_req).unwrap();
+        assert!(resp_b2.ok);
+        // 0: thin WETH pruned at StageBEv with 0 fine probes
+        let ts0 = resp_b2.cycles[0].two_stage.as_ref().unwrap();
+        assert_eq!(ts0.pruned_stage, Some(WireMdbxR3aPrunedStage::StageBEv));
+        assert!(ts0.fine_probes.is_empty());
+        // 1: borderline concave WETH SURVIVES Step B-2 and finds peak ~250 uETH > 155 uETH!
+        let ts1 = resp_b2.cycles[1].two_stage.as_ref().unwrap();
+        assert_eq!(ts1.pruned_stage, None);
+        assert!(!ts1.fine_probes.is_empty());
+        assert!(
+            ts1.best.as_ref().unwrap().best_gross_abs > U256::from(240_000_000_000_000u128),
+            "borderline concave winner must reach ~250 uETH in B-3, got {}",
+            ts1.best.as_ref().unwrap().best_gross_abs
+        );
+        // 2: non-WETH thin curve fails open through Step B-2 AND enters Step B-3!
+        let ts2 = resp_b2.cycles[2].two_stage.as_ref().unwrap();
+        assert_eq!(ts2.pruned_stage, None);
+        assert!(!ts2.fine_probes.is_empty());
+        // 3: rising WETH curve fails open through Step B-2 AND respects max_amount_in = 350!
+        let ts3 = resp_b2.cycles[3].two_stage.as_ref().unwrap();
+        assert_eq!(ts3.pruned_stage, None);
+        assert!(!ts3.fine_probes.is_empty());
+        assert!(
+            ts3.fine_probes.iter().all(|&p| p <= U256::from(350u64)),
+            "all fine probes must respect max_amount_in=350, got {:?}",
+            ts3.fine_probes
+        );
+
+        // --- Case E: Step B-3 Top-K ranking (5 WETH + 1 non-WETH with fine_top_k = 2) + Binary/JSON parity ---
+        let topk_req = WireMdbxR3aReq {
+            chain_id: 1,
+            parent_hash: tip_hash,
+            target_env: target_env.clone(),
+            blob_base_fee: None,
+            required_code_bundle_ids: vec![],
+            state_overrides: vec![],
+            cycles: vec![
+                mk_shared_token_cyc("w-low", weth_pool, 720_000_000_000, 720_000_000, &[10, 200, 800, 1_100], None),
+                mk_shared_token_cyc("w-best", weth_pool, 2_000_000_000_000, 2_000_000_000, &[10, 200, 800, 1_100], None),
+                mk_shared_token_cyc("w-mid", weth_pool, 1_200_000_000_000, 1_200_000_000, &[10, 200, 800, 1_100], None),
+                mk_shared_token_cyc("w-2nd", weth_pool, 1_600_000_000_000, 1_600_000_000, &[10, 200, 800, 1_100], None),
+                mk_shared_token_cyc("w-4th", weth_pool, 800_000_000_000, 800_000_000, &[10, 200, 800, 1_100], None),
+                mk_shared_token_cyc("non-weth", non_weth_pool, 1_000_000_000, 1_000_000, &[10, 200, 800, 1_100], None),
+            ],
+            max_threads: Some(4),
+            deadline_ms_from_now: Some(5_000),
+            two_stage: Some(WireMdbxR3aTwoStageConfig {
+                enabled: true,
+                weth_address: weth_pool,
+                min_net_profit_wei: None,
+                fine_top_k: Some(2),
+                fine_count: Some(4),
+            }),
+        };
+        let topk_bin_bytes = core
+            .execute_r3a_sizing_bin(&wire_codec::encode_mdbx_r3a_req(&topk_req))
+            .unwrap();
+        let topk_resp = wire_codec::decode_mdbx_r3a_resp(&topk_bin_bytes).unwrap();
+        assert!(topk_resp.ok);
+        // Only w-best (#1) and w-2nd (#3) + non-weth (#5) enter Step B-3; #0, #2, #4 are StageBTopk!
+        assert_eq!(topk_resp.cycles[0].two_stage.as_ref().unwrap().pruned_stage, Some(WireMdbxR3aPrunedStage::StageBTopk));
+        assert!(topk_resp.cycles[0].two_stage.as_ref().unwrap().fine_probes.is_empty());
+        assert_eq!(topk_resp.cycles[1].two_stage.as_ref().unwrap().pruned_stage, None);
+        assert!(!topk_resp.cycles[1].two_stage.as_ref().unwrap().fine_probes.is_empty());
+        assert_eq!(topk_resp.cycles[2].two_stage.as_ref().unwrap().pruned_stage, Some(WireMdbxR3aPrunedStage::StageBTopk));
+        assert_eq!(topk_resp.cycles[3].two_stage.as_ref().unwrap().pruned_stage, None);
+        assert!(!topk_resp.cycles[3].two_stage.as_ref().unwrap().fine_probes.is_empty());
+        assert_eq!(topk_resp.cycles[4].two_stage.as_ref().unwrap().pruned_stage, Some(WireMdbxR3aPrunedStage::StageBTopk));
+        // Non-WETH NEVER dropped by WETH top-K!
+        assert_eq!(topk_resp.cycles[5].two_stage.as_ref().unwrap().pruned_stage, None);
+        assert!(!topk_resp.cycles[5].two_stage.as_ref().unwrap().fine_probes.is_empty());
+
+        // Verify JSON (`execute_r3a_sizing`) vs Binary (`execute_r3a_sizing_bin`) parity on two-stage!
+        let topk_json = core
+            .execute_r3a_sizing(&R3aSizingRequest {
+                chain_id: 1,
+                parent_hash: format!("{tip_hash:#x}"),
+                target_env: TargetBlockEnvInput {
+                    number: target_env.number,
+                    timestamp: target_env.timestamp,
+                    gas_limit: target_env.gas_limit,
+                    base_fee_per_gas: target_env.base_fee_per_gas,
+                    fee_recipient: format!("{:#x}", target_env.fee_recipient),
+                    prevrandao: None,
+                    excess_blob_gas: 0,
+                    blob_base_fee: None,
+                },
+                required_code_bundle_ids: vec![],
+                state_overrides: vec![],
+                cycles: topk_req
+                    .cycles
+                    .iter()
+                    .map(|c| {
+                        let WireMdbxR3aCycleBody::InlineTemplate {
+                            ref patch_offsets16,
+                            ref template_calldata,
+                            ref amounts,
+                            ..
+                        } = c.body
+                        else {
+                            unreachable!()
+                        };
+                        R3aCycleSizingInput {
+                            id: c.id.clone().unwrap_or_default(),
+                            profit_token: format!("{:#x}", c.profit_token),
+                            executor: format!("{:#x}", c.executor),
+                            owner: format!("{:#x}", c.owner),
+                            template_calldata_hex: Some(format!("0x{}", hex::encode(template_calldata))),
+                            patch_offsets16: patch_offsets16.iter().map(|&o| o as usize).collect(),
+                            patch_offsets32: vec![],
+                            amounts_hex: amounts.iter().map(|a| format!("{a:#x}")).collect(),
+                            max_amount_in: c.max_amount_in.map(|m| format!("{m:#x}")),
+                            calls: vec![],
+                            pre_balance_slot: c.pre_balance_slot.map(|s| format!("{s:#x}")),
+                            gas_limit: c.gas_limit,
+                            gas_price: c.gas_price,
+                            value: None,
+                            state_overrides: c
+                                .state_overrides
+                                .iter()
+                                .map(|ov| AccountOverrideInput {
+                                    address: format!("{:#x}", ov.address),
+                                    balance: None,
+                                    nonce: None,
+                                    code: ov.inline_code.as_ref().map(|b| format!("0x{}", hex::encode(b))),
+                                    code_bundle_id: None,
+                                    state_clear: None,
+                                    state_diff: ov
+                                        .state_diff
+                                        .iter()
+                                        .map(|(k, v)| (format!("{k:#x}"), format!("{v:#x}")))
+                                        .collect(),
+                                })
+                                .collect(),
+                        }
+                    })
+                    .collect(),
+                max_threads: Some(4),
+                deadline_ms_from_now: Some(5_000),
+                two_stage: Some(R3aTwoStageConfigInput {
+                    enabled: true,
+                    weth_address: format!("{weth_pool:#x}"),
+                    min_net_profit_wei: None,
+                    fine_top_k: Some(2),
+                    fine_count: Some(4),
+                }),
+            })
+            .unwrap();
+        assert!(topk_json.ok);
+        assert_eq!(topk_json.cycles.len(), topk_resp.cycles.len());
+        for (cj, cb) in topk_json.cycles.iter().zip(topk_resp.cycles.iter()) {
+            let ts = cb.two_stage.as_ref().unwrap();
+            assert_eq!(cj.id, cb.id.clone().unwrap());
+            assert_eq!(cj.ok, cb.ok);
+            assert_eq!(cj.pruned_stage.as_deref(), ts.pruned_stage.map(|p| p.as_str()));
+            assert_eq!(cj.trials_run, ts.trials_run);
+            assert_eq!(cj.x_vertex, ts.x_vertex.map(|v| format!("{v:#x}")));
+            let bin_probes: Option<Vec<String>> = (!ts.fine_probes.is_empty())
+                .then(|| ts.fine_probes.iter().map(|a| format!("{a:#x}")).collect());
+            assert_eq!(cj.fine_probes, bin_probes);
+            let best = ts.best.as_ref().unwrap();
+            assert_eq!(cj.best_amount_hex.as_deref(), Some(format!("{:#x}", best.best_amount).as_str()));
+            assert_eq!(cj.best_gas_used, Some(best.best_gas_used));
+            assert_eq!(
+                cj.best_gross_profit.as_deref(),
+                Some(format_signed_profit_parts(best.best_gross_negative, best.best_gross_abs).as_str())
+            );
+        }
+
+        // --- Case F: `two_stage.enabled = false` behaves 100% identically to legacy 1-stage ---
+        let mut legacy_req = topk_req;
+        legacy_req.cycles.truncate(1);
+        legacy_req.two_stage = Some(WireMdbxR3aTwoStageConfig {
+            enabled: false,
+            weth_address: weth_pool,
+            min_net_profit_wei: None,
+            fine_top_k: Some(2),
+            fine_count: Some(4),
+        });
+        let legacy_resp = core.execute_r3a_sizing_core(&legacy_req).unwrap();
+        assert!(legacy_resp.ok);
+        assert_eq!(legacy_resp.cycles[0].two_stage, None);
+        assert_eq!(legacy_resp.cycles[0].trials.len(), 4);
+
+        // Keep helper pools referenced to avoid unused warnings
+        let _ = (p_thin_weth, p_borderline, p_thin_nonweth, p_rising, p_tk1, p_tk2, p_tk3, p_tk4, p_tk5);
     }
 }

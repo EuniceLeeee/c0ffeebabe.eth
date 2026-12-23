@@ -1816,6 +1816,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     ...(options.collector ? { collector: options.collector } : {}),
     routeCompiler: compiler,
     openSolverSearchSession: core.openSolverSearchSession,
+    ...(options.runtime.simRejects ? { simRejectCache: options.runtime.simRejects } : {}),
     ...core.backrun,
     ...(options.bribeBps !== undefined ? { bribeBps: options.bribeBps } : {}),
     ...(options.minNetProfitWei !== undefined ? { minNetProfitWei: options.minNetProfitWei } : {}),
