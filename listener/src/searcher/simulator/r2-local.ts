@@ -23,6 +23,10 @@ import {
 } from "./solver-batch-probe.js";
 import type { StartupPrefixExecutionResult } from "./eth-simulate-v1.js";
 import {
+  getConfiguredRustRevmStateBridge,
+  type RustRevmStateBridge,
+} from "./rust-revm-state-bridge.js";
+import {
   type BinaryProbeTemplateDef,
   type BinaryR3aTemplateDef,
   decodeApplyBaseBlockRespBin,
@@ -43,10 +47,17 @@ const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 
 export type StateStreamR2LocalMode = "off" | "shadow" | "on";
 export type StateStreamR3aLocalMode = "off" | "shadow" | "on";
-export type HotEngineMode = "legacy" | "phase1-bin";
+export type HotEngineMode = "legacy" | "phase1-bin" | "mdbx";
 
 const VALID_MODES = new Set<StateStreamR2LocalMode>(["off", "shadow", "on"]);
-const VALID_HOT_ENGINE_MODES = new Set<string>(["legacy", "phase1-bin", "binary"]);
+const VALID_HOT_ENGINE_MODES = new Set<string>([
+  "legacy",
+  "phase1-bin",
+  "binary",
+  "mdbx",
+  "phase2-mdbx",
+  "phase2",
+]);
 const MAX_LOCAL_PROBE_TEMPLATES = 16_384;
 const MAX_LOCAL_R3A_TEMPLATES = 4_096;
 const SESSION_ID_R2 = 1;
@@ -129,10 +140,12 @@ export function parseHotEngineMode(
   const norm = raw.trim().toLowerCase();
   if (!VALID_HOT_ENGINE_MODES.has(norm)) {
     throw new Error(
-      `invalid SEARCHER_HOT_ENGINE_MODE=${JSON.stringify(raw)} (expected legacy or phase1-bin)`,
+      `invalid SEARCHER_HOT_ENGINE_MODE=${JSON.stringify(raw)} (expected legacy, phase1-bin, or mdbx)`,
     );
   }
-  return norm === "legacy" ? "legacy" : "phase1-bin";
+  if (norm === "legacy") return "legacy";
+  if (norm === "mdbx" || norm === "phase2-mdbx" || norm === "phase2") return "mdbx";
+  return "phase1-bin";
 }
 
 /** EIP-7702 delegation designator is exactly 23 bytes (`0xef0100` + 20-byte target). */
@@ -433,6 +446,8 @@ export interface StateStreamLocalR2RunnerOptions {
   readonly hardWatchdogOverflowMs?: number;
   /** Optional custom in-process REVM engine constructor (for deterministic unit/Anvil tests). */
   readonly inprocEngineCtor?: NativeInProcessRevmEngineCtor;
+  /** Optional Phase 2 read-only Reth MDBX state bridge (gated by SEARCHER_HOT_ENGINE_MODE / SEARCHER_MDBX_STATE_DB). */
+  readonly mdbxBridge?: RustRevmStateBridge | null;
   readonly onLog?: (msg: string) => void;
 }
 
@@ -915,6 +930,8 @@ export class StateStreamLocalR2Runner {
   private readonly inprocCtor: NativeInProcessRevmEngineCtor | null;
   private readonly useInProcess: boolean;
   private inprocEngine: NativeInProcessRevmEngine | null = null;
+  private readonly mdbxBridge: RustRevmStateBridge | null;
+  private readonly sentMdbxCodeBundleIds = new Set<string>();
   private readonly frameDiffTracker = new StreamFrameDiffTracker();
   private readonly sessionLeaseCounts = new Map<number, number>();
   private readonly sessionGenerations = new Map<number, number>();
@@ -1112,6 +1129,16 @@ export class StateStreamLocalR2Runner {
     this.maxHotAccounts = Math.max(16, options.maxHotAccounts ?? defaultHotAccounts);
     this.maxHotSlots = Math.max(32, options.maxHotSlots ?? defaultHotSlots);
     this.onLog = options.onLog;
+    this.mdbxBridge =
+      this.hotEngineMode === "legacy"
+        ? null
+        : options.mdbxBridge !== undefined
+          ? options.mdbxBridge
+          : options.inprocEngineCtor !== undefined
+            ? null
+            : options.hotEngineMode !== undefined && options.hotEngineMode !== "mdbx"
+              ? null
+              : getConfiguredRustRevmStateBridge();
     if (this.useInProcess) {
       this.epoch = randomUUID();
     }
@@ -1178,7 +1205,7 @@ export class StateStreamLocalR2Runner {
     binaryMethod: keyof NativeInProcessRevmEngine,
     legacyMethods: readonly (keyof NativeInProcessRevmEngine)[] = [],
   ): boolean {
-    if (this.hotEngineMode !== "phase1-bin") return false;
+    if (this.hotEngineMode === "legacy") return false;
     if (typeof engine.supportsBinaryWire !== "function" || !engine.supportsBinaryWire()) {
       return false;
     }
@@ -1524,6 +1551,23 @@ export class StateStreamLocalR2Runner {
     };
   }
 
+  private ensureMdbxCodeBundles(ids: readonly string[]): void {
+    const native = this.mdbxBridge?.nativeEngine;
+    if (!native) return;
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i]!;
+      if (this.sentMdbxCodeBundleIds.has(id)) continue;
+      const code = this.codeBundleById.get(id);
+      if (!code) continue;
+      try {
+        native.registerCodeBundle(id, code);
+        this.sentMdbxCodeBundleIds.add(id);
+      } catch {
+        // fail closed on bridge bundle registration error
+      }
+    }
+  }
+
   registerCodeBundle(codeHex: string): string {
     const cachedId = this.codeBundleIdByRawRef.get(codeHex);
     if (cachedId !== undefined) {
@@ -1531,6 +1575,17 @@ export class StateStreamLocalR2Runner {
         const norm = this.codeBundleById.get(cachedId)!;
         this.inprocEngine.registerCodeBundle(cachedId, norm);
         this.sentCodeBundleIds.add(cachedId);
+      }
+      if (this.mdbxBridge?.nativeEngine && !this.sentMdbxCodeBundleIds.has(cachedId)) {
+        const norm = this.codeBundleById.get(cachedId);
+        if (norm) {
+          try {
+            this.mdbxBridge.nativeEngine.registerCodeBundle(cachedId, norm);
+            this.sentMdbxCodeBundleIds.add(cachedId);
+          } catch {
+            // fail closed
+          }
+        }
       }
       return cachedId;
     }
@@ -1542,6 +1597,14 @@ export class StateStreamLocalR2Runner {
       if (this.inprocEngine) {
         this.inprocEngine.registerCodeBundle(id, normalized);
         this.sentCodeBundleIds.add(id);
+      }
+      if (this.mdbxBridge?.nativeEngine) {
+        try {
+          this.mdbxBridge.nativeEngine.registerCodeBundle(id, normalized);
+          this.sentMdbxCodeBundleIds.add(id);
+        } catch {
+          // fail closed
+        }
       }
     }
     if (this.codeBundleIdByRawRef.size < 64) {
@@ -2751,6 +2814,49 @@ export class StateStreamLocalR2Runner {
       : input.envelopes.map(materializeFullEnvelope);
     const remainMs =
       input.deadlineAtMs !== undefined ? Math.max(1, Math.trunc(input.deadlineAtMs - Date.now())) : undefined;
+    const raceOptsOuter = {
+      ...(input.signal ? { signal: input.signal } : {}),
+      ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
+    };
+    // Phase 2 MDBX miss-free R2 fast path (fails closed on stale tip, state masking, or concurrent commit).
+    if (this.mdbxBridge?.available) {
+      this.ensureMdbxCodeBundles(input.requiredCodeBundleIds);
+      const mdbxRes = await raceWithAbortAndDeadline(
+        this.mdbxBridge.tryExecuteR2Envelopes({
+          chainId: this.chainId,
+          ...(input.allowSetBlock !== false ? { parentNumber: input.header.number } : {}),
+          parentHash,
+          targetEnv: {
+            ...input.targetEnv,
+            feeRecipient: input.targetEnv.feeRecipient.toLowerCase(),
+          },
+          requiredCodeBundleIds: [...input.requiredCodeBundleIds],
+          ...(inprocSharedOverrides && inprocSharedOverrides.length > 0
+            ? { sharedStateOverrides: inprocSharedOverrides }
+            : {}),
+          envelopes: effectiveEnvelopes,
+          maxThreads: this.maxThreads,
+          ...(remainMs !== undefined ? { deadlineMsFromNow: remainMs } : {}),
+        }),
+        raceOptsOuter,
+      );
+      if (mdbxRes.kind === "executed") {
+        if (!skipWitness) {
+          for (let i = 0; i < mdbxRes.outcomes.length; i++) {
+            if (mdbxRes.outcomes[i]!.ok) this.localHitEnvelopes++;
+            else this.localMissEnvelopes++;
+          }
+        }
+        return {
+          kind: "executed",
+          staleParent: false,
+          learnedPatchesApplied: 0,
+          learnerEnqueued: 0,
+          execMs: mdbxRes.execMs,
+          outcomes: mdbxRes.outcomes as LocalR2EnvelopeOutcome[],
+        };
+      }
+    }
     try {
       let stream: InProcStreamResponse | DaemonRawEnvelope["stream"] | undefined;
       if (this.useInProcess) {
@@ -3110,6 +3216,40 @@ export class StateStreamLocalR2Runner {
 
     const remainMs =
       input.deadlineAtMs !== undefined ? Math.max(1, Math.trunc(input.deadlineAtMs - Date.now())) : undefined;
+    const raceOptsR3a = {
+      ...(input.signal ? { signal: input.signal } : {}),
+      ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
+    };
+    // Phase 2 MDBX miss-free R3a fast path (eliminates r3aFb=1; fails closed on stale tip or concurrent commit).
+    if (this.mdbxBridge?.available) {
+      this.ensureMdbxCodeBundles(requiredIds);
+      const mdbxR3a = await raceWithAbortAndDeadline(
+        this.mdbxBridge.tryExecuteR3aBatch({
+          chainId: this.chainId,
+          ...(input.allowSetBlock !== false ? { parentNumber: input.header.number } : {}),
+          parentHash,
+          targetEnv: {
+            ...input.targetEnv,
+            feeRecipient: input.targetEnv.feeRecipient.toLowerCase(),
+          },
+          requiredCodeBundleIds: [...requiredIds],
+          stateOverrides: mergedStateOverrides,
+          cycles: input.cycles as unknown as readonly Record<string, unknown>[],
+          maxThreads: this.maxThreads,
+          ...(remainMs !== undefined ? { deadlineMsFromNow: remainMs } : {}),
+        }),
+        raceOptsR3a,
+      );
+      if (mdbxR3a.kind === "executed") {
+        const allCyclesOk = mdbxR3a.cycles.every((c) => c.ok);
+        return {
+          kind: "executed",
+          ok: allCyclesOk,
+          execMs: mdbxR3a.execMs,
+          cycles: mdbxR3a.cycles as unknown as LocalR3aCycleOutcome[],
+        };
+      }
+    }
     try {
       const engine = this.ensureInProcEngine();
       const targetEnvNorm: LocalR2TargetEnv = {

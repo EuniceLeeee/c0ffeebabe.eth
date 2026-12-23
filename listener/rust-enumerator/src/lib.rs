@@ -21,11 +21,14 @@ pub mod flight_recorder;
 mod inproc_revm;
 mod joint_dfs;
 mod keccak;
+pub mod revm_core;
+pub mod state_db;
 pub mod wire_codec;
 
 pub use fast_sign::{AccessListItemInput, FastSignEip1559Input, FastSignEip1559Output};
 pub use flight_recorder::{FlightRecorderStats, NativeFlightRecorder};
 pub use inproc_revm::InProcessRevmEngine;
+pub use revm_core::MdbxRevmEngine;
 
 const NONE: u32 = u32::MAX;
 const CHUNK: usize = 65_536;

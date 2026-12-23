@@ -30,6 +30,12 @@ import { isRpcThrottleError, isRpcQuotaExhaustedError } from "../rpc-throttle-gu
 import type { ResolvedPlan } from "../solver/solver.js";
 import type { CanonicalSource } from "../venues/adapter-request-program.js";
 import type { SimulationResult } from "./botvm-simulator.js";
+import {
+  getConfiguredRustRevmStateBridge,
+  type MdbxAccountOverride,
+  type MdbxDirtyEdgeProbeInput,
+  type RustRevmStateBridge,
+} from "./rust-revm-state-bridge.js";
 import { RevmStrictError, validateInputFundingOverrides, type InputFundingOverrides } from "../revm-sim-client.js";
 import type { RevertCallFrame, RevertTraceEvidence } from "./revert-hop.js";
 import { HOP_DIAGNOSTIC_SLOT, supportsHopDiagnostics } from "./direct-revert-hop.js";
@@ -1040,6 +1046,7 @@ export class EthSimulateV1Simulator {
   >();
   private readonly forbiddenRecorders: ReadonlySet<string>;
   private localR2Runner: StateStreamLocalR2Runner | undefined;
+  private mdbxBridge: RustRevmStateBridge | null | undefined;
   readonly #compiledPlanCache = new WeakMap<
     ResolvedPlan,
     { readonly scriptBytes: Uint8Array; readonly scriptHex: string; readonly calldata: string }
@@ -1237,10 +1244,12 @@ export class EthSimulateV1Simulator {
       readonly staticLowering?: boolean;
       readonly v4DynamicOpcodes?: boolean;
       readonly localR2Runner?: StateStreamLocalR2Runner;
+      readonly mdbxBridge?: RustRevmStateBridge | null;
     },
   ) {
     validateCaller(executor, owner);
     this.localR2Runner = options?.localR2Runner;
+    this.mdbxBridge = options?.mdbxBridge;
     this.forbiddenRecorders = new Set([owner, executor, OBSERVER, OBSERVER_SENDER].map(a => a.toLowerCase()));
     this.executorRuntimeCode = validateExecutorRuntimeCode(executorRuntimeCode);
     this.chainExecutorRuntimeCode = validateExecutorRuntimeCode(chainExecutorRuntimeCode);
@@ -4427,6 +4436,208 @@ export class EthSimulateV1Simulator {
         }
       | undefined;
     let waveIdx = 0;
+
+    // Phase 2 Fast Path (8-Core Parallel Read-Only Reth MDBX Dirty-Edge Pricing):
+    // Gated by SEARCHER_HOT_ENGINE_MODE=mdbx or SEARCHER_MDBX_STATE_DB=1 (or explicit options.mdbxBridge).
+    // Fails closed immediately to existing localR2Runner / eth_simulateV1 RPC on stale tip, state masking, or concurrent commit.
+    const activeMdbxBridge =
+      this.mdbxBridge !== undefined ? this.mdbxBridge : getConfiguredRustRevmStateBridge();
+    if (
+      prefixLen === 0 &&
+      activeMdbxBridge?.available &&
+      templateSaved &&
+      batchQueue.length > 0 &&
+      !branchControl.signal.aborted &&
+      (branchControl.deadlineAtMs === undefined || Date.now() < branchControl.deadlineAtMs)
+    ) {
+      const mdbxOwnerBundleId = activeMdbxBridge.registerCodeBundle(ownerProbeCode);
+      const mdbxRecorderBundleId = activeMdbxBridge.registerCodeBundle(recorderCode);
+      const mdbxBotvmBundleId = this.executorRuntimeCode
+        ? activeMdbxBridge.registerCodeBundle(this.executorRuntimeCode.code)
+        : null;
+      if (mdbxOwnerBundleId && mdbxRecorderBundleId) {
+        const rawBlock = templateSaved.simulateParams[0].blockStateCalls[0];
+        const callGasPrice = Number(BigInt(rawBlock.blockOverrides.baseFeePerGas));
+        const localKey = this.localStartupDiagKey;
+        const allRecordersLower = batchQueue.map((idx) => prepared.get(idx)!.compiled.recorder.toLowerCase());
+        const validatedExtra = validateSanitizedStateDiffOverrides(
+          context.extraStateDiffOverrides,
+          [this.owner, this.executor, OBSERVER, OBSERVER_SENDER, ...allRecordersLower],
+        );
+        const sharedOvs: MdbxAccountOverride[] = [
+          {
+            address: this.owner,
+            balance: hex(OWNER_GAS_BALANCE),
+            codeBundleId: mdbxOwnerBundleId,
+          },
+          {
+            address: this.executor,
+            balance: "0x0",
+            ...(mdbxBotvmBundleId ? { codeBundleId: mdbxBotvmBundleId } : {}),
+            stateDiff: [[HOP_DIAGNOSTIC_SLOT, localKey]],
+          },
+        ];
+        if (validatedExtra) {
+          for (const entry of toLocalStateDiffAccountOverrides(validatedExtra)) {
+            sharedOvs.push({
+              address: entry.address,
+              stateDiff: entry.stateDiff as Array<[string, string]>,
+            });
+          }
+        }
+        const mdbxEdges: MdbxDirtyEdgeProbeInput[] = batchQueue.map((idx) => {
+          const item = prepared.get(idx)!;
+          return {
+            id: `p${idx}`,
+            from: this.owner,
+            to: this.owner,
+            data:
+              this.#singleProbeCalldataByItem.get(item) ??
+              encodeStartupBatchCalldata([item], STARTUP_BATCH_ITEM_GAS_CAP),
+            value: "0x0",
+            gasLimit: Number(startupPerCallGas),
+            gasPrice: callGasPrice,
+            recorder: item.compiled.recorder.toLowerCase(),
+          };
+        });
+        const remainMs =
+          branchControl.deadlineAtMs !== undefined
+            ? Math.trunc(branchControl.deadlineAtMs - Date.now())
+            : undefined;
+        if (branchControl.signal.aborted) {
+          throw new StateCallAbortedError("mdbx dirty-edge pricing aborted", "signal");
+        }
+        if (remainMs !== undefined && remainMs <= 0) {
+          throw new StateCallAbortedError("mdbx dirty-edge pricing deadline exceeded", "deadline");
+        }
+        const mdbxPromise = activeMdbxBridge.tryPriceDirtyEdgesParallel({
+          chainId: 1,
+          parentNumber: context.header.number,
+          parentHash: context.header.hash,
+          targetEnv: {
+            number: Number(BigInt(rawBlock.blockOverrides.number)),
+            timestamp: Number(BigInt(rawBlock.blockOverrides.time)),
+            gasLimit: Number(BigInt(rawBlock.blockOverrides.gasLimit)),
+            baseFeePerGas: callGasPrice,
+            feeRecipient: (normalizedBatchFeeRecipient ?? ZERO_ADDRESS).toLowerCase(),
+            excessBlobGas: 0,
+          },
+          requiredCodeBundleIds: [
+            mdbxOwnerBundleId,
+            mdbxRecorderBundleId,
+            ...(mdbxBotvmBundleId ? [mdbxBotvmBundleId] : []),
+          ],
+          sharedStateOverrides: sharedOvs,
+          defaultRecorderCodeBundleId: mdbxRecorderBundleId,
+          edges: mdbxEdges,
+          maxThreads: 8,
+          ...(remainMs !== undefined ? { deadlineMsFromNow: Math.max(1, remainMs) } : {}),
+        });
+        mdbxPromise.catch(() => {});
+        const mdbxBatch = await new Promise<Awaited<typeof mdbxPromise>>((resolvePromise, rejectPromise) => {
+          let settled = false;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const cleanup = () => {
+            if (timer !== undefined) {
+              clearTimeout(timer);
+              timer = undefined;
+            }
+            branchControl.signal.removeEventListener("abort", onAbort);
+          };
+          const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            rejectPromise(new StateCallAbortedError("mdbx dirty-edge pricing aborted", "signal"));
+          };
+          if (branchControl.signal.aborted) {
+            onAbort();
+            return;
+          }
+          branchControl.signal.addEventListener("abort", onAbort, { once: true });
+          if (remainMs !== undefined) {
+            timer = setTimeout(() => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              rejectPromise(new StateCallAbortedError("mdbx dirty-edge pricing deadline exceeded", "deadline"));
+            }, Math.max(1, remainMs));
+          }
+          mdbxPromise.then(
+            (val) => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              resolvePromise(val);
+            },
+            (err) => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              rejectPromise(err);
+            },
+          );
+        });
+        if (branchControl.signal.aborted) {
+          throw new StateCallAbortedError("mdbx dirty-edge pricing aborted", "signal");
+        }
+        if (branchControl.deadlineAtMs !== undefined && Date.now() >= branchControl.deadlineAtMs) {
+          throw new StateCallAbortedError("mdbx dirty-edge pricing deadline exceeded", "deadline");
+        }
+        metricLocalExecMs += mdbxBatch.kind === "executed" ? mdbxBatch.execMs : 0;
+        if (mdbxBatch.kind === "executed" && mdbxBatch.results.length === batchQueue.length) {
+          const candidateIndices = batchQueue.splice(0, batchQueue.length);
+          const targetBlockNum = templateSaved.source.number + 1;
+          for (let i = 0; i < candidateIndices.length; i++) {
+            const idx = candidateIndices[i]!;
+            const item = prepared.get(idx)!;
+            const out = mdbxBatch.results[i]!;
+            if (!out.ok || out.status !== "0x1") {
+              metricLocalFallbackEnvelopes++;
+              batchQueue.push(idx);
+              continue;
+            }
+            let decoded: ReturnType<typeof decodeStartupBatchReturnData>;
+            try {
+              decoded = decodeStartupBatchReturnData(
+                out.returnData,
+                [item],
+                localKey,
+                STARTUP_BATCH_ITEM_GAS_CAP,
+              );
+            } catch {
+              metricLocalFallbackEnvelopes++;
+              batchQueue.push(idx);
+              continue;
+            }
+            if (decoded.length !== 1) {
+              metricLocalFallbackEnvelopes++;
+              standaloneIndices.push(idx);
+              continue;
+            }
+            const itemOut = decoded[0]!;
+            if (itemOut.nearGasCap) {
+              standaloneIndices.push(idx);
+              continue;
+            }
+            metricLocalHitEnvelopes++;
+            recordItem(
+              idx,
+              Object.freeze({
+                kind: itemOut.ok ? ("success" as const) : ("revert" as const),
+                returnData: itemOut.returnData,
+                gasUsed: itemOut.gasUsed,
+                targetBlock: targetBlockNum,
+                scriptHash: this.#scriptHashFor(item.compiled.scriptBytes),
+                inputFundingMode: "native-prefix" as const,
+                receipts: itemOut.receipts,
+                ...(itemOut.ok || !itemOut.failure ? {} : { failure: itemOut.failure }),
+              }),
+            );
+          }
+        }
+      }
+    }
 
     // Fast Path (In-Process Local R2 `"on"` mode):
     // Execute 1 isolated 1-probe `LocalR2Envelope` per dirty edge in parallel across 3 Rust threads

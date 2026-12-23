@@ -757,10 +757,35 @@ export function parseRpcFileEndpoints(rpcDoc) {
     assert(typeof rawHotEngineMode === 'string', 'invalid SEARCHER_HOT_ENGINE_MODE in rpcFile');
     const normMode = rawHotEngineMode.trim().toLowerCase();
     assert(
-      normMode === 'legacy' || normMode === 'phase1-bin',
-      'invalid SEARCHER_HOT_ENGINE_MODE in rpcFile (expected legacy or phase1-bin)',
+      normMode === 'legacy' || normMode === 'phase1-bin' || normMode === 'mdbx',
+      'invalid SEARCHER_HOT_ENGINE_MODE in rpcFile (expected legacy, phase1-bin, or mdbx)',
     );
     hotEngineMode = normMode;
+  }
+  const rawMdbxStateDb = rpcDoc.SEARCHER_MDBX_STATE_DB;
+  let mdbxStateDb;
+  if (rawMdbxStateDb !== undefined && rawMdbxStateDb !== null && rawMdbxStateDb !== '') {
+    assert(typeof rawMdbxStateDb === 'string', 'invalid SEARCHER_MDBX_STATE_DB in rpcFile');
+    const trimmed = rawMdbxStateDb.trim();
+    const normFlag = trimmed.toLowerCase();
+    assert(
+      normFlag === '0' ||
+        normFlag === '1' ||
+        normFlag === 'off' ||
+        normFlag === 'on' ||
+        /^\/\S+$/.test(trimmed),
+      'invalid SEARCHER_MDBX_STATE_DB in rpcFile (expected 0, 1, off, on, or absolute path)',
+    );
+    mdbxStateDb = normFlag === 'off' ? '0' : normFlag === 'on' ? '1' : trimmed;
+  }
+  const rawBeaconSseUrl = rpcDoc.SEARCHER_BEACON_SSE_URL;
+  let beaconSseUrl;
+  if (rawBeaconSseUrl !== undefined && rawBeaconSseUrl !== null && rawBeaconSseUrl !== '') {
+    assert(
+      typeof rawBeaconSseUrl === 'string' && /^https?:\/\/\S+$/i.test(rawBeaconSseUrl.trim()),
+      'invalid SEARCHER_BEACON_SSE_URL in rpcFile',
+    );
+    beaconSseUrl = rawBeaconSseUrl.trim();
   }
   return Object.freeze({
     endpoint,
@@ -768,6 +793,8 @@ export function parseRpcFileEndpoints(rpcDoc) {
     ...(publicMempoolWsEndpoint ? { publicMempoolWsEndpoint } : {}),
     ...(builderRegion ? { builderRegion } : {}),
     ...(hotEngineMode ? { hotEngineMode } : {}),
+    ...(mdbxStateDb ? { mdbxStateDb } : {}),
+    ...(beaconSseUrl ? { beaconSseUrl } : {}),
   });
 }
 
@@ -776,7 +803,15 @@ async function inspector(profile, releaseOrScoped, resumePrices = '0') {
   const release = isSql ? releaseOrScoped : null;
   const scopedResume = isSql ? null : releaseOrScoped;
   privateRegular(profile.rpcFile);
-  const { endpoint, wsEndpoint, publicMempoolWsEndpoint, builderRegion, hotEngineMode } = parseRpcFileEndpoints(json(profile.rpcFile));
+  const {
+    endpoint,
+    wsEndpoint,
+    publicMempoolWsEndpoint,
+    builderRegion,
+    hotEngineMode,
+    mdbxStateDb,
+    beaconSseUrl,
+  } = parseRpcFileEndpoints(json(profile.rpcFile));
   const ethers = await import(pathToFileURL(join(profile.release, 'runtime/listener/node_modules/ethers/lib.esm/index.js')).href);
   const req = new ethers.FetchRequest(endpoint); req.timeout = 20000;
   const provider = new ethers.JsonRpcProvider(req);
@@ -846,6 +881,8 @@ async function inspector(profile, releaseOrScoped, resumePrices = '0') {
       ...(publicMempoolWsEndpoint ? { publicMempoolWsEndpoint } : {}),
       ...(builderRegion ? { builderRegion } : {}),
       ...(hotEngineMode ? { hotEngineMode } : {}),
+      ...(mdbxStateDb ? { mdbxStateDb } : {}),
+      ...(beaconSseUrl ? { beaconSseUrl } : {}),
       ...(isSql ? { readiness, journal, startupPin } : {}),
     };
   } catch (error) { provider.destroy(); throw error; }
@@ -1209,6 +1246,8 @@ async function supervise(options, profile, release) {
       ...(check.publicMempoolWsEndpoint ? { SEARCHER_PUBLIC_MEMPOOL_WS_URL: check.publicMempoolWsEndpoint } : {}),
       ...(check.builderRegion ? { SEARCHER_BUILDER_REGION: check.builderRegion } : {}),
       ...(check.hotEngineMode ? { SEARCHER_HOT_ENGINE_MODE: check.hotEngineMode } : {}),
+      ...(check.mdbxStateDb ? { SEARCHER_MDBX_STATE_DB: check.mdbxStateDb } : {}),
+      ...(check.beaconSseUrl ? { SEARCHER_BEACON_SSE_URL: check.beaconSseUrl } : {}),
       OWNER_PRIVATE_KEY: secret, ...credentialEnv,
       SEARCHER_RUNTIME_COMMIT: release.head,
       ...(isSql ? {} : {

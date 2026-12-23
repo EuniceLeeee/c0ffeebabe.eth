@@ -1051,7 +1051,15 @@ export async function verifyIsolatedBootWithSqlObserver({
 }) {
   const effectiveBootVerifyMode = resolveBootVerifyMode(bootVerifyMode);
   const rpcJson = JSON.parse(readFileSync(profile.rpcFile, 'utf8'));
-  const { endpoint, wsEndpoint, publicMempoolWsEndpoint, builderRegion } = parseRpcFileEndpoints(rpcJson);
+  const {
+    endpoint,
+    wsEndpoint,
+    publicMempoolWsEndpoint,
+    builderRegion,
+    hotEngineMode,
+    mdbxStateDb,
+    beaconSseUrl,
+  } = parseRpcFileEndpoints(rpcJson);
 
   const tmp = mkdtempSync('/tmp/verify-manual-live-boot-');
   const tmpContDir = join(tmp, 'continuation');
@@ -1086,6 +1094,9 @@ export async function verifyIsolatedBootWithSqlObserver({
       ...(wsEndpoint ? { MAINNET_WS_URL: wsEndpoint } : {}),
       ...(publicMempoolWsEndpoint ? { SEARCHER_PUBLIC_MEMPOOL_WS_URL: publicMempoolWsEndpoint } : {}),
       ...(builderRegion ? { SEARCHER_BUILDER_REGION: builderRegion } : {}),
+      ...(hotEngineMode ? { SEARCHER_HOT_ENGINE_MODE: hotEngineMode } : {}),
+      ...(mdbxStateDb ? { SEARCHER_MDBX_STATE_DB: mdbxStateDb } : {}),
+      ...(beaconSseUrl ? { SEARCHER_BEACON_SSE_URL: beaconSseUrl } : {}),
       SEARCHER_RUNTIME_COMMIT: release.head,
     };
 
@@ -1108,7 +1119,7 @@ export async function verifyIsolatedBootWithSqlObserver({
       bootVerifyMode: effectiveBootVerifyMode,
       secrets: [
         ...smokeCredentials.secrets,
-        ...[endpoint, wsEndpoint, publicMempoolWsEndpoint].filter(Boolean),
+        ...[endpoint, wsEndpoint, publicMempoolWsEndpoint, beaconSseUrl].filter(Boolean),
       ],
     });
 

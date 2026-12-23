@@ -360,7 +360,7 @@ export declare const PRODUCTION_STARTUP_PIPELINE_SETTINGS: Readonly<
   Record<string, string> & {
     readonly SEARCHER_STATE_STREAM_R2_LOCAL: "on";
     readonly SEARCHER_STATE_STREAM_R3A_LOCAL: "on";
-    readonly SEARCHER_HOT_ENGINE_MODE: "phase1-bin";
+    readonly SEARCHER_HOT_ENGINE_MODE: "mdbx";
     readonly SEARCHER_STATE_STREAM_OBSERVE_TITAN_STATS: "1";
     readonly SEARCHER_STATE_STREAM_ALLOW_ETHGAS: "0";
     readonly SEARCHER_BACKRUN_MAX_CYCLES: "10";

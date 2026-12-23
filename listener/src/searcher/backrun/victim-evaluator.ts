@@ -32,6 +32,11 @@ import { nextBlockBaseFee } from "../ev-evaluator.js";
 import { evaluateStandingGuard } from "../standing-guard.js";
 import type { SimulationResult } from "../simulator/botvm-simulator.js";
 import {
+  getConfiguredRustRevmStateBridge,
+  type MdbxSimCallInput,
+  type RustRevmStateBridge,
+} from "../simulator/rust-revm-state-bridge.js";
+import {
   getPreRefundInnerGasUsed,
   getStaticLoweringReceipt,
   type EthSimulateV1PrefixCall,
@@ -610,6 +615,8 @@ export interface VictimOverlayEvaluatorOptions {
   readonly getOwnerAvailableEthWei: (headHash: string) => bigint | null | Promise<bigint>;
   readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<unknown> | unknown;
   readonly publicBucketB?: PublicBucketBOptions;
+  /** Optional Phase 2 read-only Reth MDBX state bridge for in-process R1 victim simulation. */
+  readonly mdbxBridge?: RustRevmStateBridge | null;
   /** Optional post-victim claim check hook (automatically active whenever any Claim selector family is enabled). */
   readonly onVictimLogsClaimCheck?: (input: {
     readonly victimTx: BackrunPendingTxEvent;
@@ -999,10 +1006,58 @@ export class VictimOverlayEvaluator {
       let prefixVictimCalls = pendingTxsInChain.map(simCall);
       let chainedPriorNonce: bigint | undefined;
 
+      const activeMdbxBridge =
+        historical
+          ? null
+          : this.opts.mdbxBridge !== undefined
+            ? this.opts.mdbxBridge
+            : getConfiguredRustRevmStateBridge();
       const runRound1 = async (calls: Record<string, unknown>[], fetchNonce: boolean) => {
         const targetTime = target?.timestamp ?? head.timestamp + 12;
         const targetFeeRecipient = target?.feeRecipient;
         const targetPrevRandao = target?.prevRandao;
+        if (activeMdbxBridge?.available && !controller.signal.aborted) {
+          const mdbxR1 = await activeMdbxBridge.trySimulateVictimR1({
+            chainId: 1,
+            parentNumber: head.number,
+            parentHash: head.hash,
+            targetEnv: {
+              number: targetBlock,
+              timestamp: targetTime,
+              gasLimit: Number(target?.gasLimit ?? head.gasLimit),
+              baseFeePerGas: target ? Number(nextBaseFee) : 0,
+              feeRecipient: (targetFeeRecipient ?? "0x0000000000000000000000000000000000000000").toLowerCase(),
+              ...(targetPrevRandao ? { prevrandao: targetPrevRandao } : {}),
+              excessBlobGas: 0,
+            },
+            calls: calls as unknown as readonly MdbxSimCallInput[],
+            ...(fetchNonce ? { fetchSenderNonceFor: tx.from } : {}),
+            emitStateDiff: false,
+            validation: false,
+          });
+          if (controller.signal.aborted) {
+            throw controller.signal.reason instanceof Error
+              ? controller.signal.reason
+              : new Error("backrun eval aborted");
+          }
+          if (mdbxR1.kind === "executed") {
+            const simBlockOut: JsonRpcResponse[] = [
+              {
+                jsonrpc: "2.0",
+                id: 1,
+                result: [{ calls: mdbxR1.calls }],
+              },
+            ];
+            if (fetchNonce) {
+              simBlockOut.push({
+                jsonrpc: "2.0",
+                id: 2,
+                result: mdbxR1.onChainNonce ?? "0x0",
+              });
+            }
+            return simBlockOut;
+          }
+        }
         const reqs: JsonRpcRequest[] = [
           {
             jsonrpc: "2.0",

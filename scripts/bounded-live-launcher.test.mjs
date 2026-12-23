@@ -1238,6 +1238,8 @@ test('P0-2: parseRpcFileEndpoints validates optional Reth MAINNET_WS_URL & SEARC
     SEARCHER_PUBLIC_MEMPOOL_WS_URL: 'wss://eth-mainnet.g.alchemy.com/v2/SUPER_SECRET_WS_TOKEN_123456',
     SEARCHER_BUILDER_REGION: 'EU',
     SEARCHER_HOT_ENGINE_MODE: 'LEGACY',
+    SEARCHER_MDBX_STATE_DB: '0',
+    SEARCHER_BEACON_SSE_URL: 'http://127.0.0.1:5052',
   });
   assert.deepEqual(rethHybrid, {
     endpoint: 'http://127.0.0.1:8545',
@@ -1245,6 +1247,18 @@ test('P0-2: parseRpcFileEndpoints validates optional Reth MAINNET_WS_URL & SEARC
     publicMempoolWsEndpoint: 'wss://eth-mainnet.g.alchemy.com/v2/SUPER_SECRET_WS_TOKEN_123456',
     builderRegion: 'eu',
     hotEngineMode: 'legacy',
+    mdbxStateDb: '0',
+    beaconSseUrl: 'http://127.0.0.1:5052',
+  });
+  const mdbxMode = parseRpcFileEndpoints({
+    MAINNET_RPC_URL: 'http://127.0.0.1:8545',
+    SEARCHER_HOT_ENGINE_MODE: 'MDBX',
+    SEARCHER_MDBX_STATE_DB: '/mnt/reth/mainnet/db',
+  });
+  assert.deepEqual(mdbxMode, {
+    endpoint: 'http://127.0.0.1:8545',
+    hotEngineMode: 'mdbx',
+    mdbxStateDb: '/mnt/reth/mainnet/db',
   });
 
   for (const badDoc of [
@@ -1255,6 +1269,8 @@ test('P0-2: parseRpcFileEndpoints validates optional Reth MAINNET_WS_URL & SEARC
     { MAINNET_RPC_URL: 'http://127.0.0.1:8545', MAINNET_WS_URL: 'ws://127.0.0.1:8546 with spaces' },
     { MAINNET_RPC_URL: 'http://127.0.0.1:8545', SEARCHER_BUILDER_REGION: 'ap' },
     { MAINNET_RPC_URL: 'http://127.0.0.1:8545', SEARCHER_HOT_ENGINE_MODE: 'turbo-invalid' },
+    { MAINNET_RPC_URL: 'http://127.0.0.1:8545', SEARCHER_MDBX_STATE_DB: 'relative/path' },
+    { MAINNET_RPC_URL: 'http://127.0.0.1:8545', SEARCHER_BEACON_SSE_URL: 'ws://127.0.0.1:5052' },
   ]) {
     assert.throws(() => parseRpcFileEndpoints(badDoc));
   }
