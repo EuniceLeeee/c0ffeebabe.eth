@@ -25,6 +25,12 @@ pub const MSG_APPLY_BASE_BLOCK_REQ: u8 = 7;
 pub const MSG_APPLY_BASE_BLOCK_RESP: u8 = 8;
 pub const MSG_MERGE_LEARNED_PATCH_REQ: u8 = 9;
 pub const MSG_MERGE_LEARNED_PATCH_RESP: u8 = 10;
+pub const MSG_MDBX_DIRTY_EDGE_REQ: u8 = 11;
+pub const MSG_MDBX_DIRTY_EDGE_RESP: u8 = 12;
+pub const MSG_MDBX_R2_ENVELOPES_REQ: u8 = 13;
+pub const MSG_MDBX_R2_ENVELOPES_RESP: u8 = 14;
+pub const MSG_MDBX_R3A_REQ: u8 = 15;
+pub const MSG_MDBX_R3A_RESP: u8 = 16;
 
 // Request header flags
 pub const R2_FLAG_SKIP_WITNESS: u8 = 1 << 0;
@@ -55,6 +61,57 @@ pub const OV_MASK_NONCE: u8 = 1 << 1;
 pub const OV_MASK_INLINE_CODE: u8 = 1 << 2;
 pub const OV_MASK_CODE_BUNDLE_ID: u8 = 1 << 3;
 pub const OV_MASK_STATE_DIFF: u8 = 1 << 4;
+pub const OV_MASK_STATE_CLEAR: u8 = 1 << 5;
+
+// MDBX common request header flags (msgs 11, 13, 15)
+pub const MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE: u8 = 1 << 0;
+pub const MDBX_REQ_FLAG_HAS_DEFAULT_RECORDER_BUNDLE: u8 = 1 << 1; // msg 11
+pub const MDBX_REQ_FLAG_HAS_HARNESS_ADDRS: u8 = 1 << 2; // msg 11
+
+// MDBX common response header flags (msgs 12, 14, 16)
+pub const MDBX_RESP_FLAG_OK: u8 = 1 << 0;
+pub const MDBX_RESP_FLAG_STALE_TIP: u8 = 1 << 1;
+pub const MDBX_RESP_FLAG_STATE_MASKING_ACTIVE: u8 = 1 << 2;
+pub const MDBX_RESP_FLAG_HAS_FALLBACK_REASON: u8 = 1 << 3;
+
+// MDBX DirtyEdge request per-edge flags (msg 11)
+pub const DE_EDGE_HAS_VALUE: u8 = 1 << 0;
+pub const DE_EDGE_HAS_GAS_PRICE: u8 = 1 << 1;
+pub const DE_EDGE_HAS_RECORDER: u8 = 1 << 2;
+pub const DE_EDGE_HAS_RECORDER_BUNDLE: u8 = 1 << 3;
+pub const DE_EDGE_HAS_EXTRA_OVERRIDES: u8 = 1 << 4;
+
+// MDBX DirtyEdge response per-edge outcome flags (msg 12)
+pub const DE_OUT_OK: u8 = 1 << 0;
+pub const DE_OUT_STATUS_OK: u8 = 1 << 1;
+pub const DE_OUT_HAS_ERROR: u8 = 1 << 2;
+pub const DE_OUT_HAS_ID: u8 = 1 << 3;
+pub const DE_OUT_HAS_WITNESSED_SLOTS: u8 = 1 << 4;
+pub const DE_OUT_UNWITNESSED_ACCOUNT_READ: u8 = 1 << 5;
+
+// MDBX R2 response per-envelope outcome flags (msg 14)
+pub const MDBX_R2_ENV_OK: u8 = 1 << 0;
+pub const MDBX_R2_ENV_TIMED_OUT: u8 = 1 << 1;
+pub const MDBX_R2_ENV_HAS_EVM_ERROR: u8 = 1 << 2;
+pub const MDBX_R2_ENV_HAS_ID: u8 = 1 << 3;
+
+// MDBX R3a request cycle body flag extension (msg 15)
+pub const MDBX_R3A_CYC_HAS_INLINE_TEMPLATE: u8 = 1 << 4;
+
+// MDBX R3a response cycle outcome flags (msg 16)
+pub const MDBX_R3A_CYC_OUT_OK: u8 = 1 << 0;
+pub const MDBX_R3A_CYC_OUT_HAS_ID: u8 = 1 << 1;
+
+// MDBX R3a response trial outcome flags (msg 16, u16)
+pub const MDBX_R3A_TRIAL_OK: u16 = 1 << 0;
+pub const MDBX_R3A_TRIAL_TIMED_OUT: u16 = 1 << 1;
+pub const MDBX_R3A_TRIAL_HAS_EVM_ERROR: u16 = 1 << 2;
+pub const MDBX_R3A_TRIAL_HAS_EXEC_RESULT: u16 = 1 << 3;
+pub const MDBX_R3A_TRIAL_STATUS_OK: u16 = 1 << 4;
+pub const MDBX_R3A_TRIAL_GROSS_NEG: u16 = 1 << 5;
+pub const MDBX_R3A_TRIAL_HAS_ERROR: u16 = 1 << 6;
+pub const MDBX_R3A_TRIAL_HAS_PRE_REFUND: u16 = 1 << 7;
+pub const MDBX_R3A_TRIAL_AMOUNT_IS_STR: u16 = 1 << 8;
 
 // BaseAccount field mask
 pub const BASE_ACC_EXISTS_PRESENT: u8 = 1 << 0;
@@ -141,6 +198,7 @@ pub const MAX_COUNT: usize = 65_536;
 pub const MAX_CODE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CALLDATA_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_STRING_BYTES: usize = 65_536;
+pub const MAX_WITNESSED_SLOTS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireError {
@@ -242,6 +300,15 @@ impl<'a> WireReader<'a> {
         let s = self.read_slice(8)?;
         Ok(u64::from_le_bytes([
             s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    #[inline]
+    pub fn read_u128(&mut self) -> WireResult<u128> {
+        let s = self.read_slice(16)?;
+        Ok(u128::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+            s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15],
         ]))
     }
 
@@ -388,6 +455,11 @@ impl WireWriter {
 
     #[inline]
     pub fn write_u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    pub fn write_u128(&mut self, v: u128) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -2269,6 +2341,1546 @@ pub fn decode_merge_learned_patch_resp(buf: &[u8]) -> WireResult<WireMergeLearne
 }
 
 // ---------------------------------------------------------------------------
+// Phase 2 MdbxRevmEngine Binary Wire Types & Codecs (Message Types 11..16)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireMdbxAccountOverride {
+    pub address: Address,
+    pub balance: Option<U256>,
+    pub nonce: Option<u64>,
+    pub inline_code: Option<Vec<u8>>,
+    pub code_bundle_id: Option<WireBundleId>,
+    pub state_clear: bool,
+    pub state_diff: Vec<(U256, U256)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireMdbxDirtyEdgeInput {
+    pub id: Option<String>,
+    pub from: Address,
+    pub to: Address,
+    pub data: Bytes,
+    pub value: U256,
+    pub gas_limit: u64,
+    pub gas_price: Option<u64>,
+    pub recorder: Option<Address>,
+    pub recorder_code_bundle_id: Option<WireBundleId>,
+    pub extra_overrides: Vec<WireMdbxAccountOverride>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireMdbxDirtyEdgeReq {
+    pub chain_id: u64,
+    pub parent_hash: B256,
+    pub target_env: WireTargetEnv,
+    pub blob_base_fee: Option<u128>,
+    pub required_code_bundle_ids: Vec<WireBundleId>,
+    pub shared_state_overrides: Vec<WireMdbxAccountOverride>,
+    pub default_recorder_code_bundle_id: Option<WireBundleId>,
+    pub harness_addresses: Vec<Address>,
+    pub edges: Vec<WireMdbxDirtyEdgeInput>,
+    pub max_threads: Option<usize>,
+    pub deadline_ms_from_now: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireMdbxDirtyEdgeOutcome {
+    pub id: Option<String>,
+    pub ok: bool,
+    pub status_ok: bool,
+    pub gas_used: u64,
+    pub return_data: Bytes,
+    pub error: Option<String>,
+    pub witnessed_slots: Vec<(Address, B256)>,
+    pub unwitnessed_account_read: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WireMdbxDirtyEdgeResp {
+    pub ok: bool,
+    pub stale_tip: bool,
+    pub state_masking_active: bool,
+    pub fallback_reason: Option<String>,
+    pub missing_code_bundle_ids: Vec<String>,
+    pub threads_used: u32,
+    pub results: Vec<WireMdbxDirtyEdgeOutcome>,
+    pub l2_mdbx_reads: u64,
+    pub exec_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireMdbxR2CallInput {
+    pub from: Address,
+    pub to: Address,
+    pub data: Bytes,
+    pub value: U256,
+    pub gas_limit: u64,
+    pub gas_price: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireMdbxR2EnvelopeInput {
+    pub id: Option<String>,
+    pub state_overrides: Vec<WireMdbxAccountOverride>,
+    pub calls: Vec<WireMdbxR2CallInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireMdbxR2Req {
+    pub chain_id: u64,
+    pub parent_hash: B256,
+    pub target_env: WireTargetEnv,
+    pub blob_base_fee: Option<u128>,
+    pub required_code_bundle_ids: Vec<WireBundleId>,
+    pub shared_state_overrides: Vec<WireMdbxAccountOverride>,
+    pub envelopes: Vec<WireMdbxR2EnvelopeInput>,
+    pub max_threads: Option<usize>,
+    pub deadline_ms_from_now: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireMdbxR2EnvelopeOutcome {
+    pub id: Option<String>,
+    pub ok: bool,
+    pub timed_out: bool,
+    pub evm_error: Option<String>,
+    pub calls: Vec<WireCallOutcome>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WireMdbxR2Resp {
+    pub ok: bool,
+    pub stale_tip: bool,
+    pub state_masking_active: bool,
+    pub fallback_reason: Option<String>,
+    pub missing_code_bundle_ids: Vec<String>,
+    pub outcomes: Vec<WireMdbxR2EnvelopeOutcome>,
+    pub l2_mdbx_reads: u64,
+    pub exec_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WireMdbxR3aCycleBody {
+    Empty,
+    ExplicitCalls(Vec<WireR3aExplicitCall>),
+    InlineTemplate {
+        patch_offsets16: Vec<u32>,
+        patch_offsets32: Vec<u32>,
+        template_calldata: Vec<u8>,
+        amounts: Vec<U256>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireMdbxR3aCycleInput {
+    pub id: Option<String>,
+    pub profit_token: Address,
+    pub executor: Address,
+    pub owner: Address,
+    pub pre_balance_slot: Option<U256>,
+    pub gas_limit: u64,
+    pub gas_price: Option<u64>,
+    pub value: U256,
+    pub state_overrides: Vec<WireMdbxAccountOverride>,
+    pub body: WireMdbxR3aCycleBody,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireMdbxR3aReq {
+    pub chain_id: u64,
+    pub parent_hash: B256,
+    pub target_env: WireTargetEnv,
+    pub blob_base_fee: Option<u128>,
+    pub required_code_bundle_ids: Vec<WireBundleId>,
+    pub state_overrides: Vec<WireMdbxAccountOverride>,
+    pub cycles: Vec<WireMdbxR3aCycleInput>,
+    pub max_threads: Option<usize>,
+    pub deadline_ms_from_now: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireMdbxR3aTrialOutcome {
+    pub amount: WireR3aAmount,
+    pub ok: bool,
+    pub timed_out: bool,
+    pub evm_error: Option<String>,
+    pub exec: Option<WireR3aExecFields>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireMdbxR3aCycleOutcome {
+    pub id: Option<String>,
+    pub ok: bool,
+    pub trials: Vec<WireMdbxR3aTrialOutcome>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WireMdbxR3aResp {
+    pub ok: bool,
+    pub stale_tip: bool,
+    pub state_masking_active: bool,
+    pub fallback_reason: Option<String>,
+    pub missing_code_bundle_ids: Vec<String>,
+    pub cycles: Vec<WireMdbxR3aCycleOutcome>,
+    pub l2_mdbx_reads: u64,
+    pub exec_ms: f64,
+}
+
+#[inline]
+fn bounded_cap(count: usize, rem: usize, min_elem_bytes: usize) -> usize {
+    let max_fit = if min_elem_bytes == 0 {
+        count
+    } else {
+        rem / min_elem_bytes
+    };
+    count.min(max_fit).min(4096)
+}
+
+fn read_mdbx_account_override(r: &mut WireReader<'_>) -> WireResult<WireMdbxAccountOverride> {
+    let address = r.read_address()?;
+    let mask = r.read_u8()?;
+    if (mask & !0x3f) != 0 {
+        return Err(WireError::InvalidEnumTag {
+            label: "mdbx_override_mask",
+            tag: mask,
+        });
+    }
+    if (mask & OV_MASK_INLINE_CODE) != 0 && (mask & OV_MASK_CODE_BUNDLE_ID) != 0 {
+        return Err(WireError::ConflictingOverrideCode);
+    }
+    let balance = if (mask & OV_MASK_BALANCE) != 0 {
+        Some(r.read_u256()?)
+    } else {
+        None
+    };
+    let nonce = if (mask & OV_MASK_NONCE) != 0 {
+        Some(r.read_u64()?)
+    } else {
+        None
+    };
+    let inline_code = if (mask & OV_MASK_INLINE_CODE) != 0 {
+        Some(r.read_vec(MAX_CODE_BYTES, "mdbx_override_code")?)
+    } else {
+        None
+    };
+    let code_bundle_id = if (mask & OV_MASK_CODE_BUNDLE_ID) != 0 {
+        Some(read_bundle_id(r)?)
+    } else {
+        None
+    };
+    let state_diff = if (mask & OV_MASK_STATE_DIFF) != 0 {
+        let n = r.read_count_u32("mdbx_override_state_diff")?;
+        let mut pairs = Vec::with_capacity(bounded_cap(n, r.remaining(), 64));
+        for _ in 0..n {
+            let slot = r.read_u256()?;
+            let val = r.read_u256()?;
+            pairs.push((slot, val));
+        }
+        pairs
+    } else {
+        Vec::new()
+    };
+    Ok(WireMdbxAccountOverride {
+        address,
+        balance,
+        nonce,
+        inline_code,
+        code_bundle_id,
+        state_clear: (mask & OV_MASK_STATE_CLEAR) != 0,
+        state_diff,
+    })
+}
+
+fn write_mdbx_account_override(w: &mut WireWriter, ov: &WireMdbxAccountOverride) {
+    w.write_address(&ov.address);
+    let mut mask = 0u8;
+    if ov.balance.is_some() {
+        mask |= OV_MASK_BALANCE;
+    }
+    if ov.nonce.is_some() {
+        mask |= OV_MASK_NONCE;
+    }
+    if ov.code_bundle_id.is_some() {
+        mask |= OV_MASK_CODE_BUNDLE_ID;
+    } else if ov.inline_code.is_some() {
+        mask |= OV_MASK_INLINE_CODE;
+    }
+    if !ov.state_diff.is_empty() {
+        mask |= OV_MASK_STATE_DIFF;
+    }
+    if ov.state_clear {
+        mask |= OV_MASK_STATE_CLEAR;
+    }
+    w.write_u8(mask);
+    if let Some(b) = &ov.balance {
+        w.write_u256(b);
+    }
+    if let Some(n) = ov.nonce {
+        w.write_u64(n);
+    }
+    if let Some(bid) = &ov.code_bundle_id {
+        write_bundle_id(w, bid);
+    } else if let Some(code) = &ov.inline_code {
+        w.write_bytes_u32(code);
+    }
+    if !ov.state_diff.is_empty() {
+        w.write_u32(ov.state_diff.len() as u32);
+        for (slot, val) in &ov.state_diff {
+            w.write_u256(slot);
+            w.write_u256(val);
+        }
+    }
+}
+
+pub fn encode_mdbx_dirty_edge_req(req: &WireMdbxDirtyEdgeReq) -> Vec<u8> {
+    let mut w = WireWriter::with_capacity(
+        256 + req.shared_state_overrides.len() * 64 + req.edges.len() * 128,
+    );
+    let mut flags = 0u8;
+    if req.blob_base_fee.is_some() {
+        flags |= MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE;
+    }
+    if req.default_recorder_code_bundle_id.is_some() {
+        flags |= MDBX_REQ_FLAG_HAS_DEFAULT_RECORDER_BUNDLE;
+    }
+    if !req.harness_addresses.is_empty() {
+        flags |= MDBX_REQ_FLAG_HAS_HARNESS_ADDRS;
+    }
+    w.write_header(MSG_MDBX_DIRTY_EDGE_REQ, flags);
+    w.write_u64(req.chain_id);
+    w.write_b256(&req.parent_hash);
+    write_target_env(&mut w, &req.target_env);
+    if let Some(bbf) = req.blob_base_fee {
+        w.write_u128(bbf);
+    }
+    w.write_u32(req.max_threads.unwrap_or(0) as u32);
+    w.write_u32(req.deadline_ms_from_now.unwrap_or(0).min(u32::MAX as u64) as u32);
+
+    w.write_u16(req.required_code_bundle_ids.len() as u16);
+    for bid in &req.required_code_bundle_ids {
+        write_bundle_id(&mut w, bid);
+    }
+    if let Some(def_rec) = &req.default_recorder_code_bundle_id {
+        write_bundle_id(&mut w, def_rec);
+    }
+    if !req.harness_addresses.is_empty() {
+        w.write_u16(req.harness_addresses.len() as u16);
+        for addr in &req.harness_addresses {
+            w.write_address(addr);
+        }
+    }
+    w.write_u32(req.shared_state_overrides.len() as u32);
+    for ov in &req.shared_state_overrides {
+        write_mdbx_account_override(&mut w, ov);
+    }
+
+    w.write_u32(req.edges.len() as u32);
+    for edge in &req.edges {
+        match &edge.id {
+            Some(s) => w.write_string_u16(s),
+            None => w.write_u16(0),
+        }
+        w.write_address(&edge.from);
+        w.write_address(&edge.to);
+        let mut ef = 0u8;
+        if !edge.value.is_zero() {
+            ef |= DE_EDGE_HAS_VALUE;
+        }
+        if edge.gas_price.is_some() {
+            ef |= DE_EDGE_HAS_GAS_PRICE;
+        }
+        if edge.recorder.is_some() {
+            ef |= DE_EDGE_HAS_RECORDER;
+        }
+        if edge.recorder_code_bundle_id.is_some() {
+            ef |= DE_EDGE_HAS_RECORDER_BUNDLE;
+        }
+        if !edge.extra_overrides.is_empty() {
+            ef |= DE_EDGE_HAS_EXTRA_OVERRIDES;
+        }
+        w.write_u8(ef);
+        w.write_u64(edge.gas_limit);
+        if !edge.value.is_zero() {
+            w.write_u256(&edge.value);
+        }
+        if let Some(gp) = edge.gas_price {
+            w.write_u64(gp);
+        }
+        if let Some(rec) = &edge.recorder {
+            w.write_address(rec);
+        }
+        if let Some(rbid) = &edge.recorder_code_bundle_id {
+            write_bundle_id(&mut w, rbid);
+        }
+        if !edge.extra_overrides.is_empty() {
+            w.write_u16(edge.extra_overrides.len() as u16);
+            for ov in &edge.extra_overrides {
+                write_mdbx_account_override(&mut w, ov);
+            }
+        }
+        w.write_bytes_u32(edge.data.as_ref());
+    }
+    w.into_vec()
+}
+
+pub fn decode_mdbx_dirty_edge_req(buf: &[u8]) -> WireResult<WireMdbxDirtyEdgeReq> {
+    let mut r = WireReader::new(buf)?;
+    let flags = r.read_header(MSG_MDBX_DIRTY_EDGE_REQ)?;
+    if (flags & !0x07) != 0 {
+        return Err(WireError::InvalidEnumTag {
+            label: "mdbx_dirty_edge_req_flags",
+            tag: flags,
+        });
+    }
+    let chain_id = r.read_u64()?;
+    let parent_hash = r.read_b256()?;
+    let target_env = read_target_env(&mut r)?;
+    let blob_base_fee = if (flags & MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE) != 0 {
+        Some(r.read_u128()?)
+    } else {
+        None
+    };
+    let max_threads_raw = r.read_u32()?;
+    let max_threads = if max_threads_raw == 0 {
+        None
+    } else {
+        Some(max_threads_raw as usize)
+    };
+    let deadline_raw = r.read_u32()?;
+    let deadline_ms_from_now = if deadline_raw == 0 {
+        None
+    } else {
+        Some(u64::from(deadline_raw))
+    };
+
+    let req_bundle_count = r.read_u16()? as usize;
+    let mut required_code_bundle_ids =
+        Vec::with_capacity(bounded_cap(req_bundle_count, r.remaining(), 3));
+    for _ in 0..req_bundle_count {
+        required_code_bundle_ids.push(read_bundle_id(&mut r)?);
+    }
+    let default_recorder_code_bundle_id =
+        if (flags & MDBX_REQ_FLAG_HAS_DEFAULT_RECORDER_BUNDLE) != 0 {
+            Some(read_bundle_id(&mut r)?)
+        } else {
+            None
+        };
+    let harness_addresses = if (flags & MDBX_REQ_FLAG_HAS_HARNESS_ADDRS) != 0 {
+        let h_count = r.read_u16()? as usize;
+        let mut addrs = Vec::with_capacity(bounded_cap(h_count, r.remaining(), 20));
+        for _ in 0..h_count {
+            addrs.push(r.read_address()?);
+        }
+        addrs
+    } else {
+        Vec::new()
+    };
+
+    let shared_count = r.read_count_u32("mdbx_shared_overrides")?;
+    let mut shared_state_overrides =
+        Vec::with_capacity(bounded_cap(shared_count, r.remaining(), 21));
+    for _ in 0..shared_count {
+        shared_state_overrides.push(read_mdbx_account_override(&mut r)?);
+    }
+
+    let edge_count = r.read_count_u32("mdbx_dirty_edges")?;
+    let mut edges = Vec::with_capacity(bounded_cap(edge_count, r.remaining(), 55));
+    for _ in 0..edge_count {
+        let id_str = r.read_string_u16("dirty_edge_id")?;
+        let id = if id_str.is_empty() { None } else { Some(id_str) };
+        let from = r.read_address()?;
+        let to = r.read_address()?;
+        let ef = r.read_u8()?;
+        if (ef & !0x1f) != 0 {
+            return Err(WireError::InvalidEnumTag {
+                label: "mdbx_dirty_edge_flags",
+                tag: ef,
+            });
+        }
+        let gas_limit = r.read_u64()?;
+        let value = if (ef & DE_EDGE_HAS_VALUE) != 0 {
+            r.read_u256()?
+        } else {
+            U256::ZERO
+        };
+        let gas_price = if (ef & DE_EDGE_HAS_GAS_PRICE) != 0 {
+            Some(r.read_u64()?)
+        } else {
+            None
+        };
+        let recorder = if (ef & DE_EDGE_HAS_RECORDER) != 0 {
+            Some(r.read_address()?)
+        } else {
+            None
+        };
+        let recorder_code_bundle_id = if (ef & DE_EDGE_HAS_RECORDER_BUNDLE) != 0 {
+            Some(read_bundle_id(&mut r)?)
+        } else {
+            None
+        };
+        let extra_overrides = if (ef & DE_EDGE_HAS_EXTRA_OVERRIDES) != 0 {
+            let n = r.read_u16()? as usize;
+            let mut list = Vec::with_capacity(bounded_cap(n, r.remaining(), 21));
+            for _ in 0..n {
+                list.push(read_mdbx_account_override(&mut r)?);
+            }
+            list
+        } else {
+            Vec::new()
+        };
+        let data = r.read_bytes(MAX_CALLDATA_BYTES, "dirty_edge_data")?;
+        edges.push(WireMdbxDirtyEdgeInput {
+            id,
+            from,
+            to,
+            data,
+            value,
+            gas_limit,
+            gas_price,
+            recorder,
+            recorder_code_bundle_id,
+            extra_overrides,
+        });
+    }
+
+    r.finish()?;
+    Ok(WireMdbxDirtyEdgeReq {
+        chain_id,
+        parent_hash,
+        target_env,
+        blob_base_fee,
+        required_code_bundle_ids,
+        shared_state_overrides,
+        default_recorder_code_bundle_id,
+        harness_addresses,
+        edges,
+        max_threads,
+        deadline_ms_from_now,
+    })
+}
+
+pub fn encode_mdbx_dirty_edge_resp(resp: &WireMdbxDirtyEdgeResp) -> Vec<u8> {
+    let mut w = WireWriter::with_capacity(128 + resp.results.len() * 128);
+    let mut flags = 0u8;
+    if resp.ok {
+        flags |= MDBX_RESP_FLAG_OK;
+    }
+    if resp.stale_tip {
+        flags |= MDBX_RESP_FLAG_STALE_TIP;
+    }
+    if resp.state_masking_active {
+        flags |= MDBX_RESP_FLAG_STATE_MASKING_ACTIVE;
+    }
+    if resp.fallback_reason.is_some() {
+        flags |= MDBX_RESP_FLAG_HAS_FALLBACK_REASON;
+    }
+    w.write_header(MSG_MDBX_DIRTY_EDGE_RESP, flags);
+    w.write_u32(resp.threads_used);
+    w.write_u64(resp.l2_mdbx_reads);
+    w.write_f64(resp.exec_ms);
+    if let Some(reason) = &resp.fallback_reason {
+        w.write_string_u16(reason);
+    }
+    w.write_u16(resp.missing_code_bundle_ids.len() as u16);
+    for id in &resp.missing_code_bundle_ids {
+        w.write_string_u16(id);
+    }
+
+    w.write_u32(resp.results.len() as u32);
+    for res in &resp.results {
+        let overflow = res.witnessed_slots.len() > MAX_WITNESSED_SLOTS;
+        let unwitnessed = res.unwitnessed_account_read || overflow;
+        let emit_slots = res.ok && res.status_ok && !unwitnessed && !res.witnessed_slots.is_empty();
+        let mut rf = 0u8;
+        if res.ok {
+            rf |= DE_OUT_OK;
+        }
+        if res.status_ok {
+            rf |= DE_OUT_STATUS_OK;
+        }
+        if res.error.is_some() {
+            rf |= DE_OUT_HAS_ERROR;
+        }
+        if res.id.is_some() {
+            rf |= DE_OUT_HAS_ID;
+        }
+        if emit_slots {
+            rf |= DE_OUT_HAS_WITNESSED_SLOTS;
+        }
+        if unwitnessed {
+            rf |= DE_OUT_UNWITNESSED_ACCOUNT_READ;
+        }
+        w.write_u8(rf);
+        if let Some(id) = &res.id {
+            w.write_string_u16(id);
+        }
+        w.write_u64(res.gas_used);
+        w.write_bytes_u32(res.return_data.as_ref());
+        if let Some(err) = &res.error {
+            w.write_string_u16(err);
+        }
+        if emit_slots {
+            w.write_u16(res.witnessed_slots.len() as u16);
+            for (addr, slot) in &res.witnessed_slots {
+                w.write_address(addr);
+                w.write_b256(slot);
+            }
+        }
+    }
+    w.into_vec()
+}
+
+pub fn decode_mdbx_dirty_edge_resp(buf: &[u8]) -> WireResult<WireMdbxDirtyEdgeResp> {
+    let mut r = WireReader::new(buf)?;
+    let flags = r.read_header(MSG_MDBX_DIRTY_EDGE_RESP)?;
+    if (flags & !0x0f) != 0 {
+        return Err(WireError::InvalidEnumTag {
+            label: "mdbx_dirty_edge_resp_flags",
+            tag: flags,
+        });
+    }
+    let threads_used = r.read_u32()?;
+    let l2_mdbx_reads = r.read_u64()?;
+    let exec_ms = r.read_f64()?;
+    let fallback_reason = if (flags & MDBX_RESP_FLAG_HAS_FALLBACK_REASON) != 0 {
+        Some(r.read_string_u16("fallback_reason")?)
+    } else {
+        None
+    };
+    let miss_b_count = r.read_u16()? as usize;
+    let mut missing_code_bundle_ids =
+        Vec::with_capacity(bounded_cap(miss_b_count, r.remaining(), 2));
+    for _ in 0..miss_b_count {
+        missing_code_bundle_ids.push(r.read_string_u16("missing_bundle")?);
+    }
+
+    let res_count = r.read_count_u32("mdbx_dirty_edge_results")?;
+    let mut results = Vec::with_capacity(bounded_cap(res_count, r.remaining(), 13));
+    for _ in 0..res_count {
+        let rf = r.read_u8()?;
+        if (rf & !0x3f) != 0 {
+            return Err(WireError::InvalidEnumTag {
+                label: "mdbx_dirty_edge_out_flags",
+                tag: rf,
+            });
+        }
+        let id = if (rf & DE_OUT_HAS_ID) != 0 {
+            Some(r.read_string_u16("dirty_edge_out_id")?)
+        } else {
+            None
+        };
+        let gas_used = r.read_u64()?;
+        let return_data = r.read_bytes(MAX_CALLDATA_BYTES, "dirty_edge_return_data")?;
+        let error = if (rf & DE_OUT_HAS_ERROR) != 0 {
+            Some(r.read_string_u16("dirty_edge_error")?)
+        } else {
+            None
+        };
+        let witnessed_slots = if (rf & DE_OUT_HAS_WITNESSED_SLOTS) != 0 {
+            let slot_count = r.read_u16()? as usize;
+            if slot_count > MAX_WITNESSED_SLOTS {
+                return Err(WireError::CountLimitExceeded {
+                    label: "witnessed_slots",
+                    count: slot_count,
+                    max: MAX_WITNESSED_SLOTS,
+                });
+            }
+            let mut slots = Vec::with_capacity(bounded_cap(slot_count, r.remaining(), 52));
+            for _ in 0..slot_count {
+                slots.push((r.read_address()?, r.read_b256()?));
+            }
+            slots
+        } else {
+            Vec::new()
+        };
+        results.push(WireMdbxDirtyEdgeOutcome {
+            id,
+            ok: (rf & DE_OUT_OK) != 0,
+            status_ok: (rf & DE_OUT_STATUS_OK) != 0,
+            gas_used,
+            return_data,
+            error,
+            witnessed_slots,
+            unwitnessed_account_read: (rf & DE_OUT_UNWITNESSED_ACCOUNT_READ) != 0,
+        });
+    }
+    r.finish()?;
+    Ok(WireMdbxDirtyEdgeResp {
+        ok: (flags & MDBX_RESP_FLAG_OK) != 0,
+        stale_tip: (flags & MDBX_RESP_FLAG_STALE_TIP) != 0,
+        state_masking_active: (flags & MDBX_RESP_FLAG_STATE_MASKING_ACTIVE) != 0,
+        fallback_reason,
+        missing_code_bundle_ids,
+        threads_used,
+        results,
+        l2_mdbx_reads,
+        exec_ms,
+    })
+}
+
+pub fn encode_mdbx_r2_req(req: &WireMdbxR2Req) -> Vec<u8> {
+    let mut w = WireWriter::with_capacity(
+        256 + req.shared_state_overrides.len() * 64 + req.envelopes.len() * 128,
+    );
+    let flags = if req.blob_base_fee.is_some() {
+        MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE
+    } else {
+        0
+    };
+    w.write_header(MSG_MDBX_R2_ENVELOPES_REQ, flags);
+    w.write_u64(req.chain_id);
+    w.write_b256(&req.parent_hash);
+    write_target_env(&mut w, &req.target_env);
+    if let Some(bbf) = req.blob_base_fee {
+        w.write_u128(bbf);
+    }
+    w.write_u32(req.max_threads.unwrap_or(0) as u32);
+    w.write_u32(req.deadline_ms_from_now.unwrap_or(0).min(u32::MAX as u64) as u32);
+
+    w.write_u16(req.required_code_bundle_ids.len() as u16);
+    for bid in &req.required_code_bundle_ids {
+        write_bundle_id(&mut w, bid);
+    }
+    w.write_u32(req.shared_state_overrides.len() as u32);
+    for ov in &req.shared_state_overrides {
+        write_mdbx_account_override(&mut w, ov);
+    }
+
+    w.write_u32(req.envelopes.len() as u32);
+    for env in &req.envelopes {
+        match &env.id {
+            Some(s) => w.write_string_u16(s),
+            None => w.write_u16(0),
+        }
+        w.write_u16(env.state_overrides.len() as u16);
+        for ov in &env.state_overrides {
+            write_mdbx_account_override(&mut w, ov);
+        }
+        w.write_u16(env.calls.len() as u16);
+        for call in &env.calls {
+            w.write_address(&call.from);
+            w.write_address(&call.to);
+            let mut cf = 0u8;
+            if !call.value.is_zero() {
+                cf |= CALL_FLAG_HAS_VALUE;
+            }
+            if call.gas_price.is_some() {
+                cf |= CALL_FLAG_HAS_GAS_PRICE;
+            }
+            w.write_u8(cf);
+            if !call.value.is_zero() {
+                w.write_u256(&call.value);
+            }
+            w.write_u64(call.gas_limit);
+            if let Some(gp) = call.gas_price {
+                w.write_u64(gp);
+            }
+            w.write_bytes_u32(call.data.as_ref());
+        }
+    }
+    w.into_vec()
+}
+
+pub fn decode_mdbx_r2_req(buf: &[u8]) -> WireResult<WireMdbxR2Req> {
+    let mut r = WireReader::new(buf)?;
+    let flags = r.read_header(MSG_MDBX_R2_ENVELOPES_REQ)?;
+    if (flags & !MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE) != 0 {
+        return Err(WireError::InvalidEnumTag {
+            label: "mdbx_r2_req_flags",
+            tag: flags,
+        });
+    }
+    let chain_id = r.read_u64()?;
+    let parent_hash = r.read_b256()?;
+    let target_env = read_target_env(&mut r)?;
+    let blob_base_fee = if (flags & MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE) != 0 {
+        Some(r.read_u128()?)
+    } else {
+        None
+    };
+    let max_threads_raw = r.read_u32()?;
+    let max_threads = if max_threads_raw == 0 {
+        None
+    } else {
+        Some(max_threads_raw as usize)
+    };
+    let deadline_raw = r.read_u32()?;
+    let deadline_ms_from_now = if deadline_raw == 0 {
+        None
+    } else {
+        Some(u64::from(deadline_raw))
+    };
+
+    let req_bundle_count = r.read_u16()? as usize;
+    let mut required_code_bundle_ids =
+        Vec::with_capacity(bounded_cap(req_bundle_count, r.remaining(), 3));
+    for _ in 0..req_bundle_count {
+        required_code_bundle_ids.push(read_bundle_id(&mut r)?);
+    }
+
+    let shared_count = r.read_count_u32("mdbx_r2_shared_overrides")?;
+    let mut shared_state_overrides =
+        Vec::with_capacity(bounded_cap(shared_count, r.remaining(), 21));
+    for _ in 0..shared_count {
+        shared_state_overrides.push(read_mdbx_account_override(&mut r)?);
+    }
+
+    let env_count = r.read_count_u32("mdbx_r2_envelopes")?;
+    let mut envelopes = Vec::with_capacity(bounded_cap(env_count, r.remaining(), 6));
+    for _ in 0..env_count {
+        let id_str = r.read_string_u16("mdbx_r2_env_id")?;
+        let id = if id_str.is_empty() { None } else { Some(id_str) };
+        let ov_count = r.read_u16()? as usize;
+        let mut state_overrides = Vec::with_capacity(bounded_cap(ov_count, r.remaining(), 21));
+        for _ in 0..ov_count {
+            state_overrides.push(read_mdbx_account_override(&mut r)?);
+        }
+        let call_count = r.read_u16()? as usize;
+        let mut calls = Vec::with_capacity(bounded_cap(call_count, r.remaining(), 53));
+        for _ in 0..call_count {
+            let from = r.read_address()?;
+            let to = r.read_address()?;
+            let cf = r.read_u8()?;
+            if (cf & !(CALL_FLAG_HAS_VALUE | CALL_FLAG_HAS_GAS_PRICE)) != 0 {
+                return Err(WireError::InvalidEnumTag {
+                    label: "mdbx_r2_call_flags",
+                    tag: cf,
+                });
+            }
+            let value = if (cf & CALL_FLAG_HAS_VALUE) != 0 {
+                r.read_u256()?
+            } else {
+                U256::ZERO
+            };
+            let gas_limit = r.read_u64()?;
+            let gas_price = if (cf & CALL_FLAG_HAS_GAS_PRICE) != 0 {
+                Some(r.read_u64()?)
+            } else {
+                None
+            };
+            let data = r.read_bytes(MAX_CALLDATA_BYTES, "mdbx_r2_call_data")?;
+            calls.push(WireMdbxR2CallInput {
+                from,
+                to,
+                data,
+                value,
+                gas_limit,
+                gas_price,
+            });
+        }
+        envelopes.push(WireMdbxR2EnvelopeInput {
+            id,
+            state_overrides,
+            calls,
+        });
+    }
+
+    r.finish()?;
+    Ok(WireMdbxR2Req {
+        chain_id,
+        parent_hash,
+        target_env,
+        blob_base_fee,
+        required_code_bundle_ids,
+        shared_state_overrides,
+        envelopes,
+        max_threads,
+        deadline_ms_from_now,
+    })
+}
+
+pub fn encode_mdbx_r2_resp(resp: &WireMdbxR2Resp) -> Vec<u8> {
+    let mut w = WireWriter::with_capacity(128 + resp.outcomes.len() * 128);
+    let mut flags = 0u8;
+    if resp.ok {
+        flags |= MDBX_RESP_FLAG_OK;
+    }
+    if resp.stale_tip {
+        flags |= MDBX_RESP_FLAG_STALE_TIP;
+    }
+    if resp.state_masking_active {
+        flags |= MDBX_RESP_FLAG_STATE_MASKING_ACTIVE;
+    }
+    if resp.fallback_reason.is_some() {
+        flags |= MDBX_RESP_FLAG_HAS_FALLBACK_REASON;
+    }
+    w.write_header(MSG_MDBX_R2_ENVELOPES_RESP, flags);
+    w.write_u64(resp.l2_mdbx_reads);
+    w.write_f64(resp.exec_ms);
+    if let Some(reason) = &resp.fallback_reason {
+        w.write_string_u16(reason);
+    }
+    w.write_u16(resp.missing_code_bundle_ids.len() as u16);
+    for id in &resp.missing_code_bundle_ids {
+        w.write_string_u16(id);
+    }
+
+    w.write_u32(resp.outcomes.len() as u32);
+    for out in &resp.outcomes {
+        let mut ef = 0u8;
+        if out.ok {
+            ef |= MDBX_R2_ENV_OK;
+        }
+        if out.timed_out {
+            ef |= MDBX_R2_ENV_TIMED_OUT;
+        }
+        if out.evm_error.is_some() {
+            ef |= MDBX_R2_ENV_HAS_EVM_ERROR;
+        }
+        if out.id.is_some() {
+            ef |= MDBX_R2_ENV_HAS_ID;
+        }
+        w.write_u8(ef);
+        if let Some(id) = &out.id {
+            w.write_string_u16(id);
+        }
+        if let Some(err) = &out.evm_error {
+            w.write_string_u16(err);
+        }
+        w.write_u16(out.calls.len() as u16);
+        for c in &out.calls {
+            let mut cf = 0u8;
+            if c.status_ok {
+                cf |= CALL_OUT_STATUS_OK;
+            }
+            if c.pre_refund_inner_gas_used.is_some() {
+                cf |= CALL_OUT_HAS_PRE_REFUND;
+            }
+            if c.error.is_some() {
+                cf |= CALL_OUT_HAS_ERROR;
+            }
+            w.write_u8(cf);
+            w.write_u64(c.gas_used);
+            if let Some(pr) = c.pre_refund_inner_gas_used {
+                w.write_u64(pr);
+            }
+            w.write_bytes_u32(c.return_data.as_ref());
+            if let Some(err) = &c.error {
+                w.write_string_u16(err);
+            }
+        }
+    }
+    w.into_vec()
+}
+
+pub fn decode_mdbx_r2_resp(buf: &[u8]) -> WireResult<WireMdbxR2Resp> {
+    let mut r = WireReader::new(buf)?;
+    let flags = r.read_header(MSG_MDBX_R2_ENVELOPES_RESP)?;
+    if (flags & !0x0f) != 0 {
+        return Err(WireError::InvalidEnumTag {
+            label: "mdbx_r2_resp_flags",
+            tag: flags,
+        });
+    }
+    let l2_mdbx_reads = r.read_u64()?;
+    let exec_ms = r.read_f64()?;
+    let fallback_reason = if (flags & MDBX_RESP_FLAG_HAS_FALLBACK_REASON) != 0 {
+        Some(r.read_string_u16("fallback_reason")?)
+    } else {
+        None
+    };
+    let miss_b_count = r.read_u16()? as usize;
+    let mut missing_code_bundle_ids =
+        Vec::with_capacity(bounded_cap(miss_b_count, r.remaining(), 2));
+    for _ in 0..miss_b_count {
+        missing_code_bundle_ids.push(r.read_string_u16("missing_bundle")?);
+    }
+
+    let out_count = r.read_count_u32("mdbx_r2_outcomes")?;
+    let mut outcomes = Vec::with_capacity(bounded_cap(out_count, r.remaining(), 3));
+    for _ in 0..out_count {
+        let ef = r.read_u8()?;
+        if (ef & !0x0f) != 0 {
+            return Err(WireError::InvalidEnumTag {
+                label: "mdbx_r2_env_out_flags",
+                tag: ef,
+            });
+        }
+        let id = if (ef & MDBX_R2_ENV_HAS_ID) != 0 {
+            Some(r.read_string_u16("mdbx_r2_out_id")?)
+        } else {
+            None
+        };
+        let evm_error = if (ef & MDBX_R2_ENV_HAS_EVM_ERROR) != 0 {
+            Some(r.read_string_u16("mdbx_r2_evm_error")?)
+        } else {
+            None
+        };
+        let call_count = r.read_u16()? as usize;
+        let mut calls = Vec::with_capacity(bounded_cap(call_count, r.remaining(), 13));
+        for _ in 0..call_count {
+            let cf = r.read_u8()?;
+            if (cf & !0x07) != 0 {
+                return Err(WireError::InvalidEnumTag {
+                    label: "mdbx_r2_call_out_flags",
+                    tag: cf,
+                });
+            }
+            let gas_used = r.read_u64()?;
+            let pre_refund_inner_gas_used = if (cf & CALL_OUT_HAS_PRE_REFUND) != 0 {
+                Some(r.read_u64()?)
+            } else {
+                None
+            };
+            let return_data = r.read_bytes(MAX_CALLDATA_BYTES, "mdbx_r2_return_data")?;
+            let error = if (cf & CALL_OUT_HAS_ERROR) != 0 {
+                Some(r.read_string_u16("mdbx_r2_call_error")?)
+            } else {
+                None
+            };
+            calls.push(WireCallOutcome {
+                status_ok: (cf & CALL_OUT_STATUS_OK) != 0,
+                gas_used,
+                pre_refund_inner_gas_used,
+                return_data,
+                error,
+            });
+        }
+        outcomes.push(WireMdbxR2EnvelopeOutcome {
+            id,
+            ok: (ef & MDBX_R2_ENV_OK) != 0,
+            timed_out: (ef & MDBX_R2_ENV_TIMED_OUT) != 0,
+            evm_error,
+            calls,
+        });
+    }
+    r.finish()?;
+    Ok(WireMdbxR2Resp {
+        ok: (flags & MDBX_RESP_FLAG_OK) != 0,
+        stale_tip: (flags & MDBX_RESP_FLAG_STALE_TIP) != 0,
+        state_masking_active: (flags & MDBX_RESP_FLAG_STATE_MASKING_ACTIVE) != 0,
+        fallback_reason,
+        missing_code_bundle_ids,
+        outcomes,
+        l2_mdbx_reads,
+        exec_ms,
+    })
+}
+
+pub fn encode_mdbx_r3a_req(req: &WireMdbxR3aReq) -> Vec<u8> {
+    let mut w = WireWriter::with_capacity(
+        256 + req.state_overrides.len() * 64 + req.cycles.len() * 192,
+    );
+    let flags = if req.blob_base_fee.is_some() {
+        MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE
+    } else {
+        0
+    };
+    w.write_header(MSG_MDBX_R3A_REQ, flags);
+    w.write_u64(req.chain_id);
+    w.write_b256(&req.parent_hash);
+    write_target_env(&mut w, &req.target_env);
+    if let Some(bbf) = req.blob_base_fee {
+        w.write_u128(bbf);
+    }
+    w.write_u32(req.max_threads.unwrap_or(0) as u32);
+    w.write_u32(req.deadline_ms_from_now.unwrap_or(0).min(u32::MAX as u64) as u32);
+
+    w.write_u16(req.required_code_bundle_ids.len() as u16);
+    for bid in &req.required_code_bundle_ids {
+        write_bundle_id(&mut w, bid);
+    }
+    w.write_u32(req.state_overrides.len() as u32);
+    for ov in &req.state_overrides {
+        write_mdbx_account_override(&mut w, ov);
+    }
+
+    w.write_u32(req.cycles.len() as u32);
+    for cyc in &req.cycles {
+        match &cyc.id {
+            Some(s) => w.write_string_u16(s),
+            None => w.write_u16(0),
+        }
+        w.write_address(&cyc.profit_token);
+        w.write_address(&cyc.executor);
+        w.write_address(&cyc.owner);
+        let mut cf = 0u8;
+        if cyc.pre_balance_slot.is_some() {
+            cf |= R3A_CYC_HAS_PRE_BALANCE_SLOT;
+        }
+        if cyc.gas_price.is_some() {
+            cf |= R3A_CYC_HAS_GAS_PRICE;
+        }
+        if !cyc.value.is_zero() {
+            cf |= R3A_CYC_HAS_VALUE;
+        }
+        match &cyc.body {
+            WireMdbxR3aCycleBody::Empty => {}
+            WireMdbxR3aCycleBody::ExplicitCalls(_) => cf |= R3A_CYC_EXPLICIT_CALLS,
+            WireMdbxR3aCycleBody::InlineTemplate { .. } => cf |= MDBX_R3A_CYC_HAS_INLINE_TEMPLATE,
+        }
+        w.write_u8(cf);
+        if let Some(s) = &cyc.pre_balance_slot {
+            w.write_u256(s);
+        }
+        if let Some(gp) = cyc.gas_price {
+            w.write_u64(gp);
+        }
+        if !cyc.value.is_zero() {
+            w.write_u256(&cyc.value);
+        }
+        w.write_u64(cyc.gas_limit);
+        w.write_u16(cyc.state_overrides.len() as u16);
+        for ov in &cyc.state_overrides {
+            write_mdbx_account_override(&mut w, ov);
+        }
+        match &cyc.body {
+            WireMdbxR3aCycleBody::Empty => {}
+            WireMdbxR3aCycleBody::ExplicitCalls(calls) => {
+                w.write_u16(calls.len() as u16);
+                for c in calls {
+                    let mut ef = 0u8;
+                    match &c.amount {
+                        Some(WireR3aAmount::U256(_)) => ef |= R3A_EC_HAS_AMOUNT_U256,
+                        Some(WireR3aAmount::Text(_)) => ef |= R3A_EC_HAS_AMOUNT_STR,
+                        None => {}
+                    }
+                    if c.value.is_some() {
+                        ef |= R3A_EC_HAS_VALUE;
+                    }
+                    if c.gas_limit.is_some() {
+                        ef |= R3A_EC_HAS_GAS_LIMIT;
+                    }
+                    if c.gas_price.is_some() {
+                        ef |= R3A_EC_HAS_GAS_PRICE;
+                    }
+                    w.write_u8(ef);
+                    match &c.amount {
+                        Some(WireR3aAmount::U256(a)) => w.write_u256(a),
+                        Some(WireR3aAmount::Text(s)) => w.write_string_u16(s),
+                        None => {}
+                    }
+                    if let Some(v) = &c.value {
+                        w.write_u256(v);
+                    }
+                    if let Some(gl) = c.gas_limit {
+                        w.write_u64(gl);
+                    }
+                    if let Some(gp) = c.gas_price {
+                        w.write_u64(gp);
+                    }
+                    w.write_bytes_u32(c.data.as_ref());
+                }
+            }
+            WireMdbxR3aCycleBody::InlineTemplate {
+                patch_offsets16,
+                patch_offsets32,
+                template_calldata,
+                amounts,
+            } => {
+                w.write_u16(patch_offsets16.len() as u16);
+                for &o in patch_offsets16 {
+                    w.write_u32(o);
+                }
+                w.write_u16(patch_offsets32.len() as u16);
+                for &o in patch_offsets32 {
+                    w.write_u32(o);
+                }
+                w.write_bytes_u32(template_calldata);
+                w.write_u16(amounts.len() as u16);
+                for a in amounts {
+                    w.write_u256(a);
+                }
+            }
+        }
+    }
+    w.into_vec()
+}
+
+pub fn decode_mdbx_r3a_req(buf: &[u8]) -> WireResult<WireMdbxR3aReq> {
+    let mut r = WireReader::new(buf)?;
+    let flags = r.read_header(MSG_MDBX_R3A_REQ)?;
+    if (flags & !MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE) != 0 {
+        return Err(WireError::InvalidEnumTag {
+            label: "mdbx_r3a_req_flags",
+            tag: flags,
+        });
+    }
+    let chain_id = r.read_u64()?;
+    let parent_hash = r.read_b256()?;
+    let target_env = read_target_env(&mut r)?;
+    let blob_base_fee = if (flags & MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE) != 0 {
+        Some(r.read_u128()?)
+    } else {
+        None
+    };
+    let max_threads_raw = r.read_u32()?;
+    let max_threads = if max_threads_raw == 0 {
+        None
+    } else {
+        Some(max_threads_raw as usize)
+    };
+    let deadline_raw = r.read_u32()?;
+    let deadline_ms_from_now = if deadline_raw == 0 {
+        None
+    } else {
+        Some(u64::from(deadline_raw))
+    };
+
+    let req_bundle_count = r.read_u16()? as usize;
+    let mut required_code_bundle_ids =
+        Vec::with_capacity(bounded_cap(req_bundle_count, r.remaining(), 3));
+    for _ in 0..req_bundle_count {
+        required_code_bundle_ids.push(read_bundle_id(&mut r)?);
+    }
+
+    let shared_count = r.read_count_u32("mdbx_r3a_state_overrides")?;
+    let mut state_overrides = Vec::with_capacity(bounded_cap(shared_count, r.remaining(), 21));
+    for _ in 0..shared_count {
+        state_overrides.push(read_mdbx_account_override(&mut r)?);
+    }
+
+    let cyc_count = r.read_count_u32("mdbx_r3a_cycles")?;
+    let mut cycles = Vec::with_capacity(bounded_cap(cyc_count, r.remaining(), 73));
+    for _ in 0..cyc_count {
+        let id_str = r.read_string_u16("mdbx_r3a_cycle_id")?;
+        let id = if id_str.is_empty() { None } else { Some(id_str) };
+        let profit_token = r.read_address()?;
+        let executor = r.read_address()?;
+        let owner = r.read_address()?;
+        let cf = r.read_u8()?;
+        if (cf & !0x1f) != 0
+            || ((cf & R3A_CYC_EXPLICIT_CALLS) != 0 && (cf & MDBX_R3A_CYC_HAS_INLINE_TEMPLATE) != 0)
+        {
+            return Err(WireError::InvalidEnumTag {
+                label: "mdbx_r3a_cycle_flags",
+                tag: cf,
+            });
+        }
+        let pre_balance_slot = if (cf & R3A_CYC_HAS_PRE_BALANCE_SLOT) != 0 {
+            Some(r.read_u256()?)
+        } else {
+            None
+        };
+        let gas_price = if (cf & R3A_CYC_HAS_GAS_PRICE) != 0 {
+            Some(r.read_u64()?)
+        } else {
+            None
+        };
+        let value = if (cf & R3A_CYC_HAS_VALUE) != 0 {
+            r.read_u256()?
+        } else {
+            U256::ZERO
+        };
+        let gas_limit = r.read_u64()?;
+        let loc_ov_count = r.read_u16()? as usize;
+        let mut loc_overrides = Vec::with_capacity(bounded_cap(loc_ov_count, r.remaining(), 21));
+        for _ in 0..loc_ov_count {
+            loc_overrides.push(read_mdbx_account_override(&mut r)?);
+        }
+
+        let body = if (cf & R3A_CYC_EXPLICIT_CALLS) != 0 {
+            let call_count = r.read_u16()? as usize;
+            let mut calls = Vec::with_capacity(bounded_cap(call_count, r.remaining(), 5));
+            for _ in 0..call_count {
+                let ef = r.read_u8()?;
+                if (ef & !0x1f) != 0
+                    || ((ef & R3A_EC_HAS_AMOUNT_U256) != 0 && (ef & R3A_EC_HAS_AMOUNT_STR) != 0)
+                {
+                    return Err(WireError::InvalidEnumTag {
+                        label: "mdbx_r3a_ec_flags",
+                        tag: ef,
+                    });
+                }
+                let amount = if (ef & R3A_EC_HAS_AMOUNT_U256) != 0 {
+                    Some(WireR3aAmount::U256(r.read_u256()?))
+                } else if (ef & R3A_EC_HAS_AMOUNT_STR) != 0 {
+                    Some(WireR3aAmount::Text(r.read_string_u16("mdbx_r3a_ec_amount")?))
+                } else {
+                    None
+                };
+                let value = if (ef & R3A_EC_HAS_VALUE) != 0 {
+                    Some(r.read_u256()?)
+                } else {
+                    None
+                };
+                let gas_limit = if (ef & R3A_EC_HAS_GAS_LIMIT) != 0 {
+                    Some(r.read_u64()?)
+                } else {
+                    None
+                };
+                let gas_price = if (ef & R3A_EC_HAS_GAS_PRICE) != 0 {
+                    Some(r.read_u64()?)
+                } else {
+                    None
+                };
+                let data = r.read_bytes(MAX_CALLDATA_BYTES, "mdbx_r3a_ec_data")?;
+                calls.push(WireR3aExplicitCall {
+                    amount,
+                    value,
+                    gas_limit,
+                    gas_price,
+                    data,
+                });
+            }
+            WireMdbxR3aCycleBody::ExplicitCalls(calls)
+        } else if (cf & MDBX_R3A_CYC_HAS_INLINE_TEMPLATE) != 0 {
+            let p16_n = r.read_u16()? as usize;
+            let mut patch_offsets16 = Vec::with_capacity(bounded_cap(p16_n, r.remaining(), 4));
+            for _ in 0..p16_n {
+                patch_offsets16.push(r.read_u32()?);
+            }
+            let p32_n = r.read_u16()? as usize;
+            let mut patch_offsets32 = Vec::with_capacity(bounded_cap(p32_n, r.remaining(), 4));
+            for _ in 0..p32_n {
+                patch_offsets32.push(r.read_u32()?);
+            }
+            let template_calldata = r.read_vec(MAX_CALLDATA_BYTES, "mdbx_r3a_inline_template")?;
+            let amt_count = r.read_u16()? as usize;
+            let mut amounts = Vec::with_capacity(bounded_cap(amt_count, r.remaining(), 32));
+            for _ in 0..amt_count {
+                amounts.push(r.read_u256()?);
+            }
+            WireMdbxR3aCycleBody::InlineTemplate {
+                patch_offsets16,
+                patch_offsets32,
+                template_calldata,
+                amounts,
+            }
+        } else {
+            WireMdbxR3aCycleBody::Empty
+        };
+
+        cycles.push(WireMdbxR3aCycleInput {
+            id,
+            profit_token,
+            executor,
+            owner,
+            pre_balance_slot,
+            gas_limit,
+            gas_price,
+            value,
+            state_overrides: loc_overrides,
+            body,
+        });
+    }
+
+    r.finish()?;
+    Ok(WireMdbxR3aReq {
+        chain_id,
+        parent_hash,
+        target_env,
+        blob_base_fee,
+        required_code_bundle_ids,
+        state_overrides,
+        cycles,
+        max_threads,
+        deadline_ms_from_now,
+    })
+}
+
+pub fn encode_mdbx_r3a_resp(resp: &WireMdbxR3aResp) -> Vec<u8> {
+    let mut w = WireWriter::with_capacity(128 + resp.cycles.len() * 256);
+    let mut flags = 0u8;
+    if resp.ok {
+        flags |= MDBX_RESP_FLAG_OK;
+    }
+    if resp.stale_tip {
+        flags |= MDBX_RESP_FLAG_STALE_TIP;
+    }
+    if resp.state_masking_active {
+        flags |= MDBX_RESP_FLAG_STATE_MASKING_ACTIVE;
+    }
+    if resp.fallback_reason.is_some() {
+        flags |= MDBX_RESP_FLAG_HAS_FALLBACK_REASON;
+    }
+    w.write_header(MSG_MDBX_R3A_RESP, flags);
+    w.write_u64(resp.l2_mdbx_reads);
+    w.write_f64(resp.exec_ms);
+    if let Some(reason) = &resp.fallback_reason {
+        w.write_string_u16(reason);
+    }
+    w.write_u16(resp.missing_code_bundle_ids.len() as u16);
+    for id in &resp.missing_code_bundle_ids {
+        w.write_string_u16(id);
+    }
+
+    w.write_u32(resp.cycles.len() as u32);
+    for cyc in &resp.cycles {
+        let mut cf = 0u8;
+        if cyc.ok {
+            cf |= MDBX_R3A_CYC_OUT_OK;
+        }
+        if cyc.id.is_some() {
+            cf |= MDBX_R3A_CYC_OUT_HAS_ID;
+        }
+        w.write_u8(cf);
+        if let Some(id) = &cyc.id {
+            w.write_string_u16(id);
+        }
+        w.write_u16(cyc.trials.len() as u16);
+        for t in &cyc.trials {
+            let mut tf = 0u16;
+            if t.ok {
+                tf |= MDBX_R3A_TRIAL_OK;
+            }
+            if t.timed_out {
+                tf |= MDBX_R3A_TRIAL_TIMED_OUT;
+            }
+            if t.evm_error.is_some() {
+                tf |= MDBX_R3A_TRIAL_HAS_EVM_ERROR;
+            }
+            if let Some(ex) = &t.exec {
+                tf |= MDBX_R3A_TRIAL_HAS_EXEC_RESULT;
+                if ex.status_ok {
+                    tf |= MDBX_R3A_TRIAL_STATUS_OK;
+                }
+                if ex.gross_profit_negative {
+                    tf |= MDBX_R3A_TRIAL_GROSS_NEG;
+                }
+                if ex.error.is_some() {
+                    tf |= MDBX_R3A_TRIAL_HAS_ERROR;
+                }
+                if ex.pre_refund_inner_gas_used.is_some() {
+                    tf |= MDBX_R3A_TRIAL_HAS_PRE_REFUND;
+                }
+            }
+            if matches!(t.amount, WireR3aAmount::Text(_)) {
+                tf |= MDBX_R3A_TRIAL_AMOUNT_IS_STR;
+            }
+            w.write_u16(tf);
+            match &t.amount {
+                WireR3aAmount::U256(a) => w.write_u256(a),
+                WireR3aAmount::Text(s) => w.write_string_u16(s),
+            }
+            if let Some(err) = &t.evm_error {
+                w.write_string_u16(err);
+            }
+            if let Some(ex) = &t.exec {
+                w.write_u64(ex.gas_used);
+                if let Some(pr) = ex.pre_refund_inner_gas_used {
+                    w.write_u64(pr);
+                }
+                w.write_u256(&ex.pre_balance);
+                w.write_u256(&ex.post_balance);
+                w.write_u256(&ex.gross_profit_abs);
+                w.write_bytes_u32(ex.return_data.as_ref());
+                if let Some(err) = &ex.error {
+                    w.write_string_u16(err);
+                }
+            }
+        }
+    }
+    w.into_vec()
+}
+
+pub fn decode_mdbx_r3a_resp(buf: &[u8]) -> WireResult<WireMdbxR3aResp> {
+    let mut r = WireReader::new(buf)?;
+    let flags = r.read_header(MSG_MDBX_R3A_RESP)?;
+    if (flags & !0x0f) != 0 {
+        return Err(WireError::InvalidEnumTag {
+            label: "mdbx_r3a_resp_flags",
+            tag: flags,
+        });
+    }
+    let l2_mdbx_reads = r.read_u64()?;
+    let exec_ms = r.read_f64()?;
+    let fallback_reason = if (flags & MDBX_RESP_FLAG_HAS_FALLBACK_REASON) != 0 {
+        Some(r.read_string_u16("fallback_reason")?)
+    } else {
+        None
+    };
+    let miss_b_count = r.read_u16()? as usize;
+    let mut missing_code_bundle_ids =
+        Vec::with_capacity(bounded_cap(miss_b_count, r.remaining(), 2));
+    for _ in 0..miss_b_count {
+        missing_code_bundle_ids.push(r.read_string_u16("missing_bundle")?);
+    }
+
+    let cyc_count = r.read_count_u32("mdbx_r3a_cycle_outcomes")?;
+    let mut cycles = Vec::with_capacity(bounded_cap(cyc_count, r.remaining(), 3));
+    for _ in 0..cyc_count {
+        let cf = r.read_u8()?;
+        if (cf & !0x03) != 0 {
+            return Err(WireError::InvalidEnumTag {
+                label: "mdbx_r3a_cyc_out_flags",
+                tag: cf,
+            });
+        }
+        let id = if (cf & MDBX_R3A_CYC_OUT_HAS_ID) != 0 {
+            Some(r.read_string_u16("mdbx_r3a_cyc_out_id")?)
+        } else {
+            None
+        };
+        let t_count = r.read_u16()? as usize;
+        let mut trials = Vec::with_capacity(bounded_cap(t_count, r.remaining(), 4));
+        for _ in 0..t_count {
+            let tf = r.read_u16()?;
+            if (tf & !0x01ff) != 0 {
+                return Err(WireError::InvalidEnumTag {
+                    label: "mdbx_r3a_trial_flags",
+                    tag: (tf >> 8) as u8,
+                });
+            }
+            let amount = if (tf & MDBX_R3A_TRIAL_AMOUNT_IS_STR) != 0 {
+                WireR3aAmount::Text(r.read_string_u16("mdbx_r3a_trial_amount")?)
+            } else {
+                WireR3aAmount::U256(r.read_u256()?)
+            };
+            let evm_error = if (tf & MDBX_R3A_TRIAL_HAS_EVM_ERROR) != 0 {
+                Some(r.read_string_u16("mdbx_r3a_trial_evm_error")?)
+            } else {
+                None
+            };
+            let exec = if (tf & MDBX_R3A_TRIAL_HAS_EXEC_RESULT) != 0 {
+                let gas_used = r.read_u64()?;
+                let pre_refund_inner_gas_used = if (tf & MDBX_R3A_TRIAL_HAS_PRE_REFUND) != 0 {
+                    Some(r.read_u64()?)
+                } else {
+                    None
+                };
+                let pre_balance = r.read_u256()?;
+                let post_balance = r.read_u256()?;
+                let gross_profit_abs = r.read_u256()?;
+                let return_data = r.read_bytes(MAX_CALLDATA_BYTES, "mdbx_r3a_trial_return_data")?;
+                let error = if (tf & MDBX_R3A_TRIAL_HAS_ERROR) != 0 {
+                    Some(r.read_string_u16("mdbx_r3a_trial_error")?)
+                } else {
+                    None
+                };
+                Some(WireR3aExecFields {
+                    status_ok: (tf & MDBX_R3A_TRIAL_STATUS_OK) != 0,
+                    gas_used,
+                    pre_refund_inner_gas_used,
+                    pre_balance,
+                    post_balance,
+                    gross_profit_negative: (tf & MDBX_R3A_TRIAL_GROSS_NEG) != 0,
+                    gross_profit_abs,
+                    return_data,
+                    error,
+                })
+            } else {
+                None
+            };
+            trials.push(WireMdbxR3aTrialOutcome {
+                amount,
+                ok: (tf & MDBX_R3A_TRIAL_OK) != 0,
+                timed_out: (tf & MDBX_R3A_TRIAL_TIMED_OUT) != 0,
+                evm_error,
+                exec,
+            });
+        }
+        cycles.push(WireMdbxR3aCycleOutcome {
+            id,
+            ok: (cf & MDBX_R3A_CYC_OUT_OK) != 0,
+            trials,
+        });
+    }
+    r.finish()?;
+    Ok(WireMdbxR3aResp {
+        ok: (flags & MDBX_RESP_FLAG_OK) != 0,
+        stale_tip: (flags & MDBX_RESP_FLAG_STALE_TIP) != 0,
+        state_masking_active: (flags & MDBX_RESP_FLAG_STATE_MASKING_ACTIVE) != 0,
+        fallback_reason,
+        missing_code_bundle_ids,
+        cycles,
+        l2_mdbx_reads,
+        exec_ms,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Comprehensive Round-Trip & Malformed/Fuzz Unit Tests
 // ---------------------------------------------------------------------------
 
@@ -2682,5 +4294,511 @@ mod tests {
             let _ = decode_merge_learned_patch_req(&fuzzed);
             let _ = decode_merge_learned_patch_resp(&fuzzed);
         }
+    }
+
+    #[test]
+    fn mdbx_msgs_11_to_16_roundtrip_and_bounds_rejection() {
+        // 1. MSG 11 / 12: DirtyEdge req & resp (with witnessedSlots, unwitnessed flag, harness_addresses, state_clear, blob_base_fee)
+        let de_req = WireMdbxDirtyEdgeReq {
+            chain_id: 1,
+            parent_hash: B256::repeat_byte(0x42),
+            target_env: sample_env(),
+            blob_base_fee: Some(1_000_000_000_000u128),
+            required_code_bundle_ids: vec![
+                WireBundleId::Hash(B256::repeat_byte(0x11)),
+                WireBundleId::Text("b_owner_01".to_string()),
+            ],
+            shared_state_overrides: vec![
+                WireMdbxAccountOverride {
+                    address: Address::repeat_byte(0x10),
+                    balance: Some(U256::from(10_000_000_000u64)),
+                    nonce: Some(3),
+                    inline_code: None,
+                    code_bundle_id: Some(WireBundleId::Text("b_owner_01".to_string())),
+                    state_clear: false,
+                    state_diff: vec![(U256::from(1), U256::from(999))],
+                },
+                WireMdbxAccountOverride {
+                    address: Address::repeat_byte(0x11),
+                    balance: None,
+                    nonce: None,
+                    inline_code: Some(vec![0x60, 0x00, 0xf3]),
+                    code_bundle_id: None,
+                    state_clear: true,
+                    state_diff: vec![],
+                },
+            ],
+            default_recorder_code_bundle_id: Some(WireBundleId::Text("b_rec_01".to_string())),
+            harness_addresses: vec![Address::repeat_byte(0x10), Address::repeat_byte(0x12)],
+            edges: vec![
+                WireMdbxDirtyEdgeInput {
+                    id: Some("p0".to_string()),
+                    from: Address::repeat_byte(0x10),
+                    to: Address::repeat_byte(0x10),
+                    data: Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+                    value: U256::ZERO,
+                    gas_limit: 4_000_000,
+                    gas_price: Some(1_000_000_000),
+                    recorder: Some(Address::repeat_byte(0x33)),
+                    recorder_code_bundle_id: None,
+                    extra_overrides: vec![],
+                },
+                WireMdbxDirtyEdgeInput {
+                    id: None,
+                    from: Address::repeat_byte(0x10),
+                    to: Address::repeat_byte(0x20),
+                    data: Bytes::from_static(&[0x01, 0x02]),
+                    value: U256::from(55u64),
+                    gas_limit: 500_000,
+                    gas_price: None,
+                    recorder: Some(Address::repeat_byte(0x34)),
+                    recorder_code_bundle_id: Some(WireBundleId::Hash(B256::repeat_byte(0xab))),
+                    extra_overrides: vec![WireMdbxAccountOverride {
+                        address: Address::repeat_byte(0x44),
+                        balance: None,
+                        nonce: None,
+                        inline_code: None,
+                        code_bundle_id: None,
+                        state_clear: false,
+                        state_diff: vec![(U256::from(7), U256::from(8))],
+                    }],
+                },
+            ],
+            max_threads: Some(8),
+            deadline_ms_from_now: Some(250),
+        };
+        let enc_de_req = encode_mdbx_dirty_edge_req(&de_req);
+        assert_eq!(decode_mdbx_dirty_edge_req(&enc_de_req).unwrap(), de_req);
+
+        let de_resp = WireMdbxDirtyEdgeResp {
+            ok: true,
+            stale_tip: false,
+            state_masking_active: false,
+            fallback_reason: None,
+            missing_code_bundle_ids: vec![],
+            threads_used: 8,
+            results: vec![
+                WireMdbxDirtyEdgeOutcome {
+                    id: Some("p0".to_string()),
+                    ok: true,
+                    status_ok: true,
+                    gas_used: 120_000,
+                    return_data: Bytes::from_static(&[0xaa, 0xbb, 0xcc]),
+                    error: None,
+                    witnessed_slots: vec![
+                        (Address::repeat_byte(0x77), B256::ZERO),
+                        (Address::repeat_byte(0x88), B256::repeat_byte(0x01)),
+                    ],
+                    unwitnessed_account_read: false,
+                },
+                WireMdbxDirtyEdgeOutcome {
+                    id: None,
+                    ok: true,
+                    status_ok: false,
+                    gas_used: 55_000,
+                    return_data: Bytes::from_static(&[0x08, 0xc3, 0x79, 0xa0]),
+                    error: Some("revert".to_string()),
+                    witnessed_slots: vec![],
+                    unwitnessed_account_read: true,
+                },
+            ],
+            l2_mdbx_reads: 42,
+            exec_ms: 3.125,
+        };
+        let enc_de_resp = encode_mdbx_dirty_edge_resp(&de_resp);
+        assert_eq!(decode_mdbx_dirty_edge_resp(&enc_de_resp).unwrap(), de_resp);
+
+        // Fallback response with stale_tip + state_masking_active + fallback_reason + missing bundles
+        let de_resp_fb = WireMdbxDirtyEdgeResp {
+            ok: false,
+            stale_tip: true,
+            state_masking_active: true,
+            fallback_reason: Some("stale_tip:parent=0x42".to_string()),
+            missing_code_bundle_ids: vec!["b_missing".to_string()],
+            threads_used: 0,
+            results: vec![],
+            l2_mdbx_reads: 0,
+            exec_ms: 0.125,
+        };
+        let enc_de_fb = encode_mdbx_dirty_edge_resp(&de_resp_fb);
+        assert_eq!(decode_mdbx_dirty_edge_resp(&enc_de_fb).unwrap(), de_resp_fb);
+
+        // 2. MSG 13 / 14: R2 Envelopes req & resp
+        let r2_req = WireMdbxR2Req {
+            chain_id: 1,
+            parent_hash: B256::repeat_byte(0xaa),
+            target_env: sample_env(),
+            blob_base_fee: None,
+            required_code_bundle_ids: vec![WireBundleId::Text("b_v4".to_string())],
+            shared_state_overrides: de_req.shared_state_overrides.clone(),
+            envelopes: vec![WireMdbxR2EnvelopeInput {
+                id: Some("sb-0".to_string()),
+                state_overrides: vec![WireMdbxAccountOverride {
+                    address: Address::repeat_byte(0x99),
+                    balance: Some(U256::ZERO),
+                    nonce: Some(0),
+                    inline_code: None,
+                    code_bundle_id: Some(WireBundleId::Text("b_rec".to_string())),
+                    state_clear: false,
+                    state_diff: vec![],
+                }],
+                calls: vec![WireMdbxR2CallInput {
+                    from: Address::repeat_byte(0x10),
+                    to: Address::repeat_byte(0x20),
+                    data: Bytes::from_static(&[0x12, 0x34, 0x56, 0x78]),
+                    value: U256::from(100u64),
+                    gas_limit: 2_000_000,
+                    gas_price: Some(1_500_000_000),
+                }],
+            }],
+            max_threads: Some(6),
+            deadline_ms_from_now: Some(150),
+        };
+        let enc_r2_req = encode_mdbx_r2_req(&r2_req);
+        assert_eq!(decode_mdbx_r2_req(&enc_r2_req).unwrap(), r2_req);
+
+        let r2_resp = WireMdbxR2Resp {
+            ok: true,
+            stale_tip: false,
+            state_masking_active: false,
+            fallback_reason: None,
+            missing_code_bundle_ids: vec![],
+            outcomes: vec![
+                WireMdbxR2EnvelopeOutcome {
+                    id: Some("sb-0".to_string()),
+                    ok: true,
+                    timed_out: false,
+                    evm_error: None,
+                    calls: vec![WireCallOutcome {
+                        status_ok: true,
+                        gas_used: 180_000,
+                        pre_refund_inner_gas_used: Some(155_000),
+                        return_data: Bytes::from_static(&[0x00, 0x01]),
+                        error: None,
+                    }],
+                },
+                WireMdbxR2EnvelopeOutcome {
+                    id: None,
+                    ok: false,
+                    timed_out: true,
+                    evm_error: Some("timeout".to_string()),
+                    calls: vec![],
+                },
+            ],
+            l2_mdbx_reads: 17,
+            exec_ms: 1.75,
+        };
+        let enc_r2_resp = encode_mdbx_r2_resp(&r2_resp);
+        assert_eq!(decode_mdbx_r2_resp(&enc_r2_resp).unwrap(), r2_resp);
+
+        // 3. MSG 15 / 16: R3a Sizing req & resp
+        let r3a_req = WireMdbxR3aReq {
+            chain_id: 1,
+            parent_hash: B256::repeat_byte(0xcc),
+            target_env: sample_env(),
+            blob_base_fee: Some(42u128),
+            required_code_bundle_ids: vec![WireBundleId::Hash(B256::repeat_byte(0x55))],
+            state_overrides: de_req.shared_state_overrides.clone(),
+            cycles: vec![
+                WireMdbxR3aCycleInput {
+                    id: Some("cyc-tmpl".to_string()),
+                    profit_token: Address::repeat_byte(0xa1),
+                    executor: Address::repeat_byte(0xa2),
+                    owner: Address::repeat_byte(0xa3),
+                    pre_balance_slot: Some(U256::from(9u64)),
+                    gas_limit: 1_500_000,
+                    gas_price: Some(1_000_000_000),
+                    value: U256::ZERO,
+                    state_overrides: vec![],
+                    body: WireMdbxR3aCycleBody::InlineTemplate {
+                        patch_offsets16: vec![20],
+                        patch_offsets32: vec![4],
+                        template_calldata: vec![0xaa; 40],
+                        amounts: vec![U256::from(1_000u64), U256::from(5_000u64)],
+                    },
+                },
+                WireMdbxR3aCycleInput {
+                    id: Some("cyc-explicit".to_string()),
+                    profit_token: Address::ZERO,
+                    executor: Address::repeat_byte(0xa2),
+                    owner: Address::repeat_byte(0xa3),
+                    pre_balance_slot: None,
+                    gas_limit: 800_000,
+                    gas_price: None,
+                    value: U256::from(10u64),
+                    state_overrides: vec![],
+                    body: WireMdbxR3aCycleBody::ExplicitCalls(vec![
+                        WireR3aExplicitCall {
+                            amount: Some(WireR3aAmount::U256(U256::from(1234u64))),
+                            value: Some(U256::ZERO),
+                            gas_limit: Some(500_000),
+                            gas_price: Some(2_000_000_000),
+                            data: Bytes::from_static(&[0x11, 0x22]),
+                        },
+                        WireR3aExplicitCall {
+                            amount: Some(WireR3aAmount::Text("custom-label".to_string())),
+                            value: None,
+                            gas_limit: None,
+                            gas_price: None,
+                            data: Bytes::new(),
+                        },
+                    ]),
+                },
+                WireMdbxR3aCycleInput {
+                    id: None,
+                    profit_token: Address::ZERO,
+                    executor: Address::repeat_byte(0xa2),
+                    owner: Address::repeat_byte(0xa3),
+                    pre_balance_slot: None,
+                    gas_limit: 800_000,
+                    gas_price: None,
+                    value: U256::ZERO,
+                    state_overrides: vec![],
+                    body: WireMdbxR3aCycleBody::Empty,
+                },
+            ],
+            max_threads: Some(4),
+            deadline_ms_from_now: Some(90),
+        };
+        let enc_r3a_req = encode_mdbx_r3a_req(&r3a_req);
+        assert_eq!(decode_mdbx_r3a_req(&enc_r3a_req).unwrap(), r3a_req);
+
+        let r3a_resp = WireMdbxR3aResp {
+            ok: true,
+            stale_tip: false,
+            state_masking_active: false,
+            fallback_reason: None,
+            missing_code_bundle_ids: vec![],
+            cycles: vec![WireMdbxR3aCycleOutcome {
+                id: Some("cyc-tmpl".to_string()),
+                ok: true,
+                trials: vec![
+                    WireMdbxR3aTrialOutcome {
+                        amount: WireR3aAmount::U256(U256::from(1_000u64)),
+                        ok: true,
+                        timed_out: false,
+                        evm_error: None,
+                        exec: Some(WireR3aExecFields {
+                            status_ok: true,
+                            gas_used: 210_000,
+                            pre_refund_inner_gas_used: Some(185_000),
+                            pre_balance: U256::from(500u64),
+                            post_balance: U256::from(900u64),
+                            gross_profit_negative: false,
+                            gross_profit_abs: U256::from(400u64),
+                            return_data: Bytes::from_static(&[0x01]),
+                            error: None,
+                        }),
+                    },
+                    WireMdbxR3aTrialOutcome {
+                        amount: WireR3aAmount::Text("custom-label".to_string()),
+                        ok: true,
+                        timed_out: false,
+                        evm_error: None,
+                        exec: Some(WireR3aExecFields {
+                            status_ok: false,
+                            gas_used: 90_000,
+                            pre_refund_inner_gas_used: Some(68_000),
+                            pre_balance: U256::from(500u64),
+                            post_balance: U256::from(400u64),
+                            gross_profit_negative: true,
+                            gross_profit_abs: U256::from(100u64),
+                            return_data: Bytes::new(),
+                            error: Some("revert".to_string()),
+                        }),
+                    },
+                ],
+            }],
+            l2_mdbx_reads: 99,
+            exec_ms: 2.25,
+        };
+        let enc_r3a_resp = encode_mdbx_r3a_resp(&r3a_resp);
+        assert_eq!(decode_mdbx_r3a_resp(&enc_r3a_resp).unwrap(), r3a_resp);
+
+        // 4. Truncation at EVERY byte offset + trailing byte rejection across all 6 messages!
+        for cut in 0..enc_de_req.len() {
+            assert!(decode_mdbx_dirty_edge_req(&enc_de_req[..cut]).is_err());
+        }
+        for cut in 0..enc_de_resp.len() {
+            assert!(decode_mdbx_dirty_edge_resp(&enc_de_resp[..cut]).is_err());
+        }
+        for cut in 0..enc_r2_req.len() {
+            assert!(decode_mdbx_r2_req(&enc_r2_req[..cut]).is_err());
+        }
+        for cut in 0..enc_r2_resp.len() {
+            assert!(decode_mdbx_r2_resp(&enc_r2_resp[..cut]).is_err());
+        }
+        for cut in 0..enc_r3a_req.len() {
+            assert!(decode_mdbx_r3a_req(&enc_r3a_req[..cut]).is_err());
+        }
+        for cut in 0..enc_r3a_resp.len() {
+            assert!(decode_mdbx_r3a_resp(&enc_r3a_resp[..cut]).is_err());
+        }
+        for (buf, check) in [
+            (&enc_de_req, (|b: &[u8]| decode_mdbx_dirty_edge_req(b).is_err()) as fn(&[u8]) -> bool),
+            (&enc_de_resp, |b| decode_mdbx_dirty_edge_resp(b).is_err()),
+            (&enc_r2_req, |b| decode_mdbx_r2_req(b).is_err()),
+            (&enc_r2_resp, |b| decode_mdbx_r2_resp(b).is_err()),
+            (&enc_r3a_req, |b| decode_mdbx_r3a_req(b).is_err()),
+            (&enc_r3a_resp, |b| decode_mdbx_r3a_resp(b).is_err()),
+        ] {
+            let mut tail = buf.clone();
+            tail.push(0x00);
+            assert!(check(&tail), "trailing byte must be rejected");
+        }
+
+        // 5. witnessed_slots overflow (> MAX_WITNESSED_SLOTS = 256) rejected cleanly!
+        let mut overflow_w = WireWriter::with_capacity(64);
+        overflow_w.write_header(MSG_MDBX_DIRTY_EDGE_RESP, MDBX_RESP_FLAG_OK);
+        overflow_w.write_u32(1); // threads_used
+        overflow_w.write_u64(0); // l2_mdbx_reads
+        overflow_w.write_f64(0.1); // exec_ms
+        overflow_w.write_u16(0); // missing bundles
+        overflow_w.write_u32(1); // 1 result
+        overflow_w.write_u8(DE_OUT_OK | DE_OUT_STATUS_OK | DE_OUT_HAS_WITNESSED_SLOTS);
+        overflow_w.write_u64(21_000); // gas_used
+        overflow_w.write_bytes_u32(&[]); // return_data
+        overflow_w.write_u16((MAX_WITNESSED_SLOTS + 1) as u16); // 257 > 256!
+        assert!(matches!(
+            decode_mdbx_dirty_edge_resp(&overflow_w.into_vec()),
+            Err(WireError::CountLimitExceeded {
+                label: "witnessed_slots",
+                count: 257,
+                max: 256
+            })
+        ));
+
+        // 5b. Direct encoder fail-closed: witnessed_slots.len() > 256 MUST set unwitnessed_account_read=true & emit 0 slots (never silently truncate)!
+        let slots_257: Vec<(Address, B256)> = (0u64..=MAX_WITNESSED_SLOTS as u64)
+            .map(|i| (Address::repeat_byte(0x77), B256::from(U256::from(i).to_be_bytes::<32>())))
+            .collect();
+        let enc_overflow_fail_closed = encode_mdbx_dirty_edge_resp(&WireMdbxDirtyEdgeResp {
+            ok: true,
+            stale_tip: false,
+            state_masking_active: false,
+            fallback_reason: None,
+            missing_code_bundle_ids: vec![],
+            threads_used: 1,
+            results: vec![WireMdbxDirtyEdgeOutcome {
+                id: Some("e-257".to_string()),
+                ok: true,
+                status_ok: true,
+                gas_used: 50_000,
+                return_data: Bytes::from_static(&[0x01]),
+                error: None,
+                witnessed_slots: slots_257,
+                unwitnessed_account_read: false,
+            }],
+            l2_mdbx_reads: 1,
+            exec_ms: 0.5,
+        });
+        let dec_overflow_fail_closed = decode_mdbx_dirty_edge_resp(&enc_overflow_fail_closed).unwrap();
+        assert_eq!(dec_overflow_fail_closed.results.len(), 1);
+        assert!(dec_overflow_fail_closed.results[0].unwitnessed_account_read);
+        assert!(dec_overflow_fail_closed.results[0].witnessed_slots.is_empty());
+
+        // 6. Wrong message kind rejected cleanly!
+        assert!(matches!(
+            decode_mdbx_dirty_edge_req(&enc_r2_req),
+            Err(WireError::UnexpectedKind { expected: 11, got: 13 })
+        ));
+        assert!(matches!(
+            decode_mdbx_r3a_resp(&enc_r2_resp),
+            Err(WireError::UnexpectedKind { expected: 16, got: 14 })
+        ));
+
+        // 7. 500-iter PRNG fuzz across msgs 11..16 (must never panic or OOM)
+        let mut seed: u64 = 0xd1b5_4a32_d192_ed03;
+        let mut next_byte = || -> u8 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed & 0xff) as u8
+        };
+        for iter in 0..500 {
+            let len = (iter % 256) + 8;
+            let mut fuzzed = vec![0u8; len];
+            for b in &mut fuzzed {
+                *b = next_byte();
+            }
+            if iter % 2 == 0 {
+                fuzzed[0..4].copy_from_slice(&WIRE_MAGIC);
+                fuzzed[4..6].copy_from_slice(&WIRE_VERSION.to_le_bytes());
+                fuzzed[6] = ((iter / 2) % 6 + 11) as u8;
+            }
+            let _ = decode_mdbx_dirty_edge_req(&fuzzed);
+            let _ = decode_mdbx_dirty_edge_resp(&fuzzed);
+            let _ = decode_mdbx_r2_req(&fuzzed);
+            let _ = decode_mdbx_r2_resp(&fuzzed);
+            let _ = decode_mdbx_r3a_req(&fuzzed);
+            let _ = decode_mdbx_r3a_resp(&fuzzed);
+        }
+    }
+
+    #[test]
+    fn mdbx_msgs_11_to_16_ts_cross_language_golden_parity() {
+        // Exact hex buffers encoded by TypeScript `hot-wire-codec.ts` for msgs 11..16.
+        // Proves 100% bit-for-bit Rust <-> TS wire compatibility on every message type!
+        let m11_ts = hex::decode(
+            "4d56573101000b0701000000000000004242424242424242424242424242424242424242424242424242424242424242b9459701000000008c4d2b6b00000000008793030000000000ca9a3b00000000484848484848484848484848484848484848484801111111111111111111111111111111111111111111111111111111111111111100000600000000000010000000000000000000000000000004000000960000000100010700625f6f776e6572010500625f726563010020202020202020202020202020202020202020200100000010101010101010101010101010101010101010103b00000000000000000000000000000000000000000000000000000000000000640300000000000000010700625f6f776e657201000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000020100000002006530101010101010101010101010101010101010101077777777777777777777777777777777777777770720a1070000000000000000000000000000000000000000000000000000000000000000000000000500ca9a3b00000000303030303030303030303030303030303030303004000000deadbeef",
+        )
+        .unwrap();
+        let m12_ts = hex::decode(
+            "4d56573101000c01040000000700000000000000000000000000f83f0000010000001b02006530085200000000000002000000abcd010077777777777777777777777777777777777777770000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .unwrap();
+        let m13_ts = hex::decode(
+            "4d56573101000d0101000000000000004242424242424242424242424242424242424242424242424242424242424242b9459701000000008c4d2b6b00000000008793030000000000ca9a3b00000000484848484848484848484848484848484848484801111111111111111111111111111111111111111111111111111111111111111100000600000000000010000000000000000000000000000006000000640000000100010700625f6f776e65720100000010101010101010101010101010101010101010103b00000000000000000000000000000000000000000000000000000000000000640300000000000000010700625f6f776e65720100000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002010000000300736230000001001010101010101010101010101010101010101010777777777777777777777777777777777777777702400d03000000000000ca9a3b00000000020000001234",
+        )
+        .unwrap();
+        let m14_ts = hex::decode(
+            "4d56573101000e010500000000000000000000000000e03f000001000000090300736230010003006000000000000000100000000000000100000001",
+        )
+        .unwrap();
+        let m15_ts = hex::decode(
+            "4d56573101000f0101000000000000004242424242424242424242424242424242424242424242424242424242424242b9459701000000008c4d2b6b00000000008793030000000000ca9a3b00000000484848484848484848484848484848484848484801111111111111111111111111111111111111111111111111111111111111111100000600000000000010000000000000000000000000000002000000500000000100010700625f6f776e65720100000010101010101010101010101010101010101010103b00000000000000000000000000000000000000000000000000000000000000640300000000000000010700625f6f776e65720100000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002010000000200633077777777777777777777777777777777777777772020202020202020202020202020202020202020101010101010101010101010101010101010101013000000000000000000000000000000000000000000000000000000000000000000ca9a3b00000000e0930400000000000000010014000000000024000000111111110000000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000000fa0000000000000000000000000000000000000000000000000000000000000028",
+        )
+        .unwrap();
+        let m16_ts = hex::decode(
+            "4d565731010010010900000000000000000000000000024000000100000003020063300200990000000000000000000000000000000000000000000000000000000000000000fa00700000000000000020000000000000000000000000000000000000000000000000000000000000000000000000006400000000000000000000000000000000000000000000000000000000000000fa00000000000000000000000000000000000000000000000000000000000000960100000001b90000000000000000000000000000000000000000000000000000000000000000280070000000000000002000000000000000000000000000000000000000000000000000000000000000000000000000640000000000000000000000000000000000000000000000000000000000000028000000000000000000000000000000000000000000000000000000000000003c00000000",
+        )
+        .unwrap();
+
+        let d11 = decode_mdbx_dirty_edge_req(&m11_ts).unwrap();
+        assert_eq!(d11.chain_id, 1);
+        assert_eq!(d11.blob_base_fee, Some(0x1000));
+        assert_eq!(d11.harness_addresses, vec![Address::repeat_byte(0x20)]);
+        assert_eq!(d11.shared_state_overrides[0].state_clear, true);
+        assert_eq!(d11.edges[0].data, Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]));
+        assert_eq!(encode_mdbx_dirty_edge_req(&d11), m11_ts);
+
+        let d12 = decode_mdbx_dirty_edge_resp(&m12_ts).unwrap();
+        assert!(d12.ok);
+        assert_eq!(d12.threads_used, 4);
+        assert_eq!(d12.l2_mdbx_reads, 7);
+        assert_eq!(d12.results[0].witnessed_slots, vec![(Address::repeat_byte(0x77), B256::ZERO)]);
+        assert_eq!(encode_mdbx_dirty_edge_resp(&d12), m12_ts);
+
+        let d13 = decode_mdbx_r2_req(&m13_ts).unwrap();
+        assert_eq!(d13.envelopes[0].id.as_deref(), Some("sb0"));
+        assert_eq!(d13.envelopes[0].calls[0].data, Bytes::from_static(&[0x12, 0x34]));
+        assert_eq!(encode_mdbx_r2_req(&d13), m13_ts);
+
+        let d14 = decode_mdbx_r2_resp(&m14_ts).unwrap();
+        assert!(d14.ok);
+        assert_eq!(d14.outcomes[0].calls[0].pre_refund_inner_gas_used, Some(0x1000));
+        assert_eq!(encode_mdbx_r2_resp(&d14), m14_ts);
+
+        let d15 = decode_mdbx_r3a_req(&m15_ts).unwrap();
+        assert_eq!(d15.cycles[0].id.as_deref(), Some("c0"));
+        assert_eq!(encode_mdbx_r3a_req(&d15), m15_ts);
+
+        let d16 = decode_mdbx_r3a_resp(&m16_ts).unwrap();
+        assert!(d16.ok);
+        assert_eq!(d16.cycles[0].trials[0].exec.as_ref().unwrap().gross_profit_negative, false);
+        assert_eq!(d16.cycles[0].trials[0].exec.as_ref().unwrap().gross_profit_abs, U256::from(150u64));
+        assert_eq!(d16.cycles[0].trials[1].exec.as_ref().unwrap().gross_profit_negative, true);
+        assert_eq!(d16.cycles[0].trials[1].exec.as_ref().unwrap().gross_profit_abs, U256::from(60u64));
+        assert_eq!(encode_mdbx_r3a_resp(&d16), m16_ts);
     }
 }

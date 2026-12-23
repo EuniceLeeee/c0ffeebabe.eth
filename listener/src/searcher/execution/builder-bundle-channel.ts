@@ -27,6 +27,7 @@ import {
   type BackrunRedactionSecrets,
 } from "../backrun/types.js";
 import { backrunTargets, signBackrunTarget, type BackrunTarget } from "./backrun-targets.js";
+import { normalizeBackrunTargetBlockSpan, type BackrunTargetBlockSpan } from "./execution-core.js";
 import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
 import {
   DEFAULT_CREDIT_LIVE_MARKER_PATH,
@@ -233,9 +234,10 @@ export interface BuilderBundleExecutorOptions {
   readonly signerPrivateKey?: string;
   readonly executorAddress?: string;
   readonly chainId?: number;
-  /** Number of consecutive target blocks to cover per wave: `1` (targetBlock only) or
-   *  `2` (targetBlock and targetBlock + 1 in parallel with the same nonce). Defaults to `1`. */
-  readonly targetBlockSpan?: 1 | 2;
+  /** Number of consecutive target blocks to cover per wave: `1` (targetBlock only),
+   *  `2` (targetBlock..targetBlock+1), or `3` (targetBlock..targetBlock+2 in parallel with
+   *  the same nonce and compounded +12.5%/block baseFee headroom). Defaults to `1`. */
+  readonly targetBlockSpan?: BackrunTargetBlockSpan;
   readonly creditLiveMarkerPath?: string;
   readonly resolveEdgeForStandingGuard?: (edgeId: string) => StandingGuardEdge | undefined;
   readonly resolveVictimRawTx?: (victimTxHash: string) => string | undefined;
@@ -615,7 +617,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
   readonly replacementDomain: BuilderReplacementDomain;
   readonly dryRun: boolean;
   readonly allowOurTxRevert: boolean;
-  readonly targetBlockSpan: 1 | 2;
+  readonly targetBlockSpan: BackrunTargetBlockSpan;
   readonly httpTimeoutMs: number | undefined;
   readonly builders: readonly BuilderEndpoint[];
   private readonly minNetProfitWei: bigint;
@@ -699,7 +701,10 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     }
     this.dryRun = opts.dryRun ?? true;
     this.allowOurTxRevert = this.bundleMode !== "victim-backrun" ? false : (opts.allowOurTxRevert ?? false);
-    this.targetBlockSpan = this.bundleMode !== "victim-backrun" ? 1 : (opts.targetBlockSpan === 2 ? 2 : 1);
+    this.targetBlockSpan =
+      this.bundleMode !== "victim-backrun"
+        ? 1
+        : normalizeBackrunTargetBlockSpan(opts.targetBlockSpan, 1);
     if (opts.httpTimeoutMs !== undefined) {
       if (!Number.isFinite(opts.httpTimeoutMs) || opts.httpTimeoutMs <= 0) {
         throw new Error(`BuilderBundleExecutor httpTimeoutMs must be a positive number, got ${opts.httpTimeoutMs}`);
@@ -1538,6 +1543,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
           rejectedReason: "cancelled_before_dequeue",
         };
       }
+      const resolvedOriginHeadNumber =
+        wave.originHeadNumber ?? (wave.parentBlockHash ? wave.targetBlock - 1 : undefined);
       return this.dispatchBackrunInternal(
         {
           ...(signedSubmissionId ? { submissionId: signedSubmissionId } : {}),
@@ -1547,7 +1554,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
           targetBlock: target.targetBlock,
           replacementUuid: target.replacementUuid,
           ...(wave.parentBlockHash ? { parentBlockHash: wave.parentBlockHash } : {}),
-          ...(wave.originHeadNumber !== undefined ? { originHeadNumber: wave.originHeadNumber } : {}),
+          ...(resolvedOriginHeadNumber !== undefined ? { originHeadNumber: resolvedOriginHeadNumber } : {}),
           ...(victimSource ? { victimSource } : {}),
           ...(wave.prefixTxCount !== undefined ? { prefixTxCount: wave.prefixTxCount } : {}),
           ...(wave.chainedPriorNonce !== undefined ? { chainedPriorNonce: wave.chainedPriorNonce } : {}),

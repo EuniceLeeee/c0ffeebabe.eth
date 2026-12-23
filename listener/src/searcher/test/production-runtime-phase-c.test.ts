@@ -891,10 +891,10 @@ test("R02 + R03 + R07: non-default SEARCHER_BACKRUN_MIN_NET_WEI & targetBlockSpa
       `R02: State-Stream replay channel must accept wave at SEARCHER_BACKRUN_MIN_NET_WEI, got ${JSON.stringify(ssAccept.waveDispositions)}`,
     );
 
-    // R03: Source identity preserved + State-Stream hard-lock span=1 + SERVO configurable/recorded span 1|2
+    // R03: Source identity preserved + State-Stream hard-lock span=1 + SERVO unified default span=3 and configurable/recorded span 1|2|3
     const preservedServoTx = pendingTxFromRpc({ hash: "0x" + "aa".repeat(32), from: "0x" + "11".repeat(20), to: "0x" + "22".repeat(20), input: "0x" }, "servo");
     assert.equal(preservedServoTx.source, "servo");
-    assert.equal(resolveBackrunChannelConfig({ channel: "servo", env: envSpan2 }).targetBlockSpan, 1);
+    assert.equal(resolveBackrunChannelConfig({ channel: "servo", env: envSpan2 }).targetBlockSpan, 3);
     assert.equal(
       resolveBackrunChannelConfig({ channel: "servo", env: { ...envSpan2, SEARCHER_SERVO_TARGET_BLOCK_SPAN: "2" } }).targetBlockSpan,
       2,

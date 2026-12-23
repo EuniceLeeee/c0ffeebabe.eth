@@ -23,6 +23,7 @@ import {
   type BackrunRedactionSecrets,
 } from "../backrun/types.js";
 import { backrunTargets, signBackrunTarget, type BackrunTarget } from "./backrun-targets.js";
+import { normalizeBackrunTargetBlockSpan, type BackrunTargetBlockSpan } from "./execution-core.js";
 import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -176,7 +177,9 @@ export interface MevShareExecutorOptions {
   readonly signerPrivateKey?: string;
   readonly executorAddress?: string;
   readonly chainId?: number;
-  readonly targetBlockSpan?: 1 | 2;
+  /** Number of consecutive target blocks to cover per wave (`1`, `2`, or `3` in parallel with
+   *  the same nonce and compounded +12.5%/block baseFee headroom). Defaults to `1`. */
+  readonly targetBlockSpan?: BackrunTargetBlockSpan;
   readonly creditLiveMarkerPath?: string;
   readonly resolveEdgeForStandingGuard?: (edgeId: string) => StandingGuardEdge | undefined;
   readonly provider?: Pick<ethers.JsonRpcProvider, "getBalance" | "getCode">;
@@ -229,7 +232,7 @@ function isMevShareBundleStaleForHead(
 export class MevShareExecutor implements BackrunBundleExecutor {
   readonly name = "mev-share-executor";
   readonly dryRun: boolean;
-  readonly targetBlockSpan: 1 | 2;
+  readonly targetBlockSpan: BackrunTargetBlockSpan;
   private readonly minNetProfitWei: bigint;
   private readonly creditMarkerPath: string;
   private readonly wallet?: ethers.Wallet;
@@ -253,7 +256,7 @@ export class MevShareExecutor implements BackrunBundleExecutor {
     });
     this.endpointUrl = resolvedUrl;
     this.dryRun = opts.dryRun ?? true;
-    this.targetBlockSpan = opts.targetBlockSpan === 2 ? 2 : 1;
+    this.targetBlockSpan = normalizeBackrunTargetBlockSpan(opts.targetBlockSpan, 1);
     this.minNetProfitWei = opts.minNetProfitWei ?? 1_000_000_000_000n;
     this.creditMarkerPath =
       opts.creditLiveMarkerPath ??
@@ -562,6 +565,8 @@ export class MevShareExecutor implements BackrunBundleExecutor {
         };
       }
 
+      const resolvedOriginHeadNumber =
+        wave.originHeadNumber ?? (wave.parentBlockHash ? wave.targetBlock - 1 : undefined);
       return this.submitBackrun(
         {
           victimTxHash: wave.victimTxHash,
@@ -570,7 +575,7 @@ export class MevShareExecutor implements BackrunBundleExecutor {
           targetBlock: target.targetBlock,
           replacementUuid: target.replacementUuid,
           ...(wave.parentBlockHash ? { parentBlockHash: wave.parentBlockHash } : {}),
-          ...(wave.originHeadNumber !== undefined ? { originHeadNumber: wave.originHeadNumber } : {}),
+          ...(resolvedOriginHeadNumber !== undefined ? { originHeadNumber: resolvedOriginHeadNumber } : {}),
           victimSource: "mev-share",
           bucket: "mev-share",
           expectedGrossProfitWeth: wave.expectedGrossProfitWeth,
@@ -595,8 +600,19 @@ export class MevShareExecutor implements BackrunBundleExecutor {
 
     const targets = backrunTargets(wave, this.targetBlockSpan, this.minNetProfitWei);
     if (targets.length === 1) return submitSingleTarget(wave);
-    const results = await Promise.all(targets.map((t) => submitSingleTarget(t)));
-    return results[0]!;
+    const settled = await Promise.allSettled(targets.map((t) => submitSingleTarget(t)));
+    for (let i = 1; i < settled.length; i++) {
+      const outcome = settled[i]!;
+      if (outcome.status === "rejected") {
+        this.opts.onLog?.(
+          "warn",
+          `[searcher/mev-share-channel] target=${targets[i]!.targetBlock} multi-block follow-up failed (isolated from N+1): ${outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason)}`,
+        );
+      }
+    }
+    const primary = settled[0]!;
+    if (primary.status === "rejected") throw primary.reason;
+    return primary.value;
   }
 
   async submitBackrun(

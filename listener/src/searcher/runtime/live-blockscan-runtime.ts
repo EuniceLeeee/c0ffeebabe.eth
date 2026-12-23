@@ -2998,6 +2998,260 @@ export async function computeLiveEngineIdentity(input: {
   });
 }
 
+export const VERIFIED_OBSERVED_HEADERS_MAX_ENTRIES = 64;
+
+export type CachedBlockScanObservedHeader = BlockScanObservedHeader & {
+  readonly topLevelCallTargets?: readonly string[];
+};
+
+export interface VerifiedObservedHeaderCache {
+  readonly remember: (block: BlockScanObservedHeader) => CachedBlockScanObservedHeader;
+  readonly get: (hash: string) => CachedBlockScanObservedHeader | undefined;
+  readonly peek: (hash: string) => CachedBlockScanObservedHeader | undefined;
+  readonly values: () => IterableIterator<CachedBlockScanObservedHeader>;
+  readonly size: () => number;
+}
+
+export function createVerifiedObservedHeaderCache(
+  maxEntries = VERIFIED_OBSERVED_HEADERS_MAX_ENTRIES,
+): VerifiedObservedHeaderCache {
+  if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) {
+    throw new Error(`invalid verified observed header cache size: ${maxEntries}`);
+  }
+  const byHash = new Map<string, CachedBlockScanObservedHeader>();
+  const freezeList = (items: readonly string[]): readonly string[] =>
+    Object.isFrozen(items) ? items : Object.freeze([...items]);
+  const remember = (block: BlockScanObservedHeader): CachedBlockScanObservedHeader => {
+    const hash = block.hash.toLowerCase();
+    const topLevelCallTargets =
+      (block as { readonly topLevelCallTargets?: readonly string[] }).topLevelCallTargets ??
+      observedBlockTopLevelTargets(block);
+    const observed: CachedBlockScanObservedHeader = Object.freeze({
+      number: block.number,
+      hash,
+      parentHash: block.parentHash.toLowerCase(),
+      transactionHashes: freezeList(block.transactionHashes),
+      ...(block.passiveTouchedAddresses !== undefined
+        ? { passiveTouchedAddresses: freezeList(block.passiveTouchedAddresses) }
+        : {}),
+      timestamp: block.timestamp,
+      baseFeePerGas: block.baseFeePerGas,
+      gasUsed: block.gasUsed,
+      gasLimit: block.gasLimit,
+      ...(topLevelCallTargets !== undefined
+        ? { topLevelCallTargets: freezeList(topLevelCallTargets) }
+        : {}),
+    });
+    byHash.delete(hash);
+    byHash.set(hash, observed);
+    while (byHash.size > maxEntries) {
+      const oldest = byHash.keys().next().value;
+      if (oldest === undefined) break;
+      byHash.delete(oldest);
+    }
+    return observed;
+  };
+  const peek = (hash: string): CachedBlockScanObservedHeader | undefined =>
+    byHash.get(hash.toLowerCase());
+  const get = (hash: string): CachedBlockScanObservedHeader | undefined => {
+    const key = hash.toLowerCase();
+    const cached = byHash.get(key);
+    if (cached !== undefined) {
+      // Refresh LRU recency so repeated reorg recovery retries cannot evict the orphan header.
+      byHash.delete(key);
+      byHash.set(key, cached);
+    }
+    return cached;
+  };
+  return Object.freeze({
+    remember,
+    get,
+    peek,
+    values: () => byHash.values(),
+    size: () => byHash.size,
+  });
+}
+
+export interface LiveReorgActivityReaderDeps {
+  readonly headerCache: VerifiedObservedHeaderCache;
+  readonly readCanonicalHeader: (
+    number: number,
+    range: ActivityRangeControl,
+  ) => Promise<CachedBlockScanObservedHeader>;
+  readonly fetchHeaderByHash: (
+    hash: string,
+    range: ActivityRangeControl,
+  ) => Promise<BlockScanObservedHeader>;
+  readonly requireCoverage: <
+    T extends { readonly passiveTouchedAddresses?: readonly string[] },
+  >(
+    header: T,
+  ) => T;
+  readonly onObservedHeader?: (raw: BlockScanObservedHeader) => void;
+  readonly activityProvider: Pick<BlockScanActivityPrefetch, "withBlockActivity"> &
+    BlockTouchedProvider;
+  readonly poolManager: string;
+  readonly resolver: BlockTouchedStateKeyResolver | undefined;
+  readonly readOptions: BlockTouchedReadOptions;
+}
+
+/**
+ * Reorg two-branch activity collector backed by the runtime's in-memory observed
+ * header cache and hash-keyed retained touched-state-keys cache.
+ *
+ * Pruned minimal nodes (e.g. Reth `--minimal`) immediately evict orphaned blocks
+ * from `eth_getBlockByHash` / `eth_getLogs({ blockHash })`. Consulting the
+ * in-memory caches first allows recovering 1..N block reorgs over already-processed
+ * orphans with zero RPCs for the orphaned blocks, while failing closed on genuinely
+ * unknown / uncached orphans that the node cannot serve.
+ */
+export function createLiveReorgActivityReader(
+  deps: LiveReorgActivityReaderDeps,
+): NonNullable<BlockScanRuntimeLoopDependencies["readReorgActivity"]> {
+  return async (number, header, range) => {
+    if (header.number !== number || header.transactionHashes === undefined) {
+      throw new Error("reorg recovery lacks target activity anchor");
+    }
+    const targetTopTargets =
+      (header as { readonly topLevelCallTargets?: readonly string[] }).topLevelCallTargets ??
+      observedBlockTopLevelTargets(header as BlockScanObservedHeader);
+    const target = deps.requireCoverage({
+      ...header,
+      transactionHashes: header.transactionHashes,
+      ...(targetTopTargets !== undefined ? { topLevelCallTargets: targetTopTargets } : {}),
+    });
+    return collectReorgActivity({
+      previousSource: range.previousSource,
+      target,
+      signal: range.signal,
+      deadlineAtMs: range.deadlineAtMs!,
+      readCanonicalHeader: (n) => deps.readCanonicalHeader(n, range),
+      readHeaderByHash: async (hash) => {
+        if (range.signal?.aborted) {
+          throw new StateCallAbortedError("source header signal aborted", "signal");
+        }
+        if (range.deadlineAtMs !== undefined && Date.now() >= range.deadlineAtMs) {
+          throw new StateCallAbortedError("source header deadline aborted", "deadline");
+        }
+        const cached = deps.headerCache.get(hash);
+        if (cached !== undefined && cached.transactionHashes !== undefined) {
+          return deps.requireCoverage(cached);
+        }
+        const fetched = await deps.fetchHeaderByHash(hash, range);
+        deps.onObservedHeader?.(fetched);
+        return deps.requireCoverage(deps.headerCache.remember(fetched));
+      },
+      readTouched: (n, anchor, control) =>
+        deps.activityProvider.withBlockActivity(
+          anchor.hash,
+          () =>
+            readRetainedBlockTouchedStateKeys(
+              deps.activityProvider,
+              n,
+              deps.poolManager,
+              anchor,
+              deps.resolver,
+              control,
+              deps.readOptions,
+            ),
+          control,
+        ),
+    });
+  };
+}
+
+/**
+ * Best-effort pre-warm of hash-keyed retained touched-state-keys for a restored
+ * live continuation anchor so an immediate post-restart reorg of that anchor on
+ * a pruned `--minimal` node still recovers with zero orphan RPCs.
+ */
+export async function prewarmRestoredContinuationAnchorActivity(input: {
+  readonly headerCache: VerifiedObservedHeaderCache;
+  readonly sourceBlockHash: string;
+  readonly activityProvider: BlockTouchedProvider;
+  readonly poolManager: string;
+  readonly resolver: BlockTouchedStateKeyResolver | undefined;
+  readonly mode: "trace" | "logs-shadow" | "logs";
+  readonly signal?: AbortSignal;
+  readonly deadlineAtMs?: number;
+}): Promise<boolean> {
+  const anchorHeader = input.headerCache.peek(input.sourceBlockHash);
+  if (
+    anchorHeader === undefined ||
+    anchorHeader.transactionHashes === undefined ||
+    anchorHeader.passiveTouchedAddresses === undefined
+  ) {
+    return false;
+  }
+  const deadlineAtMs = input.deadlineAtMs ?? Date.now() + 15_000;
+  if (!Number.isFinite(deadlineAtMs)) {
+    throw new Error("invalid continuation anchor prewarm deadline");
+  }
+  input.signal?.throwIfAborted();
+  if (deadlineAtMs <= Date.now()) {
+    throw new StateCallAbortedError("retained activity prewarm deadline exceeded", "deadline");
+  }
+  const readPromise = readRetainedBlockTouchedStateKeys(
+    input.activityProvider,
+    anchorHeader.number,
+    input.poolManager,
+    {
+      hash: anchorHeader.hash,
+      parentHash: anchorHeader.parentHash,
+      transactionHashes: anchorHeader.transactionHashes,
+      passiveTouchedAddresses: anchorHeader.passiveTouchedAddresses,
+      ...(anchorHeader.topLevelCallTargets !== undefined
+        ? { topLevelCallTargets: anchorHeader.topLevelCallTargets }
+        : {}),
+    },
+    input.resolver,
+    {
+      ...(input.signal !== undefined ? { signal: input.signal } : {}),
+      deadlineAtMs,
+    },
+    {
+      mode: input.mode,
+      skipDiagnostics: true,
+    },
+  );
+  // Prevent unhandledRejection if the deadline/abort race settles before a hung RPC fails later.
+  void readPromise.catch(() => {});
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    const cancellation = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(
+        () =>
+          reject(
+            new StateCallAbortedError(
+              "retained activity prewarm deadline exceeded",
+              "deadline",
+            ),
+          ),
+        Math.min(2_147_483_647, Math.max(0, deadlineAtMs - Date.now())),
+      );
+      timer.unref?.();
+      if (input.signal !== undefined) {
+        onAbort = () =>
+          reject(
+            input.signal!.reason ??
+              new StateCallAbortedError("retained activity prewarm aborted", "signal"),
+          );
+        if (input.signal.aborted) {
+          onAbort();
+        } else {
+          input.signal.addEventListener("abort", onAbort, { once: true });
+        }
+      }
+    });
+    await Promise.race([readPromise, cancellation]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (onAbort !== undefined) input.signal?.removeEventListener("abort", onAbort);
+  }
+  return true;
+}
+
 export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanRuntimeInput) {
   const env = input.env ?? process.env;
   const isolatedDirs = input.dirs ? assertIsolatedRuntimeDirs(input.dirs) : undefined;
@@ -3612,29 +3866,12 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
   let resolveBaselineEdgePricingDigests:
     | ((pricing: import("../strict-current-runtime-coordinator.js").HistoricalPricingBaseline) => ReadonlyMap<string, string>)
     | undefined;
-  const verifiedObservedHeaders = new Map<string, BlockScanObservedHeader>();
-  const rememberObservedHeader = (block: BlockScanObservedHeader): BlockScanObservedHeader => {
-    const hash = block.hash.toLowerCase();
-    const observed: BlockScanObservedHeader = Object.freeze({
-      number: block.number,
-      hash,
-      parentHash: block.parentHash.toLowerCase(),
-      transactionHashes: block.transactionHashes,
-      passiveTouchedAddresses: block.passiveTouchedAddresses,
-      timestamp: block.timestamp,
-      baseFeePerGas: block.baseFeePerGas,
-      gasUsed: block.gasUsed,
-      gasLimit: block.gasLimit,
-    });
-    verifiedObservedHeaders.delete(hash);
-    verifiedObservedHeaders.set(hash, observed);
-    while (verifiedObservedHeaders.size > 16) {
-      const oldest = verifiedObservedHeaders.keys().next().value;
-      if (oldest === undefined) break;
-      verifiedObservedHeaders.delete(oldest);
-    }
-    return observed;
-  };
+  const verifiedObservedHeaders = createVerifiedObservedHeaderCache(
+    VERIFIED_OBSERVED_HEADERS_MAX_ENTRIES,
+  );
+  const rememberObservedHeader = (
+    block: BlockScanObservedHeader,
+  ): CachedBlockScanObservedHeader => verifiedObservedHeaders.remember(block);
   const startupExecutionPreflight = blockScanRethTransportScheduler
     ? createLiveStartupExecutionPreflight({
         rpcUrl,
@@ -3646,7 +3883,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         simRejects: blockScanSimRejects,
         environment: env,
         getVerifiedHeader: (source) =>
-          verifiedObservedHeaders.get(source.hash.toLowerCase()),
+          verifiedObservedHeaders.peek(source.hash),
       })
     : undefined;
 
@@ -3789,8 +4026,8 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         initialCatchupTracker.onPricingRecorded(publication.snapshot);
         // Wake latency-critical pricing listeners (Backrun overlay + State-Stream/Mempool head)
         // BEFORE diagnostic radar delta syncing and background continuation capture.
-        const publishedHeader = verifiedObservedHeaders.get(
-          publication.snapshot.sourceBlockHash.toLowerCase(),
+        const publishedHeader = verifiedObservedHeaders.peek(
+          publication.snapshot.sourceBlockHash,
         );
         for (const listener of pricingListeners) {
           try {
@@ -4402,9 +4639,11 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         }
       | undefined;
     if (restored) {
+      let restoredLagBlocks: number | undefined;
       if (!historicalReadOnly) {
         const currentHeadNumber = await provider.getBlockNumber();
         const lagBlocks = currentHeadNumber - restored.pricing.pricing.sourceBlock;
+        restoredLagBlocks = lagBlocks;
         if (lagBlocks > LIVE_AUTO_CONTINUATION_MAX_LAG_BLOCKS) {
           throw new ContinuationMismatchError(
             `live continuation lag ${lagBlocks} blocks exceeds max auto-catchup bound ${LIVE_AUTO_CONTINUATION_MAX_LAG_BLOCKS}; use --fresh-prices explicitly`,
@@ -4415,6 +4654,32 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       await validateLiveContinuationAnchors(restored, blockScanAmountReference, (number) =>
         frozenProducerTopology.observeHeader(number),
       );
+      if (
+        !historicalReadOnly &&
+        restoredLagBlocks !== undefined &&
+        restoredLagBlocks >= 0 &&
+        restoredLagBlocks <= VERIFIED_OBSERVED_HEADERS_MAX_ENTRIES
+      ) {
+        try {
+          await prewarmRestoredContinuationAnchorActivity({
+            headerCache: verifiedObservedHeaders,
+            sourceBlockHash: restored.pricing.pricing.sourceBlockHash,
+            activityProvider: blockScanActivityProvider,
+            poolManager: ADDR.UNISWAP_V4_POOL_MANAGER,
+            resolver: strictRuntimeRoot.resolveBlockTouchedStateKeys,
+            mode: blockScanActivitySettings.mode,
+            signal: blockScanRuntimeAbort.signal,
+            deadlineAtMs: Date.now() + 15_000,
+          });
+        } catch (error) {
+          if (blockScanRuntimeAbort.signal.aborted) throw error;
+          console.warn(
+            `[searcher/live-continuation] anchor retained-activity prewarm skipped ` +
+              `block=${restored.pricing.pricing.sourceBlock} hash=${restored.pricing.pricing.sourceBlockHash}: ` +
+              `${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
       const restoredVerifiedQuotedIds = new Set<string>();
       const normalizedRefreshSelectors =
         forceRefreshSelectors && forceRefreshSelectors.size > 0
@@ -4631,9 +4896,9 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       ),
     ).catch(activityReadFailed);
     check();
-    const header = rememberObservedHeader(parseBlockScanObservedHeader(raw, number, blockScanChainId));
-    recordObservedBlockTxTargets(header);
-    return header;
+    const parsed = parseBlockScanObservedHeader(raw, number, blockScanChainId);
+    recordObservedBlockTxTargets(parsed);
+    return rememberObservedHeader(parsed);
   };
   const requireStartupCoverage = <
     T extends { readonly passiveTouchedAddresses?: readonly string[] },
@@ -4760,51 +5025,23 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     onPassSettled: () => {
       if (!priceWarmOnly || priceWarmCompleted) continuationWriter?.capture();
     },
-    readReorgActivity: async (number, header, range) => {
-      if (header.number !== number || header.transactionHashes === undefined) {
-        throw new Error("reorg recovery lacks target activity anchor");
-      }
-      const target = requireStartupCoverage({
-        ...header,
-        transactionHashes: header.transactionHashes,
-      });
-      return collectReorgActivity({
-        previousSource: range.previousSource,
-        target,
-        signal: range.signal,
-        deadlineAtMs: range.deadlineAtMs!,
-        readCanonicalHeader: (n) => readStartupHeader(n, range),
-        readHeaderByHash: async (hash) => {
-          const header = requireStartupCoverage(
-            rememberObservedHeader(
-              await readBlockScanObservedHeader(
-                rpcUrl,
-                blockScanChainId,
-                hash,
-                range,
-              ).catch(activityReadFailed),
-            ),
-          );
-          recordObservedBlockTxTargets(header);
-          return header;
-        },
-        readTouched: (n, anchor, control) =>
-          blockScanActivityProvider.withBlockActivity(
-            anchor.hash,
-            () =>
-              readRetainedBlockTouchedStateKeys(
-                blockScanActivityProvider,
-                n,
-                ADDR.UNISWAP_V4_POOL_MANAGER,
-                anchor,
-                strictRuntimeRoot.resolveBlockTouchedStateKeys,
-                control,
-                blockScanTouchedReadOptions,
-              ),
-            control,
-          ),
-      });
-    },
+    readReorgActivity: createLiveReorgActivityReader({
+      headerCache: verifiedObservedHeaders,
+      readCanonicalHeader: readStartupHeader,
+      fetchHeaderByHash: (hash, range) =>
+        readBlockScanObservedHeader(
+          rpcUrl,
+          blockScanChainId,
+          hash,
+          range,
+        ).catch(activityReadFailed),
+      requireCoverage: requireStartupCoverage,
+      onObservedHeader: recordObservedBlockTxTargets,
+      activityProvider: blockScanActivityProvider,
+      poolManager: ADDR.UNISWAP_V4_POOL_MANAGER,
+      resolver: strictRuntimeRoot.resolveBlockTouchedStateKeys,
+      readOptions: blockScanTouchedReadOptions,
+    }),
     ...(restoredContinuation
       ? {
           liveContinuation: {
@@ -5081,7 +5318,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     formatRing: formatBlockScanRing,
     submitAtomic(atomicInput) {
       const observedSourceHeader = historicalReadOnly
-        ? verifiedObservedHeaders.get(atomicInput.sourceBlockHash.toLowerCase())
+        ? verifiedObservedHeaders.peek(atomicInput.sourceBlockHash)
         : undefined;
       return maybeSubmitBlockScanAtomic({
         ...atomicInput,
@@ -5429,10 +5666,9 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       hash: snapshot.sourceBlockHash.toLowerCase(),
       generation: snapshot.generation,
     };
-    const header =
-      params.header ??
-      verifiedObservedHeaders.get(source.hash) ??
-      (await readBlockScanObservedHeader(
+    let header = params.header ?? verifiedObservedHeaders.peek(source.hash);
+    if (!header) {
+      const fetched = await readBlockScanObservedHeader(
         rpcUrl,
         blockScanChainId,
         source.hash,
@@ -5440,7 +5676,10 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
           signal: params.signal ?? blockScanRuntimeAbort.signal,
           deadlineAtMs: params.deadlineAtMs ?? Date.now() + 8_000,
         },
-      ));
+      );
+      recordObservedBlockTxTargets(fetched);
+      header = rememberObservedHeader(fetched);
+    }
     let lazyExecLegSession: ExecutionLegSessionHandle | undefined;
     const getOrOpenSession = (): ExecutionLegSessionHandle => {
       if (!lazyExecLegSession) {
@@ -5747,7 +5986,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
       await blockScanRuntimeLoop.waitForIdle();
     },
     headerFor: (hash: string): BlockScanObservedHeader | undefined =>
-      verifiedObservedHeaders.get(hash.toLowerCase()),
+      verifiedObservedHeaders.peek(hash),
     onCanonicalBlockLogs,
     latestPricingSnapshot: () => currentRuntimeCoordinator.latestPricingSnapshot(),
     strictRuntimeRoot: () => strictRuntimeRoot,

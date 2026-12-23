@@ -21,6 +21,7 @@ import {
   type BackrunRedactionSecrets,
 } from "../backrun/types.js";
 import { backrunTargets, signBackrunTarget, type BackrunTarget } from "./backrun-targets.js";
+import { normalizeBackrunTargetBlockSpan, type BackrunTargetBlockSpan } from "./execution-core.js";
 import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
 
 export const MEV_BLOCKER_HTTP_CANCEL_URL = "https://rpc.mevblocker.io";
@@ -45,7 +46,7 @@ export interface MevBlockerExecutorOptions {
   /** Number of consecutive target blocks to cover per wave: `1` (targetBlock only),
    *  `2` (targetBlock..targetBlock+1), or `3` (targetBlock..targetBlock+2 in parallel with
    *  the same nonce and compounded +12.5%/block baseFee headroom). Defaults to `1`. */
-  readonly targetBlockSpan?: 1 | 2 | 3;
+  readonly targetBlockSpan?: BackrunTargetBlockSpan;
   readonly creditLiveMarkerPath?: string;
   readonly resolveEdgeForStandingGuard?: (edgeId: string) => StandingGuardEdge | undefined;
   readonly provider?: Pick<ethers.JsonRpcProvider, "getBalance" | "getCode">;
@@ -102,7 +103,7 @@ function isMevBlockerBundleStaleForHead(
 export class MevBlockerExecutor implements BackrunBundleExecutor {
   readonly name = "mev-blocker-executor";
   readonly dryRun: boolean;
-  readonly targetBlockSpan: 1 | 2 | 3;
+  readonly targetBlockSpan: BackrunTargetBlockSpan;
   private readonly minNetProfitWei: bigint;
   private readonly creditMarkerPath: string;
   private readonly wallet?: ethers.Wallet;
@@ -134,7 +135,7 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
       allowLocalhostForTests: opts.allowLocalhostForTests,
     });
     this.dryRun = opts.dryRun ?? true;
-    this.targetBlockSpan = opts.targetBlockSpan === 3 ? 3 : opts.targetBlockSpan === 2 ? 2 : 1;
+    this.targetBlockSpan = normalizeBackrunTargetBlockSpan(opts.targetBlockSpan, 1);
     this.minNetProfitWei = opts.minNetProfitWei ?? 1_000_000_000_000n;
     this.creditMarkerPath =
       opts.creditLiveMarkerPath ??
@@ -421,6 +422,8 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
         mode: this.dryRun ? "dry-run" : "live", accepted: false, replacementUuid: target.replacementUuid,
         targetBlock: target.targetBlock, rejectedReason: stale,
       };
+      const resolvedOriginHeadNumber =
+        wave.originHeadNumber ?? (wave.parentBlockHash ? wave.targetBlock - 1 : undefined);
       return this.dispatchBackrunInternal(
         {
           victimTxHash: wave.victimTxHash,
@@ -428,7 +431,7 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
           targetBlock: target.targetBlock,
           replacementUuid: target.replacementUuid,
           ...(wave.parentBlockHash ? { parentBlockHash: wave.parentBlockHash } : {}),
-          ...(wave.originHeadNumber !== undefined ? { originHeadNumber: wave.originHeadNumber } : {}),
+          ...(resolvedOriginHeadNumber !== undefined ? { originHeadNumber: resolvedOriginHeadNumber } : {}),
           expectedGrossProfitWeth: wave.expectedGrossProfitWeth,
           expectedBaseGasCostWei: target.expectedBaseGasCostWei,
           coinbaseBidWei: appliedCoinbaseBidWei,

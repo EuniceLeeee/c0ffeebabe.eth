@@ -54,37 +54,76 @@ export function backrunMinimumNet(env: NodeJS.ProcessEnv): bigint {
   return BigInt(value);
 }
 
+export type BackrunChannelKind = "public-mempool" | "builder" | "mev-blocker" | "servo" | "mev-share" | "state-stream";
+export type BackrunTargetBlockSpan = 1 | 2 | 3;
+
+export const DEFAULT_VICTIM_BACKRUN_TARGET_BLOCK_SPAN: BackrunTargetBlockSpan = 3;
+
+export function normalizeBackrunTargetBlockSpan(
+  value: unknown,
+  fallback: BackrunTargetBlockSpan = 1,
+): BackrunTargetBlockSpan {
+  if (value === 3) return 3;
+  if (value === 2) return 2;
+  if (value === 1) return 1;
+  return fallback;
+}
+
+export function parseBackrunTargetBlockSpanEnv(
+  raw: string | undefined,
+  envName: string,
+  defaultSpan: BackrunTargetBlockSpan = DEFAULT_VICTIM_BACKRUN_TARGET_BLOCK_SPAN,
+): BackrunTargetBlockSpan {
+  const trimmed = raw?.trim();
+  if (trimmed === undefined || trimmed === "") return defaultSpan;
+  if (trimmed === "1") return 1;
+  if (trimmed === "2") return 2;
+  if (trimmed === "3") return 3;
+  const channelLabel =
+    envName === "SEARCHER_PUBLIC_MEMPOOL_TARGET_BLOCK_SPAN"
+      ? "public-mempool "
+      : envName === "SEARCHER_MEV_BLOCKER_TARGET_BLOCK_SPAN"
+        ? "mev-blocker "
+        : envName === "SEARCHER_SERVO_TARGET_BLOCK_SPAN"
+          ? "servo "
+          : envName === "SEARCHER_MEV_SHARE_TARGET_BLOCK_SPAN"
+            ? "mev-share "
+            : "";
+  throw new Error(
+    `invalid backrun ${channelLabel}target block span: ${envName} (expected 1, 2, or 3, got ${JSON.stringify(trimmed)})`,
+  );
+}
+
 export function backrunPolicy(env: NodeJS.ProcessEnv) {
   const bribeBps = Number((env.SEARCHER_BACKRUN_BRIBE_BPS ?? env.SEARCHER_BRIBE_BPS) || PRODUCTION_EXECUTION_SETTINGS.SEARCHER_BRIBE_BPS);
   const evalBudgetMs = Number(env.SEARCHER_BACKRUN_EVAL_BUDGET_MS || "450");
   if (!Number.isSafeInteger(bribeBps) || bribeBps < 0 || bribeBps > 9999) throw new Error("invalid backrun bribe bps");
   if (!Number.isSafeInteger(evalBudgetMs) || evalBudgetMs <= 0) throw new Error("invalid backrun evaluation budget");
-  const publicMempoolTargetBlockSpan: 1 | 2 =
-    (env.SEARCHER_PUBLIC_MEMPOOL_TARGET_BLOCK_SPAN ?? env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN) === "2" ? 2 : 1;
-  const rawMevBlockerSpan = (
-    env.SEARCHER_MEV_BLOCKER_TARGET_BLOCK_SPAN ?? env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN
-  )?.trim();
-  if (
-    rawMevBlockerSpan !== undefined &&
-    rawMevBlockerSpan !== "" &&
-    rawMevBlockerSpan !== "1" &&
-    rawMevBlockerSpan !== "2" &&
-    rawMevBlockerSpan !== "3"
-  ) {
-    throw new Error("invalid backrun mev-blocker target block span: SEARCHER_MEV_BLOCKER_TARGET_BLOCK_SPAN");
-  }
-  const mevBlockerTargetBlockSpan: 1 | 2 | 3 =
-    rawMevBlockerSpan === "1" ? 1 : rawMevBlockerSpan === "2" ? 2 : 3;
-  const rawServoSpan = env.SEARCHER_SERVO_TARGET_BLOCK_SPAN?.trim();
-  if (rawServoSpan !== undefined && rawServoSpan !== "" && rawServoSpan !== "1" && rawServoSpan !== "2") {
-    throw new Error("invalid backrun servo target block span: SEARCHER_SERVO_TARGET_BLOCK_SPAN");
-  }
-  const servoTargetBlockSpan: 1 | 2 = rawServoSpan === "2" ? 2 : 1;
-  const rawMevShareSpan = env.SEARCHER_MEV_SHARE_TARGET_BLOCK_SPAN?.trim();
-  if (rawMevShareSpan !== undefined && rawMevShareSpan !== "" && rawMevShareSpan !== "1" && rawMevShareSpan !== "2") {
-    throw new Error("invalid backrun mev-share target block span: SEARCHER_MEV_SHARE_TARGET_BLOCK_SPAN");
-  }
-  const mevShareTargetBlockSpan: 1 | 2 = rawMevShareSpan === "2" ? 2 : 1;
+  const defaultTargetBlockSpan = parseBackrunTargetBlockSpanEnv(
+    env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN,
+    "SEARCHER_BACKRUN_TARGET_BLOCK_SPAN",
+    DEFAULT_VICTIM_BACKRUN_TARGET_BLOCK_SPAN,
+  );
+  const publicMempoolTargetBlockSpan = parseBackrunTargetBlockSpanEnv(
+    env.SEARCHER_PUBLIC_MEMPOOL_TARGET_BLOCK_SPAN,
+    "SEARCHER_PUBLIC_MEMPOOL_TARGET_BLOCK_SPAN",
+    defaultTargetBlockSpan,
+  );
+  const mevBlockerTargetBlockSpan = parseBackrunTargetBlockSpanEnv(
+    env.SEARCHER_MEV_BLOCKER_TARGET_BLOCK_SPAN,
+    "SEARCHER_MEV_BLOCKER_TARGET_BLOCK_SPAN",
+    defaultTargetBlockSpan,
+  );
+  const servoTargetBlockSpan = parseBackrunTargetBlockSpanEnv(
+    env.SEARCHER_SERVO_TARGET_BLOCK_SPAN,
+    "SEARCHER_SERVO_TARGET_BLOCK_SPAN",
+    defaultTargetBlockSpan,
+  );
+  const mevShareTargetBlockSpan = parseBackrunTargetBlockSpanEnv(
+    env.SEARCHER_MEV_SHARE_TARGET_BLOCK_SPAN,
+    "SEARCHER_MEV_SHARE_TARGET_BLOCK_SPAN",
+    defaultTargetBlockSpan,
+  );
   const rawMaxCycles = env.SEARCHER_BACKRUN_MAX_CYCLES?.trim();
   const maxCyclesToEvaluate = rawMaxCycles
     ? Number(rawMaxCycles)
@@ -115,9 +154,6 @@ export function backrunPolicy(env: NodeJS.ProcessEnv) {
     mevShareTargetBlockSpan,
   });
 }
-
-export type BackrunChannelKind = "public-mempool" | "builder" | "mev-blocker" | "servo" | "mev-share" | "state-stream";
-export type BackrunTargetBlockSpan = 1 | 2 | 3;
 
 export interface ResolvedBackrunChannelConfig {
   readonly channel: BackrunChannelKind;
@@ -153,14 +189,16 @@ export function resolveBackrunChannelConfig(input: {
         : input.channel === "mev-share"
           ? base.mevShareTargetBlockSpan
           : input.channel === "mev-blocker"
-          ? base.mevBlockerTargetBlockSpan
-          : base.publicMempoolTargetBlockSpan;
+            ? base.mevBlockerTargetBlockSpan
+            : base.publicMempoolTargetBlockSpan;
 
   let minNetProfitWei = input.recordedMinNetProfitWei ?? base.minNetProfitWei;
   let targetBlockSpan: BackrunTargetBlockSpan =
     input.channel === "state-stream"
       ? 1
-      : (input.recordedTargetBlockSpan ?? baseSpan);
+      : input.recordedTargetBlockSpan !== undefined
+        ? normalizeBackrunTargetBlockSpan(input.recordedTargetBlockSpan, baseSpan)
+        : baseSpan;
 
   let policySource: ResolvedBackrunChannelConfig["policySource"] =
     input.recordedMinNetProfitWei !== undefined || input.recordedTargetBlockSpan !== undefined
@@ -182,7 +220,10 @@ export function resolveBackrunChannelConfig(input: {
       input.diagnosticOverrides?.targetBlockSpan !== undefined &&
       input.channel !== "state-stream"
     ) {
-      targetBlockSpan = input.diagnosticOverrides.targetBlockSpan;
+      targetBlockSpan = normalizeBackrunTargetBlockSpan(
+        input.diagnosticOverrides.targetBlockSpan,
+        targetBlockSpan,
+      );
       diagnosticOverridesApplied.push("targetBlockSpan");
       policySource = "diagnostic-override";
     }

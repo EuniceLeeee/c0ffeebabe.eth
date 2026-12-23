@@ -36,6 +36,12 @@ export const MSG_APPLY_BASE_BLOCK_REQ = 7;
 export const MSG_APPLY_BASE_BLOCK_RESP = 8;
 export const MSG_MERGE_LEARNED_PATCH_REQ = 9;
 export const MSG_MERGE_LEARNED_PATCH_RESP = 10;
+export const MSG_MDBX_DIRTY_EDGE_REQ = 11;
+export const MSG_MDBX_DIRTY_EDGE_RESP = 12;
+export const MSG_MDBX_R2_ENVELOPES_REQ = 13;
+export const MSG_MDBX_R2_ENVELOPES_RESP = 14;
+export const MSG_MDBX_R3A_REQ = 15;
+export const MSG_MDBX_R3A_RESP = 16;
 
 // Request header flags
 export const R2_FLAG_SKIP_WITNESS = 1 << 0;
@@ -66,6 +72,63 @@ const OV_MASK_NONCE = 1 << 1;
 const OV_MASK_INLINE_CODE = 1 << 2;
 const OV_MASK_CODE_BUNDLE_ID = 1 << 3;
 const OV_MASK_STATE_DIFF = 1 << 4;
+const OV_MASK_STATE_CLEAR = 1 << 5;
+
+// MDBX common request header flags (msgs 11, 13, 15)
+const MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE = 1 << 0;
+const MDBX_REQ_FLAG_HAS_DEFAULT_RECORDER_BUNDLE = 1 << 1;
+const MDBX_REQ_FLAG_HAS_HARNESS_ADDRS = 1 << 2;
+
+// MDBX common response header flags (msgs 12, 14, 16)
+const MDBX_RESP_FLAG_OK = 1 << 0;
+const MDBX_RESP_FLAG_STALE_TIP = 1 << 1;
+const MDBX_RESP_FLAG_STATE_MASKING_ACTIVE = 1 << 2;
+const MDBX_RESP_FLAG_HAS_FALLBACK_REASON = 1 << 3;
+
+// MDBX DirtyEdge request per-edge flags (msg 11)
+const DE_EDGE_HAS_VALUE = 1 << 0;
+const DE_EDGE_HAS_GAS_PRICE = 1 << 1;
+const DE_EDGE_HAS_RECORDER = 1 << 2;
+const DE_EDGE_HAS_RECORDER_BUNDLE = 1 << 3;
+const DE_EDGE_HAS_EXTRA_OVERRIDES = 1 << 4;
+
+// MDBX DirtyEdge response per-edge outcome flags (msg 12)
+const DE_OUT_OK = 1 << 0;
+const DE_OUT_STATUS_OK = 1 << 1;
+const DE_OUT_HAS_ERROR = 1 << 2;
+const DE_OUT_HAS_ID = 1 << 3;
+const DE_OUT_HAS_WITNESSED_SLOTS = 1 << 4;
+const DE_OUT_UNWITNESSED_ACCOUNT_READ = 1 << 5;
+
+// MDBX R2 response per-envelope outcome flags (msg 14)
+const MDBX_R2_ENV_OK = 1 << 0;
+const MDBX_R2_ENV_TIMED_OUT = 1 << 1;
+const MDBX_R2_ENV_HAS_EVM_ERROR = 1 << 2;
+const MDBX_R2_ENV_HAS_ID = 1 << 3;
+
+// MDBX R3a request cycle body flag extension (msg 15)
+const MDBX_R3A_CYC_HAS_INLINE_TEMPLATE = 1 << 4;
+
+// MDBX R3a response cycle outcome flags (msg 16)
+const MDBX_R3A_CYC_OUT_OK = 1 << 0;
+const MDBX_R3A_CYC_OUT_HAS_ID = 1 << 1;
+
+// MDBX R3a response trial outcome flags (msg 16, u16)
+const MDBX_R3A_TRIAL_OK = 1 << 0;
+const MDBX_R3A_TRIAL_TIMED_OUT = 1 << 1;
+const MDBX_R3A_TRIAL_HAS_EVM_ERROR = 1 << 2;
+const MDBX_R3A_TRIAL_HAS_EXEC_RESULT = 1 << 3;
+const MDBX_R3A_TRIAL_STATUS_OK = 1 << 4;
+const MDBX_R3A_TRIAL_GROSS_NEG = 1 << 5;
+const MDBX_R3A_TRIAL_HAS_ERROR = 1 << 6;
+const MDBX_R3A_TRIAL_HAS_PRE_REFUND = 1 << 7;
+const MDBX_R3A_TRIAL_AMOUNT_IS_STR = 1 << 8;
+
+export const MAX_WITNESSED_SLOTS = 256;
+const DEFAULT_CALL_GAS_LIMIT = 16_777_216;
+const MAX_CODE_BYTES = 4 * 1024 * 1024;
+const EMPTY_BUF = Buffer.alloc(0);
+const ZERO_U32_BUF = Buffer.alloc(4);
 
 // BaseAccount field mask
 const BASE_ACC_EXISTS_PRESENT = 1 << 0;
@@ -273,6 +336,58 @@ class WireBufWriter {
     this.pos += 8;
   }
 
+  writeU128BigInt(v: bigint): void {
+    if (v < 0n || v >= (1n << 128n)) {
+      throw new Error(`hot-wire-codec: u128 out of range: ${v}`);
+    }
+    this.ensure(16);
+    const mask64 = 0xffffffffffffffffn;
+    this.buf.writeBigUInt64LE(v & mask64, this.pos);
+    this.buf.writeBigUInt64LE((v >> 64n) & mask64, this.pos + 8);
+    this.pos += 16;
+  }
+
+  writeU128HexOrDec(raw: string): void {
+    const s = raw.trim();
+    if (s.length === 0 || s === "0x" || s === "0X") {
+      this.writeU128BigInt(0n);
+      return;
+    }
+    const v = BigInt(s);
+    this.writeU128BigInt(v);
+  }
+
+  writeF64(v: number): void {
+    this.ensure(8);
+    this.buf.writeDoubleLE(v, this.pos);
+    this.pos += 8;
+  }
+
+  writeRawBuf(src: Buffer): void {
+    if (src.length === 0) return;
+    this.ensure(src.length);
+    src.copy(this.buf, this.pos);
+    this.pos += src.length;
+  }
+
+  writeRawBytesU32(src: Buffer): void {
+    this.ensure(4 + src.length);
+    this.buf.writeUInt32LE(src.length >>> 0, this.pos);
+    this.pos += 4;
+    if (src.length > 0) {
+      src.copy(this.buf, this.pos);
+      this.pos += src.length;
+    }
+  }
+
+  writeHexBytesU32Cached(raw: string, cache?: HexBytesLruCache): void {
+    if (cache) {
+      this.writeRawBytesU32(cache.getOrDecode(raw));
+      return;
+    }
+    this.writeHexBytesU32(raw);
+  }
+
   writeAddressHex(addr: string): void {
     this.ensure(20);
     const clean = strip0x(addr);
@@ -454,6 +569,33 @@ class WireBufWriter {
     if (acc.nonce !== undefined) this.writeU64(acc.nonce);
     if (acc.code !== undefined) this.writeHexBytesU32(acc.code);
   }
+
+  writeMdbxAccountOverride(ov: MdbxWireAccountOverride, hexCache?: HexBytesLruCache): void {
+    if (ov.code !== undefined && ov.codeBundleId !== undefined) {
+      throw new Error(`hot-wire-codec: override for ${ov.address} sets both code and codeBundleId`);
+    }
+    this.writeAddressHex(ov.address);
+    let mask = 0;
+    if (ov.balance !== undefined) mask |= OV_MASK_BALANCE;
+    if (ov.nonce !== undefined) mask |= OV_MASK_NONCE;
+    if (ov.code !== undefined) mask |= OV_MASK_INLINE_CODE;
+    if (ov.codeBundleId !== undefined) mask |= OV_MASK_CODE_BUNDLE_ID;
+    if (ov.stateDiff && ov.stateDiff.length > 0) mask |= OV_MASK_STATE_DIFF;
+    if (ov.stateClear === true) mask |= OV_MASK_STATE_CLEAR;
+    this.writeU8(mask);
+    if (ov.balance !== undefined) this.writeU256HexOrDec(ov.balance);
+    if (ov.nonce !== undefined) this.writeU64(ov.nonce);
+    if (ov.code !== undefined) this.writeHexBytesU32Cached(ov.code, hexCache);
+    if (ov.codeBundleId !== undefined) this.writeBundleId(ov.codeBundleId);
+    if (ov.stateDiff && ov.stateDiff.length > 0) {
+      this.writeU32(ov.stateDiff.length);
+      for (let i = 0; i < ov.stateDiff.length; i++) {
+        const pair = ov.stateDiff[i]!;
+        this.writeU256HexOrDec(pair[0]);
+        this.writeU256HexOrDec(pair[1]);
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -546,6 +688,14 @@ class WireBufReader {
     return v;
   }
 
+  readU128BigInt(): bigint {
+    this.need(16);
+    const lo = this.buf.readBigUInt64LE(this.pos);
+    const hi = this.buf.readBigUInt64LE(this.pos + 8);
+    this.pos += 16;
+    return (hi << 64n) | lo;
+  }
+
   readF64(): number {
     this.need(8);
     const v = this.buf.readDoubleLE(this.pos);
@@ -624,6 +774,78 @@ class WireBufReader {
       ...(missKind !== undefined ? { missKind } : {}),
       ...(missAddress !== undefined ? { missAddress } : {}),
       ...(missSlot !== undefined ? { missSlot } : {}),
+    };
+  }
+
+  readBundleId(): string {
+    const tag = this.readU8();
+    if (tag === BUNDLE_ID_TAG_B256) return this.readB256Hex();
+    if (tag === BUNDLE_ID_TAG_STR) return this.readStringU16();
+    throw new Error(`hot-wire-codec: invalid bundle_id tag ${tag}`);
+  }
+
+  readTargetEnv(): MdbxWireTargetEnv {
+    const number = Number(this.readU64BigInt());
+    const timestamp = Number(this.readU64BigInt());
+    const gasLimit = Number(this.readU64BigInt());
+    const baseFeePerGas = Number(this.readU64BigInt());
+    const feeRecipient = this.readAddressHex();
+    const hasPrev = this.readU8();
+    if (hasPrev !== 0 && hasPrev !== 1) {
+      throw new Error(`hot-wire-codec: invalid has_prevrandao tag ${hasPrev}`);
+    }
+    const prevRaw = this.readB256Hex();
+    const excessBlobGas = Number(this.readU64BigInt());
+    return {
+      number,
+      timestamp,
+      gasLimit,
+      baseFeePerGas,
+      feeRecipient,
+      ...(hasPrev === 1 ? { prevrandao: prevRaw } : {}),
+      excessBlobGas,
+    };
+  }
+
+  readMdbxAccountOverride(): MdbxWireAccountOverride {
+    const address = this.readAddressHex();
+    const mask = this.readU8();
+    if ((mask & ~0x3f) !== 0) {
+      throw new Error(`hot-wire-codec: invalid mdbx_override_mask ${mask}`);
+    }
+    if ((mask & OV_MASK_INLINE_CODE) !== 0 && (mask & OV_MASK_CODE_BUNDLE_ID) !== 0) {
+      throw new Error("hot-wire-codec: conflicting override inline code and codeBundleId");
+    }
+    const balance = (mask & OV_MASK_BALANCE) !== 0 ? this.readU256Hex() : undefined;
+    const nonce = (mask & OV_MASK_NONCE) !== 0 ? Number(this.readU64BigInt()) : undefined;
+    let code: string | undefined;
+    if ((mask & OV_MASK_INLINE_CODE) !== 0) {
+      const len = this.readU32();
+      if (len > MAX_CODE_BYTES) {
+        throw new Error(`hot-wire-codec: override code length ${len} exceeds ${MAX_CODE_BYTES}`);
+      }
+      this.need(len);
+      code = len === 0 ? "0x" : `0x${this.buf.toString("hex", this.pos, this.pos + len)}`;
+      this.pos += len;
+    }
+    const codeBundleId = (mask & OV_MASK_CODE_BUNDLE_ID) !== 0 ? this.readBundleId() : undefined;
+    let stateDiff: Array<readonly [string, string]> | undefined;
+    if ((mask & OV_MASK_STATE_DIFF) !== 0) {
+      const n = this.readCountU32("mdbx_override_state_diff");
+      stateDiff = new Array(n);
+      for (let i = 0; i < n; i++) {
+        stateDiff[i] = [this.readB256Hex(), this.readB256Hex()];
+      }
+    }
+    const stateClear = (mask & OV_MASK_STATE_CLEAR) !== 0;
+    return {
+      address,
+      ...(balance !== undefined ? { balance } : {}),
+      ...(nonce !== undefined ? { nonce } : {}),
+      ...(code !== undefined ? { code } : {}),
+      ...(codeBundleId !== undefined ? { codeBundleId } : {}),
+      ...(stateClear ? { stateClear: true } : {}),
+      ...(stateDiff !== undefined ? { stateDiff } : {}),
     };
   }
 }
@@ -1528,4 +1750,1524 @@ export function decodeU32ArrayBuffer(buf: Buffer): number[] {
     out[i] = buf.readUInt32LE(i * 4);
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Encoding Caches (Calldata Hex->Buffer LRU + Safe Shared-Overrides Cache)
+// ---------------------------------------------------------------------------
+
+/**
+ * Bounded LRU cache of `hex string -> raw Buffer` conversions so repeated probe/R2/R3a
+ * calldatas skip hex parsing and copy directly into `WireBufWriter`.
+ */
+export class HexBytesLruCache {
+  private readonly entries = new Map<string, Buffer>();
+  private readonly maxEntries: number;
+  private readonly maxTotalBytes: number;
+  private readonly maxItemBytes: number;
+  private totalBytes = 0;
+  private hits = 0;
+  private misses = 0;
+  private evictions = 0;
+
+  constructor(
+    maxEntries = 4096,
+    maxTotalBytes = 16 * 1024 * 1024,
+    maxItemBytes = 256 * 1024,
+  ) {
+    this.maxEntries = Math.max(1, Math.trunc(maxEntries));
+    this.maxTotalBytes = Math.max(1024, Math.trunc(maxTotalBytes));
+    this.maxItemBytes = Math.max(64, Math.trunc(maxItemBytes));
+  }
+
+  getOrDecode(raw: string): Buffer {
+    if (raw.length === 0 || raw === "0x" || raw === "0X") {
+      return EMPTY_BUF;
+    }
+    const existing = this.entries.get(raw);
+    if (existing !== undefined) {
+      this.hits++;
+      this.entries.delete(raw);
+      this.entries.set(raw, existing);
+      return existing;
+    }
+    this.misses++;
+    const clean = strip0x(raw);
+    if (clean.length === 0) return EMPTY_BUF;
+    const normalized = clean.length % 2 === 1 ? `0${clean}` : clean;
+    const byteLen = normalized.length >>> 1;
+    const out = Buffer.allocUnsafe(byteLen);
+    const written = out.write(normalized, 0, byteLen, "hex");
+    if (written !== byteLen) {
+      throw new Error("hot-wire-codec: invalid hex bytes");
+    }
+    if (byteLen <= this.maxItemBytes) {
+      while (
+        this.entries.size >= this.maxEntries ||
+        (this.totalBytes + byteLen > this.maxTotalBytes && this.entries.size > 0)
+      ) {
+        const oldestKey = this.entries.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldestBuf = this.entries.get(oldestKey)!;
+        this.entries.delete(oldestKey);
+        this.totalBytes -= oldestBuf.length;
+        this.evictions++;
+      }
+      if (this.totalBytes + byteLen <= this.maxTotalBytes) {
+        this.entries.set(raw, out);
+        this.totalBytes += byteLen;
+      }
+    }
+    return out;
+  }
+
+  clear(): void {
+    this.entries.clear();
+    this.totalBytes = 0;
+  }
+
+  stats(): {
+    readonly size: number;
+    readonly totalBytes: number;
+    readonly hits: number;
+    readonly misses: number;
+    readonly evictions: number;
+  } {
+    return {
+      size: this.entries.size,
+      totalBytes: this.totalBytes,
+      hits: this.hits,
+      misses: this.misses,
+      evictions: this.evictions,
+    };
+  }
+}
+
+interface FrozenOverrideSnapshot {
+  readonly address: string;
+  readonly balance: string | undefined;
+  readonly nonce: number | undefined;
+  readonly code: string | undefined;
+  readonly codeBundleId: string | undefined;
+  readonly stateClear: boolean;
+  readonly stateDiff: ReadonlyArray<readonly [string, string]>;
+}
+
+function snapshotOverride(ov: MdbxWireAccountOverride): FrozenOverrideSnapshot {
+  const diff: Array<readonly [string, string]> = [];
+  if (ov.stateDiff && ov.stateDiff.length > 0) {
+    for (let i = 0; i < ov.stateDiff.length; i++) {
+      const pair = ov.stateDiff[i]!;
+      diff.push([pair[0], pair[1]]);
+    }
+  }
+  return {
+    address: ov.address,
+    balance: ov.balance,
+    nonce: ov.nonce,
+    code: ov.code,
+    codeBundleId: ov.codeBundleId,
+    stateClear: ov.stateClear === true,
+    stateDiff: diff,
+  };
+}
+
+function overrideMatchesSnapshot(
+  ov: MdbxWireAccountOverride,
+  snap: FrozenOverrideSnapshot,
+): boolean {
+  if (
+    ov.address !== snap.address ||
+    ov.balance !== snap.balance ||
+    ov.nonce !== snap.nonce ||
+    ov.code !== snap.code ||
+    ov.codeBundleId !== snap.codeBundleId ||
+    (ov.stateClear === true) !== snap.stateClear
+  ) {
+    return false;
+  }
+  const diff = ov.stateDiff;
+  const len = diff ? diff.length : 0;
+  if (len !== snap.stateDiff.length) return false;
+  for (let i = 0; i < len; i++) {
+    const a = diff![i]!;
+    const b = snap.stateDiff[i]!;
+    if (a[0] !== b[0] || a[1] !== b[1]) return false;
+  }
+  return true;
+}
+
+interface CachedOverrideListEntry {
+  readonly snapshots: readonly FrozenOverrideSnapshot[];
+  readonly totalSlots: number;
+  readonly encoded: Buffer;
+}
+
+interface CachedSingleOverrideEntry {
+  readonly snapshot: FrozenOverrideSnapshot;
+  readonly encoded: Buffer;
+}
+
+/**
+ * Collision-free, mutation-immune two-level cache for encoded `sharedStateOverrides` binary segments
+ * (`[u32 count][WireMdbxAccountOverride...]`).
+ *
+ * - Level 1 (whole-list LRU): exact deep equality verified against immutable snapshots -> single
+ *   `Buffer.copy` when R2/R3a/DirtyEdge share identical `sharedStateOverrides` within a frame.
+ * - Level 2 (per-account LRU): when 1 of 15 contracts mutates on the next frame, the 14 unchanged
+ *   contracts copy pre-encoded bytes directly without re-encoding 170+ hex slots.
+ */
+export class EncodedMdbxOverridesCache {
+  private readonly listLru: CachedOverrideListEntry[] = [];
+  private readonly singleLru = new Map<string, CachedSingleOverrideEntry>();
+  private readonly maxLists: number;
+  private readonly maxListBytes: number;
+  private readonly maxSingles: number;
+  private readonly maxSingleBytes: number;
+  private listBytes = 0;
+  private singleBytes = 0;
+  private listHits = 0;
+  private listMisses = 0;
+  private overrideHits = 0;
+  private overrideMisses = 0;
+
+  constructor(
+    maxLists = 16,
+    maxListBytes = 8 * 1024 * 1024,
+    maxSingles = 512,
+    maxSingleBytes = 8 * 1024 * 1024,
+  ) {
+    this.maxLists = Math.max(1, Math.trunc(maxLists));
+    this.maxListBytes = Math.max(4096, Math.trunc(maxListBytes));
+    this.maxSingles = Math.max(1, Math.trunc(maxSingles));
+    this.maxSingleBytes = Math.max(4096, Math.trunc(maxSingleBytes));
+  }
+
+  private singleKey(ov: MdbxWireAccountOverride): string {
+    const slotLen = ov.stateDiff ? ov.stateDiff.length : 0;
+    const firstSlot = slotLen > 0 ? ov.stateDiff![0]![0] : "";
+    const lastVal = slotLen > 0 ? ov.stateDiff![slotLen - 1]![1] : "";
+    return `${ov.address}|${slotLen}|${ov.balance ?? ""}|${ov.nonce ?? ""}|${ov.codeBundleId ?? ""}|${ov.stateClear === true ? "1" : "0"}|${firstSlot}|${lastVal}`;
+  }
+
+  private encodeSingle(ov: MdbxWireAccountOverride, hexCache?: HexBytesLruCache): Buffer {
+    // Skip caching inline code overrides larger than 64 KiB
+    const canCache = ov.code === undefined || ov.code.length <= 131_072;
+    const key = canCache ? this.singleKey(ov) : "";
+    if (canCache) {
+      const hit = this.singleLru.get(key);
+      if (hit && overrideMatchesSnapshot(ov, hit.snapshot)) {
+        this.overrideHits++;
+        this.singleLru.delete(key);
+        this.singleLru.set(key, hit);
+        return hit.encoded;
+      }
+    }
+    this.overrideMisses++;
+    const w = new WireBufWriter(64 + (ov.stateDiff ? ov.stateDiff.length * 64 : 0));
+    w.writeMdbxAccountOverride(ov, hexCache);
+    const encoded = Buffer.from(w.finish());
+    if (canCache && encoded.length <= this.maxSingleBytes) {
+      const prev = this.singleLru.get(key);
+      if (prev) {
+        this.singleBytes -= prev.encoded.length;
+        this.singleLru.delete(key);
+      }
+      while (
+        this.singleLru.size >= this.maxSingles ||
+        (this.singleBytes + encoded.length > this.maxSingleBytes && this.singleLru.size > 0)
+      ) {
+        const oldestKey = this.singleLru.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldest = this.singleLru.get(oldestKey)!;
+        this.singleLru.delete(oldestKey);
+        this.singleBytes -= oldest.encoded.length;
+      }
+      if (this.singleBytes + encoded.length <= this.maxSingleBytes) {
+        this.singleLru.set(key, { snapshot: snapshotOverride(ov), encoded });
+        this.singleBytes += encoded.length;
+      }
+    }
+    return encoded;
+  }
+
+  encodeList(
+    overrides: readonly MdbxWireAccountOverride[],
+    hexCache?: HexBytesLruCache,
+  ): Buffer {
+    const count = overrides.length;
+    if (count === 0) return ZERO_U32_BUF;
+
+    let totalSlots = 0;
+    for (let i = 0; i < count; i++) {
+      const d = overrides[i]!.stateDiff;
+      if (d) totalSlots += d.length;
+    }
+
+    // Level 1: MRU scan of whole-list cache (exact immutable snapshot equality)
+    for (let idx = this.listLru.length - 1; idx >= 0; idx--) {
+      const entry = this.listLru[idx]!;
+      if (entry.snapshots.length !== count || entry.totalSlots !== totalSlots) continue;
+      let match = true;
+      for (let i = 0; i < count; i++) {
+        if (!overrideMatchesSnapshot(overrides[i]!, entry.snapshots[i]!)) {
+          match = false;
+          break;
+        }
+      }
+      if (match) {
+        this.listHits++;
+        if (idx !== this.listLru.length - 1) {
+          this.listLru.splice(idx, 1);
+          this.listLru.push(entry);
+        }
+        return entry.encoded;
+      }
+    }
+
+    this.listMisses++;
+    const parts: Buffer[] = new Array(count);
+    let bodyBytes = 0;
+    for (let i = 0; i < count; i++) {
+      const enc = this.encodeSingle(overrides[i]!, hexCache);
+      parts[i] = enc;
+      bodyBytes += enc.length;
+    }
+    const out = Buffer.allocUnsafe(4 + bodyBytes);
+    out.writeUInt32LE(count >>> 0, 0);
+    let pos = 4;
+    for (let i = 0; i < count; i++) {
+      const p = parts[i]!;
+      p.copy(out, pos);
+      pos += p.length;
+    }
+
+    if (out.length <= this.maxListBytes) {
+      while (
+        this.listLru.length >= this.maxLists ||
+        (this.listBytes + out.length > this.maxListBytes && this.listLru.length > 0)
+      ) {
+        const evicted = this.listLru.shift()!;
+        this.listBytes -= evicted.encoded.length;
+      }
+      if (this.listBytes + out.length <= this.maxListBytes) {
+        this.listLru.push({
+          snapshots: overrides.map(snapshotOverride),
+          totalSlots,
+          encoded: out,
+        });
+        this.listBytes += out.length;
+      }
+    }
+    return out;
+  }
+
+  clear(): void {
+    this.listLru.length = 0;
+    this.singleLru.clear();
+    this.listBytes = 0;
+    this.singleBytes = 0;
+  }
+
+  stats(): {
+    readonly listSize: number;
+    readonly singleSize: number;
+    readonly listHits: number;
+    readonly listMisses: number;
+    readonly overrideHits: number;
+    readonly overrideMisses: number;
+  } {
+    return {
+      listSize: this.listLru.length,
+      singleSize: this.singleLru.size,
+      listHits: this.listHits,
+      listMisses: this.listMisses,
+      overrideHits: this.overrideHits,
+      overrideMisses: this.overrideMisses,
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 MdbxRevmEngine Binary Wire Protocol (Message Types 11..16)
+// ---------------------------------------------------------------------------
+
+export interface MdbxWireTargetEnv {
+  readonly number: number;
+  readonly timestamp: number;
+  readonly gasLimit: number;
+  readonly baseFeePerGas: number;
+  readonly feeRecipient: string;
+  readonly prevrandao?: string;
+  readonly excessBlobGas?: number;
+  readonly blobBaseFee?: string;
+}
+
+export interface MdbxWireAccountOverride {
+  readonly address: string;
+  readonly balance?: string;
+  readonly nonce?: number;
+  readonly code?: string;
+  readonly codeBundleId?: string;
+  readonly stateClear?: boolean;
+  readonly stateDiff?: ReadonlyArray<readonly [string, string]>;
+}
+
+export interface MdbxWireEncodeCaches {
+  readonly hexBytesCache?: HexBytesLruCache;
+  readonly overridesCache?: EncodedMdbxOverridesCache;
+}
+
+export interface MdbxWireDirtyEdgeInput {
+  readonly id?: string;
+  readonly from: string;
+  readonly to: string;
+  readonly data: string;
+  readonly value?: string;
+  readonly gasLimit?: number;
+  readonly gasPrice?: number;
+  readonly recorder?: string;
+  readonly recorderCodeBundleId?: string;
+  readonly extraOverrides?: readonly MdbxWireAccountOverride[];
+}
+
+export interface MdbxWireDirtyEdgeReq {
+  readonly chainId: number;
+  readonly parentHash: string;
+  readonly targetEnv: MdbxWireTargetEnv;
+  readonly requiredCodeBundleIds?: readonly string[];
+  readonly sharedStateOverrides?: readonly MdbxWireAccountOverride[];
+  readonly defaultRecorderCodeBundleId?: string;
+  readonly harnessAddresses?: readonly string[];
+  readonly edges: readonly MdbxWireDirtyEdgeInput[];
+  readonly maxThreads?: number;
+  readonly deadlineMsFromNow?: number;
+  /** If true, omit per-edge id strings on wire (restored positionally on decode). */
+  readonly omitIds?: boolean;
+}
+
+export interface MdbxWireDirtyEdgeOutcome {
+  readonly id: string;
+  readonly ok: boolean;
+  readonly status: "0x1" | "0x0";
+  readonly gasUsed: string;
+  readonly returnData: string;
+  readonly error?: string;
+  readonly witnessedSlots?: readonly (readonly [string, string])[];
+  readonly unwitnessedAccountRead?: boolean;
+}
+
+export interface MdbxWireDirtyEdgeResp {
+  readonly ok: boolean;
+  readonly staleTip?: boolean;
+  readonly stateMaskingActive?: boolean;
+  readonly fallbackReason?: string;
+  readonly missingCodeBundleIds: readonly string[];
+  readonly threadsUsed: number;
+  readonly results: readonly MdbxWireDirtyEdgeOutcome[];
+  readonly l2MdbxReads: number;
+  readonly execMs: number;
+}
+
+export interface MdbxWireR2CallInput {
+  readonly from: string;
+  readonly to: string;
+  readonly data: string;
+  readonly value?: string;
+  readonly gasLimit?: number;
+  readonly gasPrice?: number;
+}
+
+export interface MdbxWireR2EnvelopeInput {
+  readonly id?: string;
+  readonly stateOverrides?: readonly MdbxWireAccountOverride[];
+  readonly calls: readonly MdbxWireR2CallInput[];
+}
+
+export interface MdbxWireR2Req {
+  readonly chainId: number;
+  readonly parentHash: string;
+  readonly targetEnv: MdbxWireTargetEnv;
+  readonly requiredCodeBundleIds?: readonly string[];
+  readonly sharedStateOverrides?: readonly MdbxWireAccountOverride[];
+  readonly envelopes: readonly MdbxWireR2EnvelopeInput[];
+  readonly maxThreads?: number;
+  readonly deadlineMsFromNow?: number;
+  readonly omitIds?: boolean;
+}
+
+export interface MdbxWireR2CallOutcome {
+  readonly status: "0x1" | "0x0";
+  readonly gasUsed: string;
+  readonly preRefundInnerGasUsed?: string;
+  readonly returnData: string;
+  readonly error?: string;
+}
+
+export interface MdbxWireR2EnvelopeOutcome {
+  readonly id: string;
+  readonly ok: boolean;
+  readonly timedOut?: boolean;
+  readonly evmError?: string;
+  readonly calls: readonly MdbxWireR2CallOutcome[];
+}
+
+export interface MdbxWireR2Resp {
+  readonly ok: boolean;
+  readonly staleTip?: boolean;
+  readonly stateMaskingActive?: boolean;
+  readonly fallbackReason?: string;
+  readonly missingCodeBundleIds: readonly string[];
+  readonly outcomes: readonly MdbxWireR2EnvelopeOutcome[];
+  readonly l2MdbxReads: number;
+  readonly execMs: number;
+}
+
+export interface MdbxWireR3aExplicitCallInput {
+  readonly amountHex?: string;
+  readonly data: string;
+  readonly value?: string;
+  readonly gasLimit?: number;
+  readonly gasPrice?: number;
+}
+
+export interface MdbxWireR3aCycleInput {
+  readonly id?: string;
+  readonly profitToken: string;
+  readonly executor: string;
+  readonly owner: string;
+  readonly templateCalldataHex?: string;
+  readonly patchOffsets16?: readonly number[];
+  readonly patchOffsets32?: readonly number[];
+  readonly amountsHex?: readonly string[];
+  readonly calls?: readonly MdbxWireR3aExplicitCallInput[];
+  readonly preBalanceSlot?: string;
+  readonly gasLimit?: number;
+  readonly gasPrice?: number;
+  readonly value?: string;
+  readonly stateOverrides?: readonly MdbxWireAccountOverride[];
+}
+
+export interface MdbxWireR3aReq {
+  readonly chainId: number;
+  readonly parentHash: string;
+  readonly targetEnv: MdbxWireTargetEnv;
+  readonly requiredCodeBundleIds?: readonly string[];
+  readonly stateOverrides?: readonly MdbxWireAccountOverride[];
+  readonly cycles: readonly MdbxWireR3aCycleInput[];
+  readonly maxThreads?: number;
+  readonly deadlineMsFromNow?: number;
+  readonly omitIds?: boolean;
+}
+
+export interface MdbxWireR3aTrialOutcome {
+  readonly amountHex: string;
+  readonly ok: boolean;
+  readonly timedOut?: boolean;
+  readonly evmError?: string;
+  readonly status?: "0x1" | "0x0";
+  readonly gasUsed?: string;
+  readonly preRefundInnerGasUsed?: string;
+  readonly preBalance?: string;
+  readonly postBalance?: string;
+  readonly grossProfit?: string;
+  readonly returnData?: string;
+  readonly error?: string;
+}
+
+export interface MdbxWireR3aCycleOutcome {
+  readonly id: string;
+  readonly ok: boolean;
+  readonly trials: readonly MdbxWireR3aTrialOutcome[];
+}
+
+export interface MdbxWireR3aResp {
+  readonly ok: boolean;
+  readonly staleTip?: boolean;
+  readonly stateMaskingActive?: boolean;
+  readonly fallbackReason?: string;
+  readonly missingCodeBundleIds: readonly string[];
+  readonly cycles: readonly MdbxWireR3aCycleOutcome[];
+  readonly l2MdbxReads: number;
+  readonly execMs: number;
+}
+
+function isNonZeroU256Str(raw: string | undefined): boolean {
+  if (raw === undefined) return false;
+  const s = raw.trim();
+  return s.length > 0 && s !== "0" && s !== "0x" && s !== "0X" && s !== "0x0" && s !== "0x00";
+}
+
+function writeMdbxOverridesSection(
+  w: WireBufWriter,
+  overrides: readonly MdbxWireAccountOverride[],
+  caches?: MdbxWireEncodeCaches,
+): void {
+  if (caches?.overridesCache) {
+    w.writeRawBuf(caches.overridesCache.encodeList(overrides, caches.hexBytesCache));
+    return;
+  }
+  w.writeU32(overrides.length);
+  for (let i = 0; i < overrides.length; i++) {
+    w.writeMdbxAccountOverride(overrides[i]!, caches?.hexBytesCache);
+  }
+}
+
+function parseU64FromHexOrNum(raw: string | number): bigint {
+  if (typeof raw === "number") return BigInt(Math.trunc(raw));
+  return BigInt(raw.trim());
+}
+
+// --- MSG 11 / 12: MDBX DirtyEdge ---
+
+export function encodeMdbxDirtyEdgeReqBin(
+  req: MdbxWireDirtyEdgeReq,
+  caches?: MdbxWireEncodeCaches,
+): Buffer {
+  const shared = req.sharedStateOverrides ?? [];
+  const reqBundles = req.requiredCodeBundleIds ?? [];
+  const harness = req.harnessAddresses ?? [];
+  const w = new WireBufWriter(256 + shared.length * 64 + req.edges.length * 128);
+
+  let flags = 0;
+  if (req.targetEnv.blobBaseFee !== undefined) flags |= MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE;
+  if (req.defaultRecorderCodeBundleId !== undefined) flags |= MDBX_REQ_FLAG_HAS_DEFAULT_RECORDER_BUNDLE;
+  if (harness.length > 0) flags |= MDBX_REQ_FLAG_HAS_HARNESS_ADDRS;
+
+  w.writeHeader(MSG_MDBX_DIRTY_EDGE_REQ, flags);
+  w.writeU64(req.chainId);
+  w.writeB256Hex(req.parentHash);
+  w.writeTargetEnv(req.targetEnv);
+  if (req.targetEnv.blobBaseFee !== undefined) {
+    w.writeU128HexOrDec(req.targetEnv.blobBaseFee);
+  }
+  w.writeU32(
+    req.maxThreads !== undefined
+      ? Math.max(1, Math.min(0xffffffff, Math.trunc(req.maxThreads)))
+      : 0,
+  );
+  w.writeU32(
+    req.deadlineMsFromNow !== undefined
+      ? Math.max(1, Math.min(0xffffffff, Math.trunc(req.deadlineMsFromNow)))
+      : 0,
+  );
+
+  w.writeU16(reqBundles.length);
+  for (let i = 0; i < reqBundles.length; i++) w.writeBundleId(reqBundles[i]!);
+  if (req.defaultRecorderCodeBundleId !== undefined) {
+    w.writeBundleId(req.defaultRecorderCodeBundleId);
+  }
+  if (harness.length > 0) {
+    w.writeU16(harness.length);
+    for (let i = 0; i < harness.length; i++) w.writeAddressHex(harness[i]!);
+  }
+
+  writeMdbxOverridesSection(w, shared, caches);
+
+  w.writeU32(req.edges.length);
+  for (let i = 0; i < req.edges.length; i++) {
+    const edge = req.edges[i]!;
+    if (req.omitIds || !edge.id) w.writeU16(0);
+    else w.writeStringU16(edge.id);
+    w.writeAddressHex(edge.from);
+    w.writeAddressHex(edge.to);
+    const hasVal = isNonZeroU256Str(edge.value);
+    const hasExtra = Boolean(edge.extraOverrides && edge.extraOverrides.length > 0);
+    let ef = 0;
+    if (hasVal) ef |= DE_EDGE_HAS_VALUE;
+    if (edge.gasPrice !== undefined) ef |= DE_EDGE_HAS_GAS_PRICE;
+    if (edge.recorder !== undefined) ef |= DE_EDGE_HAS_RECORDER;
+    if (edge.recorderCodeBundleId !== undefined) ef |= DE_EDGE_HAS_RECORDER_BUNDLE;
+    if (hasExtra) ef |= DE_EDGE_HAS_EXTRA_OVERRIDES;
+    w.writeU8(ef);
+    w.writeU64(edge.gasLimit ?? DEFAULT_CALL_GAS_LIMIT);
+    if (hasVal) w.writeU256HexOrDec(edge.value!);
+    if (edge.gasPrice !== undefined) w.writeU64(edge.gasPrice);
+    if (edge.recorder !== undefined) w.writeAddressHex(edge.recorder);
+    if (edge.recorderCodeBundleId !== undefined) w.writeBundleId(edge.recorderCodeBundleId);
+    if (hasExtra) {
+      const extras = edge.extraOverrides!;
+      w.writeU16(extras.length);
+      for (let j = 0; j < extras.length; j++) {
+        w.writeMdbxAccountOverride(extras[j]!, caches?.hexBytesCache);
+      }
+    }
+    w.writeHexBytesU32Cached(edge.data, caches?.hexBytesCache);
+  }
+  return w.finish();
+}
+
+export function decodeMdbxDirtyEdgeReqBin(buf: Buffer): MdbxWireDirtyEdgeReq {
+  const r = new WireBufReader(buf);
+  const flags = r.readHeader(MSG_MDBX_DIRTY_EDGE_REQ);
+  if ((flags & ~0x07) !== 0) {
+    throw new Error(`hot-wire-codec: invalid mdbx_dirty_edge_req_flags ${flags}`);
+  }
+  const chainId = Number(r.readU64BigInt());
+  const parentHash = r.readB256Hex();
+  const baseEnv = r.readTargetEnv();
+  const blobBaseFee =
+    (flags & MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE) !== 0
+      ? `0x${r.readU128BigInt().toString(16)}`
+      : undefined;
+  const targetEnv: MdbxWireTargetEnv = {
+    ...baseEnv,
+    ...(blobBaseFee !== undefined ? { blobBaseFee } : {}),
+  };
+  const maxThreadsRaw = r.readU32();
+  const deadlineRaw = r.readU32();
+
+  const reqBundleCount = r.readU16();
+  const requiredCodeBundleIds: string[] = new Array(reqBundleCount);
+  for (let i = 0; i < reqBundleCount; i++) requiredCodeBundleIds[i] = r.readBundleId();
+
+  const defaultRecorderCodeBundleId =
+    (flags & MDBX_REQ_FLAG_HAS_DEFAULT_RECORDER_BUNDLE) !== 0 ? r.readBundleId() : undefined;
+
+  const harnessAddresses: string[] = [];
+  if ((flags & MDBX_REQ_FLAG_HAS_HARNESS_ADDRS) !== 0) {
+    const hCount = r.readU16();
+    for (let i = 0; i < hCount; i++) harnessAddresses.push(r.readAddressHex());
+  }
+
+  const sharedCount = r.readCountU32("mdbx_shared_overrides");
+  const sharedStateOverrides: MdbxWireAccountOverride[] = new Array(sharedCount);
+  for (let i = 0; i < sharedCount; i++) sharedStateOverrides[i] = r.readMdbxAccountOverride();
+
+  const edgeCount = r.readCountU32("mdbx_dirty_edges");
+  const edges: MdbxWireDirtyEdgeInput[] = new Array(edgeCount);
+  for (let i = 0; i < edgeCount; i++) {
+    const idStr = r.readStringU16();
+    const from = r.readAddressHex();
+    const to = r.readAddressHex();
+    const ef = r.readU8();
+    if ((ef & ~0x1f) !== 0) {
+      throw new Error(`hot-wire-codec: invalid mdbx_dirty_edge_flags ${ef}`);
+    }
+    const gasLimit = Number(r.readU64BigInt());
+    const value = (ef & DE_EDGE_HAS_VALUE) !== 0 ? r.readU256Hex() : "0x0";
+    const gasPrice = (ef & DE_EDGE_HAS_GAS_PRICE) !== 0 ? Number(r.readU64BigInt()) : undefined;
+    const recorder = (ef & DE_EDGE_HAS_RECORDER) !== 0 ? r.readAddressHex() : undefined;
+    const recorderCodeBundleId =
+      (ef & DE_EDGE_HAS_RECORDER_BUNDLE) !== 0 ? r.readBundleId() : undefined;
+    let extraOverrides: MdbxWireAccountOverride[] | undefined;
+    if ((ef & DE_EDGE_HAS_EXTRA_OVERRIDES) !== 0) {
+      const n = r.readU16();
+      extraOverrides = new Array(n);
+      for (let j = 0; j < n; j++) extraOverrides[j] = r.readMdbxAccountOverride();
+    }
+    const data = r.readHexBytesU32();
+    edges[i] = {
+      ...(idStr.length > 0 ? { id: idStr } : {}),
+      from,
+      to,
+      data,
+      value,
+      gasLimit,
+      ...(gasPrice !== undefined ? { gasPrice } : {}),
+      ...(recorder !== undefined ? { recorder } : {}),
+      ...(recorderCodeBundleId !== undefined ? { recorderCodeBundleId } : {}),
+      ...(extraOverrides !== undefined ? { extraOverrides } : {}),
+    };
+  }
+  r.finish();
+
+  return {
+    chainId,
+    parentHash,
+    targetEnv,
+    requiredCodeBundleIds,
+    sharedStateOverrides,
+    ...(defaultRecorderCodeBundleId !== undefined ? { defaultRecorderCodeBundleId } : {}),
+    ...(harnessAddresses.length > 0 ? { harnessAddresses } : {}),
+    edges,
+    ...(maxThreadsRaw > 0 ? { maxThreads: maxThreadsRaw } : {}),
+    ...(deadlineRaw > 0 ? { deadlineMsFromNow: deadlineRaw } : {}),
+  };
+}
+
+export function encodeMdbxDirtyEdgeRespBin(resp: MdbxWireDirtyEdgeResp): Buffer {
+  const w = new WireBufWriter(128 + resp.results.length * 128);
+  let flags = 0;
+  if (resp.ok) flags |= MDBX_RESP_FLAG_OK;
+  if (resp.staleTip) flags |= MDBX_RESP_FLAG_STALE_TIP;
+  if (resp.stateMaskingActive) flags |= MDBX_RESP_FLAG_STATE_MASKING_ACTIVE;
+  if (resp.fallbackReason !== undefined) flags |= MDBX_RESP_FLAG_HAS_FALLBACK_REASON;
+  w.writeHeader(MSG_MDBX_DIRTY_EDGE_RESP, flags);
+  w.writeU32(resp.threadsUsed);
+  w.writeU64(resp.l2MdbxReads);
+  w.writeF64(resp.execMs);
+  if (resp.fallbackReason !== undefined) w.writeStringU16(resp.fallbackReason);
+  w.writeU16(resp.missingCodeBundleIds.length);
+  for (let i = 0; i < resp.missingCodeBundleIds.length; i++) {
+    w.writeStringU16(resp.missingCodeBundleIds[i]!);
+  }
+  w.writeU32(resp.results.length);
+  for (let i = 0; i < resp.results.length; i++) {
+    const res = resp.results[i]!;
+    const slots = res.witnessedSlots;
+    const overflow = Boolean(slots && slots.length > MAX_WITNESSED_SLOTS);
+    const unwitnessed = Boolean(res.unwitnessedAccountRead) || overflow;
+    const hasWitness =
+      res.ok &&
+      res.status === "0x1" &&
+      !unwitnessed &&
+      Boolean(slots && slots.length > 0);
+    let rf = 0;
+    if (res.ok) rf |= DE_OUT_OK;
+    if (res.status === "0x1") rf |= DE_OUT_STATUS_OK;
+    if (res.error !== undefined) rf |= DE_OUT_HAS_ERROR;
+    if (res.id.length > 0) rf |= DE_OUT_HAS_ID;
+    if (hasWitness) rf |= DE_OUT_HAS_WITNESSED_SLOTS;
+    if (unwitnessed) rf |= DE_OUT_UNWITNESSED_ACCOUNT_READ;
+    w.writeU8(rf);
+    if (res.id.length > 0) w.writeStringU16(res.id);
+    w.writeU64(parseU64FromHexOrNum(res.gasUsed));
+    w.writeHexBytesU32(res.returnData);
+    if (res.error !== undefined) w.writeStringU16(res.error);
+    if (hasWitness) {
+      w.writeU16(slots!.length);
+      for (let s = 0; s < slots!.length; s++) {
+        const pair = slots![s]!;
+        w.writeAddressHex(pair[0]);
+        w.writeB256Hex(pair[1]);
+      }
+    }
+  }
+  return w.finish();
+}
+
+export function decodeMdbxDirtyEdgeRespBin(
+  buf: Buffer,
+  edgeIds?: readonly string[],
+): MdbxWireDirtyEdgeResp {
+  const r = new WireBufReader(buf);
+  const flags = r.readHeader(MSG_MDBX_DIRTY_EDGE_RESP);
+  if ((flags & ~0x0f) !== 0) {
+    throw new Error(`hot-wire-codec: invalid mdbx_dirty_edge_resp_flags ${flags}`);
+  }
+  const threadsUsed = r.readU32();
+  const l2MdbxReads = Number(r.readU64BigInt());
+  const execMs = r.readF64();
+  const fallbackReason =
+    (flags & MDBX_RESP_FLAG_HAS_FALLBACK_REASON) !== 0 ? r.readStringU16() : undefined;
+  const missCount = r.readU16();
+  const missingCodeBundleIds: string[] = new Array(missCount);
+  for (let i = 0; i < missCount; i++) missingCodeBundleIds[i] = r.readStringU16();
+
+  const resCount = r.readCountU32("mdbx_dirty_edge_results");
+  const results: MdbxWireDirtyEdgeOutcome[] = new Array(resCount);
+  for (let i = 0; i < resCount; i++) {
+    const rf = r.readU8();
+    if ((rf & ~0x3f) !== 0) {
+      throw new Error(`hot-wire-codec: invalid mdbx_dirty_edge_out_flags ${rf}`);
+    }
+    const id = (rf & DE_OUT_HAS_ID) !== 0 ? r.readStringU16() : (edgeIds?.[i] ?? `edge-${i}`);
+    const ok = (rf & DE_OUT_OK) !== 0;
+    const status: "0x1" | "0x0" = (rf & DE_OUT_STATUS_OK) !== 0 ? "0x1" : "0x0";
+    const gasUsed = `0x${r.readU64BigInt().toString(16)}`;
+    const returnData = r.readHexBytesU32();
+    const error = (rf & DE_OUT_HAS_ERROR) !== 0 ? r.readStringU16() : undefined;
+    let witnessedSlots: Array<readonly [string, string]> | undefined;
+    if ((rf & DE_OUT_HAS_WITNESSED_SLOTS) !== 0) {
+      const slotCount = r.readU16();
+      if (slotCount > MAX_WITNESSED_SLOTS) {
+        throw new Error(
+          `hot-wire-codec: witnessed_slots count ${slotCount} exceeds ${MAX_WITNESSED_SLOTS}`,
+        );
+      }
+      witnessedSlots = new Array(slotCount);
+      for (let s = 0; s < slotCount; s++) {
+        witnessedSlots[s] = [r.readAddressHex(), r.readB256Hex()];
+      }
+    }
+    const unwitnessedAccountRead = (rf & DE_OUT_UNWITNESSED_ACCOUNT_READ) !== 0;
+    const emitWitness =
+      ok &&
+      status === "0x1" &&
+      !unwitnessedAccountRead &&
+      witnessedSlots !== undefined &&
+      witnessedSlots.length > 0;
+    results[i] = {
+      id,
+      ok,
+      status,
+      gasUsed,
+      returnData,
+      ...(error !== undefined ? { error } : {}),
+      ...(emitWitness ? { witnessedSlots } : {}),
+      ...(unwitnessedAccountRead ? { unwitnessedAccountRead: true } : {}),
+    };
+  }
+  r.finish();
+
+  return {
+    ok: (flags & MDBX_RESP_FLAG_OK) !== 0,
+    ...((flags & MDBX_RESP_FLAG_STALE_TIP) !== 0 ? { staleTip: true } : {}),
+    ...((flags & MDBX_RESP_FLAG_STATE_MASKING_ACTIVE) !== 0 ? { stateMaskingActive: true } : {}),
+    ...(fallbackReason !== undefined ? { fallbackReason } : {}),
+    missingCodeBundleIds,
+    threadsUsed,
+    results,
+    l2MdbxReads,
+    execMs,
+  };
+}
+
+// --- MSG 13 / 14: MDBX R2 Envelopes ---
+
+export function encodeMdbxR2ReqBin(
+  req: MdbxWireR2Req,
+  caches?: MdbxWireEncodeCaches,
+): Buffer {
+  const shared = req.sharedStateOverrides ?? [];
+  const reqBundles = req.requiredCodeBundleIds ?? [];
+  const w = new WireBufWriter(256 + shared.length * 64 + req.envelopes.length * 128);
+  const flags = req.targetEnv.blobBaseFee !== undefined ? MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE : 0;
+  w.writeHeader(MSG_MDBX_R2_ENVELOPES_REQ, flags);
+  w.writeU64(req.chainId);
+  w.writeB256Hex(req.parentHash);
+  w.writeTargetEnv(req.targetEnv);
+  if (req.targetEnv.blobBaseFee !== undefined) {
+    w.writeU128HexOrDec(req.targetEnv.blobBaseFee);
+  }
+  w.writeU32(
+    req.maxThreads !== undefined
+      ? Math.max(1, Math.min(0xffffffff, Math.trunc(req.maxThreads)))
+      : 0,
+  );
+  w.writeU32(
+    req.deadlineMsFromNow !== undefined
+      ? Math.max(1, Math.min(0xffffffff, Math.trunc(req.deadlineMsFromNow)))
+      : 0,
+  );
+
+  w.writeU16(reqBundles.length);
+  for (let i = 0; i < reqBundles.length; i++) w.writeBundleId(reqBundles[i]!);
+  writeMdbxOverridesSection(w, shared, caches);
+
+  w.writeU32(req.envelopes.length);
+  for (let i = 0; i < req.envelopes.length; i++) {
+    const env = req.envelopes[i]!;
+    if (req.omitIds || !env.id) w.writeU16(0);
+    else w.writeStringU16(env.id);
+    const loc = env.stateOverrides ?? [];
+    w.writeU16(loc.length);
+    for (let j = 0; j < loc.length; j++) {
+      w.writeMdbxAccountOverride(loc[j]!, caches?.hexBytesCache);
+    }
+    w.writeU16(env.calls.length);
+    for (let c = 0; c < env.calls.length; c++) {
+      const call = env.calls[c]!;
+      w.writeAddressHex(call.from);
+      w.writeAddressHex(call.to);
+      const hasVal = isNonZeroU256Str(call.value);
+      let cf = 0;
+      if (hasVal) cf |= CALL_FLAG_HAS_VALUE;
+      if (call.gasPrice !== undefined) cf |= CALL_FLAG_HAS_GAS_PRICE;
+      w.writeU8(cf);
+      if (hasVal) w.writeU256HexOrDec(call.value!);
+      w.writeU64(call.gasLimit ?? DEFAULT_CALL_GAS_LIMIT);
+      if (call.gasPrice !== undefined) w.writeU64(call.gasPrice);
+      w.writeHexBytesU32Cached(call.data, caches?.hexBytesCache);
+    }
+  }
+  return w.finish();
+}
+
+export function decodeMdbxR2ReqBin(buf: Buffer): MdbxWireR2Req {
+  const r = new WireBufReader(buf);
+  const flags = r.readHeader(MSG_MDBX_R2_ENVELOPES_REQ);
+  if ((flags & ~MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE) !== 0) {
+    throw new Error(`hot-wire-codec: invalid mdbx_r2_req_flags ${flags}`);
+  }
+  const chainId = Number(r.readU64BigInt());
+  const parentHash = r.readB256Hex();
+  const baseEnv = r.readTargetEnv();
+  const blobBaseFee =
+    (flags & MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE) !== 0
+      ? `0x${r.readU128BigInt().toString(16)}`
+      : undefined;
+  const targetEnv: MdbxWireTargetEnv = {
+    ...baseEnv,
+    ...(blobBaseFee !== undefined ? { blobBaseFee } : {}),
+  };
+  const maxThreadsRaw = r.readU32();
+  const deadlineRaw = r.readU32();
+
+  const reqBundleCount = r.readU16();
+  const requiredCodeBundleIds: string[] = new Array(reqBundleCount);
+  for (let i = 0; i < reqBundleCount; i++) requiredCodeBundleIds[i] = r.readBundleId();
+
+  const sharedCount = r.readCountU32("mdbx_r2_shared_overrides");
+  const sharedStateOverrides: MdbxWireAccountOverride[] = new Array(sharedCount);
+  for (let i = 0; i < sharedCount; i++) sharedStateOverrides[i] = r.readMdbxAccountOverride();
+
+  const envCount = r.readCountU32("mdbx_r2_envelopes");
+  const envelopes: MdbxWireR2EnvelopeInput[] = new Array(envCount);
+  for (let i = 0; i < envCount; i++) {
+    const idStr = r.readStringU16();
+    const ovCount = r.readU16();
+    const stateOverrides: MdbxWireAccountOverride[] = new Array(ovCount);
+    for (let j = 0; j < ovCount; j++) stateOverrides[j] = r.readMdbxAccountOverride();
+    const callCount = r.readU16();
+    const calls: MdbxWireR2CallInput[] = new Array(callCount);
+    for (let c = 0; c < callCount; c++) {
+      const from = r.readAddressHex();
+      const to = r.readAddressHex();
+      const cf = r.readU8();
+      if ((cf & ~(CALL_FLAG_HAS_VALUE | CALL_FLAG_HAS_GAS_PRICE)) !== 0) {
+        throw new Error(`hot-wire-codec: invalid mdbx_r2_call_flags ${cf}`);
+      }
+      const value = (cf & CALL_FLAG_HAS_VALUE) !== 0 ? r.readU256Hex() : "0x0";
+      const gasLimit = Number(r.readU64BigInt());
+      const gasPrice = (cf & CALL_FLAG_HAS_GAS_PRICE) !== 0 ? Number(r.readU64BigInt()) : undefined;
+      const data = r.readHexBytesU32();
+      calls[c] = {
+        from,
+        to,
+        data,
+        value,
+        gasLimit,
+        ...(gasPrice !== undefined ? { gasPrice } : {}),
+      };
+    }
+    envelopes[i] = {
+      ...(idStr.length > 0 ? { id: idStr } : {}),
+      stateOverrides,
+      calls,
+    };
+  }
+  r.finish();
+
+  return {
+    chainId,
+    parentHash,
+    targetEnv,
+    requiredCodeBundleIds,
+    sharedStateOverrides,
+    envelopes,
+    ...(maxThreadsRaw > 0 ? { maxThreads: maxThreadsRaw } : {}),
+    ...(deadlineRaw > 0 ? { deadlineMsFromNow: deadlineRaw } : {}),
+  };
+}
+
+export function encodeMdbxR2RespBin(resp: MdbxWireR2Resp): Buffer {
+  const w = new WireBufWriter(128 + resp.outcomes.length * 128);
+  let flags = 0;
+  if (resp.ok) flags |= MDBX_RESP_FLAG_OK;
+  if (resp.staleTip) flags |= MDBX_RESP_FLAG_STALE_TIP;
+  if (resp.stateMaskingActive) flags |= MDBX_RESP_FLAG_STATE_MASKING_ACTIVE;
+  if (resp.fallbackReason !== undefined) flags |= MDBX_RESP_FLAG_HAS_FALLBACK_REASON;
+  w.writeHeader(MSG_MDBX_R2_ENVELOPES_RESP, flags);
+  w.writeU64(resp.l2MdbxReads);
+  w.writeF64(resp.execMs);
+  if (resp.fallbackReason !== undefined) w.writeStringU16(resp.fallbackReason);
+  w.writeU16(resp.missingCodeBundleIds.length);
+  for (let i = 0; i < resp.missingCodeBundleIds.length; i++) {
+    w.writeStringU16(resp.missingCodeBundleIds[i]!);
+  }
+  w.writeU32(resp.outcomes.length);
+  for (let i = 0; i < resp.outcomes.length; i++) {
+    const out = resp.outcomes[i]!;
+    let ef = 0;
+    if (out.ok) ef |= MDBX_R2_ENV_OK;
+    if (out.timedOut) ef |= MDBX_R2_ENV_TIMED_OUT;
+    if (out.evmError !== undefined) ef |= MDBX_R2_ENV_HAS_EVM_ERROR;
+    if (out.id.length > 0) ef |= MDBX_R2_ENV_HAS_ID;
+    w.writeU8(ef);
+    if (out.id.length > 0) w.writeStringU16(out.id);
+    if (out.evmError !== undefined) w.writeStringU16(out.evmError);
+    w.writeU16(out.calls.length);
+    for (let c = 0; c < out.calls.length; c++) {
+      const call = out.calls[c]!;
+      let cf = 0;
+      if (call.status === "0x1") cf |= CALL_OUT_STATUS_OK;
+      if (call.preRefundInnerGasUsed !== undefined) cf |= CALL_OUT_HAS_PRE_REFUND;
+      if (call.error !== undefined) cf |= CALL_OUT_HAS_ERROR;
+      w.writeU8(cf);
+      w.writeU64(parseU64FromHexOrNum(call.gasUsed));
+      if (call.preRefundInnerGasUsed !== undefined) {
+        w.writeU64(parseU64FromHexOrNum(call.preRefundInnerGasUsed));
+      }
+      w.writeHexBytesU32(call.returnData);
+      if (call.error !== undefined) w.writeStringU16(call.error);
+    }
+  }
+  return w.finish();
+}
+
+export function decodeMdbxR2RespBin(
+  buf: Buffer,
+  envelopeIds?: readonly string[],
+): MdbxWireR2Resp {
+  const r = new WireBufReader(buf);
+  const flags = r.readHeader(MSG_MDBX_R2_ENVELOPES_RESP);
+  if ((flags & ~0x0f) !== 0) {
+    throw new Error(`hot-wire-codec: invalid mdbx_r2_resp_flags ${flags}`);
+  }
+  const l2MdbxReads = Number(r.readU64BigInt());
+  const execMs = r.readF64();
+  const fallbackReason =
+    (flags & MDBX_RESP_FLAG_HAS_FALLBACK_REASON) !== 0 ? r.readStringU16() : undefined;
+  const missCount = r.readU16();
+  const missingCodeBundleIds: string[] = new Array(missCount);
+  for (let i = 0; i < missCount; i++) missingCodeBundleIds[i] = r.readStringU16();
+
+  const outCount = r.readCountU32("mdbx_r2_outcomes");
+  const outcomes: MdbxWireR2EnvelopeOutcome[] = new Array(outCount);
+  for (let i = 0; i < outCount; i++) {
+    const ef = r.readU8();
+    if ((ef & ~0x0f) !== 0) {
+      throw new Error(`hot-wire-codec: invalid mdbx_r2_env_out_flags ${ef}`);
+    }
+    const id = (ef & MDBX_R2_ENV_HAS_ID) !== 0 ? r.readStringU16() : (envelopeIds?.[i] ?? `env-${i}`);
+    const evmError = (ef & MDBX_R2_ENV_HAS_EVM_ERROR) !== 0 ? r.readStringU16() : undefined;
+    const callCount = r.readU16();
+    const calls: MdbxWireR2CallOutcome[] = new Array(callCount);
+    for (let c = 0; c < callCount; c++) {
+      const cf = r.readU8();
+      if ((cf & ~0x07) !== 0) {
+        throw new Error(`hot-wire-codec: invalid mdbx_r2_call_out_flags ${cf}`);
+      }
+      const gasUsed = `0x${r.readU64BigInt().toString(16)}`;
+      const preRefundInnerGasUsed =
+        (cf & CALL_OUT_HAS_PRE_REFUND) !== 0 ? `0x${r.readU64BigInt().toString(16)}` : undefined;
+      const returnData = r.readHexBytesU32();
+      const error = (cf & CALL_OUT_HAS_ERROR) !== 0 ? r.readStringU16() : undefined;
+      calls[c] = {
+        status: (cf & CALL_OUT_STATUS_OK) !== 0 ? "0x1" : "0x0",
+        gasUsed,
+        ...(preRefundInnerGasUsed !== undefined ? { preRefundInnerGasUsed } : {}),
+        returnData,
+        ...(error !== undefined ? { error } : {}),
+      };
+    }
+    outcomes[i] = {
+      id,
+      ok: (ef & MDBX_R2_ENV_OK) !== 0,
+      ...((ef & MDBX_R2_ENV_TIMED_OUT) !== 0 ? { timedOut: true } : {}),
+      ...(evmError !== undefined ? { evmError } : {}),
+      calls,
+    };
+  }
+  r.finish();
+
+  return {
+    ok: (flags & MDBX_RESP_FLAG_OK) !== 0,
+    ...((flags & MDBX_RESP_FLAG_STALE_TIP) !== 0 ? { staleTip: true } : {}),
+    ...((flags & MDBX_RESP_FLAG_STATE_MASKING_ACTIVE) !== 0 ? { stateMaskingActive: true } : {}),
+    ...(fallbackReason !== undefined ? { fallbackReason } : {}),
+    missingCodeBundleIds,
+    outcomes,
+    l2MdbxReads,
+    execMs,
+  };
+}
+
+// --- MSG 15 / 16: MDBX R3a Sizing ---
+
+export function encodeMdbxR3aReqBin(
+  req: MdbxWireR3aReq,
+  caches?: MdbxWireEncodeCaches,
+): Buffer {
+  const shared = req.stateOverrides ?? [];
+  const reqBundles = req.requiredCodeBundleIds ?? [];
+  const w = new WireBufWriter(256 + shared.length * 64 + req.cycles.length * 192);
+  const flags = req.targetEnv.blobBaseFee !== undefined ? MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE : 0;
+  w.writeHeader(MSG_MDBX_R3A_REQ, flags);
+  w.writeU64(req.chainId);
+  w.writeB256Hex(req.parentHash);
+  w.writeTargetEnv(req.targetEnv);
+  if (req.targetEnv.blobBaseFee !== undefined) {
+    w.writeU128HexOrDec(req.targetEnv.blobBaseFee);
+  }
+  w.writeU32(
+    req.maxThreads !== undefined
+      ? Math.max(1, Math.min(0xffffffff, Math.trunc(req.maxThreads)))
+      : 0,
+  );
+  w.writeU32(
+    req.deadlineMsFromNow !== undefined
+      ? Math.max(1, Math.min(0xffffffff, Math.trunc(req.deadlineMsFromNow)))
+      : 0,
+  );
+
+  w.writeU16(reqBundles.length);
+  for (let i = 0; i < reqBundles.length; i++) w.writeBundleId(reqBundles[i]!);
+  writeMdbxOverridesSection(w, shared, caches);
+
+  w.writeU32(req.cycles.length);
+  for (let i = 0; i < req.cycles.length; i++) {
+    const cyc = req.cycles[i]!;
+    if (req.omitIds || !cyc.id) w.writeU16(0);
+    else w.writeStringU16(cyc.id);
+    w.writeAddressHex(cyc.profitToken);
+    w.writeAddressHex(cyc.executor);
+    w.writeAddressHex(cyc.owner);
+
+    const hasExplicitCalls = Boolean(cyc.calls && cyc.calls.length > 0);
+    const hasInlineTemplate = !hasExplicitCalls && cyc.templateCalldataHex !== undefined;
+    const hasNonZeroVal = isNonZeroU256Str(cyc.value);
+
+    let cf = 0;
+    if (cyc.preBalanceSlot !== undefined) cf |= R3A_CYC_HAS_PRE_BALANCE_SLOT;
+    if (cyc.gasPrice !== undefined) cf |= R3A_CYC_HAS_GAS_PRICE;
+    if (hasNonZeroVal) cf |= R3A_CYC_HAS_VALUE;
+    if (hasExplicitCalls) cf |= R3A_CYC_EXPLICIT_CALLS;
+    else if (hasInlineTemplate) cf |= MDBX_R3A_CYC_HAS_INLINE_TEMPLATE;
+    w.writeU8(cf);
+
+    if (cyc.preBalanceSlot !== undefined) w.writeU256HexOrDec(cyc.preBalanceSlot);
+    if (cyc.gasPrice !== undefined) w.writeU64(cyc.gasPrice);
+    if (hasNonZeroVal) w.writeU256HexOrDec(cyc.value!);
+    w.writeU64(cyc.gasLimit ?? DEFAULT_CALL_GAS_LIMIT);
+
+    const loc = cyc.stateOverrides ?? [];
+    w.writeU16(loc.length);
+    for (let j = 0; j < loc.length; j++) {
+      w.writeMdbxAccountOverride(loc[j]!, caches?.hexBytesCache);
+    }
+
+    if (hasExplicitCalls) {
+      const calls = cyc.calls!;
+      w.writeU16(calls.length);
+      for (let j = 0; j < calls.length; j++) {
+        const c = calls[j]!;
+        let ef = 0;
+        const amtIsNumeric = c.amountHex !== undefined && isHexQuantityOrDecimalU256(c.amountHex);
+        if (c.amountHex !== undefined) {
+          ef |= amtIsNumeric ? R3A_EC_HAS_AMOUNT_U256 : R3A_EC_HAS_AMOUNT_STR;
+        }
+        if (c.value !== undefined) ef |= R3A_EC_HAS_VALUE;
+        if (c.gasLimit !== undefined) ef |= R3A_EC_HAS_GAS_LIMIT;
+        if (c.gasPrice !== undefined) ef |= R3A_EC_HAS_GAS_PRICE;
+        w.writeU8(ef);
+        if (c.amountHex !== undefined) {
+          if (amtIsNumeric) w.writeU256HexOrDec(c.amountHex);
+          else w.writeStringU16(c.amountHex);
+        }
+        if (c.value !== undefined) w.writeU256HexOrDec(c.value);
+        if (c.gasLimit !== undefined) w.writeU64(c.gasLimit);
+        if (c.gasPrice !== undefined) w.writeU64(c.gasPrice);
+        w.writeHexBytesU32Cached(c.data, caches?.hexBytesCache);
+      }
+    } else if (hasInlineTemplate) {
+      const p16 = cyc.patchOffsets16 ?? [];
+      const p32 = cyc.patchOffsets32 ?? [];
+      w.writeU16(p16.length);
+      for (let j = 0; j < p16.length; j++) w.writeU32(p16[j]!);
+      w.writeU16(p32.length);
+      for (let j = 0; j < p32.length; j++) w.writeU32(p32[j]!);
+      w.writeHexBytesU32Cached(cyc.templateCalldataHex!, caches?.hexBytesCache);
+      const amounts = cyc.amountsHex ?? [];
+      w.writeU16(amounts.length);
+      for (let j = 0; j < amounts.length; j++) w.writeU256HexOrDec(amounts[j]!);
+    }
+  }
+  return w.finish();
+}
+
+export function decodeMdbxR3aReqBin(buf: Buffer): MdbxWireR3aReq {
+  const r = new WireBufReader(buf);
+  const flags = r.readHeader(MSG_MDBX_R3A_REQ);
+  if ((flags & ~MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE) !== 0) {
+    throw new Error(`hot-wire-codec: invalid mdbx_r3a_req_flags ${flags}`);
+  }
+  const chainId = Number(r.readU64BigInt());
+  const parentHash = r.readB256Hex();
+  const baseEnv = r.readTargetEnv();
+  const blobBaseFee =
+    (flags & MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE) !== 0
+      ? `0x${r.readU128BigInt().toString(16)}`
+      : undefined;
+  const targetEnv: MdbxWireTargetEnv = {
+    ...baseEnv,
+    ...(blobBaseFee !== undefined ? { blobBaseFee } : {}),
+  };
+  const maxThreadsRaw = r.readU32();
+  const deadlineRaw = r.readU32();
+
+  const reqBundleCount = r.readU16();
+  const requiredCodeBundleIds: string[] = new Array(reqBundleCount);
+  for (let i = 0; i < reqBundleCount; i++) requiredCodeBundleIds[i] = r.readBundleId();
+
+  const sharedCount = r.readCountU32("mdbx_r3a_state_overrides");
+  const stateOverrides: MdbxWireAccountOverride[] = new Array(sharedCount);
+  for (let i = 0; i < sharedCount; i++) stateOverrides[i] = r.readMdbxAccountOverride();
+
+  const cycCount = r.readCountU32("mdbx_r3a_cycles");
+  const cycles: MdbxWireR3aCycleInput[] = new Array(cycCount);
+  for (let i = 0; i < cycCount; i++) {
+    const idStr = r.readStringU16();
+    const profitToken = r.readAddressHex();
+    const executor = r.readAddressHex();
+    const owner = r.readAddressHex();
+    const cf = r.readU8();
+    if (
+      (cf & ~0x1f) !== 0 ||
+      ((cf & R3A_CYC_EXPLICIT_CALLS) !== 0 && (cf & MDBX_R3A_CYC_HAS_INLINE_TEMPLATE) !== 0)
+    ) {
+      throw new Error(`hot-wire-codec: invalid mdbx_r3a_cycle_flags ${cf}`);
+    }
+    const preBalanceSlot =
+      (cf & R3A_CYC_HAS_PRE_BALANCE_SLOT) !== 0 ? r.readB256Hex() : undefined;
+    const gasPrice = (cf & R3A_CYC_HAS_GAS_PRICE) !== 0 ? Number(r.readU64BigInt()) : undefined;
+    const value = (cf & R3A_CYC_HAS_VALUE) !== 0 ? r.readU256Hex() : "0x0";
+    const gasLimit = Number(r.readU64BigInt());
+    const locCount = r.readU16();
+    const locOverrides: MdbxWireAccountOverride[] = new Array(locCount);
+    for (let j = 0; j < locCount; j++) locOverrides[j] = r.readMdbxAccountOverride();
+
+    let calls: MdbxWireR3aExplicitCallInput[] | undefined;
+    let templateCalldataHex: string | undefined;
+    let patchOffsets16: number[] | undefined;
+    let patchOffsets32: number[] | undefined;
+    let amountsHex: string[] | undefined;
+
+    if ((cf & R3A_CYC_EXPLICIT_CALLS) !== 0) {
+      const callCount = r.readU16();
+      calls = new Array(callCount);
+      for (let j = 0; j < callCount; j++) {
+        const ef = r.readU8();
+        if (
+          (ef & ~0x1f) !== 0 ||
+          ((ef & R3A_EC_HAS_AMOUNT_U256) !== 0 && (ef & R3A_EC_HAS_AMOUNT_STR) !== 0)
+        ) {
+          throw new Error(`hot-wire-codec: invalid mdbx_r3a_ec_flags ${ef}`);
+        }
+        const amountHex =
+          (ef & R3A_EC_HAS_AMOUNT_U256) !== 0
+            ? r.readU256Hex()
+            : (ef & R3A_EC_HAS_AMOUNT_STR) !== 0
+              ? r.readStringU16()
+              : undefined;
+        const cVal = (ef & R3A_EC_HAS_VALUE) !== 0 ? r.readU256Hex() : undefined;
+        const cGl = (ef & R3A_EC_HAS_GAS_LIMIT) !== 0 ? Number(r.readU64BigInt()) : undefined;
+        const cGp = (ef & R3A_EC_HAS_GAS_PRICE) !== 0 ? Number(r.readU64BigInt()) : undefined;
+        const data = r.readHexBytesU32();
+        calls[j] = {
+          ...(amountHex !== undefined ? { amountHex } : {}),
+          ...(cVal !== undefined ? { value: cVal } : {}),
+          ...(cGl !== undefined ? { gasLimit: cGl } : {}),
+          ...(cGp !== undefined ? { gasPrice: cGp } : {}),
+          data,
+        };
+      }
+    } else if ((cf & MDBX_R3A_CYC_HAS_INLINE_TEMPLATE) !== 0) {
+      const p16n = r.readU16();
+      patchOffsets16 = new Array(p16n);
+      for (let j = 0; j < p16n; j++) patchOffsets16[j] = r.readU32();
+      const p32n = r.readU16();
+      patchOffsets32 = new Array(p32n);
+      for (let j = 0; j < p32n; j++) patchOffsets32[j] = r.readU32();
+      templateCalldataHex = r.readHexBytesU32();
+      const amtCount = r.readU16();
+      amountsHex = new Array(amtCount);
+      for (let j = 0; j < amtCount; j++) amountsHex[j] = r.readU256Hex();
+    }
+
+    cycles[i] = {
+      ...(idStr.length > 0 ? { id: idStr } : {}),
+      profitToken,
+      executor,
+      owner,
+      ...(preBalanceSlot !== undefined ? { preBalanceSlot } : {}),
+      gasLimit,
+      ...(gasPrice !== undefined ? { gasPrice } : {}),
+      value,
+      stateOverrides: locOverrides,
+      ...(calls !== undefined ? { calls } : {}),
+      ...(templateCalldataHex !== undefined ? { templateCalldataHex } : {}),
+      ...(patchOffsets16 !== undefined ? { patchOffsets16 } : {}),
+      ...(patchOffsets32 !== undefined ? { patchOffsets32 } : {}),
+      ...(amountsHex !== undefined ? { amountsHex } : {}),
+    };
+  }
+  r.finish();
+
+  return {
+    chainId,
+    parentHash,
+    targetEnv,
+    requiredCodeBundleIds,
+    stateOverrides,
+    cycles,
+    ...(maxThreadsRaw > 0 ? { maxThreads: maxThreadsRaw } : {}),
+    ...(deadlineRaw > 0 ? { deadlineMsFromNow: deadlineRaw } : {}),
+  };
+}
+
+export function encodeMdbxR3aRespBin(resp: MdbxWireR3aResp): Buffer {
+  const w = new WireBufWriter(128 + resp.cycles.length * 256);
+  let flags = 0;
+  if (resp.ok) flags |= MDBX_RESP_FLAG_OK;
+  if (resp.staleTip) flags |= MDBX_RESP_FLAG_STALE_TIP;
+  if (resp.stateMaskingActive) flags |= MDBX_RESP_FLAG_STATE_MASKING_ACTIVE;
+  if (resp.fallbackReason !== undefined) flags |= MDBX_RESP_FLAG_HAS_FALLBACK_REASON;
+  w.writeHeader(MSG_MDBX_R3A_RESP, flags);
+  w.writeU64(resp.l2MdbxReads);
+  w.writeF64(resp.execMs);
+  if (resp.fallbackReason !== undefined) w.writeStringU16(resp.fallbackReason);
+  w.writeU16(resp.missingCodeBundleIds.length);
+  for (let i = 0; i < resp.missingCodeBundleIds.length; i++) {
+    w.writeStringU16(resp.missingCodeBundleIds[i]!);
+  }
+  w.writeU32(resp.cycles.length);
+  for (let i = 0; i < resp.cycles.length; i++) {
+    const cyc = resp.cycles[i]!;
+    let cf = 0;
+    if (cyc.ok) cf |= MDBX_R3A_CYC_OUT_OK;
+    if (cyc.id.length > 0) cf |= MDBX_R3A_CYC_OUT_HAS_ID;
+    w.writeU8(cf);
+    if (cyc.id.length > 0) w.writeStringU16(cyc.id);
+    w.writeU16(cyc.trials.length);
+    for (let t = 0; t < cyc.trials.length; t++) {
+      const tr = cyc.trials[t]!;
+      const amtIsNum = isHexQuantityOrDecimalU256(tr.amountHex);
+      const hasExec = tr.status !== undefined;
+      let grossNeg = false;
+      let grossAbs = 0n;
+      if (hasExec && tr.grossProfit !== undefined) {
+        const gp = tr.grossProfit.trim();
+        if (gp.startsWith("-")) {
+          grossNeg = true;
+          grossAbs = BigInt(gp.slice(1));
+        } else {
+          grossAbs = BigInt(gp);
+        }
+      }
+      let tf = 0;
+      if (tr.ok) tf |= MDBX_R3A_TRIAL_OK;
+      if (tr.timedOut) tf |= MDBX_R3A_TRIAL_TIMED_OUT;
+      if (tr.evmError !== undefined) tf |= MDBX_R3A_TRIAL_HAS_EVM_ERROR;
+      if (hasExec) {
+        tf |= MDBX_R3A_TRIAL_HAS_EXEC_RESULT;
+        if (tr.status === "0x1") tf |= MDBX_R3A_TRIAL_STATUS_OK;
+        if (grossNeg) tf |= MDBX_R3A_TRIAL_GROSS_NEG;
+        if (tr.error !== undefined) tf |= MDBX_R3A_TRIAL_HAS_ERROR;
+        if (tr.preRefundInnerGasUsed !== undefined) tf |= MDBX_R3A_TRIAL_HAS_PRE_REFUND;
+      }
+      if (!amtIsNum) tf |= MDBX_R3A_TRIAL_AMOUNT_IS_STR;
+      w.writeU16(tf);
+      if (amtIsNum) w.writeU256HexOrDec(tr.amountHex);
+      else w.writeStringU16(tr.amountHex);
+      if (tr.evmError !== undefined) w.writeStringU16(tr.evmError);
+      if (hasExec) {
+        w.writeU64(parseU64FromHexOrNum(tr.gasUsed ?? "0x0"));
+        if (tr.preRefundInnerGasUsed !== undefined) {
+          w.writeU64(parseU64FromHexOrNum(tr.preRefundInnerGasUsed));
+        }
+        w.writeU256HexOrDec(tr.preBalance ?? "0x0");
+        w.writeU256HexOrDec(tr.postBalance ?? "0x0");
+        w.writeU256BigInt(grossAbs);
+        w.writeHexBytesU32(tr.returnData ?? "0x");
+        if (tr.error !== undefined) w.writeStringU16(tr.error);
+      }
+    }
+  }
+  return w.finish();
+}
+
+export function decodeMdbxR3aRespBin(
+  buf: Buffer,
+  cycleIds?: readonly string[],
+): MdbxWireR3aResp {
+  const r = new WireBufReader(buf);
+  const flags = r.readHeader(MSG_MDBX_R3A_RESP);
+  if ((flags & ~0x0f) !== 0) {
+    throw new Error(`hot-wire-codec: invalid mdbx_r3a_resp_flags ${flags}`);
+  }
+  const l2MdbxReads = Number(r.readU64BigInt());
+  const execMs = r.readF64();
+  const fallbackReason =
+    (flags & MDBX_RESP_FLAG_HAS_FALLBACK_REASON) !== 0 ? r.readStringU16() : undefined;
+  const missCount = r.readU16();
+  const missingCodeBundleIds: string[] = new Array(missCount);
+  for (let i = 0; i < missCount; i++) missingCodeBundleIds[i] = r.readStringU16();
+
+  const cycCount = r.readCountU32("mdbx_r3a_cycle_outcomes");
+  const cycles: MdbxWireR3aCycleOutcome[] = new Array(cycCount);
+  for (let i = 0; i < cycCount; i++) {
+    const cf = r.readU8();
+    if ((cf & ~0x03) !== 0) {
+      throw new Error(`hot-wire-codec: invalid mdbx_r3a_cyc_out_flags ${cf}`);
+    }
+    const id =
+      (cf & MDBX_R3A_CYC_OUT_HAS_ID) !== 0 ? r.readStringU16() : (cycleIds?.[i] ?? `c-${i}`);
+    const tCount = r.readU16();
+    const trials: MdbxWireR3aTrialOutcome[] = new Array(tCount);
+    for (let t = 0; t < tCount; t++) {
+      const tf = r.readU16();
+      if ((tf & ~0x01ff) !== 0) {
+        throw new Error(`hot-wire-codec: invalid mdbx_r3a_trial_flags ${tf}`);
+      }
+      const amountHex =
+        (tf & MDBX_R3A_TRIAL_AMOUNT_IS_STR) !== 0 ? r.readStringU16() : r.readU256Hex();
+      const evmError = (tf & MDBX_R3A_TRIAL_HAS_EVM_ERROR) !== 0 ? r.readStringU16() : undefined;
+
+      let execFields:
+        | {
+            readonly status: "0x1" | "0x0";
+            readonly gasUsed: string;
+            readonly preRefundInnerGasUsed?: string;
+            readonly preBalance: string;
+            readonly postBalance: string;
+            readonly grossProfit: string;
+            readonly returnData: string;
+            readonly error?: string;
+          }
+        | undefined;
+      if ((tf & MDBX_R3A_TRIAL_HAS_EXEC_RESULT) !== 0) {
+        const gasUsed = `0x${r.readU64BigInt().toString(16)}`;
+        const preRefundInnerGasUsed =
+          (tf & MDBX_R3A_TRIAL_HAS_PRE_REFUND) !== 0
+            ? `0x${r.readU64BigInt().toString(16)}`
+            : undefined;
+        const preBalance = r.readU256Hex();
+        const postBalance = r.readU256Hex();
+        const grossAbs = r.readU256BigInt();
+        const grossProfit =
+          (tf & MDBX_R3A_TRIAL_GROSS_NEG) !== 0
+            ? `-${grossAbs.toString(10)}`
+            : `0x${grossAbs.toString(16)}`;
+        const returnData = r.readHexBytesU32();
+        const error = (tf & MDBX_R3A_TRIAL_HAS_ERROR) !== 0 ? r.readStringU16() : undefined;
+        execFields = {
+          status: (tf & MDBX_R3A_TRIAL_STATUS_OK) !== 0 ? "0x1" : "0x0",
+          gasUsed,
+          ...(preRefundInnerGasUsed !== undefined ? { preRefundInnerGasUsed } : {}),
+          preBalance,
+          postBalance,
+          grossProfit,
+          returnData,
+          ...(error !== undefined ? { error } : {}),
+        };
+      }
+      trials[t] = {
+        amountHex,
+        ok: (tf & MDBX_R3A_TRIAL_OK) !== 0,
+        ...((tf & MDBX_R3A_TRIAL_TIMED_OUT) !== 0 ? { timedOut: true } : {}),
+        ...(evmError !== undefined ? { evmError } : {}),
+        ...(execFields ? execFields : {}),
+      };
+    }
+    cycles[i] = {
+      id,
+      ok: (cf & MDBX_R3A_CYC_OUT_OK) !== 0,
+      trials,
+    };
+  }
+  r.finish();
+
+  return {
+    ok: (flags & MDBX_RESP_FLAG_OK) !== 0,
+    ...((flags & MDBX_RESP_FLAG_STALE_TIP) !== 0 ? { staleTip: true } : {}),
+    ...((flags & MDBX_RESP_FLAG_STATE_MASKING_ACTIVE) !== 0 ? { stateMaskingActive: true } : {}),
+    ...(fallbackReason !== undefined ? { fallbackReason } : {}),
+    missingCodeBundleIds,
+    cycles,
+    l2MdbxReads,
+    execMs,
+  };
 }

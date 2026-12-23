@@ -11,7 +11,11 @@ import { ADDR } from "../../shared/constants/addresses.js";
 import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
 import type { ReplayExecutionMode } from "./runtime-environment.js";
 import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
-import { BackrunOverlayGraph, type PublicOverlayQuote } from "../backrun/backrun-overlay-graph.js";
+import {
+  BackrunOverlayGraph,
+  type NativeJointGraphSession,
+  type PublicOverlayQuote,
+} from "../backrun/backrun-overlay-graph.js";
 import type { ExecutionLegSessionHandle } from "../execution/execution-leg-policy.js";
 import { BackrunRouteCompilerImpl } from "../backrun/backrun-route-compiler.js";
 import {
@@ -47,6 +51,7 @@ import { buildStateStreamStandbyEdgesByPoolAddress } from "../sql-pool-leg-resol
 import {
   computeStateDiffDigest,
   isPrecompileOrZeroAddress,
+  normalizeStateDiffWord,
   type SanitizedStateDiffOverrides,
 } from "../simulator/state-diff-override.js";
 import { BuilderBundleExecutor } from "../execution/builder-bundle-channel.js";
@@ -108,6 +113,8 @@ export interface BackrunVictimRuntimeOptions {
   readonly stateStreamR2LocalMode?: StateStreamR2LocalMode;
   /** Optional explicit override for Step 3 State-Stream local R3a mode (`off|shadow|on`). */
   readonly stateStreamR3aLocalMode?: StateStreamR3aLocalMode;
+  /** Optional unit-test seam forwarding `sessionFactory` to `BackrunOverlayGraph`. */
+  readonly graphSessionFactory?: () => NativeJointGraphSession;
   readonly getOwnerAvailableEthWei?: (hash: string) => bigint | null | Promise<bigint>;
   readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
   readonly log?: (line: string) => void;
@@ -298,6 +305,168 @@ export interface PreparedPropAmmSnapshotPlan {
   readonly venueKeysByEdgeId: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
+export const CHAIN_SLOT_SENTINEL = "<chain>";
+
+export interface SlotReadWitness {
+  readonly feeRecipient: string;
+  readonly slots: readonly (readonly [string, string])[];
+  readonly values: readonly string[];
+}
+
+const CANONICAL_LOWER_ADDR_RE = /^0x[0-9a-f]{40}$/;
+const CANONICAL_LOWER_WORD_RE = /^0x[0-9a-f]{64}$/;
+
+const frozenStateDiffLookupCache = new WeakMap<
+  SanitizedStateDiffOverrides,
+  true | ReadonlyMap<string, ReadonlyMap<string, string>>
+>();
+
+function normalizeWitnessAddr(addr: string): string {
+  return CANONICAL_LOWER_ADDR_RE.test(addr) ? addr : addr.toLowerCase();
+}
+
+function normalizeWitnessWord(word: string): string {
+  if (CANONICAL_LOWER_WORD_RE.test(word)) return word;
+  return normalizeStateDiffWord(word) ?? word.toLowerCase();
+}
+
+function getFrozenStateDiffLookupMode(
+  mergedStateDiff: SanitizedStateDiffOverrides,
+): true | ReadonlyMap<string, ReadonlyMap<string, string>> | null {
+  if (!Object.isFrozen(mergedStateDiff)) return null;
+  const cached = frozenStateDiffLookupCache.get(mergedStateDiff);
+  if (cached !== undefined) return cached;
+
+  let allCanonical = true;
+  for (const [addr, slots] of Object.entries(mergedStateDiff)) {
+    if (!Object.isFrozen(slots)) return null;
+    if (addr !== addr.toLowerCase()) {
+      allCanonical = false;
+    }
+    for (const [slot, val] of Object.entries(slots)) {
+      if (slot !== normalizeWitnessWord(slot) || val !== normalizeWitnessWord(val)) {
+        allCanonical = false;
+      }
+    }
+  }
+  if (allCanonical) {
+    frozenStateDiffLookupCache.set(mergedStateDiff, true);
+    return true;
+  }
+  const normalized = new Map<string, Map<string, string>>();
+  for (const [addr, slots] of Object.entries(mergedStateDiff)) {
+    const aLower = addr.toLowerCase();
+    let slotMap = normalized.get(aLower);
+    if (!slotMap) {
+      slotMap = new Map<string, string>();
+      normalized.set(aLower, slotMap);
+    }
+    for (const [slot, val] of Object.entries(slots)) {
+      slotMap.set(normalizeWitnessWord(slot), normalizeWitnessWord(val));
+    }
+  }
+  frozenStateDiffLookupCache.set(mergedStateDiff, normalized);
+  return normalized;
+}
+
+export function readMergedStateDiffSlot(
+  mergedStateDiff: SanitizedStateDiffOverrides,
+  addrLower: string,
+  slotLower: string,
+): string {
+  const normAddr = normalizeWitnessAddr(addrLower);
+  const normSlot = normalizeWitnessWord(slotLower);
+  const frozenMode = getFrozenStateDiffLookupMode(mergedStateDiff);
+  if (frozenMode === true) {
+    if (!Object.hasOwn(mergedStateDiff, normAddr)) return CHAIN_SLOT_SENTINEL;
+    const slots = mergedStateDiff[normAddr]!;
+    if (!Object.hasOwn(slots, normSlot)) return CHAIN_SLOT_SENTINEL;
+    return slots[normSlot]!;
+  }
+  if (frozenMode !== null) {
+    return frozenMode.get(normAddr)?.get(normSlot) ?? CHAIN_SLOT_SENTINEL;
+  }
+  if (Object.hasOwn(mergedStateDiff, normAddr)) {
+    const slots = mergedStateDiff[normAddr]!;
+    if (Object.hasOwn(slots, normSlot)) {
+      return normalizeWitnessWord(slots[normSlot]!);
+    }
+    for (const [k, v] of Object.entries(slots)) {
+      if (normalizeWitnessWord(k) === normSlot) {
+        return normalizeWitnessWord(v);
+      }
+    }
+  }
+  for (const [addr, slots] of Object.entries(mergedStateDiff)) {
+    if (addr.toLowerCase() !== normAddr) continue;
+    if (Object.hasOwn(slots, normSlot)) {
+      return normalizeWitnessWord(slots[normSlot]!);
+    }
+    for (const [k, v] of Object.entries(slots)) {
+      if (normalizeWitnessWord(k) === normSlot) {
+        return normalizeWitnessWord(v);
+      }
+    }
+  }
+  return CHAIN_SLOT_SENTINEL;
+}
+
+export function witnessMatchesSnapshot(
+  witness: SlotReadWitness | undefined,
+  mergedStateDiff: SanitizedStateDiffOverrides,
+  feeRecipient: string,
+): boolean {
+  if (!witness || witness.slots.length === 0 || witness.slots.length !== witness.values.length) {
+    return false;
+  }
+  if (witness.feeRecipient !== feeRecipient.toLowerCase()) {
+    return false;
+  }
+  for (let i = 0; i < witness.slots.length; i++) {
+    const [addrLower, slotLower] = witness.slots[i]!;
+    if (readMergedStateDiffSlot(mergedStateDiff, addrLower, slotLower) !== witness.values[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function buildSlotReadWitness(
+  rawSlots: readonly (readonly [string, string])[] | undefined,
+  mergedStateDiff: SanitizedStateDiffOverrides,
+  feeRecipientLower: string,
+): SlotReadWitness | undefined {
+  if (!rawSlots || rawSlots.length === 0) return undefined;
+  const seen = new Set<string>();
+  const slots: Array<readonly [string, string]> = [];
+  const values: string[] = [];
+  for (let i = 0; i < rawSlots.length; i++) {
+    const pair = rawSlots[i];
+    if (
+      !pair ||
+      typeof pair[0] !== "string" ||
+      typeof pair[1] !== "string" ||
+      pair[0].length === 0 ||
+      pair[1].length === 0
+    ) {
+      return undefined;
+    }
+    const addrLower = normalizeWitnessAddr(pair[0]);
+    const slotLower = normalizeWitnessWord(pair[1]);
+    const key = `${addrLower}|${slotLower}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    slots.push(Object.freeze([addrLower, slotLower] as const));
+    values.push(readMergedStateDiffSlot(mergedStateDiff, addrLower, slotLower));
+  }
+  if (slots.length === 0) return undefined;
+  return Object.freeze({
+    feeRecipient: feeRecipientLower,
+    slots: Object.freeze(slots),
+    values: Object.freeze(values),
+  });
+}
+
 /**
  * Same-block incremental PropAMM R2 quote cache & immutable overlay publisher.
  *
@@ -313,7 +482,12 @@ export class PropAmmBlockQuoteCache {
   private cacheEpoch = 0;
   private readonly measuredByEdgeId = new Map<
     string,
-    | { readonly depDigest: string; readonly status: "quoted"; readonly quote: BackrunPostVictimEdgeQuote }
+    | {
+        readonly depDigest: string;
+        readonly status: "quoted";
+        readonly quote: BackrunPostVictimEdgeQuote;
+        readonly witness?: SlotReadWitness;
+      }
     | { readonly depDigest: string; readonly status: "failed" }
   >();
   private readonly everActiveEdgeIds = new Set<string>();
@@ -322,6 +496,7 @@ export class PropAmmBlockQuoteCache {
   private publishedOverlay: PropAmmPublishedOverlay | null = null;
 
   public cacheHits = 0;
+  public witnessCacheHits = 0;
   public cacheDirtyProbes = 0;
   public cacheInvalidations = 0;
   public keepaliveRenewals = 0;
@@ -476,26 +651,31 @@ export class PropAmmBlockQuoteCache {
       this.everActiveEdgeIds.add(activeId);
     }
 
+    let conflictingExpanded: ReadonlySet<string> | null = null;
+    if (snapshot.conflictingAddresses.length > 0) {
+      const confRes = input.resolveEdgesForAddresses(snapshot.conflictingAddresses, {
+        excludeFallbackOnly: false,
+      });
+      if (confRes.skippedBlockMismatch) return { status: "block_mismatch" };
+      conflictingExpanded = input.expandRelatedEdgeIds(confRes.edgeIds);
+    }
+
     const depDigestByEdgeId = new Map<string, string>();
     const preCachedQuotes: BackrunPostVictimEdgeQuote[] = [];
     const dirtyPricedEdgeIds: string[] = [];
     const dirtyStateDiffEdgeIds: string[] = [];
+    const feeRecipientKey = (snapshot.feeRecipient ?? "none").toLowerCase();
 
     const classifyCandidate = (eid: string, isPriced: boolean): void => {
+      if (conflictingExpanded?.has(eid)) {
+        this.measuredByEdgeId.delete(eid);
+        disabledRaw.add(eid);
+        return;
+      }
       if (disabledRaw.has(eid)) {
         // A withdrawal on shared storage can also resolve to unaffected priced edges.
         // Their owner digest below decides reuse. Diff-only edges must be measured again.
         if (!isPriced) this.measuredByEdgeId.delete(eid);
-        // If this edge is actively re-supplied by a non-conflicting venue, allow re-probe unless conflicting!
-        if (snapshot.conflictingAddresses.length > 0) {
-          const confRes = input.resolveEdgesForAddresses(snapshot.conflictingAddresses, {
-            excludeFallbackOnly: false,
-          });
-          if (input.expandRelatedEdgeIds(confRes.edgeIds).has(eid)) {
-            this.measuredByEdgeId.delete(eid);
-            return;
-          }
-        }
         disabledRaw.delete(eid);
       }
       const deps = dependencies.get(eid);
@@ -507,14 +687,25 @@ export class PropAmmBlockQuoteCache {
       depDigestByEdgeId.set(eid, depDigest);
 
       const prior = this.measuredByEdgeId.get(eid);
-      if (prior && prior.depDigest === depDigest) {
-        this.cacheHits++;
-        if (prior.status === "quoted") {
-          preCachedQuotes.push(prior.quote);
-        } else {
-          disabledRaw.add(eid);
+      if (prior) {
+        if (prior.status === "quoted" && prior.witness && prior.witness.slots.length > 0) {
+          if (witnessMatchesSnapshot(prior.witness, snapshot.mergedStateDiff, feeRecipientKey)) {
+            this.cacheHits++;
+            if (prior.depDigest !== depDigest) {
+              this.witnessCacheHits++;
+            }
+            preCachedQuotes.push(prior.quote);
+            return;
+          }
+        } else if (prior.depDigest === depDigest) {
+          this.cacheHits++;
+          if (prior.status === "quoted") {
+            preCachedQuotes.push(prior.quote);
+          } else {
+            disabledRaw.add(eid);
+          }
+          return;
         }
-        return;
       }
       this.cacheDirtyProbes++;
       if (isPriced) dirtyPricedEdgeIds.push(eid);
@@ -568,12 +759,26 @@ export class PropAmmBlockQuoteCache {
       }
     }
 
+    const unwitnessedSet = new Set(measured.unwitnessedEdgeIds ?? []);
+    const feeRecipientKey = (plan.snapshot.feeRecipient ?? "none").toLowerCase();
     for (const eid of measured.attemptedEdgeIds) {
       const depDigest = plan.depDigestByEdgeId.get(eid);
       if (!depDigest) continue;
       const q = quoteById.get(eid);
       if (q) {
-        this.measuredByEdgeId.set(eid, { depDigest, status: "quoted", quote: q });
+        const witness = unwitnessedSet.has(eid)
+          ? undefined
+          : buildSlotReadWitness(
+              measured.witnessedSlotsByEdgeId?.get(eid),
+              plan.snapshot.mergedStateDiff,
+              feeRecipientKey,
+            );
+        this.measuredByEdgeId.set(
+          eid,
+          witness
+            ? { depDigest, status: "quoted", quote: q, witness }
+            : { depDigest, status: "quoted", quote: q },
+        );
       } else {
         this.measuredByEdgeId.set(eid, { depDigest, status: "failed" });
       }
@@ -590,7 +795,13 @@ export class PropAmmBlockQuoteCache {
 
     for (const [eid, expectedDigest] of plan.depDigestByEdgeId) {
       const entry = this.measuredByEdgeId.get(eid);
-      if (entry && entry.depDigest === expectedDigest && entry.status === "quoted") {
+      const isValidQuoted =
+        entry !== undefined &&
+        entry.status === "quoted" &&
+        (entry.witness && entry.witness.slots.length > 0
+          ? witnessMatchesSnapshot(entry.witness, plan.snapshot.mergedStateDiff, feeRecipientKey)
+          : entry.depDigest === expectedDigest);
+      if (isValidQuoted) {
         finalQuotes.push(entry.quote);
         finalQuoteMap.set(eid, entry.quote);
         rawDisabled.delete(eid);
@@ -1092,7 +1303,10 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     );
   }
 
-  const graph = new BackrunOverlayGraph({ hopTokensPerStep: 0 });
+  const graph = new BackrunOverlayGraph({
+    hopTokensPerStep: 0,
+    ...(options.graphSessionFactory ? { sessionFactory: options.graphSessionFactory } : {}),
+  });
   const normalizeStreamCacheKey = (streamName?: string): string =>
     streamName && streamName.trim() ? streamName.trim().toLowerCase() : "bombora";
   const propAmmCachesByStream = new Map<string, PropAmmBlockQuoteCache>();
@@ -1877,7 +2091,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       const headHashLower = evalHead.hash.toLowerCase();
       const startGraphGen = graph.currentSourceGeneration;
       const feeRecipientLower = (input.snapshot.feeRecipient ?? "").toLowerCase();
-      const currentStateDiffDigest = computeStateDiffDigest(input.snapshot.mergedStateDiff);
+      const currentStateDiffDigest = input.snapshot.stateDiffDigest;
       const streamCache = getOrCreatePropAmmCache(input.snapshot.streamName);
       const prepared = streamCache.prepareSnapshot({
         snapshot: input.snapshot,
@@ -2479,7 +2693,7 @@ export function createReplayDryRunBackrunChannel(input: {
     const executor = new BuilderBundleExecutor({
       dryRun: true,
       allowLiveSubmission: false,
-      targetBlockSpan: config.targetBlockSpan === 2 ? 2 : 1,
+      targetBlockSpan: config.targetBlockSpan,
       minNetProfitWei: config.minNetProfitWei,
       shadowLogPath: input.shadowLogPath,
       resolveEdgeForStandingGuard: input.resolveEdgeForStandingGuard,
@@ -2538,7 +2752,7 @@ export function createReplayDryRunBackrunChannel(input: {
     const executor = new MevShareExecutor({
       dryRun: true,
       allowLiveSubmission: false,
-      targetBlockSpan: config.targetBlockSpan === 2 ? 2 : 1,
+      targetBlockSpan: config.targetBlockSpan,
       minNetProfitWei: config.minNetProfitWei,
       shadowLogPath: input.shadowLogPath,
       ...(input.executorAddress ? { executorAddress: input.executorAddress } : {}),
@@ -2577,7 +2791,7 @@ export function createReplayDryRunBackrunChannel(input: {
     },
     dryRun: true,
     allowLiveSubmission: false,
-    targetBlockSpan: config.targetBlockSpan === 2 ? 2 : 1,
+    targetBlockSpan: config.targetBlockSpan,
     minNetProfitWei: config.minNetProfitWei,
     shadowLogPath: input.shadowLogPath,
     resolveEdgeForStandingGuard: input.resolveEdgeForStandingGuard,

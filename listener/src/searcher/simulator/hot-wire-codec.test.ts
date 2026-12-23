@@ -9,16 +9,30 @@ import { loadBotVmV4RuntimeCode } from "../../shared/executor/botvm-executor.js"
 import { RUST_ENUMERATOR_BINARY } from "../detector/blockscan-rust-artifact.js";
 import {
   decodeApplyBaseBlockRespBin,
+  decodeMdbxDirtyEdgeReqBin,
+  decodeMdbxDirtyEdgeRespBin,
+  decodeMdbxR2ReqBin,
+  decodeMdbxR2RespBin,
+  decodeMdbxR3aReqBin,
+  decodeMdbxR3aRespBin,
   decodeMergeLearnedPatchRespBin,
   decodeRunR2ResponseBin,
   decodeRunR3aResponseBin,
   decodeU32ArrayBuffer,
   encodeApplyBaseBlockReqBin,
+  encodeMdbxDirtyEdgeReqBin,
+  encodeMdbxDirtyEdgeRespBin,
+  encodeMdbxR2ReqBin,
+  encodeMdbxR2RespBin,
+  encodeMdbxR3aReqBin,
+  encodeMdbxR3aRespBin,
   encodeMergeLearnedPatchReqBin,
   encodeRegisterProbeTemplatesBin,
   encodeRegisterR3aTemplatesBin,
   encodeRunR2RequestBin,
   encodeRunR3aRequestBin,
+  MAX_WITNESSED_SLOTS,
+  MSG_MDBX_DIRTY_EDGE_RESP,
   StreamFrameDiffTracker,
   WIRE_VERSION,
 } from "./hot-wire-codec.js";
@@ -969,5 +983,270 @@ test("SEARCHER_HOT_ENGINE_MODE=legacy environment variable rollback switch", asy
   } finally {
     if (prev === undefined) delete process.env.SEARCHER_HOT_ENGINE_MODE;
     else process.env.SEARCHER_HOT_ENGINE_MODE = prev;
+  }
+});
+
+test("MVW1 msgs 11..16 (MdbxRevmEngine DirtyEdge, R2, R3a) round-trip, bounds rejection, and 200-iter fuzz safety", () => {
+  const parentHash = `0x${"42".repeat(32)}`;
+  const targetEnv = {
+    number: 26_691_001,
+    timestamp: 1_798_000_012,
+    gasLimit: 60_000_000,
+    baseFeePerGas: 1_000_000_000,
+    feeRecipient: FEE_RECIPIENT.toLowerCase(),
+    prevrandao: `0x${"11".repeat(32)}`,
+    excessBlobGas: 393_216,
+    blobBaseFee: "0x1000",
+  };
+
+  // MSG 11/12: DirtyEdge
+  const deReq = {
+    chainId: 1,
+    parentHash,
+    targetEnv,
+    requiredCodeBundleIds: ["b_owner", `0x${"cc".repeat(32)}`],
+    sharedStateOverrides: [
+      {
+        address: OWNER.toLowerCase(),
+        balance: "0xde0b6b3a7640000",
+        nonce: 2,
+        codeBundleId: "b_owner",
+        stateDiff: [[wordHex(1n), wordHex(999n)]] as Array<[string, string]>,
+      },
+      {
+        address: EXECUTOR.toLowerCase(),
+        stateClear: true,
+      },
+    ],
+    defaultRecorderCodeBundleId: "b_rec",
+    harnessAddresses: [OWNER.toLowerCase(), EXECUTOR.toLowerCase()],
+    edges: [
+      {
+        id: "edge-0",
+        from: OWNER.toLowerCase(),
+        to: OWNER.toLowerCase(),
+        data: "0xdeadbeef",
+        value: "0x0",
+        gasLimit: 2_000_000,
+        gasPrice: 1_000_000_000,
+        recorder: TOKEN_OUT.toLowerCase(),
+      },
+    ],
+    maxThreads: 8,
+    deadlineMsFromNow: 250,
+  };
+  const deReqBuf = encodeMdbxDirtyEdgeReqBin(deReq);
+  assert.deepEqual(decodeMdbxDirtyEdgeReqBin(deReqBuf), deReq);
+
+  const deResp = {
+    ok: true,
+    missingCodeBundleIds: [],
+    threadsUsed: 8,
+    results: [
+      {
+        id: "edge-0",
+        ok: true,
+        status: "0x1" as const,
+        gasUsed: "0x1d4c0",
+        returnData: "0x010203",
+        witnessedSlots: [
+          [TOKEN_OUT.toLowerCase(), wordHex(0n)] as const,
+          [EXECUTOR.toLowerCase(), wordHex(7n)] as const,
+        ],
+      },
+      {
+        id: "edge-1",
+        ok: true,
+        status: "0x0" as const,
+        gasUsed: "0x5208",
+        returnData: "0x",
+        error: "revert",
+        unwitnessedAccountRead: true,
+      },
+    ],
+    l2MdbxReads: 14,
+    execMs: 2.5,
+  };
+  const deRespBuf = encodeMdbxDirtyEdgeRespBin(deResp);
+  assert.deepEqual(decodeMdbxDirtyEdgeRespBin(deRespBuf), deResp);
+
+  // MSG 13/14: R2 Envelopes
+  const r2Req = {
+    chainId: 1,
+    parentHash,
+    targetEnv,
+    requiredCodeBundleIds: ["b_owner"],
+    sharedStateOverrides: deReq.sharedStateOverrides,
+    envelopes: [
+      {
+        id: "sb-0",
+        stateOverrides: [],
+        calls: [
+          {
+            from: OWNER.toLowerCase(),
+            to: EXECUTOR.toLowerCase(),
+            data: "0x12345678",
+            value: "0x5",
+            gasLimit: 1_500_000,
+            gasPrice: 1_000_000_000,
+          },
+        ],
+      },
+    ],
+    maxThreads: 6,
+    deadlineMsFromNow: 120,
+  };
+  const r2ReqBuf = encodeMdbxR2ReqBin(r2Req);
+  assert.deepEqual(decodeMdbxR2ReqBin(r2ReqBuf), r2Req);
+
+  const r2Resp = {
+    ok: true,
+    missingCodeBundleIds: [],
+    outcomes: [
+      {
+        id: "sb-0",
+        ok: true,
+        calls: [
+          {
+            status: "0x1" as const,
+            gasUsed: "0x20000",
+            preRefundInnerGasUsed: "0x1a000",
+            returnData: "0xabcd",
+          },
+        ],
+      },
+    ],
+    l2MdbxReads: 9,
+    execMs: 1.25,
+  };
+  const r2RespBuf = encodeMdbxR2RespBin(r2Resp);
+  assert.deepEqual(decodeMdbxR2RespBin(r2RespBuf), r2Resp);
+
+  // MSG 15/16: R3a Sizing
+  const r3aReq = {
+    chainId: 1,
+    parentHash,
+    targetEnv,
+    requiredCodeBundleIds: [],
+    stateOverrides: [],
+    cycles: [
+      {
+        id: "cyc-0",
+        profitToken: ADDR.WETH.toLowerCase(),
+        executor: EXECUTOR.toLowerCase(),
+        owner: OWNER.toLowerCase(),
+        preBalanceSlot: wordHex(5n),
+        gasLimit: 1_500_000,
+        gasPrice: 1_000_000_000,
+        value: "0x0",
+        stateOverrides: [],
+        templateCalldataHex: `0x11111111${"00".repeat(32)}`,
+        patchOffsets16: [20],
+        patchOffsets32: [],
+        amountsHex: ["0xfa", "0x28"],
+      },
+    ],
+    maxThreads: 4,
+    deadlineMsFromNow: 80,
+  };
+  const r3aReqBuf = encodeMdbxR3aReqBin(r3aReq);
+  assert.deepEqual(decodeMdbxR3aReqBin(r3aReqBuf), r3aReq);
+
+  const r3aResp = {
+    ok: true,
+    missingCodeBundleIds: [],
+    cycles: [
+      {
+        id: "cyc-0",
+        ok: true,
+        trials: [
+          {
+            amountHex: "0xfa",
+            ok: true,
+            status: "0x1" as const,
+            gasUsed: "0x30000",
+            preRefundInnerGasUsed: "0x2a000",
+            preBalance: "0x64",
+            postBalance: "0xfa",
+            grossProfit: "0x96",
+            returnData: "0x01",
+          },
+          {
+            amountHex: "0x28",
+            ok: true,
+            status: "0x1" as const,
+            gasUsed: "0x30000",
+            preRefundInnerGasUsed: "0x2a000",
+            preBalance: "0x64",
+            postBalance: "0x28",
+            grossProfit: "-60",
+            returnData: "0x",
+          },
+        ],
+      },
+    ],
+    l2MdbxReads: 5,
+    execMs: 0.75,
+  };
+  const r3aRespBuf = encodeMdbxR3aRespBin(r3aResp);
+  assert.deepEqual(decodeMdbxR3aRespBin(r3aRespBuf), r3aResp);
+
+  // Truncation + trailing byte rejection across all 6 messages
+  const pairs: Array<[Buffer, (b: Buffer) => unknown]> = [
+    [deReqBuf, decodeMdbxDirtyEdgeReqBin],
+    [deRespBuf, decodeMdbxDirtyEdgeRespBin],
+    [r2ReqBuf, decodeMdbxR2ReqBin],
+    [r2RespBuf, decodeMdbxR2RespBin],
+    [r3aReqBuf, decodeMdbxR3aReqBin],
+    [r3aRespBuf, decodeMdbxR3aRespBin],
+  ];
+  for (const [buf, dec] of pairs) {
+    for (let cut = 0; cut < buf.length; cut++) {
+      assert.throws(() => dec(buf.subarray(0, cut)));
+    }
+    assert.throws(() => dec(Buffer.concat([buf, Buffer.from([0x00])])), /trailing bytes/);
+  }
+
+  // witnessed_slots > 256 overflow rejected cleanly
+  const overflowBuf = Buffer.alloc(8 + 4 + 8 + 8 + 2 + 4 + 1 + 8 + 4 + 2);
+  overflowBuf.write("MVW1", 0, "ascii");
+  overflowBuf.writeUInt16LE(1, 4);
+  overflowBuf[6] = MSG_MDBX_DIRTY_EDGE_RESP;
+  overflowBuf[7] = 1; // ok
+  overflowBuf.writeUInt32LE(1, 8);
+  overflowBuf.writeBigUInt64LE(0n, 12);
+  overflowBuf.writeDoubleLE(0.1, 20);
+  overflowBuf.writeUInt16LE(0, 28);
+  overflowBuf.writeUInt32LE(1, 30);
+  overflowBuf[34] = 1 | 2 | 16; // ok | status_ok | has_witnessed_slots
+  overflowBuf.writeBigUInt64LE(21_000n, 35);
+  overflowBuf.writeUInt32LE(0, 43);
+  overflowBuf.writeUInt16LE(MAX_WITNESSED_SLOTS + 1, 47);
+  assert.throws(() => decodeMdbxDirtyEdgeRespBin(overflowBuf), /witnessed_slots count 257 exceeds 256/);
+
+  // 200-iter PRNG fuzz across msgs 11..16
+  let rng = 0xd1b54a32d192ed03n;
+  const nextByte = () => {
+    rng ^= (rng << 13n) & ((1n << 64n) - 1n);
+    rng ^= rng >> 7n;
+    rng ^= (rng << 17n) & ((1n << 64n) - 1n);
+    return Number(rng & 0xffn);
+  };
+  for (let iter = 0; iter < 200; iter++) {
+    const len = nextByte() % 128;
+    const raw = Buffer.allocUnsafe(len);
+    for (let j = 0; j < len; j++) raw[j] = nextByte();
+    if (iter % 2 === 0 && len >= 8) {
+      raw.write("MVW1", 0, "ascii");
+      raw.writeUInt16LE(1, 4);
+      raw[6] = (iter % 6) + 11;
+    }
+    for (const [, dec] of pairs) {
+      try {
+        dec(raw);
+      } catch {
+        // expected on fuzzed payload
+      }
+    }
   }
 });

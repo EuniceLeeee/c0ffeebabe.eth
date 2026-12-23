@@ -34,6 +34,7 @@ import {
   getConfiguredRustRevmStateBridge,
   type MdbxAccountOverride,
   type MdbxDirtyEdgeProbeInput,
+  type MdbxR2EnvelopeInput,
   type RustRevmStateBridge,
 } from "./rust-revm-state-bridge.js";
 import { RevmStrictError, validateInputFundingOverrides, type InputFundingOverrides } from "../revm-sim-client.js";
@@ -67,6 +68,7 @@ import {
   solverBatchExecutionDedupKey,
   type CompiledSolverBatchItem,
   type CompiledSolverParametricItem,
+  type DecodedSolverBatchOutcome,
   type DecodedSolverParametricOutcome,
 } from "./solver-batch-probe.js";
 import { selectRefinementBatch } from "./sim-amount-search.js";
@@ -631,6 +633,8 @@ export type StartupPrefixExecutionResult = Readonly<{
   inputFundingMode: "native-prefix";
   receipts: readonly StartupPrefixReceipt[];
   failure?: { hop: number; callTarget: string; reason: string };
+  readonly witnessedSlots?: readonly (readonly [string, string])[];
+  readonly unwitnessedAccountRead?: boolean;
 }>;
 function reportPhase(context: Pick<Context, "onSimulationTiming">, timing: SimulationPhaseTiming): void {
   try { context.onSimulationTiming?.(timing); } catch { /* Diagnostics cannot change execution. */ }
@@ -1326,10 +1330,315 @@ export class EthSimulateV1Simulator {
     return input;
   }
 
-  async #simulateSinglePlan(plan: ResolvedPlan, context: Context): Promise<EthSimulateV1SimulationResult> {
+  async #raceMdbxPromise<T>(
+    promise: Promise<T>,
+    signal: AbortSignal,
+    deadlineAtMs: number,
+    signalMessage: string,
+    deadlineMessage: string,
+  ): Promise<T> {
+    promise.catch(() => {});
+    if (signal.aborted) {
+      throw new StateCallAbortedError(signalMessage, "signal");
+    }
+    const initialRemainMs = Math.trunc(deadlineAtMs - Date.now());
+    if (initialRemainMs <= 0) {
+      throw new StateCallAbortedError(deadlineMessage, "deadline");
+    }
+    const val = await new Promise<T>((resolvePromise, rejectPromise) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        signal.removeEventListener("abort", onAbort);
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectPromise(new StateCallAbortedError(signalMessage, "signal"));
+      };
+      const armDeadline = () => {
+        if (settled) return;
+        const remainMs = deadlineAtMs - Date.now();
+        if (remainMs <= 0) {
+          settled = true;
+          cleanup();
+          rejectPromise(new StateCallAbortedError(deadlineMessage, "deadline"));
+          return;
+        }
+        timer = setTimeout(armDeadline, Math.min(Math.max(1, Math.trunc(remainMs)), 2_147_483_647));
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+      armDeadline();
+      promise.then(
+        (resolved) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolvePromise(resolved);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          rejectPromise(err);
+        },
+      );
+    });
+    if (signal.aborted) {
+      throw new StateCallAbortedError(signalMessage, "signal");
+    }
+    if (Date.now() >= deadlineAtMs) {
+      throw new StateCallAbortedError(deadlineMessage, "deadline");
+    }
+    return val;
+  }
+
+  async #simulateSinglePlan(
+    plan: ResolvedPlan,
+    context: Context,
+    options?: { readonly skipMdbx?: boolean },
+  ): Promise<EthSimulateV1SimulationResult> {
     const { captureAmountEvidence, signal, deadlineAtMs, onSimulationTiming } = context;
     const amount = plan.flashAmount;
     const input = this.#preparePlanInput(plan, context);
+
+    const activeMdbxBridge =
+      this.mdbxBridge !== undefined ? this.mdbxBridge : getConfiguredRustRevmStateBridge();
+    if (
+      !options?.skipMdbx &&
+      (!context.prefixCalls || context.prefixCalls.length === 0) &&
+      activeMdbxBridge?.available &&
+      plan.profitToken.toLowerCase() !== ZERO_ADDRESS &&
+      !signal.aborted &&
+      Date.now() < deadlineAtMs
+    ) {
+      const botvmBundleId = this.executorRuntimeCode
+        ? activeMdbxBridge.registerCodeBundle(this.executorRuntimeCode.code)
+        : null;
+      if (!this.executorRuntimeCode || botvmBundleId) {
+        const block = input.simulateParams[0].blockStateCalls[0];
+        const callGasPrice = Number(BigInt(block.blockOverrides.baseFeePerGas));
+        const diagKey = "diagnosticKey" in input ? input.diagnosticKey : undefined;
+        const validatedExtra = validateSanitizedStateDiffOverrides(
+          context.extraStateDiffOverrides,
+          [this.owner, this.executor, OBSERVER, OBSERVER_SENDER],
+        );
+        const sharedStateOverrides: MdbxAccountOverride[] = [
+          { address: this.owner, balance: hex(OWNER_GAS_BALANCE) },
+          ...(botvmBundleId || diagKey
+            ? [
+                {
+                  address: this.executor,
+                  ...(botvmBundleId ? { codeBundleId: botvmBundleId } : {}),
+                  ...(diagKey ? { stateDiff: [[HOP_DIAGNOSTIC_SLOT, diagKey] as const] } : {}),
+                },
+              ]
+            : []),
+        ];
+        if (validatedExtra) {
+          for (const entry of toLocalStateDiffAccountOverrides(validatedExtra)) {
+            sharedStateOverrides.push({
+              address: entry.address,
+              stateDiff: entry.stateDiff,
+            });
+          }
+        }
+        const remainMs = Math.trunc(deadlineAtMs - Date.now());
+        if (signal.aborted) {
+          throw new StateCallAbortedError("final simulation signal aborted", "signal");
+        }
+        if (remainMs <= 0) {
+          throw new StateCallAbortedError("final simulation deadline aborted", "deadline");
+        }
+        const balCalldata = ERC20.encodeFunctionData("balanceOf", [this.executor]);
+        const mdbxRes = await this.#raceMdbxPromise(
+          activeMdbxBridge.tryExecuteR2Envelopes({
+            chainId: 1,
+            parentNumber: context.header.number,
+            parentHash: context.header.hash,
+            targetEnv: {
+              number: Number(BigInt(block.blockOverrides.number)),
+              timestamp: Number(BigInt(block.blockOverrides.time)),
+              gasLimit: Number(BigInt(block.blockOverrides.gasLimit)),
+              baseFeePerGas: callGasPrice,
+              feeRecipient: (context.blockFeeRecipient ?? ZERO_ADDRESS).toLowerCase(),
+              excessBlobGas: 0,
+            },
+            requiredCodeBundleIds: botvmBundleId ? [botvmBundleId] : [],
+            sharedStateOverrides,
+            envelopes: [
+              {
+                id: "single-plan",
+                stateOverrides: [],
+                calls: [
+                  {
+                    from: this.owner,
+                    to: input.profitToken,
+                    data: balCalldata,
+                    value: "0x0",
+                    gasLimit: 200_000,
+                    gasPrice: callGasPrice,
+                  },
+                  {
+                    from: this.owner,
+                    to: this.executor,
+                    data: input.calldata,
+                    value: "0x0",
+                    gasLimit: Number(TX_GAS),
+                    gasPrice: callGasPrice,
+                  },
+                  {
+                    from: this.owner,
+                    to: input.profitToken,
+                    data: balCalldata,
+                    value: "0x0",
+                    gasLimit: 200_000,
+                    gasPrice: callGasPrice,
+                  },
+                ],
+              },
+            ],
+            maxThreads: 1,
+            deadlineMsFromNow: Math.max(1, remainMs),
+          }),
+          signal,
+          deadlineAtMs,
+          "final simulation signal aborted",
+          "final simulation deadline aborted",
+        );
+        const envOut =
+          mdbxRes.kind === "executed" && mdbxRes.outcomes.length === 1
+            ? mdbxRes.outcomes[0]
+            : undefined;
+        if (
+          envOut?.ok &&
+          !envOut.timedOut &&
+          !envOut.evmError &&
+          envOut.calls.length === 3
+        ) {
+          const [preCall, mainCall, postCall] = envOut.calls;
+          const codeEvidence =
+            this.executorRuntimeCode === undefined
+              ? {}
+              : {
+                  counterfactualExecutorCode: {
+                    address: this.executor.toLowerCase(),
+                    keccak256: this.executorRuntimeCode.keccak256,
+                  },
+                };
+          const parseHexQuantity = (raw: unknown): bigint | null => {
+            if (typeof raw !== "string" || !/^0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,63})$/.test(raw)) {
+              return null;
+            }
+            return BigInt(raw);
+          };
+          if (
+            preCall?.status === "0x1" &&
+            /^0x[0-9a-fA-F]{64}$/.test(preCall.returnData) &&
+            mainCall?.status === "0x0" &&
+            mainCall.error === "revert" &&
+            typeof mainCall.returnData === "string" &&
+            HEX_DATA_RE.test(mainCall.returnData)
+          ) {
+            const mainGasUsed = parseHexQuantity(mainCall.gasUsed);
+            if (mainGasUsed !== null && mainGasUsed > 0n && mainGasUsed <= TX_GAS) {
+              const mainCallRecord = {
+                gasUsed: hex(mainGasUsed),
+                returnData: mainCall.returnData,
+                error: { code: 3, data: mainCall.returnData },
+              };
+              this.recordRevert(input, mainCallRecord);
+              const revCause = Object.assign(new Error("final simulation transaction reverted"), {
+                kind: "revert",
+                code: "TRANSACTION_REVERTED",
+              });
+              const revResult: EthSimulateV1SimulationResult = {
+                ...codeEvidence,
+                success: false,
+                profitToken: input.profitToken,
+                grossProfit: 0n,
+                gasUsed: 0n,
+                netProfit: 0n,
+                calldata: input.calldata,
+                scriptHex: input.scriptHex,
+                revertReason: revCause.message,
+                failure: { kind: "revert", code: "TRANSACTION_REVERTED", cause: revCause },
+              };
+              let lazyEvidence: import("./direct-revert-hop.js").DirectRevertEvidence | undefined;
+              Object.defineProperty(revResult, "revertEvidence", {
+                get: () => {
+                  lazyEvidence ??= Object.freeze({
+                    executionInput: input,
+                    returnData: mainCall.returnData,
+                    ...(mainCall.returnData !== "0x" ? { errorData: mainCall.returnData } : {}),
+                    gasUsed: mainGasUsed.toString(),
+                  });
+                  return lazyEvidence;
+                },
+              });
+              Object.defineProperty(revResult, "traceRevert", {
+                value: (work: Pick<Context, "signal" | "deadlineAtMs">) =>
+                  this.traceRevert(input, mainCallRecord, work),
+              });
+              return revResult;
+            }
+          }
+          if (
+            preCall?.status === "0x1" &&
+            mainCall?.status === "0x1" &&
+            postCall?.status === "0x1" &&
+            /^0x[0-9a-fA-F]{64}$/.test(preCall.returnData) &&
+            /^0x[0-9a-fA-F]{64}$/.test(postCall.returnData)
+          ) {
+            const gasUsed = parseHexQuantity(mainCall.gasUsed);
+            if (gasUsed !== null && gasUsed > 0n && gasUsed <= TX_GAS) {
+              const preBal = BigInt(preCall.returnData);
+              const postBal = BigInt(postCall.returnData);
+              const grossProfit = postBal - preBal;
+              const preRefundInner =
+                mainCall.preRefundInnerGasUsed !== undefined
+                  ? (parseHexQuantity(mainCall.preRefundInnerGasUsed) ?? undefined)
+                  : undefined;
+              const shouldAttachEvidence =
+                captureAmountEvidence === true &&
+                !signal.aborted &&
+                Date.now() < deadlineAtMs &&
+                amount > 0n &&
+                grossProfit > 0n &&
+                gasUsed > 0n;
+              const measured = createMeasuredSimResult({
+                success: grossProfit > 0n,
+                profitToken: input.profitToken,
+                preProfitTokenBalance: preBal,
+                preRefundInnerGasUsed: grossProfit > 0n ? preRefundInner : undefined,
+                standaloneTxGasMeasured: grossProfit > 0n,
+                grossProfit,
+                gasUsed: grossProfit > 0n ? gasUsed : 0n,
+                netProfit: grossProfit,
+                calldata: input.calldata,
+                scriptHex: input.scriptHex,
+                codeEvidence,
+                freezeResult: shouldAttachEvidence,
+              });
+              if (shouldAttachEvidence) {
+                amountEvidence.set(measured, { issuer: this, input, amount, result: measured });
+              }
+              return measured;
+            }
+          }
+        }
+      }
+    }
+
     const result = await this.#executeInput(input, { signal, deadlineAtMs, onSimulationTiming });
     if (captureAmountEvidence !== true || signal.aborted || Date.now() >= deadlineAtMs ||
         !(amount > 0n && result.success && !result.failure && result.netProfit > 0n &&
@@ -1394,6 +1703,7 @@ export class EthSimulateV1Simulator {
         profitToken: leaderResult.profitToken,
         preProfitTokenBalance: leaderResult.preProfitTokenBalance ?? 0n,
         preRefundInnerGasUsed: leaderResult.preRefundInnerGasUsed,
+        ...(leaderResult.standaloneTxGasMeasured ? { standaloneTxGasMeasured: true } : {}),
         grossProfit: leaderResult.grossProfit,
         netProfit: leaderResult.netProfit,
         gasUsed: leaderResult.gasUsed,
@@ -3184,6 +3494,173 @@ export class EthSimulateV1Simulator {
     });
   }
 
+  #settleSolverBatchDecodedOutcome(params: {
+    readonly leaderIdx: number;
+    readonly out: DecodedSolverBatchOutcome;
+    readonly live: ReadonlyArray<{
+      readonly plan: ResolvedPlan;
+      readonly context: Context;
+      readonly scriptBytes: Uint8Array;
+      readonly scriptHex: string;
+      readonly amount: bigint;
+      settled: boolean;
+      readonly resolve: (value: EthSimulateV1SimulationResult) => void;
+      readonly reject: (reason: unknown) => void;
+    }>;
+    readonly membersByLeader: ReadonlyMap<number, readonly number[]>;
+    readonly calldatas: ReadonlyMap<number, string>;
+    readonly getSavedInput: (idx: number) => EthSimulateV1ExecutionInput;
+    readonly codeEvidence: {
+      readonly counterfactualExecutorCode?: { readonly address: string; readonly keccak256: string };
+    };
+    readonly standaloneIndices: number[];
+  }): void {
+    const {
+      leaderIdx,
+      out,
+      live,
+      membersByLeader,
+      calldatas,
+      getSavedInput,
+      codeEvidence,
+      standaloneIndices,
+    } = params;
+    const groupMembers = membersByLeader.get(leaderIdx) ?? [leaderIdx];
+    const unsettledMembers = groupMembers.filter((mIdx) => !live[mIdx]!.settled);
+    if (unsettledMembers.length === 0) return;
+    if (out.status === "observer-failed" || out.nearGasCap) {
+      standaloneIndices.push(leaderIdx);
+      return;
+    }
+    if (out.status === "revert") {
+      if (this.revertDiagnosticsPath && this.recordedReverts < 64) {
+        this.recordRevert(getSavedInput(leaderIdx), {
+          gasUsed: hex(out.gasUsed),
+          returnData: out.returnData,
+          error: { code: 3, data: out.returnData },
+        });
+      }
+      const cause = Object.assign(new Error("final simulation transaction reverted"), {
+        kind: "revert",
+        code: "TRANSACTION_REVERTED",
+      });
+      for (const mIdx of unsettledMembers) {
+        const item = live[mIdx]!;
+        if (item.settled) continue;
+        if (item.context.signal.aborted) {
+          item.settled = true;
+          item.reject(new StateCallAbortedError("final simulation signal aborted", "signal"));
+          continue;
+        }
+        if (Date.now() >= item.context.deadlineAtMs) {
+          item.settled = true;
+          item.reject(new StateCallAbortedError("final simulation deadline aborted", "deadline"));
+          continue;
+        }
+        const revResult: EthSimulateV1SimulationResult = {
+          ...codeEvidence,
+          success: false,
+          profitToken: item.plan.profitToken,
+          grossProfit: 0n,
+          gasUsed: 0n,
+          netProfit: 0n,
+          calldata: calldatas.get(mIdx)!,
+          scriptHex: item.scriptHex,
+          revertReason: cause.message,
+          failure: { kind: "revert", code: "TRANSACTION_REVERTED", cause },
+        };
+        let lazyEvidence: import("./direct-revert-hop.js").DirectRevertEvidence | undefined;
+        Object.defineProperty(revResult, "revertEvidence", {
+          get: () => {
+            lazyEvidence ??= Object.freeze({
+              executionInput: getSavedInput(mIdx),
+              returnData: out.returnData,
+              ...(out.returnData !== "0x" ? { errorData: out.returnData } : {}),
+              gasUsed: out.gasUsed.toString(),
+            });
+            return lazyEvidence;
+          },
+        });
+        Object.defineProperty(revResult, "traceRevert", {
+          value: (work: Pick<Context, "signal" | "deadlineAtMs">) =>
+            this.traceRevert(
+              getSavedInput(mIdx),
+              { gasUsed: hex(out.gasUsed), returnData: out.returnData, error: { code: 3, data: out.returnData } },
+              work,
+            ),
+        });
+        item.settled = true;
+        item.resolve(revResult);
+      }
+      return;
+    }
+    const grossProfit = out.postBalance - out.preBalance;
+    const approxGas = grossProfit > 0n ? out.gasUsed + 21_000n : 0n;
+    for (const mIdx of unsettledMembers) {
+      const item = live[mIdx]!;
+      if (item.settled) continue;
+      if (item.context.signal.aborted) {
+        item.settled = true;
+        item.reject(new StateCallAbortedError("final simulation signal aborted", "signal"));
+        continue;
+      }
+      if (Date.now() >= item.context.deadlineAtMs) {
+        item.settled = true;
+        item.reject(new StateCallAbortedError("final simulation deadline aborted", "deadline"));
+        continue;
+      }
+      const calldata = calldatas.get(mIdx)!;
+      const profitToken = item.plan.profitToken;
+      const scriptHex = item.scriptHex;
+      const simResult = createMeasuredSimResult({
+        success: grossProfit > 0n,
+        profitToken,
+        preProfitTokenBalance: out.preBalance,
+        preRefundInnerGasUsed: grossProfit > 0n ? out.gasUsed : undefined,
+        grossProfit,
+        gasUsed: approxGas,
+        netProfit: grossProfit,
+        calldata,
+        scriptHex,
+        codeEvidence,
+      });
+      if (
+        item.amount > 0n &&
+        simResult.success &&
+        simResult.netProfit > 0n &&
+        !item.context.signal.aborted &&
+        Date.now() < item.context.deadlineAtMs
+      ) {
+        const saved = getSavedInput(mIdx);
+        const measured = createMeasuredSimResult({
+          success: true,
+          profitToken: simResult.profitToken,
+          preProfitTokenBalance: out.preBalance,
+          preRefundInnerGasUsed: out.gasUsed,
+          grossProfit: simResult.grossProfit,
+          netProfit: simResult.netProfit,
+          gasUsed: simResult.gasUsed,
+          scriptHex: saved.scriptHex,
+          calldata: saved.calldata,
+          codeEvidence: simResult,
+          freezeResult: true,
+        });
+        amountEvidence.set(measured, {
+          issuer: this,
+          input: saved,
+          amount: item.amount,
+          result: measured,
+          batchOnly: true,
+        });
+        item.settled = true;
+        item.resolve(measured);
+      } else {
+        item.settled = true;
+        item.resolve(simResult);
+      }
+    }
+  }
+
   async #runSolverBatchEnvelope(items: Array<{
     readonly plan: ResolvedPlan;
     readonly context: Context;
@@ -3335,6 +3812,189 @@ export class EthSimulateV1Simulator {
       const codeEvidence = this.executorRuntimeCode === undefined
         ? {}
         : { counterfactualExecutorCode: { address: this.executor.toLowerCase(), keccak256: this.executorRuntimeCode.keccak256 } };
+      const mdbxFailedLeaders = new Set<number>();
+
+      // Phase 2 MDBX Fast Path (parallel isolated 1-item SolverBatchProbe envelopes):
+      // Runs only when prefixLen === 0 and activeMdbxBridge is available; fails closed per-leader
+      // back to existing HTTP eth_simulateV1 batch/standalone loop on any fallback or envelope error.
+      const activeMdbxBridge =
+        this.mdbxBridge !== undefined ? this.mdbxBridge : getConfiguredRustRevmStateBridge();
+      if (
+        prefixLen === 0 &&
+        activeMdbxBridge?.available &&
+        batchQueue.length > 0 &&
+        !envController.signal.aborted
+      ) {
+        const ownerBundleId = activeMdbxBridge.registerCodeBundle(this.solverBatchOwnerCode);
+        const botvmBundleId = this.executorRuntimeCode
+          ? activeMdbxBridge.registerCodeBundle(this.executorRuntimeCode.code)
+          : null;
+        if (ownerBundleId && (!this.executorRuntimeCode || botvmBundleId)) {
+          const candidateLeaders = [...batchQueue];
+          const activeLeaders: number[] = [];
+          const unsettledDeadlines: number[] = [];
+          const nowMdbx = Date.now();
+          for (const leaderIdx of candidateLeaders) {
+            let leaderHasUnsettled = false;
+            for (const mIdx of membersByLeader.get(leaderIdx) ?? [leaderIdx]) {
+              const member = live[mIdx]!;
+              if (member.settled) continue;
+              if (member.context.signal.aborted) {
+                member.settled = true;
+                member.reject(new StateCallAbortedError("final simulation signal aborted", "signal"));
+                continue;
+              }
+              if (nowMdbx >= member.context.deadlineAtMs) {
+                member.settled = true;
+                member.reject(new StateCallAbortedError("final simulation deadline aborted", "deadline"));
+                continue;
+              }
+              leaderHasUnsettled = true;
+              unsettledDeadlines.push(member.context.deadlineAtMs);
+            }
+            if (leaderHasUnsettled) activeLeaders.push(leaderIdx);
+          }
+          if (activeLeaders.length === 0) {
+            batchQueue.length = 0;
+          } else {
+            const maxDeadline = Math.max(...unsettledDeadlines);
+            const remainMs = Math.trunc(maxDeadline - Date.now());
+            if (envController.signal.aborted) {
+              throw new StateCallAbortedError("final simulation signal aborted", "signal");
+            }
+            if (remainMs <= 0) {
+              throw new StateCallAbortedError("final simulation deadline aborted", "deadline");
+            }
+            const templateSaved = getSavedInput(activeLeaders[0]!);
+            const block = templateSaved.simulateParams[0].blockStateCalls[0];
+            const callGasPrice = Number(BigInt(block.blockOverrides.baseFeePerGas));
+            const validatedExtra = validateSanitizedStateDiffOverrides(
+              rawExtraStateDiffOverrides,
+              [this.owner, this.executor, OBSERVER, OBSERVER_SENDER],
+            );
+            const sharedStateOverrides: MdbxAccountOverride[] = [
+              {
+                address: this.owner,
+                balance: hex(OWNER_GAS_BALANCE),
+                codeBundleId: ownerBundleId,
+              },
+              ...(botvmBundleId || batchDiagKey
+                ? [
+                    {
+                      address: this.executor,
+                      ...(botvmBundleId ? { codeBundleId: botvmBundleId } : {}),
+                      ...(batchDiagKey ? { stateDiff: [[HOP_DIAGNOSTIC_SLOT, batchDiagKey] as const] } : {}),
+                    },
+                  ]
+                : []),
+            ];
+            if (validatedExtra) {
+              for (const entry of toLocalStateDiffAccountOverrides(validatedExtra)) {
+                sharedStateOverrides.push({
+                  address: entry.address,
+                  stateDiff: entry.stateDiff,
+                });
+              }
+            }
+            const requiredCodeBundleIds = [
+              ownerBundleId,
+              ...(botvmBundleId ? [botvmBundleId] : []),
+            ];
+            const mdbxEnvelopes: MdbxR2EnvelopeInput[] = activeLeaders.map((leaderIdx) => ({
+              id: `sb-${leaderIdx}`,
+              stateOverrides: [],
+              calls: [
+                {
+                  from: this.owner,
+                  to: this.owner,
+                  data: encodeSolverBatchCalldata(
+                    [preparedItems.get(leaderIdx)!],
+                    SOLVER_BATCH_ITEM_GAS_CAP,
+                  ),
+                  value: "0x0",
+                  gasLimit: Number(perCallGas),
+                  gasPrice: callGasPrice,
+                },
+              ],
+            }));
+            const mdbxRes = await this.#raceMdbxPromise(
+              activeMdbxBridge.tryExecuteR2Envelopes({
+                chainId: 1,
+                parentNumber: firstHeader.number,
+                parentHash: firstHeader.hash,
+                targetEnv: {
+                  number: Number(BigInt(block.blockOverrides.number)),
+                  timestamp: Number(BigInt(block.blockOverrides.time)),
+                  gasLimit: Number(BigInt(block.blockOverrides.gasLimit)),
+                  baseFeePerGas: callGasPrice,
+                  feeRecipient: (live[0]!.context.blockFeeRecipient ?? ZERO_ADDRESS).toLowerCase(),
+                  excessBlobGas: 0,
+                },
+                requiredCodeBundleIds,
+                sharedStateOverrides,
+                envelopes: mdbxEnvelopes,
+                maxThreads: 6,
+                deadlineMsFromNow: Math.max(1, remainMs),
+              }),
+              envController.signal,
+              maxDeadline,
+              "final simulation signal aborted",
+              "final simulation deadline aborted",
+            );
+            if (mdbxRes.kind === "executed" && mdbxRes.outcomes.length === activeLeaders.length) {
+              const remainingQueue: number[] = [];
+              for (let i = 0; i < activeLeaders.length; i++) {
+                const leaderIdx = activeLeaders[i]!;
+                const out = mdbxRes.outcomes[i]!;
+                if (
+                  !out.ok ||
+                  out.timedOut ||
+                  out.evmError ||
+                  out.calls.length !== 1 ||
+                  out.calls[0]!.status !== "0x1"
+                ) {
+                  mdbxFailedLeaders.add(leaderIdx);
+                  remainingQueue.push(leaderIdx);
+                  continue;
+                }
+                let decoded: DecodedSolverBatchOutcome[];
+                try {
+                  decoded = decodeSolverBatchReturnData(
+                    out.calls[0]!.returnData,
+                    1,
+                    SOLVER_BATCH_ITEM_GAS_CAP,
+                  );
+                } catch {
+                  mdbxFailedLeaders.add(leaderIdx);
+                  remainingQueue.push(leaderIdx);
+                  continue;
+                }
+                if (decoded.length !== 1) {
+                  mdbxFailedLeaders.add(leaderIdx);
+                  remainingQueue.push(leaderIdx);
+                  continue;
+                }
+                this.#settleSolverBatchDecodedOutcome({
+                  leaderIdx,
+                  out: decoded[0]!,
+                  live,
+                  membersByLeader,
+                  calldatas,
+                  getSavedInput,
+                  codeEvidence,
+                  standaloneIndices,
+                });
+              }
+              batchQueue.splice(0, batchQueue.length, ...remainingQueue);
+            } else {
+              for (const leaderIdx of activeLeaders) {
+                mdbxFailedLeaders.add(leaderIdx);
+              }
+              batchQueue.splice(0, batchQueue.length, ...activeLeaders);
+            }
+          }
+        }
+      }
 
       let itemsPerCall = this.solverBatchItemsPerCall;
       while (batchQueue.length > 0) {
@@ -3487,142 +4147,16 @@ export class EthSimulateV1Simulator {
                 SOLVER_BATCH_ITEM_GAS_CAP,
               );
               for (let j = 0; j < decoded.length; j++) {
-                const leaderIdx = chunk[j]!;
-                const groupMembers = membersByLeader.get(leaderIdx) ?? [leaderIdx];
-                const unsettledMembers = groupMembers.filter((mIdx) => !live[mIdx]!.settled);
-                if (unsettledMembers.length === 0) continue;
-                const out = decoded[j]!;
-                if (out.status === "observer-failed" || out.nearGasCap) {
-                  standaloneIndices.push(leaderIdx);
-                  continue;
-                }
-                if (out.status === "revert") {
-                  if (this.revertDiagnosticsPath && this.recordedReverts < 64) {
-                    this.recordRevert(getSavedInput(leaderIdx), {
-                      gasUsed: hex(out.gasUsed),
-                      returnData: out.returnData,
-                      error: { code: 3, data: out.returnData },
-                    });
-                  }
-                  const cause = Object.assign(new Error("final simulation transaction reverted"), {
-                    kind: "revert",
-                    code: "TRANSACTION_REVERTED",
-                  });
-                  for (const mIdx of unsettledMembers) {
-                    const item = live[mIdx]!;
-                    if (item.settled) continue;
-                    if (item.context.signal.aborted) {
-                      item.settled = true;
-                      item.reject(new StateCallAbortedError("final simulation signal aborted", "signal"));
-                      continue;
-                    }
-                    if (Date.now() >= item.context.deadlineAtMs) {
-                      item.settled = true;
-                      item.reject(new StateCallAbortedError("final simulation deadline aborted", "deadline"));
-                      continue;
-                    }
-                    const revResult: EthSimulateV1SimulationResult = {
-                      ...codeEvidence,
-                      success: false,
-                      profitToken: item.plan.profitToken,
-                      grossProfit: 0n,
-                      gasUsed: 0n,
-                      netProfit: 0n,
-                      calldata: calldatas.get(mIdx)!,
-                      scriptHex: item.scriptHex,
-                      revertReason: cause.message,
-                      failure: { kind: "revert", code: "TRANSACTION_REVERTED", cause },
-                    };
-                    let lazyEvidence: import("./direct-revert-hop.js").DirectRevertEvidence | undefined;
-                    Object.defineProperty(revResult, "revertEvidence", {
-                      get: () => {
-                        lazyEvidence ??= Object.freeze({
-                          executionInput: getSavedInput(mIdx),
-                          returnData: out.returnData,
-                          ...(out.returnData !== "0x" ? { errorData: out.returnData } : {}),
-                          gasUsed: out.gasUsed.toString(),
-                        });
-                        return lazyEvidence;
-                      },
-                    });
-                    Object.defineProperty(revResult, "traceRevert", {
-                      value: (work: Pick<Context, "signal" | "deadlineAtMs">) =>
-                        this.traceRevert(
-                          getSavedInput(mIdx),
-                          { gasUsed: hex(out.gasUsed), returnData: out.returnData, error: { code: 3, data: out.returnData } },
-                          work,
-                        ),
-                    });
-                    item.settled = true;
-                    item.resolve(revResult);
-                  }
-                  continue;
-                }
-                const grossProfit = out.postBalance - out.preBalance;
-                const approxGas = grossProfit > 0n ? out.gasUsed + 21_000n : 0n;
-                for (const mIdx of unsettledMembers) {
-                  const item = live[mIdx]!;
-                  if (item.settled) continue;
-                  if (item.context.signal.aborted) {
-                    item.settled = true;
-                    item.reject(new StateCallAbortedError("final simulation signal aborted", "signal"));
-                    continue;
-                  }
-                  if (Date.now() >= item.context.deadlineAtMs) {
-                    item.settled = true;
-                    item.reject(new StateCallAbortedError("final simulation deadline aborted", "deadline"));
-                    continue;
-                  }
-                  const calldata = calldatas.get(mIdx)!;
-                  const profitToken = item.plan.profitToken;
-                  const scriptHex = item.scriptHex;
-                  const simResult = createMeasuredSimResult({
-                    success: grossProfit > 0n,
-                    profitToken,
-                    preProfitTokenBalance: out.preBalance,
-                    preRefundInnerGasUsed: grossProfit > 0n ? out.gasUsed : undefined,
-                    grossProfit,
-                    gasUsed: approxGas,
-                    netProfit: grossProfit,
-                    calldata,
-                    scriptHex,
-                    codeEvidence,
-                  });
-                  if (
-                    item.amount > 0n &&
-                    simResult.success &&
-                    simResult.netProfit > 0n &&
-                    !item.context.signal.aborted &&
-                    Date.now() < item.context.deadlineAtMs
-                  ) {
-                    const saved = getSavedInput(mIdx);
-                    const measured = createMeasuredSimResult({
-                      success: true,
-                      profitToken: simResult.profitToken,
-                      preProfitTokenBalance: out.preBalance,
-                      preRefundInnerGasUsed: out.gasUsed,
-                      grossProfit: simResult.grossProfit,
-                      netProfit: simResult.netProfit,
-                      gasUsed: simResult.gasUsed,
-                      scriptHex: saved.scriptHex,
-                      calldata: saved.calldata,
-                      codeEvidence: simResult,
-                      freezeResult: true,
-                    });
-                    amountEvidence.set(measured, {
-                      issuer: this,
-                      input: saved,
-                      amount: item.amount,
-                      result: measured,
-                      batchOnly: true,
-                    });
-                    item.settled = true;
-                    item.resolve(measured);
-                  } else {
-                    item.settled = true;
-                    item.resolve(simResult);
-                  }
-                }
+                this.#settleSolverBatchDecodedOutcome({
+                  leaderIdx: chunk[j]!,
+                  out: decoded[j]!,
+                  live,
+                  membersByLeader,
+                  calldatas,
+                  getSavedInput,
+                  codeEvidence,
+                  standaloneIndices,
+                });
               }
               if (decoded.length === 0) {
                 standaloneIndices.push(chunk[0]!);
@@ -3654,7 +4188,11 @@ export class EthSimulateV1Simulator {
                 ? carrier.context
                 : { ...carrier.context, signal: envController.signal, deadlineAtMs: maxGroupDeadline };
             try {
-              const res = await this.#simulateSinglePlan(carrier.plan, sharedStandaloneCtx);
+              const res = await this.#simulateSinglePlan(
+                carrier.plan,
+                sharedStandaloneCtx,
+                mdbxFailedLeaders.has(leaderIdx) ? { skipMdbx: true } : undefined,
+              );
               for (let k = 0; k < activeMembers.length; k++) {
                 const mIdx = activeMembers[k]!;
                 const member = live[mIdx]!;
@@ -4230,6 +4768,8 @@ export class EthSimulateV1Simulator {
   ): Promise<readonly StartupPrefixExecutionResult[]> {
     if (inputs.length === 0) return [];
     const activeLocalRunner = control.localR2Runner ?? this.localR2Runner;
+    const activeMdbxBridge =
+      this.mdbxBridge !== undefined ? this.mdbxBridge : getConfiguredRustRevmStateBridge();
     let metricPrepareMs = 0;
     let metricEnvelopes = 0;
     let metricCalls = 0;
@@ -4265,7 +4805,14 @@ export class EthSimulateV1Simulator {
         /* Diagnostics cannot change execution. */
       }
     };
-    if (inputs.length === 1 && !( (!context.prefixCalls || context.prefixCalls.length === 0) && activeLocalRunner?.mode === "on" && activeLocalRunner.isInProcess )) {
+    if (
+      inputs.length === 1 &&
+      !(
+        (!context.prefixCalls || context.prefixCalls.length === 0) &&
+        ((activeLocalRunner?.mode === "on" && activeLocalRunner.isInProcess) ||
+          Boolean(activeMdbxBridge?.available))
+      )
+    ) {
       const rpcStart = performance.now();
       const releaseP0 = activeLocalRunner?.enterPriorityWork("p0");
       try {
@@ -4440,8 +4987,6 @@ export class EthSimulateV1Simulator {
     // Phase 2 Fast Path (8-Core Parallel Read-Only Reth MDBX Dirty-Edge Pricing):
     // Gated by SEARCHER_HOT_ENGINE_MODE=mdbx or SEARCHER_MDBX_STATE_DB=1 (or explicit options.mdbxBridge).
     // Fails closed immediately to existing localR2Runner / eth_simulateV1 RPC on stale tip, state masking, or concurrent commit.
-    const activeMdbxBridge =
-      this.mdbxBridge !== undefined ? this.mdbxBridge : getConfiguredRustRevmStateBridge();
     if (
       prefixLen === 0 &&
       activeMdbxBridge?.available &&
@@ -4455,7 +5000,11 @@ export class EthSimulateV1Simulator {
       const mdbxBotvmBundleId = this.executorRuntimeCode
         ? activeMdbxBridge.registerCodeBundle(this.executorRuntimeCode.code)
         : null;
-      if (mdbxOwnerBundleId && mdbxRecorderBundleId) {
+      if (
+        mdbxOwnerBundleId &&
+        mdbxRecorderBundleId &&
+        (!this.executorRuntimeCode || mdbxBotvmBundleId)
+      ) {
         const rawBlock = templateSaved.simulateParams[0].blockStateCalls[0];
         const callGasPrice = Number(BigInt(rawBlock.blockOverrides.baseFeePerGas));
         const localKey = this.localStartupDiagKey;
@@ -4529,6 +5078,7 @@ export class EthSimulateV1Simulator {
           ],
           sharedStateOverrides: sharedOvs,
           defaultRecorderCodeBundleId: mdbxRecorderBundleId,
+          harnessAddresses: [this.owner, this.executor],
           edges: mdbxEdges,
           maxThreads: 8,
           ...(remainMs !== undefined ? { deadlineMsFromNow: Math.max(1, remainMs) } : {}),
@@ -4620,6 +5170,10 @@ export class EthSimulateV1Simulator {
               standaloneIndices.push(idx);
               continue;
             }
+            const witnessOut = out as {
+              readonly witnessedSlots?: readonly (readonly [string, string])[];
+              readonly unwitnessedAccountRead?: boolean;
+            };
             metricLocalHitEnvelopes++;
             recordItem(
               idx,
@@ -4632,6 +5186,12 @@ export class EthSimulateV1Simulator {
                 inputFundingMode: "native-prefix" as const,
                 receipts: itemOut.receipts,
                 ...(itemOut.ok || !itemOut.failure ? {} : { failure: itemOut.failure }),
+                ...(Array.isArray(witnessOut.witnessedSlots)
+                  ? { witnessedSlots: witnessOut.witnessedSlots }
+                  : {}),
+                ...(typeof witnessOut.unwitnessedAccountRead === "boolean"
+                  ? { unwitnessedAccountRead: witnessOut.unwitnessedAccountRead }
+                  : {}),
               }),
             );
           }

@@ -5,6 +5,17 @@ import {
   RUST_ENUMERATOR_BINARY,
   verifyRustEnumerationArtifact,
 } from "../detector/blockscan-rust-artifact.js";
+import {
+  decodeMdbxDirtyEdgeRespBin,
+  decodeMdbxR2RespBin,
+  decodeMdbxR3aRespBin,
+  encodeMdbxDirtyEdgeReqBin,
+  encodeMdbxR2ReqBin,
+  encodeMdbxR3aReqBin,
+  EncodedMdbxOverridesCache,
+  HexBytesLruCache,
+  type MdbxWireR3aCycleInput,
+} from "./hot-wire-codec.js";
 
 const DEFAULT_RETH_MDBX_PATH = "/mnt/reth/mainnet/db";
 const DEFAULT_MAX_TIP_DELTA_GAP = 2;
@@ -47,6 +58,12 @@ export function resolveMdbxPath(
   return DEFAULT_RETH_MDBX_PATH;
 }
 
+export function isMdbxBinWireEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return (env.SEARCHER_MDBX_BIN_WIRE ?? "").trim() !== "0";
+}
+
 export interface NativeMdbxRevmEngine {
   tipStatus(): string;
   checkBlockHash(blockHashHex: string): number | null;
@@ -62,12 +79,20 @@ export interface NativeMdbxRevmEngine {
   simulateVictimR1Async(payloadJson: string): Promise<string>;
   executeR2Probes(payloadJson: string): string;
   executeR2ProbesAsync(payloadJson: string): Promise<string>;
+  executeR2ProbesBin?(payload: Buffer): Buffer;
+  executeR2ProbesBinAsync?(payload: Buffer): Promise<Buffer>;
   executeR3ASizing?(payloadJson: string): string;
   executeR3aSizing?(payloadJson: string): string;
   executeR3ASizingAsync?(payloadJson: string): Promise<string>;
   executeR3aSizingAsync?(payloadJson: string): Promise<string>;
+  executeR3aSizingBin?(payload: Buffer): Buffer;
+  executeR3aSizingBinAsync?(payload: Buffer): Promise<Buffer>;
+  executeR3ASizingBin?(payload: Buffer): Buffer;
+  executeR3ASizingBinAsync?(payload: Buffer): Promise<Buffer>;
   priceDirtyEdgesParallel(payloadJson: string): string;
   priceDirtyEdgesParallelAsync(payloadJson: string): Promise<string>;
+  priceDirtyEdgesParallelBin?(payload: Buffer): Buffer;
+  priceDirtyEdgesParallelBinAsync?(payload: Buffer): Promise<Buffer>;
   stressReadRandomMdbx(targetsJson: string, threads: number, durationMs: number): string;
   stats(): string;
 }
@@ -263,6 +288,8 @@ export interface MdbxDirtyEdgeProbeOutcome {
   readonly gasUsed: string;
   readonly returnData: string;
   readonly error?: string;
+  readonly witnessedSlots?: readonly (readonly [string, string])[];
+  readonly unwitnessedAccountRead?: boolean;
 }
 
 export type MdbxDirtyEdgeBatchResult =
@@ -302,6 +329,12 @@ export interface RustRevmStateBridgeMetrics {
   readonly r3aFallbacks: number;
   readonly blockPricingHits: number;
   readonly blockPricingFallbacks: number;
+  readonly binWireHits: number;
+  readonly jsonWireHits: number;
+  readonly hexCacheHits: number;
+  readonly hexCacheMisses: number;
+  readonly overridesListCacheHits: number;
+  readonly overridesSingleCacheHits: number;
   readonly lastFallbackReason: string | null;
 }
 
@@ -336,6 +369,8 @@ export class RustRevmStateBridge {
   private readonly engine: NativeMdbxRevmEngine | null;
   private readonly openError: string | null;
   private readonly registeredBundles = new Map<string, string>();
+  private readonly hexBytesCache = new HexBytesLruCache();
+  private readonly overridesCache = new EncodedMdbxOverridesCache();
   private readonly maxTipDeltaGap: number;
   private lastHeadNumber = 0;
   private lastHeadHash = "";
@@ -347,6 +382,8 @@ export class RustRevmStateBridge {
   private r3aFallbacks = 0;
   private blockPricingHits = 0;
   private blockPricingFallbacks = 0;
+  private binWireHits = 0;
+  private jsonWireHits = 0;
   private lastFallbackReason: string | null = null;
 
   constructor(options: RustRevmStateBridgeOptions = {}) {
@@ -391,6 +428,8 @@ export class RustRevmStateBridge {
   }
 
   getMetrics(): RustRevmStateBridgeMetrics {
+    const hexStats = this.hexBytesCache.stats();
+    const ovStats = this.overridesCache.stats();
     return {
       available: this.available,
       openError: this.openError,
@@ -402,8 +441,31 @@ export class RustRevmStateBridge {
       r3aFallbacks: this.r3aFallbacks,
       blockPricingHits: this.blockPricingHits,
       blockPricingFallbacks: this.blockPricingFallbacks,
+      binWireHits: this.binWireHits,
+      jsonWireHits: this.jsonWireHits,
+      hexCacheHits: hexStats.hits,
+      hexCacheMisses: hexStats.misses,
+      overridesListCacheHits: ovStats.listHits,
+      overridesSingleCacheHits: ovStats.overrideHits,
       lastFallbackReason: this.lastFallbackReason,
     };
+  }
+
+  private canUseBinMethod<K extends keyof NativeMdbxRevmEngine>(
+    binMethod: K,
+    legacyMethods: readonly (keyof NativeMdbxRevmEngine)[],
+  ): boolean {
+    if (!this.engine || !isMdbxBinWireEnabled()) return false;
+    if (typeof this.engine[binMethod] !== "function") return false;
+    const binOwn = Object.prototype.hasOwnProperty.call(this.engine, binMethod);
+    if (!binOwn) {
+      for (const legacy of legacyMethods) {
+        if (Object.prototype.hasOwnProperty.call(this.engine, legacy)) {
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
   tipStatus(): MdbxTipStatus | null {
@@ -668,15 +730,57 @@ export class RustRevmStateBridge {
       this.setBlockHead(input.parentNumber, input.parentHash);
     }
     try {
+      const targetEnvNorm = {
+        ...input.targetEnv,
+        feeRecipient: input.targetEnv.feeRecipient.toLowerCase(),
+        excessBlobGas: input.targetEnv.excessBlobGas ?? 0,
+      };
+      if (this.canUseBinMethod("executeR2ProbesBinAsync", ["executeR2ProbesAsync"])) {
+        const envelopeIds = input.envelopes.map((e) => e.id);
+        const reqBuf = encodeMdbxR2ReqBin(
+          {
+            chainId: input.chainId ?? 1,
+            parentHash: input.parentHash.toLowerCase(),
+            targetEnv: targetEnvNorm,
+            requiredCodeBundleIds: input.requiredCodeBundleIds ?? [],
+            sharedStateOverrides: input.sharedStateOverrides ?? [],
+            envelopes: input.envelopes,
+            ...(input.maxThreads !== undefined ? { maxThreads: input.maxThreads } : {}),
+            ...(input.deadlineMsFromNow !== undefined
+              ? { deadlineMsFromNow: input.deadlineMsFromNow }
+              : {}),
+            omitIds: true,
+          },
+          { hexBytesCache: this.hexBytesCache, overridesCache: this.overridesCache },
+        );
+        const respBuf = await this.engine.executeR2ProbesBinAsync!(reqBuf);
+        const decoded = decodeMdbxR2RespBin(respBuf, envelopeIds);
+        if (!decoded.ok) {
+          this.r2Fallbacks++;
+          const reason = decoded.fallbackReason ?? "r2-mdbx-rejected";
+          this.lastFallbackReason = reason;
+          return {
+            kind: "fallback",
+            reason,
+            ...(decoded.staleTip ? { staleTip: true } : {}),
+            ...(decoded.stateMaskingActive ? { stateMaskingActive: true } : {}),
+          };
+        }
+        this.r2Hits++;
+        this.binWireHits++;
+        return {
+          kind: "executed",
+          outcomes: decoded.outcomes,
+          l2MdbxReads: decoded.l2MdbxReads,
+          execMs: decoded.execMs,
+        };
+      }
+
       const raw = await this.engine.executeR2ProbesAsync(
         JSON.stringify({
           chainId: input.chainId ?? 1,
           parentHash: input.parentHash.toLowerCase(),
-          targetEnv: {
-            ...input.targetEnv,
-            feeRecipient: input.targetEnv.feeRecipient.toLowerCase(),
-            excessBlobGas: input.targetEnv.excessBlobGas ?? 0,
-          },
+          targetEnv: targetEnvNorm,
           requiredCodeBundleIds: input.requiredCodeBundleIds ?? [],
           sharedStateOverrides: input.sharedStateOverrides ?? [],
           envelopes: input.envelopes,
@@ -707,6 +811,7 @@ export class RustRevmStateBridge {
         };
       }
       this.r2Hits++;
+      this.jsonWireHits++;
       return {
         kind: "executed",
         outcomes: parsed.outcomes ?? [],
@@ -738,13 +843,24 @@ export class RustRevmStateBridge {
       this.lastFallbackReason = reason;
       return { kind: "fallback", reason };
     }
+    const binFn = this.canUseBinMethod("executeR3aSizingBinAsync", [
+      "executeR3ASizingAsync",
+      "executeR3aSizingAsync",
+    ])
+      ? this.engine.executeR3aSizingBinAsync!.bind(this.engine)
+      : this.canUseBinMethod("executeR3ASizingBinAsync", [
+            "executeR3ASizingAsync",
+            "executeR3aSizingAsync",
+          ])
+        ? this.engine.executeR3ASizingBinAsync!.bind(this.engine)
+        : null;
     const execFn =
       typeof this.engine.executeR3ASizingAsync === "function"
         ? this.engine.executeR3ASizingAsync.bind(this.engine)
         : typeof this.engine.executeR3aSizingAsync === "function"
           ? this.engine.executeR3aSizingAsync.bind(this.engine)
           : null;
-    if (!execFn) {
+    if (!binFn && !execFn) {
       this.r3aFallbacks++;
       this.lastFallbackReason = "r3a-mdbx-method-unavailable";
       return { kind: "fallback", reason: "r3a-mdbx-method-unavailable" };
@@ -753,15 +869,58 @@ export class RustRevmStateBridge {
       this.setBlockHead(input.parentNumber, input.parentHash);
     }
     try {
-      const raw = await execFn(
+      const targetEnvNorm = {
+        ...input.targetEnv,
+        feeRecipient: input.targetEnv.feeRecipient.toLowerCase(),
+        excessBlobGas: input.targetEnv.excessBlobGas ?? 0,
+      };
+      if (binFn) {
+        const typedCycles = input.cycles as unknown as readonly MdbxWireR3aCycleInput[];
+        const cycleIds = typedCycles.map((c, idx) => (typeof c.id === "string" ? c.id : `c-${idx}`));
+        const reqBuf = encodeMdbxR3aReqBin(
+          {
+            chainId: input.chainId ?? 1,
+            parentHash: input.parentHash.toLowerCase(),
+            targetEnv: targetEnvNorm,
+            requiredCodeBundleIds: input.requiredCodeBundleIds ?? [],
+            stateOverrides: input.stateOverrides ?? [],
+            cycles: typedCycles,
+            ...(input.maxThreads !== undefined ? { maxThreads: input.maxThreads } : {}),
+            ...(input.deadlineMsFromNow !== undefined
+              ? { deadlineMsFromNow: input.deadlineMsFromNow }
+              : {}),
+            omitIds: true,
+          },
+          { hexBytesCache: this.hexBytesCache, overridesCache: this.overridesCache },
+        );
+        const respBuf = await binFn(reqBuf);
+        const decoded = decodeMdbxR3aRespBin(respBuf, cycleIds);
+        if (!decoded.ok) {
+          this.r3aFallbacks++;
+          const reason = decoded.fallbackReason ?? "r3a-mdbx-rejected";
+          this.lastFallbackReason = reason;
+          return {
+            kind: "fallback",
+            reason,
+            ...(decoded.staleTip ? { staleTip: true } : {}),
+            ...(decoded.stateMaskingActive ? { stateMaskingActive: true } : {}),
+          };
+        }
+        this.r3aHits++;
+        this.binWireHits++;
+        return {
+          kind: "executed",
+          cycles: decoded.cycles,
+          l2MdbxReads: decoded.l2MdbxReads,
+          execMs: decoded.execMs,
+        };
+      }
+
+      const raw = await execFn!(
         JSON.stringify({
           chainId: input.chainId ?? 1,
           parentHash: input.parentHash.toLowerCase(),
-          targetEnv: {
-            ...input.targetEnv,
-            feeRecipient: input.targetEnv.feeRecipient.toLowerCase(),
-            excessBlobGas: input.targetEnv.excessBlobGas ?? 0,
-          },
+          targetEnv: targetEnvNorm,
           requiredCodeBundleIds: input.requiredCodeBundleIds ?? [],
           stateOverrides: input.stateOverrides ?? [],
           cycles: input.cycles,
@@ -792,6 +951,7 @@ export class RustRevmStateBridge {
         };
       }
       this.r3aHits++;
+      this.jsonWireHits++;
       return {
         kind: "executed",
         cycles: parsed.cycles ?? [],
@@ -814,6 +974,7 @@ export class RustRevmStateBridge {
     readonly requiredCodeBundleIds?: readonly string[];
     readonly sharedStateOverrides?: readonly MdbxAccountOverride[];
     readonly defaultRecorderCodeBundleId?: string;
+    readonly harnessAddresses?: readonly string[];
     readonly edges: readonly MdbxDirtyEdgeProbeInput[];
     readonly maxThreads?: number;
     readonly deadlineMsFromNow?: number;
@@ -828,19 +989,75 @@ export class RustRevmStateBridge {
       this.setBlockHead(input.parentNumber, input.parentHash);
     }
     try {
+      const targetEnvNorm = {
+        ...input.targetEnv,
+        feeRecipient: input.targetEnv.feeRecipient.toLowerCase(),
+        excessBlobGas: input.targetEnv.excessBlobGas ?? 0,
+      };
+      if (
+        this.canUseBinMethod("priceDirtyEdgesParallelBinAsync", [
+          "priceDirtyEdgesParallelAsync",
+        ])
+      ) {
+        const edgeIds = input.edges.map((e) => e.id);
+        const reqBuf = encodeMdbxDirtyEdgeReqBin(
+          {
+            chainId: input.chainId ?? 1,
+            parentHash: input.parentHash.toLowerCase(),
+            targetEnv: targetEnvNorm,
+            requiredCodeBundleIds: input.requiredCodeBundleIds ?? [],
+            sharedStateOverrides: input.sharedStateOverrides ?? [],
+            ...(input.defaultRecorderCodeBundleId !== undefined
+              ? { defaultRecorderCodeBundleId: input.defaultRecorderCodeBundleId }
+              : {}),
+            ...(input.harnessAddresses && input.harnessAddresses.length > 0
+              ? { harnessAddresses: input.harnessAddresses }
+              : {}),
+            edges: input.edges,
+            maxThreads: input.maxThreads ?? 8,
+            ...(input.deadlineMsFromNow !== undefined
+              ? { deadlineMsFromNow: input.deadlineMsFromNow }
+              : {}),
+            omitIds: true,
+          },
+          { hexBytesCache: this.hexBytesCache, overridesCache: this.overridesCache },
+        );
+        const respBuf = await this.engine.priceDirtyEdgesParallelBinAsync!(reqBuf);
+        const decoded = decodeMdbxDirtyEdgeRespBin(respBuf, edgeIds);
+        if (!decoded.ok) {
+          this.blockPricingFallbacks++;
+          const reason = decoded.fallbackReason ?? "block-pricing-mdbx-rejected";
+          this.lastFallbackReason = reason;
+          return {
+            kind: "fallback",
+            reason,
+            ...(decoded.staleTip ? { staleTip: true } : {}),
+            ...(decoded.stateMaskingActive ? { stateMaskingActive: true } : {}),
+          };
+        }
+        this.blockPricingHits++;
+        this.binWireHits++;
+        return {
+          kind: "executed",
+          threadsUsed: decoded.threadsUsed,
+          results: decoded.results,
+          l2MdbxReads: decoded.l2MdbxReads,
+          execMs: decoded.execMs,
+        };
+      }
+
       const raw = await this.engine.priceDirtyEdgesParallelAsync(
         JSON.stringify({
           chainId: input.chainId ?? 1,
           parentHash: input.parentHash.toLowerCase(),
-          targetEnv: {
-            ...input.targetEnv,
-            feeRecipient: input.targetEnv.feeRecipient.toLowerCase(),
-            excessBlobGas: input.targetEnv.excessBlobGas ?? 0,
-          },
+          targetEnv: targetEnvNorm,
           requiredCodeBundleIds: input.requiredCodeBundleIds ?? [],
           sharedStateOverrides: input.sharedStateOverrides ?? [],
           ...(input.defaultRecorderCodeBundleId
             ? { defaultRecorderCodeBundleId: input.defaultRecorderCodeBundleId }
+            : {}),
+          ...(input.harnessAddresses && input.harnessAddresses.length > 0
+            ? { harnessAddresses: input.harnessAddresses }
             : {}),
           edges: input.edges,
           maxThreads: input.maxThreads ?? 8,
@@ -871,6 +1088,7 @@ export class RustRevmStateBridge {
         };
       }
       this.blockPricingHits++;
+      this.jsonWireHits++;
       return {
         kind: "executed",
         threadsUsed: parsed.threadsUsed ?? 0,

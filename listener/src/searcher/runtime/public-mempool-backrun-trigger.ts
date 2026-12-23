@@ -3,7 +3,11 @@ import {
   getEffectiveOrderflowSourceRegistry,
 } from "../production-startup-package.mjs";
 import { startPublicQuoteStream } from "./public-quote-stream.js";
-import { backrunMinimumNet, resolveBackrunChannelConfig } from "../execution/execution-core.js";
+import {
+  backrunMinimumNet,
+  resolveBackrunChannelConfig,
+  type BackrunTargetBlockSpan,
+} from "../execution/execution-core.js";
 import { dirname, join } from "node:path";
 import { ethers } from "ethers";
 import type { BuilderEvidenceSink } from "../../shared/builder-observations.js";
@@ -249,7 +253,7 @@ export interface PublicMempoolTriggerEnvSettings {
   readonly queueSize: number;
   readonly builders: readonly BuilderEndpoint[];
   readonly allowOurTxRevert: boolean;
-  readonly targetBlockSpan: 1 | 2;
+  readonly targetBlockSpan: BackrunTargetBlockSpan;
   readonly minNetProfitWei: bigint;
   readonly shadowLogPath: string;
   readonly pammOverlayMode: PublicMempoolPammOverlayMode;
@@ -281,11 +285,10 @@ export function parsePublicMempoolTriggerEnv(input: {
   );
   const builders = resolveConfiguredBuilderEndpoints(env.SEARCHER_PUBLIC_MEMPOOL_BUILDERS, undefined, env);
   const minNetProfitWei = backrunMinimumNet(env);
-  const rawPublicSpan = resolveBackrunChannelConfig({
+  const targetBlockSpan: BackrunTargetBlockSpan = resolveBackrunChannelConfig({
     env,
     channel: "public-mempool",
   }).targetBlockSpan;
-  const targetBlockSpan: 1 | 2 = rawPublicSpan === 2 ? 2 : 1;
   const allowOurTxRevert = env.SEARCHER_PUBLIC_MEMPOOL_ALLOW_OUR_REVERT === "1";
 
   const cwd = input.cwd ?? process.cwd();
@@ -1003,20 +1006,18 @@ export async function startPublicMempoolBackrunTrigger(input: {
     }
   });
 
-  const mevTargetBlockSpan: 1 | 2 | 3 = resolveBackrunChannelConfig({
+  const mevTargetBlockSpan: BackrunTargetBlockSpan = resolveBackrunChannelConfig({
     env,
     channel: "mev-blocker",
   }).targetBlockSpan;
-  const rawServoSpan = resolveBackrunChannelConfig({
+  const servoTargetBlockSpan: BackrunTargetBlockSpan = resolveBackrunChannelConfig({
     env,
     channel: "servo",
   }).targetBlockSpan;
-  const servoTargetBlockSpan: 1 | 2 = rawServoSpan === 2 ? 2 : 1;
-  const rawMevShareSpan = resolveBackrunChannelConfig({
+  const mevShareTargetBlockSpan: BackrunTargetBlockSpan = resolveBackrunChannelConfig({
     env,
     channel: "mev-share",
   }).targetBlockSpan;
-  const mevShareTargetBlockSpan: 1 | 2 = rawMevShareSpan === 2 ? 2 : 1;
 
   let victimRuntime: BackrunVictimRuntime | undefined;
   const ownerStateReader = createPinnedOwnerStateReader({
@@ -1993,6 +1994,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
       noHeadDropped,
       ...(builderExecutor
         ? {
+            builderTargetBlockSpan: builderExecutor.targetBlockSpan,
             builderDryRunLogged: builderExecutor.dryRunLoggedCount,
             builderLiveSubmitted: builderExecutor.submittedCount,
             builderRejected: builderExecutor.rejectedCount,
@@ -2033,12 +2035,14 @@ export async function startPublicMempoolBackrunTrigger(input: {
           }),
       ...(mevExecutor
         ? {
+            mevBlockerTargetBlockSpan: mevExecutor.targetBlockSpan,
             mevBlockerDryRunLogged: mevExecutor.dryRunLoggedCount,
             mevBlockerLiveSubmitted: mevExecutor.submittedCount,
           }
         : {}),
       ...(servoExecutor
         ? {
+            servoTargetBlockSpan: servoExecutor.targetBlockSpan,
             servoDryRunLogged: servoExecutor.dryRunLoggedCount,
             servoLiveSubmitted: servoExecutor.submittedCount,
             servoRejected: servoExecutor.rejectedCount,
@@ -2046,6 +2050,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
         : {}),
       ...(mevShareExecutor
         ? {
+            mevShareTargetBlockSpan: mevShareExecutor.targetBlockSpan,
             mevShareDryRunLogged: mevShareExecutor.dryRunLoggedCount,
             mevShareLiveSubmitted: mevShareExecutor.submittedCount,
             mevShareRejected: mevShareExecutor.rejectedCount,
@@ -2071,15 +2076,15 @@ export async function startPublicMempoolBackrunTrigger(input: {
       flags: {
         mevBlockerConnected: mevCollector?.isConnected() ?? false,
         publicMempoolConnected: publicCollector?.isConnected() ?? false,
-        publicMempoolSpan2: triggerConfig.publicMempool && settings.targetBlockSpan === 2,
+        publicMempoolSpan2: triggerConfig.publicMempool && settings.targetBlockSpan >= 2,
         mevBlockerSpan2: triggerConfig.mevBlocker && mevTargetBlockSpan >= 2,
         stateStreamBomboraConnected: ssFlags?.bomboraConnected ?? false,
         stateStreamTitanEuConnected: ssFlags?.titanEuConnected ?? false,
         stateStreamOtherConnected: ssFlags?.otherConnected ?? false,
         servoConnected: servoCollector?.isConnected() ?? false,
-        servoSpan2: triggerConfig.servo && servoTargetBlockSpan === 2,
+        servoSpan2: triggerConfig.servo && servoTargetBlockSpan >= 2,
         mevShareConnected: mevShareCollector?.isConnected() ?? false,
-        mevShareSpan2: triggerConfig.mevShare && mevShareTargetBlockSpan === 2,
+        mevShareSpan2: triggerConfig.mevShare && mevShareTargetBlockSpan >= 2,
       },
     });
   };
@@ -2228,7 +2233,8 @@ export async function startPublicMempoolBackrunTrigger(input: {
   log(
     `started trigger=${triggerConfig.mode} mode=${input.dryRun ? "dry-run" : "live"} ` +
       `concurrency=${settings.concurrency} queueSize=${settings.queueSize} ` +
-      `builders=${triggerConfig.publicMempool ? settings.builders.map((b) => b.name).join(",") : "none"} ` +
+      `builders=${triggerConfig.publicMempool ? `${settings.builders.map((b) => b.name).join(",")}(span=${settings.targetBlockSpan})` : "none"} ` +
+      `mevBlocker=${triggerConfig.mevBlocker ? `on(span=${mevTargetBlockSpan})` : "off"} ` +
       `servo=${triggerConfig.servo ? `on(span=${servoTargetBlockSpan})` : "off"} ` +
       `mevShare=${triggerConfig.mevShare ? `on(span=${mevShareTargetBlockSpan})` : "off"} ` +
       `head=${victimRuntime.currentHead()?.number}`,

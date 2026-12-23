@@ -308,6 +308,8 @@ export interface Round2ProbeMeasurement {
   readonly deferredEdgeIds: readonly string[];
   readonly cappedEdgeIds: readonly string[];
   readonly round2Ms: number;
+  readonly witnessedSlotsByEdgeId?: ReadonlyMap<string, readonly (readonly [string, string])[]>;
+  readonly unwitnessedEdgeIds?: readonly string[];
 }
 
 export interface BackrunEvaluatedWave {
@@ -1752,6 +1754,8 @@ export class VictimOverlayEvaluator {
       const newlyProbedQuotes: BackrunPostVictimEdgeQuote[] = [];
       const attemptedEdgeIds: string[] = [];
       const failedEdgeIds: string[] = [];
+      const witnessedSlotsByEdgeId = new Map<string, readonly (readonly [string, string])[]>();
+      const unwitnessedEdgeIds: string[] = [];
       let compiledProbeCount = 0;
       const buildEarlyRound2Funnel = (): BackrunRound2FunnelStats =>
         Object.freeze({
@@ -1790,6 +1794,8 @@ export class VictimOverlayEvaluator {
               deferredEdgeIds: [...coldIndirectWarmQueue],
               cappedEdgeIds,
               round2Ms: performance.now() - r2Start,
+              ...(witnessedSlotsByEdgeId.size > 0 ? { witnessedSlotsByEdgeId } : {}),
+              ...(unwitnessedEdgeIds.length > 0 ? { unwitnessedEdgeIds } : {}),
             });
             const earlyFunnel = buildEarlyRound2Funnel();
             const claimWinner = claimPromise ? await claimPromise : null;
@@ -1827,6 +1833,19 @@ export class VictimOverlayEvaluator {
               settledIndices.add(idx);
               const eid = probeEdgeIds[idx]!;
               attemptedEdgeIds.push(eid);
+              const witnessRes = res as {
+                readonly witnessedSlots?: readonly (readonly [string, string])[];
+                readonly unwitnessedAccountRead?: boolean;
+              };
+              if (witnessRes.unwitnessedAccountRead === true) {
+                unwitnessedEdgeIds.push(eid);
+              } else if (
+                res.kind === "success" &&
+                Array.isArray(witnessRes.witnessedSlots) &&
+                witnessRes.witnessedSlots.length > 0
+              ) {
+                witnessedSlotsByEdgeId.set(eid, witnessRes.witnessedSlots);
+              }
               if (res.kind !== "success" || res.receipts.length === 0) {
                 failedEdgeIds.push(eid);
                 return;
@@ -1885,6 +1904,8 @@ export class VictimOverlayEvaluator {
                   deferredEdgeIds: [...coldIndirectWarmQueue, ...unfinished],
                   cappedEdgeIds,
                   round2Ms: performance.now() - r2Start,
+                  ...(witnessedSlotsByEdgeId.size > 0 ? { witnessedSlotsByEdgeId } : {}),
+                  ...(unwitnessedEdgeIds.length > 0 ? { unwitnessedEdgeIds } : {}),
                 });
               }
               throw err;
@@ -1913,6 +1934,8 @@ export class VictimOverlayEvaluator {
               deferredEdgeIds: [...coldIndirectWarmQueue],
               cappedEdgeIds,
               round2Ms: performance.now() - r2Start,
+              ...(witnessedSlotsByEdgeId.size > 0 ? { witnessedSlotsByEdgeId } : {}),
+              ...(unwitnessedEdgeIds.length > 0 ? { unwitnessedEdgeIds } : {}),
             });
             return finalizeWithClaim({
               victimTxHash: tx.hash,
@@ -2009,6 +2032,8 @@ export class VictimOverlayEvaluator {
                   deferredEdgeIds: [...coldIndirectWarmQueue],
                   cappedEdgeIds,
                   round2Ms: performance.now() - r2Start,
+                  ...(witnessedSlotsByEdgeId.size > 0 ? { witnessedSlotsByEdgeId } : {}),
+                  ...(unwitnessedEdgeIds.length > 0 ? { unwitnessedEdgeIds } : {}),
                 });
                 return finalizeWithClaim({
                   victimTxHash: tx.hash,
@@ -2056,6 +2081,8 @@ export class VictimOverlayEvaluator {
         deferredEdgeIds: [...coldIndirectWarmQueue],
         cappedEdgeIds,
         round2Ms,
+        ...(witnessedSlotsByEdgeId.size > 0 ? { witnessedSlotsByEdgeId } : {}),
+        ...(unwitnessedEdgeIds.length > 0 ? { unwitnessedEdgeIds } : {}),
       });
 
       const attemptedOrFailedSet = new Set<string>([...attemptedEdgeIds, ...failedEdgeIds, ...(disabledOverlayEdgeIds ?? [])]);
