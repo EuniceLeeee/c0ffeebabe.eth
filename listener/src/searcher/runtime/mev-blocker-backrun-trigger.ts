@@ -21,7 +21,13 @@ import {
   isCompliantMultiBuilderPammStream,
   type BackrunEvaluationOutcome,
 } from "../backrun/victim-evaluator.js";
-import type { VictimFlightRecorder } from "../backrun/victim-flight-recorder.js";
+import {
+  STAGE_ID,
+  STALL_CODE,
+  classifyEvaluationOutcome,
+  isZeroPayloadStageDrop,
+  type VictimFlightRecorder,
+} from "../backrun/victim-flight-recorder.js";
 import { createOrderflowObserver } from "../orderflow/orderflow-observer.js";
 import {
   createBackrunVictimRuntime,
@@ -139,6 +145,8 @@ export async function startMevBlockerBackrunTrigger(input: {
     ownerAddress,
     getCurrentHead: () => victimRuntime?.currentHead(),
   });
+
+  input.flightRecorder?.setRedactor(safe);
 
   const orderflowObserver = createOrderflowObserver({
     orderflowJournal,
@@ -260,7 +268,7 @@ export async function startMevBlockerBackrunTrigger(input: {
 
   const outcomeCounts = new Map<BackrunEvaluationOutcome, number>();
   const evalMs: number[] = [];
-  const queue: BackrunPendingTxEvent[] = [];
+  const queue: Array<{ readonly tx: BackrunPendingTxEvent; readonly queuedAtMs: number }> = [];
   let active = 0;
   let dropped = 0;
   let stopped = false;
@@ -269,11 +277,61 @@ export async function startMevBlockerBackrunTrigger(input: {
 
   const drain = (): void => {
     while (!stopped && active < concurrency && queue.length > 0) {
-      const tx = queue.shift()!;
+      const { tx, queuedAtMs } = queue.shift()!;
+      const evalStartedAtMs = Date.now();
+      let firstWaveReadyAtMs: number | undefined;
+      const traceId = input.flightRecorder?.allocateTraceId() ?? 0;
+      const preEvalHead = victimRuntime?.currentHead();
+      const preEvalOverlayEpoch = victimRuntime?.graph.currentSourceGeneration ?? preEvalHead?.number;
       active++;
       void victimRuntime!
         .evaluate({
           tx,
+          onWaveReady: async (wave) => {
+            firstWaveReadyAtMs ??= Date.now();
+            try {
+              await executor.enqueueEvaluatedWave(wave);
+              // Record S9 AFTER wire dispatch so telemetry never delays or aborts live submission.
+              input.flightRecorder?.record({
+                traceId,
+                targetBlock: wave.targetBlock,
+                stageId: STAGE_ID.S9_SIGN_WIRE,
+                source: tx.source,
+                stallCode: STALL_CODE.SUBMITTED_TO_BUILDER,
+                terminal: true,
+                elapsedUs: Math.max(0, Math.round((firstWaveReadyAtMs - tx.receivedAtMs) * 1000)),
+                victimKey: tx.hash,
+                payload: {
+                  victimTxHash: tx.hash.toLowerCase(),
+                  winningWave: {
+                    wave: wave.wave,
+                    replacementUuid: wave.replacementUuid,
+                    grossProfitWei: wave.expectedGrossProfitWeth.toString(),
+                    coinbaseBidWei: wave.coinbaseBidWei.toString(),
+                    expectedNetProfitWei: wave.expectedNetProfitWei.toString(),
+                    gasUsed: wave.gasUsed.toString(),
+                    edgeIds: wave.edgeIds,
+                  },
+                },
+              });
+            } catch (wireErr) {
+              input.flightRecorder?.record({
+                traceId,
+                targetBlock: wave.targetBlock,
+                stageId: STAGE_ID.S9_SIGN_WIRE,
+                source: tx.source,
+                stallCode: STALL_CODE.FAIL_BUILDER_CONN_RESET,
+                terminal: true,
+                elapsedUs: Math.max(0, Math.round((Date.now() - tx.receivedAtMs) * 1000)),
+                victimKey: tx.hash,
+                payload: {
+                  victimTxHash: tx.hash.toLowerCase(),
+                  errorMessage: safe(wireErr instanceof Error ? wireErr.message : String(wireErr)),
+                },
+              });
+              throw wireErr;
+            }
+          },
           ...(pammOverlayMode !== "off"
             ? {
                 publicBucketB: {
@@ -317,6 +375,51 @@ export async function startMevBlockerBackrunTrigger(input: {
           outcomeCounts.set(report.outcome, (outcomeCounts.get(report.outcome) ?? 0) + 1);
           evalMs.push(report.timingsMs.total);
           if (evalMs.length > 2000) evalMs.shift();
+          if (input.flightRecorder) {
+            const { stageId, stallCode } = classifyEvaluationOutcome(report.outcome, {
+              hasR2Timing: report.timingsMs.round2 !== undefined,
+              hasR3aTiming: report.timingsMs.round3a !== undefined,
+            });
+            if (isZeroPayloadStageDrop(stageId, stallCode)) {
+              input.flightRecorder.recordDroppedStage({
+                traceId,
+                timestampNs: BigInt(Math.max(0, Math.trunc(tx.receivedAtMs))) * 1_000_000n,
+                elapsedUs: Math.max(0, Math.round(report.timingsMs.total * 1000)),
+                targetBlock: report.targetBlock,
+                stageId,
+                source: tx.source,
+                stallCode,
+                terminal: true,
+                victimKey: tx.hash,
+              });
+            } else {
+              const anchorHeadNum = report.winningWave?.originHeadNumber ?? preEvalHead?.number;
+              const anchorHeadHash = report.winningWave?.parentBlockHash ?? preEvalHead?.hash;
+              input.flightRecorder.recordVictimEvaluation({
+                traceId,
+                source: tx.source,
+                txHash: tx.hash,
+                from: tx.from,
+                to: tx.to,
+                selector: tx.data && tx.data.length >= 10 ? tx.data.slice(0, 10).toLowerCase() : "0x",
+                report,
+                receivedAtMs: tx.receivedAtMs,
+                queuedAtMs,
+                evalStartedAtMs,
+                firstWaveReadyAtMs,
+                anchors: {
+                  ...(tx.rawSignedTx ? { rawTxHex: tx.rawSignedTx } : {}),
+                  ...(anchorHeadNum !== undefined ? { parentBlockNumber: anchorHeadNum } : {}),
+                  ...(anchorHeadHash ? { parentBlockHash: anchorHeadHash } : {}),
+                  ...(preEvalHead ? { targetBlockTimestamp: preEvalHead.timestamp + 12 } : {}),
+                  ...(preEvalOverlayEpoch !== undefined ? { overlayEpochId: preEvalOverlayEpoch } : {}),
+                  runtimeParams: {
+                    minNetProfitWei: minNetProfitWei.toString(),
+                  },
+                },
+              });
+            }
+          }
           if (report.impact && report.impact.triggeredEdgeIds.length > 0) {
             const d = report.diagnostics;
             log(
@@ -368,7 +471,7 @@ export async function startMevBlockerBackrunTrigger(input: {
       });
       return;
     }
-    queue.push(tx);
+    queue.push({ tx, queuedAtMs: Date.now() });
     drain();
   });
 

@@ -2,22 +2,24 @@ import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync } 
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { gunzipSync } from "node:zlib";
-import { prepareGzipJsonRpcFetchInit } from "../shared/rpc/gzip-json-rpc-provider.js";
 import {
   PRODUCTION_BOTVM_ADDRESS,
   PRODUCTION_BOTVM_OWNER,
 } from "./production-startup-package.mjs";
 import {
+  classifyBlockTopStrategyForTx,
   classifyWinnerPools,
   computeAtomicWinRate,
-  extractCallSelectorsByAddressFromTrace,
-  extractPoolResourcesFromLogs,
   isStrictClosedLoopAtomicFromReceiptAndTrace,
+  parseShadowSubmissionGroupsFromFiles,
+  scanBlockWindowTransactions,
+  type BinaryCompetitionVerdict,
   type BlockRpcCache,
-  type CallTraceFrame,
+  type CanonicalBlockTopStrategyResult,
   type CatalogPoolStatusEntry,
-  type MinimalReceiptLike,
-  type RawLogLike,
+  type CompetitorTriageRecord,
+  type ScannedBlockData,
+  type ScannedBlockTxEntry,
   type WinnerPoolClassification,
 } from "./competitor-triage.js";
 import {
@@ -32,6 +34,7 @@ import {
   summarizeFlightRecorderStalls,
   type FlightRecorderRunTrace,
   type FlightRecorderStallSummary,
+  type LiveRunVictimMode,
   type LoadedLiveRunFlightRecorder,
   type ResolvedLiveRunInfo,
 } from "./live-run-victim-selector.js";
@@ -49,19 +52,6 @@ const COMMON_TOKEN_ADDRESSES = new Set<string>([
   "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599", // WBTC
 ]);
 
-const KNOWN_BUILDER_BY_COINBASE: Readonly<Record<string, string>> = Object.freeze({
-  "0x4838b106fce9647bdf1e7877bf73ce8b0bad5f97": "titan",
-  "0x95222290dd7278aa3ddd389cc1e1d165cc4bafe5": "beaverbuild",
-  "0x1f9090aae28b8a3dceadf281b0f12828e676c326": "rsync",
-  "0x690b9a9e9aa1c9db991c7721a92d351db4fac990": "flashbots",
-  "0xdaea000000000000000000000000000000000000": "buildernet",
-  "0x388c818ca8b9251b393131c08a736a67ccb19297": "lido-mev",
-  "0xdafea492d9c6733ae3d56b7ed1adb60692c98bc5": "flashbots-legacy",
-  "0x65d25e3f2696b73b850da63dce985132c30a3d6b": "quasar",
-  "0x3bee5122e2a2fbe11287aafb0cb918e22abb5436": "ultrasound",
-  "0x0af0a00000000000000000000000000000000000": "ethgas",
-});
-
 const CANONICAL_ORDERFLOW_CHANNELS = [
   "mev-blocker",
   "servo",
@@ -69,12 +59,13 @@ const CANONICAL_ORDERFLOW_CHANNELS = [
   "mev-share",
 ] as const;
 
-export type UnifiedStrategyKind = "BLOCKSCAN" | "BACKRUN" | "EXCLUDED";
+export type UnifiedStrategyKind = "BLOCKSCAN" | "BACKRUN" | "EXCLUDED" | "UNKNOWN";
 
 export const UNIFIED_STRATEGY_KINDS: readonly UnifiedStrategyKind[] = Object.freeze([
   "BLOCKSCAN",
   "BACKRUN",
   "EXCLUDED",
+  "UNKNOWN",
 ]);
 
 export type BackrunTriggerSource =
@@ -174,7 +165,7 @@ const BLIND_WINDOW_STALL_CODES = new Set<number>([
 
 const VICTIM_LOOKBACK_WINDOW = 15;
 
-export type GapReportRpcCall = (method: string, params: readonly unknown[]) => Promise<any>;
+export type GapReportRpcCall = (method: string, params: unknown[]) => Promise<any>;
 
 export interface OrderflowChannelFunnelRow {
   readonly source: string;
@@ -217,6 +208,8 @@ export interface UnifiedGapOpportunity {
   /** Primary entry source tag for single-partition summaries. */
   readonly entrySource: UnifiedEntrySource;
   readonly gapVerdict: UnifiedGapVerdict;
+  /** Orthogonal binary rival-nature verdict for submitted opportunities (`WE_WON` / `COMPETITION_LOST_ATOMIC` / `COMPETITION_LOST_NON_ATOMIC` / `NO_BACKRUNNER_OBSERVED`). */
+  readonly competitionVerdict?: BinaryCompetitionVerdict;
   readonly entryNotReceivedSubTag?: EntryNotReceivedSubTag;
   readonly submitted: boolean;
   readonly submissionChannel: string | null;
@@ -333,6 +326,8 @@ export interface LiveRunGapReport {
   readonly orderflowFunnel: OrderflowFunnelCompactSummary;
   /** Top missed opportunities sorted by builder payment descending. */
   readonly topMissed: readonly UnifiedGapOpportunity[];
+  /** Unified TargetTxSelector output feeding both Gap reconciliation and Stage 3 replay. */
+  readonly selectedTargetTxs: readonly TargetTxSelection[];
   /** Complete unified Stage 1-3 opportunity set (filtered if view filters are active). */
   readonly opportunities: readonly UnifiedGapOpportunity[];
 }
@@ -384,37 +379,6 @@ export interface LiveRunGapReportDiff {
   >;
 }
 
-interface ScannedTxEntry {
-  readonly blockNumber: number;
-  readonly txIndex: number;
-  readonly txHash: string;
-  readonly from: string;
-  readonly to: string | null;
-  readonly statusOk: boolean;
-  readonly gasUsed: bigint;
-  readonly effectiveGasPrice: bigint;
-  readonly priorityFeePaidWei: bigint;
-  readonly coinbaseTransferWei: bigint;
-  readonly totalBuilderPaymentWei: bigint;
-  readonly logs: readonly RawLogLike[];
-  readonly nonTokenPools: readonly string[];
-  readonly callTrace: CallTraceFrame | null;
-  readonly callSelectorsByAddr: ReadonlyMap<string, readonly string[]>;
-  readonly blockMiner: string;
-  readonly blockBuilder: string;
-  readonly baseFeePerGas: bigint;
-}
-
-interface ScannedBlockEntry {
-  readonly blockNumber: number;
-  readonly blockTimestampMs: number;
-  readonly blockMiner: string;
-  readonly blockBuilder: string;
-  readonly baseFeePerGas: bigint;
-  readonly txs: readonly ScannedTxEntry[];
-  readonly receipts: readonly MinimalReceiptLike[];
-}
-
 function parseHexBigIntSafe(v: unknown): bigint {
   if (typeof v === "bigint") return v;
   if (typeof v === "number" && Number.isSafeInteger(v)) return BigInt(v);
@@ -429,67 +393,6 @@ function parseHexBigIntSafe(v: unknown): bigint {
 
 function weiToUeth(wei: bigint): number {
   return Number((Number(wei) / 1e12).toFixed(2));
-}
-
-function resolveBuilderLabel(minerLower: string, extraDataHex?: string | null): string {
-  if (minerLower && KNOWN_BUILDER_BY_COINBASE[minerLower]) {
-    return KNOWN_BUILDER_BY_COINBASE[minerLower]!;
-  }
-  if (typeof extraDataHex === "string" && /^0x[0-9a-fA-F]{2,}$/.test(extraDataHex)) {
-    try {
-      const ascii = Buffer.from(extraDataHex.slice(2), "hex")
-        .toString("utf8")
-        .replace(/[^\x20-\x7e]/g, "")
-        .trim();
-      if (ascii.length >= 3) return ascii.slice(0, 32);
-    } catch {
-      // ignore malformed extraData
-    }
-  }
-  return minerLower ? minerLower.slice(0, 10) : "unknown";
-}
-
-function sumCoinbaseTransfers(frame: CallTraceFrame | null | undefined, coinbaseLower: string): bigint {
-  if (!frame || frame.error || !coinbaseLower) return 0n;
-  let total = 0n;
-  if (
-    typeof frame.to === "string" &&
-    frame.to.toLowerCase() === coinbaseLower &&
-    typeof frame.value === "string" &&
-    frame.value !== "0x" &&
-    frame.value !== "0x0"
-  ) {
-    const val = parseHexBigIntSafe(frame.value);
-    if (val > 0n) total += val;
-  }
-  if (Array.isArray(frame.calls)) {
-    for (const ch of frame.calls) total += sumCoinbaseTransfers(ch, coinbaseLower);
-  }
-  return total;
-}
-
-function createDirectJsonRpcCall(rpcUrl: string, timeoutMs = 25_000): GapReportRpcCall {
-  let id = 1;
-  return async (method: string, params: readonly unknown[]): Promise<any> => {
-    const prepared = prepareGzipJsonRpcFetchInit(
-      rpcUrl,
-      JSON.stringify({ jsonrpc: "2.0", id: id++, method, params }),
-    );
-    const resp = await fetch(rpcUrl, {
-      method: "POST",
-      headers: prepared.headers,
-      body: prepared.body,
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!resp.ok) {
-      throw new Error(`RPC HTTP ${resp.status} for ${method}`);
-    }
-    const parsed = (await resp.json()) as { result?: unknown; error?: { code?: number; message?: string } };
-    if (parsed.error) {
-      throw new Error(`RPC ${method} error (${parsed.error.code ?? "?"}): ${parsed.error.message ?? "unknown"}`);
-    }
-    return parsed.result;
-  };
 }
 
 function normalizeObservedEntrySource(raw: string | undefined | null): UnifiedEntrySource | null {
@@ -833,7 +736,7 @@ function detectBlindWindowBlocks(
   flightRecorder: LoadedLiveRunFlightRecorder,
   fromBlock: number,
   toBlock: number,
-  scannedBlocks?: ReadonlyMap<number, ScannedBlockEntry>,
+  scannedBlocks?: ReadonlyMap<number, ScannedBlockData>,
 ): Set<number> {
   const blindBlocks = new Set<number>();
   if (flightRecorder.available) {
@@ -947,9 +850,16 @@ export interface BuildLiveRunGapReportInput {
   readonly catalogPoolStatus?: ReadonlyMap<string, CatalogPoolStatusEntry>;
   readonly blockCache?: BlockRpcCache;
   readonly readyStageRootDir?: string;
-  /** Optional front-end TargetTxSelector filters (`--tx`, `--tx-file`, `--address`). */
+  /** Unified TargetTxSelector mode (`bundled | seen | block-bribed-atomic`, default `block-bribed-atomic`). */
+  readonly victimMode?: LiveRunVictimMode;
+  /** In `--victim-mode seen`, whether to include `tx_filtered_drop` victims (default false). */
+  readonly includeFilteredDrops?: boolean;
+  /** Optional pre-computed canonical `triageCompetitorTx` records to avoid re-running triage. */
+  readonly preTriagedByTxHash?: ReadonlyMap<string, CompetitorTriageRecord>;
+  /** Optional front-end TargetTxSelector filters (`--tx`, `--tx-file`, `--address`, `--shadow-log`). */
   readonly filterTxHashes?: readonly string[];
   readonly filterAddresses?: readonly string[];
+  readonly shadowLogFile?: string;
   /** Optional Stage 4 view filters (`--strategy-kind`, `--backrun-source`). */
   readonly strategyKinds?: readonly UnifiedStrategyKind[];
   readonly backrunSources?: readonly BackrunTriggerSource[];
@@ -961,7 +871,7 @@ export function parseStrategyKindFilter(raw: string | undefined): readonly Unifi
   for (const part of raw.split(",")) {
     const up = part.trim().toUpperCase();
     if (!up) continue;
-    if (up === "BLOCKSCAN" || up === "BACKRUN" || up === "EXCLUDED") {
+    if (up === "BLOCKSCAN" || up === "BACKRUN" || up === "EXCLUDED" || up === "UNKNOWN") {
       if (!out.includes(up)) out.push(up);
     } else {
       throw new Error(
@@ -1013,8 +923,13 @@ function canonicalSortBackrunSources(tags: ReadonlySet<BackrunTriggerSource>): r
  */
 export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): Promise<LiveRunGapReport> {
   const startMs = Date.now();
-  const rpcCall = input.rpcCall ?? createDirectJsonRpcCall(input.rpcUrl ?? "http://127.0.0.1:8545");
+  const rpcUrl = input.rpcUrl ?? "http://127.0.0.1:8545";
+  const blockCache: BlockRpcCache = input.blockCache ?? new Map();
   const foldingPolicy = input.foldingPolicy ?? (await loadProductionFamilyCallFoldingPolicy());
+  const effectiveVictimMode: LiveRunVictimMode = input.shadowLogFile
+    ? "bundled"
+    : (input.victimMode ?? "block-bribed-atomic");
+  const includeFilteredDrops = input.includeFilteredDrops === true;
 
   const runInfo = resolveLiveRunSelection({
     spec: input.spec,
@@ -1033,7 +948,14 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
     fromBlock: input.fromBlock,
     toBlock: input.toBlock,
   });
-  const stateStreamShadowClues = readStateStreamShadowCluesForRun(runInfo);
+  const manualShadowGroups = input.shadowLogFile
+    ? parseShadowSubmissionGroupsFromFiles([{ filePath: input.shadowLogFile }], {
+        fromBlock: input.fromBlock,
+        toBlock: input.toBlock,
+      })
+    : null;
+  const activeSubmissionGroups = manualShadowGroups ?? loadedBundled.groups;
+  const stateStreamShadowClues = manualShadowGroups ? [] : readStateStreamShadowCluesForRun(runInfo);
 
   // Resolve tight [firstBlock..lastBlock] scan window.
   const allCandidateBlocks: number[] = [];
@@ -1073,247 +995,25 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
   const knownCatalogAddresses = new Set<string>(catalogPoolStatus.keys());
   const ourWallets = resolveOurWalletAddresses(runInfo, input.ourWallet, input.botvmAddress);
 
-  // Single-pass block scan over [firstBlock..lastBlock]: 1x block + 1x receipts + 1x callTracer per block.
-  const rpcCallCounts = { getBlockByNumber: 0, getBlockReceipts: 0, debugTraceBlockByNumber: 0 };
-  const scannedBlocks = new Map<number, ScannedBlockEntry>();
-  const txIndexByHash = new Map<string, ScannedTxEntry>();
+  // Single-pass block scan delegated to canonical `competitor-triage.ts` (ZERO trace RPC in this file).
   const blockNumbers: number[] = [];
   if (firstBlock > 0 && lastBlock >= firstBlock) {
     for (let b = firstBlock; b <= lastBlock; b++) blockNumbers.push(b);
   }
   const blockNumberSet = new Set<number>(blockNumbers);
-
-  const scanBlock = async (blockNum: number): Promise<void> => {
-    const tag = `0x${blockNum.toString(16)}`;
-    let block: any;
-    let receipts: any[];
-    const cached = input.blockCache?.get(blockNum);
-    if (cached) {
-      block = cached.block;
-      receipts = cached.receipts;
-    } else {
-      rpcCallCounts.getBlockByNumber++;
-      rpcCallCounts.getBlockReceipts++;
-      [block, receipts] = await Promise.all([
-        rpcCall("eth_getBlockByNumber", [tag, true]),
-        rpcCall("eth_getBlockReceipts", [tag]),
-      ]);
-      if (input.blockCache && block && Array.isArray(receipts)) {
-        input.blockCache.set(blockNum, Object.freeze({ block, receipts }));
-      }
-    }
-    if (!block || !Array.isArray(block.transactions) || !Array.isArray(receipts)) return;
-
-    rpcCallCounts.debugTraceBlockByNumber++;
-    let blockTraces: Array<{ readonly txHash?: string; readonly result?: CallTraceFrame }> | null = null;
-    try {
-      const rawTraces = await rpcCall("debug_traceBlockByNumber", [
-        tag,
-        { tracer: "callTracer", tracerConfig: { onlyTopCall: false } },
-      ]);
-      if (Array.isArray(rawTraces)) blockTraces = rawTraces;
-    } catch {
-      blockTraces = null;
-    }
-
-    const blockMiner = String(block.miner ?? "").toLowerCase();
-    const blockTimestampMs = Number(parseHexBigIntSafe(block.timestamp)) * 1000;
-    const blockBuilder = resolveBuilderLabel(blockMiner, block.extraData);
-    const baseFeePerGas = parseHexBigIntSafe(block.baseFeePerGas);
-
-    const traceByHash = new Map<string, CallTraceFrame>();
-    if (blockTraces) {
-      for (let i = 0; i < blockTraces.length; i++) {
-        const entry = blockTraces[i];
-        const result =
-          entry && typeof entry === "object" && "result" in entry ? entry.result : (entry as CallTraceFrame);
-        if (!result) continue;
-        const h =
-          typeof entry?.txHash === "string"
-            ? entry.txHash.toLowerCase()
-            : typeof block.transactions[i]?.hash === "string"
-              ? String(block.transactions[i].hash).toLowerCase()
-              : "";
-        if (h) traceByHash.set(h, result);
-      }
-    }
-
-    const receiptByIdx = new Map<number, any>();
-    for (let i = 0; i < receipts.length; i++) {
-      const r = receipts[i];
-      if (!r) continue;
-      const idx = r.transactionIndex !== undefined ? Number(parseHexBigIntSafe(r.transactionIndex)) : i;
-      receiptByIdx.set(idx, r);
-    }
-
-    const txs: ScannedTxEntry[] = [];
-    const minimalReceipts: MinimalReceiptLike[] = [];
-
-    for (let i = 0; i < block.transactions.length; i++) {
-      const txObj = block.transactions[i];
-      const txHash = String(txObj?.hash ?? "").toLowerCase();
-      const r = receiptByIdx.get(i) ?? receipts[i];
-      if (!r || !txHash) continue;
-      const statusOk = r.status === undefined ? true : Number(parseHexBigIntSafe(r.status)) === 1;
-      const from = String(txObj?.from ?? r.from ?? "").toLowerCase();
-      const rawTo = txObj?.to ?? r.to;
-      const to = typeof rawTo === "string" && rawTo.length > 0 ? rawTo.toLowerCase() : null;
-      const gasUsed = parseHexBigIntSafe(r.gasUsed);
-      const effectiveGasPrice = parseHexBigIntSafe(r.effectiveGasPrice ?? block.baseFeePerGas);
-      const priorityFeePaidWei =
-        effectiveGasPrice > baseFeePerGas ? gasUsed * (effectiveGasPrice - baseFeePerGas) : 0n;
-      const callTrace = traceByHash.get(txHash) ?? null;
-      const coinbaseTransferWei = sumCoinbaseTransfers(callTrace, blockMiner);
-      const totalBuilderPaymentWei = priorityFeePaidWei + coinbaseTransferWei;
-      const logs: RawLogLike[] = Array.isArray(r.logs) ? r.logs : [];
-      // Keep direct-to-pool calls (`tx.to` is a catalog pool) in `nonTokenPoolsSet` so victim/arb
-      // pool overlap works even when a victim swaps a pool directly without a router!
-      const actors = new Set<string>([from]);
-      if (to && !knownCatalogAddresses.has(to)) actors.add(to);
-      const erc20TransferTokens = new Set<string>();
-      const netAssetDeltaByAddr = new Map<string, Map<string, bigint>>();
-      const addAssetDelta = (who: string, asset: string, delta: bigint): void => {
-        if (delta === 0n) return;
-        let m = netAssetDeltaByAddr.get(who);
-        if (!m) {
-          m = new Map<string, bigint>();
-          netAssetDeltaByAddr.set(who, m);
-        }
-        m.set(asset, (m.get(asset) ?? 0n) + delta);
-      };
-      for (const lg of logs) {
-        const t0 = lg.topics?.[0]?.toLowerCase() ?? "";
-        const tokAddr = lg.address.toLowerCase();
-        if (t0 === "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef") {
-          erc20TransferTokens.add(tokAddr);
-          if (lg.topics && lg.topics.length === 3 && lg.topics[1] && lg.topics[2] && lg.data && lg.data.length >= 66) {
-            const tf = `0x${lg.topics[1].slice(-40).toLowerCase()}`;
-            const tt = `0x${lg.topics[2].slice(-40).toLowerCase()}`;
-            const amt = parseHexBigIntSafe(lg.data.slice(0, 66));
-            addAssetDelta(tf, tokAddr, -amt);
-            addAssetDelta(tt, tokAddr, amt);
-          }
-        } else if (t0 === "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925") {
-          erc20TransferTokens.add(tokAddr);
-        }
-      }
-      const walkEthFlow = (node: CallTraceFrame | null | undefined): void => {
-        if (!node || node.error) return;
-        const tp = (node.type ?? "CALL").toUpperCase();
-        if (tp === "STATICCALL") return;
-        if (tp !== "DELEGATECALL" && node.from && node.to && node.value) {
-          const val = parseHexBigIntSafe(node.value);
-          if (val > 0n) {
-            const fLow = node.from.toLowerCase();
-            const tLow = node.to.toLowerCase();
-            if (fLow !== "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2" && tLow !== "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2") {
-              addAssetDelta(fLow, "eth", -val);
-              addAssetDelta(tLow, "eth", val);
-            }
-          }
-        }
-        if (Array.isArray(node.calls)) {
-          for (const ch of node.calls) walkEthFlow(ch);
-        }
-      };
-      walkEthFlow(callTrace);
-      const poolRes = extractPoolResourcesFromLogs(logs, actors);
-      const callSelMapRaw = extractCallSelectorsByAddressFromTrace(callTrace);
-      const callSelectorsByAddr = new Map<string, readonly string[]>();
-      const logPoolAddrs = new Set<string>();
-      const nonTokenPoolsSet = new Set<string>();
-      for (const res of poolRes) {
-        const addrOnly = res.includes(":") ? res.split(":")[0]! : res;
-        if (!COMMON_TOKEN_ADDRESSES.has(addrOnly) && !actors.has(addrOnly)) {
-          logPoolAddrs.add(addrOnly);
-          nonTokenPoolsSet.add(addrOnly);
-        }
-      }
-      for (const [addr, selSet] of callSelMapRaw.entries()) {
-        callSelectorsByAddr.set(addr, Object.freeze([...selSet].sort()));
-        const isPureErc20Token =
-          erc20TransferTokens.has(addr) && !knownCatalogAddresses.has(addr) && !logPoolAddrs.has(addr);
-        // An unknown zero-log call target is only a real DEX/PropAMM pool if it actually executes a
-        // net inventory exchange across two distinct assets (netOut < 0 on A and netIn > 0 on B != A),
-        // or is a declared family wrapper; ignore zero-net pass-through routers (1inch/Kyber) and
-        // flashloan-only vaults (e.g. Balancer V3 flashloan) so they never inflate LOSS_UNCOVERED_POOL.
-        const isKnownOrLogPoolOrWrapper =
-          knownCatalogAddresses.has(addr) ||
-          logPoolAddrs.has(addr) ||
-          foldingPolicy.wrapperTargets.has(addr);
-        let netNegAsset: string | null = null;
-        let netPosAsset: string | null = null;
-        const assetMap = netAssetDeltaByAddr.get(addr);
-        if (assetMap) {
-          for (const [asset, d] of assetMap) {
-            if (d < -10n) netNegAsset = asset;
-            else if (d > 10n) netPosAsset = asset;
-          }
-        }
-        const netExchangedDistinctAssets =
-          netNegAsset !== null && netPosAsset !== null && netNegAsset !== netPosAsset;
-        if (
-          !COMMON_TOKEN_ADDRESSES.has(addr) &&
-          !actors.has(addr) &&
-          addr !== blockMiner &&
-          !isPureErc20Token &&
-          (isKnownOrLogPoolOrWrapper || netExchangedDistinctAssets)
-        ) {
-          nonTokenPoolsSet.add(addr);
-        }
-      }
-      const entry: ScannedTxEntry = {
-        blockNumber: blockNum,
-        txIndex: i,
-        txHash,
-        from,
-        to,
-        statusOk,
-        gasUsed,
-        effectiveGasPrice,
-        priorityFeePaidWei,
-        coinbaseTransferWei,
-        totalBuilderPaymentWei,
-        logs,
-        nonTokenPools: Object.freeze([...nonTokenPoolsSet]),
-        callTrace,
-        callSelectorsByAddr,
-        blockMiner,
-        blockBuilder,
-        baseFeePerGas,
-      };
-      txs.push(entry);
-      txIndexByHash.set(txHash, entry);
-      minimalReceipts.push({
-        transactionHash: txHash,
-        transactionIndex: i,
-        from,
-        to,
-        status: r.status ?? (statusOk ? "0x1" : "0x0"),
-        logs,
-      });
-    }
-
-    scannedBlocks.set(blockNum, {
-      blockNumber: blockNum,
-      blockTimestampMs,
-      blockMiner,
-      blockBuilder,
-      baseFeePerGas,
-      txs,
-      receipts: minimalReceipts,
-    });
-  };
-
   const concurrency = Math.max(1, Math.min(12, input.concurrency ?? 6));
-  let cursor = 0;
-  const workers = Array.from({ length: Math.min(concurrency, blockNumbers.length) }, async () => {
-    while (cursor < blockNumbers.length) {
-      const blk = blockNumbers[cursor++]!;
-      await scanBlock(blk);
-    }
+  const scanRes = await scanBlockWindowTransactions({
+    blockNumbers,
+    rpcUrl,
+    rpcCall: input.rpcCall,
+    blockCache,
+    knownCatalogAddresses,
+    foldingPolicy,
+    concurrency,
   });
-  await Promise.all(workers);
+  const scannedBlocks = scanRes.blocks;
+  const txIndexByHash = scanRes.txByHash;
+  const rpcCallCounts = scanRes.rpcCallCounts;
 
   // Orderflow journal + unified pricedAddresses (`state-stream-frames.jsonl` ∪ `orderflow-journal` ∪ `FlightRecorder`)
   let journalDir: string | null = null;
@@ -1540,13 +1240,19 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
   });
 
   // Helpers over scanned blocks
-  const isOurTx = (tx: ScannedTxEntry): boolean =>
+  const isOurTx = (tx: ScannedBlockTxEntry): boolean =>
     ourWallets.has(tx.from) || (tx.to !== null && ourWallets.has(tx.to));
 
   const atomicCache = new Map<string, boolean>();
-  const isStrictAtomic = (tx: ScannedTxEntry): boolean => {
+  const isStrictAtomic = (tx: ScannedBlockTxEntry): boolean => {
     const hit = atomicCache.get(tx.txHash);
     if (hit !== undefined) return hit;
+    const pre = input.preTriagedByTxHash?.get(tx.txHash);
+    if (pre) {
+      const res = pre.strategyKind !== "EXCLUDED";
+      atomicCache.set(tx.txHash, res);
+      return res;
+    }
     const blk = scannedBlocks.get(tx.blockNumber);
     const prior = blk ? blk.receipts.slice(0, tx.txIndex) : [];
     const res = isStrictClosedLoopAtomicFromReceiptAndTrace({
@@ -1563,7 +1269,9 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
     return res;
   };
 
-  const classifyTxPools = (tx: ScannedTxEntry): WinnerPoolClassification[] => {
+  const classifyTxPools = (tx: ScannedBlockTxEntry): readonly WinnerPoolClassification[] => {
+    const pre = input.preTriagedByTxHash?.get(tx.txHash);
+    if (pre?.winnerPools && pre.winnerPools.length > 0) return pre.winnerPools;
     const actors = new Set<string>([tx.from]);
     if (tx.to) actors.add(tx.to);
     return classifyWinnerPools({
@@ -1637,7 +1345,7 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
   }
 
   const allSubmissions: SubmissionBinding[] = [];
-  for (const grp of loadedBundled.groups) {
+  for (const grp of activeSubmissionGroups) {
     const channel = grp.channels?.[0] ?? "backrun";
     const src =
       normalizeObservedEntrySource(channel) ??
@@ -1678,8 +1386,31 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
     });
   }
 
-  // Index our submissions against on-chain txs (victim backruns & state-stream waves)
-  const submissionByMatchedTxHash = new Map<string, SubmissionBinding>();
+  // Index our submissions against on-chain txs (1-to-many per txHash so sibling streams NEVER double-count builder payment!)
+  const submissionsByMatchedTxHash = new Map<string, SubmissionBinding[]>();
+  const attachSubmissionToTx = (txHash: string, sub: SubmissionBinding): void => {
+    let list = submissionsByMatchedTxHash.get(txHash);
+    if (!list) {
+      list = [];
+      submissionsByMatchedTxHash.set(txHash, list);
+    }
+    list.push(sub);
+    matchedSubmissions.add(sub);
+  };
+  const pickPrimarySubmission = (subs: readonly SubmissionBinding[] | undefined): SubmissionBinding | null => {
+    if (!subs || subs.length === 0) return null;
+    let best = subs[0]!;
+    let bestBid = parseHexBigIntSafe(best.ourBidWei);
+    for (let i = 1; i < subs.length; i++) {
+      const cand = subs[i]!;
+      const bid = parseHexBigIntSafe(cand.ourBidWei);
+      if (bid > bestBid) {
+        best = cand;
+        bestBid = bid;
+      }
+    }
+    return best;
+  };
   const matchedSubmissions = new Set<SubmissionBinding>();
   const unlinkedSubmissionOpportunities: UnifiedGapOpportunity[] = [];
 
@@ -1690,17 +1421,20 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
         const blk = scannedBlocks.get(sub.minTargetBlock);
         const frTrace = lookupFlightRecorderTrace(flightRecorder, sub.victimTxHash);
         const subTags: readonly BackrunTriggerSource[] =
-          sub.entrySource !== "blockscan" ? Object.freeze([sub.entrySource]) : Object.freeze([]);
+          sub.entrySource !== "blockscan"
+            ? Object.freeze([sub.entrySource])
+            : Object.freeze<BackrunTriggerSource[]>(["private-unseen"]);
         unlinkedSubmissionOpportunities.push(
           Object.freeze({
             blockNumber: sub.minTargetBlock,
             txHash: null,
             txIndex: null,
             blockBuilder: blk?.blockBuilder ?? "unknown",
-            strategyKind: subTags.length > 0 ? "BACKRUN" : "BLOCKSCAN",
+            strategyKind: "BACKRUN",
             backrunTriggerSources: subTags,
             entrySource: sub.entrySource,
             gapVerdict: "NO_BACKRUNNER_OBSERVED",
+            competitionVerdict: "NO_BACKRUNNER_OBSERVED",
             submitted: true,
             submissionChannel: sub.channel,
             streamKey: null,
@@ -1732,7 +1466,7 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
       const blk = scannedBlocks.get(victimTx.blockNumber)!;
       const victimPools = new Set<string>(victimTx.nonTokenPools);
       const maxJ = Math.min(blk.txs.length - 1, victimTx.txIndex + VICTIM_LOOKBACK_WINDOW);
-      let matchedWinner: ScannedTxEntry | null = null;
+      let matchedWinner: ScannedBlockTxEntry | null = null;
       let matchedWinnerAtomic: boolean | null = null;
 
       for (let j = victimTx.txIndex + 1; j <= maxJ; j++) {
@@ -1756,10 +1490,9 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
       const targetMissed =
         victimTx.blockNumber < sub.minTargetBlock || victimTx.blockNumber > sub.maxTargetBlock;
 
-      if (matchedWinner && (isOurTx(matchedWinner) || matchedWinnerAtomic === true) && !submissionByMatchedTxHash.has(matchedWinner.txHash)) {
-        // Attach submission directly to this atomic on-chain tx so Stage 2-3 attributes it once!
-        submissionByMatchedTxHash.set(matchedWinner.txHash, sub);
-        matchedSubmissions.add(sub);
+      if (matchedWinner && (isOurTx(matchedWinner) || matchedWinnerAtomic === true)) {
+        // Attach submission (including sibling channels) to this ONE atomic on-chain tx!
+        attachSubmissionToTx(matchedWinner.txHash, sub);
       } else {
         // Either no backrunner, non-atomic rival, or target block missed without atomic winner
         const frTrace = lookupFlightRecorderTrace(flightRecorder, sub.victimTxHash);
@@ -1790,11 +1523,15 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
         if (winnerTouchesPushed) subTagSet.add("state-stream");
         const unlinkedSources = canonicalSortBackrunSources(subTagSet);
         const unlinkedStrategyKind: UnifiedStrategyKind =
-          gapVerdict === "COMPETITION_LOST_NON_ATOMIC"
-            ? "EXCLUDED"
-            : unlinkedSources.length > 0
-              ? "BACKRUN"
-              : "BLOCKSCAN";
+          gapVerdict === "COMPETITION_LOST_NON_ATOMIC" ? "EXCLUDED" : "BACKRUN";
+        const unlinkedCompetitionVerdict: BinaryCompetitionVerdict =
+          matchedWinner && isOurTx(matchedWinner)
+            ? "WE_WON"
+            : !matchedWinner
+              ? "NO_BACKRUNNER_OBSERVED"
+              : matchedWinnerAtomic === true
+                ? "COMPETITION_LOST_ATOMIC"
+                : "COMPETITION_LOST_NON_ATOMIC";
         unlinkedSubmissionOpportunities.push(
           Object.freeze({
             blockNumber: victimTx.blockNumber,
@@ -1802,9 +1539,15 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
             txIndex: matchedWinner?.txIndex ?? null,
             blockBuilder: blk.blockBuilder,
             strategyKind: unlinkedStrategyKind,
-            backrunTriggerSources: unlinkedSources,
+            backrunTriggerSources:
+              unlinkedStrategyKind === "BACKRUN"
+                ? unlinkedSources.length > 0
+                  ? unlinkedSources
+                  : Object.freeze<BackrunTriggerSource[]>(["private-unseen"])
+                : Object.freeze([]),
             entrySource: sub.entrySource,
             gapVerdict,
+            competitionVerdict: unlinkedCompetitionVerdict,
             ...(subTag ? { entryNotReceivedSubTag: subTag } : {}),
             submitted: true,
             submissionChannel: sub.channel,
@@ -1837,7 +1580,7 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
 
     // State-stream submission matching
     const blk = scannedBlocks.get(sub.minTargetBlock);
-    let bestTx: ScannedTxEntry | null = null;
+    let bestTx: ScannedBlockTxEntry | null = null;
     let bestAtomic: boolean | null = null;
     if (blk) {
       for (const tx of blk.txs) {
@@ -1864,9 +1607,9 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
       }
     }
 
-    if (bestTx && (isOurTx(bestTx) || bestAtomic === true) && !submissionByMatchedTxHash.has(bestTx.txHash)) {
-      submissionByMatchedTxHash.set(bestTx.txHash, sub);
-      matchedSubmissions.add(sub);
+    if (bestTx && (isOurTx(bestTx) || bestAtomic === true)) {
+      // Merge sibling streams (e.g. titan-eu + bombora) onto ONE unique txHash — zero double counting!
+      attachSubmissionToTx(bestTx.txHash, sub);
     } else {
       const pools = bestTx ? classifyTxPools(bestTx) : [];
       const gapVerdict: UnifiedGapVerdict =
@@ -1877,6 +1620,14 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
             : bestTx
               ? "COMPETITION_LOST_NON_ATOMIC"
               : "NO_BACKRUNNER_OBSERVED";
+      const ssCompetitionVerdict: BinaryCompetitionVerdict =
+        bestTx && isOurTx(bestTx)
+          ? "WE_WON"
+          : !bestTx
+            ? "NO_BACKRUNNER_OBSERVED"
+            : bestAtomic === true
+              ? "COMPETITION_LOST_ATOMIC"
+              : "COMPETITION_LOST_NON_ATOMIC";
       unlinkedSubmissionOpportunities.push(
         Object.freeze({
           blockNumber: sub.minTargetBlock,
@@ -1884,9 +1635,13 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
           txIndex: bestTx?.txIndex ?? null,
           blockBuilder: blk?.blockBuilder ?? "unknown",
           strategyKind: gapVerdict === "COMPETITION_LOST_NON_ATOMIC" ? "EXCLUDED" : "BACKRUN",
-          backrunTriggerSources: Object.freeze<BackrunTriggerSource[]>(["state-stream"]),
+          backrunTriggerSources:
+            gapVerdict === "COMPETITION_LOST_NON_ATOMIC"
+              ? Object.freeze([])
+              : Object.freeze<BackrunTriggerSource[]>(["state-stream"]),
           entrySource: "state-stream",
           gapVerdict,
+          competitionVerdict: ssCompetitionVerdict,
           submitted: true,
           submissionChannel: sub.channel,
           streamKey: sub.streamKey,
@@ -1906,12 +1661,7 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
           pools: Object.freeze(pools),
           streamPushedForPool: true,
           ourTraceSummary: null,
-          detail:
-            bestTx && bestAtomic === true
-              ? `ourBid=${sub.ourBidWei} rivalPay=${bestTx.totalBuilderPaymentWei} (sibling stream submission)`
-              : bestTx
-                ? "rival_failed_strict_closed_loop_atomic"
-                : "no_onchain_arb_on_target_block",
+          detail: bestTx ? "rival_failed_strict_closed_loop_atomic" : "no_onchain_arb_on_target_block",
         }),
       );
       matchedSubmissions.add(sub);
@@ -1919,7 +1669,7 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
   }
 
   // =========================================================================
-  // FRONT-END TargetTxSelector FILTERING (uniform TargetTx[] -> single back-end pipeline)
+  // FRONT-END TargetTxSelector (respects victimMode + includeFilteredDrops + tx/address filters)
   // =========================================================================
   const filterTxSet =
     input.filterTxHashes && input.filterTxHashes.length > 0
@@ -1930,8 +1680,129 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
       ? new Set(input.filterAddresses.map((a) => a.toLowerCase()))
       : null;
 
+  const isEligibleObservedVictim = (victimHash: string): boolean => {
+    if (admittedVictimHashes.has(victimHash)) return true;
+    if (includeFilteredDrops && filteredDropVictimHashes.has(victimHash)) return true;
+    return false;
+  };
+
+  interface SelectedCandidateTx {
+    readonly blk: ScannedBlockData;
+    readonly tx: ScannedBlockTxEntry;
+    readonly ours: boolean;
+    readonly linkedSubs: readonly SubmissionBinding[];
+    readonly atomic: boolean;
+    readonly selectorOrigin: TargetTxSelection["selectorOrigin"];
+  }
+
+  const selectedCandidates: SelectedCandidateTx[] = [];
+  const selectedTargetTxs: TargetTxSelection[] = [];
+  let totalOnChainAtomicArbs = 0;
+
+  for (const blkNum of blockNumbers) {
+    const blk = scannedBlocks.get(blkNum);
+    if (!blk) continue;
+    for (const tx of blk.txs) {
+      if (!tx.statusOk) continue;
+      if (filterTxSet && !filterTxSet.has(tx.txHash)) continue;
+      if (filterAddrSet && !filterAddrSet.has(tx.from) && (!tx.to || !filterAddrSet.has(tx.to))) continue;
+      const ours = isOurTx(tx);
+      const linkedSubs = submissionsByMatchedTxHash.get(tx.txHash) ?? [];
+      const hasLinkedSub = linkedSubs.length > 0;
+      const paidBuilder = tx.coinbaseTransferWei > 0n || tx.priorityFeePaidWei > 0n;
+
+      if (!ours && !hasLinkedSub && !filterTxSet) {
+        if (effectiveVictimMode === "bundled") continue;
+        if (!paidBuilder) continue;
+      }
+
+      const atomic = ours ? true : isStrictAtomic(tx);
+      if (!ours && !hasLinkedSub && !atomic && !filterTxSet) continue;
+
+      if (effectiveVictimMode === "seen" && !ours && !hasLinkedSub && !filterTxSet) {
+        // Only admit on-chain atomic arbs whose overlapping predecessor victim was observed in our eligible seen set.
+        let matchedSeenVictim = false;
+        if (tx.txIndex > 0 && tx.nonTokenPools.length > 0) {
+          const txPoolSet = new Set<string>(tx.nonTokenPools);
+          const minI = Math.max(0, tx.txIndex - VICTIM_LOOKBACK_WINDOW);
+          for (let i = tx.txIndex - 1; i >= minI; i--) {
+            const prev = blk.txs[i]!;
+            if (!prev.statusOk || prev.from === tx.from || prev.nonTokenPools.length === 0) continue;
+            if (!prev.nonTokenPools.some((p) => txPoolSet.has(p))) continue;
+            if (isEligibleObservedVictim(prev.txHash)) {
+              matchedSeenVictim = true;
+              break;
+            }
+          }
+        }
+        if (!matchedSeenVictim) continue;
+      }
+
+      if (atomic) totalOnChainAtomicArbs++;
+      const selectorOrigin: TargetTxSelection["selectorOrigin"] = filterTxSet
+        ? "explicit-filter"
+        : hasLinkedSub || ours
+          ? "our-submission"
+          : "block-bribed-atomic";
+      selectedCandidates.push({ blk, tx, ours, linkedSubs, atomic, selectorOrigin });
+      selectedTargetTxs.push(
+        Object.freeze({
+          blockNumber: blkNum,
+          txIndex: tx.txIndex,
+          txHash: tx.txHash,
+          from: tx.from,
+          to: tx.to,
+          selectorOrigin,
+        }),
+      );
+    }
+  }
+
   // =========================================================================
-  // STAGE 2 + STAGE 3: Unified Single Attribution Pass over ALL Target Txs
+  // STAGE 2: Canonical `competitor-triage.ts` Strategy Classification (Replay-Gross-10%)
+  //   SINGLE source of truth: NEVER overridden by external State-Stream logs!
+  // =========================================================================
+  const strategyByTxHash = new Map<string, CanonicalBlockTopStrategyResult>();
+  let stratCursor = 0;
+  const stratWorkers = Array.from(
+    { length: Math.min(concurrency, Math.max(1, selectedCandidates.length)) },
+    async () => {
+      while (stratCursor < selectedCandidates.length) {
+        const cand = selectedCandidates[stratCursor++]!;
+        const pre = input.preTriagedByTxHash?.get(cand.tx.txHash);
+        if (pre) {
+          strategyByTxHash.set(
+            cand.tx.txHash,
+            Object.freeze({
+              strategyKind: pre.strategyKind,
+              ethWethGrossWei: BigInt(pre.ethWethGrossWei),
+              topEthWethGrossWei: pre.topEthWethGrossWei ? BigInt(pre.topEthWethGrossWei) : null,
+              profitMode: pre.profitMode,
+              causalMethod: pre.causalMethod,
+              victimTxHash: pre.victimTxHash,
+              victimTxIndex: pre.victimTxIndex,
+            }),
+          );
+          continue;
+        }
+        const strat = await classifyBlockTopStrategyForTx({
+          block: cand.blk.block,
+          receipts: cand.blk.receipts,
+          tx: cand.tx,
+          isStrictAtomic: cand.atomic,
+          isOurs: cand.ours,
+          rpcUrl,
+          rpcCall: input.rpcCall,
+          lookbackWindow: VICTIM_LOOKBACK_WINDOW,
+        });
+        strategyByTxHash.set(cand.tx.txHash, strat);
+      }
+    },
+  );
+  await Promise.all(stratWorkers);
+
+  // =========================================================================
+  // STAGE 3: Pure Live-Run Reconciliation (Verdicts + Backrun Entry Sub-Tags)
   // =========================================================================
   const rawOpportunities: UnifiedGapOpportunity[] = [...unlinkedSubmissionOpportunities].filter((o) => {
     if (filterTxSet && (!o.txHash || !filterTxSet.has(o.txHash)) && (!o.victimTxHash || !filterTxSet.has(o.victimTxHash))) {
@@ -1939,41 +1810,34 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
     }
     return true;
   });
-  let totalOnChainAtomicArbs = 0;
 
-  for (const blkNum of blockNumbers) {
-    const blk = scannedBlocks.get(blkNum);
-    if (!blk) continue;
+  for (const cand of selectedCandidates) {
+    const { blk, tx, ours, linkedSubs, atomic } = cand;
+    const blkNum = blk.blockNumber;
+    const linkedSub = pickPrimarySubmission(linkedSubs);
     const pushedOnBlock = unifiedPricedByBlock.get(blkNum);
-    const frForBlock: readonly FlightRecorderRunTrace[] = flightRecorder.byTargetBlock.get(blkNum) ?? [];
-    const blockHadFilterOrTimeout = frForBlock.some((t) => FILTERED_OR_TIMEOUT_STALL_CODES.has(t.stallCode));
     const isBlind = blindWindowBlocks.has(blkNum);
 
-    for (const tx of blk.txs) {
-      if (!tx.statusOk) continue;
-      if (filterTxSet && !filterTxSet.has(tx.txHash)) continue;
-      if (filterAddrSet && !filterAddrSet.has(tx.from) && (!tx.to || !filterAddrSet.has(tx.to))) continue;
-      const ours = isOurTx(tx);
-      const linkedSub = submissionByMatchedTxHash.get(tx.txHash) ?? null;
-      const paidBuilder = tx.coinbaseTransferWei > 0n || tx.priorityFeePaidWei > 0n;
-      if (!ours && !linkedSub && !paidBuilder && !filterTxSet) continue;
+    // Declarative pool classification via FamilyCallFoldingPolicy (0 hardcoding!)
+    const pools = classifyTxPools(tx);
+    const poolAddrs = new Set<string>(pools.map((p) => p.address));
+    const streamPushedForPool = Boolean(pushedOnBlock && [...poolAddrs].some((p) => pushedOnBlock.has(p)));
+    const touchesKnownStateStreamPool = [...poolAddrs].some((p) => allPricedAddressesAcrossRun.has(p));
 
-      const atomic = ours ? true : isStrictAtomic(tx);
-      if (!ours && !linkedSub && !atomic && !filterTxSet) continue;
-      if (atomic) totalOnChainAtomicArbs++;
+    // Canonical strategyKind from `competitor-triage.ts` (Replay-Gross-10% — IMMUTABLE!)
+    const canonStrat = strategyByTxHash.get(tx.txHash);
+    const strategyKind: UnifiedStrategyKind = canonStrat
+      ? canonStrat.strategyKind
+      : !ours && !atomic
+        ? "EXCLUDED"
+        : "UNKNOWN";
 
-      // Stage 3 pool classification via declarative FamilyCallFoldingPolicy (0 hardcoding!)
-      const pools = classifyTxPools(tx);
-      const poolAddrs = new Set<string>(pools.map((p) => p.address));
-      const streamPushedForPool = Boolean(pushedOnBlock && [...poolAddrs].some((p) => pushedOnBlock.has(p)));
-      const touchesKnownStateStreamPool = [...poolAddrs].some((p) => allPricedAddressesAcrossRun.has(p));
+    let victimTxHash: string | null = null;
+    let victimDistance: number | null = null;
+    let matchedVictimObservedSource: UnifiedEntrySource | null = null;
 
-      // Stage 2: Top-level strategyKind (`BLOCKSCAN / BACKRUN / EXCLUDED`) + multi-tag `backrunTriggerSources`
-      let victimTxHash: string | null = linkedSub?.victimTxHash ?? null;
-      let victimDistance: number | null = null;
-      let matchedVictimObservedSource: UnifiedEntrySource | null = null;
-      let hasUnobservedPredecessorVictim = false;
-
+    if (strategyKind === "BACKRUN") {
+      victimTxHash = linkedSub?.victimTxHash ?? canonStrat?.victimTxHash ?? null;
       if (victimTxHash) {
         const vtx = txIndexByHash.get(victimTxHash);
         if (vtx && vtx.blockNumber === blkNum && vtx.txIndex < tx.txIndex) {
@@ -1981,14 +1845,14 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
         }
         matchedVictimObservedSource = lookupObservedVictimSource(victimTxHash) ?? null;
       } else if (tx.txIndex > 0 && tx.nonTokenPools.length > 0) {
+        // Fallback predecessor lookup ONLY when `competitor-triage.ts` already proved BACKRUN.
         const txPoolSet = new Set<string>(tx.nonTokenPools);
         const minI = Math.max(0, tx.txIndex - VICTIM_LOOKBACK_WINDOW);
         let firstUnobserved: { readonly hash: string; readonly dist: number } | null = null;
         for (let i = tx.txIndex - 1; i >= minI; i--) {
           const prev = blk.txs[i]!;
           if (!prev.statusOk || prev.from === tx.from || prev.nonTokenPools.length === 0) continue;
-          const overlaps = prev.nonTokenPools.some((p) => txPoolSet.has(p));
-          if (!overlaps) continue;
+          if (!prev.nonTokenPools.some((p) => txPoolSet.has(p))) continue;
           const obsSrc = lookupObservedVictimSource(prev.txHash);
           if (obsSrc) {
             victimTxHash = prev.txHash;
@@ -2003,13 +1867,15 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
         if (!victimTxHash && firstUnobserved) {
           victimTxHash = firstUnobserved.hash;
           victimDistance = firstUnobserved.dist;
-          hasUnobservedPredecessorVictim = true;
         }
       }
+    }
 
-      const backrunTagSet = new Set<BackrunTriggerSource>();
-      if (linkedSub && linkedSub.entrySource !== "blockscan") {
-        backrunTagSet.add(linkedSub.entrySource);
+    // Backrun entry sub-tags ONLY attach when canonical strategyKind === "BACKRUN".
+    const backrunTagSet = new Set<BackrunTriggerSource>();
+    if (strategyKind === "BACKRUN") {
+      for (const s of linkedSubs) {
+        if (s.entrySource !== "blockscan") backrunTagSet.add(s.entrySource);
       }
       if (matchedVictimObservedSource && matchedVictimObservedSource !== "blockscan") {
         backrunTagSet.add(matchedVictimObservedSource);
@@ -2017,138 +1883,141 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
       if (streamPushedForPool || touchesKnownStateStreamPool) {
         backrunTagSet.add("state-stream");
       }
-      if (backrunTagSet.size === 0 && hasUnobservedPredecessorVictim) {
+      if (backrunTagSet.size === 0) {
         backrunTagSet.add("private-unseen");
       }
-      const backrunTriggerSources = canonicalSortBackrunSources(backrunTagSet);
-      const strategyKind: UnifiedStrategyKind =
-        !ours && !atomic
-          ? "EXCLUDED"
-          : backrunTriggerSources.length > 0
-            ? "BACKRUN"
-            : "BLOCKSCAN";
-
-      let entrySource: UnifiedEntrySource;
-      if (linkedSub) {
-        entrySource = linkedSub.entrySource;
-      } else if (matchedVictimObservedSource) {
-        entrySource = matchedVictimObservedSource;
-      } else if (backrunTriggerSources.length > 0) {
-        entrySource = backrunTriggerSources[0]!;
-      } else {
-        entrySource = "blockscan";
-      }
-
-      // Stage 3: Single mutually-exclusive `gapVerdict`
-      const frTrace = lookupFlightRecorderTrace(flightRecorder, victimTxHash);
-      const traceSummary = frTrace
-        ? `${frTrace.source}:${frTrace.terminalStage}:${frTrace.stallName}(${frTrace.totalMs}ms)`
-        : null;
-
-      let gapVerdict: UnifiedGapVerdict;
-      let entryNotReceivedSubTag: EntryNotReceivedSubTag | undefined;
-      let detail: string;
-
-      if (ours) {
-        gapVerdict = "WE_WON";
-        detail = "our_tx_included_onchain";
-      } else if (linkedSub) {
-        const targetMissed =
-          blkNum < linkedSub.minTargetBlock || blkNum > linkedSub.maxTargetBlock;
-        if (targetMissed) {
-          gapVerdict = "LOSS_TARGET_BLOCK_MISSED";
-          entryNotReceivedSubTag = "target_block_missed";
-          detail = `block=${blkNum} outside [${linkedSub.minTargetBlock}..${linkedSub.maxTargetBlock}]`;
-        } else if (atomic) {
-          gapVerdict = "COMPETITION_LOST_ATOMIC";
-          detail = `ourBid=${linkedSub.ourBidWei} rivalPay=${tx.totalBuilderPaymentWei}`;
-        } else {
-          gapVerdict = "COMPETITION_LOST_NON_ATOMIC";
-          detail = "rival_failed_strict_closed_loop_atomic";
-        }
-      } else {
-        const hasQuarantined = pools.some((p) => p.status === "quarantined");
-        const hasUncovered = pools.some((p) => p.status === "uncovered");
-        const victimWasFiltered = Boolean(
-          victimTxHash &&
-            filteredDropVictimHashes.has(victimTxHash) &&
-            !admittedVictimHashes.has(victimTxHash),
-        );
-        const traceWasFilteredOrTimeout = Boolean(
-          frTrace && FILTERED_OR_TIMEOUT_STALL_CODES.has(frTrace.stallCode),
-        );
-
-        if (hasQuarantined) {
-          gapVerdict = "LOSS_QUARANTINED_POOL";
-          detail = `quarantined=${pools
-            .filter((p) => p.status === "quarantined")
-            .map((p) => p.address.slice(0, 10))
-            .join(",")}`;
-        } else if (hasUncovered) {
-          gapVerdict = "LOSS_UNCOVERED_POOL";
-          detail = `uncovered=${pools
-            .filter((p) => p.status === "uncovered")
-            .map((p) => p.address.slice(0, 10))
-            .join(",")}`;
-        } else if (isBlind) {
-          gapVerdict = "LOSS_ENTRY_NOT_RECEIVED";
-          entryNotReceivedSubTag = "blind_window";
-          detail = "head_lag_or_no_head_blind_window";
-        } else if (entrySource === "private-unseen") {
-          gapVerdict = "LOSS_ENTRY_NOT_RECEIVED";
-          entryNotReceivedSubTag = "private_unseen";
-          detail = "predecessor_victim_unseen_in_orderflow";
-        } else if (entrySource === "state-stream" && !streamPushedForPool) {
-          gapVerdict = "LOSS_ENTRY_NOT_RECEIVED";
-          entryNotReceivedSubTag = "stream_not_pushed";
-          detail = "active_pool_not_in_unified_pricedAddresses";
-        } else if (victimWasFiltered || traceWasFilteredOrTimeout || blockHadFilterOrTimeout) {
-          gapVerdict = "LOSS_FILTERED_OR_TIMEOUT";
-          detail = victimWasFiltered
-            ? "victim_filtered_drop_at_admission"
-            : frTrace
-              ? `stall=${frTrace.stallName}`
-              : "flight_recorder_deadline_or_preempted";
-        } else {
-          gapVerdict = "LOSS_NO_POSITIVE_EV";
-          detail = "evaluated_cleanly_below_threshold_or_no_route";
-        }
-      }
-
-      rawOpportunities.push(
-        Object.freeze({
-          blockNumber: blkNum,
-          txHash: tx.txHash,
-          txIndex: tx.txIndex,
-          blockBuilder: blk.blockBuilder,
-          strategyKind,
-          backrunTriggerSources,
-          entrySource,
-          gapVerdict,
-          ...(entryNotReceivedSubTag ? { entryNotReceivedSubTag } : {}),
-          submitted: linkedSub !== null || ours,
-          submissionChannel: linkedSub?.channel ?? (ours ? entrySource : null),
-          streamKey: linkedSub?.streamKey ?? null,
-          victimTxHash,
-          victimDistance,
-          isStrictClosedLoopAtomic: atomic,
-          totalBuilderPaymentWei: tx.totalBuilderPaymentWei.toString(),
-          totalBuilderPaymentUeth: weiToUeth(tx.totalBuilderPaymentWei),
-          priorityFeePaidWei: tx.priorityFeePaidWei.toString(),
-          coinbaseTransferWei: tx.coinbaseTransferWei.toString(),
-          rivalGasUsed: tx.gasUsed.toString(),
-          ourBidWei: linkedSub?.ourBidWei ?? "0",
-          ourGrossWei: linkedSub?.ourGrossWei ?? "0",
-          ourGasUsed: linkedSub?.ourGasUsed ?? "0",
-          ourMinTargetBlock: linkedSub?.minTargetBlock ?? null,
-          ourMaxTargetBlock: linkedSub?.maxTargetBlock ?? null,
-          pools: Object.freeze(pools),
-          streamPushedForPool,
-          ourTraceSummary: traceSummary,
-          detail,
-        }),
-      );
     }
+    const backrunTriggerSources = canonicalSortBackrunSources(backrunTagSet);
+
+    let entrySource: UnifiedEntrySource;
+    if (strategyKind === "BLOCKSCAN") {
+      entrySource = "blockscan";
+    } else if (linkedSub) {
+      entrySource = linkedSub.entrySource;
+    } else if (matchedVictimObservedSource) {
+      entrySource = matchedVictimObservedSource;
+    } else if (backrunTriggerSources.length > 0) {
+      entrySource = backrunTriggerSources[0]!;
+    } else {
+      entrySource = "blockscan";
+    }
+
+    // Single mutually-exclusive `gapVerdict`
+    const frTrace = lookupFlightRecorderTrace(flightRecorder, victimTxHash);
+    const traceSummary = frTrace
+      ? `${frTrace.source}:${frTrace.terminalStage}:${frTrace.stallName}(${frTrace.totalMs}ms)`
+      : null;
+
+    let gapVerdict: UnifiedGapVerdict;
+    let competitionVerdict: BinaryCompetitionVerdict | undefined;
+    let entryNotReceivedSubTag: EntryNotReceivedSubTag | undefined;
+    let detail: string;
+
+    if (ours) {
+      gapVerdict = "WE_WON";
+      competitionVerdict = "WE_WON";
+      detail = "our_tx_included_onchain";
+    } else if (linkedSub) {
+      competitionVerdict = atomic ? "COMPETITION_LOST_ATOMIC" : "COMPETITION_LOST_NON_ATOMIC";
+      const targetMissed = linkedSubs.every(
+        (s) => blkNum < s.minTargetBlock || blkNum > s.maxTargetBlock,
+      );
+      const siblingNote =
+        linkedSubs.length > 1
+          ? ` (merged ${linkedSubs.length} submissions: ${[...new Set(linkedSubs.map((s) => s.channel))].join("+")})`
+          : "";
+      if (targetMissed) {
+        gapVerdict = "LOSS_TARGET_BLOCK_MISSED";
+        entryNotReceivedSubTag = "target_block_missed";
+        detail = `block=${blkNum} outside [${linkedSub.minTargetBlock}..${linkedSub.maxTargetBlock}]${siblingNote}`;
+      } else if (atomic) {
+        gapVerdict = "COMPETITION_LOST_ATOMIC";
+        detail = `ourBid=${linkedSub.ourBidWei} rivalPay=${tx.totalBuilderPaymentWei}${siblingNote}`;
+      } else {
+        gapVerdict = "COMPETITION_LOST_NON_ATOMIC";
+        detail = `rival_failed_strict_closed_loop_atomic${siblingNote}`;
+      }
+    } else {
+      const hasQuarantined = pools.some((p) => p.status === "quarantined");
+      const hasUncovered = pools.some((p) => p.status === "uncovered");
+      const victimWasFiltered = Boolean(
+        victimTxHash &&
+          filteredDropVictimHashes.has(victimTxHash) &&
+          !admittedVictimHashes.has(victimTxHash),
+      );
+      const traceWasFilteredOrTimeout = Boolean(
+        frTrace && FILTERED_OR_TIMEOUT_STALL_CODES.has(frTrace.stallCode),
+      );
+
+      if (hasQuarantined) {
+        gapVerdict = "LOSS_QUARANTINED_POOL";
+        detail = `quarantined=${pools
+          .filter((p) => p.status === "quarantined")
+          .map((p) => p.address.slice(0, 10))
+          .join(",")}`;
+      } else if (hasUncovered) {
+        gapVerdict = "LOSS_UNCOVERED_POOL";
+        detail = `uncovered=${pools
+          .filter((p) => p.status === "uncovered")
+          .map((p) => p.address.slice(0, 10))
+          .join(",")}`;
+      } else if (isBlind) {
+        gapVerdict = "LOSS_ENTRY_NOT_RECEIVED";
+        entryNotReceivedSubTag = "blind_window";
+        detail = "head_lag_or_no_head_blind_window";
+      } else if (entrySource === "private-unseen") {
+        gapVerdict = "LOSS_ENTRY_NOT_RECEIVED";
+        entryNotReceivedSubTag = "private_unseen";
+        detail = "predecessor_victim_unseen_in_orderflow";
+      } else if ((entrySource === "state-stream" || touchesKnownStateStreamPool) && !streamPushedForPool) {
+        gapVerdict = "LOSS_ENTRY_NOT_RECEIVED";
+        entryNotReceivedSubTag = "stream_not_pushed";
+        detail = "active_pool_not_in_unified_pricedAddresses";
+      } else if (victimWasFiltered || traceWasFilteredOrTimeout) {
+        gapVerdict = "LOSS_FILTERED_OR_TIMEOUT";
+        detail = victimWasFiltered
+          ? "victim_filtered_drop_at_admission"
+          : `stall=${frTrace!.stallName}`;
+      } else {
+        gapVerdict = "LOSS_NO_POSITIVE_EV";
+        detail = "evaluated_cleanly_below_threshold_or_no_route";
+      }
+    }
+
+    rawOpportunities.push(
+      Object.freeze({
+        blockNumber: blkNum,
+        txHash: tx.txHash,
+        txIndex: tx.txIndex,
+        blockBuilder: blk.blockBuilder,
+        strategyKind,
+        backrunTriggerSources,
+        entrySource,
+        gapVerdict,
+        ...(competitionVerdict ? { competitionVerdict } : {}),
+        ...(entryNotReceivedSubTag ? { entryNotReceivedSubTag } : {}),
+        submitted: linkedSub !== null || ours,
+        submissionChannel: linkedSub?.channel ?? (ours ? entrySource : null),
+        streamKey: linkedSub?.streamKey ?? null,
+        victimTxHash,
+        victimDistance,
+        isStrictClosedLoopAtomic: atomic,
+        totalBuilderPaymentWei: tx.totalBuilderPaymentWei.toString(),
+        totalBuilderPaymentUeth: weiToUeth(tx.totalBuilderPaymentWei),
+        priorityFeePaidWei: tx.priorityFeePaidWei.toString(),
+        coinbaseTransferWei: tx.coinbaseTransferWei.toString(),
+        rivalGasUsed: tx.gasUsed.toString(),
+        ourBidWei: linkedSub?.ourBidWei ?? "0",
+        ourGrossWei: linkedSub?.ourGrossWei ?? "0",
+        ourGasUsed: linkedSub?.ourGasUsed ?? "0",
+        ourMinTargetBlock: linkedSub?.minTargetBlock ?? null,
+        ourMaxTargetBlock: linkedSub?.maxTargetBlock ?? null,
+        pools: Object.freeze(pools),
+        streamPushedForPool,
+        ourTraceSummary: traceSummary,
+        detail,
+      }),
+    );
   }
 
   // Optional Stage 4 view filters (`--strategy-kind` / `--backrun-source`)
@@ -2393,6 +2262,7 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
     byGapVerdict: Object.freeze(byGapVerdict),
     orderflowFunnel,
     topMissed: Object.freeze(topMissed),
+    selectedTargetTxs: Object.freeze(selectedTargetTxs),
     opportunities: Object.freeze(opportunities),
   });
 }

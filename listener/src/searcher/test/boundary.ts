@@ -7,7 +7,8 @@ import {
   walkCentralTouchTransitiveViolations,
 } from "./execution-boundary.js";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
+import ts from "typescript";
 import { VICTIM_FIXTURES, assertVictimFixturesAreNotArbs } from "../fixtures/victims.js";
 import { FROZEN_LEGACY_SINGLE_FILE_FAMILY_DIRS } from "../build-declarative-production.js";
 import { liveContinuationFiles } from "../blockscan-live-continuation.js";
@@ -684,21 +685,25 @@ function checkAuthoringAndClaimBypassBoundary(failures: string[]): void {
 
 /**
  * Global On-Chain Historical Trace / Analysis RPC Allowlist (`#26`, same mechanism as
- * BigQuery allowlist). Every non-test source file under `listener/src/` or `scripts/` that
- * references `debug_traceBlockByNumber`, `debug_traceTransaction`, `trace_block`, or
- * `trace_replayBlockTransactions` MUST belong to this explicit allowlist.
+ * BigQuery allowlist). Strictly scoped to the unified offline replay stack + offline RPC proxy.
  *
  * Hard invariant: ZERO Live paths (`main.ts`, `production-runtime.ts`, `runtime/`, `backrun/`,
  * `execution/`, `orderflow/`, `detector/`) and ZERO parallel `scripts/` analysis tools!
  */
 const AUTHORIZED_ONCHAIN_ANALYSIS_FILES = new Set([
-  // Unified offline replay & gap analysis surface
+  // Unified offline replay trace owners (`live-run-gap-report.ts` & `live-run-victim-selector.ts`
+  // are pure reconciliation/data layers with ZERO direct trace RPC calls!)
   "listener/src/searcher/competitor-triage.ts",
-  "listener/src/searcher/live-run-victim-selector.ts",
-  "listener/src/searcher/live-run-gap-report.ts",
   "listener/src/searcher/live-dryrun-replay-cli.ts",
   "listener/src/searcher/simulator/acceptance-batch-rpc.ts",
-  // Legitimate pre-existing acceptance / touch / witness / rebuild / activity RPC helpers
+]);
+
+/**
+ * Frozen pre-existing non-analysis infrastructure / acceptance / rebuild / legacy diagnostic
+ * files that already reference trace RPCs (same freeze mechanism as `FROZEN_LEGACY_OFFLINE_BQ_*`).
+ * NO new files may ever be added to this set; new offline analysis belongs strictly in `searcher:replay-live`.
+ */
+const FROZEN_LEGACY_TRACE_INFRA_FILES = new Set([
   "listener/src/searcher/analyze-address-live-coverage.ts",
   "listener/src/searcher/blockscan-activity-prefetch.ts",
   "listener/src/searcher/blockscan-activity-transport.ts",
@@ -712,7 +717,6 @@ const AUTHORIZED_ONCHAIN_ANALYSIS_FILES = new Set([
   "listener/src/searcher/venues/selector-source-call-witness.ts",
   "listener/src/searcher/witness-replay/witness-replay-runner.ts",
   "listener/src/shared/state/state-backend.ts",
-  // Legacy non-searcher diagnostic utilities
   "listener/src/classifier.ts",
   "listener/src/replicate.ts",
   "listener/src/research/debug-revert.ts",
@@ -741,12 +745,12 @@ function checkOnchainAnalysisAllowlistGate(failures: string[]): void {
     ) {
       continue;
     }
-    if (AUTHORIZED_ONCHAIN_ANALYSIS_FILES.has(relFromRepo)) continue;
+    if (AUTHORIZED_ONCHAIN_ANALYSIS_FILES.has(relFromRepo) || FROZEN_LEGACY_TRACE_INFRA_FILES.has(relFromRepo)) continue;
     const text = readFileSync(file, "utf8");
     for (const method of ONCHAIN_TRACE_RPC_METHODS) {
       if (text.includes(method)) {
         failures.push(
-          `[onchain-analysis-allowlist] ${relFromRepo}: unallowlisted trace RPC "${method}" is forbidden; offline analysis belongs strictly in searcher:replay-live (competitor-triage.ts / live-run-gap-report.ts / live-dryrun-replay-cli.ts)`,
+          `[onchain-analysis-allowlist] ${relFromRepo}: unallowlisted trace RPC "${method}" is forbidden; offline trace scanning belongs strictly in competitor-triage.ts`,
         );
       }
     }
@@ -754,14 +758,11 @@ function checkOnchainAnalysisAllowlistGate(failures: string[]): void {
 
   for (const file of walkSourceFiles(SCRIPTS_ROOT)) {
     const relFromRepo = relative(repoRoot, file).replaceAll("\\", "/");
-    if (
-      /\.test\./.test(relFromRepo) ||
-      relFromRepo.startsWith("scripts/experimental/")
-    ) {
+    if (/\.test\./.test(relFromRepo)) {
       continue;
     }
     scriptFiles.push({ relFromRepo });
-    if (AUTHORIZED_ONCHAIN_ANALYSIS_FILES.has(relFromRepo)) continue;
+    if (AUTHORIZED_ONCHAIN_ANALYSIS_FILES.has(relFromRepo) || FROZEN_LEGACY_TRACE_INFRA_FILES.has(relFromRepo)) continue;
     const text = readFileSync(file, "utf8");
     for (const method of ONCHAIN_TRACE_RPC_METHODS) {
       if (text.includes(method)) {
@@ -773,6 +774,277 @@ function checkOnchainAnalysisAllowlistGate(failures: string[]): void {
   }
 
   failures.push(...liveNoOfflineAnalysisRepoViolations(scriptFiles));
+}
+
+function astLeafName(expr: ts.Expression): string {
+  if (ts.isIdentifier(expr)) return expr.text;
+  if (ts.isPropertyAccessExpression(expr)) return expr.name.text;
+  return "";
+}
+
+/**
+ * Permanent Drift Gate A: Three-Entry Shared Production Runtime (`[three-entry-production-runtime]`)
+ * Verifies `searcher:live` (`main.ts`), `searcher:replay-live` (`live-dryrun-replay-cli.ts`), and
+ * `accept:protocols` (`test/protocol-acceptance-cli.ts` -> `test/protocol-acceptance-test.ts`)
+ * all route through `createProductionRuntime` (with read-only / dry-run flags on non-live entries).
+ */
+function checkThreeEntryProductionRuntimeGate(failures: string[]): void {
+  const pkgPath = resolve("package.json");
+  if (!existsSync(pkgPath)) return;
+  const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { scripts?: Record<string, string> };
+  const scripts = pkg.scripts ?? {};
+  const expectedEntries: Record<string, string> = {
+    "searcher:live": "src/searcher/main.ts",
+    "searcher:replay-live": "src/searcher/live-dryrun-replay-cli.ts",
+    "accept:protocols": "src/searcher/test/protocol-acceptance-cli.ts",
+  };
+  for (const [scriptName, relTarget] of Object.entries(expectedEntries)) {
+    if (!scripts[scriptName]?.includes(relTarget)) {
+      failures.push(`[three-entry-production-runtime] package.json script "${scriptName}" must point to ${relTarget}`);
+    }
+  }
+  const hostFiles = [
+    { rel: "main.ts", requireReadOnlyFlags: false },
+    { rel: "live-dryrun-replay-cli.ts", requireReadOnlyFlags: true },
+    { rel: "test/protocol-acceptance-test.ts", requireReadOnlyFlags: true },
+  ];
+  for (const host of hostFiles) {
+    const abs = join(SEARCHER_ROOT, host.rel);
+    if (!existsSync(abs)) {
+      failures.push(`[three-entry-production-runtime] missing entry host ${host.rel}`);
+      continue;
+    }
+    const ast = ts.createSourceFile(abs, readFileSync(abs, "utf8"), ts.ScriptTarget.Latest, true);
+    let importsRuntime = false;
+    const runtimeCalls: ts.CallExpression[] = [];
+    const walkAst = (n: ts.Node) => {
+      if (ts.isImportDeclaration(n) && ts.isStringLiteralLike(n.moduleSpecifier)) {
+        if (/\/production-runtime\.[jt]s$/.test(n.moduleSpecifier.text)) importsRuntime = true;
+      }
+      if (ts.isCallExpression(n)) {
+        if (
+          n.expression.kind === ts.SyntaxKind.ImportKeyword &&
+          n.arguments[0] &&
+          ts.isStringLiteralLike(n.arguments[0]) &&
+          /\/production-runtime\.[jt]s$/.test(n.arguments[0].text)
+        ) {
+          importsRuntime = true;
+        }
+        if (astLeafName(n.expression) === "createProductionRuntime") runtimeCalls.push(n);
+      }
+      ts.forEachChild(n, walkAst);
+    };
+    walkAst(ast);
+    if (!importsRuntime) {
+      failures.push(`[three-entry-production-runtime] ${host.rel}: must import shared production-runtime`);
+    }
+    if (runtimeCalls.length === 0) {
+      failures.push(`[three-entry-production-runtime] ${host.rel}: must invoke createProductionRuntime()`);
+    }
+    if (host.requireReadOnlyFlags) {
+      for (const call of runtimeCalls) {
+        for (const requiredKey of ["historicalReadOnly", "dryRunRecordOnly"]) {
+          let foundTrue = false;
+          const findProp = (sub: ts.Node) => {
+            if (
+              ts.isPropertyAssignment(sub) &&
+              (ts.isIdentifier(sub.name) || ts.isStringLiteral(sub.name)) &&
+              sub.name.text === requiredKey &&
+              sub.initializer.kind === ts.SyntaxKind.TrueKeyword
+            ) {
+              foundTrue = true;
+            }
+            ts.forEachChild(sub, findProp);
+          };
+          findProp(call);
+          if (!foundTrue) {
+            failures.push(
+              `[three-entry-production-runtime] ${host.rel}: createProductionRuntime() call must set ${requiredKey}: true`,
+            );
+          }
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Permanent Drift Gate B: Live Transitive Dependency Isolation (`[live-transitive-no-offline-analysis]`)
+ * Recursively follows all local runtime (non-type-only) imports, re-exports, dynamic `import()`,
+ * and `require()` starting at `src/searcher/main.ts` to guarantee offline analysis modules can NEVER
+ * leak indirectly into Live via intermediate helper modules.
+ */
+function checkLiveTransitiveNoOfflineAnalysisGate(failures: string[]): void {
+  const denied = new Set(
+    [
+      "live-dryrun-replay-cli.ts",
+      "competitor-triage.ts",
+      "live-run-gap-report.ts",
+      "live-run-victim-selector.ts",
+      "orderflow/orderflow-evidence.ts",
+    ].map((f) => join(SEARCHER_ROOT, f)),
+  );
+  const visited = new Set<string>();
+  const srcRootPrefix = LISTENER_SRC_ROOT + "/";
+
+  const visit = (filePath: string, chain: readonly string[]): void => {
+    if (visited.has(filePath)) return;
+    visited.add(filePath);
+    const nextChain = [...chain, relative(resolve("."), filePath).replaceAll("\\", "/")];
+    if (denied.has(filePath)) {
+      failures.push(
+        `[live-transitive-no-offline-analysis] Live runtime graph reaches offline analysis module: ${nextChain.join(" -> ")}`,
+      );
+      return;
+    }
+    const ast = ts.createSourceFile(filePath, readFileSync(filePath, "utf8"), ts.ScriptTarget.Latest, true);
+    const follow = (spec: string): void => {
+      if (!spec.startsWith(".")) return;
+      const base = resolve(dirname(filePath), spec);
+      if (!base.startsWith(srcRootPrefix)) return;
+      const candidates = [
+        base.replace(/\.js$/, ".ts"),
+        base.replace(/\.mjs$/, ".mts"),
+        base + ".ts",
+        base,
+        join(base, "index.ts"),
+      ];
+      const hit = candidates.find((p) => /\.[cm]?[jt]s$/.test(p) && existsSync(p) && statSync(p).isFile());
+      if (hit) visit(hit, nextChain);
+    };
+    for (const stmt of ast.statements) {
+      if (ts.isImportDeclaration(stmt) && ts.isStringLiteralLike(stmt.moduleSpecifier)) {
+        const clause = stmt.importClause;
+        const named = clause?.namedBindings;
+        const allTypeOnly =
+          Boolean(clause?.isTypeOnly) ||
+          (!clause?.name &&
+            named !== undefined &&
+            ts.isNamedImports(named) &&
+            named.elements.length > 0 &&
+            named.elements.every((e) => e.isTypeOnly));
+        if (!allTypeOnly) follow(stmt.moduleSpecifier.text);
+      } else if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier && ts.isStringLiteralLike(stmt.moduleSpecifier)) {
+        if (stmt.isTypeOnly) continue;
+        const c = stmt.exportClause;
+        if (c && ts.isNamedExports(c) && c.elements.length > 0 && c.elements.every((e) => e.isTypeOnly)) continue;
+        follow(stmt.moduleSpecifier.text);
+      }
+    }
+    const walkCalls = (n: ts.Node) => {
+      if (
+        ts.isCallExpression(n) &&
+        (n.expression.kind === ts.SyntaxKind.ImportKeyword || astLeafName(n.expression) === "require") &&
+        n.arguments[0] &&
+        ts.isStringLiteralLike(n.arguments[0])
+      ) {
+        follow(n.arguments[0].text);
+      }
+      ts.forEachChild(n, walkCalls);
+    };
+    walkCalls(ast);
+  };
+
+  visit(join(SEARCHER_ROOT, "main.ts"), []);
+  if (!visited.has(join(SEARCHER_ROOT, "production-runtime.ts"))) {
+    failures.push("[live-transitive-no-offline-analysis] failed to trace main.ts -> production-runtime.ts");
+  }
+}
+
+/**
+ * Permanent Drift Gate C: Unified Strategy Single-Owner Call Graph (`[unified-strategy-single-owner]`)
+ * Statically verifies that both `competitor-triage.ts#triageCompetitorTx` and
+ * `live-run-gap-report.ts#buildLiveRunGapReport` converge on a shared strategy-producing function
+ * inside `competitor-triage.ts` (preventing parallel/divergent BLOCKSCAN vs BACKRUN classifiers).
+ */
+function checkUnifiedStrategySingleOwnerGate(failures: string[]): void {
+  const coreFile = "competitor-triage.ts";
+  const gapFile = "live-run-gap-report.ts";
+  const files = [coreFile, gapFile].filter((f) => existsSync(join(SEARCHER_ROOT, f)));
+  if (!files.includes(coreFile) || !files.includes(gapFile)) return;
+  const astByFile = new Map<string, ts.SourceFile>();
+  const defs = new Map<string, ts.Node>();
+  for (const f of files) {
+    const abs = join(SEARCHER_ROOT, f);
+    const ast = ts.createSourceFile(abs, readFileSync(abs, "utf8"), ts.ScriptTarget.Latest, true);
+    astByFile.set(f, ast);
+    for (const stmt of ast.statements) {
+      if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
+        defs.set(`${f}#${stmt.name.text}`, stmt.body);
+      } else if (ts.isVariableStatement(stmt)) {
+        for (const d of stmt.declarationList.declarations) {
+          if (
+            ts.isIdentifier(d.name) &&
+            d.initializer &&
+            (ts.isArrowFunction(d.initializer) || ts.isFunctionExpression(d.initializer))
+          ) {
+            defs.set(`${f}#${d.name.text}`, d.initializer.body);
+          }
+        }
+      }
+    }
+  }
+  const collectReachable = (entry: string): Set<string> => {
+    const seen = new Set<string>();
+    const pending = [entry];
+    while (pending.length > 0) {
+      const curr = pending.pop()!;
+      if (seen.has(curr) || !defs.has(curr)) continue;
+      seen.add(curr);
+      const file = curr.split("#")[0]!;
+      const ast = astByFile.get(file)!;
+      const aliases = new Map<string, string>();
+      for (const stmt of ast.statements) {
+        if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteralLike(stmt.moduleSpecifier)) continue;
+        const named = stmt.importClause?.namedBindings;
+        const dest = stmt.moduleSpecifier.text.replace(/^\.\//, "").replace(/\.js$/, ".ts");
+        if (!astByFile.has(dest) || !named || !ts.isNamedImports(named)) continue;
+        for (const item of named.elements) {
+          aliases.set(item.name.text, `${dest}#${(item.propertyName ?? item.name).text}`);
+        }
+      }
+      const walkCalls = (n: ts.Node) => {
+        if (ts.isCallExpression(n)) {
+          const name = astLeafName(n.expression);
+          if (aliases.has(name)) pending.push(aliases.get(name)!);
+          else if (defs.has(`${file}#${name}`)) pending.push(`${file}#${name}`);
+        }
+        ts.forEachChild(n, walkCalls);
+      };
+      walkCalls(defs.get(curr)!);
+    }
+    return seen;
+  };
+  const ordinary = collectReachable(`${coreFile}#triageCompetitorTx`);
+  const fromGap = collectReachable(`${gapFile}#buildLiveRunGapReport`);
+  const sharedCore = [...ordinary].filter((id) => id.startsWith(`${coreFile}#`) && fromGap.has(id));
+  const hasStrategyClassifier = sharedCore.some((id) => {
+    const body = defs.get(id)!;
+    let hasBlockscan = false;
+    let hasBackrun = false;
+    let hasStrategyProp = false;
+    const scan = (n: ts.Node) => {
+      if (ts.isStringLiteralLike(n)) {
+        if (n.text === "BLOCKSCAN") hasBlockscan = true;
+        if (n.text === "BACKRUN") hasBackrun = true;
+      }
+      if (
+        (ts.isPropertyAssignment(n) || ts.isShorthandPropertyAssignment(n)) &&
+        (ts.isIdentifier(n.name) || ts.isStringLiteral(n.name)) &&
+        n.name.text === "strategyKind"
+      ) {
+        hasStrategyProp = true;
+      }
+      ts.forEachChild(n, scan);
+    };
+    scan(body);
+    return hasStrategyProp || (hasBlockscan && hasBackrun);
+  });
+  if (!hasStrategyClassifier) {
+    failures.push(
+      `[unified-strategy-single-owner] triageCompetitorTx and buildLiveRunGapReport must converge on a shared strategy-producing function in ${coreFile}`,
+    );
+  }
 }
 
 function checkStartupRevertFilterSingleOwner(failures: string[]): void {
@@ -797,6 +1069,9 @@ function main(): void {
   checkLiveTestSingleSourceParity(failures);
   checkProjectWideBigQueryBanGate(failures);
   checkOnchainAnalysisAllowlistGate(failures);
+  checkThreeEntryProductionRuntimeGate(failures);
+  checkLiveTransitiveNoOfflineAnalysisGate(failures);
+  checkUnifiedStrategySingleOwnerGate(failures);
   checkLegacyBackrunRemovalBoundary(failures);
   checkAuthoringAndClaimBypassBoundary(failures);
   checkStartupRevertFilterSingleOwner(failures);

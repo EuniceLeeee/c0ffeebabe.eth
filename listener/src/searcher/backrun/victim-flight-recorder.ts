@@ -733,6 +733,30 @@ export class VictimFlightRecorder {
     return { isDuplicate: false, firstSeenSource: source, deltaFirstSeenUs: 0 };
   }
 
+  /**
+   * Zero-payload admission fact (`S1_ADMIT`, `STALL_CODE.OK`, non-terminal) recorded when a victim
+   * transaction passes collector admission so FlightRecorder retains a correlatable record even before
+   * evaluation finishes.
+   */
+  public recordAdmitted(input: {
+    readonly txHash: string;
+    readonly source: string;
+    readonly targetBlock: number;
+    readonly receivedAtMs: number;
+  }): number {
+    if (!this.native || this.isClosed) return 0;
+    return this.recordDroppedStage({
+      timestampNs: safeMsToNs(input.receivedAtMs),
+      elapsedUs: 0,
+      targetBlock: input.targetBlock,
+      stageId: STAGE_ID.S1_ADMIT,
+      source: input.source,
+      stallCode: STALL_CODE.OK,
+      terminal: false,
+      victimKey: input.txHash,
+    });
+  }
+
   public recordAdmissionDrop(input: {
     readonly txHash: string;
     readonly source: string;

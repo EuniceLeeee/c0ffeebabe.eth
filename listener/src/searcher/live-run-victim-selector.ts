@@ -86,7 +86,7 @@ export const LIVE_RUN_READY_ALLOWLIST: readonly string[] = Object.freeze(
 
 const STAGED_READY_MANIFEST_FILE = ".staged-manifest-v2.json";
 
-export type LiveRunVictimMode = "bundled" | "seen";
+export type LiveRunVictimMode = "bundled" | "seen" | "block-bribed-atomic";
 
 export interface LiveRunCatalogEntry {
   readonly runId: string;
@@ -2037,8 +2037,10 @@ export function loadLiveRunVictimGroups(input: {
   readonly includeFilteredDrops?: boolean;
 }): LoadedLiveRunVictims {
   assert(
-    input.victimMode === "bundled" || input.victimMode === "seen",
-    `Invalid --victim-mode: ${String(input.victimMode)} (expected bundled or seen)`,
+    input.victimMode === "bundled" ||
+      input.victimMode === "seen" ||
+      input.victimMode === "block-bribed-atomic",
+    `Invalid --victim-mode: ${String(input.victimMode)} (expected bundled, seen, or block-bribed-atomic)`,
   );
   const runInfo = resolveLiveRunSelection({
     spec: input.spec,
@@ -2055,7 +2057,10 @@ export function loadLiveRunVictimGroups(input: {
   const bundledGroups = parseShadowSubmissionGroupsFromContents(shadowSources, {
     fromBlock: input.fromBlock,
     toBlock: input.toBlock,
-    limit: input.victimMode === "bundled" && !flightRecorder.available ? input.limit : undefined,
+    limit:
+      (input.victimMode === "bundled" || input.victimMode === "block-bribed-atomic") && !flightRecorder.available
+        ? input.limit
+        : undefined,
   });
 
   // Merge FlightRecorder submitted victim traces when present (FlightRecorder preferred as single source of truth).
@@ -2132,11 +2137,11 @@ export function loadLiveRunVictimGroups(input: {
     ? "flight-recorder"
     : "legacy-run-artifacts";
 
-  if (input.victimMode === "bundled") {
+  if (input.victimMode === "bundled" || input.victimMode === "block-bribed-atomic") {
     const finalBundled = input.limit !== undefined ? mergedBundled.slice(0, input.limit) : mergedBundled;
     return Object.freeze({
       runInfo,
-      victimMode: "bundled" as const,
+      victimMode: input.victimMode,
       groups: Object.freeze(finalBundled),
       effectiveFromBlock,
       effectiveToBlock,

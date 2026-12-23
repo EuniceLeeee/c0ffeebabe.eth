@@ -581,9 +581,10 @@ export function executionBoundaryViolations(file: string, text: string): string[
   const isProtectedLive = isProtectedLivePath(path);
   const isTriggerFile = /^runtime\/.*-trigger\.ts$/.test(path);
   const isReplayWrapperGuarded = REPLAY_WRAPPER_GUARDED_FILES.has(path);
+  const isAddressCoverageLib = path === "analyze-address-live-coverage.ts";
   if (!required[path] && !runtime && !channel && !tradeCompilerOrTrigger && !protocolCandidateModule && !isGuardedAcceptanceHost && !mayHaveOptFlagLiteral &&
       !checkClaimImportBoundary && !checkClaimRootBoundary && !checkTrialPurposeCalls &&
-      !isProtectedLive && !isTriggerFile && !isReplayWrapperGuarded &&
+      !isProtectedLive && !isTriggerFile && !isReplayWrapperGuarded && !isAddressCoverageLib &&
       ![...forbidden].some(name => text.includes(name))) return [];
   const tree = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
   const requiredProps: Record<string, string[]> = {
@@ -1163,6 +1164,91 @@ export function executionBoundaryViolations(file: string, text: string): string[
         failures.add(`${path} single-tx replay entrypoint main missing evaluateReplayOrderflowEvidence`);
       }
     }
+  }
+
+  // Permanent drift-prevention gates:
+  //  - [trigger-eval-terminal-recording]: every runtime/*-trigger.ts calling `.evaluate(` MUST record terminal outcomes.
+  //  - [gap-no-source-derived-strategy]: live-run-gap-report.ts MUST NOT derive BLOCKSCAN/BACKRUN from source tags or invoke block-trace RPCs directly.
+  //  - [no-parallel-address-cli]: analyze-address-live-coverage.ts is a library only, never a standalone `process.argv` CLI bypassing searcher:replay-live.
+  if (isTriggerFile) {
+    let callsEvaluate = false;
+    let recordsEvalOutcome = false;
+    const scanTrigger = (n: ts.Node) => {
+      if (ts.isCallExpression(n)) {
+        const callee = ts.isIdentifier(n.expression)
+          ? n.expression.text
+          : ts.isPropertyAccessExpression(n.expression)
+            ? n.expression.name.text
+            : "";
+        if (callee === "evaluate") callsEvaluate = true;
+        if (/^(?:recordVictimEvaluation|recordEvaluation|recordEvaluationResult|recordVictimOutcome)$/.test(callee)) {
+          recordsEvalOutcome = true;
+        }
+      }
+      ts.forEachChild(n, scanTrigger);
+    };
+    scanTrigger(tree);
+    if (callsEvaluate && !recordsEvalOutcome) {
+      failures.add(
+        `[trigger-eval-terminal-recording] ${path}: calls evaluate() without recording terminal outcome into VictimFlightRecorder`,
+      );
+    }
+  }
+  if (path === "live-run-gap-report.ts") {
+    const scanGap = (n: ts.Node) => {
+      if (
+        ts.isConditionalExpression(n) &&
+        /(?:backrunTriggerSources|subTags|unlinkedSources)/.test(n.condition.getText(tree)) &&
+        /["']BACKRUN["']/.test(n.whenTrue.getText(tree)) &&
+        /["']BLOCKSCAN["']/.test(n.whenFalse.getText(tree))
+      ) {
+        failures.add(
+          `[gap-no-source-derived-strategy] ${path}: must not derive BACKRUN/BLOCKSCAN strategyKind from trigger source tags; consume canonical competitor-triage.ts classification`,
+        );
+      }
+      if (
+        ts.isCallExpression(n) &&
+        n.arguments.some(
+          (arg) =>
+            ts.isStringLiteralLike(arg) &&
+            (arg.text === "debug_traceBlockByNumber" ||
+              arg.text === "trace_block" ||
+              arg.text === "trace_replayBlockTransactions"),
+        )
+      ) {
+        failures.add(
+          `[gap-no-source-derived-strategy] ${path}: must not directly invoke block-trace RPCs; delegate block scanning to competitor-triage.ts`,
+        );
+      }
+      ts.forEachChild(n, scanGap);
+    };
+    scanGap(tree);
+  }
+  if (isAddressCoverageLib) {
+    const scanAddrCli = (n: ts.Node) => {
+      if (ts.isIfStatement(n) && /process\.argv/.test(n.expression.getText(tree))) {
+        let callsMain = false;
+        const findMain = (sub: ts.Node) => {
+          if (ts.isCallExpression(sub)) {
+            const callee = ts.isIdentifier(sub.expression)
+              ? sub.expression.text
+              : ts.isPropertyAccessExpression(sub.expression)
+                ? sub.expression.name.text
+                : "";
+            if (callee === "main") callsMain = true;
+          }
+          ts.forEachChild(sub, findMain);
+        };
+        findMain(n.thenStatement);
+        if (callsMain) {
+          failures.add(
+            `[no-parallel-address-cli] ${path}: standalone executable CLI bypassing searcher:replay-live is forbidden; expose library helpers only`,
+          );
+        }
+      }
+      ts.forEachChild(n, scanAddrCli);
+    };
+    scanAddrCli(tree);
   }
 
   return [...failures];

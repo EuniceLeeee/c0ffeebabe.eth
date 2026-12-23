@@ -964,8 +964,9 @@ const HELP_TEXT = [
   "  --shadow-log <FILE>         Reconcile backrun shadow JSONL (logs/backrun-shadow.jsonl) against chain.",
   "  --live-run <SPEC>           Auto-discover winning competitor txs for victims from a live run:",
   "                              latest (most recent ended run), active (currently running), RUN_ID, or DIR.",
-  "  --victim-mode <MODE>        Victim scope for --live-run: bundled (default: victims we submitted bundles",
-  "                              for across all shadow logs) or seen (all victims seen in orderflow journal + bundled).",
+  "  --victim-mode <MODE>        Victim scope for --live-run: bundled (default for replay), seen (all victims seen in",
+  "                              FlightRecorder/orderflow journal + bundled), or block-bribed-atomic (all builder-bribed",
+  "                              strict closed-loop atomic txs in block window; default for --gap-report).",
   "  --live-runs-root <DIR>      Override live runs root directory.",
   "  --orderflow-journal-dir <D> Override live orderflow journal directory.",
   "  --include-filtered-drops    In --live-run --victim-mode seen, also include tx_filtered_drop victims.",
@@ -2039,16 +2040,18 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
     "Do not mix single-target block flags with batch --tx / --tx-file / --address / --shadow-log / --live-run flags",
   );
 
-  const inputModes = [
+  const explicitTargetModes = [
     Boolean(singleTx),
     Boolean(txFile),
     Boolean(competitorAddr),
     Boolean(shadowLogFile),
-    Boolean(liveRunSpec),
   ].filter(Boolean).length;
+  const validInputCombo =
+    (liveRunSpec === undefined && explicitTargetModes === 1) ||
+    (liveRunSpec !== undefined && explicitTargetModes <= 1);
   assert(
-    inputModes === 1,
-    "Specify exactly one of --tx <0x...>, --tx-file <FILE>, --address <0x...>, --shadow-log <FILE>, or --live-run <latest|active|RUN_ID|DIR>",
+    validInputCombo,
+    "Specify --tx <0x...>, --tx-file <FILE>, --address <0x...>, --shadow-log <FILE>, or --live-run <latest|active|RUN_ID|DIR> (--live-run may optionally combine with one of --tx / --tx-file / --address / --shadow-log)",
   );
 
   const victimModeRaw = typeof values["victim-mode"] === "string" ? values["victim-mode"] : undefined;
@@ -2070,11 +2073,16 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       "--victim-mode, --live-runs-root, and --include-filtered-drops require --live-run",
     );
   }
+  const gapReportRequestedEarly = Boolean(values["gap-report"] || typeof values["compare-run"] === "string");
   const victimMode: LiveRunVictimMode =
-    victimModeRaw === undefined ? "bundled" : (victimModeRaw as LiveRunVictimMode);
+    victimModeRaw === undefined
+      ? gapReportRequestedEarly
+        ? "block-bribed-atomic"
+        : "bundled"
+      : (victimModeRaw as LiveRunVictimMode);
   assert(
-    victimMode === "bundled" || victimMode === "seen",
-    `Invalid --victim-mode: ${String(victimModeRaw)} (expected bundled or seen)`,
+    victimMode === "bundled" || victimMode === "seen" || victimMode === "block-bribed-atomic",
+    `Invalid --victim-mode: ${String(victimModeRaw)} (expected bundled, seen, or block-bribed-atomic)`,
   );
   const liveFromBlock =
     values["from-block"] !== undefined ? parseSafeBlock(String(values["from-block"]), "--from-block", 1) : undefined;
@@ -2253,16 +2261,34 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
     disabledSelectors,
   });
 
-  if (gapReportRequested) {
-    assert(liveRunSpec !== undefined, "--gap-report and --compare-run require --live-run <latest|active|RUN_ID|DIR>");
+  const { loadProductionFamilyCallFoldingPolicy } = await import(
+    "./venues/selector-family-call-folding.js"
+  );
+  const sharedFoldingPolicy = await loadProductionFamilyCallFoldingPolicy();
+  const sharedBlockCache: BlockRpcCache = new Map();
+  let unifiedGapReport: import("./live-run-gap-report.js").LiveRunGapReport | null = null;
+  let sharedLiveRunCatalogPoolStatus:
+    | ReadonlyMap<string, import("./competitor-triage.js").CatalogPoolStatusEntry>
+    | undefined;
+
+  const shouldRunUnifiedGapSelector =
+    gapReportRequested || (liveRunSpec !== undefined && victimMode === "block-bribed-atomic");
+
+  if (shouldRunUnifiedGapSelector) {
+    assert(
+      liveRunSpec !== undefined,
+      "--gap-report, --compare-run, and --victim-mode block-bribed-atomic require --live-run <latest|active|RUN_ID|DIR>",
+    );
     const {
       buildLiveRunGapReport,
       diffLiveRunGapReports,
       exportLiveRunRegressionFixture,
       formatLiveRunGapReport,
+      loadCatalogPoolStatusForRun,
       parseBackrunSourceFilter,
       parseStrategyKindFilter,
     } = await import("./live-run-gap-report.js");
+    const { resolveLiveRunSelection } = await import("./live-run-victim-selector.js");
     const strategyKinds = parseStrategyKindFilter(rawStrategyKind);
     const backrunSources = parseBackrunSourceFilter(rawBackrunSource);
     const filterTxHashes: string[] = [];
@@ -2277,6 +2303,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       typeof values.address === "string" && values.address.trim().length > 0
         ? [values.address.trim()]
         : undefined;
+    const resolvedRun = resolveLiveRunSelection({ spec: liveRunSpec, runsRoot: liveRunsRoot });
+    sharedLiveRunCatalogPoolStatus = loadCatalogPoolStatusForRun({ runInfo: resolvedRun });
     const report = await buildLiveRunGapReport({
       spec: liveRunSpec,
       rpcUrl,
@@ -2288,11 +2316,18 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       top: limitExplicit ? limit : 20,
       ourWallet: botvmOwner,
       botvmAddress,
+      victimMode,
+      includeFilteredDrops,
+      foldingPolicy: sharedFoldingPolicy,
+      catalogPoolStatus: sharedLiveRunCatalogPoolStatus,
+      blockCache: sharedBlockCache,
       ...(filterTxHashes.length > 0 ? { filterTxHashes } : {}),
       ...(filterAddresses ? { filterAddresses } : {}),
+      ...(shadowLogFile ? { shadowLogFile } : {}),
       ...(strategyKinds.length > 0 ? { strategyKinds } : {}),
       ...(backrunSources.length > 0 ? { backrunSources } : {}),
     });
+    unifiedGapReport = report;
     let diff = null;
     if (compareRunSpec) {
       const prevReport = await buildLiveRunGapReport({
@@ -2304,6 +2339,9 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         top: limitExplicit ? limit : 20,
         ourWallet: botvmOwner,
         botvmAddress,
+        victimMode,
+        includeFilteredDrops,
+        foldingPolicy: sharedFoldingPolicy,
         ...(strategyKinds.length > 0 ? { strategyKinds } : {}),
         ...(backrunSources.length > 0 ? { backrunSources } : {}),
       });
@@ -2317,16 +2355,28 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         txHash: singleTx,
       });
     }
-    if (emitJson) {
-      console.log(JSON.stringify({ gapReport: report, ...(diff ? { diff } : {}), ...(exportedFixture ? { exportedFixture } : {}) }, null, 2));
-    } else {
-      console.log(formatLiveRunGapReport(report, diff));
-      if (exportedFixture) {
-        console.log(`exportedRegressionFixture: ${exportedFixture}`);
+    if (gapReportRequested) {
+      if (emitJson) {
+        console.log(
+          JSON.stringify(
+            {
+              gapReport: report,
+              ...(diff ? { diff } : {}),
+              ...(exportedFixture ? { exportedFixture } : {}),
+            },
+            null,
+            2,
+          ),
+        );
+      } else {
+        console.log(formatLiveRunGapReport(report, diff));
+        if (exportedFixture) {
+          console.log(`exportedRegressionFixture: ${exportedFixture}`);
+        }
       }
-    }
-    if (noReplay) {
-      return;
+      if (noReplay) {
+        return;
+      }
     }
   }
 
@@ -2491,7 +2541,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
     };
 
     const parquetBounds = await getParquetBounds();
-    const blockCache: BlockRpcCache = new Map();
+    const blockCache: BlockRpcCache = sharedBlockCache;
     const batchRecoveryEvents: ReplayRecoverySummary[] = [];
 
     const ensureReadyPoolWindowsForBlocks = async (
@@ -3516,7 +3566,13 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       };
     };
 
-    if (shadowLogFile !== undefined || liveRunSpec !== undefined) {
+    const useDirectTargetTxPipeline =
+      unifiedGapReport !== null ||
+      singleTx !== undefined ||
+      txFile !== undefined ||
+      competitorAddr !== undefined;
+
+    if (!useDirectTargetTxPipeline && (shadowLogFile !== undefined || liveRunSpec !== undefined)) {
       let resolvedShadowPath: string | null = null;
       let liveRunLoaded: LoadedLiveRunVictims | null = null;
       let liveRunStateStreamShadowClues: readonly StateStreamShadowClue[] = [];
@@ -3752,6 +3808,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           blockCache,
           skipCausalIfNotClosedCycle: args.skipCausalIfNotClosedCycle,
           preferBlockTrace: args.preferBlockTrace,
+          foldingPolicy: sharedFoldingPolicy,
+          ...(sharedLiveRunCatalogPoolStatus ? { catalogPoolStatus: sharedLiveRunCatalogPoolStatus } : {}),
         }).then((rec) => {
           triagedByCacheKey.set(args.cacheKey, rec);
           inFlightTriageByCacheKey.delete(args.cacheKey);
@@ -4513,32 +4571,52 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
               : undefined
             : addressToBlockMode;
 
-    const txHashes = txFile
-      ? readFileSync(resolve(txFile), "utf8")
-          .split(/\r?\n/)
-          .map((line) => line.trim().toLowerCase())
-          .filter((line) => /^0x[0-9a-f]{64}$/.test(line))
-      : await fetchCompetitorTxHashes({
-          rpcUrl,
-          txHash: singleTx,
-          address: competitorAddr,
-          limit,
-          maxBlock: addressMaxBlock,
-          blockCache,
-        });
+    const txEntries: Array<{ readonly txHash: string; readonly blockNumber: number }> = [];
+    if (unifiedGapReport !== null) {
+      // Consume unified TargetTxSelector + canonical strategy outputs directly into Stage 3 (zero re-selection!).
+      const seenHashes = new Set<string>();
+      for (const opp of unifiedGapReport.opportunities) {
+        if (!opp.txHash) continue;
+        if (opp.strategyKind !== "BLOCKSCAN" && opp.strategyKind !== "BACKRUN") continue;
+        const h = opp.txHash.toLowerCase();
+        if (seenHashes.has(h)) continue;
+        seenHashes.add(h);
+        txEntries.push({ txHash: h, blockNumber: opp.blockNumber });
+      }
+      if (limitExplicit && txEntries.length > limit) {
+        txEntries.length = limit;
+      }
+    } else {
+      const txHashes = txFile
+        ? readFileSync(resolve(txFile), "utf8")
+            .split(/\r?\n/)
+            .map((line) => line.trim().toLowerCase())
+            .filter((line) => /^0x[0-9a-f]{64}$/.test(line))
+        : await fetchCompetitorTxHashes({
+            rpcUrl,
+            txHash: singleTx,
+            address: competitorAddr,
+            limit,
+            maxBlock: addressMaxBlock,
+            blockCache,
+          });
 
-    const txEntries: Array<{ readonly txHash: string; readonly blockNumber: number }> = new Array(txHashes.length);
-    let blkNext = 0;
-    await Promise.all(
-      Array.from({ length: Math.min(8, Math.max(1, txHashes.length)) }, async () => {
-        while (blkNext < txHashes.length) {
-          const i = blkNext++;
-          const txHash = txHashes[i]!;
-          const blockNumber = await fetchTxBlockNumber(rpcUrl, txHash, blockCache);
-          txEntries[i] = { txHash, blockNumber };
-        }
-      }),
-    );
+      const resolvedEntries: Array<{ readonly txHash: string; readonly blockNumber: number }> = new Array(
+        txHashes.length,
+      );
+      let blkNext = 0;
+      await Promise.all(
+        Array.from({ length: Math.min(8, Math.max(1, txHashes.length)) }, async () => {
+          while (blkNext < txHashes.length) {
+            const i = blkNext++;
+            const txHash = txHashes[i]!;
+            const blockNumber = await fetchTxBlockNumber(rpcUrl, txHash, blockCache);
+            resolvedEntries[i] = { txHash, blockNumber };
+          }
+        }),
+      );
+      txEntries.push(...resolvedEntries);
+    }
     txEntries.sort((a, b) => b.blockNumber - a.blockNumber);
 
     const minTxBlock = txEntries.length > 0 ? txEntries[txEntries.length - 1]!.blockNumber : null;
@@ -4590,6 +4668,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
             continuationDir: resolveContinuationDirForPkg(resolvedReady.pkg),
             blockCache,
             preferBlockTrace: (txCountByBlock.get(txEntries[i]!.blockNumber) ?? 0) >= 2,
+            foldingPolicy: sharedFoldingPolicy,
+            ...(sharedLiveRunCatalogPoolStatus ? { catalogPoolStatus: sharedLiveRunCatalogPoolStatus } : {}),
           });
         }
       }),

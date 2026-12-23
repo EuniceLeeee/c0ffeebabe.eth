@@ -926,7 +926,7 @@ test("Step 3: Single-Pipeline Unified Gap Report + 32MiB journal-union pricedAdd
       tx: { hash: wH(blkNum - 200), from: sender, to: botTo, input: "0xabcdef01", value: "0x0" },
       receipt: {
         transactionHash: wH(blkNum - 200),
-        transactionIndex: blkNum === 205 ? "0x1" : "0x0",
+        transactionIndex: blkNum === 205 || blkNum === 202 ? "0x1" : "0x0",
         blockNumber: `0x${blkNum.toString(16)}`,
         from: sender,
         to: botTo,
@@ -958,6 +958,16 @@ test("Step 3: Single-Pipeline Unified Gap Report + 32MiB journal-union pricedAdd
     });
 
     const makeRpc = (ourWin205: boolean): GapReportRpcCall => async (method, params) => {
+      if (method === "eth_simulateV1") {
+        // Parent block = blockNumber - 1; blocks 202 (PropAMM feeder backrun) & 205 (MEV-Blocker victim backrun)
+        // revert when simulated alone at top-of-block, proving true canonical BACKRUN under Replay-Gross-10%.
+        const req = params[0] as { blockStateCalls?: Array<{ blockOverrides?: { number?: string } }> };
+        const simBlk = Number(BigInt(String(req?.blockStateCalls?.[0]?.blockOverrides?.number ?? "0x0")));
+        if (simBlk === 202 || simBlk === 205) {
+          return [{ calls: [{ status: "0x0", logs: [] }] }];
+        }
+        return [{ calls: [{ status: "0x1", logs: [] }] }];
+      }
       const blkNum = Number(BigInt(String(params[0])));
       const secondPool =
         blkNum === 203 ? poolQuaran : blkNum === 204 ? poolUncovered : poolPropActive;
@@ -965,7 +975,7 @@ test("Step 3: Single-Pipeline Unified Gap Report + 32MiB journal-union pricedAdd
         ourWin205 && blkNum === 205 ? ourWallet : `0x20${String(blkNum).padStart(38, "0")}`;
       const bribe = BigInt(blkNum - 199) * 1_000_000_000_000_000n;
       const arb = makeClosedLoopTx(blkNum, secondPool, sender, bribe);
-      const victimTx =
+      const precedingTx =
         blkNum === 205
           ? {
               tx: { hash: vH(5), from: "0x1000000000000000000000000000000000000005", to: poolActive, input: "0x128acb08", value: "0x0" },
@@ -982,21 +992,37 @@ test("Step 3: Single-Pipeline Unified Gap Report + 32MiB journal-union pricedAdd
               },
               trace: { txHash: vH(5), result: { type: "CALL", to: poolActive, input: "0x128acb08" } },
             }
-          : null;
+          : blkNum === 202
+            ? {
+                tx: { hash: vH(2), from: "0x1000000000000000000000000000000000000002", to: poolPropActive, input: "0xfeed0001", value: "0x0" },
+                receipt: {
+                  transactionHash: vH(2),
+                  transactionIndex: "0x0",
+                  blockNumber: `0x${blkNum.toString(16)}`,
+                  from: "0x1000000000000000000000000000000000000002",
+                  to: poolPropActive,
+                  status: "0x1",
+                  gasUsed: "0x20000",
+                  effectiveGasPrice: "0x1dcd6500",
+                  logs: [],
+                },
+                trace: { txHash: vH(2), result: { type: "CALL", to: poolPropActive, input: "0xfeed0001" } },
+              }
+            : null;
 
       if (method === "eth_getBlockByNumber") {
         return {
           number: `0x${blkNum.toString(16)}`,
           miner: titanMiner,
           baseFeePerGas: "0x1dcd6500",
-          transactions: victimTx ? [victimTx.tx, arb.tx] : [arb.tx],
+          transactions: precedingTx ? [precedingTx.tx, arb.tx] : [arb.tx],
         };
       }
       if (method === "eth_getBlockReceipts") {
-        return victimTx ? [victimTx.receipt, arb.receipt] : [arb.receipt];
+        return precedingTx ? [precedingTx.receipt, arb.receipt] : [arb.receipt];
       }
       if (method === "debug_traceBlockByNumber") {
-        return victimTx ? [victimTx.trace, arb.trace] : [arb.trace];
+        return precedingTx ? [precedingTx.trace, arb.trace] : [arb.trace];
       }
       throw new Error(`unexpected RPC ${method}`);
     };
@@ -1026,8 +1052,15 @@ test("Step 3: Single-Pipeline Unified Gap Report + 32MiB journal-union pricedAdd
     assert.equal(prevReport.byGapVerdict.LOSS_ENTRY_NOT_RECEIVED.count, 2, "blk 200 blind_window + blk 201 stream_not_pushed");
     assert.equal(prevReport.byGapVerdict.LOSS_ENTRY_NOT_RECEIVED.subTagCounts?.blind_window, 1);
     assert.equal(prevReport.byGapVerdict.LOSS_ENTRY_NOT_RECEIVED.subTagCounts?.stream_not_pushed, 1);
-    // CRITICAL #27 & #29 verification:
-    //  - blk 202 (omitted from 32 MiB frames cap, pushed in orderflow-journal) is BACKRUN + ["state-stream"] (NOT private-unseen, NOT stream_not_pushed!)
+    // CRITICAL #27 & #29 + zero-conflict canonical strategy verification:
+    //  - blk 200 is txIndex=0 (profitable at top-of-block) AND poolPropActive was pushed in state-stream-frames.jsonl:
+    //    canonical strategyKind MUST remain BLOCKSCAN (State-Stream logs NEVER flip BLOCKSCAN -> BACKRUN!).
+    const blk200Opp = prevReport.opportunities.find((o) => o.blockNumber === 200);
+    assert(blk200Opp);
+    assert.equal(blk200Opp.strategyKind, "BLOCKSCAN", "block-top profitable tx MUST stay BLOCKSCAN even with State-Stream push");
+    assert.deepEqual(blk200Opp.backrunTriggerSources, []);
+    assert.equal(blk200Opp.streamPushedForPool, true);
+    //  - blk 202 (same-block PropAMM feeder backrun, omitted from 32 MiB frames cap, pushed in orderflow-journal) is BACKRUN + ["state-stream"]!
     const blk202Opp = prevReport.opportunities.find((o) => o.blockNumber === 202);
     assert(blk202Opp);
     assert.equal(blk202Opp.strategyKind, "BACKRUN");
@@ -1449,4 +1482,201 @@ test("Double-blind 7b71de09 regressions: CoW/passive-user/zero-gross-cb excluded
     false,
     "one-sided passive external user outflow MUST be excluded",
   );
+
+  // 4. 1-way LP withdrawal / Burn (e.g. 26685404#37: +ETH & +ERC20 with 0 bidirectional swap pools) => FALSE
+  const lpWithdrawLogs = [
+    { address: poolA, topics: ["0x0c396cd989a39f4459b5fa1aed6a9a8dcdbc45908acfd67e028cd568da98982c"], data: "0x" },
+    { address: poolB, topics: ["0x70935338e69775456a85ddef226c395fb668b63fa0115f5f00610b708afe119d"], data: "0x" },
+    { address: WETH, topics: [TRANSFER_TOPIC, pad32(poolA), pad32(botFrom)], data: amt32(13n * 10n ** 18n) },
+    { address: USDC, topics: [TRANSFER_TOPIC, pad32(poolA), pad32(botFrom)], data: amt32(5_000_000_000n) },
+  ];
+  assert.equal(
+    isStrictClosedLoopAtomicFromReceiptAndTrace({
+      txFrom: botFrom,
+      txTo: botTo,
+      txIndex: 1,
+      status: "0x1",
+      receiptLogs: lpWithdrawLogs,
+      callTrace: { type: "CALL", from: botFrom, to: botTo, calls: [{ type: "CALL", from: botTo, to: poolA }] },
+      blockMiner: miner,
+      priorBlockReceipts: [],
+    }),
+    false,
+    "one-way LP withdrawal without bidirectional swap venues MUST be excluded",
+  );
+
+  // 5. Sub-contract coinbase bribe on closed-loop multi-pool arb (e.g. 26685446#86) => TRUE
+  const helper = "0x6666666666666666666666666666666666666666";
+  const subContractBribeLogs = [
+    { address: poolA, topics: [SWAP_TOPIC], data: "0x" },
+    { address: WETH, topics: [TRANSFER_TOPIC, pad32(helper), pad32(poolA)], data: amt32(10n * 10n ** 18n) },
+    { address: USDC, topics: [TRANSFER_TOPIC, pad32(poolA), pad32(helper)], data: amt32(30_000_000_000n) },
+    { address: USDC, topics: [TRANSFER_TOPIC, pad32(helper), pad32(poolB)], data: amt32(30_000_000_000n) },
+    { address: WETH, topics: [TRANSFER_TOPIC, pad32(poolB), pad32(helper)], data: amt32(10n * 10n ** 18n) },
+  ];
+  assert.equal(
+    isStrictClosedLoopAtomicFromReceiptAndTrace({
+      txFrom: botFrom,
+      txTo: botTo,
+      txIndex: 1,
+      status: "0x1",
+      receiptLogs: subContractBribeLogs,
+      callTrace: {
+        type: "CALL",
+        from: botFrom,
+        to: botTo,
+        calls: [
+          {
+            type: "CALL",
+            from: botTo,
+            to: helper,
+            calls: [
+              { type: "CALL", from: helper, to: poolA },
+              { type: "CALL", from: helper, to: poolB },
+              { type: "CALL", from: helper, to: miner, value: "0x718193d4e0e" },
+            ],
+          },
+        ],
+      },
+      blockMiner: miner,
+      priorBlockReceipts: [],
+    }),
+    true,
+    "closed-loop multi-pool arb paying coinbase bribe via child helper contract MUST be admitted",
+  );
+});
+
+test("Audit Regression: Zero-conflict BLOCKSCAN classification with State-Stream push, sibling stream dedup, victimMode filtering, and standalone MEV-Blocker FlightRecorder", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mev-audit-unify-"));
+  try {
+    const runNoPush = join(root, "runs", "run-no-push");
+    const runWithPush = join(root, "runs", "run-with-push");
+    mkdirSync(runNoPush, { recursive: true });
+    mkdirSync(runWithPush, { recursive: true });
+
+    const WETH = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+    const USDC = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+    const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+    const SWAP_TOPIC = "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67";
+    const pad32 = (addr: string) => `0x${addr.toLowerCase().replace(/^0x/, "").padStart(64, "0")}`;
+    const amt32 = (v: bigint) => `0x${v.toString(16).padStart(64, "0")}`;
+
+    const titanMiner = "0x4838b106fce9647bdf1e7877bf73ce8b0bad5f97";
+    const ourWallet = "0x7777777777777777777777777777777777777777";
+    const botFrom = "0x2000000000000000000000000000000000000001";
+    const botTo = "0x8888888888888888888888888888888888888888";
+    const poolA = "0x11b815efb8f581194ae79006d24e0d814b7697f6";
+    const poolB = "0x5555555555555555555555555555555555555555";
+    const arbHash = "0x" + "cc".repeat(32);
+    const dummyPreHash = "0x" + "dd".repeat(32);
+    const bribe = 2_000_000_000_000_000n;
+
+    const writeArtifacts = (dir: string, withStreamPush: boolean) => {
+      writeFileSync(join(dir, "permit.json"), JSON.stringify({ status: "stopped", mode: "backrun", wallet: ourWallet, firstTargetBlock: 300, lastTargetBlock: 300 }));
+      writeFileSync(join(dir, "window.json"), JSON.stringify({ activated: true, from: 300, to: 300 }));
+      writeFileSync(join(dir, "sql-live-input.json"), JSON.stringify([{ target: poolA, selector: "0x128acb08" }, { target: poolB, selector: "0x9908fc8b" }]));
+      // Two sibling state-stream submissions (`titan-eu` and `bombora`) targeting block 300 on the SAME pools!
+      writeFileSync(
+        join(dir, "state-stream-shadow.jsonl"),
+        [
+          JSON.stringify({ signalId: "ss-titan-300", streamName: "titan-eu", targetBlock: 300, coinbaseBidWei: "500000000000000", expectedGrossProfitWei: "800000000000000", gasUsed: "200000", edgeIds: [`sql:0x9908fc8b:${poolB}`] }),
+          JSON.stringify({ signalId: "ss-bombora-300", streamName: "bombora", targetBlock: 300, coinbaseBidWei: "700000000000000", expectedGrossProfitWei: "900000000000000", gasUsed: "200000", edgeIds: [`sql:0x9908fc8b:${poolB}`] }),
+        ].join("\n") + "\n",
+      );
+      if (withStreamPush) {
+        writeFileSync(
+          join(dir, "state-stream-frames.jsonl"),
+          JSON.stringify({ parentBlock: 299, frame: { targetBlock: 300, pricedAddresses: [poolB] } }) + "\n",
+        );
+      }
+    };
+    writeArtifacts(runNoPush, false);
+    writeArtifacts(runWithPush, true);
+
+    const arbLogs = [
+      { address: poolA, topics: [SWAP_TOPIC], data: "0x" },
+      { address: WETH, topics: [TRANSFER_TOPIC, pad32(botTo), pad32(poolA)], data: amt32(10n * 10n ** 18n) },
+      { address: USDC, topics: [TRANSFER_TOPIC, pad32(poolA), pad32(botTo)], data: amt32(30_000_000_000n) },
+      { address: USDC, topics: [TRANSFER_TOPIC, pad32(botTo), pad32(poolB)], data: amt32(30_000_000_000n) },
+      { address: WETH, topics: [TRANSFER_TOPIC, pad32(poolB), pad32(botTo)], data: amt32(10n * 10n ** 18n + bribe * 2n) },
+    ];
+    const mockRpc: GapReportRpcCall = async (method, params) => {
+      if (method === "eth_simulateV1") {
+        // Identical gross profit at block top (0% gain) -> canonical BLOCKSCAN!
+        return [{ calls: [{ status: "0x1", logs: arbLogs }] }];
+      }
+      if (method === "eth_getBlockByNumber") {
+        return {
+          number: "0x12c",
+          miner: titanMiner,
+          baseFeePerGas: "0x1dcd6500",
+          transactions: [
+            { hash: dummyPreHash, from: "0x1000000000000000000000000000000000000099", to: poolB, input: "0x12345678", value: "0x0" },
+            { hash: arbHash, from: botFrom, to: botTo, input: "0xabcdef01", value: "0x0" },
+          ],
+        };
+      }
+      if (method === "eth_getBlockReceipts") {
+        return [
+          { transactionHash: dummyPreHash, transactionIndex: "0x0", blockNumber: "0x12c", from: "0x1000000000000000000000000000000000000099", to: poolB, status: "0x1", gasUsed: "0x20000", effectiveGasPrice: "0x1dcd6500", logs: [] },
+          { transactionHash: arbHash, transactionIndex: "0x1", blockNumber: "0x12c", from: botFrom, to: botTo, status: "0x1", gasUsed: "0x40000", effectiveGasPrice: "0x1dcd6500", logs: arbLogs },
+        ];
+      }
+      if (method === "debug_traceBlockByNumber") {
+        return [
+          { txHash: dummyPreHash, result: { type: "CALL", to: poolB, input: "0x12345678" } },
+          {
+            txHash: arbHash,
+            result: {
+              type: "CALL",
+              from: botFrom,
+              to: botTo,
+              calls: [
+                { type: "CALL", from: botTo, to: poolA, input: "0x128acb080000" },
+                { type: "CALL", from: botTo, to: poolB, input: "0x9908fc8b0000" },
+                { type: "CALL", from: botTo, to: titanMiner, value: `0x${bribe.toString(16)}` },
+              ],
+            },
+          },
+        ];
+      }
+      throw new Error(`unexpected RPC ${method}`);
+    };
+
+    const prodPolicy = await loadProductionFamilyCallFoldingPolicy();
+    const rNoPush = await buildLiveRunGapReport({ spec: runNoPush, rpcCall: mockRpc, foldingPolicy: prodPolicy });
+    const rWithPush = await buildLiveRunGapReport({ spec: runWithPush, rpcCall: mockRpc, foldingPolicy: prodPolicy });
+
+    // 1. Exact auditor counterexample: adding a State-Stream push MUST NOT flip BLOCKSCAN -> BACKRUN!
+    assert.equal(rNoPush.opportunities.length, 1, "sibling streams must merge into 1 unique txHash row");
+    assert.equal(rWithPush.opportunities.length, 1, "sibling streams must merge into 1 unique txHash row");
+    assert.equal(rNoPush.opportunities[0]!.strategyKind, "BLOCKSCAN");
+    assert.equal(rWithPush.opportunities[0]!.strategyKind, "BLOCKSCAN");
+    assert.deepEqual(rWithPush.opportunities[0]!.backrunTriggerSources, []);
+    assert.equal(rWithPush.opportunities[0]!.streamPushedForPool, true);
+
+    // 2. Sibling stream deduplication: builder payment counted ONCE, primary bid = max(500u, 700u) = 700u!
+    assert.equal(rWithPush.summary.totalPaymentWei, bribe.toString(), "builder payment MUST NOT be double-counted");
+    assert.equal(rWithPush.opportunities[0]!.ourBidWei, "700000000000000");
+
+    // 3. victimMode="bundled" respects submission scope cleanly
+    const rBundled = await buildLiveRunGapReport({
+      spec: runWithPush,
+      rpcCall: mockRpc,
+      foldingPolicy: prodPolicy,
+      victimMode: "bundled",
+    });
+    assert.equal(rBundled.opportunities.length, 1);
+
+    // 4. Standalone MEV-Blocker trigger wires recordVictimEvaluation + S9_SIGN_WIRE + recordDroppedStage
+    const mevTriggerSrc = readFileSync(
+      new URL("../runtime/mev-blocker-backrun-trigger.ts", import.meta.url),
+      "utf8",
+    );
+    assert.match(mevTriggerSrc, /recordVictimEvaluation\(/);
+    assert.match(mevTriggerSrc, /recordDroppedStage\(/);
+    assert.match(mevTriggerSrc, /STAGE_ID\.S9_SIGN_WIRE/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

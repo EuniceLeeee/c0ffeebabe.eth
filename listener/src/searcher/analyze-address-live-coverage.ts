@@ -2084,10 +2084,3 @@ async function main() {
     console.error(`Wrote JSON report to ${outPath}`);
   }
 }
-
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  main().catch((err) => {
-    console.error(err);
-    process.exit(1);
-  });
-}

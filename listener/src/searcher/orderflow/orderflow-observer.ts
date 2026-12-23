@@ -24,7 +24,8 @@ export interface UnifiedOrderflowObserver {
 
 export interface CreateOrderflowObserverOptions {
   readonly orderflowJournal?: Pick<ObservedOrderflowJournal, "recordTxEvent">;
-  readonly flightRecorder?: Pick<VictimFlightRecorder, "recordAdmissionDrop" | "recordPreEvalDrop">;
+  readonly flightRecorder?: Pick<VictimFlightRecorder, "recordAdmissionDrop" | "recordPreEvalDrop"> &
+    Partial<Pick<VictimFlightRecorder, "recordAdmitted">>;
   readonly getCurrentHeadBlock: () => number;
 }
 
@@ -33,8 +34,8 @@ export interface CreateOrderflowObserverOptions {
  * (`PublicMempoolWsCollector`, `MevBlockerWsCollector`, `ServoWsCollector`, `MevShareSseCollector`).
  *
  * Strictly Live writer only (zero offline analysis):
- *  - Appends admitted & filtered-drop events to `ObservedOrderflowJournal` when head > 0;
- *  - Emits zero-payload S0/S1/S2 drops into `VictimFlightRecorder` (fixed primitives only).
+ *  - Appends admitted, filtered-drop, and valid-head `queue_full` events to `ObservedOrderflowJournal`;
+ *  - Emits zero-payload S0/S1/S2 admission & drop facts into `VictimFlightRecorder` (fixed primitives only).
  */
 export function createOrderflowObserver(
   opts: CreateOrderflowObserverOptions,
@@ -54,7 +55,8 @@ export function createOrderflowObserver(
     if (headBlock > 0) {
       opts.orderflowJournal?.recordTxEvent(headBlock, ev);
     }
-    if (ev.kind === "tx_filtered_drop" && opts.flightRecorder) {
+    if (!opts.flightRecorder) return;
+    if (ev.kind === "tx_filtered_drop") {
       opts.flightRecorder.recordAdmissionDrop({
         txHash: ev.txHash,
         source: ev.source,
@@ -62,12 +64,36 @@ export function createOrderflowObserver(
         reason: ev.dropReason ?? "unmatched_address",
         receivedAtMs: ev.seenAtMs ?? Date.now(),
       });
+    } else if (ev.kind === "tx_admitted") {
+      opts.flightRecorder.recordAdmitted?.({
+        txHash: ev.txHash,
+        source: ev.source,
+        targetBlock: headBlock > 0 ? headBlock + 1 : 0,
+        receivedAtMs: ev.seenAtMs ?? Date.now(),
+      });
     }
   };
 
   const recordPreQueueDrop = (input: OrderflowPreQueueDropInput): void => {
-    if (!opts.flightRecorder) return;
     const headBlock = resolveEffectiveHead();
+    if (
+      input.reason === "queue_full" &&
+      headBlock > 0 &&
+      opts.orderflowJournal &&
+      (input.source === "mev-blocker" ||
+        input.source === "public-mempool" ||
+        input.source === "servo" ||
+        input.source === "mev-share")
+    ) {
+      opts.orderflowJournal.recordTxEvent(headBlock, {
+        kind: "tx_filtered_drop",
+        source: input.source,
+        txHash: input.txHash,
+        seenAtMs: input.receivedAtMs,
+        dropReason: "queue_dropped",
+      });
+    }
+    if (!opts.flightRecorder) return;
     const targetBlock =
       input.targetBlock !== undefined ? input.targetBlock : headBlock > 0 ? headBlock + 1 : 0;
     opts.flightRecorder.recordPreEvalDrop({
