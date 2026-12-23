@@ -51,7 +51,18 @@ interface ParsedFlowLeg {
 }
 
 function fastHexBytes(hex: string): Uint8Array {
-  if (HEX_RE.test(hex)) return Buffer.from(hex.slice(2), "hex");
+  if (
+    typeof hex === "string" &&
+    hex.length >= 2 &&
+    (hex.length & 1) === 0 &&
+    hex.charCodeAt(0) === 48 &&
+    hex.charCodeAt(1) === 120
+  ) {
+    if (hex.length === 2) return new Uint8Array(0);
+    const body = hex.slice(2);
+    const buf = Buffer.from(body, "hex");
+    if (buf.length * 2 === body.length) return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
   return getBytes(hex);
 }
 
@@ -1307,15 +1318,21 @@ function scriptContainsV4DynamicOps(buf: Uint8Array, depth = 0): boolean {
 /**
  * Returns true if `scriptOrCalldata` is a BotVM v4 compact dynamic script (uses `0x13`, `0x14`, or `0x15`).
  */
+const V4_COMPACT_SCRIPT_CACHE_MAX = 2048;
+const v4CompactScriptCache = new Map<string, boolean>();
+
 export function isBotVmV4CompactDynamicScript(scriptOrCalldata: Uint8Array | string | undefined): boolean {
   if (scriptOrCalldata === undefined) return false;
+  if (typeof scriptOrCalldata === "string") {
+    const cached = v4CompactScriptCache.get(scriptOrCalldata);
+    if (cached !== undefined) return cached;
+  }
+  let result = false;
   try {
     let bytes: Uint8Array;
     if (typeof scriptOrCalldata === "string") {
-      if (
-        scriptOrCalldata.startsWith("0x09c5eabe") ||
-        scriptOrCalldata.slice(0, 10).toLowerCase() === "0x061cf194"
-      ) {
+      const sel = scriptOrCalldata.length >= 10 ? scriptOrCalldata.slice(0, 10).toLowerCase() : "";
+      if (sel === "0x09c5eabe" || sel === "0x061cf194") {
         bytes = decodeBotVmExecuteScript(scriptOrCalldata);
       } else {
         bytes = fastHexBytes(scriptOrCalldata);
@@ -1323,10 +1340,18 @@ export function isBotVmV4CompactDynamicScript(scriptOrCalldata: Uint8Array | str
     } else {
       bytes = scriptOrCalldata;
     }
-    return scriptContainsV4DynamicOps(bytes, 0);
+    result = scriptContainsV4DynamicOps(bytes, 0);
   } catch {
-    return false;
+    result = false;
   }
+  if (typeof scriptOrCalldata === "string") {
+    if (v4CompactScriptCache.size >= V4_COMPACT_SCRIPT_CACHE_MAX) {
+      const oldest = v4CompactScriptCache.keys().next();
+      if (!oldest.done) v4CompactScriptCache.delete(oldest.value);
+    }
+    v4CompactScriptCache.set(scriptOrCalldata, result);
+  }
+  return result;
 }
 
 /**

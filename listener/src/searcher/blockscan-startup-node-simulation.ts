@@ -175,7 +175,48 @@ export function createStartupNodeSimulation(input: {
       else loopbackSimInFlight--;
     }
   }
-  async function dispatch<T>(signal: AbortSignal, method: "header" | "simulate", operation: () => Promise<T>): Promise<T> {
+  // When direct in-process Read-Only Reth MDBX pricing is available, coalesce up to 128 items
+  // per N-API call and cap concurrent bulk MDBX envelopes at 2 (instead of 12x 16-item HTTP
+  // slots) so 6-core Rust MDBX saturates cleanly with ~8x fewer N-API round-trips.
+  const mdbxBulkItems = boundedEnvInt(process.env.SEARCHER_MDBX_STARTUP_BULK_ITEMS, 128, 16, 256);
+  const mdbxBulkConcurrency = boundedEnvInt(process.env.SEARCHER_MDBX_STARTUP_BULK_CONCURRENCY, 2, 1, 4);
+  const mdbxBulkCoalesceMs = boundedEnvInt(process.env.SEARCHER_MDBX_STARTUP_BULK_COALESCE_MS, 5, 1, 50);
+  let mdbxBulkSimInFlight = 0;
+  const mdbxBulkSimWaiters: Array<() => void> = [];
+  async function withMdbxBulkSimSlot<T>(signal: AbortSignal, fn: () => Promise<T>): Promise<T> {
+    signal.throwIfAborted();
+    if (mdbxBulkSimInFlight >= mdbxBulkConcurrency) {
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          const idx = mdbxBulkSimWaiters.indexOf(wake);
+          if (idx >= 0) mdbxBulkSimWaiters.splice(idx, 1);
+          reject(signal.reason);
+        };
+        const wake = () => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        mdbxBulkSimWaiters.push(wake);
+      });
+    } else {
+      mdbxBulkSimInFlight++;
+    }
+    try {
+      signal.throwIfAborted();
+      return await fn();
+    } finally {
+      const next = mdbxBulkSimWaiters.shift();
+      if (next) next();
+      else mdbxBulkSimInFlight--;
+    }
+  }
+  async function dispatch<T>(
+    signal: AbortSignal,
+    method: "header" | "simulate",
+    operation: () => Promise<T>,
+    useMdbxBulkSlot = false,
+  ): Promise<T> {
     const retry: RethTransportRetryState = {};
     for (;;) {
       let load: RethTransportLoad | undefined, attempt: RethTransportAttempt | undefined;
@@ -185,9 +226,11 @@ export function createStartupNodeSimulation(input: {
             load = lease.load; attempt = load?.limits(1, 1, [retry]);
             await pace(signal, method); return operation();
           });
-        return method === "simulate" && loopbackSimConcurrency > 0
-          ? await withLoopbackSimSlot(signal, runAttempt)
-          : await runAttempt();
+        return method === "simulate" && useMdbxBulkSlot
+          ? await withMdbxBulkSimSlot(signal, runAttempt)
+          : method === "simulate" && loopbackSimConcurrency > 0
+            ? await withLoopbackSimSlot(signal, runAttempt)
+            : await runAttempt();
       } catch (error) {
         signal.throwIfAborted();
         if (!load || !attempt || !load.retry(error, [retry], attempt)) throw error;
@@ -213,6 +256,7 @@ export function createStartupNodeSimulation(input: {
     readonly observed: Awaited<ReturnType<typeof readBlockScanObservedHeader>>;
     readonly items: PendingBatchItem[];
     scheduled: boolean;
+    timer?: ReturnType<typeof setTimeout>;
   };
   const coalescedByKey = new Map<string, CoalescedGroup>();
   const bulkBatchMode = process.env.SEARCHER_STARTUP_BATCH_BULK_MODE === "1";
@@ -281,6 +325,7 @@ export function createStartupNodeSimulation(input: {
     items: readonly PendingBatchItem[],
     itemsPerCallOverride?: number,
     lane = "default",
+    useMdbxBulkSlot = false,
   ): Promise<void> => {
     const live = items.filter((it) => !it.settled && !it.signal.aborted);
     if (live.length === 0) return;
@@ -288,24 +333,29 @@ export function createStartupNodeSimulation(input: {
       const single = live[0]!;
       let simMs = 0;
       try {
-        const res = await dispatch(single.signal, "simulate", async () => {
-          const t0 = performance.now();
-          try {
-            return await simulator.simulateStartupPrefix(
-              {
-                source,
-                header: observed,
-                amount: single.invocation.amount,
-                legs: single.invocation.legs,
-                maxInputPathHops: single.invocation.maxInputPathHops,
-                ...(single.invocation.preparatorySeedLeg === true ? { preparatorySeedLeg: true } : {}),
-              },
-              { signal: single.signal, deadlineAtMs: single.deadlineAtMs },
-            );
-          } finally {
-            simMs += performance.now() - t0;
-          }
-        });
+        const res = await dispatch(
+          single.signal,
+          "simulate",
+          async () => {
+            const t0 = performance.now();
+            try {
+              return await simulator.simulateStartupPrefix(
+                {
+                  source,
+                  header: observed,
+                  amount: single.invocation.amount,
+                  legs: single.invocation.legs,
+                  maxInputPathHops: single.invocation.maxInputPathHops,
+                  ...(single.invocation.preparatorySeedLeg === true ? { preparatorySeedLeg: true } : {}),
+                },
+                { signal: single.signal, deadlineAtMs: single.deadlineAtMs },
+              );
+            } finally {
+              simMs += performance.now() - t0;
+            }
+          },
+          useMdbxBulkSlot,
+        );
         single.settled = true;
         single.resolve({
           ...res,
@@ -351,19 +401,24 @@ export function createStartupNodeSimulation(input: {
         maxInputPathHops: it.invocation.maxInputPathHops,
         ...(it.invocation.preparatorySeedLeg === true ? { preparatorySeedLeg: true } : {}),
       }));
-      const batchResults = await dispatch(envController.signal, "simulate", async () => {
-        const t0 = performance.now();
-        try {
-          return await simulator.simulateStartupPrefixBatch(
-            inputs,
-            { source, header: observed },
-            { signal: envController.signal, deadlineAtMs: maxDeadline },
-            itemsPerCallOverride,
-          );
-        } finally {
-          simMs += performance.now() - t0;
-        }
-      });
+      const batchResults = await dispatch(
+        envController.signal,
+        "simulate",
+        async () => {
+          const t0 = performance.now();
+          try {
+            return await simulator.simulateStartupPrefixBatch(
+              inputs,
+              { source, header: observed },
+              { signal: envController.signal, deadlineAtMs: maxDeadline },
+              itemsPerCallOverride,
+            );
+          } finally {
+            simMs += performance.now() - t0;
+          }
+        },
+        useMdbxBulkSlot,
+      );
       const finishedAt = performance.now();
       for (let i = 0; i < live.length; i++) {
         const item = live[i]!;
@@ -410,9 +465,10 @@ export function createStartupNodeSimulation(input: {
         itemsPerCallOverride === undefined
           ? undefined
           : Math.max(2, Math.min(itemsPerCallOverride, mid));
+      const nextMdbxBulkSlot = useMdbxBulkSlot && simulator.isMdbxDirectPricingAvailable();
       await Promise.all([
-        runEnvelope(source, observed, remaining.slice(0, mid), nextPerCall, lane),
-        runEnvelope(source, observed, remaining.slice(mid), nextPerCall, lane),
+        runEnvelope(source, observed, remaining.slice(0, mid), nextPerCall, lane, nextMdbxBulkSlot),
+        runEnvelope(source, observed, remaining.slice(mid), nextPerCall, lane, nextMdbxBulkSlot),
       ]);
       return;
     }
@@ -455,55 +511,73 @@ export function createStartupNodeSimulation(input: {
       const flushGroup = () => {
         if (coalescedByKey.get(groupKey) !== group) return;
         coalescedByKey.delete(groupKey);
-        const all = group!.items;
-        const gasCalls = Math.max(1, Math.min(3, Number(group!.observed.gasLimit / 16_777_216n)));
-        const isHotBatch =
-          !bulkBatchMode &&
-          !eachBlock &&
-          all.some((it) => it.invocation.steadyState === true) &&
-          all.length <= hotMaxItems;
-        let callsPerSim = eachBlock
-          ? Math.min(gasCalls, eachBlockCallsPerSim)
-          : isHotBatch
-            ? Math.min(gasCalls, hotCallsPerSim)
-            : Math.min(gasCalls, coldCallsPerSim);
-        let perCall = eachBlock
-          ? (loopbackTuningEnabled ? Math.max(eachBlockItemsPerCall, loopbackEachBlockItemsPerCall) : eachBlockItemsPerCall)
-          : isHotBatch
-            ? (loopbackTuningEnabled ? Math.max(hotItemsPerCall, loopbackHotItemsPerCall) : hotItemsPerCall)
-            : coldItemsPerCall;
-        if (loopbackTuningEnabled && isHotBatch) {
-          // On local loopback Reth, packing 20 items/call (and 2 calls/sim above 12 parallel
-          // envelopes) avoids 5-10x redundant 48 KiB BotVM stateOverride parsing and CacheDB
-          // cold loads while keeping parallelism matched to local CPU cores.
-          if (all.length > perCall * callsPerSim * loopbackHotTargetEnvelopes) {
-            callsPerSim = Math.min(gasCalls, Math.max(callsPerSim, 2));
-            perCall = Math.min(
-              30,
-              Math.max(perCall, Math.ceil(all.length / (callsPerSim * loopbackHotTargetEnvelopes))),
-            );
-          }
-        } else if (isHotBatch && all.length > perCall * callsPerSim * hotTargetEnvelopes) {
-          // On large steady-state blocks against remote Alchemy, first scale items/call smoothly up
-          // to min(hotMaxItemsPerCall, 10) while keeping callsPerSim = 1 so every eth_simulateV1
-          // runs on its own parallel worker without 2-call serialization; only bump callsPerSim to
-          // 2 when even 10 items/call would exceed hotTargetEnvelopes (88 -> >880 items).
-          const singleCallCap = Math.min(hotMaxItemsPerCall, 10);
-          if (callsPerSim === 1 && singleCallCap > perCall) {
-            perCall = Math.min(
-              singleCallCap,
-              Math.ceil(all.length / hotTargetEnvelopes),
-            );
-          }
-          if (all.length > perCall * callsPerSim * hotTargetEnvelopes) {
-            callsPerSim = Math.min(gasCalls, Math.max(callsPerSim, 2));
-            perCall = Math.min(
-              hotMaxItemsPerCall,
-              Math.max(hotItemsPerCall, Math.ceil(all.length / (callsPerSim * hotTargetEnvelopes))),
-            );
-          }
+        if (group!.timer !== undefined) {
+          clearTimeout(group!.timer);
+          group!.timer = undefined;
         }
-        const envCap = Math.min(MAX_ENVELOPE_ITEMS, callsPerSim * perCall);
+        const all = group!.items;
+        const mdbxDirectBulk =
+          input.beforeRpc === undefined &&
+          !eachBlock &&
+          simulator.isMdbxDirectPricingAvailable();
+        let perCall: number;
+        let envCap: number;
+        let isHotBatch = false;
+        if (mdbxDirectBulk) {
+          // Direct MDBX pricing evaluates the entire coalesced envelope in one parallel Rust N-API
+          // call; `perCall` only governs safe HTTP fallback chunking if MDBX falls back on stale_tip.
+          perCall = coldItemsPerCall;
+          envCap = mdbxBulkItems;
+        } else {
+          const gasCalls = Math.max(1, Math.min(3, Number(group!.observed.gasLimit / 16_777_216n)));
+          isHotBatch =
+            !bulkBatchMode &&
+            !eachBlock &&
+            all.some((it) => it.invocation.steadyState === true) &&
+            all.length <= hotMaxItems;
+          let callsPerSim = eachBlock
+            ? Math.min(gasCalls, eachBlockCallsPerSim)
+            : isHotBatch
+              ? Math.min(gasCalls, hotCallsPerSim)
+              : Math.min(gasCalls, coldCallsPerSim);
+          perCall = eachBlock
+            ? (loopbackTuningEnabled ? Math.max(eachBlockItemsPerCall, loopbackEachBlockItemsPerCall) : eachBlockItemsPerCall)
+            : isHotBatch
+              ? (loopbackTuningEnabled ? Math.max(hotItemsPerCall, loopbackHotItemsPerCall) : hotItemsPerCall)
+              : coldItemsPerCall;
+          if (loopbackTuningEnabled && isHotBatch) {
+            // On local loopback Reth, packing 20 items/call (and 2 calls/sim above 12 parallel
+            // envelopes) avoids 5-10x redundant 48 KiB BotVM stateOverride parsing and CacheDB
+            // cold loads while keeping parallelism matched to local CPU cores.
+            if (all.length > perCall * callsPerSim * loopbackHotTargetEnvelopes) {
+              callsPerSim = Math.min(gasCalls, Math.max(callsPerSim, 2));
+              perCall = Math.min(
+                30,
+                Math.max(perCall, Math.ceil(all.length / (callsPerSim * loopbackHotTargetEnvelopes))),
+              );
+            }
+          } else if (isHotBatch && all.length > perCall * callsPerSim * hotTargetEnvelopes) {
+            // On large steady-state blocks against remote Alchemy, first scale items/call smoothly up
+            // to min(hotMaxItemsPerCall, 10) while keeping callsPerSim = 1 so every eth_simulateV1
+            // runs on its own parallel worker without 2-call serialization; only bump callsPerSim to
+            // 2 when even 10 items/call would exceed hotTargetEnvelopes (88 -> >880 items).
+            const singleCallCap = Math.min(hotMaxItemsPerCall, 10);
+            if (callsPerSim === 1 && singleCallCap > perCall) {
+              perCall = Math.min(
+                singleCallCap,
+                Math.ceil(all.length / hotTargetEnvelopes),
+              );
+            }
+            if (all.length > perCall * callsPerSim * hotTargetEnvelopes) {
+              callsPerSim = Math.min(gasCalls, Math.max(callsPerSim, 2));
+              perCall = Math.min(
+                hotMaxItemsPerCall,
+                Math.max(hotItemsPerCall, Math.ceil(all.length / (callsPerSim * hotTargetEnvelopes))),
+              );
+            }
+          }
+          envCap = Math.min(MAX_ENVELOPE_ITEMS, callsPerSim * perCall);
+        }
         const envelopes: PendingBatchItem[][] = [];
         const envelopeCount = Math.ceil(all.length / envCap);
         if (isHotBatch && envelopeCount > 1) {
@@ -522,11 +596,11 @@ export function createStartupNodeSimulation(input: {
             envelopes.push(all.slice(i, i + envCap));
           }
         }
-        const laneLabel = eachBlock ? "each-block" : "default";
+        const laneLabel = eachBlock ? "each-block" : mdbxDirectBulk ? "mdbx-bulk" : "default";
         const DISPATCH_SLICE = loopbackTuningEnabled ? 24 : 6;
         if (envelopes.length <= DISPATCH_SLICE) {
           for (const env of envelopes) {
-            void runEnvelope(group!.source, group!.observed, env, perCall, laneLabel);
+            void runEnvelope(group!.source, group!.observed, env, perCall, laneLabel, mdbxDirectBulk);
           }
         } else {
           // Yield between small slices of envelopes so compilation/JSON serialization
@@ -535,21 +609,36 @@ export function createStartupNodeSimulation(input: {
           const dispatchNextSlice = () => {
             const end = Math.min(offset + DISPATCH_SLICE, envelopes.length);
             for (; offset < end; offset++) {
-              void runEnvelope(group!.source, group!.observed, envelopes[offset]!, perCall, laneLabel);
+              void runEnvelope(group!.source, group!.observed, envelopes[offset]!, perCall, laneLabel, mdbxDirectBulk);
             }
             if (offset < envelopes.length) setImmediate(dispatchNextSlice);
           };
           dispatchNextSlice();
         }
       };
-      if (bulkBatchMode && !eachBlock) {
+      const mdbxDirectBulk =
+        input.beforeRpc === undefined &&
+        !eachBlock &&
+        simulator.isMdbxDirectPricingAvailable();
+      if (mdbxDirectBulk) {
+        if (group.items.length >= mdbxBulkItems) {
+          flushGroup();
+        } else if (!group.scheduled) {
+          group.scheduled = true;
+          if (invocation.steadyState === true) {
+            setImmediate(flushGroup);
+          } else {
+            group.timer = setTimeout(flushGroup, mdbxBulkCoalesceMs);
+          }
+        }
+      } else if (bulkBatchMode && !eachBlock) {
         const bulkGasCalls = Math.max(1, Math.min(3, Number(observed.gasLimit / 16_777_216n)));
         const bulkTarget = Math.min(MAX_ENVELOPE_ITEMS, Math.min(bulkGasCalls, coldCallsPerSim) * coldItemsPerCall);
         if (group.items.length >= bulkTarget) {
           flushGroup();
         } else if (!group.scheduled) {
           group.scheduled = true;
-          setTimeout(flushGroup, bulkCoalesceDelayMs);
+          group.timer = setTimeout(flushGroup, bulkCoalesceDelayMs);
         }
       } else if (!group.scheduled) {
         group.scheduled = true;

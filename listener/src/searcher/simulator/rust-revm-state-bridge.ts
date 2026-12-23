@@ -31,6 +31,32 @@ export type {
 
 const DEFAULT_RETH_MDBX_PATH = "/mnt/reth/mainnet/db";
 const DEFAULT_MAX_TIP_DELTA_GAP = 2;
+const DEFAULT_HISTORICAL_UNWIND_MAX_DEPTH = 32;
+const DEFAULT_HISTORICAL_UNWIND_RPC_TIMEOUT_MS = 5_000;
+const MAX_PUSHED_UNWIND_HASHES = 128;
+const HEX_B256_RE = /^0x[0-9a-f]{64}$/i;
+const HEX_ADDRESS_RE = /^0x[0-9a-f]{40}$/i;
+const HEX_U256_RE = /^0x[0-9a-f]{1,64}$/i;
+const HEX_BYTES_RE = /^0x(?:[0-9a-f]{2})*$/i;
+const NONCE_STR_RE = /^(?:0x[0-9a-f]{1,16}|[0-9]+)$/i;
+
+export function isLoopbackRpcUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === "127.0.0.1" || host === "::1" || host === "[::1]" || host === "localhost";
+  } catch {
+    return false;
+  }
+}
+
+export function isMdbxHistoricalUnwindEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const raw = (env.SEARCHER_MDBX_HISTORICAL_UNWIND ?? "").trim().toLowerCase();
+  return raw !== "0" && raw !== "false" && raw !== "off";
+}
 
 export type HotEngineMode = "legacy" | "phase1-bin" | "mdbx";
 
@@ -83,6 +109,7 @@ export interface NativeMdbxRevmEngine {
   registerCodeBundle(bundleId: string, codeHex: string): boolean;
   setBlockHead(payloadJson: string): boolean;
   applyVerifiedTipDelta(payloadJson: string): string;
+  pushBlockPrestateUnwind?(payloadJson: string): boolean;
   seedBlockState(payloadJson: string): boolean;
   readMdbxAccountRaw(addressHex: string): string;
   readMdbxStorageRaw(addressHex: string, slotHex: string): string;
@@ -306,6 +333,424 @@ export type MdbxDirtyEdgeBatchResult =
       readonly stateMaskingActive?: boolean;
     };
 
+export interface MdbxPrestateAccountEntry {
+  readonly balance?: string;
+  readonly nonce?: number | string;
+  readonly code?: string;
+  readonly storage?: Readonly<Record<string, string>>;
+}
+
+export interface MdbxPrestateTxDiff {
+  readonly pre?: Readonly<Record<string, MdbxPrestateAccountEntry>>;
+  readonly post?: Readonly<Record<string, MdbxPrestateAccountEntry>>;
+}
+
+export interface MdbxPrestateTxTraceEntry {
+  readonly txHash?: string;
+  readonly result?: MdbxPrestateTxDiff | null;
+  readonly error?: unknown;
+}
+
+export interface MdbxPreAccountPatch {
+  readonly address: string;
+  readonly deleted: boolean;
+  readonly balance?: string;
+  readonly nonce?: number;
+  readonly codeHash?: string;
+  readonly code?: string;
+}
+
+export interface MdbxPreStorageEntry {
+  readonly address: string;
+  readonly slot: string;
+  readonly value: string;
+}
+
+export interface MdbxBlockPrestateUnwindPayload {
+  readonly blockNumber: number;
+  readonly blockHash: string;
+  readonly parentHash: string;
+  readonly preAccounts: readonly MdbxPreAccountPatch[];
+  readonly preStorages: readonly MdbxPreStorageEntry[];
+}
+
+interface NormalizedPrestateAccountEntry {
+  readonly balance?: string;
+  readonly nonce?: number;
+  readonly code?: string;
+  readonly storage?: ReadonlyMap<string, string>;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseStrictPrestateNonce(
+  raw: unknown,
+): { readonly ok: true; readonly value: number | undefined } | { readonly ok: false } {
+  if (raw === undefined) return { ok: true, value: undefined };
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw >= 0 ? { ok: true, value: raw } : { ok: false };
+  }
+  if (typeof raw === "string") {
+    const s = raw.trim();
+    if (!NONCE_STR_RE.test(s)) return { ok: false };
+    const n = Number(s);
+    return Number.isSafeInteger(n) && n >= 0 ? { ok: true, value: n } : { ok: false };
+  }
+  return { ok: false };
+}
+
+function normalizeStrictPrestateAccountMap(
+  raw: unknown,
+): Map<string, NormalizedPrestateAccountEntry> | null {
+  const out = new Map<string, NormalizedPrestateAccountEntry>();
+  if (raw === undefined) return out;
+  if (!isPlainRecord(raw)) return null;
+
+  for (const [rawAddr, rawEntry] of Object.entries(raw)) {
+    const addrTrim = rawAddr.trim();
+    if (!HEX_ADDRESS_RE.test(addrTrim)) return null;
+    const addr = addrTrim.toLowerCase();
+    if (out.has(addr)) return null;
+    if (!isPlainRecord(rawEntry)) return null;
+
+    let balance: string | undefined;
+    if (rawEntry.balance !== undefined) {
+      if (typeof rawEntry.balance !== "string") return null;
+      const b = rawEntry.balance.trim();
+      if (!HEX_U256_RE.test(b)) return null;
+      balance = b;
+    }
+
+    const parsedNonce = parseStrictPrestateNonce(rawEntry.nonce);
+    if (!parsedNonce.ok) return null;
+
+    let code: string | undefined;
+    if (rawEntry.code !== undefined) {
+      if (typeof rawEntry.code !== "string") return null;
+      const c = rawEntry.code.trim();
+      if (!HEX_BYTES_RE.test(c)) return null;
+      code = c;
+    }
+
+    if (rawEntry.codeHash !== undefined) {
+      if (typeof rawEntry.codeHash !== "string" || !HEX_B256_RE.test(rawEntry.codeHash.trim())) {
+        return null;
+      }
+    }
+
+    let storage: Map<string, string> | undefined;
+    if (rawEntry.storage !== undefined) {
+      if (!isPlainRecord(rawEntry.storage)) return null;
+      storage = new Map<string, string>();
+      for (const [rawSlot, rawVal] of Object.entries(rawEntry.storage)) {
+        const slotTrim = rawSlot.trim();
+        if (!HEX_U256_RE.test(slotTrim)) return null;
+        const slot = slotTrim.toLowerCase();
+        if (storage.has(slot)) return null;
+        if (typeof rawVal !== "string") return null;
+        const val = rawVal.trim();
+        if (!HEX_U256_RE.test(val)) return null;
+        storage.set(slot, val);
+      }
+    }
+
+    out.set(addr, {
+      ...(balance !== undefined ? { balance } : {}),
+      ...(parsedNonce.value !== undefined ? { nonce: parsedNonce.value } : {}),
+      ...(code !== undefined ? { code } : {}),
+      ...(storage !== undefined ? { storage } : {}),
+    });
+  }
+  return out;
+}
+
+/**
+ * Reduces a block's ordered `prestateTracer({ diffMode: true })` transaction traces into a
+ * single block-level pre-state unwind payload using strict fail-closed validation and
+ * first-touch semantics:
+ * - Rejects (`null`) any malformed/null trace item, tx-level `error`, missing/non-object
+ *   `result`, tx count/hash mismatch against `expectedTxHashes`, or invalid `pre`/`post`
+ *   account/storage fields (never silently drops corrupt entries).
+ * - Earliest pre-value across `txTraces[0..N-1]` wins for every account field and storage slot.
+ * - Accounts appearing ONLY in `post` on first touch were created in the block -> `deleted: true`.
+ * - Storage slots written in `post` but absent in `pre` on first touch were zero -> `"0x0"`.
+ * - Unchanged contract bytecode (`post[addr]` exists and `post[addr].code` is absent/identical)
+ *   is omitted (`code: undefined`) so MDBX's unchanged bytecode is preserved without shipping
+ *   24–48 KB of bytecode per touched contract.
+ * - If an existing account gained code (e.g. EIP-7702 delegation: `pre.code` absent, `post.code`
+ *   present), emits `code: "0x"` so Rust unwind explicitly clears it back to `KECCAK_EMPTY`.
+ */
+export function parsePrestateBlockDiffToUnwindPayload(
+  blockNumber: number,
+  blockHash: string,
+  parentHash: string,
+  txTraces: readonly MdbxPrestateTxTraceEntry[],
+  expectedTxHashes?: readonly string[],
+): MdbxBlockPrestateUnwindPayload | null {
+  if (!Number.isSafeInteger(blockNumber) || blockNumber < 0) return null;
+  if (typeof blockHash !== "string" || !HEX_B256_RE.test(blockHash.trim())) return null;
+  if (typeof parentHash !== "string" || !HEX_B256_RE.test(parentHash.trim())) return null;
+  if (!Array.isArray(txTraces)) return null;
+
+  let normalizedExpectedHashes: string[] | undefined;
+  if (expectedTxHashes !== undefined) {
+    if (!Array.isArray(expectedTxHashes) || txTraces.length !== expectedTxHashes.length) {
+      return null;
+    }
+    normalizedExpectedHashes = new Array<string>(expectedTxHashes.length);
+    for (let i = 0; i < expectedTxHashes.length; i++) {
+      const h = expectedTxHashes[i];
+      if (typeof h !== "string" || !HEX_B256_RE.test(h.trim())) return null;
+      normalizedExpectedHashes[i] = h.trim().toLowerCase();
+    }
+  }
+
+  interface MutableAccountPatch {
+    address: string;
+    deleted: boolean;
+    balance?: string;
+    nonce?: number;
+    code?: string;
+  }
+
+  const accountMap = new Map<string, MutableAccountPatch>();
+  const storageMap = new Map<string, MdbxPreStorageEntry>();
+
+  for (let i = 0; i < txTraces.length; i++) {
+    const entry = txTraces[i] as unknown;
+    if (!isPlainRecord(entry)) return null;
+    if (entry.error !== undefined && entry.error !== null) return null;
+    if (!isPlainRecord(entry.result)) return null;
+
+    if (entry.txHash !== undefined) {
+      if (typeof entry.txHash !== "string" || !HEX_B256_RE.test(entry.txHash.trim())) {
+        return null;
+      }
+      if (
+        normalizedExpectedHashes !== undefined &&
+        entry.txHash.trim().toLowerCase() !== normalizedExpectedHashes[i]
+      ) {
+        return null;
+      }
+    }
+
+    const diff = entry.result;
+    if (diff.pre === undefined && diff.post === undefined) return null;
+
+    const preMap = normalizeStrictPrestateAccountMap(diff.pre);
+    if (preMap === null) return null;
+    const postMap = normalizeStrictPrestateAccountMap(diff.post);
+    if (postMap === null) return null;
+
+    const touchedAddrs = new Set<string>();
+    for (const addr of preMap.keys()) touchedAddrs.add(addr);
+    for (const addr of postMap.keys()) touchedAddrs.add(addr);
+
+    for (const addr of touchedAddrs) {
+      const preAcc = preMap.get(addr);
+      const postAcc = postMap.get(addr);
+      const existing = accountMap.get(addr);
+
+      if (!existing) {
+        if (!preAcc) {
+          accountMap.set(addr, { address: addr, deleted: true });
+        } else {
+          const destroyedInTx = postAcc === undefined;
+          const balance =
+            preAcc.balance !== undefined
+              ? preAcc.balance
+              : destroyedInTx || postAcc.balance !== undefined
+                ? "0x0"
+                : undefined;
+          const nonce =
+            preAcc.nonce !== undefined
+              ? preAcc.nonce
+              : destroyedInTx || postAcc.nonce !== undefined
+                ? 0
+                : undefined;
+          const codeChanged =
+            destroyedInTx ||
+            (postAcc.code !== undefined &&
+              (preAcc.code === undefined ||
+                postAcc.code.toLowerCase() !== preAcc.code.toLowerCase()));
+          const code = codeChanged
+            ? preAcc.code !== undefined
+              ? preAcc.code
+              : !destroyedInTx && postAcc.code !== undefined
+                ? "0x"
+                : undefined
+            : undefined;
+
+          const patch: MutableAccountPatch = { address: addr, deleted: false };
+          if (balance !== undefined) patch.balance = balance;
+          if (nonce !== undefined) patch.nonce = nonce;
+          if (code !== undefined) patch.code = code;
+          accountMap.set(addr, patch);
+        }
+      } else if (!existing.deleted && preAcc) {
+        const destroyedInTx = postAcc === undefined;
+        if (existing.balance === undefined) {
+          if (preAcc.balance !== undefined) {
+            existing.balance = preAcc.balance;
+          } else if (destroyedInTx || postAcc.balance !== undefined) {
+            existing.balance = "0x0";
+          }
+        }
+        if (existing.nonce === undefined) {
+          if (preAcc.nonce !== undefined) {
+            existing.nonce = preAcc.nonce;
+          } else if (destroyedInTx || postAcc.nonce !== undefined) {
+            existing.nonce = 0;
+          }
+        }
+        if (existing.code === undefined) {
+          const codeChanged =
+            destroyedInTx ||
+            (postAcc.code !== undefined &&
+              (preAcc.code === undefined ||
+                postAcc.code.toLowerCase() !== preAcc.code.toLowerCase()));
+          if (codeChanged) {
+            if (preAcc.code !== undefined) {
+              existing.code = preAcc.code;
+            } else if (!destroyedInTx && postAcc.code !== undefined) {
+              existing.code = "0x";
+            }
+          }
+        }
+      }
+
+      const preStorage = preAcc?.storage;
+      const postStorage = postAcc?.storage;
+      if (preStorage || postStorage) {
+        if (preStorage) {
+          for (const [slot, val] of preStorage.entries()) {
+            const key = `${addr}:${slot}`;
+            if (!storageMap.has(key)) {
+              storageMap.set(key, { address: addr, slot, value: val });
+            }
+          }
+        }
+        if (postStorage) {
+          for (const slot of postStorage.keys()) {
+            const key = `${addr}:${slot}`;
+            if (!storageMap.has(key)) {
+              const preVal = preStorage?.get(slot);
+              storageMap.set(key, {
+                address: addr,
+                slot,
+                value: preVal !== undefined ? preVal : "0x0",
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const preAccounts: MdbxPreAccountPatch[] = [];
+  for (const patch of accountMap.values()) {
+    if (patch.deleted) {
+      preAccounts.push({ address: patch.address, deleted: true });
+    } else {
+      preAccounts.push({
+        address: patch.address,
+        deleted: false,
+        ...(patch.balance !== undefined ? { balance: patch.balance } : {}),
+        ...(patch.nonce !== undefined ? { nonce: patch.nonce } : {}),
+        ...(patch.code !== undefined ? { code: patch.code } : {}),
+      });
+    }
+  }
+
+  return {
+    blockNumber,
+    blockHash: blockHash.trim().toLowerCase(),
+    parentHash: parentHash.trim().toLowerCase(),
+    preAccounts,
+    preStorages: Array.from(storageMap.values()),
+  };
+}
+
+async function awaitPromiseWithWaitBudget<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  absoluteDeadlineAtMs: number | undefined,
+): Promise<
+  | { readonly settled: true; readonly value: T }
+  | { readonly settled: false; readonly reason: "aborted" | "deadline-expired" }
+> {
+  if (signal?.aborted) {
+    return { settled: false, reason: "aborted" };
+  }
+  let remainingMs: number | undefined;
+  if (absoluteDeadlineAtMs !== undefined) {
+    remainingMs = absoluteDeadlineAtMs - Date.now();
+    if (remainingMs <= 0) {
+      return { settled: false, reason: "deadline-expired" };
+    }
+  }
+  if (!signal && remainingMs === undefined) {
+    return { settled: true, value: await promise };
+  }
+
+  return new Promise((resolve, reject) => {
+    let finished = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const cleanup = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+
+    const onAbort = () => {
+      if (finished) return;
+      finished = true;
+      cleanup();
+      resolve({ settled: false, reason: "aborted" });
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    if (remainingMs !== undefined) {
+      timer = setTimeout(() => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        resolve({ settled: false, reason: "deadline-expired" });
+      }, remainingMs);
+      timer.unref?.();
+    }
+
+    promise.then(
+      (value) => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        resolve({ settled: true, value });
+      },
+      (err) => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        reject(err);
+      },
+    );
+  });
+}
+
 export interface RustRevmStateBridgeOptions {
   readonly mdbxPath?: string | null;
   readonly openMode?: "auto" | "mmap" | "libmdbx";
@@ -314,6 +759,10 @@ export interface RustRevmStateBridgeOptions {
   readonly l1MaxSlots?: number;
   readonly l1MaxBytecodeBytes?: number;
   readonly maxTipDeltaGap?: number;
+  readonly rpcUrl?: string;
+  readonly historicalUnwindEnabled?: boolean;
+  readonly historicalUnwindMaxDepth?: number;
+  readonly rpcTimeoutMs?: number;
   readonly engineCtor?: NativeMdbxRevmEngineCtor;
 }
 
@@ -334,6 +783,8 @@ export interface RustRevmStateBridgeMetrics {
   readonly hexCacheMisses: number;
   readonly overridesListCacheHits: number;
   readonly overridesSingleCacheHits: number;
+  readonly historicalUnwindBlocksPushed: number;
+  readonly historicalUnwindRetryHits: number;
   readonly lastFallbackReason: string | null;
 }
 
@@ -371,6 +822,20 @@ export class RustRevmStateBridge {
   private readonly hexBytesCache = new HexBytesLruCache();
   private readonly overridesCache = new EncodedMdbxOverridesCache();
   private readonly maxTipDeltaGap: number;
+  private readonly loopbackRpcUrl: string | null;
+  private readonly historicalUnwindEnabled: boolean;
+  private readonly historicalUnwindMaxDepth: number;
+  private readonly rpcTimeoutMs: number;
+  private readonly pushedUnwindBlocks = new Map<
+    string,
+    { readonly blockNumber: number; readonly parentHash: string }
+  >();
+  private unwindInFlight: {
+    readonly parentNumber: number;
+    readonly parentHash: string;
+    readonly maxDepth: number;
+    readonly promise: Promise<boolean>;
+  } | null = null;
   private lastHeadNumber = 0;
   private lastHeadHash = "";
   private r1Hits = 0;
@@ -383,10 +848,27 @@ export class RustRevmStateBridge {
   private blockPricingFallbacks = 0;
   private binWireHits = 0;
   private jsonWireHits = 0;
+  private historicalUnwindBlocksPushed = 0;
+  private historicalUnwindRetryHits = 0;
   private lastFallbackReason: string | null = null;
 
   constructor(options: RustRevmStateBridgeOptions = {}) {
     this.maxTipDeltaGap = Math.max(0, options.maxTipDeltaGap ?? DEFAULT_MAX_TIP_DELTA_GAP);
+    const rawRpcUrl = (
+      options.rpcUrl !== undefined ? options.rpcUrl : (process.env.MAINNET_RPC_URL ?? "")
+    ).trim();
+    this.loopbackRpcUrl = rawRpcUrl.length > 0 && isLoopbackRpcUrl(rawRpcUrl) ? rawRpcUrl : null;
+    const envUnwindEnabled = isMdbxHistoricalUnwindEnabled(process.env);
+    this.historicalUnwindEnabled =
+      (options.historicalUnwindEnabled ?? envUnwindEnabled) && this.loopbackRpcUrl !== null;
+    this.historicalUnwindMaxDepth = Math.max(
+      1,
+      Math.trunc(options.historicalUnwindMaxDepth ?? DEFAULT_HISTORICAL_UNWIND_MAX_DEPTH),
+    );
+    this.rpcTimeoutMs = Math.max(
+      250,
+      Math.trunc(options.rpcTimeoutMs ?? DEFAULT_HISTORICAL_UNWIND_RPC_TIMEOUT_MS),
+    );
     const ctor = options.engineCtor ?? loadNativeMdbxRevmEngineCtor();
     if (!ctor) {
       this.engine = null;
@@ -446,8 +928,14 @@ export class RustRevmStateBridge {
       hexCacheMisses: hexStats.misses,
       overridesListCacheHits: ovStats.listHits,
       overridesSingleCacheHits: ovStats.overrideHits,
+      historicalUnwindBlocksPushed: this.historicalUnwindBlocksPushed,
+      historicalUnwindRetryHits: this.historicalUnwindRetryHits,
       lastFallbackReason: this.lastFallbackReason,
     };
+  }
+
+  stats(): RustRevmStateBridgeMetrics {
+    return this.getMetrics();
   }
 
   private canUseBinMethod<K extends keyof NativeMdbxRevmEngine>(
@@ -626,6 +1114,287 @@ export class RustRevmStateBridge {
     }
   }
 
+  private recordPushedUnwindBlock(
+    blockHashLower: string,
+    blockNumber: number,
+    parentHashLower: string,
+  ): void {
+    if (this.pushedUnwindBlocks.has(blockHashLower)) {
+      this.pushedUnwindBlocks.delete(blockHashLower);
+    } else if (this.pushedUnwindBlocks.size >= MAX_PUSHED_UNWIND_HASHES) {
+      const oldestKey = this.pushedUnwindBlocks.keys().next().value;
+      if (oldestKey !== undefined) this.pushedUnwindBlocks.delete(oldestKey);
+    }
+    this.pushedUnwindBlocks.set(blockHashLower, {
+      blockNumber,
+      parentHash: parentHashLower,
+    });
+  }
+
+  private checkDispatchBudget(
+    signal: AbortSignal | undefined,
+    absoluteDeadlineAtMs: number | undefined,
+  ):
+    | { readonly ok: true; readonly remainingDeadlineMs?: number }
+    | { readonly ok: false; readonly reason: "aborted" | "deadline-expired" } {
+    if (signal?.aborted) {
+      return { ok: false, reason: "aborted" };
+    }
+    if (absoluteDeadlineAtMs !== undefined) {
+      const remainingMs = absoluteDeadlineAtMs - Date.now();
+      if (remainingMs <= 0) {
+        return { ok: false, reason: "deadline-expired" };
+      }
+      return { ok: true, remainingDeadlineMs: Math.max(1, Math.floor(remainingMs)) };
+    }
+    return { ok: true };
+  }
+
+  private async callLoopbackJsonRpc<T>(method: string, params: readonly unknown[]): Promise<T | null> {
+    const rpcUrl = this.loopbackRpcUrl;
+    if (!rpcUrl || !isLoopbackRpcUrl(rpcUrl)) return null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.rpcTimeoutMs);
+    timer.unref?.();
+    try {
+      const res = await fetch(rpcUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        redirect: "error",
+        signal: controller.signal,
+      });
+      if (!res.ok) return null;
+      const body = (await res.json()) as { readonly result?: T; readonly error?: unknown };
+      if (!body || body.error !== undefined || body.result === undefined || body.result === null) {
+        return null;
+      }
+      return body.result;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Ensures a contiguous, hash-verified pre-state unwind chain `(parentNumber + 1)..=persistedBlock`
+   * is installed in Rust `MdbxRevmEngine` so lagging evaluations (e.g. cold-start batches anchored
+   * behind the latest persisted Reth tip) keep running on MDBX without falling back to HTTP.
+   *
+   * Strictly loopback-only (`isLoopbackRpcUrl`) and fail-closed on any missing engine support,
+   * depth overflow, RPC error, broken hash linkage, missing/incomplete tx traces, or malformed
+   * state diffs. Concurrent callers deduplicate onto a single in-flight fetch; an expired or
+   * aborted caller exits immediately without canceling the shared fetch for valid peers.
+   */
+  async ensureHistoricalUnwindForParent(
+    parentNumber: number,
+    parentHash: string,
+    maxDepth = this.historicalUnwindMaxDepth,
+    waitOptions?: {
+      readonly signal?: AbortSignal;
+      readonly absoluteDeadlineAtMs?: number;
+    },
+  ): Promise<boolean> {
+    if (!this.engine || !this.historicalUnwindEnabled) return false;
+    if (!this.loopbackRpcUrl || !isLoopbackRpcUrl(this.loopbackRpcUrl)) return false;
+    if (
+      typeof this.engine.pushBlockPrestateUnwind !== "function" ||
+      typeof this.engine.tipStatus !== "function"
+    ) {
+      return false;
+    }
+    if (!Number.isSafeInteger(parentNumber) || parentNumber < 0) return false;
+    const normParentHash = parentHash.trim().toLowerCase();
+    if (!HEX_B256_RE.test(normParentHash)) return false;
+    const depthCap = Math.trunc(maxDepth);
+    if (!Number.isFinite(depthCap) || depthCap <= 0) return false;
+
+    const callerSignal = waitOptions?.signal;
+    const callerDeadlineAtMs = waitOptions?.absoluteDeadlineAtMs;
+    if (!this.checkDispatchBudget(callerSignal, callerDeadlineAtMs).ok) {
+      return false;
+    }
+
+    while (this.unwindInFlight !== null) {
+      const active = this.unwindInFlight;
+      const wait = await awaitPromiseWithWaitBudget(
+        active.promise,
+        callerSignal,
+        callerDeadlineAtMs,
+      );
+      if (!wait.settled) return false;
+      if (
+        active.parentNumber === parentNumber &&
+        active.parentHash === normParentHash &&
+        active.maxDepth >= depthCap
+      ) {
+        return wait.value;
+      }
+      if (!this.checkDispatchBudget(callerSignal, callerDeadlineAtMs).ok) {
+        return false;
+      }
+    }
+
+    const run = (async (): Promise<boolean> => {
+      try {
+        const tip = this.tipStatus();
+        if (
+          !tip ||
+          !tip.hasMdbx ||
+          tip.stateMaskingActive === true ||
+          typeof tip.persistedBlock !== "number" ||
+          !Number.isSafeInteger(tip.persistedBlock) ||
+          tip.persistedBlock <= 0
+        ) {
+          return false;
+        }
+        const persistedBlock = tip.persistedBlock;
+        if (parentNumber >= persistedBlock) return false;
+        const depth = persistedBlock - parentNumber;
+        if (depth > depthCap) return false;
+
+        const tipHashExpected =
+          typeof tip.tipBlockHash === "string" && HEX_B256_RE.test(tip.tipBlockHash.trim())
+            ? tip.tipBlockHash.trim().toLowerCase()
+            : null;
+
+        interface VerifiedBlockHeader {
+          readonly blockNumber: number;
+          readonly blockHash: string;
+          readonly parentHash: string;
+          readonly txHashes: readonly string[];
+          readonly alreadyPushed: boolean;
+        }
+
+        // Phase 1: Walk & cryptographically verify the full contiguous header chain
+        // persistedBlock -> parentNumber + 1 -> parentHash AND collect canonical tx hashes
+        // BEFORE running any heavy traces.
+        const chainTopDown: VerifiedBlockHeader[] = [];
+        let expectedHash: string | null = tipHashExpected;
+
+        for (let b = persistedBlock; b > parentNumber; b--) {
+          if (expectedHash !== null) {
+            const cached = this.pushedUnwindBlocks.get(expectedHash);
+            if (cached && cached.blockNumber === b) {
+              chainTopDown.push({
+                blockNumber: b,
+                blockHash: expectedHash,
+                parentHash: cached.parentHash,
+                txHashes: [],
+                alreadyPushed: true,
+              });
+              expectedHash = cached.parentHash;
+              continue;
+            }
+          }
+
+          const blk = await this.callLoopbackJsonRpc<{
+            readonly number?: string;
+            readonly hash?: string;
+            readonly parentHash?: string;
+            readonly transactions?: unknown;
+          }>("eth_getBlockByNumber", [`0x${b.toString(16)}`, false]);
+          if (
+            !blk ||
+            typeof blk.number !== "string" ||
+            Number(blk.number) !== b ||
+            typeof blk.hash !== "string" ||
+            typeof blk.parentHash !== "string" ||
+            !HEX_B256_RE.test(blk.hash) ||
+            !HEX_B256_RE.test(blk.parentHash) ||
+            !Array.isArray(blk.transactions)
+          ) {
+            return false;
+          }
+          const txHashes: string[] = new Array(blk.transactions.length);
+          for (let t = 0; t < blk.transactions.length; t++) {
+            const txHash = blk.transactions[t];
+            if (typeof txHash !== "string" || !HEX_B256_RE.test(txHash.trim())) {
+              return false;
+            }
+            txHashes[t] = txHash.trim().toLowerCase();
+          }
+          const bHash = blk.hash.toLowerCase();
+          const bParent = blk.parentHash.toLowerCase();
+          if (expectedHash !== null && bHash !== expectedHash) {
+            return false;
+          }
+          const cached = this.pushedUnwindBlocks.get(bHash);
+          const alreadyPushed = Boolean(
+            cached && cached.blockNumber === b && cached.parentHash === bParent,
+          );
+          chainTopDown.push({
+            blockNumber: b,
+            blockHash: bHash,
+            parentHash: bParent,
+            txHashes,
+            alreadyPushed,
+          });
+          expectedHash = bParent;
+        }
+
+        // Strict anchor check: block(parentNumber + 1).parentHash MUST match parentHash.
+        if (expectedHash !== normParentHash) {
+          return false;
+        }
+
+        // Phase 2: Fetch hash-pinned prestateTracer(diffMode:true) for missing blocks only
+        // (using debug_traceBlockByHash on the verified blockHash eliminates header->trace TOCTOU races).
+        const pushFn = this.engine?.pushBlockPrestateUnwind?.bind(this.engine);
+        if (!pushFn) return false;
+
+        for (let i = chainTopDown.length - 1; i >= 0; i--) {
+          const item = chainTopDown[i]!;
+          if (item.alreadyPushed) continue;
+          const traces = await this.callLoopbackJsonRpc<readonly MdbxPrestateTxTraceEntry[]>(
+            "debug_traceBlockByHash",
+            [
+              item.blockHash,
+              {
+                tracer: "prestateTracer",
+                tracerConfig: { diffMode: true },
+              },
+            ],
+          );
+          if (!Array.isArray(traces) || traces.length !== item.txHashes.length) return false;
+          const payload = parsePrestateBlockDiffToUnwindPayload(
+            item.blockNumber,
+            item.blockHash,
+            item.parentHash,
+            traces,
+            item.txHashes,
+          );
+          if (payload === null) return false;
+          const pushed = pushFn(JSON.stringify(payload));
+          if (!pushed) return false;
+          this.recordPushedUnwindBlock(item.blockHash, item.blockNumber, item.parentHash);
+          this.historicalUnwindBlocksPushed++;
+        }
+
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+
+    const flight = {
+      parentNumber,
+      parentHash: normParentHash,
+      maxDepth: depthCap,
+      promise: run,
+    };
+    this.unwindInFlight = flight;
+    void run.finally(() => {
+      if (this.unwindInFlight === flight) {
+        this.unwindInFlight = null;
+      }
+    });
+
+    const wait = await awaitPromiseWithWaitBudget(run, callerSignal, callerDeadlineAtMs);
+    return wait.settled ? wait.value : false;
+  }
+
   async trySimulateVictimR1(input: {
     readonly chainId?: number;
     readonly parentNumber?: number;
@@ -718,6 +1487,7 @@ export class RustRevmStateBridge {
     readonly envelopes: readonly MdbxR2EnvelopeInput[];
     readonly maxThreads?: number;
     readonly deadlineMsFromNow?: number;
+    readonly signal?: AbortSignal;
   }): Promise<MdbxR2Result> {
     if (!this.engine) {
       this.r2Fallbacks++;
@@ -725,15 +1495,25 @@ export class RustRevmStateBridge {
       this.lastFallbackReason = reason;
       return { kind: "fallback", reason };
     }
+    const absoluteDeadlineAtMs =
+      input.deadlineMsFromNow !== undefined && Number.isFinite(input.deadlineMsFromNow)
+        ? Date.now() + Math.max(0, input.deadlineMsFromNow)
+        : undefined;
+    const initialBudget = this.checkDispatchBudget(input.signal, absoluteDeadlineAtMs);
+    if (!initialBudget.ok) {
+      this.r2Fallbacks++;
+      this.lastFallbackReason = initialBudget.reason;
+      return { kind: "fallback", reason: initialBudget.reason };
+    }
     if (input.parentNumber !== undefined) {
       this.setBlockHead(input.parentNumber, input.parentHash);
     }
-    try {
-      const targetEnvNorm = {
-        ...input.targetEnv,
-        feeRecipient: input.targetEnv.feeRecipient.toLowerCase(),
-        excessBlobGas: input.targetEnv.excessBlobGas ?? 0,
-      };
+    const targetEnvNorm = {
+      ...input.targetEnv,
+      feeRecipient: input.targetEnv.feeRecipient.toLowerCase(),
+      excessBlobGas: input.targetEnv.excessBlobGas ?? 0,
+    };
+    const executeOnce = async (remainingDeadlineMs?: number): Promise<MdbxR2Result> => {
       if (this.canUseBinMethod("executeR2ProbesBinAsync", ["executeR2ProbesAsync"])) {
         const envelopeIds = input.envelopes.map((e) => e.id);
         const reqBuf = encodeMdbxR2ReqBin(
@@ -745,19 +1525,17 @@ export class RustRevmStateBridge {
             sharedStateOverrides: input.sharedStateOverrides ?? [],
             envelopes: input.envelopes,
             ...(input.maxThreads !== undefined ? { maxThreads: input.maxThreads } : {}),
-            ...(input.deadlineMsFromNow !== undefined
-              ? { deadlineMsFromNow: input.deadlineMsFromNow }
+            ...(remainingDeadlineMs !== undefined
+              ? { deadlineMsFromNow: remainingDeadlineMs }
               : {}),
             omitIds: true,
           },
           { hexBytesCache: this.hexBytesCache, overridesCache: this.overridesCache },
         );
-        const respBuf = await this.engine.executeR2ProbesBinAsync!(reqBuf);
+        const respBuf = await this.engine!.executeR2ProbesBinAsync!(reqBuf);
         const decoded = decodeMdbxR2RespBin(respBuf, envelopeIds);
         if (!decoded.ok) {
-          this.r2Fallbacks++;
           const reason = decoded.fallbackReason ?? "r2-mdbx-rejected";
-          this.lastFallbackReason = reason;
           return {
             kind: "fallback",
             reason,
@@ -775,7 +1553,7 @@ export class RustRevmStateBridge {
         };
       }
 
-      const raw = await this.engine.executeR2ProbesAsync(
+      const raw = await this.engine!.executeR2ProbesAsync(
         JSON.stringify({
           chainId: input.chainId ?? 1,
           parentHash: input.parentHash.toLowerCase(),
@@ -784,8 +1562,8 @@ export class RustRevmStateBridge {
           sharedStateOverrides: input.sharedStateOverrides ?? [],
           envelopes: input.envelopes,
           ...(input.maxThreads !== undefined ? { maxThreads: input.maxThreads } : {}),
-          ...(input.deadlineMsFromNow !== undefined
-            ? { deadlineMsFromNow: input.deadlineMsFromNow }
+          ...(remainingDeadlineMs !== undefined
+            ? { deadlineMsFromNow: remainingDeadlineMs }
             : {}),
         }),
       );
@@ -799,9 +1577,7 @@ export class RustRevmStateBridge {
         execMs?: number;
       };
       if (!parsed.ok) {
-        this.r2Fallbacks++;
         const reason = parsed.fallbackReason ?? "r2-mdbx-rejected";
-        this.lastFallbackReason = reason;
         return {
           kind: "fallback",
           reason,
@@ -817,6 +1593,43 @@ export class RustRevmStateBridge {
         l2MdbxReads: parsed.l2MdbxReads ?? 0,
         execMs: parsed.execMs ?? 0,
       };
+    };
+
+    try {
+      let result = await executeOnce(initialBudget.remainingDeadlineMs);
+      if (
+        result.kind === "fallback" &&
+        result.staleTip === true &&
+        !result.stateMaskingActive &&
+        input.parentNumber !== undefined &&
+        this.historicalUnwindEnabled
+      ) {
+        const preUnwindBudget = this.checkDispatchBudget(input.signal, absoluteDeadlineAtMs);
+        if (!preUnwindBudget.ok) {
+          result = { kind: "fallback", reason: preUnwindBudget.reason };
+        } else {
+          const unwound = await this.ensureHistoricalUnwindForParent(
+            input.parentNumber,
+            input.parentHash,
+            this.historicalUnwindMaxDepth,
+            { signal: input.signal, absoluteDeadlineAtMs },
+          );
+          const postUnwindBudget = this.checkDispatchBudget(input.signal, absoluteDeadlineAtMs);
+          if (!postUnwindBudget.ok) {
+            result = { kind: "fallback", reason: postUnwindBudget.reason };
+          } else if (unwound) {
+            result = await executeOnce(postUnwindBudget.remainingDeadlineMs);
+            if (result.kind === "executed") {
+              this.historicalUnwindRetryHits++;
+            }
+          }
+        }
+      }
+      if (result.kind === "fallback") {
+        this.r2Fallbacks++;
+        this.lastFallbackReason = result.reason;
+      }
+      return result;
     } catch (err) {
       this.r2Fallbacks++;
       const reason = `r2-exception:${err instanceof Error ? err.message : String(err)}`;
@@ -836,6 +1649,7 @@ export class RustRevmStateBridge {
     readonly maxThreads?: number;
     readonly deadlineMsFromNow?: number;
     readonly twoStage?: MdbxR3aTwoStageConfig;
+    readonly signal?: AbortSignal;
   }): Promise<MdbxR3aResult> {
     if (!this.engine) {
       this.r3aFallbacks++;
@@ -865,22 +1679,32 @@ export class RustRevmStateBridge {
       this.lastFallbackReason = "r3a-mdbx-method-unavailable";
       return { kind: "fallback", reason: "r3a-mdbx-method-unavailable" };
     }
+    const absoluteDeadlineAtMs =
+      input.deadlineMsFromNow !== undefined && Number.isFinite(input.deadlineMsFromNow)
+        ? Date.now() + Math.max(0, input.deadlineMsFromNow)
+        : undefined;
+    const initialBudget = this.checkDispatchBudget(input.signal, absoluteDeadlineAtMs);
+    if (!initialBudget.ok) {
+      this.r3aFallbacks++;
+      this.lastFallbackReason = initialBudget.reason;
+      return { kind: "fallback", reason: initialBudget.reason };
+    }
     if (input.parentNumber !== undefined) {
       this.setBlockHead(input.parentNumber, input.parentHash);
     }
-    try {
-      const targetEnvNorm = {
-        ...input.targetEnv,
-        feeRecipient: input.targetEnv.feeRecipient.toLowerCase(),
-        excessBlobGas: input.targetEnv.excessBlobGas ?? 0,
-      };
-      const twoStageNorm =
-        input.twoStage !== undefined
-          ? {
-              ...input.twoStage,
-              wethAddress: input.twoStage.wethAddress.toLowerCase(),
-            }
-          : undefined;
+    const targetEnvNorm = {
+      ...input.targetEnv,
+      feeRecipient: input.targetEnv.feeRecipient.toLowerCase(),
+      excessBlobGas: input.targetEnv.excessBlobGas ?? 0,
+    };
+    const twoStageNorm =
+      input.twoStage !== undefined
+        ? {
+            ...input.twoStage,
+            wethAddress: input.twoStage.wethAddress.toLowerCase(),
+          }
+        : undefined;
+    const executeOnce = async (remainingDeadlineMs?: number): Promise<MdbxR3aResult> => {
       if (binFn) {
         const typedCycles = input.cycles as unknown as readonly MdbxWireR3aCycleInput[];
         const cycleIds = typedCycles.map((c, idx) => (typeof c.id === "string" ? c.id : `c-${idx}`));
@@ -893,8 +1717,8 @@ export class RustRevmStateBridge {
             stateOverrides: input.stateOverrides ?? [],
             cycles: typedCycles,
             ...(input.maxThreads !== undefined ? { maxThreads: input.maxThreads } : {}),
-            ...(input.deadlineMsFromNow !== undefined
-              ? { deadlineMsFromNow: input.deadlineMsFromNow }
+            ...(remainingDeadlineMs !== undefined
+              ? { deadlineMsFromNow: remainingDeadlineMs }
               : {}),
             ...(twoStageNorm !== undefined ? { twoStage: twoStageNorm } : {}),
             omitIds: true,
@@ -904,9 +1728,7 @@ export class RustRevmStateBridge {
         const respBuf = await binFn(reqBuf);
         const decoded = decodeMdbxR3aRespBin(respBuf, cycleIds);
         if (!decoded.ok) {
-          this.r3aFallbacks++;
           const reason = decoded.fallbackReason ?? "r3a-mdbx-rejected";
-          this.lastFallbackReason = reason;
           return {
             kind: "fallback",
             reason,
@@ -933,8 +1755,8 @@ export class RustRevmStateBridge {
           stateOverrides: input.stateOverrides ?? [],
           cycles: input.cycles,
           ...(input.maxThreads !== undefined ? { maxThreads: input.maxThreads } : {}),
-          ...(input.deadlineMsFromNow !== undefined
-            ? { deadlineMsFromNow: input.deadlineMsFromNow }
+          ...(remainingDeadlineMs !== undefined
+            ? { deadlineMsFromNow: remainingDeadlineMs }
             : {}),
           ...(twoStageNorm !== undefined ? { twoStage: twoStageNorm } : {}),
         }),
@@ -949,9 +1771,7 @@ export class RustRevmStateBridge {
         execMs?: number;
       };
       if (!parsed.ok) {
-        this.r3aFallbacks++;
         const reason = parsed.fallbackReason ?? "r3a-mdbx-rejected";
-        this.lastFallbackReason = reason;
         return {
           kind: "fallback",
           reason,
@@ -967,6 +1787,43 @@ export class RustRevmStateBridge {
         l2MdbxReads: parsed.l2MdbxReads ?? 0,
         execMs: parsed.execMs ?? 0,
       };
+    };
+
+    try {
+      let result = await executeOnce(initialBudget.remainingDeadlineMs);
+      if (
+        result.kind === "fallback" &&
+        result.staleTip === true &&
+        !result.stateMaskingActive &&
+        input.parentNumber !== undefined &&
+        this.historicalUnwindEnabled
+      ) {
+        const preUnwindBudget = this.checkDispatchBudget(input.signal, absoluteDeadlineAtMs);
+        if (!preUnwindBudget.ok) {
+          result = { kind: "fallback", reason: preUnwindBudget.reason };
+        } else {
+          const unwound = await this.ensureHistoricalUnwindForParent(
+            input.parentNumber,
+            input.parentHash,
+            this.historicalUnwindMaxDepth,
+            { signal: input.signal, absoluteDeadlineAtMs },
+          );
+          const postUnwindBudget = this.checkDispatchBudget(input.signal, absoluteDeadlineAtMs);
+          if (!postUnwindBudget.ok) {
+            result = { kind: "fallback", reason: postUnwindBudget.reason };
+          } else if (unwound) {
+            result = await executeOnce(postUnwindBudget.remainingDeadlineMs);
+            if (result.kind === "executed") {
+              this.historicalUnwindRetryHits++;
+            }
+          }
+        }
+      }
+      if (result.kind === "fallback") {
+        this.r3aFallbacks++;
+        this.lastFallbackReason = result.reason;
+      }
+      return result;
     } catch (err) {
       this.r3aFallbacks++;
       const reason = `r3a-exception:${err instanceof Error ? err.message : String(err)}`;
@@ -987,6 +1844,8 @@ export class RustRevmStateBridge {
     readonly edges: readonly MdbxDirtyEdgeProbeInput[];
     readonly maxThreads?: number;
     readonly deadlineMsFromNow?: number;
+    readonly skipWitness?: boolean;
+    readonly signal?: AbortSignal;
   }): Promise<MdbxDirtyEdgeBatchResult> {
     if (!this.engine) {
       this.blockPricingFallbacks++;
@@ -994,15 +1853,25 @@ export class RustRevmStateBridge {
       this.lastFallbackReason = reason;
       return { kind: "fallback", reason };
     }
+    const absoluteDeadlineAtMs =
+      input.deadlineMsFromNow !== undefined && Number.isFinite(input.deadlineMsFromNow)
+        ? Date.now() + Math.max(0, input.deadlineMsFromNow)
+        : undefined;
+    const initialBudget = this.checkDispatchBudget(input.signal, absoluteDeadlineAtMs);
+    if (!initialBudget.ok) {
+      this.blockPricingFallbacks++;
+      this.lastFallbackReason = initialBudget.reason;
+      return { kind: "fallback", reason: initialBudget.reason };
+    }
     if (input.parentNumber !== undefined) {
       this.setBlockHead(input.parentNumber, input.parentHash);
     }
-    try {
-      const targetEnvNorm = {
-        ...input.targetEnv,
-        feeRecipient: input.targetEnv.feeRecipient.toLowerCase(),
-        excessBlobGas: input.targetEnv.excessBlobGas ?? 0,
-      };
+    const targetEnvNorm = {
+      ...input.targetEnv,
+      feeRecipient: input.targetEnv.feeRecipient.toLowerCase(),
+      excessBlobGas: input.targetEnv.excessBlobGas ?? 0,
+    };
+    const executeOnce = async (remainingDeadlineMs?: number): Promise<MdbxDirtyEdgeBatchResult> => {
       if (
         this.canUseBinMethod("priceDirtyEdgesParallelBinAsync", [
           "priceDirtyEdgesParallelAsync",
@@ -1024,19 +1893,18 @@ export class RustRevmStateBridge {
               : {}),
             edges: input.edges,
             maxThreads: input.maxThreads ?? 8,
-            ...(input.deadlineMsFromNow !== undefined
-              ? { deadlineMsFromNow: input.deadlineMsFromNow }
+            ...(remainingDeadlineMs !== undefined
+              ? { deadlineMsFromNow: remainingDeadlineMs }
               : {}),
+            ...(input.skipWitness === true ? { skipWitness: true } : {}),
             omitIds: true,
           },
           { hexBytesCache: this.hexBytesCache, overridesCache: this.overridesCache },
         );
-        const respBuf = await this.engine.priceDirtyEdgesParallelBinAsync!(reqBuf);
+        const respBuf = await this.engine!.priceDirtyEdgesParallelBinAsync!(reqBuf);
         const decoded = decodeMdbxDirtyEdgeRespBin(respBuf, edgeIds);
         if (!decoded.ok) {
-          this.blockPricingFallbacks++;
           const reason = decoded.fallbackReason ?? "block-pricing-mdbx-rejected";
-          this.lastFallbackReason = reason;
           return {
             kind: "fallback",
             reason,
@@ -1055,7 +1923,7 @@ export class RustRevmStateBridge {
         };
       }
 
-      const raw = await this.engine.priceDirtyEdgesParallelAsync(
+      const raw = await this.engine!.priceDirtyEdgesParallelAsync(
         JSON.stringify({
           chainId: input.chainId ?? 1,
           parentHash: input.parentHash.toLowerCase(),
@@ -1070,9 +1938,10 @@ export class RustRevmStateBridge {
             : {}),
           edges: input.edges,
           maxThreads: input.maxThreads ?? 8,
-          ...(input.deadlineMsFromNow !== undefined
-            ? { deadlineMsFromNow: input.deadlineMsFromNow }
+          ...(remainingDeadlineMs !== undefined
+            ? { deadlineMsFromNow: remainingDeadlineMs }
             : {}),
+          ...(input.skipWitness === true ? { skipWitness: true } : {}),
         }),
       );
       const parsed = JSON.parse(raw) as {
@@ -1086,9 +1955,7 @@ export class RustRevmStateBridge {
         execMs?: number;
       };
       if (!parsed.ok) {
-        this.blockPricingFallbacks++;
         const reason = parsed.fallbackReason ?? "block-pricing-mdbx-rejected";
-        this.lastFallbackReason = reason;
         return {
           kind: "fallback",
           reason,
@@ -1105,6 +1972,43 @@ export class RustRevmStateBridge {
         l2MdbxReads: parsed.l2MdbxReads ?? 0,
         execMs: parsed.execMs ?? 0,
       };
+    };
+
+    try {
+      let result = await executeOnce(initialBudget.remainingDeadlineMs);
+      if (
+        result.kind === "fallback" &&
+        result.staleTip === true &&
+        !result.stateMaskingActive &&
+        input.parentNumber !== undefined &&
+        this.historicalUnwindEnabled
+      ) {
+        const preUnwindBudget = this.checkDispatchBudget(input.signal, absoluteDeadlineAtMs);
+        if (!preUnwindBudget.ok) {
+          result = { kind: "fallback", reason: preUnwindBudget.reason };
+        } else {
+          const unwound = await this.ensureHistoricalUnwindForParent(
+            input.parentNumber,
+            input.parentHash,
+            this.historicalUnwindMaxDepth,
+            { signal: input.signal, absoluteDeadlineAtMs },
+          );
+          const postUnwindBudget = this.checkDispatchBudget(input.signal, absoluteDeadlineAtMs);
+          if (!postUnwindBudget.ok) {
+            result = { kind: "fallback", reason: postUnwindBudget.reason };
+          } else if (unwound) {
+            result = await executeOnce(postUnwindBudget.remainingDeadlineMs);
+            if (result.kind === "executed") {
+              this.historicalUnwindRetryHits++;
+            }
+          }
+        }
+      }
+      if (result.kind === "fallback") {
+        this.blockPricingFallbacks++;
+        this.lastFallbackReason = result.reason;
+      }
+      return result;
     } catch (err) {
       this.blockPricingFallbacks++;
       const reason = `block-pricing-exception:${err instanceof Error ? err.message : String(err)}`;
@@ -1129,12 +2033,19 @@ export function getConfiguredRustRevmStateBridge(
   const path = resolveMdbxPath(env);
   const threadsRaw = Number(env.SEARCHER_MDBX_MAX_THREADS ?? "8");
   const maxThreads = Number.isFinite(threadsRaw) ? Math.max(1, Math.min(8, Math.trunc(threadsRaw))) : 8;
-  const key = `${path}:${maxThreads}`;
+  const rawRpcUrl = (env.MAINNET_RPC_URL ?? "").trim();
+  const historicalUnwindEnabled = isMdbxHistoricalUnwindEnabled(env);
+  const key = `${path}:${maxThreads}:${rawRpcUrl}:${historicalUnwindEnabled ? "1" : "0"}`;
   if (sharedBridge !== undefined && sharedBridgeKey === key) {
     return sharedBridge;
   }
   sharedBridgeKey = key;
-  const bridge = new RustRevmStateBridge({ mdbxPath: path, maxThreads });
+  const bridge = new RustRevmStateBridge({
+    mdbxPath: path,
+    maxThreads,
+    rpcUrl: rawRpcUrl,
+    historicalUnwindEnabled,
+  });
   sharedBridge = bridge.available ? bridge : null;
   return sharedBridge;
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   DEFAULT_BOMBORA_FEE_RECIPIENT,
   DEFAULT_BUILDER_STATE_STREAM_URL,
@@ -24,8 +24,21 @@ import {
   LatestWinsStateStreamRunner,
   LIVE_STATE_STREAM_FRAMES_SCHEMA,
   LiveStateStreamFrameRecorder,
+  serializeBackrunRecordingFacts,
+  stateStreamFrameSegmentPath,
   type LiveStateStreamFrameRecorderMetrics,
+  type RecordedAmountExecutionStatus,
+  type RecordedCompilationMetrics,
+  type RecordedCycleAmountFact,
+  type RecordedCycleExecutionFact,
+  type RecordedEnumCandidateFact,
+  type RecordedEvaluationFacts,
+  type RecordedR2QuoteFact,
+  type StateStreamFrameBusinessKey,
+  type StateStreamFrameLifecycleOutcome,
   type StateStreamFrameRecorderPolicy,
+  type StateStreamRecordingGapReason,
+  type StateStreamRecordingGapRecord,
   type StateStreamRunnerRuntimeLike,
 } from "../runtime/builder-state-stream-trigger.js";
 export {
@@ -34,8 +47,21 @@ export {
   DEFAULT_STATE_STREAM_SUBMITTED_FRAMES_MAX_BYTES,
   LIVE_STATE_STREAM_FRAMES_SCHEMA,
   LiveStateStreamFrameRecorder,
+  serializeBackrunRecordingFacts,
+  stateStreamFrameSegmentPath,
   type LiveStateStreamFrameRecorderMetrics,
+  type RecordedAmountExecutionStatus,
+  type RecordedCompilationMetrics,
+  type RecordedCycleAmountFact,
+  type RecordedCycleExecutionFact,
+  type RecordedEnumCandidateFact,
+  type RecordedEvaluationFacts,
+  type RecordedR2QuoteFact,
+  type StateStreamFrameBusinessKey,
+  type StateStreamFrameLifecycleOutcome,
   type StateStreamFrameRecorderPolicy,
+  type StateStreamRecordingGapReason,
+  type StateStreamRecordingGapRecord,
 };
 
 /** Combined read ceiling covering the 32 MiB sampled pool + 64 MiB submitted pool + 4 MiB policy/mark headroom. */
@@ -53,7 +79,70 @@ import type { ReplayExecutionMode } from "../runtime/runtime-environment.js";
 import type { StandingGuardEdge } from "../standing-guard.js";
 import type { BackrunEvaluatedWave, BackrunEvaluationReport } from "./victim-evaluator.js";
 
+export interface RecordedFrameLifecycleEvent {
+  readonly runId?: string;
+  readonly streamName: string;
+  readonly connectionEpoch: number;
+  readonly seq: number;
+  readonly targetBlock?: number | null;
+  readonly parentBlock?: number | null;
+  readonly parentBlockHash?: string | null;
+  readonly lifecycleOutcome: StateStreamFrameLifecycleOutcome;
+  readonly recordedAtMs?: number;
+  readonly receivedAtMs?: number;
+  readonly reason?: string;
+  readonly evalOutcome?: string;
+  readonly evalMs?: number;
+  readonly preemptedBySeq?: number;
+  readonly coalescedBySeq?: number;
+  readonly submissionId?: string;
+  readonly signalId?: string;
+  readonly wave?: number;
+  readonly revision?: number | null;
+  readonly disposition?: string;
+  readonly winningWave?: Record<string, unknown> | null;
+  readonly r2WitnessFunnel?: Record<string, unknown>;
+  readonly enumBreakdown?: Record<string, unknown>;
+  readonly recordingFacts?: RecordedEvaluationFacts;
+  readonly builderResponse?: Record<string, unknown>;
+}
+
+export interface RecordedUnparentedFrame {
+  readonly runId?: string;
+  readonly streamName: string;
+  readonly connectionEpoch: number;
+  readonly seq: number;
+  readonly targetBlock: number | null;
+  readonly parentBlock: null;
+  readonly parentBlockHash: null;
+  readonly observedHeadBlock?: number;
+  readonly observedHeadHash?: string;
+  readonly unparentedReason: string;
+  readonly frame: HistoricalStateStreamFrameInput;
+}
+
+export type StateStreamRecordingCompletenessStatus = "complete" | "incomplete_unknown";
+
+export interface StateStreamReplayReconciliation {
+  readonly expectedIngressKeys?: number;
+  readonly readbackUniqueFrameKeys: number;
+  readonly duplicateFrameKeysSkipped: number;
+  readonly missingKeys: readonly string[];
+  readonly missingLifecycleKeys: readonly string[];
+  readonly missingLifecycleKeysCount: number;
+  readonly unparentedFrames: number;
+  readonly lifecycleEvents: number;
+  readonly notRunAmountCount: number;
+  readonly unknownAmountCount: number;
+  readonly okAmountCount: number;
+  readonly revertAmountCount: number;
+  readonly completenessStatus: StateStreamRecordingCompletenessStatus;
+  readonly incompleteRangesCount: number;
+  readonly totalGapLostRecords: number;
+}
+
 export interface HistoricalStateStreamFrameInput {
+  readonly runId?: string;
   readonly streamName?: string;
   readonly wsUrl?: string;
   readonly connectionEpoch?: number;
@@ -75,6 +164,12 @@ export interface HistoricalStateStreamFrameInput {
   readonly venueInputDigests?: Readonly<Record<string, string>>;
   readonly submitted?: boolean;
   readonly submissionIds?: readonly string[];
+  readonly lifecycleOutcomes?: readonly RecordedFrameLifecycleEvent[];
+  readonly evaluationFacts?: RecordedEvaluationFacts;
+  readonly evalOutcome?: string;
+  readonly r2WitnessFunnel?: Record<string, unknown>;
+  readonly enumBreakdown?: Record<string, unknown>;
+  readonly unparentedReason?: string;
   /** Optional simulated evaluation clock delta (ms) applied before wave dispatch check. */
   readonly simulatedEvalAdvanceMs?: number;
   /** Optional wait before enqueueing next frame (if <= 0, coalesces back-to-back into Latest-Wins). */
@@ -392,54 +487,337 @@ export function parseHistoricalStateStreamReplayFile(filePath: string): Historic
   });
 }
 
+export interface RecorderCloseMarker {
+  readonly runId?: string;
+  readonly finalSegmentIndex: number;
+  readonly recordedFrames: number;
+  readonly recordedUnparentedFrames: number;
+  readonly recordedSubmittedFrames: number;
+  readonly recordedSubmittedMarks: number;
+  readonly recordedLifecycleEvents: number;
+  readonly writeErrors: number;
+  readonly queueDropped: number;
+  readonly clean: boolean;
+  readonly closedAtMs?: number;
+}
+
 export interface ParsedRecordedLiveStateStreamFrames {
   readonly bundles: readonly HistoricalStateStreamReplayBundle[];
   readonly bundlesByBlock: ReadonlyMap<number, readonly HistoricalStateStreamReplayBundle[]>;
+  readonly unparentedFrames: readonly RecordedUnparentedFrame[];
+  readonly lifecycleByKey: ReadonlyMap<string, readonly RecordedFrameLifecycleEvent[]>;
+  readonly missingLifecycleKeys: readonly string[];
+  readonly closeMarker?: RecorderCloseMarker;
+  readonly recordingGaps: readonly StateStreamRecordingGapRecord[];
+  readonly incompleteRanges: readonly StateStreamRecordingGapRecord[];
+  readonly hasIncompleteData: boolean;
+  readonly completenessStatus: StateStreamRecordingCompletenessStatus;
+  readonly truncated: boolean;
+  readonly segmentFilesRead?: readonly string[];
   readonly stats: {
     readonly totalLines: number;
     readonly policyLines: number;
     readonly parsedFrames: number;
+    readonly unparentedFrames: number;
+    readonly lifecycleLines: number;
+    readonly gapMarkerLines: number;
     readonly malformedLines: number;
+    readonly truncatedTailLines: number;
+    readonly duplicateFramesSkipped: number;
+    readonly missingLifecycleFrames: number;
     readonly skippedOutOfFilter: number;
     readonly blocksCovered: number;
     readonly streamsCovered: readonly string[];
   };
 }
 
+export interface ParseRecordedLiveStateStreamFramesOptions {
+  readonly targetBlocks?: ReadonlySet<number>;
+  readonly fromBlock?: number;
+  readonly toBlock?: number;
+  readonly maxFramesPerBundle?: number;
+  /** Optional hard total-bytes read cap across segments (default: unlimited so >100 MiB multi-segment runs read cleanly to EOF). */
+  readonly maxBytes?: number;
+  /** Require a clean `recorder_close` integrity marker even for single-segment v1 fixtures. */
+  readonly requireCloseMarker?: boolean;
+  /** Require every recorded input frame key to have at least one lifecycle record. */
+  readonly requireLifecycleCoverage?: boolean;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export interface IndexedStateStreamSegmentFile {
+  readonly index: number;
+  readonly path: string;
+}
+
 /**
- * Parses multi-block `state-stream-frames.jsonl` (`state-stream-frames/v1`) written by
- * `LiveStateStreamFrameRecorder` into per-`(targetBlock, streamName)` single-block
- * `HistoricalStateStreamReplayBundle` objects ready for `replayHistoricalStateStream`.
- *
- * Tolerates malformed or partially written trailing lines without throwing.
+ * Discovers `state-stream-frames.jsonl` (segment 0) and all rotated sibling segments
+ * (`state-stream-frames.0001.jsonl`, `state-stream-frames.0002.jsonl`, ...) with their
+ * exact numeric segment indices in ascending order.
  */
-export function parseRecordedLiveStateStreamFramesJsonl(
-  raw: string,
-  opts?: {
-    readonly targetBlocks?: ReadonlySet<number>;
-    readonly fromBlock?: number;
-    readonly toBlock?: number;
-    readonly maxFramesPerBundle?: number;
-  },
-): ParsedRecordedLiveStateStreamFrames {
-  const lines = raw.split(/\r?\n/);
-  const policiesByStream = new Map<string, StateStreamRecordedReplayPolicy>();
-  interface MutableFrameEntry {
-    baseFrame: HistoricalStateStreamFrameInput;
-    submitted: boolean;
-    readonly submissionIds: Set<string>;
+export function listStateStreamFrameSegmentsWithIndices(
+  basePath: string,
+): readonly IndexedStateStreamSegmentFile[] {
+  const resolved = resolve(basePath);
+  const dir = dirname(resolved);
+  const baseName = basename(resolved);
+  if (!existsSync(dir)) return Object.freeze([]);
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return Object.freeze([]);
   }
-  interface RawBucket {
-    readonly targetBlock: number;
-    readonly parentBlock: number;
-    readonly parentBlockHash: string;
-    readonly parentTimestampSec?: number;
-    readonly streamName: string;
-    readonly framesBySeq: Map<number, MutableFrameEntry>;
-    readonly pendingMarksBySeq: Map<number, Set<string>>;
-    maxReceivedAtMs: number;
+  const hasJsonl = baseName.endsWith(".jsonl");
+  const stem = hasJsonl ? baseName.slice(0, -6) : baseName;
+  const segRe = hasJsonl
+    ? new RegExp(`^${escapeRegExp(stem)}\\.(\\d{4,})\\.jsonl$`)
+    : new RegExp(`^${escapeRegExp(baseName)}\\.(\\d{4,})$`);
+
+  const found: IndexedStateStreamSegmentFile[] = [];
+  for (const name of entries) {
+    let index = -1;
+    if (name === baseName) {
+      index = 0;
+    } else {
+      const m = segRe.exec(name);
+      if (!m) continue;
+      const parsed = Number.parseInt(m[1]!, 10);
+      if (!Number.isSafeInteger(parsed) || parsed < 1) continue;
+      index = parsed;
+    }
+    const full = join(dir, name);
+    try {
+      const st = lstatSync(full);
+      if (!st.isFile() || st.isSymbolicLink()) continue;
+    } catch {
+      continue;
+    }
+    found.push(Object.freeze({ index, path: full }));
   }
-  const collectSubmissionIds = (target: Set<string>, ...sources: unknown[]): void => {
+  found.sort((a, b) => a.index - b.index || a.path.localeCompare(b.path));
+  return Object.freeze(found);
+}
+
+/**
+ * Discovers `state-stream-frames.jsonl` (segment 0) and all rotated sibling segments
+ * (`state-stream-frames.0001.jsonl`, `state-stream-frames.0002.jsonl`, ...) in numeric order.
+ */
+export function listStateStreamFrameSegmentFiles(basePath: string): readonly string[] {
+  return Object.freeze(listStateStreamFrameSegmentsWithIndices(basePath).map((f) => f.path));
+}
+
+function inferSegmentIndexFromPath(segPath: string, fallbackIndex: number): number {
+  const name = basename(segPath);
+  const m = /\.(\d{4,})(?:\.jsonl)?$/.exec(name);
+  if (m) {
+    const parsed = Number.parseInt(m[1]!, 10);
+    if (Number.isSafeInteger(parsed) && parsed >= 1) return parsed;
+  }
+  return fallbackIndex;
+}
+
+function normalizeConnectionEpoch(raw: unknown): number {
+  return typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0 ? raw : 1;
+}
+
+function makeFrameBusinessKeyString(streamName: string, connectionEpoch: number, seq: number): string {
+  return `${streamName}|${connectionEpoch}|${seq}`;
+}
+
+function makeBucketFrameKey(connectionEpoch: number, seq: number): string {
+  return `${connectionEpoch}|${seq}`;
+}
+
+function parseBusinessKeyObj(raw: unknown): StateStreamFrameBusinessKey | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const o = raw as Record<string, unknown>;
+  if (typeof o.streamName !== "string" || typeof o.seq !== "number" || !Number.isSafeInteger(o.seq)) {
+    return undefined;
+  }
+  return Object.freeze({
+    ...(typeof o.runId === "string" && o.runId ? { runId: o.runId } : {}),
+    streamName: o.streamName,
+    connectionEpoch: normalizeConnectionEpoch(o.connectionEpoch),
+    seq: o.seq,
+    ...(typeof o.targetBlock === "number" || o.targetBlock === null ? { targetBlock: o.targetBlock as number | null } : {}),
+  });
+}
+
+function sanitizeParsedEvaluationFacts(raw: unknown): RecordedEvaluationFacts | undefined {
+  return serializeBackrunRecordingFacts(raw);
+}
+
+interface MutableFrameEntry {
+  runId?: string;
+  baseFrame: HistoricalStateStreamFrameInput;
+  connectionEpoch: number;
+  submitted: boolean;
+  readonly submissionIds: Set<string>;
+}
+
+interface RawBucket {
+  readonly targetBlock: number;
+  readonly parentBlock: number;
+  readonly parentBlockHash: string;
+  readonly parentTimestampSec?: number;
+  readonly streamName: string;
+  readonly framesByKey: Map<string, MutableFrameEntry>;
+  readonly pendingMarksByKey: Map<string, Set<string>>;
+  maxReceivedAtMs: number;
+}
+
+/**
+ * Streaming, bounded-memory parser for `state-stream-frames/v1` JSONL segments.
+ * Handles multi-segment runs > 100 MiB and single lines > 256 KiB cleanly without
+ * loading entire files into a single contiguous string, indexes frames distinctly by
+ * `(streamName, connectionEpoch, seq)`, and surfaces explicit `recordingGaps` /
+ * `incompleteRanges` for queue-full, write-error, malformed, and truncated-tail segments.
+ */
+export class StateStreamFramesStreamParser {
+  private readonly opts: ParseRecordedLiveStateStreamFramesOptions;
+  private readonly policiesByStream = new Map<string, StateStreamRecordedReplayPolicy>();
+  private readonly buckets = new Map<string, RawBucket>();
+  private readonly unparentedByKey = new Map<string, RecordedUnparentedFrame>();
+  private readonly lifecycleByKey = new Map<string, RecordedFrameLifecycleEvent[]>();
+  private readonly recordingGaps: StateStreamRecordingGapRecord[] = [];
+  private readonly streamsSeen = new Set<string>();
+  private readonly segmentFilesRead: string[] = [];
+
+  private totalLines = 0;
+  private policyLines = 0;
+  private parsedFrames = 0;
+  private lifecycleLines = 0;
+  private gapMarkerLines = 0;
+  private malformedLines = 0;
+  private truncatedTailLines = 0;
+  private duplicateFramesSkipped = 0;
+  private skippedOutOfFilter = 0;
+  private truncated = false;
+  private sawV2FrameEnvelope = false;
+  private maxObservedSegmentIndex = -1;
+  private closeMarker: RecorderCloseMarker | undefined;
+
+  private lastLineWasMalformedGapIdx = -1;
+  private lastValidKeyInSegment: StateStreamFrameBusinessKey | undefined;
+  private activeSegmentMeta: { readonly segmentPath?: string; readonly segmentIndex?: number } = {};
+  private activeCarryParts: Buffer[] = [];
+  private activeCarryBytes = 0;
+
+  constructor(opts: ParseRecordedLiveStateStreamFramesOptions = {}) {
+    this.opts = opts;
+  }
+
+  /**
+   * P0-10: Validates numeric continuity across discovered rotated segment files (`0, 1, 2, ...`).
+   * Any missing initial or middle segment records an explicit `missing_segment` gap so offline
+   * replay marks the run `incomplete_unknown` instead of silently reporting `complete`.
+   */
+  checkSegmentContinuity(segments: ReadonlyArray<{ readonly index: number; readonly path?: string }>): void {
+    if (segments.length === 0) return;
+    const sorted = [...segments].sort((a, b) => a.index - b.index);
+    let expected = 0;
+    for (const seg of sorted) {
+      if (seg.index > expected) {
+        for (let missingIdx = expected; missingIdx < seg.index; missingIdx++) {
+          this.recordingGaps.push(
+            Object.freeze({
+              reason: "missing_segment",
+              segmentIndex: missingIdx,
+              ...(seg.path ? { segmentPath: seg.path } : {}),
+              lostCount: 1,
+              timestampMs: Date.now(),
+              errorMessage: `missing rotated segment index ${missingIdx} before segment ${seg.index}`,
+            }),
+          );
+        }
+      }
+      if (seg.index > this.maxObservedSegmentIndex) {
+        this.maxObservedSegmentIndex = seg.index;
+      }
+      expected = Math.max(expected, seg.index + 1);
+    }
+  }
+
+  beginSegment(meta: { readonly segmentPath?: string; readonly segmentIndex?: number } = {}): void {
+    this.activeSegmentMeta = meta;
+    this.activeCarryParts = [];
+    this.activeCarryBytes = 0;
+    this.lastLineWasMalformedGapIdx = -1;
+    this.lastValidKeyInSegment = undefined;
+    if (meta.segmentPath) {
+      this.segmentFilesRead.push(meta.segmentPath);
+    }
+    if (meta.segmentIndex !== undefined && meta.segmentIndex > this.maxObservedSegmentIndex) {
+      this.maxObservedSegmentIndex = meta.segmentIndex;
+    }
+  }
+
+  feedBufferChunk(
+    chunk: Buffer,
+    maxBytesRemaining = Number.POSITIVE_INFINITY,
+  ): { readonly bytesConsumed: number; readonly truncated: boolean } {
+    if (chunk.length === 0) return { bytesConsumed: 0, truncated: false };
+    let truncated = false;
+    let slice = chunk;
+    if (Number.isFinite(maxBytesRemaining) && chunk.length > maxBytesRemaining) {
+      slice = chunk.subarray(0, Math.max(0, Math.floor(maxBytesRemaining)));
+      truncated = true;
+    }
+    const n = slice.length;
+    let pos = 0;
+    while (pos < n) {
+      const nlIdx = slice.indexOf(0x0a, pos);
+      if (nlIdx === -1 || nlIdx >= n) {
+        const tail = Buffer.from(slice.subarray(pos, n));
+        this.activeCarryParts.push(tail);
+        this.activeCarryBytes += tail.length;
+        break;
+      }
+      const lineChunk = slice.subarray(pos, nlIdx);
+      let lineStr: string;
+      if (this.activeCarryBytes === 0) {
+        lineStr = lineChunk.toString("utf8");
+      } else {
+        this.activeCarryParts.push(Buffer.from(lineChunk));
+        lineStr = Buffer.concat(this.activeCarryParts, this.activeCarryBytes + lineChunk.length).toString("utf8");
+        this.activeCarryParts = [];
+        this.activeCarryBytes = 0;
+      }
+      this.feedLine(lineStr, { ...this.activeSegmentMeta, isLastLineOfSegment: false });
+      pos = nlIdx + 1;
+    }
+    return { bytesConsumed: n, truncated };
+  }
+
+  endSegment(truncatedByReadLimit = false): void {
+    if (truncatedByReadLimit) {
+      this.truncated = true;
+      this.truncatedTailLines++;
+      this.recordParseGap("truncated_tail", {
+        ...this.activeSegmentMeta,
+        errorMessage: "read_max_bytes_limit_reached",
+      });
+    } else if (this.activeCarryBytes > 0) {
+      const tailStr = Buffer.concat(this.activeCarryParts, this.activeCarryBytes).toString("utf8");
+      this.feedLine(tailStr, { ...this.activeSegmentMeta, isLastLineOfSegment: true });
+    }
+    this.activeCarryParts = [];
+    this.activeCarryBytes = 0;
+    this.finishSegment(this.activeSegmentMeta);
+  }
+
+  private matchesBlockFilter(targetBlock: number): boolean {
+    if (this.opts.targetBlocks && !this.opts.targetBlocks.has(targetBlock)) return false;
+    if (this.opts.fromBlock !== undefined && targetBlock < this.opts.fromBlock) return false;
+    if (this.opts.toBlock !== undefined && targetBlock > this.opts.toBlock) return false;
+    return true;
+  }
+
+  private collectSubmissionIds(target: Set<string>, ...sources: unknown[]): void {
     for (const src of sources) {
       if (typeof src === "string" && src.trim()) {
         target.add(src.trim());
@@ -449,17 +827,18 @@ export function parseRecordedLiveStateStreamFramesJsonl(
         }
       }
     }
-  };
-  const getOrCreateBucket = (
+  }
+
+  private getOrCreateBucket(
     targetBlock: number,
     parentBlock: number,
     hashLower: string,
     streamName: string,
     parentTimestampSec: number | undefined,
     initialReceivedAtMs: number,
-  ): RawBucket => {
+  ): RawBucket {
     const bucketKey = `${targetBlock}|${streamName}|${hashLower}`;
-    let bucket = buckets.get(bucketKey);
+    let bucket = this.buckets.get(bucketKey);
     if (!bucket) {
       bucket = {
         targetBlock,
@@ -467,47 +846,274 @@ export function parseRecordedLiveStateStreamFramesJsonl(
         parentBlockHash: hashLower,
         ...(parentTimestampSec !== undefined ? { parentTimestampSec } : {}),
         streamName,
-        framesBySeq: new Map(),
-        pendingMarksBySeq: new Map(),
+        framesByKey: new Map(),
+        pendingMarksByKey: new Map(),
         maxReceivedAtMs: initialReceivedAtMs,
       };
-      buckets.set(bucketKey, bucket);
+      this.buckets.set(bucketKey, bucket);
     }
     return bucket;
-  };
-  const buckets = new Map<string, RawBucket>();
-  const streamsSeen = new Set<string>();
-  let totalLines = 0;
-  let policyLines = 0;
-  let parsedFrames = 0;
-  let malformedLines = 0;
-  let skippedOutOfFilter = 0;
+  }
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!.trim();
-    if (!line) continue;
-    totalLines++;
+  private recordParseGap(
+    reason: StateStreamRecordingGapReason,
+    meta: { readonly segmentPath?: string; readonly segmentIndex?: number; readonly errorMessage?: string },
+  ): number {
+    const gap: StateStreamRecordingGapRecord = Object.freeze({
+      reason,
+      ...(meta.segmentIndex !== undefined ? { segmentIndex: meta.segmentIndex } : {}),
+      ...(meta.segmentPath ? { segmentPath: meta.segmentPath } : {}),
+      ...(this.lastValidKeyInSegment ? { firstKey: this.lastValidKeyInSegment } : {}),
+      lostCount: 1,
+      timestampMs: Date.now(),
+      ...(meta.errorMessage ? { errorMessage: meta.errorMessage } : {}),
+    });
+    this.recordingGaps.push(gap);
+    return this.recordingGaps.length - 1;
+  }
+
+  feedLine(
+    rawLine: string,
+    meta: {
+      readonly segmentPath?: string;
+      readonly segmentIndex?: number;
+      readonly isLastLineOfSegment?: boolean;
+    } = {},
+  ): void {
+    const line = rawLine.trim();
+    if (!line) return;
+    this.totalLines++;
+    this.lastLineWasMalformedGapIdx = -1;
+
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
-    } catch {
-      malformedLines++;
-      continue;
+    } catch (err) {
+      this.malformedLines++;
+      const isTail = meta.isLastLineOfSegment === true;
+      if (isTail) this.truncatedTailLines++;
+      const idx = this.recordParseGap(isTail ? "truncated_tail" : "malformed_record", {
+        ...meta,
+        errorMessage: err instanceof Error ? err.message : "json_parse_error",
+      });
+      this.lastLineWasMalformedGapIdx = idx;
+      return;
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      malformedLines++;
-      continue;
+      this.malformedLines++;
+      const isTail = meta.isLastLineOfSegment === true;
+      if (isTail) this.truncatedTailLines++;
+      const idx = this.recordParseGap(isTail ? "truncated_tail" : "malformed_record", {
+        ...meta,
+        errorMessage: "non_object_jsonl_line",
+      });
+      this.lastLineWasMalformedGapIdx = idx;
+      return;
     }
     const obj = parsed as Record<string, unknown>;
+    const runId = typeof obj.runId === "string" && obj.runId.trim() ? obj.runId.trim() : undefined;
+
     if (obj.type === "policy") {
       const sName = typeof obj.streamName === "string" && obj.streamName.trim() ? obj.streamName.trim() : "bombora";
       if (obj.policy && typeof obj.policy === "object" && !Array.isArray(obj.policy)) {
-        policiesByStream.set(sName, Object.freeze({ ...(obj.policy as StateStreamRecordedReplayPolicy) }));
-        policyLines++;
+        this.policiesByStream.set(sName, Object.freeze({ ...(obj.policy as StateStreamRecordedReplayPolicy) }));
+        this.policyLines++;
       } else {
-        malformedLines++;
+        this.malformedLines++;
+        this.lastLineWasMalformedGapIdx = this.recordParseGap("malformed_record", {
+          ...meta,
+          errorMessage: "invalid_policy_record",
+        });
       }
-      continue;
+      return;
+    }
+
+    if (obj.type === "recorder_close") {
+      const finalSegmentIndex =
+        typeof obj.finalSegmentIndex === "number" && Number.isSafeInteger(obj.finalSegmentIndex) && obj.finalSegmentIndex >= 0
+          ? obj.finalSegmentIndex
+          : 0;
+      const recordedFrames =
+        typeof obj.recordedFrames === "number" && Number.isSafeInteger(obj.recordedFrames) && obj.recordedFrames >= 0
+          ? obj.recordedFrames
+          : 0;
+      const recordedUnparentedFrames =
+        typeof obj.recordedUnparentedFrames === "number" && Number.isSafeInteger(obj.recordedUnparentedFrames) && obj.recordedUnparentedFrames >= 0
+          ? obj.recordedUnparentedFrames
+          : 0;
+      const recordedSubmittedFrames =
+        typeof obj.recordedSubmittedFrames === "number" && Number.isSafeInteger(obj.recordedSubmittedFrames) && obj.recordedSubmittedFrames >= 0
+          ? obj.recordedSubmittedFrames
+          : 0;
+      const recordedSubmittedMarks =
+        typeof obj.recordedSubmittedMarks === "number" && Number.isSafeInteger(obj.recordedSubmittedMarks) && obj.recordedSubmittedMarks >= 0
+          ? obj.recordedSubmittedMarks
+          : 0;
+      const recordedLifecycleEvents =
+        typeof obj.recordedLifecycleEvents === "number" && Number.isSafeInteger(obj.recordedLifecycleEvents) && obj.recordedLifecycleEvents >= 0
+          ? obj.recordedLifecycleEvents
+          : 0;
+      const writeErrors =
+        typeof obj.writeErrors === "number" && Number.isSafeInteger(obj.writeErrors) && obj.writeErrors >= 0
+          ? obj.writeErrors
+          : 0;
+      const queueDropped =
+        typeof obj.queueDropped === "number" && Number.isSafeInteger(obj.queueDropped) && obj.queueDropped >= 0
+          ? obj.queueDropped
+          : 0;
+      this.closeMarker = Object.freeze({
+        ...(runId ? { runId } : {}),
+        finalSegmentIndex,
+        recordedFrames,
+        recordedUnparentedFrames,
+        recordedSubmittedFrames,
+        recordedSubmittedMarks,
+        recordedLifecycleEvents,
+        writeErrors,
+        queueDropped,
+        clean: obj.clean === true,
+        ...(typeof obj.closedAtMs === "number" && Number.isFinite(obj.closedAtMs) ? { closedAtMs: obj.closedAtMs } : {}),
+      });
+      return;
+    }
+
+    if (obj.type === "recording_gap") {
+      const rawReason = obj.reason;
+      const reason: StateStreamRecordingGapReason =
+        rawReason === "queue_full" ||
+        rawReason === "write_error" ||
+        rawReason === "truncated_tail" ||
+        rawReason === "malformed_record" ||
+        rawReason === "missing_segment" ||
+        rawReason === "missing_close_marker" ||
+        rawReason === "unclean_close" ||
+        rawReason === "count_mismatch" ||
+        rawReason === "missing_lifecycle" ||
+        rawReason === "missing_correlation_epoch"
+          ? rawReason
+          : "write_error";
+      const lostCount =
+        typeof obj.lostCount === "number" && Number.isFinite(obj.lostCount) && obj.lostCount >= 0
+          ? Math.trunc(obj.lostCount)
+          : 1;
+      const firstKey = parseBusinessKeyObj(obj.firstKey);
+      const lastKey = parseBusinessKeyObj(obj.lastKey);
+      this.recordingGaps.push(
+        Object.freeze({
+          reason,
+          ...(runId ? { runId } : {}),
+          ...(typeof obj.streamName === "string" && obj.streamName ? { streamName: obj.streamName } : {}),
+          ...(typeof obj.segmentIndex === "number" && Number.isSafeInteger(obj.segmentIndex)
+            ? { segmentIndex: obj.segmentIndex }
+            : meta.segmentIndex !== undefined
+              ? { segmentIndex: meta.segmentIndex }
+              : {}),
+          ...(typeof obj.segmentPath === "string" && obj.segmentPath
+            ? { segmentPath: obj.segmentPath }
+            : meta.segmentPath
+              ? { segmentPath: meta.segmentPath }
+              : {}),
+          ...(firstKey ? { firstKey } : {}),
+          ...(lastKey ? { lastKey } : {}),
+          lostCount,
+          timestampMs: typeof obj.timestampMs === "number" && Number.isFinite(obj.timestampMs) ? obj.timestampMs : 0,
+          ...(typeof obj.errorMessage === "string" && obj.errorMessage ? { errorMessage: obj.errorMessage } : {}),
+        }),
+      );
+      this.gapMarkerLines++;
+      return;
+    }
+
+    if (obj.type === "frame_lifecycle") {
+      const streamName =
+        (typeof obj.streamName === "string" && obj.streamName.trim()) || "bombora";
+      const seq = obj.seq;
+      const lifecycleOutcome = obj.lifecycleOutcome;
+      if (
+        typeof seq !== "number" ||
+        !Number.isSafeInteger(seq) ||
+        typeof lifecycleOutcome !== "string" ||
+        !lifecycleOutcome
+      ) {
+        this.malformedLines++;
+        this.lastLineWasMalformedGapIdx = this.recordParseGap("malformed_record", {
+          ...meta,
+          errorMessage: "invalid_frame_lifecycle_record",
+        });
+        return;
+      }
+      const targetBlock =
+        typeof obj.targetBlock === "number" && Number.isSafeInteger(obj.targetBlock)
+          ? obj.targetBlock
+          : obj.targetBlock === null
+            ? null
+            : undefined;
+      if (typeof targetBlock === "number" && !this.matchesBlockFilter(targetBlock)) {
+        this.skippedOutOfFilter++;
+        return;
+      }
+      const connectionEpoch = normalizeConnectionEpoch(obj.connectionEpoch);
+      const key = makeFrameBusinessKeyString(streamName, connectionEpoch, seq);
+      const recordingFacts = sanitizeParsedEvaluationFacts(obj.recordingFacts);
+      const ev: RecordedFrameLifecycleEvent = Object.freeze({
+        ...(runId ? { runId } : {}),
+        streamName,
+        connectionEpoch,
+        seq,
+        ...(targetBlock !== undefined ? { targetBlock } : {}),
+        ...(typeof obj.parentBlock === "number" || obj.parentBlock === null
+          ? { parentBlock: obj.parentBlock as number | null }
+          : {}),
+        ...(typeof obj.parentBlockHash === "string"
+          ? { parentBlockHash: obj.parentBlockHash.toLowerCase() }
+          : obj.parentBlockHash === null
+            ? { parentBlockHash: null }
+            : {}),
+        lifecycleOutcome: lifecycleOutcome as StateStreamFrameLifecycleOutcome,
+        ...(typeof obj.recordedAtMs === "number" ? { recordedAtMs: obj.recordedAtMs } : {}),
+        ...(typeof obj.receivedAtMs === "number" ? { receivedAtMs: obj.receivedAtMs } : {}),
+        ...(typeof obj.reason === "string" ? { reason: obj.reason } : {}),
+        ...(typeof obj.evalOutcome === "string" ? { evalOutcome: obj.evalOutcome } : {}),
+        ...(typeof obj.evalMs === "number" ? { evalMs: obj.evalMs } : {}),
+        ...(typeof obj.preemptedBySeq === "number" ? { preemptedBySeq: obj.preemptedBySeq } : {}),
+        ...(typeof obj.coalescedBySeq === "number" ? { coalescedBySeq: obj.coalescedBySeq } : {}),
+        ...(typeof obj.submissionId === "string" ? { submissionId: obj.submissionId } : {}),
+        ...(typeof obj.signalId === "string" ? { signalId: obj.signalId } : {}),
+        ...(typeof obj.wave === "number" ? { wave: obj.wave } : {}),
+        ...(typeof obj.revision === "number" || obj.revision === null
+          ? { revision: obj.revision as number | null }
+          : {}),
+        ...(typeof obj.disposition === "string" ? { disposition: obj.disposition } : {}),
+        ...(obj.winningWave !== undefined && typeof obj.winningWave === "object"
+          ? { winningWave: obj.winningWave as Record<string, unknown> | null }
+          : {}),
+        ...(obj.r2WitnessFunnel && typeof obj.r2WitnessFunnel === "object" && !Array.isArray(obj.r2WitnessFunnel)
+          ? { r2WitnessFunnel: obj.r2WitnessFunnel as Record<string, unknown> }
+          : {}),
+        ...(obj.enumBreakdown && typeof obj.enumBreakdown === "object" && !Array.isArray(obj.enumBreakdown)
+          ? { enumBreakdown: obj.enumBreakdown as Record<string, unknown> }
+          : {}),
+        ...(recordingFacts ? { recordingFacts } : {}),
+        ...(obj.builderResponse && typeof obj.builderResponse === "object" && !Array.isArray(obj.builderResponse)
+          ? { builderResponse: obj.builderResponse as Record<string, unknown> }
+          : {}),
+      });
+      let list = this.lifecycleByKey.get(key);
+      if (!list) {
+        list = [];
+        this.lifecycleByKey.set(key, list);
+      }
+      list.push(ev);
+      this.lifecycleLines++;
+      this.streamsSeen.add(streamName);
+      this.lastValidKeyInSegment = {
+        ...(runId ? { runId } : {}),
+        streamName,
+        connectionEpoch,
+        seq,
+        ...(targetBlock !== undefined ? { targetBlock } : {}),
+      };
+      return;
     }
 
     if (obj.type === "frame_submitted_mark") {
@@ -526,51 +1132,134 @@ export function parseRecordedLiveStateStreamFramesJsonl(
         typeof seq !== "number" ||
         !Number.isSafeInteger(seq)
       ) {
-        malformedLines++;
-        continue;
+        this.malformedLines++;
+        this.lastLineWasMalformedGapIdx = this.recordParseGap("malformed_record", {
+          ...meta,
+          errorMessage: "invalid_frame_submitted_mark",
+        });
+        return;
       }
-      if (opts?.targetBlocks && !opts.targetBlocks.has(targetBlock)) {
-        skippedOutOfFilter++;
-        continue;
-      }
-      if (opts?.fromBlock !== undefined && targetBlock < opts.fromBlock) {
-        skippedOutOfFilter++;
-        continue;
-      }
-      if (opts?.toBlock !== undefined && targetBlock > opts.toBlock) {
-        skippedOutOfFilter++;
-        continue;
+      if (!this.matchesBlockFilter(targetBlock)) {
+        this.skippedOutOfFilter++;
+        return;
       }
       const streamName =
         (typeof obj.streamName === "string" && obj.streamName.trim()) || "bombora";
+      const hasExplicitEpoch = typeof obj.connectionEpoch === "number" && Number.isSafeInteger(obj.connectionEpoch);
+      const connectionEpoch = normalizeConnectionEpoch(obj.connectionEpoch);
+      const frameKey = makeBucketFrameKey(connectionEpoch, seq);
       const hashLower = parentBlockHash.toLowerCase();
-      const bucket = getOrCreateBucket(targetBlock, parentBlock, hashLower, streamName, undefined, -Infinity);
-      const existingEntry = bucket.framesBySeq.get(seq);
+      const bucket = this.getOrCreateBucket(targetBlock, parentBlock, hashLower, streamName, undefined, -Infinity);
+      let existingEntry = bucket.framesByKey.get(frameKey);
+      if (!existingEntry && !hasExplicitEpoch) {
+        for (const entry of bucket.framesByKey.values()) {
+          if (entry.baseFrame.seq === seq) {
+            existingEntry = entry;
+            break;
+          }
+        }
+      }
       if (existingEntry) {
         existingEntry.submitted = true;
-        collectSubmissionIds(existingEntry.submissionIds, obj.submissionId, obj.submissionIds);
+        this.collectSubmissionIds(existingEntry.submissionIds, obj.submissionId, obj.submissionIds);
       } else {
-        let pendingIds = bucket.pendingMarksBySeq.get(seq);
+        let pendingIds = bucket.pendingMarksByKey.get(frameKey);
         if (!pendingIds) {
           pendingIds = new Set();
-          bucket.pendingMarksBySeq.set(seq, pendingIds);
+          bucket.pendingMarksByKey.set(frameKey, pendingIds);
         }
-        collectSubmissionIds(pendingIds, obj.submissionId, obj.submissionIds);
+        this.collectSubmissionIds(pendingIds, obj.submissionId, obj.submissionIds);
       }
-      streamsSeen.add(streamName);
-      continue;
+      this.streamsSeen.add(streamName);
+      this.lastValidKeyInSegment = {
+        ...(runId ? { runId } : {}),
+        streamName,
+        connectionEpoch,
+        seq,
+        targetBlock,
+      };
+      return;
     }
 
     const frameObj =
       obj.type === "frame" && obj.frame && typeof obj.frame === "object" && !Array.isArray(obj.frame)
         ? (obj.frame as Record<string, unknown>)
         : obj;
-    const targetBlock = frameObj.targetBlock;
-    const seq = frameObj.seq;
+    if (
+      obj.type === "frame" &&
+      typeof obj.connectionEpoch === "number" &&
+      typeof obj.seq === "number"
+    ) {
+      this.sawV2FrameEnvelope = true;
+    }
+    const streamName =
+      (typeof obj.streamName === "string" && obj.streamName.trim()) ||
+      (typeof frameObj.streamName === "string" && frameObj.streamName.trim()) ||
+      "bombora";
+    const connectionEpoch = normalizeConnectionEpoch(obj.connectionEpoch ?? frameObj.connectionEpoch);
+    const seq = frameObj.seq ?? obj.seq;
     const receivedAtMs = frameObj.receivedAtMs;
     const earliestExpiresAtMs = frameObj.earliestExpiresAtMs;
+    const targetBlock = frameObj.targetBlock;
     const parentBlock = obj.parentBlock;
     const parentBlockHash = obj.parentBlockHash;
+    const unparentedReason =
+      typeof obj.unparentedReason === "string" && obj.unparentedReason.trim()
+        ? obj.unparentedReason.trim()
+        : undefined;
+
+    // Unparented frame recorded explicitly (e.g. `no_parent_head`, `stale_target_block`, `missing_target_block`).
+    if (
+      unparentedReason !== undefined &&
+      typeof seq === "number" &&
+      Number.isSafeInteger(seq) &&
+      typeof receivedAtMs === "number" &&
+      Number.isFinite(receivedAtMs)
+    ) {
+      const tb = typeof targetBlock === "number" && Number.isSafeInteger(targetBlock) ? targetBlock : null;
+      if (tb !== null && !this.matchesBlockFilter(tb)) {
+        this.skippedOutOfFilter++;
+        return;
+      }
+      const key = makeFrameBusinessKeyString(streamName, connectionEpoch, seq);
+      if (!this.unparentedByKey.has(key)) {
+        this.unparentedByKey.set(
+          key,
+          Object.freeze({
+            ...(runId ? { runId } : {}),
+            streamName,
+            connectionEpoch,
+            seq,
+            targetBlock: tb,
+            parentBlock: null,
+            parentBlockHash: null,
+            ...(typeof obj.observedHeadBlock === "number" ? { observedHeadBlock: obj.observedHeadBlock } : {}),
+            ...(typeof obj.observedHeadHash === "string"
+              ? { observedHeadHash: obj.observedHeadHash.toLowerCase() }
+              : {}),
+            unparentedReason,
+            frame: Object.freeze({
+              ...(frameObj as unknown as HistoricalStateStreamFrameInput),
+              ...(runId ? { runId } : {}),
+              connectionEpoch,
+              unparentedReason,
+            }),
+          }),
+        );
+      } else {
+        this.duplicateFramesSkipped++;
+      }
+      this.streamsSeen.add(streamName);
+      this.lastValidKeyInSegment = {
+        ...(runId ? { runId } : {}),
+        streamName,
+        connectionEpoch,
+        seq,
+        targetBlock: tb,
+      };
+      return;
+    }
+
     if (
       typeof targetBlock !== "number" ||
       !Number.isSafeInteger(targetBlock) ||
@@ -586,36 +1275,32 @@ export function parseRecordedLiveStateStreamFramesJsonl(
       typeof earliestExpiresAtMs !== "number" ||
       !Number.isFinite(earliestExpiresAtMs)
     ) {
-      malformedLines++;
-      continue;
+      this.malformedLines++;
+      const isTail = meta.isLastLineOfSegment === true;
+      if (isTail) this.truncatedTailLines++;
+      this.lastLineWasMalformedGapIdx = this.recordParseGap(isTail ? "truncated_tail" : "malformed_record", {
+        ...meta,
+        errorMessage: "invalid_frame_record_fields",
+      });
+      return;
     }
-    if (opts?.targetBlocks && !opts.targetBlocks.has(targetBlock)) {
-      skippedOutOfFilter++;
-      continue;
+    if (!this.matchesBlockFilter(targetBlock)) {
+      this.skippedOutOfFilter++;
+      return;
     }
-    if (opts?.fromBlock !== undefined && targetBlock < opts.fromBlock) {
-      skippedOutOfFilter++;
-      continue;
-    }
-    if (opts?.toBlock !== undefined && targetBlock > opts.toBlock) {
-      skippedOutOfFilter++;
-      continue;
-    }
-    const streamName =
-      (typeof obj.streamName === "string" && obj.streamName.trim()) ||
-      (typeof frameObj.streamName === "string" && frameObj.streamName.trim()) ||
-      "bombora";
     const hashLower = parentBlockHash.toLowerCase();
     const parentTs =
       typeof obj.parentTimestampSec === "number" && Number.isSafeInteger(obj.parentTimestampSec)
         ? obj.parentTimestampSec
         : undefined;
-    const bucket = getOrCreateBucket(targetBlock, parentBlock, hashLower, streamName, parentTs, receivedAtMs);
+    const bucket = this.getOrCreateBucket(targetBlock, parentBlock, hashLower, streamName, parentTs, receivedAtMs);
     const isSubmitted = obj.submitted === true || frameObj.submitted === true;
-    const existingEntry = bucket.framesBySeq.get(seq);
+    const frameKey = makeBucketFrameKey(connectionEpoch, seq);
+    const existingEntry = bucket.framesByKey.get(frameKey);
     if (existingEntry) {
+      this.duplicateFramesSkipped++;
       if (isSubmitted) existingEntry.submitted = true;
-      collectSubmissionIds(
+      this.collectSubmissionIds(
         existingEntry.submissionIds,
         obj.submissionId,
         obj.submissionIds,
@@ -624,125 +1309,551 @@ export function parseRecordedLiveStateStreamFramesJsonl(
       );
     } else {
       const submissionIds = new Set<string>();
-      collectSubmissionIds(
+      this.collectSubmissionIds(
         submissionIds,
         obj.submissionId,
         obj.submissionIds,
         frameObj.submissionId,
         frameObj.submissionIds,
       );
-      const pendingMarkIds = bucket.pendingMarksBySeq.get(seq);
+      const pendingMarkIds = bucket.pendingMarksByKey.get(frameKey);
       if (pendingMarkIds) {
         for (const id of pendingMarkIds) submissionIds.add(id);
-        bucket.pendingMarksBySeq.delete(seq);
+        bucket.pendingMarksByKey.delete(frameKey);
       }
-      bucket.framesBySeq.set(seq, {
-        baseFrame: frameObj as unknown as HistoricalStateStreamFrameInput,
+      const baseFrameObj =
+        frameObj.connectionEpoch === connectionEpoch && (!runId || frameObj.runId === runId)
+          ? (frameObj as unknown as HistoricalStateStreamFrameInput)
+          : ({
+              ...(frameObj as unknown as HistoricalStateStreamFrameInput),
+              connectionEpoch,
+              ...(runId ? { runId } : {}),
+            } as HistoricalStateStreamFrameInput);
+      bucket.framesByKey.set(frameKey, {
+        ...(runId ? { runId } : {}),
+        baseFrame: baseFrameObj,
+        connectionEpoch,
         submitted: isSubmitted || pendingMarkIds !== undefined,
         submissionIds,
       });
-      parsedFrames++;
+      this.parsedFrames++;
     }
     if (receivedAtMs > bucket.maxReceivedAtMs) bucket.maxReceivedAtMs = receivedAtMs;
-    streamsSeen.add(streamName);
+    this.streamsSeen.add(streamName);
+    this.lastValidKeyInSegment = {
+      ...(runId ? { runId } : {}),
+      streamName,
+      connectionEpoch,
+      seq,
+      targetBlock,
+    };
   }
 
-  // If a reorg produced two parentBlockHashes for the same (targetBlock, streamName),
-  // pick the bucket with the latest receivedAtMs (tie-break by frame count).
-  const canonicalByBlockStream = new Map<string, RawBucket>();
-  for (const bucket of buckets.values()) {
-    if (bucket.framesBySeq.size === 0) continue;
-    const key = `${bucket.targetBlock}|${bucket.streamName}`;
-    const existing = canonicalByBlockStream.get(key);
-    if (
-      !existing ||
-      bucket.maxReceivedAtMs > existing.maxReceivedAtMs ||
-      (bucket.maxReceivedAtMs === existing.maxReceivedAtMs && bucket.framesBySeq.size > existing.framesBySeq.size)
-    ) {
-      canonicalByBlockStream.set(key, bucket);
+  finishSegment(meta: { readonly segmentPath?: string; readonly segmentIndex?: number } = {}): void {
+    if (this.lastLineWasMalformedGapIdx >= 0) {
+      const g = this.recordingGaps[this.lastLineWasMalformedGapIdx];
+      if (g && g.reason === "malformed_record") {
+        this.recordingGaps[this.lastLineWasMalformedGapIdx] = Object.freeze({
+          ...g,
+          reason: "truncated_tail",
+          ...(meta.segmentPath && !g.segmentPath ? { segmentPath: meta.segmentPath } : {}),
+          ...(meta.segmentIndex !== undefined && g.segmentIndex === undefined ? { segmentIndex: meta.segmentIndex } : {}),
+        });
+        this.truncatedTailLines++;
+      }
     }
+    this.lastLineWasMalformedGapIdx = -1;
+    this.lastValidKeyInSegment = undefined;
   }
 
-  const maxPerBundle =
-    opts?.maxFramesPerBundle !== undefined && Number.isSafeInteger(opts.maxFramesPerBundle) && opts.maxFramesPerBundle > 0
-      ? opts.maxFramesPerBundle
-      : Infinity;
+  feedString(raw: string, meta: { readonly segmentPath?: string; readonly segmentIndex?: number } = {}): void {
+    const segIdx = meta.segmentIndex ?? 0;
+    if (segIdx > this.maxObservedSegmentIndex) {
+      this.maxObservedSegmentIndex = segIdx;
+    }
+    let start = 0;
+    const len = raw.length;
+    while (start < len) {
+      const nl = raw.indexOf("\n", start);
+      if (nl === -1) {
+        this.feedLine(raw.slice(start), { ...meta, segmentIndex: segIdx, isLastLineOfSegment: true });
+        break;
+      }
+      this.feedLine(raw.slice(start, nl), { ...meta, segmentIndex: segIdx, isLastLineOfSegment: false });
+      start = nl + 1;
+    }
+    this.finishSegment({ ...meta, segmentIndex: segIdx });
+  }
 
-  const bundles: HistoricalStateStreamReplayBundle[] = [...canonicalByBlockStream.values()]
-    .sort((a, b) => a.targetBlock - b.targetBlock || a.streamName.localeCompare(b.streamName))
-    .map((bucket) => {
-      const materialized: HistoricalStateStreamFrameInput[] = [];
-      for (const entry of bucket.framesBySeq.values()) {
-        const ids = [...entry.submissionIds];
-        if (entry.submitted || ids.length > 0) {
-          materialized.push(
+  feedFileSync(
+    filePath: string,
+    opts: {
+      readonly segmentIndex?: number;
+      readonly maxBytesRemaining?: number;
+    } = {},
+  ): { readonly bytesRead: number; readonly truncated: boolean } {
+    const resolved = resolve(filePath);
+    const segIdx = opts.segmentIndex ?? inferSegmentIndexFromPath(resolved, 0);
+    this.beginSegment({ segmentPath: resolved, segmentIndex: segIdx });
+    const maxBytesRemaining = opts.maxBytesRemaining ?? Number.POSITIVE_INFINITY;
+    const chunkSize = 1024 * 1024;
+    const buf = Buffer.allocUnsafe(chunkSize);
+    const fd = openSync(resolved, "r");
+    let bytesReadTotal = 0;
+    let fileTruncated = false;
+
+    try {
+      while (true) {
+        const remaining = maxBytesRemaining - bytesReadTotal;
+        if (remaining <= 0) {
+          const probe = readSync(fd, buf, 0, 1, null);
+          if (probe > 0) {
+            fileTruncated = true;
+          }
+          break;
+        }
+        const toRead = Math.min(chunkSize, remaining);
+        const n = readSync(fd, buf, 0, toRead, null);
+        if (n <= 0) break;
+        bytesReadTotal += n;
+        this.feedBufferChunk(buf.subarray(0, n));
+      }
+    } finally {
+      closeSync(fd);
+    }
+
+    this.endSegment(fileTruncated);
+    return { bytesRead: bytesReadTotal, truncated: fileTruncated };
+  }
+
+  finalize(): ParsedRecordedLiveStateStreamFrames {
+    // If a reorg produced two parentBlockHashes for the same (targetBlock, streamName),
+    // pick the bucket with the latest receivedAtMs (tie-break by frame count).
+    const canonicalByBlockStream = new Map<string, RawBucket>();
+    for (const bucket of this.buckets.values()) {
+      if (bucket.framesByKey.size === 0) continue;
+      const key = `${bucket.targetBlock}|${bucket.streamName}`;
+      const existing = canonicalByBlockStream.get(key);
+      if (
+        !existing ||
+        bucket.maxReceivedAtMs > existing.maxReceivedAtMs ||
+        (bucket.maxReceivedAtMs === existing.maxReceivedAtMs && bucket.framesByKey.size > existing.framesByKey.size)
+      ) {
+        canonicalByBlockStream.set(key, bucket);
+      }
+    }
+
+    const maxPerBundle =
+      this.opts.maxFramesPerBundle !== undefined &&
+      Number.isSafeInteger(this.opts.maxFramesPerBundle) &&
+      this.opts.maxFramesPerBundle > 0
+        ? this.opts.maxFramesPerBundle
+        : Infinity;
+
+    const frozenLifecycleByKey = new Map<string, readonly RecordedFrameLifecycleEvent[]>();
+    for (const [k, list] of this.lifecycleByKey.entries()) {
+      frozenLifecycleByKey.set(k, Object.freeze([...list]));
+    }
+
+    const bundles: HistoricalStateStreamReplayBundle[] = [...canonicalByBlockStream.values()]
+      .sort((a, b) => a.targetBlock - b.targetBlock || a.streamName.localeCompare(b.streamName))
+      .map((bucket) => {
+        const materialized: HistoricalStateStreamFrameInput[] = [];
+        for (const entry of bucket.framesByKey.values()) {
+          const ids = [...entry.submissionIds];
+          const bizKey = makeFrameBusinessKeyString(bucket.streamName, entry.connectionEpoch, entry.baseFrame.seq);
+          const lifecycles = frozenLifecycleByKey.get(bizKey);
+          let evaluationFacts: RecordedEvaluationFacts | undefined;
+          let evalOutcome: string | undefined;
+          let r2WitnessFunnel: Record<string, unknown> | undefined;
+          let enumBreakdown: Record<string, unknown> | undefined;
+          let lifecycleSubmitted = false;
+          if (lifecycles && lifecycles.length > 0) {
+            for (const lc of lifecycles) {
+              if (lc.recordingFacts) evaluationFacts = lc.recordingFacts;
+              if (lc.evalOutcome) evalOutcome = lc.evalOutcome;
+              if (lc.r2WitnessFunnel) r2WitnessFunnel = lc.r2WitnessFunnel;
+              if (lc.enumBreakdown) enumBreakdown = lc.enumBreakdown;
+              if (lc.lifecycleOutcome === "submitted") lifecycleSubmitted = true;
+              if (lc.submissionId && !entry.submissionIds.has(lc.submissionId)) {
+                entry.submissionIds.add(lc.submissionId);
+                ids.push(lc.submissionId);
+              }
+            }
+          }
+          const isSub = entry.submitted || lifecycleSubmitted;
+          if (
+            isSub ||
+            ids.length > 0 ||
+            lifecycles !== undefined ||
+            evaluationFacts !== undefined ||
+            entry.runId !== undefined
+          ) {
+            materialized.push(
+              Object.freeze({
+                ...entry.baseFrame,
+                ...(entry.runId ? { runId: entry.runId } : {}),
+                connectionEpoch: entry.connectionEpoch,
+                ...(isSub ? { submitted: true } : {}),
+                ...(ids.length > 0 ? { submissionIds: Object.freeze(ids) } : {}),
+                ...(lifecycles ? { lifecycleOutcomes: lifecycles } : {}),
+                ...(evaluationFacts ? { evaluationFacts } : {}),
+                ...(evalOutcome ? { evalOutcome } : {}),
+                ...(r2WitnessFunnel ? { r2WitnessFunnel } : {}),
+                ...(enumBreakdown ? { enumBreakdown } : {}),
+              }),
+            );
+          } else {
+            materialized.push(entry.baseFrame);
+          }
+        }
+        const chronological = materialized.sort(
+          (a, b) =>
+            a.receivedAtMs - b.receivedAtMs ||
+            (a.connectionEpoch ?? 1) - (b.connectionEpoch ?? 1) ||
+            a.seq - b.seq,
+        );
+        let retainedFrames: HistoricalStateStreamFrameInput[];
+        if (!Number.isFinite(maxPerBundle) || chronological.length <= maxPerBundle) {
+          retainedFrames = chronological;
+        } else {
+          const submittedFrames = chronological.filter((f) => f.submitted === true);
+          if (submittedFrames.length >= maxPerBundle) {
+            retainedFrames = submittedFrames.slice(0, maxPerBundle);
+          } else {
+            const remaining = maxPerBundle - submittedFrames.length;
+            const nonSubmitted = chronological.filter((f) => f.submitted !== true).slice(0, remaining);
+            retainedFrames = [...submittedFrames, ...nonSubmitted].sort(
+              (a, b) =>
+                a.receivedAtMs - b.receivedAtMs ||
+                (a.connectionEpoch ?? 1) - (b.connectionEpoch ?? 1) ||
+                a.seq - b.seq,
+            );
+          }
+        }
+        const policy = this.policiesByStream.get(bucket.streamName);
+        return Object.freeze({
+          schema: "state-stream-replay-bundle/v1" as const,
+          parentBlock: bucket.parentBlock,
+          parentBlockHash: bucket.parentBlockHash,
+          ...(bucket.parentTimestampSec !== undefined ? { parentTimestampSec: bucket.parentTimestampSec } : {}),
+          streamName: bucket.streamName,
+          ...(policy ? { policy } : {}),
+          frames: Object.freeze(retainedFrames),
+        });
+      });
+
+    const bundlesByBlock = new Map<number, HistoricalStateStreamReplayBundle[]>();
+    for (const b of bundles) {
+      const targetBlock = b.parentBlock + 1;
+      let list = bundlesByBlock.get(targetBlock);
+      if (!list) {
+        list = [];
+        bundlesByBlock.set(targetBlock, list);
+      }
+      list.push(b);
+    }
+    const frozenByBlock = new Map<number, readonly HistoricalStateStreamReplayBundle[]>();
+    for (const [blk, list] of bundlesByBlock.entries()) {
+      frozenByBlock.set(blk, Object.freeze(list));
+    }
+
+    const unparentedList = Object.freeze([...this.unparentedByKey.values()]);
+    const allGaps: StateStreamRecordingGapRecord[] = [...this.recordingGaps];
+
+    // P0-08(D): Reconcile recorded input business keys `(streamName, connectionEpoch, seq)`
+    // against recorded lifecycle keys whenever lifecycle recording is active or required.
+    const missingLifecycleKeys: string[] = [];
+    const lifecycleCoverageActive =
+      this.opts.requireLifecycleCoverage === true ||
+      this.lifecycleLines > 0 ||
+      (this.closeMarker !== undefined && this.closeMarker.recordedLifecycleEvents > 0);
+    if (lifecycleCoverageActive) {
+      const inputKeys = new Map<string, StateStreamFrameBusinessKey>();
+      for (const bucket of canonicalByBlockStream.values()) {
+        for (const entry of bucket.framesByKey.values()) {
+          const k = makeFrameBusinessKeyString(bucket.streamName, entry.connectionEpoch, entry.baseFrame.seq);
+          if (!inputKeys.has(k)) {
+            inputKeys.set(k, {
+              ...(entry.runId ? { runId: entry.runId } : {}),
+              streamName: bucket.streamName,
+              connectionEpoch: entry.connectionEpoch,
+              seq: entry.baseFrame.seq,
+              targetBlock: bucket.targetBlock,
+            });
+          }
+        }
+      }
+      for (const up of unparentedList) {
+        const k = makeFrameBusinessKeyString(up.streamName, up.connectionEpoch, up.seq);
+        if (!inputKeys.has(k)) {
+          inputKeys.set(k, {
+            ...(up.runId ? { runId: up.runId } : {}),
+            streamName: up.streamName,
+            connectionEpoch: up.connectionEpoch,
+            seq: up.seq,
+            targetBlock: up.targetBlock,
+          });
+        }
+      }
+      let firstMissingKey: StateStreamFrameBusinessKey | undefined;
+      let lastMissingKey: StateStreamFrameBusinessKey | undefined;
+      for (const [k, bizKey] of inputKeys.entries()) {
+        if (!this.lifecycleByKey.has(k)) {
+          missingLifecycleKeys.push(k);
+          if (!firstMissingKey) firstMissingKey = bizKey;
+          lastMissingKey = bizKey;
+        }
+      }
+      if (missingLifecycleKeys.length > 0) {
+        allGaps.push(
+          Object.freeze({
+            reason: "missing_lifecycle",
+            ...(firstMissingKey?.streamName ? { streamName: firstMissingKey.streamName } : {}),
+            ...(firstMissingKey ? { firstKey: firstMissingKey } : {}),
+            ...(lastMissingKey ? { lastKey: lastMissingKey } : {}),
+            lostCount: missingLifecycleKeys.length,
+            timestampMs: Date.now(),
+            errorMessage: `${missingLifecycleKeys.length} recorded input frame(s) missing lifecycle records`,
+          }),
+        );
+      }
+    }
+
+    // P0-10: End-to-end `recorder_close` integrity check (clean close, finalSegmentIndex, counts).
+    // Preserves backward compatibility with legacy v1 pre-Wave5 fixtures that lack top-level v2
+    // envelopes, rotated segments, and lifecycle events unless `requireCloseMarker: true` is passed.
+    const hasBlockFilter = Boolean(
+      this.opts.targetBlocks || this.opts.fromBlock !== undefined || this.opts.toBlock !== undefined,
+    );
+    const totalInputFramesRead = this.parsedFrames + unparentedList.length;
+    const isV2Recording =
+      this.opts.requireCloseMarker === true ||
+      this.closeMarker !== undefined ||
+      this.lifecycleLines > 0 ||
+      this.maxObservedSegmentIndex > 0 ||
+      this.sawV2FrameEnvelope;
+    if (this.closeMarker) {
+      if (!this.closeMarker.clean || this.closeMarker.writeErrors > 0 || this.closeMarker.queueDropped > 0) {
+        allGaps.push(
+          Object.freeze({
+            reason: "unclean_close",
+            ...(this.closeMarker.runId ? { runId: this.closeMarker.runId } : {}),
+            segmentIndex: this.closeMarker.finalSegmentIndex,
+            lostCount: Math.max(1, this.closeMarker.writeErrors + this.closeMarker.queueDropped),
+            timestampMs: this.closeMarker.closedAtMs ?? Date.now(),
+            errorMessage: `recorder closed uncleanly (clean=${this.closeMarker.clean}, writeErrors=${this.closeMarker.writeErrors}, queueDropped=${this.closeMarker.queueDropped})`,
+          }),
+        );
+      }
+      if (this.maxObservedSegmentIndex >= 0 && this.closeMarker.finalSegmentIndex !== this.maxObservedSegmentIndex) {
+        allGaps.push(
+          Object.freeze({
+            reason: "missing_segment",
+            ...(this.closeMarker.runId ? { runId: this.closeMarker.runId } : {}),
+            segmentIndex: this.closeMarker.finalSegmentIndex,
+            lostCount: Math.max(1, Math.abs(this.closeMarker.finalSegmentIndex - this.maxObservedSegmentIndex)),
+            timestampMs: this.closeMarker.closedAtMs ?? Date.now(),
+            errorMessage: `recorder_close finalSegmentIndex=${this.closeMarker.finalSegmentIndex} mismatches max observed segment index=${this.maxObservedSegmentIndex}`,
+          }),
+        );
+      }
+      if (!hasBlockFilter) {
+        if (totalInputFramesRead < this.closeMarker.recordedFrames) {
+          allGaps.push(
             Object.freeze({
-              ...entry.baseFrame,
-              ...(entry.submitted ? { submitted: true } : {}),
-              ...(ids.length > 0 ? { submissionIds: Object.freeze(ids) } : {}),
+              reason: "count_mismatch",
+              ...(this.closeMarker.runId ? { runId: this.closeMarker.runId } : {}),
+              lostCount: this.closeMarker.recordedFrames - totalInputFramesRead,
+              timestampMs: this.closeMarker.closedAtMs ?? Date.now(),
+              errorMessage: `readback frames=${totalInputFramesRead} < recorder_close recordedFrames=${this.closeMarker.recordedFrames}`,
             }),
           );
-        } else {
-          materialized.push(entry.baseFrame);
         }
-      }
-      const chronological = materialized.sort(
-        (a, b) => a.receivedAtMs - b.receivedAtMs || a.seq - b.seq,
-      );
-      let retainedFrames: HistoricalStateStreamFrameInput[];
-      if (!Number.isFinite(maxPerBundle) || chronological.length <= maxPerBundle) {
-        retainedFrames = chronological;
-      } else {
-        const submittedFrames = chronological.filter((f) => f.submitted === true);
-        if (submittedFrames.length >= maxPerBundle) {
-          retainedFrames = submittedFrames.slice(0, maxPerBundle);
-        } else {
-          const remaining = maxPerBundle - submittedFrames.length;
-          const nonSubmitted = chronological.filter((f) => f.submitted !== true).slice(0, remaining);
-          retainedFrames = [...submittedFrames, ...nonSubmitted].sort(
-            (a, b) => a.receivedAtMs - b.receivedAtMs || a.seq - b.seq,
+        if (this.lifecycleLines < this.closeMarker.recordedLifecycleEvents) {
+          allGaps.push(
+            Object.freeze({
+              reason: "count_mismatch",
+              ...(this.closeMarker.runId ? { runId: this.closeMarker.runId } : {}),
+              lostCount: this.closeMarker.recordedLifecycleEvents - this.lifecycleLines,
+              timestampMs: this.closeMarker.closedAtMs ?? Date.now(),
+              errorMessage: `readback lifecycleEvents=${this.lifecycleLines} < recorder_close recordedLifecycleEvents=${this.closeMarker.recordedLifecycleEvents}`,
+            }),
           );
         }
       }
-      const policy = policiesByStream.get(bucket.streamName);
-      return Object.freeze({
-        schema: "state-stream-replay-bundle/v1" as const,
-        parentBlock: bucket.parentBlock,
-        parentBlockHash: bucket.parentBlockHash,
-        ...(bucket.parentTimestampSec !== undefined ? { parentTimestampSec: bucket.parentTimestampSec } : {}),
-        streamName: bucket.streamName,
-        ...(policy ? { policy } : {}),
-        frames: Object.freeze(retainedFrames),
-      });
-    });
-
-  const bundlesByBlock = new Map<number, HistoricalStateStreamReplayBundle[]>();
-  for (const b of bundles) {
-    const targetBlock = b.parentBlock + 1;
-    let list = bundlesByBlock.get(targetBlock);
-    if (!list) {
-      list = [];
-      bundlesByBlock.set(targetBlock, list);
+    } else if (isV2Recording && (totalInputFramesRead > 0 || this.lifecycleLines > 0)) {
+      allGaps.push(
+        Object.freeze({
+          reason: "missing_close_marker",
+          ...(this.maxObservedSegmentIndex >= 0 ? { segmentIndex: this.maxObservedSegmentIndex } : {}),
+          lostCount: 1,
+          timestampMs: Date.now(),
+          errorMessage: "missing clean recorder_close integrity marker (possible final write failure or crash)",
+        }),
+      );
     }
-    list.push(b);
+
+    const frozenGaps = Object.freeze(allGaps);
+    const hasIncompleteData = this.truncated || frozenGaps.length > 0;
+    const completenessStatus: StateStreamRecordingCompletenessStatus = hasIncompleteData
+      ? "incomplete_unknown"
+      : "complete";
+
+    return Object.freeze({
+      bundles: Object.freeze(bundles),
+      bundlesByBlock: frozenByBlock,
+      unparentedFrames: unparentedList,
+      lifecycleByKey: frozenLifecycleByKey,
+      missingLifecycleKeys: Object.freeze(missingLifecycleKeys),
+      ...(this.closeMarker ? { closeMarker: this.closeMarker } : {}),
+      recordingGaps: frozenGaps,
+      incompleteRanges: frozenGaps,
+      hasIncompleteData,
+      completenessStatus,
+      truncated: this.truncated,
+      ...(this.segmentFilesRead.length > 0 ? { segmentFilesRead: Object.freeze([...this.segmentFilesRead]) } : {}),
+      stats: Object.freeze({
+        totalLines: this.totalLines,
+        policyLines: this.policyLines,
+        parsedFrames: this.parsedFrames,
+        unparentedFrames: unparentedList.length,
+        lifecycleLines: this.lifecycleLines,
+        gapMarkerLines: this.gapMarkerLines,
+        malformedLines: this.malformedLines,
+        truncatedTailLines: this.truncatedTailLines,
+        duplicateFramesSkipped: this.duplicateFramesSkipped,
+        missingLifecycleFrames: missingLifecycleKeys.length,
+        skippedOutOfFilter: this.skippedOutOfFilter,
+        blocksCovered: frozenByBlock.size,
+        streamsCovered: Object.freeze([...this.streamsSeen].sort()),
+      }),
+    });
   }
-  const frozenByBlock = new Map<number, readonly HistoricalStateStreamReplayBundle[]>();
-  for (const [blk, list] of bundlesByBlock.entries()) {
-    frozenByBlock.set(blk, Object.freeze(list));
+}
+
+/**
+ * Parses multi-block `state-stream-frames.jsonl` (`state-stream-frames/v1`) written by
+ * `LiveStateStreamFrameRecorder` into per-`(targetBlock, streamName)` single-block
+ * `HistoricalStateStreamReplayBundle` objects ready for `replayHistoricalStateStream`.
+ *
+ * Tolerates malformed or partially written trailing lines without throwing and explicitly
+ * records them in `recordingGaps` / `incompleteRanges` (`completenessStatus: "incomplete_unknown"`).
+ */
+export function parseRecordedLiveStateStreamFramesJsonl(
+  raw: string,
+  opts?: ParseRecordedLiveStateStreamFramesOptions,
+): ParsedRecordedLiveStateStreamFrames {
+  const parser = new StateStreamFramesStreamParser(opts);
+  parser.feedString(raw);
+  return parser.finalize();
+}
+
+/**
+ * Streams one or more rotated `state-stream-frames*.jsonl` segment files sequentially to EOF
+ * (supporting > 100 MiB total across segments and single lines > 256 KiB).
+ * When passed a single base path string, automatically discovers all rotated sibling segments
+ * and validates segment index continuity (0, 1, 2, ...).
+ */
+export function parseRecordedLiveStateStreamFramesFiles(
+  basePathOrSegments: string | readonly string[],
+  opts?: ParseRecordedLiveStateStreamFramesOptions,
+): ParsedRecordedLiveStateStreamFrames {
+  const indexedSegments: readonly IndexedStateStreamSegmentFile[] =
+    typeof basePathOrSegments === "string"
+      ? listStateStreamFrameSegmentsWithIndices(basePathOrSegments)
+      : basePathOrSegments.map((p, i) => ({ index: inferSegmentIndexFromPath(p, i), path: resolve(p) }));
+  const parser = new StateStreamFramesStreamParser(opts);
+  parser.checkSegmentContinuity(indexedSegments);
+  let remainingBytes =
+    opts?.maxBytes !== undefined && Number.isFinite(opts.maxBytes) && opts.maxBytes > 0
+      ? opts.maxBytes
+      : Number.POSITIVE_INFINITY;
+  for (let i = 0; i < indexedSegments.length; i++) {
+    const seg = indexedSegments[i]!;
+    if (!existsSync(seg.path)) continue;
+    const res = parser.feedFileSync(seg.path, {
+      segmentIndex: seg.index,
+      maxBytesRemaining: remainingBytes,
+    });
+    if (Number.isFinite(remainingBytes)) {
+      remainingBytes = Math.max(0, remainingBytes - res.bytesRead);
+      if (res.truncated) break;
+    }
+  }
+  return parser.finalize();
+}
+
+/**
+ * Reconciles expected ingress frame keys (`${streamName}|${connectionEpoch}|${seq}`) against
+ * parsed readback, counting `ok` / `revert` / `not_run` / `unknown` amount results separately
+ * and preserving `completenessStatus: "incomplete_unknown"` whenever any recording gap, missing
+ * lifecycle record, missing segment, missing close marker, or truncated tail exists.
+ */
+export function reconcileRecordedStateStreamFrames(
+  parsed: ParsedRecordedLiveStateStreamFrames,
+  expectedIngressKeys?: ReadonlySet<string>,
+): StateStreamReplayReconciliation {
+  const presentKeys = new Set<string>();
+  let notRunAmountCount = 0;
+  let unknownAmountCount = 0;
+  let okAmountCount = 0;
+  let revertAmountCount = 0;
+
+  const countFacts = (facts: RecordedEvaluationFacts | undefined): void => {
+    if (!facts) return;
+    for (const cyc of facts.cycleExecutions) {
+      for (const amt of cyc.amounts) {
+        if (amt.status === "not_run") notRunAmountCount++;
+        else if (amt.status === "unknown") unknownAmountCount++;
+        else if (amt.status === "ok") okAmountCount++;
+        else if (amt.status === "revert") revertAmountCount++;
+      }
+    }
+  };
+
+  for (const bundle of parsed.bundles) {
+    for (const frame of bundle.frames) {
+      const k = makeFrameBusinessKeyString(
+        frame.streamName ?? bundle.streamName,
+        normalizeConnectionEpoch(frame.connectionEpoch),
+        frame.seq,
+      );
+      presentKeys.add(k);
+      countFacts(frame.evaluationFacts);
+    }
+  }
+  for (const up of parsed.unparentedFrames) {
+    presentKeys.add(makeFrameBusinessKeyString(up.streamName, up.connectionEpoch, up.seq));
+  }
+
+  const missingKeys: string[] = [];
+  if (expectedIngressKeys) {
+    for (const key of expectedIngressKeys) {
+      if (!presentKeys.has(key)) missingKeys.push(key);
+    }
+  }
+  let totalGapLostRecords = 0;
+  for (const g of parsed.recordingGaps) {
+    totalGapLostRecords += g.lostCount;
   }
 
   return Object.freeze({
-    bundles: Object.freeze(bundles),
-    bundlesByBlock: frozenByBlock,
-    stats: Object.freeze({
-      totalLines,
-      policyLines,
-      parsedFrames,
-      malformedLines,
-      skippedOutOfFilter,
-      blocksCovered: frozenByBlock.size,
-      streamsCovered: Object.freeze([...streamsSeen].sort()),
-    }),
+    ...(expectedIngressKeys ? { expectedIngressKeys: expectedIngressKeys.size } : {}),
+    readbackUniqueFrameKeys: presentKeys.size,
+    duplicateFrameKeysSkipped: parsed.stats.duplicateFramesSkipped,
+    missingKeys: Object.freeze(missingKeys),
+    missingLifecycleKeys: parsed.missingLifecycleKeys,
+    missingLifecycleKeysCount: parsed.missingLifecycleKeys.length,
+    unparentedFrames: parsed.unparentedFrames.length,
+    lifecycleEvents: parsed.stats.lifecycleLines,
+    notRunAmountCount,
+    unknownAmountCount,
+    okAmountCount,
+    revertAmountCount,
+    completenessStatus: parsed.completenessStatus,
+    incompleteRangesCount: parsed.incompleteRanges.length,
+    totalGapLostRecords,
   });
 }
 

@@ -1089,13 +1089,36 @@ export const PRODUCTION_STARTUP_PIPELINE_SETTINGS = Object.freeze({
   SEARCHER_STATE_STREAM_R2_LOCAL: "on",
   SEARCHER_STATE_STREAM_R3A_LOCAL: "on",
   SEARCHER_HOT_ENGINE_MODE: "mdbx",
+  SEARCHER_MDBX_HOT_THREADS: "4",
+  SEARCHER_MDBX_BULK_THREADS: "6",
   SEARCHER_STATE_STREAM_OBSERVE_TITAN_STATS: "1",
   SEARCHER_STATE_STREAM_ALLOW_ETHGAS: "0",
   SEARCHER_BACKRUN_MAX_CYCLES: "10",
   SEARCHER_STATE_STREAM_MAX_CYCLES: "5",
+  SEARCHER_STATE_STREAM_TWO_STAGE_MAX_CYCLES: "28",
+  SEARCHER_STATE_STREAM_ENUM_MAX_CANDIDATES: "112",
   SEARCHER_MULTI_CYCLE_PACKING: "on",
   SEARCHER_PROTOCOL_ACCEPTANCE_ENFORCEMENT: "enforce",
 });
+
+const BOUNDED_STARTUP_INT_ENV_SPECS = Object.freeze([
+  ["SEARCHER_STATE_STREAM_TWO_STAGE_MAX_CYCLES", 1, 32],
+  ["SEARCHER_STATE_STREAM_ENUM_MAX_CANDIDATES", 10, 256],
+  ["SEARCHER_MDBX_HOT_THREADS", 1, 6],
+  ["SEARCHER_MDBX_BULK_THREADS", 1, 8],
+]);
+
+function assertBoundedPositiveIntEnv(key, value, min, max) {
+  assert(
+    typeof value === "string" && /^[1-9]\d*$/.test(value),
+    `invalid ${key}: expected integer string in ${min}..${max} (got ${JSON.stringify(value)})`,
+  );
+  const parsed = Number(value);
+  assert(
+    Number.isSafeInteger(parsed) && parsed >= min && parsed <= max,
+    `invalid ${key}: expected integer in ${min}..${max} (got ${value})`,
+  );
+}
 
 function assertValidPublicEnvRecord(record) {
   const credentialKeys = new Set();
@@ -1109,6 +1132,11 @@ function assertValidPublicEnvRecord(record) {
         !/PRIVATE_KEY|API_KEY|MEV_BLOCKER_KEY|RPC_URL|SECRET|PASSWORD/.test(key),
       `public config cannot include ${key}`,
     );
+  }
+  for (const [key, min, max] of BOUNDED_STARTUP_INT_ENV_SPECS) {
+    if (Object.hasOwn(record, key) && record[key] !== undefined) {
+      assertBoundedPositiveIntEnv(key, record[key], min, max);
+    }
   }
 }
 
@@ -1729,6 +1757,13 @@ export function applyReplayStartupEnvFromPackage({
       env[key] = value;
     } else {
       env[key] ??= value;
+    }
+  }
+
+  for (const [key, min, max] of BOUNDED_STARTUP_INT_ENV_SPECS) {
+    if (typeof env[key] === "string") env[key] = env[key].trim();
+    if (env[key] !== undefined) {
+      assertBoundedPositiveIntEnv(key, env[key], min, max);
     }
   }
 

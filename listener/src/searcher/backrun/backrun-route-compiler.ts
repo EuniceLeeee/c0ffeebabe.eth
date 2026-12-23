@@ -2044,39 +2044,61 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
     }
     if (maxFlashAmount <= 0n) return [];
 
-    let profitTail = this.resolveProfitTailToWeth(flashToken, usedInstances, usedPools, input.quoteOverrides);
-    const fundingInstances = new Set(usedInstances);
-    const fundingPools = new Set(usedPools);
-    if (profitTail) {
-      fundingInstances.add(profitTail.instanceKeyLower);
-      for (const r of profitTail.resourcesLower) fundingPools.add(r);
+    const baseProfitTail = this.resolveProfitTailToWeth(flashToken, usedInstances, usedPools, input.quoteOverrides);
+    const tailFundingInstances = baseProfitTail ? new Set(usedInstances) : usedInstances;
+    const tailFundingPools = baseProfitTail ? new Set(usedPools) : usedPools;
+    if (baseProfitTail) {
+      tailFundingInstances.add(baseProfitTail.instanceKeyLower);
+      for (const r of baseProfitTail.resourcesLower) tailFundingPools.add(r);
     }
-    if (
-      profitTail &&
-      !input.amounts.some(
-        ({ amountIn }) =>
-          amountIn > 0n &&
-          amountIn <= maxFlashAmount &&
-          this.nonConflictingFundingChoices(flashToken, amountIn, fundingInstances, fundingPools).length > 0,
-      )
-    ) {
-      profitTail = null;
-    }
-    const effectiveProfitToken = profitTail ? ADDR.WETH : flashToken;
-    const profitTailLegsJson = profitTail?.profitTailLegsJson;
-    const tailMeta = profitTail ? { tailConversionEdgeId: profitTail.edgeId } : {};
-    const effFundingInstances = profitTail ? fundingInstances : usedInstances;
-    const effFundingPools = profitTail ? fundingPools : usedPools;
 
     const blockHashLower = this.ensureParametricCacheBlock(input.sourceBlockHash);
-    const legsHash = hashRuntimeLegs(runtimeLegs, profitTailLegsJson);
+
+    interface TailVariant {
+      readonly useProfitTail: boolean;
+      readonly effectiveProfitToken: string;
+      readonly profitTailLegsJson?: string;
+      readonly tailMeta: { readonly tailConversionEdgeId?: string };
+      readonly legsHash: string;
+    }
+    let withTailVariant: TailVariant | undefined;
+    let withoutTailVariant: TailVariant | undefined;
+    const getTailVariant = (useProfitTail: boolean): TailVariant => {
+      if (useProfitTail && baseProfitTail) {
+        if (!withTailVariant) {
+          withTailVariant = {
+            useProfitTail: true,
+            effectiveProfitToken: ADDR.WETH,
+            profitTailLegsJson: baseProfitTail.profitTailLegsJson,
+            tailMeta: { tailConversionEdgeId: baseProfitTail.edgeId },
+            legsHash: hashRuntimeLegs(runtimeLegs, baseProfitTail.profitTailLegsJson),
+          };
+        }
+        return withTailVariant;
+      }
+      if (!withoutTailVariant) {
+        withoutTailVariant = {
+          useProfitTail: false,
+          effectiveProfitToken: flashToken,
+          tailMeta: {},
+          legsHash: hashRuntimeLegs(runtimeLegs, undefined),
+        };
+      }
+      return withoutTailVariant;
+    };
 
     type BatchCandidate = {
       readonly index: number;
       readonly amountInWeth: bigint;
       readonly amountIn: bigint;
       readonly chosen: { readonly actionAdapterId: string; readonly fundingId?: string };
+      readonly variant: TailVariant;
       readonly cacheKey: string;
+    };
+    type BatchGroup = {
+      readonly cacheKey: string;
+      readonly variant: TailVariant;
+      readonly candidates: BatchCandidate[];
     };
     type BatchResultItem = {
       readonly amountInWeth: bigint;
@@ -2091,27 +2113,36 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
       readonly leavesStandingPosition: boolean;
     };
 
-    const groups = new Map<string, BatchCandidate[]>();
+    const groups = new Map<string, BatchGroup>();
     let candidateCount = 0;
     for (let i = 0; i < input.amounts.length; i++) {
       const { amountInWeth, amountIn } = input.amounts[i]!;
       if (amountIn <= 0n || amountIn > maxFlashAmount) continue;
-      const chosen = this.nonConflictingFundingChoices(flashToken, amountIn, effFundingInstances, effFundingPools)[0];
+      let useProfitTail = baseProfitTail !== null;
+      let chosen = useProfitTail
+        ? this.nonConflictingFundingChoices(flashToken, amountIn, tailFundingInstances, tailFundingPools)[0]
+        : undefined;
+      if (!chosen) {
+        useProfitTail = false;
+        chosen = this.nonConflictingFundingChoices(flashToken, amountIn, usedInstances, usedPools)[0];
+      }
       if (!chosen) continue;
+      const variant = getTailVariant(useProfitTail);
       const cacheKey = buildParametricTemplateCacheKey(
         blockHashLower,
         chosen.fundingId,
         chosen.actionAdapterId,
         flashToken,
         targetEdgeIds,
-        legsHash,
+        variant.legsHash,
       );
-      let bucket = groups.get(cacheKey);
-      if (!bucket) {
-        bucket = [];
-        groups.set(cacheKey, bucket);
+      const groupKey = `${cacheKey}|tail=${variant.useProfitTail ? 1 : 0}`;
+      let group = groups.get(groupKey);
+      if (!group) {
+        group = { cacheKey, variant, candidates: [] };
+        groups.set(groupKey, group);
       }
-      bucket.push({ index: i, amountInWeth, amountIn, chosen, cacheKey });
+      group.candidates.push({ index: i, amountInWeth, amountIn, chosen, variant, cacheKey });
       candidateCount++;
     }
     if (candidateCount === 0) return [];
@@ -2133,8 +2164,8 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
       amountInWeth: cand.amountInWeth,
       amountIn: cand.amountIn,
       executeCalldataHex,
-      profitToken: effectiveProfitToken,
-      ...tailMeta,
+      profitToken: cand.variant.effectiveProfitToken,
+      ...cand.variant.tailMeta,
       rotatedEdgeIds: targetEdgeIds,
       maxFlashAmount,
       ...(maxFlashAmountWeth !== undefined ? { maxFlashAmountWeth } : {}),
@@ -2150,10 +2181,12 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
           fundingSession,
           chosen: cand.chosen,
           flashToken,
-          effectiveProfitToken,
+          effectiveProfitToken: cand.variant.effectiveProfitToken,
           amountIn: cand.amountIn,
           legsJson: getLegsJson(),
-          ...(profitTailLegsJson !== undefined ? { profitTailLegsJson } : {}),
+          ...(cand.variant.profitTailLegsJson !== undefined
+            ? { profitTailLegsJson: cand.variant.profitTailLegsJson }
+            : {}),
         });
         resultsByIndex.set(cand.index, makeResultItem(cand, compiled.executeCalldataHex, compiled.plan));
         return compiled;
@@ -2188,7 +2221,7 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
       }
     };
 
-    for (const [cacheKey, group] of groups) {
+    for (const { cacheKey, variant, candidates: group } of groups.values()) {
       const cached = this.getParametricTemplateCacheEntry(blockHashLower, cacheKey);
       if (cached) {
         if (!cached.nonParametric) {
@@ -2237,7 +2270,7 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
               a1: second.amountIn,
               bytes1,
               root1: compiled1.root,
-              profitToken: effectiveProfitToken,
+              profitToken: variant.effectiveProfitToken,
               templateName: compiled0.plan.templateName,
               v4DynamicSupported: this.v4DynamicSupported,
             });
@@ -2278,7 +2311,7 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
                 a1: first.amountIn,
                 bytes1: bytes0,
                 root1: compiled0.root,
-                profitToken: effectiveProfitToken,
+                profitToken: variant.effectiveProfitToken,
                 templateName: compiled0.plan.templateName,
                 v4DynamicSupported: this.v4DynamicSupported,
               });

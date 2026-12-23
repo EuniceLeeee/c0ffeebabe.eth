@@ -414,7 +414,81 @@ export interface BackrunEvaluationDiagnostics {
   readonly sweepMode?: WethSweepEncodingMode;
   readonly rejectCacheSkippedPools?: number;
   readonly rejectCacheSkippedOverlayWatermark?: number;
+  readonly round3aLocalExecMs?: number;
+  readonly round3aTrialsRun?: number;
+  readonly round3aL2Reads?: number;
+  readonly actualCompiles?: number;
+  readonly templateReuses?: number;
+  readonly batchFallbacks?: number;
+  readonly perCycleFallbacks?: number;
   readonly round2Funnel?: BackrunRound2FunnelStats;
+}
+
+export type BackrunAmountExecutionStatus = "ok" | "revert" | "not_run" | "unknown";
+
+export interface BackrunR2QuoteFact {
+  readonly edgeId: string;
+  readonly source: "probed" | "cached" | "failed" | "deferred" | "capped";
+  readonly amountIn?: bigint;
+  readonly amountOut?: bigint;
+  readonly witnessedSlotCount?: number;
+  readonly unwitnessedAccountRead?: boolean;
+  readonly reason?: string;
+}
+
+export interface BackrunEnumCandidateFact {
+  readonly edgeIds: readonly string[];
+  readonly hops: number;
+  readonly inBucketRank: number;
+  readonly mergedRank: number;
+  readonly spreadBps: number;
+  readonly selected: boolean;
+  readonly filterReason?:
+    | "duplicate_pool_set"
+    | "reject_cache_pool"
+    | "reject_cache_overlay_watermark"
+    | "reject_cache_route"
+    | "scan_cap"
+    | "seat_cap"
+    | "deadline_expired";
+}
+
+export interface BackrunCycleAmountFact {
+  readonly amountInRaw: bigint;
+  readonly status: BackrunAmountExecutionStatus;
+  /** Present ONLY when `status === "ok"`. NEVER populated for `"not_run"`. */
+  readonly grossProfitWeth?: bigint;
+  /** Present ONLY when executed (`status === "ok" | "revert"`). */
+  readonly gasUsed?: bigint;
+  /** Present ONLY when `status === "ok"` and measurable. */
+  readonly estNetWei?: bigint;
+  readonly phase?: "coarse" | "fine" | "whale";
+  readonly reason?: string;
+}
+
+export interface BackrunCycleExecutionFact {
+  readonly cycleIndex: number;
+  readonly routeId: string;
+  readonly edgeIds: readonly string[];
+  readonly flashToken: string;
+  readonly profitToken: string;
+  readonly mode: "parametric" | "non_parametric_fallback" | "direct_batch" | "not_run";
+  readonly fundingGroupCount?: number;
+  readonly amounts: readonly BackrunCycleAmountFact[];
+}
+
+export interface BackrunCompilationMetrics {
+  readonly actualCompiles: number;
+  readonly templateReuses: number;
+  readonly batchFallbacks: number;
+  readonly perCycleFallbacks: number;
+}
+
+export interface BackrunRecordingFacts {
+  readonly r2Quotes: readonly BackrunR2QuoteFact[];
+  readonly enumCandidates: readonly BackrunEnumCandidateFact[];
+  readonly cycleExecutions: readonly BackrunCycleExecutionFact[];
+  readonly compilation: BackrunCompilationMetrics;
 }
 
 export interface PublicPammOverlaySnapshotView {
@@ -550,6 +624,7 @@ export interface BackrunEvaluationReport {
   readonly winningWave?: BackrunEvaluatedWave;
   readonly diagnostics?: BackrunEvaluationDiagnostics;
   readonly round2Funnel?: BackrunRound2FunnelStats;
+  readonly recordingFacts?: BackrunRecordingFacts;
   readonly bucketB?: BucketBEvaluationSummary;
   readonly timingsMs: {
     readonly total: number;
@@ -582,6 +657,9 @@ export interface BackrunEvaluationReport {
     readonly round3aFallbackCount?: number;
     readonly round3aRpcCriticalPathMs?: number;
     readonly round3aDecodeMs?: number;
+    readonly round3aLocalExecMs?: number;
+    readonly round3aTrialsRun?: number;
+    readonly round3aL2Reads?: number;
     readonly round3b?: number;
   };
   readonly errorMessage?: string;
@@ -614,6 +692,7 @@ export interface VictimOverlayEvaluatorOptions {
   readonly maxCyclesToEvaluate?: number;
   readonly stateStreamMaxCyclesToEvaluate?: number;
   readonly stateStreamTwoStageMaxCyclesToEvaluate?: number;
+  readonly stateStreamEnumMaxCandidates?: number;
   readonly coarseGridWeth?: readonly bigint[];
   readonly evalBudgetMs?: number;
   readonly round3bTailBudgetMs?: number;
@@ -1008,6 +1087,7 @@ export class VictimOverlayEvaluator {
   private readonly maxCyclesToEvaluate: number;
   private readonly stateStreamMaxCyclesToEvaluate: number;
   private readonly stateStreamTwoStageMaxCyclesToEvaluate: number;
+  private readonly stateStreamEnumMaxCandidates: number;
   private readonly coarseGridWeth: readonly bigint[];
   private readonly evalBudgetMs: number;
   private readonly round3bTailBudgetMs: number;
@@ -1042,6 +1122,13 @@ export class VictimOverlayEvaluator {
     this.stateStreamTwoStageMaxCyclesToEvaluate = Math.max(
       1,
       Math.min(32, opts.stateStreamTwoStageMaxCyclesToEvaluate ?? envTwoStageParsed ?? 28),
+    );
+    const envEnumCandRaw = process.env.SEARCHER_STATE_STREAM_ENUM_MAX_CANDIDATES?.trim();
+    const envEnumCandParsed =
+      envEnumCandRaw && /^[1-9]\d*$/.test(envEnumCandRaw) ? Number(envEnumCandRaw) : undefined;
+    this.stateStreamEnumMaxCandidates = Math.max(
+      1,
+      Math.min(256, opts.stateStreamEnumMaxCandidates ?? envEnumCandParsed ?? 112),
     );
     this.coarseGridWeth = opts.coarseGridWeth ?? DEFAULT_COARSE_GRID_WETH;
     this.evalBudgetMs = opts.evalBudgetMs ?? 450;
@@ -1910,9 +1997,14 @@ export class VictimOverlayEvaluator {
       }
       for (const eid of coldIndirectWarmQueue) deferredBackgroundWarmEdges.add(eid);
       if (targetSlice.length > 0 && compiler.prepareEdges) {
-        const r2PrepStart = performance.now();
-        await compiler.prepareEdges(targetSlice, controller.signal);
-        round2PrepareMs = performance.now() - r2PrepStart;
+        const coldTargetSlice = compiler.isEdgeFastReady
+          ? targetSlice.filter((eid) => compiler.isEdgeFastReady!(eid) === false)
+          : targetSlice;
+        if (coldTargetSlice.length > 0) {
+          const r2PrepStart = performance.now();
+          await compiler.prepareEdges(coldTargetSlice, controller.signal);
+          round2PrepareMs = performance.now() - r2PrepStart;
+        }
       }
 
       const newlyProbedQuotes: BackrunPostVictimEdgeQuote[] = [];
@@ -2323,6 +2415,68 @@ export class VictimOverlayEvaluator {
       let round3aFallbackCount: number | undefined;
       let round3aRpcCriticalPathMs: number | undefined;
       let round3aDecodeMs: number | undefined;
+      let round3aLocalExecMs: number | undefined;
+      let round3aTrialsRun: number | undefined;
+      let round3aL2Reads: number | undefined;
+      let primaryEnumCandidateFacts: readonly BackrunEnumCandidateFact[] = [];
+      let primaryCycleExecutionFacts: readonly BackrunCycleExecutionFact[] = [];
+      let primaryCompilationMetrics: BackrunCompilationMetrics = {
+        actualCompiles: 0,
+        templateReuses: 0,
+        batchFallbacks: 0,
+        perCycleFallbacks: 0,
+      };
+      const buildR2QuoteFacts = (): readonly BackrunR2QuoteFact[] => {
+        const facts: BackrunR2QuoteFact[] = [];
+        const unwitSet = new Set(unwitnessedEdgeIds);
+        for (const q of newlyProbedQuotes) {
+          const wit = witnessedSlotsByEdgeId.get(q.edgeId);
+          facts.push({
+            edgeId: q.edgeId,
+            source: "probed",
+            amountIn: q.amountIn,
+            amountOut: q.amountOut,
+            ...(wit !== undefined ? { witnessedSlotCount: wit.length } : {}),
+            ...(unwitSet.has(q.edgeId) ? { unwitnessedAccountRead: true } : {}),
+          });
+        }
+        if (preCachedQuotes) {
+          for (const q of preCachedQuotes) {
+            facts.push({
+              edgeId: q.edgeId,
+              source: "cached",
+              amountIn: q.amountIn,
+              amountOut: q.amountOut,
+              reason: "quote_cache_hit",
+            });
+          }
+        }
+        for (const eid of failedEdgeIds) {
+          facts.push({
+            edgeId: eid,
+            source: "failed",
+            ...(unwitSet.has(eid) ? { unwitnessedAccountRead: true } : {}),
+            reason: "probe_failed",
+          });
+        }
+        for (const eid of coldIndirectWarmQueue) {
+          facts.push({
+            edgeId: eid,
+            source: "deferred",
+            reason: "cold_indirect_deferred",
+          });
+        }
+        for (const eid of cappedEdgeIds) {
+          if (coldIndirectWarmQueue.includes(eid)) continue;
+          facts.push({
+            edgeId: eid,
+            source: "capped",
+            reason: "r2_edge_cap",
+          });
+        }
+        return facts;
+      };
+      const r2QuoteFacts = buildR2QuoteFacts();
       const executeOverlayBucket = async (bucketCfg: {
         readonly bucketTag?: "public-a" | "public-b-pamm" | "mev-blocker" | "state-stream";
         readonly includeDecisionMeta: boolean;
@@ -2333,6 +2487,7 @@ export class VictimOverlayEvaluator {
         readonly extraStateDiff?: SanitizedStateDiffOverrides;
         readonly feeRecipient?: string;
         readonly maxCycles: number;
+        readonly enumMaxCandidates?: number;
         readonly strictEnumDeadline: boolean;
         readonly enumDeadlineAtMs: number;
         readonly solverSignal: AbortSignal;
@@ -2340,6 +2495,40 @@ export class VictimOverlayEvaluator {
         readonly allowTailBudget: boolean;
         readonly onQualifiedWave: (wave: BackrunEvaluatedWave) => Promise<void>;
       }): Promise<BucketPipelineResult> => {
+        const isBucketExpired = (): boolean =>
+          bucketCfg.solverSignal.aborted || Date.now() >= bucketCfg.solverDeadlineAtMs;
+        const makeExpiredResult = (
+          enumRes: BucketPipelineResult["enumRes"],
+          distinctCycles: readonly BackrunOverlayCycleCandidate[],
+          extra?: {
+            readonly cyclesTested?: number;
+            readonly rejectCacheSkippedPools?: number;
+            readonly rejectCacheSkippedOverlayWatermark?: number;
+            readonly round3aMs?: number;
+          },
+        ): BucketPipelineResult => ({
+          outcome: "deadline_or_aborted",
+          enumRes,
+          distinctCycles,
+          ...(extra
+            ? {
+                diagnostics: {
+                  cyclesTested: extra.cyclesTested ?? 0,
+                  trialsSimulated: 0,
+                  bestGrossWeth: 0n,
+                  bestGasUsed: 0n,
+                  ...(extra.rejectCacheSkippedPools ? { rejectCacheSkippedPools: extra.rejectCacheSkippedPools } : {}),
+                  ...(extra.rejectCacheSkippedOverlayWatermark
+                    ? { rejectCacheSkippedOverlayWatermark: extra.rejectCacheSkippedOverlayWatermark }
+                    : {}),
+                },
+              }
+            : {}),
+          standingBlocked: false,
+          standingAllowedWinning: true,
+          abortedOrFailed: true,
+          ...(extra?.round3aMs !== undefined ? { round3aMs: extra.round3aMs } : {}),
+        });
         const bucketHasStateDiff = isNonEmptyStateDiffOverrides(bucketCfg.extraStateDiff);
         const bucketWaveMeta = {
           ...waveOriginMeta,
@@ -2357,6 +2546,10 @@ export class VictimOverlayEvaluator {
         // Measured active victim quotes always override passive cached quotes.
         for (const aq of bucketCfg.activeQuotes) mergedQuoteMap.set(aq.edgeId, aq);
 
+        const effectiveEnumMaxCandidates =
+          bucketCfg.enumMaxCandidates !== undefined
+            ? Math.max(bucketCfg.maxCycles, bucketCfg.enumMaxCandidates)
+            : Math.max(16, bucketCfg.maxCycles * 4);
         const enumOpts = {
           fundingTokens,
           maxHops: this.maxHops,
@@ -2365,7 +2558,7 @@ export class VictimOverlayEvaluator {
           allowRepeatedPools: this.allowRepeatedPools,
           allowRepeatedTokens: this.allowRepeatedTokens,
           allowProtocolRepeats: this.allowProtocolRepeats,
-          maxCandidates: Math.max(16, bucketCfg.maxCycles * 4),
+          maxCandidates: effectiveEnumMaxCandidates,
           deadlineAtMs: bucketCfg.enumDeadlineAtMs,
           skipColdEndpointScan: true,
           ...(bucketCfg.strictEnumDeadline ? { strictDeadline: true } : {}),
@@ -2381,15 +2574,65 @@ export class VictimOverlayEvaluator {
           typeof this.opts.graph.enumerateWithPostVictimOverlayAsync === "function"
             ? await this.opts.graph.enumerateWithPostVictimOverlayAsync(bucketCfg.activeQuotes, enumOpts)
             : this.opts.graph.enumerateWithPostVictimOverlay(bucketCfg.activeQuotes, enumOpts);
+        const hopBucketKey = (hops: number): number => (hops <= 2 ? 2 : hops >= 5 ? 5 : hops);
+        const buildEnumCandidateFacts = (
+          candidates: readonly BackrunOverlayCycleCandidate[],
+          filterReasons: ReadonlyMap<number, BackrunEnumCandidateFact["filterReason"]>,
+          selectedSet: ReadonlySet<BackrunOverlayCycleCandidate>,
+        ): BackrunEnumCandidateFact[] => {
+          const bucketCounts = new Map<number, number>();
+          return candidates.map((cand, idx) => {
+            const bk = hopBucketKey(cand.hops);
+            const fallbackBucketRank = (bucketCounts.get(bk) ?? 0) + 1;
+            bucketCounts.set(bk, fallbackBucketRank);
+            const ranked = cand as BackrunOverlayCycleCandidate & {
+              readonly inBucketRank?: number;
+              readonly mergedRank?: number;
+            };
+            const selected = selectedSet.has(cand);
+            const reason = selected ? undefined : filterReasons.get(idx);
+            return {
+              edgeIds: cand.edgeIds,
+              hops: cand.hops,
+              inBucketRank:
+                typeof ranked.inBucketRank === "number" && ranked.inBucketRank > 0
+                  ? ranked.inBucketRank
+                  : fallbackBucketRank,
+              mergedRank:
+                typeof ranked.mergedRank === "number" && ranked.mergedRank > 0
+                  ? ranked.mergedRank
+                  : idx + 1,
+              spreadBps: cand.spreadBps,
+              selected,
+              ...(reason !== undefined ? { filterReason: reason } : {}),
+            };
+          });
+        };
         if (enumRes.candidates.length === 0) {
+          const expiredAfterEnum = isBucketExpired();
           return {
-            outcome: bucketCfg.solverSignal.aborted ? "deadline_or_aborted" : "no_overlay_cycles",
+            outcome: expiredAfterEnum ? "deadline_or_aborted" : "no_overlay_cycles",
             enumRes,
             distinctCycles: [],
             standingBlocked: false,
             standingAllowedWinning: true,
-            abortedOrFailed: bucketCfg.solverSignal.aborted,
+            abortedOrFailed: expiredAfterEnum,
           };
+        }
+        // Checkpoint (a): hard abort immediately after Enum BEFORE candidate filtering, watermark checks & selection.
+        if (isBucketExpired()) {
+          if (!bucketCfg.requirePassiveEdge) {
+            const expiredReasons = new Map<number, BackrunEnumCandidateFact["filterReason"]>();
+            for (let i = 0; i < enumRes.candidates.length; i++) {
+              expiredReasons.set(i, "deadline_expired");
+            }
+            primaryEnumCandidateFacts = buildEnumCandidateFacts(
+              enumRes.candidates,
+              expiredReasons,
+              new Set(),
+            );
+          }
+          return makeExpiredResult(enumRes, []);
         }
 
         const stateDiffAddresses = new Set<string>();
@@ -2423,16 +2666,25 @@ export class VictimOverlayEvaluator {
         }
 
         const distinctPoolCandidates: BackrunOverlayCycleCandidate[] = [];
+        const enumFilterReasons = new Map<number, BackrunEnumCandidateFact["filterReason"]>();
         const seenPoolSets = new Set<string>();
-        const distinctScanCap = Math.max(16, bucketCfg.maxCycles * 4);
+        const distinctScanCap = effectiveEnumMaxCandidates;
         let rejectCacheSkippedPools = 0;
         let rejectCacheSkippedOverlayWatermark = 0;
-        for (const cand of enumRes.candidates) {
+        for (let candIdx = 0; candIdx < enumRes.candidates.length; candIdx++) {
+          const cand = enumRes.candidates[candIdx]!;
+          if (distinctPoolCandidates.length >= distinctScanCap) {
+            enumFilterReasons.set(candIdx, "scan_cap");
+            continue;
+          }
           const poolSetKey = cand.edgeIds
             .map((id) => this.opts.graph.getEdge(id)?.instanceKey ?? id)
             .sort()
             .join("|");
-          if (seenPoolSets.has(poolSetKey)) continue;
+          if (seenPoolSets.has(poolSetKey)) {
+            enumFilterReasons.set(candIdx, "duplicate_pool_set");
+            continue;
+          }
           seenPoolSets.add(poolSetKey);
 
           // O(1) Pre-Selection Reject Cache Filtering BEFORE selectShortProtectedR3aCycles:
@@ -2457,6 +2709,7 @@ export class VictimOverlayEvaluator {
           }
           if (skippedByPool) {
             rejectCacheSkippedPools++;
+            enumFilterReasons.set(candIdx, "reject_cache_pool");
             continue;
           }
 
@@ -2482,6 +2735,7 @@ export class VictimOverlayEvaluator {
               })
             ) {
               rejectCacheSkippedOverlayWatermark++;
+              enumFilterReasons.set(candIdx, "reject_cache_overlay_watermark");
               continue;
             }
           }
@@ -2497,13 +2751,13 @@ export class VictimOverlayEvaluator {
                 this.simRejectCache.hasEphemeralRoute(headHashLower, candRouteId) ||
                 this.simRejectCache.has(candRouteId)
               ) {
+                enumFilterReasons.set(candIdx, "reject_cache_route");
                 continue;
               }
             }
           }
 
           distinctPoolCandidates.push(cand);
-          if (distinctPoolCandidates.length >= distinctScanCap) break;
         }
         const estimateCycleCapacityWeth = (cand: BackrunOverlayCycleCandidate): bigint => {
           let bottleneck = 0n;
@@ -2527,6 +2781,20 @@ export class VictimOverlayEvaluator {
           bucketCfg.maxCycles,
           { getCycleCapacityWeth: estimateCycleCapacityWeth },
         );
+        if (!bucketCfg.requirePassiveEdge) {
+          const selectedSet = new Set<BackrunOverlayCycleCandidate>(distinctCycles);
+          for (let candIdx = 0; candIdx < enumRes.candidates.length; candIdx++) {
+            const cand = enumRes.candidates[candIdx]!;
+            if (!selectedSet.has(cand) && !enumFilterReasons.has(candIdx)) {
+              enumFilterReasons.set(candIdx, "seat_cap");
+            }
+          }
+          primaryEnumCandidateFacts = buildEnumCandidateFacts(
+            enumRes.candidates,
+            enumFilterReasons,
+            selectedSet,
+          );
+        }
 
         const r3aStart = performance.now();
         const coarseTrials: SolverTrial[] = [];
@@ -2538,8 +2806,109 @@ export class VictimOverlayEvaluator {
           ? this.opts.openSolverSearchSession(solverSearchInput)
           : createSolverSearchSession(solverSearchInput);
         let cyclesTested = 0;
+        const simCompileStart = compiler.simulator?.getCompileTelemetryCounters?.();
+        let localPerCycleFallbacks = 0;
+        let localBatchFallbacks = 0;
+        let localTemplateExtraReuses = 0;
+        let r3aCoarseDispatched = false;
+        const recordPrimaryCompilationMetrics = (): void => {
+          if (bucketCfg.requirePassiveEdge) return;
+          const simCompileEnd = compiler.simulator?.getCompileTelemetryCounters?.();
+          const actualCompiles =
+            simCompileStart && simCompileEnd
+              ? Math.max(0, simCompileEnd.actualCompiles - simCompileStart.actualCompiles)
+              : coarseTrials.length;
+          const templateReuses =
+            simCompileStart && simCompileEnd
+              ? Math.max(
+                  0,
+                  simCompileEnd.seededTemplateReuses -
+                    simCompileStart.seededTemplateReuses +
+                    (simCompileEnd.parametricTemplateCacheHits -
+                      simCompileStart.parametricTemplateCacheHits),
+                ) + localTemplateExtraReuses
+              : localTemplateExtraReuses;
+          primaryCompilationMetrics = {
+            actualCompiles,
+            templateReuses,
+            batchFallbacks: localBatchFallbacks,
+            perCycleFallbacks: localPerCycleFallbacks,
+          };
+        };
+        const cycleMetaMap = new Map<
+          number,
+          {
+            readonly routeId: string;
+            readonly edgeIds: readonly string[];
+            readonly flashToken: string;
+            readonly profitToken: string;
+            readonly plannedAmounts: readonly bigint[];
+          }
+        >();
+        const populateUnfinishedPrimaryCycleFacts = (inFlight: boolean, reason: string): void => {
+          if (bucketCfg.requirePassiveEdge || distinctCycles.length === 0) return;
+          recordPrimaryCompilationMetrics();
+          const existingByIndex = new Map<number, BackrunCycleExecutionFact>();
+          for (const fact of primaryCycleExecutionFacts) {
+            existingByIndex.set(fact.cycleIndex, fact);
+          }
+          if (existingByIndex.size >= distinctCycles.length) return;
+          const merged: BackrunCycleExecutionFact[] = [];
+          for (let cIdx = 0; cIdx < distinctCycles.length; cIdx++) {
+            const existing = existingByIndex.get(cIdx);
+            if (existing) {
+              merged.push(existing);
+              continue;
+            }
+            const cand = distinctCycles[cIdx]!;
+            const meta = cycleMetaMap.get(cIdx);
+            const routeId = meta?.routeId ?? cand.edgeIds.join("->");
+            const edgeIds = meta?.edgeIds ?? cand.edgeIds;
+            const flashToken =
+              meta?.flashToken ?? this.opts.graph.getEdge(edgeIds[0]!)?.tokenIn ?? ADDR.WETH;
+            const profitToken = meta?.profitToken ?? flashToken;
+            const plannedAmounts =
+              meta?.plannedAmounts ??
+              solverSearch
+                .buildCoarseSchedule({
+                  cycleIndex: cIdx,
+                  flashToken,
+                  maxFlashAmount: 0n,
+                  convertWethToToken: (amount) => this.opts.graph.wethToTokenAmount(flashToken, amount) ?? 0n,
+                  valueTokenInWeth: (amountRaw) => this.opts.graph.valueTokenInWeth(flashToken, amountRaw),
+                })
+                .map((g) => g.amountInRaw);
+            const tierStatus: BackrunAmountExecutionStatus =
+              inFlight && meta !== undefined ? "unknown" : "not_run";
+            const tierReason = inFlight && meta !== undefined ? reason : "deadline_expired";
+            merged.push({
+              cycleIndex: cIdx,
+              routeId,
+              edgeIds,
+              flashToken,
+              profitToken,
+              mode: "not_run",
+              amounts: plannedAmounts.map((amt) => ({
+                amountInRaw: amt,
+                status: tierStatus,
+                phase: "coarse" as const,
+                reason: tierReason,
+              })),
+            });
+          }
+          primaryCycleExecutionFacts = merged;
+        };
 
         try {
+          // Checkpoint (b1): hard abort before R3a prepareEdges.
+          if (isBucketExpired()) {
+            populateUnfinishedPrimaryCycleFacts(false, "deadline_expired");
+            return makeExpiredResult(enumRes, distinctCycles, {
+              rejectCacheSkippedPools,
+              rejectCacheSkippedOverlayWatermark,
+              round3aMs: performance.now() - r3aStart,
+            });
+          }
           if (compiler.prepareEdges && distinctCycles.length > 0) {
             const allCycleEdges = new Set<string>();
             for (const c of distinctCycles) {
@@ -2550,10 +2919,32 @@ export class VictimOverlayEvaluator {
             if (!bucketCfg.requirePassiveEdge) {
               round3aPrepareMs = performance.now() - prepStart;
             }
+            // Checkpoint (b2): hard abort immediately after R3a prepareEdges.
+            if (isBucketExpired()) {
+              populateUnfinishedPrimaryCycleFacts(false, "deadline_expired");
+              return makeExpiredResult(enumRes, distinctCycles, {
+                rejectCacheSkippedPools,
+                rejectCacheSkippedOverlayWatermark,
+                round3aMs: performance.now() - r3aStart,
+              });
+            }
           }
 
           const buildStart = performance.now();
           for (let cIdx = 0; cIdx < distinctCycles.length; cIdx++) {
+            // Checkpoint (c): hard abort before building each candidate cycle's coarse plans.
+            if (isBucketExpired()) {
+              if (!bucketCfg.requirePassiveEdge) {
+                round3aBuildMs = performance.now() - buildStart;
+              }
+              populateUnfinishedPrimaryCycleFacts(false, "deadline_expired");
+              return makeExpiredResult(enumRes, distinctCycles, {
+                cyclesTested,
+                rejectCacheSkippedPools,
+                rejectCacheSkippedOverlayWatermark,
+                round3aMs: performance.now() - r3aStart,
+              });
+            }
             const candidateCycle = distinctCycles[cIdx]!;
             const rotations = compiler.resolveCycleFlashRotations
               ? compiler.resolveCycleFlashRotations(candidateCycle.edgeIds, 2, mergedQuoteMap)
@@ -2595,7 +2986,6 @@ export class VictimOverlayEvaluator {
               continue;
             }
 
-            const cycleTrials: SolverTrial[] = [];
             const grid = solverSearch.buildCoarseSchedule({
               cycleIndex: cIdx,
               flashToken,
@@ -2605,88 +2995,149 @@ export class VictimOverlayEvaluator {
             });
             const knownMaxFlash = primaryRot.maxFlashAmount > 0n ? primaryRot.maxFlashAmount : undefined;
             const knownMaxFlashWeth = primaryRot.maxFlashAmountWeth > 0n ? primaryRot.maxFlashAmountWeth : undefined;
-            if (compiler.compileCycleExecutionBatch && Boolean(compiler.resolveCycleFlashRotations)) {
-              const compiledBatch = compiler.compileCycleExecutionBatch({
-                edgeIds: cycleEdgeIds,
-                amounts: grid.map(({ amountInRaw, effectiveWethAmount }) => ({
-                  amountInWeth: effectiveWethAmount,
-                  amountIn: amountInRaw,
-                })),
-                sourceBlock: head.number,
-                sourceBlockHash: head.hash,
-                ...(knownMaxFlash !== undefined ? { knownMaxFlashAmount: knownMaxFlash } : {}),
-                ...(knownMaxFlashWeth !== undefined ? { knownMaxFlashAmountWeth: knownMaxFlashWeth } : {}),
-                quoteOverrides: mergedQuoteMap,
-              });
-              for (const compiled of compiledBatch) {
-                const item = compiler.simulator
-                  ? undefined
-                  : (buildSolverBatchItem(compiled.profitToken, compiled.executeCalldataHex) ?? undefined);
-                if (!compiler.simulator && !item) continue;
-                cycleTrials.push({
-                  cycleIndex: cIdx,
-                  routeId,
-                  edgeIds: compiled.rotatedEdgeIds ?? cycleEdgeIds,
-                  flashToken,
-                  profitToken: compiled.profitToken,
-                  ...(compiled.tailConversionEdgeId !== undefined
-                    ? { tailConversionEdgeId: compiled.tailConversionEdgeId }
-                    : {}),
-                  amountInRaw: compiled.amountIn,
-                  amountInWeth: compiled.amountInWeth,
-                  seedAmountRaw: 0n,
-                  maxFlashAmount: compiled.maxFlashAmount ?? primaryRot.maxFlashAmount,
-                  executeCalldataHex: compiled.executeCalldataHex,
-                  ...(compiled.plan ? { plan: compiled.plan } : {}),
-                  ...(item ? { item } : {}),
-                });
-              }
-            } else {
-              for (const { amountInRaw, effectiveWethAmount: effectiveWethAmt } of grid) {
-                const compiled = compiler.compileCycleExecution({
+            // Reuse `compileCycleExecutionBatch` across all grid amounts so funding-source, capacity,
+            // and execution-variant grouping is 100% preserved per tier (amounts crossing a funding
+            // cap split into their own group instead of assuming a single 2-seed template fits all).
+            const cycleTrials: SolverTrial[] = [];
+            if (grid.length > 0) {
+              if (compiler.compileCycleExecutionBatch && Boolean(compiler.resolveCycleFlashRotations)) {
+                const compiledBatch = compiler.compileCycleExecutionBatch({
                   edgeIds: cycleEdgeIds,
-                  amountInWeth: effectiveWethAmt,
-                  amountIn: amountInRaw,
+                  amounts: grid.map(({ amountInRaw, effectiveWethAmount }) => ({
+                    amountInWeth: effectiveWethAmount,
+                    amountIn: amountInRaw,
+                  })),
                   sourceBlock: head.number,
                   sourceBlockHash: head.hash,
-                  alreadyRotated: Boolean(compiler.resolveCycleFlashRotations),
                   ...(knownMaxFlash !== undefined ? { knownMaxFlashAmount: knownMaxFlash } : {}),
                   ...(knownMaxFlashWeth !== undefined ? { knownMaxFlashAmountWeth: knownMaxFlashWeth } : {}),
                   quoteOverrides: mergedQuoteMap,
                 });
-                if (!compiled) continue;
+                const compiledAmounts = new Set<bigint>();
+                for (const compiled of compiledBatch) {
+                  compiledAmounts.add(compiled.amountIn);
+                  const item = compiler.simulator
+                    ? undefined
+                    : (buildSolverBatchItem(compiled.profitToken, compiled.executeCalldataHex) ?? undefined);
+                  if (!compiler.simulator && !item) continue;
+                  cycleTrials.push({
+                    cycleIndex: cIdx,
+                    routeId,
+                    edgeIds: compiled.rotatedEdgeIds ?? cycleEdgeIds,
+                    flashToken,
+                    profitToken: compiled.profitToken,
+                    ...(compiled.tailConversionEdgeId !== undefined
+                      ? { tailConversionEdgeId: compiled.tailConversionEdgeId }
+                      : {}),
+                    amountInRaw: compiled.amountIn,
+                    amountInWeth: compiled.amountInWeth,
+                    seedAmountRaw: 0n,
+                    maxFlashAmount: compiled.maxFlashAmount ?? primaryRot.maxFlashAmount,
+                    executeCalldataHex: compiled.executeCalldataHex,
+                    ...(compiled.plan ? { plan: compiled.plan } : {}),
+                    ...(item ? { item } : {}),
+                  });
+                }
+                // Defense-in-depth (P0-07): if any grid amount within `maxFlashAmount` was omitted by
+                // `compileCycleExecutionBatch`, fall back ONLY for those missing amounts without
+                // re-compiling the rest of the batch.
+                if (compiledBatch.length < grid.length) {
+                  const maxAllowed = primaryRot.maxFlashAmount;
+                  for (const { amountInRaw, effectiveWethAmount: effectiveWethAmt } of grid) {
+                    if (compiledAmounts.has(amountInRaw)) continue;
+                    if (amountInRaw <= 0n || (maxAllowed > 0n && amountInRaw > maxAllowed)) continue;
+                    const singleCompiled = compiler.compileCycleExecution({
+                      edgeIds: cycleEdgeIds,
+                      amountInWeth: effectiveWethAmt,
+                      amountIn: amountInRaw,
+                      sourceBlock: head.number,
+                      sourceBlockHash: head.hash,
+                      alreadyRotated: true,
+                      ...(knownMaxFlash !== undefined ? { knownMaxFlashAmount: knownMaxFlash } : {}),
+                      ...(knownMaxFlashWeth !== undefined ? { knownMaxFlashAmountWeth: knownMaxFlashWeth } : {}),
+                      quoteOverrides: mergedQuoteMap,
+                    });
+                    if (!singleCompiled) continue;
+                    const item = compiler.simulator
+                      ? undefined
+                      : (buildSolverBatchItem(singleCompiled.profitToken, singleCompiled.executeCalldataHex) ?? undefined);
+                    if (!compiler.simulator && !item) continue;
+                    cycleTrials.push({
+                      cycleIndex: cIdx,
+                      routeId,
+                      edgeIds: singleCompiled.rotatedEdgeIds ?? cycleEdgeIds,
+                      flashToken,
+                      profitToken: singleCompiled.profitToken,
+                      ...(singleCompiled.tailConversionEdgeId !== undefined
+                        ? { tailConversionEdgeId: singleCompiled.tailConversionEdgeId }
+                        : {}),
+                      amountInRaw,
+                      amountInWeth: effectiveWethAmt,
+                      seedAmountRaw: 0n,
+                      maxFlashAmount: singleCompiled.maxFlashAmount ?? primaryRot.maxFlashAmount,
+                      executeCalldataHex: singleCompiled.executeCalldataHex,
+                      ...(singleCompiled.plan ? { plan: singleCompiled.plan } : {}),
+                      ...(item ? { item } : {}),
+                    });
+                  }
+                  cycleTrials.sort((a, b) =>
+                    a.amountInRaw < b.amountInRaw ? -1 : a.amountInRaw > b.amountInRaw ? 1 : 0,
+                  );
+                }
+              } else {
+                for (const { amountInRaw, effectiveWethAmount: effectiveWethAmt } of grid) {
+                  const compiled = compiler.compileCycleExecution({
+                    edgeIds: cycleEdgeIds,
+                    amountInWeth: effectiveWethAmt,
+                    amountIn: amountInRaw,
+                    sourceBlock: head.number,
+                    sourceBlockHash: head.hash,
+                    alreadyRotated: Boolean(compiler.resolveCycleFlashRotations),
+                    ...(knownMaxFlash !== undefined ? { knownMaxFlashAmount: knownMaxFlash } : {}),
+                    ...(knownMaxFlashWeth !== undefined ? { knownMaxFlashAmountWeth: knownMaxFlashWeth } : {}),
+                    quoteOverrides: mergedQuoteMap,
+                  });
+                  if (!compiled) continue;
 
-                const item = compiler.simulator
-                  ? undefined
-                  : (buildSolverBatchItem(compiled.profitToken, compiled.executeCalldataHex) ?? undefined);
-                if (!compiler.simulator && !item) continue;
+                  const item = compiler.simulator
+                    ? undefined
+                    : (buildSolverBatchItem(compiled.profitToken, compiled.executeCalldataHex) ?? undefined);
+                  if (!compiler.simulator && !item) continue;
 
-                cycleTrials.push({
-                  cycleIndex: cIdx,
-                  routeId,
-                  edgeIds: compiled.rotatedEdgeIds ?? cycleEdgeIds,
-                  flashToken,
-                  profitToken: compiled.profitToken,
-                  ...(compiled.tailConversionEdgeId !== undefined
-                    ? { tailConversionEdgeId: compiled.tailConversionEdgeId }
-                    : {}),
-                  amountInRaw,
-                  amountInWeth: effectiveWethAmt,
-                  seedAmountRaw: 0n,
-                  maxFlashAmount: compiled.maxFlashAmount ?? primaryRot.maxFlashAmount,
-                  executeCalldataHex: compiled.executeCalldataHex,
-                  ...(compiled.plan ? { plan: compiled.plan } : {}),
-                  ...(item ? { item } : {}),
-                });
+                  cycleTrials.push({
+                    cycleIndex: cIdx,
+                    routeId,
+                    edgeIds: compiled.rotatedEdgeIds ?? cycleEdgeIds,
+                    flashToken,
+                    profitToken: compiled.profitToken,
+                    ...(compiled.tailConversionEdgeId !== undefined
+                      ? { tailConversionEdgeId: compiled.tailConversionEdgeId }
+                      : {}),
+                    amountInRaw,
+                    amountInWeth: effectiveWethAmt,
+                    seedAmountRaw: 0n,
+                    maxFlashAmount: compiled.maxFlashAmount ?? primaryRot.maxFlashAmount,
+                    executeCalldataHex: compiled.executeCalldataHex,
+                    ...(compiled.plan ? { plan: compiled.plan } : {}),
+                    ...(item ? { item } : {}),
+                  });
+                }
               }
             }
 
             if (cycleTrials.length > 0) {
               cyclesTested++;
-              const { seedAmountRaw: seedRaw } = solverSearch.recordEvaluatedCoarseGrid(
+              const { seedAmountRaw: seedRaw, sortedRawAmounts } = solverSearch.recordEvaluatedCoarseGrid(
                 cIdx,
                 cycleTrials.map((t) => t.amountInRaw),
               );
+              cycleMetaMap.set(cIdx, {
+                routeId,
+                edgeIds: cycleTrials[0]!.edgeIds,
+                flashToken,
+                profitToken: cycleTrials[0]!.profitToken,
+                plannedAmounts: sortedRawAmounts,
+              });
               for (const ct of cycleTrials) {
                 coarseTrials.push({ ...ct, seedAmountRaw: seedRaw });
               }
@@ -2700,6 +3151,7 @@ export class VictimOverlayEvaluator {
             coarseAmountsByCycle = distinctCycles.map((_, i) => solverSearch.getEvaluatedCoarseGrid(i)?.length ?? 0);
           }
           if (coarseTrials.length === 0) {
+            populateUnfinishedPrimaryCycleFacts(false, "compile_empty");
             return {
               outcome: "no_profitable_amount",
               enumRes,
@@ -2937,144 +3389,440 @@ export class VictimOverlayEvaluator {
               });
             };
 
-            const canUseSharedBatch = Boolean(compiler.simulator && trials.every((t) => t.plan !== undefined));
+            const hasSimulatorParametric = Boolean(
+              compiler.simulator &&
+                trials === coarseTrials &&
+                typeof compiler.simulator.simulateParametricCycles === "function",
+            );
+            const trialExecutionVariantInfo = (t: SolverTrial): { readonly key: string; readonly isV4: boolean } => {
+              const root = t.plan?.root;
+              const isV4 = isBotVmV4CompactDynamicScript(t.executeCalldataHex);
+              return {
+                isV4,
+                key: [
+                  isV4 ? "v4" : "legacy",
+                  root?.adapterId ?? "",
+                  (root?.target ?? "").toLowerCase(),
+                  t.profitToken.toLowerCase(),
+                  t.tailConversionEdgeId ?? "",
+                  t.plan?.templateName ?? "",
+                  t.executeCalldataHex.length,
+                ].join("|"),
+              };
+            };
+
+            // Checkpoint (d): hard abort right before dispatching simulateParametricCycles / simulateBatch / RPC.
+            if (control.signal.aborted || Date.now() >= control.deadlineAtMs) {
+              throw new Error("solver trial deadline aborted");
+            }
+
             let simulatedTrialCount = trials.length;
-            const canUseParametricCycles =
-              canUseSharedBatch &&
-              trials === coarseTrials &&
-              typeof compiler.simulator!.simulateParametricCycles === "function" &&
-              trials.every((t) => isBotVmV4CompactDynamicScript(t.executeCalldataHex));
 
-            if (canUseParametricCycles) {
-              const groupsByCycle = new Map<number, SolverTrial[]>();
-              for (const t of trials) {
-                let g = groupsByCycle.get(t.cycleIndex);
-                if (!g) {
-                  g = [];
-                  groupsByCycle.set(t.cycleIndex, g);
-                }
-                g.push(t);
+            // Per-cycle & per-funding-variant split:
+            // Eliminates the all-or-nothing `trials.every(...)` cliff so 1 special/non-parametric
+            // route (or 1 amount crossing a funding cap into a different flashloan adapter) NEVER
+            // forces parametric routes to fall back or re-compile. Both lanes run concurrently and
+            // merge back in exact original candidate order.
+            const cycleOrder: number[] = [];
+            const groupsByCycle = new Map<number, SolverTrial[]>();
+            for (const t of trials) {
+              let g = groupsByCycle.get(t.cycleIndex);
+              if (!g) {
+                g = [];
+                groupsByCycle.set(t.cycleIndex, g);
+                cycleOrder.push(t.cycleIndex);
               }
-              const cycleReqs: ParametricCycleSimulationRequest<SolverTrial>[] = [];
-              const cycleMetas: Array<ReadonlyMap<bigint, SolverTrial>> = [];
-              for (const groupTrials of groupsByCycle.values()) {
-                const first = groupTrials[0]!;
-                const metaByAmount = new Map<bigint, SolverTrial>();
-                for (const gt of groupTrials) {
-                  if (!metaByAmount.has(gt.amountInRaw)) metaByAmount.set(gt.amountInRaw, gt);
+              g.push(t);
+            }
+
+            interface ParametricSubRequestEntry {
+              readonly cycleIndex: number;
+              readonly reqIndex: number;
+              readonly metaByAmount: ReadonlyMap<bigint, SolverTrial>;
+              readonly first: SolverTrial;
+            }
+            const parametricReqs: ParametricCycleSimulationRequest<SolverTrial>[] = [];
+            const parametricEntries: ParametricSubRequestEntry[] = [];
+            const directTrials: SolverTrial[] = [];
+            const cycleFundingGroupCount = new Map<number, number>();
+            const cycleHasParametricGroup = new Map<number, boolean>();
+            const cycleHasDirectGroup = new Map<number, boolean>();
+
+            const canDirectBatch = Boolean(
+              compiler.simulator && typeof compiler.simulator.simulateBatch === "function",
+            );
+            for (const cIdx of cycleOrder) {
+              const groupTrials = groupsByCycle.get(cIdx)!;
+              const variantMap = new Map<string, { readonly isV4: boolean; readonly trials: SolverTrial[] }>();
+              for (const gt of groupTrials) {
+                const { key: vk, isV4 } = trialExecutionVariantInfo(gt);
+                let bucket = variantMap.get(vk);
+                if (!bucket) {
+                  bucket = { isV4, trials: [] };
+                  variantMap.set(vk, bucket);
                 }
-                cycleMetas.push(metaByAmount);
-                cycleReqs.push({
-                  profitToken: first.profitToken,
-                  maxAmountIn: first.maxFlashAmount,
-                  fineCount: this.enableWave2Refine ? SOLVER_BATCH_MAX_ITEMS_PER_CALL : 0,
-                  coarsePlans: groupTrials.map((gt) => gt.plan!),
-                  coarseMetaByAmount: metaByAmount,
-                  materializePlanAtAmount: (amtRaw) => {
-                    const existing = metaByAmount.get(amtRaw);
-                    if (existing?.plan) return { plan: existing.plan, meta: existing };
-                    const borrowTok = first.flashToken ?? first.profitToken;
-                    const amtWeth =
-                      borrowTok.toLowerCase() === WETH_LOWER
-                        ? amtRaw
-                        : (this.opts.graph.valueTokenInWeth(borrowTok, amtRaw) ?? first.amountInWeth);
-                    const compiled = compiler.compileCycleExecution({
-                      edgeIds: first.edgeIds,
-                      amountInWeth: amtWeth,
-                      amountIn: amtRaw,
-                      sourceBlock: head.number,
-                      sourceBlockHash: head.hash,
-                      alreadyRotated: true,
-                      ...(first.maxFlashAmount > 0n ? { knownMaxFlashAmount: first.maxFlashAmount } : {}),
-                      quoteOverrides: mergedQuoteMap,
-                    });
-                    if (!compiled?.plan) return null;
-                    const refTrial: SolverTrial = {
-                      cycleIndex: first.cycleIndex,
-                      routeId: first.routeId,
-                      edgeIds: compiled.rotatedEdgeIds ?? first.edgeIds,
-                      ...(first.flashToken !== undefined ? { flashToken: first.flashToken } : {}),
-                      profitToken: compiled.profitToken,
-                      ...(compiled.tailConversionEdgeId !== undefined
-                        ? { tailConversionEdgeId: compiled.tailConversionEdgeId }
+                bucket.trials.push(gt);
+              }
+              const variantGroups = [...variantMap.values()].map((entry) => ({
+                isV4: entry.isV4,
+                trials: entry.trials
+                  .slice()
+                  .sort((a, b) => (a.amountInRaw < b.amountInRaw ? -1 : a.amountInRaw > b.amountInRaw ? 1 : 0)),
+              }));
+              cycleFundingGroupCount.set(cIdx, variantGroups.length);
+
+              let hadParametric = false;
+              let hadDirect = false;
+              for (const vgEntry of variantGroups) {
+                const vg = vgEntry.trials;
+                const canVgUseParametric =
+                  hasSimulatorParametric &&
+                  vgEntry.isV4 &&
+                  (variantGroups.length === 1 || vg.length >= 2 || !canDirectBatch) &&
+                  vg.every((t) => t.plan !== undefined);
+                if (canVgUseParametric) {
+                  hadParametric = true;
+                  const vgFirst = vg[0]!;
+                  const vgMaxAmt = vg[vg.length - 1]!.amountInRaw;
+                  const hasHigherVariant =
+                    variantGroups.length > 1 &&
+                    variantGroups.some((other) => other !== vgEntry && other.trials[0]!.amountInRaw > vgMaxAmt);
+                  const vgMaxAmountIn = hasHigherVariant ? vgMaxAmt : vgFirst.maxFlashAmount;
+                  const metaByAmount = new Map<bigint, SolverTrial>();
+                  for (const gt of vg) {
+                    if (!metaByAmount.has(gt.amountInRaw)) metaByAmount.set(gt.amountInRaw, gt);
+                  }
+                  const reqIndex = parametricReqs.length;
+                  parametricEntries.push({ cycleIndex: cIdx, reqIndex, metaByAmount, first: vgFirst });
+                  parametricReqs.push({
+                    profitToken: vgFirst.profitToken,
+                    maxAmountIn: vgMaxAmountIn,
+                    fineCount: this.enableWave2Refine ? SOLVER_BATCH_MAX_ITEMS_PER_CALL : 0,
+                    coarsePlans: vg.map((gt) => gt.plan!),
+                    coarseMetaByAmount: metaByAmount,
+                    materializePlanAtAmount: (amtRaw) => {
+                      const existing = metaByAmount.get(amtRaw);
+                      if (existing?.plan) return { plan: existing.plan, meta: existing };
+                      const borrowTok = vgFirst.flashToken ?? vgFirst.profitToken;
+                      const amtWeth =
+                        borrowTok.toLowerCase() === WETH_LOWER
+                          ? amtRaw
+                          : (this.opts.graph.valueTokenInWeth(borrowTok, amtRaw) ?? vgFirst.amountInWeth);
+                      const compiled = compiler.compileCycleExecution({
+                        edgeIds: vgFirst.edgeIds,
+                        amountInWeth: amtWeth,
+                        amountIn: amtRaw,
+                        sourceBlock: head.number,
+                        sourceBlockHash: head.hash,
+                        alreadyRotated: true,
+                        ...(vgMaxAmountIn > 0n ? { knownMaxFlashAmount: vgMaxAmountIn } : {}),
+                        quoteOverrides: mergedQuoteMap,
+                      });
+                      if (!compiled?.plan) return null;
+                      const refTrial: SolverTrial = {
+                        cycleIndex: vgFirst.cycleIndex,
+                        routeId: vgFirst.routeId,
+                        edgeIds: compiled.rotatedEdgeIds ?? vgFirst.edgeIds,
+                        ...(vgFirst.flashToken !== undefined ? { flashToken: vgFirst.flashToken } : {}),
+                        profitToken: compiled.profitToken,
+                        ...(compiled.tailConversionEdgeId !== undefined
+                          ? { tailConversionEdgeId: compiled.tailConversionEdgeId }
+                          : {}),
+                        amountInRaw: amtRaw,
+                        amountInWeth: amtWeth,
+                        seedAmountRaw: vgFirst.seedAmountRaw,
+                        maxFlashAmount: compiled.maxFlashAmount ?? vgFirst.maxFlashAmount,
+                        executeCalldataHex: compiled.executeCalldataHex,
+                        plan: compiled.plan,
+                      };
+                      return { plan: compiled.plan, meta: refTrial };
+                    },
+                  });
+                } else {
+                  hadDirect = true;
+                  for (const gt of vg) directTrials.push(gt);
+                }
+              }
+              cycleHasParametricGroup.set(cIdx, hadParametric);
+              cycleHasDirectGroup.set(cIdx, hadDirect);
+              if (hasSimulatorParametric && !hadParametric && hadDirect) {
+                localPerCycleFallbacks++;
+              }
+            }
+
+            if (parametricReqs.length > 0) {
+              const directCanUseSharedBatch = Boolean(
+                directTrials.length > 0 && canDirectBatch && directTrials.every((t) => t.plan !== undefined),
+              );
+              const runDirectLane = async (): Promise<readonly EthSimulateV1SimulationResult[] | null> => {
+                if (directTrials.length === 0) return [];
+                if (directCanUseSharedBatch) {
+                  return compiler.simulator!.simulateBatch(
+                    directTrials.map((t) => t.plan!),
+                    {
+                      source: simSource,
+                      header: simHeader,
+                      captureAmountEvidence: true,
+                      prefixCalls: ethPrefixCalls,
+                      ...(bucketHasStateDiff ? { extraStateDiffOverrides: bucketCfg.extraStateDiff } : {}),
+                      ...(bucketCfg.feeRecipient ? { blockFeeRecipient: bucketCfg.feeRecipient } : {}),
+                      signal: control.signal,
+                      deadlineAtMs: control.deadlineAtMs,
+                      ...(!bucketCfg.requirePassiveEdge && trials === coarseTrials
+                        ? {
+                            onSimulationTiming: (timing) => {
+                              if (timing.phase === "rpc") round3aMaxRpc = Math.max(round3aMaxRpc ?? 0, timing.wallMs);
+                            },
+                          }
                         : {}),
-                      amountInRaw: amtRaw,
-                      amountInWeth: amtWeth,
-                      seedAmountRaw: first.seedAmountRaw,
-                      maxFlashAmount: compiled.maxFlashAmount ?? first.maxFlashAmount,
-                      executeCalldataHex: compiled.executeCalldataHex,
-                      plan: compiled.plan,
-                    };
-                    return { plan: compiled.plan, meta: refTrial };
-                  },
-                });
-              }
+                    },
+                  );
+                }
+                return null;
+              };
 
-              const cycleOutcomes = await compiler.simulator!.simulateParametricCycles(cycleReqs, {
-                source: simSource,
-                header: simHeader,
-                captureAmountEvidence: true,
-                minNetProfitWei: this.minNetProfitWei,
-                prefixCalls: ethPrefixCalls,
-                ...(bucketHasStateDiff ? { extraStateDiffOverrides: bucketCfg.extraStateDiff } : {}),
-                ...(bucketCfg.feeRecipient ? { blockFeeRecipient: bucketCfg.feeRecipient } : {}),
-                signal: control.signal,
-                deadlineAtMs: control.deadlineAtMs,
-                ...(!bucketCfg.requirePassiveEdge
-                  ? {
-                      onSimulationTiming: (timing) => {
-                        if (timing.phase === "rpc") round3aMaxRpc = Math.max(round3aMaxRpc ?? 0, timing.wallMs);
-                      },
-                      onParametricMetrics: (m) => {
-                        round3aCompileMs = m.compileMs;
-                        round3aTemplateMs = m.templateMs;
-                        round3aRpcWaves = m.rpcWaves;
-                        round3aRetryTail = m.retryTailCount;
-                        round3aFallbackCount = m.upfrontFallbackCount + m.runtimeFallbackCount;
-                        round3aRpcCriticalPathMs = m.rpcCriticalPathMs;
-                        round3aDecodeMs = m.decodeMs;
-                      },
-                    }
-                  : {}),
-              });
+              const [cycleOutcomes, directBatchResults] = await Promise.all([
+                compiler.simulator!.simulateParametricCycles(parametricReqs, {
+                  source: simSource,
+                  header: simHeader,
+                  captureAmountEvidence: true,
+                  minNetProfitWei: this.minNetProfitWei,
+                  prefixCalls: ethPrefixCalls,
+                  ...(bucketHasStateDiff ? { extraStateDiffOverrides: bucketCfg.extraStateDiff } : {}),
+                  ...(bucketCfg.feeRecipient ? { blockFeeRecipient: bucketCfg.feeRecipient } : {}),
+                  signal: control.signal,
+                  deadlineAtMs: control.deadlineAtMs,
+                  ...(!bucketCfg.requirePassiveEdge
+                    ? {
+                        onSimulationTiming: (timing) => {
+                          if (timing.phase === "rpc") round3aMaxRpc = Math.max(round3aMaxRpc ?? 0, timing.wallMs);
+                        },
+                        onParametricMetrics: (m) => {
+                          round3aCompileMs = m.compileMs;
+                          round3aTemplateMs = m.templateMs;
+                          round3aRpcWaves = m.rpcWaves;
+                          round3aRetryTail = m.retryTailCount;
+                          round3aFallbackCount = m.upfrontFallbackCount + m.runtimeFallbackCount;
+                          round3aRpcCriticalPathMs = m.rpcCriticalPathMs;
+                          round3aDecodeMs = m.decodeMs;
+                          if (m.localExecMs !== undefined) round3aLocalExecMs = m.localExecMs;
+                          if (m.trialsRun !== undefined) round3aTrialsRun = m.trialsRun;
+                          if (m.l2MdbxReads !== undefined) round3aL2Reads = m.l2MdbxReads;
+                          localPerCycleFallbacks += m.upfrontFallbackCount + m.runtimeFallbackCount;
+                          if (m.batchFallbacks !== undefined) localBatchFallbacks += m.batchFallbacks;
+                        },
+                      }
+                    : {}),
+                }),
+                runDirectLane(),
+              ]);
 
+              // Index outcomes by cycleIndex to merge cleanly in exact original candidate order.
+              const paramByCycle = new Map<
+                number,
+                Array<{
+                  readonly entry: ParametricSubRequestEntry;
+                  readonly out: (typeof cycleOutcomes)[number];
+                }>
+              >();
               simulatedTrialCount = 0;
               for (let c = 0; c < cycleOutcomes.length; c++) {
                 const out = cycleOutcomes[c]!;
+                const entry = parametricEntries[c]!;
                 simulatedTrialCount += out.trialsRun;
-                const metaByAmount = cycleMetas[c]!;
-                const skipCycleRejectFeedback =
-                  out.trialsRun <= 0 || (out.bestResult.success && out.bestResult.grossProfit > 0n);
-                if (out.seedRevertResult) {
-                  const seedTrial = metaByAmount.get(out.seedAmount);
-                  if (seedTrial) {
+                if (out.fineProbes.length > 0) {
+                  localTemplateExtraReuses += out.fineProbes.length;
+                }
+                let list = paramByCycle.get(entry.cycleIndex);
+                if (!list) {
+                  list = [];
+                  paramByCycle.set(entry.cycleIndex, list);
+                }
+                list.push({ entry, out });
+              }
+
+              const directByCycle = new Map<
+                number,
+                Array<{ readonly trial: SolverTrial; readonly res: EthSimulateV1SimulationResult }>
+              >();
+              if (directBatchResults && directBatchResults.length === directTrials.length) {
+                simulatedTrialCount += directBatchResults.length;
+                for (let i = 0; i < directTrials.length; i++) {
+                  const dt = directTrials[i]!;
+                  const dr = directBatchResults[i]!;
+                  let list = directByCycle.get(dt.cycleIndex);
+                  if (!list) {
+                    list = [];
+                    directByCycle.set(dt.cycleIndex, list);
+                  }
+                  list.push({ trial: dt, res: dr });
+                }
+              }
+
+              const cycleFacts: BackrunCycleExecutionFact[] = [];
+              for (const cIdx of cycleOrder) {
+                const pList = paramByCycle.get(cIdx) ?? [];
+                const dList = directByCycle.get(cIdx) ?? [];
+                const cyclePositive =
+                  pList.some(({ out }) => out.bestResult.success && out.bestResult.grossProfit > 0n) ||
+                  dList.some(({ res }) => res.success && res.grossProfit > 0n);
+
+                const amountFacts: BackrunCycleAmountFact[] = [];
+                const toSignedGrossWeth = (profitToken: string, grossRaw: bigint): bigint | undefined => {
+                  if (profitToken.toLowerCase() === WETH_LOWER) return grossRaw;
+                  if (grossRaw === 0n) return 0n;
+                  const absRaw = grossRaw < 0n ? -grossRaw : grossRaw;
+                  const absWeth = this.opts.graph.valueTokenInWeth(profitToken, absRaw);
+                  if (absWeth === null) return undefined;
+                  return grossRaw < 0n ? -absWeth : absWeth;
+                };
+                const toEstNetWei = (profitToken: string, grossWeth: bigint, gasUsed: bigint): bigint => {
+                  const sweepGas = minimumPaymentGasOverhead("coinbase-transfer", profitToken);
+                  const gasLowerBound = minPostRefundGasUnits(gasUsed) + sweepGas;
+                  return grossWeth - gasLowerBound * nextBaseFee;
+                };
+
+                for (const { entry, out } of pList) {
+                  const skipCycleRejectFeedback = cyclePositive || out.trialsRun <= 0;
+                  if (out.seedRevertResult) {
+                    const seedTrial = entry.metaByAmount.get(out.seedAmount);
+                    if (seedTrial) {
+                      scoreSimOutcome(
+                        seedTrial,
+                        0n,
+                        0n,
+                        undefined,
+                        out.seedRevertResult,
+                        undefined,
+                        skipCycleRejectFeedback,
+                        out.seedAmount,
+                      );
+                    }
+                  }
+                  const winnerTrial = out.bestMeta ?? entry.metaByAmount.get(out.bestAmount);
+                  if (
+                    winnerTrial &&
+                    !(out.seedRevertResult && !out.bestResult.success && winnerTrial.amountInRaw === out.seedAmount)
+                  ) {
                     scoreSimOutcome(
-                      seedTrial,
-                      0n,
-                      0n,
-                      undefined,
-                      out.seedRevertResult,
+                      winnerTrial,
+                      out.bestResult.success ? out.bestResult.grossProfit : 0n,
+                      out.bestResult.gasUsed,
+                      out.bestResult.preProfitTokenBalance,
+                      out.bestResult,
                       undefined,
                       skipCycleRejectFeedback,
                       out.seedAmount,
                     );
                   }
+                  if (out.trialFacts) {
+                    for (const tf of out.trialFacts) {
+                      if (tf.status === "not_run" || tf.status === "unknown") {
+                        amountFacts.push({
+                          amountInRaw: tf.amountInRaw,
+                          status: tf.status,
+                          ...(tf.phase ? { phase: tf.phase } : {}),
+                          ...(tf.reason ? { reason: tf.reason } : {}),
+                        });
+                      } else if (tf.status === "revert") {
+                        amountFacts.push({
+                          amountInRaw: tf.amountInRaw,
+                          status: "revert",
+                          ...(tf.gasUsed !== undefined ? { gasUsed: tf.gasUsed } : {}),
+                          ...(tf.phase ? { phase: tf.phase } : {}),
+                          ...(tf.reason ? { reason: tf.reason } : {}),
+                        });
+                      } else {
+                        const grossWeth =
+                          tf.grossProfitRaw !== undefined
+                            ? toSignedGrossWeth(entry.first.profitToken, tf.grossProfitRaw)
+                            : undefined;
+                        const estNet =
+                          grossWeth !== undefined && tf.gasUsed !== undefined && tf.gasUsed > 0n
+                            ? toEstNetWei(entry.first.profitToken, grossWeth, tf.gasUsed)
+                            : undefined;
+                        amountFacts.push({
+                          amountInRaw: tf.amountInRaw,
+                          status: "ok",
+                          ...(grossWeth !== undefined ? { grossProfitWeth: grossWeth } : {}),
+                          ...(tf.gasUsed !== undefined ? { gasUsed: tf.gasUsed } : {}),
+                          ...(estNet !== undefined ? { estNetWei: estNet } : {}),
+                          ...(tf.phase ? { phase: tf.phase } : {}),
+                        });
+                      }
+                    }
+                  }
                 }
-                const winnerTrial = out.bestMeta ?? metaByAmount.get(out.bestAmount);
-                if (winnerTrial && !(out.seedRevertResult && !out.bestResult.success && winnerTrial.amountInRaw === out.seedAmount)) {
+
+                for (const { trial, res } of dList) {
                   scoreSimOutcome(
-                    winnerTrial,
-                    out.bestResult.success ? out.bestResult.grossProfit : 0n,
-                    out.bestResult.gasUsed,
-                    out.bestResult.preProfitTokenBalance,
-                    out.bestResult,
+                    trial,
+                    res.success ? res.grossProfit : 0n,
+                    res.gasUsed,
+                    res.preProfitTokenBalance,
+                    res,
                     undefined,
-                    skipCycleRejectFeedback,
-                    out.seedAmount,
+                    cyclePositive,
                   );
+                  const executedNonRevert =
+                    res.success ||
+                    (!res.failure && !res.revertReason && res.preProfitTokenBalance !== undefined);
+                  if (executedNonRevert) {
+                    const grossWeth = toSignedGrossWeth(trial.profitToken, res.grossProfit);
+                    const estNet =
+                      grossWeth !== undefined && res.gasUsed > 0n
+                        ? toEstNetWei(trial.profitToken, grossWeth, res.gasUsed)
+                        : undefined;
+                    amountFacts.push({
+                      amountInRaw: trial.amountInRaw,
+                      status: "ok",
+                      ...(grossWeth !== undefined ? { grossProfitWeth: grossWeth } : {}),
+                      gasUsed: res.gasUsed,
+                      ...(estNet !== undefined ? { estNetWei: estNet } : {}),
+                      phase: "coarse",
+                    });
+                  } else {
+                    amountFacts.push({
+                      amountInRaw: trial.amountInRaw,
+                      status: "revert",
+                      gasUsed: res.gasUsed,
+                      phase: "coarse",
+                      reason: res.revertReason ?? (res.failure?.code !== undefined ? String(res.failure.code) : "revert"),
+                    });
+                  }
+                }
+
+                amountFacts.sort((a, b) =>
+                  a.amountInRaw < b.amountInRaw ? -1 : a.amountInRaw > b.amountInRaw ? 1 : 0,
+                );
+                const meta = cycleMetaMap.get(cIdx);
+                if (meta && trials === coarseTrials) {
+                  const hadParam = cycleHasParametricGroup.get(cIdx) === true;
+                  const hadFallbackParam = pList.some(
+                    ({ out }) => out.executionMode === "upfront_fallback" || out.executionMode === "runtime_fallback",
+                  );
+                  cycleFacts.push({
+                    cycleIndex: cIdx,
+                    routeId: meta.routeId,
+                    edgeIds: meta.edgeIds,
+                    flashToken: meta.flashToken,
+                    profitToken: meta.profitToken,
+                    mode: !hadParam
+                      ? "non_parametric_fallback"
+                      : hadFallbackParam
+                        ? "non_parametric_fallback"
+                        : "parametric",
+                    fundingGroupCount: cycleFundingGroupCount.get(cIdx) ?? 1,
+                    amounts: amountFacts,
+                  });
                 }
               }
-            } else if (canUseSharedBatch) {
+
+              if (!bucketCfg.requirePassiveEdge && trials === coarseTrials) {
+                primaryCycleExecutionFacts = cycleFacts;
+                recordPrimaryCompilationMetrics();
+              }
+            } else if (Boolean(canDirectBatch && trials.every((t) => t.plan !== undefined))) {
               const simResults = await compiler.simulator!.simulateBatch(
                 trials.map((t) => t.plan!),
                 {
@@ -3086,12 +3834,14 @@ export class VictimOverlayEvaluator {
                   ...(bucketCfg.feeRecipient ? { blockFeeRecipient: bucketCfg.feeRecipient } : {}),
                   signal: control.signal,
                   deadlineAtMs: control.deadlineAtMs,
-                  ...(!bucketCfg.requirePassiveEdge && trials === coarseTrials ? {
-                    onSimulationTiming: timing => {
-                      // A single RPC can be reported for multiple amounts in an envelope.
-                      if (timing.phase === "rpc") round3aMaxRpc = Math.max(round3aMaxRpc ?? 0, timing.wallMs);
-                    },
-                  } : {}),
+                  ...(!bucketCfg.requirePassiveEdge && trials === coarseTrials
+                    ? {
+                        onSimulationTiming: (timing) => {
+                          // A single RPC can be reported for multiple amounts in an envelope.
+                          if (timing.phase === "rpc") round3aMaxRpc = Math.max(round3aMaxRpc ?? 0, timing.wallMs);
+                        },
+                      }
+                    : {}),
                 },
               );
               const positiveCycles = new Set<number>();
@@ -3101,6 +3851,7 @@ export class VictimOverlayEvaluator {
                   positiveCycles.add(trials[i]!.cycleIndex);
                 }
               }
+              const factsByCycle = new Map<number, BackrunCycleAmountFact[]>();
               for (let i = 0; i < simResults.length; i++) {
                 const r = simResults[i]!;
                 const trial = trials[i]!;
@@ -3113,6 +3864,66 @@ export class VictimOverlayEvaluator {
                   undefined,
                   positiveCycles.has(trial.cycleIndex),
                 );
+                if (trials === coarseTrials) {
+                  let list = factsByCycle.get(trial.cycleIndex);
+                  if (!list) {
+                    list = [];
+                    factsByCycle.set(trial.cycleIndex, list);
+                  }
+                  const executedNonRevert =
+                    r.success || (!r.failure && !r.revertReason && r.preProfitTokenBalance !== undefined);
+                  if (executedNonRevert) {
+                    const absGross = r.grossProfit < 0n ? -r.grossProfit : r.grossProfit;
+                    const absWeth =
+                      trial.profitToken.toLowerCase() === WETH_LOWER
+                        ? absGross
+                        : absGross === 0n
+                          ? 0n
+                          : this.opts.graph.valueTokenInWeth(trial.profitToken, absGross);
+                    const grossWeth =
+                      absWeth === null ? undefined : r.grossProfit < 0n ? -absWeth : absWeth;
+                    const sweepGas = minimumPaymentGasOverhead("coinbase-transfer", trial.profitToken);
+                    const estNet =
+                      grossWeth !== undefined && r.gasUsed > 0n
+                        ? grossWeth - (minPostRefundGasUnits(r.gasUsed) + sweepGas) * nextBaseFee
+                        : undefined;
+                    list.push({
+                      amountInRaw: trial.amountInRaw,
+                      status: "ok",
+                      ...(grossWeth !== undefined ? { grossProfitWeth: grossWeth } : {}),
+                      gasUsed: r.gasUsed,
+                      ...(estNet !== undefined ? { estNetWei: estNet } : {}),
+                      phase: "coarse",
+                    });
+                  } else {
+                    list.push({
+                      amountInRaw: trial.amountInRaw,
+                      status: "revert",
+                      gasUsed: r.gasUsed,
+                      phase: "coarse",
+                      reason: r.revertReason ?? (r.failure?.code !== undefined ? String(r.failure.code) : "revert"),
+                    });
+                  }
+                }
+              }
+              if (!bucketCfg.requirePassiveEdge && trials === coarseTrials) {
+                const cycleFacts: BackrunCycleExecutionFact[] = [];
+                for (const cIdx of cycleOrder) {
+                  const meta = cycleMetaMap.get(cIdx);
+                  if (!meta) continue;
+                  cycleFacts.push({
+                    cycleIndex: cIdx,
+                    routeId: meta.routeId,
+                    edgeIds: meta.edgeIds,
+                    flashToken: meta.flashToken,
+                    profitToken: meta.profitToken,
+                    mode: hasSimulatorParametric ? "non_parametric_fallback" : "direct_batch",
+                    fundingGroupCount: cycleFundingGroupCount.get(cIdx) ?? 1,
+                    amounts: factsByCycle.get(cIdx) ?? [],
+                  });
+                }
+                primaryCycleExecutionFacts = cycleFacts;
+                recordPrimaryCompilationMetrics();
               }
             } else {
               const dedup = solverSearch.deduplicateBatch(trials, (t) =>
@@ -3128,6 +3939,9 @@ export class VictimOverlayEvaluator {
               }
               await Promise.all(
                 chunks.map(async (chunk) => {
+                  if (control.signal.aborted || Date.now() >= control.deadlineAtMs) {
+                    throw new Error("solver trial deadline aborted");
+                  }
                   const batchCalldata = encodeSolverBatchCalldata(
                     chunk.map((entry) => entry.leader.item!),
                     SOLVER_BATCH_ITEM_GAS_CAP,
@@ -3230,8 +4044,19 @@ export class VictimOverlayEvaluator {
             return { winners, highestGrossWeth, highestGrossGasUsed, highestGrossToken, simulatedTrialCount };
           };
 
+          // Checkpoint (d): hard abort before dispatching coarse R3a simulation or balance read.
+          if (isBucketExpired()) {
+            populateUnfinishedPrimaryCycleFacts(false, "deadline_expired");
+            return makeExpiredResult(enumRes, distinctCycles, {
+              cyclesTested,
+              rejectCacheSkippedPools,
+              rejectCacheSkippedOverlayWatermark,
+              round3aMs: performance.now() - r3aStart,
+            });
+          }
           // Overlap any cold balance read with the coarse batch. Observe errors even on early exits.
           const balanceRead = Promise.resolve(this.opts.getOwnerAvailableEthWei(head.hash)).catch(() => null);
+          r3aCoarseDispatched = true;
           const coarseBatchRes = await runSolverTrials(coarseTrials);
           const round3aMs = performance.now() - r3aStart;
           const bestCoarse = coarseBatchRes.winners[0];
@@ -4545,7 +5370,11 @@ export class VictimOverlayEvaluator {
           };
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          const isAbort = bucketCfg.solverSignal.aborted || /abort|budget/i.test(msg);
+          const isAbort = isBucketExpired() || /abort|budget/i.test(msg);
+          populateUnfinishedPrimaryCycleFacts(
+            r3aCoarseDispatched,
+            r3aCoarseDispatched ? (isAbort ? "r3a_inflight_aborted" : "r3a_inflight_error") : "deadline_expired",
+          );
           return {
             outcome: err instanceof ReplayCallError ? err.outcome : isAbort ? "deadline_or_aborted" : "rpc_error",
             enumRes,
@@ -4627,8 +5456,9 @@ export class VictimOverlayEvaluator {
             ? this.stateStreamTwoStageMaxCyclesToEvaluate
             : Math.min(this.maxCyclesToEvaluate, this.stateStreamMaxCyclesToEvaluate)
           : this.maxCyclesToEvaluate,
-        strictEnumDeadline: false,
-        enumDeadlineAtMs: Date.now() + enumBudgetMs,
+        ...(isStateStreamSource ? { enumMaxCandidates: this.stateStreamEnumMaxCandidates } : {}),
+        strictEnumDeadline: isStateStreamSource,
+        enumDeadlineAtMs: Math.min(deadlineAtMs, Date.now() + enumBudgetMs),
         solverSignal: controller.signal,
         solverDeadlineAtMs: deadlineAtMs,
         allowTailBudget: !isStateStreamSource,
@@ -5049,6 +5879,9 @@ export class VictimOverlayEvaluator {
         ...(round3aFallbackCount !== undefined ? { round3aFallbackCount } : {}),
         ...(round3aRpcCriticalPathMs !== undefined ? { round3aRpcCriticalPathMs } : {}),
         ...(round3aDecodeMs !== undefined ? { round3aDecodeMs } : {}),
+        ...(round3aLocalExecMs !== undefined ? { round3aLocalExecMs } : {}),
+        ...(round3aTrialsRun !== undefined ? { round3aTrialsRun } : {}),
+        ...(round3aL2Reads !== undefined ? { round3aL2Reads } : {}),
         enumerate: resA.enumRes.elapsedMs,
         enumerateSeed: resA.enumRes.seedMs,
         enumerateRust: resA.enumRes.rustMs,
@@ -5081,8 +5914,21 @@ export class VictimOverlayEvaluator {
         }),
         ...(coarseAmountsByCycle ? { coarseAmountsByCycle } : {}),
         ...(coarseWinnerEnumRank !== undefined ? { coarseWinnerEnumRank } : {}),
+        ...(round3aLocalExecMs !== undefined ? { round3aLocalExecMs } : {}),
+        ...(round3aTrialsRun !== undefined ? { round3aTrialsRun } : {}),
+        ...(round3aL2Reads !== undefined ? { round3aL2Reads } : {}),
+        actualCompiles: primaryCompilationMetrics.actualCompiles,
+        templateReuses: primaryCompilationMetrics.templateReuses,
+        batchFallbacks: primaryCompilationMetrics.batchFallbacks,
+        perCycleFallbacks: primaryCompilationMetrics.perCycleFallbacks,
         round2Funnel,
       };
+      const recordingFacts: BackrunRecordingFacts = Object.freeze({
+        r2Quotes: r2QuoteFacts,
+        enumCandidates: primaryEnumCandidateFacts,
+        cycleExecutions: primaryCycleExecutionFacts,
+        compilation: primaryCompilationMetrics,
+      });
 
       if (!winningWave) {
         return {
@@ -5097,6 +5943,7 @@ export class VictimOverlayEvaluator {
           ...(resA.distinctCycles.length > 0 ? { topCandidates: resA.distinctCycles } : {}),
           diagnostics: enrichedDiagnostics,
           round2Funnel,
+          recordingFacts,
           ...(bucketBSummary ? { bucketB: bucketBSummary } : {}),
           timingsMs: baseTimings,
         };
@@ -5118,6 +5965,7 @@ export class VictimOverlayEvaluator {
         winningWave,
         diagnostics: enrichedDiagnostics,
         round2Funnel,
+        recordingFacts,
         ...(bucketBSummary ? { bucketB: bucketBSummary } : {}),
         timingsMs: baseTimings,
       };

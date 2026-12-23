@@ -941,6 +941,396 @@ export function buildRunConfigForStartAndSupervise({
   );
 }
 
+export const MANUAL_LIVE_DIR = dirname(MANUAL_RUNS);
+export const SHARED_STARTUP_CACHE_DIR = join(MANUAL_LIVE_DIR, 'shared-startup-cache');
+export const SHARED_STARTUP_CACHE_FILES = Object.freeze([
+  'program-bindings-cache.json',
+  'sql-topology-cache.json',
+]);
+
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
+const LIVE_RUN_ISO_TS_RE = /^live-(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z/;
+const MAX_BOOTSTRAP_RUN_SCAN = 20;
+
+export function isSharedStartupCacheEnabled(env = process.env, config = undefined) {
+  const envVal = typeof env?.SEARCHER_SHARED_STARTUP_CACHE === 'string'
+    ? env.SEARCHER_SHARED_STARTUP_CACHE.trim()
+    : undefined;
+  if (envVal === '0') return false;
+  if (envVal !== undefined && envVal !== '') return true;
+  const cfgVal = typeof config?.SEARCHER_SHARED_STARTUP_CACHE === 'string'
+    ? config.SEARCHER_SHARED_STARTUP_CACHE.trim()
+    : undefined;
+  return cfgVal !== '0';
+}
+
+function readValidStartupCacheBuffer(filePath) {
+  let info;
+  try {
+    info = lstatSync(filePath);
+  } catch {
+    return null;
+  }
+  if (!info.isFile() || info.isSymbolicLink() || info.size <= 2) return null;
+  let buf;
+  try {
+    buf = readFileSync(filePath);
+  } catch {
+    return null;
+  }
+  if (buf.length <= 2) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(buf.toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || Object.keys(parsed).length === 0) {
+    return null;
+  }
+  return { buf, size: buf.length, mtimeMs: info.mtimeMs };
+}
+
+function writeBufferAtomicPrivate(destPath, buf) {
+  const dir = dirname(destPath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = join(dir, `.${basename(destPath)}.tmp.${process.pid}.${randomUUID()}`);
+  try {
+    writeFileSync(tmpPath, buf, { flag: 'wx', mode: 0o600 });
+    chmodSync(tmpPath, 0o600);
+    renameSync(tmpPath, destPath);
+  } catch (error) {
+    try { unlinkSync(tmpPath); } catch {}
+    throw error;
+  }
+}
+
+function listRecentMatchingLiveRuns(runsRoot, currentRunDir, normalizedSha) {
+  if (!runsRoot || typeof runsRoot !== 'string' || !existsSync(runsRoot)) return [];
+  let entries;
+  try {
+    entries = readdirSync(runsRoot, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const resolvedCurrent = currentRunDir ? resolve(currentRunDir) : null;
+  const candidates = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !entry.name.startsWith('live-')) continue;
+    const fullPath = join(runsRoot, entry.name);
+    if (resolvedCurrent && resolve(fullPath) === resolvedCurrent) continue;
+    let mtimeMs = 0;
+    try {
+      const st = lstatSync(fullPath);
+      if (!st.isDirectory() || st.isSymbolicLink()) continue;
+      mtimeMs = st.mtimeMs;
+    } catch {
+      continue;
+    }
+    const isoMatch = LIVE_RUN_ISO_TS_RE.exec(entry.name);
+    let orderMs = mtimeMs;
+    if (isoMatch) {
+      const parsedMs = Date.parse(`${isoMatch[1]}T${isoMatch[2]}:${isoMatch[3]}:${isoMatch[4]}.${isoMatch[5]}Z`);
+      if (Number.isFinite(parsedMs)) orderMs = parsedMs;
+    }
+    candidates.push({ name: entry.name, path: fullPath, orderMs });
+  }
+  candidates.sort((a, b) => {
+    if (b.orderMs !== a.orderMs) return b.orderMs - a.orderMs;
+    return b.name < a.name ? -1 : b.name > a.name ? 1 : 0;
+  });
+  const matched = [];
+  for (const cand of candidates.slice(0, MAX_BOOTSTRAP_RUN_SCAN)) {
+    try {
+      const cfgPath = join(cand.path, 'config.json');
+      const cfgStat = lstatSync(cfgPath);
+      if (!cfgStat.isFile() || cfgStat.isSymbolicLink()) continue;
+      const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
+      if (
+        cfg &&
+        typeof cfg === 'object' &&
+        !Array.isArray(cfg) &&
+        typeof cfg.SEARCHER_SQL_LIVE_INPUT_SHA256 === 'string' &&
+        cfg.SEARCHER_SQL_LIVE_INPUT_SHA256.toLowerCase() === normalizedSha
+      ) {
+        matched.push(cand.path);
+      }
+    } catch {
+      // Missing or corrupt config.json in an old run is safely skipped.
+    }
+  }
+  return matched;
+}
+
+export function seedSharedStartupCaches({
+  sharedCacheRoot = SHARED_STARTUP_CACHE_DIR,
+  runsRoot,
+  runDir,
+  sqlInputSha256,
+  onLog,
+  env = process.env,
+} = {}) {
+  if (!isSharedStartupCacheEnabled(env)) {
+    try {
+      onLog?.(JSON.stringify({ action: 'seed', status: 'disabled' }));
+    } catch {}
+    return {
+      seeded: [],
+      skipped: [...SHARED_STARTUP_CACHE_FILES],
+      source: 'disabled',
+      scopedDir: null,
+      sources: {},
+    };
+  }
+  if (
+    typeof sqlInputSha256 !== 'string' ||
+    !SHA256_HEX_RE.test(sqlInputSha256) ||
+    typeof sharedCacheRoot !== 'string' ||
+    !sharedCacheRoot ||
+    typeof runDir !== 'string' ||
+    !runDir
+  ) {
+    return { seeded: [], skipped: [], source: 'none', scopedDir: null, sources: {} };
+  }
+
+  const normalizedSha = sqlInputSha256.toLowerCase();
+  const scopeKey = normalizedSha.slice(0, 16);
+  const scopedSharedDir = join(sharedCacheRoot, scopeKey);
+  const seeded = [];
+  const skipped = [];
+  const sources = {};
+  const usedSources = new Set();
+  let matchingPriorRuns = null;
+
+  for (const filename of SHARED_STARTUP_CACHE_FILES) {
+    try {
+      const destPath = join(runDir, filename);
+      if (existsSync(destPath)) {
+        skipped.push(filename);
+        continue;
+      }
+
+      let chosen = null;
+      const sharedPath = join(scopedSharedDir, filename);
+      if (existsSync(sharedPath)) {
+        const validShared = readValidStartupCacheBuffer(sharedPath);
+        if (validShared) {
+          chosen = { ...validShared, source: 'shared', from: sharedPath };
+        } else {
+          try {
+            onLog?.(JSON.stringify({ action: 'seed', file: filename, status: 'corrupt-shared-skipped', scopeKey }));
+          } catch {}
+        }
+      }
+
+      if (!chosen && runsRoot) {
+        if (matchingPriorRuns === null) {
+          matchingPriorRuns = listRecentMatchingLiveRuns(runsRoot, runDir, normalizedSha);
+        }
+        for (const priorRunDir of matchingPriorRuns) {
+          const candidatePath = join(priorRunDir, filename);
+          if (!existsSync(candidatePath)) continue;
+          const validPrior = readValidStartupCacheBuffer(candidatePath);
+          if (validPrior) {
+            chosen = { ...validPrior, source: 'bootstrap-fallback', from: candidatePath };
+            break;
+          }
+          try {
+            onLog?.(JSON.stringify({
+              action: 'seed',
+              file: filename,
+              status: 'corrupt-fallback-skipped',
+              priorRun: basename(priorRunDir),
+            }));
+          } catch {}
+        }
+      }
+
+      if (!chosen) {
+        skipped.push(filename);
+        continue;
+      }
+
+      writeBufferAtomicPrivate(destPath, chosen.buf);
+      seeded.push(filename);
+      usedSources.add(chosen.source);
+      sources[filename] = { source: chosen.source, from: chosen.from, bytes: chosen.size };
+      try {
+        onLog?.(JSON.stringify({
+          action: 'seed',
+          file: filename,
+          status: 'seeded',
+          source: chosen.source,
+          bytes: chosen.size,
+          scopeKey,
+          ...(chosen.source === 'bootstrap-fallback' ? { priorRun: basename(dirname(chosen.from)) } : {}),
+        }));
+      } catch {}
+    } catch (error) {
+      skipped.push(filename);
+      try {
+        onLog?.(JSON.stringify({
+          action: 'seed',
+          file: filename,
+          status: 'error',
+          code: error?.code ?? error?.name ?? 'unknown',
+        }));
+      } catch {}
+    }
+  }
+
+  const source =
+    usedSources.size === 0
+      ? 'none'
+      : usedSources.size === 1
+        ? [...usedSources][0]
+        : 'mixed';
+
+  return { seeded, skipped, source, scopedDir: scopedSharedDir, sources };
+}
+
+export function persistSharedStartupCaches({
+  sharedCacheRoot = SHARED_STARTUP_CACHE_DIR,
+  runDir,
+  sqlInputSha256,
+  onLog,
+  env = process.env,
+} = {}) {
+  if (!isSharedStartupCacheEnabled(env)) {
+    try {
+      onLog?.(JSON.stringify({ action: 'persist', status: 'disabled' }));
+    } catch {}
+    return {
+      persisted: [],
+      skipped: [...SHARED_STARTUP_CACHE_FILES],
+      scopedDir: null,
+      disabled: true,
+      details: {},
+    };
+  }
+  if (
+    typeof sqlInputSha256 !== 'string' ||
+    !SHA256_HEX_RE.test(sqlInputSha256) ||
+    typeof sharedCacheRoot !== 'string' ||
+    !sharedCacheRoot ||
+    typeof runDir !== 'string' ||
+    !runDir
+  ) {
+    return { persisted: [], skipped: [], scopedDir: null, details: {} };
+  }
+
+  const normalizedSha = sqlInputSha256.toLowerCase();
+  const scopeKey = normalizedSha.slice(0, 16);
+  const scopedSharedDir = join(sharedCacheRoot, scopeKey);
+  try {
+    mkdirSync(scopedSharedDir, { recursive: true, mode: 0o700 });
+  } catch (error) {
+    try {
+      onLog?.(JSON.stringify({
+        action: 'persist',
+        status: 'mkdir-error',
+        code: error?.code ?? error?.name ?? 'unknown',
+        scopeKey,
+      }));
+    } catch {}
+    return { persisted: [], skipped: [...SHARED_STARTUP_CACHE_FILES], scopedDir: scopedSharedDir, details: {} };
+  }
+
+  const persisted = [];
+  const skipped = [];
+  const details = {};
+
+  for (const filename of SHARED_STARTUP_CACHE_FILES) {
+    try {
+      const runPath = join(runDir, filename);
+      if (!existsSync(runPath)) {
+        skipped.push(filename);
+        details[filename] = { status: 'missing' };
+        continue;
+      }
+
+      const runCache = readValidStartupCacheBuffer(runPath);
+      if (!runCache) {
+        skipped.push(filename);
+        details[filename] = { status: 'invalid-or-empty' };
+        try {
+          onLog?.(JSON.stringify({ action: 'persist', file: filename, status: 'invalid-or-empty', scopeKey }));
+        } catch {}
+        continue;
+      }
+
+      const sharedPath = join(scopedSharedDir, filename);
+      let existingStat = null;
+      try {
+        existingStat = lstatSync(sharedPath);
+      } catch {}
+
+      if (existingStat && existingStat.isFile() && !existingStat.isSymbolicLink()) {
+        if (runCache.size < existingStat.size) {
+          // CRITICAL INVARIANT: never regress a larger valid shared cache with a smaller partial cache.
+          const validShared = readValidStartupCacheBuffer(sharedPath);
+          if (validShared) {
+            skipped.push(filename);
+            details[filename] = {
+              status: 'skipped-smaller-than-shared',
+              runBytes: runCache.size,
+              sharedBytes: validShared.size,
+            };
+            try {
+              onLog?.(JSON.stringify({
+                action: 'persist',
+                file: filename,
+                status: 'skipped-smaller-than-shared',
+                runBytes: runCache.size,
+                sharedBytes: validShared.size,
+                scopeKey,
+              }));
+            } catch {}
+            continue;
+          }
+        } else if (runCache.size === existingStat.size) {
+          let existingBuf = null;
+          try {
+            existingBuf = readFileSync(sharedPath);
+          } catch {}
+          if (existingBuf && runCache.buf.equals(existingBuf)) {
+            skipped.push(filename);
+            details[filename] = { status: 'unchanged', bytes: runCache.size };
+            continue;
+          }
+        }
+      }
+
+      writeBufferAtomicPrivate(sharedPath, runCache.buf);
+      persisted.push(filename);
+      details[filename] = { status: 'persisted', bytes: runCache.size };
+      try {
+        onLog?.(JSON.stringify({
+          action: 'persist',
+          file: filename,
+          status: 'persisted',
+          bytes: runCache.size,
+          scopeKey,
+        }));
+      } catch {}
+    } catch (error) {
+      skipped.push(filename);
+      details[filename] = { status: 'error', code: error?.code ?? error?.name ?? 'unknown' };
+      try {
+        onLog?.(JSON.stringify({
+          action: 'persist',
+          file: filename,
+          status: 'error',
+          code: error?.code ?? error?.name ?? 'unknown',
+          scopeKey,
+        }));
+      } catch {}
+    }
+  }
+
+  return { persisted, skipped, scopedDir: scopedSharedDir, details };
+}
+
 async function start(options, profile, release) {
   assert.equal(process.getuid(), 0, 'root required');
   assert.equal(profile.runs, MANUAL_RUNS, 'cleanup is limited to the manual-live runs directory');
@@ -1089,6 +1479,12 @@ async function supervise(options, profile, release) {
   assertNoSearcher(); assert(!existsSync(MARKER), 'existing live marker');
   let child, check, window, timer, hardTimer, killTimer, expiryTimer, fd, markerContent, stopping = false, reason = null;
   let stopDetails = null, headVerifyInFlight = false;
+  let sharedCacheCtx = null, caughtUpCachePersisted = false;
+  const logSharedCache = msg => {
+    try {
+      if (fd !== undefined) writeFileSync(fd, '[launcher/shared-startup-cache] ' + msg + '\n');
+    } catch {}
+  };
   const memoryBaseline = readMemoryState();
   const permitPath = join(run, 'permit.json');
   const record = (name, value) => exclusiveJson(join(run, name + '.json'), value);
@@ -1255,6 +1651,26 @@ async function supervise(options, profile, release) {
         SEARCHER_PREPARED_READY_SHA256: runReady.readySha256,
       }),
     };
+    if (isSql && config.SEARCHER_SQL_LIVE_INPUT_SHA256) {
+      const cacheEnv = { ...config, ...process.env };
+      if (isSharedStartupCacheEnabled(cacheEnv, config)) {
+        sharedCacheCtx = {
+          sharedCacheRoot: join(dirname(profile.runs), 'shared-startup-cache'),
+          runsRoot: profile.runs,
+          runDir: run,
+          sqlInputSha256: config.SEARCHER_SQL_LIVE_INPUT_SHA256,
+          env: cacheEnv,
+          onLog: logSharedCache,
+        };
+        try {
+          seedSharedStartupCaches(sharedCacheCtx);
+        } catch (error) {
+          logSharedCache('seed error: ' + (error?.code ?? error?.name ?? 'unknown'));
+        }
+      } else {
+        logSharedCache(JSON.stringify({ action: 'init', status: 'disabled' }));
+      }
+    }
     child = spawn(profile.node, ['--expose-gc', '--max-old-space-size=11264', '--max-semi-space-size=128', '--import', 'tsx', 'src/searcher/main.ts'],
       { cwd: join(profile.release, 'runtime/listener'), env, stdio: ['ignore', 'pipe', 'pipe'] });
     record('process', {
@@ -1274,6 +1690,19 @@ async function supervise(options, profile, release) {
           writeFileSync(fd, redact(line) + '\n');
           if (checkPermitExpiry()) return;
           const observed = window.observe(line, isSql ? Date.now() : runReady.generation);
+          if (
+            sharedCacheCtx &&
+            !caughtUpCachePersisted &&
+            line.includes('[searcher/live-continuation]') &&
+            (line.includes('"phase":"caught-up"') || /"phase"\s*:\s*"caught-up"/.test(line))
+          ) {
+            caughtUpCachePersisted = true;
+            try {
+              persistSharedStartupCaches(sharedCacheCtx);
+            } catch (error) {
+              logSharedCache('caught-up persist error: ' + (error?.code ?? error?.name ?? 'unknown'));
+            }
+          }
           if (isSql && observed?.verifyHead && !headVerifyInFlight) {
             headVerifyInFlight = true;
             const proposal = observed.verifyHead;
@@ -1421,6 +1850,13 @@ async function supervise(options, profile, release) {
         const timeout = setTimeout(done, 2000);
         child.once('close', () => { clearTimeout(timeout); done(); });
       });
+    }
+    if (sharedCacheCtx) {
+      try {
+        persistSharedStartupCaches(sharedCacheCtx);
+      } catch (error) {
+        logSharedCache('shutdown persist error: ' + (error?.code ?? error?.name ?? 'unknown'));
+      }
     }
     clearTimeout(timer); clearTimeout(hardTimer); clearTimeout(killTimer); clearTimeout(expiryTimer);
     check?.provider.destroy();

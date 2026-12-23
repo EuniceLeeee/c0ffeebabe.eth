@@ -122,6 +122,7 @@ export type StateStreamWaveTerminalDisposition =
 
 export interface StateStreamWaveDispositionEvent {
   readonly streamName?: string;
+  readonly connectionEpoch?: number;
   readonly snapshotSeq?: number;
   readonly targetBlock: number;
   readonly signalId: string;
@@ -1045,7 +1046,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
   }
 
   private classifyGuardDisposition(reason: string): StateStreamWaveTerminalDisposition {
-    if (reason === "slot_deadline_exceeded") return "dropped_slot_deadline";
+    if (reason === "slot_deadline_exceeded" || reason === "frame_deadline_exceeded") return "dropped_slot_deadline";
     if (reason === "quote_expired") return "dropped_quote_expired";
     if (reason === "quote_withdrawn" || reason === "quote_superseded") return "dropped_quote_withdrawn";
     if (
@@ -2096,6 +2097,11 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     });
     this.recordWaveDisposition({
       streamName: req.streamName ?? prior.streamName,
+      ...(req.connectionEpoch !== undefined
+        ? { connectionEpoch: req.connectionEpoch }
+        : prior.connectionEpoch !== undefined
+          ? { connectionEpoch: prior.connectionEpoch }
+          : {}),
       snapshotSeq: req.snapshotSeq ?? prior.snapshotSeq,
       targetBlock: req.targetBlock,
       signalId: req.signalId,
@@ -2428,6 +2434,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         this.rejectedCount++;
         this.recordWaveDisposition({
           streamName: dequeueOpts?.streamName,
+          ...(dequeueOpts?.connectionEpoch !== undefined ? { connectionEpoch: dequeueOpts.connectionEpoch } : {}),
           snapshotSeq: dequeueOpts?.snapshotSeq,
           targetBlock: wave.targetBlock,
           signalId: wave.victimTxHash,
@@ -2451,6 +2458,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         this.rejectedCount++;
         this.recordWaveDisposition({
           streamName: dequeueOpts?.streamName,
+          ...(dequeueOpts?.connectionEpoch !== undefined ? { connectionEpoch: dequeueOpts.connectionEpoch } : {}),
           snapshotSeq: dequeueOpts?.snapshotSeq,
           targetBlock: wave.targetBlock,
           signalId: wave.victimTxHash,
@@ -2538,6 +2546,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         this.rejectedCount++;
         this.recordWaveDisposition({
           streamName: dequeueOpts?.streamName,
+          ...(dequeueOpts?.connectionEpoch !== undefined ? { connectionEpoch: dequeueOpts.connectionEpoch } : {}),
           snapshotSeq: dequeueOpts?.snapshotSeq,
           targetBlock: wave.targetBlock,
           signalId: wave.victimTxHash,
@@ -2578,6 +2587,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         this.rejectedCount++;
         this.recordWaveDisposition({
           streamName: dequeueOpts?.streamName,
+          ...(dequeueOpts?.connectionEpoch !== undefined ? { connectionEpoch: dequeueOpts.connectionEpoch } : {}),
           snapshotSeq: dequeueOpts?.snapshotSeq,
           targetBlock: wave.targetBlock,
           signalId: wave.victimTxHash,
@@ -2620,6 +2630,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
           this.rejectedCount++;
           this.recordWaveDisposition({
             streamName: dequeueOpts?.streamName,
+            ...(dequeueOpts?.connectionEpoch !== undefined ? { connectionEpoch: dequeueOpts.connectionEpoch } : {}),
             snapshotSeq: dequeueOpts?.snapshotSeq,
             targetBlock: wave.targetBlock,
             signalId: wave.victimTxHash,
@@ -2646,6 +2657,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
           this.rejectedCount++;
           this.recordWaveDisposition({
             streamName: dequeueOpts?.streamName,
+            ...(dequeueOpts?.connectionEpoch !== undefined ? { connectionEpoch: dequeueOpts.connectionEpoch } : {}),
             snapshotSeq: dequeueOpts?.snapshotSeq,
             targetBlock: wave.targetBlock,
             signalId: wave.victimTxHash,
@@ -2664,6 +2676,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         this.rejectedCount++;
         this.recordWaveDisposition({
           streamName: dequeueOpts?.streamName,
+          ...(dequeueOpts?.connectionEpoch !== undefined ? { connectionEpoch: dequeueOpts.connectionEpoch } : {}),
           snapshotSeq: dequeueOpts?.snapshotSeq,
           targetBlock: wave.targetBlock,
           signalId: wave.victimTxHash,
@@ -2758,6 +2771,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       this.rejectedCount++;
       this.recordWaveDisposition({
         streamName: req.streamName,
+        ...(req.connectionEpoch !== undefined ? { connectionEpoch: req.connectionEpoch } : {}),
         snapshotSeq: req.snapshotSeq,
         targetBlock: req.targetBlock,
         signalId: req.signalId,
@@ -2890,6 +2904,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       });
       this.recordWaveDisposition({
         streamName: req.streamName,
+        ...(req.connectionEpoch !== undefined ? { connectionEpoch: req.connectionEpoch } : {}),
         snapshotSeq: req.snapshotSeq,
         targetBlock: req.targetBlock,
         signalId: req.signalId,
@@ -3045,6 +3060,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
           : "rejected_unconfirmed";
       this.recordWaveDisposition({
         streamName: req.streamName,
+        ...(req.connectionEpoch !== undefined ? { connectionEpoch: req.connectionEpoch } : {}),
         snapshotSeq: req.snapshotSeq,
         targetBlock: req.targetBlock,
         signalId: req.signalId,

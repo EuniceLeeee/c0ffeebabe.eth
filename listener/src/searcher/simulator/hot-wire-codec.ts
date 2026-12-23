@@ -79,6 +79,7 @@ const MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE = 1 << 0;
 const MDBX_REQ_FLAG_HAS_DEFAULT_RECORDER_BUNDLE = 1 << 1;
 const MDBX_REQ_FLAG_HAS_HARNESS_ADDRS = 1 << 2;
 const MDBX_REQ_FLAG_HAS_TWO_STAGE = 1 << 3; // msg 15
+export const MDBX_REQ_FLAG_SKIP_WITNESS = 1 << 4; // msg 11
 
 // MDBX common response header flags (msgs 12, 14, 16)
 const MDBX_RESP_FLAG_OK = 1 << 0;
@@ -142,6 +143,7 @@ const MDBX_R3A_TRIAL_GROSS_NEG = 1 << 5;
 const MDBX_R3A_TRIAL_HAS_ERROR = 1 << 6;
 const MDBX_R3A_TRIAL_HAS_PRE_REFUND = 1 << 7;
 const MDBX_R3A_TRIAL_AMOUNT_IS_STR = 1 << 8;
+export const MDBX_R3A_TRIAL_NOT_RUN = 1 << 9;
 
 export const MAX_WITNESSED_SLOTS = 256;
 const DEFAULT_CALL_GAS_LIMIT = 16_777_216;
@@ -2163,6 +2165,8 @@ export interface MdbxWireDirtyEdgeReq {
   readonly deadlineMsFromNow?: number;
   /** If true, omit per-edge id strings on wire (restored positionally on decode). */
   readonly omitIds?: boolean;
+  /** If true, bypass TrackingDb slot-witness overhead on bulk/cold-start dirty-edge batches. */
+  readonly skipWitness?: boolean;
 }
 
 export interface MdbxWireDirtyEdgeOutcome {
@@ -2298,9 +2302,10 @@ export interface MdbxWireR3aReq {
 export interface MdbxWireR3aTrialOutcome {
   readonly amountHex: string;
   readonly ok: boolean;
+  readonly notRun?: boolean;
   readonly timedOut?: boolean;
   readonly evmError?: string;
-  readonly status?: "0x1" | "0x0";
+  readonly status?: "0x1" | "0x0" | "not_run";
   readonly gasUsed?: string;
   readonly preRefundInnerGasUsed?: string;
   readonly preBalance?: string;
@@ -2377,6 +2382,7 @@ export function encodeMdbxDirtyEdgeReqBin(
   if (req.targetEnv.blobBaseFee !== undefined) flags |= MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE;
   if (req.defaultRecorderCodeBundleId !== undefined) flags |= MDBX_REQ_FLAG_HAS_DEFAULT_RECORDER_BUNDLE;
   if (harness.length > 0) flags |= MDBX_REQ_FLAG_HAS_HARNESS_ADDRS;
+  if (req.skipWitness === true) flags |= MDBX_REQ_FLAG_SKIP_WITNESS;
 
   w.writeHeader(MSG_MDBX_DIRTY_EDGE_REQ, flags);
   w.writeU64(req.chainId);
@@ -2444,7 +2450,7 @@ export function encodeMdbxDirtyEdgeReqBin(
 export function decodeMdbxDirtyEdgeReqBin(buf: Buffer): MdbxWireDirtyEdgeReq {
   const r = new WireBufReader(buf);
   const flags = r.readHeader(MSG_MDBX_DIRTY_EDGE_REQ);
-  if ((flags & ~0x07) !== 0) {
+  if ((flags & ~0x17) !== 0) {
     throw new Error(`hot-wire-codec: invalid mdbx_dirty_edge_req_flags ${flags}`);
   }
   const chainId = Number(r.readU64BigInt());
@@ -2527,6 +2533,7 @@ export function decodeMdbxDirtyEdgeReqBin(buf: Buffer): MdbxWireDirtyEdgeReq {
     edges,
     ...(maxThreadsRaw > 0 ? { maxThreads: maxThreadsRaw } : {}),
     ...(deadlineRaw > 0 ? { deadlineMsFromNow: deadlineRaw } : {}),
+    ...((flags & MDBX_REQ_FLAG_SKIP_WITNESS) !== 0 ? { skipWitness: true } : {}),
   };
 }
 
@@ -3251,7 +3258,8 @@ export function encodeMdbxR3aRespBin(resp: MdbxWireR3aResp): Buffer {
     for (let t = 0; t < cyc.trials.length; t++) {
       const tr = cyc.trials[t]!;
       const amtIsNum = isHexQuantityOrDecimalU256(tr.amountHex);
-      const hasExec = tr.status !== undefined;
+      const isNotRun = tr.notRun === true || tr.status === "not_run";
+      const hasExec = !isNotRun && tr.status !== undefined;
       let grossNeg = false;
       let grossAbs = 0n;
       if (hasExec && tr.grossProfit !== undefined) {
@@ -3267,7 +3275,9 @@ export function encodeMdbxR3aRespBin(resp: MdbxWireR3aResp): Buffer {
       if (tr.ok) tf |= MDBX_R3A_TRIAL_OK;
       if (tr.timedOut) tf |= MDBX_R3A_TRIAL_TIMED_OUT;
       if (tr.evmError !== undefined) tf |= MDBX_R3A_TRIAL_HAS_EVM_ERROR;
-      if (hasExec) {
+      if (isNotRun) {
+        tf |= MDBX_R3A_TRIAL_NOT_RUN;
+      } else if (hasExec) {
         tf |= MDBX_R3A_TRIAL_HAS_EXEC_RESULT;
         if (tr.status === "0x1") tf |= MDBX_R3A_TRIAL_STATUS_OK;
         if (grossNeg) tf |= MDBX_R3A_TRIAL_GROSS_NEG;
@@ -3365,8 +3375,12 @@ export function decodeMdbxR3aRespBin(
     const trials: MdbxWireR3aTrialOutcome[] = new Array(tCount);
     for (let t = 0; t < tCount; t++) {
       const tf = r.readU16();
-      if ((tf & ~0x01ff) !== 0) {
+      if ((tf & ~0x03ff) !== 0) {
         throw new Error(`hot-wire-codec: invalid mdbx_r3a_trial_flags ${tf}`);
+      }
+      const isNotRun = (tf & MDBX_R3A_TRIAL_NOT_RUN) !== 0;
+      if (isNotRun && (tf & MDBX_R3A_TRIAL_HAS_EXEC_RESULT) !== 0) {
+        throw new Error(`hot-wire-codec: invalid mdbx_r3a_trial_flags ${tf} (not_run with exec result)`);
       }
       const amountHex =
         (tf & MDBX_R3A_TRIAL_AMOUNT_IS_STR) !== 0 ? r.readStringU16() : r.readU256Hex();
@@ -3413,6 +3427,7 @@ export function decodeMdbxR3aRespBin(
       trials[t] = {
         amountHex,
         ok: (tf & MDBX_R3A_TRIAL_OK) !== 0,
+        ...(isNotRun ? { notRun: true, status: "not_run" as const } : {}),
         ...((tf & MDBX_R3A_TRIAL_TIMED_OUT) !== 0 ? { timedOut: true } : {}),
         ...(evmError !== undefined ? { evmError } : {}),
         ...(execFields ? execFields : {}),

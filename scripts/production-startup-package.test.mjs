@@ -834,3 +834,125 @@ test('toggleable acceptance gate switch: strict blocks staleness while advisory 
     'strict mode must still exclude families with drifted semanticDigest',
   );
 });
+
+test('decoupled state-stream budgets and MDBX thread pools are sealed with defaults, overrides, and strict integer bounds', () => {
+  assert.equal(PRODUCTION_STARTUP_PIPELINE_SETTINGS.SEARCHER_STATE_STREAM_TWO_STAGE_MAX_CYCLES, '28');
+  assert.equal(PRODUCTION_STARTUP_PIPELINE_SETTINGS.SEARCHER_STATE_STREAM_ENUM_MAX_CANDIDATES, '112');
+  assert.equal(PRODUCTION_STARTUP_PIPELINE_SETTINGS.SEARCHER_MDBX_HOT_THREADS, '4');
+  assert.equal(PRODUCTION_STARTUP_PIPELINE_SETTINGS.SEARCHER_MDBX_BULK_THREADS, '6');
+
+  const sealed = buildSealedLiveSettings();
+  assert.equal(sealed.SEARCHER_STATE_STREAM_TWO_STAGE_MAX_CYCLES, '28');
+  assert.equal(sealed.SEARCHER_STATE_STREAM_ENUM_MAX_CANDIDATES, '112');
+  assert.equal(sealed.SEARCHER_MDBX_HOT_THREADS, '4');
+  assert.equal(sealed.SEARCHER_MDBX_BULK_THREADS, '6');
+
+  const dry = buildKeylessDryRunBaseSettings();
+  assert.equal(dry.SEARCHER_STATE_STREAM_TWO_STAGE_MAX_CYCLES, '28');
+  assert.equal(dry.SEARCHER_STATE_STREAM_ENUM_MAX_CANDIDATES, '112');
+  assert.equal(dry.SEARCHER_MDBX_HOT_THREADS, '4');
+  assert.equal(dry.SEARCHER_MDBX_BULK_THREADS, '6');
+
+  // Boundary valid overrides pass across sealed live settings, run config, and dry-run settings.
+  const minOverrides = {
+    SEARCHER_STATE_STREAM_TWO_STAGE_MAX_CYCLES: '1',
+    SEARCHER_STATE_STREAM_ENUM_MAX_CANDIDATES: '10',
+    SEARCHER_MDBX_HOT_THREADS: '1',
+    SEARCHER_MDBX_BULK_THREADS: '1',
+  };
+  const maxOverrides = {
+    SEARCHER_STATE_STREAM_TWO_STAGE_MAX_CYCLES: '32',
+    SEARCHER_STATE_STREAM_ENUM_MAX_CANDIDATES: '256',
+    SEARCHER_MDBX_HOT_THREADS: '6',
+    SEARCHER_MDBX_BULK_THREADS: '8',
+  };
+  for (const overrides of [minOverrides, maxOverrides]) {
+    const liveOverridden = buildSealedLiveSettings(overrides);
+    const dryOverridden = buildKeylessDryRunBaseSettings({ overrides });
+    const runCfgOverridden = buildSealedLiveRunConfig({
+      releaseDir: '/release',
+      runDir: '/runs/live-budget-test',
+      wallet: PRODUCTION_BOTVM_OWNER,
+      executor: PRODUCTION_BOTVM_ADDRESS,
+      discoveryToBlock: 26_600_000,
+      sqlInputPath: '/release/runtime-input/sql-live-input.json',
+      sqlInputSha256: 'a'.repeat(64),
+      familyEnv: {},
+      baseSettings: liveOverridden,
+    });
+    for (const [k, v] of Object.entries(overrides)) {
+      assert.equal(liveOverridden[k], v);
+      assert.equal(dryOverridden[k], v);
+      assert.equal(runCfgOverridden[k], v);
+    }
+  }
+
+  // Out-of-bounds & non-integer values fail closed.
+  const invalidCases = [
+    ['SEARCHER_STATE_STREAM_TWO_STAGE_MAX_CYCLES', ['0', '-1', '33', '12.5', '012', 'abc', '']],
+    ['SEARCHER_STATE_STREAM_ENUM_MAX_CANDIDATES', ['0', '9', '257', '32.1', '032', 'nan', '']],
+    ['SEARCHER_MDBX_HOT_THREADS', ['0', '7', '-2', '4.0', '04', 'hot', '']],
+    ['SEARCHER_MDBX_BULK_THREADS', ['0', '9', '-1', '6.5', '06', 'bulk', '']],
+  ];
+  for (const [key, badValues] of invalidCases) {
+    for (const bad of badValues) {
+      assert.throws(() => buildSealedLiveSettings({ [key]: bad }), new RegExp(key));
+      assert.throws(() => buildKeylessDryRunBaseSettings({ overrides: { [key]: bad } }), new RegExp(key));
+    }
+  }
+
+  // Replay env inherits defaults, preserves valid caller env overrides, and rejects invalid overrides.
+  const root = mkdtempSync(join(tmpdir(), 'startup-pkg-budgets-'));
+  try {
+    const venuesRoot = join(root, 'venues');
+    const acceptanceRoot = join(root, 'acceptance');
+    mkdirSync(venuesRoot, { recursive: true });
+    mkdirSync(acceptanceRoot, { recursive: true });
+
+    const defaultReplayEnv = {};
+    applyReplayStartupEnvFromPackage({
+      env: defaultReplayEnv,
+      venuesRoot,
+      acceptanceRoot,
+      packageFamilyEnv: {},
+    });
+    assert.equal(defaultReplayEnv.SEARCHER_STATE_STREAM_TWO_STAGE_MAX_CYCLES, '28');
+    assert.equal(defaultReplayEnv.SEARCHER_STATE_STREAM_ENUM_MAX_CANDIDATES, '112');
+    assert.equal(defaultReplayEnv.SEARCHER_MDBX_HOT_THREADS, '4');
+    assert.equal(defaultReplayEnv.SEARCHER_MDBX_BULK_THREADS, '6');
+
+    const overriddenReplayEnv = {
+      SEARCHER_STATE_STREAM_TWO_STAGE_MAX_CYCLES: '20',
+      SEARCHER_STATE_STREAM_ENUM_MAX_CANDIDATES: '64',
+      SEARCHER_MDBX_HOT_THREADS: '3',
+      SEARCHER_MDBX_BULK_THREADS: '7',
+    };
+    applyReplayStartupEnvFromPackage({
+      env: overriddenReplayEnv,
+      venuesRoot,
+      acceptanceRoot,
+      packageFamilyEnv: {},
+    });
+    assert.equal(overriddenReplayEnv.SEARCHER_STATE_STREAM_TWO_STAGE_MAX_CYCLES, '20');
+    assert.equal(overriddenReplayEnv.SEARCHER_STATE_STREAM_ENUM_MAX_CANDIDATES, '64');
+    assert.equal(overriddenReplayEnv.SEARCHER_MDBX_HOT_THREADS, '3');
+    assert.equal(overriddenReplayEnv.SEARCHER_MDBX_BULK_THREADS, '7');
+
+    for (const [key, badValues] of invalidCases) {
+      for (const bad of badValues) {
+        assert.throws(
+          () =>
+            applyReplayStartupEnvFromPackage({
+              env: { [key]: bad },
+              venuesRoot,
+              acceptanceRoot,
+              packageFamilyEnv: {},
+            }),
+          new RegExp(key),
+        );
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

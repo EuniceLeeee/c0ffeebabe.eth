@@ -1,6 +1,5 @@
 import { backrunMinimumNet } from "../execution/execution-core.js";
-import { mkdirSync } from "node:fs";
-import { appendFile } from "node:fs/promises";
+import { appendFile, mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { ethers } from "ethers";
 import type { BuilderEvidenceSink } from "../../shared/builder-observations.js";
@@ -51,6 +50,7 @@ import {
   type BackrunLatencyTimes,
   type BackrunVictimRuntime,
   type PinnedOwnerStateReader,
+  type StateStreamSnapshotEvaluationReport,
 } from "./backrun-victim-runtime.js";
 import {
   normalizeOrderflowStateStreamName,
@@ -73,13 +73,315 @@ export const DEFAULT_TITAN_EU_STATE_STREAM_HTTP_TIMEOUT_MS = 400;
 export const DEFAULT_STATE_STREAM_SLOT_CUTOFF_GRACE_MS = 1_200;
 export const MAX_STATE_STREAM_SLOT_CUTOFF_GRACE_MS = 12_000;
 export const LIVE_STATE_STREAM_FRAMES_SCHEMA = "state-stream-frames/v1" as const;
-export const DEFAULT_STATE_STREAM_FRAMES_MAX_PER_BLOCK = 12;
+/** Default per-(stream, block) cap: 0 = unlimited (no 12-frames/block cap in Wave 5B). */
+export const DEFAULT_STATE_STREAM_FRAMES_MAX_PER_BLOCK = 0;
+/** Default per-segment rotation threshold (32 MiB; rotates to `.0001.jsonl`, `.0002.jsonl`, ...). */
 export const DEFAULT_STATE_STREAM_FRAMES_MAX_BYTES = 32 * 1024 * 1024;
 export const DEFAULT_STATE_STREAM_SUBMITTED_FRAMES_MAX_BYTES = 64 * 1024 * 1024;
 export const DEFAULT_STATE_STREAM_FRAMES_MAX_QUEUE = 256;
+export const DEFAULT_STATE_STREAM_FRAMES_MAX_QUEUE_BYTES = 32 * 1024 * 1024;
 const MAINNET_BEACON_GENESIS_TIME_SEC = 1_606_824_023;
 const MAINNET_SLOT_DURATION_SEC = 12;
 const FULL_HASH_RE = /^0x[0-9a-fA-F]{64}$/;
+const MAX_RECORDER_DRAIN_BATCH_BYTES = 4 * 1024 * 1024;
+const MAX_RECORDED_GAPS_IN_MEMORY = 1_024;
+const MAX_PENDING_GAP_MARKERS = 256;
+
+/** Resolves the file path for segment `segmentIndex` (`0` = base file, `>=1` = `.0001.jsonl`, `.0002.jsonl`, ...). */
+export function stateStreamFrameSegmentPath(basePath: string, segmentIndex: number): string {
+  if (!Number.isSafeInteger(segmentIndex) || segmentIndex <= 0) return basePath;
+  const suffix = String(segmentIndex).padStart(4, "0");
+  if (basePath.endsWith(".jsonl")) {
+    return `${basePath.slice(0, -6)}.${suffix}.jsonl`;
+  }
+  return `${basePath}.${suffix}`;
+}
+
+export interface StateStreamFrameBusinessKey {
+  readonly runId?: string;
+  readonly streamName: string;
+  readonly connectionEpoch: number;
+  readonly seq: number;
+  readonly targetBlock?: number | null;
+}
+
+export type StateStreamFrameLifecycleOutcome =
+  | "coalesced"
+  | "preempted"
+  | "withdrawn"
+  | "aborted"
+  | "deadline_exceeded"
+  | "no_parent_head"
+  | "stale_target_block"
+  | "unselected"
+  | "unsubmitted"
+  | "submitted"
+  | "builder_response"
+  | "eval_error";
+
+export type RecordedAmountExecutionStatus = "ok" | "revert" | "not_run" | "unknown";
+
+export interface RecordedR2QuoteFact {
+  readonly edgeId: string;
+  readonly source: "probed" | "cached" | "failed" | "deferred" | "capped";
+  readonly amountIn?: string;
+  readonly amountOut?: string;
+  readonly witnessedSlotCount?: number;
+  readonly unwitnessedAccountRead?: boolean;
+  readonly reason?: string;
+}
+
+export interface RecordedEnumCandidateFact {
+  readonly edgeIds: readonly string[];
+  readonly hops: number;
+  readonly inBucketRank: number;
+  readonly mergedRank: number;
+  readonly spreadBps: number;
+  readonly selected: boolean;
+  readonly filterReason?: string;
+}
+
+export interface RecordedCycleAmountFact {
+  readonly amountInRaw: string;
+  readonly status: RecordedAmountExecutionStatus;
+  /** Strictly omitted when `status === "not_run"` — never conflated with `"0"`. */
+  readonly grossProfitWeth?: string;
+  readonly gasUsed?: string;
+  readonly estNetWei?: string;
+  readonly phase?: "coarse" | "fine" | "whale";
+  readonly reason?: string;
+}
+
+export interface RecordedCycleExecutionFact {
+  readonly cycleIndex: number;
+  readonly routeId: string;
+  readonly edgeIds: readonly string[];
+  readonly flashToken: string;
+  readonly profitToken: string;
+  readonly mode: "parametric" | "non_parametric_fallback" | "direct_batch" | "not_run";
+  readonly fundingGroupCount?: number;
+  readonly amounts: readonly RecordedCycleAmountFact[];
+}
+
+export interface RecordedCompilationMetrics {
+  readonly actualCompiles: number;
+  readonly templateReuses: number;
+  readonly batchFallbacks: number;
+  readonly perCycleFallbacks: number;
+}
+
+export interface RecordedEvaluationFacts {
+  readonly r2Quotes: readonly RecordedR2QuoteFact[];
+  readonly enumCandidates: readonly RecordedEnumCandidateFact[];
+  readonly cycleExecutions: readonly RecordedCycleExecutionFact[];
+  readonly compilation?: RecordedCompilationMetrics;
+}
+
+export type StateStreamRecordingGapReason =
+  | "queue_full"
+  | "write_error"
+  | "truncated_tail"
+  | "malformed_record"
+  | "missing_segment"
+  | "missing_close_marker"
+  | "unclean_close"
+  | "count_mismatch"
+  | "missing_lifecycle"
+  | "missing_correlation_epoch";
+
+export interface StateStreamRecordingGapRecord {
+  readonly reason: StateStreamRecordingGapReason;
+  readonly runId?: string;
+  readonly streamName?: string;
+  readonly segmentIndex?: number;
+  readonly segmentPath?: string;
+  readonly firstKey?: StateStreamFrameBusinessKey;
+  readonly lastKey?: StateStreamFrameBusinessKey;
+  readonly lostCount: number;
+  readonly timestampMs: number;
+  readonly errorMessage?: string;
+}
+
+function toOptionalBigIntString(v: unknown): string | undefined {
+  if (typeof v === "bigint") return v.toString();
+  if (typeof v === "number" && Number.isFinite(v)) return Math.trunc(v).toString();
+  if (typeof v === "string" && /^-?\d+$/.test(v.trim())) return v.trim();
+  return undefined;
+}
+
+function toFiniteNonNegInt(v: unknown): number | undefined {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : undefined;
+}
+
+/**
+ * Serializes evaluator `recordingFacts` (from `@w5-hot-js` `[report-schema]`) into JSON-safe
+ * stringified records while strictly preserving `"ok" | "revert" | "not_run" | "unknown"` (never
+ * writing `grossProfitWeth` / `gasUsed` / `estNetWei` for `"not_run"` or `"unknown"`, and never
+ * coercing unrecognized statuses to `"not_run"`).
+ */
+export function serializeBackrunRecordingFacts(
+  rawFacts: unknown,
+  rawDiagnostics?: unknown,
+): RecordedEvaluationFacts | undefined {
+  const rec = rawFacts && typeof rawFacts === "object" && !Array.isArray(rawFacts)
+    ? (rawFacts as Record<string, unknown>)
+    : undefined;
+  const dRec = rawDiagnostics && typeof rawDiagnostics === "object" && !Array.isArray(rawDiagnostics)
+    ? (rawDiagnostics as Record<string, unknown>)
+    : undefined;
+  if (!rec && !dRec) return undefined;
+
+  const r2Quotes: RecordedR2QuoteFact[] = [];
+  if (Array.isArray(rec?.r2Quotes)) {
+    for (const item of rec.r2Quotes) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const q = item as Record<string, unknown>;
+      if (typeof q.edgeId !== "string" || !q.edgeId) continue;
+      const src = q.source;
+      const source: RecordedR2QuoteFact["source"] =
+        src === "probed" || src === "cached" || src === "failed" || src === "deferred" || src === "capped"
+          ? src
+          : "probed";
+      const amountIn = toOptionalBigIntString(q.amountIn);
+      const amountOut = toOptionalBigIntString(q.amountOut);
+      const witnessedSlotCount = toFiniteNonNegInt(q.witnessedSlotCount);
+      r2Quotes.push({
+        edgeId: q.edgeId,
+        source,
+        ...(amountIn !== undefined ? { amountIn } : {}),
+        ...(amountOut !== undefined ? { amountOut } : {}),
+        ...(witnessedSlotCount !== undefined ? { witnessedSlotCount } : {}),
+        ...(typeof q.unwitnessedAccountRead === "boolean"
+          ? { unwitnessedAccountRead: q.unwitnessedAccountRead }
+          : {}),
+        ...(typeof q.reason === "string" && q.reason ? { reason: q.reason } : {}),
+      });
+    }
+  }
+
+  const enumCandidates: RecordedEnumCandidateFact[] = [];
+  if (Array.isArray(rec?.enumCandidates)) {
+    for (const item of rec.enumCandidates) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const c = item as Record<string, unknown>;
+      const edgeIds = Array.isArray(c.edgeIds) ? c.edgeIds.filter((e): e is string => typeof e === "string") : [];
+      const hops = toFiniteNonNegInt(c.hops) ?? edgeIds.length;
+      const inBucketRank = toFiniteNonNegInt(c.inBucketRank) ?? 0;
+      const mergedRank = toFiniteNonNegInt(c.mergedRank) ?? 0;
+      const spreadBps = typeof c.spreadBps === "number" && Number.isFinite(c.spreadBps) ? c.spreadBps : 0;
+      enumCandidates.push({
+        edgeIds,
+        hops,
+        inBucketRank,
+        mergedRank,
+        spreadBps,
+        selected: c.selected === true,
+        ...(typeof c.filterReason === "string" && c.filterReason ? { filterReason: c.filterReason } : {}),
+      });
+    }
+  }
+
+  const cycleExecutions: RecordedCycleExecutionFact[] = [];
+  if (Array.isArray(rec?.cycleExecutions)) {
+    for (const item of rec.cycleExecutions) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const cyc = item as Record<string, unknown>;
+      const edgeIds = Array.isArray(cyc.edgeIds) ? cyc.edgeIds.filter((e): e is string => typeof e === "string") : [];
+      const modeRaw = cyc.mode;
+      const mode: RecordedCycleExecutionFact["mode"] =
+        modeRaw === "parametric" ||
+        modeRaw === "non_parametric_fallback" ||
+        modeRaw === "direct_batch" ||
+        modeRaw === "not_run"
+          ? modeRaw
+          : "not_run";
+      const amounts: RecordedCycleAmountFact[] = [];
+      if (Array.isArray(cyc.amounts)) {
+        for (const aItem of cyc.amounts) {
+          if (!aItem || typeof aItem !== "object" || Array.isArray(aItem)) continue;
+          const a = aItem as Record<string, unknown>;
+          const amountInRaw = toOptionalBigIntString(a.amountInRaw) ?? "0";
+          const stRaw = a.status;
+          const status: RecordedAmountExecutionStatus =
+            stRaw === "ok" || stRaw === "revert" || stRaw === "not_run" || stRaw === "unknown"
+              ? stRaw
+              : "unknown";
+          const phase = a.phase === "coarse" || a.phase === "fine" || a.phase === "whale" ? a.phase : undefined;
+          const reason = typeof a.reason === "string" && a.reason ? a.reason : undefined;
+          if (status === "not_run" || status === "unknown") {
+            // Strictly omit grossProfitWeth / gasUsed / estNetWei on not_run / unknown!
+            amounts.push({
+              amountInRaw,
+              status,
+              ...(phase ? { phase } : {}),
+              ...(reason ? { reason } : {}),
+            });
+          } else {
+            const grossProfitWeth = toOptionalBigIntString(a.grossProfitWeth);
+            const gasUsed = toOptionalBigIntString(a.gasUsed);
+            const estNetWei = toOptionalBigIntString(a.estNetWei);
+            amounts.push({
+              amountInRaw,
+              status,
+              ...(grossProfitWeth !== undefined ? { grossProfitWeth } : {}),
+              ...(gasUsed !== undefined ? { gasUsed } : {}),
+              ...(estNetWei !== undefined ? { estNetWei } : {}),
+              ...(phase ? { phase } : {}),
+              ...(reason ? { reason } : {}),
+            });
+          }
+        }
+      }
+      const fundingGroupCount = toFiniteNonNegInt(cyc.fundingGroupCount);
+      cycleExecutions.push({
+        cycleIndex: toFiniteNonNegInt(cyc.cycleIndex) ?? cycleExecutions.length,
+        routeId: typeof cyc.routeId === "string" ? cyc.routeId : edgeIds.join("->"),
+        edgeIds,
+        flashToken: typeof cyc.flashToken === "string" ? cyc.flashToken : "",
+        profitToken: typeof cyc.profitToken === "string" ? cyc.profitToken : "",
+        mode,
+        ...(fundingGroupCount !== undefined ? { fundingGroupCount } : {}),
+        amounts,
+      });
+    }
+  }
+
+  const compRaw =
+    rec?.compilation && typeof rec.compilation === "object" && !Array.isArray(rec.compilation)
+      ? (rec.compilation as Record<string, unknown>)
+      : dRec;
+  const actualCompiles = toFiniteNonNegInt(compRaw?.actualCompiles);
+  const templateReuses = toFiniteNonNegInt(compRaw?.templateReuses);
+  const batchFallbacks = toFiniteNonNegInt(compRaw?.batchFallbacks);
+  const perCycleFallbacks = toFiniteNonNegInt(compRaw?.perCycleFallbacks);
+  const compilation: RecordedCompilationMetrics | undefined =
+    actualCompiles !== undefined ||
+    templateReuses !== undefined ||
+    batchFallbacks !== undefined ||
+    perCycleFallbacks !== undefined
+      ? {
+          actualCompiles: actualCompiles ?? 0,
+          templateReuses: templateReuses ?? 0,
+          batchFallbacks: batchFallbacks ?? 0,
+          perCycleFallbacks: perCycleFallbacks ?? 0,
+        }
+      : undefined;
+
+  if (
+    r2Quotes.length === 0 &&
+    enumCandidates.length === 0 &&
+    cycleExecutions.length === 0 &&
+    compilation === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    r2Quotes,
+    enumCandidates,
+    cycleExecutions,
+    ...(compilation ? { compilation } : {}),
+  };
+}
 
 export interface StateStreamFrameRecorderPolicy {
   readonly evalTimeoutMs: number;
@@ -95,10 +397,16 @@ export interface StateStreamFrameRecorderPolicy {
 
 export interface LiveStateStreamFrameRecorderMetrics {
   readonly filePath: string;
+  readonly runId?: string;
+  readonly currentSegmentIndex: number;
+  readonly segmentsRotated: number;
   readonly recordedFrames: number;
+  readonly recordedUnparentedFrames: number;
   readonly recordedSubmittedFrames: number;
   readonly recordedSubmittedMarks: number;
+  readonly recordedLifecycleEvents: number;
   readonly recordedPolicies: number;
+  readonly recordedGapMarkers: number;
   readonly bufferedFutureFrames: number;
   readonly droppedDuplicate: number;
   readonly droppedBlockCap: number;
@@ -109,13 +417,16 @@ export interface LiveStateStreamFrameRecorderMetrics {
   readonly submittedBytesQueuedOrWritten: number;
   readonly bytesWritten: number;
   readonly writeErrors: number;
+  readonly totalGapLostRecords: number;
+  readonly hasRecordingGaps: boolean;
+  readonly incompleteRanges: readonly StateStreamRecordingGapRecord[];
+  readonly queuedItems: number;
+  readonly queuedBytes: number;
   readonly closed: boolean;
 }
 
 interface RecorderStreamBlockState {
   framesRecorded: number;
-  lastDigest: string | null;
-  lastWasWithdrawal: boolean;
   sawActiveFrame: boolean;
   withdrawalRecordedAfterActive: boolean;
   readonly emittedFrameKeys: Set<string>;
@@ -125,47 +436,75 @@ interface PendingFutureFrameBucket {
   readonly streamName: string;
   readonly targetBlock: number;
   readonly snaps: BuilderStateStreamSnapshot[];
-  lastDigest: string | null;
-  lastWasWithdrawal: boolean;
+  readonly seenKeys: Set<string>;
+}
+
+interface QueuedWriteItem {
+  readonly segmentIndex: number;
+  readonly payload: string;
+  readonly byteLen: number;
+  readonly key?: StateStreamFrameBusinessKey;
+  readonly isGapMarker?: boolean;
+  readonly isCloseMarker?: boolean;
 }
 
 /**
- * Lightweight, bounded, non-blocking live State-Stream raw frame recorder.
+ * Non-blocking, fault-isolated, multi-segment rotating live State-Stream recorder.
  *
- * Writes per-stream policy lines (lazily before the first frame of each stream) and
- * deduplicated `state-stream-frames/v1` JSONL frame records paired with the exact
- * canonical `parentBlock` (`targetBlock - 1`) and `parentBlockHash` so post-run
- * `--live-run` and batch historical replay can faithfully execute `replayHistoricalStateStream`
- * without manual `--state-stream-replay-file` flags.
+ * Writes per-stream policy lines, raw business frames keyed by `(runId, streamName, connectionEpoch, seq)`,
+ * parent-hash bindings (and explicit unparented reasons such as `no_parent_head`), full lifecycle &
+ * evaluation facts (`coalesced`, `preempted`, `withdrawn`, `aborted`, `deadline_exceeded`,
+ * `unselected`, `unsubmitted`, `submitted`, builder disposition), and explicit `recording_gap` markers.
  *
- * Hot-path safety:
- *   - Lazy directory/file creation (creates nothing if no frames are recorded).
- *   - Never throws on enqueue or disk errors; enforces per-(stream, block) frame cap,
- *     total file byte cap, and bounded async write queue.
+ * Hot-path & fault-isolation guarantees:
+ *   - Strictly async bounded write queue: evaluation and submission paths NEVER await disk I/O.
+ *   - Unlimited frames per (stream, block) by default; rotates segments every `maxSegmentBytes`
+ *     (default 32 MiB) to `state-stream-frames.0001.jsonl`, `.0002.jsonl`, ... past 100+ MiB.
+ *   - Single frames > 256 KiB are written whole without truncation.
+ *   - On queue full or disk write failure: never throws into trading path, emits explicit warnings,
+ *     and records explicit `incompleteRanges` / `recording_gap` markers so offline replay marks
+ *     affected frames as `incomplete / unknown` (never zero opportunity).
  *   - Omits `wsUrl` from persisted frames so WebSocket URLs/tokens are never logged.
  */
 export class LiveStateStreamFrameRecorder {
   private readonly filePath: string;
+  private readonly runId?: string;
   private readonly maxFramesPerBlock: number;
-  private readonly maxTotalBytes: number;
-  private readonly maxSubmittedBytes: number;
+  private readonly rotateSegments: boolean;
+  private readonly maxSegmentBytes: number;
+  private readonly hardMaxTotalBytes: number;
+  private readonly hardMaxSubmittedBytes: number;
   private readonly maxQueue: number;
-  private readonly onError?: (err: Error) => void;
+  private readonly maxQueueBytes: number;
+  private readonly onWarning?: (msg: string, gap?: StateStreamRecordingGapRecord) => void;
+  private readonly onError?: (err: Error, gap?: StateStreamRecordingGapRecord) => void;
+  private readonly writeSegmentChunk?: (segmentPath: string, chunk: string) => Promise<void>;
 
   private readonly policiesByStream = new Map<string, StateStreamFrameRecorderPolicy>();
   private readonly policyEmittedStreams = new Set<string>();
   private readonly blockStatesByStream = new Map<string, Map<number, RecorderStreamBlockState>>();
+  private readonly emittedUnparentedKeys = new Set<string>();
   private readonly pendingFuture = new Map<string, PendingFutureFrameBucket>();
-  private readonly queue: string[] = [];
+  private readonly queue: QueuedWriteItem[] = [];
+  private readonly recordingGaps: StateStreamRecordingGapRecord[] = [];
+  private readonly pendingGapMarkers: StateStreamRecordingGapRecord[] = [];
 
   private dirReady = false;
   private drainPromise: Promise<void> | null = null;
   private closed = false;
+  private currentSegmentIndex = 0;
+  private segmentsRotated = 0;
+  private currentSegmentBytes = 0;
+  private queuedBytes = 0;
+  private lastWriteFailed = false;
 
   private recordedFrames = 0;
+  private recordedUnparentedFrames = 0;
   private recordedSubmittedFrames = 0;
   private recordedSubmittedMarks = 0;
+  private recordedLifecycleEvents = 0;
   private recordedPolicies = 0;
+  private recordedGapMarkers = 0;
   private droppedDuplicate = 0;
   private droppedBlockCap = 0;
   private droppedByteCap = 0;
@@ -176,29 +515,214 @@ export class LiveStateStreamFrameRecorder {
   private submittedBytesQueuedOrWritten = 0;
   private bytesWritten = 0;
   private writeErrors = 0;
+  private totalGapLostRecords = 0;
 
   constructor(opts: {
     readonly filePath: string;
+    readonly runId?: string;
     readonly maxFramesPerBlock?: number;
     readonly maxTotalBytes?: number;
+    readonly maxSegmentBytes?: number;
+    readonly rotateSegments?: boolean;
     readonly maxSubmittedBytes?: number;
     readonly maxQueue?: number;
-    readonly onError?: (err: Error) => void;
+    readonly maxQueueBytes?: number;
+    readonly onWarning?: (msg: string, gap?: StateStreamRecordingGapRecord) => void;
+    readonly onError?: (err: Error, gap?: StateStreamRecordingGapRecord) => void;
+    readonly writeSegmentChunk?: (segmentPath: string, chunk: string) => Promise<void>;
   }) {
     this.filePath = opts.filePath;
-    this.maxFramesPerBlock = Math.max(1, Math.floor(opts.maxFramesPerBlock ?? DEFAULT_STATE_STREAM_FRAMES_MAX_PER_BLOCK));
-    this.maxTotalBytes = Math.max(1024, Math.floor(opts.maxTotalBytes ?? DEFAULT_STATE_STREAM_FRAMES_MAX_BYTES));
-    this.maxSubmittedBytes = Math.max(
-      1024,
-      Math.floor(opts.maxSubmittedBytes ?? DEFAULT_STATE_STREAM_SUBMITTED_FRAMES_MAX_BYTES),
+    this.runId = typeof opts.runId === "string" && opts.runId.trim() ? opts.runId.trim() : undefined;
+    this.maxFramesPerBlock =
+      opts.maxFramesPerBlock !== undefined &&
+      Number.isFinite(opts.maxFramesPerBlock) &&
+      opts.maxFramesPerBlock > 0
+        ? Math.floor(opts.maxFramesPerBlock)
+        : Number.POSITIVE_INFINITY;
+    const isExplicitLegacyCap =
+      opts.rotateSegments !== true &&
+      opts.maxSegmentBytes === undefined &&
+      opts.maxTotalBytes !== undefined &&
+      Number.isFinite(opts.maxTotalBytes) &&
+      opts.maxTotalBytes < DEFAULT_STATE_STREAM_FRAMES_MAX_BYTES;
+    this.rotateSegments = !isExplicitLegacyCap;
+    const segCandidate =
+      opts.maxSegmentBytes ??
+      (opts.maxTotalBytes !== undefined && opts.maxTotalBytes >= DEFAULT_STATE_STREAM_FRAMES_MAX_BYTES
+        ? opts.maxTotalBytes
+        : DEFAULT_STATE_STREAM_FRAMES_MAX_BYTES);
+    this.maxSegmentBytes = Math.max(1024, Math.floor(segCandidate));
+    this.hardMaxTotalBytes = isExplicitLegacyCap
+      ? Math.max(1024, Math.floor(opts.maxTotalBytes!))
+      : Number.POSITIVE_INFINITY;
+    this.hardMaxSubmittedBytes = isExplicitLegacyCap
+      ? Math.max(1024, Math.floor(opts.maxSubmittedBytes ?? DEFAULT_STATE_STREAM_SUBMITTED_FRAMES_MAX_BYTES))
+      : Number.POSITIVE_INFINITY;
+    this.maxQueue = Math.max(1, Math.floor(opts.maxQueue ?? DEFAULT_STATE_STREAM_FRAMES_MAX_QUEUE));
+    this.maxQueueBytes = Math.max(
+      4096,
+      Math.floor(opts.maxQueueBytes ?? DEFAULT_STATE_STREAM_FRAMES_MAX_QUEUE_BYTES),
     );
-    this.maxQueue = Math.max(4, Math.floor(opts.maxQueue ?? DEFAULT_STATE_STREAM_FRAMES_MAX_QUEUE));
+    this.onWarning = opts.onWarning;
     this.onError = opts.onError;
+    this.writeSegmentChunk = opts.writeSegmentChunk;
   }
 
   setStreamPolicy(streamName: string, policy: StateStreamFrameRecorderPolicy): void {
     const key = streamName.trim() || "bombora";
     this.policiesByStream.set(key, Object.freeze({ ...policy }));
+  }
+
+  private emitWarning(msg: string, gap?: StateStreamRecordingGapRecord): void {
+    try {
+      this.onWarning?.(msg, gap);
+    } catch {
+      // Never propagate observer/warning callback failures into the trading path.
+    }
+  }
+
+  private recordGap(gap: StateStreamRecordingGapRecord): void {
+    this.totalGapLostRecords += gap.lostCount;
+    const prev = this.recordingGaps[this.recordingGaps.length - 1];
+    if (
+      prev &&
+      prev.reason === gap.reason &&
+      prev.streamName === gap.streamName &&
+      prev.segmentIndex === gap.segmentIndex &&
+      gap.reason === "queue_full" &&
+      gap.timestampMs - prev.timestampMs <= 2_000
+    ) {
+      const merged: StateStreamRecordingGapRecord = Object.freeze({
+        ...prev,
+        lastKey: gap.lastKey ?? prev.lastKey,
+        lostCount: prev.lostCount + gap.lostCount,
+        timestampMs: gap.timestampMs,
+      });
+      this.recordingGaps[this.recordingGaps.length - 1] = merged;
+      if (this.pendingGapMarkers.length > 0 && this.pendingGapMarkers[this.pendingGapMarkers.length - 1] === prev) {
+        this.pendingGapMarkers[this.pendingGapMarkers.length - 1] = merged;
+      } else if (this.pendingGapMarkers.length < MAX_PENDING_GAP_MARKERS) {
+        this.pendingGapMarkers.push(merged);
+      }
+      return;
+    }
+    const frozenGap = Object.freeze({ ...gap });
+    if (this.recordingGaps.length >= MAX_RECORDED_GAPS_IN_MEMORY) {
+      this.recordingGaps.shift();
+    }
+    this.recordingGaps.push(frozenGap);
+    if (this.pendingGapMarkers.length < MAX_PENDING_GAP_MARKERS) {
+      this.pendingGapMarkers.push(frozenGap);
+    }
+  }
+
+  private enqueueWrite(
+    payload: string,
+    opts: {
+      readonly key?: StateStreamFrameBusinessKey;
+      readonly isSubmitted?: boolean;
+      readonly isGapMarker?: boolean;
+      readonly isCloseMarker?: boolean;
+    } = {},
+  ): boolean {
+    const byteLen = Buffer.byteLength(payload, "utf8");
+    const isMetaMarker = opts.isGapMarker === true || opts.isCloseMarker === true;
+    if (!this.rotateSegments && !isMetaMarker) {
+      if (opts.isSubmitted) {
+        if (this.submittedBytesQueuedOrWritten + byteLen > this.hardMaxSubmittedBytes) {
+          this.droppedSubmittedByteCap++;
+          return false;
+        }
+      } else if (this.bytesQueuedOrWritten + byteLen > this.hardMaxTotalBytes) {
+        this.droppedByteCap++;
+        return false;
+      }
+    }
+
+    const queueLimit = opts.isSubmitted ? Math.max(this.maxQueue * 4, 1024) : this.maxQueue;
+    const byteLimit = opts.isSubmitted ? Math.max(this.maxQueueBytes * 2, 64 * 1024 * 1024) : this.maxQueueBytes;
+    const queueFull =
+      !isMetaMarker &&
+      (this.queue.length >= queueLimit || (this.queue.length > 0 && this.queuedBytes + byteLen > byteLimit));
+    if (queueFull) {
+      this.droppedQueueFull++;
+      const gap: StateStreamRecordingGapRecord = {
+        reason: "queue_full",
+        ...(this.runId ? { runId: this.runId } : {}),
+        ...(opts.key?.streamName ? { streamName: opts.key.streamName } : {}),
+        segmentIndex: this.currentSegmentIndex,
+        segmentPath: stateStreamFrameSegmentPath(this.filePath, this.currentSegmentIndex),
+        ...(opts.key ? { firstKey: opts.key, lastKey: opts.key } : {}),
+        lostCount: 1,
+        timestampMs: Date.now(),
+        errorMessage: `recording queue full (queued=${this.queue.length}/${queueLimit}, queuedBytes=${this.queuedBytes})`,
+      };
+      this.recordGap(gap);
+      this.emitWarning(gap.errorMessage!, gap);
+      this.scheduleDrain();
+      return false;
+    }
+
+    let segmentIndex = this.currentSegmentIndex;
+    if (this.rotateSegments && !opts.isCloseMarker) {
+      if (this.currentSegmentBytes > 0 && this.currentSegmentBytes + byteLen > this.maxSegmentBytes) {
+        this.currentSegmentIndex++;
+        this.segmentsRotated++;
+        this.currentSegmentBytes = 0;
+        segmentIndex = this.currentSegmentIndex;
+      }
+      this.currentSegmentBytes += byteLen;
+    } else if (this.rotateSegments && opts.isCloseMarker) {
+      this.currentSegmentBytes += byteLen;
+    }
+    if (!isMetaMarker) {
+      if (opts.isSubmitted) {
+        this.submittedBytesQueuedOrWritten += byteLen;
+      } else {
+        this.bytesQueuedOrWritten += byteLen;
+      }
+    }
+    this.queuedBytes += byteLen;
+    this.queue.push({
+      segmentIndex,
+      payload,
+      byteLen,
+      ...(opts.key ? { key: opts.key } : {}),
+      ...(opts.isGapMarker ? { isGapMarker: true } : {}),
+      ...(opts.isCloseMarker ? { isCloseMarker: true } : {}),
+    });
+    this.scheduleDrain();
+    return true;
+  }
+
+  recordCorrelationGap(input: {
+    readonly streamName: string;
+    readonly seq: number;
+    readonly targetBlock?: number | null;
+    readonly reason: string;
+    readonly signalId?: string;
+    readonly disposition?: string;
+  }): void {
+    const streamName = (input.streamName || "bombora").trim() || "bombora";
+    const gap: StateStreamRecordingGapRecord = {
+      reason: "missing_correlation_epoch",
+      ...(this.runId ? { runId: this.runId } : {}),
+      streamName,
+      segmentIndex: this.currentSegmentIndex,
+      segmentPath: stateStreamFrameSegmentPath(this.filePath, this.currentSegmentIndex),
+      lostCount: 1,
+      timestampMs: Date.now(),
+      errorMessage:
+        `missing connectionEpoch on ${input.disposition ?? "disposition"} ` +
+        `stream=${streamName} seq=${input.seq}` +
+        (input.signalId ? ` signal=${input.signalId.slice(0, 10)}` : "") +
+        ` (${input.reason})`,
+    };
+    this.recordGap(gap);
+    this.emitWarning(gap.errorMessage!, gap);
+    if (!this.closed) {
+      this.scheduleDrain();
+    }
   }
 
   recordSnapshot(input: {
@@ -211,11 +735,13 @@ export class LiveStateStreamFrameRecorder {
     const streamName = (input.streamName || snap.streamName || "bombora").trim() || "bombora";
     if (snap.targetBlock === null || !Number.isSafeInteger(snap.targetBlock) || snap.targetBlock < 1) {
       this.droppedInvalidParent++;
-      return false;
+      if (!this.rotateSegments) return false;
+      return this.enqueueUnparentedFrame(streamName, snap, parentHead, "missing_target_block");
     }
     if (!parentHead || !FULL_HASH_RE.test(parentHead.hash)) {
       this.droppedInvalidParent++;
-      return false;
+      if (!this.rotateSegments) return false;
+      return this.enqueueUnparentedFrame(streamName, snap, undefined, "no_parent_head");
     }
     if (parentHead.number === snap.targetBlock - 1) {
       return this.enqueueFrameWithParent(streamName, snap, parentHead);
@@ -229,27 +755,30 @@ export class LiveStateStreamFrameRecorder {
           streamName,
           targetBlock: snap.targetBlock,
           snaps: [],
-          lastDigest: null,
-          lastWasWithdrawal: false,
+          seenKeys: new Set(),
         };
         this.pendingFuture.set(bucketKey, bucket);
       }
-      const isWithdrawal = snap.activeVenueCount === 0 || snap.slotCount === 0;
-      if (bucket.lastDigest === snap.stateDiffDigest && bucket.lastWasWithdrawal === isWithdrawal) {
+      const futureBizKey = `${snap.connectionEpoch}|${snap.seq}`;
+      if (bucket.seenKeys.has(futureBizKey)) {
         this.droppedDuplicate++;
         return false;
       }
-      if (bucket.snaps.length >= this.maxFramesPerBlock + 1) {
+      const futureBucketCap = Number.isFinite(this.maxFramesPerBlock)
+        ? this.maxFramesPerBlock + 1
+        : 4096;
+      if (bucket.snaps.length >= futureBucketCap) {
         this.droppedBlockCap++;
         return false;
       }
+      bucket.seenKeys.add(futureBizKey);
       bucket.snaps.push(snap);
-      bucket.lastDigest = snap.stateDiffDigest;
-      bucket.lastWasWithdrawal = isWithdrawal;
       return true;
     }
     this.droppedInvalidParent++;
-    return false;
+    if (!this.rotateSegments) return false;
+    const reason = snap.targetBlock <= parentHead.number ? "stale_target_block" : "future_block_mismatch";
+    return this.enqueueUnparentedFrame(streamName, snap, parentHead, reason);
   }
 
   recordSubmittedSnapshot(input: {
@@ -270,22 +799,27 @@ export class LiveStateStreamFrameRecorder {
       this.droppedInvalidParent++;
       return false;
     }
-    if (this.queue.length >= Math.max(this.maxQueue * 4, 1024)) {
-      this.droppedQueueFull++;
-      return false;
-    }
     const targetBlock = snap.targetBlock;
     const parentHashLower = parentHead.hash.toLowerCase();
     const state = this.getBlockState(streamName, targetBlock);
-    const emittedKey = `${parentHashLower}|${snap.seq}`;
+    const emittedKey = `${snap.connectionEpoch}|${snap.seq}`;
     const cleanSubmissionId = typeof submissionId === "string" && submissionId.trim() ? submissionId.trim() : undefined;
+    const bizKey: StateStreamFrameBusinessKey = {
+      ...(this.runId ? { runId: this.runId } : {}),
+      streamName,
+      connectionEpoch: snap.connectionEpoch,
+      seq: snap.seq,
+      targetBlock,
+    };
 
     if (state.emittedFrameKeys.has(emittedKey)) {
       const markLine =
         JSON.stringify({
           type: "frame_submitted_mark",
           schema: LIVE_STATE_STREAM_FRAMES_SCHEMA,
+          ...(this.runId ? { runId: this.runId } : {}),
           streamName,
+          connectionEpoch: snap.connectionEpoch,
           targetBlock,
           parentBlock: parentHead.number,
           parentBlockHash: parentHashLower,
@@ -294,16 +828,11 @@ export class LiveStateStreamFrameRecorder {
           ...(cleanSubmissionId ? { submissionId: cleanSubmissionId } : {}),
           ...(wave !== undefined ? { wave } : {}),
         }) + "\n";
-      const byteLen = Buffer.byteLength(markLine, "utf8");
-      if (this.submittedBytesQueuedOrWritten + byteLen > this.maxSubmittedBytes) {
-        this.droppedSubmittedByteCap++;
-        return false;
+      const ok = this.enqueueWrite(markLine, { key: bizKey, isSubmitted: true });
+      if (ok) {
+        this.recordedSubmittedMarks++;
       }
-      this.submittedBytesQueuedOrWritten += byteLen;
-      this.recordedSubmittedMarks++;
-      this.queue.push(markLine);
-      this.scheduleDrain();
-      return true;
+      return ok;
     }
 
     const { policyLine, emittingPolicy } = this.preparePolicyLine(streamName);
@@ -313,30 +842,118 @@ export class LiveStateStreamFrameRecorder {
       ...(wave !== undefined ? { wave } : {}),
     });
     const payload = policyLine + frameLine;
-    const byteLen = Buffer.byteLength(payload, "utf8");
-    if (this.submittedBytesQueuedOrWritten + byteLen > this.maxSubmittedBytes) {
-      this.droppedSubmittedByteCap++;
-      return false;
-    }
+    const ok = this.enqueueWrite(payload, { key: bizKey, isSubmitted: true });
+    if (!ok) return false;
     if (emittingPolicy) {
       this.policyEmittedStreams.add(streamName);
       this.recordedPolicies++;
     }
     state.emittedFrameKeys.add(emittedKey);
-    this.submittedBytesQueuedOrWritten += byteLen;
     this.recordedFrames++;
     this.recordedSubmittedFrames++;
-    this.queue.push(payload);
-    this.scheduleDrain();
     return true;
+  }
+
+  recordFrameLifecycle(input: {
+    readonly streamName: string;
+    readonly connectionEpoch: number;
+    readonly seq: number;
+    readonly targetBlock?: number | null;
+    readonly parentBlock?: number | null;
+    readonly parentBlockHash?: string | null;
+    readonly lifecycleOutcome: StateStreamFrameLifecycleOutcome;
+    readonly reason?: string;
+    readonly evalOutcome?: string;
+    readonly receivedAtMs?: number;
+    readonly recordedAtMs?: number;
+    readonly evalMs?: number;
+    readonly preemptedBySeq?: number;
+    readonly coalescedBySeq?: number;
+    readonly submissionId?: string;
+    readonly signalId?: string;
+    readonly wave?: number;
+    readonly revision?: number | null;
+    readonly disposition?: string;
+    readonly winningWave?: {
+      readonly wave: number;
+      readonly replacementUuid?: string;
+      readonly amountInWeth?: string;
+      readonly grossProfitWei: string;
+      readonly coinbaseBidWei: string;
+      readonly expectedNetProfitWei: string;
+      readonly gasUsed: string;
+      readonly edgeIds: readonly string[];
+    } | null;
+    readonly r2WitnessFunnel?: Record<string, unknown>;
+    readonly enumBreakdown?: Record<string, unknown>;
+    readonly recordingFacts?: RecordedEvaluationFacts;
+    readonly builderResponse?: Record<string, unknown>;
+  }): boolean {
+    if (this.closed) return false;
+    // In legacy explicit hard-cap mode (small maxTotalBytes for C2 backward compat), do not consume
+    // tight regular byte budgets with auxiliary lifecycle lines that legacy C2 tests didn't budget for.
+    if (!this.rotateSegments) return false;
+    const streamName = (input.streamName || "bombora").trim() || "bombora";
+    const connectionEpoch = Number.isSafeInteger(input.connectionEpoch) ? input.connectionEpoch : 1;
+    const bizKey: StateStreamFrameBusinessKey = {
+      ...(this.runId ? { runId: this.runId } : {}),
+      streamName,
+      connectionEpoch,
+      seq: input.seq,
+      ...(input.targetBlock !== undefined ? { targetBlock: input.targetBlock } : {}),
+    };
+    const line =
+      JSON.stringify({
+        type: "frame_lifecycle",
+        schema: LIVE_STATE_STREAM_FRAMES_SCHEMA,
+        ...(this.runId ? { runId: this.runId } : {}),
+        streamName,
+        connectionEpoch,
+        seq: input.seq,
+        ...(input.targetBlock !== undefined ? { targetBlock: input.targetBlock } : {}),
+        ...(input.parentBlock !== undefined ? { parentBlock: input.parentBlock } : {}),
+        ...(input.parentBlockHash !== undefined
+          ? { parentBlockHash: input.parentBlockHash ? input.parentBlockHash.toLowerCase() : null }
+          : {}),
+        lifecycleOutcome: input.lifecycleOutcome,
+        recordedAtMs: input.recordedAtMs ?? Date.now(),
+        ...(input.receivedAtMs !== undefined ? { receivedAtMs: input.receivedAtMs } : {}),
+        ...(input.reason ? { reason: input.reason } : {}),
+        ...(input.evalOutcome ? { evalOutcome: input.evalOutcome } : {}),
+        ...(input.evalMs !== undefined && Number.isFinite(input.evalMs)
+          ? { evalMs: Number(input.evalMs.toFixed(3)) }
+          : {}),
+        ...(input.preemptedBySeq !== undefined ? { preemptedBySeq: input.preemptedBySeq } : {}),
+        ...(input.coalescedBySeq !== undefined ? { coalescedBySeq: input.coalescedBySeq } : {}),
+        ...(input.submissionId ? { submissionId: input.submissionId } : {}),
+        ...(input.signalId ? { signalId: input.signalId } : {}),
+        ...(input.wave !== undefined ? { wave: input.wave } : {}),
+        ...(input.revision !== undefined ? { revision: input.revision } : {}),
+        ...(input.disposition ? { disposition: input.disposition } : {}),
+        ...(input.winningWave !== undefined ? { winningWave: input.winningWave } : {}),
+        ...(input.r2WitnessFunnel ? { r2WitnessFunnel: input.r2WitnessFunnel } : {}),
+        ...(input.enumBreakdown ? { enumBreakdown: input.enumBreakdown } : {}),
+        ...(input.recordingFacts ? { recordingFacts: input.recordingFacts } : {}),
+        ...(input.builderResponse ? { builderResponse: input.builderResponse } : {}),
+      }) + "\n";
+    const ok = this.enqueueWrite(line, {
+      key: bizKey,
+      isSubmitted: input.lifecycleOutcome === "submitted" || input.lifecycleOutcome === "builder_response",
+    });
+    if (ok) {
+      this.recordedLifecycleEvents++;
+    }
+    return ok;
   }
 
   onCanonicalHead(head: BackrunBlockHeader): void {
     if (this.closed || !FULL_HASH_RE.test(head.hash) || this.pendingFuture.size === 0) return;
     const readyBuckets: PendingFutureFrameBucket[] = [];
+    const skippedBuckets: PendingFutureFrameBucket[] = [];
     for (const [key, bucket] of this.pendingFuture.entries()) {
       if (bucket.targetBlock <= head.number) {
         this.pendingFuture.delete(key);
+        skippedBuckets.push(bucket);
       } else if (bucket.targetBlock === head.number + 1) {
         this.pendingFuture.delete(key);
         readyBuckets.push(bucket);
@@ -347,12 +964,24 @@ export class LiveStateStreamFrameRecorder {
         this.enqueueFrameWithParent(bucket.streamName, snap, head);
       }
     }
+    if (this.rotateSegments) {
+      for (const bucket of skippedBuckets) {
+        for (const snap of bucket.snaps) {
+          this.enqueueUnparentedFrame(bucket.streamName, snap, head, "future_block_head_skipped");
+        }
+      }
+    }
   }
 
   private pruneFutureBuckets(currentHeadNumber: number): void {
     for (const [key, bucket] of this.pendingFuture.entries()) {
       if (bucket.targetBlock <= currentHeadNumber) {
         this.pendingFuture.delete(key);
+        if (this.rotateSegments) {
+          for (const snap of bucket.snaps) {
+            this.enqueueUnparentedFrame(bucket.streamName, snap, undefined, "future_block_head_skipped");
+          }
+        }
       }
     }
   }
@@ -367,8 +996,6 @@ export class LiveStateStreamFrameRecorder {
     if (!state) {
       state = {
         framesRecorded: 0,
-        lastDigest: null,
-        lastWasWithdrawal: false,
         sawActiveFrame: false,
         withdrawalRecordedAfterActive: false,
         emittedFrameKeys: new Set(),
@@ -393,6 +1020,7 @@ export class LiveStateStreamFrameRecorder {
           JSON.stringify({
             type: "policy",
             schema: LIVE_STATE_STREAM_FRAMES_SCHEMA,
+            ...(this.runId ? { runId: this.runId } : {}),
             streamName,
             policy: streamPolicy,
           }) + "\n",
@@ -400,6 +1028,37 @@ export class LiveStateStreamFrameRecorder {
       };
     }
     return { policyLine: "", emittingPolicy: false };
+  }
+
+  private serializeFramePayload(
+    snap: BuilderStateStreamSnapshot,
+    submittedMeta?: {
+      readonly submitted: true;
+      readonly submissionId?: string;
+      readonly wave?: 1 | 2;
+    },
+  ): Record<string, unknown> {
+    return {
+      streamName: snap.streamName,
+      connectionEpoch: snap.connectionEpoch,
+      seq: snap.seq,
+      targetBlock: snap.targetBlock,
+      targetSlot: snap.targetSlot,
+      ...(snap.feeRecipient !== undefined ? { feeRecipient: snap.feeRecipient } : {}),
+      hasTrustedMetadata: snap.hasTrustedMetadata,
+      receivedAtMs: snap.receivedAtMs,
+      earliestExpiresAtMs: snap.earliestExpiresAtMs,
+      venues: snap.venues,
+      pricedAddresses: snap.pricedAddresses,
+      stateDiffAddresses: snap.stateDiffAddresses,
+      withdrawnAddresses: snap.withdrawnAddresses,
+      conflictingAddresses: snap.conflictingAddresses,
+      mergedStateDiff: snap.mergedStateDiff,
+      stateDiffDigest: snap.stateDiffDigest,
+      ...(snap.venueInputDigests ? { venueInputDigests: snap.venueInputDigests } : {}),
+      ...(submittedMeta?.submitted ? { submitted: true } : {}),
+      ...(submittedMeta?.submissionId ? { submissionIds: [submittedMeta.submissionId] } : {}),
+    };
   }
 
   private serializeFrameLine(
@@ -412,41 +1071,77 @@ export class LiveStateStreamFrameRecorder {
       readonly wave?: 1 | 2;
     },
   ): string {
-    const targetBlock = snap.targetBlock!;
     return (
       JSON.stringify({
         type: "frame",
         schema: LIVE_STATE_STREAM_FRAMES_SCHEMA,
+        ...(this.runId ? { runId: this.runId } : {}),
         parentBlock: parentHead.number,
         parentBlockHash: parentHead.hash.toLowerCase(),
         parentTimestampSec: parentHead.timestamp,
         streamName,
+        connectionEpoch: snap.connectionEpoch,
+        seq: snap.seq,
         ...(submittedMeta?.submitted ? { submitted: true } : {}),
         ...(submittedMeta?.submissionId ? { submissionId: submittedMeta.submissionId } : {}),
         ...(submittedMeta?.wave !== undefined ? { wave: submittedMeta.wave } : {}),
-        frame: {
-          streamName: snap.streamName,
-          connectionEpoch: snap.connectionEpoch,
-          seq: snap.seq,
-          targetBlock,
-          targetSlot: snap.targetSlot,
-          ...(snap.feeRecipient !== undefined ? { feeRecipient: snap.feeRecipient } : {}),
-          hasTrustedMetadata: snap.hasTrustedMetadata,
-          receivedAtMs: snap.receivedAtMs,
-          earliestExpiresAtMs: snap.earliestExpiresAtMs,
-          venues: snap.venues,
-          pricedAddresses: snap.pricedAddresses,
-          stateDiffAddresses: snap.stateDiffAddresses,
-          withdrawnAddresses: snap.withdrawnAddresses,
-          conflictingAddresses: snap.conflictingAddresses,
-          mergedStateDiff: snap.mergedStateDiff,
-          stateDiffDigest: snap.stateDiffDigest,
-          ...(snap.venueInputDigests ? { venueInputDigests: snap.venueInputDigests } : {}),
-          ...(submittedMeta?.submitted ? { submitted: true } : {}),
-          ...(submittedMeta?.submissionId ? { submissionIds: [submittedMeta.submissionId] } : {}),
-        },
+        frame: this.serializeFramePayload(snap, submittedMeta),
       }) + "\n"
     );
+  }
+
+  private enqueueUnparentedFrame(
+    streamName: string,
+    snap: BuilderStateStreamSnapshot,
+    observedHead: BackrunBlockHeader | undefined,
+    unparentedReason: string,
+  ): boolean {
+    const dedupKey = `${streamName}|${snap.connectionEpoch}|${snap.seq}`;
+    if (this.emittedUnparentedKeys.has(dedupKey)) {
+      this.droppedDuplicate++;
+      return false;
+    }
+    const { policyLine, emittingPolicy } = this.preparePolicyLine(streamName);
+    const frameLine =
+      JSON.stringify({
+        type: "frame",
+        schema: LIVE_STATE_STREAM_FRAMES_SCHEMA,
+        ...(this.runId ? { runId: this.runId } : {}),
+        parentBlock: null,
+        parentBlockHash: null,
+        ...(observedHead
+          ? {
+              observedHeadBlock: observedHead.number,
+              observedHeadHash: observedHead.hash.toLowerCase(),
+            }
+          : {}),
+        unparentedReason,
+        streamName,
+        connectionEpoch: snap.connectionEpoch,
+        seq: snap.seq,
+        frame: this.serializeFramePayload(snap),
+      }) + "\n";
+    const bizKey: StateStreamFrameBusinessKey = {
+      ...(this.runId ? { runId: this.runId } : {}),
+      streamName,
+      connectionEpoch: snap.connectionEpoch,
+      seq: snap.seq,
+      targetBlock: snap.targetBlock,
+    };
+    const ok = this.enqueueWrite(policyLine + frameLine, { key: bizKey });
+    if (!ok) return false;
+    if (this.emittedUnparentedKeys.size >= 8_192) {
+      const oldest = this.emittedUnparentedKeys.values().next().value;
+      if (oldest !== undefined) this.emittedUnparentedKeys.delete(oldest);
+    }
+    this.emittedUnparentedKeys.add(dedupKey);
+    if (emittingPolicy) {
+      this.policyEmittedStreams.add(streamName);
+      this.recordedPolicies++;
+    }
+    this.recordedFrames++;
+    this.recordedUnparentedFrames++;
+    return true;
   }
 
   private enqueueFrameWithParent(
@@ -455,18 +1150,15 @@ export class LiveStateStreamFrameRecorder {
     parentHead: BackrunBlockHeader,
   ): boolean {
     const targetBlock = snap.targetBlock!;
-    const parentHashLower = parentHead.hash.toLowerCase();
     const state = this.getBlockState(streamName, targetBlock);
-    const emittedKey = `${parentHashLower}|${snap.seq}`;
+    // P0-08(A): Deduplicate strictly by business key `(streamName, connectionEpoch, seq)` —
+    // never drop distinct frames solely because their merged stateDiffDigest matches a prior frame!
+    const emittedKey = `${snap.connectionEpoch}|${snap.seq}`;
     if (state.emittedFrameKeys.has(emittedKey)) {
       this.droppedDuplicate++;
       return false;
     }
     const isWithdrawal = snap.activeVenueCount === 0 || snap.slotCount === 0;
-    if (state.lastDigest === snap.stateDiffDigest && state.lastWasWithdrawal === isWithdrawal) {
-      this.droppedDuplicate++;
-      return false;
-    }
     if (state.framesRecorded >= this.maxFramesPerBlock) {
       const allowExtraWithdrawal = isWithdrawal && state.sawActiveFrame && !state.withdrawalRecordedAfterActive;
       if (!allowExtraWithdrawal) {
@@ -474,20 +1166,19 @@ export class LiveStateStreamFrameRecorder {
         return false;
       }
     }
-    if (this.queue.length >= this.maxQueue) {
-      this.droppedQueueFull++;
-      return false;
-    }
 
     const { policyLine, emittingPolicy } = this.preparePolicyLine(streamName);
     const frameLine = this.serializeFrameLine(streamName, snap, parentHead);
-
     const payload = policyLine + frameLine;
-    const byteLen = Buffer.byteLength(payload, "utf8");
-    if (this.bytesQueuedOrWritten + byteLen > this.maxTotalBytes) {
-      this.droppedByteCap++;
-      return false;
-    }
+    const bizKey: StateStreamFrameBusinessKey = {
+      ...(this.runId ? { runId: this.runId } : {}),
+      streamName,
+      connectionEpoch: snap.connectionEpoch,
+      seq: snap.seq,
+      targetBlock,
+    };
+    const ok = this.enqueueWrite(payload, { key: bizKey });
+    if (!ok) return false;
 
     if (emittingPolicy) {
       this.policyEmittedStreams.add(streamName);
@@ -495,18 +1186,13 @@ export class LiveStateStreamFrameRecorder {
     }
     state.emittedFrameKeys.add(emittedKey);
     state.framesRecorded++;
-    state.lastDigest = snap.stateDiffDigest;
-    state.lastWasWithdrawal = isWithdrawal;
     if (!isWithdrawal) {
       state.sawActiveFrame = true;
     } else if (state.sawActiveFrame) {
       state.withdrawalRecordedAfterActive = true;
     }
 
-    this.bytesQueuedOrWritten += byteLen;
     this.recordedFrames++;
-    this.queue.push(payload);
-    this.scheduleDrain();
     return true;
   }
 
@@ -514,33 +1200,103 @@ export class LiveStateStreamFrameRecorder {
     if (this.drainPromise) return;
     this.drainPromise = this.drainLoop().finally(() => {
       this.drainPromise = null;
-      if (this.queue.length > 0) {
+      if (this.queue.length > 0 || (this.pendingGapMarkers.length > 0 && !this.lastWriteFailed)) {
         this.scheduleDrain();
       }
     });
   }
 
   private async drainLoop(): Promise<void> {
-    while (this.queue.length > 0) {
-      const batch = this.queue.splice(0, this.queue.length).join("");
-      const bytes = Buffer.byteLength(batch, "utf8");
-      try {
-        if (!this.dirReady) {
-          mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
-          this.dirReady = true;
+    while (this.queue.length > 0 || (this.pendingGapMarkers.length > 0 && !this.lastWriteFailed)) {
+      if (this.queue.length === 0 && this.pendingGapMarkers.length > 0 && !this.lastWriteFailed) {
+        const gapsToEmit = this.pendingGapMarkers.splice(0, this.pendingGapMarkers.length);
+        for (const gap of gapsToEmit) {
+          const gapLine =
+            JSON.stringify({
+              type: "recording_gap",
+              schema: LIVE_STATE_STREAM_FRAMES_SCHEMA,
+              ...gap,
+            }) + "\n";
+          this.enqueueWrite(gapLine, { isGapMarker: true });
         }
-        await appendFile(this.filePath, batch, { encoding: "utf8", mode: 0o600 });
-        this.bytesWritten += bytes;
+        if (this.queue.length === 0) break;
+      }
+
+      const first = this.queue[0]!;
+      const segIdx = first.segmentIndex;
+      const batchItems: QueuedWriteItem[] = [];
+      let batchBytes = 0;
+      while (this.queue.length > 0) {
+        const next = this.queue[0]!;
+        if (next.segmentIndex !== segIdx) break;
+        if (batchItems.length > 0 && batchBytes + next.byteLen > MAX_RECORDER_DRAIN_BATCH_BYTES) break;
+        batchItems.push(this.queue.shift()!);
+        batchBytes += next.byteLen;
+      }
+      this.queuedBytes = Math.max(0, this.queuedBytes - batchBytes);
+      const batchPayload =
+        batchItems.length === 1 ? batchItems[0]!.payload : batchItems.map((it) => it.payload).join("");
+      const segmentPath = stateStreamFrameSegmentPath(this.filePath, segIdx);
+
+      try {
+        if (this.writeSegmentChunk) {
+          await this.writeSegmentChunk(segmentPath, batchPayload);
+        } else {
+          if (!this.dirReady) {
+            await mkdir(dirname(segmentPath), { recursive: true, mode: 0o700 });
+            this.dirReady = true;
+          }
+          await appendFile(segmentPath, batchPayload, { encoding: "utf8", mode: 0o600 });
+        }
+        this.bytesWritten += batchBytes;
+        this.lastWriteFailed = false;
+        for (const it of batchItems) {
+          if (it.isGapMarker) this.recordedGapMarkers++;
+        }
       } catch (err) {
+        const errorObj = err instanceof Error ? err : new Error(String(err));
         this.writeErrors++;
-        this.onError?.(err instanceof Error ? err : new Error(String(err)));
+        this.lastWriteFailed = true;
+        const nonGapItems = batchItems.filter((it) => !it.isGapMarker && !it.isCloseMarker);
+        let gap: StateStreamRecordingGapRecord | undefined;
+        if (nonGapItems.length > 0) {
+          let firstKey: StateStreamFrameBusinessKey | undefined;
+          let lastKey: StateStreamFrameBusinessKey | undefined;
+          for (const it of nonGapItems) {
+            if (it.key) {
+              if (!firstKey) firstKey = it.key;
+              lastKey = it.key;
+            }
+          }
+          gap = {
+            reason: "write_error",
+            ...(this.runId ? { runId: this.runId } : {}),
+            ...(firstKey?.streamName ?? lastKey?.streamName
+              ? { streamName: firstKey?.streamName ?? lastKey?.streamName }
+              : {}),
+            segmentIndex: segIdx,
+            segmentPath,
+            ...(firstKey ? { firstKey } : {}),
+            ...(lastKey ? { lastKey } : {}),
+            lostCount: nonGapItems.length,
+            timestampMs: Date.now(),
+            errorMessage: errorObj.message,
+          };
+          this.recordGap(gap);
+          this.emitWarning(`frame recorder write error on ${segmentPath}: ${errorObj.message}`, gap);
+        }
+        try {
+          this.onError?.(errorObj, gap);
+        } catch {
+          // Never propagate error callback exceptions out of background drain loop.
+        }
       }
     }
   }
 
   async flush(): Promise<void> {
-    while (this.drainPromise || this.queue.length > 0) {
-      if (!this.drainPromise && this.queue.length > 0) {
+    while (this.drainPromise || this.queue.length > 0 || (this.pendingGapMarkers.length > 0 && !this.lastWriteFailed)) {
+      if (!this.drainPromise && (this.queue.length > 0 || (this.pendingGapMarkers.length > 0 && !this.lastWriteFailed))) {
         this.scheduleDrain();
       }
       if (this.drainPromise) {
@@ -550,9 +1306,49 @@ export class LiveStateStreamFrameRecorder {
   }
 
   async close(): Promise<void> {
+    if (this.rotateSegments && this.pendingFuture.size > 0) {
+      for (const bucket of this.pendingFuture.values()) {
+        for (const snap of bucket.snaps) {
+          this.enqueueUnparentedFrame(bucket.streamName, snap, undefined, "future_block_unmatched_on_close");
+        }
+      }
+    }
     this.closed = true;
     this.pendingFuture.clear();
     await this.flush();
+
+    // P0-10: Emit a clean `recorder_close` integrity marker ONLY when every write succeeded
+    // with zero write errors, zero queue drops, and zero recording gaps (never when last write failed!).
+    const wroteAnything =
+      this.recordedFrames > 0 ||
+      this.recordedLifecycleEvents > 0 ||
+      this.recordedPolicies > 0 ||
+      this.recordedSubmittedMarks > 0;
+    const isClean =
+      this.writeErrors === 0 &&
+      !this.lastWriteFailed &&
+      this.droppedQueueFull === 0 &&
+      this.recordingGaps.length === 0;
+    if (wroteAnything && isClean) {
+      const closeLine =
+        JSON.stringify({
+          type: "recorder_close",
+          schema: LIVE_STATE_STREAM_FRAMES_SCHEMA,
+          ...(this.runId ? { runId: this.runId } : {}),
+          finalSegmentIndex: this.currentSegmentIndex,
+          recordedFrames: this.recordedFrames,
+          recordedUnparentedFrames: this.recordedUnparentedFrames,
+          recordedSubmittedFrames: this.recordedSubmittedFrames,
+          recordedSubmittedMarks: this.recordedSubmittedMarks,
+          recordedLifecycleEvents: this.recordedLifecycleEvents,
+          writeErrors: this.writeErrors,
+          queueDropped: this.droppedQueueFull,
+          clean: true,
+          closedAtMs: Date.now(),
+        }) + "\n";
+      this.enqueueWrite(closeLine, { isCloseMarker: true });
+      await this.flush();
+    }
   }
 
   metrics(): LiveStateStreamFrameRecorderMetrics {
@@ -560,10 +1356,16 @@ export class LiveStateStreamFrameRecorder {
     for (const b of this.pendingFuture.values()) bufferedFutureFrames += b.snaps.length;
     return Object.freeze({
       filePath: this.filePath,
+      ...(this.runId ? { runId: this.runId } : {}),
+      currentSegmentIndex: this.currentSegmentIndex,
+      segmentsRotated: this.segmentsRotated,
       recordedFrames: this.recordedFrames,
+      recordedUnparentedFrames: this.recordedUnparentedFrames,
       recordedSubmittedFrames: this.recordedSubmittedFrames,
       recordedSubmittedMarks: this.recordedSubmittedMarks,
+      recordedLifecycleEvents: this.recordedLifecycleEvents,
       recordedPolicies: this.recordedPolicies,
+      recordedGapMarkers: this.recordedGapMarkers,
       bufferedFutureFrames,
       droppedDuplicate: this.droppedDuplicate,
       droppedBlockCap: this.droppedBlockCap,
@@ -574,6 +1376,11 @@ export class LiveStateStreamFrameRecorder {
       submittedBytesQueuedOrWritten: this.submittedBytesQueuedOrWritten,
       bytesWritten: this.bytesWritten,
       writeErrors: this.writeErrors,
+      totalGapLostRecords: this.totalGapLostRecords,
+      hasRecordingGaps: this.recordingGaps.length > 0,
+      incompleteRanges: Object.freeze([...this.recordingGaps]),
+      queuedItems: this.queue.length,
+      queuedBytes: this.queuedBytes,
       closed: this.closed,
     });
   }
@@ -808,12 +1615,12 @@ export function parseBuilderStateStreamTriggerEnv(input: {
   const framesLogPath = recordFrames
     ? explicitFramesLog || join(dirname(shadowLogPath), "state-stream-frames.jsonl")
     : null;
-  const framesMaxPerBlock = positiveInt(
+  const framesMaxPerBlock = nonNegativeInt(
     env.SEARCHER_STATE_STREAM_FRAMES_MAX_PER_BLOCK,
     DEFAULT_STATE_STREAM_FRAMES_MAX_PER_BLOCK,
   );
   const framesMaxBytes = positiveInt(
-    env.SEARCHER_STATE_STREAM_FRAMES_MAX_BYTES,
+    env.SEARCHER_STATE_STREAM_FRAMES_SEGMENT_BYTES ?? env.SEARCHER_STATE_STREAM_FRAMES_MAX_BYTES,
     DEFAULT_STATE_STREAM_FRAMES_MAX_BYTES,
   );
   const submittedFramesMaxBytes = positiveInt(
@@ -887,6 +1694,7 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
   private activeSnapshot: T | null = null;
   private activeEvalStartedAtMs = 0;
   private activeWaveProduced = false;
+  private drainTask: Promise<void> | null = null;
   private consecutiveBurstPreemptions = 0;
   private stopped = false;
   private lastEvaluatedKey = "";
@@ -940,6 +1748,14 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
         snapshot: T,
         reason: string,
       ) => void;
+      readonly onLifecycle?: (ev: {
+        readonly snapshot: T;
+        readonly outcome: StateStreamFrameLifecycleOutcome;
+        readonly reason?: string;
+        readonly parentHead?: BackrunBlockHeader;
+        readonly preemptedBySeq?: number;
+        readonly coalescedBySeq?: number;
+      }) => void;
       readonly onWave: (
         wave: BackrunEvaluatedWave,
         context: {
@@ -947,6 +1763,8 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
           readonly evalHead: BackrunBlockHeader;
           readonly checkStillValid: () => string | null;
           readonly pinnedVenueKeys?: ReadonlySet<string>;
+          readonly signal?: AbortSignal;
+          readonly frameDeadlineAtMs?: number;
         },
       ) => Promise<void>;
       readonly onReport?: (
@@ -957,10 +1775,11 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
           readonly evalHead?: BackrunBlockHeader;
           readonly evalOverlayEpoch?: number;
           readonly abortedByPreemption?: boolean;
+          readonly abortReason?: string;
         },
       ) => void;
       readonly flightRecorder?: VictimFlightRecorder;
-      readonly getOrCreateTraceId?: (streamName: string, seq: number) => number;
+      readonly getOrCreateTraceId?: (streamName: string, seq: number, connectionEpoch?: number) => number;
       readonly onLog?: (msg: string) => void;
     },
   ) {
@@ -971,8 +1790,20 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
     if (this.stopped) return;
     this.snapshotsReceived++;
     if (!("publicQuotes" in snapshot) && (snapshot.activeVenueCount === 0 || snapshot.slotCount === 0)) {
+      if (this.deferredSnapshot) {
+        this.opts.onLifecycle?.({
+          snapshot: this.deferredSnapshot,
+          outcome: "withdrawn",
+          reason: "quotes_cleared_while_deferred",
+        });
+      }
       this.deferredSnapshot = null;
       if (this.pendingSnapshot && (snapshot.targetBlock === null || this.pendingSnapshot.targetBlock === snapshot.targetBlock)) {
+        this.opts.onLifecycle?.({
+          snapshot: this.pendingSnapshot,
+          outcome: "withdrawn",
+          reason: "quotes_cleared_while_pending",
+        });
         this.pendingSnapshot = null;
       }
       if (
@@ -983,7 +1814,18 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
       ) {
         this.preemptedInFlight++;
         this.activeAbort?.abort(new Error("state-stream quotes cleared"));
+        this.opts.onLifecycle?.({
+          snapshot: this.activeSnapshot,
+          outcome: "preempted",
+          reason: "quotes_cleared",
+          preemptedBySeq: snapshot.seq,
+        });
       }
+      this.opts.onLifecycle?.({
+        snapshot,
+        outcome: "withdrawn",
+        reason: "empty_active_venues_or_slots",
+      });
       this.opts.victimRuntime.clearPropAmmOverlay?.(snapshot.streamName);
       return;
     }
@@ -991,7 +1833,14 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
     this.queuedAt.set(snapshot, now);
     if (this.inFlight) {
       if (this.pendingSnapshot !== null) {
+        const replaced = this.pendingSnapshot;
         this.coalescedReplaced++;
+        this.opts.onLifecycle?.({
+          snapshot: replaced,
+          outcome: "coalesced",
+          reason: "pending_slot_overwritten",
+          coalescedBySeq: snapshot.seq,
+        });
       }
       this.pendingSnapshot = snapshot;
       const active = this.activeSnapshot;
@@ -1017,8 +1866,19 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
           }
           // Abort stale evaluation FIRST so telemetry never delays or skips preemption.
           this.activeAbort.abort(new Error("state-stream frame superseded"));
+          this.opts.onLifecycle?.({
+            snapshot: active,
+            outcome: "preempted",
+            reason: blockAdvanced
+              ? "block_advanced"
+              : activeInvalidated
+                ? "quote_invalidated"
+                : "micro_burst_superseded",
+            preemptedBySeq: snapshot.seq,
+          });
           const streamName = "streamName" in active ? active.streamName : "public-atomic";
-          const traceId = this.opts.getOrCreateTraceId?.(streamName, active.seq);
+          const connEpoch = "connectionEpoch" in active ? active.connectionEpoch : undefined;
+          const traceId = this.opts.getOrCreateTraceId?.(streamName, active.seq, connEpoch);
           this.opts.flightRecorder?.recordStateStreamEvent({
             traceId,
             streamName,
@@ -1032,6 +1892,7 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
             elapsedUs: Math.max(0, Math.round((now - this.activeEvalStartedAtMs) * 1000)),
             receivedAtMs: active.receivedAtMs,
             payload: {
+              ...(connEpoch !== undefined ? { connectionEpoch: connEpoch } : {}),
               preemptedBySeq: snapshot.seq,
               blockAdvanced,
               activeInvalidated,
@@ -1042,7 +1903,16 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
       }
       return;
     }
-    void this.drain(snapshot);
+    this.startDrain(snapshot);
+  }
+
+  private startDrain(snapshot: T): void {
+    const task = this.drain(snapshot).finally(() => {
+      if (this.drainTask === task) {
+        this.drainTask = null;
+      }
+    });
+    this.drainTask = task;
   }
 
   /**
@@ -1059,6 +1929,12 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
     if (snap.targetBlock !== null && snap.targetBlock <= head.number) {
       this.deferredSnapshot = null;
       this.staleTargetDropped++;
+      this.opts.onLifecycle?.({
+        snapshot: snap,
+        outcome: "stale_target_block",
+        reason: "stale_deferred_target_block",
+        parentHead: head,
+      });
       return;
     }
     if (snap.targetBlock !== null && snap.targetBlock > head.number + 1) {
@@ -1073,9 +1949,16 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
     });
     if (nowMs >= deadlines.effectiveDeadlineMs) {
       this.expiredDeferredDropped++;
-      if (nowMs >= deadlines.slotDeadlineMs && deadlines.slotDeadlineMs < deadlines.quoteDeadlineMs) {
+      const isSlotDrop = nowMs >= deadlines.slotDeadlineMs && deadlines.slotDeadlineMs < deadlines.quoteDeadlineMs;
+      if (isSlotDrop) {
         this.slotDeadlineDropped++;
       }
+      this.opts.onLifecycle?.({
+        snapshot: snap,
+        outcome: "deadline_exceeded",
+        reason: isSlotDrop ? "deferred_slot_deadline_exceeded" : "deferred_quote_expired",
+        parentHead: head,
+      });
       return;
     }
     const sourceErr = this.opts.checkQuoteSourceValid?.(snap, undefined, nowMs) ?? null;
@@ -1084,22 +1967,87 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
       if (sourceErr === "quote_withdrawn" || sourceErr === "quote_superseded") {
         this.quoteWithdrawnDropped++;
       }
+      this.opts.onLifecycle?.({
+        snapshot: snap,
+        outcome: "withdrawn",
+        reason: sourceErr,
+        parentHead: head,
+      });
       return;
     }
     this.deferredWakeAt.set(snap, nowMs);
     this.deferredWakeups++;
     if (this.inFlight) {
+      if (this.pendingSnapshot !== null) {
+        this.opts.onLifecycle?.({
+          snapshot: this.pendingSnapshot,
+          outcome: "coalesced",
+          reason: "pending_overwritten_by_deferred_wakeup",
+          coalescedBySeq: snap.seq,
+        });
+      }
       this.pendingSnapshot = snap;
       return;
     }
-    void this.drain(snap);
+    this.startDrain(snap);
   }
 
   stop(): void {
     this.stopped = true;
+    const clearedPending = this.pendingSnapshot;
+    const clearedDeferred = this.deferredSnapshot;
     this.pendingSnapshot = null;
     this.deferredSnapshot = null;
+    if (clearedPending) {
+      this.opts.onLifecycle?.({
+        snapshot: clearedPending,
+        outcome: "aborted",
+        reason: "runner_stopped_pending",
+      });
+    }
+    if (clearedDeferred) {
+      this.opts.onLifecycle?.({
+        snapshot: clearedDeferred,
+        outcome: "aborted",
+        reason: "runner_stopped_deferred",
+      });
+    }
     this.activeAbort?.abort(new Error("state-stream trigger stopped"));
+  }
+
+  /**
+   * P0-08(B): Cleanly stops the runner, records explicit `"aborted"` lifecycle events for
+   * cleared pending/deferred snapshots, and waits boundedly for any in-flight evaluation to
+   * emit its terminal lifecycle record before the caller closes `LiveStateStreamFrameRecorder`.
+   */
+  async stopAndDrain(timeoutMs = 1_000): Promise<void> {
+    const inflightSnap = this.activeSnapshot;
+    this.stop();
+    const task = this.drainTask;
+    if (!task) return;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      task
+        .then(() => {
+          settled = true;
+        })
+        .catch(() => {
+          settled = true;
+        }),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, Math.max(10, Math.floor(timeoutMs)));
+        timer.unref?.();
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+    if (!settled && inflightSnap && this.activeSnapshot === inflightSnap) {
+      this.opts.onLifecycle?.({
+        snapshot: inflightSnap,
+        outcome: "aborted",
+        reason: "runner_stopped_inflight_timeout",
+      });
+    }
   }
 
   metrics(): Record<string, unknown> {
@@ -1142,6 +2090,11 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
         if (!head) {
           this.noHeadDropped++;
           this.deferredForCatchup++;
+          this.opts.onLifecycle?.({
+            snapshot: snap,
+            outcome: "no_parent_head",
+            reason: "canonical_head_not_ready",
+          });
           this.deferredSnapshot = snap;
           snap = this.pendingSnapshot;
           this.pendingSnapshot = null;
@@ -1150,6 +2103,12 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
         if (snap.targetBlock !== null && snap.targetBlock <= head.number) {
           this.staleTargetDropped++;
           this.blockMismatchDropped++;
+          this.opts.onLifecycle?.({
+            snapshot: snap,
+            outcome: "stale_target_block",
+            reason: "target_block_at_or_behind_head",
+            parentHead: head,
+          });
           snap = this.pendingSnapshot;
           this.pendingSnapshot = null;
           continue;
@@ -1160,6 +2119,15 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
         ) {
           this.blockMismatchDropped++;
           this.deferredForCatchup++;
+          this.opts.onLifecycle?.({
+            snapshot: snap,
+            outcome: "no_parent_head",
+            reason:
+              this.opts.victimRuntime.graph.currentSourceBlock !== head.number
+                ? "graph_not_caught_up_to_head"
+                : "future_target_block_deferred",
+            parentHead: head,
+          });
           this.deferredSnapshot = snap;
           snap = this.pendingSnapshot;
           this.pendingSnapshot = null;
@@ -1173,6 +2141,12 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
           this.opts.victimRuntime.graph.currentSourceGeneration ?? head.number,
         ].join("|");
         if (evalDedupKey === this.lastEvaluatedKey) {
+          this.opts.onLifecycle?.({
+            snapshot: snap,
+            outcome: "coalesced",
+            reason: "duplicate_eval_key",
+            parentHead: head,
+          });
           snap = this.pendingSnapshot;
           this.pendingSnapshot = null;
           continue;
@@ -1189,6 +2163,12 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
           if (resolved.skippedBlockMismatch) {
             this.blockMismatchDropped++;
             this.deferredForCatchup++;
+            this.opts.onLifecycle?.({
+              snapshot: snap,
+              outcome: "no_parent_head",
+              reason: "resolve_edges_block_mismatch",
+              parentHead: head,
+            });
             this.deferredSnapshot = snap;
             snap = this.pendingSnapshot;
             this.pendingSnapshot = null;
@@ -1199,6 +2179,12 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
               "no_impacted_pools",
               (this.outcomeCounts.get("no_impacted_pools") ?? 0) + 1,
             );
+            this.opts.onLifecycle?.({
+              snapshot: snap,
+              outcome: "unselected",
+              reason: "no_impacted_pools",
+              parentHead: head,
+            });
             this.opts.flightRecorder?.recordStateStreamEvent({
               streamName: snap.streamName,
               seq: snap.seq,
@@ -1237,7 +2223,8 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
         const effectiveHardDeadlineMs = Math.min(deadlines.effectiveDeadlineMs, evalHardDeadlineMs);
         if (drainStartMs >= effectiveHardDeadlineMs) {
           this.preEvalExpiredDropped++;
-          if (drainStartMs >= evalHardDeadlineMs && evalHardDeadlineMs < deadlines.effectiveDeadlineMs) {
+          const isBudgetDrop = drainStartMs >= evalHardDeadlineMs && evalHardDeadlineMs < deadlines.effectiveDeadlineMs;
+          if (isBudgetDrop) {
             this.budgetExpiredPreEvalDropped++;
           }
           const isSlotDrop =
@@ -1245,6 +2232,16 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
           if (isSlotDrop) {
             this.slotDeadlineDropped++;
           }
+          this.opts.onLifecycle?.({
+            snapshot: currentSnap,
+            outcome: "deadline_exceeded",
+            reason: isSlotDrop
+              ? "slot_deadline_exceeded_pre_eval"
+              : isBudgetDrop
+                ? "eval_budget_exceeded_pre_eval"
+                : "quote_expired_pre_eval",
+            parentHead: head,
+          });
           const streamName = "streamName" in currentSnap ? currentSnap.streamName : "public-atomic";
           this.opts.flightRecorder?.recordDroppedStage({
             targetBlock: currentSnap.targetBlock ?? head.number + 1,
@@ -1268,6 +2265,12 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
           if (preEvalSourceErr === "quote_withdrawn" || preEvalSourceErr === "quote_superseded") {
             this.quoteWithdrawnDropped++;
           }
+          this.opts.onLifecycle?.({
+            snapshot: currentSnap,
+            outcome: "withdrawn",
+            reason: preEvalSourceErr,
+            parentHead: head,
+          });
           const streamName = "streamName" in currentSnap ? currentSnap.streamName : "public-atomic";
           this.opts.flightRecorder?.recordDroppedStage({
             targetBlock: currentSnap.targetBlock ?? head.number + 1,
@@ -1293,6 +2296,13 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
               (!this.opts.requireTrustedMetadataForWave || currentSnap.hasTrustedMetadata)))) {
           this.deferredSnapshot = null;
           this.coalescedReplaced++;
+          this.opts.onLifecycle?.({
+            snapshot: deferred,
+            outcome: "coalesced",
+            reason: "deferred_superseded_by_newer_frame",
+            coalescedBySeq: currentSnap.seq,
+            parentHead: head,
+          });
         }
 
         const remainingUntilDeadlineMs = Number.isFinite(deadlines.effectiveDeadlineMs)
@@ -1319,6 +2329,7 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
           const expectedGraphGen = this.opts.victimRuntime.graph.currentSourceGeneration ?? head.number;
           const checkWaveStillValid = (wave: BackrunEvaluatedWave, owners?: ReadonlySet<string>): string | null => {
             if (this.stopped) return "runner_stopped";
+            if (evalCtrl.signal.aborted) return "frame_aborted";
             if (this.opts.requireTrustedMetadataForWave && !("publicQuotes" in currentSnap) && !currentSnap.hasTrustedMetadata) {
               return "untrusted_live_metadata";
             }
@@ -1328,6 +2339,10 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
             }
             if (nowWall >= deadlines.quoteDeadlineMs) {
               return "quote_expired";
+            }
+            // P0-01: Single hard frame deadline gate shared across enqueue, dequeueGuard, pre-sign, post-sign, and send!
+            if (nowWall >= effectiveHardDeadlineMs) {
+              return "frame_deadline_exceeded";
             }
             const liveHead = this.opts.victimRuntime.currentHead();
             if (
@@ -1346,7 +2361,6 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
           let firstWaveReadyAtMs: number | undefined;
           const onWaveReady = async (wave: BackrunEvaluatedWave): Promise<void> => {
             if (this.stopped) return;
-            this.activeWaveProduced = true;
             firstWaveReadyAtMs ??= this.clock();
             // Pin the measured owners. The overlay may be replaced or cleared before dequeue.
             const owners = "publicQuotes" in currentSnap ? undefined : this.opts.victimRuntime.resolvePropAmmVenueKeysForEdges?.(
@@ -1366,11 +2380,14 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
               this.opts.onWaveDropped?.(wave, currentSnap, err);
               return;
             }
+            this.activeWaveProduced = true;
             this.wavesDispatched++;
             await this.opts.onWave(wave, {
               snapshot: currentSnap,
               evalHead: head,
               checkStillValid,
+              signal: evalCtrl.signal,
+              frameDeadlineAtMs: effectiveHardDeadlineMs,
               ...(owners ? { pinnedVenueKeys: owners } : {}),
             });
           };
@@ -1407,9 +2424,13 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
           this.evalMs.push(report.timingsMs.total);
           if (this.evalMs.length > 1000) this.evalMs.shift();
           const streamNameForTrace = "streamName" in currentSnap ? currentSnap.streamName : "public-atomic";
-          const traceIdForReport = this.opts.getOrCreateTraceId?.(streamNameForTrace, currentSnap.seq);
+          const connEpochForTrace = "connectionEpoch" in currentSnap ? currentSnap.connectionEpoch : undefined;
+          const traceIdForReport = this.opts.getOrCreateTraceId?.(streamNameForTrace, currentSnap.seq, connEpochForTrace);
+          const abortReason = evalCtrl.signal.aborted
+            ? String(evalCtrl.signal.reason instanceof Error ? evalCtrl.signal.reason.message : (evalCtrl.signal.reason ?? "aborted"))
+            : undefined;
           const abortedByPreemption =
-            evalCtrl.signal.aborted && String(evalCtrl.signal.reason ?? "").includes("superseded");
+            evalCtrl.signal.aborted && String(abortReason ?? "").includes("superseded");
           this.opts.onReport?.(currentSnap, report, {
             receivedAtMs: currentSnap.receivedAtMs,
             queuedAtMs: this.queuedAt.get(currentSnap) ?? drainStartMs,
@@ -1419,8 +2440,15 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
             evalHead: head,
             evalOverlayEpoch: expectedGraphGen,
             abortedByPreemption,
+            ...(abortReason !== undefined ? { abortReason } : {}),
           });
         } catch (err) {
+          this.opts.onLifecycle?.({
+            snapshot: currentSnap,
+            outcome: "eval_error",
+            reason: err instanceof Error ? err.message : String(err),
+            parentHead: head,
+          });
           this.opts.onLog?.(
             `eval error seq=${currentSnap.seq}: ${err instanceof Error ? err.message : String(err)}`,
           );
@@ -1439,6 +2467,15 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
 
         snap = this.pendingSnapshot;
         this.pendingSnapshot = null;
+      }
+      // P0-08(B): If stop() occurred after pulling `pendingSnapshot` into `snap` and before loop entry,
+      // emit explicit `"aborted"` lifecycle so that snapshot is never left without a terminal record!
+      if (snap && this.stopped) {
+        this.opts.onLifecycle?.({
+          snapshot: snap,
+          outcome: "aborted",
+          reason: "runner_stopped_pending",
+        });
       }
     } finally {
       this.inFlight = false;
@@ -1512,6 +2549,54 @@ export function createStateStreamFlightRecorderPricedAddressTracker(opts: {
     });
     return delta;
   };
+}
+
+export function formatStateStreamReportLogLine(
+  snap: Pick<BuilderStateStreamSnapshot, "streamName" | "seq" | "activeVenueCount" | "slotCount">,
+  report: StateStreamSnapshotEvaluationReport,
+  times: BackrunLatencyTimes,
+): string {
+  const d = report.diagnostics;
+  const t = report.timingsMs;
+  const tRec = t as unknown as Record<string, unknown>;
+  const closureWaitMs =
+    report.enumBreakdown?.closureWaitMs ??
+    (typeof tRec.enumerateClosureWaitMs === "number" && Number.isFinite(tRec.enumerateClosureWaitMs)
+      ? tRec.enumerateClosureWaitMs
+      : undefined);
+  const closureFb =
+    report.enumBreakdown?.closureFallbackNonBlocking === true ||
+    tRec.enumerateClosureFallbackNonBlocking === true;
+  const funnel = report.r2WitnessFunnel;
+  const r2Funnel = report.round2Funnel ?? d?.round2Funnel;
+  const r2CacheHit = funnel?.cacheHits ?? r2Funnel?.cached;
+  const r2WitHit = funnel?.witnessHits;
+  const r2Dirty = funnel?.dirtyProbes ?? r2Funnel?.simulated;
+  const r2Cap = funnel?.cappedEdges ?? r2Funnel?.capped;
+  const r2Unwit = funnel?.unwitnessedEdges;
+
+  return (
+    `stream=${snap.streamName} seq=${snap.seq} target=${report.targetBlock} outcome=${report.outcome} ` +
+    `venues=${snap.activeVenueCount} slots=${snap.slotCount} ` +
+    `probed=${report.probedEdgesCount ?? 0} cycles=${report.overlayCandidatesCount ?? 0} ` +
+    `total=${t.total.toFixed(1)}ms` +
+    (t.round2 !== undefined ? ` r2=${t.round2.toFixed(1)}ms` : "") +
+    (r2CacheHit !== undefined ? ` r2CacheHit=${r2CacheHit}` : "") +
+    (r2WitHit !== undefined ? ` r2WitHit=${r2WitHit}` : "") +
+    (r2Dirty !== undefined ? ` r2Dirty=${r2Dirty}` : "") +
+    (r2Cap !== undefined ? ` r2Cap=${r2Cap}` : "") +
+    (r2Unwit !== undefined && r2Unwit > 0 ? ` r2Unwit=${r2Unwit}` : "") +
+    (t.enumerate !== undefined
+      ? ` enum=${t.enumerate.toFixed(1)}ms(seed=${(t.enumerateSeed ?? 0).toFixed(1)},rust=${(t.enumerateRust ?? 0).toFixed(1)})`
+      : "") +
+    (closureWaitMs !== undefined ? ` closureWait=${closureWaitMs.toFixed(1)}ms` : "") +
+    (closureFb ? " closureFb=1" : "") +
+    (t.round3a !== undefined ? ` r3a=${t.round3a.toFixed(1)}ms` : "") +
+    (t.round3b !== undefined ? ` r3b=${t.round3b.toFixed(1)}ms` : "") +
+    (d && d.bestGrossWeth > 0n ? ` bestGross=${d.bestGrossWeth} gas=${d.bestGasUsed}` : "") +
+    (d?.loweredMode ? ` lowered=${d.loweredMode} savedGas=${d.loweredSavedGas ?? 0n}` : "") +
+    backrunLatencyFields(report, times)
+  );
 }
 
 export async function startBuilderStateStreamTrigger(input: {
@@ -1691,25 +2776,35 @@ export async function startBuilderStateStreamTrigger(input: {
   }
 
   const activeRuntime = victimRuntime;
+  const runId = env.SEARCHER_LIVE_SESSION_ID?.trim() || undefined;
   const effectiveRecordFrames = input.recordFrames ?? settings.recordFrames;
   const effectiveFramesLogPath = effectiveRecordFrames
     ? input.framesLogPath !== undefined
       ? input.framesLogPath
       : settings.framesLogPath
     : null;
+  const useLegacyFrameCap =
+    env.SEARCHER_STATE_STREAM_FRAMES_SEGMENT_BYTES === undefined &&
+    env.SEARCHER_STATE_STREAM_FRAMES_MAX_BYTES !== undefined &&
+    settings.framesMaxBytes < DEFAULT_STATE_STREAM_FRAMES_MAX_BYTES;
   const frameRecorder = effectiveFramesLogPath
     ? new LiveStateStreamFrameRecorder({
         filePath: effectiveFramesLogPath,
+        ...(runId ? { runId } : {}),
         maxFramesPerBlock: settings.framesMaxPerBlock,
-        maxTotalBytes: settings.framesMaxBytes,
+        ...(useLegacyFrameCap
+          ? { maxTotalBytes: settings.framesMaxBytes }
+          : { maxSegmentBytes: settings.framesMaxBytes, rotateSegments: true }),
         maxSubmittedBytes: settings.submittedFramesMaxBytes,
-        onError: (err) => log(`frame recorder error: ${err.message}`),
+        onWarning: (msg) => console.warn(`[searcher/state-stream] frame recorder warning: ${safe(msg)}`),
+        onError: (err) => console.error(`[searcher/state-stream] frame recorder error: ${safe(err.message)}`),
       })
     : null;
   const traceIdByStreamSeq = new Map<string, number>();
-  const getOrCreateStreamTraceId = (streamName: string, seq: number): number => {
+  const getOrCreateStreamTraceId = (streamName: string, seq: number, connectionEpoch?: number): number => {
     if (!input.flightRecorder) return 0;
-    const key = `${streamName}:${seq}`;
+    const effEpoch = connectionEpoch ?? -1;
+    const key = `${streamName}:${effEpoch}:${seq}`;
     const existing = traceIdByStreamSeq.get(key);
     if (existing !== undefined) return existing;
     const allocated = input.flightRecorder.allocateTraceId();
@@ -1767,8 +2862,15 @@ export async function startBuilderStateStreamTrigger(input: {
       onWaveDisposition: (ev: StateStreamWaveDispositionEvent) => {
         const sName = ev.streamName ?? streamCfg.streamName;
         const sSeq = ev.snapshotSeq ?? 0;
+        // P0-09: Use exact `ev.connectionEpoch` propagated from the enqueued request — NEVER
+        // look up an overwritten `stream:seq` map or guess epoch 1!
+        const hasExactEpoch =
+          typeof ev.connectionEpoch === "number" &&
+          Number.isSafeInteger(ev.connectionEpoch) &&
+          ev.connectionEpoch >= 0;
+        const connEpoch = hasExactEpoch ? ev.connectionEpoch! : undefined;
         input.flightRecorder?.recordStateStreamEvent({
-          traceId: getOrCreateStreamTraceId(sName, sSeq),
+          traceId: getOrCreateStreamTraceId(sName, sSeq, connEpoch),
           streamName: sName,
           seq: sSeq,
           targetBlock: ev.targetBlock,
@@ -1782,15 +2884,56 @@ export async function startBuilderStateStreamTrigger(input: {
           terminal: true,
           receivedAtMs: Date.now(),
           payload: {
+            ...(runId ? { runId } : {}),
+            connectionEpoch: connEpoch ?? null,
+            ...(!hasExactEpoch ? { correlationUnknown: true } : {}),
             signalId: ev.signalId,
+            ...(ev.submissionId ? { submissionId: ev.submissionId } : {}),
             revision: ev.revision ?? null,
             disposition: ev.disposition,
             reason: ev.reason ?? null,
+            ...(ev.acceptedBuilders !== undefined ? { acceptedBuilders: ev.acceptedBuilders } : {}),
+            ...(ev.totalBuilders !== undefined ? { totalBuilders: ev.totalBuilders } : {}),
           },
         });
+        if (hasExactEpoch) {
+          frameRecorder?.recordFrameLifecycle({
+            streamName: sName,
+            connectionEpoch: connEpoch!,
+            seq: sSeq,
+            targetBlock: ev.targetBlock,
+            lifecycleOutcome:
+              ev.disposition === "submitted_ack" || ev.disposition === "dry_run_logged"
+                ? "submitted"
+                : "builder_response",
+            ...(ev.submissionId ? { submissionId: ev.submissionId } : {}),
+            signalId: ev.signalId,
+            wave: ev.wave,
+            revision: ev.revision ?? null,
+            disposition: ev.disposition,
+            ...(ev.reason ? { reason: ev.reason } : {}),
+            builderResponse: {
+              disposition: ev.disposition,
+              replacementUuid: ev.replacementUuid,
+              ...(ev.acceptedBuilders !== undefined ? { acceptedBuilders: ev.acceptedBuilders } : {}),
+              ...(ev.totalBuilders !== undefined ? { totalBuilders: ev.totalBuilders } : {}),
+              ...(ev.reason ? { reason: ev.reason } : {}),
+            },
+          });
+        } else {
+          frameRecorder?.recordCorrelationGap({
+            streamName: sName,
+            seq: sSeq,
+            targetBlock: ev.targetBlock,
+            reason: "builder_disposition_missing_connection_epoch",
+            signalId: ev.signalId,
+            disposition: ev.disposition,
+          });
+        }
         if (ev.disposition !== "submitted_ack" && ev.disposition !== "dry_run_logged") {
           log(
             `wave_disposition stream=${ev.streamName ?? streamCfg.streamName} seq=${ev.snapshotSeq ?? "na"} ` +
+              `epoch=${connEpoch ?? "unknown"} ` +
               `target=${ev.targetBlock} signal=${ev.signalId.slice(0, 10)} rev=${ev.revision ?? "na"} ` +
               `disposition=${ev.disposition}` +
               (ev.reason ? ` reason=${ev.reason}` : ""),
@@ -1834,9 +2977,25 @@ export async function startBuilderStateStreamTrigger(input: {
       requireTrustedMetadataForWave: !effectiveDryRun,
       checkQuoteSourceValid: (snap, _edgeIds, nowWall, owners) =>
         streamSource.checkSnapshotQuotesStillActive(snap, owners, nowWall),
+      onLifecycle: (ev) => {
+        frameRecorder?.recordFrameLifecycle({
+          streamName: ev.snapshot.streamName,
+          connectionEpoch: ev.snapshot.connectionEpoch,
+          seq: ev.snapshot.seq,
+          targetBlock: ev.snapshot.targetBlock,
+          ...(ev.parentHead
+            ? { parentBlock: ev.parentHead.number, parentBlockHash: ev.parentHead.hash }
+            : {}),
+          lifecycleOutcome: ev.outcome,
+          receivedAtMs: ev.snapshot.receivedAtMs,
+          ...(ev.reason ? { reason: ev.reason } : {}),
+          ...(ev.preemptedBySeq !== undefined ? { preemptedBySeq: ev.preemptedBySeq } : {}),
+          ...(ev.coalescedBySeq !== undefined ? { coalescedBySeq: ev.coalescedBySeq } : {}),
+        });
+      },
       onWaveDropped: (wave, snap, reason) => {
         input.flightRecorder?.recordStateStreamEvent({
-          traceId: getOrCreateStreamTraceId(snap.streamName, snap.seq),
+          traceId: getOrCreateStreamTraceId(snap.streamName, snap.seq, snap.connectionEpoch),
           streamName: snap.streamName,
           seq: snap.seq,
           targetBlock: wave.targetBlock,
@@ -1845,6 +3004,8 @@ export async function startBuilderStateStreamTrigger(input: {
           terminal: true,
           receivedAtMs: snap.receivedAtMs,
           payload: {
+            ...(runId ? { runId } : {}),
+            connectionEpoch: snap.connectionEpoch,
             reason,
             winningWave: {
               wave: wave.wave,
@@ -1855,12 +3016,77 @@ export async function startBuilderStateStreamTrigger(input: {
             },
           },
         });
+        frameRecorder?.recordFrameLifecycle({
+          streamName: snap.streamName,
+          connectionEpoch: snap.connectionEpoch,
+          seq: snap.seq,
+          targetBlock: wave.targetBlock,
+          ...(wave.originHeadNumber !== undefined ? { parentBlock: wave.originHeadNumber } : {}),
+          ...(wave.parentBlockHash !== undefined ? { parentBlockHash: wave.parentBlockHash } : {}),
+          lifecycleOutcome:
+            reason === "frame_aborted"
+              ? "aborted"
+              : reason === "frame_deadline_exceeded" || reason === "slot_deadline_exceeded" || reason === "quote_expired"
+                ? "deadline_exceeded"
+                : reason === "quote_withdrawn" || reason === "quote_superseded"
+                  ? "withdrawn"
+                  : "unsubmitted",
+          reason,
+          receivedAtMs: snap.receivedAtMs,
+          wave: wave.wave,
+          winningWave: {
+            wave: wave.wave,
+            replacementUuid: wave.replacementUuid,
+            amountInWeth: wave.amountInWeth.toString(),
+            grossProfitWei: wave.expectedGrossProfitWeth.toString(),
+            coinbaseBidWei: wave.coinbaseBidWei.toString(),
+            expectedNetProfitWei: wave.expectedNetProfitWei.toString(),
+            gasUsed: wave.gasUsed.toString(),
+            edgeIds: wave.edgeIds,
+          },
+        });
         log(
           `wave_disposition stream=${snap.streamName} seq=${snap.seq} target=${wave.targetBlock} ` +
             `signal=${wave.victimTxHash.slice(0, 10)} rev=pre_enqueue disposition=dropped_pre_enqueue reason=${reason}`,
         );
       },
       onWave: async (wave, ctx) => {
+        // Wave 5B Item 1 (`迟到结果不发送`): final abort & deadline re-check immediately before builder dispatch.
+        if (ctx.signal?.aborted || (ctx.frameDeadlineAtMs !== undefined && Date.now() >= ctx.frameDeadlineAtMs)) {
+          const lateReason = ctx.signal?.aborted ? "frame_aborted" : "frame_deadline_exceeded";
+          input.flightRecorder?.recordStateStreamEvent({
+            traceId: getOrCreateStreamTraceId(ctx.snapshot.streamName, ctx.snapshot.seq, ctx.snapshot.connectionEpoch),
+            streamName: ctx.snapshot.streamName,
+            seq: ctx.snapshot.seq,
+            targetBlock: wave.targetBlock,
+            stageId: STAGE_ID.S9_SIGN_WIRE,
+            stallCode: STALL_CODE.DROP_WAVE_PRE_ENQUEUE,
+            terminal: true,
+            receivedAtMs: ctx.snapshot.receivedAtMs,
+            payload: {
+              ...(runId ? { runId } : {}),
+              connectionEpoch: ctx.snapshot.connectionEpoch,
+              reason: lateReason,
+            },
+          });
+          frameRecorder?.recordFrameLifecycle({
+            streamName: ctx.snapshot.streamName,
+            connectionEpoch: ctx.snapshot.connectionEpoch,
+            seq: ctx.snapshot.seq,
+            targetBlock: wave.targetBlock,
+            parentBlock: ctx.evalHead.number,
+            parentBlockHash: ctx.evalHead.hash,
+            lifecycleOutcome: lateReason === "frame_aborted" ? "aborted" : "deadline_exceeded",
+            reason: lateReason,
+            receivedAtMs: ctx.snapshot.receivedAtMs,
+            wave: wave.wave,
+          });
+          log(
+            `wave_disposition stream=${ctx.snapshot.streamName} seq=${ctx.snapshot.seq} target=${wave.targetBlock} ` +
+              `signal=${wave.victimTxHash.slice(0, 10)} rev=pre_enqueue disposition=dropped_pre_enqueue reason=${lateReason}`,
+          );
+          return;
+        }
         const currentVenueDigests = ctx.snapshot.venueInputDigests;
         let pinnedVenueDigests: Record<string, string> | undefined;
         if (ctx.pinnedVenueKeys && ctx.pinnedVenueKeys.size > 0 && currentVenueDigests) {
@@ -1895,6 +3121,7 @@ export async function startBuilderStateStreamTrigger(input: {
                     number: originNum,
                     hash: originHash,
                   };
+            // Strictly non-blocking in-memory enqueue — submission path NEVER awaits disk I/O!
             frameRecorder.recordSubmittedSnapshot({
               streamName: streamCfg.streamName,
               snap: ctx.snapshot,
@@ -1906,8 +3133,84 @@ export async function startBuilderStateStreamTrigger(input: {
         }
       },
       onReport: (snap, report, times) => {
+        const ssReport = report as StateStreamSnapshotEvaluationReport;
         const d = report.diagnostics;
         const t = report.timingsMs;
+        const tRec = t as unknown as Record<string, unknown>;
+        const dRec = d as unknown as Record<string, unknown> | undefined;
+        const reportRec = report as unknown as Record<string, unknown>;
+        const readFiniteNum = (a: unknown, b: unknown): number | undefined =>
+          typeof a === "number" && Number.isFinite(a)
+            ? a
+            : typeof b === "number" && Number.isFinite(b)
+              ? b
+              : undefined;
+        const closureWaitMs =
+          ssReport.enumBreakdown?.closureWaitMs ??
+          readFiniteNum(tRec.enumerateClosureWaitMs, undefined);
+        const closureFb =
+          ssReport.enumBreakdown?.closureFallbackNonBlocking === true ||
+          tRec.enumerateClosureFallbackNonBlocking === true;
+        const r3aRustMs = readFiniteNum(tRec.round3aLocalExecMs, dRec?.round3aLocalExecMs);
+        const r3aTrials = readFiniteNum(tRec.round3aTrialsRun, dRec?.round3aTrialsRun);
+        const r3aL2 = readFiniteNum(tRec.round3aL2Reads, dRec?.round3aL2Reads);
+        const recordingFacts = serializeBackrunRecordingFacts(reportRec.recordingFacts, dRec);
+        const head = times.evalHead ?? activeRuntime.currentHead();
+        const anchorHeadNum = report.winningWave?.originHeadNumber ?? head?.number ?? report.targetBlock - 1;
+        const anchorHeadHash = report.winningWave?.parentBlockHash ?? head?.hash ?? null;
+
+        if (frameRecorder) {
+          const stoppedAbort = typeof times.abortReason === "string" && times.abortReason.includes("stopped");
+          const lifecycleOutcome: StateStreamFrameLifecycleOutcome =
+            times.abortedByPreemption === true
+              ? "preempted"
+              : stoppedAbort
+                ? "aborted"
+                : report.outcome === "deadline_or_aborted"
+                  ? "deadline_exceeded"
+                  : report.outcome === "rpc_error"
+                    ? "eval_error"
+                    : report.winningWave
+                      ? "unsubmitted"
+                      : (report.overlayCandidatesCount ?? 0) === 0
+                        ? "unselected"
+                        : "unsubmitted";
+          frameRecorder.recordFrameLifecycle({
+            streamName: snap.streamName,
+            connectionEpoch: snap.connectionEpoch,
+            seq: snap.seq,
+            targetBlock: report.targetBlock,
+            parentBlock: anchorHeadNum,
+            parentBlockHash: anchorHeadHash,
+            lifecycleOutcome,
+            ...(stoppedAbort ? { reason: "runner_stopped_inflight" } : {}),
+            evalOutcome: report.outcome,
+            receivedAtMs: times.receivedAtMs,
+            evalMs: t.total,
+            ...(ssReport.r2WitnessFunnel
+              ? { r2WitnessFunnel: ssReport.r2WitnessFunnel as unknown as Record<string, unknown> }
+              : {}),
+            ...(ssReport.enumBreakdown
+              ? { enumBreakdown: ssReport.enumBreakdown as unknown as Record<string, unknown> }
+              : {}),
+            ...(report.winningWave
+              ? {
+                  winningWave: {
+                    wave: report.winningWave.wave,
+                    replacementUuid: report.winningWave.replacementUuid,
+                    amountInWeth: report.winningWave.amountInWeth.toString(),
+                    grossProfitWei: report.winningWave.expectedGrossProfitWeth.toString(),
+                    coinbaseBidWei: report.winningWave.coinbaseBidWei.toString(),
+                    expectedNetProfitWei: report.winningWave.expectedNetProfitWei.toString(),
+                    gasUsed: report.winningWave.gasUsed.toString(),
+                    edgeIds: report.winningWave.edgeIds,
+                  },
+                }
+              : {}),
+            ...(recordingFacts ? { recordingFacts } : {}),
+          });
+        }
+
         if (input.flightRecorder) {
           const { stageId, stallCode } = classifyEvaluationOutcome(report.outcome, {
             abortedByPreemption: times.abortedByPreemption === true,
@@ -1916,7 +3219,7 @@ export async function startBuilderStateStreamTrigger(input: {
           });
           if (isZeroPayloadStageDrop(stageId, stallCode)) {
             input.flightRecorder.recordDroppedStage({
-              traceId: times.traceId ?? getOrCreateStreamTraceId(snap.streamName, snap.seq),
+              traceId: times.traceId ?? getOrCreateStreamTraceId(snap.streamName, snap.seq, snap.connectionEpoch),
               targetBlock: report.targetBlock,
               stageId,
               source: snap.streamName,
@@ -1924,14 +3227,14 @@ export async function startBuilderStateStreamTrigger(input: {
               terminal: true,
               elapsedUs: Math.round(t.total * 1000),
               timestampNs: BigInt(Math.max(0, Math.trunc(times.receivedAtMs))) * 1_000_000n,
-              victimKey: `${snap.streamName}:${snap.seq}`,
+              victimKey: `${snap.streamName}:${snap.connectionEpoch}:${snap.seq}`,
             });
           } else {
-            const head = times.evalHead ?? activeRuntime.currentHead();
-            const anchorHeadNum = report.winningWave?.originHeadNumber ?? head?.number ?? report.targetBlock - 1;
-            const anchorHeadHash = report.winningWave?.parentBlockHash ?? head?.hash ?? null;
+            // Keep VictimFlightRecorder Rust event compact (< 4 KiB, well under 256 KiB cap) and
+            // correlated by (runId, streamName, connectionEpoch, seq) — large raw snapshots and full
+            // per-cycle recordingFacts live in rotated `state-stream-frames*.jsonl` files!
             input.flightRecorder.recordStateStreamEvent({
-              traceId: times.traceId ?? getOrCreateStreamTraceId(snap.streamName, snap.seq),
+              traceId: times.traceId ?? getOrCreateStreamTraceId(snap.streamName, snap.seq, snap.connectionEpoch),
               streamName: snap.streamName,
               seq: snap.seq,
               targetBlock: report.targetBlock,
@@ -1941,11 +3244,15 @@ export async function startBuilderStateStreamTrigger(input: {
               elapsedUs: Math.round(t.total * 1000),
               receivedAtMs: times.receivedAtMs,
               payload: {
+                ...(runId ? { runId } : {}),
+                connectionEpoch: snap.connectionEpoch,
                 outcome: report.outcome,
                 venues: snap.activeVenueCount,
                 slots: snap.slotCount,
                 probedEdgesCount: report.probedEdgesCount ?? 0,
                 overlayCandidatesCount: report.overlayCandidatesCount ?? 0,
+                ...(ssReport.r2WitnessFunnel ? { r2WitnessFunnel: ssReport.r2WitnessFunnel } : {}),
+                ...(recordingFacts?.compilation ? { compilation: recordingFacts.compilation } : {}),
                 timingsMs: {
                   queue: Math.max(0, times.evalStartedAtMs - times.queuedAtMs),
                   total: Number(t.total.toFixed(3)),
@@ -1953,7 +3260,12 @@ export async function startBuilderStateStreamTrigger(input: {
                   ...(t.round2LocalExecMs !== undefined ? { r2LocMs: Number(t.round2LocalExecMs.toFixed(3)) } : {}),
                   ...(t.round2RpcCriticalPathMs !== undefined ? { r2RpcCrit: Number(t.round2RpcCriticalPathMs.toFixed(3)) } : {}),
                   ...(t.enumerate !== undefined ? { enum: Number(t.enumerate.toFixed(3)) } : {}),
+                  ...(closureWaitMs !== undefined ? { closureWait: Number(closureWaitMs.toFixed(3)) } : {}),
+                  ...(closureFb ? { closureFb: 1 } : {}),
                   ...(t.round3a !== undefined ? { r3a: Number(t.round3a.toFixed(3)) } : {}),
+                  ...(r3aRustMs !== undefined ? { r3aRustMs: Number(r3aRustMs.toFixed(3)) } : {}),
+                  ...(r3aTrials !== undefined ? { r3aTrials } : {}),
+                  ...(r3aL2 !== undefined ? { r3aL2 } : {}),
                   ...(t.round3aRpcCriticalPathMs !== undefined ? { r3aRpcCrit: Number(t.round3aRpcCriticalPathMs.toFixed(3)) } : {}),
                   ...(t.round3aFallbackCount !== undefined ? { r3aFb: t.round3aFallbackCount } : {}),
                   ...(t.round3b !== undefined ? { r3b: Number(t.round3b.toFixed(3)) } : {}),
@@ -1978,10 +3290,12 @@ export async function startBuilderStateStreamTrigger(input: {
                     }
                   : null,
                 anchors: {
+                  ...(runId ? { runId } : {}),
                   parentBlockNumber: anchorHeadNum,
                   parentBlockHash: anchorHeadHash,
                   overlayEpochId: times.evalOverlayEpoch ?? head?.number ?? null,
                   stateStreamRef: {
+                    ...(runId ? { runId } : {}),
                     streamName: snap.streamName,
                     seq: snap.seq,
                     connectionEpoch: snap.connectionEpoch,
@@ -1995,21 +3309,7 @@ export async function startBuilderStateStreamTrigger(input: {
           }
         }
         if (report.winningWave || (report.overlayCandidatesCount ?? 0) > 0) {
-          log(
-            `stream=${snap.streamName} seq=${snap.seq} target=${report.targetBlock} outcome=${report.outcome} ` +
-              `venues=${snap.activeVenueCount} slots=${snap.slotCount} ` +
-              `probed=${report.probedEdgesCount ?? 0} cycles=${report.overlayCandidatesCount ?? 0} ` +
-              `total=${t.total.toFixed(1)}ms` +
-              (t.round2 !== undefined ? ` r2=${t.round2.toFixed(1)}ms` : "") +
-              (t.enumerate !== undefined
-                ? ` enum=${t.enumerate.toFixed(1)}ms(seed=${(t.enumerateSeed ?? 0).toFixed(1)},rust=${(t.enumerateRust ?? 0).toFixed(1)})`
-                : "") +
-              (t.round3a !== undefined ? ` r3a=${t.round3a.toFixed(1)}ms` : "") +
-              (t.round3b !== undefined ? ` r3b=${t.round3b.toFixed(1)}ms` : "") +
-              (d && d.bestGrossWeth > 0n ? ` bestGross=${d.bestGrossWeth} gas=${d.bestGasUsed}` : "") +
-              (d?.loweredMode ? ` lowered=${d.loweredMode} savedGas=${d.loweredSavedGas ?? 0n}` : "") +
-              backrunLatencyFields(report, times),
-          );
+          log(formatStateStreamReportLogLine(snap, ssReport, times));
         }
       },
       onLog: (msg) => log(`[${streamCfg.streamName}] ${msg}`),
@@ -2166,8 +3466,24 @@ export async function startBuilderStateStreamTrigger(input: {
 
   let listenersActivated = false;
   const primary = pipelines[0]!;
+  const readStreamCacheStats = (streamName: string) => {
+    const cache = victimRuntime?.getPropAmmCacheForStream?.(streamName);
+    if (!cache) return null;
+    if (typeof cache.stats === "function") return cache.stats();
+    return {
+      witnessCacheHits: cache.witnessCacheHits ?? 0,
+      cacheHits: cache.cacheHits ?? 0,
+      dirtyProbes: cache.cacheDirtyProbes ?? 0,
+      invalidations: cache.cacheInvalidations ?? 0,
+      unwitnessedFallbacks: cache.unwitnessedFallbacks ?? 0,
+      keepaliveRenewals: cache.keepaliveRenewals ?? 0,
+    };
+  };
   const metrics = (): Record<string, unknown> => {
     const ssFlags = getStateStreamConnectionFlags();
+    const propAmmQuoteCacheStats = Object.fromEntries(
+      pipelines.map((p) => [p.config.streamName, readStreamCacheStats(p.config.streamName)]),
+    );
     return {
       mode: "builder-state-stream",
       phase: listenersActivated ? "active" : "starting-listeners",
@@ -2182,6 +3498,7 @@ export async function startBuilderStateStreamTrigger(input: {
       stateStreamOtherConnected: ssFlags.otherConnected,
       stream: primary.streamSource.metrics(),
       runner: primary.runner.metrics(),
+      propAmmQuoteCacheStats,
       streams: Object.fromEntries(
         pipelines.map((p) => [
           p.config.streamName,
@@ -2190,6 +3507,7 @@ export async function startBuilderStateStreamTrigger(input: {
             httpTimeoutMs: p.config.httpTimeoutMs,
             stream: p.streamSource.metrics(),
             runner: p.runner.metrics(),
+            propAmmQuoteCacheStats: propAmmQuoteCacheStats[p.config.streamName] ?? null,
             builderDryRunLogged: p.builderExecutor.dryRunLoggedCount,
             builderLiveSubmitted: p.builderExecutor.submittedCount,
             builderRejected: p.builderExecutor.rejectedCount,
@@ -2237,10 +3555,14 @@ export async function startBuilderStateStreamTrigger(input: {
     unsubscribeOrderflowHead?.();
     clearInterval(headTimer);
     clearInterval(statsTimer);
+    // P0-08(B): Unsubscribe snapshot ingress FIRST, then drain runners (writing terminal
+    // lifecycle records for pending, deferred, and in-flight frames) BEFORE closing frameRecorder!
     for (const p of pipelines) {
       p.unsubscribeKeepalive();
       p.unsubscribeStream();
-      p.runner.stop();
+    }
+    await Promise.allSettled(pipelines.map((p) => p.runner.stopAndDrain(1_200)));
+    for (const p of pipelines) {
       p.builderExecutor.close();
     }
     await Promise.allSettled(pipelines.map((p) => p.builderExecutor.flushDeliveries()));

@@ -1622,6 +1622,10 @@ export interface StateStreamBatchReplayAggregate {
   readonly sourceRunId: string | null;
   readonly sourcePath: string | null;
   readonly truncated: boolean;
+  readonly hasIncompleteData: boolean;
+  readonly completenessStatus: "complete" | "incomplete_unknown";
+  readonly recordingGapCount: number;
+  readonly missingLifecycleFrameCount: number;
   readonly bundlesRecorded: number;
   readonly bundlesSelected: number;
   readonly bundlesExecuted: number;
@@ -1831,12 +1835,27 @@ export function summarizeStateStreamBatchReplays(input: {
     if (n > bestNetWei) bestNetWei = n;
   }
 
+  const hasIncompleteData = Boolean(
+    input.loaded?.truncated ||
+      input.loaded?.hasIncompleteData ||
+      input.loaded?.completenessStatus === "incomplete_unknown",
+  );
+  const completenessStatus: "complete" | "incomplete_unknown" = hasIncompleteData
+    ? "incomplete_unknown"
+    : "complete";
+  const recordingGapCount = input.loaded?.recordingGaps?.length ?? 0;
+  const missingLifecycleFrameCount = input.loaded?.missingLifecycleKeys?.length ?? 0;
+
   return Object.freeze({
     enabled: input.enabled,
     framesAvailable: Boolean(input.loaded?.available),
     sourceRunId: input.loaded?.sourceRunId ?? null,
     sourcePath: input.loaded?.sourcePath ?? null,
     truncated: Boolean(input.loaded?.truncated),
+    hasIncompleteData,
+    completenessStatus,
+    recordingGapCount,
+    missingLifecycleFrameCount,
     bundlesRecorded: input.loaded?.bundles.length ?? 0,
     bundlesSelected: input.selectedCount,
     bundlesExecuted: input.results.length,
@@ -2422,7 +2441,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       findRecordedStateStreamBundlesForBlocks,
       loadLiveRunOrderflowIndex,
       loadLiveRunVictimGroups,
-      readStateStreamReplayBundlesForRun,
+      readStateStreamReplayBundlesForRunAsync,
       readStateStreamReplayBundlesFromFile,
       readStateStreamShadowCluesForRun,
       stageLiveRunReadyInput,
@@ -3598,7 +3617,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
                   fromBlock: liveFromBlock,
                   toBlock: liveToBlock,
                 })
-              : readStateStreamReplayBundlesForRun(liveRunLoaded.runInfo, {
+              : await readStateStreamReplayBundlesForRunAsync(liveRunLoaded.runInfo, {
                   fromBlock: liveFromBlock,
                   toBlock: liveToBlock,
                 });
@@ -4372,6 +4391,15 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
                 stateStreamShadowSummary: summarizeStateStreamShadowClues(liveRunStateStreamShadowClues),
                 stateStreamFramesAvailable: Boolean(liveRunStateStreamFrames?.available),
                 stateStreamFramesRecordedBundles: liveRunStateStreamFrames?.bundles.length ?? 0,
+                stateStreamFramesHasIncompleteData: Boolean(
+                  liveRunStateStreamFrames?.hasIncompleteData || liveRunStateStreamFrames?.truncated,
+                ),
+                stateStreamFramesCompletenessStatus:
+                  liveRunStateStreamFrames?.hasIncompleteData || liveRunStateStreamFrames?.truncated
+                    ? "incomplete_unknown"
+                    : (liveRunStateStreamFrames?.completenessStatus ?? "complete"),
+                stateStreamFramesRecordingGapCount: liveRunStateStreamFrames?.recordingGaps?.length ?? 0,
+                stateStreamFramesMissingLifecycleCount: liveRunStateStreamFrames?.missingLifecycleKeys?.length ?? 0,
               },
               victimMode: liveRunLoaded.victimMode,
             }
@@ -4512,7 +4540,12 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
           "",
           "## State-Stream Frame Replay (280ms Live-Faithful)",
           "",
-          `- **Frames Available**: \`${stateStreamReplaySummary.framesAvailable}\` | **Bundles**: recorded=${stateStreamReplaySummary.bundlesRecorded}, selected=${stateStreamReplaySummary.bundlesSelected}, executed=${stateStreamReplaySummary.bundlesExecuted}, replayable=${stateStreamReplaySummary.bundlesReplayable}`,
+          `- **Frames Available**: \`${stateStreamReplaySummary.framesAvailable}\` | **Completeness**: \`${stateStreamReplaySummary.completenessStatus}\` (gaps=${stateStreamReplaySummary.recordingGapCount}, missingLifecycle=${stateStreamReplaySummary.missingLifecycleFrameCount}) | **Bundles**: recorded=${stateStreamReplaySummary.bundlesRecorded}, selected=${stateStreamReplaySummary.bundlesSelected}, executed=${stateStreamReplaySummary.bundlesExecuted}, replayable=${stateStreamReplaySummary.bundlesReplayable}`,
+          ...(stateStreamReplaySummary.hasIncompleteData
+            ? [
+                `- **WARNING (Incomplete Recording)**: Recording integrity gaps or missing lifecycle/segment records were detected (\`completenessStatus=incomplete_unknown\`); affected frames MUST NOT be treated as zero opportunity.`,
+              ]
+            : []),
           `- **Waves**: dispatched=${stateStreamReplaySummary.totalWavesDispatched} | **Lowered**: ${stateStreamReplaySummary.totalLoweredWaves} (${stateStreamReplaySummary.loweredWaveRate !== null ? `${(stateStreamReplaySummary.loweredWaveRate * 100).toFixed(1)}%` : "-"}) | **Within Budget**: ${stateStreamReplaySummary.totalWithinBudgetWaves} | **Max EvalMs**: ${stateStreamReplaySummary.maxWaveEvalMs}ms`,
           `- **Best Gross / Bid / Net (ETH)**: \`${stateStreamReplaySummary.bestGrossEth}\` / \`${stateStreamReplaySummary.bestBidEth}\` / \`${stateStreamReplaySummary.bestNetEth}\``,
         );

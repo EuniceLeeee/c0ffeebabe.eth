@@ -5202,8 +5202,8 @@ test("default live State-Stream frame recording env config: enabled by default s
   });
   assert.equal(defaultCfg.recordFrames, true);
   assert.equal(defaultCfg.framesLogPath, "/tmp/live-run-x/state-stream-frames.jsonl");
-  assert.equal(defaultCfg.framesMaxPerBlock, 12);
-  assert.equal(defaultCfg.framesMaxBytes, 64 * 1024 * 1024);
+  assert.equal(defaultCfg.framesMaxPerBlock, 0);
+  assert.equal(defaultCfg.framesMaxBytes, 32 * 1024 * 1024);
 
   const backrunSiblingCfg = parseBuilderStateStreamTriggerEnv({
     env: {
@@ -5330,8 +5330,8 @@ test("LiveStateStreamFrameRecorder -> parseRecordedLiveStateStreamFramesJsonl ->
     const baseTs = headN.timestamp * 1000 + 2_000;
     // Frame 1: active
     assert.equal(recorder.recordSnapshot({ streamName: "titan-eu", snap: makeSnap(1, 26_654_488, "a", baseTs), parentHead: headN }), true);
-    // Frame 2: duplicate digest -> dropped
-    assert.equal(recorder.recordSnapshot({ streamName: "titan-eu", snap: makeSnap(2, 26_654_488, "a", baseTs + 50), parentHead: headN }), false);
+    // Frame 2: duplicate business key (streamName, connectionEpoch, seq=1) -> dropped (P0-08A strict business-key dedup)
+    assert.equal(recorder.recordSnapshot({ streamName: "titan-eu", snap: makeSnap(1, 26_654_488, "a", baseTs + 50), parentHead: headN }), false);
     // Frame 3: changed active -> recorded (hits maxFramesPerBlock=2)
     assert.equal(recorder.recordSnapshot({ streamName: "titan-eu", snap: makeSnap(3, 26_654_488, "b", baseTs + 100), parentHead: headN }), true);
     // Frame 4: 3rd active frame -> dropped by block cap

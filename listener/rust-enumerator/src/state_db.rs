@@ -20,19 +20,22 @@
 //!     mismatch with `StateDbError::StaleTip`.
 //! - **ZERO `Box<dyn Trait>` ON HOT PATHS**: All dispatch uses concrete structs and static enums.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use revm::bytecode::Bytecode;
 use revm::database::DatabaseRef;
 use revm::primitives::{keccak256, Address, Bytes, B256, KECCAK_EMPTY, U256};
 use revm::state::AccountInfo;
-use signet_libmdbx::{Environment, EnvironmentFlags, Mode};
+use signet_libmdbx::{Database, Environment, EnvironmentFlags, Mode, RoSync, TxSync};
+
+type RoTxSync = TxSync<RoSync>;
 
 // ---------------------------------------------------------------------------
 // MDBX v3 On-Disk Binary Constants (verified against libmdbx 0.13 / Reth 2.12.1)
@@ -60,6 +63,8 @@ const MAX_SEQLOCK_RETRIES: usize = 4;
 pub const DEFAULT_L1_MAX_ACCOUNTS: usize = 65_536;
 pub const DEFAULT_L1_MAX_SLOTS: usize = 262_144;
 pub const DEFAULT_L1_MAX_BYTECODE_BYTES: usize = 64 * 1024 * 1024;
+pub const L1_NUM_SHARDS: usize = 16;
+pub const MAX_HISTORICAL_UNWIND_BLOCKS: usize = 64;
 
 // ---------------------------------------------------------------------------
 // Error & Status Types
@@ -604,6 +609,18 @@ pub struct MmapMdbxReader {
     region: RwLock<Arc<MmapRegion>>,
     pagesize: usize,
     seqlock_retries: Arc<AtomicU64>,
+}
+
+#[inline]
+fn is_required_state_table(table: &str) -> bool {
+    matches!(
+        table,
+        "HashedAccounts"
+            | "PlainAccountState"
+            | "HashedStorages"
+            | "PlainStorageState"
+            | "Bytecodes"
+    )
 }
 
 impl MmapMdbxReader {
@@ -1181,6 +1198,11 @@ impl MmapMdbxReader {
                 }
             }
             let Some(tree) = Self::lookup_table(data, meta, table)? else {
+                if is_required_state_table(table) {
+                    return Err(StateDbError::MdbxUnavailable(format!(
+                        "missing required MDBX table {table}"
+                    )));
+                }
                 return Ok(None);
             };
             Ok(Self::btree_get(data, meta.pagesize, meta.txnid, tree.root, key)?.map(|(v, _)| v.to_vec()))
@@ -1209,6 +1231,11 @@ impl MmapMdbxReader {
                 }
             }
             let Some(tree) = Self::lookup_table(data, meta, table)? else {
+                if is_required_state_table(table) {
+                    return Err(StateDbError::MdbxUnavailable(format!(
+                        "missing required MDBX table {table}"
+                    )));
+                }
                 return Ok(None);
             };
             Ok(
@@ -1231,17 +1258,44 @@ impl MmapMdbxReader {
     pub fn inspect_tip(&self) -> Result<MdbxTipStatus, StateDbError> {
         let (txnid, status) = self.with_snapshot(|data, meta| {
             let ps = meta.pagesize;
-            let hashed_items = Self::lookup_table(data, meta, "HashedAccounts")?
-                .map(|t| t.items)
-                .unwrap_or(0);
-            let plain_items = Self::lookup_table(data, meta, "PlainAccountState")?
-                .map(|t| t.items)
-                .unwrap_or(0);
-            let layout = if hashed_items > 0 || plain_items == 0 {
+            let hashed_accounts = Self::lookup_table(data, meta, "HashedAccounts")?;
+            let plain_accounts = Self::lookup_table(data, meta, "PlainAccountState")?;
+            let hashed_items = hashed_accounts.map(|t| t.items).unwrap_or(0);
+            let plain_items = plain_accounts.map(|t| t.items).unwrap_or(0);
+            let layout = if hashed_items > 0 {
                 StorageLayout::V2Hashed
-            } else {
+            } else if plain_items > 0 {
                 StorageLayout::V1Plain
+            } else if hashed_accounts.is_some() {
+                StorageLayout::V2Hashed
+            } else if plain_accounts.is_some() {
+                StorageLayout::V1Plain
+            } else {
+                return Err(StateDbError::MdbxUnavailable(
+                    "missing required MDBX account table (neither HashedAccounts nor PlainAccountState present)".into(),
+                ));
             };
+            let required_storage_tbl = match layout {
+                StorageLayout::V2Hashed => "HashedStorages",
+                StorageLayout::V1Plain => "PlainStorageState",
+            };
+            if Self::lookup_table(data, meta, required_storage_tbl)?.is_none() {
+                return Err(StateDbError::MdbxUnavailable(format!(
+                    "missing required MDBX table {required_storage_tbl} for {layout:?} layout"
+                )));
+            }
+            if Self::lookup_table(data, meta, "Bytecodes")?.is_none() {
+                return Err(StateDbError::MdbxUnavailable(
+                    "missing required MDBX table Bytecodes".into(),
+                ));
+            }
+            let ch_tree_opt = Self::lookup_table(data, meta, "CanonicalHeaders")?;
+            let hn_tree_opt = Self::lookup_table(data, meta, "HeaderNumbers")?;
+            if ch_tree_opt.is_none() && hn_tree_opt.is_none() {
+                return Err(StateDbError::MdbxUnavailable(
+                    "missing required MDBX header table (neither HeaderNumbers nor CanonicalHeaders present)".into(),
+                ));
+            }
 
             let mut persisted_block = 0u64;
             let mut finalized_block = None;
@@ -1276,7 +1330,7 @@ impl MmapMdbxReader {
                 }
             }
 
-            if let Some(ch_tree) = Self::lookup_table(data, meta, "CanonicalHeaders")? {
+            if let Some(ch_tree) = ch_tree_opt {
                 if ch_tree.items > 0 {
                     if let Some((k, v)) = Self::btree_last(data, ps, meta.txnid, ch_tree.root)? {
                         if k.len() == 8 && v.len() == 32 {
@@ -1311,14 +1365,332 @@ impl MmapMdbxReader {
             ..status
         })
     }
+
+    fn open_batch_snapshot(
+        &self,
+        layout: StorageLayout,
+        expected_txnid: Option<u64>,
+    ) -> Result<MmapBatchSnapshot<'_>, StateDbError> {
+        let mut region = self.current_region();
+        let mut meta = self.read_active_meta(region.as_bytes())?;
+        if let Some(exp) = expected_txnid {
+            if meta.txnid != exp {
+                region = self.maybe_remap_if_grown()?;
+                meta = self.read_active_meta(region.as_bytes())?;
+                if meta.txnid != exp {
+                    return Err(StateDbError::ConcurrentMutation(format!(
+                        "mdbx txnid advanced during verified execution: expected={exp}, observed={}",
+                        meta.txnid
+                    )));
+                }
+            }
+        }
+        let data = region.as_bytes();
+        let accounts_tbl = match layout {
+            StorageLayout::V2Hashed => "HashedAccounts",
+            StorageLayout::V1Plain => "PlainAccountState",
+        };
+        let storages_tbl = match layout {
+            StorageLayout::V2Hashed => "HashedStorages",
+            StorageLayout::V1Plain => "PlainStorageState",
+        };
+        let accounts_root = Self::lookup_table(data, meta, accounts_tbl)?
+            .ok_or_else(|| {
+                StateDbError::MdbxUnavailable(format!(
+                    "missing required MDBX table {accounts_tbl} for {layout:?} layout"
+                ))
+            })?
+            .root;
+        let storages_root = Self::lookup_table(data, meta, storages_tbl)?
+            .ok_or_else(|| {
+                StateDbError::MdbxUnavailable(format!(
+                    "missing required MDBX table {storages_tbl} for {layout:?} layout"
+                ))
+            })?
+            .root;
+        let bytecodes_root = Self::lookup_table(data, meta, "Bytecodes")?
+            .ok_or_else(|| {
+                StateDbError::MdbxUnavailable("missing required MDBX table Bytecodes".into())
+            })?
+            .root;
+        let canonical_headers_root =
+            Self::lookup_table(data, meta, "CanonicalHeaders")?.map(|t| t.root);
+        std::sync::atomic::fence(Ordering::Acquire);
+        let meta_after = self.read_active_meta(data)?;
+        if meta_after.txnid != meta.txnid {
+            return Err(StateDbError::ConcurrentMutation(format!(
+                "mdbx txnid advanced during batch open: expected={}, observed={}",
+                meta.txnid, meta_after.txnid
+            )));
+        }
+        Ok(MmapBatchSnapshot {
+            reader: self,
+            region,
+            meta,
+            layout,
+            accounts_root,
+            storages_root,
+            bytecodes_root,
+            canonical_headers_root,
+        })
+    }
+}
+
+struct MmapBatchSnapshot<'a> {
+    reader: &'a MmapMdbxReader,
+    region: Arc<MmapRegion>,
+    meta: MetaSnapshot,
+    layout: StorageLayout,
+    accounts_root: u32,
+    storages_root: u32,
+    bytecodes_root: u32,
+    canonical_headers_root: Option<u32>,
+}
+
+impl<'a> MmapBatchSnapshot<'a> {
+    #[inline]
+    fn check_seqlock(&self, data: &[u8]) -> Result<(), StateDbError> {
+        std::sync::atomic::fence(Ordering::Acquire);
+        let after = self.reader.read_active_meta(data)?;
+        if after.txnid != self.meta.txnid {
+            return Err(StateDbError::ConcurrentMutation(format!(
+                "mdbx txnid advanced during verified batch execution: expected={}, observed={}",
+                self.meta.txnid, after.txnid
+            )));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn map_err_with_seqlock(&self, data: &[u8], err: StateDbError) -> StateDbError {
+        if let Ok(after) = self.reader.read_active_meta(data) {
+            if after.txnid != self.meta.txnid {
+                return StateDbError::ConcurrentMutation(format!(
+                    "mdbx txnid advanced during verified batch execution: expected={}, observed={}",
+                    self.meta.txnid, after.txnid
+                ));
+            }
+        }
+        err
+    }
+
+    fn read_account(&self, address: Address) -> Result<Option<RethAccount>, StateDbError> {
+        let root = self.accounts_root;
+        let data = self.region.as_bytes();
+        let addr_h = match self.layout {
+            StorageLayout::V2Hashed => Some(keccak256(address.as_slice())),
+            StorageLayout::V1Plain => None,
+        };
+        let key: &[u8] = match &addr_h {
+            Some(h) => h.as_slice(),
+            None => address.as_slice(),
+        };
+        let res = match MmapMdbxReader::btree_get(data, self.meta.pagesize, self.meta.txnid, root, key) {
+            Ok(Some((v, _))) => decode_compact_account(v).map(Some),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        match res {
+            Ok(val) => {
+                self.check_seqlock(data)?;
+                Ok(val)
+            }
+            Err(e) => Err(self.map_err_with_seqlock(data, e)),
+        }
+    }
+
+    fn read_storage(&self, address: Address, slot: U256) -> Result<U256, StateDbError> {
+        let root = self.storages_root;
+        let data = self.region.as_bytes();
+        let slot_be = slot.to_be_bytes::<32>();
+        let (addr_h, subkey) = match self.layout {
+            StorageLayout::V2Hashed => (Some(keccak256(address.as_slice())), keccak256(slot_be).0),
+            StorageLayout::V1Plain => (None, slot_be),
+        };
+        let key: &[u8] = match &addr_h {
+            Some(h) => h.as_slice(),
+            None => address.as_slice(),
+        };
+        let res = match MmapMdbxReader::dupsort_get_prefix(
+            data,
+            self.meta.pagesize,
+            self.meta.txnid,
+            root,
+            key,
+            &subkey,
+        ) {
+            Ok(Some(entry)) => decode_compact_storage_entry(entry, &subkey).map(|o| o.unwrap_or(U256::ZERO)),
+            Ok(None) => Ok(U256::ZERO),
+            Err(e) => Err(e),
+        };
+        match res {
+            Ok(val) => {
+                self.check_seqlock(data)?;
+                Ok(val)
+            }
+            Err(e) => Err(self.map_err_with_seqlock(data, e)),
+        }
+    }
+
+    fn read_bytecode_by_hash(&self, code_hash: B256) -> Result<Option<Bytecode>, StateDbError> {
+        if code_hash == KECCAK_EMPTY || code_hash == B256::ZERO {
+            return Ok(Some(Bytecode::default()));
+        }
+        let root = self.bytecodes_root;
+        let data = self.region.as_bytes();
+        let res = match MmapMdbxReader::btree_get(
+            data,
+            self.meta.pagesize,
+            self.meta.txnid,
+            root,
+            code_hash.as_slice(),
+        ) {
+            Ok(Some((v, _))) => decode_compact_bytecode(v).map(Some),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        match res {
+            Ok(val) => {
+                self.check_seqlock(data)?;
+                Ok(val)
+            }
+            Err(e) => Err(self.map_err_with_seqlock(data, e)),
+        }
+    }
+
+    fn canonical_header_hash(&self, block_number: u64) -> Result<Option<B256>, StateDbError> {
+        let Some(root) = self.canonical_headers_root else {
+            return Ok(None);
+        };
+        let data = self.region.as_bytes();
+        let res = match MmapMdbxReader::btree_get(
+            data,
+            self.meta.pagesize,
+            self.meta.txnid,
+            root,
+            &block_number.to_be_bytes(),
+        ) {
+            Ok(Some((v, _))) => {
+                if v.len() == 32 {
+                    Ok(Some(B256::from_slice(v)))
+                } else {
+                    Err(StateDbError::DecodeError(format!(
+                        "invalid CanonicalHeaders value len={}",
+                        v.len()
+                    )))
+                }
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        match res {
+            Ok(val) => {
+                self.check_seqlock(data)?;
+                Ok(val)
+            }
+            Err(e) => Err(self.map_err_with_seqlock(data, e)),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Cooperative `signet-libmdbx` Strictly Read-Only Backend (Short-Lived RoTx)
+// Cooperative `signet-libmdbx` Strictly Read-Only Backend (Cached DBIs + Scoped BatchRoTx)
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default)]
+struct CachedMdbxDbis {
+    hashed_accounts: Option<Database>,
+    hashed_storages: Option<Database>,
+    plain_account_state: Option<Database>,
+    plain_storage_state: Option<Database>,
+    bytecodes: Option<Database>,
+    canonical_headers: Option<Database>,
+    header_numbers: Option<Database>,
+    stage_checkpoints: Option<Database>,
+    chain_state: Option<Database>,
+}
+
+impl CachedMdbxDbis {
+    fn open_all(tx: &RoTxSync) -> Self {
+        Self {
+            hashed_accounts: tx.open_db(Some("HashedAccounts")).ok(),
+            hashed_storages: tx.open_db(Some("HashedStorages")).ok(),
+            plain_account_state: tx.open_db(Some("PlainAccountState")).ok(),
+            plain_storage_state: tx.open_db(Some("PlainStorageState")).ok(),
+            bytecodes: tx.open_db(Some("Bytecodes")).ok(),
+            canonical_headers: tx.open_db(Some("CanonicalHeaders")).ok(),
+            header_numbers: tx.open_db(Some("HeaderNumbers")).ok(),
+            stage_checkpoints: tx.open_db(Some("StageCheckpoints")).ok(),
+            chain_state: tx.open_db(Some("ChainState")).ok(),
+        }
+    }
+
+    #[inline]
+    fn get_by_name(&self, table: &str) -> Option<Database> {
+        match table {
+            "HashedAccounts" => self.hashed_accounts,
+            "HashedStorages" => self.hashed_storages,
+            "PlainAccountState" => self.plain_account_state,
+            "PlainStorageState" => self.plain_storage_state,
+            "Bytecodes" => self.bytecodes,
+            "CanonicalHeaders" => self.canonical_headers,
+            "HeaderNumbers" => self.header_numbers,
+            "StageCheckpoints" => self.stage_checkpoints,
+            "ChainState" => self.chain_state,
+            _ => None,
+        }
+    }
+
+    fn required_handles_for_layout(
+        &self,
+        layout: StorageLayout,
+    ) -> Result<(Database, Database, Database), StateDbError> {
+        let (accounts_db, storages_db) = match layout {
+            StorageLayout::V2Hashed => (
+                self.hashed_accounts.ok_or_else(|| {
+                    StateDbError::MdbxUnavailable(
+                        "missing required MDBX table HashedAccounts for V2Hashed layout".into(),
+                    )
+                })?,
+                self.hashed_storages.ok_or_else(|| {
+                    StateDbError::MdbxUnavailable(
+                        "missing required MDBX table HashedStorages for V2Hashed layout".into(),
+                    )
+                })?,
+            ),
+            StorageLayout::V1Plain => (
+                self.plain_account_state.ok_or_else(|| {
+                    StateDbError::MdbxUnavailable(
+                        "missing required MDBX table PlainAccountState for V1Plain layout".into(),
+                    )
+                })?,
+                self.plain_storage_state.ok_or_else(|| {
+                    StateDbError::MdbxUnavailable(
+                        "missing required MDBX table PlainStorageState for V1Plain layout".into(),
+                    )
+                })?,
+            ),
+        };
+        let bytecodes_db = self.bytecodes.ok_or_else(|| {
+            StateDbError::MdbxUnavailable("missing required MDBX table Bytecodes".into())
+        })?;
+        Ok((accounts_db, storages_db, bytecodes_db))
+    }
+
+    fn validate_required_for_tip(&self, layout: StorageLayout) -> Result<(), StateDbError> {
+        let _ = self.required_handles_for_layout(layout)?;
+        if self.header_numbers.is_none() && self.canonical_headers.is_none() {
+            return Err(StateDbError::MdbxUnavailable(
+                "missing required MDBX header table (neither HeaderNumbers nor CanonicalHeaders present)".into(),
+            ));
+        }
+        Ok(())
+    }
+}
 
 pub struct CooperativeMdbxReader {
     env: Environment,
+    dbis: CachedMdbxDbis,
 }
 
 impl CooperativeMdbxReader {
@@ -1334,7 +1706,46 @@ impl CooperativeMdbxReader {
             .set_max_dbs(64)
             .open(dir_path)
             .map_err(|e| StateDbError::MdbxUnavailable(format!("libmdbx RO open {}: {e}", dir_path.display())))?;
-        Ok(Self { env })
+        // Open and cache immutable DBI handles ONCE during open() using a short-lived RO tx
+        // that is dropped immediately (libmdbx makes handles opened for existing tables
+        // immediately visible to all subsequent transactions in the Environment).
+        let tx = env
+            .begin_ro_sync()
+            .map_err(|e| StateDbError::MdbxUnavailable(format!("libmdbx init RO tx {}: {e}", dir_path.display())))?;
+        let dbis = CachedMdbxDbis::open_all(&tx);
+        drop(tx);
+        Ok(Self { env, dbis })
+    }
+
+    fn open_batch_tx(
+        &self,
+        layout: StorageLayout,
+        expected_txnid: Option<u64>,
+    ) -> Result<MdbxBatchTx<'_>, StateDbError> {
+        let (accounts_db, storages_db, bytecodes_db) =
+            self.dbis.required_handles_for_layout(layout)?;
+        let tx = self
+            .env
+            .begin_ro_sync()
+            .map_err(|e| StateDbError::Io(format!("begin_ro_sync: {e}")))?;
+        if let Some(exp) = expected_txnid {
+            let cur = tx.id().unwrap_or(0);
+            if cur != exp {
+                return Err(StateDbError::ConcurrentMutation(format!(
+                    "libmdbx txnid advanced during verified execution: expected={exp}, observed={cur}"
+                )));
+            }
+        }
+        Ok(MdbxBatchTx {
+            inner: MdbxBatchTxInner::Cooperative {
+                tx,
+                accounts_db,
+                storages_db,
+                bytecodes_db,
+                canonical_headers_db: self.dbis.canonical_headers,
+                layout,
+            },
+        })
     }
 
     pub fn get_at_txnid(
@@ -1343,6 +1754,14 @@ impl CooperativeMdbxReader {
         key: &[u8],
         expected_txnid: Option<u64>,
     ) -> Result<Option<Vec<u8>>, StateDbError> {
+        let Some(db) = self.dbis.get_by_name(table) else {
+            if is_required_state_table(table) {
+                return Err(StateDbError::MdbxUnavailable(format!(
+                    "missing required MDBX table {table}"
+                )));
+            }
+            return Ok(None);
+        };
         // Short-lived RoTxSync dropped immediately before returning!
         let tx = self
             .env
@@ -1356,10 +1775,6 @@ impl CooperativeMdbxReader {
                 )));
             }
         }
-        let db = match tx.open_db(Some(table)) {
-            Ok(db) => db,
-            Err(_) => return Ok(None),
-        };
         let val: Option<Vec<u8>> = tx
             .get(db.dbi(), key)
             .map_err(|e| StateDbError::Io(format!("libmdbx get {table}: {e}")))?;
@@ -1378,6 +1793,14 @@ impl CooperativeMdbxReader {
         subkey_prefix: &[u8; 32],
         expected_txnid: Option<u64>,
     ) -> Result<Option<Vec<u8>>, StateDbError> {
+        let Some(db) = self.dbis.get_by_name(table) else {
+            if is_required_state_table(table) {
+                return Err(StateDbError::MdbxUnavailable(format!(
+                    "missing required MDBX table {table}"
+                )));
+            }
+            return Ok(None);
+        };
         let tx = self
             .env
             .begin_ro_sync()
@@ -1390,10 +1813,6 @@ impl CooperativeMdbxReader {
                 )));
             }
         }
-        let db = match tx.open_db(Some(table)) {
-            Ok(db) => db,
-            Err(_) => return Ok(None),
-        };
         let mut cursor = tx
             .cursor(db)
             .map_err(|e| StateDbError::Io(format!("libmdbx cursor {table}: {e}")))?;
@@ -1424,23 +1843,32 @@ impl CooperativeMdbxReader {
             .map_err(|e| StateDbError::Io(format!("begin_ro_sync: {e}")))?;
         let meta_txnid = tx.id().unwrap_or(0);
 
-        let hashed_entries = tx
-            .open_db(Some("HashedAccounts"))
-            .ok()
+        let hashed_entries = self
+            .dbis
+            .hashed_accounts
             .and_then(|db| tx.db_stat(&db).ok())
             .map(|s| s.entries())
             .unwrap_or(0);
-        let plain_entries = tx
-            .open_db(Some("PlainAccountState"))
-            .ok()
+        let plain_entries = self
+            .dbis
+            .plain_account_state
             .and_then(|db| tx.db_stat(&db).ok())
             .map(|s| s.entries())
             .unwrap_or(0);
-        let layout = if hashed_entries > 0 || plain_entries == 0 {
+        let layout = if hashed_entries > 0 {
             StorageLayout::V2Hashed
-        } else {
+        } else if plain_entries > 0 {
             StorageLayout::V1Plain
+        } else if self.dbis.hashed_accounts.is_some() {
+            StorageLayout::V2Hashed
+        } else if self.dbis.plain_account_state.is_some() {
+            StorageLayout::V1Plain
+        } else {
+            return Err(StateDbError::MdbxUnavailable(
+                "missing required MDBX account table (neither HashedAccounts nor PlainAccountState present)".into(),
+            ));
         };
+        self.dbis.validate_required_for_tip(layout)?;
 
         let mut persisted_block = 0u64;
         let mut finalized_block = None;
@@ -1449,23 +1877,23 @@ impl CooperativeMdbxReader {
         let mut tip_block_hash = None;
         let mut finish_seen = false;
 
-        if let Ok(cs_db) = tx.open_db(Some("ChainState")) {
-            if let Ok(Some(v)) = tx.get::<Vec<u8>>(cs_db.dbi(), &[0u8]) {
+        if let Some(cs_db) = self.dbis.chain_state {
+            if let Ok(Some(v)) = tx.get::<Cow<'_, [u8]>>(cs_db.dbi(), &[0u8]) {
                 if v.len() == 8 {
-                    finalized_block = Some(u64::from_le_bytes(v.try_into().unwrap()));
+                    finalized_block = Some(u64::from_le_bytes(v.as_ref().try_into().unwrap()));
                 }
             }
-            if let Ok(Some(v)) = tx.get::<Vec<u8>>(cs_db.dbi(), &[1u8]) {
+            if let Ok(Some(v)) = tx.get::<Cow<'_, [u8]>>(cs_db.dbi(), &[1u8]) {
                 if v.len() == 8 {
-                    persisted_block = u64::from_le_bytes(v.try_into().unwrap());
+                    persisted_block = u64::from_le_bytes(v.as_ref().try_into().unwrap());
                     unmasked_block = persisted_block;
                 }
             }
         }
 
-        if let Ok(sc_db) = tx.open_db(Some("StageCheckpoints")) {
-            if let Ok(Some(v)) = tx.get::<Vec<u8>>(sc_db.dbi(), b"Finish") {
-                let fc = decode_finish_checkpoint(&v)?;
+        if let Some(sc_db) = self.dbis.stage_checkpoints {
+            if let Ok(Some(v)) = tx.get::<Cow<'_, [u8]>>(sc_db.dbi(), b"Finish") {
+                let fc = decode_finish_checkpoint(v.as_ref())?;
                 finish_seen = true;
                 if fc.block_number >= persisted_block {
                     persisted_block = fc.block_number;
@@ -1475,11 +1903,11 @@ impl CooperativeMdbxReader {
             }
         }
 
-        if let Ok(ch_db) = tx.open_db(Some("CanonicalHeaders")) {
+        if let Some(ch_db) = self.dbis.canonical_headers {
             if let Ok(mut cur) = tx.cursor(ch_db) {
-                if let Ok(Some((k, v))) = cur.last::<Vec<u8>, Vec<u8>>() {
+                if let Ok(Some((k, v))) = cur.last::<Cow<'_, [u8]>, Cow<'_, [u8]>>() {
                     if k.len() == 8 && v.len() == 32 {
-                        let bn = u64::from_be_bytes(k.try_into().unwrap());
+                        let bn = u64::from_be_bytes(k.as_ref().try_into().unwrap());
                         if !finish_seen && (persisted_block == 0 || bn >= persisted_block) {
                             persisted_block = bn;
                             if !state_masking_active {
@@ -1487,7 +1915,7 @@ impl CooperativeMdbxReader {
                             }
                         }
                         if bn == persisted_block {
-                            tip_block_hash = Some(B256::from_slice(&v));
+                            tip_block_hash = Some(B256::from_slice(v.as_ref()));
                         }
                     }
                 }
@@ -1505,6 +1933,147 @@ impl CooperativeMdbxReader {
             unmasked_block,
             tip_block_hash,
         })
+    }
+}
+
+enum MdbxBatchTxInner<'a> {
+    Cooperative {
+        tx: RoTxSync,
+        accounts_db: Database,
+        storages_db: Database,
+        bytecodes_db: Database,
+        canonical_headers_db: Option<Database>,
+        layout: StorageLayout,
+    },
+    ReadOnlyMmap(MmapBatchSnapshot<'a>),
+}
+
+/// Short-lived per-thread scoped MDBX read-only batch transaction.
+///
+/// Opens ONE `RoTxSync` (or `MmapBatchSnapshot`) verified against `expected_txnid` ONCE
+/// when constructed and drops immediately at the end of the Rayon worker / batch scope
+/// (NEVER held across frames/N-API calls so MDBX freelist reclamation is never pinned).
+pub struct MdbxBatchTx<'a> {
+    inner: MdbxBatchTxInner<'a>,
+}
+
+impl<'a> MdbxBatchTx<'a> {
+    #[inline]
+    pub fn read_account(&self, address: Address) -> Result<Option<RethAccount>, StateDbError> {
+        match &self.inner {
+            MdbxBatchTxInner::Cooperative {
+                tx,
+                accounts_db,
+                layout,
+                ..
+            } => match layout {
+                StorageLayout::V2Hashed => {
+                    let key = keccak256(address.as_slice());
+                    let val: Option<Cow<'_, [u8]>> = tx
+                        .get(accounts_db.dbi(), key.as_slice())
+                        .map_err(|e| StateDbError::Io(format!("libmdbx batch get HashedAccounts: {e}")))?;
+                    match val {
+                        Some(bytes) => Ok(Some(decode_compact_account(bytes.as_ref())?)),
+                        None => Ok(None),
+                    }
+                }
+                StorageLayout::V1Plain => {
+                    let val: Option<Cow<'_, [u8]>> = tx
+                        .get(accounts_db.dbi(), address.as_slice())
+                        .map_err(|e| StateDbError::Io(format!("libmdbx batch get PlainAccountState: {e}")))?;
+                    match val {
+                        Some(bytes) => Ok(Some(decode_compact_account(bytes.as_ref())?)),
+                        None => Ok(None),
+                    }
+                }
+            },
+            MdbxBatchTxInner::ReadOnlyMmap(snap) => snap.read_account(address),
+        }
+    }
+
+    #[inline]
+    pub fn read_storage(&self, address: Address, slot: U256) -> Result<U256, StateDbError> {
+        match &self.inner {
+            MdbxBatchTxInner::Cooperative {
+                tx,
+                storages_db,
+                layout,
+                ..
+            } => {
+                let slot_be = slot.to_be_bytes::<32>();
+                let (addr_h, subkey) = match layout {
+                    StorageLayout::V2Hashed => {
+                        (Some(keccak256(address.as_slice())), keccak256(slot_be).0)
+                    }
+                    StorageLayout::V1Plain => (None, slot_be),
+                };
+                let key: &[u8] = match &addr_h {
+                    Some(h) => h.as_slice(),
+                    None => address.as_slice(),
+                };
+                let mut cursor = tx
+                    .cursor(*storages_db)
+                    .map_err(|e| StateDbError::Io(format!("libmdbx batch cursor storage: {e}")))?;
+                let val: Option<Cow<'_, [u8]>> = cursor
+                    .get_both_range(key, &subkey)
+                    .map_err(|e| StateDbError::Io(format!("libmdbx batch get_both_range storage: {e}")))?;
+                match val {
+                    Some(entry) if entry.as_ref().starts_with(&subkey) => {
+                        Ok(decode_compact_storage_entry(entry.as_ref(), &subkey)?.unwrap_or(U256::ZERO))
+                    }
+                    _ => Ok(U256::ZERO),
+                }
+            }
+            MdbxBatchTxInner::ReadOnlyMmap(snap) => snap.read_storage(address, slot),
+        }
+    }
+
+    #[inline]
+    pub fn read_bytecode_by_hash(&self, code_hash: B256) -> Result<Option<Bytecode>, StateDbError> {
+        if code_hash == KECCAK_EMPTY || code_hash == B256::ZERO {
+            return Ok(Some(Bytecode::default()));
+        }
+        match &self.inner {
+            MdbxBatchTxInner::Cooperative {
+                tx, bytecodes_db, ..
+            } => {
+                let val: Option<Cow<'_, [u8]>> = tx
+                    .get(bytecodes_db.dbi(), code_hash.as_slice())
+                    .map_err(|e| StateDbError::Io(format!("libmdbx batch get Bytecodes: {e}")))?;
+                match val {
+                    Some(bytes) => Ok(Some(decode_compact_bytecode(bytes.as_ref())?)),
+                    None => Ok(None),
+                }
+            }
+            MdbxBatchTxInner::ReadOnlyMmap(snap) => snap.read_bytecode_by_hash(code_hash),
+        }
+    }
+
+    #[inline]
+    pub fn canonical_header_hash(&self, block_number: u64) -> Result<Option<B256>, StateDbError> {
+        match &self.inner {
+            MdbxBatchTxInner::Cooperative {
+                tx,
+                canonical_headers_db,
+                ..
+            } => {
+                let Some(db) = *canonical_headers_db else {
+                    return Ok(None);
+                };
+                let val: Option<Cow<'_, [u8]>> = tx
+                    .get(db.dbi(), &block_number.to_be_bytes())
+                    .map_err(|e| StateDbError::Io(format!("libmdbx batch get CanonicalHeaders: {e}")))?;
+                match val {
+                    Some(bytes) if bytes.len() == 32 => Ok(Some(B256::from_slice(bytes.as_ref()))),
+                    Some(bytes) => Err(StateDbError::DecodeError(format!(
+                        "invalid CanonicalHeaders value len={}",
+                        bytes.len()
+                    ))),
+                    None => Ok(None),
+                }
+            }
+            MdbxBatchTxInner::ReadOnlyMmap(snap) => snap.canonical_header_hash(block_number),
+        }
     }
 }
 
@@ -1573,6 +2142,20 @@ impl MdbxReader {
         match &self.backend {
             MdbxBackend::Cooperative(c) => c.inspect_tip(),
             MdbxBackend::ReadOnlyMmap(m) => m.inspect_tip(),
+        }
+    }
+
+    pub fn open_batch_tx(
+        &self,
+        expected_txnid: Option<u64>,
+    ) -> Result<MdbxBatchTx<'_>, StateDbError> {
+        match &self.backend {
+            MdbxBackend::Cooperative(c) => c.open_batch_tx(self.layout, expected_txnid),
+            MdbxBackend::ReadOnlyMmap(m) => Ok(MdbxBatchTx {
+                inner: MdbxBatchTxInner::ReadOnlyMmap(
+                    m.open_batch_snapshot(self.layout, expected_txnid)?,
+                ),
+            }),
         }
     }
 
@@ -1903,6 +2486,89 @@ impl TipDeltaOverlay {
     }
 }
 
+/// Partial pre-block account patch for hash-verified historical unwind (`MdbxWithUnwind`).
+///
+/// - `deleted == true`: account did NOT exist prior to the block (`basic_ref -> None`, `storage_ref -> 0`).
+/// - `deleted == false`: merge any `Some(...)` fields over the MDBX base account so unchanged
+///   fields (especially large contract `code_hash`) stay untouched without shipping 24 KB of bytecode!
+///   Setting `code = Some(Bytecode::default())` / `code_hash = Some(KECCAK_EMPTY)` explicitly clears
+///   code back to empty (e.g., if an EOA gained EIP-7702 delegation in that block).
+#[derive(Debug, Clone, Default)]
+pub struct PreAccountPatch {
+    pub deleted: bool,
+    pub balance: Option<U256>,
+    pub nonce: Option<u64>,
+    pub code: Option<Bytecode>,
+    pub code_hash: Option<B256>,
+}
+
+impl PreAccountPatch {
+    /// Merge a newer block's pre-state patch into an older block's pre-state patch
+    /// (oldest-wins per field).
+    pub fn merge_newer(&mut self, newer: &PreAccountPatch) {
+        if self.deleted || newer.deleted {
+            return;
+        }
+        if self.balance.is_none() {
+            self.balance = newer.balance;
+        }
+        if self.nonce.is_none() {
+            self.nonce = newer.nonce;
+        }
+        if self.code.is_none() && self.code_hash.is_none() {
+            self.code = newer.code.clone();
+            self.code_hash = newer.code_hash;
+        } else if self.code.is_none() && self.code_hash == newer.code_hash {
+            self.code = newer.code.clone();
+        }
+    }
+
+    #[inline]
+    pub fn is_complete(&self) -> bool {
+        self.deleted
+            || (self.balance.is_some()
+                && self.nonce.is_some()
+                && (self.code.is_some() || self.code_hash.is_some()))
+    }
+}
+
+/// Per-block pre-state diff enabling hash-verified historical unwind from `block_hash -> parent_hash`.
+#[derive(Debug, Clone)]
+pub struct BlockPrestateUnwind {
+    pub block_number: u64,
+    pub block_hash: B256,
+    pub parent_hash: B256,
+    /// Per-account pre-block patches (`deleted: true` means account did not exist before `block_number`).
+    pub pre_accounts: HashMap<Address, PreAccountPatch>,
+    /// Pre-block storage values (`U256::ZERO` for slots newly written in `block_number`).
+    pub pre_storages: HashMap<(Address, U256), U256>,
+    /// Optional pre-block bytecodes (for selfdestructed/replaced accounts if any).
+    pub pre_bytecodes: HashMap<B256, Bytecode>,
+}
+
+/// Composed oldest-wins pre-state overlay unwinding MDBX from `mdbx_tip` back to `target_block`.
+#[derive(Debug, Clone)]
+pub struct UnwindOverlay {
+    pub target_block_number: u64,
+    pub target_block_hash: B256,
+    pub mdbx_tip_block_number: u64,
+    pub mdbx_tip_block_hash: B256,
+    pub accounts: HashMap<Address, PreAccountPatch>,
+    pub storages: HashMap<(Address, U256), U256>,
+    pub bytecodes: HashMap<B256, Bytecode>,
+    pub block_hashes: HashMap<u64, B256>,
+}
+
+#[derive(Default)]
+struct HistoricalUnwindChain {
+    /// Bounded (max `MAX_HISTORICAL_UNWIND_BLOCKS = 64`) per-block pre-state unwinds keyed by `block_hash`.
+    by_hash: HashMap<B256, BlockPrestateUnwind>,
+    /// `(block_number, block_hash)` pairs for deterministic eviction of oldest blocks beyond 64.
+    entries: Vec<(u64, B256)>,
+    /// O(1) cache of composed overlays keyed by `(requested_hash, meta_txnid)`.
+    composed_cache: HashMap<(B256, u64), Arc<UnwindOverlay>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct StateDbConfig {
     pub l1_max_accounts: usize,
@@ -1925,6 +2591,7 @@ pub struct StateDbMetrics {
     pub l0_hits: AtomicU64,
     pub l1_hits: AtomicU64,
     pub tip_delta_hits: AtomicU64,
+    pub unwind_hits: AtomicU64,
     pub l2_mdbx_reads: AtomicU64,
     pub l2_bytecode_reads: AtomicU64,
     pub stale_tip_rejects: AtomicU64,
@@ -1938,6 +2605,7 @@ pub struct StateDbMetricsSnapshot {
     pub l0_hits: u64,
     pub l1_hits: u64,
     pub tip_delta_hits: u64,
+    pub unwind_hits: u64,
     pub l2_mdbx_reads: u64,
     pub l2_bytecode_reads: u64,
     pub stale_tip_rejects: u64,
@@ -1947,16 +2615,38 @@ pub struct StateDbMetricsSnapshot {
 }
 
 #[derive(Default)]
-struct L1BlockCache {
+struct L1Header {
     parent_hash: B256,
     parent_number: u64,
-    /// When true, L1 holds an externally verified exact state snapshot for `parent_hash`
-    /// (e.g. from prestateTracer / replay fixture); MDBX is used only for immutable `Bytecodes`.
+    epoch: u64,
+    block_hashes: HashMap<u64, B256>,
+    tip_delta: Option<Arc<TipDeltaOverlay>>,
+}
+
+#[derive(Default)]
+struct L1Shard {
+    parent_hash: B256,
+    epoch: u64,
     seeded_complete: bool,
     accounts: HashMap<Address, Option<AccountInfo>>,
     storages: HashMap<(Address, U256), U256>,
-    block_hashes: HashMap<u64, B256>,
-    tip_delta: Option<Arc<TipDeltaOverlay>>,
+}
+
+/// Cacheline-aligned L1 shard wrapper preventing false sharing across Rayon threads.
+#[repr(align(64))]
+#[derive(Default)]
+struct PaddedL1Shard(RwLock<L1Shard>);
+
+#[inline]
+fn account_shard_idx(addr: Address) -> usize {
+    let b = addr.as_slice();
+    ((b[19] ^ b[0]) & 0x0f) as usize
+}
+
+#[inline]
+fn storage_shard_idx(addr: Address, slot: U256) -> usize {
+    let slot_low = (slot.as_limbs()[0] & 0xff) as u8;
+    ((addr.as_slice()[19] ^ slot_low) & 0x0f) as usize
 }
 
 #[derive(Default)]
@@ -1978,6 +2668,14 @@ pub enum VerifiedReadMode {
         meta_txnid: u64,
         overlay: Arc<TipDeltaOverlay>,
     },
+    /// MDBX is unmasked at `mdbx_tip` AND verified hash-chained `Arc<UnwindOverlay>` unwinds
+    /// `mdbx_tip -> parent_hash` (`requested_block < mdbx_tip`, depth <= 64), pinned to `meta_txnid`.
+    MdbxWithUnwind {
+        mdbx_persisted_block: u64,
+        meta_txnid: u64,
+        layout: StorageLayout,
+        overlay: Arc<UnwindOverlay>,
+    },
     /// Verified complete L1 block seed for `parent_hash` (+ optional immutable MDBX `Bytecodes`).
     VerifiedSeedOnly,
 }
@@ -1986,9 +2684,9 @@ impl VerifiedReadMode {
     #[inline]
     pub fn pinned_txnid(&self) -> Option<u64> {
         match self {
-            Self::DirectMdbxTip { meta_txnid, .. } | Self::MdbxPlusTipDelta { meta_txnid, .. } => {
-                Some(*meta_txnid)
-            }
+            Self::DirectMdbxTip { meta_txnid, .. }
+            | Self::MdbxPlusTipDelta { meta_txnid, .. }
+            | Self::MdbxWithUnwind { meta_txnid, .. } => Some(*meta_txnid),
             Self::VerifiedSeedOnly => None,
         }
     }
@@ -1998,7 +2696,14 @@ impl VerifiedReadMode {
 pub struct StateDb {
     mdbx: Option<MdbxReader>,
     config: StateDbConfig,
-    l1: RwLock<L1BlockCache>,
+    /// Lightweight block header + block hashes + tip_delta (never acquired on hot L1 account/slot reads!).
+    l1_header: RwLock<L1Header>,
+    l1_seeded_complete: AtomicBool,
+    l1_epoch: AtomicU64,
+    /// 16-shard lock-striped L1 account/storage cache eliminating cross-thread write-lock contention.
+    l1_shards: [PaddedL1Shard; L1_NUM_SHARDS],
+    /// Bounded (max 64 blocks) hash-verified historical pre-state unwind chain.
+    unwind_chain: RwLock<HistoricalUnwindChain>,
     /// Content-addressed immutable bytecode cache (keyed by keccak256 code_hash, never stale!).
     bytecodes: RwLock<PersistentBytecodeCache>,
     pub metrics: StateDbMetrics,
@@ -2020,7 +2725,11 @@ impl StateDb {
         Ok(Self {
             mdbx: Some(mdbx),
             config,
-            l1: RwLock::new(L1BlockCache::default()),
+            l1_header: RwLock::new(L1Header::default()),
+            l1_seeded_complete: AtomicBool::new(false),
+            l1_epoch: AtomicU64::new(0),
+            l1_shards: std::array::from_fn(|_| PaddedL1Shard::default()),
+            unwind_chain: RwLock::new(HistoricalUnwindChain::default()),
             bytecodes: RwLock::new(PersistentBytecodeCache::default()),
             metrics,
         })
@@ -2031,7 +2740,11 @@ impl StateDb {
         Self {
             mdbx: None,
             config,
-            l1: RwLock::new(L1BlockCache::default()),
+            l1_header: RwLock::new(L1Header::default()),
+            l1_seeded_complete: AtomicBool::new(false),
+            l1_epoch: AtomicU64::new(0),
+            l1_shards: std::array::from_fn(|_| PaddedL1Shard::default()),
+            unwind_chain: RwLock::new(HistoricalUnwindChain::default()),
             bytecodes: RwLock::new(PersistentBytecodeCache::default()),
             metrics: StateDbMetrics::default(),
         }
@@ -2052,11 +2765,20 @@ impl StateDb {
         }
     }
 
+    pub fn unwind_chain_len(&self) -> usize {
+        self.unwind_chain
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .by_hash
+            .len()
+    }
+
     pub fn metrics_snapshot(&self) -> StateDbMetricsSnapshot {
         StateDbMetricsSnapshot {
             l0_hits: self.metrics.l0_hits.load(Ordering::Relaxed),
             l1_hits: self.metrics.l1_hits.load(Ordering::Relaxed),
             tip_delta_hits: self.metrics.tip_delta_hits.load(Ordering::Relaxed),
+            unwind_hits: self.metrics.unwind_hits.load(Ordering::Relaxed),
             l2_mdbx_reads: self.metrics.l2_mdbx_reads.load(Ordering::Relaxed),
             l2_bytecode_reads: self.metrics.l2_bytecode_reads.load(Ordering::Relaxed),
             stale_tip_rejects: self.metrics.stale_tip_rejects.load(Ordering::Relaxed),
@@ -2066,7 +2788,52 @@ impl StateDb {
         }
     }
 
-    /// Atomically invalidate L1 block-scoped cache when switching to a new parent block head.
+    /// Push a per-block pre-state unwind diff into the bounded (max 64 blocks) `HistoricalUnwindChain`.
+    ///
+    /// Deduplicates by `block_hash`, evicts the oldest blocks (lowest `block_number`) beyond 64,
+    /// and invalidates cached composed unwind overlays.
+    pub fn push_block_prestate_unwind(&self, unwind: BlockPrestateUnwind) {
+        let mut chain = self.unwind_chain.write().unwrap_or_else(|e| e.into_inner());
+        let bh = unwind.block_hash;
+        if chain.by_hash.contains_key(&bh) {
+            return;
+        }
+        let bn = unwind.block_number;
+        chain.by_hash.insert(bh, unwind);
+        chain.entries.push((bn, bh));
+        while chain.by_hash.len() > MAX_HISTORICAL_UNWIND_BLOCKS {
+            if let Some((min_idx, _)) = chain
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (num, _))| *num)
+            {
+                let (_, evict_hash) = chain.entries.remove(min_idx);
+                chain.by_hash.remove(&evict_hash);
+            } else {
+                break;
+            }
+        }
+        chain.composed_cache.clear();
+    }
+
+    /// Open a short-lived per-thread scoped MDBX batch transaction pinned to `mode`'s `meta_txnid`.
+    ///
+    /// Returns `Ok(None)` for `VerifiedSeedOnly` or memory-only `StateDb`.
+    pub fn open_batch_tx(
+        &self,
+        mode: &VerifiedReadMode,
+    ) -> Result<Option<MdbxBatchTx<'_>>, StateDbError> {
+        let Some(txnid) = mode.pinned_txnid() else {
+            return Ok(None);
+        };
+        let Some(ref mdbx) = self.mdbx else {
+            return Ok(None);
+        };
+        Ok(Some(mdbx.open_batch_tx(Some(txnid))?))
+    }
+
+    /// Atomically invalidate 16-shard L1 block-scoped cache when switching to a new parent block head.
     /// Immutable content-addressed bytecodes remain cached across blocks.
     pub fn set_block_head(
         &self,
@@ -2074,31 +2841,39 @@ impl StateDb {
         parent_hash: B256,
         recent_block_hashes: &[(u64, B256)],
     ) {
-        let mut l1 = self.l1.write().unwrap_or_else(|e| e.into_inner());
+        let mut hdr = self.l1_header.write().unwrap_or_else(|e| e.into_inner());
         // Never allow a lagging older block request to roll L1 backwards and wipe current head cache.
-        if l1.parent_number > 0 && parent_number < l1.parent_number {
+        if hdr.parent_number > 0 && parent_number < hdr.parent_number {
             return;
         }
-        if l1.parent_hash != parent_hash {
-            l1.parent_hash = parent_hash;
-            l1.parent_number = parent_number;
-            l1.seeded_complete = false;
-            l1.accounts.clear();
-            l1.storages.clear();
-            l1.block_hashes.clear();
+        if hdr.parent_hash != parent_hash {
+            let new_epoch = self.l1_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            self.l1_seeded_complete.store(false, Ordering::SeqCst);
+            hdr.parent_hash = parent_hash;
+            hdr.parent_number = parent_number;
+            hdr.epoch = new_epoch;
+            hdr.block_hashes.clear();
             // Drop tip_delta if it does not match the new head
-            if l1
+            if hdr
                 .tip_delta
                 .as_ref()
                 .map_or(false, |td| td.head_block_hash != parent_hash)
             {
-                l1.tip_delta = None;
+                hdr.tip_delta = None;
+            }
+            for shard_slot in &self.l1_shards {
+                let mut shard = shard_slot.0.write().unwrap_or_else(|e| e.into_inner());
+                shard.accounts.clear();
+                shard.storages.clear();
+                shard.parent_hash = parent_hash;
+                shard.epoch = new_epoch;
+                shard.seeded_complete = false;
             }
             self.metrics.l1_invalidations.fetch_add(1, Ordering::Relaxed);
         }
-        l1.block_hashes.insert(parent_number, parent_hash);
+        hdr.block_hashes.insert(parent_number, parent_hash);
         for &(bn, bh) in recent_block_hashes {
-            l1.block_hashes.insert(bn, bh);
+            hdr.block_hashes.insert(bn, bh);
         }
     }
 
@@ -2123,18 +2898,26 @@ impl StateDb {
                 });
             }
         }
-        let mut l1 = self.l1.write().unwrap_or_else(|e| e.into_inner());
-        // Always flush cached L1 entries & seeded flag when installing a new TipDelta overlay.
-        l1.accounts.clear();
-        l1.storages.clear();
-        l1.seeded_complete = false;
-        self.metrics.l1_invalidations.fetch_add(1, Ordering::Relaxed);
-        l1.parent_hash = overlay.head_block_hash;
-        l1.parent_number = overlay.head_block_number;
+        let mut hdr = self.l1_header.write().unwrap_or_else(|e| e.into_inner());
+        let new_epoch = self.l1_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        self.l1_seeded_complete.store(false, Ordering::SeqCst);
+        let head_hash = overlay.head_block_hash;
+        hdr.parent_hash = head_hash;
+        hdr.parent_number = overlay.head_block_number;
+        hdr.epoch = new_epoch;
         for (&bn, &bh) in &overlay.block_hashes {
-            l1.block_hashes.insert(bn, bh);
+            hdr.block_hashes.insert(bn, bh);
         }
-        l1.tip_delta = Some(Arc::new(overlay));
+        hdr.tip_delta = Some(Arc::new(overlay));
+        for shard_slot in &self.l1_shards {
+            let mut shard = shard_slot.0.write().unwrap_or_else(|e| e.into_inner());
+            shard.accounts.clear();
+            shard.storages.clear();
+            shard.parent_hash = head_hash;
+            shard.epoch = new_epoch;
+            shard.seeded_complete = false;
+        }
+        self.metrics.l1_invalidations.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -2154,26 +2937,54 @@ impl StateDb {
                 self.insert_bytecode_locked(&mut bc_cache, h, bc);
             }
         }
-        let mut l1 = self.l1.write().unwrap_or_else(|e| e.into_inner());
-        if l1.parent_hash != parent_hash {
-            l1.accounts.clear();
-            l1.storages.clear();
-            l1.block_hashes.clear();
-            l1.tip_delta = None;
-            l1.parent_hash = parent_hash;
-            l1.parent_number = parent_number;
-            self.metrics.l1_invalidations.fetch_add(1, Ordering::Relaxed);
-        }
-        l1.seeded_complete = true;
-        l1.block_hashes.insert(parent_number, parent_hash);
-        for &(bn, bh) in block_hashes {
-            l1.block_hashes.insert(bn, bh);
-        }
+        let mut acc_by_shard: [Vec<(Address, Option<AccountInfo>)>; L1_NUM_SHARDS] =
+            std::array::from_fn(|_| Vec::new());
         for (addr, info) in accounts {
-            l1.accounts.insert(addr, info);
+            acc_by_shard[account_shard_idx(addr)].push((addr, info));
         }
+        let mut sto_by_shard: [Vec<((Address, U256), U256)>; L1_NUM_SHARDS] =
+            std::array::from_fn(|_| Vec::new());
         for (k, v) in storages {
-            l1.storages.insert(k, v);
+            sto_by_shard[storage_shard_idx(k.0, k.1)].push((k, v));
+        }
+
+        let mut hdr = self.l1_header.write().unwrap_or_else(|e| e.into_inner());
+        let reset_shards = hdr.parent_hash != parent_hash;
+        let epoch = if reset_shards {
+            let new_epoch = self.l1_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            hdr.parent_hash = parent_hash;
+            hdr.parent_number = parent_number;
+            hdr.epoch = new_epoch;
+            hdr.block_hashes.clear();
+            hdr.tip_delta = None;
+            self.metrics.l1_invalidations.fetch_add(1, Ordering::Relaxed);
+            new_epoch
+        } else {
+            hdr.epoch
+        };
+        self.l1_seeded_complete.store(true, Ordering::SeqCst);
+        hdr.block_hashes.insert(parent_number, parent_hash);
+        for &(bn, bh) in block_hashes {
+            hdr.block_hashes.insert(bn, bh);
+        }
+        for shard_idx in 0..L1_NUM_SHARDS {
+            let mut shard = self.l1_shards[shard_idx]
+                .0
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if reset_shards {
+                shard.accounts.clear();
+                shard.storages.clear();
+            }
+            shard.parent_hash = parent_hash;
+            shard.epoch = epoch;
+            shard.seeded_complete = true;
+            for (addr, info) in std::mem::take(&mut acc_by_shard[shard_idx]) {
+                shard.accounts.insert(addr, info);
+            }
+            for (k, v) in std::mem::take(&mut sto_by_shard[shard_idx]) {
+                shard.storages.insert(k, v);
+            }
         }
     }
 
@@ -2203,22 +3014,188 @@ impl StateDb {
         cache.codes.insert(hash, code);
     }
 
+    fn try_resolve_historical_unwind(
+        &self,
+        mdbx: &MdbxReader,
+        status: &MdbxTipStatus,
+        requested_hash: B256,
+    ) -> Result<Option<Arc<UnwindOverlay>>, StateDbError> {
+        // 1. O(1) fast path: check composed overlay cache under read lock
+        {
+            let chain = self.unwind_chain.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(ov) = chain.composed_cache.get(&(requested_hash, status.meta_txnid)) {
+                return Ok(Some(Arc::clone(ov)));
+            }
+            if chain.by_hash.is_empty() {
+                return Ok(None);
+            }
+        }
+
+        // 2. Verify requested_hash is a canonical historical block < persisted_block (depth <= 64)
+        let mut requested_block_opt =
+            mdbx.block_number_by_hash_at_txnid(requested_hash, Some(status.meta_txnid))?;
+        if requested_block_opt.is_none() {
+            // V1 MDBX fallback: if HeaderNumbers is absent, check candidate parent from unwind chain
+            // and verify strictly against CanonicalHeaders[cand_bn] == requested_hash!
+            let cand_bns: Vec<u64> = {
+                let chain = self.unwind_chain.read().unwrap_or_else(|e| e.into_inner());
+                chain
+                    .by_hash
+                    .values()
+                    .filter(|u| u.parent_hash == requested_hash && u.block_number > 0)
+                    .map(|u| u.block_number - 1)
+                    .collect()
+            };
+            for cand_bn in cand_bns {
+                if mdbx.canonical_header_hash_at_txnid(cand_bn, Some(status.meta_txnid))?
+                    == Some(requested_hash)
+                {
+                    requested_block_opt = Some(cand_bn);
+                    break;
+                }
+            }
+        }
+        let Some(requested_block) = requested_block_opt else {
+            return Ok(None);
+        };
+        if requested_block >= status.persisted_block {
+            return Ok(None);
+        }
+        let depth = status.persisted_block - requested_block;
+        if depth > MAX_HISTORICAL_UNWIND_BLOCKS as u64 {
+            return Ok(None);
+        }
+        // If CanonicalHeaders contains requested_block, verify canonical hash agreement too!
+        if let Some(canon_req) =
+            mdbx.canonical_header_hash_at_txnid(requested_block, Some(status.meta_txnid))?
+        {
+            if canon_req != requested_hash {
+                return Ok(None);
+            }
+        }
+
+        // 3. Resolve canonical persisted tip hash at `status.persisted_block`
+        let tip_hash = if let Some(h) = status.tip_block_hash {
+            h
+        } else if let Some(h) =
+            mdbx.canonical_header_hash_at_txnid(status.persisted_block, Some(status.meta_txnid))?
+        {
+            h
+        } else {
+            // Reth 2.12.1 static-file headers (CanonicalHeaders empty, HeaderNumbers populated):
+            // find unwind entry at persisted_block and prove canonical via verify_hash_matches_tip!
+            let tip_candidates: Vec<B256> = {
+                let chain = self.unwind_chain.read().unwrap_or_else(|e| e.into_inner());
+                chain
+                    .by_hash
+                    .values()
+                    .filter(|u| u.block_number == status.persisted_block)
+                    .map(|u| u.block_hash)
+                    .collect()
+            };
+            let mut matched = None;
+            for cand in tip_candidates {
+                if mdbx.verify_hash_matches_tip(status, cand)? {
+                    matched = Some(cand);
+                    break;
+                }
+            }
+            let Some(h) = matched else {
+                return Ok(None);
+            };
+            h
+        };
+
+        // 4. Walk HistoricalUnwindChain backward from tip_hash -> requested_hash verifying strict
+        //    hash linkage & contiguous block numbers at EVERY single step, then compose oldest-wins!
+        let overlay = {
+            let chain = self.unwind_chain.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(ov) = chain.composed_cache.get(&(requested_hash, status.meta_txnid)) {
+                return Ok(Some(Arc::clone(ov)));
+            }
+            let mut blocks_desc: Vec<B256> = Vec::with_capacity(depth as usize);
+            let mut cur_hash = tip_hash;
+            let mut cur_bn = status.persisted_block;
+            while cur_bn > requested_block {
+                let Some(entry) = chain.by_hash.get(&cur_hash) else {
+                    return Ok(None);
+                };
+                if entry.block_number != cur_bn || entry.block_hash != cur_hash {
+                    return Ok(None);
+                }
+                blocks_desc.push(cur_hash);
+                cur_hash = entry.parent_hash;
+                cur_bn -= 1;
+            }
+            if cur_hash != requested_hash {
+                return Ok(None);
+            }
+
+            let mut accounts: HashMap<Address, PreAccountPatch> = HashMap::new();
+            let mut storages: HashMap<(Address, U256), U256> = HashMap::new();
+            let mut bytecodes: HashMap<B256, Bytecode> = HashMap::new();
+            let mut block_hashes: HashMap<u64, B256> = HashMap::new();
+            block_hashes.insert(requested_block, requested_hash);
+
+            // Iterate oldest-to-newest `(requested_block + 1)..=mdbx_persisted_block`: oldest wins!
+            for bh in blocks_desc.iter().rev() {
+                let blk = &chain.by_hash[bh];
+                for (&addr, patch) in &blk.pre_accounts {
+                    accounts
+                        .entry(addr)
+                        .and_modify(|existing| existing.merge_newer(patch))
+                        .or_insert_with(|| patch.clone());
+                }
+                for (&k, &v) in &blk.pre_storages {
+                    storages.entry(k).or_insert(v);
+                }
+                for (&ch, bc) in &blk.pre_bytecodes {
+                    bytecodes.entry(ch).or_insert_with(|| bc.clone());
+                }
+            }
+
+            Arc::new(UnwindOverlay {
+                target_block_number: requested_block,
+                target_block_hash: requested_hash,
+                mdbx_tip_block_number: status.persisted_block,
+                mdbx_tip_block_hash: tip_hash,
+                accounts,
+                storages,
+                bytecodes,
+                block_hashes,
+            })
+        };
+
+        // 5. Cache composed overlay under `(requested_hash, meta_txnid)` for O(1) reuse
+        {
+            let mut chain = self.unwind_chain.write().unwrap_or_else(|e| e.into_inner());
+            if chain.composed_cache.len() >= 16 {
+                chain.composed_cache.clear();
+            }
+            chain
+                .composed_cache
+                .insert((requested_hash, status.meta_txnid), Arc::clone(&overlay));
+        }
+        Ok(Some(overlay))
+    }
+
     /// Verify tip coherence and return a `VerifiedReadMode` for `parent_hash`.
     ///
     /// **FAIL-CLOSED GUARANTEE**:
     /// - Rejects active Reth state masking (`StateMaskingActive`).
-    /// - Rejects any `parent_hash` that matches neither `mdbx_tip` nor a verified `TipDeltaOverlay`
+    /// - Rejects any `parent_hash` that matches neither `mdbx_tip`, nor a verified `TipDeltaOverlay`,
+    ///   nor a hash-verified contiguous `HistoricalUnwindChain` (depth <= 64)
     ///   (unless `parent_hash` has an explicitly seeded complete L1 snapshot).
     pub fn verify_tip_for_parent(&self, parent_hash: B256) -> Result<VerifiedReadMode, StateDbError> {
         // 1. Check if L1 holds a verified complete block seed for this exact parent_hash
         {
-            let l1 = self.l1.read().unwrap_or_else(|e| e.into_inner());
-            if l1.seeded_complete && l1.parent_hash == parent_hash {
+            let hdr = self.l1_header.read().unwrap_or_else(|e| e.into_inner());
+            if self.l1_seeded_complete.load(Ordering::Acquire) && hdr.parent_hash == parent_hash {
                 return Ok(VerifiedReadMode::VerifiedSeedOnly);
             }
         }
 
-        // 2. Otherwise MDBX must be present, unmasked, and matched directly or via TipDelta
+        // 2. Otherwise MDBX must be present, unmasked, and matched directly, via TipDelta, or via HistoricalUnwind
         let Some(ref mdbx) = self.mdbx else {
             self.metrics.stale_tip_rejects.fetch_add(1, Ordering::Relaxed);
             return Err(StateDbError::StaleTip {
@@ -2247,8 +3224,8 @@ impl StateDb {
 
         // 2b. Verified Tip-Delta match (MDBX unmasked at N-k, verified Arc<TipDeltaOverlay> bridges N-k -> N)
         let tip_delta_head = {
-            let l1 = self.l1.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref td) = l1.tip_delta {
+            let hdr = self.l1_header.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref td) = hdr.tip_delta {
                 if td.head_block_hash == parent_hash
                     && mdbx.verify_hash_matches_tip(&status, td.base_block_hash)?
                 {
@@ -2263,6 +3240,20 @@ impl StateDb {
                 None
             }
         };
+
+        // 2c. Hash-verified HistoricalUnwindChain (requested_block < mdbx_persisted_block, depth <= 64)
+        if status.persisted_block > 0 {
+            if let Some(overlay) =
+                self.try_resolve_historical_unwind(mdbx, &status, parent_hash)?
+            {
+                return Ok(VerifiedReadMode::MdbxWithUnwind {
+                    mdbx_persisted_block: status.persisted_block,
+                    meta_txnid: status.meta_txnid,
+                    layout: mdbx.layout(),
+                    overlay,
+                });
+            }
+        }
 
         // 3. Mismatch -> FAIL CLOSED!
         self.metrics.stale_tip_rejects.fetch_add(1, Ordering::Relaxed);
@@ -2285,6 +3276,7 @@ impl StateDb {
             l0,
             parent_hash,
             mode,
+            batch_tx: None,
         })
     }
 
@@ -2296,12 +3288,64 @@ impl StateDb {
         mode: VerifiedReadMode,
         l0: &'a L0Overlay,
     ) -> StateDbView<'a> {
+        self.view_with_verified_mode_and_tx(parent_hash, mode, l0, None)
+    }
+
+    /// Build a view with an already-verified mode and an optional per-thread scoped `MdbxBatchTx`.
+    #[inline]
+    pub fn view_with_verified_mode_and_tx<'a>(
+        &'a self,
+        parent_hash: B256,
+        mode: VerifiedReadMode,
+        l0: &'a L0Overlay,
+        batch_tx: Option<&'a MdbxBatchTx<'a>>,
+    ) -> StateDbView<'a> {
         StateDbView {
             db: self,
             l0,
             parent_hash,
             mode,
+            batch_tx,
         }
+    }
+
+    #[inline]
+    fn read_mdbx_account_direct(
+        &self,
+        mode: &VerifiedReadMode,
+        address: Address,
+        batch_tx: Option<&MdbxBatchTx<'_>>,
+    ) -> Result<Option<AccountInfo>, StateDbError> {
+        self.metrics.l2_mdbx_reads.fetch_add(1, Ordering::Relaxed);
+        if let Some(tx) = batch_tx {
+            return Ok(tx.read_account(address)?.map(|a| a.to_account_info()));
+        }
+        let mdbx = self
+            .mdbx
+            .as_ref()
+            .ok_or_else(|| StateDbError::MdbxUnavailable("no mdbx backend".into()))?;
+        Ok(mdbx
+            .read_account_at_txnid(address, mode.pinned_txnid())?
+            .map(|a| a.to_account_info()))
+    }
+
+    #[inline]
+    fn read_mdbx_storage_direct(
+        &self,
+        mode: &VerifiedReadMode,
+        address: Address,
+        slot: U256,
+        batch_tx: Option<&MdbxBatchTx<'_>>,
+    ) -> Result<U256, StateDbError> {
+        self.metrics.l2_mdbx_reads.fetch_add(1, Ordering::Relaxed);
+        if let Some(tx) = batch_tx {
+            return tx.read_storage(address, slot);
+        }
+        let mdbx = self
+            .mdbx
+            .as_ref()
+            .ok_or_else(|| StateDbError::MdbxUnavailable("no mdbx backend".into()))?;
+        mdbx.read_storage_at_txnid(address, slot, mode.pinned_txnid())
     }
 
     fn read_base_account(
@@ -2309,24 +3353,86 @@ impl StateDb {
         parent_hash: B256,
         mode: &VerifiedReadMode,
         address: Address,
+        batch_tx: Option<&MdbxBatchTx<'_>>,
     ) -> Result<Option<AccountInfo>, StateDbError> {
-        // 1. Snapshot-captured TipDelta overlay (immune to concurrent set_block_head)
+        // 1a. Snapshot-captured TipDelta overlay (immune to concurrent set_block_head)
         if let VerifiedReadMode::MdbxPlusTipDelta { overlay, .. } = mode {
             if let Some(acct) = overlay.accounts.get(&address) {
                 self.metrics.tip_delta_hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(acct.clone());
             }
         }
-        // 2. Check L1 under short read lock
-        {
-            let l1 = self.l1.read().unwrap_or_else(|e| e.into_inner());
-            if l1.parent_hash == parent_hash {
-                if let Some(acct) = l1.accounts.get(&address) {
+        // 1b. Hash-verified HistoricalUnwind overlay (checked BEFORE L1 and BEFORE L2 MDBX!)
+        if let VerifiedReadMode::MdbxWithUnwind { overlay, .. } = mode {
+            if let Some(patch) = overlay.accounts.get(&address) {
+                self.metrics.unwind_hits.fetch_add(1, Ordering::Relaxed);
+                if patch.deleted {
+                    return Ok(None);
+                }
+                if patch.is_complete() {
+                    let (code_hash, code) = if let Some(ref c) = patch.code {
+                        let h = patch.code_hash.unwrap_or_else(|| {
+                            if c.is_empty() {
+                                KECCAK_EMPTY
+                            } else {
+                                c.hash_slow()
+                            }
+                        });
+                        (h, if h == KECCAK_EMPTY { None } else { Some(c.clone()) })
+                    } else {
+                        (patch.code_hash.unwrap_or(KECCAK_EMPTY), None)
+                    };
+                    return Ok(Some(AccountInfo {
+                        balance: patch.balance.unwrap_or(U256::ZERO),
+                        nonce: patch.nonce.unwrap_or(0),
+                        code_hash,
+                        code,
+                        account_id: None,
+                    }));
+                }
+                // Partial patch (e.g. balance/nonce changed, code_hash unchanged on MDBX):
+                // Read base account directly from MDBX (never L1!) and merge non-None fields over it!
+                let base = self
+                    .read_mdbx_account_direct(mode, address, batch_tx)?
+                    .unwrap_or_default();
+                let (code_hash, code) = if let Some(ref c) = patch.code {
+                    let h = patch.code_hash.unwrap_or_else(|| {
+                        if c.is_empty() {
+                            KECCAK_EMPTY
+                        } else {
+                            c.hash_slow()
+                        }
+                    });
+                    (h, if h == KECCAK_EMPTY { None } else { Some(c.clone()) })
+                } else if let Some(h) = patch.code_hash {
+                    (h, if h == base.code_hash { base.code } else { None })
+                } else {
+                    (base.code_hash, base.code)
+                };
+                return Ok(Some(AccountInfo {
+                    balance: patch.balance.unwrap_or(base.balance),
+                    nonce: patch.nonce.unwrap_or(base.nonce),
+                    code_hash,
+                    code,
+                    account_id: None,
+                }));
+            }
+        }
+
+        // 2. Check 16-shard lock-striped L1 cache (ONLY touches 1 of 16 shards, never global header!)
+        let shard_idx = account_shard_idx(address);
+        let observed_epoch = {
+            let shard = self.l1_shards[shard_idx]
+                .0
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if shard.parent_hash == parent_hash {
+                if let Some(acct) = shard.accounts.get(&address) {
                     self.metrics.l1_hits.fetch_add(1, Ordering::Relaxed);
                     return Ok(acct.clone());
                 }
                 if matches!(mode, VerifiedReadMode::VerifiedSeedOnly) {
-                    if !l1.seeded_complete {
+                    if !shard.seeded_complete {
                         return Err(StateDbError::ConcurrentMutation(
                             "seeded L1 snapshot invalidated during execution".into(),
                         ));
@@ -2335,32 +3441,37 @@ impl StateDb {
                     self.metrics.l1_hits.fetch_add(1, Ordering::Relaxed);
                     return Ok(None);
                 }
+                (!shard.seeded_complete).then_some(shard.epoch)
             } else if matches!(mode, VerifiedReadMode::VerifiedSeedOnly) {
                 // Fail closed — never fall through to live L2 MDBX from VerifiedSeedOnly!
                 return Err(StateDbError::ConcurrentMutation(
                     "seeded L1 parent_hash changed during execution".into(),
                 ));
+            } else {
+                None
             }
-        }
+        };
 
-        // 3. L2 MDBX read pinned to verified `meta_txnid` (fail-closed on concurrent Reth block commit!)
-        let mdbx = self
-            .mdbx
-            .as_ref()
-            .ok_or_else(|| StateDbError::MdbxUnavailable("no mdbx backend".into()))?;
-        self.metrics.l2_mdbx_reads.fetch_add(1, Ordering::Relaxed);
-        let acct = mdbx
-            .read_account_at_txnid(address, mode.pinned_txnid())?
-            .map(|a| a.to_account_info());
+        // 3. L2 MDBX read pinned to verified `meta_txnid` (via scoped MdbxBatchTx if available!)
+        let acct = self.read_mdbx_account_direct(mode, address, batch_tx)?;
 
-        // Populate bounded L1 cache
-        {
-            let mut l1 = self.l1.write().unwrap_or_else(|e| e.into_inner());
-            if l1.parent_hash == parent_hash && !l1.seeded_complete {
-                if l1.accounts.len() >= self.config.l1_max_accounts {
-                    l1.accounts.clear();
+        // 4. Populate bounded L1 shard ONLY if parent_hash & epoch still match (and not seeded!)
+        if let Some(expected_epoch) = observed_epoch {
+            if self.l1_epoch.load(Ordering::Acquire) == expected_epoch {
+                let mut shard = self.l1_shards[shard_idx]
+                    .0
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if shard.epoch == expected_epoch
+                    && shard.parent_hash == parent_hash
+                    && !shard.seeded_complete
+                {
+                    let max_per_shard = (self.config.l1_max_accounts / L1_NUM_SHARDS).max(1);
+                    if shard.accounts.len() >= max_per_shard {
+                        shard.accounts.clear();
+                    }
+                    shard.accounts.insert(address, acct.clone());
                 }
-                l1.accounts.insert(address, acct.clone());
             }
         }
         Ok(acct)
@@ -2372,24 +3483,41 @@ impl StateDb {
         mode: &VerifiedReadMode,
         address: Address,
         slot: U256,
+        batch_tx: Option<&MdbxBatchTx<'_>>,
     ) -> Result<U256, StateDbError> {
-        // 1. Snapshot-captured TipDelta overlay (immune to concurrent set_block_head)
+        // 1a. Snapshot-captured TipDelta overlay (immune to concurrent set_block_head)
         if let VerifiedReadMode::MdbxPlusTipDelta { overlay, .. } = mode {
             if let Some(&val) = overlay.storages.get(&(address, slot)) {
                 self.metrics.tip_delta_hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(val);
             }
         }
-        // 2. Check L1 under short read lock
-        {
-            let l1 = self.l1.read().unwrap_or_else(|e| e.into_inner());
-            if l1.parent_hash == parent_hash {
-                if let Some(&val) = l1.storages.get(&(address, slot)) {
+        // 1b. Hash-verified HistoricalUnwind overlay (checked BEFORE L1 and BEFORE L2 MDBX!)
+        if let VerifiedReadMode::MdbxWithUnwind { overlay, .. } = mode {
+            if overlay.accounts.get(&address).is_some_and(|p| p.deleted) {
+                self.metrics.unwind_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(U256::ZERO);
+            }
+            if let Some(&val) = overlay.storages.get(&(address, slot)) {
+                self.metrics.unwind_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(val);
+            }
+        }
+
+        // 2. Check 16-shard lock-striped L1 cache (ONLY touches 1 of 16 shards!)
+        let shard_idx = storage_shard_idx(address, slot);
+        let observed_epoch = {
+            let shard = self.l1_shards[shard_idx]
+                .0
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if shard.parent_hash == parent_hash {
+                if let Some(&val) = shard.storages.get(&(address, slot)) {
                     self.metrics.l1_hits.fetch_add(1, Ordering::Relaxed);
                     return Ok(val);
                 }
                 if matches!(mode, VerifiedReadMode::VerifiedSeedOnly) {
-                    if !l1.seeded_complete {
+                    if !shard.seeded_complete {
                         return Err(StateDbError::ConcurrentMutation(
                             "seeded L1 snapshot invalidated during execution".into(),
                         ));
@@ -2397,27 +3525,36 @@ impl StateDb {
                     self.metrics.l1_hits.fetch_add(1, Ordering::Relaxed);
                     return Ok(U256::ZERO);
                 }
+                (!shard.seeded_complete).then_some(shard.epoch)
             } else if matches!(mode, VerifiedReadMode::VerifiedSeedOnly) {
                 return Err(StateDbError::ConcurrentMutation(
                     "seeded L1 parent_hash changed during execution".into(),
                 ));
+            } else {
+                None
             }
-        }
+        };
 
-        let mdbx = self
-            .mdbx
-            .as_ref()
-            .ok_or_else(|| StateDbError::MdbxUnavailable("no mdbx backend".into()))?;
-        self.metrics.l2_mdbx_reads.fetch_add(1, Ordering::Relaxed);
-        let val = mdbx.read_storage_at_txnid(address, slot, mode.pinned_txnid())?;
+        // 3. L2 MDBX read pinned to verified `meta_txnid` (via scoped MdbxBatchTx if available!)
+        let val = self.read_mdbx_storage_direct(mode, address, slot, batch_tx)?;
 
-        {
-            let mut l1 = self.l1.write().unwrap_or_else(|e| e.into_inner());
-            if l1.parent_hash == parent_hash && !l1.seeded_complete {
-                if l1.storages.len() >= self.config.l1_max_slots {
-                    l1.storages.clear();
+        // 4. Populate bounded L1 shard ONLY if parent_hash & epoch still match (and not seeded!)
+        if let Some(expected_epoch) = observed_epoch {
+            if self.l1_epoch.load(Ordering::Acquire) == expected_epoch {
+                let mut shard = self.l1_shards[shard_idx]
+                    .0
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if shard.epoch == expected_epoch
+                    && shard.parent_hash == parent_hash
+                    && !shard.seeded_complete
+                {
+                    let max_per_shard = (self.config.l1_max_slots / L1_NUM_SHARDS).max(1);
+                    if shard.storages.len() >= max_per_shard {
+                        shard.storages.clear();
+                    }
+                    shard.storages.insert((address, slot), val);
                 }
-                l1.storages.insert((address, slot), val);
             }
         }
         Ok(val)
@@ -2428,6 +3565,7 @@ impl StateDb {
         _parent_hash: B256,
         mode: &VerifiedReadMode,
         code_hash: B256,
+        batch_tx: Option<&MdbxBatchTx<'_>>,
     ) -> Result<Bytecode, StateDbError> {
         if code_hash == KECCAK_EMPTY || code_hash == B256::ZERO {
             return Ok(Bytecode::default());
@@ -2447,14 +3585,27 @@ impl StateDb {
                 return Ok(code.clone());
             }
         }
-        // Immutable content-addressed Bytecodes read from MDBX (safe even in VerifiedSeedOnly!)
-        if let Some(ref mdbx) = self.mdbx {
-            self.metrics.l2_bytecode_reads.fetch_add(1, Ordering::Relaxed);
-            if let Some(code) = mdbx.read_bytecode_by_hash(code_hash)? {
-                let mut bc = self.bytecodes.write().unwrap_or_else(|e| e.into_inner());
-                self.insert_bytecode_locked(&mut bc, code_hash, code.clone());
-                return Ok(code);
+        // Check HistoricalUnwind pre-block bytecodes
+        if let VerifiedReadMode::MdbxWithUnwind { overlay, .. } = mode {
+            if let Some(code) = overlay.bytecodes.get(&code_hash) {
+                self.metrics.unwind_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(code.clone());
             }
+        }
+        // Immutable content-addressed Bytecodes read from MDBX (safe even in VerifiedSeedOnly!)
+        let fetched = if let Some(tx) = batch_tx {
+            self.metrics.l2_bytecode_reads.fetch_add(1, Ordering::Relaxed);
+            tx.read_bytecode_by_hash(code_hash)?
+        } else if let Some(ref mdbx) = self.mdbx {
+            self.metrics.l2_bytecode_reads.fetch_add(1, Ordering::Relaxed);
+            mdbx.read_bytecode_by_hash(code_hash)?
+        } else {
+            None
+        };
+        if let Some(code) = fetched {
+            let mut bc = self.bytecodes.write().unwrap_or_else(|e| e.into_inner());
+            self.insert_bytecode_locked(&mut bc, code_hash, code.clone());
+            return Ok(code);
         }
         Err(StateDbError::DecodeError(format!(
             "bytecode not found for hash {code_hash:#x}"
@@ -2466,6 +3617,7 @@ impl StateDb {
         parent_hash: B256,
         mode: &VerifiedReadMode,
         number: u64,
+        batch_tx: Option<&MdbxBatchTx<'_>>,
     ) -> Result<B256, StateDbError> {
         if let VerifiedReadMode::MdbxPlusTipDelta { overlay, .. } = mode {
             if let Some(&h) = overlay.block_hashes.get(&number) {
@@ -2473,10 +3625,19 @@ impl StateDb {
                 return Ok(h);
             }
         }
+        if let VerifiedReadMode::MdbxWithUnwind { overlay, .. } = mode {
+            if let Some(&h) = overlay.block_hashes.get(&number) {
+                self.metrics.unwind_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(h);
+            }
+            if number > overlay.target_block_number {
+                return Err(StateDbError::MissingBlockHash(number));
+            }
+        }
         {
-            let l1 = self.l1.read().unwrap_or_else(|e| e.into_inner());
-            if l1.parent_hash == parent_hash {
-                if let Some(&h) = l1.block_hashes.get(&number) {
+            let hdr = self.l1_header.read().unwrap_or_else(|e| e.into_inner());
+            if hdr.parent_hash == parent_hash {
+                if let Some(&h) = hdr.block_hashes.get(&number) {
                     self.metrics.l1_hits.fetch_add(1, Ordering::Relaxed);
                     return Ok(h);
                 }
@@ -2489,7 +3650,12 @@ impl StateDb {
         if matches!(mode, VerifiedReadMode::VerifiedSeedOnly) {
             return Err(StateDbError::MissingBlockHash(number));
         }
-        if let Some(ref mdbx) = self.mdbx {
+        if let Some(tx) = batch_tx {
+            if let Some(h) = tx.canonical_header_hash(number)? {
+                self.metrics.l2_mdbx_reads.fetch_add(1, Ordering::Relaxed);
+                return Ok(h);
+            }
+        } else if let Some(ref mdbx) = self.mdbx {
             if let Some(h) = mdbx.canonical_header_hash_at_txnid(number, mode.pinned_txnid())? {
                 self.metrics.l2_mdbx_reads.fetch_add(1, Ordering::Relaxed);
                 return Ok(h);
@@ -2499,12 +3665,13 @@ impl StateDb {
     }
 }
 
-/// Static-dispatch REVM `DatabaseRef` over `L0 -> L1/TipDelta -> L2 (Read-Only MDBX)`.
+/// Static-dispatch REVM `DatabaseRef` over `L0 -> L1/TipDelta/Unwind -> L2 (Read-Only MDBX)`.
 pub struct StateDbView<'a> {
     db: &'a StateDb,
     l0: &'a L0Overlay,
     parent_hash: B256,
     mode: VerifiedReadMode,
+    batch_tx: Option<&'a MdbxBatchTx<'a>>,
 }
 
 impl<'a> StateDbView<'a> {
@@ -2536,7 +3703,7 @@ impl<'a> DatabaseRef for StateDbView<'a> {
             // Partial override (e.g. only stateDiff, stateClear, or balance/code) -> merge over base!
             let base = self
                 .db
-                .read_base_account(self.parent_hash, &self.mode, address)?
+                .read_base_account(self.parent_hash, &self.mode, address, self.batch_tx)?
                 .unwrap_or_default();
             let (code_hash, code) = if let Some(ref c) = ov.code {
                 (c.hash_slow(), Some(c.clone()))
@@ -2552,7 +3719,7 @@ impl<'a> DatabaseRef for StateDbView<'a> {
             }));
         }
         self.db
-            .read_base_account(self.parent_hash, &self.mode, address)
+            .read_base_account(self.parent_hash, &self.mode, address, self.batch_tx)
     }
 
     fn code_by_hash_ref(&self, code_hash: B256) -> Result<Bytecode, Self::Error> {
@@ -2564,7 +3731,7 @@ impl<'a> DatabaseRef for StateDbView<'a> {
             return Ok(c.clone());
         }
         self.db
-            .read_base_code_by_hash(self.parent_hash, &self.mode, code_hash)
+            .read_base_code_by_hash(self.parent_hash, &self.mode, code_hash, self.batch_tx)
     }
 
     fn storage_ref(&self, address: Address, index: U256) -> Result<U256, Self::Error> {
@@ -2579,7 +3746,7 @@ impl<'a> DatabaseRef for StateDbView<'a> {
             }
         }
         self.db
-            .read_base_storage(self.parent_hash, &self.mode, address, index)
+            .read_base_storage(self.parent_hash, &self.mode, address, index, self.batch_tx)
     }
 
     fn block_hash_ref(&self, number: u64) -> Result<B256, Self::Error> {
@@ -2588,7 +3755,7 @@ impl<'a> DatabaseRef for StateDbView<'a> {
             return Ok(h);
         }
         self.db
-            .read_base_block_hash(self.parent_hash, &self.mode, number)
+            .read_base_block_hash(self.parent_hash, &self.mode, number, self.batch_tx)
     }
 }
 
@@ -2926,5 +4093,774 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_tx_cached_dbi_parity_and_concurrent_txnid_fail_closed() {
+        let dir = temp_dir("batch_tx_parity");
+        let tip_block = 26_692_000u64;
+        let tip_hash = B256::repeat_byte(0x5a);
+        let contract = Address::repeat_byte(0x21);
+        let big_code = vec![0x60u8; 8192];
+        let big_code_hash = keccak256(&big_code);
+
+        let mut storages = Vec::new();
+        for i in 0u64..120 {
+            storages.push((contract, U256::from(i), U256::from(i * 17 + 3)));
+        }
+        build_synthetic_reth_v2_mdbx(
+            &dir,
+            tip_block,
+            tip_hash,
+            false,
+            &[(
+                contract,
+                RethAccount {
+                    nonce: 11,
+                    balance: U256::from(9_876_543u64),
+                    code_hash: big_code_hash,
+                },
+            )],
+            &storages,
+            &[(big_code_hash, big_code.clone())],
+        );
+
+        // Add CanonicalHeaders entry so batch canonical_header_hash is verified too!
+        {
+            let env = Environment::builder().set_max_dbs(16).open(&dir).unwrap();
+            let tx = env.begin_rw_sync().unwrap();
+            let db_ch = tx
+                .create_db(Some("CanonicalHeaders"), DatabaseFlags::empty())
+                .unwrap();
+            tx.put(
+                db_ch,
+                &tip_block.to_be_bytes(),
+                tip_hash.as_slice(),
+                WriteFlags::empty(),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        // Test BOTH CooperativeLibMdbx and ReadOnlyMmap:
+        // 1. Batched reads via cached DBI + MdbxBatchTx match unbatched reads bit-for-bit.
+        // 2. Advancing MDBX txnid causes stale pinned mode to fail closed with ConcurrentMutation.
+        let mut old_modes: Vec<(MdbxOpenMode, VerifiedReadMode)> = Vec::new();
+        for open_mode in [MdbxOpenMode::CooperativeLibMdbx, MdbxOpenMode::ReadOnlyMmap] {
+            let db = StateDb::open_mdbx(&dir, open_mode, StateDbConfig::default()).unwrap();
+            let mode = db.verify_tip_for_parent(tip_hash).unwrap();
+            let l0 = L0Overlay::new();
+
+            // Unbatched vs batched reads MUST match bit-for-bit (L1 unpopulated because set_block_head not called)
+            let unbatched_view = db.view_with_verified_mode(tip_hash, mode.clone(), &l0);
+            let batch_tx = db.open_batch_tx(&mode).unwrap().expect("mdbx batch tx");
+            let batched_view =
+                db.view_with_verified_mode_and_tx(tip_hash, mode.clone(), &l0, Some(&batch_tx));
+
+            assert_eq!(
+                batched_view.basic_ref(contract).unwrap(),
+                unbatched_view.basic_ref(contract).unwrap(),
+                "account mismatch on {open_mode:?}"
+            );
+            assert_eq!(
+                batched_view.code_by_hash_ref(big_code_hash).unwrap().original_bytes(),
+                unbatched_view.code_by_hash_ref(big_code_hash).unwrap().original_bytes(),
+                "bytecode mismatch on {open_mode:?}"
+            );
+            assert_eq!(
+                batched_view.block_hash_ref(tip_block).unwrap(),
+                tip_hash,
+                "canonical block hash mismatch on {open_mode:?}"
+            );
+            for i in 0u64..120 {
+                assert_eq!(
+                    batched_view.storage_ref(contract, U256::from(i)).unwrap(),
+                    unbatched_view.storage_ref(contract, U256::from(i)).unwrap(),
+                    "slot {i} mismatch on {open_mode:?}"
+                );
+            }
+            assert_eq!(
+                batched_view.storage_ref(contract, U256::from(9999u64)).unwrap(),
+                U256::ZERO
+            );
+            drop(batched_view);
+            drop(batch_tx);
+            old_modes.push((open_mode, mode));
+            // Drop db before opening a same-process RW env (libmdbx disallows two env handles
+            // to the same path in one process; in production Reth is a separate OS process).
+        }
+
+        // Keep a live ReadOnlyMmap db AND an already-opened MdbxBatchTx across the external RW commit
+        // to prove BOTH open_batch_tx and in-flight MmapBatchSnapshot fail closed on txnid advance!
+        let live_mmap_db =
+            StateDb::open_mdbx(&dir, MdbxOpenMode::ReadOnlyMmap, StateDbConfig::default()).unwrap();
+        let live_mmap_mode = live_mmap_db.verify_tip_for_parent(tip_hash).unwrap();
+        let inflight_mmap_tx = live_mmap_db
+            .open_batch_tx(&live_mmap_mode)
+            .unwrap()
+            .expect("mmap batch tx");
+
+        // Advance MDBX txnid via an external write transaction!
+        {
+            let env = Environment::builder().set_max_dbs(16).open(&dir).unwrap();
+            let tx = env.begin_rw_sync().unwrap();
+            let db_hs = tx.open_db(Some("HashedStorages")).unwrap();
+            tx.put(
+                db_hs,
+                keccak256(contract.as_slice()).as_slice(),
+                &encode_compact_storage_entry(
+                    &keccak256(U256::from(500u64).to_be_bytes::<32>()).0,
+                    U256::from(777u64),
+                ),
+                WriteFlags::empty(),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        // In-flight MmapBatchSnapshot MUST fail closed on read after txnid advanced!
+        assert!(matches!(
+            inflight_mmap_tx.read_storage(contract, U256::ZERO),
+            Err(StateDbError::ConcurrentMutation(_))
+        ));
+        drop(inflight_mmap_tx);
+        drop(live_mmap_db);
+
+        // Opening a new MdbxBatchTx pinned to the old txnid MUST fail closed with ConcurrentMutation on BOTH backends!
+        for (open_mode, old_mode) in old_modes {
+            let db = StateDb::open_mdbx(&dir, open_mode, StateDbConfig::default()).unwrap();
+            let err = match db.open_batch_tx(&old_mode) {
+                Ok(_) => panic!("stale txnid must fail closed on {open_mode:?}"),
+                Err(e) => e,
+            };
+            assert!(
+                matches!(err, StateDbError::ConcurrentMutation(_)),
+                "expected ConcurrentMutation on {open_mode:?}, got {err:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sharded_l1_concurrent_8_threads_and_block_head_isolation() {
+        let dir = temp_dir("sharded_l1_concurrent");
+        let tip_block = 26_692_100u64;
+        let tip_hash_1 = B256::repeat_byte(0x11);
+        let tip_hash_2 = B256::repeat_byte(0x22);
+
+        // Create 64 accounts across all 16 shards (byte[19] ^ byte[0] spans 0..16) and 16 slots each!
+        let mut accounts = Vec::new();
+        let mut storages = Vec::new();
+        for a in 0u8..64 {
+            let mut raw = [0u8; 20];
+            raw[0] = a >> 4;
+            raw[19] = a;
+            let addr = Address::from(raw);
+            accounts.push((
+                addr,
+                RethAccount {
+                    nonce: u64::from(a) + 1,
+                    balance: U256::from(u64::from(a) * 1_000 + 5),
+                    code_hash: KECCAK_EMPTY,
+                },
+            ));
+            for s in 0u64..16 {
+                storages.push((addr, U256::from(s), U256::from(u64::from(a) * 100 + s + 1)));
+            }
+        }
+        build_synthetic_reth_v2_mdbx(&dir, tip_block, tip_hash_1, false, &accounts, &storages, &[]);
+
+        let db = Arc::new(
+            StateDb::open_mdbx(&dir, MdbxOpenMode::CooperativeLibMdbx, StateDbConfig::default())
+                .unwrap(),
+        );
+        db.set_block_head(tip_block, tip_hash_1, &[]);
+        let mode = db.verify_tip_for_parent(tip_hash_1).unwrap();
+
+        // Hammer 16-shard L1 concurrently from 8 threads (cold misses -> parallel shard writes -> L1 hits!)
+        let mut handles = Vec::new();
+        for tid in 0..8usize {
+            let db = Arc::clone(&db);
+            let mode = mode.clone();
+            let addrs: Vec<Address> = accounts.iter().map(|(a, _)| *a).collect();
+            handles.push(std::thread::spawn(move || {
+                let l0 = L0Overlay::new();
+                let batch_tx = db.open_batch_tx(&mode).unwrap();
+                let view = db.view_with_verified_mode_and_tx(
+                    tip_hash_1,
+                    mode.clone(),
+                    &l0,
+                    batch_tx.as_ref(),
+                );
+                for pass in 0..3 {
+                    for i in 0..addrs.len() {
+                        let idx = (i + tid * 7 + pass * 3) % addrs.len();
+                        let target = addrs[idx];
+                        let info = view.basic_ref(target).unwrap().unwrap();
+                        assert_eq!(info.nonce, idx as u64 + 1);
+                        assert_eq!(info.balance, U256::from(idx as u64 * 1_000 + 5));
+                        for s in 0u64..16 {
+                            assert_eq!(
+                                view.storage_ref(target, U256::from(s)).unwrap(),
+                                U256::from(idx as u64 * 100 + s + 1)
+                            );
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let snap = db.metrics_snapshot();
+        assert!(snap.l1_hits > 1000, "expected high L1 hits across 8 threads, got {}", snap.l1_hits);
+
+        // Verify all 16 shards were populated!
+        let populated_shards = db
+            .l1_shards
+            .iter()
+            .filter(|s| !s.0.read().unwrap().accounts.is_empty() && !s.0.read().unwrap().storages.is_empty())
+            .count();
+        assert_eq!(populated_shards, L1_NUM_SHARDS, "all 16 L1 shards must be utilized");
+
+        // Lagging set_block_head MUST NOT roll L1 backwards or invalidate!
+        let inv_before = db.metrics_snapshot().l1_invalidations;
+        db.set_block_head(tip_block - 1, B256::repeat_byte(0x01), &[]);
+        assert_eq!(db.metrics_snapshot().l1_invalidations, inv_before);
+
+        // Advancing set_block_head to tip_hash_2 MUST atomically clear all 16 shards!
+        db.set_block_head(tip_block + 1, tip_hash_2, &[]);
+        assert_eq!(db.metrics_snapshot().l1_invalidations, inv_before + 1);
+        for shard_slot in &db.l1_shards {
+            let shard = shard_slot.0.read().unwrap();
+            assert_eq!(shard.parent_hash, tip_hash_2);
+            assert!(shard.accounts.is_empty());
+            assert!(shard.storages.is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn historical_unwind_multi_block_oldest_wins_and_fail_closed() {
+        let dir = temp_dir("historical_unwind");
+        let b_anchor = 26_692_500u64;
+        let b_mid = 26_692_501u64;
+        let b_tip = 26_692_502u64;
+
+        let h_anchor = B256::repeat_byte(0xa0);
+        let h_mid = B256::repeat_byte(0xa1);
+        let h_tip = B256::repeat_byte(0xa2);
+
+        let pool = Address::repeat_byte(0x55);
+        let created_in_mid = Address::repeat_byte(0x66);
+        let eoa_7702 = Address::repeat_byte(0x77);
+        let untouched = Address::repeat_byte(0x88);
+
+        let pool_code = vec![0x60, 0x00, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+        let pool_ch = keccak256(&pool_code);
+        let created_code = vec![0x60, 0x01, 0x00];
+        let created_ch = keccak256(&created_code);
+        let del_7702_code = [
+            0xef, 0x01, 0x00, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+            20,
+        ]
+        .to_vec();
+        let del_7702_ch = keccak256(&del_7702_code);
+
+        // MDBX persisted state is at `b_tip` (post-b_mid and post-b_tip mutations!):
+        // - `pool`: balance=300 (was 100 at anchor, 200 after mid), nonce=3 (was 2 at anchor & mid, changed in tip!), code_hash=pool_ch (unchanged!)
+        //   - slot 0 = 999 (was 111 at anchor, 555 after mid)
+        //   - slot 1 = 42 (newly written in mid -> was 0 at anchor!)
+        //   - slot 2 = 888 (untouched in both blocks -> stays 888!)
+        // - `created_in_mid`: created in b_mid, modified in b_tip (slot 0 = 77) -> MUST return None & slot 0 = 0 at anchor!
+        // - `eoa_7702`: gained EIP-7702 code in b_tip (was EOA with KECCAK_EMPTY at anchor!)
+        // - `untouched`: balance=50, nonce=1, slot 0=12 (untouched across both blocks!)
+        build_synthetic_reth_v2_mdbx(
+            &dir,
+            b_tip,
+            h_tip,
+            false,
+            &[
+                (
+                    pool,
+                    RethAccount {
+                        nonce: 3,
+                        balance: U256::from(300u64),
+                        code_hash: pool_ch,
+                    },
+                ),
+                (
+                    created_in_mid,
+                    RethAccount {
+                        nonce: 2,
+                        balance: U256::from(500u64),
+                        code_hash: created_ch,
+                    },
+                ),
+                (
+                    eoa_7702,
+                    RethAccount {
+                        nonce: 5,
+                        balance: U256::from(1000u64),
+                        code_hash: del_7702_ch,
+                    },
+                ),
+                (
+                    untouched,
+                    RethAccount {
+                        nonce: 1,
+                        balance: U256::from(50u64),
+                        code_hash: KECCAK_EMPTY,
+                    },
+                ),
+            ],
+            &[
+                (pool, U256::ZERO, U256::from(999u64)),
+                (pool, U256::from(1u64), U256::from(42u64)),
+                (pool, U256::from(2u64), U256::from(888u64)),
+                (created_in_mid, U256::ZERO, U256::from(77u64)),
+                (untouched, U256::ZERO, U256::from(12u64)),
+            ],
+            &[
+                (pool_ch, pool_code.clone()),
+                (created_ch, created_code),
+                (del_7702_ch, del_7702_code),
+            ],
+        );
+
+        // Register canonical HeaderNumbers for b_anchor and b_mid (simulating Reth 2.12.1 V2 where CanonicalHeaders is empty!)
+        {
+            let env = Environment::builder().set_max_dbs(16).open(&dir).unwrap();
+            let tx = env.begin_rw_sync().unwrap();
+            let db_hn = tx.open_db(Some("HeaderNumbers")).unwrap();
+            tx.put(db_hn, h_anchor.as_slice(), &b_anchor.to_le_bytes(), WriteFlags::empty())
+                .unwrap();
+            tx.put(db_hn, h_mid.as_slice(), &b_mid.to_le_bytes(), WriteFlags::empty())
+                .unwrap();
+            tx.commit().unwrap();
+        }
+
+        // Unwind for b_mid (anchor -> mid):
+        let mut mid_accounts = HashMap::new();
+        // pool: balance changed 100 -> 200 in mid; nonce & code unchanged (omitted!)
+        mid_accounts.insert(
+            pool,
+            PreAccountPatch {
+                deleted: false,
+                balance: Some(U256::from(100u64)),
+                nonce: None,
+                code: None,
+                code_hash: None,
+            },
+        );
+        // created_in_mid: did NOT exist before mid!
+        mid_accounts.insert(
+            created_in_mid,
+            PreAccountPatch {
+                deleted: true,
+                ..Default::default()
+            },
+        );
+        let mut mid_storages = HashMap::new();
+        mid_storages.insert((pool, U256::ZERO), U256::from(111u64));
+        mid_storages.insert((pool, U256::from(1u64)), U256::ZERO); // newly written in mid
+        let unwind_mid = BlockPrestateUnwind {
+            block_number: b_mid,
+            block_hash: h_mid,
+            parent_hash: h_anchor,
+            pre_accounts: mid_accounts,
+            pre_storages: mid_storages,
+            pre_bytecodes: HashMap::new(),
+        };
+
+        // Unwind for b_tip (mid -> tip):
+        let mut tip_accounts = HashMap::new();
+        // pool: balance changed 200 -> 300 AND nonce changed 2 -> 3 in tip; code unchanged!
+        tip_accounts.insert(
+            pool,
+            PreAccountPatch {
+                deleted: false,
+                balance: Some(U256::from(200u64)),
+                nonce: Some(2),
+                code: None,
+                code_hash: None,
+            },
+        );
+        // created_in_mid: modified in tip after creation in mid (must stay deleted at anchor!)
+        tip_accounts.insert(
+            created_in_mid,
+            PreAccountPatch {
+                deleted: false,
+                balance: Some(U256::from(250u64)),
+                nonce: Some(1),
+                code: None,
+                code_hash: None,
+            },
+        );
+        // eoa_7702: gained EIP-7702 delegation in tip -> pre-state clears code back to KECCAK_EMPTY!
+        tip_accounts.insert(
+            eoa_7702,
+            PreAccountPatch {
+                deleted: false,
+                balance: None,
+                nonce: Some(4),
+                code: Some(Bytecode::default()),
+                code_hash: Some(KECCAK_EMPTY),
+            },
+        );
+        let mut tip_storages = HashMap::new();
+        tip_storages.insert((pool, U256::ZERO), U256::from(555u64)); // older 111 must win at anchor!
+        tip_storages.insert((created_in_mid, U256::ZERO), U256::from(33u64));
+        let unwind_tip = BlockPrestateUnwind {
+            block_number: b_tip,
+            block_hash: h_tip,
+            parent_hash: h_mid,
+            pre_accounts: tip_accounts,
+            pre_storages: tip_storages,
+            pre_bytecodes: HashMap::new(),
+        };
+
+        for open_mode in [MdbxOpenMode::CooperativeLibMdbx, MdbxOpenMode::ReadOnlyMmap] {
+            let db = StateDb::open_mdbx(&dir, open_mode, StateDbConfig::default()).unwrap();
+            // Set L1 head to b_tip so we also prove unwound reads at b_anchor never read/pollute b_tip L1!
+            db.set_block_head(b_tip, h_tip, &[]);
+            // Warm L1 at b_tip with tip values (`pool` balance=300, slot0=999)!
+            {
+                let l0 = L0Overlay::new();
+                let tip_view = db.view(h_tip, &l0).unwrap();
+                assert_eq!(tip_view.basic_ref(pool).unwrap().unwrap().balance, U256::from(300u64));
+                assert_eq!(tip_view.storage_ref(pool, U256::ZERO).unwrap(), U256::from(999u64));
+            }
+
+            // 1. Before pushing unwinds: b_anchor MUST fail closed with StaleTip!
+            assert!(matches!(
+                db.verify_tip_for_parent(h_anchor),
+                Err(StateDbError::StaleTip { .. })
+            ));
+
+            // 2. Push ONLY b_tip (gap at b_mid!): b_anchor MUST fail closed with StaleTip!
+            db.push_block_prestate_unwind(unwind_tip.clone());
+            assert!(matches!(
+                db.verify_tip_for_parent(h_anchor),
+                Err(StateDbError::StaleTip { .. })
+            ));
+            // But b_mid (1 block back) ALREADY works!
+            let mode_mid = db.verify_tip_for_parent(h_mid).unwrap();
+            assert!(matches!(mode_mid, VerifiedReadMode::MdbxWithUnwind { .. }));
+            {
+                let l0 = L0Overlay::new();
+                let v_mid = db.view_with_verified_mode(h_mid, mode_mid, &l0);
+                let p_mid = v_mid.basic_ref(pool).unwrap().unwrap();
+                assert_eq!(p_mid.balance, U256::from(200u64));
+                assert_eq!(p_mid.nonce, 2);
+                assert_eq!(p_mid.code_hash, pool_ch);
+                assert_eq!(v_mid.storage_ref(pool, U256::ZERO).unwrap(), U256::from(555u64));
+            }
+
+            // 3. Push b_mid with broken parent_hash -> MUST fail closed for h_anchor!
+            let mut bad_mid = unwind_mid.clone();
+            bad_mid.block_hash = B256::repeat_byte(0xee);
+            bad_mid.parent_hash = B256::repeat_byte(0xff);
+            db.push_block_prestate_unwind(bad_mid);
+            assert!(matches!(
+                db.verify_tip_for_parent(h_anchor),
+                Err(StateDbError::StaleTip { .. })
+            ));
+
+            // 4. Push exact hash-linked b_mid -> b_anchor MUST succeed with oldest-wins composition!
+            db.push_block_prestate_unwind(unwind_mid.clone());
+            // Dedup check: pushing same block_hash again is a no-op
+            let len_before = db.unwind_chain_len();
+            db.push_block_prestate_unwind(unwind_mid.clone());
+            assert_eq!(db.unwind_chain_len(), len_before);
+
+            let mode_a1 = db.verify_tip_for_parent(h_anchor).unwrap();
+            let mode_a2 = db.verify_tip_for_parent(h_anchor).unwrap();
+            // O(1) overlay cache reuse: exact same Arc pointer!
+            match (&mode_a1, &mode_a2) {
+                (
+                    VerifiedReadMode::MdbxWithUnwind { overlay: o1, .. },
+                    VerifiedReadMode::MdbxWithUnwind { overlay: o2, .. },
+                ) => {
+                    assert!(Arc::ptr_eq(o1, o2), "repeated verify_tip_for_parent must reuse cached Arc<UnwindOverlay>");
+                }
+                _ => panic!("expected MdbxWithUnwind"),
+            }
+
+            let l0 = L0Overlay::new();
+            let batch_tx = db.open_batch_tx(&mode_a1).unwrap();
+            let v_anchor =
+                db.view_with_verified_mode_and_tx(h_anchor, mode_a1, &l0, batch_tx.as_ref());
+
+            // `pool`: oldest balance=100 (from mid), nonce=2 (filled from tip!), unchanged code_hash=pool_ch (from MDBX!)
+            let p_a = v_anchor.basic_ref(pool).unwrap().unwrap();
+            assert_eq!(p_a.balance, U256::from(100u64));
+            assert_eq!(p_a.nonce, 2);
+            assert_eq!(p_a.code_hash, pool_ch);
+            assert_eq!(
+                v_anchor.code_by_hash_ref(pool_ch).unwrap().original_bytes().as_ref(),
+                pool_code.as_slice()
+            );
+            // `pool` storages: slot 0 = 111 (oldest wins over 555!), slot 1 = 0 (newly written in mid), slot 2 = 888 (untouched MDBX!)
+            assert_eq!(v_anchor.storage_ref(pool, U256::ZERO).unwrap(), U256::from(111u64));
+            assert_eq!(v_anchor.storage_ref(pool, U256::from(1u64)).unwrap(), U256::ZERO);
+            assert_eq!(v_anchor.storage_ref(pool, U256::from(2u64)).unwrap(), U256::from(888u64));
+
+            // `created_in_mid`: deleted=true in mid wins over tip patch -> None & storage 0!
+            assert_eq!(v_anchor.basic_ref(created_in_mid).unwrap(), None);
+            assert_eq!(v_anchor.storage_ref(created_in_mid, U256::ZERO).unwrap(), U256::ZERO);
+
+            // `eoa_7702`: code cleared back to KECCAK_EMPTY, nonce=4, balance=1000 preserved from MDBX!
+            let e_a = v_anchor.basic_ref(eoa_7702).unwrap().unwrap();
+            assert_eq!(e_a.balance, U256::from(1000u64));
+            assert_eq!(e_a.nonce, 4);
+            assert_eq!(e_a.code_hash, KECCAK_EMPTY);
+
+            // `untouched`: exact MDBX values!
+            let u_a = v_anchor.basic_ref(untouched).unwrap().unwrap();
+            assert_eq!(u_a.balance, U256::from(50u64));
+            assert_eq!(u_a.nonce, 1);
+            assert_eq!(v_anchor.storage_ref(untouched, U256::ZERO).unwrap(), U256::from(12u64));
+
+            // `block_hash_ref`: anchor block hash available, future block hash (> anchor) refused!
+            assert_eq!(v_anchor.block_hash_ref(b_anchor).unwrap(), h_anchor);
+            assert!(matches!(
+                v_anchor.block_hash_ref(b_tip),
+                Err(StateDbError::MissingBlockHash(_))
+            ));
+
+            // Verify tip L1 cache was NEVER corrupted by unwound reads at h_anchor!
+            let tip_view_after = db.view(h_tip, &l0).unwrap();
+            assert_eq!(tip_view_after.basic_ref(pool).unwrap().unwrap().balance, U256::from(300u64));
+            assert_eq!(tip_view_after.storage_ref(pool, U256::ZERO).unwrap(), U256::from(999u64));
+        }
+
+        // 5. Verify bounded 64-block eviction (evicts oldest block_number even when pushed out of order!)
+        let mem_db = StateDb::new_memory_only(StateDbConfig::default());
+        for i in (1u64..=70).rev() {
+            let mut bh = [0u8; 32];
+            bh[24..32].copy_from_slice(&i.to_be_bytes());
+            let mut ph = [0u8; 32];
+            ph[24..32].copy_from_slice(&(i - 1).to_be_bytes());
+            mem_db.push_block_prestate_unwind(BlockPrestateUnwind {
+                block_number: i,
+                block_hash: B256::from(bh),
+                parent_hash: B256::from(ph),
+                pre_accounts: HashMap::new(),
+                pre_storages: HashMap::new(),
+                pre_bytecodes: HashMap::new(),
+            });
+        }
+        assert_eq!(mem_db.unwind_chain_len(), MAX_HISTORICAL_UNWIND_BLOCKS);
+        let chain = mem_db.unwind_chain.read().unwrap();
+        let min_kept = chain.by_hash.values().map(|u| u.block_number).min().unwrap();
+        let max_kept = chain.by_hash.values().map(|u| u.block_number).max().unwrap();
+        assert_eq!(min_kept, 7);
+        assert_eq!(max_kept, 70);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_03_missing_required_mdbx_tables_fail_closed_never_zero_or_none() {
+        let tip_block = 26_693_000u64;
+        let tip_hash = B256::repeat_byte(0x73);
+        let addr = Address::repeat_byte(0x42);
+
+        // Helper creating an MDBX DB with an explicit subset of tables!
+        let build_partial_db = |name: &str, tables: &[(&str, DatabaseFlags)]| -> PathBuf {
+            let dir = temp_dir(name);
+            let env = Environment::builder().set_max_dbs(16).open(&dir).unwrap();
+            let tx = env.begin_rw_sync().unwrap();
+            for &(tbl, flags) in tables {
+                let db = tx.create_db(Some(tbl), flags).unwrap();
+                match tbl {
+                    "HashedAccounts" => {
+                        let acct = RethAccount {
+                            nonce: 1,
+                            balance: U256::from(100u64),
+                            code_hash: KECCAK_EMPTY,
+                        };
+                        tx.put(
+                            db,
+                            keccak256(addr.as_slice()).as_slice(),
+                            &encode_compact_account(&acct),
+                            WriteFlags::empty(),
+                        )
+                        .unwrap();
+                    }
+                    "PlainAccountState" => {
+                        let acct = RethAccount {
+                            nonce: 1,
+                            balance: U256::from(100u64),
+                            code_hash: KECCAK_EMPTY,
+                        };
+                        tx.put(db, addr.as_slice(), &encode_compact_account(&acct), WriteFlags::empty())
+                            .unwrap();
+                    }
+                    "HeaderNumbers" => {
+                        tx.put(db, tip_hash.as_slice(), &tip_block.to_le_bytes(), WriteFlags::empty())
+                            .unwrap();
+                    }
+                    "CanonicalHeaders" => {
+                        tx.put(db, &tip_block.to_be_bytes(), tip_hash.as_slice(), WriteFlags::empty())
+                            .unwrap();
+                    }
+                    "StageCheckpoints" => {
+                        let bn_be = tip_block.to_be_bytes();
+                        let trim = strip_leading_zeros(&bn_be);
+                        let mut v = vec![trim.len() as u8];
+                        v.extend_from_slice(trim);
+                        tx.put(db, b"Finish", &v, WriteFlags::empty()).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            tx.commit().unwrap();
+            dir
+        };
+
+        // Case 1: V2Hashed DB missing `HashedStorages` -> MUST fail closed on BOTH backends!
+        let dir_no_hs = build_partial_db(
+            "p0_03_no_hashed_storages",
+            &[
+                ("HashedAccounts", DatabaseFlags::empty()),
+                ("Bytecodes", DatabaseFlags::empty()),
+                ("HeaderNumbers", DatabaseFlags::empty()),
+                ("StageCheckpoints", DatabaseFlags::empty()),
+            ],
+        );
+        for open_mode in [MdbxOpenMode::CooperativeLibMdbx, MdbxOpenMode::ReadOnlyMmap] {
+            let err = match StateDb::open_mdbx(&dir_no_hs, open_mode, StateDbConfig::default()) {
+                Ok(_) => panic!("missing HashedStorages must fail closed on {open_mode:?}"),
+                Err(e) => e,
+            };
+            assert!(
+                matches!(err, StateDbError::MdbxUnavailable(ref m) if m.contains("HashedStorages")),
+                "expected MdbxUnavailable(HashedStorages) on {open_mode:?}, got {err:?}"
+            );
+        }
+        // Also test low-level readers directly (`inspect_tip`, `open_batch_tx`, `get_dupsort_prefix_at_txnid`):
+        let coop_no_hs = CooperativeMdbxReader::open(&dir_no_hs).unwrap();
+        assert!(matches!(
+            coop_no_hs.inspect_tip(),
+            Err(StateDbError::MdbxUnavailable(ref m)) if m.contains("HashedStorages")
+        ));
+        assert!(matches!(
+            coop_no_hs.open_batch_tx(StorageLayout::V2Hashed, None),
+            Err(StateDbError::MdbxUnavailable(ref m)) if m.contains("HashedStorages")
+        ));
+        assert!(matches!(
+            coop_no_hs.get_dupsort_prefix_at_txnid("HashedStorages", &[0u8; 32], &[0u8; 32], None),
+            Err(StateDbError::MdbxUnavailable(ref m)) if m.contains("HashedStorages")
+        ));
+        drop(coop_no_hs);
+        let mmap_no_hs =
+            MmapMdbxReader::open(&dir_no_hs, Arc::new(AtomicU64::new(0))).unwrap();
+        assert!(matches!(
+            mmap_no_hs.inspect_tip(),
+            Err(StateDbError::MdbxUnavailable(ref m)) if m.contains("HashedStorages")
+        ));
+        assert!(matches!(
+            mmap_no_hs.open_batch_snapshot(StorageLayout::V2Hashed, None),
+            Err(StateDbError::MdbxUnavailable(ref m)) if m.contains("HashedStorages")
+        ));
+        assert!(matches!(
+            mmap_no_hs.get_dupsort_prefix_at_txnid("HashedStorages", &[0u8; 32], &[0u8; 32], None),
+            Err(StateDbError::MdbxUnavailable(ref m)) if m.contains("HashedStorages")
+        ));
+        drop(mmap_no_hs);
+
+        // Case 2: DB missing BOTH `HashedAccounts` and `PlainAccountState` -> MUST fail closed!
+        let dir_no_accts = build_partial_db(
+            "p0_03_no_accounts",
+            &[
+                ("HashedStorages", DatabaseFlags::DUP_SORT),
+                ("Bytecodes", DatabaseFlags::empty()),
+                ("HeaderNumbers", DatabaseFlags::empty()),
+                ("StageCheckpoints", DatabaseFlags::empty()),
+            ],
+        );
+        for open_mode in [MdbxOpenMode::CooperativeLibMdbx, MdbxOpenMode::ReadOnlyMmap] {
+            let err = match StateDb::open_mdbx(&dir_no_accts, open_mode, StateDbConfig::default()) {
+                Ok(_) => panic!("missing account tables must fail closed on {open_mode:?}"),
+                Err(e) => e,
+            };
+            assert!(
+                matches!(err, StateDbError::MdbxUnavailable(_)),
+                "expected MdbxUnavailable on {open_mode:?}, got {err:?}"
+            );
+        }
+
+        // Case 3: V1Plain DB missing `PlainStorageState` -> MUST fail closed!
+        let dir_no_ps = build_partial_db(
+            "p0_03_no_plain_storage",
+            &[
+                ("PlainAccountState", DatabaseFlags::empty()),
+                ("Bytecodes", DatabaseFlags::empty()),
+                ("CanonicalHeaders", DatabaseFlags::empty()),
+                ("StageCheckpoints", DatabaseFlags::empty()),
+            ],
+        );
+        for open_mode in [MdbxOpenMode::CooperativeLibMdbx, MdbxOpenMode::ReadOnlyMmap] {
+            let err = match StateDb::open_mdbx(&dir_no_ps, open_mode, StateDbConfig::default()) {
+                Ok(_) => panic!("missing PlainStorageState must fail closed on {open_mode:?}"),
+                Err(e) => e,
+            };
+            assert!(
+                matches!(err, StateDbError::MdbxUnavailable(ref m) if m.contains("PlainStorageState")),
+                "expected MdbxUnavailable(PlainStorageState) on {open_mode:?}, got {err:?}"
+            );
+        }
+
+        // Case 4: V2Hashed DB missing `Bytecodes` -> MUST fail closed!
+        let dir_no_bc = build_partial_db(
+            "p0_03_no_bytecodes",
+            &[
+                ("HashedAccounts", DatabaseFlags::empty()),
+                ("HashedStorages", DatabaseFlags::DUP_SORT),
+                ("HeaderNumbers", DatabaseFlags::empty()),
+                ("StageCheckpoints", DatabaseFlags::empty()),
+            ],
+        );
+        for open_mode in [MdbxOpenMode::CooperativeLibMdbx, MdbxOpenMode::ReadOnlyMmap] {
+            let err = match StateDb::open_mdbx(&dir_no_bc, open_mode, StateDbConfig::default()) {
+                Ok(_) => panic!("missing Bytecodes must fail closed on {open_mode:?}"),
+                Err(e) => e,
+            };
+            assert!(
+                matches!(err, StateDbError::MdbxUnavailable(ref m) if m.contains("Bytecodes")),
+                "expected MdbxUnavailable(Bytecodes) on {open_mode:?}, got {err:?}"
+            );
+        }
+
+        // Case 5: Valid V1Plain DB with EMPTY `PlainStorageState` (table exists, 0 items!) MUST succeed and return U256::ZERO for absent keys!
+        let dir_valid_v1 = build_partial_db(
+            "p0_03_valid_v1_empty_storage",
+            &[
+                ("PlainAccountState", DatabaseFlags::empty()),
+                ("PlainStorageState", DatabaseFlags::DUP_SORT),
+                ("Bytecodes", DatabaseFlags::empty()),
+                ("CanonicalHeaders", DatabaseFlags::empty()),
+                ("StageCheckpoints", DatabaseFlags::empty()),
+            ],
+        );
+        for open_mode in [MdbxOpenMode::CooperativeLibMdbx, MdbxOpenMode::ReadOnlyMmap] {
+            let db = StateDb::open_mdbx(&dir_valid_v1, open_mode, StateDbConfig::default()).unwrap();
+            let mode = db.verify_tip_for_parent(tip_hash).unwrap();
+            let l0 = L0Overlay::new();
+            let batch_tx = db.open_batch_tx(&mode).unwrap();
+            let view = db.view_with_verified_mode_and_tx(tip_hash, mode, &l0, batch_tx.as_ref());
+            assert_eq!(view.basic_ref(addr).unwrap().unwrap().balance, U256::from(100u64));
+            assert_eq!(view.storage_ref(addr, U256::ZERO).unwrap(), U256::ZERO);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir_no_hs);
+        let _ = std::fs::remove_dir_all(&dir_no_accts);
+        let _ = std::fs::remove_dir_all(&dir_no_ps);
+        let _ = std::fs::remove_dir_all(&dir_no_bc);
+        let _ = std::fs::remove_dir_all(&dir_valid_v1);
     }
 }

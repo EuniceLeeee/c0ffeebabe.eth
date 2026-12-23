@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { readPinnedWalletBalance } from "../../shared/pinned-wallet-balance.js";
 import { ethers } from "ethers";
 import {
@@ -14,6 +15,7 @@ import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
 import {
   BackrunOverlayGraph,
   type NativeJointGraphSession,
+  type OverlayEnumerateResult,
   type PublicOverlayQuote,
 } from "../backrun/backrun-overlay-graph.js";
 import type { ExecutionLegSessionHandle } from "../execution/execution-leg-policy.js";
@@ -132,6 +134,17 @@ export function backrunLatencyFields(report: BackrunEvaluationReport, times: Bac
   const { receivedAtMs, queuedAtMs, evalStartedAtMs, firstWaveReadyAtMs } = times;
   const d = report.diagnostics;
   const t = report.timingsMs;
+  const tRec = t as unknown as Record<string, unknown>;
+  const dRec = d as unknown as Record<string, unknown> | undefined;
+  const readNum = (a: unknown, b: unknown): number | undefined =>
+    typeof a === "number" && Number.isFinite(a)
+      ? a
+      : typeof b === "number" && Number.isFinite(b)
+        ? b
+        : undefined;
+  const r3aRustMs = readNum(tRec.round3aLocalExecMs, dRec?.round3aLocalExecMs);
+  const r3aTrials = readNum(tRec.round3aTrialsRun, dRec?.round3aTrialsRun);
+  const r3aL2 = readNum(tRec.round3aL2Reads, dRec?.round3aL2Reads);
   return ` receivedAtMs=${receivedAtMs} queuedAtMs=${queuedAtMs} evalStartedAtMs=${evalStartedAtMs}` +
     ` queueMs=${evalStartedAtMs - queuedAtMs}` +
     (firstWaveReadyAtMs !== undefined ? ` firstWaveReadyAtMs=${firstWaveReadyAtMs}` : "") +
@@ -155,7 +168,10 @@ export function backrunLatencyFields(report: BackrunEvaluationReport, times: Bac
     (t.round3aDecodeMs !== undefined && t.round3aDecodeMs >= 0.5 ? ` r3aDec=${t.round3aDecodeMs.toFixed(1)}ms` : "") +
     (t.round3aRpcWaves !== undefined && t.round3aRpcWaves > 1 ? ` r3aWaves=${t.round3aRpcWaves}` : "") +
     (t.round3aRetryTail !== undefined && t.round3aRetryTail > 0 ? ` r3aRetry=${t.round3aRetryTail}` : "") +
-    (t.round3aFallbackCount !== undefined && t.round3aFallbackCount > 0 ? ` r3aFb=${t.round3aFallbackCount}` : "");
+    (t.round3aFallbackCount !== undefined && t.round3aFallbackCount > 0 ? ` r3aFb=${t.round3aFallbackCount}` : "") +
+    (r3aRustMs !== undefined ? ` r3aRustMs=${r3aRustMs.toFixed(1)}ms` : "") +
+    (r3aTrials !== undefined ? ` r3aTrials=${r3aTrials}` : "") +
+    (r3aL2 !== undefined ? ` r3aL2=${r3aL2}` : "");
 }
 
 export interface PinnedOwnerHeadState {
@@ -290,6 +306,31 @@ export interface PropAmmPublishedOverlay {
   readonly venueKeysByEdgeId?: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
+export interface PropAmmQuoteCacheStats {
+  readonly witnessCacheHits: number;
+  readonly cacheHits: number;
+  readonly dirtyProbes: number;
+  readonly invalidations: number;
+  readonly unwitnessedFallbacks: number;
+  readonly keepaliveRenewals: number;
+  readonly cachedEdges: number;
+}
+
+export interface StateStreamR2WitnessFunnel {
+  readonly originalImpacted: number;
+  readonly cacheHits: number;
+  readonly witnessHits: number;
+  readonly dirtyProbes: number;
+  readonly cappedEdges: number;
+  readonly unwitnessedEdges: number;
+}
+
+export interface StateStreamEnumBreakdown {
+  readonly closureWaitMs: number;
+  readonly closureFallbackNonBlocking: boolean;
+  readonly usedFrozenClosure: boolean;
+}
+
 export interface PreparedPropAmmSnapshotPlan {
   readonly status: "ready";
   readonly scopeKey: string;
@@ -303,6 +344,12 @@ export interface PreparedPropAmmSnapshotPlan {
   readonly disabledEdgeIds: readonly string[];
   readonly depDigestByEdgeId: ReadonlyMap<string, string>;
   readonly venueKeysByEdgeId: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly funnel: {
+    readonly originalImpacted: number;
+    readonly cacheHits: number;
+    readonly witnessHits: number;
+    readonly dirtyProbes: number;
+  };
 }
 
 export const CHAIN_SLOT_SENTINEL = "<chain>";
@@ -499,7 +546,20 @@ export class PropAmmBlockQuoteCache {
   public witnessCacheHits = 0;
   public cacheDirtyProbes = 0;
   public cacheInvalidations = 0;
+  public unwitnessedFallbacks = 0;
   public keepaliveRenewals = 0;
+
+  stats(): PropAmmQuoteCacheStats {
+    return Object.freeze({
+      witnessCacheHits: this.witnessCacheHits,
+      cacheHits: this.cacheHits,
+      dirtyProbes: this.cacheDirtyProbes,
+      invalidations: this.cacheInvalidations,
+      unwitnessedFallbacks: this.unwitnessedFallbacks,
+      keepaliveRenewals: this.keepaliveRenewals,
+      cachedEdges: this.measuredByEdgeId.size,
+    });
+  }
 
   clear(): void {
     this.cacheEpoch++;
@@ -557,6 +617,9 @@ export class PropAmmBlockQuoteCache {
     ].join("|");
 
     if (scopeKey !== this.currentScopeKey) {
+      if (this.currentScopeKey !== "") {
+        this.cacheInvalidations++;
+      }
       this.clear();
       this.currentScopeKey = scopeKey;
     }
@@ -665,8 +728,13 @@ export class PropAmmBlockQuoteCache {
     const dirtyPricedEdgeIds: string[] = [];
     const dirtyStateDiffEdgeIds: string[] = [];
     const feeRecipientKey = (snapshot.feeRecipient ?? "none").toLowerCase();
+    let frameOriginalImpacted = 0;
+    let frameCacheHits = 0;
+    let frameWitnessHits = 0;
+    let frameDirtyProbes = 0;
 
     const classifyCandidate = (eid: string, isPriced: boolean): void => {
+      frameOriginalImpacted++;
       if (conflictingExpanded?.has(eid)) {
         this.measuredByEdgeId.delete(eid);
         disabledRaw.add(eid);
@@ -691,14 +759,17 @@ export class PropAmmBlockQuoteCache {
         if (prior.status === "quoted" && prior.witness && prior.witness.slots.length > 0) {
           if (witnessMatchesSnapshot(prior.witness, snapshot.mergedStateDiff, feeRecipientKey)) {
             this.cacheHits++;
+            frameCacheHits++;
             if (prior.depDigest !== depDigest) {
               this.witnessCacheHits++;
+              frameWitnessHits++;
             }
             preCachedQuotes.push(prior.quote);
             return;
           }
         } else if (prior.depDigest === depDigest) {
           this.cacheHits++;
+          frameCacheHits++;
           if (prior.status === "quoted") {
             preCachedQuotes.push(prior.quote);
           } else {
@@ -708,6 +779,7 @@ export class PropAmmBlockQuoteCache {
         }
       }
       this.cacheDirtyProbes++;
+      frameDirtyProbes++;
       if (isPriced) dirtyPricedEdgeIds.push(eid);
       else dirtyStateDiffEdgeIds.push(eid);
     };
@@ -740,6 +812,12 @@ export class PropAmmBlockQuoteCache {
       disabledEdgeIds: [...expandedDisabled],
       depDigestByEdgeId,
       venueKeysByEdgeId: frozenVenueKeysByEdge,
+      funnel: Object.freeze({
+        originalImpacted: frameOriginalImpacted,
+        cacheHits: frameCacheHits,
+        witnessHits: frameWitnessHits,
+        dirtyProbes: frameDirtyProbes,
+      }),
     };
   }
 
@@ -773,6 +851,9 @@ export class PropAmmBlockQuoteCache {
               plan.snapshot.mergedStateDiff,
               feeRecipientKey,
             );
+        if (!witness) {
+          this.unwitnessedFallbacks++;
+        }
         this.measuredByEdgeId.set(
           eid,
           witness
@@ -918,6 +999,8 @@ export class PropAmmBlockQuoteCache {
 
 export type StateStreamSnapshotEvaluationReport = BackrunEvaluationReport & {
   readonly shortCircuitedEmptyFrame?: boolean;
+  readonly r2WitnessFunnel?: StateStreamR2WitnessFunnel;
+  readonly enumBreakdown?: StateStreamEnumBreakdown;
 };
 
 export interface BackrunVictimRuntime {
@@ -1307,6 +1390,11 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     hopTokensPerStep: 0,
     ...(options.graphSessionFactory ? { sessionFactory: options.graphSessionFactory } : {}),
   });
+  const stateStreamEnumContext = new AsyncLocalStorage<{ lastEnumResult?: OverlayEnumerateResult }>();
+  const unsubscribeEnumObserver = graph.onEnumerateComplete((enumRes) => {
+    const store = stateStreamEnumContext.getStore();
+    if (store) store.lastEnumResult = enumRes;
+  });
   const normalizeStreamCacheKey = (streamName?: string): string =>
     streamName && streamName.trim() ? streamName.trim().toLowerCase() : "bombora";
   const propAmmCachesByStream = new Map<string, PropAmmBlockQuoteCache>();
@@ -1504,14 +1592,45 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     );
   };
 
+  const stateStreamOnlyTrigger = isStandaloneStateStreamTrigger(process.env.SEARCHER_BACKRUN_TRIGGER);
+  const MAX_OBSERVED_STREAM_HUB_TOKENS = 63;
+  const observedStateStreamHubTokens = new Set<string>();
+  const touchObservedStreamToken = (tok: string): void => {
+    if (tok === ADDR.WETH.toLowerCase()) return;
+    if (observedStateStreamHubTokens.has(tok)) {
+      if (observedStateStreamHubTokens.size >= MAX_OBSERVED_STREAM_HUB_TOKENS) {
+        observedStateStreamHubTokens.delete(tok);
+        observedStateStreamHubTokens.add(tok);
+      }
+      return;
+    }
+    while (observedStateStreamHubTokens.size >= MAX_OBSERVED_STREAM_HUB_TOKENS) {
+      const oldest = observedStateStreamHubTokens.values().next();
+      if (oldest.done) break;
+      observedStateStreamHubTokens.delete(oldest.value);
+    }
+    observedStateStreamHubTokens.add(tok);
+  };
+
   // Endpoint-spread seeds for hub tokens are rebuilt once per pricing change on
   // the block path, so the first victim of a block does not pay the hub scan.
   let prewarmInFlight: Promise<unknown> | undefined;
   let prewarmAgain = false;
   const triggerClosurePrewarmForHead = (targetHead: BackrunBlockHeader | undefined): void => {
-    if (!localR2Runner || !targetHead || stopped || !graph.ready) return;
+    if (stopped || !graph.ready) return;
+    const maxBaseHops = Math.max(1, Math.min(5, Math.trunc((runtime.enumerationMaxHops ?? 4) - 1)));
+    const closurePrewarmOpts = {
+      ...(observedStateStreamHubTokens.size > 0 ? { extraHubTokens: observedStateStreamHubTokens } : {}),
+      allowProtocolRepeats: true,
+      maxBaseHops,
+    };
+    if (!localR2Runner || !targetHead) {
+      // Trigger non-blocking off-thread closure prebuild immediately after block/graph pricing
+      // updates even when localR2Runner is disabled or head header fetch is still pending!
+      void graph.prewarmClosureAsync(closurePrewarmOpts).catch(() => {});
+      return;
+    }
     void (async () => {
-      const maxBaseHops = Math.max(1, Math.min(5, Math.trunc((runtime.enumerationMaxHops ?? 4) - 1)));
       const obsHeader: BlockScanObservedHeader = {
         number: targetHead.number,
         hash: targetHead.hash,
@@ -1537,7 +1656,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         maxCorePools: 80,
       });
       await Promise.all([
-        graph.buildFrozenClosureAsync({ allowProtocolRepeats: true, maxBaseHops }).catch(() => {}),
+        graph.prewarmClosureAsync(closurePrewarmOpts).catch(() => {}),
         localR2Runner.prewarmBaseBlock({
           header: obsHeader,
           coreClosureAddresses,
@@ -1549,25 +1668,6 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
           `${err instanceof Error ? err.message : String(err)}`,
       );
     });
-  };
-  const stateStreamOnlyTrigger = isStandaloneStateStreamTrigger(process.env.SEARCHER_BACKRUN_TRIGGER);
-  const MAX_OBSERVED_STREAM_HUB_TOKENS = 63;
-  const observedStateStreamHubTokens = new Set<string>();
-  const touchObservedStreamToken = (tok: string): void => {
-    if (tok === ADDR.WETH.toLowerCase()) return;
-    if (observedStateStreamHubTokens.has(tok)) {
-      if (observedStateStreamHubTokens.size >= MAX_OBSERVED_STREAM_HUB_TOKENS) {
-        observedStateStreamHubTokens.delete(tok);
-        observedStateStreamHubTokens.add(tok);
-      }
-      return;
-    }
-    while (observedStateStreamHubTokens.size >= MAX_OBSERVED_STREAM_HUB_TOKENS) {
-      const oldest = observedStateStreamHubTokens.values().next();
-      if (oldest.done) break;
-      observedStateStreamHubTokens.delete(oldest.value);
-    }
-    observedStateStreamHubTokens.add(tok);
   };
 
   const schedulePrewarm = (): void => {
@@ -2133,6 +2233,14 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
           outcome: "no_impacted_pools",
           targetBlock,
           timingsMs: { total: performance.now() - startedAt, round1: 0 },
+          r2WitnessFunnel: Object.freeze({
+            originalImpacted: prepared.funnel.originalImpacted,
+            cacheHits: prepared.funnel.cacheHits,
+            witnessHits: prepared.funnel.witnessHits,
+            dirtyProbes: prepared.funnel.dirtyProbes,
+            cappedEdges: 0,
+            unwitnessedEdges: 0,
+          }),
         };
       }
 
@@ -2156,7 +2264,17 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         }
       }
       if (observedStateStreamHubTokens.size > 0) {
-        graph.registerPriorityClosureHubTokens(observedStateStreamHubTokens);
+        const newlyAddedHubs = graph.registerPriorityClosureHubTokens(observedStateStreamHubTokens);
+        if (newlyAddedHubs > 0 && graph.supportsNativeFrozenClosure) {
+          const maxBaseHops = Math.max(1, Math.min(5, Math.trunc((runtime.enumerationMaxHops ?? 4) - 1)));
+          void graph
+            .prewarmClosureAsync({
+              extraHubTokens: observedStateStreamHubTokens,
+              allowProtocolRepeats: true,
+              maxBaseHops,
+            })
+            .catch(() => {});
+        }
       }
 
       const currentActiveEdgeIdsKey = prepared.preCachedQuotes
@@ -2200,6 +2318,14 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
               round3a: 0,
             },
             shortCircuitedEmptyFrame: true,
+            r2WitnessFunnel: Object.freeze({
+              originalImpacted: prepared.funnel.originalImpacted,
+              cacheHits: prepared.funnel.cacheHits,
+              witnessHits: prepared.funnel.witnessHits,
+              dirtyProbes: prepared.funnel.dirtyProbes,
+              cappedEdges: 0,
+              unwitnessedEdges: 0,
+            }),
           };
         }
       }
@@ -2211,11 +2337,15 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         measuredIncomplete: boolean;
         round2MeasuredCalled: boolean;
         waveEmitted: boolean;
+        cappedEdges: number;
+        unwitnessedEdges: number;
       } = {
         committedOverlay: null,
         measuredIncomplete: false,
         round2MeasuredCalled: false,
         waveEmitted: false,
+        cappedEdges: 0,
+        unwitnessedEdges: 0,
       };
       const isStillSameEpoch = () =>
         globalClearEpoch === startGlobalClearEpoch &&
@@ -2224,41 +2354,47 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         (!head || head.hash.toLowerCase() === headHashLower);
 
       const evaluator = input.evalBudgetMs !== undefined ? evaluatorFor(input.evalBudgetMs) : defaultEvaluator;
+      const enumCtx: { lastEnumResult?: OverlayEnumerateResult } = {};
       let result: BackrunEvaluationReport;
       try {
-        result = await evaluator.evaluateStateOverride({
-          streamName: input.snapshot.streamName,
-          snapshotSeq: input.snapshot.seq,
-          head: evalHead,
-          stateDiff: input.snapshot.mergedStateDiff,
-          pricedEdgeIds: prepared.dirtyPricedEdgeIds,
-          stateDiffEdgeIds: prepared.dirtyStateDiffEdgeIds,
-          preCachedQuotes: prepared.preCachedQuotes,
-          disabledOverlayEdgeIds: prepared.disabledEdgeIds,
-          ...(input.snapshot.feeRecipient ? { blockFeeRecipient: input.snapshot.feeRecipient } : {}),
-          ...(input.evalBudgetMs !== undefined ? { evalBudgetMs: input.evalBudgetMs } : {}),
-          ...(input.maxProbeEdges !== undefined ? { maxProbeEdges: input.maxProbeEdges } : {}),
-          onRound2Measured: (measured) => {
-            evalState.round2MeasuredCalled = true;
-            if (measured.cappedEdgeIds.length > 0 || measured.deferredEdgeIds.length > 0) {
-              evalState.measuredIncomplete = true;
-            }
-            evalState.committedOverlay = streamCache.commitMeasurement(
-              prepared,
-              measured,
-              (ids) => graph.expandRelatedEdgeIds(ids),
-            );
-          },
-          ...(input.onWaveReady
-            ? {
-                onWaveReady: async (wave) => {
-                  evalState.waveEmitted = true;
-                  await input.onWaveReady!(wave);
-                },
+        result = await stateStreamEnumContext.run(enumCtx, () =>
+          evaluator.evaluateStateOverride({
+            streamName: input.snapshot.streamName,
+            snapshotSeq: input.snapshot.seq,
+            head: evalHead,
+            stateDiff: input.snapshot.mergedStateDiff,
+            pricedEdgeIds: prepared.dirtyPricedEdgeIds,
+            stateDiffEdgeIds: prepared.dirtyStateDiffEdgeIds,
+            preCachedQuotes: prepared.preCachedQuotes,
+            disabledOverlayEdgeIds: prepared.disabledEdgeIds,
+            ...(input.snapshot.feeRecipient ? { blockFeeRecipient: input.snapshot.feeRecipient } : {}),
+            ...(input.evalBudgetMs !== undefined ? { evalBudgetMs: input.evalBudgetMs } : {}),
+            ...(input.maxProbeEdges !== undefined ? { maxProbeEdges: input.maxProbeEdges } : {}),
+            onRound2Measured: (measured) => {
+              evalState.round2MeasuredCalled = true;
+              evalState.cappedEdges += measured.cappedEdgeIds.length;
+              if (measured.cappedEdgeIds.length > 0 || measured.deferredEdgeIds.length > 0) {
+                evalState.measuredIncomplete = true;
               }
-            : {}),
-          ...(input.signal ? { signal: input.signal } : {}),
-        });
+              const prevUnwitnessed = streamCache.unwitnessedFallbacks;
+              evalState.committedOverlay = streamCache.commitMeasurement(
+                prepared,
+                measured,
+                (ids) => graph.expandRelatedEdgeIds(ids),
+              );
+              evalState.unwitnessedEdges += streamCache.unwitnessedFallbacks - prevUnwitnessed;
+            },
+            ...(input.onWaveReady
+              ? {
+                  onWaveReady: async (wave) => {
+                    evalState.waveEmitted = true;
+                    await input.onWaveReady!(wave);
+                  },
+                }
+              : {}),
+            ...(input.signal ? { signal: input.signal } : {}),
+          }),
+        );
       } catch (err) {
         if (isStillSameEpoch()) {
           lastConvergedSnapshotByStream.delete(streamKey);
@@ -2310,7 +2446,28 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         lastConvergedSnapshotByStream.delete(streamKey);
       }
 
-      return result;
+      const r2WitnessFunnel: StateStreamR2WitnessFunnel = Object.freeze({
+        originalImpacted: prepared.funnel.originalImpacted,
+        cacheHits: prepared.funnel.cacheHits,
+        witnessHits: prepared.funnel.witnessHits,
+        dirtyProbes: prepared.funnel.dirtyProbes,
+        cappedEdges: evalState.cappedEdges,
+        unwitnessedEdges: evalState.unwitnessedEdges,
+      });
+      const lastEnum = enumCtx.lastEnumResult;
+      const enumBreakdown: StateStreamEnumBreakdown | undefined = lastEnum
+        ? Object.freeze({
+            closureWaitMs: lastEnum.closureWaitMs ?? 0,
+            closureFallbackNonBlocking: lastEnum.closureFallbackNonBlocking === true,
+            usedFrozenClosure: lastEnum.usedFrozenClosure === true,
+          })
+        : undefined;
+
+      return {
+        ...result,
+        r2WitnessFunnel,
+        ...(enumBreakdown ? { enumBreakdown } : {}),
+      };
     },
     applyPropAmmKeepalive(ev) {
       propAmmCachesByStream.get(normalizeStreamCacheKey(ev.streamName))?.applyKeepalive(ev);
@@ -2359,6 +2516,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     async shutdown() {
       stopped = true;
       unsubscribe();
+      unsubscribeEnumObserver();
       await pricingApplyInFlight?.catch(() => {});
       await authorityRefreshInFlight?.catch(() => {});
       await prewarmInFlight;

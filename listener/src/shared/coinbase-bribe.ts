@@ -164,23 +164,60 @@ export function canPayBribeViaCoinbase(
   );
 }
 
+function fastValidHexToBuffer(hex: string): Buffer | null {
+  if (typeof hex !== "string" || hex.length < 4 || (hex.length & 1) !== 0) return null;
+  if (hex.charCodeAt(0) !== 48 || hex.charCodeAt(1) !== 120) return null; // "0x"
+  const body = hex.slice(2);
+  const buf = Buffer.from(body, "hex");
+  return buf.length * 2 === body.length ? buf : null;
+}
+
 export function decodeBotVmExecuteScript(executeCalldataHex: string): Uint8Array {
-  if (typeof executeCalldataHex !== "string" || !/^0x(?:[0-9a-fA-F]{2})+$/.test(executeCalldataHex)) {
+  const buf = fastValidHexToBuffer(executeCalldataHex);
+  if (!buf) {
     throw new Error("invalid BotVM execute calldata hex");
   }
-  if (executeCalldataHex.length < 10) {
+  if (buf.length < 4) {
     throw new Error("BotVM execute calldata shorter than 4-byte selector");
   }
   const selector = executeCalldataHex.slice(0, 10).toLowerCase();
+  if (selector === BOTVM_EXECUTE_RAW_SELECTOR) {
+    return new Uint8Array(buf.buffer, buf.byteOffset + 4, buf.byteLength - 4);
+  }
   if (selector === BOTVM_EXECUTE_SELECTOR) {
+    // Fast canonical ABI `execute(bytes)` unpack: 4B selector + 32B offset(0x20) + 32B len + bytes.
+    if (buf.length >= 68 && buf[35] === 0x20) {
+      let headerZero = true;
+      for (let i = 4; i < 35; i++) {
+        if (buf[i] !== 0) {
+          headerZero = false;
+          break;
+        }
+      }
+      for (let i = 36; i < 64 && headerZero; i++) {
+        if (buf[i] !== 0) {
+          headerZero = false;
+          break;
+        }
+      }
+      if (headerZero) {
+        const len =
+          ((buf[64]! << 24) >>> 0) +
+          (buf[65]! << 16) +
+          (buf[66]! << 8) +
+          buf[67]!;
+        const paddedLen = (len + 31) & ~31;
+        if (68 + paddedLen === buf.length) {
+          return new Uint8Array(buf.buffer, buf.byteOffset + 68, len);
+        }
+      }
+    }
     const [decoded] = ethers.AbiCoder.defaultAbiCoder().decode(
       ["bytes"],
       "0x" + executeCalldataHex.slice(10),
     );
-    return ethers.getBytes(decoded);
-  }
-  if (selector === BOTVM_EXECUTE_RAW_SELECTOR) {
-    return ethers.getBytes("0x" + executeCalldataHex.slice(10));
+    const fast = fastValidHexToBuffer(decoded);
+    return fast ? new Uint8Array(fast.buffer, fast.byteOffset, fast.byteLength) : ethers.getBytes(decoded);
   }
   throw new Error(`unsupported BotVM execute selector ${selector}`);
 }

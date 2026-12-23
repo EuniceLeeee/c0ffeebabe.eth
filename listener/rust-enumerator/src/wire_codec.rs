@@ -68,6 +68,7 @@ pub const MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE: u8 = 1 << 0;
 pub const MDBX_REQ_FLAG_HAS_DEFAULT_RECORDER_BUNDLE: u8 = 1 << 1; // msg 11
 pub const MDBX_REQ_FLAG_HAS_HARNESS_ADDRS: u8 = 1 << 2; // msg 11
 pub const MDBX_REQ_FLAG_HAS_TWO_STAGE: u8 = 1 << 3; // msg 15
+pub const MDBX_REQ_FLAG_SKIP_WITNESS: u8 = 1 << 4; // msg 11
 
 // MDBX common response header flags (msgs 12, 14, 16)
 pub const MDBX_RESP_FLAG_OK: u8 = 1 << 0;
@@ -130,6 +131,7 @@ pub const MDBX_R3A_TRIAL_GROSS_NEG: u16 = 1 << 5;
 pub const MDBX_R3A_TRIAL_HAS_ERROR: u16 = 1 << 6;
 pub const MDBX_R3A_TRIAL_HAS_PRE_REFUND: u16 = 1 << 7;
 pub const MDBX_R3A_TRIAL_AMOUNT_IS_STR: u16 = 1 << 8;
+pub const MDBX_R3A_TRIAL_NOT_RUN: u16 = 1 << 9;
 
 // BaseAccount field mask
 pub const BASE_ACC_EXISTS_PRESENT: u8 = 1 << 0;
@@ -2400,6 +2402,7 @@ pub struct WireMdbxDirtyEdgeReq {
     pub edges: Vec<WireMdbxDirtyEdgeInput>,
     pub max_threads: Option<usize>,
     pub deadline_ms_from_now: Option<u64>,
+    pub skip_witness: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2589,6 +2592,7 @@ pub struct WireMdbxR3aTrialOutcome {
     pub amount: WireR3aAmount,
     pub ok: bool,
     pub timed_out: bool,
+    pub not_run: bool,
     pub evm_error: Option<String>,
     pub exec: Option<WireR3aExecFields>,
 }
@@ -2733,6 +2737,9 @@ pub fn encode_mdbx_dirty_edge_req(req: &WireMdbxDirtyEdgeReq) -> Vec<u8> {
     if !req.harness_addresses.is_empty() {
         flags |= MDBX_REQ_FLAG_HAS_HARNESS_ADDRS;
     }
+    if req.skip_witness {
+        flags |= MDBX_REQ_FLAG_SKIP_WITNESS;
+    }
     w.write_header(MSG_MDBX_DIRTY_EDGE_REQ, flags);
     w.write_u64(req.chain_id);
     w.write_b256(&req.parent_hash);
@@ -2813,12 +2820,17 @@ pub fn encode_mdbx_dirty_edge_req(req: &WireMdbxDirtyEdgeReq) -> Vec<u8> {
 pub fn decode_mdbx_dirty_edge_req(buf: &[u8]) -> WireResult<WireMdbxDirtyEdgeReq> {
     let mut r = WireReader::new(buf)?;
     let flags = r.read_header(MSG_MDBX_DIRTY_EDGE_REQ)?;
-    if (flags & !0x07) != 0 {
+    let allowed_flags = MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE
+        | MDBX_REQ_FLAG_HAS_DEFAULT_RECORDER_BUNDLE
+        | MDBX_REQ_FLAG_HAS_HARNESS_ADDRS
+        | MDBX_REQ_FLAG_SKIP_WITNESS;
+    if (flags & !allowed_flags) != 0 {
         return Err(WireError::InvalidEnumTag {
             label: "mdbx_dirty_edge_req_flags",
             tag: flags,
         });
     }
+    let skip_witness = (flags & MDBX_REQ_FLAG_SKIP_WITNESS) != 0;
     let chain_id = r.read_u64()?;
     let parent_hash = r.read_b256()?;
     let target_env = read_target_env(&mut r)?;
@@ -2943,6 +2955,7 @@ pub fn decode_mdbx_dirty_edge_req(buf: &[u8]) -> WireResult<WireMdbxDirtyEdgeReq
         edges,
         max_threads,
         deadline_ms_from_now,
+        skip_witness,
     })
 }
 
@@ -3886,10 +3899,15 @@ pub fn encode_mdbx_r3a_resp(resp: &WireMdbxR3aResp) -> Vec<u8> {
             if t.timed_out {
                 tf |= MDBX_R3A_TRIAL_TIMED_OUT;
             }
+            if t.not_run {
+                tf |= MDBX_R3A_TRIAL_NOT_RUN;
+            }
             if t.evm_error.is_some() {
                 tf |= MDBX_R3A_TRIAL_HAS_EVM_ERROR;
             }
-            if let Some(ex) = &t.exec {
+            // Invariant: `not_run` trials NEVER emit exec fields!
+            let exec_to_write = if t.not_run { None } else { t.exec.as_ref() };
+            if let Some(ex) = exec_to_write {
                 tf |= MDBX_R3A_TRIAL_HAS_EXEC_RESULT;
                 if ex.status_ok {
                     tf |= MDBX_R3A_TRIAL_STATUS_OK;
@@ -3915,7 +3933,7 @@ pub fn encode_mdbx_r3a_resp(resp: &WireMdbxR3aResp) -> Vec<u8> {
             if let Some(err) = &t.evm_error {
                 w.write_string_u16(err);
             }
-            if let Some(ex) = &t.exec {
+            if let Some(ex) = exec_to_write {
                 w.write_u64(ex.gas_used);
                 if let Some(pr) = ex.pre_refund_inner_gas_used {
                     w.write_u64(pr);
@@ -4014,7 +4032,10 @@ pub fn decode_mdbx_r3a_resp(buf: &[u8]) -> WireResult<WireMdbxR3aResp> {
         let mut trials = Vec::with_capacity(bounded_cap(t_count, r.remaining(), 4));
         for _ in 0..t_count {
             let tf = r.read_u16()?;
-            if (tf & !0x01ff) != 0 {
+            if (tf & !0x03ff) != 0
+                || ((tf & MDBX_R3A_TRIAL_NOT_RUN) != 0
+                    && (tf & MDBX_R3A_TRIAL_HAS_EXEC_RESULT) != 0)
+            {
                 return Err(WireError::InvalidEnumTag {
                     label: "mdbx_r3a_trial_flags",
                     tag: (tf >> 8) as u8,
@@ -4064,6 +4085,7 @@ pub fn decode_mdbx_r3a_resp(buf: &[u8]) -> WireResult<WireMdbxR3aResp> {
                 amount,
                 ok: (tf & MDBX_R3A_TRIAL_OK) != 0,
                 timed_out: (tf & MDBX_R3A_TRIAL_TIMED_OUT) != 0,
+                not_run: (tf & MDBX_R3A_TRIAL_NOT_RUN) != 0,
                 evm_error,
                 exec,
             });
@@ -4642,9 +4664,29 @@ mod tests {
             ],
             max_threads: Some(8),
             deadline_ms_from_now: Some(250),
+            skip_witness: false,
         };
         let enc_de_req = encode_mdbx_dirty_edge_req(&de_req);
         assert_eq!(decode_mdbx_dirty_edge_req(&enc_de_req).unwrap(), de_req);
+
+        // Verify MDBX_REQ_FLAG_SKIP_WITNESS round-trips with zero extra bytes & preserves legacy compat
+        let mut de_req_skip = de_req.clone();
+        de_req_skip.skip_witness = true;
+        let enc_de_req_skip = encode_mdbx_dirty_edge_req(&de_req_skip);
+        assert_eq!(enc_de_req_skip.len(), enc_de_req.len());
+        assert_eq!(enc_de_req_skip[7], enc_de_req[7] | MDBX_REQ_FLAG_SKIP_WITNESS);
+        assert_eq!(decode_mdbx_dirty_edge_req(&enc_de_req_skip).unwrap(), de_req_skip);
+
+        // Reserved bit 3 (MSG 15 only) and bit 5 must still be rejected on MSG 11
+        let mut bad_de_flags = enc_de_req_skip.clone();
+        bad_de_flags[7] |= MDBX_REQ_FLAG_HAS_TWO_STAGE;
+        assert!(matches!(
+            decode_mdbx_dirty_edge_req(&bad_de_flags),
+            Err(WireError::InvalidEnumTag {
+                label: "mdbx_dirty_edge_req_flags",
+                ..
+            })
+        ));
 
         let de_resp = WireMdbxDirtyEdgeResp {
             ok: true,
@@ -4857,6 +4899,7 @@ mod tests {
                         amount: WireR3aAmount::U256(U256::from(1_000u64)),
                         ok: true,
                         timed_out: false,
+                        not_run: false,
                         evm_error: None,
                         exec: Some(WireR3aExecFields {
                             status_ok: true,
@@ -4874,6 +4917,7 @@ mod tests {
                         amount: WireR3aAmount::Text("custom-label".to_string()),
                         ok: true,
                         timed_out: false,
+                        not_run: false,
                         evm_error: None,
                         exec: Some(WireR3aExecFields {
                             status_ok: false,
@@ -4886,6 +4930,22 @@ mod tests {
                             return_data: Bytes::new(),
                             error: Some("revert".to_string()),
                         }),
+                    },
+                    WireMdbxR3aTrialOutcome {
+                        amount: WireR3aAmount::U256(U256::from(5_000u64)),
+                        ok: true,
+                        timed_out: false,
+                        not_run: true,
+                        evm_error: None,
+                        exec: None,
+                    },
+                    WireMdbxR3aTrialOutcome {
+                        amount: WireR3aAmount::U256(U256::from(10_000u64)),
+                        ok: false,
+                        timed_out: true,
+                        not_run: true,
+                        evm_error: None,
+                        exec: None,
                     },
                 ],
                 two_stage: None,
@@ -5166,6 +5226,7 @@ mod tests {
                         amount: WireR3aAmount::U256(U256::from(10_000u64)),
                         ok: true,
                         timed_out: false,
+                        not_run: false,
                         evm_error: None,
                         exec: Some(WireR3aExecFields {
                             status_ok: false,
@@ -5354,5 +5415,45 @@ mod tests {
         assert_eq!(ts_c1.pruned_stage, Some(WireMdbxR3aPrunedStage::StageA));
         assert_eq!(ts_c1.trials_run, Some(1));
         assert_eq!(encode_mdbx_r3a_resp(&d16_ts2), m16_ts2);
+
+        // 5. MSG 16 `MDBX_R3A_TRIAL_NOT_RUN` invalid flag combo (`NOT_RUN | HAS_EXEC_RESULT`) rejected cleanly!
+        let mut bad_nr = WireWriter::with_capacity(64);
+        bad_nr.write_header(MSG_MDBX_R3A_RESP, MDBX_RESP_FLAG_OK);
+        bad_nr.write_u64(0);
+        bad_nr.write_f64(0.1);
+        bad_nr.write_u16(0);
+        bad_nr.write_u32(1);
+        bad_nr.write_u8(MDBX_R3A_CYC_OUT_OK);
+        bad_nr.write_u16(1); // 1 trial
+        bad_nr.write_u16(
+            MDBX_R3A_TRIAL_OK | MDBX_R3A_TRIAL_NOT_RUN | MDBX_R3A_TRIAL_HAS_EXEC_RESULT,
+        );
+        bad_nr.write_u256(&U256::from(100u64));
+        assert!(matches!(
+            decode_mdbx_r3a_resp(&bad_nr.into_vec()),
+            Err(WireError::InvalidEnumTag {
+                label: "mdbx_r3a_trial_flags",
+                ..
+            })
+        ));
+
+        // 6. Reserved bit 10 (`1 << 10`) on trial flags rejected cleanly!
+        let mut bad_res = WireWriter::with_capacity(64);
+        bad_res.write_header(MSG_MDBX_R3A_RESP, MDBX_RESP_FLAG_OK);
+        bad_res.write_u64(0);
+        bad_res.write_f64(0.1);
+        bad_res.write_u16(0);
+        bad_res.write_u32(1);
+        bad_res.write_u8(MDBX_R3A_CYC_OUT_OK);
+        bad_res.write_u16(1);
+        bad_res.write_u16(MDBX_R3A_TRIAL_OK | (1u16 << 10));
+        bad_res.write_u256(&U256::from(100u64));
+        assert!(matches!(
+            decode_mdbx_r3a_resp(&bad_res.into_vec()),
+            Err(WireError::InvalidEnumTag {
+                label: "mdbx_r3a_trial_flags",
+                ..
+            })
+        ));
     }
 }

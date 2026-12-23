@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   accessSync,
@@ -48,10 +48,17 @@ import {
   type StateStreamShadowClue,
 } from "./orderflow/orderflow-evidence.js";
 import {
-  DEFAULT_STATE_STREAM_FRAMES_READ_MAX_BYTES,
-  parseRecordedLiveStateStreamFramesJsonl,
+  listStateStreamFrameSegmentFiles,
+  listStateStreamFrameSegmentsWithIndices,
+  parseRecordedLiveStateStreamFramesFiles,
+  StateStreamFramesStreamParser,
   type HistoricalStateStreamReplayBundle,
   type ParsedRecordedLiveStateStreamFrames,
+  type RecorderCloseMarker,
+  type RecordedFrameLifecycleEvent,
+  type RecordedUnparentedFrame,
+  type StateStreamRecordingCompletenessStatus,
+  type StateStreamRecordingGapRecord,
 } from "./backrun/state-stream-historical-replay.js";
 import {
   buildFlightRecorderSqliteIndex,
@@ -136,8 +143,17 @@ export interface LoadedLiveRunStateStreamFrames {
   readonly sourceRunId: string | null;
   readonly sourcePath: string | null;
   readonly truncated: boolean;
+  readonly segmentFilesRead?: readonly string[];
   readonly bundles: readonly HistoricalStateStreamReplayBundle[];
   readonly bundlesByBlock: ReadonlyMap<number, readonly HistoricalStateStreamReplayBundle[]>;
+  readonly unparentedFrames?: readonly RecordedUnparentedFrame[];
+  readonly lifecycleByKey?: ReadonlyMap<string, readonly RecordedFrameLifecycleEvent[]>;
+  readonly missingLifecycleKeys?: readonly string[];
+  readonly closeMarker?: RecorderCloseMarker;
+  readonly recordingGaps?: readonly StateStreamRecordingGapRecord[];
+  readonly incompleteRanges?: readonly StateStreamRecordingGapRecord[];
+  readonly hasIncompleteData?: boolean;
+  readonly completenessStatus?: StateStreamRecordingCompletenessStatus;
   readonly stats: ParsedRecordedLiveStateStreamFrames["stats"];
 }
 
@@ -547,52 +563,63 @@ for name in sys.argv[3:]:
 print(json.dumps(out))
 `;
 
-const SUDO_READ_STATE_STREAM_FRAMES_SCRIPT = `
-import json, os, sys
+const SUDO_STATE_STREAM_CHUNK_BYTES = 8 * 1024 * 1024;
+
+const SUDO_LIST_STATE_STREAM_SEGMENTS_SCRIPT = `
+import json, os, re, sys
 run_dir = os.path.realpath(sys.argv[1])
 name = sys.argv[2]
-max_bytes = int(sys.argv[3])
-target_blocks = set(json.loads(sys.argv[4])) if len(sys.argv) > 4 and sys.argv[4] else None
 if name != "state-stream-frames.jsonl" or "/" in name or "\\\\" in name or ".." in name:
-    print(json.dumps({"available": False, "content": "", "truncated": False}))
+    print(json.dumps({"available": False, "segments": []}))
     sys.exit(0)
-p = os.path.join(run_dir, name)
+seg_re = re.compile(r"^state-stream-frames\\.(\\d{4,})\\.jsonl$")
+seg_list = []
+try:
+    for entry in os.listdir(run_dir):
+        idx = -1
+        if entry == name:
+            idx = 0
+        else:
+            m = seg_re.match(entry)
+            if not m:
+                continue
+            idx = int(m.group(1))
+        p = os.path.join(run_dir, entry)
+        if not os.path.isfile(p) or os.path.islink(p):
+            continue
+        real_p = os.path.realpath(p)
+        if not real_p.startswith(run_dir + os.sep):
+            continue
+        seg_list.append({"index": idx, "name": entry, "path": real_p, "size": os.path.getsize(real_p)})
+except Exception:
+    print(json.dumps({"available": False, "segments": []}))
+    sys.exit(0)
+if not seg_list:
+    print(json.dumps({"available": False, "segments": []}))
+    sys.exit(0)
+seg_list.sort(key=lambda item: (item["index"], item["path"]))
+print(json.dumps({"available": True, "segments": seg_list}))
+`;
+
+const SUDO_READ_STATE_STREAM_SEGMENT_CHUNK_SCRIPT = `
+import os, re, sys
+run_dir = os.path.realpath(sys.argv[1])
+seg_name = sys.argv[2]
+offset = int(sys.argv[3])
+length = int(sys.argv[4])
+if not re.match(r"^state-stream-frames(?:\\.\\d{4,})?\\.jsonl$", seg_name) or "/" in seg_name or "\\\\" in seg_name or ".." in seg_name:
+    sys.exit(2)
+p = os.path.join(run_dir, seg_name)
 if not os.path.isfile(p) or os.path.islink(p):
-    print(json.dumps({"available": False, "content": "", "truncated": False}))
-    sys.exit(0)
+    sys.exit(3)
 real_p = os.path.realpath(p)
 if not real_p.startswith(run_dir + os.sep):
-    print(json.dumps({"available": False, "content": "", "truncated": False}))
-    sys.exit(0)
-lines = []
-read_bytes = 0
-truncated = False
+    sys.exit(4)
 with open(real_p, "rb") as fh:
-    for raw_line in fh:
-        if read_bytes + len(raw_line) > max_bytes:
-            truncated = True
-            break
-        read_bytes += len(raw_line)
-        text = raw_line.decode("utf-8", errors="replace").strip()
-        if not text:
-            continue
-        if target_blocks is not None:
-            try:
-                obj = json.loads(text)
-            except Exception:
-                continue
-            if not isinstance(obj, dict):
-                continue
-            if obj.get("type") == "policy":
-                lines.append(text)
-                continue
-            fr = obj.get("frame") if isinstance(obj.get("frame"), dict) else obj
-            tb = fr.get("targetBlock") if isinstance(fr, dict) else None
-            if tb in target_blocks:
-                lines.append(text)
-        else:
-            lines.append(text)
-print(json.dumps({"available": True, "content": "\\n".join(lines), "truncated": truncated}))
+    fh.seek(max(0, offset))
+    data = fh.read(max(0, min(length, 16 * 1024 * 1024)))
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
 `;
 
 const SUDO_READ_SEGMENTS_SCRIPT = `
@@ -788,13 +815,27 @@ function emptyLoadedStateStreamFrames(
     sourceRunId,
     sourcePath,
     truncated: false,
+    segmentFilesRead: Object.freeze([]),
     bundles: Object.freeze([]),
     bundlesByBlock: new Map(),
+    unparentedFrames: Object.freeze([]),
+    lifecycleByKey: new Map(),
+    missingLifecycleKeys: Object.freeze([]),
+    recordingGaps: Object.freeze([]),
+    incompleteRanges: Object.freeze([]),
+    hasIncompleteData: false,
+    completenessStatus: "complete" as const,
     stats: Object.freeze({
       totalLines: 0,
       policyLines: 0,
       parsedFrames: 0,
+      unparentedFrames: 0,
+      lifecycleLines: 0,
+      gapMarkerLines: 0,
       malformedLines: 0,
+      truncatedTailLines: 0,
+      duplicateFramesSkipped: 0,
+      missingLifecycleFrames: 0,
       skippedOutOfFilter: 0,
       blocksCovered: 0,
       streamsCovered: Object.freeze([]),
@@ -802,39 +843,38 @@ function emptyLoadedStateStreamFrames(
   });
 }
 
-function readBoundedRegularUtf8File(
-  filePath: string,
-  maxBytes: number,
-): { readonly available: boolean; readonly content: string; readonly truncated: boolean } {
-  if (!existsSync(filePath)) {
-    return { available: false, content: "", truncated: false };
-  }
-  const st = lstatSync(filePath);
-  if (!st.isFile() || st.isSymbolicLink()) {
-    return { available: false, content: "", truncated: false };
-  }
-  if (st.size <= maxBytes) {
-    return { available: true, content: readFileSync(filePath, "utf8"), truncated: false };
-  }
-  const buf = Buffer.allocUnsafe(maxBytes);
-  const fd = openSync(filePath, "r");
-  let bytesRead = 0;
-  try {
-    bytesRead = readSync(fd, buf, 0, maxBytes, 0);
-  } finally {
-    closeSync(fd);
-  }
-  const raw = buf.subarray(0, bytesRead).toString("utf8");
-  const lastNewline = raw.lastIndexOf("\n");
-  return {
+function finalizeLoadedStateStreamFrames(
+  parsed: ParsedRecordedLiveStateStreamFrames,
+  meta: {
+    readonly sourceRunId: string | null;
+    readonly sourcePath: string;
+    readonly fallbackSegments?: readonly string[];
+  },
+): LoadedLiveRunStateStreamFrames {
+  return Object.freeze({
     available: true,
-    content: lastNewline >= 0 ? raw.slice(0, lastNewline) : raw,
-    truncated: true,
-  };
+    sourceRunId: meta.sourceRunId,
+    sourcePath: meta.sourcePath,
+    truncated: parsed.truncated,
+    segmentFilesRead: parsed.segmentFilesRead ?? meta.fallbackSegments ?? Object.freeze([meta.sourcePath]),
+    bundles: parsed.bundles,
+    bundlesByBlock: parsed.bundlesByBlock,
+    unparentedFrames: parsed.unparentedFrames,
+    lifecycleByKey: parsed.lifecycleByKey,
+    missingLifecycleKeys: parsed.missingLifecycleKeys,
+    ...(parsed.closeMarker ? { closeMarker: parsed.closeMarker } : {}),
+    recordingGaps: parsed.recordingGaps,
+    incompleteRanges: parsed.incompleteRanges,
+    hasIncompleteData: parsed.hasIncompleteData,
+    completenessStatus: parsed.completenessStatus,
+    stats: parsed.stats,
+  });
 }
 
 /**
- * Read recorded `state-stream-frames.jsonl` directly from an explicit file path.
+ * Read recorded `state-stream-frames.jsonl` (and all rotated sibling segments `.0001.jsonl`, ...)
+ * directly from an explicit base file path via chunked streaming so runs > 100 MiB and single
+ * lines > 256 KiB parse cleanly to the final record.
  */
 export function readStateStreamReplayBundlesFromFile(
   filePath: string,
@@ -843,31 +883,204 @@ export function readStateStreamReplayBundlesFromFile(
     readonly fromBlock?: number;
     readonly toBlock?: number;
     readonly maxBytes?: number;
+    readonly requireCloseMarker?: boolean;
+    readonly requireLifecycleCoverage?: boolean;
   },
 ): LoadedLiveRunStateStreamFrames {
   const resolved = resolve(filePath);
-  const maxBytes = opts?.maxBytes ?? DEFAULT_STATE_STREAM_FRAMES_READ_MAX_BYTES;
-  const loaded = readBoundedRegularUtf8File(resolved, maxBytes);
-  if (!loaded.available) return emptyLoadedStateStreamFrames(null, resolved);
-  const parsed = parseRecordedLiveStateStreamFramesJsonl(loaded.content, {
+  const segments = listStateStreamFrameSegmentFiles(resolved);
+  if (segments.length === 0) return emptyLoadedStateStreamFrames(null, resolved);
+  const parsed = parseRecordedLiveStateStreamFramesFiles(resolved, {
     targetBlocks: opts?.targetBlocks,
     fromBlock: opts?.fromBlock,
     toBlock: opts?.toBlock,
+    ...(opts?.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}),
+    ...(opts?.requireCloseMarker !== undefined ? { requireCloseMarker: opts.requireCloseMarker } : {}),
+    ...(opts?.requireLifecycleCoverage !== undefined
+      ? { requireLifecycleCoverage: opts.requireLifecycleCoverage }
+      : {}),
   });
-  return Object.freeze({
-    available: true,
+  return finalizeLoadedStateStreamFrames(parsed, {
     sourceRunId: null,
     sourcePath: resolved,
-    truncated: loaded.truncated,
-    bundles: parsed.bundles,
-    bundlesByBlock: parsed.bundlesByBlock,
-    stats: parsed.stats,
+    fallbackSegments: segments,
+  });
+}
+
+export interface SudoStateStreamSegmentMeta {
+  readonly index: number;
+  readonly name: string;
+  readonly path: string;
+  readonly size: number;
+}
+
+/**
+ * P0-11: Streaming multi-segment reader over child process stdout (`spawn`), eliminating the
+ * 64 MiB `execFileSync` `maxBuffer` ceiling for >100 MiB sudo live-run recordings while keeping
+ * exact segment continuity, `recorder_close` verification, and fail-closed non-zero exit checks.
+ */
+export async function streamStateStreamSegmentsViaSpawnAsync(input: {
+  readonly segments: readonly SudoStateStreamSegmentMeta[];
+  readonly sourceRunId: string | null;
+  readonly sourcePath: string;
+  readonly targetBlocks?: ReadonlySet<number>;
+  readonly fromBlock?: number;
+  readonly toBlock?: number;
+  readonly maxBytes?: number;
+  readonly requireCloseMarker?: boolean;
+  readonly requireLifecycleCoverage?: boolean;
+  readonly spawnSegmentProcess?: (seg: SudoStateStreamSegmentMeta) => ChildProcess;
+}): Promise<LoadedLiveRunStateStreamFrames> {
+  if (input.segments.length === 0) {
+    return emptyLoadedStateStreamFrames(input.sourceRunId, input.sourcePath);
+  }
+  const parser = new StateStreamFramesStreamParser({
+    targetBlocks: input.targetBlocks,
+    fromBlock: input.fromBlock,
+    toBlock: input.toBlock,
+    ...(input.maxBytes !== undefined ? { maxBytes: input.maxBytes } : {}),
+    ...(input.requireCloseMarker !== undefined ? { requireCloseMarker: input.requireCloseMarker } : {}),
+    ...(input.requireLifecycleCoverage !== undefined
+      ? { requireLifecycleCoverage: input.requireLifecycleCoverage }
+      : {}),
+  });
+  parser.checkSegmentContinuity(input.segments);
+
+  let remainingBytes =
+    input.maxBytes !== undefined && Number.isFinite(input.maxBytes) && input.maxBytes > 0
+      ? input.maxBytes
+      : Number.POSITIVE_INFINITY;
+  const spawnProc =
+    input.spawnSegmentProcess ??
+    ((seg: SudoStateStreamSegmentMeta) =>
+      spawn("sudo", ["-n", "cat", seg.path], {
+        stdio: ["ignore", "pipe", "pipe"],
+      }));
+
+  for (const seg of input.segments) {
+    parser.beginSegment({ segmentPath: seg.path, segmentIndex: seg.index });
+    let segTruncated = false;
+    await new Promise<void>((resolveSeg, rejectSeg) => {
+      const child = spawnProc(seg);
+      let stderrText = "";
+      let settled = false;
+      const done = (err?: Error): void => {
+        if (settled) return;
+        settled = true;
+        if (err) rejectSeg(err);
+        else resolveSeg();
+      };
+      child.stdout?.on("data", (chunk: Buffer | string) => {
+        if (segTruncated) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+        const res = parser.feedBufferChunk(buf, remainingBytes);
+        if (Number.isFinite(remainingBytes)) {
+          remainingBytes = Math.max(0, remainingBytes - res.bytesConsumed);
+        }
+        if (res.truncated) {
+          segTruncated = true;
+          try {
+            child.kill("SIGTERM");
+          } catch {
+            // ignore kill race
+          }
+        }
+      });
+      child.stderr?.on("data", (chunk: Buffer | string) => {
+        if (stderrText.length < 4096) {
+          stderrText += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : chunk;
+        }
+      });
+      child.on("error", (err) => {
+        done(new Error(`failed streaming segment ${seg.path}: ${err.message}`));
+      });
+      child.on("close", (code, signal) => {
+        if (segTruncated) {
+          done();
+          return;
+        }
+        if (code !== 0 || signal !== null) {
+          done(
+            new Error(
+              `segment stream exited non-zero for ${seg.path} (code=${code ?? "null"} signal=${signal ?? "null"}): ${stderrText.trim()}`,
+            ),
+          );
+          return;
+        }
+        done();
+      });
+    });
+    parser.endSegment(segTruncated);
+    if (segTruncated) break;
+  }
+
+  return finalizeLoadedStateStreamFrames(parser.finalize(), {
+    sourceRunId: input.sourceRunId,
+    sourcePath: input.sourcePath,
+    fallbackSegments: input.segments.map((s) => s.path),
   });
 }
 
 /**
- * Read recorded `state-stream-frames.jsonl` for a live run (direct fs or read-only scoped sudo)
- * and parse into single-block `HistoricalStateStreamReplayBundle` objects.
+ * Async streaming variant of `readStateStreamReplayBundlesForRun` using `spawn("sudo", ["-n", "cat", segPath])`
+ * on sudo-gated run directories so >100 MiB multi-segment live runs stream cleanly with bounded RAM.
+ */
+export async function readStateStreamReplayBundlesForRunAsync(
+  runInfo: ResolvedLiveRunInfo,
+  opts?: {
+    readonly targetBlocks?: ReadonlySet<number>;
+    readonly fromBlock?: number;
+    readonly toBlock?: number;
+    readonly maxBytes?: number;
+    readonly requireCloseMarker?: boolean;
+    readonly requireLifecycleCoverage?: boolean;
+    readonly listSudoSegments?: () => readonly SudoStateStreamSegmentMeta[];
+    readonly spawnSegmentProcess?: (seg: SudoStateStreamSegmentMeta) => ChildProcess;
+  },
+): Promise<LoadedLiveRunStateStreamFrames> {
+  const fullPath = join(runInfo.runDir, LIVE_RUN_STATE_STREAM_FRAMES_FILE);
+  if (!runInfo.usedSudoReader && !opts?.spawnSegmentProcess && isReadableDirectly(runInfo.runDir)) {
+    const loaded = readStateStreamReplayBundlesFromFile(fullPath, opts);
+    if (!loaded.available) return emptyLoadedStateStreamFrames(runInfo.runId, fullPath);
+    return Object.freeze({
+      ...loaded,
+      sourceRunId: runInfo.runId,
+    });
+  }
+
+  const segments: readonly SudoStateStreamSegmentMeta[] = opts?.listSudoSegments
+    ? opts.listSudoSegments()
+    : (() => {
+        const listed = runScopedSudoPythonJson<{
+          readonly available: boolean;
+          readonly segments?: readonly SudoStateStreamSegmentMeta[];
+        }>(SUDO_LIST_STATE_STREAM_SEGMENTS_SCRIPT, [
+          runInfo.runDir,
+          LIVE_RUN_STATE_STREAM_FRAMES_FILE,
+        ]);
+        return listed.available && Array.isArray(listed.segments) ? listed.segments : [];
+      })();
+  if (segments.length === 0) {
+    return emptyLoadedStateStreamFrames(runInfo.runId, fullPath);
+  }
+  return streamStateStreamSegmentsViaSpawnAsync({
+    segments,
+    sourceRunId: runInfo.runId,
+    sourcePath: fullPath,
+    targetBlocks: opts?.targetBlocks,
+    fromBlock: opts?.fromBlock,
+    toBlock: opts?.toBlock,
+    maxBytes: opts?.maxBytes,
+    requireCloseMarker: opts?.requireCloseMarker,
+    requireLifecycleCoverage: opts?.requireLifecycleCoverage,
+    spawnSegmentProcess: opts?.spawnSegmentProcess,
+  });
+}
+
+/**
+ * Read recorded `state-stream-frames.jsonl` + all rotated segments for a live run (direct fs or
+ * chunked streaming sudo with NO 64 MiB single-buffer ceiling) and parse into single-block
+ * `HistoricalStateStreamReplayBundle` objects.
  * Returns `available: false` cleanly for historical runs recorded before frame logging existed.
  */
 export function readStateStreamReplayBundlesForRun(
@@ -877,46 +1090,99 @@ export function readStateStreamReplayBundlesForRun(
     readonly fromBlock?: number;
     readonly toBlock?: number;
     readonly maxBytes?: number;
+    readonly requireCloseMarker?: boolean;
+    readonly requireLifecycleCoverage?: boolean;
   },
 ): LoadedLiveRunStateStreamFrames {
-  const maxBytes = opts?.maxBytes ?? DEFAULT_STATE_STREAM_FRAMES_READ_MAX_BYTES;
   const fullPath = join(runInfo.runDir, LIVE_RUN_STATE_STREAM_FRAMES_FILE);
-  let loaded: { readonly available: boolean; readonly content: string; readonly truncated: boolean };
-
   if (!runInfo.usedSudoReader && isReadableDirectly(runInfo.runDir)) {
-    loaded = readBoundedRegularUtf8File(fullPath, maxBytes);
-  } else {
-    const targetList =
-      opts?.targetBlocks && opts.targetBlocks.size > 0
-        ? JSON.stringify([...opts.targetBlocks].sort((a, b) => a - b))
-        : "";
-    loaded = runScopedSudoPythonJson<{
-      readonly available: boolean;
-      readonly content: string;
-      readonly truncated: boolean;
-    }>(SUDO_READ_STATE_STREAM_FRAMES_SCRIPT, [
-      runInfo.runDir,
-      LIVE_RUN_STATE_STREAM_FRAMES_FILE,
-      String(maxBytes),
-      targetList,
-    ]);
+    const loaded = readStateStreamReplayBundlesFromFile(fullPath, opts);
+    if (!loaded.available) return emptyLoadedStateStreamFrames(runInfo.runId, fullPath);
+    return Object.freeze({
+      ...loaded,
+      sourceRunId: runInfo.runId,
+    });
   }
-  if (!loaded.available) {
+
+  // P0-11: List rotated segments via tiny JSON call, then stream each segment in bounded 8 MiB
+  // binary chunks straight into StateStreamFramesStreamParser (zero 64 MiB maxBuffer ceiling!).
+  const listed = runScopedSudoPythonJson<{
+    readonly available: boolean;
+    readonly segments?: readonly SudoStateStreamSegmentMeta[];
+  }>(SUDO_LIST_STATE_STREAM_SEGMENTS_SCRIPT, [
+    runInfo.runDir,
+    LIVE_RUN_STATE_STREAM_FRAMES_FILE,
+  ]);
+  const segments = listed.available && Array.isArray(listed.segments) ? listed.segments : [];
+  if (segments.length === 0) {
     return emptyLoadedStateStreamFrames(runInfo.runId, fullPath);
   }
-  const parsed = parseRecordedLiveStateStreamFramesJsonl(loaded.content, {
+
+  const parser = new StateStreamFramesStreamParser({
     targetBlocks: opts?.targetBlocks,
     fromBlock: opts?.fromBlock,
     toBlock: opts?.toBlock,
+    ...(opts?.maxBytes !== undefined ? { maxBytes: opts.maxBytes } : {}),
+    ...(opts?.requireCloseMarker !== undefined ? { requireCloseMarker: opts.requireCloseMarker } : {}),
+    ...(opts?.requireLifecycleCoverage !== undefined
+      ? { requireLifecycleCoverage: opts.requireLifecycleCoverage }
+      : {}),
   });
-  return Object.freeze({
-    available: true,
+  parser.checkSegmentContinuity(segments);
+
+  let remainingBytes =
+    opts?.maxBytes !== undefined && Number.isFinite(opts.maxBytes) && opts.maxBytes > 0
+      ? opts.maxBytes
+      : Number.POSITIVE_INFINITY;
+  for (const seg of segments) {
+    parser.beginSegment({ segmentPath: seg.path, segmentIndex: seg.index });
+    let offset = 0;
+    let segTruncated = false;
+    while (offset < seg.size || (seg.size === 0 && offset === 0)) {
+      if (Number.isFinite(remainingBytes) && remainingBytes <= 0) {
+        if (offset < seg.size) segTruncated = true;
+        break;
+      }
+      const chunkLen = Number.isFinite(remainingBytes)
+        ? Math.min(SUDO_STATE_STREAM_CHUNK_BYTES, Math.max(1, Math.floor(remainingBytes)))
+        : SUDO_STATE_STREAM_CHUNK_BYTES;
+      const chunkBuf = execFileSync(
+        "sudo",
+        [
+          "-n",
+          "python3",
+          "-c",
+          SUDO_READ_STATE_STREAM_SEGMENT_CHUNK_SCRIPT,
+          runInfo.runDir,
+          seg.name,
+          String(offset),
+          String(chunkLen),
+        ],
+        {
+          maxBuffer: SUDO_STATE_STREAM_CHUNK_BYTES * 2,
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      if (chunkBuf.length === 0) break;
+      offset += chunkBuf.length;
+      const res = parser.feedBufferChunk(chunkBuf, remainingBytes);
+      if (Number.isFinite(remainingBytes)) {
+        remainingBytes = Math.max(0, remainingBytes - res.bytesConsumed);
+        if (res.truncated || (remainingBytes <= 0 && offset < seg.size)) {
+          segTruncated = true;
+          break;
+        }
+      }
+      if (chunkBuf.length < chunkLen) break;
+    }
+    parser.endSegment(segTruncated);
+    if (segTruncated) break;
+  }
+
+  return finalizeLoadedStateStreamFrames(parser.finalize(), {
     sourceRunId: runInfo.runId,
     sourcePath: fullPath,
-    truncated: loaded.truncated,
-    bundles: parsed.bundles,
-    bundlesByBlock: parsed.bundlesByBlock,
-    stats: parsed.stats,
+    fallbackSegments: segments.map((s) => s.path),
   });
 }
 
@@ -986,9 +1252,19 @@ export function findRecordedStateStreamBundlesForBlocks(input: {
   let totalLines = 0;
   let policyLines = 0;
   let parsedFrames = 0;
+  let unparentedFramesCount = 0;
+  let lifecycleLines = 0;
+  let gapMarkerLines = 0;
   let malformedLines = 0;
+  let truncatedTailLines = 0;
+  let duplicateFramesSkipped = 0;
+  let missingLifecycleFrames = 0;
   let skippedOutOfFilter = 0;
   const streamsSet = new Set<string>();
+  const allUnparented: RecordedUnparentedFrame[] = [];
+  const allMissingLifecycleKeys: string[] = [];
+  const allGaps: StateStreamRecordingGapRecord[] = [];
+  const allSegments: string[] = [];
 
   for (const entry of candidates) {
     if (remaining.size === 0) break;
@@ -1008,9 +1284,19 @@ export function findRecordedStateStreamBundlesForBlocks(input: {
       totalLines += res.stats.totalLines;
       policyLines += res.stats.policyLines;
       parsedFrames += res.stats.parsedFrames;
+      unparentedFramesCount += res.stats.unparentedFrames;
+      lifecycleLines += res.stats.lifecycleLines;
+      gapMarkerLines += res.stats.gapMarkerLines;
       malformedLines += res.stats.malformedLines;
+      truncatedTailLines += res.stats.truncatedTailLines;
+      duplicateFramesSkipped += res.stats.duplicateFramesSkipped;
+      missingLifecycleFrames += res.stats.missingLifecycleFrames;
       skippedOutOfFilter += res.stats.skippedOutOfFilter;
       for (const s of res.stats.streamsCovered) streamsSet.add(s);
+      if (res.segmentFilesRead) allSegments.push(...res.segmentFilesRead);
+      if (res.unparentedFrames) allUnparented.push(...res.unparentedFrames);
+      if (res.missingLifecycleKeys) allMissingLifecycleKeys.push(...res.missingLifecycleKeys);
+      if (res.recordingGaps) allGaps.push(...res.recordingGaps);
       if (res.bundlesByBlock.size > 0) {
         matchedRunIds.push(entry.runId);
         if (res.sourcePath) matchedPaths.push(res.sourcePath);
@@ -1021,8 +1307,17 @@ export function findRecordedStateStreamBundlesForBlocks(input: {
           }
         }
       }
-    } catch {
-      // Non-fatal: continue searching other runs.
+    } catch (err) {
+      allGaps.push(
+        Object.freeze({
+          reason: "write_error",
+          runId: entry.runId,
+          segmentPath: join(entry.runDir, LIVE_RUN_STATE_STREAM_FRAMES_FILE),
+          lostCount: 1,
+          timestampMs: Date.now(),
+          errorMessage: `failed reading state-stream frames for run ${entry.runId}: ${err instanceof Error ? err.message : String(err)}`,
+        }),
+      );
     }
   }
 
@@ -1030,18 +1325,33 @@ export function findRecordedStateStreamBundlesForBlocks(input: {
   for (const blk of [...mergedByBlock.keys()].sort((a, b) => a - b)) {
     mergedBundles.push(...mergedByBlock.get(blk)!);
   }
+  const frozenGaps = Object.freeze(allGaps);
+  const hasIncompleteData = anyTruncated || frozenGaps.length > 0;
   return Object.freeze({
     available: anyAvailable,
     sourceRunId: matchedRunIds.length > 0 ? matchedRunIds.join(",") : null,
     sourcePath: matchedPaths.length > 0 ? matchedPaths.join(",") : null,
     truncated: anyTruncated,
+    segmentFilesRead: Object.freeze(allSegments),
     bundles: Object.freeze(mergedBundles),
     bundlesByBlock: mergedByBlock,
+    unparentedFrames: Object.freeze(allUnparented),
+    missingLifecycleKeys: Object.freeze(allMissingLifecycleKeys),
+    recordingGaps: frozenGaps,
+    incompleteRanges: frozenGaps,
+    hasIncompleteData,
+    completenessStatus: hasIncompleteData ? "incomplete_unknown" : "complete",
     stats: Object.freeze({
       totalLines,
       policyLines,
       parsedFrames,
+      unparentedFrames: unparentedFramesCount,
+      lifecycleLines,
+      gapMarkerLines,
       malformedLines,
+      truncatedTailLines,
+      duplicateFramesSkipped,
+      missingLifecycleFrames,
       skippedOutOfFilter,
       blocksCovered: mergedByBlock.size,
       streamsCovered: Object.freeze([...streamsSet].sort()),

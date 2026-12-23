@@ -12,20 +12,25 @@ import {
   PAMM_OVERLAY_MODES,
   PRODUCTION_LIVE_STRATEGY_MATRIX,
   RunWindow,
+  SHARED_STARTUP_CACHE_DIR,
+  SHARED_STARTUP_CACHE_FILES,
   STRATEGIES,
   buildRunConfigForStartAndSupervise,
   classifyStopReason,
   evaluateContinuationJournalCompatibility,
   failureEvidence,
+  isSharedStartupCacheEnabled,
   makeRunConfig,
   parseArguments,
   parseRpcFileEndpoints,
   permitModeForStrategy,
+  persistSharedStartupCaches,
   readWalletBalance,
   receiveKey,
   redactLauncherLine,
   resolveResumePrices,
   resolveStrategyPammOverlayMode,
+  seedSharedStartupCaches,
   shaFile,
   strategyRequiresMevBlockerKey,
   verifyLaunchProtocolAcceptance,
@@ -1308,4 +1313,24 @@ test('SqlPublications exact conservation accounts for dormant State-Stream stand
   assert.throws(() =>
     bad.observe(`[searcher/sql-startup-intake] ${JSON.stringify({ rows: 100, sourceBlock: 90, identityMode: 'source-lazy-on-quote', sourceBound: 0, candidateDirections: 94, unavailable: 6, stateStreamStandby: 2 })}`, now0 + 4),
   );
+});
+
+test('shared startup cache helpers keep runDir self-contained and wire supervise seed/persist hooks', () => {
+  assert.equal(SHARED_STARTUP_CACHE_DIR, '/opt/mev-cloud/manual-live/shared-startup-cache');
+  assert.deepEqual([...SHARED_STARTUP_CACHE_FILES], ['program-bindings-cache.json', 'sql-topology-cache.json']);
+  assert.equal(typeof seedSharedStartupCaches, 'function');
+  assert.equal(typeof persistSharedStartupCaches, 'function');
+  assert.equal(isSharedStartupCacheEnabled({}), true);
+  assert.equal(isSharedStartupCacheEnabled({ SEARCHER_SHARED_STARTUP_CACHE: '0' }), false);
+
+  const launcherSrc = readFileSync(new URL('./bounded-live-launcher.mjs', import.meta.url), 'utf8');
+  const superviseSrc = launcherSrc.slice(launcherSrc.indexOf('async function supervise('), launcherSrc.indexOf('\nexport async function main('));
+  const seedPos = superviseSrc.indexOf('seedSharedStartupCaches(');
+  const spawnPos = superviseSrc.indexOf('child = spawn(');
+  const caughtUpPos = superviseSrc.indexOf('"phase":"caught-up"');
+  const finallyPos = superviseSrc.indexOf('} finally {');
+  const shutdownPersistPos = superviseSrc.indexOf('persistSharedStartupCaches(', finallyPos);
+  assert(seedPos > 0 && seedPos < spawnPos, 'seedSharedStartupCaches must run before child spawn');
+  assert(caughtUpPos > spawnPos, 'caught-up persist hook must be wired in child stdout observer');
+  assert(shutdownPersistPos > finallyPos, 'persistSharedStartupCaches must be wired in finally shutdown hook');
 });
