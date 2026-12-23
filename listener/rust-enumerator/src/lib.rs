@@ -17,11 +17,13 @@ use num_integer::Integer;
 
 mod closure;
 mod fast_sign;
+pub mod flight_recorder;
 mod inproc_revm;
 mod joint_dfs;
 mod keccak;
 
 pub use fast_sign::{AccessListItemInput, FastSignEip1559Input, FastSignEip1559Output};
+pub use flight_recorder::{FlightRecorderStats, NativeFlightRecorder};
 pub use inproc_revm::InProcessRevmEngine;
 
 const NONE: u32 = u32::MAX;

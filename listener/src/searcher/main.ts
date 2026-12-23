@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { resolve, isAbsolute } from "node:path";
+import { dirname, join, resolve, isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ethers } from "ethers";
 import { resolveLiveSqlInputPathHops, resolveLiveStartupRevertFilter } from "./live-sql-pricing-admission.js";
@@ -45,6 +45,10 @@ import {
 import {
   resolveOrderflowJournalDirFromContinuationDir,
 } from "./orderflow/observed-orderflow-journal.js";
+import {
+  resolveFlightRecorderEnabled,
+  VictimFlightRecorder,
+} from "./backrun/victim-flight-recorder.js";
 import { createBundleRouter, type BundleRouter } from "./execution/bundle-router.js";
 import { ContinuationMismatchError } from "./blockscan-live-continuation.js";
 import { liveExecutionSigner } from "./live-signer.js";
@@ -449,6 +453,7 @@ async function main(): Promise<void> {
     if (blindProductionAudit) throw new Error("SEARCHER_BACKRUN_TRIGGER is incompatible with blind production audit");
   }
   let backrunTriggerHandle: MevBlockerBackrunTrigger | undefined;
+  let sharedFlightRecorder: VictimFlightRecorder | undefined;
 
   const sharedOrderflowJournalDir = enableBlockScan
     ? resolveOrderflowJournalDirFromContinuationDir(
@@ -928,6 +933,27 @@ async function main(): Promise<void> {
     blockScanRuntimeLoop.schedule(startupHead);
     rearmHeadWatchdog(false);
     const sharedOrderflowJournal = productionRuntime.orderflowJournal;
+    const flightRecorderRoot =
+      process.env.SEARCHER_FLIGHT_RECORDER_DIR?.trim() ||
+      (process.env.SEARCHER_EVENTS_PATH?.trim()
+        ? join(dirname(process.env.SEARCHER_EVENTS_PATH.trim()), "flight-recorder")
+        : process.env.SEARCHER_BACKRUN_SHADOW_LOG?.trim()
+          ? join(dirname(process.env.SEARCHER_BACKRUN_SHADOW_LOG.trim()), "flight-recorder")
+          : null);
+    if (flightRecorderRoot && resolveFlightRecorderEnabled(process.env)) {
+      try {
+        sharedFlightRecorder = new VictimFlightRecorder({
+          directory: flightRecorderRoot,
+          releaseCommit: process.env.SEARCHER_RUNTIME_COMMIT?.trim() || undefined,
+          botvmAddress: config.botvmAddress,
+        });
+      } catch (frErr) {
+        console.warn(
+          `[searcher/flight-recorder] disabled due to init error: ${frErr instanceof Error ? frErr.message : String(frErr)}`,
+        );
+        sharedFlightRecorder = undefined;
+      }
+    }
     const closeAndRecordOrderflowJournal = async (): Promise<void> => {
       try {
         await productionRuntime.closeOrderflowJournal();
@@ -951,6 +977,7 @@ async function main(): Promise<void> {
         env: process.env,
         evidence: recordSubmissionEvidence,
         sharedOrderflowJournal,
+        ...(sharedFlightRecorder ? { flightRecorder: sharedFlightRecorder } : {}),
         signal: blockScanRuntimeAbort.signal,
       }).then(async (handle) => {
         backrunTriggerHandle = {
@@ -1030,6 +1057,9 @@ async function main(): Promise<void> {
       // Keep recording receipts while existing runtime workers drain; never start new trading work.
       try { await submissionFollowup?.close(); }
       catch { console.warn("[searcher/live] submission follow-up evidence incomplete at shutdown"); }
+      // Close flight-recorder idempotently after trading & journal flushes; never build SQLite synchronously on SIGTERM.
+      try { sharedFlightRecorder?.close(); }
+      catch { /* never fail shutdown on telemetry close */ }
     })();
     return stopRuntimePromise;
   };
