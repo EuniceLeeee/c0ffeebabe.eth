@@ -37,7 +37,7 @@ const COMMON_TOKEN_NOISE_ADDRESSES = new Set<string>([
   "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599", // WBTC
 ]);
 
-/** Lending/liquidation event topic0s excluded from strict closed-loop atomic arbitrage classification. */
+/** Lending/liquidation & signed user-intent settlement event topic0s excluded from strict closed-loop atomic arbitrage classification. */
 const LENDING_LIQUIDATION_TOPIC0S = new Set<string>([
   "0xe413a321e8681d831f4dbccbca790d2952b56f977908e45be37335533e005286", // Aave V2/V3 / Spark LiquidationCall
   "0xa4946ede45d0c6f06a0f5ce92c9ad3b4751452d2fe0e25010783bcab57a67e41", // Morpho Blue Liquidate
@@ -45,6 +45,7 @@ const LENDING_LIQUIDATION_TOPIC0S = new Set<string>([
   "0x9850ab1af75177e4a9201c65a2cf7976d5d28e40ef63494b44366f86b2f9412e", // Compound V3 AbsorbCollateral
   "0xf891b2a411b0e66a5f0a6ff1368670fefa287a13f541eb633a386a1a9cc7046b", // Compound V3 BuyCollateral
   "0x5b6a0c66c3f6f769d9e7794e8777db813656c2a246874a98817673c2a60b0f1b", // Euler Liquidate
+  "0xa07a543ab8a018198e99ca0184c93fe9050a79400a0a723441f84de1d972cc17", // CoW Protocol GPv2Settlement Trade (user intent)
 ]);
 
 export interface CatalogPoolStatusEntry {
@@ -711,34 +712,82 @@ export function isStrictClosedLoopAtomicFromReceiptAndTrace(input: {
   readonly priorBlockReceipts: readonly MinimalReceiptLike[];
 }): boolean {
   if (input.status !== undefined && Number(BigInt(input.status)) !== 1) return false;
+  const netByAddr = new Map<string, Map<string, bigint>>();
+  const addNet = (addr: string, token: string, delta: bigint): void => {
+    if (delta === 0n) return;
+    let m = netByAddr.get(addr);
+    if (!m) {
+      m = new Map<string, bigint>();
+      netByAddr.set(addr, m);
+    }
+    m.set(token, (m.get(token) ?? 0n) + delta);
+  };
   for (const log of input.receiptLogs) {
     const t0 = log.topics[0]?.toLowerCase();
     if (t0 && LENDING_LIQUIDATION_TOPIC0S.has(t0)) return false;
+    if (t0 === TRANSFER_TOPIC && log.topics.length === 3 && log.data && log.data.length >= 66) {
+      const token = log.address.toLowerCase();
+      const tFrom = topicAddress(log.topics[1]);
+      const tTo = topicAddress(log.topics[2]);
+      const amt = parseHexBigInt(log.data);
+      if (tFrom && tTo && amt > 0n) {
+        addNet(tFrom, token, -amt);
+        addNet(tTo, token, amt);
+      }
+    }
   }
   const actors = actorSet(input.txFrom, input.txTo);
   const minerLower = input.blockMiner.toLowerCase();
   const pools = new Set<string>(extractPoolResourcesFromLogs(input.receiptLogs, actors));
-  const walkTargets = (node: CallTraceFrame | null | undefined): void => {
+  const calledNonStatic = new Set<string>();
+  const walkTrace = (node: CallTraceFrame | null | undefined): void => {
     if (!node || node.error) return;
+    const fType = (node.type ?? "CALL").toUpperCase();
+    if (fType === "STATICCALL") return;
+    const fromLow =
+      typeof node.from === "string" && /^0x[0-9a-fA-F]{40}$/.test(node.from) ? node.from.toLowerCase() : null;
     const toLow =
       typeof node.to === "string" && /^0x[0-9a-fA-F]{40}$/.test(node.to) ? node.to.toLowerCase() : null;
-    if (
-      toLow &&
-      typeof node.input === "string" &&
-      node.input.length >= 10 &&
-      !actors.has(toLow) &&
-      toLow !== minerLower &&
-      !COMMON_TOKEN_NOISE_ADDRESSES.has(toLow) &&
-      !isEvmPrecompileAddress(toLow)
-    ) {
-      const sel = node.input.slice(0, 10).toLowerCase();
-      if (!SKIPPED_UTILITY_SELECTORS.has(sel)) pools.add(toLow);
+    if (toLow) calledNonStatic.add(toLow);
+    if (fType !== "DELEGATECALL" && fromLow && toLow && fromLow !== WETH_ADDRESS && toLow !== WETH_ADDRESS) {
+      const val = parseHexBigInt(node.value);
+      if (val > 0n) {
+        addNet(fromLow, NATIVE_ETH_SENTINEL, -val);
+        addNet(toLow, NATIVE_ETH_SENTINEL, val);
+      }
     }
     if (Array.isArray(node.calls)) {
-      for (const ch of node.calls) walkTargets(ch);
+      for (const ch of node.calls) walkTrace(ch);
     }
   };
-  walkTargets(input.callTrace);
+  walkTrace(input.callTrace);
+
+  // Add real net-inventory-exchanging 0-log pools (e.g. PropAMMs / PMMs) without counting pass-through
+  // routers/flashloan vaults (which have netDelta == 0), and record one-sided passive external senders
+  // (used below ONLY when actors have zero ETH/WETH gross profit, so split-pocket PSMs/PropAMM vaults
+  // on genuine ETH-profit arbs are never false-rejected).
+  let hasOneSidedPassiveSender = false;
+  for (const [addr, tokMap] of netByAddr) {
+    if (addr === ZERO_ADDRESS || addr === WETH_ADDRESS || addr === minerLower || actors.has(addr)) continue;
+    let hasNetOut = false;
+    let hasNetIn = false;
+    let negTok: string | null = null;
+    let posTok: string | null = null;
+    for (const [tok, delta] of tokMap) {
+      if (delta < -DUST_WEI) {
+        hasNetOut = true;
+        negTok = tok;
+      } else if (delta > DUST_WEI) {
+        hasNetIn = true;
+        posTok = tok;
+      }
+    }
+    if (hasNetOut && hasNetIn && negTok !== posTok) {
+      pools.add(addr);
+    } else if (hasNetOut && !hasNetIn && !calledNonStatic.has(addr)) {
+      hasOneSidedPassiveSender = true;
+    }
+  }
   pools.delete(minerLower);
   if (pools.size < 2) return false;
 
@@ -763,51 +812,50 @@ export function isStrictClosedLoopAtomicFromReceiptAndTrace(input: {
   // `computeEthWethGrossProfit` does NOT deduct `coinbaseInternalBribeWei` from `nativeDelta`,
   // so `profit.ethWethGrossWei` is already gross ETH+WETH before coinbase bribe.
   const ethEquivBeforeBribe = profit.ethWethGrossWei;
+  if (ethEquivBeforeBribe > 0n) return true;
+  if (hasOneSidedPassiveSender) return false;
   let positiveNonWethCount = 0;
   for (const d of profit.erc20Deltas.values()) {
     if (d > DUST_WEI) positiveNonWethCount++;
   }
-  if (positiveNonWethCount === 0) {
-    if (ethEquivBeforeBribe > 0n) return true;
-    if (ethEquivBeforeBribe === 0n && profit.coinbaseInternalBribeWei > 0n) return true;
-    // Handle profit-sweep to a separate treasury EOA (neither txFrom nor txTo) when the bot
-    // actively received any ERC-20 (WETH, USDT, USDC, etc.) from a pool and swept its net profit
-    // out in the same tx, leaving zero net balance delta on `actors`.
-    if (ethEquivBeforeBribe === 0n) {
-      const senders = new Set<string>();
-      for (const log of input.receiptLogs) {
-        if (log.topics[0]?.toLowerCase() !== TRANSFER_TOPIC || log.topics.length < 3) continue;
-        const tFrom = topicAddress(log.topics[1]);
-        if (tFrom) senders.add(tFrom);
-      }
-      const receivedFromPoolByToken = new Set<string>();
-      const sweptToTreasuryByToken = new Set<string>();
-      for (const log of input.receiptLogs) {
-        if (log.topics[0]?.toLowerCase() !== TRANSFER_TOPIC || log.topics.length < 3) continue;
-        const token = log.address.toLowerCase();
-        const tFrom = topicAddress(log.topics[1]);
-        const tTo = topicAddress(log.topics[2]);
-        const amt = parseHexBigInt(log.data);
-        if (!tFrom || !tTo || amt <= 0n) continue;
-        if (!actors.has(tFrom) && actors.has(tTo)) receivedFromPoolByToken.add(token);
-        if (
-          (actors.has(tFrom) || pools.has(tFrom)) &&
-          !actors.has(tTo) &&
-          !pools.has(tTo) &&
-          !senders.has(tTo) &&
-          tTo !== minerLower
-        ) {
-          sweptToTreasuryByToken.add(token);
+  if (positiveNonWethCount >= 1 && ethEquivBeforeBribe >= 0n) return true;
+  if (positiveNonWethCount === 0 && ethEquivBeforeBribe === 0n) {
+    // Handle profit-sweep to a separate treasury EOA (neither txFrom nor txTo) ONLY when
+    // `actors` both sent `token` to a pool/counterparty AND received strictly MORE back from
+    // pools than it swept (0 < swept < poolIn), ruling out 100% pass-through aggregator routers!
+    const senders = new Set<string>();
+    const actorOutByTok = new Map<string, bigint>();
+    const actorInFromPoolByTok = new Map<string, bigint>();
+    const sweptToTreasuryByTok = new Map<string, bigint>();
+    for (const log of input.receiptLogs) {
+      if (log.topics[0]?.toLowerCase() !== TRANSFER_TOPIC || log.topics.length !== 3) continue;
+      const tFrom = topicAddress(log.topics[1]);
+      if (tFrom) senders.add(tFrom);
+    }
+    for (const log of input.receiptLogs) {
+      if (log.topics[0]?.toLowerCase() !== TRANSFER_TOPIC || log.topics.length !== 3 || !log.data || log.data.length < 66) continue;
+      const token = log.address.toLowerCase();
+      const tFrom = topicAddress(log.topics[1]);
+      const tTo = topicAddress(log.topics[2]);
+      const amt = parseHexBigInt(log.data);
+      if (!tFrom || !tTo || amt <= 0n) continue;
+      if (!actors.has(tFrom) && actors.has(tTo)) {
+        actorInFromPoolByTok.set(token, (actorInFromPoolByTok.get(token) ?? 0n) + amt);
+      } else if (actors.has(tFrom) && !actors.has(tTo)) {
+        if (!pools.has(tTo) && !senders.has(tTo) && tTo !== minerLower) {
+          sweptToTreasuryByTok.set(token, (sweptToTreasuryByTok.get(token) ?? 0n) + amt);
+        } else {
+          actorOutByTok.set(token, (actorOutByTok.get(token) ?? 0n) + amt);
         }
       }
-      for (const tok of receivedFromPoolByToken) {
-        if (sweptToTreasuryByToken.has(tok)) return true;
+    }
+    for (const [tok, swept] of sweptToTreasuryByTok) {
+      const poolIn = actorInFromPoolByTok.get(tok) ?? 0n;
+      const poolOut = actorOutByTok.get(tok) ?? 0n;
+      if (poolOut > 0n && poolIn > 0n && swept > 0n && swept < poolIn) {
+        return true;
       }
     }
-    return false;
-  }
-  if (positiveNonWethCount === 1) {
-    return ethEquivBeforeBribe >= 0n;
   }
   return false;
 }

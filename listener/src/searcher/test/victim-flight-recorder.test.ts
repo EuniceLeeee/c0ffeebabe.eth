@@ -1371,3 +1371,82 @@ test("Astra P0 #11 & #13: zero-payload S0/S1/S2 prefix lookup & strict FamilyCal
   assert.ok(prodPolicy.wrapperTargets.size >= 4);
   assert.ok(prodPolicy.internalSubSelectorsByFamily.size >= 2);
 });
+
+test("Double-blind 7b71de09 regressions: CoW/passive-user/zero-gross-cb excluded, multi-dust ETH arb kept, zero-net router/flashloan not uncovered", () => {
+  const WETH = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+  const USDC = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+  const DAI = "0x6b175474e89094c44da98b954eedeac495271d0f";
+  const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+  const SWAP_TOPIC = "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67";
+  const COW_TRADE_TOPIC = "0xa07a543ab8a018198e99ca0184c93fe9050a79400a0a723441f84de1d972cc17";
+  const pad32 = (addr: string) => `0x${addr.toLowerCase().replace(/^0x/, "").padStart(64, "0")}`;
+  const amt32 = (v: bigint) => `0x${v.toString(16).padStart(64, "0")}`;
+  const botFrom = "0x1111111111111111111111111111111111111111";
+  const botTo = "0x2222222222222222222222222222222222222222";
+  const poolA = "0x3333333333333333333333333333333333333333";
+  const poolB = "0x4444444444444444444444444444444444444444";
+  const passiveUser = "0x5555555555555555555555555555555555555555";
+  const miner = "0x4838b106fce9647bdf1e7877bf73ce8b0bad5f97";
+
+  // 1. Multi-token positive dust alongside positive ETH gross profit (e.g. 26685496#66 / 26685487#1) => TRUE
+  const multiDustLogs = [
+    { address: poolA, topics: [SWAP_TOPIC], data: "0x" },
+    { address: WETH, topics: [TRANSFER_TOPIC, pad32(botTo), pad32(poolA)], data: amt32(10n * 10n ** 18n) },
+    { address: USDC, topics: [TRANSFER_TOPIC, pad32(poolA), pad32(botTo)], data: amt32(30_000_000_000n) },
+    { address: USDC, topics: [TRANSFER_TOPIC, pad32(botTo), pad32(poolB)], data: amt32(29_999_998_500n) },
+    { address: DAI, topics: [TRANSFER_TOPIC, pad32(poolB), pad32(botTo)], data: amt32(5_000_000_000_000n) },
+    { address: WETH, topics: [TRANSFER_TOPIC, pad32(poolB), pad32(botTo)], data: amt32(10_008_000_000_000_000_000n) },
+  ];
+  assert.equal(
+    isStrictClosedLoopAtomicFromReceiptAndTrace({
+      txFrom: botFrom,
+      txTo: botTo,
+      txIndex: 1,
+      status: "0x1",
+      receiptLogs: multiDustLogs,
+      callTrace: { type: "CALL", from: botFrom, to: botTo, calls: [{ type: "CALL", from: botTo, to: poolA }, { type: "CALL", from: botTo, to: poolB }] },
+      blockMiner: miner,
+      priorBlockReceipts: [],
+    }),
+    true,
+    "multi-token positive dust with positive ETH profit MUST remain strict closed-loop atomic",
+  );
+
+  // 2. CoW GPv2Settlement Trade event => FALSE
+  assert.equal(
+    isStrictClosedLoopAtomicFromReceiptAndTrace({
+      txFrom: botFrom,
+      txTo: botTo,
+      txIndex: 1,
+      status: "0x1",
+      receiptLogs: [...multiDustLogs, { address: botTo, topics: [COW_TRADE_TOPIC], data: "0x" }],
+      callTrace: { type: "CALL", from: botFrom, to: botTo, calls: [{ type: "CALL", from: botTo, to: poolA }, { type: "CALL", from: botTo, to: poolB }] },
+      blockMiner: miner,
+      priorBlockReceipts: [],
+    }),
+    false,
+    "CoW Protocol Trade user-intent settlement MUST be excluded",
+  );
+
+  // 3. One-sided passive user outflow (e.g. 1inch Fusion 26685422#129) => FALSE
+  const fusionLogs = [
+    { address: poolA, topics: [SWAP_TOPIC], data: "0x" },
+    { address: WETH, topics: [TRANSFER_TOPIC, pad32(passiveUser), pad32(poolA)], data: amt32(100n * 10n ** 18n) },
+    { address: USDC, topics: [TRANSFER_TOPIC, pad32(poolA), pad32(poolB)], data: amt32(300_000_000_000n) },
+    { address: DAI, topics: [TRANSFER_TOPIC, pad32(poolB), pad32(botTo)], data: amt32(30_000_000_000_000_000_000n) },
+  ];
+  assert.equal(
+    isStrictClosedLoopAtomicFromReceiptAndTrace({
+      txFrom: botFrom,
+      txTo: botTo,
+      txIndex: 1,
+      status: "0x1",
+      receiptLogs: fusionLogs,
+      callTrace: { type: "CALL", from: botFrom, to: botTo, calls: [{ type: "CALL", from: botTo, to: poolA }, { type: "CALL", from: botTo, to: poolB }] },
+      blockMiner: miner,
+      priorBlockReceipts: [],
+    }),
+    false,
+    "one-sided passive external user outflow MUST be excluded",
+  );
+});

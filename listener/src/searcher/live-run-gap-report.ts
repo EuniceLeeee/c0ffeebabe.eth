@@ -1171,33 +1171,52 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
       const actors = new Set<string>([from]);
       if (to && !knownCatalogAddresses.has(to)) actors.add(to);
       const erc20TransferTokens = new Set<string>();
-      const tokensSentByAddr = new Map<string, Set<string>>();
-      const tokensRecvByAddr = new Map<string, Set<string>>();
+      const netAssetDeltaByAddr = new Map<string, Map<string, bigint>>();
+      const addAssetDelta = (who: string, asset: string, delta: bigint): void => {
+        if (delta === 0n) return;
+        let m = netAssetDeltaByAddr.get(who);
+        if (!m) {
+          m = new Map<string, bigint>();
+          netAssetDeltaByAddr.set(who, m);
+        }
+        m.set(asset, (m.get(asset) ?? 0n) + delta);
+      };
       for (const lg of logs) {
         const t0 = lg.topics?.[0]?.toLowerCase() ?? "";
         const tokAddr = lg.address.toLowerCase();
         if (t0 === "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef") {
           erc20TransferTokens.add(tokAddr);
-          if (lg.topics && lg.topics.length >= 3 && lg.topics[1] && lg.topics[2]) {
+          if (lg.topics && lg.topics.length === 3 && lg.topics[1] && lg.topics[2] && lg.data && lg.data.length >= 66) {
             const tf = `0x${lg.topics[1].slice(-40).toLowerCase()}`;
             const tt = `0x${lg.topics[2].slice(-40).toLowerCase()}`;
-            let sSet = tokensSentByAddr.get(tf);
-            if (!sSet) {
-              sSet = new Set();
-              tokensSentByAddr.set(tf, sSet);
-            }
-            sSet.add(tokAddr);
-            let rSet = tokensRecvByAddr.get(tt);
-            if (!rSet) {
-              rSet = new Set();
-              tokensRecvByAddr.set(tt, rSet);
-            }
-            rSet.add(tokAddr);
+            const amt = parseHexBigIntSafe(lg.data.slice(0, 66));
+            addAssetDelta(tf, tokAddr, -amt);
+            addAssetDelta(tt, tokAddr, amt);
           }
         } else if (t0 === "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925") {
           erc20TransferTokens.add(tokAddr);
         }
       }
+      const walkEthFlow = (node: CallTraceFrame | null | undefined): void => {
+        if (!node || node.error) return;
+        const tp = (node.type ?? "CALL").toUpperCase();
+        if (tp === "STATICCALL") return;
+        if (tp !== "DELEGATECALL" && node.from && node.to && node.value) {
+          const val = parseHexBigIntSafe(node.value);
+          if (val > 0n) {
+            const fLow = node.from.toLowerCase();
+            const tLow = node.to.toLowerCase();
+            if (fLow !== "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2" && tLow !== "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2") {
+              addAssetDelta(fLow, "eth", -val);
+              addAssetDelta(tLow, "eth", val);
+            }
+          }
+        }
+        if (Array.isArray(node.calls)) {
+          for (const ch of node.calls) walkEthFlow(ch);
+        }
+      };
+      walkEthFlow(callTrace);
       const poolRes = extractPoolResourcesFromLogs(logs, actors);
       const callSelMapRaw = extractCallSelectorsByAddressFromTrace(callTrace);
       const callSelectorsByAddr = new Map<string, readonly string[]>();
@@ -1214,21 +1233,31 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
         callSelectorsByAddr.set(addr, Object.freeze([...selSet].sort()));
         const isPureErc20Token =
           erc20TransferTokens.has(addr) && !knownCatalogAddresses.has(addr) && !logPoolAddrs.has(addr);
-        // An unknown zero-log call target is only a real DEX/PropAMM pool if it actually exchanges
-        // tokens (sends & receives ERC-20s) or is a declared family wrapper; ignore zero-log private
-        // helper/proxy/permit contracts so they do not inflate LOSS_UNCOVERED_POOL.
+        // An unknown zero-log call target is only a real DEX/PropAMM pool if it actually executes a
+        // net inventory exchange across two distinct assets (netOut < 0 on A and netIn > 0 on B != A),
+        // or is a declared family wrapper; ignore zero-net pass-through routers (1inch/Kyber) and
+        // flashloan-only vaults (e.g. Balancer V3 flashloan) so they never inflate LOSS_UNCOVERED_POOL.
         const isKnownOrLogPoolOrWrapper =
           knownCatalogAddresses.has(addr) ||
           logPoolAddrs.has(addr) ||
           foldingPolicy.wrapperTargets.has(addr);
-        const exchangedTokens =
-          (tokensSentByAddr.get(addr)?.size ?? 0) > 0 && (tokensRecvByAddr.get(addr)?.size ?? 0) > 0;
+        let netNegAsset: string | null = null;
+        let netPosAsset: string | null = null;
+        const assetMap = netAssetDeltaByAddr.get(addr);
+        if (assetMap) {
+          for (const [asset, d] of assetMap) {
+            if (d < -10n) netNegAsset = asset;
+            else if (d > 10n) netPosAsset = asset;
+          }
+        }
+        const netExchangedDistinctAssets =
+          netNegAsset !== null && netPosAsset !== null && netNegAsset !== netPosAsset;
         if (
           !COMMON_TOKEN_ADDRESSES.has(addr) &&
           !actors.has(addr) &&
           addr !== blockMiner &&
           !isPureErc20Token &&
-          (isKnownOrLogPoolOrWrapper || exchangedTokens)
+          (isKnownOrLogPoolOrWrapper || netExchangedDistinctAssets)
         ) {
           nonTokenPoolsSet.add(addr);
         }
