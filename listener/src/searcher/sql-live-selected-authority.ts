@@ -153,6 +153,9 @@ export function createSqlSelectedAuthority(input: {
   scheduler: RethTransportScheduler;
   signal: AbortSignal;
   candidateMarkets: ReadonlyMap<string, SqlTrialMarket>;
+  /** Quarantined State-Stream standby edges: blocked from `startup-price` (static BlockScan),
+   *  but allowed for on-demand `exact-execution` when explicitly revived by State-Stream `pricedAddresses`. */
+  standbyOnlyEdgeKeys?: ReadonlySet<string>;
   creditSimulator?: StrictSimulationTransport;
   touchBindings?: LoadedTouchBindingsTable;
   enforceTouchBindingsContainment?: boolean;
@@ -218,6 +221,11 @@ export function createSqlSelectedAuthority(input: {
     | { readonly kind: "issued"; readonly alternatives: readonly CachedIssuedAlt[] }
     | { readonly kind: "unavailable"; readonly reason: string };
   const quoteDirectEdgeCache = new Map<string, CachedDirectOutcome>();
+  if (input.standbyOnlyEdgeKeys?.size) {
+    for (const qId of input.standbyOnlyEdgeKeys) {
+      quoteDirectEdgeCache.set(qId, { kind: "unavailable", reason: "gate4-untrackable-silent-state" });
+    }
+  }
   const execDirectEdgeCache = new Map<string, CachedDirectOutcome>();
   const runtimeRootCache = new Map<string, StrictProductionRuntimeRoot>();
   const MAX_RUNTIME_ROOT_CACHE = 512;

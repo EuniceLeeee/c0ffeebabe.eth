@@ -16,7 +16,13 @@ import {
 } from "../orderflow/observed-orderflow-journal.js";
 import type { BackrunPendingTxEvent } from "../backrun/types.js";
 import { scrubBackrunSecrets } from "../backrun/types.js";
-import type { BackrunEvaluationOutcome } from "../backrun/victim-evaluator.js";
+import {
+  filterBucketBOverlaysForVictimSource,
+  isCompliantMultiBuilderPammStream,
+  type BackrunEvaluationOutcome,
+} from "../backrun/victim-evaluator.js";
+import type { VictimFlightRecorder } from "../backrun/victim-flight-recorder.js";
+import { createOrderflowObserver } from "../orderflow/orderflow-observer.js";
 import {
   createBackrunVictimRuntime,
   createPinnedOwnerStateReader,
@@ -76,8 +82,11 @@ export async function startMevBlockerBackrunTrigger(input: {
   readonly env: NodeJS.ProcessEnv;
   /** Optional shared unified orderflow journal injected by top-level runtime coordinator. */
   readonly sharedOrderflowJournal?: ObservedOrderflowJournal;
+  /** Optional shared Phase 0 Flight Recorder for zero-payload admission/pre-eval drop capture. */
+  readonly flightRecorder?: VictimFlightRecorder;
   /** Optional companion builder state-stream connectivity reader for unified head_observed flags. */
   readonly getStateStreamConnectionFlags?: () => StateStreamConnectionFlags | undefined;
+  readonly pammOverlayMode?: "off" | "shadow" | "live";
   readonly signal?: AbortSignal;
   readonly skipStartupSync?: boolean;
 }): Promise<MevBlockerBackrunTrigger> {
@@ -103,10 +112,12 @@ export async function startMevBlockerBackrunTrigger(input: {
   const minNetProfitWei = backrunMinimumNet(env);
   const ownerAddress = input.ownerAddress.toLowerCase();
 
-  const targetBlockSpan: 1 | 2 = resolveBackrunChannelConfig({
+  const targetBlockSpan: 1 | 2 | 3 = resolveBackrunChannelConfig({
     env,
     channel: "mev-blocker",
   }).targetBlockSpan;
+  const pammOverlayMode = input.pammOverlayMode ?? "off";
+  const pammOverlayEffectiveDryRun = input.dryRun || pammOverlayMode !== "live";
   const orderflowJournalDir = input.sharedOrderflowJournal
     ? null
     : resolveOrderflowJournalDirFromContinuationDir(
@@ -129,17 +140,16 @@ export async function startMevBlockerBackrunTrigger(input: {
     getCurrentHead: () => victimRuntime?.currentHead(),
   });
 
+  const orderflowObserver = createOrderflowObserver({
+    orderflowJournal,
+    flightRecorder: input.flightRecorder,
+    getCurrentHeadBlock: () => victimRuntime?.currentHead()?.number ?? 0,
+  });
+
   const collector = new MevBlockerWsCollector({
     ...(env.MEV_BLOCKER_WS_URL ? { wsUrl: env.MEV_BLOCKER_WS_URL } : {}),
     apiKey,
-    ...(orderflowJournal
-      ? {
-          onOrderflowObserved: (ev) => {
-            const headNum = victimRuntime?.currentHead()?.number ?? 0;
-            if (headNum > 0) orderflowJournal.recordTxEvent(headNum, ev);
-          },
-        }
-      : {}),
+    onOrderflowObserved: orderflowObserver.onOrderflowObserved,
     onLog: (level, msg) => {
       const line = `[searcher/backrun-source] ${safe(msg)}`;
       if (level === "error") console.error(line);
@@ -262,7 +272,47 @@ export async function startMevBlockerBackrunTrigger(input: {
       const tx = queue.shift()!;
       active++;
       void victimRuntime!
-        .evaluate({ tx })
+        .evaluate({
+          tx,
+          ...(pammOverlayMode !== "off"
+            ? {
+                publicBucketB: {
+                  getFreshOverlay: (h) => {
+                    const list = filterBucketBOverlaysForVictimSource(
+                      "mev-blocker",
+                      victimRuntime!.getFreshBlockPropAmmOverlays(h, {
+                        requireTrustedMetadata: !pammOverlayEffectiveDryRun,
+                      }),
+                    );
+                    return list[0] ?? null;
+                  },
+                  getFreshOverlays: (h) =>
+                    filterBucketBOverlaysForVictimSource(
+                      "mev-blocker",
+                      victimRuntime!.getFreshBlockPropAmmOverlays(h, {
+                        requireTrustedMetadata: !pammOverlayEffectiveDryRun,
+                      }),
+                    ),
+                  onBucketBWaveReady: async (wave, ctx) => {
+                    if (!isCompliantMultiBuilderPammStream(ctx.overlay.streamName)) return false;
+                    if (pammOverlayEffectiveDryRun && !executor.dryRun) return false;
+                    const priorCheck = wave.checkQuoteValidity;
+                    // Disjoint replacement key so Bombora-only Bucket B never replaces universally-valid Bucket A.
+                    const res = await executor.enqueueEvaluatedWave({
+                      ...wave,
+                      victimSource: "mev-blocker",
+                      replacementUuid: `${wave.replacementUuid}:b-pamm`,
+                      ...(wave.replacementGroupKey
+                        ? { replacementGroupKey: `${wave.replacementGroupKey}:b-pamm` }
+                        : {}),
+                      checkQuoteValidity: () => priorCheck?.() ?? ctx.checkOverlayStillValid(),
+                    });
+                    return Boolean(res.accepted || res.dispatchStatus === "ws_sent");
+                  },
+                },
+              }
+            : {}),
+        })
         .then((report) => {
           outcomeCounts.set(report.outcome, (outcomeCounts.get(report.outcome) ?? 0) + 1);
           evalMs.push(report.timingsMs.total);
@@ -286,13 +336,36 @@ export async function startMevBlockerBackrunTrigger(input: {
   };
 
   collector.onPendingTx((tx) => {
-    if (stopped) return;
-    if (!victimRuntime?.currentHead()) {
+    if (stopped) {
+      orderflowObserver.recordPreQueueDrop({
+        txHash: tx.hash,
+        source: tx.source,
+        reason: "shutting_down",
+        receivedAtMs: tx.receivedAtMs,
+      });
+      return;
+    }
+    const head = victimRuntime?.currentHead();
+    if (!head) {
       dropped++;
+      orderflowObserver.recordPreQueueDrop({
+        txHash: tx.hash,
+        source: tx.source,
+        targetBlock: 0,
+        reason: "no_head",
+        receivedAtMs: tx.receivedAtMs,
+      });
       return;
     }
     if (queue.length >= concurrency * 8) {
       dropped++;
+      orderflowObserver.recordPreQueueDrop({
+        txHash: tx.hash,
+        source: tx.source,
+        targetBlock: head.number + 1,
+        reason: "queue_full",
+        receivedAtMs: tx.receivedAtMs,
+      });
       return;
     }
     queue.push(tx);
@@ -347,7 +420,7 @@ export async function startMevBlockerBackrunTrigger(input: {
         mevBlockerConnected: collector.isConnected(),
         publicMempoolConnected: false,
         publicMempoolSpan2: false,
-        mevBlockerSpan2: targetBlockSpan === 2,
+        mevBlockerSpan2: targetBlockSpan >= 2,
         stateStreamBomboraConnected: ssFlags?.bomboraConnected ?? false,
         stateStreamTitanEuConnected: ssFlags?.titanEuConnected ?? false,
         stateStreamOtherConnected: ssFlags?.otherConnected ?? false,

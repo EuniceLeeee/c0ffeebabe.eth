@@ -6,7 +6,7 @@ import { resolveLiveSqlInputPathHops, resolveLiveStartupRevertFilter } from "./l
 export { resolveLiveSqlInputPathHops, resolveLiveStartupRevertFilter };
 import { type ProfitMode } from "../shared/profit-mode.js";
 import { recordAlchemyJsonRpcPayload } from "../shared/state/alchemy-rpc-meter.js";
-import { createGzipJsonRpcProvider } from "../shared/rpc/gzip-json-rpc-provider.js";
+import { createGzipJsonRpcProvider, isLoopbackRpcUrl } from "../shared/rpc/gzip-json-rpc-provider.js";
 import "../shared/adapters/index.js";
 import {
   forkBotVmInstallationEnabled,
@@ -16,7 +16,7 @@ import {
 import { BLOCKSCAN_ENUMERATION_DEFAULTS } from "./blockscan-enumeration-config.js";
 import { resolveBlockScanPricingSourceMode } from "./blockscan-pricing-source-mode.js";
 export { resolveBlockScanLiveStageSettings, resolveBlockScanRefineCandidates, type BlockScanLiveStageSettings } from "./blockscan-live-stage-settings.js";
-import { startBlockScanHeadFeed } from "./blockscan-head-feed.js";
+import { startBlockScanHeadFeed, startBeaconHeadSseFeed } from "./blockscan-head-feed.js";
 import { initEvents, emitSubmissionEvidence } from "./events.js";
 import { resolveBribeGasBasis } from "../shared/submission-fees.js";
 import {
@@ -868,12 +868,30 @@ async function main(): Promise<void> {
     submissionCoordinator.onBlock(blockNumber);
     if (enableBlockScan) blockScanRuntimeLoop.schedule(blockNumber);
   };
+  const loopbackRpc = isLoopbackRpcUrl(config.rpcUrl);
   const armWatchdogDelayMs = (afterPoll = false): number => {
-    if (!wsHeadSubscribed) return 2_000;
+    if (!wsHeadSubscribed) return loopbackRpc ? 400 : 2_000;
     if (latestObservedBlockTimestampSec === null) return 12_800;
-    const expectedNextMs = (latestObservedBlockTimestampSec + 12) * 1_000 + 800;
+    const expectedNextMs = (latestObservedBlockTimestampSec + 12) * 1_000 + (loopbackRpc ? 400 : 800);
     const remainingMs = expectedNextMs - Date.now();
-    return remainingMs >= (afterPoll ? 2_500 : 1_500) ? remainingMs : 2_500;
+    return remainingMs >= (afterPoll ? (loopbackRpc ? 1_000 : 2_500) : 1_500) ? remainingMs : (loopbackRpc ? 1_000 : 2_500);
+  };
+  let canonicalHeadPollInFlight = false;
+  const pollCanonicalHeadNow = (): void => {
+    if (canonicalHeadPollInFlight || shuttingDown || blockScanRuntimeAbort.signal.aborted) return;
+    canonicalHeadPollInFlight = true;
+    void provider
+      .send("eth_blockNumber", [])
+      .then((raw) => {
+        const latest = Number(raw);
+        if (Number.isSafeInteger(latest) && latest > 0) {
+          dispatchObservedHead(latest, null, "http");
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        canonicalHeadPollInFlight = false;
+      });
   };
   rearmHeadWatchdog = (afterPoll = false): void => {
     clearHeadWatchdog();
@@ -910,6 +928,24 @@ async function main(): Promise<void> {
         wsHeadSubscribed = status === "subscribed";
         console.log(`[searcher/blockscan-head-feed] ${status}`);
         rearmHeadWatchdog(false);
+      },
+    })
+    : undefined;
+  const beaconSseUrl = (process.env.SEARCHER_BEACON_SSE_URL ?? "").trim();
+  let lastBeaconSlot = 0;
+  const beaconHeadSseFeed = beaconSseUrl && !blindProductionAudit
+    ? startBeaconHeadSseFeed({
+      beaconUrl: beaconSseUrl,
+      signal: blockScanRuntimeAbort.signal,
+      onBeaconHead(ev) {
+        if (ev.slot <= lastBeaconSlot) return;
+        lastBeaconSlot = ev.slot;
+        // Beacon head is advisory only: trigger an immediate canonical Reth blockNumber
+        // check so canonical Reth block hash remains sole state authority.
+        pollCanonicalHeadNow();
+      },
+      onStatus(status) {
+        console.log(`[searcher/beacon-head-sse] ${status}`);
       },
     })
     : undefined;
@@ -1038,6 +1074,7 @@ async function main(): Promise<void> {
       if (!blockScanRuntimeAbort.signal.aborted) blockScanRuntimeAbort.abort(new Error("searcher shutdown"));
       clearHeadWatchdog();
       blockScanHeadFeed?.close();
+      beaconHeadSseFeed?.close();
       provider.removeAllListeners("block");
       try {
         await backrunTriggerStartup?.catch(() => {});

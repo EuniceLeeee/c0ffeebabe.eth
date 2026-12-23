@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::mem::size_of;
@@ -507,12 +508,140 @@ struct TokenAdjOverride {
     val_exact: Vec<u8>,
 }
 
+/// 256-bit inline bloom filter (zero heap allocations, 1 CPU cycle probe) to skip
+/// `FxHashMap::get` for untouched base edges and untouched tokens on the DFS hot path.
+#[derive(Clone, Copy, Default)]
+struct OverlayBloom256 {
+    words: [u64; 4],
+}
+
+impl OverlayBloom256 {
+    #[inline(always)]
+    fn insert(&mut self, key: usize) {
+        let h = (key as u64).wrapping_mul(FX_K) >> 56; // 8-bit index in 0..256
+        let word = (h >> 6) as usize;
+        let bit = h & 63;
+        self.words[word] |= 1u64 << bit;
+    }
+
+    #[inline(always)]
+    fn may_contain(&self, key: usize) -> bool {
+        let h = (key as u64).wrapping_mul(FX_K) >> 56;
+        let word = (h >> 6) as usize;
+        let bit = h & 63;
+        (self.words[word] & (1u64 << bit)) != 0
+    }
+}
+
 struct GraphOverlay<'a> {
     edges: FxHashMap<usize, JointEdge>,
+    edge_bloom: OverlayBloom256,
     roles: FxHashMap<usize, u8>,
     bigint_words: &'a [u32],
-    outgoing_override: FxHashMap<usize, TokenAdjOverride>,
-    incoming_override: FxHashMap<usize, TokenAdjOverride>,
+    outgoing_override: FxHashMap<usize, Arc<TokenAdjOverride>>,
+    out_bloom: OverlayBloom256,
+    incoming_override: FxHashMap<usize, Arc<TokenAdjOverride>>,
+    in_bloom: OverlayBloom256,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TokenOverlayEdgeSig {
+    idx: usize,
+    has_value: bool,
+    val_float_bits: u64,
+    val_n_words: Vec<u32>,
+    val_d_words: Vec<u32>,
+}
+
+struct CachedTokenOverlay {
+    sig_hash: u64,
+    edge_sigs: Vec<TokenOverlayEdgeSig>,
+    adj: Arc<TokenAdjOverride>,
+    sel_changes: Vec<(usize, bool)>,
+    delta: isize,
+}
+
+const MAX_CACHED_TOKEN_OVERLAYS: usize = 512;
+
+#[derive(Default)]
+struct OverlayProjectionCache {
+    base_revision: u64,
+    entries: FxHashMap<(bool, usize), CachedTokenOverlay>,
+}
+
+impl OverlayProjectionCache {
+    fn clear_for_revision(&mut self, rev: u64) {
+        self.base_revision = rev;
+        self.entries.clear();
+    }
+}
+
+/// Thread-local zero-allocation flat scratch buffers for `compute_token_dir_overlay`
+/// (replaces per-token `FxHashMap`, `FxHashSet`, and per-neighbor `Vec<usize>` heap allocs!).
+struct OverlayDirGroup {
+    neighbor: usize,
+    val_n: WordRange,
+    val_d: WordRange,
+    from_overlay: bool,
+    val_float: f64,
+    head_pos: u32,
+    tail_pos: u32,
+}
+
+struct OverlayDirScratch {
+    stamp: Vec<u32>,
+    stamp_gen: u32,
+    slot: Vec<usize>,
+    sel_stamp: Vec<u32>,
+    sel_gen: u32,
+    groups: Vec<OverlayDirGroup>,
+    edge_next: Vec<u32>,
+}
+
+impl OverlayDirScratch {
+    fn new() -> Self {
+        Self {
+            stamp: Vec::new(),
+            stamp_gen: 0,
+            slot: Vec::new(),
+            sel_stamp: Vec::new(),
+            sel_gen: 0,
+            groups: Vec::with_capacity(64),
+            edge_next: Vec::with_capacity(256),
+        }
+    }
+
+    #[inline]
+    fn prepare_tokens(&mut self, tokens_len: usize) -> u32 {
+        if self.stamp.len() < tokens_len {
+            self.stamp.resize(tokens_len, 0);
+            self.slot.resize(tokens_len, 0);
+        }
+        self.stamp_gen = self.stamp_gen.wrapping_add(1);
+        if self.stamp_gen == 0 {
+            self.stamp.fill(0);
+            self.stamp_gen = 1;
+        }
+        self.stamp_gen
+    }
+
+    #[inline]
+    fn prepare_selected(&mut self, edges_len: usize) -> u32 {
+        if self.sel_stamp.len() < edges_len {
+            self.sel_stamp.resize(edges_len, 0);
+        }
+        self.sel_gen = self.sel_gen.wrapping_add(1);
+        if self.sel_gen == 0 {
+            self.sel_stamp.fill(0);
+            self.sel_gen = 1;
+        }
+        self.sel_gen
+    }
+}
+
+thread_local! {
+    static OVERLAY_DIR_SCRATCH: RefCell<OverlayDirScratch> = RefCell::new(OverlayDirScratch::new());
+    static OVERLAY_WORKER_STATES: RefCell<Vec<WorkerSearchState>> = RefCell::new(Vec::new());
 }
 
 struct JointGraph<'a> {
@@ -561,8 +690,10 @@ impl<'a> JointGraph<'a> {
     #[inline(always)]
     fn edge(&self, id: usize) -> &JointEdge {
         if let Some(ov) = self.overlay {
-            if let Some(e) = ov.edges.get(&id) {
-                return e;
+            if ov.edge_bloom.may_contain(id) {
+                if let Some(e) = ov.edges.get(&id) {
+                    return e;
+                }
             }
         }
         &self.edges[id]
@@ -571,8 +702,10 @@ impl<'a> JointGraph<'a> {
     #[inline(always)]
     fn edge_and_words(&self, id: usize) -> (&JointEdge, &[u32]) {
         if let Some(ov) = self.overlay {
-            if let Some(e) = ov.edges.get(&id) {
-                return (e, ov.bigint_words);
+            if ov.edge_bloom.may_contain(id) {
+                if let Some(e) = ov.edges.get(&id) {
+                    return (e, ov.bigint_words);
+                }
             }
         }
         (&self.edges[id], self.bigint_words)
@@ -581,17 +714,19 @@ impl<'a> JointGraph<'a> {
     #[inline(always)]
     fn adj_slices(&self, reverse: bool, tok: usize) -> (&[CsrStep], &[f64], &[u8]) {
         if let Some(ov) = self.overlay {
-            let map = if reverse {
-                &ov.incoming_override
+            let (bloom, map) = if reverse {
+                (&ov.in_bloom, &ov.incoming_override)
             } else {
-                &ov.outgoing_override
+                (&ov.out_bloom, &ov.outgoing_override)
             };
-            if let Some(overridden) = map.get(&tok) {
-                return (
-                    &overridden.steps,
-                    &overridden.val_float,
-                    &overridden.val_exact,
-                );
+            if bloom.may_contain(tok) {
+                if let Some(overridden) = map.get(&tok) {
+                    return (
+                        &overridden.steps,
+                        &overridden.val_float,
+                        &overridden.val_exact,
+                    );
+                }
             }
         }
         let adj = if reverse { self.incoming } else { self.outgoing };
@@ -656,7 +791,9 @@ struct WorkerSearchState {
     used_pools_len: usize,
     used_tokens_small: [u32; 16],
     used_tokens_len: usize,
-    used_pools: Vec<u8>,
+    /// Generation-stamped pool membership vector (O(1) reset in `prepare()`, zero 100KB memset!).
+    used_pools_gen: Vec<u32>,
+    pool_gen: u32,
     used_tokens: Vec<u8>,
     can_pack_memo: bool,
     num_memo: FxHashSet<u64>,
@@ -679,7 +816,8 @@ impl WorkerSearchState {
             used_pools_len: 0,
             used_tokens_small: [0; 16],
             used_tokens_len: 0,
-            used_pools: Vec::new(),
+            used_pools_gen: Vec::new(),
+            pool_gen: 0,
             used_tokens: Vec::new(),
             can_pack_memo: true,
             num_memo: FxHashSet::default(),
@@ -706,8 +844,14 @@ impl WorkerSearchState {
         self.used_pools_len = 0;
         self.used_tokens_len = 0;
         if !self.use_small_pools {
-            self.used_pools.clear();
-            self.used_pools.resize(graph.pools_len, 0);
+            if self.used_pools_gen.len() < graph.pools_len {
+                self.used_pools_gen.resize(graph.pools_len, 0);
+            }
+            self.pool_gen = self.pool_gen.wrapping_add(1);
+            if self.pool_gen == 0 {
+                self.used_pools_gen.fill(0);
+                self.pool_gen = 1;
+            }
         }
         if !self.use_small_sets {
             self.used_tokens.clear();
@@ -744,7 +888,7 @@ impl WorkerSearchState {
             }
             false
         } else {
-            self.used_pools[pool as usize] != 0
+            self.used_pools_gen[pool as usize] == self.pool_gen
         }
     }
 
@@ -754,7 +898,7 @@ impl WorkerSearchState {
             self.used_pools_small[self.used_pools_len] = pool;
             self.used_pools_len += 1;
         } else {
-            self.used_pools[pool as usize] = 1;
+            self.used_pools_gen[pool as usize] = self.pool_gen;
         }
     }
 
@@ -763,7 +907,7 @@ impl WorkerSearchState {
         if self.use_small_pools {
             self.used_pools_len -= 1;
         } else {
-            self.used_pools[pool as usize] = 0;
+            self.used_pools_gen[pool as usize] = 0;
         }
     }
 
@@ -2177,15 +2321,6 @@ pub(crate) struct CompactJointOverlaySlices<'a> {
     pub(crate) required_role_mask: u8,
 }
 
-struct OverlayHopNeighbor {
-    neighbor: usize,
-    val_n: WordRange,
-    val_d: WordRange,
-    from_overlay: bool,
-    val_float: f64,
-    ids: Vec<usize>,
-}
-
 struct CompactJointDeltaSlices<'a> {
     indices: &'a [u32],
     from: &'a [u32],
@@ -2864,6 +2999,7 @@ pub(crate) struct JointSessionState {
     valid: bool,
     base_revision: u64,
     frozen_closure: RwLock<Option<Arc<crate::closure::FrozenClosureTable>>>,
+    overlay_proj_cache: RwLock<OverlayProjectionCache>,
     edges: Vec<JointEdge>,
     extra_resources: Vec<Vec<u32>>,
     extra_non_empty_slots: usize,
@@ -2898,6 +3034,7 @@ impl JointSessionState {
             valid: false,
             base_revision: 0,
             frozen_closure: RwLock::new(None),
+            overlay_proj_cache: RwLock::new(OverlayProjectionCache::default()),
             edges: Vec::new(),
             extra_resources: Vec::new(),
             extra_non_empty_slots: 0,
@@ -3455,6 +3592,9 @@ impl JointSessionState {
         if let Ok(mut guard) = self.frozen_closure.write() {
             *guard = None;
         }
+        if let Ok(mut guard) = self.overlay_proj_cache.write() {
+            guard.clear_for_revision(self.base_revision);
+        }
         self.valid = true;
 
         self.run_search(
@@ -3740,7 +3880,7 @@ impl JointSessionState {
 
             if value_only_slice.is_some_and(|s| s[i] != 0) {
                 let edge = &mut self.edges[idx];
-                if edge.has_value != has_value {
+                if has_value || edge.has_value {
                     base_graph_mutated = true;
                 }
                 self.live_words = self.live_words.saturating_sub(val_word_len(edge));
@@ -3852,6 +3992,9 @@ impl JointSessionState {
             dirty_in.insert(to as usize);
         }
 
+        if hop_changed || !dirty_out.is_empty() || !dirty_in.is_empty() {
+            base_graph_mutated = true;
+        }
         if hop_changed {
             for tok in 0..self.token_names.len() {
                 self.recompute_token_dir(tok, false);
@@ -3882,6 +4025,9 @@ impl JointSessionState {
             if let Ok(mut guard) = self.frozen_closure.write() {
                 *guard = None;
             }
+            if let Ok(mut guard) = self.overlay_proj_cache.write() {
+                guard.clear_for_revision(self.base_revision);
+            }
         }
         self.valid = true;
 
@@ -3904,14 +4050,52 @@ impl JointSessionState {
         )
     }
 
+    fn build_token_overlay_sig(
+        edge_ids: &mut [usize],
+        overlay_edges: &FxHashMap<usize, JointEdge>,
+        overlay_words: &[u32],
+    ) -> (u64, Vec<TokenOverlayEdgeSig>) {
+        edge_ids.sort_unstable();
+        let mut h = FxHasher::default();
+        h.write_usize(edge_ids.len());
+        let mut sigs = Vec::with_capacity(edge_ids.len());
+        for &idx in edge_ids.iter() {
+            let e = &overlay_edges[&idx];
+            let vf_bits = e.val_float.to_bits();
+            let vn = &overlay_words[e.val_n.start as usize..e.val_n.end as usize];
+            let vd = &overlay_words[e.val_d.start as usize..e.val_d.end as usize];
+            h.write_usize(idx);
+            h.write_u8(if e.has_value { 1 } else { 0 });
+            h.write_u64(vf_bits);
+            h.write_usize(vn.len());
+            for &w in vn {
+                h.write_u32(w);
+            }
+            h.write_usize(vd.len());
+            for &w in vd {
+                h.write_u32(w);
+            }
+            sigs.push(TokenOverlayEdgeSig {
+                idx,
+                has_value: e.has_value,
+                val_float_bits: vf_bits,
+                val_n_words: vn.to_vec(),
+                val_d_words: vd.to_vec(),
+            });
+        }
+        (h.finish(), sigs)
+    }
+
+    /// Zero-allocation flat-scratch token-direction overlay projection.
+    /// Uses thread-local stamp arrays + intrusive linked list (`edge_next`) so hub tokens
+    /// like WETH/USDC (thousands of edges) incur ZERO per-neighbor `Vec` / `HashMap` / `HashSet` allocs!
     fn compute_token_dir_overlay(
         &self,
         root: usize,
         rev: bool,
         overlay_edges: &FxHashMap<usize, JointEdge>,
         overlay_words: &[u32],
-        selected_override: &mut FxHashMap<usize, bool>,
-    ) -> (TokenAdjOverride, isize) {
+    ) -> (Arc<TokenAdjOverride>, Vec<(usize, bool)>, isize) {
         let limit = self.hop_tokens_per_step;
         let all_ids = if rev {
             &self.all_in[root]
@@ -3925,41 +4109,65 @@ impl JointSessionState {
         };
         let base_words = &self.bigint_words;
         let token_names = &self.token_names;
+        let tokens_len = token_names.len();
+        let edges_len = self.edges.len();
 
-        let mut selected_set: FxHashSet<usize> = FxHashSet::default();
-        if !all_ids.is_empty() {
-            if limit == 0 || all_ids.len() <= limit {
-                for &id in all_ids.iter() {
-                    let idx = id as usize;
-                    let e = overlay_edges.get(&idx).unwrap_or(&self.edges[idx]);
-                    if e.has_value {
-                        selected_set.insert(idx);
+        OVERLAY_DIR_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            let sel_gen = sc.prepare_selected(edges_len);
+            let mut selected_count: usize = 0;
+
+            if !all_ids.is_empty() {
+                if limit == 0 || all_ids.len() <= limit {
+                    for &id in all_ids.iter() {
+                        let idx = id as usize;
+                        let e = overlay_edges.get(&idx).unwrap_or(&self.edges[idx]);
+                        if e.has_value {
+                            sc.sel_stamp[idx] = sel_gen;
+                            selected_count += 1;
+                        }
                     }
-                }
-            } else {
-                let mut groups: Vec<OverlayHopNeighbor> = Vec::new();
-                let mut group_slot: FxHashMap<usize, usize> = FxHashMap::default();
-                for &id in all_ids.iter() {
-                    let idx = id as usize;
-                    let (e, is_ov) = match overlay_edges.get(&idx) {
-                        Some(ov) => (ov, true),
-                        None => (&self.edges[idx], false),
-                    };
-                    if !e.has_value {
-                        continue;
-                    }
-                    let vf = e.val_float;
-                    let neighbor = if rev { e.from } else { e.to } as usize;
-                    if let Some(&slot_idx) = group_slot.get(&neighbor) {
-                        let group = &mut groups[slot_idx];
-                        group.ids.push(idx);
-                        let mut better = false;
-                        if vf.is_finite() && group.val_float.is_finite() {
-                            let diff = vf - group.val_float;
-                            let tol = (vf + group.val_float) * 1e-11;
-                            if diff > tol {
-                                better = true;
-                            } else if diff >= -tol {
+                } else {
+                    let cur_stamp = sc.prepare_tokens(tokens_len);
+                    sc.groups.clear();
+                    sc.edge_next.clear();
+                    sc.edge_next.resize(all_ids.len(), u32::MAX);
+
+                    for (pos, &id) in all_ids.iter().enumerate() {
+                        let idx = id as usize;
+                        let (e, is_ov) = match overlay_edges.get(&idx) {
+                            Some(ov) => (ov, true),
+                            None => (&self.edges[idx], false),
+                        };
+                        if !e.has_value {
+                            continue;
+                        }
+                        let vf = e.val_float;
+                        let neighbor = if rev { e.from } else { e.to } as usize;
+                        let pos_u32 = pos as u32;
+                        if sc.stamp[neighbor] == cur_stamp {
+                            let slot_idx = sc.slot[neighbor];
+                            let prev_tail = sc.groups[slot_idx].tail_pos as usize;
+                            sc.edge_next[prev_tail] = pos_u32;
+                            let group = &mut sc.groups[slot_idx];
+                            group.tail_pos = pos_u32;
+                            let mut better = false;
+                            if vf.is_finite() && group.val_float.is_finite() {
+                                let diff = vf - group.val_float;
+                                let tol = (vf + group.val_float) * 1e-11;
+                                if diff > tol {
+                                    better = true;
+                                } else if diff >= -tol {
+                                    let e_words = if is_ov { overlay_words } else { base_words };
+                                    let g_words = if group.from_overlay {
+                                        overlay_words
+                                    } else {
+                                        base_words
+                                    };
+                                    better = (e.val_n.load(e_words) * group.val_d.load(g_words))
+                                        > (group.val_n.load(g_words) * e.val_d.load(e_words));
+                                }
+                            } else {
                                 let e_words = if is_ov { overlay_words } else { base_words };
                                 let g_words = if group.from_overlay {
                                     overlay_words
@@ -3969,114 +4177,114 @@ impl JointSessionState {
                                 better = (e.val_n.load(e_words) * group.val_d.load(g_words))
                                     > (group.val_n.load(g_words) * e.val_d.load(e_words));
                             }
+                            if better {
+                                group.val_n = e.val_n;
+                                group.val_d = e.val_d;
+                                group.from_overlay = is_ov;
+                                group.val_float = vf;
+                            }
                         } else {
-                            let e_words = if is_ov { overlay_words } else { base_words };
-                            let g_words = if group.from_overlay {
+                            let slot_idx = sc.groups.len();
+                            sc.stamp[neighbor] = cur_stamp;
+                            sc.slot[neighbor] = slot_idx;
+                            sc.groups.push(OverlayDirGroup {
+                                neighbor,
+                                val_n: e.val_n,
+                                val_d: e.val_d,
+                                from_overlay: is_ov,
+                                val_float: vf,
+                                head_pos: pos_u32,
+                                tail_pos: pos_u32,
+                            });
+                        }
+                    }
+
+                    let take_n = if sc.groups.len() <= limit {
+                        sc.groups.len()
+                    } else {
+                        sc.groups.sort_by(|left, right| {
+                            if left.val_float.is_finite() && right.val_float.is_finite() {
+                                let diff = left.val_float - right.val_float;
+                                let tol = (left.val_float + right.val_float) * 1e-11;
+                                if diff > tol {
+                                    return std::cmp::Ordering::Less;
+                                }
+                                if diff < -tol {
+                                    return std::cmp::Ordering::Greater;
+                                }
+                            }
+                            let l_words = if left.from_overlay {
                                 overlay_words
                             } else {
                                 base_words
                             };
-                            better = (e.val_n.load(e_words) * group.val_d.load(g_words))
-                                > (group.val_n.load(g_words) * e.val_d.load(e_words));
-                        }
-                        if better {
-                            group.val_n = e.val_n;
-                            group.val_d = e.val_d;
-                            group.from_overlay = is_ov;
-                            group.val_float = vf;
-                        }
-                    } else {
-                        let slot_idx = groups.len();
-                        group_slot.insert(neighbor, slot_idx);
-                        groups.push(OverlayHopNeighbor {
-                            neighbor,
-                            val_n: e.val_n,
-                            val_d: e.val_d,
-                            from_overlay: is_ov,
-                            val_float: vf,
-                            ids: vec![idx],
-                        });
-                    }
-                }
-                if groups.len() <= limit {
-                    for group in &groups {
-                        for &idx in &group.ids {
-                            selected_set.insert(idx);
-                        }
-                    }
-                } else {
-                    groups.sort_by(|left, right| {
-                        if left.val_float.is_finite() && right.val_float.is_finite() {
-                            let diff = left.val_float - right.val_float;
-                            let tol = (left.val_float + right.val_float) * 1e-11;
-                            if diff > tol {
-                                return std::cmp::Ordering::Less;
-                            }
-                            if diff < -tol {
-                                return std::cmp::Ordering::Greater;
-                            }
-                        }
-                        let l_words = if left.from_overlay {
-                            overlay_words
-                        } else {
-                            base_words
-                        };
-                        let r_words = if right.from_overlay {
-                            overlay_words
-                        } else {
-                            base_words
-                        };
-                        let l = left.val_n.load(l_words) * right.val_d.load(r_words);
-                        let r = right.val_n.load(r_words) * left.val_d.load(l_words);
-                        if l != r {
-                            return if l > r {
-                                std::cmp::Ordering::Less
+                            let r_words = if right.from_overlay {
+                                overlay_words
                             } else {
-                                std::cmp::Ordering::Greater
+                                base_words
                             };
-                        }
-                        token_names[left.neighbor].cmp(&token_names[right.neighbor])
-                    });
-                    for group in groups.iter().take(limit) {
-                        for &idx in &group.ids {
-                            selected_set.insert(idx);
+                            let l = left.val_n.load(l_words) * right.val_d.load(r_words);
+                            let r = right.val_n.load(r_words) * left.val_d.load(l_words);
+                            if l != r {
+                                return if l > r {
+                                    std::cmp::Ordering::Less
+                                } else {
+                                    std::cmp::Ordering::Greater
+                                };
+                            }
+                            token_names[left.neighbor].cmp(&token_names[right.neighbor])
+                        });
+                        limit
+                    };
+
+                    for g_i in 0..take_n {
+                        let mut cur = sc.groups[g_i].head_pos;
+                        while cur != u32::MAX {
+                            let idx = all_ids[cur as usize] as usize;
+                            if sc.sel_stamp[idx] != sel_gen {
+                                sc.sel_stamp[idx] = sel_gen;
+                                selected_count += 1;
+                            }
+                            cur = sc.edge_next[cur as usize];
                         }
                     }
                 }
             }
-        }
 
-        let mut delta_count: isize = 0;
-        let mut steps = Vec::with_capacity(selected_set.len());
-        let mut val_float = Vec::with_capacity(selected_set.len());
-        let mut val_exact = Vec::with_capacity(selected_set.len());
-        for &id in all_ids.iter() {
-            let idx = id as usize;
-            let was_sel = base_selected[idx];
-            let now_sel = selected_set.contains(&idx);
-            if was_sel != now_sel {
-                selected_override.insert(idx, now_sel);
-                delta_count += if now_sel { 1 } else { -1 };
+            let mut delta_count: isize = 0;
+            let mut sel_changes = Vec::new();
+            let mut steps = Vec::with_capacity(selected_count);
+            let mut val_float = Vec::with_capacity(selected_count);
+            let mut val_exact = Vec::with_capacity(selected_count);
+            for &id in all_ids.iter() {
+                let idx = id as usize;
+                let was_sel = base_selected[idx];
+                let now_sel = sc.sel_stamp[idx] == sel_gen;
+                if was_sel != now_sel {
+                    sel_changes.push((idx, now_sel));
+                    delta_count += if now_sel { 1 } else { -1 };
+                }
+                if now_sel {
+                    let e = overlay_edges.get(&idx).unwrap_or(&self.edges[idx]);
+                    steps.push(CsrStep {
+                        next_tok: if rev { e.from } else { e.to },
+                        pool: e.pool,
+                        id,
+                    });
+                    val_float.push(e.val_float);
+                    val_exact.push(if e.val_exact_only { 1 } else { 0 });
+                }
             }
-            if now_sel {
-                let e = overlay_edges.get(&idx).unwrap_or(&self.edges[idx]);
-                steps.push(CsrStep {
-                    next_tok: if rev { e.from } else { e.to },
-                    pool: e.pool,
-                    id,
-                });
-                val_float.push(e.val_float);
-                val_exact.push(if e.val_exact_only { 1 } else { 0 });
-            }
-        }
-        (
-            TokenAdjOverride {
-                steps,
-                val_float,
-                val_exact,
-            },
-            delta_count,
-        )
+            (
+                Arc::new(TokenAdjOverride {
+                    steps,
+                    val_float,
+                    val_exact,
+                }),
+                sel_changes,
+                delta_count,
+            )
+        })
     }
 
     pub(super) fn enumerate_with_overlay<F>(
@@ -4176,10 +4384,11 @@ impl JointSessionState {
         let words_len = overlay.bigint_words.len();
         let mut overlay_edges: FxHashMap<usize, JointEdge> =
             FxHashMap::with_capacity_and_hasher(ov_count, Default::default());
+        let mut edge_bloom = OverlayBloom256::default();
         let mut overlay_roles: FxHashMap<usize, u8> =
             FxHashMap::with_capacity_and_hasher(ov_count, Default::default());
-        let mut dirty_out: FxHashSet<usize> = FxHashSet::default();
-        let mut dirty_in: FxHashSet<usize> = FxHashSet::default();
+        let mut dirty_out_edges: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+        let mut dirty_in_edges: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
 
         for i in 0..ov_count {
             let idx = overlay.indices[i] as usize;
@@ -4203,24 +4412,27 @@ impl JointSessionState {
             let has_value = overlay.has_value[i] != 0;
             let vf = if has_value { overlay.val_float[i] } else { 1.0 };
             let qf = overlay.quote_float[i];
-            overlay_edges.insert(
-                idx,
-                JointEdge {
-                    from: prev.from,
-                    to: prev.to,
-                    pool: prev.pool,
-                    has_value,
-                    is_protocol: prev.is_protocol,
-                    rate_n: WordRange { start: o0, end: o1 },
-                    rate_d: WordRange { start: o1, end: o2 },
-                    val_n: WordRange { start: o2, end: o3 },
-                    val_d: WordRange { start: o3, end: o4 },
-                    val_float: vf,
-                    val_exact_only: has_value && (!vf.is_finite() || vf <= 0.0),
-                    quote_float: qf,
-                    quote_exact_only: !qf.is_finite() || qf <= 0.0,
-                },
-            );
+            let is_new_edge = overlay_edges
+                .insert(
+                    idx,
+                    JointEdge {
+                        from: prev.from,
+                        to: prev.to,
+                        pool: prev.pool,
+                        has_value,
+                        is_protocol: prev.is_protocol,
+                        rate_n: WordRange { start: o0, end: o1 },
+                        rate_d: WordRange { start: o1, end: o2 },
+                        val_n: WordRange { start: o2, end: o3 },
+                        val_d: WordRange { start: o3, end: o4 },
+                        val_float: vf,
+                        val_exact_only: has_value && (!vf.is_finite() || vf <= 0.0),
+                        quote_float: qf,
+                        quote_exact_only: !qf.is_finite() || qf <= 0.0,
+                    },
+                )
+                .is_none();
+            edge_bloom.insert(idx);
             let role_bits = if has_value {
                 overlay.overlay_role_mask.map(|m| m[i]).unwrap_or(1)
             } else {
@@ -4231,40 +4443,140 @@ impl JointSessionState {
             } else {
                 overlay_roles.remove(&idx);
             }
-            dirty_out.insert(prev.from as usize);
-            dirty_in.insert(prev.to as usize);
+            if is_new_edge {
+                dirty_out_edges.entry(prev.from as usize).or_default().push(idx);
+                dirty_in_edges.entry(prev.to as usize).or_default().push(idx);
+            }
         }
 
-        let mut outgoing_override: FxHashMap<usize, TokenAdjOverride> =
-            FxHashMap::with_capacity_and_hasher(dirty_out.len(), Default::default());
-        let mut incoming_override: FxHashMap<usize, TokenAdjOverride> =
-            FxHashMap::with_capacity_and_hasher(dirty_in.len(), Default::default());
+        let mut outgoing_override: FxHashMap<usize, Arc<TokenAdjOverride>> =
+            FxHashMap::with_capacity_and_hasher(dirty_out_edges.len(), Default::default());
+        let mut out_bloom = OverlayBloom256::default();
+        let mut incoming_override: FxHashMap<usize, Arc<TokenAdjOverride>> =
+            FxHashMap::with_capacity_and_hasher(dirty_in_edges.len(), Default::default());
+        let mut in_bloom = OverlayBloom256::default();
         let mut fwd_sel_override: FxHashMap<usize, bool> = FxHashMap::default();
         let mut rev_sel_override: FxHashMap<usize, bool> = FxHashMap::default();
         let mut fwd_delta: isize = 0;
         let mut rev_delta: isize = 0;
+        let mut new_cache_entries: Vec<((bool, usize), CachedTokenOverlay)> = Vec::new();
 
-        for tok in dirty_out {
-            let (adj_ov, delta) = self.compute_token_dir_overlay(
-                tok,
-                false,
-                &overlay_edges,
-                overlay.bigint_words,
-                &mut fwd_sel_override,
-            );
-            outgoing_override.insert(tok, adj_ov);
-            fwd_delta += delta;
+        // Incremental per-(dir, tok) overlay projection cache: reuse cached `TokenAdjOverride`
+        // whenever a token's overlaid edge set is unchanged across consecutive frames on the
+        // same `base_revision`; recompute ONLY dirty tokens via zero-alloc flat scratch!
+        {
+            let cache_read = self.overlay_proj_cache.read().ok();
+            let cache_rev_ok = cache_read
+                .as_ref()
+                .is_some_and(|c| c.base_revision == self.base_revision);
+
+            for (tok, mut edge_ids) in dirty_out_edges {
+                let (sig_hash, edge_sigs) = Self::build_token_overlay_sig(
+                    &mut edge_ids,
+                    &overlay_edges,
+                    overlay.bigint_words,
+                );
+                let hit = if cache_rev_ok {
+                    cache_read
+                        .as_ref()
+                        .and_then(|c| c.entries.get(&(false, tok)))
+                        .filter(|e| e.sig_hash == sig_hash && e.edge_sigs == edge_sigs)
+                } else {
+                    None
+                };
+                if let Some(cached) = hit {
+                    outgoing_override.insert(tok, Arc::clone(&cached.adj));
+                    out_bloom.insert(tok);
+                    for &(eidx, sel) in &cached.sel_changes {
+                        fwd_sel_override.insert(eidx, sel);
+                    }
+                    fwd_delta += cached.delta;
+                } else {
+                    let (adj_ov, sel_changes, delta) = self.compute_token_dir_overlay(
+                        tok,
+                        false,
+                        &overlay_edges,
+                        overlay.bigint_words,
+                    );
+                    outgoing_override.insert(tok, Arc::clone(&adj_ov));
+                    out_bloom.insert(tok);
+                    for &(eidx, sel) in &sel_changes {
+                        fwd_sel_override.insert(eidx, sel);
+                    }
+                    fwd_delta += delta;
+                    new_cache_entries.push((
+                        (false, tok),
+                        CachedTokenOverlay {
+                            sig_hash,
+                            edge_sigs,
+                            adj: adj_ov,
+                            sel_changes,
+                            delta,
+                        },
+                    ));
+                }
+            }
+
+            for (tok, mut edge_ids) in dirty_in_edges {
+                let (sig_hash, edge_sigs) = Self::build_token_overlay_sig(
+                    &mut edge_ids,
+                    &overlay_edges,
+                    overlay.bigint_words,
+                );
+                let hit = if cache_rev_ok {
+                    cache_read
+                        .as_ref()
+                        .and_then(|c| c.entries.get(&(true, tok)))
+                        .filter(|e| e.sig_hash == sig_hash && e.edge_sigs == edge_sigs)
+                } else {
+                    None
+                };
+                if let Some(cached) = hit {
+                    incoming_override.insert(tok, Arc::clone(&cached.adj));
+                    in_bloom.insert(tok);
+                    for &(eidx, sel) in &cached.sel_changes {
+                        rev_sel_override.insert(eidx, sel);
+                    }
+                    rev_delta += cached.delta;
+                } else {
+                    let (adj_ov, sel_changes, delta) = self.compute_token_dir_overlay(
+                        tok,
+                        true,
+                        &overlay_edges,
+                        overlay.bigint_words,
+                    );
+                    incoming_override.insert(tok, Arc::clone(&adj_ov));
+                    in_bloom.insert(tok);
+                    for &(eidx, sel) in &sel_changes {
+                        rev_sel_override.insert(eidx, sel);
+                    }
+                    rev_delta += delta;
+                    new_cache_entries.push((
+                        (true, tok),
+                        CachedTokenOverlay {
+                            sig_hash,
+                            edge_sigs,
+                            adj: adj_ov,
+                            sel_changes,
+                            delta,
+                        },
+                    ));
+                }
+            }
         }
-        for tok in dirty_in {
-            let (adj_ov, delta) = self.compute_token_dir_overlay(
-                tok,
-                true,
-                &overlay_edges,
-                overlay.bigint_words,
-                &mut rev_sel_override,
-            );
-            incoming_override.insert(tok, adj_ov);
-            rev_delta += delta;
+
+        if !new_cache_entries.is_empty() {
+            if let Ok(mut cache_write) = self.overlay_proj_cache.write() {
+                if cache_write.base_revision != self.base_revision {
+                    cache_write.clear_for_revision(self.base_revision);
+                }
+                if cache_write.entries.len() + new_cache_entries.len() > MAX_CACHED_TOKEN_OVERLAYS {
+                    cache_write.entries.clear();
+                }
+                for (k, v) in new_cache_entries {
+                    cache_write.entries.insert(k, v);
+                }
+            }
         }
 
         let mut stats = EnumerationStats::new_joint_fields(
@@ -4340,10 +4652,13 @@ impl JointSessionState {
 
         let graph_overlay = GraphOverlay {
             edges: overlay_edges,
+            edge_bloom,
             roles: overlay_roles,
             bigint_words: overlay.bigint_words,
             outgoing_override,
+            out_bloom,
             incoming_override,
+            in_bloom,
         };
 
         stats.phase = "joint".into();
@@ -4404,6 +4719,10 @@ impl JointSessionState {
             false
         };
 
+        // Reuse thread-local `WorkerSearchState` buffers across all layered tiers and consecutive frames!
+        let mut reusable_states =
+            OVERLAY_WORKER_STATES.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        let search_result: Result<()> = (|| {
         if let Some(max_res) = overlay.max_results.filter(|&k| k > 0) {
             const JOINT_HOP_BUCKETS: usize = 4;
             #[inline]
@@ -4478,7 +4797,7 @@ impl JointSessionState {
                     eff_threads,
                     overlay.memory_limit_bytes,
                     &mut stats,
-                    None,
+                    Some(&mut reusable_states),
                     |path, n, d| {
                         collect(&graph, path, n, d);
                         Ok(())
@@ -4504,7 +4823,7 @@ impl JointSessionState {
                             eff_threads,
                             overlay.memory_limit_bytes,
                             &mut tier4_stats,
-                            None,
+                            Some(&mut reusable_states),
                             |path, n, d| {
                                 collect(&graph, path, n, d);
                                 Ok(())
@@ -4529,7 +4848,7 @@ impl JointSessionState {
                         eff_threads,
                         overlay.memory_limit_bytes,
                         &mut phase2_stats,
-                        None,
+                        Some(&mut reusable_states),
                         |path, n, d| {
                             collect(&graph, path, n, d);
                             Ok(())
@@ -4546,7 +4865,7 @@ impl JointSessionState {
                     eff_threads,
                     overlay.memory_limit_bytes,
                     &mut stats,
-                    None,
+                    Some(&mut reusable_states),
                     |path, n, d| {
                         collect(&graph, path, n, d);
                         Ok(())
@@ -4593,7 +4912,7 @@ impl JointSessionState {
                 eff_threads,
                 overlay.memory_limit_bytes,
                 &mut stats,
-                None,
+                Some(&mut reusable_states),
                 |path, n, d| {
                     if !path_satisfies_roles(Some(&graph_overlay), path) {
                         return Ok(());
@@ -4607,10 +4926,16 @@ impl JointSessionState {
                 eff_threads,
                 overlay.memory_limit_bytes,
                 &mut stats,
-                None,
+                Some(&mut reusable_states),
                 emit,
             )?;
         }
+        Ok(())
+        })();
+        OVERLAY_WORKER_STATES.with(|cell| {
+            *cell.borrow_mut() = reusable_states;
+        });
+        search_result?;
         Ok(stats)
     }
 
@@ -5997,5 +6322,274 @@ mod tests {
             )
             .unwrap();
         assert_eq!(from_meeting_anchor, vec![vec![0usize, 1, 2, 3, 4, 5]]);
+    }
+
+    #[test]
+    fn incremental_overlay_projection_cache_matches_cold_dfs_bit_for_bit() {
+        // Build a 2-hub / 6-token graph with hop_tokens_per_step=2 so top-K neighbor selection
+        // exercises the flat-scratch intrusive-list sorter AND incremental projection cache!
+        let mut words = Vec::new();
+        let mut offsets = vec![0u32];
+        let mut push_edge = |n: u32, d: u32| {
+            words.push(n);
+            offsets.push(words.len() as u32);
+            words.push(d);
+            offsets.push(words.len() as u32);
+            words.push(n);
+            offsets.push(words.len() as u32);
+            words.push(d);
+            offsets.push(words.len() as u32);
+        };
+        // Edges:
+        // 0: 0 -> 1 (pool 0) 1.00
+        // 1: 1 -> 0 (pool 1) 1.00
+        // 2: 0 -> 2 (pool 2) 1.00
+        // 3: 2 -> 0 (pool 3) 1.00
+        // 4: 0 -> 3 (pool 4) 0.99
+        // 5: 3 -> 0 (pool 5) 0.99
+        // 6: 1 -> 2 (pool 6) 1.00
+        // 7: 2 -> 1 (pool 7) 1.00
+        let from = [0u32, 1, 0, 2, 0, 3, 1, 2];
+        let to = [1u32, 0, 2, 0, 3, 0, 2, 1];
+        let pool = [0u32, 1, 2, 3, 4, 5, 6, 7];
+        let has_value = [1u8; 8];
+        let val_float = [1.0, 1.0, 1.0, 1.0, 0.99, 0.99, 1.0, 1.0];
+        let quote_float = val_float;
+        for &r in &val_float {
+            let n = (r * 1000.0) as u32;
+            push_edge(n, 1000);
+        }
+        let token_names: Vec<String> = (0..4).map(|i| format!("T{i}")).collect();
+
+        let make_session = || {
+            let mut s = JointSessionState::new();
+            s.reset_and_enumerate_slices(
+                CompactJointSlices {
+                    from: &from,
+                    to: &to,
+                    pool: &pool,
+                    has_value: &has_value,
+                    val_float: &val_float,
+                    quote_float: &quote_float,
+                    bigint_words: &words,
+                    bigint_offsets: &offsets,
+                    token_names: token_names.clone(),
+                    pools_len: 8,
+                    signal_buys: &[],
+                    signal_sells: &[],
+                    funding_tokens: &[0u32],
+                    funding_empty: false,
+                    min_spread_bps: 10.0,
+                    max_hops: 4.0,
+                    allow_repeated_pools: false,
+                    allow_repeated_tokens: false,
+                    prefix_pruning_enabled: true,
+                    max_prefix_drawdown_bps: 100.0,
+                    hop_tokens_per_step: 2.0,
+                    deadline_at_ms: f64::INFINITY,
+                    threads: 1,
+                    memory_limit_bytes: 64.0 * 1024.0 * 1024.0,
+                    extra_resource_offsets: None,
+                    extra_resource_pools: None,
+                    is_protocol: None,
+                },
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+            s
+        };
+
+        let mut warm_session = make_session();
+
+        // Run 3 consecutive frames on warm_session (frame 2 keeps edge 0 unchanged and mutates edge 4;
+        // frame 3 repeats frame 2 so all tokens hit the incremental projection cache!) and compare
+        // bit-for-bit against a brand-new cold session on every frame!
+        let frames: Vec<Vec<(u32, u32, f64)>> = vec![
+            vec![(0, 1050, 1.05), (4, 1020, 1.02)],
+            vec![(0, 1050, 1.05), (4, 1090, 1.09)],
+            vec![(0, 1050, 1.05), (4, 1090, 1.09)],
+        ];
+
+        for frame in &frames {
+            let mut ov_indices = Vec::new();
+            let mut ov_has_val = Vec::new();
+            let mut ov_vf = Vec::new();
+            let mut ov_qf = Vec::new();
+            let mut ov_words = Vec::new();
+            let mut ov_offsets = vec![0u32];
+            for &(idx, num, f) in frame {
+                ov_indices.push(idx);
+                ov_has_val.push(1u8);
+                ov_vf.push(f);
+                ov_qf.push(f);
+                ov_words.push(num);
+                ov_offsets.push(ov_words.len() as u32);
+                ov_words.push(1000);
+                ov_offsets.push(ov_words.len() as u32);
+                ov_words.push(num);
+                ov_offsets.push(ov_words.len() as u32);
+                ov_words.push(1000);
+                ov_offsets.push(ov_words.len() as u32);
+            }
+            let sig_buys = [0u32, 4u32];
+            let sig_sells = [1u32, 5u32];
+            let mk_slices = || CompactJointOverlaySlices {
+                indices: &ov_indices,
+                has_value: &ov_has_val,
+                val_float: &ov_vf,
+                quote_float: &ov_qf,
+                bigint_words: &ov_words,
+                bigint_offsets: &ov_offsets,
+                signal_buys: &sig_buys,
+                signal_sells: &sig_sells,
+                funding_tokens: &[0u32],
+                funding_empty: false,
+                min_spread_bps: 10.0,
+                max_hops: 4.0,
+                allow_repeated_pools: false,
+                allow_repeated_tokens: false,
+                allow_protocol_repeats: false,
+                prefix_pruning_enabled: true,
+                max_prefix_drawdown_bps: 100.0,
+                hop_tokens_per_step: 2.0,
+                deadline_at_ms: f64::INFINITY,
+                threads: 1,
+                memory_limit_bytes: 64.0 * 1024.0 * 1024.0,
+                max_results: Some(16),
+                require_overlay_edge: true,
+                overlay_role_mask: None,
+                required_role_mask: 0,
+            };
+
+            let mut warm_out = Vec::new();
+            warm_session
+                .enumerate_with_overlay_slices(mk_slices(), |p, n, d| {
+                    warm_out.push((p.to_vec(), n.clone(), d.clone()));
+                    Ok(())
+                })
+                .unwrap();
+
+            let cold_session = make_session();
+            let mut cold_out = Vec::new();
+            cold_session
+                .enumerate_with_overlay_slices(mk_slices(), |p, n, d| {
+                    cold_out.push((p.to_vec(), n.clone(), d.clone()));
+                    Ok(())
+                })
+                .unwrap();
+
+            assert_eq!(warm_out, cold_out);
+            assert!(!warm_out.is_empty());
+        }
+
+        // Verify `value_only` update and `hop_changed` both bump `base_revision` and invalidate
+        // `overlay_proj_cache` so stale cached token projections are never served.
+        let rev_before = warm_session.base_revision;
+        assert!(
+            !warm_session.overlay_proj_cache.read().unwrap().entries.is_empty(),
+            "overlay_proj_cache should be populated after warm overlay enumeration"
+        );
+        let mut vo_words = Vec::new();
+        let mut vo_offsets = vec![0u32];
+        vo_words.push(1000);
+        vo_offsets.push(vo_words.len() as u32);
+        vo_words.push(1000);
+        vo_offsets.push(vo_words.len() as u32);
+        vo_words.push(1250);
+        vo_offsets.push(vo_words.len() as u32);
+        vo_words.push(1000);
+        vo_offsets.push(vo_words.len() as u32);
+        warm_session
+            .update_and_enumerate_slices(
+                CompactJointDeltaSlices {
+                    indices: &[2u32],
+                    from: &[1u32],
+                    to: &[2u32],
+                    pool: &[2u32],
+                    has_value: &[1u8],
+                    val_float: &[1.25],
+                    quote_float: &[1.0],
+                    bigint_words: &vo_words,
+                    bigint_offsets: &vo_offsets,
+                    new_token_names: Vec::new(),
+                    pools_len: 10,
+                    signal_buys: &[],
+                    signal_sells: &[],
+                    funding_tokens: &[0u32],
+                    funding_empty: false,
+                    min_spread_bps: 10.0,
+                    max_hops: 4.0,
+                    allow_repeated_pools: false,
+                    allow_repeated_tokens: false,
+                    prefix_pruning_enabled: true,
+                    max_prefix_drawdown_bps: 100.0,
+                    hop_tokens_per_step: 2.0,
+                    deadline_at_ms: f64::INFINITY,
+                    threads: 1,
+                    memory_limit_bytes: 64.0 * 1024.0 * 1024.0,
+                    removed_indices: None,
+                    value_only: Some(&[1u8]),
+                    slot_orders: None,
+                    slots_len: None,
+                    extra_resource_offsets: None,
+                    extra_resource_pools: None,
+                    is_protocol: None,
+                },
+                |_p, _n, _d| Ok(()),
+            )
+            .unwrap();
+        assert!(
+            warm_session.base_revision > rev_before,
+            "value_only delta must bump base_revision"
+        );
+        assert!(
+            warm_session.overlay_proj_cache.read().unwrap().entries.is_empty(),
+            "value_only delta must clear overlay_proj_cache"
+        );
+
+        let rev_after_vo = warm_session.base_revision;
+        warm_session
+            .update_and_enumerate_slices(
+                CompactJointDeltaSlices {
+                    indices: &[],
+                    from: &[],
+                    to: &[],
+                    pool: &[],
+                    has_value: &[],
+                    val_float: &[],
+                    quote_float: &[],
+                    bigint_words: &[],
+                    bigint_offsets: &[0u32],
+                    new_token_names: Vec::new(),
+                    pools_len: 10,
+                    signal_buys: &[],
+                    signal_sells: &[],
+                    funding_tokens: &[0u32],
+                    funding_empty: false,
+                    min_spread_bps: 10.0,
+                    max_hops: 4.0,
+                    allow_repeated_pools: false,
+                    allow_repeated_tokens: false,
+                    prefix_pruning_enabled: true,
+                    max_prefix_drawdown_bps: 100.0,
+                    hop_tokens_per_step: 3.0,
+                    deadline_at_ms: f64::INFINITY,
+                    threads: 1,
+                    memory_limit_bytes: 64.0 * 1024.0 * 1024.0,
+                    removed_indices: None,
+                    value_only: None,
+                    slot_orders: None,
+                    slots_len: None,
+                    extra_resource_offsets: None,
+                    extra_resource_pools: None,
+                    is_protocol: None,
+                },
+                |_p, _n, _d| Ok(()),
+            )
+            .unwrap();
+        assert!(
+            warm_session.base_revision > rev_after_vo,
+            "hop_changed delta must bump base_revision"
+        );
     }
 }

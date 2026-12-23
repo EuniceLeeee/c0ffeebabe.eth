@@ -976,6 +976,14 @@ const HELP_TEXT = [
   "  --no-replay                 Stage 1 (7,200 Ready) + Stage 2 (BLOCKSCAN/BACKRUN triage) only; skip Stage 3.",
   "  --analyze-only              Alias for --no-replay.",
   "  --triage-only               Alias for --no-replay.",
+  "  --gap-report                Run unified single-pipeline Gap Report for --live-run (0 Alchemy CU, <20s under --analyze-only).",
+  "  --strategy-kind <KINDS>     Optional view filter for --gap-report: BLOCKSCAN,BACKRUN,EXCLUDED (comma-separated).",
+  "  --backrun-source <SOURCES>  Optional view filter for --gap-report: public-mempool,mev-blocker,servo,mev-share,state-stream,private-unseen.",
+  "  --compare-run <PREV_SPEC>   Compare current --live-run against a prior run (emits Before-vs-After delta).",
+  "  --export-regression-fixture <FILE> Export deterministic JSON regression fixture for --gap-report / --tx.",
+  "  --max-blocks <N>            Max block window scanned by --gap-report (default 120).",
+  "  --rpc-url <URL>             Direct HTTP JSON-RPC URL override (e.g. local Reth http://127.0.0.1:8545).",
+  "  --json                      Emit machine-readable JSON output for --gap-report.",
   "  --ready-pool-dir <DIR>      Shared 7,200 Ready pool root (default <repoRoot>/replay/shared-ready-7200).",
   "  --ready-window-blocks <N>   Block width for shared Ready packages (default 7200).",
   "  --no-auto-build-ready       Do not auto-build missing 7,200-block Ready packages from GCS Parquet.",
@@ -2187,14 +2195,39 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
     typeof values["seed-state-dir"] === "string" ? resolve(values["seed-state-dir"]) : undefined;
 
   const rpcUrl =
+    (typeof values["rpc-url"] === "string" && values["rpc-url"].trim().length > 0
+      ? values["rpc-url"].trim()
+      : undefined) ??
     process.env.SEARCHER_LIVE_RPC_URL ??
     process.env.MAINNET_RPC_URL ??
     readRpcUrlFromFile(
       (typeof values["rpc-file"] === "string" ? values["rpc-file"] : undefined) ?? DEFAULT_RPC_FILE,
     );
 
+  // Fast offline `--gap-report` / `--compare-run` path:
+  // When `--gap-report` (or `--compare-run`) is combined with `--analyze-only` / `--no-replay` / `--triage-only`
+  // (or `--live-run` without Stage 3 replay), skip heavy Ready-7200 rebuild & Stage 3 replay so a 100-block
+  // 4-table Gap Report completes in <20s with 0 Alchemy CU.
+  const gapReportRequested = Boolean(values["gap-report"] || typeof values["compare-run"] === "string");
+  const compareRunSpec =
+    typeof values["compare-run"] === "string" && values["compare-run"].trim().length > 0
+      ? values["compare-run"].trim()
+      : undefined;
+  const exportFixturePath =
+    typeof values["export-regression-fixture"] === "string" && values["export-regression-fixture"].trim().length > 0
+      ? resolve(values["export-regression-fixture"].trim())
+      : undefined;
+  const gapMaxBlocks =
+    values["max-blocks"] !== undefined ? parseSafeBlock(String(values["max-blocks"]), "--max-blocks", 1) : 120;
+  const emitJson = values.json === true;
+  const rawStrategyKind =
+    typeof values["strategy-kind"] === "string" ? values["strategy-kind"] : undefined;
+  const rawBackrunSource =
+    typeof values["backrun-source"] === "string" ? values["backrun-source"] : undefined;
+
   // Resolve and seal selector activation onto process.env BEFORE dynamically importing any
-  // module that initializes Family activations (`production-family-entries.generated.ts`).
+  // module (including `--gap-report` -> `selector-family-call-folding.ts`) that initializes
+  // family activations (`production-family-entries.generated.ts`).
   const disabledSelectorsRaw =
     typeof values["disable-selectors"] === "string" ? values["disable-selectors"] : undefined;
   const disabledSelectors = parseDisabledSelectors(disabledSelectorsRaw);
@@ -2219,6 +2252,83 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
     exactReproduction: batchExactReproduction,
     disabledSelectors,
   });
+
+  if (gapReportRequested) {
+    assert(liveRunSpec !== undefined, "--gap-report and --compare-run require --live-run <latest|active|RUN_ID|DIR>");
+    const {
+      buildLiveRunGapReport,
+      diffLiveRunGapReports,
+      exportLiveRunRegressionFixture,
+      formatLiveRunGapReport,
+      parseBackrunSourceFilter,
+      parseStrategyKindFilter,
+    } = await import("./live-run-gap-report.js");
+    const strategyKinds = parseStrategyKindFilter(rawStrategyKind);
+    const backrunSources = parseBackrunSourceFilter(rawBackrunSource);
+    const filterTxHashes: string[] = [];
+    if (singleTx) filterTxHashes.push(singleTx);
+    if (txFile) {
+      for (const line of readFileSync(resolve(txFile), "utf8").split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (/^0x[0-9a-fA-F]{64}$/.test(trimmed)) filterTxHashes.push(trimmed);
+      }
+    }
+    const filterAddresses =
+      typeof values.address === "string" && values.address.trim().length > 0
+        ? [values.address.trim()]
+        : undefined;
+    const report = await buildLiveRunGapReport({
+      spec: liveRunSpec,
+      rpcUrl,
+      runsRoot: liveRunsRoot,
+      orderflowJournalDir,
+      fromBlock: liveFromBlock,
+      toBlock: liveToBlock,
+      maxBlocks: gapMaxBlocks,
+      top: limitExplicit ? limit : 20,
+      ourWallet: botvmOwner,
+      botvmAddress,
+      ...(filterTxHashes.length > 0 ? { filterTxHashes } : {}),
+      ...(filterAddresses ? { filterAddresses } : {}),
+      ...(strategyKinds.length > 0 ? { strategyKinds } : {}),
+      ...(backrunSources.length > 0 ? { backrunSources } : {}),
+    });
+    let diff = null;
+    if (compareRunSpec) {
+      const prevReport = await buildLiveRunGapReport({
+        spec: compareRunSpec,
+        rpcUrl,
+        runsRoot: liveRunsRoot,
+        orderflowJournalDir,
+        maxBlocks: gapMaxBlocks,
+        top: limitExplicit ? limit : 20,
+        ourWallet: botvmOwner,
+        botvmAddress,
+        ...(strategyKinds.length > 0 ? { strategyKinds } : {}),
+        ...(backrunSources.length > 0 ? { backrunSources } : {}),
+      });
+      diff = diffLiveRunGapReports(report, prevReport);
+    }
+    let exportedFixture: string | null = null;
+    if (exportFixturePath) {
+      exportedFixture = exportLiveRunRegressionFixture({
+        outputPath: exportFixturePath,
+        report,
+        txHash: singleTx,
+      });
+    }
+    if (emitJson) {
+      console.log(JSON.stringify({ gapReport: report, ...(diff ? { diff } : {}), ...(exportedFixture ? { exportedFixture } : {}) }, null, 2));
+    } else {
+      console.log(formatLiveRunGapReport(report, diff));
+      if (exportedFixture) {
+        console.log(`exportedRegressionFixture: ${exportedFixture}`);
+      }
+    }
+    if (noReplay) {
+      return;
+    }
+  }
 
   const [
     { PRODUCTION_FAMILY_ACTIVATIONS },
@@ -4922,6 +5032,14 @@ async function main(): Promise<void> {
       "no-replay": { type: "boolean" },
       "analyze-only": { type: "boolean" },
       "triage-only": { type: "boolean" },
+      "gap-report": { type: "boolean" },
+      "strategy-kind": { type: "string" },
+      "backrun-source": { type: "string" },
+      "compare-run": { type: "string" },
+      "export-regression-fixture": { type: "string" },
+      "max-blocks": { type: "string" },
+      "rpc-url": { type: "string" },
+      json: { type: "boolean" },
       "ready-pool-dir": { type: "string" },
       "ready-window-blocks": { type: "string" },
       "no-auto-build-ready": { type: "boolean" },

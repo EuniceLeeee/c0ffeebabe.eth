@@ -5,6 +5,7 @@ import { sqlExecutionDefinitionForModule } from "./venues/selector-native-credit
 import { selectorNativeStateCandidate } from "./venues/selector-native-discovery.js";
 import { defaultProgramBindingStore } from "./venues/selector-program-bindings.js";
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
 import { setImmediate as yieldToLive } from "node:timers/promises";
 import { isCapableSqlSourceTemplateLeg, isEnabledSqlExecutionLeg } from "./sql-execution-selectors.js";
 import { sqlSelectorModules, type SqlTrialGraphMetadata, type SqlTrialMarket, type SqlLiveMaterializedRoute } from "./sql-edge-live-producer.js";
@@ -33,6 +34,35 @@ import { buildFamilyRouteGraphView } from "./adapter-family-graph-runtime.js";
 import { selectorSourceGraphNomination } from "./venues/selector-source-graph.js";
 import { collectCandidateImmutableTopologyCalls } from "./venues/declarative-immutable-topology.js";
 
+/**
+ * Reads immutable static topology fold results (`sql-topology-fold-cache/v1`) from disk so
+ * startup trial compilation and `isFastLegReady` can treat cached Curve/Balancer pools as
+ * 0-RPC fast-ready without hitting RPC.
+ */
+export function loadSqlImmutableTopologyCache(
+  cacheFile: string | undefined = process.env.SEARCHER_SQL_TOPOLOGY_CACHE_FILE?.trim(),
+): ReadonlyMap<string, "reverted" | string> {
+  const out = new Map<string, "reverted" | string>();
+  const trimmed = cacheFile?.trim();
+  if (!trimmed || !existsSync(trimmed)) return out;
+  try {
+    const raw = JSON.parse(readFileSync(trimmed, "utf8")) as {
+      format?: unknown;
+      topo?: Record<string, unknown>;
+    };
+    if (raw?.format === "sql-topology-fold-cache/v1" && raw.topo && typeof raw.topo === "object") {
+      for (const [k, v] of Object.entries(raw.topo)) {
+        if (v === "reverted" || (typeof v === "string" && /^0x[0-9a-f]*$/i.test(v))) {
+          out.set(k, v === "reverted" ? "reverted" : v.toLowerCase());
+        }
+      }
+    }
+  } catch {
+    /* Corrupt or partial cache file is safely ignored. */
+  }
+  return out;
+}
+
 /** Source-only startup:
  * - When `read`/`readCode` are omitted (live startup), project candidate topology
  *   with 0 RPC calls (`source-lazy-on-quote`); reachable directions confirm pool
@@ -50,6 +80,10 @@ export async function prepareSqlSourceStartupInputs(input: {
   readStorage?: (address: string, slot: string) => Promise<string>;
   concurrency: number;
   admitCandidateSelectors?: boolean;
+  /** Optional override for cached immutable static topology values (`sql-topology-cache.json`). */
+  cachedTopologyValues?: ReadonlyMap<string, "reverted" | string>;
+  /** Optional explicit path to `sql-topology-cache.json` (defaults to `SEARCHER_SQL_TOPOLOGY_CACHE_FILE`). */
+  topologyCacheFile?: string;
   report?: (counts: { processed: number; locallyEncodable: number; unavailable: number }) => void;
 }) {
   const isAdmittedLeg = input.admitCandidateSelectors ? isCapableSqlSourceTemplateLeg : isEnabledSqlExecutionLeg;
@@ -173,6 +207,8 @@ export async function prepareSqlSourceStartupInputs(input: {
 
     const directTrialIds = new Set<string>();
     const evaluatedIds = new Set<string>();
+    const cachedTopoMap = input.cachedTopologyValues ?? loadSqlImmutableTopologyCache(input.topologyCacheFile);
+    const cachedStaticTopologyMemo = new Map<string, boolean>();
     const compiledById = new Map<string, {
       readonly boundKey: string | undefined;
       readonly out: ReturnType<SqlStartupPriceTrials["atSource"]>;
@@ -206,9 +242,20 @@ export async function prepareSqlSourceStartupInputs(input: {
         transactionOrigin: input.transactionOrigin,
         ...(boundKey === undefined ? {} : { programKey: boundKey }),
       });
-      // Any leg declaring immutable static topology RPCs (e.g. Curve coins) or
-      // requiring V4 PositionManager.poolKeys fallback stays on selectedAuthority.
-      if (topoSpecs.length > 0) return null;
+      // Legs declaring immutable static topology RPCs (e.g. Curve coins / Balancer) stay on
+      // selectedAuthority UNLESS every required static call is already cached in
+      // sql-topology-cache.json (0-RPC compile).
+      let foldedStaticCallResults: Map<string, "reverted" | string> | undefined;
+      if (topoSpecs.length > 0) {
+        if (cachedTopoMap.size === 0) return null;
+        const folded = new Map<string, "reverted" | string>();
+        for (const spec of topoSpecs) {
+          const hit = cachedTopoMap.get(`${spec.target}:${spec.calldata}`);
+          if (hit === undefined) return null;
+          folded.set(`${spec.target}:${spec.calldata}`, hit);
+        }
+        foldedStaticCallResults = folded;
+      }
       const direct = issueDirectSelectorSourceIdentity({
         definition: d,
         edge,
@@ -216,24 +263,37 @@ export async function prepareSqlSourceStartupInputs(input: {
         ...(boundKey === undefined ? {} : { programKey: boundKey }),
       });
       const result = direct.matches.length === 1
-        ? compileSqlTrialLegsForPurpose("quote-probe", {
-            definition: d,
-            edge,
-            source: currentSource,
-            executor: input.executor,
-            transactionOrigin: input.transactionOrigin,
-            sourceIdentity: direct.matches[0]!,
-            ...(boundKey === undefined ? {} : { programKey: boundKey }),
-          })
-        : compileSqlTrialLegsForPurpose("quote-probe", {
-            definition: d,
-            edge,
-            source: currentSource,
-            executor: input.executor,
-            transactionOrigin: input.transactionOrigin,
-            ...(boundKey === undefined ? {} : { programKey: boundKey }),
-          });
-      if (!result.complete || result.legs.length === 0) return null;
+        ? compileSqlTrialLegsForPurpose(
+            "quote-probe",
+            {
+              definition: d,
+              edge,
+              source: currentSource,
+              executor: input.executor,
+              transactionOrigin: input.transactionOrigin,
+              sourceIdentity: direct.matches[0]!,
+              ...(boundKey === undefined ? {} : { programKey: boundKey }),
+            },
+            foldedStaticCallResults,
+          )
+        : compileSqlTrialLegsForPurpose(
+            "quote-probe",
+            {
+              definition: d,
+              edge,
+              source: currentSource,
+              executor: input.executor,
+              transactionOrigin: input.transactionOrigin,
+              ...(boundKey === undefined ? {} : { programKey: boundKey }),
+            },
+            foldedStaticCallResults,
+          );
+      // When immutable static topology calls were folded from sql-topology-cache.json,
+      // non-matching N-coin variants (e.g. Curve 2-coin on a 3-coin pool) are expected to
+      // fail their folded static check while matching variants succeed cleanly.
+      if (foldedStaticCallResults ? result.legs.length === 0 : !result.complete || result.legs.length === 0) {
+        return null;
+      }
       let graph: SqlTrialGraphMetadata | undefined;
       const sameTrialGraph = (a: SqlTrialGraphMetadata, b: SqlTrialGraphMetadata): boolean =>
         a.tokenIn === b.tokenIn &&
@@ -274,9 +334,38 @@ export async function prepareSqlSourceStartupInputs(input: {
       };
     };
 
+    const isCachedStaticTopologyEdge = (id: string): boolean => {
+      if (cachedTopoMap.size === 0) return false;
+      const memo = cachedStaticTopologyMemo.get(id);
+      if (memo !== undefined) return memo;
+      const edge = edgeById.get(id);
+      if (!edge || !markets.has(id)) {
+        cachedStaticTopologyMemo.set(id, false);
+        return false;
+      }
+      const resolved = resolveEdgeBoundKey(edge);
+      if (!resolved) {
+        cachedStaticTopologyMemo.set(id, false);
+        return false;
+      }
+      const topoSpecs = collectCandidateImmutableTopologyCalls({
+        definition: resolved.definition,
+        edge,
+        executor: input.executor,
+        transactionOrigin: input.transactionOrigin,
+        ...(resolved.boundKey === undefined ? {} : { programKey: resolved.boundKey }),
+      });
+      const allCached =
+        topoSpecs.length > 0 &&
+        topoSpecs.every((spec) => cachedTopoMap.has(`${spec.target}:${spec.calldata}`));
+      cachedStaticTopologyMemo.set(id, allCached);
+      return allCached;
+    };
+
     const trials: SqlStartupPriceTrials = {
       ids: directTrialIds,
       templateVariants,
+      isCachedStaticTopologyEdge,
       async prepareQuote(waveIds, currentSource) {
         let lastPrepareYield = performance.now();
         for (const id of waveIds) {

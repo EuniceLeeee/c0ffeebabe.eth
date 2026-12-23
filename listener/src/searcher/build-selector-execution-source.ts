@@ -1179,6 +1179,8 @@ export function compileTouchedSource(
   const optional = [
     "probes",
     "statelessRouters",
+    "wrapperTargets",
+    "internalSubSelectors",
     "logScopes",
     "assetEventRules",
     "directActivity",
@@ -1196,6 +1198,8 @@ export function compileTouchedSource(
   const hasProbes = touchedSource.probes !== undefined;
   const hasLogScopes = touchedSource.logScopes !== undefined;
   const hasStatelessRouters = touchedSource.statelessRouters !== undefined;
+  const hasWrapperTargets = touchedSource.wrapperTargets !== undefined;
+  const hasInternalSubSelectors = touchedSource.internalSubSelectors !== undefined;
   const hasAssetEventRules = touchedSource.assetEventRules !== undefined;
   const hasDirectActivity = touchedSource.directActivity !== undefined;
   const hasInnerSubtreeMatch = touchedSource.innerSubtreeMatch !== undefined;
@@ -1206,16 +1210,36 @@ export function compileTouchedSource(
     hasProbes ||
       hasLogScopes ||
       hasStatelessRouters ||
+      hasWrapperTargets ||
+      hasInternalSubSelectors ||
       hasAssetEventRules ||
       hasDirectActivity ||
       hasInnerSubtreeMatch ||
       hasExternalCallFilters ||
       hasPrecursorFixtures ||
       hasTraceProbes,
-    "touched.json must declare at least one touch field (probes, logScopes, statelessRouters, assetEventRules, directActivity, innerSubtreeMatch, externalCallFilters, precursorFixtures, or traceProbes)",
+    "touched.json must declare at least one touch field (probes, logScopes, statelessRouters, wrapperTargets, internalSubSelectors, assetEventRules, directActivity, innerSubtreeMatch, externalCallFilters, precursorFixtures, or traceProbes)",
   );
   const normRouters = hasStatelessRouters
     ? (touchedSource.statelessRouters as string[]).map(a => getAddress(a).toLowerCase())
+    : undefined;
+  const normWrapperTargets = hasWrapperTargets
+    ? (
+        need(Array.isArray(touchedSource.wrapperTargets), "touched.json wrapperTargets must be an array"),
+        (touchedSource.wrapperTargets as unknown[]).map((a) => {
+          need(typeof a === "string" && /^0x[0-9a-fA-F]{40}$/.test(a), "touched.json wrapperTarget must be a 20-byte hex address");
+          return getAddress(a).toLowerCase();
+        })
+      )
+    : undefined;
+  const normInternalSubSelectors = hasInternalSubSelectors
+    ? (
+        need(Array.isArray(touchedSource.internalSubSelectors), "touched.json internalSubSelectors must be an array"),
+        (touchedSource.internalSubSelectors as unknown[]).map((s) => {
+          need(typeof s === "string" && /^0x[0-9a-fA-F]{8}$/.test(s), "touched.json internalSubSelector must be a 4-byte hex selector");
+          return s.toLowerCase();
+        })
+      )
     : undefined;
 
   let oracleTouch: Data | undefined;
@@ -1231,6 +1255,8 @@ export function compileTouchedSource(
   let touchedScopes: Data | undefined;
   const hasScopeFields =
     hasLogScopes ||
+    hasWrapperTargets ||
+    hasInternalSubSelectors ||
     hasAssetEventRules ||
     hasDirectActivity ||
     hasInnerSubtreeMatch ||
@@ -1242,6 +1268,8 @@ export function compileTouchedSource(
     touchedScopes = {
       format: "selector-touched/v1",
       ...(normRouters !== undefined && !hasProbes ? { statelessRouters: normRouters } : {}),
+      ...(normWrapperTargets !== undefined ? { wrapperTargets: normWrapperTargets } : {}),
+      ...(normInternalSubSelectors !== undefined ? { internalSubSelectors: normInternalSubSelectors } : {}),
       ...(hasLogScopes ? { logScopes: normalizeDeclarativeLogScopes(touchedSource.logScopes) } : {}),
       ...(hasAssetEventRules ? { assetEventRules: touchedSource.assetEventRules } : {}),
       ...(hasDirectActivity ? { directActivity: touchedSource.directActivity } : {}),

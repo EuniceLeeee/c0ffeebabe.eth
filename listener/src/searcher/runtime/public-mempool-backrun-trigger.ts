@@ -25,15 +25,22 @@ import {
   type BackrunPendingTxEvent,
 } from "../backrun/types.js";
 import {
+  classifyEvaluationOutcome,
+  isZeroPayloadStageDrop,
   STAGE_ID,
   STALL_CODE,
   type VictimFlightRecorder,
 } from "../backrun/victim-flight-recorder.js";
-import type {
-  BackrunEvaluatedWave,
-  BackrunEvaluationOutcome,
-  BucketBDecisionReason,
+import { createOrderflowObserver } from "../orderflow/orderflow-observer.js";
+import {
+  filterBucketBOverlaysForVictimSource,
+  isCompliantMultiBuilderPammStream,
+  type BackrunEvaluatedWave,
+  type BackrunEvaluationOutcome,
+  type BucketBDecisionReason,
+  type PublicPammOverlaySnapshotView,
 } from "../backrun/victim-evaluator.js";
+export { filterBucketBOverlaysForVictimSource, isCompliantMultiBuilderPammStream };
 import {
   BuilderBundleExecutor,
   DEFAULT_PROPAMM_BUILDER_HTTP_TIMEOUT_MS,
@@ -190,12 +197,19 @@ export function resolvePublicMempoolWsUrl(
   rpcUrl: string,
   fallbackWsUrl?: string,
 ): string {
-  const configured =
-    env.SEARCHER_PUBLIC_MEMPOOL_WS_URL?.trim() ||
-    fallbackWsUrl?.trim() ||
-    env.SEARCHER_LIVE_WS_URL?.trim() ||
-    env.MAINNET_WS_URL?.trim();
-  if (configured) return configured;
+  const explicit = env.SEARCHER_PUBLIC_MEMPOOL_WS_URL?.trim();
+  if (explicit) return explicit;
+  // Only accept ws:// or wss:// from shared head-feed fallbacks so Unix IPC head-feed paths
+  // (ipc:///... or /tmp/reth.ipc) cleanly fall through to the HTTP->WS rpcUrl derivation.
+  const isWsUrl = (raw: string | undefined): string | undefined => {
+    const t = raw?.trim();
+    return t && /^wss?:\/\//i.test(t) ? t : undefined;
+  };
+  const fallback =
+    isWsUrl(fallbackWsUrl) ||
+    isWsUrl(env.SEARCHER_LIVE_WS_URL) ||
+    isWsUrl(env.MAINNET_WS_URL);
+  if (fallback) return fallback;
   return rpcUrl.replace(/^http(s?):\/\//, (_m, s) => (s ? "wss://" : "ws://"));
 }
 
@@ -267,10 +281,11 @@ export function parsePublicMempoolTriggerEnv(input: {
   );
   const builders = resolveConfiguredBuilderEndpoints(env.SEARCHER_PUBLIC_MEMPOOL_BUILDERS, undefined, env);
   const minNetProfitWei = backrunMinimumNet(env);
-  const targetBlockSpan: 1 | 2 = resolveBackrunChannelConfig({
+  const rawPublicSpan = resolveBackrunChannelConfig({
     env,
     channel: "public-mempool",
   }).targetBlockSpan;
+  const targetBlockSpan: 1 | 2 = rawPublicSpan === 2 ? 2 : 1;
   const allowOurTxRevert = env.SEARCHER_PUBLIC_MEMPOOL_ALLOW_OUR_REVERT === "1";
 
   const cwd = input.cwd ?? process.cwd();
@@ -434,6 +449,276 @@ export async function routeBackrunWaveBySource(input: {
 }
 
 /**
+ * Channel-isolated Bucket B (Victim + PropAMM Overlay) wave dispatcher.
+ *
+ * Hard channel isolation invariants:
+ *  1. `mev-blocker` Bucket B dispatches ONLY to `mevBlockerExecutor` (NEVER external builders or `servoExecutor`),
+ *     ONLY for compliant multi-builder PropAMM streams (NEVER `titan-eu*`), strictly N+1 via `checkQuoteValidity`,
+ *     with bundle `[victimHash, backrunTx]` (NEVER any private feeder tx).
+ *  2. `servo` Bucket B dispatches ONLY to `servoExecutor` (NEVER external builders or `mevBlockerExecutor`),
+ *     ONLY for compliant multi-builder PropAMM streams (NEVER `titan-eu*`), strictly N+1 via `checkQuoteValidity`,
+ *     with bundle `[...victimTxHashes, backrunTx]` (NEVER any private feeder tx).
+ *  3. `public-mempool` Bucket B dispatches ONLY to `titanEuPammOverlayBuilderExecutor` (for `titan-eu*`)
+ *     or `pammOverlayBuilderExecutor` (for non-Titan-EU streams), NEVER to `mevBlockerExecutor` or `servoExecutor`.
+ */
+export async function routeBucketBWaveBySource(input: {
+  readonly tx: Pick<BackrunPendingTxEvent, "source" | "hash" | "bundleTxHashes"> &
+    Partial<BackrunPendingTxEvent>;
+  readonly wave: BackrunEvaluatedWave;
+  readonly overlay: Pick<PublicPammOverlaySnapshotView, "streamName">;
+  readonly checkOverlayStillValid: () => string | null;
+  readonly pammOverlayDryRun?: boolean;
+  readonly compliantMultiBuilderStreams?: ReadonlySet<string>;
+  readonly mevBlockerExecutor?: Pick<
+    MevBlockerExecutor,
+    "dryRun" | "submitEvaluatedWave" | "enqueueEvaluatedWave"
+  >;
+  readonly servoExecutor?: Pick<ServoExecutor, "dryRun" | "submitEvaluatedWave">;
+  readonly pammOverlayBuilderExecutor?: Pick<BuilderBundleExecutor, "enqueueEvaluatedWave">;
+  readonly titanEuPammOverlayBuilderExecutor?: Pick<BuilderBundleExecutor, "enqueueEvaluatedWave">;
+}): Promise<boolean> {
+  if (input.tx.source === "mev-blocker") {
+    if (
+      !isCompliantMultiBuilderPammStream(
+        input.overlay.streamName,
+        input.compliantMultiBuilderStreams,
+      )
+    ) {
+      return false;
+    }
+    if (input.wave.victimSource !== undefined && input.wave.victimSource !== "mev-blocker") {
+      throw new Error(
+        `MEV Blocker Bucket B channel isolation violation: refused wave source=${input.wave.victimSource}`,
+      );
+    }
+    const mevExec = input.mevBlockerExecutor;
+    if (!mevExec) {
+      throw new Error("MEV Blocker Bucket B wave produced without MEV Blocker executor");
+    }
+    // Shadow mode (`SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_MODE=shadow`) must never live-submit Bucket B.
+    if (input.pammOverlayDryRun && !mevExec.dryRun) {
+      return false;
+    }
+    const priorCheck = input.wave.checkQuoteValidity;
+    // Disjoint replacement key so Bombora-only Bucket B never replaces universally-valid Bucket A.
+    const isolatedWave: BackrunEvaluatedWave = {
+      ...input.wave,
+      victimSource: "mev-blocker",
+      replacementUuid: `${input.wave.replacementUuid}:b-pamm`,
+      ...(input.wave.replacementGroupKey
+        ? { replacementGroupKey: `${input.wave.replacementGroupKey}:b-pamm` }
+        : {}),
+      checkQuoteValidity: () => priorCheck?.() ?? input.checkOverlayStillValid(),
+    };
+    const subRes =
+      typeof mevExec.enqueueEvaluatedWave === "function"
+        ? await mevExec.enqueueEvaluatedWave(isolatedWave)
+        : await mevExec.submitEvaluatedWave(isolatedWave);
+    return Boolean(subRes.accepted || subRes.dispatchStatus === "ws_sent");
+  }
+
+  if (input.tx.source === "servo") {
+    if (
+      !isCompliantMultiBuilderPammStream(
+        input.overlay.streamName,
+        input.compliantMultiBuilderStreams,
+      )
+    ) {
+      return false;
+    }
+    if (input.wave.victimSource !== undefined && input.wave.victimSource !== "servo") {
+      throw new Error(
+        `SERVO Bucket B channel isolation violation: refused wave source=${input.wave.victimSource}`,
+      );
+    }
+    const servoExec = input.servoExecutor;
+    if (!servoExec) {
+      throw new Error("SERVO Bucket B wave produced without SERVO executor");
+    }
+    if (input.pammOverlayDryRun && !servoExec.dryRun) {
+      return false;
+    }
+    const priorCheck = input.wave.checkQuoteValidity;
+    // Disjoint replacement key so Bombora-only Bucket B never replaces universally-valid Bucket A.
+    const isolatedWave: BackrunEvaluatedWave = {
+      ...input.wave,
+      victimSource: "servo",
+      replacementUuid: `${input.wave.replacementUuid}:b-pamm`,
+      ...(input.wave.replacementGroupKey
+        ? { replacementGroupKey: `${input.wave.replacementGroupKey}:b-pamm` }
+        : {}),
+      checkQuoteValidity: () => priorCheck?.() ?? input.checkOverlayStillValid(),
+    };
+    const subRes = await servoExec.submitEvaluatedWave(isolatedWave, input.tx.bundleTxHashes);
+    return Boolean(subRes.accepted);
+  }
+
+  if (input.tx.source === "public-mempool") {
+    if (input.wave.victimSource !== undefined && input.wave.victimSource !== "public-mempool") {
+      throw new Error(
+        `Public mempool Bucket B channel isolation violation: refused wave source=${input.wave.victimSource}`,
+      );
+    }
+    const rawTx =
+      (input.tx as BackrunPendingTxEvent).rawSignedTx ??
+      serializeBackrunTxToRawHex(input.tx as BackrunPendingTxEvent) ??
+      undefined;
+    if (!rawTx) return false;
+    const targetExec = /^titan-eu(?:-\d+)?$/i.test(input.overlay.streamName)
+      ? input.titanEuPammOverlayBuilderExecutor
+      : input.pammOverlayBuilderExecutor;
+    if (!targetExec) return false;
+    const subRes = await targetExec.enqueueEvaluatedWave(input.wave, rawTx, {
+      dequeueGuard: input.checkOverlayStillValid,
+    });
+    return Boolean(subRes.accepted);
+  }
+
+  return false;
+}
+
+/**
+ * Bounded queue that retains recently admitted large-swap victims across up to `maxDeltaBlocks`
+ * (default `dH = 2`) new canonical heads (`N-1 -> N -> N+1`) so delayed-inclusion victims
+ * (e.g. pending across block boundaries) are re-evaluated against fresh block `N` state.
+ *
+ * Hard safety invariants:
+ *  - Strictly pruned against canonical block `N` mined tx hashes (`pruneMined` / `collectDueForHead`).
+ *  - Strictly capped at `dH <= maxDeltaBlocks` from `originHeadNumber` (never drifts indefinitely).
+ *  - Strictly deduped per `(txHash, headNumber)` so no victim is ever re-evaluated twice on the same head.
+ *  - Strictly bounded (`maxPerBlock` / `maxTotal`), prioritizing larger-EV / higher-impact swaps.
+ */
+export interface PendingVictimReevalEntry {
+  readonly tx: BackrunPendingTxEvent;
+  readonly originHeadNumber: number;
+  readonly impactedEdgeCount: number;
+  readonly bestGrossWeth: bigint;
+  readonly evaluatedHeads: Set<number>;
+}
+
+const NON_REEVAL_TERMINAL_OUTCOMES = new Set<string>([
+  "stale_head",
+  "sender_nonce_too_low",
+  "victim_reverted",
+]);
+
+export class PendingVictimReevalQueue {
+  private readonly maxPerBlock: number;
+  private readonly maxTotal: number;
+  private readonly maxDeltaBlocks: number;
+  private readonly entries = new Map<string, PendingVictimReevalEntry>();
+
+  constructor(opts?: {
+    readonly maxPerBlock?: number;
+    readonly maxTotal?: number;
+    readonly maxDeltaBlocks?: number;
+  }) {
+    this.maxPerBlock = Math.max(1, Math.min(32, opts?.maxPerBlock ?? 10));
+    this.maxTotal = Math.max(this.maxPerBlock, Math.min(64, opts?.maxTotal ?? 20));
+    this.maxDeltaBlocks = Math.max(1, Math.min(3, opts?.maxDeltaBlocks ?? 2));
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  recordEvaluatedVictim(input: {
+    readonly tx: BackrunPendingTxEvent;
+    readonly originHeadNumber: number;
+    readonly impactedEdgeCount: number;
+    readonly bestGrossWeth?: bigint;
+    readonly outcome?: BackrunEvaluationOutcome | string;
+  }): boolean {
+    const src = input.tx.source;
+    if (src !== "public-mempool" && src !== "mev-blocker" && src !== "servo") return false;
+    if (!Number.isSafeInteger(input.originHeadNumber) || input.originHeadNumber <= 0) return false;
+    const hashLower = input.tx.hash.toLowerCase();
+    if (input.outcome && NON_REEVAL_TERMINAL_OUTCOMES.has(input.outcome)) {
+      this.entries.delete(hashLower);
+      return false;
+    }
+    if (input.impactedEdgeCount <= 0) return false;
+    const bestGross = input.bestGrossWeth ?? 0n;
+    const existing = this.entries.get(hashLower);
+    if (existing) {
+      existing.evaluatedHeads.add(input.originHeadNumber);
+      const nextBestGross = bestGross > existing.bestGrossWeth ? bestGross : existing.bestGrossWeth;
+      const nextImpacted = Math.max(existing.impactedEdgeCount, input.impactedEdgeCount);
+      this.entries.set(hashLower, {
+        tx: input.tx,
+        originHeadNumber: Math.min(existing.originHeadNumber, input.originHeadNumber),
+        impactedEdgeCount: nextImpacted,
+        bestGrossWeth: nextBestGross,
+        evaluatedHeads: existing.evaluatedHeads,
+      });
+      return true;
+    }
+    this.entries.set(hashLower, {
+      tx: input.tx,
+      originHeadNumber: input.originHeadNumber,
+      impactedEdgeCount: input.impactedEdgeCount,
+      bestGrossWeth: bestGross,
+      evaluatedHeads: new Set<number>([input.originHeadNumber]),
+    });
+    this.trimToBounds();
+    return this.entries.has(hashLower);
+  }
+
+  pruneMined(minedTxHashes: Iterable<string>): number {
+    let pruned = 0;
+    for (const raw of minedTxHashes) {
+      if (this.entries.delete(raw.toLowerCase())) {
+        pruned++;
+      }
+    }
+    return pruned;
+  }
+
+  collectDueForHead(
+    newHeadNumber: number,
+    minedTxHashes?: Iterable<string>,
+  ): BackrunPendingTxEvent[] {
+    if (minedTxHashes) {
+      this.pruneMined(minedTxHashes);
+    }
+    const candidates: PendingVictimReevalEntry[] = [];
+    for (const [hash, entry] of [...this.entries.entries()]) {
+      const delta = newHeadNumber - entry.originHeadNumber;
+      if (delta > this.maxDeltaBlocks) {
+        this.entries.delete(hash);
+        continue;
+      }
+      if (delta <= 0 || entry.evaluatedHeads.has(newHeadNumber)) {
+        continue;
+      }
+      candidates.push(entry);
+    }
+    candidates.sort((a, b) => {
+      if (b.bestGrossWeth !== a.bestGrossWeth) return b.bestGrossWeth > a.bestGrossWeth ? 1 : -1;
+      if (b.impactedEdgeCount !== a.impactedEdgeCount) return b.impactedEdgeCount - a.impactedEdgeCount;
+      return b.tx.receivedAtMs - a.tx.receivedAtMs;
+    });
+    const due = candidates.slice(0, this.maxPerBlock);
+    for (const entry of due) {
+      entry.evaluatedHeads.add(newHeadNumber);
+    }
+    return due.map((e) => e.tx);
+  }
+
+  private trimToBounds(): void {
+    if (this.entries.size <= this.maxTotal) return;
+    const ranked = [...this.entries.entries()].sort(([, a], [, b]) => {
+      if (b.bestGrossWeth !== a.bestGrossWeth) return b.bestGrossWeth > a.bestGrossWeth ? 1 : -1;
+      if (b.impactedEdgeCount !== a.impactedEdgeCount) return b.impactedEdgeCount - a.impactedEdgeCount;
+      return b.tx.receivedAtMs - a.tx.receivedAtMs;
+    });
+    for (let i = this.maxTotal; i < ranked.length; i++) {
+      this.entries.delete(ranked[i]![0]);
+    }
+  }
+}
+
+/**
  * Starts the configured backrun trigger(s) (`mev-blocker`, `public-mempool`, or both in one
  * process sharing a single `BackrunVictimRuntime` and routing each victim to its own channel).
  */
@@ -519,6 +804,9 @@ export async function startPublicMempoolBackrunTrigger(input: {
     const mevHandle = await startMevBlockerBackrunTrigger({
       ...input,
       sharedOrderflowJournal: orderflowJournal,
+      pammOverlayMode: triggerConfig.builderStateStream
+        ? parsePublicMempoolPammOverlayMode(env)
+        : "off",
       getStateStreamConnectionFlags: () =>
         stateStreamHandle?.getStateStreamConnectionFlags?.() ?? failureSsFlags,
     });
@@ -540,7 +828,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
       if (!currentHead || !orderflowJournal) return;
       const ssFlags = stateStreamHandle?.getStateStreamConnectionFlags?.() ?? failureSsFlags;
       const mevSpan2 =
-        resolveBackrunChannelConfig({ env, channel: "mev-blocker" }).targetBlockSpan === 2;
+        resolveBackrunChannelConfig({ env, channel: "mev-blocker" }).targetBlockSpan >= 2;
       orderflowJournal.recordHeadObserved({
         headBlock: currentHead.number,
         blockHash: currentHead.hash,
@@ -651,6 +939,9 @@ export async function startPublicMempoolBackrunTrigger(input: {
   let indirectCallerTracker: IndirectCallerTracker | undefined;
   let admissionFilter: PublicMempoolAdmissionFilter | undefined;
   let unsubscribeCanonicalLogs: (() => void) | undefined;
+  const pendingReevalQueue = new PendingVictimReevalQueue({ maxPerBlock: 10, maxTotal: 20, maxDeltaBlocks: 2 });
+  const recentMinedTxHashesByBlock = new Map<number, ReadonlySet<string>>();
+  let pendingVictimReevalEnqueued = 0;
   if (triggerConfig.publicMempool) {
     const touchSet = buildPublicMempoolTouchAddressSet({
       runtimeRoot: input.runtime.strictRuntimeRoot(),
@@ -677,13 +968,6 @@ export async function startPublicMempoolBackrunTrigger(input: {
     });
     input.flightRecorder?.setKnownCatalogAddresses(admissionFilter.touchAddresses);
     input.flightRecorder?.setRedactor(safe);
-    unsubscribeCanonicalLogs = input.runtime.onCanonicalBlockLogs((event) => {
-      indirectCallerTracker!.observeCanonicalBlock({
-        blockNumber: event.blockNumber,
-        logs: event.logs,
-        txTargetsByHash: event.txTargetsByHash,
-      });
-    });
     log(
       `admission prefilter ready touchAddresses=${admissionFilter.touchAddresses.size} ` +
         `poolsAndDeps=${admissionFilter.breakdown.poolAndDependencyCount} ` +
@@ -693,25 +977,58 @@ export async function startPublicMempoolBackrunTrigger(input: {
         `learnedCallers=${indirectCallerTracker.size} seededCallers=${indirectCallerTracker.seededCount}`,
     );
   }
+  unsubscribeCanonicalLogs = input.runtime.onCanonicalBlockLogs((event) => {
+    indirectCallerTracker?.observeCanonicalBlock({
+      blockNumber: event.blockNumber,
+      logs: event.logs,
+      txTargetsByHash: event.txTargetsByHash,
+    });
+    const minedSet = new Set<string>();
+    if (event.txTargetsByHash) {
+      for (const h of event.txTargetsByHash.keys()) {
+        minedSet.add(h.toLowerCase());
+      }
+    }
+    for (const entry of event.logs) {
+      if (entry.transactionHash) {
+        minedSet.add(entry.transactionHash.toLowerCase());
+      }
+    }
+    if (minedSet.size > 0) {
+      recentMinedTxHashesByBlock.set(event.blockNumber, minedSet);
+      for (const blk of recentMinedTxHashesByBlock.keys()) {
+        if (blk < event.blockNumber - 6) recentMinedTxHashesByBlock.delete(blk);
+      }
+      pendingReevalQueue.pruneMined(minedSet);
+    }
+  });
 
-  const mevTargetBlockSpan: 1 | 2 = resolveBackrunChannelConfig({
+  const mevTargetBlockSpan: 1 | 2 | 3 = resolveBackrunChannelConfig({
     env,
     channel: "mev-blocker",
   }).targetBlockSpan;
-  const servoTargetBlockSpan: 1 | 2 = resolveBackrunChannelConfig({
+  const rawServoSpan = resolveBackrunChannelConfig({
     env,
     channel: "servo",
   }).targetBlockSpan;
-  const mevShareTargetBlockSpan: 1 | 2 = resolveBackrunChannelConfig({
+  const servoTargetBlockSpan: 1 | 2 = rawServoSpan === 2 ? 2 : 1;
+  const rawMevShareSpan = resolveBackrunChannelConfig({
     env,
     channel: "mev-share",
   }).targetBlockSpan;
+  const mevShareTargetBlockSpan: 1 | 2 = rawMevShareSpan === 2 ? 2 : 1;
 
   let victimRuntime: BackrunVictimRuntime | undefined;
   const ownerStateReader = createPinnedOwnerStateReader({
     provider: input.provider,
     ownerAddress,
     getCurrentHead: () => victimRuntime?.currentHead(),
+  });
+
+  const orderflowObserver = createOrderflowObserver({
+    orderflowJournal,
+    flightRecorder: input.flightRecorder,
+    getCurrentHeadBlock: () => victimRuntime?.currentHead()?.number ?? 0,
   });
 
   const publicCollector = triggerConfig.publicMempool
@@ -721,23 +1038,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
         admissionFilter: admissionFilter!,
         requireRawSignedTx: !input.dryRun,
         maxDispatchQueueSize: settings.queueSize,
-        ...(orderflowJournal || input.flightRecorder
-          ? {
-              onOrderflowObserved: (ev) => {
-                const headNum = victimRuntime?.currentHead()?.number ?? 0;
-                if (headNum > 0) orderflowJournal?.recordTxEvent(headNum, ev);
-                if (ev.kind === "tx_filtered_drop" && input.flightRecorder) {
-                  input.flightRecorder.recordAdmissionDrop({
-                    txHash: ev.txHash,
-                    source: ev.source,
-                    targetBlock: headNum > 0 ? headNum + 1 : 0,
-                    reason: ev.dropReason ?? "unmatched_address",
-                    receivedAtMs: ev.seenAtMs ?? Date.now(),
-                  });
-                }
-              },
-            }
-          : {}),
+        onOrderflowObserved: orderflowObserver.onOrderflowObserved,
         onLog: (level, msg) => {
           const line = `[searcher/public-mempool-source] ${safe(msg)}`;
           if (level === "error") console.error(line);
@@ -751,14 +1052,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
     ? new MevBlockerWsCollector({
         ...(env.MEV_BLOCKER_WS_URL ? { wsUrl: env.MEV_BLOCKER_WS_URL } : {}),
         apiKey: apiKey!,
-        ...(orderflowJournal
-          ? {
-              onOrderflowObserved: (ev) => {
-                const headNum = victimRuntime?.currentHead()?.number ?? 0;
-                if (headNum > 0) orderflowJournal.recordTxEvent(headNum, ev);
-              },
-            }
-          : {}),
+        onOrderflowObserved: orderflowObserver.onOrderflowObserved,
         onLog: (level, msg) => {
           const line = `[searcher/backrun-source] ${safe(msg)}`;
           if (level === "error") console.error(line);
@@ -773,14 +1067,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
         ...(env.SERVO_WS_URL ? { wsUrl: env.SERVO_WS_URL } : {}),
         ...(env.SERVO_HTTP_URL ? { httpUrl: env.SERVO_HTTP_URL } : {}),
         apiKey: servoApiKey!,
-        ...(orderflowJournal
-          ? {
-              onOrderflowObserved: (ev) => {
-                const headNum = victimRuntime?.currentHead()?.number ?? 0;
-                if (headNum > 0) orderflowJournal.recordTxEvent(headNum, ev);
-              },
-            }
-          : {}),
+        onOrderflowObserved: orderflowObserver.onOrderflowObserved,
         onLog: (level, msg) => {
           const line = `[searcher/servo-source] ${safe(msg)}`;
           if (level === "error") console.error(line);
@@ -793,14 +1080,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
   const mevShareCollector = triggerConfig.mevShare
     ? new MevShareSseCollector({
         ...(env.MEV_SHARE_SSE_URL ? { sseUrl: env.MEV_SHARE_SSE_URL } : {}),
-        ...(orderflowJournal
-          ? {
-              onOrderflowObserved: (ev) => {
-                const headNum = victimRuntime?.currentHead()?.number ?? 0;
-                if (headNum > 0) orderflowJournal.recordTxEvent(headNum, ev);
-              },
-            }
-          : {}),
+        onOrderflowObserved: orderflowObserver.onOrderflowObserved,
         onLog: (level, msg) => {
           const line = `[searcher/mev-share-source] ${safe(msg)}`;
           if (level === "error") console.error(line);
@@ -1230,30 +1510,45 @@ export async function startPublicMempoolBackrunTrigger(input: {
               throw wireErr;
             }
           },
-          ...(tx.source === "public-mempool" && pammOverlayBuilderExecutor
+          ...((tx.source === "public-mempool" && pammOverlayBuilderExecutor) ||
+          (tx.source === "mev-blocker" &&
+            mevExecutor &&
+            settings.pammOverlayMode !== "off" &&
+            triggerConfig.builderStateStream) ||
+          (tx.source === "servo" &&
+            servoExecutor &&
+            settings.pammOverlayMode !== "off" &&
+            triggerConfig.builderStateStream)
             ? {
                 publicBucketB: {
-                  getFreshOverlay: (h) =>
-                    victimRuntime!.getFreshBlockPropAmmOverlay(h, {
-                      requireTrustedMetadata: !pammOverlayBuilderExecutor.dryRun,
-                    }),
-                  getFreshOverlays: (h) =>
-                    victimRuntime!.getFreshBlockPropAmmOverlays(h, {
-                      requireTrustedMetadata: !pammOverlayBuilderExecutor.dryRun,
-                    }),
-                  onBucketBWaveReady: async (wave, ctx) => {
-                    const rawTx = tx.rawSignedTx ?? serializeBackrunTxToRawHex(tx) ?? undefined;
-                    if (!rawTx) return false;
-                    const targetExec =
-                      /^titan-eu(?:-\d+)?$/.test(ctx.overlay.streamName)
-                        ? titanEuPammOverlayBuilderExecutor
-                        : pammOverlayBuilderExecutor;
-                    if (!targetExec) return false;
-                    const subRes = await targetExec.enqueueEvaluatedWave(wave, rawTx, {
-                      dequeueGuard: ctx.checkOverlayStillValid,
-                    });
-                    return subRes.accepted;
+                  getFreshOverlay: (h) => {
+                    const list = filterBucketBOverlaysForVictimSource(
+                      tx.source,
+                      victimRuntime!.getFreshBlockPropAmmOverlays(h, {
+                        requireTrustedMetadata: !pammOverlayEffectiveDryRun,
+                      }),
+                    );
+                    return list[0] ?? null;
                   },
+                  getFreshOverlays: (h) =>
+                    filterBucketBOverlaysForVictimSource(
+                      tx.source,
+                      victimRuntime!.getFreshBlockPropAmmOverlays(h, {
+                        requireTrustedMetadata: !pammOverlayEffectiveDryRun,
+                      }),
+                    ),
+                  onBucketBWaveReady: async (wave, ctx) =>
+                    routeBucketBWaveBySource({
+                      tx,
+                      wave,
+                      overlay: ctx.overlay,
+                      checkOverlayStillValid: ctx.checkOverlayStillValid,
+                      pammOverlayDryRun: pammOverlayEffectiveDryRun,
+                      mevBlockerExecutor: mevExecutor,
+                      servoExecutor,
+                      pammOverlayBuilderExecutor,
+                      titanEuPammOverlayBuilderExecutor,
+                    }),
                 },
               }
             : {}),
@@ -1261,34 +1556,58 @@ export async function startPublicMempoolBackrunTrigger(input: {
         .then((report) => {
           outcomeCounts.set(report.outcome, (outcomeCounts.get(report.outcome) ?? 0) + 1);
           if (input.flightRecorder) {
-            const anchorHeadNum = report.winningWave?.originHeadNumber ?? preEvalHead?.number;
-            const anchorHeadHash = report.winningWave?.parentBlockHash ?? preEvalHead?.hash;
-            input.flightRecorder.recordVictimEvaluation({
-              traceId,
-              source: tx.source,
-              txHash: tx.hash,
-              from: tx.from,
-              to: tx.to,
-              selector: tx.data && tx.data.length >= 10 ? tx.data.slice(0, 10).toLowerCase() : "0x",
-              report,
-              receivedAtMs: tx.receivedAtMs,
-              queuedAtMs,
-              evalStartedAtMs,
-              firstWaveReadyAtMs,
-              anchors: {
-                ...(tx.rawSignedTx ? { rawTxHex: tx.rawSignedTx } : {}),
-                ...(anchorHeadNum !== undefined ? { parentBlockNumber: anchorHeadNum } : {}),
-                ...(anchorHeadHash ? { parentBlockHash: anchorHeadHash } : {}),
-                ...(preEvalHead ? { targetBlockTimestamp: preEvalHead.timestamp + 12 } : {}),
-                ...(preEvalOverlayEpoch !== undefined ? { overlayEpochId: preEvalOverlayEpoch } : {}),
-                runtimeParams: {
-                  minNetProfitWei: settings.minNetProfitWei.toString(),
-                },
-              },
+            const { stageId, stallCode } = classifyEvaluationOutcome(report.outcome, {
+              hasR2Timing: report.timingsMs.round2 !== undefined,
+              hasR3aTiming: report.timingsMs.round3a !== undefined,
             });
+            if (isZeroPayloadStageDrop(stageId, stallCode)) {
+              input.flightRecorder.recordDroppedStage({
+                traceId,
+                timestampNs: BigInt(Math.max(0, Math.trunc(tx.receivedAtMs))) * 1_000_000n,
+                elapsedUs: Math.max(0, Math.round(report.timingsMs.total * 1000)),
+                targetBlock: report.targetBlock,
+                stageId,
+                source: tx.source,
+                stallCode,
+                terminal: true,
+                victimKey: tx.hash,
+              });
+            } else {
+              const anchorHeadNum = report.winningWave?.originHeadNumber ?? preEvalHead?.number;
+              const anchorHeadHash = report.winningWave?.parentBlockHash ?? preEvalHead?.hash;
+              input.flightRecorder.recordVictimEvaluation({
+                traceId,
+                source: tx.source,
+                txHash: tx.hash,
+                from: tx.from,
+                to: tx.to,
+                selector: tx.data && tx.data.length >= 10 ? tx.data.slice(0, 10).toLowerCase() : "0x",
+                report,
+                receivedAtMs: tx.receivedAtMs,
+                queuedAtMs,
+                evalStartedAtMs,
+                firstWaveReadyAtMs,
+                anchors: {
+                  ...(tx.rawSignedTx ? { rawTxHex: tx.rawSignedTx } : {}),
+                  ...(anchorHeadNum !== undefined ? { parentBlockNumber: anchorHeadNum } : {}),
+                  ...(anchorHeadHash ? { parentBlockHash: anchorHeadHash } : {}),
+                  ...(preEvalHead ? { targetBlockTimestamp: preEvalHead.timestamp + 12 } : {}),
+                  ...(preEvalOverlayEpoch !== undefined ? { overlayEpochId: preEvalOverlayEpoch } : {}),
+                  runtimeParams: {
+                    minNetProfitWei: settings.minNetProfitWei.toString(),
+                  },
+                },
+              });
+            }
           }
-          if (tx.source === "public-mempool" && report.impact && report.impact.triggeredEdgeIds.length > 0) {
-            publicQuotes?.learn(report.impact.triggeredEdgeIds);
+          if (
+            (tx.source === "public-mempool" || tx.source === "mev-blocker" || tx.source === "servo") &&
+            report.impact &&
+            report.impact.triggeredEdgeIds.length > 0
+          ) {
+            if (tx.source === "public-mempool") {
+              publicQuotes?.learn(report.impact.triggeredEdgeIds);
+            }
             bucketBFunnel.eligibleVictims++;
             if ((report.probedEdgesCount ?? 0) > 0) {
               bucketBFunnel.victimEdgeMatched++;
@@ -1330,6 +1649,15 @@ export async function startPublicMempoolBackrunTrigger(input: {
               servoCollector?.pruneSenderNoncesBelow(tx.from, report.onChainNonce);
             }
           }
+          if (preEvalHead) {
+            pendingReevalQueue.recordEvaluatedVictim({
+              tx,
+              originHeadNumber: preEvalHead.number,
+              impactedEdgeCount: report.impact?.triggeredEdgeIds.length ?? 0,
+              bestGrossWeth: report.diagnostics?.bestGrossWeth ?? 0n,
+              outcome: report.outcome,
+            });
+          }
           if (report.impact && report.impact.triggeredEdgeIds.length > 0) {
             const d = report.diagnostics;
             log(
@@ -1354,6 +1682,13 @@ export async function startPublicMempoolBackrunTrigger(input: {
       const head = victimRuntime?.currentHead();
       if (!head) {
         noHeadDropped++;
+        orderflowObserver.recordPreQueueDrop({
+          txHash: item.event.hash,
+          source: "mev-share",
+          targetBlock: 0,
+          reason: "no_head",
+          receivedAtMs: item.event.receivedAtMs,
+        });
         continue;
       }
       const msTraceId = input.flightRecorder?.allocateTraceId() ?? 0;
@@ -1443,25 +1778,36 @@ export async function startPublicMempoolBackrunTrigger(input: {
   };
 
   const enqueueTx = (tx: BackrunPendingTxEvent): void => {
-    if (stopped) return;
+    if (stopped) {
+      orderflowObserver.recordPreQueueDrop({
+        txHash: tx.hash,
+        source: tx.source,
+        reason: "shutting_down",
+        receivedAtMs: tx.receivedAtMs,
+      });
+      return;
+    }
     if (!victimRuntime?.currentHead()) {
       noHeadDropped++;
+      orderflowObserver.recordPreQueueDrop({
+        txHash: tx.hash,
+        source: tx.source,
+        targetBlock: 0,
+        reason: "no_head",
+        receivedAtMs: tx.receivedAtMs,
+      });
       return;
     }
     while (queue.length >= settings.queueSize) {
       const evicted = queue.shift();
       queueDroppedOldest++;
-      if (evicted && input.flightRecorder) {
-        const curHead = victimRuntime?.currentHead();
-        input.flightRecorder.record({
-          targetBlock: curHead ? curHead.number + 1 : 0,
-          stageId: STAGE_ID.S2_QUEUE,
+      if (evicted) {
+        orderflowObserver.recordPreQueueDrop({
+          txHash: evicted.tx.hash,
           source: evicted.tx.source,
-          stallCode: STALL_CODE.DROP_QUEUE_FULL,
-          terminal: true,
+          reason: "queue_full",
+          receivedAtMs: evicted.tx.receivedAtMs,
           elapsedUs: Math.max(0, Math.round((Date.now() - evicted.tx.receivedAtMs) * 1000)),
-          victimKey: evicted.tx.hash,
-          payload: { victimTxHash: evicted.tx.hash.toLowerCase(), queueSize: settings.queueSize },
         });
       }
     }
@@ -1473,10 +1819,25 @@ export async function startPublicMempoolBackrunTrigger(input: {
   mevCollector?.onPendingTx(enqueueTx);
   servoCollector?.onPendingTx(enqueueTx);
   mevShareCollector?.onHint((ev) => {
-    if (stopped) return;
+    if (stopped) {
+      orderflowObserver.recordPreQueueDrop({
+        txHash: ev.hash,
+        source: "mev-share",
+        reason: "shutting_down",
+        receivedAtMs: ev.receivedAtMs,
+      });
+      return;
+    }
     const head = victimRuntime?.currentHead();
     if (!head) {
       noHeadDropped++;
+      orderflowObserver.recordPreQueueDrop({
+        txHash: ev.hash,
+        source: "mev-share",
+        targetBlock: 0,
+        reason: "no_head",
+        receivedAtMs: ev.receivedAtMs,
+      });
       return;
     }
     const decoded = decodeMevShareLogsToStateDiff(ev.logs, [ownerAddress, input.executorAddress]);
@@ -1496,8 +1857,18 @@ export async function startPublicMempoolBackrunTrigger(input: {
       triggeredEdgeIds: impact.triggeredEdgeIds,
     });
     while (mevShareQueue.length >= settings.queueSize) {
-      mevShareQueue.shift();
+      const evictedMs = mevShareQueue.shift();
       queueDroppedOldest++;
+      if (evictedMs) {
+        orderflowObserver.recordPreQueueDrop({
+          txHash: evictedMs.event.hash,
+          source: "mev-share",
+          targetBlock: head.number + 1,
+          reason: "queue_full",
+          receivedAtMs: evictedMs.event.receivedAtMs,
+          elapsedUs: Math.max(0, Math.round((Date.now() - evictedMs.event.receivedAtMs) * 1000)),
+        });
+      }
     }
     mevShareQueue.push({
       event: ev,
@@ -1535,6 +1906,19 @@ export async function startPublicMempoolBackrunTrigger(input: {
     }
     if (mevShareExecutor) {
       mevShareExecutor.evictExpiredBundles(headNumber, hashLower);
+    }
+    // Re-evaluate still-pending large-swap victims (bounded max dH = 2) against fresh head N,
+    // strictly pruned against canonical mined tx hashes and deduped per (txHash, headNumber).
+    const recentMined = new Set<string>();
+    for (const [blk, set] of recentMinedTxHashesByBlock) {
+      if (blk >= headNumber - 2 && blk <= headNumber) {
+        for (const h of set) recentMined.add(h);
+      }
+    }
+    const dueReevals = pendingReevalQueue.collectDueForHead(headNumber, recentMined);
+    for (const pendingTx of dueReevals) {
+      pendingVictimReevalEnqueued++;
+      enqueueTx(pendingTx);
     }
   };
   const unsubscribeHeadResolved = victimRuntime.onHeadResolved((head) => {
@@ -1604,6 +1988,8 @@ export async function startPublicMempoolBackrunTrigger(input: {
         : {}),
       evalQueueDepth: queue.length + mevShareQueue.length,
       evalQueueDroppedOldest: queueDroppedOldest,
+      pendingVictimReevalDepth: pendingReevalQueue.size,
+      pendingVictimReevalEnqueued,
       noHeadDropped,
       ...(builderExecutor
         ? {
@@ -1686,7 +2072,7 @@ export async function startPublicMempoolBackrunTrigger(input: {
         mevBlockerConnected: mevCollector?.isConnected() ?? false,
         publicMempoolConnected: publicCollector?.isConnected() ?? false,
         publicMempoolSpan2: triggerConfig.publicMempool && settings.targetBlockSpan === 2,
-        mevBlockerSpan2: triggerConfig.mevBlocker && mevTargetBlockSpan === 2,
+        mevBlockerSpan2: triggerConfig.mevBlocker && mevTargetBlockSpan >= 2,
         stateStreamBomboraConnected: ssFlags?.bomboraConnected ?? false,
         stateStreamTitanEuConnected: ssFlags?.titanEuConnected ?? false,
         stateStreamOtherConnected: ssFlags?.otherConnected ?? false,

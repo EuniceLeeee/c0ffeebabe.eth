@@ -16,6 +16,7 @@ import {
   parseExplicitOrderflowSources,
   resolveClientPammOverlayMode,
   resolveDefaultOptionalOrderflowSources,
+  resolveDisabledOrderflowSources,
   resolveSelectedOptionalOrderflowSources,
   strategyRequiresMevBlockerKey,
 } from './cloud-live.mjs';
@@ -129,6 +130,10 @@ export function parseRsiArgs(args) {
     enableMevShare: mevShareFlag,
     useStrategyDefaults: true,
   });
+  const disabledOrderflowSources = resolveDisabledOrderflowSources(strategy, {
+    enableServo: servoFlag,
+    enableMevShare: mevShareFlag,
+  });
   return {
     rounds,
     blocks,
@@ -140,6 +145,7 @@ export function parseRsiArgs(args) {
     catchupSource,
     pammOverlay,
     selectedOptionalSources,
+    disabledOrderflowSources,
     launchCurrentFirst,
     ...(sshTarget === undefined ? {} : { sshTarget }),
   };
@@ -300,6 +306,8 @@ function buildRemoteLauncherCommand(config, mode, opts, freshPrices) {
     opts.strategy,
     ...(opts.pammOverlay === undefined ? [] : ['--pamm-overlay', opts.pammOverlay]),
     ...(opts.selectedOptionalSources?.length ? ['--orderflow-sources', opts.selectedOptionalSources.join(',')] : []),
+    ...(opts.disabledOrderflowSources?.includes('servo') ? ['--no-servo'] : []),
+    ...(opts.disabledOrderflowSources?.includes('mev-share') ? ['--no-mev-share'] : []),
     ...(config.profile === undefined ? [] : ['--profile', config.profile]),
   ].join(' ');
 }
@@ -339,6 +347,7 @@ export async function runRsiLoop(args, deps = {}) {
   const credentialPayload = JSON.stringify(
     buildClientCredentialPayload(opts.strategy, secrets, {
       selectedOptionalSources: opts.selectedOptionalSources,
+      disabledOrderflowSources: opts.disabledOrderflowSources,
     }),
   );
 

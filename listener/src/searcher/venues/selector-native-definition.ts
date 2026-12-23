@@ -377,6 +377,8 @@ export interface SelectorTraceTouchProbe {
 export interface SelectorTouchedScopesDeclaration {
   readonly format: "selector-touched/v1";
   readonly statelessRouters?: readonly string[];
+  readonly wrapperTargets?: readonly string[];
+  readonly internalSubSelectors?: readonly string[];
   readonly logScopes?: readonly DeclarativeLogScopeContract[];
   readonly assetEventRules?: readonly DeclarativeLogScopeRule[];
   readonly directActivity?: SelectorTouchedDirectActivity;
@@ -1016,6 +1018,8 @@ export function validateSelectorTouchedScopes(value: unknown): asserts value is 
     ["format"],
     [
       "statelessRouters",
+      "wrapperTargets",
+      "internalSubSelectors",
       "logScopes",
       "assetEventRules",
       "directActivity",
@@ -1035,6 +1039,26 @@ export function validateSelectorTouchedScopes(value: unknown): asserts value is 
     for (const r of d.statelessRouters) {
       if (typeof r !== "string" || getAddress(r) === ZeroAddress) {
         throw new Error("invalid selector touched statelessRouter address");
+      }
+    }
+  }
+  if (d.wrapperTargets !== undefined) {
+    if (!Array.isArray(d.wrapperTargets) || d.wrapperTargets.length > 64) {
+      throw new Error("invalid selector touched wrapperTargets");
+    }
+    for (const target of d.wrapperTargets) {
+      if (typeof target !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(target) || getAddress(target) === ZeroAddress) {
+        throw new Error("invalid selector touched wrapperTarget address");
+      }
+    }
+  }
+  if (d.internalSubSelectors !== undefined) {
+    if (!Array.isArray(d.internalSubSelectors) || d.internalSubSelectors.length > 64) {
+      throw new Error("invalid selector touched internalSubSelectors");
+    }
+    for (const sel of d.internalSubSelectors) {
+      if (typeof sel !== "string" || !/^0x[0-9a-fA-F]{8}$/.test(sel)) {
+        throw new Error("invalid selector touched internalSubSelector");
       }
     }
   }
@@ -1064,6 +1088,8 @@ export function validateSelectorTouchedScopes(value: unknown): asserts value is 
   const hasAny =
     (d.logScopes?.length ?? 0) > 0 ||
     (d.statelessRouters?.length ?? 0) > 0 ||
+    (d.wrapperTargets?.length ?? 0) > 0 ||
+    (d.internalSubSelectors?.length ?? 0) > 0 ||
     (d.assetEventRules?.length ?? 0) > 0 ||
     d.directActivity !== undefined ||
     d.innerSubtreeMatch !== undefined ||

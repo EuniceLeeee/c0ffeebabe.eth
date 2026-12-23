@@ -545,6 +545,8 @@ export interface BackrunRouteCompilerOptions {
   readonly isLegPrepared?: (edgeId: string) => boolean;
   /** True when the edge can be prepared/compiled with 0 RPC (used for fast-path ranking only). */
   readonly isFastLegReady?: (edgeId: string) => boolean;
+  /** True when the edge's immutable static topology is already cached in `sql-topology-cache.json` (0-RPC compile). */
+  readonly isCachedStaticTopologyReady?: (edgeId: string) => boolean;
   readonly onAdvanceHeadSource?: (source: CanonicalSource) => void;
   readonly simulator?: EthSimulateV1Simulator;
   readonly tokenEdgeById: ReadonlyMap<string, TokenEdge>;
@@ -770,14 +772,17 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
 
   /**
    * True if `edgeId` can be compiled without triggering slow multi-RPC wrapper preparation
-   * (either already prepared in memory, or a standard `direct-0rpc` pool family).
+   * (already prepared in memory, standard `direct-0rpc` pool family, or immutable static
+   * topology already cached in `sql-topology-cache.json`).
    */
   isEdgeFastReady(edgeId: string): boolean {
     const shadow = this.opts.graph.getEdge(edgeId);
     if (!shadow) return false;
     if (this.opts.graph.getPublicQuote(edgeId)) return true;
-    const isSlowUnprepared = (id: string): boolean =>
-      this.opts.isFastLegReady ? !this.opts.isFastLegReady(id) : false;
+    const isSlowUnprepared = (id: string): boolean => {
+      if (this.opts.isCachedStaticTopologyReady?.(id)) return false;
+      return this.opts.isFastLegReady ? !this.opts.isFastLegReady(id) : false;
+    };
     if (isSlowUnprepared(edgeId)) return false;
     if (shadow.tokenIn !== WETH_LOWER) {
       const prefix = this.findWethPrefix(shadow.tokenIn, shadow.instanceKey);

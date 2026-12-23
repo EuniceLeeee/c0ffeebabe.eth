@@ -425,6 +425,7 @@ export async function packageManualLiveRelease({
   handoffStrategy = 'backrun',
   handoffBlocks = 100,
   handoffEnableServo = true,
+  handoffEnableMevShare = true,
 }) {
   const effectiveAcceptanceGate = resolveAcceptanceGateMode(acceptanceGate, process.env);
   const advisoryFullAcceptance = effectiveAcceptanceGate === 'advisory';
@@ -997,6 +998,7 @@ export async function packageManualLiveRelease({
       strategy: handoffStrategy,
       blocks: handoffBlocks,
       enableServo: handoffEnableServo,
+      enableMevShare: handoffEnableMevShare,
       skipLiveBootVerify,
       bootVerifyMode: effectiveBootVerifyMode,
       receiptPath: handoffReceiptPath,
@@ -1105,6 +1107,7 @@ if (process.argv[1] && pathToFileURL(realpathSync(resolve(process.argv[1]))).hre
       'handoff-strategy': { type: 'string' },
       'handoff-blocks': { type: 'string' },
       'handoff-no-servo': { type: 'boolean' },
+      'handoff-no-mev-share': { type: 'boolean' },
     },
   });
   assert(values['release-name'], '--release-name is required');
@@ -1125,6 +1128,7 @@ if (process.argv[1] && pathToFileURL(realpathSync(resolve(process.argv[1]))).hre
     handoffStrategy: values['handoff-strategy'] ?? 'backrun',
     handoffBlocks: values['handoff-blocks'] !== undefined ? Number(values['handoff-blocks']) : 100,
     handoffEnableServo: values['handoff-no-servo'] !== true,
+    handoffEnableMevShare: values['handoff-no-mev-share'] !== true,
   });
   process.stdout.write(JSON.stringify(summary, null, 2) + '\n');
 }

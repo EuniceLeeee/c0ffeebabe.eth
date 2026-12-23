@@ -10,6 +10,10 @@
 - Live 和历史回放共用 `listener/src/searcher/production-runtime.ts`。
 - Family 负责链上身份反查、发现、状态依赖、报价、容量和执行编码。禁止按实例白名单准入。协议分支、ABI、存储布局和数学留在 Family 内。
 - 中央管线负责通用调度、图、枚举、选额和安全检查。估值和 gas 策略独立。缓存由所属模块维护。新增通用能力须有契约测试。
+- 动工前边界决策树：
+  - 一次性临时分析 -> 仅写到 `replay/scratch/`（已 gitignore，绝不进入 `listener/src/` 或 `scripts/`）；
+  - 长期提交的分析 / 审计 / 对比 -> 仅扩展 `searcher:replay-live`（`live-dryrun-replay-cli.ts` + `competitor-triage.ts` + `live-run-victim-selector.ts` + `live-run-gap-report.ts`），复用已编译的 `selector-*.json`（`FamilyCallFoldingPolicy`）和 `VictimFlightRecorder`；严禁放入 Live 目录或新增平行 `scripts/` 分析工具；
+  - Live 修改边界 -> 仅允许策略逻辑与经由统一 `createOrderflowObserver` 的轻量非阻塞原始事实落盘；严禁任何离线归因/trace 代码。
 
 ## 3. 回放与验收
 

@@ -266,10 +266,15 @@ function compileValidatedSqlTrialLegs(
 export function compileSqlTrialLegsForPurpose(
   purpose:ExecutionLegPurpose,
   input:Omit<Input,'purpose'|'liveOptimization'>,
+  foldedStaticCallResults?:ReadonlyMap<string,'reverted'|string>,
 ):SqlQuoteTrialResult{
   try{
     const validPurpose=assertExecutionLegPurpose(purpose);
-    const resolvedOpt=resolvePrevalidatedExecutionLegOptimization(validPurpose,isCreditDefinition(input.definition));
+    const resolvedOpt=resolvePrevalidatedExecutionLegOptimization(
+      validPurpose,
+      isCreditDefinition(input.definition),
+      foldedStaticCallResults,
+    );
     return compileValidatedSqlTrialLegs(input as Input,resolvedOpt);
   }catch(e){return {legs:[],issues:[e instanceof Error?e.message:'invalid SQL trial parameters'],complete:false};}
 }

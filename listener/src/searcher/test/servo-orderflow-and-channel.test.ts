@@ -681,15 +681,28 @@ test("4-Endpoint Orderflow Source Inheritance Gate propagates scoped 5th source 
       },
     ],
     () => {
-      // 1. Mac Client credential payload: default preset omits optional keys; explicit opt-in includes & validates them
+      // 1. Mac Client credential payload: required sources (incl. SERVO) forward by default;
+      //    emergency opt-out omits SERVO; optional sources (`flash-relay`) forward only when selected.
       const defaultPayload = buildClientCredentialPayload("backrun", {
         OWNER_PRIVATE_KEY: ownerKey,
         MEV_BLOCKER_KEY: mevKey,
         SERVO_API_KEY: servoUuid,
         FLASH_RELAY_TOKEN: flashToken,
       });
-      assert.equal(defaultPayload.SERVO_API_KEY, undefined, "S01/S02: default preset must NOT forward SERVO_API_KEY");
+      assert.equal(defaultPayload.SERVO_API_KEY, servoUuid, "S01/S02: required SERVO forwards SERVO_API_KEY by default");
       assert.equal(defaultPayload.FLASH_RELAY_TOKEN, undefined, "S04: unenabled optional source must NOT forward credentials");
+
+      const noServoPayload = buildClientCredentialPayload(
+        "backrun",
+        {
+          OWNER_PRIVATE_KEY: ownerKey,
+          MEV_BLOCKER_KEY: mevKey,
+          SERVO_API_KEY: servoUuid,
+          FLASH_RELAY_TOKEN: flashToken,
+        },
+        { disabledOrderflowSources: ["servo"] },
+      );
+      assert.equal(noServoPayload.SERVO_API_KEY, undefined, "S01/S02: --no-servo opt-out must NOT forward SERVO_API_KEY");
 
       const clientPayload = buildClientCredentialPayload(
         "backrun",
@@ -699,7 +712,7 @@ test("4-Endpoint Orderflow Source Inheritance Gate propagates scoped 5th source 
           SERVO_API_KEY: servoUuid,
           FLASH_RELAY_TOKEN: flashToken,
         },
-        { selectedOptionalSources: ["servo", "flash-relay"] },
+        { selectedOptionalSources: ["flash-relay"] },
       );
       assert.equal(clientPayload.FLASH_RELAY_TOKEN, flashToken);
       assert.equal(clientPayload.SERVO_API_KEY, servoUuid);
@@ -724,12 +737,13 @@ test("4-Endpoint Orderflow Source Inheritance Gate propagates scoped 5th source 
         /unexpected credential/,
         "S02: unrequested optional credentials must be rejected by launcher",
       );
-      const { enabledOptionalSources } = resolveEnabledOrderflowSourcesFromReceivedCredentials(
+      const { credentialFileRecord, enabledOptionalSources } = resolveEnabledOrderflowSourcesFromReceivedCredentials(
         "backrun",
         received,
-        { requestedOptionalSources: ["servo", "flash-relay"] },
+        { requestedOptionalSources: ["flash-relay"] },
       );
-      assert.ok(enabledOptionalSources.includes("servo"));
+      assert.equal(credentialFileRecord.SERVO_API_KEY, servoUuid);
+      assert.equal(credentialFileRecord.FLASH_RELAY_TOKEN, flashToken);
       assert.ok(enabledOptionalSources.includes("flash-relay"));
 
       const liveEnv = buildStrategyLiveBackrunEnv("backrun", "/tmp/run-test", {
@@ -950,22 +964,43 @@ test("S03 + S04: Builder/SERVO/seen-only shadow attribution, strict allowlist re
     assert.equal(byHash.has(rogueHash), false, "S03: non-allowlisted file must NOT be read");
     assert.equal(resolveAllowedRunShadowLogFiles().includes("rogue-unlisted-shadow.jsonl"), false);
 
-    // S04: Independent expectation on SERVO (cannot pass if both Mac & RSI drop SERVO simultaneously)
+    // S04: Independent expectation on SERVO (now REQUIRED across backrun/backrun-all/backrun-pamm;
+    // --no-servo emergency opt-out works identically across Mac, RSI, and Launcher, while legacy
+    // --orderflow-sources servo remains accepted without throwing)
     assert.equal(PRODUCTION_ORDERFLOW_SOURCE_REGISTRY.servo.id, "servo");
     assert.deepEqual(
-      parseClientArgs(["--check", "--strategy", "backrun", "--orderflow-sources", "servo"]).selectedOptionalSources,
+      PRODUCTION_ORDERFLOW_SOURCE_REGISTRY.servo.requiredForStrategies,
+      ["backrun", "backrun-all", "backrun-pamm"],
+    );
+    assert.deepEqual(
+      parseClientArgs(["--check", "--strategy", "backrun", "--no-servo"]).disabledOrderflowSources,
       ["servo"],
     );
     assert.deepEqual(
-      parseRsiArgs(["--strategy", "backrun", "--orderflow-sources", "servo"]).selectedOptionalSources,
+      parseRsiArgs(["--strategy", "backrun", "--no-servo"]).disabledOrderflowSources,
       ["servo"],
+    );
+    assert.deepEqual(
+      parseLauncherArgs(["--check", "--strategy", "backrun", "--no-servo"], {
+        profileMode: "legacy",
+        defaultProfile: "/tmp/p.json",
+      }).disabledOrderflowSources,
+      ["servo"],
+    );
+    assert.deepEqual(
+      parseClientArgs(["--check", "--strategy", "backrun", "--orderflow-sources", "servo"]).disabledOrderflowSources,
+      [],
+    );
+    assert.deepEqual(
+      parseRsiArgs(["--strategy", "backrun", "--orderflow-sources", "servo"]).disabledOrderflowSources,
+      [],
     );
     assert.deepEqual(
       parseLauncherArgs(["--check", "--strategy", "backrun", "--orderflow-sources", "servo"], {
         profileMode: "legacy",
         defaultProfile: "/tmp/p.json",
-      }).selectedOptionalSources,
-      ["servo"],
+      }).disabledOrderflowSources,
+      [],
     );
 
     // S04: Register synthetic 5th source ONCE -> Mac, RSI, Launcher, Live env, allowlist & replay all inherit!

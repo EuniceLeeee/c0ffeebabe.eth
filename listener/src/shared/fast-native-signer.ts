@@ -108,6 +108,26 @@ export function verifyNativeSignerArtifact(
   ) {
     throw new Error("Native signer Rust artifact is stale or incompatible");
   }
+  if (
+    Array.isArray(receipt.requiredCpuFlags) &&
+    receipt.requiredCpuFlags.length > 0 &&
+    process.platform === "linux" &&
+    process.arch === "x64"
+  ) {
+    const cpuinfo = readFileSync("/proc/cpuinfo", "utf8");
+    const flagsLine = cpuinfo.match(/^flags\s*:\s*(.+)$/m)?.[1];
+    if (flagsLine) {
+      const hostFlags = new Set(flagsLine.trim().split(/\s+/));
+      const missing = receipt.requiredCpuFlags.filter(
+        (f): f is string => typeof f === "string" && f.length > 0 && !hostFlags.has(f),
+      );
+      if (missing.length > 0) {
+        throw new Error(
+          `Native signer Rust artifact requires unsupported host CPU flags [${missing.join(", ")}]`,
+        );
+      }
+    }
+  }
   return { sourceSha256, binarySha256 };
 }
 

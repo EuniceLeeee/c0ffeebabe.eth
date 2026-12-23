@@ -29,3 +29,6 @@ logs/
 
 # S1 serial dry-run local side metadata (written by run-s1-node-serial-dry-run.sh)
 .serial-*-meta
+
+# One-off temporary offline analysis scratchpad (never enters listener/src/ or scripts/)
+replay/scratch/

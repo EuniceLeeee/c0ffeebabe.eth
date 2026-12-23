@@ -48,6 +48,7 @@ import {
   PRODUCTION_ORDERFLOW_SOURCE_REGISTRY,
   normalizeOrderflowCredentialValue,
   redactOrderflowCredentials,
+  resolveDisabledOrderflowSources,
 } from './orderflow-source-catalog.mjs';
 import { parseRpcFileEndpoints } from './bounded-live-launcher.mjs';
 
@@ -72,10 +73,13 @@ export function loadSmokeOrderflowCredentials({
   file = process.env.MEV_SMOKE_ORDERFLOW_CREDENTIALS_FILE || DEFAULT_SMOKE_ORDERFLOW_CREDENTIALS_FILE,
   strategy,
   enabledOptionalSources = [],
+  disabledOrderflowSources = [],
 }) {
+  const disabledSet = new Set(Array.isArray(disabledOrderflowSources) ? disabledOrderflowSources : []);
   const needed = Object.values(PRODUCTION_ORDERFLOW_SOURCE_REGISTRY).filter(
     (spec) =>
       spec.credentialEnvKey &&
+      !disabledSet.has(spec.id) &&
       (spec.requiredForStrategies.includes(strategy) ||
         (spec.optionalForStrategies.includes(strategy) && enabledOptionalSources.includes(spec.id))),
   );
@@ -254,10 +258,16 @@ export function verifyStartSuperviseParity({
   const checked = [];
   for (const strategy of strategies) {
     assert(PRODUCTION_LIVE_STRATEGIES.includes(strategy), `unsupported strategy: ${strategy}`);
-    const optionalSets = strategy === 'backrun' ? [[], ['servo']] : [[]];
+    const sourceCombos =
+      strategy === 'backrun'
+        ? [
+            { enabledOptionalSources: [], disabledOrderflowSources: [] },
+            { enabledOptionalSources: [], disabledOrderflowSources: ['servo', 'mev-share'] },
+          ]
+        : [{ enabledOptionalSources: [], disabledOrderflowSources: [] }];
     const resumeModes = release.priceSource === 'native-fresh' ? ['0'] : ['0', '1'];
     for (const resumePrices of resumeModes) {
-      for (const enabledOptionalSources of optionalSets) {
+      for (const { enabledOptionalSources, disabledOrderflowSources } of sourceCombos) {
         const startCfg = launcherMod.buildRunConfigForStartAndSupervise({
           isSql: true,
           profile,
@@ -266,6 +276,7 @@ export function verifyStartSuperviseParity({
           resumePrices,
           strategy,
           enabledOptionalSources,
+          disabledOrderflowSources,
           sqlPolicy: policyMod,
         });
         const superviseCfg = launcherMod.buildRunConfigForStartAndSupervise({
@@ -276,29 +287,48 @@ export function verifyStartSuperviseParity({
           resumePrices,
           strategy,
           enabledOptionalSources,
+          disabledOrderflowSources,
           sqlPolicy: policyMod,
         });
         assert.deepEqual(
           startCfg,
           superviseCfg,
-          `start/supervise config mismatch for strategy=${strategy} resume=${resumePrices} optional=${enabledOptionalSources.join(',')}`,
+          `start/supervise config mismatch for strategy=${strategy} resume=${resumePrices} optional=${enabledOptionalSources.join(',')} disabled=${disabledOrderflowSources.join(',')}`,
         );
         if (strategy === 'backrun') {
           const triggers = String(startCfg.SEARCHER_BACKRUN_TRIGGER ?? '').split(',').filter(Boolean);
-          if (enabledOptionalSources.includes('servo')) {
+          const expectServo = !disabledOrderflowSources.includes('servo');
+          const expectMevShare = !disabledOrderflowSources.includes('mev-share');
+          if (expectServo) {
             assert(
               triggers.includes('servo'),
-              `expected servo in SEARCHER_BACKRUN_TRIGGER when enabledOptionalSources=['servo'], got ${startCfg.SEARCHER_BACKRUN_TRIGGER}`,
+              `expected servo in SEARCHER_BACKRUN_TRIGGER when not opted out, got ${startCfg.SEARCHER_BACKRUN_TRIGGER}`,
             );
             assert(
               typeof startCfg.SEARCHER_SERVO_SHADOW_LOG === 'string' &&
                 startCfg.SEARCHER_SERVO_SHADOW_LOG.endsWith('backrun-servo-shadow.jsonl'),
-              'missing SEARCHER_SERVO_SHADOW_LOG when servo is enabled',
+              'missing SEARCHER_SERVO_SHADOW_LOG when servo is required',
             );
           } else {
             assert(
               !triggers.includes('servo'),
-              `unexpected servo in SEARCHER_BACKRUN_TRIGGER when enabledOptionalSources=[]`,
+              `unexpected servo in SEARCHER_BACKRUN_TRIGGER when opted out via disabledOrderflowSources`,
+            );
+          }
+          if (expectMevShare) {
+            assert(
+              triggers.includes('mev-share'),
+              `expected mev-share in SEARCHER_BACKRUN_TRIGGER when not opted out, got ${startCfg.SEARCHER_BACKRUN_TRIGGER}`,
+            );
+            assert(
+              typeof startCfg.SEARCHER_MEV_SHARE_SHADOW_LOG === 'string' &&
+                startCfg.SEARCHER_MEV_SHARE_SHADOW_LOG.endsWith('backrun-mev-share-shadow.jsonl'),
+              'missing SEARCHER_MEV_SHARE_SHADOW_LOG when mev-share is required',
+            );
+          } else {
+            assert(
+              !triggers.includes('mev-share'),
+              `unexpected mev-share in SEARCHER_BACKRUN_TRIGGER when opted out via disabledOrderflowSources`,
             );
           }
         }
@@ -306,6 +336,7 @@ export function verifyStartSuperviseParity({
           strategy,
           resumePrices,
           enabledOptionalSources,
+          disabledOrderflowSources,
           trigger: startCfg.SEARCHER_BACKRUN_TRIGGER ?? null,
         });
       }
@@ -434,6 +465,7 @@ export function verifyLauncherCheck({
   blocks,
   enableServo,
   enabledOptionalSources,
+  disabledOrderflowSources = [],
   continuationState,
   launcherCapabilities,
 }) {
@@ -454,10 +486,14 @@ export function verifyLauncherCheck({
       : enableServo && strategy === 'backrun'
         ? resolveDefaultOptionalOrderflowSources(strategy)
         : [];
-  const servoArgs =
-    resolvedOptional.length > 0 && launcherCapabilities.supportsExplicitOptionalFlags && strategy === 'backrun'
+  const disabledArr = Array.isArray(disabledOrderflowSources) ? disabledOrderflowSources : [];
+  const servoArgs = [
+    ...(resolvedOptional.length > 0 && launcherCapabilities.supportsExplicitOptionalFlags && strategy === 'backrun'
       ? ['--orderflow-sources', resolvedOptional.join(',')]
-      : [];
+      : []),
+    ...(disabledArr.includes('servo') && launcherCapabilities.supportsExplicitOptionalFlags ? ['--no-servo'] : []),
+    ...(disabledArr.includes('mev-share') && launcherCapabilities.supportsExplicitOptionalFlags ? ['--no-mev-share'] : []),
+  ];
 
   let negativeIncompatibleBlocked = null;
   if (
@@ -1006,6 +1042,7 @@ export async function verifyIsolatedBootWithSqlObserver({
   activation,
   strategy,
   enabledOptionalSources,
+  disabledOrderflowSources = [],
   freshPrices,
   continuationDir,
   continuationState,
@@ -1024,7 +1061,7 @@ export async function verifyIsolatedBootWithSqlObserver({
   let child;
   const smokeCredentials = strategy === 'blockscan'
     ? { env: {}, secrets: [], file: null }
-    : loadSmokeOrderflowCredentials({ strategy, enabledOptionalSources });
+    : loadSmokeOrderflowCredentials({ strategy, enabledOptionalSources, disabledOrderflowSources });
   try {
     const staged = stageIsolatedContinuationDir(continuationDir, tmpContDir, { freshPrices });
     const resumePrices = freshPrices ? '0' : '1';
@@ -1032,6 +1069,7 @@ export async function verifyIsolatedBootWithSqlObserver({
       resumePrices,
       strategy,
       enabledOptionalSources,
+      disabledOrderflowSources,
       continuationDir: tmpContDir,
     });
     const env = {
@@ -1184,8 +1222,15 @@ export function verifyMacToCloudCliContract({
     macClientMod.parseClientArgs(['--check', '--strategy', probeStrategy, '--blocks', String(blocks), '--enable-servo']);
     macSupportsExplicitServoFlag = true;
     const defaultParsed = macClientMod.parseClientArgs(['--check', '--strategy', probeStrategy, '--blocks', String(blocks)]);
-    macDefaultsServoOnBackrun = Array.isArray(defaultParsed?.selectedOptionalSources) && defaultParsed.selectedOptionalSources.includes('servo');
-    macDefaultsMevShareOnBackrun = Array.isArray(defaultParsed?.selectedOptionalSources) && defaultParsed.selectedOptionalSources.includes('mev-share');
+    const defaultDisabled = Array.isArray(defaultParsed?.disabledOrderflowSources)
+      ? defaultParsed.disabledOrderflowSources
+      : null;
+    macDefaultsServoOnBackrun =
+      (Array.isArray(defaultParsed?.selectedOptionalSources) && defaultParsed.selectedOptionalSources.includes('servo')) ||
+      (defaultDisabled !== null && !defaultDisabled.includes('servo'));
+    macDefaultsMevShareOnBackrun =
+      (Array.isArray(defaultParsed?.selectedOptionalSources) && defaultParsed.selectedOptionalSources.includes('mev-share')) ||
+      (defaultDisabled !== null && !defaultDisabled.includes('mev-share'));
   } catch {
     macSupportsExplicitServoFlag = false;
   }
@@ -1245,6 +1290,9 @@ export function verifyMacToCloudCliContract({
   const selectedOptionalSources = Array.isArray(parsedMac.selectedOptionalSources)
     ? parsedMac.selectedOptionalSources
     : [];
+  const disabledOrderflowSources = Array.isArray(parsedMac.disabledOrderflowSources)
+    ? parsedMac.disabledOrderflowSources
+    : [];
   const remoteArgs = [
     '--broadcast',
     '--blocks',
@@ -1258,6 +1306,8 @@ export function verifyMacToCloudCliContract({
     ...(selectedOptionalSources.length > 0
       ? ['--orderflow-sources', selectedOptionalSources.join(',')]
       : []),
+    ...(disabledOrderflowSources.includes('servo') ? ['--no-servo'] : []),
+    ...(disabledOrderflowSources.includes('mev-share') ? ['--no-mev-share'] : []),
     '--profile',
     profilePath,
   ];
@@ -1271,6 +1321,9 @@ export function verifyMacToCloudCliContract({
   assert.equal(parsedCloud.freshPrices, freshPrices);
   if (selectedOptionalSources.length > 0) {
     assert.deepEqual(parsedCloud.selectedOptionalSources, selectedOptionalSources);
+  }
+  if (Array.isArray(parsedCloud.disabledOrderflowSources)) {
+    assert.deepEqual(parsedCloud.disabledOrderflowSources, disabledOrderflowSources);
   }
 
   const isBackrunPermit = strategy !== 'blockscan';
@@ -1296,6 +1349,7 @@ export async function verifyManualLiveRelease({
   strategy = 'backrun',
   blocks = 100,
   enableServo = true,
+  enableMevShare = true,
   continuationDir = PRODUCTION_LIVE_CONTINUATION_DIR,
   macClientPath = null,
   macRepoDir = DEFAULT_MAC_REPO_DIR,
@@ -1370,9 +1424,17 @@ export async function verifyManualLiveRelease({
   note(`Continuation status=${continuationState.journalStatus} compatible=${continuationState.compatible} freshPrices=${continuationState.recommendedFreshPrices}`);
 
   const launcherCapabilities = detectLauncherCliCapabilities(launcherMod, profileJsonPath);
+  const supportsBackrunSources = ['backrun', 'backrun-all', 'backrun-pamm'].includes(strategy);
   const enabledOptionalSources = resolveDefaultOptionalOrderflowSources(strategy, {
-    enableServo: enableServo ? undefined : false,
+    enableServo: supportsBackrunSources ? (enableServo ? undefined : false) : undefined,
+    enableMevShare: supportsBackrunSources ? (enableMevShare ? undefined : false) : undefined,
   });
+  const disabledOrderflowSources = supportsBackrunSources
+    ? resolveDisabledOrderflowSources(strategy, {
+        enableServo: enableServo ? undefined : false,
+        enableMevShare: enableMevShare ? undefined : false,
+      })
+    : [];
 
   // Safety check before touching --check or spawning isolated main.ts
   const activeSession = detectActiveLiveSession();
@@ -1402,6 +1464,7 @@ export async function verifyManualLiveRelease({
           blocks,
           enableServo,
           enabledOptionalSources,
+          disabledOrderflowSources,
           continuationState,
           launcherCapabilities,
         }),
@@ -1425,6 +1488,7 @@ export async function verifyManualLiveRelease({
       activation,
       strategy,
       enabledOptionalSources,
+      disabledOrderflowSources,
       freshPrices: continuationState.recommendedFreshPrices,
       continuationDir,
       continuationState,
@@ -1452,7 +1516,7 @@ export async function verifyManualLiveRelease({
       blocks,
       freshPrices: continuationState.recommendedFreshPrices,
       enableServo,
-      enableMevShare: enabledOptionalSources.includes('mev-share'),
+      enableMevShare: enableMevShare && !disabledOrderflowSources.includes('mev-share'),
       launcherCapabilities,
       macRepoDir,
     }),

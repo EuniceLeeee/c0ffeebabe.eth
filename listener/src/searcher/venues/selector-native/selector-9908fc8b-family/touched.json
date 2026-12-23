@@ -1,6 +1,13 @@
 {
   "format": "selector-touched/v1",
   "selector": "0x9908fc8b",
+  "wrapperTargets": [
+    "0x71e790dd841c8a9061487cb3e78c288e75ce0b3d",
+    "0x99ab7c1c5eab47801f7937075998527a550fba8a"
+  ],
+  "internalSubSelectors": [
+    "0x7c6c84af"
+  ],
   "probes": [
     {
       "id": "prop-amm-oracle-and-vault",

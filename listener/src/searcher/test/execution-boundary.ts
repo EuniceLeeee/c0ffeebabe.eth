@@ -7,6 +7,91 @@ export const GUARDED_ACCEPTANCE_HOSTS = new Set([
   "test/protocol-acceptance-cli.ts",
 ]);
 
+const LIVE_NO_OFFLINE_ANALYSIS_EXEMPT_FILES = new Set([
+  "backrun/state-stream-historical-replay.ts",
+]);
+
+const LIVE_FORBIDDEN_OFFLINE_FILENAME_RE =
+  /(?:replay-engine|postmortem|gap-report|competitor-triage|missed-arb|unwon-submission)/i;
+
+const LIVE_FORBIDDEN_OFFLINE_IMPORT_RE =
+  /(?:^|\/)(?:competitor-triage|live-run-victim-selector|live-run-gap-report|live-dryrun-replay-cli|orderflow-evidence)(?:\.(?:js|ts|mts|mjs|cjs))?$/;
+
+const LIVE_FORBIDDEN_TRACE_RPC_LITERALS = new Set([
+  "debug_traceBlockByNumber",
+  "debug_traceTransaction",
+  "trace_block",
+  "trace_replayBlockTransactions",
+  "trace_transaction",
+  "trace_replayTransaction",
+]);
+
+const FORBIDDEN_PARALLEL_REPLAY_SCRIPT_RE =
+  /^scripts\/(?:replay-victim|victim-replay|gap-report|missed-arb|competitor-triage)(?:[.-][^/]*)?\.(?:mjs|js|cjs|ts|mts|py|sh)$/i;
+
+const REPLAY_WRAPPER_GUARDED_FILES = new Set([
+  "competitor-triage.ts",
+  "live-run-gap-report.ts",
+  "live-run-victim-selector.ts",
+  "live-dryrun-replay-cli.ts",
+]);
+
+const REPLAY_FORBIDDEN_WRAPPER_VAR_NAME_RE =
+  /(?:KNOWN_POOL_WRAPPER|KNOWN_FEEDER|WRAPPER_PREFIX|FEEDER_PREFIX|HARDCODED_WRAPPER|PROTOCOL_WRAPPER|PROPAMM_SELECTOR|INTERNAL_SUB_SELECTOR|KNOWN_SWAP_SELECTOR)/i;
+
+const REPLAY_ALLOWED_UNIVERSAL_SELECTOR_SETS = new Set([
+  "SKIPPED_UTILITY_SELECTORS",
+  "INTERNAL_LP_BOOKKEEPING_SELECTORS",
+  "KNOWN_SIGNED_ORDER_SELECTORS",
+]);
+
+const REPLAY_FORBIDDEN_HARDCODED_PROTOCOL_HEX_LITERALS = new Set([
+  "0x9908fc8b",
+  "0xe24f0884",
+  "0x7c6c84af",
+  "0x171755b1",
+  "0xe8447019",
+  "0x30a88bf8",
+  "0x71e790dd",
+  "0x99ab7c1c",
+  "0xe844701934d9c6085b292e428f41b911cc0b3872",
+  "0x30a88bf894d1b806125a23ebf23d715496fd7102",
+  "0x71e790dd841c8a9061487cb3e78c288e75ce0b3d",
+  "0x99ab7c1c5eab47801f7937075998527a550fba8a",
+]);
+
+function isProtectedLivePath(path: string): boolean {
+  if (LIVE_NO_OFFLINE_ANALYSIS_EXEMPT_FILES.has(path)) return false;
+  return (
+    path === "main.ts" ||
+    path === "production-runtime.ts" ||
+    path.startsWith("runtime/") ||
+    path.startsWith("backrun/") ||
+    path.startsWith("execution/") ||
+    path.startsWith("orderflow/") ||
+    path.startsWith("detector/")
+  );
+}
+
+/**
+ * Repo-wide `[live-no-offline-analysis]` guard for `scripts/`: forbids standalone parallel
+ * replay/postmortem/gap-report CLIs outside the unified `searcher:replay-live` entry.
+ */
+export function liveNoOfflineAnalysisRepoViolations(
+  files: ReadonlyArray<{ readonly relFromRepo: string; readonly text?: string }>,
+): string[] {
+  const out: string[] = [];
+  for (const { relFromRepo } of files) {
+    const norm = relFromRepo.replaceAll("\\", "/");
+    if (FORBIDDEN_PARALLEL_REPLAY_SCRIPT_RE.test(norm)) {
+      out.push(
+        `[live-no-offline-analysis] ${norm}: standalone parallel replay/analysis script is forbidden; extend searcher:replay-live (live-dryrun-replay-cli.ts + live-run-gap-report.ts)`,
+      );
+    }
+  }
+  return out;
+}
+
 const OPTIMIZATION_POLICY_FLAG_PROPS = new Set([
   "streamlineExactClearApproval",
   "persistentEnsureAllowance",
@@ -408,8 +493,9 @@ export function executionBoundaryViolations(file: string, text: string): string[
     "simulator/sim-amount-selector.ts": ["searchSimAmounts"],
     "execution/backrun-targets.ts": ["settleVerifiedExecution", "paymentSigningParams", "buildSignedBackrunTx"],
     "runtime/builder-state-stream-trigger.ts": ["backrunSigningState", "recordStateStreamAddress", "recordHeadObserved"],
-    "runtime/public-mempool-backrun-trigger.ts": ["backrunSigningState", "recordHeadObserved", "recordTxEvent"],
-    "runtime/mev-blocker-backrun-trigger.ts": ["backrunSigningState", "recordHeadObserved", "recordTxEvent"],
+    "runtime/public-mempool-backrun-trigger.ts": ["backrunSigningState", "recordHeadObserved", "createOrderflowObserver"],
+    "runtime/mev-blocker-backrun-trigger.ts": ["backrunSigningState", "recordHeadObserved", "createOrderflowObserver"],
+    "orderflow/orderflow-observer.ts": ["recordTxEvent"],
     "solver/solver.ts": ["multipleAmounts", "refineAmountBatches"],
     "execution/builder-bundle-channel.ts": ["signBackrunTarget", "backrunTargets"],
     "execution/mev-blocker-channel.ts": ["signBackrunTarget", "backrunTargets"],
@@ -492,8 +578,12 @@ export function executionBoundaryViolations(file: string, text: string): string[
     text.includes("compileProductionDirectCandidateLegsSync") ||
     text.includes("selector-native-sql-trial") ||
     text.includes("resolveExecutionLegOptimization");
+  const isProtectedLive = isProtectedLivePath(path);
+  const isTriggerFile = /^runtime\/.*-trigger\.ts$/.test(path);
+  const isReplayWrapperGuarded = REPLAY_WRAPPER_GUARDED_FILES.has(path);
   if (!required[path] && !runtime && !channel && !tradeCompilerOrTrigger && !protocolCandidateModule && !isGuardedAcceptanceHost && !mayHaveOptFlagLiteral &&
       !checkClaimImportBoundary && !checkClaimRootBoundary && !checkTrialPurposeCalls &&
+      !isProtectedLive && !isTriggerFile && !isReplayWrapperGuarded &&
       ![...forbidden].some(name => text.includes(name))) return [];
   const tree = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
   const requiredProps: Record<string, string[]> = {
@@ -511,12 +601,52 @@ export function executionBoundaryViolations(file: string, text: string): string[
     },
   };
   const failures = new Set<string>();
+  if (isProtectedLive && LIVE_FORBIDDEN_OFFLINE_FILENAME_RE.test(path)) {
+    failures.add(
+      `[live-no-offline-analysis] ${path}: offline replay/postmortem/gap-report file is forbidden inside Live directories`,
+    );
+  }
+  const orderflowObserverVars = new Set<string>();
+  const orderflowObservedFnVars = new Set<string>();
+  if (isTriggerFile) {
+    const collectObserverBindings = (node: ts.Node) => {
+      if (ts.isVariableDeclaration(node) && node.initializer && ts.isCallExpression(node.initializer)) {
+        const expr = node.initializer.expression;
+        const callee = ts.isIdentifier(expr)
+          ? expr.text
+          : ts.isPropertyAccessExpression(expr)
+            ? expr.name.text
+            : "";
+        if (callee === "createOrderflowObserver") {
+          if (ts.isIdentifier(node.name)) {
+            orderflowObserverVars.add(node.name.text);
+          } else if (ts.isObjectBindingPattern(node.name)) {
+            for (const el of node.name.elements) {
+              const orig = el.propertyName
+                ? (ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName) ? el.propertyName.text : "")
+                : (ts.isIdentifier(el.name) ? el.name.text : "");
+              if (orig === "onOrderflowObserved" && ts.isIdentifier(el.name)) {
+                orderflowObservedFnVars.add(el.name.text);
+              }
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, collectObserverBindings);
+    };
+    collectObserverBindings(tree);
+  }
   const aliasedLegacyTrialSymbols = new Set<string>(LEGACY_TRIAL_COMPILER_SYMBOLS);
   const aliasedProductionCompilerSymbols = new Set<string>(PRODUCTION_COMPILER_SYMBOLS);
   const forbidLegacyTrialInThisHost = UNIFIED_COMPILER_FORBIDDEN_LEGACY_FILES.has(path);
   const reject = (name: string) => failures.add(`${path} bypasses shared execution via ${name}`);
   const checkImportSpecifier = (specifier: string) => {
     const normalizedSpec = specifier.replaceAll("\\", "/");
+    if (isProtectedLive && LIVE_FORBIDDEN_OFFLINE_IMPORT_RE.test(normalizedSpec)) {
+      failures.add(
+        `[live-no-offline-analysis] ${path}: Live module must not import offline analysis module "${specifier}"`,
+      );
+    }
     if (
       forbidLegacyTrialInThisHost &&
       /(?:^|\/)selector-native-sql-trial(?:\.(?:js|ts|mts|mjs|cjs))?$/.test(normalizedSpec)
@@ -695,6 +825,126 @@ export function executionBoundaryViolations(file: string, text: string): string[
         node.initializer.text === "runtime-claim-exit-flow"
       ) {
         failures.add(`${path} hand-constructs runtime-claim-exit-flow root; delegate to assembleClaimExecutionPlan`);
+      }
+      if (isTriggerFile && propName === "onOrderflowObserved") {
+        const init = node.initializer;
+        const isInlineFn = ts.isArrowFunction(init) || ts.isFunctionExpression(init);
+        const isBoundObserverProp =
+          ts.isPropertyAccessExpression(init) &&
+          init.name.text === "onOrderflowObserved" &&
+          ((ts.isIdentifier(init.expression) && orderflowObserverVars.has(init.expression.text)) ||
+            (ts.isCallExpression(init.expression) &&
+              ts.isIdentifier(init.expression.expression) &&
+              init.expression.expression.text === "createOrderflowObserver"));
+        const isBoundFnIdent = ts.isIdentifier(init) && orderflowObservedFnVars.has(init.text);
+        if (isInlineFn || (!isBoundObserverProp && !isBoundFnIdent)) {
+          failures.add(
+            `[orderflow-observer-single-sink] ${path}: onOrderflowObserved must bind directly to createOrderflowObserver(...) (inline callbacks and custom sinks are forbidden)`,
+          );
+        }
+      }
+    }
+    if (ts.isShorthandPropertyAssignment(node) && isTriggerFile && node.name.text === "onOrderflowObserved") {
+      if (!orderflowObservedFnVars.has("onOrderflowObserved")) {
+        failures.add(
+          `[orderflow-observer-single-sink] ${path}: shorthand onOrderflowObserved must be destructured from createOrderflowObserver(...)`,
+        );
+      }
+    }
+    if (
+      isTriggerFile &&
+      ts.isMethodDeclaration(node) &&
+      (ts.isIdentifier(node.name) || ts.isStringLiteralLike(node.name)) &&
+      node.name.text === "onOrderflowObserved"
+    ) {
+      failures.add(
+        `[orderflow-observer-single-sink] ${path}: object method shorthand onOrderflowObserved(...) is forbidden; bind createOrderflowObserver(...)`,
+      );
+    }
+    if (
+      isTriggerFile &&
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text === "recordTxEvent"
+    ) {
+      failures.add(
+        `[orderflow-observer-single-sink] ${path}: direct recordTxEvent(...) bypasses VictimFlightRecorder; route through createOrderflowObserver(...)`,
+      );
+    }
+    if (isProtectedLive && ts.isStringLiteralLike(node) && LIVE_FORBIDDEN_TRACE_RPC_LITERALS.has(node.text)) {
+      failures.add(
+        `[live-no-offline-analysis] ${path}: Live module must not invoke or embed trace RPC literal "${node.text}"`,
+      );
+    }
+    if (isReplayWrapperGuarded) {
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
+        const varName = node.name.text;
+        if (REPLAY_FORBIDDEN_WRAPPER_VAR_NAME_RE.test(varName)) {
+          failures.add(
+            `[replay-no-hardcoded-protocol-wrappers] ${path}: hardcoded protocol wrapper/selector table "${varName}" is forbidden; consume FamilyCallFoldingPolicy`,
+          );
+        }
+        const checkHexCollection = (arr: ts.ArrayLiteralExpression) => {
+          let shortPrefixHits = 0;
+          let sel4Hits = 0;
+          for (const el of arr.elements) {
+            if (!ts.isStringLiteralLike(el)) continue;
+            const val = el.text.trim();
+            if (/^0x[0-9a-fA-F]{4,7}$/.test(val) || /^0x[0-9a-fA-F]{9,38}$/.test(val)) {
+              shortPrefixHits++;
+            } else if (/^0x[0-9a-fA-F]{8}$/.test(val)) {
+              sel4Hits++;
+            }
+          }
+          if (shortPrefixHits >= 1) {
+            failures.add(
+              `[replay-no-hardcoded-protocol-wrappers] ${path}: hardcoded hex address prefix collection "${varName}" is forbidden; declare full wrapperTargets in family touched.json`,
+            );
+          }
+          if (sel4Hits >= 2 && !REPLAY_ALLOWED_UNIVERSAL_SELECTOR_SETS.has(varName)) {
+            failures.add(
+              `[replay-no-hardcoded-protocol-wrappers] ${path}: hardcoded protocol selector allowlist "${varName}" is forbidden; consume FamilyCallFoldingPolicy`,
+            );
+          }
+        };
+        if (node.initializer) {
+          let initExpr: ts.Expression = node.initializer;
+          while (ts.isAsExpression(initExpr) || ts.isSatisfiesExpression(initExpr) || ts.isParenthesizedExpression(initExpr)) {
+            initExpr = initExpr.expression;
+          }
+          if (ts.isArrayLiteralExpression(initExpr)) {
+            checkHexCollection(initExpr);
+          } else if (
+            ts.isNewExpression(initExpr) &&
+            ts.isIdentifier(initExpr.expression) &&
+            initExpr.expression.text === "Set" &&
+            initExpr.arguments &&
+            initExpr.arguments[0] &&
+            ts.isArrayLiteralExpression(initExpr.arguments[0])
+          ) {
+            checkHexCollection(initExpr.arguments[0]);
+          }
+        }
+      }
+      if (ts.isStringLiteralLike(node)) {
+        const lower = node.text.trim().toLowerCase();
+        if (REPLAY_FORBIDDEN_HARDCODED_PROTOCOL_HEX_LITERALS.has(lower)) {
+          failures.add(
+            `[replay-no-hardcoded-protocol-wrappers] ${path}: hardcoded protocol wrapper/selector literal "${lower}" is forbidden; read from FamilyCallFoldingPolicy`,
+          );
+        }
+      }
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.name.text === "startsWith" &&
+        node.arguments.length >= 1 &&
+        ts.isStringLiteralLike(node.arguments[0]!) &&
+        /^0x[0-9a-fA-F]{4,38}$/.test(node.arguments[0]!.text)
+      ) {
+        failures.add(
+          `[replay-no-hardcoded-protocol-wrappers] ${path}: prefix matching startsWith("${node.arguments[0]!.text}") is forbidden; match full addresses via FamilyCallFoldingPolicy`,
+        );
       }
     }
     if (ts.isImportSpecifier(node) || ts.isExportSpecifier(node)) {

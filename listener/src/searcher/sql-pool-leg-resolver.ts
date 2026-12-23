@@ -25,6 +25,79 @@ import type { SelectorNativeExecutionDefinition } from "./venues/selector-native
 
 const isNonZeroAddress = (s: unknown): s is string =>
   typeof s === "string" && /^0x[0-9a-f]{40}$/i.test(s) && !/^0x0{40}$/i.test(s);
+const WETH_LOWER = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+
+/**
+ * Returns true iff a quarantined (`"q": true`, `gate4-untrackable-silent-state`) SQL edge is
+ * eligible to be retained strictly as a **State-Stream Overlay Standby** edge:
+ *  - enabled non-funding / non-credit / non-claim conversion leg,
+ *  - valid non-zero, non-WETH physical pool address.
+ *
+ * Standby edges remain 100% excluded from static BlockScan pricing, static routing, and
+ * canonical/victim log watchers; they activate ONLY when an active State-Stream frame
+ * explicitly advertises their `poolAddress` in `pricedAddresses`.
+ */
+export function isStateStreamStandbyEligibleEdge(
+  edge: SqlPriceEdge,
+  options?: {
+    readonly admitCandidateSelectors?: boolean;
+    readonly selectorDefinitionsOverride?: ReadonlyMap<string, SelectorNativeExecutionDefinition>;
+  },
+): boolean {
+  if (!isNonZeroAddress(edge.poolAddress)) return false;
+  if (edge.poolAddress.toLowerCase() === WETH_LOWER) return false;
+  const sel = edge.selector.toLowerCase();
+  const override = options?.selectorDefinitionsOverride?.get(sel);
+  if (override) {
+    const dom = override.domain as string;
+    return dom !== "funding" && dom !== "credit" && dom !== "claim";
+  }
+  const mod = sqlSelectorModules.get(edge.selector) ?? sqlSelectorModules.get(sel);
+  if (!mod) return false;
+  const dom = mod.definition.domain as string;
+  if (dom === "funding" || dom === "credit" || dom === "claim") return false;
+  const checkLeg = options?.admitCandidateSelectors
+    ? isCapableSqlSourceTemplateLeg
+    : isEnabledSqlExecutionLeg;
+  return checkLeg(mod);
+}
+
+/**
+ * Builds the `poolAddress (lowercase) -> readonly edgeIds[]` index exclusively for quarantined
+ * State-Stream standby edges. Never used by canonical block logs or static BlockScan refresh;
+ * consumed ONLY by State-Stream `pricedAddresses` revival in `backrun-victim-runtime.ts`.
+ */
+export function buildStateStreamStandbyEdgesByPoolAddress(input: {
+  readonly edges: readonly SqlPriceEdge[];
+  readonly touchBindings?: LoadedTouchBindingsTable;
+  readonly standbyEdgeKeys?: ReadonlySet<string>;
+  readonly admitCandidateSelectors?: boolean;
+  readonly selectorDefinitionsOverride?: ReadonlyMap<string, SelectorNativeExecutionDefinition>;
+}): ReadonlyMap<string, readonly string[]> {
+  const standbyKeys = input.standbyEdgeKeys ?? input.touchBindings?.quarantinedEdgeKeys;
+  if (!standbyKeys || standbyKeys.size === 0) return new Map();
+  const byPool = new Map<string, Set<string>>();
+  for (const edge of input.edges) {
+    const id = edge.candidateInstanceKey;
+    if (!standbyKeys.has(id)) continue;
+    if (
+      !isStateStreamStandbyEligibleEdge(edge, {
+        admitCandidateSelectors: input.admitCandidateSelectors,
+        selectorDefinitionsOverride: input.selectorDefinitionsOverride,
+      })
+    ) {
+      continue;
+    }
+    const addr = edge.poolAddress.toLowerCase();
+    let set = byPool.get(addr);
+    if (!set) {
+      set = new Set<string>();
+      byPool.set(addr, set);
+    }
+    set.add(id);
+  }
+  return new Map([...byPool].map(([addr, ids]) => [addr, Object.freeze([...ids])]));
+}
 
 export interface SqlPoolLegResolverActivityInput {
   readonly edges: readonly SqlPriceEdge[];

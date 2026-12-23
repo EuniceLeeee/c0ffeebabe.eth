@@ -998,3 +998,81 @@ test("createStartupNodeSimulation bisects failing multi-item envelopes instead o
     EthSimulateV1Simulator.prototype.simulateStartupPrefix = origSingle;
   }
 });
+
+test("createStartupNodeSimulation loopback tuning packs steady-state batches to 20/call and bypasses remote 200 req/s pacer", async () => {
+  const { createStartupNodeSimulation } = await import("../blockscan-startup-node-simulation.js");
+  const { EthSimulateV1Simulator } = await import("../simulator/eth-simulate-v1.js");
+  const { RethTransportScheduler } = await import("../reth-transport-scheduler.js");
+
+  const prevHotItems = process.env.SEARCHER_STARTUP_BATCH_HOT_ITEMS_PER_CALL;
+  const prevHotCalls = process.env.SEARCHER_STARTUP_BATCH_HOT_CALLS_PER_SIM;
+  process.env.SEARCHER_STARTUP_BATCH_HOT_ITEMS_PER_CALL = "4";
+  process.env.SEARCHER_STARTUP_BATCH_HOT_CALLS_PER_SIM = "1";
+
+  const executor = "0x1111111111111111111111111111111111111111";
+  const txOrigin = "0x2222222222222222222222222222222222222222";
+  const blockHash = "0x" + "cc".repeat(32);
+  const header = {
+    number: 26_690_100,
+    hash: blockHash,
+    parentHash: "0x" + "dd".repeat(32),
+    timestamp: 1_797_940_000,
+    baseFeePerGas: 1_000_000_000n,
+    gasLimit: 60_000_000n,
+    gasUsed: 15_000_000n,
+    transactionHashes: [],
+  };
+  const source = { number: header.number, hash: blockHash, generation: 1 };
+
+  const observedBatchSizes: number[] = [];
+  const origBatch = EthSimulateV1Simulator.prototype.simulateStartupPrefixBatch;
+  EthSimulateV1Simulator.prototype.simulateStartupPrefixBatch = async function (inputs) {
+    observedBatchSizes.push(inputs.length);
+    return inputs.map((x) => ({
+      kind: "success" as const,
+      returnData: "0x01",
+      gasUsed: 50_000n,
+      targetBlock: header.number + 1,
+      scriptHash: `0x${x.amount.toString(16).padStart(64, "0")}`,
+      inputFundingMode: "native-prefix" as const,
+      receipts: [],
+    }));
+  };
+
+  try {
+    const scheduler = new RethTransportScheduler({ capacity: 32, producerReserved: 16 });
+    const nodeSim = createStartupNodeSimulation({
+      rpcUrl: "http://127.0.0.1:8545",
+      chainId: 1n,
+      executor,
+      transactionOrigin: txOrigin,
+      scheduler,
+      getVerifiedHeader: () => header,
+    });
+    const ac = new AbortController();
+    const res = await Promise.all(
+      Array.from({ length: 60 }, (_, i) =>
+        nodeSim({
+          source,
+          steadyState: true,
+          control: { signal: ac.signal, deadlineAtMs: Date.now() + 15_000 },
+          callerAuthority: { executor, transactionOrigin: txOrigin },
+          amount: BigInt(1000 + i),
+          legs: [{ tokenIn: executor, tokenOut: txOrigin, program: "0x05" }],
+          maxInputPathHops: 1,
+        }),
+      ),
+    );
+    assert.equal(res.length, 60);
+    assert(res.every((r) => r.kind === "success"));
+    // Even with Alchemy HOT_ITEMS_PER_CALL=4, loopback steady-state packs 20 items/envelope -> 3 RPCs (not 15)
+    assert.deepEqual(observedBatchSizes.sort((a, b) => a - b), [20, 20, 20]);
+    assert.equal(nodeSim.stats().simulations, 3);
+  } finally {
+    EthSimulateV1Simulator.prototype.simulateStartupPrefixBatch = origBatch;
+    if (prevHotItems === undefined) delete process.env.SEARCHER_STARTUP_BATCH_HOT_ITEMS_PER_CALL;
+    else process.env.SEARCHER_STARTUP_BATCH_HOT_ITEMS_PER_CALL = prevHotItems;
+    if (prevHotCalls === undefined) delete process.env.SEARCHER_STARTUP_BATCH_HOT_CALLS_PER_SIM;
+    else process.env.SEARCHER_STARTUP_BATCH_HOT_CALLS_PER_SIM = prevHotCalls;
+  }
+});

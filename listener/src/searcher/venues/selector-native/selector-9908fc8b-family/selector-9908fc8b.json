@@ -148,6 +148,13 @@
   },
   "touchedScopes": {
     "format": "selector-touched/v1",
+    "wrapperTargets": [
+      "0x71e790dd841c8a9061487cb3e78c288e75ce0b3d",
+      "0x99ab7c1c5eab47801f7937075998527a550fba8a"
+    ],
+    "internalSubSelectors": [
+      "0x7c6c84af"
+    ],
     "logScopes": [
       {
         "address": "0x000000000004444c5dc75cb358380d2e3de08a90",

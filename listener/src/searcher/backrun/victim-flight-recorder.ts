@@ -192,6 +192,7 @@ export const STALL_CODE = Object.freeze({
   LOSS_SIZING_ROUTE: 1204,
   LOSS_FALSE_NEGATIVE: 1205,
   NO_ONCHAIN_ARB: 1206,
+  LOSS_QUARANTINED_POOL: 1207,
   // Generic RPC / internal error
   OTHER_RPC_ERROR: 1900,
 } as const);
@@ -203,6 +204,10 @@ export const STALL_NAME_BY_CODE: Readonly<Record<number, string>> = Object.freez
 );
 
 /** Deterministic mapping from BackrunEvaluationOutcome to canonical (stageId, stallCode). */
+export function isZeroPayloadStageDrop(stageId: StageIdValue, stallCode: StallCodeValue): boolean {
+  return stageId <= STAGE_ID.S2_QUEUE && stallCode !== STALL_CODE.OK;
+}
+
 export function classifyEvaluationOutcome(
   outcome: BackrunEvaluationOutcome,
   opts?: { readonly abortedByPreemption?: boolean; readonly hasR2Timing?: boolean; readonly hasR3aTiming?: boolean },
@@ -604,6 +609,51 @@ export class VictimFlightRecorder {
     }
   }
 
+  /**
+   * Phase 0 Anti-Jitter fast path for high-frequency S0/S1/S2 drops:
+   * transmits ONLY fixed-size primitive integers + `victimKey` across N-API
+   * with zero JS payload allocation, zero JSON serialization, and `payload_utf8 = None`.
+   */
+  public recordDroppedStage(input: {
+    readonly traceId?: number;
+    readonly timestampNs?: bigint;
+    readonly elapsedUs?: number;
+    readonly targetBlock: number;
+    readonly stageId: StageIdValue;
+    readonly source: string | SourceKindValue;
+    readonly stallCode: StallCodeValue;
+    readonly victimKey: string;
+    readonly terminal?: boolean;
+  }): number {
+    if (!this.native || this.isClosed) return 0;
+    try {
+      const tid =
+        typeof input.traceId === "number" && Number.isFinite(input.traceId) && input.traceId > 0
+          ? input.traceId
+          : this.native.allocateTraceId();
+      const src = typeof input.source === "number" ? input.source : sourceKindFromName(input.source);
+      const flags = input.terminal === false ? 0 : FLAG_TERMINAL;
+      const elapsedUs = safeElapsedUs(input.elapsedUs);
+      const targetBlock = Number.isFinite(input.targetBlock) && input.targetBlock > 0 ? Math.trunc(input.targetBlock) : 0;
+      this.native.recordEvent(
+        tid,
+        input.timestampNs ?? BigInt(Date.now()) * 1_000_000n,
+        elapsedUs,
+        targetBlock,
+        input.stageId,
+        src,
+        input.stallCode,
+        flags,
+        String(input.victimKey ?? ""),
+        null,
+      );
+      return tid;
+    } catch {
+      // Telemetry MUST NEVER throw into live MEV trading threads.
+      return 0;
+    }
+  }
+
   public record(input: {
     readonly traceId?: number;
     readonly timestampNs?: bigint;
@@ -617,6 +667,19 @@ export class VictimFlightRecorder {
     readonly payload?: Record<string, unknown>;
   }): number {
     if (!this.native || this.isClosed) return 0;
+    if (isZeroPayloadStageDrop(input.stageId, input.stallCode)) {
+      return this.recordDroppedStage({
+        traceId: input.traceId,
+        timestampNs: input.timestampNs,
+        elapsedUs: input.elapsedUs,
+        targetBlock: input.targetBlock,
+        stageId: input.stageId,
+        source: input.source,
+        stallCode: input.stallCode,
+        victimKey: input.victimKey,
+        terminal: input.terminal ?? false,
+      });
+    }
     try {
       const tid =
         typeof input.traceId === "number" && Number.isFinite(input.traceId) && input.traceId > 0
@@ -680,31 +743,69 @@ export class VictimFlightRecorder {
     readonly reason: string;
     readonly receivedAtMs: number;
   }): number {
-    if (!this.native) return 0;
-    const selector =
-      typeof input.inputData === "string" && input.inputData.length >= 10
-        ? input.inputData.slice(0, 10).toLowerCase()
-        : "0x";
+    if (!this.native || this.isClosed) return 0;
     const stallCode =
       input.reason === "no_target"
         ? STALL_CODE.DROP_ADMIT_ZERO_CALLDATA
-        : STALL_CODE.DROP_ADMIT_UNMATCHED_TO;
-    return this.record({
+        : input.reason === "queue_dropped"
+          ? STALL_CODE.DROP_QUEUE_FULL
+          : STALL_CODE.DROP_ADMIT_UNMATCHED_TO;
+    const stageId = input.reason === "queue_dropped" ? STAGE_ID.S2_QUEUE : STAGE_ID.S1_ADMIT;
+    return this.recordDroppedStage({
       timestampNs: safeMsToNs(input.receivedAtMs),
       elapsedUs: 0,
       targetBlock: input.targetBlock,
-      stageId: STAGE_ID.S1_ADMIT,
+      stageId,
       source: input.source,
       stallCode,
       terminal: true,
       victimKey: input.txHash,
-      payload: {
-        victimTxHash: input.txHash.toLowerCase(),
-        from: input.from?.toLowerCase() ?? null,
-        to: input.to?.toLowerCase() ?? null,
-        selector,
-        reason: input.reason,
-      },
+    });
+  }
+
+  /**
+   * Zero-payload pre-evaluation drop recorder for `no_head`, `queue_full`, and pre-enqueue filters.
+   * Always routes through primitive-only `recordDroppedStage` (zero V8 payload allocation across N-API).
+   */
+  public recordPreEvalDrop(input: {
+    readonly txHash: string;
+    readonly source: string;
+    readonly targetBlock: number;
+    readonly reason: "no_head" | "queue_full" | "stale_block" | "shutting_down" | "mev_share_filtered" | string;
+    readonly receivedAtMs?: number;
+    readonly elapsedUs?: number;
+  }): number {
+    if (!this.native || this.isClosed) return 0;
+    let stageId: StageIdValue;
+    let stallCode: StallCodeValue;
+    if (input.reason === "no_head") {
+      stageId = STAGE_ID.S0_INGRESS;
+      stallCode = STALL_CODE.DROP_NO_HEAD;
+    } else if (input.reason === "stale_block") {
+      stageId = STAGE_ID.S0_INGRESS;
+      stallCode = STALL_CODE.DROP_STALE_TARGET_BLOCK;
+    } else if (input.reason === "queue_full") {
+      stageId = STAGE_ID.S2_QUEUE;
+      stallCode = STALL_CODE.DROP_QUEUE_FULL;
+    } else if (input.reason === "shutting_down") {
+      stageId = STAGE_ID.S2_QUEUE;
+      stallCode = STALL_CODE.DROP_PRE_EVAL_EXPIRED;
+    } else if (input.reason === "mev_share_filtered" || input.reason === "unmatched_address") {
+      stageId = STAGE_ID.S1_ADMIT;
+      stallCode = STALL_CODE.DROP_ADMIT_UNMATCHED_TO;
+    } else {
+      stageId = STAGE_ID.S2_QUEUE;
+      stallCode = STALL_CODE.DROP_PRE_EVAL_EXPIRED;
+    }
+    return this.recordDroppedStage({
+      timestampNs: safeMsToNs(input.receivedAtMs ?? Date.now()),
+      elapsedUs: input.elapsedUs ?? 0,
+      targetBlock: input.targetBlock,
+      stageId,
+      source: input.source,
+      stallCode,
+      terminal: true,
+      victimKey: input.txHash,
     });
   }
 
@@ -722,15 +823,28 @@ export class VictimFlightRecorder {
     readonly firstWaveReadyAtMs?: number;
     readonly anchors?: DeterministicReplayAnchors;
   }): number {
-    if (!this.native) return 0;
+    if (!this.native || this.isClosed) return 0;
     const { report } = input;
     const t = report.timingsMs;
-    const d = report.diagnostics;
-    const seen = this.trackFirstSeen(input.txHash, input.source, input.receivedAtMs);
     const { stageId, stallCode } = classifyEvaluationOutcome(report.outcome, {
       hasR2Timing: t.round2 !== undefined,
       hasR3aTiming: t.round3a !== undefined,
     });
+    if (isZeroPayloadStageDrop(stageId, stallCode)) {
+      return this.recordDroppedStage({
+        traceId: input.traceId,
+        timestampNs: safeMsToNs(input.receivedAtMs),
+        elapsedUs: safeElapsedUs(t.total * 1000),
+        targetBlock: report.targetBlock,
+        stageId,
+        source: input.source,
+        stallCode,
+        terminal: true,
+        victimKey: input.txHash,
+      });
+    }
+    const d = report.diagnostics;
+    const seen = this.trackFirstSeen(input.txHash, input.source, input.receivedAtMs);
 
     const rawTouched = report.impact?.rawTouchedAddresses ?? [];
     const uncoveredAddresses =
@@ -850,9 +964,22 @@ export class VictimFlightRecorder {
     readonly terminal: boolean;
     readonly elapsedUs?: number;
     readonly receivedAtMs: number;
-    readonly payload: Record<string, unknown>;
+    readonly payload?: Record<string, unknown>;
   }): number {
-    if (!this.native) return 0;
+    if (!this.native || this.isClosed) return 0;
+    if (isZeroPayloadStageDrop(input.stageId, input.stallCode)) {
+      return this.recordDroppedStage({
+        traceId: input.traceId,
+        timestampNs: safeMsToNs(input.receivedAtMs),
+        elapsedUs: safeElapsedUs(input.elapsedUs),
+        targetBlock: input.targetBlock,
+        stageId: input.stageId,
+        source: input.streamName,
+        stallCode: input.stallCode,
+        terminal: input.terminal,
+        victimKey: `${input.streamName}:${input.seq}`,
+      });
+    }
     return this.record({
       traceId: input.traceId,
       timestampNs: safeMsToNs(input.receivedAtMs),
@@ -869,7 +996,7 @@ export class VictimFlightRecorder {
         seq: input.seq,
         ...(this.releaseCommit ? { releaseCommit: this.releaseCommit } : {}),
         ...(this.botvmAddress ? { botvmAddress: this.botvmAddress } : {}),
-        ...input.payload,
+        ...(input.payload ?? {}),
       },
     });
   }

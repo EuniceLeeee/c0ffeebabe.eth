@@ -432,6 +432,7 @@ export class StrictProductionRuntimeRoot {
     readonly poolLogScopes?: PoolLogScopes;
     readonly sqlPoolActivity?: ReadonlyMap<string, PoolActivityRule>;
     readonly sqlExtraPoolTouches?: ReadonlyMap<string, readonly SqlExtraPoolTouch[]>;
+    readonly quarantinedStandbyEdgeKeys?: ReadonlySet<string>;
     readonly historicalAssetLogActors?:NonNullable<BlockTouchedStateKeyResolver["rankAssetActors"]>;
     readonly readyInstances: readonly PreparedFamilyInstance[];
     readonly readyFundingAssets: readonly StrictReadyFundingAsset[];
@@ -616,11 +617,19 @@ export class StrictProductionRuntimeRoot {
       for(const [id,e] of logical.publicEdges){
         if(!e.stateResourceKey||this.#publishedIndex.stateKeyByEdgeKey.get(id)!==id)
           throw Error("SQL leg lacks its published pricing or pool identity");
+        const targetAddr=e.observationTarget??e.target;
+        if(input.quarantinedStandbyEdgeKeys?.has(id)){
+          // Double-defense: keep quarantined State-Stream standby edges 100% isolated from
+          // canonical/victim log watchers, passive stateDiff indexes, radar, and per-block refresh.
+          const standbyPoolKey=touchedPoolKey(targetAddr,e.observationPoolId??e.poolId);
+          this.#sqlPricePools.set(id,standbyPoolKey);
+          this.#ownedSqlEdgeMeta.set(e,Object.freeze({poolKey:standbyPoolKey,trialPolicies:undefined,allEachBlock:false,periodicPrivate:undefined}));
+          continue;
+        }
         const selectorMatch = /^execution:(0x[0-9a-f]{8}):/i.exec(e.adapterId);
         const selector = selectorMatch ? selectorMatch[1]!.toLowerCase() : e.adapterId;
         const famScope = familyScopesBySel.get(selector);
         const activity=input.sqlPoolActivity?.get(id);
-        const targetAddr=e.observationTarget??e.target;
         const primaryRow: PoolLegBinding = {legId:id,stateKey:e.stateResourceKey,poolAddress:targetAddr,
           poolId:e.observationPoolId??e.poolId??null,activity};
         poolLegs.push(primaryRow);

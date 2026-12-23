@@ -296,23 +296,24 @@ test('S01/S02 RSI parity: default backrun enables SERVO (--orderflow-sources ser
     return { res, cmds, payloads };
   };
 
-  // 1. Explicit --no-servo ignores SERVO_API_KEY in .env while keeping credential-free mev-share (S01/S02)
+  // 1. Explicit --no-servo ignores SERVO_API_KEY in .env while keeping required credential-free mev-share
   const optedOut = await runSingleRound(['--no-servo'], `SERVO_API_KEY=${DUMMY_SERVO}\n`);
   assert.equal(optedOut.res.completedAll, true);
   assert.equal(optedOut.payloads[0].SERVO_API_KEY, undefined);
-  assert(optedOut.cmds.some((c) => c.includes('--orderflow-sources mev-share')));
+  assert(optedOut.cmds.some((c) => c.includes('--no-servo')));
+  assert.equal(optedOut.cmds.some((c) => c.includes('--no-mev-share')), false);
 
   const optedOutAll = await runSingleRound(['--no-servo', '--no-mev-share'], `SERVO_API_KEY=${DUMMY_SERVO}\n`);
   assert.equal(optedOutAll.res.completedAll, true);
-  assert.equal(optedOutAll.cmds.some((c) => c.includes('--orderflow-sources')), false);
+  assert(optedOutAll.cmds.some((c) => c.includes('--no-servo --no-mev-share')));
 
-  // 2. Default backrun (and explicit --enable-servo) forwards --orderflow-sources mev-share,servo on BOTH --check and --broadcast, and sends SERVO_API_KEY via stdin only
+  // 2. Default backrun (and explicit --enable-servo) requires ALL 5 sources without needing --orderflow-sources, and sends SERVO_API_KEY via stdin only
   for (const flags of [[], ['--enable-servo']]) {
     const opt = await runSingleRound(flags, `SERVO_API_KEY=${DUMMY_SERVO}\n`);
     assert.equal(opt.res.completedAll, true);
     assert.equal(opt.payloads[0].SERVO_API_KEY, DUMMY_SERVO);
-    assert(opt.cmds.some((c) => c.includes('--check') && c.includes('--orderflow-sources mev-share,servo')));
-    assert(opt.cmds.some((c) => c.includes('--broadcast') && c.includes('--orderflow-sources mev-share,servo')));
+    assert(opt.cmds.some((c) => c.includes('--check') && !c.includes('--no-servo') && !c.includes('--no-mev-share')));
+    assert(opt.cmds.some((c) => c.includes('--broadcast') && !c.includes('--no-servo') && !c.includes('--no-mev-share')));
     assert.equal(opt.cmds.some((c) => c.includes(DUMMY_SERVO)), false);
   }
 
@@ -323,10 +324,10 @@ test('S01/S02 RSI parity: default backrun enables SERVO (--orderflow-sources ser
   );
 });
 
-test('P0-2/P0-3 RSI: --ssh-target / config.sshTarget spawns plain ssh without gcloud, rejects injection, and defaults mev-share on backrun-all/backrun-pamm', async () => {
-  assert.deepEqual(parseRsiArgs(['--strategy', 'backrun-all']).selectedOptionalSources, ['mev-share']);
-  assert.deepEqual(parseRsiArgs(['--strategy', 'backrun-pamm']).selectedOptionalSources, ['mev-share']);
-  assert.deepEqual(parseRsiArgs(['--strategy', 'backrun-all', '--no-mev-share']).selectedOptionalSources, []);
+test('P0-2/P0-3 RSI: --ssh-target / config.sshTarget spawns plain ssh without gcloud, rejects injection, and requires servo+mev-share on backrun-all/backrun-pamm', async () => {
+  assert.deepEqual(parseRsiArgs(['--strategy', 'backrun-all']).disabledOrderflowSources, []);
+  assert.deepEqual(parseRsiArgs(['--strategy', 'backrun-pamm']).disabledOrderflowSources, []);
+  assert.deepEqual(parseRsiArgs(['--strategy', 'backrun-all', '--no-mev-share']).disabledOrderflowSources, ['mev-share']);
   assert.equal(
     parseRsiArgs(['--strategy', 'backrun-all', '--ssh-target', 'ubuntu@ovh.example.com:2202']).sshTarget,
     'ubuntu@ovh.example.com:2202',

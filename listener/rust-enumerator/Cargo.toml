@@ -24,3 +24,8 @@ hex = "0.4"
 
 [build-dependencies]
 napi-build = "2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

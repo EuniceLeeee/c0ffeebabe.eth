@@ -7,14 +7,14 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use napi::bindgen_prelude::AsyncTask;
+use napi::bindgen_prelude::{AsyncTask, Buffer};
 use napi::{Env, Error, Result, Task};
 use napi_derive::napi;
 use revm::bytecode::Bytecode;
 use revm::context::result::{EVMError, ExecutionResult};
 use revm::context::{BlockEnv, TxEnv};
 use revm::context_interface::block::BlobExcessGasAndPrice;
-use revm::database::{CacheDB, Database, DatabaseRef};
+use revm::database::{Cache, CacheDB, Database, DatabaseRef};
 use revm::interpreter::interpreter_types::Jumps;
 use revm::interpreter::{Interpreter, InterpreterTypes};
 use revm::primitives::hardfork::SpecId;
@@ -23,6 +23,18 @@ use revm::state::AccountInfo;
 use revm::{Context, DatabaseCommit, ExecuteEvm, MainBuilder, MainContext};
 use revm_inspector::{InspectEvm, Inspector};
 use serde::{Deserialize, Serialize};
+
+use crate::wire_codec::{
+    self, WireAccountOverride, WireApplyBaseBlockResp, WireBaseAccount, WireBundleId, WireCall,
+    WireCallOutcome, WireEnvelopeOutcome, WireFrameDiff, WireMergeLearnedPatchResp, WireMissInfo,
+    WireR3aAmount, WireR3aCycleBody, WireR3aCycleOutcome, WireR3aExecFields, WireR3aTrialOutcome,
+    WireRunR2Resp, WireRunR3aResp, WireSharedOverrides, WireTargetEnv, MISS_KIND_ACCOUNT,
+    MISS_KIND_BLOCK_HASH, MISS_KIND_CODE, MISS_KIND_STORAGE, R2_FLAG_HAS_SESSION,
+    R2_FLAG_RESET_SESSION, R2_FLAG_SKIP_WITNESS, R2_RESP_FLAG_NEED_FULL_FRAME,
+    R2_RESP_FLAG_STALE_PARENT, R3A_FLAG_HAS_SESSION, R3A_FLAG_RESET_SESSION,
+    R3A_RESP_FLAG_NEED_FULL_FRAME, R3A_RESP_FLAG_OK, R3A_RESP_FLAG_STALE_PARENT, SPEC_TAG_OSAKA,
+    SPEC_TAG_PRAGUE,
+};
 
 /// Default in-process compute threads when caller omits `max_threads`: leaves 1 core free on a 4-vCPU VM.
 pub const DEFAULT_INPROC_COMPUTE_THREADS: usize = 3;
@@ -233,6 +245,10 @@ impl ComputePool {
 
     /// Execute `count` indexed tasks across at most `min(count, max_workers, self.max_threads)`
     /// dedicated compute pool threads using dynamic work-stealing.
+    ///
+    /// Fast path: when `workers == 1`, executes inline on the calling thread with zero condvar
+    /// wakeup overhead. For `workers > 1`, each worker batches its results locally and acquires
+    /// the output mutex once on exit (eliminating `2 * count` per-task mutex locks).
     fn execute_parallel<T, F>(&self, count: usize, max_workers: usize, f: Arc<F>) -> Vec<T>
     where
         T: Send + 'static,
@@ -242,11 +258,15 @@ impl ComputePool {
             return Vec::new();
         }
         let workers = count.min(max_workers.max(1)).min(self.max_threads).max(1);
-        let slots: Arc<Vec<Mutex<Option<T>>>> = Arc::new(
-            (0..count)
-                .map(|_| Mutex::new(None))
-                .collect(),
-        );
+        if workers == 1 {
+            let mut out = Vec::with_capacity(count);
+            for idx in 0..count {
+                out.push(f(idx));
+            }
+            return out;
+        }
+        let collected: Arc<Mutex<Vec<(usize, T)>>> =
+            Arc::new(Mutex::new(Vec::with_capacity(count)));
         let next_idx = Arc::new(AtomicUsize::new(0));
         let latch = Arc::new((Mutex::new(workers), Condvar::new()));
 
@@ -262,31 +282,32 @@ impl ComputePool {
             }
         }
 
+        let per_worker_hint = (count / workers).saturating_add(2);
         {
             let (lock, cv) = &*self.shared;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             for _ in 0..workers {
                 let f = Arc::clone(&f);
-                let slots = Arc::clone(&slots);
+                let collected = Arc::clone(&collected);
                 let next_idx = Arc::clone(&next_idx);
                 let latch = Arc::clone(&latch);
                 guard.jobs.push_back(Box::new(move || {
                     let _guard = LatchGuard(latch);
+                    let mut local = Vec::with_capacity(per_worker_hint);
                     loop {
                         let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                         if idx >= count {
                             break;
                         }
-                        let val = f(idx);
-                        *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(val);
+                        local.push((idx, f(idx)));
+                    }
+                    if !local.is_empty() {
+                        let mut out_guard = collected.lock().unwrap_or_else(|e| e.into_inner());
+                        out_guard.extend(local);
                     }
                 }));
             }
-            if workers == 1 {
-                cv.notify_one();
-            } else {
-                cv.notify_all();
-            }
+            cv.notify_all();
         }
 
         {
@@ -297,17 +318,96 @@ impl ComputePool {
             }
         }
 
-        let mut out = Vec::with_capacity(count);
-        for slot in slots.iter() {
-            let item = slot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-                .expect("inproc-revm compute task missing output slot");
-            out.push(item);
+        let mut slots: Vec<Option<T>> = (0..count).map(|_| None).collect();
+        {
+            let mut guard = collected.lock().unwrap_or_else(|e| e.into_inner());
+            for (idx, val) in guard.drain(..) {
+                slots[idx] = Some(val);
+            }
         }
-        out
+        slots
+            .into_iter()
+            .map(|item| item.expect("inproc-revm compute task missing output slot"))
+            .collect()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Thread-Local Worker REVM Arena (Zero-Realloc CacheDB + RecordedReads + Scratch)
+// ---------------------------------------------------------------------------
+
+struct WorkerRevmArena {
+    cache: Option<Cache>,
+    recorded: Option<RecordedReads>,
+    scratch_bytes: Vec<u8>,
+}
+
+impl WorkerRevmArena {
+    fn new() -> Self {
+        Self {
+            cache: None,
+            recorded: None,
+            scratch_bytes: Vec::with_capacity(1024),
+        }
+    }
+
+    #[inline]
+    fn take_cache(&mut self) -> Cache {
+        self.cache.take().unwrap_or_default()
+    }
+
+    #[inline]
+    fn put_cache(&mut self, mut cache: Cache) {
+        cache.accounts.clear();
+        cache.contracts.clear();
+        cache.contracts.insert(KECCAK_EMPTY, Bytecode::default());
+        cache.contracts.insert(B256::ZERO, Bytecode::default());
+        cache.logs.clear();
+        cache.block_hashes.clear();
+        // Bound retained hash table capacity to avoid unbounded memory growth on outlier txs.
+        if cache.accounts.capacity() <= 4096 && cache.contracts.capacity() <= 1024 {
+            self.cache = Some(cache);
+        }
+    }
+
+    #[inline]
+    fn take_recorded(&mut self) -> RecordedReads {
+        let mut rec = self.recorded.take().unwrap_or_default();
+        rec.clear();
+        rec
+    }
+
+    #[inline]
+    fn put_recorded(&mut self, mut rec: RecordedReads) {
+        rec.clear();
+        if rec.sloads.capacity() <= 4096 && rec.accounts.capacity() <= 1024 {
+            self.recorded = Some(rec);
+        }
+    }
+}
+
+thread_local! {
+    static WORKER_REVM_ARENA: RefCell<WorkerRevmArena> = RefCell::new(WorkerRevmArena::new());
+}
+
+#[inline]
+fn arena_take_cache() -> Cache {
+    WORKER_REVM_ARENA.with(|a| a.borrow_mut().take_cache())
+}
+
+#[inline]
+fn arena_put_cache(cache: Cache) {
+    WORKER_REVM_ARENA.with(|a| a.borrow_mut().put_cache(cache));
+}
+
+#[inline]
+fn arena_take_recorded() -> RecordedReads {
+    WORKER_REVM_ARENA.with(|a| a.borrow_mut().take_recorded())
+}
+
+#[inline]
+fn arena_put_recorded(rec: RecordedReads) {
+    WORKER_REVM_ARENA.with(|a| a.borrow_mut().put_recorded(rec));
 }
 
 impl Drop for ComputePool {
@@ -409,26 +509,33 @@ enum StreamDbError {
 }
 
 impl StreamDbError {
-    fn kind(&self) -> &'static str {
+    #[inline]
+    fn to_wire_miss(&self) -> WireMissInfo {
         match self {
-            Self::AccountMiss(_) => "account",
-            Self::CodeMiss(_) => "code",
-            Self::StorageMiss(_, _) => "storage",
-            Self::BlockHashMiss(_) => "block_hash",
-        }
-    }
-
-    fn address(&self) -> Option<String> {
-        match self {
-            Self::AccountMiss(a) | Self::StorageMiss(a, _) => Some(format!("{a:#x}")),
-            _ => None,
-        }
-    }
-
-    fn slot(&self) -> Option<String> {
-        match self {
-            Self::StorageMiss(_, s) => Some(format!("{s:#066x}")),
-            _ => None,
+            Self::AccountMiss(a) => WireMissInfo {
+                kind: MISS_KIND_ACCOUNT,
+                message: self.to_string(),
+                address: Some(*a),
+                slot: None,
+            },
+            Self::CodeMiss(_) => WireMissInfo {
+                kind: MISS_KIND_CODE,
+                message: self.to_string(),
+                address: None,
+                slot: None,
+            },
+            Self::StorageMiss(a, s) => WireMissInfo {
+                kind: MISS_KIND_STORAGE,
+                message: self.to_string(),
+                address: Some(*a),
+                slot: Some(*s),
+            },
+            Self::BlockHashMiss(_) => WireMissInfo {
+                kind: MISS_KIND_BLOCK_HASH,
+                message: self.to_string(),
+                address: None,
+                slot: None,
+            },
         }
     }
 }
@@ -638,6 +745,16 @@ struct RecordedReads {
     exec_touched_beneficiary: bool,
 }
 
+impl RecordedReads {
+    #[inline]
+    fn clear(&mut self) {
+        self.sloads.clear();
+        self.accounts.clear();
+        self.block_hashes.clear();
+        self.exec_touched_beneficiary = false;
+    }
+}
+
 struct TrackingStreamDb<'a> {
     overlay: &'a OverlayStreamDb,
     beneficiary: Address,
@@ -646,12 +763,17 @@ struct TrackingStreamDb<'a> {
 }
 
 impl<'a> TrackingStreamDb<'a> {
-    fn new(overlay: &'a OverlayStreamDb, beneficiary: Address, in_evm_exec: Rc<Cell<bool>>) -> Self {
+    fn new_with_recorded(
+        overlay: &'a OverlayStreamDb,
+        beneficiary: Address,
+        in_evm_exec: Rc<Cell<bool>>,
+        recorded: RecordedReads,
+    ) -> Self {
         Self {
             overlay,
             beneficiary,
             in_evm_exec,
-            recorded: RefCell::new(RecordedReads::default()),
+            recorded: RefCell::new(recorded),
         }
     }
 }
@@ -780,12 +902,13 @@ struct RecordedEnvValues {
 
 #[derive(Debug, Clone)]
 struct ProbeWitnessEntry {
+    entry_id: u64,
     sloads: Vec<(Address, U256, U256)>,
     accounts: Vec<(Address, Option<(U256, u64, B256)>)>,
     block_hashes: Vec<(u64, B256)>,
     env_mask: u8,
     env_values: RecordedEnvValues,
-    outcome: StreamEnvelopeOutcome,
+    outcome: WireEnvelopeOutcome,
 }
 
 enum WitnessCheckResult {
@@ -795,7 +918,10 @@ enum WitnessCheckResult {
 }
 
 impl ProbeWitnessEntry {
-    fn verify(
+    /// Fast environment & beneficiary check used by BOTH full `verify` and O(1) slot-incremental
+    /// clean-set hits (zero `sloads` / `accounts` hash lookups when no witness slot changed).
+    #[inline]
+    fn verify_env_only(
         &self,
         overlay: &OverlayStreamDb,
         block_env: &BlockEnv,
@@ -875,6 +1001,20 @@ impl ProbeWitnessEntry {
         {
             return WitnessCheckResult::EnvMismatch;
         }
+        WitnessCheckResult::Hit
+    }
+
+    fn verify(
+        &self,
+        overlay: &OverlayStreamDb,
+        block_env: &BlockEnv,
+        profile: MainnetProfile,
+        calls: &[ParsedCall],
+    ) -> WitnessCheckResult {
+        match self.verify_env_only(overlay, block_env, profile, calls) {
+            WitnessCheckResult::Hit => {}
+            other => return other,
+        }
         // Verify EVERY recorded SLOAD (including 0-valued slots).
         for &(addr, slot, expected_val) in &self.sloads {
             match overlay.storage_ref(addr, slot) {
@@ -908,16 +1048,77 @@ impl ProbeWitnessEntry {
 /// `COINBASE`-gated exclusive PropAMM witnesses coexist without ping-pong eviction.
 const MAX_WITNESS_VARIANTS_PER_KEY: usize = 2;
 
+#[derive(Debug, Clone, Copy)]
+struct SessionCleanTag {
+    entry_id: u64,
+    local_overrides_hash: B256,
+}
+
+#[derive(Debug, Default)]
+struct SessionCleanState {
+    parent_hash: B256,
+    base_version: u64,
+    epoch: u64,
+    clean_keys: HashMap<WitnessKey, SessionCleanTag>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SessionLookupCtx {
+    session_id: u32,
+    parent_hash: B256,
+    base_version: u64,
+    epoch: u64,
+    local_overrides_hash: B256,
+}
+
+enum WitnessReadLookup {
+    CleanHit {
+        outcome: WireEnvelopeOutcome,
+        entry_id: u64,
+    },
+    VerifiedHit {
+        outcome: WireEnvelopeOutcome,
+        entry_id: u64,
+    },
+    Miss {
+        saw_env_mismatch: bool,
+    },
+}
+
+enum WitnessBatchUpdate {
+    Hit {
+        key: WitnessKey,
+        entry_id: u64,
+        local_overrides_hash: B256,
+        was_clean_hit: bool,
+    },
+    Miss {
+        key: WitnessKey,
+        saw_env_mismatch: bool,
+        local_overrides_hash: B256,
+        new_entry: Option<ProbeWitnessEntry>,
+    },
+}
+
 struct ProbeWitnessLru {
     max_entries: usize,
     seq: u64,
+    next_entry_id: u64,
     parent_hash: Option<B256>,
     map: HashMap<WitnessKey, (u64, Vec<ProbeWitnessEntry>)>,
     order: BTreeMap<u64, WitnessKey>,
+    /// Inverted slot dependency index: `(contract, slot) -> dependent WitnessKeys`.
+    slot_dependents: HashMap<(Address, U256), Vec<WitnessKey>>,
+    /// Inverted account dependency index: `address -> dependent WitnessKeys`.
+    account_dependents: HashMap<Address, Vec<WitnessKey>>,
+    /// Per-stream-session slot-incremental clean set (invalidated ONLY for dirty witness slots).
+    session_clean: HashMap<u32, SessionCleanState>,
     witness_hits: u64,
     witness_misses: u64,
     witness_evictions: u64,
     env_mismatches: u64,
+    slot_incremental_hits: u64,
+    slot_invalidations: u64,
 }
 
 impl ProbeWitnessLru {
@@ -925,20 +1126,39 @@ impl ProbeWitnessLru {
         Self {
             max_entries: max_entries.min(HARD_MAX_WITNESS_ENTRIES),
             seq: 0,
+            next_entry_id: 1,
             parent_hash: None,
             map: HashMap::new(),
             order: BTreeMap::new(),
+            slot_dependents: HashMap::new(),
+            account_dependents: HashMap::new(),
+            session_clean: HashMap::new(),
             witness_hits: 0,
             witness_misses: 0,
             witness_evictions: 0,
             env_mismatches: 0,
+            slot_incremental_hits: 0,
+            slot_invalidations: 0,
         }
+    }
+
+    fn alloc_entry_id(&mut self) -> u64 {
+        let id = self.next_entry_id.max(1);
+        self.next_entry_id = id.wrapping_add(1).max(1);
+        id
     }
 
     fn clear_for_block(&mut self, parent_hash: B256) {
         self.parent_hash = Some(parent_hash);
         self.map.clear();
         self.order.clear();
+        self.slot_dependents.clear();
+        self.account_dependents.clear();
+        self.session_clean.clear();
+    }
+
+    fn reset_session(&mut self, session_id: u32) {
+        self.session_clean.remove(&session_id);
     }
 
     fn next_seq(&mut self) -> u64 {
@@ -946,103 +1166,307 @@ impl ProbeWitnessLru {
         self.seq
     }
 
-    fn lookup_verified(
+    fn index_entry_dependencies(&mut self, key: &WitnessKey, entry: &ProbeWitnessEntry) {
+        for &(addr, slot, _) in &entry.sloads {
+            let list = self.slot_dependents.entry((addr, slot)).or_default();
+            if !list.contains(key) {
+                list.push(key.clone());
+            }
+        }
+        for &(addr, _) in &entry.accounts {
+            let list = self.account_dependents.entry(addr).or_default();
+            if !list.contains(key) {
+                list.push(key.clone());
+            }
+        }
+    }
+
+    fn remove_key_dependencies(&mut self, key: &WitnessKey, variants: &[ProbeWitnessEntry]) {
+        for entry in variants {
+            for &(addr, slot, _) in &entry.sloads {
+                if let Some(list) = self.slot_dependents.get_mut(&(addr, slot)) {
+                    list.retain(|k| k != key);
+                    if list.is_empty() {
+                        self.slot_dependents.remove(&(addr, slot));
+                    }
+                }
+            }
+            for &(addr, _) in &entry.accounts {
+                if let Some(list) = self.account_dependents.get_mut(&addr) {
+                    list.retain(|k| k != key);
+                    if list.is_empty() {
+                        self.account_dependents.remove(&addr);
+                    }
+                }
+            }
+        }
+        for sc in self.session_clean.values_mut() {
+            sc.clean_keys.remove(key);
+        }
+    }
+
+    /// Apply slot-level & account-level dirty delta to a stream session's clean set.
+    /// Untouched edges stay in `clean_keys` and hit in O(1) without touching REVM or storage maps!
+    fn advance_session_delta(
         &mut self,
+        session_id: u32,
+        parent_hash: B256,
+        base_version: u64,
+        new_epoch: u64,
+        is_incremental: bool,
+        dirty_slots: &[(Address, U256)],
+        dirty_accounts: &[Address],
+    ) {
+        let sc = self.session_clean.entry(session_id).or_default();
+        if is_incremental
+            && sc.parent_hash == parent_hash
+            && sc.base_version == base_version
+            && sc.epoch.saturating_add(1) == new_epoch
+        {
+            for &(addr, slot) in dirty_slots {
+                if let Some(keys) = self.slot_dependents.get(&(addr, slot)) {
+                    for k in keys {
+                        if sc.clean_keys.remove(k).is_some() {
+                            self.slot_invalidations += 1;
+                        }
+                    }
+                }
+            }
+            for &addr in dirty_accounts {
+                if let Some(keys) = self.account_dependents.get(&addr) {
+                    for k in keys {
+                        if sc.clean_keys.remove(k).is_some() {
+                            self.slot_invalidations += 1;
+                        }
+                    }
+                }
+            }
+            sc.epoch = new_epoch;
+        } else {
+            sc.parent_hash = parent_hash;
+            sc.base_version = base_version;
+            sc.epoch = new_epoch;
+            sc.clean_keys.clear();
+        }
+    }
+
+    /// Lock-free parallel read lookup under shared `RwLock::read()`.
+    fn lookup_read_only(
+        &self,
         key: &WitnessKey,
+        session_ctx: Option<SessionLookupCtx>,
         overlay: &OverlayStreamDb,
         block_env: &BlockEnv,
         profile: MainnetProfile,
         calls: &[ParsedCall],
-    ) -> Option<StreamEnvelopeOutcome> {
+    ) -> WitnessReadLookup {
         if self.max_entries == 0 {
-            self.witness_misses += 1;
-            return None;
+            return WitnessReadLookup::Miss {
+                saw_env_mismatch: false,
+            };
         }
-        let mut saw_env_mismatch = false;
-        let matched = match self.map.get(key) {
-            None => {
-                self.witness_misses += 1;
-                return None;
-            }
-            Some((_, variants)) => {
-                let mut hit: Option<StreamEnvelopeOutcome> = None;
-                for entry in variants {
-                    match entry.verify(overlay, block_env, profile, calls) {
-                        WitnessCheckResult::Hit => {
-                            hit = Some(entry.outcome.clone());
-                            break;
+        let Some((_, variants)) = self.map.get(key) else {
+            return WitnessReadLookup::Miss {
+                saw_env_mismatch: false,
+            };
+        };
+
+        // Tier 1: O(1) slot-incremental clean-set hit (zero SLOAD/account verification loops!).
+        // Matched by monotonic `entry_id` (NEVER positional Vec index) so variant prepends or
+        // concurrent cross-stream replacements can never alias a clean tag onto another variant.
+        if let Some(ctx) = session_ctx {
+            if let Some(sc) = self.session_clean.get(&ctx.session_id) {
+                if sc.parent_hash == ctx.parent_hash
+                    && sc.base_version == ctx.base_version
+                    && sc.epoch == ctx.epoch
+                {
+                    if let Some(tag) = sc.clean_keys.get(key) {
+                        if tag.local_overrides_hash == ctx.local_overrides_hash {
+                            if let Some(entry) = variants.iter().find(|e| e.entry_id == tag.entry_id) {
+                                if matches!(
+                                    entry.verify_env_only(overlay, block_env, profile, calls),
+                                    WitnessCheckResult::Hit
+                                ) {
+                                    return WitnessReadLookup::CleanHit {
+                                        outcome: entry.outcome.clone(),
+                                        entry_id: tag.entry_id,
+                                    };
+                                }
+                            }
                         }
-                        WitnessCheckResult::EnvMismatch => {
-                            saw_env_mismatch = true;
-                        }
-                        WitnessCheckResult::StateMismatch => {}
                     }
                 }
-                hit
             }
-        };
-        if let Some(outcome) = matched {
-            let new_seq = self.next_seq();
-            if let Some((old_seq, _)) = self.map.get_mut(key) {
-                self.order.remove(old_seq);
-                *old_seq = new_seq;
-                self.order.insert(new_seq, key.clone());
-                self.witness_hits += 1;
-                return Some(outcome);
+        }
+
+        // Tier 2: Full witness verification (handles first frame, cross-stream hits, or reverted slots).
+        let mut saw_env_mismatch = false;
+        for entry in variants.iter() {
+            match entry.verify(overlay, block_env, profile, calls) {
+                WitnessCheckResult::Hit => {
+                    return WitnessReadLookup::VerifiedHit {
+                        outcome: entry.outcome.clone(),
+                        entry_id: entry.entry_id,
+                    };
+                }
+                WitnessCheckResult::EnvMismatch => {
+                    saw_env_mismatch = true;
+                }
+                WitnessCheckResult::StateMismatch => {}
             }
-            self.witness_misses += 1;
-            return None;
         }
-        if saw_env_mismatch {
-            self.env_mismatches += 1;
-        }
-        self.witness_misses += 1;
-        None
+        WitnessReadLookup::Miss { saw_env_mismatch }
     }
 
-    fn insert(&mut self, key: WitnessKey, entry: ProbeWitnessEntry) {
+    fn insert(&mut self, key: WitnessKey, mut entry: ProbeWitnessEntry) -> Option<u64> {
         if self.max_entries == 0 {
-            return;
+            return None;
         }
         // Only retain entries belonging to the currently active parentHash.
         if self.parent_hash != Some(key.parent_hash) {
-            return;
+            return None;
         }
+        let entry_id = self.alloc_entry_id();
+        entry.entry_id = entry_id;
         let new_seq = self.next_seq();
-        if let Some((old_seq, variants)) = self.map.get_mut(&key) {
-            self.order.remove(old_seq);
-            *old_seq = new_seq;
-            let is_pure = (entry.env_mask & ENV_BIT_COINBASE) == 0
-                && variants.iter().all(|v| (v.env_mask & ENV_BIT_COINBASE) == 0);
-            if is_pure {
-                variants.clear();
-                variants.push(entry);
-            } else if let Some(pos) = variants
-                .iter()
-                .position(|v| v.env_values.beneficiary == entry.env_values.beneficiary)
-            {
-                variants.remove(pos);
-                variants.insert(0, entry);
-            } else {
-                if variants.len() >= MAX_WITNESS_VARIANTS_PER_KEY {
-                    variants.pop();
+        if self.map.contains_key(&key) {
+            let old_variants = {
+                let (old_seq, variants) = self.map.get_mut(&key).unwrap();
+                self.order.remove(old_seq);
+                *old_seq = new_seq;
+                let removed: Vec<ProbeWitnessEntry>;
+                let is_pure = (entry.env_mask & ENV_BIT_COINBASE) == 0
+                    && variants.iter().all(|v| (v.env_mask & ENV_BIT_COINBASE) == 0);
+                if is_pure {
+                    removed = std::mem::take(variants);
+                    variants.push(entry.clone());
+                } else if let Some(pos) = variants
+                    .iter()
+                    .position(|v| v.env_values.beneficiary == entry.env_values.beneficiary)
+                {
+                    removed = vec![variants.remove(pos)];
+                    variants.insert(0, entry.clone());
+                } else {
+                    removed = if variants.len() >= MAX_WITNESS_VARIANTS_PER_KEY {
+                        variants.pop().into_iter().collect()
+                    } else {
+                        Vec::new()
+                    };
+                    variants.insert(0, entry.clone());
                 }
-                variants.insert(0, entry);
+                removed
+            };
+            if !old_variants.is_empty() {
+                self.remove_key_dependencies(&key, &old_variants);
+                // Re-index any surviving variants on the same key.
+                if let Some((_, variants)) = self.map.get(&key).cloned() {
+                    for v in &variants {
+                        self.index_entry_dependencies(&key, v);
+                    }
+                }
+            } else {
+                self.index_entry_dependencies(&key, &entry);
+                // Invalidate all sessions' clean tags for `&key` whenever `variants` mutates/reorders.
+                for sc in self.session_clean.values_mut() {
+                    sc.clean_keys.remove(&key);
+                }
             }
             self.order.insert(new_seq, key);
-            return;
+            return Some(entry_id);
         }
         while self.map.len() >= self.max_entries {
             if let Some((_, oldest_key)) = self.order.pop_first() {
-                if self.map.remove(&oldest_key).is_some() {
+                if let Some((_, evicted_variants)) = self.map.remove(&oldest_key) {
+                    self.remove_key_dependencies(&oldest_key, &evicted_variants);
                     self.witness_evictions += 1;
                 }
             } else {
                 break;
             }
         }
+        self.index_entry_dependencies(&key, &entry);
         self.order.insert(new_seq, key.clone());
         self.map.insert(key, (new_seq, vec![entry]));
+        Some(entry_id)
+    }
+
+    fn commit_batch(
+        &mut self,
+        session_meta: Option<(u32, B256, u64, u64)>,
+        updates: Vec<WitnessBatchUpdate>,
+    ) {
+        for upd in updates {
+            match upd {
+                WitnessBatchUpdate::Hit {
+                    key,
+                    entry_id,
+                    local_overrides_hash,
+                    was_clean_hit,
+                } => {
+                    self.witness_hits += 1;
+                    if was_clean_hit {
+                        self.slot_incremental_hits += 1;
+                    }
+                    let new_seq = self.next_seq();
+                    let mut entry_still_present = false;
+                    if let Some((old_seq, variants)) = self.map.get_mut(&key) {
+                        entry_still_present = variants.iter().any(|e| e.entry_id == entry_id);
+                        self.order.remove(old_seq);
+                        *old_seq = new_seq;
+                        self.order.insert(new_seq, key.clone());
+                    }
+                    if entry_still_present {
+                        if let Some((sid, p_hash, base_ver, epoch)) = session_meta {
+                            if let Some(sc) = self.session_clean.get_mut(&sid) {
+                                if sc.parent_hash == p_hash
+                                    && sc.base_version == base_ver
+                                    && sc.epoch == epoch
+                                {
+                                    sc.clean_keys.insert(
+                                        key,
+                                        SessionCleanTag {
+                                            entry_id,
+                                            local_overrides_hash,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                WitnessBatchUpdate::Miss {
+                    key,
+                    saw_env_mismatch,
+                    local_overrides_hash,
+                    new_entry,
+                } => {
+                    self.witness_misses += 1;
+                    if saw_env_mismatch {
+                        self.env_mismatches += 1;
+                    }
+                    if let Some(entry) = new_entry {
+                        if let Some(entry_id) = self.insert(key.clone(), entry) {
+                            if let Some((sid, p_hash, base_ver, epoch)) = session_meta {
+                                if let Some(sc) = self.session_clean.get_mut(&sid) {
+                                    if sc.parent_hash == p_hash
+                                        && sc.base_version == base_ver
+                                        && sc.epoch == epoch
+                                    {
+                                        sc.clean_keys.insert(
+                                            key,
+                                            SessionCleanTag {
+                                                entry_id,
+                                                local_overrides_hash,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn stats_snapshot(&self) -> WitnessStatsResponse {
@@ -1052,6 +1476,8 @@ impl ProbeWitnessLru {
             witness_entries: self.map.len() as u64,
             witness_evictions: self.witness_evictions,
             env_mismatches: self.env_mismatches,
+            slot_incremental_hits: self.slot_incremental_hits,
+            slot_invalidations: self.slot_invalidations,
             parent_hash: self.parent_hash.map(|h| format!("{h:#x}")),
         }
     }
@@ -1065,7 +1491,66 @@ struct WitnessStatsResponse {
     witness_entries: u64,
     witness_evictions: u64,
     env_mismatches: u64,
+    slot_incremental_hits: u64,
+    slot_invalidations: u64,
     parent_hash: Option<String>,
+}
+
+#[inline]
+fn spec_to_tag(spec: SpecId) -> u8 {
+    match spec {
+        SpecId::PRAGUE => SPEC_TAG_PRAGUE,
+        SpecId::OSAKA => SPEC_TAG_OSAKA,
+        _ => SPEC_TAG_OSAKA,
+    }
+}
+
+#[inline]
+fn miss_kind_str(tag: u8) -> &'static str {
+    match tag {
+        MISS_KIND_ACCOUNT => "account",
+        MISS_KIND_CODE => "code",
+        MISS_KIND_STORAGE => "storage",
+        MISS_KIND_BLOCK_HASH => "block_hash",
+        _ => "unknown",
+    }
+}
+
+fn wire_call_to_stream(c: &WireCallOutcome) -> StreamCallOutcome {
+    StreamCallOutcome {
+        status: if c.status_ok {
+            "0x1".to_string()
+        } else {
+            "0x0".to_string()
+        },
+        gas_used: format!("{:#x}", c.gas_used),
+        pre_refund_inner_gas_used: c.pre_refund_inner_gas_used.map(|g| format!("{g:#x}")),
+        return_data: format!("0x{}", hex::encode(c.return_data.as_ref())),
+        error: c.error.clone(),
+    }
+}
+
+fn wire_envelope_to_stream(o: &WireEnvelopeOutcome, fallback_id: &str) -> StreamEnvelopeOutcome {
+    let (cache_miss, miss_kind, miss_address, miss_slot) = match &o.miss {
+        Some(m) => (
+            Some(m.message.clone()),
+            Some(miss_kind_str(m.kind).to_string()),
+            m.address.map(|a| format!("{a:#x}")),
+            m.slot.map(|s| format!("{s:#066x}")),
+        ),
+        None => (None, None, None, None),
+    };
+    StreamEnvelopeOutcome {
+        id: o.id.clone().unwrap_or_else(|| fallback_id.to_string()),
+        ok: o.ok,
+        timed_out: if o.timed_out { Some(true) } else { None },
+        cache_miss,
+        miss_kind,
+        miss_address,
+        miss_slot,
+        evm_error: o.evm_error.clone(),
+        calls: o.calls.iter().map(wire_call_to_stream).collect(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1236,6 +1721,7 @@ struct ParsedCall {
 struct ParsedEnvelope {
     id: String,
     probe_calls_hash: B256,
+    local_overrides_hash: B256,
     overrides: Vec<ParsedOverride>,
     calls: Vec<ParsedCall>,
 }
@@ -1784,9 +2270,11 @@ fn parse_envelopes(
         } else {
             compute_probe_calls_hash(chain_id, &calls)
         };
+        let local_overrides_hash = compute_overrides_hash(&local_overrides);
         parsed.push(ParsedEnvelope {
             id: env.id.clone().unwrap_or_else(|| format!("env-{idx}")),
             probe_calls_hash,
+            local_overrides_hash,
             overrides: local_overrides,
             calls,
         });
@@ -1795,6 +2283,227 @@ fn parse_envelopes(
     let mut missing: Vec<String> = missing_bundles.into_iter().collect();
     missing.sort();
     Ok((shared_parsed, parsed, missing))
+}
+
+/// Lightweight borrow wrapper so `CacheDB` can reference a shared `OverlayStreamDb` with zero cloning.
+struct OverlayRef<'a>(&'a OverlayStreamDb);
+
+impl<'a> DatabaseRef for OverlayRef<'a> {
+    type Error = StreamDbError;
+
+    #[inline]
+    fn basic_ref(&self, address: Address) -> std::result::Result<Option<AccountInfo>, Self::Error> {
+        self.0.basic_ref(address)
+    }
+
+    #[inline]
+    fn code_by_hash_ref(&self, code_hash: B256) -> std::result::Result<Bytecode, Self::Error> {
+        self.0.code_by_hash_ref(code_hash)
+    }
+
+    #[inline]
+    fn storage_ref(&self, address: Address, index: U256) -> std::result::Result<U256, Self::Error> {
+        self.0.storage_ref(address, index)
+    }
+
+    #[inline]
+    fn block_hash_ref(&self, number: u64) -> std::result::Result<B256, Self::Error> {
+        self.0.block_hash_ref(number)
+    }
+}
+
+/// Fast deterministic fingerprint over an envelope's local overrides (usually empty or 1 static recorder).
+fn compute_overrides_hash(overrides: &[ParsedOverride]) -> B256 {
+    if overrides.is_empty() {
+        return B256::ZERO;
+    }
+    WORKER_REVM_ARENA.with(|arena| {
+        let mut guard = arena.borrow_mut();
+        let buf = &mut guard.scratch_bytes;
+        buf.clear();
+        buf.extend_from_slice(&(overrides.len() as u32).to_le_bytes());
+        for ov in overrides {
+            buf.extend_from_slice(ov.address.as_slice());
+            match ov.balance {
+                Some(b) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&b.to_be_bytes::<32>());
+                }
+                None => buf.push(0),
+            }
+            match ov.nonce {
+                Some(n) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&n.to_le_bytes());
+                }
+                None => buf.push(0),
+            }
+            match &ov.code {
+                Some((h, _)) => {
+                    buf.push(1);
+                    buf.extend_from_slice(h.as_slice());
+                }
+                None => buf.push(0),
+            }
+            buf.extend_from_slice(&(ov.state_diff.len() as u32).to_le_bytes());
+            for &(slot, val) in &ov.state_diff {
+                buf.extend_from_slice(&slot.to_be_bytes::<32>());
+                buf.extend_from_slice(&val.to_be_bytes::<32>());
+            }
+        }
+        keccak256(&buf[..])
+    })
+}
+
+fn build_wire_block_env(env: &WireTargetEnv) -> Result<(BlockEnv, MainnetProfile)> {
+    let profile = mainnet_profile(env.timestamp)?;
+    let mut block = BlockEnv::default();
+    block.number = U256::from(env.number);
+    block.timestamp = U256::from(env.timestamp);
+    block.gas_limit = env.gas_limit;
+    block.basefee = env.base_fee_per_gas;
+    block.beneficiary = env.fee_recipient;
+    block.prevrandao = Some(env.prevrandao.unwrap_or(B256::ZERO));
+    block.blob_excess_gas_and_price = Some(BlobExcessGasAndPrice {
+        excess_blob_gas: env.excess_blob_gas,
+        blob_gasprice: pinned_blob_price(env.excess_blob_gas, profile.blob_fraction)?,
+    });
+    Ok((block, profile))
+}
+
+fn parse_wire_overrides(
+    raw_overrides: &[WireAccountOverride],
+    code_bundles: &HashMap<String, (B256, Bytecode)>,
+    missing_bundles: &mut HashSet<String>,
+) -> Result<Vec<ParsedOverride>> {
+    let mut overrides = Vec::with_capacity(raw_overrides.len());
+    for ov in raw_overrides {
+        let code = match (&ov.inline_code, &ov.code_bundle_id) {
+            (Some(_), Some(_)) => {
+                return Err(err_msg(format!(
+                    "override for {:#x} sets both code and codeBundleId",
+                    ov.address
+                )));
+            }
+            (Some(bytes), None) => {
+                let hash = keccak256(bytes);
+                Some((hash, build_bytecode(bytes.clone())?))
+            }
+            (None, Some(bid)) => {
+                let norm_id = bid.normalized_string();
+                match code_bundles.get(&norm_id) {
+                    Some((hash, bc)) => Some((*hash, bc.clone())),
+                    None => {
+                        missing_bundles.insert(norm_id);
+                        None
+                    }
+                }
+            }
+            (None, None) => None,
+        };
+        overrides.push(ParsedOverride {
+            address: ov.address,
+            balance: ov.balance,
+            nonce: ov.nonce,
+            code,
+            state_diff: ov.state_diff.clone(),
+        });
+    }
+    Ok(overrides)
+}
+
+fn validate_wire_base_entries(
+    persistent_codes: &BoundedPersistentCodes,
+    clear_persistent_first: bool,
+    accounts: &[WireBaseAccount],
+    storage: &[(Address, U256, U256)],
+    block_hashes: &[(u64, B256)],
+) -> Result<ValidatedBaseChangeset> {
+    let mut staged_accounts = Vec::with_capacity(accounts.len());
+    let mut staged_codes = Vec::new();
+    let mut local_code_overlay: HashMap<Address, Option<Bytecode>> = HashMap::new();
+
+    for acc in accounts {
+        let addr = acc.address;
+        if acc.exists == Some(false) {
+            local_code_overlay.insert(addr, None);
+            staged_accounts.push((addr, None, CodeCacheAction::Remove));
+            continue;
+        }
+        let balance = acc.balance.unwrap_or(U256::ZERO);
+        let nonce = acc.nonce.unwrap_or(0);
+        let (code, cache_action) = match &acc.code {
+            Some(bytes) => {
+                if bytes.is_empty() {
+                    local_code_overlay.insert(addr, None);
+                    (None, CodeCacheAction::Remove)
+                } else {
+                    let bc = build_bytecode(bytes.clone())?;
+                    let raw = bc.original_byte_slice();
+                    if is_cacheable_contract_code(raw) {
+                        local_code_overlay.insert(addr, Some(bc.clone()));
+                        (Some(bc.clone()), CodeCacheAction::Insert(bc))
+                    } else {
+                        local_code_overlay.insert(addr, None);
+                        (Some(bc), CodeCacheAction::Remove)
+                    }
+                }
+            }
+            None if acc.reuse_cached_code => {
+                let cached = match local_code_overlay.get(&addr) {
+                    Some(Some(bc)) => bc.clone(),
+                    Some(None) => {
+                        return Err(err_msg(format!(
+                            "reuseCachedCode requested for evicted/non-cacheable contract {addr:#x}"
+                        )));
+                    }
+                    None if clear_persistent_first => {
+                        return Err(err_msg(format!(
+                            "reuseCachedCode requested during reorg clear for {addr:#x}"
+                        )));
+                    }
+                    None => persistent_codes.get(&addr).cloned().ok_or_else(|| {
+                        err_msg(format!(
+                            "reuseCachedCode requested for uncached contract {addr:#x}"
+                        ))
+                    })?,
+                };
+                (Some(cached), CodeCacheAction::Keep)
+            }
+            None => {
+                local_code_overlay.insert(addr, None);
+                (None, CodeCacheAction::Remove)
+            }
+        };
+
+        let info_opt =
+            if balance.is_zero() && nonce == 0 && code.is_none() && acc.exists != Some(true) {
+                None
+            } else {
+                let mut info = AccountInfo::default()
+                    .with_balance(balance)
+                    .with_nonce(nonce);
+                if let Some(bc) = code {
+                    let hash = bc.hash_slow();
+                    info = info.with_code(bc.clone());
+                    staged_codes.push((hash, bc));
+                }
+                Some(info)
+            };
+        staged_accounts.push((addr, info_opt, cache_action));
+    }
+
+    let mut staged_storage = Vec::with_capacity(storage.len());
+    for &(addr, slot, value) in storage {
+        staged_storage.push(((addr, slot), value));
+    }
+
+    Ok(ValidatedBaseChangeset {
+        accounts: staged_accounts,
+        codes_by_hash: staged_codes,
+        storage: staged_storage,
+        block_hashes: block_hashes.to_vec(),
+    })
 }
 
 #[inline]
@@ -1824,34 +2533,33 @@ fn tx_intrinsic_gas(data: &[u8]) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// Envelope Execution with ProbeWitness Cross-Stream LRU Cache
+// Envelope Execution with Slot-Level Incremental ProbeWitness + Worker Arena
 // ---------------------------------------------------------------------------
 
 fn run_envelope_with_witness(
     base: &Arc<StreamBaseCache>,
     shared_overlay: Option<&Arc<OverlayStreamDb>>,
     shared_fallback: &[ParsedOverride],
-    witness_cache: &Arc<Mutex<ProbeWitnessLru>>,
+    witness_cache: &Arc<RwLock<ProbeWitnessLru>>,
+    session_meta: Option<(u32, B256, u64, u64)>,
     parent_hash: B256,
     chain_id: u64,
     block_env: &BlockEnv,
     profile: MainnetProfile,
     env: &ParsedEnvelope,
     deadline: Option<Instant>,
-) -> (StreamEnvelopeOutcome, bool /* witness_hit */) {
+) -> (WireEnvelopeOutcome, Option<WitnessBatchUpdate>, bool /* witness_hit */) {
     if deadline.is_some_and(|d| Instant::now() >= d) {
         return (
-            StreamEnvelopeOutcome {
-                id: env.id.clone(),
+            WireEnvelopeOutcome {
+                id: None,
                 ok: false,
-                timed_out: Some(true),
-                cache_miss: None,
-                miss_kind: None,
-                miss_address: None,
-                miss_slot: None,
+                timed_out: true,
+                miss: None,
                 evm_error: None,
                 calls: Vec::new(),
             },
+            None,
             false,
         );
     }
@@ -1860,43 +2568,78 @@ fn run_envelope_with_witness(
         match build_envelope_overlay(base, shared_overlay, shared_fallback, &env.overrides) {
             Ok(ov) => ov,
             Err(miss) => {
-            return (
-                StreamEnvelopeOutcome {
-                    id: env.id.clone(),
-                    ok: false,
-                    timed_out: None,
-                    cache_miss: Some(miss.to_string()),
-                    miss_kind: Some(miss.kind().to_string()),
-                    miss_address: miss.address(),
-                    miss_slot: miss.slot(),
-                    evm_error: None,
-                    calls: Vec::new(),
-                },
-                false,
-            );
-        }
-    };
+                return (
+                    WireEnvelopeOutcome {
+                        id: None,
+                        ok: false,
+                        timed_out: false,
+                        miss: Some(miss.to_wire_miss()),
+                        evm_error: None,
+                        calls: Vec::new(),
+                    },
+                    None,
+                    false,
+                );
+            }
+        };
 
     let witness_key = WitnessKey {
         parent_hash,
         probe_calls_hash: env.probe_calls_hash,
     };
 
-    // Fast path (~0.02ms): verify ProbeWitness under brief lock (zero EVM invocation on hit).
-    {
-        let mut guard = witness_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut cached) =
-            guard.lookup_verified(&witness_key, &overlay, block_env, profile, &env.calls)
-        {
-            cached.id = env.id.clone();
-            return (cached, true);
-        }
-    }
+    let lookup_ctx = session_meta.map(|(sid, p_hash, base_ver, epoch)| SessionLookupCtx {
+        session_id: sid,
+        parent_hash: p_hash,
+        base_version: base_ver,
+        epoch,
+        local_overrides_hash: env.local_overrides_hash,
+    });
 
-    // Witness miss: execute envelope in revm with TrackingStreamDb + ProbeWitnessInspector.
+    // Lock-free parallel shared-read witness lookup (Tier 1 O(1) slot-incremental clean set,
+    // then Tier 2 full witness verify). Zero exclusive Mutex contention across worker threads!
+    let saw_env_mismatch = {
+        let guard = witness_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        match guard.lookup_read_only(&witness_key, lookup_ctx, &overlay, block_env, profile, &env.calls) {
+            WitnessReadLookup::CleanHit { outcome, entry_id } => {
+                return (
+                    outcome,
+                    Some(WitnessBatchUpdate::Hit {
+                        key: witness_key,
+                        entry_id,
+                        local_overrides_hash: env.local_overrides_hash,
+                        was_clean_hit: true,
+                    }),
+                    true,
+                );
+            }
+            WitnessReadLookup::VerifiedHit { outcome, entry_id } => {
+                return (
+                    outcome,
+                    Some(WitnessBatchUpdate::Hit {
+                        key: witness_key,
+                        entry_id,
+                        local_overrides_hash: env.local_overrides_hash,
+                        was_clean_hit: false,
+                    }),
+                    true,
+                );
+            }
+            WitnessReadLookup::Miss { saw_env_mismatch } => saw_env_mismatch,
+        }
+    };
+
+    // Witness miss: execute envelope in revm using thread-local WorkerRevmArena buffers.
     let in_evm_exec = Rc::new(Cell::new(true));
-    let tracking = TrackingStreamDb::new(&overlay, block_env.beneficiary, Rc::clone(&in_evm_exec));
-    let mut db = CacheDB::new(tracking);
+    let recorded_buf = arena_take_recorded();
+    let tracking =
+        TrackingStreamDb::new_with_recorded(&overlay, block_env.beneficiary, Rc::clone(&in_evm_exec), recorded_buf);
+    let mut db = CacheDB {
+        cache: arena_take_cache(),
+        db: tracking,
+    };
     let mut inspector = ProbeWitnessInspector::new(Rc::clone(&in_evm_exec));
 
     let mut outcomes = Vec::with_capacity(env.calls.len());
@@ -1904,18 +2647,24 @@ fn run_envelope_with_witness(
 
     for call in &env.calls {
         if deadline.is_some_and(|d| Instant::now() >= d) {
+            let CacheDB { cache, db: trk } = db;
+            arena_put_cache(cache);
+            arena_put_recorded(trk.recorded.into_inner());
             return (
-                StreamEnvelopeOutcome {
-                    id: env.id.clone(),
+                WireEnvelopeOutcome {
+                    id: None,
                     ok: false,
-                    timed_out: Some(true),
-                    cache_miss: None,
-                    miss_kind: None,
-                    miss_address: None,
-                    miss_slot: None,
+                    timed_out: true,
+                    miss: None,
                     evm_error: None,
                     calls: outcomes,
                 },
+                Some(WitnessBatchUpdate::Miss {
+                    key: witness_key,
+                    saw_env_mismatch,
+                    local_overrides_hash: env.local_overrides_hash,
+                    new_entry: None,
+                }),
                 false,
             );
         }
@@ -1954,25 +2703,25 @@ fn run_envelope_with_witness(
             Ok(res_and_state) => {
                 let gas_used = res_and_state.result.tx_gas_used();
                 let outcome = match &res_and_state.result {
-                    ExecutionResult::Success { output, .. } => StreamCallOutcome {
-                        status: "0x1".to_string(),
-                        gas_used: format!("{gas_used:#x}"),
+                    ExecutionResult::Success { output, .. } => WireCallOutcome {
+                        status_ok: true,
+                        gas_used,
                         pre_refund_inner_gas_used: None,
-                        return_data: format!("0x{}", hex::encode(output.data().as_ref())),
+                        return_data: output.data().clone(),
                         error: None,
                     },
-                    ExecutionResult::Revert { output, .. } => StreamCallOutcome {
-                        status: "0x0".to_string(),
-                        gas_used: format!("{gas_used:#x}"),
+                    ExecutionResult::Revert { output, .. } => WireCallOutcome {
+                        status_ok: false,
+                        gas_used,
                         pre_refund_inner_gas_used: None,
-                        return_data: format!("0x{}", hex::encode(output.as_ref())),
+                        return_data: output.clone(),
                         error: Some("revert".to_string()),
                     },
-                    ExecutionResult::Halt { reason, .. } => StreamCallOutcome {
-                        status: "0x0".to_string(),
-                        gas_used: format!("{gas_used:#x}"),
+                    ExecutionResult::Halt { reason, .. } => WireCallOutcome {
+                        status_ok: false,
+                        gas_used,
                         pre_refund_inner_gas_used: None,
-                        return_data: "0x".to_string(),
+                        return_data: Bytes::new(),
                         error: Some(format!("halt: {reason:?}")),
                     },
                 };
@@ -1981,16 +2730,8 @@ fn run_envelope_with_witness(
                     if call.gas_price == u128::from(block_env.basefee)
                         && !db.db.recorded.borrow().exec_touched_beneficiary
                     {
-                        // Post-exec `reward_beneficiary` (with 0 tip) loads `beneficiary` into
-                        // `CacheDB::cache.accounts` while `in_evm_exec == false`. Evict it so any
-                        // subsequent call reading `beneficiary` goes through `TrackingStreamDb`
-                        // with `in_evm_exec == true` and records both `exec_touched_beneficiary`
-                        // and `witness.accounts`.
                         db.cache.accounts.remove(&block_env.beneficiary);
                     } else if call.gas_price > u128::from(block_env.basefee) {
-                        // Multi-call non-zero tip credits `beneficiary` before Call 1+; record its
-                        // pre-envelope account snapshot so same-coinbase `stateOverrides` cannot
-                        // poison the witness cache.
                         if let Ok(pre_ben) = overlay.basic_ref(block_env.beneficiary) {
                             db.db
                                 .recorded
@@ -2007,55 +2748,66 @@ fn run_envelope_with_witness(
             }
             Err(EVMError::Database(miss)) => {
                 // NEVER insert CacheMiss outcomes into ProbeWitness LRU!
+                let CacheDB { cache, db: trk } = db;
+                arena_put_cache(cache);
+                arena_put_recorded(trk.recorded.into_inner());
                 return (
-                    StreamEnvelopeOutcome {
-                        id: env.id.clone(),
+                    WireEnvelopeOutcome {
+                        id: None,
                         ok: false,
-                        timed_out: None,
-                        cache_miss: Some(miss.to_string()),
-                        miss_kind: Some(miss.kind().to_string()),
-                        miss_address: miss.address(),
-                        miss_slot: miss.slot(),
+                        timed_out: false,
+                        miss: Some(miss.to_wire_miss()),
                         evm_error: None,
                         calls: outcomes,
                     },
+                    Some(WitnessBatchUpdate::Miss {
+                        key: witness_key,
+                        saw_env_mismatch,
+                        local_overrides_hash: env.local_overrides_hash,
+                        new_entry: None,
+                    }),
                     false,
                 );
             }
             Err(err) => {
-                // Do not cache EVM/tx validation errors.
+                let CacheDB { cache, db: trk } = db;
+                arena_put_cache(cache);
+                arena_put_recorded(trk.recorded.into_inner());
                 return (
-                    StreamEnvelopeOutcome {
-                        id: env.id.clone(),
+                    WireEnvelopeOutcome {
+                        id: None,
                         ok: false,
-                        timed_out: None,
-                        cache_miss: None,
-                        miss_kind: None,
-                        miss_address: None,
-                        miss_slot: None,
+                        timed_out: false,
+                        miss: None,
                         evm_error: Some(format!("evm-error: {err}")),
                         calls: outcomes,
                     },
+                    Some(WitnessBatchUpdate::Miss {
+                        key: witness_key,
+                        saw_env_mismatch,
+                        local_overrides_hash: env.local_overrides_hash,
+                        new_entry: None,
+                    }),
                     false,
                 );
             }
         }
     }
 
-    let final_outcome = StreamEnvelopeOutcome {
-        id: env.id.clone(),
+    let final_outcome = WireEnvelopeOutcome {
+        id: None,
         ok: true,
-        timed_out: None,
-        cache_miss: None,
-        miss_kind: None,
-        miss_address: None,
-        miss_slot: None,
+        timed_out: false,
+        miss: None,
         evm_error: None,
         calls: outcomes,
     };
 
-    // Build and insert complete ProbeWitness into bounded LRU.
-    let recorded = db.db.recorded.into_inner();
+    // Extract recorded reads into compact witness vectors, then return maps to thread-local arena!
+    let CacheDB { cache, db: trk } = db;
+    arena_put_cache(cache);
+    let recorded = trk.recorded.into_inner();
+
     let mut env_mask = inspector.env_mask;
     if recorded.exec_touched_beneficiary {
         env_mask |= ENV_BIT_COINBASE;
@@ -2063,20 +2815,32 @@ fn run_envelope_with_witness(
     if !recorded.block_hashes.is_empty() {
         env_mask |= ENV_BIT_BLOCKHASH;
     }
-    // In multi-call envelopes with non-zero priority tip, Call 0 credits coinbase which
-    // depends on both coinbase and basefee.
     if env.calls.len() > 1 && any_call_has_tip {
         env_mask |= ENV_BIT_COINBASE | ENV_BIT_BASEFEE;
     }
 
+    let sloads: Vec<(Address, U256, U256)> = recorded
+        .sloads
+        .iter()
+        .map(|(&(a, s), &v)| (a, s, v))
+        .collect();
+    let accounts: Vec<(Address, Option<(U256, u64, B256)>)> = recorded
+        .accounts
+        .iter()
+        .map(|(&a, &v)| (a, v))
+        .collect();
+    let block_hashes: Vec<(u64, B256)> = recorded
+        .block_hashes
+        .iter()
+        .map(|(&n, &h)| (n, h))
+        .collect();
+    arena_put_recorded(recorded);
+
     let entry = ProbeWitnessEntry {
-        sloads: recorded
-            .sloads
-            .into_iter()
-            .map(|((a, s), v)| (a, s, v))
-            .collect(),
-        accounts: recorded.accounts.into_iter().collect(),
-        block_hashes: recorded.block_hashes.into_iter().collect(),
+        entry_id: 0,
+        sloads,
+        accounts,
+        block_hashes,
         env_mask,
         env_values: RecordedEnvValues {
             spec: profile.spec,
@@ -2090,18 +2854,20 @@ fn run_envelope_with_witness(
         },
         outcome: final_outcome.clone(),
     };
-    {
-        let mut guard = witness_cache.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(witness_key, entry);
-    }
 
-    (final_outcome, false)
+    (
+        final_outcome,
+        Some(WitnessBatchUpdate::Miss {
+            key: witness_key,
+            saw_env_mismatch,
+            local_overrides_hash: env.local_overrides_hash,
+            new_entry: Some(entry),
+        }),
+        false,
+    )
 }
 
-/// Direct zero-witness envelope execution (`skipWitness == true`):
-/// bypasses `ProbeWitnessLru`, `TrackingStreamDb`, and `ProbeWitnessInspector` completely
-/// (zero witness evictions, zero per-opcode inspector overhead) while running directly on
-/// `CacheDB<OverlayStreamDb>` and reporting `pre_refund_inner_gas_used` alongside `gas_used`.
+/// Direct zero-witness envelope execution (`skipWitness == true`) backed by `WorkerRevmArena`.
 fn run_envelope_direct(
     base: &Arc<StreamBaseCache>,
     shared_overlay: Option<&Arc<OverlayStreamDb>>,
@@ -2111,16 +2877,13 @@ fn run_envelope_direct(
     profile: MainnetProfile,
     env: &ParsedEnvelope,
     deadline: Option<Instant>,
-) -> StreamEnvelopeOutcome {
+) -> WireEnvelopeOutcome {
     if deadline.is_some_and(|d| Instant::now() >= d) {
-        return StreamEnvelopeOutcome {
-            id: env.id.clone(),
+        return WireEnvelopeOutcome {
+            id: None,
             ok: false,
-            timed_out: Some(true),
-            cache_miss: None,
-            miss_kind: None,
-            miss_address: None,
-            miss_slot: None,
+            timed_out: true,
+            miss: None,
             evm_error: None,
             calls: Vec::new(),
         };
@@ -2130,33 +2893,31 @@ fn run_envelope_direct(
         match build_envelope_overlay(base, shared_overlay, shared_fallback, &env.overrides) {
             Ok(ov) => ov,
             Err(miss) => {
-            return StreamEnvelopeOutcome {
-                id: env.id.clone(),
-                ok: false,
-                timed_out: None,
-                cache_miss: Some(miss.to_string()),
-                miss_kind: Some(miss.kind().to_string()),
-                miss_address: miss.address(),
-                miss_slot: miss.slot(),
-                evm_error: None,
-                calls: Vec::new(),
-            };
-        }
-    };
+                return WireEnvelopeOutcome {
+                    id: None,
+                    ok: false,
+                    timed_out: false,
+                    miss: Some(miss.to_wire_miss()),
+                    evm_error: None,
+                    calls: Vec::new(),
+                };
+            }
+        };
 
-    let mut db = CacheDB::new(overlay);
+    let mut db = CacheDB {
+        cache: arena_take_cache(),
+        db: overlay,
+    };
     let mut outcomes = Vec::with_capacity(env.calls.len());
 
     for call in &env.calls {
         if deadline.is_some_and(|d| Instant::now() >= d) {
-            return StreamEnvelopeOutcome {
-                id: env.id.clone(),
+            arena_put_cache(db.cache);
+            return WireEnvelopeOutcome {
+                id: None,
                 ok: false,
-                timed_out: Some(true),
-                cache_miss: None,
-                miss_kind: None,
-                miss_address: None,
-                miss_slot: None,
+                timed_out: true,
+                miss: None,
                 evm_error: None,
                 calls: outcomes,
             };
@@ -2197,25 +2958,25 @@ fn run_envelope_direct(
                     .total_gas_spent()
                     .saturating_sub(intrinsic_gas);
                 let outcome = match &res_and_state.result {
-                    ExecutionResult::Success { output, .. } => StreamCallOutcome {
-                        status: "0x1".to_string(),
-                        gas_used: format!("{gas_used:#x}"),
-                        pre_refund_inner_gas_used: Some(format!("{pre_refund_inner:#x}")),
-                        return_data: format!("0x{}", hex::encode(output.data().as_ref())),
+                    ExecutionResult::Success { output, .. } => WireCallOutcome {
+                        status_ok: true,
+                        gas_used,
+                        pre_refund_inner_gas_used: Some(pre_refund_inner),
+                        return_data: output.data().clone(),
                         error: None,
                     },
-                    ExecutionResult::Revert { output, .. } => StreamCallOutcome {
-                        status: "0x0".to_string(),
-                        gas_used: format!("{gas_used:#x}"),
-                        pre_refund_inner_gas_used: Some(format!("{pre_refund_inner:#x}")),
-                        return_data: format!("0x{}", hex::encode(output.as_ref())),
+                    ExecutionResult::Revert { output, .. } => WireCallOutcome {
+                        status_ok: false,
+                        gas_used,
+                        pre_refund_inner_gas_used: Some(pre_refund_inner),
+                        return_data: output.clone(),
                         error: Some("revert".to_string()),
                     },
-                    ExecutionResult::Halt { reason, .. } => StreamCallOutcome {
-                        status: "0x0".to_string(),
-                        gas_used: format!("{gas_used:#x}"),
-                        pre_refund_inner_gas_used: Some(format!("{pre_refund_inner:#x}")),
-                        return_data: "0x".to_string(),
+                    ExecutionResult::Halt { reason, .. } => WireCallOutcome {
+                        status_ok: false,
+                        gas_used,
+                        pre_refund_inner_gas_used: Some(pre_refund_inner),
+                        return_data: Bytes::new(),
                         error: Some(format!("halt: {reason:?}")),
                     },
                 };
@@ -2223,27 +2984,23 @@ fn run_envelope_direct(
                 outcomes.push(outcome);
             }
             Err(EVMError::Database(miss)) => {
-                return StreamEnvelopeOutcome {
-                    id: env.id.clone(),
+                arena_put_cache(db.cache);
+                return WireEnvelopeOutcome {
+                    id: None,
                     ok: false,
-                    timed_out: None,
-                    cache_miss: Some(miss.to_string()),
-                    miss_kind: Some(miss.kind().to_string()),
-                    miss_address: miss.address(),
-                    miss_slot: miss.slot(),
+                    timed_out: false,
+                    miss: Some(miss.to_wire_miss()),
                     evm_error: None,
                     calls: outcomes,
                 };
             }
             Err(err) => {
-                return StreamEnvelopeOutcome {
-                    id: env.id.clone(),
+                arena_put_cache(db.cache);
+                return WireEnvelopeOutcome {
+                    id: None,
                     ok: false,
-                    timed_out: None,
-                    cache_miss: None,
-                    miss_kind: None,
-                    miss_address: None,
-                    miss_slot: None,
+                    timed_out: false,
+                    miss: None,
                     evm_error: Some(format!("evm-error: {err}")),
                     calls: outcomes,
                 };
@@ -2251,27 +3008,25 @@ fn run_envelope_direct(
         }
     }
 
-    StreamEnvelopeOutcome {
-        id: env.id.clone(),
+    arena_put_cache(db.cache);
+    WireEnvelopeOutcome {
+        id: None,
         ok: true,
-        timed_out: None,
-        cache_miss: None,
-        miss_kind: None,
-        miss_address: None,
-        miss_slot: None,
+        timed_out: false,
+        miss: None,
         evm_error: None,
         calls: outcomes,
     }
 }
 
 // ---------------------------------------------------------------------------
-// R3a Trial Execution (In-Memory Amount Patching + Strict Fail-Closed)
+// R3a Trial Execution (Shared Cycle Overlay + Hoisted Pre-Balance + Arena)
 // ---------------------------------------------------------------------------
 
 struct PreparedR3aTrial {
     cycle_idx: usize,
     trial_idx: usize,
-    amount_hex: String,
+    amount: WireR3aAmount,
     profit_token: Address,
     executor: Address,
     owner: Address,
@@ -2282,17 +3037,86 @@ struct PreparedR3aTrial {
     gas_price: u128,
 }
 
-fn format_signed_profit(post: U256, pre: U256) -> String {
+#[inline]
+fn signed_profit_parts(post: U256, pre: U256) -> (bool, U256) {
     if post >= pre {
-        format!("{:#x}", post - pre)
+        (false, post - pre)
     } else {
-        // Decimal negative string so JavaScript `BigInt(grossProfit)` parses cleanly without throwing!
-        format!("-{}", pre - post)
+        (true, pre - post)
     }
 }
 
-fn read_profit_token_balance(
-    db: &mut CacheDB<OverlayStreamDb>,
+fn format_signed_profit_parts(neg: bool, abs: U256) -> String {
+    if neg {
+        format!("-{abs}")
+    } else {
+        format!("{abs:#x}")
+    }
+}
+
+fn wire_r3a_trial_to_json(t: &WireR3aTrialOutcome) -> R3aTrialOutcome {
+    let amount_hex = match &t.amount {
+        WireR3aAmount::U256(a) => format!("{a:#x}"),
+        WireR3aAmount::Text(s) => s.clone(),
+    };
+    let (cache_miss, miss_kind, miss_address, miss_slot) = match &t.miss {
+        Some(m) => (
+            Some(m.message.clone()),
+            Some(miss_kind_str(m.kind).to_string()),
+            m.address.map(|a| format!("{a:#x}")),
+            m.slot.map(|s| format!("{s:#066x}")),
+        ),
+        None => (None, None, None, None),
+    };
+    match &t.exec {
+        Some(ex) => R3aTrialOutcome {
+            amount_hex,
+            ok: t.ok,
+            timed_out: if t.timed_out { Some(true) } else { None },
+            cache_miss,
+            miss_kind,
+            miss_address,
+            miss_slot,
+            evm_error: t.evm_error.clone(),
+            status: Some(if ex.status_ok {
+                "0x1".to_string()
+            } else {
+                "0x0".to_string()
+            }),
+            gas_used: Some(format!("{:#x}", ex.gas_used)),
+            pre_refund_inner_gas_used: ex.pre_refund_inner_gas_used.map(|g| format!("{g:#x}")),
+            pre_balance: Some(format!("{:#x}", ex.pre_balance)),
+            post_balance: Some(format!("{:#x}", ex.post_balance)),
+            gross_profit: Some(format_signed_profit_parts(
+                ex.gross_profit_negative,
+                ex.gross_profit_abs,
+            )),
+            return_data: Some(format!("0x{}", hex::encode(ex.return_data.as_ref()))),
+            error: ex.error.clone(),
+        },
+        None => R3aTrialOutcome {
+            amount_hex,
+            ok: t.ok,
+            timed_out: if t.timed_out { Some(true) } else { None },
+            cache_miss,
+            miss_kind,
+            miss_address,
+            miss_slot,
+            evm_error: t.evm_error.clone(),
+            status: None,
+            gas_used: None,
+            pre_refund_inner_gas_used: None,
+            pre_balance: None,
+            post_balance: None,
+            gross_profit: None,
+            return_data: None,
+            error: None,
+        },
+    }
+}
+
+fn read_profit_token_balance<DB: DatabaseRef<Error = StreamDbError>>(
+    db: &mut CacheDB<DB>,
     chain_id: u64,
     block_env: &BlockEnv,
     profile: MainnetProfile,
@@ -2364,98 +3188,93 @@ fn read_profit_token_balance(
     }
 }
 
-fn r3a_miss_outcome(amount_hex: String, miss: StreamDbError) -> R3aTrialOutcome {
-    R3aTrialOutcome {
-        amount_hex,
+fn wire_r3a_miss_outcome(amount: WireR3aAmount, miss: &StreamDbError) -> WireR3aTrialOutcome {
+    WireR3aTrialOutcome {
+        amount,
         ok: false,
-        timed_out: None,
-        cache_miss: Some(miss.to_string()),
-        miss_kind: Some(miss.kind().to_string()),
-        miss_address: miss.address(),
-        miss_slot: miss.slot(),
+        timed_out: false,
+        miss: Some(miss.to_wire_miss()),
         evm_error: None,
-        status: None,
-        gas_used: None,
-        pre_refund_inner_gas_used: None,
-        pre_balance: None,
-        post_balance: None,
-        gross_profit: None,
-        return_data: None,
-        error: None,
+        exec: None,
     }
 }
 
-fn r3a_evm_error_outcome(amount_hex: String, msg: String) -> R3aTrialOutcome {
-    R3aTrialOutcome {
-        amount_hex,
+fn wire_r3a_evm_error_outcome(amount: WireR3aAmount, msg: String) -> WireR3aTrialOutcome {
+    WireR3aTrialOutcome {
+        amount,
         ok: false,
-        timed_out: None,
-        cache_miss: None,
-        miss_kind: None,
-        miss_address: None,
-        miss_slot: None,
+        timed_out: false,
+        miss: None,
         evm_error: Some(msg),
-        status: None,
-        gas_used: None,
-        pre_refund_inner_gas_used: None,
-        pre_balance: None,
-        post_balance: None,
-        gross_profit: None,
-        return_data: None,
-        error: None,
+        exec: None,
     }
+}
+
+struct PreparedCycleContext {
+    overlay: std::result::Result<Arc<OverlayStreamDb>, StreamDbError>,
+    pre_balance: Option<std::result::Result<U256, std::result::Result<StreamDbError, String>>>,
 }
 
 fn run_single_r3a_trial(
-    base: &Arc<StreamBaseCache>,
-    cycle_overrides: &[ParsedOverride],
+    cycle_ctx: &PreparedCycleContext,
     chain_id: u64,
     block_env: &BlockEnv,
     profile: MainnetProfile,
     trial: &PreparedR3aTrial,
     deadline: Option<Instant>,
-) -> R3aTrialOutcome {
+) -> WireR3aTrialOutcome {
     if deadline.is_some_and(|d| Instant::now() >= d) {
-        return R3aTrialOutcome {
-            amount_hex: trial.amount_hex.clone(),
+        return WireR3aTrialOutcome {
+            amount: trial.amount.clone(),
             ok: false,
-            timed_out: Some(true),
-            cache_miss: None,
-            miss_kind: None,
-            miss_address: None,
-            miss_slot: None,
+            timed_out: true,
+            miss: None,
             evm_error: None,
-            status: None,
-            gas_used: None,
-            pre_refund_inner_gas_used: None,
-            pre_balance: None,
-            post_balance: None,
-            gross_profit: None,
-            return_data: None,
-            error: None,
+            exec: None,
         };
     }
 
-    let overlay = match OverlayStreamDb::new(Arc::clone(base), cycle_overrides) {
+    let overlay = match &cycle_ctx.overlay {
         Ok(ov) => ov,
-        Err(miss) => return r3a_miss_outcome(trial.amount_hex.clone(), miss),
+        Err(miss) => return wire_r3a_miss_outcome(trial.amount.clone(), miss),
     };
-    let mut db = CacheDB::new(overlay);
 
-    // 1. Read pre-execution profit token balance (strictly fail-closed on cache miss).
-    let pre_balance = match read_profit_token_balance(
-        &mut db,
-        chain_id,
-        block_env,
-        profile,
-        trial.profit_token,
-        trial.executor,
-        trial.owner,
-        trial.pre_balance_slot,
-    ) {
-        Ok(bal) => bal,
-        Err(Ok(miss)) => return r3a_miss_outcome(trial.amount_hex.clone(), miss),
-        Err(Err(msg)) => return r3a_evm_error_outcome(trial.amount_hex.clone(), msg),
+    let mut db = CacheDB {
+        cache: arena_take_cache(),
+        db: OverlayRef(overlay.as_ref()),
+    };
+
+    // 1. Reuse hoisted pre-balance if already computed for this cycle; otherwise read once.
+    let pre_balance = match &cycle_ctx.pre_balance {
+        Some(Ok(bal)) => *bal,
+        Some(Err(Ok(miss))) => {
+            arena_put_cache(db.cache);
+            return wire_r3a_miss_outcome(trial.amount.clone(), miss);
+        }
+        Some(Err(Err(msg))) => {
+            arena_put_cache(db.cache);
+            return wire_r3a_evm_error_outcome(trial.amount.clone(), msg.clone());
+        }
+        None => match read_profit_token_balance(
+            &mut db,
+            chain_id,
+            block_env,
+            profile,
+            trial.profit_token,
+            trial.executor,
+            trial.owner,
+            trial.pre_balance_slot,
+        ) {
+            Ok(bal) => bal,
+            Err(Ok(miss)) => {
+                arena_put_cache(db.cache);
+                return wire_r3a_miss_outcome(trial.amount.clone(), &miss);
+            }
+            Err(Err(msg)) => {
+                arena_put_cache(db.cache);
+                return wire_r3a_evm_error_outcome(trial.amount.clone(), msg);
+            }
+        },
     };
 
     // 2. Execute trial transaction against executor.
@@ -2486,7 +3305,7 @@ fn run_single_r3a_trial(
         .with_db(&mut db);
     let mut evm = ctx.build_mainnet();
 
-    match evm.transact(tx) {
+    let result = match evm.transact(tx) {
         Ok(res_and_state) => {
             let gas_used = res_and_state.result.tx_gas_used();
             let pre_refund_inner = res_and_state
@@ -2497,9 +3316,9 @@ fn run_single_r3a_trial(
 
             match &res_and_state.result {
                 ExecutionResult::Success { output, .. } => {
-                    let ret_hex = format!("0x{}", hex::encode(output.data().as_ref()));
+                    let ret_bytes = output.data().clone();
                     db.commit(res_and_state.state);
-                    let post_balance = match read_profit_token_balance(
+                    match read_profit_token_balance(
                         &mut db,
                         chain_id,
                         block_env,
@@ -2509,83 +3328,308 @@ fn run_single_r3a_trial(
                         trial.owner,
                         trial.pre_balance_slot,
                     ) {
-                        Ok(bal) => bal,
-                        Err(Ok(miss)) => return r3a_miss_outcome(trial.amount_hex.clone(), miss),
-                        Err(Err(msg)) => {
-                            return r3a_evm_error_outcome(trial.amount_hex.clone(), msg)
+                        Ok(post_balance) => {
+                            let (neg, abs) = signed_profit_parts(post_balance, pre_balance);
+                            WireR3aTrialOutcome {
+                                amount: trial.amount.clone(),
+                                ok: true,
+                                timed_out: false,
+                                miss: None,
+                                evm_error: None,
+                                exec: Some(WireR3aExecFields {
+                                    status_ok: true,
+                                    gas_used,
+                                    pre_refund_inner_gas_used: Some(pre_refund_inner),
+                                    pre_balance,
+                                    post_balance,
+                                    gross_profit_negative: neg,
+                                    gross_profit_abs: abs,
+                                    return_data: ret_bytes,
+                                    error: None,
+                                }),
+                            }
                         }
-                    };
-                    let gross_profit = format_signed_profit(post_balance, pre_balance);
-                    R3aTrialOutcome {
-                        amount_hex: trial.amount_hex.clone(),
-                        ok: true,
-                        timed_out: None,
-                        cache_miss: None,
-                        miss_kind: None,
-                        miss_address: None,
-                        miss_slot: None,
-                        evm_error: None,
-                        status: Some("0x1".to_string()),
-                        gas_used: Some(format!("{gas_used:#x}")),
-                        pre_refund_inner_gas_used: Some(format!("{pre_refund_inner:#x}")),
-                        pre_balance: Some(format!("{pre_balance:#x}")),
-                        post_balance: Some(format!("{post_balance:#x}")),
-                        gross_profit: Some(gross_profit),
-                        return_data: Some(ret_hex),
-                        error: None,
+                        Err(Ok(miss)) => wire_r3a_miss_outcome(trial.amount.clone(), &miss),
+                        Err(Err(msg)) => wire_r3a_evm_error_outcome(trial.amount.clone(), msg),
                     }
                 }
-                ExecutionResult::Revert { output, .. } => R3aTrialOutcome {
-                    amount_hex: trial.amount_hex.clone(),
+                ExecutionResult::Revert { output, .. } => WireR3aTrialOutcome {
+                    amount: trial.amount.clone(),
                     ok: true,
-                    timed_out: None,
-                    cache_miss: None,
-                    miss_kind: None,
-                    miss_address: None,
-                    miss_slot: None,
+                    timed_out: false,
+                    miss: None,
                     evm_error: None,
-                    status: Some("0x0".to_string()),
-                    gas_used: Some(format!("{gas_used:#x}")),
-                    pre_refund_inner_gas_used: Some(format!("{pre_refund_inner:#x}")),
-                    pre_balance: Some(format!("{pre_balance:#x}")),
-                    post_balance: Some(format!("{pre_balance:#x}")),
-                    gross_profit: Some("0x0".to_string()),
-                    return_data: Some(format!("0x{}", hex::encode(output.as_ref()))),
-                    error: Some("revert".to_string()),
+                    exec: Some(WireR3aExecFields {
+                        status_ok: false,
+                        gas_used,
+                        pre_refund_inner_gas_used: Some(pre_refund_inner),
+                        pre_balance,
+                        post_balance: pre_balance,
+                        gross_profit_negative: false,
+                        gross_profit_abs: U256::ZERO,
+                        return_data: output.clone(),
+                        error: Some("revert".to_string()),
+                    }),
                 },
-                ExecutionResult::Halt { reason, .. } => R3aTrialOutcome {
-                    amount_hex: trial.amount_hex.clone(),
+                ExecutionResult::Halt { reason, .. } => WireR3aTrialOutcome {
+                    amount: trial.amount.clone(),
                     ok: true,
-                    timed_out: None,
-                    cache_miss: None,
-                    miss_kind: None,
-                    miss_address: None,
-                    miss_slot: None,
+                    timed_out: false,
+                    miss: None,
                     evm_error: None,
-                    status: Some("0x0".to_string()),
-                    gas_used: Some(format!("{gas_used:#x}")),
-                    pre_refund_inner_gas_used: Some(format!("{pre_refund_inner:#x}")),
-                    pre_balance: Some(format!("{pre_balance:#x}")),
-                    post_balance: Some(format!("{pre_balance:#x}")),
-                    gross_profit: Some("0x0".to_string()),
-                    return_data: Some("0x".to_string()),
-                    error: Some(format!("halt: {reason:?}")),
+                    exec: Some(WireR3aExecFields {
+                        status_ok: false,
+                        gas_used,
+                        pre_refund_inner_gas_used: Some(pre_refund_inner),
+                        pre_balance,
+                        post_balance: pre_balance,
+                        gross_profit_negative: false,
+                        gross_profit_abs: U256::ZERO,
+                        return_data: Bytes::new(),
+                        error: Some(format!("halt: {reason:?}")),
+                    }),
                 },
             }
         }
-        Err(EVMError::Database(miss)) => r3a_miss_outcome(trial.amount_hex.clone(), miss),
-        Err(err) => r3a_evm_error_outcome(trial.amount_hex.clone(), format!("evm-error: {err}")),
-    }
+        Err(EVMError::Database(miss)) => wire_r3a_miss_outcome(trial.amount.clone(), &miss),
+        Err(err) => wire_r3a_evm_error_outcome(trial.amount.clone(), format!("evm-error: {err}")),
+    };
+    arena_put_cache(db.cache);
+    result
 }
 
 // ---------------------------------------------------------------------------
-// Engine Inner State + N-API AsyncTasks + Exported `InProcessRevmEngine`
+// Engine Inner State, Stateful Frame Sessions, Templates & Binary N-API
 // ---------------------------------------------------------------------------
+
+const MAX_REGISTERED_TEMPLATES: usize = 65_536;
+
+struct RegisteredProbeTemplate {
+    from: Address,
+    to: Address,
+    value: U256,
+    default_gas_limit: u64,
+    data: Bytes,
+    /// Cached `compute_probe_calls_hash` for `(chain_id, gas_limit, gas_price, value)`.
+    cached_single_hash: RwLock<Option<(u64, u64, u128, U256, B256)>>,
+}
+
+impl RegisteredProbeTemplate {
+    fn single_call_hash(&self, chain_id: u64, call: &ParsedCall) -> B256 {
+        if let Ok(guard) = self.cached_single_hash.read() {
+            if let Some((cid, gl, gp, val, h)) = *guard {
+                if cid == chain_id
+                    && gl == call.gas_limit
+                    && gp == call.gas_price
+                    && val == call.value
+                {
+                    return h;
+                }
+            }
+        }
+        let h = compute_probe_calls_hash(chain_id, std::slice::from_ref(call));
+        if let Ok(mut guard) = self.cached_single_hash.write() {
+            *guard = Some((chain_id, call.gas_limit, call.gas_price, call.value, h));
+        }
+        h
+    }
+}
+
+struct RegisteredR3aTemplate {
+    patch_offsets16: Vec<usize>,
+    patch_offsets32: Vec<usize>,
+    template_calldata: Vec<u8>,
+}
+
+struct StreamFrameSession {
+    parent_hash: B256,
+    epoch: u64,
+    overrides: HashMap<Address, ParsedOverride>,
+    cached_overlay: Option<(u64 /* base_version */, Arc<OverlayStreamDb>)>,
+}
+
+impl StreamFrameSession {
+    fn from_full(
+        parent_hash: B256,
+        prev_epoch: u64,
+        base_version: u64,
+        snapshot: &Arc<StreamBaseCache>,
+        full: Vec<ParsedOverride>,
+    ) -> (Self, Option<Arc<OverlayStreamDb>>, Vec<ParsedOverride>) {
+        let mut map: HashMap<Address, ParsedOverride> = HashMap::with_capacity(full.len());
+        for ov in full {
+            if let Some(cur) = map.get_mut(&ov.address) {
+                if ov.balance.is_some() {
+                    cur.balance = ov.balance;
+                }
+                if ov.nonce.is_some() {
+                    cur.nonce = ov.nonce;
+                }
+                if ov.code.is_some() {
+                    cur.code = ov.code;
+                }
+                for (s, v) in ov.state_diff {
+                    if let Some(pair) = cur.state_diff.iter_mut().find(|p| p.0 == s) {
+                        pair.1 = v;
+                    } else {
+                        cur.state_diff.push((s, v));
+                    }
+                }
+            } else {
+                map.insert(ov.address, ov);
+            }
+        }
+        let shared_vec: Vec<ParsedOverride> = map.values().cloned().collect();
+        let overlay_opt = if shared_vec.is_empty() {
+            None
+        } else {
+            OverlayStreamDb::new(Arc::clone(snapshot), &shared_vec)
+                .ok()
+                .map(Arc::new)
+        };
+        let fallback = if overlay_opt.is_some() {
+            Vec::new()
+        } else {
+            shared_vec
+        };
+        let cached_overlay = overlay_opt.as_ref().map(|ov| (base_version, Arc::clone(ov)));
+        let sess = Self {
+            parent_hash,
+            epoch: prev_epoch.wrapping_add(1).max(1),
+            overrides: map,
+            cached_overlay,
+        };
+        (sess, overlay_opt, fallback)
+    }
+
+    fn apply_diff(
+        &mut self,
+        base_version: u64,
+        snapshot: &Arc<StreamBaseCache>,
+        removed_addrs: &[Address],
+        removed_slots: &[(Address, U256)],
+        upserted: Vec<ParsedOverride>,
+    ) -> (
+        Vec<(Address, U256)>,
+        Vec<Address>,
+        Option<Arc<OverlayStreamDb>>,
+        Vec<ParsedOverride>,
+    ) {
+        let mut dirty_slots: Vec<(Address, U256)> =
+            Vec::with_capacity(removed_slots.len() + upserted.len() * 4);
+        let mut dirty_accounts: Vec<Address> = Vec::with_capacity(removed_addrs.len() + 2);
+
+        for &addr in removed_addrs {
+            if let Some(old) = self.overrides.remove(&addr) {
+                dirty_accounts.push(addr);
+                for (s, _) in old.state_diff {
+                    dirty_slots.push((addr, s));
+                }
+            }
+        }
+
+        for &(addr, slot) in removed_slots {
+            if let Some(cur) = self.overrides.get_mut(&addr) {
+                if let Some(pos) = cur.state_diff.iter().position(|p| p.0 == slot) {
+                    cur.state_diff.swap_remove(pos);
+                    dirty_slots.push((addr, slot));
+                }
+                if cur.balance.is_none()
+                    && cur.nonce.is_none()
+                    && cur.code.is_none()
+                    && cur.state_diff.is_empty()
+                {
+                    self.overrides.remove(&addr);
+                }
+            }
+        }
+
+        for up in upserted {
+            let addr = up.address;
+            if let Some(cur) = self.overrides.get_mut(&addr) {
+                let mut acc_dirty = false;
+                if let Some(bal) = up.balance {
+                    if cur.balance != Some(bal) {
+                        cur.balance = Some(bal);
+                        acc_dirty = true;
+                    }
+                }
+                if let Some(nonce) = up.nonce {
+                    if cur.nonce != Some(nonce) {
+                        cur.nonce = Some(nonce);
+                        acc_dirty = true;
+                    }
+                }
+                if let Some((hash, code)) = up.code {
+                    let changed = cur.code.as_ref().map(|(h, _)| *h) != Some(hash);
+                    if changed {
+                        cur.code = Some((hash, code));
+                        acc_dirty = true;
+                    }
+                }
+                if acc_dirty {
+                    dirty_accounts.push(addr);
+                }
+                for (s, v) in up.state_diff {
+                    if let Some(pair) = cur.state_diff.iter_mut().find(|p| p.0 == s) {
+                        if pair.1 != v {
+                            pair.1 = v;
+                            dirty_slots.push((addr, s));
+                        }
+                    } else {
+                        cur.state_diff.push((s, v));
+                        dirty_slots.push((addr, s));
+                    }
+                }
+            } else {
+                if up.balance.is_some() || up.nonce.is_some() || up.code.is_some() {
+                    dirty_accounts.push(addr);
+                }
+                for &(s, _) in &up.state_diff {
+                    dirty_slots.push((addr, s));
+                }
+                self.overrides.insert(addr, up);
+            }
+        }
+
+        self.epoch = self.epoch.wrapping_add(1).max(1);
+
+        // Reuse existing `Arc<OverlayStreamDb>` directly if nothing changed and `base_version` matches!
+        if dirty_slots.is_empty() && dirty_accounts.is_empty() {
+            if let Some(&(bv, ref ov)) = self.cached_overlay.as_ref() {
+                if bv == base_version {
+                    return (dirty_slots, dirty_accounts, Some(Arc::clone(ov)), Vec::new());
+                }
+            }
+            if self.overrides.is_empty() {
+                self.cached_overlay = None;
+                return (dirty_slots, dirty_accounts, None, Vec::new());
+            }
+        }
+
+        let shared_vec: Vec<ParsedOverride> = self.overrides.values().cloned().collect();
+        let overlay_opt = if shared_vec.is_empty() {
+            None
+        } else {
+            OverlayStreamDb::new(Arc::clone(snapshot), &shared_vec)
+                .ok()
+                .map(Arc::new)
+        };
+        let fallback = if overlay_opt.is_some() {
+            Vec::new()
+        } else {
+            shared_vec
+        };
+        self.cached_overlay = overlay_opt.as_ref().map(|ov| (base_version, Arc::clone(ov)));
+        (dirty_slots, dirty_accounts, overlay_opt, fallback)
+    }
+}
 
 struct ActiveStreamBlock {
     chain_id: u64,
     parent_hash: B256,
     target_number: u64,
+    base_version: u64,
     base_cache: StreamBaseCache,
     snapshot: Arc<StreamBaseCache>,
 }
@@ -2595,16 +3639,233 @@ struct EngineState {
     code_bundles: HashMap<String, (B256, Bytecode)>,
     persistent_codes: BoundedPersistentCodes,
     active: Option<ActiveStreamBlock>,
+    sessions: HashMap<u32, StreamFrameSession>,
+    probe_templates: Vec<RegisteredProbeTemplate>,
+    r3a_templates: Vec<RegisteredR3aTemplate>,
 }
 
 struct EngineCore {
     state: RwLock<EngineState>,
-    witness_cache: Arc<Mutex<ProbeWitnessLru>>,
+    witness_cache: Arc<RwLock<ProbeWitnessLru>>,
     pool: ComputePool,
     max_threads: usize,
 }
 
 impl EngineCore {
+    /// Shared parallel R2 envelope executor used by both legacy JSON and `phase1-bin` paths.
+    #[allow(clippy::too_many_arguments)]
+    fn run_envelopes_core(
+        &self,
+        snapshot: Arc<StreamBaseCache>,
+        shared_overlay_opt: Option<Arc<OverlayStreamDb>>,
+        shared_fallback: Vec<ParsedOverride>,
+        parsed_envelopes: Vec<ParsedEnvelope>,
+        session_meta: Option<(u32, B256, u64, u64)>,
+        parent_hash: B256,
+        chain_id: u64,
+        block_env: BlockEnv,
+        profile: MainnetProfile,
+        skip_witness: bool,
+        workers: usize,
+        deadline: Option<Instant>,
+    ) -> (Vec<WireEnvelopeOutcome>, usize /* hits */, usize /* misses */) {
+        let shared_fallback_arc = Arc::new(shared_fallback);
+        let parsed_arc = Arc::new(parsed_envelopes);
+        let benv_arc = Arc::new(block_env);
+
+        if skip_witness {
+            let outcomes = self.pool.execute_parallel(
+                parsed_arc.len(),
+                workers,
+                Arc::new(move |idx| {
+                    let env = &parsed_arc[idx];
+                    run_envelope_direct(
+                        &snapshot,
+                        shared_overlay_opt.as_ref(),
+                        &shared_fallback_arc,
+                        chain_id,
+                        &benv_arc,
+                        profile,
+                        env,
+                        deadline,
+                    )
+                }),
+            );
+            return (outcomes, 0, 0);
+        }
+
+        let witness_arc = Arc::clone(&self.witness_cache);
+        let triples = self.pool.execute_parallel(
+            parsed_arc.len(),
+            workers,
+            Arc::new(move |idx| {
+                let env = &parsed_arc[idx];
+                run_envelope_with_witness(
+                    &snapshot,
+                    shared_overlay_opt.as_ref(),
+                    &shared_fallback_arc,
+                    &witness_arc,
+                    session_meta,
+                    parent_hash,
+                    chain_id,
+                    &benv_arc,
+                    profile,
+                    env,
+                    deadline,
+                )
+            }),
+        );
+        let mut out_vec = Vec::with_capacity(triples.len());
+        let mut batch_updates = Vec::with_capacity(triples.len());
+        let mut witness_hits = 0usize;
+        let mut witness_misses = 0usize;
+        for (out, upd, was_hit) in triples {
+            if was_hit {
+                witness_hits += 1;
+            } else {
+                witness_misses += 1;
+            }
+            if let Some(u) = upd {
+                batch_updates.push(u);
+            }
+            out_vec.push(out);
+        }
+        if !batch_updates.is_empty() {
+            let mut guard = self
+                .witness_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.commit_batch(session_meta, batch_updates);
+        }
+        (out_vec, witness_hits, witness_misses)
+    }
+
+    /// Shared parallel R3a trial executor with per-cycle shared `OverlayStreamDb` and hoisted `pre_balance`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_r3a_core(
+        &self,
+        snapshot: Arc<StreamBaseCache>,
+        shared_overlay_opt: Option<Arc<OverlayStreamDb>>,
+        shared_fallback: &[ParsedOverride],
+        cycle_local_overrides: &[Vec<ParsedOverride>],
+        cycle_balance_meta: &[(Address, Address, Address, Option<U256>)],
+        cycle_trial_counts: &[usize],
+        prepared_trials: Vec<PreparedR3aTrial>,
+        chain_id: u64,
+        block_env: BlockEnv,
+        profile: MainnetProfile,
+        workers: usize,
+        deadline: Option<Instant>,
+    ) -> (bool, Option<WireMissInfo>, Vec<WireR3aCycleOutcome>) {
+        // Build `Arc<OverlayStreamDb>` ONCE per cycle (and hoist `pre_balance` once per cycle!).
+        let mut cycle_ctxs = Vec::with_capacity(cycle_trial_counts.len());
+        let deadline_already_hit = deadline.is_some_and(|d| Instant::now() >= d);
+
+        for c_idx in 0..cycle_trial_counts.len() {
+            let loc = &cycle_local_overrides[c_idx];
+            let overlay = if loc.is_empty() {
+                if let Some(ref sh) = shared_overlay_opt {
+                    Ok(Arc::clone(sh))
+                } else {
+                    OverlayStreamDb::new(Arc::clone(&snapshot), shared_fallback).map(Arc::new)
+                }
+            } else if let Some(ref sh) = shared_overlay_opt {
+                OverlayStreamDb::new_child(Arc::clone(sh), loc).map(Arc::new)
+            } else {
+                let mut merged = shared_fallback.to_vec();
+                merged.extend(loc.iter().cloned());
+                OverlayStreamDb::new(Arc::clone(&snapshot), &merged).map(Arc::new)
+            };
+
+            let pre_balance = if !deadline_already_hit && cycle_trial_counts[c_idx] > 0 {
+                if let Ok(ref ov) = overlay {
+                    let (profit_token, executor, owner, pre_slot) = cycle_balance_meta[c_idx];
+                    let mut db = CacheDB {
+                        cache: arena_take_cache(),
+                        db: OverlayRef(ov.as_ref()),
+                    };
+                    let res = read_profit_token_balance(
+                        &mut db,
+                        chain_id,
+                        &block_env,
+                        profile,
+                        profit_token,
+                        executor,
+                        owner,
+                        pre_slot,
+                    );
+                    arena_put_cache(db.cache);
+                    Some(res)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            cycle_ctxs.push(PreparedCycleContext {
+                overlay,
+                pre_balance,
+            });
+        }
+
+        let trials_arc = Arc::new(prepared_trials);
+        let ctxs_arc = Arc::new(cycle_ctxs);
+        let benv_arc = Arc::new(block_env);
+
+        let flat_results = self.pool.execute_parallel(
+            trials_arc.len(),
+            workers,
+            Arc::new(move |idx| {
+                let trial: &PreparedR3aTrial = &trials_arc[idx];
+                let c_ctx: &PreparedCycleContext = &ctxs_arc[trial.cycle_idx];
+                let out = run_single_r3a_trial(c_ctx, chain_id, &benv_arc, profile, trial, deadline);
+                (trial.cycle_idx, trial.trial_idx, out)
+            }),
+        );
+
+        let mut grouped: Vec<Vec<Option<WireR3aTrialOutcome>>> = cycle_trial_counts
+            .iter()
+            .map(|&n| vec![None; n])
+            .collect();
+        for (c_idx, t_idx, out) in flat_results {
+            grouped[c_idx][t_idx] = Some(out);
+        }
+
+        let mut batch_ok = true;
+        let mut first_miss: Option<WireMissInfo> = None;
+        let mut cycle_outcomes = Vec::with_capacity(cycle_trial_counts.len());
+
+        for mut slot_vec in grouped {
+            let trials: Vec<WireR3aTrialOutcome> = slot_vec
+                .drain(..)
+                .map(|t| t.expect("missing r3a trial outcome"))
+                .collect();
+            let mut cyc_ok = true;
+            let mut cyc_miss: Option<WireMissInfo> = None;
+            for t in &trials {
+                if !t.ok {
+                    cyc_ok = false;
+                    batch_ok = false;
+                    if let Some(ref m) = t.miss {
+                        if cyc_miss.is_none() {
+                            cyc_miss = Some(m.clone());
+                        }
+                        if first_miss.is_none() {
+                            first_miss = Some(m.clone());
+                        }
+                    }
+                }
+            }
+            cycle_outcomes.push(WireR3aCycleOutcome {
+                ok: cyc_ok,
+                miss: cyc_miss,
+                trials,
+            });
+        }
+        (batch_ok, first_miss, cycle_outcomes)
+    }
+
     fn execute_envelopes(&self, payload_json: &str) -> Result<String> {
         let started = Instant::now();
         let req: StreamRunR2Request = serde_json::from_str(payload_json)
@@ -2619,7 +3880,7 @@ impl EngineCore {
         let (block_env, profile) = build_stream_block_env(&req.target_env)?;
 
         // Acquire brief read lock to grab immutable snapshot + parse envelopes against code bundles.
-        let (snapshot, active_ok, shared_parsed, parsed_envelopes, missing_required) = {
+        let (snapshot, shared_parsed, parsed_envelopes, missing_required) = {
             let guard = self
                 .state
                 .read()
@@ -2673,9 +3934,8 @@ impl EngineCore {
             missing_required.append(&mut missing_inline);
             missing_required.sort();
             missing_required.dedup();
-            (snap, true, shared_ovs, parsed, missing_required)
+            (snap, shared_ovs, parsed, missing_required)
         };
-        let _ = active_ok;
 
         if !missing_required.is_empty() {
             let resp = StreamR2Response {
@@ -2714,69 +3974,33 @@ impl EngineCore {
                 .ok()
                 .map(Arc::new)
         };
-        let shared_fallback_arc = Arc::new(if shared_overlay_opt.is_some() {
+        let shared_fallback = if shared_overlay_opt.is_some() {
             Vec::new()
         } else {
             shared_parsed
-        });
-
-        let parsed_arc = Arc::new(parsed_envelopes);
-        let snap_arc = snapshot;
-        let benv_arc = Arc::new(block_env);
-        let chain_id = req.chain_id;
-
-        let mut witness_hits = 0usize;
-        let mut witness_misses = 0usize;
-        let outcomes = if req.skip_witness {
-            self.pool.execute_parallel(
-                parsed_arc.len(),
-                workers,
-                Arc::new(move |idx| {
-                    let env = &parsed_arc[idx];
-                    run_envelope_direct(
-                        &snap_arc,
-                        shared_overlay_opt.as_ref(),
-                        &shared_fallback_arc,
-                        chain_id,
-                        &benv_arc,
-                        profile,
-                        env,
-                        deadline,
-                    )
-                }),
-            )
-        } else {
-            let witness_arc = Arc::clone(&self.witness_cache);
-            let pairs = self.pool.execute_parallel(
-                parsed_arc.len(),
-                workers,
-                Arc::new(move |idx| {
-                    let env = &parsed_arc[idx];
-                    run_envelope_with_witness(
-                        &snap_arc,
-                        shared_overlay_opt.as_ref(),
-                        &shared_fallback_arc,
-                        &witness_arc,
-                        parent_hash,
-                        chain_id,
-                        &benv_arc,
-                        profile,
-                        env,
-                        deadline,
-                    )
-                }),
-            );
-            let mut out_vec = Vec::with_capacity(pairs.len());
-            for (out, was_hit) in pairs {
-                if was_hit {
-                    witness_hits += 1;
-                } else {
-                    witness_misses += 1;
-                }
-                out_vec.push(out);
-            }
-            out_vec
         };
+        let env_ids: Vec<String> = parsed_envelopes.iter().map(|e| e.id.clone()).collect();
+
+        let (wire_outcomes, witness_hits, witness_misses) = self.run_envelopes_core(
+            snapshot,
+            shared_overlay_opt,
+            shared_fallback,
+            parsed_envelopes,
+            None,
+            parent_hash,
+            req.chain_id,
+            block_env,
+            profile,
+            req.skip_witness,
+            workers,
+            deadline,
+        );
+
+        let outcomes: Vec<StreamEnvelopeOutcome> = wire_outcomes
+            .iter()
+            .zip(env_ids.iter())
+            .map(|(w, id)| wire_envelope_to_stream(w, id))
+            .collect();
 
         let resp = StreamR2Response {
             op: "streamRunR2".to_string(),
@@ -2798,6 +4022,344 @@ impl EngineCore {
         serde_json::to_string(&resp).map_err(|e| err_msg(format!("serialize response failed: {e}")))
     }
 
+    /// Zero-copy binary R2 execution with stateful incremental frame diff, pre-registered probe
+    /// template IDs, slot-level incremental witness invalidation, and thread-local REVM arena.
+    fn execute_envelopes_bin(&self, payload: &[u8]) -> Result<Vec<u8>> {
+        let started = Instant::now();
+        let req = wire_codec::decode_run_r2_req(payload)
+            .map_err(|e| err_msg(format!("invalid binary executeEnvelopes payload: {e}")))?;
+        if req.chain_id != MAINNET_CHAIN_ID {
+            return Err(err_msg(format!(
+                "executeEnvelopesBin only supports Ethereum mainnet chainId={}, got {}",
+                MAINNET_CHAIN_ID, req.chain_id
+            )));
+        }
+        let parent_hash = req.parent_hash;
+        let (block_env, profile) = build_wire_block_env(&req.target_env)?;
+        let spec_tag = spec_to_tag(profile.spec);
+        let skip_witness = (req.flags & R2_FLAG_SKIP_WITNESS) != 0;
+        let has_session = (req.flags & R2_FLAG_HAS_SESSION) != 0;
+        let reset_session = (req.flags & R2_FLAG_RESET_SESSION) != 0;
+
+        // Resolve snapshot, stateful frame session, code bundles, and probe templates.
+        enum PrepOutcome {
+            MissingBundles(Vec<String>),
+            Ready {
+                snapshot: Arc<StreamBaseCache>,
+                shared_overlay_opt: Option<Arc<OverlayStreamDb>>,
+                shared_fallback: Vec<ParsedOverride>,
+                parsed_envelopes: Vec<ParsedEnvelope>,
+                session_delta: Option<(u32, u64 /* base_version */, u64 /* epoch */, bool /* is_inc */, Vec<(Address, U256)>, Vec<Address>)>,
+            },
+        }
+
+        let prep = {
+            let mut guard = self
+                .state
+                .write()
+                .map_err(|_| err_msg("inproc revm state lock poisoned"))?;
+            let active_info = match &guard.active {
+                Some(a)
+                    if a.chain_id == req.chain_id
+                        && a.parent_hash == parent_hash
+                        && a.target_number == req.target_env.number =>
+                {
+                    Some((Arc::clone(&a.snapshot), a.base_version))
+                }
+                _ => None,
+            };
+            let Some((snapshot, base_version)) = active_info else {
+                drop(guard);
+                return Ok(wire_codec::encode_run_r2_resp(&WireRunR2Resp {
+                    flags: R2_RESP_FLAG_STALE_PARENT,
+                    spec_tag,
+                    parent_hash,
+                    witness_hits: 0,
+                    witness_misses: 0,
+                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    missing_code_bundle_ids: Vec::new(),
+                    outcomes: Vec::new(),
+                }));
+            };
+
+            let mut missing_set: HashSet<String> = req
+                .required_code_bundle_ids
+                .iter()
+                .map(WireBundleId::normalized_string)
+                .filter(|id| !guard.code_bundles.contains_key(id.as_str()))
+                .collect();
+
+            // Check session readiness BEFORE mutating session state.
+            if matches!(req.shared_overrides, WireSharedOverrides::Diff(_)) {
+                let ok = has_session
+                    && !reset_session
+                    && guard
+                        .sessions
+                        .get(&req.session_id)
+                        .is_some_and(|s| s.parent_hash == parent_hash);
+                if !ok {
+                    drop(guard);
+                    return Ok(wire_codec::encode_run_r2_resp(&WireRunR2Resp {
+                        flags: R2_RESP_FLAG_NEED_FULL_FRAME,
+                        spec_tag,
+                        parent_hash,
+                        witness_hits: 0,
+                        witness_misses: 0,
+                        exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        missing_code_bundle_ids: Vec::new(),
+                        outcomes: Vec::new(),
+                    }));
+                }
+            }
+
+            // Parse overrides & envelopes atomically against `guard.code_bundles` + `guard.probe_templates`.
+            let parsed_shared_upserts = match &req.shared_overrides {
+                WireSharedOverrides::Full(list) => {
+                    parse_wire_overrides(list, &guard.code_bundles, &mut missing_set)?
+                }
+                WireSharedOverrides::Diff(diff) => {
+                    parse_wire_overrides(&diff.upserted_overrides, &guard.code_bundles, &mut missing_set)?
+                }
+            };
+
+            let mut parsed_envelopes = Vec::with_capacity(req.envelopes.len());
+            for (idx, env) in req.envelopes.iter().enumerate() {
+                let local_overrides =
+                    parse_wire_overrides(&env.local_overrides, &guard.code_bundles, &mut missing_set)?;
+                let mut calls = Vec::with_capacity(env.calls.len());
+                let mut fast_single_template_hash: Option<B256> = None;
+
+                for (c_idx, wc) in env.calls.iter().enumerate() {
+                    match wc {
+                        WireCall::Inline {
+                            from,
+                            to,
+                            value,
+                            gas_limit,
+                            gas_price,
+                            data,
+                        } => {
+                            calls.push(ParsedCall {
+                                from: *from,
+                                to: *to,
+                                data: data.clone(),
+                                value: *value,
+                                gas_limit: *gas_limit,
+                                gas_price: u128::from(gas_price.unwrap_or(block_env.basefee)),
+                            });
+                        }
+                        WireCall::Template {
+                            template_id,
+                            value_override,
+                            gas_limit_override,
+                            gas_price,
+                        } => {
+                            let tid = *template_id as usize;
+                            let tmpl = if tid > 0 {
+                                guard.probe_templates.get(tid - 1)
+                            } else {
+                                None
+                            }
+                            .ok_or_else(|| {
+                                err_msg(format!(
+                                    "unknown probe templateId {template_id} in envelope {idx}"
+                                ))
+                            })?;
+                            let call = ParsedCall {
+                                from: tmpl.from,
+                                to: tmpl.to,
+                                data: tmpl.data.clone(),
+                                value: value_override.unwrap_or(tmpl.value),
+                                gas_limit: gas_limit_override.unwrap_or(tmpl.default_gas_limit),
+                                gas_price: u128::from(gas_price.unwrap_or(block_env.basefee)),
+                            };
+                            if !skip_witness && env.calls.len() == 1 && c_idx == 0 {
+                                fast_single_template_hash =
+                                    Some(tmpl.single_call_hash(req.chain_id, &call));
+                            }
+                            calls.push(call);
+                        }
+                    }
+                }
+
+                let probe_calls_hash = if skip_witness {
+                    B256::ZERO
+                } else if let Some(h) = fast_single_template_hash {
+                    h
+                } else {
+                    compute_probe_calls_hash(req.chain_id, &calls)
+                };
+                let local_overrides_hash = compute_overrides_hash(&local_overrides);
+                parsed_envelopes.push(ParsedEnvelope {
+                    id: env.id.clone().unwrap_or_else(|| format!("env-{idx}")),
+                    probe_calls_hash,
+                    local_overrides_hash,
+                    overrides: local_overrides,
+                    calls,
+                });
+            }
+
+            if !missing_set.is_empty() {
+                let mut missing: Vec<String> = missing_set.into_iter().collect();
+                missing.sort();
+                PrepOutcome::MissingBundles(missing)
+            } else {
+                // Commit stateful session frame update (only after all validation succeeded!).
+                let (shared_overlay_opt, shared_fallback, session_delta) = match &req.shared_overrides {
+                    WireSharedOverrides::Diff(WireFrameDiff {
+                        removed_addrs,
+                        removed_slots,
+                        ..
+                    }) => {
+                        let sess = guard
+                            .sessions
+                            .get_mut(&req.session_id)
+                            .expect("checked session exists");
+                        let (dirty_slots, dirty_accounts, ov_opt, fb) = sess.apply_diff(
+                            base_version,
+                            &snapshot,
+                            removed_addrs,
+                            removed_slots,
+                            parsed_shared_upserts,
+                        );
+                        let epoch = sess.epoch;
+                        (
+                            ov_opt,
+                            fb,
+                            Some((req.session_id, base_version, epoch, true, dirty_slots, dirty_accounts)),
+                        )
+                    }
+                    WireSharedOverrides::Full(_) => {
+                        if has_session {
+                            let prev_epoch = guard
+                                .sessions
+                                .get(&req.session_id)
+                                .map(|s| s.epoch)
+                                .unwrap_or(0);
+                            let (sess, ov_opt, fb) = StreamFrameSession::from_full(
+                                parent_hash,
+                                prev_epoch,
+                                base_version,
+                                &snapshot,
+                                parsed_shared_upserts,
+                            );
+                            let epoch = sess.epoch;
+                            guard.sessions.insert(req.session_id, sess);
+                            (
+                                ov_opt,
+                                fb,
+                                Some((req.session_id, base_version, epoch, false, Vec::new(), Vec::new())),
+                            )
+                        } else {
+                            let ov_opt = if parsed_shared_upserts.is_empty() {
+                                None
+                            } else {
+                                OverlayStreamDb::new(Arc::clone(&snapshot), &parsed_shared_upserts)
+                                    .ok()
+                                    .map(Arc::new)
+                            };
+                            let fb = if ov_opt.is_some() {
+                                Vec::new()
+                            } else {
+                                parsed_shared_upserts
+                            };
+                            (ov_opt, fb, None)
+                        }
+                    }
+                };
+                PrepOutcome::Ready {
+                    snapshot,
+                    shared_overlay_opt,
+                    shared_fallback,
+                    parsed_envelopes,
+                    session_delta,
+                }
+            }
+        };
+
+        match prep {
+            PrepOutcome::MissingBundles(missing) => {
+                Ok(wire_codec::encode_run_r2_resp(&WireRunR2Resp {
+                    flags: 0,
+                    spec_tag,
+                    parent_hash,
+                    witness_hits: 0,
+                    witness_misses: 0,
+                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    missing_code_bundle_ids: missing,
+                    outcomes: Vec::new(),
+                }))
+            }
+            PrepOutcome::Ready {
+                snapshot,
+                shared_overlay_opt,
+                shared_fallback,
+                parsed_envelopes,
+                session_delta,
+            } => {
+                // Slot-level incremental invalidation ONCE per frame before parallel read verification!
+                let session_meta = if !skip_witness {
+                    if let Some((sid, base_ver, epoch, is_inc, ref dirty_slots, ref dirty_accounts)) =
+                        session_delta
+                    {
+                        let mut w = self
+                            .witness_cache
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        w.advance_session_delta(
+                            sid,
+                            parent_hash,
+                            base_ver,
+                            epoch,
+                            is_inc,
+                            dirty_slots,
+                            dirty_accounts,
+                        );
+                        Some((sid, parent_hash, base_ver, epoch))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let deadline = req
+                    .deadline_ms_from_now
+                    .map(|ms| Instant::now() + Duration::from_millis(ms));
+                let workers = req
+                    .max_threads
+                    .unwrap_or(self.max_threads)
+                    .clamp(1, self.max_threads);
+
+                let (outcomes, witness_hits, witness_misses) = self.run_envelopes_core(
+                    snapshot,
+                    shared_overlay_opt,
+                    shared_fallback,
+                    parsed_envelopes,
+                    session_meta,
+                    parent_hash,
+                    req.chain_id,
+                    block_env,
+                    profile,
+                    skip_witness,
+                    workers,
+                    deadline,
+                );
+
+                Ok(wire_codec::encode_run_r2_resp(&WireRunR2Resp {
+                    flags: 0,
+                    spec_tag,
+                    parent_hash,
+                    witness_hits: witness_hits as u32,
+                    witness_misses: witness_misses as u32,
+                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    missing_code_bundle_ids: Vec::new(),
+                    outcomes,
+                }))
+            }
+        }
+    }
+
     fn execute_r3a_batch(&self, payload_json: &str) -> Result<String> {
         let started = Instant::now();
         let req: R3aBatchRequest = serde_json::from_str(payload_json)
@@ -2812,7 +4374,7 @@ impl EngineCore {
         let (block_env, profile) = build_stream_block_env(&req.target_env)?;
 
         // Grab immutable base snapshot + resolve code bundles under brief read lock.
-        let (snapshot, cycle_overrides_vec, missing_required) = {
+        let (snapshot, batch_overrides, cycle_local_overrides, missing_required) = {
             let guard = self
                 .state
                 .read()
@@ -2852,28 +4414,25 @@ impl EngineCore {
                 .map(|id| id.trim().to_ascii_lowercase())
                 .filter(|id| !guard.code_bundles.contains_key(id.as_str()))
                 .collect();
-            let batch_overrides =
+            let batch_ovs =
                 parse_overrides(&req.state_overrides, &guard.code_bundles, &mut missing_set)?;
 
-            let mut per_cycle_overrides = Vec::with_capacity(req.cycles.len());
+            let mut per_cycle_local = Vec::with_capacity(req.cycles.len());
             for cyc in &req.cycles {
                 if cyc.state_overrides.is_empty() {
-                    per_cycle_overrides.push(batch_overrides.clone());
+                    per_cycle_local.push(Vec::new());
                 } else {
-                    let mut merged = batch_overrides.clone();
-                    let extra = parse_overrides(
+                    per_cycle_local.push(parse_overrides(
                         &cyc.state_overrides,
                         &guard.code_bundles,
                         &mut missing_set,
-                    )?;
-                    merged.extend(extra);
-                    per_cycle_overrides.push(merged);
+                    )?);
                 }
             }
 
             let mut missing_vec: Vec<String> = missing_set.into_iter().collect();
             missing_vec.sort();
-            (snap, per_cycle_overrides, missing_vec)
+            (snap, batch_ovs, per_cycle_local, missing_vec)
         };
 
         if !missing_required.is_empty() {
@@ -2895,15 +4454,17 @@ impl EngineCore {
                 .map_err(|e| err_msg(format!("serialize response failed: {e}")));
         }
 
-        // Flatten all cycle trials, patching `amountIn` directly in Rust memory!
         let mut prepared_trials: Vec<PreparedR3aTrial> = Vec::new();
         let mut cycle_trial_counts: Vec<usize> = Vec::with_capacity(req.cycles.len());
+        let mut cycle_balance_meta: Vec<(Address, Address, Address, Option<U256>)> =
+            Vec::with_capacity(req.cycles.len());
 
         for (cycle_idx, cyc) in req.cycles.iter().enumerate() {
             let profit_token = parse_address(&cyc.profit_token)?;
             let executor = parse_address(&cyc.executor)?;
             let owner = parse_address(&cyc.owner)?;
             let pre_balance_slot = cyc.pre_balance_slot.as_deref().map(parse_u256).transpose()?;
+            cycle_balance_meta.push((profit_token, executor, owner, pre_balance_slot));
             let default_value = match cyc.value.as_deref() {
                 Some(v) => parse_u256(v)?,
                 None => U256::ZERO,
@@ -2918,14 +4479,14 @@ impl EngineCore {
                         Some(v) => parse_u256(v)?,
                         None => default_value,
                     };
-                    let amount_hex = call
-                        .amount_hex
-                        .clone()
-                        .unwrap_or_else(|| format!("0x{trial_idx:x}"));
+                    let amount = match &call.amount_hex {
+                        Some(s) => WireR3aAmount::Text(s.clone()),
+                        None => WireR3aAmount::U256(U256::from(trial_idx)),
+                    };
                     prepared_trials.push(PreparedR3aTrial {
                         cycle_idx,
                         trial_idx,
-                        amount_hex,
+                        amount,
                         profit_token,
                         executor,
                         owner,
@@ -2985,7 +4546,7 @@ impl EngineCore {
                     prepared_trials.push(PreparedR3aTrial {
                         cycle_idx,
                         trial_idx,
-                        amount_hex: format!("{amt:#x}"),
+                        amount: WireR3aAmount::U256(amt),
                         profit_token,
                         executor,
                         owner,
@@ -3007,88 +4568,66 @@ impl EngineCore {
             .unwrap_or(self.max_threads)
             .clamp(1, self.max_threads);
 
-        let trials_arc = Arc::new(prepared_trials);
-        let overrides_arc = Arc::new(cycle_overrides_vec);
-        let snap_arc = snapshot;
-        let benv_arc = Arc::new(block_env);
-        let chain_id = req.chain_id;
+        let shared_overlay_opt = if batch_overrides.is_empty() {
+            None
+        } else {
+            OverlayStreamDb::new(Arc::clone(&snapshot), &batch_overrides)
+                .ok()
+                .map(Arc::new)
+        };
+        let shared_fallback = if shared_overlay_opt.is_some() {
+            Vec::new()
+        } else {
+            batch_overrides
+        };
 
-        let flat_results = self.pool.execute_parallel(
-            trials_arc.len(),
+        let (batch_ok, first_miss, wire_cycles) = self.run_r3a_core(
+            snapshot,
+            shared_overlay_opt,
+            &shared_fallback,
+            &cycle_local_overrides,
+            &cycle_balance_meta,
+            &cycle_trial_counts,
+            prepared_trials,
+            req.chain_id,
+            block_env,
+            profile,
             workers,
-            Arc::new(move |idx| {
-                let trial: &PreparedR3aTrial = &trials_arc[idx];
-                let ovs: &Vec<ParsedOverride> = &overrides_arc[trial.cycle_idx];
-                let out = run_single_r3a_trial(
-                    &snap_arc, ovs, chain_id, &benv_arc, profile, trial, deadline,
-                );
-                (trial.cycle_idx, trial.trial_idx, out)
-            }),
+            deadline,
         );
 
-        let mut grouped: Vec<Vec<Option<R3aTrialOutcome>>> = cycle_trial_counts
+        let cycle_outcomes: Vec<R3aCycleOutcome> = wire_cycles
             .iter()
-            .map(|&n| vec![None; n])
-            .collect();
-        for (c_idx, t_idx, out) in flat_results {
-            grouped[c_idx][t_idx] = Some(out);
-        }
-
-        let mut batch_ok = true;
-        let mut first_miss: Option<(String, Option<String>, Option<String>, Option<String>)> = None;
-        let mut cycle_outcomes = Vec::with_capacity(req.cycles.len());
-
-        for (c_idx, cyc) in req.cycles.iter().enumerate() {
-            let trials: Vec<R3aTrialOutcome> = grouped[c_idx]
-                .drain(..)
-                .map(|t| t.expect("missing r3a trial outcome"))
-                .collect();
-            let mut cyc_ok = true;
-            let mut cyc_miss: Option<(String, Option<String>, Option<String>, Option<String>)> =
-                None;
-            for t in &trials {
-                if !t.ok {
-                    cyc_ok = false;
-                    batch_ok = false;
-                    if cyc_miss.is_none() {
-                        if let Some(cm) = &t.cache_miss {
-                            cyc_miss = Some((
-                                cm.clone(),
-                                t.miss_kind.clone(),
-                                t.miss_address.clone(),
-                                t.miss_slot.clone(),
-                            ));
-                        }
-                    }
-                    if first_miss.is_none() {
-                        if let Some(cm) = &t.cache_miss {
-                            first_miss = Some((
-                                cm.clone(),
-                                t.miss_kind.clone(),
-                                t.miss_address.clone(),
-                                t.miss_slot.clone(),
-                            ));
-                        }
-                    }
+            .zip(req.cycles.iter())
+            .map(|(wc, cyc)| {
+                let (cm, mk, ma, ms) = match &wc.miss {
+                    Some(m) => (
+                        Some(m.message.clone()),
+                        Some(miss_kind_str(m.kind).to_string()),
+                        m.address.map(|a| format!("{a:#x}")),
+                        m.slot.map(|s| format!("{s:#066x}")),
+                    ),
+                    None => (None, None, None, None),
+                };
+                R3aCycleOutcome {
+                    id: cyc.id.clone(),
+                    ok: wc.ok,
+                    cache_miss: cm,
+                    miss_kind: mk,
+                    miss_address: ma,
+                    miss_slot: ms,
+                    trials: wc.trials.iter().map(wire_r3a_trial_to_json).collect(),
                 }
-            }
-            let (cm, mk, ma, ms) = match cyc_miss {
-                Some((a, b, c, d)) => (Some(a), b, c, d),
-                None => (None, None, None, None),
-            };
-            cycle_outcomes.push(R3aCycleOutcome {
-                id: cyc.id.clone(),
-                ok: cyc_ok,
-                cache_miss: cm,
-                miss_kind: mk,
-                miss_address: ma,
-                miss_slot: ms,
-                trials,
-            });
-        }
+            })
+            .collect();
 
         let (top_cm, top_mk, top_ma, top_ms) = match first_miss {
-            Some((a, b, c, d)) => (Some(a), b, c, d),
+            Some(m) => (
+                Some(m.message),
+                Some(miss_kind_str(m.kind).to_string()),
+                m.address.map(|a| format!("{a:#x}")),
+                m.slot.map(|s| format!("{s:#066x}")),
+            ),
             None => (None, None, None, None),
         };
 
@@ -3107,6 +4646,656 @@ impl EngineCore {
             cycles: cycle_outcomes,
         };
         serde_json::to_string(&resp).map_err(|e| err_msg(format!("serialize response failed: {e}")))
+    }
+
+    /// Zero-copy binary R3a batch execution with stateful frame diff, pre-registered R3a template
+    /// IDs, shared per-cycle `OverlayStreamDb`, hoisted pre-balance, and thread-local arena reuse.
+    fn execute_r3a_batch_bin(&self, payload: &[u8]) -> Result<Vec<u8>> {
+        let started = Instant::now();
+        let req = wire_codec::decode_run_r3a_req(payload)
+            .map_err(|e| err_msg(format!("invalid binary executeR3aBatch payload: {e}")))?;
+        if req.chain_id != MAINNET_CHAIN_ID {
+            return Err(err_msg(format!(
+                "executeR3aBatchBin only supports Ethereum mainnet chainId={}, got {}",
+                MAINNET_CHAIN_ID, req.chain_id
+            )));
+        }
+        let parent_hash = req.parent_hash;
+        let (block_env, profile) = build_wire_block_env(&req.target_env)?;
+        let spec_tag = spec_to_tag(profile.spec);
+        let has_session = (req.flags & R3A_FLAG_HAS_SESSION) != 0;
+        let reset_session = (req.flags & R3A_FLAG_RESET_SESSION) != 0;
+
+        enum R3aPrep {
+            MissingBundles(Vec<String>),
+            Ready {
+                snapshot: Arc<StreamBaseCache>,
+                shared_overlay_opt: Option<Arc<OverlayStreamDb>>,
+                shared_fallback: Vec<ParsedOverride>,
+                cycle_local_overrides: Vec<Vec<ParsedOverride>>,
+                cycle_balance_meta: Vec<(Address, Address, Address, Option<U256>)>,
+                cycle_trial_counts: Vec<usize>,
+                prepared_trials: Vec<PreparedR3aTrial>,
+            },
+        }
+
+        let prep = {
+            let mut guard = self
+                .state
+                .write()
+                .map_err(|_| err_msg("inproc revm state lock poisoned"))?;
+            let active_info = match &guard.active {
+                Some(a)
+                    if a.chain_id == req.chain_id
+                        && a.parent_hash == parent_hash
+                        && a.target_number == req.target_env.number =>
+                {
+                    Some((Arc::clone(&a.snapshot), a.base_version))
+                }
+                _ => None,
+            };
+            let Some((snapshot, base_version)) = active_info else {
+                drop(guard);
+                return Ok(wire_codec::encode_run_r3a_resp(&WireRunR3aResp {
+                    flags: R3A_RESP_FLAG_STALE_PARENT,
+                    spec_tag,
+                    parent_hash,
+                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    missing_code_bundle_ids: Vec::new(),
+                    top_miss: None,
+                    cycles: Vec::new(),
+                }));
+            };
+
+            if matches!(req.shared_overrides, WireSharedOverrides::Diff(_)) {
+                let ok = has_session
+                    && !reset_session
+                    && guard
+                        .sessions
+                        .get(&req.session_id)
+                        .is_some_and(|s| s.parent_hash == parent_hash);
+                if !ok {
+                    drop(guard);
+                    return Ok(wire_codec::encode_run_r3a_resp(&WireRunR3aResp {
+                        flags: R3A_RESP_FLAG_NEED_FULL_FRAME,
+                        spec_tag,
+                        parent_hash,
+                        exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        missing_code_bundle_ids: Vec::new(),
+                        top_miss: None,
+                        cycles: Vec::new(),
+                    }));
+                }
+            }
+
+            let mut missing_set: HashSet<String> = req
+                .required_code_bundle_ids
+                .iter()
+                .map(WireBundleId::normalized_string)
+                .filter(|id| !guard.code_bundles.contains_key(id.as_str()))
+                .collect();
+
+            let parsed_shared = match &req.shared_overrides {
+                WireSharedOverrides::Full(list) => {
+                    parse_wire_overrides(list, &guard.code_bundles, &mut missing_set)?
+                }
+                WireSharedOverrides::Diff(diff) => {
+                    parse_wire_overrides(&diff.upserted_overrides, &guard.code_bundles, &mut missing_set)?
+                }
+            };
+
+            let mut cycle_local_overrides = Vec::with_capacity(req.cycles.len());
+            let mut cycle_balance_meta = Vec::with_capacity(req.cycles.len());
+            let mut cycle_trial_counts = Vec::with_capacity(req.cycles.len());
+            let mut prepared_trials = Vec::new();
+
+            for (cycle_idx, cyc) in req.cycles.iter().enumerate() {
+                cycle_local_overrides.push(parse_wire_overrides(
+                    &cyc.local_overrides,
+                    &guard.code_bundles,
+                    &mut missing_set,
+                )?);
+                cycle_balance_meta.push((
+                    cyc.profit_token,
+                    cyc.executor,
+                    cyc.owner,
+                    cyc.pre_balance_slot,
+                ));
+                let default_gas_price = u128::from(cyc.gas_price.unwrap_or(block_env.basefee));
+
+                match &cyc.body {
+                    WireR3aCycleBody::ExplicitCalls(calls) => {
+                        cycle_trial_counts.push(calls.len());
+                        for (trial_idx, c) in calls.iter().enumerate() {
+                            let amount = c
+                                .amount
+                                .clone()
+                                .unwrap_or_else(|| WireR3aAmount::U256(U256::from(trial_idx)));
+                            prepared_trials.push(PreparedR3aTrial {
+                                cycle_idx,
+                                trial_idx,
+                                amount,
+                                profit_token: cyc.profit_token,
+                                executor: cyc.executor,
+                                owner: cyc.owner,
+                                pre_balance_slot: cyc.pre_balance_slot,
+                                calldata: c.data.clone(),
+                                value: c.value.unwrap_or(cyc.value),
+                                gas_limit: c.gas_limit.unwrap_or(cyc.gas_limit),
+                                gas_price: c
+                                    .gas_price
+                                    .map(u128::from)
+                                    .unwrap_or(default_gas_price),
+                            });
+                        }
+                    }
+                    WireR3aCycleBody::TemplateId {
+                        template_id,
+                        amounts,
+                    } => {
+                        let tid = *template_id as usize;
+                        let tmpl = if tid > 0 {
+                            guard.r3a_templates.get(tid - 1)
+                        } else {
+                            None
+                        }
+                        .ok_or_else(|| {
+                            err_msg(format!(
+                                "unknown R3a templateId {template_id} for cycle {}",
+                                cyc.id
+                            ))
+                        })?;
+                        cycle_trial_counts.push(amounts.len());
+                        for (trial_idx, &amt) in amounts.iter().enumerate() {
+                            if !tmpl.patch_offsets16.is_empty() && amt > U256::from(u128::MAX) {
+                                return Err(err_msg(format!(
+                                    "cycle {} amount {amt:#x} exceeds uint128 for patchOffsets16",
+                                    cyc.id
+                                )));
+                            }
+                            let be32 = amt.to_be_bytes::<32>();
+                            let mut patched = tmpl.template_calldata.clone();
+                            for &off in &tmpl.patch_offsets16 {
+                                patched[off..off + 16].copy_from_slice(&be32[16..32]);
+                            }
+                            for &off in &tmpl.patch_offsets32 {
+                                patched[off..off + 32].copy_from_slice(&be32);
+                            }
+                            prepared_trials.push(PreparedR3aTrial {
+                                cycle_idx,
+                                trial_idx,
+                                amount: WireR3aAmount::U256(amt),
+                                profit_token: cyc.profit_token,
+                                executor: cyc.executor,
+                                owner: cyc.owner,
+                                pre_balance_slot: cyc.pre_balance_slot,
+                                calldata: Bytes::from(patched),
+                                value: cyc.value,
+                                gas_limit: cyc.gas_limit,
+                                gas_price: default_gas_price,
+                            });
+                        }
+                    }
+                    WireR3aCycleBody::InlineTemplate {
+                        patch_offsets16,
+                        patch_offsets32,
+                        template_calldata,
+                        amounts,
+                    } => {
+                        for &off_u32 in patch_offsets16 {
+                            let off = off_u32 as usize;
+                            if off + 16 > template_calldata.len() {
+                                return Err(err_msg(format!(
+                                    "cycle {} patchOffsets16 offset {off} + 16 exceeds template len {}",
+                                    cyc.id,
+                                    template_calldata.len()
+                                )));
+                            }
+                        }
+                        for &off_u32 in patch_offsets32 {
+                            let off = off_u32 as usize;
+                            if off + 32 > template_calldata.len() {
+                                return Err(err_msg(format!(
+                                    "cycle {} patchOffsets32 offset {off} + 32 exceeds template len {}",
+                                    cyc.id,
+                                    template_calldata.len()
+                                )));
+                            }
+                        }
+                        cycle_trial_counts.push(amounts.len());
+                        for (trial_idx, &amt) in amounts.iter().enumerate() {
+                            if !patch_offsets16.is_empty() && amt > U256::from(u128::MAX) {
+                                return Err(err_msg(format!(
+                                    "cycle {} amount {amt:#x} exceeds uint128 for patchOffsets16",
+                                    cyc.id
+                                )));
+                            }
+                            let be32 = amt.to_be_bytes::<32>();
+                            let mut patched = template_calldata.clone();
+                            for &off_u32 in patch_offsets16 {
+                                let off = off_u32 as usize;
+                                patched[off..off + 16].copy_from_slice(&be32[16..32]);
+                            }
+                            for &off_u32 in patch_offsets32 {
+                                let off = off_u32 as usize;
+                                patched[off..off + 32].copy_from_slice(&be32);
+                            }
+                            prepared_trials.push(PreparedR3aTrial {
+                                cycle_idx,
+                                trial_idx,
+                                amount: WireR3aAmount::U256(amt),
+                                profit_token: cyc.profit_token,
+                                executor: cyc.executor,
+                                owner: cyc.owner,
+                                pre_balance_slot: cyc.pre_balance_slot,
+                                calldata: Bytes::from(patched),
+                                value: cyc.value,
+                                gas_limit: cyc.gas_limit,
+                                gas_price: default_gas_price,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if !missing_set.is_empty() {
+                let mut missing: Vec<String> = missing_set.into_iter().collect();
+                missing.sort();
+                R3aPrep::MissingBundles(missing)
+            } else {
+                let (shared_overlay_opt, shared_fallback) = match &req.shared_overrides {
+                    WireSharedOverrides::Diff(WireFrameDiff {
+                        removed_addrs,
+                        removed_slots,
+                        ..
+                    }) => {
+                        let sess = guard
+                            .sessions
+                            .get_mut(&req.session_id)
+                            .expect("checked session exists");
+                        let (_, _, ov_opt, fb) = sess.apply_diff(
+                            base_version,
+                            &snapshot,
+                            removed_addrs,
+                            removed_slots,
+                            parsed_shared,
+                        );
+                        (ov_opt, fb)
+                    }
+                    WireSharedOverrides::Full(_) => {
+                        if has_session {
+                            let prev_epoch = guard
+                                .sessions
+                                .get(&req.session_id)
+                                .map(|s| s.epoch)
+                                .unwrap_or(0);
+                            let (sess, ov_opt, fb) = StreamFrameSession::from_full(
+                                parent_hash,
+                                prev_epoch,
+                                base_version,
+                                &snapshot,
+                                parsed_shared,
+                            );
+                            guard.sessions.insert(req.session_id, sess);
+                            (ov_opt, fb)
+                        } else {
+                            let ov_opt = if parsed_shared.is_empty() {
+                                None
+                            } else {
+                                OverlayStreamDb::new(Arc::clone(&snapshot), &parsed_shared)
+                                    .ok()
+                                    .map(Arc::new)
+                            };
+                            let fb = if ov_opt.is_some() {
+                                Vec::new()
+                            } else {
+                                parsed_shared
+                            };
+                            (ov_opt, fb)
+                        }
+                    }
+                };
+                R3aPrep::Ready {
+                    snapshot,
+                    shared_overlay_opt,
+                    shared_fallback,
+                    cycle_local_overrides,
+                    cycle_balance_meta,
+                    cycle_trial_counts,
+                    prepared_trials,
+                }
+            }
+        };
+
+        match prep {
+            R3aPrep::MissingBundles(missing) => {
+                Ok(wire_codec::encode_run_r3a_resp(&WireRunR3aResp {
+                    flags: 0,
+                    spec_tag,
+                    parent_hash,
+                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    missing_code_bundle_ids: missing,
+                    top_miss: None,
+                    cycles: Vec::new(),
+                }))
+            }
+            R3aPrep::Ready {
+                snapshot,
+                shared_overlay_opt,
+                shared_fallback,
+                cycle_local_overrides,
+                cycle_balance_meta,
+                cycle_trial_counts,
+                prepared_trials,
+            } => {
+                let deadline = req
+                    .deadline_ms_from_now
+                    .map(|ms| Instant::now() + Duration::from_millis(ms));
+                let workers = req
+                    .max_threads
+                    .unwrap_or(self.max_threads)
+                    .clamp(1, self.max_threads);
+
+                let (batch_ok, first_miss, cycles) = self.run_r3a_core(
+                    snapshot,
+                    shared_overlay_opt,
+                    &shared_fallback,
+                    &cycle_local_overrides,
+                    &cycle_balance_meta,
+                    &cycle_trial_counts,
+                    prepared_trials,
+                    req.chain_id,
+                    block_env,
+                    profile,
+                    workers,
+                    deadline,
+                );
+
+                Ok(wire_codec::encode_run_r3a_resp(&WireRunR3aResp {
+                    flags: if batch_ok { R3A_RESP_FLAG_OK } else { 0 },
+                    spec_tag,
+                    parent_hash,
+                    exec_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    missing_code_bundle_ids: Vec::new(),
+                    top_miss: first_miss,
+                    cycles,
+                }))
+            }
+        }
+    }
+
+    fn apply_base_block_bin(&self, payload: &[u8]) -> Result<Vec<u8>> {
+        let req = wire_codec::decode_apply_base_block_req(payload)
+            .map_err(|e| err_msg(format!("invalid binary applyBaseBlock payload: {e}")))?;
+        if req.chain_id != MAINNET_CHAIN_ID {
+            return Err(err_msg(format!(
+                "applyBaseBlockBin only supports Ethereum mainnet chainId={}, got {}",
+                MAINNET_CHAIN_ID, req.chain_id
+            )));
+        }
+        let parent_hash = req.parent_hash;
+        let (_block_env, profile) = build_wire_block_env(&req.target_env)?;
+
+        // Strict keccak256 content-hash integrity check on all code bundles before mutating state.
+        let mut validated_bundles: Vec<(String, (B256, Bytecode))> =
+            Vec::with_capacity(req.code_bundles.len());
+        for bundle in &req.code_bundles {
+            let actual_hash = keccak256(&bundle.code);
+            let declared_id = match &bundle.id {
+                WireBundleId::Hash(h) => *h,
+                WireBundleId::Text(s) => parse_b256(s)?,
+            };
+            if actual_hash != declared_id {
+                return Err(err_msg(format!(
+                    "codeBundleId mismatch: declared {declared_id:#x} != keccak256(code) {actual_hash:#x}"
+                )));
+            }
+            validated_bundles.push((
+                format!("{declared_id:#x}"),
+                (actual_hash, build_bytecode(bundle.code.clone())?),
+            ));
+        }
+
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| err_msg("inproc revm state lock poisoned"))?;
+
+        let changeset = validate_wire_base_entries(
+            &guard.persistent_codes,
+            req.is_reorg,
+            &req.base_accounts,
+            &req.base_storage,
+            &req.base_block_hashes,
+        )?;
+        let has_block_hashes = !changeset.block_hashes.is_empty();
+
+        if req.is_reorg {
+            guard.persistent_codes.clear();
+        }
+        for (id, bc) in validated_bundles {
+            guard.code_bundles.insert(id, bc);
+        }
+
+        let same_block = guard.active.as_ref().is_some_and(|a| {
+            a.chain_id == req.chain_id
+                && a.parent_hash == parent_hash
+                && a.target_number == req.target_env.number
+        });
+
+        let (applied_accounts, applied_storage) = if same_block && !req.is_reorg {
+            let state = &mut *guard;
+            let active = state.active.as_mut().expect("checked same_block");
+            let counts = commit_base_changeset(
+                &mut active.base_cache,
+                &mut state.persistent_codes,
+                changeset,
+            );
+            if counts.0 > 0 || counts.1 > 0 || has_block_hashes {
+                active.base_version = active.base_version.wrapping_add(1).max(1);
+                active.snapshot = Arc::new(active.base_cache.clone());
+            }
+            counts
+        } else {
+            let mut base_cache = StreamBaseCache::default();
+            let counts = commit_base_changeset(
+                &mut base_cache,
+                &mut guard.persistent_codes,
+                changeset,
+            );
+            let snapshot = Arc::new(base_cache.clone());
+            guard.active = Some(ActiveStreamBlock {
+                chain_id: req.chain_id,
+                parent_hash,
+                target_number: req.target_env.number,
+                base_version: 1,
+                base_cache,
+                snapshot,
+            });
+            guard.sessions.clear();
+            let mut w = self
+                .witness_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            w.clear_for_block(parent_hash);
+            counts
+        };
+
+        let mut known_bundle_ids: Vec<String> = guard.code_bundles.keys().cloned().collect();
+        known_bundle_ids.sort();
+        let mut cached_code_addresses: Vec<Address> =
+            guard.persistent_codes.map.keys().copied().collect();
+        cached_code_addresses.sort();
+
+        Ok(wire_codec::encode_apply_base_block_resp(
+            &WireApplyBaseBlockResp {
+                spec_tag: spec_to_tag(profile.spec),
+                parent_hash,
+                applied_accounts: applied_accounts as u32,
+                applied_storage: applied_storage as u32,
+                known_code_bundle_ids: known_bundle_ids,
+                cached_code_addresses,
+            },
+        ))
+    }
+
+    fn merge_learned_patch_bin(&self, payload: &[u8]) -> Result<Vec<u8>> {
+        let req = wire_codec::decode_merge_learned_patch_req(payload)
+            .map_err(|e| err_msg(format!("invalid binary mergeLearnedPatch payload: {e}")))?;
+        let parent_hash = req.parent_hash;
+
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| err_msg("inproc revm state lock poisoned"))?;
+
+        let active_matches = guard
+            .active
+            .as_ref()
+            .is_some_and(|a| a.parent_hash == parent_hash);
+        if !active_matches {
+            let active_parent = guard
+                .active
+                .as_ref()
+                .map(|a| a.parent_hash)
+                .unwrap_or(parent_hash);
+            return Ok(wire_codec::encode_merge_learned_patch_resp(
+                &WireMergeLearnedPatchResp {
+                    stale_parent: true,
+                    parent_hash: active_parent,
+                    applied_accounts: 0,
+                    applied_storage: 0,
+                    cached_code_addresses: Vec::new(),
+                },
+            ));
+        }
+
+        let changeset = validate_wire_base_entries(
+            &guard.persistent_codes,
+            false,
+            &req.accounts,
+            &req.storage,
+            &req.block_hashes,
+        )?;
+        let has_block_hashes = !changeset.block_hashes.is_empty();
+        let state = &mut *guard;
+        let active = state.active.as_mut().expect("checked active_matches");
+        let (applied_accounts, applied_storage) = commit_base_changeset(
+            &mut active.base_cache,
+            &mut state.persistent_codes,
+            changeset,
+        );
+        if applied_accounts > 0 || applied_storage > 0 || has_block_hashes {
+            active.base_version = active.base_version.wrapping_add(1).max(1);
+            active.snapshot = Arc::new(active.base_cache.clone());
+        }
+        let mut cached_code_addresses: Vec<Address> =
+            state.persistent_codes.map.keys().copied().collect();
+        cached_code_addresses.sort();
+
+        Ok(wire_codec::encode_merge_learned_patch_resp(
+            &WireMergeLearnedPatchResp {
+                stale_parent: false,
+                parent_hash,
+                applied_accounts: applied_accounts as u32,
+                applied_storage: applied_storage as u32,
+                cached_code_addresses,
+            },
+        ))
+    }
+
+    fn register_probe_templates_bin(&self, payload: &[u8]) -> Result<Vec<u8>> {
+        let defs = wire_codec::decode_register_probe_templates_req(payload)
+            .map_err(|e| err_msg(format!("invalid registerProbeTemplatesBin payload: {e}")))?;
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| err_msg("inproc revm state lock poisoned"))?;
+        if guard.probe_templates.len().saturating_add(defs.len()) > MAX_REGISTERED_TEMPLATES {
+            return Err(err_msg(format!(
+                "probe template registry limit ({MAX_REGISTERED_TEMPLATES}) exceeded"
+            )));
+        }
+        let mut out = Vec::with_capacity(defs.len() * 4);
+        for d in defs {
+            guard.probe_templates.push(RegisteredProbeTemplate {
+                from: d.from,
+                to: d.to,
+                value: d.value,
+                default_gas_limit: d.default_gas_limit,
+                data: d.data,
+                cached_single_hash: RwLock::new(None),
+            });
+            let id = guard.probe_templates.len() as u32;
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+        Ok(out)
+    }
+
+    fn register_r3a_templates_bin(&self, payload: &[u8]) -> Result<Vec<u8>> {
+        let defs = wire_codec::decode_register_r3a_templates_req(payload)
+            .map_err(|e| err_msg(format!("invalid registerR3aTemplatesBin payload: {e}")))?;
+        let mut validated = Vec::with_capacity(defs.len());
+        for (i, d) in defs.into_iter().enumerate() {
+            let p16: Vec<usize> = d.patch_offsets16.into_iter().map(|x| x as usize).collect();
+            let p32: Vec<usize> = d.patch_offsets32.into_iter().map(|x| x as usize).collect();
+            for &off in &p16 {
+                if off + 16 > d.template_calldata.len() {
+                    return Err(err_msg(format!(
+                        "r3a template {i} patchOffsets16 offset {off} + 16 exceeds len {}",
+                        d.template_calldata.len()
+                    )));
+                }
+            }
+            for &off in &p32 {
+                if off + 32 > d.template_calldata.len() {
+                    return Err(err_msg(format!(
+                        "r3a template {i} patchOffsets32 offset {off} + 32 exceeds len {}",
+                        d.template_calldata.len()
+                    )));
+                }
+            }
+            validated.push(RegisteredR3aTemplate {
+                patch_offsets16: p16,
+                patch_offsets32: p32,
+                template_calldata: d.template_calldata,
+            });
+        }
+
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| err_msg("inproc revm state lock poisoned"))?;
+        if guard.r3a_templates.len().saturating_add(validated.len()) > MAX_REGISTERED_TEMPLATES {
+            return Err(err_msg(format!(
+                "r3a template registry limit ({MAX_REGISTERED_TEMPLATES}) exceeded"
+            )));
+        }
+        let mut out = Vec::with_capacity(validated.len() * 4);
+        for t in validated {
+            guard.r3a_templates.push(t);
+            let id = guard.r3a_templates.len() as u32;
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+        Ok(out)
+    }
+
+    fn reset_stream_session(&self, session_id: u32) -> Result<bool> {
+        let existed = {
+            let mut guard = self
+                .state
+                .write()
+                .map_err(|_| err_msg("inproc revm state lock poisoned"))?;
+            guard.sessions.remove(&session_id).is_some()
+        };
+        {
+            let mut w = self
+                .witness_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            w.reset_session(session_id);
+        }
+        Ok(existed)
     }
 }
 
@@ -3129,6 +5318,25 @@ impl Task for ExecuteEnvelopesTask {
     }
 }
 
+pub struct ExecuteEnvelopesBinTask {
+    core: Arc<EngineCore>,
+    payload: Vec<u8>,
+}
+
+#[napi]
+impl Task for ExecuteEnvelopesBinTask {
+    type Output = Vec<u8>;
+    type JsValue = Buffer;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        self.core.execute_envelopes_bin(&self.payload)
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(Buffer::from(output))
+    }
+}
+
 pub struct ExecuteR3aBatchTask {
     core: Arc<EngineCore>,
     payload_json: String,
@@ -3145,6 +5353,25 @@ impl Task for ExecuteR3aBatchTask {
 
     fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
         Ok(output)
+    }
+}
+
+pub struct ExecuteR3aBatchBinTask {
+    core: Arc<EngineCore>,
+    payload: Vec<u8>,
+}
+
+#[napi]
+impl Task for ExecuteR3aBatchBinTask {
+    type Output = Vec<u8>;
+    type JsValue = Buffer;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        self.core.execute_r3a_batch_bin(&self.payload)
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(Buffer::from(output))
     }
 }
 
@@ -3167,7 +5394,7 @@ impl InProcessRevmEngine {
         Self {
             core: Arc::new(EngineCore {
                 state: RwLock::new(EngineState::default()),
-                witness_cache: Arc::new(Mutex::new(ProbeWitnessLru::new(clamped_witness))),
+                witness_cache: Arc::new(RwLock::new(ProbeWitnessLru::new(clamped_witness))),
                 pool: ComputePool::new(clamped_threads),
                 max_threads: clamped_threads,
             }),
@@ -3199,6 +5426,39 @@ impl InProcessRevmEngine {
             .map_err(|_| err_msg("inproc revm state lock poisoned"))?;
         guard.code_bundles.insert(norm_id, (actual, bc));
         Ok(true)
+    }
+
+    #[napi]
+    pub fn register_probe_templates_bin(&self, payload: Buffer) -> Result<Buffer> {
+        self.core
+            .register_probe_templates_bin(payload.as_ref())
+            .map(Buffer::from)
+    }
+
+    #[napi(js_name = "registerR3aTemplatesBin")]
+    pub fn register_r3a_templates_bin(&self, payload: Buffer) -> Result<Buffer> {
+        self.core
+            .register_r3a_templates_bin(payload.as_ref())
+            .map(Buffer::from)
+    }
+
+    #[napi]
+    pub fn reset_stream_session(&self, session_id: u32) -> Result<bool> {
+        self.core.reset_stream_session(session_id)
+    }
+
+    #[napi]
+    pub fn apply_base_block_bin(&self, payload: Buffer) -> Result<Buffer> {
+        self.core
+            .apply_base_block_bin(payload.as_ref())
+            .map(Buffer::from)
+    }
+
+    #[napi]
+    pub fn merge_learned_patch_bin(&self, payload: Buffer) -> Result<Buffer> {
+        self.core
+            .merge_learned_patch_bin(payload.as_ref())
+            .map(Buffer::from)
     }
 
     #[napi]
@@ -3267,6 +5527,7 @@ impl InProcessRevmEngine {
                 changeset,
             );
             if counts.0 > 0 || counts.1 > 0 || has_block_hashes {
+                active.base_version = active.base_version.wrapping_add(1).max(1);
                 active.snapshot = Arc::new(active.base_cache.clone());
             }
             counts
@@ -3282,14 +5543,16 @@ impl InProcessRevmEngine {
                 chain_id: req.chain_id,
                 parent_hash,
                 target_number: req.target_env.number,
+                base_version: 1,
                 base_cache,
                 snapshot,
             });
+            guard.sessions.clear();
             // Reset per-block ProbeWitness LRU whenever parentHash changes or on reorg!
             let mut w = self
                 .core
                 .witness_cache
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner());
             w.clear_for_block(parent_hash);
             counts
@@ -3379,6 +5642,7 @@ impl InProcessRevmEngine {
             changeset,
         );
         if applied_accounts > 0 || applied_storage > 0 || has_block_hashes {
+            active.base_version = active.base_version.wrapping_add(1).max(1);
             active.snapshot = Arc::new(active.base_cache.clone());
         }
         let cached_code_addresses = state.persistent_codes.sorted_addresses();
@@ -3417,10 +5681,46 @@ impl InProcessRevmEngine {
     }
 
     #[napi]
+    pub fn execute_envelopes_bin(&self, payload: Buffer) -> Result<Buffer> {
+        self.core
+            .execute_envelopes_bin(payload.as_ref())
+            .map(Buffer::from)
+    }
+
+    #[napi]
+    pub fn execute_envelopes_bin_async(
+        &self,
+        payload: Buffer,
+    ) -> AsyncTask<ExecuteEnvelopesBinTask> {
+        AsyncTask::new(ExecuteEnvelopesBinTask {
+            core: Arc::clone(&self.core),
+            payload: payload.as_ref().to_vec(),
+        })
+    }
+
+    #[napi]
     pub fn execute_r3a_batch_async(&self, payload_json: String) -> AsyncTask<ExecuteR3aBatchTask> {
         AsyncTask::new(ExecuteR3aBatchTask {
             core: Arc::clone(&self.core),
             payload_json,
+        })
+    }
+
+    #[napi(js_name = "executeR3aBatchBin")]
+    pub fn execute_r3a_batch_bin(&self, payload: Buffer) -> Result<Buffer> {
+        self.core
+            .execute_r3a_batch_bin(payload.as_ref())
+            .map(Buffer::from)
+    }
+
+    #[napi(js_name = "executeR3aBatchBinAsync")]
+    pub fn execute_r3a_batch_bin_async(
+        &self,
+        payload: Buffer,
+    ) -> AsyncTask<ExecuteR3aBatchBinTask> {
+        AsyncTask::new(ExecuteR3aBatchBinTask {
+            core: Arc::clone(&self.core),
+            payload: payload.as_ref().to_vec(),
         })
     }
 
@@ -3429,7 +5729,7 @@ impl InProcessRevmEngine {
         let stats = self
             .core
             .witness_cache
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .stats_snapshot();
         serde_json::to_string(&stats).unwrap_or_else(|_| "{}".to_string())
@@ -3437,6 +5737,11 @@ impl InProcessRevmEngine {
 
     #[napi]
     pub fn supports_skip_witness(&self) -> bool {
+        true
+    }
+
+    #[napi]
+    pub fn supports_binary_wire(&self) -> bool {
         true
     }
 }
@@ -3495,14 +5800,14 @@ mod tests {
         assert_eq!(eng.core.max_threads, MAX_INPROC_COMPUTE_THREADS);
         assert_eq!(eng.core.pool.max_threads, MAX_INPROC_COMPUTE_THREADS);
         assert_eq!(
-            eng.core.witness_cache.lock().unwrap().max_entries,
+            eng.core.witness_cache.read().unwrap().max_entries,
             HARD_MAX_WITNESS_ENTRIES
         );
 
         let eng_default = InProcessRevmEngine::new(None, None);
         assert_eq!(eng_default.core.max_threads, DEFAULT_INPROC_COMPUTE_THREADS);
         assert_eq!(
-            eng_default.core.witness_cache.lock().unwrap().max_entries,
+            eng_default.core.witness_cache.read().unwrap().max_entries,
             DEFAULT_MAX_WITNESS_ENTRIES
         );
 
@@ -4568,5 +6873,734 @@ mod tests {
         assert!(pre_refund_inner > 0);
         // SSTORE clear refunded gas at tx end, so intrinsic (21052) + pre_refund_inner > gas_used!
         assert!(21_052 + pre_refund_inner > gas_used);
+    }
+
+    #[test]
+    fn phase1_binary_slot_incremental_witness_and_frame_diff_parity() {
+        use crate::wire_codec::*;
+
+        let eng_bin = InProcessRevmEngine::new(Some(3), Some(1024));
+        let eng_leg = InProcessRevmEngine::new(Some(3), Some(1024));
+        assert!(eng_bin.supports_binary_wire());
+
+        // Contract reads slot 0 and returns 32B word: PUSH0 SLOAD PUSH0 MSTORE PUSH1 32 PUSH0 RETURN
+        let sload0_bytes = hex::decode("5f545f5260205ff3").unwrap();
+        let owner_addr = parse_address(OWNER).unwrap();
+        let cb_addr = parse_address(COINBASE_BOMBORA).unwrap();
+        let parent_a = parse_b256(PARENT_A).unwrap();
+        let c1 = Address::from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xd0, 0x01]);
+        let c2 = Address::from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xd0, 0x02]);
+        let c3 = Address::from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xd0, 0x03]);
+
+        let wire_env = WireTargetEnv {
+            number: 26_676_200,
+            timestamp: 1_797_825_182,
+            gas_limit: 36_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            fee_recipient: cb_addr,
+            prevrandao: Some(B256::repeat_byte(0x11)),
+            excess_blob_gas: 0,
+        };
+
+        // Init binary engine via binary `apply_base_block_bin`.
+        let base_req = WireApplyBaseBlockReq {
+            is_reorg: false,
+            chain_id: 1,
+            parent_hash: parent_a,
+            target_env: wire_env.clone(),
+            code_bundles: vec![],
+            base_accounts: vec![
+                WireBaseAccount {
+                    address: owner_addr,
+                    exists: None,
+                    balance: Some(U256::from(10_000_000_000_000_000_000_000u128)),
+                    nonce: Some(1),
+                    code: None,
+                    reuse_cached_code: false,
+                },
+                WireBaseAccount {
+                    address: cb_addr,
+                    exists: Some(true),
+                    balance: Some(U256::ZERO),
+                    nonce: Some(0),
+                    code: None,
+                    reuse_cached_code: false,
+                },
+                WireBaseAccount {
+                    address: c1,
+                    exists: None,
+                    balance: Some(U256::ZERO),
+                    nonce: Some(1),
+                    code: Some(sload0_bytes.clone()),
+                    reuse_cached_code: false,
+                },
+                WireBaseAccount {
+                    address: c2,
+                    exists: None,
+                    balance: Some(U256::ZERO),
+                    nonce: Some(1),
+                    code: Some(sload0_bytes.clone()),
+                    reuse_cached_code: false,
+                },
+                WireBaseAccount {
+                    address: c3,
+                    exists: None,
+                    balance: Some(U256::ZERO),
+                    nonce: Some(1),
+                    code: Some(sload0_bytes.clone()),
+                    reuse_cached_code: false,
+                },
+            ],
+            base_storage: vec![
+                (c1, U256::ZERO, U256::from(10)),
+                (c2, U256::ZERO, U256::from(20)),
+                (c3, U256::ZERO, U256::from(30)),
+            ],
+            base_block_hashes: vec![],
+        };
+        let base_resp_bytes = eng_bin
+            .core
+            .apply_base_block_bin(&encode_apply_base_block_req(&base_req))
+            .unwrap();
+        let base_resp = decode_apply_base_block_resp(&base_resp_bytes).unwrap();
+        assert_eq!(base_resp.applied_accounts, 5);
+        assert_eq!(base_resp.applied_storage, 3);
+
+        // Init legacy engine identically via JSON.
+        eng_leg
+            .apply_base_block(
+                json!({
+                    "chainId": 1,
+                    "parentHash": PARENT_A,
+                    "targetEnv": base_env_json(COINBASE_BOMBORA),
+                    "baseAccounts": [
+                        { "address": OWNER, "balance": "0x21e19e0c9bab2400000", "nonce": 1 },
+                        { "address": COINBASE_BOMBORA, "balance": "0x0", "nonce": 0, "exists": true },
+                        { "address": format!("{c1:#x}"), "balance": "0x0", "nonce": 1, "code": "0x5f545f5260205ff3" },
+                        { "address": format!("{c2:#x}"), "balance": "0x0", "nonce": 1, "code": "0x5f545f5260205ff3" },
+                        { "address": format!("{c3:#x}"), "balance": "0x0", "nonce": 1, "code": "0x5f545f5260205ff3" }
+                    ],
+                    "baseStorage": [
+                        { "address": format!("{c1:#x}"), "slot": slot_hex(0), "value": slot_hex(10) },
+                        { "address": format!("{c2:#x}"), "slot": slot_hex(0), "value": slot_hex(20) },
+                        { "address": format!("{c3:#x}"), "slot": slot_hex(0), "value": slot_hex(30) }
+                    ]
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        // Pre-register probe templates for c1, c2, c3!
+        let tmpl_ids_raw = eng_bin
+            .core
+            .register_probe_templates_bin(&encode_register_probe_templates_req(&[
+                WireProbeTemplateDef {
+                    from: owner_addr,
+                    to: c1,
+                    value: U256::ZERO,
+                    default_gas_limit: 100_000,
+                    data: Bytes::from_static(&[0x01]),
+                },
+                WireProbeTemplateDef {
+                    from: owner_addr,
+                    to: c2,
+                    value: U256::ZERO,
+                    default_gas_limit: 100_000,
+                    data: Bytes::from_static(&[0x02]),
+                },
+                WireProbeTemplateDef {
+                    from: owner_addr,
+                    to: c3,
+                    value: U256::ZERO,
+                    default_gas_limit: 100_000,
+                    data: Bytes::from_static(&[0x03]),
+                },
+            ]))
+            .unwrap();
+        let tid1 = u32::from_le_bytes(tmpl_ids_raw[0..4].try_into().unwrap());
+        let tid2 = u32::from_le_bytes(tmpl_ids_raw[4..8].try_into().unwrap());
+        let tid3 = u32::from_le_bytes(tmpl_ids_raw[8..12].try_into().unwrap());
+        assert_eq!((tid1, tid2, tid3), (1, 2, 3));
+
+        let make_tmpl_envelopes = || {
+            vec![
+                WireEnvelope {
+                    id: None,
+                    local_overrides: vec![],
+                    calls: vec![WireCall::Template {
+                        template_id: tid1,
+                        value_override: None,
+                        gas_limit_override: None,
+                        gas_price: None,
+                    }],
+                },
+                WireEnvelope {
+                    id: None,
+                    local_overrides: vec![],
+                    calls: vec![WireCall::Template {
+                        template_id: tid2,
+                        value_override: None,
+                        gas_limit_override: None,
+                        gas_price: None,
+                    }],
+                },
+                WireEnvelope {
+                    id: None,
+                    local_overrides: vec![],
+                    calls: vec![WireCall::Template {
+                        template_id: tid3,
+                        value_override: None,
+                        gas_limit_override: None,
+                        gas_price: None,
+                    }],
+                },
+            ]
+        };
+
+        // Diff before session initialization MUST return `NEED_FULL_FRAME` fail-closed!
+        let cold_diff_resp = decode_run_r2_resp(
+            &eng_bin
+                .core
+                .execute_envelopes_bin(&encode_run_r2_req(&WireRunR2Req {
+                    flags: R2_FLAG_HAS_SESSION | R2_FLAG_FRAME_DIFF,
+                    chain_id: 1,
+                    parent_hash: parent_a,
+                    target_env: wire_env.clone(),
+                    session_id: 1,
+                    frame_seq: 1,
+                    max_threads: Some(3),
+                    deadline_ms_from_now: None,
+                    required_code_bundle_ids: vec![],
+                    shared_overrides: WireSharedOverrides::Diff(WireFrameDiff {
+                        removed_addrs: vec![],
+                        removed_slots: vec![],
+                        upserted_overrides: vec![],
+                    }),
+                    envelopes: make_tmpl_envelopes(),
+                }))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_ne!(cold_diff_resp.flags & R2_RESP_FLAG_NEED_FULL_FRAME, 0);
+
+        // Frame 1 (Full): override c1=100, c2=200 (c3 stays canonical 30). All 3 miss and populate witnesses.
+        let f1_resp = decode_run_r2_resp(
+            &eng_bin
+                .core
+                .execute_envelopes_bin(&encode_run_r2_req(&WireRunR2Req {
+                    flags: R2_FLAG_HAS_SESSION | R2_FLAG_RESET_SESSION,
+                    chain_id: 1,
+                    parent_hash: parent_a,
+                    target_env: wire_env.clone(),
+                    session_id: 1,
+                    frame_seq: 1,
+                    max_threads: Some(3),
+                    deadline_ms_from_now: None,
+                    required_code_bundle_ids: vec![],
+                    shared_overrides: WireSharedOverrides::Full(vec![
+                        WireAccountOverride {
+                            address: c1,
+                            balance: None,
+                            nonce: None,
+                            inline_code: None,
+                            code_bundle_id: None,
+                            state_diff: vec![(U256::ZERO, U256::from(100))],
+                        },
+                        WireAccountOverride {
+                            address: c2,
+                            balance: None,
+                            nonce: None,
+                            inline_code: None,
+                            code_bundle_id: None,
+                            state_diff: vec![(U256::ZERO, U256::from(200))],
+                        },
+                    ]),
+                    envelopes: make_tmpl_envelopes(),
+                }))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(f1_resp.witness_hits, 0);
+        assert_eq!(f1_resp.witness_misses, 3);
+        assert_eq!(U256::from_be_slice(&f1_resp.outcomes[0].calls[0].return_data), U256::from(100));
+        assert_eq!(U256::from_be_slice(&f1_resp.outcomes[1].calls[0].return_data), U256::from(200));
+        assert_eq!(U256::from_be_slice(&f1_resp.outcomes[2].calls[0].return_data), U256::from(30));
+
+        // Frame 2 (Incremental Diff): ONLY c1 slot 0 changes 100 -> 111!
+        // c2 and c3 MUST hit Tier-1 O(1) `slot_incremental_hits` without re-executing REVM!
+        let f2_resp = decode_run_r2_resp(
+            &eng_bin
+                .core
+                .execute_envelopes_bin(&encode_run_r2_req(&WireRunR2Req {
+                    flags: R2_FLAG_HAS_SESSION | R2_FLAG_FRAME_DIFF,
+                    chain_id: 1,
+                    parent_hash: parent_a,
+                    target_env: wire_env.clone(),
+                    session_id: 1,
+                    frame_seq: 2,
+                    max_threads: Some(3),
+                    deadline_ms_from_now: None,
+                    required_code_bundle_ids: vec![],
+                    shared_overrides: WireSharedOverrides::Diff(WireFrameDiff {
+                        removed_addrs: vec![],
+                        removed_slots: vec![],
+                        upserted_overrides: vec![WireAccountOverride {
+                            address: c1,
+                            balance: None,
+                            nonce: None,
+                            inline_code: None,
+                            code_bundle_id: None,
+                            state_diff: vec![(U256::ZERO, U256::from(111))],
+                        }],
+                    }),
+                    envelopes: make_tmpl_envelopes(),
+                }))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(f2_resp.witness_hits, 2);
+        assert_eq!(f2_resp.witness_misses, 1);
+        assert_eq!(U256::from_be_slice(&f2_resp.outcomes[0].calls[0].return_data), U256::from(111));
+        assert_eq!(U256::from_be_slice(&f2_resp.outcomes[1].calls[0].return_data), U256::from(200));
+        assert_eq!(U256::from_be_slice(&f2_resp.outcomes[2].calls[0].return_data), U256::from(30));
+        let st2 = parse_stats(&eng_bin);
+        assert_eq!(st2["slotIncrementalHits"], 2);
+        assert_eq!(st2["slotInvalidations"], 1);
+
+        // Frame 3 (Incremental Diff): remove c2 slot 0 override -> MUST revert to canonical base 20!
+        let f3_resp = decode_run_r2_resp(
+            &eng_bin
+                .core
+                .execute_envelopes_bin(&encode_run_r2_req(&WireRunR2Req {
+                    flags: R2_FLAG_HAS_SESSION | R2_FLAG_FRAME_DIFF,
+                    chain_id: 1,
+                    parent_hash: parent_a,
+                    target_env: wire_env.clone(),
+                    session_id: 1,
+                    frame_seq: 3,
+                    max_threads: Some(3),
+                    deadline_ms_from_now: None,
+                    required_code_bundle_ids: vec![],
+                    shared_overrides: WireSharedOverrides::Diff(WireFrameDiff {
+                        removed_addrs: vec![],
+                        removed_slots: vec![(c2, U256::ZERO)],
+                        upserted_overrides: vec![],
+                    }),
+                    envelopes: make_tmpl_envelopes(),
+                }))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(f3_resp.witness_hits, 2);
+        assert_eq!(f3_resp.witness_misses, 1);
+        assert_eq!(U256::from_be_slice(&f3_resp.outcomes[0].calls[0].return_data), U256::from(111));
+        assert_eq!(U256::from_be_slice(&f3_resp.outcomes[1].calls[0].return_data), U256::from(20));
+        assert_eq!(U256::from_be_slice(&f3_resp.outcomes[2].calls[0].return_data), U256::from(30));
+
+        // Compare Frame 3 bit-for-bit against legacy JSON full-snapshot engine!
+        let leg3 = run_r2_sync(
+            &eng_leg,
+            json!({
+                "parentHash": PARENT_A,
+                "targetEnv": base_env_json(COINBASE_BOMBORA),
+                "sharedStateOverrides": [
+                    { "address": format!("{c1:#x}"), "stateDiff": [[slot_hex(0), slot_hex(111)]] }
+                ],
+                "envelopes": [
+                    { "id": "e0", "stateOverrides": [], "calls": [{ "from": OWNER, "to": format!("{c1:#x}"), "data": "0x01", "gasLimit": 100_000 }] },
+                    { "id": "e1", "stateOverrides": [], "calls": [{ "from": OWNER, "to": format!("{c2:#x}"), "data": "0x02", "gasLimit": 100_000 }] },
+                    { "id": "e2", "stateOverrides": [], "calls": [{ "from": OWNER, "to": format!("{c3:#x}"), "data": "0x03", "gasLimit": 100_000 }] }
+                ]
+            }),
+        );
+        for i in 0..3 {
+            let b = &f3_resp.outcomes[i].calls[0];
+            let l = &leg3["outcomes"][i]["calls"][0];
+            assert_eq!(if b.status_ok { "0x1" } else { "0x0" }, l["status"]);
+            assert_eq!(format!("{:#x}", b.gas_used), l["gasUsed"]);
+            assert_eq!(format!("0x{}", hex::encode(b.return_data.as_ref())), l["returnData"]);
+        }
+
+        // Frame 4: merge_learned_patch_bin bumps base_version and preserves exactness.
+        let patch_bytes = eng_bin
+            .core
+            .merge_learned_patch_bin(&encode_merge_learned_patch_req(&WireMergeLearnedPatchReq {
+                parent_hash: parent_a,
+                accounts: vec![],
+                storage: vec![(c3, U256::ZERO, U256::from(33))],
+                block_hashes: vec![],
+            }))
+            .unwrap();
+        let patch_resp = decode_merge_learned_patch_resp(&patch_bytes).unwrap();
+        assert!(!patch_resp.stale_parent);
+        assert_eq!(patch_resp.applied_storage, 1);
+
+        let f4_resp = decode_run_r2_resp(
+            &eng_bin
+                .core
+                .execute_envelopes_bin(&encode_run_r2_req(&WireRunR2Req {
+                    flags: R2_FLAG_HAS_SESSION | R2_FLAG_FRAME_DIFF,
+                    chain_id: 1,
+                    parent_hash: parent_a,
+                    target_env: wire_env,
+                    session_id: 1,
+                    frame_seq: 4,
+                    max_threads: Some(3),
+                    deadline_ms_from_now: None,
+                    required_code_bundle_ids: vec![],
+                    shared_overrides: WireSharedOverrides::Diff(WireFrameDiff {
+                        removed_addrs: vec![],
+                        removed_slots: vec![],
+                        upserted_overrides: vec![],
+                    }),
+                    envelopes: make_tmpl_envelopes(),
+                }))
+                .unwrap(),
+        )
+        .unwrap();
+        // c3 changed in canonical base_cache -> MUST see 33 (NOT stale 30)!
+        assert_eq!(U256::from_be_slice(&f4_resp.outcomes[2].calls[0].return_data), U256::from(33));
+    }
+
+    #[test]
+    fn phase1_binary_r3a_template_and_hoisted_prebalance_parity_with_legacy() {
+        use crate::wire_codec::*;
+
+        let eng_bin = InProcessRevmEngine::new(Some(3), Some(256));
+        let eng_leg = InProcessRevmEngine::new(Some(3), Some(256));
+
+        // Executor contract: reads uint256 at calldata[4..36] (= amount), adds (amount / 10) to slot 0
+        // (representing profit token balance of executor), and returns new slot 0!
+        // PUSH1 4 CALLDATALOAD PUSH1 10 SWAP1 DIV PUSH0 SLOAD ADD DUP1 PUSH0 SSTORE PUSH0 MSTORE PUSH1 32 PUSH0 RETURN
+        let exec_code_hex = "0x600435600a90045f5401805f555f5260205ff3";
+        let exec_code = hex::decode(&exec_code_hex[2..]).unwrap();
+        let owner_addr = parse_address(OWNER).unwrap();
+        let cb_addr = parse_address(COINBASE_BOMBORA).unwrap();
+        let exec_addr = parse_address(TARGET).unwrap();
+        let parent_a = parse_b256(PARENT_A).unwrap();
+        let wire_env = WireTargetEnv {
+            number: 26_676_200,
+            timestamp: 1_797_825_182,
+            gas_limit: 36_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            fee_recipient: cb_addr,
+            prevrandao: Some(B256::repeat_byte(0x11)),
+            excess_blob_gas: 0,
+        };
+
+        let base_json = json!({
+            "chainId": 1,
+            "parentHash": PARENT_A,
+            "targetEnv": base_env_json(COINBASE_BOMBORA),
+            "baseAccounts": [
+                { "address": OWNER, "balance": "0x21e19e0c9bab2400000", "nonce": 1 },
+                { "address": COINBASE_BOMBORA, "balance": "0x0", "nonce": 0, "exists": true },
+                { "address": TARGET, "balance": "0x0", "nonce": 1, "code": exec_code_hex }
+            ],
+            "baseStorage": [
+                { "address": TARGET, "slot": slot_hex(0), "value": slot_hex(500) }
+            ]
+        })
+        .to_string();
+        eng_leg.apply_base_block(base_json.clone()).unwrap();
+        eng_bin.apply_base_block(base_json).unwrap();
+
+        let mut tmpl = vec![0xaa, 0xbb, 0xcc, 0xdd];
+        tmpl.extend_from_slice(&[0u8; 32]);
+        let tmpl_hex = format!("0x{}", hex::encode(&tmpl));
+
+        let tid_raw = eng_bin
+            .core
+            .register_r3a_templates_bin(&encode_register_r3a_templates_req(&[WireR3aTemplateDef {
+                patch_offsets16: vec![],
+                patch_offsets32: vec![4],
+                template_calldata: tmpl,
+            }]))
+            .unwrap();
+        let tid = u32::from_le_bytes(tid_raw[0..4].try_into().unwrap());
+        assert_eq!(tid, 1);
+
+        let amounts = vec![U256::from(100u64), U256::from(500u64), U256::from(1000u64), U256::from(2500u64)];
+        let bin_resp = decode_run_r3a_resp(
+            &eng_bin
+                .core
+                .execute_r3a_batch_bin(&encode_run_r3a_req(&WireRunR3aReq {
+                    flags: R3A_FLAG_HAS_SESSION | R3A_FLAG_RESET_SESSION,
+                    chain_id: 1,
+                    parent_hash: parent_a,
+                    target_env: wire_env,
+                    session_id: 2,
+                    frame_seq: 1,
+                    max_threads: Some(3),
+                    deadline_ms_from_now: None,
+                    required_code_bundle_ids: vec![],
+                    shared_overrides: WireSharedOverrides::Full(vec![]),
+                    cycles: vec![WireR3aCycleInput {
+                        id: "c0".to_string(),
+                        profit_token: exec_addr,
+                        executor: exec_addr,
+                        owner: owner_addr,
+                        pre_balance_slot: Some(U256::ZERO),
+                        gas_limit: 500_000,
+                        gas_price: None,
+                        value: U256::ZERO,
+                        local_overrides: vec![],
+                        body: WireR3aCycleBody::TemplateId {
+                            template_id: tid,
+                            amounts: amounts.clone(),
+                        },
+                    }],
+                }))
+                .unwrap(),
+        )
+        .unwrap();
+
+        let leg_resp = run_r3a_sync(
+            &eng_leg,
+            json!({
+                "parentHash": PARENT_A,
+                "targetEnv": base_env_json(COINBASE_BOMBORA),
+                "cycles": [{
+                    "id": "c0",
+                    "profitToken": TARGET,
+                    "executor": TARGET,
+                    "owner": OWNER,
+                    "preBalanceSlot": slot_hex(0),
+                    "gasLimit": 500_000,
+                    "templateCalldataHex": tmpl_hex,
+                    "patchOffsets32": [4],
+                    "amountsHex": amounts.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>()
+                }]
+            }),
+        );
+
+        assert_eq!(bin_resp.cycles.len(), 1);
+        assert!(bin_resp.cycles[0].ok);
+        for i in 0..amounts.len() {
+            let bt = &bin_resp.cycles[0].trials[i];
+            let lt = &leg_resp["cycles"][0]["trials"][i];
+            let ex = bt.exec.as_ref().unwrap();
+            assert!(bt.ok);
+            assert_eq!(ex.pre_balance, U256::from(500));
+            assert_eq!(ex.gross_profit_abs, amounts[i] / U256::from(10));
+            assert_eq!(format!("{:#x}", ex.gas_used), lt["gasUsed"]);
+            assert_eq!(
+                format!("{:#x}", ex.pre_refund_inner_gas_used.unwrap()),
+                lt["preRefundInnerGasUsed"]
+            );
+            assert_eq!(format!("{:#x}", ex.pre_balance), lt["preBalance"]);
+            assert_eq!(format!("{:#x}", ex.post_balance), lt["postBalance"]);
+            assert_eq!(
+                format_signed_profit_parts(ex.gross_profit_negative, ex.gross_profit_abs),
+                lt["grossProfit"]
+            );
+            assert_eq!(
+                format!("0x{}", hex::encode(ex.return_data.as_ref())),
+                lt["returnData"]
+            );
+        }
+        let _ = exec_code;
+    }
+
+    #[test]
+    fn probe_witness_lru_entry_id_prevents_concurrent_and_shift_aliasing() {
+        let parent = parse_b256(PARENT_A).unwrap();
+        let target_addr = parse_address(TARGET).unwrap();
+        let coinbase_a = parse_address(COINBASE_BOMBORA).unwrap();
+        let coinbase_b = parse_address(COINBASE_TITAN).unwrap();
+        let key = WitnessKey {
+            parent_hash: parent,
+            probe_calls_hash: B256::repeat_byte(0x42),
+        };
+        let mk_entry = |ret: u8, beneficiary: Address, env_mask: u8, sload_val: u64| ProbeWitnessEntry {
+            entry_id: 0,
+            sloads: vec![(target_addr, U256::ZERO, U256::from(sload_val))],
+            accounts: vec![],
+            block_hashes: vec![],
+            env_mask,
+            env_values: RecordedEnvValues {
+                spec: SpecId::OSAKA,
+                beneficiary,
+                timestamp: U256::from(1_777_000_000u64),
+                number: U256::from(26_685_000u64),
+                prevrandao: Some(B256::ZERO),
+                gas_limit: 30_000_000,
+                basefee: 1_000_000_000,
+                blob_excess_gas_and_price: Some(BlobExcessGasAndPrice::new(0, 3_338_477)),
+            },
+            outcome: WireEnvelopeOutcome {
+                id: None,
+                ok: true,
+                timed_out: false,
+                miss: None,
+                evm_error: None,
+                calls: vec![WireCallOutcome {
+                    status_ok: true,
+                    gas_used: 25_000,
+                    pre_refund_inner_gas_used: None,
+                    return_data: Bytes::from(vec![ret]),
+                    error: None,
+                }],
+            },
+        };
+
+        let mut base = StreamBaseCache::default();
+        base.accounts.insert(
+            coinbase_a,
+            Some(AccountInfo {
+                balance: U256::from(1),
+                nonce: 0,
+                code_hash: KECCAK_EMPTY,
+                code: None,
+                ..AccountInfo::default()
+            }),
+        );
+        base.accounts.insert(
+            coinbase_b,
+            Some(AccountInfo {
+                balance: U256::from(1),
+                nonce: 0,
+                code_hash: KECCAK_EMPTY,
+                code: None,
+                ..AccountInfo::default()
+            }),
+        );
+        base.accounts.insert(
+            target_addr,
+            Some(AccountInfo {
+                balance: U256::ZERO,
+                nonce: 1,
+                code_hash: KECCAK_EMPTY,
+                code: None,
+                ..AccountInfo::default()
+            }),
+        );
+        base.storage.insert((target_addr, U256::ZERO), U256::from(100));
+        let base_arc = Arc::new(base);
+        let overlay_100 = OverlayStreamDb::new(Arc::clone(&base_arc), &[]).unwrap();
+
+        let (block_env_a, profile) = build_stream_block_env(&StreamTargetEnv {
+            number: 26_685_000,
+            timestamp: 1_777_000_000,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            fee_recipient: COINBASE_BOMBORA.to_string(),
+            prevrandao: Some(format!("{:#x}", B256::ZERO)),
+            excess_blob_gas: 0,
+        })
+        .unwrap();
+
+        // Case A: Concurrent cross-stream Miss replaces pure entry while Bombora queued Hit with old entry_id.
+        let mut lru = ProbeWitnessLru::new(64);
+        lru.clear_for_block(parent);
+        lru.advance_session_delta(1, parent, 1, 1, false, &[], &[]);
+        let id_100 = lru
+            .insert(key.clone(), mk_entry(0x11, coinbase_a, 0, 100))
+            .unwrap();
+        // Concurrent stateless stream overwrites `key` with new state V_999 (pure -> replaces variants[0]).
+        let id_999 = lru
+            .insert(key.clone(), mk_entry(0x99, coinbase_b, 0, 999))
+            .unwrap();
+        assert_ne!(id_100, id_999);
+        // Bombora now commits its stale `Hit { entry_id: id_100 }`: MUST NOT alias `id_999` into session_clean!
+        lru.commit_batch(
+            Some((1, parent, 1, 1)),
+            vec![WitnessBatchUpdate::Hit {
+                key: key.clone(),
+                entry_id: id_100,
+                local_overrides_hash: B256::ZERO,
+                was_clean_hit: false,
+            }],
+        );
+        let lookup = lru.lookup_read_only(
+            &key,
+            Some(SessionLookupCtx {
+                session_id: 1,
+                parent_hash: parent,
+                base_version: 1,
+                epoch: 1,
+                local_overrides_hash: B256::ZERO,
+            }),
+            &overlay_100,
+            &block_env_a,
+            profile,
+            &[],
+        );
+        assert!(
+            matches!(lookup, WitnessReadLookup::Miss { .. }),
+            "stale entry_id must never alias replacement variant in Tier-1 clean_keys"
+        );
+
+        // Case B: Sequential variant prepend when variants.len() == 1 < 2 must NOT shift Tier-1 onto wrong variant.
+        lru.clear_for_block(parent);
+        lru.advance_session_delta(2, parent, 1, 1, false, &[], &[]);
+        let id_v0 = lru
+            .insert(key.clone(), mk_entry(0xaa, coinbase_a, ENV_BIT_COINBASE, 100))
+            .unwrap();
+        lru.commit_batch(
+            Some((2, parent, 1, 1)),
+            vec![WitnessBatchUpdate::Hit {
+                key: key.clone(),
+                entry_id: id_v0,
+                local_overrides_hash: B256::ZERO,
+                was_clean_hit: false,
+            }],
+        );
+        // Second variant prepends at index 0 with `old_variants` empty (shifting V0 to index 1).
+        let _id_v1 = lru
+            .insert(key.clone(), mk_entry(0xbb, coinbase_b, ENV_BIT_COINBASE, 999))
+            .unwrap();
+        // Lookup for coinbase_a must return V0 (0xaa), NEVER V1 (0xbb)!
+        let res_a = lru.lookup_read_only(
+            &key,
+            Some(SessionLookupCtx {
+                session_id: 2,
+                parent_hash: parent,
+                base_version: 1,
+                epoch: 1,
+                local_overrides_hash: B256::ZERO,
+            }),
+            &overlay_100,
+            &block_env_a,
+            profile,
+            &[],
+        );
+        match res_a {
+            WitnessReadLookup::VerifiedHit { outcome, entry_id }
+            | WitnessReadLookup::CleanHit { outcome, entry_id } => {
+                assert_eq!(entry_id, id_v0);
+                assert_eq!(outcome.calls[0].return_data.as_ref(), &[0xaa]);
+            }
+            WitnessReadLookup::Miss { .. } => panic!("expected V0 hit"),
+        }
+    }
+
+    #[test]
+    fn probe_template_single_call_hash_distinguishes_value_override() {
+        let tmpl = RegisteredProbeTemplate {
+            from: parse_address(OWNER).unwrap(),
+            to: parse_address(TARGET).unwrap(),
+            value: U256::ZERO,
+            default_gas_limit: 200_000,
+            data: Bytes::from_static(&[0x12, 0x34, 0x56, 0x78]),
+            cached_single_hash: RwLock::new(None),
+        };
+        let c0 = ParsedCall {
+            from: tmpl.from,
+            to: tmpl.to,
+            data: tmpl.data.clone(),
+            value: U256::ZERO,
+            gas_limit: 200_000,
+            gas_price: 1_000_000_000,
+        };
+        let c1 = ParsedCall {
+            value: U256::from(1_000_000_000_000_000u64),
+            ..c0.clone()
+        };
+        let h0 = tmpl.single_call_hash(MAINNET_CHAIN_ID, &c0);
+        let h1 = tmpl.single_call_hash(MAINNET_CHAIN_ID, &c1);
+        assert_ne!(h0, h1, "different value_override must produce distinct probe_calls_hash");
+        assert_eq!(h0, compute_probe_calls_hash(MAINNET_CHAIN_ID, std::slice::from_ref(&c0)));
+        assert_eq!(h1, compute_probe_calls_hash(MAINNET_CHAIN_ID, std::slice::from_ref(&c1)));
     }
 }

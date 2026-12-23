@@ -35,6 +35,23 @@
             "selector": "0xd8306786"
           }
         ],
+        "childCalls": [
+          {
+            "selector": "0x38013f02"
+          },
+          {
+            "selector": "0x7dc0d1d0"
+          },
+          {
+            "selector": "0xc679ce4b"
+          },
+          {
+            "selector": "0x6d1f0a99"
+          },
+          {
+            "selector": "0x67e828bf"
+          }
+        ],
         "traceCalls": [
           {
             "to": "$pool",
@@ -46,6 +63,13 @@
   },
   "touchedScopes": {
     "format": "selector-touched/v1",
+    "wrapperTargets": [
+      "0xe844701934d9c6085b292e428f41b911cc0b3872",
+      "0x30a88bf894d1b806125a23ebf23d715496fd7102"
+    ],
+    "internalSubSelectors": [
+      "0x171755b1"
+    ],
     "logScopes": [
       {
         "address": "0xe4038fa09f0bb9963068afaf97be0c045155090d",

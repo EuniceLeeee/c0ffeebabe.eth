@@ -42,9 +42,10 @@ export interface MevBlockerExecutorOptions {
   readonly signerPrivateKey?: string;
   readonly executorAddress?: string;
   readonly chainId?: number;
-  /** Number of consecutive target blocks to cover per wave: `1` (targetBlock only) or
-   *  `2` (targetBlock and targetBlock + 1 in parallel with the same nonce). Defaults to `1`. */
-  readonly targetBlockSpan?: 1 | 2;
+  /** Number of consecutive target blocks to cover per wave: `1` (targetBlock only),
+   *  `2` (targetBlock..targetBlock+1), or `3` (targetBlock..targetBlock+2 in parallel with
+   *  the same nonce and compounded +12.5%/block baseFee headroom). Defaults to `1`. */
+  readonly targetBlockSpan?: 1 | 2 | 3;
   readonly creditLiveMarkerPath?: string;
   readonly resolveEdgeForStandingGuard?: (edgeId: string) => StandingGuardEdge | undefined;
   readonly provider?: Pick<ethers.JsonRpcProvider, "getBalance" | "getCode">;
@@ -101,7 +102,7 @@ function isMevBlockerBundleStaleForHead(
 export class MevBlockerExecutor implements BackrunBundleExecutor {
   readonly name = "mev-blocker-executor";
   readonly dryRun: boolean;
-  readonly targetBlockSpan: 1 | 2;
+  readonly targetBlockSpan: 1 | 2 | 3;
   private readonly minNetProfitWei: bigint;
   private readonly creditMarkerPath: string;
   private readonly wallet?: ethers.Wallet;
@@ -133,7 +134,7 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
       allowLocalhostForTests: opts.allowLocalhostForTests,
     });
     this.dryRun = opts.dryRun ?? true;
-    this.targetBlockSpan = opts.targetBlockSpan === 2 ? 2 : 1;
+    this.targetBlockSpan = opts.targetBlockSpan === 3 ? 3 : opts.targetBlockSpan === 2 ? 2 : 1;
     this.minNetProfitWei = opts.minNetProfitWei ?? 1_000_000_000_000n;
     this.creditMarkerPath =
       opts.creditLiveMarkerPath ??
@@ -269,9 +270,9 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
    * Convenience helper to sign (in live mode via shared `buildSignedBackrunTx` + `computeSubmissionFees`
    * + `buildOptimalWethSweepCalldata`) or dry-run submit directly from an evaluated wave.
    *
-   * When `targetBlockSpan === 2`, submits both `targetBlock` and `targetBlock + 1` in parallel
-   * using the EXACT SAME `nonce` (preventing double execution on-chain), adjusting `targetBlock + 1`
-   * for worst-case EIP-1559 +12.5% baseFee growth so delayed-inclusion victims still land safely.
+   * When `targetBlockSpan` is `2` or `3`, submits `targetBlock..targetBlock+span-1` in parallel
+   * using the EXACT SAME `nonce` (preventing double execution on-chain), adjusting each subsequent
+   * block for worst-case EIP-1559 +12.5%/block baseFee growth so delayed-inclusion victims still land safely.
    */
   async submitEvaluatedWave(wave: BackrunEvaluatedWave): Promise<BackrunBundleSubmissionResult> {
     return this.dispatchEvaluatedWaveInternal(wave, true);
@@ -292,6 +293,9 @@ export class MevBlockerExecutor implements BackrunBundleExecutor {
     waitForAck: boolean,
   ): Promise<BackrunBundleSubmissionResult> {
     if (wave.victimSource === "public-atomic") throw new Error("atomic wave cannot carry a victim");
+    if (wave.victimSource !== undefined && wave.victimSource !== "mev-blocker") {
+      throw new Error(`MEV Blocker channel isolation violation: refused wave source=${wave.victimSource}`);
+    }
     const preSignHeadErr = wave.checkQuoteValidity?.() ?? this.checkHeadFreshness(
       wave.targetBlock,
       wave.parentBlockHash,

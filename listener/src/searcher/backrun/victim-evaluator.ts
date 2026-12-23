@@ -467,6 +467,58 @@ export interface PublicBucketBOptions {
     },
   ) => Promise<unknown> | unknown;
   readonly maxConcurrentBucketB?: number;
+  /** Optional explicit allowlist of additional non-exclusive multi-builder PropAMM streams
+   *  permitted for private orderflow channels (`mev-blocker`, `servo`). Never admits `titan-eu*`. */
+  readonly compliantMultiBuilderStreams?: ReadonlySet<string>;
+}
+
+const TITAN_EU_EXCLUSIVE_STREAM_RE = /^titan-eu(?:-\d+)?$/i;
+const COMPLIANT_BOMBORA_STREAM_RE = /^bombora(?:-\d+)?$/i;
+
+/**
+ * Fail-closed allowlist of multi-builder PropAMM state streams safe to overlay onto non-Titan
+ * private orderflow channels (`mev-blocker`, `servo`).
+ *
+ * Hard invariant: Titan-EU-exclusive streams (`titan-eu`, `titan-eu-*`) and unknown/unwhitelisted
+ * streams are NEVER permitted on `mev-blocker` or `servo`.
+ */
+export function isCompliantMultiBuilderPammStream(
+  streamName: string | undefined,
+  extraAllowlist?: ReadonlySet<string>,
+): boolean {
+  const norm = streamName?.trim().toLowerCase() ?? "";
+  if (!norm || TITAN_EU_EXCLUSIVE_STREAM_RE.test(norm)) return false;
+  if (COMPLIANT_BOMBORA_STREAM_RE.test(norm)) return true;
+  return Boolean(extraAllowlist?.has(norm));
+}
+
+/**
+ * Filters candidate PropAMM overlay snapshots by victim source channel policy:
+ *  - `public-mempool`: permits all streams (each stream stays isolated and routes to its own builder executor).
+ *  - `mev-blocker` / `servo`: permits ONLY compliant multi-builder streams (`isCompliantMultiBuilderPammStream`),
+ *    strictly excluding Titan-EU-exclusive state.
+ *  - all other sources: returns `[]`.
+ */
+export function filterBucketBOverlaysForVictimSource<T extends { readonly streamName?: string }>(
+  victimSource: BackrunEvaluatedWave["victimSource"] | undefined,
+  overlays: readonly (T | null | undefined)[],
+  extraAllowlist?: ReadonlySet<string>,
+): T[] {
+  const out: T[] = [];
+  if (victimSource === "public-mempool") {
+    for (const ov of overlays) {
+      if (ov) out.push(ov);
+    }
+    return out;
+  }
+  if (victimSource === "mev-blocker" || victimSource === "servo") {
+    for (const ov of overlays) {
+      if (ov && isCompliantMultiBuilderPammStream(ov.streamName, extraAllowlist)) {
+        out.push(ov);
+      }
+    }
+  }
+  return out;
 }
 
 export interface BackrunEvaluationReport {
@@ -544,6 +596,7 @@ export interface VictimOverlayEvaluatorOptions {
   readonly allowRepeatedTokens?: boolean;
   readonly allowProtocolRepeats?: boolean;
   readonly maxCyclesToEvaluate?: number;
+  readonly stateStreamMaxCyclesToEvaluate?: number;
   readonly coarseGridWeth?: readonly bigint[];
   readonly evalBudgetMs?: number;
   readonly round3bTailBudgetMs?: number;
@@ -677,14 +730,19 @@ function decodeBalancePair(returnData: string): { ownerBal: bigint; coinbaseBal:
 }
 
 /**
- * Reserves hard guaranteed R3a evaluation seats for 2–3 hop low-gas short cycles
- * (`shortQuota = min(shortCount, max(1, maxCycles - 1))` when `maxCycles >= 2`),
- * preventing 771k–2.1M gas 5–6 hop cycles with higher theoretical mid-price spread
- * from crowding out 200k–380k gas 2–3 hop cycles before EVM gas simulation.
+ * Reserves hard guaranteed R3a evaluation seats for:
+ *  1. Top deep high-capacity 2-hop cycles (when `getCycleCapacityWeth` is supplied), so thin dust
+ *     pools with high theoretical spot spread can NEVER crowd out deep public-pool 2-hop backruns.
+ *  2. Balanced 2–3 hop low-gas short cycles (`shortQuota = min(4, floor(maxCycles / 2))` for
+ *     `maxCycles >= 4`; `2` for `maxCycles === 3` preserving 2-hop + 3-hop + top-long), so BOTH
+ *     short 2–3 hop cycles AND high-spread 4–6 hop cycles (e.g. Curve 4-hop) receive guaranteed seats!
  */
 export function selectShortProtectedR3aCycles(
   distinctPoolCandidates: readonly BackrunOverlayCycleCandidate[],
   maxCycles: number,
+  options?: {
+    readonly getCycleCapacityWeth?: (cand: BackrunOverlayCycleCandidate) => bigint;
+  },
 ): BackrunOverlayCycleCandidate[] {
   if (maxCycles <= 0 || distinctPoolCandidates.length === 0) return [];
   if (distinctPoolCandidates.length <= maxCycles) {
@@ -699,13 +757,40 @@ export function selectShortProtectedR3aCycles(
     return distinctPoolCandidates.slice(0, maxCycles);
   }
 
-  const shortQuota = Math.min(shortCycles.length, Math.max(1, maxCycles - 1));
+  const baseShortQuota =
+    maxCycles === 3 ? 2 : Math.max(1, Math.min(4, Math.floor(maxCycles / 2)));
+  const shortQuota = Math.min(shortCycles.length, baseShortQuota);
   const picked = new Set<BackrunOverlayCycleCandidate>();
+
+  const capacityFn = options?.getCycleCapacityWeth;
+  if (capacityFn && maxCycles >= 3) {
+    const twoHopCycles = shortCycles.filter((c) => c.edgeIds.length <= 2);
+    if (twoHopCycles.length > 0) {
+      const scored2Hop = twoHopCycles
+        .map((c, idx) => {
+          const capWeth = capacityFn(c);
+          const spreadWeight = BigInt(Math.max(1, Math.round(c.spreadBps)));
+          const depthScore = capWeth > 0n ? capWeth * spreadWeight : 0n;
+          return { cand: c, capWeth, depthScore, idx };
+        })
+        .filter((s) => s.capWeth > 0n)
+        .sort((a, b) => {
+          if (b.depthScore !== a.depthScore) return b.depthScore > a.depthScore ? 1 : -1;
+          if (b.capWeth !== a.capWeth) return b.capWeth > a.capWeth ? 1 : -1;
+          if (b.cand.spreadBps !== a.cand.spreadBps) return b.cand.spreadBps - a.cand.spreadBps;
+          return a.idx - b.idx;
+        });
+      const deep2HopQuota = Math.min(scored2Hop.length, maxCycles >= 6 ? 2 : 1, shortQuota);
+      for (let i = 0; i < deep2HopQuota; i++) {
+        picked.add(scored2Hop[i]!.cand);
+      }
+    }
+  }
 
   if (shortQuota >= 2) {
     const best2Hop = shortCycles.find((c) => c.edgeIds.length <= 2);
     const best3Hop = shortCycles.find((c) => c.edgeIds.length === 3);
-    if (best2Hop) picked.add(best2Hop);
+    if (best2Hop && picked.size < shortQuota) picked.add(best2Hop);
     if (best3Hop && picked.size < shortQuota) picked.add(best3Hop);
   }
   for (const sc of shortCycles) {
@@ -757,6 +842,7 @@ export class VictimOverlayEvaluator {
   private readonly allowRepeatedTokens: boolean;
   private readonly allowProtocolRepeats: boolean;
   private readonly maxCyclesToEvaluate: number;
+  private readonly stateStreamMaxCyclesToEvaluate: number;
   private readonly coarseGridWeth: readonly bigint[];
   private readonly evalBudgetMs: number;
   private readonly round3bTailBudgetMs: number;
@@ -780,7 +866,11 @@ export class VictimOverlayEvaluator {
     this.allowRepeatedPools = opts.allowRepeatedPools ?? false;
     this.allowRepeatedTokens = opts.allowRepeatedTokens ?? false;
     this.allowProtocolRepeats = opts.allowProtocolRepeats ?? true;
-    this.maxCyclesToEvaluate = Math.max(1, Math.min(6, opts.maxCyclesToEvaluate ?? 4));
+    this.maxCyclesToEvaluate = Math.max(1, Math.min(12, opts.maxCyclesToEvaluate ?? 10));
+    this.stateStreamMaxCyclesToEvaluate = Math.max(
+      1,
+      Math.min(6, opts.stateStreamMaxCyclesToEvaluate ?? 5),
+    );
     this.coarseGridWeth = opts.coarseGridWeth ?? DEFAULT_COARSE_GRID_WETH;
     this.evalBudgetMs = opts.evalBudgetMs ?? 450;
     this.round3bTailBudgetMs = Math.max(100, opts.round3bTailBudgetMs ?? DEFAULT_ROUND3B_TAIL_BUDGET_MS);
@@ -2056,8 +2146,7 @@ export class VictimOverlayEvaluator {
           };
         }
 
-        const fastDistinctCycles: BackrunOverlayCycleCandidate[] = [];
-        const slowWrapperCycles: BackrunOverlayCycleCandidate[] = [];
+        const distinctPoolCandidates: BackrunOverlayCycleCandidate[] = [];
         const seenPoolSets = new Set<string>();
         const distinctScanCap = Math.max(16, bucketCfg.maxCycles * 4);
         for (const cand of enumRes.candidates) {
@@ -2067,21 +2156,30 @@ export class VictimOverlayEvaluator {
             .join("|");
           if (seenPoolSets.has(poolSetKey)) continue;
           seenPoolSets.add(poolSetKey);
-          const allFast =
-            !compiler.isEdgeFastReady || cand.edgeIds.every((eid) => compiler.isEdgeFastReady!(eid));
-          if (allFast) {
-            fastDistinctCycles.push(cand);
-          } else {
-            slowWrapperCycles.push(cand);
+          distinctPoolCandidates.push(cand);
+          if (distinctPoolCandidates.length >= distinctScanCap) break;
+        }
+        const estimateCycleCapacityWeth = (cand: BackrunOverlayCycleCandidate): bigint => {
+          let bottleneck = 0n;
+          for (const eid of cand.edgeIds) {
+            const edgeRec = this.opts.graph.getEdge(eid);
+            const q = mergedQuoteMap.get(eid) ?? this.opts.graph.getQuote(eid);
+            if (!edgeRec || !q || q.amountIn <= 0n) continue;
+            const inWeth =
+              edgeRec.tokenIn.toLowerCase() === WETH_LOWER
+                ? q.amountIn
+                : (this.opts.graph.valueTokenInWeth(edgeRec.tokenIn, q.amountIn) ?? 0n);
+            if (inWeth <= 0n) continue;
+            if (bottleneck === 0n || inWeth < bottleneck) {
+              bottleneck = inWeth;
+            }
           }
-          if (fastDistinctCycles.length >= distinctScanCap) break;
-        }
-        for (const c of slowWrapperCycles.slice(0, 2)) {
-          for (const eid of c.edgeIds) deferredBackgroundWarmEdges.add(eid);
-        }
+          return bottleneck;
+        };
         const distinctCycles: BackrunOverlayCycleCandidate[] = selectShortProtectedR3aCycles(
-          fastDistinctCycles.length > 0 ? fastDistinctCycles : slowWrapperCycles,
+          distinctPoolCandidates,
           bucketCfg.maxCycles,
+          { getCycleCapacityWeth: estimateCycleCapacityWeth },
         );
 
         const r3aStart = performance.now();
@@ -3932,7 +4030,12 @@ export class VictimOverlayEvaluator {
         }
       };
 
-      const bucketBCfg = ctx.victimSource === "public-mempool" ? ctx.publicBucketB : undefined;
+      const bucketBCfg =
+        ctx.victimSource === "public-mempool" ||
+        ctx.victimSource === "mev-blocker" ||
+        ctx.victimSource === "servo"
+          ? ctx.publicBucketB
+          : undefined;
       let aQualifiedSwapCount = 0;
       let aBestBidWei = 0n;
       let aBestNetWei = 0n;
@@ -3947,7 +4050,13 @@ export class VictimOverlayEvaluator {
         }
         try {
           const res = await dispatchWaveReady(wave);
-          if (res && typeof res === "object" && "accepted" in res && (res as { accepted?: unknown }).accepted === false) {
+          if (
+            res &&
+            typeof res === "object" &&
+            "accepted" in res &&
+            (res as { accepted?: unknown }).accepted === false &&
+            (res as { dispatchStatus?: unknown }).dispatchStatus !== "ws_sent"
+          ) {
             const reason = String((res as { rejectedReason?: unknown }).rejectedReason ?? "");
             if (reason === "all_builders_rejected") {
               aDispatchFailed = true;
@@ -3981,7 +4090,9 @@ export class VictimOverlayEvaluator {
         disabledIds: primaryDisabled,
         ...(hasExtraStateDiff ? { extraStateDiff: extraStateDiffOverrides } : {}),
         ...(blockFeeRecipient ? { feeRecipient: blockFeeRecipient } : {}),
-        maxCycles: isStateStreamSource ? Math.min(this.maxCyclesToEvaluate, 3) : this.maxCyclesToEvaluate,
+        maxCycles: isStateStreamSource
+          ? Math.min(this.maxCyclesToEvaluate, this.stateStreamMaxCyclesToEvaluate)
+          : this.maxCyclesToEvaluate,
         strictEnumDeadline: false,
         enumDeadlineAtMs: Date.now() + enumBudgetMs,
         solverSignal: controller.signal,
@@ -4031,7 +4142,12 @@ export class VictimOverlayEvaluator {
                   const single = bucketBCfg.getFreshOverlay(head);
                   return single ? [single] : [];
                 })();
-            const freshOverlays = rawOverlays.filter(
+            const channelCompliantOverlays = filterBucketBOverlaysForVictimSource(
+              ctx.victimSource,
+              rawOverlays,
+              bucketBCfg.compliantMultiBuilderStreams,
+            );
+            const freshOverlays = channelCompliantOverlays.filter(
               (ov): ov is PublicPammOverlaySnapshotView => Boolean(ov && ov.quotes.length > 0),
             );
             if (freshOverlays.length === 0) {
@@ -4160,7 +4276,7 @@ export class VictimOverlayEvaluator {
                         disabledIds: ps.bucketBDisabled,
                         extraStateDiff: ps.overlay.mergedStateDiff,
                         ...(ps.overlay.feeRecipient ? { feeRecipient: ps.overlay.feeRecipient } : {}),
-                        maxCycles: Math.min(4, this.maxCyclesToEvaluate),
+                        maxCycles: Math.min(this.stateStreamMaxCyclesToEvaluate, this.maxCyclesToEvaluate),
                         strictEnumDeadline: true,
                         enumDeadlineAtMs: streamEnumDeadlineAtMs,
                         solverSignal: bController.signal,
@@ -4274,12 +4390,18 @@ export class VictimOverlayEvaluator {
                         ? { coinbaseBidWei: aBestBidWei, expectedNetProfitWei: aBestNetWei }
                         : undefined;
                     const readFreshWinningStreamOverlay = (): PublicPammOverlaySnapshotView | null => {
-                      if (bucketBCfg.getFreshOverlays) {
-                        const list = bucketBCfg.getFreshOverlays(head);
-                        return list.find((ov) => ov.streamName === winningOverlay.streamName) ?? null;
-                      }
-                      const cur = bucketBCfg.getFreshOverlay(head);
-                      return cur && cur.streamName === winningOverlay.streamName ? cur : null;
+                      const list = bucketBCfg.getFreshOverlays
+                        ? filterBucketBOverlaysForVictimSource(
+                            ctx.victimSource,
+                            bucketBCfg.getFreshOverlays(head),
+                            bucketBCfg.compliantMultiBuilderStreams,
+                          )
+                        : filterBucketBOverlaysForVictimSource(
+                            ctx.victimSource,
+                            [bucketBCfg.getFreshOverlay(head)],
+                            bucketBCfg.compliantMultiBuilderStreams,
+                          );
+                      return list.find((ov) => ov.streamName === winningOverlay.streamName) ?? null;
                     };
                     const checkOverlayStillValid = (): string | null => {
                       const cur = readFreshWinningStreamOverlay();
@@ -4333,7 +4455,8 @@ export class VictimOverlayEvaluator {
                         typeof callbackRes === "boolean"
                           ? callbackRes
                           : callbackRes && typeof callbackRes === "object" && "accepted" in callbackRes
-                            ? Boolean((callbackRes as { accepted?: unknown }).accepted)
+                            ? Boolean((callbackRes as { accepted?: unknown }).accepted) ||
+                              (callbackRes as { dispatchStatus?: unknown }).dispatchStatus === "ws_sent"
                             : true;
                       bucketBSummary = {
                         attempted: true,

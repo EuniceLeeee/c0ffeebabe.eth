@@ -17,6 +17,7 @@ import {
   normalizeOwnerPrivateKey,
   parseExplicitOrderflowSources,
   resolveDefaultOptionalOrderflowSources,
+  resolveDisabledOrderflowSources,
   resolveSelectedOptionalOrderflowSources,
   resolveStrategyPammOverlayMode as resolveClientPammOverlayMode,
   strategyRequiresMevBlockerKey,
@@ -34,6 +35,7 @@ export {
   parseExplicitOrderflowSources,
   resolveClientPammOverlayMode,
   resolveDefaultOptionalOrderflowSources,
+  resolveDisabledOrderflowSources,
   resolveSelectedOptionalOrderflowSources,
   strategyRequiresMevBlockerKey,
 };
@@ -132,6 +134,10 @@ export function parseClientArgs(args) {
     enableMevShare: mevShareFlag,
     useStrategyDefaults: ['check', 'broadcast'].includes(mode),
   });
+  const disabledOrderflowSources = resolveDisabledOrderflowSources(effectiveStrategy, {
+    enableServo: servoFlag,
+    enableMevShare: mevShareFlag,
+  });
   return {
     mode,
     blocks,
@@ -142,13 +148,14 @@ export function parseClientArgs(args) {
     strategy,
     pammOverlay,
     selectedOptionalSources,
+    disabledOrderflowSources,
     ...(sshTarget === undefined ? {} : { sshTarget }),
   };
 }
 
 export async function main(args) {
   failureStage = 'argument validation';
-  const { mode, blocks, resumePrices, freshPrices, profitMode, catchupSource, strategy, pammOverlay, selectedOptionalSources, sshTarget } = parseClientArgs(args);
+  const { mode, blocks, resumePrices, freshPrices, profitMode, catchupSource, strategy, pammOverlay, selectedOptionalSources, disabledOrderflowSources, sshTarget } = parseClientArgs(args);
   const isBackrunPermit = strategy !== undefined && strategy !== 'blockscan';
   failureStage = 'reading public launcher configuration';
   const folder = dirname(new URL(import.meta.url).pathname);
@@ -183,7 +190,7 @@ export async function main(args) {
     failureStage = 'reading local credentials';
     const secrets = parseEnv(readFileSync(config.envFile, 'utf8'));
     failureStage = 'validating credential format';
-    input = JSON.stringify(buildClientCredentialPayload(strategy ?? 'blockscan', secrets, { selectedOptionalSources }));
+    input = JSON.stringify(buildClientCredentialPayload(strategy ?? 'blockscan', secrets, { selectedOptionalSources, disabledOrderflowSources }));
   }
   failureStage = 'connecting to cloud';
   const remote = ['sudo', '-n', config.node, config.launcher, '--' + mode, '--blocks', String(blocks),
@@ -193,6 +200,8 @@ export async function main(args) {
     ...(strategy === undefined ? [] : ['--strategy', strategy]),
     ...(pammOverlay === undefined ? [] : ['--pamm-overlay', pammOverlay]),
     ...(selectedOptionalSources.length === 0 ? [] : ['--orderflow-sources', selectedOptionalSources.join(',')]),
+    ...(disabledOrderflowSources.includes('servo') ? ['--no-servo'] : []),
+    ...(disabledOrderflowSources.includes('mev-share') ? ['--no-mev-share'] : []),
     ...(config.profile === undefined ? [] : ['--profile', config.profile])].join(' ');
   let child;
   if (effectiveSshTarget !== undefined) {

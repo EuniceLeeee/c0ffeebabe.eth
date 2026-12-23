@@ -142,7 +142,7 @@ export const ALL_KNOWN_BUILDER_ENDPOINTS: readonly BuilderEndpoint[] = Object.fr
   TITAN_EU_BUILDER_ENDPOINT,
 ]);
 
-/** Default PropAMM-capable builder subset for 1-tx atomic `builder-state-stream` bundles (US / Bombora stream). */
+/** Default PropAMM-capable builder subset for 1-tx atomic `builder-state-stream` bundles (US / Bombora stream — 5 Bombora-confirmed builders). */
 export const DEFAULT_STATE_STREAM_BUILDER_NAMES: readonly string[] = Object.freeze([
   "bombora",
   "titan",
@@ -150,6 +150,22 @@ export const DEFAULT_STATE_STREAM_BUILDER_NAMES: readonly string[] = Object.free
   "quasar",
   "eureka",
 ]);
+
+/**
+ * Resolves the Bombora multi-builder State-Stream allowlist.
+ * Keeps `DEFAULT_STATE_STREAM_BUILDER_NAMES` strictly at the 5 Bombora-confirmed builders by default,
+ * while allowing explicit opt-in to `"ethgas"` via `SEARCHER_STATE_STREAM_ALLOW_ETHGAS=1`
+ * (Bombora stream ONLY — NEVER `titan-eu`).
+ */
+export function resolveStateStreamBuilderNames(
+  env?: Readonly<Record<string, string | undefined>>,
+): readonly string[] {
+  const sourceEnv = env ?? process.env;
+  if (sourceEnv.SEARCHER_STATE_STREAM_ALLOW_ETHGAS === "1") {
+    return Object.freeze([...DEFAULT_STATE_STREAM_BUILDER_NAMES, "ethgas"]);
+  }
+  return DEFAULT_STATE_STREAM_BUILDER_NAMES;
+}
 
 /** Direct target builder for the regional `titan-eu` PropAMM state stream (`eu.data.titanbuilder.xyz` -> `eu.rpc.titanbuilder.xyz`). */
 export const DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES: readonly string[] = Object.freeze([

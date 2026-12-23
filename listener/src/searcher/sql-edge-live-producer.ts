@@ -106,6 +106,7 @@ export function buildSqlEdgeLiveProducer(input: {
   readonly unavailable: readonly {readonly sqlEdgeKey:string; readonly reason:string}[];
   readonly trialMarkets?:ReadonlyMap<string,SqlTrialMarket>;
   readonly retainedUnavailableMarkets?:ReadonlyMap<string,SqlTrialGraphMetadata>;
+  readonly quarantinedStandbyEdgeKeys?:ReadonlySet<string>;
   readonly sqlExtraPoolTouches?:ReadonlyMap<string,readonly SqlExtraPoolTouch[]>;
   readonly touchBindings?:LoadedTouchBindingsTable;
   readonly enforceTouchBindingsContainment?:boolean;
@@ -249,15 +250,21 @@ export function buildSqlEdgeLiveProducer(input: {
   assert(graph.length===edges.length-disabled-notConversion-unavailableEnabledDirections+retainedUnavailableDirections,"SQL graph does not conserve admitted directions and exclusions");
   assert(graph.length>0,"SQL swap table has no enabled conversion direction");
   const frozenGraph = Object.freeze(graph) as TokenEdge[];
+  const quarantinedStandbyKeys = input.quarantinedStandbyEdgeKeys;
+  const refreshAdmittedEdgeIds =
+    quarantinedStandbyKeys && quarantinedStandbyKeys.size > 0
+      ? new Set([...logicalRoutes.keys()].filter((id) => !quarantinedStandbyKeys.has(id)))
+      : logicalRoutes;
   const { sqlPoolActivity, finalExtraPoolTouches } = buildSqlRuntimeRefreshBindings({
     edges,
-    admittedEdgeIds: logicalRoutes,
+    admittedEdgeIds: refreshAdmittedEdgeIds,
     admitCandidateSelectors: input.admitCandidateSelectors,
     sqlExtraPoolTouches: input.sqlExtraPoolTouches,
     touchBindings: input.touchBindings,
   });
   const runtimeRoot = new StrictProductionRuntimeRoot({catalog,poolLogScopes,sqlPoolActivity,historicalAssetLogActors:settlementAssetRankingActors,
     readySource:source,readyGraph:frozenGraph,readyInstances:[...instances.values()],readyFundingAssets:fundingAssets,logicalRoutes,paidAliases,
+    ...(quarantinedStandbyKeys?.size?{quarantinedStandbyEdgeKeys:quarantinedStandbyKeys}:{}),
     ...(finalExtraPoolTouches?.size?{sqlExtraPoolTouches:finalExtraPoolTouches}:{}),
     ...(trials.size?{sqlTrialMarkets:new Map([...trials].map(([id,m])=>[id,m.variants]))}:{})});
   if (input.runtimeRootOnly) {

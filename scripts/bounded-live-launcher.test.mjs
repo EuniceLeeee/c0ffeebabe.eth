@@ -599,13 +599,15 @@ test('strategy is explicit per run: backrun reuses the guarded runtime and binds
   const backrun = makeRunConfig(baseConfig, profile, '/runs/test', undefined, 'positive-ev', 'rpc', 'backrun');
   assert.equal(blockscan.SEARCHER_BACKRUN_TRIGGER, 'off');
   assert.equal(blockscan.SEARCHER_BACKRUN_ALLOW_LIVE, undefined);
-  // Default `backrun` strategy turns on private flow (MEV Blocker) + dual PropAMM state-stream + Public Mempool A/B (Bucket B live)
-  assert.equal(backrun.SEARCHER_BACKRUN_TRIGGER, 'mev-blocker,public-mempool,builder-state-stream');
+  // Default `backrun` strategy requires ALL 5 backrun sources (MEV Blocker + Public Mempool + dual PropAMM state-stream + SERVO + MEV-Share)
+  assert.equal(backrun.SEARCHER_BACKRUN_TRIGGER, 'mev-blocker,public-mempool,builder-state-stream,servo,mev-share');
   assert.equal(backrun.SEARCHER_BACKRUN_ALLOW_LIVE, '1');
   assert.equal(backrun.SEARCHER_BUILDER_STATE_STREAM_LIVE, '1');
   assert.equal(backrun.SEARCHER_BACKRUN_SHADOW_LOG, '/runs/test/backrun-shadow.jsonl');
   assert.equal(backrun.SEARCHER_PUBLIC_MEMPOOL_SHADOW_LOG, '/runs/test/backrun-builder-shadow.jsonl');
   assert.equal(backrun.SEARCHER_STATE_STREAM_SHADOW_LOG, '/runs/test/state-stream-shadow.jsonl');
+  assert.equal(backrun.SEARCHER_SERVO_SHADOW_LOG, '/runs/test/backrun-servo-shadow.jsonl');
+  assert.equal(backrun.SEARCHER_MEV_SHARE_SHADOW_LOG, '/runs/test/backrun-mev-share-shadow.jsonl');
   assert.equal(backrun.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_MODE, 'live');
   assert.equal(backrun.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM, '1');
   assert.equal(backrun.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_SHADOW_LOG, '/runs/test/backrun-pamm-overlay-shadow.jsonl');
@@ -639,7 +641,7 @@ test('strategy is explicit per run: backrun reuses the guarded runtime and binds
   assert.equal(publicMempool.SEARCHER_BACKRUN_SHADOW_LOG, undefined);
 
   const dual = makeRunConfig(baseConfig, profile, '/runs/test', undefined, 'positive-ev', 'rpc', 'backrun-all');
-  assert.equal(dual.SEARCHER_BACKRUN_TRIGGER, 'mev-blocker,public-mempool');
+  assert.equal(dual.SEARCHER_BACKRUN_TRIGGER, 'mev-blocker,public-mempool,servo,mev-share');
   assert.equal(dual.SEARCHER_BACKRUN_ALLOW_LIVE, '1');
   assert.equal(dual.SEARCHER_BACKRUN_SHADOW_LOG, '/runs/test/backrun-shadow.jsonl');
   assert.equal(dual.SEARCHER_PUBLIC_MEMPOOL_SHADOW_LOG, '/runs/test/backrun-builder-shadow.jsonl');
@@ -705,7 +707,7 @@ test('strategy is explicit per run: backrun reuses the guarded runtime and binds
 
   // Strategy 6: backrun-pamm defaults Bucket B to shadow ('0') unless explicitly promoted to 'live' ('1')
   const pammShadowCfg = makeRunConfig(pollutedBase, profile, '/runs/test', '0', 'positive-ev', 'rpc', 'backrun-pamm');
-  assert.equal(pammShadowCfg.SEARCHER_BACKRUN_TRIGGER, 'mev-blocker,public-mempool,builder-state-stream');
+  assert.equal(pammShadowCfg.SEARCHER_BACKRUN_TRIGGER, 'mev-blocker,public-mempool,builder-state-stream,servo,mev-share');
   assert.equal(pammShadowCfg.SEARCHER_BACKRUN_ALLOW_LIVE, '1');
   assert.equal(pammShadowCfg.SEARCHER_BUILDER_STATE_STREAM_LIVE, '1');
   assert.equal(pammShadowCfg.SEARCHER_BACKRUN_SHADOW_LOG, '/runs/test/backrun-shadow.jsonl');
@@ -788,33 +790,35 @@ test('receiveKey and redactLauncherLine handle OWNER_PRIVATE_KEY and MEV_BLOCKER
     /SERVO_API_KEY/,
   );
 
-  // Default preset (requestedOptionalSources=[]) MUST reject unexpected SERVO_API_KEY (S01/S02)
+  // Emergency opt-out (disabledOrderflowSources=['servo']) MUST reject unexpected SERVO_API_KEY
   assert.throws(
-    () => resolveEnabledOrderflowSourcesFromReceivedCredentials('backrun', parsedWithServo),
+    () =>
+      resolveEnabledOrderflowSourcesFromReceivedCredentials('backrun', parsedWithServo, {
+        disabledOrderflowSources: ['servo'],
+      }),
     /unexpected credential SERVO_API_KEY for unenabled orderflow source servo/,
   );
 
-  // Explicitly requested SERVO without SERVO_API_KEY MUST reject (S02)
+  // Default backrun (all 5 required) without SERVO_API_KEY MUST fail closed!
   assert.throws(
     () =>
-      resolveEnabledOrderflowSourcesFromReceivedCredentials(
-        'backrun',
-        { owner: ownerKey, mevBlocker: mevBlockerKey },
-        { requestedOptionalSources: ['servo'] },
-      ),
-    /enabled orderflow source servo requires SERVO_API_KEY/,
+      resolveEnabledOrderflowSourcesFromReceivedCredentials('backrun', {
+        owner: ownerKey,
+        mevBlocker: mevBlockerKey,
+      }),
+    /backrun strategy requires SERVO_API_KEY/,
   );
 
-  // Explicitly requested SERVO with valid SERVO_API_KEY succeeds cleanly
-  const enabled = resolveEnabledOrderflowSourcesFromReceivedCredentials('backrun', parsedWithServo, {
-    requestedOptionalSources: ['servo'],
-  });
-  assert.deepEqual(enabled.enabledOptionalSources, ['servo']);
+  // Default backrun with valid SERVO_API_KEY succeeds cleanly with all 5 sources enabled
+  const enabled = resolveEnabledOrderflowSourcesFromReceivedCredentials('backrun', parsedWithServo);
+  assert.deepEqual(enabled.enabledOptionalSources, []);
+  assert.deepEqual(enabled.disabledOrderflowSources, []);
   assert.equal(enabled.credentialFileRecord.SERVO_API_KEY, servoKey);
   const supCreds = resolveSupervisorOrderflowCredentials(
     'backrun',
     enabled.credentialFileRecord,
     enabled.enabledOptionalSources,
+    enabled.disabledOrderflowSources,
   );
   assert.equal(supCreds.credentialEnv.SERVO_API_KEY, servoKey);
 
@@ -835,14 +839,30 @@ test('receiveKey and redactLauncherLine handle OWNER_PRIVATE_KEY and MEV_BLOCKER
     'positive-ev',
     'rpc',
     'backrun',
-    { enabledOptionalSources: ['servo'] },
   );
   assert.equal(
     servoRunCfg.SEARCHER_BACKRUN_TRIGGER,
-    'mev-blocker,public-mempool,builder-state-stream,servo',
+    'mev-blocker,public-mempool,builder-state-stream,servo,mev-share',
   );
   assert.equal(servoRunCfg.SEARCHER_SERVO_SHADOW_LOG, '/runs/test-servo/backrun-servo-shadow.jsonl');
+  assert.equal(servoRunCfg.SEARCHER_MEV_SHARE_SHADOW_LOG, '/runs/test-servo/backrun-mev-share-shadow.jsonl');
   assert.equal(servoRunCfg.SERVO_API_KEY, undefined);
+
+  const optedOutRunCfg = makeRunConfig(
+    baseConfig,
+    profile,
+    '/runs/test-no-servo',
+    '0',
+    'positive-ev',
+    'rpc',
+    'backrun',
+    { disabledOrderflowSources: ['servo'] },
+  );
+  assert.equal(
+    optedOutRunCfg.SEARCHER_BACKRUN_TRIGGER,
+    'mev-blocker,public-mempool,builder-state-stream,mev-share',
+  );
+  assert.equal(optedOutRunCfg.SEARCHER_SERVO_SHADOW_LOG, undefined);
 
   const startCfg = buildRunConfigForStartAndSupervise({
     isSql: false,
@@ -853,7 +873,6 @@ test('receiveKey and redactLauncherLine handle OWNER_PRIVATE_KEY and MEV_BLOCKER
     profitMode: 'positive-ev',
     catchupSource: 'rpc',
     strategy: 'backrun',
-    enabledOptionalSources: ['servo'],
   });
   const superviseCfg = buildRunConfigForStartAndSupervise({
     isSql: false,
@@ -864,16 +883,19 @@ test('receiveKey and redactLauncherLine handle OWNER_PRIVATE_KEY and MEV_BLOCKER
     profitMode: 'positive-ev',
     catchupSource: 'rpc',
     strategy: 'backrun',
-    enabledOptionalSources: ['servo'],
   });
   assert.deepEqual(superviseCfg, startCfg);
   assert.equal(
     superviseCfg.SEARCHER_BACKRUN_TRIGGER,
-    'mev-blocker,public-mempool,builder-state-stream,servo',
+    'mev-blocker,public-mempool,builder-state-stream,servo,mev-share',
   );
   assert.equal(
     superviseCfg.SEARCHER_SERVO_SHADOW_LOG,
     '/runs/test-servo-parity/backrun-servo-shadow.jsonl',
+  );
+  assert.equal(
+    superviseCfg.SEARCHER_MEV_SHARE_SHADOW_LOG,
+    '/runs/test-servo-parity/backrun-mev-share-shadow.jsonl',
   );
 });
 
@@ -1141,12 +1163,14 @@ test('SQL-policy profile supports blockscan|backrun strategies, pin checks, and 
         const bpLive = makeRunConfig(profile, '/runs/bpl', release, { resumePrices: '0', strategy: 'backrun-pamm', pammOverlay: 'live' });
         assert.equal(bs.SEARCHER_BACKRUN_TRIGGER, undefined);
         assert.equal(bs.SEARCHER_BACKRUN_ALLOW_LIVE, undefined);
-        assert.equal(br.SEARCHER_BACKRUN_TRIGGER, 'mev-blocker,public-mempool,builder-state-stream');
+        assert.equal(br.SEARCHER_BACKRUN_TRIGGER, 'mev-blocker,public-mempool,builder-state-stream,servo,mev-share');
         assert.equal(br.SEARCHER_BACKRUN_ALLOW_LIVE, '1');
         assert.equal(br.SEARCHER_BUILDER_STATE_STREAM_LIVE, '1');
         assert.equal(br.SEARCHER_BACKRUN_SHADOW_LOG, '/runs/br/backrun-shadow.jsonl');
         assert.equal(br.SEARCHER_PUBLIC_MEMPOOL_SHADOW_LOG, '/runs/br/backrun-builder-shadow.jsonl');
         assert.equal(br.SEARCHER_STATE_STREAM_SHADOW_LOG, '/runs/br/state-stream-shadow.jsonl');
+        assert.equal(br.SEARCHER_SERVO_SHADOW_LOG, '/runs/br/backrun-servo-shadow.jsonl');
+        assert.equal(br.SEARCHER_MEV_SHARE_SHADOW_LOG, '/runs/br/backrun-mev-share-shadow.jsonl');
         assert.equal(br.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_MODE, 'live');
         assert.equal(br.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM, '1');
         assert.equal(br.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_SHADOW_LOG, '/runs/br/backrun-pamm-overlay-shadow.jsonl');
@@ -1154,7 +1178,7 @@ test('SQL-policy profile supports blockscan|backrun strategies, pin checks, and 
         assert.equal(ss.SEARCHER_BUILDER_STATE_STREAM_LIVE, '1');
         assert.equal(ss.SEARCHER_STATE_STREAM_SHADOW_LOG, '/runs/ss/state-stream-shadow.jsonl');
         assert.equal(ss.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM, undefined);
-        assert.equal(bpShadow.SEARCHER_BACKRUN_TRIGGER, 'mev-blocker,public-mempool,builder-state-stream');
+        assert.equal(bpShadow.SEARCHER_BACKRUN_TRIGGER, 'mev-blocker,public-mempool,builder-state-stream,servo,mev-share');
         assert.equal(bpShadow.SEARCHER_BUILDER_STATE_STREAM_LIVE, '1');
         assert.equal(bpShadow.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_MODE, 'shadow');
         assert.equal(bpShadow.SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM, '0');
@@ -1213,12 +1237,14 @@ test('P0-2: parseRpcFileEndpoints validates optional Reth MAINNET_WS_URL & SEARC
     MAINNET_WS_URL: 'ws://127.0.0.1:8546',
     SEARCHER_PUBLIC_MEMPOOL_WS_URL: 'wss://eth-mainnet.g.alchemy.com/v2/SUPER_SECRET_WS_TOKEN_123456',
     SEARCHER_BUILDER_REGION: 'EU',
+    SEARCHER_HOT_ENGINE_MODE: 'LEGACY',
   });
   assert.deepEqual(rethHybrid, {
     endpoint: 'http://127.0.0.1:8545',
     wsEndpoint: 'ws://127.0.0.1:8546',
     publicMempoolWsEndpoint: 'wss://eth-mainnet.g.alchemy.com/v2/SUPER_SECRET_WS_TOKEN_123456',
     builderRegion: 'eu',
+    hotEngineMode: 'legacy',
   });
 
   for (const badDoc of [
@@ -1228,6 +1254,7 @@ test('P0-2: parseRpcFileEndpoints validates optional Reth MAINNET_WS_URL & SEARC
     { MAINNET_RPC_URL: 'http://127.0.0.1:8545', SEARCHER_PUBLIC_MEMPOOL_WS_URL: 'https://example.com/v2/abc' },
     { MAINNET_RPC_URL: 'http://127.0.0.1:8545', MAINNET_WS_URL: 'ws://127.0.0.1:8546 with spaces' },
     { MAINNET_RPC_URL: 'http://127.0.0.1:8545', SEARCHER_BUILDER_REGION: 'ap' },
+    { MAINNET_RPC_URL: 'http://127.0.0.1:8545', SEARCHER_HOT_ENGINE_MODE: 'turbo-invalid' },
   ]) {
     assert.throws(() => parseRpcFileEndpoints(badDoc));
   }

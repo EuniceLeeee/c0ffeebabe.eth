@@ -53,6 +53,15 @@ import {
   type HistoricalStateStreamReplayBundle,
   type ParsedRecordedLiveStateStreamFrames,
 } from "./backrun/state-stream-historical-replay.js";
+import {
+  buildFlightRecorderSqliteIndex,
+  listFlightRecorderSegmentFiles,
+  openNodeSqliteDatabase,
+  STAGE_ID,
+  STAGE_NAME_BY_ID,
+  STALL_CODE,
+  STALL_NAME_BY_CODE,
+} from "./backrun/victim-flight-recorder.js";
 
 export type { HistoricalStateStreamReplayBundle, StateStreamShadowClue };
 
@@ -132,6 +141,90 @@ export interface LoadedLiveRunStateStreamFrames {
   readonly stats: ParsedRecordedLiveStateStreamFrames["stats"];
 }
 
+export interface FlightRecorderStageEvent {
+  readonly stageId: number;
+  readonly stageName: string;
+  readonly stallCode: number;
+  readonly stallName: string;
+  readonly elapsedUs: number;
+  readonly timestampMs: number;
+  readonly detail: Record<string, unknown>;
+}
+
+export interface FlightRecorderRunTrace {
+  readonly traceId: number;
+  readonly traceKey: string;
+  readonly kind: "victim_tx" | "state_stream";
+  readonly source: string;
+  readonly victimTxHash?: string;
+  /** 20-byte lowercase `0x` + 40-hex prefix (present even on zero-payload S0/S1/S2 drops). */
+  readonly victimKeyPrefix?: string;
+  readonly streamName?: string;
+  readonly streamSeq?: number;
+  readonly targetBlock: number;
+  readonly parentBlockHash?: string;
+  readonly outcome: string;
+  readonly terminalStage: string;
+  readonly terminalStageId: number;
+  readonly stallCode: number;
+  readonly stallName: string;
+  readonly totalMs: number;
+  readonly timingsMs: Record<string, number>;
+  readonly receivedAtMs?: number;
+  readonly submitted: boolean;
+  readonly grossProfitWei?: string;
+  readonly coinbaseBidWei?: string;
+  readonly netProfitWei?: string;
+  readonly gasUsed?: string;
+  readonly edgeIds?: readonly string[];
+  readonly uncoveredAddresses?: readonly string[];
+  readonly waterfall: readonly FlightRecorderStageEvent[];
+  readonly anchors?: Record<string, unknown>;
+  readonly rawPayload?: Record<string, unknown>;
+}
+
+export interface LoadedLiveRunFlightRecorder {
+  readonly available: boolean;
+  readonly sourceMode: "flight-recorder" | "absent";
+  readonly dbPath: string | null;
+  readonly traces: readonly FlightRecorderRunTrace[];
+  readonly byVictimTxHash: ReadonlyMap<string, FlightRecorderRunTrace>;
+  /** 20-byte `0x`+40-hex prefix index so zero-payload S0/S1/S2 drops match full 32-byte tx hashes. */
+  readonly byVictimKeyPrefix: ReadonlyMap<string, FlightRecorderRunTrace>;
+  readonly byTargetBlock: ReadonlyMap<number, readonly FlightRecorderRunTrace[]>;
+  readonly preQueueDropsBySource: ReadonlyMap<string, number>;
+  readonly stateStreamPricedAddressesByBlock: ReadonlyMap<number, ReadonlySet<string>>;
+}
+
+/** Look up a FlightRecorder trace by full 32-byte victim txHash, falling back to 20-byte prefix (zero-payload S0/S1/S2 drops). */
+export function lookupFlightRecorderTrace(
+  flightRecorder: LoadedLiveRunFlightRecorder,
+  victimTxHash: string | null | undefined,
+): FlightRecorderRunTrace | undefined {
+  if (!victimTxHash) return undefined;
+  const low = victimTxHash.toLowerCase();
+  const exact = flightRecorder.byVictimTxHash.get(low);
+  if (exact) return exact;
+  if (low.length >= 42 && low.startsWith("0x")) {
+    return flightRecorder.byVictimKeyPrefix.get(low.slice(0, 42));
+  }
+  return undefined;
+}
+
+export interface FlightRecorderStallSummary {
+  readonly totalTraces: number;
+  readonly submittedCount: number;
+  readonly bySource: Readonly<Record<string, number>>;
+  readonly byStage: Readonly<Record<string, number>>;
+  readonly byStall: Readonly<Record<string, number>>;
+  readonly latencyMs: {
+    readonly stateStreamP50: number | null;
+    readonly stateStreamP90: number | null;
+    readonly backrunP50: number | null;
+    readonly backrunP90: number | null;
+  };
+}
+
 export interface LoadedLiveRunVictims {
   readonly runInfo: ResolvedLiveRunInfo;
   readonly victimMode: LiveRunVictimMode;
@@ -139,6 +232,8 @@ export interface LoadedLiveRunVictims {
   readonly effectiveFromBlock: number | null;
   readonly effectiveToBlock: number | null;
   readonly stats: {
+    readonly sourceMode?: "flight-recorder" | "legacy-run-artifacts";
+    readonly flightRecorderTracesCount?: number;
     readonly shadowFilesRead: readonly string[];
     readonly bundledVictims: number;
     readonly seenAdmittedVictimsInWindow: number;
@@ -1440,6 +1535,497 @@ export function stageLiveRunReadyInput(input: {
   });
 }
 
+function percentileMs(values: readonly number[], p: number): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.floor(sorted.length * p));
+  return Number(sorted[idx]!.toFixed(2));
+}
+
+function resolveFlightRecorderSqlitePath(runDir: string): string | null {
+  const nestedDir = join(runDir, "flight-recorder");
+  const nestedDb = join(nestedDir, "index.sqlite");
+  const flatDb = join(runDir, "flight-recorder.sqlite");
+
+  if (existsSync(nestedDir) && isReadableDirectly(nestedDir)) {
+    const segs = listFlightRecorderSegmentFiles(nestedDir);
+    if (segs.length > 0) {
+      let needsBuild = !existsSync(nestedDb);
+      if (!needsBuild) {
+        try {
+          const dbMtime = statSync(nestedDb).mtimeMs;
+          for (const seg of segs) {
+            if (statSync(join(nestedDir, seg)).mtimeMs > dbMtime) {
+              needsBuild = true;
+              break;
+            }
+          }
+        } catch {
+          needsBuild = true;
+        }
+      }
+      if (needsBuild) {
+        try {
+          buildFlightRecorderSqliteIndex(nestedDir);
+        } catch {
+          // If read-only dir prevents writing index.sqlite, fall back if existing db exists
+        }
+      }
+    }
+    if (existsSync(nestedDb) && isReadableDirectly(nestedDb)) return nestedDb;
+  }
+  if (existsSync(flatDb) && isReadableDirectly(flatDb)) return flatDb;
+  return null;
+}
+
+/**
+ * Reads structured Flight Recorder traces from `<runDir>/flight-recorder/index.sqlite`
+ * (auto-indexing `.frbin(.zst)` segments when needed) or `<runDir>/flight-recorder.sqlite`.
+ * Returns `available: false` cleanly for historical runs recorded before Flight Recorder existed.
+ */
+export function readLiveRunFlightRecorder(runDir: string): LoadedLiveRunFlightRecorder {
+  const empty = (): LoadedLiveRunFlightRecorder =>
+    Object.freeze({
+      available: false,
+      sourceMode: "absent" as const,
+      dbPath: null,
+      traces: Object.freeze([]),
+      byVictimTxHash: new Map(),
+      byVictimKeyPrefix: new Map(),
+      byTargetBlock: new Map(),
+      preQueueDropsBySource: new Map(),
+      stateStreamPricedAddressesByBlock: new Map(),
+    });
+  const resolvedDir = resolve(runDir);
+  if (!existsSync(resolvedDir)) return empty();
+  const dbPath = resolveFlightRecorderSqlitePath(resolvedDir);
+  if (!dbPath) return empty();
+
+  let rows: Array<Record<string, unknown>> = [];
+  const db = openNodeSqliteDatabase(dbPath, { readOnly: true });
+  try {
+    rows = db
+      .prepare(
+        `SELECT trace_id, timestamp_ns, elapsed_us, target_block, stage_id, stage_name,
+                source_name, stall_code, stall_name, is_terminal, victim_key,
+                victim_tx_hash, stream_name, stream_seq, outcome, gross_wei, net_wei, payload_json
+         FROM trace_events
+         ORDER BY trace_id ASC, id ASC`,
+      )
+      .all();
+  } catch {
+    return empty();
+  } finally {
+    db.close();
+  }
+
+  const byTraceId = new Map<number, Array<Record<string, unknown>>>();
+  for (const row of rows) {
+    const tid = Number(row.trace_id ?? 0);
+    let bucket = byTraceId.get(tid);
+    if (!bucket) {
+      bucket = [];
+      byTraceId.set(tid, bucket);
+    }
+    bucket.push(row);
+  }
+
+  const traces: FlightRecorderRunTrace[] = [];
+  const byVictimTxHash = new Map<string, FlightRecorderRunTrace>();
+  const byVictimKeyPrefix = new Map<string, FlightRecorderRunTrace>();
+  const byTargetBlock = new Map<number, FlightRecorderRunTrace[]>();
+  const preQueueDropsBySource = new Map<string, number>();
+  const stateStreamPricedAddressesByBlock = new Map<number, Set<string>>();
+  const recordFrPriced = (blkNum: number, addrs: Iterable<string>): void => {
+    if (blkNum <= 0) return;
+    let set = stateStreamPricedAddressesByBlock.get(blkNum);
+    if (!set) {
+      set = new Set<string>();
+      stateStreamPricedAddressesByBlock.set(blkNum, set);
+    }
+    for (const a of addrs) {
+      if (typeof a === "string" && /^0x[0-9a-fA-F]{40}$/.test(a)) {
+        set.add(a.toLowerCase());
+      }
+    }
+  };
+
+  for (const [traceId, grp] of byTraceId.entries()) {
+    const waterfall: FlightRecorderStageEvent[] = [];
+    let bestPayload: Record<string, unknown> | undefined;
+    let victimTxHash: string | undefined;
+    let streamName: string | undefined;
+    let streamSeq: number | undefined;
+    let source = "unknown";
+    let targetBlock = 0;
+    let submitted = false;
+    let terminalStageId = 0;
+    let terminalStage = STAGE_NAME_BY_ID[0] ?? "S0_INGRESS";
+    let stallCode = 0;
+    let stallName = STALL_NAME_BY_CODE[0] ?? "OK";
+    let totalUs = 0;
+    let receivedAtMs: number | undefined;
+    let outcome = "";
+    let grossProfitWei: string | undefined;
+    let coinbaseBidWei: string | undefined;
+    let netProfitWei: string | undefined;
+    let gasUsed: string | undefined;
+    let edgeIds: readonly string[] | undefined;
+    let uncoveredAddresses: readonly string[] | undefined;
+    let parentBlockHash: string | undefined;
+    let anchors: Record<string, unknown> | undefined;
+    let timingsMs: Record<string, number> = {};
+    let victimKey = "";
+
+    for (const row of grp) {
+      const stageId = Number(row.stage_id ?? 0);
+      const stName = typeof row.stage_name === "string" ? row.stage_name : (STAGE_NAME_BY_ID[stageId] ?? `S${stageId}`);
+      const sc = Number(row.stall_code ?? 0);
+      const scName = typeof row.stall_name === "string" ? row.stall_name : (STALL_NAME_BY_CODE[sc] ?? `STALL_${sc}`);
+      const elapsedUs = Number(row.elapsed_us ?? 0);
+      const tsNsStr = typeof row.timestamp_ns === "string" ? row.timestamp_ns : "0";
+      let tsMs = 0;
+      try {
+        tsMs = Number(BigInt(tsNsStr) / 1_000_000n);
+      } catch {
+        tsMs = 0;
+      }
+      if (receivedAtMs === undefined && tsMs > 0) receivedAtMs = tsMs;
+      if (typeof row.source_name === "string" && row.source_name) source = row.source_name;
+      const tb = Number(row.target_block ?? 0);
+      if (tb > 0) targetBlock = tb;
+      if (typeof row.victim_key === "string" && row.victim_key) victimKey = row.victim_key;
+      if (typeof row.victim_tx_hash === "string" && row.victim_tx_hash) victimTxHash = row.victim_tx_hash.toLowerCase();
+      if (typeof row.stream_name === "string" && row.stream_name) streamName = row.stream_name;
+      if (typeof row.stream_seq === "number" && Number.isFinite(row.stream_seq)) streamSeq = row.stream_seq;
+      if (typeof row.outcome === "string" && row.outcome) outcome = row.outcome;
+      if (typeof row.gross_wei === "string" && row.gross_wei) grossProfitWei = row.gross_wei;
+      if (typeof row.net_wei === "string" && row.net_wei) netProfitWei = row.net_wei;
+
+      let parsedPayload: Record<string, unknown> = {};
+      if (typeof row.payload_json === "string" && row.payload_json.length > 0) {
+        try {
+          const obj = JSON.parse(row.payload_json);
+          if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+            parsedPayload = obj as Record<string, unknown>;
+            bestPayload = bestPayload ? { ...bestPayload, ...parsedPayload } : parsedPayload;
+            const rowTargetBlock = tb > 0 ? tb : targetBlock;
+            if (rowTargetBlock > 0) {
+              if (Array.isArray(parsedPayload.pricedAddresses)) {
+                recordFrPriced(rowTargetBlock, parsedPayload.pricedAddresses as string[]);
+              }
+              if (parsedPayload.stateDiff && typeof parsedPayload.stateDiff === "object") {
+                recordFrPriced(
+                  rowTargetBlock,
+                  Object.keys(parsedPayload.stateDiff as Record<string, unknown>),
+                );
+              }
+            }
+          }
+        } catch {
+          // ignore malformed payload
+        }
+      }
+      if (sc === STALL_CODE.SUBMITTED_TO_BUILDER || sc === STALL_CODE.WON_INCLUDED_ONCHAIN) {
+        submitted = true;
+      }
+      if (stageId >= terminalStageId || Number(row.is_terminal ?? 0) === 1) {
+        terminalStageId = stageId;
+        terminalStage = stName;
+        stallCode = sc;
+        stallName = scName;
+      }
+      if (elapsedUs > totalUs) totalUs = elapsedUs;
+
+      waterfall.push(
+        Object.freeze({
+          stageId,
+          stageName: stName,
+          stallCode: sc,
+          stallName: scName,
+          elapsedUs,
+          timestampMs: tsMs,
+          detail: parsedPayload,
+        }),
+      );
+    }
+
+    if (bestPayload) {
+      if (!victimTxHash && typeof bestPayload.victimTxHash === "string") {
+        victimTxHash = bestPayload.victimTxHash.toLowerCase();
+      }
+      if (!streamName && typeof bestPayload.streamName === "string") {
+        streamName = bestPayload.streamName;
+      }
+      if (streamSeq === undefined && typeof bestPayload.seq === "number") {
+        streamSeq = bestPayload.seq;
+      }
+      if (bestPayload.timingsMs && typeof bestPayload.timingsMs === "object" && !Array.isArray(bestPayload.timingsMs)) {
+        const tm: Record<string, number> = {};
+        for (const [k, v] of Object.entries(bestPayload.timingsMs as Record<string, unknown>)) {
+          if (typeof v === "number" && Number.isFinite(v)) tm[k] = v;
+        }
+        timingsMs = tm;
+      }
+      const wave = bestPayload.winningWave as Record<string, unknown> | undefined;
+      if (wave && typeof wave === "object") {
+        if (typeof wave.grossProfitWei === "string") grossProfitWei = wave.grossProfitWei;
+        if (typeof wave.coinbaseBidWei === "string") coinbaseBidWei = wave.coinbaseBidWei;
+        if (typeof wave.expectedNetProfitWei === "string") netProfitWei = wave.expectedNetProfitWei;
+        if (typeof wave.gasUsed === "string") gasUsed = wave.gasUsed;
+        if (Array.isArray(wave.edgeIds)) {
+          edgeIds = wave.edgeIds.filter((x): x is string => typeof x === "string");
+        }
+      }
+      const impact = bestPayload.impact as Record<string, unknown> | undefined;
+      if (impact && Array.isArray(impact.uncoveredAddresses)) {
+        uncoveredAddresses = impact.uncoveredAddresses.filter((x): x is string => typeof x === "string");
+      }
+      if (bestPayload.anchors && typeof bestPayload.anchors === "object" && !Array.isArray(bestPayload.anchors)) {
+        anchors = bestPayload.anchors as Record<string, unknown>;
+        if (typeof anchors.parentBlockHash === "string") {
+          parentBlockHash = anchors.parentBlockHash.toLowerCase();
+        }
+      }
+    }
+
+    const isStateStream =
+      Boolean(streamName) ||
+      source === "bombora" ||
+      source === "titan-eu" ||
+      source === "state-stream";
+    if (!victimTxHash && !isStateStream && /^0x[0-9a-fA-F]{64}$/.test(victimKey)) {
+      victimTxHash = victimKey.toLowerCase();
+    }
+    const victimKeyPrefix: string | undefined = !isStateStream
+      ? victimTxHash
+        ? victimTxHash.slice(0, 42)
+        : /^0x[0-9a-fA-F]{40,64}$/.test(victimKey)
+          ? victimKey.slice(0, 42).toLowerCase()
+          : undefined
+      : undefined;
+
+    if (
+      !isStateStream &&
+      (stallCode === STALL_CODE.DROP_NO_HEAD ||
+        stallCode === STALL_CODE.DROP_QUEUE_FULL ||
+        stallCode === STALL_CODE.DROP_STALE_TARGET_BLOCK ||
+        stallCode === STALL_CODE.DROP_PRE_EVAL_EXPIRED)
+    ) {
+      preQueueDropsBySource.set(source, (preQueueDropsBySource.get(source) ?? 0) + 1);
+    }
+
+    const traceKey = isStateStream
+      ? `${streamName ?? source}:${streamSeq ?? traceId}`
+      : (victimTxHash ?? victimKey ?? `trace:${traceId}`);
+    const totalMs =
+      typeof timingsMs.total === "number" && Number.isFinite(timingsMs.total)
+        ? timingsMs.total
+        : Number((totalUs / 1000).toFixed(3));
+
+    const trace: FlightRecorderRunTrace = Object.freeze({
+      traceId,
+      traceKey,
+      kind: isStateStream ? "state_stream" : "victim_tx",
+      source,
+      ...(victimTxHash ? { victimTxHash } : {}),
+      ...(victimKeyPrefix ? { victimKeyPrefix } : {}),
+      ...(streamName ? { streamName } : {}),
+      ...(streamSeq !== undefined ? { streamSeq } : {}),
+      targetBlock,
+      ...(parentBlockHash ? { parentBlockHash } : {}),
+      outcome: outcome || stallName,
+      terminalStage,
+      terminalStageId,
+      stallCode,
+      stallName,
+      totalMs,
+      timingsMs,
+      ...(receivedAtMs !== undefined ? { receivedAtMs } : {}),
+      submitted,
+      ...(grossProfitWei ? { grossProfitWei } : {}),
+      ...(coinbaseBidWei ? { coinbaseBidWei } : {}),
+      ...(netProfitWei ? { netProfitWei } : {}),
+      ...(gasUsed ? { gasUsed } : {}),
+      ...(edgeIds ? { edgeIds: Object.freeze([...edgeIds]) } : {}),
+      ...(uncoveredAddresses ? { uncoveredAddresses: Object.freeze([...uncoveredAddresses]) } : {}),
+      waterfall: Object.freeze(waterfall),
+      ...(anchors ? { anchors } : {}),
+      ...(bestPayload ? { rawPayload: bestPayload } : {}),
+    });
+    traces.push(trace);
+
+    if (victimTxHash) {
+      const prev = byVictimTxHash.get(victimTxHash);
+      if (!prev || trace.submitted || trace.terminalStageId > prev.terminalStageId) {
+        byVictimTxHash.set(victimTxHash, trace);
+      }
+    }
+    if (victimKeyPrefix) {
+      const prev = byVictimKeyPrefix.get(victimKeyPrefix);
+      if (
+        !prev ||
+        trace.submitted ||
+        (!prev.victimTxHash && Boolean(trace.victimTxHash)) ||
+        trace.terminalStageId > prev.terminalStageId
+      ) {
+        byVictimKeyPrefix.set(victimKeyPrefix, trace);
+      }
+    }
+    if (targetBlock > 0) {
+      let blkList = byTargetBlock.get(targetBlock);
+      if (!blkList) {
+        blkList = [];
+        byTargetBlock.set(targetBlock, blkList);
+      }
+      blkList.push(trace);
+    }
+  }
+
+  return Object.freeze({
+    available: true,
+    sourceMode: "flight-recorder" as const,
+    dbPath,
+    traces: Object.freeze(traces),
+    byVictimTxHash,
+    byVictimKeyPrefix,
+    byTargetBlock,
+    preQueueDropsBySource,
+    stateStreamPricedAddressesByBlock,
+  });
+}
+
+/**
+ * Aggregates Flight Recorder traces by source, terminal stage, stall code, and latency quantiles.
+ */
+export function summarizeFlightRecorderStalls(
+  traces: readonly FlightRecorderRunTrace[],
+): FlightRecorderStallSummary {
+  const bySource: Record<string, number> = {};
+  const byStage: Record<string, number> = {};
+  const byStall: Record<string, number> = {};
+  const ssLat: number[] = [];
+  const brLat: number[] = [];
+  let submittedCount = 0;
+  let totalTraces = 0;
+
+  for (const t of traces) {
+    if (t.rawPayload?.event === "state_stream_priced_addresses") continue;
+    totalTraces++;
+    bySource[t.source] = (bySource[t.source] ?? 0) + 1;
+    byStage[t.terminalStage] = (byStage[t.terminalStage] ?? 0) + 1;
+    byStall[t.stallName] = (byStall[t.stallName] ?? 0) + 1;
+    if (t.submitted) submittedCount++;
+    if (t.totalMs > 0) {
+      if (t.kind === "state_stream") ssLat.push(t.totalMs);
+      else brLat.push(t.totalMs);
+    }
+  }
+
+  return Object.freeze({
+    totalTraces,
+    submittedCount,
+    bySource: Object.freeze(bySource),
+    byStage: Object.freeze(byStage),
+    byStall: Object.freeze(byStall),
+    latencyMs: Object.freeze({
+      stateStreamP50: percentileMs(ssLat, 0.5),
+      stateStreamP90: percentileMs(ssLat, 0.9),
+      backrunP50: percentileMs(brLat, 0.5),
+      backrunP90: percentileMs(brLat, 0.9),
+    }),
+  });
+}
+
+/**
+ * Resolves the orderflow journal directory for a run, checking explicit override,
+ * run-local `orderflow-journal/`, shared sibling `dirname(dirname(runDir))/orderflow-journal`,
+ * and default manual-live journal directory.
+ */
+export function resolveOrderflowJournalDirForRun(
+  runDir: string,
+  explicitDir?: string,
+): string {
+  if (explicitDir) return resolve(explicitDir);
+  const localDir = join(runDir, "orderflow-journal");
+  if (existsSync(localDir)) return localDir;
+  const sharedSibling = join(dirname(dirname(runDir)), "orderflow-journal");
+  if (existsSync(sharedSibling)) return sharedSibling;
+  return resolve(DEFAULT_MANUAL_LIVE_ORDERFLOW_JOURNAL_DIR);
+}
+
+/**
+ * Reads orderflow journal records for a live run window, strictly filtering
+ * transaction observation events (`tx_admitted`, `tx_filtered_drop`) separately from
+ * `head_observed` / `block_window_*` metadata records.
+ */
+export function readLiveRunOrderflowFunnelRecords(input: {
+  readonly runInfo: ResolvedLiveRunInfo;
+  readonly fromBlock: number;
+  readonly toBlock: number;
+  readonly orderflowJournalDir?: string;
+}): {
+  readonly journalDir: string;
+  readonly txRecords: readonly Extract<OrderflowJournalRecord, { readonly kind: "tx_admitted" | "tx_filtered_drop" }>[];
+  readonly stateStreamAddressesByBlock: ReadonlyMap<number, ReadonlySet<string>>;
+  readonly metadataRecordsFiltered: number;
+  readonly totalRecordsRead: number;
+} {
+  const journalDir = resolveOrderflowJournalDirForRun(input.runInfo.runDir, input.orderflowJournalDir);
+  const { records } = readOrderflowSegmentsInRangeWithIntegrity(
+    journalDir,
+    Math.max(0, input.fromBlock - 2),
+    input.toBlock,
+  );
+  const txRecords: Array<Extract<OrderflowJournalRecord, { readonly kind: "tx_admitted" | "tx_filtered_drop" }>> = [];
+  const stateStreamAddressesByBlock = new Map<number, Set<string>>();
+  let metadataRecordsFiltered = 0;
+
+  for (const rec of records) {
+    if (rec.kind === "state_stream_address_observed") {
+      metadataRecordsFiltered++;
+      if (
+        (rec.role === "priced" || rec.role === "stateDiff") &&
+        rec.targetBlock >= input.fromBlock &&
+        rec.targetBlock <= input.toBlock + 1 &&
+        typeof rec.address === "string" &&
+        /^0x[0-9a-fA-F]{40}$/.test(rec.address)
+      ) {
+        let set = stateStreamAddressesByBlock.get(rec.targetBlock);
+        if (!set) {
+          set = new Set<string>();
+          stateStreamAddressesByBlock.set(rec.targetBlock, set);
+        }
+        set.add(rec.address.toLowerCase());
+      }
+      continue;
+    }
+    if (rec.kind !== "tx_admitted" && rec.kind !== "tx_filtered_drop") {
+      metadataRecordsFiltered++;
+      continue;
+    }
+    const targetBlock = rec.headBlock + 1;
+    if (targetBlock < input.fromBlock || targetBlock > input.toBlock + 1) continue;
+    if (input.runInfo.startedAtMs !== null && rec.seenAtMs + 60_000 < input.runInfo.startedAtMs) continue;
+    if (
+      input.runInfo.endedAtMs !== null &&
+      input.runInfo.permitStatus === "stopped" &&
+      rec.seenAtMs > input.runInfo.endedAtMs + 60_000
+    ) {
+      continue;
+    }
+    txRecords.push(rec);
+  }
+
+  return Object.freeze({
+    journalDir,
+    txRecords: Object.freeze(txRecords),
+    stateStreamAddressesByBlock,
+    metadataRecordsFiltered,
+    totalRecordsRead: records.length,
+  });
+}
+
 export function loadLiveRunVictimGroups(input: {
   readonly spec: string;
   readonly victimMode: LiveRunVictimMode;
@@ -1459,6 +2045,7 @@ export function loadLiveRunVictimGroups(input: {
     runsRoot: input.runsRoot,
   });
 
+  const flightRecorder = readLiveRunFlightRecorder(runInfo.runDir);
   const shadowFiles = readShadowFilesForRun(runInfo);
   const shadowSources: ShadowSubmissionSourceInput[] = shadowFiles.map((sf) => ({
     label: sf.channel,
@@ -1468,52 +2055,108 @@ export function loadLiveRunVictimGroups(input: {
   const bundledGroups = parseShadowSubmissionGroupsFromContents(shadowSources, {
     fromBlock: input.fromBlock,
     toBlock: input.toBlock,
-    limit: input.victimMode === "bundled" ? input.limit : undefined,
+    limit: input.victimMode === "bundled" && !flightRecorder.available ? input.limit : undefined,
   });
+
+  // Merge FlightRecorder submitted victim traces when present (FlightRecorder preferred as single source of truth).
+  const byBundledHash = new Map<string, ShadowSubmissionGroup>();
+  for (const grp of bundledGroups) {
+    byBundledHash.set(grp.victimTxHash.toLowerCase(), grp);
+  }
+  if (flightRecorder.available) {
+    for (const trace of flightRecorder.traces) {
+      if (trace.kind !== "victim_tx" || !trace.victimTxHash || !trace.submitted) continue;
+      if (input.fromBlock !== undefined && trace.targetBlock < input.fromBlock) continue;
+      if (input.toBlock !== undefined && trace.targetBlock > input.toBlock) continue;
+      const hash = trace.victimTxHash.toLowerCase();
+      if (byBundledHash.has(hash)) continue;
+      byBundledHash.set(
+        hash,
+        Object.freeze({
+          victimTxHash: hash,
+          submissionCount: 1,
+          modes: Object.freeze(["flight-recorder"]),
+          waves: Object.freeze([1]),
+          minTargetBlock: trace.targetBlock,
+          maxTargetBlock: trace.targetBlock,
+          bestBidTargetBlock: trace.targetBlock,
+          bestBidWei: trace.coinbaseBidWei ?? "0",
+          bestBidGrossWei: trace.grossProfitWei ?? "0",
+          bestBidNetWei: trace.netProfitWei ?? "0",
+          bestBidGasUsed: trace.gasUsed ?? "0",
+          bestBidBaseGasCostWei: "0",
+          bestBidAmountInWeth: "0",
+          maxGrossWei: trace.grossProfitWei ?? "0",
+          fastestEvalMs: trace.totalMs > 0 ? trace.totalMs : null,
+          edgeIds: Object.freeze([...(trace.edgeIds ?? [])]),
+          victimOrigin: "bundled" as const,
+          channels: Object.freeze([trace.source]),
+          bestBidLoweredMode: null,
+          bestBidSubmittedAtMs: trace.receivedAtMs ?? null,
+        }),
+      );
+    }
+  }
+  const mergedBundled = [...byBundledHash.values()].sort(
+    (a, b) => b.maxTargetBlock - a.maxTargetBlock || a.victimTxHash.localeCompare(b.victimTxHash),
+  );
 
   // Compute tight observed block window of this run so `--victim-mode seen` on a stopped run
   // never bleeds into a later live run sharing `/opt/mev-cloud/manual-live/orderflow-journal`.
   const shadowMinBlk =
-    bundledGroups.length > 0 ? Math.min(...bundledGroups.map((g) => g.minTargetBlock)) : null;
+    mergedBundled.length > 0 ? Math.min(...mergedBundled.map((g) => g.minTargetBlock)) : null;
   const shadowMaxBlk =
-    bundledGroups.length > 0 ? Math.max(...bundledGroups.map((g) => g.maxTargetBlock)) : null;
+    mergedBundled.length > 0 ? Math.max(...mergedBundled.map((g) => g.maxTargetBlock)) : null;
+
+  const frBlocks = flightRecorder.available
+    ? flightRecorder.traces.map((t) => t.targetBlock).filter((b) => b > 0)
+    : [];
+  const frMinBlk = frBlocks.length > 0 ? Math.min(...frBlocks) : null;
+  const frMaxBlk = frBlocks.length > 0 ? Math.max(...frBlocks) : null;
 
   const naturalFrom =
-    runInfo.windowFromBlock ?? runInfo.observedMinBlock ?? (shadowMinBlk !== null ? shadowMinBlk - 1 : null);
+    runInfo.windowFromBlock ??
+    runInfo.observedMinBlock ??
+    (shadowMinBlk !== null ? shadowMinBlk - 1 : frMinBlk !== null ? frMinBlk - 1 : null);
   const naturalTo =
     runInfo.observedMaxBlock ??
     (runInfo.permitStatus === "stopped" && shadowMaxBlk !== null ? shadowMaxBlk : null) ??
     runInfo.windowToBlock ??
-    shadowMaxBlk;
+    shadowMaxBlk ??
+    frMaxBlk;
 
   const effectiveFromBlock = input.fromBlock ?? naturalFrom;
   const effectiveToBlock = input.toBlock ?? naturalTo;
 
+  const sourceMode: "flight-recorder" | "legacy-run-artifacts" = flightRecorder.available
+    ? "flight-recorder"
+    : "legacy-run-artifacts";
+
   if (input.victimMode === "bundled") {
+    const finalBundled = input.limit !== undefined ? mergedBundled.slice(0, input.limit) : mergedBundled;
     return Object.freeze({
       runInfo,
       victimMode: "bundled" as const,
-      groups: Object.freeze(bundledGroups),
+      groups: Object.freeze(finalBundled),
       effectiveFromBlock,
       effectiveToBlock,
       stats: Object.freeze({
+        sourceMode,
+        flightRecorderTracesCount: flightRecorder.traces.length,
         shadowFilesRead: Object.freeze(shadowFiles.map((s) => s.file)),
-        bundledVictims: bundledGroups.length,
+        bundledVictims: finalBundled.length,
         seenAdmittedVictimsInWindow: 0,
         seenFilteredDropVictimsInWindow: 0,
         seenOnlyVictims: 0,
-        totalVictims: bundledGroups.length,
+        totalVictims: finalBundled.length,
       }),
     });
   }
 
-  // `--victim-mode seen`: union of bundled victims + all admitted victims observed in orderflow journal
-  // during this run's block window.
-  const journalDir = resolve(input.orderflowJournalDir ?? DEFAULT_MANUAL_LIVE_ORDERFLOW_JOURNAL_DIR);
-  const byVictim = new Map<string, ShadowSubmissionGroup>();
-  for (const grp of bundledGroups) {
-    byVictim.set(grp.victimTxHash.toLowerCase(), grp);
-  }
+  // `--victim-mode seen`: prefer FlightRecorder victim traces when present, seamlessly supplemented
+  // by (or falling back to) `orderflow-journal` strictly filtered to `tx_admitted` / `tx_filtered_drop`.
+  const journalDir = resolveOrderflowJournalDirForRun(runInfo.runDir, input.orderflowJournalDir);
+  const byVictim = new Map<string, ShadowSubmissionGroup>(byBundledHash);
 
   let seenAdmittedCount = 0;
   let seenFilteredDropCount = 0;
@@ -1521,20 +2164,53 @@ export function loadLiveRunVictimGroups(input: {
   let journalGapMarkersCount = 0;
   const seenOnlyGroups: ShadowSubmissionGroup[] = [];
 
+  interface SeenTxAcc {
+    readonly txHash: string;
+    minTargetBlock: number;
+    maxTargetBlock: number;
+    readonly sources: Set<string>;
+    readonly firstSeenAtMs: number;
+  }
+  const seenMap = new Map<string, SeenTxAcc>();
+  const addSeen = (hash: string, targetBlock: number, source: string, seenAtMs: number): void => {
+    const existing = seenMap.get(hash);
+    if (!existing) {
+      seenMap.set(hash, {
+        txHash: hash,
+        minTargetBlock: targetBlock,
+        maxTargetBlock: targetBlock,
+        sources: new Set([source]),
+        firstSeenAtMs: seenAtMs,
+      });
+    } else {
+      if (targetBlock > 0 && (existing.minTargetBlock === 0 || targetBlock < existing.minTargetBlock)) {
+        existing.minTargetBlock = targetBlock;
+      }
+      if (targetBlock > existing.maxTargetBlock) existing.maxTargetBlock = targetBlock;
+      existing.sources.add(source);
+    }
+  };
+
+  if (flightRecorder.available) {
+    for (const trace of flightRecorder.traces) {
+      if (trace.kind !== "victim_tx" || !trace.victimTxHash) continue;
+      const isFilteredDrop =
+        trace.terminalStageId <= STAGE_ID.S1_ADMIT && trace.stallCode !== STALL_CODE.OK;
+      if (isFilteredDrop && !input.includeFilteredDrops) continue;
+      if (effectiveFromBlock !== null && trace.targetBlock > 0 && trace.targetBlock < effectiveFromBlock) continue;
+      if (effectiveToBlock !== null && trace.targetBlock > effectiveToBlock + 1) continue;
+      if (isFilteredDrop) seenFilteredDropCount++;
+      else seenAdmittedCount++;
+      addSeen(trace.victimTxHash.toLowerCase(), trace.targetBlock, trace.source, trace.receivedAtMs ?? 0);
+    }
+  }
+
   if (effectiveFromBlock !== null && effectiveToBlock !== null && effectiveToBlock >= effectiveFromBlock) {
     const { records } = readOrderflowSegmentsInRangeWithIntegrity(
       journalDir,
       Math.max(0, effectiveFromBlock - 2),
       effectiveToBlock,
     );
-    interface SeenTxAcc {
-      readonly txHash: string;
-      minTargetBlock: number;
-      maxTargetBlock: number;
-      readonly sources: Set<string>;
-      readonly firstSeenAtMs: number;
-    }
-    const seenMap = new Map<string, SeenTxAcc>();
     for (const rec of records) {
       if (rec.kind === "head_observed" || rec.kind === "block_window_sealed" || rec.kind === "block_window_integrity") continue;
       if (rec.kind === "state_stream_address_observed") {
@@ -1561,58 +2237,47 @@ export function loadLiveRunVictimGroups(input: {
       ) {
         continue;
       }
-      if (rec.kind === "tx_admitted") seenAdmittedCount++;
-      else seenFilteredDropCount++;
       const hash = rec.hash.toLowerCase();
-      const existing = seenMap.get(hash);
-      if (!existing) {
-        seenMap.set(hash, {
-          txHash: hash,
-          minTargetBlock: targetBlock,
-          maxTargetBlock: targetBlock,
-          sources: new Set([rec.source]),
-          firstSeenAtMs: rec.seenAtMs,
-        });
-      } else {
-        if (targetBlock < existing.minTargetBlock) existing.minTargetBlock = targetBlock;
-        if (targetBlock > existing.maxTargetBlock) existing.maxTargetBlock = targetBlock;
-        existing.sources.add(rec.source);
+      if (!flightRecorder.available || !seenMap.has(hash)) {
+        if (rec.kind === "tx_admitted") seenAdmittedCount++;
+        else seenFilteredDropCount++;
       }
+      addSeen(hash, targetBlock, rec.source, rec.seenAtMs);
     }
+  }
 
-    for (const acc of seenMap.values()) {
-      if (byVictim.has(acc.txHash)) continue;
-      seenOnlyGroups.push(
-        Object.freeze({
-          victimTxHash: acc.txHash,
-          submissionCount: 0,
-          modes: Object.freeze(["seen-no-bundle"]),
-          waves: Object.freeze([]),
-          minTargetBlock: acc.minTargetBlock,
-          maxTargetBlock: acc.maxTargetBlock,
-          bestBidTargetBlock: acc.maxTargetBlock,
-          bestBidWei: "0",
-          bestBidGrossWei: "0",
-          bestBidNetWei: "0",
-          bestBidGasUsed: "0",
-          bestBidBaseGasCostWei: "0",
-          bestBidAmountInWeth: "0",
-          maxGrossWei: "0",
-          fastestEvalMs: null,
-          edgeIds: Object.freeze([]),
-          victimOrigin: "seen-only" as const,
-          channels: Object.freeze([...acc.sources].sort()),
-          bestBidLoweredMode: null,
-          bestBidSubmittedAtMs: acc.firstSeenAtMs,
-        }),
-      );
-    }
+  for (const acc of seenMap.values()) {
+    if (byVictim.has(acc.txHash)) continue;
+    seenOnlyGroups.push(
+      Object.freeze({
+        victimTxHash: acc.txHash,
+        submissionCount: 0,
+        modes: Object.freeze(["seen-no-bundle"]),
+        waves: Object.freeze([]),
+        minTargetBlock: acc.minTargetBlock,
+        maxTargetBlock: acc.maxTargetBlock,
+        bestBidTargetBlock: acc.maxTargetBlock,
+        bestBidWei: "0",
+        bestBidGrossWei: "0",
+        bestBidNetWei: "0",
+        bestBidGasUsed: "0",
+        bestBidBaseGasCostWei: "0",
+        bestBidAmountInWeth: "0",
+        maxGrossWei: "0",
+        fastestEvalMs: null,
+        edgeIds: Object.freeze([]),
+        victimOrigin: "seen-only" as const,
+        channels: Object.freeze([...acc.sources].sort()),
+        bestBidLoweredMode: null,
+        bestBidSubmittedAtMs: acc.firstSeenAtMs,
+      }),
+    );
   }
 
   seenOnlyGroups.sort((a, b) => b.maxTargetBlock - a.maxTargetBlock || a.victimTxHash.localeCompare(b.victimTxHash));
   // Keep bundled victims first (newest first), followed by seen-only victims (newest first)
   // so `--limit N` never crowds out our actually-submitted bundles.
-  const mergedAll = [...bundledGroups, ...seenOnlyGroups];
+  const mergedAll = [...mergedBundled, ...seenOnlyGroups];
   const finalGroups = input.limit !== undefined ? mergedAll.slice(0, input.limit) : mergedAll;
   const finalBundled = finalGroups.filter((g) => (g.victimOrigin ?? "bundled") === "bundled").length;
   const finalSeenOnly = finalGroups.length - finalBundled;
@@ -1624,6 +2289,8 @@ export function loadLiveRunVictimGroups(input: {
     effectiveFromBlock,
     effectiveToBlock,
     stats: Object.freeze({
+      sourceMode,
+      flightRecorderTracesCount: flightRecorder.traces.length,
       shadowFilesRead: Object.freeze(shadowFiles.map((s) => s.file)),
       bundledVictims: finalBundled,
       seenAdmittedVictimsInWindow: seenAdmittedCount,
@@ -1635,3 +2302,5 @@ export function loadLiveRunVictimGroups(input: {
     }),
   });
 }
+
+export const loadLiveRunVictims = loadLiveRunVictimGroups;

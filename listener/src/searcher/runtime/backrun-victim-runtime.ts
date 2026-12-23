@@ -43,6 +43,7 @@ import { PinnedRethQuoteBackend } from "../pinned-reth-quote-backend.js";
 import type { TokenEdge } from "../planner/token-graph.js";
 import { buildSqlRuntimeRefreshBindings } from "../sql-edge-live-producer.js";
 import { collectActiveSqlTouchEdgeIds } from "../sql-live-intake.js";
+import { buildStateStreamStandbyEdgesByPoolAddress } from "../sql-pool-leg-resolver.js";
 import {
   computeStateDiffDigest,
   isPrecompileOrZeroAddress,
@@ -939,6 +940,33 @@ export async function readBackrunHeader(
 
 export const DEFAULT_MAX_PROPAMM_PREWARM_SEEDS = 128;
 
+/**
+ * Pure State-Stream standby revival filter: returns quarantined standby edge IDs ONLY when
+ * an active State-Stream frame explicitly supplies their pool address in `pricedAddresses`.
+ * Never called on `stateDiffAddresses` alone, static BlockScan, or canonical/victim logs.
+ */
+export function collectStateStreamStandbyPricedEdges(
+  cleanPricedAddresses: readonly string[],
+  standbyEdgesByPoolAddr: ReadonlyMap<string, readonly string[]>,
+  isCandidateEdge: (edgeId: string) => boolean,
+): readonly string[] {
+  if (cleanPricedAddresses.length === 0 || standbyEdgesByPoolAddr.size === 0) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const addr of cleanPricedAddresses) {
+    const ids = standbyEdgesByPoolAddr.get(addr.toLowerCase());
+    if (!ids) continue;
+    for (const id of ids) {
+      if (seen.has(id)) continue;
+      if (isCandidateEdge(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+  }
+  return out;
+}
+
 export function buildVerifiedCallTargetIndex(
   producer: Pick<LiveBlockScanRuntime["sqlProducer"], "sqlEdges" | "touchBindings">,
 ): ReadonlyMap<string, readonly string[]> {
@@ -1122,20 +1150,22 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     runtime.sqlProducer,
     verifiedCallTargetEdgesByAddr,
   );
+  const stateStreamStandbyEdgesByPoolAddr = buildStateStreamStandbyEdgesByPoolAddress({
+    edges: runtime.sqlProducer.sqlEdges ?? [],
+    touchBindings: runtime.sqlProducer.touchBindings,
+    standbyEdgeKeys: runtime.sqlProducer.stateStreamStandbyEdgeKeys,
+  });
   const allKnownPropAmmEdgeIds = (() => {
     const ids = new Set<string>(propAmmPrewarmSeedIds);
     for (const list of verifiedCallTargetEdgesByAddr.values()) {
       for (const id of list) ids.add(id);
     }
-    const passive = runtime.strictRuntimeRoot().resolveBlockTouchedStateKeys.passiveStateKeys;
-    const edges = runtime.sqlProducer.sqlEdges ?? [];
-    for (const e of edges) {
-      if (runtime.sqlProducer.touchBindings?.quarantinedEdgeKeys.has(e.candidateInstanceKey)) continue;
-      if (e.poolId === null && e.poolAddress) {
-        // Also capture any zero-log oracle/call-target edges already indexed above
-      }
+    // Allocate dormant Rust standby slots (`has_value = 0`, zero effect on static routing)
+    // for quarantined State-Stream standby edges so they activate instantaneously when an
+    // active State-Stream frame explicitly feeds their pool in `pricedAddresses`.
+    for (const list of stateStreamStandbyEdgesByPoolAddr.values()) {
+      for (const id of list) ids.add(id);
     }
-    void passive;
     return Object.freeze([...ids]);
   })();
   const MAX_PREWARM_HOT_EDGES = 512;
@@ -1148,6 +1178,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
   let fundingBackend: PinnedRethQuoteBackend | undefined;
   // Read-only 0-RPC direct fast-path hint for cycle ranking; NEVER used to compile legs.
   const directFastIds: ReadonlySet<string> = runtime.sqlProducer.trials.ids;
+  const isCachedStaticTopologyEdge = runtime.sqlProducer.trials.isCachedStaticTopologyEdge;
   const fundingAssets = [...new Set([ADDR.WETH.toLowerCase(), ...runtime.sqlProducer.flashTokens.map((t) => t.toLowerCase())])];
   let supportedFundingTokens: string[] = [ADDR.WETH.toLowerCase()];
 
@@ -1164,7 +1195,11 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     isFastLegReady: (id) =>
       Boolean(legSessions?.isPrepared(id)) ||
       directFastIds.has(id) ||
+      Boolean(isCachedStaticTopologyEdge?.(id)) ||
       Boolean(options.lazyPropAmmPrewarm && propAmmPrewarmSeedIds.has(id)),
+    ...(isCachedStaticTopologyEdge
+      ? { isCachedStaticTopologyReady: (id: string) => isCachedStaticTopologyEdge(id) }
+      : {}),
     simulator,
     get tokenEdgeById() {
       return tokenEdgeById;
@@ -1703,6 +1738,16 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     };
     try {
       const pricedSet = new Set<string>(collectWithPassive(cleanPriced));
+      // Double-defense State-Stream Overlay Standby revival: ONLY activate quarantined standby
+      // edges when this State-Stream frame explicitly names their pool in `pricedAddresses`
+      // (NEVER from `stateDiffAddresses` alone, static BlockScan, or victim logs).
+      for (const standbyId of collectStateStreamStandbyPricedEdges(
+        cleanPriced,
+        stateStreamStandbyEdgesByPoolAddr,
+        isCandidateEdge,
+      )) {
+        pricedSet.add(standbyId);
+      }
       const diffSet = new Set<string>();
       for (const id of collectWithPassive(cleanDiff)) {
         if (!pricedSet.has(id)) diffSet.add(id);
@@ -2410,10 +2455,10 @@ export function createReplayDryRunBackrunChannel(input: {
   readonly replayMode: ReplayExecutionMode | "diagnostic-override";
   readonly claimEnabled?: boolean;
   readonly recordedMinNetProfitWei?: bigint;
-  readonly recordedTargetBlockSpan?: 1 | 2;
+  readonly recordedTargetBlockSpan?: 1 | 2 | 3;
   readonly diagnosticOverrides?: {
     readonly minNetProfitWei?: bigint;
-    readonly targetBlockSpan?: 1 | 2;
+    readonly targetBlockSpan?: 1 | 2 | 3;
   };
   readonly shadowLogPath: string;
   readonly executorAddress?: string;
@@ -2434,7 +2479,7 @@ export function createReplayDryRunBackrunChannel(input: {
     const executor = new BuilderBundleExecutor({
       dryRun: true,
       allowLiveSubmission: false,
-      targetBlockSpan: config.targetBlockSpan,
+      targetBlockSpan: config.targetBlockSpan === 2 ? 2 : 1,
       minNetProfitWei: config.minNetProfitWei,
       shadowLogPath: input.shadowLogPath,
       resolveEdgeForStandingGuard: input.resolveEdgeForStandingGuard,
@@ -2493,7 +2538,7 @@ export function createReplayDryRunBackrunChannel(input: {
     const executor = new MevShareExecutor({
       dryRun: true,
       allowLiveSubmission: false,
-      targetBlockSpan: config.targetBlockSpan,
+      targetBlockSpan: config.targetBlockSpan === 2 ? 2 : 1,
       minNetProfitWei: config.minNetProfitWei,
       shadowLogPath: input.shadowLogPath,
       ...(input.executorAddress ? { executorAddress: input.executorAddress } : {}),
@@ -2532,7 +2577,7 @@ export function createReplayDryRunBackrunChannel(input: {
     },
     dryRun: true,
     allowLiveSubmission: false,
-    targetBlockSpan: config.targetBlockSpan,
+    targetBlockSpan: config.targetBlockSpan === 2 ? 2 : 1,
     minNetProfitWei: config.minNetProfitWei,
     shadowLogPath: input.shadowLogPath,
     resolveEdgeForStandingGuard: input.resolveEdgeForStandingGuard,

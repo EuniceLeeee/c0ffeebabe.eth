@@ -2835,23 +2835,39 @@ test("Commit 4 dual-bucket A/B & Rust dual-role mask: 32+1 retention, 0 extra R1
     rawTouchedAddresses: [POOL_UNI],
   };
 
-  // 2G. MEV Blocker source isolation: NEVER calls getFreshOverlay or onBucketBWaveReady!
-  let mevOverlayReads = 0;
-  const repMev = await evalBase.evaluate({
+  // 2G. MEV Blocker & SERVO Bucket B compliant-stream isolation:
+  //     - Titan-EU-exclusive stream MUST NEVER be overlaid on MEV Blocker or SERVO.
+  //     - Compliant multi-builder stream (`bombora`) IS allowed and preserves victimSource!
+  const mevTitanWaves: BackrunEvaluatedWave[] = [];
+  const repMevTitan = await evalBase.evaluate({
     tx: mkVictimEvent("mev-blocker"),
     head: SAMPLE_HEAD,
     publicBucketB: {
-      getFreshOverlay: () => {
-        mevOverlayReads++;
-        return mkOverlay();
-      },
-      onBucketBWaveReady: () => {
-        throw new Error("MEV Blocker must NEVER invoke Bucket B");
+      getFreshOverlay: () => mkOverlay({ streamName: "titan-eu" }),
+      onBucketBWaveReady: (w) => {
+        mevTitanWaves.push(w);
+        throw new Error("MEV Blocker must NEVER overlay Titan-EU-exclusive stream");
       },
     },
   });
-  assert.equal(mevOverlayReads, 0, "MEV Blocker must never read PropAMM overlay cache");
-  assert.equal(repMev.bucketB, undefined);
+  assert.equal(mevTitanWaves.length, 0, "MEV Blocker must never submit Titan-EU Bucket B wave");
+  assert.equal(repMevTitan.bucketB?.decision, "skipped_no_fresh_overlay");
+
+  const mevBomboraWaves: BackrunEvaluatedWave[] = [];
+  const repMevBombora = await evalBase.evaluate({
+    tx: mkVictimEvent("mev-blocker"),
+    head: SAMPLE_HEAD,
+    publicBucketB: {
+      getFreshOverlay: () => mkOverlay({ streamName: "bombora" }),
+      onBucketBWaveReady: (w) => {
+        mevBomboraWaves.push(w);
+        return true;
+      },
+    },
+  });
+  assert.equal(mevBomboraWaves.length, 1, "MEV Blocker must evaluate compliant Bombora Bucket B");
+  assert.equal(mevBomboraWaves[0]!.victimSource, "mev-blocker");
+  assert.equal(repMevBombora.bucketB?.decision, "submitted_dual_dominant");
 
   // 2H. Live end-to-end A (8-builder, span=2) + B (5-builder, span=1, allowOurTxRevert=false):
   //     verifies SAME frozen nonce, DISTINCT RFC-4122 wire UUIDs, B strictly N+1 (1 block only), 2-tx [victim, txB], 0 revertingTxHashes!
@@ -2979,8 +2995,8 @@ test("Commit 4 dual-bucket A/B & Rust dual-role mask: 32+1 retention, 0 extra R1
     assert.equal(repLiveAB.bucketB?.decision, "submitted_dual_dominant");
     // A sent to 14 builders * 2 blocks (N+1 & N+2) = 28 requests
     assert.equal(sentA.length, DEFAULT_BUILDER_ENDPOINTS.length * 2);
-    // B sent to 5 PropAMM builders * 1 block (strictly N+1 only!) = 5 requests
-    assert.equal(sentB.length, 5);
+    // B sent to all Bombora PropAMM builders * 1 block (strictly N+1 only!)
+    assert.equal(sentB.length, DEFAULT_STATE_STREAM_BUILDER_NAMES.length);
     const expectedHexBlockN1 = `0x${(SAMPLE_HEAD.number + 1).toString(16)}`;
     for (const reqB of sentB) {
       assert.equal(reqB.blockNumber, expectedHexBlockN1, "Bucket B must NEVER target N+2");

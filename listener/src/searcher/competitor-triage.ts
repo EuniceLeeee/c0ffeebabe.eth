@@ -8,6 +8,10 @@ import {
   type StaticRouteCoverageReport,
   type StaticRouteLegQuery,
 } from "./runtime/live-blockscan-runtime.js";
+import {
+  isDeclaredWrapperOrStatelessRouter,
+  type FamilyCallFoldingPolicy,
+} from "./venues/selector-family-call-folding.js";
 
 const WETH_ADDRESS = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
@@ -24,6 +28,48 @@ const SINGLETON_POOL_VAULTS = new Set<string>([
   UNIV4_POOL_MANAGER,
   BALANCER_V2_VAULT,
 ]);
+
+const COMMON_TOKEN_NOISE_ADDRESSES = new Set<string>([
+  WETH_ADDRESS,
+  "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", // USDC
+  "0xdac17f958d2ee523a2206206994597c13d831ec7", // USDT
+  "0x6b175474e89094c44da98b954eedeac495271d0f", // DAI
+  "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599", // WBTC
+]);
+
+/** Lending/liquidation event topic0s excluded from strict closed-loop atomic arbitrage classification. */
+const LENDING_LIQUIDATION_TOPIC0S = new Set<string>([
+  "0xe413a321e8681d831f4dbccbca790d2952b56f977908e45be37335533e005286", // Aave V2/V3 / Spark LiquidationCall
+  "0xa4946ede45d0c6f06a0f5ce92c9ad3b4751452d2fe0e25010783bcab57a67e41", // Morpho Blue Liquidate
+  "0x298637f684da70674f26509b10f07ec2fbc77a335ab1e7d6215a4b2484d8bb52", // Compound V2 LiquidateBorrow
+  "0x9850ab1af75177e4a9201c65a2cf7976d5d28e40ef63494b44366f86b2f9412e", // Compound V3 AbsorbCollateral
+  "0xf891b2a411b0e66a5f0a6ff1368670fefa287a13f541eb633a386a1a9cc7046b", // Compound V3 BuyCollateral
+  "0x5b6a0c66c3f6f769d9e7794e8777db813656c2a246874a98817673c2a60b0f1b", // Euler Liquidate
+]);
+
+export interface CatalogPoolStatusEntry {
+  readonly address?: string;
+  readonly quarantined: boolean;
+  readonly selectors?: readonly string[];
+  readonly protocol?: string;
+}
+
+export interface WinnerPoolClassification {
+  readonly address: string;
+  readonly status: "active" | "quarantined" | "uncovered";
+  readonly catalogSelectors: readonly string[];
+  readonly callSelectors: readonly string[];
+  readonly protocol?: string;
+  readonly foldedChildren?: readonly string[];
+  readonly foldedWrappers?: ReadonlyArray<{ readonly address: string; readonly tag: string }>;
+}
+
+export type BinaryCompetitionVerdict =
+  | "WE_WON"
+  | "NO_BACKRUNNER_OBSERVED"
+  | "TARGET_BLOCK_MISSED"
+  | "COMPETITION_LOST_ATOMIC"
+  | "COMPETITION_LOST_NON_ATOMIC";
 
 const SKIPPED_UTILITY_SELECTORS = new Set([
   "0xa9059cbb", // transfer(address,uint256)
@@ -351,7 +397,7 @@ function isStrictDescendantCallPath(ancestor: string, descendant: string): boole
 
 /**
  * Exclude inner protocol sub-legs already subsumed by an enclosing adapted composite edge
- * (e.g. CurveRouterNG 0x5c9c18e2 enclosing single-pool 0x3df02124/0x5b41b908 subcalls),
+ * (e.g. CurveRouterNG or declarative `internalSubSelectors` declared in family `touched.json`),
  * while preserving descendant callbacks that re-enter a bot actor contract.
  */
 export function filterSubsumedNestedConversionEdges<
@@ -359,11 +405,13 @@ export function filterSubsumedNestedConversionEdges<
     readonly callPath: string;
     readonly source: string;
     readonly selectorLiveStatus: string;
+    readonly selector?: string;
   },
 >(
   edges: readonly E[],
   frames: readonly { readonly ok?: boolean; readonly path?: string | readonly number[]; readonly target?: string | null }[],
   actors: ReadonlySet<string>,
+  foldingPolicy?: FamilyCallFoldingPolicy,
 ): E[] {
   const actorFramePaths = new Set<string>();
   for (const f of frames) {
@@ -373,15 +421,18 @@ export function filterSubsumedNestedConversionEdges<
   }
   return edges.filter((inner) => {
     const innerPath = normalizeTraceCallPath(inner.callPath);
+    const innerSel = typeof inner.selector === "string" ? inner.selector.toLowerCase() : "";
     const segs = innerPath === "" ? [] : innerPath.split(",");
     for (const outer of edges) {
-      if (
-        outer === inner ||
-        outer.source !== "live-family-discovery" ||
-        !ADAPTED_LIVE_SELECTOR_STATUSES.has(outer.selectorLiveStatus)
-      ) {
-        continue;
-      }
+      if (outer === inner) continue;
+      const outerAdapted =
+        outer.source === "live-family-discovery" &&
+        ADAPTED_LIVE_SELECTOR_STATUSES.has(outer.selectorLiveStatus);
+      const outerSel = typeof outer.selector === "string" ? outer.selector.toLowerCase() : "";
+      const declaredSub =
+        Boolean(innerSel) &&
+        Boolean(outerSel && foldingPolicy?.internalSubSelectorsByFamily.get(outerSel)?.has(innerSel));
+      if (!outerAdapted && !declaredSub) continue;
       const outerPath = normalizeTraceCallPath(outer.callPath);
       if (!isStrictDescendantCallPath(outerPath, innerPath)) continue;
       const outerDepth = outerPath === "" ? 0 : outerPath.split(",").length;
@@ -396,6 +447,419 @@ export function filterSubsumedNestedConversionEdges<
     }
     return true;
   });
+}
+
+/**
+ * Pure declarative call-tree folding powered exclusively by `FamilyCallFoldingPolicy`
+ * (derived from compiled `selector-*.json`) and the catalog pool set.
+ *
+ * - Downstream folding: callees invoked inside an active/quarantined catalog pool subtree
+ *   (including declared `internalSubSelectors`) fold into their parent catalog pool.
+ * - Upstream folding: thin wrappers/feeders declared in `foldingPolicy.wrapperTargets` or
+ *   `foldingPolicy.statelessRouters` (or single-pool pass-through intermediaries) fold into
+ *   their underlying catalog pool as `wrapper_of:<underlyingPool>`, never `UNCOVERED`.
+ */
+export function foldCallTreeWrappersAndSubcalls(input: {
+  readonly callTrace: CallTraceFrame | null | undefined;
+  readonly isKnownPool: (addrLower: string) => boolean;
+  readonly foldingPolicy?: FamilyCallFoldingPolicy;
+  readonly actors?: ReadonlySet<string>;
+  readonly fallbackPoolAddresses?: readonly string[];
+}): Map<string, string> {
+  const foldedToParent = new Map<string, string>();
+  const { callTrace, isKnownPool, foldingPolicy, actors, fallbackPoolAddresses } = input;
+
+  const findFirstDescendantKnownPool = (node: CallTraceFrame): string | null => {
+    if (!Array.isArray(node.calls)) return null;
+    for (const child of node.calls) {
+      if (!child || child.error) continue;
+      const toLow =
+        typeof child.to === "string" && /^0x[0-9a-fA-F]{40}$/.test(child.to) ? child.to.toLowerCase() : null;
+      if (toLow && !COMMON_TOKEN_NOISE_ADDRESSES.has(toLow) && isKnownPool(toLow)) return toLow;
+      const nested = findFirstDescendantKnownPool(child);
+      if (nested) return nested;
+    }
+    return null;
+  };
+
+  const walk = (
+    node: CallTraceFrame | null | undefined,
+    ancestorKnownPool: string | null,
+    ancestorSelector: string | null,
+  ): void => {
+    if (!node || node.error) return;
+    const toLow =
+      typeof node.to === "string" && /^0x[0-9a-fA-F]{40}$/.test(node.to) ? node.to.toLowerCase() : null;
+    const selLow =
+      typeof node.input === "string" && /^0x[0-9a-fA-F]{8}/.test(node.input)
+        ? node.input.slice(0, 10).toLowerCase()
+        : null;
+    const callType = (node.type ?? "CALL").toUpperCase();
+
+    // Flash-loan / swap callbacks that re-enter the bot/EOA actor start a fresh top-level leg context;
+    // never fold a distinct second-leg pool called by the bot back into the flash-loan / first-leg pool!
+    if (toLow && actors?.has(toLow)) {
+      if (Array.isArray(node.calls)) {
+        for (const child of node.calls) walk(child, null, null);
+      }
+      return;
+    }
+
+    const validNonToken = toLow !== null && !COMMON_TOKEN_NOISE_ADDRESSES.has(toLow);
+    const selfIsKnown = validNonToken && isKnownPool(toLow);
+
+    if (validNonToken && !selfIsKnown) {
+      if (ancestorKnownPool !== null) {
+        // Structural subsumption: once inside a known catalog pool (without calling back into `actors`,
+        // which resets `ancestorKnownPool = null` above), any non-known internal helper/hook/oracle/delegate
+        // subcontract invoked inside that pool's execution belongs to the enclosing pool and must never
+        // be reported as an independent uncovered DEX pool.
+        if (!foldedToParent.has(toLow)) {
+          foldedToParent.set(toLow, ancestorKnownPool);
+        }
+      } else if (isDeclaredWrapperOrStatelessRouter(toLow, foldingPolicy)) {
+        // Upstream thin wrapper / feeder explicitly declared in compiled selector-*.json.
+        const desc = findFirstDescendantKnownPool(node);
+        if (desc) foldedToParent.set(toLow, desc);
+      }
+    }
+
+    const nextAncestor = selfIsKnown ? toLow : ancestorKnownPool;
+    const nextSelector = selfIsKnown ? selLow : ancestorSelector;
+    if (Array.isArray(node.calls)) {
+      for (const child of node.calls) {
+        walk(child, nextAncestor, nextSelector);
+      }
+    }
+  };
+
+  walk(callTrace, null, null);
+
+  if (fallbackPoolAddresses && fallbackPoolAddresses.length > 0) {
+    const firstKnown = fallbackPoolAddresses.map((a) => a.toLowerCase()).find((a) => isKnownPool(a)) ?? null;
+    if (firstKnown) {
+      for (const addr of fallbackPoolAddresses) {
+        const low = addr.toLowerCase();
+        if (!isKnownPool(low) && isDeclaredWrapperOrStatelessRouter(low, foldingPolicy) && !foldedToParent.has(low)) {
+          foldedToParent.set(low, firstKnown);
+        }
+      }
+    }
+  }
+
+  return foldedToParent;
+}
+
+/**
+ * Extracts non-reverted state-mutating 4-byte calldata selectors per non-token callee address
+ * from a `callTracer` tree. Ignores read-only `STATICCALL` subtrees (e.g. `slot0()`, `balanceOf()`,
+ * off-chain quote queries), `DELEGATECALL` implementation targets, EVM precompiles, and universal
+ * ERC-20 bookkeeping selectors so read-only checks never create false `UNCOVERED` pool verdicts.
+ */
+export function extractCallSelectorsByAddressFromTrace(
+  frame: CallTraceFrame | null | undefined,
+  out = new Map<string, Set<string>>(),
+): Map<string, Set<string>> {
+  if (!frame || frame.error) return out;
+  const frameType = typeof frame.type === "string" ? frame.type.toUpperCase() : "CALL";
+  if (frameType === "STATICCALL") return out;
+  if (
+    frameType !== "DELEGATECALL" &&
+    typeof frame.to === "string" &&
+    /^0x[0-9a-fA-F]{40}$/.test(frame.to)
+  ) {
+    const toLow = frame.to.toLowerCase();
+    if (
+      !COMMON_TOKEN_NOISE_ADDRESSES.has(toLow) &&
+      !isEvmPrecompileAddress(toLow) &&
+      toLow !== "0x0000000000000000000000000000000000000000" &&
+      typeof frame.input === "string" &&
+      /^0x[0-9a-fA-F]{8}/.test(frame.input)
+    ) {
+      const sel = frame.input.slice(0, 10).toLowerCase();
+      if (!SKIPPED_UTILITY_SELECTORS.has(sel)) {
+        let set = out.get(toLow);
+        if (!set) {
+          set = new Set<string>();
+          out.set(toLow, set);
+        }
+        set.add(sel);
+      }
+    }
+  }
+  if (Array.isArray(frame.calls)) {
+    for (const ch of frame.calls) extractCallSelectorsByAddressFromTrace(ch, out);
+  }
+  return out;
+}
+
+/**
+ * Classifies all pool targets in a winning tx into `"active" | "quarantined" | "uncovered"`,
+ * folding declared thin wrappers/routers into `wrapper_of:<underlyingPool>` and internal subcalls
+ * into their enclosing catalog pool using `FamilyCallFoldingPolicy`.
+ */
+export function classifyWinnerPools(input: {
+  readonly poolAddresses: readonly string[];
+  readonly callTrace?: CallTraceFrame | null;
+  readonly callSelectorsByAddr?: ReadonlyMap<string, readonly string[]>;
+  readonly knownCatalogAddresses?: ReadonlySet<string>;
+  readonly catalogPoolStatus?: ReadonlyMap<string, CatalogPoolStatusEntry>;
+  readonly foldingPolicy?: FamilyCallFoldingPolicy;
+  readonly actors?: ReadonlySet<string>;
+}): WinnerPoolClassification[] {
+  const isKnownPool = (addr: string): boolean =>
+    Boolean(input.catalogPoolStatus?.has(addr) || input.knownCatalogAddresses?.has(addr));
+  const lowered = input.poolAddresses.map((a) => a.toLowerCase());
+  const foldedToParent = foldCallTreeWrappersAndSubcalls({
+    callTrace: input.callTrace,
+    isKnownPool,
+    foldingPolicy: input.foldingPolicy,
+    actors: input.actors,
+    fallbackPoolAddresses: lowered,
+  });
+
+  const derivedSelectors = input.callSelectorsByAddr
+    ? null
+    : input.callTrace
+      ? extractCallSelectorsByAddressFromTrace(input.callTrace)
+      : null;
+
+  const foldedChildrenByParent = new Map<string, Set<string>>();
+  const ordered = new Set<string>();
+  const addOrFold = (addr: string): void => {
+    const parent = foldedToParent.get(addr);
+    if (parent && parent !== addr) {
+      ordered.add(parent);
+      let set = foldedChildrenByParent.get(parent);
+      if (!set) {
+        set = new Set<string>();
+        foldedChildrenByParent.set(parent, set);
+      }
+      set.add(addr);
+      return;
+    }
+    ordered.add(addr);
+  };
+
+  for (const a of lowered) addOrFold(a);
+  if (input.callSelectorsByAddr) {
+    for (const addr of input.callSelectorsByAddr.keys()) {
+      if (input.catalogPoolStatus?.has(addr)) ordered.add(addr);
+      else if (foldedToParent.has(addr)) addOrFold(addr);
+    }
+  } else if (derivedSelectors) {
+    for (const addr of derivedSelectors.keys()) {
+      if (input.catalogPoolStatus?.has(addr)) ordered.add(addr);
+      else if (foldedToParent.has(addr)) addOrFold(addr);
+    }
+  }
+
+  const out: WinnerPoolClassification[] = [];
+  for (const addr of ordered) {
+    const meta = input.catalogPoolStatus?.get(addr);
+    const known = Boolean(meta || input.knownCatalogAddresses?.has(addr));
+    const status: WinnerPoolClassification["status"] = meta
+      ? meta.quarantined
+        ? "quarantined"
+        : "active"
+      : known
+        ? "active"
+        : "uncovered";
+    const folded = foldedChildrenByParent.get(addr);
+    const sortedFolded = folded && folded.size > 0 ? [...folded].sort() : [];
+    const callSelectors =
+      input.callSelectorsByAddr?.get(addr) ??
+      (derivedSelectors?.has(addr) ? [...derivedSelectors.get(addr)!].sort() : []);
+    out.push(
+      Object.freeze({
+        address: addr,
+        status,
+        catalogSelectors: Object.freeze([...(meta?.selectors ?? [])]),
+        callSelectors: Object.freeze([...callSelectors]),
+        ...(meta?.protocol ? { protocol: meta.protocol } : {}),
+        ...(sortedFolded.length > 0
+          ? {
+              foldedChildren: Object.freeze(sortedFolded),
+              foldedWrappers: Object.freeze(
+                sortedFolded.map((child) => Object.freeze({ address: child, tag: `wrapper_of:${addr}` })),
+              ),
+            }
+          : {}),
+      }),
+    );
+  }
+  return out;
+}
+
+/**
+ * Deterministic strict closed-loop atomic arbitrage classifier built directly on top of
+ * `classifyCompetitorNonAtomic` (zero duplicated conservation logic!):
+ *  1. Excludes reverted txs and lending liquidation events (Aave/Morpho/Compound/Euler);
+ *  2. Requires >= 2 distinct non-token pool/venue targets (union of logs and non-reverted
+ *     callTracer callees with >=4B calldata — captures 0-log PropAMM pools);
+ *  3. Delegates ERC-20 inventory spend & sandwich exclusion to `classifyCompetitorNonAtomic`;
+ *  4. Verifies net positive ETH/WETH+coinbase profit (or single-profit-token retention with >=0 ETH/WETH).
+ */
+export function isStrictClosedLoopAtomicFromReceiptAndTrace(input: {
+  readonly txFrom: string;
+  readonly txTo: string | null | undefined;
+  readonly txIndex: number;
+  readonly status?: number | string;
+  readonly receiptLogs: readonly RawLogLike[];
+  readonly callTrace?: CallTraceFrame | null;
+  readonly blockMiner: string;
+  readonly priorBlockReceipts: readonly MinimalReceiptLike[];
+}): boolean {
+  if (input.status !== undefined && Number(BigInt(input.status)) !== 1) return false;
+  for (const log of input.receiptLogs) {
+    const t0 = log.topics[0]?.toLowerCase();
+    if (t0 && LENDING_LIQUIDATION_TOPIC0S.has(t0)) return false;
+  }
+  const actors = actorSet(input.txFrom, input.txTo);
+  const minerLower = input.blockMiner.toLowerCase();
+  const pools = new Set<string>(extractPoolResourcesFromLogs(input.receiptLogs, actors));
+  const walkTargets = (node: CallTraceFrame | null | undefined): void => {
+    if (!node || node.error) return;
+    const toLow =
+      typeof node.to === "string" && /^0x[0-9a-fA-F]{40}$/.test(node.to) ? node.to.toLowerCase() : null;
+    if (
+      toLow &&
+      typeof node.input === "string" &&
+      node.input.length >= 10 &&
+      !actors.has(toLow) &&
+      toLow !== minerLower &&
+      !COMMON_TOKEN_NOISE_ADDRESSES.has(toLow) &&
+      !isEvmPrecompileAddress(toLow)
+    ) {
+      const sel = node.input.slice(0, 10).toLowerCase();
+      if (!SKIPPED_UTILITY_SELECTORS.has(sel)) pools.add(toLow);
+    }
+    if (Array.isArray(node.calls)) {
+      for (const ch of node.calls) walkTargets(ch);
+    }
+  };
+  walkTargets(input.callTrace);
+  pools.delete(minerLower);
+  if (pools.size < 2) return false;
+
+  const nonAtomic = classifyCompetitorNonAtomic({
+    txFrom: input.txFrom,
+    txTo: input.txTo,
+    txIndex: input.txIndex,
+    receiptLogs: input.receiptLogs,
+    callTrace: input.callTrace,
+    blockMiner: input.blockMiner,
+    priorBlockReceipts: input.priorBlockReceipts,
+  });
+  if (nonAtomic.excluded) return false;
+
+  const profit = computeEthWethGrossProfit({
+    txFrom: input.txFrom,
+    txTo: input.txTo,
+    blockMiner: input.blockMiner,
+    receiptLogs: input.receiptLogs,
+    callTrace: input.callTrace,
+  });
+  // `computeEthWethGrossProfit` does NOT deduct `coinbaseInternalBribeWei` from `nativeDelta`,
+  // so `profit.ethWethGrossWei` is already gross ETH+WETH before coinbase bribe.
+  const ethEquivBeforeBribe = profit.ethWethGrossWei;
+  let positiveNonWethCount = 0;
+  for (const d of profit.erc20Deltas.values()) {
+    if (d > DUST_WEI) positiveNonWethCount++;
+  }
+  if (positiveNonWethCount === 0) {
+    if (ethEquivBeforeBribe > 0n) return true;
+    if (ethEquivBeforeBribe === 0n && profit.coinbaseInternalBribeWei > 0n) return true;
+    // Handle profit-sweep to a separate treasury EOA (neither txFrom nor txTo) when the bot
+    // actively received any ERC-20 (WETH, USDT, USDC, etc.) from a pool and swept its net profit
+    // out in the same tx, leaving zero net balance delta on `actors`.
+    if (ethEquivBeforeBribe === 0n) {
+      const senders = new Set<string>();
+      for (const log of input.receiptLogs) {
+        if (log.topics[0]?.toLowerCase() !== TRANSFER_TOPIC || log.topics.length < 3) continue;
+        const tFrom = topicAddress(log.topics[1]);
+        if (tFrom) senders.add(tFrom);
+      }
+      const receivedFromPoolByToken = new Set<string>();
+      const sweptToTreasuryByToken = new Set<string>();
+      for (const log of input.receiptLogs) {
+        if (log.topics[0]?.toLowerCase() !== TRANSFER_TOPIC || log.topics.length < 3) continue;
+        const token = log.address.toLowerCase();
+        const tFrom = topicAddress(log.topics[1]);
+        const tTo = topicAddress(log.topics[2]);
+        const amt = parseHexBigInt(log.data);
+        if (!tFrom || !tTo || amt <= 0n) continue;
+        if (!actors.has(tFrom) && actors.has(tTo)) receivedFromPoolByToken.add(token);
+        if (
+          (actors.has(tFrom) || pools.has(tFrom)) &&
+          !actors.has(tTo) &&
+          !pools.has(tTo) &&
+          !senders.has(tTo) &&
+          tTo !== minerLower
+        ) {
+          sweptToTreasuryByToken.add(token);
+        }
+      }
+      for (const tok of receivedFromPoolByToken) {
+        if (sweptToTreasuryByToken.has(tok)) return true;
+      }
+    }
+    return false;
+  }
+  if (positiveNonWethCount === 1) {
+    return ethEquivBeforeBribe >= 0n;
+  }
+  return false;
+}
+
+/**
+ * Binary deterministic competition verdict for every submitted opportunity.
+ */
+export function classifyBinaryCompetitionVerdict(input: {
+  readonly weWon: boolean;
+  readonly victimMinedBlock: number | null;
+  readonly ourMinTargetBlock: number;
+  readonly ourMaxTargetBlock: number;
+  readonly competitorTxHash: string | null;
+  readonly competitorIsStrictClosedLoopAtomic: boolean | null;
+}): BinaryCompetitionVerdict {
+  if (input.weWon) return "WE_WON";
+  if (!input.competitorTxHash) {
+    if (
+      input.victimMinedBlock !== null &&
+      input.ourMinTargetBlock > 0 &&
+      input.ourMaxTargetBlock > 0 &&
+      (input.victimMinedBlock < input.ourMinTargetBlock || input.victimMinedBlock > input.ourMaxTargetBlock)
+    ) {
+      return "TARGET_BLOCK_MISSED";
+    }
+    return "NO_BACKRUNNER_OBSERVED";
+  }
+  if (
+    input.victimMinedBlock !== null &&
+    input.ourMinTargetBlock > 0 &&
+    input.ourMaxTargetBlock > 0 &&
+    (input.victimMinedBlock < input.ourMinTargetBlock || input.victimMinedBlock > input.ourMaxTargetBlock)
+  ) {
+    return "TARGET_BLOCK_MISSED";
+  }
+  return input.competitorIsStrictClosedLoopAtomic === true
+    ? "COMPETITION_LOST_ATOMIC"
+    : "COMPETITION_LOST_NON_ATOMIC";
+}
+
+/**
+ * Computes `AtomicWinRate = WE_WON / (SUBMITTED - NO_BACKRUNNER_OBSERVED - COMPETITION_LOST_NON_ATOMIC)`.
+ */
+export function computeAtomicWinRate(counts: Readonly<Partial<Record<BinaryCompetitionVerdict, number>>> & {
+  readonly submitted: number;
+}): { readonly denominator: number; readonly winRatePct: number } {
+  const weWon = counts.WE_WON ?? 0;
+  const noBackrunner = counts.NO_BACKRUNNER_OBSERVED ?? 0;
+  const lostNonAtomic = counts.COMPETITION_LOST_NON_ATOMIC ?? 0;
+  const denominator = Math.max(0, counts.submitted - noBackrunner - lostNonAtomic);
+  const winRatePct = denominator > 0 ? Number(((weWon / denominator) * 100).toFixed(2)) : 0;
+  return Object.freeze({ denominator, winRatePct });
 }
 
 function actorSet(txFrom: string, txTo: string | null | undefined): Set<string> {
@@ -1377,6 +1841,10 @@ export async function triageCompetitorTx(input: {
   readonly skipCausalIfNotClosedCycle?: boolean;
   /** When true (e.g. >= 2 triaged txs in the same block), fetch block-cached `trace_block` once instead of N × `trace_transaction`. */
   readonly preferBlockTrace?: boolean;
+  /** Optional declarative call-folding policy compiled from `selector-*.json`. */
+  readonly foldingPolicy?: FamilyCallFoldingPolicy;
+  /** Optional catalog/quarantine status map for classifying active vs quarantined pools. */
+  readonly catalogPoolStatus?: ReadonlyMap<string, CatalogPoolStatusEntry>;
 }): Promise<CompetitorTriageRecord> {
   const txHashLower = input.txHash.toLowerCase();
   const blockCache = input.blockCache ?? new Map<number, BlockRpcCacheEntry>();
@@ -1446,7 +1914,7 @@ export async function triageCompetitorTx(input: {
   const actors = actorSet(txFrom, txTo);
   const legs: StaticRouteLegQuery[] = [];
   const seenLegKeys = new Set<string>();
-  for (const e of filterSubsumedNestedConversionEdges(txReport.edges, frames, actors)) {
+  for (const e of filterSubsumedNestedConversionEdges(txReport.edges, frames, actors, input.foldingPolicy)) {
     const pool = e.poolAddress.toLowerCase();
     const poolId = e.poolId ? e.poolId.toLowerCase() : null;
     const selector = e.selector.toLowerCase();
@@ -2531,10 +2999,14 @@ export type ShadowLossDimension =
   | "BID_SHARE_TOO_LOW"
   | "ROUTE_OR_SIZING_GAP"
   | "GAS_EFFICIENCY_GAP"
+  | "LOSS_QUARANTINED_POOL"
   | "NOT_BUNDLED";
 
 export interface ShadowLossAttribution {
   readonly dimension: ShadowLossDimension;
+  readonly competitionVerdict?: BinaryCompetitionVerdict;
+  readonly competitorIsStrictClosedLoopAtomic?: boolean | null;
+  readonly quarantinedPools?: readonly string[];
   readonly victimBlockNumber: number;
   readonly minTargetBlock: number;
   readonly maxTargetBlock: number;
@@ -2577,6 +3049,10 @@ export async function resolveShadowVictimWinner(input: {
   readonly botvmAddress: string;
   readonly botvmOwner: string;
   readonly blockCache?: BlockRpcCache;
+  /** Optional candidate block numbers to pre-scan via `eth_getBlockReceipts` (pruned-Reth friendly, 0 Alchemy CU). */
+  readonly candidateBlockNumbers?: readonly number[];
+  /** When true, never issue `eth_getTransactionReceipt(hash)` on a blockCache miss. */
+  readonly disableTxReceiptFallback?: boolean;
   readonly victimReceipt?: any;
   readonly rpcCall?: (method: string, params: unknown[]) => Promise<any>;
   readonly classifyPhysicalEdges?: (args: {
@@ -2592,11 +3068,25 @@ export async function resolveShadowVictimWinner(input: {
   const classifyEdges = input.classifyPhysicalEdges ?? classifyReceiptPhysicalPoolEdges;
   const blockCache = input.blockCache ?? new Map<number, BlockRpcCacheEntry>();
 
-  const victimReceipt =
+  let victimReceipt =
     input.victimReceipt !== undefined
       ? input.victimReceipt
-      : (findReceiptInBlockCache(blockCache, victimLower) ??
-        (await rpcCall("eth_getTransactionReceipt", [victimLower])));
+      : findReceiptInBlockCache(blockCache, victimLower);
+  if (!victimReceipt && input.candidateBlockNumbers && input.candidateBlockNumbers.length > 0) {
+    for (const blk of input.candidateBlockNumbers) {
+      if (!Number.isSafeInteger(blk) || blk <= 0) continue;
+      try {
+        await loadBlockAndReceipts(input.rpcUrl, blk, blockCache, rpcCall);
+        victimReceipt = findReceiptInBlockCache(blockCache, victimLower);
+        if (victimReceipt) break;
+      } catch {
+        // Ignore unavailable candidate block and keep scanning.
+      }
+    }
+  }
+  if (!victimReceipt && !input.disableTxReceiptFallback) {
+    victimReceipt = await rpcCall("eth_getTransactionReceipt", [victimLower]);
+  }
   if (!victimReceipt || !victimReceipt.blockNumber) {
     return Object.freeze({
       status: "VICTIM_UNMINED_OR_REVERTED",
@@ -2870,7 +3360,16 @@ export function classifyShadowLossDimension(
   competitorRecord: Pick<
     CompetitorTriageRecord,
     "ethWethGrossWei" | "coinbaseInternalBribeWei" | "priorityFeeCostWei" | "gasUsed"
-  >,
+  > & {
+    readonly txHash?: string;
+    readonly cycleClosed?: boolean;
+    readonly strategyKind?: CompetitorStrategyKind;
+    readonly legs?: readonly StaticRouteLegQuery[];
+  },
+  opts?: {
+    readonly catalogPoolStatus?: ReadonlyMap<string, CatalogPoolStatusEntry>;
+    readonly competitorIsStrictClosedLoopAtomic?: boolean | null;
+  },
 ): ShadowLossAttribution {
   const baseFee = typeof baseFeePerGas === "bigint" ? baseFeePerGas : BigInt(baseFeePerGas);
   const ourGross = BigInt(shadow.bestBidGrossWei);
@@ -2885,8 +3384,22 @@ export function classifyShadowLossDimension(
   const compBid = compPriorityFee + compCoinbaseBribe;
   const compGasUsed = BigInt(competitorRecord.gasUsed);
 
+  const quarantinedPools: string[] = [];
+  if (opts?.catalogPoolStatus && competitorRecord.legs) {
+    const seenQ = new Set<string>();
+    for (const leg of competitorRecord.legs) {
+      const p = leg.pool.toLowerCase();
+      if (opts.catalogPoolStatus.get(p)?.quarantined === true && !seenQ.has(p)) {
+        seenQ.add(p);
+        quarantinedPools.push(p);
+      }
+    }
+  }
+
   let dimension: ShadowLossDimension;
-  if (shadow.minTargetBlock > victimBlockNumber) {
+  if (quarantinedPools.length > 0 && shadow.minTargetBlock <= victimBlockNumber) {
+    dimension = "LOSS_QUARANTINED_POOL";
+  } else if (shadow.minTargetBlock > victimBlockNumber) {
     dimension = "TARGET_TOO_LATE";
   } else if (ourBid >= compBid) {
     dimension = "OUTBID_BUT_NOT_INCLUDED";
@@ -2898,8 +3411,26 @@ export function classifyShadowLossDimension(
     dimension = "GAS_EFFICIENCY_GAP";
   }
 
+  const isAtomic =
+    opts?.competitorIsStrictClosedLoopAtomic !== undefined
+      ? opts.competitorIsStrictClosedLoopAtomic
+      : competitorRecord.cycleClosed !== undefined
+        ? Boolean(competitorRecord.cycleClosed && competitorRecord.strategyKind !== "EXCLUDED")
+        : null;
+  const competitionVerdict = classifyBinaryCompetitionVerdict({
+    weWon: false,
+    victimMinedBlock: victimBlockNumber,
+    ourMinTargetBlock: shadow.minTargetBlock,
+    ourMaxTargetBlock: shadow.maxTargetBlock,
+    competitorTxHash: competitorRecord.txHash ?? "0xcompetitor",
+    competitorIsStrictClosedLoopAtomic: isAtomic,
+  });
+
   return Object.freeze({
     dimension,
+    competitionVerdict,
+    competitorIsStrictClosedLoopAtomic: isAtomic,
+    ...(quarantinedPools.length > 0 ? { quarantinedPools: Object.freeze(quarantinedPools) } : {}),
     victimBlockNumber,
     minTargetBlock: shadow.minTargetBlock,
     maxTargetBlock: shadow.maxTargetBlock,

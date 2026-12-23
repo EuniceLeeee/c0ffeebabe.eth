@@ -12,6 +12,7 @@ import {
   DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES,
   getDefaultBuilderEndpoints,
   parseBuilderRegion,
+  resolveStateStreamBuilderNames,
   sendBundleToBuilder,
   TITAN_EU_BUILDER_ENDPOINT,
   type BuilderBundlePayload,
@@ -428,7 +429,7 @@ export function resolveStreamBuilderEndpoints(
   titanEu = false,
   env?: Readonly<Record<string, string | undefined>>,
 ): readonly BuilderEndpoint[] {
-  const allowed = titanEu ? DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES : DEFAULT_STATE_STREAM_BUILDER_NAMES;
+  const allowed = titanEu ? DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES : resolveStateStreamBuilderNames(env);
   return resolveConfiguredBuilderEndpoints(names, resolveConfiguredBuilderEndpoints(allowed, undefined, env), env);
 }
 
@@ -670,7 +671,7 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     const stream = this.bundleMode === "state-stream-atomic" || this.replacementDomain.startsWith("public-b-pamm");
     const euOverlay = this.replacementDomain === "public-b-pamm:titan-eu";
     this.builders = opts.builders ?? resolveConfiguredBuilderEndpoints(
-      opts.builderNames ?? (euOverlay ? DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES : stream ? DEFAULT_STATE_STREAM_BUILDER_NAMES : undefined),
+      opts.builderNames ?? (euOverlay ? DEFAULT_TITAN_EU_STREAM_BUILDER_NAMES : stream ? resolveStateStreamBuilderNames() : undefined),
     );
     if (this.bundleMode === "public-atomic") {
       const allowedPublic = [...DEFAULT_BUILDER_ENDPOINTS, ...getDefaultBuilderEndpoints("eu")];
@@ -680,11 +681,14 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     }
     if (stream) {
       const eu = euOverlay || (this.bundleMode === "state-stream-atomic" && this.builders.some(b => b.name === "titan-eu"));
+      const ethgasFlag = process.env.SEARCHER_STATE_STREAM_ALLOW_ETHGAS === "1"
+        ? { SEARCHER_STATE_STREAM_ALLOW_ETHGAS: "1" }
+        : {};
       const allowed = eu
         ? resolveStreamBuilderEndpoints(undefined, true)
         : [
-            ...resolveStreamBuilderEndpoints(undefined, false, { SEARCHER_BUILDER_REGION: "us" }),
-            ...resolveStreamBuilderEndpoints(undefined, false, { SEARCHER_BUILDER_REGION: "eu" }),
+            ...resolveStreamBuilderEndpoints(undefined, false, { ...ethgasFlag, SEARCHER_BUILDER_REGION: "us" }),
+            ...resolveStreamBuilderEndpoints(undefined, false, { ...ethgasFlag, SEARCHER_BUILDER_REGION: "eu" }),
           ];
       if (this.builders.some(b => !allowed.some(a => a.name === b.name && a.url === b.url))) {
         throw new Error("invalid stream builder set");

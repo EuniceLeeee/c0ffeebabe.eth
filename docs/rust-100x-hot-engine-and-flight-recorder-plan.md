@@ -1,8 +1,8 @@
 # MEV 热路径 Rust 化 100× 时效性架构 + 全量 Victim 黑匣子复现与卡点归因总方案
 
-> **适用环境**：法兰克福 GCP `mev-eu-fra-reth`（`c3-standard-8-lssd`，8 vCPU Intel Sapphire Rapids / 32 GiB RAM / 737 GiB NVMe RAID0，本地 Reth 2.12.1 + Nimbus CL，Titan-EU 1.5 ms RTT，零 Alchemy 实盘）  
+> **适用环境**：法兰克福 GCP `mev-eu-fra-reth`（`c3-standard-8-lssd`，8 vCPU Intel Xeon Platinum 8481C Sapphire Rapids / 32 GiB RAM / 737 GiB NVMe RAID0，本地 Reth 2.12.1 + Nimbus v26.12.0 CL，Titan-EU 1.5 ms RTT，零 Alchemy 实盘）  
 > **基线来源**：法兰克福首轮零 Alchemy 实盘 `live-2026-12-22T10-37-00-231Z-7b71de09`（`HEAD = 8dadaffc`，BotVM v5 `0xC02FC3e648d963F146f60bcEb3C5A5488EB333e9`，108 协议族 / 176,788 条 SQL 边）  
-> **核心原则**：**控制面留在 TypeScript（108 族适配器/编译器、SQL 准入、风控 Permit、结算账本 0 重写），热路径全面 Rust 化 + 直连本地 Reth 状态；同时将“全量 Victim 零开销黑匣子 + 确定性复现 + 12 阶段卡点归因”作为一等公民原生内建在 Rust 热引擎中。**
+> **核心原则**：**控制面留在 TypeScript（108 族适配器/编译器、SQL 准入、风控 Permit、5 路 WS/Nonce/Cancel/Builder 状态机、结算账本 0 重写），按“Priority 0 消灭 4.9s 盲区 + Phase 0 零抖动黑匣子 → Phase 1 二进制零拷贝/增量计算 → Phase 2 只读 MDBX + Tip 一致性校验”渐进落地；Phase 3（`revmc` AOT 与 WS/Builder 状态机迁 Rust）明确 DEFERRED / OUT OF SCOPE，除非 Phase 0–2 实盘 `S11_POSTMORTEM` 证明 `< 2 ms` 延迟是主要丢单死因。**
 
 ---
 
@@ -12,9 +12,9 @@
 
 | 路径 | 实测 `p50` | 实测 `p90` / 尾部 | 根因剖析（代码与日志实证） |
 |---|---:|---:|---|
-| **Titan-EU / Bombora State Stream** | **`59–73 ms`** | **`96–105 ms`**<br>*(单帧 miss 飙到 `90 ms`)* | ① WS 收帧后 Node.js V8 `JSON.parse` 17 场所 × 175 slots 耗 `2–4 ms`；<br>② R2 虽然 `r2RpcCrit=0ms`，但 `r2=18–27ms` 里真 REVM 仅 `7–11ms`，其余 **`11–17 ms` 纯粹是 JS `JSON.stringify` ↔ Rust `serde_json` ↔ V8 `JSON.parse`**（`listener/src/searcher/simulator/r2-local.ts`），且每 100ms 重复探价 **未变价的 80%+ 边**；<br>③ R3a 对 `16 环 × 6 档 = 96 次` 跑标准解释器 REVM（`listener/rust-enumerator/src/inproc_revm.rs`）+ 又一轮 JSON 跨边界；<br>④ **~45% 的帧出现 `r3aFb=1`（仅缺 1 个 storage slot）**，退回 JS 发本地 HTTP `debug_traceCall`/`eth_simulateV1`，**读本机磁盘上已有的 32 字节白花 `+32–47 ms`**。<br>实盘后果：半程 42 块就被顶掉 `preemptedInFlight=344`、超时 `deadline_or_aborted=592`、过期 `slotDeadlineDropped=1,037`。 |
+| **Titan-EU / Bombora State Stream** | **`59–73 ms`** | **`96–105 ms`**<br>*(单帧 miss 飙到 `90 ms`)* | ① WS 收帧后 Node.js V8 `JSON.parse` 17 场所 × 175 slots 耗 `2–4 ms`；<br>② R2 虽然 `r2RpcCrit=0ms`，但 `r2=18–27ms` 里真 REVM 仅 `7–11ms`，其余 **`11–17 ms` 纯粹是 JS `JSON.stringify` ↔ Rust `serde_json` ↔ V8 `JSON.parse`**（`listener/src/searcher/simulator/r2-local.ts`），且每 100ms 重复探价 **未变价的 80%+ 边**；<br>③ R3a 扫量（实测 `VictimOverlayEvaluator` 基线 `maxCyclesToEvaluate = 4`，State Stream 单桶上限 `Math.min(maxCyclesToEvaluate, 3) = 3` 环，Mempool/通用最多 `4` 环，而非 16 环全扫）跑标准解释器 REVM（`listener/rust-enumerator/src/inproc_revm.rs`）+ 又一轮 JSON 跨边界；<br>④ **~45% 的帧出现 `r3aFb=1`（仅缺 1 个 storage slot）**，退回 JS 发本地 HTTP `debug_traceCall`/`eth_simulateV1`，**读本机磁盘上已有的 32 字节白花 `+32–47 ms`**。<br>实盘后果：半程 42 块就被顶掉 `preemptedInFlight=344`、超时 `deadline_or_aborted=592`、过期 `slotDeadlineDropped=1,037`。 |
 | **Mempool / MEV Blocker / SERVO Backrun** | **`121.9 ms`**<br>*(实发盈利单 `218 ms`)* | **`425.9 ms`**<br>*(p99 `1,509 ms`)* | `listener/src/searcher/backrun/victim-evaluator.ts` 串行发 **3 轮 HTTP `eth_simulateV1` 到本机 Reth**（Round 1 受害模拟 `40–65ms` + Round 2 探价 `15–70ms` + Round 3a 扫量 `30–58ms`），再加 JS 准备 `27ms` + V8 GC 尾部抖动。 |
-| **新块切换增量定价** | **`2,237 ms`**<br>*(+ `2,630 ms` headerLag)* | **`3,692 ms`** | 每块仅 `~200–500` 条边状态变化，却由 Node.js 走 HTTP 批量 `eth_call` 拉本地 Reth 再做 61ms overlay 投影；叠加出块到达等待，**每个 12s slot 开头近 5 秒处于旧块盲区**。 |
+| **新块切换盲区（Priority 0 头号瓶颈：`headerLag 2.63s + blockPricing 2.24s + overlayProj 61ms`）** | **`4,930 ms`**<br>*(新块到达 `2,630 ms` + 增量定价 `2,237 ms` + overlay 投影 `61 ms`)* | **`> 6,000 ms`** | **已实证实因**：<br>① **`headerLag`（`p50 = 2,253 ms`，`p90 = 3,523 ms`，WS `newHeads` 本身延迟 `< 1 ms`）**：`reth-egress-cap.service` 将整个 `ethnode`（含 Reth + Nimbus）限速在 **`1.5 Mbps`**，导致 **92.4% 发包触发 HTB overlimit（642 万/695 万包）**、`fq_codel` 排队高达 `79–116 ms`；叠加 `nimbus.service` `--max-peers=16`（实测跌至 2–14 节点）且无 `--rest` 端口、后台 backfill 抢占带宽；<br>② **`blockPricing`（`2,237 ms`）**：`production-startup-package.mjs` 仍按远端 Alchemy 配 `4 items/call × 1` + 48 并发 + **`200 req/s` Alchemy CU 限流器（`pace()` 满窗直接 `sleep 1,000 ms`）**，在本地 Reth 上制造 5–10× 冗余 48 KiB BotVM override 解析与冷 CacheDB 读；<br>③ **`overlayProj`（`61 ms`）**：`BackrunOverlayGraph.applyChanges` 在 hub mark 变动时对上万条 `valueOnly` 边重复执行 `resolveEdgePoolIds`、重复 `fastPositiveRatioFloat`、无侧别过滤的双向 `Offer` 分配及高开销 BigInt 位掩码打包。 |
 
 ### 2. 当前可观测性与复现能力的 4 个缺口
 
@@ -36,7 +36,7 @@ flowchart TB
     subgraph CP["控制面 Control Plane (Node.js / TypeScript — 冷启动 & 异步治理, 108族代码0重写)"]
         C1["108 族协议编译器 + SQL Catalog<br/>一次性导出二进制 ProbeTemplate + BotVM v5 ProgramTemplate"]
         C2["风控 Permit 控制器 (1Hz 原子刷新)<br/>钱包余额 / 块窗 / EV 门禁"]
-        C3["离线复现与归因工具 (scripts/replay-victim.mjs)<br/>精准复现 / What-If 反事实 / 链上赢家自动对比"]
+        C3["离线复现与归因工具 (npm run searcher:replay-live -- --gap-report)<br/>统一历史回放 / 单管线 Gap Report / 链上赢家自动对比"]
     end
 
     subgraph RETH_BOX["本机 Reth 2.12.1 + Nimbus CL (绑定 CPU 0-3)"]
@@ -72,59 +72,68 @@ flowchart TB
 ```
 
 ### 职责切分（为什么零功能损失）
-- **TypeScript 控制面保留**：全部 108 族协议适配器、SQL 准入与 Touch 绑定、BotVM v5 指令编译、Permit 生命周期、结算审计与发包对账——**一行协议业务逻辑不重写**，冷启动一次性导出二进制指令模板给 Rust。
-- **Rust 热路径接管**：状态读取（MDBX/ExEx）、订单流收帧、受害 tx 模拟（R1）、增量探价（R2）、增量寻路（DFS）、并行精确扫量与终验（R3a+R3b）、签名（`fast_sign.rs`）、Builder 并发发包、以及无锁黑匣子记录（Flight Recorder）。
+- **TypeScript 控制面保留（Phase 0–2 永久保留）**：全部 108 族协议适配器、SQL 准入与 Touch 绑定、BotVM v5 指令编译、Permit 生命周期、5 路 WS/Nonce/Cancel/Builder 状态机、结算审计与发包对账——**一行协议业务逻辑与控制面状态机不重写**，冷启动一次性导出二进制指令模板给 Rust。
+- **Rust 热路径接管（Phase 0–2 范围内）**：只读 MDBX 状态读取（配 `CanonicalHeaders` 块哈希校验 + 失败闭环回退）、受害 tx 模拟（R1）、增量探价（R2）、增量寻路（DFS）、并行精确扫量与 Top-1 终验（R3a+R3b）、签名（`fast_sign.rs`）、以及无锁零负载 S0–S2 黑匣子记录（Flight Recorder）。
+- **明确延期（Phase 3 — DEFERRED / OUT OF SCOPE）**：`revmc` LLVM AOT 编译、Reth ExEx、以及将 5 套 WS/Nonce/Cancel/Builder 状态机迁入 Rust 均**明确延期不建**，除非 Phase 0–2 实盘 `S11_POSTMORTEM` 证明 `< 2 ms` 延迟损耗成为主导丢单原因。
 
 ---
 
-## 三、100× 时效性五大技术支柱
+## 三、技术支柱（Priority 0 + Phase 0–2 修订版，Phase 3 明确延期）
 
-### 支柱 1：直连本地 Reth 状态（只读 MDBX + ExEx）——消灭全部本机 HTTP 与 Cache Miss
-1. **阶段 A（只读 MDBX `DatabaseRef`，不改 Reth 源码即可落地）**：
-   - 本机 `/mnt/reth/mainnet/db/mdbx.dat`（260 GB，NVMe RAID0）原生支持单写多读无锁 MVCC `mmap`。
-   - Rust `inproc_revm` 构建三级 Zero-Miss `DatabaseRef`：
-     - **L0**：当前帧 `stateOverrides` / 受害 tx 执行产出的内存 `BundleState`（`~15 ns`）；
-     - **L1**：本块内存热状态缓存（新块到达时仅失效该块修改过的 slot，预热 108 族活跃池代码与热槽，命中率 >99.5%，`~50 ns`）；
-     - **L2**：只读 `mmap` 直读本机 Reth MDBX（Page Cache 命中 `1–5 µs`，冷 NVMe 读 `30–80 µs`，比本机 HTTP `14,000–32,000 µs` 快 **500–3,000×**）。
-   - **立竿见影效果**：
-     - State Stream 的 `r3aFb=1`（`+32–47 ms`）**彻底归零**；
-     - Mempool / MEV Blocker / SERVO Backrun 的 **R1（受害模拟）+ R2 + R3a 全部在同一进程内 REVM 跑完**，受害 tx 模拟 1 次产出 `StateDiff + logs`（`~150 µs`）直接挂入 L0，**消灭 3 轮串行 HTTP（`105 ms`）**；
-     - 新块增量定价 400 条脏边切到 Rust 8 核直读 MDBX，**`2,237 ms → ~12–18 ms`**。
-2. **阶段 B（Reth 2.12.1 ExEx 极速推块）**：
-   - 编写约 200 行只读 ExEx 编译进本地 Reth：每个新块执行完毕的**同一微秒**，通过 Unix Domain Socket / 共享内存直推 `(blockHeader, allModifiedSlots, receipts)` 与已验签 pending tx，绕过 `newHeads` WS、绕过 `eth_getBlockReceipts` HTTP、绕过落盘等待。
+### 支柱 0（Priority 0 — 最高优先级）：消灭 4.9 秒新块盲区 + Cargo Release 满血编译
+1. **消灭 `headerLag`（`2,630 ms → ~500–900 ms`）**：
+   - **运维层（Systemd / 节点对等，需运维复核生效）**：解除/放宽 `reth-egress-cap.service` 对 Nimbus CL（UDP/TCP 9000）的 `1.5 Mbps` 限速（实测 92.4% 触发 overlimit）；`nimbus.service` 提升 `--max-peers=80`（现仅 16）并开启本地 `--rest --rest-address=127.0.0.1 --rest-port=5052`；`reth.service` 提升 `--max-outbound-peers 50` 并配置欧洲优质 peers。
+   - **代码层（`wt-blindzone` 立即落地）**：`blockscan-head-feed.ts` 原生支持本地 Unix IPC `eth_subscribe("newHeads")`（`ipc:///tmp/reth.ipc`）+ 可选 Nimbus Beacon SSE 预信号流 `startBeaconHeadSseFeed`（`SEARCHER_BEACON_SSE_URL`，严格以 Reth 规范块哈希为唯一真相，不可达时 fail-open）；回环断线重连缩至 `200 ms`，`BlockScanActivityPrefetch` 回环重试退避缩至 `15/45/100 ms`。
+2. **消灭 `blockPricing`（`2,237 ms`）与 `overlayProj`（`61 ms`）**：
+   - **`blockscan-startup-node-simulation.ts` 回环自适应传输**：识别 `isLoopbackRpcUrl(rpcUrl)` 后绕过远端 Alchemy `200 req/s` CU 睡眠限流器（显式传入 `requestsPerSecond` / `beforeRpc` 测试契约保持不变），稳态自动合包 `20 items/call × 1–2`（`eachBlock` 升至 `16 items/call`）、`DISPATCH_SLICE = 24`、本机并发软上限 `12` 防打爆 8 vCPU Reth（本机 Reth 实测 480 probes：`100.1 ms → 17.1–21.1 ms`，快 **4.7–5.9×**）；`live-blockscan-runtime.ts` 在 `recordPricing` 中先唤醒 `pricingListeners`（Backrun/State-Stream）再跑诊断 `syncRadarQuotedEdges` 与后台 `continuationWriter.capture`。
+   - **`backrun-overlay-graph.ts` 零分配投影**：`BigUintWordWriter` 用 `BigUint64Array` 原生低 64 位写缓冲（打包提速 **3.0×**）；缓存 `quoteFloatById` 与单次调用 `markFloatCache`；`valueOnly` 边跳过 `resolveEdgePoolIds`/`getOrAddTokenId` 且按 `changedTokens` 仅更新实际变动一侧的 buy/sell Offer，零精度损失提速 **`~32%`**。
+3. **Cargo `[profile.release]` + Sapphire Rapids 原生编译**：
+   - `listener/rust-enumerator/Cargo.toml` 启用 `opt-level = 3`、`lto = "fat"`、`codegen-units = 1`（保留默认 `panic = "unwind"` 保证 `cargo test --release` 与 N-API 稳定）；
+   - `listener/build-rust-enumerator.mjs` 在 x64 默认注入 `-C target-cpu=native -C target-feature=-avx512f`（保留已有 `RUSTFLAGS` 并提供 `RUST_ENUMERATOR_PORTABLE=1` / `RUST_ENUMERATOR_ALLOW_AVX512=1` 逃生开关）：实测 Sapphire Rapids 上裸开 AVX-512 会触发 LLVM SLP 过度向量化 `keccak_f1600`/`keccak_p`（REVM 反而慢 1.8–2.0×），禁用 `avx512f` 后保留 AVX2/BMI2/ADX 原生调度，`.node` 二进制缩减 **12.2%** 且 REVM 混合循环提速 **`+15.5%`**。
 
-### 支柱 2：消灭 JS ↔ Rust JSON/N-API 税 → 最终全热路径脱离 V8/GC
-1. **过渡期（Phase 1）**：
-   - `r2-local.ts` ↔ `inproc_revm.rs` 去掉全部 `JSON.stringify` / `JSON.parse`，改为**固定布局扁平二进制 `Buffer`**（Address 20B、Slot 32B、U256 32B，0 hex 编解码、0 字符串分配）；
+### 支柱 1（Phase 2 修订）：直连本地 Reth 只读 MDBX —— 解决 `CanonicalInMemoryState` / State-Masking 脏 Tip 与 32 GiB 内存隔离
+1. **Reth 2.12.1 Storage V2 与 `CanonicalInMemoryState` / State-Masking 陈旧 Tip 强制防线**：
+   - 实盘 Reth 2.12.1（`--minimal`）启用 Storage V2（`HashedAccounts` / `HashedStorages` / `Bytecodes` / `HeaderNumbers` / `ChainState` / `StageCheckpoints[Finish]`），且默认 `--engine.persistence-threshold 50` + `--engine.num-state-masking-blocks 30` 会导致最新 7–50 块滞留在内存 `CanonicalInMemoryState` 中、且高频热账户/槽位被 30 块 state-masking 钉在旧高度！
+   - **强制方案（二选一，推荐方案 A）**：
+     - **方案 A（推荐）**：本地 Reth 启用 `--engine.persistence-threshold 0`（每块规范提交立即落盘 MDBX 并关闭 state masking）+ **每次读取强制校验 `StageCheckpoints[Finish]` 无 state-masking 且 `HeaderNumbers` / `CanonicalHeaders` 中 `blockHash === parentBlockHash`**；一旦校验不匹配或新块尚未落盘，**fail-closed 自动回退本机 Reth IPC/HTTP**，绝不使用过期状态！
+     - **方案 B（备选）**：保留内存缓冲，但在只读 MDBX 之上叠加经块哈希链校验的轻量级只读 `TipDeltaOverlay`。
+2. **只读 `RDONLY | NOLOCK` + 短生命周期 `RoTx`**：
+   - 本机 `/mnt/reth/mainnet/db/mdbx.dat`（260 GB，NVMe RAID0）严格以 `RDONLY | NOLOCK` 打开；
+   - **每次读批次按需开启短命 `RoTx` 并在批次结束立刻 `drop`**，严禁跨块长持 `RoTx` 钉死 Reth MDBX freelist（避免 DB 膨胀与写放大）。
+   - 三级 Zero-Miss `DatabaseRef`（L0 帧/Victim Overlay → L1 块热缓存 → L2 只读 MDBX，fail-closed 回退本地 RPC）彻底消除 `r3aFb=1`（`+32–47 ms`），并将 Mempool Backrun R1+R2+R3a 收入同进程 REVM。
+3. **32 GiB RAM Page-Cache 竞争门禁**：
+   - 本机仅 32 GiB 内存同时运行 Reth + Nimbus + Searcher，L2 MDBX 必须设置 `MADV_RANDOM`（避免内核预读冲刷 Reth 热页）、限制并发读线程数，并设立 **Reth 验块回归门禁**（压测前后 `Reth Block added` p50/p90 无退化）。
+4. **Reth ExEx 归入 Phase 3（DEFERRED）**：不在 Phase 2 改动或重编 Reth 源码。
+
+### 支柱 2（Phase 1）：消灭 JS ↔ Rust JSON/N-API 税（扁平二进制协议）
+1. **Phase 1 二进制零拷贝**：
+   - `r2-local.ts` ↔ `inproc_revm.rs`（`wire_codec.rs` + `hot-wire-codec.ts`）去掉全部 `JSON.stringify` / `JSON.parse`，改为**固定布局扁平二进制 `Buffer`**（Address 20B、Slot 32B、U256 32B，0 hex 编解码、0 字符串分配）；
    - **有状态增量帧上下文**：Rust 侧缓存上一帧 `stateOverrides`，跨边界只传相邻帧变化的 `5–20` 个增量 slots（`~500 字节`）；
    - **冷启动模板预注册**：108 族探价 calldata 模板与 BotVM v5 环程序模板一次性注册进 Rust 内存，热路径只传整数 ID。
    - 跨边界开销：**`25–35 ms → < 0.1 ms`**。
-2. **终局态（Phase 3）**：
-   - Rust 直接维持 Titan-EU / Bombora / MEV Blocker / SERVO 的 `tokio-tungstenite` WS 连接 + `simd-json` 原位解析 + 复用已有 `fast_sign.rs`（改为直接吃原始字节切片，`~35 µs`）+ `hyper` 预热 HTTP/2 TLS 并发发包；
-   - **整条 `收流 → 计算 → 签名 → 写出字节` 链路 0 行 JS 执行，永久消灭 V8 事件循环阻塞和 `p99 = 1,509 ms` GC 毛刺**。
+2. **5 路 WS/Nonce/Cancel/Builder 状态机留在 TypeScript（Phase 3 DEFERRED）**：不迁入 Rust，避免重写复杂签名/取消/多 Builder 竞拍状态机引入资金风险。
 
-### 支柱 3：算法级「数学等价增量计算 + 早停剪枝」（计算量再降 `10–15×`，0 漏单）
+### 支柱 3（Phase 1 修订）：数学等价增量计算 + 无误杀扫量剪枝
 1. **基于 `ProbeWitness` 的 Slot 级增量 R2（`34–63 边 → 2–8 边`，快 `6–10×`）**：
    - 利用现有 `ProbeWitness` 记录的每条边精确 `(address, slot)` 读依赖集，新帧到达先与上帧做 slot 级 XOR diff 得 `dirty_slots`；
    - **仅对 `witness_slots ∩ dirty_slots ≠ ∅` 的脏边重跑 R2**，其余 85–95% 边直接复用上帧精确报价（确定性 EVM 下 **100% 数学等价，0 误差**）。
 2. **增量局部 CSR 图 DFS（`2.5–8.9 ms → 0.05–0.15 ms`，快 `50×`）**：
    - 使用连续内存扁平 CSR 邻接表（无 `HashMap` 追指针），仅从**报价变优的脏边**出发做受限深度局部环枚举，未受影响环直接复用缓存。
-3. **两阶段 R3a 剪枝 + R3a/R3b 合一 + Fire-on-First-Winner（`96 次 EVM → 6–14 次`，快 `8–12×`）**：
-   - **Stage A 单点预筛**：16 条候选环各跑 **1 个预测最优量**（8 核并行仅 2 轮，`< 0.15 ms`），直接剪掉 75–85% 负毛利环；
-   - **Stage B 精搜合一**：仅对正毛利 Top-3 环跑 3–4 点抛物线/黄金分割细化，**直接跑完整 BotVM v5 `0x17` 动态分润程序**，产出真实 `gasUsed + 收益代币余额差 + 零回滚校验`，**去掉冗余的 R3b 第二次模拟**；
-   - **先发先得 + 覆盖升级**：第 1 条净正 EV 胜出环算完瞬间立即签名发包；若 0.2ms 后同帧算出更优解，用同 `replacementUuid` 覆盖更新。
+3. **R3a 扫量修订铁律（已审定 3 项关键纠偏）**：
+   - **实测 `maxCycles` 基线**：`VictimOverlayEvaluator`（`listener/src/searcher/backrun/victim-evaluator.ts:783, 3984, 4163`）实盘默认 `maxCyclesToEvaluate = 4`（钳位 `1..6`），其中 State Stream 单桶上限为 `Math.min(maxCyclesToEvaluate, 3) = 3` 环，Mempool/通用最多 `4` 环（并非 16 环全量扫量）。
+   - **禁止“预测大额单点预筛”**：大额单点预筛会在集中流动性（UniV3/V4）或非线性 Curve/Fluid 池上严重失真导致漏单（False Negative）！预筛必须采用 **极小探针量（`0.01–0.05 WETH` 边际正价差探测）或现有单次 EVM `SolverBatchProbe`**。
+   - **禁止扫量阶段混入 `0x17`**：扫量（粗搜 + 抛物线/黄金分割细化）全程必须使用 **裸动态脚本（bare dynamic script，不含 `0x17`）**，保证所有拟合采样点不因 `0x17` 分润/余额清扫逻辑而提前 revert 或污染抛物线拟合；**仅对 Top-1 胜出候选环在最终终验/发包阶段挂载 `0x17` 原子 Coinbase 分润**。
+   - **Fire-on-First-Winner**：第 1 条净正 EV 胜出环终验通过瞬间立即签名发包；若同帧后续算出更优解，用同 `replacementUuid` 覆盖升级。
 
-### 支柱 4：EVM 执行引擎提速 `10×`（`revmc` LLVM AOT + 零分配 Arena + 原生 CPU 指令）
-1. **BotVM v5 + Top-50 高频合约启用 `revmc` AOT 原生编译**：
-   - Paradigm 官方 `revmc` 将真实主网 EVM 字节码通过 LLVM 编译为原生 x86-64 机器码接入 REVM——**100% 真实 EVM 语义、精确 gas 与所有 revert 边界，绝不用手工近似公式**；
-   - BotVM v5（24 KB）+ Top-50 高频合约（WETH/USDC/USDT/UniV3/UniV4/Curve/Balancer/Fluid/Sky 等，覆盖 90%+ 执行指令）单次 3 跳套利模拟从 **`400–800 µs` → `25–60 µs`（快 `10–20×`）**；长尾 108 族合约自动无缝走标准 `revm` 解释器。
-2. **Thread-Local EVM Arena 零分配**：每个工作线程常驻 1 个 `Evm` 与预分配 scratch buffer，每 trial 只 `clear()` 复用内存，消除 `Vec/HashMap` 反复申请和 `format!("{amt:#x}")`。
-3. **编译参数吃满 C3 Sapphire Rapids**：`[profile.release]` 开启 `lto = "fat"`、`codegen-units = 1`、`target-cpu=native`（启用 AVX-512 / BMI2 / ADX 大整数指令，256-bit 算术再快 `25–40%`）。
+### 支柱 4：Thread-Local EVM Arena 零分配（`revmc` AOT 明确延期至 Phase 3 DEFERRED）
+1. **Thread-Local EVM Arena 零分配（Phase 1–2）**：每个工作线程常驻 1 个 `Evm` 与预分配 scratch buffer，每 trial 只 `clear()` 复用内存，消除 `Vec/HashMap` 反复申请和 `format!("{amt:#x}")`。
+2. **编译参数吃满 C3 Sapphire Rapids（Priority 0 已落地）**：`[profile.release]` 开启 `opt-level = 3`、`lto = "fat"`、`codegen-units = 1` + `-C target-cpu=native -C target-feature=-avx512f`（AVX2 / BMI2 / ADX，规避 LLVM AVX-512 Keccak SLP 2× 退化，实测 REVM 提速 `+15.5%`）。
+3. **`revmc` LLVM AOT 编译（DEFERRED / OUT OF SCOPE）**：不在当前路线图实现，仅当 Phase 0–2 实盘 `S11_POSTMORTEM` 证明 `< 2 ms` EVM 解释器执行时间成为主要丢单瓶颈时再行评估。
 
 ### 支柱 5：出块发现 + 投递网络 + CPU 绑核隔离
-1. **压低 `headerLag`（`2,630 ms → ~300–600 ms`）**：Nimbus 开启本地 Beacon REST SSE `/eth/v1/events?topics=head,block`，Reth 配置欧洲低延迟 `--trusted-peers`，结合 ExEx 在 `forkchoiceUpdated` 落地瞬间触发新块定价。
-2. **Builder 常驻 HTTP/2 + TLS 零建连**：预热并常驻 `eu.rpc.titanbuilder.xyz`（`1.5 ms`）、`rpc.beaverbuild.org`（`8.4 ms`）、`builder-rpc-eu.ultrasound.money`、`rpc.buildernet.org`（`9.9 ms`）连接（`TCP_NODELAY` + 5s ping 保活 cwnd），预分配 JSON-RPC 模板 buffer 原地填 `rawTx` 并发直发。
-3. **CPU 隔离绑核**：C3-8 的 8 核切分为 `0–3`（Reth + Nimbus）与 `4–7`（Rust 热引擎），彻底隔离 Reth 验块/压缩 DB 引发的 `p99` 抖动。
+1. **压低 `headerLag`（Priority 0）**：解除 `reth-egress-cap.service` 对 Nimbus 9000 端口的 1.5 Mbps 瓶颈 + Nimbus `--max-peers=80 --rest --rest-address=127.0.0.1 --rest-port=5052` + Reth `--max-outbound-peers 50` + 代码侧 IPC `newHeads` 与可选 Beacon SSE 预信号。
+2. **Builder 常驻 HTTP/2 + TLS 零建连**：复用现有 TypeScript Builder 投递通道与预热连接（`eu.rpc.titanbuilder.xyz` `1.5 ms`、`rpc.beaverbuild.org` `8.4 ms`、`builder-rpc-eu.ultrasound.money`、`rpc.buildernet.org` `9.9 ms`）。
+3. **CPU 隔离绑核（可选运维优化）**：C3-8 的 8 核可按需隔离 `0–3`（Reth + Nimbus）与 `4–7`（Searcher + Rust 热引擎），隔离 Reth 验块/压缩 DB 引发的尾部抖动。
 
 ---
 
@@ -132,19 +141,22 @@ flowchart TB
 
 **硬性目标**：每一个进入系统的 Victim / State Stream 帧，无论成交、被抢、被顶掉、还是准入就被丢，都必须在热路径 **`< 0.5 µs` 额外开销** 下完整留痕，事后随时能查出 **“卡在哪一步、为什么卡、差多少、对手怎么赢的”**。
 
-### 1. 零阻塞存储架构
-- **热路径写入（`< 150 ns/次`）**：每个 Victim/帧分配单调 `trace_id: u64`，热线程只向线程本地无锁 SPSC RingBuffer（`rtrb`）写入缓存行对齐的定长二进制事件（64B–256B），**0 锁、0 磁盘 I/O、0 JSON、0 堆分配**；若 RingBuffer 满，仅递增 `dropped_trace_events`，**永不反压交易热线程**。
+### 1. 零阻塞存储架构与 S0–S2 零载荷抗抖动快路径
+- **热路径写入（`< 150 ns/次`）**：每个 Victim/帧分配单调 `trace_id: u64`，热线程只向无锁有界通道写入定长二进制事件头（64B）；若队列满，仅递增 `dropped_trace_events`，**永不反压交易热线程**。
+- **Phase 0 Anti-Jitter 铁律（S0/S1/S2 丢弃事件绝对零 JS Payload）**：
+  - 高频过滤与队列丢弃事件（`S0_INGRESS`、`S1_ADMIT`、`S2_QUEUE` 且 `stallCode !== STALL_CODE.OK`）一律走原始整型快路径 `recordDroppedStage(...)`（Rust 侧 `payload_utf8 = None`，清除 `FLAG_PAYLOAD_JSON`，`payloadRaw.length === 0`），**严禁在 V8 分配 JS `payload` 对象或跨 N-API 传递 JSON 字符串**，仅传递定长整型字段 `(traceId, timestampNs, elapsedUs, targetBlock, stageId, sourceKind, stallCode, victimKey)`；
+  - 紧凑 JSON 诊断载荷**仅保留给 `S3+` 及高价值终态事件**（`S3_R1_VICTIM` 未收录池、`S4–S7` 收益/账单、`S8_PREEMPT`、`S9_SIGN_WIRE`、`S10/S11`），彻底杜绝高频垃圾流量触发 V8 GC 抖动。
 - **后台异步归档（非热核独立线程）**：
-  - 全量事件流 + 原始 `rawTx` / 增量帧载荷 Zstd 压缩落盘至 `runs/<run>/flight-recorder/traces-NNNN.bin.zst`（约 `5–15 MB / 100 块`）；
-  - 同步写入轻量查询索引 `runs/<run>/flight-recorder/index.sqlite`（索引键：`victim_tx_hash`、`stream_seq`、`source`、`target_block`、`terminal_stage`、`stall_code`、`total_us`、`net_profit_wei`、`onchain_winner_tx`）。
+  - 全量事件流 Zstd 压缩落盘至 `runs/<run>/flight-recorder/traces-NNNN.frbin.zst`（约 `5–15 MB / 100 块`）；
+  - 离线/查询时构建轻量索引 `runs/<run>/flight-recorder/index.sqlite`（索引键：`victim_tx_hash`、`stream_seq`、`source`、`target_block`、`terminal_stage`、`stall_code`、`total_us`、`net_profit_wei`、`onchain_winner_tx`）。
 
 ### 2. 12 阶段标准状态机（`S0 → S11`）与精确 `StallCode` 诊断载荷
 
-| 阶段 ID | 阶段名称 | 必记微秒指标 | 标准卡点码 (`StallCode`) | 卡住/淘汰时必存的诊断载荷 |
+| 阶段 ID | 阶段名称 | 必记微秒指标 | 标准卡点码 (`StallCode`) | 卡住/淘汰时载荷策略（S0–S2 零载荷，S3+ 紧凑 JSON） |
 |---|---|---|---|---|
-| **`S0_INGRESS`** | 网络收流 | `t_socket_ns`、`t_parse_ns`、`source`、`first_seen_source` | `DROP_MALFORMED_FRAME`<br>`DROP_DUPLICATE_SEEN`<br>`DROP_STALE_TARGET_BLOCK` | 原始 `rawTx` 字节（或帧 `seq` + 增量 slots）；重复源记录 `delta_first_seen_us`（量化各源速度差） |
-| **`S1_ADMIT`** | 准入预筛 | `t_admit_ns` | `DROP_ADMIT_UNMATCHED_TO`<br>`DROP_ADMIT_ZERO_CALLDATA`<br>`DROP_ADMIT_KNOWN_NON_DEX`<br>`DROP_NONCE_TOO_HIGH`<br>`DROP_MAX_FEE_BELOW_BASE` | `tx.from`、`tx.to`、4B `selector`、`gasPrice` vs `nextBaseFee`、`senderNonce` vs `txNonce`、规则命中详情 |
-| **`S2_QUEUE`** | 队列调度 | `t_enqueued_ns`、`t_dequeued_ns`、`queue_depth` | `DROP_QUEUE_FULL`<br>`DROP_PREEMPTED_IN_QUEUE`<br>`DROP_SLOT_DEADLINE_BEFORE_START` | 排在前面的 `trace_id`、队列深度、剩余 slot 时间、抢占它的新帧 `seq` |
+| **`S0_INGRESS`** | 网络收流 | `t_socket_ns`、`source`、`target_block` | `DROP_MALFORMED_FRAME`<br>`DROP_DUPLICATE_SEEN`<br>`DROP_STALE_TARGET_BLOCK`<br>`DROP_NO_HEAD` | **零 JSON 载荷（`payload = None`）**：仅定长 64B 二进制头（`traceId, stageId, stallCode, elapsedUs, targetBlock, sourceKind, victimKeyPrefix`），0 V8 对象分配 |
+| **`S1_ADMIT`** | 准入预筛 | `t_admit_ns` | `DROP_ADMIT_UNMATCHED_TO`<br>`DROP_ADMIT_ZERO_CALLDATA`<br>`DROP_ADMIT_KNOWN_NON_DEX`<br>`DROP_NONCE_TOO_HIGH`<br>`DROP_MAX_FEE_BELOW_BASE`<br>`DROP_QUEUED_NONCE_DEFERRED`<br>`DROP_ALREADY_MINED_OR_REPLACED` | **零 JSON 载荷（`payload = None`）**：高频准入丢弃走 `recordDroppedStage(...)`，完整保留 `stageId / stallCode / sourceKind / targetBlock / victimKeyPrefix` 归因，0 JSON 序列化 |
+| **`S2_QUEUE`** | 队列调度 | `t_enqueued_ns`、`elapsed_us` | `DROP_QUEUE_FULL`<br>`DROP_PREEMPTED_IN_QUEUE`<br>`DROP_SLOT_DEADLINE_BEFORE_START`<br>`DROP_PRE_EVAL_EXPIRED`<br>`DROP_QUOTE_WITHDRAWN` | **零 JSON 载荷（`payload = None`）**：高频队满/过期/撤单丢弃走 `recordDroppedStage(...)`，0 V8 对象分配与 N-API 字符串开销 |
 | **`S3_R1_VICTIM`** | 受害 Tx 模拟 | `t_r1_start_ns`、`t_r1_end_ns`、`r1_gas_used`、`r1_l2_reads` | `DROP_R1_VICTIM_REVERTED`<br>`DROP_R1_CACHED_REVERT`<br>`DROP_R1_NO_IMPACTED_POOLS`<br>`DROP_R1_DEADLINE` | 精确 revert reason / 4B error；**受害 tx 实际写入/发出日志的全部合约地址 & log topic0，自动标注“命中 108 族 SQL 目录”与“未收录的新池/新协议”！** |
 | **`S4_R2_PROBE`** | 增量探价 | `t_r2_start_ns`、`t_r2_end_ns`、`dirty_edges`、`cached_edges`、`probed_ok`、`probed_fail` | `DROP_R2_NO_PROBEABLE_EDGES`<br>`DROP_R2_ALL_PROBES_FAILED`<br>`STALL_R2_SLOW_EDGE`<br>`DROP_R2_PREEMPTED` | 脏边 ID 列表、每条失败边的 `edgeId + revert`、最慢 Top-3 边 ID 及单边 µs、当时 `overlay_epoch_id` |
 | **`S5_ENUM`** | 局部寻路 | `t_enum_start_ns`、`t_enum_end_ns`、`seed_edges`、`visited_nodes`、`cycles_found` | `DROP_ENUM_NO_CYCLE`<br>`DROP_ENUM_BUDGET_HIT` | 脏边最大价差 bps；**即使 `cycles_found == 0`，也记录 Top-3 最接近平衡的近似环（各跳 `edgeId` + 乘积如 `0.9984`）**，一眼分辨真无价差还是漏边/剪枝 |
@@ -157,7 +169,7 @@ flowchart TB
 
 ---
 
-## 五、100% 确定性复现系统（`scripts/replay-victim.mjs`）
+## 五、100% 确定性复现系统（`npm run searcher:replay-live` 统一历史回放与 Gap Report）
 
 ### 1. 锁定 5 项确定性输入（保证 bit-for-bit 原样复现）
 1. **原始触发输入**：`rawTx` 字节（Mempool/MEV-Blocker/SERVO）或 State Stream 完整合并后的当帧 `stateOverrides`（存于 `traces-*.bin.zst`）；
@@ -168,19 +180,18 @@ flowchart TB
 4. **代码与模板版本**：记录 `releaseSha256`、`gitCommit`、`botvmCodeHash`、`activeFamilyManifestHash`；
 5. **运行时参数快照**：记录 `nonce`、`walletBalanceWei`、`bribeBps`、`minNetEth`、`permitWindow`。
 
-### 2. 三种复现模式（单命令调用）
+### 2. 三种复现模式（统一入口 `npm run searcher:replay-live`）
 
 ```bash
-# 模式 A：按任意 Victim TxHash / State Stream 帧精确复现当时现场 + 12 阶段卡点瀑布流 + 对手对比
-node scripts/replay-victim.mjs --run <runDir> --tx 0xd61f4f4b...
-node scripts/replay-victim.mjs --run <runDir> --stream titan-eu --seq 4600
+# 模式 A：按任意实盘运行目录一键输出单管线 4 阶段统一 Gap Report（0 Alchemy CU，<20s）
+npm run searcher:replay-live -- --live-run <runDir|RUN_ID|latest> --gap-report --analyze-only
 
-# 模式 B：一键扫描本轮实盘所有“链上被别人套走、我方错失的 Top-20 机会”并按死因分类
-node scripts/replay-victim.mjs --run <runDir> --missed-arbs --top 20
+# 模式 B：前后两次实盘 A/B Delta 对比（按 entrySource 与 gapVerdict 双向出表）
+npm run searcher:replay-live -- --live-run <currRun> --gap-report --compare-run <prevRun> --analyze-only
 
-# 模式 C：反事实 What-If 复现（验证换新 Rust 引擎 / 放宽超时 / 补齐池子后能赚多少）+ 导出永久回归单测
-node scripts/replay-victim.mjs --run <runDir> --tx 0xd61f4f4b... --replay-exact --what-if-no-deadline --engine rust-new
-node scripts/replay-victim.mjs --run <runDir> --tx 0xd61f4f4b... --export-regression-fixture
+# 模式 C：单笔交易/单块精确历史回放 + 导出永久离线回归夹具
+npm run searcher:replay-live -- --live-run <runDir> --gap-report --analyze-only --export-regression-fixture /tmp/case.json
+npm run searcher:replay-live -- --tx 0xd61f4f4b...
 ```
 
 ---
@@ -202,14 +213,14 @@ node scripts/replay-victim.mjs --run <runDir> --tx 0xd61f4f4b... --export-regres
 
 ---
 
-## 七、分阶段实施路线图（Phase 0 → Phase 3）
+## 七、分阶段实施路线图（Priority 0 + Phase 0 → Phase 2，Phase 3 明确延期）
 
 | 阶段 | 核心交付物 | 预计工期 | 目标里程碑 | 回滚开关 |
 |---|---|---:|---|---|
-| **Phase 0：全量黑匣子 + 复现归因基线** | ① `listener/rust-enumerator/src/flight_recorder.rs`（无锁 SPSC RingBuffer + Zstd 分段 + `index.sqlite`）<br>② 现有热路径全面接入 `S0–S11` 埋点与 `StallCode` 诊断载荷（含 `S3` 未覆盖池子吐出、`S5` 近盈利 Top-3 近似环）<br>③ `scripts/replay-victim.mjs`（精准复现、`--missed-arbs` 链上赢家归因、导出离线回归单测） | **2 天** | 100% Victim 可一键复现并定位卡点；热路径增加开销 `< 1 µs`；产出法兰克福首轮实盘 Top-20 漏单死因报告 | `SEARCHER_FLIGHT_RECORDER=0/1` |
-| **Phase 1：Rust 增量计算 + 二进制零拷贝** | ① `r2-local.ts` ↔ `inproc_revm.rs` 去掉 JSON，改扁平二进制 `Buffer` + 有状态增量帧上下文 + 冷启动模板预注册<br>② Rust 实现基于 `ProbeWitness` 的 Slot 级增量 R2 + 增量局部 CSR DFS<br>③ R3a 两阶段单点预筛剪枝 + R3a/R3b 合一 + `lto=fat, target-cpu=native` + Thread-Local Arena | **2–3 天** | State Stream `p50`: **`65 ms → 6–10 ms`**（`~8×`）；`preemptedInFlight` 降 >80% | `SEARCHER_HOT_ENGINE_MODE=legacy\|binary` |
-| **Phase 2：Rust 直连本地 Reth 只读 MDBX（消灭本机 HTTP）** | ① `inproc_revm.rs` 接入 `libmdbx`/`reth-db` 只读句柄（L0/L1/L2 Zero-Miss StateDB），彻底消灭 `r3aFb=1` 回退 HTTP<br>② Mempool / MEV Blocker / SERVO 的 R1 受害模拟 + R2 + R3a 全部切入 Rust REVM<br>③ 新块增量定价切 Rust 8 核直读 MDBX | **4–6 天** | State Stream `p50`: **`1.5–2.5 ms`**<br>Backrun `p50`: **`2.5–4.0 ms`**<br>新块定价: **`2,237 ms → 15 ms`**<br>`r3aFb` 与 `r2RpcCrit` 归 `0` | `SEARCHER_HOT_ENGINE_MODE=binary\|mdbx` |
-| **Phase 3：全热路径 Rust 化 + `revmc` AOT + Reth ExEx** | ① Rust 独立热引擎接管 WS 收流 + 原生 `fast_sign` 零拷贝签名 + 常驻 HTTP/2 并发直发 Builder（彻底脱离 V8/GC）<br>② BotVM v5 + Top-50 高频主网合约启用 `revmc` LLVM AOT 原生编译<br>③ 编译 ~200 行只读 Reth ExEx 推新块 StateDiff + Pending Tx；C3-8 实施 CPU `0–3` / `4–7` 绑核隔离 | **7–10 天** | State Stream `p50`: **`0.45–0.90 ms`**<br>Backrun `p50`: **`0.9–1.6 ms`**<br>新块到块+定价: **`< 500 ms`**（对比 `4.9s`） | `SEARCHER_HOT_ENGINE_MODE=mdbx\|rust-full` |
+| **Priority 0（提升至 Phase 1 之前）+ Phase 0 抗抖动加固** | ① **Phase 0 零载荷抗抖动**：`victim-flight-recorder.ts` + `builder-state-stream-trigger.ts` + `public-mempool-backrun-trigger.ts` 对全部 S0/S1/S2 丢弃走 `recordDroppedStage` 零 JS Payload 整型快路径，仅 S3+ 保留紧凑 JSON<br>② **Cargo Release 满血编译**：`Cargo.toml` 增加 `lto = "fat"` + `codegen-units = 1`（保留 unwind panic）；`build-rust-enumerator.mjs` x64 默认注入 `-C target-cpu=native -C target-feature=-avx512f`（规避 Sapphire Rapids AVX-512 Keccak SLP 2× 退化，实测 REVM `+15.5%`，支持 `RUST_ENUMERATOR_PORTABLE=1`）<br>③ **消灭 4.9s 新块盲区**：`blockscan-startup-node-simulation.ts` 回环自适应合包（`20 items/call`、绕过 200 req/s Alchemy 限流器、本地并发软限 `12`）+ `live-blockscan-runtime.ts` 优先唤醒定价监听 + `backrun-overlay-graph.ts` `BigUint64Array`/侧别缓存加速 + `blockscan-head-feed.ts` Unix IPC & 可选 Beacon SSE 预信号 + Systemd/Nimbus/egress-cap 运维建议 | **1 天** | `blockPricing` 回环合包提速 **4.7–5.9×**；`overlayProj` 降 **~32%**；S0–S2 丢弃 **0 字节 JSON / 0 V8 对象分配**；运维应用 egress-cap + Nimbus peers 后 `headerLag` 压至 `< 1s` | `SEARCHER_FLIGHT_RECORDER=0/1`<br>`SEARCHER_STARTUP_BATCH_LOOPBACK_TUNING=0/1`<br>`RUST_ENUMERATOR_PORTABLE=1` |
+| **Phase 1：Rust 增量计算 + 二进制零拷贝（修订版）** | ① `wire_codec.rs` + `hot-wire-codec.ts` 去掉 `r2-local.ts` ↔ `inproc_revm.rs` 的 JSON 序列化，改扁平二进制 `Buffer` + 有状态增量帧上下文 + 冷启动模板预注册<br>② Rust 实现基于 `ProbeWitness` 的 Slot 级增量 R2 + 增量局部 CSR DFS<br>③ R3a **极小探针量（`0.01–0.05 WETH`）或单 EVM `SolverBatchProbe` 预筛**（禁用预测大额单点预筛）+ **裸动态脚本扫量，仅 Top-1 胜出挂载 `0x17`** + Thread-Local Arena（基线 `maxCyclesToEvaluate = 4`，State Stream 单桶 `3`） | **2–3 天** | State Stream `p50`: **`65 ms → 6–10 ms`**（`~8×`）；`preemptedInFlight` 降 >80%；0 误杀漏单 | `SEARCHER_HOT_ENGINE_MODE=legacy\|binary` |
+| **Phase 2：Rust 直连本地 Reth 只读 MDBX（含 Tip 一致性防线）** | ① `state_db.rs` + `revm_core.rs` 以严格只读无锁（`RDONLY \| NOLOCK` / `O_RDONLY` `PROT_READ` + 短命 `RoTx` 单批即 drop）自动适配 Reth 2.12.1 Storage V2（`HashedAccounts`/`HashedStorages`/`HeaderNumbers`）与 V1，配套 `--engine.persistence-threshold 0` + **强制 `StageCheckpoints[Finish]` State-Masking 守卫与 `HeaderNumbers`/`CanonicalHeaders` `blockHash === parentBlockHash` 校验（不匹配 fail-closed 回退本地 Reth IPC/HTTP）**（或经校验轻量只读 `TipDeltaOverlay`）<br>② 32 GiB RAM `MADV_RANDOM` + 并发门禁（验证 Reth 验块延迟 0 退化）<br>③ Mempool / MEV Blocker / SERVO R1+R2+R3a 与新块增量定价切入同进程 REVM | **4–6 天** | State Stream `p50`: **`1.5–2.5 ms`**<br>Backrun `p50`: **`2.5–4.0 ms`**<br>新块定价: **`2,237 ms → ~15–30 ms`**<br>`r3aFb` 与 `r2RpcCrit` 归 `0` | `SEARCHER_HOT_ENGINE_MODE=binary\|mdbx` |
+| **Phase 3：[DEFERRED / OUT OF SCOPE] `revmc` AOT + WS/Builder 状态机迁 Rust + Reth ExEx** | **明确延期、不列入当前开发范围**：`revmc` LLVM AOT 原生编译、将 5 套 WS/Nonce/Cancel/Builder 状态机从 Node.js 迁入 Rust、以及自定义 Reth ExEx 均**暂不构建**。**唯一触发条件**：Phase 0–2 实盘上线后，由 Flight Recorder `S11_POSTMORTEM` 实证 `< 2 ms` 热路径延迟损耗成为主要错失盈利死因。 | **DEFERRED** | 仅在 `S11_POSTMORTEM` 数据证明 `< 2 ms` 延迟瓶颈时重新立项 | N/A（未启用） |
 
 ---
 
@@ -264,7 +275,7 @@ node scripts/replay-victim.mjs --run <runDir> --tx 0xd61f4f4b... --export-regres
 | **`wire_codec`** | `rust-enumerator/src/wire_codec.rs` + `listener/src/searcher/simulator/hot-wire-codec.ts` | 唯一版本化二进制协议（Address 20B / Slot 32B / U256 32B / 增量 Frame Diff）与模板注册 | TS 控制面 ↔ Rust 热引擎、以及黑匣子离线复现共享唯一二进制编解码，0 重复序列化代码 |
 | **`flight_recorder`** | `rust-enumerator/src/flight_recorder.rs` | 唯一 `StageId (S0–S11)`、`StallCode` 枚举、定长二进制事件、无锁 SPSC RingBuffer、Zstd 分段 + `index.sqlite` | 5 路订单流源（Public Mempool / MEV Blocker / SERVO / Bombora / Titan-EU）全走同一套黑匣子格式与解析器，终结多日志割裂 |
 | **`fast_sign` & `builder_wire`** | `rust-enumerator/src/fast_sign.rs` + `builder_wire.rs` | 纯字节 EIP-1559 签名 + 常驻 HTTP/2 Builder 连接池 + Region 路由 + `replacementUuid` 覆盖 | 所有策略（Backrun / State Stream / Blockscan）共享唯一发包通道与签名实现 |
-| **`replay_engine`** | `scripts/replay-victim.mjs` + `listener/src/searcher/backrun/victim-replay-engine.ts` | 加载 5 项确定性锚点 → 调同一套 `revm_core + state_db` 重放 → 自动运行 `S11_POSTMORTEM` 链上赢家对比 | CLI 手动排查、L1 自动对拍门禁、离线回归夹具生成全部共享同一复现引擎 |
+| **`replay_engine`** | `listener/src/searcher/live-dryrun-replay-cli.ts` + `competitor-triage.ts` + `live-run-victim-selector.ts` + `live-run-gap-report.ts` | 统一离线历史回放与单管线 Gap Report：读取 `FlightRecorder` / `orderflow-journal` + 复用 `selector-*.json` (`FamilyCallFoldingPolicy`) 折叠与 `competitor-triage.ts` 严格闭环原子校验（严禁任何离线分析侵入 Live 目录） | CLI 手动排查、前后 A/B 对比、离线回归夹具生成全部共享同一历史回放管线 |
 
 ### 2. 明确“不能硬封装”的 5 条红线（拒绝过度抽象、拒绝伪复用、拒绝性能税）
 

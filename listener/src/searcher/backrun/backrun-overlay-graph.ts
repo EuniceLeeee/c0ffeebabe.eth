@@ -254,15 +254,74 @@ function loadNativeAddon(): NativeAddon {
   return loaded;
 }
 
+const IS_LITTLE_ENDIAN = new Uint8Array(Uint32Array.of(1).buffer)[0] === 1;
+const BIGINT_SCRATCH_U64 = new BigUint64Array(1);
+const BIGINT_SCRATCH_U32 = new Uint32Array(BIGINT_SCRATCH_U64.buffer);
+
 function pushBigUintWords(out: number[], value: bigint): void {
   let v = value;
-  while (v > 0xffffffffn) {
-    const low64 = v & 0xffffffffffffffffn;
-    out.push(Number(low64 & 0xffffffffn));
-    out.push(Number(low64 >> 32n));
-    v >>= 64n;
+  if (IS_LITTLE_ENDIAN) {
+    while (v > 0xffffffffn) {
+      BIGINT_SCRATCH_U64[0] = v;
+      out.push(BIGINT_SCRATCH_U32[0]!);
+      out.push(BIGINT_SCRATCH_U32[1]!);
+      v >>= 64n;
+    }
+  } else {
+    while (v > 0xffffffffn) {
+      const low64 = v & 0xffffffffffffffffn;
+      out.push(Number(low64 & 0xffffffffn));
+      out.push(Number(low64 >> 32n));
+      v >>= 64n;
+    }
   }
   if (v > 0n) out.push(Number(v));
+}
+
+/** Flat typed writer for N-API bigint word buffers (avoids intermediate boxed JS number[] + Uint32Array.from). */
+class BigUintWordWriter {
+  private buf: Uint32Array;
+  private count = 0;
+  constructor(initialWords: number) {
+    this.buf = new Uint32Array(Math.max(32, initialWords));
+  }
+  get length(): number {
+    return this.count;
+  }
+  push(value: bigint): void {
+    let v = value;
+    if (IS_LITTLE_ENDIAN) {
+      while (v > 0xffffffffn) {
+        if (this.count + 2 > this.buf.length) this.grow(this.count + 2);
+        BIGINT_SCRATCH_U64[0] = v;
+        this.buf[this.count++] = BIGINT_SCRATCH_U32[0]!;
+        this.buf[this.count++] = BIGINT_SCRATCH_U32[1]!;
+        v >>= 64n;
+      }
+    } else {
+      while (v > 0xffffffffn) {
+        if (this.count + 2 > this.buf.length) this.grow(this.count + 2);
+        const low64 = v & 0xffffffffffffffffn;
+        this.buf[this.count++] = Number(low64 & 0xffffffffn);
+        this.buf[this.count++] = Number(low64 >> 32n);
+        v >>= 64n;
+      }
+    }
+    if (v > 0n) {
+      if (this.count + 1 > this.buf.length) this.grow(this.count + 1);
+      this.buf[this.count++] = Number(v);
+    }
+  }
+  private grow(needed: number): void {
+    let nextCap = this.buf.length * 2;
+    while (nextCap < needed) nextCap *= 2;
+    const next = new Uint32Array(nextCap);
+    next.set(this.buf.subarray(0, this.count));
+    this.buf = next;
+  }
+  finish(): Uint32Array {
+    return this.buf.subarray(0, this.count);
+  }
 }
 
 function compareOfferPrice(a: Offer, b: Offer): number {
@@ -429,6 +488,7 @@ export class BackrunOverlayGraph {
   private readonly edgesById = new Map<string, BackrunEdgeRecord>();
   private readonly edgesByResource = new Map<string, string[]>();
   private readonly quotesById = new Map<string, BackrunEdgeQuote>();
+  private readonly quoteFloatById = new Map<string, number>();
   private readonly outgoingEdgesByToken = new Map<string, string[]>();
   private readonly incomingEdgesByToken = new Map<string, string[]>();
   private readonly valuationPathCache = new Map<string, readonly { readonly amountIn: bigint; readonly amountOut: bigint }[] | null>();
@@ -1272,11 +1332,18 @@ export class BackrunOverlayGraph {
           if (prev) changes.push({ edgeId, quote: undefined });
           continue;
         }
-        const quote = project(edgeId, q);
-        if (!prev || prev.amountIn !== quote.amountIn || prev.amountOut !== quote.amountOut ||
-            prev.historical !== quote.historical || prev.variantId !== quote.variantId) {
-          changes.push({ edgeId, quote });
+        const historical = hinted?.has(edgeId) ? (true as const) : undefined;
+        const variantId = historical ? undefined : pricing.effectiveMids?.rows.get(edgeId)?.executionVerification?.variantId;
+        if (
+          prev &&
+          prev.amountIn === q.quoteAmountIn &&
+          prev.amountOut === q.quoteAmountOut &&
+          prev.historical === historical &&
+          prev.variantId === variantId
+        ) {
+          continue;
         }
+        changes.push({ edgeId, quote: project(edgeId, q) });
       }
       if (!delta) {
         for (const edgeId of this.quotesById.keys()) {
@@ -1298,6 +1365,7 @@ export class BackrunOverlayGraph {
     this.edgesById.clear();
     this.edgesByResource.clear();
     this.quotesById.clear();
+    this.quoteFloatById.clear();
     this.historicalQuoteCount = 0;
     this.outgoingEdgesByToken.clear();
     this.incomingEdgesByToken.clear();
@@ -1492,63 +1560,128 @@ export class BackrunOverlayGraph {
     amountIn: bigint,
     amountOut: bigint,
     extraMarks?: ReadonlyMap<string, RawTokenRate>,
+    markFloatCache?: Map<string, number>,
+    cachedQuoteFloat?: number,
   ): {
     hasValue: boolean; valNum: bigint; valDen: bigint; valFloat: number; quoteFloat: number;
-    mIn?: RawTokenRate; mOut?: RawTokenRate;
+    mIn?: RawTokenRate; mOut?: RawTokenRate; mInFloat?: number; mOutFloat?: number;
   } {
-    const quoteFloat = fastPositiveRatioFloat(amountOut, amountIn);
+    const quoteFloat = cachedQuoteFloat ?? fastPositiveRatioFloat(amountOut, amountIn);
     const mIn = this.refIndex?.marks.get(edge.tokenIn) ?? extraMarks?.get(edge.tokenIn);
     const mOut = this.refIndex?.marks.get(edge.tokenOut) ?? extraMarks?.get(edge.tokenOut);
-    if (mIn && mOut) {
-      const valNum = amountOut * mOut.num * mIn.den;
-      const valDen = amountIn * mOut.den * mIn.num;
-      const vfRaw = (quoteFloat * fastPositiveRatioFloat(mOut.num, mOut.den)) / fastPositiveRatioFloat(mIn.num, mIn.den);
-      const valFloat = vfRaw > 0 && Number.isFinite(vfRaw) ? vfRaw : fastPositiveRatioFloat(valNum, valDen);
-      return { hasValue: true, valNum, valDen, valFloat, quoteFloat, mIn, mOut };
+    let mInFloat: number | undefined;
+    let mOutFloat: number | undefined;
+    if (mIn) {
+      if (markFloatCache && !extraMarks?.has(edge.tokenIn)) {
+        mInFloat = markFloatCache.get(edge.tokenIn);
+        if (mInFloat === undefined) {
+          mInFloat = fastPositiveRatioFloat(mIn.num, mIn.den);
+          markFloatCache.set(edge.tokenIn, mInFloat);
+        }
+      } else {
+        mInFloat = fastPositiveRatioFloat(mIn.num, mIn.den);
+      }
     }
-    return { hasValue: false, valNum: 0n, valDen: 0n, valFloat: 1.0, quoteFloat, mIn, mOut };
+    if (mOut) {
+      if (markFloatCache && !extraMarks?.has(edge.tokenOut)) {
+        mOutFloat = markFloatCache.get(edge.tokenOut);
+        if (mOutFloat === undefined) {
+          mOutFloat = fastPositiveRatioFloat(mOut.num, mOut.den);
+          markFloatCache.set(edge.tokenOut, mOutFloat);
+        }
+      } else {
+        mOutFloat = fastPositiveRatioFloat(mOut.num, mOut.den);
+      }
+    }
+    if (mIn && mOut) {
+      let valNum = amountOut;
+      if (mOut.num !== 1n) valNum *= mOut.num;
+      if (mIn.den !== 1n) valNum *= mIn.den;
+      let valDen = amountIn;
+      if (mOut.den !== 1n) valDen *= mOut.den;
+      if (mIn.num !== 1n) valDen *= mIn.num;
+      const vfRaw = (quoteFloat * mOutFloat!) / mInFloat!;
+      const valFloat = vfRaw > 0 && Number.isFinite(vfRaw) ? vfRaw : fastPositiveRatioFloat(valNum, valDen);
+      return { hasValue: true, valNum, valDen, valFloat, quoteFloat, mIn, mOut, mInFloat, mOutFloat };
+    }
+    return { hasValue: false, valNum: 0n, valDen: 0n, valFloat: 1.0, quoteFloat, mIn, mOut, mInFloat, mOutFloat };
   }
 
-  private buyOfferFor(edge: BackrunEdgeRecord, slot: number, amountIn: bigint, amountOut: bigint, mIn: RawTokenRate): Offer {
+  private buyOfferFor(
+    edge: BackrunEdgeRecord,
+    slot: number,
+    amountIn: bigint,
+    amountOut: bigint,
+    mIn: RawTokenRate,
+    quoteFloat?: number,
+    mInFloat?: number,
+  ): Offer {
     const priceNum = amountIn * mIn.num;
     const priceDen = amountOut * mIn.den;
-    const pf = fastPositiveRatioFloat(mIn.num, mIn.den) / fastPositiveRatioFloat(amountOut, amountIn);
+    const qf = quoteFloat ?? fastPositiveRatioFloat(amountOut, amountIn);
+    const mf = mInFloat ?? fastPositiveRatioFloat(mIn.num, mIn.den);
+    const pf = mf / qf;
     return {
       edgeId: edge.edgeId, slot, instanceKey: edge.conflictKey, priceNum, priceDen,
       priceFloat: pf > 0 && Number.isFinite(pf) ? pf : fastPositiveRatioFloat(priceNum, priceDen),
     };
   }
 
-  private sellOfferFor(edge: BackrunEdgeRecord, slot: number, amountIn: bigint, amountOut: bigint, mOut: RawTokenRate): Offer {
+  private sellOfferFor(
+    edge: BackrunEdgeRecord,
+    slot: number,
+    amountIn: bigint,
+    amountOut: bigint,
+    mOut: RawTokenRate,
+    quoteFloat?: number,
+    mOutFloat?: number,
+  ): Offer {
     const priceNum = amountOut * mOut.num;
     const priceDen = amountIn * mOut.den;
-    const pf = fastPositiveRatioFloat(amountOut, amountIn) * fastPositiveRatioFloat(mOut.num, mOut.den);
+    const qf = quoteFloat ?? fastPositiveRatioFloat(amountOut, amountIn);
+    const mf = mOutFloat ?? fastPositiveRatioFloat(mOut.num, mOut.den);
+    const pf = qf * mf;
     return {
       edgeId: edge.edgeId, slot, instanceKey: edge.conflictKey, priceNum, priceDen,
       priceFloat: pf > 0 && Number.isFinite(pf) ? pf : fastPositiveRatioFloat(priceNum, priceDen),
     };
   }
 
-  private upsertOffersForSlot(slot: number, edge: BackrunEdgeRecord, amountIn: bigint, amountOut: bigint,
-    mIn: RawTokenRate | undefined, mOut: RawTokenRate | undefined): void {
-    if (mIn) {
-      let map = this.buyOffersByToken.get(edge.tokenOut);
-      if (!map) this.buyOffersByToken.set(edge.tokenOut, map = new Map());
-      map.set(edge.edgeId, this.buyOfferFor(edge, slot, amountIn, amountOut, mIn));
-    } else {
-      this.buyOffersByToken.get(edge.tokenOut)?.delete(edge.edgeId);
+  private upsertOffersForSlot(
+    slot: number,
+    edge: BackrunEdgeRecord,
+    amountIn: bigint,
+    amountOut: bigint,
+    mIn: RawTokenRate | undefined,
+    mOut: RawTokenRate | undefined,
+    quoteFloat?: number,
+    mInFloat?: number,
+    mOutFloat?: number,
+    updateBuy = true,
+    updateSell = true,
+  ): void {
+    if (updateBuy) {
+      if (mIn) {
+        let map = this.buyOffersByToken.get(edge.tokenOut);
+        if (!map) this.buyOffersByToken.set(edge.tokenOut, map = new Map());
+        map.set(edge.edgeId, this.buyOfferFor(edge, slot, amountIn, amountOut, mIn, quoteFloat, mInFloat));
+      } else {
+        this.buyOffersByToken.get(edge.tokenOut)?.delete(edge.edgeId);
+      }
+      this.topBuyOffersCache.delete(edge.tokenOut);
+      this.bestBuyFloatCache.delete(edge.tokenOut);
     }
-    this.topBuyOffersCache.delete(edge.tokenOut);
-    this.bestBuyFloatCache.delete(edge.tokenOut);
-    if (mOut) {
-      let map = this.sellOffersByToken.get(edge.tokenIn);
-      if (!map) this.sellOffersByToken.set(edge.tokenIn, map = new Map());
-      map.set(edge.edgeId, this.sellOfferFor(edge, slot, amountIn, amountOut, mOut));
-    } else {
-      this.sellOffersByToken.get(edge.tokenIn)?.delete(edge.edgeId);
+    if (updateSell) {
+      if (mOut) {
+        let map = this.sellOffersByToken.get(edge.tokenIn);
+        if (!map) this.sellOffersByToken.set(edge.tokenIn, map = new Map());
+        map.set(edge.edgeId, this.sellOfferFor(edge, slot, amountIn, amountOut, mOut, quoteFloat, mOutFloat));
+      } else {
+        this.sellOffersByToken.get(edge.tokenIn)?.delete(edge.edgeId);
+      }
+      this.topSellOffersCache.delete(edge.tokenIn);
+      this.bestSellFloatCache.delete(edge.tokenIn);
     }
-    this.topSellOffersCache.delete(edge.tokenIn);
-    this.bestSellFloatCache.delete(edge.tokenIn);
   }
 
   private removeOffers(edge: BackrunEdgeRecord): void {
@@ -1980,7 +2113,8 @@ export class BackrunOverlayGraph {
     const valFloatArr = new Float64Array(n);
     const quoteFloatArr = new Float64Array(n);
     const offsets = new Uint32Array(n * 4 + 1);
-    const words: number[] = [];
+    const words = new BigUintWordWriter(n * 10);
+    const markFloatCache = new Map<string, number>();
     for (let i = 0; i < n; i++) {
       const edgeId = activeIds[i]!;
       const edge = this.edgesById.get(edgeId)!;
@@ -1997,32 +2131,45 @@ export class BackrunOverlayGraph {
       isProtocolArr[i] = edge.tokenEdge.slotKind === "protocol" ? 1 : 0;
       const base = i * 4;
       if (q) {
-        const v = this.computeValuation(edge, q.amountIn, q.amountOut);
+        const v = this.computeValuation(edge, q.amountIn, q.amountOut, undefined, markFloatCache);
+        this.quoteFloatById.set(edgeId, v.quoteFloat);
         hasValArr[i] = v.hasValue ? 1 : 0;
         valFloatArr[i] = v.valFloat;
         quoteFloatArr[i] = v.quoteFloat;
         offsets[base] = words.length;
-        pushBigUintWords(words, q.amountOut);
+        words.push(q.amountOut);
         offsets[base + 1] = words.length;
-        pushBigUintWords(words, q.amountIn);
+        words.push(q.amountIn);
         offsets[base + 2] = words.length;
         if (v.hasValue) {
-          pushBigUintWords(words, v.valNum);
+          words.push(v.valNum);
           offsets[base + 3] = words.length;
-          pushBigUintWords(words, v.valDen);
+          words.push(v.valDen);
         } else {
           offsets[base + 3] = words.length;
         }
         offsets[base + 4] = words.length;
-        this.upsertOffersForSlot(i, edge, q.amountIn, q.amountOut, v.mIn, v.mOut);
+        this.upsertOffersForSlot(
+          i,
+          edge,
+          q.amountIn,
+          q.amountOut,
+          v.mIn,
+          v.mOut,
+          v.quoteFloat,
+          v.mInFloat,
+          v.mOutFloat,
+          true,
+          true,
+        );
       } else {
         hasValArr[i] = 0;
         valFloatArr[i] = 1.0;
         quoteFloatArr[i] = 1.0;
         offsets[base] = words.length;
-        pushBigUintWords(words, 1n);
+        words.push(1n);
         offsets[base + 1] = words.length;
-        pushBigUintWords(words, 1n);
+        words.push(1n);
         offsets[base + 2] = words.length;
         offsets[base + 3] = words.length;
         offsets[base + 4] = words.length;
@@ -2040,7 +2187,7 @@ export class BackrunOverlayGraph {
       hasValue: hasValArr,
       valFloat: valFloatArr,
       quoteFloat: quoteFloatArr,
-      bigintWords: Uint32Array.from(words),
+      bigintWords: words.finish(),
       bigintOffsets: offsets,
       tokenNames: [...this.tokenNames],
       poolsLen: Math.max(1, this.poolIdByInstance.size),
@@ -2064,6 +2211,7 @@ export class BackrunOverlayGraph {
       const previous = this.quotesById.get(edgeId);
       if (quote === undefined) {
         if (this.quotesById.delete(edgeId)) {
+          this.quoteFloatById.delete(edgeId);
           if (previous?.historical) this.historicalQuoteCount--;
           rateChanges.set(edgeId, undefined);
           if (routableSlot || this.slotByEdgeId.has(edgeId)) {
@@ -2091,6 +2239,7 @@ export class BackrunOverlayGraph {
       this.historicalQuoteCount += Number(!!quote.historical) - Number(!!previous?.historical);
       // A provenance-only change must not churn Rust slots, token marks or offer caches.
       if (previous?.amountIn === quote.amountIn && previous.amountOut === quote.amountOut) continue;
+      this.quoteFloatById.set(edgeId, fastPositiveRatioFloat(quote.amountOut, quote.amountIn));
       rateChanges.set(edgeId, { num: quote.amountOut, den: quote.amountIn });
       if (routableSlot) {
         demotedStandbyEdgeIds.delete(edgeId);
@@ -2102,22 +2251,39 @@ export class BackrunOverlayGraph {
     this.valuationPathCache.clear();
 
     const refUpdate = this.refIndex!.update(rateChanges, "dependencies");
+    const changedTokens = refUpdate.changedTokens;
     const valueOnlyEdgeIds = new Set<string>();
-    for (const tok of refUpdate.changedTokens) {
-      for (const book of [this.buyOffersByToken.get(tok), this.sellOffersByToken.get(tok)]) {
-        if (!book) continue;
-        for (const eid of book.keys()) {
-          if (!updatedEdgeIds.has(eid) && !demotedStandbyEdgeIds.has(eid) && this.slotByEdgeId.has(eid)) {
+    const hasDemoted = demotedStandbyEdgeIds.size > 0;
+    for (const tok of changedTokens) {
+      const buyBook = this.buyOffersByToken.get(tok);
+      if (buyBook) {
+        for (const eid of buyBook.keys()) {
+          if (!updatedEdgeIds.has(eid) && (!hasDemoted || !demotedStandbyEdgeIds.has(eid)) && this.slotByEdgeId.has(eid)) {
+            valueOnlyEdgeIds.add(eid);
+          }
+        }
+      }
+      const sellBook = this.sellOffersByToken.get(tok);
+      if (sellBook) {
+        for (const eid of sellBook.keys()) {
+          if (!updatedEdgeIds.has(eid) && (!hasDemoted || !demotedStandbyEdgeIds.has(eid)) && this.slotByEdgeId.has(eid)) {
             valueOnlyEdgeIds.add(eid);
           }
         }
       }
     }
 
-    const allDeltaIds = [...updatedEdgeIds, ...valueOnlyEdgeIds, ...demotedStandbyEdgeIds];
-    if (allDeltaIds.length === 0 && removedSlots.length === 0) {
+    const updatedCount = updatedEdgeIds.size;
+    const valOnlyEnd = updatedCount + valueOnlyEdgeIds.size;
+    const m = valOnlyEnd + demotedStandbyEdgeIds.size;
+    if (m === 0 && removedSlots.length === 0) {
       return { applied, removed };
     }
+    const allDeltaIds = new Array<string>(m);
+    let writeIdx = 0;
+    for (const eid of updatedEdgeIds) allDeltaIds[writeIdx++] = eid;
+    for (const eid of valueOnlyEdgeIds) allDeltaIds[writeIdx++] = eid;
+    for (const eid of demotedStandbyEdgeIds) allDeltaIds[writeIdx++] = eid;
     this.endpointPairsCache.clear();
     this.cachedSlotSnapshot = undefined;
     this.closureBaseRevision++;
@@ -2127,7 +2293,6 @@ export class BackrunOverlayGraph {
     this.closureBuildInFlight = undefined;
 
     const prevTokenCount = this.tokenNames.length;
-    const m = allDeltaIds.length;
     const indices = new Uint32Array(m);
     const fromArr = new Uint32Array(m);
     const toArr = new Uint32Array(m);
@@ -2141,13 +2306,14 @@ export class BackrunOverlayGraph {
     const valueOnlyArr = new Uint8Array(m);
     const slotOrdersArr = new Float64Array(m);
     const offsets = new Uint32Array(m * 4 + 1);
-    const words: number[] = [];
+    const words = new BigUintWordWriter(m * 10);
+    const markFloatCache = new Map<string, number>();
     for (let i = 0; i < m; i++) {
       const edgeId = allDeltaIds[i]!;
       const edge = this.edgesById.get(edgeId)!;
-      const isDemotedStandby = demotedStandbyEdgeIds.has(edgeId);
+      const isValOnly = i >= updatedCount && i < valOnlyEnd;
+      const isDemotedStandby = i >= valOnlyEnd;
       const q = isDemotedStandby ? undefined : this.quotesById.get(edgeId);
-      const isValOnly = !isDemotedStandby && !updatedEdgeIds.has(edgeId);
       let slot = this.slotByEdgeId.get(edgeId);
       if (slot === undefined) {
         slot = this.freeSlots.length > 0 ? this.freeSlots.pop()! : this.edgeIdBySlot.length;
@@ -2160,45 +2326,59 @@ export class BackrunOverlayGraph {
         }
       }
       indices[i] = slot;
-      fromArr[i] = this.getOrAddTokenId(edge.tokenIn);
-      toArr[i] = this.getOrAddTokenId(edge.tokenOut);
-      const { primaryPoolId, extraPoolIds } = this.resolveEdgePoolIds(edge);
-      poolArr[i] = primaryPoolId;
       extraResourceOffsets[i] = extraResourcePoolsList.length;
       if (!isValOnly) {
+        fromArr[i] = this.getOrAddTokenId(edge.tokenIn);
+        toArr[i] = this.getOrAddTokenId(edge.tokenOut);
+        const { primaryPoolId, extraPoolIds } = this.resolveEdgePoolIds(edge);
+        poolArr[i] = primaryPoolId;
         for (const ep of extraPoolIds) extraResourcePoolsList.push(ep);
+        isProtocolArr[i] = edge.tokenEdge.slotKind === "protocol" ? 1 : 0;
+        slotOrdersArr[i] = this.slotOrder[slot]!;
       }
-      isProtocolArr[i] = edge.tokenEdge.slotKind === "protocol" ? 1 : 0;
       valueOnlyArr[i] = isValOnly ? 1 : 0;
-      slotOrdersArr[i] = this.slotOrder[slot]!;
       const base = i * 4;
       if (q) {
-        const v = this.computeValuation(edge, q.amountIn, q.amountOut);
+        const cachedQf = this.quoteFloatById.get(edgeId);
+        const v = this.computeValuation(edge, q.amountIn, q.amountOut, undefined, markFloatCache, cachedQf);
+        if (cachedQf === undefined) this.quoteFloatById.set(edgeId, v.quoteFloat);
         hasValArr[i] = v.hasValue ? 1 : 0;
         valFloatArr[i] = v.valFloat;
         quoteFloatArr[i] = v.quoteFloat;
         offsets[base] = words.length;
-        if (!isValOnly) pushBigUintWords(words, q.amountOut);
+        if (!isValOnly) words.push(q.amountOut);
         offsets[base + 1] = words.length;
-        if (!isValOnly) pushBigUintWords(words, q.amountIn);
+        if (!isValOnly) words.push(q.amountIn);
         offsets[base + 2] = words.length;
         if (v.hasValue) {
-          pushBigUintWords(words, v.valNum);
+          words.push(v.valNum);
           offsets[base + 3] = words.length;
-          pushBigUintWords(words, v.valDen);
+          words.push(v.valDen);
         } else {
           offsets[base + 3] = words.length;
         }
         offsets[base + 4] = words.length;
-        this.upsertOffersForSlot(slot, edge, q.amountIn, q.amountOut, v.mIn, v.mOut);
+        this.upsertOffersForSlot(
+          slot,
+          edge,
+          q.amountIn,
+          q.amountOut,
+          v.mIn,
+          v.mOut,
+          v.quoteFloat,
+          v.mInFloat,
+          v.mOutFloat,
+          !isValOnly || changedTokens.has(edge.tokenIn),
+          !isValOnly || changedTokens.has(edge.tokenOut),
+        );
       } else {
         hasValArr[i] = 0;
         valFloatArr[i] = 1.0;
         quoteFloatArr[i] = 1.0;
         offsets[base] = words.length;
-        pushBigUintWords(words, 1n);
+        words.push(1n);
         offsets[base + 1] = words.length;
-        pushBigUintWords(words, 1n);
+        words.push(1n);
         offsets[base + 2] = words.length;
         offsets[base + 3] = words.length;
         offsets[base + 4] = words.length;
@@ -2217,7 +2397,7 @@ export class BackrunOverlayGraph {
       hasValue: hasValArr,
       valFloat: valFloatArr,
       quoteFloat: quoteFloatArr,
-      bigintWords: Uint32Array.from(words),
+      bigintWords: words.finish(),
       bigintOffsets: offsets,
       newTokenNames: this.tokenNames.slice(prevTokenCount),
       poolsLen: Math.max(1, this.poolIdByInstance.size),

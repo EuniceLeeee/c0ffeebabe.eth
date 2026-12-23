@@ -1,4 +1,5 @@
 import { StateCallAbortedError } from "../shared/state/state-backend.js";
+import { isLoopbackRpcUrl } from "../shared/rpc/gzip-json-rpc-provider.js";
 import { readBlockScanObservedHeader, type BlockScanObservedHeader } from "./blockscan-observed-header.js";
 import { RethTransportScheduler, type RethTransportLoad, type RethTransportAttempt,
   type RethTransportRetryState } from "./reth-transport-scheduler.js";
@@ -84,6 +85,15 @@ export function createStartupNodeSimulation(input: {
 }): StartupNodeSimulation {
   const rate = input.requestsPerSecond ?? 200;
   if (!Number.isSafeInteger(rate) || rate < 1 || rate > 200) throw new Error("invalid startup node request rate");
+  const isLoopback = isLoopbackRpcUrl(input.rpcUrl);
+  const loopbackTuningEnabled =
+    isLoopback &&
+    input.beforeRpc === undefined &&
+    process.env.SEARCHER_STARTUP_BATCH_LOOPBACK_TUNING !== "0";
+  // Local Reth on loopback incurs $0 CU and no 200 req/s remote cloud cap; keep
+  // strict CU pacing whenever an explicit requestsPerSecond or beforeRpc hook is supplied.
+  const bypassCloudCuPacer =
+    loopbackTuningEnabled && input.requestsPerSecond === undefined;
   const simulator = new EthSimulateV1Simulator(input.rpcUrl, input.executor, input.transactionOrigin,
     input.executorRuntimeCode, input.rawExecutionEntry);
   let admission = Promise.resolve();
@@ -98,6 +108,13 @@ export function createStartupNodeSimulation(input: {
     }
   };
   const pace = (signal: AbortSignal, method: "header" | "simulate") => {
+    if (bypassCloudCuPacer) {
+      signal.throwIfAborted();
+      stats.requests++;
+      if (method === "header") stats.headers++;
+      else stats.simulations++;
+      return Promise.resolve();
+    }
     const itemCu = method === "header" ? 20 : 40;
     const next = admission.then(async () => {
       for (;;) {
@@ -118,15 +135,59 @@ export function createStartupNodeSimulation(input: {
     });
     admission = next.catch(() => {}); return next;
   };
+  const boundedEnvInt = (raw: string | undefined, fallback: number, min: number, max: number) =>
+    raw !== undefined && /^[1-9]\d*$/.test(raw) ? Math.max(min, Math.min(max, Number(raw))) : fallback;
+  // Bound simultaneous in-flight eth_simulateV1 calls against local Reth so 48-96 remote-tuned
+  // worker slots do not thrash local CPU/MDBX during new-block pricing. Acquired only around the
+  // leaf RPC attempt (released before bisect recursion) so bisection can never deadlock.
+  const loopbackSimConcurrency = loopbackTuningEnabled
+    ? boundedEnvInt(process.env.SEARCHER_LOOPBACK_STARTUP_SIM_CONCURRENCY, 12, 2, 48)
+    : 0;
+  let loopbackSimInFlight = 0;
+  const loopbackSimWaiters: Array<() => void> = [];
+  async function withLoopbackSimSlot<T>(signal: AbortSignal, fn: () => Promise<T>): Promise<T> {
+    if (loopbackSimConcurrency <= 0) return fn();
+    signal.throwIfAborted();
+    if (loopbackSimInFlight >= loopbackSimConcurrency) {
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          const idx = loopbackSimWaiters.indexOf(wake);
+          if (idx >= 0) loopbackSimWaiters.splice(idx, 1);
+          reject(signal.reason);
+        };
+        const wake = () => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        loopbackSimWaiters.push(wake);
+      });
+      // Slot ownership was transferred directly by the releasing holder (loopbackSimInFlight already accounts for us).
+    } else {
+      loopbackSimInFlight++;
+    }
+    try {
+      signal.throwIfAborted();
+      return await fn();
+    } finally {
+      const next = loopbackSimWaiters.shift();
+      if (next) next();
+      else loopbackSimInFlight--;
+    }
+  }
   async function dispatch<T>(signal: AbortSignal, method: "header" | "simulate", operation: () => Promise<T>): Promise<T> {
     const retry: RethTransportRetryState = {};
     for (;;) {
       let load: RethTransportLoad | undefined, attempt: RethTransportAttempt | undefined;
       try {
-        return await input.scheduler.run("producer-bulk", signal, async lease => {
-          load = lease.load; attempt = load?.limits(1, 1, [retry]);
-          await pace(signal, method); return operation();
-        });
+        const runAttempt = () =>
+          input.scheduler.run("producer-bulk", signal, async lease => {
+            load = lease.load; attempt = load?.limits(1, 1, [retry]);
+            await pace(signal, method); return operation();
+          });
+        return method === "simulate" && loopbackSimConcurrency > 0
+          ? await withLoopbackSimSlot(signal, runAttempt)
+          : await runAttempt();
       } catch (error) {
         signal.throwIfAborted();
         if (!load || !attempt || !load.retry(error, [retry], attempt)) throw error;
@@ -157,13 +218,29 @@ export function createStartupNodeSimulation(input: {
   const bulkBatchMode = process.env.SEARCHER_STARTUP_BATCH_BULK_MODE === "1";
   const MAX_ENVELOPE_ITEMS = bulkBatchMode ? 120 : 90;
 
-  const boundedEnvInt = (raw: string | undefined, fallback: number, min: number, max: number) =>
-    raw !== undefined && /^[1-9]\d*$/.test(raw) ? Math.max(min, Math.min(max, Number(raw))) : fallback;
   const hotItemsPerCall = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_HOT_ITEMS_PER_CALL, 12, 2, 30);
   const hotCallsPerSim = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_HOT_CALLS_PER_SIM, 2, 1, 3);
   const hotMaxItems = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_HOT_MAX_ITEMS, 2048, 64, 8192);
   const hotTargetEnvelopes = boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_HOT_TARGET_ENVELOPES, 88, 8, 256);
   const hotMaxItemsPerCall = Math.max(hotItemsPerCall, boundedEnvInt(process.env.SEARCHER_STARTUP_BATCH_HOT_MAX_ITEMS_PER_CALL, 12, 2, 30));
+  const loopbackHotItemsPerCall = boundedEnvInt(
+    process.env.SEARCHER_LOOPBACK_STARTUP_BATCH_HOT_ITEMS_PER_CALL,
+    20,
+    4,
+    30,
+  );
+  const loopbackHotTargetEnvelopes = boundedEnvInt(
+    process.env.SEARCHER_LOOPBACK_STARTUP_BATCH_HOT_TARGET_ENVELOPES,
+    12,
+    4,
+    64,
+  );
+  const loopbackEachBlockItemsPerCall = boundedEnvInt(
+    process.env.SEARCHER_LOOPBACK_EACH_BLOCK_BATCH_ITEMS_PER_CALL,
+    16,
+    4,
+    30,
+  );
   const coldItemsPerCall = boundedEnvInt(
     process.env.SEARCHER_STARTUP_BATCH_COLD_ITEMS_PER_CALL,
     bulkBatchMode ? 40 : 30,
@@ -391,16 +468,26 @@ export function createStartupNodeSimulation(input: {
             ? Math.min(gasCalls, hotCallsPerSim)
             : Math.min(gasCalls, coldCallsPerSim);
         let perCall = eachBlock
-          ? eachBlockItemsPerCall
+          ? (loopbackTuningEnabled ? Math.max(eachBlockItemsPerCall, loopbackEachBlockItemsPerCall) : eachBlockItemsPerCall)
           : isHotBatch
-            ? hotItemsPerCall
+            ? (loopbackTuningEnabled ? Math.max(hotItemsPerCall, loopbackHotItemsPerCall) : hotItemsPerCall)
             : coldItemsPerCall;
-        // On large steady-state blocks, first scale items/call smoothly up to
-        // min(hotMaxItemsPerCall, 10) while keeping callsPerSim = 1 so every
-        // eth_simulateV1 runs on its own parallel Alchemy worker without 2-call
-        // serialization; only bump callsPerSim to 2 when even 10 items/call
-        // would exceed hotTargetEnvelopes (88 -> >880 items).
-        if (isHotBatch && all.length > perCall * callsPerSim * hotTargetEnvelopes) {
+        if (loopbackTuningEnabled && isHotBatch) {
+          // On local loopback Reth, packing 20 items/call (and 2 calls/sim above 12 parallel
+          // envelopes) avoids 5-10x redundant 48 KiB BotVM stateOverride parsing and CacheDB
+          // cold loads while keeping parallelism matched to local CPU cores.
+          if (all.length > perCall * callsPerSim * loopbackHotTargetEnvelopes) {
+            callsPerSim = Math.min(gasCalls, Math.max(callsPerSim, 2));
+            perCall = Math.min(
+              30,
+              Math.max(perCall, Math.ceil(all.length / (callsPerSim * loopbackHotTargetEnvelopes))),
+            );
+          }
+        } else if (isHotBatch && all.length > perCall * callsPerSim * hotTargetEnvelopes) {
+          // On large steady-state blocks against remote Alchemy, first scale items/call smoothly up
+          // to min(hotMaxItemsPerCall, 10) while keeping callsPerSim = 1 so every eth_simulateV1
+          // runs on its own parallel worker without 2-call serialization; only bump callsPerSim to
+          // 2 when even 10 items/call would exceed hotTargetEnvelopes (88 -> >880 items).
           const singleCallCap = Math.min(hotMaxItemsPerCall, 10);
           if (callsPerSim === 1 && singleCallCap > perCall) {
             perCall = Math.min(
@@ -436,7 +523,7 @@ export function createStartupNodeSimulation(input: {
           }
         }
         const laneLabel = eachBlock ? "each-block" : "default";
-        const DISPATCH_SLICE = 6;
+        const DISPATCH_SLICE = loopbackTuningEnabled ? 24 : 6;
         if (envelopes.length <= DISPATCH_SLICE) {
           for (const env of envelopes) {
             void runEnvelope(group!.source, group!.observed, env, perCall, laneLabel);

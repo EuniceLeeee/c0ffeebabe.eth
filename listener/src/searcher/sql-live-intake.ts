@@ -13,7 +13,13 @@ import {
   type ClaimManifestDocument,
   type LoadedClaimTouchBindingsTable,
 } from "./sql-claim-tables.js";
-import { buildSqlEdgeLiveProducer, sqlSelectorModules } from "./sql-edge-live-producer.js";
+import {
+  buildSqlEdgeLiveProducer,
+  sqlSelectorModules,
+  type SqlTrialGraphMetadata,
+  type SqlTrialMarket,
+} from "./sql-edge-live-producer.js";
+import { isStateStreamStandbyEligibleEdge } from "./sql-pool-leg-resolver.js";
 import type { SqlPriceEdge } from "./sql-edge-price-index.js";
 import { isCapableSqlSourceTemplateLeg, isEnabledSqlExecutionLeg } from "./sql-execution-selectors.js";
 import type { SqlExtraPoolTouch } from "./strict-production-runtime-session.js";
@@ -651,17 +657,36 @@ export async function initializeSqlLiveProducer(input: {
       : undefined;
     let effectiveMaterialized = materialized;
     let effectiveUnavailable = unavailable;
+    const stateStreamStandbyMarkets = new Map<string, SqlTrialMarket>();
+    const retainedUnavailableMarkets = new Map<string, SqlTrialGraphMetadata>();
     if (touchBindings && touchBindings.quarantinedEdgeKeys.size > 0) {
+      const edgesByKey = new Map(edges.map((e) => [e.candidateInstanceKey, e]));
       const unavailableSet = new Set(unavailable.map((u) => u.sqlEdgeKey));
       const nextUnavailable = [...unavailable];
       let quarantinedActive = 0;
       for (const qId of touchBindings.quarantinedEdgeKeys) {
+        const prevMarket = markets.get(qId);
         const hadMarket = markets.delete(qId);
         if (hadMarket) (trials.ids as Set<string>).delete(qId);
-        if (!unavailableSet.has(qId) && edges.some((e) => e.candidateInstanceKey === qId)) {
+        const sqlEdge = edgesByKey.get(qId);
+        if (!unavailableSet.has(qId) && sqlEdge) {
           unavailableSet.add(qId);
           nextUnavailable.push({ sqlEdgeKey: qId, reason: "gate4-untrackable-silent-state" });
           quarantinedActive += 1;
+        }
+        // Double-defense State-Stream Overlay Standby: retain quarantined conversion legs
+        // strictly as dormant topology/execution standby (OUT of trials/static BlockScan,
+        // still recorded in `unavailable` as `gate4-untrackable-silent-state`, revivable ONLY
+        // when an active State-Stream frame explicitly feeds their pool in `pricedAddresses`).
+        if (
+          prevMarket &&
+          sqlEdge &&
+          isStateStreamStandbyEligibleEdge(sqlEdge, {
+            admitCandidateSelectors: input.admitCandidateSelectors,
+          })
+        ) {
+          stateStreamStandbyMarkets.set(qId, prevMarket);
+          retainedUnavailableMarkets.set(qId, prevMarket.graph);
         }
       }
       if (quarantinedActive > 0) {
@@ -669,15 +694,24 @@ export async function initializeSqlLiveProducer(input: {
         effectiveUnavailable = nextUnavailable;
       }
     }
+    const stateStreamStandbyEdgeKeys: ReadonlySet<string> = new Set(stateStreamStandbyMarkets.keys());
+    const authorityMarkets =
+      stateStreamStandbyMarkets.size > 0
+        ? new Map<string, SqlTrialMarket>([...markets, ...stateStreamStandbyMarkets])
+        : markets;
     const producer = buildSqlEdgeLiveProducer({
       source, edges, swapTableSha256: manifest.edgeSha256, fundingAssets, fundingTableSha256,
       currentHead: source.number, materialized: effectiveMaterialized, unavailable: effectiveUnavailable, trialMarkets: markets,
+      ...(retainedUnavailableMarkets.size > 0
+        ? { retainedUnavailableMarkets, quarantinedStandbyEdgeKeys: stateStreamStandbyEdgeKeys }
+        : {}),
       ...(touchBindings ? { touchBindings, enforceTouchBindingsContainment: enforceTouchBindings } : {}),
       ...(input.admitCandidateSelectors ? { admitCandidateSelectors: true } : {}),
     });
     const selectedAuthority = createSqlSelectedAuthority({
       edges, swapTableSha256: manifest.edgeSha256, fundingAssets, fundingTableSha256,
-      executionIdentity, rpcUrl: input.rpcUrl, scheduler, signal, candidateMarkets: markets,
+      executionIdentity, rpcUrl: input.rpcUrl, scheduler, signal, candidateMarkets: authorityMarkets,
+      ...(stateStreamStandbyEdgeKeys.size > 0 ? { standbyOnlyEdgeKeys: stateStreamStandbyEdgeKeys } : {}),
       ...(touchBindings ? { touchBindings, enforceTouchBindingsContainment: enforceTouchBindings } : {}),
       ...(input.admitCandidateSelectors ? { admitCandidateSelectors: true } : {}),
     });
@@ -691,6 +725,7 @@ export async function initializeSqlLiveProducer(input: {
     console.log("[searcher/sql-startup-intake] " + JSON.stringify({
       sourceBlock: source.number, rows: edges.length,
       sourceBound: effectiveMaterialized.length, candidateDirections: markets.size, unavailable: effectiveUnavailable.length,
+      stateStreamStandby: stateStreamStandbyEdgeKeys.size,
       identityMode: "source-lazy-on-quote",
     }));
     const directStateFundingHolders = new Set<string>();
@@ -759,6 +794,7 @@ export async function initializeSqlLiveProducer(input: {
         readyToBlock: manifest.toBlock,
       }),
       unavailable: effectiveUnavailable,
+      stateStreamStandbyEdgeKeys,
       trials,
       selectedAuthority,
       directStateFundingHolders: directStateFundingHolders as ReadonlySet<string>,

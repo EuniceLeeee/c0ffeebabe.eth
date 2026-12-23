@@ -37,6 +37,7 @@ import {
   StateCallAbortedError,
   type StateCallControl,
 } from "../../shared/state/state-backend.js";
+import { isLoopbackRpcUrl } from "../../shared/rpc/gzip-json-rpc-provider.js";
 import type { ResolvedPlanNode } from "../../shared/types/plan.js";
 import { createAdapterFamilyExactQuoteCache } from "../adapter-family-exact-quote-cache.js";
 import {
@@ -822,6 +823,8 @@ export function createBlockScanPriceRuntime(input: {
   blockScanCfg: BlockScanCoreConfig | undefined;
   skipEffectiveEthView?: boolean;
   isPoolSimRejected: (edge: TokenEdge) => boolean;
+  /** Edges permanently excluded from static BlockScan pricing & routing (e.g. quarantined State-Stream standby edges). */
+  staticDisabledEdgeIds?: ReadonlySet<string>;
   poolSimRejectVersion?: () => number;
   startupExecutionPreflight?: Pick<StartupExecutionPreflight, "run" | "reset"> &
     Partial<Pick<StartupExecutionPreflight, "quoteEffective">>;
@@ -1090,6 +1093,12 @@ export function createBlockScanPriceRuntime(input: {
               return cachedDisabledResult;
             }
             let poolDisabledEdgeIds: Set<string> | undefined;
+            if (input.staticDisabledEdgeIds && input.staticDisabledEdgeIds.size > 0) {
+              poolDisabledEdgeIds = new Set(reuse?.disabledEdgeIds);
+              for (const id of input.staticDisabledEdgeIds) {
+                poolDisabledEdgeIds.add(id);
+              }
+            }
             if (ver === undefined || ver > 0) {
               for (const edge of quoteEdges) {
                 if (input.isPoolSimRejected(edge)) {
@@ -3767,7 +3776,6 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     recordPricing: (publication) => {
       latestRecordedSnapshotRef = publication.snapshot;
       if (publication.snapshot.effectiveMids?.complete) {
-        syncRadarQuotedEdges(publication.snapshot.effectiveMids, publication.snapshot.graph.edges);
         pendingFreshStartupDirections = undefined;
         pendingExtraTouchedStateKeys = undefined;
         if (!samplePricesPublished) {
@@ -3779,9 +3787,8 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         }
         reconciledCatchupCommitted = true;
         initialCatchupTracker.onPricingRecorded(publication.snapshot);
-        if (!priceWarmOnly || priceWarmCompleted) {
-          continuationWriter?.capture({ fromHotRecordPricing: true });
-        }
+        // Wake latency-critical pricing listeners (Backrun overlay + State-Stream/Mempool head)
+        // BEFORE diagnostic radar delta syncing and background continuation capture.
         const publishedHeader = verifiedObservedHeaders.get(
           publication.snapshot.sourceBlockHash.toLowerCase(),
         );
@@ -3795,10 +3802,19 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
             );
           }
         }
+        syncRadarQuotedEdges(publication.snapshot.effectiveMids, publication.snapshot.graph.edges);
+        if (!priceWarmOnly || priceWarmCompleted) {
+          continuationWriter?.capture({ fromHotRecordPricing: true });
+        }
       }
     },
     isPoolSimRejected: (edge) =>
-      basePoolSimRejected(edge) || strictRuntimeRoot.isBindingInvalidated(blockScanEdgeKey(edge)),
+      basePoolSimRejected(edge) ||
+      strictRuntimeRoot.isBindingInvalidated(blockScanEdgeKey(edge)) ||
+      sqlProducer.stateStreamStandbyEdgeKeys.has(blockScanEdgeKey(edge)),
+    ...(sqlProducer.stateStreamStandbyEdgeKeys.size > 0
+      ? { staticDisabledEdgeIds: sqlProducer.stateStreamStandbyEdgeKeys }
+      : {}),
     poolSimRejectVersion: () =>
       blockScanSimRejects.poolVersion + strictRuntimeRoot.invalidatedBindingVersion(),
     startupExecutionPreflight,
@@ -3960,6 +3976,7 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     blockScanRawActivityProvider,
     blockScanRuntimeAbort.signal,
     blockScanActivitySettings.mode,
+    isLoopbackRpcUrl(rpcUrl) ? [15, 45, 100] : [100, 250],
   );
 
   const observedTxTargetsByBlockHash = new Map<

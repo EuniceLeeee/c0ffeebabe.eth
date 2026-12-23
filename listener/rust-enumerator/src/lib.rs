@@ -21,6 +21,7 @@ pub mod flight_recorder;
 mod inproc_revm;
 mod joint_dfs;
 mod keccak;
+pub mod wire_codec;
 
 pub use fast_sign::{AccessListItemInput, FastSignEip1559Input, FastSignEip1559Output};
 pub use flight_recorder::{FlightRecorderStats, NativeFlightRecorder};
@@ -1887,6 +1888,11 @@ impl Task for FrozenClosureEnumerateTask {
 #[napi]
 pub fn api_version() -> u32 {
     2
+}
+
+#[napi]
+pub fn wire_codec_version() -> u32 {
+    u32::from(wire_codec::WIRE_VERSION)
 }
 
 #[napi]

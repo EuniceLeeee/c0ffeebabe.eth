@@ -25,6 +25,23 @@ export function rustEnumerationSourceHash(): string {
     [name, enumerationSha256(readFileSync(join(RUST_ENUMERATOR_ROOT, name)))])));
 }
 
+export function verifyHostCpuFlags(requiredCpuFlags: unknown): void {
+  if (!Array.isArray(requiredCpuFlags) || requiredCpuFlags.length === 0) return;
+  if (process.platform !== "linux" || process.arch !== "x64") return;
+  const cpuinfo = readFileSync("/proc/cpuinfo", "utf8");
+  const flagsLine = cpuinfo.match(/^flags\s*:\s*(.+)$/m)?.[1];
+  if (!flagsLine) return;
+  const hostFlags = new Set(flagsLine.trim().split(/\s+/));
+  const missing = requiredCpuFlags.filter(
+    (f): f is string => typeof f === "string" && f.length > 0 && !hostFlags.has(f),
+  );
+  if (missing.length > 0) {
+    throw new Error(
+      `Rust native artifact requires unsupported host CPU flags [${missing.join(", ")}] (rebuild with npm run build:enumerator on this host)`,
+    );
+  }
+}
+
 export function verifyRustEnumerationArtifact(): { sourceSha256: string; binarySha256: string } {
   const receipt = JSON.parse(readFileSync(RUST_ENUMERATOR_RECEIPT, "utf8"));
   const sourceSha256 = rustEnumerationSourceHash();
@@ -34,5 +51,6 @@ export function verifyRustEnumerationArtifact(): { sourceSha256: string; binaryS
       receipt.sourceSha256 !== sourceSha256 || receipt.binarySha256 !== binarySha256) {
     throw new Error("Rust enumeration artifact is stale or incompatible");
   }
+  verifyHostCpuFlags(receipt.requiredCpuFlags);
   return { sourceSha256, binarySha256 };
 }

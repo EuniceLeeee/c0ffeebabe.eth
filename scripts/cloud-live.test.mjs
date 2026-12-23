@@ -161,20 +161,22 @@ test('6-strategy client routing separates human BACKRUN confirmation from MEV_BL
     answer: 'START 500 BACKRUN',
     includeMevKey: true,
     mevKey: 'cd'.repeat(24),
+    servoKey: '62305f56-be99-490d-abb2-6cbaf8dbef21',
   });
   assert.equal(pammOk.error, undefined);
   assert.deepEqual(JSON.parse(pammOk.payloads[0]), {
     OWNER_PRIVATE_KEY: '0x' + dummyKey,
     MEV_BLOCKER_KEY: '0x' + 'cd'.repeat(24),
+    SERVO_API_KEY: '62305f56-be99-490d-abb2-6cbaf8dbef21',
     confirmation: 'human-start',
   });
   assert(pammOk.commands[0].argv.join(' ').includes('--strategy backrun-pamm --pamm-overlay shadow'));
 });
 
-test('S01/S02: backrun enables SERVO by default (forwarding --orderflow-sources servo + stdin SERVO_API_KEY); --no-servo opts out; unsupported strategies reject servo', async () => {
+test('S01/S02: backrun requires ALL 5 sources by default (incl. SERVO + MEV-Share); --no-servo / --no-mev-share emergency opt-out works; unsupported strategies reject servo', async () => {
   const dummyServo = '62305f56-be99-490d-abb2-6cbaf8dbef21';
 
-  // 1. Explicit --no-servo opts out of SERVO (keeps credential-free mev-share) and NEVER reads or forwards SERVO_API_KEY even if present in .env!
+  // 1. Explicit --no-servo opts out of SERVO (keeps required mev-share) and NEVER reads or forwards SERVO_API_KEY even if present in .env!
   const optedOut = await runMock({
     args: ['--broadcast', '--blocks', '500', '--strategy', 'backrun', '--no-servo'],
     answer: 'START 500 BACKRUN',
@@ -188,9 +190,10 @@ test('S01/S02: backrun enables SERVO by default (forwarding --orderflow-sources 
     MEV_BLOCKER_KEY: '0x' + 'cd'.repeat(24),
     confirmation: 'human-start',
   });
-  assert(optedOut.commands[0].argv.join(' ').includes('--orderflow-sources mev-share'));
+  assert(optedOut.commands[0].argv.join(' ').includes('--no-servo'));
+  assert.equal(optedOut.commands[0].argv.join(' ').includes('--no-mev-share'), false);
 
-  // 1b. Explicit --no-servo --no-mev-share opts out of all optional sources
+  // 1b. Explicit --no-servo --no-mev-share opts out of both emergency-opt-out sources
   const optedOutAll = await runMock({
     args: ['--broadcast', '--blocks', '500', '--strategy', 'backrun', '--no-servo', '--no-mev-share'],
     answer: 'START 500 BACKRUN',
@@ -199,14 +202,10 @@ test('S01/S02: backrun enables SERVO by default (forwarding --orderflow-sources 
     servoKey: dummyServo,
   });
   assert.equal(optedOutAll.error, undefined);
-  assert.equal(optedOutAll.commands[0].argv.join(' ').includes('--orderflow-sources'), false);
+  assert(optedOutAll.commands[0].argv.join(' ').includes('--no-servo --no-mev-share'));
 
-  // 2. Default `--strategy backrun` (as well as explicit --enable-servo or --orderflow-sources servo) forwards flag + SERVO_API_KEY (never in argv!)
-  for (const [extraArgs, expectedFlag] of [
-    [[], '--orderflow-sources mev-share,servo'],
-    [['--enable-servo'], '--orderflow-sources mev-share,servo'],
-    [['--orderflow-sources', 'servo'], '--orderflow-sources servo'],
-  ]) {
+  // 2. Default `--strategy backrun` (as well as explicit --enable-servo or --orderflow-sources servo) requires SERVO_API_KEY via stdin (never in argv!) with NO --no-servo/--no-mev-share
+  for (const extraArgs of [[], ['--enable-servo'], ['--orderflow-sources', 'servo']]) {
     const withServo = await runMock({
       args: ['--broadcast', '--blocks', '500', '--strategy', 'backrun', ...extraArgs],
       answer: 'START 500 BACKRUN',
@@ -221,7 +220,8 @@ test('S01/S02: backrun enables SERVO by default (forwarding --orderflow-sources 
       SERVO_API_KEY: dummyServo,
       confirmation: 'human-start',
     });
-    assert(withServo.commands[0].argv.join(' ').includes(expectedFlag));
+    assert.equal(withServo.commands[0].argv.join(' ').includes('--no-servo'), false);
+    assert.equal(withServo.commands[0].argv.join(' ').includes('--no-mev-share'), false);
     assert.equal(withServo.commands[0].argv.join(' ').includes(dummyServo), false);
   }
 
@@ -272,28 +272,29 @@ test('S01/Mac standalone isolation: cloud-live.mjs & cloud-live-rsi.mjs load in 
           `const b = parseRsiArgs(['--strategy', 'backrun']);` +
           `const c = parseClientArgs(['--check', '--strategy', 'backrun-all']);` +
           `const d = parseRsiArgs(['--strategy', 'backrun-pamm']);` +
-          `console.log(JSON.stringify({ client: a.selectedOptionalSources, rsi: b.selectedOptionalSources, clientAll: c.selectedOptionalSources, rsiPamm: d.selectedOptionalSources }));`,
+          `console.log(JSON.stringify({ client: a.disabledOrderflowSources, rsi: b.disabledOrderflowSources, clientAll: c.disabledOrderflowSources, rsiPamm: d.disabledOrderflowSources }));`,
       ],
       { encoding: 'utf8' },
     );
     assert.deepEqual(JSON.parse(out.trim()), {
-      client: ['mev-share', 'servo'],
-      rsi: ['mev-share', 'servo'],
-      clientAll: ['mev-share'],
-      rsiPamm: ['mev-share'],
+      client: [],
+      rsi: [],
+      clientAll: [],
+      rsiPamm: [],
     });
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test('P0-2/P0-3: plain --ssh-target / config.sshTarget spawns ssh without gcloud, blocks option injection, and defaults zero-credential mev-share across backrun-all & backrun-pamm', async () => {
+test('P0-2/P0-3: plain --ssh-target / config.sshTarget spawns ssh without gcloud, blocks option injection, and requires servo+mev-share across backrun-all & backrun-pamm', async () => {
   // 1. CLI --ssh-target user@host:2222 spawns plain ssh with -p 2222 and forwards stdin credentials
   const sshCli = await runMock({
     args: ['--broadcast', '--blocks', '500', '--strategy', 'backrun-all', '--ssh-target', 'ubuntu@ovh-fra.example.com:2222'],
     answer: 'START 500 BACKRUN',
     includeMevKey: true,
     mevKey: 'cd'.repeat(24),
+    servoKey: '62305f56-be99-490d-abb2-6cbaf8dbef21',
   });
   assert.equal(sshCli.error, undefined);
   assert.equal(sshCli.commands.length, 1);
@@ -306,11 +307,13 @@ test('P0-2/P0-3: plain --ssh-target / config.sshTarget spawns ssh without gcloud
     '2222',
     'ubuntu@ovh-fra.example.com',
   ]);
-  assert(sshCli.commands[0].argv[6].includes('--strategy backrun-all --orderflow-sources mev-share'));
+  assert(sshCli.commands[0].argv[6].includes('--strategy backrun-all'));
+  assert.equal(sshCli.commands[0].argv[6].includes('--no-mev-share'), false);
   assert.equal(sshCli.commands[0].argv.join(' ').includes(dummyKey), false);
   assert.deepEqual(JSON.parse(sshCli.payloads[0]), {
     OWNER_PRIVATE_KEY: '0x' + dummyKey,
     MEV_BLOCKER_KEY: '0x' + 'cd'.repeat(24),
+    SERVO_API_KEY: '62305f56-be99-490d-abb2-6cbaf8dbef21',
     confirmation: 'human-start',
   });
 
@@ -328,7 +331,7 @@ test('P0-2/P0-3: plain --ssh-target / config.sshTarget spawns ssh without gcloud
   assert.equal(ovhConfigRes.error, undefined);
   assert.equal(ovhConfigRes.commands[0].command, 'ssh');
   assert.deepEqual(ovhConfigRes.commands[0].argv.slice(0, 4), ['-T', '-o', 'BatchMode=yes', 'searcher@198.51.100.42']);
-  assert.equal(ovhConfigRes.commands[0].argv[4].includes('--orderflow-sources'), false);
+  assert(ovhConfigRes.commands[0].argv[4].includes('--no-mev-share'));
 
   // 3. SSH argument injection & bad ports are rejected before reading credentials or spawning ssh
   for (const badTarget of [

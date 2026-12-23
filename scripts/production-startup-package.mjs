@@ -10,6 +10,7 @@ if (!coreUrl) {
 }
 
 export const {
+  EMERGENCY_OPT_OUT_ORDERFLOW_SOURCES,
   PRODUCTION_BOTVM_ADDRESS,
   PRODUCTION_BOTVM_CODE_HASH,
   PRODUCTION_BOTVM_DEPLOY_BLOCK,
@@ -67,6 +68,7 @@ export const {
   resolveBestPriorAcceptanceSource,
   resolveContinuationPinnedDiscoveryToBlock,
   resolveDefaultOptionalOrderflowSources,
+  resolveDisabledOrderflowSources,
   resolveDisabledSelectorEnvOverrides,
   resolveEnabledOrderflowSourcesFromReceivedCredentials,
   resolveHostSelectorScope,

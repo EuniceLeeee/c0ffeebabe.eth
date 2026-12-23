@@ -10,6 +10,8 @@ export interface SqlStartupPriceTrials {
   readonly ids:ReadonlySet<string>;
   /** Lazy source-template variant IDs per SQL leg, resolved via paidAliases after strict prepareQuote. */
   readonly templateVariants?:ReadonlyMap<string,string | readonly string[]>;
+  /** True when the edge's declared immutable static topology calls are all cached on disk (0-RPC compile). */
+  isCachedStaticTopologyEdge?(id:string):boolean;
   /** Optional wave-lazy classifier for 0-RPC direct trial candidates before strict authority runs. */
   prepareQuote?(ids:ReadonlySet<string>,source:CanonicalSource):Promise<void>|void;
   /** Quotes, not execution authorities. Recompile for this source/executor. */

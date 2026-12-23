@@ -27,6 +27,7 @@ import {
 } from "./tracked-sources.js";
 import type { FamilyActivation } from "./activation.js";
 import { assertSelectorFamilyModule } from "../selector-family-module.js";
+import type { SelectorFamilyDefinition } from "../selector-family-definition.js";
 
 export type ProductionFamilyLoadIssueCode =
   | "source_scan_failed"
@@ -46,6 +47,7 @@ export interface LoadedDefinedFamilyPluginModule {
   readonly familyId: FamilyId;
   readonly definitionBoundaryHash: string;
   readonly semanticDefinitionHash: string;
+  readonly definition?: SelectorFamilyDefinition;
   readonly plugin: AnyDefinedStrictFamilyPlugin;
   readonly actionAdapters: readonly StrictFamilyOwnedActionAdapter[];
   readonly sourceFile: string;
@@ -205,6 +207,7 @@ export async function loadStrictProductionFamilyPlugins(
       familyId: candidate.familyId,
       definitionBoundaryHash: candidate.definitionBoundaryHash,
       semanticDefinitionHash: candidate.semanticDefinitionHash,
+      definition: candidate.definition,
       plugin: candidate.plugin,
       actionAdapters: candidate.actionAdapters,
       sourceFile,
@@ -277,6 +280,7 @@ function validateModuleContract(
     familyId: summary.familyId,
     definitionBoundaryHash: summary.definitionBoundaryHash,
     semanticDefinitionHash: module.semanticDefinitionHash,
+    definition: module.definition,
     plugin,
     runtimeActivation: module.activation,
     actionAdapters: Object.freeze([...plugin.actionAdapters]),
@@ -288,6 +292,7 @@ interface ValidatedProductionContract {
   readonly familyId: FamilyId;
   readonly definitionBoundaryHash: string;
   readonly semanticDefinitionHash: string;
+  readonly definition: SelectorFamilyDefinition;
   readonly plugin: AnyDefinedStrictFamilyPlugin;
   readonly runtimeActivation: FamilyActivation;
   readonly actionAdapters: readonly StrictFamilyOwnedActionAdapter[];

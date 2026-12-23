@@ -1,5 +1,6 @@
 import {
   executionBoundaryViolations,
+  liveNoOfflineAnalysisRepoViolations,
   sharedCapabilityOwnerViolations,
   startupRevertFilterOwnerViolations,
   touchedDiskReadViolations,
@@ -681,6 +682,99 @@ function checkAuthoringAndClaimBypassBoundary(failures: string[]): void {
   }
 }
 
+/**
+ * Global On-Chain Historical Trace / Analysis RPC Allowlist (`#26`, same mechanism as
+ * BigQuery allowlist). Every non-test source file under `listener/src/` or `scripts/` that
+ * references `debug_traceBlockByNumber`, `debug_traceTransaction`, `trace_block`, or
+ * `trace_replayBlockTransactions` MUST belong to this explicit allowlist.
+ *
+ * Hard invariant: ZERO Live paths (`main.ts`, `production-runtime.ts`, `runtime/`, `backrun/`,
+ * `execution/`, `orderflow/`, `detector/`) and ZERO parallel `scripts/` analysis tools!
+ */
+const AUTHORIZED_ONCHAIN_ANALYSIS_FILES = new Set([
+  // Unified offline replay & gap analysis surface
+  "listener/src/searcher/competitor-triage.ts",
+  "listener/src/searcher/live-run-victim-selector.ts",
+  "listener/src/searcher/live-run-gap-report.ts",
+  "listener/src/searcher/live-dryrun-replay-cli.ts",
+  "listener/src/searcher/simulator/acceptance-batch-rpc.ts",
+  // Legitimate pre-existing acceptance / touch / witness / rebuild / activity RPC helpers
+  "listener/src/searcher/analyze-address-live-coverage.ts",
+  "listener/src/searcher/blockscan-activity-prefetch.ts",
+  "listener/src/searcher/blockscan-activity-transport.ts",
+  "listener/src/searcher/blockscan-touched-state.ts",
+  "listener/src/searcher/observed-call-evidence.ts",
+  "listener/src/searcher/quoted-edge-funnel-gate.ts",
+  "listener/src/searcher/ready-activity-archive.ts",
+  "listener/src/searcher/ready-family-update-cli.ts",
+  "listener/src/searcher/ready-transaction-input.ts",
+  "listener/src/searcher/universe-rebuild-production.ts",
+  "listener/src/searcher/venues/selector-source-call-witness.ts",
+  "listener/src/searcher/witness-replay/witness-replay-runner.ts",
+  "listener/src/shared/state/state-backend.ts",
+  // Legacy non-searcher diagnostic utilities
+  "listener/src/classifier.ts",
+  "listener/src/replicate.ts",
+  "listener/src/research/debug-revert.ts",
+  "listener/src/test-regression.ts",
+]);
+
+const ONCHAIN_TRACE_RPC_METHODS = [
+  "debug_traceBlockByNumber",
+  "debug_traceTransaction",
+  "trace_block",
+  "trace_replayBlockTransactions",
+  "trace_transaction",
+  "trace_replayTransaction",
+] as const;
+
+function checkOnchainAnalysisAllowlistGate(failures: string[]): void {
+  const repoRoot = resolve("..");
+  const scriptFiles: Array<{ readonly relFromRepo: string }> = [];
+
+  for (const file of walkSourceFiles(LISTENER_SRC_ROOT)) {
+    const relFromRepo = relative(repoRoot, file).replaceAll("\\", "/");
+    if (
+      relFromRepo.startsWith("listener/src/searcher/test/") ||
+      relFromRepo.includes("/test/") ||
+      /\.test\./.test(relFromRepo)
+    ) {
+      continue;
+    }
+    if (AUTHORIZED_ONCHAIN_ANALYSIS_FILES.has(relFromRepo)) continue;
+    const text = readFileSync(file, "utf8");
+    for (const method of ONCHAIN_TRACE_RPC_METHODS) {
+      if (text.includes(method)) {
+        failures.push(
+          `[onchain-analysis-allowlist] ${relFromRepo}: unallowlisted trace RPC "${method}" is forbidden; offline analysis belongs strictly in searcher:replay-live (competitor-triage.ts / live-run-gap-report.ts / live-dryrun-replay-cli.ts)`,
+        );
+      }
+    }
+  }
+
+  for (const file of walkSourceFiles(SCRIPTS_ROOT)) {
+    const relFromRepo = relative(repoRoot, file).replaceAll("\\", "/");
+    if (
+      /\.test\./.test(relFromRepo) ||
+      relFromRepo.startsWith("scripts/experimental/")
+    ) {
+      continue;
+    }
+    scriptFiles.push({ relFromRepo });
+    if (AUTHORIZED_ONCHAIN_ANALYSIS_FILES.has(relFromRepo)) continue;
+    const text = readFileSync(file, "utf8");
+    for (const method of ONCHAIN_TRACE_RPC_METHODS) {
+      if (text.includes(method)) {
+        failures.push(
+          `[onchain-analysis-allowlist] ${relFromRepo}: trace RPC "${method}" is forbidden in scripts/; extend searcher:replay-live instead`,
+        );
+      }
+    }
+  }
+
+  failures.push(...liveNoOfflineAnalysisRepoViolations(scriptFiles));
+}
+
 function checkStartupRevertFilterSingleOwner(failures: string[]): void {
   const repoRoot = resolve("..");
   const files = [...walkSourceFiles(SEARCHER_ROOT), ...walkSourceFiles(SCRIPTS_ROOT)]
@@ -702,6 +796,7 @@ function main(): void {
 
   checkLiveTestSingleSourceParity(failures);
   checkProjectWideBigQueryBanGate(failures);
+  checkOnchainAnalysisAllowlistGate(failures);
   checkLegacyBackrunRemovalBoundary(failures);
   checkAuthoringAndClaimBypassBoundary(failures);
   checkStartupRevertFilterSingleOwner(failures);

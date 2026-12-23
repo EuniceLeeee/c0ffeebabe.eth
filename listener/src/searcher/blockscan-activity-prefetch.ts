@@ -34,8 +34,12 @@ export class BlockScanActivityPrefetch implements BlockTouchedProvider {
   private readonly active = new Set<Promise<unknown>>();
   private closed = false;
 
-  constructor(private readonly provider: BlockTouchedProvider, private readonly signal: AbortSignal,
-    private readonly mode: "trace" | "logs-shadow" | "logs" = "trace") {}
+  constructor(
+    private readonly provider: BlockTouchedProvider,
+    private readonly signal: AbortSignal,
+    private readonly mode: "trace" | "logs-shadow" | "logs" = "trace",
+    private readonly headerUnavailableRetryDelaysMs: readonly number[] = [100, 250],
+  ) {}
 
   noteHead(number: number, hash: string): void {
     if (this.closed || this.signal.aborted || !Number.isSafeInteger(number) || number < 0 ||
@@ -157,15 +161,17 @@ export class BlockScanActivityPrefetch implements BlockTouchedProvider {
     // Do not schedule another search or wait for the next block. A WS hint can
     // precede HTTP availability; retry only this typed absence twice within the
     // original pass budget. Malformed state, source faults and 429 stay fatal.
+    const maxRetries = this.headerUnavailableRetryDelaysMs.length;
     for (let attempt = 0; ; attempt++) {
       this.assertOpen(control);
       try { return await read(); }
       catch (error) {
-        if (!hinted || !(error instanceof BlockScanHeaderUnavailableError) || attempt >= 2) throw error;
+        if (!hinted || !(error instanceof BlockScanHeaderUnavailableError) || attempt >= maxRetries) throw error;
         this.assertOpen(control);
         const remaining = control?.deadlineAtMs === undefined ? Infinity : control.deadlineAtMs - Date.now();
         const signal = control?.signal === undefined ? this.signal : AbortSignal.any([this.signal, control.signal]);
-        await delay(Math.min(attempt === 0 ? 100 : 250, remaining), undefined, { signal }).catch(() => {});
+        const backoffMs = this.headerUnavailableRetryDelaysMs[attempt] ?? 100;
+        await delay(Math.min(backoffMs, remaining), undefined, { signal }).catch(() => {});
         this.assertOpen(control);
       }
     }

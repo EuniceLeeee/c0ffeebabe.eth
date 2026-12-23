@@ -1,11 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
+import { PRODUCTION_ORDERFLOW_SOURCE_REGISTRY } from "../production-startup-package.mjs";
+import { encodeOrderflowRecord } from "../orderflow/observed-orderflow-journal.js";
+import { createOrderflowObserver } from "../orderflow/orderflow-observer.js";
+import { createStateStreamFlightRecorderPricedAddressTracker } from "../runtime/builder-state-stream-trigger.js";
 import {
   buildFlightRecorderSqliteIndex,
   classifyEvaluationOutcome,
+  FLAG_PAYLOAD_JSON,
+  FLAG_TERMINAL,
+  isZeroPayloadStageDrop,
   readFlightRecorderDir,
   resolveFlightRecorderEnabled,
   STAGE_ID,
@@ -13,14 +22,52 @@ import {
   VictimFlightRecorder,
 } from "../backrun/victim-flight-recorder.js";
 import {
-  exportVictimRegressionFixture,
-  loadUnifiedRunTraces,
-  runVictimOnChainPostmortem,
-  summarizeRunStalls,
-  type ReplayRpcClient,
-} from "../backrun/victim-replay-engine.js";
+  loadLiveRunVictimGroups,
+  lookupFlightRecorderTrace,
+  readLiveRunFlightRecorder,
+  summarizeFlightRecorderStalls,
+} from "../live-run-victim-selector.js";
+import {
+  classifyBinaryCompetitionVerdict,
+  classifyShadowLossDimension,
+  classifyWinnerPools,
+  computeAtomicWinRate,
+  filterSubsumedNestedConversionEdges,
+  isStrictClosedLoopAtomicFromReceiptAndTrace,
+  resolveShadowVictimWinner,
+  type BlockRpcCache,
+} from "../competitor-triage.js";
+import {
+  buildLiveRunGapReport,
+  diffLiveRunGapReports,
+  exportLiveRunRegressionFixture,
+  formatLiveRunGapReport,
+  loadCatalogPoolStatusForRun,
+  parseBackrunSourceFilter,
+  parseStrategyKindFilter,
+  type GapReportRpcCall,
+} from "../live-run-gap-report.js";
+import { validateSelectorTouchedScopes } from "../venues/selector-native-definition.js";
+import { compileTouchedSource } from "../build-selector-execution-source.js";
+import {
+  buildFamilyCallFoldingPolicy,
+  loadProductionFamilyCallFoldingPolicy,
+  type FamilyCallFoldingPolicy,
+} from "../venues/selector-family-call-folding.js";
+import {
+  executionBoundaryViolations,
+  liveNoOfflineAnalysisRepoViolations,
+} from "./execution-boundary.js";
 
-test("FlightRecorder: native Rust writer -> zstd archive -> CRC32 decode -> SQLite index -> unified traces", () => {
+const WETH = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+const USDC = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+const TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+const SWAP_TOPIC = "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67";
+const AAVE_LIQ_TOPIC = "0xe413a321e8681d831f4dbccbca790d2952b56f977908e45be37335533e005286";
+const pad32 = (addr: string) => "0x" + addr.replace(/^0x/, "").toLowerCase().padStart(64, "0");
+const amt32 = (v: bigint) => "0x" + v.toString(16).padStart(64, "0");
+
+test("FlightRecorder: native Rust writer -> zstd archive -> CRC32 decode -> SQLite index -> live-run-victim-selector", () => {
   const root = mkdtempSync(join(tmpdir(), "mev-fr-e2e-"));
   try {
     const frDir = join(root, "flight-recorder");
@@ -34,7 +81,7 @@ test("FlightRecorder: native Rust writer -> zstd archive -> CRC32 decode -> SQLi
     });
     assert.equal(rec.isActive(), true, "NativeFlightRecorder must load from built blockscan_enumerator.node");
 
-    // 1. S1 Admission drop
+    // 1. S1 Admission drop (zero payload)
     const tid1 = rec.recordAdmissionDrop({
       txHash: "0x" + "11".repeat(32),
       source: "public-mempool",
@@ -100,13 +147,21 @@ test("FlightRecorder: native Rust writer -> zstd archive -> CRC32 decode -> SQLi
     assert.equal(stats.droppedEvents, 0);
     assert.equal(stats.writeErrors, 0);
 
-    // Verify zstd archival + transparent decode
     const segFiles = readdirSync(frDir).filter((f) => f.endsWith(".frbin.zst"));
     assert.equal(segFiles.length, 1);
     const decoded = readFlightRecorderDir(frDir);
     assert.equal(decoded.length, 3);
+    const decodedS1 = decoded.find((e) => e.stageId === STAGE_ID.S1_ADMIT);
+    assert(decodedS1);
+    assert.equal(decodedS1.payloadRaw.length, 0);
+    assert.equal(decodedS1.payloadJson, null);
+    assert.equal((decodedS1.flags & FLAG_PAYLOAD_JSON) === 0, true);
+    const decodedS3 = decoded.find((e) => e.stageId === STAGE_ID.S3_R1_VICTIM);
+    assert(decodedS3);
+    assert(decodedS3.payloadRaw.length > 0);
+    assert.notEqual(decodedS3.payloadJson, null);
+    assert.equal((decodedS3.flags & FLAG_PAYLOAD_JSON) !== 0, true);
 
-    // Rebuild index cleanly from compressed segments and verify unified trace loading
     const idx = buildFlightRecorderSqliteIndex(frDir);
     assert.equal(idx.indexedEvents, 3);
     assert.equal(idx.distinctTraces, 3);
@@ -114,28 +169,29 @@ test("FlightRecorder: native Rust writer -> zstd archive -> CRC32 decode -> SQLi
     assert.equal(idx.stallCounts.DROP_R1_NO_IMPACTED_POOLS, 1);
     assert.equal(idx.stallCounts.ABORT_PREEMPTED_BY_NEWER_FRAME, 1);
 
-    const loaded = loadUnifiedRunTraces(root);
+    const loaded = readLiveRunFlightRecorder(root);
+    assert.equal(loaded.available, true);
     assert.equal(loaded.sourceMode, "flight-recorder");
     assert.equal(loaded.traces.length, 3);
     const uncoveredTrace = loaded.traces.find((t) => t.victimTxHash === "0x" + "22".repeat(32));
     assert(uncoveredTrace);
     assert.deepEqual(uncoveredTrace.uncoveredAddresses, ["0x9999999999999999999999999999999999999999"]);
 
-    const summary = summarizeRunStalls(root, loaded);
+    const summary = summarizeFlightRecorderStalls(loaded.traces);
     assert.equal(summary.totalTraces, 3);
     assert.equal(summary.bySource["titan-eu"], 1);
     assert.equal(summary.bySource["mev-blocker"], 1);
     assert.equal(summary.bySource["public-mempool"], 1);
 
-    // Export regression fixture
-    const fxPath = exportVictimRegressionFixture({
-      outputPath: join(root, "fixture.json"),
-      trace: uncoveredTrace,
+    // loadLiveRunVictimGroups prefers FlightRecorder when present
+    const victims = loadLiveRunVictimGroups({
+      spec: root,
+      victimMode: "seen",
+      includeFilteredDrops: true,
     });
-    assert.equal(existsSync(fxPath), true);
-    const fx = JSON.parse(readFileSync(fxPath, "utf8"));
-    assert.equal(fx.schema, "mev-victim-regression-fixture/v1");
-    assert.equal(fx.trace.stallName, "DROP_R1_NO_IMPACTED_POOLS");
+    assert.equal(victims.stats.sourceMode, "flight-recorder");
+    assert.equal(victims.stats.flightRecorderTracesCount, 3);
+    assert(victims.groups.some((g) => g.victimTxHash === "0x" + "22".repeat(32)));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -160,183 +216,136 @@ test("FlightRecorder: SEARCHER_FLIGHT_RECORDER=0 kill-switch disables recording 
   }
 });
 
-test("ReplayEngine S11_POSTMORTEM: classifies WIN_OUR_TX, LOSS_LATENCY, LOSS_COVERAGE, and NO_ONCHAIN_ARB", async () => {
-  const victimHash = "0x" + "aa".repeat(32);
-  const winnerHash = "0x" + "bb".repeat(32);
-  const poolA = "0x1111111111111111111111111111111111111111";
-  const poolB = "0x2222222222222222222222222222222222222222";
-  const swapTopic = "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67";
-  const ourWallet = "0x3333333333333333333333333333333333333333";
-
-  const makeRpc = (winnerFrom: string, includeWinner: boolean): ReplayRpcClient => ({
-    rpcUrl: "http://mock-local-reth",
-    async call<T>(method: string): Promise<T> {
-      if (method === "eth_getTransactionReceipt") {
-        return {
-          transactionHash: victimHash,
-          transactionIndex: "0x5",
-          blockNumber: "0x100",
-          blockHash: "0x" + "cc".repeat(32),
-          from: "0x" + "44".repeat(20),
-          to: poolA,
-          status: "0x1",
-          gasUsed: "0x30000",
-          effectiveGasPrice: "0x3b9aca00",
-          logs: [{ address: poolA, topics: [swapTopic], data: "0x" }],
-        } as T;
-      }
-      if (method === "eth_getBlockByNumber") {
-        return { baseFeePerGas: "0x1dcd6500" } as T;
-      }
-      if (method === "eth_getBlockReceipts") {
-        const list: unknown[] = Array.from({ length: 7 }, (_, i) => ({
-          transactionHash: `0x${String(i).padStart(64, "0")}`,
-          transactionIndex: `0x${i.toString(16)}`,
-          blockNumber: "0x100",
-          blockHash: "0x" + "cc".repeat(32),
-          from: "0x" + "55".repeat(20),
-          to: null,
-          status: "0x1",
-          gasUsed: "0x5208",
-          effectiveGasPrice: "0x3b9aca00",
-          logs: [],
-        }));
-        list[5] = {
-          transactionHash: victimHash,
-          transactionIndex: "0x5",
-          blockNumber: "0x100",
-          blockHash: "0x" + "cc".repeat(32),
-          from: "0x" + "44".repeat(20),
-          to: poolA,
-          status: "0x1",
-          gasUsed: "0x30000",
-          effectiveGasPrice: "0x3b9aca00",
-          logs: [{ address: poolA, topics: [swapTopic], data: "0x" }],
-        };
-        if (includeWinner) {
-          list[6] = {
-            transactionHash: winnerHash,
-            transactionIndex: "0x6",
-            blockNumber: "0x100",
-            blockHash: "0x" + "cc".repeat(32),
-            from: winnerFrom,
-            to: "0x" + "66".repeat(20),
-            status: "0x1",
-            gasUsed: "0x50000",
-            effectiveGasPrice: "0x77359400",
-            logs: [
-              { address: poolA, topics: [swapTopic], data: "0x" },
-              { address: poolB, topics: [swapTopic], data: "0x" },
-            ],
-          };
-        }
-        return list as T;
-      }
-      throw new Error(`unexpected method ${method}`);
-    },
-  });
-
-  // 1. WIN_OUR_TX
-  const win = await runVictimOnChainPostmortem({
-    rpc: makeRpc(ourWallet, true),
-    victimTxHash: victimHash,
-    ourWallet,
-    knownCatalogAddresses: new Set([poolA, poolB]),
-  });
-  assert.equal(win.verdict, "WIN_OUR_TX");
-
-  // 2. LOSS_LATENCY (submitted slow > 50ms)
-  const lat = await runVictimOnChainPostmortem({
-    rpc: makeRpc("0x" + "77".repeat(20), true),
-    victimTxHash: victimHash,
-    ourWallet,
-    knownCatalogAddresses: new Set([poolA, poolB]),
-    ourTrace: {
-      traceKey: victimHash,
-      kind: "victim_tx",
-      source: "mev-blocker",
-      victimTxHash: victimHash,
-      targetBlock: 256,
-      outcome: "profitable_opportunity",
-      terminalStage: "S7_EV_GATE",
-      stallCode: STALL_CODE.OK,
-      stallName: "OK",
-      totalMs: 218.5,
-      timingsMs: { total: 218.5 },
-      submitted: true,
-      coinbaseBidWei: "200000000000000",
-      waterfall: [],
-    },
-  });
-  assert.equal(lat.verdict, "LOSS_LATENCY");
-
-  // 3. LOSS_COVERAGE (winner used poolB outside our catalog)
-  const cov = await runVictimOnChainPostmortem({
-    rpc: makeRpc("0x" + "77".repeat(20), true),
-    victimTxHash: victimHash,
-    ourWallet,
-    knownCatalogAddresses: new Set([poolA]),
-    ourTrace: {
-      traceKey: victimHash,
-      kind: "victim_tx",
-      source: "public-mempool",
-      victimTxHash: victimHash,
-      targetBlock: 256,
-      outcome: "no_overlay_cycles",
-      terminalStage: "S5_ENUM",
-      stallCode: STALL_CODE.DROP_ENUM_NO_CYCLE,
-      stallName: "DROP_ENUM_NO_CYCLE",
-      totalMs: 12.0,
-      timingsMs: { total: 12.0 },
-      submitted: false,
-      waterfall: [],
-    },
-  });
-  assert.equal(cov.verdict, "LOSS_COVERAGE");
-
-  // 4. NO_ONCHAIN_ARB
-  const none = await runVictimOnChainPostmortem({
-    rpc: makeRpc("0x" + "77".repeat(20), false),
-    victimTxHash: victimHash,
-    ourWallet,
-    knownCatalogAddresses: new Set([poolA, poolB]),
-  });
-  assert.equal(none.verdict, "NO_ONCHAIN_ARB");
-
-  // 5. Outcome classifier coverage
-  assert.equal(classifyEvaluationOutcome("no_overlay_cycles").stallCode, STALL_CODE.DROP_ENUM_NO_CYCLE);
-  assert.equal(classifyEvaluationOutcome("net_profit_below_threshold").stallCode, STALL_CODE.DROP_NET_PROFIT_BELOW_THRESHOLD);
-  assert.equal(classifyEvaluationOutcome("deadline_or_aborted", { abortedByPreemption: true }).stallCode, STALL_CODE.ABORT_PREEMPTED_BY_NEWER_FRAME);
-});
-
-test("ReplayEngine: legacy run fallback parses live.log + shadow jsonl cleanly", () => {
-  const root = mkdtempSync(join(tmpdir(), "mev-fr-legacy-"));
+test("FlightRecorder Phase 0 Anti-Jitter: S0/S1/S2 drops emit zero JSON payload while S3+ retains payloads", () => {
+  const root = mkdtempSync(join(tmpdir(), "mev-fr-zero-payload-"));
   try {
-    writeFileSync(
-      join(root, "live.log"),
-      [
-        `[searcher/source-header] {"sourceBlock":26685416,"sourceBlockHash":"0x${"11".repeat(32)}"}`,
-        `[searcher/backrun-mempool] source=mev-blocker victim=0xd61f4f4bffc7 outcome=profitable_opportunity edges=3 probed=3 cycles=16 total=218.2ms bestGross=366539904877415 gas=570759 receivedAtMs=1797936215000`,
-        `[searcher/state-stream] stream=titan-eu seq=4600 target=26685442 outcome=no_profitable_amount venues=17 slots=172 probed=32 cycles=16 total=71.8ms r2=26.9ms enum=8.7ms(seed=0.5,rust=8.2) r3a=33.8ms receivedAtMs=1797936527140`,
-      ].join("\n") + "\n",
-    );
-    const loaded = loadUnifiedRunTraces(root);
-    assert.equal(loaded.sourceMode, "legacy-run-artifacts");
-    assert.equal(loaded.traces.length, 2);
-    const sum = summarizeRunStalls(root, loaded);
-    assert.equal(sum.latencyMs.backrunP50, 218.2);
-    assert.equal(sum.latencyMs.stateStreamP50, 71.8);
+    const frDir = join(root, "flight-recorder");
+    const rec = new VictimFlightRecorder({
+      directory: frDir,
+      enabled: true,
+      releaseCommit: "phase0-zero-payload",
+      botvmAddress: "0xC02FC3e648d963F146f60bcEb3C5A5488EB333e9",
+    });
+    assert.equal(rec.isActive(), true);
+
+    assert.equal(isZeroPayloadStageDrop(STAGE_ID.S0_INGRESS, STALL_CODE.DROP_DUPLICATE_SEEN), true);
+    assert.equal(isZeroPayloadStageDrop(STAGE_ID.S1_ADMIT, STALL_CODE.DROP_ADMIT_UNMATCHED_TO), true);
+    assert.equal(isZeroPayloadStageDrop(STAGE_ID.S2_QUEUE, STALL_CODE.DROP_QUEUE_FULL), true);
+    assert.equal(isZeroPayloadStageDrop(STAGE_ID.S2_QUEUE, STALL_CODE.OK), false);
+    assert.equal(isZeroPayloadStageDrop(STAGE_ID.S3_R1_VICTIM, STALL_CODE.DROP_R1_NO_IMPACTED_POOLS), false);
+
+    assert.equal(classifyEvaluationOutcome("no_overlay_cycles").stallCode, STALL_CODE.DROP_ENUM_NO_CYCLE);
+    assert.equal(classifyEvaluationOutcome("net_profit_below_threshold").stallCode, STALL_CODE.DROP_NET_PROFIT_BELOW_THRESHOLD);
+    assert.equal(classifyEvaluationOutcome("deadline_or_aborted", { abortedByPreemption: true }).stallCode, STALL_CODE.ABORT_PREEMPTED_BY_NEWER_FRAME);
+
+    rec.recordDroppedStage({
+      targetBlock: 26690001,
+      stageId: STAGE_ID.S0_INGRESS,
+      source: "public-mempool",
+      stallCode: STALL_CODE.DROP_DUPLICATE_SEEN,
+      elapsedUs: 12,
+      victimKey: "0x" + "01".repeat(32),
+      terminal: true,
+    });
+    rec.recordAdmissionDrop({
+      txHash: "0x" + "02".repeat(32),
+      source: "public-mempool",
+      targetBlock: 26690001,
+      reason: "no_target",
+      receivedAtMs: 1_797_937_000_000,
+    });
+    rec.recordAdmissionDrop({
+      txHash: "0x" + "03".repeat(32),
+      source: "mev-blocker",
+      targetBlock: 26690001,
+      reason: "unmatched_address",
+      receivedAtMs: 1_797_937_000_010,
+    });
+    rec.recordVictimEvaluation({
+      source: "public-mempool",
+      txHash: "0x" + "04".repeat(32),
+      receivedAtMs: 1_797_937_000_020,
+      queuedAtMs: 1_797_937_000_021,
+      evalStartedAtMs: 1_797_937_000_022,
+      report: {
+        victimTxHash: "0x" + "04".repeat(32),
+        outcome: "max_fee_below_next_base_fee",
+        targetBlock: 26690001,
+        timingsMs: { total: 0.4 },
+      },
+    });
+    rec.recordDroppedStage({
+      targetBlock: 26690001,
+      stageId: STAGE_ID.S2_QUEUE,
+      source: "public-mempool",
+      stallCode: STALL_CODE.DROP_QUEUE_FULL,
+      elapsedUs: 540,
+      victimKey: "0x" + "05".repeat(32),
+      terminal: true,
+    });
+    rec.record({
+      targetBlock: 26690001,
+      stageId: STAGE_ID.S2_QUEUE,
+      source: "titan-eu",
+      stallCode: STALL_CODE.DROP_SLOT_DEADLINE_BEFORE_START,
+      terminal: true,
+      elapsedUs: 900,
+      victimKey: "titan-eu:1234",
+      payload: { shouldBeStripped: true },
+    });
+    rec.recordStateStreamEvent({
+      streamName: "bombora",
+      seq: 5678,
+      targetBlock: 26690001,
+      stageId: STAGE_ID.S2_QUEUE,
+      stallCode: STALL_CODE.DROP_QUOTE_WITHDRAWN,
+      terminal: true,
+      elapsedUs: 320,
+      receivedAtMs: 1_797_937_000_050,
+      payload: { reason: "quote_withdrawn" },
+    });
+    rec.recordStateStreamEvent({
+      streamName: "titan-eu",
+      seq: 1235,
+      targetBlock: 26690001,
+      stageId: STAGE_ID.S7_EV_GATE,
+      stallCode: STALL_CODE.DROP_NET_PROFIT_BELOW_THRESHOLD,
+      terminal: true,
+      elapsedUs: 24_500,
+      receivedAtMs: 1_797_937_000_080,
+      payload: { outcome: "below_min_net_profit", bestGrossWei: "123456" },
+    });
+
+    const stats = rec.close({ buildIndex: true });
+    assert.equal(stats?.writtenEvents, 8);
+    const events = readFlightRecorderDir(frDir);
+    assert.equal(events.length, 8);
+
+    const dropEvents = events.filter((e) => e.stageId <= STAGE_ID.S2_QUEUE);
+    assert.equal(dropEvents.length, 7);
+    for (const ev of dropEvents) {
+      assert.equal(ev.payloadRaw.length, 0);
+      assert.equal(ev.payloadJson, null);
+      assert.equal((ev.flags & FLAG_PAYLOAD_JSON) === 0, true);
+      assert.equal((ev.flags & FLAG_TERMINAL) !== 0, true);
+      assert.equal(ev.targetBlock, 26690001);
+    }
+
+    const s7 = events.find((e) => e.stageId === STAGE_ID.S7_EV_GATE);
+    assert(s7 && s7.payloadRaw.length > 0);
+    assert.equal(s7.payloadJson?.outcome, "below_min_net_profit");
+    assert.equal(s7.payloadJson?.streamName, "titan-eu");
+    assert.equal(s7.payloadJson?.seq, 1235);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test("Astra P0 regressions: shared traceId merge, S9 drop != submitted, secret scrubbing, NaN non-throw, restart mtime rebuild, case-insensitive wallet", async () => {
+test("FlightRecorder Astra P0 regressions: shared traceId merge, S9 drop != submitted, secret scrubbing, NaN non-throw, restart mtime rebuild", async () => {
   const root = mkdtempSync(join(tmpdir(), "mev-fr-p0-"));
   try {
     const frDir = join(root, "flight-recorder");
     const rec = new VictimFlightRecorder({ directory: frDir, enabled: true });
-    // 1. Multi-stage shared traceId: S7 OK + S9 DROP_WAVE_PRE_ENQUEUE -> submitted MUST be false!
     const tidDrop = rec.allocateTraceId();
     rec.recordStateStreamEvent({
       traceId: tidDrop,
@@ -363,7 +372,6 @@ test("Astra P0 regressions: shared traceId merge, S9 drop != submitted, secret s
       payload: { reason: "slot_deadline_exceeded" },
     });
 
-    // 2. Secret scrubbing in errorMessage + NaN receivedAtMs + bigint payload must NEVER throw
     const vHash = "0x" + "ab".repeat(32);
     const tidErr = rec.recordVictimEvaluation({
       source: "mev-blocker",
@@ -380,28 +388,26 @@ test("Astra P0 regressions: shared traceId merge, S9 drop != submitted, secret s
       },
     });
     assert(tidErr > 0);
-    // Double close must be idempotent
     const st1 = rec.close();
     const st2 = rec.close();
     assert.equal(st1?.writtenEvents, 3);
     assert.equal(st2?.writtenEvents, 3);
 
-    const loaded1 = loadUnifiedRunTraces(root);
+    const loaded1 = readLiveRunFlightRecorder(root);
     assert.equal(loaded1.traces.length, 2);
     const droppedWaveTrace = loaded1.traces.find((t) => t.streamSeq === 7001);
     assert(droppedWaveTrace);
     assert.equal(droppedWaveTrace.submitted, false, "DROP_WAVE_PRE_ENQUEUE must NOT mark submitted=true");
     assert.equal(droppedWaveTrace.waterfall.length, 2, "Shared traceId must merge S7 + S9 into one trace");
-    assert.equal(droppedWaveTrace.totalMs, 12, "Merged trace keeps real eval elapsedMs, not 0ms");
+    assert.equal(droppedWaveTrace.totalMs, 12);
 
     const errTrace = loaded1.traces.find((t) => t.victimTxHash === vHash);
     assert(errTrace);
     const errPayloadStr = JSON.stringify(errTrace.rawPayload);
-    assert.equal(errPayloadStr.includes("SUPER_SECRET_KEY_123"), false, "RPC URL secret must be scrubbed");
-    assert.equal(errPayloadStr.includes("MYSECRET"), false, "API key secret must be scrubbed");
-    assert.equal(errTrace.victimTxHash, vHash, "64-hex victimTxHash must remain intact");
+    assert.equal(errPayloadStr.includes("SUPER_SECRET_KEY_123"), false);
+    assert.equal(errPayloadStr.includes("MYSECRET"), false);
+    assert.equal(errTrace.victimTxHash, vHash);
 
-    // 3. Restart in same directory writes traces-000002.frbin without overwriting segment 1, and triggers mtime index rebuild
     await new Promise((r) => setTimeout(r, 25));
     const rec2 = new VictimFlightRecorder({ directory: frDir, enabled: true });
     rec2.recordStateStreamEvent({
@@ -416,56 +422,952 @@ test("Astra P0 regressions: shared traceId merge, S9 drop != submitted, secret s
       payload: { preemptedBySeq: 8002 },
     });
     rec2.close();
-    const loaded2 = loadUnifiedRunTraces(root);
+    const loaded2 = readLiveRunFlightRecorder(root);
     assert.equal(loaded2.traces.length, 3, "index.sqlite must auto-rebuild when newer segment arrives on restart");
-
-    // 4. Case-insensitive EIP-55 checksummed ourWallet must recognize WIN_OUR_TX, and same-sender/single-pool txs must NOT be flagged as winners
-    const mixedCaseWallet = "0xAbCdEf0123456789AbCdEf0123456789AbCdEf01";
-    const poolA = "0x1111111111111111111111111111111111111111";
-    const poolB = "0x2222222222222222222222222222222222222222";
-    const swapTopic = "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67";
-    const rpc: ReplayRpcClient = {
-      rpcUrl: "http://mock",
-      async call<T>(method: string): Promise<T> {
-        if (method === "eth_getTransactionReceipt") {
-          return {
-            transactionHash: vHash,
-            transactionIndex: "0x1",
-            blockNumber: "0x100",
-            blockHash: "0x" + "cc".repeat(32),
-            from: "0x" + "44".repeat(20),
-            to: poolA,
-            status: "0x1",
-            gasUsed: "0x30000",
-            effectiveGasPrice: "0x3b9aca00",
-            logs: [{ address: poolA, topics: [swapTopic], data: "0x" }],
-          } as T;
-        }
-        if (method === "eth_getBlockByNumber") return { baseFeePerGas: "0x1dcd6500" } as T;
-        if (method === "eth_getBlockReceipts") {
-          return [
-            { transactionHash: "0x" + "00".repeat(32), transactionIndex: "0x0", blockNumber: "0x100", blockHash: "0x" + "cc".repeat(32), from: "0x" + "01".repeat(20), to: null, status: "0x1", gasUsed: "0x5208", logs: [] },
-            { transactionHash: vHash, transactionIndex: "0x1", blockNumber: "0x100", blockHash: "0x" + "cc".repeat(32), from: "0x" + "44".repeat(20), to: poolA, status: "0x1", gasUsed: "0x30000", logs: [{ address: poolA, topics: [swapTopic], data: "0x" }] },
-            // Same sender as victim -> MUST be ignored
-            { transactionHash: "0x" + "22".repeat(32), transactionIndex: "0x2", blockNumber: "0x100", blockHash: "0x" + "cc".repeat(32), from: "0x" + "44".repeat(20), to: poolA, status: "0x1", gasUsed: "0x30000", logs: [{ address: poolA, topics: [swapTopic], data: "0x" }, { address: poolB, topics: [swapTopic], data: "0x" }] },
-            // Single-pool retail swap -> MUST be ignored
-            { transactionHash: "0x" + "33".repeat(32), transactionIndex: "0x3", blockNumber: "0x100", blockHash: "0x" + "cc".repeat(32), from: "0x" + "99".repeat(20), to: poolA, status: "0x1", gasUsed: "0x30000", logs: [{ address: poolA, topics: [swapTopic], data: "0x" }] },
-            // Our mixed-case wallet landing real 2-pool backrun at +3
-            { transactionHash: "0x" + "44".repeat(32), transactionIndex: "0x4", blockNumber: "0x100", blockHash: "0x" + "cc".repeat(32), from: mixedCaseWallet.toLowerCase(), to: "0x" + "88".repeat(20), status: "0x1", gasUsed: "0x50000", logs: [{ address: poolA, topics: [swapTopic], data: "0x" }, { address: poolB, topics: [swapTopic], data: "0x" }] },
-          ] as T;
-        }
-        throw new Error(`unexpected ${method}`);
-      },
-    };
-    const pm = await runVictimOnChainPostmortem({
-      rpc,
-      victimTxHash: vHash,
-      ourWallet: mixedCaseWallet,
-      knownCatalogAddresses: new Set([poolA, poolB]),
-    });
-    assert.equal(pm.verdict, "WIN_OUR_TX");
-    assert.equal(pm.onChainWinner?.txIndex, 4);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("Step 1: validateSelectorTouchedScopes + compileTouchedSource + FamilyCallFoldingPolicy (zero hardcoding)", async () => {
+  // Valid full 20-byte wrapperTargets & 4-byte internalSubSelectors pass validation & compile cleanly
+  const validTouched = {
+    format: "selector-touched/v1",
+    selector: "0xe24f0884",
+    wrapperTargets: [
+      "0xe844701934d9c6085b292e428f41b911cc0b3872",
+      "0x30a88bf894d1b806125a23ebf23d715496fd7102",
+    ],
+    internalSubSelectors: ["0x171755B1"],
+  };
+  const compiled = compileTouchedSource(validTouched, { selector: "0xe24f0884" });
+  assert(compiled.touchedScopes);
+  assert.deepEqual(compiled.touchedScopes.wrapperTargets, [
+    "0xe844701934d9c6085b292e428f41b911cc0b3872",
+    "0x30a88bf894d1b806125a23ebf23d715496fd7102",
+  ]);
+  assert.deepEqual(compiled.touchedScopes.internalSubSelectors, ["0x171755b1"]);
+  assert.doesNotThrow(() => validateSelectorTouchedScopes(compiled.touchedScopes));
+
+  // Negative counterexamples: short address prefix, ZeroAddress, invalid sub-selector MUST throw!
+  assert.throws(
+    () =>
+      validateSelectorTouchedScopes({
+        format: "selector-touched/v1",
+        wrapperTargets: ["0xe8447019"],
+      }),
+    /wrapperTarget/,
+  );
+  assert.throws(
+    () =>
+      validateSelectorTouchedScopes({
+        format: "selector-touched/v1",
+        wrapperTargets: ["0x0000000000000000000000000000000000000000"],
+      }),
+    /wrapperTarget/,
+  );
+  assert.throws(
+    () =>
+      validateSelectorTouchedScopes({
+        format: "selector-touched/v1",
+        internalSubSelectors: ["0x1234"],
+      }),
+    /internalSubSelector/,
+  );
+
+  // Production compiled policy loads directly from compiled selector-*.json via single production loader
+  const prodPolicy = await loadProductionFamilyCallFoldingPolicy();
+  assert.equal(prodPolicy.wrapperTargets.has("0x71e790dd841c8a9061487cb3e78c288e75ce0b3d"), true);
+  assert.equal(prodPolicy.wrapperTargets.has("0x99ab7c1c5eab47801f7937075998527a550fba8a"), true);
+  assert.equal(prodPolicy.wrapperTargets.has("0xe844701934d9c6085b292e428f41b911cc0b3872"), true);
+  assert.equal(prodPolicy.wrapperTargets.has("0x30a88bf894d1b806125a23ebf23d715496fd7102"), true);
+  assert.equal(prodPolicy.internalSubSelectorsByFamily.get("0x9908fc8b")?.has("0x7c6c84af"), true);
+  assert.equal(prodPolicy.internalSubSelectorsByFamily.get("0xe24f0884")?.has("0x171755b1"), true);
+});
+
+test("Step 2: Single-sink createOrderflowObserver 4/4 source matrix (zero-payload S0/S1/S2 drops)", () => {
+  const root = mkdtempSync(join(tmpdir(), "mev-fr-obs-"));
+  try {
+    const expectedSources = ["public-mempool", "mev-blocker", "servo", "mev-share"] as const;
+    for (const s of expectedSources) {
+      assert(s in PRODUCTION_ORDERFLOW_SOURCE_REGISTRY, `missing ${s} in registry`);
+    }
+    const frDir = join(root, "flight-recorder");
+    const rec = new VictimFlightRecorder({ directory: frDir, enabled: true });
+    const journalRecorded: Array<{ head: number; source: string; kind: string }> = [];
+    const observer = createOrderflowObserver({
+      orderflowJournal: {
+        recordTxEvent(headBlock, ev) {
+          journalRecorded.push({ head: headBlock, source: ev.source, kind: ev.kind });
+        },
+      },
+      flightRecorder: rec,
+      getCurrentHeadBlock: () => 26_700_000,
+    });
+
+    expectedSources.forEach((src, i) => {
+      observer.onOrderflowObserved({
+        kind: "tx_filtered_drop",
+        source: src,
+        dropReason: "unmatched_address",
+        txHash: "0x" + `${i + 1}a`.repeat(32),
+        seenAtMs: 1_797_950_000_000 + i * 10,
+      });
+      observer.recordPreQueueDrop({
+        source: src,
+        txHash: "0x" + `${i + 1}b`.repeat(32),
+        reason: "no_head",
+        receivedAtMs: 1_797_950_000_005 + i * 10,
+      });
+    });
+    observer.recordPreQueueDrop({
+      source: "public-mempool",
+      txHash: "0x" + "9c".repeat(32),
+      reason: "stale_block",
+      receivedAtMs: 1_797_950_000_100,
+    });
+    observer.recordPreQueueDrop({
+      source: "servo",
+      txHash: "0x" + "9d".repeat(32),
+      reason: "shutting_down",
+      receivedAtMs: 1_797_950_000_110,
+    });
+
+    rec.close({ buildIndex: true });
+    const events = readFlightRecorderDir(frDir);
+    assert.equal(journalRecorded.length, 4);
+    assert.equal(events.length, 10);
+
+    const admitSources = new Set<string>();
+    const noHeadSources = new Set<string>();
+    for (const ev of events) {
+      assert.equal(ev.payloadRaw.length, 0, `${ev.sourceName}/${ev.stallName} must emit ZERO JSON payload`);
+      assert.equal(ev.flags & FLAG_PAYLOAD_JSON, 0);
+      if (ev.stageId === STAGE_ID.S1_ADMIT && ev.stallCode === STALL_CODE.DROP_ADMIT_UNMATCHED_TO) {
+        admitSources.add(ev.sourceName);
+      }
+      if (ev.stageId === STAGE_ID.S0_INGRESS && ev.stallCode === STALL_CODE.DROP_NO_HEAD) {
+        noHeadSources.add(ev.sourceName);
+      }
+    }
+    assert.equal(admitSources.size, 4);
+    assert.equal(noHeadSources.size, 4);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Step 3: Declarative wrapper/subcall folding + no false-folding of distinct callback pools + strict atomic + pruned-Reth blockCache", async () => {
+  const metricPool = "0x96c711603887913f45bc06de445cb1cbdee1bd73";
+  const wrapperAddr = "0xe844701934d9c6085b292e428f41b911cc0b3872";
+  const innerHelper = "0x93bf000000000000000000000000000000000001";
+  const distinctCallbackPool = "0x22cf7c3600000000000000000000000000000001";
+  const botFrom = "0x2000000000000000000000000000000000000001";
+  const botTo = "0x2000000000000000000000000000000000000002";
+  const poolV3 = "0x11b815efb8f581194ae79006d24e0d814b7697f6";
+  const titanMiner = "0x4838b106fce9647bdf1e7877bf73ce8b0bad5f97";
+
+  const policy: FamilyCallFoldingPolicy = buildFamilyCallFoldingPolicy([
+    {
+      definition: {
+        format: "selector-family/v2",
+        selector: "0xe24f0884",
+        signature: "function swap(address,bool,int128,uint128,bytes,bytes) returns (int256,int256)",
+        domain: "swap",
+        touchedScopes: {
+          format: "selector-touched/v1",
+          wrapperTargets: [wrapperAddr],
+          internalSubSelectors: ["0x171755b1"],
+        },
+        programs: [],
+      } as any,
+    },
+  ]);
+
+  const catalogStatus = new Map([
+    [metricPool, { address: metricPool, quarantined: true, selectors: ["0xe24f0884"], protocol: "metric" }],
+    [poolV3, { address: poolV3, quarantined: false, selectors: ["0x128acb08"], protocol: "univ3" }],
+  ]);
+
+  // Verify:
+  //  1) Declared wrapperAddr folds into metricPool as wrapper_of:<metricPool>
+  //  2) Declared internalSubSelector 0x171755b1 on innerHelper folds into metricPool
+  //  3) distinctCallbackPool invoked AFTER callback re-entering botTo MUST NOT fold into poolV3 (stays uncovered!)
+  const classified = classifyWinnerPools({
+    poolAddresses: [wrapperAddr, metricPool, innerHelper, poolV3, distinctCallbackPool],
+    callTrace: {
+      type: "CALL",
+      from: botFrom,
+      to: botTo,
+      input: "0xabcdef01",
+      calls: [
+        {
+          type: "CALL",
+          from: botTo,
+          to: wrapperAddr,
+          input: "0x893ddf87",
+          calls: [
+            {
+              type: "CALL",
+              from: wrapperAddr,
+              to: metricPool,
+              input: "0xe24f0884",
+              calls: [{ type: "CALL", from: metricPool, to: innerHelper, input: "0x171755b1" }],
+            },
+          ],
+        },
+        {
+          type: "CALL",
+          from: botTo,
+          to: poolV3,
+          input: "0x128acb08",
+          calls: [
+            {
+              type: "CALL",
+              from: poolV3,
+              to: botTo, // callback re-enters bot actor!
+              input: "0xfa461e33",
+              calls: [{ type: "CALL", from: botTo, to: distinctCallbackPool, input: "0xdeadbeef" }],
+            },
+          ],
+        },
+      ],
+    },
+    catalogPoolStatus: catalogStatus,
+    foldingPolicy: policy,
+    actors: new Set([botFrom, botTo]),
+  });
+
+  assert.equal(classified.find((c) => c.address === wrapperAddr), undefined, "wrapper must fold");
+  assert.equal(classified.find((c) => c.address === innerHelper), undefined, "declared internalSubSelector must fold");
+  const metricEntry = classified.find((c) => c.address === metricPool);
+  assert.equal(metricEntry?.status, "quarantined");
+  assert.deepEqual(metricEntry?.foldedWrappers, [
+    { address: innerHelper, tag: `wrapper_of:${metricPool}` },
+    { address: wrapperAddr, tag: `wrapper_of:${metricPool}` },
+  ]);
+  assert.equal(
+    classified.find((c) => c.address === distinctCallbackPool)?.status,
+    "uncovered",
+    "distinct pool invoked inside bot callback must NEVER falsely fold",
+  );
+
+  // filterSubsumedNestedConversionEdges folds declared internalSubSelector
+  const filteredEdges = filterSubsumedNestedConversionEdges(
+    [
+      { callPath: "0", source: "live-family-discovery", selectorLiveStatus: "LIVE_ACTIVE", selector: "0xe24f0884" },
+      { callPath: "0,0", source: "unknown", selectorLiveStatus: "UNADAPTED", selector: "0x171755b1" },
+    ],
+    [],
+    new Set([botTo]),
+    policy,
+  );
+  assert.equal(filteredEdges.length, 1);
+
+  // isStrictClosedLoopAtomicFromReceiptAndTrace: 0-log PropAMM closed loop => TRUE; liquidation & directional => FALSE
+  const atomicLogs = [
+    { address: poolV3, topics: [SWAP_TOPIC], data: "0x" },
+    { address: WETH, topics: [TRANSFER_TOPIC, pad32(botTo), pad32(poolV3)], data: amt32(10_000_000_000_000_000_000n) },
+    { address: USDC, topics: [TRANSFER_TOPIC, pad32(poolV3), pad32(botTo)], data: amt32(30_000_000_000n) },
+    { address: USDC, topics: [TRANSFER_TOPIC, pad32(botTo), pad32(metricPool)], data: amt32(30_000_000_000n) },
+    { address: WETH, topics: [TRANSFER_TOPIC, pad32(metricPool), pad32(botTo)], data: amt32(10_050_000_000_000_000_000n) },
+  ];
+  const atomicTrace = {
+    type: "CALL",
+    from: botFrom,
+    to: botTo,
+    input: "0xabcdef01",
+    calls: [
+      { type: "CALL", from: botTo, to: poolV3, input: "0x128acb080000" },
+      { type: "CALL", from: botTo, to: metricPool, input: "0xe24f08840000" },
+      { type: "CALL", from: botTo, to: titanMiner, value: "0x" + (40_000_000_000_000_000n).toString(16) },
+    ],
+  };
+  assert.equal(
+    isStrictClosedLoopAtomicFromReceiptAndTrace({
+      txFrom: botFrom,
+      txTo: botTo,
+      txIndex: 1,
+      status: "0x1",
+      receiptLogs: atomicLogs,
+      callTrace: atomicTrace,
+      blockMiner: titanMiner,
+      priorBlockReceipts: [],
+    }),
+    true,
+  );
+  assert.equal(
+    isStrictClosedLoopAtomicFromReceiptAndTrace({
+      txFrom: botFrom,
+      txTo: botTo,
+      txIndex: 1,
+      status: "0x1",
+      receiptLogs: [...atomicLogs, { address: "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2", topics: [AAVE_LIQ_TOPIC], data: "0x" }],
+      callTrace: atomicTrace,
+      blockMiner: titanMiner,
+      priorBlockReceipts: [],
+    }),
+    false,
+  );
+
+  // Binary competition verdict & AtomicWinRate + LOSS_QUARANTINED_POOL attribution
+  assert.equal(
+    classifyBinaryCompetitionVerdict({
+      weWon: false,
+      victimMinedBlock: 205,
+      ourMinTargetBlock: 205,
+      ourMaxTargetBlock: 205,
+      competitorTxHash: "0x" + "11".repeat(32),
+      competitorIsStrictClosedLoopAtomic: true,
+    }),
+    "COMPETITION_LOST_ATOMIC",
+  );
+  const winRate = computeAtomicWinRate({
+    submitted: 10,
+    WE_WON: 3,
+    NO_BACKRUNNER_OBSERVED: 3,
+    COMPETITION_LOST_NON_ATOMIC: 2,
+    COMPETITION_LOST_ATOMIC: 2,
+  });
+  assert.equal(winRate.denominator, 5);
+  assert.equal(winRate.winRatePct, 60);
+
+  const qLoss = classifyShadowLossDimension(
+    {
+      minTargetBlock: 205,
+      maxTargetBlock: 205,
+      bestBidWei: "1000",
+      bestBidGrossWei: "2000",
+      bestBidGasUsed: "100000",
+    },
+    205,
+    10n,
+    {
+      ethWethGrossWei: "5000",
+      coinbaseInternalBribeWei: "4000",
+      priorityFeeCostWei: "0",
+      gasUsed: "100000",
+      legs: [{ pool: metricPool, selector: "0xe24f0884", tokenIn: USDC, tokenOut: WETH }],
+      cycleClosed: true,
+      strategyKind: "BACKRUN",
+    },
+    { catalogPoolStatus: catalogStatus },
+  );
+  assert.equal(qLoss.dimension, "LOSS_QUARANTINED_POOL");
+  assert.equal(qLoss.competitionVerdict, "COMPETITION_LOST_ATOMIC");
+
+  // Pruned-Reth resolveShadowVictimWinner uses blockCache via candidateBlockNumbers with 0 eth_getTransactionReceipt calls
+  const victimHash = "0x" + "aa".repeat(32);
+  let receiptByHashCalls = 0;
+  const blockCache: BlockRpcCache = new Map();
+  const stage0 = await resolveShadowVictimWinner({
+    rpcUrl: "http://127.0.0.1:8545",
+    victimTxHash: victimHash,
+    shadowEdgeIds: [],
+    botvmAddress: "0x3333333333333333333333333333333333333333",
+    botvmOwner: "0x4444444444444444444444444444444444444444",
+    blockCache,
+    candidateBlockNumbers: [205],
+    disableTxReceiptFallback: true,
+    rpcCall: async (method) => {
+      if (method === "eth_getTransactionReceipt") {
+        receiptByHashCalls++;
+        throw new Error("must not call eth_getTransactionReceipt on pruned Reth");
+      }
+      if (method === "eth_getBlockByNumber") {
+        return {
+          number: "0xcd",
+          parentHash: "0x" + "01".repeat(32),
+          baseFeePerGas: "0x1dcd6500",
+          transactions: [
+            { hash: victimHash, from: "0x1000000000000000000000000000000000000001", to: poolV3 },
+            { hash: "0x" + "bb".repeat(32), from: "0x4444444444444444444444444444444444444444", to: "0x3333333333333333333333333333333333333333" },
+          ],
+        };
+      }
+      if (method === "eth_getBlockReceipts") {
+        return [
+          { transactionHash: victimHash, transactionIndex: "0x0", blockNumber: "0xcd", from: "0x1000000000000000000000000000000000000001", to: poolV3, status: "0x1", logs: [{ address: poolV3, topics: [SWAP_TOPIC], data: "0x" }] },
+          { transactionHash: "0x" + "bb".repeat(32), transactionIndex: "0x1", blockNumber: "0xcd", from: "0x4444444444444444444444444444444444444444", to: "0x3333333333333333333333333333333333333333", status: "0x1", logs: [{ address: poolV3, topics: [SWAP_TOPIC], data: "0x" }] },
+        ];
+      }
+      throw new Error(`unexpected ${method}`);
+    },
+  });
+  assert.equal(receiptByHashCalls, 0);
+  assert.equal(stage0.status, "WE_WON");
+});
+
+test("Step 3: Single-Pipeline Unified Gap Report + 32MiB journal-union pricedAddresses + diffLiveRunGapReports + fixture export", async () => {
+  const root = mkdtempSync(join(tmpdir(), "mev-unified-gap-"));
+  try {
+    const runPrev = join(root, "runs", "live-prev");
+    const runCurr = join(root, "runs", "live-curr");
+    const sharedJournal = join(root, "orderflow-journal");
+    mkdirSync(runPrev, { recursive: true });
+    mkdirSync(runCurr, { recursive: true });
+    mkdirSync(sharedJournal, { recursive: true });
+
+    const titanMiner = "0x4838b106fce9647bdf1e7877bf73ce8b0bad5f97";
+    const ourWallet = "0x7777777777777777777777777777777777777777";
+    const botTo = "0x8888888888888888888888888888888888888888";
+    const poolActive = "0x11b815efb8f581194ae79006d24e0d814b7697f6";
+    const poolPropActive = "0x5555555555555555555555555555555555555555";
+    const poolQuaran = "0x96c711603887913f45bc06de445cb1cbdee1bd73";
+    const poolUncovered = "0x22cf7c3600000000000000000000000000000009";
+
+    const vH = (n: number) => "0x" + `a${n}`.repeat(32);
+    const wH = (n: number) => "0x" + `b${n}`.repeat(32);
+
+    const writeRunArtifacts = (dir: string, isCurr: boolean) => {
+      writeFileSync(join(dir, "permit.json"), JSON.stringify({ status: "stopped", mode: "backrun", wallet: ourWallet, firstTargetBlock: 200, lastTargetBlock: 206 }));
+      writeFileSync(join(dir, "window.json"), JSON.stringify({ activated: true, from: 200, to: 205 }));
+      writeFileSync(
+        join(dir, "sql-live-input.json"),
+        JSON.stringify([
+          { target: poolActive, selector: "0x128acb08", protocol: "univ3" },
+          { target: poolPropActive, selector: "0x9908fc8b", protocol: "propamm" },
+          { target: poolQuaran, selector: "0xe24f0884", protocol: "metric" },
+        ]),
+      );
+      writeFileSync(
+        join(dir, "edge-touch-bindings.ndjson.gz"),
+        gzipSync(
+          Buffer.from(
+            [
+              JSON.stringify({ v: 2, k: `sql:0x128acb08:${poolActive}` }),
+              JSON.stringify({ v: 2, k: `sql:0x9908fc8b:${poolPropActive}` }),
+              JSON.stringify({ v: 2, k: `sql:0xe24f0884:${poolQuaran}`, q: true }),
+            ].join("\n") + "\n",
+          ),
+        ),
+      );
+      // state-stream-frames.jsonl covers blocks 200 & 201 (emulating 32 MiB byte cap after block 201!);
+      // block 202 is covered ONLY by orderflow-journal `state_stream_address_observed` (MUST NOT become stream_not_pushed!).
+      writeFileSync(
+        join(dir, "state-stream-frames.jsonl"),
+        [
+          JSON.stringify({ parentBlock: 199, frame: { targetBlock: 200, pricedAddresses: [poolPropActive] } }),
+          JSON.stringify({ parentBlock: 200, frame: { targetBlock: 201, pricedAddresses: ["0x3333333333333333333333333333333333333333"] } }),
+        ].join("\n") + "\n",
+      );
+      writeFileSync(
+        join(dir, "events.jsonl"),
+        [
+          JSON.stringify({ blockNumber: 199, headerLagMs: isCurr ? 200 : 2800, blockPricingMs: isCurr ? 200 : 2200 }), // blk 200 blind_window in prev, fixed in curr
+          JSON.stringify({ blockNumber: 200, headerLagMs: 200, blockPricingMs: 200 }),
+          JSON.stringify({ blockNumber: 201, headerLagMs: 200, blockPricingMs: 200 }),
+          JSON.stringify({ blockNumber: 202, headerLagMs: 200, blockPricingMs: 200 }),
+          JSON.stringify({ blockNumber: 203, headerLagMs: 200, blockPricingMs: 200 }),
+          JSON.stringify({ blockNumber: 204, headerLagMs: 200, blockPricingMs: 200 }),
+          JSON.stringify({ blockNumber: 205, headerLagMs: 200, blockPricingMs: 200 }),
+        ].join("\n") + "\n",
+      );
+      // Block 205: submitted mev-blocker backrun (lost atomic in prev, WE_WON in curr) + unmined victim -> NO_BACKRUNNER_OBSERVED
+      writeFileSync(
+        join(dir, "backrun-shadow.jsonl"),
+        [
+          JSON.stringify({ targetBlock: 205, victimTxHash: vH(5), coinbaseBidWei: "1000000000000000", grossProfitWeth: "1500000000000000", gasUsed: "200000", channel: "mev-blocker" }),
+          JSON.stringify({ targetBlock: 205, victimTxHash: "0x" + "ff".repeat(32), coinbaseBidWei: "500000000000000", grossProfitWeth: "800000000000000", gasUsed: "150000", channel: "mev-blocker" }),
+        ].join("\n") + "\n",
+      );
+    };
+    writeRunArtifacts(runPrev, false);
+    writeRunArtifacts(runCurr, true);
+
+    // Orderflow journal in shared sibling directory:
+    //  - metadata records (`head_observed`, `block_window_sealed`) filtered cleanly
+    //  - `state_stream_address_observed` pushes `poolPropActive` on block 202 (past 32 MiB frame cap!)
+    //  - `tx_admitted` for vH(5) at headBlock 204 (lands at block 205 -> N+1)
+    const journalBuf = Buffer.concat([
+      encodeOrderflowRecord({
+        kind: "head_observed",
+        headBlock: 201,
+        seenAtMs: 1_797_940_000_000,
+        hash: "0x" + "10".repeat(32),
+        flagsMask: 0x03,
+        flags: { mevBlockerConnected: true, publicMempoolConnected: true, publicMempoolSpan2: false, mevBlockerSpan2: false },
+      }),
+      encodeOrderflowRecord({
+        kind: "block_window_sealed",
+        sealReason: "head_advanced",
+        headBlock: 201,
+        seenAtMs: 1_797_940_012_000,
+        hash: "0x" + "10".repeat(32),
+      }),
+      encodeOrderflowRecord({
+        kind: "state_stream_address_observed",
+        stream: "titan-eu",
+        role: "priced",
+        headBlock: 201,
+        targetBlock: 202,
+        seenAtMs: 1_797_940_020_000,
+        address: poolPropActive,
+      }),
+      encodeOrderflowRecord({
+        kind: "tx_admitted",
+        source: "mev-blocker",
+        dropReason: "none",
+        headBlock: 204,
+        seenAtMs: 1_797_940_048_000,
+        hash: vH(5),
+      }),
+    ]);
+    writeFileSync(join(sharedJournal, "segment-192.bin"), journalBuf);
+
+    // 6 blocks [200..205]:
+    //  - 200: active pools, blind_window in prev -> LOSS_ENTRY_NOT_RECEIVED(blind_window); fixed in curr -> LOSS_NO_POSITIVE_EV
+    //  - 201: poolPropActive NOT pushed on 201 (known state-stream pool from blk 202!) -> LOSS_ENTRY_NOT_RECEIVED(stream_not_pushed)
+    //  - 202: poolPropActive PUSHED via orderflow-journal (even though omitted from state-stream-frames.jsonl!) -> LOSS_NO_POSITIVE_EV (NOT stream_not_pushed!)
+    //  - 203: touches poolQuaran -> LOSS_QUARANTINED_POOL
+    //  - 204: touches poolUncovered -> LOSS_UNCOVERED_POOL
+    //  - 205: submitted mev-blocker victim vH(5) -> COMPETITION_LOST_ATOMIC in prev, WE_WON in curr
+    const makeClosedLoopTx = (blkNum: number, secondPool: string, sender: string, bribeWei: bigint) => ({
+      tx: { hash: wH(blkNum - 200), from: sender, to: botTo, input: "0xabcdef01", value: "0x0" },
+      receipt: {
+        transactionHash: wH(blkNum - 200),
+        transactionIndex: blkNum === 205 ? "0x1" : "0x0",
+        blockNumber: `0x${blkNum.toString(16)}`,
+        from: sender,
+        to: botTo,
+        status: "0x1",
+        gasUsed: "0x40000",
+        effectiveGasPrice: "0x1dcd6500",
+        logs: [
+          { address: poolActive, topics: [SWAP_TOPIC], data: "0x" },
+          { address: WETH, topics: [TRANSFER_TOPIC, pad32(botTo), pad32(poolActive)], data: amt32(10_000_000_000_000_000_000n) },
+          { address: USDC, topics: [TRANSFER_TOPIC, pad32(poolActive), pad32(botTo)], data: amt32(30_000_000_000n) },
+          { address: USDC, topics: [TRANSFER_TOPIC, pad32(botTo), pad32(secondPool)], data: amt32(30_000_000_000n) },
+          { address: WETH, topics: [TRANSFER_TOPIC, pad32(secondPool), pad32(botTo)], data: amt32(10_000_000_000_000_000_000n + bribeWei * 2n) },
+        ],
+      },
+      trace: {
+        txHash: wH(blkNum - 200),
+        result: {
+          type: "CALL",
+          from: sender,
+          to: botTo,
+          input: "0xabcdef01",
+          calls: [
+            { type: "CALL", from: botTo, to: poolActive, input: "0x128acb080000" },
+            { type: "CALL", from: botTo, to: secondPool, input: "0x9908fc8b0000" },
+            { type: "CALL", from: botTo, to: titanMiner, value: `0x${bribeWei.toString(16)}` },
+          ],
+        },
+      },
+    });
+
+    const makeRpc = (ourWin205: boolean): GapReportRpcCall => async (method, params) => {
+      const blkNum = Number(BigInt(String(params[0])));
+      const secondPool =
+        blkNum === 203 ? poolQuaran : blkNum === 204 ? poolUncovered : poolPropActive;
+      const sender =
+        ourWin205 && blkNum === 205 ? ourWallet : `0x20${String(blkNum).padStart(38, "0")}`;
+      const bribe = BigInt(blkNum - 199) * 1_000_000_000_000_000n;
+      const arb = makeClosedLoopTx(blkNum, secondPool, sender, bribe);
+      const victimTx =
+        blkNum === 205
+          ? {
+              tx: { hash: vH(5), from: "0x1000000000000000000000000000000000000005", to: poolActive, input: "0x128acb08", value: "0x0" },
+              receipt: {
+                transactionHash: vH(5),
+                transactionIndex: "0x0",
+                blockNumber: `0x${blkNum.toString(16)}`,
+                from: "0x1000000000000000000000000000000000000005",
+                to: poolActive,
+                status: "0x1",
+                gasUsed: "0x30000",
+                effectiveGasPrice: "0x1dcd6500",
+                logs: [{ address: poolActive, topics: [SWAP_TOPIC], data: "0x" }],
+              },
+              trace: { txHash: vH(5), result: { type: "CALL", to: poolActive, input: "0x128acb08" } },
+            }
+          : null;
+
+      if (method === "eth_getBlockByNumber") {
+        return {
+          number: `0x${blkNum.toString(16)}`,
+          miner: titanMiner,
+          baseFeePerGas: "0x1dcd6500",
+          transactions: victimTx ? [victimTx.tx, arb.tx] : [arb.tx],
+        };
+      }
+      if (method === "eth_getBlockReceipts") {
+        return victimTx ? [victimTx.receipt, arb.receipt] : [arb.receipt];
+      }
+      if (method === "debug_traceBlockByNumber") {
+        return victimTx ? [victimTx.trace, arb.trace] : [arb.trace];
+      }
+      throw new Error(`unexpected RPC ${method}`);
+    };
+
+    const prodPolicy = await loadProductionFamilyCallFoldingPolicy();
+    const prevReport = await buildLiveRunGapReport({
+      spec: runPrev,
+      rpcCall: makeRpc(false),
+      foldingPolicy: prodPolicy,
+    });
+    const currReport = await buildLiveRunGapReport({
+      spec: runCurr,
+      rpcCall: makeRpc(true),
+      foldingPolicy: prodPolicy,
+    });
+
+    assert.equal(prevReport.blocksScanned, 6);
+    assert.equal(prevReport.pricedAddressSource, "legacy-frames-union-journal");
+    assert.equal(prevReport.stateStreamPushedBlocksCovered, 3, "must cover frames blk 200+201 AND journal blk 202");
+    assert.equal(prevReport.orderflowFunnel.metadataRecordsFiltered, 3, "head_observed + block_window_sealed + state_stream_address_observed");
+    assert.equal(prevReport.orderflowFunnel.totalUniqueTxsSeen, 1);
+    assert.equal(prevReport.orderflowFunnel.totalMined, 1);
+
+    // Check mutually-exclusive unified gapVerdicts on prevReport:
+    assert.equal(prevReport.byGapVerdict.LOSS_QUARANTINED_POOL.count, 1, "blk 203 -> LOSS_QUARANTINED_POOL");
+    assert.equal(prevReport.byGapVerdict.LOSS_UNCOVERED_POOL.count, 1, "blk 204 -> LOSS_UNCOVERED_POOL");
+    assert.equal(prevReport.byGapVerdict.LOSS_ENTRY_NOT_RECEIVED.count, 2, "blk 200 blind_window + blk 201 stream_not_pushed");
+    assert.equal(prevReport.byGapVerdict.LOSS_ENTRY_NOT_RECEIVED.subTagCounts?.blind_window, 1);
+    assert.equal(prevReport.byGapVerdict.LOSS_ENTRY_NOT_RECEIVED.subTagCounts?.stream_not_pushed, 1);
+    // CRITICAL #27 & #29 verification:
+    //  - blk 202 (omitted from 32 MiB frames cap, pushed in orderflow-journal) is BACKRUN + ["state-stream"] (NOT private-unseen, NOT stream_not_pushed!)
+    const blk202Opp = prevReport.opportunities.find((o) => o.blockNumber === 202);
+    assert(blk202Opp);
+    assert.equal(blk202Opp.strategyKind, "BACKRUN");
+    assert.deepEqual(blk202Opp.backrunTriggerSources, ["state-stream"]);
+    assert.equal(blk202Opp.streamPushedForPool, true, "journal state_stream_address_observed must prevent false stream_not_pushed");
+    assert.equal(blk202Opp.gapVerdict, "LOSS_NO_POSITIVE_EV");
+    //  - blk 205 (hybrid Bucket B: mev-blocker victim + state-stream PropAMM pool) carries BOTH tags!
+    const blk205Opp = prevReport.opportunities.find((o) => o.blockNumber === 205 && o.txHash === wH(5));
+    assert(blk205Opp);
+    assert.equal(blk205Opp.strategyKind, "BACKRUN");
+    assert.deepEqual(blk205Opp.backrunTriggerSources, ["mev-blocker", "state-stream"]);
+    assert.equal(prevReport.byGapVerdict.COMPETITION_LOST_ATOMIC.count, 1, "blk 205 -> COMPETITION_LOST_ATOMIC");
+    assert.equal(prevReport.byGapVerdict.NO_BACKRUNNER_OBSERVED.count, 1, "unmined victim -> NO_BACKRUNNER_OBSERVED");
+    assert.equal(prevReport.summary.atomicDenominator, 1, "NO_BACKRUNNER_OBSERVED excluded from AtomicWinRate denom");
+    assert.equal(prevReport.summary.atomicWinRatePct, 0);
+
+    // View filter verification (--strategy-kind / --backrun-source)
+    assert.deepEqual(parseStrategyKindFilter("blockscan,BACKRUN"), ["BLOCKSCAN", "BACKRUN"]);
+    assert.deepEqual(parseBackrunSourceFilter("mev-blocker,state-stream"), ["mev-blocker", "state-stream"]);
+    assert.throws(() => parseStrategyKindFilter("BOGUS"));
+    assert.throws(() => parseBackrunSourceFilter("bogus-src"));
+
+    const mevBlockerOnly = await buildLiveRunGapReport({
+      spec: runPrev,
+      rpcCall: makeRpc(false),
+      foldingPolicy: prodPolicy,
+      strategyKinds: ["BACKRUN"],
+      backrunSources: ["mev-blocker"],
+    });
+    assert.equal(mevBlockerOnly.summary.totalOpportunities, 2, "blk 205 + unmined mev-blocker submission");
+    assert.equal(mevBlockerOnly.byBackrunSource["mev-blocker"].count, 2);
+
+    // currReport fixes blk 200 blind_window & wins blk 205
+    assert.equal(currReport.byGapVerdict.WE_WON.count, 1);
+    assert.equal(currReport.summary.atomicWinRatePct, 100);
+    assert.equal(currReport.byGapVerdict.LOSS_ENTRY_NOT_RECEIVED.subTagCounts?.blind_window ?? 0, 0);
+
+    // Diff + formatted output + regression fixture export
+    const diff = diffLiveRunGapReports(currReport, prevReport);
+    assert.equal(diff.summaryDelta.weWonCount.delta, 1);
+    assert.equal(diff.summaryDelta.atomicWinRatePct.delta, 100);
+    assert.equal(diff.byGapVerdictDelta.LOSS_ENTRY_NOT_RECEIVED.deltaCount, -1);
+
+    const formatted = formatLiveRunGapReport(currReport, diff);
+    assert.match(formatted, /\[Slice 1a\] By strategyKind/);
+    assert.match(formatted, /\[Slice 1b\] By backrunTriggerSource/);
+    assert.match(formatted, /\[Slice 2\] By gapVerdict/);
+    assert.match(formatted, /\[Compare Delta\]/);
+
+    const fxPath = exportLiveRunRegressionFixture({
+      outputPath: join(root, "regression-fixture.json"),
+      report: prevReport,
+      txHash: wH(5),
+    });
+    assert.equal(existsSync(fxPath), true);
+    const fx = JSON.parse(readFileSync(fxPath, "utf8"));
+    assert.equal(fx.schema, "live-run-regression-fixture/v2");
+    assert.equal(fx.matches.length, 1);
+
+    // Verify loadCatalogPoolStatusForRun standalone
+    const statusMap = loadCatalogPoolStatusForRun({
+      runInfo: { runDir: runPrev, releaseDir: null, runtimeInputDir: null, runtimeInputEdgeSha256: null },
+    });
+    assert.equal(statusMap.get(poolQuaran)?.quarantined, true);
+    assert.equal(statusMap.get(poolActive)?.quarantined, false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Step 3 (#30): Per-(streamName, targetBlock) deduplicated State-Stream pricedAddresses persisted into VictimFlightRecorder", () => {
+  const root = mkdtempSync(join(tmpdir(), "mev-fr-ss-priced-"));
+  try {
+    const frDir = join(root, "flight-recorder");
+    const rec = new VictimFlightRecorder({
+      enabled: true,
+      directory: frDir,
+    });
+    const tracker = createStateStreamFlightRecorderPricedAddressTracker({
+      streamName: "titan-eu",
+      flightRecorder: rec,
+    });
+    const poolA = "0x1111111111111111111111111111111111111111";
+    const poolB = "0x2222222222222222222222222222222222222222";
+    const poolC = "0x3333333333333333333333333333333333333333";
+
+    // Block 301: 1st snapshot emits [poolA, poolB], 2nd identical snapshot emits [], 3rd adds only [poolC]
+    assert.deepEqual(
+      tracker({ streamName: "titan-eu", seq: 1, targetBlock: 301, pricedAddresses: [poolA, poolB], receivedAtMs: 1_797_960_000_000 }),
+      [poolA, poolB],
+    );
+    assert.deepEqual(
+      tracker({ streamName: "titan-eu", seq: 2, targetBlock: 301, pricedAddresses: [poolA, poolB], receivedAtMs: 1_797_960_000_100 }),
+      [],
+    );
+    assert.deepEqual(
+      tracker({ streamName: "titan-eu", seq: 3, targetBlock: 301, pricedAddresses: [poolA, poolC], receivedAtMs: 1_797_960_000_200 }),
+      [poolC],
+    );
+    // Block 302 advances targetBlock -> poolA emitted fresh for 302
+    assert.deepEqual(
+      tracker({ streamName: "titan-eu", seq: 4, targetBlock: 302, pricedAddresses: [poolA], receivedAtMs: 1_797_960_012_000 }),
+      [poolA],
+    );
+    // Routine S0/S1/S2 dropped frame still emits ZERO JSON payload
+    rec.recordDroppedStage({
+      targetBlock: 302,
+      stageId: STAGE_ID.S2_QUEUE,
+      source: "titan-eu",
+      stallCode: STALL_CODE.DROP_PREEMPTED_IN_QUEUE,
+      terminal: true,
+      elapsedUs: 10,
+      victimKey: "titan-eu:5",
+    });
+
+    rec.close({ buildIndex: true });
+    const rawEvents = readFlightRecorderDir(frDir);
+    assert.equal(rawEvents.length, 4, "3 deduplicated pricedAddress events + 1 zero-payload drop");
+    const pricedEvents = rawEvents.filter((e) => e.stallCode === STALL_CODE.OK);
+    const dropEvents = rawEvents.filter((e) => e.stallCode !== STALL_CODE.OK);
+    assert.equal(pricedEvents.length, 3);
+    assert.equal(dropEvents.length, 1);
+    assert.equal(dropEvents[0]!.payloadRaw.length, 0, "dropped frame remains zero-payload");
+
+    const loaded = readLiveRunFlightRecorder(root);
+    assert.equal(loaded.available, true);
+    assert.deepEqual([...(loaded.stateStreamPricedAddressesByBlock.get(301) ?? [])].sort(), [poolA, poolB, poolC]);
+    assert.deepEqual([...(loaded.stateStreamPricedAddressesByBlock.get(302) ?? [])].sort(), [poolA]);
+    const stalls = summarizeFlightRecorderStalls(loaded.traces);
+    assert.equal(stalls.totalTraces, 1, "metadata pricedAddresses events excluded from stall count");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Boundary Gates Positive & Negative Counterexamples: [live-no-offline-analysis], [orderflow-observer-single-sink], [replay-no-hardcoded-protocol-wrappers]", () => {
+  const testDir = dirname(fileURLToPath(import.meta.url));
+  const searcherDir = join(testDir, "..");
+
+  // 1. [live-no-offline-analysis]
+  const badFilename = executionBoundaryViolations("src/searcher/backrun/victim-replay-engine.ts", "export const x = 1;");
+  assert(badFilename.some((v) => v.includes("[live-no-offline-analysis]")), "must block offline replay filename in backrun/");
+
+  const badImport = executionBoundaryViolations(
+    "src/searcher/runtime/foo.ts",
+    `import { buildLiveRunGapReport } from "../live-run-gap-report.js"; export const f = buildLiveRunGapReport;`,
+  );
+  assert(badImport.some((v) => v.includes("[live-no-offline-analysis]")), "must block offline import in runtime/");
+
+  const badTraceLiteral = executionBoundaryViolations(
+    "src/searcher/backrun/victim-flight-recorder.ts",
+    `export const m = "debug_traceBlockByNumber";`,
+  );
+  assert(badTraceLiteral.some((v) => v.includes("[live-no-offline-analysis]")), "must block debug_traceBlockByNumber in backrun/");
+
+  const badParallelScript = liveNoOfflineAnalysisRepoViolations([{ relFromRepo: "scripts/replay-victim.mjs" }]);
+  assert(badParallelScript.some((v) => v.includes("[live-no-offline-analysis]")), "must block scripts/replay-victim.mjs");
+
+  const allowedLegacyExempt = executionBoundaryViolations(
+    "src/searcher/backrun/state-stream-historical-replay.ts",
+    `export function ok() { LatestWinsStateStreamRunner(); BuilderBundleExecutor(); }`,
+  );
+  assert.equal(
+    allowedLegacyExempt.some((v) => v.includes("[live-no-offline-analysis]")),
+    false,
+    "unique legacy exemption backrun/state-stream-historical-replay.ts must remain allowed",
+  );
+
+  // 2. [orderflow-observer-single-sink]
+  const badInlineObserver = executionBoundaryViolations(
+    "src/searcher/runtime/sample-trigger.ts",
+    `export function start() { return new FooCollector({ onOrderflowObserved: (ev) => console.log(ev) }); }`,
+  );
+  assert(badInlineObserver.some((v) => v.includes("[orderflow-observer-single-sink]")), "must block inline arrow onOrderflowObserved bypass");
+
+  const goodObserver = executionBoundaryViolations(
+    "src/searcher/runtime/sample-trigger.ts",
+    `export function start() { const obs = createOrderflowObserver({ getCurrentHeadBlock: () => 1 }); return new FooCollector({ onOrderflowObserved: obs.onOrderflowObserved }); }`,
+  );
+  assert.equal(goodObserver.some((v) => v.includes("[orderflow-observer-single-sink]")), false);
+
+  // Verify real runtime trigger files pass with 0 violations and >= 5 collector sites bound to createOrderflowObserver
+  let collectorSites = 0;
+  for (const rel of ["runtime/public-mempool-backrun-trigger.ts", "runtime/mev-blocker-backrun-trigger.ts"]) {
+    const src = readFileSync(join(searcherDir, rel), "utf8");
+    const v = executionBoundaryViolations(`src/searcher/${rel}`, src);
+    assert.deepEqual(v, [], `${rel} must have 0 boundary violations`);
+    const matches = src.match(/onOrderflowObserved\s*:/g) ?? [];
+    collectorSites += matches.length;
+  }
+  assert(collectorSites >= 5, `expected >= 5 single-sink collector sites, got ${collectorSites}`);
+
+  // 3. [replay-no-hardcoded-protocol-wrappers]
+  const badPrefixArr = executionBoundaryViolations(
+    "src/searcher/live-run-gap-report.ts",
+    `const KNOWN_POOL_WRAPPER_PREFIXES = ["0xe8447019", "0x30a88bf8"] as const;`,
+  );
+  assert(badPrefixArr.some((v) => v.includes("[replay-no-hardcoded-protocol-wrappers]")), "must block hardcoded wrapper prefix array");
+
+  const badStartsWith = executionBoundaryViolations(
+    "src/searcher/competitor-triage.ts",
+    `export const isWrap = (a: string) => a.startsWith("0xe8447019");`,
+  );
+  assert(badStartsWith.some((v) => v.includes("[replay-no-hardcoded-protocol-wrappers]")), "must block startsWith hex prefix matching");
+
+  const badPropAmmSelector = executionBoundaryViolations(
+    "src/searcher/live-run-gap-report.ts",
+    `export const sel = "0x9908fc8b";`,
+  );
+  assert(badPropAmmSelector.some((v) => v.includes("[replay-no-hardcoded-protocol-wrappers]")), "must block hardcoded PropAMM selector");
+
+  // Verify real replay/triage/gap-report files pass with 0 [replay-no-hardcoded-protocol-wrappers] violations
+  for (const rel of [
+    "competitor-triage.ts",
+    "live-run-gap-report.ts",
+    "live-run-victim-selector.ts",
+    "live-dryrun-replay-cli.ts",
+  ]) {
+    const src = readFileSync(join(searcherDir, rel), "utf8");
+    const v = executionBoundaryViolations(`src/searcher/${rel}`, src);
+    const wrapperV = v.filter((x) => x.includes("[replay-no-hardcoded-protocol-wrappers]"));
+    assert.deepEqual(wrapperV, [], `${rel} must have 0 hardcoded protocol wrapper violations`);
+  }
+
+  // Astra P0 #14 hardening regressions:
+  // (a) method shorthand `{ onOrderflowObserved(ev) {} }` and direct `orderflowJournal.recordTxEvent(...)` blocked
+  const badMethodObserver = executionBoundaryViolations(
+    "src/searcher/runtime/sample-trigger.ts",
+    `export function start() { return new FooCollector({ onOrderflowObserved(ev: any) { console.log(ev); } }); }`,
+  );
+  assert(
+    badMethodObserver.some((v) => v.includes("[orderflow-observer-single-sink]")),
+    "must block method shorthand onOrderflowObserved bypass",
+  );
+  const badDirectRecordTx = executionBoundaryViolations(
+    "src/searcher/runtime/sample-trigger.ts",
+    `export function start(j: any, ev: any) { j.recordTxEvent(100, ev); }`,
+  );
+  assert(
+    badDirectRecordTx.some((v) => v.includes("[orderflow-observer-single-sink]")),
+    "must block direct recordTxEvent call in runtime/*-trigger.ts",
+  );
+  // (b) trace_transaction & trace_replayTransaction blocked in Live
+  const badTraceTx = executionBoundaryViolations(
+    "src/searcher/runtime/sample-trigger.ts",
+    `export const m = "trace_transaction"; export const m2 = "trace_replayTransaction";`,
+  );
+  assert(badTraceTx.some((v) => v.includes("trace_transaction")), "must block trace_transaction in Live");
+  assert(badTraceTx.some((v) => v.includes("trace_replayTransaction")), "must block trace_replayTransaction in Live");
+  // (c) live-run-victim-selector.ts guarded by [replay-no-hardcoded-protocol-wrappers]
+  const badSelectorWrapper = executionBoundaryViolations(
+    "src/searcher/live-run-victim-selector.ts",
+    `const KNOWN_POOL_WRAPPER_PREFIXES = ["0xe8447019"] as const;`,
+  );
+  assert(
+    badSelectorWrapper.some((v) => v.includes("[replay-no-hardcoded-protocol-wrappers]")),
+    "must guard live-run-victim-selector.ts against hardcoded wrappers",
+  );
+});
+
+test("Astra P0 #11 & #13: zero-payload S0/S1/S2 prefix lookup & strict FamilyCallFoldingPolicy", async () => {
+  // #11: Zero-payload admission/pre-queue drop has only 20-byte `victim_key_prefix` (42 chars) in SQLite.
+  // `lookupFlightRecorderTrace(fr, full66CharTxHash)` MUST still resolve it!
+  const root = mkdtempSync(join(tmpdir(), "vfr-prefix-p0-11-"));
+  try {
+    const frDir = join(root, "flight-recorder");
+    const rec = new VictimFlightRecorder({ directory: frDir, releaseCommit: "test" });
+    const fullTxHash = `0x${"ab".repeat(20)}${"cd".repeat(12)}`;
+    const obs = createOrderflowObserver({
+      flightRecorder: rec,
+      getCurrentHeadBlock: () => 26_685_410,
+    });
+    obs.onOrderflowObserved({
+      kind: "tx_filtered_drop",
+      source: "mev-blocker",
+      txHash: fullTxHash,
+      dropReason: "unmatched_address",
+      seenAtMs: 1_766_000_000_000,
+    });
+    rec.flush();
+    rec.close();
+    buildFlightRecorderSqliteIndex(frDir);
+
+    const loaded = readLiveRunFlightRecorder(root);
+    assert.equal(loaded.available, true);
+    const trace = lookupFlightRecorderTrace(loaded, fullTxHash);
+    assert.ok(trace, "zero-payload S1 drop MUST be found via 20-byte victimKeyPrefix index");
+    assert.equal(trace!.source, "mev-blocker");
+    assert.equal(trace!.stallCode, STALL_CODE.DROP_ADMIT_UNMATCHED_TO);
+    assert.equal(trace!.victimKeyPrefix, fullTxHash.slice(0, 42));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  // #13a: Unrelated unadapted outer call must NOT fold an inner conversion edge just because innerSel
+  // appears in another family's `internalSubSelectors`.
+  const policy: FamilyCallFoldingPolicy = Object.freeze({
+    wrapperTargets: new Set<string>(),
+    statelessRouters: new Set<string>(),
+    internalSubSelectorsByFamily: new Map([["0xe24f0884", new Set(["0x171755b1"])]]),
+    allInternalSubSelectors: new Set(["0x171755b1"]),
+    wrapperTargetsByAddress: new Map(),
+  });
+  const unadaptedOuter = {
+    callPath: "0,1",
+    source: "unadapted-router",
+    selectorLiveStatus: "UNADAPTED",
+    selector: "0xdeadbeef",
+  };
+  const innerConversion = {
+    callPath: "0,1,0",
+    source: "live-family-discovery",
+    selectorLiveStatus: "UNADAPTED",
+    selector: "0x171755b1",
+  };
+  const kept = filterSubsumedNestedConversionEdges(
+    [unadaptedOuter, innerConversion],
+    [],
+    new Set(),
+    policy,
+  );
+  assert.equal(
+    kept.length,
+    2,
+    "unrelated unadapted outer call MUST NOT fold inner edge matching another family's internalSubSelectors",
+  );
+  // Conversely, when outer IS the declaring family `0xe24f0884`, inner `0x171755b1` IS folded.
+  const declaringOuter = { ...unadaptedOuter, selector: "0xe24f0884" };
+  const folded = filterSubsumedNestedConversionEdges(
+    [declaringOuter, innerConversion],
+    [],
+    new Set(),
+    policy,
+  );
+  assert.equal(folded.length, 1);
+  assert.equal(folded[0]!.selector, "0xe24f0884");
+
+  // #13b: Production `loadProductionFamilyCallFoldingPolicy()` MUST pass `PRODUCTION_INFRA_ACTION_ADAPTER_IDS`
+  // and succeed with zero silent family drops (assertCompleteProductionFamilyLoad).
+  const prodPolicy = await loadProductionFamilyCallFoldingPolicy();
+  assert.ok(prodPolicy.wrapperTargets.size >= 4);
+  assert.ok(prodPolicy.internalSubSelectorsByFamily.size >= 2);
 });

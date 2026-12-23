@@ -13,7 +13,10 @@ import {
 } from "../../shared/coinbase-bribe.js";
 import { rawExecutionEntryEnabled, type BotVmRuntimeCode } from "../../shared/executor/botvm-executor.js";
 import { EthSimulateV1Simulator, executionSimulationOptions } from "../simulator/eth-simulate-v1.js";
-import { PRODUCTION_EXECUTION_SETTINGS } from "../production-startup-package.mjs";
+import {
+  PRODUCTION_EXECUTION_SETTINGS,
+  PRODUCTION_STARTUP_PIPELINE_SETTINGS,
+} from "../production-startup-package.mjs";
 import { createBlockScanLiveAmountSelectorFactory } from "../simulator/blockscan-sim-amount-selector.js";
 import type { BlockScanLiveStageSettings } from "../blockscan-live-stage-settings.js";
 import type { BlockScanRuntimeLoopDependencies } from "../blockscan-runtime-loop.js";
@@ -58,8 +61,20 @@ export function backrunPolicy(env: NodeJS.ProcessEnv) {
   if (!Number.isSafeInteger(evalBudgetMs) || evalBudgetMs <= 0) throw new Error("invalid backrun evaluation budget");
   const publicMempoolTargetBlockSpan: 1 | 2 =
     (env.SEARCHER_PUBLIC_MEMPOOL_TARGET_BLOCK_SPAN ?? env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN) === "2" ? 2 : 1;
-  const mevBlockerTargetBlockSpan: 1 | 2 =
-    env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN === "1" ? 1 : 2;
+  const rawMevBlockerSpan = (
+    env.SEARCHER_MEV_BLOCKER_TARGET_BLOCK_SPAN ?? env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN
+  )?.trim();
+  if (
+    rawMevBlockerSpan !== undefined &&
+    rawMevBlockerSpan !== "" &&
+    rawMevBlockerSpan !== "1" &&
+    rawMevBlockerSpan !== "2" &&
+    rawMevBlockerSpan !== "3"
+  ) {
+    throw new Error("invalid backrun mev-blocker target block span: SEARCHER_MEV_BLOCKER_TARGET_BLOCK_SPAN");
+  }
+  const mevBlockerTargetBlockSpan: 1 | 2 | 3 =
+    rawMevBlockerSpan === "1" ? 1 : rawMevBlockerSpan === "2" ? 2 : 3;
   const rawServoSpan = env.SEARCHER_SERVO_TARGET_BLOCK_SPAN?.trim();
   if (rawServoSpan !== undefined && rawServoSpan !== "" && rawServoSpan !== "1" && rawServoSpan !== "2") {
     throw new Error("invalid backrun servo target block span: SEARCHER_SERVO_TARGET_BLOCK_SPAN");
@@ -70,10 +85,30 @@ export function backrunPolicy(env: NodeJS.ProcessEnv) {
     throw new Error("invalid backrun mev-share target block span: SEARCHER_MEV_SHARE_TARGET_BLOCK_SPAN");
   }
   const mevShareTargetBlockSpan: 1 | 2 = rawMevShareSpan === "2" ? 2 : 1;
+  const rawMaxCycles = env.SEARCHER_BACKRUN_MAX_CYCLES?.trim();
+  const maxCyclesToEvaluate = rawMaxCycles
+    ? Number(rawMaxCycles)
+    : Number(PRODUCTION_STARTUP_PIPELINE_SETTINGS.SEARCHER_BACKRUN_MAX_CYCLES);
+  if (!Number.isSafeInteger(maxCyclesToEvaluate) || maxCyclesToEvaluate < 1 || maxCyclesToEvaluate > 12) {
+    throw new Error("invalid backrun max cycles: SEARCHER_BACKRUN_MAX_CYCLES");
+  }
+  const rawStateStreamMaxCycles = env.SEARCHER_STATE_STREAM_MAX_CYCLES?.trim();
+  const stateStreamMaxCyclesToEvaluate = rawStateStreamMaxCycles
+    ? Number(rawStateStreamMaxCycles)
+    : Number(PRODUCTION_STARTUP_PIPELINE_SETTINGS.SEARCHER_STATE_STREAM_MAX_CYCLES);
+  if (
+    !Number.isSafeInteger(stateStreamMaxCyclesToEvaluate) ||
+    stateStreamMaxCyclesToEvaluate < 1 ||
+    stateStreamMaxCyclesToEvaluate > 6
+  ) {
+    throw new Error("invalid state-stream max cycles: SEARCHER_STATE_STREAM_MAX_CYCLES");
+  }
   return Object.freeze({
     bribeBps,
     minNetProfitWei: backrunMinimumNet(env),
     evalBudgetMs,
+    maxCyclesToEvaluate,
+    stateStreamMaxCyclesToEvaluate,
     publicMempoolTargetBlockSpan,
     mevBlockerTargetBlockSpan,
     servoTargetBlockSpan,
@@ -82,11 +117,12 @@ export function backrunPolicy(env: NodeJS.ProcessEnv) {
 }
 
 export type BackrunChannelKind = "public-mempool" | "builder" | "mev-blocker" | "servo" | "mev-share" | "state-stream";
+export type BackrunTargetBlockSpan = 1 | 2 | 3;
 
 export interface ResolvedBackrunChannelConfig {
   readonly channel: BackrunChannelKind;
   readonly minNetProfitWei: bigint;
-  readonly targetBlockSpan: 1 | 2;
+  readonly targetBlockSpan: BackrunTargetBlockSpan;
   readonly policySource: "production-env" | "recorded-bundle" | "diagnostic-override";
   readonly diagnosticOverridesApplied: readonly string[];
 }
@@ -102,14 +138,14 @@ export function resolveBackrunChannelConfig(input: {
   readonly replayMode?: ReplayExecutionMode | "diagnostic-override";
   readonly claimEnabled?: boolean;
   readonly recordedMinNetProfitWei?: bigint;
-  readonly recordedTargetBlockSpan?: 1 | 2;
+  readonly recordedTargetBlockSpan?: BackrunTargetBlockSpan;
   readonly diagnosticOverrides?: {
     readonly minNetProfitWei?: bigint;
-    readonly targetBlockSpan?: 1 | 2;
+    readonly targetBlockSpan?: BackrunTargetBlockSpan;
   };
 }): ResolvedBackrunChannelConfig {
   const base = backrunPolicy(input.env);
-  const baseSpan: 1 | 2 =
+  const baseSpan: BackrunTargetBlockSpan =
     input.channel === "state-stream"
       ? 1
       : input.channel === "servo"
@@ -121,7 +157,7 @@ export function resolveBackrunChannelConfig(input: {
           : base.publicMempoolTargetBlockSpan;
 
   let minNetProfitWei = input.recordedMinNetProfitWei ?? base.minNetProfitWei;
-  let targetBlockSpan: 1 | 2 =
+  let targetBlockSpan: BackrunTargetBlockSpan =
     input.channel === "state-stream"
       ? 1
       : (input.recordedTargetBlockSpan ?? baseSpan);
@@ -189,9 +225,12 @@ export function createExecutionCore(input: {
     SEARCHER_BACKRUN_EVAL_BUDGET_MS: env.SEARCHER_BACKRUN_EVAL_BUDGET_MS,
     SEARCHER_BACKRUN_MIN_NET_WEI: env.SEARCHER_BACKRUN_MIN_NET_WEI,
     SEARCHER_PUBLIC_MEMPOOL_TARGET_BLOCK_SPAN: env.SEARCHER_PUBLIC_MEMPOOL_TARGET_BLOCK_SPAN,
+    SEARCHER_MEV_BLOCKER_TARGET_BLOCK_SPAN: env.SEARCHER_MEV_BLOCKER_TARGET_BLOCK_SPAN,
     SEARCHER_BACKRUN_TARGET_BLOCK_SPAN: env.SEARCHER_BACKRUN_TARGET_BLOCK_SPAN,
     SEARCHER_SERVO_TARGET_BLOCK_SPAN: env.SEARCHER_SERVO_TARGET_BLOCK_SPAN,
     SEARCHER_MEV_SHARE_TARGET_BLOCK_SPAN: env.SEARCHER_MEV_SHARE_TARGET_BLOCK_SPAN,
+    SEARCHER_BACKRUN_MAX_CYCLES: env.SEARCHER_BACKRUN_MAX_CYCLES,
+    SEARCHER_STATE_STREAM_MAX_CYCLES: env.SEARCHER_STATE_STREAM_MAX_CYCLES,
   };
   let backrun: ReturnType<typeof backrunPolicy> & { readonly walletFloorWei: typeof walletFloorWei } | undefined;
   return Object.freeze({

@@ -198,6 +198,9 @@ export function configFor(p, run, r, options = {}) {
   const enabledOptionalSources = Array.isArray(options.enabledOptionalSources)
     ? options.enabledOptionalSources
     : [];
+  const disabledOrderflowSources = Array.isArray(options.disabledOrderflowSources)
+    ? options.disabledOrderflowSources
+    : [];
   return buildSealedLiveRunConfig({
     releaseDir: RELEASE,
     runDir: run,
@@ -214,6 +217,7 @@ export function configFor(p, run, r, options = {}) {
     strategy,
     pammOverlayMode,
     enabledOptionalSources,
+    disabledOrderflowSources,
     acceptanceGateMode: a.acceptanceGateMode === 'advisory' ? 'advisory' : 'strict',
   });
 }

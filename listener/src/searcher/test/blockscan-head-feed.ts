@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
+import { createServer as createHttpServer } from "node:http";
+import { createServer as createNetServer } from "node:net";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { AddressInfo } from "node:net";
 import { test, type TestContext } from "node:test";
-import { startBlockScanHeadFeed, type BlockScanHeadFeedOptions, type BlockScanHeadFeedStatus } from "../blockscan-head-feed.js";
+import {
+  startBeaconHeadSseFeed,
+  startBlockScanHeadFeed,
+  type BeaconHeadSseEvent,
+  type BlockScanHeadFeedOptions,
+  type BlockScanHeadFeedStatus,
+} from "../blockscan-head-feed.js";
 
 const HASH = "0x" + "ab".repeat(32);
 const OTHER_HASH = "0x" + "cd".repeat(32);
@@ -289,3 +301,90 @@ for (const phase of ["connecting", "subscribed", "reconnecting"] as const) {
     assert(h.sockets.every(ws => ws.closeCalls === 1));
   });
 }
+
+test("Unix IPC head feed subscribes to newHeads over local socket and emits normalized heads", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mev-ipc-head-"));
+  const sockPath = join(dir, "reth.ipc");
+  const received: Array<[number, string]> = [];
+  const statuses: BlockScanHeadFeedStatus[] = [];
+  const server = createNetServer((conn) => {
+    let buf = "";
+    conn.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      const nl = buf.indexOf("\n");
+      if (nl === -1) return;
+      const req = JSON.parse(buf.slice(0, nl)) as { id: number; method: string; params: string[] };
+      buf = buf.slice(nl + 1);
+      if (req.method === "eth_subscribe" && req.params[0] === "newHeads") {
+        conn.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: "0xipc1" }) + "\n");
+        conn.write(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "eth_subscription",
+            params: { subscription: "0xipc1", result: { number: "0x1973c00", hash: HASH.toUpperCase().replace("0X", "0x") } },
+          }) + "\n",
+        );
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+  const controller = new AbortController();
+  try {
+    const done = new Promise<void>((resolve) => {
+      startBlockScanHeadFeed({
+        url: `ipc://${sockPath}`,
+        signal: controller.signal,
+        onHead(n, h) {
+          received.push([n, h]);
+          resolve();
+        },
+        onStatus(s) { statuses.push(s); },
+      });
+    });
+    await done;
+    assert.deepEqual(received, [[0x1973c00, HASH]]);
+    assert(statuses.includes("subscribed"));
+  } finally {
+    controller.abort();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Beacon SSE head feed parses Nimbus-format /eth/v1/events?topics=head stream and closes cleanly", async () => {
+  const events: BeaconHeadSseEvent[] = [];
+  const statuses: BlockScanHeadFeedStatus[] = [];
+  const server = createHttpServer((req, res) => {
+    assert.equal(req.url, "/eth/v1/events?topics=head");
+    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+    res.write(`event: head\ndata: {"slot":"14900100","block":"${HASH}","state":"${OTHER_HASH}","execution_optimistic":false}\n\n`);
+    res.write(`event: other\ndata: {"slot":"14900101","block":"${OTHER_HASH}"}\n\n`);
+    res.write(`event: head\ndata: {"slot":"14900102","block":"${OTHER_HASH}","execution_optimistic":true}\n\n`);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  const controller = new AbortController();
+  try {
+    const gotTwo = new Promise<void>((resolve) => {
+      startBeaconHeadSseFeed({
+        beaconUrl: `http://127.0.0.1:${port}`,
+        signal: controller.signal,
+        onBeaconHead(ev) {
+          events.push(ev);
+          if (events.length === 2) resolve();
+        },
+        onStatus(s) { statuses.push(s); },
+      });
+    });
+    await gotTwo;
+    assert.deepEqual(events, [
+      { slot: 14900100, blockRoot: HASH, executionOptimistic: false },
+      { slot: 14900102, blockRoot: OTHER_HASH, executionOptimistic: true },
+    ]);
+    assert(statuses.includes("subscribed"));
+  } finally {
+    controller.abort();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

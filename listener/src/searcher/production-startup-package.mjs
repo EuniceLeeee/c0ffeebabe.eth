@@ -36,6 +36,7 @@ if (!ORDERFLOW_CATALOG_URL) {
 }
 
 export const {
+  EMERGENCY_OPT_OUT_ORDERFLOW_SOURCES,
   PRODUCTION_LIVE_STRATEGIES,
   PRODUCTION_LIVE_STRATEGY_MATRIX,
   PRODUCTION_ORDERFLOW_SOURCE_REGISTRY,
@@ -51,6 +52,7 @@ export const {
   redactOrderflowCredentials,
   resolveAllowedRunShadowLogFiles,
   resolveDefaultOptionalOrderflowSources,
+  resolveDisabledOrderflowSources,
   resolveEnabledOrderflowSourcesFromReceivedCredentials,
   resolveSelectedOptionalOrderflowSources,
   resolveStrategyOrderflowSources,
@@ -1086,7 +1088,11 @@ export const PRODUCTION_STARTUP_PIPELINE_SETTINGS = Object.freeze({
   SEARCHER_BLOCKSCAN_STARTUP_CATCHUP_SOURCE: "rpc",
   SEARCHER_STATE_STREAM_R2_LOCAL: "on",
   SEARCHER_STATE_STREAM_R3A_LOCAL: "on",
+  SEARCHER_HOT_ENGINE_MODE: "phase1-bin",
   SEARCHER_STATE_STREAM_OBSERVE_TITAN_STATS: "1",
+  SEARCHER_STATE_STREAM_ALLOW_ETHGAS: "0",
+  SEARCHER_BACKRUN_MAX_CYCLES: "10",
+  SEARCHER_STATE_STREAM_MAX_CYCLES: "5",
   SEARCHER_MULTI_CYCLE_PACKING: "on",
   SEARCHER_PROTOCOL_ACCEPTANCE_ENFORCEMENT: "enforce",
 });
@@ -1137,6 +1143,7 @@ export function buildSealedLiveRunConfig({
   strategy = "blockscan",
   pammOverlayMode = undefined,
   enabledOptionalSources = [],
+  disabledOrderflowSources = [],
   acceptanceGateMode = "strict",
 }) {
   assert(
@@ -1156,6 +1163,7 @@ export function buildSealedLiveRunConfig({
     pammOverlayMode,
     includeOffTrigger: false,
     enabledOptionalSources,
+    disabledOrderflowSources,
   });
   const config = {
     ...sanitizedBase,

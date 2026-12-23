@@ -40,6 +40,7 @@ import {
   parseExplicitOrderflowSources,
   permitModeForLiveStrategy,
   redactOrderflowCredentials,
+  resolveDisabledOrderflowSources,
   resolveEnabledOrderflowSourcesFromReceivedCredentials,
   resolveSelectedOptionalOrderflowSources,
   resolveStrategyPammOverlayMode,
@@ -287,14 +288,19 @@ export function parseArguments(args, { profileMode, defaultProfile, maxBlocks } 
   if (pammOverlay !== undefined) {
     resolveStrategyPammOverlayMode(strategy ?? 'blockscan', pammOverlay);
   }
+  const effectiveStrategy = strategy ?? 'blockscan';
   const enableServo = servoFlag === true;
   const enableMevShare = mevShareFlag === true;
-  const selectedOptionalSources = resolveSelectedOptionalOrderflowSources(strategy ?? 'blockscan', {
+  const selectedOptionalSources = resolveSelectedOptionalOrderflowSources(effectiveStrategy, {
     orderflowSources,
     enableServo,
     enableMevShare,
   });
-  return { mode, blocks, profile, run, resumePrices, freshPrices, profitMode, catchupSource, strategy, pammOverlay, selectedOptionalSources, releasePin };
+  const disabledOrderflowSources = resolveDisabledOrderflowSources(effectiveStrategy, {
+    enableServo: servoFlag,
+    enableMevShare: mevShareFlag,
+  });
+  return { mode, blocks, profile, run, resumePrices, freshPrices, profitMode, catchupSource, strategy, pammOverlay, selectedOptionalSources, disabledOrderflowSources, releasePin };
 }
 
 /** One strategy per process. Backrun reuses the BlockScan runtime with the configured victim trigger(s). */
@@ -382,6 +388,10 @@ export function makeRunConfig(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7) {
     typeof arg7 === 'object' && arg7 !== null && Array.isArray(arg7.enabledOptionalSources)
       ? arg7.enabledOptionalSources
       : [];
+  const disabledOrderflowSources =
+    typeof arg7 === 'object' && arg7 !== null && Array.isArray(arg7.disabledOrderflowSources)
+      ? arg7.disabledOrderflowSources
+      : [];
   assert(STRATEGIES.includes(strategy), 'invalid strategy');
   assert(resumePrices === undefined || ['0', '1'].includes(resumePrices), 'invalid resume-prices');
   assert(['positive-ev', 'positive-gross-profit'].includes(profitMode), 'invalid profit mode');
@@ -393,6 +403,7 @@ export function makeRunConfig(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7) {
     pammOverlayMode: pammOverlay,
     includeOffTrigger: true,
     enabledOptionalSources,
+    disabledOrderflowSources,
   });
   // The frozen base contains only public, reviewed options; no inherited process environment.
   const result = { ...PRODUCTION_STARTUP_PIPELINE_SETTINGS, ...sanitizedBase,
@@ -740,11 +751,23 @@ export function parseRpcFileEndpoints(rpcDoc) {
     assert(normRegion === 'us' || normRegion === 'eu', 'invalid SEARCHER_BUILDER_REGION in rpcFile (expected us or eu)');
     builderRegion = normRegion;
   }
+  const rawHotEngineMode = rpcDoc.SEARCHER_HOT_ENGINE_MODE;
+  let hotEngineMode;
+  if (rawHotEngineMode !== undefined && rawHotEngineMode !== null && rawHotEngineMode !== '') {
+    assert(typeof rawHotEngineMode === 'string', 'invalid SEARCHER_HOT_ENGINE_MODE in rpcFile');
+    const normMode = rawHotEngineMode.trim().toLowerCase();
+    assert(
+      normMode === 'legacy' || normMode === 'phase1-bin',
+      'invalid SEARCHER_HOT_ENGINE_MODE in rpcFile (expected legacy or phase1-bin)',
+    );
+    hotEngineMode = normMode;
+  }
   return Object.freeze({
     endpoint,
     ...(wsEndpoint ? { wsEndpoint } : {}),
     ...(publicMempoolWsEndpoint ? { publicMempoolWsEndpoint } : {}),
     ...(builderRegion ? { builderRegion } : {}),
+    ...(hotEngineMode ? { hotEngineMode } : {}),
   });
 }
 
@@ -753,7 +776,7 @@ async function inspector(profile, releaseOrScoped, resumePrices = '0') {
   const release = isSql ? releaseOrScoped : null;
   const scopedResume = isSql ? null : releaseOrScoped;
   privateRegular(profile.rpcFile);
-  const { endpoint, wsEndpoint, publicMempoolWsEndpoint, builderRegion } = parseRpcFileEndpoints(json(profile.rpcFile));
+  const { endpoint, wsEndpoint, publicMempoolWsEndpoint, builderRegion, hotEngineMode } = parseRpcFileEndpoints(json(profile.rpcFile));
   const ethers = await import(pathToFileURL(join(profile.release, 'runtime/listener/node_modules/ethers/lib.esm/index.js')).href);
   const req = new ethers.FetchRequest(endpoint); req.timeout = 20000;
   const provider = new ethers.JsonRpcProvider(req);
@@ -822,6 +845,7 @@ async function inspector(profile, releaseOrScoped, resumePrices = '0') {
       ...(wsEndpoint ? { wsEndpoint } : {}),
       ...(publicMempoolWsEndpoint ? { publicMempoolWsEndpoint } : {}),
       ...(builderRegion ? { builderRegion } : {}),
+      ...(hotEngineMode ? { hotEngineMode } : {}),
       ...(isSql ? { readiness, journal, startupPin } : {}),
     };
   } catch (error) { provider.destroy(); throw error; }
@@ -849,15 +873,18 @@ export function buildRunConfigForStartAndSupervise({
   strategy = 'blockscan',
   pammOverlay = undefined,
   enabledOptionalSources = [],
+  disabledOrderflowSources = [],
   sqlPolicy = undefined,
 }) {
   const normalizedOptional = Array.isArray(enabledOptionalSources) ? enabledOptionalSources : [];
+  const normalizedDisabled = Array.isArray(disabledOrderflowSources) ? disabledOrderflowSources : [];
   if (isSql) {
     return makeRunConfig(profile, run, release, {
       resumePrices,
       strategy,
       pammOverlay,
       enabledOptionalSources: normalizedOptional,
+      disabledOrderflowSources: normalizedDisabled,
       ...(sqlPolicy === undefined ? {} : { sqlPolicy }),
     });
   }
@@ -869,7 +896,11 @@ export function buildRunConfigForStartAndSupervise({
     profitMode,
     catchupSource,
     strategy,
-    { pammOverlay, enabledOptionalSources: normalizedOptional },
+    {
+      pammOverlay,
+      enabledOptionalSources: normalizedOptional,
+      disabledOrderflowSources: normalizedDisabled,
+    },
   );
 }
 
@@ -893,9 +924,10 @@ async function start(options, profile, release) {
     const received = await receiveKey();
     const key = received.owner;
     assert.equal(new check.ethers.Wallet(key).address.toLowerCase(), profile.wallet.toLowerCase(), 'signer mismatch');
-    const { credentialFileRecord, enabledOptionalSources } =
+    const { credentialFileRecord, enabledOptionalSources, disabledOrderflowSources } =
       resolveEnabledOrderflowSourcesFromReceivedCredentials(strategy, received, {
         requestedOptionalSources: options.selectedOptionalSources ?? [],
+        disabledOrderflowSources: options.disabledOrderflowSources ?? [],
       });
     if (isSql || release.scopedResume) {
       buildRunConfigForStartAndSupervise({
@@ -909,6 +941,7 @@ async function start(options, profile, release) {
         strategy,
         pammOverlay,
         enabledOptionalSources,
+        disabledOrderflowSources,
       });
     }
     // Repeat after network/human input waits; never clean while a previous supervisor is starting/stopping.
@@ -953,6 +986,7 @@ async function start(options, profile, release) {
         catchupSource: options.catchupSource ?? 'rpc', strategy,
         ...(pammOverlay === undefined ? {} : { pammOverlay }),
         ...(enabledOptionalSources.length > 0 ? { enabledOptionalSources } : {}),
+        ...(disabledOrderflowSources.length > 0 ? { disabledOrderflowSources } : {}),
         ...(isSql ? { inputSha256: release.ready24.inputSha256 } : {}),
         credentialName: 'owner', userInitiated: true, requestedAt: new Date().toISOString(),
       });
@@ -969,6 +1003,7 @@ async function start(options, profile, release) {
           strategy,
           pammOverlay,
           enabledOptionalSources,
+          disabledOrderflowSources,
         }),
       );
       const result = spawnSync('/usr/bin/systemd-run', ['--quiet', '--collect', '--unit=' + UNIT,
@@ -1058,6 +1093,9 @@ async function supervise(options, profile, release) {
     const enabledOptionalSources = Array.isArray(request.enabledOptionalSources)
       ? request.enabledOptionalSources
       : [];
+    const disabledOrderflowSources = Array.isArray(request.disabledOrderflowSources)
+      ? request.disabledOrderflowSources
+      : [];
     const config = buildRunConfigForStartAndSupervise({
       isSql,
       profile,
@@ -1069,6 +1107,7 @@ async function supervise(options, profile, release) {
       strategy,
       pammOverlay,
       enabledOptionalSources,
+      disabledOrderflowSources,
     });
     assert.deepEqual(config, json(join(run, 'config.json')));
     assert(config.SEARCHER_CREDIT_LIVE_MARKER_PATH === permitPath || !existsSync(config.SEARCHER_CREDIT_LIVE_MARKER_PATH));
@@ -1121,7 +1160,7 @@ async function supervise(options, profile, release) {
       owner: secret,
       mevBlockerKey,
       credentialEnv,
-    } = resolveSupervisorOrderflowCredentials(strategy, credentialValue, enabledOptionalSources);
+    } = resolveSupervisorOrderflowCredentials(strategy, credentialValue, enabledOptionalSources, disabledOrderflowSources);
     assert.equal(new check.ethers.Wallet(secret).address.toLowerCase(), profile.wallet.toLowerCase());
     if (isSql) verifySqlTables(release, shaFile);
     else assert.equal(shaFile(config.SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH), runReady.readySha256);
@@ -1169,6 +1208,7 @@ async function supervise(options, profile, release) {
       ...(check.wsEndpoint ? { MAINNET_WS_URL: check.wsEndpoint } : {}),
       ...(check.publicMempoolWsEndpoint ? { SEARCHER_PUBLIC_MEMPOOL_WS_URL: check.publicMempoolWsEndpoint } : {}),
       ...(check.builderRegion ? { SEARCHER_BUILDER_REGION: check.builderRegion } : {}),
+      ...(check.hotEngineMode ? { SEARCHER_HOT_ENGINE_MODE: check.hotEngineMode } : {}),
       OWNER_PRIVATE_KEY: secret, ...credentialEnv,
       SEARCHER_RUNTIME_COMMIT: release.head,
       ...(isSql ? {} : {
@@ -1386,6 +1426,7 @@ export async function main(args) {
       strategy,
       pammOverlay: options.pammOverlay,
       enabledOptionalSources: options.selectedOptionalSources ?? [],
+      disabledOrderflowSources: options.disabledOrderflowSources ?? [],
     });
   } else if (release.scopedResume) {
     buildRunConfigForStartAndSupervise({
@@ -1399,6 +1440,7 @@ export async function main(args) {
       strategy,
       pammOverlay: options.pammOverlay,
       enabledOptionalSources: options.selectedOptionalSources ?? [],
+      disabledOrderflowSources: options.disabledOrderflowSources ?? [],
     });
   }
   const cleanup = cleanupOldRunLogs(profile.runs);

@@ -16,6 +16,7 @@ import {
 import { scrubBackrunSecrets, type BackrunBlockHeader } from "../backrun/types.js";
 import {
   classifyEvaluationOutcome,
+  isZeroPayloadStageDrop,
   STAGE_ID,
   STALL_CODE,
   type VictimFlightRecorder,
@@ -1244,24 +1245,18 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
           if (isSlotDrop) {
             this.slotDeadlineDropped++;
           }
-          this.opts.flightRecorder?.recordStateStreamEvent({
-            streamName: "streamName" in currentSnap ? currentSnap.streamName : "public-atomic",
-            seq: currentSnap.seq,
+          const streamName = "streamName" in currentSnap ? currentSnap.streamName : "public-atomic";
+          this.opts.flightRecorder?.recordDroppedStage({
             targetBlock: currentSnap.targetBlock ?? head.number + 1,
             stageId: STAGE_ID.S2_QUEUE,
+            source: streamName,
             stallCode: isSlotDrop
               ? STALL_CODE.DROP_SLOT_DEADLINE_BEFORE_START
               : STALL_CODE.DROP_PRE_EVAL_EXPIRED,
             terminal: true,
             elapsedUs: Math.max(0, Math.round((drainStartMs - currentSnap.receivedAtMs) * 1000)),
-            receivedAtMs: currentSnap.receivedAtMs,
-            payload: {
-              parentBlockHash: head.hash,
-              drainStartMs,
-              effectiveHardDeadlineMs,
-              slotDeadlineMs: deadlines.slotDeadlineMs,
-              quoteDeadlineMs: deadlines.quoteDeadlineMs,
-            },
+            timestampNs: BigInt(Math.max(0, Math.trunc(currentSnap.receivedAtMs))) * 1_000_000n,
+            victimKey: `${streamName}:${currentSnap.seq}`,
           });
           snap = this.pendingSnapshot;
           this.pendingSnapshot = null;
@@ -1273,16 +1268,16 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
           if (preEvalSourceErr === "quote_withdrawn" || preEvalSourceErr === "quote_superseded") {
             this.quoteWithdrawnDropped++;
           }
-          this.opts.flightRecorder?.recordStateStreamEvent({
-            streamName: "streamName" in currentSnap ? currentSnap.streamName : "public-atomic",
-            seq: currentSnap.seq,
+          const streamName = "streamName" in currentSnap ? currentSnap.streamName : "public-atomic";
+          this.opts.flightRecorder?.recordDroppedStage({
             targetBlock: currentSnap.targetBlock ?? head.number + 1,
             stageId: STAGE_ID.S2_QUEUE,
+            source: streamName,
             stallCode: STALL_CODE.DROP_QUOTE_WITHDRAWN,
             terminal: true,
             elapsedUs: Math.max(0, Math.round((drainStartMs - currentSnap.receivedAtMs) * 1000)),
-            receivedAtMs: currentSnap.receivedAtMs,
-            payload: { parentBlockHash: head.hash, reason: preEvalSourceErr },
+            timestampNs: BigInt(Math.max(0, Math.trunc(currentSnap.receivedAtMs))) * 1_000_000n,
+            victimKey: `${streamName}:${currentSnap.seq}`,
           });
           snap = this.pendingSnapshot;
           this.pendingSnapshot = null;
@@ -1457,6 +1452,68 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
  * Defaults to `dryRun = true` unless BOTH `input.dryRun === false` AND `SEARCHER_BUILDER_STATE_STREAM_LIVE=1`
  * AND a valid active/pending `BoundedLiveSession` permit is verified before opening the WS stream.
  */
+/**
+ * Per-(streamName, targetBlock) deduplicated `pricedAddresses` tracker for `VictimFlightRecorder`.
+ * Emits at most 1 compact `S0_INGRESS` (`STALL_CODE.OK`) event per newly observed pool-address
+ * batch in a block (~1-2 tiny events/block/stream, <50 KB per 100 blocks, zero 32 MiB byte cap),
+ * making `VictimFlightRecorder` a 100%-coverage Single Source of Truth for state-stream pool pushes
+ * while preserving zero-payload fast drops for all non-OK S0/S1/S2 frames.
+ */
+export function createStateStreamFlightRecorderPricedAddressTracker(opts: {
+  readonly streamName: string;
+  readonly flightRecorder?: VictimFlightRecorder;
+}): (
+  snap: Pick<
+    BuilderStateStreamSnapshot,
+    "streamName" | "seq" | "targetBlock" | "pricedAddresses" | "receivedAtMs"
+  >,
+) => readonly string[] {
+  const byTargetBlock = new Map<number, Set<string>>();
+  let maxTargetBlockSeen = -1;
+  return (snap) => {
+    const fr = opts.flightRecorder;
+    if (!fr) return [];
+    const targetBlock = snap.targetBlock;
+    if (targetBlock === null || !Number.isSafeInteger(targetBlock) || targetBlock < 1) return [];
+    if (!Array.isArray(snap.pricedAddresses) || snap.pricedAddresses.length === 0) return [];
+    if (targetBlock > maxTargetBlockSeen) {
+      maxTargetBlockSeen = targetBlock;
+      for (const blk of byTargetBlock.keys()) {
+        if (blk < maxTargetBlockSeen - 1) byTargetBlock.delete(blk);
+      }
+    }
+    let seen = byTargetBlock.get(targetBlock);
+    if (!seen) {
+      seen = new Set<string>();
+      byTargetBlock.set(targetBlock, seen);
+    }
+    const delta: string[] = [];
+    for (let i = 0; i < snap.pricedAddresses.length; i++) {
+      const addr = snap.pricedAddresses[i]!.toLowerCase();
+      if (seen.has(addr)) continue;
+      seen.add(addr);
+      delta.push(addr);
+    }
+    if (delta.length === 0) return [];
+    const streamName = (opts.streamName || snap.streamName || "bombora").trim() || "bombora";
+    fr.recordStateStreamEvent({
+      streamName,
+      seq: snap.seq,
+      targetBlock,
+      stageId: STAGE_ID.S0_INGRESS,
+      stallCode: STALL_CODE.OK,
+      terminal: true,
+      elapsedUs: 0,
+      receivedAtMs: snap.receivedAtMs,
+      payload: {
+        event: "state_stream_priced_addresses",
+        pricedAddresses: delta,
+      },
+    });
+    return delta;
+  };
+}
+
 export async function startBuilderStateStreamTrigger(input: {
   readonly runtime: LiveBlockScanRuntime;
   readonly ensureBackrunRuntime?: ProductionRuntime["ensureBackrunRuntime"];
@@ -1857,71 +1914,85 @@ export async function startBuilderStateStreamTrigger(input: {
             hasR2Timing: t.round2 !== undefined,
             hasR3aTiming: t.round3a !== undefined,
           });
-          const head = times.evalHead ?? activeRuntime.currentHead();
-          const anchorHeadNum = report.winningWave?.originHeadNumber ?? head?.number ?? report.targetBlock - 1;
-          const anchorHeadHash = report.winningWave?.parentBlockHash ?? head?.hash ?? null;
-          input.flightRecorder.recordStateStreamEvent({
-            traceId: times.traceId ?? getOrCreateStreamTraceId(snap.streamName, snap.seq),
-            streamName: snap.streamName,
-            seq: snap.seq,
-            targetBlock: report.targetBlock,
-            stageId,
-            stallCode,
-            terminal: report.outcome !== "profitable_opportunity",
-            elapsedUs: Math.round(t.total * 1000),
-            receivedAtMs: times.receivedAtMs,
-            payload: {
-              outcome: report.outcome,
-              venues: snap.activeVenueCount,
-              slots: snap.slotCount,
-              probedEdgesCount: report.probedEdgesCount ?? 0,
-              overlayCandidatesCount: report.overlayCandidatesCount ?? 0,
-              timingsMs: {
-                queue: Math.max(0, times.evalStartedAtMs - times.queuedAtMs),
-                total: Number(t.total.toFixed(3)),
-                ...(t.round2 !== undefined ? { r2: Number(t.round2.toFixed(3)) } : {}),
-                ...(t.round2LocalExecMs !== undefined ? { r2LocMs: Number(t.round2LocalExecMs.toFixed(3)) } : {}),
-                ...(t.round2RpcCriticalPathMs !== undefined ? { r2RpcCrit: Number(t.round2RpcCriticalPathMs.toFixed(3)) } : {}),
-                ...(t.enumerate !== undefined ? { enum: Number(t.enumerate.toFixed(3)) } : {}),
-                ...(t.round3a !== undefined ? { r3a: Number(t.round3a.toFixed(3)) } : {}),
-                ...(t.round3aRpcCriticalPathMs !== undefined ? { r3aRpcCrit: Number(t.round3aRpcCriticalPathMs.toFixed(3)) } : {}),
-                ...(t.round3aFallbackCount !== undefined ? { r3aFb: t.round3aFallbackCount } : {}),
-                ...(t.round3b !== undefined ? { r3b: Number(t.round3b.toFixed(3)) } : {}),
-              },
-              diagnostics: d
-                ? {
-                    cyclesTested: d.cyclesTested,
-                    trialsSimulated: d.trialsSimulated,
-                    bestGrossWeth: d.bestGrossWeth.toString(),
-                    bestGasUsed: d.bestGasUsed.toString(),
-                  }
-                : null,
-              winningWave: report.winningWave
-                ? {
-                    wave: report.winningWave.wave,
-                    replacementUuid: report.winningWave.replacementUuid,
-                    grossProfitWei: report.winningWave.expectedGrossProfitWeth.toString(),
-                    coinbaseBidWei: report.winningWave.coinbaseBidWei.toString(),
-                    expectedNetProfitWei: report.winningWave.expectedNetProfitWei.toString(),
-                    gasUsed: report.winningWave.gasUsed.toString(),
-                    edgeIds: report.winningWave.edgeIds,
-                  }
-                : null,
-              anchors: {
-                parentBlockNumber: anchorHeadNum,
-                parentBlockHash: anchorHeadHash,
-                overlayEpochId: times.evalOverlayEpoch ?? head?.number ?? null,
-                stateStreamRef: {
-                  streamName: snap.streamName,
-                  seq: snap.seq,
-                  connectionEpoch: snap.connectionEpoch,
-                  targetSlot: snap.targetSlot,
-                  activeVenues: snap.activeVenueCount,
-                  slotCount: snap.slotCount,
+          if (isZeroPayloadStageDrop(stageId, stallCode)) {
+            input.flightRecorder.recordDroppedStage({
+              traceId: times.traceId ?? getOrCreateStreamTraceId(snap.streamName, snap.seq),
+              targetBlock: report.targetBlock,
+              stageId,
+              source: snap.streamName,
+              stallCode,
+              terminal: true,
+              elapsedUs: Math.round(t.total * 1000),
+              timestampNs: BigInt(Math.max(0, Math.trunc(times.receivedAtMs))) * 1_000_000n,
+              victimKey: `${snap.streamName}:${snap.seq}`,
+            });
+          } else {
+            const head = times.evalHead ?? activeRuntime.currentHead();
+            const anchorHeadNum = report.winningWave?.originHeadNumber ?? head?.number ?? report.targetBlock - 1;
+            const anchorHeadHash = report.winningWave?.parentBlockHash ?? head?.hash ?? null;
+            input.flightRecorder.recordStateStreamEvent({
+              traceId: times.traceId ?? getOrCreateStreamTraceId(snap.streamName, snap.seq),
+              streamName: snap.streamName,
+              seq: snap.seq,
+              targetBlock: report.targetBlock,
+              stageId,
+              stallCode,
+              terminal: report.outcome !== "profitable_opportunity",
+              elapsedUs: Math.round(t.total * 1000),
+              receivedAtMs: times.receivedAtMs,
+              payload: {
+                outcome: report.outcome,
+                venues: snap.activeVenueCount,
+                slots: snap.slotCount,
+                probedEdgesCount: report.probedEdgesCount ?? 0,
+                overlayCandidatesCount: report.overlayCandidatesCount ?? 0,
+                timingsMs: {
+                  queue: Math.max(0, times.evalStartedAtMs - times.queuedAtMs),
+                  total: Number(t.total.toFixed(3)),
+                  ...(t.round2 !== undefined ? { r2: Number(t.round2.toFixed(3)) } : {}),
+                  ...(t.round2LocalExecMs !== undefined ? { r2LocMs: Number(t.round2LocalExecMs.toFixed(3)) } : {}),
+                  ...(t.round2RpcCriticalPathMs !== undefined ? { r2RpcCrit: Number(t.round2RpcCriticalPathMs.toFixed(3)) } : {}),
+                  ...(t.enumerate !== undefined ? { enum: Number(t.enumerate.toFixed(3)) } : {}),
+                  ...(t.round3a !== undefined ? { r3a: Number(t.round3a.toFixed(3)) } : {}),
+                  ...(t.round3aRpcCriticalPathMs !== undefined ? { r3aRpcCrit: Number(t.round3aRpcCriticalPathMs.toFixed(3)) } : {}),
+                  ...(t.round3aFallbackCount !== undefined ? { r3aFb: t.round3aFallbackCount } : {}),
+                  ...(t.round3b !== undefined ? { r3b: Number(t.round3b.toFixed(3)) } : {}),
+                },
+                diagnostics: d
+                  ? {
+                      cyclesTested: d.cyclesTested,
+                      trialsSimulated: d.trialsSimulated,
+                      bestGrossWeth: d.bestGrossWeth.toString(),
+                      bestGasUsed: d.bestGasUsed.toString(),
+                    }
+                  : null,
+                winningWave: report.winningWave
+                  ? {
+                      wave: report.winningWave.wave,
+                      replacementUuid: report.winningWave.replacementUuid,
+                      grossProfitWei: report.winningWave.expectedGrossProfitWeth.toString(),
+                      coinbaseBidWei: report.winningWave.coinbaseBidWei.toString(),
+                      expectedNetProfitWei: report.winningWave.expectedNetProfitWei.toString(),
+                      gasUsed: report.winningWave.gasUsed.toString(),
+                      edgeIds: report.winningWave.edgeIds,
+                    }
+                  : null,
+                anchors: {
+                  parentBlockNumber: anchorHeadNum,
+                  parentBlockHash: anchorHeadHash,
+                  overlayEpochId: times.evalOverlayEpoch ?? head?.number ?? null,
+                  stateStreamRef: {
+                    streamName: snap.streamName,
+                    seq: snap.seq,
+                    connectionEpoch: snap.connectionEpoch,
+                    targetSlot: snap.targetSlot,
+                    activeVenues: snap.activeVenueCount,
+                    slotCount: snap.slotCount,
+                  },
                 },
               },
-            },
-          });
+            });
+          }
         }
         if (report.winningWave || (report.overlayCandidatesCount ?? 0) > 0) {
           log(
@@ -1982,8 +2053,15 @@ export async function startBuilderStateStreamTrigger(input: {
       }
     };
 
+    const recordSnapshotPricedAddressesToFlightRecorder =
+      createStateStreamFlightRecorderPricedAddressTracker({
+        streamName: streamCfg.streamName,
+        flightRecorder: input.flightRecorder,
+      });
+
     const unsubscribeStream = streamSource.onSnapshot((snap) => {
       recordSnapshotAddressesToJournal(snap);
+      recordSnapshotPricedAddressesToFlightRecorder(snap);
       frameRecorder?.recordSnapshot({
         streamName: streamCfg.streamName,
         snap,

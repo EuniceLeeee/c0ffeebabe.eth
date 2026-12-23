@@ -27,7 +27,7 @@ export const PRODUCTION_LIVE_STRATEGY_MATRIX = Object.freeze({
   }),
   backrun: Object.freeze({
     permitMode: "backrun",
-    backrunTrigger: "mev-blocker,public-mempool,builder-state-stream",
+    backrunTrigger: "mev-blocker,public-mempool,builder-state-stream,servo,mev-share",
     requiresMevBlockerKey: true,
     independentStateStream: true,
     allowsPublicPammOverlay: true,
@@ -42,7 +42,7 @@ export const PRODUCTION_LIVE_STRATEGY_MATRIX = Object.freeze({
   }),
   "backrun-all": Object.freeze({
     permitMode: "backrun",
-    backrunTrigger: "mev-blocker,public-mempool",
+    backrunTrigger: "mev-blocker,public-mempool,servo,mev-share",
     requiresMevBlockerKey: true,
     independentStateStream: false,
     allowsPublicPammOverlay: false,
@@ -56,7 +56,7 @@ export const PRODUCTION_LIVE_STRATEGY_MATRIX = Object.freeze({
   }),
   "backrun-pamm": Object.freeze({
     permitMode: "backrun",
-    backrunTrigger: "mev-blocker,public-mempool,builder-state-stream",
+    backrunTrigger: "mev-blocker,public-mempool,builder-state-stream,servo,mev-share",
     requiresMevBlockerKey: true,
     independentStateStream: true,
     allowsPublicPammOverlay: true,
@@ -173,8 +173,8 @@ export const PRODUCTION_ORDERFLOW_SOURCE_REGISTRY = Object.freeze({
     shadowLogFile: "backrun-servo-shadow.jsonl",
     victimReplayChannel: "servo",
     companionShadowLogs: Object.freeze([]),
-    requiredForStrategies: Object.freeze([]),
-    optionalForStrategies: Object.freeze(["backrun", "backrun-all", "backrun-pamm"]),
+    requiredForStrategies: Object.freeze(["backrun", "backrun-all", "backrun-pamm"]),
+    optionalForStrategies: Object.freeze([]),
   }),
   "mev-share": Object.freeze({
     id: "mev-share",
@@ -190,10 +190,13 @@ export const PRODUCTION_ORDERFLOW_SOURCE_REGISTRY = Object.freeze({
     shadowLogFile: "backrun-mev-share-shadow.jsonl",
     victimReplayChannel: "mev-share",
     companionShadowLogs: Object.freeze([]),
-    requiredForStrategies: Object.freeze([]),
-    optionalForStrategies: Object.freeze(["backrun", "backrun-all", "backrun-pamm"]),
+    requiredForStrategies: Object.freeze(["backrun", "backrun-all", "backrun-pamm"]),
+    optionalForStrategies: Object.freeze([]),
   }),
 });
+
+/** Required backrun sources that may be explicitly opted out in emergencies (`--no-servo` / `--no-mev-share`). */
+export const EMERGENCY_OPT_OUT_ORDERFLOW_SOURCES = Object.freeze(["servo", "mev-share"]);
 
 let scopedOrderflowSourceExtensions = Object.freeze([]);
 
@@ -367,10 +370,49 @@ export function resolveSelectedOptionalOrderflowSources(
 }
 
 /**
+ * Resolves explicit emergency opt-outs (`--no-servo` / `--no-mev-share`) for required backrun
+ * orderflow sources. By default (`[]`), ALL 5 backrun sources (`mev-blocker`, `public-mempool`,
+ * `builder-state-stream`, `servo`, `mev-share`) are REQUIRED with zero silent drops.
+ */
+export function resolveDisabledOrderflowSources(
+  strategy = "blockscan",
+  { enableServo = undefined, enableMevShare = undefined, disabledSources = undefined } = {},
+) {
+  assert(PRODUCTION_LIVE_STRATEGIES.includes(strategy), `invalid strategy: ${strategy}`);
+  const registry = getEffectiveOrderflowSourceRegistry();
+  const requested = new Set();
+  if (Array.isArray(disabledSources)) {
+    for (const raw of disabledSources) {
+      const id = String(raw ?? "").trim().toLowerCase();
+      assert(/^[a-z0-9-]+$/.test(id), `invalid disabled orderflow source id: ${String(raw)}`);
+      requested.add(id);
+    }
+  }
+  if (enableServo === false) requested.add("servo");
+  if (enableMevShare === false) requested.add("mev-share");
+  const out = [];
+  for (const id of [...requested].sort()) {
+    assert(
+      EMERGENCY_OPT_OUT_ORDERFLOW_SOURCES.includes(id),
+      `orderflow source ${id} cannot be opted out`,
+    );
+    const spec = registry[id];
+    const supported =
+      spec &&
+      (spec.requiredForStrategies.includes(strategy) || spec.optionalForStrategies.includes(strategy));
+    assert(supported, `orderflow source ${id} is not supported for strategy=${strategy}`);
+    out.push(id);
+  }
+  return Object.freeze(out);
+}
+
+/**
  * Single authoritative strategy-default optional source resolver shared by Mac `cloud-live.mjs`
  * and smoke `verify-manual-live-release.mjs` so both consume the exact same enabled source set
  * while preserving explicit user opt-outs (`enableServo: false`, `enableMevShare: false`, or
  * explicit `--orderflow-sources`).
+ * Note: `servo` and `mev-share` are now REQUIRED for `backrun` / `backrun-all` / `backrun-pamm`
+ * (see `resolveDisabledOrderflowSources` for explicit emergency opt-out).
  */
 export function resolveDefaultOptionalOrderflowSources(
   strategy = "blockscan",
@@ -382,12 +424,17 @@ export function resolveDefaultOptionalOrderflowSources(
   } = {},
 ) {
   assert(PRODUCTION_LIVE_STRATEGIES.includes(strategy), `invalid strategy: ${strategy}`);
+  const registry = getEffectiveOrderflowSourceRegistry();
+  const servoIsOptional = registry.servo?.optionalForStrategies.includes(strategy) ?? false;
+  const mevShareIsOptional = registry["mev-share"]?.optionalForStrategies.includes(strategy) ?? false;
   const applyServoDefault =
     useStrategyDefaults &&
+    servoIsOptional &&
     strategy === "backrun" &&
     orderflowSources === undefined;
   const applyMevShareDefault =
     useStrategyDefaults &&
+    mevShareIsOptional &&
     ["backrun", "backrun-all", "backrun-pamm"].includes(strategy) &&
     orderflowSources === undefined;
   const effServo = enableServo !== undefined ? Boolean(enableServo) : applyServoDefault;
@@ -433,22 +480,28 @@ export function normalizeMevBlockerKey(value) {
 export function buildClientCredentialPayload(
   strategy = "blockscan",
   secrets = {},
-  { confirmation = "human-start", selectedOptionalSources = [] } = {},
+  { confirmation = "human-start", selectedOptionalSources = [], disabledOrderflowSources = [] } = {},
 ) {
   assert(PRODUCTION_LIVE_STRATEGIES.includes(strategy), `invalid strategy: ${strategy}`);
   const validatedOptional = resolveSelectedOptionalOrderflowSources(strategy, {
     orderflowSources: selectedOptionalSources,
   });
+  const validatedDisabled = resolveDisabledOrderflowSources(strategy, {
+    disabledSources: disabledOrderflowSources,
+  });
   const selectedOptionalSet = new Set(validatedOptional);
+  const disabledSet = new Set(validatedDisabled);
   const registry = getEffectiveOrderflowSourceRegistry();
   const payload = {
     OWNER_PRIVATE_KEY: normalizeOwnerPrivateKey(secrets?.OWNER_PRIVATE_KEY),
   };
   for (const spec of Object.values(registry)) {
     if (!spec.credentialEnvKey) continue;
-    const isRequired = spec.requiredForStrategies.includes(strategy);
+    const isRequired = spec.requiredForStrategies.includes(strategy) && !disabledSet.has(spec.id);
     const isSelectedOptional =
-      spec.optionalForStrategies.includes(strategy) && selectedOptionalSet.has(spec.id);
+      spec.optionalForStrategies.includes(strategy) &&
+      selectedOptionalSet.has(spec.id) &&
+      !disabledSet.has(spec.id);
     if (isRequired || isSelectedOptional) {
       payload[spec.credentialEnvKey] = normalizeOrderflowCredentialValue(
         spec,
@@ -500,13 +553,17 @@ export function validateReceivedLiveCredentials(value) {
 export function resolveEnabledOrderflowSourcesFromReceivedCredentials(
   strategy = "blockscan",
   received = {},
-  { requestedOptionalSources = [] } = {},
+  { requestedOptionalSources = [], disabledOrderflowSources = [] } = {},
 ) {
   assert(PRODUCTION_LIVE_STRATEGIES.includes(strategy), `invalid strategy: ${strategy}`);
   const validatedOptional = resolveSelectedOptionalOrderflowSources(strategy, {
     orderflowSources: requestedOptionalSources,
   });
+  const validatedDisabled = resolveDisabledOrderflowSources(strategy, {
+    disabledSources: disabledOrderflowSources,
+  });
   const requestedSet = new Set(validatedOptional);
+  const disabledSet = new Set(validatedDisabled);
   const registry = getEffectiveOrderflowSourceRegistry();
   const credentialFileRecord = { OWNER_PRIVATE_KEY: received.owner };
   const enabledOptionalSources = [];
@@ -515,10 +572,10 @@ export function resolveEnabledOrderflowSourcesFromReceivedCredentials(
     const prop = spec.receivedProp ?? spec.id;
     const val = received?.[prop];
     const hasVal = typeof val === "string" && val.length > 0;
-    if (spec.requiredForStrategies.includes(strategy)) {
+    if (spec.requiredForStrategies.includes(strategy) && !disabledSet.has(spec.id)) {
       assert(hasVal, `backrun strategy requires ${spec.credentialEnvKey}`);
       credentialFileRecord[spec.credentialEnvKey] = val;
-    } else if (requestedSet.has(spec.id)) {
+    } else if (requestedSet.has(spec.id) && !disabledSet.has(spec.id)) {
       assert(hasVal, `enabled orderflow source ${spec.id} requires ${spec.credentialEnvKey}`);
       credentialFileRecord[spec.credentialEnvKey] = val;
       enabledOptionalSources.push(spec.id);
@@ -530,7 +587,7 @@ export function resolveEnabledOrderflowSourcesFromReceivedCredentials(
   }
   for (const id of validatedOptional) {
     const spec = registry[id];
-    if (spec && !spec.credentialEnvKey && !enabledOptionalSources.includes(id)) {
+    if (spec && !spec.credentialEnvKey && !disabledSet.has(id) && !enabledOptionalSources.includes(id)) {
       enabledOptionalSources.push(id);
     }
   }
@@ -538,6 +595,7 @@ export function resolveEnabledOrderflowSourcesFromReceivedCredentials(
   return Object.freeze({
     credentialFileRecord: Object.freeze(credentialFileRecord),
     enabledOptionalSources: Object.freeze(enabledOptionalSources),
+    disabledOrderflowSources: validatedDisabled,
   });
 }
 
@@ -545,18 +603,25 @@ export function resolveSupervisorOrderflowCredentials(
   strategy = "blockscan",
   credentialValue = {},
   enabledOptionalSources = [],
+  disabledOrderflowSources = [],
 ) {
   assert(PRODUCTION_LIVE_STRATEGIES.includes(strategy), `invalid strategy: ${strategy}`);
   const owner = credentialValue?.OWNER_PRIVATE_KEY;
   assert(typeof owner === "string" && /^0x[0-9a-f]{64}$/i.test(owner), "invalid key format");
   const registry = getEffectiveOrderflowSourceRegistry();
   const optionalSet = new Set(Array.isArray(enabledOptionalSources) ? enabledOptionalSources : []);
+  const disabledSet = new Set(
+    resolveDisabledOrderflowSources(strategy, { disabledSources: disabledOrderflowSources }),
+  );
   const credentialEnv = {};
   let mevBlockerKey;
   for (const spec of Object.values(registry)) {
     if (!spec.credentialEnvKey) continue;
-    const isRequired = spec.requiredForStrategies.includes(strategy);
-    const isOptionalEnabled = spec.optionalForStrategies.includes(strategy) && optionalSet.has(spec.id);
+    const isRequired = spec.requiredForStrategies.includes(strategy) && !disabledSet.has(spec.id);
+    const isOptionalEnabled =
+      spec.optionalForStrategies.includes(strategy) &&
+      optionalSet.has(spec.id) &&
+      !disabledSet.has(spec.id);
     if (!isRequired && !isOptionalEnabled) continue;
     const val = credentialValue?.[spec.credentialEnvKey];
     assert(
@@ -623,7 +688,7 @@ export function redactOrderflowCredentials(
 
 export function resolveStrategyOrderflowSources(
   strategy = "blockscan",
-  { enabledOptionalSources = [] } = {},
+  { enabledOptionalSources = [], disabledOrderflowSources = [] } = {},
 ) {
   const entry = PRODUCTION_LIVE_STRATEGY_MATRIX[strategy];
   assert(entry !== undefined, `invalid strategy: ${strategy}`);
@@ -632,9 +697,19 @@ export function resolveStrategyOrderflowSources(
       !Array.isArray(enabledOptionalSources) || enabledOptionalSources.length === 0,
       `optional orderflow sources are not supported for strategy=${strategy}`,
     );
+    assert(
+      !Array.isArray(disabledOrderflowSources) || disabledOrderflowSources.length === 0,
+      `disabled orderflow sources are not supported for strategy=${strategy}`,
+    );
     return Object.freeze([]);
   }
-  const triggers = entry.backrunTrigger.split(",").filter(Boolean);
+  const validatedDisabled = resolveDisabledOrderflowSources(strategy, {
+    disabledSources: disabledOrderflowSources,
+  });
+  const disabledSet = new Set(validatedDisabled);
+  const triggers = entry.backrunTrigger
+    .split(",")
+    .filter((tok) => Boolean(tok) && !disabledSet.has(tok));
   const validatedOptional = resolveSelectedOptionalOrderflowSources(strategy, {
     orderflowSources: enabledOptionalSources,
   });
@@ -642,6 +717,7 @@ export function resolveStrategyOrderflowSources(
   const registry = getEffectiveOrderflowSourceRegistry();
   for (const spec of Object.values(registry)) {
     if (
+      !disabledSet.has(spec.id) &&
       (optionalSet.has(spec.id) || optionalSet.has(spec.triggerToken)) &&
       spec.optionalForStrategies.includes(strategy) &&
       !triggers.includes(spec.triggerToken)
@@ -720,16 +796,24 @@ export function stripInheritedBackrunLiveAuthEnv(record) {
 export function buildStrategyLiveBackrunEnv(
   strategy,
   runDir,
-  { pammOverlayMode = undefined, includeOffTrigger = false, enabledOptionalSources = [] } = {},
+  {
+    pammOverlayMode = undefined,
+    includeOffTrigger = false,
+    enabledOptionalSources = [],
+    disabledOrderflowSources = [],
+  } = {},
 ) {
   const entry = PRODUCTION_LIVE_STRATEGY_MATRIX[strategy];
   assert(entry !== undefined, `invalid strategy: ${strategy}`);
   const effectivePammOverlay = resolveStrategyPammOverlayMode(strategy, pammOverlayMode);
   if (strategy === "blockscan") {
-    resolveStrategyOrderflowSources(strategy, { enabledOptionalSources });
+    resolveStrategyOrderflowSources(strategy, { enabledOptionalSources, disabledOrderflowSources });
     return includeOffTrigger ? { SEARCHER_BACKRUN_TRIGGER: "off" } : {};
   }
-  const triggers = resolveStrategyOrderflowSources(strategy, { enabledOptionalSources });
+  const triggers = resolveStrategyOrderflowSources(strategy, {
+    enabledOptionalSources,
+    disabledOrderflowSources,
+  });
   const triggerSet = new Set(triggers);
   const registry = getEffectiveOrderflowSourceRegistry();
   const out = {

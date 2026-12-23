@@ -410,21 +410,15 @@ export async function resolveSqlOracleTouchDependencies(input: {
     if (probe.kind === "oracle-getters") {
       const frontier = new Set<string>();
       const seenTargets = new Set<string>();
-      for (const rc of probe.rootCalls) {
-        const target = resolveCallTarget(rc.to, vars, vars.pool);
-        if (!target) continue;
-        const addr = decodeReturnAddress(await safeCall(target, encodeCallSpec(rc, vars)));
-        if (addr && !stateless.has(addr)) {
-          add({ poolAddress: addr });
-          frontier.add(addr);
-          seenTargets.add(addr);
-        }
-      }
-      if (probe.childCalls?.length) {
-        let current = [...frontier];
+      const expandedParents = new Set<string>();
+      const expandChildCalls = async (seeds: readonly string[]): Promise<void> => {
+        if (!probe.childCalls?.length || seeds.length === 0) return;
+        let current = seeds.filter((a) => !expandedParents.has(a));
         for (let depth = 0; depth < 3 && current.length > 0; depth++) {
           const next: string[] = [];
           for (const parent of current) {
+            if (expandedParents.has(parent)) continue;
+            expandedParents.add(parent);
             for (const cc of probe.childCalls) {
               const target = resolveCallTarget(cc.to, vars, parent);
               if (!target) continue;
@@ -440,14 +434,37 @@ export async function resolveSqlOracleTouchDependencies(input: {
           }
           current = next;
         }
+      };
+      for (const rc of probe.rootCalls) {
+        const target = resolveCallTarget(rc.to, vars, vars.pool);
+        if (!target) continue;
+        const addr = decodeReturnAddress(await safeCall(target, encodeCallSpec(rc, vars)));
+        if (addr && !stateless.has(addr)) {
+          add({ poolAddress: addr });
+          frontier.add(addr);
+          seenTargets.add(addr);
+        }
       }
+      await expandChildCalls([...frontier]);
+      const traceDiscovered: string[] = [];
+      const addFromTrace = (t: SqlExtraPoolTouch, allowTradedAsset?: boolean): void => {
+        add(t, allowTradedAsset);
+        const addr = validAddr(t.poolAddress);
+        if (addr && !stateless.has(addr) && !seenTargets.has(addr)) {
+          seenTargets.add(addr);
+          traceDiscovered.push(addr);
+        }
+      };
       for (const tc of probe.traceCalls ?? []) {
         const target = resolveCallTarget(tc.to, vars, vars.pool);
         if (!target) continue;
         const trace = await safeTrace(target, encodeCallSpec(tc, vars));
         if (trace) {
-          collectTraceStatefulTargets(trace, new Set([vars.pool, vars.tokenIn, vars.tokenOut, WETH_LOWER]), stateless, add);
+          collectTraceStatefulTargets(trace, new Set([vars.pool, vars.tokenIn, vars.tokenOut, WETH_LOWER]), stateless, addFromTrace);
         }
+      }
+      if (traceDiscovered.length > 0) {
+        await expandChildCalls(traceDiscovered);
       }
       return;
     }
