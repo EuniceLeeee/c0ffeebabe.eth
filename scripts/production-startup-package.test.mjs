@@ -796,4 +796,41 @@ test('toggleable acceptance gate switch: strict blocks staleness while advisory 
     exactReproduction: true,
   });
   assert.equal(replayEnv.SEARCHER_PROTOCOL_ACCEPTANCE_STALENESS_MODE, 'advisory');
+
+  // Editing a previously-PASS family's touched.json (changing semanticDigest) must:
+  // - remain ACTIVE with a reminder warning in advisory mode (FAIL family still excluded),
+  // - remain EXCLUDED in strict mode.
+  writeFileSync(
+    join(famB.familyDir, 'touched.json'),
+    JSON.stringify({ format: 'selector-touched/v1', selector: famB.selector, probes: [], internalSubSelectors: ['0x171755b1'] }) + '\n',
+  );
+  const advisoryDrifted = resolveSealedPackageFamilyActivation({
+    venuesRoot,
+    acceptanceRoot: chosen.tablesRoot,
+    receiptPath: chosen.receiptPath,
+    currentHead: anchorBlock + 10,
+    enforceLaunchReady: true,
+    advisoryFullAcceptance: true,
+  });
+  assert.deepEqual(advisoryDrifted.activeSelectors, [famA.selector, famB.selector]);
+  assert.equal(advisoryDrifted.familyEnv['SEARCHER_FAMILY_SELECTOR_BBBB2222_ENABLED'], '1');
+  assert.equal(advisoryDrifted.familyEnv['SEARCHER_FAMILY_SELECTOR_CCCC3333_ENABLED'], '0');
+  assert.ok(
+    advisoryDrifted.acceptanceWarnings.some((w) => w.includes(`${famB.selector}: semanticDigest changed`)),
+    'advisory mode must emit semanticDigest reminder warning instead of dropping previously PASS family',
+  );
+  const strictDrifted = resolveSealedPackageFamilyActivation({
+    venuesRoot,
+    acceptanceRoot: chosen.tablesRoot,
+    receiptPath: chosen.receiptPath,
+    currentHead: anchorBlock + 10,
+    enforceLaunchReady: true,
+    advisoryFullAcceptance: false,
+  });
+  assert.deepEqual(strictDrifted.activeSelectors, [famA.selector]);
+  assert.equal(strictDrifted.familyEnv['SEARCHER_FAMILY_SELECTOR_BBBB2222_ENABLED'], '0');
+  assert.ok(
+    strictDrifted.excludedBySelector[famB.selector]?.some((r) => r.includes('semanticDigest changed')),
+    'strict mode must still exclude families with drifted semanticDigest',
+  );
 });

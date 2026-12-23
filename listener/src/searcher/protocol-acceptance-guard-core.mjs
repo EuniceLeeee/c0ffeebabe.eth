@@ -649,9 +649,12 @@ export function evaluateAcceptanceReleaseAdmission({
       reasons.push(`${family.selector}: missing acceptance record`);
     } else {
       if (rec.semanticDigest !== family.semanticDigest) {
-        reasons.push(
-          `${family.selector}: semanticDigest changed since acceptance (receipt=${rec.semanticDigest.slice(0, 12)}, disk=${family.semanticDigest.slice(0, 12)})`,
-        );
+        const msg = `${family.selector}: semanticDigest changed since acceptance (receipt=${rec.semanticDigest.slice(0, 12)}, disk=${family.semanticDigest.slice(0, 12)})`;
+        if (advisoryStaleness && rec.status === "PASS") {
+          warnings.push(msg);
+        } else {
+          reasons.push(msg);
+        }
       }
       if (rec.status !== "PASS") {
         const detail =
@@ -946,6 +949,9 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
   // Advisory (dry-run only): acceptance results never gate activation. Every
   // adapted conversion/credit family runs; receipt violations are reported only.
   const advisory = enforcement === "advisory";
+  const advisoryStaleness =
+    environment?.SEARCHER_PROTOCOL_ACCEPTANCE_STALENESS_MODE === "advisory" ||
+    resolveAcceptanceGateMode(undefined, environment) === "advisory";
   const resolvedVenuesRoot = resolve(venuesRoot);
   const layout = resolveAcceptanceLayout(acceptanceRoot);
   const receipt = readAcceptanceReceipt(layout.receiptFile);
@@ -1013,7 +1019,7 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
           : Boolean(
               rec &&
                 rec.status === "PASS" &&
-                rec.semanticDigest === adaptedInfo.semanticDigest &&
+                (advisoryStaleness || rec.semanticDigest === adaptedInfo.semanticDigest) &&
                 hasLiveActiveClaimMetrics(rec.metrics, receipt),
             )
         : false;
@@ -1046,7 +1052,7 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
           : Boolean(
               rec &&
                 rec.status === "PASS" &&
-                rec.semanticDigest === adaptedInfo.semanticDigest &&
+                (advisoryStaleness || rec.semanticDigest === adaptedInfo.semanticDigest) &&
                 hasLiveActiveMetrics(rec.metrics),
             )
         : rec
@@ -1083,7 +1089,7 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
             adaptedInfo &&
               rec &&
               rec.status === "PASS" &&
-              rec.semanticDigest === adaptedInfo.semanticDigest &&
+              (advisoryStaleness || rec.semanticDigest === adaptedInfo.semanticDigest) &&
               (hasLiveActiveMetrics(rec.metrics) ||
                 (hasOracleTouch && hasDepletedPassingMetrics(rec.metrics))),
           );
@@ -1114,7 +1120,7 @@ export function resolveUnifiedAcceptanceRuntimeInputs({
     maxAgeBlocks,
     environment: familyEnv,
     enforcement,
-    advisoryStaleness: resolveAcceptanceGateMode(undefined, environment) === "advisory",
+    advisoryStaleness,
   });
 
   let touchBindingsPath;
