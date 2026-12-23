@@ -1269,3 +1269,27 @@ test('P0-2: parseRpcFileEndpoints validates optional Reth MAINNET_WS_URL & SEARC
   assert.equal(scrubbed.includes('SUPER_SECRET_WS_TOKEN_123456'), false);
   assert.equal(scrubbed.includes('8546/secret'), false);
 });
+
+test('SqlPublications exact conservation accounts for dormant State-Stream standby edges (<= quarantined)', () => {
+  const now0 = 1_000_000;
+  const hPin = '0x' + 'aa'.repeat(32);
+  const pub = new SqlPublications(now0, { rows: 100 }, { number: 90, hash: hPin });
+  pub.observe('[searcher/live] mode=live-submit', now0 + 1);
+  pub.observe(`[searcher/sql-source-index] ${JSON.stringify({ rows: 100, processed: 100, sourceBlock: 90, identityReads: 0, candidateDirections: 95, unavailable: 5 })}`, now0 + 2);
+  pub.observe(`[searcher/sql-leg-disposition] ${JSON.stringify({ sourceBlock: 90, reason: 'gate4-untrackable-silent-state', sqlEdgeKeys: ['q1', 'q2', 'q3'] })}`, now0 + 3);
+  pub.observe(`[searcher/sql-startup-intake] ${JSON.stringify({ rows: 100, sourceBlock: 90, identityMode: 'source-lazy-on-quote', sourceBound: 0, candidateDirections: 92, unavailable: 8, stateStreamStandby: 2 })}`, now0 + 4);
+  pub.observe(`[searcher/live] SQL input dispositions: ${JSON.stringify({ rows: 100, boundDirections: 0, trialDirections: 92, unavailableDirections: 8, identityReads: 0, privateRecipes: 0, fundingOffers: 10 })}`, now0 + 5);
+  pub.observe(`[searcher/live] strict startup coverage restored: cutoff=90:${hPin} sources=92`, now0 + 6);
+  // 92 active + 2 dormant standby = 94 catalog edges
+  pub.observe(`[searcher/live] SQL runtime catalog loaded: generation=90 cutoff=90 catalog_hash=${'f'.repeat(64)} instances=94 edges=94`, now0 + 7);
+  assert.equal(pub.ready, true);
+
+  // Reject standby > quarantined!
+  const bad = new SqlPublications(now0, { rows: 100 }, { number: 90, hash: hPin });
+  bad.observe('[searcher/live] mode=live-submit', now0 + 1);
+  bad.observe(`[searcher/sql-source-index] ${JSON.stringify({ rows: 100, processed: 100, sourceBlock: 90, identityReads: 0, candidateDirections: 95, unavailable: 5 })}`, now0 + 2);
+  bad.observe(`[searcher/sql-leg-disposition] ${JSON.stringify({ sourceBlock: 90, reason: 'gate4-untrackable-silent-state', sqlEdgeKeys: ['q1'] })}`, now0 + 3);
+  assert.throws(() =>
+    bad.observe(`[searcher/sql-startup-intake] ${JSON.stringify({ rows: 100, sourceBlock: 90, identityMode: 'source-lazy-on-quote', sourceBound: 0, candidateDirections: 94, unavailable: 6, stateStreamStandby: 2 })}`, now0 + 4),
+  );
+});

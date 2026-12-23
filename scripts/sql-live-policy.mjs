@@ -308,6 +308,7 @@ export class SqlPublications {
     v = parse(line, '[searcher/sql-startup-intake]');
     if (v) {
       const quarantined = this.quarantinedSilentEdges.size;
+      const standby = v.stateStreamStandby ?? 0;
       assert(
         this.indexed &&
           !this.intake &&
@@ -316,6 +317,8 @@ export class SqlPublications {
           v.identityMode === 'source-lazy-on-quote' &&
           count(v.sourceBound) &&
           count(v.candidateDirections) &&
+          count(standby) &&
+          standby <= quarantined &&
           v.sourceBound + v.candidateDirections > 0 &&
           v.sourceBound + v.candidateDirections === this.indexed.candidateDirections - quarantined &&
           count(v.unavailable) &&
@@ -360,6 +363,7 @@ export class SqlPublications {
         /^\[searcher\/live\] SQL runtime catalog loaded: generation=(\d+) cutoff=(\d+) catalog_hash=([a-f\d]{64}) instances=(\d+) edges=(\d+)$/.exec(
           line,
         );
+      const standby = this.intake?.stateStreamStandby ?? 0;
       assert(
         this.coverage &&
           m &&
@@ -369,7 +373,7 @@ export class SqlPublications {
           +m[4] > 0 &&
           +m[5] > 0 &&
           +m[4] === +m[5] &&
-          +m[5] === this.dispositions.boundDirections + this.dispositions.trialDirections,
+          +m[5] === this.dispositions.boundDirections + this.dispositions.trialDirections + standby,
       );
       this.ready = true;
     }
