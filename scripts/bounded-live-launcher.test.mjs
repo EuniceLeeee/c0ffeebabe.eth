@@ -1305,6 +1305,22 @@ test('SqlPublications exact conservation accounts for dormant State-Stream stand
   pub.observe(`[searcher/live] SQL runtime catalog loaded: generation=90 cutoff=90 catalog_hash=${'f'.repeat(64)} instances=94 edges=94`, now0 + 7);
   assert.equal(pub.ready, true);
 
+  // Resumed continuation ready-reconciled conservation must also include stateStreamStandby edges (94)
+  const resPub = new SqlPublications(now0, { rows: 100 }, { number: 90, hash: hPin }, {
+    resumePrices: '1',
+    expectedTip: { number: 95, hash: '0x' + 'bb'.repeat(32), generation: 1 },
+    expectedIdentity: '1'.repeat(64),
+  });
+  resPub.observe('[searcher/live] mode=live-submit', now0 + 1);
+  resPub.observe(`[searcher/sql-source-index] ${JSON.stringify({ rows: 100, processed: 100, sourceBlock: 90, identityReads: 0, candidateDirections: 95, unavailable: 5 })}`, now0 + 2);
+  resPub.observe(`[searcher/sql-leg-disposition] ${JSON.stringify({ sourceBlock: 90, reason: 'gate4-untrackable-silent-state', sqlEdgeKeys: ['q1', 'q2', 'q3'] })}`, now0 + 3);
+  resPub.observe(`[searcher/sql-startup-intake] ${JSON.stringify({ rows: 100, sourceBlock: 90, identityMode: 'source-lazy-on-quote', sourceBound: 0, candidateDirections: 92, unavailable: 8, stateStreamStandby: 2 })}`, now0 + 4);
+  resPub.observe(`[searcher/live] SQL input dispositions: ${JSON.stringify({ rows: 100, boundDirections: 0, trialDirections: 92, unavailableDirections: 8, identityReads: 0, privateRecipes: 0, fundingOffers: 10 })}`, now0 + 5);
+  resPub.observe(`[searcher/live] strict startup coverage restored: cutoff=90:${hPin} sources=92`, now0 + 6);
+  resPub.observe(`[searcher/live] SQL runtime catalog loaded: generation=90 cutoff=90 catalog_hash=${'f'.repeat(64)} instances=94 edges=94`, now0 + 7);
+  resPub.observe(`[searcher/live-continuation] ${JSON.stringify({ phase: 'ready-reconciled', retainedBoundDirections: 92, unboundFreshDirections: 2, unsupportedDirections: 0, priorConsumedDirections: 94, nextConsumedDirections: 94, addedDirections: 0, removedDirections: 0 })}`, now0 + 8);
+  assert.equal(Boolean(resPub.reconciled), true);
+
   // Reject standby > quarantined!
   const bad = new SqlPublications(now0, { rows: 100 }, { number: 90, hash: hPin });
   bad.observe('[searcher/live] mode=live-submit', now0 + 1);

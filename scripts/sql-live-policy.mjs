@@ -417,6 +417,7 @@ export class SqlPublications {
           throw Error('resumed continuation cannot fall back or fail saving: ' + v.phase);
         }
         if (v.phase === 'ready-reconciled') {
+          const standby = this.intake?.stateStreamStandby ?? 0;
           assert(
             this.ready &&
               !this.restored &&
@@ -433,7 +434,7 @@ export class SqlPublications {
               v.priorConsumedDirections - v.removedDirections + v.addedDirections ===
                 v.nextConsumedDirections &&
               v.nextConsumedDirections <=
-                this.dispositions.boundDirections + this.dispositions.trialDirections,
+                this.dispositions.boundDirections + this.dispositions.trialDirections + standby,
             'invalid continuation ready-reconciled conservation counts',
           );
           this.reconciled = v;
