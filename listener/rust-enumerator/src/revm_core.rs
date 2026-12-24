@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use alloy_primitives::U512;
@@ -52,32 +52,46 @@ use crate::wire_codec::{
     WireMdbxR3aBestSummary, WireMdbxR3aCycleBody, WireMdbxR3aCycleInput, WireMdbxR3aCycleOutcome,
     WireMdbxR3aPrunedStage, WireMdbxR3aReq, WireMdbxR3aResp, WireMdbxR3aTrialOutcome,
     WireMdbxR3aTwoStageConfig, WireMdbxR3aTwoStageSummary, WireR3aAmount, WireR3aExecFields,
-    WireR3aExplicitCall, WireTargetEnv, MAX_WITNESSED_SLOTS,
+    WireR3aExplicitCall, WireTargetEnv, MAX_TOUCHED_ACCOUNTS, MAX_WITNESSED_SLOTS,
 };
 
-/// Maximum number of unique non-harness touched accounts tracked per probe before failing closed.
-pub const MAX_TOUCHED_ACCOUNTS: usize = 256;
-
-/// 4-core co-hosted thread pool budget (v2.5 master spec):
-/// - `hot_pool`: strictly 4 threads for real-time R1/R2/R3a + closure hot queries
-/// - `bulk_pool`: strictly 2 threads for background bulk pricing & full closure builds,
-///   yielding at chunk boundaries whenever `HOT_IN_FLIGHT > 0`.
+/// 4-core co-hosted unified thread pool budget (v2.5 master spec, P0-05):
+/// - `shared_hot_pool()` (`mev-hot-*`): strictly 4 threads shared across Closure + MDBX R1/R2/R3a + live dirty edges
+/// - `shared_bulk_pool()` (`mev-bulk-*`): strictly 2 threads shared across background bulk (`skip_witness`) work,
+///   parking cleanly on `HOT_IDLE_CV` whenever `HOT_IN_FLIGHT > 0`.
 pub const HOT_POOL_THREADS: usize = 4;
 pub const BULK_POOL_THREADS: usize = 2;
 const BULK_YIELD_CHUNK_SIZE: usize = 4;
-const BULK_DIRTY_EDGE_THRESHOLD: usize = 64;
+const BULK_PAUSE_SLICE: Duration = Duration::from_millis(5);
 
 static HOT_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static BULK_WAITERS: AtomicUsize = AtomicUsize::new(0);
+static HOT_IDLE_CV: OnceLock<(Mutex<()>, Condvar)> = OnceLock::new();
 static SHARED_HOT_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 static SHARED_BULK_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 
-/// RAII scope marking an active hot-path request so background bulk workers yield at chunk boundaries.
+#[cfg(test)]
+static LAST_DIRTY_EDGE_WORKER_THREAD: OnceLock<Mutex<String>> = OnceLock::new();
+#[cfg(test)]
+static LAST_DIRTY_EDGE_HOT_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static LAST_R1_WORKER_THREAD: OnceLock<Mutex<String>> = OnceLock::new();
+#[cfg(test)]
+static LAST_R3A_WORKER_THREAD: OnceLock<Mutex<String>> = OnceLock::new();
+
+#[inline]
+fn hot_idle_cv() -> &'static (Mutex<()>, Condvar) {
+    HOT_IDLE_CV.get_or_init(|| (Mutex::new(()), Condvar::new()))
+}
+
+/// RAII scope marking an active hot-path request so background bulk workers park cleanly
+/// until the hot frame finishes.
 pub(crate) struct HotInFlightGuard;
 
 impl HotInFlightGuard {
     #[inline]
     pub(crate) fn enter() -> Self {
-        HOT_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+        HOT_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
         Self
     }
 }
@@ -85,7 +99,14 @@ impl HotInFlightGuard {
 impl Drop for HotInFlightGuard {
     #[inline]
     fn drop(&mut self) {
-        HOT_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        if HOT_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst) == 1
+            && BULK_WAITERS.load(Ordering::SeqCst) > 0
+        {
+            if let Some((lock, cv)) = HOT_IDLE_CV.get() {
+                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                cv.notify_all();
+            }
+        }
     }
 }
 
@@ -99,6 +120,30 @@ pub(crate) fn yield_if_hot_in_flight() {
     if is_hot_in_flight() {
         std::thread::yield_now();
     }
+}
+
+/// Park a background bulk worker briefly on `HOT_IDLE_CV` while a real-time hot frame is running.
+/// Zero lock overhead when `HOT_IN_FLIGHT == 0`; wakes immediately when the last `HotInFlightGuard`
+/// drops, and bounds each wait slice by `BULK_PAUSE_SLICE` (and `deadline`) so single-threaded
+/// callers can never self-deadlock.
+pub(crate) fn pause_bulk_if_hot_in_flight(deadline: Option<Instant>) {
+    if !is_hot_in_flight() {
+        return;
+    }
+    let wait_dur = match deadline {
+        Some(d) => match d.checked_duration_since(Instant::now()) {
+            Some(rem) if !rem.is_zero() => rem.min(BULK_PAUSE_SLICE),
+            _ => return,
+        },
+        None => BULK_PAUSE_SLICE,
+    };
+    let (lock, cv) = hot_idle_cv();
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    BULK_WAITERS.fetch_add(1, Ordering::SeqCst);
+    if HOT_IN_FLIGHT.load(Ordering::SeqCst) > 0 {
+        let _ = cv.wait_timeout(guard, wait_dur);
+    }
+    BULK_WAITERS.fetch_sub(1, Ordering::SeqCst);
 }
 
 pub(crate) fn shared_hot_pool() -> &'static rayon::ThreadPool {
@@ -421,6 +466,58 @@ impl ProbeWitnessEntry {
             error: r.error.clone(),
             witnessed_slots,
             touched_accounts: outcome.touched_accounts.clone(),
+        })
+    }
+
+    /// Construct a deterministic witness entry directly from a decoded MVW1 binary wire
+    /// `WireMdbxDirtyEdgeOutcome`, enforcing the exact same 3 Revert Guardrails + G4 anti-poisoning.
+    pub fn from_wire_outcome(
+        env: ProbeWitnessEnvKey,
+        r: &WireMdbxDirtyEdgeOutcome,
+        l0: &L0Overlay,
+    ) -> Option<Self> {
+        if !r.ok || r.unwitnessed_account_read || r.witnessed_slots.is_empty() {
+            return None;
+        }
+        // Guardrail 1 & 3: Reverts MUST be explicitly revert_witness_eligible (`error == "revert"`)
+        // AND carry non-empty `touched_accounts`.
+        if !r.status_ok
+            && (!r.revert_witness_eligible
+                || r.error.as_deref() != Some("revert")
+                || r.touched_accounts.is_empty())
+        {
+            return None;
+        }
+        for &addr in &r.touched_accounts {
+            if l0.accounts.get(&addr).is_some_and(|ov| {
+                ov.balance.is_some()
+                    || ov.nonce.is_some()
+                    || ov.code.is_some()
+                    || ov.state_clear
+            }) {
+                return None;
+            }
+        }
+        let witnessed_slots = r
+            .witnessed_slots
+            .iter()
+            .map(|&(addr, slot_b256)| {
+                let slot = U256::from_be_bytes(slot_b256.0);
+                let val = l0
+                    .accounts
+                    .get(&addr)
+                    .and_then(|ov| ov.state_diff.get(&slot).copied());
+                (addr, slot, val)
+            })
+            .collect();
+        Some(Self {
+            env,
+            status_ok: r.status_ok,
+            gas_used: r.gas_used,
+            return_data: r.return_data.clone(),
+            error: r.error.clone(),
+            witnessed_slots,
+            touched_accounts: r.touched_accounts.clone(),
         })
     }
 
@@ -1125,6 +1222,8 @@ pub struct DirtyEdgeProbeOutcomeOut {
     pub touched_accounts: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unwitnessed_account_read: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revert_witness_eligible: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2439,8 +2538,13 @@ where
     }
     let workers = max_workers.clamp(1, len);
     if workers == 1 {
-        let state = init();
-        return (0..len).map(|idx| f(&state, idx)).collect();
+        // P0-05: Execute even 1-worker hot tasks strictly inside `pool` (`mev-hot-*`) so a
+        // single-edge R2 or single-cycle R3a call on an N-API async thread NEVER forms a 5th
+        // concurrent hot compute thread while 4-thread Closure is running!
+        return pool.install(|| {
+            let state = init();
+            (0..len).map(|idx| f(&state, idx)).collect()
+        });
     }
     let next_idx = AtomicUsize::new(0);
     let slots: Vec<Mutex<Option<T>>> = (0..len).map(|_| Mutex::new(None)).collect();
@@ -2467,12 +2571,13 @@ where
         .collect()
 }
 
-/// Chunked background bulk runner executing on `bulk_pool` (max 2 threads) that checks
-/// `HOT_IN_FLIGHT` at chunk boundaries and yields immediately when a real-time hot frame is running.
+/// Chunked background bulk runner executing on `shared_bulk_pool()` (max 2 threads) that checks
+/// `HOT_IN_FLIGHT` at chunk boundaries and parks cleanly on `HOT_IDLE_CV` while a hot frame runs.
 fn run_bulk_parallel_with_init<S, T, Init, F>(
     pool: &rayon::ThreadPool,
     len: usize,
     max_workers: usize,
+    deadline: Option<Instant>,
     init: Init,
     f: F,
 ) -> Vec<T>
@@ -2493,7 +2598,7 @@ where
                 s.spawn(|_| {
                     let state = init();
                     loop {
-                        yield_if_hot_in_flight();
+                        pause_bulk_if_hot_in_flight(deadline);
                         let start = next_idx.fetch_add(BULK_YIELD_CHUNK_SIZE, Ordering::Relaxed);
                         if start >= len {
                             break;
@@ -2501,7 +2606,7 @@ where
                         let end = (start + BULK_YIELD_CHUNK_SIZE).min(len);
                         for idx in start..end {
                             if idx > start && is_hot_in_flight() {
-                                std::thread::yield_now();
+                                pause_bulk_if_hot_in_flight(deadline);
                             }
                             let val = f(&state, idx);
                             *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(val);
@@ -2812,8 +2917,6 @@ type CodeBundleMap = HashMap<String, (B256, Bytecode)>;
 struct RevmCoreInner {
     state_db: Arc<StateDb>,
     code_bundles: RwLock<Arc<CodeBundleMap>>,
-    hot_pool: rayon::ThreadPool,
-    bulk_pool: rayon::ThreadPool,
     hot_threads: usize,
     bulk_threads: usize,
     max_threads: usize,
@@ -2823,21 +2926,13 @@ impl RevmCoreInner {
     fn new(state_db: Arc<StateDb>, max_threads: usize) -> Result<Self> {
         let hot_threads = max_threads.clamp(1, HOT_POOL_THREADS);
         let bulk_threads = max_threads.clamp(1, BULK_POOL_THREADS);
-        let hot_pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(hot_threads)
-            .thread_name(|i| format!("mdbx-hot-{i}"))
-            .build()
-            .map_err(|e| err_msg(format!("failed to create hot rayon pool: {e}")))?;
-        let bulk_pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(bulk_threads)
-            .thread_name(|i| format!("mdbx-bulk-{i}"))
-            .build()
-            .map_err(|e| err_msg(format!("failed to create bulk rayon pool: {e}")))?;
+        // Ensure the unified process-wide 4+2 thread pools are initialized once and shared
+        // across Closure + MDBX (never spawning duplicate `mdbx-hot-*` / `mdbx-bulk-*` pools!).
+        let _ = shared_hot_pool();
+        let _ = shared_bulk_pool();
         Ok(Self {
             state_db,
             code_bundles: RwLock::new(Arc::new(HashMap::new())),
-            hot_pool,
-            bulk_pool,
             hot_threads,
             bulk_threads,
             max_threads: hot_threads,
@@ -2851,6 +2946,18 @@ impl RevmCoreInner {
 
     fn simulate_victim_r1(&self, req: &R1SimulateRequest) -> Result<R1SimulateResponse> {
         let _hot_guard = HotInFlightGuard::enter();
+        // P0-05: Run single-tx R1 victim simulation strictly inside `shared_hot_pool()` so it
+        // shares the unified 4-thread hot compute budget with Closure/R2/R3a.
+        shared_hot_pool().install(|| self.simulate_victim_r1_inner(req))
+    }
+
+    fn simulate_victim_r1_inner(&self, req: &R1SimulateRequest) -> Result<R1SimulateResponse> {
+        #[cfg(test)]
+        {
+            let name = std::thread::current().name().unwrap_or("").to_string();
+            let cell = LAST_R1_WORKER_THREAD.get_or_init(|| Mutex::new(String::new()));
+            *cell.lock().unwrap_or_else(|e| e.into_inner()) = name;
+        }
         let started = Instant::now();
         let parent_hash = parse_b256(&req.parent_hash)?;
         let (block_env, profile) = build_block_env(&req.target_env)?;
@@ -3356,7 +3463,7 @@ impl RevmCoreInner {
             .clamp(1, self.max_threads);
         let concurrent_mutation = AtomicBool::new(false);
         let outcomes: Vec<WireMdbxR2EnvelopeOutcome> = run_bounded_parallel_with_init(
-            &self.hot_pool,
+            shared_hot_pool(),
             parsed_envs.len(),
             threads_used,
             || state_db.open_batch_tx(&mode),
@@ -4243,7 +4350,7 @@ impl RevmCoreInner {
         }
         let flat_outcomes: Vec<(usize, usize, WireMdbxR3aTrialOutcome)> =
             run_bounded_parallel_with_init(
-                &self.hot_pool,
+                shared_hot_pool(),
                 flat_trials.len(),
                 threads_used,
                 || state_db.open_batch_tx(&mode),
@@ -4654,11 +4761,17 @@ impl RevmCoreInner {
         // a dedicated thread-local `CycleReadCache` and freezes it for Step B-3 fine search.
         // -------------------------------------------------------------------
         let mut results: Vec<PerCycleCoarseResult> = run_bounded_parallel_with_init(
-            &self.hot_pool,
+            shared_hot_pool(),
             prepared_cycles.len(),
             threads_used,
             || state_db.open_batch_tx(&mode),
             |batch_tx_res, c_idx| {
+                #[cfg(test)]
+                if c_idx == 0 {
+                    let name = std::thread::current().name().unwrap_or("").to_string();
+                    let cell = LAST_R3A_WORKER_THREAD.get_or_init(|| Mutex::new(String::new()));
+                    *cell.lock().unwrap_or_else(|e| e.into_inner()) = name;
+                }
                 let meta = &prepared_cycles[c_idx];
                 let cyc = &req.cycles[c_idx];
                 let k = meta.body.coarse_len();
@@ -5208,7 +5321,7 @@ impl RevmCoreInner {
             if !flat_fine.is_empty() {
                 let fine_outcomes: Vec<(usize, usize, WireMdbxR3aTrialOutcome)> =
                     run_bounded_parallel_with_init(
-                        &self.hot_pool,
+                        shared_hot_pool(),
                         flat_fine.len(),
                         threads_used,
                         || state_db.open_batch_tx(&mode),
@@ -5682,7 +5795,7 @@ impl RevmCoreInner {
                 return Vec::new();
             }
             run_bounded_parallel_with_init(
-                &self.hot_pool,
+                shared_hot_pool(),
                 specs.len(),
                 threads_used,
                 || state_db.open_batch_tx(&mode),
@@ -6143,7 +6256,7 @@ impl RevmCoreInner {
 
                 let cyc_results: Vec<(usize, bool, Vec<(usize, WireMdbxR3aTrialOutcome)>)> =
                     run_bounded_parallel_with_init(
-                        &self.hot_pool,
+                        shared_hot_pool(),
                         b1_cycles.len(),
                         threads_used,
                         || state_db.open_batch_tx(&mode),
@@ -6638,6 +6751,7 @@ impl RevmCoreInner {
                 extra_overrides,
             });
         }
+        let touched_accounts_aware = req.touched_accounts_aware.unwrap_or(false);
         let wire_req = WireMdbxDirtyEdgeReq {
             chain_id: req.chain_id,
             parent_hash,
@@ -6651,8 +6765,8 @@ impl RevmCoreInner {
             max_threads: req.max_threads,
             deadline_ms_from_now: req.deadline_ms_from_now,
             skip_witness: req.skip_witness.unwrap_or(false),
+            touched_accounts_aware,
         };
-        let touched_accounts_aware = req.touched_accounts_aware.unwrap_or(false);
         let resp = self.price_dirty_edges_parallel_detailed(&wire_req, touched_accounts_aware)?;
         Ok(DirtyEdgeBatchResponse {
             ok: resp.ok,
@@ -6704,6 +6818,8 @@ impl RevmCoreInner {
                         witnessed_slots,
                         touched_accounts,
                         unwitnessed_account_read: r.unwitnessed_account_read.then_some(true),
+                        revert_witness_eligible: (can_emit_witness && det.revert_witness_eligible)
+                            .then_some(true),
                     }
                 })
                 .collect(),
@@ -6719,14 +6835,15 @@ impl RevmCoreInner {
         Ok(wire_codec::encode_mdbx_dirty_edge_resp(&resp))
     }
 
-    /// Legacy binary-compatible core entry point (`touched_accounts_aware = false`).
-    /// Enforces G4 fail-closed on Reverts touching any non-harness `basic_ref` because
-    /// `WireMdbxDirtyEdgeOutcome` cannot carry `touched_accounts` yet.
+    /// Binary wire core entry point respecting `req.touched_accounts_aware` (MSG 11 bit 6)
+    /// and emitting `touched_accounts` + `revert_witness_eligible` on MSG 12 (P0-04).
+    /// When `req.touched_accounts_aware == false`, enforces G4 fail-closed on Reverts touching
+    /// any non-harness `basic_ref`.
     fn price_dirty_edges_parallel_core(
         &self,
         req: &WireMdbxDirtyEdgeReq,
     ) -> Result<WireMdbxDirtyEdgeResp> {
-        let det = self.price_dirty_edges_parallel_detailed(req, false)?;
+        let det = self.price_dirty_edges_parallel_detailed(req, req.touched_accounts_aware)?;
         Ok(WireMdbxDirtyEdgeResp {
             ok: det.ok,
             stale_tip: det.stale_tip,
@@ -6744,14 +6861,16 @@ impl RevmCoreInner {
     /// - Zero-copy `Arc<CodeBundleMap>`
     /// - Strict `feeRecipient` isolation (never shares across feeRecipients)
     /// - Deterministic Revert Witness 3 Guardrails + G4 Anti-Poisoning (`touched_accounts`)
-    /// - 4-core co-hosted pool routing: hot batches -> `hot_pool` (4 threads, sets `HOT_IN_FLIGHT`),
-    ///   bulk/cold-start batches (`skip_witness || edges > 64`) -> `bulk_pool` (2 threads, chunk-yielding).
+    /// - Unified 4-core co-hosted pool routing (P0-05): ALL live batches (`!skip_witness`, any size)
+    ///   execute on `shared_hot_pool()` (4 threads, sets `HOT_IN_FLIGHT`); ONLY background
+    ///   `skip_witness == true` cold-start batches execute on `shared_bulk_pool()` (2 threads,
+    ///   Condvar-pausing on `HOT_IDLE_CV` while `HOT_IN_FLIGHT > 0`).
     pub(crate) fn price_dirty_edges_parallel_detailed(
         &self,
         req: &WireMdbxDirtyEdgeReq,
         touched_accounts_aware: bool,
     ) -> Result<DirtyEdgeDetailedResp> {
-        let is_bulk = req.skip_witness || req.edges.len() > BULK_DIRTY_EDGE_THRESHOLD;
+        let is_bulk = req.skip_witness;
         let _hot_guard = if !is_bulk {
             Some(HotInFlightGuard::enter())
         } else {
@@ -6895,6 +7014,14 @@ impl RevmCoreInner {
         let run_edge = |batch_tx_res: &std::result::Result<Option<MdbxBatchTx<'_>>, StateDbError>,
                         edge_idx: usize|
          -> DirtyEdgeDetailedOutcome {
+            #[cfg(test)]
+            if edge_idx == 0 {
+                let name = std::thread::current().name().unwrap_or("").to_string();
+                let cell = LAST_DIRTY_EDGE_WORKER_THREAD.get_or_init(|| Mutex::new(String::new()));
+                *cell.lock().unwrap_or_else(|e| e.into_inner()) = name;
+                LAST_DIRTY_EDGE_HOT_IN_FLIGHT
+                    .store(HOT_IN_FLIGHT.load(Ordering::Acquire), Ordering::Release);
+            }
             let prep = &prepared[edge_idx];
             let edge = prep.edge;
             let fail_outcome = |error: String| DirtyEdgeDetailedOutcome {
@@ -6906,7 +7033,9 @@ impl RevmCoreInner {
                     return_data: Bytes::new(),
                     error: Some(ensure_non_empty_reason("mdbx_read_txn_error", error)),
                     witnessed_slots: Vec::new(),
+                    touched_accounts: Vec::new(),
                     unwitnessed_account_read: true,
+                    revert_witness_eligible: false,
                 },
                 touched_accounts: Vec::new(),
                 any_non_harness_basic_read: false,
@@ -6997,6 +7126,13 @@ impl RevmCoreInner {
                                 ),
                                 None => (Vec::new(), Vec::new(), true, false),
                             };
+                            let wire_touched = if !unwitnessed_account_read
+                                && !witnessed_slots.is_empty()
+                            {
+                                touched_accounts.clone()
+                            } else {
+                                Vec::new()
+                            };
                             DirtyEdgeDetailedOutcome {
                                 wire: WireMdbxDirtyEdgeOutcome {
                                     id: edge.id.clone(),
@@ -7006,7 +7142,9 @@ impl RevmCoreInner {
                                     return_data: output.data().clone(),
                                     error: None,
                                     witnessed_slots,
+                                    touched_accounts: wire_touched,
                                     unwitnessed_account_read,
+                                    revert_witness_eligible: false,
                                 },
                                 touched_accounts,
                                 any_non_harness_basic_read,
@@ -7030,8 +7168,11 @@ impl RevmCoreInner {
                                 Some(rec) => {
                                     let guardrail_2_ok = !rec.unwitnessed_account_read
                                         && !rec.witnessed_slots.is_empty();
-                                    let guardrail_3_ok =
-                                        touched_accounts_aware || !rec.any_non_harness_basic_read;
+                                    let guardrail_3_ok = if touched_accounts_aware {
+                                        !rec.touched_accounts.is_empty()
+                                    } else {
+                                        !rec.any_non_harness_basic_read
+                                    };
                                     if guardrail_2_ok && guardrail_3_ok {
                                         (
                                             rec.witnessed_slots,
@@ -7052,6 +7193,7 @@ impl RevmCoreInner {
                                 }
                                 None => (Vec::new(), Vec::new(), true, false, false),
                             };
+                            let wire_touched = touched_accounts.clone();
                             DirtyEdgeDetailedOutcome {
                                 wire: WireMdbxDirtyEdgeOutcome {
                                     id: edge.id.clone(),
@@ -7061,7 +7203,9 @@ impl RevmCoreInner {
                                     return_data: output.clone(),
                                     error: Some("revert".to_string()),
                                     witnessed_slots,
+                                    touched_accounts: wire_touched,
                                     unwitnessed_account_read,
+                                    revert_witness_eligible,
                                 },
                                 touched_accounts,
                                 any_non_harness_basic_read,
@@ -7078,7 +7222,9 @@ impl RevmCoreInner {
                                 return_data: Bytes::new(),
                                 error: Some(format!("halt: {reason:?}")),
                                 witnessed_slots: Vec::new(),
+                                touched_accounts: Vec::new(),
                                 unwitnessed_account_read: true,
+                                revert_witness_eligible: false,
                             },
                             touched_accounts: Vec::new(),
                             any_non_harness_basic_read: true,
@@ -7100,15 +7246,16 @@ impl RevmCoreInner {
 
         let results: Vec<DirtyEdgeDetailedOutcome> = if is_bulk {
             run_bulk_parallel_with_init(
-                &self.bulk_pool,
+                shared_bulk_pool(),
                 prepared.len(),
                 threads_used,
+                deadline,
                 || state_db.open_batch_tx(&mode),
                 run_edge,
             )
         } else {
             run_bounded_parallel_with_init(
-                &self.hot_pool,
+                shared_hot_pool(),
                 prepared.len(),
                 threads_used,
                 || state_db.open_batch_tx(&mode),
@@ -8565,6 +8712,7 @@ mod tests {
                 max_threads: Some(2),
                 deadline_ms_from_now: Some(5_000),
                 skip_witness: false,
+                touched_accounts_aware: false,
             })
             .unwrap();
         assert!(resp.ok);
@@ -8644,6 +8792,7 @@ mod tests {
                 max_threads: Some(2),
                 deadline_ms_from_now: Some(5_000),
                 skip_witness: false,
+                touched_accounts_aware: false,
             })
             .unwrap();
         assert!(resp_ov.ok);
@@ -8697,6 +8846,7 @@ mod tests {
                 max_threads: Some(2),
                 deadline_ms_from_now: Some(5_000),
                 skip_witness: false,
+                touched_accounts_aware: false,
             })
             .unwrap();
         assert!(resp_spoof.ok);
@@ -8841,6 +8991,7 @@ mod tests {
                     max_threads: Some(2),
                     deadline_ms_from_now: Some(5_000),
                     skip_witness: false,
+                    touched_accounts_aware: false,
                 },
             ))
             .unwrap();
@@ -10509,6 +10660,7 @@ mod tests {
             max_threads: Some(2),
             deadline_ms_from_now: Some(5_000),
             skip_witness: false,
+            touched_accounts_aware: false,
         };
 
         // 1. With `skip_witness = false`: full TrackingDb capture (4 slots, unwitnessed = false)
@@ -10723,6 +10875,7 @@ mod tests {
                 max_threads: Some(2),
                 deadline_ms_from_now: Some(5_000),
                 skip_witness: true,
+                touched_accounts_aware: false,
             })
             .unwrap();
         assert!(resp.ok, "expected unwind probe ok, got {:?}", resp.fallback_reason);
@@ -12142,6 +12295,7 @@ mod tests {
                 max_threads: Some(2),
                 deadline_ms_from_now: Some(5_000),
                 skip_witness: false,
+                touched_accounts_aware: false,
             };
             let key = ProbeWitnessEnvKey {
                 parent_block_hash: tip_hash,
@@ -12306,6 +12460,7 @@ mod tests {
                 max_threads: Some(1),
                 deadline_ms_from_now: Some(5_000),
                 skip_witness: false,
+                touched_accounts_aware: false,
             };
             let key = ProbeWitnessEnvKey {
                 parent_block_hash: tip_hash,
@@ -12508,6 +12663,7 @@ mod tests {
             max_threads: Some(2),
             deadline_ms_from_now: Some(5_000),
             skip_witness: false,
+            touched_accounts_aware: false,
         };
         let env_key = ProbeWitnessEnvKey {
             parent_block_hash: tip_hash,
@@ -12788,6 +12944,7 @@ mod tests {
             max_threads: Some(2),
             deadline_ms_from_now: Some(5_000),
             skip_witness: false,
+            touched_accounts_aware: false,
         };
         let resp = core.price_dirty_edges_parallel_detailed(&req, true).unwrap();
         assert!(resp.ok);
@@ -12873,20 +13030,65 @@ mod tests {
         );
 
         // Unknown parent hash fails with explicit non-empty fallback_reason (never "").
-        let mut stale_req = req;
+        let mut stale_req = req.clone();
         stale_req.parent_hash = B256::repeat_byte(0xff);
         let stale_resp = core
             .price_dirty_edges_parallel_detailed(&stale_req, true)
             .unwrap();
         assert!(!stale_resp.ok);
+        let parent_err_reason = stale_resp
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_string();
         assert!(
-            !stale_resp
-                .fallback_reason
-                .as_deref()
-                .unwrap_or("")
-                .trim()
-                .is_empty(),
+            !parent_err_reason.is_empty(),
             "parent state error must NEVER emit empty fallback_reason"
+        );
+
+        // Real MDBX read_txn fault path through execute_dirty_edge_tx -> format_evm_err.
+        struct MdbxReadTxnFaultDb;
+        impl DatabaseRef for MdbxReadTxnFaultDb {
+            type Error = StateDbError;
+            fn basic_ref(&self, _address: Address) -> std::result::Result<Option<AccountInfo>, Self::Error> {
+                Err(StateDbError::Io("begin_ro_sync: MDBX_READERS_FULL".into()))
+            }
+            fn code_by_hash_ref(&self, _code_hash: B256) -> std::result::Result<Bytecode, Self::Error> {
+                Err(StateDbError::Io("begin_ro_sync: MDBX_READERS_FULL".into()))
+            }
+            fn storage_ref(&self, _address: Address, _index: U256) -> std::result::Result<U256, Self::Error> {
+                Err(StateDbError::Io("begin_ro_sync: MDBX_READERS_FULL".into()))
+            }
+            fn block_hash_ref(&self, _number: u64) -> std::result::Result<B256, Self::Error> {
+                Err(StateDbError::Io("begin_ro_sync: MDBX_READERS_FULL".into()))
+            }
+        }
+        let mut fault_db = CacheDB::new(MdbxReadTxnFaultDb);
+        let (block_env, profile) = build_block_env_wire(&env, None).unwrap();
+        let mdbx_err = execute_dirty_edge_tx(
+            &mut fault_db,
+            None,
+            &req.edges[0],
+            1_000_000_000,
+            1,
+            &block_env,
+            profile,
+        )
+        .unwrap_err();
+        let mdbx_err_reason = format_evm_err(&mdbx_err);
+        assert!(mdbx_err_reason.starts_with("mdbx_read_txn_error:"));
+        assert_ne!(
+            mdbx_err_reason.split(':').next().unwrap_or(""),
+            parent_err_reason.split(':').next().unwrap_or("")
+        );
+        let g5a_evidence = serde_json::json!([
+            { "outcome": "rpc_error", "reason": mdbx_err_reason },
+            { "outcome": "rpc_error", "reason": parent_err_reason },
+        ]);
+        println!(
+            "ABC_EVIDENCE g5a {}",
+            serde_json::to_string(&g5a_evidence).unwrap()
         );
     }
 
@@ -13228,5 +13430,719 @@ mod tests {
             ..full_req
         };
         assert_parity(&pair_req);
+    }
+
+    #[test]
+    fn p0_04_default_binary_wire_touched_accounts_revert_reuse_and_invalidation() {
+        let state_db = Arc::new(StateDb::new_memory_only(StateDbConfig::default()));
+        let tip_num = 26_710_100u64;
+        let tip_hash = B256::repeat_byte(0xb4);
+        let caller = Address::repeat_byte(0x11);
+        let pool_addr = Address::repeat_byte(0x44);
+        let callee_addr = Address::repeat_byte(0x55);
+        let nosload_addr = Address::repeat_byte(0x66);
+        let oog_addr = Address::repeat_byte(0x77);
+        let fee_a = Address::repeat_byte(0xfe);
+        let fee_b = Address::repeat_byte(0xfd);
+
+        // Callee returns 1 (loaded via basic_ref + code_by_hash_ref)
+        let callee_code = vec![0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+
+        // Pool STATICCALLs callee, reads SLOAD(0): if == 0 REVERT(0,0), else RETURN(0,32)
+        let mut pool_code: Vec<u8> = vec![
+            0x60, 0x20, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x73,
+        ];
+        pool_code.extend_from_slice(callee_addr.as_slice());
+        pool_code.extend_from_slice(&[
+            0x5a, 0xfa, 0x50, // GAS; STATICCALL; POP
+            0x60, 0x00, 0x54, // SLOAD(0)
+            0x61, 0x00, 0x00, 0x57, // PUSH2 ok_pc; JUMPI
+        ]);
+        let j_ok = pool_code.len() - 3;
+        pool_code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0xfd]); // REVERT
+        let ok_pc = pool_code.len() as u16;
+        pool_code[j_ok] = (ok_pc >> 8) as u8;
+        pool_code[j_ok + 1] = (ok_pc & 0xff) as u8;
+        pool_code.extend_from_slice(&[0x5b, 0x60, 0x20, 0x60, 0x00, 0xf3]); // JUMPDEST; RETURN
+
+        let nosload_code = vec![0x60, 0x00, 0x60, 0x00, 0xfd]; // immediate revert, 0 SLOADs
+        let oog_code = vec![0x60, 0x00, 0x54, 0x50, 0x5b, 0x60, 0x00, 0x54, 0x50, 0x60, 0x04, 0x56];
+
+        let callee_bc = build_bytecode(callee_code).unwrap();
+        let pool_bc = build_bytecode(pool_code).unwrap();
+        let nosload_bc = build_bytecode(nosload_code).unwrap();
+        let oog_bc = build_bytecode(oog_code).unwrap();
+        let callee_h = callee_bc.hash_slow();
+        let pool_h = pool_bc.hash_slow();
+        let nosload_h = nosload_bc.hash_slow();
+        let oog_h = oog_bc.hash_slow();
+
+        state_db.seed_verified_block_state(
+            tip_num,
+            tip_hash,
+            vec![
+                (
+                    caller,
+                    Some(AccountInfo {
+                        balance: U256::from(10_000_000_000_000_000_000u128),
+                        nonce: 1,
+                        code_hash: KECCAK_EMPTY,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    pool_addr,
+                    Some(AccountInfo {
+                        balance: U256::ZERO,
+                        nonce: 1,
+                        code_hash: pool_h,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    callee_addr,
+                    Some(AccountInfo {
+                        balance: U256::ZERO,
+                        nonce: 1,
+                        code_hash: callee_h,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    nosload_addr,
+                    Some(AccountInfo {
+                        balance: U256::ZERO,
+                        nonce: 1,
+                        code_hash: nosload_h,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    oog_addr,
+                    Some(AccountInfo {
+                        balance: U256::ZERO,
+                        nonce: 1,
+                        code_hash: oog_h,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+            ],
+            vec![
+                ((pool_addr, U256::ZERO), U256::ZERO),
+                ((oog_addr, U256::ZERO), U256::from(1u64)),
+            ],
+            vec![
+                (callee_h, callee_bc),
+                (pool_h, pool_bc),
+                (nosload_h, nosload_bc),
+                (oog_h, oog_bc),
+            ],
+            &[(tip_num, tip_hash)],
+        );
+
+        let core = RevmCoreInner::new(state_db, 4).unwrap();
+        let env = WireTargetEnv {
+            number: tip_num + 1,
+            timestamp: 1_798_600_000,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            fee_recipient: fee_a,
+            prevrandao: None,
+            excess_blob_gas: 0,
+        };
+        let make_bin_req = |touched_accounts_aware: bool, shared_overrides: Vec<WireMdbxAccountOverride>| {
+            WireMdbxDirtyEdgeReq {
+                chain_id: 1,
+                parent_hash: tip_hash,
+                target_env: env.clone(),
+                blob_base_fee: None,
+                required_code_bundle_ids: vec![],
+                shared_state_overrides: shared_overrides,
+                default_recorder_code_bundle_id: None,
+                harness_addresses: vec![caller],
+                edges: vec![
+                    WireMdbxDirtyEdgeInput {
+                        id: Some("bin-det-revert".into()),
+                        from: caller,
+                        to: pool_addr,
+                        data: Bytes::new(),
+                        value: U256::ZERO,
+                        gas_limit: 200_000,
+                        gas_price: Some(1_000_000_000),
+                        recorder: None,
+                        recorder_code_bundle_id: None,
+                        extra_overrides: vec![],
+                    },
+                    WireMdbxDirtyEdgeInput {
+                        id: Some("bin-nosload-revert".into()),
+                        from: caller,
+                        to: nosload_addr,
+                        data: Bytes::new(),
+                        value: U256::ZERO,
+                        gas_limit: 200_000,
+                        gas_price: Some(1_000_000_000),
+                        recorder: None,
+                        recorder_code_bundle_id: None,
+                        extra_overrides: vec![],
+                    },
+                    WireMdbxDirtyEdgeInput {
+                        id: Some("bin-halt-oog".into()),
+                        from: caller,
+                        to: oog_addr,
+                        data: Bytes::new(),
+                        value: U256::ZERO,
+                        gas_limit: 50_000,
+                        gas_price: Some(1_000_000_000),
+                        recorder: None,
+                        recorder_code_bundle_id: None,
+                        extra_overrides: vec![],
+                    },
+                ],
+                max_threads: Some(4),
+                deadline_ms_from_now: Some(5_000),
+                skip_witness: false,
+                touched_accounts_aware,
+            }
+        };
+
+        // 1. Default binary entry point (`price_dirty_edges_parallel_bin`) with touched_accounts_aware=true
+        let aware_bytes = core
+            .price_dirty_edges_parallel_bin(&wire_codec::encode_mdbx_dirty_edge_req(
+                &make_bin_req(true, vec![]),
+            ))
+            .unwrap();
+        let aware = wire_codec::decode_mdbx_dirty_edge_resp(&aware_bytes).unwrap();
+        assert!(aware.ok);
+        assert_eq!(aware.results.len(), 3);
+
+        // Edge 0: deterministic Revert -> eligible with witnessed_slots + touched_accounts!
+        let r0 = &aware.results[0];
+        assert!(r0.ok && !r0.status_ok);
+        assert_eq!(r0.error.as_deref(), Some("revert"));
+        assert!(r0.revert_witness_eligible);
+        assert!(!r0.unwitnessed_account_read);
+        assert_eq!(r0.witnessed_slots, vec![(pool_addr, B256::ZERO)]);
+        assert!(r0.touched_accounts.contains(&pool_addr));
+        assert!(r0.touched_accounts.contains(&callee_addr));
+        assert!(!r0.touched_accounts.contains(&caller), "harness caller excluded");
+
+        // Build cache entry directly from decoded binary wire outcome & verify Frame 2 reuse + invalidations!
+        let env_key_a = ProbeWitnessEnvKey {
+            parent_block_hash: tip_hash,
+            target_block: env.number,
+            timestamp: env.timestamp,
+            base_fee: env.base_fee_per_gas,
+            fee_recipient: fee_a,
+        };
+        let env_key_b = ProbeWitnessEnvKey {
+            fee_recipient: fee_b,
+            ..env_key_a.clone()
+        };
+        let empty_l0 = L0Overlay::default();
+        let entry = ProbeWitnessEntry::from_wire_outcome(env_key_a.clone(), r0, &empty_l0)
+            .expect("binary wire deterministic revert must produce cacheable witness");
+        assert!(entry.matches(&env_key_a, &empty_l0), "frame 2 identical state must reuse");
+        assert!(!entry.matches(&env_key_b, &empty_l0), "feeRecipient boundary must strictly isolate");
+
+        // Non-storage overrides on ANY touched account MUST immediately invalidate!
+        let mut l0_bal = L0Overlay::default();
+        l0_bal.accounts.entry(pool_addr).or_default().balance = Some(U256::from(1u64));
+        assert!(!entry.matches(&env_key_a, &l0_bal));
+
+        let mut l0_nonce = L0Overlay::default();
+        l0_nonce.accounts.entry(pool_addr).or_default().nonce = Some(77);
+        assert!(!entry.matches(&env_key_a, &l0_nonce));
+
+        let mut l0_code = L0Overlay::default();
+        l0_code.accounts.entry(callee_addr).or_default().code =
+            Some(build_bytecode(vec![0x60, 0x02, 0x00]).unwrap());
+        assert!(!entry.matches(&env_key_a, &l0_code));
+
+        let mut l0_clear = L0Overlay::default();
+        l0_clear.accounts.entry(callee_addr).or_default().state_clear = true;
+        assert!(!entry.matches(&env_key_a, &l0_clear));
+
+        // Re-executing binary probe with a balance override on touched callee MUST fail closed on G4!
+        let ov_bytes = core
+            .price_dirty_edges_parallel_bin(&wire_codec::encode_mdbx_dirty_edge_req(
+                &make_bin_req(
+                    true,
+                    vec![WireMdbxAccountOverride {
+                        address: callee_addr,
+                        balance: Some(U256::from(999u64)),
+                        nonce: None,
+                        inline_code: None,
+                        code_bundle_id: None,
+                        state_clear: false,
+                        state_diff: vec![],
+                    }],
+                ),
+            ))
+            .unwrap();
+        let ov_resp = wire_codec::decode_mdbx_dirty_edge_resp(&ov_bytes).unwrap();
+        assert!(ov_resp.results[0].unwitnessed_account_read);
+        assert!(!ov_resp.results[0].revert_witness_eligible);
+        assert!(ov_resp.results[0].witnessed_slots.is_empty());
+        assert!(ov_resp.results[0].touched_accounts.is_empty());
+
+        // Edge 1 (zero SLOAD revert) and Edge 2 (Halt OOG) MUST NEVER cache over binary wire!
+        for idx in [1usize, 2usize] {
+            let rx = &aware.results[idx];
+            assert!(!rx.revert_witness_eligible);
+            assert!(rx.unwitnessed_account_read);
+            assert!(rx.witnessed_slots.is_empty());
+            assert!(rx.touched_accounts.is_empty());
+            assert!(ProbeWitnessEntry::from_wire_outcome(env_key_a.clone(), rx, &empty_l0).is_none());
+        }
+
+        // 2. Legacy binary caller (`touched_accounts_aware = false`) MUST still fail closed on Revert!
+        let legacy_bytes = core
+            .price_dirty_edges_parallel_bin(&wire_codec::encode_mdbx_dirty_edge_req(
+                &make_bin_req(false, vec![]),
+            ))
+            .unwrap();
+        let legacy = wire_codec::decode_mdbx_dirty_edge_resp(&legacy_bytes).unwrap();
+        assert!(!legacy.results[0].revert_witness_eligible);
+        assert!(legacy.results[0].unwitnessed_account_read);
+        assert!(legacy.results[0].witnessed_slots.is_empty());
+        assert!(legacy.results[0].touched_accounts.is_empty());
+    }
+
+    #[test]
+    fn p0_05_unified_4_plus_2_pool_budget_and_large_live_r2_hot_routing() {
+        let state_db = Arc::new(StateDb::new_memory_only(StateDbConfig::default()));
+        let tip_num = 26_710_200u64;
+        let tip_hash = B256::repeat_byte(0xb5);
+        let caller = Address::repeat_byte(0x11);
+        let pool_addr = Address::repeat_byte(0x44);
+
+        // Simple contract: SLOAD(0) -> RETURN(32)
+        let pool_code = vec![0x60, 0x00, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+        let pool_bc = build_bytecode(pool_code).unwrap();
+        let pool_h = pool_bc.hash_slow();
+
+        state_db.seed_verified_block_state(
+            tip_num,
+            tip_hash,
+            vec![
+                (
+                    caller,
+                    Some(AccountInfo {
+                        balance: U256::from(10_000_000_000_000_000_000u128),
+                        nonce: 1,
+                        code_hash: KECCAK_EMPTY,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    pool_addr,
+                    Some(AccountInfo {
+                        balance: U256::ZERO,
+                        nonce: 1,
+                        code_hash: pool_h,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+            ],
+            vec![((pool_addr, U256::ZERO), U256::from(42u64))],
+            vec![(pool_h, pool_bc)],
+            &[(tip_num, tip_hash)],
+        );
+
+        let core = RevmCoreInner::new(state_db, 8).unwrap();
+        assert_eq!(core.hot_threads, HOT_POOL_THREADS);
+        assert_eq!(core.bulk_threads, BULK_POOL_THREADS);
+        assert_eq!(shared_hot_pool().current_num_threads(), 4);
+        assert_eq!(shared_bulk_pool().current_num_threads(), 2);
+
+        // Verify Closure and MDBX use the exact same unified `mev-hot-*` pool (never `mdbx-hot-*`)
+        let closure_hot_thread = shared_hot_pool().install(|| {
+            std::thread::current().name().unwrap_or("").to_string()
+        });
+        assert!(
+            closure_hot_thread.starts_with("mev-hot-"),
+            "shared_hot_pool must use mev-hot-* threads, got {closure_hot_thread}"
+        );
+        let shared_bulk_thread = shared_bulk_pool().install(|| {
+            std::thread::current().name().unwrap_or("").to_string()
+        });
+        assert!(
+            shared_bulk_thread.starts_with("mev-bulk-"),
+            "shared_bulk_pool must use mev-bulk-* threads, got {shared_bulk_thread}"
+        );
+
+        // 1. Live `!skip_witness` batch with 80 edges (> old 64 threshold!) MUST route to
+        //    `shared_hot_pool()` (`mev-hot-*`, 4 threads) with `HOT_IN_FLIGHT >= 1`!
+        let edges_80: Vec<WireMdbxDirtyEdgeInput> = (0..80)
+            .map(|i| WireMdbxDirtyEdgeInput {
+                id: Some(format!("live-e-{i}")),
+                from: caller,
+                to: pool_addr,
+                data: Bytes::new(),
+                value: U256::ZERO,
+                gas_limit: 100_000,
+                gas_price: Some(1_000_000_000),
+                recorder: None,
+                recorder_code_bundle_id: None,
+                extra_overrides: vec![],
+            })
+            .collect();
+        let env = WireTargetEnv {
+            number: tip_num + 1,
+            timestamp: 1_798_600_100,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            fee_recipient: Address::repeat_byte(0xfe),
+            prevrandao: None,
+            excess_blob_gas: 0,
+        };
+        let live_req = WireMdbxDirtyEdgeReq {
+            chain_id: 1,
+            parent_hash: tip_hash,
+            target_env: env.clone(),
+            blob_base_fee: None,
+            required_code_bundle_ids: vec![],
+            shared_state_overrides: vec![],
+            default_recorder_code_bundle_id: None,
+            harness_addresses: vec![caller],
+            edges: edges_80.clone(),
+            max_threads: Some(4),
+            deadline_ms_from_now: Some(5_000),
+            skip_witness: false,
+            touched_accounts_aware: true,
+        };
+        let live_resp = core.price_dirty_edges_parallel_core(&live_req).unwrap();
+        assert!(live_resp.ok);
+        assert_eq!(live_resp.results.len(), 80);
+        assert_eq!(
+            live_resp.threads_used as usize, HOT_POOL_THREADS,
+            "live !skip_witness batch >64 edges must use hot pool (4 threads), not bulk (2)"
+        );
+        let live_worker = LAST_DIRTY_EDGE_WORKER_THREAD
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .clone();
+        assert!(
+            live_worker.starts_with("mev-hot-"),
+            "live 80-edge batch must execute on unified mev-hot-* pool (never mdbx-hot-* or mev-bulk-*), got {live_worker}"
+        );
+        assert!(
+            LAST_DIRTY_EDGE_HOT_IN_FLIGHT.load(Ordering::Acquire) >= 1,
+            "live 80-edge batch must hold HotInFlightGuard"
+        );
+
+        // 2. Background `skip_witness: true` batch MUST route to unified `shared_bulk_pool()` (`mev-bulk-*`, 2 threads)!
+        let bulk_req = WireMdbxDirtyEdgeReq {
+            skip_witness: true,
+            max_threads: Some(6),
+            ..live_req
+        };
+        let bulk_resp = core.price_dirty_edges_parallel_core(&bulk_req).unwrap();
+        assert!(bulk_resp.ok);
+        assert_eq!(bulk_resp.results.len(), 80);
+        assert_eq!(
+            bulk_resp.threads_used as usize, BULK_POOL_THREADS,
+            "skip_witness bulk batch must clamp to BULK_POOL_THREADS=2"
+        );
+        let bulk_worker = LAST_DIRTY_EDGE_WORKER_THREAD
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .clone();
+        assert!(
+            bulk_worker.starts_with("mev-bulk-"),
+            "skip_witness bulk batch must execute on unified mev-bulk-* pool (never mdbx-bulk-*), got {bulk_worker}"
+        );
+
+        // 3. Condvar-backed `pause_bulk_if_hot_in_flight` wakes promptly when HotInFlightGuard drops!
+        let hot_guard = HotInFlightGuard::enter();
+        let bulk_started = Instant::now();
+        let wake_handle = std::thread::spawn(|| {
+            let t0 = Instant::now();
+            pause_bulk_if_hot_in_flight(None);
+            t0.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(1));
+        drop(hot_guard);
+        let parked_for = wake_handle.join().unwrap();
+        assert!(
+            parked_for < Duration::from_millis(50) && bulk_started.elapsed() < Duration::from_millis(100),
+            "bulk worker must wake promptly after HotInFlightGuard drops (parked {parked_for:?})"
+        );
+    }
+
+    #[test]
+    fn p0_05_single_worker_hot_tasks_and_closure_stay_inside_shared_hot_pool() {
+        let state_db = Arc::new(StateDb::new_memory_only(StateDbConfig::default()));
+        let tip_num = 26_710_300u64;
+        let tip_hash = B256::repeat_byte(0xb6);
+        let caller = Address::repeat_byte(0x11);
+        let exec_addr = Address::repeat_byte(0x22);
+        let pool_addr = Address::repeat_byte(0x44);
+        let token_addr = Address::repeat_byte(0xc0);
+
+        // Simple pool: SLOAD(0) -> RETURN(32)
+        let pool_code = vec![0x60, 0x00, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+        let pool_bc = build_bytecode(pool_code).unwrap();
+        let pool_h = pool_bc.hash_slow();
+
+        state_db.seed_verified_block_state(
+            tip_num,
+            tip_hash,
+            vec![
+                (
+                    caller,
+                    Some(AccountInfo {
+                        balance: U256::from(10_000_000_000_000_000_000u128),
+                        nonce: 1,
+                        code_hash: KECCAK_EMPTY,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    exec_addr,
+                    Some(AccountInfo {
+                        balance: U256::ZERO,
+                        nonce: 1,
+                        code_hash: pool_h,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    pool_addr,
+                    Some(AccountInfo {
+                        balance: U256::ZERO,
+                        nonce: 1,
+                        code_hash: pool_h,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    token_addr,
+                    Some(AccountInfo {
+                        balance: U256::ZERO,
+                        nonce: 1,
+                        code_hash: KECCAK_EMPTY,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+            ],
+            vec![
+                ((pool_addr, U256::ZERO), U256::from(42u64)),
+                ((token_addr, U256::ZERO), U256::from(1_000_000u64)),
+            ],
+            vec![(pool_h, pool_bc)],
+            &[(tip_num, tip_hash)],
+        );
+
+        let core = Arc::new(RevmCoreInner::new(state_db, 4).unwrap());
+        let env = WireTargetEnv {
+            number: tip_num + 1,
+            timestamp: 1_798_600_200,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            fee_recipient: Address::repeat_byte(0xfe),
+            prevrandao: None,
+            excess_blob_gas: 0,
+        };
+
+        // Run a concurrent 4-thread task on `shared_hot_pool()` while an external caller thread
+        // (simulating N-API libuv worker thread "napi-async-caller") dispatches:
+        //   (1) 1-edge DirtyEdge probe (`edges.len() == 1`, `workers == 1`)
+        //   (2) 1-cycle R3a two-stage call (`cycles.len() == 1`, `workers == 1`)
+        //   (3) 1-call R1 victim simulation
+        // Every single compute closure MUST execute on `mev-hot-*` (NEVER "napi-async-caller")!
+        let hold_done = Arc::new(AtomicBool::new(false));
+        let hold_done_bg = Arc::clone(&hold_done);
+        let bg_closure = std::thread::spawn(move || {
+            shared_hot_pool().install(|| {
+                rayon::scope(|s| {
+                    for _ in 0..HOT_POOL_THREADS {
+                        let flag = Arc::clone(&hold_done_bg);
+                        s.spawn(move |_| {
+                            let name = std::thread::current().name().unwrap_or("").to_string();
+                            assert!(name.starts_with("mev-hot-"), "expected mev-hot-*, got {name}");
+                            while !flag.load(Ordering::Acquire) {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                        });
+                    }
+                });
+            });
+        });
+
+        let core_for_caller = Arc::clone(&core);
+        let hold_done_release = Arc::clone(&hold_done);
+        let caller_handle = std::thread::Builder::new()
+            .name("napi-async-caller".to_string())
+            .spawn(move || {
+                // Release the 4-thread holder shortly after launching so our 1-worker tasks must
+                // actually queue onto `shared_hot_pool()` instead of escaping to `napi-async-caller`!
+                let flag = Arc::clone(&hold_done_release);
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(5));
+                    flag.store(true, Ordering::Release);
+                });
+
+                // (1) 1-edge live DirtyEdge probe (`workers == 1`)
+                let de_resp = core_for_caller
+                    .price_dirty_edges_parallel_core(&WireMdbxDirtyEdgeReq {
+                        chain_id: 1,
+                        parent_hash: tip_hash,
+                        target_env: env.clone(),
+                        blob_base_fee: None,
+                        required_code_bundle_ids: vec![],
+                        shared_state_overrides: vec![],
+                        default_recorder_code_bundle_id: None,
+                        harness_addresses: vec![caller],
+                        edges: vec![WireMdbxDirtyEdgeInput {
+                            id: Some("single-edge".into()),
+                            from: caller,
+                            to: pool_addr,
+                            data: Bytes::new(),
+                            value: U256::ZERO,
+                            gas_limit: 100_000,
+                            gas_price: Some(1_000_000_000),
+                            recorder: None,
+                            recorder_code_bundle_id: None,
+                            extra_overrides: vec![],
+                        }],
+                        max_threads: Some(1),
+                        deadline_ms_from_now: Some(5_000),
+                        skip_witness: false,
+                        touched_accounts_aware: true,
+                    })
+                    .unwrap();
+                assert!(de_resp.ok && de_resp.results[0].status_ok);
+                let de_thread = LAST_DIRTY_EDGE_WORKER_THREAD
+                    .get()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .clone();
+                assert!(
+                    de_thread.starts_with("mev-hot-"),
+                    "1-edge hot dirty-edge probe must run on mev-hot-* (NOT caller thread), got {de_thread}"
+                );
+
+                // (2) 1-cycle R3a two-stage call (`workers == 1`)
+                let r3a_resp = core_for_caller
+                    .execute_r3a_sizing_core(&WireMdbxR3aReq {
+                        chain_id: 1,
+                        parent_hash: tip_hash,
+                        target_env: env.clone(),
+                        blob_base_fee: None,
+                        required_code_bundle_ids: vec![],
+                        state_overrides: vec![],
+                        cycles: vec![WireMdbxR3aCycleInput {
+                            id: Some("single-cycle".into()),
+                            profit_token: token_addr,
+                            executor: exec_addr,
+                            owner: caller,
+                            pre_balance_slot: Some(U256::ZERO),
+                            gas_limit: 100_000,
+                            gas_price: Some(1_000_000_000),
+                            value: U256::ZERO,
+                            max_amount_in: None,
+                            state_overrides: vec![],
+                            body: WireMdbxR3aCycleBody::InlineTemplate {
+                                template_calldata: vec![0u8; 36],
+                                patch_offsets16: vec![4],
+                                patch_offsets32: vec![],
+                                amounts: vec![U256::from(100u64)],
+                            },
+                        }],
+                        max_threads: Some(1),
+                        deadline_ms_from_now: Some(5_000),
+                        two_stage: Some(WireMdbxR3aTwoStageConfig {
+                            enabled: true,
+                            weth_address: token_addr,
+                            min_net_profit_wei: Some(U256::ZERO),
+                            fine_top_k: Some(1),
+                            fine_count: Some(2),
+                        }),
+                    })
+                    .unwrap();
+                assert!(r3a_resp.ok && r3a_resp.cycles.len() == 1);
+                let r3a_thread = LAST_R3A_WORKER_THREAD
+                    .get()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .clone();
+                assert!(
+                    r3a_thread.starts_with("mev-hot-"),
+                    "1-cycle R3a sizing must run on mev-hot-* (NOT caller thread), got {r3a_thread}"
+                );
+
+                // (3) 1-call R1 victim simulation
+                let r1_resp = core_for_caller
+                    .simulate_victim_r1(&R1SimulateRequest {
+                        chain_id: 1,
+                        parent_hash: format!("{tip_hash:#x}"),
+                        target_env: TargetBlockEnvInput {
+                            number: env.number,
+                            timestamp: env.timestamp,
+                            gas_limit: env.gas_limit,
+                            base_fee_per_gas: env.base_fee_per_gas,
+                            fee_recipient: format!("{:#x}", env.fee_recipient),
+                            prevrandao: None,
+                            excess_blob_gas: 0,
+                            blob_base_fee: None,
+                        },
+                        validation: false,
+                        required_code_bundle_ids: vec![],
+                        state_overrides: vec![],
+                        calls: vec![SimCallInput {
+                            from: format!("{caller:#x}"),
+                            to: Some(format!("{pool_addr:#x}")),
+                            data: "0x".to_string(),
+                            value: None,
+                            gas: None,
+                            gas_limit: Some(100_000),
+                            gas_price: Some("0x3b9aca00".to_string()),
+                            max_fee_per_gas: None,
+                            max_priority_fee_per_gas: None,
+                            max_fee_per_blob_gas: None,
+                            nonce: None,
+                            tx_type: None,
+                            access_list: vec![],
+                            blob_versioned_hashes: vec![],
+                            authorization_list: vec![],
+                        }],
+                        fetch_sender_nonce_for: None,
+                        emit_state_diff: false,
+                    })
+                    .unwrap();
+                assert!(r1_resp.ok);
+                let r1_thread = LAST_R1_WORKER_THREAD
+                    .get()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .clone();
+                assert!(
+                    r1_thread.starts_with("mev-hot-"),
+                    "R1 victim simulation must run on mev-hot-* (NOT caller thread), got {r1_thread}"
+                );
+            })
+            .unwrap();
+
+        caller_handle.join().unwrap();
+        bg_closure.join().unwrap();
     }
 }

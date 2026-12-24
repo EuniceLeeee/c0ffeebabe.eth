@@ -69,6 +69,8 @@ pub const MDBX_REQ_FLAG_HAS_DEFAULT_RECORDER_BUNDLE: u8 = 1 << 1; // msg 11
 pub const MDBX_REQ_FLAG_HAS_HARNESS_ADDRS: u8 = 1 << 2; // msg 11
 pub const MDBX_REQ_FLAG_HAS_TWO_STAGE: u8 = 1 << 3; // msg 15
 pub const MDBX_REQ_FLAG_SKIP_WITNESS: u8 = 1 << 4; // msg 11
+// Bit 5 (0x20) stays reserved for backward compatibility with legacy reserved-bit guards.
+pub const MDBX_REQ_FLAG_TOUCHED_ACCOUNTS_AWARE: u8 = 1 << 6; // msg 11
 
 // MDBX common response header flags (msgs 12, 14, 16)
 pub const MDBX_RESP_FLAG_OK: u8 = 1 << 0;
@@ -90,6 +92,8 @@ pub const DE_OUT_HAS_ERROR: u8 = 1 << 2;
 pub const DE_OUT_HAS_ID: u8 = 1 << 3;
 pub const DE_OUT_HAS_WITNESSED_SLOTS: u8 = 1 << 4;
 pub const DE_OUT_UNWITNESSED_ACCOUNT_READ: u8 = 1 << 5;
+pub const DE_OUT_HAS_TOUCHED_ACCOUNTS: u8 = 1 << 6;
+pub const DE_OUT_REVERT_WITNESS_ELIGIBLE: u8 = 1 << 7;
 
 // MDBX R2 response per-envelope outcome flags (msg 14)
 pub const MDBX_R2_ENV_OK: u8 = 1 << 0;
@@ -219,6 +223,7 @@ pub const MAX_CODE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CALLDATA_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_STRING_BYTES: usize = 65_536;
 pub const MAX_WITNESSED_SLOTS: usize = 256;
+pub const MAX_TOUCHED_ACCOUNTS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireError {
@@ -2403,6 +2408,7 @@ pub struct WireMdbxDirtyEdgeReq {
     pub max_threads: Option<usize>,
     pub deadline_ms_from_now: Option<u64>,
     pub skip_witness: bool,
+    pub touched_accounts_aware: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2414,7 +2420,9 @@ pub struct WireMdbxDirtyEdgeOutcome {
     pub return_data: Bytes,
     pub error: Option<String>,
     pub witnessed_slots: Vec<(Address, B256)>,
+    pub touched_accounts: Vec<Address>,
     pub unwitnessed_account_read: bool,
+    pub revert_witness_eligible: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2740,6 +2748,9 @@ pub fn encode_mdbx_dirty_edge_req(req: &WireMdbxDirtyEdgeReq) -> Vec<u8> {
     if req.skip_witness {
         flags |= MDBX_REQ_FLAG_SKIP_WITNESS;
     }
+    if req.touched_accounts_aware {
+        flags |= MDBX_REQ_FLAG_TOUCHED_ACCOUNTS_AWARE;
+    }
     w.write_header(MSG_MDBX_DIRTY_EDGE_REQ, flags);
     w.write_u64(req.chain_id);
     w.write_b256(&req.parent_hash);
@@ -2823,7 +2834,8 @@ pub fn decode_mdbx_dirty_edge_req(buf: &[u8]) -> WireResult<WireMdbxDirtyEdgeReq
     let allowed_flags = MDBX_REQ_FLAG_HAS_BLOB_BASE_FEE
         | MDBX_REQ_FLAG_HAS_DEFAULT_RECORDER_BUNDLE
         | MDBX_REQ_FLAG_HAS_HARNESS_ADDRS
-        | MDBX_REQ_FLAG_SKIP_WITNESS;
+        | MDBX_REQ_FLAG_SKIP_WITNESS
+        | MDBX_REQ_FLAG_TOUCHED_ACCOUNTS_AWARE;
     if (flags & !allowed_flags) != 0 {
         return Err(WireError::InvalidEnumTag {
             label: "mdbx_dirty_edge_req_flags",
@@ -2831,6 +2843,7 @@ pub fn decode_mdbx_dirty_edge_req(buf: &[u8]) -> WireResult<WireMdbxDirtyEdgeReq
         });
     }
     let skip_witness = (flags & MDBX_REQ_FLAG_SKIP_WITNESS) != 0;
+    let touched_accounts_aware = (flags & MDBX_REQ_FLAG_TOUCHED_ACCOUNTS_AWARE) != 0;
     let chain_id = r.read_u64()?;
     let parent_hash = r.read_b256()?;
     let target_env = read_target_env(&mut r)?;
@@ -2956,6 +2969,7 @@ pub fn decode_mdbx_dirty_edge_req(buf: &[u8]) -> WireResult<WireMdbxDirtyEdgeReq
         max_threads,
         deadline_ms_from_now,
         skip_witness,
+        touched_accounts_aware,
     })
 }
 
@@ -2988,9 +3002,22 @@ pub fn encode_mdbx_dirty_edge_resp(resp: &WireMdbxDirtyEdgeResp) -> Vec<u8> {
 
     w.write_u32(resp.results.len() as u32);
     for res in &resp.results {
-        let overflow = res.witnessed_slots.len() > MAX_WITNESSED_SLOTS;
-        let unwitnessed = res.unwitnessed_account_read || overflow;
-        let emit_slots = res.ok && res.status_ok && !unwitnessed && !res.witnessed_slots.is_empty();
+        let slots_overflow = res.witnessed_slots.len() > MAX_WITNESSED_SLOTS;
+        let touched_overflow = res.touched_accounts.len() > MAX_TOUCHED_ACCOUNTS;
+        let unwitnessed = res.unwitnessed_account_read || slots_overflow || touched_overflow;
+        // G4 anti-poisoning Guardrails 1-3: Revert witnesses are ONLY eligible for authentic
+        // `revert` outcomes (NEVER Halt/OOG/timeout/MDBX error) with explicit non-empty
+        // `touched_accounts` and `witnessed_slots`.
+        let revert_eligible = !res.status_ok
+            && res.revert_witness_eligible
+            && res.error.as_deref() == Some("revert")
+            && !res.touched_accounts.is_empty();
+        let emit_slots = res.ok
+            && !unwitnessed
+            && !res.witnessed_slots.is_empty()
+            && (res.status_ok || revert_eligible);
+        let emit_touched = emit_slots && !res.touched_accounts.is_empty();
+        let emit_revert_eligible = emit_slots && revert_eligible;
         let mut rf = 0u8;
         if res.ok {
             rf |= DE_OUT_OK;
@@ -3010,6 +3037,12 @@ pub fn encode_mdbx_dirty_edge_resp(resp: &WireMdbxDirtyEdgeResp) -> Vec<u8> {
         if unwitnessed {
             rf |= DE_OUT_UNWITNESSED_ACCOUNT_READ;
         }
+        if emit_touched {
+            rf |= DE_OUT_HAS_TOUCHED_ACCOUNTS;
+        }
+        if emit_revert_eligible {
+            rf |= DE_OUT_REVERT_WITNESS_ELIGIBLE;
+        }
         w.write_u8(rf);
         if let Some(id) = &res.id {
             w.write_string_u16(id);
@@ -3024,6 +3057,12 @@ pub fn encode_mdbx_dirty_edge_resp(resp: &WireMdbxDirtyEdgeResp) -> Vec<u8> {
             for (addr, slot) in &res.witnessed_slots {
                 w.write_address(addr);
                 w.write_b256(slot);
+            }
+        }
+        if emit_touched {
+            w.write_u16(res.touched_accounts.len() as u16);
+            for addr in &res.touched_accounts {
+                w.write_address(addr);
             }
         }
     }
@@ -3058,12 +3097,6 @@ pub fn decode_mdbx_dirty_edge_resp(buf: &[u8]) -> WireResult<WireMdbxDirtyEdgeRe
     let mut results = Vec::with_capacity(bounded_cap(res_count, r.remaining(), 13));
     for _ in 0..res_count {
         let rf = r.read_u8()?;
-        if (rf & !0x3f) != 0 {
-            return Err(WireError::InvalidEnumTag {
-                label: "mdbx_dirty_edge_out_flags",
-                tag: rf,
-            });
-        }
         let id = if (rf & DE_OUT_HAS_ID) != 0 {
             Some(r.read_string_u16("dirty_edge_out_id")?)
         } else {
@@ -3076,7 +3109,7 @@ pub fn decode_mdbx_dirty_edge_resp(buf: &[u8]) -> WireResult<WireMdbxDirtyEdgeRe
         } else {
             None
         };
-        let witnessed_slots = if (rf & DE_OUT_HAS_WITNESSED_SLOTS) != 0 {
+        let raw_witnessed_slots = if (rf & DE_OUT_HAS_WITNESSED_SLOTS) != 0 {
             let slot_count = r.read_u16()? as usize;
             if slot_count > MAX_WITNESSED_SLOTS {
                 return Err(WireError::CountLimitExceeded {
@@ -3093,15 +3126,50 @@ pub fn decode_mdbx_dirty_edge_resp(buf: &[u8]) -> WireResult<WireMdbxDirtyEdgeRe
         } else {
             Vec::new()
         };
+        let raw_touched_accounts = if (rf & DE_OUT_HAS_TOUCHED_ACCOUNTS) != 0 {
+            let acct_count = r.read_u16()? as usize;
+            if acct_count > MAX_TOUCHED_ACCOUNTS {
+                return Err(WireError::CountLimitExceeded {
+                    label: "touched_accounts",
+                    count: acct_count,
+                    max: MAX_TOUCHED_ACCOUNTS,
+                });
+            }
+            let mut addrs = Vec::with_capacity(bounded_cap(acct_count, r.remaining(), 20));
+            for _ in 0..acct_count {
+                addrs.push(r.read_address()?);
+            }
+            addrs
+        } else {
+            Vec::new()
+        };
+        let ok = (rf & DE_OUT_OK) != 0;
+        let status_ok = (rf & DE_OUT_STATUS_OK) != 0;
+        let unwitnessed_account_read = (rf & DE_OUT_UNWITNESSED_ACCOUNT_READ) != 0;
+        let revert_eligible = !status_ok
+            && (rf & DE_OUT_REVERT_WITNESS_ELIGIBLE) != 0
+            && error.as_deref() == Some("revert")
+            && !raw_touched_accounts.is_empty();
+        let emit_witness = ok
+            && !unwitnessed_account_read
+            && !raw_witnessed_slots.is_empty()
+            && (status_ok || revert_eligible);
+        let (witnessed_slots, touched_accounts, revert_witness_eligible) = if emit_witness {
+            (raw_witnessed_slots, raw_touched_accounts, revert_eligible)
+        } else {
+            (Vec::new(), Vec::new(), false)
+        };
         results.push(WireMdbxDirtyEdgeOutcome {
             id,
-            ok: (rf & DE_OUT_OK) != 0,
-            status_ok: (rf & DE_OUT_STATUS_OK) != 0,
+            ok,
+            status_ok,
             gas_used,
             return_data,
             error,
             witnessed_slots,
-            unwitnessed_account_read: (rf & DE_OUT_UNWITNESSED_ACCOUNT_READ) != 0,
+            touched_accounts,
+            unwitnessed_account_read,
+            revert_witness_eligible,
         });
     }
     r.finish()?;
@@ -4665,11 +4733,13 @@ mod tests {
             max_threads: Some(8),
             deadline_ms_from_now: Some(250),
             skip_witness: false,
+            touched_accounts_aware: false,
         };
         let enc_de_req = encode_mdbx_dirty_edge_req(&de_req);
         assert_eq!(decode_mdbx_dirty_edge_req(&enc_de_req).unwrap(), de_req);
 
-        // Verify MDBX_REQ_FLAG_SKIP_WITNESS round-trips with zero extra bytes & preserves legacy compat
+        // Verify MDBX_REQ_FLAG_SKIP_WITNESS & MDBX_REQ_FLAG_TOUCHED_ACCOUNTS_AWARE round-trip
+        // with zero extra bytes & preserve legacy compatibility
         let mut de_req_skip = de_req.clone();
         de_req_skip.skip_witness = true;
         let enc_de_req_skip = encode_mdbx_dirty_edge_req(&de_req_skip);
@@ -4677,16 +4747,31 @@ mod tests {
         assert_eq!(enc_de_req_skip[7], enc_de_req[7] | MDBX_REQ_FLAG_SKIP_WITNESS);
         assert_eq!(decode_mdbx_dirty_edge_req(&enc_de_req_skip).unwrap(), de_req_skip);
 
-        // Reserved bit 3 (MSG 15 only) and bit 5 must still be rejected on MSG 11
-        let mut bad_de_flags = enc_de_req_skip.clone();
-        bad_de_flags[7] |= MDBX_REQ_FLAG_HAS_TWO_STAGE;
-        assert!(matches!(
-            decode_mdbx_dirty_edge_req(&bad_de_flags),
-            Err(WireError::InvalidEnumTag {
-                label: "mdbx_dirty_edge_req_flags",
-                ..
-            })
-        ));
+        let mut de_req_aware = de_req.clone();
+        de_req_aware.touched_accounts_aware = true;
+        let enc_de_req_aware = encode_mdbx_dirty_edge_req(&de_req_aware);
+        assert_eq!(enc_de_req_aware.len(), enc_de_req.len());
+        assert_eq!(
+            enc_de_req_aware[7],
+            enc_de_req[7] | MDBX_REQ_FLAG_TOUCHED_ACCOUNTS_AWARE
+        );
+        assert_eq!(
+            decode_mdbx_dirty_edge_req(&enc_de_req_aware).unwrap(),
+            de_req_aware
+        );
+
+        // Reserved bits 3 (MSG 15 only), 5 (0x20), and 7 (0x80) must still be rejected on MSG 11
+        for reserved_bit in [MDBX_REQ_FLAG_HAS_TWO_STAGE, 1 << 5, 1 << 7] {
+            let mut bad_de_flags = enc_de_req_skip.clone();
+            bad_de_flags[7] |= reserved_bit;
+            assert!(matches!(
+                decode_mdbx_dirty_edge_req(&bad_de_flags),
+                Err(WireError::InvalidEnumTag {
+                    label: "mdbx_dirty_edge_req_flags",
+                    ..
+                })
+            ));
+        }
 
         let de_resp = WireMdbxDirtyEdgeResp {
             ok: true,
@@ -4707,7 +4792,12 @@ mod tests {
                         (Address::repeat_byte(0x77), B256::ZERO),
                         (Address::repeat_byte(0x88), B256::repeat_byte(0x01)),
                     ],
+                    touched_accounts: vec![
+                        Address::repeat_byte(0x77),
+                        Address::repeat_byte(0x88),
+                    ],
                     unwitnessed_account_read: false,
+                    revert_witness_eligible: false,
                 },
                 WireMdbxDirtyEdgeOutcome {
                     id: None,
@@ -4717,7 +4807,24 @@ mod tests {
                     return_data: Bytes::from_static(&[0x08, 0xc3, 0x79, 0xa0]),
                     error: Some("revert".to_string()),
                     witnessed_slots: vec![],
+                    touched_accounts: vec![],
                     unwitnessed_account_read: true,
+                    revert_witness_eligible: false,
+                },
+                WireMdbxDirtyEdgeOutcome {
+                    id: Some("p-det-revert".to_string()),
+                    ok: true,
+                    status_ok: false,
+                    gas_used: 62_000,
+                    return_data: Bytes::from_static(&[0x08, 0xc3, 0x79, 0xa0]),
+                    error: Some("revert".to_string()),
+                    witnessed_slots: vec![(Address::repeat_byte(0x77), B256::ZERO)],
+                    touched_accounts: vec![
+                        Address::repeat_byte(0x77),
+                        Address::repeat_byte(0x99),
+                    ],
+                    unwitnessed_account_read: false,
+                    revert_witness_eligible: true,
                 },
             ],
             l2_mdbx_reads: 42,
@@ -5028,7 +5135,9 @@ mod tests {
                 return_data: Bytes::from_static(&[0x01]),
                 error: None,
                 witnessed_slots: slots_257,
+                touched_accounts: vec![Address::repeat_byte(0x77)],
                 unwitnessed_account_read: false,
+                revert_witness_eligible: false,
             }],
             l2_mdbx_reads: 1,
             exec_ms: 0.5,
@@ -5037,6 +5146,85 @@ mod tests {
         assert_eq!(dec_overflow_fail_closed.results.len(), 1);
         assert!(dec_overflow_fail_closed.results[0].unwitnessed_account_read);
         assert!(dec_overflow_fail_closed.results[0].witnessed_slots.is_empty());
+        assert!(dec_overflow_fail_closed.results[0].touched_accounts.is_empty());
+
+        // 5c. touched_accounts overflow (> MAX_TOUCHED_ACCOUNTS = 256) rejected on decode AND
+        //     fails closed on encode; Halt/OOG with revert_witness_eligible=true strips witness!
+        let mut ta_overflow_w = WireWriter::with_capacity(128);
+        ta_overflow_w.write_header(MSG_MDBX_DIRTY_EDGE_RESP, MDBX_RESP_FLAG_OK);
+        ta_overflow_w.write_u32(1);
+        ta_overflow_w.write_u64(0);
+        ta_overflow_w.write_f64(0.1);
+        ta_overflow_w.write_u16(0);
+        ta_overflow_w.write_u32(1);
+        ta_overflow_w.write_u8(
+            DE_OUT_OK | DE_OUT_STATUS_OK | DE_OUT_HAS_WITNESSED_SLOTS | DE_OUT_HAS_TOUCHED_ACCOUNTS,
+        );
+        ta_overflow_w.write_u64(21_000);
+        ta_overflow_w.write_bytes_u32(&[]);
+        ta_overflow_w.write_u16(1);
+        ta_overflow_w.write_address(&Address::repeat_byte(0x77));
+        ta_overflow_w.write_b256(&B256::ZERO);
+        ta_overflow_w.write_u16((MAX_TOUCHED_ACCOUNTS + 1) as u16); // 257 > 256!
+        assert!(matches!(
+            decode_mdbx_dirty_edge_resp(&ta_overflow_w.into_vec()),
+            Err(WireError::CountLimitExceeded {
+                label: "touched_accounts",
+                count: 257,
+                max: 256
+            })
+        ));
+
+        let accts_257: Vec<Address> = (0u32..=(MAX_TOUCHED_ACCOUNTS as u32))
+            .map(|i| {
+                let mut raw = [0u8; 20];
+                raw[16..20].copy_from_slice(&i.to_be_bytes());
+                Address::from(raw)
+            })
+            .collect();
+        let enc_ta_overflow = encode_mdbx_dirty_edge_resp(&WireMdbxDirtyEdgeResp {
+            ok: true,
+            stale_tip: false,
+            state_masking_active: false,
+            fallback_reason: None,
+            missing_code_bundle_ids: vec![],
+            threads_used: 1,
+            results: vec![
+                WireMdbxDirtyEdgeOutcome {
+                    id: Some("ta-257".to_string()),
+                    ok: true,
+                    status_ok: true,
+                    gas_used: 50_000,
+                    return_data: Bytes::from_static(&[0x01]),
+                    error: None,
+                    witnessed_slots: vec![(Address::repeat_byte(0x77), B256::ZERO)],
+                    touched_accounts: accts_257,
+                    unwitnessed_account_read: false,
+                    revert_witness_eligible: false,
+                },
+                WireMdbxDirtyEdgeOutcome {
+                    id: Some("halt-must-not-cache".to_string()),
+                    ok: true,
+                    status_ok: false,
+                    gas_used: 50_000,
+                    return_data: Bytes::new(),
+                    error: Some("halt: OutOfGas".to_string()),
+                    witnessed_slots: vec![(Address::repeat_byte(0x77), B256::ZERO)],
+                    touched_accounts: vec![Address::repeat_byte(0x77)],
+                    unwitnessed_account_read: false,
+                    revert_witness_eligible: true,
+                },
+            ],
+            l2_mdbx_reads: 1,
+            exec_ms: 0.5,
+        });
+        let dec_ta_overflow = decode_mdbx_dirty_edge_resp(&enc_ta_overflow).unwrap();
+        assert!(dec_ta_overflow.results[0].unwitnessed_account_read);
+        assert!(dec_ta_overflow.results[0].witnessed_slots.is_empty());
+        assert!(dec_ta_overflow.results[0].touched_accounts.is_empty());
+        assert!(!dec_ta_overflow.results[1].revert_witness_eligible);
+        assert!(dec_ta_overflow.results[1].witnessed_slots.is_empty());
+        assert!(dec_ta_overflow.results[1].touched_accounts.is_empty());
 
         // 6. Wrong message kind rejected cleanly!
         assert!(matches!(

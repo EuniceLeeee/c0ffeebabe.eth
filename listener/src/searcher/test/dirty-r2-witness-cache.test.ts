@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { createServer, type Server } from "node:http";
 import test from "node:test";
-import { ethers } from "ethers";
+import { ethers, hexlify } from "ethers";
+import { RuntimeAmountProgram } from "../../adapters/runtime-amount-program.js";
 import { ADDR } from "../../shared/constants/addresses.js";
 import { loadBotVmRuntimeCode } from "../../shared/executor/botvm-executor.js";
 import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
@@ -26,7 +28,14 @@ import {
   readMergedStateDiffSlot,
   witnessMatchesSnapshot,
 } from "../runtime/backrun-victim-runtime.js";
-import type { EthSimulateV1Simulator } from "../simulator/eth-simulate-v1.js";
+import { EthSimulateV1Simulator } from "../simulator/eth-simulate-v1.js";
+import type {
+  MdbxDirtyEdgeBatchResult,
+  MdbxDirtyEdgeProbeInput,
+  RustRevmStateBridge,
+} from "../simulator/rust-revm-state-bridge.js";
+import { STARTUP_BATCH_ITEM_GAS_CAP } from "../simulator/startup-prefix-batch-probe.js";
+import { compileStartupPrefix, type StartupPrefixInput } from "../simulator/startup-prefix-program.js";
 import { computeStateDiffDigest, type SanitizedStateDiffOverrides } from "../simulator/state-diff-override.js";
 
 const E18 = 10n ** 18n;
@@ -677,11 +686,22 @@ test("Invariant 5: unwitnessedEdgeIds, empty witnessedSlots, and missing witness
         ["edgeValid", [[FEEDER_DA7A, SLOT_A]]],
       ]),
       unwitnessedEdgeIds: ["edgeUnwitnessed", "edgeFailedUnwitnessed"],
+      failureKindByEdgeId: new Map([
+        ["edgeFailedUnwitnessed", "revert"],
+        ["edgeFailedMissing", "revert"],
+        ["edgeFailedWitnessed", "revert"],
+      ]),
+      touchedAccountsByEdgeId: new Map([
+        ["edgeFailedUnwitnessed", [FEEDER_DA7A]],
+        ["edgeFailedMissing", [FEEDER_DA7A]],
+        ["edgeFailedWitnessed", [FEEDER_DA7A]],
+      ]),
     },
     expand,
   );
 
-  // Frame 1b: identical snapshot -> depDigest/witness hits for all 4 quoted + cached failure for all 3 failed
+  // Frame 1b: identical snapshot -> depDigest/witness hits for all 4 quoted + witness-backed deterministic revert;
+  // unwitnessed/empty-witness failed probes MUST NOT poison the cache even on unchanged depDigest (v2.5 Revert 3-guard).
   const planSame = cache.prepareSnapshot({
     snapshot: snap1,
     head: BASE_HEAD,
@@ -691,10 +711,11 @@ test("Invariant 5: unwitnessedEdgeIds, empty witnessedSlots, and missing witness
   });
   assert.equal(planSame.status, "ready");
   if (planSame.status !== "ready") throw new Error("expected ready");
-  assert.deepEqual(planSame.dirtyStateDiffEdgeIds, []);
+  assert.deepEqual(
+    [...planSame.dirtyStateDiffEdgeIds].sort(),
+    ["edgeFailedMissing", "edgeFailedUnwitnessed"],
+  );
   assert.equal(planSame.preCachedQuotes.length, 4);
-  assert.equal(planSame.disabledEdgeIds.includes("edgeFailedUnwitnessed"), true);
-  assert.equal(planSame.disabledEdgeIds.includes("edgeFailedMissing"), true);
   assert.equal(planSame.disabledEdgeIds.includes("edgeFailedWitnessed"), true);
   assert.equal(cache.witnessCacheHits, 0, "exact depDigest match must not count as witnessCacheHit");
 
@@ -1443,4 +1464,537 @@ test("VictimOverlayEvaluator witness plumbing forwards witnessedSlotsByEdgeId & 
   assert.deepEqual(mSalvage.witnessedSlotsByEdgeId?.get("e1"), [[FEEDER_DA7A, SLOT_A]]);
   assert.equal(mSalvage.witnessedSlotsByEdgeId?.has("e2"), false);
   assert.deepEqual(mSalvage.unwitnessedEdgeIds, ["e2"]);
+});
+
+test("Wave A R2 P0-04 end-to-end (EthSimulateV1Simulator -> VictimOverlayEvaluator -> PropAmmBlockQuoteCache): strict revertWitnessEligible gating, zero_out/nearGasCap/halt never negative-cached, Case A/B deterministic reverts reused & invalidated on balance/nonce/code/stateClear", async () => {
+  const STARTUP_BATCH_MAGIC = 0xba7c0001n;
+  const wordRaw = (n: bigint): string => n.toString(16).padStart(64, "0");
+  const encodeBatchSuccess = (
+    compiled: ReturnType<typeof compileStartupPrefix>,
+    amountOutHop0: bigint,
+    gasUsed = 120_000n,
+  ): string => {
+    const receiptWords =
+      wordRaw(BigInt(compiled.fundingContext)) +
+      wordRaw(compiled.amount) +
+      wordRaw(compiled.amount) +
+      wordRaw(compiled.amount) +
+      wordRaw(0n) +
+      wordRaw(compiled.amount) +
+      wordRaw(amountOutHop0) +
+      wordRaw(compiled.amount);
+    const bodySize = BigInt(128 + 2 * 128);
+    return (
+      "0x" +
+      wordRaw(1n) +
+      wordRaw(bodySize) +
+      wordRaw(STARTUP_BATCH_MAGIC) +
+      wordRaw(1n) +
+      wordRaw(gasUsed) +
+      wordRaw(2n) +
+      receiptWords
+    );
+  };
+  const encodeBatchRevert = (gasUsed: bigint): string => {
+    const bodySize = 128n;
+    return (
+      "0x" +
+      wordRaw(1n) +
+      wordRaw(bodySize) +
+      wordRaw(STARTUP_BATCH_MAGIC) +
+      wordRaw(0n) +
+      wordRaw(gasUsed) +
+      wordRaw(0n)
+    );
+  };
+
+  // Start lightweight mock JSON-RPC server ONLY to serve standalone RPC fallbacks
+  // (e.g. nearGasCap / unverified outer halt) while asserting Case A & Case B never hit RPC.
+  const E2E_HEAD: BackrunBlockHeader = { ...BASE_HEAD, gasUsed: 15_000_000n };
+  let rpcSimCallCount = 0;
+  const rpcRawBodies: string[] = [];
+  const rpcServer: Server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.from(c));
+    const rawBody = Buffer.concat(chunks).toString("utf8");
+    rpcRawBodies.push(rawBody.toLowerCase());
+    const payload = JSON.parse(rawBody) as {
+      id: number;
+      method: string;
+      params: unknown[];
+    };
+    rpcSimCallCount++;
+    const simReq = payload.params[0] as {
+      blockStateCalls: Array<{
+        blockOverrides: { number: string; time: string; gasLimit: string; baseFeePerGas: string };
+        calls: unknown[];
+      }>;
+    };
+    const pinned = payload.params[1] as { blockHash: string };
+    const ov = simReq.blockStateCalls[0]!.blockOverrides;
+    const callCount = simReq.blockStateCalls[0]!.calls.length;
+    const result = [
+      {
+        parentHash: pinned.blockHash,
+        number: ov.number,
+        timestamp: ov.time,
+        gasLimit: ov.gasLimit,
+        baseFeePerGas: ov.baseFeePerGas,
+        calls: Array.from({ length: callCount }, () => ({
+          status: "0x0",
+          gasUsed: "0x15000",
+          returnData: "0x",
+          error: { code: 3, message: "execution reverted", data: "0x" },
+        })),
+      },
+    ];
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: payload.id, result }));
+  });
+  await new Promise<void>((resolve) => rpcServer.listen(0, "127.0.0.1", resolve));
+  const rpcAddr = rpcServer.address();
+  assert(rpcAddr && typeof rpcAddr === "object");
+  const rpcUrl = `http://127.0.0.1:${rpcAddr.port}`;
+
+  try {
+    const ALL_EDGES = [
+      "edge_quoted",
+      "edge_zero",
+      "edge_near_gas",
+      "edge_det_inner_rev",
+      "edge_det_outer_rev",
+      "edge_unverified_outer_halt",
+    ] as const;
+    type TestEdgeId = (typeof ALL_EDGES)[number];
+
+    const graph = new BackrunOverlayGraph({
+      hopTokensPerStep: 0,
+      sessionFactory: createStubNativeGraphSession,
+    });
+    const tokenEdges = ALL_EDGES.map((id, i) =>
+      Object.freeze({
+        id,
+        canonicalEdgeId: id as TokenEdge["canonicalEdgeId"],
+        instanceKey: `${FEEDER_DA7A}:0x9908fc8${i}`,
+        adapterId: `selector-9908fc8${i}`,
+        target: FEEDER_DA7A,
+        tokenIn: ADDR.WETH.toLowerCase(),
+        tokenOut: TOKEN_A,
+        conversion: true,
+        leavesStandingPosition: false,
+        slotKind: "swap",
+        protocolAction: "swap",
+      } as unknown as TokenEdge),
+    );
+    graph.applyPricing({
+      sourceBlock: BASE_HEAD.number,
+      sourceBlockHash: BASE_HEAD.hash,
+      generation: 1,
+      graph: { id: `p004-e2e:${BASE_HEAD.number}`, edges: Object.freeze(tokenEdges) },
+      effectiveMids: {
+        complete: true,
+        source: { number: BASE_HEAD.number, hash: BASE_HEAD.hash, generation: 1 },
+        rows: new Map(),
+      },
+    } as unknown as BlockScanStateSnapshot);
+
+    const startupInputsByEdge = new Map<TestEdgeId, StartupPrefixInput>();
+    const compiledByEdge = new Map<TestEdgeId, ReturnType<typeof compileStartupPrefix>>();
+    const selectorHexByEdge = new Map<TestEdgeId, string>();
+    for (let i = 0; i < ALL_EDGES.length; i++) {
+      const eid = ALL_EDGES[i]!;
+      const sel = `1234567${i}`;
+      selectorHexByEdge.set(eid, sel);
+      const legProg = hexlify(
+        new RuntimeAmountProgram()
+          .directCall(FEEDER_DA7A, `0x${sel}`)
+          .bytes(),
+      );
+      const inp: StartupPrefixInput = {
+        amount: E18,
+        legs: [{ tokenIn: ADDR.WETH.toLowerCase(), tokenOut: TOKEN_A, program: legProg }],
+        maxInputPathHops: 4,
+      };
+      startupInputsByEdge.set(eid, inp);
+      compiledByEdge.set(eid, compileStartupPrefix(inp, EXECUTOR));
+    }
+
+    let currentProbeOrder: TestEdgeId[] = [];
+    const mdbxBatchesSeen: TestEdgeId[][] = [];
+    const mockBridge = {
+      available: true,
+      registerCodeBundle: (code: string) => `bundle_${code.length}_${code.slice(0, 10)}`,
+      tryPriceDirtyEdgesParallel: async (req: {
+        readonly edges: readonly MdbxDirtyEdgeProbeInput[];
+      }): Promise<MdbxDirtyEdgeBatchResult> => {
+        const edgeIdsInBatch = req.edges.map((e) => {
+          const idx = Number.parseInt(e.id.slice(1), 10);
+          return currentProbeOrder[idx]!;
+        });
+        mdbxBatchesSeen.push(edgeIdsInBatch);
+        return {
+          kind: "executed",
+          threadsUsed: 2,
+          l2MdbxReads: edgeIdsInBatch.length,
+          execMs: 0.4,
+          results: req.edges.map((e, i) => {
+            const eid = edgeIdsInBatch[i]!;
+            const compiled = compiledByEdge.get(eid)!;
+            if (eid === "edge_quoted") {
+              return {
+                id: e.id,
+                ok: true,
+                status: "0x1",
+                gasUsed: "0x20000",
+                returnData: encodeBatchSuccess(compiled, 2_500n * 10n ** 6n),
+                witnessedSlots: [[FEEDER_DA7A, SLOT_A]],
+                touchedAccounts: [FEEDER_DA7A],
+                unwitnessedAccountRead: false,
+              };
+            }
+            if (eid === "edge_zero") {
+              // BatchProbe outer 0x1, inner ok=1 with amountOut=0n (`zero_out`) -> NEVER negative-cached!
+              return {
+                id: e.id,
+                ok: true,
+                status: "0x1",
+                gasUsed: "0x18000",
+                returnData: encodeBatchSuccess(compiled, 0n),
+                witnessedSlots: [[FEEDER_DA7A, SLOT_A]],
+                touchedAccounts: [FEEDER_DA7A],
+                unwitnessedAccountRead: false,
+              };
+            }
+            if (eid === "edge_near_gas") {
+              // BatchProbe outer 0x1, inner revert near gasCap -> nearGasCap=true -> fallback, NEVER negative-cached!
+              return {
+                id: e.id,
+                ok: true,
+                status: "0x1",
+                gasUsed: "0x300000",
+                returnData: encodeBatchRevert(STARTUP_BATCH_ITEM_GAS_CAP - 50_000n),
+                witnessedSlots: [[FEEDER_DA7A, SLOT_A]],
+                touchedAccounts: [FEEDER_DA7A],
+                unwitnessedAccountRead: false,
+              };
+            }
+            if (eid === "edge_det_inner_rev") {
+              // Case A: BatchProbe outer 0x1, inner deterministic revert (!nearGasCap) with full slot+account witness!
+              return {
+                id: e.id,
+                ok: true,
+                status: "0x1",
+                gasUsed: "0x18000",
+                returnData: encodeBatchRevert(95_000n),
+                witnessedSlots: [[FEEDER_DA7A, SLOT_A]],
+                touchedAccounts: [FEEDER_DA7A, ADDR_B],
+                unwitnessedAccountRead: false,
+              };
+            }
+            if (eid === "edge_det_outer_rev") {
+              // Case B: Verified deterministic native top-level REVM Revert (status 0x0, error="revert", revertWitnessEligible=true)
+              return {
+                id: e.id,
+                ok: true,
+                status: "0x0",
+                error: "revert",
+                gasUsed: "0x14000",
+                returnData: "0x",
+                witnessedSlots: [[FEEDER_DA7A, SLOT_C]],
+                touchedAccounts: [FEEDER_DA7A, POOL_B],
+                unwitnessedAccountRead: false,
+                revertWitnessEligible: true,
+              };
+            }
+            // edge_unverified_outer_halt: outer halt / revertWitnessEligible=false -> fallback, NEVER negative-cached!
+            return {
+              id: e.id,
+              ok: true,
+              status: "0x0",
+              error: "halt",
+              gasUsed: "0x14000",
+              returnData: "0x",
+              witnessedSlots: [[FEEDER_DA7A, SLOT_C]],
+              touchedAccounts: [FEEDER_DA7A, POOL_B],
+              unwitnessedAccountRead: false,
+              revertWitnessEligible: false,
+            };
+          }),
+        };
+      },
+    } as unknown as RustRevmStateBridge;
+
+    const realSim = new EthSimulateV1Simulator(
+      rpcUrl,
+      EXECUTOR,
+      OWNER,
+      loadBotVmRuntimeCode(OWNER),
+      false,
+      undefined,
+      { mdbxBridge: mockBridge },
+    );
+
+    const evaluator = new VictimOverlayEvaluator({
+      getOwnerAvailableEthWei: () => 100n * E18,
+      graph,
+      rpc: { postSingle: async () => ({ id: 1, result: [] }), postBatch: async () => [] },
+      classifyVictimLogs: () => ({ pools: [], tokenEdges: [] }),
+      standingMarkerPath: "/nonexistent/credit-live.marker",
+      routeCompiler: {
+        executorAddress: EXECUTOR,
+        ownerAddress: OWNER,
+        supportedFundingTokens: [ADDR.WETH],
+        simulator: realSim,
+        compileStartupPrefixInput: (edgeId: string) => startupInputsByEdge.get(edgeId as TestEdgeId) ?? null,
+      },
+      evalBudgetMs: 1_000,
+    });
+
+    const cache = new PropAmmBlockQuoteCache();
+    const expand = (ids: Iterable<string>) => new Set(ids);
+    const resolveAddrs = (addrs: readonly string[]) => ({
+      edgeIds: addrs.some((a) => a.toLowerCase() === FEEDER_DA7A) ? [...ALL_EDGES] : [],
+      skippedBlockMismatch: false,
+    });
+
+    const makeSnap = (
+      seq: number,
+      slots: Record<string, string>,
+      extraAccounts?: Record<string, Record<string, unknown>>,
+    ): BuilderStateStreamSnapshot => {
+      const merged: Record<string, Record<string, unknown>> = {
+        [FEEDER_DA7A]: Object.freeze({ ...slots }),
+        ...(extraAccounts ?? {}),
+      };
+      const frozenDiff = Object.freeze(merged) as unknown as SanitizedStateDiffOverrides;
+      const digest = computeStateDiffDigest(frozenDiff);
+      return makeManualSnapshot({
+        seq,
+        mergedStateDiff: frozenDiff,
+        venues: [
+          {
+            venueKey: `quote:${FEEDER_DA7A}`,
+            quoteAddress: FEEDER_DA7A,
+            maker: "MakerE2E",
+            pricedAddresses: [FEEDER_DA7A],
+            stateDiffAddresses: [FEEDER_DA7A],
+            stateDiff: frozenDiff,
+            inputDigest: digest,
+            updatedAtMs: BASE_HEAD.timestamp * 1_000 + seq * 100,
+            expiresAtMs: BASE_HEAD.timestamp * 1_000 + 10_000,
+          },
+        ],
+        pricedAddresses: [FEEDER_DA7A],
+        stateDiffAddresses: [FEEDER_DA7A],
+        feeRecipient: FEE_RECIPIENT_A,
+      });
+    };
+
+    // --- FRAME 1: Probe all 6 edges through real EthSimulateV1Simulator -> VictimOverlayEvaluator -> PropAmmBlockQuoteCache ---
+    const snap1 = makeSnap(1, { [SLOT_A]: VAL_1, [SLOT_B]: VAL_B1, [SLOT_C]: VAL_3 });
+    const plan1 = cache.prepareSnapshot({
+      snapshot: snap1,
+      head: E2E_HEAD,
+      graphGeneration: 1,
+      expandRelatedEdgeIds: expand,
+      resolveEdgesForAddresses: resolveAddrs,
+    });
+    assert.equal(plan1.status, "ready");
+    if (plan1.status !== "ready") throw new Error("expected ready");
+    currentProbeOrder = [...plan1.dirtyPricedEdgeIds] as TestEdgeId[];
+
+    let measured1: Round2ProbeMeasurement | undefined;
+    const eval1 = await evaluator.evaluateStateOverride({
+      streamName: "bombora",
+      snapshotSeq: 1,
+      head: E2E_HEAD,
+      stateDiff: snap1.mergedStateDiff,
+      pricedEdgeIds: plan1.dirtyPricedEdgeIds,
+      blockFeeRecipient: FEE_RECIPIENT_A,
+      onRound2Measured: (m) => {
+        measured1 = m;
+      },
+    });
+    assert.ok(measured1, `expected measured1, got outcome=${eval1.outcome} error=${eval1.errorMessage ?? ""}`);
+    assert.deepEqual(measured1.deferredEdgeIds, [], "all 6 probes must settle cleanly without abort/salvage");
+    assert.deepEqual(measured1.quotes.map((q) => q.edgeId), ["edge_quoted"]);
+    assert.deepEqual([...measured1.failedEdgeIds].sort(), [
+      "edge_det_inner_rev",
+      "edge_det_outer_rev",
+      "edge_near_gas",
+      "edge_unverified_outer_halt",
+      "edge_zero",
+    ]);
+    assert.equal(measured1.failureKindByEdgeId?.get("edge_zero"), "zero_out");
+    assert.equal(measured1.failureKindByEdgeId?.get("edge_det_inner_rev"), "revert");
+    assert.equal(measured1.failureKindByEdgeId?.get("edge_det_outer_rev"), "revert");
+    // ONLY verified Case A (inner deterministic revert) & Case B (outer deterministic revert) may be eligible!
+    assert.deepEqual(
+      [...(measured1.revertWitnessEligibleEdgeIds ?? [])].sort(),
+      ["edge_det_inner_rev", "edge_det_outer_rev"],
+      "ONLY verified deterministic Case A & Case B reverts may be marked revertWitnessEligible",
+    );
+    assert.ok(rpcSimCallCount >= 1, "nearGasCap & unverified outer halt must fall back to RPC");
+    const allRpcText = rpcRawBodies.join("\n");
+    assert.equal(
+      allRpcText.includes(selectorHexByEdge.get("edge_near_gas")!),
+      true,
+      "nearGasCap edge must fall back to RPC",
+    );
+    assert.equal(
+      allRpcText.includes(selectorHexByEdge.get("edge_unverified_outer_halt")!),
+      true,
+      "unverified outer halt edge must fall back to RPC",
+    );
+    assert.equal(
+      allRpcText.includes(selectorHexByEdge.get("edge_det_inner_rev")!),
+      false,
+      "verified Case A inner revert must never fall back to RPC",
+    );
+    assert.equal(
+      allRpcText.includes(selectorHexByEdge.get("edge_det_outer_rev")!),
+      false,
+      "verified Case B outer revert must never fall back to RPC",
+    );
+
+    const ov1 = cache.commitMeasurement(plan1, measured1, expand)!;
+    assert.deepEqual(ov1.quotes.map((q) => q.edgeId), ["edge_quoted"]);
+    assert.deepEqual([...ov1.disabledEdgeIds].sort(), [
+      "edge_det_inner_rev",
+      "edge_det_outer_rev",
+      "edge_near_gas",
+      "edge_unverified_outer_halt",
+      "edge_zero",
+    ]);
+
+    // --- FRAME 2: Mutate unrelated SLOT_B (changes depDigest for all 6 edges; watched SLOT_A & SLOT_C unchanged!) ---
+    const snap2 = makeSnap(2, { [SLOT_A]: VAL_1, [SLOT_B]: VAL_B2, [SLOT_C]: VAL_3 });
+    const plan2 = cache.prepareSnapshot({
+      snapshot: snap2,
+      head: E2E_HEAD,
+      graphGeneration: 1,
+      expandRelatedEdgeIds: expand,
+      resolveEdgesForAddresses: resolveAddrs,
+    });
+    assert.equal(plan2.status, "ready");
+    if (plan2.status !== "ready") throw new Error("expected ready");
+
+    // edge_quoted, edge_det_inner_rev (Case A), and edge_det_outer_rev (Case B) ALL hit witness cache (0 re-probe)!
+    // edge_zero (zero_out), edge_near_gas, and edge_unverified_outer_halt MUST ALL re-probe!
+    assert.deepEqual(plan2.preCachedQuotes.map((q) => q.edgeId), ["edge_quoted"]);
+    assert.deepEqual(
+      [...plan2.disabledEdgeIds].sort(),
+      ["edge_det_inner_rev", "edge_det_outer_rev"],
+      "verified deterministic Case A & Case B reverts must reuse failed-witness cache and stay disabled",
+    );
+    assert.deepEqual(
+      [...plan2.dirtyPricedEdgeIds].sort(),
+      ["edge_near_gas", "edge_unverified_outer_halt", "edge_zero"],
+      "zero_out, nearGasCap, and unverified outer halt must NEVER be negative-cached",
+    );
+
+    // Execute Frame 2 probes through evaluator & verify Case A / Case B are NOT sent to MDBX!
+    currentProbeOrder = [...plan2.dirtyPricedEdgeIds] as TestEdgeId[];
+    await evaluator.evaluateStateOverride({
+      streamName: "bombora",
+      snapshotSeq: 2,
+      head: E2E_HEAD,
+      stateDiff: snap2.mergedStateDiff,
+      pricedEdgeIds: plan2.dirtyPricedEdgeIds,
+      preCachedQuotes: plan2.preCachedQuotes,
+      disabledOverlayEdgeIds: plan2.disabledEdgeIds,
+      blockFeeRecipient: FEE_RECIPIENT_A,
+    });
+    assert.deepEqual(
+      [...(mdbxBatchesSeen[1] ?? [])].sort(),
+      ["edge_near_gas", "edge_unverified_outer_halt", "edge_zero"],
+      "Frame 2 must NOT re-probe cached deterministic reverts",
+    );
+
+    // --- FRAME 3a/3b/3c/3d: Non-storage account overrides (balance, nonce, code, stateClear) on touchedAccounts ---
+    // 3a: balance override on ADDR_B -> invalidates edge_det_inner_rev immediately (while edge_det_outer_rev stays cached!)
+    const planBalance = cache.prepareSnapshot({
+      snapshot: makeSnap(3, { [SLOT_A]: VAL_1, [SLOT_B]: VAL_B2, [SLOT_C]: VAL_3 }, {
+        [ADDR_B]: Object.freeze({ balance: "0x1000" }),
+      }),
+      head: E2E_HEAD,
+      graphGeneration: 1,
+      expandRelatedEdgeIds: expand,
+      resolveEdgesForAddresses: resolveAddrs,
+    });
+    assert.equal(planBalance.status, "ready");
+    if (planBalance.status !== "ready") throw new Error("expected ready");
+    assert.equal(
+      planBalance.dirtyPricedEdgeIds.includes("edge_det_inner_rev"),
+      true,
+      "balance override on touchedAccount ADDR_B must invalidate Case A revert witness",
+    );
+    assert.equal(
+      planBalance.disabledEdgeIds.includes("edge_det_outer_rev"),
+      true,
+      "untouched Case B revert witness must remain cached when only ADDR_B balance changes",
+    );
+
+    // 3b: nonce override on ADDR_B -> invalidates edge_det_inner_rev immediately
+    const planNonce = cache.prepareSnapshot({
+      snapshot: makeSnap(4, { [SLOT_A]: VAL_1, [SLOT_B]: VAL_B2, [SLOT_C]: VAL_3 }, {
+        [ADDR_B]: Object.freeze({ nonce: "0x7" }),
+      }),
+      head: E2E_HEAD,
+      graphGeneration: 1,
+      expandRelatedEdgeIds: expand,
+      resolveEdgesForAddresses: resolveAddrs,
+    });
+    assert.equal(planNonce.status, "ready");
+    if (planNonce.status !== "ready") throw new Error("expected ready");
+    assert.equal(
+      planNonce.dirtyPricedEdgeIds.includes("edge_det_inner_rev"),
+      true,
+      "nonce override on touchedAccount ADDR_B must invalidate Case A revert witness",
+    );
+
+    // 3c: code override on ADDR_B -> invalidates edge_det_inner_rev immediately
+    const planCode = cache.prepareSnapshot({
+      snapshot: makeSnap(5, { [SLOT_A]: VAL_1, [SLOT_B]: VAL_B2, [SLOT_C]: VAL_3 }, {
+        [ADDR_B]: Object.freeze({ code: "0x60006000fd" }),
+      }),
+      head: E2E_HEAD,
+      graphGeneration: 1,
+      expandRelatedEdgeIds: expand,
+      resolveEdgesForAddresses: resolveAddrs,
+    });
+    assert.equal(planCode.status, "ready");
+    if (planCode.status !== "ready") throw new Error("expected ready");
+    assert.equal(
+      planCode.dirtyPricedEdgeIds.includes("edge_det_inner_rev"),
+      true,
+      "code override on touchedAccount ADDR_B must invalidate Case A revert witness",
+    );
+
+    // 3d: stateClear override on POOL_B -> invalidates edge_det_outer_rev immediately (while edge_det_inner_rev stays cached!)
+    const planStateClear = cache.prepareSnapshot({
+      snapshot: makeSnap(6, { [SLOT_A]: VAL_1, [SLOT_B]: VAL_B2, [SLOT_C]: VAL_3 }, {
+        [POOL_B]: Object.freeze({ stateClear: true }),
+      }),
+      head: E2E_HEAD,
+      graphGeneration: 1,
+      expandRelatedEdgeIds: expand,
+      resolveEdgesForAddresses: resolveAddrs,
+    });
+    assert.equal(planStateClear.status, "ready");
+    if (planStateClear.status !== "ready") throw new Error("expected ready");
+    assert.equal(
+      planStateClear.dirtyPricedEdgeIds.includes("edge_det_outer_rev"),
+      true,
+      "stateClear override on touchedAccount POOL_B must invalidate Case B revert witness",
+    );
+    assert.equal(
+      planStateClear.disabledEdgeIds.includes("edge_det_inner_rev"),
+      true,
+      "untouched Case A revert witness must remain cached when only POOL_B stateClear is set",
+    );
+  } finally {
+    rpcServer.closeAllConnections();
+    await new Promise<void>((resolve) => rpcServer.close(() => resolve()));
+  }
 });

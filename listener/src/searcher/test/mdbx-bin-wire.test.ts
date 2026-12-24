@@ -1,5 +1,15 @@
 import assert from "node:assert/strict";
+import { createServer, type Server } from "node:http";
+import { createRequire } from "node:module";
 import test from "node:test";
+import { RuntimeAmountProgram } from "../../adapters/runtime-amount-program.js";
+import { bytesToHex } from "../../shared/compiler/encoder.js";
+import { ADDR } from "../../shared/constants/addresses.js";
+import { loadBotVmRuntimeCode } from "../../shared/executor/botvm-executor.js";
+import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
+import { EthSimulateV1Simulator } from "../simulator/eth-simulate-v1.js";
+import { STARTUP_BATCH_ITEM_GAS_CAP } from "../simulator/startup-prefix-batch-probe.js";
+import { type StartupPrefixInput } from "../simulator/startup-prefix-program.js";
 import {
   decodeMdbxDirtyEdgeReqBin,
   decodeMdbxDirtyEdgeRespBin,
@@ -15,7 +25,9 @@ import {
   encodeMdbxR3aRespBin,
   EncodedMdbxOverridesCache,
   HexBytesLruCache,
+  MAX_TOUCHED_ACCOUNTS,
   MAX_WITNESSED_SLOTS,
+  MDBX_REQ_FLAG_TOUCHED_ACCOUNTS_AWARE,
   MSG_MDBX_DIRTY_EDGE_REQ,
   MSG_MDBX_DIRTY_EDGE_RESP,
   MSG_MDBX_R2_ENVELOPES_REQ,
@@ -27,6 +39,8 @@ import {
   type MdbxWireR2Resp,
   type MdbxWireR3aResp,
 } from "../simulator/hot-wire-codec.js";
+import { PropAmmBlockQuoteCache } from "../runtime/backrun-victim-runtime.js";
+import { computeStateDiffDigest, type SanitizedStateDiffOverrides } from "../simulator/state-diff-override.js";
 import {
   isMdbxBinWireEnabled,
   RustRevmStateBridge,
@@ -801,4 +815,627 @@ test("RustRevmStateBridge cleanly falls back to JSON when SEARCHER_MDBX_BIN_WIRE
   assert.equal(spyRes.kind, "executed");
   assert.equal(spyCalled, 1);
   assert.equal(spyMock.counts.r2Bin, 0);
+});
+
+test("P0-04 MVW1 MSG 11/12 touchedAccountsAware + touchedAccounts + revertWitnessEligible codec and G4 fail-closed", () => {
+  assert.equal(MDBX_REQ_FLAG_TOUCHED_ACCOUNTS_AWARE, 1 << 6);
+  assert.equal(MAX_TOUCHED_ACCOUNTS, 256);
+
+  const reqLegacy = encodeMdbxDirtyEdgeReqBin({
+    chainId: 1,
+    parentHash: PARENT_HASH,
+    targetEnv: SAMPLE_ENV,
+    edges: [{ id: "e0", from: OWNER, to: POOL, data: "0x" }],
+  });
+  const reqAware = encodeMdbxDirtyEdgeReqBin({
+    chainId: 1,
+    parentHash: PARENT_HASH,
+    targetEnv: SAMPLE_ENV,
+    edges: [{ id: "e0", from: OWNER, to: POOL, data: "0x" }],
+    touchedAccountsAware: true,
+  });
+  assert.equal(reqAware.length, reqLegacy.length, "touchedAccountsAware adds zero payload bytes");
+  assert.equal(reqAware[7], (reqLegacy[7]! | MDBX_REQ_FLAG_TOUCHED_ACCOUNTS_AWARE) & 0xff);
+  assert.equal(decodeMdbxDirtyEdgeReqBin(reqLegacy).touchedAccountsAware, undefined);
+  assert.equal(decodeMdbxDirtyEdgeReqBin(reqAware).touchedAccountsAware, true);
+
+  for (const reserved of [0x08, 0x20, 0x80]) {
+    const bad = Buffer.from(reqAware);
+    bad[7] = bad[7]! | reserved;
+    assert.throws(() => decodeMdbxDirtyEdgeReqBin(bad), /invalid mdbx_dirty_edge_req_flags/);
+  }
+
+  const touched257 = Array.from(
+    { length: MAX_TOUCHED_ACCOUNTS + 1 },
+    (_, i) => `0x${(i + 1).toString(16).padStart(40, "0")}`,
+  );
+  const respBuf = encodeMdbxDirtyEdgeRespBin({
+    ok: true,
+    missingCodeBundleIds: [],
+    threadsUsed: 4,
+    results: [
+      {
+        id: "det-revert-ok",
+        ok: true,
+        status: "0x0",
+        gasUsed: "0x15000",
+        returnData: "0x",
+        error: "revert",
+        witnessedSlots: [[POOL, slotHex(0n)]],
+        touchedAccounts: [POOL, FEEDER],
+        revertWitnessEligible: true,
+      },
+      {
+        id: "halt-oog-must-strip",
+        ok: true,
+        status: "0x0",
+        gasUsed: "0x15000",
+        returnData: "0x",
+        error: "halt: OutOfGas",
+        witnessedSlots: [[POOL, slotHex(0n)]],
+        touchedAccounts: [POOL],
+        revertWitnessEligible: true,
+      },
+      {
+        id: "revert-missing-touched-must-strip",
+        ok: true,
+        status: "0x0",
+        gasUsed: "0x15000",
+        returnData: "0x",
+        error: "revert",
+        witnessedSlots: [[POOL, slotHex(0n)]],
+        revertWitnessEligible: true,
+      },
+      {
+        id: "touched-257-fails-closed",
+        ok: true,
+        status: "0x1",
+        gasUsed: "0x15000",
+        returnData: "0x01",
+        witnessedSlots: [[POOL, slotHex(0n)]],
+        touchedAccounts: touched257,
+      },
+    ],
+    l2MdbxReads: 4,
+    execMs: 1.0,
+  });
+  const dec = decodeMdbxDirtyEdgeRespBin(respBuf);
+  assert.deepEqual(dec.results[0]!.witnessedSlots, [[POOL, slotHex(0n)]]);
+  assert.deepEqual(dec.results[0]!.touchedAccounts, [POOL, FEEDER]);
+  assert.equal(dec.results[0]!.revertWitnessEligible, true);
+  assert.equal(dec.results[0]!.unwitnessedAccountRead, undefined);
+
+  assert.equal(dec.results[1]!.witnessedSlots, undefined, "Halt/OOG MUST never emit witness");
+  assert.equal(dec.results[1]!.touchedAccounts, undefined);
+  assert.equal(dec.results[1]!.revertWitnessEligible, undefined);
+
+  assert.equal(dec.results[2]!.witnessedSlots, undefined, "Revert without touchedAccounts fails closed");
+  assert.equal(dec.results[2]!.revertWitnessEligible, undefined);
+
+  assert.equal(dec.results[3]!.unwitnessedAccountRead, true, ">256 touchedAccounts fails closed");
+  assert.equal(dec.results[3]!.witnessedSlots, undefined);
+  assert.equal(dec.results[3]!.touchedAccounts, undefined);
+});
+
+test("P0-04 end-to-end default binary wire + native REVM + PropAmmBlockQuoteCache deterministic revert reuse and non-storage invalidation", async () => {
+  const prevEnv = process.env.SEARCHER_MDBX_BIN_WIRE;
+  delete process.env.SEARCHER_MDBX_BIN_WIRE;
+  try {
+    const require = createRequire(import.meta.url);
+    const nativeAddon = require("../../../rust-enumerator/blockscan_enumerator.node") as {
+      MdbxRevmEngine: NativeMdbxRevmEngineCtor;
+    };
+    const bridge = new RustRevmStateBridge({
+      mdbxPath: null,
+      engineCtor: nativeAddon.MdbxRevmEngine,
+    });
+    const engine = bridge.nativeEngine!;
+
+    const tipNum = 26_720_000;
+    const tipHash = `0x${"ab".repeat(32)}`;
+    const calleeCode = "0x600160005260206000f3"; // returns 1
+    // POOL STATICCALLs FEEDER, SLOAD(0): if == 0 REVERT(0,0), else RETURN(0,32)
+    // Byte offsets: 9 + 20 + 3 + 3 + 4 + 5 = 44 (0x002c) -> JUMPDEST
+    const feederHex = FEEDER.slice(2);
+    const poolCode =
+      "0x602060006000600073" +
+      feederHex +
+      "5afa5060005461002c5760006000fd5b60206000f3";
+    // OOG contract: SLOAD(0) then infinite loop -> Halt(OutOfGas)
+    const oogAddr = "0x9999999999999999999999999999999999999999";
+    const oogCode = "0x600054505b60005450600456";
+
+    assert.equal(
+      engine.seedBlockState(
+        JSON.stringify({
+          parentNumber: tipNum,
+          parentHash: tipHash,
+          accounts: [
+            { address: OWNER, balance: "0xde0b6b3a7640000", nonce: 1 },
+            { address: POOL, balance: "0x0", nonce: 1, code: poolCode },
+            { address: FEEDER, balance: "0x0", nonce: 1, code: calleeCode },
+            { address: oogAddr, balance: "0x0", nonce: 1, code: oogCode },
+          ],
+          storages: [
+            [POOL, slotHex(0n), slotHex(0n)],
+            [oogAddr, slotHex(0n), slotHex(1n)],
+          ],
+          blockHashes: [[tipNum, tipHash]],
+        }),
+      ),
+      true,
+    );
+
+    const targetEnv = {
+      number: tipNum + 1,
+      timestamp: 1_798_700_000,
+      gasLimit: 30_000_000,
+      baseFeePerGas: 1_000_000_000,
+      feeRecipient: FEE_RECIPIENT,
+      excessBlobGas: 0,
+    };
+
+    // Frame 1: execute over DEFAULT binary wire with touchedAccountsAware: true!
+    const res1 = await bridge.tryPriceDirtyEdgesParallel({
+      parentNumber: tipNum,
+      parentHash: tipHash,
+      targetEnv,
+      harnessAddresses: [OWNER],
+      touchedAccountsAware: true,
+      edges: [
+        { id: "edge-det-revert", from: OWNER, to: POOL, data: "0x", gasLimit: 200_000, gasPrice: 1_000_000_000 },
+        { id: "edge-halt-oog", from: OWNER, to: oogAddr, data: "0x", gasLimit: 50_000, gasPrice: 1_000_000_000 },
+      ],
+      maxThreads: 4,
+    });
+    assert.equal(res1.kind, "executed");
+    assert.equal(bridge.getMetrics().binWireHits, 1, "MUST execute on default binary wire (not JSON fallback)");
+    assert.equal(bridge.getMetrics().jsonWireHits, 0);
+
+    const revOut = res1.results[0]!;
+    assert.equal(revOut.ok, true);
+    assert.equal(revOut.status, "0x0");
+    assert.equal(revOut.error, "revert");
+    assert.equal(revOut.revertWitnessEligible, true);
+    assert.equal(revOut.unwitnessedAccountRead, undefined);
+    assert.deepEqual(revOut.witnessedSlots, [[POOL, slotHex(0n)]]);
+    assert.ok(revOut.touchedAccounts?.includes(POOL), "touchedAccounts must include POOL");
+    assert.ok(revOut.touchedAccounts?.includes(FEEDER), "touchedAccounts must include sub-called FEEDER");
+    assert.ok(!revOut.touchedAccounts?.includes(OWNER), "harness OWNER excluded from touchedAccounts");
+
+    const oogOut = res1.results[1]!;
+    assert.equal(oogOut.ok, true);
+    assert.equal(oogOut.status, "0x0");
+    assert.ok(oogOut.error?.startsWith("halt:"));
+    assert.equal(oogOut.revertWitnessEligible, undefined);
+    assert.equal(oogOut.unwitnessedAccountRead, true);
+    assert.equal(oogOut.witnessedSlots, undefined);
+    assert.equal(oogOut.touchedAccounts, undefined);
+
+    // Commit Frame 1 deterministic revert into PropAmmBlockQuoteCache
+    const cache = new PropAmmBlockQuoteCache();
+    const head = {
+      number: tipNum,
+      hash: tipHash,
+      parentHash: `0x${"99".repeat(32)}`,
+      timestamp: targetEnv.timestamp - 12,
+      gasLimit: 30_000_000n,
+      baseFeePerGas: 1_000_000_000n,
+    };
+    const expand = (ids: Iterable<string>) => new Set(ids);
+    const resolveAddrs = (addrs: readonly string[]) => ({
+      edgeIds: addrs.some((a) => a.toLowerCase() === POOL) ? ["edge-det-revert"] : [],
+      skippedBlockMismatch: false,
+    });
+    const makeSnap = (seq: number, diff: SanitizedStateDiffOverrides) => ({
+      streamName: "bombora",
+      wsUrl: "wss://mock.bombora",
+      connectionEpoch: 1,
+      seq,
+      targetBlock: tipNum + 1,
+      targetSlot: 9001,
+      feeRecipient: FEE_RECIPIENT,
+      hasTrustedMetadata: true,
+      receivedAtMs: targetEnv.timestamp * 1_000 + seq * 100,
+      earliestExpiresAtMs: targetEnv.timestamp * 1_000 + 10_000,
+      activeVenueCount: 1,
+      venues: [
+        {
+          venueKey: "v-pool",
+          quoteAddress: POOL,
+          maker: "M1",
+          pricedAddresses: [POOL],
+          stateDiffAddresses: Object.keys(diff),
+          stateDiff: diff,
+          inputDigest: computeStateDiffDigest(diff),
+          updatedAtMs: targetEnv.timestamp * 1_000 + seq * 100,
+          expiresAtMs: targetEnv.timestamp * 1_000 + 10_000,
+        },
+      ],
+      pricedAddresses: [POOL],
+      stateDiffAddresses: Object.keys(diff),
+      withdrawnAddresses: [],
+      conflictingAddresses: [],
+      mergedStateDiff: diff,
+      stateDiffDigest: computeStateDiffDigest(diff),
+      slotCount: 1,
+      venueInputDigests: { "v-pool": computeStateDiffDigest(diff) },
+    });
+
+    const diffFrame1: SanitizedStateDiffOverrides = Object.freeze({
+      [POOL]: Object.freeze({ [slotHex(9n)]: slotHex(111n) }),
+    });
+    const plan1 = cache.prepareSnapshot({
+      snapshot: makeSnap(1, diffFrame1),
+      head,
+      graphGeneration: 1,
+      expandRelatedEdgeIds: expand,
+      resolveEdgesForAddresses: resolveAddrs,
+    });
+    assert.equal(plan1.status, "ready");
+    if (plan1.status !== "ready") throw new Error("expected ready");
+    assert.deepEqual(plan1.dirtyPricedEdgeIds, ["edge-det-revert"]);
+    cache.commitMeasurement(
+      plan1,
+      {
+        quotes: [],
+        attemptedEdgeIds: ["edge-det-revert"],
+        failedEdgeIds: ["edge-det-revert"],
+        deferredEdgeIds: [],
+        cappedEdgeIds: [],
+        round2Ms: 1,
+        failureKindByEdgeId: new Map([["edge-det-revert", "revert"]]),
+        witnessedSlotsByEdgeId: new Map([["edge-det-revert", revOut.witnessedSlots!]]),
+        touchedAccountsByEdgeId: new Map([["edge-det-revert", revOut.touchedAccounts!]]),
+      },
+      expand,
+    );
+
+    // Frame 2: unrelated slot change on POOL -> deterministic Revert witness HIT (reused, zero re-probe)!
+    const diffFrame2: SanitizedStateDiffOverrides = Object.freeze({
+      [POOL]: Object.freeze({ [slotHex(9n)]: slotHex(222n) }),
+    });
+    const plan2 = cache.prepareSnapshot({
+      snapshot: makeSnap(2, diffFrame2),
+      head,
+      graphGeneration: 1,
+      expandRelatedEdgeIds: expand,
+      resolveEdgesForAddresses: resolveAddrs,
+    });
+    assert.equal(plan2.status, "ready");
+    if (plan2.status !== "ready") throw new Error("expected ready");
+    assert.deepEqual(plan2.dirtyPricedEdgeIds, [], "frame 2 deterministic revert MUST reuse via witness cache");
+    assert.equal(plan2.disabledEdgeIds.includes("edge-det-revert"), true);
+    assert.equal(cache.witnessCacheHits, 1);
+
+    // Frame 3: injecting balance/nonce/code/stateClear override on touched sub-callee FEEDER MUST invalidate!
+    for (const [label, overrideObj] of [
+      ["balance", { balance: "0x1" }],
+      ["nonce", { nonce: "0x9" }],
+      ["code", { code: "0x600260005260206000f3" }],
+      ["stateClear", { stateClear: true }],
+    ] as const) {
+      const diffMut = Object.freeze({
+        [POOL]: Object.freeze({ [slotHex(9n)]: slotHex(222n) }),
+        [FEEDER]: Object.freeze(overrideObj),
+      }) as unknown as SanitizedStateDiffOverrides;
+      const planMut = cache.prepareSnapshot({
+        snapshot: makeSnap(3, diffMut),
+        head,
+        graphGeneration: 1,
+        expandRelatedEdgeIds: expand,
+        resolveEdgesForAddresses: resolveAddrs,
+      });
+      assert.equal(planMut.status, "ready");
+      if (planMut.status !== "ready") throw new Error("expected ready");
+      assert.deepEqual(
+        planMut.dirtyPricedEdgeIds,
+        ["edge-det-revert"],
+        `non-storage ${label} override on touched FEEDER MUST immediately invalidate cached revert`,
+      );
+    }
+
+    // Re-executing over default binary wire with balance override on FEEDER fails closed (G4)!
+    const resMut = await bridge.tryPriceDirtyEdgesParallel({
+      parentNumber: tipNum,
+      parentHash: tipHash,
+      targetEnv,
+      harnessAddresses: [OWNER],
+      touchedAccountsAware: true,
+      sharedStateOverrides: [{ address: FEEDER, balance: "0x1" }],
+      edges: [
+        { id: "edge-det-revert", from: OWNER, to: POOL, data: "0x", gasLimit: 200_000, gasPrice: 1_000_000_000 },
+      ],
+      maxThreads: 4,
+    });
+    assert.equal(resMut.kind, "executed");
+    assert.equal(bridge.getMetrics().binWireHits, 2);
+    assert.equal(resMut.results[0]!.unwitnessedAccountRead, true);
+    assert.equal(resMut.results[0]!.revertWitnessEligible, undefined);
+    assert.equal(resMut.results[0]!.witnessedSlots, undefined);
+    assert.equal(resMut.results[0]!.touchedAccounts, undefined);
+  } finally {
+    if (prevEnv === undefined) delete process.env.SEARCHER_MDBX_BIN_WIRE;
+    else process.env.SEARCHER_MDBX_BIN_WIRE = prevEnv;
+  }
+});
+
+function encodeMockBatchProbeRevertReturnData(
+  gasUsed: bigint,
+  revertPayloadHex = "0x08c379a0",
+): string {
+  const payload = Buffer.from(revertPayloadHex.slice(2), "hex");
+  const itemBodyLen = 128 + payload.length;
+  const out = Buffer.alloc(64 + itemBodyLen);
+  const writeU256 = (offset: number, v: bigint) => {
+    let cur = v;
+    for (let i = 31; i >= 0; i--) {
+      out[offset + i] = Number(cur & 0xffn);
+      cur >>= 8n;
+      if (cur === 0n) break;
+    }
+  };
+  writeU256(0, 1n); // processed = 1
+  writeU256(32, BigInt(itemBodyLen)); // rsize
+  writeU256(64, 0xba7c0001n); // BATCH_MAGIC
+  writeU256(96, 0n); // ok = 0 (inner revert)
+  writeU256(128, gasUsed); // gasUsed
+  writeU256(160, BigInt(payload.length)); // revert byte len
+  payload.copy(out, 192);
+  return `0x${out.toString("hex")}`;
+}
+
+test("R2 P0-04 EthSimulateV1Simulator.simulateStartupPrefixBatch Case A (inner BatchProbe revert) & Case B (verified outer REVM revert) eligibility", async () => {
+  const prevEnv = process.env.SEARCHER_MDBX_BIN_WIRE;
+  delete process.env.SEARCHER_MDBX_BIN_WIRE;
+  let rpcCalls = 0;
+  let server: Server | undefined;
+  try {
+    const OTHER_TOKEN = "0x4444444444444444444444444444444444444444";
+    const runtimeCode = loadBotVmRuntimeCode(OWNER);
+    const header: BlockScanObservedHeader = {
+      number: 26_720_100,
+      hash: `0x${"cd".repeat(32)}`,
+      parentHash: `0x${"bc".repeat(32)}`,
+      timestamp: 1_798_700_100,
+      baseFeePerGas: 1_000_000_000n,
+      gasUsed: 15_000_000n,
+      gasLimit: 60_000_000n,
+      transactionHashes: [],
+    };
+    const source = { number: header.number, hash: header.hash, generation: 9 };
+    const startupInput: StartupPrefixInput = {
+      amount: 10n ** 18n,
+      legs: [
+        {
+          tokenIn: ADDR.WETH,
+          tokenOut: OTHER_TOKEN,
+          program: bytesToHex(new RuntimeAmountProgram().call(POOL, "0x12345678").bytes()),
+        },
+      ],
+    };
+    const extraStateDiff = Object.freeze({
+      [POOL]: Object.freeze({ [slotHex(1n)]: slotHex(2n) }),
+    });
+
+    // Spy HTTP server for fallback verification (nearGasCap / OOG)
+    server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        rpcCalls++;
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          id: number;
+          params: [
+            {
+              blockStateCalls: Array<{
+                blockOverrides: {
+                  number: string;
+                  time: string;
+                  gasLimit: string;
+                  baseFeePerGas: string;
+                };
+                calls: unknown[];
+              }>;
+            },
+            { blockHash: string },
+          ];
+        };
+        const bsc = parsed.params[0].blockStateCalls[0]!;
+        const ov = bsc.blockOverrides;
+        const callResults = bsc.calls.map((_, idx) =>
+          idx < bsc.calls.length - 1
+            ? { status: "0x1", gasUsed: "0x5208", returnData: "0x" }
+            : {
+                status: "0x0",
+                gasUsed: "0x50000",
+                returnData: "0x",
+                error: { code: 3, message: "execution reverted" },
+              },
+        );
+        res.setHeader("content-type", "application/json");
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: parsed.id,
+            result: [
+              {
+                parentHash: parsed.params[1].blockHash,
+                number: ov.number,
+                timestamp: ov.time,
+                gasLimit: ov.gasLimit,
+                baseFeePerGas: ov.baseFeePerGas,
+                calls: callResults,
+              },
+            ],
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as { port: number };
+    const rpcUrl = `http://127.0.0.1:${addr.port}`;
+
+    let mode:
+      | "case-a-verified"
+      | "case-a-unwitnessed"
+      | "case-a-near-gas-cap"
+      | "case-b-verified-outer"
+      | "case-b-halt-oog" = "case-a-verified";
+    let sawTouchedAccountsAware = false;
+
+    const baseMock = createMockEngineCtor({ supportBin: true });
+    const origBin = (baseMock.ctor.prototype as NativeMdbxRevmEngine).priceDirtyEdgesParallelBin!;
+    (baseMock.ctor.prototype as NativeMdbxRevmEngine).priceDirtyEdgesParallelBin = function (
+      payload: Buffer,
+    ): Buffer {
+      const req = decodeMdbxDirtyEdgeReqBin(payload);
+      sawTouchedAccountsAware = req.touchedAccountsAware === true;
+      baseMock.counts.deBin++;
+      baseMock.lastDeReq.value = req;
+      const eid = req.edges[0]?.id ?? "";
+      let outcome: MdbxWireDirtyEdgeResp["results"][number];
+      if (mode === "case-a-verified") {
+        outcome = {
+          id: eid,
+          ok: true,
+          status: "0x1",
+          gasUsed: "0x40000",
+          returnData: encodeMockBatchProbeRevertReturnData(180_000n, "0x08c379a0"),
+          witnessedSlots: [[POOL, slotHex(0n)]],
+          touchedAccounts: [POOL, FEEDER],
+        };
+      } else if (mode === "case-a-unwitnessed") {
+        outcome = {
+          id: eid,
+          ok: true,
+          status: "0x1",
+          gasUsed: "0x40000",
+          returnData: encodeMockBatchProbeRevertReturnData(180_000n, "0x08c379a0"),
+          unwitnessedAccountRead: true,
+        };
+      } else if (mode === "case-a-near-gas-cap") {
+        outcome = {
+          id: eid,
+          ok: true,
+          status: "0x1",
+          gasUsed: "0x350000",
+          returnData: encodeMockBatchProbeRevertReturnData(
+            STARTUP_BATCH_ITEM_GAS_CAP - 10_000n,
+            "0x",
+          ),
+          witnessedSlots: [[POOL, slotHex(0n)]],
+          touchedAccounts: [POOL, FEEDER],
+        };
+      } else if (mode === "case-b-verified-outer") {
+        outcome = {
+          id: eid,
+          ok: true,
+          status: "0x0",
+          gasUsed: "0x25000",
+          returnData: "0x08c379a0",
+          error: "revert",
+          witnessedSlots: [[POOL, slotHex(0n)]],
+          touchedAccounts: [POOL, FEEDER],
+          revertWitnessEligible: true,
+        };
+      } else {
+        outcome = {
+          id: eid,
+          ok: true,
+          status: "0x0",
+          gasUsed: "0x25000",
+          returnData: "0x",
+          error: "halt: OutOfGas",
+          unwitnessedAccountRead: true,
+        };
+      }
+      return encodeMdbxDirtyEdgeRespBin({
+        ok: true,
+        missingCodeBundleIds: [],
+        threadsUsed: 4,
+        results: [outcome],
+        l2MdbxReads: 2,
+        execMs: 0.4,
+      });
+    };
+    void origBin;
+
+    const bridge = new RustRevmStateBridge({ mdbxPath: null, engineCtor: baseMock.ctor });
+    const sim = new EthSimulateV1Simulator(
+      rpcUrl,
+      EXECUTOR,
+      OWNER,
+      runtimeCode,
+      false,
+      undefined,
+      { mdbxBridge: bridge },
+    );
+
+    // 1. Case A verified inner BatchProbe revert -> kind: "revert", revertWitnessEligible: true, 0 HTTP RPCs
+    mode = "case-a-verified";
+    const [resA] = await sim.simulateStartupPrefixBatch(
+      [startupInput],
+      { source, header, extraStateDiffOverrides: extraStateDiff },
+      { signal: new AbortController().signal, deadlineAtMs: Date.now() + 10_000 },
+    );
+    assert.equal(sawTouchedAccountsAware, true, "live MDBX dirty-edge path must send touchedAccountsAware=true over binary wire");
+    assert.equal(rpcCalls, 0);
+    assert.equal(resA!.kind, "revert");
+    assert.equal(resA!.revertWitnessEligible, true);
+    assert.deepEqual(resA!.witnessedSlots, [[POOL, slotHex(0n)]]);
+    assert.deepEqual(resA!.touchedAccounts, [POOL, FEEDER]);
+
+    // 2. Case A unwitnessed inner BatchProbe revert -> kind: "revert", revertWitnessEligible: false, 0 HTTP RPCs
+    mode = "case-a-unwitnessed";
+    const [resAUnw] = await sim.simulateStartupPrefixBatch(
+      [startupInput],
+      { source, header, extraStateDiffOverrides: extraStateDiff },
+      { signal: new AbortController().signal, deadlineAtMs: Date.now() + 10_000 },
+    );
+    assert.equal(rpcCalls, 0);
+    assert.equal(resAUnw!.kind, "revert");
+    assert.equal(resAUnw!.revertWitnessEligible, false);
+    assert.equal(resAUnw!.unwitnessedAccountRead, true);
+
+    // 3. Case B verified native outer REVM revert -> recorded directly (0 HTTP RPCs!), revertWitnessEligible: true!
+    mode = "case-b-verified-outer";
+    const [resB] = await sim.simulateStartupPrefixBatch(
+      [startupInput],
+      { source, header, extraStateDiffOverrides: extraStateDiff },
+      { signal: new AbortController().signal, deadlineAtMs: Date.now() + 10_000 },
+    );
+    assert.equal(rpcCalls, 0, "verified outer deterministic REVM revert must NOT discard to HTTP RPC fallback");
+    assert.equal(resB!.kind, "revert");
+    assert.equal(resB!.revertWitnessEligible, true);
+    assert.deepEqual(resB!.witnessedSlots, [[POOL, slotHex(0n)]]);
+    assert.deepEqual(resB!.touchedAccounts, [POOL, FEEDER]);
+    assert.equal(resB!.unwitnessedAccountRead, false);
+
+    // 4. Case A nearGasCap -> falls back to standalone HTTP RPC (revertWitnessEligible !== true)
+    mode = "case-a-near-gas-cap";
+    const [resNearCap] = await sim.simulateStartupPrefixBatch(
+      [startupInput],
+      { source, header, extraStateDiffOverrides: extraStateDiff },
+      { signal: new AbortController().signal, deadlineAtMs: Date.now() + 10_000 },
+    );
+    assert.ok(rpcCalls >= 1, "nearGasCap item must fall back to standalone simulation");
+    assert.notEqual(resNearCap!.revertWitnessEligible, true);
+
+    // 5. Case B Halt/OOG -> falls back cleanly (revertWitnessEligible !== true)
+    const rpcBeforeOog = rpcCalls;
+    mode = "case-b-halt-oog";
+    const [resOog] = await sim.simulateStartupPrefixBatch(
+      [startupInput],
+      { source, header, extraStateDiffOverrides: extraStateDiff },
+      { signal: new AbortController().signal, deadlineAtMs: Date.now() + 10_000 },
+    );
+    assert.ok(rpcCalls > rpcBeforeOog, "Halt/OOG status=0x0 must fall back, never mark eligible");
+    assert.notEqual(resOog!.revertWitnessEligible, true);
+    assert.equal(bridge.getMetrics().jsonWireHits, 0, "all 5 batches executed over binary wire");
+  } finally {
+    if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
+    if (prevEnv === undefined) delete process.env.SEARCHER_MDBX_BIN_WIRE;
+    else process.env.SEARCHER_MDBX_BIN_WIRE = prevEnv;
+  }
 });

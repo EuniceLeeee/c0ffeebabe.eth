@@ -44,6 +44,7 @@ export const {
   PRODUCTION_STARTUP_PREWARM_BUDGET_MS,
   PRODUCTION_WALL_CLOCK_BUDGET_MS,
   applyReplayStartupEnvFromPackage,
+  assertRunDirOutputContainment,
   buildClientCredentialPayload,
   buildKeylessDryRunBaseSettings,
   buildSealedLiveRunConfig,

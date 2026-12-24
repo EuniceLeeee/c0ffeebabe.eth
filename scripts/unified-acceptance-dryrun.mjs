@@ -29,6 +29,7 @@ import {
   PRODUCTION_BOTVM_ADDRESS,
   PRODUCTION_BOTVM_OWNER,
   PRODUCTION_STARTUP_PREWARM_BUDGET_MS,
+  assertRunDirOutputContainment,
   buildKeylessDryRunBaseSettings,
   parseDisabledSelectors,
   resolveContinuationPinnedDiscoveryToBlock,
@@ -267,6 +268,7 @@ export function buildDryRunEnvironment({
     SEARCHER_BLOCKSCAN_SOLVER_INPUTS_PATH: join(runDir, 'solver-inputs.jsonl'),
     SEARCHER_BLOCKSCAN_SOLVER_INPUTS_MAX_BYTES: String(10 * 1024 ** 3),
     SEARCHER_SIM_REVERT_DIAGNOSTICS_PATH: join(runDir, 'reverts.jsonl'),
+    SEARCHER_ORDERFLOW_JOURNAL_DIR: join(runDir, 'orderflow-journal'),
     SEARCHER_CREDIT_LIVE_MARKER_PATH: join(runDir, 'standing-credit-not-authorized'),
     SEARCHER_RUNTIME_COMMIT: runtimeCommit,
   };
@@ -275,6 +277,7 @@ export function buildDryRunEnvironment({
     assert(typeof value === 'string', `env value must be string for ${key}`);
     assert(!/PRIVATE_KEY|RPC_URL|SECRET|PASSWORD/.test(key), `public config cannot include ${key}`);
   }
+  assertRunDirOutputContainment(runDir, config);
   return Object.freeze(config);
 }
 

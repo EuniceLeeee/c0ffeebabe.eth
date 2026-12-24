@@ -1,5 +1,9 @@
 import { Interface, MaxUint256, ZeroAddress, getAddress, getBytes } from "ethers";
-import { fastKeccak256Bytes, fastKeccak256Hex, fastKeccak256Utf8 } from "../fast-keccak.js";
+import { fastKeccak256Bytes, fastKeccak256Utf8 } from "../fast-keccak.js";
+import {
+  decodeStartupPrefixFailureNative,
+  decodeStartupPrefixReceiptsNative,
+} from "./rust-revm-state-bridge.js";
 import { RuntimeAmountProgram, runtimeProgramScript, runtimeSettlementFlowHash,
   withRuntimeHopContext } from "../../adapters/runtime-amount-program.js";
 import { ADDR } from "../../shared/constants/addresses.js";
@@ -31,10 +35,6 @@ export interface StartupPrefixReceipt {
 export const STARTUP_RECEIPT_TOPIC = fastKeccak256Utf8("StartupPrefixReceipt(uint256,uint256,uint256,uint256)");
 const DIAGNOSTIC_FLOW_SCRATCH = new Uint8Array(64);
 const RECORD = new Interface(["function record(uint256 hop,uint256 amountIn,uint256 amountOut,uint256 amountSpent)"]);
-const FAILURE = new Interface(["error RuntimeHopFailed(uint256 hop,address target,bytes32 flowHash,bytes reason,bytes32 proof)"]);
-const FAILURE_SELECTOR = FAILURE.getError("RuntimeHopFailed")!.selector;
-const HOP_AND_ADDRESS_PADDING = "0".repeat(64 + 24);
-const REASON_OFFSET = "a0".padStart(64, "0");
 
 /** Code-only observation overlay. Only the executor may emit a 4-word receipt.
  * No storage, balances, token calls or persistent contracts are introduced. */
@@ -193,59 +193,35 @@ export function compileStartupPrefix(input: StartupPrefixInput, executor: string
 
 export function startupPrefixReceipts(logs: unknown, compiled: ReturnType<typeof compileStartupPrefix>): readonly StartupPrefixReceipt[] {
   if (!Array.isArray(logs)) throw new Error("startup prefix receipts missing");
-  const recorderLower = compiled.recorder.toLowerCase();
-  const receipts: StartupPrefixReceipt[] = [];
+  const normalizedLogs: Array<{ address: string; topics: string[]; data: string }> = [];
   for (const log of logs) {
-    if (!log || typeof log.address !== "string" || log.address.toLowerCase() !== recorderLower) continue;
-    if (!Array.isArray(log.topics) || log.topics.length !== 1 || log.topics[0]?.toLowerCase() !== STARTUP_RECEIPT_TOPIC ||
-        typeof log.data !== "string" || log.data.length !== 258 || !/^0x[0-9a-fA-F]{256}$/.test(log.data)) {
-      throw new Error("invalid startup prefix receipt");
-    }
-    const hop = BigInt(`0x${log.data.slice(2, 66)}`);
-    const amountIn = BigInt(`0x${log.data.slice(66, 130)}`);
-    const amountOut = BigInt(`0x${log.data.slice(130, 194)}`);
-    const amountSpent = BigInt(`0x${log.data.slice(194, 258)}`);
-    const expectedHop = receipts.length === 0 ? compiled.fundingContext : receipts.length - 1;
-    const expectedIn = receipts.at(-1)?.amountOut ?? compiled.amount;
-    if (hop !== BigInt(expectedHop) || amountIn !== expectedIn || amountSpent > amountIn ||
-        receipts.length === 0 && (amountOut !== compiled.amount || amountSpent !== compiled.amount)) {
-      throw new Error("startup prefix receipt continuity mismatch");
-    }
-    receipts.push(Object.freeze({ hop: receipts.length === 0 ? -1 : expectedHop,
-      amountIn, amountSpent, amountOut }));
+    if (!log || typeof log !== "object" || typeof (log as { address?: unknown }).address !== "string") continue;
+    const rawTopics = (log as { topics?: unknown }).topics;
+    const topics =
+      Array.isArray(rawTopics) && rawTopics.every((t): t is string => typeof t === "string")
+        ? rawTopics
+        : [];
+    const data = typeof (log as { data?: unknown }).data === "string" ? (log as { data: string }).data : "";
+    normalizedLogs.push({ address: (log as { address: string }).address, topics, data });
   }
-  if (receipts.length !== compiled.legs.length + 1) throw new Error("startup prefix receipt coverage mismatch");
-  return Object.freeze(receipts);
+  return decodeStartupPrefixReceiptsNative(
+    normalizedLogs,
+    compiled.recorder,
+    compiled.amount,
+    compiled.fundingContext,
+    compiled.legs.length,
+  );
 }
 
 /** Same authenticated production hop envelope. No guessed hop from strings,
  * selectors or an unauthenticated pool-supplied error. */
 export function startupPrefixFailure(raw: string, errorData: unknown, key: string,
   compiled: ReturnType<typeof compileStartupPrefix>): { hop: number; callTarget: string; reason: string } | undefined {
-  if (typeof errorData === "string" && errorData !== "0x" && raw !== "0x" && errorData.toLowerCase() !== raw.toLowerCase()) return;
-  let data = raw === "0x" && typeof errorData === "string" ? errorData : raw;
-  let result: { hop: number; callTarget: string; reason: string } | undefined;
-  if (!/^0x[0-9a-fA-F]{64}$/.test(key) || !/^0x[0-9a-fA-F]*$/.test(data)) return;
-  data = data.toLowerCase();
-  for (let depth = 0; depth < 8; depth++) {
-    // RuntimeHopFailed has five head words and one dynamic tail. Enforce canonical
-    // ABI layout directly so a batch of reverts needs no per-item ABI round trip.
-    if (!data.startsWith(FAILURE_SELECTOR)) break;
-    const body = data.slice(10);
-    if (body.length < 384 || !body.startsWith(HOP_AND_ADDRESS_PADDING) ||
-        body.slice(192, 256) !== REASON_OFFSET) break;
-    const size = Number.parseInt(body.slice(320, 384), 16);
-    if (!Number.isSafeInteger(size) || body.length !== 384 + Math.ceil(size / 32) * 64 ||
-        /[^0]/.test(body.slice(384 + size * 2))) break;
-    const flow = "0x" + body.slice(128, 192);
-    const logicalHop = compiled.diagnosticFlowHashes.indexOf(flow) - 1;
-    if (logicalHop < -1 || logicalHop >= compiled.legs.length) break;
-    const reason = "0x" + body.slice(384, 384 + size * 2);
-    // abi.encode(key, hop, target, flow, keccak256(reason)) consists of five static words.
-    const expected = fastKeccak256Hex(key + body.slice(0, 192) + fastKeccak256Hex(reason).slice(2));
-    if (expected.slice(2) !== body.slice(256, 320)) break;
-    result = { hop: logicalHop, callTarget: "0x" + body.slice(88, 128), reason };
-    data = reason;
-  }
-  return result;
+  return decodeStartupPrefixFailureNative(
+    raw,
+    typeof errorData === "string" ? errorData : undefined,
+    key,
+    compiled.diagnosticFlowHashes,
+    compiled.legs.length,
+  );
 }

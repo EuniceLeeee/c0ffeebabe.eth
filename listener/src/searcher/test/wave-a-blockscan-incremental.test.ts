@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
+import { ethers } from "ethers";
 import { ADDR } from "../../shared/constants/addresses.js";
+import { loadBotVmRuntimeCode } from "../../shared/executor/botvm-executor.js";
 import {
   buildEffectiveMids,
   effectiveExecutionReceiptHash,
@@ -20,12 +22,20 @@ import {
   initBlockScanEnumerationSolverTelemetry,
   type CompactHistoricalRankingEntry,
 } from "../blockscan-enumeration-solver-telemetry.js";
+import type { BlockScanObservedHeader } from "../blockscan-observed-header.js";
+import type { BlockScanStateSnapshot } from "../blockscan-state-coordinator.js";
 import {
   BackrunOverlayGraph,
   type NativeEndpointPrewarmRequest,
   type NativeJointGraphSession,
 } from "../backrun/backrun-overlay-graph.js";
+import type { BackrunBlockHeader } from "../backrun/types.js";
+import { createExecutionCore } from "../execution/execution-core.js";
+import type { BuilderStateStreamSnapshot } from "../orderflow/builder-state-stream-source.js";
 import type { TokenEdge } from "../planner/token-graph.js";
+import { RethTransportScheduler } from "../reth-transport-scheduler.js";
+import { createBackrunVictimRuntime } from "../runtime/backrun-victim-runtime.js";
+import { computeStateDiffDigest, type SanitizedStateDiffOverrides } from "../simulator/state-diff-override.js";
 import type { StrictPricingPublication } from "../strict-current-runtime-coordinator.js";
 import {
   StateStreamLocalR2Runner,
@@ -1673,10 +1683,9 @@ test("Deliverable 4b: BackrunOverlayGraph exposes Rust prewarmEndpointSignals de
     resetAndEnumerate: () => ({}),
     updateAndEnumerate: () => ({}),
     enumerateWithOverlay: () => ({}),
-    prewarmEndpointSignalsAsync: async (input) => {
+    prewarmEndpointSignalsAsync: async (maxTokens) => {
       sessionNativeCalls++;
-      const ids = input.hubTokenIds as Uint32Array;
-      return { warmedTokens: ids.length };
+      return { warmedTokens: maxTokens ?? 0 };
     },
   };
   const sessionGraph = new BackrunOverlayGraph({ sessionFactory: () => mockSession });
@@ -1870,4 +1879,1306 @@ test("Deliverable 4c: hotEngineMode === 'mdbx' completely disables zombie r2-loc
   assert.equal(st.daemonSpawnCount, 0, "zero daemon spawns");
   assert.equal(st.hotAccountCount, 0, "zero hot accounts accumulated");
   await runner.close();
+});
+
+test("Audit resolveEdgePoolIds: multi-resource non-collapse, #lp-mint/#lp-burn split, stateless router, absent/duplicated stateResourceKey, and conflict preservation", () => {
+  const mkEdge = (opts: {
+    readonly idSuffix: string;
+    readonly adapterId?: string;
+    readonly target: string;
+    readonly tokenIn: string;
+    readonly tokenOut: string;
+    readonly stateResourceKey?: string;
+    readonly stateResourceKeys?: readonly string[];
+  }): TokenEdge =>
+    Object.freeze({
+      adapterId: opts.adapterId ?? `execution:0x12345678:${opts.idSuffix}`,
+      target: opts.target.toLowerCase(),
+      tokenIn: opts.tokenIn.toLowerCase(),
+      tokenOut: opts.tokenOut.toLowerCase(),
+      slotKind: "swap" as const,
+      edgeKind: "swap" as const,
+      feeBps: 30,
+      leavesStandingPosition: false,
+      canonicalEdgeId: `audit-poolids:${opts.idSuffix}`,
+      ...(opts.stateResourceKey !== undefined ? { stateResourceKey: opts.stateResourceKey } : {}),
+      ...(opts.stateResourceKeys !== undefined
+        ? { stateResourceKeys: Object.freeze([...opts.stateResourceKeys]) }
+        : {}),
+    }) as unknown as TokenEdge;
+
+  const mkSnap = (
+    block: number,
+    edges: readonly TokenEdge[],
+    rates: ReadonlyMap<string, { readonly num: bigint; readonly den: bigint }>,
+  ) => {
+    const src = { number: block, hash: blockHash(block), generation: block };
+    const rows = new Map<string, EffectiveMidRow>();
+    for (const e of edges) {
+      const id = blockScanEdgeKey(e);
+      const r = rates.get(id) ?? { num: 100n, den: 100n };
+      const amountOut = (UNIT * r.num) / r.den;
+      rows.set(id, {
+        edgeId: id,
+        instanceKey: edgeInstanceKey(e),
+        tokenIn: e.tokenIn,
+        tokenOut: e.tokenOut,
+        amountIn: UNIT,
+        amountOut,
+        effectiveMid: Number(amountOut) / Number(UNIT),
+        status: "quoted",
+        quotedAt: src,
+      });
+    }
+    return makePricingInput(block, edges, new Map(), {
+      effectiveMids: {
+        source: src,
+        reference: "fixed",
+        referenceWethInput: UNIT,
+        rows,
+        complete: true,
+        wallMs: 1,
+      },
+    });
+  };
+
+  const captureSlotPools = (
+    edges: readonly TokenEdge[],
+  ): Map<string, { readonly primaryPoolId: number; readonly extraPoolIds: readonly number[]; readonly allPoolIds: ReadonlySet<number> }> => {
+    let capturedPayload: Record<string, unknown> | undefined;
+    const mockSession: NativeJointGraphSession = {
+      resetSlots: (payload) => {
+        capturedPayload = payload;
+      },
+      updateSlots: () => true,
+      resetAndEnumerate: (payload) => {
+        capturedPayload = payload;
+        return {};
+      },
+      updateAndEnumerate: () => ({}),
+      enumerateWithOverlay: () => ({}),
+    };
+    const g = new BackrunOverlayGraph({ sessionFactory: () => mockSession });
+    g.applyPricing(mkSnap(7000, edges, new Map()));
+    assert.ok(capturedPayload, "expected resetSlots payload to be captured");
+    const poolArr = capturedPayload.pool as Uint32Array;
+    const extraOffsets = capturedPayload.extraResourceOffsets as Uint32Array;
+    const extraPools = capturedPayload.extraResourcePools as Uint32Array;
+    const slotByEdgeId = (g as unknown as { slotByEdgeId: Map<string, number> }).slotByEdgeId;
+    const out = new Map<
+      string,
+      { readonly primaryPoolId: number; readonly extraPoolIds: readonly number[]; readonly allPoolIds: ReadonlySet<number> }
+    >();
+    for (const [edgeId, slot] of slotByEdgeId) {
+      const primaryPoolId = poolArr[slot]!;
+      const start = extraOffsets[slot]!;
+      const end = extraOffsets[slot + 1]!;
+      const extraPoolIds = Array.from(extraPools.subarray(start, end));
+      assert.equal(
+        extraPoolIds.includes(primaryPoolId),
+        false,
+        `${edgeId}: primaryPoolId must never be duplicated inside extraPoolIds`,
+      );
+      assert.equal(
+        new Set(extraPoolIds).size,
+        extraPoolIds.length,
+        `${edgeId}: extraPoolIds must be deduplicated`,
+      );
+      out.set(edgeId, {
+        primaryPoolId,
+        extraPoolIds,
+        allPoolIds: new Set([primaryPoolId, ...extraPoolIds]),
+      });
+    }
+    return out;
+  };
+
+  // 1. Multi-resource Curve metapools sharing a lexicographically smaller base pool:
+  //    distinct primaryPoolIds (no collapse), exact shared base-pool conflict preserved,
+  //    and duplicated stateResourceKey across opposite directions maps identically.
+  const tokA = addr(0x801);
+  const tokB = addr(0x802);
+  const sharedBase = addr(0x0010); // lexicographically smaller than meta1/meta2!
+  const meta1 = addr(0x9011);
+  const meta2 = addr(0x9012);
+  const extPool = addr(0x9013);
+  const baseKey = `execution-resource:chain=1:target=${sharedBase}`;
+  const meta1Key = `execution-resource:chain=1:target=${meta1}`;
+  const meta2Key = `execution-resource:chain=1:target=${meta2}`;
+  const extKey = `execution-resource:chain=1:target=${extPool}`;
+
+  const metaEdges = Object.freeze([
+    mkEdge({
+      idSuffix: "m1-wa",
+      target: meta1,
+      tokenIn: WETH,
+      tokenOut: tokA,
+      stateResourceKey: meta1Key,
+      stateResourceKeys: [baseKey, meta1Key],
+    }),
+    mkEdge({
+      idSuffix: "m1-aw",
+      target: meta1,
+      tokenIn: tokA,
+      tokenOut: WETH,
+      stateResourceKey: meta1Key,
+      stateResourceKeys: [baseKey, meta1Key],
+    }),
+    mkEdge({
+      idSuffix: "m2-aw",
+      target: meta2,
+      tokenIn: tokA,
+      tokenOut: WETH,
+      stateResourceKey: meta2Key,
+      stateResourceKeys: [baseKey, meta2Key],
+    }),
+    mkEdge({
+      idSuffix: "m2-wa",
+      target: meta2,
+      tokenIn: WETH,
+      tokenOut: tokA,
+      stateResourceKey: meta2Key,
+      stateResourceKeys: [baseKey, meta2Key],
+    }),
+    mkEdge({
+      idSuffix: "ext-aw",
+      target: extPool,
+      tokenIn: tokA,
+      tokenOut: WETH,
+      stateResourceKey: extKey,
+    }),
+    mkEdge({
+      idSuffix: "ext-wa",
+      target: extPool,
+      tokenIn: WETH,
+      tokenOut: tokA,
+      stateResourceKey: extKey,
+    }),
+    // Direct swap on sharedBase so we can verify its exact interned pool ID matches extraPoolIds.
+    mkEdge({
+      idSuffix: "base-wb",
+      target: sharedBase,
+      tokenIn: WETH,
+      tokenOut: tokB,
+      stateResourceKey: baseKey,
+    }),
+    mkEdge({
+      idSuffix: "base-bw",
+      target: sharedBase,
+      tokenIn: tokB,
+      tokenOut: WETH,
+      stateResourceKey: baseKey,
+    }),
+    mkEdge({
+      idSuffix: "ext-wb",
+      target: extPool,
+      tokenIn: WETH,
+      tokenOut: tokB,
+      stateResourceKey: extKey,
+    }),
+    mkEdge({
+      idSuffix: "ext-bw",
+      target: extPool,
+      tokenIn: tokB,
+      tokenOut: WETH,
+      stateResourceKey: extKey,
+    }),
+  ]);
+
+  const metaCaptured = captureSlotPools(metaEdges);
+  const idM1Wa = blockScanEdgeKey(metaEdges[0]!);
+  const idM1Aw = blockScanEdgeKey(metaEdges[1]!);
+  const idM2Aw = blockScanEdgeKey(metaEdges[2]!);
+  const idExtAw = blockScanEdgeKey(metaEdges[4]!);
+  const idBaseWb = blockScanEdgeKey(metaEdges[6]!);
+
+  const m1WaInfo = metaCaptured.get(idM1Wa)!;
+  const m1AwInfo = metaCaptured.get(idM1Aw)!;
+  const m2AwInfo = metaCaptured.get(idM2Aw)!;
+  const baseInfo = metaCaptured.get(idBaseWb)!;
+
+  assert.notEqual(
+    m1WaInfo.primaryPoolId,
+    m2AwInfo.primaryPoolId,
+    "distinct metapools sharing a smaller base pool must keep distinct primaryPoolIds",
+  );
+  assert.notEqual(m1WaInfo.primaryPoolId, baseInfo.primaryPoolId);
+  assert.notEqual(m2AwInfo.primaryPoolId, baseInfo.primaryPoolId);
+  assert.deepEqual(m1WaInfo.extraPoolIds, [baseInfo.primaryPoolId]);
+  assert.deepEqual(m2AwInfo.extraPoolIds, [baseInfo.primaryPoolId]);
+  // Opposite directions sharing the same stateResourceKey MUST resolve identically.
+  assert.equal(m1WaInfo.primaryPoolId, m1AwInfo.primaryPoolId);
+  assert.deepEqual(m1WaInfo.extraPoolIds, m1AwInfo.extraPoolIds);
+
+  // Real Rust enforcement: M1 -> M2 MUST be blocked (shared baseKey), M1 -> extPool ALLOWED, M1 -> M1 BLOCKED!
+  const metaRates = new Map<string, { num: bigint; den: bigint }>([
+    [idM1Wa, { num: 200n, den: 100n }],
+    [idM1Aw, { num: 90n, den: 100n }], // 2.0 * 0.9 = 1.8x if same-pool roundtrip weren't blocked
+    [idM2Aw, { num: 80n, den: 100n }], // 2.0 * 0.8 = 1.6x if shared baseKey conflict weren't enforced
+    [idExtAw, { num: 55n, den: 100n }], // 2.0 * 0.55 = 1.1x legitimate disjoint cycle
+  ]);
+  const metaGraph = new BackrunOverlayGraph();
+  metaGraph.applyPricing(mkSnap(7001, metaEdges, metaRates));
+  const pulseM1 = [{ edgeId: idM1Wa, amountIn: UNIT, amountOut: (UNIT * 210n) / 100n }];
+  const strictMeta = metaGraph.enumerateWithPostVictimOverlay(pulseM1, {
+    maxHops: 4,
+    allowRepeatedPools: false,
+    useFrozenClosure: false,
+  });
+  const strictRoutes = strictMeta.candidates.map((c) => c.edgeIds.join("->"));
+  assert.equal(
+    strictRoutes.includes(`${idM1Wa}->${idExtAw}`),
+    true,
+    "disjoint M1 -> extPool cycle must be emitted",
+  );
+  assert.equal(
+    strictRoutes.includes(`${idM1Wa}->${idM2Aw}`),
+    false,
+    "M1 -> M2 sharing baseKey in extraPoolIds must be blocked when allowRepeatedPools=false",
+  );
+  assert.equal(
+    strictRoutes.includes(`${idM1Wa}->${idM1Aw}`),
+    false,
+    "M1 -> M1 opposite direction sharing stateResourceKey must be blocked when allowRepeatedPools=false",
+  );
+  const relaxedMeta = metaGraph.enumerateWithPostVictimOverlay(pulseM1, {
+    maxHops: 4,
+    allowRepeatedPools: true,
+    useFrozenClosure: false,
+  });
+  assert.equal(
+    relaxedMeta.candidates.some((c) => c.edgeIds.join("->") === `${idM1Wa}->${idM2Aw}`),
+    true,
+    "M1 -> M2 is genuinely profitable when allowRepeatedPools=true (proving strict block came from conflict set)",
+  );
+
+  // 2. Multi-coin LP #lp-mint / #lp-burn split (single-resource AND multi-resource with shared extra resource):
+  const lpToken = addr(0x803);
+  const coin1 = addr(0x804);
+  const curvePool = addr(0x9020);
+  const curvePoolKey = `execution-resource:chain=1:target=${curvePool}`;
+  const extPool2 = addr(0x9021);
+  const lpEdges = Object.freeze([
+    // Mint adapter (coin_i -> LP across >= 2 coins)
+    mkEdge({
+      idSuffix: "lp-mint-w",
+      adapterId: "curve:add_liquidity",
+      target: curvePool,
+      tokenIn: WETH,
+      tokenOut: lpToken,
+      stateResourceKey: curvePoolKey,
+    }),
+    mkEdge({
+      idSuffix: "lp-mint-c1",
+      adapterId: "curve:add_liquidity",
+      target: curvePool,
+      tokenIn: coin1,
+      tokenOut: lpToken,
+      stateResourceKey: curvePoolKey,
+    }),
+    // Burn adapter (LP -> coin_j across >= 2 coins)
+    mkEdge({
+      idSuffix: "lp-burn-w",
+      adapterId: "curve:remove_liquidity_one_coin",
+      target: curvePool,
+      tokenIn: lpToken,
+      tokenOut: WETH,
+      stateResourceKey: curvePoolKey,
+    }),
+    mkEdge({
+      idSuffix: "lp-burn-c1",
+      adapterId: "curve:remove_liquidity_one_coin",
+      target: curvePool,
+      tokenIn: lpToken,
+      tokenOut: coin1,
+      stateResourceKey: curvePoolKey,
+    }),
+    // Direct swap adapter on the same Curve pool (must conflict with BOTH #lp-mint AND #lp-burn!)
+    mkEdge({
+      idSuffix: "lp-swap-wc1",
+      adapterId: "curve:exchange",
+      target: curvePool,
+      tokenIn: WETH,
+      tokenOut: coin1,
+      stateResourceKey: curvePoolKey,
+    }),
+    mkEdge({
+      idSuffix: "lp-swap-c1w",
+      adapterId: "curve:exchange",
+      target: curvePool,
+      tokenIn: coin1,
+      tokenOut: WETH,
+      stateResourceKey: curvePoolKey,
+    }),
+    // External return pool to close coin1 <-> WETH
+    mkEdge({
+      idSuffix: "ext2-c1w",
+      target: extPool2,
+      tokenIn: coin1,
+      tokenOut: WETH,
+      stateResourceKey: `execution-resource:chain=1:target=${extPool2}`,
+    }),
+    mkEdge({
+      idSuffix: "ext2-wc1",
+      target: extPool2,
+      tokenIn: WETH,
+      tokenOut: coin1,
+      stateResourceKey: `execution-resource:chain=1:target=${extPool2}`,
+    }),
+  ]);
+  const lpCaptured = captureSlotPools(lpEdges);
+  const idMintW = blockScanEdgeKey(lpEdges[0]!);
+  const idBurnC1 = blockScanEdgeKey(lpEdges[3]!);
+  const idSwapWC1 = blockScanEdgeKey(lpEdges[4]!);
+  const idSwapC1W = blockScanEdgeKey(lpEdges[5]!);
+  const idExt2C1W = blockScanEdgeKey(lpEdges[6]!);
+
+  const mintInfo = lpCaptured.get(idMintW)!;
+  const burnInfo = lpCaptured.get(idBurnC1)!;
+  const swapInfo = lpCaptured.get(idSwapWC1)!;
+  assert.notEqual(
+    mintInfo.primaryPoolId,
+    burnInfo.primaryPoolId,
+    "#lp-mint and #lp-burn must receive distinct primaryPoolIds",
+  );
+  assert.deepEqual(mintInfo.extraPoolIds, []);
+  assert.deepEqual(burnInfo.extraPoolIds, []);
+  assert.equal(swapInfo.primaryPoolId, mintInfo.primaryPoolId, "direct swap primary must be #lp-mint");
+  assert.deepEqual(
+    swapInfo.extraPoolIds,
+    [burnInfo.primaryPoolId],
+    "direct swap extraPoolIds must contain #lp-burn so swap conflicts with both mint and burn",
+  );
+
+  // Real Rust check: WETH -> LP (mint) -> coin1 (burn) -> WETH (ext2) ALLOWED;
+  // WETH -> LP (mint) -> coin1 (burn) -> WETH (swap on same pool) BLOCKED!
+  const lpRates = new Map<string, { num: bigint; den: bigint }>([
+    [idMintW, { num: 120n, den: 100n }],
+    [idBurnC1, { num: 110n, den: 100n }],
+    [idExt2C1W, { num: 100n, den: 100n }], // 1.2 * 1.1 * 1.0 = 1.32x legal fee-bypass
+    [idSwapC1W, { num: 150n, den: 100n }], // 1.2 * 1.1 * 1.5 = 1.98x illegal swap+mint+burn
+  ]);
+  const lpGraph = new BackrunOverlayGraph();
+  lpGraph.applyPricing(mkSnap(7002, lpEdges, lpRates));
+  const lpRes = lpGraph.enumerateWithPostVictimOverlay(
+    [{ edgeId: idMintW, amountIn: UNIT, amountOut: (UNIT * 125n) / 100n }],
+    { maxHops: 4, allowRepeatedPools: false, useFrozenClosure: false },
+  );
+  const lpRoutes = lpRes.candidates.map((c) => c.edgeIds.join("->"));
+  assert.equal(
+    lpRoutes.includes(`${idMintW}->${idBurnC1}->${idExt2C1W}`),
+    true,
+    "multi-coin LP mint -> burn -> external pool cycle must be allowed",
+  );
+  assert.equal(
+    lpRoutes.includes(`${idMintW}->${idBurnC1}->${idSwapC1W}`),
+    false,
+    "direct swap on same LP pool must remain blocked against mint/burn",
+  );
+
+  // 3. Multi-resource LP pool carrying a lexicographically smaller shared base resource:
+  //    #lp-mint and #lp-burn STILL choose ownKey#lp-mint / ownKey#lp-burn as primaryPoolId
+  //    while keeping sharedBase in extraPoolIds!
+  //    Include an independent LP pool on lpToken so lpToken stays in the lossless 2-pool core.
+  const extLpPool = addr(0x9022);
+  const extLpKey = `execution-resource:chain=1:target=${extLpPool}`;
+  const lpMultiEdges = Object.freeze([
+    ...lpEdges.map((e, idx) =>
+      idx < 6
+        ? mkEdge({
+            idSuffix: `multi-${idx}`,
+            adapterId: e.adapterId,
+            target: e.target,
+            tokenIn: e.tokenIn,
+            tokenOut: e.tokenOut,
+            stateResourceKey: curvePoolKey,
+            stateResourceKeys: [baseKey, curvePoolKey],
+          })
+        : e,
+    ),
+    mkEdge({
+      idSuffix: "multi-ext-lp-w",
+      target: extLpPool,
+      tokenIn: lpToken,
+      tokenOut: WETH,
+      stateResourceKey: extLpKey,
+    }),
+    mkEdge({
+      idSuffix: "multi-ext-w-lp",
+      target: extLpPool,
+      tokenIn: WETH,
+      tokenOut: lpToken,
+      stateResourceKey: extLpKey,
+    }),
+  ]);
+  const lpMultiCaptured = captureSlotPools(lpMultiEdges);
+  const multiMint = lpMultiCaptured.get(blockScanEdgeKey(lpMultiEdges[0]!))!;
+  const multiBurn = lpMultiCaptured.get(blockScanEdgeKey(lpMultiEdges[3]!))!;
+  const multiSwap = lpMultiCaptured.get(blockScanEdgeKey(lpMultiEdges[4]!))!;
+  assert.notEqual(
+    multiMint.primaryPoolId,
+    multiBurn.primaryPoolId,
+    "multi-resource LP mint & burn must keep distinct primaryPoolIds instead of collapsing onto baseKey",
+  );
+  assert.equal(multiMint.extraPoolIds.length, 1, "multi-resource LP mint keeps shared baseKey in extraPoolIds");
+  assert.deepEqual(multiMint.extraPoolIds, multiBurn.extraPoolIds, "both share the same baseKey pool ID");
+  assert.equal(
+    multiSwap.allPoolIds.size,
+    3,
+    "multi-resource LP direct swap must carry all 3 conflict resources {#lp-mint, #lp-burn, baseKey}",
+  );
+  assert.equal(multiSwap.allPoolIds.has(multiMint.primaryPoolId), true);
+  assert.equal(multiSwap.allPoolIds.has(multiBurn.primaryPoolId), true);
+  assert.equal(multiSwap.allPoolIds.has(multiMint.extraPoolIds[0]!), true);
+
+  // 4. Absent stateResourceKey AND stateless router (ownKey excluded from stateResourceKeys):
+  //    exact conflictResources preserved with zero phantom router conflict!
+  const routerAddr = addr(0x9099);
+  const routerKey = `execution-resource:chain=1:target=${routerAddr}`;
+  const poolP1 = addr(0x9031);
+  const poolP2 = addr(0x9032);
+  const poolP3 = addr(0x9033);
+  const poolP4 = addr(0x9034);
+  const edgeCaseEdges = Object.freeze([
+    // Absent stateResourceKey with 2 stateResourceKeys
+    mkEdge({
+      idSuffix: "absent-sk-wa",
+      target: poolP1,
+      tokenIn: WETH,
+      tokenOut: tokA,
+      stateResourceKeys: [`pool:${poolP1}`, `pool:${poolP2}`],
+    }),
+    mkEdge({
+      idSuffix: "absent-sk-aw",
+      target: poolP2,
+      tokenIn: tokA,
+      tokenOut: WETH,
+      stateResourceKeys: [`pool:${poolP2}`],
+    }),
+    // Two disjoint routes through the SAME stateless router (routerKey NOT in stateResourceKeys)
+    mkEdge({
+      idSuffix: "router-wb",
+      target: routerAddr,
+      tokenIn: WETH,
+      tokenOut: tokB,
+      stateResourceKey: routerKey,
+      stateResourceKeys: [`pool:${poolP3}`],
+    }),
+    mkEdge({
+      idSuffix: "router-bw",
+      target: routerAddr,
+      tokenIn: tokB,
+      tokenOut: WETH,
+      stateResourceKey: routerKey,
+      stateResourceKeys: [`pool:${poolP4}`],
+    }),
+    // Extra edges so tokA & tokB stay in the lossless 2-pool core
+    mkEdge({
+      idSuffix: "core-aw",
+      target: poolP3,
+      tokenIn: tokA,
+      tokenOut: WETH,
+      stateResourceKey: `pool:${poolP3}`,
+    }),
+    mkEdge({
+      idSuffix: "core-bw2",
+      target: poolP1,
+      tokenIn: tokB,
+      tokenOut: WETH,
+      stateResourceKey: `pool:${poolP1}`,
+    }),
+  ]);
+  const ecCaptured = captureSlotPools(edgeCaseEdges);
+  const absent1 = ecCaptured.get(blockScanEdgeKey(edgeCaseEdges[0]!))!;
+  const absent2 = ecCaptured.get(blockScanEdgeKey(edgeCaseEdges[1]!))!;
+  const router1 = ecCaptured.get(blockScanEdgeKey(edgeCaseEdges[2]!))!;
+  const router2 = ecCaptured.get(blockScanEdgeKey(edgeCaseEdges[3]!))!;
+
+  assert.equal(absent1.allPoolIds.size, 2, "absent stateResourceKey edge must preserve both resources");
+  assert.equal(
+    absent1.allPoolIds.has(absent2.primaryPoolId),
+    true,
+    "absent stateResourceKey edge must still overlap with poolP2",
+  );
+  assert.notEqual(
+    router1.primaryPoolId,
+    router2.primaryPoolId,
+    "disjoint stateless-router edges must not collapse onto routerKey",
+  );
+  assert.deepEqual(router1.extraPoolIds, []);
+  assert.deepEqual(router2.extraPoolIds, []);
+
+  // Verify stateless router disjoint cycle WETH -> tokB (poolP3) -> WETH (poolP4) is ALLOWED by Rust!
+  const ecGraph = new BackrunOverlayGraph();
+  const idRouterWb = blockScanEdgeKey(edgeCaseEdges[2]!);
+  const idRouterBw = blockScanEdgeKey(edgeCaseEdges[3]!);
+  ecGraph.applyPricing(
+    mkSnap(
+      7003,
+      edgeCaseEdges,
+      new Map([
+        [idRouterWb, { num: 130n, den: 100n }],
+        [idRouterBw, { num: 100n, den: 100n }],
+      ]),
+    ),
+  );
+  const ecRes = ecGraph.enumerateWithPostVictimOverlay(
+    [{ edgeId: idRouterWb, amountIn: UNIT, amountOut: (UNIT * 135n) / 100n }],
+    { maxHops: 4, allowRepeatedPools: false, useFrozenClosure: false },
+  );
+  assert.equal(
+    ecRes.candidates.some((c) => c.edgeIds.join("->") === `${idRouterWb}->${idRouterBw}`),
+    true,
+    "disjoint pools routed through a shared stateless router must not suffer a false conflict",
+  );
+});
+
+function makeClosureTestEdge(
+  idSuffix: string,
+  pool: string,
+  tokenIn: string,
+  tokenOut: string,
+): TokenEdge {
+  const poolLower = pool.toLowerCase();
+  const inLower = tokenIn.toLowerCase();
+  const outLower = tokenOut.toLowerCase();
+  return Object.freeze({
+    adapterId: `test:p001:${idSuffix}`,
+    target: poolLower,
+    tokenIn: inLower,
+    tokenOut: outLower,
+    slotKind: "swap" as const,
+    edgeKind: "swap" as const,
+    feeBps: 30,
+    leavesStandingPosition: false,
+    canonicalEdgeId: `wave-a:${idSuffix}:${poolLower}:${inLower}->${outLower}`,
+    stateResourceKey: poolLower,
+  }) as unknown as TokenEdge;
+}
+
+function mkPartialClosureSnap(
+  block: number,
+  edges: readonly TokenEdge[],
+  rates: ReadonlyMap<string, { readonly num: bigint; readonly den: bigint }>,
+) {
+  const src = { number: block, hash: blockHash(block), generation: block };
+  const rows = new Map<string, EffectiveMidRow>();
+  for (const e of edges) {
+    const id = blockScanEdgeKey(e);
+    const r = rates.get(id);
+    if (!r) continue;
+    const amountOut = (UNIT * r.num) / r.den;
+    rows.set(id, {
+      edgeId: id,
+      instanceKey: edgeInstanceKey(e),
+      tokenIn: e.tokenIn,
+      tokenOut: e.tokenOut,
+      amountIn: UNIT,
+      amountOut,
+      effectiveMid: Number(amountOut) / Number(UNIT),
+      status: "quoted",
+      quotedAt: src,
+    });
+  }
+  return makePricingInput(block, edges, new Map(), {
+    effectiveMids: {
+      source: src,
+      reference: "fixed",
+      referenceWethInput: UNIT,
+      rows,
+      complete: true,
+      wallMs: 1,
+    },
+  });
+}
+
+test("Wave A P0-01a: >96 dynamic overlay endpoints (97th/100th token) and unregistered long-tail endpoints always route through lossless B&B with zero DFS fallback", async () => {
+  const tokenCount = 100; // WETH + 100 distinct dynamic endpoints = 101 tokens (> old 96-hub cap)
+  const longTailTok = addr(0x88ff01);
+  const edges: TokenEdge[] = [];
+  const quotes = new Map<string, { num: bigint; den: bigint }>();
+  const standbyIds: string[] = [];
+
+  for (let i = 0; i < tokenCount; i++) {
+    const tok = addr(0x880000 + i);
+    const eBaseIn = makeClosureTestEdge(`p001-base-in-${i}`, addr(0x890000 + i * 3), WETH, tok);
+    const eBaseOut = makeClosureTestEdge(`p001-base-out-${i}`, addr(0x890000 + i * 3 + 1), tok, WETH);
+    const ePropOut = makeClosureTestEdge(`p001-prop-out-${i}`, addr(0x890000 + i * 3 + 2), tok, WETH);
+    edges.push(eBaseIn, eBaseOut, ePropOut);
+    quotes.set(blockScanEdgeKey(eBaseIn), { num: 100n, den: 100n });
+    quotes.set(blockScanEdgeKey(eBaseOut), { num: 99n, den: 100n });
+    standbyIds.push(blockScanEdgeKey(ePropOut));
+  }
+
+  // Unregistered long-tail token (2 distinct pools -> in 2-pool core with valid slot, degree 2 < 3 so NOT in autoCoreHubTokens or H)
+  const eLongIn = makeClosureTestEdge("p001-longtail-in", addr(0x8a0001), WETH, longTailTok);
+  const eLongOut = makeClosureTestEdge("p001-longtail-out", addr(0x8a0002), longTailTok, WETH);
+  edges.push(eLongIn, eLongOut);
+  const idLongIn = blockScanEdgeKey(eLongIn);
+  const idLongOut = blockScanEdgeKey(eLongOut);
+  quotes.set(idLongIn, { num: 100n, den: 100n });
+  quotes.set(idLongOut, { num: 99n, den: 100n });
+
+  const frozenEdges = Object.freeze(edges);
+  const snap = mkPartialClosureSnap(8100, frozenEdges, quotes);
+
+  // 1. Contract check via mock session: 0 legacy DFS calls, uncapped >96 hub propagation,
+  //    and unregistered long-tail endpoint routes through lossless closure without polluting H.
+  let mockDfsCalls = 0;
+  let mockClosureCalls = 0;
+  const mockBuiltHubCounts: number[] = [];
+  let slotBase96 = -1;
+  let slotProp96 = -1;
+  let slotLongIn = -1;
+  let slotLongOut = -1;
+
+  const mockSession: NativeJointGraphSession = {
+    resetAndEnumerate: () => ({}),
+    updateAndEnumerate: () => ({}),
+    enumerateWithOverlay: () => {
+      mockDfsCalls++;
+      return {};
+    },
+    enumerateWithOverlayAsync: async () => {
+      mockDfsCalls++;
+      return { stats: {}, cycles: [] };
+    },
+    buildFrozenClosure: (hubs) => {
+      mockBuiltHubCounts.push(hubs.length);
+      return { baseRevision: 1, hubCount: hubs.length, bucketCount: hubs.length, totalPaths: hubs.length, buildMs: 0.2 };
+    },
+    buildFrozenClosureAsync: async (hubs) => {
+      mockBuiltHubCounts.push(hubs.length);
+      return { baseRevision: 1, hubCount: hubs.length, bucketCount: hubs.length, totalPaths: hubs.length, buildMs: 0.2 };
+    },
+    enumerateWithFrozenClosure: () => {
+      mockClosureCalls++;
+      return {};
+    },
+    enumerateWithFrozenClosureAsync: async (input) => {
+      mockClosureCalls++;
+      const idx = input.indices as Uint32Array;
+      if (idx.includes(slotProp96)) {
+        return { stats: {}, cycles: [{ indices: [slotBase96, slotProp96], num: 103n, den: 100n }] };
+      }
+      if (idx.includes(slotLongOut)) {
+        return { stats: {}, cycles: [{ indices: [slotLongIn, slotLongOut], num: 104n, den: 100n }] };
+      }
+      return { stats: {}, cycles: [] };
+    },
+  };
+
+  const mockGraph = new BackrunOverlayGraph({ sessionFactory: () => mockSession });
+  mockGraph.applyPricing(snap);
+  mockGraph.setDefaultFundingTokens([WETH]);
+  assert.equal(mockGraph.ensureStandbySlots(standbyIds, { priorityClosureHubs: true }), tokenCount);
+  assert.equal(
+    mockGraph.getClosureHubTokens().length,
+    tokenCount + 1,
+    "getClosureHubTokens() must NOT truncate at 96 hubs (expected WETH + 100 dynamic hubs = 101)",
+  );
+
+  const idBase96 = blockScanEdgeKey(edges[96 * 3]!);
+  const idProp96 = standbyIds[96]!;
+  const idBase99 = blockScanEdgeKey(edges[99 * 3]!);
+  const idProp99 = standbyIds[99]!;
+  const slotMap = (mockGraph as unknown as { slotByEdgeId: Map<string, number> }).slotByEdgeId;
+  slotBase96 = slotMap.get(idBase96)!;
+  slotProp96 = slotMap.get(idProp96)!;
+  slotLongIn = slotMap.get(idLongIn)!;
+  slotLongOut = slotMap.get(idLongOut)!;
+
+  // Call WITHOUT `useFrozenClosure` (exact production Backrun entrypoint options!)
+  const mockRes97 = await mockGraph.enumerateWithPostVictimOverlayAsync(
+    [
+      { edgeId: idProp96, amountIn: UNIT, amountOut: (UNIT * 103n) / 100n },
+      { edgeId: idProp99, amountIn: UNIT, amountOut: (UNIT * 104n) / 100n },
+    ],
+    { fundingTokens: [WETH], maxHops: 4, minSpreadBps: 2, requireOverlayEdge: true },
+  );
+  assert.equal(mockRes97.usedFrozenClosure, true, "97th/100th dynamic overlay endpoints must route through lossless B&B");
+  assert.equal(mockRes97.closureFallbackNonBlocking, false);
+  assert.equal(mockDfsCalls, 0, "legacy DFS must NEVER be invoked for >96 hub endpoints");
+  assert.equal(mockClosureCalls, 1);
+  assert.ok((mockBuiltHubCounts[0] ?? 0) >= 101, `closure build must receive all >=101 hubs, got ${mockBuiltHubCounts[0]}`);
+  assert.ok(mockRes97.candidates.some((c) => c.edgeIds.join("->") === `${idBase96}->${idProp96}`));
+
+  // Unregistered long-tail Mempool / MEV-Blocker token must ALSO route through lossless B&B without polluting H!
+  const mockLongRes = await mockGraph.enumerateWithPostVictimOverlayAsync(
+    [{ edgeId: idLongOut, amountIn: UNIT, amountOut: (UNIT * 104n) / 100n }],
+    { fundingTokens: [WETH], maxHops: 4, minSpreadBps: 2, requireOverlayEdge: true },
+  );
+  assert.equal(mockLongRes.usedFrozenClosure, true, "unregistered long-tail endpoint must route through lossless B&B");
+  assert.equal(mockLongRes.closureFallbackNonBlocking, false);
+  assert.equal(mockDfsCalls, 0, "legacy DFS must NEVER be invoked for unregistered long-tail endpoints");
+  assert.equal(mockClosureCalls, 2);
+  assert.equal(
+    mockGraph.getClosureHubTokens().includes(longTailTok),
+    false,
+    "unregistered long-tail token must not pollute persistent closure hub registry",
+  );
+  assert.ok(mockLongRes.candidates.some((c) => c.edgeIds.join("->") === `${idLongIn}->${idLongOut}`));
+
+  // 2. Real native Rust JointGraphSession end-to-end verification (>96 endpoints + unregistered long-tail token)
+  const nativeGraph = new BackrunOverlayGraph();
+  nativeGraph.applyPricing(snap);
+  nativeGraph.setDefaultFundingTokens([WETH]);
+  nativeGraph.ensureStandbySlots(standbyIds, { priorityClosureHubs: true });
+  await nativeGraph.buildFrozenClosureAsync({ allowProtocolRepeats: true, maxBaseHops: 3 });
+
+  const nativeRes97 = await nativeGraph.enumerateWithPostVictimOverlayAsync(
+    [
+      { edgeId: idProp96, amountIn: UNIT, amountOut: (UNIT * 103n) / 100n },
+      { edgeId: idProp99, amountIn: UNIT, amountOut: (UNIT * 105n) / 100n },
+    ],
+    { fundingTokens: [WETH], maxHops: 4, minSpreadBps: 2, maxCandidates: 16, requireOverlayEdge: true },
+  );
+  assert.equal(nativeRes97.usedFrozenClosure, true);
+  assert.equal(nativeRes97.closureFallbackNonBlocking, false);
+  assert.ok(
+    nativeRes97.candidates.some((c) => c.edgeIds.join("->") === `${idBase96}->${idProp96}`),
+    "native lossless B&B must discover exact cycle on 97th token",
+  );
+  assert.ok(
+    nativeRes97.candidates.some((c) => c.edgeIds.join("->") === `${idBase99}->${idProp99}`),
+    "native lossless B&B must discover exact cycle on 100th token",
+  );
+
+  const nativeLongRes = await nativeGraph.enumerateWithPostVictimOverlayAsync(
+    [{ edgeId: idLongOut, amountIn: UNIT, amountOut: (UNIT * 104n) / 100n }],
+    { fundingTokens: [WETH], maxHops: 4, minSpreadBps: 2, maxCandidates: 16, requireOverlayEdge: true },
+  );
+  assert.equal(nativeLongRes.usedFrozenClosure, true);
+  assert.equal(nativeLongRes.closureFallbackNonBlocking, false);
+  assert.ok(
+    nativeLongRes.candidates.some((c) => c.edgeIds.join("->") === `${idLongIn}->${idLongOut}`),
+    "native lossless B&B must discover exact cycle on unregistered long-tail token",
+  );
+});
+
+test("Wave A P0-01b: cut-block first frame under strictDeadline: true awaits deduplicated lossless B&B build with zero legacy DFS fallback", async () => {
+  const tokA = addr(0x8b9901);
+  const eBaseIn = makeClosureTestEdge("p001b-base-in", addr(0x8b0001), WETH, tokA);
+  const eBaseOut = makeClosureTestEdge("p001b-base-out", addr(0x8b0002), tokA, WETH);
+  const ePropOut = makeClosureTestEdge("p001b-prop-out", addr(0x8b0003), tokA, WETH);
+  const edges = Object.freeze([eBaseIn, eBaseOut, ePropOut]);
+  const idBaseIn = blockScanEdgeKey(eBaseIn);
+  const idBaseOut = blockScanEdgeKey(eBaseOut);
+  const idPropOut = blockScanEdgeKey(ePropOut);
+
+  const snap8200 = mkPartialClosureSnap(
+    8200,
+    edges,
+    new Map([
+      [idBaseIn, { num: 100n, den: 100n }],
+      [idBaseOut, { num: 99n, den: 100n }],
+    ]),
+  );
+  const snap8201 = mkPartialClosureSnap(
+    8201,
+    edges,
+    new Map([
+      [idBaseIn, { num: 101n, den: 100n }],
+      [idBaseOut, { num: 99n, den: 100n }],
+    ]),
+  );
+
+  // 1. Mock contract: two concurrent cut-block first frames with strictDeadline: true share ONE
+  //    in-flight lossless build (~15ms) and BOTH execute lossless B&B (0 legacy DFS calls).
+  let buildCalls = 0;
+  let dfsCalls = 0;
+  let closureCalls = 0;
+  let buildDelayMs = 15;
+  let releaseSlowBuild: (() => void) | undefined;
+
+  const mockSession: NativeJointGraphSession = {
+    resetAndEnumerate: () => ({}),
+    updateAndEnumerate: () => ({}),
+    enumerateWithOverlay: () => {
+      dfsCalls++;
+      return {};
+    },
+    enumerateWithOverlayAsync: async () => {
+      dfsCalls++;
+      return { stats: {}, cycles: [{ indices: [0, 2], num: 105n, den: 100n }] };
+    },
+    buildFrozenClosure: (hubs) => {
+      buildCalls++;
+      return { baseRevision: buildCalls, hubCount: hubs.length, bucketCount: 1, totalPaths: 1, buildMs: 1 };
+    },
+    buildFrozenClosureAsync: async (hubs) => {
+      buildCalls++;
+      if (buildDelayMs > 0) {
+        await new Promise<void>((r) => setTimeout(r, buildDelayMs));
+      } else {
+        await new Promise<void>((r) => {
+          releaseSlowBuild = r;
+        });
+      }
+      return { baseRevision: buildCalls, hubCount: hubs.length, bucketCount: 1, totalPaths: 1, buildMs: 12 };
+    },
+    enumerateWithFrozenClosure: () => {
+      closureCalls++;
+      return {};
+    },
+    enumerateWithFrozenClosureAsync: async () => {
+      closureCalls++;
+      return { stats: {}, cycles: [{ indices: [0, 2], num: 106n, den: 100n }] };
+    },
+  };
+
+  const mockGraph = new BackrunOverlayGraph({ sessionFactory: () => mockSession });
+  mockGraph.applyPricing(snap8200);
+  mockGraph.setDefaultFundingTokens([WETH]);
+  mockGraph.ensureStandbySlots([idPropOut], { priorityClosureHubs: true });
+  await mockGraph.buildFrozenClosureAsync({ allowProtocolRepeats: true, maxBaseHops: 3 });
+  assert.equal(buildCalls, 1);
+
+  // Cut block 8200 -> 8201: closure becomes cold (hasReadyClosure === false)
+  mockGraph.applyPricing(snap8201);
+  assert.equal(mockGraph.hasReadyClosure([WETH, tokA], true, 4), false);
+
+  const [cutRes1, cutRes2] = await Promise.all([
+    mockGraph.enumerateWithPostVictimOverlayAsync(
+      [{ edgeId: idPropOut, amountIn: UNIT, amountOut: (UNIT * 105n) / 100n }],
+      { fundingTokens: [WETH], maxHops: 4, strictDeadline: true, deadlineAtMs: Date.now() + 250 },
+    ),
+    mockGraph.enumerateWithPostVictimOverlayAsync(
+      [{ edgeId: idPropOut, amountIn: UNIT, amountOut: (UNIT * 106n) / 100n }],
+      { fundingTokens: [WETH], maxHops: 4, strictDeadline: true, deadlineAtMs: Date.now() + 250 },
+    ),
+  ]);
+  assert.equal(buildCalls, 2, "concurrent cut-block first frames must deduplicate onto ONE lossless build");
+  assert.equal(dfsCalls, 0, "cut-block strictDeadline first frames must NEVER fall back to legacy DFS");
+  assert.equal(closureCalls, 2, "both cut-block first frames must execute lossless B&B");
+  assert.equal(cutRes1.usedFrozenClosure, true);
+  assert.equal(cutRes2.usedFrozenClosure, true);
+  assert.equal(cutRes1.closureFallbackNonBlocking, false);
+  assert.equal(cutRes2.closureFallbackNonBlocking, false);
+  assert.ok((cutRes1.closureWaitMs ?? 0) >= 8, `expected closureWaitMs >= 8ms, got ${cutRes1.closureWaitMs}`);
+  assert.deepEqual(cutRes1.candidates[0]?.edgeIds, [idBaseIn, idPropOut]);
+
+  // Verify strict deadline bound when an abnormally slow build exceeds remaining budget:
+  // must bound wait to deadlineAtMs and STILL NEVER fall back to legacy DFS.
+  const snap8202 = mkPartialClosureSnap(
+    8202,
+    edges,
+    new Map([
+      [idBaseIn, { num: 102n, den: 100n }],
+      [idBaseOut, { num: 99n, den: 100n }],
+    ]),
+  );
+  buildDelayMs = 0; // block on manual releaseSlowBuild
+  mockGraph.applyPricing(snap8202);
+  const tTimeout0 = performance.now();
+  const timedOutRes = await mockGraph.enumerateWithPostVictimOverlayAsync(
+    [{ edgeId: idPropOut, amountIn: UNIT, amountOut: (UNIT * 105n) / 100n }],
+    { fundingTokens: [WETH], maxHops: 4, strictDeadline: true, deadlineAtMs: Date.now() + 20 },
+  );
+  const timeoutWallMs = performance.now() - tTimeout0;
+  assert.ok(timeoutWallMs < 150, `strictDeadline must bound build wait (got ${timeoutWallMs.toFixed(1)}ms)`);
+  assert.equal(dfsCalls, 0, "strictDeadline timeout during slow build must STILL never fall back to legacy DFS");
+  assert.equal(timedOutRes.usedFrozenClosure, true);
+  assert.equal(timedOutRes.closureFallbackNonBlocking, false);
+  assert.equal(timedOutRes.candidates.length, 0);
+  // Release slow background build -> next frame immediately hits warm lossless B&B with 0 wait!
+  releaseSlowBuild?.();
+  await new Promise((r) => setTimeout(r, 10));
+  const afterWarmRes = await mockGraph.enumerateWithPostVictimOverlayAsync(
+    [{ edgeId: idPropOut, amountIn: UNIT, amountOut: (UNIT * 105n) / 100n }],
+    { fundingTokens: [WETH], maxHops: 4, strictDeadline: true, deadlineAtMs: Date.now() + 100 },
+  );
+  assert.equal(afterWarmRes.usedFrozenClosure, true);
+  assert.equal(afterWarmRes.closureWaitMs, 0);
+  assert.equal(dfsCalls, 0);
+  assert.deepEqual(afterWarmRes.candidates[0]?.edgeIds, [idBaseIn, idPropOut]);
+
+  // 2. Real native Rust JointGraphSession: cut-block first frame under strictDeadline: true (cold closure)
+  const nativeGraph = new BackrunOverlayGraph();
+  nativeGraph.applyPricing(snap8200);
+  nativeGraph.setDefaultFundingTokens([WETH]);
+  nativeGraph.ensureStandbySlots([idPropOut], { priorityClosureHubs: true });
+  await nativeGraph.buildFrozenClosureAsync({ allowProtocolRepeats: true, maxBaseHops: 3 });
+
+  // Cut block 8200 -> 8201 without pre-awaiting buildFrozenClosureAsync
+  nativeGraph.applyPricing(snap8201);
+  assert.equal(nativeGraph.hasReadyClosure([WETH, tokA], true, 4), false);
+
+  const nativeCutRes = await nativeGraph.enumerateWithPostVictimOverlayAsync(
+    [{ edgeId: idPropOut, amountIn: UNIT, amountOut: (UNIT * 105n) / 100n }],
+    { fundingTokens: [WETH], maxHops: 4, minSpreadBps: 2, strictDeadline: true, deadlineAtMs: Date.now() + 250 },
+  );
+  assert.equal(nativeCutRes.usedFrozenClosure, true, "native cut-block first frame under strictDeadline must use lossless B&B");
+  assert.equal(nativeCutRes.closureFallbackNonBlocking, false);
+  assert.ok(
+    nativeCutRes.candidates.some((c) => c.edgeIds.join("->") === `${idBaseIn}->${idPropOut}`),
+    "native cut-block first frame must return exact winning cycle on new block pricing",
+  );
+});
+
+test("Wave A R2 P0-01: cut-block closure timeout and native deadlineHit classify as deadline_or_aborted and NEVER convergence-cache empty frames", async () => {
+  const OWNER = "0x1111111111111111111111111111111111111111";
+  const EXECUTOR = "0xfF09D458a414F624Ad2B9D6277e8b5f0AcB0d4aB".toLowerCase();
+  const FEE_RECIPIENT = "0x85c2e985a4fb5c3ff25ee27ee424abd851e4cb33";
+  const SLOT_1 = "0x" + "01".repeat(32);
+  const VAL_1 = "0x" + "11".repeat(32);
+
+  const tokA = addr(0x8c9901);
+  const poolBaseIn = addr(0x8c0001);
+  const poolBaseOut = addr(0x8c0002);
+  const poolProp = addr(0x8c0003);
+  const eBaseIn = makeClosureTestEdge("r2p001-base-in", poolBaseIn, WETH, tokA);
+  const eBaseOut = makeClosureTestEdge("r2p001-base-out", poolBaseOut, tokA, WETH);
+  const ePropOut = makeClosureTestEdge("r2p001-prop-out", poolProp, tokA, WETH);
+  const edges = Object.freeze([eBaseIn, eBaseOut, ePropOut]);
+  const idBaseIn = blockScanEdgeKey(eBaseIn);
+  const idBaseOut = blockScanEdgeKey(eBaseOut);
+  const idPropOut = blockScanEdgeKey(ePropOut);
+
+  const snap8300 = mkPartialClosureSnap(
+    8300,
+    edges,
+    new Map([
+      [idBaseIn, { num: 100n, den: 100n }],
+      [idBaseOut, { num: 99n, den: 100n }],
+      [idPropOut, { num: 98n, den: 100n }],
+    ]),
+  );
+  const snap8301 = mkPartialClosureSnap(
+    8301,
+    edges,
+    new Map([
+      [idBaseIn, { num: 101n, den: 100n }],
+      [idBaseOut, { num: 99n, den: 100n }],
+      [idPropOut, { num: 98n, den: 100n }],
+    ]),
+  );
+
+  const makeHeader = (num: number): BlockScanObservedHeader => ({
+    number: num,
+    hash: blockHash(num),
+    parentHash: blockHash(num - 1),
+    timestamp: Math.floor(Date.now() / 1_000),
+    gasLimit: 36_000_000n,
+    gasUsed: 15_000_000n,
+    baseFeePerGas: 1_000_000_000n,
+    transactionHashes: [],
+  });
+  const obs8300 = makeHeader(8300);
+  const obs8301 = makeHeader(8301);
+  const head8301: BackrunBlockHeader = {
+    number: obs8301.number,
+    hash: obs8301.hash,
+    parentHash: obs8301.parentHash,
+    timestamp: obs8301.timestamp,
+    gasLimit: obs8301.gasLimit,
+    gasUsed: obs8301.gasUsed,
+    baseFeePerGas: obs8301.baseFeePerGas ?? 0n,
+  };
+
+  let buildCalls = 0;
+  let closureEnumCalls = 0;
+  let releaseCutBlockBuild: (() => void) | undefined;
+  let enumMode: "win" | "native_deadline_hit" | "empty" = "win";
+  let slotBaseIn = 0;
+  let slotPropOut = 2;
+
+  const mockSession: NativeJointGraphSession = {
+    resetAndEnumerate: () => ({}),
+    updateAndEnumerate: () => ({}),
+    enumerateWithOverlay: () => ({}),
+    enumerateWithOverlayAsync: async () => ({ stats: {}, cycles: [] }),
+    buildFrozenClosure: (hubs) => {
+      buildCalls++;
+      return { baseRevision: buildCalls, hubCount: hubs.length, bucketCount: 1, totalPaths: 1, buildMs: 0.2 };
+    },
+    buildFrozenClosureAsync: async (hubs) => {
+      buildCalls++;
+      if (buildCalls === 2) {
+        // Cut-block 8300 -> 8301 build stalls past strict enum sub-budget (~28ms) while 500ms frame budget is still alive.
+        await new Promise<void>((resolve) => {
+          releaseCutBlockBuild = resolve;
+        });
+      }
+      return { baseRevision: buildCalls, hubCount: hubs.length, bucketCount: 1, totalPaths: 1, buildMs: 1.0 };
+    },
+    enumerateWithFrozenClosure: () => ({}),
+    enumerateWithFrozenClosureAsync: async () => {
+      closureEnumCalls++;
+      if (enumMode === "native_deadline_hit") {
+        return { stats: { deadlineHit: true }, cycles: [] };
+      }
+      if (enumMode === "empty") {
+        return { stats: { deadlineHit: false }, cycles: [] };
+      }
+      return {
+        stats: { deadlineHit: false },
+        cycles: [{ indices: [slotBaseIn, slotPropOut], num: 106n, den: 100n }],
+      };
+    },
+  };
+
+  let latestSnap: BlockScanStateSnapshot = snap8300 as unknown as BlockScanStateSnapshot;
+  let pricingListener:
+    | ((snapshot: BlockScanStateSnapshot, header?: BlockScanObservedHeader) => void)
+    | undefined;
+  const passiveResolver = Object.assign(() => [], {
+    passiveStateKeys: (addrs: readonly string[]) =>
+      addrs.some((a) => a.toLowerCase() === poolProp) ? [idPropOut] : [],
+  });
+  const scheduler = new RethTransportScheduler({ capacity: 4, producerReserved: 1 });
+  const mockRuntime = {
+    sqlProducer: { trials: { ids: new Set<string>() }, flashTokens: [WETH] },
+    rethTransportScheduler: scheduler,
+    enumerationMaxHops: 4,
+    executionCore: createExecutionCore({
+      dryRun: true,
+      env: {},
+      rpcUrl: "http://127.0.0.1:1",
+      executor: EXECUTOR,
+      owner: OWNER,
+      executorCode: "0x",
+      override: loadBotVmRuntimeCode(OWNER),
+    }),
+    latestPricingSnapshot: () => latestSnap,
+    onPricingPublished: (cb: (snapshot: BlockScanStateSnapshot, header?: BlockScanObservedHeader) => void) => {
+      pricingListener = cb;
+      return () => {
+        if (pricingListener === cb) pricingListener = undefined;
+      };
+    },
+    headerFor: (h: string) => {
+      const low = h.toLowerCase();
+      if (low === obs8300.hash.toLowerCase()) return obs8300;
+      if (low === obs8301.hash.toLowerCase()) return obs8301;
+      return undefined;
+    },
+    strictRuntimeRoot: () => ({ resolveBlockTouchedStateKeys: passiveResolver }),
+    openExecutionLegSession: () => ({
+      source: { number: latestSnap.sourceBlock, hash: latestSnap.sourceBlockHash, generation: latestSnap.generation },
+      executor: EXECUTOR,
+      prepareEdges: async () => {},
+      isPrepared: () => true,
+      preparedCount: () => edges.length,
+      preparedEdgeIds: () => [idBaseIn, idBaseOut, idPropOut],
+      sessionFor: () => undefined,
+      close: async () => {},
+    }),
+    strictSessionFor: async () => ({
+      fundingChoices: () => [],
+      fundingLiquidityView: () => ({ borrowable: () => 0n, source: () => null }),
+    }),
+  } as unknown as Parameters<typeof createBackrunVictimRuntime>[0]["runtime"];
+  const mockProvider = { getCode: async () => "0x" } as unknown as ethers.JsonRpcProvider;
+
+  const makeStreamSnap = (seq: number, digestSuffix: string): BuilderStateStreamSnapshot => {
+    const merged: SanitizedStateDiffOverrides = Object.freeze({
+      [poolProp]: Object.freeze({ [SLOT_1]: VAL_1 }),
+    });
+    const stateDiffDigest = `${computeStateDiffDigest(merged)}:${digestSuffix}`;
+    const now = Date.now();
+    return {
+      streamName: "bombora",
+      wsUrl: "wss://mock.bombora",
+      connectionEpoch: 1,
+      seq,
+      targetBlock: 8302,
+      targetSlot: 9302,
+      feeRecipient: FEE_RECIPIENT,
+      hasTrustedMetadata: true,
+      receivedAtMs: now,
+      earliestExpiresAtMs: now + 10_000,
+      activeVenueCount: 1,
+      venues: [
+        {
+          venueKey: `quote:${poolProp}`,
+          quoteAddress: poolProp,
+          maker: "MakerProp",
+          pricedAddresses: [poolProp],
+          stateDiffAddresses: [poolProp],
+          stateDiff: merged,
+          inputDigest: `vd-${digestSuffix}`,
+          updatedAtMs: now,
+          expiresAtMs: now + 10_000,
+        },
+      ],
+      pricedAddresses: [poolProp],
+      stateDiffAddresses: [poolProp],
+      withdrawnAddresses: [],
+      conflictingAddresses: [],
+      mergedStateDiff: merged,
+      stateDiffDigest,
+      slotCount: 1,
+      venueInputDigests: { [`quote:${poolProp}`]: `vd-${digestSuffix}` },
+    };
+  };
+
+  let victimRuntime: Awaited<ReturnType<typeof createBackrunVictimRuntime>> | undefined;
+  try {
+    victimRuntime = await createBackrunVictimRuntime({
+      runtime: mockRuntime,
+      provider: mockProvider,
+      rpcUrl: "http://127.0.0.1:1",
+      executorAddress: EXECUTOR,
+      ownerAddress: OWNER,
+      dryRun: true,
+      stateStreamR2LocalMode: "off",
+      stateStreamR3aLocalMode: "off",
+      graphSessionFactory: () => mockSession,
+      log: () => {},
+    });
+    await victimRuntime.ready();
+    await victimRuntime.settled();
+
+    const slotMap = (victimRuntime.graph as unknown as { slotByEdgeId: Map<string, number> }).slotByEdgeId;
+    slotBaseIn = slotMap.get(idBaseIn)!;
+    slotPropOut = slotMap.get(idPropOut)!;
+    assert.equal(buildCalls, 1, "block 8300 initial closure build should complete");
+
+    // Cut block 8300 -> 8301: closure becomes cold and build #2 blocks on releaseCutBlockBuild.
+    latestSnap = snap8301 as unknown as BlockScanStateSnapshot;
+    pricingListener?.(latestSnap, obs8301);
+    assert.equal(victimRuntime.graph.hasReadyClosure([WETH, tokA], true, 4), false);
+
+    // Seed PropAMM cache with a witnessed R2 quote for idPropOut on block 8301 so Frame 1
+    // immediately enters VictimOverlayEvaluator enumeration with 0 dirty R2 edges.
+    const snapA1 = makeStreamSnap(1, "cut-block-same");
+    const streamCache = victimRuntime.getPropAmmCacheForStream("bombora");
+    const seededPlan = streamCache.prepareSnapshot({
+      snapshot: snapA1,
+      head: head8301,
+      graphGeneration: victimRuntime.graph.currentSourceGeneration,
+      expandRelatedEdgeIds: (ids) => victimRuntime!.graph.expandRelatedEdgeIds(ids, { includeExecutionResources: false }),
+      resolveEdgesForAddresses: (addrs) => ({
+        edgeIds: addrs.some((a) => a.toLowerCase() === poolProp) ? [idPropOut] : [],
+        skippedBlockMismatch: false,
+      }),
+    });
+    assert.equal(seededPlan.status, "ready");
+    if (seededPlan.status !== "ready") throw new Error("expected ready plan");
+    streamCache.commitMeasurement(
+      seededPlan,
+      {
+        quotes: [{ edgeId: idPropOut, amountIn: UNIT, amountOut: (UNIT * 106n) / 100n }],
+        attemptedEdgeIds: [idPropOut],
+        failedEdgeIds: [],
+        deferredEdgeIds: [],
+        cappedEdgeIds: [],
+        round2Ms: 1,
+        witnessedSlotsByEdgeId: new Map([[idPropOut, [[poolProp, SLOT_1]]]]),
+      },
+      (ids) => victimRuntime!.graph.expandRelatedEdgeIds(ids, { includeExecutionResources: false }),
+    );
+
+    // 1. Cut-block Frame 1: 500ms frame budget is NOT expired, yet strict ~28ms enum sub-budget
+    //    hits deadlineAtMs waiting on closure build #2 -> MUST classify as `deadline_or_aborted`
+    //    (NEVER `no_overlay_cycles`) and MUST NOT write lastConvergedSnapshotByStream!
+    const r1 = await victimRuntime.evaluateStateStreamSnapshot({
+      snapshot: snapA1,
+      head: head8301,
+      evalBudgetMs: 500,
+    });
+    assert.equal(r1.shortCircuitedEmptyFrame, undefined);
+    assert.equal(
+      r1.outcome,
+      "deadline_or_aborted",
+      `cut-block closure enum timeout inside 500ms frame must be deadline_or_aborted, got ${r1.outcome}`,
+    );
+    assert.ok(
+      r1.timingsMs.total < 350,
+      `frame budget (500ms) must not be expired when enum sub-budget times out (got ${r1.timingsMs.total}ms)`,
+    );
+    assert.equal(closureEnumCalls, 0);
+
+    // Release background closure build #2 -> closure becomes warm.
+    releaseCutBlockBuild?.();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(victimRuntime.graph.hasReadyClosure([WETH, tokA], true, 4), true);
+
+    // Frame 2 with IDENTICAL head, stateDiff, stateDiffDigest, activeEdgeIds, disabledEdgeIds, and 0 dirty R2 edges:
+    // MUST NOT short-circuit! MUST re-enumerate and discover the winning cycle [idBaseIn, idPropOut]!
+    const snapA2 = makeStreamSnap(2, "cut-block-same");
+    assert.equal(snapA2.stateDiffDigest, snapA1.stateDiffDigest);
+    const r2 = await victimRuntime.evaluateStateStreamSnapshot({
+      snapshot: snapA2,
+      head: head8301,
+      evalBudgetMs: 500,
+    });
+    assert.equal(
+      r2.shortCircuitedEmptyFrame,
+      undefined,
+      "Frame 2 after cut-block enum timeout MUST NOT be falsely short-circuited by convergence cache",
+    );
+    assert.equal(closureEnumCalls, 1, "Frame 2 MUST re-enumerate once closure is ready");
+    assert.notEqual(r2.outcome, "no_overlay_cycles");
+    assert.notEqual(r2.outcome, "deadline_or_aborted");
+    assert.ok(
+      (r2.overlayCandidatesCount ?? 0) >= 1,
+      `Frame 2 must discover winning cycle, got overlayCandidatesCount=${r2.overlayCandidatesCount}`,
+    );
+    assert.equal(
+      r2.topCandidates?.some((c) => c.edgeIds.join("->") === `${idBaseIn}->${idPropOut}`),
+      true,
+      "Frame 2 topCandidates must contain winning cycle [idBaseIn, idPropOut]",
+    );
+
+    // 2. Native Rust mid-flight `stats: { deadlineHit: true }` with `cycles: []` inside 500ms budget:
+    //    MUST also classify as `deadline_or_aborted` and MUST NOT convergence-cache!
+    enumMode = "native_deadline_hit";
+    const snapB1 = makeStreamSnap(3, "native-deadline-same");
+    const r3 = await victimRuntime.evaluateStateStreamSnapshot({
+      snapshot: snapB1,
+      head: head8301,
+      evalBudgetMs: 500,
+    });
+    assert.equal(r3.shortCircuitedEmptyFrame, undefined);
+    assert.equal(r3.outcome, "deadline_or_aborted");
+    assert.equal(closureEnumCalls, 2);
+
+    enumMode = "win";
+    const snapB2 = makeStreamSnap(4, "native-deadline-same");
+    const r4 = await victimRuntime.evaluateStateStreamSnapshot({
+      snapshot: snapB2,
+      head: head8301,
+      evalBudgetMs: 500,
+    });
+    assert.equal(
+      r4.shortCircuitedEmptyFrame,
+      undefined,
+      "Frame after native Rust deadlineHit MUST NOT be falsely short-circuited",
+    );
+    assert.equal(closureEnumCalls, 3);
+    assert.equal(
+      r4.topCandidates?.some((c) => c.edgeIds.join("->") === `${idBaseIn}->${idPropOut}`),
+      true,
+    );
+
+    // 3. Control: genuine warm empty enumeration (deadlineHit: false, cycles: []) DOES still convergence-cache!
+    enumMode = "empty";
+    const snapC1 = makeStreamSnap(5, "warm-empty-same");
+    const r5 = await victimRuntime.evaluateStateStreamSnapshot({
+      snapshot: snapC1,
+      head: head8301,
+      evalBudgetMs: 500,
+    });
+    assert.equal(r5.shortCircuitedEmptyFrame, undefined);
+    assert.equal(r5.outcome, "no_overlay_cycles");
+    assert.equal(closureEnumCalls, 4);
+
+    const snapC2 = makeStreamSnap(6, "warm-empty-same");
+    const r6 = await victimRuntime.evaluateStateStreamSnapshot({
+      snapshot: snapC2,
+      head: head8301,
+      evalBudgetMs: 500,
+    });
+    assert.equal(
+      r6.shortCircuitedEmptyFrame,
+      true,
+      "genuinely converged warm empty frame MUST still short-circuit identical subsequent frames",
+    );
+    assert.equal(closureEnumCalls, 4, "short-circuited converged empty frame must not re-enumerate");
+  } finally {
+    releaseCutBlockBuild?.();
+    await victimRuntime?.shutdown();
+  }
 });

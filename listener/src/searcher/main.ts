@@ -455,10 +455,16 @@ async function main(): Promise<void> {
   let backrunTriggerHandle: MevBlockerBackrunTrigger | undefined;
   let sharedFlightRecorder: VictimFlightRecorder | undefined;
 
+  const explicitOrderflowJournalDir = process.env.SEARCHER_ORDERFLOW_JOURNAL_DIR?.trim();
+  const explicitEventsPath = process.env.SEARCHER_EVENTS_PATH?.trim();
   const sharedOrderflowJournalDir = enableBlockScan
-    ? resolveOrderflowJournalDirFromContinuationDir(
-        process.env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
-      )
+    ? explicitOrderflowJournalDir
+      ? resolve(explicitOrderflowJournalDir)
+      : explicitEventsPath
+        ? join(dirname(resolve(explicitEventsPath)), "orderflow-journal")
+        : resolveOrderflowJournalDirFromContinuationDir(
+            process.env.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR,
+          )
     : null;
 
   const productionRuntime = await createProductionRuntime({

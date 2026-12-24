@@ -252,6 +252,9 @@ test("Live Fix 1b & 2: state-stream defaults (400 / 3500ms / 64) and cached fail
       deferredEdgeIds: [],
       cappedEdgeIds: [],
       round2Ms: 1,
+      witnessedSlotsByEdgeId: new Map([["edge-fail-a", [[POOL_METRIC_A, "0x" + "01".repeat(32)]]]]),
+      failureKindByEdgeId: new Map([["edge-fail-a", "revert"]]),
+      touchedAccountsByEdgeId: new Map([["edge-fail-a", [POOL_METRIC_A]]]),
     },
     expand,
   );

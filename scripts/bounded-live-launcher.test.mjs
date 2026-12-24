@@ -233,7 +233,9 @@ test('second run has independent baseline, permit and counter; no cross-run blac
     .SEARCHER_BLOCKSCAN_STARTUP_CACHE_NAMESPACE, a.SEARCHER_BLOCKSCAN_STARTUP_CACHE_NAMESPACE);
   assert.equal(a.SEARCHER_LIVE_SESSION_PATH, '/runs/one/permit.json');
   assert.equal(b.SEARCHER_LIVE_SESSION_ID, 'two');
-  for (const key of ['SEARCHER_EVENTS_PATH', 'SEARCHER_BLOCKSCAN_ROUTE_EVENTS_PATH', 'SEARCHER_BLOCKSCAN_SOLVER_INPUTS_PATH', 'SEARCHER_SIM_REVERT_DIAGNOSTICS_PATH', 'SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH']) assert.notEqual(a[key], b[key]);
+  for (const key of ['SEARCHER_EVENTS_PATH', 'SEARCHER_BLOCKSCAN_ROUTE_EVENTS_PATH', 'SEARCHER_BLOCKSCAN_SOLVER_INPUTS_PATH', 'SEARCHER_SIM_REVERT_DIAGNOSTICS_PATH', 'SEARCHER_UNIVERSE_REBUILD_CHECKPOINT_PATH', 'SEARCHER_ORDERFLOW_JOURNAL_DIR']) assert.notEqual(a[key], b[key]);
+  assert.equal(a.SEARCHER_ORDERFLOW_JOURNAL_DIR, '/runs/one/orderflow-journal');
+  assert.equal(b.SEARCHER_ORDERFLOW_JOURNAL_DIR, '/runs/two/orderflow-journal');
   assert.equal(a.SEARCHER_BLOCKSCAN_MID_HISTORY_PATH, '');
   assert.equal(makeRunConfig({ ...base, SEARCHER_BLOCKSCAN_MID_HISTORY_PATH: '/old/mids.jsonl' }, profile, '/runs/two')
     .SEARCHER_BLOCKSCAN_MID_HISTORY_PATH, '');

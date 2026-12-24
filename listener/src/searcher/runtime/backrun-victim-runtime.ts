@@ -358,6 +358,7 @@ export interface SlotReadWitness {
   readonly feeRecipient: string;
   readonly slots: readonly (readonly [string, string])[];
   readonly values: readonly string[];
+  readonly touchedAccounts?: readonly string[];
 }
 
 const CANONICAL_LOWER_ADDR_RE = /^0x[0-9a-f]{40}$/;
@@ -391,6 +392,10 @@ function getFrozenStateDiffLookupMode(
       allCanonical = false;
     }
     for (const [slot, val] of Object.entries(slots)) {
+      if (typeof val !== "string" || !slot.startsWith("0x")) {
+        allCanonical = false;
+        continue;
+      }
       if (slot !== normalizeWitnessWord(slot) || val !== normalizeWitnessWord(val)) {
         allCanonical = false;
       }
@@ -409,6 +414,7 @@ function getFrozenStateDiffLookupMode(
       normalized.set(aLower, slotMap);
     }
     for (const [slot, val] of Object.entries(slots)) {
+      if (typeof val !== "string" || !slot.startsWith("0x")) continue;
       slotMap.set(normalizeWitnessWord(slot), normalizeWitnessWord(val));
     }
   }
@@ -435,10 +441,11 @@ export function readMergedStateDiffSlot(
   }
   if (Object.hasOwn(mergedStateDiff, normAddr)) {
     const slots = mergedStateDiff[normAddr]!;
-    if (Object.hasOwn(slots, normSlot)) {
+    if (Object.hasOwn(slots, normSlot) && typeof slots[normSlot] === "string") {
       return normalizeWitnessWord(slots[normSlot]!);
     }
     for (const [k, v] of Object.entries(slots)) {
+      if (typeof v !== "string" || !k.startsWith("0x")) continue;
       if (normalizeWitnessWord(k) === normSlot) {
         return normalizeWitnessWord(v);
       }
@@ -446,16 +453,56 @@ export function readMergedStateDiffSlot(
   }
   for (const [addr, slots] of Object.entries(mergedStateDiff)) {
     if (addr.toLowerCase() !== normAddr) continue;
-    if (Object.hasOwn(slots, normSlot)) {
+    if (Object.hasOwn(slots, normSlot) && typeof slots[normSlot] === "string") {
       return normalizeWitnessWord(slots[normSlot]!);
     }
     for (const [k, v] of Object.entries(slots)) {
+      if (typeof v !== "string" || !k.startsWith("0x")) continue;
       if (normalizeWitnessWord(k) === normSlot) {
         return normalizeWitnessWord(v);
       }
     }
   }
   return CHAIN_SLOT_SENTINEL;
+}
+
+const HEX_STORAGE_SLOT_KEY_RE = /^0x[0-9a-f]{1,64}$/i;
+
+function accountEntryHasNonStorageOverride(entry: unknown): boolean {
+  if (!entry || typeof entry !== "object") return false;
+  const rec = entry as Record<string, unknown>;
+  for (const [k, v] of Object.entries(rec)) {
+    if (
+      k === "balance" ||
+      k === "nonce" ||
+      k === "code" ||
+      k === "state" ||
+      k === "stateClear" ||
+      k === "state_clear"
+    ) {
+      if (v !== undefined && v !== false) return true;
+      continue;
+    }
+    if (!HEX_STORAGE_SLOT_KEY_RE.test(k) || typeof v !== "string") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function snapshotHasNonStorageOverrideForAccount(
+  mergedStateDiff: SanitizedStateDiffOverrides,
+  addrLower: string,
+): boolean {
+  const normAddr = normalizeWitnessAddr(addrLower);
+  if (Object.hasOwn(mergedStateDiff, normAddr)) {
+    if (accountEntryHasNonStorageOverride(mergedStateDiff[normAddr])) return true;
+  }
+  for (const [addr, entry] of Object.entries(mergedStateDiff)) {
+    if (addr.toLowerCase() !== normAddr) continue;
+    if (accountEntryHasNonStorageOverride(entry)) return true;
+  }
+  return false;
 }
 
 export function witnessMatchesSnapshot(
@@ -469,8 +516,18 @@ export function witnessMatchesSnapshot(
   if (witness.feeRecipient !== feeRecipient.toLowerCase()) {
     return false;
   }
+  if (witness.touchedAccounts && witness.touchedAccounts.length > 0) {
+    for (let i = 0; i < witness.touchedAccounts.length; i++) {
+      if (snapshotHasNonStorageOverrideForAccount(mergedStateDiff, witness.touchedAccounts[i]!)) {
+        return false;
+      }
+    }
+  }
   for (let i = 0; i < witness.slots.length; i++) {
     const [addrLower, slotLower] = witness.slots[i]!;
+    if (snapshotHasNonStorageOverrideForAccount(mergedStateDiff, addrLower)) {
+      return false;
+    }
     if (readMergedStateDiffSlot(mergedStateDiff, addrLower, slotLower) !== witness.values[i]) {
       return false;
     }
@@ -482,6 +539,7 @@ function buildSlotReadWitness(
   rawSlots: readonly (readonly [string, string])[] | undefined,
   mergedStateDiff: SanitizedStateDiffOverrides,
   feeRecipientLower: string,
+  rawTouchedAccounts?: readonly string[],
 ): SlotReadWitness | undefined {
   if (!rawSlots || rawSlots.length === 0) return undefined;
   const seen = new Set<string>();
@@ -507,10 +565,27 @@ function buildSlotReadWitness(
     values.push(readMergedStateDiffSlot(mergedStateDiff, addrLower, slotLower));
   }
   if (slots.length === 0) return undefined;
+  let touchedAccounts: readonly string[] | undefined;
+  if (Array.isArray(rawTouchedAccounts) && rawTouchedAccounts.length > 0) {
+    const seenAccts = new Set<string>();
+    const accts: string[] = [];
+    for (let i = 0; i < rawTouchedAccounts.length; i++) {
+      const raw = rawTouchedAccounts[i];
+      if (typeof raw !== "string" || raw.length === 0) continue;
+      const norm = normalizeWitnessAddr(raw);
+      if (seenAccts.has(norm)) continue;
+      seenAccts.add(norm);
+      accts.push(norm);
+    }
+    if (accts.length > 0) {
+      touchedAccounts = Object.freeze(accts);
+    }
+  }
   return Object.freeze({
     feeRecipient: feeRecipientLower,
     slots: Object.freeze(slots),
     values: Object.freeze(values),
+    ...(touchedAccounts ? { touchedAccounts } : {}),
   });
 }
 
@@ -614,6 +689,8 @@ export class PropAmmBlockQuoteCache {
       snapshot.connectionEpoch,
       head.number,
       headHash,
+      head.timestamp,
+      head.baseFeePerGas !== undefined ? head.baseFeePerGas.toString() : "none",
       effectiveTargetBlock,
       snapshot.targetSlot ?? "none",
       graphGeneration,
@@ -760,7 +837,26 @@ export class PropAmmBlockQuoteCache {
 
       const prior = this.measuredByEdgeId.get(eid);
       if (prior) {
-        if (prior.witness && prior.witness.slots.length > 0) {
+        if (prior.status === "failed") {
+          // Deterministic Revert 3-guard + G4 anti-poisoning: failed entries NEVER reuse via depDigest;
+          // they require a non-empty slot witness AND explicit touchedAccounts with zero non-storage overrides.
+          if (
+            prior.witness &&
+            prior.witness.slots.length > 0 &&
+            prior.witness.touchedAccounts &&
+            prior.witness.touchedAccounts.length > 0 &&
+            witnessMatchesSnapshot(prior.witness, snapshot.mergedStateDiff, feeRecipientKey)
+          ) {
+            this.cacheHits++;
+            frameCacheHits++;
+            if (prior.depDigest !== depDigest) {
+              this.witnessCacheHits++;
+              frameWitnessHits++;
+            }
+            disabledRaw.add(eid);
+            return;
+          }
+        } else if (prior.witness && prior.witness.slots.length > 0) {
           if (witnessMatchesSnapshot(prior.witness, snapshot.mergedStateDiff, feeRecipientKey)) {
             this.cacheHits++;
             frameCacheHits++;
@@ -768,21 +864,13 @@ export class PropAmmBlockQuoteCache {
               this.witnessCacheHits++;
               frameWitnessHits++;
             }
-            if (prior.status === "quoted") {
-              preCachedQuotes.push(prior.quote);
-            } else {
-              disabledRaw.add(eid);
-            }
+            preCachedQuotes.push(prior.quote);
             return;
           }
         } else if (prior.depDigest === depDigest) {
           this.cacheHits++;
           frameCacheHits++;
-          if (prior.status === "quoted") {
-            preCachedQuotes.push(prior.quote);
-          } else {
-            disabledRaw.add(eid);
-          }
+          preCachedQuotes.push(prior.quote);
           return;
         }
       }
@@ -858,6 +946,7 @@ export class PropAmmBlockQuoteCache {
               measured.witnessedSlotsByEdgeId?.get(eid),
               plan.snapshot.mergedStateDiff,
               feeRecipientKey,
+              measured.touchedAccountsByEdgeId?.get(eid),
             );
         if (!witness) {
           this.unwitnessedFallbacks++;
@@ -869,19 +958,34 @@ export class PropAmmBlockQuoteCache {
             : { depDigest, status: "quoted", quote: q },
         );
       } else {
-        const witness = unwitnessedSet.has(eid)
-          ? undefined
-          : buildSlotReadWitness(
-              measured.witnessedSlotsByEdgeId?.get(eid),
-              plan.snapshot.mergedStateDiff,
-              feeRecipientKey,
-            );
-        this.measuredByEdgeId.set(
-          eid,
-          witness
-            ? { depDigest, status: "failed", witness }
-            : { depDigest, status: "failed" },
-        );
+        // Deterministic Revert 3-guard + G4 anti-poisoning:
+        // 1) Strictly verified deterministic Revert (`failureKind === "revert"` + explicit `revertWitnessEligible`)
+        //    — NEVER `zero_out`, nearGasCap, Halt/OOG, timeout, MDBX error, or compile_null;
+        // 2) `!unwitnessedAccountRead && witnessedSlots.length > 0`;
+        // 3) Explicit non-empty `touchedAccounts` recorded for non-storage override invalidation.
+        const failureKind = measured.failureKindByEdgeId?.get(eid);
+        const revertEligible =
+          measured.revertWitnessEligibleEdgeIds === undefined ||
+          measured.revertWitnessEligibleEdgeIds.has(eid);
+        const touchedAccts = measured.touchedAccountsByEdgeId?.get(eid);
+        const witness =
+          failureKind === "revert" &&
+          revertEligible &&
+          !unwitnessedSet.has(eid) &&
+          Array.isArray(touchedAccts) &&
+          touchedAccts.length > 0
+            ? buildSlotReadWitness(
+                measured.witnessedSlotsByEdgeId?.get(eid),
+                plan.snapshot.mergedStateDiff,
+                feeRecipientKey,
+                touchedAccts,
+              )
+            : undefined;
+        if (witness && witness.touchedAccounts && witness.touchedAccounts.length > 0) {
+          this.measuredByEdgeId.set(eid, { depDigest, status: "failed", witness });
+        } else {
+          this.measuredByEdgeId.delete(eid);
+        }
       }
     }
 
@@ -1698,6 +1802,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     });
   };
 
+  let lastLoggedEndpointPrewarmBlock = -1;
   const schedulePrewarm = (): void => {
     // Launch closure build + local R2/R3a base-block prewarm IMMEDIATELY at block start without
     // stalling 600ms+ behind Joint-DFS endpoint signal prewarming!
@@ -1706,18 +1811,28 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       prewarmAgain = true;
       return;
     }
-    const prewarmStartedAt = performance.now();
-    // When native Frozen Closure is active in standalone State-Stream mode, 100% of frames route
-    // through Frozen Closure (0 Joint-DFS endpoint signal pairs needed — saves ~1,078ms/block of
-    // Node.js main-thread offer-pair scanning while still refreshing `liquidityHubs`).
+    const prewarmBlock = graph.currentSourceBlock;
+    // With Rust JointGraphSession::prewarmEndpointSignals (< 5ms), warm 2 hubs whenever Frozen
+    // Closure is active (8 hubs otherwise), logging exactly once per sourceBlock.
     const endpointHubCap = graph.supportsNativeFrozenClosure
-      ? stateStreamOnlyTrigger
-        ? 0
-        : 2
+      ? graph.supportsNativeEndpointPrewarm
+        ? 2
+        : stateStreamOnlyTrigger
+          ? 0
+          : 2
       : 8;
+    const prewarmStartedAt = performance.now();
     prewarmInFlight = graph.prewarmEndpointSignals(endpointHubCap)
       .then((warmed) => {
-        if (warmed > 0) log(`endpoint prewarm block=${graph.currentSourceBlock} tokens=${warmed} ms=${(performance.now() - prewarmStartedAt).toFixed(1)}`);
+        const blockNum = graph.currentSourceBlock || prewarmBlock;
+        if (blockNum > 0 && blockNum !== lastLoggedEndpointPrewarmBlock) {
+          lastLoggedEndpointPrewarmBlock = blockNum;
+          const elapsedMs =
+            graph.lastEndpointPrewarmMs > 0
+              ? graph.lastEndpointPrewarmMs
+              : performance.now() - prewarmStartedAt;
+          log(`endpoint prewarm block=${blockNum} tokens=${warmed} ms=${elapsedMs.toFixed(2)}`);
+        }
       })
       .catch((error) => {
         log(`endpoint prewarm failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -2434,12 +2549,16 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
 
       const stillSameEpoch = isStillSameEpoch();
       const outcomeStr = String(result.outcome);
+      const enumTimedOut =
+        enumCtx.lastEnumResult?.deadlineHit === true ||
+        enumCtx.lastEnumResult?.stats?.deadlineHit === true;
       const convergedCleanly =
         stillSameEpoch &&
         !input.signal?.aborted &&
         !evalState.measuredIncomplete &&
         !evalState.waveEmitted &&
         !result.winningWave &&
+        !enumTimedOut &&
         !NON_CONVERGED_OUTCOMES.has(outcomeStr) &&
         CONVERGED_SHORT_CIRCUIT_OUTCOMES.has(outcomeStr);
 

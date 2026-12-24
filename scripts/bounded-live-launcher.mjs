@@ -36,6 +36,7 @@ import {
   PRODUCTION_LIVE_STRATEGIES,
   PRODUCTION_LIVE_STRATEGY_MATRIX,
   PRODUCTION_PAMM_OVERLAY_MODES,
+  assertRunDirOutputContainment,
   buildStrategyLiveBackrunEnv,
   parseExplicitOrderflowSources,
   permitModeForLiveStrategy,
@@ -442,6 +443,7 @@ export function makeRunConfig(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7) {
     SEARCHER_BLOCKSCAN_SOLVER_INPUTS_PATH: join(run, 'solver-inputs.jsonl'),
     SEARCHER_BLOCKSCAN_SOLVER_INPUTS_MAX_BYTES: String(10 * 1024 ** 3),
     SEARCHER_SIM_REVERT_DIAGNOSTICS_PATH: join(run, 'reverts.jsonl'),
+    SEARCHER_ORDERFLOW_JOURNAL_DIR: join(run, 'orderflow-journal'),
     SEARCHER_CREDIT_LIVE_MARKER_PATH:
       sanitizedBase.SEARCHER_ALLOW_CREDIT_FAMILIES === '0'
         ? join(run, 'standing-credit-not-authorized')
@@ -465,6 +467,7 @@ export function makeRunConfig(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7) {
   assert.equal(result.SEARCHER_BLOCKSCAN_SINGLE_FUNDING_ENABLED, '1');
   assert.equal(result.SEARCHER_BLOCKSCAN_POOL_REVERT_FILTER, '1');
   assert(['0', '1'].includes(result.SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_ENABLED));
+  assertRunDirOutputContainment(run, result);
   return result;
 }
 

@@ -1,15 +1,15 @@
-import { AbiCoder, Interface, getBytes, hexlify, keccak256, randomBytes, toUtf8Bytes } from "ethers";
+import { AbiCoder, getBytes, hexlify, keccak256, randomBytes, toUtf8Bytes } from "ethers";
 import { RuntimeAmountProgram, runtimeProgramScript } from "../../adapters/runtime-amount-program.js";
 import { concatBytes, encodeCall } from "../../encoder.js";
 import { buildExecuteCalldata } from "../../shared/executor/botvm-executor.js";
 import { assertSubscriptCalldata } from "../../shared/executor/botvm-program-entry.js";
 import { HOP_DIAGNOSTIC_SLOT } from "./direct-revert-hop.js";
+import { decodeNodeProgramQuoteReceiptNative } from "./rust-revm-state-bridge.js";
 
 export type NodeObservation = { kind: "token"; token: string; account: string } |
   { kind: "supply"; token: string } | { kind: "native"; account: string };
 const ABI = AbiCoder.defaultAbiCoder();
 const TAG = keccak256(toUtf8Bytes("mev.node-program-quote.receipt.v2"));
-const ERROR = new Interface(["error RuntimeHopFailed(uint256 hop,address target,bytes32 flowHash,bytes reason,bytes32 proof)"]);
 const WORD = (x: string | number) => (typeof x === "string" ? x.replace(/^0x/, "") : x.toString(16)).padStart(64, "0");
 const SAVE = "0x00000001", END = "0x00000002", MARK = "0x00000003";
 const push = (x: number) => "61" + x.toString(16).padStart(4, "0");
@@ -166,14 +166,14 @@ export function buildNodeProgramQuote(input: {
     diagnosticSlot: HOP_DIAGNOSTIC_SLOT, data: buildExecuteCalldata(concatBytes(...segments)),
     read,
     decode(data: string) {
-      const decoded = ERROR.parseError(data);
-      if (!decoded || decoded.name !== "RuntimeHopFailed" ||
-          ERROR.encodeErrorResult(decoded.fragment, decoded.args).toLowerCase() !== data.toLowerCase()) throw new Error("node quote missing authenticated receipt");
-      const [hop, target, flow, reason, proof] = decoded.args;
-      const expected = keccak256(ABI.encode(["bytes32", "uint256", "address", "bytes32", "bytes32"],
-        [key, 0n, recorder, flowHash, keccak256(reason)]));
-      if (hop !== 0n || target.toLowerCase() !== recorder || flow.toLowerCase() !== flowHash || proof.toLowerCase() !== expected)
-        throw new Error("node quote receipt authentication failed");
-      return read(reason);
+      return decodeNodeProgramQuoteReceiptNative(
+        data,
+        key,
+        recorder,
+        flowHash,
+        TAG,
+        input.observations.length,
+        input.outputWords,
+      );
     } };
 }

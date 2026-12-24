@@ -761,6 +761,32 @@ export function filterSubsumedNestedConversionEdges<
  *    to helper/router and output pulled from a separate custody sub-vault) are aggregated per
  *    `canonicalPool` strictly across entities proven by `folding` and backed by actual observed transfers.
  */
+const normalizedAddressSetCache = new WeakMap<
+  ReadonlySet<string>,
+  { readonly size: number; readonly lower: ReadonlySet<string> }
+>();
+
+function getLowercaseAddressSet(raw: ReadonlySet<string> | undefined): ReadonlySet<string> | undefined {
+  if (!raw || raw.size === 0) return undefined;
+  if (raw.size <= 64) {
+    const out = new Set<string>();
+    for (const k of raw) {
+      const low = normalizeHexAddress(k);
+      if (low) out.add(low);
+    }
+    return out;
+  }
+  const cached = normalizedAddressSetCache.get(raw);
+  if (cached && cached.size === raw.size) return cached.lower;
+  const out = new Set<string>();
+  for (const k of raw) {
+    const low = normalizeHexAddress(k);
+    if (low) out.add(low);
+  }
+  normalizedAddressSetCache.set(raw, { size: raw.size, lower: out });
+  return out;
+}
+
 export function extractFoldedDirectionalSwapLegs(input: {
   readonly folding: TransactionCallTreeFolding;
   readonly netAssetDeltaByAddr: ReadonlyMap<string, ReadonlyMap<string, bigint>>;
@@ -779,13 +805,7 @@ export function extractFoldedDirectionalSwapLegs(input: {
       if (low) actorsLower.add(low);
     }
   }
-  const knownLower = new Set<string>();
-  if (input.knownCatalogAddresses) {
-    for (const k of input.knownCatalogAddresses) {
-      const low = normalizeHexAddress(k);
-      if (low) knownLower.add(low);
-    }
-  }
+  const knownLower = getLowercaseAddressSet(input.knownCatalogAddresses);
   const tokenLower = new Set<string>();
   if (input.tokenAddresses) {
     for (const t of input.tokenAddresses) {
@@ -807,7 +827,7 @@ export function extractFoldedDirectionalSwapLegs(input: {
     ) {
       return true;
     }
-    if (tokenLower.has(addrLower) && !knownLower.has(addrLower) && !folding.foldedToCanonical.has(addrLower)) {
+    if (tokenLower.has(addrLower) && !knownLower?.has(addrLower) && !folding.foldedToCanonical.has(addrLower)) {
       return true;
     }
     return false;

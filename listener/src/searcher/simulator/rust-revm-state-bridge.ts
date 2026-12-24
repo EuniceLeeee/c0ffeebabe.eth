@@ -141,6 +141,63 @@ export type NativeMdbxRevmEngineCtor = new (
   optionsJson?: string | null,
 ) => NativeMdbxRevmEngine;
 
+interface NativeReceiptAndSeatAddonExports extends NativeAddonExports {
+  readonly decodeRuntimeHopFailed?: (
+    rawHex: string,
+    keyHex: string,
+    requireZeroHop?: boolean,
+  ) => { readonly hop: string; readonly callTarget: string; readonly flowHash: string; readonly reason: string } | null;
+  readonly decodeStartupPrefixFailure?: (
+    rawHex: string,
+    errorData: string | null | undefined,
+    keyHex: string,
+    diagnosticFlowHashes: string[],
+    legsLen: number,
+  ) => { readonly hop: number; readonly callTarget: string; readonly reason: string } | null;
+  readonly decodeStartupPrefixReceipts?: (
+    logs: Array<{ address: string; topics: string[]; data: string }>,
+    recorderHex: string,
+    expectedAmount: string,
+    fundingContext: number,
+    legsLen: number,
+  ) => Array<{ readonly hop: number; readonly amountIn: string; readonly amountSpent: string; readonly amountOut: string }>;
+  readonly decodeNodeProgramQuoteReceipt?: (
+    dataHex: string,
+    keyHex: string,
+    recorderHex: string,
+    flowHashHex: string,
+    expectedTagHex: string | null | undefined,
+    observationCount: number,
+    outputWords?: number | null,
+  ) => { readonly before: string[]; readonly after: string[]; readonly output?: string | null };
+  readonly canonicalCycleRouteKey?: (edgeIds: string[]) => string;
+  readonly selectR3ASeats?: (input: {
+    candidates: Array<{
+      edgeIds: string[];
+      poolSetKey?: string;
+      spreadBps: number;
+      capacityWeth?: string;
+      preFilterReason?: string;
+    }>;
+    maxCycles: number;
+    distinctScanCap?: number;
+    hasCapacity?: boolean;
+    incumbentRouteKeys?: string[];
+    synthesizedIncumbent?: {
+      edgeIds: string[];
+      poolSetKey?: string;
+      spreadBps: number;
+      capacityWeth?: string;
+      preFilterReason?: string;
+    };
+  }) => {
+    readonly selectedIndices: number[];
+    readonly distinctPoolCount: number;
+    readonly filterReasons: ReadonlyArray<string | null>;
+  };
+  readonly selectR3aSeats?: NativeReceiptAndSeatAddonExports["selectR3ASeats"];
+}
+
 interface NativeAddonExports {
   readonly MdbxRevmEngine?: NativeMdbxRevmEngineCtor;
 }
@@ -315,7 +372,9 @@ export interface MdbxDirtyEdgeProbeOutcome {
   readonly returnData: string;
   readonly error?: string;
   readonly witnessedSlots?: readonly (readonly [string, string])[];
+  readonly touchedAccounts?: readonly string[];
   readonly unwitnessedAccountRead?: boolean;
+  readonly revertWitnessEligible?: boolean;
 }
 
 export type MdbxDirtyEdgeBatchResult =
@@ -1845,6 +1904,7 @@ export class RustRevmStateBridge {
     readonly maxThreads?: number;
     readonly deadlineMsFromNow?: number;
     readonly skipWitness?: boolean;
+    readonly touchedAccountsAware?: boolean;
     readonly signal?: AbortSignal;
   }): Promise<MdbxDirtyEdgeBatchResult> {
     if (!this.engine) {
@@ -1897,6 +1957,7 @@ export class RustRevmStateBridge {
               ? { deadlineMsFromNow: remainingDeadlineMs }
               : {}),
             ...(input.skipWitness === true ? { skipWitness: true } : {}),
+            ...(input.touchedAccountsAware === true ? { touchedAccountsAware: true } : {}),
             omitIds: true,
           },
           { hexBytesCache: this.hexBytesCache, overridesCache: this.overridesCache },
@@ -1942,6 +2003,7 @@ export class RustRevmStateBridge {
             ? { deadlineMsFromNow: remainingDeadlineMs }
             : {}),
           ...(input.skipWitness === true ? { skipWitness: true } : {}),
+          ...(input.touchedAccountsAware === true ? { touchedAccountsAware: true } : {}),
         }),
       );
       const parsed = JSON.parse(raw) as {
@@ -2053,4 +2115,199 @@ export function getConfiguredRustRevmStateBridge(
 export function resetConfiguredRustRevmStateBridgeForTests(): void {
   sharedBridge = undefined;
   sharedBridgeKey = "";
+}
+
+let cachedNativeReceiptAndSeatAddon: NativeReceiptAndSeatAddonExports | undefined;
+
+function loadNativeReceiptAndSeatAddon(): NativeReceiptAndSeatAddonExports {
+  if (cachedNativeReceiptAndSeatAddon) return cachedNativeReceiptAndSeatAddon;
+  verifyRustEnumerationArtifact();
+  const req = createRequire(import.meta.url);
+  cachedNativeReceiptAndSeatAddon = req(RUST_ENUMERATOR_BINARY) as NativeReceiptAndSeatAddonExports;
+  return cachedNativeReceiptAndSeatAddon;
+}
+
+export interface DecodedRuntimeHopFailedNative {
+  readonly hop: bigint;
+  readonly callTarget: string;
+  readonly flowHash: string;
+  readonly reason: string;
+}
+
+export function decodeRuntimeHopFailedNative(
+  rawHex: string,
+  keyHex: string,
+  requireZeroHop = false,
+): DecodedRuntimeHopFailedNative | null {
+  const addon = loadNativeReceiptAndSeatAddon();
+  if (typeof addon.decodeRuntimeHopFailed !== "function") {
+    throw new Error("Rust addon missing decodeRuntimeHopFailed; run npm run build:enumerator");
+  }
+  const out = addon.decodeRuntimeHopFailed(rawHex, keyHex, requireZeroHop);
+  if (!out) return null;
+  return {
+    hop: BigInt(out.hop),
+    callTarget: out.callTarget,
+    flowHash: out.flowHash,
+    reason: out.reason,
+  };
+}
+
+export function decodeStartupPrefixFailureNative(
+  rawHex: string,
+  errorData: string | undefined,
+  keyHex: string,
+  diagnosticFlowHashes: readonly string[],
+  legsLen: number,
+): { readonly hop: number; readonly callTarget: string; readonly reason: string } | undefined {
+  const addon = loadNativeReceiptAndSeatAddon();
+  if (typeof addon.decodeStartupPrefixFailure !== "function") {
+    throw new Error("Rust addon missing decodeStartupPrefixFailure; run npm run build:enumerator");
+  }
+  const out = addon.decodeStartupPrefixFailure(
+    rawHex,
+    errorData ?? null,
+    keyHex,
+    [...diagnosticFlowHashes],
+    legsLen,
+  );
+  if (!out) return undefined;
+  return { hop: out.hop, callTarget: out.callTarget, reason: out.reason };
+}
+
+export function decodeStartupPrefixReceiptsNative(
+  logs: Array<{ address: string; topics: string[]; data: string }>,
+  recorderHex: string,
+  expectedAmount: bigint,
+  fundingContext: number,
+  legsLen: number,
+): ReadonlyArray<{
+  readonly hop: number;
+  readonly amountIn: bigint;
+  readonly amountSpent: bigint;
+  readonly amountOut: bigint;
+}> {
+  const addon = loadNativeReceiptAndSeatAddon();
+  if (typeof addon.decodeStartupPrefixReceipts !== "function") {
+    throw new Error("Rust addon missing decodeStartupPrefixReceipts; run npm run build:enumerator");
+  }
+  const out = addon.decodeStartupPrefixReceipts(
+    logs,
+    recorderHex,
+    expectedAmount.toString(),
+    fundingContext,
+    legsLen,
+  );
+  return Object.freeze(
+    out.map((r) =>
+      Object.freeze({
+        hop: r.hop,
+        amountIn: BigInt(r.amountIn),
+        amountSpent: BigInt(r.amountSpent),
+        amountOut: BigInt(r.amountOut),
+      }),
+    ),
+  );
+}
+
+export function decodeNodeProgramQuoteReceiptNative(
+  dataHex: string,
+  keyHex: string,
+  recorderHex: string,
+  flowHashHex: string,
+  expectedTagHex: string,
+  observationCount: number,
+  outputWords?: number,
+): { readonly before: bigint[]; readonly after: bigint[]; readonly output?: string } {
+  const addon = loadNativeReceiptAndSeatAddon();
+  if (typeof addon.decodeNodeProgramQuoteReceipt !== "function") {
+    throw new Error("Rust addon missing decodeNodeProgramQuoteReceipt; run npm run build:enumerator");
+  }
+  const out = addon.decodeNodeProgramQuoteReceipt(
+    dataHex,
+    keyHex,
+    recorderHex,
+    flowHashHex,
+    expectedTagHex,
+    observationCount,
+    outputWords ?? null,
+  );
+  return {
+    before: out.before.map((v) => BigInt(v)),
+    after: out.after.map((v) => BigInt(v)),
+    ...(out.output !== undefined && out.output !== null ? { output: out.output } : {}),
+  };
+}
+
+export function canonicalCycleRouteKeyNative(edgeIds: readonly string[]): string {
+  const addon = loadNativeReceiptAndSeatAddon();
+  if (typeof addon.canonicalCycleRouteKey !== "function") {
+    throw new Error("Rust addon missing canonicalCycleRouteKey; run npm run build:enumerator");
+  }
+  return addon.canonicalCycleRouteKey([...edgeIds]);
+}
+
+export interface NativeR3aSeatCandidateInput {
+  readonly edgeIds: readonly string[];
+  readonly poolSetKey?: string;
+  readonly spreadBps: number;
+  readonly capacityWeth?: string;
+  readonly preFilterReason?: string;
+}
+
+export interface NativeR3aSeatSelectionInput {
+  readonly candidates: readonly NativeR3aSeatCandidateInput[];
+  readonly maxCycles: number;
+  readonly distinctScanCap?: number;
+  readonly hasCapacity?: boolean;
+  readonly incumbentRouteKeys?: readonly string[];
+  readonly synthesizedIncumbent?: NativeR3aSeatCandidateInput;
+}
+
+export interface NativeR3aSeatSelectionOutput {
+  readonly selectedIndices: readonly number[];
+  readonly distinctPoolCount: number;
+  readonly filterReasons: ReadonlyArray<string | null>;
+}
+
+export function selectR3aSeatsNative(
+  input: NativeR3aSeatSelectionInput,
+): NativeR3aSeatSelectionOutput {
+  const addon = loadNativeReceiptAndSeatAddon();
+  const selectFn = addon.selectR3ASeats ?? addon.selectR3aSeats;
+  if (typeof selectFn !== "function") {
+    throw new Error("Rust addon missing selectR3ASeats; run npm run build:enumerator");
+  }
+  return selectFn({
+    candidates: input.candidates.map((c) => ({
+      edgeIds: [...c.edgeIds],
+      ...(c.poolSetKey !== undefined ? { poolSetKey: c.poolSetKey } : {}),
+      spreadBps: c.spreadBps,
+      ...(c.capacityWeth !== undefined ? { capacityWeth: c.capacityWeth } : {}),
+      ...(c.preFilterReason !== undefined ? { preFilterReason: c.preFilterReason } : {}),
+    })),
+    maxCycles: input.maxCycles,
+    ...(input.distinctScanCap !== undefined ? { distinctScanCap: input.distinctScanCap } : {}),
+    ...(input.hasCapacity !== undefined ? { hasCapacity: input.hasCapacity } : {}),
+    ...(input.incumbentRouteKeys !== undefined
+      ? { incumbentRouteKeys: [...input.incumbentRouteKeys] }
+      : {}),
+    ...(input.synthesizedIncumbent !== undefined
+      ? {
+          synthesizedIncumbent: {
+            edgeIds: [...input.synthesizedIncumbent.edgeIds],
+            ...(input.synthesizedIncumbent.poolSetKey !== undefined
+              ? { poolSetKey: input.synthesizedIncumbent.poolSetKey }
+              : {}),
+            spreadBps: input.synthesizedIncumbent.spreadBps,
+            ...(input.synthesizedIncumbent.capacityWeth !== undefined
+              ? { capacityWeth: input.synthesizedIncumbent.capacityWeth }
+              : {}),
+            ...(input.synthesizedIncumbent.preFilterReason !== undefined
+              ? { preFilterReason: input.synthesizedIncumbent.preFilterReason }
+              : {}),
+          },
+        }
+      : {}),
+  });
 }

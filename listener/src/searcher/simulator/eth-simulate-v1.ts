@@ -757,7 +757,9 @@ export type StartupPrefixExecutionResult = Readonly<{
   receipts: readonly StartupPrefixReceipt[];
   failure?: { hop: number; callTarget: string; reason: string };
   readonly witnessedSlots?: readonly (readonly [string, string])[];
+  readonly touchedAccounts?: readonly string[];
   readonly unwitnessedAccountRead?: boolean;
+  readonly revertWitnessEligible?: boolean;
 }>;
 function reportPhase(context: Pick<Context, "onSimulationTiming">, timing: SimulationPhaseTiming): void {
   try { context.onSimulationTiming?.(timing); } catch { /* Diagnostics cannot change execution. */ }
@@ -6254,6 +6256,7 @@ export class EthSimulateV1Simulator {
           edges: mdbxEdges,
           maxThreads: mdbxThreads,
           skipWitness,
+          touchedAccountsAware: !skipWitness,
           ...(remainMs !== undefined ? { deadlineMsFromNow: Math.max(1, remainMs) } : {}),
           signal: branchControl.signal,
         });
@@ -6316,6 +6319,60 @@ export class EthSimulateV1Simulator {
             const idx = candidateIndices[i]!;
             const item = prepared.get(idx)!;
             const out = mdbxBatch.results[i]!;
+            const witnessOut = out as {
+              readonly witnessedSlots?: readonly (readonly [string, string])[];
+              readonly touchedAccounts?: readonly string[];
+              readonly unwitnessedAccountRead?: boolean;
+              readonly revertWitnessEligible?: boolean;
+            };
+            const hasVerifiedWitness =
+              witnessOut.unwitnessedAccountRead !== true &&
+              Array.isArray(witnessOut.witnessedSlots) &&
+              witnessOut.witnessedSlots.length > 0 &&
+              Array.isArray(witnessOut.touchedAccounts) &&
+              witnessOut.touchedAccounts.length > 0;
+            // Case B (P0-04): Verified deterministic native top-level REVM Revert (status === "0x0",
+            // error === "revert", revertWitnessEligible === true, full slot+account witness).
+            // Record directly instead of discarding to RPC fallback; Halt/OOG/timeout/unwitnessed
+            // status !== "0x1" still falls back cleanly.
+            if (
+              out.ok &&
+              out.status === "0x0" &&
+              out.error === "revert" &&
+              witnessOut.revertWitnessEligible === true &&
+              hasVerifiedWitness
+            ) {
+              let outerFailure: { hop: number; callTarget: string; reason: string } | undefined;
+              try {
+                outerFailure = startupPrefixFailure(
+                  out.returnData,
+                  out.returnData,
+                  localKey,
+                  item.compiled,
+                );
+              } catch {
+                outerFailure = undefined;
+              }
+              metricLocalHitEnvelopes++;
+              recordItem(
+                idx,
+                Object.freeze({
+                  kind: "revert" as const,
+                  returnData: out.returnData,
+                  gasUsed: BigInt(out.gasUsed),
+                  targetBlock: targetBlockNum,
+                  scriptHash: this.#scriptHashFor(item.compiled.scriptBytes),
+                  inputFundingMode: "native-prefix" as const,
+                  receipts: Object.freeze([]),
+                  ...(outerFailure ? { failure: outerFailure } : {}),
+                  witnessedSlots: witnessOut.witnessedSlots!,
+                  touchedAccounts: witnessOut.touchedAccounts!,
+                  unwitnessedAccountRead: false,
+                  revertWitnessEligible: true,
+                }),
+              );
+              continue;
+            }
             if (!out.ok || out.status !== "0x1") {
               metricLocalFallbackEnvelopes++;
               batchQueue.push(idx);
@@ -6344,10 +6401,13 @@ export class EthSimulateV1Simulator {
               standaloneIndices.push(idx);
               continue;
             }
-            const witnessOut = out as {
-              readonly witnessedSlots?: readonly (readonly [string, string])[];
-              readonly unwitnessedAccountRead?: boolean;
-            };
+            // Case A (P0-04): Outer BatchProbe tx succeeded cleanly (out.ok && status === "0x1").
+            // When the inner probe reverts (!itemOut.ok), set `revertWitnessEligible` explicitly:
+            // true ONLY when !itemOut.nearGasCap AND full slot+account witness is verified (G4).
+            const innerRevertEligible =
+              !itemOut.ok &&
+              !itemOut.nearGasCap &&
+              hasVerifiedWitness;
             metricLocalHitEnvelopes++;
             recordItem(
               idx,
@@ -6363,9 +6423,13 @@ export class EthSimulateV1Simulator {
                 ...(Array.isArray(witnessOut.witnessedSlots)
                   ? { witnessedSlots: witnessOut.witnessedSlots }
                   : {}),
+                ...(Array.isArray(witnessOut.touchedAccounts)
+                  ? { touchedAccounts: witnessOut.touchedAccounts }
+                  : {}),
                 ...(typeof witnessOut.unwitnessedAccountRead === "boolean"
                   ? { unwitnessedAccountRead: witnessOut.unwitnessedAccountRead }
                   : {}),
+                ...(!itemOut.ok ? { revertWitnessEligible: innerRevertEligible } : {}),
               }),
             );
           }

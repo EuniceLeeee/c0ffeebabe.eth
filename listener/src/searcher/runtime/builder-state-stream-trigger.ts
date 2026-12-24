@@ -945,6 +945,12 @@ export class LiveStateStreamFrameRecorder {
       seq: input.seq,
       ...(input.targetBlock !== undefined ? { targetBlock: input.targetBlock } : {}),
     };
+    const normalizedReason =
+      typeof input.reason === "string" && input.reason.trim().length > 0
+        ? input.reason.trim().slice(0, 512)
+        : input.lifecycleOutcome === "eval_error" || input.evalOutcome === "rpc_error"
+          ? "eval:rpc_error_unspecified"
+          : undefined;
     const line =
       JSON.stringify({
         type: "frame_lifecycle",
@@ -961,7 +967,7 @@ export class LiveStateStreamFrameRecorder {
         lifecycleOutcome: input.lifecycleOutcome,
         recordedAtMs: input.recordedAtMs ?? Date.now(),
         ...(input.receivedAtMs !== undefined ? { receivedAtMs: input.receivedAtMs } : {}),
-        ...(input.reason ? { reason: input.reason } : {}),
+        ...(normalizedReason ? { reason: normalizedReason } : {}),
         ...(input.evalOutcome ? { evalOutcome: input.evalOutcome } : {}),
         ...(input.evalMs !== undefined && Number.isFinite(input.evalMs)
           ? { evalMs: Number(input.evalMs.toFixed(3)) }
@@ -2494,15 +2500,16 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
             ...(abortReason !== undefined ? { abortReason } : {}),
           });
         } catch (err) {
+          const rawReason = err instanceof Error ? err.message || err.name : String(err ?? "");
+          const normalizedReason =
+            rawReason.replace(/\s+/g, " ").trim().slice(0, 512) || "eval:unhandled_exception";
           this.opts.onLifecycle?.({
             snapshot: currentSnap,
             outcome: "eval_error",
-            reason: err instanceof Error ? err.message : String(err),
+            reason: normalizedReason,
             parentHead: head,
           });
-          this.opts.onLog?.(
-            `eval error seq=${currentSnap.seq}: ${err instanceof Error ? err.message : String(err)}`,
-          );
+          this.opts.onLog?.(`eval error seq=${currentSnap.seq}: ${normalizedReason}`);
         } finally {
           clearTimeout(evalTimer);
           const wasSuperseded =
@@ -2648,6 +2655,124 @@ export function formatStateStreamReportLogLine(
     (d?.loweredMode ? ` lowered=${d.loweredMode} savedGas=${d.loweredSavedGas ?? 0n}` : "") +
     backrunLatencyFields(report, times)
   );
+}
+
+export function resolveFrameLifecycleReason(input: {
+  readonly lifecycleOutcome: StateStreamFrameLifecycleOutcome;
+  readonly stoppedAbort: boolean;
+  readonly evalOutcome: string;
+  readonly errorMessage?: string;
+  readonly abortReason?: string;
+  readonly timingsMs?: {
+    readonly round2?: number;
+    readonly round3a?: number;
+    readonly round3b?: number;
+  };
+}): string | undefined {
+  if (input.stoppedAbort) return "runner_stopped_inflight";
+  const cleanError =
+    typeof input.errorMessage === "string"
+      ? input.errorMessage.replace(/\s+/g, " ").trim().slice(0, 512)
+      : "";
+  const cleanAbort =
+    typeof input.abortReason === "string"
+      ? input.abortReason.replace(/\s+/g, " ").trim().slice(0, 512)
+      : "";
+  if (input.lifecycleOutcome === "eval_error" || input.evalOutcome === "rpc_error") {
+    if (cleanError.length > 0) return cleanError;
+    if (cleanAbort.length > 0) return cleanAbort;
+    const stage =
+      input.timingsMs?.round3b !== undefined
+        ? "r3b"
+        : input.timingsMs?.round3a !== undefined
+          ? "r3a"
+          : input.timingsMs?.round2 !== undefined
+            ? "r2"
+            : "eval";
+    return `${stage}:rpc_error_unspecified`;
+  }
+  if (input.lifecycleOutcome === "deadline_exceeded") {
+    if (cleanAbort.length > 0) return cleanAbort;
+    if (cleanError.length > 0) return cleanError;
+  }
+  if (input.lifecycleOutcome === "preempted" && cleanAbort.length > 0) {
+    return cleanAbort;
+  }
+  return undefined;
+}
+
+export function recordStateStreamEvaluationReportLifecycle(input: {
+  readonly frameRecorder: LiveStateStreamFrameRecorder;
+  readonly snap: Pick<BuilderStateStreamSnapshot, "streamName" | "connectionEpoch" | "seq">;
+  readonly report: BackrunEvaluationReport;
+  readonly times: {
+    readonly receivedAtMs: number;
+    readonly abortedByPreemption?: boolean;
+    readonly abortReason?: string;
+  };
+  readonly anchorHeadNum: number;
+  readonly anchorHeadHash: string | null;
+  readonly recordingFacts?: RecordedEvaluationFacts;
+}): boolean {
+  const ssReport = input.report as StateStreamSnapshotEvaluationReport;
+  const stoppedAbort =
+    typeof input.times.abortReason === "string" && input.times.abortReason.includes("stopped");
+  const lifecycleOutcome: StateStreamFrameLifecycleOutcome =
+    input.times.abortedByPreemption === true
+      ? "preempted"
+      : stoppedAbort
+        ? "aborted"
+        : input.report.outcome === "deadline_or_aborted"
+          ? "deadline_exceeded"
+          : input.report.outcome === "rpc_error"
+            ? "eval_error"
+            : input.report.winningWave
+              ? "unsubmitted"
+              : (input.report.overlayCandidatesCount ?? 0) === 0
+                ? "unselected"
+                : "unsubmitted";
+  const lifecycleReason = resolveFrameLifecycleReason({
+    lifecycleOutcome,
+    stoppedAbort,
+    evalOutcome: input.report.outcome,
+    errorMessage: input.report.errorMessage,
+    abortReason: input.times.abortReason,
+    timingsMs: input.report.timingsMs,
+  });
+  return input.frameRecorder.recordFrameLifecycle({
+    streamName: input.snap.streamName,
+    connectionEpoch: input.snap.connectionEpoch,
+    seq: input.snap.seq,
+    targetBlock: input.report.targetBlock,
+    parentBlock: input.anchorHeadNum,
+    parentBlockHash: input.anchorHeadHash,
+    lifecycleOutcome,
+    ...(lifecycleReason ? { reason: lifecycleReason } : {}),
+    evalOutcome: input.report.outcome,
+    receivedAtMs: input.times.receivedAtMs,
+    evalMs: input.report.timingsMs.total,
+    ...(ssReport.r2WitnessFunnel
+      ? { r2WitnessFunnel: ssReport.r2WitnessFunnel as unknown as Record<string, unknown> }
+      : {}),
+    ...(ssReport.enumBreakdown
+      ? { enumBreakdown: ssReport.enumBreakdown as unknown as Record<string, unknown> }
+      : {}),
+    ...(input.report.winningWave
+      ? {
+          winningWave: {
+            wave: input.report.winningWave.wave,
+            replacementUuid: input.report.winningWave.replacementUuid,
+            amountInWeth: input.report.winningWave.amountInWeth.toString(),
+            grossProfitWei: input.report.winningWave.expectedGrossProfitWeth.toString(),
+            coinbaseBidWei: input.report.winningWave.coinbaseBidWei.toString(),
+            expectedNetProfitWei: input.report.winningWave.expectedNetProfitWei.toString(),
+            gasUsed: input.report.winningWave.gasUsed.toString(),
+            edgeIds: input.report.winningWave.edgeIds,
+          },
+        }
+      : {}),
+    ...(input.recordingFacts ? { recordingFacts: input.recordingFacts } : {}),
+  });
 }
 
 export async function startBuilderStateStreamTrigger(input: {
@@ -3213,53 +3338,13 @@ export async function startBuilderStateStreamTrigger(input: {
         const anchorHeadHash = report.winningWave?.parentBlockHash ?? head?.hash ?? null;
 
         if (frameRecorder) {
-          const stoppedAbort = typeof times.abortReason === "string" && times.abortReason.includes("stopped");
-          const lifecycleOutcome: StateStreamFrameLifecycleOutcome =
-            times.abortedByPreemption === true
-              ? "preempted"
-              : stoppedAbort
-                ? "aborted"
-                : report.outcome === "deadline_or_aborted"
-                  ? "deadline_exceeded"
-                  : report.outcome === "rpc_error"
-                    ? "eval_error"
-                    : report.winningWave
-                      ? "unsubmitted"
-                      : (report.overlayCandidatesCount ?? 0) === 0
-                        ? "unselected"
-                        : "unsubmitted";
-          frameRecorder.recordFrameLifecycle({
-            streamName: snap.streamName,
-            connectionEpoch: snap.connectionEpoch,
-            seq: snap.seq,
-            targetBlock: report.targetBlock,
-            parentBlock: anchorHeadNum,
-            parentBlockHash: anchorHeadHash,
-            lifecycleOutcome,
-            ...(stoppedAbort ? { reason: "runner_stopped_inflight" } : {}),
-            evalOutcome: report.outcome,
-            receivedAtMs: times.receivedAtMs,
-            evalMs: t.total,
-            ...(ssReport.r2WitnessFunnel
-              ? { r2WitnessFunnel: ssReport.r2WitnessFunnel as unknown as Record<string, unknown> }
-              : {}),
-            ...(ssReport.enumBreakdown
-              ? { enumBreakdown: ssReport.enumBreakdown as unknown as Record<string, unknown> }
-              : {}),
-            ...(report.winningWave
-              ? {
-                  winningWave: {
-                    wave: report.winningWave.wave,
-                    replacementUuid: report.winningWave.replacementUuid,
-                    amountInWeth: report.winningWave.amountInWeth.toString(),
-                    grossProfitWei: report.winningWave.expectedGrossProfitWeth.toString(),
-                    coinbaseBidWei: report.winningWave.coinbaseBidWei.toString(),
-                    expectedNetProfitWei: report.winningWave.expectedNetProfitWei.toString(),
-                    gasUsed: report.winningWave.gasUsed.toString(),
-                    edgeIds: report.winningWave.edgeIds,
-                  },
-                }
-              : {}),
+          recordStateStreamEvaluationReportLifecycle({
+            frameRecorder,
+            snap,
+            report,
+            times,
+            anchorHeadNum,
+            anchorHeadHash,
             ...(recordingFacts ? { recordingFacts } : {}),
           });
         }
@@ -3300,6 +3385,7 @@ export async function startBuilderStateStreamTrigger(input: {
                 ...(runId ? { runId } : {}),
                 connectionEpoch: snap.connectionEpoch,
                 outcome: report.outcome,
+                ...(report.errorMessage ? { errorMessage: report.errorMessage.slice(0, 512) } : {}),
                 venues: snap.activeVenueCount,
                 slots: snap.slotCount,
                 probedEdgesCount: report.probedEdgesCount ?? 0,

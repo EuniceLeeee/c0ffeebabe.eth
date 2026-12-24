@@ -80,6 +80,8 @@ const MDBX_REQ_FLAG_HAS_DEFAULT_RECORDER_BUNDLE = 1 << 1;
 const MDBX_REQ_FLAG_HAS_HARNESS_ADDRS = 1 << 2;
 const MDBX_REQ_FLAG_HAS_TWO_STAGE = 1 << 3; // msg 15
 export const MDBX_REQ_FLAG_SKIP_WITNESS = 1 << 4; // msg 11
+// Bit 5 (0x20) stays reserved for backward compatibility with legacy reserved-bit guards.
+export const MDBX_REQ_FLAG_TOUCHED_ACCOUNTS_AWARE = 1 << 6; // msg 11
 
 // MDBX common response header flags (msgs 12, 14, 16)
 const MDBX_RESP_FLAG_OK = 1 << 0;
@@ -101,6 +103,8 @@ const DE_OUT_HAS_ERROR = 1 << 2;
 const DE_OUT_HAS_ID = 1 << 3;
 const DE_OUT_HAS_WITNESSED_SLOTS = 1 << 4;
 const DE_OUT_UNWITNESSED_ACCOUNT_READ = 1 << 5;
+const DE_OUT_HAS_TOUCHED_ACCOUNTS = 1 << 6;
+const DE_OUT_REVERT_WITNESS_ELIGIBLE = 1 << 7;
 
 // MDBX R2 response per-envelope outcome flags (msg 14)
 const MDBX_R2_ENV_OK = 1 << 0;
@@ -146,6 +150,7 @@ const MDBX_R3A_TRIAL_AMOUNT_IS_STR = 1 << 8;
 export const MDBX_R3A_TRIAL_NOT_RUN = 1 << 9;
 
 export const MAX_WITNESSED_SLOTS = 256;
+export const MAX_TOUCHED_ACCOUNTS = 256;
 const DEFAULT_CALL_GAS_LIMIT = 16_777_216;
 const MAX_CODE_BYTES = 4 * 1024 * 1024;
 const EMPTY_BUF = Buffer.alloc(0);
@@ -2167,6 +2172,8 @@ export interface MdbxWireDirtyEdgeReq {
   readonly omitIds?: boolean;
   /** If true, bypass TrackingDb slot-witness overhead on bulk/cold-start dirty-edge batches. */
   readonly skipWitness?: boolean;
+  /** If true, caller validates `touchedAccounts` on deterministic Revert witnesses (G4). */
+  readonly touchedAccountsAware?: boolean;
 }
 
 export interface MdbxWireDirtyEdgeOutcome {
@@ -2177,7 +2184,9 @@ export interface MdbxWireDirtyEdgeOutcome {
   readonly returnData: string;
   readonly error?: string;
   readonly witnessedSlots?: readonly (readonly [string, string])[];
+  readonly touchedAccounts?: readonly string[];
   readonly unwitnessedAccountRead?: boolean;
+  readonly revertWitnessEligible?: boolean;
 }
 
 export interface MdbxWireDirtyEdgeResp {
@@ -2383,6 +2392,7 @@ export function encodeMdbxDirtyEdgeReqBin(
   if (req.defaultRecorderCodeBundleId !== undefined) flags |= MDBX_REQ_FLAG_HAS_DEFAULT_RECORDER_BUNDLE;
   if (harness.length > 0) flags |= MDBX_REQ_FLAG_HAS_HARNESS_ADDRS;
   if (req.skipWitness === true) flags |= MDBX_REQ_FLAG_SKIP_WITNESS;
+  if (req.touchedAccountsAware === true) flags |= MDBX_REQ_FLAG_TOUCHED_ACCOUNTS_AWARE;
 
   w.writeHeader(MSG_MDBX_DIRTY_EDGE_REQ, flags);
   w.writeU64(req.chainId);
@@ -2450,7 +2460,7 @@ export function encodeMdbxDirtyEdgeReqBin(
 export function decodeMdbxDirtyEdgeReqBin(buf: Buffer): MdbxWireDirtyEdgeReq {
   const r = new WireBufReader(buf);
   const flags = r.readHeader(MSG_MDBX_DIRTY_EDGE_REQ);
-  if ((flags & ~0x17) !== 0) {
+  if ((flags & ~0x57) !== 0) {
     throw new Error(`hot-wire-codec: invalid mdbx_dirty_edge_req_flags ${flags}`);
   }
   const chainId = Number(r.readU64BigInt());
@@ -2534,6 +2544,9 @@ export function decodeMdbxDirtyEdgeReqBin(buf: Buffer): MdbxWireDirtyEdgeReq {
     ...(maxThreadsRaw > 0 ? { maxThreads: maxThreadsRaw } : {}),
     ...(deadlineRaw > 0 ? { deadlineMsFromNow: deadlineRaw } : {}),
     ...((flags & MDBX_REQ_FLAG_SKIP_WITNESS) !== 0 ? { skipWitness: true } : {}),
+    ...((flags & MDBX_REQ_FLAG_TOUCHED_ACCOUNTS_AWARE) !== 0
+      ? { touchedAccountsAware: true }
+      : {}),
   };
 }
 
@@ -2557,13 +2570,22 @@ export function encodeMdbxDirtyEdgeRespBin(resp: MdbxWireDirtyEdgeResp): Buffer 
   for (let i = 0; i < resp.results.length; i++) {
     const res = resp.results[i]!;
     const slots = res.witnessedSlots;
-    const overflow = Boolean(slots && slots.length > MAX_WITNESSED_SLOTS);
-    const unwitnessed = Boolean(res.unwitnessedAccountRead) || overflow;
+    const touched = res.touchedAccounts;
+    const slotsOverflow = Boolean(slots && slots.length > MAX_WITNESSED_SLOTS);
+    const touchedOverflow = Boolean(touched && touched.length > MAX_TOUCHED_ACCOUNTS);
+    const unwitnessed = Boolean(res.unwitnessedAccountRead) || slotsOverflow || touchedOverflow;
+    const revertEligible =
+      res.status === "0x0" &&
+      res.revertWitnessEligible === true &&
+      res.error === "revert" &&
+      Boolean(touched && touched.length > 0);
     const hasWitness =
       res.ok &&
-      res.status === "0x1" &&
       !unwitnessed &&
-      Boolean(slots && slots.length > 0);
+      Boolean(slots && slots.length > 0) &&
+      (res.status === "0x1" || revertEligible);
+    const hasTouched = hasWitness && Boolean(touched && touched.length > 0);
+    const emitRevertEligible = hasWitness && revertEligible;
     let rf = 0;
     if (res.ok) rf |= DE_OUT_OK;
     if (res.status === "0x1") rf |= DE_OUT_STATUS_OK;
@@ -2571,6 +2593,8 @@ export function encodeMdbxDirtyEdgeRespBin(resp: MdbxWireDirtyEdgeResp): Buffer 
     if (res.id.length > 0) rf |= DE_OUT_HAS_ID;
     if (hasWitness) rf |= DE_OUT_HAS_WITNESSED_SLOTS;
     if (unwitnessed) rf |= DE_OUT_UNWITNESSED_ACCOUNT_READ;
+    if (hasTouched) rf |= DE_OUT_HAS_TOUCHED_ACCOUNTS;
+    if (emitRevertEligible) rf |= DE_OUT_REVERT_WITNESS_ELIGIBLE;
     w.writeU8(rf);
     if (res.id.length > 0) w.writeStringU16(res.id);
     w.writeU64(parseU64FromHexOrNum(res.gasUsed));
@@ -2582,6 +2606,12 @@ export function encodeMdbxDirtyEdgeRespBin(resp: MdbxWireDirtyEdgeResp): Buffer 
         const pair = slots![s]!;
         w.writeAddressHex(pair[0]);
         w.writeB256Hex(pair[1]);
+      }
+    }
+    if (hasTouched) {
+      w.writeU16(touched!.length);
+      for (let a = 0; a < touched!.length; a++) {
+        w.writeAddressHex(touched![a]!);
       }
     }
   }
@@ -2610,9 +2640,6 @@ export function decodeMdbxDirtyEdgeRespBin(
   const results: MdbxWireDirtyEdgeOutcome[] = new Array(resCount);
   for (let i = 0; i < resCount; i++) {
     const rf = r.readU8();
-    if ((rf & ~0x3f) !== 0) {
-      throw new Error(`hot-wire-codec: invalid mdbx_dirty_edge_out_flags ${rf}`);
-    }
     const id = (rf & DE_OUT_HAS_ID) !== 0 ? r.readStringU16() : (edgeIds?.[i] ?? `edge-${i}`);
     const ok = (rf & DE_OUT_OK) !== 0;
     const status: "0x1" | "0x0" = (rf & DE_OUT_STATUS_OK) !== 0 ? "0x1" : "0x0";
@@ -2632,13 +2659,32 @@ export function decodeMdbxDirtyEdgeRespBin(
         witnessedSlots[s] = [r.readAddressHex(), r.readB256Hex()];
       }
     }
+    let touchedAccounts: string[] | undefined;
+    if ((rf & DE_OUT_HAS_TOUCHED_ACCOUNTS) !== 0) {
+      const acctCount = r.readU16();
+      if (acctCount > MAX_TOUCHED_ACCOUNTS) {
+        throw new Error(
+          `hot-wire-codec: touched_accounts count ${acctCount} exceeds ${MAX_TOUCHED_ACCOUNTS}`,
+        );
+      }
+      touchedAccounts = new Array(acctCount);
+      for (let a = 0; a < acctCount; a++) {
+        touchedAccounts[a] = r.readAddressHex();
+      }
+    }
     const unwitnessedAccountRead = (rf & DE_OUT_UNWITNESSED_ACCOUNT_READ) !== 0;
+    const revertWitnessEligible =
+      status === "0x0" &&
+      (rf & DE_OUT_REVERT_WITNESS_ELIGIBLE) !== 0 &&
+      error === "revert" &&
+      touchedAccounts !== undefined &&
+      touchedAccounts.length > 0;
     const emitWitness =
       ok &&
-      status === "0x1" &&
       !unwitnessedAccountRead &&
       witnessedSlots !== undefined &&
-      witnessedSlots.length > 0;
+      witnessedSlots.length > 0 &&
+      (status === "0x1" || revertWitnessEligible);
     results[i] = {
       id,
       ok,
@@ -2647,7 +2693,11 @@ export function decodeMdbxDirtyEdgeRespBin(
       returnData,
       ...(error !== undefined ? { error } : {}),
       ...(emitWitness ? { witnessedSlots } : {}),
+      ...(emitWitness && touchedAccounts !== undefined && touchedAccounts.length > 0
+        ? { touchedAccounts }
+        : {}),
       ...(unwitnessedAccountRead ? { unwitnessedAccountRead: true } : {}),
+      ...(emitWitness && revertWitnessEligible ? { revertWitnessEligible: true } : {}),
     };
   }
   r.finish();

@@ -11,7 +11,7 @@ import {
   renameSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { deserialize } from "node:v8";
 import { gunzipSync } from "node:zlib";
 import {
@@ -1155,6 +1155,35 @@ export function buildSealedLiveSettings(overrides = {}) {
   return Object.freeze(settings);
 }
 
+export function assertRunDirOutputContainment(runDir, config) {
+  const root = resolve(runDir);
+  const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
+  const mutableKeys = [
+    "SEARCHER_EVENTS_PATH",
+    "SEARCHER_BLOCKSCAN_ROUTE_EVENTS_PATH",
+    "SEARCHER_BLOCKSCAN_SOLVER_INPUTS_PATH",
+    "SEARCHER_SIM_REVERT_DIAGNOSTICS_PATH",
+    "SEARCHER_ORDERFLOW_JOURNAL_DIR",
+    "SEARCHER_FLIGHT_RECORDER_DIR",
+    "SEARCHER_STATE_STREAM_FRAMES_LOG",
+    "SEARCHER_STATE_STREAM_SHADOW_LOG",
+    "SEARCHER_BACKRUN_SHADOW_LOG",
+    "SEARCHER_PUBLIC_MEMPOOL_SHADOW_LOG",
+    "SEARCHER_PUBLIC_MEMPOOL_OVERLAY_PAMM_SHADOW_LOG",
+    "SEARCHER_SERVO_SHADOW_LOG",
+    "SEARCHER_MEV_SHARE_SHADOW_LOG",
+  ];
+  for (const key of mutableKeys) {
+    const val = config[key];
+    if (typeof val !== "string" || val.trim().length === 0) continue;
+    const resolvedVal = resolve(val);
+    assert(
+      resolvedVal.startsWith(prefix),
+      `per-run mutable output ${key}=${val} must resolve strictly inside runDir=${root}`,
+    );
+  }
+}
+
 export function buildSealedLiveRunConfig({
   releaseDir,
   runDir,
@@ -1222,6 +1251,7 @@ export function buildSealedLiveRunConfig({
     SEARCHER_BLOCKSCAN_SOLVER_INPUTS_PATH: solverInputsPath,
     SEARCHER_BLOCKSCAN_SOLVER_INPUTS_MAX_BYTES: String(10 * 1024 ** 3),
     SEARCHER_SIM_REVERT_DIAGNOSTICS_PATH: join(runDir, "reverts.jsonl"),
+    SEARCHER_ORDERFLOW_JOURNAL_DIR: join(runDir, "orderflow-journal"),
     SEARCHER_CREDIT_LIVE_MARKER_PATH:
       sanitizedBase.SEARCHER_ALLOW_CREDIT_FAMILIES === "0"
         ? join(runDir, "standing-credit-not-authorized")
@@ -1231,6 +1261,7 @@ export function buildSealedLiveRunConfig({
     ...strategyEnv,
   };
   assertValidPublicEnvRecord(config);
+  assertRunDirOutputContainment(runDir, config);
   return config;
 }
 

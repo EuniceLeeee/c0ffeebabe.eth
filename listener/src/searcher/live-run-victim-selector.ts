@@ -113,8 +113,10 @@ export interface LiveRunCatalogEntry {
   readonly observedMaxBlock: number | null;
   readonly shadowFilesPresent: readonly string[];
   readonly releaseDir?: string | null;
+  readonly releaseSha256?: string | null;
   readonly runtimeInputDir?: string | null;
   readonly runtimeInputEdgeSha256?: string | null;
+  readonly hasLocalOrderflowJournal?: boolean;
 }
 
 export interface StagedLiveRunReadyInput {
@@ -275,8 +277,24 @@ interface SafePermitMeta {
 
 function isReadableDirectly(path: string): boolean {
   try {
-    accessSync(path, fsConstants.R_OK);
+    accessSync(path, fsConstants.R_OK | fsConstants.X_OK);
     return true;
+  } catch {
+    try {
+      if (!statSync(path).isDirectory()) {
+        accessSync(path, fsConstants.R_OK);
+        return true;
+      }
+    } catch {
+      // unreadable
+    }
+    return false;
+  }
+}
+
+function isDirectoryDirectly(path: string): boolean {
+  try {
+    return existsSync(path) && statSync(path).isDirectory();
   } catch {
     return false;
   }
@@ -415,6 +433,12 @@ function inspectRunDirDirectly(runDir: string): LiveRunCatalogEntry | null {
     }
   }
 
+  const releaseSha256 =
+    typeof req?.releaseSha256 === "string" && /^[0-9a-f]{64}$/i.test(req.releaseSha256.trim())
+      ? req.releaseSha256.trim().toLowerCase()
+      : null;
+  const hasLocalOrderflowJournal = isDirectoryDirectly(join(runDir, "orderflow-journal"));
+
   return Object.freeze({
     runId: basename(runDir),
     runDir,
@@ -432,8 +456,10 @@ function inspectRunDirDirectly(runDir: string): LiveRunCatalogEntry | null {
     observedMaxBlock: evBounds.maxBlock,
     shadowFilesPresent: Object.freeze(shadowFilesPresent),
     releaseDir,
+    releaseSha256,
     runtimeInputDir,
     runtimeInputEdgeSha256,
+    hasLocalOrderflowJournal,
   });
 }
 
@@ -535,6 +561,9 @@ def inspect_one(d):
                     edge_sha = es.lower()
             except Exception:
                 pass
+    rel_sha = req.get("releaseSha256")
+    rel_sha = rel_sha.strip().lower() if isinstance(rel_sha, str) and len(rel_sha.strip()) == 64 else None
+    has_local_journal = os.path.isdir(os.path.join(d, "orderflow-journal"))
     return {
         "runId": os.path.basename(d),
         "runDir": d,
@@ -552,8 +581,10 @@ def inspect_one(d):
         "observedMaxBlock": max_b,
         "shadowFilesPresent": shadows,
         "releaseDir": rel_dir,
+        "releaseSha256": rel_sha,
         "runtimeInputDir": ri_dir,
         "runtimeInputEdgeSha256": edge_sha,
+        "hasLocalOrderflowJournal": has_local_journal,
     }
 
 if single_dir:
@@ -690,17 +721,28 @@ for spec in specs:
 out.flush()
 `;
 
+const SUDO_PROBE_DIR_EXISTS_SCRIPT = `
+import json, os, sys
+out = {}
+for p in sys.argv[1:]:
+    out[p] = os.path.isdir(p)
+print(json.dumps(out))
+`;
+
 function listLiveRunCatalog(runsRoot: string): { entries: readonly LiveRunCatalogEntry[]; usedSudoReader: boolean } {
   if (isReadableDirectly(runsRoot)) {
     const names = readdirSync(runsRoot)
       .filter((n) => n.startsWith("live-"))
-      .sort((a, b) => b.localeCompare(a));
-    const entries: LiveRunCatalogEntry[] = [];
-    for (const name of names) {
-      const e = inspectRunDirDirectly(join(runsRoot, name));
-      if (e) entries.push(e);
+      .sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+    const hasUnreadableChild = names.some((name) => !isReadableDirectly(join(runsRoot, name)));
+    if (!hasUnreadableChild) {
+      const entries: LiveRunCatalogEntry[] = [];
+      for (const name of names) {
+        const e = inspectRunDirDirectly(join(runsRoot, name));
+        if (e) entries.push(e);
+      }
+      return { entries, usedSudoReader: false };
     }
-    return { entries, usedSudoReader: false };
   }
   const shadowNamesJson = JSON.stringify(getLiveRunVictimShadowSpecs().map((s) => s.file));
   const entries = runScopedSudoPythonJson<LiveRunCatalogEntry[]>(SUDO_CATALOG_SCRIPT, [
@@ -1466,19 +1508,32 @@ function readOrderflowSegmentsInRangeWithIntegrity(
 }
 
 export function loadLiveRunOrderflowIndex(input: {
+  readonly runInfo?: Pick<ResolvedLiveRunInfo, "runDir" | "usedSudoReader" | "hasLocalOrderflowJournal">;
   readonly orderflowJournalDir?: string;
+  readonly journalDirOptions?: ResolveOrderflowJournalDirOptions;
   readonly fromBlock: number;
   readonly toBlock: number;
   readonly expectedBlockHashByBlock?: ReadonlyMap<number, string>;
   readonly expectedRunId?: string | null;
   readonly requireBlockSeal?: boolean;
+  /** Optional test hook overriding segment reader (e.g. to verify resolved journalDir under sudo). */
+  readonly readSegments?: typeof readOrderflowSegmentsInRangeWithIntegrity;
 }): IndexedOrderflowWindow | null {
   if (!Number.isSafeInteger(input.fromBlock) || !Number.isSafeInteger(input.toBlock) || input.toBlock < input.fromBlock) {
     return null;
   }
-  const journalDir = resolve(input.orderflowJournalDir ?? DEFAULT_MANUAL_LIVE_ORDERFLOW_JOURNAL_DIR);
+  const journalDir = input.runInfo
+    ? resolveOrderflowJournalDirForRun(input.runInfo.runDir, input.orderflowJournalDir, {
+        usedSudoReader: input.runInfo.usedSudoReader,
+        ...(input.runInfo.hasLocalOrderflowJournal !== undefined
+          ? { hasLocalOrderflowJournal: input.runInfo.hasLocalOrderflowJournal }
+          : {}),
+        ...input.journalDirOptions,
+      })
+    : resolve(input.orderflowJournalDir ?? DEFAULT_MANUAL_LIVE_ORDERFLOW_JOURNAL_DIR);
+  const readSegs = input.readSegments ?? readOrderflowSegmentsInRangeWithIntegrity;
   try {
-    const { records, integrity } = readOrderflowSegmentsInRangeWithIntegrity(
+    const { records, integrity } = readSegs(
       journalDir,
       Math.max(0, input.fromBlock - 2),
       input.toBlock,
@@ -2270,20 +2325,69 @@ export function summarizeFlightRecorderStalls(
   });
 }
 
+export interface ResolveOrderflowJournalDirOptions {
+  /** Whether the parent live run was inspected via the scoped sudo reader (e.g. `0700` dir). */
+  readonly usedSudoReader?: boolean;
+  /** Pre-computed existence of `<runDir>/orderflow-journal` from the matching privilege context. */
+  readonly hasLocalOrderflowJournal?: boolean;
+  /** Optional test hook overriding direct readability check. */
+  readonly isDirReadableDirectly?: (dirPath: string) => boolean;
+  /** Optional test hook overriding scoped sudo directory-existence probe. */
+  readonly probeDirsViaSudo?: (dirs: readonly string[]) => Readonly<Record<string, boolean>>;
+}
+
 /**
  * Resolves the orderflow journal directory for a run, checking explicit override,
  * run-local `orderflow-journal/`, shared sibling `dirname(dirname(runDir))/orderflow-journal`,
  * and default manual-live journal directory.
+ *
+ * Critically, existence probing runs in the SAME privilege context as reading the run directory:
+ * for `0700` live run directories accessed through the scoped sudo reader, unprivileged
+ * `existsSync(runDir/orderflow-journal)` would falsely return `false` and silently fall back to
+ * a legacy shared journal. Legacy shared fallback is allowed ONLY when the matching privilege
+ * context confirms that `runDir/orderflow-journal` does not exist.
  */
 export function resolveOrderflowJournalDirForRun(
   runDir: string,
   explicitDir?: string,
+  options?: ResolveOrderflowJournalDirOptions,
 ): string {
   if (explicitDir) return resolve(explicitDir);
-  const localDir = join(runDir, "orderflow-journal");
-  if (existsSync(localDir)) return localDir;
-  const sharedSibling = join(dirname(dirname(runDir)), "orderflow-journal");
-  if (existsSync(sharedSibling)) return sharedSibling;
+  const resolvedRunDir = resolve(runDir);
+  const localDir = join(resolvedRunDir, "orderflow-journal");
+  const sharedSibling = join(dirname(dirname(resolvedRunDir)), "orderflow-journal");
+
+  if (options?.hasLocalOrderflowJournal === true) {
+    return localDir;
+  }
+
+  const checkReadable = options?.isDirReadableDirectly ?? isReadableDirectly;
+  const useSudoContext = options?.usedSudoReader === true || !checkReadable(resolvedRunDir);
+
+  if (!useSudoContext) {
+    if (isDirectoryDirectly(localDir)) return localDir;
+    if (isDirectoryDirectly(sharedSibling)) return sharedSibling;
+    return resolve(DEFAULT_MANUAL_LIVE_ORDERFLOW_JOURNAL_DIR);
+  }
+
+  const probeSudo =
+    options?.probeDirsViaSudo ??
+    ((dirs: readonly string[]) =>
+      runScopedSudoPythonJson<Record<string, boolean>>(SUDO_PROBE_DIR_EXISTS_SCRIPT, dirs));
+
+  if (options?.hasLocalOrderflowJournal === false) {
+    if (checkReadable(sharedSibling)) {
+      if (isDirectoryDirectly(sharedSibling)) return sharedSibling;
+      return resolve(DEFAULT_MANUAL_LIVE_ORDERFLOW_JOURNAL_DIR);
+    }
+    const probedShared = probeSudo([sharedSibling]);
+    if (probedShared[sharedSibling] === true) return sharedSibling;
+    return resolve(DEFAULT_MANUAL_LIVE_ORDERFLOW_JOURNAL_DIR);
+  }
+
+  const probed = probeSudo([localDir, sharedSibling]);
+  if (probed[localDir] === true) return localDir;
+  if (probed[sharedSibling] === true) return sharedSibling;
   return resolve(DEFAULT_MANUAL_LIVE_ORDERFLOW_JOURNAL_DIR);
 }
 
@@ -2304,7 +2408,12 @@ export function readLiveRunOrderflowFunnelRecords(input: {
   readonly metadataRecordsFiltered: number;
   readonly totalRecordsRead: number;
 } {
-  const journalDir = resolveOrderflowJournalDirForRun(input.runInfo.runDir, input.orderflowJournalDir);
+  const journalDir = resolveOrderflowJournalDirForRun(input.runInfo.runDir, input.orderflowJournalDir, {
+    usedSudoReader: input.runInfo.usedSudoReader,
+    ...(input.runInfo.hasLocalOrderflowJournal !== undefined
+      ? { hasLocalOrderflowJournal: input.runInfo.hasLocalOrderflowJournal }
+      : {}),
+  });
   const { records } = readOrderflowSegmentsInRangeWithIntegrity(
     journalDir,
     Math.max(0, input.fromBlock - 2),
@@ -2493,7 +2602,12 @@ export function loadLiveRunVictimGroups(input: {
 
   // `--victim-mode seen`: prefer FlightRecorder victim traces when present, seamlessly supplemented
   // by (or falling back to) `orderflow-journal` strictly filtered to `tx_admitted` / `tx_filtered_drop`.
-  const journalDir = resolveOrderflowJournalDirForRun(runInfo.runDir, input.orderflowJournalDir);
+  const journalDir = resolveOrderflowJournalDirForRun(runInfo.runDir, input.orderflowJournalDir, {
+    usedSudoReader: runInfo.usedSudoReader,
+    ...(runInfo.hasLocalOrderflowJournal !== undefined
+      ? { hasLocalOrderflowJournal: runInfo.hasLocalOrderflowJournal }
+      : {}),
+  });
   const byVictim = new Map<string, ShadowSubmissionGroup>(byBundledHash);
 
   let seenAdmittedCount = 0;

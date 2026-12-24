@@ -711,7 +711,9 @@ test("1-Sided 0x0 Revert & zero_out SlotReadWitness Cache (a) & (b): unrelated p
               inputFundingMode: "native-prefix",
               receipts: [],
               witnessedSlots: [[SHARED_MM_ROUTER, SLOT_PAIR_B_REV]],
+              touchedAccounts: [SHARED_MM_ROUTER],
               unwitnessedAccountRead: false,
+              revertWitnessEligible: true,
             };
           }
           return {
@@ -723,6 +725,7 @@ test("1-Sided 0x0 Revert & zero_out SlotReadWitness Cache (a) & (b): unrelated p
             inputFundingMode: "native-prefix",
             receipts: [{ hop: 0, amountIn: E18, amountSpent: E18, amountOut: 3_150_000_000n }],
             witnessedSlots: [[SHARED_MM_ROUTER, SLOT_PAIR_B_REV]],
+            touchedAccounts: [SHARED_MM_ROUTER],
             unwitnessedAccountRead: false,
           };
         }
@@ -736,6 +739,7 @@ test("1-Sided 0x0 Revert & zero_out SlotReadWitness Cache (a) & (b): unrelated p
           inputFundingMode: "native-prefix",
           receipts: [{ hop: 0, amountIn: 3_000_000_000n, amountSpent: 0n, amountOut: 0n }],
           witnessedSlots: [[SHARED_MM_ROUTER, SLOT_PAIR_B_ZERO]],
+          touchedAccounts: [SHARED_MM_ROUTER],
           unwitnessedAccountRead: false,
         };
       });
@@ -833,19 +837,20 @@ test("1-Sided 0x0 Revert & zero_out SlotReadWitness Cache (a) & (b): unrelated p
   assert.notEqual(plan2.depDigestByEdgeId.get("edgeB_rev"), plan1.depDigestByEdgeId.get("edgeB_rev"));
   assert.notEqual(plan2.depDigestByEdgeId.get("edgeB_zero"), plan1.depDigestByEdgeId.get("edgeB_zero"));
 
-  // ONLY edgeA_fwd is dirty! Both edgeB_rev and edgeB_zero hit failed-witness cache and stay in disabledEdgeIds!
-  assert.deepEqual(plan2.dirtyPricedEdgeIds, ["edgeA_fwd"]);
+  // edgeB_rev (verified deterministic 0x0 revert) hits failed-witness cache and stays in disabledEdgeIds!
+  // edgeB_zero (`zero_out`, G4 / R2 P0-04) is NEVER negative-cached and re-probes cleanly alongside edgeA_fwd!
+  assert.deepEqual([...plan2.dirtyPricedEdgeIds].sort(), ["edgeA_fwd", "edgeB_zero"]);
   assert.deepEqual(plan2.dirtyStateDiffEdgeIds, []);
   assert.deepEqual(plan2.preCachedQuotes, []);
-  assert.deepEqual([...plan2.disabledEdgeIds].sort(), ["edgeB_rev", "edgeB_zero"]);
+  assert.deepEqual([...plan2.disabledEdgeIds].sort(), ["edgeB_rev"]);
   assert.deepEqual(plan2.funnel, {
     originalImpacted: 3,
-    cacheHits: 2,
-    witnessHits: 2,
-    dirtyProbes: 1,
+    cacheHits: 1,
+    witnessHits: 1,
+    dirtyProbes: 2,
   });
-  assert.equal(cache.cacheHits, 2);
-  assert.equal(cache.witnessCacheHits, 2);
+  assert.equal(cache.cacheHits, 1);
+  assert.equal(cache.witnessCacheHits, 1);
 
   let measured2: Round2ProbeMeasurement | undefined;
   const report2 = await evaluator.evaluateStateOverride({
@@ -861,13 +866,17 @@ test("1-Sided 0x0 Revert & zero_out SlotReadWitness Cache (a) & (b): unrelated p
     },
   });
   assert.ok(measured2);
-  assert.deepEqual(probedBatches[1], ["edgeA_fwd"], "edgeB_rev and edgeB_zero MUST NOT re-probe in Frame 2");
+  assert.deepEqual(
+    [...(probedBatches[1] ?? [])].sort(),
+    ["edgeA_fwd", "edgeB_zero"],
+    "edgeB_rev MUST NOT re-probe in Frame 2 while zero_out edgeB_zero re-probes cleanly under G4 / R2 P0-04",
+  );
   // Stale base-graph 5,000 USDC quote on edgeB_rev MUST remain masked by disabledOverlayEdgeIds (2,960 < 3,000 -> no cycle!)
   assert.equal(report2.outcome, "no_overlay_cycles", "stale base-graph quote on cached-failed edgeB_rev must stay masked");
 
   const ov2 = cache.commitMeasurement(plan2, measured2, expand)!;
   assert.deepEqual(ov2.quotes.map((q) => q.edgeId), ["edgeA_fwd"]);
-  assert.deepEqual([...ov2.disabledEdgeIds], ["edgeB_rev", "edgeB_zero"]);
+  assert.deepEqual([...ov2.disabledEdgeIds].sort(), ["edgeB_rev", "edgeB_zero"]);
 
   // Verify overlay enumeration directly against ov2: no cycle leaks through edgeB_rev!
   const enumOv2 = graph.enumerateWithPostVictimOverlay([...ov2.quotes], {
@@ -898,15 +907,15 @@ test("1-Sided 0x0 Revert & zero_out SlotReadWitness Cache (a) & (b): unrelated p
   assert.equal(plan3.status, "ready");
   if (plan3.status !== "ready") throw new Error("expected ready");
 
-  // edgeA_fwd hits quoted witness cache; edgeB_zero hits failed witness cache; ONLY edgeB_rev is dirty!
-  assert.deepEqual(plan3.dirtyPricedEdgeIds, ["edgeB_rev"]);
+  // edgeA_fwd hits quoted witness cache; edgeB_rev (slot changed) and edgeB_zero (never negative-cached) re-probe!
+  assert.deepEqual([...plan3.dirtyPricedEdgeIds].sort(), ["edgeB_rev", "edgeB_zero"]);
   assert.deepEqual(plan3.preCachedQuotes.map((q) => q.edgeId), ["edgeA_fwd"]);
-  assert.deepEqual(plan3.disabledEdgeIds, ["edgeB_zero"]);
+  assert.deepEqual(plan3.disabledEdgeIds, []);
   assert.deepEqual(plan3.funnel, {
     originalImpacted: 3,
-    cacheHits: 2,
-    witnessHits: 2,
-    dirtyProbes: 1,
+    cacheHits: 1,
+    witnessHits: 1,
+    dirtyProbes: 2,
   });
 
   let measured3: Round2ProbeMeasurement | undefined;
@@ -923,7 +932,7 @@ test("1-Sided 0x0 Revert & zero_out SlotReadWitness Cache (a) & (b): unrelated p
     },
   });
   assert.ok(measured3);
-  assert.deepEqual(probedBatches[2], ["edgeB_rev"]);
+  assert.deepEqual([...(probedBatches[2] ?? [])].sort(), ["edgeB_rev", "edgeB_zero"]);
   assert.deepEqual(measured3.quotes, [{ edgeId: "edgeB_rev", amountIn: E18, amountOut: 3_150_000_000n }]);
 
   const ov3 = cache.commitMeasurement(plan3, measured3, expand)!;
@@ -1015,7 +1024,9 @@ test("1-Sided 0x0 Revert SlotReadWitness Cache (c): unwitnessedAccountRead === t
               [SHARED_MM_ROUTER, SLOT_PAIR_B_REV],
               [EXTERNAL_ORACLE, SLOT_EXTERNAL],
             ],
+            touchedAccounts: [SHARED_MM_ROUTER, EXTERNAL_ORACLE],
             unwitnessedAccountRead: false,
+            revertWitnessEligible: true,
           };
         }
         return {
@@ -1170,9 +1181,9 @@ test("1-Sided 0x0 Revert SlotReadWitness Cache (c): unwitnessedAccountRead === t
     "sanity: router depDigest is unchanged when external oracle updates",
   );
   assert.deepEqual(
-    plan3.dirtyPricedEdgeIds,
-    ["edge_chain_fail"],
-    "failed edge reading <chain> external slot must miss and re-probe when external slot appears in mergedStateDiff",
+    [...plan3.dirtyPricedEdgeIds].sort(),
+    ["edge_chain_fail", "edge_unwit_fail"],
+    "failed edge reading <chain> external slot must miss and re-probe when external slot appears in mergedStateDiff (and unwitnessed failed probe never caches)",
   );
 
   // Also test all-compile_null early-exit branch (probeInputs.length === 0) records no witness and retries on depDigest change

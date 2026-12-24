@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { appendFile, chmod, copyFile, cp, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import type {
@@ -48,6 +48,7 @@ import {
   parseDisabledSelectors,
   resolveContinuationPinnedDiscoveryToBlock,
   resolveHostSelectorScope,
+  resolveVictimShadowLogSpecs,
   type HostSelectorScopeDescriptor,
 } from "./production-startup-package.mjs";
 import { DEFAULT_PROTOCOL_ACCEPTANCE_ROOT } from "./protocol-acceptance-guard-core.mjs";
@@ -2036,8 +2037,595 @@ async function fetchTxBlockNumber(
   throw new Error(`Failed to resolve blockNumber for ${txHash}`);
 }
 
+const MANUAL_LIVE_RUNS_ROOT = "/opt/mev-cloud/manual-live/runs";
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+export function selectReplayOrderflowWindowIndex(input: {
+  readonly isLiveRunMode: boolean;
+  readonly standaloneOrderflowIndex: IndexedOrderflowWindow | null;
+  readonly liveRunOrderflowIndex: IndexedOrderflowWindow | null;
+  readonly pkgOrderflowIndex: IndexedOrderflowWindow | null;
+}): IndexedOrderflowWindow | null {
+  if (input.standaloneOrderflowIndex !== null) {
+    return input.standaloneOrderflowIndex;
+  }
+  if (input.isLiveRunMode) {
+    // Under `--live-run`, the specified run's resolved orderflow-journal is authoritative;
+    // never allow an unverified shared snapshot window to override or backfill it.
+    return input.liveRunOrderflowIndex;
+  }
+  return input.pkgOrderflowIndex;
+}
+
+export function appendChildOrderflowEvidenceArgs(
+  args: string[],
+  input: {
+    readonly orderflowWindowFile?: string;
+    readonly explicitOrderflowJournalDir?: string;
+    readonly resolvedLiveRunJournalDir?: string;
+  },
+): void {
+  if (input.orderflowWindowFile !== undefined) {
+    args.push("--orderflow-window", input.orderflowWindowFile);
+    return;
+  }
+  const journalDir = input.explicitOrderflowJournalDir ?? input.resolvedLiveRunJournalDir;
+  if (journalDir !== undefined) {
+    args.push("--orderflow-journal-dir", journalDir);
+  }
+}
+
+export function resolveChildSingleOrderflowIndex(input: {
+  readonly explicitOrderflowWindowFile?: string;
+  readonly explicitOrderflowJournalDir?: string;
+  readonly loadExplicitIndex: () => IndexedOrderflowWindow | null;
+  readonly loadSnapshotWindowIndex: () => IndexedOrderflowWindow | null;
+}): IndexedOrderflowWindow | null {
+  const hasExplicitSource =
+    input.explicitOrderflowWindowFile !== undefined ||
+    input.explicitOrderflowJournalDir !== undefined;
+  if (hasExplicitSource) {
+    return input.loadExplicitIndex();
+  }
+  return input.loadSnapshotWindowIndex();
+}
+
+export interface LiveRunReleaseLockSudoLookupResult {
+  readonly runDir?: string | null;
+  readonly candidates?: readonly string[];
+  readonly expectedReleaseSha256s?: readonly string[];
+  readonly hasDeclaredReleaseMetadata?: boolean;
+  readonly profileErrors?: readonly string[];
+}
+
+export interface LiveRunReleaseLockResolution {
+  readonly liveRunSpec: string;
+  readonly resolvedRunDir?: string;
+  readonly runtimeSourceMode: RuntimeCodeSourceMode;
+  readonly releaseDir?: string;
+  readonly expectedReleaseSha256?: string;
+  readonly actualReleaseSha256?: string;
+  readonly hasDeclaredReleaseMetadata: boolean;
+  readonly requiresSealedRelease: boolean;
+}
+
+function isValidSealedReleaseDir(candidateDir: string | null | undefined): string | undefined {
+  if (typeof candidateDir !== "string" || candidateDir.trim().length === 0) return undefined;
+  const dir = resolve(candidateDir.trim());
+  if (
+    existsSync(join(dir, "acceptance", "activation.json")) &&
+    existsSync(join(dir, "runtime", "listener", "src", "searcher", "live-dryrun-replay-cli.ts"))
+  ) {
+    return dir;
+  }
+  return undefined;
+}
+
+function isDirDirectlyReadable(dirPath: string): boolean {
+  try {
+    accessSync(dirPath, fsConstants.R_OK | fsConstants.X_OK);
+    return statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isManualLiveRunsPath(pathValue: string | undefined): boolean {
+  if (!pathValue) return false;
+  const normalized = resolve(pathValue);
+  return normalized === MANUAL_LIVE_RUNS_ROOT || normalized.startsWith(`${MANUAL_LIVE_RUNS_ROOT}/`);
+}
+
+function isPermissionDeniedPath(pathValue: string): boolean {
+  try {
+    accessSync(pathValue, fsConstants.R_OK | fsConstants.X_OK);
+    return false;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    return code === "EACCES" || code === "EPERM";
+  }
+}
+
+/**
+ * Verifies `<releaseDir>/release.json` against an expected SHA-256 hex digest (matching
+ * `bounded-live-launcher.mjs` `request.releaseSha256` / `profile.releaseSha256`).
+ * Fails closed when `expectedReleaseSha256` is supplied and `release.json` is missing or mismatches.
+ */
+export function verifySealedReleaseSha256(
+  releaseDir: string,
+  expectedReleaseSha256?: string,
+): string | undefined {
+  const manifestPath = join(resolve(releaseDir), "release.json");
+  const manifestExists = existsSync(manifestPath);
+  if (expectedReleaseSha256 !== undefined) {
+    const expected = expectedReleaseSha256.trim().toLowerCase();
+    assert(
+      SHA256_HEX_RE.test(expected),
+      `Invalid recorded releaseSha256 for sealed release ${releaseDir}: ${expectedReleaseSha256}`,
+    );
+    assert(
+      manifestExists,
+      `Sealed release ${releaseDir} is missing release.json required to verify releaseSha256 ${expected}`,
+    );
+    const actual = createHash("sha256").update(readFileSync(manifestPath)).digest("hex");
+    assert(
+      actual === expected,
+      `Sealed release ${releaseDir} release.json sha256 mismatch: expected ${expected}, got ${actual}`,
+    );
+    return actual;
+  }
+  if (!manifestExists) return undefined;
+  return createHash("sha256").update(readFileSync(manifestPath)).digest("hex");
+}
+
+/**
+ * Rewrites `--live-run` in delegated child CLI arguments from relative/symbolic selectors
+ * (`latest`, `active`, bare run IDs) to the single pre-resolved absolute `resolvedRunDir` so the
+ * delegated release CLI can never re-resolve a different run than the one whose release was locked.
+ */
+export function rewriteDelegatedLiveRunArgs(
+  rawArgs: readonly string[],
+  resolvedRunDir: string,
+  options?: {
+    readonly releaseDir?: string;
+    readonly runtimeSource?: RuntimeCodeSourceMode;
+  },
+): readonly string[] {
+  const lockedRunDir = resolve(resolvedRunDir);
+  const rewritten: string[] = [];
+  let sawReleaseDir = false;
+  let sawRuntimeSource = false;
+
+  for (let i = 0; i < rawArgs.length; i++) {
+    const tok = rawArgs[i]!;
+    if (tok === "--live-run") {
+      rewritten.push("--live-run", lockedRunDir);
+      if (i + 1 < rawArgs.length) i++;
+      continue;
+    }
+    if (tok.startsWith("--live-run=")) {
+      rewritten.push(`--live-run=${lockedRunDir}`);
+      continue;
+    }
+    if (tok === "--release-dir" || tok.startsWith("--release-dir=")) {
+      sawReleaseDir = true;
+    }
+    if (tok === "--runtime-source" || tok.startsWith("--runtime-source=")) {
+      sawRuntimeSource = true;
+    }
+    rewritten.push(tok);
+  }
+
+  if (options?.runtimeSource && !sawRuntimeSource) {
+    rewritten.push("--runtime-source", options.runtimeSource);
+  }
+  if (options?.releaseDir && !sawReleaseDir) {
+    rewritten.push("--release-dir", resolve(options.releaseDir));
+  }
+  return Object.freeze(rewritten);
+}
+
+const SUDO_LIVE_RUN_RELEASE_LOCK_PY = `
+import json, os, sys
+spec, runs_root = sys.argv[1], sys.argv[2]
+shadow_names = json.loads(sys.argv[3]) if len(sys.argv) > 3 else []
+
+def read_json(fp):
+    if not os.path.isfile(fp):
+        return None
+    try:
+        obj = json.load(open(fp, "r", encoding="utf-8"))
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+run_dir = None
+if spec in ("latest", "active"):
+    if os.path.isdir(runs_root):
+        names = sorted((n for n in os.listdir(runs_root) if n.startswith("live-")), reverse=True)
+        ended = []
+        active = []
+        for n in names:
+            d = os.path.join(runs_root, n)
+            if not os.path.isdir(d):
+                continue
+            perm = read_json(os.path.join(d, "permit.json")) or {}
+            st = str(perm.get("status", "")).lower()
+            win = read_json(os.path.join(d, "window.json")) or {}
+            win_act = bool(win.get("activated") is True)
+            has_shadow = any(os.path.isfile(os.path.join(d, fn)) for fn in shadow_names)
+            if st in ("stopped", "completed"):
+                ended.append((d, win_act or has_shadow))
+            elif st in ("active", "pending"):
+                active.append(d)
+        if spec == "latest" and ended:
+            meaningful = next((d for d, ok in ended if ok), None)
+            run_dir = meaningful if meaningful is not None else ended[0][0]
+        elif spec == "active" and active:
+            run_dir = active[0]
+else:
+    run_dir = os.path.abspath(spec) if ("/" in spec or spec.startswith(".")) else os.path.abspath(os.path.join(runs_root, spec))
+
+out = {
+    "runDir": run_dir,
+    "candidates": [],
+    "expectedReleaseSha256s": [],
+    "hasDeclaredReleaseMetadata": False,
+    "profileErrors": [],
+}
+if run_dir and os.path.isdir(run_dir):
+    for fn in ("request.json", "run-contract.json"):
+        obj = read_json(os.path.join(run_dir, fn))
+        if not obj:
+            continue
+        for k in ("releaseDir", "release"):
+            val = obj.get(k)
+            if isinstance(val, str) and val.strip():
+                out["hasDeclaredReleaseMetadata"] = True
+                out["candidates"].append(val.strip())
+        sha_val = obj.get("releaseSha256")
+        if isinstance(sha_val, str) and sha_val.strip():
+            out["hasDeclaredReleaseMetadata"] = True
+            out["expectedReleaseSha256s"].append(sha_val.strip())
+        pp = obj.get("profilePath")
+        if isinstance(pp, str) and pp.strip():
+            out["hasDeclaredReleaseMetadata"] = True
+            prof = read_json(pp.strip())
+            if prof:
+                rel = prof.get("release")
+                if isinstance(rel, str) and rel.strip():
+                    out["candidates"].append(rel.strip())
+                psha = prof.get("releaseSha256")
+                if isinstance(psha, str) and psha.strip():
+                    out["expectedReleaseSha256s"].append(psha.strip())
+            else:
+                out["profileErrors"].append(f"unreadable profilePath: {pp.strip()}")
+print(json.dumps(out))
+`;
+
+/**
+ * Resolves `--live-run` ONCE to its concrete absolute `runDir`, extracts its pinned sealed
+ * release + `releaseSha256`, verifies the release manifest digest, and fails closed when a
+ * sealed release cannot be locked (never falling back to mutable `/opt/mev-cloud/manual-live/current`
+ * or silently reverting to `"workspace"`). Explicit `--runtime-source workspace` stays permitted
+ * for diagnostic runs.
+ */
+export function resolveLiveRunReleaseLock(input: {
+  readonly liveRunSpec: string;
+  readonly liveRunsRoot?: string;
+  readonly explicitRuntimeSource?: string;
+  readonly explicitReleaseDir?: string;
+  readonly replayMode?: ReplayExecutionMode;
+  readonly shadowFileNames?: readonly string[];
+  /** Optional test hook overriding scoped sudo lookup. */
+  readonly sudoLookup?: (
+    spec: string,
+    runsRoot: string,
+    shadowFileNames: readonly string[],
+  ) => LiveRunReleaseLockSudoLookupResult;
+}): LiveRunReleaseLockResolution {
+  // MUST NOT import live-run-victim-selector / competitor-triage / production-family-composition
+  // here because resolveReplaySelectorActivationAndScope has not sealed process.env yet.
+  const spec = input.liveRunSpec.trim();
+  assert(spec.length > 0, "--live-run value cannot be empty");
+
+  const runsRoot = resolve(input.liveRunsRoot ?? MANUAL_LIVE_RUNS_ROOT);
+  const explicitSourceMode =
+    input.explicitRuntimeSource !== undefined
+      ? parseRuntimeCodeSourceMode(input.explicitRuntimeSource)
+      : undefined;
+  const shadowFileNames =
+    input.shadowFileNames ?? resolveVictimShadowLogSpecs().map((s) => s.file);
+
+  const directCandidates: string[] = [];
+  const expectedReleaseSha256s: string[] = [];
+  const profileErrors: string[] = [];
+  let hasDeclaredReleaseMetadata = false;
+  let resolvedRunDir: string | undefined;
+  let sudoError: string | undefined;
+
+  const readJsonIfPresent = (p: string): Record<string, unknown> | null => {
+    try {
+      if (!existsSync(p)) return null;
+      const parsed = JSON.parse(readFileSync(p, "utf8"));
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const collectFromObj = (obj: Record<string, unknown> | null): void => {
+    if (!obj) return;
+    for (const key of ["releaseDir", "release"] as const) {
+      const val = obj[key];
+      if (typeof val === "string" && val.trim().length > 0) {
+        hasDeclaredReleaseMetadata = true;
+        directCandidates.push(val.trim());
+      }
+    }
+    if (typeof obj.releaseSha256 === "string" && obj.releaseSha256.trim().length > 0) {
+      hasDeclaredReleaseMetadata = true;
+      expectedReleaseSha256s.push(obj.releaseSha256.trim());
+    }
+    if (typeof obj.profilePath === "string" && obj.profilePath.trim().length > 0) {
+      hasDeclaredReleaseMetadata = true;
+      const profilePath = obj.profilePath.trim();
+      const prof = readJsonIfPresent(profilePath);
+      if (prof) {
+        if (typeof prof.release === "string" && prof.release.trim().length > 0) {
+          directCandidates.push(prof.release.trim());
+        } else if (basename(profilePath) === "profile.json") {
+          directCandidates.push(dirname(profilePath));
+        }
+        if (typeof prof.releaseSha256 === "string" && prof.releaseSha256.trim().length > 0) {
+          expectedReleaseSha256s.push(prof.releaseSha256.trim());
+        }
+      } else {
+        profileErrors.push(`unreadable profilePath: ${profilePath}`);
+      }
+    }
+  };
+
+  const runSudoLookup = (): void => {
+    try {
+      const parsed = input.sudoLookup
+        ? input.sudoLookup(spec, runsRoot, shadowFileNames)
+        : (JSON.parse(
+            execFileSync(
+              "sudo",
+              [
+                "-n",
+                "python3",
+                "-c",
+                SUDO_LIVE_RUN_RELEASE_LOCK_PY,
+                spec,
+                runsRoot,
+                JSON.stringify(shadowFileNames),
+              ],
+              {
+                encoding: "utf8",
+                timeout: 5_000,
+                stdio: ["ignore", "pipe", "pipe"],
+              },
+            ).trim(),
+          ) as LiveRunReleaseLockSudoLookupResult);
+      if (typeof parsed.runDir === "string" && parsed.runDir.trim().length > 0) {
+        resolvedRunDir = resolve(parsed.runDir.trim());
+      }
+      if (parsed.hasDeclaredReleaseMetadata === true) {
+        hasDeclaredReleaseMetadata = true;
+      }
+      if (Array.isArray(parsed.candidates)) {
+        for (const c of parsed.candidates) {
+          if (typeof c === "string" && c.trim().length > 0) {
+            hasDeclaredReleaseMetadata = true;
+            directCandidates.push(c.trim());
+          }
+        }
+      }
+      if (Array.isArray(parsed.expectedReleaseSha256s)) {
+        for (const s of parsed.expectedReleaseSha256s) {
+          if (typeof s === "string" && s.trim().length > 0) {
+            hasDeclaredReleaseMetadata = true;
+            expectedReleaseSha256s.push(s.trim());
+          }
+        }
+      }
+      if (Array.isArray(parsed.profileErrors)) {
+        for (const pe of parsed.profileErrors) {
+          if (typeof pe === "string" && pe.trim().length > 0) profileErrors.push(pe.trim());
+        }
+      }
+    } catch (err) {
+      sudoError = err instanceof Error ? err.message : String(err);
+    }
+  };
+
+  if (spec === "latest" || spec === "active") {
+    if (isDirDirectlyReadable(runsRoot)) {
+      const liveNames = readdirSync(runsRoot)
+        .filter((name) => name.startsWith("live-"))
+        .sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+      const needsSudoForChild = liveNames.some((name) => {
+        const d = join(runsRoot, name);
+        return isPermissionDeniedPath(d);
+      });
+      if (needsSudoForChild) {
+        runSudoLookup();
+      } else {
+        const ended: Array<{ readonly dir: string; readonly meaningful: boolean }> = [];
+        const active: string[] = [];
+        for (const name of liveNames) {
+          const d = join(runsRoot, name);
+          if (!isDirDirectlyReadable(d)) continue;
+          const permit = readJsonIfPresent(join(d, "permit.json"));
+          const st = typeof permit?.status === "string" ? permit.status.toLowerCase() : "";
+          const win = readJsonIfPresent(join(d, "window.json"));
+          const winActivated = win?.activated === true;
+          const hasShadow = shadowFileNames.some((fn) => existsSync(join(d, fn)));
+          if (st === "stopped" || st === "completed") {
+            ended.push({ dir: d, meaningful: winActivated || hasShadow });
+          } else if (st === "active" || st === "pending") {
+            active.push(d);
+          }
+        }
+        if (spec === "latest" && ended.length > 0) {
+          const picked = ended.find((e) => e.meaningful) ?? ended[0]!;
+          resolvedRunDir = resolve(picked.dir);
+        } else if (spec === "active" && active.length > 0) {
+          resolvedRunDir = resolve(active[0]!);
+        }
+        if (resolvedRunDir) {
+          collectFromObj(readJsonIfPresent(join(resolvedRunDir, "request.json")));
+          collectFromObj(readJsonIfPresent(join(resolvedRunDir, "run-contract.json")));
+        }
+      }
+    } else if (
+      input.sudoLookup !== undefined ||
+      isManualLiveRunsPath(runsRoot) ||
+      isPermissionDeniedPath(runsRoot)
+    ) {
+      runSudoLookup();
+    }
+  } else {
+    resolvedRunDir =
+      spec.includes("/") || spec.startsWith(".") ? resolve(spec) : resolve(runsRoot, spec);
+    if (isDirDirectlyReadable(resolvedRunDir)) {
+      collectFromObj(readJsonIfPresent(join(resolvedRunDir, "request.json")));
+      collectFromObj(readJsonIfPresent(join(resolvedRunDir, "run-contract.json")));
+    } else if (
+      input.sudoLookup !== undefined ||
+      isManualLiveRunsPath(runsRoot) ||
+      isManualLiveRunsPath(resolvedRunDir) ||
+      isPermissionDeniedPath(resolvedRunDir)
+    ) {
+      runSudoLookup();
+    }
+  }
+
+  // Explicit `--runtime-source workspace` is always honored as an explicit diagnostic opt-out.
+  if (explicitSourceMode === "workspace") {
+    return Object.freeze({
+      liveRunSpec: spec,
+      ...(resolvedRunDir ? { resolvedRunDir } : {}),
+      runtimeSourceMode: "workspace",
+      hasDeclaredReleaseMetadata,
+      requiresSealedRelease: false,
+    });
+  }
+
+  const requiresSealedRelease =
+    explicitSourceMode === "release" ||
+    input.explicitReleaseDir !== undefined ||
+    hasDeclaredReleaseMetadata ||
+    isManualLiveRunsPath(runsRoot) ||
+    isManualLiveRunsPath(resolvedRunDir) ||
+    input.replayMode === "production";
+
+  // Validate and deduplicate recorded releaseSha256 values (fail closed on malformed or conflicting digests).
+  const normalizedShas = new Set<string>();
+  for (const rawSha of expectedReleaseSha256s) {
+    const norm = rawSha.trim().toLowerCase();
+    assert(
+      SHA256_HEX_RE.test(norm),
+      `Invalid releaseSha256 recorded for live run ${resolvedRunDir ?? spec}: ${rawSha}`,
+    );
+    normalizedShas.add(norm);
+  }
+  assert(
+    normalizedShas.size <= 1,
+    `Conflicting releaseSha256 values recorded for live run ${resolvedRunDir ?? spec}: ${[...normalizedShas].join(", ")}`,
+  );
+  const expectedReleaseSha256 = normalizedShas.size === 1 ? [...normalizedShas][0] : undefined;
+
+  if (input.explicitReleaseDir !== undefined) {
+    const explicitResolved = isValidSealedReleaseDir(input.explicitReleaseDir);
+    assert(
+      explicitResolved !== undefined,
+      `Invalid --release-dir ${input.explicitReleaseDir}: missing acceptance/activation.json or runtime/listener/src/searcher/live-dryrun-replay-cli.ts`,
+    );
+    const matchesDeclaredCandidate = directCandidates.some(
+      (c) => resolve(c) === explicitResolved,
+    );
+    const actualReleaseSha256 = verifySealedReleaseSha256(
+      explicitResolved,
+      expectedReleaseSha256 !== undefined && (matchesDeclaredCandidate || input.replayMode === "production")
+        ? expectedReleaseSha256
+        : undefined,
+    );
+    return Object.freeze({
+      liveRunSpec: spec,
+      ...(resolvedRunDir ? { resolvedRunDir } : {}),
+      runtimeSourceMode: "release",
+      releaseDir: explicitResolved,
+      ...(expectedReleaseSha256 ? { expectedReleaseSha256 } : {}),
+      ...(actualReleaseSha256 ? { actualReleaseSha256 } : {}),
+      hasDeclaredReleaseMetadata,
+      requiresSealedRelease: true,
+    });
+  }
+
+  if (!requiresSealedRelease) {
+    return Object.freeze({
+      liveRunSpec: spec,
+      ...(resolvedRunDir ? { resolvedRunDir } : {}),
+      runtimeSourceMode: "workspace",
+      hasDeclaredReleaseMetadata: false,
+      requiresSealedRelease: false,
+    });
+  }
+
+  assert(
+    resolvedRunDir !== undefined,
+    `Failed to resolve concrete live run for --live-run ${spec} under ${runsRoot}` +
+      (sudoError ? ` (sudo lookup failed: ${sudoError})` : "") +
+      `; refusing fallback to workspace (pass --runtime-source workspace explicitly for diagnostic replay)`,
+  );
+
+  // NEVER fall back to mutable `/opt/mev-cloud/manual-live/current` or silently revert to workspace.
+  let lockedReleaseDir: string | undefined;
+  for (const candidate of directCandidates) {
+    const valid = isValidSealedReleaseDir(candidate);
+    if (valid) {
+      lockedReleaseDir = valid;
+      break;
+    }
+  }
+  if (!lockedReleaseDir) {
+    const detailParts: string[] = [];
+    if (directCandidates.length > 0) {
+      detailParts.push(`candidates=[${directCandidates.join(", ")}]`);
+    } else {
+      detailParts.push("no release path declared in request.json / run-contract.json / profile.json");
+    }
+    if (profileErrors.length > 0) detailParts.push(profileErrors.join("; "));
+    if (sudoError) detailParts.push(`sudoLookup=${sudoError}`);
+    throw new Error(
+      `Failed to lock sealed release package for live run ${resolvedRunDir} (${detailParts.join("; ")}); ` +
+        `refusing fallback to mutable current symlink or workspace (pass --runtime-source workspace explicitly for diagnostic replay)`,
+    );
+  }
+
+  const actualReleaseSha256 = verifySealedReleaseSha256(lockedReleaseDir, expectedReleaseSha256);
+
+  return Object.freeze({
+    liveRunSpec: spec,
+    resolvedRunDir,
+    runtimeSourceMode: "release",
+    releaseDir: lockedReleaseDir,
+    ...(expectedReleaseSha256 ? { expectedReleaseSha256 } : {}),
+    ...(actualReleaseSha256 ? { actualReleaseSha256 } : {}),
+    hasDeclaredReleaseMetadata,
+    requiresSealedRelease: true,
+  });
+}
+
 async function runBatchTxReplayMode(
   values: Record<string, string | boolean | string[] | undefined>,
+  inferredReleaseDir?: string,
+  preResolvedLiveRunLock?: LiveRunReleaseLockResolution,
 ): Promise<void> {
   const rawTxValues = Array.isArray(values.tx)
     ? values.tx
@@ -2212,14 +2800,35 @@ async function runBatchTxReplayMode(
 
   const maxHopsRaw = typeof values["max-hops"] === "string" ? values["max-hops"] : undefined;
   if (maxHopsRaw !== undefined) parseSafeBlock(maxHopsRaw, "--max-hops", 2);
+  const explicitBatchRuntimeSource =
+    typeof values["runtime-source"] === "string" ? values["runtime-source"] : undefined;
+  const resolvedBatchLock =
+    preResolvedLiveRunLock ??
+    (liveRunSpec !== undefined && process.env.SEARCHER_RELEASE_RUNTIME_DELEGATED !== "1"
+      ? resolveLiveRunReleaseLock({
+          liveRunSpec,
+          liveRunsRoot,
+          explicitRuntimeSource: explicitBatchRuntimeSource,
+          explicitReleaseDir: typeof values["release-dir"] === "string" ? values["release-dir"] : undefined,
+          replayMode: batchReplayMode,
+        })
+      : undefined);
+  const resolvedBatchReleaseDir =
+    typeof values["release-dir"] === "string"
+      ? values["release-dir"]
+      : inferredReleaseDir ??
+        resolvedBatchLock?.releaseDir ??
+        (process.env.SEARCHER_RELEASE_RUNTIME_DELEGATED === "1"
+          ? process.env.SEARCHER_DELEGATED_RELEASE_DIR
+          : undefined);
   const batchRuntimeSourceMode = parseRuntimeCodeSourceMode(
-    typeof values["runtime-source"] === "string" ? values["runtime-source"] : undefined,
-    "workspace",
+    explicitBatchRuntimeSource,
+    resolvedBatchLock ? resolvedBatchLock.runtimeSourceMode : resolvedBatchReleaseDir ? "release" : "workspace",
   );
   const batchCodeRoot = resolveRuntimeCodeRoot({
     mode: batchRuntimeSourceMode,
     workspaceListenerRoot: listenerRoot,
-    releaseDir: typeof values["release-dir"] === "string" ? values["release-dir"] : undefined,
+    releaseDir: resolvedBatchReleaseDir,
   });
   const batchDiagnosticOverrides = collectAndValidateReplayOverrides({
     replayMode: batchReplayMode,
@@ -2307,6 +2916,7 @@ async function runBatchTxReplayMode(
   const sharedFoldingPolicy = await loadProductionFamilyCallFoldingPolicy();
   const sharedBlockCache: BlockRpcCache = new Map();
   let unifiedGapReport: import("./live-run-gap-report.js").LiveRunGapReport | null = null;
+  let resolvedLiveRunInfo: import("./live-run-victim-selector.js").ResolvedLiveRunInfo | null = null;
   let sharedLiveRunCatalogPoolStatus:
     | ReadonlyMap<string, import("./competitor-triage.js").CatalogPoolStatusEntry>
     | undefined;
@@ -2343,6 +2953,7 @@ async function runBatchTxReplayMode(
         ? [values.address.trim()]
         : undefined;
     const resolvedRun = resolveLiveRunSelection({ spec: liveRunSpec, runsRoot: liveRunsRoot });
+    resolvedLiveRunInfo = resolvedRun;
     const loadedCatalogMeta = loadCatalogMetadataForRun({ runInfo: resolvedRun });
     sharedLiveRunCatalogPoolStatus = loadedCatalogMeta.catalogPoolStatus;
     const report = await buildLiveRunGapReport({
@@ -2466,6 +3077,8 @@ async function runBatchTxReplayMode(
       readStateStreamReplayBundlesForRunAsync,
       readStateStreamReplayBundlesFromFile,
       readStateStreamShadowCluesForRun,
+      resolveLiveRunSelection,
+      resolveOrderflowJournalDirForRun,
       stageLiveRunReadyInput,
     },
   ] = await Promise.all([
@@ -2689,7 +3302,7 @@ async function runBatchTxReplayMode(
                       toBlock: extraReadyMeta.toBlock,
                       seedStateDir: unpacked.stateDir,
                       acceptanceDir: null,
-                      orderflowWindowPath: unpacked.orderflowWindowPath,
+                      orderflowWindowPath: liveRunSpec !== undefined ? null : unpacked.orderflowWindowPath,
                     };
                   }
                   assert(unpacked.readyDir !== null, `live snapshot ${pointerFile} missing ready/`);
@@ -2701,7 +3314,7 @@ async function runBatchTxReplayMode(
                     toBlock: verified.toBlock,
                     seedStateDir: unpacked.stateDir,
                     acceptanceDir: unpacked.acceptanceDir,
-                    orderflowWindowPath: unpacked.orderflowWindowPath,
+                    orderflowWindowPath: liveRunSpec !== undefined ? null : unpacked.orderflowWindowPath,
                   };
                 },
                 onSnapshotFallback: async (reason) => {
@@ -2825,7 +3438,7 @@ async function runBatchTxReplayMode(
                 fromBlock: verified.fromBlock,
                 toBlock: verified.toBlock,
                 acceptanceDir: unpacked.acceptanceDir,
-                orderflowWindowPath: unpacked.orderflowWindowPath,
+                orderflowWindowPath: liveRunSpec !== undefined ? null : unpacked.orderflowWindowPath,
               };
               if (!readyPool.some((p) => resolve(p.readyDir) === resolve(readyOnlyPkg.readyDir))) {
                 readyPool.push(readyOnlyPkg);
@@ -2924,6 +3537,41 @@ async function runBatchTxReplayMode(
 
     const orderflowIndexCache = new Map<string, IndexedOrderflowWindow | null>();
     let liveRunOrderflowIndex: IndexedOrderflowWindow | null = null;
+    let resolvedLiveRunJournalDir: string | undefined =
+      resolvedLiveRunInfo !== null
+        ? resolveOrderflowJournalDirForRun(resolvedLiveRunInfo.runDir, orderflowJournalDir, {
+            usedSudoReader: resolvedLiveRunInfo.usedSudoReader,
+            ...(resolvedLiveRunInfo.hasLocalOrderflowJournal !== undefined
+              ? { hasLocalOrderflowJournal: resolvedLiveRunInfo.hasLocalOrderflowJournal }
+              : {}),
+          })
+        : undefined;
+    const resolveJournalDirForLiveRun = (
+      runInfo: import("./live-run-victim-selector.js").ResolvedLiveRunInfo,
+    ): string => {
+      const dir = resolveOrderflowJournalDirForRun(runInfo.runDir, orderflowJournalDir, {
+        usedSudoReader: runInfo.usedSudoReader,
+        ...(runInfo.hasLocalOrderflowJournal !== undefined
+          ? { hasLocalOrderflowJournal: runInfo.hasLocalOrderflowJournal }
+          : {}),
+      });
+      resolvedLiveRunJournalDir = dir;
+      return dir;
+    };
+    const buildLiveRunOrderflowIndex = (
+      runInfo: import("./live-run-victim-selector.js").ResolvedLiveRunInfo,
+      fromBlock: number,
+      toBlock: number,
+    ): IndexedOrderflowWindow | null => {
+      const resolvedJournalDir = resolveJournalDirForLiveRun(runInfo);
+      return loadLiveRunOrderflowIndex({
+        runInfo,
+        orderflowJournalDir: resolvedJournalDir,
+        fromBlock,
+        toBlock,
+        ...(expectedRunId ? { expectedRunId } : {}),
+      });
+    };
     let standaloneOrderflowIndex: IndexedOrderflowWindow | null =
       orderflowWindowFile !== undefined
         ? indexOrderflowWindowFile(orderflowWindowFile, {
@@ -3013,9 +3661,15 @@ async function runBatchTxReplayMode(
         targetBlk !== null && typeof blockCache.get(targetBlk)?.block?.hash === "string"
           ? String(blockCache.get(targetBlk)!.block.hash)
           : null;
+      const selectedOrderflowWindowIndex = selectReplayOrderflowWindowIndex({
+        isLiveRunMode: liveRunSpec !== undefined,
+        standaloneOrderflowIndex,
+        liveRunOrderflowIndex,
+        pkgOrderflowIndex: liveRunSpec !== undefined ? null : loadOrderflowIndexForPkg(pkg),
+      });
       return evaluateReplayOrderflowEvidence({
         triageRecord: rec,
-        windowIndex: standaloneOrderflowIndex ?? loadOrderflowIndexForPkg(pkg) ?? liveRunOrderflowIndex,
+        windowIndex: selectedOrderflowWindowIndex,
         touchBindings: tbOutcome?.table ?? null,
         touchBindingsUnavailableReason: tbOutcome?.unavailableReason ?? null,
         readyEdgesById,
@@ -3286,9 +3940,11 @@ async function runBatchTxReplayMode(
                 }
               }
             }
-            if (orderflowWindowFile !== undefined) {
-              attemptArgs.push("--orderflow-window", orderflowWindowFile);
-            }
+            appendChildOrderflowEvidenceArgs(attemptArgs, {
+              orderflowWindowFile,
+              explicitOrderflowJournalDir: orderflowJournalDir,
+              resolvedLiveRunJournalDir,
+            });
             if (expectedRunId !== undefined) {
               attemptArgs.push("--expected-run-id", expectedRunId);
             } else {
@@ -3631,6 +4287,7 @@ async function runBatchTxReplayMode(
           toBlock: liveToBlock,
           includeFilteredDrops,
         });
+        resolveJournalDirForLiveRun(liveRunLoaded.runInfo);
         liveRunStateStreamShadowClues = readStateStreamShadowCluesForRun(liveRunLoaded.runInfo);
         if (!noStateStreamReplay) {
           liveRunStateStreamFrames =
@@ -3700,11 +4357,7 @@ async function runBatchTxReplayMode(
             ? Math.max(maxVictimBlk, liveRunLoaded.effectiveToBlock)
             : (maxVictimBlk ?? liveRunLoaded.effectiveToBlock);
         if (ofFrom !== null && ofTo !== null && ofTo >= ofFrom) {
-          liveRunOrderflowIndex = loadLiveRunOrderflowIndex({
-            orderflowJournalDir,
-            fromBlock: ofFrom,
-            toBlock: ofTo,
-          });
+          liveRunOrderflowIndex = buildLiveRunOrderflowIndex(liveRunLoaded.runInfo, ofFrom, ofTo);
         }
       }
 
@@ -4681,13 +5334,19 @@ async function runBatchTxReplayMode(
 
     const minTxBlock = txEntries.length > 0 ? txEntries[txEntries.length - 1]!.blockNumber : null;
     const maxTxBlock = txEntries.length > 0 ? txEntries[0]!.blockNumber : null;
-    if (standaloneOrderflowIndex === null && orderflowJournalDir !== undefined && minTxBlock !== null && maxTxBlock !== null) {
-      standaloneOrderflowIndex = loadLiveRunOrderflowIndex({
-        orderflowJournalDir,
-        fromBlock: minTxBlock,
-        toBlock: maxTxBlock,
-        ...(expectedRunId ? { expectedRunId } : {}),
-      });
+    if (standaloneOrderflowIndex === null && minTxBlock !== null && maxTxBlock !== null) {
+      if (orderflowJournalDir !== undefined) {
+        standaloneOrderflowIndex = loadLiveRunOrderflowIndex({
+          orderflowJournalDir,
+          fromBlock: minTxBlock,
+          toBlock: maxTxBlock,
+          ...(expectedRunId ? { expectedRunId } : {}),
+        });
+      } else if (liveRunSpec !== undefined) {
+        const runInfoForIndex =
+          resolvedLiveRunInfo ?? resolveLiveRunSelection({ spec: liveRunSpec, runsRoot: liveRunsRoot });
+        liveRunOrderflowIndex = buildLiveRunOrderflowIndex(runInfoForIndex, minTxBlock, maxTxBlock);
+      }
     }
     console.log(
       `[searcher/replay-live] phase=fetched txs=${txEntries.length} txRange=${minTxBlock ?? "-"}..${maxTxBlock ?? "-"} ` +
@@ -5195,14 +5854,33 @@ async function main(): Promise<void> {
   }
 
   const replayMode: ReplayExecutionMode = parseReplayExecutionMode(values["replay-mode"], "diagnostic");
+  const liveRunLock =
+    typeof values["live-run"] === "string" &&
+    process.env.SEARCHER_RELEASE_RUNTIME_DELEGATED !== "1"
+      ? resolveLiveRunReleaseLock({
+          liveRunSpec: values["live-run"],
+          liveRunsRoot: typeof values["live-runs-root"] === "string" ? values["live-runs-root"] : undefined,
+          explicitRuntimeSource:
+            typeof values["runtime-source"] === "string" ? values["runtime-source"] : undefined,
+          explicitReleaseDir:
+            typeof values["release-dir"] === "string" ? values["release-dir"] : undefined,
+          replayMode,
+        })
+      : undefined;
+  const effectiveReleaseDir =
+    values["release-dir"] ??
+    liveRunLock?.releaseDir ??
+    (process.env.SEARCHER_RELEASE_RUNTIME_DELEGATED === "1"
+      ? process.env.SEARCHER_DELEGATED_RELEASE_DIR
+      : undefined);
   const runtimeSourceMode: RuntimeCodeSourceMode = parseRuntimeCodeSourceMode(
     values["runtime-source"],
-    "workspace",
+    liveRunLock ? liveRunLock.runtimeSourceMode : effectiveReleaseDir ? "release" : "workspace",
   );
   const resolvedCodeRoot = resolveRuntimeCodeRoot({
     mode: runtimeSourceMode,
     workspaceListenerRoot: listenerRoot,
-    releaseDir: values["release-dir"],
+    releaseDir: effectiveReleaseDir,
   });
   // When --runtime-source=release targets a sealed release outside the currently running
   // listener tree, hand off execution to the sealed release's own CLI so release replay
@@ -5212,7 +5890,14 @@ async function main(): Promise<void> {
     resolve(resolvedCodeRoot.listenerRoot) !== resolve(listenerRoot) &&
     process.env.SEARCHER_RELEASE_RUNTIME_DELEGATED !== "1"
   ) {
-    const negotiated = negotiateReleaseCliArgs(resolvedCodeRoot.replayCliPath, process.argv.slice(2), {
+    const rawDelegatedArgs =
+      liveRunLock?.resolvedRunDir !== undefined
+        ? rewriteDelegatedLiveRunArgs(process.argv.slice(2), liveRunLock.resolvedRunDir, {
+            releaseDir: resolvedCodeRoot.releaseDir,
+            runtimeSource: "release",
+          })
+        : process.argv.slice(2);
+    const negotiated = negotiateReleaseCliArgs(resolvedCodeRoot.replayCliPath, rawDelegatedArgs, {
       failClosedOnUnprovenProduction: replayMode === "production",
     });
     const child = spawn(
@@ -5224,6 +5909,9 @@ async function main(): Promise<void> {
         env: {
           ...process.env,
           ...negotiated.delegatedEnv,
+          ...(liveRunLock?.resolvedRunDir
+            ? { SEARCHER_LOCKED_LIVE_RUN_DIR: liveRunLock.resolvedRunDir }
+            : {}),
           SEARCHER_RELEASE_RUNTIME_DELEGATED: "1",
         },
       },
@@ -5243,7 +5931,11 @@ async function main(): Promise<void> {
     values["shadow-log"] !== undefined ||
     values["live-run"] !== undefined
   ) {
-    await runBatchTxReplayMode(values);
+    const lockedValues =
+      liveRunLock?.resolvedRunDir !== undefined
+        ? { ...values, "live-run": liveRunLock.resolvedRunDir }
+        : values;
+    await runBatchTxReplayMode(lockedValues, effectiveReleaseDir, liveRunLock);
     return;
   }
 
@@ -7112,11 +7804,15 @@ async function main(): Promise<void> {
             channelRejections.length = 0;
           }
           const dryRunBundles = failed ? [] : replayChannel?.dryRunBundles ?? [];
-          const standaloneSingleOrderflowIdx =
-            loadStandaloneSingleOrderflowIndex() ??
-            indexOrderflowWindowFile(join(stateDir, "orderflow", "window.bin"), {
-              ...(singleExpectedRunId ? { expectedRunId: singleExpectedRunId } : {}),
-            });
+          const standaloneSingleOrderflowIdx = resolveChildSingleOrderflowIndex({
+            explicitOrderflowWindowFile: standaloneSingleOrderflowWindowFile,
+            explicitOrderflowJournalDir: standaloneSingleOrderflowJournalDir,
+            loadExplicitIndex: loadStandaloneSingleOrderflowIndex,
+            loadSnapshotWindowIndex: () =>
+              indexOrderflowWindowFile(join(stateDir, "orderflow", "window.bin"), {
+                ...(singleExpectedRunId ? { expectedRunId: singleExpectedRunId } : {}),
+              }),
+          });
           const singleTbOutcome = loadReadyTouchBindingsWithContract({
             readyDir: readyRef.readyDir,
             inputPath: readyRef.inputPath,
@@ -7270,13 +7966,16 @@ async function main(): Promise<void> {
             : explicitBackrunEvalBudgetMs ?? 20000;
         assert(Number.isSafeInteger(evalBudgetMs) && evalBudgetMs > 0, "--backrun-eval-budget-ms must be a positive integer");
         const orderflowWinFile = join(stateDir, "orderflow", "window.bin");
-        const standaloneSingleOrderflowIdx = loadStandaloneSingleOrderflowIndex();
         const winIdx =
-          standaloneSingleOrderflowIdx ??
-          indexOrderflowWindowFile(orderflowWinFile, {
-            ...(singleExpectedRunId ? { expectedRunId: singleExpectedRunId } : {}),
-          }) ??
-          indexOrderflowWindowRecords([]);
+          resolveChildSingleOrderflowIndex({
+            explicitOrderflowWindowFile: standaloneSingleOrderflowWindowFile,
+            explicitOrderflowJournalDir: standaloneSingleOrderflowJournalDir,
+            loadExplicitIndex: loadStandaloneSingleOrderflowIndex,
+            loadSnapshotWindowIndex: () =>
+              indexOrderflowWindowFile(orderflowWinFile, {
+                ...(singleExpectedRunId ? { expectedRunId: singleExpectedRunId } : {}),
+              }),
+          }) ?? indexOrderflowWindowRecords([]);
 
         // Build O(1) consumed-tx filter from block N-1 (and N-2) so zero already-mined victims enter simulation.
         const consumedTxHashes = new Set<string>();
@@ -7373,9 +8072,7 @@ async function main(): Promise<void> {
             runDir,
             targetBlock,
             anchorBlock,
-            hasOrderflowJournal:
-              (standaloneSingleOrderflowIdx !== null || existsSync(orderflowWinFile)) &&
-              winIdx.headByBlock.has(targetBlock - 1),
+            hasOrderflowJournal: winIdx.headByBlock.has(targetBlock - 1),
             totalWindowRecords: winIdx.allRecords.length,
             unconsumedAdmittedCandidates: unconsumedCandidates.length,
             missingRpcTxCount,

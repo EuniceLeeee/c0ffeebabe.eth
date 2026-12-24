@@ -1,4 +1,4 @@
-import { AbiCoder, Interface, ZeroAddress, ZeroHash, getBytes, keccak256, toUtf8Bytes } from "ethers";
+import { Interface, ZeroAddress, ZeroHash, keccak256, toUtf8Bytes } from "ethers";
 import { isBotVmV4CompactDynamicScript } from "../../shared/executor/botvm-v4-dynamic-compiler.js";
 import { compilePlan } from "../../shared/compiler/compiler.js";
 import { bytesToHex } from "../../shared/compiler/encoder.js";
@@ -6,9 +6,9 @@ import { runtimeSettlementFlowHash } from "../../adapters/runtime-amount-program
 import type { TokenEdge } from "../planner/token-graph.js";
 import type { ResolvedPlan } from "../solver/solver.js";
 import { validateEthSimulateV1ExecutionInput, type EthSimulateV1ExecutionInput } from "./eth-simulate-v1.js";
+import { decodeRuntimeHopFailedNative } from "./rust-revm-state-bridge.js";
 
 export const HOP_DIAGNOSTIC_SLOT = keccak256(toUtf8Bytes("BotVM.runtime.hop.diagnostic.key.v1"));
-const ABI = new Interface(["error RuntimeHopFailed(uint256 hop,address target,bytes32 flowHash,bytes reason,bytes32 proof)"]);
 const ERROR_ABI = new Interface(["error Error(string)"]);
 const RUNTIME_MINIMUM_OUTPUT_ERROR = ERROR_ABI.encodeErrorResult("Error", ["runtime minimum output"]).toLowerCase();
 
@@ -68,19 +68,14 @@ export function directRevertedRuntimeHop(plan: ResolvedPlan, edges: readonly Tok
     const rootScript = compilePlan(plan.root, input.executor);
     if (bytesToHex(rootScript) !== input.scriptHex.toLowerCase()) return null;
     const decodeEnvelope = (raw: string) => {
-      try {
-        const decoded = ABI.parseError(raw);
-        if (!decoded || ABI.encodeErrorResult(decoded.fragment, decoded.args).toLowerCase() !== raw.toLowerCase()) return null;
-        const [hop, target, flowHash, reason, proof] = decoded.args;
-        const normalizedFlowHash = String(flowHash).toLowerCase();
-        if (hop < 0n || normalizedFlowHash === ZeroHash || getBytes(target).length !== 20) return null;
-        const expected = keccak256(AbiCoder.defaultAbiCoder().encode(
-          ["bytes32", "uint256", "address", "bytes32", "bytes32"],
-          [input.diagnosticKey, hop, target, flowHash, keccak256(reason)],
-        ));
-        if (expected !== String(proof).toLowerCase()) return null;
-        return { hop: BigInt(hop), callTarget: String(target).toLowerCase(), flowHash: normalizedFlowHash, rawReason: String(reason).toLowerCase() };
-      } catch { return null; }
+      const decoded = decodeRuntimeHopFailedNative(raw, input.diagnosticKey!, false);
+      if (!decoded || decoded.hop < 0n || decoded.flowHash === ZeroHash || decoded.callTarget.length !== 42) return null;
+      return {
+        hop: decoded.hop,
+        callTarget: decoded.callTarget,
+        flowHash: decoded.flowHash,
+        rawReason: decoded.reason,
+      };
     };
     const wrapped = plan.root !== flow;
     let flowBytes = bytes;

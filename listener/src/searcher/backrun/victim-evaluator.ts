@@ -37,7 +37,9 @@ import { evaluateStandingGuard } from "../standing-guard.js";
 import type { SimulationResult } from "../simulator/botvm-simulator.js";
 import { directRevertedRuntimeHop } from "../simulator/direct-revert-hop.js";
 import {
+  canonicalCycleRouteKeyNative,
   getConfiguredRustRevmStateBridge,
+  selectR3aSeatsNative,
   type MdbxSimCallInput,
   type RustRevmStateBridge,
 } from "../simulator/rust-revm-state-bridge.js";
@@ -344,6 +346,10 @@ export interface Round2ProbeMeasurement {
   readonly round2Ms: number;
   readonly witnessedSlotsByEdgeId?: ReadonlyMap<string, readonly (readonly [string, string])[]>;
   readonly unwitnessedEdgeIds?: readonly string[];
+  readonly failureKindByEdgeId?: ReadonlyMap<string, string>;
+  readonly touchedAccountsByEdgeId?: ReadonlyMap<string, readonly string[]>;
+  /** Edges explicitly verified eligible for deterministic revert negative-caching (never zero_out/nearGasCap/Halt/OOG/fallback). */
+  readonly revertWitnessEligibleEdgeIds?: ReadonlySet<string>;
 }
 
 export interface BackrunEvaluatedWave {
@@ -412,6 +418,29 @@ export type BackrunEvaluationOutcome =
   | "standing_position_unauthorized"
   | "deadline_or_aborted"
   | "rpc_error";
+
+export type BackrunEvalErrorStage = "r1" | "r2" | "enum" | "r3a" | "r3b" | "eval";
+
+const EVAL_ERROR_STAGE_PREFIX_RE = /^(?:r1|r2|enum|r3a|r3b|eval):/i;
+
+/**
+ * Formats an evaluation fault into a guaranteed non-empty structured error reason
+ * carrying its evaluation stage prefix (`r1:` / `r2:` / `enum:` / `r3a:` / `r3b:` / `eval:`).
+ */
+export function formatStructuredEvalError(stage: BackrunEvalErrorStage, errOrMsg: unknown): string {
+  const raw =
+    errOrMsg instanceof Error
+      ? errOrMsg.message || errOrMsg.name
+      : typeof errOrMsg === "string"
+        ? errOrMsg
+        : String(errOrMsg ?? "");
+  const normalized = raw.replace(/\s+/g, " ").trim();
+  const body = normalized.length > 0 ? normalized.slice(0, 512) : "rpc_error_unspecified";
+  if (EVAL_ERROR_STAGE_PREFIX_RE.test(body)) {
+    return body.slice(0, 512);
+  }
+  return `${stage}:${body}`.slice(0, 512);
+}
 
 export interface BackrunRound2FunnelStats {
   readonly resolved: number;
@@ -864,32 +893,14 @@ function decodeBalancePair(returnData: string): { ownerBal: bigint; coinbaseBal:
  * Used to pin a block's active winning route into R3a Seat #1 and guard cross-route downward reprices.
  */
 export function canonicalCycleRouteKey(edgeIds: readonly string[]): string {
-  const n = edgeIds.length;
-  if (n === 0) return "";
-  if (n === 1) return edgeIds[0]!;
-  let best = edgeIds.join("->");
-  for (let start = 1; start < n; start++) {
-    let cur = edgeIds[start]!;
-    for (let k = 1; k < n; k++) {
-      cur += `->${edgeIds[(start + k) % n]!}`;
-    }
-    if (cur < best) best = cur;
-  }
-  return best;
+  if (edgeIds.length === 0) return "";
+  if (edgeIds.length === 1) return edgeIds[0]!;
+  return canonicalCycleRouteKeyNative(edgeIds);
 }
 
 /**
- * Reserves hard guaranteed R3a evaluation seats for:
- *  0. Active per-block incumbent route(s) (`incumbentRouteKeys`), always pinned at Seat #1 (index 0)
- *     so a previously verified winning route is never crowded out by `seat_cap` on subsequent frames.
- *  1. Top deep high-capacity 2-hop / 3-hop cycles (when `getCycleCapacityWeth` is supplied), so thin
- *     dust pools with high theoretical spot spread can NEVER crowd out deep public-pool backruns.
- *  2. Balanced 2–3 hop low-gas short cycles:
- *     - For `maxCycles <= 12`: preserves exact compact quota (`shortQuota = min(4, floor(maxCycles / 2))`,
- *       `2` for `maxCycles === 3`).
- *     - For `maxCycles >= 16` (e.g. production 28 seats): allocates dedicated per-hop depth-weighted +
- *       spread quotas for 2-hop (`>= 6`, e.g. 7 at 28), 3-hop (`>= 4`, e.g. 5 at 28), plus all-hops
- *       depth-weighted seats and spread-descending fill for remaining 4–6 hop routes.
+ * Reserves hard guaranteed R3a evaluation seats via the single authoritative Rust
+ * `closure::select_r3a_seats` implementation (`G10.a`).
  */
 export function selectShortProtectedR3aCycles(
   distinctPoolCandidates: readonly BackrunOverlayCycleCandidate[],
@@ -900,166 +911,23 @@ export function selectShortProtectedR3aCycles(
   },
 ): BackrunOverlayCycleCandidate[] {
   if (maxCycles <= 0 || distinctPoolCandidates.length === 0) return [];
-  const incumbentKeys = options?.incumbentRouteKeys;
-  const pinnedIncumbents: BackrunOverlayCycleCandidate[] = [];
-  const pinnedSet = new Set<BackrunOverlayCycleCandidate>();
-  if (incumbentKeys && incumbentKeys.size > 0) {
-    for (const c of distinctPoolCandidates) {
-      if (pinnedIncumbents.length >= maxCycles) break;
-      if (incumbentKeys.has(canonicalCycleRouteKey(c.edgeIds))) {
-        pinnedIncumbents.push(c);
-        pinnedSet.add(c);
-      }
-    }
-  }
-  const orderWithPinnedFirst = (selected: ReadonlySet<BackrunOverlayCycleCandidate>): BackrunOverlayCycleCandidate[] => [
-    ...pinnedIncumbents,
-    ...distinctPoolCandidates.filter((c) => selected.has(c) && !pinnedSet.has(c)),
-  ].slice(0, maxCycles);
-
-  if (distinctPoolCandidates.length <= maxCycles) {
-    if (pinnedIncumbents.length === 0) return distinctPoolCandidates.slice(0, maxCycles);
-    return orderWithPinnedFirst(new Set(distinctPoolCandidates));
-  }
-  if (maxCycles === 1) {
-    if (pinnedIncumbents.length > 0) return [pinnedIncumbents[0]!];
-    const firstShort = distinctPoolCandidates.find((c) => c.edgeIds.length <= 3);
-    return [firstShort ?? distinctPoolCandidates[0]!];
-  }
-  const shortCycles = distinctPoolCandidates.filter((c) => c.edgeIds.length <= 3);
-  if (shortCycles.length === 0) {
-    const pickedOnly = new Set<BackrunOverlayCycleCandidate>(pinnedIncumbents);
-    for (const c of distinctPoolCandidates) {
-      if (pickedOnly.size >= maxCycles) break;
-      pickedOnly.add(c);
-    }
-    return orderWithPinnedFirst(pickedOnly);
-  }
-
-  const picked = new Set<BackrunOverlayCycleCandidate>(pinnedIncumbents);
   const capacityFn = options?.getCycleCapacityWeth;
-  const sortByDepthScore = (pool: readonly BackrunOverlayCycleCandidate[]) => {
-    if (!capacityFn) return [];
-    return pool
-      .map((c, idx) => {
-        const capWeth = capacityFn(c);
-        const spreadWeight = BigInt(Math.max(1, Math.round(c.spreadBps)));
-        const depthScore = capWeth > 0n ? capWeth * spreadWeight : 0n;
-        return { cand: c, capWeth, depthScore, idx };
-      })
-      .filter((s) => s.capWeth > 0n)
-      .sort((a, b) => {
-        if (b.depthScore !== a.depthScore) return b.depthScore > a.depthScore ? 1 : -1;
-        if (b.capWeth !== a.capWeth) return b.capWeth > a.capWeth ? 1 : -1;
-        if (b.cand.spreadBps !== a.cand.spreadBps) return b.cand.spreadBps - a.cand.spreadBps;
-        return a.idx - b.idx;
-      });
-  };
-
-  if (maxCycles >= 16) {
-    // Large R3a budget (e.g. production 28 seats): dedicated per-hop depth-weighted + spread buckets.
-    const twoHopCycles = shortCycles.filter((c) => c.edgeIds.length <= 2);
-    const threeHopCycles = shortCycles.filter((c) => c.edgeIds.length === 3);
-    const twoHopQuota = Math.min(twoHopCycles.length, Math.max(6, Math.floor(maxCycles * 0.25)));
-    const threeHopQuota = Math.min(threeHopCycles.length, Math.max(4, Math.floor(maxCycles * 0.18)));
-
-    let twoPicked = 0;
-    for (const c of twoHopCycles) {
-      if (picked.has(c)) twoPicked++;
-    }
-    if (capacityFn && twoPicked < twoHopQuota) {
-      const deep2Target = Math.min(twoHopQuota, Math.ceil(twoHopQuota * 0.6));
-      for (const s of sortByDepthScore(twoHopCycles)) {
-        if (twoPicked >= deep2Target || picked.size >= maxCycles) break;
-        if (!picked.has(s.cand)) {
-          picked.add(s.cand);
-          twoPicked++;
-        }
-      }
-    }
-    for (const c of twoHopCycles) {
-      if (twoPicked >= twoHopQuota || picked.size >= maxCycles) break;
-      if (!picked.has(c)) {
-        picked.add(c);
-        twoPicked++;
-      }
-    }
-
-    let threePicked = 0;
-    for (const c of threeHopCycles) {
-      if (picked.has(c)) threePicked++;
-    }
-    if (capacityFn && threePicked < threeHopQuota) {
-      const deep3Target = Math.min(threeHopQuota, Math.ceil(threeHopQuota * 0.5));
-      for (const s of sortByDepthScore(threeHopCycles)) {
-        if (threePicked >= deep3Target || picked.size >= maxCycles) break;
-        if (!picked.has(s.cand)) {
-          picked.add(s.cand);
-          threePicked++;
-        }
-      }
-    }
-    for (const c of threeHopCycles) {
-      if (threePicked >= threeHopQuota || picked.size >= maxCycles) break;
-      if (!picked.has(c)) {
-        picked.add(c);
-        threePicked++;
-      }
-    }
-
-    if (capacityFn && picked.size < maxCycles) {
-      const remainingBeforeGlobalDeep = maxCycles - picked.size;
-      const globalDeepQuota = Math.max(2, Math.floor(remainingBeforeGlobalDeep / 3));
-      let globalDeepAdded = 0;
-      for (const s of sortByDepthScore(distinctPoolCandidates)) {
-        if (globalDeepAdded >= globalDeepQuota || picked.size >= maxCycles) break;
-        if (!picked.has(s.cand)) {
-          picked.add(s.cand);
-          globalDeepAdded++;
-        }
-      }
-    }
-
-    for (const cand of distinctPoolCandidates) {
-      if (picked.size >= maxCycles) break;
-      picked.add(cand);
-    }
-    return orderWithPinnedFirst(picked);
-  }
-
-  // Compact R3a budget (`maxCycles <= 12`): preserve exact short-protection contract.
-  const baseShortQuota =
-    maxCycles === 3 ? 2 : Math.max(1, Math.min(4, Math.floor(maxCycles / 2)));
-  const shortQuota = Math.min(shortCycles.length, baseShortQuota);
-  const shortTargetTotal = Math.min(maxCycles, Math.max(picked.size, shortQuota));
-
-  if (capacityFn && maxCycles >= 3) {
-    const twoHopCycles = shortCycles.filter((c) => c.edgeIds.length <= 2);
-    if (twoHopCycles.length > 0) {
-      const scored2Hop = sortByDepthScore(twoHopCycles);
-      const deep2HopQuota = Math.min(scored2Hop.length, maxCycles >= 6 ? 2 : 1, shortQuota);
-      for (let i = 0; i < deep2HopQuota && picked.size < shortTargetTotal; i++) {
-        picked.add(scored2Hop[i]!.cand);
-      }
-    }
-  }
-
-  if (shortQuota >= 2) {
-    const best2Hop = shortCycles.find((c) => c.edgeIds.length <= 2);
-    const best3Hop = shortCycles.find((c) => c.edgeIds.length === 3);
-    if (best2Hop && picked.size < shortTargetTotal) picked.add(best2Hop);
-    if (best3Hop && picked.size < shortTargetTotal) picked.add(best3Hop);
-  }
-  for (const sc of shortCycles) {
-    if (picked.size >= shortTargetTotal) break;
-    picked.add(sc);
-  }
-  for (const cand of distinctPoolCandidates) {
-    if (picked.size >= maxCycles) break;
-    picked.add(cand);
-  }
-  // Preserve incumbent at Seat #1, followed by input spread-descending order.
-  return orderWithPinnedFirst(picked);
+  const out = selectR3aSeatsNative({
+    candidates: distinctPoolCandidates.map((c, idx) => ({
+      edgeIds: c.edgeIds,
+      poolSetKey: String(idx),
+      spreadBps: c.spreadBps,
+      ...(capacityFn ? { capacityWeth: capacityFn(c).toString() } : {}),
+    })),
+    maxCycles,
+    hasCapacity: capacityFn !== undefined,
+    ...(options?.incumbentRouteKeys && options.incumbentRouteKeys.size > 0
+      ? { incumbentRouteKeys: [...options.incumbentRouteKeys] }
+      : {}),
+  });
+  return out.selectedIndices
+    .filter((idx) => idx >= 0 && idx < distinctPoolCandidates.length)
+    .map((idx) => distinctPoolCandidates[idx]!);
 }
 
 interface SolverTrial {
@@ -1517,7 +1385,10 @@ export class VictimOverlayEvaluator {
           outcome: "rpc_error",
           targetBlock,
           timingsMs: { total: performance.now() - startedAt, round1: performance.now() - r1Start },
-          errorMessage: simRes?.error?.message ?? nonceRes?.error?.message ?? "round1 rpc error",
+          errorMessage: formatStructuredEvalError(
+            "r1",
+            simRes?.error?.message ?? nonceRes?.error?.message ?? "round1 rpc error",
+          ),
         };
       }
 
@@ -1567,7 +1438,7 @@ export class VictimOverlayEvaluator {
               onChainNonce,
               chainedPriorNonce,
               timingsMs: { total: performance.now() - startedAt, round1: performance.now() - r1Start },
-              errorMessage: r1Res[0].error.message,
+              errorMessage: formatStructuredEvalError("r1", r1Res[0].error.message),
             };
           }
         } else if (txNonce > onChainNonce + 1n) {
@@ -1586,12 +1457,17 @@ export class VictimOverlayEvaluator {
       const hasValidCallList = Array.isArray(simCalls) && simCalls.length === prefixVictimCalls.length;
       const victimSimCall = hasValidCallList ? simCalls.at(-1) : undefined;
       const round1Ms = performance.now() - r1Start;
-      const failure = (outcome: BackrunEvaluationOutcome): BackrunEvaluationReport => ({
+      const failure = (outcome: BackrunEvaluationOutcome, errMsg?: string): BackrunEvaluationReport => ({
         victimTxHash: tx.hash, outcome, targetBlock, onChainNonce: onChainNonce ?? undefined,
         chainedPriorNonce, timingsMs: { total: performance.now() - startedAt, round1: round1Ms },
+        ...(outcome === "rpc_error"
+          ? { errorMessage: formatStructuredEvalError("r1", errMsg ?? "round1_invalid_call_list") }
+          : errMsg
+            ? { errorMessage: errMsg }
+            : {}),
       });
       if (!hasValidCallList || !victimSimCall || simCalls.some(c => c?.status !== "0x0" && c?.status !== "0x1")) {
-        return failure("rpc_error");
+        return failure("rpc_error", "round1_invalid_call_list");
       }
       if (historicalPrefix) {
         const problem = checkHistoricalPrefix(simCalls, historicalPrefix);
@@ -1735,7 +1611,7 @@ export class VictimOverlayEvaluator {
         outcome: aborted ? "deadline_or_aborted" : "rpc_error",
         targetBlock,
         timingsMs: { total: performance.now() - startedAt },
-        errorMessage: msg,
+        errorMessage: formatStructuredEvalError("eval", err),
       };
     } finally {
       clearTimeout(timer);
@@ -1907,7 +1783,7 @@ export class VictimOverlayEvaluator {
         outcome: aborted ? "deadline_or_aborted" : "rpc_error",
         targetBlock,
         timingsMs: { total: performance.now() - startedAt, round1: 0 },
-        errorMessage: msg,
+        errorMessage: formatStructuredEvalError("eval", err),
       };
     } finally {
       clearTimeout(timer);
@@ -2171,7 +2047,11 @@ export class VictimOverlayEvaluator {
         const needsPrep = checkReady ? targetSlice.filter((eid) => !checkReady(eid)) : targetSlice;
         if (needsPrep.length > 0) {
           const r2PrepStart = performance.now();
-          await compiler.prepareEdges(needsPrep, controller.signal);
+          try {
+            await compiler.prepareEdges(needsPrep, controller.signal);
+          } catch (err) {
+            throw new Error(formatStructuredEvalError("r2", err), { cause: err });
+          }
           round2PrepareMs = performance.now() - r2PrepStart;
         }
       }
@@ -2186,6 +2066,13 @@ export class VictimOverlayEvaluator {
       };
       const witnessedSlotsByEdgeId = new Map<string, readonly (readonly [string, string])[]>();
       const unwitnessedEdgeIds: string[] = [];
+      const failureKindByEdgeId = new Map<string, string>();
+      const touchedAccountsByEdgeId = new Map<string, readonly string[]>();
+      const revertWitnessEligibleEdgeIds = new Set<string>();
+      const recordR2FailureWithKind = (eid: string, reason: string, failureKind: string): void => {
+        recordR2Failure(eid, reason);
+        failureKindByEdgeId.set(eid, failureKind);
+      };
       let compiledProbeCount = 0;
       const buildEarlyRound2Funnel = (): BackrunRound2FunnelStats =>
         Object.freeze({
@@ -2212,7 +2099,7 @@ export class VictimOverlayEvaluator {
               probeEdgeIds.push(edgeId);
               probeInputs.push(pInput);
             } else {
-              recordR2Failure(edgeId, "compile_null");
+              recordR2FailureWithKind(edgeId, "compile_null", "compile_null");
             }
           }
           compiledProbeCount = probeInputs.length;
@@ -2226,6 +2113,9 @@ export class VictimOverlayEvaluator {
               round2Ms: performance.now() - r2Start,
               ...(witnessedSlotsByEdgeId.size > 0 ? { witnessedSlotsByEdgeId } : {}),
               ...(unwitnessedEdgeIds.length > 0 ? { unwitnessedEdgeIds } : {}),
+              ...(failureKindByEdgeId.size > 0 ? { failureKindByEdgeId } : {}),
+              ...(touchedAccountsByEdgeId.size > 0 ? { touchedAccountsByEdgeId } : {}),
+              revertWitnessEligibleEdgeIds,
             });
             const earlyFunnel = buildEarlyRound2Funnel();
             const claimWinner = claimPromise ? await claimPromise : null;
@@ -2265,19 +2155,27 @@ export class VictimOverlayEvaluator {
               attemptedEdgeIds.push(eid);
               const witnessRes = res as {
                 readonly witnessedSlots?: readonly (readonly [string, string])[];
+                readonly touchedAccounts?: readonly string[];
                 readonly unwitnessedAccountRead?: boolean;
+                readonly revertWitnessEligible?: boolean;
               };
+              const hasWitnessedSlots =
+                Array.isArray(witnessRes.witnessedSlots) && witnessRes.witnessedSlots.length > 0;
+              const hasTouchedAccounts =
+                Array.isArray(witnessRes.touchedAccounts) && witnessRes.touchedAccounts.length > 0;
               if (witnessRes.unwitnessedAccountRead === true) {
                 unwitnessedEdgeIds.push(eid);
-              } else if (
-                (res.kind === "success" || res.kind === "revert") &&
-                Array.isArray(witnessRes.witnessedSlots) &&
-                witnessRes.witnessedSlots.length > 0
-              ) {
-                witnessedSlotsByEdgeId.set(eid, witnessRes.witnessedSlots);
+              } else if ((res.kind === "success" || res.kind === "revert") && hasWitnessedSlots) {
+                witnessedSlotsByEdgeId.set(eid, witnessRes.witnessedSlots!);
+                if (hasTouchedAccounts) {
+                  touchedAccountsByEdgeId.set(eid, witnessRes.touchedAccounts!);
+                }
+                if (res.kind === "revert" && witnessRes.revertWitnessEligible === true && hasTouchedAccounts) {
+                  revertWitnessEligibleEdgeIds.add(eid);
+                }
               }
               if (res.kind !== "success" || res.receipts.length === 0) {
-                recordR2Failure(eid, "sim_revert");
+                recordR2FailureWithKind(eid, "sim_revert", res.kind === "revert" ? "revert" : "halt");
                 return;
               }
               const last = res.receipts[res.receipts.length - 1]!;
@@ -2288,7 +2186,7 @@ export class VictimOverlayEvaluator {
                   amountOut: last.amountOut,
                 });
               } else {
-                recordR2Failure(eid, "zero_out");
+                recordR2FailureWithKind(eid, "zero_out", "zero_out");
               }
             };
             let simResults: readonly StartupPrefixExecutionResult[];
@@ -2336,9 +2234,12 @@ export class VictimOverlayEvaluator {
                   round2Ms: performance.now() - r2Start,
                   ...(witnessedSlotsByEdgeId.size > 0 ? { witnessedSlotsByEdgeId } : {}),
                   ...(unwitnessedEdgeIds.length > 0 ? { unwitnessedEdgeIds } : {}),
+                  ...(failureKindByEdgeId.size > 0 ? { failureKindByEdgeId } : {}),
+                  ...(touchedAccountsByEdgeId.size > 0 ? { touchedAccountsByEdgeId } : {}),
+                  revertWitnessEligibleEdgeIds,
                 });
               }
-              throw err;
+              throw new Error(formatStructuredEvalError("r2", err), { cause: err });
             }
             for (let i = 0; i < simResults.length; i++) {
               ingestProbeResult(i, simResults[i]!);
@@ -2352,7 +2253,7 @@ export class VictimOverlayEvaluator {
             if (compiled) {
               probeItems.push({ edgeId, item: compiled });
             } else {
-              recordR2Failure(edgeId, "compile_null");
+              recordR2FailureWithKind(edgeId, "compile_null", "compile_null");
             }
           }
           compiledProbeCount = probeItems.length;
@@ -2366,6 +2267,9 @@ export class VictimOverlayEvaluator {
               round2Ms: performance.now() - r2Start,
               ...(witnessedSlotsByEdgeId.size > 0 ? { witnessedSlotsByEdgeId } : {}),
               ...(unwitnessedEdgeIds.length > 0 ? { unwitnessedEdgeIds } : {}),
+              ...(failureKindByEdgeId.size > 0 ? { failureKindByEdgeId } : {}),
+              ...(touchedAccountsByEdgeId.size > 0 ? { touchedAccountsByEdgeId } : {}),
+              revertWitnessEligibleEdgeIds,
             });
             return finalizeWithClaim({
               victimTxHash: tx.hash,
@@ -2400,44 +2304,49 @@ export class VictimOverlayEvaluator {
             const r2StateOverrides = hasExtraStateDiff
               ? mergeExternalStateDiffWithInternal(extraStateDiffOverrides, internalR2Overrides, r2Protected)
               : internalR2Overrides;
-            const r2Resp = await this.opts.rpc.postSingle(
-              {
-                jsonrpc: "2.0",
-                id: 1,
-                method: "eth_simulateV1",
-                params: [
-                  {
-                    blockStateCalls: [
-                      {
-                        blockOverrides: {
-                          number: toHexQuantity(targetBlock),
-                          time: toHexQuantity(simHeader.timestamp + 12),
-                          ...replayFields,
-                          baseFeePerGas: probeGasPrice,
-                          ...(blockFeeRecipient ? { feeRecipient: blockFeeRecipient } : {}),
-                        },
-                        stateOverrides: r2StateOverrides,
-                        calls: [
-                          ...prefixVictimCalls,
-                          {
-                            from: compiler.ownerAddress,
-                            to: compiler.ownerAddress,
-                            value: "0x0",
-                            data: startupBatchCalldata,
-                            gas: toHexQuantity(DEFAULT_BATCH_TX_GAS),
-                            gasPrice: probeGasPrice,
+            let r2Resp: Awaited<ReturnType<BackrunRpcTransport["postSingle"]>>;
+            try {
+              r2Resp = await this.opts.rpc.postSingle(
+                {
+                  jsonrpc: "2.0",
+                  id: 1,
+                  method: "eth_simulateV1",
+                  params: [
+                    {
+                      blockStateCalls: [
+                        {
+                          blockOverrides: {
+                            number: toHexQuantity(targetBlock),
+                            time: toHexQuantity(simHeader.timestamp + 12),
+                            ...replayFields,
+                            baseFeePerGas: probeGasPrice,
+                            ...(blockFeeRecipient ? { feeRecipient: blockFeeRecipient } : {}),
                           },
-                        ],
-                      },
-                    ],
-                    validation: false,
-                    traceTransfers: false,
-                  },
-                  { blockHash: head.hash, requireCanonical: true },
-                ],
-              },
-              controller.signal,
-            );
+                          stateOverrides: r2StateOverrides,
+                          calls: [
+                            ...prefixVictimCalls,
+                            {
+                              from: compiler.ownerAddress,
+                              to: compiler.ownerAddress,
+                              value: "0x0",
+                              data: startupBatchCalldata,
+                              gas: toHexQuantity(DEFAULT_BATCH_TX_GAS),
+                              gasPrice: probeGasPrice,
+                            },
+                          ],
+                        },
+                      ],
+                      validation: false,
+                      traceTransfers: false,
+                    },
+                    { blockHash: head.hash, requireCanonical: true },
+                  ],
+                },
+                controller.signal,
+              );
+            } catch (err) {
+              throw new Error(formatStructuredEvalError("r2", err), { cause: err });
+            }
             if (r2Resp.error) {
               return finalizeWithClaim({
                 victimTxHash: tx.hash,
@@ -2445,12 +2354,26 @@ export class VictimOverlayEvaluator {
                 targetBlock,
                 impact,
                 timingsMs: { total: performance.now() - startedAt, round1: round1Ms, round2: performance.now() - r2Start },
-                errorMessage: r2Resp.error.message,
+                errorMessage: formatStructuredEvalError(
+                  "r2",
+                  r2Resp.error.message || `rpc_code_${String(r2Resp.error.code ?? "unknown")}`,
+                ),
               });
             }
             const r2Calls = (r2Resp.result as Array<{ calls?: Array<{ status?: string; returnData?: string }> }>)?.[0]?.calls;
             const issue = checkReplayCalls(r2Calls);
-            if (issue) return { victimTxHash: tx.hash, outcome: issue, targetBlock, impact, timingsMs: { total: performance.now() - startedAt } };
+            if (issue) {
+              return {
+                victimTxHash: tx.hash,
+                outcome: issue,
+                targetBlock,
+                impact,
+                timingsMs: { total: performance.now() - startedAt, round1: round1Ms, round2: performance.now() - r2Start },
+                ...(issue === "rpc_error"
+                  ? { errorMessage: formatStructuredEvalError("r2", "replay_prefix_call_invalid") }
+                  : {}),
+              };
+            }
             const r2BatchCall = r2Calls?.[r2Calls.length - 1];
             if (!r2BatchCall || r2BatchCall.status !== "0x1" || typeof r2BatchCall.returnData !== "string") {
               for (const p of probeItems) recordR2Failure(p.edgeId, "batch_fail");
@@ -2464,6 +2387,9 @@ export class VictimOverlayEvaluator {
                   round2Ms: performance.now() - r2Start,
                   ...(witnessedSlotsByEdgeId.size > 0 ? { witnessedSlotsByEdgeId } : {}),
                   ...(unwitnessedEdgeIds.length > 0 ? { unwitnessedEdgeIds } : {}),
+                  ...(failureKindByEdgeId.size > 0 ? { failureKindByEdgeId } : {}),
+                  ...(touchedAccountsByEdgeId.size > 0 ? { touchedAccountsByEdgeId } : {}),
+                  revertWitnessEligibleEdgeIds,
                 });
                 return finalizeWithClaim({
                   victimTxHash: tx.hash,
@@ -2513,6 +2439,9 @@ export class VictimOverlayEvaluator {
         round2Ms,
         ...(witnessedSlotsByEdgeId.size > 0 ? { witnessedSlotsByEdgeId } : {}),
         ...(unwitnessedEdgeIds.length > 0 ? { unwitnessedEdgeIds } : {}),
+        ...(failureKindByEdgeId.size > 0 ? { failureKindByEdgeId } : {}),
+        ...(touchedAccountsByEdgeId.size > 0 ? { touchedAccountsByEdgeId } : {}),
+        revertWitnessEligibleEdgeIds,
       });
 
       const attemptedOrFailedSet = new Set<string>([...attemptedEdgeIds, ...failedEdgeIds, ...(disabledOverlayEdgeIds ?? [])]);
@@ -2576,6 +2505,7 @@ export class VictimOverlayEvaluator {
         readonly standingBlocked: boolean;
         readonly standingAllowedWinning: boolean;
         readonly abortedOrFailed: boolean;
+        readonly errorMessage?: string;
         readonly round3aMs?: number;
         readonly round3bMs?: number;
       };
@@ -2788,7 +2718,10 @@ export class VictimOverlayEvaluator {
           });
         };
         if (enumRes.candidates.length === 0) {
-          const expiredAfterEnum = isBucketExpired();
+          const expiredAfterEnum =
+            isBucketExpired() ||
+            enumRes.deadlineHit === true ||
+            enumRes.stats?.deadlineHit === true;
           return {
             outcome: expiredAfterEnum ? "deadline_or_aborted" : "no_overlay_cycles",
             enumRes,
@@ -3146,6 +3079,9 @@ export class VictimOverlayEvaluator {
           primaryCycleExecutionFacts = merged;
         };
 
+        let bucketStage: "r3a" | "r3b" = "r3a";
+        let r3aElapsedMs: number | undefined;
+        let r3bStartMs: number | undefined;
         try {
           // Checkpoint (b1): hard abort before R3a prepareEdges.
           if (isBucketExpired()) {
@@ -4319,6 +4255,7 @@ export class VictimOverlayEvaluator {
           r3aCoarseDispatched = true;
           const coarseBatchRes = await runSolverTrials(coarseTrials);
           const round3aMs = performance.now() - r3aStart;
+          r3aElapsedMs = round3aMs;
           const incumbentCycleIdx =
             incumbentRouteKey !== undefined
               ? distinctCycles.findIndex((c) => canonicalCycleRouteKey(c.edgeIds) === incumbentRouteKey)
@@ -4375,6 +4312,8 @@ export class VictimOverlayEvaluator {
           };
 
           const r3bStart = performance.now();
+          r3bStartMs = r3bStart;
+          bucketStage = "r3b";
           const effectiveWalletBalance = await waitForWalletBalance(balanceRead, bucketCfg.solverSignal) ?? 0n;
 
           let finalSimSuccessCount = 0;
@@ -5649,9 +5588,14 @@ export class VictimOverlayEvaluator {
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           const isAbort = isBucketExpired() || /abort|budget/i.test(msg);
+          const structuredError = formatStructuredEvalError(bucketStage, err);
           populateUnfinishedPrimaryCycleFacts(
             r3aCoarseDispatched,
-            r3aCoarseDispatched ? (isAbort ? "r3a_inflight_aborted" : "r3a_inflight_error") : "deadline_expired",
+            r3aCoarseDispatched
+              ? isAbort
+                ? `${bucketStage}_inflight_aborted`
+                : `${bucketStage}_inflight_error`
+              : "deadline_expired",
           );
           return {
             outcome: err instanceof ReplayCallError ? err.outcome : isAbort ? "deadline_or_aborted" : "rpc_error",
@@ -5660,6 +5604,9 @@ export class VictimOverlayEvaluator {
             standingBlocked: false,
             standingAllowedWinning: true,
             abortedOrFailed: true,
+            errorMessage: structuredError,
+            round3aMs: r3aElapsedMs ?? performance.now() - r3aStart,
+            ...(r3bStartMs !== undefined ? { round3bMs: performance.now() - r3bStartMs } : {}),
           };
         }
       };
@@ -6213,6 +6160,11 @@ export class VictimOverlayEvaluator {
       });
 
       if (!winningWave) {
+        const finalErrorMessage =
+          resA.errorMessage ??
+          (resA.outcome === "rpc_error"
+            ? formatStructuredEvalError(resA.round3bMs !== undefined ? "r3b" : "r3a", "rpc_error_unspecified")
+            : undefined);
         return {
           victimTxHash: tx.hash,
           outcome: resA.outcome,
@@ -6227,6 +6179,7 @@ export class VictimOverlayEvaluator {
           round2Funnel,
           recordingFacts,
           ...(bucketBSummary ? { bucketB: bucketBSummary } : {}),
+          ...(finalErrorMessage ? { errorMessage: finalErrorMessage } : {}),
           timingsMs: baseTimings,
         };
       }

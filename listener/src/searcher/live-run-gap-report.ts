@@ -1873,8 +1873,13 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
           acc.firstHeadByHash.set(hash, rec.headBlock);
         }
       }
-    } catch {
-      // Journal unavailable
+    } catch (err) {
+      // Never silently swallow a failure when a confirmed run-local orderflow-journal exists
+      // (e.g. 0700 single-run directory read via sudo reader).
+      if (runInfo.hasLocalOrderflowJournal === true && !input.orderflowJournalDir) {
+        throw err;
+      }
+      // Legacy shared journal unavailable
     }
   }
 

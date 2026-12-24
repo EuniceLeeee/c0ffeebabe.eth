@@ -46,9 +46,11 @@ import type { BackrunOverlayCycleCandidate, BackrunPostVictimEdgeQuote } from ".
 const WETH_LOWER = ADDR.WETH.toLowerCase();
 const ZERO_ADDR = "0x0000000000000000000000000000000000000000";
 const SLOT_ORDER_STEP = 268_435_456; // 2^28, matches Rust SLOT_ORDER_STEP
-const MAX_DYNAMIC_CLOSURE_HUBS = 96;
-const MAX_PRIORITY_CLOSURE_HUBS = MAX_DYNAMIC_CLOSURE_HUBS - 1;
 const AUTO_CORE_HUB_LIMIT = 16;
+const DEFAULT_CLOSURE_THREADS = 4;
+const EMPTY_U32 = new Uint32Array(0);
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set<string>();
+const EMPTY_ACTIVE_MAP: ReadonlyMap<string, never> = new Map<string, never>();
 
 export interface BackrunEdgeRecord {
   readonly edgeId: string;
@@ -130,12 +132,13 @@ export interface OverlayEnumerateOptions {
    */
   readonly skipColdEndpointScan?: boolean;
   /**
-   * Optional override for the P0-6 Frozen Base-Graph Closure fast path:
-   * - `undefined` (default): automatically engages native frozen closure when available,
-   *   `requireOverlayEdge` is true, `maxHops <= 6`, `!allowRepeatedTokens`, `!onlyImprovedSignals`,
-   *   `endpointSignalsPerToken !== 0`, and all active+passive overlay endpoints belong to the
-   *   dynamic closure hub set `H` (registered PropAMM/overlay hubs + funding + Top-16 auto core hubs).
-   * - `true`: explicitly build/expand the frozen closure for overlay endpoints and execute it
+   * Optional override for the P0-6 Frozen Base-Graph Closure / lossless Factored B&B fast path:
+   * - `undefined` (default): unconditionally engages the native lossless Factored B&B engine
+   *   whenever the native binding is available and options lie in the lossless envelope
+   *   (`requireOverlayEdge`, `maxHops <= 6`, `!allowRepeatedTokens`, `!onlyImprovedSignals`,
+   *   `endpointSignalsPerToken !== 0`), across ALL overlay endpoint tokens (zero hub cap, zero
+   *   mapped-hub whitelist gate, and zero silent legacy-DFS fallback on cut-block first frames).
+   * - `true`: explicitly build/expand the lossless closure for overlay endpoints and execute it
    *   (falling back gracefully only if the native closure binding is absent or options exceed
    *   the closure envelope).
    * - `false`: force the legacy Joint-DFS `enumerateWithOverlay` path (e.g. A/B parity testing).
@@ -198,6 +201,9 @@ export interface OverlayEnumerateResult {
   readonly closureWaitMs?: number;
   /** True when `strictDeadline` avoided blocking on a cold closure and fell back to non-blocking DFS. */
   readonly closureFallbackNonBlocking?: boolean;
+  /** True when closure table build or native enumeration hit `deadlineAtMs` (or aborted mid-flight). */
+  readonly deadlineHit?: boolean;
+  readonly stats?: { readonly deadlineHit?: boolean };
   /** Per-overlay-edge disposition through the enumeration gate (raw facts for offline audit). */
   readonly enumTableFacts?: readonly OverlayEnumTableEdgeFact[];
 }
@@ -248,7 +254,8 @@ export interface NativeAsyncOverlayResult {
 }
 
 export interface NativePrewarmEndpointTokenPairs {
-  readonly tokenId: number;
+  readonly tokenId?: number;
+  readonly token?: number;
   readonly buySlots: Uint32Array | readonly number[];
   readonly sellSlots: Uint32Array | readonly number[];
   readonly spreads?: Float64Array | readonly number[];
@@ -256,12 +263,15 @@ export interface NativePrewarmEndpointTokenPairs {
 
 export interface NativePrewarmEndpointSignalsResult {
   readonly tokens?: readonly NativePrewarmEndpointTokenPairs[];
+  readonly pairsByToken?: readonly NativePrewarmEndpointTokenPairs[];
+  readonly liquidityHubs?: Uint32Array | readonly number[];
   readonly tokenIds?: Uint32Array | readonly number[];
   readonly pairOffsets?: Uint32Array | readonly number[];
   readonly buySlots?: Uint32Array | readonly number[];
   readonly sellSlots?: Uint32Array | readonly number[];
   readonly spreads?: Float64Array | readonly number[];
   readonly warmedTokens?: number;
+  readonly elapsedMs?: number;
 }
 
 export interface NativeEndpointPrewarmRequest {
@@ -296,10 +306,14 @@ export interface NativeJointGraphSession {
   enumerateWithFrozenClosure?(input: Record<string, unknown>, onCycle: (indices: number[], num: bigint, den: bigint) => void): unknown;
   enumerateWithFrozenClosureAsync?(input: Record<string, unknown>): Promise<NativeAsyncOverlayResult>;
   prewarmEndpointSignals?(
-    input: Record<string, unknown>,
+    maxTokens?: number,
+    fundingTokens?: Uint32Array,
+    maxPairsPerToken?: number,
   ): NativePrewarmEndpointSignalsResult | number | null | undefined;
   prewarmEndpointSignalsAsync?(
-    input: Record<string, unknown>,
+    maxTokens?: number,
+    fundingTokens?: Uint32Array,
+    maxPairsPerToken?: number,
   ): Promise<NativePrewarmEndpointSignalsResult | number | null | undefined>;
 }
 
@@ -329,6 +343,12 @@ function loadNativeAddon(): NativeAddon {
 const IS_LITTLE_ENDIAN = new Uint8Array(Uint32Array.of(1).buffer)[0] === 1;
 const BIGINT_SCRATCH_U64 = new BigUint64Array(1);
 const BIGINT_SCRATCH_U32 = new Uint32Array(BIGINT_SCRATCH_U64.buffer);
+
+function nativeStatsDeadlineHit(stats: unknown): boolean {
+  if (!stats || typeof stats !== "object") return false;
+  const rec = stats as { readonly deadlineHit?: unknown; readonly deadline_hit?: unknown };
+  return rec.deadlineHit === true || rec.deadline_hit === true;
+}
 
 function pushBigUintWords(out: number[], value: bigint): void {
   let v = value;
@@ -555,13 +575,26 @@ export class BackrunOverlayGraph {
   readonly hopTokensPerStep: number;
   private readonly sessionFactory?: () => NativeJointGraphSession;
   private nativeEndpointPrewarmDelegate?: NativeEndpointPrewarmDelegate;
+  private lastEndpointPrewarmDurationMs = 0;
 
   private session: NativeJointGraphSession | undefined;
   private stagingSession: NativeJointGraphSession | undefined;
   private readonly pendingStagingOps: Array<(session: NativeJointGraphSession) => void> = [];
   private stagingFlushScheduled = false;
   private stagingEpoch = 0;
+  private resetEpoch = 0;
   private slotRecycleRevision = 0;
+  private readonly slotLastMutatedRev = new Map<number, number>();
+  private readonly baseMarkEntryCache = new Map<string, { readonly rate: RawTokenRate; readonly float: number } | null>();
+  private readonly baseUnmarkedIncidentCache = new Map<
+    string,
+    {
+      readonly quotedInFromBaseMarked: readonly string[];
+      readonly quotedOutToBaseMarked: readonly string[];
+      readonly quotedInFromUnmarked: readonly string[];
+      readonly quotedOutToUnmarked: readonly string[];
+    }
+  >();
   private graphEdges: readonly TokenEdge[] | undefined;
   private readonly edgesById = new Map<string, BackrunEdgeRecord>();
   private readonly edgesByResource = new Map<string, string[]>();
@@ -638,14 +671,19 @@ export class BackrunOverlayGraph {
   private prewarmInProgress = false;
   private defaultFundingSet: ReadonlySet<string> = new Set([WETH_LOWER]);
   private defaultFundingTokens: readonly string[] = [WETH_LOWER];
-  private cachedMappedClosureHubs?: {
-    readonly rev: number;
-    readonly regRev: number;
-    readonly fundingRef: readonly string[];
-    readonly hubsRef: readonly string[];
-    readonly addrs: ReadonlySet<string>;
+  private cachedFundingResolution?: {
+    readonly defaultFundingRef: readonly string[];
+    readonly tokenCount: number;
+    readonly requestedSnapshot: readonly string[] | undefined;
+    readonly useDefaultCache: boolean;
+    readonly fundingSet: ReadonlySet<string>;
+    readonly fundingIds: Uint32Array;
   };
-  private cachedSlotSnapshot?: readonly (string | undefined)[];
+
+  private markSlotMutated(slot: number): void {
+    this.slotRecycleRevision++;
+    this.slotLastMutatedRev.set(slot, this.slotRecycleRevision);
+  }
 
   private historicalQuoteCount = 0;
   private appliedPricing?: EffectiveMidSnapshot;
@@ -671,6 +709,11 @@ export class BackrunOverlayGraph {
   /** Optional hook to delegate `prewarmEndpointSignals` to Rust `JointGraphSession`. */
   setNativeEndpointPrewarmDelegate(delegate: NativeEndpointPrewarmDelegate | undefined): void {
     this.nativeEndpointPrewarmDelegate = delegate;
+  }
+
+  /** Wall time in ms of the last endpoint-signal prewarm pass (excluding background closure build). */
+  get lastEndpointPrewarmMs(): number {
+    return this.lastEndpointPrewarmDurationMs;
   }
 
   /** Whether a Rust `prewarmEndpointSignals` method or explicit native delegate is wired. */
@@ -830,16 +873,7 @@ export class BackrunOverlayGraph {
     const addr = rawAddr.toLowerCase();
     if (!/^0x[0-9a-f]{40}$/.test(addr) || addr === WETH_LOWER) return false;
     if (this.priorityClosureHubTokens.has(addr)) {
-      if (this.priorityClosureHubTokens.size >= MAX_PRIORITY_CLOSURE_HUBS) {
-        this.priorityClosureHubTokens.delete(addr);
-        this.priorityClosureHubTokens.add(addr);
-      }
       return false;
-    }
-    while (this.priorityClosureHubTokens.size >= MAX_PRIORITY_CLOSURE_HUBS) {
-      const oldest = this.priorityClosureHubTokens.values().next();
-      if (oldest.done) break;
-      this.priorityClosureHubTokens.delete(oldest.value);
     }
     this.priorityClosureHubTokens.add(addr);
     return true;
@@ -918,19 +952,18 @@ export class BackrunOverlayGraph {
     return added;
   }
 
-  /** Current dynamic closure hub token set `H` (priority live overlay endpoints + Top-16 auto core hubs + registered PropAMM endpoints + core funding, capped at 96). */
+  /** Current dynamic closure hub token set `H` (priority live overlay endpoints + Top-16 auto core hubs + registered PropAMM endpoints + core funding; uncapped). */
   getClosureHubTokens(): readonly string[] {
     const ordered: string[] = [];
     const seen = new Set<string>();
     const add = (raw: string): void => {
       const addr = raw.toLowerCase();
-      if (seen.has(addr) || ordered.length >= MAX_DYNAMIC_CLOSURE_HUBS) return;
+      if (seen.has(addr)) return;
       seen.add(addr);
       ordered.push(addr);
     };
     if (this.defaultFundingSet.has(WETH_LOWER)) add(WETH_LOWER);
-    // Prioritize active live State-Stream overlay endpoints FIRST, then Top-16 2-Pool-Core hubs & bounded PropAMM seeds
-    // so neither 400+ static zero-log call-targets nor long-tail mempool victims can starve active overlay or core hubs.
+    // Prioritize active live State-Stream overlay endpoints FIRST, then Top-16 2-Pool-Core hubs & PropAMM seeds.
     for (const t of this.priorityClosureHubTokens) add(t);
     for (const t of this.autoCoreHubTokens) add(t);
     for (const t of this.registeredClosureHubTokens) add(t);
@@ -962,12 +995,19 @@ export class BackrunOverlayGraph {
     const addAddr = (addr: string): void => {
       const tid = this.tokenIdByAddr.get(addr.toLowerCase());
       if (tid === undefined) return;
-      if (!ids.has(tid) && ids.size >= MAX_DYNAMIC_CLOSURE_HUBS) return;
       ids.add(tid);
     };
     if (this.defaultFundingSet.has(WETH_LOWER)) addAddr(WETH_LOWER);
     if (extraTokens) {
       for (const t of extraTokens) addAddr(t);
+      // Preserve any previously built intra-block extra hubs on the same base revision so
+      // long-tail mempool/MEV-Blocker tokens do not repeatedly thrash rebuilds.
+      if (
+        this.closureBuiltSession === this.session &&
+        this.closureBuiltRevision === this.closureBaseRevision
+      ) {
+        for (const tid of this.closureBuiltHubTokenIds) ids.add(tid);
+      }
     }
     for (const t of this.priorityClosureHubTokens) addAddr(t);
     for (const t of this.autoCoreHubTokens) addAddr(t);
@@ -986,32 +1026,6 @@ export class BackrunOverlayGraph {
       addAddr(t);
     }
     return [...ids].sort((a, b) => a - b);
-  }
-
-  private getMappedClosureHubAddrs(): ReadonlySet<string> {
-    const cached = this.cachedMappedClosureHubs;
-    if (
-      cached &&
-      cached.rev === this.closureBaseRevision &&
-      cached.regRev === this.closureHubRegistryRevision &&
-      cached.fundingRef === this.defaultFundingTokens &&
-      cached.hubsRef === this.liquidityHubs
-    ) {
-      return cached.addrs;
-    }
-    const mapped = new Set<string>();
-    for (const tid of this.collectClosureHubTokenIds()) {
-      const addr = this.tokenNames[tid];
-      if (addr) mapped.add(addr);
-    }
-    this.cachedMappedClosureHubs = {
-      rev: this.closureBaseRevision,
-      regRev: this.closureHubRegistryRevision,
-      fundingRef: this.defaultFundingTokens,
-      hubsRef: this.liquidityHubs,
-      addrs: mapped,
-    };
-    return mapped;
   }
 
   private isNativeRoutableEdge(edgeId: string): boolean {
@@ -1113,8 +1127,8 @@ export class BackrunOverlayGraph {
       return this.closureBuildInFlight;
     }
     // If another build is already in flight on the same (session, rev) with a narrower hub set or
-    // hop depth, merge its hubs/hops into the new build (up to MAX_DYNAMIC_CLOSURE_HUBS) so the
-    // replacement build strictly supersedes it for all concurrent waiters.
+    // hop depth, merge ALL of its hubs/hops into the new build (uncapped) so the replacement build
+    // strictly supersedes it for all concurrent waiters.
     if (
       inFlightMeta &&
       inFlightMeta.promise === this.closureBuildInFlight &&
@@ -1124,15 +1138,12 @@ export class BackrunOverlayGraph {
       if (inFlightMeta.maxBaseHops > maxBaseHops) {
         maxBaseHops = inFlightMeta.maxBaseHops;
       }
-      if (hubIds.length < MAX_DYNAMIC_CLOSURE_HUBS) {
-        const merged = new Set<number>(hubIds);
-        for (const id of inFlightMeta.hubIds) {
-          if (merged.size >= MAX_DYNAMIC_CLOSURE_HUBS) break;
-          merged.add(id);
-        }
-        if (merged.size !== hubIds.length) {
-          hubIds = [...merged].sort((a, b) => a - b);
-        }
+      const merged = new Set<number>(hubIds);
+      for (const id of inFlightMeta.hubIds) {
+        merged.add(id);
+      }
+      if (merged.size !== hubIds.length) {
+        hubIds = [...merged].sort((a, b) => a - b);
       }
     }
     const effectiveAllowProtocolRepeats =
@@ -1344,7 +1355,6 @@ export class BackrunOverlayGraph {
       next.set(q.edgeId, q);
     }
     const retired: number[] = [];
-    this.cachedSlotSnapshot = undefined;
     for (const [id, old] of this.publicQuotes) {
       const replacement = next.get(id);
       if (replacement && replacement.edge.tokenIn === old.edge.tokenIn &&
@@ -1356,6 +1366,7 @@ export class BackrunOverlayGraph {
         retired.push(slot);
         this.slotByEdgeId.delete(id);
         this.edgeIdBySlot[slot] = undefined;
+        this.markSlotMutated(slot);
         this.freeSlots.push(slot);
       }
     }
@@ -1410,6 +1421,7 @@ export class BackrunOverlayGraph {
             retired.push(slot);
             this.slotByEdgeId.delete(eid);
             this.edgeIdBySlot[slot] = undefined;
+            this.markSlotMutated(slot);
             this.freeSlots.push(slot);
           }
         }
@@ -1460,7 +1472,6 @@ export class BackrunOverlayGraph {
 
     let recycledAnySlot = false;
     for (let i = 0; i < m; i++) {
-      this.cachedSlotSnapshot = undefined;
       const edgeId = edgeIds[i]!;
       const edge = this.edgesById.get(edgeId)!;
       const q = this.quotesById.get(edgeId)!;
@@ -1478,6 +1489,7 @@ export class BackrunOverlayGraph {
           this.slotOrder.push((this.slotOrder.length + 1) * SLOT_ORDER_STEP);
         } else {
           this.edgeIdBySlot[slot] = edgeId;
+          this.markSlotMutated(slot);
         }
       }
       indices[i] = slot;
@@ -1513,7 +1525,9 @@ export class BackrunOverlayGraph {
     extraResourceOffsets[m] = extraResourcePoolsList.length;
     offsets[m * 4] = words.length;
     const removed = retired.filter((slot) => this.edgeIdBySlot[slot] === undefined);
-    if (removed.length > 0 || recycledAnySlot) {
+    if (removed.length > 0) {
+      for (let i = 0; i < removed.length; i++) this.markSlotMutated(removed[i]!);
+    } else if (recycledAnySlot) {
       this.slotRecycleRevision++;
     }
     const deltaPayload: Record<string, unknown> = {
@@ -1561,6 +1575,7 @@ export class BackrunOverlayGraph {
   ): Set<string> {
     const includeExecutionResources = options?.includeExecutionResources ?? true;
     const out = new Set<string>();
+    const visitedResources = new Set<string>();
     for (const rawId of edgeIds) {
       const rec = this.edgesById.get(rawId);
       if (!rec) {
@@ -1568,15 +1583,29 @@ export class BackrunOverlayGraph {
         continue;
       }
       out.add(rec.edgeId);
-      for (const sibling of this.edgesByResource.get(rec.instanceKey) ?? []) {
-        out.add(sibling);
+      const instKey = rec.instanceKey;
+      if (!visitedResources.has(instKey)) {
+        visitedResources.add(instKey);
+        const siblings = this.edgesByResource.get(instKey);
+        if (siblings) {
+          for (let j = 0; j < siblings.length; j++) {
+            out.add(siblings[j]!);
+          }
+        }
       }
-      for (const resKey of rec.resources) {
+      const res = rec.resources;
+      for (let i = 0; i < res.length; i++) {
+        const resKey = res[i]!;
+        if (resKey === instKey || visitedResources.has(resKey)) continue;
         if (!includeExecutionResources && resKey.startsWith("execution-resource:")) {
           continue;
         }
-        for (const sibling of this.edgesByResource.get(resKey) ?? []) {
-          out.add(sibling);
+        visitedResources.add(resKey);
+        const siblings = this.edgesByResource.get(resKey);
+        if (siblings) {
+          for (let j = 0; j < siblings.length; j++) {
+            out.add(siblings[j]!);
+          }
         }
       }
     }
@@ -1602,6 +1631,7 @@ export class BackrunOverlayGraph {
     }
     this.defaultFundingTokens = [...uniq];
     this.defaultFundingSet = uniq;
+    this.cachedFundingResolution = undefined;
     this.topBuyOffersCache.clear();
     this.topSellOffersCache.clear();
     this.endpointPairsCache.clear();
@@ -1686,9 +1716,14 @@ export class BackrunOverlayGraph {
 
   private resetState(): void {
     this.stagingEpoch++;
+    this.resetEpoch++;
     this.pendingStagingOps.length = 0;
     this.stagingFlushScheduled = false;
     this.slotRecycleRevision++;
+    this.slotLastMutatedRev.clear();
+    this.baseMarkEntryCache.clear();
+    this.baseUnmarkedIncidentCache.clear();
+    this.cachedFundingResolution = undefined;
     this.publicQuotes.clear();
     this.liquidityHubs = [];
     this.sortedTokensByDegree = [];
@@ -1707,7 +1742,6 @@ export class BackrunOverlayGraph {
     this.poolAddressByPoolId.clear();
     this.slotByEdgeId.clear();
     this.edgeIdBySlot.length = 0;
-    this.cachedSlotSnapshot = undefined;
     this.slotOrder.length = 0;
     this.freeSlots.length = 0;
     this.coreRoutableEdgeIds.clear();
@@ -1875,7 +1909,21 @@ export class BackrunOverlayGraph {
   } {
     const targetAddr = (edge.tokenEdge.target ?? (edge.tokenEdge as { readonly pool?: string }).pool ?? "").toLowerCase();
     const validTarget = /^0x[0-9a-f]{40}$/.test(targetAddr) ? targetAddr : undefined;
-    const primaryKey = edge.conflictResources[0] ?? edge.conflictKey;
+    // Prefer the edge's own stateResourceKey (or LP-split variant / conflictKey) as primaryPoolId
+    // so multi-resource edges sharing a lexicographically smaller base pool (e.g. Curve metapools
+    // sharing a Curve base pool) keep distinct primary pool IDs for closure pair-edge selection
+    // while retaining the exact same conflict set `{primaryPoolId} U extraPoolIds`.
+    const ownKey = edge.tokenEdge.stateResourceKey;
+    const primaryKey =
+      ownKey && edge.conflictResources.includes(ownKey)
+        ? ownKey
+        : ownKey && edge.conflictResources.includes(`${ownKey}#lp-mint`)
+          ? `${ownKey}#lp-mint`
+          : ownKey && edge.conflictResources.includes(`${ownKey}#lp-burn`)
+            ? `${ownKey}#lp-burn`
+            : edge.conflictResources.includes(edge.conflictKey)
+              ? edge.conflictKey
+              : (edge.conflictResources[0] ?? edge.conflictKey);
     const primaryPoolId = this.getOrAddPoolId(primaryKey);
     if (validTarget && !this.poolAddressByPoolId.has(primaryPoolId)) {
       this.poolAddressByPoolId.set(primaryPoolId, validTarget);
@@ -1884,19 +1932,65 @@ export class BackrunOverlayGraph {
       return { primaryPoolId, extraPoolIds: [] };
     }
     const extraPoolIds: number[] = [];
-    for (let k = 1; k < edge.conflictResources.length; k++) {
+    for (let k = 0; k < edge.conflictResources.length; k++) {
       const rawKey = edge.conflictResources[k]!;
       const pid = this.getOrAddPoolId(rawKey);
+      if (pid === primaryPoolId) continue;
       if (!this.poolAddressByPoolId.has(pid)) {
         const match = rawKey.toLowerCase().match(/0x[0-9a-f]{40}/);
         const mapped = match ? match[0] : validTarget;
         if (mapped) this.poolAddressByPoolId.set(pid, mapped);
       }
-      if (pid !== primaryPoolId && !extraPoolIds.includes(pid)) {
+      if (!extraPoolIds.includes(pid)) {
         extraPoolIds.push(pid);
       }
     }
     return { primaryPoolId, extraPoolIds };
+  }
+
+  private getBaseMarkEntry(
+    tok: string,
+  ): { readonly rate: RawTokenRate; readonly float: number } | null {
+    const cached = this.baseMarkEntryCache.get(tok);
+    if (cached !== undefined) return cached;
+    const rate = this.refIndex?.marks.get(tok);
+    if (!rate) {
+      this.baseMarkEntryCache.set(tok, null);
+      return null;
+    }
+    const entry = { rate, float: fastPositiveRatioFloat(rate.num, rate.den) };
+    this.baseMarkEntryCache.set(tok, entry);
+    return entry;
+  }
+
+  private computeValuationWithBaseCache(
+    edge: BackrunEdgeRecord,
+    amountIn: bigint,
+    amountOut: bigint,
+    extraMarks?: ReadonlyMap<string, RawTokenRate>,
+  ): {
+    hasValue: boolean; valNum: bigint; valDen: bigint; valFloat: number; quoteFloat: number;
+    mIn?: RawTokenRate; mOut?: RawTokenRate; mInFloat?: number; mOutFloat?: number;
+  } {
+    const quoteFloat = fastPositiveRatioFloat(amountOut, amountIn);
+    const inEntry = this.getBaseMarkEntry(edge.tokenIn);
+    const outEntry = this.getBaseMarkEntry(edge.tokenOut);
+    const mIn = inEntry ? inEntry.rate : extraMarks?.get(edge.tokenIn);
+    const mOut = outEntry ? outEntry.rate : extraMarks?.get(edge.tokenOut);
+    const mInFloat = inEntry ? inEntry.float : mIn ? fastPositiveRatioFloat(mIn.num, mIn.den) : undefined;
+    const mOutFloat = outEntry ? outEntry.float : mOut ? fastPositiveRatioFloat(mOut.num, mOut.den) : undefined;
+    if (mIn && mOut) {
+      let valNum = amountOut;
+      if (mOut.num !== 1n) valNum *= mOut.num;
+      if (mIn.den !== 1n) valNum *= mIn.den;
+      let valDen = amountIn;
+      if (mOut.den !== 1n) valDen *= mOut.den;
+      if (mIn.num !== 1n) valDen *= mIn.num;
+      const vfRaw = (quoteFloat * mOutFloat!) / mInFloat!;
+      const valFloat = vfRaw > 0 && Number.isFinite(vfRaw) ? vfRaw : fastPositiveRatioFloat(valNum, valDen);
+      return { hasValue: true, valNum, valDen, valFloat, quoteFloat, mIn, mOut, mInFloat, mOutFloat };
+    }
+    return { hasValue: false, valNum: 0n, valDen: 0n, valFloat: 1.0, quoteFloat, mIn, mOut, mInFloat, mOutFloat };
   }
 
   private computeValuation(
@@ -1911,12 +2005,15 @@ export class BackrunOverlayGraph {
     mIn?: RawTokenRate; mOut?: RawTokenRate; mInFloat?: number; mOutFloat?: number;
   } {
     const quoteFloat = cachedQuoteFloat ?? fastPositiveRatioFloat(amountOut, amountIn);
-    const mIn = this.refIndex?.marks.get(edge.tokenIn) ?? extraMarks?.get(edge.tokenIn);
-    const mOut = this.refIndex?.marks.get(edge.tokenOut) ?? extraMarks?.get(edge.tokenOut);
+    const baseMarks = this.refIndex?.marks;
+    const baseIn = baseMarks?.get(edge.tokenIn);
+    const baseOut = baseMarks?.get(edge.tokenOut);
+    const mIn = baseIn ?? extraMarks?.get(edge.tokenIn);
+    const mOut = baseOut ?? extraMarks?.get(edge.tokenOut);
     let mInFloat: number | undefined;
     let mOutFloat: number | undefined;
     if (mIn) {
-      if (markFloatCache && !extraMarks?.has(edge.tokenIn)) {
+      if (markFloatCache && baseIn !== undefined) {
         mInFloat = markFloatCache.get(edge.tokenIn);
         if (mInFloat === undefined) {
           mInFloat = fastPositiveRatioFloat(mIn.num, mIn.den);
@@ -1927,7 +2024,7 @@ export class BackrunOverlayGraph {
       }
     }
     if (mOut) {
-      if (markFloatCache && !extraMarks?.has(edge.tokenOut)) {
+      if (markFloatCache && baseOut !== undefined) {
         mOutFloat = markFloatCache.get(edge.tokenOut);
         if (mOutFloat === undefined) {
           mOutFloat = fastPositiveRatioFloat(mOut.num, mOut.den);
@@ -2247,12 +2344,28 @@ export class BackrunOverlayGraph {
       return true;
     };
 
-    if (Array.isArray(raw.tokens)) {
+    const tokenList = Array.isArray(raw.pairsByToken)
+      ? raw.pairsByToken
+      : Array.isArray(raw.tokens)
+        ? raw.tokens
+        : undefined;
+    if (tokenList !== undefined) {
       let hydratedTokens = 0;
-      for (let i = 0; i < raw.tokens.length; i++) {
-        const entry = raw.tokens[i]!;
-        if (hydrateToken(entry.tokenId, entry.buySlots, entry.sellSlots, entry.spreads)) {
+      for (let i = 0; i < tokenList.length; i++) {
+        const entry = tokenList[i]!;
+        const tid = entry.token ?? entry.tokenId;
+        if (tid !== undefined && hydrateToken(tid, entry.buySlots, entry.sellSlots, entry.spreads)) {
           hydratedTokens++;
+        }
+      }
+      if (Array.isArray(raw.liquidityHubs) && raw.liquidityHubs.length > 0) {
+        const mappedHubs: string[] = [];
+        for (let i = 0; i < raw.liquidityHubs.length; i++) {
+          const addr = this.tokenNames[raw.liquidityHubs[i]!];
+          if (addr) mappedHubs.push(addr);
+        }
+        if (mappedHubs.length > 0) {
+          this.liquidityHubs = mappedHubs;
         }
       }
       return { handled: true, hydratedTokens };
@@ -2312,6 +2425,8 @@ export class BackrunOverlayGraph {
       }
       if (this.sourceGeneration !== generation || this.sourceBlock !== block) return warmed;
 
+      const endpointWarmStart = performance.now();
+      this.lastEndpointPrewarmDurationMs = 0;
       const activeSession = this.session;
       const uncachedHubs = hubs.filter((t) => !this.endpointPairsCache.has(t));
       if (
@@ -2352,17 +2467,17 @@ export class BackrunOverlayGraph {
                 sourceBlock: block,
               });
             } else if (typeof activeSession.prewarmEndpointSignalsAsync === "function") {
-              nativeRes = await activeSession.prewarmEndpointSignalsAsync({
-                hubTokenIds,
+              nativeRes = await activeSession.prewarmEndpointSignalsAsync(
+                hubLimit,
                 fundingTokenIds,
-                maxPairsPerToken: ENDPOINT_PAIRS_CACHE_LIMIT,
-              });
+                ENDPOINT_PAIRS_CACHE_LIMIT,
+              );
             } else if (typeof activeSession.prewarmEndpointSignals === "function") {
-              nativeRes = activeSession.prewarmEndpointSignals({
-                hubTokenIds,
+              nativeRes = activeSession.prewarmEndpointSignals(
+                hubLimit,
                 fundingTokenIds,
-                maxPairsPerToken: ENDPOINT_PAIRS_CACHE_LIMIT,
-              });
+                ENDPOINT_PAIRS_CACHE_LIMIT,
+              );
             }
             if (
               this.sourceGeneration !== generation ||
@@ -2374,17 +2489,16 @@ export class BackrunOverlayGraph {
             }
             const hydrated = this.hydrateEndpointPairsFromNative(nativeRes);
             if (hydrated.handled) {
+              this.lastEndpointPrewarmDurationMs =
+                typeof nativeRes === "object" &&
+                nativeRes !== null &&
+                typeof nativeRes.elapsedMs === "number" &&
+                Number.isFinite(nativeRes.elapsedMs) &&
+                nativeRes.elapsedMs >= 0
+                  ? nativeRes.elapsedMs
+                  : performance.now() - endpointWarmStart;
               warmed += hydrated.hydratedTokens;
-              if (
-                typeof nativeRes === "number" ||
-                (nativeRes !== null &&
-                  typeof nativeRes === "object" &&
-                  nativeRes.tokens === undefined &&
-                  nativeRes.tokenIds === undefined &&
-                  nativeRes.warmedTokens !== undefined)
-              ) {
-                return warmed;
-              }
+              return warmed;
             }
           } catch {
             // Fall through cleanly to chunked JS endpoint prewarm on native hook error.
@@ -2401,6 +2515,7 @@ export class BackrunOverlayGraph {
           }
         }
       }
+      this.lastEndpointPrewarmDurationMs = performance.now() - endpointWarmStart;
       return warmed;
     } finally {
       this.prewarmInProgress = false;
@@ -2546,7 +2661,6 @@ export class BackrunOverlayGraph {
 
     let recycledAnySlot = false;
     for (let i = 0; i < m; i++) {
-      this.cachedSlotSnapshot = undefined;
       const edgeId = toAllocate[i]!;
       const edge = this.edgesById.get(edgeId)!;
       // When `retired.length === 0` (pure `ensureStandbySlots`), always append at the tail so
@@ -2564,6 +2678,7 @@ export class BackrunOverlayGraph {
         this.slotOrder.push((this.slotOrder.length + 1) * SLOT_ORDER_STEP);
       } else {
         this.edgeIdBySlot[slot] = edgeId;
+        this.markSlotMutated(slot);
       }
       indices[i] = slot;
       fromArr[i] = this.getOrAddTokenId(edge.tokenIn);
@@ -2594,7 +2709,9 @@ export class BackrunOverlayGraph {
     extraResourceOffsets[m] = extraResourcePoolsList.length;
     offsets[m * 4] = words.length;
     const removed = retired.filter(slot => this.edgeIdBySlot[slot] === undefined);
-    if (removed.length > 0 || recycledAnySlot) {
+    if (removed.length > 0) {
+      for (let i = 0; i < removed.length; i++) this.markSlotMutated(removed[i]!);
+    } else if (recycledAnySlot) {
       this.slotRecycleRevision++;
     }
     const standbyPayload: Record<string, unknown> = {
@@ -2646,7 +2763,6 @@ export class BackrunOverlayGraph {
       }
     }
     const n = activeIds.length;
-    this.cachedSlotSnapshot = undefined;
     const fromArr = new Uint32Array(n);
     const toArr = new Uint32Array(n);
     const poolArr = new Uint32Array(n);
@@ -2772,7 +2888,7 @@ export class BackrunOverlayGraph {
                 removedSlots.push(slot);
                 this.slotByEdgeId.delete(edgeId);
                 this.edgeIdBySlot[slot] = undefined;
-                this.cachedSlotSnapshot = undefined;
+                this.markSlotMutated(slot);
                 this.freeSlots.push(slot);
               }
             }
@@ -2797,6 +2913,8 @@ export class BackrunOverlayGraph {
     }
     if (rateChanges.size === 0) return { applied: 0, removed: 0 };
     this.valuationPathCache.clear();
+    this.baseMarkEntryCache.clear();
+    this.baseUnmarkedIncidentCache.clear();
 
     const refUpdate = this.refIndex!.update(rateChanges, "dependencies");
     const changedTokens = refUpdate.changedTokens;
@@ -2848,7 +2966,6 @@ export class BackrunOverlayGraph {
     for (const eid of valueOnlyEdgeIds) allDeltaIds[writeIdx++] = eid;
     for (const eid of demotedStandbyEdgeIds) allDeltaIds[writeIdx++] = eid;
     this.endpointPairsCache.clear();
-    this.cachedSlotSnapshot = undefined;
     this.invalidateClosureCache();
 
     const prevTokenCount = this.tokenNames.length;
@@ -2888,6 +3005,7 @@ export class BackrunOverlayGraph {
           this.slotOrder.push((this.slotOrder.length + 1) * SLOT_ORDER_STEP);
         } else {
           this.edgeIdBySlot[slot] = edgeId;
+          this.markSlotMutated(slot);
         }
       }
       indices[i] = slot;
@@ -3103,24 +3221,6 @@ export class BackrunOverlayGraph {
     return this.closureCoversOverlayTokens(overlayHubTokens, allowProtocolRepeats, neededBaseHops);
   }
 
-  private triggerBackgroundClosureBuild(
-    overlayHubTokens: readonly string[],
-    allowProtocolRepeats: boolean,
-    maxHops: number,
-  ): void {
-    const startSession = this.session;
-    if (!startSession) return;
-    if (typeof startSession.buildFrozenClosureAsync === "function") {
-      void this.ensureClosureReadyAsync(overlayHubTokens, allowProtocolRepeats, maxHops).catch(() => {});
-    } else if (typeof startSession.buildFrozenClosure === "function") {
-      const startRev = this.closureBaseRevision;
-      setImmediate(() => {
-        if (this.session !== startSession || this.closureBaseRevision !== startRev) return;
-        this.ensureClosureReadySync(overlayHubTokens, allowProtocolRepeats, maxHops);
-      });
-    }
-  }
-
   private ensureClosureReadySync(
     overlayHubTokens: readonly string[],
     allowProtocolRepeats: boolean,
@@ -3167,29 +3267,43 @@ export class BackrunOverlayGraph {
     const prepared = this.prepareOverlayEnumerate(updates, options, false);
     if ("early" in prepared) return this.emitEnumerateResult(prepared.early);
     const startSession = this.session;
-    const collected = this.createOverlayCycleCollector(prepared, this.edgeIdBySlot, startSession);
+    const collected = this.createOverlayCycleCollector(
+      prepared,
+      startSession,
+      this.resetEpoch,
+      this.slotRecycleRevision,
+      this.edgeIdBySlot.length,
+    );
     if (prepared.mode === "closure" && typeof this.session!.enumerateWithFrozenClosure === "function") {
       const maxHops = Number(prepared.rustInput.maxHops ?? 4);
       let closureWaitMs = 0;
-      if (!this.hasReadyClosure(prepared.overlayHubTokens, prepared.allowProtocolRepeats, maxHops)) {
+      if (!this.hasReadyClosureLower(prepared.overlayHubTokens, prepared.allowProtocolRepeats, maxHops)) {
         const tWait = performance.now();
         this.ensureClosureReadySync(prepared.overlayHubTokens, prepared.allowProtocolRepeats, maxHops);
         closureWaitMs = performance.now() - tWait;
       }
       if (options.strictDeadline && Date.now() >= Number(prepared.rustInput.deadlineAtMs ?? Number.POSITIVE_INFINITY)) {
-        return this.emitEnumerateResult(collected.finalize(0, true, closureWaitMs, false));
+        return this.emitEnumerateResult(collected.finalize(0, true, closureWaitMs, false, true));
       }
       const tRust = performance.now();
-      this.session!.enumerateWithFrozenClosure(prepared.rustInput, collected.onCycle);
-      return this.emitEnumerateResult(collected.finalize(performance.now() - tRust, true, closureWaitMs, false));
+      const rustStats = this.session!.enumerateWithFrozenClosure(prepared.rustInput, collected.onCycle);
+      return this.emitEnumerateResult(
+        collected.finalize(performance.now() - tRust, true, closureWaitMs, false, nativeStatsDeadlineHit(rustStats)),
+      );
     }
     if (options.strictDeadline && Date.now() >= Number(prepared.rustInput.deadlineAtMs ?? Number.POSITIVE_INFINITY)) {
-      return this.emitEnumerateResult(collected.finalize(0, false, 0, prepared.closureFallbackNonBlocking));
+      return this.emitEnumerateResult(collected.finalize(0, false, 0, prepared.closureFallbackNonBlocking, true));
     }
     const tRust = performance.now();
-    this.session!.enumerateWithOverlay(prepared.rustInput, collected.onCycle);
+    const rustStats = this.session!.enumerateWithOverlay(prepared.rustInput, collected.onCycle);
     return this.emitEnumerateResult(
-      collected.finalize(performance.now() - tRust, false, 0, prepared.closureFallbackNonBlocking),
+      collected.finalize(
+        performance.now() - tRust,
+        false,
+        0,
+        prepared.closureFallbackNonBlocking,
+        nativeStatsDeadlineHit(rustStats),
+      ),
     );
   }
 
@@ -3199,11 +3313,21 @@ export class BackrunOverlayGraph {
    * gracefully to Rust joint-DFS (`enumerateWithOverlayAsync` / `enumerateWithOverlay`) on a
    * libuv worker thread with 0ms Node.js main-thread blocking.
    */
-  private getSlotSnapshot(): readonly (string | undefined)[] {
-    if (this.cachedSlotSnapshot === undefined) {
-      this.cachedSlotSnapshot = [...this.edgeIdBySlot];
+  private hasReadyClosureLower(
+    overlayHubTokensLower: readonly string[],
+    allowProtocolRepeats: boolean,
+    maxHops: number,
+  ): boolean {
+    if (!this.session || this.closureBuiltSession !== this.session) return false;
+    if (this.closureBuiltRevision !== this.closureBaseRevision) return false;
+    if (allowProtocolRepeats && !this.closureBuiltAllowProtocolRepeats) return false;
+    const neededBaseHops = Math.max(1, Math.min(5, Math.trunc(maxHops) - 1));
+    if (this.closureBuiltMaxBaseHops < neededBaseHops) return false;
+    for (let i = 0; i < overlayHubTokensLower.length; i++) {
+      const tid = this.tokenIdByAddr.get(overlayHubTokensLower[i]!);
+      if (tid !== undefined && !this.closureBuiltHubTokenIds.has(tid)) return false;
     }
-    return this.cachedSlotSnapshot;
+    return true;
   }
 
   async enumerateWithPostVictimOverlayAsync(
@@ -3214,9 +3338,16 @@ export class BackrunOverlayGraph {
     if ("early" in prepared) return this.emitEnumerateResult(prepared.early);
     const startSession = this.session;
     const startRev = this.closureBaseRevision;
+    const startResetEpoch = this.resetEpoch;
     const startSlotRecycleRev = this.slotRecycleRevision;
-    const slotSnapshot = this.getSlotSnapshot();
-    const collected = this.createOverlayCycleCollector(prepared, slotSnapshot, startSession);
+    const startSlotLen = this.edgeIdBySlot.length;
+    const collected = this.createOverlayCycleCollector(
+      prepared,
+      startSession,
+      startResetEpoch,
+      startSlotRecycleRev,
+      startSlotLen,
+    );
     if (
       prepared.mode === "closure" &&
       (typeof startSession!.enumerateWithFrozenClosureAsync === "function" ||
@@ -3224,52 +3355,44 @@ export class BackrunOverlayGraph {
     ) {
       const maxHops = Number(prepared.rustInput.maxHops ?? 4);
       let closureWaitMs = 0;
-      if (!this.hasReadyClosure(prepared.overlayHubTokens, prepared.allowProtocolRepeats, maxHops)) {
-        if (options.strictDeadline) {
-          // Defensive non-blocking guard (normally handled before closure payload packing in
-          // `prepareOverlayEnumerate` so Joint-DFS receives real seeded signals).
-          this.triggerBackgroundClosureBuild(prepared.overlayHubTokens, prepared.allowProtocolRepeats, maxHops);
-          const deadlineMs = Number(prepared.rustInput.deadlineAtMs ?? Number.POSITIVE_INFINITY);
-          if (Date.now() >= deadlineMs) {
-            return this.emitEnumerateResult(collected.finalize(0, false, 0, true));
-          }
-          const fallbackPrepared = this.prepareOverlayEnumerate(
-            updates,
-            { ...options, useFrozenClosure: false, deadlineAtMs: deadlineMs },
-            true,
-          );
-          if ("early" in fallbackPrepared) {
-            return this.emitEnumerateResult({
-              ...fallbackPrepared.early,
-              closureWaitMs: 0,
-              closureFallbackNonBlocking: true,
-            });
-          }
-          if (Date.now() >= Number(fallbackPrepared.rustInput.deadlineAtMs ?? Number.POSITIVE_INFINITY)) {
-            return this.emitEnumerateResult(collected.finalize(0, false, 0, true));
-          }
-          const fbCollected = this.createOverlayCycleCollector(fallbackPrepared, this.getSlotSnapshot(), this.session);
-          const tFbRust = performance.now();
-          if (typeof startSession!.enumerateWithOverlayAsync === "function") {
-            const asyncRes = await startSession!.enumerateWithOverlayAsync(fallbackPrepared.rustInput);
-            if (this.session !== startSession) {
-              return this.emitEnumerateResult(fbCollected.finalize(performance.now() - tFbRust, false, 0, true));
-            }
-            for (const cycle of asyncRes.cycles) {
-              fbCollected.onCycle(cycle.indices, cycle.num, cycle.den);
-            }
-          } else {
-            startSession!.enumerateWithOverlay(fallbackPrepared.rustInput, fbCollected.onCycle);
-          }
-          return this.emitEnumerateResult(fbCollected.finalize(performance.now() - tFbRust, false, 0, true));
+      if (!this.hasReadyClosureLower(prepared.overlayHubTokens, prepared.allowProtocolRepeats, maxHops)) {
+        const deadlineMs = Number(prepared.rustInput.deadlineAtMs ?? Number.POSITIVE_INFINITY);
+        if (options.strictDeadline && Date.now() >= deadlineMs) {
+          return this.emitEnumerateResult(collected.finalize(0, true, 0, false, true));
         }
+        // Always stay on the lossless Factored B&B engine (zero legacy DFS fallback, even on
+        // cut-block first frame under `strictDeadline: true`): join/start the single deduplicated
+        // lossless build promise bounded strictly by `deadlineMs`.
         const tWait = performance.now();
-        await this.ensureClosureReadyAsync(
+        const buildPromise = this.ensureClosureReadyAsync(
           prepared.overlayHubTokens,
           prepared.allowProtocolRepeats,
           maxHops,
         );
-        closureWaitMs = performance.now() - tWait;
+        if (options.strictDeadline && Number.isFinite(deadlineMs)) {
+          const remainingMs = deadlineMs - Date.now();
+          if (remainingMs <= 0) {
+            void buildPromise.catch(() => {});
+            return this.emitEnumerateResult(collected.finalize(0, true, 0, false, true));
+          }
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const timedOut = await Promise.race([
+            buildPromise.then(() => false),
+            new Promise<boolean>((resolve) => {
+              timer = setTimeout(() => resolve(true), remainingMs);
+              timer.unref?.();
+            }),
+          ]);
+          if (timer !== undefined) clearTimeout(timer);
+          closureWaitMs = performance.now() - tWait;
+          if (timedOut) {
+            void buildPromise.catch(() => {});
+            return this.emitEnumerateResult(collected.finalize(0, true, closureWaitMs, false, true));
+          }
+        } else {
+          await buildPromise;
+          closureWaitMs = performance.now() - tWait;
+        }
       }
       if (
         this.session !== startSession ||
@@ -3277,123 +3400,255 @@ export class BackrunOverlayGraph {
         this.slotRecycleRevision !== startSlotRecycleRev
       ) {
         // Base graph slots/session mutated while building closure; fail closed rather than feeding
-        // stale `prepared.rustInput` slot indices into mutated Rust state.
-        return this.emitEnumerateResult(collected.finalize(0, true, closureWaitMs, false));
+        // stale `prepared.rustInput` slot indices into mutated Rust state (never convergence-cache).
+        return this.emitEnumerateResult(collected.finalize(0, true, closureWaitMs, false, true));
       }
       if (options.strictDeadline && Date.now() >= Number(prepared.rustInput.deadlineAtMs ?? Number.POSITIVE_INFINITY)) {
-        return this.emitEnumerateResult(collected.finalize(0, true, closureWaitMs, false));
+        return this.emitEnumerateResult(collected.finalize(0, true, closureWaitMs, false, true));
       }
-      const postBuildRustInput = options.strictDeadline
-        ? prepared.rustInput
-        : {
-            ...prepared.rustInput,
-            deadlineAtMs: Math.max(
-              Number(prepared.rustInput.deadlineAtMs ?? 0),
-              Date.now() + Math.max(10, options.minRustBudgetMs ?? 10),
-            ),
-          };
+      const postBuildRustInput =
+        options.strictDeadline || closureWaitMs === 0
+          ? prepared.rustInput
+          : {
+              ...prepared.rustInput,
+              deadlineAtMs: Math.max(
+                Number(prepared.rustInput.deadlineAtMs ?? 0),
+                Date.now() + Math.max(10, options.minRustBudgetMs ?? 10),
+              ),
+            };
       const tRust = performance.now();
+      let rustDeadlineHit = false;
       if (typeof startSession!.enumerateWithFrozenClosureAsync === "function") {
         const asyncRes = await startSession!.enumerateWithFrozenClosureAsync(postBuildRustInput);
         if (this.session !== startSession) {
-          return this.emitEnumerateResult(collected.finalize(performance.now() - tRust, true, closureWaitMs, false));
+          return this.emitEnumerateResult(collected.finalize(performance.now() - tRust, true, closureWaitMs, false, true));
         }
-        for (const cycle of asyncRes.cycles) {
+        rustDeadlineHit = nativeStatsDeadlineHit(asyncRes.stats);
+        const cycles = asyncRes.cycles;
+        for (let i = 0; i < cycles.length; i++) {
+          const cycle = cycles[i]!;
           collected.onCycle(cycle.indices, cycle.num, cycle.den);
         }
       } else {
-        startSession!.enumerateWithFrozenClosure!(postBuildRustInput, collected.onCycle);
+        const syncStats = startSession!.enumerateWithFrozenClosure!(postBuildRustInput, collected.onCycle);
+        rustDeadlineHit = nativeStatsDeadlineHit(syncStats);
       }
-      return this.emitEnumerateResult(collected.finalize(performance.now() - tRust, true, closureWaitMs, false));
+      return this.emitEnumerateResult(
+        collected.finalize(performance.now() - tRust, true, closureWaitMs, false, rustDeadlineHit),
+      );
     }
     if (options.strictDeadline && Date.now() >= Number(prepared.rustInput.deadlineAtMs ?? Number.POSITIVE_INFINITY)) {
-      return this.emitEnumerateResult(collected.finalize(0, false, 0, prepared.closureFallbackNonBlocking));
+      return this.emitEnumerateResult(collected.finalize(0, false, 0, prepared.closureFallbackNonBlocking, true));
     }
     const tRust = performance.now();
+    let dfsDeadlineHit = false;
     if (typeof startSession!.enumerateWithOverlayAsync === "function") {
       const asyncRes = await startSession!.enumerateWithOverlayAsync(prepared.rustInput);
       if (this.session !== startSession) {
         return this.emitEnumerateResult(
-          collected.finalize(performance.now() - tRust, false, 0, prepared.closureFallbackNonBlocking),
+          collected.finalize(performance.now() - tRust, false, 0, prepared.closureFallbackNonBlocking, true),
         );
       }
-      for (const cycle of asyncRes.cycles) {
+      dfsDeadlineHit = nativeStatsDeadlineHit(asyncRes.stats);
+      const cycles = asyncRes.cycles;
+      for (let i = 0; i < cycles.length; i++) {
+        const cycle = cycles[i]!;
         collected.onCycle(cycle.indices, cycle.num, cycle.den);
       }
     } else {
-      startSession!.enumerateWithOverlay(prepared.rustInput, collected.onCycle);
+      const syncStats = startSession!.enumerateWithOverlay(prepared.rustInput, collected.onCycle);
+      dfsDeadlineHit = nativeStatsDeadlineHit(syncStats);
     }
     return this.emitEnumerateResult(
-      collected.finalize(performance.now() - tRust, false, 0, prepared.closureFallbackNonBlocking),
+      collected.finalize(performance.now() - tRust, false, 0, prepared.closureFallbackNonBlocking, dfsDeadlineHit),
     );
   }
 
-  private createOverlayCycleCollector(prepared: {
-    readonly t0: number;
-    readonly seedMs: number;
-    readonly seedDetail: OverlayEnumerateResult["seedDetail"];
-    readonly signalPairs: number;
-    readonly endpointSignalPairs: number;
-    readonly maxCandidates: number;
-    readonly maxResultsCap: number;
-    readonly allowRepeatedPools: boolean;
-    readonly allowRepeatedTokens: boolean;
-    readonly allowProtocolRepeats: boolean;
-    readonly requireOverlayEdge: boolean;
-    readonly requirePassiveEdge: boolean;
-    readonly activeByEdgeId: ReadonlyMap<string, unknown>;
-    readonly passiveByEdgeId: ReadonlyMap<string, unknown>;
-    readonly disabledEdgeSet: ReadonlySet<string>;
-    readonly enumTableFacts: readonly OverlayEnumTableEdgeFact[];
-  }, slotSnapshot: readonly (string | undefined)[], startSession: NativeJointGraphSession | undefined) {
+  private createOverlayCycleCollector(
+    prepared: {
+      readonly t0: number;
+      readonly seedMs: number;
+      readonly seedDetail: OverlayEnumerateResult["seedDetail"];
+      readonly signalPairs: number;
+      readonly endpointSignalPairs: number;
+      readonly maxCandidates: number;
+      readonly maxResultsCap: number;
+      readonly allowRepeatedPools: boolean;
+      readonly allowRepeatedTokens: boolean;
+      readonly allowProtocolRepeats: boolean;
+      readonly requireOverlayEdge: boolean;
+      readonly requirePassiveEdge: boolean;
+      readonly activeByEdgeId: ReadonlyMap<string, unknown>;
+      readonly passiveByEdgeId: ReadonlyMap<string, unknown>;
+      readonly disabledEdgeSet: ReadonlySet<string>;
+      readonly enumTableFacts: readonly OverlayEnumTableEdgeFact[];
+    },
+    startSession: NativeJointGraphSession | undefined,
+    startResetEpoch: number,
+    startSlotRecycleRev: number,
+    startSlotLen: number,
+  ) {
     // Native results contain slot numbers. A pricing/standby refresh may retire and reuse ANY slot
     // (regular base-graph OR public/standby) while an async search is in flight. Validate EVERY
-    // slot against its pre-await snapshot and active session so recycled slots are never misread.
-    const pinnedSlots = new Map<number, string>();
-    for (const id of this.publicQuotes.keys()) {
-      const slot = this.slotByEdgeId.get(id);
-      if (slot !== undefined) pinnedSlots.set(slot, id);
+    // slot against its pre-await revision & active session (zero 100k-array copy) so recycled slots
+    // are never misread.
+    let pinnedSlots: Map<number, string> | undefined;
+    if (this.publicQuotes.size > 0) {
+      pinnedSlots = new Map<number, string>();
+      for (const id of this.publicQuotes.keys()) {
+        const slot = this.slotByEdgeId.get(id);
+        if (slot !== undefined) pinnedSlots.set(slot, id);
+      }
     }
-    const dedup = new Map<string, BackrunOverlayCycleCandidate>();
+    type MutableRankedCandidate = {
+      readonly edgeIds: readonly string[];
+      readonly spreadNum: bigint;
+      readonly spreadDen: bigint;
+      readonly spreadBps: number;
+      readonly hops: number;
+      inBucketRank?: number;
+      mergedRank?: number;
+    };
+    const dedup = new Map<string, MutableRankedCandidate>();
+    const hasDisabled = prepared.disabledEdgeSet.size > 0;
+    const requireOverlay = prepared.requireOverlayEdge;
+    const requirePassive = prepared.requirePassiveEdge;
+    const checkResources = !prepared.allowRepeatedPools;
+    const checkProtocolRepeats = prepared.allowProtocolRepeats && !prepared.allowRepeatedTokens;
     let rejectedResourceCollisions = 0;
     let rejectedWithoutOverlayEdge = 0;
     let rejectedWithoutPassiveEdge = 0;
     let rawEmittedFromRust = 0;
+
     const onCycle = (slotPath: readonly number[], num: bigint, den: bigint): void => {
       rawEmittedFromRust++;
-      if (this.session !== startSession) return;
-      const edgeIds: string[] = [];
-      for (const s of slotPath) {
-        const eid = slotSnapshot[s];
-        if (!eid || this.edgeIdBySlot[s] !== eid) return;
-        if (prepared.disabledEdgeSet.has(eid)) return;
-        if (pinnedSlots.get(s) !== (this.publicQuotes.has(eid) ? eid : undefined)) return;
-        if (this.publicQuotes.has(eid) && !prepared.activeByEdgeId.has(eid) && !prepared.passiveByEdgeId.has(eid)) return;
-        edgeIds.push(eid);
+      if (this.session !== startSession || this.resetEpoch !== startResetEpoch) return;
+      const len = slotPath.length;
+      if (len === 0) return;
+      const slotRecycled = this.slotRecycleRevision !== startSlotRecycleRev;
+      const checkPublic = this.publicQuotes.size > 0 || pinnedSlots !== undefined;
+      const edgeIds = new Array<string>(len);
+      let hasActive = !requireOverlay;
+      let hasPassive = !requirePassive;
+      for (let i = 0; i < len; i++) {
+        const s = slotPath[i]!;
+        if (s >= startSlotLen) return;
+        if (slotRecycled && (this.slotLastMutatedRev.get(s) ?? 0) > startSlotRecycleRev) return;
+        const eid = this.edgeIdBySlot[s];
+        if (!eid) return;
+        if (hasDisabled && prepared.disabledEdgeSet.has(eid)) return;
+        if (checkPublic) {
+          const isPub = this.publicQuotes.has(eid);
+          if ((pinnedSlots?.get(s) ?? undefined) !== (isPub ? eid : undefined)) return;
+          if (isPub && !prepared.activeByEdgeId.has(eid) && !prepared.passiveByEdgeId.has(eid)) return;
+        }
+        edgeIds[i] = eid;
+        if (!hasActive && prepared.activeByEdgeId.has(eid)) hasActive = true;
+        if (!hasPassive && prepared.passiveByEdgeId.has(eid)) hasPassive = true;
       }
-      const key = edgeIds.join("->");
+      const key =
+        len === 2
+          ? `${edgeIds[0]}->${edgeIds[1]}`
+          : len === 3
+            ? `${edgeIds[0]}->${edgeIds[1]}->${edgeIds[2]}`
+            : len === 4
+              ? `${edgeIds[0]}->${edgeIds[1]}->${edgeIds[2]}->${edgeIds[3]}`
+              : edgeIds.join("->");
       if (dedup.has(key)) return;
-      if (prepared.requireOverlayEdge && !edgeIds.some((id) => prepared.activeByEdgeId.has(id))) {
+      if (!hasActive) {
         rejectedWithoutOverlayEdge++;
         return;
       }
-      if (prepared.requirePassiveEdge && !edgeIds.some((id) => prepared.passiveByEdgeId.has(id))) {
+      if (!hasPassive) {
         rejectedWithoutPassiveEdge++;
         return;
       }
-      if (!prepared.allowRepeatedPools && this.cycleHasResourceCollision(edgeIds)) {
-        rejectedResourceCollisions++;
-        return;
-      }
-      if (prepared.allowProtocolRepeats && !prepared.allowRepeatedTokens) {
-        const seedEdges: TokenEdge[] = [];
-        for (const id of edgeIds) {
-          const te = this.edgesById.get(id)?.tokenEdge;
-          if (!te) return;
-          seedEdges.push(te);
-        }
-        if (!protocolRepeatEligible(seedEdges)) {
-          return;
+      if (checkResources || checkProtocolRepeats) {
+        if (len <= 4) {
+          const e0 = this.edgesById.get(edgeIds[0]!);
+          const e1 = len > 1 ? this.edgesById.get(edgeIds[1]!) : undefined;
+          const e2 = len > 2 ? this.edgesById.get(edgeIds[2]!) : undefined;
+          const e3 = len > 3 ? this.edgesById.get(edgeIds[3]!) : undefined;
+          if (!e0 || (len > 1 && !e1) || (len > 2 && !e2) || (len > 3 && !e3)) {
+            if (checkResources) rejectedResourceCollisions++;
+            return;
+          }
+          if (checkResources) {
+            const single =
+              e0.conflictResources.length === 1 &&
+              (len < 2 || e1!.conflictResources.length === 1) &&
+              (len < 3 || e2!.conflictResources.length === 1) &&
+              (len < 4 || e3!.conflictResources.length === 1);
+            if (single) {
+              const r0 = e0.conflictResources[0];
+              const r1 = len > 1 ? e1!.conflictResources[0] : undefined;
+              const r2 = len > 2 ? e2!.conflictResources[0] : undefined;
+              const r3 = len > 3 ? e3!.conflictResources[0] : undefined;
+              const collided =
+                len === 2
+                  ? r0 === r1
+                  : len === 3
+                    ? r0 === r1 || r0 === r2 || r1 === r2
+                    : len === 4
+                      ? r0 === r1 || r0 === r2 || r0 === r3 || r1 === r2 || r1 === r3 || r2 === r3
+                      : false;
+              if (collided) {
+                rejectedResourceCollisions++;
+                return;
+              }
+            } else if (this.cycleHasResourceCollision(edgeIds)) {
+              rejectedResourceCollisions++;
+              return;
+            }
+          }
+          if (checkProtocolRepeats) {
+            const t0 = e0.tokenIn;
+            const t1 = len > 1 ? e1!.tokenIn : undefined;
+            const t2 = len > 2 ? e2!.tokenIn : undefined;
+            const t3 = len > 3 ? e3!.tokenIn : undefined;
+            const repeated =
+              len === 2
+                ? t0 === t1
+                : len === 3
+                  ? t0 === t1 || t0 === t2 || t1 === t2
+                  : len === 4
+                    ? t0 === t1 || t0 === t2 || t0 === t3 || t1 === t2 || t1 === t3 || t2 === t3
+                    : false;
+            if (repeated) {
+              const seedEdges =
+                len === 2
+                  ? [e0.tokenEdge, e1!.tokenEdge]
+                  : len === 3
+                    ? [e0.tokenEdge, e1!.tokenEdge, e2!.tokenEdge]
+                    : [e0.tokenEdge, e1!.tokenEdge, e2!.tokenEdge, e3!.tokenEdge];
+              if (!protocolRepeatEligible(seedEdges)) return;
+            }
+          }
+        } else {
+          if (checkResources && this.cycleHasResourceCollision(edgeIds)) {
+            rejectedResourceCollisions++;
+            return;
+          }
+          if (checkProtocolRepeats) {
+            const recs = new Array<BackrunEdgeRecord>(len);
+            let repeated = false;
+            for (let i = 0; i < len; i++) {
+              const rec = this.edgesById.get(edgeIds[i]!);
+              if (!rec) return;
+              recs[i] = rec;
+              for (let j = 0; j < i; j++) {
+                if (recs[j]!.tokenIn === rec.tokenIn) {
+                  repeated = true;
+                  break;
+                }
+              }
+            }
+            if (repeated) {
+              const seedEdges = new Array<TokenEdge>(len);
+              for (let i = 0; i < len; i++) seedEdges[i] = recs[i]!.tokenEdge;
+              if (!protocolRepeatEligible(seedEdges)) return;
+            }
+          }
         }
       }
       const ratio = fastPositiveRatioFloat(num, den);
@@ -3402,7 +3657,7 @@ export class BackrunOverlayGraph {
         spreadNum: num,
         spreadDen: den,
         spreadBps: Number.isFinite(ratio) ? (ratio - 1) * 10_000 : 0,
-        hops: edgeIds.length,
+        hops: len,
       });
     };
     const finalize = (
@@ -3410,39 +3665,59 @@ export class BackrunOverlayGraph {
       usedFrozenClosure = false,
       closureWaitMs = 0,
       closureFallbackNonBlocking = false,
+      deadlineHit = false,
     ): OverlayEnumerateResult => {
-      const cmpSpreadDesc = (a: BackrunOverlayCycleCandidate, b: BackrunOverlayCycleCandidate): number => {
+      const cmpSpreadDesc = (a: MutableRankedCandidate, b: MutableRankedCandidate): number => {
+        const sa = a.spreadBps;
+        const sb = b.spreadBps;
+        if (sa > 0 && sb > 0 && Number.isFinite(sa) && Number.isFinite(sb)) {
+          const diffF = sb - sa;
+          const tol = (sa + sb + 10_000) * 1e-9;
+          if (diffF > tol) return 1;
+          if (diffF < -tol) return -1;
+        }
         const diff = b.spreadNum * a.spreadDen - a.spreadNum * b.spreadDen;
         if (diff !== 0n) return diff > 0n ? 1 : -1;
         return a.hops - b.hops;
       };
-      const allDeduped = [...dedup.values()];
       // Always bucket by hop count (2-hop, 3-hop, 4-hop, 5..=6-hop) sorted by spread descending
       // so every emitted candidate carries exact 1-based `inBucketRank` and `mergedRank`, and
       // high-ratio 5..=6-hop cycles can never evict 2-hop / 3-hop short cycles under `maxCandidates`.
-      const buckets: [
-        BackrunOverlayCycleCandidate[],
-        BackrunOverlayCycleCandidate[],
-        BackrunOverlayCycleCandidate[],
-        BackrunOverlayCycleCandidate[],
-      ] = [[], [], [], []];
-      for (const c of allDeduped) {
-        const bIdx = c.hops <= 2 ? 0 : c.hops === 3 ? 1 : c.hops === 4 ? 2 : 3;
-        buckets[bIdx]!.push(c);
+      const b0: MutableRankedCandidate[] = [];
+      const b1: MutableRankedCandidate[] = [];
+      const b2: MutableRankedCandidate[] = [];
+      const b3: MutableRankedCandidate[] = [];
+      const totalDeduped = dedup.size;
+      for (const c of dedup.values()) {
+        if (c.hops <= 2) b0.push(c);
+        else if (c.hops === 3) b1.push(c);
+        else if (c.hops === 4) b2.push(c);
+        else b3.push(c);
       }
-      const rankedBuckets: RankedBackrunOverlayCycleCandidate[][] = buckets.map((b) => {
-        b.sort(cmpSpreadDesc);
-        return b.map((c, idx) => ({ ...c, inBucketRank: idx + 1 }));
-      });
-      let selected: RankedBackrunOverlayCycleCandidate[];
-      if (allDeduped.length <= prepared.maxCandidates) {
-        selected = rankedBuckets.flat().sort(cmpSpreadDesc);
+      const buckets = [b0, b1, b2, b3];
+      for (let bi = 0; bi < 4; bi++) {
+        const b = buckets[bi]!;
+        if (b.length > 1) b.sort(cmpSpreadDesc);
+        for (let idx = 0; idx < b.length; idx++) {
+          b[idx]!.inBucketRank = idx + 1;
+        }
+      }
+      let selected: MutableRankedCandidate[];
+      if (totalDeduped <= prepared.maxCandidates) {
+        selected = new Array<MutableRankedCandidate>(totalDeduped);
+        let w = 0;
+        for (let bi = 0; bi < 4; bi++) {
+          const b = buckets[bi]!;
+          for (let i = 0; i < b.length; i++) selected[w++] = b[i]!;
+        }
+        if (selected.length > 1) selected.sort(cmpSpreadDesc);
       } else {
         selected = [];
         let rank = 0;
         while (selected.length < prepared.maxCandidates) {
           let progressed = false;
-          for (const b of rankedBuckets) {
+          for (let bi = 0; bi < 4; bi++) {
+            const b = buckets[bi]!;
             if (rank < b.length) {
               selected.push(b[rank]!);
               progressed = true;
@@ -3452,14 +3727,13 @@ export class BackrunOverlayGraph {
           if (!progressed) break;
           rank++;
         }
-        selected.sort(cmpSpreadDesc);
+        if (selected.length > 1) selected.sort(cmpSpreadDesc);
       }
-      const candidates: RankedBackrunOverlayCycleCandidate[] = selected.map((c, idx) => ({
-        ...c,
-        mergedRank: idx + 1,
-      }));
+      for (let idx = 0; idx < selected.length; idx++) {
+        selected[idx]!.mergedRank = idx + 1;
+      }
       return {
-        candidates,
+        candidates: selected as RankedBackrunOverlayCycleCandidate[],
         signalPairs: prepared.signalPairs,
         endpointSignalPairs: prepared.endpointSignalPairs,
         rejectedResourceCollisions,
@@ -3473,10 +3747,117 @@ export class BackrunOverlayGraph {
         usedFrozenClosure,
         closureWaitMs,
         closureFallbackNonBlocking,
+        deadlineHit,
+        ...(deadlineHit ? { stats: { deadlineHit: true } } : {}),
         ...(prepared.enumTableFacts.length > 0 ? { enumTableFacts: prepared.enumTableFacts } : {}),
       };
     };
     return { onCycle, finalize };
+  }
+
+  private resolveFundingForOverlay(requested: readonly string[] | undefined): {
+    readonly useDefaultCache: boolean;
+    readonly fundingSet: ReadonlySet<string>;
+    readonly fundingIds: Uint32Array;
+  } {
+    const req = requested && requested.length > 0 ? requested : undefined;
+    const cached = this.cachedFundingResolution;
+    if (
+      cached &&
+      cached.defaultFundingRef === this.defaultFundingTokens &&
+      cached.tokenCount === this.tokenNames.length
+    ) {
+      if (req === undefined && cached.requestedSnapshot === undefined) {
+        return cached;
+      }
+      if (
+        req !== undefined &&
+        cached.requestedSnapshot !== undefined &&
+        req.length === cached.requestedSnapshot.length
+      ) {
+        let same = true;
+        for (let i = 0; i < req.length; i++) {
+          if (req[i] !== cached.requestedSnapshot[i]) {
+            same = false;
+            break;
+          }
+        }
+        if (same) return cached;
+      }
+    }
+    const useDefaultCache =
+      req === undefined ||
+      req === this.defaultFundingTokens ||
+      sameFundingSetModuloWeth(req, this.defaultFundingSet);
+    const fundingAddrs = req ?? this.defaultFundingTokens;
+    const fundingSet = useDefaultCache
+      ? this.defaultFundingSet
+      : new Set(fundingAddrs.map((t) => t.toLowerCase()));
+    const ids: number[] = [];
+    for (let i = 0; i < fundingAddrs.length; i++) {
+      const tid = this.tokenIdByAddr.get(fundingAddrs[i]!.toLowerCase());
+      if (tid !== undefined) ids.push(tid);
+    }
+    const fundingIds = ids.length > 0 ? Uint32Array.from(ids) : EMPTY_U32;
+    const next = {
+      defaultFundingRef: this.defaultFundingTokens,
+      tokenCount: this.tokenNames.length,
+      requestedSnapshot: req ? [...req] : undefined,
+      useDefaultCache,
+      fundingSet,
+      fundingIds,
+    };
+    this.cachedFundingResolution = next;
+    return next;
+  }
+
+  private getBaseUnmarkedIncident(
+    tok: string,
+    baseMarks: ReadonlyMap<string, RawTokenRate>,
+  ): {
+    readonly quotedInFromBaseMarked: readonly string[];
+    readonly quotedOutToBaseMarked: readonly string[];
+    readonly quotedInFromUnmarked: readonly string[];
+    readonly quotedOutToUnmarked: readonly string[];
+  } {
+    const cached = this.baseUnmarkedIncidentCache.get(tok);
+    if (cached !== undefined) return cached;
+    const quotedInFromBaseMarked: string[] = [];
+    const quotedInFromUnmarked: string[] = [];
+    const incoming = this.incomingEdgesByToken.get(tok);
+    if (incoming) {
+      for (let i = 0; i < incoming.length; i++) {
+        const eid = incoming[i]!;
+        const q = this.quotesById.get(eid);
+        if (!q || q.amountIn <= 0n || q.amountOut <= 0n) continue;
+        const e = this.edgesById.get(eid);
+        if (!e || !e.conversion || e.leavesStandingPosition) continue;
+        if (baseMarks.has(e.tokenIn)) quotedInFromBaseMarked.push(eid);
+        else quotedInFromUnmarked.push(eid);
+      }
+    }
+    const quotedOutToBaseMarked: string[] = [];
+    const quotedOutToUnmarked: string[] = [];
+    const outgoing = this.outgoingEdgesByToken.get(tok);
+    if (outgoing) {
+      for (let i = 0; i < outgoing.length; i++) {
+        const eid = outgoing[i]!;
+        const q = this.quotesById.get(eid);
+        if (!q || q.amountIn <= 0n || q.amountOut <= 0n) continue;
+        const e = this.edgesById.get(eid);
+        if (!e || !e.conversion || e.leavesStandingPosition) continue;
+        if (baseMarks.has(e.tokenOut)) quotedOutToBaseMarked.push(eid);
+        else quotedOutToUnmarked.push(eid);
+      }
+    }
+    const entry = {
+      quotedInFromBaseMarked,
+      quotedOutToBaseMarked,
+      quotedInFromUnmarked,
+      quotedOutToUnmarked,
+    };
+    this.baseUnmarkedIncidentCache.set(tok, entry);
+    return entry;
   }
 
   private prepareOverlayEnumerate(
@@ -3512,6 +3893,7 @@ export class BackrunOverlayGraph {
     const empty = (
       endpointSignalPairs = 0,
       closureFallbackNonBlocking = false,
+      deadlineHit = false,
     ): { readonly early: OverlayEnumerateResult } => ({
       early: {
         candidates: [], signalPairs: 0, endpointSignalPairs, rejectedResourceCollisions: 0,
@@ -3522,12 +3904,14 @@ export class BackrunOverlayGraph {
         usedFrozenClosure: false,
         closureWaitMs: 0,
         closureFallbackNonBlocking,
+        deadlineHit,
+        ...(deadlineHit ? { stats: { deadlineHit: true } } : {}),
         ...(enumTableFacts.length > 0 ? { enumTableFacts } : {}),
       },
     });
     if (!this.session) return empty();
     const deadlineAtMs = options.deadlineAtMs ?? Date.now() + 250;
-    if (options.strictDeadline && Date.now() >= deadlineAtMs) return empty();
+    if (options.strictDeadline && Date.now() >= deadlineAtMs) return empty(0, false, true);
     const maxHops = options.maxHops ?? 4;
     const minSpreadBps = options.minSpreadBps ?? 1;
     const maxPrefixDrawdownBps = options.maxPrefixDrawdownBps ?? 100;
@@ -3542,19 +3926,10 @@ export class BackrunOverlayGraph {
     const onlyImprovedSignals = options.onlyImprovedSignals ?? false;
     const requireOverlayEdge = options.requireOverlayEdge ?? true;
     const requirePassiveEdge = options.requirePassiveEdge ?? false;
-    const threads = options.threads ?? 1;
+    const explicitThreads = options.threads;
     const memoryLimitBytes = options.memoryLimitBytes ?? 128 * 1024 * 1024;
-    const useDefaultFundingCache =
-      !options.fundingTokens ||
-      options.fundingTokens.length === 0 ||
-      options.fundingTokens === this.defaultFundingTokens ||
-      sameFundingSetModuloWeth(options.fundingTokens, this.defaultFundingSet);
-    const fundingAddrs = options.fundingTokens && options.fundingTokens.length > 0
-      ? options.fundingTokens
-      : this.defaultFundingTokens;
-    const fundingSet = useDefaultFundingCache
-      ? this.defaultFundingSet
-      : new Set(fundingAddrs.map((t) => t.toLowerCase()));
+    const { useDefaultCache: useDefaultFundingCache, fundingSet, fundingIds } =
+      this.resolveFundingForOverlay(options.fundingTokens);
 
     type Active = {
       slot: number;
@@ -3567,131 +3942,245 @@ export class BackrunOverlayGraph {
       buyOffer?: Offer;
       sellOffer?: Offer;
     };
-    const rawDisabledEdgeSet = options.disabledOverlayEdgeIds
-      ? new Set<string>(options.disabledOverlayEdgeIds)
-      : new Set<string>();
-    const disabledEdgeSet =
-      rawDisabledEdgeSet.size > 0
-        ? this.expandRelatedEdgeIds(rawDisabledEdgeSet, { includeExecutionResources: false })
-        : new Set<string>();
+    let rawDisabledEdgeSet: Set<string> | undefined;
+    let disabledEdgeSetMutable: Set<string> | undefined;
+    const rawDisabledInput = options.disabledOverlayEdgeIds;
+    if (
+      rawDisabledInput !== undefined &&
+      !(Array.isArray(rawDisabledInput) && rawDisabledInput.length === 0) &&
+      !(rawDisabledInput instanceof Set && rawDisabledInput.size === 0)
+    ) {
+      rawDisabledEdgeSet = new Set<string>(rawDisabledInput);
+      if (rawDisabledEdgeSet.size > 0) {
+        disabledEdgeSetMutable = this.expandRelatedEdgeIds(rawDisabledEdgeSet, { includeExecutionResources: false });
+      }
+    }
     // Never let sibling/shared-resource expansion clobber an edge that has an explicit fresh
     // positive quote in `updates` or `passiveOverlayQuotes` (unless that exact edgeId itself
     // was explicitly listed in `rawDisabledEdgeSet`).
-    if (disabledEdgeSet.size > 0) {
-      for (const u of updates) {
-        if (u.amountIn > 0n && u.amountOut > 0n && !rawDisabledEdgeSet.has(u.edgeId)) {
-          disabledEdgeSet.delete(u.edgeId);
+    if (disabledEdgeSetMutable && disabledEdgeSetMutable.size > 0) {
+      for (let i = 0; i < updates.length; i++) {
+        const u = updates[i]!;
+        if (u.amountIn > 0n && u.amountOut > 0n && !rawDisabledEdgeSet!.has(u.edgeId)) {
+          disabledEdgeSetMutable.delete(u.edgeId);
         }
       }
-      if (options.passiveOverlayQuotes) {
-        for (const p of options.passiveOverlayQuotes) {
-          if (p.amountIn > 0n && p.amountOut > 0n && !rawDisabledEdgeSet.has(p.edgeId)) {
-            disabledEdgeSet.delete(p.edgeId);
+      const rawPassive = options.passiveOverlayQuotes;
+      if (rawPassive) {
+        for (let i = 0; i < rawPassive.length; i++) {
+          const p = rawPassive[i]!;
+          if (p.amountIn > 0n && p.amountOut > 0n && !rawDisabledEdgeSet!.has(p.edgeId)) {
+            disabledEdgeSetMutable.delete(p.edgeId);
           }
         }
       }
     }
+    const disabledCheck: ReadonlySet<string> = disabledEdgeSetMutable ?? EMPTY_STRING_SET;
+    const hasInitialDisabled = disabledCheck.size > 0;
 
     const activeUpdates: Active[] = [];
     const activeByEdgeId = new Map<string, Active>();
+    const hasPassiveInput = options.passiveOverlayQuotes !== undefined && options.passiveOverlayQuotes.length > 0;
     const passiveUpdates: Active[] = [];
-    const passiveByEdgeId = new Map<string, Active>();
-    const mergedOverlaidByEdgeId = new Map<string, Active>();
+    let passiveByEdgeId: ReadonlyMap<string, Active> = EMPTY_ACTIVE_MAP;
+
+    // Pre-resolve active & passive BackrunEdgeRecords in a single pass so `edgesById` (178k-entry Map)
+    // is probed at most once per overlay quote, and collect only the tiny subset touching unmarked tokens.
+    const baseMarks = this.refIndex?.marks;
+    const resolvedActiveEdges = new Array<BackrunEdgeRecord | undefined>(updates.length);
+    let unmarkedTokens: Set<string> | undefined;
+    let unmarkedTouchActive: Array<{ readonly edge: BackrunEdgeRecord; readonly quote: BackrunPostVictimEdgeQuote }> | undefined;
+    for (let i = 0; i < updates.length; i++) {
+      const u = updates[i]!;
+      if (u.amountIn <= 0n || u.amountOut <= 0n || (hasInitialDisabled && disabledCheck.has(u.edgeId))) continue;
+      const e = this.edgesById.get(u.edgeId);
+      resolvedActiveEdges[i] = e;
+      if (baseMarks && e && e.conversion) {
+        const inMissing = this.getBaseMarkEntry(e.tokenIn) === null;
+        const outMissing = this.getBaseMarkEntry(e.tokenOut) === null;
+        if (inMissing || outMissing) {
+          if (inMissing) (unmarkedTokens ??= new Set()).add(e.tokenIn);
+          if (outMissing) (unmarkedTokens ??= new Set()).add(e.tokenOut);
+          (unmarkedTouchActive ??= []).push({ edge: e, quote: u });
+        }
+      }
+    }
+    let resolvedPassiveEdges: Array<BackrunEdgeRecord | undefined> | undefined;
+    let unmarkedTouchPassive: Array<{ readonly edge: BackrunEdgeRecord; readonly quote: BackrunPostVictimEdgeQuote }> | undefined;
+    if (hasPassiveInput) {
+      const rawPassive = options.passiveOverlayQuotes!;
+      resolvedPassiveEdges = new Array<BackrunEdgeRecord | undefined>(rawPassive.length);
+      for (let i = 0; i < rawPassive.length; i++) {
+        const p = rawPassive[i]!;
+        if (p.amountIn <= 0n || p.amountOut <= 0n || (hasInitialDisabled && disabledCheck.has(p.edgeId))) continue;
+        const e = this.edgesById.get(p.edgeId);
+        resolvedPassiveEdges[i] = e;
+        if (baseMarks && e && e.conversion) {
+          const inMissing = this.getBaseMarkEntry(e.tokenIn) === null;
+          const outMissing = this.getBaseMarkEntry(e.tokenOut) === null;
+          if (inMissing || outMissing) {
+            if (inMissing) (unmarkedTokens ??= new Set()).add(e.tokenIn);
+            if (outMissing) (unmarkedTokens ??= new Set()).add(e.tokenOut);
+            (unmarkedTouchPassive ??= []).push({ edge: e, quote: p });
+          }
+        }
+      }
+    }
 
     // Fast check: only derive transient marks when an overlay quote touches a token lacking a base-graph mark,
     // and strictly require bidirectional (marked -> T and T -> marked) liquidity so 1-sided unquoted tokens stay unvalued.
     let extraMarks: Map<string, RawTokenRate> | undefined;
-    const baseMarks = this.refIndex?.marks;
-    if (baseMarks) {
-      const unmarkedTokens = new Set<string>();
-      const collectUnmarked = (list: readonly BackrunPostVictimEdgeQuote[] | undefined) => {
-        if (!list) return;
-        for (const q of list) {
-          if (q.amountIn <= 0n || q.amountOut <= 0n || disabledEdgeSet.has(q.edgeId)) continue;
-          const e = this.edgesById.get(q.edgeId);
-          if (!e || !e.conversion) continue;
-          if (!baseMarks.has(e.tokenIn)) unmarkedTokens.add(e.tokenIn);
-          if (!baseMarks.has(e.tokenOut)) unmarkedTokens.add(e.tokenOut);
+    if (baseMarks && unmarkedTokens !== undefined && unmarkedTokens.size > 0) {
+      const overlayQuoteById = new Map<string, { readonly edge: BackrunEdgeRecord; readonly quote: BackrunPostVictimEdgeQuote }>();
+      if (unmarkedTouchPassive) {
+        for (let i = 0; i < unmarkedTouchPassive.length; i++) {
+          const item = unmarkedTouchPassive[i]!;
+          overlayQuoteById.set(item.edge.edgeId, item);
         }
-      };
-      collectUnmarked(updates);
-      collectUnmarked(options.passiveOverlayQuotes);
-      if (unmarkedTokens.size > 0) {
-        const overlayQuoteById = new Map<string, BackrunPostVictimEdgeQuote>();
-        if (options.passiveOverlayQuotes) {
-          for (const pq of options.passiveOverlayQuotes) {
-            if (pq.amountIn > 0n && pq.amountOut > 0n && !disabledEdgeSet.has(pq.edgeId)) {
-              overlayQuoteById.set(pq.edgeId, pq);
-            }
-          }
+      }
+      if (unmarkedTouchActive) {
+        for (let i = 0; i < unmarkedTouchActive.length; i++) {
+          const item = unmarkedTouchActive[i]!;
+          overlayQuoteById.set(item.edge.edgeId, item);
         }
-        for (const uq of updates) {
-          if (uq.amountIn > 0n && uq.amountOut > 0n && !disabledEdgeSet.has(uq.edgeId)) {
-            overlayQuoteById.set(uq.edgeId, uq);
-          }
+      }
+      const overlayInByTok = new Map<string, Array<{ readonly edge: BackrunEdgeRecord; readonly quote: BackrunPostVictimEdgeQuote }>>();
+      const overlayOutByTok = new Map<string, Array<{ readonly edge: BackrunEdgeRecord; readonly quote: BackrunPostVictimEdgeQuote }>>();
+      const hasPub = this.publicQuotes.size > 0;
+      for (const [eid, item] of overlayQuoteById) {
+        if (hasPub && this.publicQuotes.has(eid)) continue;
+        const e = item.edge;
+        if (e.leavesStandingPosition) continue;
+        if (unmarkedTokens.has(e.tokenOut)) {
+          let arr = overlayInByTok.get(e.tokenOut);
+          if (!arr) overlayInByTok.set(e.tokenOut, (arr = []));
+          arr.push(item);
         }
-        const getMark = (tok: string): RawTokenRate | undefined =>
-          baseMarks.get(tok) ?? extraMarks?.get(tok);
-        const effQuote = (eid: string): BackrunEdgeQuote | undefined => {
-          if (disabledEdgeSet.has(eid)) return undefined;
-          return overlayQuoteById.get(eid) ?? this.quotesById.get(eid);
-        };
-        for (let pass = 0; pass < 2 && unmarkedTokens.size > 0; pass++) {
-          let progressed = false;
-          for (const tok of [...unmarkedTokens]) {
-            let hasInFromMarked = false;
-            for (const eid of this.incomingEdgesByToken.get(tok) ?? []) {
-              const e = this.edgesById.get(eid);
-              const q = effQuote(eid);
-              if (e && e.conversion && !e.leavesStandingPosition && q && q.amountIn > 0n && q.amountOut > 0n && getMark(e.tokenIn)) {
+        if (unmarkedTokens.has(e.tokenIn)) {
+          let arr = overlayOutByTok.get(e.tokenIn);
+          if (!arr) overlayOutByTok.set(e.tokenIn, (arr = []));
+          arr.push(item);
+        }
+      }
+      const getMark = (tok: string): RawTokenRate | undefined =>
+        this.getBaseMarkEntry(tok)?.rate ?? extraMarks?.get(tok);
+      for (let pass = 0; pass < 2 && unmarkedTokens.size > 0; pass++) {
+        let progressed = false;
+        for (const tok of [...unmarkedTokens]) {
+          const inc = this.getBaseUnmarkedIncident(tok, baseMarks);
+          let hasInFromMarked = false;
+          const ovIn = overlayInByTok.get(tok);
+          if (ovIn) {
+            for (let i = 0; i < ovIn.length; i++) {
+              if (getMark(ovIn[i]!.edge.tokenIn)) {
                 hasInFromMarked = true;
                 break;
               }
             }
-            if (!hasInFromMarked) continue;
-            let bestMark: RawTokenRate | undefined;
-            for (const eid of this.outgoingEdgesByToken.get(tok) ?? []) {
-              const e = this.edgesById.get(eid);
-              const q = effQuote(eid);
-              const mOut = e ? getMark(e.tokenOut) : undefined;
-              if (!e || !e.conversion || e.leavesStandingPosition || !q || q.amountIn <= 0n || q.amountOut <= 0n || !mOut) continue;
-              const num = q.amountOut * mOut.num;
-              const den = q.amountIn * mOut.den;
-              if (num <= 0n || den <= 0n) continue;
-              if (!bestMark || num * bestMark.den > bestMark.num * den) {
-                bestMark = { num, den };
+          }
+          if (!hasInFromMarked) {
+            const baseInMarked = inc.quotedInFromBaseMarked;
+            for (let i = 0; i < baseInMarked.length; i++) {
+              if (!hasInitialDisabled || !disabledCheck.has(baseInMarked[i]!)) {
+                hasInFromMarked = true;
+                break;
               }
             }
-            if (bestMark) {
-              if (!extraMarks) extraMarks = new Map();
-              extraMarks.set(tok, bestMark);
-              unmarkedTokens.delete(tok);
-              progressed = true;
+          }
+          if (!hasInFromMarked && extraMarks !== undefined) {
+            const baseInUnmarked = inc.quotedInFromUnmarked;
+            for (let i = 0; i < baseInUnmarked.length; i++) {
+              const eid = baseInUnmarked[i]!;
+              if (hasInitialDisabled && disabledCheck.has(eid)) continue;
+              const e = this.edgesById.get(eid);
+              if (e && extraMarks.has(e.tokenIn)) {
+                hasInFromMarked = true;
+                break;
+              }
             }
           }
-          if (!progressed) break;
+          if (!hasInFromMarked) continue;
+          let bestMark: RawTokenRate | undefined;
+          const considerOut = (q: BackrunEdgeQuote, mOut: RawTokenRate): void => {
+            const num = q.amountOut * mOut.num;
+            const den = q.amountIn * mOut.den;
+            if (num <= 0n || den <= 0n) return;
+            if (!bestMark || num * bestMark.den > bestMark.num * den) {
+              bestMark = { num, den };
+            }
+          };
+          const ovOut = overlayOutByTok.get(tok);
+          if (ovOut) {
+            for (let i = 0; i < ovOut.length; i++) {
+              const item = ovOut[i]!;
+              const mOut = getMark(item.edge.tokenOut);
+              if (mOut) considerOut(item.quote, mOut);
+            }
+          }
+          const baseOutMarked = inc.quotedOutToBaseMarked;
+          for (let i = 0; i < baseOutMarked.length; i++) {
+            const eid = baseOutMarked[i]!;
+            if ((hasInitialDisabled && disabledCheck.has(eid)) || overlayQuoteById.has(eid)) continue;
+            const e = this.edgesById.get(eid)!;
+            const q = this.quotesById.get(eid)!;
+            const mOut = baseMarks.get(e.tokenOut)!;
+            considerOut(q, mOut);
+          }
+          if (extraMarks !== undefined) {
+            const baseOutUnmarked = inc.quotedOutToUnmarked;
+            for (let i = 0; i < baseOutUnmarked.length; i++) {
+              const eid = baseOutUnmarked[i]!;
+              if ((hasInitialDisabled && disabledCheck.has(eid)) || overlayQuoteById.has(eid)) continue;
+              const e = this.edgesById.get(eid)!;
+              const mOut = extraMarks.get(e.tokenOut);
+              if (!mOut) continue;
+              const q = this.quotesById.get(eid)!;
+              considerOut(q, mOut);
+            }
+          }
+          if (bestMark) {
+            if (!extraMarks) extraMarks = new Map();
+            extraMarks.set(tok, bestMark);
+            unmarkedTokens.delete(tok);
+            progressed = true;
+          }
         }
+        if (!progressed) break;
       }
     }
 
-    for (const u of updates) {
+    for (let i = 0; i < updates.length; i++) {
+      const u = updates[i]!;
       if (u.amountIn <= 0n || u.amountOut <= 0n) {
         enumTableFacts.push({ edgeId: u.edgeId, role: "active", status: "dropped_zero_quote" });
         continue;
       }
-      if (disabledEdgeSet.has(u.edgeId)) {
+      if (hasInitialDisabled && disabledCheck.has(u.edgeId)) {
         enumTableFacts.push({ edgeId: u.edgeId, role: "active", status: "dropped_disabled" });
         continue;
       }
-      const edge = this.edgesById.get(u.edgeId);
+      const edge = resolvedActiveEdges[i];
       const slot = this.slotByEdgeId.get(u.edgeId);
       if (!edge || slot === undefined || !edge.conversion) {
         enumTableFacts.push({ edgeId: u.edgeId, role: "active", status: "dropped_no_slot" });
         continue;
       }
+      const val = this.computeValuationWithBaseCache(edge, u.amountIn, u.amountOut, extraMarks);
       const baseQ = this.quotesById.get(u.edgeId);
-      const improved = !baseQ || u.amountOut * baseQ.amountIn > baseQ.amountOut * u.amountIn;
-      const val = this.computeValuation(edge, u.amountIn, u.amountOut, extraMarks);
+      let improved = true;
+      if (baseQ) {
+        const baseQf = this.quoteFloatById.get(u.edgeId);
+        const qf = val.quoteFloat;
+        if (baseQf !== undefined && baseQf > 0 && qf > 0 && Number.isFinite(baseQf) && Number.isFinite(qf)) {
+          const diff = qf - baseQf;
+          const tol = (qf + baseQf) * 1e-11;
+          if (diff > tol) improved = true;
+          else if (diff < -tol) improved = false;
+          else improved = u.amountOut * baseQ.amountIn > baseQ.amountOut * u.amountIn;
+        } else {
+          improved = u.amountOut * baseQ.amountIn > baseQ.amountOut * u.amountIn;
+        }
+      }
       if (!val.hasValue) {
         enumTableFacts.push({ edgeId: u.edgeId, role: "active", status: "dropped_unvalued", improved });
         continue;
@@ -3705,24 +4194,25 @@ export class BackrunOverlayGraph {
         improved,
         role: 1,
         val,
-        ...(val.mIn ? { buyOffer: this.buyOfferFor(edge, slot, u.amountIn, u.amountOut, val.mIn) } : {}),
-        ...(val.mOut ? { sellOffer: this.sellOfferFor(edge, slot, u.amountIn, u.amountOut, val.mOut) } : {}),
       };
       activeUpdates.push(rec);
       activeByEdgeId.set(edge.edgeId, rec);
-      mergedOverlaidByEdgeId.set(edge.edgeId, rec);
     }
     if (activeUpdates.length === 0) return empty();
 
-    if (options.passiveOverlayQuotes && options.passiveOverlayQuotes.length > 0) {
-      for (const p of options.passiveOverlayQuotes) {
+    let mergedOverlaidByEdgeId: Map<string, Active> = activeByEdgeId;
+    if (hasPassiveInput) {
+      const passiveMap = new Map<string, Active>();
+      const rawPassive = options.passiveOverlayQuotes!;
+      for (let i = 0; i < rawPassive.length; i++) {
+        const p = rawPassive[i]!;
         if (p.amountIn <= 0n || p.amountOut <= 0n) {
           enumTableFacts.push({ edgeId: p.edgeId, role: "passive", status: "dropped_zero_quote" });
           continue;
         }
         // Measured active victim quote overrides passive cache and counts strictly as active role.
         if (activeByEdgeId.has(p.edgeId)) continue;
-        if (disabledEdgeSet.has(p.edgeId)) {
+        if (disabledEdgeSetMutable && disabledEdgeSetMutable.has(p.edgeId)) {
           enumTableFacts.push({ edgeId: p.edgeId, role: "passive", status: "dropped_disabled" });
           continue;
         }
@@ -3731,7 +4221,7 @@ export class BackrunOverlayGraph {
         for (const actId of activeByEdgeId.keys()) {
           if (this.sharesPhysicalResource(p.edgeId, actId)) {
             conflictsWithActive = true;
-            disabledEdgeSet.add(p.edgeId);
+            (disabledEdgeSetMutable ??= new Set<string>()).add(p.edgeId);
             break;
           }
         }
@@ -3739,15 +4229,28 @@ export class BackrunOverlayGraph {
           enumTableFacts.push({ edgeId: p.edgeId, role: "passive", status: "dropped_conflict_active" });
           continue;
         }
-        const edge = this.edgesById.get(p.edgeId);
+        const edge = resolvedPassiveEdges![i];
         const slot = this.slotByEdgeId.get(p.edgeId);
         if (!edge || slot === undefined || !edge.conversion) {
           enumTableFacts.push({ edgeId: p.edgeId, role: "passive", status: "dropped_no_slot" });
           continue;
         }
+        const val = this.computeValuationWithBaseCache(edge, p.amountIn, p.amountOut, extraMarks);
         const baseQ = this.quotesById.get(p.edgeId);
-        const improved = !baseQ || p.amountOut * baseQ.amountIn > baseQ.amountOut * p.amountIn;
-        const val = this.computeValuation(edge, p.amountIn, p.amountOut, extraMarks);
+        let improved = true;
+        if (baseQ) {
+          const baseQf = this.quoteFloatById.get(p.edgeId);
+          const qf = val.quoteFloat;
+          if (baseQf !== undefined && baseQf > 0 && qf > 0 && Number.isFinite(baseQf) && Number.isFinite(qf)) {
+            const diff = qf - baseQf;
+            const tol = (qf + baseQf) * 1e-11;
+            if (diff > tol) improved = true;
+            else if (diff < -tol) improved = false;
+            else improved = p.amountOut * baseQ.amountIn > baseQ.amountOut * p.amountIn;
+          } else {
+            improved = p.amountOut * baseQ.amountIn > baseQ.amountOut * p.amountIn;
+          }
+        }
         // Never force hasValue=1 without a reliable valuation mark.
         if (!val.hasValue) {
           enumTableFacts.push({ edgeId: p.edgeId, role: "passive", status: "dropped_unvalued", improved });
@@ -3762,24 +4265,25 @@ export class BackrunOverlayGraph {
           improved,
           role: 2,
           val,
-          ...(val.mIn ? { buyOffer: this.buyOfferFor(edge, slot, p.amountIn, p.amountOut, val.mIn) } : {}),
-          ...(val.mOut ? { sellOffer: this.sellOfferFor(edge, slot, p.amountIn, p.amountOut, val.mOut) } : {}),
         };
         passiveUpdates.push(rec);
-        passiveByEdgeId.set(edge.edgeId, rec);
-        mergedOverlaidByEdgeId.set(edge.edgeId, rec);
+        passiveMap.set(edge.edgeId, rec);
+      }
+      if (passiveUpdates.length > 0) {
+        passiveByEdgeId = passiveMap;
+        mergedOverlaidByEdgeId = new Map<string, Active>(activeByEdgeId);
+        for (let i = 0; i < passiveUpdates.length; i++) {
+          const rec = passiveUpdates[i]!;
+          mergedOverlaidByEdgeId.set(rec.edge.edgeId, rec);
+        }
       }
     }
+    const disabledEdgeSet: ReadonlySet<string> = disabledEdgeSetMutable ?? EMPTY_STRING_SET;
     if (requirePassiveEdge && passiveUpdates.length === 0) return empty();
 
     const allPositiveOverlays: readonly Active[] =
       passiveUpdates.length > 0 ? [...activeUpdates, ...passiveUpdates] : activeUpdates;
 
-    const fundingIds: number[] = [];
-    for (const addr of fundingAddrs) {
-      const tid = this.tokenIdByAddr.get(addr.toLowerCase());
-      if (tid !== undefined) fundingIds.push(tid);
-    }
     if (fundingIds.length === 0) return empty();
 
     const packOverlayPayload = (
@@ -3792,37 +4296,41 @@ export class BackrunOverlayGraph {
     ) => {
       // Pack positive overlays + disabled active slots (`hasValue = 0` masks stale base-graph quotes out of Rust!)
       const disabledSlots: number[] = [];
-      for (const disabledId of disabledEdgeSet) {
-        if (mergedOverlaidByEdgeId.has(disabledId)) continue;
-        const slot = this.slotByEdgeId.get(disabledId);
-        if (slot !== undefined) disabledSlots.push(slot);
+      if (disabledEdgeSet.size > 0) {
+        for (const disabledId of disabledEdgeSet) {
+          if (mergedOverlaidByEdgeId.has(disabledId)) continue;
+          const slot = this.slotByEdgeId.get(disabledId);
+          if (slot !== undefined) disabledSlots.push(slot);
+        }
       }
       const posCount = allPositiveOverlays.length;
       const k = posCount + disabledSlots.length;
+      const requiredRoleBits = (requireOverlayEdge ? 1 : 0) | (requirePassiveEdge ? 2 : 0);
+      const emitRoleMask = passiveUpdates.length > 0 || requiredRoleBits > 1;
       const indices = new Uint32Array(k);
       const hasValue = new Uint8Array(k);
-      const roleMask = new Uint8Array(k);
+      const roleMask = emitRoleMask ? new Uint8Array(k) : undefined;
       const valFloat = new Float64Array(k);
       const quoteFloat = new Float64Array(k);
       const bigintOffsets = new Uint32Array(k * 4 + 1);
-      const words: number[] = [];
+      const words = new BigUintWordWriter(Math.max(64, posCount * 12 + disabledSlots.length * 2));
       for (let i = 0; i < posCount; i++) {
         const item = allPositiveOverlays[i]!;
         indices[i] = item.slot;
         hasValue[i] = item.val.hasValue ? 1 : 0;
-        roleMask[i] = item.role;
+        if (roleMask) roleMask[i] = item.role;
         valFloat[i] = item.val.valFloat;
         quoteFloat[i] = item.val.quoteFloat;
         const base = i * 4;
         bigintOffsets[base] = words.length;
-        pushBigUintWords(words, item.amountOut);
+        words.push(item.amountOut);
         bigintOffsets[base + 1] = words.length;
-        pushBigUintWords(words, item.amountIn);
+        words.push(item.amountIn);
         bigintOffsets[base + 2] = words.length;
         if (item.val.hasValue) {
-          pushBigUintWords(words, item.val.valNum);
+          words.push(item.val.valNum);
           bigintOffsets[base + 3] = words.length;
-          pushBigUintWords(words, item.val.valDen);
+          words.push(item.val.valDen);
         } else {
           bigintOffsets[base + 3] = words.length;
         }
@@ -3832,19 +4340,19 @@ export class BackrunOverlayGraph {
         const i = posCount + d;
         indices[i] = disabledSlots[d]!;
         hasValue[i] = 0;
-        roleMask[i] = 0;
+        if (roleMask) roleMask[i] = 0;
         valFloat[i] = 0;
         quoteFloat[i] = 0;
         const base = i * 4;
         bigintOffsets[base] = words.length;
-        pushBigUintWords(words, 0n);
         bigintOffsets[base + 1] = words.length;
-        pushBigUintWords(words, 1n);
+        words.push(1n);
         bigintOffsets[base + 2] = words.length;
         bigintOffsets[base + 3] = words.length;
         bigintOffsets[base + 4] = words.length;
       }
       bigintOffsets[k * 4] = words.length;
+      const bigintWords = words.finish();
 
       const seedMs = performance.now() - t0;
       if (options.strictDeadline && Date.now() >= deadlineAtMs) {
@@ -3861,9 +4369,11 @@ export class BackrunOverlayGraph {
             seedMs,
             seedDetail,
             rustMs: 0,
-            usedFrozenClosure: false,
+            usedFrozenClosure: mode === "closure",
             closureWaitMs: 0,
             closureFallbackNonBlocking,
+            deadlineHit: true,
+            stats: { deadlineHit: true },
             ...(enumTableFacts.length > 0 ? { enumTableFacts } : {}),
           },
         };
@@ -3872,8 +4382,7 @@ export class BackrunOverlayGraph {
         ? deadlineAtMs
         : Math.max(deadlineAtMs, Date.now() + Math.max(0, options.minRustBudgetMs ?? 10));
       const maxResultsCap = Math.max(32, maxCandidates * 2);
-      const requiredRoleBits = (requireOverlayEdge ? 1 : 0) | (requirePassiveEdge ? 2 : 0);
-      const emitRoleMask = passiveUpdates.length > 0 || requiredRoleBits > 1;
+      const effectiveThreads = explicitThreads ?? (mode === "closure" ? DEFAULT_CLOSURE_THREADS : 1);
 
       return {
         mode,
@@ -3900,11 +4409,11 @@ export class BackrunOverlayGraph {
           hasValue,
           valFloat,
           quoteFloat,
-          bigintWords: Uint32Array.from(words),
+          bigintWords,
           bigintOffsets,
           signalBuys: signalBuysArr,
           signalSells: signalSellsArr,
-          fundingTokens: Uint32Array.from(fundingIds),
+          fundingTokens: fundingIds,
           fundingEmpty: false,
           minSpreadBps,
           maxHops,
@@ -3915,19 +4424,21 @@ export class BackrunOverlayGraph {
           maxPrefixDrawdownBps,
           hopTokensPerStep: this.hopTokensPerStep,
           deadlineAtMs: effectiveDeadlineAtMs,
-          threads,
+          threads: effectiveThreads,
           memoryLimitBytes,
           requireOverlayEdge,
-          ...(emitRoleMask ? { overlayRoleMask: roleMask, requiredRoleMask: requiredRoleBits } : {}),
+          ...(roleMask ? { overlayRoleMask: roleMask, requiredRoleMask: requiredRoleBits } : {}),
           // Native engine prunes shared extra_resources and non-overlay cycles inline; keep modest headroom above maxCandidates.
           maxResults: maxResultsCap,
         },
       };
     };
 
-    // P0-6 Frozen Base-Graph Closure fast path: bypass JS offer-book & endpoint seeding completely
-    // when the native closure binding is available and this call falls inside the closure envelope.
-    let closureFallbackNonBlocking = false;
+    // P0-6 / v3.1 Lossless Factored B&B fast path: unconditionally route ALL production Backrun
+    // entrypoints (PropAMM State-Stream, Mempool Backrun, MEV-Blocker Backrun) through the native
+    // lossless engine whenever available and inside the closure envelope — ZERO 96-hub cap, ZERO
+    // mapped-hub whitelist gate, and ZERO silent legacy-DFS fallback on cut-block first frames.
+    const closureFallbackNonBlocking = false;
     const hasNativeClosure = preferAsyncClosure
       ? typeof this.session.enumerateWithFrozenClosureAsync === "function" ||
         typeof this.session.enumerateWithFrozenClosure === "function"
@@ -3942,49 +4453,46 @@ export class BackrunOverlayGraph {
       (options.useFrozenClosure === true || options.endpointSignalsPerToken !== 0);
     if (closureEnvelopeOk) {
       const overlayHubSet = new Set<string>();
-      for (const item of allPositiveOverlays) {
-        overlayHubSet.add(item.edge.tokenIn);
-        overlayHubSet.add(item.edge.tokenOut);
+      for (let i = 0; i < allPositiveOverlays.length; i++) {
+        const e = allPositiveOverlays[i]!.edge;
+        overlayHubSet.add(e.tokenIn);
+        overlayHubSet.add(e.tokenOut);
       }
-      let closureEligible =
-        options.useFrozenClosure === true && overlayHubSet.size <= MAX_DYNAMIC_CLOSURE_HUBS;
-      if (!closureEligible && options.useFrozenClosure === undefined) {
-        const mappedHubAddrs = this.getMappedClosureHubAddrs();
-        if (mappedHubAddrs.size >= 2) {
-          closureEligible = true;
-          for (const tok of overlayHubSet) {
-            if (!mappedHubAddrs.has(tok)) {
-              closureEligible = false;
-              break;
-            }
-          }
-        }
+      const overlayHubTokens = [...overlayHubSet];
+      return packOverlayPayload(
+        EMPTY_U32,
+        EMPTY_U32,
+        { localMs: 0, endpointMs: 0, endpointTokens: 0, endpointCacheMisses: 0, endpointCached: true },
+        0,
+        "closure",
+        overlayHubTokens,
+      );
+    }
+
+    // Lazily materialize overlay buy/sell offers ONLY when falling through to Joint-DFS.
+    for (let i = 0; i < allPositiveOverlays.length; i++) {
+      const item = allPositiveOverlays[i]!;
+      if (item.val.mIn) {
+        item.buyOffer = this.buyOfferFor(
+          item.edge,
+          item.slot,
+          item.amountIn,
+          item.amountOut,
+          item.val.mIn,
+          item.val.quoteFloat,
+          item.val.mInFloat,
+        );
       }
-      if (closureEligible) {
-        const overlayHubTokens = [...overlayHubSet];
-        if (
-          preferAsyncClosure &&
-          options.strictDeadline &&
-          !this.hasReadyClosure(overlayHubTokens, allowProtocolRepeats, maxHops)
-        ) {
-          // Non-blocking strict-deadline fallback: kick off ONE deduplicated background closure
-          // build for subsequent frames and immediately fall through to Joint-DFS under the same
-          // strict deadline (0ms closure stall on the live critical path).
-          this.triggerBackgroundClosureBuild(overlayHubTokens, allowProtocolRepeats, maxHops);
-          closureFallbackNonBlocking = true;
-          if (Date.now() >= deadlineAtMs) {
-            return empty(0, true);
-          }
-        } else {
-          return packOverlayPayload(
-            new Uint32Array(0),
-            new Uint32Array(0),
-            { localMs: 0, endpointMs: 0, endpointTokens: 0, endpointCacheMisses: 0, endpointCached: true },
-            0,
-            "closure",
-            overlayHubTokens,
-          );
-        }
+      if (item.val.mOut) {
+        item.sellOffer = this.sellOfferFor(
+          item.edge,
+          item.slot,
+          item.amountIn,
+          item.amountOut,
+          item.val.mOut,
+          item.val.quoteFloat,
+          item.val.mOutFloat,
+        );
       }
     }
 

@@ -630,6 +630,19 @@ test('verifySealedPackageAcceptedFamilies accepts PASS claim alongside swap/prot
     familyEnv: activation.familyEnv,
   });
   assert.equal(liveCfgDefault.SEARCHER_CREDIT_LIVE_MARKER_PATH, '/runs/live-test/permit.json');
+  assert.equal(liveCfgDefault.SEARCHER_ORDERFLOW_JOURNAL_DIR, '/runs/live-test/orderflow-journal');
+  const liveCfgOtherRun = buildSealedLiveRunConfig({
+    releaseDir,
+    runDir: '/runs/live-test-2',
+    wallet: PRODUCTION_BOTVM_OWNER,
+    executor: PRODUCTION_BOTVM_ADDRESS,
+    discoveryToBlock: anchorBlock,
+    sqlInputPath: '/release/runtime-input/sql-live-input.json',
+    sqlInputSha256: 'a'.repeat(64),
+    familyEnv: activation.familyEnv,
+  });
+  assert.equal(liveCfgOtherRun.SEARCHER_ORDERFLOW_JOURNAL_DIR, '/runs/live-test-2/orderflow-journal');
+  assert.notEqual(liveCfgDefault.SEARCHER_ORDERFLOW_JOURNAL_DIR, liveCfgOtherRun.SEARCHER_ORDERFLOW_JOURNAL_DIR);
 
   const liveCfgCreditOff = buildSealedLiveRunConfig({
     releaseDir,
