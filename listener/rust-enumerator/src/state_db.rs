@@ -96,7 +96,13 @@ pub enum StateDbError {
 impl fmt::Display for StateDbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MdbxUnavailable(m) => write!(f, "mdbx unavailable: {m}"),
+            Self::MdbxUnavailable(m) => {
+                if m.trim().is_empty() {
+                    write!(f, "parent_state_unavailable: mdbx unavailable")
+                } else {
+                    write!(f, "mdbx unavailable: {m}")
+                }
+            }
             Self::StateMaskingActive {
                 finish_block,
                 unmasked_block,
@@ -112,8 +118,20 @@ impl fmt::Display for StateDbError {
                 f,
                 "stale mdbx tip for parent={requested_hash:#x} (mdbx_persisted_block={mdbx_persisted_block}, tip_delta_head={tip_delta_head:?})"
             ),
-            Self::ConcurrentMutation(m) => write!(f, "mdbx concurrent mutation: {m}"),
-            Self::DecodeError(m) => write!(f, "reth mdbx decode error: {m}"),
+            Self::ConcurrentMutation(m) => {
+                if m.trim().is_empty() {
+                    write!(f, "mdbx concurrent mutation")
+                } else {
+                    write!(f, "mdbx concurrent mutation: {m}")
+                }
+            }
+            Self::DecodeError(m) => {
+                if m.trim().is_empty() {
+                    write!(f, "reth mdbx decode error")
+                } else {
+                    write!(f, "reth mdbx decode error: {m}")
+                }
+            }
             Self::MissingBlockHash(n) => write!(f, "missing block hash for block {n}"),
             Self::MissingSeededState {
                 kind,
@@ -123,7 +141,78 @@ impl fmt::Display for StateDbError {
                 f,
                 "missing seeded L1 state: kind={kind} address={address:?} slot={slot:?}"
             ),
-            Self::Io(m) => write!(f, "mdbx io error: {m}"),
+            Self::Io(m) => {
+                if m.trim().is_empty() {
+                    write!(f, "mdbx_read_txn_error")
+                } else {
+                    write!(f, "mdbx_read_txn_error: {m}")
+                }
+            }
+        }
+    }
+}
+
+impl StateDbError {
+    /// Structured, strictly non-empty machine-readable error reason (G5: never returns `""`).
+    pub fn structured_reason(&self) -> String {
+        match self {
+            Self::StateMaskingActive {
+                finish_block,
+                unmasked_block,
+            } => format!(
+                "state_masking_active:finish={finish_block},unmasked={unmasked_block}"
+            ),
+            Self::StaleTip {
+                requested_hash,
+                mdbx_persisted_block,
+                ..
+            } => {
+                if *mdbx_persisted_block == 0 {
+                    format!("parent_state_unavailable:stale_tip:parent={requested_hash:#x},mdbx_block=0")
+                } else {
+                    format!("stale_tip:parent={requested_hash:#x},mdbx_block={mdbx_persisted_block}")
+                }
+            }
+            Self::ConcurrentMutation(m) => {
+                if m.trim().is_empty() {
+                    "concurrent_mdbx_commit".to_string()
+                } else {
+                    format!("concurrent_mdbx_commit:{m}")
+                }
+            }
+            Self::MdbxUnavailable(m) => {
+                if m.trim().is_empty() {
+                    "parent_state_unavailable".to_string()
+                } else {
+                    format!("parent_state_unavailable:{m}")
+                }
+            }
+            Self::Io(m) => {
+                if m.trim().is_empty() {
+                    "mdbx_read_txn_error".to_string()
+                } else if m.starts_with("mdbx_read_txn_error") {
+                    m.clone()
+                } else {
+                    format!("mdbx_read_txn_error:{m}")
+                }
+            }
+            Self::DecodeError(m) => {
+                if m.trim().is_empty() {
+                    "mdbx_decode_error".to_string()
+                } else {
+                    format!("mdbx_decode_error:{m}")
+                }
+            }
+            Self::MissingBlockHash(n) => {
+                format!("parent_state_unavailable:missing_block_hash={n}")
+            }
+            Self::MissingSeededState {
+                kind,
+                address,
+                slot,
+            } => format!(
+                "parent_state_unavailable:missing_seeded_{kind}:address={address:?},slot={slot:?}"
+            ),
         }
     }
 }
@@ -1727,7 +1816,7 @@ impl CooperativeMdbxReader {
         let tx = self
             .env
             .begin_ro_sync()
-            .map_err(|e| StateDbError::Io(format!("begin_ro_sync: {e}")))?;
+            .map_err(|e| StateDbError::Io(format!("mdbx_read_txn_error: begin_ro_sync: {e}")))?;
         if let Some(exp) = expected_txnid {
             let cur = tx.id().unwrap_or(0);
             if cur != exp {
@@ -1766,7 +1855,7 @@ impl CooperativeMdbxReader {
         let tx = self
             .env
             .begin_ro_sync()
-            .map_err(|e| StateDbError::Io(format!("begin_ro_sync: {e}")))?;
+            .map_err(|e| StateDbError::Io(format!("mdbx_read_txn_error: begin_ro_sync: {e}")))?;
         if let Some(exp) = expected_txnid {
             let cur = tx.id().unwrap_or(0);
             if cur != exp {
@@ -1804,7 +1893,7 @@ impl CooperativeMdbxReader {
         let tx = self
             .env
             .begin_ro_sync()
-            .map_err(|e| StateDbError::Io(format!("begin_ro_sync: {e}")))?;
+            .map_err(|e| StateDbError::Io(format!("mdbx_read_txn_error: begin_ro_sync: {e}")))?;
         if let Some(exp) = expected_txnid {
             let cur = tx.id().unwrap_or(0);
             if cur != exp {
@@ -1840,7 +1929,7 @@ impl CooperativeMdbxReader {
         let tx = self
             .env
             .begin_ro_sync()
-            .map_err(|e| StateDbError::Io(format!("begin_ro_sync: {e}")))?;
+            .map_err(|e| StateDbError::Io(format!("mdbx_read_txn_error: begin_ro_sync: {e}")))?;
         let meta_txnid = tx.id().unwrap_or(0);
 
         let hashed_entries = self
