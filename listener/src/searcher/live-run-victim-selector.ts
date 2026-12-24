@@ -106,6 +106,9 @@ export interface LiveRunCatalogEntry {
   readonly windowActivated: boolean;
   readonly windowFromBlock: number | null;
   readonly windowToBlock: number | null;
+  /** Target-block window bounds (`permit.firstTargetBlock..lastTargetBlock`, fallback `windowFromBlock+1..windowToBlock+1`). */
+  readonly targetWindowFromBlock?: number | null;
+  readonly targetWindowToBlock?: number | null;
   readonly observedMinBlock: number | null;
   readonly observedMaxBlock: number | null;
   readonly shadowFilesPresent: readonly string[];
@@ -377,6 +380,17 @@ function inspectRunDirDirectly(runDir: string): LiveRunCatalogEntry | null {
 
   const winFrom = parseFiniteInt(win?.from) ?? (permit.firstTargetBlock !== null && permit.firstTargetBlock > 1 ? permit.firstTargetBlock - 1 : null);
   const winTo = parseFiniteInt(win?.to) ?? (permit.lastTargetBlock !== null && permit.lastTargetBlock > 500 ? permit.lastTargetBlock - 1 : null);
+  const winAlreadyTargetIndexed =
+    winFrom !== null && permit.firstTargetBlock !== null && winFrom === permit.firstTargetBlock;
+  const winTargetFrom =
+    winFrom !== null && winFrom > 0 ? (winAlreadyTargetIndexed ? winFrom : winFrom + 1) : null;
+  const winTargetTo =
+    winTo !== null && winTo > 0 ? (winAlreadyTargetIndexed ? winTo : winTo + 1) : null;
+  const targetWinFrom = permit.firstTargetBlock ?? winTargetFrom;
+  const targetWinTo =
+    winTargetTo !== null && permit.lastTargetBlock !== null
+      ? Math.min(permit.lastTargetBlock, winTargetTo)
+      : (winTargetTo ?? permit.lastTargetBlock);
   const strategy = typeof req?.strategy === "string" ? req.strategy : permit.mode;
 
   let releaseDir: string | null = null;
@@ -412,6 +426,8 @@ function inspectRunDirDirectly(runDir: string): LiveRunCatalogEntry | null {
     windowActivated: Boolean(win?.activated === true),
     windowFromBlock: winFrom,
     windowToBlock: winTo,
+    targetWindowFromBlock: targetWinFrom,
+    targetWindowToBlock: targetWinTo,
     observedMinBlock: evBounds.minBlock,
     observedMaxBlock: evBounds.maxBlock,
     shadowFilesPresent: Object.freeze(shadowFilesPresent),
@@ -498,6 +514,11 @@ def inspect_one(d):
     if wf is None and first_t is not None and first_t > 1: wf = first_t - 1
     wt = parse_int(win.get("to"))
     if wt is None and last_t is not None and last_t > 500: wt = last_t - 1
+    win_already_target = (wf is not None and first_t is not None and wf == first_t)
+    win_tf = (wf if win_already_target else wf + 1) if (wf is not None and wf > 0) else None
+    win_tt = (wt if win_already_target else wt + 1) if (wt is not None and wt > 0) else None
+    twf = first_t if first_t is not None else win_tf
+    twt = min(last_t, win_tt) if (last_t is not None and win_tt is not None) else (win_tt if win_tt is not None else last_t)
     rel_dir = ri_dir = edge_sha = None
     prof_p = req.get("profilePath")
     if isinstance(prof_p, str) and os.path.basename(prof_p) == "profile.json":
@@ -525,6 +546,8 @@ def inspect_one(d):
         "windowActivated": bool(win.get("activated") is True),
         "windowFromBlock": wf,
         "windowToBlock": wt,
+        "targetWindowFromBlock": twf,
+        "targetWindowToBlock": twt,
         "observedMinBlock": min_b,
         "observedMaxBlock": max_b,
         "shadowFilesPresent": shadows,

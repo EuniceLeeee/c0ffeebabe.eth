@@ -2036,8 +2036,29 @@ async function fetchTxBlockNumber(
   throw new Error(`Failed to resolve blockNumber for ${txHash}`);
 }
 
-async function runBatchTxReplayMode(values: Record<string, string | boolean | undefined>): Promise<void> {
-  const singleTx = typeof values.tx === "string" ? values.tx : undefined;
+async function runBatchTxReplayMode(
+  values: Record<string, string | boolean | string[] | undefined>,
+): Promise<void> {
+  const rawTxValues = Array.isArray(values.tx)
+    ? values.tx
+    : typeof values.tx === "string"
+      ? [values.tx]
+      : [];
+  const explicitTxHashes: string[] = [];
+  const seenExplicitTx = new Set<string>();
+  for (const rawItem of rawTxValues) {
+    for (const part of rawItem.split(",")) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const low = trimmed.toLowerCase();
+      if (!seenExplicitTx.has(low)) {
+        seenExplicitTx.add(low);
+        explicitTxHashes.push(trimmed);
+      }
+    }
+  }
+  const singleTx = explicitTxHashes.length === 1 ? explicitTxHashes[0] : undefined;
+  const hasExplicitTx = explicitTxHashes.length > 0;
   const txFile = typeof values["tx-file"] === "string" ? values["tx-file"] : undefined;
   const competitorAddr = typeof values.address === "string" ? values.address : undefined;
   const shadowLogFile = typeof values["shadow-log"] === "string" ? values["shadow-log"] : undefined;
@@ -2060,7 +2081,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
   );
 
   const explicitTargetModes = [
-    Boolean(singleTx),
+    hasExplicitTx,
     Boolean(txFile),
     Boolean(competitorAddr),
     Boolean(shadowLogFile),
@@ -2303,15 +2324,14 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       diffLiveRunGapReports,
       exportLiveRunRegressionFixture,
       formatLiveRunGapReport,
-      loadCatalogPoolStatusForRun,
+      loadCatalogMetadataForRun,
       parseBackrunSourceFilter,
       parseStrategyKindFilter,
     } = await import("./live-run-gap-report.js");
     const { resolveLiveRunSelection } = await import("./live-run-victim-selector.js");
     const strategyKinds = parseStrategyKindFilter(rawStrategyKind);
     const backrunSources = parseBackrunSourceFilter(rawBackrunSource);
-    const filterTxHashes: string[] = [];
-    if (singleTx) filterTxHashes.push(singleTx);
+    const filterTxHashes: string[] = [...explicitTxHashes];
     if (txFile) {
       for (const line of readFileSync(resolve(txFile), "utf8").split(/\r?\n/)) {
         const trimmed = line.trim();
@@ -2323,7 +2343,8 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         ? [values.address.trim()]
         : undefined;
     const resolvedRun = resolveLiveRunSelection({ spec: liveRunSpec, runsRoot: liveRunsRoot });
-    sharedLiveRunCatalogPoolStatus = loadCatalogPoolStatusForRun({ runInfo: resolvedRun });
+    const loadedCatalogMeta = loadCatalogMetadataForRun({ runInfo: resolvedRun });
+    sharedLiveRunCatalogPoolStatus = loadedCatalogMeta.catalogPoolStatus;
     const report = await buildLiveRunGapReport({
       spec: liveRunSpec,
       rpcUrl,
@@ -2339,6 +2360,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
       includeFilteredDrops,
       foldingPolicy: sharedFoldingPolicy,
       catalogPoolStatus: sharedLiveRunCatalogPoolStatus,
+      edgeIdToPoolAddress: loadedCatalogMeta.edgeIdToPoolAddress,
       blockCache: sharedBlockCache,
       ...(filterTxHashes.length > 0 ? { filterTxHashes } : {}),
       ...(filterAddresses ? { filterAddresses } : {}),
@@ -3587,7 +3609,7 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
 
     const useDirectTargetTxPipeline =
       unifiedGapReport !== null ||
-      singleTx !== undefined ||
+      hasExplicitTx ||
       txFile !== undefined ||
       competitorAddr !== undefined;
 
@@ -4620,19 +4642,24 @@ async function runBatchTxReplayMode(values: Record<string, string | boolean | un
         txEntries.length = limit;
       }
     } else {
-      const txHashes = txFile
-        ? readFileSync(resolve(txFile), "utf8")
-            .split(/\r?\n/)
-            .map((line) => line.trim().toLowerCase())
-            .filter((line) => /^0x[0-9a-f]{64}$/.test(line))
-        : await fetchCompetitorTxHashes({
-            rpcUrl,
-            txHash: singleTx,
-            address: competitorAddr,
-            limit,
-            maxBlock: addressMaxBlock,
-            blockCache,
-          });
+      const txHashes = hasExplicitTx
+        ? explicitTxHashes.map((h) => {
+            assert(/^0x[0-9a-fA-F]{64}$/.test(h), `Invalid --tx hash: ${h}`);
+            return h.toLowerCase();
+          })
+        : txFile
+          ? readFileSync(resolve(txFile), "utf8")
+              .split(/\r?\n/)
+              .map((line) => line.trim().toLowerCase())
+              .filter((line) => /^0x[0-9a-f]{64}$/.test(line))
+          : await fetchCompetitorTxHashes({
+              rpcUrl,
+              txHash: singleTx,
+              address: competitorAddr,
+              limit,
+              maxBlock: addressMaxBlock,
+              blockCache,
+            });
 
       const resolvedEntries: Array<{ readonly txHash: string; readonly blockNumber: number }> = new Array(
         txHashes.length,
@@ -5129,7 +5156,7 @@ async function main(): Promise<void> {
       "state-stream-frames-file": { type: "string" },
       "mev-share-frames-file": { type: "string" },
       "no-state-stream-replay": { type: "boolean" },
-      tx: { type: "string" },
+      tx: { type: "string", multiple: true },
       "tx-file": { type: "string" },
       address: { type: "string" },
       "shadow-log": { type: "string" },
@@ -5210,7 +5237,7 @@ async function main(): Promise<void> {
   }
 
   if (
-    values.tx !== undefined ||
+    (Array.isArray(values.tx) && values.tx.length > 0) ||
     values["tx-file"] !== undefined ||
     values.address !== undefined ||
     values["shadow-log"] !== undefined ||

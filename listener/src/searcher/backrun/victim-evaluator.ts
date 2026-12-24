@@ -1732,7 +1732,7 @@ export class VictimOverlayEvaluator {
         ...(input.onRound2Measured ? { onRound2Measured: input.onRound2Measured } : {}),
         ensureStandbyBeforeEnumerate: true,
         onlyImprovedSignals: false,
-        maxRound2EdgesOverride: input.maxProbeEdges ?? 60,
+        maxRound2EdgesOverride: input.maxProbeEdges ?? 400,
         allowFullDependencyProbe: true,
         dispatchWaveReady: input.onWaveReady ?? this.opts.onWaveReady,
         claimPromise: undefined,
@@ -2350,12 +2350,16 @@ export class VictimOverlayEvaluator {
           }
         }
       }
+      const postVictimQuotedIds = new Set<string>(postVictimQuotes.map((q) => q.edgeId));
       const effectiveDisabledIds = new Set<string>([
         ...(disabledOverlayEdgeIds ?? []),
         ...failedEdgeIds,
         ...cappedEdgeIds,
-        ...allDedupCandidates.filter((eid) => !postVictimQuotes.some((q) => q.edgeId === eid)),
+        ...allDedupCandidates.filter((eid) => !postVictimQuotedIds.has(eid)),
       ]);
+      for (const eid of postVictimQuotedIds) {
+        effectiveDisabledIds.delete(eid);
+      }
       if (ensureStandbyBeforeEnumerate && postVictimQuotes.length > 0) {
         this.opts.graph.ensureStandbySlots(
           postVictimQuotes.map((q) => q.edgeId),

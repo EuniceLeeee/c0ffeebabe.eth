@@ -2198,7 +2198,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         snapshot: input.snapshot,
         head: evalHead,
         graphGeneration: startGraphGen,
-        expandRelatedEdgeIds: (ids) => graph.expandRelatedEdgeIds(ids),
+        expandRelatedEdgeIds: (ids) => graph.expandRelatedEdgeIds(ids, { includeExecutionResources: false }),
         resolveEdgesForAddresses: (addresses, opts) => {
           const r = resolveStateStreamEdgesInternal({
             pricedAddresses: addresses,
@@ -2226,7 +2226,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         streamCache.commitMeasurement(
           prepared,
           { quotes: [], attemptedEdgeIds: [], failedEdgeIds: [], deferredEdgeIds: [], cappedEdgeIds: [], round2Ms: 0 },
-          (ids) => graph.expandRelatedEdgeIds(ids),
+          (ids) => graph.expandRelatedEdgeIds(ids, { includeExecutionResources: false }),
         );
         return {
           victimTxHash: evalTxHash,
@@ -2304,7 +2304,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
           streamCache.commitMeasurement(
             prepared,
             { quotes: [], attemptedEdgeIds: [], failedEdgeIds: [], deferredEdgeIds: [], cappedEdgeIds: [], round2Ms: 0 },
-            (ids) => graph.expandRelatedEdgeIds(ids),
+            (ids) => graph.expandRelatedEdgeIds(ids, { includeExecutionResources: false }),
           );
           return {
             victimTxHash: evalTxHash,
@@ -2380,7 +2380,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
               evalState.committedOverlay = streamCache.commitMeasurement(
                 prepared,
                 measured,
-                (ids) => graph.expandRelatedEdgeIds(ids),
+                (ids) => graph.expandRelatedEdgeIds(ids, { includeExecutionResources: false }),
               );
               evalState.unwitnessedEdges += streamCache.unwitnessedFallbacks - prevUnwitnessed;
             },

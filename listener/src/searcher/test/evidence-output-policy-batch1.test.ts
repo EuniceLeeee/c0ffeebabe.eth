@@ -663,7 +663,7 @@ test("Batch 1 B: State-Stream policy forwarding preserves all 9 fields & policyF
   assert.equal(resDefaults.effectivePolicy.policySource, "production-defaults");
   assert.equal(resDefaults.effectivePolicy.minBidStepBps, 500);
   assert.equal(resDefaults.effectivePolicy.minBidStepWei, "5000000000000");
-  assert.equal(resDefaults.effectivePolicy.maxReplacementsPerBlock, 24);
+  assert.equal(resDefaults.effectivePolicy.maxReplacementsPerBlock, 64);
   assert.equal(resDefaults.effectivePolicy.maxSameSnapshotUpgrades, 1);
   assert.equal(resDefaults.effectivePolicy.policyFieldSources.maxSameSnapshotUpgrades, "production-defaults");
 

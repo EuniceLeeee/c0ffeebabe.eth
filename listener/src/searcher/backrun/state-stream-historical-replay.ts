@@ -19,6 +19,7 @@ import {
   DEFAULT_STATE_STREAM_FRAMES_MAX_BYTES,
   DEFAULT_STATE_STREAM_FRAMES_MAX_PER_BLOCK,
   DEFAULT_STATE_STREAM_MAX_PROBE_EDGES,
+  DEFAULT_STATE_STREAM_MAX_REPLACEMENTS_PER_BLOCK,
   DEFAULT_STATE_STREAM_SLOT_CUTOFF_GRACE_MS,
   DEFAULT_STATE_STREAM_SUBMITTED_FRAMES_MAX_BYTES,
   LatestWinsStateStreamRunner,
@@ -2040,7 +2041,10 @@ export async function replayHistoricalStateStream(input: {
     parseOptionalPolicyBigInt(callerMinBidStepWeiRaw, 5_000_000_000_000n),
   );
   const maxReplacementsPerBlock =
-    diagPolicy?.maxReplacementsPerBlock ?? recPolicy?.maxReplacementsPerBlock ?? callerMaxReplacements ?? 24;
+    diagPolicy?.maxReplacementsPerBlock ??
+    recPolicy?.maxReplacementsPerBlock ??
+    callerMaxReplacements ??
+    DEFAULT_STATE_STREAM_MAX_REPLACEMENTS_PER_BLOCK;
   const maxSameSnapshotUpgrades =
     diagPolicy?.maxSameSnapshotUpgrades ?? recPolicy?.maxSameSnapshotUpgrades ?? callerMaxSameSnapshotUpgrades ?? 1;
   const requireTrustedMetadata =

@@ -230,6 +230,7 @@ export interface UnifiedGapOpportunity {
   readonly pools: readonly WinnerPoolClassification[];
   readonly streamPushedForPool: boolean;
   readonly ourTraceSummary: string | null;
+  readonly builderStatsSummary?: string | null;
   readonly detail: string;
 }
 
@@ -300,6 +301,8 @@ export interface LiveRunGapReport {
     readonly getBlockReceipts: number;
     readonly debugTraceBlockByNumber: number;
   };
+  /** Block numbers whose block call-trace RPC still returned null after retries (coinbase transfers incomplete). */
+  readonly traceFailedBlocks: readonly number[];
   readonly stateStreamPushedBlocksCovered: number;
   readonly flightRecorderStalls: FlightRecorderStallSummary | null;
   readonly summary: {
@@ -410,15 +413,44 @@ function normalizeObservedEntrySource(raw: string | undefined | null): UnifiedEn
 }
 
 /**
- * Loads structured catalog & quarantine metadata (`poolAddress -> { quarantined, selectors, protocol }`)
- * from a live run's sealed release / staged Ready input (`edge-touch-bindings.ndjson.gz` `q: true` is
- * authoritative; `candidate-instances.ndjson.gz` / `claim-instances.ndjson.gz` / `sql-live-input.json`
- * enrich selectors & protocol).
+ * Normalizes builder endpoint names (e.g. `titan-eu`, `bombora`) and on-chain block builder labels
+ * (e.g. `titan`, `bombora.build`, `rsync-builder.xyz`, `BuilderNet`, `Quasar (quasar.win)`) into a
+ * canonical builder-family key for cross-builder isolation checks.
  */
-export function loadCatalogPoolStatusForRun(input: {
+export function normalizeBuilderFamily(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const s = raw.trim().toLowerCase();
+  if (!s || s === "unknown") return null;
+  if (s.includes("titan")) return "titan";
+  if (s.includes("bombora") || s.includes("rsync")) return "bombora";
+  if (s.includes("buildernet")) return "buildernet";
+  if (s.includes("beaver")) return "beaverbuild";
+  if (s.includes("flashbots")) return "flashbots";
+  if (s.includes("quasar")) return "quasar";
+  if (s.includes("eureka")) return "eureka";
+  if (s.includes("ethgas")) return "ethgas";
+  if (s.includes("ultrasound")) return "ultrasound";
+  if (s.includes("boba")) return "boba";
+  if (s.includes("lido")) return "lido-mev";
+  return s;
+}
+
+export interface LoadedCatalogMetadataForRun {
+  readonly catalogPoolStatus: Map<string, CatalogPoolStatusEntry>;
+  /** Exact `candidateInstanceKey` / `canonicalEdgeId` (`candidate-edge:v1:<sha256>`) -> lowercase `poolAddress`. */
+  readonly edgeIdToPoolAddress: Map<string, string>;
+}
+
+/**
+ * Loads structured catalog & quarantine metadata (`poolAddress -> { quarantined, selectors, protocol }`)
+ * AND the exact `edgeId -> poolAddress` lookup map from a live run's sealed release / staged Ready input
+ * (`edge-touch-bindings.ndjson.gz` `q: true` is authoritative; `candidate-instances.ndjson.gz` /
+ * `claim-instances.ndjson.gz` / `sql-live-input.json` enrich selectors, protocol, and edge-to-pool mapping).
+ */
+export function loadCatalogMetadataForRun(input: {
   readonly runInfo: Pick<ResolvedLiveRunInfo, "runDir" | "releaseDir" | "runtimeInputDir" | "runtimeInputEdgeSha256">;
   readonly readyStageRootDir?: string;
-}): Map<string, CatalogPoolStatusEntry> {
+}): LoadedCatalogMetadataForRun {
   interface MutableMeta {
     selectors: Set<string>;
     protocol?: string;
@@ -428,6 +460,7 @@ export function loadCatalogPoolStatusForRun(input: {
     catQuarantined: number;
   }
   const byPool = new Map<string, MutableMeta>();
+  const edgeIdToPoolAddress = new Map<string, string>();
   const quarantinedEdgeKeys = new Set<string>();
   const getOrCreate = (addr: string): MutableMeta => {
     const low = addr.toLowerCase();
@@ -501,9 +534,16 @@ export function loadCatalogPoolStatusForRun(input: {
         ? row.candidateInstanceKey
         : typeof row.canonicalEdgeId === "string"
           ? row.canonicalEdgeId
-          : typeof row.key === "string"
-            ? row.key
-            : null;
+          : typeof row.claimInstanceKey === "string"
+            ? row.claimInstanceKey
+            : typeof row.edgeId === "string"
+              ? row.edgeId
+              : typeof row.key === "string"
+                ? row.key
+                : null;
+    if (edgeKey && edgeKey.length > 0 && !edgeIdToPoolAddress.has(edgeKey)) {
+      edgeIdToPoolAddress.set(edgeKey, low);
+    }
     const isQ = row.q === true || row.quarantined === true || (edgeKey !== null && quarantinedEdgeKeys.has(edgeKey));
     if (isQ) m.catQuarantined++;
     else m.catActive++;
@@ -662,7 +702,163 @@ export function loadCatalogPoolStatusForRun(input: {
       }),
     );
   }
+  return { catalogPoolStatus: out, edgeIdToPoolAddress };
+}
+
+/**
+ * Loads structured catalog & quarantine metadata (`poolAddress -> { quarantined, selectors, protocol }`)
+ * from a live run's sealed release / staged Ready input.
+ */
+export function loadCatalogPoolStatusForRun(input: {
+  readonly runInfo: Pick<ResolvedLiveRunInfo, "runDir" | "releaseDir" | "runtimeInputDir" | "runtimeInputEdgeSha256">;
+  readonly readyStageRootDir?: string;
+}): Map<string, CatalogPoolStatusEntry> {
+  return loadCatalogMetadataForRun(input).catalogPoolStatus;
+}
+
+interface BlockBuilderStatsAcc {
+  readonly byBuilder: Map<
+    string,
+    {
+      passCount: number;
+      maxBuilderPaymentWei: bigint;
+      pammStatuses: Set<string>;
+      otherStatuses: Map<string, number>;
+      errorCount: number;
+    }
+  >;
+}
+
+/**
+ * Loads `builder_stats_snapshot` rows from `events.jsonl` indexed by target block so submitted
+ * State-Stream opportunities surface Titan `SimulationPass` / `builderPayment` / `pammStatus` directly.
+ */
+function loadBuilderStatsByBlockForRun(
+  runInfo: ResolvedLiveRunInfo,
+  targetBlocks: ReadonlySet<number>,
+): ReadonlyMap<number, BlockBuilderStatsAcc> {
+  const out = new Map<number, BlockBuilderStatsAcc>();
+  const eventsPath = join(runInfo.runDir, "events.jsonl");
+  if (runInfo.usedSudoReader || !existsSync(eventsPath)) return out;
+  try {
+    for (const rawLine of readFileSync(eventsPath, "utf8").split(/\r?\n/)) {
+      if (!rawLine || !rawLine.includes("builder_stats_snapshot")) continue;
+      try {
+        const obj = JSON.parse(rawLine) as Record<string, unknown>;
+        if (obj.type !== "builder_stats_snapshot") continue;
+        const tb = Number(obj.target_block ?? obj.targetBlock ?? 0);
+        if (!Number.isSafeInteger(tb) || tb <= 0) continue;
+        if (targetBlocks.size > 0 && !targetBlocks.has(tb)) continue;
+        const builder = normalizeBuilderFamily(String(obj.builder ?? "")) ?? String(obj.builder ?? "unknown").toLowerCase();
+        let blkAcc = out.get(tb);
+        if (!blkAcc) {
+          blkAcc = { byBuilder: new Map() };
+          out.set(tb, blkAcc);
+        }
+        let bAcc = blkAcc.byBuilder.get(builder);
+        if (!bAcc) {
+          bAcc = {
+            passCount: 0,
+            maxBuilderPaymentWei: 0n,
+            pammStatuses: new Set<string>(),
+            otherStatuses: new Map<string, number>(),
+            errorCount: 0,
+          };
+          blkAcc.byBuilder.set(builder, bAcc);
+        }
+        const resObj =
+          obj.result && typeof obj.result === "object" && !Array.isArray(obj.result)
+            ? (obj.result as Record<string, unknown>)
+            : null;
+        if (resObj && typeof resObj.status === "string" && resObj.status) {
+          if (resObj.status === "SimulationPass") {
+            bAcc.passCount++;
+          } else {
+            bAcc.otherStatuses.set(resObj.status, (bAcc.otherStatuses.get(resObj.status) ?? 0) + 1);
+          }
+          const payWei = parseHexBigIntSafe(resObj.builderPayment);
+          if (payWei > bAcc.maxBuilderPaymentWei) bAcc.maxBuilderPaymentWei = payWei;
+          if (typeof resObj.pammStatus === "string" && resObj.pammStatus.trim()) {
+            bAcc.pammStatuses.add(resObj.pammStatus.trim());
+          }
+        } else {
+          bAcc.errorCount++;
+        }
+      } catch {
+        // ignore malformed line
+      }
+    }
+  } catch {
+    // non-fatal
+  }
   return out;
+}
+
+function formatBlockBuilderStatsSummary(
+  statsByBlock: ReadonlyMap<number, BlockBuilderStatsAcc>,
+  blockNumber: number,
+  filterBuilderFamilies?: ReadonlySet<string>,
+): string | null {
+  const blkAcc = statsByBlock.get(blockNumber);
+  if (!blkAcc || blkAcc.byBuilder.size === 0) return null;
+  const parts: string[] = [];
+  for (const [builder, acc] of blkAcc.byBuilder.entries()) {
+    if (filterBuilderFamilies && filterBuilderFamilies.size > 0 && !filterBuilderFamilies.has(builder)) {
+      continue;
+    }
+    const sub: string[] = [];
+    if (acc.passCount > 0) {
+      const pammStr = acc.pammStatuses.size > 0 ? `,pamm=${[...acc.pammStatuses].sort().join("+")}` : "";
+      sub.push(`SimulationPass=${acc.passCount}(maxPay=${weiToUeth(acc.maxBuilderPaymentWei).toFixed(2)}uETH${pammStr})`);
+    }
+    for (const [st, cnt] of [...acc.otherStatuses.entries()].sort((a, b) => b[1] - a[1]).slice(0, 2)) {
+      sub.push(`${st}=${cnt}`);
+    }
+    if (acc.errorCount > 0) sub.push(`err=${acc.errorCount}`);
+    if (sub.length > 0) parts.push(`${builder}:${sub.join(",")}`);
+  }
+  return parts.length > 0 ? parts.join("; ") : null;
+}
+
+function summarizeStateStreamTracesForBlock(
+  flightRecorder: LoadedLiveRunFlightRecorder,
+  blockNumber: number,
+  preferredBuilderFamily?: string | null,
+): { readonly summary: string | null; readonly allFilteredOrTimeout: boolean } {
+  if (!flightRecorder.available) return { summary: null, allFilteredOrTimeout: false };
+  const traces = flightRecorder.byTargetBlock.get(blockNumber);
+  if (!traces || traces.length === 0) return { summary: null, allFilteredOrTimeout: false };
+  const ssTraces = traces.filter((t) => t.kind === "state_stream");
+  if (ssTraces.length === 0) return { summary: null, allFilteredOrTimeout: false };
+
+  const byStream = new Map<string, Map<string, number>>();
+  const matchingStreamTraces: FlightRecorderRunTrace[] = [];
+  for (const tr of ssTraces) {
+    const stream = tr.streamName ?? tr.source ?? "state-stream";
+    let stallMap = byStream.get(stream);
+    if (!stallMap) {
+      stallMap = new Map<string, number>();
+      byStream.set(stream, stallMap);
+    }
+    const label = tr.stallCode !== STALL_CODE.OK ? tr.stallName : (tr.outcome || "ok");
+    stallMap.set(label, (stallMap.get(label) ?? 0) + 1);
+    if (preferredBuilderFamily && normalizeBuilderFamily(stream) === preferredBuilderFamily) {
+      matchingStreamTraces.push(tr);
+    }
+  }
+  const streamParts: string[] = [];
+  for (const [stream, stallMap] of [...byStream.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const topStalls = [...stallMap.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 3)
+      .map(([name, cnt]) => `${name}=${cnt}`)
+      .join(",");
+    streamParts.push(`${stream}:${topStalls}`);
+  }
+  const evalSet = matchingStreamTraces.length > 0 ? matchingStreamTraces : ssTraces;
+  const allFilteredOrTimeout =
+    evalSet.length > 0 && evalSet.every((tr) => FILTERED_OR_TIMEOUT_STALL_CODES.has(tr.stallCode));
+  return { summary: streamParts.join("; "), allFilteredOrTimeout };
 }
 
 /**
@@ -848,6 +1044,8 @@ export interface BuildLiveRunGapReportInput {
   readonly botvmAddress?: string;
   readonly foldingPolicy?: FamilyCallFoldingPolicy;
   readonly catalogPoolStatus?: ReadonlyMap<string, CatalogPoolStatusEntry>;
+  /** Optional pre-loaded `candidateInstanceKey -> poolAddress` lookup map from `loadCatalogMetadataForRun`. */
+  readonly edgeIdToPoolAddress?: ReadonlyMap<string, string>;
   readonly blockCache?: BlockRpcCache;
   readonly readyStageRootDir?: string;
   /** Unified TargetTxSelector mode (`bundled | seen | block-bribed-atomic`, default `block-bribed-atomic`). */
@@ -974,10 +1172,12 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
 
   let firstBlock =
     input.fromBlock ??
+    runInfo.targetWindowFromBlock ??
     loadedBundled.effectiveFromBlock ??
     (allCandidateBlocks.length > 0 ? Math.min(...allCandidateBlocks) : 0);
   let lastBlock =
     input.toBlock ??
+    runInfo.targetWindowToBlock ??
     loadedBundled.effectiveToBlock ??
     (allCandidateBlocks.length > 0 ? Math.max(...allCandidateBlocks) : 0);
 
@@ -986,13 +1186,35 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
     firstBlock = lastBlock - maxBlocks + 1;
   }
 
-  const catalogPoolStatus =
-    input.catalogPoolStatus ??
-    loadCatalogPoolStatusForRun({
+  let catalogPoolStatus: ReadonlyMap<string, CatalogPoolStatusEntry>;
+  let edgeIdToPoolAddress: ReadonlyMap<string, string>;
+  if (input.catalogPoolStatus && input.edgeIdToPoolAddress) {
+    catalogPoolStatus = input.catalogPoolStatus;
+    edgeIdToPoolAddress = input.edgeIdToPoolAddress;
+  } else if (!input.catalogPoolStatus) {
+    const loadedMeta = loadCatalogMetadataForRun({
       runInfo,
       readyStageRootDir: input.readyStageRootDir,
     });
+    catalogPoolStatus = loadedMeta.catalogPoolStatus;
+    edgeIdToPoolAddress = input.edgeIdToPoolAddress ?? loadedMeta.edgeIdToPoolAddress;
+  } else {
+    catalogPoolStatus = input.catalogPoolStatus;
+    edgeIdToPoolAddress =
+      stateStreamShadowClues.length > 0 || activeSubmissionGroups.length > 0
+        ? loadCatalogMetadataForRun({
+            runInfo,
+            readyStageRootDir: input.readyStageRootDir,
+          }).edgeIdToPoolAddress
+        : new Map<string, string>();
+  }
   const knownCatalogAddresses = new Set<string>(catalogPoolStatus.keys());
+  const resolvePoolAddressForEdgeId = (edgeId: string): string | null => {
+    const mapped = edgeIdToPoolAddress.get(edgeId);
+    if (mapped) return mapped;
+    const m = edgeId.match(/0x[0-9a-fA-F]{40}/);
+    return m ? m[0].toLowerCase() : null;
+  };
   const ourWallets = resolveOurWalletAddresses(runInfo, input.ourWallet, input.botvmAddress);
 
   // Single-pass block scan delegated to canonical `competitor-triage.ts` (ZERO trace RPC in this file).
@@ -1014,6 +1236,8 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
   const scannedBlocks = scanRes.blocks;
   const txIndexByHash = scanRes.txByHash;
   const rpcCallCounts = scanRes.rpcCallCounts;
+  const traceFailedBlocks = scanRes.traceFailedBlocks;
+  const builderStatsByBlock = loadBuilderStatsByBlockForRun(runInfo, blockNumberSet);
 
   // Orderflow journal + unified pricedAddresses (`state-stream-frames.jsonl` ∪ `orderflow-journal` ∪ `FlightRecorder`)
   let journalDir: string | null = null;
@@ -1301,6 +1525,8 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
     readonly ourGrossWei: string;
     readonly ourGasUsed: string;
     readonly targetPoolAddresses: ReadonlySet<string>;
+    /** Canonical builder families (e.g. `titan`, `bombora`, `buildernet`) this submission was actually sent to. */
+    readonly builderFamilies: ReadonlySet<string>;
   }
 
   // Deduplicate state-stream shadow clues per (streamName, targetBlock)
@@ -1311,6 +1537,7 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
     bestGrossWei: bigint;
     bestGasUsed: bigint;
     readonly poolAddresses: Set<string>;
+    readonly builderFamilies: Set<string>;
   }
   const ssSubsByKey = new Map<string, StateStreamSubAcc>();
   for (const clue of stateStreamShadowClues) {
@@ -1326,6 +1553,7 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
         bestGrossWei: 0n,
         bestGasUsed: 0n,
         poolAddresses: new Set<string>(),
+        builderFamilies: new Set<string>(),
       };
       ssSubsByKey.set(key, acc);
     }
@@ -1339,8 +1567,22 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
       acc.bestGasUsed = gas;
     }
     for (const edgeId of clue.edgeIds ?? []) {
-      const m = edgeId.match(/0x[0-9a-fA-F]{40}/);
-      if (m) acc.poolAddresses.add(m[0].toLowerCase());
+      const resolvedPool = resolvePoolAddressForEdgeId(edgeId);
+      if (resolvedPool) acc.poolAddresses.add(resolvedPool);
+    }
+    const acceptedResults = (clue.builderResults ?? []).filter((r) => r.accepted);
+    const builderSources =
+      acceptedResults.length > 0
+        ? acceptedResults.map((r) => r.builder)
+        : (clue.builderResults ?? []).length > 0
+          ? clue.builderResults.map((r) => r.builder)
+          : (clue.builders ?? []);
+    for (const b of builderSources) {
+      const fam = normalizeBuilderFamily(b);
+      if (fam) acc.builderFamilies.add(fam);
+    }
+    if (acc.builderFamilies.size === 0 && /titan/i.test(streamName)) {
+      acc.builderFamilies.add("titan");
     }
   }
 
@@ -1353,8 +1595,8 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
       "public-mempool";
     const poolSet = new Set<string>();
     for (const eid of grp.edgeIds) {
-      const m = eid.match(/0x[0-9a-fA-F]{40}/);
-      if (m) poolSet.add(m[0].toLowerCase());
+      const resolvedPool = resolvePoolAddressForEdgeId(eid);
+      if (resolvedPool) poolSet.add(resolvedPool);
     }
     allSubmissions.push({
       kind: "victim_backrun",
@@ -1368,6 +1610,7 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
       ourGrossWei: grp.bestBidGrossWei,
       ourGasUsed: grp.bestBidGasUsed,
       targetPoolAddresses: poolSet,
+      builderFamilies: new Set<string>(),
     });
   }
   for (const acc of ssSubsByKey.values()) {
@@ -1383,6 +1626,7 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
       ourGrossWei: acc.bestGrossWei.toString(),
       ourGasUsed: acc.bestGasUsed.toString(),
       targetPoolAddresses: acc.poolAddresses,
+      builderFamilies: acc.builderFamilies,
     });
   }
 
@@ -1578,8 +1822,24 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
       continue;
     }
 
-    // State-stream submission matching
+    // State-stream submission matching (builder-isolated + pool-resolved, fail-closed on empty pools)
     const blk = scannedBlocks.get(sub.minTargetBlock);
+    const blockBuilderFamily = blk ? normalizeBuilderFamily(blk.blockBuilder) : null;
+    const builderMismatch = Boolean(
+      blk &&
+        sub.builderFamilies.size > 0 &&
+        blockBuilderFamily !== null &&
+        !sub.builderFamilies.has(blockBuilderFamily),
+    );
+    const pushedOnTargetBlock = unifiedPricedByBlock.get(sub.minTargetBlock);
+    const streamSpecificTargets = new Set<string>();
+    for (const p of sub.targetPoolAddresses) {
+      if (pushedOnTargetBlock?.has(p) || allPricedAddressesAcrossRun.has(p)) {
+        streamSpecificTargets.add(p);
+      }
+    }
+    const effectiveMatchPools =
+      streamSpecificTargets.size > 0 ? streamSpecificTargets : sub.targetPoolAddresses;
     let bestTx: ScannedBlockTxEntry | null = null;
     let bestAtomic: boolean | null = null;
     if (blk) {
@@ -1590,10 +1850,9 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
           bestAtomic = true;
           break;
         }
-        const overlaps =
-          sub.targetPoolAddresses.size === 0
-            ? tx.nonTokenPools.some((p) => knownCatalogAddresses.has(p))
-            : tx.nonTokenPools.some((p) => sub.targetPoolAddresses.has(p));
+        if (builderMismatch) continue;
+        if (effectiveMatchPools.size === 0) continue;
+        const overlaps = tx.nonTokenPools.some((p) => effectiveMatchPools.has(p));
         if (!overlaps) continue;
         const atomic = isStrictAtomic(tx);
         if (
@@ -1612,6 +1871,16 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
       attachSubmissionToTx(bestTx.txHash, sub);
     } else {
       const pools = bestTx ? classifyTxPools(bestTx) : [];
+      const ssBlockTrace = summarizeStateStreamTracesForBlock(
+        flightRecorder,
+        sub.minTargetBlock,
+        normalizeBuilderFamily(sub.channel),
+      );
+      const ssBuilderStats = formatBlockBuilderStatsSummary(
+        builderStatsByBlock,
+        sub.minTargetBlock,
+        sub.builderFamilies.size > 0 ? sub.builderFamilies : undefined,
+      );
       const gapVerdict: UnifiedGapVerdict =
         bestTx && isOurTx(bestTx)
           ? "WE_WON"
@@ -1628,6 +1897,13 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
             : bestAtomic === true
               ? "COMPETITION_LOST_ATOMIC"
               : "COMPETITION_LOST_NON_ATOMIC";
+      const unmatchedDetailBase = bestTx
+        ? "rival_failed_strict_closed_loop_atomic"
+        : builderMismatch
+          ? `builder_mismatch(sent=${[...sub.builderFamilies].sort().join(",")},mined=${blk?.blockBuilder ?? "unknown"})`
+          : effectiveMatchPools.size === 0
+            ? "unresolved_submission_edge_pools"
+            : "no_onchain_arb_on_target_block";
       unlinkedSubmissionOpportunities.push(
         Object.freeze({
           blockNumber: sub.minTargetBlock,
@@ -1660,8 +1936,9 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
           ourMaxTargetBlock: sub.maxTargetBlock,
           pools: Object.freeze(pools),
           streamPushedForPool: true,
-          ourTraceSummary: null,
-          detail: bestTx ? "rival_failed_strict_closed_loop_atomic" : "no_onchain_arb_on_target_block",
+          ourTraceSummary: ssBlockTrace.summary,
+          ...(ssBuilderStats ? { builderStatsSummary: ssBuilderStats } : {}),
+          detail: ssBuilderStats ? `${unmatchedDetailBase} | stats=${ssBuilderStats}` : unmatchedDetailBase,
         }),
       );
       matchedSubmissions.add(sub);
@@ -1904,9 +2181,33 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
 
     // Single mutually-exclusive `gapVerdict`
     const frTrace = lookupFlightRecorderTrace(flightRecorder, victimTxHash);
+    const isStateStreamRelevant =
+      entrySource === "state-stream" ||
+      backrunTriggerSources.includes("state-stream") ||
+      touchesKnownStateStreamPool;
+    const ssBlockTrace = isStateStreamRelevant
+      ? summarizeStateStreamTracesForBlock(flightRecorder, blkNum, normalizeBuilderFamily(blk.blockBuilder))
+      : { summary: null, allFilteredOrTimeout: false };
     const traceSummary = frTrace
       ? `${frTrace.source}:${frTrace.terminalStage}:${frTrace.stallName}(${frTrace.totalMs}ms)`
-      : null;
+      : ssBlockTrace.summary;
+    const linkedBuilderFamilies = new Set<string>();
+    for (const ls of linkedSubs) {
+      for (const bf of ls.builderFamilies) linkedBuilderFamilies.add(bf);
+    }
+    const builderStatsSummary =
+      linkedSub || isStateStreamRelevant
+        ? formatBlockBuilderStatsSummary(
+            builderStatsByBlock,
+            blkNum,
+            linkedBuilderFamilies.size > 0
+              ? linkedBuilderFamilies
+              : (() => {
+                  const f = normalizeBuilderFamily(blk.blockBuilder);
+                  return f ? new Set<string>([f]) : undefined;
+                })(),
+          )
+        : null;
 
     let gapVerdict: UnifiedGapVerdict;
     let competitionVerdict: BinaryCompetitionVerdict | undefined;
@@ -1926,16 +2227,17 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
         linkedSubs.length > 1
           ? ` (merged ${linkedSubs.length} submissions: ${[...new Set(linkedSubs.map((s) => s.channel))].join("+")})`
           : "";
+      const statsNote = builderStatsSummary ? ` | stats=${builderStatsSummary}` : "";
       if (targetMissed) {
         gapVerdict = "LOSS_TARGET_BLOCK_MISSED";
         entryNotReceivedSubTag = "target_block_missed";
-        detail = `block=${blkNum} outside [${linkedSub.minTargetBlock}..${linkedSub.maxTargetBlock}]${siblingNote}`;
+        detail = `block=${blkNum} outside [${linkedSub.minTargetBlock}..${linkedSub.maxTargetBlock}]${siblingNote}${statsNote}`;
       } else if (atomic) {
         gapVerdict = "COMPETITION_LOST_ATOMIC";
-        detail = `ourBid=${linkedSub.ourBidWei} rivalPay=${tx.totalBuilderPaymentWei}${siblingNote}`;
+        detail = `ourBid=${linkedSub.ourBidWei} rivalPay=${tx.totalBuilderPaymentWei}${siblingNote}${statsNote}`;
       } else {
         gapVerdict = "COMPETITION_LOST_NON_ATOMIC";
-        detail = `rival_failed_strict_closed_loop_atomic${siblingNote}`;
+        detail = `rival_failed_strict_closed_loop_atomic${siblingNote}${statsNote}`;
       }
     } else {
       const hasQuarantined = pools.some((p) => p.status === "quarantined");
@@ -1953,13 +2255,13 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
         gapVerdict = "LOSS_QUARANTINED_POOL";
         detail = `quarantined=${pools
           .filter((p) => p.status === "quarantined")
-          .map((p) => p.address.slice(0, 10))
+          .map((p) => p.address)
           .join(",")}`;
       } else if (hasUncovered) {
         gapVerdict = "LOSS_UNCOVERED_POOL";
         detail = `uncovered=${pools
           .filter((p) => p.status === "uncovered")
-          .map((p) => p.address.slice(0, 10))
+          .map((p) => p.address)
           .join(",")}`;
       } else if (isBlind) {
         gapVerdict = "LOSS_ENTRY_NOT_RECEIVED";
@@ -1973,14 +2275,19 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
         gapVerdict = "LOSS_ENTRY_NOT_RECEIVED";
         entryNotReceivedSubTag = "stream_not_pushed";
         detail = "active_pool_not_in_unified_pricedAddresses";
-      } else if (victimWasFiltered || traceWasFilteredOrTimeout) {
+      } else if (victimWasFiltered || traceWasFilteredOrTimeout || (!victimTxHash && ssBlockTrace.allFilteredOrTimeout)) {
         gapVerdict = "LOSS_FILTERED_OR_TIMEOUT";
         detail = victimWasFiltered
           ? "victim_filtered_drop_at_admission"
-          : `stall=${frTrace!.stallName}`;
+          : frTrace
+            ? `stall=${frTrace.stallName}`
+            : `state_stream_filtered_or_deadline(${ssBlockTrace.summary ?? "unknown"})`;
       } else {
         gapVerdict = "LOSS_NO_POSITIVE_EV";
-        detail = "evaluated_cleanly_below_threshold_or_no_route";
+        detail =
+          !victimTxHash && ssBlockTrace.summary
+            ? `state_stream_evaluated_no_submit(${ssBlockTrace.summary})`
+            : "evaluated_cleanly_below_threshold_or_no_route";
       }
     }
 
@@ -2015,6 +2322,7 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
         pools: Object.freeze(pools),
         streamPushedForPool,
         ourTraceSummary: traceSummary,
+        ...(builderStatsSummary ? { builderStatsSummary } : {}),
         detail,
       }),
     );
@@ -2242,6 +2550,7 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
     blocksScanned: scannedBlocks.size,
     scanWallMs: Date.now() - startMs,
     rpcCallCounts: Object.freeze({ ...rpcCallCounts }),
+    traceFailedBlocks: Object.freeze([...traceFailedBlocks]),
     stateStreamPushedBlocksCovered: unifiedPricedByBlock.size,
     flightRecorderStalls,
     summary: Object.freeze({
@@ -2407,10 +2716,10 @@ function formatPoolTags(pools: readonly WinnerPoolClassification[]): string {
       if (p.catalogSelectors.length > 0) parts.push(`sel=${p.catalogSelectors.join("/")}`);
       if (p.callSelectors.length > 0) parts.push(`call=${p.callSelectors.join("/")}`);
       if (p.foldedWrappers && p.foldedWrappers.length > 0) {
-        parts.push(`wrappers=${p.foldedWrappers.map((w) => w.address.slice(0, 10)).join("/")}`);
+        parts.push(`wrappers=${p.foldedWrappers.map((w) => w.address).join("/")}`);
       }
       parts.push(tag);
-      return `${p.address.slice(0, 10)}(${parts.join(",")})`;
+      return `${p.address}(${parts.join(",")})`;
     })
     .join(" ");
 }
@@ -2440,6 +2749,11 @@ export function formatLiveRunGapReport(
   lines.push(
     `summary: totalOpps=${s.totalOpportunities} onChainAtomic=${s.totalOnChainAtomicArbs} submitted=${s.submittedTotal} weWon=${s.weWonCount} atomicDenom=${s.atomicDenominator} AtomicWinRate=${s.atomicWinRatePct.toFixed(2)}% missedPay=${s.totalMissedPaymentUeth.toFixed(2)} uETH`,
   );
+  if (report.traceFailedBlocks.length > 0) {
+    lines.push(
+      `[WARNING] INCOMPLETE_TRACE_COVERAGE: block call-trace RPC failed after retries on ${report.traceFailedBlocks.length} block(s): [${report.traceFailedBlocks.join(",")}] (coinbase transfers for those blocks are missing!)`,
+    );
+  }
 
   // Slice 1a: By strategyKind (BLOCKSCAN / BACKRUN / EXCLUDED)
   lines.push("[Slice 1a] By strategyKind (BLOCKSCAN / BACKRUN / EXCLUDED)");

@@ -68,10 +68,11 @@ import type {
 type LiveBlockScanRuntime = Awaited<ReturnType<typeof assembleLiveBlockScanRuntime>>;
 
 export const DEFAULT_STATE_STREAM_EVAL_TIMEOUT_MS = 280;
-export const DEFAULT_STATE_STREAM_MAX_PROBE_EDGES = 60;
+export const DEFAULT_STATE_STREAM_MAX_PROBE_EDGES = 400;
 export const DEFAULT_TITAN_EU_STATE_STREAM_HTTP_TIMEOUT_MS = 400;
-export const DEFAULT_STATE_STREAM_SLOT_CUTOFF_GRACE_MS = 1_200;
+export const DEFAULT_STATE_STREAM_SLOT_CUTOFF_GRACE_MS = 3_500;
 export const MAX_STATE_STREAM_SLOT_CUTOFF_GRACE_MS = 12_000;
+export const DEFAULT_STATE_STREAM_MAX_REPLACEMENTS_PER_BLOCK = 64;
 export const LIVE_STATE_STREAM_FRAMES_SCHEMA = "state-stream-frames/v1" as const;
 /** Default per-(stream, block) cap: 0 = unlimited (no 12-frames/block cap in Wave 5B). */
 export const DEFAULT_STATE_STREAM_FRAMES_MAX_PER_BLOCK = 0;
@@ -1566,7 +1567,10 @@ export function parseBuilderStateStreamTriggerEnv(input: {
   const minNetProfitWei = backrunMinimumNet(env);
   const minBidStepBps = nonNegativeInt(env.SEARCHER_STATE_STREAM_MIN_BID_STEP_BPS, 500);
   const minBidStepWei = positiveBigInt(env.SEARCHER_STATE_STREAM_MIN_BID_STEP_WEI, 5_000_000_000_000n);
-  const maxReplacementsPerBlock = positiveInt(env.SEARCHER_STATE_STREAM_MAX_REPLACEMENTS_PER_BLOCK, 24);
+  const maxReplacementsPerBlock = positiveInt(
+    env.SEARCHER_STATE_STREAM_MAX_REPLACEMENTS_PER_BLOCK,
+    DEFAULT_STATE_STREAM_MAX_REPLACEMENTS_PER_BLOCK,
+  );
   const feeRecipientRaw = env.SEARCHER_STATE_STREAM_FEE_RECIPIENT?.trim();
   const feeRecipient =
     feeRecipientRaw === undefined || feeRecipientRaw === ""

@@ -755,6 +755,7 @@ export interface StateStreamShadowClue {
   readonly arbTxHash: string | null;
   readonly replacementUuid: string | null;
   readonly wireReplacementUuid: string | null;
+  readonly builders?: readonly string[];
   readonly builderResults: readonly StateStreamShadowBuilderResult[];
   readonly streamName: string | null;
   readonly snapshotSeq: number | null;
@@ -866,6 +867,11 @@ export function parseStateStreamShadowJsonl(raw: string): ParsedStateStreamShado
         typeof obj.wireReplacementUuid === "string" && obj.wireReplacementUuid.trim()
           ? obj.wireReplacementUuid.trim()
           : null;
+      const builders = Array.isArray(obj.builders)
+        ? obj.builders
+            .filter((b): b is string => typeof b === "string" && b.trim().length > 0)
+            .map((b) => b.trim())
+        : [];
       const builderResults: StateStreamShadowBuilderResult[] = [];
       if (Array.isArray(obj.builderResults)) {
         for (const item of obj.builderResults) {
@@ -899,6 +905,7 @@ export function parseStateStreamShadowJsonl(raw: string): ParsedStateStreamShado
           arbTxHash,
           replacementUuid,
           wireReplacementUuid,
+          ...(builders.length > 0 ? { builders: Object.freeze(builders) } : {}),
           builderResults: Object.freeze(builderResults),
           streamName: typeof obj.streamName === "string" ? obj.streamName : null,
           snapshotSeq: parseOptionalInt(obj.snapshotSeq),

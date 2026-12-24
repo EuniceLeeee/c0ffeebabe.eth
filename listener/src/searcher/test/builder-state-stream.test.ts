@@ -1436,7 +1436,9 @@ test("parseBackrunTriggerConfig & parseBuilderStateStreamTriggerEnv: all valid c
   assert.equal(defaults.wsUrl, DEFAULT_BUILDER_STATE_STREAM_URL);
   assert.equal(defaults.liveRequested, false);
   assert.equal(defaults.evalTimeoutMs, 280);
-  assert.equal(defaults.maxProbeEdges, 60);
+  assert.equal(defaults.maxProbeEdges, 400);
+  assert.equal(defaults.slotCutoffGraceMs, 3_500);
+  assert.equal(defaults.maxReplacementsPerBlock, 64);
   assert.equal(defaults.venueTtlMs, DEFAULT_STATE_STREAM_VENUE_TTL_MS);
   assert.equal(defaults.venueTtlMs, 1_500);
   assert.deepEqual(

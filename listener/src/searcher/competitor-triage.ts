@@ -1581,11 +1581,18 @@ export async function loadBlockCallTracesMap(input: {
   if (!pending) {
     const tag = `0x${input.blockNumber.toString(16)}`;
     pending = (async () => {
-      const raw = await tryOptionalTraceRpc(input.rpcUrl, input.rpcCall, "debug_traceBlockByNumber", [
-        tag,
-        { tracer: "callTracer", tracerConfig: { onlyTopCall: false } },
-      ]);
-      if (!Array.isArray(raw)) return null;
+      const raw = await tryOptionalTraceRpc(
+        input.rpcUrl,
+        input.rpcCall,
+        "debug_traceBlockByNumber",
+        [tag, { tracer: "callTracer", tracerConfig: { onlyTopCall: false } }],
+        { maxAttempts: 3 },
+      );
+      if (!Array.isArray(raw)) {
+        // Never pin a failed/null trace result in cache so callers can retry sequentially.
+        perBlock.delete(input.blockNumber);
+        return null;
+      }
       const byTx = new Map<string, CallTraceFrame>();
       for (let i = 0; i < raw.length; i++) {
         const entry = raw[i];
@@ -1648,6 +1655,8 @@ export interface ScanBlockWindowResult {
     readonly getBlockReceipts: number;
     readonly debugTraceBlockByNumber: number;
   };
+  /** Block numbers whose `debug_traceBlockByNumber` callTracer still returned null after retries. */
+  readonly traceFailedBlocks: readonly number[];
 }
 
 /**
@@ -1670,6 +1679,25 @@ export async function scanBlockWindowTransactions(input: {
   const rpcCallCounts = { getBlockByNumber: 0, getBlockReceipts: 0, debugTraceBlockByNumber: 0 };
   const blocks = new Map<number, ScannedBlockData>();
   const txByHash = new Map<string, ScannedBlockTxEntry>();
+  const traceFailedSet = new Set<number>();
+
+  // Bound parallel `debug_traceBlockByNumber` load (<= 4 in-flight) to prevent node timeouts.
+  const maxTraceConcurrency = Math.max(1, Math.min(4, input.concurrency ?? 4));
+  let activeTraceCalls = 0;
+  const traceWaiters: Array<() => void> = [];
+  const withTraceSlot = async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (activeTraceCalls >= maxTraceConcurrency) {
+      await new Promise<void>((resolveWait) => traceWaiters.push(resolveWait));
+    }
+    activeTraceCalls++;
+    try {
+      return await fn();
+    } finally {
+      activeTraceCalls--;
+      const next = traceWaiters.shift();
+      if (next) next();
+    }
+  };
 
   const scanOne = async (blockNum: number): Promise<void> => {
     const tag = `0x${blockNum.toString(16)}`;
@@ -1690,14 +1718,21 @@ export async function scanBlockWindowTransactions(input: {
 
     const alreadyHasTraces = blockCallTracesCacheByBlockCache.get(input.blockCache)?.has(blockNum) ?? false;
     if (!alreadyHasTraces) rpcCallCounts.debugTraceBlockByNumber++;
-    const traceByHash =
-      (await loadBlockCallTracesMap({
+    const loadedTraces = await withTraceSlot(() =>
+      loadBlockCallTracesMap({
         rpcUrl: input.rpcUrl,
         blockNumber: blockNum,
         blockCache: input.blockCache,
         rpcCall: input.rpcCall,
         blockTransactions: block.transactions,
-      })) ?? new Map<string, CallTraceFrame>();
+      }),
+    );
+    if (loadedTraces === null && block.transactions.length > 0) {
+      traceFailedSet.add(blockNum);
+    } else {
+      traceFailedSet.delete(blockNum);
+    }
+    const traceByHash = loadedTraces ?? new Map<string, CallTraceFrame>();
 
     const blockMiner = String(block.miner ?? "").toLowerCase();
     const blockTimestampMs = Number(parseHexBigInt(block.timestamp)) * 1000;
@@ -1881,10 +1916,19 @@ export async function scanBlockWindowTransactions(input: {
     }),
   );
 
+  // Sequential single-block fallback retry for any block whose parallel `debug_traceBlockByNumber` returned null.
+  if (traceFailedSet.size > 0) {
+    const retryBlocks = [...traceFailedSet].sort((a, b) => a - b);
+    for (const bn of retryBlocks) {
+      await scanOne(bn);
+    }
+  }
+
   return Object.freeze({
     blocks,
     txByHash,
     rpcCallCounts: Object.freeze(rpcCallCounts),
+    traceFailedBlocks: Object.freeze([...traceFailedSet].sort((a, b) => a - b)),
   });
 }
 
@@ -2163,19 +2207,35 @@ async function tryOptionalTraceRpc(
   rpcCall: ((method: string, params: unknown[]) => Promise<any>) | undefined,
   method: string,
   params: unknown[],
+  opts?: { readonly maxAttempts?: number },
 ): Promise<any | null> {
+  const maxAttempts = Math.max(1, opts?.maxAttempts ?? 2);
+  const isNonRetryableError = (err: unknown): boolean => {
+    const msg = err instanceof Error ? err.message : String(err ?? "");
+    return /method not found|not supported|does not exist|unsupported|-32601/i.test(msg);
+  };
   if (rpcCall) {
-    try {
-      return await rpcCall(method, params);
-    } catch {
-      return null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const res = await rpcCall(method, params);
+        if (res !== null && res !== undefined) return res;
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 50 * attempt));
+        }
+      } catch (err) {
+        if (isNonRetryableError(err) || attempt >= maxAttempts) {
+          return null;
+        }
+        await new Promise((r) => setTimeout(r, 50 * attempt));
+      }
     }
+    return null;
   }
   const prepared = prepareGzipJsonRpcFetchInit(
     rpcUrl,
     JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
   );
-  for (let attempt = 1; attempt <= 2; attempt++) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       const res = await fetch(rpcUrl, {
         method: "POST",
@@ -2184,17 +2244,29 @@ async function tryOptionalTraceRpc(
         signal: AbortSignal.timeout(45_000),
       });
       if (res.status === 429 || res.status >= 500) {
-        if (attempt < 2) {
-          await new Promise((r) => setTimeout(r, 300));
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 250 * 2 ** (attempt - 1)));
           continue;
         }
         return null;
       }
       const parsed = (await res.json()) as { result?: unknown; error?: { code?: number; message?: string } };
-      if (parsed.error) return null;
+      if (parsed.error) {
+        const msg = parsed.error.message ?? "";
+        const retryableRpcErr =
+          parsed.error.code === 429 ||
+          /limit|rate|throughput|timeout|busy|too many|eof|reset|temporar/i.test(msg);
+        if (retryableRpcErr && attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 250 * 2 ** (attempt - 1)));
+          continue;
+        }
+        return null;
+      }
       return parsed.result ?? null;
     } catch {
-      if (attempt < 2) await new Promise((r) => setTimeout(r, 300));
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 250 * 2 ** (attempt - 1)));
+      }
     }
   }
   return null;

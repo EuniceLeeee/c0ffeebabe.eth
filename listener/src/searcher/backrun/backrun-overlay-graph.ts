@@ -1362,9 +1362,15 @@ export class BackrunOverlayGraph {
 
   /**
    * Expands a set of edge IDs to include all conversion edges sharing the same `instanceKey`
-   * (reverse direction / sibling pairs) or any declared `resources` (shared vault / state).
+   * (reverse direction / sibling pairs) or declared `resources` (shared vault / state).
+   * When `includeExecutionResources` is false, shared read-only `execution-resource:` oracle keys
+   * are excluded so a capped/failed edge on one pool cannot cross-disable unrelated pools.
    */
-  expandRelatedEdgeIds(edgeIds: Iterable<string>): Set<string> {
+  expandRelatedEdgeIds(
+    edgeIds: Iterable<string>,
+    options?: { readonly includeExecutionResources?: boolean },
+  ): Set<string> {
+    const includeExecutionResources = options?.includeExecutionResources ?? true;
     const out = new Set<string>();
     for (const rawId of edgeIds) {
       const rec = this.edgesById.get(rawId);
@@ -1377,6 +1383,9 @@ export class BackrunOverlayGraph {
         out.add(sibling);
       }
       for (const resKey of rec.resources) {
+        if (!includeExecutionResources && resKey.startsWith("execution-resource:")) {
+          continue;
+        }
         for (const sibling of this.edgesByResource.get(resKey) ?? []) {
           out.add(sibling);
         }
@@ -3110,9 +3119,30 @@ export class BackrunOverlayGraph {
       buyOffer?: Offer;
       sellOffer?: Offer;
     };
-    const disabledEdgeSet = options.disabledOverlayEdgeIds
-      ? this.expandRelatedEdgeIds(options.disabledOverlayEdgeIds)
+    const rawDisabledEdgeSet = options.disabledOverlayEdgeIds
+      ? new Set<string>(options.disabledOverlayEdgeIds)
       : new Set<string>();
+    const disabledEdgeSet =
+      rawDisabledEdgeSet.size > 0
+        ? this.expandRelatedEdgeIds(rawDisabledEdgeSet, { includeExecutionResources: false })
+        : new Set<string>();
+    // Never let sibling/shared-resource expansion clobber an edge that has an explicit fresh
+    // positive quote in `updates` or `passiveOverlayQuotes` (unless that exact edgeId itself
+    // was explicitly listed in `rawDisabledEdgeSet`).
+    if (disabledEdgeSet.size > 0) {
+      for (const u of updates) {
+        if (u.amountIn > 0n && u.amountOut > 0n && !rawDisabledEdgeSet.has(u.edgeId)) {
+          disabledEdgeSet.delete(u.edgeId);
+        }
+      }
+      if (options.passiveOverlayQuotes) {
+        for (const p of options.passiveOverlayQuotes) {
+          if (p.amountIn > 0n && p.amountOut > 0n && !rawDisabledEdgeSet.has(p.edgeId)) {
+            disabledEdgeSet.delete(p.edgeId);
+          }
+        }
+      }
+    }
 
     const activeUpdates: Active[] = [];
     const activeByEdgeId = new Map<string, Active>();
