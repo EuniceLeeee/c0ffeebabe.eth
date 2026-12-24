@@ -873,4 +873,116 @@ test("B-P0-3: updateStandbySlots invalidates closure revision and async slot rec
   }
 });
 
+test("Native 8ff6a565 Lock-Free Regression: resetSlots/updateSlots preserve warm FrozenClosure across mid-block dormant standby allocations, double-buffer applyPricing swaps, and >=80 hubs never truncate to 64", async (t) => {
+  if (!NATIVE_CLOSURE.supported) {
+    t.skip(NATIVE_CLOSURE.reason);
+    return;
+  }
+
+  // 1. Verify native addon exposes `resetSlots` and `updateSlots`
+  const req = createRequire(import.meta.url);
+  const addon = req(RUST_ENUMERATOR_BINARY) as { JointGraphSession: new () => NativeJointGraphSession };
+  const probe = new addon.JointGraphSession();
+  assert.equal(typeof probe.resetSlots, "function", "native JointGraphSession must expose resetSlots");
+  assert.equal(typeof probe.updateSlots, "function", "native JointGraphSession must expose updateSlots");
+
+  // 2. Build an 80-hub (>64, <=96) graph with base pools, stream standby pools, an unslotted mid-block
+  //    standby edge on existing hubs, and a zero-log call-target edge excluded from hub auto-registration.
+  const hubTokens: string[] = [USDC];
+  for (let i = 0; i < 78; i++) {
+    hubTokens.push(addrN(0xa100 + i));
+  }
+  const zeroLogTok = addrN(0xb999);
+  const specs: TestEdgeSpec[] = [];
+  const streamStandbyIds: string[] = [];
+
+  for (let i = 0; i < hubTokens.length; i++) {
+    const tok = hubTokens[i]!;
+    specs.push(
+      { edgeId: `base:${i}:weth->t`, poolAddress: addrN(0xc000 + i * 2), tokenIn: WETH, tokenOut: tok, quote: { amountIn: E18, amountOut: E18 } },
+      { edgeId: `base:${i}:t->weth`, poolAddress: addrN(0xc000 + i * 2 + 1), tokenIn: tok, tokenOut: WETH, quote: { amountIn: E18, amountOut: bpsOut(-10) } },
+    );
+    const sbId = `stream:${i}:t->weth`;
+    streamStandbyIds.push(sbId);
+    specs.push({ edgeId: sbId, poolAddress: addrN(0xd000 + i), tokenIn: tok, tokenOut: WETH });
+  }
+
+  // Unslotted mid-block edge on already-registered hubs (USDC -> WETH)
+  const midBlockStandbyId = "midblock:usdc->weth";
+  specs.push({ edgeId: midBlockStandbyId, poolAddress: addrN(0xe001), tokenIn: USDC, tokenOut: WETH });
+
+  // Zero-log edge on long-tail token (2-pool routable via a base pool, excluded with registerClosureHubs: false)
+  const zeroLogStandbyId = "zerolog:tok->weth";
+  specs.push(
+    { edgeId: "zerolog:base:weth->tok", poolAddress: addrN(0xe010), tokenIn: WETH, tokenOut: zeroLogTok, quote: { amountIn: E18, amountOut: E18 } },
+    { edgeId: zeroLogStandbyId, poolAddress: addrN(0xe011), tokenIn: zeroLogTok, tokenOut: WETH },
+  );
+
+  const sharedEdges = Object.freeze(specs.map(makeTokenEdge));
+  const graph = new BackrunOverlayGraph();
+  assert.equal(graph.applyPricing(makePricingPublication(specs, { block: 100, generation: 1, edges: sharedEdges })).mode, "initial");
+  graph.setDefaultFundingTokens([WETH]);
+
+  // Exclude zero-log standby from hub set, register 79 stream tokens as priority hubs -> 80 hubs total (WETH + 79)
+  assert.equal(graph.ensureStandbySlots([zeroLogStandbyId], { registerClosureHubs: false }), 1);
+  assert.equal(graph.ensureStandbySlots(streamStandbyIds, { priorityClosureHubs: true }), streamStandbyIds.length);
+  assert.equal(graph.getClosureHubTokens().includes(zeroLogTok), false);
+  assert.equal(graph.getClosureHubTokens().length, 80);
+
+  const buildStats = await graph.prewarmClosureAsync({ allowProtocolRepeats: true, maxBaseHops: 3 });
+  assert.ok(buildStats && buildStats.hubCount >= 80, `expected >=80 hubs in frozen closure, got ${buildStats?.hubCount}`);
+  assert.equal(graph.hasReadyClosure(hubTokens, true, 4), true);
+
+  // 3. Mid-block mempool evaluation touches `zeroLogStandbyId` with `{ priorityClosureHubs: false }` AND
+  //    allocates a brand-new dormant standby slot for `midBlockStandbyId`:
+  //    - `zeroLogTok` MUST remain excluded from `getClosureHubTokens()`
+  //    - Warm FrozenClosure MUST remain 100% ready (`hasReadyClosure === true`, `closureFb === false` under strictDeadline!)
+  assert.equal(graph.ensureStandbySlots([zeroLogStandbyId, midBlockStandbyId], { priorityClosureHubs: false }), 1);
+  assert.equal(graph.getClosureHubTokens().includes(zeroLogTok), false, "mempool ensureStandbySlots({ priorityClosureHubs: false }) must not un-exclude zero-log hubs");
+  assert.equal(graph.hasReadyClosure(hubTokens, true, 4), true, "dormant tail standby allocation via updateSlots MUST preserve warm FrozenClosure");
+
+  const midBlockRes = await graph.enumerateWithPostVictimOverlayAsync(
+    [
+      { edgeId: midBlockStandbyId, amountIn: E18, amountOut: bpsOut(150) },
+      { edgeId: streamStandbyIds[78]!, amountIn: E18, amountOut: bpsOut(220) },
+    ],
+    { fundingTokens: [WETH], maxHops: 4, minSpreadBps: 10, strictDeadline: true, deadlineAtMs: Date.now() + 200 },
+  );
+  assert.equal(midBlockRes.usedFrozenClosure, true, "strictDeadline State-Stream frame after mid-block ensureStandbySlots must hit FrozenClosure without closureFb=1");
+  assert.equal(midBlockRes.closureFallbackNonBlocking, false);
+  assert.ok(midBlockRes.candidates.some((c) => c.edgeIds.includes(midBlockStandbyId)));
+  assert.ok(midBlockRes.candidates.some((c) => c.edgeIds.includes(streamStandbyIds[78]!)));
+
+  // 4. Double-buffered block transitions (`applyPricing` delta across blocks 101 & 102 without awaiting setImmediate in between)
+  //    must swap sessions cleanly and keep all standby slots & updated quotes synchronized on both native sessions.
+  const sessionBeforeDelta = (graph as unknown as { session: NativeJointGraphSession }).session;
+  const specs101 = specs.map((s) =>
+    s.edgeId === "base:78:weth->t" ? { ...s, quote: { amountIn: E18, amountOut: bpsOut(50) } } : s,
+  );
+  assert.equal(graph.applyPricing(makePricingPublication(specs101, { block: 101, generation: 2, edges: sharedEdges })).mode, "delta");
+  const sessionAfter101 = (graph as unknown as { session: NativeJointGraphSession }).session;
+  assert.notEqual(sessionAfter101, sessionBeforeDelta, "double-buffered applyPricing delta must swap active native JointGraphSession");
+
+  const specs102 = specs101.map((s) =>
+    s.edgeId === "base:0:weth->t" ? { ...s, quote: { amountIn: E18, amountOut: bpsOut(80) } } : s,
+  );
+  assert.equal(graph.applyPricing(makePricingPublication(specs102, { block: 102, generation: 3, edges: sharedEdges })).mode, "delta");
+  const sessionAfter102 = (graph as unknown as { session: NativeJointGraphSession }).session;
+  assert.equal(sessionAfter102, sessionBeforeDelta, "second synchronous delta must flush pending staging ops and swap back cleanly");
+
+  await graph.prewarmClosureAsync({ allowProtocolRepeats: true, maxBaseHops: 3 });
+  const postSwapRes = await graph.enumerateWithPostVictimOverlayAsync(
+    [
+      { edgeId: midBlockStandbyId, amountIn: E18, amountOut: bpsOut(100) },
+      { edgeId: streamStandbyIds[78]!, amountIn: E18, amountOut: bpsOut(100) },
+    ],
+    { fundingTokens: [WETH], maxHops: 4, minSpreadBps: 10, strictDeadline: true, deadlineAtMs: Date.now() + 200 },
+  );
+  assert.equal(postSwapRes.usedFrozenClosure, true);
+  assert.equal(postSwapRes.closureFallbackNonBlocking, false);
+  // `base:0:weth->t` (+80 bps) + `midblock:usdc->weth` (+100 bps) = ~+180.8 bps
+  const usdcCycle = postSwapRes.candidates.find((c) => c.edgeIds.includes(midBlockStandbyId));
+  assert.ok(usdcCycle && usdcCycle.spreadBps > 175, `expected updated block-102 base quote + midblock standby slot on swapped session, got ${usdcCycle?.spreadBps}`);
+});
+
 export { makePricingPublication as frozenGraphPricing };

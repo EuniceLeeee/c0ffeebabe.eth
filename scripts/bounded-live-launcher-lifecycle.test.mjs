@@ -316,7 +316,7 @@ for (const outcome of ['success', 'nonzero', 'throws', 'active-service', 'cleanu
         invoked++; assert.equal(command, '/usr/bin/systemd-run');
         assert.equal(cleaned, 1); assert.equal(diskChecked, 1);
         assert(args.includes('--property=Type=exec')); assert(args.includes('--property=Restart=no'));
-        assert(args.includes('--property=MemoryMax=13G')); assert(args.includes('--property=MemorySwapMax=0'));
+        assert(args.includes('--property=MemoryMax=24G')); assert(args.includes('--property=MemorySwapMax=0'));
         assert(args.includes('--property=OOMScoreAdjust=-900'));
         const credentialArg = args.find(arg => arg.startsWith('--property=LoadCredential=owner:')); assert(credentialArg);
         assert(files.has(credentialArg.slice('--property=LoadCredential=owner:'.length)));

@@ -248,6 +248,8 @@ export interface NativeAsyncOverlayResult {
 }
 
 export interface NativeJointGraphSession {
+  resetSlots?(input: Record<string, unknown>): void;
+  updateSlots?(input: Record<string, unknown>): boolean | void;
   resetAndEnumerate(input: Record<string, unknown>, onCycle: (indices: number[], num: bigint, den: bigint) => void): unknown;
   updateAndEnumerate(input: Record<string, unknown>, onCycle: (indices: number[], num: bigint, den: bigint) => void): unknown;
   enumerateWithOverlay(input: Record<string, unknown>, onCycle: (indices: number[], num: bigint, den: bigint) => void): unknown;
@@ -512,6 +514,11 @@ export class BackrunOverlayGraph {
   private readonly sessionFactory?: () => NativeJointGraphSession;
 
   private session: NativeJointGraphSession | undefined;
+  private stagingSession: NativeJointGraphSession | undefined;
+  private readonly pendingStagingOps: Array<(session: NativeJointGraphSession) => void> = [];
+  private stagingFlushScheduled = false;
+  private stagingEpoch = 0;
+  private slotRecycleRevision = 0;
   private graphEdges: readonly TokenEdge[] | undefined;
   private readonly edgesById = new Map<string, BackrunEdgeRecord>();
   private readonly edgesByResource = new Map<string, string[]>();
@@ -678,6 +685,69 @@ export class BackrunOverlayGraph {
     this.closureBuildInFlightMeta = undefined;
   }
 
+  private runResetSlots(session: NativeJointGraphSession, payload: Record<string, unknown>): void {
+    if (typeof session.resetSlots === "function") {
+      session.resetSlots(payload);
+    } else {
+      session.resetAndEnumerate(payload, () => {});
+    }
+  }
+
+  private runUpdateSlots(session: NativeJointGraphSession, payload: Record<string, unknown>): boolean {
+    if (typeof session.updateSlots === "function") {
+      const mutated = session.updateSlots(payload);
+      return mutated !== false;
+    }
+    session.updateAndEnumerate(payload, () => {});
+    return true;
+  }
+
+  private flushPendingStagingOps(): void {
+    this.stagingFlushScheduled = false;
+    if (!this.stagingSession || this.pendingStagingOps.length === 0) {
+      this.pendingStagingOps.length = 0;
+      return;
+    }
+    const ops = this.pendingStagingOps.splice(0, this.pendingStagingOps.length);
+    for (const op of ops) {
+      op(this.stagingSession);
+    }
+  }
+
+  private queueStagingOp(op: (session: NativeJointGraphSession) => void): void {
+    if (!this.stagingSession) return;
+    this.pendingStagingOps.push(op);
+    if (!this.stagingFlushScheduled) {
+      this.stagingFlushScheduled = true;
+      const epoch = this.stagingEpoch;
+      setImmediate(() => {
+        if (this.stagingEpoch !== epoch) return;
+        this.flushPendingStagingOps();
+      });
+    }
+  }
+
+  /**
+   * Apply a valued base-graph delta (`applyChanges` / `activatePromotedQuotedEdges`) lock-free
+   * across block transitions: when double-buffered (`stagingSession !== undefined`), mutate the
+   * idle staging session first (0 active worker readers -> 0ms `RwLock::write()` wait), atomically
+   * swap `this.session`, and mirror the delta onto the retired session off the critical path.
+   */
+  private applyBaseDeltaSlots(payload: Record<string, unknown>): void {
+    if (this.stagingSession) {
+      this.flushPendingStagingOps();
+      this.runUpdateSlots(this.stagingSession, payload);
+      const prevActive = this.session;
+      this.session = this.stagingSession;
+      this.stagingSession = prevActive;
+      this.queueStagingOp((s) => {
+        this.runUpdateSlots(s, payload);
+      });
+    } else if (this.session) {
+      this.runUpdateSlots(this.session, payload);
+    }
+  }
+
   private touchPriorityClosureHubToken(rawAddr: string): boolean {
     const addr = rawAddr.toLowerCase();
     if (!/^0x[0-9a-f]{40}$/.test(addr) || addr === WETH_LOWER) return false;
@@ -770,7 +840,7 @@ export class BackrunOverlayGraph {
     return added;
   }
 
-  /** Current dynamic closure hub token set `H` (priority live overlay endpoints + registered PropAMM endpoints + Top-16 auto core hubs + core funding, capped at 64). */
+  /** Current dynamic closure hub token set `H` (priority live overlay endpoints + Top-16 auto core hubs + registered PropAMM endpoints + core funding, capped at 96). */
   getClosureHubTokens(): readonly string[] {
     const ordered: string[] = [];
     const seen = new Set<string>();
@@ -781,11 +851,11 @@ export class BackrunOverlayGraph {
       ordered.push(addr);
     };
     if (this.defaultFundingSet.has(WETH_LOWER)) add(WETH_LOWER);
-    // Prioritize active live State-Stream overlay endpoints FIRST, then bounded PropAMM seeds & Top-16 2-Pool-Core hubs
-    // so neither 400+ static zero-log call-targets nor 200+ long-tail flash tokens can starve active overlay hubs.
+    // Prioritize active live State-Stream overlay endpoints FIRST, then Top-16 2-Pool-Core hubs & bounded PropAMM seeds
+    // so neither 400+ static zero-log call-targets nor long-tail mempool victims can starve active overlay or core hubs.
     for (const t of this.priorityClosureHubTokens) add(t);
-    for (const t of this.registeredClosureHubTokens) add(t);
     for (const t of this.autoCoreHubTokens) add(t);
+    for (const t of this.registeredClosureHubTokens) add(t);
     for (const t of this.liquidityHubs) {
       if (this.coreKeptTokens.has(t)) add(t);
     }
@@ -822,8 +892,8 @@ export class BackrunOverlayGraph {
       for (const t of extraTokens) addAddr(t);
     }
     for (const t of this.priorityClosureHubTokens) addAddr(t);
-    for (const t of this.registeredClosureHubTokens) addAddr(t);
     for (const t of this.autoCoreHubTokens) addAddr(t);
+    for (const t of this.registeredClosureHubTokens) addAddr(t);
     for (const t of this.liquidityHubs) {
       if (this.coreKeptTokens.has(t)) addAddr(t);
     }
@@ -1294,13 +1364,20 @@ export class BackrunOverlayGraph {
     const offsets = new Uint32Array(m * 4 + 1);
     const words: number[] = [];
 
+    let recycledAnySlot = false;
     for (let i = 0; i < m; i++) {
+      this.cachedSlotSnapshot = undefined;
       const edgeId = edgeIds[i]!;
       const edge = this.edgesById.get(edgeId)!;
       const q = this.quotesById.get(edgeId)!;
       let slot = this.slotByEdgeId.get(edgeId);
       if (slot === undefined) {
-        slot = this.freeSlots.length > 0 ? this.freeSlots.pop()! : this.edgeIdBySlot.length;
+        if (this.freeSlots.length > 0) {
+          slot = this.freeSlots.pop()!;
+          recycledAnySlot = true;
+        } else {
+          slot = this.edgeIdBySlot.length;
+        }
         this.slotByEdgeId.set(edgeId, slot);
         if (slot === this.edgeIdBySlot.length) {
           this.edgeIdBySlot.push(edgeId);
@@ -1342,30 +1419,31 @@ export class BackrunOverlayGraph {
     extraResourceOffsets[m] = extraResourcePoolsList.length;
     offsets[m * 4] = words.length;
     const removed = retired.filter((slot) => this.edgeIdBySlot[slot] === undefined);
-    this.session.updateAndEnumerate(
-      {
-        ...(removed.length ? { removedIndices: Uint32Array.from(removed) } : {}),
-        indices,
-        from: fromArr,
-        to: toArr,
-        pool: poolArr,
-        extraResourceOffsets,
-        extraResourcePools: Uint32Array.from(extraResourcePoolsList),
-        isProtocol: isProtocolArr,
-        hasValue: hasValArr,
-        valFloat: valFloatArr,
-        quoteFloat: quoteFloatArr,
-        bigintWords: Uint32Array.from(words),
-        bigintOffsets: offsets,
-        newTokenNames: this.tokenNames.slice(prevTokenCount),
-        poolsLen: Math.max(1, this.poolIdByInstance.size),
-        ...this.sessionOptions(),
-        valueOnly: valueOnlyArr,
-        slotOrders: slotOrdersArr,
-        slotsLen: this.edgeIdBySlot.length,
-      },
-      () => {},
-    );
+    if (removed.length > 0 || recycledAnySlot) {
+      this.slotRecycleRevision++;
+    }
+    const deltaPayload: Record<string, unknown> = {
+      ...(removed.length ? { removedIndices: Uint32Array.from(removed) } : {}),
+      indices,
+      from: fromArr,
+      to: toArr,
+      pool: poolArr,
+      extraResourceOffsets,
+      extraResourcePools: Uint32Array.from(extraResourcePoolsList),
+      isProtocol: isProtocolArr,
+      hasValue: hasValArr,
+      valFloat: valFloatArr,
+      quoteFloat: quoteFloatArr,
+      bigintWords: Uint32Array.from(words),
+      bigintOffsets: offsets,
+      newTokenNames: this.tokenNames.slice(prevTokenCount),
+      poolsLen: Math.max(1, this.poolIdByInstance.size),
+      ...this.sessionOptions(),
+      valueOnly: valueOnlyArr,
+      slotOrders: slotOrdersArr,
+      slotsLen: this.edgeIdBySlot.length,
+    };
+    this.applyBaseDeltaSlots(deltaPayload);
     this.invalidateClosureCache();
   }
 
@@ -1508,6 +1586,10 @@ export class BackrunOverlayGraph {
   }
 
   private resetState(): void {
+    this.stagingEpoch++;
+    this.pendingStagingOps.length = 0;
+    this.stagingFlushScheduled = false;
+    this.slotRecycleRevision++;
     this.publicQuotes.clear();
     this.liquidityHubs = [];
     this.edgesById.clear();
@@ -1648,7 +1730,14 @@ export class BackrunOverlayGraph {
       },
       ADDR.WETH,
     );
-    this.session = this.sessionFactory ? this.sessionFactory() : new (loadNativeAddon().JointGraphSession)();
+    if (this.sessionFactory) {
+      this.session = this.sessionFactory();
+      this.stagingSession = undefined;
+    } else {
+      const AddonSession = loadNativeAddon().JointGraphSession;
+      this.session = new AddonSession();
+      this.stagingSession = new AddonSession();
+    }
     this.initializeRustSessionAndOffers();
   }
 
@@ -2092,34 +2181,42 @@ export class BackrunOverlayGraph {
     options?: { readonly registerClosureHubs?: boolean; readonly priorityClosureHubs?: boolean },
   ): number {
     const registerHubs = options?.registerClosureHubs !== false;
+    const explicitRegisterHubs = options?.registerClosureHubs === true;
     const priorityHubs = options?.priorityClosureHubs === true;
     for (const eid of edgeIds) {
       if (!this.publicQuotes.has(eid) && this.edgesById.get(eid)?.conversion) {
         this.requestedStandbyEdgeIds.add(eid);
-        if (priorityHubs || registerHubs) {
+        if (priorityHubs || explicitRegisterHubs) {
           this.closureHubExcludedStandbyEdgeIds.delete(eid);
-        } else {
+        } else if (options?.registerClosureHubs === false) {
           this.closureHubExcludedStandbyEdgeIds.add(eid);
         }
       }
     }
-    return this.updateStandbySlots(edgeIds, [], { registerHubs, priorityHubs });
+    return this.updateStandbySlots(edgeIds, [], { registerHubs, explicitRegisterHubs, priorityHubs });
   }
 
   private updateStandbySlots(
     edgeIds: readonly string[],
     retired: readonly number[],
-    hubOpts?: { readonly registerHubs?: boolean; readonly priorityHubs?: boolean },
+    hubOpts?: {
+      readonly registerHubs?: boolean;
+      readonly explicitRegisterHubs?: boolean;
+      readonly priorityHubs?: boolean;
+    },
   ): number {
     if (!this.session || (!edgeIds.length && !retired.length)) return 0;
     const registerHubs = hubOpts?.registerHubs !== false;
+    const explicitRegisterHubs = hubOpts?.explicitRegisterHubs === true;
     const priorityHubs = hubOpts?.priorityHubs === true;
     const toAllocate: string[] = [];
     const seen = new Set<string>();
     let hubRegistryMutated = false;
     for (const edgeId of edgeIds) {
+      const allowAutoRegister =
+        registerHubs && (explicitRegisterHubs || !this.closureHubExcludedStandbyEdgeIds.has(edgeId));
       if (!priorityHubs && this.standbyEdgeIds.has(edgeId) && this.slotByEdgeId.has(edgeId)) {
-        if (!registerHubs) continue;
+        if (!allowAutoRegister) continue;
         const fastEdge = this.edgesById.get(edgeId);
         if (
           fastEdge &&
@@ -2137,7 +2234,7 @@ export class BackrunOverlayGraph {
       if (priorityHubs) {
         if (this.touchPriorityClosureHubToken(edge.tokenIn)) hubRegistryMutated = true;
         if (this.touchPriorityClosureHubToken(edge.tokenOut)) hubRegistryMutated = true;
-      } else if (registerHubs) {
+      } else if (allowAutoRegister) {
         if (!this.registeredClosureHubTokens.has(edge.tokenIn)) {
           this.registeredClosureHubTokens.add(edge.tokenIn);
           hubRegistryMutated = true;
@@ -2171,11 +2268,20 @@ export class BackrunOverlayGraph {
     const offsets = new Uint32Array(m * 4 + 1);
     const words: number[] = [];
 
+    let recycledAnySlot = false;
     for (let i = 0; i < m; i++) {
       this.cachedSlotSnapshot = undefined;
       const edgeId = toAllocate[i]!;
       const edge = this.edgesById.get(edgeId)!;
-      const slot = this.freeSlots.length > 0 ? this.freeSlots.pop()! : this.edgeIdBySlot.length;
+      // When `retired.length === 0` (pure `ensureStandbySlots`), always append at the tail so
+      // no retired slot ID is ever recycled mid-block while async overlay enumerations are running.
+      let slot: number;
+      if (retired.length > 0 && this.freeSlots.length > 0) {
+        slot = this.freeSlots.pop()!;
+        recycledAnySlot = true;
+      } else {
+        slot = this.edgeIdBySlot.length;
+      }
       this.slotByEdgeId.set(edgeId, slot);
       if (slot === this.edgeIdBySlot.length) {
         this.edgeIdBySlot.push(edgeId);
@@ -2212,7 +2318,10 @@ export class BackrunOverlayGraph {
     extraResourceOffsets[m] = extraResourcePoolsList.length;
     offsets[m * 4] = words.length;
     const removed = retired.filter(slot => this.edgeIdBySlot[slot] === undefined);
-    this.session.updateAndEnumerate({
+    if (removed.length > 0 || recycledAnySlot) {
+      this.slotRecycleRevision++;
+    }
+    const standbyPayload: Record<string, unknown> = {
       ...(removed.length ? { removedIndices: Uint32Array.from(removed) } : {}),
       indices,
       from: fromArr,
@@ -2232,10 +2341,17 @@ export class BackrunOverlayGraph {
       valueOnly: valueOnlyArr,
       slotOrders: slotOrdersArr,
       slotsLen: this.edgeIdBySlot.length,
-    }, () => {});
-    if (m > 0 || removed.length > 0) {
-      // `updateAndEnumerate` clears Rust `frozen_closure = None` and increments base revision;
-      // keep JS closure revision strictly synchronized.
+    };
+    const mutatedBase = this.runUpdateSlots(this.session, standbyPayload);
+    if (this.stagingSession) {
+      this.queueStagingOp((s) => {
+        this.runUpdateSlots(s, standbyPayload);
+      });
+    }
+    if ((m > 0 || removed.length > 0) && mutatedBase) {
+      // Only invalidate JS closure cache when the session mutated valued base edges or used legacy
+      // `updateAndEnumerate` (which clears Rust `frozen_closure = None`). Pure dormant `hasValue = 0`
+      // `updateSlots` preserves Rust `frozen_closure` and `base_revision` without mid-block `closureFb=1`.
       this.invalidateClosureCache();
     }
     return m;
@@ -2329,7 +2445,7 @@ export class BackrunOverlayGraph {
     }
     extraResourceOffsets[n] = extraResourcePoolsList.length;
     offsets[n * 4] = words.length;
-    this.session!.resetAndEnumerate({
+    const resetPayload: Record<string, unknown> = {
       from: fromArr,
       to: toArr,
       pool: poolArr,
@@ -2344,7 +2460,11 @@ export class BackrunOverlayGraph {
       tokenNames: [...this.tokenNames],
       poolsLen: Math.max(1, this.poolIdByInstance.size),
       ...this.sessionOptions(),
-    }, () => {});
+    };
+    this.runResetSlots(this.session!, resetPayload);
+    if (this.stagingSession) {
+      this.runResetSlots(this.stagingSession, resetPayload);
+    }
   }
 
   private applyChanges(changes: ReadonlyArray<{ edgeId: string; quote: BackrunEdgeQuote | undefined }>): {
@@ -2456,6 +2576,7 @@ export class BackrunOverlayGraph {
     const offsets = new Uint32Array(m * 4 + 1);
     const words = new BigUintWordWriter(m * 10);
     const markFloatCache = new Map<string, number>();
+    let recycledAnySlot = false;
     for (let i = 0; i < m; i++) {
       const edgeId = allDeltaIds[i]!;
       const edge = this.edgesById.get(edgeId)!;
@@ -2464,7 +2585,12 @@ export class BackrunOverlayGraph {
       const q = isDemotedStandby ? undefined : this.quotesById.get(edgeId);
       let slot = this.slotByEdgeId.get(edgeId);
       if (slot === undefined) {
-        slot = this.freeSlots.length > 0 ? this.freeSlots.pop()! : this.edgeIdBySlot.length;
+        if (this.freeSlots.length > 0) {
+          slot = this.freeSlots.pop()!;
+          recycledAnySlot = true;
+        } else {
+          slot = this.edgeIdBySlot.length;
+        }
         this.slotByEdgeId.set(edgeId, slot);
         if (slot === this.edgeIdBySlot.length) {
           this.edgeIdBySlot.push(edgeId);
@@ -2534,7 +2660,10 @@ export class BackrunOverlayGraph {
     }
     extraResourceOffsets[m] = extraResourcePoolsList.length;
     offsets[m * 4] = words.length;
-    this.session!.updateAndEnumerate({
+    if (removedSlots.length > 0 || recycledAnySlot) {
+      this.slotRecycleRevision++;
+    }
+    const deltaPayload: Record<string, unknown> = {
       indices,
       from: fromArr,
       to: toArr,
@@ -2554,7 +2683,8 @@ export class BackrunOverlayGraph {
       valueOnly: valueOnlyArr,
       slotOrders: slotOrdersArr,
       slotsLen: this.edgeIdBySlot.length,
-    }, () => {});
+    };
+    this.applyBaseDeltaSlots(deltaPayload);
     return { applied, removed };
   }
 
@@ -2793,6 +2923,7 @@ export class BackrunOverlayGraph {
     if ("early" in prepared) return this.emitEnumerateResult(prepared.early);
     const startSession = this.session;
     const startRev = this.closureBaseRevision;
+    const startSlotRecycleRev = this.slotRecycleRevision;
     const slotSnapshot = this.getSlotSnapshot();
     const collected = this.createOverlayCycleCollector(prepared, slotSnapshot, startSession);
     if (
@@ -2849,7 +2980,11 @@ export class BackrunOverlayGraph {
         );
         closureWaitMs = performance.now() - tWait;
       }
-      if (this.session !== startSession || this.closureBaseRevision !== startRev) {
+      if (
+        this.session !== startSession ||
+        this.closureBaseRevision !== startRev ||
+        this.slotRecycleRevision !== startSlotRecycleRev
+      ) {
         // Base graph slots/session mutated while building closure; fail closed rather than feeding
         // stale `prepared.rustInput` slot indices into mutated Rust state.
         return this.emitEnumerateResult(collected.finalize(0, true, closureWaitMs, false));

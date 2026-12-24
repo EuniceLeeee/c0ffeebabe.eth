@@ -981,6 +981,10 @@ test("3. Stage A revert preserves seedRevertResult + DirectRevertEvidence (retur
     // Cycle 1: executed gross <= 0 (NOT a revert!)
     assert.equal(out1!.bestResult.success, false);
     assert.equal(out1!.bestResult.failure, undefined);
+    const compiledNonPositive = sim.compileResolvedPlan(out1!.bestPlan);
+    assert.equal(out1!.bestResult.calldata, compiledNonPositive.calldata);
+    assert.equal(out1!.bestResult.scriptHex, compiledNonPositive.scriptHex);
+    assert.equal(out1!.bestResult.revertEvidence, undefined);
     assert.equal(out1!.bestResult.grossProfit, 0n);
     assert.equal(out1!.bestResult.gasUsed, 0n);
     assert.equal(out1!.bestResult.preProfitTokenBalance, 1000n);

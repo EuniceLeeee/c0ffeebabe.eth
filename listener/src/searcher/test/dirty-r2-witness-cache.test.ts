@@ -590,12 +590,20 @@ test("Invariant 4: edge witnessing absent (addr_B, slot_C) = <chain> misses when
   assert.equal(plan3.dirtyPricedEdgeIds.includes("edgeA"), true, "<chain> -> 0x00..00 must miss");
 });
 
-test("Invariant 5: unwitnessedEdgeIds, empty witnessedSlots, missing witnessedSlots, and failed probes fail closed to depDigest", () => {
+test("Invariant 5: unwitnessedEdgeIds, empty witnessedSlots, and missing witnessedSlots fail closed to depDigest (while witnessed failed probes reuse witness & stay disabled)", () => {
   const cache = new PropAmmBlockQuoteCache();
   const expand = (ids: Iterable<string>) => new Set(ids);
   const resolveAddrs = (addrs: readonly string[]) => ({
     edgeIds: addrs.some((a) => a.toLowerCase() === FEEDER_DA7A)
-      ? ["edgeUnwitnessed", "edgeEmpty", "edgeMissing", "edgeFailed", "edgeValid"]
+      ? [
+          "edgeUnwitnessed",
+          "edgeEmpty",
+          "edgeMissing",
+          "edgeFailedUnwitnessed",
+          "edgeFailedMissing",
+          "edgeFailedWitnessed",
+          "edgeValid",
+        ]
       : [],
     skippedBlockMismatch: false,
   });
@@ -647,24 +655,33 @@ test("Invariant 5: unwitnessedEdgeIds, empty witnessedSlots, missing witnessedSl
         { edgeId: "edgeMissing", amountIn: 100n, amountOut: 130n },
         { edgeId: "edgeValid", amountIn: 100n, amountOut: 140n },
       ],
-      attemptedEdgeIds: ["edgeUnwitnessed", "edgeEmpty", "edgeMissing", "edgeFailed", "edgeValid"],
-      failedEdgeIds: ["edgeFailed"],
+      attemptedEdgeIds: [
+        "edgeUnwitnessed",
+        "edgeEmpty",
+        "edgeMissing",
+        "edgeFailedUnwitnessed",
+        "edgeFailedMissing",
+        "edgeFailedWitnessed",
+        "edgeValid",
+      ],
+      failedEdgeIds: ["edgeFailedUnwitnessed", "edgeFailedMissing", "edgeFailedWitnessed"],
       deferredEdgeIds: [],
       cappedEdgeIds: [],
       round2Ms: 2,
-      // Even if witnessedSlotsByEdgeId accidentally carries entries for edgeUnwitnessed or edgeFailed, they MUST be ignored!
+      // Entries in unwitnessedEdgeIds MUST ignore witnessedSlotsByEdgeId for both quoted and failed probes!
       witnessedSlotsByEdgeId: new Map([
         ["edgeUnwitnessed", [[FEEDER_DA7A, SLOT_A]]],
         ["edgeEmpty", []],
-        ["edgeFailed", [[FEEDER_DA7A, SLOT_A]]],
+        ["edgeFailedUnwitnessed", [[FEEDER_DA7A, SLOT_A]]],
+        ["edgeFailedWitnessed", [[FEEDER_DA7A, SLOT_A]]],
         ["edgeValid", [[FEEDER_DA7A, SLOT_A]]],
       ]),
-      unwitnessedEdgeIds: ["edgeUnwitnessed"],
+      unwitnessedEdgeIds: ["edgeUnwitnessed", "edgeFailedUnwitnessed"],
     },
     expand,
   );
 
-  // Frame 1b: identical snapshot -> depDigest hits for all 4 quoted + cached failure for edgeFailed
+  // Frame 1b: identical snapshot -> depDigest/witness hits for all 4 quoted + cached failure for all 3 failed
   const planSame = cache.prepareSnapshot({
     snapshot: snap1,
     head: BASE_HEAD,
@@ -676,10 +693,13 @@ test("Invariant 5: unwitnessedEdgeIds, empty witnessedSlots, missing witnessedSl
   if (planSame.status !== "ready") throw new Error("expected ready");
   assert.deepEqual(planSame.dirtyStateDiffEdgeIds, []);
   assert.equal(planSame.preCachedQuotes.length, 4);
-  assert.equal(planSame.disabledEdgeIds.includes("edgeFailed"), true);
+  assert.equal(planSame.disabledEdgeIds.includes("edgeFailedUnwitnessed"), true);
+  assert.equal(planSame.disabledEdgeIds.includes("edgeFailedMissing"), true);
+  assert.equal(planSame.disabledEdgeIds.includes("edgeFailedWitnessed"), true);
   assert.equal(cache.witnessCacheHits, 0, "exact depDigest match must not count as witnessCacheHit");
 
-  // Frame 2: mutate unrelated SLOT_B -> ONLY edgeValid hits via witness; all fail-closed edges MUST miss!
+  // Frame 2: mutate unrelated SLOT_B -> edgeValid (quoted) and edgeFailedWitnessed (failed, stays disabled!)
+  // hit via witness, while all unwitnessed/empty/missing quoted & failed edges MUST fail closed and re-probe!
   const snap2 = makeSnap(2, { [SLOT_A]: VAL_1, [SLOT_B]: VAL_B2 });
   const plan2 = cache.prepareSnapshot({
     snapshot: snap2,
@@ -691,12 +711,17 @@ test("Invariant 5: unwitnessedEdgeIds, empty witnessedSlots, missing witnessedSl
   assert.equal(plan2.status, "ready");
   if (plan2.status !== "ready") throw new Error("expected ready");
   assert.deepEqual(plan2.preCachedQuotes.map((q) => q.edgeId), ["edgeValid"]);
+  assert.equal(
+    plan2.disabledEdgeIds.includes("edgeFailedWitnessed"),
+    true,
+    "witness-cached failed edge must remain disabled and never leak into preCachedQuotes",
+  );
   assert.deepEqual(
     [...plan2.dirtyStateDiffEdgeIds].sort(),
-    ["edgeEmpty", "edgeFailed", "edgeMissing", "edgeUnwitnessed"],
-    "unwitnessed/empty/missing/failed edges MUST fail closed to depDigest",
+    ["edgeEmpty", "edgeFailedMissing", "edgeFailedUnwitnessed", "edgeMissing", "edgeUnwitnessed"],
+    "unwitnessed/empty/missing quoted & failed edges MUST fail closed to depDigest",
   );
-  assert.equal(cache.witnessCacheHits, 1);
+  assert.equal(cache.witnessCacheHits, 2);
 });
 
 test("Invariant 6: venue withdrawal, !isPriced shared withdrawal, conflictingAddresses, feeRecipient change, and head.hash change all invalidate", () => {
@@ -1295,13 +1320,14 @@ test("VictimOverlayEvaluator witness plumbing forwards witnessedSlotsByEdgeId & 
   const e1 = makeEdge("e1", POOL_A);
   const e2 = makeEdge("e2", POOL_B);
   const e3 = makeEdge("e3", ADDR_B);
+  const e4 = makeEdge("e4", FEEDER_E844);
   graph.applyPricing({
     sourceBlock: BASE_HEAD.number,
     sourceBlockHash: BASE_HEAD.hash,
     generation: 1,
     graph: {
       id: `test-graph:${BASE_HEAD.number}`,
-      edges: Object.freeze([e1, e2, e3]),
+      edges: Object.freeze([e1, e2, e3, e4]),
     },
     effectiveMids: {
       complete: true,
@@ -1310,6 +1336,7 @@ test("VictimOverlayEvaluator witness plumbing forwards witnessedSlotsByEdgeId & 
         ["e1", { edgeId: "e1", amountIn: E18, amountOut: 2_000n * 10n ** 6n, sourceBlock: BASE_HEAD.number, sourceBlockHash: BASE_HEAD.hash }],
         ["e2", { edgeId: "e2", amountIn: E18, amountOut: 2_000n * 10n ** 6n, sourceBlock: BASE_HEAD.number, sourceBlockHash: BASE_HEAD.hash }],
         ["e3", { edgeId: "e3", amountIn: E18, amountOut: 2_000n * 10n ** 6n, sourceBlock: BASE_HEAD.number, sourceBlockHash: BASE_HEAD.hash }],
+        ["e4", { edgeId: "e4", amountIn: E18, amountOut: 2_000n * 10n ** 6n, sourceBlock: BASE_HEAD.number, sourceBlockHash: BASE_HEAD.hash }],
       ]),
     },
   } as unknown as BlockScanStateSnapshot);
@@ -1337,13 +1364,19 @@ test("VictimOverlayEvaluator witness plumbing forwards witnessedSlotsByEdgeId & 
         receipts: [],
         witnessedSlots: [[FEEDER_DA7A, SLOT_C]] as const,
       };
+      const r3 = {
+        kind: "revert" as const,
+        receipts: [],
+        witnessedSlots: [[FEEDER_DA7A, SLOT_D]] as const,
+        unwitnessedAccountRead: true,
+      };
       if (mode === "abort_partial") {
         opts?.onItemResult?.(0, r0);
         opts?.onItemResult?.(1, r1);
         throw new Error("aborted mid-batch");
       }
-      assert.equal(inputs.length, 3);
-      return [r0, r1, r2];
+      assert.equal(inputs.length, 4);
+      return [r0, r1, r2, r3];
     },
   };
 
@@ -1370,17 +1403,26 @@ test("VictimOverlayEvaluator witness plumbing forwards witnessedSlotsByEdgeId & 
     snapshotSeq: 1,
     head: BASE_HEAD,
     stateDiff: { [FEEDER_DA7A]: { [SLOT_A]: VAL_1 } },
-    pricedEdgeIds: ["e1", "e2", "e3"],
+    pricedEdgeIds: ["e1", "e2", "e3", "e4"],
     onRound2Measured: (m) => normalMeasured.push(m),
   });
   assert.equal(normalMeasured.length, 1);
   const mNormal = normalMeasured[0]!;
   assert.deepEqual(mNormal.quotes.map((q) => q.edgeId), ["e1", "e2"]);
-  assert.deepEqual(mNormal.failedEdgeIds, ["e3"]);
+  assert.deepEqual(mNormal.failedEdgeIds, ["e3", "e4"]);
   assert.deepEqual(mNormal.witnessedSlotsByEdgeId?.get("e1"), [[FEEDER_DA7A, SLOT_A]]);
   assert.equal(mNormal.witnessedSlotsByEdgeId?.has("e2"), false, "unwitnessedAccountRead must suppress witnessedSlots");
-  assert.equal(mNormal.witnessedSlotsByEdgeId?.has("e3"), false, "reverted probe must not record witnessedSlots");
-  assert.deepEqual(mNormal.unwitnessedEdgeIds, ["e2"]);
+  assert.deepEqual(
+    mNormal.witnessedSlotsByEdgeId?.get("e3"),
+    [[FEEDER_DA7A, SLOT_C]],
+    "deterministic witnessed revert must record witnessedSlots",
+  );
+  assert.equal(
+    mNormal.witnessedSlotsByEdgeId?.has("e4"),
+    false,
+    "unwitnessedAccountRead on revert must suppress witnessedSlots",
+  );
+  assert.deepEqual(mNormal.unwitnessedEdgeIds, ["e2", "e4"]);
 
   // 2. Partial-salvage catch path (aborted after items 0 & 1 settle via onItemResult)
   mode = "abort_partial";
@@ -1390,14 +1432,14 @@ test("VictimOverlayEvaluator witness plumbing forwards witnessedSlotsByEdgeId & 
     snapshotSeq: 2,
     head: BASE_HEAD,
     stateDiff: { [FEEDER_DA7A]: { [SLOT_A]: VAL_1 } },
-    pricedEdgeIds: ["e1", "e2", "e3"],
+    pricedEdgeIds: ["e1", "e2", "e3", "e4"],
     onRound2Measured: (m) => salvagedMeasured.push(m),
   });
   assert.equal(abortReport.outcome, "deadline_or_aborted");
   assert.equal(salvagedMeasured.length, 1);
   const mSalvage = salvagedMeasured[0]!;
   assert.deepEqual(mSalvage.quotes.map((q) => q.edgeId), ["e1", "e2"]);
-  assert.deepEqual(mSalvage.deferredEdgeIds, ["e3"]);
+  assert.deepEqual(mSalvage.deferredEdgeIds, ["e3", "e4"]);
   assert.deepEqual(mSalvage.witnessedSlotsByEdgeId?.get("e1"), [[FEEDER_DA7A, SLOT_A]]);
   assert.equal(mSalvage.witnessedSlotsByEdgeId?.has("e2"), false);
   assert.deepEqual(mSalvage.unwitnessedEdgeIds, ["e2"]);

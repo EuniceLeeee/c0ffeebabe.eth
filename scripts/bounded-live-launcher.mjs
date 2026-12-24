@@ -1436,9 +1436,9 @@ async function start(options, profile, release) {
       const result = spawnSync('/usr/bin/systemd-run', ['--quiet', '--collect', '--unit=' + UNIT,
         '--property=Restart=no', '--property=Type=exec', '--property=RuntimeMaxSec=43200',
         '--property=TimeoutStopSec=75', '--property=KillMode=control-group', '--property=UMask=0077',
-        // 14.63 GiB host: reserve ~1.6 GiB for the OS and ~2 GiB inside
-        // this service for buffers, native allocations and simulator children.
-        '--property=MemoryMax=13G', '--property=MemorySwapMax=0', '--property=OOMScoreAdjust=-900',
+        // 33.6 GiB host: reserve ~9.6 GiB for the OS/node services and allow 24 GiB
+        // inside this service for Reth MDBX mmap page cache, JS heap and native buffers.
+        '--property=MemoryMax=24G', '--property=MemorySwapMax=0', '--property=OOMScoreAdjust=-900',
         '--property=LoadCredential=owner:' + credential,
         profile.node, '--max-old-space-size=4096', join(profile.release, 'bounded-live-launcher.mjs'), '--supervise', '--profile', options.profile, '--run', run],
         { encoding: 'utf8', timeout: 15000 });
@@ -1932,7 +1932,7 @@ export async function main(args) {
       botvmRawEntry: true, bribeMode: 'coinbase-transfer', nativeCoinbaseSweep: true,
       profitMode: SQL_PROFIT_MODE, catchupSource: 'rpc',
       bribeBasis: 'positive-ev-after-gas-only', bribeBps: 9900, bribeGasBasis: 'measured-gas',
-      gasLimitBufferBps: 3000, nodeHeapMiB: 11264, serviceMemoryMaxGiB: 13,
+      gasLimitBufferBps: 3000, nodeHeapMiB: 11264, serviceMemoryMaxGiB: 24,
       ready24: release.ready24, releaseSha256: profile.releaseSha256, sourceBundleSha256: release.sourceBundleSha256,
       priceSource: release.priceSource, resumePrices,
       continuationIdentity: release.continuationIdentity ?? null,
@@ -1957,7 +1957,7 @@ export async function main(args) {
       strategy,
       bribeBasis: options.profitMode === 'positive-gross-profit' ? 'positive-ev-after-gas-first; gross-before-gas-fallback' : 'profit-after-gas',
       bribeBps: 9900, bribeGasBasis: 'measured-gas', gasLimitBufferBps: 3000,
-      nodeHeapMiB: 11264, serviceMemoryMaxGiB: 13,
+      nodeHeapMiB: 11264, serviceMemoryMaxGiB: 24,
       readyGeneration: release.readyGeneration, readyReused: true, automaticRestart: false,
       oldRunCleanup: { mode: 'preview', eligibleFiles: cleanup.files.length,
         eligibleAllocatedBytes: cleanup.eligibleAllocatedBytes, skipped: cleanup.skipped },

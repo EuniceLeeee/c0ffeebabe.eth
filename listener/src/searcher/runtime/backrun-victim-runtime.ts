@@ -524,19 +524,23 @@ function buildSlotReadWitness(
  * deadlines via `applyKeepalive`, and withdrawn/failed/conflicting/capped edges are masked via
  * `disabledEdgeIds` so stale base-graph quotes cannot leak back in).
  */
+export type PropAmmBlockQuoteCacheEntry =
+  | {
+      readonly depDigest: string;
+      readonly status: "quoted";
+      readonly quote: BackrunPostVictimEdgeQuote;
+      readonly witness?: SlotReadWitness;
+    }
+  | {
+      readonly depDigest: string;
+      readonly status: "failed";
+      readonly witness?: SlotReadWitness;
+    };
+
 export class PropAmmBlockQuoteCache {
   private currentScopeKey = "";
   private cacheEpoch = 0;
-  private readonly measuredByEdgeId = new Map<
-    string,
-    | {
-        readonly depDigest: string;
-        readonly status: "quoted";
-        readonly quote: BackrunPostVictimEdgeQuote;
-        readonly witness?: SlotReadWitness;
-      }
-    | { readonly depDigest: string; readonly status: "failed" }
-  >();
+  private readonly measuredByEdgeId = new Map<string, PropAmmBlockQuoteCacheEntry>();
   private readonly everActiveEdgeIds = new Set<string>();
   private readonly everPricedEdgeIds = new Set<string>();
   private lastVenueKeysByEdgeId: ReadonlyMap<string, ReadonlySet<string>> = new Map();
@@ -756,7 +760,7 @@ export class PropAmmBlockQuoteCache {
 
       const prior = this.measuredByEdgeId.get(eid);
       if (prior) {
-        if (prior.status === "quoted" && prior.witness && prior.witness.slots.length > 0) {
+        if (prior.witness && prior.witness.slots.length > 0) {
           if (witnessMatchesSnapshot(prior.witness, snapshot.mergedStateDiff, feeRecipientKey)) {
             this.cacheHits++;
             frameCacheHits++;
@@ -764,7 +768,11 @@ export class PropAmmBlockQuoteCache {
               this.witnessCacheHits++;
               frameWitnessHits++;
             }
-            preCachedQuotes.push(prior.quote);
+            if (prior.status === "quoted") {
+              preCachedQuotes.push(prior.quote);
+            } else {
+              disabledRaw.add(eid);
+            }
             return;
           }
         } else if (prior.depDigest === depDigest) {
@@ -861,7 +869,19 @@ export class PropAmmBlockQuoteCache {
             : { depDigest, status: "quoted", quote: q },
         );
       } else {
-        this.measuredByEdgeId.set(eid, { depDigest, status: "failed" });
+        const witness = unwitnessedSet.has(eid)
+          ? undefined
+          : buildSlotReadWitness(
+              measured.witnessedSlotsByEdgeId?.get(eid),
+              plan.snapshot.mergedStateDiff,
+              feeRecipientKey,
+            );
+        this.measuredByEdgeId.set(
+          eid,
+          witness
+            ? { depDigest, status: "failed", witness }
+            : { depDigest, status: "failed" },
+        );
       }
     }
 
@@ -2731,12 +2751,14 @@ export async function loadHistoricalVictim(
     };
   }
   const statusByHash = new Map<string, "0x0" | "0x1" | null>();
+  const logsByHash = new Map<string, NonNullable<HistoricalPredecessor["receiptLogs"]>>();
   for (const r of receipts) {
     if (typeof r.transactionHash !== "string") continue;
     const hash = r.transactionHash.toLowerCase();
     const receiptIndex = Number(parseHexQuantity(String(r.transactionIndex)) ?? -1n);
     const valid = !statusByHash.has(hash) && String(r.blockHash).toLowerCase() === blockHash &&
       String(blockTxs[receiptIndex]?.hash).toLowerCase() === hash;
+    if (valid && Array.isArray(r.logs)) logsByHash.set(hash, r.logs);
     statusByHash.set(hash, valid && (r.status === "0x0" || r.status === "0x1") ? r.status : null);
   }
   const maxPrefix = opts.maxBlockPrefixTxs ?? txIndex;
@@ -2751,7 +2773,8 @@ export async function loadHistoricalVictim(
       typeof (btx.input ?? btx.data) === "string" && /^0x(?:[0-9a-f]{2})*$/i.test(pending.data) &&
       [btx.type, btx.nonce, btx.gas, btx.value, btx.gasPrice ?? btx.maxFeePerGas]
         .every(field => typeof field === "string" && parseHexQuantity(field) !== null);
-    return { ...pending, transactionIndex, receiptStatus: valid ? statusByHash.get(pending.hash) ?? null : null };
+    return { ...pending, transactionIndex, receiptStatus: valid ? statusByHash.get(pending.hash) ?? null : null,
+      receiptLogs: logsByHash.get(pending.hash) };
   });
   return {
     tx,

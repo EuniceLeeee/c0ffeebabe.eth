@@ -137,10 +137,11 @@ export interface HistoricalTargetHeader {
 export interface HistoricalPredecessor extends BackrunPendingTxEvent {
   readonly transactionIndex: number;
   readonly receiptStatus: "0x0" | "0x1" | null;
+  readonly receiptLogs?: readonly ObservedLogLike[];
 }
 
 export function checkHistoricalPrefix(
-  calls: readonly { status?: string }[] | undefined,
+  calls: readonly { status?: string; logs?: readonly ObservedLogLike[] }[] | undefined,
   prefix: readonly HistoricalPredecessor[],
 ): "prefix_incomplete" | "prefix_diverged" | "rpc_error" | null {
   if (prefix.some((tx, i) => tx.transactionIndex !== i || tx.receiptStatus == null)) return "prefix_incomplete";
@@ -149,6 +150,25 @@ export function checkHistoricalPrefix(
     const status = calls[i]?.status;
     if (status !== "0x0" && status !== "0x1") return "rpc_error";
     if (status !== prefix[i]!.receiptStatus) return "prefix_diverged";
+    // A successful predecessor can take a different route under an early overlay.
+    // Compare ordered EVM logs only. Simulated tx hashes and log indexes may differ.
+    const expected = prefix[i]!.receiptLogs;
+    if (expected !== undefined) {
+      const actual = calls[i]?.logs;
+      if (!Array.isArray(actual)) return "rpc_error";
+      if (expected.length !== actual.length) return "prefix_diverged";
+      for (let j = 0; j < expected.length; ++j) {
+        const a = actual[j] as ObservedLogLike | undefined;
+        const b = expected[j];
+        if (!a || !b || typeof a.address !== "string" || typeof b.address !== "string" ||
+            typeof a.data !== "string" || typeof b.data !== "string" ||
+            !Array.isArray(a.topics) || !Array.isArray(b.topics)) return "rpc_error";
+        if (a.address.toLowerCase() !== b.address.toLowerCase() ||
+            a.data.toLowerCase() !== b.data.toLowerCase() || a.topics.length !== b.topics.length ||
+            b.topics.some((t, k) => typeof t !== "string" || typeof a.topics![k] !== "string" ||
+              t.toLowerCase() !== a.topics![k]!.toLowerCase())) return "prefix_diverged";
+      }
+    }
   }
   return null;
 }
@@ -2250,7 +2270,7 @@ export class VictimOverlayEvaluator {
               if (witnessRes.unwitnessedAccountRead === true) {
                 unwitnessedEdgeIds.push(eid);
               } else if (
-                res.kind === "success" &&
+                (res.kind === "success" || res.kind === "revert") &&
                 Array.isArray(witnessRes.witnessedSlots) &&
                 witnessRes.witnessedSlots.length > 0
               ) {

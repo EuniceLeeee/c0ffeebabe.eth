@@ -3370,6 +3370,38 @@ impl JointSessionState {
         Ok(stats)
     }
 
+    pub(super) fn reset_slots(&mut self, input: CompactJointInput) -> Result<()> {
+        self.reset_slots_slices(CompactJointSlices {
+            from: input.from.as_ref(),
+            to: input.to.as_ref(),
+            pool: input.pool.as_ref(),
+            has_value: input.has_value.as_ref(),
+            val_float: input.val_float.as_ref(),
+            quote_float: input.quote_float.as_ref(),
+            bigint_words: input.bigint_words.as_ref(),
+            bigint_offsets: input.bigint_offsets.as_ref(),
+            token_names: input.token_names,
+            pools_len: input.pools_len,
+            signal_buys: input.signal_buys.as_ref(),
+            signal_sells: input.signal_sells.as_ref(),
+            funding_tokens: input.funding_tokens.as_ref(),
+            funding_empty: input.funding_empty,
+            min_spread_bps: input.min_spread_bps,
+            max_hops: input.max_hops,
+            allow_repeated_pools: input.allow_repeated_pools,
+            allow_repeated_tokens: input.allow_repeated_tokens,
+            prefix_pruning_enabled: input.prefix_pruning_enabled,
+            max_prefix_drawdown_bps: input.max_prefix_drawdown_bps,
+            hop_tokens_per_step: input.hop_tokens_per_step,
+            deadline_at_ms: input.deadline_at_ms,
+            threads: input.threads,
+            memory_limit_bytes: input.memory_limit_bytes,
+            extra_resource_offsets: input.extra_resource_offsets.as_ref().map(|a| a.as_ref()),
+            extra_resource_pools: input.extra_resource_pools.as_ref().map(|a| a.as_ref()),
+            is_protocol: input.is_protocol.as_ref().map(|a| a.as_ref()),
+        })
+    }
+
     pub(super) fn reset_and_enumerate<F>(
         &mut self,
         input: CompactJointInput,
@@ -3412,14 +3444,7 @@ impl JointSessionState {
         )
     }
 
-    pub(crate) fn reset_and_enumerate_slices<F>(
-        &mut self,
-        input: CompactJointSlices<'_>,
-        emit: F,
-    ) -> Result<EnumerationStats>
-    where
-        F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
-    {
+    pub(crate) fn reset_slots_slices(&mut self, input: CompactJointSlices<'_>) -> Result<()> {
         validate_joint_options(
             input.hop_tokens_per_step,
             input.min_spread_bps,
@@ -3428,20 +3453,7 @@ impl JointSessionState {
             input.threads,
             input.memory_limit_bytes,
         )?;
-        let allow_repeated_tokens = input.allow_repeated_tokens;
         let hop_tokens_per_step = input.hop_tokens_per_step as usize;
-
-        if deadline_expired(input.deadline_at_ms) {
-            let mut stats = EnumerationStats::new_joint_fields(
-                input.prefix_pruning_enabled,
-                input.max_prefix_drawdown_bps,
-                allow_repeated_tokens,
-                input.hop_tokens_per_step,
-            );
-            stats.deadline_hit = true;
-            stats.phase = "interrupted".into();
-            return Ok(stats);
-        }
 
         let from_slice = input.from;
         let to_slice = input.to;
@@ -3453,7 +3465,6 @@ impl JointSessionState {
         let bigint_offsets = input.bigint_offsets;
         let signal_buys = input.signal_buys;
         let signal_sells = input.signal_sells;
-        let funding_tokens = input.funding_tokens;
 
         let quote_count = from_slice.len();
         let tokens_len = input.token_names.len();
@@ -3596,24 +3607,108 @@ impl JointSessionState {
             guard.clear_for_revision(self.base_revision);
         }
         self.valid = true;
+        Ok(())
+    }
+
+    pub(crate) fn reset_and_enumerate_slices<F>(
+        &mut self,
+        input: CompactJointSlices<'_>,
+        emit: F,
+    ) -> Result<EnumerationStats>
+    where
+        F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
+    {
+        validate_joint_options(
+            input.hop_tokens_per_step,
+            input.min_spread_bps,
+            input.max_hops,
+            input.max_prefix_drawdown_bps,
+            input.threads,
+            input.memory_limit_bytes,
+        )?;
+        let allow_repeated_tokens = input.allow_repeated_tokens;
+        let signal_buys = input.signal_buys;
+        let signal_sells = input.signal_sells;
+        let funding_tokens = input.funding_tokens;
+        let funding_empty = input.funding_empty;
+        let min_spread_bps = input.min_spread_bps;
+        let max_hops = input.max_hops;
+        let allow_repeated_pools = input.allow_repeated_pools;
+        let prefix_pruning_enabled = input.prefix_pruning_enabled;
+        let max_prefix_drawdown_bps = input.max_prefix_drawdown_bps;
+        let hop_tokens_per_step = input.hop_tokens_per_step;
+        let deadline_at_ms = input.deadline_at_ms;
+        let threads = input.threads;
+        let memory_limit_bytes = input.memory_limit_bytes;
+
+        if deadline_expired(deadline_at_ms) {
+            let mut stats = EnumerationStats::new_joint_fields(
+                prefix_pruning_enabled,
+                max_prefix_drawdown_bps,
+                allow_repeated_tokens,
+                hop_tokens_per_step,
+            );
+            stats.deadline_hit = true;
+            stats.phase = "interrupted".into();
+            return Ok(stats);
+        }
+
+        self.reset_slots_slices(input)?;
 
         self.run_search(
             signal_buys,
             signal_sells,
             funding_tokens,
-            input.funding_empty,
-            input.min_spread_bps,
-            input.max_hops,
-            input.allow_repeated_pools,
+            funding_empty,
+            min_spread_bps,
+            max_hops,
+            allow_repeated_pools,
             allow_repeated_tokens,
-            input.prefix_pruning_enabled,
-            input.max_prefix_drawdown_bps,
-            input.hop_tokens_per_step,
-            input.deadline_at_ms,
-            input.threads,
-            input.memory_limit_bytes,
+            prefix_pruning_enabled,
+            max_prefix_drawdown_bps,
+            hop_tokens_per_step,
+            deadline_at_ms,
+            threads,
+            memory_limit_bytes,
             emit,
         )
+    }
+
+    pub(super) fn update_slots(&mut self, delta: CompactJointDeltaInput) -> Result<bool> {
+        self.update_slots_slices(CompactJointDeltaSlices {
+            indices: delta.indices.as_ref(),
+            from: delta.from.as_ref(),
+            to: delta.to.as_ref(),
+            pool: delta.pool.as_ref(),
+            has_value: delta.has_value.as_ref(),
+            val_float: delta.val_float.as_ref(),
+            quote_float: delta.quote_float.as_ref(),
+            bigint_words: delta.bigint_words.as_ref(),
+            bigint_offsets: delta.bigint_offsets.as_ref(),
+            new_token_names: delta.new_token_names,
+            pools_len: delta.pools_len,
+            signal_buys: delta.signal_buys.as_ref(),
+            signal_sells: delta.signal_sells.as_ref(),
+            funding_tokens: delta.funding_tokens.as_ref(),
+            funding_empty: delta.funding_empty,
+            min_spread_bps: delta.min_spread_bps,
+            max_hops: delta.max_hops,
+            allow_repeated_pools: delta.allow_repeated_pools,
+            allow_repeated_tokens: delta.allow_repeated_tokens,
+            prefix_pruning_enabled: delta.prefix_pruning_enabled,
+            max_prefix_drawdown_bps: delta.max_prefix_drawdown_bps,
+            hop_tokens_per_step: delta.hop_tokens_per_step,
+            deadline_at_ms: delta.deadline_at_ms,
+            threads: delta.threads,
+            memory_limit_bytes: delta.memory_limit_bytes,
+            removed_indices: delta.removed_indices.as_ref().map(|a| a.as_ref()),
+            value_only: delta.value_only.as_ref().map(|a| a.as_ref()),
+            slot_orders: delta.slot_orders.as_ref().map(|a| a.as_ref()),
+            slots_len: delta.slots_len,
+            extra_resource_offsets: delta.extra_resource_offsets.as_ref().map(|a| a.as_ref()),
+            extra_resource_pools: delta.extra_resource_pools.as_ref().map(|a| a.as_ref()),
+            is_protocol: delta.is_protocol.as_ref().map(|a| a.as_ref()),
+        })
     }
 
     pub(super) fn update_and_enumerate<F>(
@@ -3663,14 +3758,7 @@ impl JointSessionState {
         )
     }
 
-    fn update_and_enumerate_slices<F>(
-        &mut self,
-        delta: CompactJointDeltaSlices<'_>,
-        emit: F,
-    ) -> Result<EnumerationStats>
-    where
-        F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
-    {
+    fn update_slots_slices(&mut self, delta: CompactJointDeltaSlices<'_>) -> Result<bool> {
         if !self.valid {
             return Err(Error::from_reason(
                 "joint graph session must be initialized with reset before update",
@@ -3684,20 +3772,7 @@ impl JointSessionState {
             delta.threads,
             delta.memory_limit_bytes,
         )?;
-        let allow_repeated_tokens = delta.allow_repeated_tokens;
         let hop_tokens_per_step = delta.hop_tokens_per_step as usize;
-
-        if deadline_expired(delta.deadline_at_ms) {
-            let mut stats = EnumerationStats::new_joint_fields(
-                delta.prefix_pruning_enabled,
-                delta.max_prefix_drawdown_bps,
-                allow_repeated_tokens,
-                delta.hop_tokens_per_step,
-            );
-            stats.deadline_hit = true;
-            stats.phase = "interrupted".into();
-            return Ok(stats);
-        }
 
         let indices = delta.indices;
         let from_slice = delta.from;
@@ -3710,7 +3785,6 @@ impl JointSessionState {
         let bigint_offsets = delta.bigint_offsets;
         let signal_buys = delta.signal_buys;
         let signal_sells = delta.signal_sells;
-        let funding_tokens = delta.funding_tokens;
         let removed_indices = delta.removed_indices.unwrap_or(&[]);
         let value_only_slice = delta.value_only;
         let slot_orders_slice = delta.slot_orders;
@@ -3819,6 +3893,8 @@ impl JointSessionState {
 
         let mut dirty_out: FxHashSet<usize> = FxHashSet::default();
         let mut dirty_in: FxHashSet<usize> = FxHashSet::default();
+        let mut proj_dirty_out: FxHashSet<usize> = FxHashSet::default();
+        let mut proj_dirty_in: FxHashSet<usize> = FxHashSet::default();
         let mut base_graph_mutated = false;
 
         for &r in removed_indices {
@@ -3831,9 +3907,15 @@ impl JointSessionState {
                 self.extra_non_empty_slots -= 1;
             }
             let old = self.edges[idx];
-            if old.has_value {
+            let was_fwd_sel = self.forward_selected[idx];
+            let was_rev_sel = self.reverse_selected[idx];
+            if old.has_value || was_fwd_sel || was_rev_sel {
                 base_graph_mutated = true;
+                dirty_out.insert(old.from as usize);
+                dirty_in.insert(old.to as usize);
             }
+            proj_dirty_out.insert(old.from as usize);
+            proj_dirty_in.insert(old.to as usize);
             if old.is_protocol {
                 self.token_in_protocol_count[old.to as usize] =
                     self.token_in_protocol_count[old.to as usize].saturating_sub(1);
@@ -3841,20 +3923,18 @@ impl JointSessionState {
             self.live_words = self.live_words.saturating_sub(edge_word_len(&old));
             sorted_remove_by_order(&mut self.all_out[old.from as usize], r, &self.slot_order);
             sorted_remove_by_order(&mut self.all_in[old.to as usize], r, &self.slot_order);
-            if self.forward_selected[idx] {
+            if was_fwd_sel {
                 self.forward_selected[idx] = false;
                 self.fwd_count -= 1;
                 sorted_remove_by_order(&mut self.sel_out[old.from as usize], r, &self.slot_order);
             }
-            if self.reverse_selected[idx] {
+            if was_rev_sel {
                 self.reverse_selected[idx] = false;
                 self.rev_count -= 1;
                 sorted_remove_by_order(&mut self.sel_in[old.to as usize], r, &self.slot_order);
             }
             self.slot_active[idx] = false;
             self.edges[idx] = empty_joint_edge();
-            dirty_out.insert(old.from as usize);
-            dirty_in.insert(old.to as usize);
         }
 
         if !bigint_words.is_empty() {
@@ -3880,9 +3960,7 @@ impl JointSessionState {
 
             if value_only_slice.is_some_and(|s| s[i] != 0) {
                 let edge = &mut self.edges[idx];
-                if has_value || edge.has_value {
-                    base_graph_mutated = true;
-                }
+                let was_valued = edge.has_value;
                 self.live_words = self.live_words.saturating_sub(val_word_len(edge));
                 edge.has_value = has_value;
                 edge.val_n = WordRange { start: o2, end: o3 };
@@ -3890,14 +3968,20 @@ impl JointSessionState {
                 edge.val_float = vf;
                 edge.val_exact_only = has_value && (!vf.is_finite() || vf <= 0.0);
                 self.live_words += val_word_len(edge);
-                dirty_out.insert(edge.from as usize);
-                dirty_in.insert(edge.to as usize);
+                if has_value || was_valued {
+                    base_graph_mutated = true;
+                    dirty_out.insert(edge.from as usize);
+                    dirty_in.insert(edge.to as usize);
+                    proj_dirty_out.insert(edge.from as usize);
+                    proj_dirty_in.insert(edge.to as usize);
+                }
                 continue;
             }
 
             let was_active = self.slot_active[idx];
             let old = self.edges[idx];
-            if has_value || (was_active && old.has_value) {
+            let old_valued = was_active && old.has_value;
+            if has_value || old_valued {
                 base_graph_mutated = true;
             }
             if was_active {
@@ -3967,6 +4051,8 @@ impl JointSessionState {
                 sorted_insert_by_order(&mut self.all_out[from as usize], id_u32, &self.slot_order);
                 sorted_insert_by_order(&mut self.all_in[to as usize], id_u32, &self.slot_order);
             } else {
+                proj_dirty_out.insert(old.from as usize);
+                proj_dirty_in.insert(old.to as usize);
                 if old.from != from {
                     sorted_remove_by_order(&mut self.all_out[old.from as usize], id_u32, &self.slot_order);
                     sorted_insert_by_order(&mut self.all_out[from as usize], id_u32, &self.slot_order);
@@ -3974,8 +4060,8 @@ impl JointSessionState {
                         self.forward_selected[idx] = false;
                         self.fwd_count -= 1;
                         sorted_remove_by_order(&mut self.sel_out[old.from as usize], id_u32, &self.slot_order);
+                        dirty_out.insert(old.from as usize);
                     }
-                    dirty_out.insert(old.from as usize);
                 }
                 if old.to != to {
                     sorted_remove_by_order(&mut self.all_in[old.to as usize], id_u32, &self.slot_order);
@@ -3984,12 +4070,20 @@ impl JointSessionState {
                         self.reverse_selected[idx] = false;
                         self.rev_count -= 1;
                         sorted_remove_by_order(&mut self.sel_in[old.to as usize], id_u32, &self.slot_order);
+                        dirty_in.insert(old.to as usize);
                     }
-                    dirty_in.insert(old.to as usize);
                 }
             }
-            dirty_out.insert(from as usize);
-            dirty_in.insert(to as usize);
+            if old_valued {
+                dirty_out.insert(old.from as usize);
+                dirty_in.insert(old.to as usize);
+            }
+            if has_value {
+                dirty_out.insert(from as usize);
+                dirty_in.insert(to as usize);
+            }
+            proj_dirty_out.insert(from as usize);
+            proj_dirty_in.insert(to as usize);
         }
 
         if hop_changed || !dirty_out.is_empty() || !dirty_in.is_empty() {
@@ -4011,6 +4105,9 @@ impl JointSessionState {
                 }
                 self.outgoing_csr
                     .rebuild_from_selected(&self.edges, &self.sel_out, false);
+            } else if self.outgoing_csr.offsets.len() < new_tokens_len + 1 {
+                let last_out = *self.outgoing_csr.offsets.last().unwrap_or(&0);
+                self.outgoing_csr.offsets.resize(new_tokens_len + 1, last_out);
             }
             if !dirty_in.is_empty() {
                 for tok in dirty_in {
@@ -4018,6 +4115,9 @@ impl JointSessionState {
                 }
                 self.incoming_csr
                     .rebuild_from_selected(&self.edges, &self.sel_in, true);
+            } else if self.incoming_csr.offsets.len() < new_tokens_len + 1 {
+                let last_in = *self.incoming_csr.offsets.last().unwrap_or(&0);
+                self.incoming_csr.offsets.resize(new_tokens_len + 1, last_in);
             }
         }
         if base_graph_mutated {
@@ -4028,24 +4128,85 @@ impl JointSessionState {
             if let Ok(mut guard) = self.overlay_proj_cache.write() {
                 guard.clear_for_revision(self.base_revision);
             }
+        } else if !proj_dirty_out.is_empty() || !proj_dirty_in.is_empty() {
+            if let Ok(mut guard) = self.overlay_proj_cache.write() {
+                for tok in proj_dirty_out {
+                    guard.entries.remove(&(false, tok));
+                }
+                for tok in proj_dirty_in {
+                    guard.entries.remove(&(true, tok));
+                }
+            }
         }
         self.valid = true;
+        Ok(base_graph_mutated)
+    }
+
+    fn update_and_enumerate_slices<F>(
+        &mut self,
+        delta: CompactJointDeltaSlices<'_>,
+        emit: F,
+    ) -> Result<EnumerationStats>
+    where
+        F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
+    {
+        if !self.valid {
+            return Err(Error::from_reason(
+                "joint graph session must be initialized with reset before update",
+            ));
+        }
+        validate_joint_options(
+            delta.hop_tokens_per_step,
+            delta.min_spread_bps,
+            delta.max_hops,
+            delta.max_prefix_drawdown_bps,
+            delta.threads,
+            delta.memory_limit_bytes,
+        )?;
+        let allow_repeated_tokens = delta.allow_repeated_tokens;
+        let signal_buys = delta.signal_buys;
+        let signal_sells = delta.signal_sells;
+        let funding_tokens = delta.funding_tokens;
+        let funding_empty = delta.funding_empty;
+        let min_spread_bps = delta.min_spread_bps;
+        let max_hops = delta.max_hops;
+        let allow_repeated_pools = delta.allow_repeated_pools;
+        let prefix_pruning_enabled = delta.prefix_pruning_enabled;
+        let max_prefix_drawdown_bps = delta.max_prefix_drawdown_bps;
+        let hop_tokens_per_step = delta.hop_tokens_per_step;
+        let deadline_at_ms = delta.deadline_at_ms;
+        let threads = delta.threads;
+        let memory_limit_bytes = delta.memory_limit_bytes;
+
+        if deadline_expired(deadline_at_ms) {
+            let mut stats = EnumerationStats::new_joint_fields(
+                prefix_pruning_enabled,
+                max_prefix_drawdown_bps,
+                allow_repeated_tokens,
+                hop_tokens_per_step,
+            );
+            stats.deadline_hit = true;
+            stats.phase = "interrupted".into();
+            return Ok(stats);
+        }
+
+        self.update_slots_slices(delta)?;
 
         self.run_search(
             signal_buys,
             signal_sells,
             funding_tokens,
-            delta.funding_empty,
-            delta.min_spread_bps,
-            delta.max_hops,
-            delta.allow_repeated_pools,
+            funding_empty,
+            min_spread_bps,
+            max_hops,
+            allow_repeated_pools,
             allow_repeated_tokens,
-            delta.prefix_pruning_enabled,
-            delta.max_prefix_drawdown_bps,
-            delta.hop_tokens_per_step,
-            delta.deadline_at_ms,
-            delta.threads,
-            delta.memory_limit_bytes,
+            prefix_pruning_enabled,
+            max_prefix_drawdown_bps,
+            hop_tokens_per_step,
+            deadline_at_ms,
+            threads,
+            memory_limit_bytes,
             emit,
         )
     }
@@ -5174,6 +5335,16 @@ impl JointSessionState {
         let table: Arc<crate::closure::FrozenClosureTable> = if !needs_rebuild {
             cached.unwrap()
         } else {
+            // Must never shrink a 96-hub prewarmed table down to 64 hubs (which previously
+            // caused JS `hasReadyClosure` to think hubs 65..96 were cached while Rust rebuilt
+            // and re-truncated to 64 on every frame). Allow modest headroom above 96 so lazy
+            // mid-block union strictly preserves every previously cached hub.
+            const MAX_LAZY_MERGED_CLOSURE_HUBS: usize = 128;
+            let hub_cap = cached
+                .as_ref()
+                .map_or(96, |t| t.hub_tokens().len())
+                .max(96)
+                .max(MAX_LAZY_MERGED_CLOSURE_HUBS);
             let mut merged_hubs: Vec<u32> = Vec::with_capacity(
                 cached.as_ref().map_or(0, |t| t.hub_tokens().len())
                     + required_hubs.len()
@@ -5181,7 +5352,7 @@ impl JointSessionState {
             );
             let mut seen_hubs: FxHashSet<u32> = FxHashSet::default();
             let mut push_capped = |tid: u32| {
-                if merged_hubs.len() < 64 && seen_hubs.insert(tid) {
+                if merged_hubs.len() < hub_cap && seen_hubs.insert(tid) {
                     merged_hubs.push(tid);
                 }
             };
@@ -6590,6 +6761,176 @@ mod tests {
         assert!(
             warm_session.base_revision > rev_after_vo,
             "hop_changed delta must bump base_revision"
+        );
+    }
+
+    #[test]
+    fn dormant_update_slots_preserves_frozen_closure_and_lazy_expansion_keeps_80_hubs() {
+        let num_hubs = 80usize;
+        let mut from = Vec::new();
+        let mut to = Vec::new();
+        let mut pool = Vec::new();
+        let mut has_value = Vec::new();
+        let mut val_float = Vec::new();
+        let mut quote_float = Vec::new();
+        let mut words = Vec::new();
+        let mut offsets = vec![0u32];
+
+        for i in 1..num_hubs {
+            // 0 -> i (rate 1.0)
+            from.push(0u32);
+            to.push(i as u32);
+            pool.push((i * 2) as u32);
+            has_value.push(1u8);
+            val_float.push(1.0);
+            quote_float.push(1.0);
+            for _ in 0..4 {
+                words.push(1000u32);
+                offsets.push(words.len() as u32);
+            }
+            // i -> 0 (rate 0.99)
+            from.push(i as u32);
+            to.push(0u32);
+            pool.push((i * 2 + 1) as u32);
+            has_value.push(1u8);
+            val_float.push(0.99);
+            quote_float.push(0.99);
+            words.extend_from_slice(&[990u32, 1000, 990, 1000]);
+            for k in 1..=4 {
+                offsets.push((words.len() - (4 - k)) as u32);
+            }
+        }
+        let token_names: Vec<String> = (0..num_hubs).map(|i| format!("tok_{i}")).collect();
+        let mut session = JointSessionState::new();
+        session
+            .reset_slots_slices(CompactJointSlices {
+                from: &from,
+                to: &to,
+                pool: &pool,
+                has_value: &has_value,
+                val_float: &val_float,
+                quote_float: &quote_float,
+                bigint_words: &words,
+                bigint_offsets: &offsets,
+                token_names,
+                pools_len: 512,
+                signal_buys: &[],
+                signal_sells: &[],
+                funding_tokens: &[0u32],
+                funding_empty: false,
+                min_spread_bps: 5.0,
+                max_hops: 4.0,
+                allow_repeated_pools: false,
+                allow_repeated_tokens: false,
+                prefix_pruning_enabled: true,
+                max_prefix_drawdown_bps: 100.0,
+                hop_tokens_per_step: 0.0,
+                deadline_at_ms: f64::INFINITY,
+                threads: 1,
+                memory_limit_bytes: 64.0 * 1024.0 * 1024.0,
+                extra_resource_offsets: None,
+                extra_resource_pools: None,
+                is_protocol: None,
+            })
+            .unwrap();
+
+        let initial_hubs: Vec<u32> = (0..79u32).collect();
+        let stats = session
+            .build_frozen_closure_with_hops(&initial_hubs, true, 3)
+            .unwrap();
+        assert_eq!(stats.hub_count, 79);
+        let rev0 = session.base_revision();
+
+        // Append a dormant standby slot (`has_value = 0`) touching hub 79 and introducing new token 80
+        let standby_slot = from.len() as u32;
+        let mutated = session
+            .update_slots_slices(CompactJointDeltaSlices {
+                indices: &[standby_slot, standby_slot + 1],
+                from: &[79u32, 80u32],
+                to: &[0u32, 0u32],
+                pool: &[300u32, 301u32],
+                has_value: &[0u8, 0u8],
+                val_float: &[1.0, 1.0],
+                quote_float: &[1.0, 1.0],
+                bigint_words: &[1u32, 1u32, 1u32, 1u32],
+                bigint_offsets: &[0u32, 1, 2, 2, 2, 3, 4, 4, 4],
+                new_token_names: vec!["tok_80".into()],
+                pools_len: 512,
+                signal_buys: &[],
+                signal_sells: &[],
+                funding_tokens: &[0u32],
+                funding_empty: false,
+                min_spread_bps: 5.0,
+                max_hops: 4.0,
+                allow_repeated_pools: false,
+                allow_repeated_tokens: false,
+                prefix_pruning_enabled: true,
+                max_prefix_drawdown_bps: 100.0,
+                hop_tokens_per_step: 0.0,
+                deadline_at_ms: f64::INFINITY,
+                threads: 1,
+                memory_limit_bytes: 64.0 * 1024.0 * 1024.0,
+                removed_indices: None,
+                value_only: Some(&[0u8, 0u8]),
+                slot_orders: Some(&[
+                    ((standby_slot as u64 + 1) * SLOT_ORDER_STEP) as f64,
+                    ((standby_slot as u64 + 2) * SLOT_ORDER_STEP) as f64,
+                ]),
+                slots_len: Some(standby_slot + 2),
+                extra_resource_offsets: None,
+                extra_resource_pools: None,
+                is_protocol: None,
+            })
+            .unwrap();
+        assert!(!mutated, "pure dormant standby update_slots must not mark base_graph_mutated");
+        assert_eq!(session.base_revision(), rev0, "dormant standby update must not bump base_revision");
+        assert!(session.frozen_closure().is_some(), "dormant standby update must preserve cached FrozenClosureTable");
+        assert_eq!(session.outgoing_csr.offsets.len(), 82, "CSR offsets must extend cleanly for new dormant tokens");
+        assert_eq!(session.incoming_csr.offsets.len(), 82);
+
+        // Wake `standby_slot` (`79 -> 0` at +500 bps): lazy closure expansion must retain ALL 80 hubs (never truncate to 64!)
+        let mut emitted = Vec::new();
+        session
+            .enumerate_with_frozen_closure_slices(
+                CompactJointOverlaySlices {
+                    indices: &[standby_slot],
+                    has_value: &[1u8],
+                    val_float: &[1.05],
+                    quote_float: &[1.05],
+                    bigint_words: &[1050u32, 1000, 1050, 1000],
+                    bigint_offsets: &[0u32, 1, 2, 3, 4],
+                    signal_buys: &[],
+                    signal_sells: &[],
+                    funding_tokens: &[0u32],
+                    funding_empty: false,
+                    min_spread_bps: 10.0,
+                    max_hops: 4.0,
+                    allow_repeated_pools: false,
+                    allow_repeated_tokens: false,
+                    allow_protocol_repeats: true,
+                    prefix_pruning_enabled: true,
+                    max_prefix_drawdown_bps: 100.0,
+                    hop_tokens_per_step: 0.0,
+                    deadline_at_ms: f64::INFINITY,
+                    threads: 1,
+                    memory_limit_bytes: 64.0 * 1024.0 * 1024.0,
+                    max_results: Some(32),
+                    require_overlay_edge: true,
+                    overlay_role_mask: None,
+                    required_role_mask: 0,
+                },
+                |path, n, d| {
+                    emitted.push((path.to_vec(), n.clone(), d.clone()));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(!emitted.is_empty(), "woken dormant standby slot must emit profitable cycle");
+        let expanded = session.frozen_closure().unwrap();
+        assert_eq!(
+            expanded.hub_tokens().len(),
+            80,
+            "lazy closure expansion must preserve all 79 prior hubs + new hub 79 without truncating to 64"
         );
     }
 }

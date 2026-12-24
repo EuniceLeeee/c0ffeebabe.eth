@@ -1592,6 +1592,24 @@ impl JointGraphSession {
     }
 
     #[napi]
+    pub fn reset_slots(&mut self, input: CompactJointInput) -> Result<()> {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| Error::from_reason("joint graph session lock poisoned"))?;
+        guard.reset_slots(input)
+    }
+
+    #[napi]
+    pub fn update_slots(&mut self, delta: CompactJointDeltaInput) -> Result<bool> {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| Error::from_reason("joint graph session lock poisoned"))?;
+        guard.update_slots(delta)
+    }
+
+    #[napi]
     pub fn reset_and_enumerate(
         &mut self,
         env: Env,
