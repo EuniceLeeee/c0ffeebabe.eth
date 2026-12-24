@@ -83,7 +83,12 @@ import {
 } from "../simulator/state-diff-override.js";
 import type { CanonicalSource } from "../venues/adapter-request-program.js";
 import type { CycleFlashRotationCandidate } from "./backrun-route-compiler.js";
-import type { BackrunEdgeRecord, BackrunOverlayGraph, PublicOverlayQuote } from "./backrun-overlay-graph.js";
+import type {
+  BackrunEdgeRecord,
+  BackrunOverlayGraph,
+  OverlayEnumTableEdgeFact,
+  PublicOverlayQuote,
+} from "./backrun-overlay-graph.js";
 import type { ObservedLogLike, VictimLogImpact } from "./victim-touch.js";
 import {
   parseHexQuantity,
@@ -250,6 +255,8 @@ export interface BackrunRouteCompiler {
   };
   advanceHeadSource?(source: CanonicalSource): void;
   isEdgeFastReady?(edgeId: string): boolean;
+  /** True only when `edgeId` (and any required WETH prefix) is already materialized in memory (`legSessions`). */
+  isEdgePrepared?(edgeId: string): boolean;
   prepareEdges?(edgeIds: readonly string[], signal?: AbortSignal): Promise<void>;
   compileStartupPrefixInput?(edgeId: string): StartupPrefixInput | null;
   compileQuoteProbeItem?(edgeId: string): CompiledStartupBatchItem | null;
@@ -359,6 +366,10 @@ export interface BackrunEvaluatedWave {
   readonly gasUsed: bigint;
   readonly nextBaseFeePerGas: bigint;
   readonly evalMs: number;
+  /** Canonical rotation-invariant route key of the active incumbent on this block (if any). */
+  readonly priorIncumbentRouteKey?: string;
+  /** True when the active incumbent route was explicitly re-evaluated in R3a (or invalidated) in this frame. */
+  readonly priorIncumbentReevaluated?: boolean;
 }
 
 export type BackrunEvaluationOutcome =
@@ -486,6 +497,7 @@ export interface BackrunCompilationMetrics {
 
 export interface BackrunRecordingFacts {
   readonly r2Quotes: readonly BackrunR2QuoteFact[];
+  readonly enumTable?: readonly OverlayEnumTableEdgeFact[];
   readonly enumCandidates: readonly BackrunEnumCandidateFact[];
   readonly cycleExecutions: readonly BackrunCycleExecutionFact[];
   readonly compilation: BackrunCompilationMetrics;
@@ -828,58 +840,185 @@ function decodeBalancePair(returnData: string): { ownerBal: bigint; coinbaseBal:
 }
 
 /**
+ * Rotation-invariant canonical key for a cyclic route (`[a, b, c]` == `[b, c, a]` == `[c, a, b]`).
+ * Used to pin a block's active winning route into R3a Seat #1 and guard cross-route downward reprices.
+ */
+export function canonicalCycleRouteKey(edgeIds: readonly string[]): string {
+  const n = edgeIds.length;
+  if (n === 0) return "";
+  if (n === 1) return edgeIds[0]!;
+  let best = edgeIds.join("->");
+  for (let start = 1; start < n; start++) {
+    let cur = edgeIds[start]!;
+    for (let k = 1; k < n; k++) {
+      cur += `->${edgeIds[(start + k) % n]!}`;
+    }
+    if (cur < best) best = cur;
+  }
+  return best;
+}
+
+/**
  * Reserves hard guaranteed R3a evaluation seats for:
- *  1. Top deep high-capacity 2-hop cycles (when `getCycleCapacityWeth` is supplied), so thin dust
- *     pools with high theoretical spot spread can NEVER crowd out deep public-pool 2-hop backruns.
- *  2. Balanced 2–3 hop low-gas short cycles (`shortQuota = min(4, floor(maxCycles / 2))` for
- *     `maxCycles >= 4`; `2` for `maxCycles === 3` preserving 2-hop + 3-hop + top-long), so BOTH
- *     short 2–3 hop cycles AND high-spread 4–6 hop cycles (e.g. Curve 4-hop) receive guaranteed seats!
+ *  0. Active per-block incumbent route(s) (`incumbentRouteKeys`), always pinned at Seat #1 (index 0)
+ *     so a previously verified winning route is never crowded out by `seat_cap` on subsequent frames.
+ *  1. Top deep high-capacity 2-hop / 3-hop cycles (when `getCycleCapacityWeth` is supplied), so thin
+ *     dust pools with high theoretical spot spread can NEVER crowd out deep public-pool backruns.
+ *  2. Balanced 2–3 hop low-gas short cycles:
+ *     - For `maxCycles <= 12`: preserves exact compact quota (`shortQuota = min(4, floor(maxCycles / 2))`,
+ *       `2` for `maxCycles === 3`).
+ *     - For `maxCycles >= 16` (e.g. production 28 seats): allocates dedicated per-hop depth-weighted +
+ *       spread quotas for 2-hop (`>= 6`, e.g. 7 at 28), 3-hop (`>= 4`, e.g. 5 at 28), plus all-hops
+ *       depth-weighted seats and spread-descending fill for remaining 4–6 hop routes.
  */
 export function selectShortProtectedR3aCycles(
   distinctPoolCandidates: readonly BackrunOverlayCycleCandidate[],
   maxCycles: number,
   options?: {
     readonly getCycleCapacityWeth?: (cand: BackrunOverlayCycleCandidate) => bigint;
+    readonly incumbentRouteKeys?: ReadonlySet<string>;
   },
 ): BackrunOverlayCycleCandidate[] {
   if (maxCycles <= 0 || distinctPoolCandidates.length === 0) return [];
+  const incumbentKeys = options?.incumbentRouteKeys;
+  const pinnedIncumbents: BackrunOverlayCycleCandidate[] = [];
+  const pinnedSet = new Set<BackrunOverlayCycleCandidate>();
+  if (incumbentKeys && incumbentKeys.size > 0) {
+    for (const c of distinctPoolCandidates) {
+      if (pinnedIncumbents.length >= maxCycles) break;
+      if (incumbentKeys.has(canonicalCycleRouteKey(c.edgeIds))) {
+        pinnedIncumbents.push(c);
+        pinnedSet.add(c);
+      }
+    }
+  }
+  const orderWithPinnedFirst = (selected: ReadonlySet<BackrunOverlayCycleCandidate>): BackrunOverlayCycleCandidate[] => [
+    ...pinnedIncumbents,
+    ...distinctPoolCandidates.filter((c) => selected.has(c) && !pinnedSet.has(c)),
+  ].slice(0, maxCycles);
+
   if (distinctPoolCandidates.length <= maxCycles) {
-    return distinctPoolCandidates.slice(0, maxCycles);
+    if (pinnedIncumbents.length === 0) return distinctPoolCandidates.slice(0, maxCycles);
+    return orderWithPinnedFirst(new Set(distinctPoolCandidates));
   }
   if (maxCycles === 1) {
+    if (pinnedIncumbents.length > 0) return [pinnedIncumbents[0]!];
     const firstShort = distinctPoolCandidates.find((c) => c.edgeIds.length <= 3);
     return [firstShort ?? distinctPoolCandidates[0]!];
   }
   const shortCycles = distinctPoolCandidates.filter((c) => c.edgeIds.length <= 3);
   if (shortCycles.length === 0) {
-    return distinctPoolCandidates.slice(0, maxCycles);
+    const pickedOnly = new Set<BackrunOverlayCycleCandidate>(pinnedIncumbents);
+    for (const c of distinctPoolCandidates) {
+      if (pickedOnly.size >= maxCycles) break;
+      pickedOnly.add(c);
+    }
+    return orderWithPinnedFirst(pickedOnly);
   }
 
+  const picked = new Set<BackrunOverlayCycleCandidate>(pinnedIncumbents);
+  const capacityFn = options?.getCycleCapacityWeth;
+  const sortByDepthScore = (pool: readonly BackrunOverlayCycleCandidate[]) => {
+    if (!capacityFn) return [];
+    return pool
+      .map((c, idx) => {
+        const capWeth = capacityFn(c);
+        const spreadWeight = BigInt(Math.max(1, Math.round(c.spreadBps)));
+        const depthScore = capWeth > 0n ? capWeth * spreadWeight : 0n;
+        return { cand: c, capWeth, depthScore, idx };
+      })
+      .filter((s) => s.capWeth > 0n)
+      .sort((a, b) => {
+        if (b.depthScore !== a.depthScore) return b.depthScore > a.depthScore ? 1 : -1;
+        if (b.capWeth !== a.capWeth) return b.capWeth > a.capWeth ? 1 : -1;
+        if (b.cand.spreadBps !== a.cand.spreadBps) return b.cand.spreadBps - a.cand.spreadBps;
+        return a.idx - b.idx;
+      });
+  };
+
+  if (maxCycles >= 16) {
+    // Large R3a budget (e.g. production 28 seats): dedicated per-hop depth-weighted + spread buckets.
+    const twoHopCycles = shortCycles.filter((c) => c.edgeIds.length <= 2);
+    const threeHopCycles = shortCycles.filter((c) => c.edgeIds.length === 3);
+    const twoHopQuota = Math.min(twoHopCycles.length, Math.max(6, Math.floor(maxCycles * 0.25)));
+    const threeHopQuota = Math.min(threeHopCycles.length, Math.max(4, Math.floor(maxCycles * 0.18)));
+
+    let twoPicked = 0;
+    for (const c of twoHopCycles) {
+      if (picked.has(c)) twoPicked++;
+    }
+    if (capacityFn && twoPicked < twoHopQuota) {
+      const deep2Target = Math.min(twoHopQuota, Math.ceil(twoHopQuota * 0.6));
+      for (const s of sortByDepthScore(twoHopCycles)) {
+        if (twoPicked >= deep2Target || picked.size >= maxCycles) break;
+        if (!picked.has(s.cand)) {
+          picked.add(s.cand);
+          twoPicked++;
+        }
+      }
+    }
+    for (const c of twoHopCycles) {
+      if (twoPicked >= twoHopQuota || picked.size >= maxCycles) break;
+      if (!picked.has(c)) {
+        picked.add(c);
+        twoPicked++;
+      }
+    }
+
+    let threePicked = 0;
+    for (const c of threeHopCycles) {
+      if (picked.has(c)) threePicked++;
+    }
+    if (capacityFn && threePicked < threeHopQuota) {
+      const deep3Target = Math.min(threeHopQuota, Math.ceil(threeHopQuota * 0.5));
+      for (const s of sortByDepthScore(threeHopCycles)) {
+        if (threePicked >= deep3Target || picked.size >= maxCycles) break;
+        if (!picked.has(s.cand)) {
+          picked.add(s.cand);
+          threePicked++;
+        }
+      }
+    }
+    for (const c of threeHopCycles) {
+      if (threePicked >= threeHopQuota || picked.size >= maxCycles) break;
+      if (!picked.has(c)) {
+        picked.add(c);
+        threePicked++;
+      }
+    }
+
+    if (capacityFn && picked.size < maxCycles) {
+      const remainingBeforeGlobalDeep = maxCycles - picked.size;
+      const globalDeepQuota = Math.max(2, Math.floor(remainingBeforeGlobalDeep / 3));
+      let globalDeepAdded = 0;
+      for (const s of sortByDepthScore(distinctPoolCandidates)) {
+        if (globalDeepAdded >= globalDeepQuota || picked.size >= maxCycles) break;
+        if (!picked.has(s.cand)) {
+          picked.add(s.cand);
+          globalDeepAdded++;
+        }
+      }
+    }
+
+    for (const cand of distinctPoolCandidates) {
+      if (picked.size >= maxCycles) break;
+      picked.add(cand);
+    }
+    return orderWithPinnedFirst(picked);
+  }
+
+  // Compact R3a budget (`maxCycles <= 12`): preserve exact short-protection contract.
   const baseShortQuota =
     maxCycles === 3 ? 2 : Math.max(1, Math.min(4, Math.floor(maxCycles / 2)));
   const shortQuota = Math.min(shortCycles.length, baseShortQuota);
-  const picked = new Set<BackrunOverlayCycleCandidate>();
+  const shortTargetTotal = Math.min(maxCycles, Math.max(picked.size, shortQuota));
 
-  const capacityFn = options?.getCycleCapacityWeth;
   if (capacityFn && maxCycles >= 3) {
     const twoHopCycles = shortCycles.filter((c) => c.edgeIds.length <= 2);
     if (twoHopCycles.length > 0) {
-      const scored2Hop = twoHopCycles
-        .map((c, idx) => {
-          const capWeth = capacityFn(c);
-          const spreadWeight = BigInt(Math.max(1, Math.round(c.spreadBps)));
-          const depthScore = capWeth > 0n ? capWeth * spreadWeight : 0n;
-          return { cand: c, capWeth, depthScore, idx };
-        })
-        .filter((s) => s.capWeth > 0n)
-        .sort((a, b) => {
-          if (b.depthScore !== a.depthScore) return b.depthScore > a.depthScore ? 1 : -1;
-          if (b.capWeth !== a.capWeth) return b.capWeth > a.capWeth ? 1 : -1;
-          if (b.cand.spreadBps !== a.cand.spreadBps) return b.cand.spreadBps - a.cand.spreadBps;
-          return a.idx - b.idx;
-        });
+      const scored2Hop = sortByDepthScore(twoHopCycles);
       const deep2HopQuota = Math.min(scored2Hop.length, maxCycles >= 6 ? 2 : 1, shortQuota);
-      for (let i = 0; i < deep2HopQuota; i++) {
+      for (let i = 0; i < deep2HopQuota && picked.size < shortTargetTotal; i++) {
         picked.add(scored2Hop[i]!.cand);
       }
     }
@@ -888,19 +1027,19 @@ export function selectShortProtectedR3aCycles(
   if (shortQuota >= 2) {
     const best2Hop = shortCycles.find((c) => c.edgeIds.length <= 2);
     const best3Hop = shortCycles.find((c) => c.edgeIds.length === 3);
-    if (best2Hop && picked.size < shortQuota) picked.add(best2Hop);
-    if (best3Hop && picked.size < shortQuota) picked.add(best3Hop);
+    if (best2Hop && picked.size < shortTargetTotal) picked.add(best2Hop);
+    if (best3Hop && picked.size < shortTargetTotal) picked.add(best3Hop);
   }
   for (const sc of shortCycles) {
-    if (picked.size >= shortQuota) break;
+    if (picked.size >= shortTargetTotal) break;
     picked.add(sc);
   }
   for (const cand of distinctPoolCandidates) {
     if (picked.size >= maxCycles) break;
     picked.add(cand);
   }
-  // Preserve input spread-descending order among the selected R3a candidates.
-  return distinctPoolCandidates.filter((c) => picked.has(c)).slice(0, maxCycles);
+  // Preserve incumbent at Seat #1, followed by input spread-descending order.
+  return orderWithPinnedFirst(picked);
 }
 
 interface SolverTrial {
@@ -1616,6 +1755,7 @@ export class VictimOverlayEvaluator {
     readonly victimSourceOverride?: BackrunEvaluatedWave["victimSource"];
     readonly evalBudgetMs?: number;
     readonly maxProbeEdges?: number;
+    readonly incumbentRouteEdgeIds?: readonly string[];
     readonly onRound2Measured?: (measured: Round2ProbeMeasurement) => void;
     readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
     readonly signal?: AbortSignal;
@@ -1729,6 +1869,7 @@ export class VictimOverlayEvaluator {
         ...(input.blockFeeRecipient ? { blockFeeRecipient: input.blockFeeRecipient } : {}),
         ...(cached ? { preCachedQuotes: cached } : {}),
         ...(input.disabledOverlayEdgeIds ? { disabledOverlayEdgeIds: input.disabledOverlayEdgeIds } : {}),
+        ...(input.incumbentRouteEdgeIds ? { incumbentRouteEdgeIds: input.incumbentRouteEdgeIds } : {}),
         ...(input.onRound2Measured ? { onRound2Measured: input.onRound2Measured } : {}),
         ensureStandbyBeforeEnumerate: true,
         onlyImprovedSignals: false,
@@ -1789,6 +1930,7 @@ export class VictimOverlayEvaluator {
     readonly blockFeeRecipient?: string;
     readonly preCachedQuotes?: readonly BackrunPostVictimEdgeQuote[];
     readonly disabledOverlayEdgeIds?: readonly string[];
+    readonly incumbentRouteEdgeIds?: readonly string[];
     readonly onRound2Measured?: (measured: Round2ProbeMeasurement) => void;
     readonly ensureStandbyBeforeEnumerate?: boolean;
     readonly onlyImprovedSignals?: boolean;
@@ -1997,12 +2139,19 @@ export class VictimOverlayEvaluator {
       }
       for (const eid of coldIndirectWarmQueue) deferredBackgroundWarmEdges.add(eid);
       if (targetSlice.length > 0 && compiler.prepareEdges) {
-        const coldTargetSlice = compiler.isEdgeFastReady
-          ? targetSlice.filter((eid) => compiler.isEdgeFastReady!(eid) === false)
-          : targetSlice;
-        if (coldTargetSlice.length > 0) {
+        // Check actual in-memory materialization (`isEdgePrepared`, backed by `legSessions`) when
+        // provided so fast-hint edges (e.g. Metric 0xe24f0884 / Goliath / UniV4) that have
+        // `isEdgeFastReady === true` but are not yet in `legSessions` are materialized before R2,
+        // while already-materialized warm edges still skip `prepareEdges` with zero async overhead.
+        const checkReady = compiler.isEdgePrepared
+          ? (eid: string) => compiler.isEdgePrepared!(eid)
+          : compiler.isEdgeFastReady
+            ? (eid: string) => compiler.isEdgeFastReady!(eid)
+            : undefined;
+        const needsPrep = checkReady ? targetSlice.filter((eid) => !checkReady(eid)) : targetSlice;
+        if (needsPrep.length > 0) {
           const r2PrepStart = performance.now();
-          await compiler.prepareEdges(coldTargetSlice, controller.signal);
+          await compiler.prepareEdges(needsPrep, controller.signal);
           round2PrepareMs = performance.now() - r2PrepStart;
         }
       }
@@ -2010,6 +2159,11 @@ export class VictimOverlayEvaluator {
       const newlyProbedQuotes: BackrunPostVictimEdgeQuote[] = [];
       const attemptedEdgeIds: string[] = [];
       const failedEdgeIds: string[] = [];
+      const r2FailReasonByEdgeId = new Map<string, string>();
+      const recordR2Failure = (eid: string, reason: string): void => {
+        failedEdgeIds.push(eid);
+        r2FailReasonByEdgeId.set(eid, reason);
+      };
       const witnessedSlotsByEdgeId = new Map<string, readonly (readonly [string, string])[]>();
       const unwitnessedEdgeIds: string[] = [];
       let compiledProbeCount = 0;
@@ -2038,7 +2192,7 @@ export class VictimOverlayEvaluator {
               probeEdgeIds.push(edgeId);
               probeInputs.push(pInput);
             } else {
-              failedEdgeIds.push(edgeId);
+              recordR2Failure(edgeId, "compile_null");
             }
           }
           compiledProbeCount = probeInputs.length;
@@ -2103,7 +2257,7 @@ export class VictimOverlayEvaluator {
                 witnessedSlotsByEdgeId.set(eid, witnessRes.witnessedSlots);
               }
               if (res.kind !== "success" || res.receipts.length === 0) {
-                failedEdgeIds.push(eid);
+                recordR2Failure(eid, "sim_revert");
                 return;
               }
               const last = res.receipts[res.receipts.length - 1]!;
@@ -2114,7 +2268,7 @@ export class VictimOverlayEvaluator {
                   amountOut: last.amountOut,
                 });
               } else {
-                failedEdgeIds.push(eid);
+                recordR2Failure(eid, "zero_out");
               }
             };
             let simResults: readonly StartupPrefixExecutionResult[];
@@ -2178,7 +2332,7 @@ export class VictimOverlayEvaluator {
             if (compiled) {
               probeItems.push({ edgeId, item: compiled });
             } else {
-              failedEdgeIds.push(edgeId);
+              recordR2Failure(edgeId, "compile_null");
             }
           }
           compiledProbeCount = probeItems.length;
@@ -2279,7 +2433,7 @@ export class VictimOverlayEvaluator {
             if (issue) return { victimTxHash: tx.hash, outcome: issue, targetBlock, impact, timingsMs: { total: performance.now() - startedAt } };
             const r2BatchCall = r2Calls?.[r2Calls.length - 1];
             if (!r2BatchCall || r2BatchCall.status !== "0x1" || typeof r2BatchCall.returnData !== "string") {
-              for (const p of probeItems) failedEdgeIds.push(p.edgeId);
+              for (const p of probeItems) recordR2Failure(p.edgeId, "batch_fail");
               if (!preCachedQuotes || preCachedQuotes.length === 0) {
                 onRound2Measured?.({
                   quotes: [],
@@ -2311,7 +2465,7 @@ export class VictimOverlayEvaluator {
                 const outcome = decodedProbes[i]!;
                 const eid = probeItems[i]!.edgeId;
                 if (!outcome.ok || outcome.receipts.length === 0) {
-                  failedEdgeIds.push(eid);
+                  recordR2Failure(eid, "sim_revert");
                   continue;
                 }
                 const last = outcome.receipts[outcome.receipts.length - 1]!;
@@ -2322,7 +2476,7 @@ export class VictimOverlayEvaluator {
                     amountOut: last.amountOut,
                   });
                 } else {
-                  failedEdgeIds.push(eid);
+                  recordR2Failure(eid, "zero_out");
                 }
               }
             }
@@ -2460,7 +2614,7 @@ export class VictimOverlayEvaluator {
             edgeId: eid,
             source: "failed",
             ...(unwitSet.has(eid) ? { unwitnessedAccountRead: true } : {}),
-            reason: "probe_failed",
+            reason: r2FailReasonByEdgeId.get(eid) ?? "probe_failed",
           });
         }
         for (const eid of coldIndirectWarmQueue) {
@@ -2497,6 +2651,7 @@ export class VictimOverlayEvaluator {
         readonly solverSignal: AbortSignal;
         readonly solverDeadlineAtMs: number;
         readonly allowTailBudget: boolean;
+        readonly incumbentRouteEdgeIds?: readonly string[];
         readonly onQualifiedWave: (wave: BackrunEvaluatedWave) => Promise<void>;
       }): Promise<BucketPipelineResult> => {
         const isBucketExpired = (): boolean =>
@@ -2765,6 +2920,7 @@ export class VictimOverlayEvaluator {
         }
         const estimateCycleCapacityWeth = (cand: BackrunOverlayCycleCandidate): bigint => {
           let bottleneck = 0n;
+          let minPositiveScore = 0;
           for (const eid of cand.edgeIds) {
             const edgeRec = this.opts.graph.getEdge(eid);
             const q = mergedQuoteMap.get(eid) ?? this.opts.graph.getQuote(eid);
@@ -2777,13 +2933,80 @@ export class VictimOverlayEvaluator {
             if (bottleneck === 0n || inWeth < bottleneck) {
               bottleneck = inWeth;
             }
+            const score = edgeRec.tokenEdge?.score;
+            if (typeof score === "number" && Number.isFinite(score) && score > 0) {
+              if (minPositiveScore === 0 || score < minPositiveScore) {
+                minPositiveScore = score;
+              }
+            }
           }
-          return bottleneck;
+          if (bottleneck <= 0n) return 0n;
+          // Startup/R2 probes use uniform 0.02 WETH sizing; incorporate catalog liquidity/activity score
+          // so deep public pools (UniV3/UniV4/Curve) strictly outrank thin dust pools in depth scoring.
+          const depthMultiplier =
+            minPositiveScore > 0 ? BigInt(Math.max(1, Math.min(100_000, Math.trunc(minPositiveScore)))) : 1n;
+          return bottleneck * depthMultiplier;
         };
+        const bucketDisabledSet = bucketCfg.disabledIds ? new Set<string>(bucketCfg.disabledIds) : undefined;
+        const incumbentEdges =
+          bucketCfg.incumbentRouteEdgeIds && bucketCfg.incumbentRouteEdgeIds.length >= 2
+            ? bucketCfg.incumbentRouteEdgeIds
+            : undefined;
+        const incumbentRouteKey = incumbentEdges ? canonicalCycleRouteKey(incumbentEdges) : undefined;
+        let incumbentExplicitlyInvalidated = false;
+        if (incumbentEdges && incumbentRouteKey !== undefined) {
+          let canSynthesize = true;
+          let prodNum = 1n;
+          let prodDen = 1n;
+          for (const eid of incumbentEdges) {
+            const edgeRec = this.opts.graph.getEdge(eid);
+            if (!edgeRec || bucketDisabledSet?.has(eid)) {
+              incumbentExplicitlyInvalidated = true;
+              canSynthesize = false;
+              break;
+            }
+            if (
+              !mergedQuoteMap.has(eid) &&
+              !effectiveTouchedInstances.has(edgeRec.instanceKey) &&
+              !effectiveTouchedInstances.has(eid) &&
+              !edgeTouchesAddressSet(edgeRec, effectiveTouchedAddresses) &&
+              this.simRejectCache.hasPool(edgeRec.tokenEdge)
+            ) {
+              incumbentExplicitlyInvalidated = true;
+              canSynthesize = false;
+              break;
+            }
+            const q = mergedQuoteMap.get(eid) ?? this.opts.graph.getQuote(eid);
+            if (!q || q.amountIn <= 0n || q.amountOut <= 0n) {
+              canSynthesize = false;
+              break;
+            }
+            prodNum *= q.amountOut;
+            prodDen *= q.amountIn;
+          }
+          const alreadyInDistinct = distinctPoolCandidates.some(
+            (c) => canonicalCycleRouteKey(c.edgeIds) === incumbentRouteKey,
+          );
+          if (canSynthesize && !alreadyInDistinct && prodDen > 0n) {
+            const spotBps = Number(((prodNum - prodDen) * 10_000n) / prodDen);
+            distinctPoolCandidates.unshift({
+              edgeIds: [...incumbentEdges],
+              spreadNum: prodNum,
+              spreadDen: prodDen,
+              hops: incumbentEdges.length,
+              spreadBps: Number.isFinite(spotBps) && spotBps > 0 ? spotBps : 1,
+            });
+          }
+        }
         const distinctCycles: BackrunOverlayCycleCandidate[] = selectShortProtectedR3aCycles(
           distinctPoolCandidates,
           bucketCfg.maxCycles,
-          { getCycleCapacityWeth: estimateCycleCapacityWeth },
+          {
+            getCycleCapacityWeth: estimateCycleCapacityWeth,
+            ...(incumbentRouteKey !== undefined
+              ? { incumbentRouteKeys: new Set<string>([incumbentRouteKey]) }
+              : {}),
+          },
         );
         if (!bucketCfg.requirePassiveEdge) {
           const selectedSet = new Set<BackrunOverlayCycleCandidate>(distinctCycles);
@@ -3288,8 +3511,21 @@ export class VictimOverlayEvaluator {
                 // ONLY on canonical prefixLen === 0 authentic `TRANSACTION_REVERTED` reverts with
                 // verified `DirectRevertEvidence` uniquely attributed to an untouched static base hop
                 // with ZERO upstream dynamic/overlay/stateDiff-touched hops and matching active head.
+                // Fast-skip BEFORE touching `simForRejectCache?.revertEvidence` (which triggers lazy
+                // executionInput construction) whenever hop 0 is itself dynamic/overlay/stateDiff-touched,
+                // because every hop would then have an upstream dynamic hop and could never be attributed.
+                const hop0Id = trial.edgeIds[0];
+                const hop0Rec = hop0Id !== undefined ? this.opts.graph.getEdge(hop0Id) : undefined;
+                const hop0IsDynamic =
+                  hop0Id !== undefined &&
+                  (mergedQuoteMap.has(hop0Id) ||
+                    (hop0Rec !== undefined &&
+                      (effectiveTouchedInstances.has(hop0Rec.instanceKey) ||
+                        effectiveTouchedInstances.has(hop0Id) ||
+                        edgeTouchesAddressSet(hop0Rec, stateDiffAddresses))));
                 if (
                   isAuthenticRevert &&
+                  !hop0IsDynamic &&
                   prefixVictimCalls.length === 0 &&
                   headHashLower === this.lastRejectCacheHash &&
                   process.env.SEARCHER_BLOCKSCAN_POOL_REVERT_FILTER !== "0" &&
@@ -4063,6 +4299,21 @@ export class VictimOverlayEvaluator {
           r3aCoarseDispatched = true;
           const coarseBatchRes = await runSolverTrials(coarseTrials);
           const round3aMs = performance.now() - r3aStart;
+          const incumbentCycleIdx =
+            incumbentRouteKey !== undefined
+              ? distinctCycles.findIndex((c) => canonicalCycleRouteKey(c.edgeIds) === incumbentRouteKey)
+              : -1;
+          const incumbentTestedInR3a =
+            incumbentCycleIdx >= 0 &&
+            cycleMetaMap.has(incumbentCycleIdx) &&
+            !bucketCfg.solverSignal.aborted;
+          const priorIncumbentWaveMeta =
+            incumbentRouteKey !== undefined
+              ? {
+                  priorIncumbentRouteKey: incumbentRouteKey,
+                  priorIncumbentReevaluated: incumbentTestedInR3a || incumbentExplicitlyInvalidated,
+                }
+              : {};
           const bestCoarse = coarseBatchRes.winners[0];
           if (bestCoarse && !bucketCfg.requirePassiveEdge) {
             coarseWinnerEnumRank = enumRes.candidates.indexOf(distinctCycles[bestCoarse.trial.cycleIndex]!) + 1;
@@ -4183,6 +4434,7 @@ export class VictimOverlayEvaluator {
               : undefined;
             return {
               wave: waveNum, victimTxHash: tx.hash, targetBlock, replacementUuid, ...bucketWaveMeta,
+              ...priorIncumbentWaveMeta,
               ...guard,
               edgeIds: executedEdgeIds, amountInWeth: trial.amountInWeth, profitToken,
               expectedGrossProfitRaw: sim.grossProfit, expectedGrossProfitWeth: grossWeth,
@@ -4345,6 +4597,7 @@ export class VictimOverlayEvaluator {
                 targetBlock,
                 replacementUuid,
                 ...bucketWaveMeta,
+                ...priorIncumbentWaveMeta,
                 edgeIds: candidate.trial.edgeIds,
                 amountInWeth: candidate.trial.amountInWeth,
                 profitToken: ADDR.WETH,
@@ -4502,6 +4755,7 @@ export class VictimOverlayEvaluator {
               targetBlock,
               replacementUuid,
               ...bucketWaveMeta,
+              ...priorIncumbentWaveMeta,
               edgeIds: candidate.trial.edgeIds,
               amountInWeth: candidate.trial.amountInWeth,
               profitToken,
@@ -5466,6 +5720,7 @@ export class VictimOverlayEvaluator {
         solverSignal: controller.signal,
         solverDeadlineAtMs: deadlineAtMs,
         allowTailBudget: !isStateStreamSource,
+        ...(ctx.incumbentRouteEdgeIds ? { incumbentRouteEdgeIds: ctx.incumbentRouteEdgeIds } : {}),
         onQualifiedWave: onQualifiedWaveA,
       });
 
@@ -5929,6 +6184,9 @@ export class VictimOverlayEvaluator {
       };
       const recordingFacts: BackrunRecordingFacts = Object.freeze({
         r2Quotes: r2QuoteFacts,
+        ...(resA.enumRes.enumTableFacts && resA.enumRes.enumTableFacts.length > 0
+          ? { enumTable: resA.enumRes.enumTableFacts }
+          : {}),
         enumCandidates: primaryEnumCandidateFacts,
         cycleExecutions: primaryCycleExecutionFacts,
         compilation: primaryCompilationMetrics,

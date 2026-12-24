@@ -14,7 +14,18 @@ import {
   DEFAULT_STATE_STREAM_MAX_REPLACEMENTS_PER_BLOCK,
   DEFAULT_STATE_STREAM_SLOT_CUTOFF_GRACE_MS,
   parseBuilderStateStreamTriggerEnv,
+  serializeBackrunRecordingFacts,
 } from "../runtime/builder-state-stream-trigger.js";
+import {
+  VictimOverlayEvaluator,
+  canonicalCycleRouteKey,
+  selectShortProtectedR3aCycles,
+} from "../backrun/victim-evaluator.js";
+import { BuilderBundleExecutor } from "../execution/builder-bundle-channel.js";
+import {
+  mergeExternalStateDiffWithInternal,
+  validateSanitizedStateDiffOverrides,
+} from "../simulator/state-diff-override.js";
 import type { BuilderStateStreamSnapshot } from "../orderflow/builder-state-stream-source.js";
 import { scanBlockWindowTransactions, type BlockRpcCache } from "../competitor-triage.js";
 import {
@@ -547,4 +558,550 @@ test("Gap P0-1, P0-2, P0-3, P1 & P2: edgeId->pool resolution, cross-builder isol
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("R3a Speedup: trusted frozen stateDiff fast-path preserves exact merged output", () => {
+  const slotA = "0x" + "11".repeat(32);
+  const valA = "0x" + "22".repeat(32);
+  const poolAddr = POOL_METRIC_A;
+  const ownerAddr = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  const trusted = validateSanitizedStateDiffOverrides(
+    { [poolAddr]: { [slotA]: valA } },
+    [ownerAddr],
+  );
+  const plainCopy = { [poolAddr]: { [slotA]: valA } };
+  const internal = { [ownerAddr]: { balance: "0x100" } };
+  const mergedFast = mergeExternalStateDiffWithInternal(trusted, internal, [ownerAddr]);
+  const mergedSlow = mergeExternalStateDiffWithInternal(plainCopy, internal, [ownerAddr]);
+  assert.deepEqual(mergedFast, mergedSlow);
+  assert.equal(Object.isFrozen(mergedFast[poolAddr]), true);
+});
+
+test("Incumbent Seat #1 + Deep 2-Hop/3-Hop Ranking Quality at maxCycles=28 (compact quotas preserved)", () => {
+  assert.equal(canonicalCycleRouteKey(["a", "b", "c"]), canonicalCycleRouteKey(["b", "c", "a"]));
+  assert.equal(canonicalCycleRouteKey(["a", "b", "c"]), canonicalCycleRouteKey(["c", "a", "b"]));
+
+  const mkCand = (edgeIds: readonly string[], spreadBps: number) => ({
+    edgeIds,
+    hops: edgeIds.length,
+    spreadBps,
+    spreadNum: BigInt(10_000 + spreadBps),
+    spreadDen: 10_000n,
+  });
+
+  // 25 high-spread thin 4-hop cycles + 10 thin 2-hop + 1 deep 2-hop + 1 deep 3-hop + 1 incumbent 3-hop at tail
+  const candidates = [
+    ...Array.from({ length: 25 }, (_, i) => mkCand([`h4_${i}_a`, `h4_${i}_b`, `h4_${i}_c`, `h4_${i}_d`], 900 - i)),
+    ...Array.from({ length: 10 }, (_, i) => mkCand([`thin2_${i}_a`, `thin2_${i}_b`], 500 - i)),
+    mkCand(["deep2_a", "deep2_b"], 80),
+    mkCand(["deep3_a", "deep3_b", "deep3_c"], 70),
+    mkCand(["inc_a", "inc_b", "inc_c"], 25),
+  ];
+
+  const capByFirstEdge = new Map<string, bigint>([
+    ["deep2_a", 10_000n * E18],
+    ["deep3_a", 8_000n * E18],
+  ]);
+  const selected28 = selectShortProtectedR3aCycles(candidates, 28, {
+    getCycleCapacityWeth: (c) => capByFirstEdge.get(c.edgeIds[0]!) ?? 1n * E18,
+    incumbentRouteKeys: new Set([canonicalCycleRouteKey(["inc_b", "inc_c", "inc_a"])]),
+  });
+
+  assert.equal(selected28.length, 28);
+  assert.equal(
+    canonicalCycleRouteKey(selected28[0]!.edgeIds),
+    canonicalCycleRouteKey(["inc_a", "inc_b", "inc_c"]),
+    "Active incumbent route MUST be pinned to Seat #1 (index 0)",
+  );
+  assert.ok(
+    selected28.some((c) => c.edgeIds[0] === "deep2_a"),
+    "Deep 2-hop route MUST survive seat_cap at maxCycles=28",
+  );
+  assert.ok(
+    selected28.some((c) => c.edgeIds[0] === "deep3_a"),
+    "Deep 3-hop route MUST survive seat_cap at maxCycles=28",
+  );
+
+  // Compact contract check (maxCycles=10 -> 4 short + 6 long)
+  const compactCands = [
+    ...Array.from({ length: 8 }, (_, i) => mkCand([`l_${i}_1`, `l_${i}_2`, `l_${i}_3`, `l_${i}_4`], 800 - i)),
+    ...Array.from({ length: 6 }, (_, i) => mkCand([`s_${i}_1`, `s_${i}_2`], 400 - i)),
+  ];
+  const sel10 = selectShortProtectedR3aCycles(compactCands, 10);
+  assert.equal(sel10.filter((c) => c.edgeIds.length <= 3).length, 4);
+  assert.equal(sel10.filter((c) => c.edgeIds.length > 3).length, 6);
+});
+
+test("Cross-Route Downward Reprice Guard blocks unverified lower-bid overwrite (26693461#189)", async () => {
+  const executor = new BuilderBundleExecutor({
+    bundleMode: "state-stream-atomic",
+    dryRun: true,
+    executorAddress: "0x000000000000000000000000000000000000b070",
+    minNetProfitWei: 1_000_000_000_000n,
+    stateStreamMinBidStepWei: 1_000_000_000_000n,
+    stateStreamMinBidStepBps: 50,
+    builders: [{ name: "titan-eu", url: "https://eu.rpc.titanbuilder.xyz", kind: "eth_sendBundle", region: "eu" }],
+    streamRegion: "eu",
+  });
+
+  const baseReq = {
+    streamName: "titan-eu",
+    connectionEpoch: 1,
+    targetBlock: 26693461,
+    replacementUuid: "state-stream:titan-eu:26693461",
+    signedTx: "0x02f801",
+    backrunTxHash: "0x" + "aa".repeat(32),
+    expectedBaseGasCostWei: 100_000_000_000_000n,
+    expectedNetProfitWei: 10_000_000_000_000n,
+    gasUsed: 480_000n,
+    amountInWeth: E18,
+    wave: 1 as const,
+    evalMs: 25,
+  };
+
+  // 1. Land incumbent 607 uETH route [e1, e2]
+  const r1 = await executor.submitStateStreamBundle({
+    ...baseReq,
+    signalId: "0x" + "01".repeat(32),
+    snapshotSeq: 10,
+    edgeIds: ["e1", "e2"],
+    expectedGrossProfitWeth: 717_000_000_000_000n,
+    coinbaseBidWei: 607_000_000_000_000n,
+    pinnedVenueDigests: { v1: "d1" },
+    currentVenueDigests: { v1: "d1" },
+  });
+  assert.equal(r1.accepted, true);
+  assert.deepEqual(executor.getActiveStateStreamIncumbent(26693461)?.edgeIds, ["e1", "e2"]);
+
+  // 2. Unverified cross-route downward overwrite (1.5 uETH on [e3, e4, e5]) MUST be rejected
+  const r2 = await executor.submitStateStreamBundle({
+    ...baseReq,
+    signalId: "0x" + "02".repeat(32),
+    snapshotSeq: 11,
+    backrunTxHash: "0x" + "bb".repeat(32),
+    edgeIds: ["e3", "e4", "e5"],
+    expectedGrossProfitWeth: 111_500_000_000_000n,
+    coinbaseBidWei: 1_500_000_000_000n,
+    pinnedVenueDigests: { v2: "d2" },
+    currentVenueDigests: { v1: "d1-mutated", v2: "d2" },
+    priorIncumbentReevaluated: false,
+  });
+  assert.equal(r2.accepted, false);
+  assert.equal(r2.rejectedReason, "state_stream_cross_route_reprice_unverified");
+
+  // 3. Same canonical route (rotated [e2, e1]) downward reprice is allowed
+  const r3 = await executor.submitStateStreamBundle({
+    ...baseReq,
+    signalId: "0x" + "03".repeat(32),
+    snapshotSeq: 12,
+    backrunTxHash: "0x" + "cc".repeat(32),
+    edgeIds: ["e2", "e1"],
+    expectedGrossProfitWeth: 510_000_000_000_000n,
+    coinbaseBidWei: 400_000_000_000_000n,
+    pinnedVenueDigests: { v1: "d1-mutated" },
+    currentVenueDigests: { v1: "d1-mutated" },
+    priorIncumbentReevaluated: false,
+  });
+  assert.equal(r3.accepted, true);
+
+  // 4. Verified cross-route downward reprice (priorIncumbentReevaluated=true) is allowed
+  const r4 = await executor.submitStateStreamBundle({
+    ...baseReq,
+    signalId: "0x" + "04".repeat(32),
+    snapshotSeq: 13,
+    backrunTxHash: "0x" + "dd".repeat(32),
+    edgeIds: ["e3", "e4"],
+    expectedGrossProfitWeth: 310_000_000_000_000n,
+    coinbaseBidWei: 200_000_000_000_000n,
+    pinnedVenueDigests: { v2: "d3" },
+    currentVenueDigests: { v1: "d1-mutated-2", v2: "d3" },
+    priorIncumbentReevaluated: true,
+  });
+  assert.equal(r4.accepted, true);
+});
+
+test("Metric 0xe24f0884 Fix: evaluator prepares unprepared fast-ready edges and records granular R2 fail reason + enumTable", async () => {
+  const eMetric = makeEdge("metricA:weth->usdc", POOL_METRIC_A, WETH, USDC);
+  const eBroken = makeEdge("metricB:weth->usdc", POOL_METRIC_B, WETH, USDC);
+  const eUni = makeEdge("uni:usdc->weth", POOL_UNI, USDC, WETH);
+  const g = new BackrunOverlayGraph({ hopTokensPerStep: 0 });
+  g.applyPricing(
+    makePricing(
+      [eMetric, eBroken, eUni],
+      [
+        ["metricA:weth->usdc", E18, 100_000_000n],
+        ["metricB:weth->usdc", E18, 100_000_000n],
+        ["uni:usdc->weth", 102_000_000n, E18],
+      ],
+    ),
+  );
+
+  // Verify enumTable facts directly on BackrunOverlayGraph + serializeBackrunRecordingFacts round-trip
+  const enumRes = g.enumerateWithPostVictimOverlay(
+    [
+      { edgeId: "metricA:weth->usdc", amountIn: E18, amountOut: 110_000_000n },
+      { edgeId: "metricB:weth->usdc", amountIn: E18, amountOut: 110_000_000n },
+      { edgeId: "uni:usdc->weth", amountIn: 0n, amountOut: 0n },
+    ],
+    {
+      fundingTokens: [WETH],
+      maxHops: 3,
+      minSpreadBps: 1,
+      disabledOverlayEdgeIds: ["metricB:weth->usdc"],
+    },
+  );
+  assert.ok(enumRes.enumTableFacts && enumRes.enumTableFacts.length === 3);
+  const byEdge = new Map(enumRes.enumTableFacts.map((f) => [f.edgeId, f]));
+  assert.equal(byEdge.get("metricA:weth->usdc")?.status, "admitted");
+  assert.equal(byEdge.get("metricB:weth->usdc")?.status, "dropped_disabled");
+  assert.equal(byEdge.get("uni:usdc->weth")?.status, "dropped_zero_quote");
+
+  const serialized = serializeBackrunRecordingFacts({
+    r2Quotes: [{ edgeId: "metricB:weth->usdc", source: "failed", reason: "compile_null" }],
+    enumTable: enumRes.enumTableFacts,
+    enumCandidates: [],
+    cycleExecutions: [],
+  });
+  assert.equal(serialized?.enumTable?.length, 3);
+  assert.equal(serialized?.enumTable?.find((x) => x.edgeId === "metricB:weth->usdc")?.status, "dropped_disabled");
+
+  // Verify VictimOverlayEvaluator calls prepareEdges even when isEdgeFastReady returns true!
+  const prepared = new Set<string>();
+  const prepareCalls: string[][] = [];
+  const evaluator = new VictimOverlayEvaluator({
+    graph: g,
+    rpc: {
+      postSingle: async () => ({
+        jsonrpc: "2.0",
+        id: 1,
+        result: [{ calls: [{ status: "0x0", returnData: "0x" }] }],
+      }),
+    } as any,
+    getOwnerAvailableEthWei: async () => 10n * E18,
+    routeCompiler: {
+      executorAddress: "0x000000000000000000000000000000000000b070",
+      ownerAddress: "0x0000000000000000000000000000000000000001",
+      preferRawEntry: true,
+      supportedFundingTokens: [WETH],
+      // Mimics production BackrunRouteCompilerImpl: isEdgeFastReady (directFastIds) is true
+      // BEFORE legSessions (`isEdgePrepared`) has materialized the edge!
+      isEdgeFastReady: () => true,
+      isEdgePrepared: (eid: string) => prepared.has(eid),
+      prepareEdges: async (eids: readonly string[]) => {
+        prepareCalls.push([...eids]);
+        for (const id of eids) {
+          if (id === "metricA:weth->usdc") prepared.add(id);
+        }
+      },
+      compileStartupPrefixInput: (eid: string) =>
+        prepared.has(eid)
+          ? ({
+              edgeId: eid,
+              scriptHex: "0x05",
+              profitToken: USDC,
+              amountIn: E18,
+              recorder: "0x0000000000000000000000000000000000001111",
+            } as any)
+          : null,
+      simulator: {
+        simulateStartupPrefixBatch: async (inputs: readonly unknown[]) =>
+          inputs.map(() => ({
+            kind: "success",
+            returnData: "0x",
+            gasUsed: 100_000n,
+            targetBlock: 301,
+            scriptHash: "0x" + "00".repeat(32),
+            inputFundingMode: "native-prefix",
+            receipts: [{ amountIn: E18, amountOut: 110_000_000n }],
+          })),
+      },
+      resolveCycleFlashRotation: () => null,
+      compileCycleExecution: () => null,
+    } as any,
+  });
+
+  const rep = await evaluator.evaluateStateOverride({
+    streamName: "bombora",
+    snapshotSeq: 1,
+    head: {
+      number: 300,
+      hash: "0x" + "aa".repeat(32),
+      parentHash: "0x" + "99".repeat(32),
+      timestamp: 1_700_000_000,
+      baseFeePerGas: 1_000_000_000n,
+      gasUsed: 10_000_000n,
+      gasLimit: 30_000_000n,
+    },
+    stateDiff: { [POOL_METRIC_A]: { ["0x" + "01".repeat(32)]: "0x" + "02".repeat(32) } },
+    pricedEdgeIds: ["metricA:weth->usdc", "metricB:weth->usdc"],
+    preCachedQuotes: [{ edgeId: "metricA:weth->usdc", amountIn: E18, amountOut: 110_000_000n }],
+  });
+
+  assert.ok(
+    prepareCalls.some((batch) => batch.includes("metricA:weth->usdc") && batch.includes("metricB:weth->usdc")),
+    "evaluator MUST call prepareEdges on fast-ready targetSlice so unprepared directFastIds edges get materialized",
+  );
+  const brokenQuoteFact = rep.recordingFacts?.r2Quotes.find((q) => q.edgeId === "metricB:weth->usdc");
+  assert.equal(brokenQuoteFact?.source, "failed");
+  assert.equal(brokenQuoteFact?.reason, "compile_null");
+});
+
+test("Gap Report 8-Stage Funnel, Per-PropAMM Direction Table & Directional Submission Matching", async () => {
+  const WBTC = "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599";
+  const POOL_GOLIATH = "0x4367985a00000000000000000000000000000001";
+  const POOL_COUNTER_USDC = "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640";
+  const POOL_COUNTER_WBTC = "0x99ac8ca7087fa4a2a1fb6357269965a2014abc35";
+  const E_GOL_WETH_USDC = "candidate-edge:v1:1000000000000000000000000000000000000000000000000000000000000001";
+  const E_GOL_WETH_WBTC = "candidate-edge:v1:1000000000000000000000000000000000000000000000000000000000000002";
+  const E_UNI_USDC_WETH = "candidate-edge:v1:1000000000000000000000000000000000000000000000000000000000000003";
+  const E_UNI_WBTC_WETH = "candidate-edge:v1:1000000000000000000000000000000000000000000000000000000000000004";
+  const E_MET_WETH_USDC = "candidate-edge:v1:1000000000000000000000000000000000000000000000000000000000000005";
+
+  const dir = mkdtempSync(join(tmpdir(), "gap-8stage-propamm-"));
+  const runDir = join(dir, "live-2026-12-24T00-00-00-000Z-8stage01");
+  const readyDir = join(dir, "ready");
+  try {
+    const fsMod = await import("node:fs");
+    fsMod.mkdirSync(runDir, { recursive: true });
+    fsMod.mkdirSync(readyDir, { recursive: true });
+
+    const candidateRows = [
+      { candidateInstanceKey: E_GOL_WETH_USDC, poolAddress: POOL_GOLIATH, selector: "0x9908fc8b", tokenIn: WETH, tokenOut: USDC },
+      { candidateInstanceKey: E_GOL_WETH_WBTC, poolAddress: POOL_GOLIATH, selector: "0x9908fc8b", tokenIn: WETH, tokenOut: WBTC },
+      { candidateInstanceKey: E_UNI_USDC_WETH, poolAddress: POOL_COUNTER_USDC, selector: "0x128acb08", tokenIn: USDC, tokenOut: WETH },
+      { candidateInstanceKey: E_UNI_WBTC_WETH, poolAddress: POOL_COUNTER_WBTC, selector: "0x128acb08", tokenIn: WBTC, tokenOut: WETH },
+      { candidateInstanceKey: E_MET_WETH_USDC, poolAddress: POOL_METRIC_A, selector: "0xe24f0884", tokenIn: WETH, tokenOut: USDC },
+    ];
+    writeFileSync(
+      join(readyDir, "candidate-instances.ndjson.gz"),
+      gzipSync(candidateRows.map((r) => JSON.stringify(r)).join("\n") + "\n"),
+    );
+    writeFileSync(join(runDir, "config.json"), JSON.stringify({ SEARCHER_SQL_LIVE_INPUT_PATH: join(readyDir, "live-input.manifest.json") }));
+    writeFileSync(join(readyDir, "live-input.manifest.json"), JSON.stringify({ schemaVersion: 1 }));
+    writeFileSync(join(runDir, "permit.json"), JSON.stringify({ status: "stopped", mode: "backrun", firstTargetBlock: 201, lastTargetBlock: 203 }));
+    writeFileSync(join(runDir, "window.json"), JSON.stringify({ activated: true, from: 200, to: 202 }));
+    writeFileSync(join(runDir, "request.json"), JSON.stringify({ strategy: "backrun" }));
+
+    // Our submission on block 201 targets POOL_GOLIATH WETH->WBTC (different direction from rival's WETH->USDC!).
+    writeFileSync(
+      join(runDir, "state-stream-shadow.jsonl"),
+      JSON.stringify({
+        streamName: "titan-eu",
+        targetBlock: 201,
+        coinbaseBidWei: "500000000000000",
+        grossProfitWeth: "550000000000000",
+        gasUsed: "250000",
+        edgeIds: [E_GOL_WETH_WBTC, E_UNI_WBTC_WETH],
+        builders: ["titan-eu"],
+      }) + "\n",
+    );
+
+    // Rotated state-stream-frames.0001.jsonl carrying raw frames + recordingFacts for blocks 201, 202, 203
+    writeFileSync(
+      join(runDir, "state-stream-frames.0001.jsonl"),
+      [
+        JSON.stringify({ type: "frame", targetBlock: 201, pricedAddresses: [POOL_GOLIATH], stateDiff: { [POOL_GOLIATH]: {} } }),
+        JSON.stringify({
+          type: "frame_lifecycle",
+          streamName: "titan-eu",
+          targetBlock: 201,
+          recordingFacts: {
+            r2Quotes: [{ edgeId: E_GOL_WETH_USDC, source: "probed", amountIn: E18.toString(), amountOut: "110000000" }],
+            enumTable: [{ edgeId: E_GOL_WETH_USDC, role: "active", status: "admitted", improved: true }],
+            enumCandidates: [
+              { edgeIds: [E_GOL_WETH_USDC, E_UNI_USDC_WETH], hops: 2, inBucketRank: 9, mergedRank: 45, spreadBps: 15, selected: false, filterReason: "seat_cap" },
+            ],
+            cycleExecutions: [],
+          },
+        }),
+        JSON.stringify({ type: "frame", targetBlock: 202, pricedAddresses: [POOL_METRIC_A], stateDiff: { [POOL_METRIC_A]: {} } }),
+        JSON.stringify({
+          type: "frame_lifecycle",
+          streamName: "bombora",
+          targetBlock: 202,
+          recordingFacts: {
+            r2Quotes: [{ edgeId: E_MET_WETH_USDC, source: "failed", reason: "compile_null" }],
+            enumCandidates: [],
+            cycleExecutions: [],
+          },
+        }),
+        JSON.stringify({ type: "frame", targetBlock: 203, pricedAddresses: [POOL_METRIC_A], stateDiff: { [POOL_METRIC_A]: {} } }),
+        JSON.stringify({
+          type: "frame_lifecycle",
+          streamName: "bombora",
+          targetBlock: 203,
+          recordingFacts: {
+            r2Quotes: [{ edgeId: E_MET_WETH_USDC, source: "probed", amountIn: E18.toString(), amountOut: "110000000" }],
+            enumTable: [{ edgeId: E_MET_WETH_USDC, role: "active", status: "dropped_disabled" }],
+            enumCandidates: [],
+            cycleExecutions: [],
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const bot = "0x1111111111111111111111111111111111111111";
+    const eoa = "0x2222222222222222222222222222222222222222";
+    const titanMiner = "0x4838b106fce9647bdf1e7877bf73ce8b0bad5f97";
+    const tx201 = "0x" + "11".repeat(32);
+    const tx202 = "0x" + "22".repeat(32);
+    const tx203 = "0x" + "33".repeat(32);
+
+    const mkLogsAndTrace = (pool1: string, sel1: string, pool2: string, payWei: bigint) => ({
+      logs: [
+        { address: WETH, topics: [TRANSFER_TOPIC, padTopicAddress(bot), padTopicAddress(pool1)], data: padUint256(E18) },
+        { address: USDC, topics: [TRANSFER_TOPIC, padTopicAddress(pool1), padTopicAddress(bot)], data: padUint256(1000n) },
+        { address: USDC, topics: [TRANSFER_TOPIC, padTopicAddress(bot), padTopicAddress(pool2)], data: padUint256(1000n) },
+        { address: WETH, topics: [TRANSFER_TOPIC, padTopicAddress(pool2), padTopicAddress(bot)], data: padUint256(E18 + payWei * 2n) },
+      ],
+      trace: {
+        type: "CALL",
+        from: eoa,
+        to: bot,
+        calls: [
+          { type: "CALL", from: bot, to: pool1, input: sel1 + "00".repeat(32) },
+          { type: "CALL", from: bot, to: pool2, input: "0x128acb08" + "00".repeat(32) },
+          { type: "CALL", from: bot, to: titanMiner, value: "0x" + payWei.toString(16) },
+        ],
+      },
+    });
+    const payloadByBlk = new Map([
+      [201, { hash: tx201, ...mkLogsAndTrace(POOL_GOLIATH, "0x9908fc8b", POOL_COUNTER_USDC, 29_000_000_000_000_000n) }],
+      [202, { hash: tx202, ...mkLogsAndTrace(POOL_METRIC_A, "0xe24f0884", POOL_COUNTER_USDC, 10_000_000_000_000_000n) }],
+      [203, { hash: tx203, ...mkLogsAndTrace(POOL_METRIC_A, "0xe24f0884", POOL_COUNTER_USDC, 5_000_000_000_000_000n) }],
+    ]);
+
+    const mockRpc = async (method: string, params: unknown[]) => {
+      const tag = String(params[0] ?? "");
+      const bn = parseInt(tag, 16);
+      const p = payloadByBlk.get(bn);
+      if (method === "eth_getBlockByNumber" && p) {
+        return {
+          number: tag,
+          timestamp: "0x69400000",
+          miner: titanMiner,
+          extraData: "0x",
+          baseFeePerGas: "0x3b9aca00",
+          transactions: [{ hash: p.hash, from: eoa, to: bot }],
+        };
+      }
+      if (method === "eth_getBlockReceipts" && p) {
+        return [{ transactionHash: p.hash, transactionIndex: "0x0", from: eoa, to: bot, status: "0x1", gasUsed: "0x30d40", effectiveGasPrice: "0x3b9aca00", logs: p.logs }];
+      }
+      if (method === "debug_traceBlockByNumber" && p) {
+        return [{ txHash: p.hash, result: p.trace }];
+      }
+      if (method === "eth_simulateV1") {
+        return [{ calls: [{ status: "0x0", gasUsed: "0x5208", logs: [] }] }];
+      }
+      return null;
+    };
+
+    const report = await buildLiveRunGapReport({
+      spec: runDir,
+      rpcCall: mockRpc,
+      foldingPolicy: EMPTY_FAMILY_CALL_FOLDING_POLICY,
+    });
+
+    const opp201 = report.opportunities.find((o) => o.txHash === tx201);
+    const opp202 = report.opportunities.find((o) => o.txHash === tx202);
+    const opp203 = report.opportunities.find((o) => o.txHash === tx203);
+    assert.ok(opp201 && opp202 && opp203);
+    assert.equal(opp201.submitted, false, "Different direction (WETH->WBTC vs WETH->USDC) on same PropAMM router must NOT falsely link");
+    assert.equal(opp201.pipelineStageVerdict, "SEAT_CAP_FILTERED");
+    assert.equal(opp202.pipelineStageVerdict, "R2_NO_VALID_QUOTE");
+    assert.ok(opp202.pipelineStageDetail?.includes("compile_null"));
+    assert.equal(opp203.pipelineStageVerdict, "ENUM_TABLE_DROPPED");
+    assert.ok(opp203.pipelineStageDetail?.includes("dropped_disabled"));
+
+    assert.equal(report.byPipelineStage.SEAT_CAP_FILTERED.count, 1);
+    assert.equal(report.byPipelineStage.R2_NO_VALID_QUOTE.count, 1);
+    assert.equal(report.byPipelineStage.ENUM_TABLE_DROPPED.count, 1);
+
+    const metricDirRow = report.byPropAmmDirection.find(
+      (r) => r.poolAddress === POOL_METRIC_A && r.tokenIn === WETH && r.tokenOut === USDC,
+    );
+    assert.ok(metricDirRow, "byPropAmmDirection must include Metric WETH->USDC direction");
+    assert.equal(metricDirRow.onChainAtomicCount, 2);
+    assert.equal(metricDirRow.r2Failed, 1);
+    assert.equal(metricDirRow.r2TopFailReason, "compile_null");
+    assert.equal(metricDirRow.enumTableDroppedDisabled, 1);
+
+    const formatted = formatLiveRunGapReport(report);
+    assert.ok(formatted.includes("[Slice 2b] By pipelineStageVerdict"));
+    assert.ok(formatted.includes("[Slice 3] By PropAMM Direction"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("03da6bb8 Latency Fix: 72-hub dense 140-overlay Frozen Closure avoids 64-hub eviction thrash and finishes in <25ms", async () => {
+  const addrN = (n: number) => `0x${n.toString(16).padStart(40, "0")}`;
+  const tokens: string[] = [WETH, USDC, ...Array.from({ length: 70 }, (_, i) => addrN(0xd0001 + i))];
+  const edges: BackrunEdgeRecord[] = [];
+  const quotes: Array<readonly [string, bigint, bigint]> = [];
+  const standbyIds: string[] = [];
+
+  // Build dense base graph around WETH, USDC and 70 PropAMM tokens (72 distinct hubs > old cap 64)
+  for (let i = 1; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    const basePool = addrN(0xe0000 + i * 2);
+    const basePool2 = addrN(0xe0000 + i * 2 + 1);
+    edges.push(
+      makeEdge(`base-a-${i}:weth->t`, basePool, WETH, tok),
+      makeEdge(`base-a-${i}:t->weth`, basePool, tok, WETH),
+      makeEdge(`base-b-${i}:usdc->t`, basePool2, USDC, tok),
+      makeEdge(`base-b-${i}:t->usdc`, basePool2, tok, USDC),
+    );
+    quotes.push(
+      [`base-a-${i}:weth->t`, E18, E18],
+      [`base-a-${i}:t->weth`, E18, (E18 * 997n) / 1000n],
+      [`base-b-${i}:usdc->t`, E18, E18],
+      [`base-b-${i}:t->usdc`, E18, (E18 * 997n) / 1000n],
+    );
+    // 2 PropAMM overlays per token -> 140 active PropAMM overlay edges across 72 tokens
+    const propPool = addrN(0xf0000 + i);
+    const idOut = `pamm-${i}:weth->t`;
+    const idIn = `pamm-${i}:t->weth`;
+    standbyIds.push(idOut, idIn);
+    edges.push(
+      makeEdge(idOut, propPool, WETH, tok),
+      makeEdge(idIn, propPool, tok, WETH),
+    );
+  }
+
+  const g = new BackrunOverlayGraph({ hopTokensPerStep: 0 });
+  g.applyPricing(makePricing(edges, quotes));
+  g.setDefaultFundingTokens([WETH, USDC]);
+  g.ensureStandbySlots(standbyIds, { priorityClosureHubs: true });
+
+  const hubs = g.getClosureHubTokens();
+  assert.ok(hubs.length >= 72 && hubs.length <= 96, `expected 72..96 hubs, got ${hubs.length}`);
+
+  await g.buildFrozenClosureAsync({ allowProtocolRepeats: true, maxBaseHops: 3 });
+
+  // Build 140 active overlays (mimicking Bombora + Titan-EU full un-capped probe slice)
+  const overlayQuotes = standbyIds.map((edgeId, idx) => ({
+    edgeId,
+    amountIn: E18,
+    amountOut: idx === 139 ? (E18 * 105n) / 100n : (E18 * 998n) / 1000n,
+  }));
+
+  const t0 = performance.now();
+  const res = await g.enumerateWithPostVictimOverlayAsync(overlayQuotes, {
+    fundingTokens: [WETH, USDC],
+    maxHops: 4,
+    minSpreadBps: 5,
+    maxResults: 112,
+    useFrozenClosure: true,
+    deadlineAtMs: Date.now() + 28,
+  });
+  const elapsedMs = performance.now() - t0;
+
+  assert.equal(res.usedFrozenClosure, true, "72-hub stream must hit Frozen Closure with ZERO 64-hub eviction fallback");
+  assert.ok(
+    res.candidates.some((c) => c.edgeIds.includes(standbyIds[139]!)),
+    "Exact 105% positive-EV PropAMM cycle on 70th token MUST be found",
+  );
+  assert.ok(elapsedMs < 25, `140-overlay dense closure enum should finish well under 25ms, got ${elapsedMs.toFixed(1)}ms`);
 });

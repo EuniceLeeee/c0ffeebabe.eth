@@ -1,4 +1,4 @@
-import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { gunzipSync } from "node:zlib";
@@ -18,6 +18,7 @@ import {
   type CanonicalBlockTopStrategyResult,
   type CatalogPoolStatusEntry,
   type CompetitorTriageRecord,
+  type OnChainDirectionalSwapLeg,
   type ScannedBlockData,
   type ScannedBlockTxEntry,
   type WinnerPoolClassification,
@@ -43,6 +44,20 @@ import {
   type FamilyCallFoldingPolicy,
 } from "./venues/selector-family-call-folding.js";
 import { STAGE_ID, STALL_CODE } from "./backrun/victim-flight-recorder.js";
+
+const WETH_LOWER = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+const ZERO_ADDRESS_LOWER = "0x0000000000000000000000000000000000000000";
+const NATIVE_ETH_SENTINEL_LOWER = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+function normalizeDirectionToken(addr: string): string {
+  const low = addr.toLowerCase();
+  if (low === ZERO_ADDRESS_LOWER || low === NATIVE_ETH_SENTINEL_LOWER) return WETH_LOWER;
+  return low;
+}
+
+function makeDirectionKey(poolAddress: string, tokenIn: string, tokenOut: string): string {
+  return `${poolAddress.toLowerCase()}|${normalizeDirectionToken(tokenIn)}|${normalizeDirectionToken(tokenOut)}`;
+}
 
 const COMMON_TOKEN_ADDRESSES = new Set<string>([
   "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", // WETH
@@ -121,6 +136,68 @@ export const UNIFIED_GAP_VERDICTS: readonly UnifiedGapVerdict[] = Object.freeze(
   "COMPETITION_LOST_NON_ATOMIC",
   "NO_BACKRUNNER_OBSERVED",
 ]);
+
+export type PipelineStageVerdict =
+  | "WE_WON"
+  | "BLOCKSCAN_NOT_RUN"
+  | "SUBMITTED_NOT_LANDED"
+  | "SIMULATED_NOT_PROFITABLE"
+  | "SEAT_CAP_FILTERED"
+  | "ENUM_ROUTE_INCOMPLETE"
+  | "ENUM_CANDIDATE_DIRECTION_MISS"
+  | "ENUM_TABLE_DROPPED"
+  | "R2_NO_VALID_QUOTE"
+  | "MISSING_OR_QUARANTINED_DIRECTION";
+
+export const PIPELINE_STAGE_VERDICTS: readonly PipelineStageVerdict[] = Object.freeze([
+  "WE_WON",
+  "MISSING_OR_QUARANTINED_DIRECTION",
+  "R2_NO_VALID_QUOTE",
+  "ENUM_TABLE_DROPPED",
+  "ENUM_CANDIDATE_DIRECTION_MISS",
+  "ENUM_ROUTE_INCOMPLETE",
+  "SEAT_CAP_FILTERED",
+  "SIMULATED_NOT_PROFITABLE",
+  "SUBMITTED_NOT_LANDED",
+  "BLOCKSCAN_NOT_RUN",
+]);
+
+export interface PipelineStageSliceSummary {
+  readonly stage: PipelineStageVerdict;
+  readonly count: number;
+  readonly totalPaymentWei: string;
+  readonly totalPaymentUeth: number;
+  readonly sampleTxs: readonly string[];
+}
+
+export interface PropAmmDirectionFunnelRow {
+  readonly poolAddress: string;
+  readonly selector: string | null;
+  readonly tokenIn: string;
+  readonly tokenOut: string;
+  readonly catalogStatus: "active" | "quarantined" | "uncovered";
+  readonly edgeCount: number;
+  readonly onChainAtomicCount: number;
+  readonly onChainPaymentUeth: number;
+  readonly blocksPushed: number;
+  readonly r2Probed: number;
+  readonly r2Cached: number;
+  readonly r2Failed: number;
+  readonly r2TopFailReason: string | null;
+  readonly r2Capped: number;
+  readonly enumTableAdmitted: number;
+  readonly enumTableDroppedDisabled: number;
+  readonly enumTableDroppedNoSlot: number;
+  readonly enumTableDroppedUnvalued: number;
+  readonly enumCandidateHits: number;
+  readonly r3aSelected: number;
+  readonly r3aSeatCap: number;
+  readonly r3aExecuted: number;
+  readonly r3aPosGross: number;
+  readonly submittedCount: number;
+  readonly landedCount: number;
+  readonly sampleTxs: readonly string[];
+}
 
 export type EntryNotReceivedSubTag =
   | "stream_not_pushed"
@@ -210,6 +287,10 @@ export interface UnifiedGapOpportunity {
   readonly gapVerdict: UnifiedGapVerdict;
   /** Orthogonal binary rival-nature verdict for submitted opportunities (`WE_WON` / `COMPETITION_LOST_ATOMIC` / `COMPETITION_LOST_NON_ATOMIC` / `NO_BACKRUNNER_OBSERVED`). */
   readonly competitionVerdict?: BinaryCompetitionVerdict;
+  /** Mutually-exclusive 8-stage deepest pipeline bottleneck verdict backed by `state-stream-frames*.jsonl` `recordingFacts`. */
+  readonly pipelineStageVerdict?: PipelineStageVerdict;
+  readonly pipelineStageDetail?: string;
+  readonly directionalLegs?: readonly OnChainDirectionalSwapLeg[];
   readonly entryNotReceivedSubTag?: EntryNotReceivedSubTag;
   readonly submitted: boolean;
   readonly submissionChannel: string | null;
@@ -325,6 +406,10 @@ export interface LiveRunGapReport {
   readonly byEntrySource: Readonly<Record<UnifiedEntrySource, EntrySourceSliceSummary>>;
   /** Slice 2: Partitioned by single mutually-exclusive `gapVerdict`. */
   readonly byGapVerdict: Readonly<Record<UnifiedGapVerdict, GapVerdictSliceSummary>>;
+  /** Slice 2b: Partitioned by mutually-exclusive 8-stage deepest pipeline bottleneck verdict. */
+  readonly byPipelineStage: Readonly<Record<PipelineStageVerdict, PipelineStageSliceSummary>>;
+  /** Slice 3: Per-PropAMM `(poolAddress, selector, tokenIn -> tokenOut)` end-to-end funnel state table. */
+  readonly byPropAmmDirection: readonly PropAmmDirectionFunnelRow[];
   /** Compact Orderflow Funnel (`uniqueTxsSeen`, `mined`, `N+k` landing). */
   readonly orderflowFunnel: OrderflowFunnelCompactSummary;
   /** Top missed opportunities sorted by builder payment descending. */
@@ -435,17 +520,33 @@ export function normalizeBuilderFamily(raw: string | null | undefined): string |
   return s;
 }
 
+export interface CatalogEdgeMetadata {
+  readonly edgeId: string;
+  readonly poolAddress: string;
+  readonly selector?: string;
+  readonly tokenIn?: string;
+  readonly tokenOut?: string;
+  readonly quarantined: boolean;
+}
+
 export interface LoadedCatalogMetadataForRun {
   readonly catalogPoolStatus: Map<string, CatalogPoolStatusEntry>;
   /** Exact `candidateInstanceKey` / `canonicalEdgeId` (`candidate-edge:v1:<sha256>`) -> lowercase `poolAddress`. */
   readonly edgeIdToPoolAddress: Map<string, string>;
+  /** Exact `edgeId` -> directional catalog metadata (`poolAddress`, `selector`, `tokenIn`, `tokenOut`, `quarantined`). */
+  readonly edgeMetadataById: Map<string, CatalogEdgeMetadata>;
+  /** `${poolAddress}|${normTokenIn}|${normTokenOut}` -> matching catalog `edgeId`s. */
+  readonly edgeIdsByDirectionKey: Map<string, string[]>;
+  /** `poolAddress` -> matching catalog `edgeId`s. */
+  readonly edgeIdsByPool: Map<string, string[]>;
 }
 
 /**
  * Loads structured catalog & quarantine metadata (`poolAddress -> { quarantined, selectors, protocol }`)
- * AND the exact `edgeId -> poolAddress` lookup map from a live run's sealed release / staged Ready input
- * (`edge-touch-bindings.ndjson.gz` `q: true` is authoritative; `candidate-instances.ndjson.gz` /
- * `claim-instances.ndjson.gz` / `sql-live-input.json` enrich selectors, protocol, and edge-to-pool mapping).
+ * AND the exact `edgeId -> poolAddress` / directional lookup maps from a live run's sealed release /
+ * staged Ready input (`edge-touch-bindings.ndjson.gz` `q: true` is authoritative;
+ * `candidate-instances.ndjson.gz` / `claim-instances.ndjson.gz` / `sql-live-input.json` enrich
+ * selectors, tokenIn/tokenOut, protocol, and edge-to-pool mapping).
  */
 export function loadCatalogMetadataForRun(input: {
   readonly runInfo: Pick<ResolvedLiveRunInfo, "runDir" | "releaseDir" | "runtimeInputDir" | "runtimeInputEdgeSha256">;
@@ -461,6 +562,9 @@ export function loadCatalogMetadataForRun(input: {
   }
   const byPool = new Map<string, MutableMeta>();
   const edgeIdToPoolAddress = new Map<string, string>();
+  const edgeMetadataById = new Map<string, CatalogEdgeMetadata>();
+  const edgeIdsByDirectionKey = new Map<string, string[]>();
+  const edgeIdsByPool = new Map<string, string[]>();
   const quarantinedEdgeKeys = new Set<string>();
   const getOrCreate = (addr: string): MutableMeta => {
     const low = addr.toLowerCase();
@@ -547,6 +651,71 @@ export function loadCatalogMetadataForRun(input: {
     const isQ = row.q === true || row.quarantined === true || (edgeKey !== null && quarantinedEdgeKeys.has(edgeKey));
     if (isQ) m.catQuarantined++;
     else m.catActive++;
+    if (edgeKey && edgeKey.length > 0) {
+      const sel =
+        typeof row.selector === "string" && /^0x[0-9a-fA-F]{8}$/.test(row.selector)
+          ? row.selector.toLowerCase()
+          : undefined;
+      const tIn =
+        typeof row.tokenIn === "string" && /^0x[0-9a-fA-F]{40}$/.test(row.tokenIn)
+          ? row.tokenIn.toLowerCase()
+          : undefined;
+      const tOut =
+        typeof row.tokenOut === "string" && /^0x[0-9a-fA-F]{40}$/.test(row.tokenOut)
+          ? row.tokenOut.toLowerCase()
+          : undefined;
+      const prev = edgeMetadataById.get(edgeKey);
+      if (!prev) {
+        const meta: CatalogEdgeMetadata = Object.freeze({
+          edgeId: edgeKey,
+          poolAddress: low,
+          ...(sel ? { selector: sel } : {}),
+          ...(tIn ? { tokenIn: tIn } : {}),
+          ...(tOut ? { tokenOut: tOut } : {}),
+          quarantined: isQ,
+        });
+        edgeMetadataById.set(edgeKey, meta);
+        let poolList = edgeIdsByPool.get(low);
+        if (!poolList) {
+          poolList = [];
+          edgeIdsByPool.set(low, poolList);
+        }
+        poolList.push(edgeKey);
+        if (tIn && tOut) {
+          const dk = makeDirectionKey(low, tIn, tOut);
+          let dirList = edgeIdsByDirectionKey.get(dk);
+          if (!dirList) {
+            dirList = [];
+            edgeIdsByDirectionKey.set(dk, dirList);
+          }
+          dirList.push(edgeKey);
+        }
+      } else if ((!prev.tokenIn && tIn) || (!prev.tokenOut && tOut) || (!prev.selector && sel) || (isQ && !prev.quarantined)) {
+        const mergedIn = prev.tokenIn ?? tIn;
+        const mergedOut = prev.tokenOut ?? tOut;
+        const mergedSel = prev.selector ?? sel;
+        edgeMetadataById.set(
+          edgeKey,
+          Object.freeze({
+            edgeId: edgeKey,
+            poolAddress: prev.poolAddress,
+            ...(mergedSel ? { selector: mergedSel } : {}),
+            ...(mergedIn ? { tokenIn: mergedIn } : {}),
+            ...(mergedOut ? { tokenOut: mergedOut } : {}),
+            quarantined: prev.quarantined || isQ,
+          }),
+        );
+        if (!prev.tokenIn && mergedIn && mergedOut) {
+          const dk = makeDirectionKey(prev.poolAddress, mergedIn, mergedOut);
+          let dirList = edgeIdsByDirectionKey.get(dk);
+          if (!dirList) {
+            dirList = [];
+            edgeIdsByDirectionKey.set(dk, dirList);
+          }
+          if (!dirList.includes(edgeKey)) dirList.push(edgeKey);
+        }
+      }
+    }
   };
 
   const ingestFile = (filePath: string, fromTouchBindings: boolean): void => {
@@ -702,7 +871,7 @@ export function loadCatalogMetadataForRun(input: {
       }),
     );
   }
-  return { catalogPoolStatus: out, edgeIdToPoolAddress };
+  return { catalogPoolStatus: out, edgeIdToPoolAddress, edgeMetadataById, edgeIdsByDirectionKey, edgeIdsByPool };
 }
 
 /**
@@ -861,8 +1030,372 @@ function summarizeStateStreamTracesForBlock(
   return { summary: streamParts.join("; "), allFilteredOrTimeout };
 }
 
+function listStateStreamFrameSegments(runDir: string): string[] {
+  if (!existsSync(runDir)) return [];
+  try {
+    const matched: Array<{ readonly file: string; readonly idx: number }> = [];
+    for (const name of readdirSync(runDir)) {
+      const m = /^state-stream-frames(?:\.(\d+))?\.jsonl$/.exec(name);
+      if (!m) continue;
+      matched.push({ file: join(runDir, name), idx: m[1] ? Number(m[1]) : 0 });
+    }
+    matched.sort((a, b) => a.idx - b.idx);
+    return matched.map((x) => x.file);
+  } catch {
+    return [];
+  }
+}
+
+interface MutableEdgePipelineStats {
+  r2Probed: number;
+  r2Cached: number;
+  r2Failed: number;
+  r2Capped: number;
+  r2Deferred: number;
+  readonly r2FailReasons: Map<string, number>;
+  enumTableAdmitted: number;
+  enumTableDroppedDisabled: number;
+  enumTableDroppedNoSlot: number;
+  enumTableDroppedUnvalued: number;
+  enumTableDroppedOther: number;
+  enumCandHits: number;
+  enumCandSelected: number;
+  enumCandSeatCap: number;
+  enumCandOtherFiltered: number;
+  r3aExecuted: number;
+  r3aOk: number;
+  r3aRevert: number;
+  r3aPosGross: number;
+  r3aPosEstNet: number;
+  readonly blocksPushed: Set<number>;
+}
+
+interface MutableRouteCandidateStats {
+  readonly edgeIds: readonly string[];
+  everSelected: boolean;
+  seatCapCount: number;
+  readonly otherFilterReasons: Set<string>;
+}
+
+interface MutableRouteExecutionStats {
+  readonly edgeIds: readonly string[];
+  okCount: number;
+  revertCount: number;
+  posGrossCount: number;
+  posEstNetCount: number;
+}
+
+interface LoadedStateStreamPipelineFacts {
+  readonly available: boolean;
+  readonly blockEdgeStats: Map<string, MutableEdgePipelineStats>;
+  readonly globalEdgeStats: Map<string, MutableEdgePipelineStats>;
+  readonly blockCandidatesByBlock: Map<number, Map<string, MutableRouteCandidateStats>>;
+  readonly blockExecutionsByBlock: Map<number, Map<string, MutableRouteExecutionStats>>;
+  readonly blockScanNotRunBlocks: Set<number>;
+}
+
+function createEmptyEdgePipelineStats(): MutableEdgePipelineStats {
+  return {
+    r2Probed: 0,
+    r2Cached: 0,
+    r2Failed: 0,
+    r2Capped: 0,
+    r2Deferred: 0,
+    r2FailReasons: new Map<string, number>(),
+    enumTableAdmitted: 0,
+    enumTableDroppedDisabled: 0,
+    enumTableDroppedNoSlot: 0,
+    enumTableDroppedUnvalued: 0,
+    enumTableDroppedOther: 0,
+    enumCandHits: 0,
+    enumCandSelected: 0,
+    enumCandSeatCap: 0,
+    enumCandOtherFiltered: 0,
+    r3aExecuted: 0,
+    r3aOk: 0,
+    r3aRevert: 0,
+    r3aPosGross: 0,
+    r3aPosEstNet: 0,
+    blocksPushed: new Set<number>(),
+  };
+}
+
 /**
- * Streams `state-stream-frames.jsonl` (or falls back to scoped sudo reader for root-owned runs)
+ * Streams rotated `state-stream-frames*.jsonl` (`frame_lifecycle.recordingFacts`) and `events.jsonl`
+ * (`block_scan_result`) in bounded memory without buffering raw `stateDiff` snapshot payloads.
+ */
+async function loadStateStreamPipelineFactsForRun(
+  runInfo: ResolvedLiveRunInfo,
+  targetBlocks: ReadonlySet<number>,
+): Promise<LoadedStateStreamPipelineFacts> {
+  const blockEdgeStats = new Map<string, MutableEdgePipelineStats>();
+  const globalEdgeStats = new Map<string, MutableEdgePipelineStats>();
+  const blockCandidatesByBlock = new Map<number, Map<string, MutableRouteCandidateStats>>();
+  const blockExecutionsByBlock = new Map<number, Map<string, MutableRouteExecutionStats>>();
+  const blockScanNotRunBlocks = new Set<number>();
+  let available = false;
+
+  if (runInfo.usedSudoReader) {
+    return {
+      available,
+      blockEdgeStats,
+      globalEdgeStats,
+      blockCandidatesByBlock,
+      blockExecutionsByBlock,
+      blockScanNotRunBlocks,
+    };
+  }
+
+  const getEdgeStats = (tb: number, edgeId: string): [MutableEdgePipelineStats, MutableEdgePipelineStats] => {
+    const bk = `${tb}|${edgeId}`;
+    let b = blockEdgeStats.get(bk);
+    if (!b) {
+      b = createEmptyEdgePipelineStats();
+      blockEdgeStats.set(bk, b);
+    }
+    let g = globalEdgeStats.get(edgeId);
+    if (!g) {
+      g = createEmptyEdgePipelineStats();
+      globalEdgeStats.set(edgeId, g);
+    }
+    return [b, g];
+  };
+
+  // 1. Collect `block_scan_result` blocks where enumeration did not run.
+  const eventsPath = join(runInfo.runDir, "events.jsonl");
+  if (existsSync(eventsPath)) {
+    try {
+      const rl = createInterface({
+        input: createReadStream(eventsPath, { encoding: "utf8" }),
+        crlfDelay: Infinity,
+      });
+      for await (const rawLine of rl) {
+        if (rawLine.indexOf('"block_scan_result"') === -1) continue;
+        try {
+          const obj = JSON.parse(rawLine) as Record<string, unknown>;
+          if (obj.type !== "block_scan_result") continue;
+          const stages = obj.stages as Record<string, Record<string, unknown>> | undefined;
+          if (stages?.enumeration?.status === "not-run") {
+            const srcBlk = Number(obj.source_block ?? obj.state_block ?? 0);
+            if (Number.isSafeInteger(srcBlk) && srcBlk > 0) {
+              const targetBlk = srcBlk + 1;
+              if (targetBlocks.size === 0 || targetBlocks.has(targetBlk)) {
+                blockScanNotRunBlocks.add(targetBlk);
+              }
+            }
+          }
+        } catch {
+          // ignore malformed line
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
+  // 2. Stream all rotated `state-stream-frames*.jsonl` segments, parsing ONLY `frame_lifecycle` lines with `recordingFacts`.
+  const segments = listStateStreamFrameSegments(runInfo.runDir);
+  for (const segPath of segments) {
+    try {
+      const rl = createInterface({
+        input: createReadStream(segPath, { encoding: "utf8" }),
+        crlfDelay: Infinity,
+      });
+      for await (const rawLine of rl) {
+        if (rawLine.indexOf('"frame_lifecycle"') === -1 || rawLine.indexOf('"recordingFacts"') === -1) continue;
+        let obj: Record<string, unknown>;
+        try {
+          obj = JSON.parse(rawLine) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        if (obj.type !== "frame_lifecycle") continue;
+        const tb = Number(obj.targetBlock);
+        if (!Number.isSafeInteger(tb) || tb <= 0) continue;
+        if (targetBlocks.size > 0 && !targetBlocks.has(tb)) continue;
+        const rf = obj.recordingFacts;
+        if (!rf || typeof rf !== "object" || Array.isArray(rf)) continue;
+        const facts = rf as Record<string, unknown>;
+        available = true;
+
+        if (Array.isArray(facts.r2Quotes)) {
+          for (const rawQ of facts.r2Quotes) {
+            if (!rawQ || typeof rawQ !== "object" || Array.isArray(rawQ)) continue;
+            const q = rawQ as Record<string, unknown>;
+            if (typeof q.edgeId !== "string" || !q.edgeId) continue;
+            const [b, g] = getEdgeStats(tb, q.edgeId);
+            b.blocksPushed.add(tb);
+            g.blocksPushed.add(tb);
+            const src = q.source;
+            if (src === "probed") {
+              b.r2Probed++;
+              g.r2Probed++;
+            } else if (src === "cached") {
+              b.r2Cached++;
+              g.r2Cached++;
+            } else if (src === "failed") {
+              b.r2Failed++;
+              g.r2Failed++;
+              const reason = typeof q.reason === "string" && q.reason ? q.reason : "probe_failed";
+              b.r2FailReasons.set(reason, (b.r2FailReasons.get(reason) ?? 0) + 1);
+              g.r2FailReasons.set(reason, (g.r2FailReasons.get(reason) ?? 0) + 1);
+            } else if (src === "capped") {
+              b.r2Capped++;
+              g.r2Capped++;
+            } else if (src === "deferred") {
+              b.r2Deferred++;
+              g.r2Deferred++;
+            }
+          }
+        }
+
+        if (Array.isArray(facts.enumTable)) {
+          for (const rawE of facts.enumTable) {
+            if (!rawE || typeof rawE !== "object" || Array.isArray(rawE)) continue;
+            const e = rawE as Record<string, unknown>;
+            if (typeof e.edgeId !== "string" || !e.edgeId) continue;
+            const [b, g] = getEdgeStats(tb, e.edgeId);
+            const st = e.status;
+            if (st === "admitted") {
+              b.enumTableAdmitted++;
+              g.enumTableAdmitted++;
+            } else if (st === "dropped_disabled") {
+              b.enumTableDroppedDisabled++;
+              g.enumTableDroppedDisabled++;
+            } else if (st === "dropped_no_slot") {
+              b.enumTableDroppedNoSlot++;
+              g.enumTableDroppedNoSlot++;
+            } else if (st === "dropped_unvalued") {
+              b.enumTableDroppedUnvalued++;
+              g.enumTableDroppedUnvalued++;
+            } else {
+              b.enumTableDroppedOther++;
+              g.enumTableDroppedOther++;
+            }
+          }
+        }
+
+        if (Array.isArray(facts.enumCandidates) && facts.enumCandidates.length > 0) {
+          let blkCands = blockCandidatesByBlock.get(tb);
+          if (!blkCands) {
+            blkCands = new Map<string, MutableRouteCandidateStats>();
+            blockCandidatesByBlock.set(tb, blkCands);
+          }
+          for (const rawC of facts.enumCandidates) {
+            if (!rawC || typeof rawC !== "object" || Array.isArray(rawC)) continue;
+            const c = rawC as Record<string, unknown>;
+            if (!Array.isArray(c.edgeIds) || c.edgeIds.length === 0) continue;
+            const edgeIds = c.edgeIds.filter((x): x is string => typeof x === "string" && x.length > 0);
+            if (edgeIds.length === 0) continue;
+            const selected = c.selected === true;
+            const filterReason = typeof c.filterReason === "string" ? c.filterReason : undefined;
+            for (const eid of edgeIds) {
+              const [b, g] = getEdgeStats(tb, eid);
+              b.enumCandHits++;
+              g.enumCandHits++;
+              if (selected) {
+                b.enumCandSelected++;
+                g.enumCandSelected++;
+              } else if (filterReason === "seat_cap") {
+                b.enumCandSeatCap++;
+                g.enumCandSeatCap++;
+              } else {
+                b.enumCandOtherFiltered++;
+                g.enumCandOtherFiltered++;
+              }
+            }
+            const routeKey = [...edgeIds].sort().join(",");
+            let rc = blkCands.get(routeKey);
+            if (!rc) {
+              rc = { edgeIds, everSelected: false, seatCapCount: 0, otherFilterReasons: new Set<string>() };
+              blkCands.set(routeKey, rc);
+            }
+            if (selected) {
+              rc.everSelected = true;
+            } else if (filterReason === "seat_cap") {
+              rc.seatCapCount++;
+            } else if (filterReason) {
+              rc.otherFilterReasons.add(filterReason);
+            }
+          }
+        }
+
+        if (Array.isArray(facts.cycleExecutions) && facts.cycleExecutions.length > 0) {
+          let blkExecs = blockExecutionsByBlock.get(tb);
+          if (!blkExecs) {
+            blkExecs = new Map<string, MutableRouteExecutionStats>();
+            blockExecutionsByBlock.set(tb, blkExecs);
+          }
+          for (const rawEx of facts.cycleExecutions) {
+            if (!rawEx || typeof rawEx !== "object" || Array.isArray(rawEx)) continue;
+            const ex = rawEx as Record<string, unknown>;
+            if (!Array.isArray(ex.edgeIds) || ex.edgeIds.length === 0) continue;
+            const edgeIds = ex.edgeIds.filter((x): x is string => typeof x === "string" && x.length > 0);
+            if (edgeIds.length === 0) continue;
+            let okCount = 0;
+            let revertCount = 0;
+            let posGrossCount = 0;
+            let posEstNetCount = 0;
+            if (Array.isArray(ex.amounts)) {
+              for (const rawA of ex.amounts) {
+                if (!rawA || typeof rawA !== "object" || Array.isArray(rawA)) continue;
+                const a = rawA as Record<string, unknown>;
+                if (a.status === "ok") {
+                  okCount++;
+                  const gw = parseHexBigIntSafe(a.grossProfitWeth);
+                  if (gw > 0n) posGrossCount++;
+                  if (typeof a.estNetWei === "string" && /^-?\d+$/.test(a.estNetWei) && BigInt(a.estNetWei) > 0n) {
+                    posEstNetCount++;
+                  }
+                } else if (a.status === "revert") {
+                  revertCount++;
+                }
+              }
+            }
+            if (okCount + revertCount === 0) continue;
+            for (const eid of edgeIds) {
+              const [b, g] = getEdgeStats(tb, eid);
+              b.r3aExecuted++;
+              g.r3aExecuted++;
+              b.r3aOk += okCount;
+              g.r3aOk += okCount;
+              b.r3aRevert += revertCount;
+              g.r3aRevert += revertCount;
+              b.r3aPosGross += posGrossCount;
+              g.r3aPosGross += posGrossCount;
+              b.r3aPosEstNet += posEstNetCount;
+              g.r3aPosEstNet += posEstNetCount;
+            }
+            const routeKey = [...edgeIds].sort().join(",");
+            let rx = blkExecs.get(routeKey);
+            if (!rx) {
+              rx = { edgeIds, okCount: 0, revertCount: 0, posGrossCount: 0, posEstNetCount: 0 };
+              blkExecs.set(routeKey, rx);
+            }
+            rx.okCount += okCount;
+            rx.revertCount += revertCount;
+            rx.posGrossCount += posGrossCount;
+            rx.posEstNetCount += posEstNetCount;
+          }
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
+  return {
+    available,
+    blockEdgeStats,
+    globalEdgeStats,
+    blockCandidatesByBlock,
+    blockExecutionsByBlock,
+    blockScanNotRunBlocks,
+  };
+}
+
+/**
+ * Streams `state-stream-frames*.jsonl` (or falls back to scoped sudo reader for root-owned runs)
  * to collect `pricedAddresses` per target block without buffering oversized JSONL files.
  */
 async function loadStateStreamFramesPricedByBlock(
@@ -884,26 +1417,29 @@ async function loadStateStreamFramesPricedByBlock(
     }
   };
 
-  const directPath = join(runInfo.runDir, "state-stream-frames.jsonl");
-  if (!runInfo.usedSudoReader && existsSync(directPath)) {
-    const rl = createInterface({
-      input: createReadStream(directPath, { encoding: "utf8" }),
-      crlfDelay: Infinity,
-    });
-    for await (const rawLine of rl) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      try {
-        const obj = JSON.parse(line) as Record<string, unknown>;
-        const fr = (obj.frame && typeof obj.frame === "object" ? obj.frame : obj) as Record<string, unknown>;
-        const tb = Number(fr.targetBlock);
-        if (!Number.isSafeInteger(tb) || !targetBlocks.has(tb)) continue;
-        const priced = Array.isArray(fr.pricedAddresses) ? (fr.pricedAddresses as string[]) : [];
-        const diffKeys =
-          fr.stateDiff && typeof fr.stateDiff === "object" ? Object.keys(fr.stateDiff as Record<string, unknown>) : [];
-        addAddresses(tb, [...priced, ...diffKeys]);
-      } catch {
-        // skip malformed line
+  const segments = !runInfo.usedSudoReader ? listStateStreamFrameSegments(runInfo.runDir) : [];
+  if (segments.length > 0) {
+    for (const segPath of segments) {
+      const rl = createInterface({
+        input: createReadStream(segPath, { encoding: "utf8" }),
+        crlfDelay: Infinity,
+      });
+      for await (const rawLine of rl) {
+        if (rawLine.indexOf('"pricedAddresses"') === -1 && rawLine.indexOf('"stateDiff"') === -1) continue;
+        const line = rawLine.trim();
+        if (!line) continue;
+        try {
+          const obj = JSON.parse(line) as Record<string, unknown>;
+          const fr = (obj.frame && typeof obj.frame === "object" ? obj.frame : obj) as Record<string, unknown>;
+          const tb = Number(fr.targetBlock);
+          if (!Number.isSafeInteger(tb) || !targetBlocks.has(tb)) continue;
+          const priced = Array.isArray(fr.pricedAddresses) ? (fr.pricedAddresses as string[]) : [];
+          const diffKeys =
+            fr.stateDiff && typeof fr.stateDiff === "object" ? Object.keys(fr.stateDiff as Record<string, unknown>) : [];
+          addAddresses(tb, [...priced, ...diffKeys]);
+        } catch {
+          // skip malformed line
+        }
       }
     }
     return pricedByBlock;
@@ -1188,9 +1724,19 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
 
   let catalogPoolStatus: ReadonlyMap<string, CatalogPoolStatusEntry>;
   let edgeIdToPoolAddress: ReadonlyMap<string, string>;
+  let edgeMetadataById: ReadonlyMap<string, CatalogEdgeMetadata>;
+  let edgeIdsByDirectionKey: ReadonlyMap<string, readonly string[]>;
+  let edgeIdsByPool: ReadonlyMap<string, readonly string[]>;
   if (input.catalogPoolStatus && input.edgeIdToPoolAddress) {
     catalogPoolStatus = input.catalogPoolStatus;
     edgeIdToPoolAddress = input.edgeIdToPoolAddress;
+    const loadedMeta = loadCatalogMetadataForRun({
+      runInfo,
+      readyStageRootDir: input.readyStageRootDir,
+    });
+    edgeMetadataById = loadedMeta.edgeMetadataById;
+    edgeIdsByDirectionKey = loadedMeta.edgeIdsByDirectionKey;
+    edgeIdsByPool = loadedMeta.edgeIdsByPool;
   } else if (!input.catalogPoolStatus) {
     const loadedMeta = loadCatalogMetadataForRun({
       runInfo,
@@ -1198,15 +1744,19 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
     });
     catalogPoolStatus = loadedMeta.catalogPoolStatus;
     edgeIdToPoolAddress = input.edgeIdToPoolAddress ?? loadedMeta.edgeIdToPoolAddress;
+    edgeMetadataById = loadedMeta.edgeMetadataById;
+    edgeIdsByDirectionKey = loadedMeta.edgeIdsByDirectionKey;
+    edgeIdsByPool = loadedMeta.edgeIdsByPool;
   } else {
     catalogPoolStatus = input.catalogPoolStatus;
-    edgeIdToPoolAddress =
-      stateStreamShadowClues.length > 0 || activeSubmissionGroups.length > 0
-        ? loadCatalogMetadataForRun({
-            runInfo,
-            readyStageRootDir: input.readyStageRootDir,
-          }).edgeIdToPoolAddress
-        : new Map<string, string>();
+    const loadedMeta = loadCatalogMetadataForRun({
+      runInfo,
+      readyStageRootDir: input.readyStageRootDir,
+    });
+    edgeIdToPoolAddress = loadedMeta.edgeIdToPoolAddress;
+    edgeMetadataById = loadedMeta.edgeMetadataById;
+    edgeIdsByDirectionKey = loadedMeta.edgeIdsByDirectionKey;
+    edgeIdsByPool = loadedMeta.edgeIdsByPool;
   }
   const knownCatalogAddresses = new Set<string>(catalogPoolStatus.keys());
   const resolvePoolAddressForEdgeId = (edgeId: string): string | null => {
@@ -1238,6 +1788,7 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
   const rpcCallCounts = scanRes.rpcCallCounts;
   const traceFailedBlocks = scanRes.traceFailedBlocks;
   const builderStatsByBlock = loadBuilderStatsByBlockForRun(runInfo, blockNumberSet);
+  const pipelineFacts = await loadStateStreamPipelineFactsForRun(runInfo, blockNumberSet);
 
   // Orderflow journal + unified pricedAddresses (`state-stream-frames.jsonl` ∪ `orderflow-journal` ∪ `FlightRecorder`)
   let journalDir: string | null = null;
@@ -1524,7 +2075,9 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
     readonly ourBidWei: string;
     readonly ourGrossWei: string;
     readonly ourGasUsed: string;
+    readonly edgeIds: readonly string[];
     readonly targetPoolAddresses: ReadonlySet<string>;
+    readonly targetDirectionalKeys: ReadonlySet<string>;
     /** Canonical builder families (e.g. `titan`, `bombora`, `buildernet`) this submission was actually sent to. */
     readonly builderFamilies: ReadonlySet<string>;
   }
@@ -1536,7 +2089,9 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
     bestBidWei: bigint;
     bestGrossWei: bigint;
     bestGasUsed: bigint;
+    readonly edgeIds: Set<string>;
     readonly poolAddresses: Set<string>;
+    readonly directionalKeys: Set<string>;
     readonly builderFamilies: Set<string>;
   }
   const ssSubsByKey = new Map<string, StateStreamSubAcc>();
@@ -1552,7 +2107,9 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
         bestBidWei: 0n,
         bestGrossWei: 0n,
         bestGasUsed: 0n,
+        edgeIds: new Set<string>(),
         poolAddresses: new Set<string>(),
+        directionalKeys: new Set<string>(),
         builderFamilies: new Set<string>(),
       };
       ssSubsByKey.set(key, acc);
@@ -1567,8 +2124,13 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
       acc.bestGasUsed = gas;
     }
     for (const edgeId of clue.edgeIds ?? []) {
+      acc.edgeIds.add(edgeId);
       const resolvedPool = resolvePoolAddressForEdgeId(edgeId);
       if (resolvedPool) acc.poolAddresses.add(resolvedPool);
+      const meta = edgeMetadataById.get(edgeId);
+      if (meta?.tokenIn && meta?.tokenOut) {
+        acc.directionalKeys.add(makeDirectionKey(meta.poolAddress, meta.tokenIn, meta.tokenOut));
+      }
     }
     const acceptedResults = (clue.builderResults ?? []).filter((r) => r.accepted);
     const builderSources =
@@ -1594,9 +2156,14 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
       observedSourceByVictimHash.get(grp.victimTxHash.toLowerCase()) ??
       "public-mempool";
     const poolSet = new Set<string>();
+    const dirKeySet = new Set<string>();
     for (const eid of grp.edgeIds) {
       const resolvedPool = resolvePoolAddressForEdgeId(eid);
       if (resolvedPool) poolSet.add(resolvedPool);
+      const meta = edgeMetadataById.get(eid);
+      if (meta?.tokenIn && meta?.tokenOut) {
+        dirKeySet.add(makeDirectionKey(meta.poolAddress, meta.tokenIn, meta.tokenOut));
+      }
     }
     allSubmissions.push({
       kind: "victim_backrun",
@@ -1609,7 +2176,9 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
       ourBidWei: grp.bestBidWei,
       ourGrossWei: grp.bestBidGrossWei,
       ourGasUsed: grp.bestBidGasUsed,
+      edgeIds: [...grp.edgeIds],
       targetPoolAddresses: poolSet,
+      targetDirectionalKeys: dirKeySet,
       builderFamilies: new Set<string>(),
     });
   }
@@ -1625,7 +2194,9 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
       ourBidWei: acc.bestBidWei.toString(),
       ourGrossWei: acc.bestGrossWei.toString(),
       ourGasUsed: acc.bestGasUsed.toString(),
+      edgeIds: [...acc.edgeIds],
       targetPoolAddresses: acc.poolAddresses,
+      targetDirectionalKeys: acc.directionalKeys,
       builderFamilies: acc.builderFamilies,
     });
   }
@@ -1840,6 +2411,13 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
     }
     const effectiveMatchPools =
       streamSpecificTargets.size > 0 ? streamSpecificTargets : sub.targetPoolAddresses;
+    const effectiveMatchDirKeys = new Set<string>();
+    for (const dk of sub.targetDirectionalKeys) {
+      const poolOfDir = dk.split("|")[0]!;
+      if (effectiveMatchPools.has(poolOfDir)) {
+        effectiveMatchDirKeys.add(dk);
+      }
+    }
     let bestTx: ScannedBlockTxEntry | null = null;
     let bestAtomic: boolean | null = null;
     if (blk) {
@@ -1852,7 +2430,17 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
         }
         if (builderMismatch) continue;
         if (effectiveMatchPools.size === 0) continue;
-        const overlaps = tx.nonTokenPools.some((p) => effectiveMatchPools.has(p));
+        // Tighten state-stream matching to exact `(poolAddress, tokenIn, tokenOut)` directional overlap
+        // whenever both our submitted edge metadata and the on-chain tx's directional swap legs are present,
+        // preventing multi-pair PropAMM routers (e.g. 0x4367985a) from cross-linking unrelated pairs.
+        let overlaps: boolean;
+        if (effectiveMatchDirKeys.size > 0 && tx.directionalLegs && tx.directionalLegs.length > 0) {
+          overlaps = tx.directionalLegs.some((leg) =>
+            effectiveMatchDirKeys.has(makeDirectionKey(leg.poolAddress, leg.tokenIn, leg.tokenOut)),
+          );
+        } else {
+          overlaps = tx.nonTokenPools.some((p) => effectiveMatchPools.has(p));
+        }
         if (!overlaps) continue;
         const atomic = isStrictAtomic(tx);
         if (
@@ -2291,6 +2879,213 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
       }
     }
 
+    const classifyPipelineStage = (): {
+      readonly verdict: PipelineStageVerdict;
+      readonly detail: string;
+    } => {
+      if (ours) return { verdict: "WE_WON", detail: "our_tx_included_onchain" };
+      if (strategyKind === "BLOCKSCAN" && !linkedSub && pipelineFacts.blockScanNotRunBlocks.has(blkNum)) {
+        return { verdict: "BLOCKSCAN_NOT_RUN", detail: "blockscan_enumeration_not_run" };
+      }
+      if (linkedSub) {
+        return {
+          verdict: "SUBMITTED_NOT_LANDED",
+          detail: atomic ? `submitted_lost_atomic(ourBid=${linkedSub.ourBidWei})` : "submitted_lost_non_atomic",
+        };
+      }
+      const hasQuarantinedPool = pools.some((p) => p.status === "quarantined");
+      const hasUncoveredPool = pools.some((p) => p.status === "uncovered");
+      const txLegs = tx.directionalLegs ?? [];
+      const propAmmLegs = txLegs.filter(
+        (l) =>
+          allPricedAddressesAcrossRun.has(l.poolAddress) ||
+          Boolean(pushedOnBlock?.has(l.poolAddress)),
+      );
+      const requiredLegs = propAmmLegs.length > 0 ? propAmmLegs : txLegs;
+
+      // 1. Check required direction catalog presence & quarantine status
+      const requiredDirEdgeGroups: Set<string>[] = [];
+      let missingDirDesc: string | null = null;
+      let quarantinedDirDesc: string | null = null;
+      for (const leg of requiredLegs) {
+        const dk = makeDirectionKey(leg.poolAddress, leg.tokenIn, leg.tokenOut);
+        const matchingIds = edgeIdsByDirectionKey.get(dk);
+        if (!matchingIds || matchingIds.length === 0) {
+          // Only flag missing direction when catalog metadata is actually loaded for this run.
+          if (edgeMetadataById.size > 0 && propAmmLegs.includes(leg)) {
+            missingDirDesc ??= `${leg.poolAddress.slice(0, 10)}(${leg.tokenIn.slice(0, 8)}->${leg.tokenOut.slice(0, 8)})`;
+          }
+          continue;
+        }
+        const activeIds = matchingIds.filter((eid) => !edgeMetadataById.get(eid)?.quarantined);
+        if (activeIds.length === 0) {
+          quarantinedDirDesc ??= `${leg.poolAddress.slice(0, 10)}(${leg.tokenIn.slice(0, 8)}->${leg.tokenOut.slice(0, 8)})`;
+          continue;
+        }
+        requiredDirEdgeGroups.push(new Set<string>(activeIds));
+      }
+      if (hasQuarantinedPool || quarantinedDirDesc !== null) {
+        return {
+          verdict: "MISSING_OR_QUARANTINED_DIRECTION",
+          detail: `quarantined=${quarantinedDirDesc ?? pools.filter((p) => p.status === "quarantined").map((p) => p.address).join(",")}`,
+        };
+      }
+      if (hasUncoveredPool || missingDirDesc !== null) {
+        return {
+          verdict: "MISSING_OR_QUARANTINED_DIRECTION",
+          detail: `missing=${missingDirDesc ?? pools.filter((p) => p.status === "uncovered").map((p) => p.address).join(",")}`,
+        };
+      }
+
+      // 2. Build full-tx directional edge groups for matching recorded candidates & executions.
+      const allTxEdgeGroups: Set<string>[] = [];
+      for (const leg of txLegs) {
+        const dk = makeDirectionKey(leg.poolAddress, leg.tokenIn, leg.tokenOut);
+        const ids = edgeIdsByDirectionKey.get(dk);
+        if (ids && ids.length > 0) {
+          allTxEdgeGroups.push(new Set<string>(ids));
+        }
+      }
+      const routeMatchesAllLegs = (routeEdgeIds: readonly string[]): boolean => {
+        if (allTxEdgeGroups.length < 2 || allTxEdgeGroups.length < txLegs.length) return false;
+        if (routeEdgeIds.length > txLegs.length + 1) return false;
+        return allTxEdgeGroups.every((grp) => routeEdgeIds.some((eid) => grp.has(eid)));
+      };
+
+      // 3. Deepest stage check: R3a execution -> Enum candidate full route -> Enum direction hit -> EnumTable -> R2
+      const blkExecs = pipelineFacts.blockExecutionsByBlock.get(blkNum);
+      if (blkExecs) {
+        let matchedExec: MutableRouteExecutionStats | null = null;
+        for (const rx of blkExecs.values()) {
+          if (routeMatchesAllLegs(rx.edgeIds)) {
+            matchedExec = rx;
+            break;
+          }
+        }
+        if (matchedExec) {
+          return {
+            verdict: "SIMULATED_NOT_PROFITABLE",
+            detail: `r3a_ok=${matchedExec.okCount},rev=${matchedExec.revertCount},posGross=${matchedExec.posGrossCount},posNet=${matchedExec.posEstNetCount}`,
+          };
+        }
+      }
+
+      const blkCands = pipelineFacts.blockCandidatesByBlock.get(blkNum);
+      if (blkCands) {
+        let matchedCand: MutableRouteCandidateStats | null = null;
+        for (const rc of blkCands.values()) {
+          if (routeMatchesAllLegs(rc.edgeIds)) {
+            matchedCand = rc;
+            break;
+          }
+        }
+        if (matchedCand) {
+          if (!matchedCand.everSelected) {
+            const reasons = [
+              ...(matchedCand.seatCapCount > 0 ? [`seat_cap=${matchedCand.seatCapCount}`] : []),
+              ...[...matchedCand.otherFilterReasons].sort(),
+            ].join(",");
+            return {
+              verdict: "SEAT_CAP_FILTERED",
+              detail: reasons || "filtered_before_r3a",
+            };
+          }
+          return {
+            verdict: "SIMULATED_NOT_PROFITABLE",
+            detail: "selected_for_r3a_no_completed_execution",
+          };
+        }
+      }
+
+      // Check per-required-PropAMM-direction funnel in this block
+      if (requiredDirEdgeGroups.length > 0 && pipelineFacts.available) {
+        let allDirsInEnumCands = true;
+        let allDirsValidR2 = true;
+        let droppedInEnumTableReason: string | null = null;
+        let r2FailureSummary: string | null = null;
+
+        for (const grp of requiredDirEdgeGroups) {
+          let grpR2Valid = 0;
+          let grpR2Failed = 0;
+          let grpR2Capped = 0;
+          const grpFailReasons = new Map<string, number>();
+          let grpEnumTableAdmitted = 0;
+          let grpEnumTableDisabled = 0;
+          let grpEnumTableNoSlot = 0;
+          let grpEnumTableUnvalued = 0;
+          let grpEnumTableOther = 0;
+          let grpEnumCandHits = 0;
+
+          for (const eid of grp) {
+            const st = pipelineFacts.blockEdgeStats.get(`${blkNum}|${eid}`);
+            if (!st) continue;
+            grpR2Valid += st.r2Probed + st.r2Cached;
+            grpR2Failed += st.r2Failed;
+            grpR2Capped += st.r2Capped;
+            for (const [r, cnt] of st.r2FailReasons.entries()) {
+              grpFailReasons.set(r, (grpFailReasons.get(r) ?? 0) + cnt);
+            }
+            grpEnumTableAdmitted += st.enumTableAdmitted;
+            grpEnumTableDisabled += st.enumTableDroppedDisabled;
+            grpEnumTableNoSlot += st.enumTableDroppedNoSlot;
+            grpEnumTableUnvalued += st.enumTableDroppedUnvalued;
+            grpEnumTableOther += st.enumTableDroppedOther;
+            grpEnumCandHits += st.enumCandHits;
+          }
+
+          if (grpEnumCandHits === 0) allDirsInEnumCands = false;
+          if (grpR2Valid === 0) {
+            allDirsValidR2 = false;
+            const topFail = [...grpFailReasons.entries()].sort((a, b) => b[1] - a[1])[0];
+            r2FailureSummary ??= `failed=${grpR2Failed}${topFail ? `(${topFail[0]})` : ""},capped=${grpR2Capped},pushed=${streamPushedForPool}`;
+          } else if (
+            grpEnumTableAdmitted === 0 &&
+            grpEnumTableDisabled + grpEnumTableNoSlot + grpEnumTableUnvalued + grpEnumTableOther > 0
+          ) {
+            const topDrop = [
+              ["dropped_disabled", grpEnumTableDisabled],
+              ["dropped_no_slot", grpEnumTableNoSlot],
+              ["dropped_unvalued", grpEnumTableUnvalued],
+              ["dropped_other", grpEnumTableOther],
+            ].sort((a, b) => Number(b[1]) - Number(a[1]))[0]!;
+            droppedInEnumTableReason ??= `${topDrop[0]}=${topDrop[1]}`;
+          }
+        }
+
+        if (!allDirsValidR2) {
+          return {
+            verdict: "R2_NO_VALID_QUOTE",
+            detail: r2FailureSummary ?? `r2_unquoted(pushed=${streamPushedForPool})`,
+          };
+        }
+        if (droppedInEnumTableReason !== null) {
+          return {
+            verdict: "ENUM_TABLE_DROPPED",
+            detail: droppedInEnumTableReason,
+          };
+        }
+        if (!allDirsInEnumCands) {
+          return {
+            verdict: "ENUM_CANDIDATE_DIRECTION_MISS",
+            detail: "r2_valid_direction_not_in_enum_candidates",
+          };
+        }
+        return {
+          verdict: "ENUM_ROUTE_INCOMPLETE",
+          detail: "required_direction_enumerated_full_route_unmatched",
+        };
+      }
+
+      if (strategyKind === "BLOCKSCAN") {
+        return { verdict: "BLOCKSCAN_NOT_RUN", detail: "blockscan_opportunity_unsubmitted" };
+      }
+      return {
+        verdict: "R2_NO_VALID_QUOTE",
+        detail: pipelineFacts.available ? "no_propamm_direction_quote_recorded" : "no_frame_lifecycle_facts",
+      };
+    };
+    const stageInfo = classifyPipelineStage();
+
     rawOpportunities.push(
       Object.freeze({
         blockNumber: blkNum,
@@ -2302,6 +3097,9 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
         entrySource,
         gapVerdict,
         ...(competitionVerdict ? { competitionVerdict } : {}),
+        pipelineStageVerdict: stageInfo.verdict,
+        pipelineStageDetail: stageInfo.detail,
+        ...(tx.directionalLegs && tx.directionalLegs.length > 0 ? { directionalLegs: tx.directionalLegs } : {}),
         ...(entryNotReceivedSubTag ? { entryNotReceivedSubTag } : {}),
         submitted: linkedSub !== null || ours,
         submissionChannel: linkedSub?.channel ?? (ours ? entrySource : null),
@@ -2519,6 +3317,253 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
     });
   }
 
+  // Slice 2b: Mutually-exclusive 8-stage deepest pipeline bottleneck summary
+  const stageAcc: Record<
+    PipelineStageVerdict,
+    { count: number; totalPay: bigint; sampleTxs: string[] }
+  > = {} as any;
+  for (const st of PIPELINE_STAGE_VERDICTS) {
+    stageAcc[st] = { count: 0, totalPay: 0n, sampleTxs: [] };
+  }
+  for (const opp of opportunities) {
+    const st: PipelineStageVerdict =
+      opp.pipelineStageVerdict ??
+      (opp.gapVerdict === "WE_WON"
+        ? "WE_WON"
+        : opp.submitted
+          ? "SUBMITTED_NOT_LANDED"
+          : opp.gapVerdict === "LOSS_QUARANTINED_POOL" || opp.gapVerdict === "LOSS_UNCOVERED_POOL"
+            ? "MISSING_OR_QUARANTINED_DIRECTION"
+            : opp.strategyKind === "BLOCKSCAN"
+              ? "BLOCKSCAN_NOT_RUN"
+              : "R2_NO_VALID_QUOTE");
+    const acc = stageAcc[st];
+    acc.count++;
+    acc.totalPay += BigInt(opp.totalBuilderPaymentWei);
+    if (acc.sampleTxs.length < 6 && opp.txIndex !== null) {
+      acc.sampleTxs.push(`${opp.blockNumber}#${opp.txIndex}`);
+    }
+  }
+  const byPipelineStage = {} as Record<PipelineStageVerdict, PipelineStageSliceSummary>;
+  for (const st of PIPELINE_STAGE_VERDICTS) {
+    const a = stageAcc[st];
+    byPipelineStage[st] = Object.freeze({
+      stage: st,
+      count: a.count,
+      totalPaymentWei: a.totalPay.toString(),
+      totalPaymentUeth: weiToUeth(a.totalPay),
+      sampleTxs: Object.freeze(a.sampleTxs),
+    });
+  }
+
+  // Slice 3: Per-PropAMM `(poolAddress, selector, tokenIn -> tokenOut)` end-to-end funnel state table
+  interface MutablePropAmmDirRow {
+    readonly poolAddress: string;
+    selector: string | null;
+    readonly tokenIn: string;
+    readonly tokenOut: string;
+    readonly edgeIds: Set<string>;
+    onChainAtomicCount: number;
+    onChainPaymentWei: bigint;
+    submittedCount: number;
+    landedCount: number;
+    readonly sampleTxs: string[];
+  }
+  const propAmmDirMap = new Map<string, MutablePropAmmDirRow>();
+  const getOrCreatePropAmmDirRow = (
+    poolAddress: string,
+    tokenIn: string,
+    tokenOut: string,
+    selector?: string | null,
+  ): MutablePropAmmDirRow => {
+    const normIn = normalizeDirectionToken(tokenIn);
+    const normOut = normalizeDirectionToken(tokenOut);
+    const key = `${poolAddress.toLowerCase()}|${normIn}|${normOut}`;
+    let row = propAmmDirMap.get(key);
+    if (!row) {
+      row = {
+        poolAddress: poolAddress.toLowerCase(),
+        selector: selector ?? null,
+        tokenIn: normIn,
+        tokenOut: normOut,
+        edgeIds: new Set<string>(edgeIdsByDirectionKey.get(key) ?? []),
+        onChainAtomicCount: 0,
+        onChainPaymentWei: 0n,
+        submittedCount: 0,
+        landedCount: 0,
+        sampleTxs: [],
+      };
+      propAmmDirMap.set(key, row);
+    } else if (!row.selector && selector) {
+      row.selector = selector;
+    }
+    return row;
+  };
+
+  const hasStreamOrR2Activity = (edgeId: string): boolean => {
+    const st = pipelineFacts.globalEdgeStats.get(edgeId);
+    if (!st) return false;
+    return (
+      st.r2Probed +
+        st.r2Cached +
+        st.r2Failed +
+        st.r2Capped +
+        st.enumTableAdmitted +
+        st.enumTableDroppedDisabled +
+        st.enumTableDroppedNoSlot +
+        st.enumTableDroppedUnvalued +
+        st.enumTableDroppedOther >
+      0
+    );
+  };
+  // Seed strictly with PropAMM / state-stream priced edges (not passive base-graph counterparty edges).
+  for (const edgeId of pipelineFacts.globalEdgeStats.keys()) {
+    const meta = edgeMetadataById.get(edgeId);
+    if (!meta || !meta.tokenIn || !meta.tokenOut) continue;
+    if (!allPricedAddressesAcrossRun.has(meta.poolAddress) && !hasStreamOrR2Activity(edgeId)) continue;
+    const row = getOrCreatePropAmmDirRow(meta.poolAddress, meta.tokenIn, meta.tokenOut, meta.selector);
+    row.edgeIds.add(edgeId);
+  }
+  // Enrich with on-chain PropAMM / stream-priced atomic opportunities
+  for (const opp of opportunities) {
+    if (!opp.directionalLegs || opp.directionalLegs.length === 0) continue;
+    const payWei = BigInt(opp.totalBuilderPaymentWei);
+    const seenInOpp = new Set<string>();
+    for (const leg of opp.directionalLegs) {
+      const isStreamPool =
+        allPricedAddressesAcrossRun.has(leg.poolAddress) ||
+        (edgeIdsByPool.get(leg.poolAddress)?.some((eid) => hasStreamOrR2Activity(eid)) ?? false);
+      if (!isStreamPool) continue;
+      const key = makeDirectionKey(leg.poolAddress, leg.tokenIn, leg.tokenOut);
+      if (seenInOpp.has(key)) continue;
+      seenInOpp.add(key);
+      const row = getOrCreatePropAmmDirRow(leg.poolAddress, leg.tokenIn, leg.tokenOut, leg.selector);
+      if (opp.isStrictClosedLoopAtomic === true) {
+        row.onChainAtomicCount++;
+        row.onChainPaymentWei += payWei;
+        if (opp.txIndex !== null && row.sampleTxs.length < 5) {
+          row.sampleTxs.push(`${opp.blockNumber}#${opp.txIndex}`);
+        }
+      }
+      if (opp.submitted) row.submittedCount++;
+      if (opp.gapVerdict === "WE_WON") row.landedCount++;
+    }
+  }
+  // Also credit state-stream submissions that didn't link to an on-chain rival
+  for (const sub of allSubmissions) {
+    if (sub.kind !== "state_stream") continue;
+    const seenSubDir = new Set<string>();
+    for (const eid of sub.edgeIds) {
+      const meta = edgeMetadataById.get(eid);
+      if (!meta || !meta.tokenIn || !meta.tokenOut) continue;
+      if (!allPricedAddressesAcrossRun.has(meta.poolAddress) && !hasStreamOrR2Activity(eid)) continue;
+      const key = makeDirectionKey(meta.poolAddress, meta.tokenIn, meta.tokenOut);
+      if (seenSubDir.has(key)) continue;
+      seenSubDir.add(key);
+      const row = getOrCreatePropAmmDirRow(meta.poolAddress, meta.tokenIn, meta.tokenOut, meta.selector);
+      if (row.submittedCount === 0) row.submittedCount++;
+    }
+  }
+
+  const byPropAmmDirection: PropAmmDirectionFunnelRow[] = [];
+  for (const row of propAmmDirMap.values()) {
+    const blocksPushed = new Set<number>();
+    let r2Probed = 0;
+    let r2Cached = 0;
+    let r2Failed = 0;
+    let r2Capped = 0;
+    const failReasons = new Map<string, number>();
+    let enumTableAdmitted = 0;
+    let enumTableDroppedDisabled = 0;
+    let enumTableDroppedNoSlot = 0;
+    let enumTableDroppedUnvalued = 0;
+    let enumCandidateHits = 0;
+    let r3aSelected = 0;
+    let r3aSeatCap = 0;
+    let r3aExecuted = 0;
+    let r3aPosGross = 0;
+    let activeEdges = 0;
+    let quarantinedEdges = 0;
+    let resolvedSelector = row.selector;
+
+    for (const eid of row.edgeIds) {
+      const meta = edgeMetadataById.get(eid);
+      if (meta) {
+        if (!resolvedSelector && meta.selector) resolvedSelector = meta.selector;
+        if (meta.quarantined) quarantinedEdges++;
+        else activeEdges++;
+      }
+      const st = pipelineFacts.globalEdgeStats.get(eid);
+      if (!st) continue;
+      for (const b of st.blocksPushed) blocksPushed.add(b);
+      r2Probed += st.r2Probed;
+      r2Cached += st.r2Cached;
+      r2Failed += st.r2Failed;
+      r2Capped += st.r2Capped;
+      for (const [r, cnt] of st.r2FailReasons.entries()) {
+        failReasons.set(r, (failReasons.get(r) ?? 0) + cnt);
+      }
+      enumTableAdmitted += st.enumTableAdmitted;
+      enumTableDroppedDisabled += st.enumTableDroppedDisabled;
+      enumTableDroppedNoSlot += st.enumTableDroppedNoSlot;
+      enumTableDroppedUnvalued += st.enumTableDroppedUnvalued;
+      enumCandidateHits += st.enumCandHits;
+      r3aSelected += st.enumCandSelected;
+      r3aSeatCap += st.enumCandSeatCap;
+      r3aExecuted += st.r3aExecuted;
+      r3aPosGross += st.r3aPosGross;
+    }
+    // Also count blocks pushed from `unifiedPricedByBlock` for this poolAddress
+    for (const [blkNum, set] of unifiedPricedByBlock.entries()) {
+      if (set.has(row.poolAddress)) blocksPushed.add(blkNum);
+    }
+    const poolStatus = catalogPoolStatus.get(row.poolAddress);
+    const catalogStatus: PropAmmDirectionFunnelRow["catalogStatus"] =
+      activeEdges > 0
+        ? "active"
+        : quarantinedEdges > 0 || poolStatus?.quarantined === true
+          ? "quarantined"
+          : "uncovered";
+    const topFail = [...failReasons.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+
+    byPropAmmDirection.push(
+      Object.freeze({
+        poolAddress: row.poolAddress,
+        selector: resolvedSelector,
+        tokenIn: row.tokenIn,
+        tokenOut: row.tokenOut,
+        catalogStatus,
+        edgeCount: row.edgeIds.size,
+        onChainAtomicCount: row.onChainAtomicCount,
+        onChainPaymentUeth: weiToUeth(row.onChainPaymentWei),
+        blocksPushed: blocksPushed.size,
+        r2Probed,
+        r2Cached,
+        r2Failed,
+        r2TopFailReason: topFail,
+        r2Capped,
+        enumTableAdmitted,
+        enumTableDroppedDisabled,
+        enumTableDroppedNoSlot,
+        enumTableDroppedUnvalued,
+        enumCandidateHits,
+        r3aSelected,
+        r3aSeatCap,
+        r3aExecuted,
+        r3aPosGross,
+        submittedCount: row.submittedCount,
+        landedCount: row.landedCount,
+        sampleTxs: Object.freeze(row.sampleTxs),
+      }),
+    );
+  }
+  byPropAmmDirection.sort(
+    (a, b) =>
+      b.onChainPaymentUeth - a.onChainPaymentUeth ||
+      b.onChainAtomicCount - a.onChainAtomicCount ||
+      b.r2Failed + b.r2Capped + b.r2Probed - (a.r2Failed + a.r2Capped + a.r2Probed),
+  );
+
   const overallAtomicRate = computeAtomicWinRate({
     submitted: submittedTotal,
     WE_WON: submittedWeWon,
@@ -2569,6 +3614,8 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
     byBackrunSource: Object.freeze(byBackrunSource),
     byEntrySource: Object.freeze(byEntrySource),
     byGapVerdict: Object.freeze(byGapVerdict),
+    byPipelineStage: Object.freeze(byPipelineStage),
+    byPropAmmDirection: Object.freeze(byPropAmmDirection),
     orderflowFunnel,
     topMissed: Object.freeze(topMissed),
     selectedTargetTxs: Object.freeze(selectedTargetTxs),
@@ -2784,6 +3831,33 @@ export function formatLiveRunGapReport(
       `  ${v.padEnd(28)} count=${String(row.count).padStart(4)} pay=${row.totalPaymentUeth.toFixed(2).padStart(10)} uETH${subTagStr}` +
         (row.sampleBlocks.length > 0 ? ` blocks=[${row.sampleBlocks.slice(0, 5).join(",")}]` : ""),
     );
+  }
+
+  // Slice 2b: By pipelineStageVerdict (8-Stage Funnel)
+  lines.push("[Slice 2b] By pipelineStageVerdict (8-Stage Funnel)");
+  for (const st of PIPELINE_STAGE_VERDICTS) {
+    const row = report.byPipelineStage[st];
+    if (!row) continue;
+    lines.push(
+      `  ${st.padEnd(32)} count=${String(row.count).padStart(4)} pay=${row.totalPaymentUeth.toFixed(2).padStart(10)} uETH` +
+        (row.sampleTxs.length > 0 ? ` samples=[${row.sampleTxs.slice(0, 4).join(",")}]` : ""),
+    );
+  }
+
+  // Slice 3: By PropAMM Direction (Top 25)
+  if (report.byPropAmmDirection.length > 0) {
+    lines.push(`[Slice 3] By PropAMM Direction (Top ${Math.min(25, report.byPropAmmDirection.length)} / ${report.byPropAmmDirection.length})`);
+    for (const d of report.byPropAmmDirection.slice(0, 25)) {
+      const failNote = d.r2TopFailReason ? `(${d.r2TopFailReason})` : "";
+      lines.push(
+        `  ${d.poolAddress.slice(0, 10)} ${d.selector ?? "????????"} ${d.tokenIn.slice(0, 8)}->${d.tokenOut.slice(0, 8)} [${d.catalogStatus.slice(0, 6).padEnd(6)}]` +
+          ` arb=${String(d.onChainAtomicCount).padStart(3)}(${d.onChainPaymentUeth.toFixed(1).padStart(8)}u)` +
+          ` blk=${String(d.blocksPushed).padStart(3)}` +
+          ` r2(ok=${d.r2Probed + d.r2Cached},fail=${d.r2Failed}${failNote},cap=${d.r2Capped})` +
+          ` enumTbl(ok=${d.enumTableAdmitted},dis=${d.enumTableDroppedDisabled},ns=${d.enumTableDroppedNoSlot},unv=${d.enumTableDroppedUnvalued})` +
+          ` cand=${d.enumCandidateHits} r3a(sel=${d.r3aSelected},sc=${d.r3aSeatCap},ex=${d.r3aExecuted},g+=${d.r3aPosGross}) sub=${d.submittedCount}/win=${d.landedCount}`,
+      );
+    }
   }
 
   // Compact Orderflow Funnel

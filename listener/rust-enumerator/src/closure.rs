@@ -1881,6 +1881,39 @@ impl<'a, F> ClosureCycleCollector<'a, F>
 where
     F: FnMut(&[usize], &BigUint, &BigUint) -> Result<()>,
 {
+    #[inline]
+    fn min_kept_floor_for_hops(&self, hops: usize) -> f64 {
+        if let Some(cap) = self.max_results_cap {
+            let bucket_idx = hop_bucket_index(hops);
+            let bucket_cap = cap.max(4);
+            if self.best_by_pool_set[bucket_idx].len() >= bucket_cap {
+                return self.min_kept_ratio[bucket_idx] * 0.9999;
+            }
+        }
+        0.0
+    }
+
+    #[inline]
+    fn min_kept_floor_in_range(&self, min_hops: usize, max_hops: usize) -> f64 {
+        if self.max_results_cap.is_none() || min_hops > max_hops {
+            return 0.0;
+        }
+        let mut floor = self.min_kept_floor_for_hops(min_hops);
+        if floor <= 0.0 {
+            return 0.0;
+        }
+        for h in (min_hops + 1)..=max_hops {
+            let f = self.min_kept_floor_for_hops(h);
+            if f < floor {
+                floor = f;
+                if floor <= 0.0 {
+                    return 0.0;
+                }
+            }
+        }
+        floor
+    }
+
     fn passes_prefix_pruning(&self, raw_edges: &[u32]) -> bool {
         if !self.prefix_pruning_enabled {
             return true;
@@ -2412,20 +2445,36 @@ where
     };
 
     let mut expanded: u64 = 0;
+    let mut next_deadline_check: u64 = 512;
     let mut deadline_hit = false;
 
     // -------------------------------------------------------------------------
     // Mode A: 1 Overlay Edge + 1/2/3-hop Frozen Base Path (2..=4 hops)
     // -------------------------------------------------------------------------
-    for e in &active_overlays {
+    'mode_a: for e in &active_overlays {
         if (e.role & effective_required_mask) != effective_required_mask {
             continue;
         }
         let Some(bucket) = table.bucket(e.to, e.from) else {
             continue;
         };
+        let a_break = float_break_threshold
+            .max(collector.min_kept_floor_in_range(2, max_hops) * FLOAT_EARLY_BREAK_MARGIN);
+        if !e.quote_exact_only && !bucket.is_empty() && !bucket[0].exact_only {
+            let upper = e.quote_float * bucket[0].ratio_f64;
+            if upper.is_finite() && upper > 0.0 && upper < a_break {
+                continue;
+            }
+        }
         for p in bucket {
             expanded += 1;
+            if expanded >= next_deadline_check {
+                next_deadline_check = expanded + 512;
+                if deadline_expired(overlay.deadline_at_ms) {
+                    deadline_hit = true;
+                    break 'mode_a;
+                }
+            }
             let total_hops = 1 + (p.len as usize);
             if total_hops > max_hops {
                 continue;
@@ -2459,11 +2508,13 @@ where
             if !e.quote_exact_only && !p.exact_only {
                 let prod = e.quote_float * p.ratio_f64;
                 if prod.is_finite() && prod > 0.0 {
-                    if prod < float_break_threshold {
+                    if prod < a_break {
                         // Bucket is strictly sorted descending by exact BigUint ratio.
                         break;
                     }
-                    if prod < float_threshold {
+                    let a_floor = float_threshold
+                        .max(collector.min_kept_floor_for_hops(total_hops) * FLOAT_SPREAD_SLACK);
+                    if prod < a_floor {
                         continue;
                     }
                 }
@@ -2483,483 +2534,81 @@ where
     // Mode B: 2 Disjoint Overlay Edges + 0/1/2-hop Frozen Base Path (2..=4 hops)
     // -------------------------------------------------------------------------
     let ov_len = active_overlays.len();
-    'mode_b: for i in 0..ov_len {
-        let e1 = &active_overlays[i];
-        for j in (i + 1)..ov_len {
-            if (expanded & 1023) == 0 && deadline_expired(overlay.deadline_at_ms) {
-                deadline_hit = true;
-                break 'mode_b;
-            }
-            let e2 = &active_overlays[j];
-            let pair_role = e1.role | e2.role;
-            if (pair_role & effective_required_mask) != effective_required_mask {
-                continue;
-            }
-            if !allow_repeated_pools && pools_conflict(&e1.pools, &e2.pools) {
-                continue;
-            }
-
-            let pair_f = e1.quote_float * e2.quote_float;
-            let pair_exact_only = e1.quote_exact_only
-                || e2.quote_exact_only
-                || !pair_f.is_finite()
-                || pair_f <= 0.0;
-            let mut pair_exact: Option<(BigUint, BigUint)> = None;
-
-            if e1.to == e2.from && e2.to == e1.from {
-                // B1: Direct 2-hop pure overlay cycle `[e1, e2]`.
-                expanded += 1;
-                if overlay.funding_empty
-                    || funding_set.contains(&e1.from)
-                    || funding_set.contains(&e1.to)
+    if !deadline_hit {
+        let mut pair_checks: u64 = 0;
+        'mode_b: for i in 0..ov_len {
+            let e1 = &active_overlays[i];
+            for j in (i + 1)..ov_len {
+                pair_checks += 1;
+                if (expanded >= next_deadline_check || (pair_checks & 511) == 0)
+                    && deadline_expired(overlay.deadline_at_ms)
                 {
-                    let skip_float = !pair_exact_only && pair_f < float_threshold;
-                    if !skip_float {
-                        let (pn, pd) = pair_exact
-                            .get_or_insert_with(|| (&e1.num * &e2.num, &e1.den * &e2.den));
-                        collector.admit_cycle(&[e1.idx, e2.idx], pair_role, pn, pd)?;
-                    }
+                    deadline_hit = true;
+                    break 'mode_b;
                 }
-            } else if e1.to == e2.from && e2.to != e1.from {
-                // B2a: Chained `e1 -> e2 -> P` (`P: e2.to -> e1.from`, 1 or 2 base hops).
-                if max_hops >= 3 {
-                    if let Some(bucket) = table.bucket(e2.to, e1.from) {
-                        let shared_mid = e1.to;
-                        let mid_funded = !overlay.funding_empty && funding_set.contains(&shared_mid);
-                        for p in bucket {
-                            expanded += 1;
-                            let total_hops = 2 + (p.len as usize);
-                            if total_hops > max_hops {
-                                continue;
-                            }
-                            if !allow_repeated_tokens
-                                && !allow_protocol_repeats
-                                && p.has_internal_token_repeat
-                            {
-                                continue;
-                            }
-                            if p.uses_any_edge(&stale_or_disabled_base_edges) {
-                                continue;
-                            }
-                            if !allow_repeated_pools
-                                && (pools_conflict(&e1.pools, &p.pools)
-                                    || pools_conflict(&e2.pools, &p.pools))
-                            {
-                                continue;
-                            }
-                            if !allow_repeated_tokens && !allow_protocol_repeats {
-                                let mut token_hit = false;
-                                for k in 0..(p.inter_len as usize) {
-                                    let tok = p.intermediate_tokens[k];
-                                    if tok == e1.from || tok == shared_mid || tok == e2.to {
-                                        token_hit = true;
-                                        break;
-                                    }
-                                }
-                                if token_hit {
-                                    continue;
-                                }
-                            }
-                            if !overlay.funding_empty
-                                && !mid_funded
-                                && !p.touches_any_token(&funding_set)
-                            {
-                                continue;
-                            }
-                            if !pair_exact_only && !p.exact_only {
-                                let prod = pair_f * p.ratio_f64;
-                                if prod.is_finite() && prod > 0.0 {
-                                    if prod < float_break_threshold {
-                                        break;
-                                    }
-                                    if prod < float_threshold {
-                                        continue;
-                                    }
-                                }
-                            }
-                            let (pn, pd) = pair_exact
-                                .get_or_insert_with(|| (&e1.num * &e2.num, &e1.den * &e2.den));
-                            let num = &*pn * &p.num;
-                            let den = &*pd * &p.den;
-                            let mut cycle = [0u32; 6];
-                            cycle[0] = e1.idx;
-                            cycle[1] = e2.idx;
-                            for k in 0..(p.len as usize) {
-                                cycle[2 + k] = p.edge_indices[k];
-                            }
-                            collector.admit_cycle(&cycle[..total_hops], pair_role, &num, &den)?;
-                        }
-                    }
+                if expanded >= next_deadline_check {
+                    next_deadline_check = expanded + 512;
                 }
-            } else if e2.to == e1.from && e1.to != e2.from {
-                // B2b: Chained `e2 -> e1 -> P` (`P: e1.to -> e2.from`, 1 or 2 base hops).
-                if max_hops >= 3 {
-                    if let Some(bucket) = table.bucket(e1.to, e2.from) {
-                        let shared_mid = e2.to;
-                        let mid_funded = !overlay.funding_empty && funding_set.contains(&shared_mid);
-                        for p in bucket {
-                            expanded += 1;
-                            let total_hops = 2 + (p.len as usize);
-                            if total_hops > max_hops {
-                                continue;
-                            }
-                            if !allow_repeated_tokens
-                                && !allow_protocol_repeats
-                                && p.has_internal_token_repeat
-                            {
-                                continue;
-                            }
-                            if p.uses_any_edge(&stale_or_disabled_base_edges) {
-                                continue;
-                            }
-                            if !allow_repeated_pools
-                                && (pools_conflict(&e1.pools, &p.pools)
-                                    || pools_conflict(&e2.pools, &p.pools))
-                            {
-                                continue;
-                            }
-                            if !allow_repeated_tokens && !allow_protocol_repeats {
-                                let mut token_hit = false;
-                                for k in 0..(p.inter_len as usize) {
-                                    let tok = p.intermediate_tokens[k];
-                                    if tok == e2.from || tok == shared_mid || tok == e1.to {
-                                        token_hit = true;
-                                        break;
-                                    }
-                                }
-                                if token_hit {
-                                    continue;
-                                }
-                            }
-                            if !overlay.funding_empty
-                                && !mid_funded
-                                && !p.touches_any_token(&funding_set)
-                            {
-                                continue;
-                            }
-                            if !pair_exact_only && !p.exact_only {
-                                let prod = pair_f * p.ratio_f64;
-                                if prod.is_finite() && prod > 0.0 {
-                                    if prod < float_break_threshold {
-                                        break;
-                                    }
-                                    if prod < float_threshold {
-                                        continue;
-                                    }
-                                }
-                            }
-                            let (pn, pd) = pair_exact
-                                .get_or_insert_with(|| (&e1.num * &e2.num, &e1.den * &e2.den));
-                            let num = &*pn * &p.num;
-                            let den = &*pd * &p.den;
-                            let mut cycle = [0u32; 6];
-                            cycle[0] = e2.idx;
-                            cycle[1] = e1.idx;
-                            for k in 0..(p.len as usize) {
-                                cycle[2 + k] = p.edge_indices[k];
-                            }
-                            collector.admit_cycle(&cycle[..total_hops], pair_role, &num, &den)?;
-                        }
-                    }
-                }
-            } else if max_hops >= 4 {
-                // B3: Bridged `e1(u1->v1) -> p1(v1->u2) -> e2(u2->v2) -> p2(v2->u1)` (`2 + p1.len + p2.len <= max_hops`).
-                if !allow_repeated_tokens
-                    && !allow_protocol_repeats
-                    && (e1.from == e2.from || e1.to == e2.to)
-                {
+                let e2 = &active_overlays[j];
+                let pair_role = e1.role | e2.role;
+                if (pair_role & effective_required_mask) != effective_required_mask {
                     continue;
                 }
-                let (Some(b1), Some(b2)) = (table.bucket(e1.to, e2.from), table.bucket(e2.to, e1.from))
-                else {
-                    continue;
-                };
-                let max_bridge_len = max_hops - 3;
-                let endpoints_funded = overlay.funding_empty
-                    || funding_set.contains(&e1.from)
-                    || funding_set.contains(&e1.to)
-                    || funding_set.contains(&e2.from)
-                    || funding_set.contains(&e2.to);
-
-                let valid_bridge = |p: &FrozenBasePath| -> bool {
-                    if (p.len as usize) > max_bridge_len
-                        || p.uses_any_edge(&stale_or_disabled_base_edges)
-                    {
-                        return false;
-                    }
-                    if !allow_repeated_tokens
-                        && !allow_protocol_repeats
-                        && p.has_internal_token_repeat
-                    {
-                        return false;
-                    }
-                    if !allow_repeated_pools
-                        && (pools_conflict(&e1.pools, &p.pools)
-                            || pools_conflict(&e2.pools, &p.pools))
-                    {
-                        return false;
-                    }
-                    if !allow_repeated_tokens && !allow_protocol_repeats {
-                        for k in 0..(p.inter_len as usize) {
-                            let tok = p.intermediate_tokens[k];
-                            if tok == e1.from || tok == e1.to || tok == e2.from || tok == e2.to {
-                                return false;
-                            }
-                        }
-                    }
-                    true
-                };
-
-                let mut top_p1: [Option<&FrozenBasePath>; BRIDGED_PATH_TOP_K] =
-                    [None; BRIDGED_PATH_TOP_K];
-                let mut top_p1_len = 0usize;
-                for p in b1 {
-                    if !valid_bridge(p) {
-                        continue;
-                    }
-                    top_p1[top_p1_len] = Some(p);
-                    top_p1_len += 1;
-                    if top_p1_len >= BRIDGED_PATH_TOP_K {
-                        break;
-                    }
-                }
-                if top_p1_len == 0 {
-                    continue;
-                }
-
-                let mut top_p2: [Option<&FrozenBasePath>; BRIDGED_PATH_TOP_K] =
-                    [None; BRIDGED_PATH_TOP_K];
-                let mut top_p2_len = 0usize;
-                for p in b2 {
-                    if !valid_bridge(p) {
-                        continue;
-                    }
-                    top_p2[top_p2_len] = Some(p);
-                    top_p2_len += 1;
-                    if top_p2_len >= BRIDGED_PATH_TOP_K {
-                        break;
-                    }
-                }
-                if top_p2_len == 0 {
-                    continue;
-                }
-
-                for a_idx in 0..top_p1_len {
-                    let p1 = top_p1[a_idx].unwrap();
-                    let l1 = p1.len as usize;
-                    for b_idx in 0..top_p2_len {
-                        let p2 = top_p2[b_idx].unwrap();
-                        let l2 = p2.len as usize;
-                        let total_hops = 2 + l1 + l2;
-                        if total_hops > max_hops {
-                            continue;
-                        }
-                        expanded += 1;
-                        if !endpoints_funded
-                            && !p1.touches_any_token(&funding_set)
-                            && !p2.touches_any_token(&funding_set)
-                        {
-                            continue;
-                        }
-                        if !allow_repeated_pools && pools_conflict(&p1.pools, &p2.pools) {
-                            continue;
-                        }
-                        if !allow_repeated_tokens && !allow_protocol_repeats {
-                            let mut inter_hit = false;
-                            'inter_cmp: for k1 in 0..(p1.inter_len as usize) {
-                                let t1 = p1.intermediate_tokens[k1];
-                                for k2 in 0..(p2.inter_len as usize) {
-                                    if t1 == p2.intermediate_tokens[k2] {
-                                        inter_hit = true;
-                                        break 'inter_cmp;
-                                    }
-                                }
-                            }
-                            if inter_hit {
-                                continue;
-                            }
-                        }
-                        if !pair_exact_only && !p1.exact_only && !p2.exact_only {
-                            let prod = pair_f * p1.ratio_f64 * p2.ratio_f64;
-                            if prod.is_finite() && prod > 0.0 && prod < float_threshold {
-                                continue;
-                            }
-                        }
-                        let (pn, pd) = pair_exact
-                            .get_or_insert_with(|| (&e1.num * &e2.num, &e1.den * &e2.den));
-                        let num = &*pn * &p1.num * &p2.num;
-                        let den = &*pd * &p1.den * &p2.den;
-                        let mut cycle = [0u32; 6];
-                        cycle[0] = e1.idx;
-                        for k in 0..l1 {
-                            cycle[1 + k] = p1.edge_indices[k];
-                        }
-                        cycle[1 + l1] = e2.idx;
-                        for k in 0..l2 {
-                            cycle[2 + l1 + k] = p2.edge_indices[k];
-                        }
-                        collector.admit_cycle(&cycle[..total_hops], pair_role, &num, &den)?;
-                    }
-                }
-            }
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Mode C: Pure Overlay 3-hop & 4-hop Cycles (+ 3-Overlay + 1-Base 4-hop)
-    // -------------------------------------------------------------------------
-    if !deadline_hit && max_hops >= 3 && active_overlays.len() >= 3 {
-        let mut ov_out: FxHashMap<u32, Vec<usize>> =
-            FxHashMap::with_capacity_and_hasher(active_overlays.len() * 2, Default::default());
-        for (pos, e) in active_overlays.iter().enumerate() {
-            ov_out.entry(e.from).or_default().push(pos);
-        }
-
-        'mode_c: for i1 in 0..ov_len {
-            let e1 = &active_overlays[i1];
-            let Some(step2_list) = ov_out.get(&e1.to) else {
-                continue;
-            };
-            for &i2 in step2_list {
-                if i2 == i1 {
-                    continue;
-                }
-                let e2 = &active_overlays[i2];
                 if !allow_repeated_pools && pools_conflict(&e1.pools, &e2.pools) {
                     continue;
                 }
-                // 2-hop cycles (`e2.to == e1.from`) are already handled in Mode B1; skip non-simple
-                // backtracks unless token repeats are allowed.
-                if e2.to == e1.from && !allow_repeated_tokens && !allow_protocol_repeats {
-                    continue;
-                }
-                let Some(step3_list) = ov_out.get(&e2.to) else {
-                    continue;
-                };
-                let f12 = e1.quote_float * e2.quote_float;
-                let exact12 =
-                    e1.quote_exact_only || e2.quote_exact_only || !f12.is_finite() || f12 <= 0.0;
-                let role12 = e1.role | e2.role;
 
-                for &i3 in step3_list {
-                    if (expanded & 1023) == 0 && deadline_expired(overlay.deadline_at_ms) {
-                        deadline_hit = true;
-                        break 'mode_c;
-                    }
-                    if i3 == i1 || i3 == i2 {
-                        continue;
-                    }
-                    let e3 = &active_overlays[i3];
-                    if !allow_repeated_pools
-                        && (pools_conflict(&e1.pools, &e3.pools)
-                            || pools_conflict(&e2.pools, &e3.pools))
-                    {
-                        continue;
-                    }
-                    let role123 = role12 | e3.role;
-                    let f123 = f12 * e3.quote_float;
-                    let exact123 =
-                        exact12 || e3.quote_exact_only || !f123.is_finite() || f123 <= 0.0;
+                let pair_f = e1.quote_float * e2.quote_float;
+                let pair_exact_only = e1.quote_exact_only
+                    || e2.quote_exact_only
+                    || !pair_f.is_finite()
+                    || pair_f <= 0.0;
+                let mut pair_exact: Option<(BigUint, BigUint)> = None;
 
-                    if e3.to == e1.from {
-                        // C1: 3-hop pure overlay cycle `[e1, e2, e3]`.
-                        // Symmetry breaking: emit each pure 3-cycle once with `i1` minimal.
-                        if i1 < i2 && i1 < i3 {
-                            expanded += 1;
-                            if (role123 & effective_required_mask) == effective_required_mask
-                                && (overlay.funding_empty
-                                    || funding_set.contains(&e1.from)
-                                    || funding_set.contains(&e1.to)
-                                    || funding_set.contains(&e2.to))
-                            {
-                                let skip_float = !exact123 && f123 < float_threshold;
-                                if !skip_float {
-                                    let num = &e1.num * &e2.num * &e3.num;
-                                    let den = &e1.den * &e2.den * &e3.den;
-                                    collector.admit_cycle(
-                                        &[e1.idx, e2.idx, e3.idx],
-                                        role123,
-                                        &num,
-                                        &den,
-                                    )?;
-                                }
-                            }
-                        }
-                        continue;
-                    }
-
-                    if max_hops < 4 {
-                        continue;
-                    }
-                    if !allow_repeated_tokens
-                        && !allow_protocol_repeats
-                        && (e3.to == e1.to || e3.to == e2.to)
-                    {
-                        continue;
-                    }
-
-                    let mut exact_123_big: Option<(BigUint, BigUint)> = None;
-                    let chain_funded = overlay.funding_empty
+                if e1.to == e2.from && e2.to == e1.from {
+                    // B1: Direct 2-hop pure overlay cycle `[e1, e2]`.
+                    expanded += 1;
+                    if overlay.funding_empty
                         || funding_set.contains(&e1.from)
                         || funding_set.contains(&e1.to)
-                        || funding_set.contains(&e2.to)
-                        || funding_set.contains(&e3.to);
-
-                    // C2: 4-hop pure overlay cycle `[e1, e2, e3, e4]` (`e4: e3.to -> e1.from`).
-                    if i1 < i2 && i1 < i3 && chain_funded {
-                        if let Some(step4_list) = ov_out.get(&e3.to) {
-                            for &i4 in step4_list {
-                                if i4 <= i1 || i4 == i2 || i4 == i3 {
-                                    continue;
-                                }
-                                let e4 = &active_overlays[i4];
-                                if e4.to != e1.from {
-                                    continue;
-                                }
-                                expanded += 1;
-                                let role1234 = role123 | e4.role;
-                                if (role1234 & effective_required_mask) != effective_required_mask {
-                                    continue;
-                                }
-                                if !allow_repeated_pools
-                                    && (pools_conflict(&e1.pools, &e4.pools)
-                                        || pools_conflict(&e2.pools, &e4.pools)
-                                        || pools_conflict(&e3.pools, &e4.pools))
-                                {
-                                    continue;
-                                }
-                                if !exact123 && !e4.quote_exact_only {
-                                    let prod = f123 * e4.quote_float;
-                                    if prod.is_finite() && prod > 0.0 && prod < float_threshold {
-                                        continue;
-                                    }
-                                }
-                                let (n123, d123) = exact_123_big.get_or_insert_with(|| {
-                                    (&e1.num * &e2.num * &e3.num, &e1.den * &e2.den * &e3.den)
-                                });
-                                let num = &*n123 * &e4.num;
-                                let den = &*d123 * &e4.den;
-                                collector.admit_cycle(
-                                    &[e1.idx, e2.idx, e3.idx, e4.idx],
-                                    role1234,
-                                    &num,
-                                    &den,
-                                )?;
-                            }
+                    {
+                        let b1_floor = float_threshold
+                            .max(collector.min_kept_floor_for_hops(2) * FLOAT_SPREAD_SLACK);
+                        let skip_float = !pair_exact_only && pair_f < b1_floor;
+                        if !skip_float {
+                            let (pn, pd) = pair_exact
+                                .get_or_insert_with(|| (&e1.num * &e2.num, &e1.den * &e2.den));
+                            collector.admit_cycle(&[e1.idx, e2.idx], pair_role, pn, pd)?;
                         }
                     }
-
-                    // C3: 3-overlay + base close `[e1, e2, e3, ...p]` (`p: e3.to -> e1.from`, `3 + p.len <= max_hops`).
-                    if (role123 & effective_required_mask) == effective_required_mask {
-                        if let Some(bucket) = table.bucket(e3.to, e1.from) {
-                            for p in bucket {
-                                let plen = p.len as usize;
-                                let total_hops = 3 + plen;
-                                if total_hops > max_hops {
+                } else if e1.to == e2.from && e2.to != e1.from {
+                    // B2a: Chained `e1 -> e2 -> P` (`P: e2.to -> e1.from`, 1 or 2 base hops).
+                    if max_hops >= 3 {
+                        if let Some(bucket) = table.bucket(e2.to, e1.from) {
+                            let b2_break = float_break_threshold.max(
+                                collector.min_kept_floor_in_range(3, max_hops)
+                                    * FLOAT_EARLY_BREAK_MARGIN,
+                            );
+                            if !pair_exact_only && !bucket.is_empty() && !bucket[0].exact_only {
+                                let upper = pair_f * bucket[0].ratio_f64;
+                                if upper.is_finite() && upper > 0.0 && upper < b2_break {
                                     continue;
                                 }
+                            }
+                            let shared_mid = e1.to;
+                            let mid_funded =
+                                !overlay.funding_empty && funding_set.contains(&shared_mid);
+                            for p in bucket {
                                 expanded += 1;
-                                if !chain_funded && !p.touches_any_token(&funding_set) {
+                                if expanded >= next_deadline_check {
+                                    next_deadline_check = expanded + 512;
+                                    if deadline_expired(overlay.deadline_at_ms) {
+                                        deadline_hit = true;
+                                        break 'mode_b;
+                                    }
+                                }
+                                let total_hops = 2 + (p.len as usize);
+                                if total_hops > max_hops {
                                     continue;
                                 }
                                 if !allow_repeated_tokens
@@ -2973,8 +2622,7 @@ where
                                 }
                                 if !allow_repeated_pools
                                     && (pools_conflict(&e1.pools, &p.pools)
-                                        || pools_conflict(&e2.pools, &p.pools)
-                                        || pools_conflict(&e3.pools, &p.pools))
+                                        || pools_conflict(&e2.pools, &p.pools))
                                 {
                                     continue;
                                 }
@@ -2982,11 +2630,7 @@ where
                                     let mut token_hit = false;
                                     for k in 0..(p.inter_len as usize) {
                                         let tok = p.intermediate_tokens[k];
-                                        if tok == e1.from
-                                            || tok == e1.to
-                                            || tok == e2.to
-                                            || tok == e3.to
-                                        {
+                                        if tok == e1.from || tok == shared_mid || tok == e2.to {
                                             token_hit = true;
                                             break;
                                         }
@@ -2995,30 +2639,720 @@ where
                                         continue;
                                     }
                                 }
-                                if !exact123 && !p.exact_only {
-                                    let prod = f123 * p.ratio_f64;
-                                    if prod.is_finite() && prod > 0.0 && prod < float_threshold {
-                                        continue;
+                                if !overlay.funding_empty
+                                    && !mid_funded
+                                    && !p.touches_any_token(&funding_set)
+                                {
+                                    continue;
+                                }
+                                if !pair_exact_only && !p.exact_only {
+                                    let prod = pair_f * p.ratio_f64;
+                                    if prod.is_finite() && prod > 0.0 {
+                                        if prod < b2_break {
+                                            break;
+                                        }
+                                        let b2_floor = float_threshold.max(
+                                            collector.min_kept_floor_for_hops(total_hops)
+                                                * FLOAT_SPREAD_SLACK,
+                                        );
+                                        if prod < b2_floor {
+                                            continue;
+                                        }
                                     }
                                 }
-                                let (n123, d123) = exact_123_big.get_or_insert_with(|| {
-                                    (&e1.num * &e2.num * &e3.num, &e1.den * &e2.den * &e3.den)
-                                });
-                                let num = &*n123 * &p.num;
-                                let den = &*d123 * &p.den;
+                                let (pn, pd) = pair_exact
+                                    .get_or_insert_with(|| (&e1.num * &e2.num, &e1.den * &e2.den));
+                                let num = &*pn * &p.num;
+                                let den = &*pd * &p.den;
                                 let mut cycle = [0u32; 6];
                                 cycle[0] = e1.idx;
                                 cycle[1] = e2.idx;
-                                cycle[2] = e3.idx;
-                                for k in 0..plen {
-                                    cycle[3 + k] = p.edge_indices[k];
+                                for k in 0..(p.len as usize) {
+                                    cycle[2 + k] = p.edge_indices[k];
                                 }
                                 collector.admit_cycle(
                                     &cycle[..total_hops],
-                                    role123,
+                                    pair_role,
                                     &num,
                                     &den,
                                 )?;
+                            }
+                        }
+                    }
+                } else if e2.to == e1.from && e1.to != e2.from {
+                    // B2b: Chained `e2 -> e1 -> P` (`P: e1.to -> e2.from`, 1 or 2 base hops).
+                    if max_hops >= 3 {
+                        if let Some(bucket) = table.bucket(e1.to, e2.from) {
+                            let b2_break = float_break_threshold.max(
+                                collector.min_kept_floor_in_range(3, max_hops)
+                                    * FLOAT_EARLY_BREAK_MARGIN,
+                            );
+                            if !pair_exact_only && !bucket.is_empty() && !bucket[0].exact_only {
+                                let upper = pair_f * bucket[0].ratio_f64;
+                                if upper.is_finite() && upper > 0.0 && upper < b2_break {
+                                    continue;
+                                }
+                            }
+                            let shared_mid = e2.to;
+                            let mid_funded =
+                                !overlay.funding_empty && funding_set.contains(&shared_mid);
+                            for p in bucket {
+                                expanded += 1;
+                                if expanded >= next_deadline_check {
+                                    next_deadline_check = expanded + 512;
+                                    if deadline_expired(overlay.deadline_at_ms) {
+                                        deadline_hit = true;
+                                        break 'mode_b;
+                                    }
+                                }
+                                let total_hops = 2 + (p.len as usize);
+                                if total_hops > max_hops {
+                                    continue;
+                                }
+                                if !allow_repeated_tokens
+                                    && !allow_protocol_repeats
+                                    && p.has_internal_token_repeat
+                                {
+                                    continue;
+                                }
+                                if p.uses_any_edge(&stale_or_disabled_base_edges) {
+                                    continue;
+                                }
+                                if !allow_repeated_pools
+                                    && (pools_conflict(&e1.pools, &p.pools)
+                                        || pools_conflict(&e2.pools, &p.pools))
+                                {
+                                    continue;
+                                }
+                                if !allow_repeated_tokens && !allow_protocol_repeats {
+                                    let mut token_hit = false;
+                                    for k in 0..(p.inter_len as usize) {
+                                        let tok = p.intermediate_tokens[k];
+                                        if tok == e2.from || tok == shared_mid || tok == e1.to {
+                                            token_hit = true;
+                                            break;
+                                        }
+                                    }
+                                    if token_hit {
+                                        continue;
+                                    }
+                                }
+                                if !overlay.funding_empty
+                                    && !mid_funded
+                                    && !p.touches_any_token(&funding_set)
+                                {
+                                    continue;
+                                }
+                                if !pair_exact_only && !p.exact_only {
+                                    let prod = pair_f * p.ratio_f64;
+                                    if prod.is_finite() && prod > 0.0 {
+                                        if prod < b2_break {
+                                            break;
+                                        }
+                                        let b2_floor = float_threshold.max(
+                                            collector.min_kept_floor_for_hops(total_hops)
+                                                * FLOAT_SPREAD_SLACK,
+                                        );
+                                        if prod < b2_floor {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                let (pn, pd) = pair_exact
+                                    .get_or_insert_with(|| (&e1.num * &e2.num, &e1.den * &e2.den));
+                                let num = &*pn * &p.num;
+                                let den = &*pd * &p.den;
+                                let mut cycle = [0u32; 6];
+                                cycle[0] = e2.idx;
+                                cycle[1] = e1.idx;
+                                for k in 0..(p.len as usize) {
+                                    cycle[2 + k] = p.edge_indices[k];
+                                }
+                                collector.admit_cycle(
+                                    &cycle[..total_hops],
+                                    pair_role,
+                                    &num,
+                                    &den,
+                                )?;
+                            }
+                        }
+                    }
+                } else if max_hops >= 4 {
+                    // B3: Bridged `e1(u1->v1) -> p1(v1->u2) -> e2(u2->v2) -> p2(v2->u1)` (`2 + p1.len + p2.len <= max_hops`).
+                    if !allow_repeated_tokens
+                        && !allow_protocol_repeats
+                        && (e1.from == e2.from || e1.to == e2.to)
+                    {
+                        continue;
+                    }
+                    let (Some(b1), Some(b2)) =
+                        (table.bucket(e1.to, e2.from), table.bucket(e2.to, e1.from))
+                    else {
+                        continue;
+                    };
+                    if b1.is_empty() || b2.is_empty() {
+                        continue;
+                    }
+                    let b3_break = float_break_threshold.max(
+                        collector.min_kept_floor_in_range(4, max_hops) * FLOAT_EARLY_BREAK_MARGIN,
+                    );
+                    let b2_top_exact_only = b2[0].exact_only;
+                    let b2_top_ratio = b2[0].ratio_f64;
+                    if !pair_exact_only && !b1[0].exact_only && !b2_top_exact_only {
+                        let upper = pair_f * b1[0].ratio_f64 * b2_top_ratio;
+                        if upper.is_finite() && upper > 0.0 && upper < b3_break {
+                            continue;
+                        }
+                    }
+                    let max_bridge_len = max_hops - 3;
+                    let endpoints_funded = overlay.funding_empty
+                        || funding_set.contains(&e1.from)
+                        || funding_set.contains(&e1.to)
+                        || funding_set.contains(&e2.from)
+                        || funding_set.contains(&e2.to);
+
+                    let valid_bridge = |p: &FrozenBasePath| -> bool {
+                        if (p.len as usize) > max_bridge_len
+                            || p.uses_any_edge(&stale_or_disabled_base_edges)
+                        {
+                            return false;
+                        }
+                        if !allow_repeated_tokens
+                            && !allow_protocol_repeats
+                            && p.has_internal_token_repeat
+                        {
+                            return false;
+                        }
+                        if !allow_repeated_pools
+                            && (pools_conflict(&e1.pools, &p.pools)
+                                || pools_conflict(&e2.pools, &p.pools))
+                        {
+                            return false;
+                        }
+                        if !allow_repeated_tokens && !allow_protocol_repeats {
+                            for k in 0..(p.inter_len as usize) {
+                                let tok = p.intermediate_tokens[k];
+                                if tok == e1.from || tok == e1.to || tok == e2.from || tok == e2.to
+                                {
+                                    return false;
+                                }
+                            }
+                        }
+                        true
+                    };
+
+                    let mut top_p1: [Option<&FrozenBasePath>; BRIDGED_PATH_TOP_K] =
+                        [None; BRIDGED_PATH_TOP_K];
+                    let mut top_p1_len = 0usize;
+                    for p in b1 {
+                        if !pair_exact_only && !p.exact_only && !b2_top_exact_only {
+                            let upper = pair_f * p.ratio_f64 * b2_top_ratio;
+                            if upper.is_finite() && upper > 0.0 && upper < b3_break {
+                                break;
+                            }
+                        }
+                        if !valid_bridge(p) {
+                            continue;
+                        }
+                        top_p1[top_p1_len] = Some(p);
+                        top_p1_len += 1;
+                        if top_p1_len >= BRIDGED_PATH_TOP_K {
+                            break;
+                        }
+                    }
+                    if top_p1_len == 0 {
+                        continue;
+                    }
+                    let first_p1 = top_p1[0].unwrap();
+
+                    let mut top_p2: [Option<&FrozenBasePath>; BRIDGED_PATH_TOP_K] =
+                        [None; BRIDGED_PATH_TOP_K];
+                    let mut top_p2_len = 0usize;
+                    for p in b2 {
+                        if !pair_exact_only && !first_p1.exact_only && !p.exact_only {
+                            let upper = pair_f * first_p1.ratio_f64 * p.ratio_f64;
+                            if upper.is_finite() && upper > 0.0 && upper < b3_break {
+                                break;
+                            }
+                        }
+                        if !valid_bridge(p) {
+                            continue;
+                        }
+                        top_p2[top_p2_len] = Some(p);
+                        top_p2_len += 1;
+                        if top_p2_len >= BRIDGED_PATH_TOP_K {
+                            break;
+                        }
+                    }
+                    if top_p2_len == 0 {
+                        continue;
+                    }
+                    let first_p2 = top_p2[0].unwrap();
+
+                    for a_idx in 0..top_p1_len {
+                        let p1 = top_p1[a_idx].unwrap();
+                        if !pair_exact_only && !p1.exact_only && !first_p2.exact_only {
+                            let upper = pair_f * p1.ratio_f64 * first_p2.ratio_f64;
+                            if upper.is_finite() && upper > 0.0 && upper < b3_break {
+                                break;
+                            }
+                        }
+                        let l1 = p1.len as usize;
+                        for b_idx in 0..top_p2_len {
+                            let p2 = top_p2[b_idx].unwrap();
+                            let l2 = p2.len as usize;
+                            let total_hops = 2 + l1 + l2;
+                            if total_hops > max_hops {
+                                continue;
+                            }
+                            expanded += 1;
+                            if expanded >= next_deadline_check {
+                                next_deadline_check = expanded + 512;
+                                if deadline_expired(overlay.deadline_at_ms) {
+                                    deadline_hit = true;
+                                    break 'mode_b;
+                                }
+                            }
+                            if !pair_exact_only && !p1.exact_only && !p2.exact_only {
+                                let prod = pair_f * p1.ratio_f64 * p2.ratio_f64;
+                                if prod.is_finite() && prod > 0.0 {
+                                    if prod < b3_break {
+                                        break;
+                                    }
+                                    let b3_floor = float_threshold.max(
+                                        collector.min_kept_floor_for_hops(total_hops)
+                                            * FLOAT_SPREAD_SLACK,
+                                    );
+                                    if prod < b3_floor {
+                                        continue;
+                                    }
+                                }
+                            }
+                            if !endpoints_funded
+                                && !p1.touches_any_token(&funding_set)
+                                && !p2.touches_any_token(&funding_set)
+                            {
+                                continue;
+                            }
+                            if !allow_repeated_pools && pools_conflict(&p1.pools, &p2.pools) {
+                                continue;
+                            }
+                            if !allow_repeated_tokens && !allow_protocol_repeats {
+                                let mut inter_hit = false;
+                                'inter_cmp: for k1 in 0..(p1.inter_len as usize) {
+                                    let t1 = p1.intermediate_tokens[k1];
+                                    for k2 in 0..(p2.inter_len as usize) {
+                                        if t1 == p2.intermediate_tokens[k2] {
+                                            inter_hit = true;
+                                            break 'inter_cmp;
+                                        }
+                                    }
+                                }
+                                if inter_hit {
+                                    continue;
+                                }
+                            }
+                            let (pn, pd) = pair_exact
+                                .get_or_insert_with(|| (&e1.num * &e2.num, &e1.den * &e2.den));
+                            let num = &*pn * &p1.num * &p2.num;
+                            let den = &*pd * &p1.den * &p2.den;
+                            let mut cycle = [0u32; 6];
+                            cycle[0] = e1.idx;
+                            for k in 0..l1 {
+                                cycle[1 + k] = p1.edge_indices[k];
+                            }
+                            cycle[1 + l1] = e2.idx;
+                            for k in 0..l2 {
+                                cycle[2 + l1 + k] = p2.edge_indices[k];
+                            }
+                            collector.admit_cycle(&cycle[..total_hops], pair_role, &num, &den)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Mode C: Pure Overlay 3-hop & 4-hop Cycles (+ 3-Overlay + 1-Base 4-hop)
+    // -------------------------------------------------------------------------
+    if !deadline_hit && max_hops >= 3 && active_overlays.len() >= 3 {
+        let mut ov_by_pair: FxHashMap<(u32, u32), Vec<usize>> =
+            FxHashMap::with_capacity_and_hasher(active_overlays.len() * 2, Default::default());
+        for (pos, e) in active_overlays.iter().enumerate() {
+            ov_by_pair.entry((e.from, e.to)).or_default().push(pos);
+        }
+        let sort_desc_exact_first = |list: &mut Vec<usize>| {
+            list.sort_by(|&a, &b| {
+                let ea = &active_overlays[a];
+                let eb = &active_overlays[b];
+                match (ea.quote_exact_only, eb.quote_exact_only) {
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (true, true) => a.cmp(&b),
+                    (false, false) => eb
+                        .quote_float
+                        .partial_cmp(&ea.quote_float)
+                        .unwrap_or(Ordering::Equal)
+                        .then_with(|| a.cmp(&b)),
+                }
+            });
+        };
+        for list in ov_by_pair.values_mut() {
+            sort_desc_exact_first(list);
+        }
+        let mut ov_out_groups: FxHashMap<u32, Vec<(u32, Vec<usize>)>> =
+            FxHashMap::with_capacity_and_hasher(ov_by_pair.len() + 4, Default::default());
+        for (&(from, to), list) in &ov_by_pair {
+            ov_out_groups.entry(from).or_default().push((to, list.clone()));
+        }
+        for groups in ov_out_groups.values_mut() {
+            groups.sort_unstable_by_key(|(to, _)| *to);
+        }
+
+        let mut c_ticks: u64 = 0;
+        'mode_c: for i1 in 0..ov_len {
+            let e1 = &active_overlays[i1];
+            let Some(step2_groups) = ov_out_groups.get(&e1.to) else {
+                continue;
+            };
+            for &(u2, ref step2_list) in step2_groups {
+                // 2-hop cycles (`u2 == e1.from`) are already handled in Mode B1; skip non-simple
+                // backtracks unless token repeats are allowed.
+                if u2 == e1.from && !allow_repeated_tokens && !allow_protocol_repeats {
+                    continue;
+                }
+                let Some(step3_groups) = ov_out_groups.get(&u2) else {
+                    continue;
+                };
+                for &i2 in step2_list {
+                    if i2 == i1 {
+                        continue;
+                    }
+                    let e2 = &active_overlays[i2];
+                    if !allow_repeated_pools && pools_conflict(&e1.pools, &e2.pools) {
+                        continue;
+                    }
+                    let f12 = e1.quote_float * e2.quote_float;
+                    let exact12 = e1.quote_exact_only
+                        || e2.quote_exact_only
+                        || !f12.is_finite()
+                        || f12 <= 0.0;
+                    let role12 = e1.role | e2.role;
+
+                    for &(u3, ref step3_list) in step3_groups {
+                        c_ticks += 1;
+                        if (expanded >= next_deadline_check || (c_ticks & 511) == 0)
+                            && deadline_expired(overlay.deadline_at_ms)
+                        {
+                            deadline_hit = true;
+                            break 'mode_c;
+                        }
+                        if expanded >= next_deadline_check {
+                            next_deadline_check = expanded + 512;
+                        }
+
+                        if u3 == e1.from {
+                            // C1: 3-hop pure overlay cycle `[e1, e2, e3]`.
+                            // Symmetry breaking: emit each pure 3-cycle once with `i1` minimal.
+                            if i1 >= i2 {
+                                continue;
+                            }
+                            let c1_break = float_break_threshold.max(
+                                collector.min_kept_floor_for_hops(3) * FLOAT_EARLY_BREAK_MARGIN,
+                            );
+                            let c1_floor = float_threshold.max(
+                                collector.min_kept_floor_for_hops(3) * FLOAT_SPREAD_SLACK,
+                            );
+                            for &i3 in step3_list {
+                                if i3 <= i1 || i3 == i2 {
+                                    continue;
+                                }
+                                let e3 = &active_overlays[i3];
+                                let f123 = f12 * e3.quote_float;
+                                let exact123 = exact12
+                                    || e3.quote_exact_only
+                                    || !f123.is_finite()
+                                    || f123 <= 0.0;
+                                if !exact123 && f123 < c1_break {
+                                    // `step3_list` has `quote_exact_only` first, then descending `quote_float`.
+                                    break;
+                                }
+                                if !allow_repeated_pools
+                                    && (pools_conflict(&e1.pools, &e3.pools)
+                                        || pools_conflict(&e2.pools, &e3.pools))
+                                {
+                                    continue;
+                                }
+                                expanded += 1;
+                                let role123 = role12 | e3.role;
+                                if (role123 & effective_required_mask) == effective_required_mask
+                                    && (overlay.funding_empty
+                                        || funding_set.contains(&e1.from)
+                                        || funding_set.contains(&e1.to)
+                                        || funding_set.contains(&e2.to))
+                                    && (exact123 || f123 >= c1_floor)
+                                {
+                                    let num = &e1.num * &e2.num * &e3.num;
+                                    let den = &e1.den * &e2.den * &e3.den;
+                                    collector.admit_cycle(
+                                        &[e1.idx, e2.idx, e3.idx],
+                                        role123,
+                                        &num,
+                                        &den,
+                                    )?;
+                                }
+                            }
+                            continue;
+                        }
+
+                        if max_hops < 4 {
+                            continue;
+                        }
+                        if !allow_repeated_tokens
+                            && !allow_protocol_repeats
+                            && (u3 == e1.to || u3 == u2)
+                        {
+                            continue;
+                        }
+
+                        let c2_list = if i1 < i2 {
+                            ov_by_pair.get(&(u3, e1.from))
+                        } else {
+                            None
+                        };
+                        let c3_bucket = table
+                            .bucket(u3, e1.from)
+                            .filter(|b| !b.is_empty());
+                        if c2_list.is_none() && c3_bucket.is_none() {
+                            continue;
+                        }
+
+                        let c4_break = float_break_threshold.max(
+                            collector.min_kept_floor_in_range(4, max_hops)
+                                * FLOAT_EARLY_BREAK_MARGIN,
+                        );
+                        let mut close_exact_only = false;
+                        let mut best_close_f = 0.0_f64;
+                        if let Some(list) = c2_list {
+                            if let Some(&top_i4) = list.first() {
+                                let top_e4 = &active_overlays[top_i4];
+                                if top_e4.quote_exact_only {
+                                    close_exact_only = true;
+                                } else if top_e4.quote_float > best_close_f {
+                                    best_close_f = top_e4.quote_float;
+                                }
+                            }
+                        }
+                        if let Some(bucket) = c3_bucket {
+                            if bucket[0].exact_only {
+                                close_exact_only = true;
+                            } else if bucket[0].ratio_f64 > best_close_f {
+                                best_close_f = bucket[0].ratio_f64;
+                            }
+                        }
+
+                        let chain_funded = overlay.funding_empty
+                            || funding_set.contains(&e1.from)
+                            || funding_set.contains(&e1.to)
+                            || funding_set.contains(&e2.to)
+                            || funding_set.contains(&u3);
+
+                        for &i3 in step3_list {
+                            if expanded >= next_deadline_check {
+                                next_deadline_check = expanded + 512;
+                                if deadline_expired(overlay.deadline_at_ms) {
+                                    deadline_hit = true;
+                                    break 'mode_c;
+                                }
+                            }
+                            if i3 == i1 || i3 == i2 {
+                                continue;
+                            }
+                            let e3 = &active_overlays[i3];
+                            let f123 = f12 * e3.quote_float;
+                            let exact123 = exact12
+                                || e3.quote_exact_only
+                                || !f123.is_finite()
+                                || f123 <= 0.0;
+                            if !exact123 && !close_exact_only && best_close_f > 0.0 {
+                                let max_prod = f123 * best_close_f;
+                                if max_prod.is_finite() && max_prod > 0.0 && max_prod < c4_break {
+                                    // All subsequent `e3` in `step3_list` have smaller `quote_float`.
+                                    break;
+                                }
+                            }
+                            if !allow_repeated_pools
+                                && (pools_conflict(&e1.pools, &e3.pools)
+                                    || pools_conflict(&e2.pools, &e3.pools))
+                            {
+                                continue;
+                            }
+                            let role123 = role12 | e3.role;
+                            let mut exact_123_big: Option<(BigUint, BigUint)> = None;
+
+                            // C2: 4-hop pure overlay cycle `[e1, e2, e3, e4]` (`e4: u3 -> e1.from`).
+                            if i1 < i3 && chain_funded {
+                                if let Some(step4_list) = c2_list {
+                                    let c2_break = float_break_threshold.max(
+                                        collector.min_kept_floor_for_hops(4)
+                                            * FLOAT_EARLY_BREAK_MARGIN,
+                                    );
+                                    let c2_floor = float_threshold.max(
+                                        collector.min_kept_floor_for_hops(4) * FLOAT_SPREAD_SLACK,
+                                    );
+                                    for &i4 in step4_list {
+                                        if i4 <= i1 || i4 == i2 || i4 == i3 {
+                                            continue;
+                                        }
+                                        let e4 = &active_overlays[i4];
+                                        if !exact123 && !e4.quote_exact_only {
+                                            let prod = f123 * e4.quote_float;
+                                            if prod.is_finite() && prod > 0.0 {
+                                                if prod < c2_break {
+                                                    break;
+                                                }
+                                                if prod < c2_floor {
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                        expanded += 1;
+                                        if expanded >= next_deadline_check {
+                                            next_deadline_check = expanded + 512;
+                                            if deadline_expired(overlay.deadline_at_ms) {
+                                                deadline_hit = true;
+                                                break 'mode_c;
+                                            }
+                                        }
+                                        let role1234 = role123 | e4.role;
+                                        if (role1234 & effective_required_mask)
+                                            != effective_required_mask
+                                        {
+                                            continue;
+                                        }
+                                        if !allow_repeated_pools
+                                            && (pools_conflict(&e1.pools, &e4.pools)
+                                                || pools_conflict(&e2.pools, &e4.pools)
+                                                || pools_conflict(&e3.pools, &e4.pools))
+                                        {
+                                            continue;
+                                        }
+                                        let (n123, d123) = exact_123_big.get_or_insert_with(|| {
+                                            (
+                                                &e1.num * &e2.num * &e3.num,
+                                                &e1.den * &e2.den * &e3.den,
+                                            )
+                                        });
+                                        let num = &*n123 * &e4.num;
+                                        let den = &*d123 * &e4.den;
+                                        collector.admit_cycle(
+                                            &[e1.idx, e2.idx, e3.idx, e4.idx],
+                                            role1234,
+                                            &num,
+                                            &den,
+                                        )?;
+                                    }
+                                }
+                            }
+
+                            // C3: 3-overlay + base close `[e1, e2, e3, ...p]` (`p: u3 -> e1.from`, `3 + p.len <= max_hops`).
+                            if (role123 & effective_required_mask) == effective_required_mask {
+                                if let Some(bucket) = c3_bucket {
+                                    if !exact123 && !bucket[0].exact_only {
+                                        let upper = f123 * bucket[0].ratio_f64;
+                                        if upper.is_finite() && upper > 0.0 && upper < c4_break {
+                                            continue;
+                                        }
+                                    }
+                                    for p in bucket {
+                                        let plen = p.len as usize;
+                                        let total_hops = 3 + plen;
+                                        if total_hops > max_hops {
+                                            continue;
+                                        }
+                                        expanded += 1;
+                                        if expanded >= next_deadline_check {
+                                            next_deadline_check = expanded + 512;
+                                            if deadline_expired(overlay.deadline_at_ms) {
+                                                deadline_hit = true;
+                                                break 'mode_c;
+                                            }
+                                        }
+                                        if !exact123 && !p.exact_only {
+                                            let prod = f123 * p.ratio_f64;
+                                            if prod.is_finite() && prod > 0.0 {
+                                                if prod < c4_break {
+                                                    break;
+                                                }
+                                                let c3_floor = float_threshold.max(
+                                                    collector.min_kept_floor_for_hops(total_hops)
+                                                        * FLOAT_SPREAD_SLACK,
+                                                );
+                                                if prod < c3_floor {
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                        if !chain_funded && !p.touches_any_token(&funding_set) {
+                                            continue;
+                                        }
+                                        if !allow_repeated_tokens
+                                            && !allow_protocol_repeats
+                                            && p.has_internal_token_repeat
+                                        {
+                                            continue;
+                                        }
+                                        if p.uses_any_edge(&stale_or_disabled_base_edges) {
+                                            continue;
+                                        }
+                                        if !allow_repeated_pools
+                                            && (pools_conflict(&e1.pools, &p.pools)
+                                                || pools_conflict(&e2.pools, &p.pools)
+                                                || pools_conflict(&e3.pools, &p.pools))
+                                        {
+                                            continue;
+                                        }
+                                        if !allow_repeated_tokens && !allow_protocol_repeats {
+                                            let mut token_hit = false;
+                                            for k in 0..(p.inter_len as usize) {
+                                                let tok = p.intermediate_tokens[k];
+                                                if tok == e1.from
+                                                    || tok == e1.to
+                                                    || tok == e2.to
+                                                    || tok == e3.to
+                                                {
+                                                    token_hit = true;
+                                                    break;
+                                                }
+                                            }
+                                            if token_hit {
+                                                continue;
+                                            }
+                                        }
+                                        let (n123, d123) = exact_123_big.get_or_insert_with(|| {
+                                            (
+                                                &e1.num * &e2.num * &e3.num,
+                                                &e1.den * &e2.den * &e3.den,
+                                            )
+                                        });
+                                        let num = &*n123 * &p.num;
+                                        let den = &*d123 * &p.den;
+                                        let mut cycle = [0u32; 6];
+                                        cycle[0] = e1.idx;
+                                        cycle[1] = e2.idx;
+                                        cycle[2] = e3.idx;
+                                        for k in 0..plen {
+                                            cycle[3 + k] = p.edge_indices[k];
+                                        }
+                                        collector.admit_cycle(
+                                            &cycle[..total_hops],
+                                            role123,
+                                            &num,
+                                            &den,
+                                        )?;
+                                    }
+                                }
                             }
                         }
                     }

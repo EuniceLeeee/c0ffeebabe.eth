@@ -969,8 +969,9 @@ function prepareLegacyExecutionInput({ source, header, executor, owner, profitTo
   const calldata = executionEntry === "raw" ? buildRawExecuteCalldata(fastHexBytes(scriptHex)) : buildExecuteCalldata(fastHexBytes(scriptHex));
   const pinnedBlock = { blockHash: source.hash, requireCanonical: true as const };
   // Preserve historical direct-call wire semantics exactly (not STATICCALL).
+  // Fast canonical ABI encoding for ERC20 balanceOf(address): selector 0x70a08231 + 32B padded address.
   const observer = { from: ZERO_ADDRESS, to: profitToken,
-    data: ERC20.encodeFunctionData("balanceOf", [executor]), gasPrice: "0x0" };
+    data: `0x70a08231000000000000000000000000${executor.slice(2).toLowerCase()}`, gasPrice: "0x0" };
   const executorRuntimeCode = validateExecutorRuntimeCode(codeInput);
   const executorOverride = executorRuntimeCode === undefined
     ? undefined : { [executor]: { code: executorRuntimeCode.code } };
@@ -1065,6 +1066,7 @@ export function validateEthSimulateV1ExecutionInput(value: unknown): EthSimulate
 
 function freezeInput<T>(value: T): DeepReadonly<T> {
   if (value !== null && typeof value === "object") {
+    if (Object.isFrozen(value)) return value as DeepReadonly<T>;
     for (const child of Object.values(value)) freezeInput(child);
     Object.freeze(value);
   }
@@ -2321,6 +2323,13 @@ export class EthSimulateV1Simulator {
     );
     const batchDiagKey = supportsDiag ? `0x${randomBytes(32).toString("hex")}` : undefined;
 
+    const preValidatedExtraStateDiff = isNonEmptyStateDiffOverrides(context.extraStateDiffOverrides)
+      ? validateSanitizedStateDiffOverrides(
+          context.extraStateDiffOverrides,
+          [this.owner, this.executor, OBSERVER, OBSERVER_SENDER],
+        )
+      : undefined;
+
     const buildSavedForEntry = (
       profitToken: string,
       scriptBytes: Uint8Array,
@@ -2338,8 +2347,8 @@ export class EthSimulateV1Simulator {
         ...(this.chainExecutorRuntimeCode ? { chainExecutorRuntimeCode: this.chainExecutorRuntimeCode } : {}),
         ...(batchDiagKey === undefined ? {} : { diagnosticKey: batchDiagKey }),
         ...(context.prefixCalls && context.prefixCalls.length > 0 ? { prefixCalls: context.prefixCalls } : {}),
-        ...(isNonEmptyStateDiffOverrides(context.extraStateDiffOverrides)
-          ? { extraStateDiffOverrides: context.extraStateDiffOverrides }
+        ...(preValidatedExtraStateDiff !== undefined
+          ? { extraStateDiffOverrides: preValidatedExtraStateDiff }
           : {}),
         ...(context.blockFeeRecipient ? { blockFeeRecipient: context.blockFeeRecipient } : {}),
       });
@@ -2589,11 +2598,16 @@ export class EthSimulateV1Simulator {
 
       const grossProfit = out.postBalance > out.preBalance ? out.postBalance - out.preBalance : 0n;
       const approxGas = grossProfit > 0n ? out.gasUsed + 21_000n : 0n;
-      const saved = buildSavedForEntry(
-        prep.req.profitToken,
-        winnerEntry.scriptBytes,
-        winnerEntry.scriptHex,
-      );
+      // Only materialize the frozen `EthSimulateV1ExecutionInput` snapshot when `grossProfit > 0n`
+      // (zero-profit non-reverted cycles never enter `amountEvidence` or standalone gas verification).
+      const saved =
+        grossProfit > 0n
+          ? buildSavedForEntry(
+              prep.req.profitToken,
+              winnerEntry.scriptBytes,
+              winnerEntry.scriptHex,
+            )
+          : undefined;
       return {
         rIdx,
         prep,
@@ -2602,7 +2616,7 @@ export class EthSimulateV1Simulator {
         decoded: out,
         ...(explicitTrialFacts ? { trialFacts: explicitTrialFacts } : {}),
         winnerEntry,
-        saved,
+        ...(saved ? { saved } : {}),
         grossProfit,
         measuredGasUsed: approxGas,
         ...(grossProfit > 0n && out.gasUsed > 0n ? { preRefundInnerGasUsed: out.gasUsed } : {}),
@@ -2675,7 +2689,7 @@ export class EthSimulateV1Simulator {
     const commitResolvedCycleCandidate = (cand: ResolvedParametricCycleCandidate): void => {
       const { rIdx, prep, seedEntry, seedRevertResult, decoded: out } = cand;
       const trialFacts = buildSummaryTrialFacts(cand);
-      if (out.status === "revert" || !cand.winnerEntry || !cand.saved) {
+      if (out.status === "revert" || !cand.winnerEntry || (cand.grossProfit > 0n && !cand.saved)) {
         const revCause = Object.assign(new Error("final simulation transaction reverted"), {
           kind: "revert",
           code: "TRANSACTION_REVERTED",
@@ -2717,12 +2731,12 @@ export class EthSimulateV1Simulator {
         grossProfit: cand.grossProfit,
         gasUsed: cand.grossProfit > 0n ? cand.measuredGasUsed : 0n,
         netProfit: cand.grossProfit,
-        calldata: cand.saved.calldata,
-        scriptHex: cand.saved.scriptHex,
+        calldata: cand.saved?.calldata ?? cand.winnerEntry.calldata,
+        scriptHex: cand.saved?.scriptHex ?? cand.winnerEntry.scriptHex,
         codeEvidence,
         freezeResult: cand.grossProfit > 0n && context.captureAmountEvidence === true,
       });
-      if (cand.grossProfit > 0n && context.captureAmountEvidence === true) {
+      if (cand.grossProfit > 0n && cand.saved && context.captureAmountEvidence === true) {
         amountEvidence.set(simResult, {
           issuer: this,
           input: cand.saved,

@@ -598,7 +598,8 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
       }>
     >;
   } | null = null;
-  private parametricTemplateBlockHash = "";
+  private parametricTemplateSessionRef: StrictProductionRuntimeSession | undefined;
+  private parametricTemplateSessionEpoch = 0;
   private readonly parametricTemplateCache = new Map<string, ParametricTemplateCacheEntry>();
   private readonly pendingTemplateProbes = new Map<string, PendingTemplateProbe>();
   private startupPrefixBlockKey = "";
@@ -630,19 +631,21 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
     this.wethPrefixIndex = null;
     this.parametricTemplateCache.clear();
     this.pendingTemplateProbes.clear();
-    this.parametricTemplateBlockHash = "";
+    this.parametricTemplateSessionRef = undefined;
+    this.parametricTemplateSessionEpoch++;
     this.startupPrefixInputCache.clear();
     this.startupPrefixBlockKey = "";
   }
 
-  private ensureParametricCacheBlock(sourceBlockHash: string): string {
-    const normalized = sourceBlockHash.toLowerCase();
-    if (this.parametricTemplateBlockHash !== normalized) {
+  private ensureParametricCacheBlock(_sourceBlockHash: string): string {
+    const curSession = this.opts.getFundingSession();
+    if (curSession !== this.parametricTemplateSessionRef) {
       this.parametricTemplateCache.clear();
       this.pendingTemplateProbes.clear();
-      this.parametricTemplateBlockHash = normalized;
+      this.parametricTemplateSessionRef = curSession;
+      this.parametricTemplateSessionEpoch++;
     }
-    return normalized;
+    return `s${this.parametricTemplateSessionEpoch}`;
   }
 
   private getParametricTemplateCacheEntry(
@@ -789,6 +792,29 @@ export class BackrunRouteCompilerImpl implements BackrunRouteCompiler {
       if (prefix) {
         for (const pid of prefix) {
           if (isSlowUnprepared(pid)) return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  /**
+   * True if `edgeId` (and any WETH prefix leg needed for R2 quoting) is already materialized
+   * in memory (`legSessions`), so R2 can skip `prepareEdges` with zero async overhead.
+   * Distinct from `isEdgeFastReady` (which reports whether the edge is 0-RPC direct/cached
+   * topology, even before `legSessions` has materialized it).
+   */
+  isEdgePrepared(edgeId: string): boolean {
+    const shadow = this.opts.graph.getEdge(edgeId);
+    if (!shadow) return false;
+    if (this.opts.graph.getPublicQuote(edgeId)) return true;
+    const isPrepared = this.opts.isLegPrepared ?? this.opts.isFastLegReady;
+    if (isPrepared && !isPrepared(edgeId)) return false;
+    if (shadow.tokenIn !== WETH_LOWER) {
+      const prefix = this.findWethPrefix(shadow.tokenIn, shadow.instanceKey);
+      if (prefix) {
+        for (const pid of prefix) {
+          if (isPrepared && !isPrepared(pid)) return false;
         }
       }
     }

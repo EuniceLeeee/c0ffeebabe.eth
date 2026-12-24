@@ -1068,6 +1068,7 @@ export interface BackrunVictimRuntime {
     readonly victimSourceOverride?: BackrunEvaluatedWave["victimSource"];
     readonly evalBudgetMs?: number;
     readonly maxProbeEdges?: number;
+    readonly incumbentRouteEdgeIds?: readonly string[];
     readonly onRound2Measured?: (measured: Round2ProbeMeasurement) => void;
     readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
     readonly signal?: AbortSignal;
@@ -1078,6 +1079,7 @@ export interface BackrunVictimRuntime {
     readonly head?: BackrunBlockHeader;
     readonly evalBudgetMs?: number;
     readonly maxProbeEdges?: number;
+    readonly incumbentRouteEdgeIds?: readonly string[];
     readonly onWaveReady?: (wave: BackrunEvaluatedWave) => Promise<void> | void;
     readonly signal?: AbortSignal;
   }): Promise<StateStreamSnapshotEvaluationReport>;
@@ -1550,7 +1552,13 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     // on demand instead of spending CU prewarming all 128 PropAMM seeds for a single tx.
     const prewarmStartMs = performance.now();
     if (!options.lazyPropAmmPrewarm) {
-      const prewarmCandidates = compiler.collectEdgeIdsWithWethPrefixes(propAmmPrewarmSeedIds);
+      const prewarmSeedIds = new Set<string>(propAmmPrewarmSeedIds);
+      for (const id of allKnownPropAmmEdgeIds) {
+        if (directFastIds.has(id) || Boolean(isCachedStaticTopologyEdge?.(id))) {
+          prewarmSeedIds.add(id);
+        }
+      }
+      const prewarmCandidates = compiler.collectEdgeIdsWithWethPrefixes(prewarmSeedIds);
       if (previousLegs) {
         let carried = 0;
         for (const id of previousLegs.preparedEdgeIds()) {
@@ -2174,6 +2182,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         ...(input.victimSourceOverride ? { victimSourceOverride: input.victimSourceOverride } : {}),
         ...(input.evalBudgetMs !== undefined ? { evalBudgetMs: input.evalBudgetMs } : {}),
         ...(input.maxProbeEdges !== undefined ? { maxProbeEdges: input.maxProbeEdges } : {}),
+        ...(input.incumbentRouteEdgeIds ? { incumbentRouteEdgeIds: input.incumbentRouteEdgeIds } : {}),
         ...(input.onRound2Measured ? { onRound2Measured: input.onRound2Measured } : {}),
         ...(input.onWaveReady ? { onWaveReady: input.onWaveReady } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
@@ -2370,6 +2379,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
             ...(input.snapshot.feeRecipient ? { blockFeeRecipient: input.snapshot.feeRecipient } : {}),
             ...(input.evalBudgetMs !== undefined ? { evalBudgetMs: input.evalBudgetMs } : {}),
             ...(input.maxProbeEdges !== undefined ? { maxProbeEdges: input.maxProbeEdges } : {}),
+            ...(input.incumbentRouteEdgeIds ? { incumbentRouteEdgeIds: input.incumbentRouteEdgeIds } : {}),
             onRound2Measured: (measured) => {
               evalState.round2MeasuredCalled = true;
               evalState.cappedEdges += measured.cappedEdgeIds.length;

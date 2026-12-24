@@ -1614,6 +1614,13 @@ export async function loadBlockCallTracesMap(input: {
   return pending;
 }
 
+export interface OnChainDirectionalSwapLeg {
+  readonly poolAddress: string;
+  readonly selector?: string;
+  readonly tokenIn: string;
+  readonly tokenOut: string;
+}
+
 export interface ScannedBlockTxEntry {
   readonly blockNumber: number;
   readonly txIndex: number;
@@ -1629,6 +1636,7 @@ export interface ScannedBlockTxEntry {
   readonly totalBuilderPaymentWei: bigint;
   readonly logs: readonly RawLogLike[];
   readonly nonTokenPools: readonly string[];
+  readonly directionalLegs?: readonly OnChainDirectionalSwapLeg[];
   readonly callTrace: CallTraceFrame | null;
   readonly callSelectorsByAddr: ReadonlyMap<string, readonly string[]>;
   readonly blockMiner: string;
@@ -1857,6 +1865,118 @@ export async function scanBlockWindowTransactions(input: {
           nonTokenPoolsSet.add(addr);
         }
       }
+      // Extract directional `(poolAddress, selector, tokenIn -> tokenOut)` legs from net ERC-20 + ETH
+      // flows per pool (folding stateless router/entrypoint child-vault flows when a pool itself holds 0 net delta).
+      const childHelpersByPool = new Map<string, Set<string>>();
+      if (callTrace) {
+        const collectSubtreeHelpers = (node: CallTraceFrame | null | undefined, activePools: readonly string[]): void => {
+          if (!node || node.error) return;
+          const tp = (node.type ?? "CALL").toUpperCase();
+          if (tp === "STATICCALL") return;
+          const toLow = typeof node.to === "string" && /^0x[0-9a-fA-F]{40}$/.test(node.to) ? node.to.toLowerCase() : null;
+          let nextActive = activePools;
+          if (toLow) {
+            if (
+              activePools.length > 0 &&
+              !actors.has(toLow) &&
+              !COMMON_TOKEN_NOISE_ADDRESSES.has(toLow) &&
+              !knownCatalog.has(toLow) &&
+              toLow !== blockMiner
+            ) {
+              const parentPool = activePools[activePools.length - 1]!;
+              if (toLow !== parentPool) {
+                let helpers = childHelpersByPool.get(parentPool);
+                if (!helpers) {
+                  helpers = new Set<string>();
+                  childHelpersByPool.set(parentPool, helpers);
+                }
+                helpers.add(toLow);
+              }
+            }
+            if (nonTokenPoolsSet.has(toLow)) {
+              nextActive = activePools.includes(toLow) ? activePools : [...activePools, toLow];
+            }
+          }
+          if (Array.isArray(node.calls)) {
+            for (const ch of node.calls) collectSubtreeHelpers(ch, nextActive);
+          }
+        };
+        collectSubtreeHelpers(callTrace, []);
+      }
+      const normalizeLegToken = (asset: string): string =>
+        asset === "eth" || asset === ZERO_ADDRESS || asset === NATIVE_ETH_SENTINEL ? WETH_ADDRESS : asset;
+      const directionalLegs: OnChainDirectionalSwapLeg[] = [];
+      const seenLegKeys = new Set<string>();
+      const absorbedHelperPools = new Set<string>();
+      const orderedPoolsForLegs = [...nonTokenPoolsSet].sort((a, b) => {
+        const aKnown = knownCatalog.has(a) ? 0 : 1;
+        const bKnown = knownCatalog.has(b) ? 0 : 1;
+        if (aKnown !== bKnown) return aKnown - bKnown;
+        return a.localeCompare(b);
+      });
+      for (const pool of orderedPoolsForLegs) {
+        if (absorbedHelperPools.has(pool)) continue;
+        const effDeltas = new Map<string, bigint>();
+        const direct = netAssetDeltaByAddr.get(pool);
+        if (direct) {
+          for (const [asset, d] of direct) {
+            const norm = normalizeLegToken(asset);
+            effDeltas.set(norm, (effDeltas.get(norm) ?? 0n) + d);
+          }
+        }
+        let hasPos = false;
+        let hasNeg = false;
+        for (const d of effDeltas.values()) {
+          if (d > 10n) hasPos = true;
+          else if (d < -10n) hasNeg = true;
+        }
+        const usedHelpers: string[] = [];
+        if (!hasPos || !hasNeg) {
+          const helpers = childHelpersByPool.get(pool);
+          if (helpers) {
+            for (const h of helpers) {
+              const hd = netAssetDeltaByAddr.get(h);
+              if (!hd) continue;
+              let touched = false;
+              for (const [asset, d] of hd) {
+                const norm = normalizeLegToken(asset);
+                effDeltas.set(norm, (effDeltas.get(norm) ?? 0n) + d);
+                touched = true;
+              }
+              if (touched) usedHelpers.push(h);
+            }
+          }
+        }
+        const tokensIn: string[] = [];
+        const tokensOut: string[] = [];
+        for (const [tok, d] of effDeltas.entries()) {
+          if (d > 10n) tokensIn.push(tok);
+          else if (d < -10n) tokensOut.push(tok);
+        }
+        if (tokensIn.length === 0 || tokensOut.length === 0) continue;
+        for (const h of usedHelpers) absorbedHelperPools.add(h);
+        const primarySel = callSelectorsByAddr.get(pool)?.[0];
+        let emittedForPool = 0;
+        for (const tIn of tokensIn) {
+          for (const tOut of tokensOut) {
+            if (tIn === tOut) continue;
+            const k = `${pool}|${tIn}|${tOut}`;
+            if (seenLegKeys.has(k)) continue;
+            seenLegKeys.add(k);
+            directionalLegs.push(
+              Object.freeze({
+                poolAddress: pool,
+                ...(primarySel ? { selector: primarySel } : {}),
+                tokenIn: tIn,
+                tokenOut: tOut,
+              }),
+            );
+            emittedForPool++;
+            if (emittedForPool >= 16) break;
+          }
+          if (emittedForPool >= 16) break;
+        }
+      }
       const scannedTx: ScannedBlockTxEntry = Object.freeze({
         blockNumber: blockNum,
         txIndex: i,
@@ -1872,6 +1992,7 @@ export async function scanBlockWindowTransactions(input: {
         totalBuilderPaymentWei,
         logs,
         nonTokenPools: Object.freeze([...nonTokenPoolsSet]),
+        directionalLegs: Object.freeze(directionalLegs),
         callTrace,
         callSelectorsByAddr,
         blockMiner,

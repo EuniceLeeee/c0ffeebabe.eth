@@ -171,8 +171,22 @@ export interface RecordedCompilationMetrics {
   readonly perCycleFallbacks: number;
 }
 
+export interface RecordedEnumTableEdgeFact {
+  readonly edgeId: string;
+  readonly role: "active" | "passive";
+  readonly status:
+    | "admitted"
+    | "dropped_disabled"
+    | "dropped_no_slot"
+    | "dropped_unvalued"
+    | "dropped_conflict_active"
+    | "dropped_zero_quote";
+  readonly improved?: boolean;
+}
+
 export interface RecordedEvaluationFacts {
   readonly r2Quotes: readonly RecordedR2QuoteFact[];
+  readonly enumTable?: readonly RecordedEnumTableEdgeFact[];
   readonly enumCandidates: readonly RecordedEnumCandidateFact[];
   readonly cycleExecutions: readonly RecordedCycleExecutionFact[];
   readonly compilation?: RecordedCompilationMetrics;
@@ -256,6 +270,32 @@ export function serializeBackrunRecordingFacts(
           ? { unwitnessedAccountRead: q.unwitnessedAccountRead }
           : {}),
         ...(typeof q.reason === "string" && q.reason ? { reason: q.reason } : {}),
+      });
+    }
+  }
+
+  const enumTable: RecordedEnumTableEdgeFact[] = [];
+  if (Array.isArray(rec?.enumTable)) {
+    for (const item of rec.enumTable) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const e = item as Record<string, unknown>;
+      if (typeof e.edgeId !== "string" || !e.edgeId) continue;
+      const role: RecordedEnumTableEdgeFact["role"] = e.role === "passive" ? "passive" : "active";
+      const st = e.status;
+      const status: RecordedEnumTableEdgeFact["status"] =
+        st === "admitted" ||
+        st === "dropped_disabled" ||
+        st === "dropped_no_slot" ||
+        st === "dropped_unvalued" ||
+        st === "dropped_conflict_active" ||
+        st === "dropped_zero_quote"
+          ? st
+          : "admitted";
+      enumTable.push({
+        edgeId: e.edgeId,
+        role,
+        status,
+        ...(typeof e.improved === "boolean" ? { improved: e.improved } : {}),
       });
     }
   }
@@ -370,6 +410,7 @@ export function serializeBackrunRecordingFacts(
 
   if (
     r2Quotes.length === 0 &&
+    enumTable.length === 0 &&
     enumCandidates.length === 0 &&
     cycleExecutions.length === 0 &&
     compilation === undefined
@@ -378,6 +419,7 @@ export function serializeBackrunRecordingFacts(
   }
   return {
     r2Quotes,
+    ...(enumTable.length > 0 ? { enumTable } : {}),
     enumCandidates,
     cycleExecutions,
     ...(compilation ? { compilation } : {}),
@@ -1741,6 +1783,7 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
       readonly preemptMicroBurstMs?: number;
       readonly nowMs?: () => number;
       readonly requireTrustedMetadataForWave?: boolean;
+      readonly getIncumbentRouteEdgeIds?: (targetBlock: number) => readonly string[] | undefined;
       readonly checkQuoteSourceValid?: (
         snapshot: T,
         edgeIds?: readonly string[],
@@ -2396,6 +2439,8 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
             });
           };
 
+          const incumbentRouteEdgeIds =
+            "publicQuotes" in currentSnap ? undefined : this.opts.getIncumbentRouteEdgeIds?.(head.number + 1);
           const report = "publicQuotes" in currentSnap
             ? await this.opts.victimRuntime.evaluateStateOverride({
                 head, streamName: "public-atomic", snapshotSeq: currentSnap.seq,
@@ -2408,6 +2453,7 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
                 head,
                 evalBudgetMs: effectiveEvalBudgetMs,
                 maxProbeEdges: this.opts.maxProbeEdges,
+                ...(incumbentRouteEdgeIds ? { incumbentRouteEdgeIds } : {}),
                 signal: evalCtrl.signal,
                 onWaveReady,
               })
@@ -2421,6 +2467,7 @@ export class LatestWinsStateStreamRunner<T extends BuilderStateStreamSnapshot | 
                 ...(currentSnap.feeRecipient ? { blockFeeRecipient: currentSnap.feeRecipient } : {}),
                 evalBudgetMs: effectiveEvalBudgetMs,
                 maxProbeEdges: this.opts.maxProbeEdges,
+                ...(incumbentRouteEdgeIds ? { incumbentRouteEdgeIds } : {}),
                 signal: evalCtrl.signal,
                 onWaveReady,
               });
@@ -2979,6 +3026,8 @@ export async function startBuilderStateStreamTrigger(input: {
       preemptMicroBurstMs: 25,
       nowMs: () => Date.now(),
       requireTrustedMetadataForWave: !effectiveDryRun,
+      getIncumbentRouteEdgeIds: (targetBlock) =>
+        builderExecutor.getActiveStateStreamIncumbent(targetBlock)?.edgeIds,
       checkQuoteSourceValid: (snap, _edgeIds, nowWall, owners) =>
         streamSource.checkSnapshotQuotesStillActive(snap, owners, nowWall),
       onLifecycle: (ev) => {

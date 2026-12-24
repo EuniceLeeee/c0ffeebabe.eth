@@ -28,7 +28,7 @@ import {
 } from "../backrun/types.js";
 import { backrunTargets, signBackrunTarget, type BackrunTarget } from "./backrun-targets.js";
 import { normalizeBackrunTargetBlockSpan, type BackrunTargetBlockSpan } from "./execution-core.js";
-import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
+import { canonicalCycleRouteKey, type BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
 import {
   DEFAULT_CREDIT_LIVE_MARKER_PATH,
   evaluateStandingGuard,
@@ -172,6 +172,8 @@ export interface StateStreamBundleSubmissionRequest {
   readonly innerExecuteCalldataHex?: string;
   readonly gasLimit?: bigint;
   readonly maxFeePerGas?: bigint;
+  /** True when the block's prior active incumbent route was explicitly re-evaluated in R3a (or invalidated) in this frame. */
+  readonly priorIncumbentReevaluated?: boolean;
 }
 
 export interface BuilderBundleSubmissionResult extends BackrunBundleSubmissionResult {
@@ -931,6 +933,22 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
     return encodeBuilderWireReplacementUuid(effectiveKey, this.replacementDomain);
   }
 
+  getActiveStateStreamIncumbent(
+    targetBlock: number,
+  ): { readonly edgeIds: readonly string[]; readonly coinbaseBidWei: bigint } | undefined {
+    const active = this.activeStateStreamBundle;
+    if (
+      !active ||
+      active.targetBlock !== targetBlock ||
+      active.invalidated ||
+      active.deliveryState === "failed" ||
+      active.edgeIds.length < 2
+    ) {
+      return undefined;
+    }
+    return { edgeIds: active.edgeIds, coinbaseBidWei: active.coinbaseBidWei };
+  }
+
   get pendingDeliveryCount(): number {
     let n = 0;
     for (const lane of this.deliveryLanes.values()) {
@@ -1065,7 +1083,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       reason === "non_improving_replacement_bid" ||
       reason === "state_stream_bid_below_step_threshold" ||
       reason === "state_stream_same_snapshot_upgrade_limit" ||
-      reason === "state_stream_replacement_cap_reached"
+      reason === "state_stream_replacement_cap_reached" ||
+      reason === "state_stream_cross_route_reprice_unverified"
     ) {
       return "dropped_bid_step";
     }
@@ -1077,7 +1096,8 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       reason === "non_improving_replacement_bid" ||
       reason === "state_stream_bid_below_step_threshold" ||
       reason === "state_stream_same_snapshot_upgrade_limit" ||
-      reason === "state_stream_replacement_cap_reached"
+      reason === "state_stream_replacement_cap_reached" ||
+      reason === "state_stream_cross_route_reprice_unverified"
     ) {
       return "dropped_bid_step";
     }
@@ -2348,7 +2368,18 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
       }
 
       // Prior pinned venue(s) affirmatively mutated in this stream's stateDiff:
-      // allow upward +step, bounded downward reprice (or unaffordable prior bid), or material gas cut.
+      // protect against unverified cross-route downward reprices (where the prior winning route
+      // was crowded out by `seat_cap` and a lower-bid unrelated route attempts to overwrite it).
+      if (
+        req.coinbaseBidWei < prior.coinbaseBidWei &&
+        req.priorIncumbentReevaluated === false &&
+        prior.edgeIds.length >= 2 &&
+        req.edgeIds.length >= 2 &&
+        canonicalCycleRouteKey(req.edgeIds) !== canonicalCycleRouteKey(prior.edgeIds)
+      ) {
+        return reject("state_stream_cross_route_reprice_unverified");
+      }
+      // Allow upward +step, verified downward reprice (or unaffordable prior bid), or material gas cut.
       const maxAffordableNewBid =
         req.expectedGrossProfitWeth - req.expectedBaseGasCostWei - this.minNetProfitWei;
       const upwardStep = req.coinbaseBidWei >= prior.coinbaseBidWei + step;
@@ -2529,6 +2560,9 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         ...(dequeueOpts?.earliestExpiresAtMs !== undefined ? { earliestExpiresAtMs: dequeueOpts.earliestExpiresAtMs } : {}),
         ...(dequeueOpts?.pinnedVenueDigests ? { pinnedVenueDigests: dequeueOpts.pinnedVenueDigests } : {}),
         ...(dequeueOpts?.currentVenueDigests ? { currentVenueDigests: dequeueOpts.currentVenueDigests } : {}),
+        ...(wave.priorIncumbentReevaluated !== undefined
+          ? { priorIncumbentReevaluated: wave.priorIncumbentReevaluated }
+          : {}),
         wave: wave.wave,
         evalMs: wave.evalMs,
       };
@@ -2734,6 +2768,9 @@ export class BuilderBundleExecutor implements BackrunBundleExecutor {
         ...(dequeueOpts?.earliestExpiresAtMs !== undefined ? { earliestExpiresAtMs: dequeueOpts.earliestExpiresAtMs } : {}),
         ...(dequeueOpts?.pinnedVenueDigests ? { pinnedVenueDigests: dequeueOpts.pinnedVenueDigests } : {}),
         ...(dequeueOpts?.currentVenueDigests ? { currentVenueDigests: dequeueOpts.currentVenueDigests } : {}),
+        ...(wave.priorIncumbentReevaluated !== undefined
+          ? { priorIncumbentReevaluated: wave.priorIncumbentReevaluated }
+          : {}),
       },
       waitForHttp,
       this.bundleMode === "public-atomic",

@@ -312,24 +312,35 @@ export function mergeExternalStateDiffWithInternal(
     for (const k of Object.keys(internalOverrides)) {
       if (ADDRESS_RE.test(k)) protectedSet.add(k.toLowerCase());
     }
-    for (const addr of Object.keys(externalStateDiff).sort()) {
-      const lower = addr.toLowerCase();
-      if (!ADDRESS_RE.test(lower) || isPrecompileOrZeroAddress(lower) || protectedSet.has(lower)) {
-        continue;
+    if (trustedFrozenStateDiffs.has(externalStateDiff)) {
+      // Trusted frozen stateDiffs are already canonicalized, sorted, non-precompile, and deeply frozen.
+      // Reuse their frozen inner slot maps directly (zero slot cloning, zero regex re-checks).
+      for (const addr of Object.keys(externalStateDiff)) {
+        if (protectedSet.has(addr)) continue;
+        const rawSlots = externalStateDiff[addr];
+        if (!rawSlots) continue;
+        out[addr] = Object.freeze({ stateDiff: rawSlots });
       }
-      const rawSlots = externalStateDiff[addr];
-      if (!rawSlots) continue;
-      const cleanSlots: Record<string, string> = {};
-      let count = 0;
-      for (const s of Object.keys(rawSlots).sort()) {
-        const slot = normalizeStateDiffWord(s);
-        const val = normalizeStateDiffWord(rawSlots[s]);
-        if (!slot || !val) continue;
-        cleanSlots[slot] = val;
-        count++;
-      }
-      if (count > 0) {
-        out[lower] = { stateDiff: cleanSlots };
+    } else {
+      for (const addr of Object.keys(externalStateDiff).sort()) {
+        const lower = addr.toLowerCase();
+        if (!ADDRESS_RE.test(lower) || isPrecompileOrZeroAddress(lower) || protectedSet.has(lower)) {
+          continue;
+        }
+        const rawSlots = externalStateDiff[addr];
+        if (!rawSlots) continue;
+        const cleanSlots: Record<string, string> = {};
+        let count = 0;
+        for (const s of Object.keys(rawSlots).sort()) {
+          const slot = normalizeStateDiffWord(s);
+          const val = normalizeStateDiffWord(rawSlots[s]);
+          if (!slot || !val) continue;
+          cleanSlots[slot] = val;
+          count++;
+        }
+        if (count > 0) {
+          out[lower] = { stateDiff: cleanSlots };
+        }
       }
     }
   }

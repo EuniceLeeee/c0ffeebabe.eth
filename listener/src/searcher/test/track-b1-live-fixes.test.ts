@@ -148,7 +148,7 @@ test("Track B1 Live Fix 1: 228 flash tokens never starve PropAMM closure hubs; m
   assert.equal(graph.ensureStandbySlots(standbyIds), standbyIds.length);
 
   const hubs = graph.getClosureHubTokens();
-  assert.ok(hubs.length <= 64, `hubs length ${hubs.length} must respect MAX_DYNAMIC_CLOSURE_HUBS=64`);
+  assert.ok(hubs.length <= 96, `hubs length ${hubs.length} must respect MAX_DYNAMIC_CLOSURE_HUBS=96`);
   assert.ok(hubs.includes(WETH));
   for (const pt of propTokens) {
     assert.ok(hubs.includes(pt), `PropAMM token ${pt} must NOT be starved by 228 flash tokens`);
@@ -1141,7 +1141,7 @@ test("Track B1 Live Fix 6: 120+ zero-log call-target standby tokens never starve
   // Live State-Stream frame arrives touching all 43 stream edges -> promote to priority hubs!
   graph.ensureStandbySlots(streamStandbyIds, { priorityClosureHubs: true });
   const hubs = graph.getClosureHubTokens();
-  assert.ok(hubs.length <= 64);
+  assert.ok(hubs.length <= 96);
   for (const stTok of streamTokens) {
     assert.ok(hubs.includes(stTok), `live State-Stream token ${stTok} must be in priority closure hubs`);
   }

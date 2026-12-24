@@ -1637,7 +1637,9 @@ async function supervise(options, profile, release) {
           createdAt: new Date(now).toISOString(),
         });
     const env = {
-      PATH: '/usr/local/bin:/usr/bin:/bin', ...config, MAINNET_RPC_URL: check.endpoint,
+      PATH: '/usr/local/bin:/usr/bin:/bin',
+      UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE || '12',
+      ...config, MAINNET_RPC_URL: check.endpoint,
       ...(check.wsEndpoint ? { MAINNET_WS_URL: check.wsEndpoint } : {}),
       ...(check.publicMempoolWsEndpoint ? { SEARCHER_PUBLIC_MEMPOOL_WS_URL: check.publicMempoolWsEndpoint } : {}),
       ...(check.builderRegion ? { SEARCHER_BUILDER_REGION: check.builderRegion } : {}),

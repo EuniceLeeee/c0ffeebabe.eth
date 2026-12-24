@@ -46,7 +46,7 @@ import type { BackrunOverlayCycleCandidate, BackrunPostVictimEdgeQuote } from ".
 const WETH_LOWER = ADDR.WETH.toLowerCase();
 const ZERO_ADDR = "0x0000000000000000000000000000000000000000";
 const SLOT_ORDER_STEP = 268_435_456; // 2^28, matches Rust SLOT_ORDER_STEP
-const MAX_DYNAMIC_CLOSURE_HUBS = 64;
+const MAX_DYNAMIC_CLOSURE_HUBS = 96;
 const MAX_PRIORITY_CLOSURE_HUBS = MAX_DYNAMIC_CLOSURE_HUBS - 1;
 const AUTO_CORE_HUB_LIMIT = 16;
 
@@ -160,6 +160,21 @@ export interface RankedBackrunOverlayCycleCandidate extends BackrunOverlayCycleC
   readonly mergedRank?: number;
 }
 
+export type OverlayEnumTableEdgeStatus =
+  | "admitted"
+  | "dropped_disabled"
+  | "dropped_no_slot"
+  | "dropped_unvalued"
+  | "dropped_conflict_active"
+  | "dropped_zero_quote";
+
+export interface OverlayEnumTableEdgeFact {
+  readonly edgeId: string;
+  readonly role: "active" | "passive";
+  readonly status: OverlayEnumTableEdgeStatus;
+  readonly improved?: boolean;
+}
+
 export interface OverlayEnumerateResult {
   readonly candidates: readonly RankedBackrunOverlayCycleCandidate[];
   readonly signalPairs: number;
@@ -183,6 +198,8 @@ export interface OverlayEnumerateResult {
   readonly closureWaitMs?: number;
   /** True when `strictDeadline` avoided blocking on a cold closure and fell back to non-blocking DFS. */
   readonly closureFallbackNonBlocking?: boolean;
+  /** Per-overlay-edge disposition through the enumeration gate (raw facts for offline audit). */
+  readonly enumTableFacts?: readonly OverlayEnumTableEdgeFact[];
 }
 
 export interface ApplyPricingResult {
@@ -2901,6 +2918,7 @@ export class BackrunOverlayGraph {
     readonly activeByEdgeId: ReadonlyMap<string, unknown>;
     readonly passiveByEdgeId: ReadonlyMap<string, unknown>;
     readonly disabledEdgeSet: ReadonlySet<string>;
+    readonly enumTableFacts: readonly OverlayEnumTableEdgeFact[];
   }, slotSnapshot: readonly (string | undefined)[], startSession: NativeJointGraphSession | undefined) {
     // Native results contain slot numbers. A pricing/standby refresh may retire and reuse ANY slot
     // (regular base-graph OR public/standby) while an async search is in flight. Validate EVERY
@@ -3029,6 +3047,7 @@ export class BackrunOverlayGraph {
         usedFrozenClosure,
         closureWaitMs,
         closureFallbackNonBlocking,
+        ...(prepared.enumTableFacts.length > 0 ? { enumTableFacts: prepared.enumTableFacts } : {}),
       };
     };
     return { onCycle, finalize };
@@ -3059,9 +3078,11 @@ export class BackrunOverlayGraph {
         readonly activeByEdgeId: ReadonlyMap<string, unknown>;
         readonly passiveByEdgeId: ReadonlyMap<string, unknown>;
         readonly disabledEdgeSet: ReadonlySet<string>;
+        readonly enumTableFacts: readonly OverlayEnumTableEdgeFact[];
         readonly rustInput: Record<string, unknown>;
       } {
     const t0 = performance.now();
+    const enumTableFacts: OverlayEnumTableEdgeFact[] = [];
     const empty = (
       endpointSignalPairs = 0,
       closureFallbackNonBlocking = false,
@@ -3075,6 +3096,7 @@ export class BackrunOverlayGraph {
         usedFrozenClosure: false,
         closureWaitMs: 0,
         closureFallbackNonBlocking,
+        ...(enumTableFacts.length > 0 ? { enumTableFacts } : {}),
       },
     });
     if (!this.session) return empty();
@@ -3227,15 +3249,28 @@ export class BackrunOverlayGraph {
     }
 
     for (const u of updates) {
-      if (u.amountIn <= 0n || u.amountOut <= 0n) continue;
-      if (disabledEdgeSet.has(u.edgeId)) continue;
+      if (u.amountIn <= 0n || u.amountOut <= 0n) {
+        enumTableFacts.push({ edgeId: u.edgeId, role: "active", status: "dropped_zero_quote" });
+        continue;
+      }
+      if (disabledEdgeSet.has(u.edgeId)) {
+        enumTableFacts.push({ edgeId: u.edgeId, role: "active", status: "dropped_disabled" });
+        continue;
+      }
       const edge = this.edgesById.get(u.edgeId);
       const slot = this.slotByEdgeId.get(u.edgeId);
-      if (!edge || slot === undefined || !edge.conversion) continue;
+      if (!edge || slot === undefined || !edge.conversion) {
+        enumTableFacts.push({ edgeId: u.edgeId, role: "active", status: "dropped_no_slot" });
+        continue;
+      }
       const baseQ = this.quotesById.get(u.edgeId);
       const improved = !baseQ || u.amountOut * baseQ.amountIn > baseQ.amountOut * u.amountIn;
       const val = this.computeValuation(edge, u.amountIn, u.amountOut, extraMarks);
-      if (!val.hasValue) continue;
+      if (!val.hasValue) {
+        enumTableFacts.push({ edgeId: u.edgeId, role: "active", status: "dropped_unvalued", improved });
+        continue;
+      }
+      enumTableFacts.push({ edgeId: u.edgeId, role: "active", status: "admitted", improved });
       const rec: Active = {
         slot,
         edge,
@@ -3255,9 +3290,16 @@ export class BackrunOverlayGraph {
 
     if (options.passiveOverlayQuotes && options.passiveOverlayQuotes.length > 0) {
       for (const p of options.passiveOverlayQuotes) {
-        if (p.amountIn <= 0n || p.amountOut <= 0n) continue;
+        if (p.amountIn <= 0n || p.amountOut <= 0n) {
+          enumTableFacts.push({ edgeId: p.edgeId, role: "passive", status: "dropped_zero_quote" });
+          continue;
+        }
         // Measured active victim quote overrides passive cache and counts strictly as active role.
-        if (activeByEdgeId.has(p.edgeId) || disabledEdgeSet.has(p.edgeId)) continue;
+        if (activeByEdgeId.has(p.edgeId)) continue;
+        if (disabledEdgeSet.has(p.edgeId)) {
+          enumTableFacts.push({ edgeId: p.edgeId, role: "passive", status: "dropped_disabled" });
+          continue;
+        }
         // Also skip any passive edge sharing pool/state resources with an active victim edge.
         let conflictsWithActive = false;
         for (const actId of activeByEdgeId.keys()) {
@@ -3267,15 +3309,25 @@ export class BackrunOverlayGraph {
             break;
           }
         }
-        if (conflictsWithActive) continue;
+        if (conflictsWithActive) {
+          enumTableFacts.push({ edgeId: p.edgeId, role: "passive", status: "dropped_conflict_active" });
+          continue;
+        }
         const edge = this.edgesById.get(p.edgeId);
         const slot = this.slotByEdgeId.get(p.edgeId);
-        if (!edge || slot === undefined || !edge.conversion) continue;
+        if (!edge || slot === undefined || !edge.conversion) {
+          enumTableFacts.push({ edgeId: p.edgeId, role: "passive", status: "dropped_no_slot" });
+          continue;
+        }
         const baseQ = this.quotesById.get(p.edgeId);
         const improved = !baseQ || p.amountOut * baseQ.amountIn > baseQ.amountOut * p.amountIn;
         const val = this.computeValuation(edge, p.amountIn, p.amountOut, extraMarks);
         // Never force hasValue=1 without a reliable valuation mark.
-        if (!val.hasValue) continue;
+        if (!val.hasValue) {
+          enumTableFacts.push({ edgeId: p.edgeId, role: "passive", status: "dropped_unvalued", improved });
+          continue;
+        }
+        enumTableFacts.push({ edgeId: p.edgeId, role: "passive", status: "admitted", improved });
         const rec: Active = {
           slot,
           edge,
@@ -3386,6 +3438,7 @@ export class BackrunOverlayGraph {
             usedFrozenClosure: false,
             closureWaitMs: 0,
             closureFallbackNonBlocking,
+            ...(enumTableFacts.length > 0 ? { enumTableFacts } : {}),
           },
         };
       }
@@ -3415,6 +3468,7 @@ export class BackrunOverlayGraph {
         activeByEdgeId,
         passiveByEdgeId,
         disabledEdgeSet,
+        enumTableFacts,
         rustInput: {
           indices,
           hasValue,
