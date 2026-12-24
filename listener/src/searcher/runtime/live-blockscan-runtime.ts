@@ -179,6 +179,11 @@ import { compileClaimExitRuntimeLeg } from "../claim/claim-exit-planner.js";
 import type { BackrunEvaluatedWave } from "../backrun/victim-evaluator.js";
 import type { EthSimulateV1PrefixCall } from "../simulator/eth-simulate-v1.js";
 import {
+  parseHotEngineMode,
+  shouldDisableZombieR2LocalLoops,
+  type HotEngineMode,
+} from "../simulator/r2-local.js";
+import {
   resolvePairedEnumerationBackend,
   resolveRustEnumerationScratchMb,
   resolveRustEnumerationThreads,
@@ -831,6 +836,13 @@ export function createBlockScanPriceRuntime(input: {
   recordPricing: (
     publication: import("../strict-current-runtime-coordinator.js").StrictPricingPublication,
   ) => void;
+  onPublicationObserverTiming?: (timing: {
+    readonly sourceBlock: number;
+    readonly sourceBlockHash: string;
+    readonly generation: number;
+    readonly kind: "baseline" | "delta";
+    readonly recordPricingMs: number;
+  }) => void;
 }) {
   const {
     provider,
@@ -1066,7 +1078,16 @@ export function createBlockScanPriceRuntime(input: {
     strictSessionFor,
     () => strictSessionCache.clear(),
     (publication) => {
+      const observerStartedAt = performance.now();
       blockScanRouteTelemetry.recordPricing(publication);
+      const recordPricingMs = performance.now() - observerStartedAt;
+      input.onPublicationObserverTiming?.({
+        sourceBlock: publication.snapshot.sourceBlock,
+        sourceBlockHash: publication.snapshot.sourceBlockHash,
+        generation: publication.snapshot.generation,
+        kind: publication.kind,
+        recordPricingMs,
+      });
     },
     blockScanCfg === undefined
       ? undefined
@@ -2897,6 +2918,23 @@ export interface StepBlockResult {
   readonly recordedSubmissions: readonly SerializedDryRunSubmission[];
 }
 
+export interface PublicationObserverTiming {
+  readonly sourceBlock: number;
+  readonly sourceBlockHash: string;
+  readonly generation: number;
+  readonly kind: "baseline" | "delta";
+  readonly complete: boolean;
+  readonly totalMs: number;
+  readonly checkFirstPricesMs: number;
+  readonly catchupTrackerMs: number;
+  readonly pricingListenersMs: number;
+  readonly pricingListenerCount: number;
+  readonly pricingListenerBreakdownMs: readonly number[];
+  readonly syncRadarMs: number;
+  readonly radarDeferred: boolean;
+  readonly continuationCaptureMs: number;
+}
+
 export interface AssembleLiveBlockScanRuntimeInput {
   readonly env?: NodeJS.ProcessEnv;
   readonly cliArgs?: readonly string[];
@@ -2936,6 +2974,7 @@ export interface AssembleLiveBlockScanRuntimeInput {
    * touch, reorg and continuation path) but stops before BlockScan enumeration. */
   readonly pricesOnlyHeads?: boolean;
   readonly onObservedBlockTimestamp?: (timestampSec: number) => void;
+  readonly onPublicationObserverTiming?: (timing: PublicationObserverTiming) => void;
   readonly blind?: {
     readonly enabled: boolean;
     readonly installForkBotVm: boolean;
@@ -3647,6 +3686,8 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
   if (solverInputRecorder) {
     console.log("[searcher/solver-inputs] enabled private complete execution input recording");
   }
+  const hotEngineMode: HotEngineMode = parseHotEngineMode(env.SEARCHER_HOT_ENGINE_MODE);
+  const zombieR2LocalDisabled = shouldDisableZombieR2LocalLoops(hotEngineMode);
   const blockScanRouteTelemetry = await initBlockScanEnumerationSolverTelemetry({
     path: blockScanRouteEventsPath,
     eventsPath: eventContext.path,
@@ -3932,32 +3973,78 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
   };
   let lastSyncedRadarSnapshot: EffectiveMidSnapshot | undefined;
   let searchable = 0;
-  const syncRadarQuotedEdges = (snapshot: EffectiveMidSnapshot, edges: readonly TokenEdge[]): void => {
+  let pendingDeferredRadar:
+    | { readonly snapshot: EffectiveMidSnapshot; readonly edges: readonly TokenEdge[] }
+    | undefined;
+  let deferredRadarScheduled = false;
+  const applyRadarFullRebuild = (
+    snapshot: EffectiveMidSnapshot,
+    edges: readonly TokenEdge[],
+  ): void => {
     try {
       if (snapshot === lastSyncedRadarSnapshot || !snapshot.complete) return;
-      const delta = lastSyncedRadarSnapshot && typeof strictRuntimeRoot.applyRadarQuotedEdgeDelta === "function"
-        ? effectiveSearchPriceMembershipChanges(snapshot, lastSyncedRadarSnapshot, edges)
-        : undefined;
-      if (delta) {
-        strictRuntimeRoot.applyRadarQuotedEdgeDelta(delta.added, delta.removed);
-        searchable += delta.added.length - delta.removed.length;
-      } else {
-        const ids = effectiveSearchPriceIds(snapshot, edges);
-        strictRuntimeRoot.updateRadarQuotedEdges?.(ids);
-        searchable = ids.size;
-      }
+      const ids = effectiveSearchPriceIds(snapshot, edges);
+      strictRuntimeRoot.updateRadarQuotedEdges?.(ids);
+      searchable = ids.size;
       lastSyncedRadarSnapshot = snapshot;
       const current = effectiveMidStatusCounts(snapshot).quoted;
       console.log(`[searcher/search-price-table] ${JSON.stringify({
         sourceBlock: snapshot.source.number, sourceBlockHash: snapshot.source.hash,
         generation: snapshot.source.generation, searchable, current,
-        rankingOnly: searchable - current, incremental: !!delta,
+        rankingOnly: searchable - current, incremental: false,
       })}`);
     } catch {
       /* Diagnostic only. Rebuild from the next complete publication. */
       lastSyncedRadarSnapshot = undefined;
     }
   };
+  const syncRadarQuotedEdges = (
+    snapshot: EffectiveMidSnapshot,
+    edges: readonly TokenEdge[],
+    opts?: { readonly deferHeavyFullRebuild?: boolean },
+  ): boolean => {
+    try {
+      if (snapshot === lastSyncedRadarSnapshot || !snapshot.complete) return false;
+      const delta = lastSyncedRadarSnapshot && typeof strictRuntimeRoot.applyRadarQuotedEdgeDelta === "function"
+        ? effectiveSearchPriceMembershipChanges(snapshot, lastSyncedRadarSnapshot, edges)
+        : undefined;
+      if (delta) {
+        pendingDeferredRadar = undefined;
+        strictRuntimeRoot.applyRadarQuotedEdgeDelta(delta.added, delta.removed);
+        searchable += delta.added.length - delta.removed.length;
+        lastSyncedRadarSnapshot = snapshot;
+        const current = effectiveMidStatusCounts(snapshot).quoted;
+        console.log(`[searcher/search-price-table] ${JSON.stringify({
+          sourceBlock: snapshot.source.number, sourceBlockHash: snapshot.source.hash,
+          generation: snapshot.source.generation, searchable, current,
+          rankingOnly: searchable - current, incremental: true,
+        })}`);
+        return false;
+      }
+      if (opts?.deferHeavyFullRebuild && snapshot.rows.size > 4096) {
+        pendingDeferredRadar = { snapshot, edges };
+        if (!deferredRadarScheduled) {
+          deferredRadarScheduled = true;
+          setImmediate(() => {
+            deferredRadarScheduled = false;
+            const next = pendingDeferredRadar;
+            pendingDeferredRadar = undefined;
+            if (next) applyRadarFullRebuild(next.snapshot, next.edges);
+          });
+        }
+        return true;
+      }
+      applyRadarFullRebuild(snapshot, edges);
+      return false;
+    } catch {
+      /* Diagnostic only. Rebuild from the next complete publication. */
+      lastSyncedRadarSnapshot = undefined;
+      return false;
+    }
+  };
+  let lastPublicationObserverTiming: PublicationObserverTiming | null = null;
+  const logPublicationObserverTiming =
+    env.SEARCHER_STATE_LATENCY_DIAGNOSTICS === "1";
   let pendingFreshStartupDirections: ReadonlySet<string> | undefined;
   let pendingExtraTouchedStateKeys: ReadonlySet<string> | undefined;
   const flashEntryTokens =
@@ -4011,25 +4098,40 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     blockScanCfg,
     skipEffectiveEthView: priceWarmOnly,
     recordPricing: (publication) => {
+      const obsStartedAt = performance.now();
       latestRecordedSnapshotRef = publication.snapshot;
+      let checkFirstPricesMs = 0;
+      let catchupTrackerMs = 0;
+      let pricingListenersMs = 0;
+      let syncRadarMs = 0;
+      let continuationCaptureMs = 0;
+      let radarDeferred = false;
+      const pricingListenerBreakdownMs: number[] = [];
+      const complete = Boolean(publication.snapshot.effectiveMids?.complete);
       if (publication.snapshot.effectiveMids?.complete) {
         pendingFreshStartupDirections = undefined;
         pendingExtraTouchedStateKeys = undefined;
         if (!samplePricesPublished) {
+          const t0 = performance.now();
           checkFirstPrices(
             publication.snapshot.effectiveMids,
             publication.snapshot.graph.edges,
           );
+          checkFirstPricesMs = performance.now() - t0;
           samplePricesPublished = true;
         }
         reconciledCatchupCommitted = true;
+        const tCatchup = performance.now();
         initialCatchupTracker.onPricingRecorded(publication.snapshot);
+        catchupTrackerMs = performance.now() - tCatchup;
         // Wake latency-critical pricing listeners (Backrun overlay + State-Stream/Mempool head)
         // BEFORE diagnostic radar delta syncing and background continuation capture.
         const publishedHeader = verifiedObservedHeaders.peek(
           publication.snapshot.sourceBlockHash,
         );
+        const tListeners = performance.now();
         for (const listener of pricingListeners) {
+          const tOne = performance.now();
           try {
             listener(publication.snapshot, publishedHeader);
           } catch (error) {
@@ -4037,12 +4139,48 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
               `[searcher/pricing-listener] listener failed: ` +
                 `${error instanceof Error ? error.message : String(error)}`,
             );
+          } finally {
+            pricingListenerBreakdownMs.push(
+              Math.round((performance.now() - tOne) * 1000) / 1000,
+            );
           }
         }
-        syncRadarQuotedEdges(publication.snapshot.effectiveMids, publication.snapshot.graph.edges);
+        pricingListenersMs = performance.now() - tListeners;
+        const tRadar = performance.now();
+        radarDeferred = syncRadarQuotedEdges(
+          publication.snapshot.effectiveMids,
+          publication.snapshot.graph.edges,
+          { deferHeavyFullRebuild: true },
+        );
+        syncRadarMs = performance.now() - tRadar;
         if (!priceWarmOnly || priceWarmCompleted) {
+          const tCont = performance.now();
           continuationWriter?.capture({ fromHotRecordPricing: true });
+          continuationCaptureMs = performance.now() - tCont;
         }
+      }
+      const totalMs = performance.now() - obsStartedAt;
+      const round3 = (ms: number): number => Math.round(ms * 1000) / 1000;
+      const timing: PublicationObserverTiming = Object.freeze({
+        sourceBlock: publication.snapshot.sourceBlock,
+        sourceBlockHash: publication.snapshot.sourceBlockHash,
+        generation: publication.snapshot.generation,
+        kind: publication.kind,
+        complete,
+        totalMs: round3(totalMs),
+        checkFirstPricesMs: round3(checkFirstPricesMs),
+        catchupTrackerMs: round3(catchupTrackerMs),
+        pricingListenersMs: round3(pricingListenersMs),
+        pricingListenerCount: pricingListenerBreakdownMs.length,
+        pricingListenerBreakdownMs: Object.freeze(pricingListenerBreakdownMs),
+        syncRadarMs: round3(syncRadarMs),
+        radarDeferred,
+        continuationCaptureMs: round3(continuationCaptureMs),
+      });
+      lastPublicationObserverTiming = timing;
+      input.onPublicationObserverTiming?.(timing);
+      if (logPublicationObserverTiming || totalMs >= 15) {
+        console.log(`[searcher/publication-observer-timing] ${JSON.stringify(timing)}`);
       }
     },
     isPoolSimRejected: (edge) =>
@@ -5975,6 +6113,9 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
     stepBlock,
     updateReadyPackage,
     getRecordedDryRunSubmissions,
+    hotEngineMode,
+    zombieR2LocalDisabled,
+    lastPublicationObserverTiming: () => lastPublicationObserverTiming,
     onPricingPublished,
     waitForInitialPriceCatchup: (signal?: AbortSignal) =>
       initialCatchupTracker.waitForInitialPriceCatchup(signal),

@@ -1,5 +1,6 @@
 import { Worker } from "node:worker_threads";
 import { resolve } from "node:path";
+import { performance } from "node:perf_hooks";
 import type { BlockScanOpportunity } from "./detector/detector.js";
 import type { BlockScanProbeDiagnostic } from
   "./detector/blockscan-candidate-refinement.js";
@@ -12,7 +13,16 @@ import type {
   StrictPricingPublication,
 } from "./strict-current-runtime-coordinator.js";
 import type { RouteVenueMid } from "./venues/mid-readers.js";
-import type { EffectiveMidSnapshot } from "./blockscan-effective-mid.js";
+import type { TokenEdge } from "./planner/token-graph.js";
+import {
+  effectiveHistoricalRankingById,
+  effectiveHistoricalRankingDeltaSince,
+  effectiveMidRowCarried,
+  effectiveNativeChangesSince,
+  type EffectiveHistoricalRankingHint,
+  type EffectiveMidRow,
+  type EffectiveMidSnapshot,
+} from "./blockscan-effective-mid.js";
 
 const DEFAULT_QUEUE_CREDITS = 5;
 // A cold catalog for 646 four-leg routes exceeds 1 MiB. Keep a bounded
@@ -89,6 +99,10 @@ export interface BlockScanRouteWriterTelemetry {
   readonly midDeltas: number;
   readonly droppedMidPublications: number;
   readonly midBytesWritten: number;
+  readonly effectiveBaselines: number;
+  readonly effectiveDeltas: number;
+  readonly effectiveBaselineFallbacks: number;
+  readonly lastRecordPricingMs: number;
 }
 
 export interface InitBlockScanRouteTelemetryOptions {
@@ -157,8 +171,92 @@ interface MidHistoryGap {
   readonly lastDroppedBlock: number;
 }
 
-type RawMidBatch = { readonly effectiveMids?: EffectiveMidSnapshot;
-  readonly rawMidSource?: EffectiveMidSnapshot["source"] } & (
+export interface CompactEffectiveMidRow {
+  readonly edge_id: string;
+  readonly instance_key: string;
+  readonly token_in: string;
+  readonly token_out: string;
+  readonly amount_in: string | null;
+  readonly amount_out: string | null;
+  readonly effective_mid: number | null;
+  readonly status: EffectiveMidRow["status"];
+  readonly quoted_at?: EffectiveMidSnapshot["source"];
+  readonly carried?: true;
+  readonly variant_id?: string;
+}
+
+export interface CompactHistoricalRankingEntry {
+  readonly edge_id: string;
+  readonly instance_key: string;
+  readonly token_in: string;
+  readonly token_out: string;
+  readonly amount_in: string;
+  readonly amount_out: string;
+  readonly effective_mid: number;
+  readonly quoted_at: EffectiveMidSnapshot["source"];
+  readonly receipt_hash: string;
+  readonly variant_id: string;
+}
+
+export interface CompactHistoricalRankingDelta {
+  readonly updates: readonly (readonly [string, CompactHistoricalRankingEntry])[];
+  readonly removals: readonly string[];
+}
+
+export interface CompactEffectiveMidBaselinePayload {
+  readonly encoding: "baseline";
+  readonly source: EffectiveMidSnapshot["source"];
+  readonly reference: EffectiveMidSnapshot["reference"];
+  readonly reference_weth_input: string;
+  readonly complete: boolean;
+  readonly wall_ms: number;
+  readonly blockNumber: number;
+  readonly blockHash: string;
+  readonly nextGeneration: number;
+  readonly graphFingerprint: string;
+  readonly rows: readonly (readonly [string, CompactEffectiveMidRow])[];
+  readonly historical_ranking?: readonly (readonly [string, CompactHistoricalRankingEntry])[];
+}
+
+export interface CompactEffectiveMidDeltaPayload {
+  readonly encoding: "delta";
+  readonly source: EffectiveMidSnapshot["source"];
+  readonly previous_source: EffectiveMidSnapshot["source"];
+  readonly prevGeneration: number;
+  readonly nextGeneration: number;
+  readonly blockNumber: number;
+  readonly blockHash: string;
+  readonly graphFingerprint: string;
+  readonly reference: EffectiveMidSnapshot["reference"];
+  readonly reference_weth_input: string;
+  readonly complete: boolean;
+  readonly wall_ms: number;
+  readonly updates: readonly (readonly [string, CompactEffectiveMidRow])[];
+  readonly removals: readonly string[];
+  readonly historical_ranking_delta?: CompactHistoricalRankingDelta;
+}
+
+export type CompactEffectiveMidPayload =
+  | CompactEffectiveMidBaselinePayload
+  | CompactEffectiveMidDeltaPayload;
+
+interface EffectiveHistoryAnchorState {
+  readonly anchor: MidHistoryAnchor;
+  readonly snapshot: EffectiveMidSnapshot;
+  readonly source: EffectiveMidSnapshot["source"];
+  readonly graphEdges: readonly TokenEdge[] | undefined;
+  readonly rankingById:
+    | ReadonlyMap<
+        string,
+        { readonly hint: EffectiveHistoricalRankingHint; readonly edge: TokenEdge }
+      >
+    | undefined;
+}
+
+type RawMidBatch = {
+  readonly effectivePayload?: CompactEffectiveMidPayload;
+  readonly rawMidSource?: EffectiveMidSnapshot["source"];
+} & (
   | (MidHistoryAnchor & {
       readonly kind: "mid-baseline";
       readonly sequence: number;
@@ -230,6 +328,10 @@ class DisabledBlockScanRouteTelemetry implements BlockScanRouteTelemetrySink {
       midDeltas: 0,
       droppedMidPublications: 0,
       midBytesWritten: 0,
+      effectiveBaselines: 0,
+      effectiveDeltas: 0,
+      effectiveBaselineFallbacks: 0,
+      lastRecordPricingMs: 0,
     });
   }
 }
@@ -442,6 +544,7 @@ class WorkerBlockScanRouteTelemetry implements BlockScanRouteTelemetrySink {
   private pendingGap: RouteGap | null = null;
   private pendingMidGap: MidHistoryGap | null = null;
   private midAnchor: MidHistoryAnchor | null = null;
+  private lastEffective: EffectiveHistoryAnchorState | null = null;
   private scheduled = 0;
   private acknowledged = 0;
   private droppedBatches = 0;
@@ -450,6 +553,10 @@ class WorkerBlockScanRouteTelemetry implements BlockScanRouteTelemetrySink {
   private midDeltas = 0;
   private droppedMidPublications = 0;
   private midBytesWritten = 0;
+  private effectiveBaselines = 0;
+  private effectiveDeltas = 0;
+  private effectiveBaselineFallbacks = 0;
+  private lastRecordPricingMs = 0;
   private warned = false;
   private shutdownResolve: (() => void) | null = null;
   private shutdownTask: Promise<void> | null = null;
@@ -560,30 +667,48 @@ class WorkerBlockScanRouteTelemetry implements BlockScanRouteTelemetrySink {
 
   recordPricing(publication: StrictPricingPublication): void {
     if (!this.midEnabled) return;
+    const startedMs = performance.now();
     const sourceBlock = publication.snapshot.sourceBlock;
-    if (!this.reserve(sourceBlock, "mid")) return;
+    if (!this.reserve(sourceBlock, "mid")) {
+      this.lastRecordPricingMs = performance.now() - startedMs;
+      return;
+    }
     try {
       const snapshot = publication.snapshot;
-      // Effective changes are independent of raw-mid deltas. The worker owns
-      // diffing against its last persisted snapshot and BigInt formatting.
-      const effective = snapshot.effectiveMids === undefined ? {} : {
-        effectiveMids: snapshot.effectiveMids,
-      };
-      const rawReference = snapshot.rawMidSource === undefined ? {} : { rawMidSource: snapshot.rawMidSource };
+      const rawReference = snapshot.rawMidSource === undefined
+        ? {}
+        : { rawMidSource: cloneCanonicalSource(snapshot.rawMidSource) };
       const anchor: MidHistoryAnchor = Object.freeze({
-        generation: publication.snapshot.generation,
+        generation: snapshot.generation,
         sourceBlock,
-        sourceBlockHash: publication.snapshot.sourceBlockHash,
+        sourceBlockHash: snapshot.sourceBlockHash,
         graphFingerprint: publication.graphFingerprint,
       });
+      // Enforce strict continuity and reject reorgs, height/generation regressions,
+      // generation jumps, graph changes, or prior dropped publications.
       const writeDelta = publication.kind === "delta" &&
         this.midAnchor !== null &&
+        this.pendingMidGap === null &&
         publication.previousGeneration === this.midAnchor.generation &&
         publication.previousSourceBlock === this.midAnchor.sourceBlock &&
         publication.previousSourceBlockHash.toLowerCase() ===
           this.midAnchor.sourceBlockHash.toLowerCase() &&
         publication.graphFingerprint === this.midAnchor.graphFingerprint &&
-        this.pendingMidGap === null;
+        sourceBlock >= this.midAnchor.sourceBlock &&
+        snapshot.generation >= this.midAnchor.generation &&
+        (sourceBlock !== this.midAnchor.sourceBlock ||
+          snapshot.sourceBlockHash.toLowerCase() ===
+            this.midAnchor.sourceBlockHash.toLowerCase());
+      const effectiveResult = buildCompactEffectivePayload(
+        publication,
+        anchor,
+        writeDelta,
+        this.lastEffective,
+        this.pendingMidGap !== null,
+      );
+      const effective = effectiveResult.payload === undefined
+        ? {}
+        : { effectivePayload: effectiveResult.payload };
       const batch: RawMidBatch = writeDelta
         ? Object.freeze({
             kind: "mid-delta" as const,
@@ -609,8 +734,15 @@ class WorkerBlockScanRouteTelemetry implements BlockScanRouteTelemetrySink {
           });
       this.pendingMidGap = null;
       this.midAnchor = anchor;
+      this.lastEffective = effectiveResult.nextState;
       if (batch.kind === "mid-baseline") this.midBaselines++;
       else this.midDeltas++;
+      if (effectiveResult.kind === "baseline") {
+        this.effectiveBaselines++;
+        if (effectiveResult.fallback) this.effectiveBaselineFallbacks++;
+      } else if (effectiveResult.kind === "delta") {
+        this.effectiveDeltas++;
+      }
       this.enqueueReserved(batch);
     } catch (error) {
       this.releaseReserved();
@@ -618,6 +750,8 @@ class WorkerBlockScanRouteTelemetry implements BlockScanRouteTelemetrySink {
       this.warnOnce(
         `mid publication rejected: ${error instanceof Error ? error.message : String(error)}`,
       );
+    } finally {
+      this.lastRecordPricingMs = performance.now() - startedMs;
     }
   }
 
@@ -687,6 +821,10 @@ class WorkerBlockScanRouteTelemetry implements BlockScanRouteTelemetrySink {
       midDeltas: this.midDeltas,
       droppedMidPublications: this.droppedMidPublications,
       midBytesWritten: this.midBytesWritten,
+      effectiveBaselines: this.effectiveBaselines,
+      effectiveDeltas: this.effectiveDeltas,
+      effectiveBaselineFallbacks: this.effectiveBaselineFallbacks,
+      lastRecordPricingMs: this.lastRecordPricingMs,
     });
   }
 
@@ -847,6 +985,7 @@ class WorkerBlockScanRouteTelemetry implements BlockScanRouteTelemetrySink {
 
   private recordMidDrop(sourceBlock: number): void {
     this.midAnchor = null;
+    this.lastEffective = null;
     this.droppedMidPublications++;
     const previous = this.pendingMidGap;
     this.pendingMidGap = previous
@@ -1162,4 +1301,446 @@ function validFinish(input: BlockScanRouteTelemetryFinish): boolean {
       (Number.isSafeInteger(input.midSourceBlock) && input.midSourceBlock >= 0)
     ) &&
     ((input.midSourceBlock === null) === (input.midSourceBlockHash === null));
+}
+
+function cloneCanonicalSource(
+  source: EffectiveMidSnapshot["source"],
+): EffectiveMidSnapshot["source"] {
+  return Object.freeze({
+    number: source.number,
+    hash: source.hash,
+    generation: source.generation,
+  });
+}
+
+function sameCanonicalSource(
+  left: EffectiveMidSnapshot["source"],
+  right: EffectiveMidSnapshot["source"],
+): boolean {
+  return (
+    left.number === right.number &&
+    left.generation === right.generation &&
+    left.hash.toLowerCase() === right.hash.toLowerCase()
+  );
+}
+
+function compactEffectiveRow(
+  snapshot: EffectiveMidSnapshot,
+  row: EffectiveMidRow,
+): CompactEffectiveMidRow {
+  const variantId = row.executionVerification?.variantId;
+  return {
+    edge_id: row.edgeId,
+    instance_key: row.instanceKey,
+    token_in: row.tokenIn,
+    token_out: row.tokenOut,
+    amount_in: row.amountIn === null ? null : row.amountIn.toString(),
+    amount_out: row.amountOut === null ? null : row.amountOut.toString(),
+    effective_mid: row.effectiveMid,
+    status: row.status,
+    ...(row.quotedAt === undefined ? {} : {
+      quoted_at: {
+        number: row.quotedAt.number,
+        hash: row.quotedAt.hash,
+        generation: row.quotedAt.generation,
+      },
+    }),
+    ...(effectiveMidRowCarried(snapshot, row) ? { carried: true as const } : {}),
+    ...(variantId === undefined ? {} : { variant_id: variantId }),
+  };
+}
+
+function effectiveRowChangedForHistory(
+  prevSnapshot: EffectiveMidSnapshot,
+  prev: EffectiveMidRow,
+  curSnapshot: EffectiveMidSnapshot,
+  cur: EffectiveMidRow,
+): boolean {
+  if (
+    prev.edgeId !== cur.edgeId ||
+    prev.instanceKey !== cur.instanceKey ||
+    prev.tokenIn !== cur.tokenIn ||
+    prev.tokenOut !== cur.tokenOut ||
+    prev.amountIn !== cur.amountIn ||
+    prev.amountOut !== cur.amountOut ||
+    prev.effectiveMid !== cur.effectiveMid ||
+    prev.status !== cur.status ||
+    prev.executionVerification?.variantId !== cur.executionVerification?.variantId
+  ) {
+    return true;
+  }
+  const prevAt = prev.quotedAt;
+  const curAt = cur.quotedAt;
+  if (prevAt === undefined && curAt === undefined) {
+    return (
+      effectiveMidRowCarried(prevSnapshot, prev) !==
+      effectiveMidRowCarried(curSnapshot, cur)
+    );
+  }
+  if (prevAt === undefined || curAt === undefined) return true;
+  return (
+    prevAt.number !== curAt.number ||
+    prevAt.generation !== curAt.generation ||
+    prevAt.hash !== curAt.hash
+  );
+}
+
+function compactHistoricalRankingEntry(
+  hint: EffectiveHistoricalRankingHint,
+): CompactHistoricalRankingEntry {
+  return {
+    edge_id: hint.edgeId,
+    instance_key: hint.instanceKey,
+    token_in: hint.tokenIn,
+    token_out: hint.tokenOut,
+    amount_in: hint.amountIn.toString(),
+    amount_out: hint.amountOut.toString(),
+    effective_mid: hint.effectiveMid,
+    quoted_at: {
+      number: hint.quotedAt.number,
+      hash: hint.quotedAt.hash,
+      generation: hint.quotedAt.generation,
+    },
+    receipt_hash: hint.receiptHash,
+    variant_id: hint.variantId,
+  };
+}
+
+function historicalRankingHintChanged(
+  prev: EffectiveHistoricalRankingHint,
+  cur: EffectiveHistoricalRankingHint,
+): boolean {
+  return (
+    prev.edgeId !== cur.edgeId ||
+    prev.instanceKey !== cur.instanceKey ||
+    prev.tokenIn !== cur.tokenIn ||
+    prev.tokenOut !== cur.tokenOut ||
+    prev.amountIn !== cur.amountIn ||
+    prev.amountOut !== cur.amountOut ||
+    prev.effectiveMid !== cur.effectiveMid ||
+    prev.receiptHash !== cur.receiptHash ||
+    prev.variantId !== cur.variantId ||
+    prev.quotedAt.number !== cur.quotedAt.number ||
+    prev.quotedAt.generation !== cur.quotedAt.generation ||
+    prev.quotedAt.hash !== cur.quotedAt.hash
+  );
+}
+
+function computeHistoricalRankingDelta(
+  prevRanking: EffectiveHistoryAnchorState["rankingById"],
+  curRanking: EffectiveHistoryAnchorState["rankingById"],
+  snapshot: EffectiveMidSnapshot,
+  graphEdges: readonly TokenEdge[] | undefined,
+  sameGraphEdges: boolean,
+): CompactHistoricalRankingDelta | undefined {
+  if (prevRanking === curRanking) return undefined;
+  const updates: (readonly [string, CompactHistoricalRankingEntry])[] = [];
+  const removals: string[] = [];
+
+  if (
+    sameGraphEdges &&
+    graphEdges !== undefined &&
+    prevRanking !== undefined &&
+    curRanking !== undefined
+  ) {
+    const inspected = effectiveHistoricalRankingDeltaSince(
+      snapshot,
+      graphEdges,
+      prevRanking,
+    );
+    if (inspected !== undefined) {
+      const seen = new Set<string>();
+      for (let i = 0; i < inspected.length; i++) {
+        const id = inspected[i]!;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const prevEntry = prevRanking.get(id);
+        const curEntry = curRanking.get(id);
+        if (curEntry === undefined) {
+          if (prevEntry !== undefined) removals.push(id);
+        } else if (
+          prevEntry === undefined ||
+          (prevEntry.hint !== curEntry.hint &&
+            historicalRankingHintChanged(prevEntry.hint, curEntry.hint))
+        ) {
+          updates.push([id, compactHistoricalRankingEntry(curEntry.hint)]);
+        }
+      }
+      if (updates.length === 0 && removals.length === 0) return undefined;
+      return { updates, removals };
+    }
+  }
+
+  let addedCount = 0;
+  if (curRanking !== undefined) {
+    for (const [id, curEntry] of curRanking) {
+      const prevEntry = prevRanking?.get(id);
+      if (prevEntry === undefined) {
+        addedCount++;
+        updates.push([id, compactHistoricalRankingEntry(curEntry.hint)]);
+      } else if (
+        prevEntry.hint !== curEntry.hint &&
+        historicalRankingHintChanged(prevEntry.hint, curEntry.hint)
+      ) {
+        updates.push([id, compactHistoricalRankingEntry(curEntry.hint)]);
+      }
+    }
+  }
+  const prevSize = prevRanking?.size ?? 0;
+  const curSize = curRanking?.size ?? 0;
+  if (prevRanking !== undefined && prevSize + addedCount !== curSize) {
+    for (const id of prevRanking.keys()) {
+      if (curRanking === undefined || !curRanking.has(id)) {
+        removals.push(id);
+      }
+    }
+  }
+  if (updates.length === 0 && removals.length === 0) return undefined;
+  return { updates, removals };
+}
+
+function buildCompactEffectivePayload(
+  publication: StrictPricingPublication,
+  anchor: MidHistoryAnchor,
+  writeRawDelta: boolean,
+  lastEffective: EffectiveHistoryAnchorState | null,
+  hadPendingGap: boolean,
+): {
+  readonly payload?: CompactEffectiveMidPayload;
+  readonly nextState: EffectiveHistoryAnchorState | null;
+  readonly kind: "none" | "baseline" | "delta";
+  readonly fallback: boolean;
+} {
+  const snapshot = publication.snapshot;
+  const effectiveMids = snapshot.effectiveMids;
+  if (effectiveMids === undefined) {
+    return { nextState: null, kind: "none", fallback: false };
+  }
+  const curSource = cloneCanonicalSource(effectiveMids.source);
+  if (
+    curSource.number !== anchor.sourceBlock ||
+    curSource.generation !== anchor.generation ||
+    curSource.hash.toLowerCase() !== anchor.sourceBlockHash.toLowerCase()
+  ) {
+    throw new Error("effective history source differs from publication");
+  }
+  const graphEdges = snapshot.graph?.edges;
+  const curRankingById = graphEdges !== undefined
+    ? effectiveHistoricalRankingById(effectiveMids, graphEdges)
+    : undefined;
+  const nextState: EffectiveHistoryAnchorState = Object.freeze({
+    anchor,
+    snapshot: effectiveMids,
+    source: curSource,
+    graphEdges,
+    rankingById: curRankingById,
+  });
+
+  const canWriteEffectiveDelta =
+    writeRawDelta &&
+    publication.kind === "delta" &&
+    lastEffective !== null &&
+    lastEffective.anchor.generation === publication.previousGeneration &&
+    lastEffective.anchor.sourceBlock === publication.previousSourceBlock &&
+    lastEffective.anchor.sourceBlockHash.toLowerCase() ===
+      publication.previousSourceBlockHash.toLowerCase() &&
+    lastEffective.anchor.graphFingerprint === publication.graphFingerprint &&
+    sameCanonicalSource(lastEffective.source, {
+      number: publication.previousSourceBlock,
+      hash: publication.previousSourceBlockHash,
+      generation: publication.previousGeneration,
+    });
+
+  if (canWriteEffectiveDelta) {
+    const prevSnapshot = lastEffective.snapshot;
+    const prevRows = prevSnapshot.rows;
+    const curRows = effectiveMids.rows;
+    const updates: (readonly [string, CompactEffectiveMidRow])[] = [];
+    const removals: string[] = [];
+    const sameGraphEdges = graphEdges !== undefined &&
+      lastEffective.graphEdges === graphEdges;
+    const nativeChanges = sameGraphEdges
+      ? effectiveNativeChangesSince(snapshot, prevSnapshot)
+      : undefined;
+
+    if (nativeChanges !== undefined) {
+      for (let i = 0; i < nativeChanges.updates.length; i++) {
+        const [id, row] = nativeChanges.updates[i]!;
+        const prevRow = prevRows.get(id);
+        if (
+          prevRow === undefined ||
+          (prevRow !== row &&
+            effectiveRowChangedForHistory(prevSnapshot, prevRow, effectiveMids, row))
+        ) {
+          updates.push([id, compactEffectiveRow(effectiveMids, row)]);
+        }
+      }
+      for (let i = 0; i < nativeChanges.removals.length; i++) {
+        const id = nativeChanges.removals[i]!;
+        if (prevRows.has(id)) removals.push(id);
+      }
+    } else {
+      let addedCount = 0;
+      curRows.forEach((row, id) => {
+        const prevRow = prevRows.get(id);
+        if (prevRow === undefined) {
+          addedCount++;
+          updates.push([id, compactEffectiveRow(effectiveMids, row)]);
+        } else if (
+          prevRow !== row &&
+          effectiveRowChangedForHistory(prevSnapshot, prevRow, effectiveMids, row)
+        ) {
+          updates.push([id, compactEffectiveRow(effectiveMids, row)]);
+        }
+      });
+      if (prevRows.size + addedCount !== curRows.size) {
+        prevRows.forEach((_row, id) => {
+          if (!curRows.has(id)) removals.push(id);
+        });
+      }
+    }
+
+    const rankingDelta = computeHistoricalRankingDelta(
+      lastEffective.rankingById,
+      curRankingById,
+      effectiveMids,
+      graphEdges,
+      sameGraphEdges,
+    );
+
+    const payload: CompactEffectiveMidDeltaPayload = Object.freeze({
+      encoding: "delta",
+      source: curSource,
+      previous_source: lastEffective.source,
+      prevGeneration: publication.previousGeneration,
+      nextGeneration: anchor.generation,
+      blockNumber: anchor.sourceBlock,
+      blockHash: anchor.sourceBlockHash,
+      graphFingerprint: anchor.graphFingerprint,
+      reference: effectiveMids.reference,
+      reference_weth_input: effectiveMids.referenceWethInput.toString(),
+      complete: effectiveMids.complete,
+      wall_ms: effectiveMids.wallMs,
+      updates: Object.freeze(updates),
+      removals: Object.freeze(removals),
+      ...(rankingDelta === undefined ? {} : { historical_ranking_delta: rankingDelta }),
+    });
+    return { payload, nextState, kind: "delta", fallback: false };
+  }
+
+  const rows: (readonly [string, CompactEffectiveMidRow])[] = [];
+  for (const [edgeId, row] of effectiveMids.rows) {
+    rows.push([edgeId, compactEffectiveRow(effectiveMids, row)]);
+  }
+  const rankingEntries: (readonly [string, CompactHistoricalRankingEntry])[] = [];
+  if (curRankingById !== undefined && curRankingById.size > 0) {
+    for (const [edgeId, entry] of curRankingById) {
+      rankingEntries.push([edgeId, compactHistoricalRankingEntry(entry.hint)]);
+    }
+  }
+  const payload: CompactEffectiveMidBaselinePayload = Object.freeze({
+    encoding: "baseline",
+    source: curSource,
+    reference: effectiveMids.reference,
+    reference_weth_input: effectiveMids.referenceWethInput.toString(),
+    complete: effectiveMids.complete,
+    wall_ms: effectiveMids.wallMs,
+    blockNumber: anchor.sourceBlock,
+    blockHash: anchor.sourceBlockHash,
+    nextGeneration: anchor.generation,
+    graphFingerprint: anchor.graphFingerprint,
+    rows: Object.freeze(rows),
+    ...(rankingEntries.length > 0
+      ? { historical_ranking: Object.freeze(rankingEntries) }
+      : {}),
+  });
+  const fallback =
+    publication.kind === "delta" || hadPendingGap || lastEffective !== null;
+  return { payload, nextState, kind: "baseline", fallback };
+}
+
+/** Replays persisted `effective_historical_ranking` baseline/delta sidecar records
+ * alongside `EffectiveMidHistoryReplay` without altering `EffectiveMidHistoryReplay`. */
+export class HistoricalRankingHistoryReplay {
+  private at: EffectiveMidSnapshot["source"] | null = null;
+  private entries = new Map<string, CompactHistoricalRankingEntry>();
+
+  reset(): void {
+    this.at = null;
+    this.entries.clear();
+  }
+
+  /** Apply one full mid-history JSONL record (`block_scan_mid_baseline` / `block_scan_mid_delta`). */
+  applyRecord(record: Record<string, unknown>): ReadonlyMap<string, CompactHistoricalRankingEntry> | null {
+    const effective = record.effective_mids as Record<string, unknown> | undefined;
+    if (effective === undefined) {
+      this.reset();
+      return null;
+    }
+    const src = effective.source as EffectiveMidSnapshot["source"] | undefined;
+    if (
+      !src ||
+      typeof src !== "object" ||
+      !Number.isSafeInteger(src.number) ||
+      !Number.isSafeInteger(src.generation) ||
+      typeof src.hash !== "string" ||
+      src.hash.length === 0
+    ) {
+      throw new Error("invalid effective history source");
+    }
+    const ranking = record.effective_historical_ranking as Record<string, unknown> | undefined;
+    if (effective.encoding !== "delta") {
+      const next = new Map<string, CompactHistoricalRankingEntry>();
+      if (ranking !== undefined) {
+        if (ranking.encoding !== "baseline" || !Array.isArray(ranking.entries)) {
+          throw new Error("invalid historical ranking baseline");
+        }
+        for (const [edgeId, entry] of ranking.entries as readonly (readonly [string, CompactHistoricalRankingEntry])[]) {
+          if (next.has(edgeId) || entry.edge_id !== edgeId) {
+            throw new Error("invalid historical ranking baseline entry");
+          }
+          next.set(edgeId, entry);
+        }
+      }
+      this.at = src;
+      this.entries = next;
+      return new Map(next);
+    }
+
+    const prev = effective.previous_source as EffectiveMidSnapshot["source"] | undefined;
+    if (this.at === null || !prev || !sameCanonicalSource(prev, this.at)) {
+      throw new Error("historical ranking delta has no matching baseline");
+    }
+    const next = new Map(this.entries);
+    if (ranking !== undefined) {
+      if (
+        ranking.encoding !== "delta" ||
+        !ranking.previous_source ||
+        !sameCanonicalSource(ranking.previous_source as EffectiveMidSnapshot["source"], this.at) ||
+        !Array.isArray(ranking.updates) ||
+        !Array.isArray(ranking.removals)
+      ) {
+        throw new Error("invalid historical ranking delta");
+      }
+      const updated = new Set<string>();
+      for (const [edgeId, entry] of ranking.updates as readonly (readonly [string, CompactHistoricalRankingEntry])[]) {
+        if (updated.has(edgeId) || entry.edge_id !== edgeId) {
+          throw new Error("invalid historical ranking delta update");
+        }
+        updated.add(edgeId);
+        next.set(edgeId, entry);
+      }
+      const removed = new Set<string>();
+      for (const edgeId of ranking.removals as readonly string[]) {
+        if (removed.has(edgeId) || updated.has(edgeId) || !this.entries.has(edgeId)) {
+          throw new Error("invalid historical ranking delta removal");
+        }
+        removed.add(edgeId);
+        next.delete(edgeId);
+      }
+    }
+    this.at = src;
+    this.entries = next;
+    return new Map(next);
+  }
 }

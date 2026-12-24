@@ -12,11 +12,13 @@ import {
 import { dirname, basename, join, resolve } from "node:path";
 import { parentPort, workerData } from "node:worker_threads";
 import type { BlockScanRouteLocator } from "./blockscan-route-identity.js";
-import {
-  effectiveMidPairStatistics,
-  effectiveMidRowCarried,
-  type EffectiveMidSnapshot,
-} from "./blockscan-effective-mid.js";
+import type {
+  CompactEffectiveMidPayload,
+  CompactEffectiveMidRow,
+  CompactHistoricalRankingDelta,
+  CompactHistoricalRankingEntry,
+} from "./blockscan-enumeration-solver-telemetry.js";
+import type { EffectiveMidSnapshot } from "./blockscan-effective-mid.js";
 
 interface WorkerOptions {
   readonly routePath: string;
@@ -89,8 +91,10 @@ interface MidHistoryGap {
   readonly lastDroppedBlock: number;
 }
 
-type RawMidBatch = { readonly effectiveMids?: EffectiveMidSnapshot;
-  readonly rawMidSource?: EffectiveMidSnapshot["source"] } & (
+type RawMidBatch = {
+  readonly effectivePayload?: CompactEffectiveMidPayload;
+  readonly rawMidSource?: EffectiveMidSnapshot["source"];
+} & (
   | (MidHistoryAnchor & {
       readonly kind: "mid-baseline";
       readonly sequence: number;
@@ -128,6 +132,53 @@ const MID_KINDS = new Set([
   "protocol",
 ]);
 
+const EFFECTIVE_STATUSES = new Set([
+  "quoted",
+  "missing-valuation",
+  "unsupported",
+  "quote-failed",
+  "no-output",
+  "cancelled",
+  "disabled-for-run",
+]);
+const EFFECTIVE_REFERENCES = new Set(["gas", "default", "fixed"]);
+const EFFECTIVE_PAIR_THRESHOLD_BPS = 100;
+const EFFECTIVE_PAIR_THRESHOLD_NUM = 10_000n;
+const EFFECTIVE_PAIR_THRESHOLD_DEN = BigInt(10_000 + EFFECTIVE_PAIR_THRESHOLD_BPS);
+
+interface StoredPairQuote {
+  readonly edgeId: string;
+  readonly instanceKey: string;
+  readonly amountIn: bigint;
+  readonly amountOut: bigint;
+}
+
+interface StoredEffectiveRow {
+  readonly edgeId: string;
+  readonly status: string;
+  readonly pairKey: string | null;
+  readonly forward: boolean;
+  readonly quote: StoredPairQuote | null;
+}
+
+interface PairBucket {
+  readonly forward: Map<string, StoredPairQuote>;
+  readonly reverse: Map<string, StoredPairQuote>;
+  comparable: boolean;
+  above: boolean;
+}
+
+interface EffectiveSummaryState {
+  source: EffectiveMidSnapshot["source"];
+  anchor: MidHistoryAnchor;
+  readonly rows: Map<string, StoredEffectiveRow>;
+  readonly byStatus: Record<string, number>;
+  readonly pairBuckets: Map<string, PairBucket>;
+  comparablePairs: number;
+  pairsAboveThreshold: number;
+  readonly historicalRankingKeys: Set<string>;
+}
+
 const options = workerData as WorkerOptions;
 if (!parentPort) {
   throw new Error("route telemetry worker requires parentPort");
@@ -148,7 +199,7 @@ let epoch = 1;
 let epochStartedAtMs = Date.now();
 let fileBytes = 0;
 let midFileBytes = 0;
-let previousEffective: ReturnType<typeof serializeEffectiveMids> | null = null;
+let effectiveState: EffectiveSummaryState | null = null;
 let nextRouteRef = 1;
 let failed = false;
 const catalog = new Map<string, CatalogEntry>();
@@ -451,12 +502,17 @@ async function handleMidBatch(batch: RawMidBatch): Promise<void> {
         updates: batch.updates,
         removals: batch.removals,
       };
-  const effective = batch.effectiveMids === undefined ? null : serializeEffectiveMids(batch.effectiveMids);
+  const stagedEffective = batch.effectivePayload === undefined
+    ? null
+    : stageEffectivePayload(batch, batch.effectivePayload);
   const payload = `${JSON.stringify({
     ...record,
     ...(batch.rawMidSource === undefined ? {} : { raw_mid_source: batch.rawMidSource }),
-    ...(effective === null ? {} : {
-      effective_mids: effectiveHistoryRecord(batch, effective),
+    ...(stagedEffective === null ? {} : {
+      effective_mids: stagedEffective.record,
+      ...(stagedEffective.historicalRankingRecord === undefined
+        ? {}
+        : { effective_historical_ranking: stagedEffective.historicalRankingRecord }),
     }),
   })}\n`;
   const payloadBytes = Buffer.byteLength(payload);
@@ -475,7 +531,8 @@ async function handleMidBatch(batch: RawMidBatch): Promise<void> {
   await midFile.sync();
   midFileBytes += payloadBytes;
   // Advance only after durable append. Missing effective data breaks its chain.
-  previousEffective = effective;
+  if (stagedEffective === null) effectiveState = null;
+  else stagedEffective.commit();
   port.postMessage({
     type: "ack",
     sequence: batch.sequence,
@@ -485,60 +542,368 @@ async function handleMidBatch(batch: RawMidBatch): Promise<void> {
   });
 }
 
-function serializeEffectiveMids(snapshot: EffectiveMidSnapshot) {
-  // Each row retains its actual reference amount and original quote block;
-  // an untouched row is not relabelled with this pass's new gas reference.
-  const summary = effectiveMidPairStatistics(snapshot, 100);
-  return {
-    source: snapshot.source,
-    reference: snapshot.reference,
-    reference_weth_input: snapshot.referenceWethInput.toString(),
-    complete: snapshot.complete,
-    wall_ms: snapshot.wallMs,
-    rows: [...snapshot.rows].map(([edgeId, row]) => [edgeId, {
-      edge_id: row.edgeId,
-      instance_key: row.instanceKey,
-      token_in: row.tokenIn,
-      token_out: row.tokenOut,
-      amount_in: row.amountIn?.toString() ?? null,
-      amount_out: row.amountOut?.toString() ?? null,
-      effective_mid: row.effectiveMid,
+function toStoredEffectiveRow(row: CompactEffectiveMidRow): StoredEffectiveRow {
+  if (
+    row.status === "quoted" &&
+    row.token_in !== row.token_out &&
+    row.amount_in !== null &&
+    row.amount_out !== null
+  ) {
+    const forward = row.token_in < row.token_out;
+    const pairKey = forward
+      ? `${row.token_in}|${row.token_out}`
+      : `${row.token_out}|${row.token_in}`;
+    return {
+      edgeId: row.edge_id,
       status: row.status,
-      ...(row.quotedAt === undefined ? {} : { quoted_at: row.quotedAt }),
-      ...(effectiveMidRowCarried(snapshot, row) ? { carried: true } : {}),
-    }] as const),
-    summary: {
-      directions: summary.directions,
-      quoted: summary.quoted,
-      by_status: summary.byStatus,
-      comparable_pairs: summary.comparablePairs,
-      pairs_above_threshold: summary.pairsAboveThreshold,
-      threshold_bps: summary.thresholdBps,
-    },
+      pairKey,
+      forward,
+      quote: {
+        edgeId: row.edge_id,
+        instanceKey: row.instance_key,
+        amountIn: BigInt(row.amount_in),
+        amountOut: BigInt(row.amount_out),
+      },
+    };
+  }
+  return {
+    edgeId: row.edge_id,
+    status: row.status,
+    pairKey: null,
+    forward: false,
+    quote: null,
   };
 }
 
-function effectiveHistoryRecord(batch: RawMidBatch, current: ReturnType<typeof serializeEffectiveMids>) {
-  const previous = previousEffective;
-  if (batch.kind !== "mid-delta" || previous === null ||
-      previous.source.number !== batch.previousSourceBlock ||
-      previous.source.generation !== batch.previousGeneration ||
-      previous.source.hash.toLowerCase() !== batch.previousSourceBlockHash.toLowerCase()) return current;
-  const { rows, ...metadata } = current;
-  const priorRows = new Map(previous.rows);
-  const updates: typeof rows = [];
-  // Carry is derived from the publication source, not a changed quote.
-  const comparable = (row: typeof rows[number][1]) => {
-    const { carried, ...quote } = row;
-    return JSON.stringify(row.quoted_at === undefined ? row : quote);
-  };
-  for (const entry of rows) {
-    const prior = priorRows.get(entry[0]);
-    if (prior === undefined || comparable(prior) !== comparable(entry[1])) updates.push(entry);
-    priorRows.delete(entry[0]);
+function bestTwoDistinctInstances(
+  side: Iterable<StoredPairQuote>,
+): StoredPairQuote[] {
+  let first: StoredPairQuote | null = null;
+  let second: StoredPairQuote | null = null;
+  for (const row of side) {
+    if (first === null) {
+      first = row;
+      continue;
+    }
+    if (row.instanceKey === first.instanceKey) {
+      if (row.amountOut * first.amountIn > first.amountOut * row.amountIn) {
+        first = row;
+      }
+      continue;
+    }
+    if (row.amountOut * first.amountIn > first.amountOut * row.amountIn) {
+      second = first;
+      first = row;
+      continue;
+    }
+    if (second === null) {
+      second = row;
+      continue;
+    }
+    if (row.instanceKey === second.instanceKey) {
+      if (row.amountOut * second.amountIn > second.amountOut * row.amountIn) {
+        second = row;
+      }
+      continue;
+    }
+    if (row.amountOut * second.amountIn > second.amountOut * row.amountIn) {
+      second = row;
+    }
   }
-  return { ...metadata, encoding: "delta", previous_source: previous.source,
-    updates, removals: [...priorRows.keys()] };
+  if (first === null) return [];
+  return second === null ? [first] : [first, second];
+}
+
+function evaluatePairBucket(bucket: PairBucket): { comparable: boolean; above: boolean } {
+  if (bucket.forward.size === 0 || bucket.reverse.size === 0) {
+    return { comparable: false, above: false };
+  }
+  const bestForward = bestTwoDistinctInstances(bucket.forward.values());
+  const bestReverse = bestTwoDistinctInstances(bucket.reverse.values());
+  let comparable = false;
+  let above = false;
+  for (let i = 0; i < bestForward.length; i++) {
+    const a = bestForward[i]!;
+    for (let j = 0; j < bestReverse.length; j++) {
+      const b = bestReverse[j]!;
+      if (a.instanceKey === b.instanceKey) continue;
+      comparable = true;
+      if (
+        a.amountOut * b.amountOut * EFFECTIVE_PAIR_THRESHOLD_NUM >
+        a.amountIn * b.amountIn * EFFECTIVE_PAIR_THRESHOLD_DEN
+      ) {
+        above = true;
+      }
+    }
+  }
+  return { comparable, above };
+}
+
+function adjustStatusCount(
+  byStatus: Record<string, number>,
+  status: string,
+  delta: number,
+): void {
+  const next = (byStatus[status] ?? 0) + delta;
+  if (next > 0) byStatus[status] = next;
+  else delete byStatus[status];
+}
+
+function stageEffectivePayload(
+  batch: RawMidBatch,
+  payload: CompactEffectiveMidPayload,
+): {
+  readonly record: Record<string, unknown>;
+  readonly historicalRankingRecord?: Record<string, unknown>;
+  readonly commit: () => void;
+} {
+  const anchor: MidHistoryAnchor = {
+    generation: batch.generation,
+    sourceBlock: batch.sourceBlock,
+    sourceBlockHash: batch.sourceBlockHash,
+    graphFingerprint: batch.graphFingerprint,
+  };
+
+  if (payload.encoding === "baseline") {
+    const rows = new Map<string, StoredEffectiveRow>();
+    const byStatus: Record<string, number> = {};
+    const pairBuckets = new Map<string, PairBucket>();
+    for (let i = 0; i < payload.rows.length; i++) {
+      const [edgeId, compactRow] = payload.rows[i]!;
+      const stored = toStoredEffectiveRow(compactRow);
+      rows.set(edgeId, stored);
+      adjustStatusCount(byStatus, stored.status, 1);
+      if (stored.pairKey !== null && stored.quote !== null) {
+        let bucket = pairBuckets.get(stored.pairKey);
+        if (!bucket) {
+          bucket = {
+            forward: new Map(),
+            reverse: new Map(),
+            comparable: false,
+            above: false,
+          };
+          pairBuckets.set(stored.pairKey, bucket);
+        }
+        if (stored.forward) bucket.forward.set(edgeId, stored.quote);
+        else bucket.reverse.set(edgeId, stored.quote);
+      }
+    }
+    let comparablePairs = 0;
+    let pairsAboveThreshold = 0;
+    for (const bucket of pairBuckets.values()) {
+      const stats = evaluatePairBucket(bucket);
+      bucket.comparable = stats.comparable;
+      bucket.above = stats.above;
+      if (stats.comparable) comparablePairs++;
+      if (stats.above) pairsAboveThreshold++;
+    }
+    const historicalRankingKeys = new Set<string>();
+    if (payload.historical_ranking !== undefined) {
+      for (let i = 0; i < payload.historical_ranking.length; i++) {
+        historicalRankingKeys.add(payload.historical_ranking[i]![0]);
+      }
+    }
+    const nextState: EffectiveSummaryState = {
+      source: payload.source,
+      anchor,
+      rows,
+      byStatus,
+      pairBuckets,
+      comparablePairs,
+      pairsAboveThreshold,
+      historicalRankingKeys,
+    };
+    const record: Record<string, unknown> = {
+      source: payload.source,
+      reference: payload.reference,
+      reference_weth_input: payload.reference_weth_input,
+      complete: payload.complete,
+      wall_ms: payload.wall_ms,
+      rows: payload.rows,
+      summary: {
+        directions: rows.size,
+        quoted: byStatus.quoted ?? 0,
+        by_status: byStatus,
+        comparable_pairs: comparablePairs,
+        pairs_above_threshold: pairsAboveThreshold,
+        threshold_bps: EFFECTIVE_PAIR_THRESHOLD_BPS,
+      },
+    };
+    const historicalRankingRecord =
+      payload.historical_ranking !== undefined && payload.historical_ranking.length > 0
+        ? {
+            encoding: "baseline",
+            source: payload.source,
+            entries: payload.historical_ranking,
+          }
+        : undefined;
+    return {
+      record,
+      ...(historicalRankingRecord === undefined ? {} : { historicalRankingRecord }),
+      commit: () => {
+        effectiveState = nextState;
+      },
+    };
+  }
+
+  // Incremental delta path: stage O(dirty) mutations without touching effectiveState
+  // until durable append succeeds.
+  const current = effectiveState;
+  if (!current) {
+    throw new Error("effective history delta has no matching baseline");
+  }
+  const stagedByStatus: Record<string, number> = { ...current.byStatus };
+  const touchedBuckets = new Map<string, PairBucket>();
+  const getStagedBucket = (pairKey: string): PairBucket => {
+    let staged = touchedBuckets.get(pairKey);
+    if (staged) return staged;
+    const existing = current.pairBuckets.get(pairKey);
+    staged = existing
+      ? {
+          forward: new Map(existing.forward),
+          reverse: new Map(existing.reverse),
+          comparable: existing.comparable,
+          above: existing.above,
+        }
+      : {
+          forward: new Map(),
+          reverse: new Map(),
+          comparable: false,
+          above: false,
+        };
+    touchedBuckets.set(pairKey, staged);
+    return staged;
+  };
+
+  let nextDirections = current.rows.size;
+  const stagedRowUpdates: Array<readonly [string, StoredEffectiveRow]> = [];
+  for (let i = 0; i < payload.updates.length; i++) {
+    const [edgeId, compactRow] = payload.updates[i]!;
+    const prevRow = current.rows.get(edgeId);
+    const nextRow = toStoredEffectiveRow(compactRow);
+    stagedRowUpdates.push([edgeId, nextRow]);
+    if (prevRow !== undefined) {
+      if (prevRow.status !== nextRow.status) {
+        adjustStatusCount(stagedByStatus, prevRow.status, -1);
+        adjustStatusCount(stagedByStatus, nextRow.status, 1);
+      }
+      if (prevRow.pairKey !== null) {
+        const bucket = getStagedBucket(prevRow.pairKey);
+        if (prevRow.forward) bucket.forward.delete(edgeId);
+        else bucket.reverse.delete(edgeId);
+      }
+    } else {
+      nextDirections++;
+      adjustStatusCount(stagedByStatus, nextRow.status, 1);
+    }
+    if (nextRow.pairKey !== null && nextRow.quote !== null) {
+      const bucket = getStagedBucket(nextRow.pairKey);
+      if (nextRow.forward) bucket.forward.set(edgeId, nextRow.quote);
+      else bucket.reverse.set(edgeId, nextRow.quote);
+    }
+  }
+
+  for (let i = 0; i < payload.removals.length; i++) {
+    const edgeId = payload.removals[i]!;
+    const prevRow = current.rows.get(edgeId);
+    if (prevRow === undefined) {
+      throw new Error("effective history delta removal missing from baseline");
+    }
+    nextDirections--;
+    adjustStatusCount(stagedByStatus, prevRow.status, -1);
+    if (prevRow.pairKey !== null) {
+      const bucket = getStagedBucket(prevRow.pairKey);
+      if (prevRow.forward) bucket.forward.delete(edgeId);
+      else bucket.reverse.delete(edgeId);
+    }
+  }
+
+  let nextComparablePairs = current.comparablePairs;
+  let nextPairsAboveThreshold = current.pairsAboveThreshold;
+  for (const [pairKey, bucket] of touchedBuckets) {
+    const prevBucket = current.pairBuckets.get(pairKey);
+    if (prevBucket?.comparable) nextComparablePairs--;
+    if (prevBucket?.above) nextPairsAboveThreshold--;
+    const stats = evaluatePairBucket(bucket);
+    bucket.comparable = stats.comparable;
+    bucket.above = stats.above;
+    if (stats.comparable) nextComparablePairs++;
+    if (stats.above) nextPairsAboveThreshold++;
+  }
+
+  const hasRankingDelta =
+    payload.historical_ranking_delta !== undefined &&
+    (payload.historical_ranking_delta.updates.length > 0 ||
+      payload.historical_ranking_delta.removals.length > 0);
+  const record: Record<string, unknown> = {
+    source: payload.source,
+    reference: payload.reference,
+    reference_weth_input: payload.reference_weth_input,
+    complete: payload.complete,
+    wall_ms: payload.wall_ms,
+    summary: {
+      directions: nextDirections,
+      quoted: stagedByStatus.quoted ?? 0,
+      by_status: stagedByStatus,
+      comparable_pairs: nextComparablePairs,
+      pairs_above_threshold: nextPairsAboveThreshold,
+      threshold_bps: EFFECTIVE_PAIR_THRESHOLD_BPS,
+    },
+    encoding: "delta",
+    previous_source: payload.previous_source,
+    updates: payload.updates,
+    removals: payload.removals,
+  };
+  const historicalRankingRecord = hasRankingDelta
+    ? {
+        encoding: "delta",
+        source: payload.source,
+        previous_source: payload.previous_source,
+        updates: payload.historical_ranking_delta!.updates,
+        removals: payload.historical_ranking_delta!.removals,
+      }
+    : undefined;
+
+  return {
+    record,
+    ...(historicalRankingRecord === undefined ? {} : { historicalRankingRecord }),
+    commit: () => {
+      current.source = payload.source;
+      current.anchor = anchor;
+      for (let i = 0; i < stagedRowUpdates.length; i++) {
+        const [edgeId, nextRow] = stagedRowUpdates[i]!;
+        current.rows.set(edgeId, nextRow);
+      }
+      for (let i = 0; i < payload.removals.length; i++) {
+        current.rows.delete(payload.removals[i]!);
+      }
+      for (const key of Object.keys(current.byStatus)) delete current.byStatus[key];
+      for (const [status, count] of Object.entries(stagedByStatus)) {
+        current.byStatus[status] = count;
+      }
+      for (const [pairKey, bucket] of touchedBuckets) {
+        if (bucket.forward.size === 0 && bucket.reverse.size === 0) {
+          current.pairBuckets.delete(pairKey);
+        } else {
+          current.pairBuckets.set(pairKey, bucket);
+        }
+      }
+      current.comparablePairs = nextComparablePairs;
+      current.pairsAboveThreshold = nextPairsAboveThreshold;
+      if (payload.historical_ranking_delta !== undefined) {
+        for (let i = 0; i < payload.historical_ranking_delta.updates.length; i++) {
+          current.historicalRankingKeys.add(
+            payload.historical_ranking_delta.updates[i]![0],
+          );
+        }
+        for (let i = 0; i < payload.historical_ranking_delta.removals.length; i++) {
+          current.historicalRankingKeys.delete(
+            payload.historical_ranking_delta.removals[i]!,
+          );
+        }
+      }
+    },
+  };
 }
 
 async function resetEpoch(now: number): Promise<void> {
@@ -764,11 +1129,8 @@ function validateMidBatch(batch: RawMidBatch): void {
     throw new Error("invalid mid history source anchor");
   }
   const rawSource = batch.rawMidSource;
-  const effectiveSource = batch.effectiveMids?.source;
-  if (effectiveSource !== undefined && (effectiveSource.number !== batch.sourceBlock ||
-      effectiveSource.generation !== batch.generation ||
-      effectiveSource.hash.toLowerCase() !== batch.sourceBlockHash.toLowerCase())) {
-    throw new Error("effective history source differs from publication");
+  if (batch.effectivePayload !== undefined) {
+    validateEffectivePayload(batch, batch.effectivePayload);
   }
   if (rawSource !== undefined && (
     !Number.isSafeInteger(rawSource.number) || rawSource.number < 0 || rawSource.number > batch.sourceBlock ||
@@ -857,6 +1219,231 @@ function validMid(mid: CompactRouteVenueMid): boolean {
 function validOptionalIntegerString(value: unknown): boolean {
   return value === undefined ||
     (typeof value === "string" && /^(0|[1-9][0-9]*)$/.test(value));
+}
+
+function validIntegerString(value: unknown): value is string {
+  return typeof value === "string" && /^(0|[1-9][0-9]*)$/.test(value);
+}
+
+function validCanonicalSource(
+  value: unknown,
+): value is EffectiveMidSnapshot["source"] {
+  return (
+    isRecord(value) &&
+    Number.isSafeInteger(value.number) &&
+    value.number >= 0 &&
+    Number.isSafeInteger(value.generation) &&
+    value.generation >= 0 &&
+    validText(value.hash, 128)
+  );
+}
+
+function sameCanonicalSource(
+  left: EffectiveMidSnapshot["source"],
+  right: EffectiveMidSnapshot["source"],
+): boolean {
+  return (
+    left.number === right.number &&
+    left.generation === right.generation &&
+    left.hash.toLowerCase() === right.hash.toLowerCase()
+  );
+}
+
+function validateCompactEffectiveEntries(
+  entries: readonly (readonly [string, CompactEffectiveMidRow])[],
+): Set<string> {
+  const keys = new Set<string>();
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (!Array.isArray(entry) || entry.length !== 2) {
+      throw new Error("invalid effective history row entry");
+    }
+    const [edgeId, row] = entry;
+    if (
+      !validText(edgeId, 1_024) ||
+      keys.has(edgeId) ||
+      !isRecord(row) ||
+      row.edge_id !== edgeId ||
+      !validText(row.instance_key, 1_024) ||
+      !validText(row.token_in, 256) ||
+      !validText(row.token_out, 256) ||
+      (row.amount_in !== null && !validIntegerString(row.amount_in)) ||
+      (row.amount_out !== null && !validIntegerString(row.amount_out)) ||
+      (row.effective_mid !== null &&
+        (typeof row.effective_mid !== "number" || !Number.isFinite(row.effective_mid))) ||
+      typeof row.status !== "string" ||
+      !EFFECTIVE_STATUSES.has(row.status) ||
+      (row.status === "quoted" && (row.amount_in === null || row.amount_out === null)) ||
+      (row.quoted_at !== undefined && !validCanonicalSource(row.quoted_at)) ||
+      (row.carried !== undefined && row.carried !== true) ||
+      (row.variant_id !== undefined && !validText(row.variant_id, 256))
+    ) {
+      throw new Error("invalid effective history row");
+    }
+    keys.add(edgeId);
+  }
+  return keys;
+}
+
+function validateHistoricalRankingEntries(
+  entries: readonly (readonly [string, CompactHistoricalRankingEntry])[],
+): Set<string> {
+  const keys = new Set<string>();
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (!Array.isArray(entry) || entry.length !== 2) {
+      throw new Error("invalid historical ranking entry");
+    }
+    const [edgeId, row] = entry;
+    if (
+      !validText(edgeId, 1_024) ||
+      keys.has(edgeId) ||
+      !isRecord(row) ||
+      row.edge_id !== edgeId ||
+      !validText(row.instance_key, 1_024) ||
+      !validText(row.token_in, 256) ||
+      !validText(row.token_out, 256) ||
+      !validIntegerString(row.amount_in) ||
+      !validIntegerString(row.amount_out) ||
+      typeof row.effective_mid !== "number" ||
+      !Number.isFinite(row.effective_mid) ||
+      !validCanonicalSource(row.quoted_at) ||
+      !validText(row.receipt_hash, 256) ||
+      !validText(row.variant_id, 256)
+    ) {
+      throw new Error("invalid historical ranking entry");
+    }
+    keys.add(edgeId);
+  }
+  return keys;
+}
+
+function validateHistoricalRankingDelta(
+  delta: CompactHistoricalRankingDelta,
+  existingKeys: ReadonlySet<string>,
+): void {
+  if (
+    !isRecord(delta) ||
+    !Array.isArray(delta.updates) ||
+    !Array.isArray(delta.removals) ||
+    delta.updates.length + delta.removals.length > MAX_MID_ENTRIES
+  ) {
+    throw new Error("invalid historical ranking delta");
+  }
+  const updated = validateHistoricalRankingEntries(delta.updates);
+  const removed = new Set<string>();
+  for (let i = 0; i < delta.removals.length; i++) {
+    const edgeId = delta.removals[i];
+    if (
+      !validText(edgeId, 1_024) ||
+      removed.has(edgeId) ||
+      updated.has(edgeId) ||
+      !existingKeys.has(edgeId)
+    ) {
+      throw new Error("invalid historical ranking delta removal");
+    }
+    removed.add(edgeId);
+  }
+}
+
+function validateEffectivePayload(
+  batch: RawMidBatch,
+  payload: CompactEffectiveMidPayload,
+): void {
+  if (!isRecord(payload) || !validCanonicalSource(payload.source)) {
+    throw new Error("invalid effective history payload");
+  }
+  if (
+    payload.source.number !== batch.sourceBlock ||
+    payload.source.generation !== batch.generation ||
+    payload.source.hash.toLowerCase() !== batch.sourceBlockHash.toLowerCase() ||
+    payload.blockNumber !== batch.sourceBlock ||
+    payload.nextGeneration !== batch.generation ||
+    !validText(payload.blockHash, 128) ||
+    payload.blockHash.toLowerCase() !== batch.sourceBlockHash.toLowerCase() ||
+    payload.graphFingerprint !== batch.graphFingerprint
+  ) {
+    throw new Error("effective history source differs from publication");
+  }
+  if (
+    typeof payload.reference !== "string" ||
+    !EFFECTIVE_REFERENCES.has(payload.reference) ||
+    !validIntegerString(payload.reference_weth_input) ||
+    typeof payload.complete !== "boolean" ||
+    typeof payload.wall_ms !== "number" ||
+    !Number.isFinite(payload.wall_ms)
+  ) {
+    throw new Error("invalid effective history metadata");
+  }
+
+  if (payload.encoding === "baseline") {
+    if (!Array.isArray(payload.rows) || payload.rows.length > MAX_MID_ENTRIES) {
+      throw new Error("invalid effective history baseline size");
+    }
+    validateCompactEffectiveEntries(payload.rows);
+    if (payload.historical_ranking !== undefined) {
+      if (
+        !Array.isArray(payload.historical_ranking) ||
+        payload.historical_ranking.length > MAX_MID_ENTRIES
+      ) {
+        throw new Error("invalid historical ranking baseline size");
+      }
+      validateHistoricalRankingEntries(payload.historical_ranking);
+    }
+    return;
+  }
+
+  if (payload.encoding !== "delta") {
+    throw new Error("unsupported effective history encoding");
+  }
+  if (batch.kind !== "mid-delta") {
+    throw new Error("effective history delta requires mid-delta publication");
+  }
+  if (
+    !validCanonicalSource(payload.previous_source) ||
+    payload.prevGeneration !== batch.previousGeneration ||
+    payload.previous_source.number !== batch.previousSourceBlock ||
+    payload.previous_source.generation !== batch.previousGeneration ||
+    payload.previous_source.hash.toLowerCase() !==
+      batch.previousSourceBlockHash.toLowerCase()
+  ) {
+    throw new Error("effective history delta anchor mismatch");
+  }
+  if (
+    effectiveState === null ||
+    !sameCanonicalSource(effectiveState.source, payload.previous_source) ||
+    effectiveState.anchor.generation !== payload.prevGeneration ||
+    effectiveState.anchor.graphFingerprint !== payload.graphFingerprint
+  ) {
+    throw new Error("effective history delta has no matching baseline");
+  }
+  if (
+    !Array.isArray(payload.updates) ||
+    !Array.isArray(payload.removals) ||
+    payload.updates.length + payload.removals.length > MAX_MID_ENTRIES
+  ) {
+    throw new Error("invalid effective history delta size");
+  }
+  const updated = validateCompactEffectiveEntries(payload.updates);
+  const removed = new Set<string>();
+  for (let i = 0; i < payload.removals.length; i++) {
+    const edgeId = payload.removals[i];
+    if (
+      !validText(edgeId, 1_024) ||
+      removed.has(edgeId) ||
+      updated.has(edgeId) ||
+      !effectiveState.rows.has(edgeId)
+    ) {
+      throw new Error("invalid effective history delta removal");
+    }
+    removed.add(edgeId);
+  }
+  if (payload.historical_ranking_delta !== undefined) {
+    validateHistoricalRankingDelta(
+      payload.historical_ranking_delta,
+      effectiveState.historicalRankingKeys,
+    );
+  }
 }
 
 function validCompactExactDiagnostics(

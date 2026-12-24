@@ -247,6 +247,42 @@ export interface NativeAsyncOverlayResult {
   readonly cycles: readonly NativeAsyncOverlayCycle[];
 }
 
+export interface NativePrewarmEndpointTokenPairs {
+  readonly tokenId: number;
+  readonly buySlots: Uint32Array | readonly number[];
+  readonly sellSlots: Uint32Array | readonly number[];
+  readonly spreads?: Float64Array | readonly number[];
+}
+
+export interface NativePrewarmEndpointSignalsResult {
+  readonly tokens?: readonly NativePrewarmEndpointTokenPairs[];
+  readonly tokenIds?: Uint32Array | readonly number[];
+  readonly pairOffsets?: Uint32Array | readonly number[];
+  readonly buySlots?: Uint32Array | readonly number[];
+  readonly sellSlots?: Uint32Array | readonly number[];
+  readonly spreads?: Float64Array | readonly number[];
+  readonly warmedTokens?: number;
+}
+
+export interface NativeEndpointPrewarmRequest {
+  readonly session: NativeJointGraphSession;
+  readonly hubTokenIds: Uint32Array;
+  readonly hubTokens: readonly string[];
+  readonly fundingTokenIds: Uint32Array;
+  readonly maxPairsPerToken: number;
+  readonly generation: number;
+  readonly sourceBlock: number;
+}
+
+export type NativeEndpointPrewarmDelegate = (
+  request: NativeEndpointPrewarmRequest,
+) =>
+  | NativePrewarmEndpointSignalsResult
+  | number
+  | null
+  | undefined
+  | Promise<NativePrewarmEndpointSignalsResult | number | null | undefined>;
+
 export interface NativeJointGraphSession {
   resetSlots?(input: Record<string, unknown>): void;
   updateSlots?(input: Record<string, unknown>): boolean | void;
@@ -259,6 +295,12 @@ export interface NativeJointGraphSession {
   getClosureCorePools?(maxPools?: number): Uint32Array | readonly number[];
   enumerateWithFrozenClosure?(input: Record<string, unknown>, onCycle: (indices: number[], num: bigint, den: bigint) => void): unknown;
   enumerateWithFrozenClosureAsync?(input: Record<string, unknown>): Promise<NativeAsyncOverlayResult>;
+  prewarmEndpointSignals?(
+    input: Record<string, unknown>,
+  ): NativePrewarmEndpointSignalsResult | number | null | undefined;
+  prewarmEndpointSignalsAsync?(
+    input: Record<string, unknown>,
+  ): Promise<NativePrewarmEndpointSignalsResult | number | null | undefined>;
 }
 
 interface NativeAddon {
@@ -512,6 +554,7 @@ function refineMultiCoinLpConflictRecords(records: readonly BackrunEdgeRecord[])
 export class BackrunOverlayGraph {
   readonly hopTokensPerStep: number;
   private readonly sessionFactory?: () => NativeJointGraphSession;
+  private nativeEndpointPrewarmDelegate?: NativeEndpointPrewarmDelegate;
 
   private session: NativeJointGraphSession | undefined;
   private stagingSession: NativeJointGraphSession | undefined;
@@ -570,6 +613,14 @@ export class BackrunOverlayGraph {
       }
     | undefined;
   private lastClosureCorePoolAddresses: readonly string[] = [];
+  private sortedTokensByDegree: readonly string[] = [];
+  private cachedFallbackCorePools?: {
+    readonly rev: number;
+    readonly regRev: number;
+    readonly cap: number;
+    readonly addrs: readonly string[];
+  };
+  private lastApplyPricingElapsedMs = 0;
   private readonly enumerateObservers = new Set<(res: OverlayEnumerateResult) => void>();
 
   private readonly buyOffersByToken = new Map<string, Map<string, Offer>>();
@@ -602,12 +653,39 @@ export class BackrunOverlayGraph {
   private sourceBlockHash = "";
   private sourceGeneration = 0;
 
-  constructor(input: { readonly hopTokensPerStep?: number; readonly sessionFactory?: () => NativeJointGraphSession } = {}) {
+  constructor(
+    input: {
+      readonly hopTokensPerStep?: number;
+      readonly sessionFactory?: () => NativeJointGraphSession;
+      readonly nativeEndpointPrewarmDelegate?: NativeEndpointPrewarmDelegate;
+    } = {},
+  ) {
     // Backrun seeds only a handful of victim-local signals, so it keeps every
     // neighbor (0 = no top-K eviction) for full recall. This is the backrun
     // enumeration policy, not a property of the shared pricing table.
     this.hopTokensPerStep = input.hopTokensPerStep ?? 0;
     this.sessionFactory = input.sessionFactory;
+    this.nativeEndpointPrewarmDelegate = input.nativeEndpointPrewarmDelegate;
+  }
+
+  /** Optional hook to delegate `prewarmEndpointSignals` to Rust `JointGraphSession`. */
+  setNativeEndpointPrewarmDelegate(delegate: NativeEndpointPrewarmDelegate | undefined): void {
+    this.nativeEndpointPrewarmDelegate = delegate;
+  }
+
+  /** Whether a Rust `prewarmEndpointSignals` method or explicit native delegate is wired. */
+  get supportsNativeEndpointPrewarm(): boolean {
+    return (
+      this.nativeEndpointPrewarmDelegate !== undefined ||
+      (this.session !== undefined &&
+        (typeof this.session.prewarmEndpointSignalsAsync === "function" ||
+          typeof this.session.prewarmEndpointSignals === "function"))
+    );
+  }
+
+  /** Last `applyPricing` wall duration in milliseconds. */
+  get lastApplyPricingMs(): number {
+    return this.lastApplyPricingElapsedMs;
   }
 
   get edgeCount(): number {
@@ -1187,13 +1265,22 @@ export class BackrunOverlayGraph {
 
     // Graceful fallback when native closure binding is absent or closure has <2 hubs:
     // rank quoted base-graph pools connecting dynamic hub tokens (or top-degree tokens).
+    const cachedFallback = this.cachedFallbackCorePools;
+    if (
+      cachedFallback &&
+      cachedFallback.rev === this.closureBaseRevision &&
+      cachedFallback.regRev === this.closureHubRegistryRevision &&
+      cachedFallback.cap >= cap
+    ) {
+      return cachedFallback.addrs.length <= cap
+        ? cachedFallback.addrs
+        : Object.freeze(cachedFallback.addrs.slice(0, cap));
+    }
     const hubSet = new Set<string>(this.getClosureHubTokens());
     if (hubSet.size < 2) {
-      const degree = new Map<string, number>();
-      for (const [t, out] of this.outgoingEdgesByToken) degree.set(t, out.length);
-      for (const [t, inc] of this.incomingEdgesByToken) degree.set(t, (degree.get(t) ?? 0) + inc.length);
-      for (const [t] of [...degree].sort((a, b) => b[1] - a[1]).slice(0, 8)) {
-        hubSet.add(t);
+      const topLimit = Math.min(8, this.sortedTokensByDegree.length);
+      for (let i = 0; i < topLimit; i++) {
+        hubSet.add(this.sortedTokensByDegree[i]!);
       }
     }
     const scores = new Map<string, number>();
@@ -1208,12 +1295,19 @@ export class BackrunOverlayGraph {
       const weight = inHub && outHub ? 4 : 1;
       scores.set(addr, (scores.get(addr) ?? 0) + weight);
     }
-    return Object.freeze(
+    const ranked = Object.freeze(
       [...scores.entries()]
         .sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : a[0].localeCompare(b[0])))
         .slice(0, cap)
         .map(([addr]) => addr),
     );
+    this.cachedFallbackCorePools = {
+      rev: this.closureBaseRevision,
+      regRev: this.closureHubRegistryRevision,
+      cap,
+      addrs: ranked,
+    };
+    return ranked;
   }
 
   private liquidityHubs: readonly string[] = [];
@@ -1522,6 +1616,8 @@ export class BackrunOverlayGraph {
    * topology change) rebuilds the session; later calls push only changed rows.
    */
   applyPricing(pricing: EffectiveEnumerationPricing): ApplyPricingResult {
+    const startedMs = performance.now();
+    try {
     const edges = pricing.graph.edges;
     const rebuild = this.session === undefined || this.graphEdges !== edges;
     const mode: ApplyPricingResult["mode"] = this.session === undefined ? "initial" : rebuild ? "rebuild" : "delta";
@@ -1583,6 +1679,9 @@ export class BackrunOverlayGraph {
     this.sourceGeneration = pricing.generation;
     this.appliedPricing = pricing.effectiveMids;
     return { mode: !rebuild && !applied && !removed ? "unchanged" : mode, applied, removed, sourceBlock: this.sourceBlock };
+    } finally {
+      this.lastApplyPricingElapsedMs = performance.now() - startedMs;
+    }
   }
 
   private resetState(): void {
@@ -1592,6 +1691,8 @@ export class BackrunOverlayGraph {
     this.slotRecycleRevision++;
     this.publicQuotes.clear();
     this.liquidityHubs = [];
+    this.sortedTokensByDegree = [];
+    this.cachedFallbackCorePools = undefined;
     this.edgesById.clear();
     this.edgesByResource.clear();
     this.quotesById.clear();
@@ -1721,6 +1822,16 @@ export class BackrunOverlayGraph {
         }
       }
     }
+    const degreeByToken = new Map<string, number>();
+    for (const [t, out] of this.outgoingEdgesByToken) degreeByToken.set(t, out.length);
+    for (const [t, inc] of this.incomingEdgesByToken) {
+      degreeByToken.set(t, (degreeByToken.get(t) ?? 0) + inc.length);
+    }
+    this.sortedTokensByDegree = Object.freeze(
+      [...degreeByToken]
+        .sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+        .map(([t]) => t),
+    );
     this.graphEdges = edges;
     this.refIndex = new DirectedRateReferenceIndex(
       routable,
@@ -2087,19 +2198,102 @@ export class BackrunOverlayGraph {
   }
 
   /**
+   * Hydrates JS `endpointPairsCache` from a native Rust `prewarmEndpointSignals` response.
+   * Returns `{ handled, hydratedTokens }` where `handled` is true iff the native call
+   * fulfilled prewarming (either by hydrating explicit per-token pairs or reporting an
+   * internal native warm count).
+   */
+  private hydrateEndpointPairsFromNative(
+    raw: NativePrewarmEndpointSignalsResult | number | null | undefined,
+  ): { readonly handled: boolean; readonly hydratedTokens: number } {
+    if (raw === null || raw === undefined) return { handled: false, hydratedTokens: 0 };
+    if (typeof raw === "number") {
+      return Number.isFinite(raw) && raw >= 0
+        ? { handled: true, hydratedTokens: Math.trunc(raw) }
+        : { handled: false, hydratedTokens: 0 };
+    }
+    const hydrateToken = (
+      tokenId: number,
+      buySlots: Uint32Array | readonly number[],
+      sellSlots: Uint32Array | readonly number[],
+      spreads?: Float64Array | readonly number[],
+      startIdx = 0,
+      endIdx = Math.min(buySlots.length, sellSlots.length),
+    ): boolean => {
+      const tokenAddr = this.tokenNames[tokenId];
+      if (!tokenAddr) return false;
+      const pairs: EndpointPair[] = [];
+      const limit = Math.min(endIdx, startIdx + ENDPOINT_PAIRS_CACHE_LIMIT);
+      for (let j = startIdx; j < limit; j++) {
+        const bSlot = buySlots[j]!;
+        const sSlot = sellSlots[j]!;
+        const bEdgeId = this.edgeIdBySlot[bSlot];
+        const sEdgeId = this.edgeIdBySlot[sSlot];
+        if (!bEdgeId || !sEdgeId || bEdgeId === sEdgeId) continue;
+        const bEdge = this.edgesById.get(bEdgeId);
+        const sEdge = this.edgesById.get(sEdgeId);
+        if (!bEdge || !sEdge) continue;
+        const bOffer = this.buyOffersByToken.get(bEdge.tokenOut)?.get(bEdgeId);
+        const sOffer = this.sellOffersByToken.get(sEdge.tokenIn)?.get(sEdgeId);
+        if (!bOffer || !sOffer) continue;
+        const rawSpread = spreads !== undefined ? spreads[j] : undefined;
+        const spread =
+          rawSpread !== undefined && Number.isFinite(rawSpread) && rawSpread > 0
+            ? rawSpread
+            : sOffer.priceFloat / bOffer.priceFloat;
+        pairs.push({ b: bOffer, s: sOffer, spread });
+      }
+      this.endpointPairsCache.set(tokenAddr, Object.freeze(pairs));
+      return true;
+    };
+
+    if (Array.isArray(raw.tokens)) {
+      let hydratedTokens = 0;
+      for (let i = 0; i < raw.tokens.length; i++) {
+        const entry = raw.tokens[i]!;
+        if (hydrateToken(entry.tokenId, entry.buySlots, entry.sellSlots, entry.spreads)) {
+          hydratedTokens++;
+        }
+      }
+      return { handled: true, hydratedTokens };
+    }
+    if (
+      raw.tokenIds !== undefined &&
+      raw.pairOffsets !== undefined &&
+      raw.buySlots !== undefined &&
+      raw.sellSlots !== undefined
+    ) {
+      let hydratedTokens = 0;
+      const count = Math.min(raw.tokenIds.length, Math.max(0, raw.pairOffsets.length - 1));
+      for (let i = 0; i < count; i++) {
+        const start = raw.pairOffsets[i]!;
+        const end = raw.pairOffsets[i + 1]!;
+        if (hydrateToken(raw.tokenIds[i]!, raw.buySlots, raw.sellSlots, raw.spreads, start, end)) {
+          hydratedTokens++;
+        }
+      }
+      return { handled: true, hydratedTokens };
+    }
+    if (typeof raw.warmedTokens === "number" && Number.isFinite(raw.warmedTokens) && raw.warmedTokens >= 0) {
+      return { handled: true, hydratedTokens: Math.trunc(raw.warmedTokens) };
+    }
+    return { handled: false, hydratedTokens: 0 };
+  }
+
+  /**
    * Precompute endpoint spreads for the highest-degree tokens of the current
-   * pricing generation (the block path, off the per-victim path). Yields between
-   * tokens and edge chunks so live frames arriving meanwhile are never stalled.
+   * pricing generation (the block path, off the per-victim path). Uses cached
+   * degree order from `rebuild()`, delegates to Rust `JointGraphSession` when
+   * wired, and yields between tokens and edge chunks when falling back to JS.
    */
   async prewarmEndpointSignals(maxTokens = 8): Promise<number> {
     const generation = this.sourceGeneration;
     const block = this.sourceBlock;
-    const degree = new Map<string, number>();
-    for (const [t, out] of this.outgoingEdgesByToken) degree.set(t, out.length);
-    for (const [t, inc] of this.incomingEdgesByToken) degree.set(t, (degree.get(t) ?? 0) + inc.length);
-    const sortedByDegree = [...degree].sort((a, b) => b[1] - a[1]);
-    this.liquidityHubs = sortedByDegree.slice(0, Math.max(8, Math.max(0, maxTokens))).map(([t]) => t);
-    const hubs = sortedByDegree.slice(0, Math.max(0, maxTokens)).map(([t]) => t);
+    const startSession = this.session;
+    const startSlotRecycleRev = this.slotRecycleRevision;
+    const hubLimit = Math.max(0, Math.trunc(maxTokens));
+    this.liquidityHubs = this.sortedTokensByDegree.slice(0, Math.max(8, hubLimit));
+    const hubs = this.sortedTokensByDegree.slice(0, hubLimit);
     let warmed = 0;
     this.prewarmInProgress = true;
     try {
@@ -2116,6 +2310,88 @@ export class BackrunOverlayGraph {
           // Never fail endpoint prewarm if native closure build encounters an unexpected state.
         }
       }
+      if (this.sourceGeneration !== generation || this.sourceBlock !== block) return warmed;
+
+      const activeSession = this.session;
+      const uncachedHubs = hubs.filter((t) => !this.endpointPairsCache.has(t));
+      if (
+        uncachedHubs.length > 0 &&
+        activeSession &&
+        activeSession === startSession &&
+        (this.nativeEndpointPrewarmDelegate !== undefined ||
+          typeof activeSession.prewarmEndpointSignalsAsync === "function" ||
+          typeof activeSession.prewarmEndpointSignals === "function")
+      ) {
+        const hubIdsList: number[] = [];
+        const mappedHubAddrs: string[] = [];
+        for (const t of uncachedHubs) {
+          const tid = this.tokenIdByAddr.get(t);
+          if (tid !== undefined) {
+            hubIdsList.push(tid);
+            mappedHubAddrs.push(t);
+          }
+        }
+        const fundingIdsList: number[] = [];
+        for (const t of this.defaultFundingTokens) {
+          const tid = this.tokenIdByAddr.get(t);
+          if (tid !== undefined) fundingIdsList.push(tid);
+        }
+        if (hubIdsList.length > 0) {
+          const hubTokenIds = Uint32Array.from(hubIdsList);
+          const fundingTokenIds = Uint32Array.from(fundingIdsList);
+          try {
+            let nativeRes: NativePrewarmEndpointSignalsResult | number | null | undefined;
+            if (this.nativeEndpointPrewarmDelegate !== undefined) {
+              nativeRes = await this.nativeEndpointPrewarmDelegate({
+                session: activeSession,
+                hubTokenIds,
+                hubTokens: Object.freeze(mappedHubAddrs),
+                fundingTokenIds,
+                maxPairsPerToken: ENDPOINT_PAIRS_CACHE_LIMIT,
+                generation,
+                sourceBlock: block,
+              });
+            } else if (typeof activeSession.prewarmEndpointSignalsAsync === "function") {
+              nativeRes = await activeSession.prewarmEndpointSignalsAsync({
+                hubTokenIds,
+                fundingTokenIds,
+                maxPairsPerToken: ENDPOINT_PAIRS_CACHE_LIMIT,
+              });
+            } else if (typeof activeSession.prewarmEndpointSignals === "function") {
+              nativeRes = activeSession.prewarmEndpointSignals({
+                hubTokenIds,
+                fundingTokenIds,
+                maxPairsPerToken: ENDPOINT_PAIRS_CACHE_LIMIT,
+              });
+            }
+            if (
+              this.sourceGeneration !== generation ||
+              this.sourceBlock !== block ||
+              this.session !== startSession ||
+              this.slotRecycleRevision !== startSlotRecycleRev
+            ) {
+              return warmed;
+            }
+            const hydrated = this.hydrateEndpointPairsFromNative(nativeRes);
+            if (hydrated.handled) {
+              warmed += hydrated.hydratedTokens;
+              if (
+                typeof nativeRes === "number" ||
+                (nativeRes !== null &&
+                  typeof nativeRes === "object" &&
+                  nativeRes.tokens === undefined &&
+                  nativeRes.tokenIds === undefined &&
+                  nativeRes.warmedTokens !== undefined)
+              ) {
+                return warmed;
+              }
+            }
+          } catch {
+            // Fall through cleanly to chunked JS endpoint prewarm on native hook error.
+          }
+        }
+      }
+
       for (const t of hubs) {
         await new Promise<void>((resolve) => setImmediate(resolve));
         if (this.sourceGeneration !== generation || this.sourceBlock !== block) break;
@@ -2526,19 +2802,34 @@ export class BackrunOverlayGraph {
     const changedTokens = refUpdate.changedTokens;
     const valueOnlyEdgeIds = new Set<string>();
     const hasDemoted = demotedStandbyEdgeIds.size > 0;
+    // Scan incident topology arrays (not just current offer books) so edges
+    // whose endpoint tokens lost marks earlier and later regain marks (e.g.
+    // bridge deletion + restoration) are re-valued in both JS offer books and Rust.
     for (const tok of changedTokens) {
-      const buyBook = this.buyOffersByToken.get(tok);
-      if (buyBook) {
-        for (const eid of buyBook.keys()) {
-          if (!updatedEdgeIds.has(eid) && (!hasDemoted || !demotedStandbyEdgeIds.has(eid)) && this.slotByEdgeId.has(eid)) {
+      const outgoing = this.outgoingEdgesByToken.get(tok);
+      if (outgoing) {
+        for (let i = 0; i < outgoing.length; i++) {
+          const eid = outgoing[i]!;
+          if (
+            !updatedEdgeIds.has(eid) &&
+            (!hasDemoted || !demotedStandbyEdgeIds.has(eid)) &&
+            this.slotByEdgeId.has(eid) &&
+            this.quotesById.has(eid)
+          ) {
             valueOnlyEdgeIds.add(eid);
           }
         }
       }
-      const sellBook = this.sellOffersByToken.get(tok);
-      if (sellBook) {
-        for (const eid of sellBook.keys()) {
-          if (!updatedEdgeIds.has(eid) && (!hasDemoted || !demotedStandbyEdgeIds.has(eid)) && this.slotByEdgeId.has(eid)) {
+      const incoming = this.incomingEdgesByToken.get(tok);
+      if (incoming) {
+        for (let i = 0; i < incoming.length; i++) {
+          const eid = incoming[i]!;
+          if (
+            !updatedEdgeIds.has(eid) &&
+            (!hasDemoted || !demotedStandbyEdgeIds.has(eid)) &&
+            this.slotByEdgeId.has(eid) &&
+            this.quotesById.has(eid)
+          ) {
             valueOnlyEdgeIds.add(eid);
           }
         }
