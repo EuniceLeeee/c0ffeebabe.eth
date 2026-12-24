@@ -148,6 +148,15 @@ export function parseHotEngineMode(
   return "phase1-bin";
 }
 
+/**
+ * In `mdbx` mode Reth's read-only MDBX state DB is the sole local state source.
+ * Disable legacy `r2-local` background warmup, RPC learner loops, and cold-cache
+ * `InProcessRevmEngine` fallbacks so zero wasted misses or RPC fetches occur.
+ */
+export function shouldDisableZombieR2LocalLoops(hotEngineMode: HotEngineMode): boolean {
+  return hotEngineMode === "mdbx";
+}
+
 /** EIP-7702 delegation designator is exactly 23 bytes (`0xef0100` + 20-byte target). */
 export function isEip7702DelegationCode(codeHex: string): boolean {
   const lower = codeHex.toLowerCase();
@@ -1122,7 +1131,10 @@ export class StateStreamLocalR2Runner {
     );
     this.prewarmRpcBatch = options.prewarmRpcBatch;
     this.binaryPath = options.binaryPath ?? defaultRevmBinaryPath();
-    this.enableBackgroundLearner = options.enableBackgroundLearner ?? true;
+    const disableZombieLoops = shouldDisableZombieR2LocalLoops(this.hotEngineMode);
+    this.enableBackgroundLearner = disableZombieLoops
+      ? false
+      : (options.enableBackgroundLearner ?? true);
     this.hardWatchdogOverflowMs = Math.max(50, options.hardWatchdogOverflowMs ?? HARD_WATCHDOG_OVERFLOW_MS);
     const defaultHotAccounts = this.r3aMode !== "off" ? DEFAULT_R3A_MAX_HOT_ACCOUNTS : DEFAULT_MAX_HOT_ACCOUNTS;
     const defaultHotSlots = this.r3aMode !== "off" ? DEFAULT_R3A_MAX_HOT_SLOTS : DEFAULT_MAX_HOT_SLOTS;
@@ -1143,10 +1155,17 @@ export class StateStreamLocalR2Runner {
       this.epoch = randomUUID();
     }
 
-    this.addHotAccount(ADDR.WETH);
-    for (const addr of options.staticHotAddresses ?? []) {
-      this.addHotAccount(addr);
+    if (!disableZombieLoops) {
+      this.addHotAccount(ADDR.WETH);
+      for (const addr of options.staticHotAddresses ?? []) {
+        this.addHotAccount(addr);
+      }
     }
+  }
+
+  /** True when `hotEngineMode === "mdbx"` and legacy CacheDB warmup/learner/fallback loops are disabled. */
+  get isMdbxDirectMode(): boolean {
+    return shouldDisableZombieR2LocalLoops(this.hotEngineMode);
   }
 
   private get isAnyLocalEnabled(): boolean {
@@ -1995,6 +2014,28 @@ export class StateStreamLocalR2Runner {
     }
     this.activeHead = nextHead;
 
+    if (this.isMdbxDirectMode) {
+      if (input.signal?.aborted) {
+        throw new StateCallAbortedError("local r2 aborted", "signal");
+      }
+      if (input.deadlineAtMs !== undefined && Date.now() >= input.deadlineAtMs) {
+        throw new StateCallAbortedError("local r2 deadline exceeded", "deadline");
+      }
+      if (this.codeBundleById.size > 0) {
+        this.ensureMdbxCodeBundles([...this.codeBundleById.keys()]);
+      }
+      this.syncedParentHash = hashLower;
+      this.syncedHead = { number: input.header.number, hash: hashLower, parentHash: parentLower };
+      if (effectiveReorg) {
+        this.pendingReorg = false;
+      }
+      if (isNewBlock) {
+        this.prewarmedAccountsForHead.clear();
+        this.prewarmedSlotsForHead.clear();
+      }
+      return { ok: true, isReorg: effectiveReorg };
+    }
+
     if (this.isBusy()) {
       return { ok: false, isReorg: effectiveReorg, skippedBusy: true };
     }
@@ -2149,6 +2190,9 @@ export class StateStreamLocalR2Runner {
     if (!this.isAnyLocalEnabled || this.closed || this.isBusy()) {
       return { ok: false, staleParent: false };
     }
+    if (this.isMdbxDirectMode) {
+      return { ok: true, staleParent: false };
+    }
     if (this.useInProcess) {
       const engine = this.ensureInProcEngine();
       const parsed = this.applyInProcMergeLearnedPatch(engine, {
@@ -2206,6 +2250,21 @@ export class StateStreamLocalR2Runner {
     // Never roll back to an older canonical block height.
     if (this.activeHead !== null && input.header.number < this.activeHead.number) {
       return { ok: false, addedAccounts: 0, skippedStale: true };
+    }
+    if (this.isMdbxDirectMode) {
+      if (this.syncedParentHash !== hashLower || this.pendingReorg) {
+        const syncRes = await this.setBlock({
+          header: input.header,
+          ...(input.feeRecipient ? { feeRecipient: input.feeRecipient } : {}),
+          triggerPrewarm: false,
+          ...(input.signal ? { signal: input.signal } : {}),
+          ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
+        });
+        if (!syncRes.ok) {
+          return { ok: false, addedAccounts: 0 };
+        }
+      }
+      return { ok: true, addedAccounts: 0 };
     }
     // Bound core closure addresses so rolling hotAccounts never overflows.
     const defaultCap = Math.min(256, Math.floor(this.maxHotAccounts / 2));
@@ -2497,6 +2556,7 @@ export class StateStreamLocalR2Runner {
     startEpoch: string,
     prewarmSignal: AbortSignal,
   ): Promise<void> {
+    if (this.isMdbxDirectMode) return;
     const fetcher: LocalR2RpcFetcher | undefined =
       this.prewarmRpcBatch ??
       (this.rpcUrl ? (calls, sig) => defaultHttpJsonRpcBatch(this.rpcUrl!, calls, sig) : undefined);
@@ -2685,8 +2745,10 @@ export class StateStreamLocalR2Runner {
     if (!skipWitness) {
       this.hotCalls++;
     }
-    this.recordStateDiffKeys(input.extraStateDiffOverrides);
-    this.addHotAccount(input.targetEnv.feeRecipient);
+    if (!this.isMdbxDirectMode) {
+      this.recordStateDiffKeys(input.extraStateDiffOverrides);
+      this.addHotAccount(input.targetEnv.feeRecipient);
+    }
 
     if (this.closed || (skipWitness ? !this.isAnyLocalEnabled : this.mode === "off")) {
       return { kind: "fallback", reason: "disabled", execMs: 0, outcomes: [] };
@@ -2710,7 +2772,9 @@ export class StateStreamLocalR2Runner {
     }
     // Ensure block & required code bundles are confirmed on the live daemon first (P0-05: bound by caller signal/deadline!).
     const blockMismatch = this.syncedParentHash !== parentHash || this.pendingReorg;
-    const needsCodeSync = input.requiredCodeBundleIds.some((id) => !this.sentCodeBundleIds.has(id));
+    const needsCodeSync = this.isMdbxDirectMode
+      ? input.requiredCodeBundleIds.some((id) => !this.sentMdbxCodeBundleIds.has(id))
+      : input.requiredCodeBundleIds.some((id) => !this.sentCodeBundleIds.has(id));
     if (blockMismatch || needsCodeSync) {
       if (input.allowSetBlock === false && blockMismatch) {
         this.fallbackStaleCount++;
@@ -2748,10 +2812,11 @@ export class StateStreamLocalR2Runner {
       }
     }
 
-    // Build sharedStateOverrides once for in-process REVM instead of duplicating 150+ stateDiff slots
+    // Build sharedStateOverrides once for in-process REVM / MDBX instead of duplicating 150+ stateDiff slots
     // across 30-50 per-probe envelopes on every 100ms frame!
+    const useSharedEnvelopeView = this.useInProcess || this.isMdbxDirectMode;
     let inprocSharedOverrides: LocalR2AccountOverride[] | undefined;
-    if (this.useInProcess) {
+    if (useSharedEnvelopeView) {
       const baseShared = input.sharedStateOverrides ? [...input.sharedStateOverrides] : [];
       if (input.extraStateDiffOverrides) {
         const mergedShared = mergeExtraStateDiffIntoEnvelopes(
@@ -2809,7 +2874,7 @@ export class StateStreamLocalR2Runner {
       return cur;
     };
 
-    const effectiveEnvelopes = this.useInProcess
+    const effectiveEnvelopes = useSharedEnvelopeView
       ? input.envelopes
       : input.envelopes.map(materializeFullEnvelope);
     const remainMs =
@@ -2819,6 +2884,8 @@ export class StateStreamLocalR2Runner {
       ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
     };
     // Phase 2 MDBX miss-free R2 fast path (fails closed on stale tip, state masking, or concurrent commit).
+    let mdbxFallbackReason: string | undefined;
+    let mdbxStaleParent = false;
     if (this.mdbxBridge?.available) {
       this.ensureMdbxCodeBundles(input.requiredCodeBundleIds);
       const mdbxRes = await raceWithAbortAndDeadline(
@@ -2856,6 +2923,19 @@ export class StateStreamLocalR2Runner {
           outcomes: mdbxRes.outcomes as LocalR2EnvelopeOutcome[],
         };
       }
+      mdbxFallbackReason = mdbxRes.reason;
+      mdbxStaleParent = Boolean(mdbxRes.staleTip);
+    }
+    if (this.isMdbxDirectMode) {
+      if (mdbxStaleParent) this.fallbackStaleCount++;
+      else this.fallbackErrorCount++;
+      return {
+        kind: "fallback",
+        reason: mdbxFallbackReason ?? "mdbx-bridge-unavailable",
+        ...(mdbxStaleParent ? { staleParent: true } : {}),
+        execMs: performance.now() - started,
+        outcomes: [],
+      };
     }
     try {
       let stream: InProcStreamResponse | DaemonRawEnvelope["stream"] | undefined;
@@ -3143,13 +3223,15 @@ export class StateStreamLocalR2Runner {
    */
   async runR3aLocalBatch(input: LocalR3aBatchInput): Promise<LocalR3aBatchResult> {
     const started = performance.now();
-    this.recordStateDiffKeys(input.extraStateDiffOverrides);
-    this.addHotAccount(input.targetEnv.feeRecipient);
+    if (!this.isMdbxDirectMode) {
+      this.recordStateDiffKeys(input.extraStateDiffOverrides);
+      this.addHotAccount(input.targetEnv.feeRecipient);
+    }
 
     if (this.r3aMode === "off" || this.closed) {
       return { kind: "fallback", ok: false, reason: "disabled", execMs: 0, cycles: [] };
     }
-    if (!this.useInProcess) {
+    if (!this.useInProcess && !this.isMdbxDirectMode) {
       return { kind: "fallback", ok: false, reason: "inproc-unavailable", execMs: 0, cycles: [] };
     }
 
@@ -3167,7 +3249,9 @@ export class StateStreamLocalR2Runner {
     }
     const requiredIds = input.requiredCodeBundleIds ?? [];
     const blockMismatch = this.syncedParentHash !== parentHash || this.pendingReorg;
-    const needsCodeSync = requiredIds.some((id) => !this.sentCodeBundleIds.has(id));
+    const needsCodeSync = this.isMdbxDirectMode
+      ? requiredIds.some((id) => !this.sentMdbxCodeBundleIds.has(id))
+      : requiredIds.some((id) => !this.sentCodeBundleIds.has(id));
     if (blockMismatch || needsCodeSync) {
       if (input.allowSetBlock === false && blockMismatch) {
         return {
@@ -3221,6 +3305,8 @@ export class StateStreamLocalR2Runner {
       ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
     };
     // Phase 2 MDBX miss-free R3a fast path (eliminates r3aFb=1; fails closed on stale tip or concurrent commit).
+    let mdbxR3aFallbackReason: string | undefined;
+    let mdbxR3aStaleParent = false;
     if (this.mdbxBridge?.available) {
       this.ensureMdbxCodeBundles(requiredIds);
       const mdbxR3a = await raceWithAbortAndDeadline(
@@ -3249,6 +3335,18 @@ export class StateStreamLocalR2Runner {
           cycles: mdbxR3a.cycles as unknown as LocalR3aCycleOutcome[],
         };
       }
+      mdbxR3aFallbackReason = mdbxR3a.reason;
+      mdbxR3aStaleParent = Boolean(mdbxR3a.staleTip);
+    }
+    if (this.isMdbxDirectMode) {
+      return {
+        kind: "fallback",
+        ok: false,
+        reason: mdbxR3aFallbackReason ?? "mdbx-bridge-unavailable",
+        ...(mdbxR3aStaleParent ? { staleParent: true } : {}),
+        execMs: performance.now() - started,
+        cycles: [],
+      };
     }
     try {
       const engine = this.ensureInProcEngine();
@@ -3545,6 +3643,7 @@ export class StateStreamLocalR2Runner {
   }
 
   private enqueueInProcLearnJob(job: InProcLearnJob): boolean {
+    if (this.isMdbxDirectMode || !this.enableBackgroundLearner) return false;
     if (this.closed || (!this.prewarmRpcBatch && !this.rpcUrl)) return false;
     const isPriorityR3a = job.skipWitness === true;
     const maxQueue =
@@ -4198,7 +4297,7 @@ export class StateStreamLocalR2Runner {
     readonly cycles?: readonly LocalR3aCycleInput[];
     readonly expected: readonly R3aShadowExpectedCycle[];
   }): void {
-    if (this.r3aMode !== "shadow" || !this.useInProcess || this.closed) return;
+    if (this.r3aMode !== "shadow" || (!this.useInProcess && !this.isMdbxDirectMode) || this.closed) return;
     const hasEnvelopes = input.envelopes !== undefined && input.envelopes.length > 0;
     const itemCount = hasEnvelopes ? input.envelopes!.length : (input.cycles?.length ?? 0);
     if (itemCount === 0 || itemCount !== input.expected.length) return;
