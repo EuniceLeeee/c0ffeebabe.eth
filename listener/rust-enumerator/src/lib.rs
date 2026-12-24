@@ -15,12 +15,13 @@ use napi_derive::napi;
 use num_bigint::BigUint;
 use num_integer::Integer;
 
-mod closure;
+pub mod closure;
 mod fast_sign;
 pub mod flight_recorder;
 mod inproc_revm;
 mod joint_dfs;
 mod keccak;
+pub mod r2_receipt_decode;
 pub mod revm_core;
 pub mod state_db;
 pub mod wire_codec;
@@ -1740,6 +1741,47 @@ impl JointGraphSession {
     }
 
     #[napi]
+    pub fn prewarm_endpoint_signals(
+        &self,
+        max_tokens: Option<u32>,
+        funding_tokens: Option<Uint32Array>,
+        max_pairs_per_token: Option<u32>,
+    ) -> Result<EndpointPrewarmOut> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| Error::from_reason("joint graph session lock poisoned"))?;
+        let funding_slice: &[u32] = funding_tokens
+            .as_ref()
+            .map(|a| a.as_ref())
+            .unwrap_or(&[]);
+        guard
+            .prewarm_endpoint_signals(
+                max_tokens.unwrap_or(8) as usize,
+                funding_slice,
+                max_pairs_per_token.unwrap_or(0) as usize,
+            )
+            .map(Into::into)
+    }
+
+    #[napi]
+    pub fn prewarm_endpoint_signals_async(
+        &self,
+        max_tokens: Option<u32>,
+        funding_tokens: Option<Uint32Array>,
+        max_pairs_per_token: Option<u32>,
+    ) -> AsyncTask<PrewarmEndpointSignalsTask> {
+        AsyncTask::new(PrewarmEndpointSignalsTask {
+            session: Arc::clone(&self.inner),
+            max_tokens: max_tokens.unwrap_or(8) as usize,
+            funding_tokens: funding_tokens
+                .map(|a| a.as_ref().to_vec())
+                .unwrap_or_default(),
+            max_pairs_per_token: max_pairs_per_token.unwrap_or(0) as usize,
+        })
+    }
+
+    #[napi]
     pub fn enumerate_with_frozen_closure(
         &self,
         env: Env,
@@ -1939,6 +1981,338 @@ pub fn fast_sign_eip1559_tx(input: FastSignEip1559Input) -> Result<FastSignEip15
 #[napi]
 pub fn fast_sign_flashbots_header(private_key_hex: String, body_utf8: String) -> Result<String> {
     fast_sign::fast_sign_flashbots_header_impl(private_key_hex, body_utf8)
+}
+
+#[napi(object)]
+pub struct WarmedTokenEndpointPairsOut {
+    pub token: u32,
+    pub buy_slots: Vec<u32>,
+    pub sell_slots: Vec<u32>,
+    pub spreads: Vec<f64>,
+}
+
+#[napi(object)]
+pub struct EndpointPrewarmOut {
+    pub base_revision: f64,
+    pub warmed_tokens: u32,
+    pub liquidity_hubs: Vec<u32>,
+    pub pairs_by_token: Vec<WarmedTokenEndpointPairsOut>,
+    pub elapsed_ms: f64,
+}
+
+impl From<joint_dfs::EndpointPrewarmResult> for EndpointPrewarmOut {
+    fn from(res: joint_dfs::EndpointPrewarmResult) -> Self {
+        Self {
+            base_revision: res.base_revision as f64,
+            warmed_tokens: res.warmed_tokens,
+            liquidity_hubs: res.liquidity_hubs,
+            pairs_by_token: res
+                .pairs_by_token
+                .into_iter()
+                .map(|p| WarmedTokenEndpointPairsOut {
+                    token: p.token,
+                    buy_slots: p.buy_slots,
+                    sell_slots: p.sell_slots,
+                    spreads: p.spreads,
+                })
+                .collect(),
+            elapsed_ms: res.elapsed_ms,
+        }
+    }
+}
+
+pub struct PrewarmEndpointSignalsTask {
+    session: Arc<RwLock<joint_dfs::JointSessionState>>,
+    max_tokens: usize,
+    funding_tokens: Vec<u32>,
+    max_pairs_per_token: usize,
+}
+
+#[napi]
+impl Task for PrewarmEndpointSignalsTask {
+    type Output = EndpointPrewarmOut;
+    type JsValue = EndpointPrewarmOut;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let guard = self
+            .session
+            .read()
+            .map_err(|_| Error::from_reason("joint graph session lock poisoned"))?;
+        guard
+            .prewarm_endpoint_signals(
+                self.max_tokens,
+                &self.funding_tokens,
+                self.max_pairs_per_token,
+            )
+            .map(Into::into)
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+// ============================================================================
+// Pure Rust R2 receipt & RuntimeHopFailed thin synchronous N-API wrappers
+// ============================================================================
+
+#[napi(object)]
+pub struct RuntimeHopFailedDecoded {
+    pub hop: String,
+    pub call_target: String,
+    pub flow_hash: String,
+    pub reason: String,
+}
+
+#[napi(object)]
+pub struct StartupPrefixFailureOut {
+    pub hop: i32,
+    pub call_target: String,
+    pub reason: String,
+}
+
+#[napi(object)]
+pub struct RawReceiptLogInput {
+    pub address: String,
+    pub topics: Vec<String>,
+    pub data: String,
+}
+
+#[napi(object)]
+pub struct StartupPrefixReceiptOut {
+    pub hop: i32,
+    pub amount_in: String,
+    pub amount_spent: String,
+    pub amount_out: String,
+}
+
+#[napi(object)]
+pub struct NodeProgramQuoteReceiptOut {
+    pub before: Vec<String>,
+    pub after: Vec<String>,
+    pub output: Option<String>,
+}
+
+fn parse_u256_str(raw: &str, label: &str) -> Result<alloy_primitives::U256> {
+    let trimmed = raw.trim();
+    if let Some(hex_part) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        alloy_primitives::U256::from_str_radix(hex_part, 16)
+            .map_err(|_| Error::from_reason(format!("invalid hex U256 for {label}")))
+    } else {
+        alloy_primitives::U256::from_str_radix(trimmed, 10)
+            .map_err(|_| Error::from_reason(format!("invalid decimal U256 for {label}")))
+    }
+}
+
+fn parse_biguint_str(raw: &str, label: &str) -> Result<BigUint> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(BigUint::from(0u32));
+    }
+    if let Some(hex_part) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        BigUint::parse_bytes(hex_part.as_bytes(), 16)
+            .ok_or_else(|| Error::from_reason(format!("invalid hex BigUint for {label}")))
+    } else {
+        BigUint::parse_bytes(trimmed.as_bytes(), 10)
+            .ok_or_else(|| Error::from_reason(format!("invalid decimal BigUint for {label}")))
+    }
+}
+
+#[napi]
+pub fn decode_runtime_hop_failed(
+    raw_hex: String,
+    key_hex: String,
+    require_zero_hop: Option<bool>,
+) -> Option<RuntimeHopFailedDecoded> {
+    let decoded = r2_receipt_decode::decode_runtime_hop_failed_hex(
+        &raw_hex,
+        &key_hex,
+        require_zero_hop.unwrap_or(false),
+    )?;
+    Some(RuntimeHopFailedDecoded {
+        hop: decoded.hop.to_string(),
+        call_target: r2_receipt_decode::encode_prefixed_hex(&decoded.call_target),
+        flow_hash: r2_receipt_decode::encode_prefixed_hex(&decoded.flow_hash),
+        reason: r2_receipt_decode::encode_prefixed_hex(&decoded.reason),
+    })
+}
+
+#[napi]
+pub fn decode_startup_prefix_failure(
+    raw_hex: String,
+    error_data: Option<String>,
+    key_hex: String,
+    diagnostic_flow_hashes: Vec<String>,
+    legs_len: u32,
+) -> Option<StartupPrefixFailureOut> {
+    let decoded = r2_receipt_decode::decode_startup_prefix_failure(
+        &raw_hex,
+        error_data.as_deref(),
+        &key_hex,
+        &diagnostic_flow_hashes,
+        legs_len as usize,
+    )?;
+    Some(StartupPrefixFailureOut {
+        hop: decoded.hop,
+        call_target: decoded.call_target,
+        reason: decoded.reason,
+    })
+}
+
+#[napi]
+pub fn decode_startup_prefix_receipts(
+    logs: Vec<RawReceiptLogInput>,
+    recorder_hex: String,
+    expected_amount: String,
+    funding_context: u32,
+    legs_len: u32,
+) -> Result<Vec<StartupPrefixReceiptOut>> {
+    let expected = parse_u256_str(&expected_amount, "expected_amount")?;
+    let raw_logs: Vec<r2_receipt_decode::RawReceiptLog> = logs
+        .into_iter()
+        .map(|l| r2_receipt_decode::RawReceiptLog {
+            address: l.address,
+            topics: l.topics,
+            data: l.data,
+        })
+        .collect();
+    let decoded = r2_receipt_decode::decode_startup_prefix_receipts(
+        &raw_logs,
+        &recorder_hex,
+        expected,
+        funding_context as usize,
+        legs_len as usize,
+    )
+    .map_err(|e| Error::from_reason(e.to_string()))?;
+    Ok(decoded
+        .into_iter()
+        .map(|r| StartupPrefixReceiptOut {
+            hop: r.hop,
+            amount_in: r.amount_in.to_string(),
+            amount_spent: r.amount_spent.to_string(),
+            amount_out: r.amount_out.to_string(),
+        })
+        .collect())
+}
+
+#[napi]
+pub fn decode_node_program_quote_receipt(
+    data_hex: String,
+    key_hex: String,
+    recorder_hex: String,
+    flow_hash_hex: String,
+    expected_tag_hex: Option<String>,
+    observation_count: u32,
+    output_words: Option<u32>,
+) -> Result<NodeProgramQuoteReceiptOut> {
+    let decoded = r2_receipt_decode::decode_node_program_quote_receipt(
+        &data_hex,
+        &key_hex,
+        &recorder_hex,
+        &flow_hash_hex,
+        expected_tag_hex.as_deref(),
+        observation_count as usize,
+        output_words.map(|w| w as usize),
+    )
+    .map_err(|e| Error::from_reason(e.to_string()))?;
+    Ok(NodeProgramQuoteReceiptOut {
+        before: decoded.before.into_iter().map(|v| v.to_string()).collect(),
+        after: decoded.after.into_iter().map(|v| v.to_string()).collect(),
+        output: decoded
+            .output
+            .map(|b| r2_receipt_decode::encode_prefixed_hex(&b)),
+    })
+}
+
+// ============================================================================
+// Pure Rust authoritative R3a seat selector thin synchronous N-API wrappers
+// ============================================================================
+
+#[napi(object)]
+pub struct R3aSeatCandidateJs {
+    pub edge_ids: Vec<String>,
+    pub pool_set_key: Option<String>,
+    pub spread_bps: f64,
+    pub capacity_weth: Option<String>,
+    pub pre_filter_reason: Option<String>,
+}
+
+#[napi(object)]
+pub struct R3aSeatSelectionInputJs {
+    pub candidates: Vec<R3aSeatCandidateJs>,
+    pub max_cycles: u32,
+    pub distinct_scan_cap: Option<u32>,
+    pub has_capacity: Option<bool>,
+    pub incumbent_route_keys: Option<Vec<String>>,
+    pub synthesized_incumbent: Option<R3aSeatCandidateJs>,
+}
+
+#[napi(object)]
+pub struct R3aSeatSelectionOutputJs {
+    pub selected_indices: Vec<i32>,
+    pub distinct_pool_count: u32,
+    pub filter_reasons: Vec<Option<String>>,
+}
+
+fn convert_seat_candidate(c: R3aSeatCandidateJs) -> Result<closure::R3aSeatCandidateInput> {
+    let capacity_weth = match c.capacity_weth.as_deref() {
+        Some(raw) => parse_biguint_str(raw, "capacity_weth")?,
+        None => BigUint::from(0u32),
+    };
+    let pre_filter_reason = match c.pre_filter_reason.as_deref() {
+        Some(raw) if !raw.is_empty() => Some(
+            closure::R3aFilterReason::from_str_opt(raw)
+                .ok_or_else(|| Error::from_reason(format!("unknown pre_filter_reason: {raw}")))?,
+        ),
+        _ => None,
+    };
+    Ok(closure::R3aSeatCandidateInput {
+        edge_ids: c.edge_ids,
+        pool_set_key: c.pool_set_key.unwrap_or_default(),
+        spread_bps: c.spread_bps,
+        capacity_weth,
+        pre_filter_reason,
+    })
+}
+
+#[napi]
+pub fn canonical_cycle_route_key(edge_ids: Vec<String>) -> String {
+    closure::canonical_cycle_route_key(&edge_ids)
+}
+
+#[napi]
+pub fn select_r3a_seats(input: R3aSeatSelectionInputJs) -> Result<R3aSeatSelectionOutputJs> {
+    let mut candidates = Vec::with_capacity(input.candidates.len());
+    for c in input.candidates {
+        candidates.push(convert_seat_candidate(c)?);
+    }
+    let synthesized_incumbent = match input.synthesized_incumbent {
+        Some(c) => Some(convert_seat_candidate(c)?),
+        None => None,
+    };
+    let cfg = closure::R3aSeatSelectionConfig {
+        max_cycles: input.max_cycles as usize,
+        distinct_scan_cap: input.distinct_scan_cap.unwrap_or(0) as usize,
+        has_capacity: input.has_capacity.unwrap_or(false),
+        incumbent_route_keys: input.incumbent_route_keys.unwrap_or_default(),
+        synthesized_incumbent,
+    };
+    let out = closure::select_r3a_seats(&candidates, &cfg);
+    Ok(R3aSeatSelectionOutputJs {
+        selected_indices: out.selected_indices,
+        distinct_pool_count: out.distinct_pool_count as u32,
+        filter_reasons: out
+            .filter_reasons
+            .into_iter()
+            .map(|opt| opt.map(|r| r.as_str().to_string()))
+            .collect(),
+    })
 }
 
 #[cfg(test)]

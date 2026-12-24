@@ -2992,6 +2992,38 @@ fn sorted_insert_by_order(vec: &mut Vec<u32>, value: u32, orders: &[u64]) {
 }
 
 /// Persistent incremental joint-DFS graph session across consecutive blocks.
+/// Default per-token cached endpoint signal pair limit (matches TS `ENDPOINT_PAIRS_CACHE_LIMIT`).
+pub(crate) const DEFAULT_ENDPOINT_PAIRS_LIMIT: usize = 64;
+const ENDPOINT_BUCKET_DIRECT_LIMIT: usize = 32;
+const ENDPOINT_BUCKET_GENERAL_LIMIT: usize = 48;
+const ENDPOINT_BUCKET_PER_NEIGHBOR_LIMIT: usize = 3;
+
+#[derive(Clone, Debug)]
+pub(crate) struct WarmedTokenEndpointPairs {
+    pub(crate) token: u32,
+    pub(crate) buy_slots: Vec<u32>,
+    pub(crate) sell_slots: Vec<u32>,
+    pub(crate) spreads: Vec<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct EndpointPrewarmResult {
+    pub(crate) base_revision: u64,
+    pub(crate) warmed_tokens: u32,
+    pub(crate) liquidity_hubs: Vec<u32>,
+    pub(crate) pairs_by_token: Vec<WarmedTokenEndpointPairs>,
+    pub(crate) elapsed_ms: f64,
+}
+
+#[derive(Clone, Debug)]
+struct CachedEndpointPrewarm {
+    base_revision: u64,
+    max_tokens: usize,
+    funding_key: Vec<u32>,
+    max_pairs_per_token: usize,
+    result: EndpointPrewarmResult,
+}
+
 /// Keeps edges, bigint arena, per-token adjacency, top-K hop selection, CSR arrays,
 /// and worker search buffers resident in Rust so steady-state blocks only recompute
 /// touched tokens instead of repacking and resorting the entire graph.
@@ -3000,6 +3032,7 @@ pub(crate) struct JointSessionState {
     base_revision: u64,
     frozen_closure: RwLock<Option<Arc<crate::closure::FrozenClosureTable>>>,
     overlay_proj_cache: RwLock<OverlayProjectionCache>,
+    endpoint_signals_cache: RwLock<Option<CachedEndpointPrewarm>>,
     edges: Vec<JointEdge>,
     extra_resources: Vec<Vec<u32>>,
     extra_non_empty_slots: usize,
@@ -3035,6 +3068,7 @@ impl JointSessionState {
             base_revision: 0,
             frozen_closure: RwLock::new(None),
             overlay_proj_cache: RwLock::new(OverlayProjectionCache::default()),
+            endpoint_signals_cache: RwLock::new(None),
             edges: Vec::new(),
             extra_resources: Vec::new(),
             extra_non_empty_slots: 0,
@@ -5335,39 +5369,31 @@ impl JointSessionState {
         let table: Arc<crate::closure::FrozenClosureTable> = if !needs_rebuild {
             cached.unwrap()
         } else {
-            // Must never shrink a 96-hub prewarmed table down to 64 hubs (which previously
-            // caused JS `hasReadyClosure` to think hubs 65..96 were cached while Rust rebuilt
-            // and re-truncated to 64 on every frame). Allow modest headroom above 96 so lazy
-            // mid-block union strictly preserves every previously cached hub.
-            const MAX_LAZY_MERGED_CLOSURE_HUBS: usize = 128;
-            let hub_cap = cached
-                .as_ref()
-                .map_or(96, |t| t.hub_tokens().len())
-                .max(96)
-                .max(MAX_LAZY_MERGED_CLOSURE_HUBS);
+            // NO 64-hub or 128-hub hard cap: strictly preserve EVERY active previously cached hub
+            // AND EVERY intra-block new overlay endpoint hub (A12), adding up to 16 funding hubs
+            // for fast funding coverage without exploding H x H on 200+ cold flash tokens.
             let mut merged_hubs: Vec<u32> = Vec::with_capacity(
                 cached.as_ref().map_or(0, |t| t.hub_tokens().len())
                     + required_hubs.len()
                     + 16,
             );
             let mut seen_hubs: FxHashSet<u32> = FxHashSet::default();
-            let mut push_capped = |tid: u32| {
-                if merged_hubs.len() < hub_cap && seen_hubs.insert(tid) {
+            for &tid in &required_hubs {
+                if (tid as usize) < self.token_names.len() && seen_hubs.insert(tid) {
                     merged_hubs.push(tid);
                 }
-            };
-            for &tid in &required_hubs {
-                push_capped(tid);
             }
             if let Some(prev) = cached.as_ref() {
                 for &tid in prev.hub_tokens() {
-                    push_capped(tid);
+                    if (tid as usize) < self.token_names.len() && seen_hubs.insert(tid) {
+                        merged_hubs.push(tid);
+                    }
                 }
             }
-            // Never let 200+ mainnet flash tokens blow up H x H closure buckets; fundability is
-            // checked on every cycle vertex (including intermediate base tokens) at emission.
             for &tid in overlay.funding_tokens.iter().take(16) {
-                push_capped(tid);
+                if (tid as usize) < self.token_names.len() && seen_hubs.insert(tid) {
+                    merged_hubs.push(tid);
+                }
             }
             let eff_proto = overlay.allow_protocol_repeats
                 || cached.as_ref().is_some_and(|t| t.allow_protocol_repeats());
@@ -5387,6 +5413,410 @@ impl JointSessionState {
         };
 
         crate::closure::enumerate_with_frozen_closure_slices(self, &table, overlay, emit)
+    }
+
+    /// Native Rust `prewarm_endpoint_signals`: replaces the 2.72s JS `prewarmEndpointSignals`
+    /// main-thread offer-pair scan in `< 5 ms` directly over `JointSessionState`'s resident CSR/edge
+    /// arrays using exact `val(b) * val(s) > 1` valuation algebra (identical to `sellPrice > buyPrice`).
+    pub(crate) fn prewarm_endpoint_signals(
+        &self,
+        max_tokens: usize,
+        funding_tokens: &[u32],
+        max_pairs_per_token: usize,
+    ) -> Result<EndpointPrewarmResult> {
+        if !self.valid {
+            return Err(Error::from_reason(
+                "joint graph session must be initialized before prewarming endpoint signals",
+            ));
+        }
+        let started = std::time::Instant::now();
+        let tokens_len = self.token_names.len();
+        let limit = if max_pairs_per_token == 0 {
+            DEFAULT_ENDPOINT_PAIRS_LIMIT
+        } else {
+            max_pairs_per_token
+        };
+
+        let mut funding_key: Vec<u32> = funding_tokens
+            .iter()
+            .copied()
+            .filter(|&t| (t as usize) < tokens_len)
+            .collect();
+        funding_key.sort_unstable();
+        funding_key.dedup();
+
+        // Fast cache hit if base_revision and parameters match.
+        if let Ok(guard) = self.endpoint_signals_cache.read() {
+            if let Some(cached) = guard.as_ref() {
+                if cached.base_revision == self.base_revision
+                    && cached.max_tokens == max_tokens
+                    && cached.max_pairs_per_token == limit
+                    && cached.funding_key == funding_key
+                {
+                    let mut out = cached.result.clone();
+                    out.elapsed_ms = 0.0;
+                    return Ok(out);
+                }
+            }
+        }
+
+        // 1. Rank all tokens by total degree (`out + in`) descending, deterministic tie-break on token_id.
+        let mut by_degree: Vec<(usize, u32)> = Vec::with_capacity(tokens_len);
+        for t in 0..tokens_len {
+            let deg = self.all_out[t].len() + self.all_in[t].len();
+            if deg > 0 {
+                by_degree.push((deg, t as u32));
+            }
+        }
+        by_degree.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let liq_count = max_tokens.max(8).min(by_degree.len());
+        let liquidity_hubs: Vec<u32> = by_degree[..liq_count].iter().map(|&(_, t)| t).collect();
+        let hubs_to_warm: Vec<u32> = by_degree[..max_tokens.min(by_degree.len())]
+            .iter()
+            .map(|&(_, t)| t)
+            .collect();
+
+        if hubs_to_warm.is_empty() {
+            let res = EndpointPrewarmResult {
+                base_revision: self.base_revision,
+                warmed_tokens: 0,
+                liquidity_hubs,
+                pairs_by_token: Vec::new(),
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            };
+            if let Ok(mut guard) = self.endpoint_signals_cache.write() {
+                *guard = Some(CachedEndpointPrewarm {
+                    base_revision: self.base_revision,
+                    max_tokens,
+                    funding_key,
+                    max_pairs_per_token: limit,
+                    result: res.clone(),
+                });
+            }
+            return Ok(res);
+        }
+
+        let mut is_funding = vec![false; tokens_len];
+        for &ft in &funding_key {
+            is_funding[ft as usize] = true;
+        }
+
+        // 2. Single O(|E|) pass to compute per-token best sell `val_float` (outgoing) and best
+        //    buy `val_float` (incoming) upper bounds for O(1) pre-filtering.
+        let mut best_sell_val = vec![0.0_f64; tokens_len];
+        let mut best_buy_val = vec![0.0_f64; tokens_len];
+        for (idx, e) in self.edges.iter().enumerate() {
+            if !self.slot_active[idx] || !e.has_value {
+                continue;
+            }
+            let from = e.from as usize;
+            let to = e.to as usize;
+            if from >= tokens_len || to >= tokens_len {
+                continue;
+            }
+            let v = if e.val_exact_only || !e.val_float.is_finite() || e.val_float <= 0.0 {
+                f64::INFINITY
+            } else {
+                e.val_float
+            };
+            if v > best_sell_val[from] {
+                best_sell_val[from] = v;
+            }
+            if v > best_buy_val[to] {
+                best_buy_val[to] = v;
+            }
+        }
+
+        let words = &self.bigint_words;
+        let edges = &self.edges;
+        let slot_active = &self.slot_active;
+
+        let cmp_edge_val_desc = |a_idx: u32, b_idx: u32| -> std::cmp::Ordering {
+            let ea = &edges[a_idx as usize];
+            let eb = &edges[b_idx as usize];
+            if !ea.val_exact_only
+                && !eb.val_exact_only
+                && ea.val_float.is_finite()
+                && eb.val_float.is_finite()
+                && ea.val_float > 0.0
+                && eb.val_float > 0.0
+            {
+                let diff = ea.val_float - eb.val_float;
+                let tol = (ea.val_float + eb.val_float) * 1e-11;
+                if diff > tol {
+                    return std::cmp::Ordering::Less;
+                }
+                if diff < -tol {
+                    return std::cmp::Ordering::Greater;
+                }
+            }
+            let lhs = ea.val_n.load(words) * eb.val_d.load(words);
+            let rhs = eb.val_n.load(words) * ea.val_d.load(words);
+            rhs.cmp(&lhs).then_with(|| a_idx.cmp(&b_idx))
+        };
+
+        let pair_positive_spread = |b_idx: u32, s_idx: u32| -> Option<f64> {
+            let eb = &edges[b_idx as usize];
+            let es = &edges[s_idx as usize];
+            if !eb.val_exact_only
+                && !es.val_exact_only
+                && eb.val_float.is_finite()
+                && es.val_float.is_finite()
+                && eb.val_float > 0.0
+                && es.val_float > 0.0
+            {
+                let prod = eb.val_float * es.val_float;
+                if prod > 1.0 + 1e-9 {
+                    return Some(prod);
+                }
+                if prod < 1.0 - 1e-9 {
+                    return None;
+                }
+            }
+            let num = eb.val_n.load(words) * es.val_n.load(words);
+            let den = eb.val_d.load(words) * es.val_d.load(words);
+            if num > den {
+                let prod = if !eb.val_exact_only
+                    && !es.val_exact_only
+                    && eb.val_float.is_finite()
+                    && es.val_float.is_finite()
+                {
+                    eb.val_float * es.val_float
+                } else {
+                    fast_positive_ratio_float(&num, &den)
+                };
+                Some(prod)
+            } else {
+                None
+            }
+        };
+
+        let edges_compatible = |a_idx: u32, b_idx: u32| -> bool {
+            if a_idx == b_idx {
+                return false;
+            }
+            let ai = a_idx as usize;
+            let bi = b_idx as usize;
+            let pa = edges[ai].pool;
+            let pb = edges[bi].pool;
+            if pa == pb {
+                return false;
+            }
+            if self.extra_non_empty_slots == 0 {
+                return true;
+            }
+            let ea = &self.extra_resources[ai];
+            let eb = &self.extra_resources[bi];
+            if ea.contains(&pb) || eb.contains(&pa) {
+                return false;
+            }
+            for &r in ea {
+                if eb.contains(&r) {
+                    return false;
+                }
+            }
+            true
+        };
+
+        struct TopBucket {
+            direct: Vec<u32>,
+            general: Vec<u32>,
+        }
+
+        let build_bucket = |side_is_buy: bool, tok: usize| -> TopBucket {
+            let list = if side_is_buy {
+                &self.all_in[tok]
+            } else {
+                &self.all_out[tok]
+            };
+            let mut direct_all: Vec<u32> = Vec::new();
+            let mut general_all: Vec<u32> = Vec::new();
+            for &eid in list {
+                let idx = eid as usize;
+                if !slot_active[idx] {
+                    continue;
+                }
+                let e = &edges[idx];
+                if !e.has_value {
+                    continue;
+                }
+                let open_end = if side_is_buy { e.from } else { e.to } as usize;
+                if open_end < tokens_len && is_funding[open_end] {
+                    direct_all.push(eid);
+                } else {
+                    general_all.push(eid);
+                }
+            }
+            direct_all.sort_by(|&a, &b| cmp_edge_val_desc(a, b));
+            general_all.sort_by(|&a, &b| cmp_edge_val_desc(a, b));
+            direct_all.truncate(ENDPOINT_BUCKET_DIRECT_LIMIT);
+
+            let mut general: Vec<u32> = Vec::with_capacity(ENDPOINT_BUCKET_GENERAL_LIMIT);
+            let mut per_neighbor: FxHashMap<u32, usize> = FxHashMap::default();
+            for eid in general_all {
+                if general.len() >= ENDPOINT_BUCKET_GENERAL_LIMIT {
+                    break;
+                }
+                let e = &edges[eid as usize];
+                let neighbor = if side_is_buy { e.from } else { e.to };
+                let cnt = per_neighbor.entry(neighbor).or_insert(0);
+                if *cnt >= ENDPOINT_BUCKET_PER_NEIGHBOR_LIMIT {
+                    continue;
+                }
+                *cnt += 1;
+                general.push(eid);
+            }
+            TopBucket {
+                direct: direct_all,
+                general,
+            }
+        };
+
+        let mut sell_bucket_cache: FxHashMap<usize, TopBucket> = FxHashMap::default();
+        let mut buy_bucket_cache: FxHashMap<usize, TopBucket> = FxHashMap::default();
+        const SLACK: f64 = 1.0 - 1e-9;
+
+        let mut pairs_by_token: Vec<WarmedTokenEndpointPairs> =
+            Vec::with_capacity(hubs_to_warm.len());
+        for &hub_tok in &hubs_to_warm {
+            let t = hub_tok as usize;
+            let mut pairs: Vec<(u32, u32, f64)> = Vec::new();
+
+            // Outgoing edges `b: T -> C`, matched against best compatible sell `s: C -> Y`.
+            for &b_id in &self.all_out[t] {
+                let b_idx = b_id as usize;
+                if !slot_active[b_idx] {
+                    continue;
+                }
+                let eb = &edges[b_idx];
+                if !eb.has_value {
+                    continue;
+                }
+                let c = eb.to as usize;
+                if c >= tokens_len {
+                    continue;
+                }
+                let sell_bound = best_sell_val[c];
+                if sell_bound <= 0.0 {
+                    continue;
+                }
+                if !eb.val_exact_only
+                    && eb.val_float.is_finite()
+                    && eb.val_float > 0.0
+                    && sell_bound.is_finite()
+                    && eb.val_float * sell_bound < SLACK
+                {
+                    continue;
+                }
+                let bucket = sell_bucket_cache
+                    .entry(c)
+                    .or_insert_with(|| build_bucket(false, c));
+                let mut matched_or_rejected = false;
+                for list in [&bucket.direct, &bucket.general] {
+                    for &s_id in list {
+                        if !edges_compatible(b_id, s_id) {
+                            continue;
+                        }
+                        if let Some(spread) = pair_positive_spread(b_id, s_id) {
+                            pairs.push((b_id, s_id, spread));
+                        }
+                        matched_or_rejected = true;
+                        break;
+                    }
+                    if matched_or_rejected {
+                        break;
+                    }
+                }
+            }
+
+            // Incoming edges `s: C -> T`, matched against best compatible buy `b: X -> C`.
+            for &s_id in &self.all_in[t] {
+                let s_idx = s_id as usize;
+                if !slot_active[s_idx] {
+                    continue;
+                }
+                let es = &edges[s_idx];
+                if !es.has_value {
+                    continue;
+                }
+                let c = es.from as usize;
+                if c >= tokens_len {
+                    continue;
+                }
+                let buy_bound = best_buy_val[c];
+                if buy_bound <= 0.0 {
+                    continue;
+                }
+                if !es.val_exact_only
+                    && es.val_float.is_finite()
+                    && es.val_float > 0.0
+                    && buy_bound.is_finite()
+                    && es.val_float * buy_bound < SLACK
+                {
+                    continue;
+                }
+                let bucket = buy_bucket_cache
+                    .entry(c)
+                    .or_insert_with(|| build_bucket(true, c));
+                let mut matched_or_rejected = false;
+                for list in [&bucket.direct, &bucket.general] {
+                    for &b_id in list {
+                        if !edges_compatible(b_id, s_id) {
+                            continue;
+                        }
+                        if let Some(spread) = pair_positive_spread(b_id, s_id) {
+                            pairs.push((b_id, s_id, spread));
+                        }
+                        matched_or_rejected = true;
+                        break;
+                    }
+                    if matched_or_rejected {
+                        break;
+                    }
+                }
+            }
+
+            pairs.sort_by(|a, b| {
+                b.2.partial_cmp(&a.2)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            pairs.truncate(limit);
+
+            let mut buy_slots = Vec::with_capacity(pairs.len());
+            let mut sell_slots = Vec::with_capacity(pairs.len());
+            let mut spreads = Vec::with_capacity(pairs.len());
+            for (b, s, sp) in pairs {
+                buy_slots.push(b);
+                sell_slots.push(s);
+                spreads.push(sp);
+            }
+            pairs_by_token.push(WarmedTokenEndpointPairs {
+                token: hub_tok,
+                buy_slots,
+                sell_slots,
+                spreads,
+            });
+        }
+
+        let res = EndpointPrewarmResult {
+            base_revision: self.base_revision,
+            warmed_tokens: pairs_by_token.len() as u32,
+            liquidity_hubs,
+            pairs_by_token,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        };
+        if let Ok(mut guard) = self.endpoint_signals_cache.write() {
+            *guard = Some(CachedEndpointPrewarm {
+                base_revision: self.base_revision,
+                max_tokens,
+                funding_key,
+                max_pairs_per_token: limit,
+                result: res.clone(),
+            });
+        }
+        Ok(res)
     }
 }
 
@@ -6931,6 +7361,175 @@ mod tests {
             expanded.hub_tokens().len(),
             80,
             "lazy closure expansion must preserve all 79 prior hubs + new hub 79 without truncating to 64"
+        );
+    }
+
+    #[test]
+    fn prewarm_endpoint_signals_exact_parity_cache_and_sub_5ms_latency() {
+        // 1. Exact parity test: verify val(b) * val(s) > 1 selection, pool conflict exclusion,
+        //    and direct-bucket short-circuit (`if pick(direct) === undefined { pick(general) }`).
+        // Tokens: 0=WETH (funding), 1=HUB (center token), 2=T2 (non-funding)
+        // Incoming to HUB (buys):
+        //   slot 0: 0 -> 1, pool 10, val = 1.05 (direct funding neighbor!)
+        //   slot 1: 2 -> 1, pool 11, val = 1.02 (general neighbor)
+        // Outgoing from HUB (sells):
+        //   slot 2: 1 -> 0, pool 10 (CONFLICTS with slot 0!), val = 1.20
+        //   slot 3: 1 -> 0, pool 12 (direct funding neighbor, NO conflict), val = 1.04 -> spread 1.05*1.04 - 1 = 0.092 > 0!
+        //   slot 4: 1 -> 2, pool 13 (general neighbor), val = 1.10 -> for buy=slot 0, direct slot 3 ALREADY picked, so general slot 4 MUST NOT also be paired for buy=slot 0!
+        //   slot 5: 1 -> 0, pool 14 (direct funding, val = 0.90 -> 1.02*0.90 = 0.918 <= 1, rejected in direct -> short-circuits general for buy=slot 1 too!)
+        // Wait: let's test BOTH positive match in direct (slot 0 -> slot 3) AND general fallback when direct is empty!
+        let from = vec![0u32, 2, 1, 1, 1];
+        let to = vec![1u32, 1, 0, 0, 2];
+        let pool = vec![10u32, 11, 10, 12, 13];
+        let has_value = vec![1u8; 5];
+        let val_float = vec![1.05, 1.02, 1.20, 1.04, 1.10];
+        let quote_float = val_float.clone();
+        let mut words = Vec::new();
+        let mut offsets = vec![0u32];
+        for (n, d) in [
+            (105u32, 100u32),
+            (102, 100),
+            (120, 100),
+            (104, 100),
+            (110, 100),
+        ] {
+            words.extend_from_slice(&[n, d, n, d]);
+            for k in 1..=4 {
+                offsets.push((words.len() - (4 - k)) as u32);
+            }
+        }
+        let mut session = JointSessionState::new();
+        session
+            .reset_slots_slices(CompactJointSlices {
+                from: &from,
+                to: &to,
+                pool: &pool,
+                has_value: &has_value,
+                val_float: &val_float,
+                quote_float: &quote_float,
+                bigint_words: &words,
+                bigint_offsets: &offsets,
+                token_names: vec!["WETH".into(), "HUB".into(), "T2".into()],
+                pools_len: 32,
+                signal_buys: &[],
+                signal_sells: &[],
+                funding_tokens: &[0],
+                funding_empty: false,
+                min_spread_bps: 1.0,
+                max_hops: 4.0,
+                allow_repeated_pools: false,
+                allow_repeated_tokens: false,
+                prefix_pruning_enabled: true,
+                max_prefix_drawdown_bps: 100.0,
+                hop_tokens_per_step: 0.0,
+                deadline_at_ms: f64::INFINITY,
+                threads: 1,
+                memory_limit_bytes: 64.0 * 1024.0 * 1024.0,
+                extra_resource_offsets: None,
+                extra_resource_pools: None,
+                is_protocol: None,
+            })
+            .unwrap();
+
+        let res = session.prewarm_endpoint_signals(2, &[0], 1024).unwrap();
+        assert_eq!(res.warmed_tokens, 2);
+        assert_eq!(res.liquidity_hubs[0], 1, "HUB has highest degree (5)");
+        let hub_pairs = res.pairs_by_token.iter().find(|p| p.token == 1).unwrap();
+        // Matches TS `warmEndpointPairsAsync(HUB)` verbatim (`backrun-overlay-graph.ts:L2018-2087`):
+        // - Outgoing from HUB:
+        //     slot 2 (1->0, pool 10): buys token 0; sell bucket of token 0 has slot 0 (pool 10 CONFLICT -> skipped!)
+        //     slot 3 (1->0, pool 12): buys token 0; sell bucket of token 0 has slot 0 (pool 10 -> MATCH, spread = 1.04*1.05)
+        //     slot 4 (1->2, pool 13): buys token 2; sell bucket of token 2 has slot 1 (pool 11 -> MATCH, spread = 1.10*1.02)
+        // - Incoming to HUB:
+        //     slot 0 (0->1, pool 10): sells token 0; buy bucket of token 0 has slot 2 (conflict) & slot 3 (MATCH, spread = 1.04*1.05)
+        //     slot 1 (2->1, pool 11): sells token 2; buy bucket of token 2 has slot 4 (MATCH, spread = 1.10*1.02)
+        // Sorted descending by `spread = sellPrice / buyPrice = val(b) * val(s)`!
+        assert_eq!(hub_pairs.buy_slots, vec![4, 4, 3, 3]);
+        assert_eq!(hub_pairs.sell_slots, vec![1, 1, 0, 0]);
+        assert!((hub_pairs.spreads[0] - (1.10 * 1.02)).abs() < 1e-12);
+        assert!((hub_pairs.spreads[1] - (1.10 * 1.02)).abs() < 1e-12);
+        assert!((hub_pairs.spreads[2] - (1.04 * 1.05)).abs() < 1e-12);
+        assert!((hub_pairs.spreads[3] - (1.04 * 1.05)).abs() < 1e-12);
+
+        // Repeat call on same base_revision hits cache immediately!
+        let res_cached = session.prewarm_endpoint_signals(2, &[0], 1024).unwrap();
+        assert_eq!(res_cached.base_revision, res.base_revision);
+        assert_eq!(res_cached.pairs_by_token.len(), res.pairs_by_token.len());
+
+        // 2. Latency benchmark on a large synthetic mainnet-scale graph (500 tokens, 4,000 edges):
+        //    must finish in < 5ms in release (replacing 2.72s JS prewarmEndpointSignals)!
+        let n_tok = 500u32;
+        let mut l_from = Vec::with_capacity(4000);
+        let mut l_to = Vec::with_capacity(4000);
+        let mut l_pool = Vec::with_capacity(4000);
+        let mut l_has = Vec::with_capacity(4000);
+        let mut l_vf = Vec::with_capacity(4000);
+        let mut l_qf = Vec::with_capacity(4000);
+        let mut l_words = Vec::with_capacity(16000);
+        let mut l_offs = Vec::with_capacity(16001);
+        l_offs.push(0u32);
+        let mut pid = 0u32;
+        for t in 2..n_tok {
+            for hub in 0..4u32 {
+                let n1 = 995 + ((t + hub) % 20);
+                let n2 = 995 + ((t * 3 + hub) % 20);
+                for (u, v, num) in [(hub, t, n1), (t, hub, n2)] {
+                    l_from.push(u);
+                    l_to.push(v);
+                    l_pool.push(pid);
+                    l_has.push(1);
+                    let f = num as f64 / 1000.0;
+                    l_vf.push(f);
+                    l_qf.push(f);
+                    l_words.extend_from_slice(&[num, 1000, num, 1000]);
+                    for k in 1..=4 {
+                        l_offs.push((l_words.len() - (4 - k)) as u32);
+                    }
+                }
+                pid += 1;
+            }
+        }
+        let mut big_session = JointSessionState::new();
+        big_session
+            .reset_slots_slices(CompactJointSlices {
+                from: &l_from,
+                to: &l_to,
+                pool: &l_pool,
+                has_value: &l_has,
+                val_float: &l_vf,
+                quote_float: &l_qf,
+                bigint_words: &l_words,
+                bigint_offsets: &l_offs,
+                token_names: (0..n_tok).map(|i| format!("T{i}")).collect(),
+                pools_len: pid,
+                signal_buys: &[],
+                signal_sells: &[],
+                funding_tokens: &[0, 1],
+                funding_empty: false,
+                min_spread_bps: 1.0,
+                max_hops: 4.0,
+                allow_repeated_pools: false,
+                allow_repeated_tokens: false,
+                prefix_pruning_enabled: true,
+                max_prefix_drawdown_bps: 100.0,
+                hop_tokens_per_step: 0.0,
+                deadline_at_ms: f64::INFINITY,
+                threads: 1,
+                memory_limit_bytes: 128.0 * 1024.0 * 1024.0,
+                extra_resource_offsets: None,
+                extra_resource_pools: None,
+                is_protocol: None,
+            })
+            .unwrap();
+        let big_res = big_session.prewarm_endpoint_signals(8, &[0, 1], 1024).unwrap();
+        assert_eq!(big_res.warmed_tokens, 8);
+        assert!(big_res.pairs_by_token.iter().any(|p| !p.buy_slots.is_empty()));
+        let max_ms = if cfg!(debug_assertions) { 100.0 } else { 5.0 };
+        assert!(
+            big_res.elapsed_ms < max_ms,
+            "native prewarm_endpoint_signals took {:.3}ms (limit {:.1}ms)",
+            big_res.elapsed_ms,
+            max_ms
         );
     }
 }
