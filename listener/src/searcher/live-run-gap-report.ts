@@ -162,6 +162,13 @@ export const PIPELINE_STAGE_VERDICTS: readonly PipelineStageVerdict[] = Object.f
   "BLOCKSCAN_NOT_RUN",
 ]);
 
+export const DIRECTION_LEG_UNRESOLVED_CODE = "DIRECTION_LEG_UNRESOLVED";
+
+export interface DirectionLegDiagnosticsSummary {
+  readonly count: number;
+  readonly totalPaymentWei: string;
+}
+
 export interface PipelineStageSliceSummary {
   readonly stage: PipelineStageVerdict;
   readonly count: number;
@@ -408,6 +415,8 @@ export interface LiveRunGapReport {
   readonly byGapVerdict: Readonly<Record<UnifiedGapVerdict, GapVerdictSliceSummary>>;
   /** Slice 2b: Partitioned by mutually-exclusive 8-stage deepest pipeline bottleneck verdict. */
   readonly byPipelineStage: Readonly<Record<PipelineStageVerdict, PipelineStageSliceSummary>>;
+  /** Independent data-quality counter for opportunities with unresolved stream-pushed directional legs. */
+  readonly directionLegDiagnostics: DirectionLegDiagnosticsSummary;
   /** Slice 3: Per-PropAMM `(poolAddress, selector, tokenIn -> tokenOut)` end-to-end funnel state table. */
   readonly byPropAmmDirection: readonly PropAmmDirectionFunnelRow[];
   /** Compact Orderflow Funnel (`uniqueTxsSeen`, `mined`, `N+k` landing). */
@@ -1579,6 +1588,7 @@ export interface BuildLiveRunGapReportInput {
   readonly ourWallet?: string;
   readonly botvmAddress?: string;
   readonly foldingPolicy?: FamilyCallFoldingPolicy;
+  readonly staticSubVaultToPool?: ReadonlyMap<string, string>;
   readonly catalogPoolStatus?: ReadonlyMap<string, CatalogPoolStatusEntry>;
   /** Optional pre-loaded `candidateInstanceKey -> poolAddress` lookup map from `loadCatalogMetadataForRun`. */
   readonly edgeIdToPoolAddress?: ReadonlyMap<string, string>;
@@ -1781,6 +1791,7 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
     blockCache,
     knownCatalogAddresses,
     foldingPolicy,
+    staticSubVaultToPool: input.staticSubVaultToPool,
     concurrency,
   });
   const scannedBlocks = scanRes.blocks;
@@ -2048,17 +2059,29 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
     const pre = input.preTriagedByTxHash?.get(tx.txHash);
     if (pre?.winnerPools && pre.winnerPools.length > 0) return pre.winnerPools;
     const actors = new Set<string>([tx.from]);
-    if (tx.to) actors.add(tx.to);
+    if (tx.to && !knownCatalogAddresses.has(tx.to)) actors.add(tx.to);
     return classifyWinnerPools({
-      poolAddresses: tx.nonTokenPools,
+      poolAddresses: tx.canonicalPools ?? tx.nonTokenPools,
       callTrace: tx.callTrace,
       callSelectorsByAddr: tx.callSelectorsByAddr,
       knownCatalogAddresses,
       catalogPoolStatus,
       foldingPolicy,
       actors,
+      staticSubVaultToPool: input.staticSubVaultToPool,
+      folding: tx.callTreeFolding,
     });
   };
+  const txOverlapPoolSet = (tx: ScannedBlockTxEntry): Set<string> => {
+    const set = new Set<string>(tx.nonTokenPools);
+    if (tx.rawNonTokenPools) {
+      for (const p of tx.rawNonTokenPools) set.add(p);
+    }
+    return set;
+  };
+  const txSharesPoolWith = (tx: ScannedBlockTxEntry, poolSet: ReadonlySet<string>): boolean =>
+    tx.nonTokenPools.some((p) => poolSet.has(p)) ||
+    Boolean(tx.rawNonTokenPools?.some((p) => poolSet.has(p)));
 
   // =========================================================================
   // STAGE 1: Protocol-Agnostic Unified Sample Set
@@ -2279,7 +2302,7 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
       }
 
       const blk = scannedBlocks.get(victimTx.blockNumber)!;
-      const victimPools = new Set<string>(victimTx.nonTokenPools);
+      const victimPools = txOverlapPoolSet(victimTx);
       const maxJ = Math.min(blk.txs.length - 1, victimTx.txIndex + VICTIM_LOOKBACK_WINDOW);
       let matchedWinner: ScannedBlockTxEntry | null = null;
       let matchedWinnerAtomic: boolean | null = null;
@@ -2292,7 +2315,7 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
           matchedWinnerAtomic = true;
           break;
         }
-        const sharesPool = cand.nonTokenPools.some((p) => victimPools.has(p));
+        const sharesPool = txSharesPoolWith(cand, victimPools);
         if (!sharesPool) continue;
         const atomic = isStrictAtomic(cand);
         if (!matchedWinner || (!matchedWinnerAtomic && atomic)) {
@@ -2431,15 +2454,24 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
         if (builderMismatch) continue;
         if (effectiveMatchPools.size === 0) continue;
         // Tighten state-stream matching to exact `(poolAddress, tokenIn, tokenOut)` directional overlap
-        // whenever both our submitted edge metadata and the on-chain tx's directional swap legs are present,
-        // preventing multi-pair PropAMM routers (e.g. 0x4367985a) from cross-linking unrelated pairs.
+        // whenever our submitted edge metadata carries directions. NEVER fall back to address-only
+        // matching when on-chain directional legs are missing, preventing multi-pair PropAMM routers
+        // from cross-linking unrelated pairs.
         let overlaps: boolean;
-        if (effectiveMatchDirKeys.size > 0 && tx.directionalLegs && tx.directionalLegs.length > 0) {
-          overlaps = tx.directionalLegs.some((leg) =>
-            effectiveMatchDirKeys.has(makeDirectionKey(leg.poolAddress, leg.tokenIn, leg.tokenOut)),
+        if (effectiveMatchDirKeys.size > 0) {
+          overlaps = Boolean(
+            tx.directionalLegs &&
+              tx.directionalLegs.length > 0 &&
+              tx.directionalLegs.some((leg) =>
+                effectiveMatchDirKeys.has(makeDirectionKey(leg.poolAddress, leg.tokenIn, leg.tokenOut)),
+              ),
           );
         } else {
-          overlaps = tx.nonTokenPools.some((p) => effectiveMatchPools.has(p));
+          overlaps = Boolean(
+            tx.directionalLegs &&
+              tx.directionalLegs.length > 0 &&
+              tx.directionalLegs.some((leg) => effectiveMatchPools.has(leg.poolAddress)),
+          );
         }
         if (!overlaps) continue;
         const atomic = isStrictAtomic(tx);
@@ -2587,13 +2619,13 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
       if (effectiveVictimMode === "seen" && !ours && !hasLinkedSub && !filterTxSet) {
         // Only admit on-chain atomic arbs whose overlapping predecessor victim was observed in our eligible seen set.
         let matchedSeenVictim = false;
-        if (tx.txIndex > 0 && tx.nonTokenPools.length > 0) {
-          const txPoolSet = new Set<string>(tx.nonTokenPools);
+        const txPoolSet = txOverlapPoolSet(tx);
+        if (tx.txIndex > 0 && txPoolSet.size > 0) {
           const minI = Math.max(0, tx.txIndex - VICTIM_LOOKBACK_WINDOW);
           for (let i = tx.txIndex - 1; i >= minI; i--) {
             const prev = blk.txs[i]!;
-            if (!prev.statusOk || prev.from === tx.from || prev.nonTokenPools.length === 0) continue;
-            if (!prev.nonTokenPools.some((p) => txPoolSet.has(p))) continue;
+            if (!prev.statusOk || prev.from === tx.from) continue;
+            if (!txSharesPoolWith(prev, txPoolSet)) continue;
             if (isEligibleObservedVictim(prev.txHash)) {
               matchedSeenVictim = true;
               break;
@@ -2709,15 +2741,15 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
           victimDistance = tx.txIndex - vtx.txIndex;
         }
         matchedVictimObservedSource = lookupObservedVictimSource(victimTxHash) ?? null;
-      } else if (tx.txIndex > 0 && tx.nonTokenPools.length > 0) {
+      } else if (tx.txIndex > 0 && (tx.nonTokenPools.length > 0 || (tx.rawNonTokenPools?.length ?? 0) > 0)) {
         // Fallback predecessor lookup ONLY when `competitor-triage.ts` already proved BACKRUN.
-        const txPoolSet = new Set<string>(tx.nonTokenPools);
+        const txPoolSet = txOverlapPoolSet(tx);
         const minI = Math.max(0, tx.txIndex - VICTIM_LOOKBACK_WINDOW);
         let firstUnobserved: { readonly hash: string; readonly dist: number } | null = null;
         for (let i = tx.txIndex - 1; i >= minI; i--) {
           const prev = blk.txs[i]!;
-          if (!prev.statusOk || prev.from === tx.from || prev.nonTokenPools.length === 0) continue;
-          if (!prev.nonTokenPools.some((p) => txPoolSet.has(p))) continue;
+          if (!prev.statusOk || prev.from === tx.from) continue;
+          if (!txSharesPoolWith(prev, txPoolSet)) continue;
           const obsSrc = lookupObservedVictimSource(prev.txHash);
           if (obsSrc) {
             victimTxHash = prev.txHash;
@@ -2880,7 +2912,7 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
     }
 
     const classifyPipelineStage = (): {
-      readonly verdict: PipelineStageVerdict;
+      readonly verdict?: PipelineStageVerdict;
       readonly detail: string;
     } => {
       if (ours) return { verdict: "WE_WON", detail: "our_tx_included_onchain" };
@@ -2896,6 +2928,16 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
       const hasQuarantinedPool = pools.some((p) => p.status === "quarantined");
       const hasUncoveredPool = pools.some((p) => p.status === "uncovered");
       const txLegs = tx.directionalLegs ?? [];
+      const legPoolSet = new Set<string>(txLegs.map((l) => l.poolAddress));
+      const requiredPushedPools = pools
+        .filter((p) => p.status === "active" && Boolean(pushedOnBlock?.has(p.address)))
+        .map((p) => p.address);
+      const missingPushedLegPools = requiredPushedPools.filter((addr) => !legPoolSet.has(addr));
+      if (!hasQuarantinedPool && !hasUncoveredPool && missingPushedLegPools.length > 0) {
+        return {
+          detail: `${DIRECTION_LEG_UNRESOLVED_CODE}(pools=${missingPushedLegPools.join(",")})`,
+        };
+      }
       const propAmmLegs = txLegs.filter(
         (l) =>
           allPricedAddressesAcrossRun.has(l.poolAddress) ||
@@ -3097,7 +3139,7 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
         entrySource,
         gapVerdict,
         ...(competitionVerdict ? { competitionVerdict } : {}),
-        pipelineStageVerdict: stageInfo.verdict,
+        ...(stageInfo.verdict !== undefined ? { pipelineStageVerdict: stageInfo.verdict } : {}),
         pipelineStageDetail: stageInfo.detail,
         ...(tx.directionalLegs && tx.directionalLegs.length > 0 ? { directionalLegs: tx.directionalLegs } : {}),
         ...(entryNotReceivedSubTag ? { entryNotReceivedSubTag } : {}),
@@ -3317,7 +3359,7 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
     });
   }
 
-  // Slice 2b: Mutually-exclusive 8-stage deepest pipeline bottleneck summary
+  // Slice 2b: Mutually-exclusive pipeline bottleneck summary + independent unresolved-leg data quality diagnostic
   const stageAcc: Record<
     PipelineStageVerdict,
     { count: number; totalPay: bigint; sampleTxs: string[] }
@@ -3325,7 +3367,18 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
   for (const st of PIPELINE_STAGE_VERDICTS) {
     stageAcc[st] = { count: 0, totalPay: 0n, sampleTxs: [] };
   }
+  let unresolvedDirectionLegCount = 0;
+  let unresolvedDirectionLegPaymentWei = 0n;
   for (const opp of opportunities) {
+    if (
+      opp.pipelineStageVerdict === undefined &&
+      typeof opp.pipelineStageDetail === "string" &&
+      opp.pipelineStageDetail.includes(DIRECTION_LEG_UNRESOLVED_CODE)
+    ) {
+      unresolvedDirectionLegCount++;
+      unresolvedDirectionLegPaymentWei += BigInt(opp.totalBuilderPaymentWei);
+      continue;
+    }
     const st: PipelineStageVerdict =
       opp.pipelineStageVerdict ??
       (opp.gapVerdict === "WE_WON"
@@ -3344,6 +3397,10 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
       acc.sampleTxs.push(`${opp.blockNumber}#${opp.txIndex}`);
     }
   }
+  const directionLegDiagnostics: DirectionLegDiagnosticsSummary = Object.freeze({
+    count: unresolvedDirectionLegCount,
+    totalPaymentWei: unresolvedDirectionLegPaymentWei.toString(),
+  });
   const byPipelineStage = {} as Record<PipelineStageVerdict, PipelineStageSliceSummary>;
   for (const st of PIPELINE_STAGE_VERDICTS) {
     const a = stageAcc[st];
@@ -3615,6 +3672,7 @@ export async function buildLiveRunGapReport(input: BuildLiveRunGapReportInput): 
     byEntrySource: Object.freeze(byEntrySource),
     byGapVerdict: Object.freeze(byGapVerdict),
     byPipelineStage: Object.freeze(byPipelineStage),
+    directionLegDiagnostics,
     byPropAmmDirection: Object.freeze(byPropAmmDirection),
     orderflowFunnel,
     topMissed: Object.freeze(topMissed),
@@ -3841,6 +3899,12 @@ export function formatLiveRunGapReport(
     lines.push(
       `  ${st.padEnd(32)} count=${String(row.count).padStart(4)} pay=${row.totalPaymentUeth.toFixed(2).padStart(10)} uETH` +
         (row.sampleTxs.length > 0 ? ` samples=[${row.sampleTxs.slice(0, 4).join(",")}]` : ""),
+    );
+  }
+  if (report.directionLegDiagnostics && report.directionLegDiagnostics.count > 0) {
+    const diagPayUeth = weiToUeth(BigInt(report.directionLegDiagnostics.totalPaymentWei));
+    lines.push(
+      `  [Data Quality] ${DIRECTION_LEG_UNRESOLVED_CODE.padEnd(28)} count=${String(report.directionLegDiagnostics.count).padStart(4)} pay=${diagPayUeth.toFixed(2).padStart(10)} uETH`,
     );
   }
 

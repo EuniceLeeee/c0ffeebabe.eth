@@ -180,6 +180,7 @@ const EXCLUDED_PRICING_KERNEL_FILES = new Set<string>([
   "searcher/venues/selector-native-claim-discovery.ts",
   "searcher/venues/declarative-claim-proof.ts",
   "searcher/venues/selector-family-call-folding.ts",
+  "searcher/venues/call-tree-pool-folding.ts",
   "searcher/simulator/acceptance-batch-rpc.ts",
   "searcher/main.ts",
   "shared/coinbase-bribe.ts",

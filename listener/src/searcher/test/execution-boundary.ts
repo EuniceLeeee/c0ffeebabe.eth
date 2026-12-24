@@ -15,7 +15,7 @@ const LIVE_FORBIDDEN_OFFLINE_FILENAME_RE =
   /(?:replay-engine|postmortem|gap-report|competitor-triage|missed-arb|unwon-submission)/i;
 
 const LIVE_FORBIDDEN_OFFLINE_IMPORT_RE =
-  /(?:^|\/)(?:competitor-triage|live-run-victim-selector|live-run-gap-report|live-dryrun-replay-cli|orderflow-evidence)(?:\.(?:js|ts|mts|mjs|cjs))?$/;
+  /(?:^|\/)(?:competitor-triage|live-run-victim-selector|live-run-gap-report|live-dryrun-replay-cli|orderflow-evidence|call-tree-pool-folding)(?:\.(?:js|ts|mts|mjs|cjs))?$/;
 
 const LIVE_FORBIDDEN_TRACE_RPC_LITERALS = new Set([
   "debug_traceBlockByNumber",
@@ -34,6 +34,7 @@ const REPLAY_WRAPPER_GUARDED_FILES = new Set([
   "live-run-gap-report.ts",
   "live-run-victim-selector.ts",
   "live-dryrun-replay-cli.ts",
+  "venues/call-tree-pool-folding.ts",
 ]);
 
 const REPLAY_FORBIDDEN_WRAPPER_VAR_NAME_RE =
@@ -1281,6 +1282,125 @@ export function startupRevertFilterOwnerViolations(files: ReadonlyArray<{ readon
   return out;
 }
 
+const CALL_TREE_FOLDING_OWNER = "listener/src/searcher/venues/call-tree-pool-folding.ts";
+const CALL_TREE_FOLDING_RESERVED_NAMES = new Set<string>([
+  "resolveTransactionCallTreeFolding",
+  "foldCallTreeWrappersAndSubcalls",
+  "classifyWinnerPools",
+  "filterSubsumedNestedConversionEdges",
+  "extractFoldedDirectionalSwapLegs",
+  "collectSubtreeHelpers",
+  "findFirstDescendantKnownPool",
+]);
+const CALL_TREE_FOLDING_DECISION_CUES = new Set<string>([
+  "isKnownPool",
+  "knownCatalog",
+  "knownCatalogAddresses",
+  "catalogPoolStatus",
+  "wrapperTargets",
+  "statelessRouters",
+  "isDeclaredWrapperOrStatelessRouter",
+  "foldedToParent",
+  "foldedToCanonical",
+  "childrenByCanonical",
+  "childHelpersByPool",
+  "staticSubVaultToPool",
+  "ancestorKnownPool",
+  "parentPool",
+  "foldingPolicy",
+]);
+
+function detectHandRolledCallTreeFoldingViolations(relFromRepo: string, text: string): string[] {
+  if (
+    !text.includes("calls") &&
+    ![...CALL_TREE_FOLDING_RESERVED_NAMES].some((name) => text.includes(name))
+  ) {
+    return [];
+  }
+  const ast = ts.createSourceFile(relFromRepo, text, ts.ScriptTarget.Latest, true);
+  const violations: string[] = [];
+  const isFnLike = (n: ts.Node): n is ts.FunctionLikeDeclaration =>
+    ts.isFunctionDeclaration(n) ||
+    ts.isArrowFunction(n) ||
+    ts.isFunctionExpression(n) ||
+    ts.isMethodDeclaration(n);
+
+  const resolveFnName = (fn: ts.FunctionLikeDeclaration): string => {
+    if ((ts.isFunctionDeclaration(fn) || ts.isFunctionExpression(fn)) && fn.name && ts.isIdentifier(fn.name)) {
+      return fn.name.text;
+    }
+    if (ts.isMethodDeclaration(fn) && ts.isIdentifier(fn.name)) {
+      return fn.name.text;
+    }
+    if (ts.isVariableDeclaration(fn.parent) && ts.isIdentifier(fn.parent.name)) {
+      return fn.parent.name.text;
+    }
+    return "";
+  };
+
+  const inspectFnDirectBody = (fn: ts.FunctionLikeDeclaration): boolean => {
+    if (!fn.body) return false;
+    const fnName = resolveFnName(fn);
+    let hasCallsTraversal = false;
+    let hasFrameTargetTo = false;
+    let hasMapSet = false;
+    let hasDecisionCue = false;
+    let hasSelfCall = false;
+    let hasWhileLoop = false;
+    const scanBody = (node: ts.Node): void => {
+      if (node !== fn.body && isFnLike(node)) return;
+      if (ts.isWhileStatement(node) || ts.isDoStatement(node)) {
+        hasWhileLoop = true;
+      }
+      if (ts.isPropertyAccessExpression(node)) {
+        if (node.name.text === "calls") hasCallsTraversal = true;
+        if (node.name.text === "to") hasFrameTargetTo = true;
+        if (CALL_TREE_FOLDING_DECISION_CUES.has(node.name.text)) hasDecisionCue = true;
+      }
+      if (ts.isCallExpression(node)) {
+        if (ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "set") {
+          hasMapSet = true;
+        }
+        if (fnName && ts.isIdentifier(node.expression) && node.expression.text === fnName) {
+          hasSelfCall = true;
+        }
+      }
+      if (ts.isIdentifier(node) && CALL_TREE_FOLDING_DECISION_CUES.has(node.text)) {
+        hasDecisionCue = true;
+      }
+      ts.forEachChild(node, scanBody);
+    };
+    scanBody(fn.body);
+    return hasCallsTraversal && hasFrameTargetTo && hasMapSet && hasDecisionCue && (hasSelfCall || hasWhileLoop);
+  };
+
+  const visit = (node: ts.Node): void => {
+    if (ts.isFunctionDeclaration(node) && node.body && node.name && CALL_TREE_FOLDING_RESERVED_NAMES.has(node.name.text)) {
+      violations.push(
+        `[shared-capability-owner:call-tree-folding] ${relFromRepo}: local ${node.name.text} implementation is forbidden; import from ${CALL_TREE_FOLDING_OWNER}`,
+      );
+    } else if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      CALL_TREE_FOLDING_RESERVED_NAMES.has(node.name.text) &&
+      node.initializer &&
+      (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))
+    ) {
+      violations.push(
+        `[shared-capability-owner:call-tree-folding] ${relFromRepo}: local ${node.name.text} implementation is forbidden; import from ${CALL_TREE_FOLDING_OWNER}`,
+      );
+    }
+    if (isFnLike(node) && inspectFnDirectBody(node)) {
+      violations.push(
+        `[shared-capability-owner:call-tree-folding] ${relFromRepo}: hand-rolled call-tree-folding traversal; call resolveTransactionCallTreeFolding / extractFoldedDirectionalSwapLegs from ${CALL_TREE_FOLDING_OWNER}`,
+      );
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(ast);
+  return violations;
+}
+
 /**
  * Minimal owner checks for shared capabilities consolidated in V3. Each capability may only be
  * hand-implemented inside its owner file; everyone else must call the owner's API.
@@ -1293,6 +1413,8 @@ export const SHARED_CAPABILITY_OWNERS: ReadonlyArray<{
   readonly patterns: readonly RegExp[];
   /** If a file matches `when`, it must also reference `token` (i.e. go through the owner). */
   readonly requires?: { readonly when: RegExp; readonly token: string };
+  /** Optional AST-based hand-rolled detector (immune to comments, strings, and renamed helpers). */
+  readonly astCheck?: (relFromRepo: string, text: string) => readonly string[];
 }> = Object.freeze([
   {
     id: "rpc-error-classifier",
@@ -1309,6 +1431,13 @@ export const SHARED_CAPABILITY_OWNERS: ReadonlyArray<{
     // blockOverrides through the shared owner (gas budget covers declared prefix gas limits).
     requires: { when: /[Bb]lockTxTo(?:Sim|Prefix)Call\b/, token: "buildPrefixReplayBlockOverrides" },
   },
+  {
+    id: "call-tree-folding",
+    owner: CALL_TREE_FOLDING_OWNER,
+    api: "resolveTransactionCallTreeFolding / extractFoldedDirectionalSwapLegs / classifyWinnerPools / foldCallTreeWrappersAndSubcalls / filterSubsumedNestedConversionEdges",
+    patterns: [/\bfunction\s+(?:collectSubtreeHelpers|findFirstDescendantKnownPool)\b/],
+    astCheck: detectHandRolledCallTreeFoldingViolations,
+  },
 ]);
 
 export function sharedCapabilityOwnerViolations(files: ReadonlyArray<{ readonly relFromRepo: string; readonly text: string }>): string[] {
@@ -1318,8 +1447,16 @@ export function sharedCapabilityOwnerViolations(files: ReadonlyArray<{ readonly 
     if (relFromRepo.endsWith("/test/execution-boundary.ts") || relFromRepo.endsWith("/test/boundary.ts")) continue;
     for (const cap of SHARED_CAPABILITY_OWNERS) {
       if (relFromRepo === cap.owner) continue;
-      const hit = cap.patterns.find((re) => re.test(text));
-      if (hit) out.push(`[shared-capability-owner:${cap.id}] ${relFromRepo}: hand-rolled ${cap.id} (${hit.source}); call ${cap.api} from ${cap.owner}`);
+      if (cap.astCheck) {
+        const astHits = cap.astCheck(relFromRepo, text);
+        if (astHits.length > 0) {
+          out.push(...astHits);
+          continue;
+        }
+      } else {
+        const hit = cap.patterns.find((re) => re.test(text));
+        if (hit) out.push(`[shared-capability-owner:${cap.id}] ${relFromRepo}: hand-rolled ${cap.id} (${hit.source}); call ${cap.api} from ${cap.owner}`);
+      }
       if (cap.requires && cap.requires.when.test(text) && !text.includes(cap.requires.token)) {
         out.push(`[shared-capability-owner:${cap.id}] ${relFromRepo}: replays historical prefixes (${cap.requires.when.source}) without ${cap.requires.token} from ${cap.owner}`);
       }

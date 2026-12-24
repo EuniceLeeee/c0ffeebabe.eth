@@ -882,6 +882,7 @@ function checkLiveTransitiveNoOfflineAnalysisGate(failures: string[]): void {
       "live-run-gap-report.ts",
       "live-run-victim-selector.ts",
       "orderflow/orderflow-evidence.ts",
+      "venues/call-tree-pool-folding.ts",
     ].map((f) => join(SEARCHER_ROOT, f)),
   );
   const visited = new Set<string>();

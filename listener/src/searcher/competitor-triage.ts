@@ -8,10 +8,34 @@ import {
   type StaticRouteCoverageReport,
   type StaticRouteLegQuery,
 } from "./runtime/live-blockscan-runtime.js";
+import type { FamilyCallFoldingPolicy } from "./venues/selector-family-call-folding.js";
 import {
-  isDeclaredWrapperOrStatelessRouter,
-  type FamilyCallFoldingPolicy,
-} from "./venues/selector-family-call-folding.js";
+  classifyWinnerPools,
+  extractCallSelectorsByAddressFromTrace,
+  extractFoldedDirectionalSwapLegs,
+  filterSubsumedNestedConversionEdges,
+  foldCallTreeWrappersAndSubcalls,
+  resolveTransactionCallTreeFolding,
+  type CallTraceFrame,
+  type CatalogPoolStatusEntry,
+  type OnChainDirectionalSwapLeg,
+  type TransactionCallTreeFolding,
+  type WinnerPoolClassification,
+} from "./venues/call-tree-pool-folding.js";
+
+export {
+  classifyWinnerPools,
+  extractCallSelectorsByAddressFromTrace,
+  extractFoldedDirectionalSwapLegs,
+  filterSubsumedNestedConversionEdges,
+  foldCallTreeWrappersAndSubcalls,
+  resolveTransactionCallTreeFolding,
+  type CallTraceFrame,
+  type CatalogPoolStatusEntry,
+  type OnChainDirectionalSwapLeg,
+  type TransactionCallTreeFolding,
+  type WinnerPoolClassification,
+};
 
 const WETH_ADDRESS = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
@@ -47,23 +71,6 @@ const LENDING_LIQUIDATION_TOPIC0S = new Set<string>([
   "0x5b6a0c66c3f6f769d9e7794e8777db813656c2a246874a98817673c2a60b0f1b", // Euler Liquidate
   "0xa07a543ab8a018198e99ca0184c93fe9050a79400a0a723441f84de1d972cc17", // CoW Protocol GPv2Settlement Trade (user intent)
 ]);
-
-export interface CatalogPoolStatusEntry {
-  readonly address?: string;
-  readonly quarantined: boolean;
-  readonly selectors?: readonly string[];
-  readonly protocol?: string;
-}
-
-export interface WinnerPoolClassification {
-  readonly address: string;
-  readonly status: "active" | "quarantined" | "uncovered";
-  readonly catalogSelectors: readonly string[];
-  readonly callSelectors: readonly string[];
-  readonly protocol?: string;
-  readonly foldedChildren?: readonly string[];
-  readonly foldedWrappers?: ReadonlyArray<{ readonly address: string; readonly tag: string }>;
-}
 
 export type BinaryCompetitionVerdict =
   | "WE_WON"
@@ -135,16 +142,6 @@ export interface RawLogLike {
   readonly address: string;
   readonly topics: readonly string[];
   readonly data: string;
-}
-
-export interface CallTraceFrame {
-  readonly type?: string;
-  readonly from?: string;
-  readonly to?: string;
-  readonly value?: string;
-  readonly input?: string;
-  readonly error?: string;
-  readonly calls?: readonly CallTraceFrame[];
 }
 
 export interface ParityFrameLike {
@@ -380,319 +377,6 @@ export function extractUncapturedBotCalls(input: {
     out.push(key);
   }
   return Object.freeze(out);
-}
-
-const ADAPTED_LIVE_SELECTOR_STATUSES = new Set<string>([
-  "LIVE_ACTIVE",
-  "LIVE_ACTIVE_ZERO_EDGES",
-  "ENABLED_NOT_IN_ACCEPTANCE",
-  "CREDIT_LIVE",
-]);
-
-function normalizeTraceCallPath(path: string | readonly number[] | undefined): string {
-  if (Array.isArray(path)) return path.join(",");
-  return typeof path === "string" ? path : "";
-}
-
-function isStrictDescendantCallPath(ancestor: string, descendant: string): boolean {
-  if (ancestor === descendant) return false;
-  return ancestor === "" ? descendant !== "" : descendant.startsWith(`${ancestor},`);
-}
-
-/**
- * Exclude inner protocol sub-legs already subsumed by an enclosing adapted composite edge
- * (e.g. CurveRouterNG or declarative `internalSubSelectors` declared in family `touched.json`),
- * while preserving descendant callbacks that re-enter a bot actor contract.
- */
-export function filterSubsumedNestedConversionEdges<
-  E extends {
-    readonly callPath: string;
-    readonly source: string;
-    readonly selectorLiveStatus: string;
-    readonly selector?: string;
-  },
->(
-  edges: readonly E[],
-  frames: readonly { readonly ok?: boolean; readonly path?: string | readonly number[]; readonly target?: string | null }[],
-  actors: ReadonlySet<string>,
-  foldingPolicy?: FamilyCallFoldingPolicy,
-): E[] {
-  const actorFramePaths = new Set<string>();
-  for (const f of frames) {
-    if ((f.ok ?? true) && typeof f.target === "string" && actors.has(f.target.toLowerCase())) {
-      actorFramePaths.add(normalizeTraceCallPath(f.path));
-    }
-  }
-  return edges.filter((inner) => {
-    const innerPath = normalizeTraceCallPath(inner.callPath);
-    const innerSel = typeof inner.selector === "string" ? inner.selector.toLowerCase() : "";
-    const segs = innerPath === "" ? [] : innerPath.split(",");
-    for (const outer of edges) {
-      if (outer === inner) continue;
-      const outerAdapted =
-        outer.source === "live-family-discovery" &&
-        ADAPTED_LIVE_SELECTOR_STATUSES.has(outer.selectorLiveStatus);
-      const outerSel = typeof outer.selector === "string" ? outer.selector.toLowerCase() : "";
-      const declaredSub =
-        Boolean(innerSel) &&
-        Boolean(outerSel && foldingPolicy?.internalSubSelectorsByFamily.get(outerSel)?.has(innerSel));
-      if (!outerAdapted && !declaredSub) continue;
-      const outerPath = normalizeTraceCallPath(outer.callPath);
-      if (!isStrictDescendantCallPath(outerPath, innerPath)) continue;
-      const outerDepth = outerPath === "" ? 0 : outerPath.split(",").length;
-      let reenteredActor = false;
-      for (let d = outerDepth + 1; d <= segs.length; d++) {
-        if (actorFramePaths.has(segs.slice(0, d).join(","))) {
-          reenteredActor = true;
-          break;
-        }
-      }
-      if (!reenteredActor) return false;
-    }
-    return true;
-  });
-}
-
-/**
- * Pure declarative call-tree folding powered exclusively by `FamilyCallFoldingPolicy`
- * (derived from compiled `selector-*.json`) and the catalog pool set.
- *
- * - Downstream folding: callees invoked inside an active/quarantined catalog pool subtree
- *   (including declared `internalSubSelectors`) fold into their parent catalog pool.
- * - Upstream folding: thin wrappers/feeders declared in `foldingPolicy.wrapperTargets` or
- *   `foldingPolicy.statelessRouters` (or single-pool pass-through intermediaries) fold into
- *   their underlying catalog pool as `wrapper_of:<underlyingPool>`, never `UNCOVERED`.
- */
-export function foldCallTreeWrappersAndSubcalls(input: {
-  readonly callTrace: CallTraceFrame | null | undefined;
-  readonly isKnownPool: (addrLower: string) => boolean;
-  readonly foldingPolicy?: FamilyCallFoldingPolicy;
-  readonly actors?: ReadonlySet<string>;
-  readonly fallbackPoolAddresses?: readonly string[];
-}): Map<string, string> {
-  const foldedToParent = new Map<string, string>();
-  const { callTrace, isKnownPool, foldingPolicy, actors, fallbackPoolAddresses } = input;
-
-  const findFirstDescendantKnownPool = (node: CallTraceFrame): string | null => {
-    if (!Array.isArray(node.calls)) return null;
-    for (const child of node.calls) {
-      if (!child || child.error) continue;
-      const toLow =
-        typeof child.to === "string" && /^0x[0-9a-fA-F]{40}$/.test(child.to) ? child.to.toLowerCase() : null;
-      if (toLow && !COMMON_TOKEN_NOISE_ADDRESSES.has(toLow) && isKnownPool(toLow)) return toLow;
-      const nested = findFirstDescendantKnownPool(child);
-      if (nested) return nested;
-    }
-    return null;
-  };
-
-  const walk = (
-    node: CallTraceFrame | null | undefined,
-    ancestorKnownPool: string | null,
-    ancestorSelector: string | null,
-  ): void => {
-    if (!node || node.error) return;
-    const toLow =
-      typeof node.to === "string" && /^0x[0-9a-fA-F]{40}$/.test(node.to) ? node.to.toLowerCase() : null;
-    const selLow =
-      typeof node.input === "string" && /^0x[0-9a-fA-F]{8}/.test(node.input)
-        ? node.input.slice(0, 10).toLowerCase()
-        : null;
-    const callType = (node.type ?? "CALL").toUpperCase();
-
-    // Flash-loan / swap callbacks that re-enter the bot/EOA actor start a fresh top-level leg context;
-    // never fold a distinct second-leg pool called by the bot back into the flash-loan / first-leg pool!
-    if (toLow && actors?.has(toLow)) {
-      if (Array.isArray(node.calls)) {
-        for (const child of node.calls) walk(child, null, null);
-      }
-      return;
-    }
-
-    const validNonToken = toLow !== null && !COMMON_TOKEN_NOISE_ADDRESSES.has(toLow);
-    const selfIsKnown = validNonToken && isKnownPool(toLow);
-
-    if (validNonToken && !selfIsKnown) {
-      if (ancestorKnownPool !== null) {
-        // Structural subsumption: once inside a known catalog pool (without calling back into `actors`,
-        // which resets `ancestorKnownPool = null` above), any non-known internal helper/hook/oracle/delegate
-        // subcontract invoked inside that pool's execution belongs to the enclosing pool and must never
-        // be reported as an independent uncovered DEX pool.
-        if (!foldedToParent.has(toLow)) {
-          foldedToParent.set(toLow, ancestorKnownPool);
-        }
-      } else if (isDeclaredWrapperOrStatelessRouter(toLow, foldingPolicy)) {
-        // Upstream thin wrapper / feeder explicitly declared in compiled selector-*.json.
-        const desc = findFirstDescendantKnownPool(node);
-        if (desc) foldedToParent.set(toLow, desc);
-      }
-    }
-
-    const nextAncestor = selfIsKnown ? toLow : ancestorKnownPool;
-    const nextSelector = selfIsKnown ? selLow : ancestorSelector;
-    if (Array.isArray(node.calls)) {
-      for (const child of node.calls) {
-        walk(child, nextAncestor, nextSelector);
-      }
-    }
-  };
-
-  walk(callTrace, null, null);
-
-  if (fallbackPoolAddresses && fallbackPoolAddresses.length > 0) {
-    const firstKnown = fallbackPoolAddresses.map((a) => a.toLowerCase()).find((a) => isKnownPool(a)) ?? null;
-    if (firstKnown) {
-      for (const addr of fallbackPoolAddresses) {
-        const low = addr.toLowerCase();
-        if (!isKnownPool(low) && isDeclaredWrapperOrStatelessRouter(low, foldingPolicy) && !foldedToParent.has(low)) {
-          foldedToParent.set(low, firstKnown);
-        }
-      }
-    }
-  }
-
-  return foldedToParent;
-}
-
-/**
- * Extracts non-reverted state-mutating 4-byte calldata selectors per non-token callee address
- * from a `callTracer` tree. Ignores read-only `STATICCALL` subtrees (e.g. `slot0()`, `balanceOf()`,
- * off-chain quote queries), `DELEGATECALL` implementation targets, EVM precompiles, and universal
- * ERC-20 bookkeeping selectors so read-only checks never create false `UNCOVERED` pool verdicts.
- */
-export function extractCallSelectorsByAddressFromTrace(
-  frame: CallTraceFrame | null | undefined,
-  out = new Map<string, Set<string>>(),
-): Map<string, Set<string>> {
-  if (!frame || frame.error) return out;
-  const frameType = typeof frame.type === "string" ? frame.type.toUpperCase() : "CALL";
-  if (frameType === "STATICCALL") return out;
-  if (
-    frameType !== "DELEGATECALL" &&
-    typeof frame.to === "string" &&
-    /^0x[0-9a-fA-F]{40}$/.test(frame.to)
-  ) {
-    const toLow = frame.to.toLowerCase();
-    if (
-      !COMMON_TOKEN_NOISE_ADDRESSES.has(toLow) &&
-      !isEvmPrecompileAddress(toLow) &&
-      toLow !== "0x0000000000000000000000000000000000000000" &&
-      typeof frame.input === "string" &&
-      /^0x[0-9a-fA-F]{8}/.test(frame.input)
-    ) {
-      const sel = frame.input.slice(0, 10).toLowerCase();
-      if (!SKIPPED_UTILITY_SELECTORS.has(sel)) {
-        let set = out.get(toLow);
-        if (!set) {
-          set = new Set<string>();
-          out.set(toLow, set);
-        }
-        set.add(sel);
-      }
-    }
-  }
-  if (Array.isArray(frame.calls)) {
-    for (const ch of frame.calls) extractCallSelectorsByAddressFromTrace(ch, out);
-  }
-  return out;
-}
-
-/**
- * Classifies all pool targets in a winning tx into `"active" | "quarantined" | "uncovered"`,
- * folding declared thin wrappers/routers into `wrapper_of:<underlyingPool>` and internal subcalls
- * into their enclosing catalog pool using `FamilyCallFoldingPolicy`.
- */
-export function classifyWinnerPools(input: {
-  readonly poolAddresses: readonly string[];
-  readonly callTrace?: CallTraceFrame | null;
-  readonly callSelectorsByAddr?: ReadonlyMap<string, readonly string[]>;
-  readonly knownCatalogAddresses?: ReadonlySet<string>;
-  readonly catalogPoolStatus?: ReadonlyMap<string, CatalogPoolStatusEntry>;
-  readonly foldingPolicy?: FamilyCallFoldingPolicy;
-  readonly actors?: ReadonlySet<string>;
-}): WinnerPoolClassification[] {
-  const isKnownPool = (addr: string): boolean =>
-    Boolean(input.catalogPoolStatus?.has(addr) || input.knownCatalogAddresses?.has(addr));
-  const lowered = input.poolAddresses.map((a) => a.toLowerCase());
-  const foldedToParent = foldCallTreeWrappersAndSubcalls({
-    callTrace: input.callTrace,
-    isKnownPool,
-    foldingPolicy: input.foldingPolicy,
-    actors: input.actors,
-    fallbackPoolAddresses: lowered,
-  });
-
-  const derivedSelectors = input.callSelectorsByAddr
-    ? null
-    : input.callTrace
-      ? extractCallSelectorsByAddressFromTrace(input.callTrace)
-      : null;
-
-  const foldedChildrenByParent = new Map<string, Set<string>>();
-  const ordered = new Set<string>();
-  const addOrFold = (addr: string): void => {
-    const parent = foldedToParent.get(addr);
-    if (parent && parent !== addr) {
-      ordered.add(parent);
-      let set = foldedChildrenByParent.get(parent);
-      if (!set) {
-        set = new Set<string>();
-        foldedChildrenByParent.set(parent, set);
-      }
-      set.add(addr);
-      return;
-    }
-    ordered.add(addr);
-  };
-
-  for (const a of lowered) addOrFold(a);
-  if (input.callSelectorsByAddr) {
-    for (const addr of input.callSelectorsByAddr.keys()) {
-      if (input.catalogPoolStatus?.has(addr)) ordered.add(addr);
-      else if (foldedToParent.has(addr)) addOrFold(addr);
-    }
-  } else if (derivedSelectors) {
-    for (const addr of derivedSelectors.keys()) {
-      if (input.catalogPoolStatus?.has(addr)) ordered.add(addr);
-      else if (foldedToParent.has(addr)) addOrFold(addr);
-    }
-  }
-
-  const out: WinnerPoolClassification[] = [];
-  for (const addr of ordered) {
-    const meta = input.catalogPoolStatus?.get(addr);
-    const known = Boolean(meta || input.knownCatalogAddresses?.has(addr));
-    const status: WinnerPoolClassification["status"] = meta
-      ? meta.quarantined
-        ? "quarantined"
-        : "active"
-      : known
-        ? "active"
-        : "uncovered";
-    const folded = foldedChildrenByParent.get(addr);
-    const sortedFolded = folded && folded.size > 0 ? [...folded].sort() : [];
-    const callSelectors =
-      input.callSelectorsByAddr?.get(addr) ??
-      (derivedSelectors?.has(addr) ? [...derivedSelectors.get(addr)!].sort() : []);
-    out.push(
-      Object.freeze({
-        address: addr,
-        status,
-        catalogSelectors: Object.freeze([...(meta?.selectors ?? [])]),
-        callSelectors: Object.freeze([...callSelectors]),
-        ...(meta?.protocol ? { protocol: meta.protocol } : {}),
-        ...(sortedFolded.length > 0
-          ? {
-              foldedChildren: Object.freeze(sortedFolded),
-              foldedWrappers: Object.freeze(
-                sortedFolded.map((child) => Object.freeze({ address: child, tag: `wrapper_of:${addr}` })),
-              ),
-            }
-          : {}),
-      }),
-    );
-  }
-  return out;
 }
 
 /**
@@ -1614,13 +1298,6 @@ export async function loadBlockCallTracesMap(input: {
   return pending;
 }
 
-export interface OnChainDirectionalSwapLeg {
-  readonly poolAddress: string;
-  readonly selector?: string;
-  readonly tokenIn: string;
-  readonly tokenOut: string;
-}
-
 export interface ScannedBlockTxEntry {
   readonly blockNumber: number;
   readonly txIndex: number;
@@ -1635,7 +1312,14 @@ export interface ScannedBlockTxEntry {
   readonly coinbaseTransferWei: bigint;
   readonly totalBuilderPaymentWei: bigint;
   readonly logs: readonly RawLogLike[];
+  /** Canonical folded non-token pool addresses for this transaction. */
   readonly nonTokenPools: readonly string[];
+  /** Explicit canonical folded pool addresses (aligned with `nonTokenPools`). */
+  readonly canonicalPools?: readonly string[];
+  /** Raw unfolded pool / sub-vault / wrapper addresses retained for causal predecessor attribution. */
+  readonly rawNonTokenPools?: readonly string[];
+  /** Single authoritative per-transaction call-tree folding result reused by downstream consumers. */
+  readonly callTreeFolding?: TransactionCallTreeFolding;
   readonly directionalLegs?: readonly OnChainDirectionalSwapLeg[];
   readonly callTrace: CallTraceFrame | null;
   readonly callSelectorsByAddr: ReadonlyMap<string, readonly string[]>;
@@ -1680,6 +1364,7 @@ export async function scanBlockWindowTransactions(input: {
   readonly blockCache: BlockRpcCache;
   readonly knownCatalogAddresses?: ReadonlySet<string>;
   readonly foldingPolicy?: FamilyCallFoldingPolicy;
+  readonly staticSubVaultToPool?: ReadonlyMap<string, string>;
   readonly concurrency?: number;
 }): Promise<ScanBlockWindowResult> {
   const invoke = input.rpcCall ?? ((method: string, params: unknown[]) => callJsonRpc(input.rpcUrl, method, params));
@@ -1828,14 +1513,24 @@ export async function scanBlockWindowTransactions(input: {
       const callSelMapRaw = extractCallSelectorsByAddressFromTrace(callTrace);
       const callSelectorsByAddr = new Map<string, readonly string[]>();
       const logPoolAddrs = new Set<string>();
-      const nonTokenPoolsSet = new Set<string>();
+      const rawNonTokenPoolsSet = new Set<string>();
       for (const res of poolRes) {
         const addrOnly = res.includes(":") ? res.split(":")[0]! : res;
         if (!COMMON_TOKEN_NOISE_ADDRESSES.has(addrOnly) && !actors.has(addrOnly)) {
           logPoolAddrs.add(addrOnly);
-          nonTokenPoolsSet.add(addrOnly);
+          rawNonTokenPoolsSet.add(addrOnly);
         }
       }
+      const hasNetDistinctAssetExchange = (assetMap: ReadonlyMap<string, bigint> | undefined): boolean => {
+        if (!assetMap) return false;
+        let netNegAsset: string | null = null;
+        let netPosAsset: string | null = null;
+        for (const [asset, d] of assetMap) {
+          if (d < -10n) netNegAsset = asset;
+          else if (d > 10n) netPosAsset = asset;
+        }
+        return netNegAsset !== null && netPosAsset !== null && netNegAsset !== netPosAsset;
+      };
       for (const [addr, selSet] of callSelMapRaw.entries()) {
         callSelectorsByAddr.set(addr, Object.freeze([...selSet].sort()));
         const isPureErc20Token =
@@ -1844,139 +1539,64 @@ export async function scanBlockWindowTransactions(input: {
           knownCatalog.has(addr) ||
           logPoolAddrs.has(addr) ||
           Boolean(input.foldingPolicy?.wrapperTargets.has(addr));
-        let netNegAsset: string | null = null;
-        let netPosAsset: string | null = null;
-        const assetMap = netAssetDeltaByAddr.get(addr);
-        if (assetMap) {
-          for (const [asset, d] of assetMap) {
-            if (d < -10n) netNegAsset = asset;
-            else if (d > 10n) netPosAsset = asset;
-          }
-        }
-        const netExchangedDistinctAssets =
-          netNegAsset !== null && netPosAsset !== null && netNegAsset !== netPosAsset;
         if (
           !COMMON_TOKEN_NOISE_ADDRESSES.has(addr) &&
           !actors.has(addr) &&
           addr !== blockMiner &&
           !isPureErc20Token &&
-          (isKnownOrLogPoolOrWrapper || netExchangedDistinctAssets)
+          (isKnownOrLogPoolOrWrapper || hasNetDistinctAssetExchange(netAssetDeltaByAddr.get(addr)))
         ) {
-          nonTokenPoolsSet.add(addr);
+          rawNonTokenPoolsSet.add(addr);
         }
       }
-      // Extract directional `(poolAddress, selector, tokenIn -> tokenOut)` legs from net ERC-20 + ETH
-      // flows per pool (folding stateless router/entrypoint child-vault flows when a pool itself holds 0 net delta).
-      const childHelpersByPool = new Map<string, Set<string>>();
-      if (callTrace) {
-        const collectSubtreeHelpers = (node: CallTraceFrame | null | undefined, activePools: readonly string[]): void => {
-          if (!node || node.error) return;
-          const tp = (node.type ?? "CALL").toUpperCase();
-          if (tp === "STATICCALL") return;
-          const toLow = typeof node.to === "string" && /^0x[0-9a-fA-F]{40}$/.test(node.to) ? node.to.toLowerCase() : null;
-          let nextActive = activePools;
-          if (toLow) {
-            if (
-              activePools.length > 0 &&
-              !actors.has(toLow) &&
-              !COMMON_TOKEN_NOISE_ADDRESSES.has(toLow) &&
-              !knownCatalog.has(toLow) &&
-              toLow !== blockMiner
-            ) {
-              const parentPool = activePools[activePools.length - 1]!;
-              if (toLow !== parentPool) {
-                let helpers = childHelpersByPool.get(parentPool);
-                if (!helpers) {
-                  helpers = new Set<string>();
-                  childHelpersByPool.set(parentPool, helpers);
-                }
-                helpers.add(toLow);
-              }
-            }
-            if (nonTokenPoolsSet.has(toLow)) {
-              nextActive = activePools.includes(toLow) ? activePools : [...activePools, toLow];
-            }
-          }
-          if (Array.isArray(node.calls)) {
-            for (const ch of node.calls) collectSubtreeHelpers(ch, nextActive);
-          }
-        };
-        collectSubtreeHelpers(callTrace, []);
+      for (const [addr, assetMap] of netAssetDeltaByAddr.entries()) {
+        if (
+          COMMON_TOKEN_NOISE_ADDRESSES.has(addr) ||
+          actors.has(addr) ||
+          addr === blockMiner ||
+          addr === ZERO_ADDRESS ||
+          addr === NATIVE_ETH_SENTINEL ||
+          isEvmPrecompileAddress(addr)
+        ) {
+          continue;
+        }
+        const isPureErc20Token =
+          erc20TransferTokens.has(addr) && !knownCatalog.has(addr) && !logPoolAddrs.has(addr);
+        if (isPureErc20Token) continue;
+        if (knownCatalog.has(addr) || hasNetDistinctAssetExchange(assetMap)) {
+          rawNonTokenPoolsSet.add(addr);
+        }
       }
-      const normalizeLegToken = (asset: string): string =>
-        asset === "eth" || asset === ZERO_ADDRESS || asset === NATIVE_ETH_SENTINEL ? WETH_ADDRESS : asset;
-      const directionalLegs: OnChainDirectionalSwapLeg[] = [];
-      const seenLegKeys = new Set<string>();
-      const absorbedHelperPools = new Set<string>();
-      const orderedPoolsForLegs = [...nonTokenPoolsSet].sort((a, b) => {
-        const aKnown = knownCatalog.has(a) ? 0 : 1;
-        const bKnown = knownCatalog.has(b) ? 0 : 1;
-        if (aKnown !== bKnown) return aKnown - bKnown;
-        return a.localeCompare(b);
+
+      // Resolve transaction call-tree folding ONCE per tx via the single authoritative owner.
+      const callTreeFolding = resolveTransactionCallTreeFolding({
+        callTrace,
+        knownCatalogAddresses: knownCatalog,
+        foldingPolicy: input.foldingPolicy,
+        actors,
+        fallbackPoolAddresses: [...rawNonTokenPoolsSet],
+        staticSubVaultToPool: input.staticSubVaultToPool,
+        netAssetDeltaByAddr,
+        tokenAddresses: erc20TransferTokens,
+        blockMiner,
       });
-      for (const pool of orderedPoolsForLegs) {
-        if (absorbedHelperPools.has(pool)) continue;
-        const effDeltas = new Map<string, bigint>();
-        const direct = netAssetDeltaByAddr.get(pool);
-        if (direct) {
-          for (const [asset, d] of direct) {
-            const norm = normalizeLegToken(asset);
-            effDeltas.set(norm, (effDeltas.get(norm) ?? 0n) + d);
-          }
-        }
-        let hasPos = false;
-        let hasNeg = false;
-        for (const d of effDeltas.values()) {
-          if (d > 10n) hasPos = true;
-          else if (d < -10n) hasNeg = true;
-        }
-        const usedHelpers: string[] = [];
-        if (!hasPos || !hasNeg) {
-          const helpers = childHelpersByPool.get(pool);
-          if (helpers) {
-            for (const h of helpers) {
-              const hd = netAssetDeltaByAddr.get(h);
-              if (!hd) continue;
-              let touched = false;
-              for (const [asset, d] of hd) {
-                const norm = normalizeLegToken(asset);
-                effDeltas.set(norm, (effDeltas.get(norm) ?? 0n) + d);
-                touched = true;
-              }
-              if (touched) usedHelpers.push(h);
-            }
-          }
-        }
-        const tokensIn: string[] = [];
-        const tokensOut: string[] = [];
-        for (const [tok, d] of effDeltas.entries()) {
-          if (d > 10n) tokensIn.push(tok);
-          else if (d < -10n) tokensOut.push(tok);
-        }
-        if (tokensIn.length === 0 || tokensOut.length === 0) continue;
-        for (const h of usedHelpers) absorbedHelperPools.add(h);
-        const primarySel = callSelectorsByAddr.get(pool)?.[0];
-        let emittedForPool = 0;
-        for (const tIn of tokensIn) {
-          for (const tOut of tokensOut) {
-            if (tIn === tOut) continue;
-            const k = `${pool}|${tIn}|${tOut}`;
-            if (seenLegKeys.has(k)) continue;
-            seenLegKeys.add(k);
-            directionalLegs.push(
-              Object.freeze({
-                poolAddress: pool,
-                ...(primarySel ? { selector: primarySel } : {}),
-                tokenIn: tIn,
-                tokenOut: tOut,
-              }),
-            );
-            emittedForPool++;
-            if (emittedForPool >= 16) break;
-          }
-          if (emittedForPool >= 16) break;
+      for (const childAddr of callTreeFolding.foldedToCanonical.keys()) {
+        if (netAssetDeltaByAddr.has(childAddr) || callSelMapRaw.has(childAddr)) {
+          rawNonTokenPoolsSet.add(childAddr);
         }
       }
+      const rawNonTokenPools = Object.freeze([...rawNonTokenPoolsSet]);
+      const canonicalPools = callTreeFolding.foldPoolAddresses(rawNonTokenPools);
+      const directionalLegs = extractFoldedDirectionalSwapLegs({
+        folding: callTreeFolding,
+        netAssetDeltaByAddr,
+        rawPoolAddresses: rawNonTokenPools,
+        callSelectorsByAddr,
+        actors,
+        knownCatalogAddresses: knownCatalog,
+        tokenAddresses: erc20TransferTokens,
+        blockMiner,
+      });
       const scannedTx: ScannedBlockTxEntry = Object.freeze({
         blockNumber: blockNum,
         txIndex: i,
@@ -1991,8 +1611,11 @@ export async function scanBlockWindowTransactions(input: {
         coinbaseTransferWei,
         totalBuilderPaymentWei,
         logs,
-        nonTokenPools: Object.freeze([...nonTokenPoolsSet]),
-        directionalLegs: Object.freeze(directionalLegs),
+        nonTokenPools: canonicalPools,
+        canonicalPools,
+        rawNonTokenPools,
+        callTreeFolding,
+        directionalLegs,
         callTrace,
         callSelectorsByAddr,
         blockMiner,
@@ -2246,6 +1869,9 @@ export async function classifyBlockTopStrategyForTx(input: {
   for (const resKey of compResources) {
     if (resKey.includes(":")) targetScopedPoolIds.add(resKey);
     else if (!SINGLETON_POOL_VAULTS.has(resKey) && resKey !== MORPHO_BLUE) targetPools.add(resKey);
+  }
+  for (const p of tx.rawNonTokenPools ?? tx.nonTokenPools) {
+    if (!SINGLETON_POOL_VAULTS.has(p) && p !== MORPHO_BLUE) targetPools.add(p);
   }
   for (const p of tx.nonTokenPools) {
     if (!SINGLETON_POOL_VAULTS.has(p) && p !== MORPHO_BLUE) targetPools.add(p);

@@ -627,7 +627,7 @@ describe("Architecture & Drift-Prevention Gates (A01-A15)", () => {
       }
       const ast = parseTree(file);
       const offline = collectImportSpecs(ast).filter((x) =>
-        /\/(competitor-triage|live-run-gap-report|live-run-victim-selector|live-dryrun-replay-cli|orderflow-evidence)(\.[a-z]+)?$/.test(
+        /\/(competitor-triage|live-run-gap-report|live-run-victim-selector|live-dryrun-replay-cli|orderflow-evidence|call-tree-pool-folding)(\.[a-z]+)?$/.test(
           x,
         ),
       );
@@ -745,7 +745,7 @@ describe("Architecture & Drift-Prevention Gates (A01-A15)", () => {
 
   test("A08 | [replay-no-hardcoded-protocol-wrappers] blocks hardcoded prefixes/selectors and enforces single loader", () => {
     const tag = "[replay-no-hardcoded-protocol-wrappers]";
-    for (const file of [CLI_FILE, CORE_FILE, GAP_FILE, SELECTOR_FILE].filter(hasSearcherFile)) {
+    for (const file of [CLI_FILE, CORE_FILE, GAP_FILE, SELECTOR_FILE, "venues/call-tree-pool-folding.ts"].filter(hasSearcherFile)) {
       const real = executionBoundaryViolations(`src/searcher/${file}`, readSearcherCode(file)).filter((x) =>
         x.includes(tag),
       );
@@ -802,9 +802,15 @@ describe("Architecture & Drift-Prevention Gates (A01-A15)", () => {
     const files = liveContinuationFiles().map(([p]) => p);
     assert.ok(files.includes("searcher/blockscan-live-continuation.ts"));
     const banned = new Set(
-      [CLI_FILE, CORE_FILE, GAP_FILE, SELECTOR_FILE, "venues/selector-family-call-folding.ts", "orderflow/orderflow-observer.ts"].map(
-        (x) => `searcher/${x}`,
-      ),
+      [
+        CLI_FILE,
+        CORE_FILE,
+        GAP_FILE,
+        SELECTOR_FILE,
+        "venues/selector-family-call-folding.ts",
+        "venues/call-tree-pool-folding.ts",
+        "orderflow/orderflow-observer.ts",
+      ].map((x) => `searcher/${x}`),
     );
     assert.deepEqual(files.filter((x) => banned.has(x)), []);
   });
@@ -940,7 +946,7 @@ describe("Architecture & Drift-Prevention Gates (A01-A15)", () => {
     const seen = new Set<string>();
     const failures: string[] = [];
     const denied = new Set(
-      [CLI_FILE, CORE_FILE, GAP_FILE, SELECTOR_FILE, "orderflow/orderflow-evidence.ts"].map((f) =>
+      [CLI_FILE, CORE_FILE, GAP_FILE, SELECTOR_FILE, "orderflow/orderflow-evidence.ts", "venues/call-tree-pool-folding.ts"].map((f) =>
         join(SEARCHER_DIR, f),
       ),
     );
