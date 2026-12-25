@@ -1026,7 +1026,15 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       }
       if (prewarmCandidates.size > 0) {
         try {
-          await nextLegs.prepareEdges(prewarmCandidates);
+          const allCandidates = [...prewarmCandidates];
+          const AUTH_PREWARM_CHUNK = 32;
+          for (let off = 0; off < allCandidates.length; off += AUTH_PREWARM_CHUNK) {
+            if (stopped || capturedEpoch !== executionEpoch) break;
+            await nextLegs.prepareEdges(new Set(allCandidates.slice(off, off + AUTH_PREWARM_CHUNK)));
+            if (off + AUTH_PREWARM_CHUNK < allCandidates.length) {
+              await new Promise<void>((resolve) => setImmediate(resolve));
+            }
+          }
         } catch (error) {
           log(
             `execution leg prewarm partial failure block=${source.number}: ` +
@@ -2304,9 +2312,20 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
 
     let registeredCount = 0;
 
+    const prewarmEdgesChunked = async (edgeIds: readonly string[], chunkSize = 16): Promise<void> => {
+      for (let off = 0; off < edgeIds.length; off += chunkSize) {
+        if (stopped || coldCompileScopeKey !== scopeKey) break;
+        const slice = edgeIds.slice(off, off + chunkSize);
+        await compiler.prewarmActiveLegs(slice, { maxEdges: Math.max(64, slice.length * 4) }).catch(() => 0);
+        if (off + chunkSize < edgeIds.length) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+      }
+    };
+
     // Off-hot-path registration of missing PropAMM R2 probes (e.g. newly observed standby/normal
     // pools) so the NEXT frame probes them natively inside Rust (`ARCH-03`, `P0-01`).
-    // Single-flight dedup prevents overlapping `prewarmActiveLegs` storms on block startup.
+    // Single-flight dedup + chunked yields prevent overlapping `prewarmActiveLegs` MainThread stalls.
     const pendingProbeIds = missingProbeIds.filter(
       (eid) => !inFlightProbeEdges.has(eid) && !doneProbeEdges.has(eid),
     );
@@ -2319,11 +2338,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
           }
         }
         graph.ensureStandbySlots(pendingProbeIds, { registerClosureHubs: false });
-        await compiler
-          .prewarmActiveLegs(pendingProbeIds, {
-            maxEdges: Math.max(512, pendingProbeIds.length * 4),
-          })
-          .catch(() => 0);
+        await prewarmEdgesChunked(pendingProbeIds, 16);
         const probeBuild = buildPropAmmR2ProbeSpecsWithAudit({
           compiler,
           graph,
@@ -2354,11 +2369,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     if (pendingStaticSelfHealIds.length > 0) {
       for (const eid of pendingStaticSelfHealIds) inFlightStaticSelfHealEdges.add(eid);
       try {
-        await compiler
-          .prewarmActiveLegs(pendingStaticSelfHealIds, {
-            maxEdges: Math.max(512, pendingStaticSelfHealIds.length * 4),
-          })
-          .catch(() => 0);
+        await prewarmEdgesChunked(pendingStaticSelfHealIds, 16);
         const staticProbeBuild = buildPropAmmR2ProbeSpecsWithAudit({
           compiler,
           graph,
@@ -2401,7 +2412,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       for (const { route } of pendingRouteEntries) {
         for (const eid of route.edgeIds) allEdges.add(eid);
       }
-      await compiler.prewarmActiveLegs(allEdges, { maxEdges: 128 }).catch(() => 0);
+      await prewarmEdgesChunked([...allEdges], 16);
 
       const authorityEpoch = compiler.getCompilerAuthorityEpoch();
       const compiledEntries: NativeCompiledCycleTemplateEntry[] = [];

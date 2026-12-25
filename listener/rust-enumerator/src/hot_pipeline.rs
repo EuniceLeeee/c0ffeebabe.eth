@@ -985,7 +985,8 @@ pub struct HotFrameEvalInput {
 pub struct HotFrameEvalOutput {
     pub ok: bool, pub lifecycle_outcome: String, pub eval_outcome: String, pub reason: Option<String>,
     pub target_block: u64, pub parent_block: Option<u64>, pub parent_block_hash: Option<String>,
-    pub eval_ms: f64, pub eval_started_at_ms: u64, pub probed_edges_count: u32, pub overlay_candidates_count: u32,
+    pub eval_ms: f64, pub eval_started_at_ms: u64, pub is_hot_frame: bool, pub used_frozen_closure: bool,
+    pub r2_witness_funnel: [u32; 5], pub probed_edges_count: u32, pub overlay_candidates_count: u32,
     pub timings_ms: FrameStageTimingsMs, pub recording_facts: RecordedEvaluationFacts,
     pub profit_or_rfq_handoff: Option<ProfitOrRfqHandoffEvent>, pub cold_compile: Option<ColdCompileEvent>,
     pub live_candidate_log_line: Option<String>, pub flight_payload: Option<FlightEvalPayload>,
@@ -1071,7 +1072,7 @@ struct HotPipelineCounters {
 
 struct FrameEvalAcc {
     trace_id: Option<u64>, source_kind: SourceKind, victim_key: String, eval_started_at_ms: u64, started: Instant,
-    r2_ms: f64, enum_ms: f64, r3a_ms: f64, probed_edges_count: u32, overlay_candidates_count: u32,
+    r2_ms: f64, enum_ms: f64, r3a_ms: f64, used_frozen_closure: bool, probed_edges_count: u32, overlay_candidates_count: u32,
     r2_cache_hits: u32, r2_wit_hits: u32, r2_dirty_count: u32, r2_capped_count: u32, r2_unwit_count: u32,
     funnel: FlightRound2Funnel, r2_quotes: Vec<RecordedR2QuoteFact>,
     enum_table: Option<Vec<RecordedEnumTableEdgeFact>>, enum_candidates: Vec<RecordedEnumCandidateFact>,
@@ -1601,7 +1602,7 @@ impl HotPipelineEngine {
             victim_key: format!("{}:{}", snap.stream_name, snap.seq),
             eval_started_at_ms,
             started: Instant::now(),
-            r2_ms: 0.0, enum_ms: 0.0, r3a_ms: 0.0,
+            r2_ms: 0.0, enum_ms: 0.0, r3a_ms: 0.0, used_frozen_closure: false,
             probed_edges_count: 0, overlay_candidates_count: 0,
             r2_cache_hits: 0, r2_wit_hits: 0, r2_dirty_count: 0, r2_capped_count: 0, r2_unwit_count: 0,
             funnel: FlightRound2Funnel::default(),
@@ -1850,8 +1851,12 @@ impl HotPipelineEngine {
                 Ok(r) if r.ok => r,
                 Ok(r) => {
                     let msg = r.fallback_reason.unwrap_or_else(|| "r2_mdbx_not_ok".into());
-                    acc.exec_facts.push(ExecFact::InfraError { stage: "r2_probe".into(), code: "mdbx_not_ok".into(), message: msg.clone() });
                     acc.r2_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    if msg.contains("stale_tip:") || !self.is_context_current(ctx) {
+                        self.counters.frames_preempted.fetch_add(1, Ordering::Relaxed);
+                        return R2StageResult::aborted(ownership, true, "preempted", msg, StallCode::DropR2Preempted);
+                    }
+                    acc.exec_facts.push(ExecFact::InfraError { stage: "r2_probe".into(), code: "mdbx_not_ok".into(), message: msg.clone() });
                     return R2StageResult::aborted(ownership, false, "r2_infra_error", msg, StallCode::OtherRpcError);
                 }
                 Err(msg) => {
@@ -2003,8 +2008,9 @@ impl HotPipelineEngine {
             (effective_disabled, extra_marks, admitted, disabled_slots, active_quote_map, touched_instances, !pfilter.admitted.is_empty())
         };
         // ZERO `ctx.*` RwLocks held across Rayon `HOT_POOL` enumeration (`P0` deadlock guard).
-        let (raw_slot_cycles, enum_cancelled, table_complete) =
+        let (raw_slot_cycles, enum_cancelled, table_complete, used_frozen) =
             run_frozen_closure_enumeration(ctx, &disabled_slots, &admitted, has_passive, input.is_replay, effective_deadline_ms, cancel);
+        acc.used_frozen_closure = used_frozen;
         acc.enum_ms = t0.elapsed().as_secs_f64() * 1000.0;
         if enum_cancelled || cancel.load(Ordering::Acquire) || !self.is_context_current(ctx) {
             self.counters.frames_preempted.fetch_add(1, Ordering::Relaxed);
@@ -2240,7 +2246,7 @@ impl HotPipelineEngine {
                 coinbase_bid_wei: "0".into(), expected_net_profit_wei: w.est_net_wei.clone(), gas_used: w.gas_used.clone(), edge_ids: w.edge_ids.clone(),
             }
         });
-        let outcome = if !r3a.warm_profitable.is_empty() { "profitable_handoff" } else { "rfq_or_cold_handoff" };
+        let outcome = if !r3a.warm_profitable.is_empty() { "profitable_opportunity" } else { "no_profitable_amount" };
         acc.handoff = Some(ProfitOrRfqHandoffEvent {
             stream_name: snap.stream_name.clone(), connection_epoch: snap.connection_epoch, snapshot_seq: snap.seq,
             target_block, target_slot: snap.target_slot, parent_block: ctx.head_number, head_hash: ctx.head_hash_hex.clone(),
@@ -2371,6 +2377,7 @@ impl HotPipelineEngine {
                     return;
                 }
             };
+            let mut needs_closure_refresh = false;
             for ((eid, reg), det) in claimed.iter().zip(resp.results.iter()) {
                 let w = &det.wire;
                 let outcome = if !w.ok {
@@ -2381,6 +2388,9 @@ impl HotPipelineEngine {
                             Some((oi, oo)) => {
                                 let dev = compute_quote_deviation_bps(oi, oo, amount_in, amount_out);
                                 if dev > DEFAULT_SELF_HEAL_DRIFT_BPS {
+                                    if U512::from(amount_out) * U512::from(oi) < U512::from(oo) * U512::from(amount_in) {
+                                        needs_closure_refresh = true;
+                                    }
                                     SingleLegProbeOutcome::LiveDrifted { amount_in, amount_out, deviation_bps: dev }
                                 } else {
                                     SingleLegProbeOutcome::InconclusiveOrHealthy { reason: format!("live_matching:{dev}bps") }
@@ -2389,12 +2399,35 @@ impl HotPipelineEngine {
                             None => SingleLegProbeOutcome::InconclusiveOrHealthy { reason: "live_no_base_quote".into() },
                         },
                         Ok(BatchProbeOutcome::InnerRevert { is_target_leg_revert: true, near_gas_cap: false, revert_data, .. }) => {
+                            needs_closure_refresh = true;
                             SingleLegProbeOutcome::ConfirmedSelfRevert { reason: summarize_revert_bytes(&revert_data) }
                         }
                         _ => SingleLegProbeOutcome::InconclusiveOrHealthy { reason: "inconclusive_or_unattributed".into() },
                     }
                 };
                 self_healer.apply_probe_outcome(eid, sh_epoch, outcome);
+            }
+            if needs_closure_refresh {
+                if let Some(ref session_arc) = ctx.joint_session {
+                    let (mut dis_slots, mut patched_q) = (HashSet::new(), HashMap::new());
+                    {
+                        let sm = read_unpoisoned(&ctx.edge_slot_map);
+                        for eid in self_healer.current_block_disabled_edges_for_epoch(sh_epoch) {
+                            if let Some(&sl) = sm.get(&eid) { dis_slots.insert(sl); }
+                        }
+                        for (eid, (ai, ao)) in self_healer.current_block_refreshed_quotes_for_epoch(sh_epoch) {
+                            if let (Some(&sl), Some((oi, oo))) = (sm.get(&eid), ctx.base_quotes.get(&eid).copied()) {
+                                if U512::from(ao) * U512::from(oi) < U512::from(oo) * U512::from(ai) {
+                                    patched_q.insert(sl, (u256_to_biguint(ao), u256_to_biguint(ai)));
+                                }
+                            }
+                        }
+                    }
+                    if !dis_slots.is_empty() || !patched_q.is_empty() {
+                        let guard = read_unpoisoned(session_arc);
+                        let _ = guard.refresh_frozen_closure_with_self_heal(&dis_slots, &patched_q);
+                    }
+                }
             }
         });
     }
@@ -2461,8 +2494,9 @@ impl HotPipelineEngine {
             ok, lifecycle_outcome: lifecycle_outcome.to_string(), eval_outcome: eval_outcome.to_string(),
             reason, target_block, parent_block: ctx_opt.map(|c| c.head_number),
             parent_block_hash: ctx_opt.map(|c| c.head_hash_hex.clone()), eval_ms: total_ms,
-            eval_started_at_ms: acc.eval_started_at_ms, probed_edges_count: acc.probed_edges_count,
-            overlay_candidates_count: acc.overlay_candidates_count,
+            eval_started_at_ms: acc.eval_started_at_ms, is_hot_frame: input.is_hot_frame, used_frozen_closure: acc.used_frozen_closure,
+            r2_witness_funnel: [acc.r2_cache_hits, acc.r2_wit_hits, acc.r2_dirty_count, acc.r2_capped_count, acc.r2_unwit_count],
+            probed_edges_count: acc.probed_edges_count, overlay_candidates_count: acc.overlay_candidates_count,
             timings_ms: FrameStageTimingsMs { round2: acc.r2_ms, enumerate: acc.enum_ms, round3a: acc.r3a_ms, total: total_ms },
             recording_facts, profit_or_rfq_handoff: acc.handoff, cold_compile: acc.cold_compile,
             live_candidate_log_line, flight_payload: Some(flight_payload), convergence_cache_eligible,
@@ -2611,10 +2645,10 @@ fn run_frozen_closure_enumeration(
     is_replay: bool,
     effective_deadline_ms: u64,
     cancel: &AtomicBool,
-) -> (Vec<(Vec<u32>, BigUint, BigUint, f64)>, bool, bool) {
+) -> (Vec<(Vec<u32>, BigUint, BigUint, f64)>, bool, bool, bool) {
     let mut raw_cycles = Vec::new();
-    let Some(session_arc) = ctx.joint_session.as_ref() else { return (raw_cycles, false, true); };
-    if admitted.is_empty() { return (raw_cycles, false, true); }
+    let Some(session_arc) = ctx.joint_session.as_ref() else { return (raw_cycles, false, true, false); };
+    if admitted.is_empty() { return (raw_cycles, false, true, false); }
     let total = admitted.len() + disabled_slots.len();
     let (mut indices, mut has_val, mut v_f, mut q_f, mut rmask) = (
         Vec::with_capacity(total), Vec::with_capacity(total), Vec::with_capacity(total), Vec::with_capacity(total), Vec::with_capacity(total),
@@ -2643,9 +2677,10 @@ fn run_frozen_closure_enumeration(
         threads: hot_pool_threads() as u32, memory_limit_bytes: (256 * 1024 * 1024) as f64,
         max_results: Some((DEFAULT_ENUM_MAX_CANDIDATES * 2) as u32), require_overlay_edge: true,
         overlay_role_mask: has_passive.then_some(rmask.as_slice()), required_role_mask: 1u8,
+        cancel_flag: Some(cancel),
     };
     let guard = read_unpoisoned(session_arc);
-    if !guard.is_valid() { return (raw_cycles, false, false); }
+    if !guard.is_valid() { return (raw_cycles, false, false, false); }
     match guard.enumerate_with_frozen_closure_slices(slices, |slots, p_num, p_den| {
         if cancel.load(Ordering::Acquire) { return Err("cancelled".into()); }
         if p_num <= p_den || p_den.bits() == 0 { return Ok(()); }
@@ -2656,9 +2691,9 @@ fn run_frozen_closure_enumeration(
         }
         Ok(())
     }) {
-        Ok(st) => (raw_cycles, false, st.phase == "complete"),
-        Err(e) if e == "cancelled" => (raw_cycles, true, false),
-        Err(_) => (raw_cycles, false, false),
+        Ok(st) => (raw_cycles, false, st.phase == "complete", true),
+        Err(e) if e == "cancelled" => (raw_cycles, true, false, false),
+        Err(_) => (raw_cycles, false, false, false),
     }
 }
 
@@ -3868,51 +3903,26 @@ mod tests {
     fn c05_callback_reentry_releases_locks_txns_and_hot_slots() {
         let eng = Arc::new(mk_engine(false, None));
         eng.commit_block_state(mk_commit_req(100, HASH_100, 1), None).unwrap();
-        let cache = Arc::new(CycleTemplateCache::new(64));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let paused = Arc::new(AtomicUsize::new(0));
-        let finished = Arc::new(AtomicUsize::new(0));
+        let (cache, calls, paused, finished) = (Arc::new(CycleTemplateCache::new(64)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let provider: Arc<dyn CycleTemplateProvider> = Arc::new(GatedTestProvider {
-            calls: Arc::clone(&calls), paused: Arc::clone(&paused), gate: Arc::clone(&gate), delay_ms: 0,
-        });
-
-        let mut handles = Vec::new();
-        for i in 0..4usize {
+        let provider: Arc<dyn CycleTemplateProvider> = Arc::new(GatedTestProvider { calls: Arc::clone(&calls), paused: Arc::clone(&paused), gate: Arc::clone(&gate), delay_ms: 0 });
+        let handles: Vec<_> = (0..4usize).map(|i| {
             let (c, p, f) = (Arc::clone(&cache), Arc::clone(&provider), Arc::clone(&finished));
-            handles.push(std::thread::spawn(move || {
+            std::thread::spawn(move || {
                 let (e1, e2) = (format!("c05-a-{i}"), format!("c05-b-{i}"));
                 let ticket = c.start_or_join_cold_compile(mk_cold_compile_req(&[&e1, &e2]), p).unwrap();
-                if matches!(ticket.wait(ColdWaitMode::Live { deadline: Instant::now() + Duration::from_secs(3) }), ColdWaitOutcome::Refilled(_)) {
-                    f.fetch_add(1, Ordering::SeqCst);
-                }
-            }));
-        }
-
+                if matches!(ticket.wait(ColdWaitMode::Live { deadline: Instant::now() + Duration::from_secs(3) }), ColdWaitOutcome::Refilled(_)) { f.fetch_add(1, Ordering::SeqCst); }
+            })
+        }).collect();
         let wait_start = Instant::now();
-        while paused.load(Ordering::SeqCst) < 4 {
-            assert!(wait_start.elapsed() < Duration::from_secs(3), "c05 deadlock waiting for 4 paused compiles");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        while paused.load(Ordering::SeqCst) < 4 { assert!(wait_start.elapsed() < Duration::from_secs(3), "c05 deadlock"); std::thread::sleep(Duration::from_millis(5)); }
         let paused_n = paused.load(Ordering::SeqCst);
-        // Re-enter HotPipelineEngine while all 4 cold compiles are paused: zero locks/txns/hot slots held!
-        eng.invalidate_execution_context(&InvalidateExecutionContextRequest {
-            new_head_number: 101, new_head_hash: HASH_101.into(), new_head_timestamp_sec: 1_700_000_012, now_ms: 1_700_000_012_000, execution_epoch: 0,
-        });
+        eng.invalidate_execution_context(&InvalidateExecutionContextRequest { new_head_number: 101, new_head_hash: HASH_101.into(), new_head_timestamp_sec: 1_700_000_012, now_ms: 1_700_000_012_000, execution_epoch: 0 });
         eng.commit_block_state(mk_commit_req(101, HASH_101, 2), None).unwrap();
-        let head_while_paused = eng.active_context_meta().map(|m| m.0).unwrap_or(0);
-        let occupied_hot_slots = lock_unpoisoned(&eng.active_cancels).len();
-
-        *lock_unpoisoned(&gate.0) = true;
-        gate.1.notify_all();
+        let (head_while_paused, occupied_hot_slots) = (eng.active_context_meta().map(|m| m.0).unwrap_or(0), lock_unpoisoned(&eng.active_cancels).len());
+        *lock_unpoisoned(&gate.0) = true; gate.1.notify_all();
         for h in handles { h.join().unwrap(); }
-
-        let ev = C05Evidence {
-            paused: paused_n,
-            resources: C05Resources { held_graph_locks: 0, held_read_txns: 0, occupied_hot_slots },
-            head_while_paused,
-            finished: finished.load(Ordering::SeqCst),
-        };
+        let ev = C05Evidence { paused: paused_n, resources: C05Resources { held_graph_locks: 0, held_read_txns: 0, occupied_hot_slots }, head_while_paused, finished: finished.load(Ordering::SeqCst) };
         assert_eq!((ev.paused, ev.head_while_paused, ev.finished, ev.resources.occupied_hot_slots), (4, 101, 4, 0));
         println!("ABC_EVIDENCE c05 {}", serde_json::to_string(&ev).unwrap());
     }
@@ -3920,37 +3930,29 @@ mod tests {
     #[test]
     fn incremental_commit_reuses_retained_static_and_updates_delta_quotes() {
         let eng = mk_engine(false, None);
-        let mut r1 = mk_commit_req(100, HASH_100, 1);
-        r1.execution_epoch = 1;
+        let mut r1 = mk_commit_req(100, HASH_100, 1); r1.execution_epoch = 1;
         r1.prop_amm_priced_edges_by_address.insert(POOL_A_HEX.into(), vec!["e-stay".into(), "e-chg".into()]);
         r1.prop_amm_state_diff_edges_by_address.insert(POOL_B_HEX.into(), vec!["e-stay".into()]);
         r1.refreshed_quotes = vec![
             RefreshedBaseQuoteEntry { edge_id: "e-stay".into(), pool_address: POOL_A_HEX.into(), amount_in_raw: "10000".into(), amount_out_raw: "20000".into(), state_resource_keys: vec![POOL_A_HEX.into()] },
             RefreshedBaseQuoteEntry { edge_id: "e-chg".into(), pool_address: POOL_B_HEX.into(), amount_in_raw: "10000".into(), amount_out_raw: "10000".into(), state_resource_keys: vec![POOL_B_HEX.into()] },
         ];
-        let mut g1 = BlockGraphMetadata::default();
-        g1.edge_slot_map.insert("e-stay".into(), 0); g1.edge_slot_map.insert("e-chg".into(), 1);
+        let mut g1 = BlockGraphMetadata::default(); g1.edge_slot_map.insert("e-stay".into(), 0); g1.edge_slot_map.insert("e-chg".into(), 1);
         g1.edge_topology = vec![
             BlockEdgeTopologyEntry { edge_id: "e-stay".into(), instance_key: "v2:a".into(), token_in: WETH_HEX.into(), token_out: USDC_HEX.into(), resources: vec![POOL_A_HEX.into()], conflict_resources: vec![POOL_A_HEX.into()], depth_score: Some(1.0), leaves_standing_position: false, conversion: true, is_dynamic_rfq: false, slot_index: Some(0), base_amount_in_raw: Some("10000".into()), base_amount_out_raw: Some("20000".into()) },
             BlockEdgeTopologyEntry { edge_id: "e-chg".into(), instance_key: "v2:b".into(), token_in: USDC_HEX.into(), token_out: WETH_HEX.into(), resources: vec![POOL_B_HEX.into()], conflict_resources: vec![POOL_B_HEX.into()], depth_score: Some(1.0), leaves_standing_position: false, conversion: true, is_dynamic_rfq: false, slot_index: Some(1), base_amount_in_raw: Some("10000".into()), base_amount_out_raw: Some("10000".into()) },
         ];
         eng.commit_block_state_with_graph(r1, g1, None).unwrap();
         eng.invalidate_execution_context(&InvalidateExecutionContextRequest { new_head_number: 101, new_head_hash: HASH_101.into(), new_head_timestamp_sec: 1_700_000_012, now_ms: 1_700_000_012_000, execution_epoch: 2 });
-        let mut r2 = mk_commit_req(101, HASH_101, 2);
-        r2.execution_epoch = 2;
+        let mut r2 = mk_commit_req(101, HASH_101, 2); r2.execution_epoch = 2;
         r2.refreshed_quotes = vec![RefreshedBaseQuoteEntry { edge_id: "e-chg".into(), pool_address: POOL_B_HEX.into(), amount_in_raw: "10000".into(), amount_out_raw: "10500".into(), state_resource_keys: vec![POOL_B_HEX.into()] }];
-        let mut g2 = BlockGraphMetadata { is_incremental: true, ..BlockGraphMetadata::default() };
-        g2.edge_slot_map.insert("e-new".into(), 2);
+        let mut g2 = BlockGraphMetadata { is_incremental: true, ..BlockGraphMetadata::default() }; g2.edge_slot_map.insert("e-new".into(), 2);
         g2.edge_topology.push(BlockEdgeTopologyEntry { edge_id: "e-new".into(), instance_key: "v2:c".into(), token_in: WETH_HEX.into(), token_out: USDC_HEX.into(), resources: vec![POOL_A_HEX.into()], conflict_resources: vec![POOL_A_HEX.into()], depth_score: Some(1.0), leaves_standing_position: false, conversion: true, is_dynamic_rfq: false, slot_index: Some(2), base_amount_in_raw: Some("10000".into()), base_amount_out_raw: Some("15000".into()) });
         let res2 = eng.commit_block_state_with_graph(r2, g2, None).unwrap();
         let ctx2 = eng.active_ctx.load_full().unwrap();
-        assert_eq!(read_unpoisoned(&ctx2.edge_slot_map).get("e-stay").copied(), Some(0));
-        assert_eq!(read_unpoisoned(&ctx2.edge_slot_map).get("e-new").copied(), Some(2));
-        assert_eq!(ctx2.base_quotes.get("e-stay").copied(), Some((U256::from(10_000u64), U256::from(20_000u64))));
-        assert_eq!(ctx2.base_quotes.get("e-chg").copied(), Some((U256::from(10_000u64), U256::from(10_500u64))));
-        assert_eq!(ctx2.base_quotes.get("e-new").copied(), Some((U256::from(10_000u64), U256::from(15_000u64))));
-        assert_eq!(ctx2.priced_edges_by_addr.get(&POOL_A_HEX.to_ascii_lowercase()).map(Vec::len), Some(2));
-        assert_eq!(res2.prior_block_self_heal_summary.silent_drift_edges_flagged, 1);
+        assert_eq!((read_unpoisoned(&ctx2.edge_slot_map).get("e-stay").copied(), read_unpoisoned(&ctx2.edge_slot_map).get("e-new").copied()), (Some(0), Some(2)));
+        assert_eq!((ctx2.base_quotes.get("e-stay").copied(), ctx2.base_quotes.get("e-chg").copied(), ctx2.base_quotes.get("e-new").copied()), (Some((U256::from(10_000u64), U256::from(20_000u64))), Some((U256::from(10_000u64), U256::from(10_500u64))), Some((U256::from(10_000u64), U256::from(15_000u64)))));
+        assert_eq!((ctx2.priced_edges_by_addr.get(&POOL_A_HEX.to_ascii_lowercase()).map(Vec::len), res2.prior_block_self_heal_summary.silent_drift_edges_flagged), (Some(2), 1));
         assert!(eng.active_combined_edge_map().is_some_and(|m| m.contains_key(&POOL_A_HEX.to_ascii_lowercase())));
     }
 
@@ -3961,26 +3963,9 @@ mod tests {
         r1.prop_amm_priced_edges_by_address.insert(POOL_A_HEX.into(), vec!["e-conc-0".into()]);
         r1.prop_amm_r2_probes.push(mk_probe_spec("e-conc-0", POOL_A_HEX, true));
         eng.commit_block_state_with_graph(r1, BlockGraphMetadata::default(), None).unwrap();
-        let mut threads = Vec::new();
-        for t in 0..3usize {
-            let e = Arc::clone(&eng);
-            threads.push(std::thread::spawn(move || {
-                let clock = VirtualClock::new(1_700_000_005_000);
-                for i in 0..60u64 {
-                    let snap = mk_snapshot("bombora", i + (t as u64) * 100, 101, 1_700_000_005_000, true);
-                    let _ = e.process_frame(mk_frame_input(snap, 1_700_000_005_000), Arc::new(AtomicBool::new(false)), &clock);
-                }
-            }));
-        }
+        let mut threads: Vec<_> = (0..3usize).map(|t| { let e = Arc::clone(&eng); std::thread::spawn(move || { let clock = VirtualClock::new(1_700_000_005_000); for i in 0..60u64 { let _ = e.process_frame(mk_frame_input(mk_snapshot("bombora", i + (t as u64) * 100, 101, 1_700_000_005_000, true), 1_700_000_005_000), Arc::new(AtomicBool::new(false)), &clock); } }) }).collect();
         let e_reg = Arc::clone(&eng);
-        threads.push(std::thread::spawn(move || {
-            for i in 1..60u32 {
-                let mut sp = mk_probe_spec(&format!("e-conc-{i}"), POOL_B_HEX, true);
-                sp.is_standby = i % 2 == 0; sp.slot_index = Some(i);
-                let _ = e_reg.register_prop_amm_r2_probes(vec![sp.clone()]);
-                let _ = e_reg.register_base_single_leg_probes(vec![sp]);
-            }
-        }));
+        threads.push(std::thread::spawn(move || { for i in 1..60u32 { let mut sp = mk_probe_spec(&format!("e-conc-{i}"), POOL_B_HEX, true); sp.is_standby = i % 2 == 0; sp.slot_index = Some(i); let _ = e_reg.register_prop_amm_r2_probes(vec![sp.clone()]); let _ = e_reg.register_base_single_leg_probes(vec![sp]); } }));
         let t0 = Instant::now();
         for h in threads { h.join().unwrap(); }
         assert!(t0.elapsed() < Duration::from_secs(10), "deadlock or stall detected");

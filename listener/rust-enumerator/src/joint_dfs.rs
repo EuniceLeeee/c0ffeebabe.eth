@@ -2328,6 +2328,7 @@ pub(crate) struct CompactJointOverlaySlices<'a> {
     pub(crate) require_overlay_edge: bool,
     pub(crate) overlay_role_mask: Option<&'a [u8]>,
     pub(crate) required_role_mask: u8,
+    pub(crate) cancel_flag: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
 struct CompactJointDeltaSlices<'a> {
@@ -4535,6 +4536,7 @@ impl JointSessionState {
                 require_overlay_edge: overlay.require_overlay_edge.unwrap_or(false),
                 overlay_role_mask: overlay.overlay_role_mask.as_ref().map(|a| a.as_ref()),
                 required_role_mask: (overlay.required_role_mask.unwrap_or(0) & 0xff) as u8,
+                cancel_flag: None,
             },
             emit,
         )
@@ -5274,6 +5276,56 @@ impl JointSessionState {
         Ok(stats)
     }
 
+    /// Rebuilds the cached `FrozenClosureTable` strictly on `BULK_POOL` under `&self` (read-lock
+    /// only — ZERO hot-thread write-lock stall!) masking confirmed-reverted slots and clamping
+    /// downward self-healed rates so stale base upper bounds (`ub1/ub2/ub3/ub4`) never poison B&B.
+    pub(crate) fn refresh_frozen_closure_with_self_heal(
+        &self,
+        disabled_slots: &std::collections::HashSet<u32>,
+        patched_quotes: &std::collections::HashMap<u32, (BigUint, BigUint)>,
+    ) -> bool {
+        if !self.valid || (disabled_slots.is_empty() && patched_quotes.is_empty()) {
+            return false;
+        }
+        let start_rev = self.base_revision;
+        let (hub_tokens, allow_proto, max_hops) = {
+            let Ok(guard) = self.frozen_closure.read() else {
+                return false;
+            };
+            let Some(existing) = guard.as_ref() else {
+                return false;
+            };
+            if existing.base_revision() != start_rev {
+                return false;
+            }
+            (
+                existing.hub_tokens().to_vec(),
+                existing.allow_protocol_repeats(),
+                existing.max_base_hops(),
+            )
+        };
+        let Ok(table) = crate::closure::FrozenClosureTable::build_with_self_heal_on_bulk_pool(
+            self,
+            &hub_tokens,
+            allow_proto,
+            max_hops,
+            disabled_slots,
+            patched_quotes,
+        ) else {
+            return false;
+        };
+        if self.base_revision != start_rev {
+            return false;
+        }
+        if let Ok(mut guard) = self.frozen_closure.write() {
+            if self.base_revision == start_rev {
+                *guard = Some(Arc::new(table));
+                return true;
+            }
+        }
+        false
+    }
+
     /// Return up to `max_pools` ranked core counterparty pool indices from the cached frozen
     /// base-graph closure table for the current `base_revision`.
     pub(crate) fn core_closure_pool_indices(&self, max_pools: usize) -> Vec<u32> {
@@ -5329,6 +5381,7 @@ impl JointSessionState {
                 require_overlay_edge: overlay.require_overlay_edge.unwrap_or(false),
                 overlay_role_mask: overlay.overlay_role_mask.as_ref().map(|a| a.as_ref()),
                 required_role_mask: (overlay.required_role_mask.unwrap_or(0) & 0xff) as u8,
+                cancel_flag: None,
             },
             emit,
         )
@@ -6385,7 +6438,7 @@ mod tests {
                 max_results: None,
                 require_overlay_edge: false,
                 overlay_role_mask: None,
-                required_role_mask: 0,
+                required_role_mask: 0, cancel_flag: None,
             };
             let mut actual = Vec::new();
             let act_stats = session
@@ -6430,7 +6483,7 @@ mod tests {
                     max_results: None,
                     require_overlay_edge: false,
                     overlay_role_mask: None,
-                    required_role_mask: 0,
+                    required_role_mask: 0, cancel_flag: None,
                 },
                 |path, n, d| {
                     base_cycles_after.push((path.to_vec(), n.clone(), d.clone()));
@@ -6524,7 +6577,7 @@ mod tests {
                     max_results: Some(1),
                     require_overlay_edge: false,
                     overlay_role_mask: None,
-                    required_role_mask: 0,
+                    required_role_mask: 0, cancel_flag: None,
                 },
                 |path, _, _| {
                     overlay_cycles.push(path.to_vec());
@@ -6597,7 +6650,7 @@ mod tests {
                     max_results: Some(2),
                     require_overlay_edge: false,
                     overlay_role_mask: None,
-                    required_role_mask: 0,
+                    required_role_mask: 0, cancel_flag: None,
                 },
                 |path, _, _| {
                     unfiltered.push(path.to_vec());
@@ -6638,7 +6691,7 @@ mod tests {
                     max_results: Some(2),
                     require_overlay_edge: true,
                     overlay_role_mask: None,
-                    required_role_mask: 0,
+                    required_role_mask: 0, cancel_flag: None,
                 },
                 |path, _, _| {
                     filtered.push(path.to_vec());
@@ -6726,7 +6779,7 @@ mod tests {
                     max_results: Some(4),
                     require_overlay_edge: true,
                     overlay_role_mask: None,
-                    required_role_mask: 0,
+                    required_role_mask: 0, cancel_flag: None,
                 },
                 |path, _, _| {
                     without_roles.push(path.to_vec());
@@ -6771,7 +6824,7 @@ mod tests {
                         max_results: max_res,
                         require_overlay_edge: true,
                         overlay_role_mask: Some(&[1, 2, 2]),
-                        required_role_mask: 3,
+                        required_role_mask: 3, cancel_flag: None,
                     },
                     |path, _, _| {
                         dual_role_cycles.push(path.to_vec());
@@ -6854,7 +6907,7 @@ mod tests {
                     max_results: Some(1),
                     require_overlay_edge: true,
                     overlay_role_mask: None,
-                    required_role_mask: 0,
+                    required_role_mask: 0, cancel_flag: None,
                 },
                 |path, _, _| {
                     without_proto.push(path.to_vec());
@@ -6895,7 +6948,7 @@ mod tests {
                     max_results: Some(1),
                     require_overlay_edge: true,
                     overlay_role_mask: None,
-                    required_role_mask: 0,
+                    required_role_mask: 0, cancel_flag: None,
                 },
                 |path, _, _| {
                     with_proto.push(path.to_vec());
@@ -6935,7 +6988,7 @@ mod tests {
                     max_results: Some(4),
                     require_overlay_edge: true,
                     overlay_role_mask: None,
-                    required_role_mask: 0,
+                    required_role_mask: 0, cancel_flag: None,
                 },
                 |path, _, _| {
                     from_meeting_anchor.push(path.to_vec());
@@ -7080,7 +7133,7 @@ mod tests {
                 max_results: Some(16),
                 require_overlay_edge: true,
                 overlay_role_mask: None,
-                required_role_mask: 0,
+                required_role_mask: 0, cancel_flag: None,
             };
 
             let mut warm_out = Vec::new();
@@ -7370,7 +7423,7 @@ mod tests {
                     max_results: Some(32),
                     require_overlay_edge: true,
                     overlay_role_mask: None,
-                    required_role_mask: 0,
+                    required_role_mask: 0, cancel_flag: None,
                 },
                 |path, n, d| {
                     emitted.push((path.to_vec(), n.clone(), d.clone()));

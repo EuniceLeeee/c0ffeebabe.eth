@@ -1629,6 +1629,7 @@ impl Task for OverlayEnumerateTask {
                     require_overlay_edge: self.require_overlay_edge,
                     overlay_role_mask: self.overlay_role_mask.as_deref(),
                     required_role_mask: self.required_role_mask,
+                    cancel_flag: None,
                 },
                 |path, n, d| {
                     cycles.push((
@@ -2041,6 +2042,7 @@ impl Task for FrozenClosureEnumerateTask {
                     require_overlay_edge: self.inner.require_overlay_edge,
                     overlay_role_mask: self.inner.overlay_role_mask.as_deref(),
                     required_role_mask: self.inner.required_role_mask,
+                    cancel_flag: None,
                 },
                 |path, n, d| {
                     cycles.push((

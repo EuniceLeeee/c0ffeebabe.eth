@@ -1103,6 +1103,68 @@ function formatProfitHandoffLogLine(
   );
 }
 
+export function resolveJournalRunIdentityFromEnvAndDirs(input: {
+  readonly env: NodeJS.ProcessEnv;
+  readonly executorAddress: string;
+  readonly probeDirs: readonly (string | undefined)[];
+}): JournalRunIdentityWire | undefined {
+  let releaseJson: Record<string, unknown> | undefined;
+  let profileJson: Record<string, unknown> | undefined;
+  const seen = new Set<string>();
+  for (const rawDir of input.probeDirs) {
+    const dir = rawDir?.trim();
+    if (!dir || seen.has(dir)) continue;
+    seen.add(dir);
+    if (!releaseJson) {
+      try {
+        releaseJson = JSON.parse(readFileSync(join(dir, "release.json"), "utf8")) as Record<string, unknown>;
+      } catch { /* probe next candidate dir */ }
+    }
+    if (!profileJson) {
+      try {
+        profileJson = JSON.parse(readFileSync(join(dir, "profile.json"), "utf8")) as Record<string, unknown>;
+      } catch { /* probe next candidate dir */ }
+    }
+    if (releaseJson && profileJson) break;
+  }
+  const ready24 = (releaseJson?.ready24 ?? undefined) as Record<string, unknown> | undefined;
+  const releaseCommit =
+    input.env.SEARCHER_RUNTIME_COMMIT?.trim() ||
+    input.env.SEARCHER_RELEASE_COMMIT?.trim() ||
+    (typeof releaseJson?.head === "string" ? releaseJson.head.trim() : "");
+  const l0PricingKernelId =
+    input.env.SEARCHER_L0_PRICING_KERNEL_ID?.trim() ||
+    (typeof releaseJson?.continuationIdentity === "string" ? releaseJson.continuationIdentity.trim() : "");
+  const l1FamilyFingerprint =
+    input.env.SEARCHER_L1_FAMILY_FINGERPRINT?.trim() ||
+    (typeof releaseJson?.sourceBundleSha256 === "string" ? releaseJson.sourceBundleSha256.trim() : "");
+  const runtimeInputEdgeSha256 =
+    input.env.SEARCHER_RUNTIME_INPUT_EDGE_SHA256?.trim().toLowerCase() ||
+    (typeof ready24?.inputSha256 === "string" ? ready24.inputSha256.trim().toLowerCase() : "");
+  const botvmAddress = input.executorAddress.toLowerCase();
+  const botvmCodeHash =
+    input.env.SEARCHER_BOTVM_CODE_HASH?.trim().toLowerCase() ||
+    (typeof profileJson?.executorCodeHash === "string" ? profileJson.executorCodeHash.trim().toLowerCase() : "");
+  if (
+    /^[a-f0-9]{7,64}$/i.test(releaseCommit) &&
+    l0PricingKernelId.length > 0 &&
+    l1FamilyFingerprint.length > 0 &&
+    /^(0x)?[0-9a-f]{64}$/i.test(runtimeInputEdgeSha256) &&
+    /^0x[0-9a-f]{40}$/i.test(botvmAddress) &&
+    /^(0x)?[0-9a-f]{64}$/i.test(botvmCodeHash)
+  ) {
+    return Object.freeze({
+      releaseCommit,
+      l0PricingKernelId,
+      l1FamilyFingerprint,
+      runtimeInputEdgeSha256,
+      botvmAddress,
+      botvmCodeHash,
+    });
+  }
+  return undefined;
+}
+
 export interface NativeStateStreamCallbackObservation {
   readonly kind: "profit" | "compile" | "revoke";
   readonly replacementUuid?: string;
@@ -1402,81 +1464,122 @@ export function wireNativeStateStreamCallbacks(input: {
 
   const handleProfitOrRfqHandoff = async (ev: ProfitOrRfqHandoffEvent): Promise<void> => {
     const tsEnterMs = clock();
+    const callbackEmitToTsEnterMs = Math.max(0, tsEnterMs - ev.callbackEmittedAtMs);
     const logicalReplacementUuid = formatLogicalReplacementUuid(ev.streamName, ev.targetBlock, 0);
     input.onCallbackObserved?.({
       kind: "profit",
       replacementUuid: logicalReplacementUuid,
-      callbackEmitToTsEnterMs: Math.max(0, tsEnterMs - ev.callbackEmittedAtMs),
+      callbackEmitToTsEnterMs,
       event: ev,
     });
 
     const executor = resolveExecutor(ev.streamName);
-    if (!executor) {
-      recordDispositionSafe({
-        streamName: ev.streamName,
-        connectionEpoch: ev.connectionEpoch,
-        seq: ev.snapshotSeq,
-        targetBlock: ev.targetBlock,
-        parentBlock: ev.parentBlock,
-        parentBlockHash: ev.headHash,
-        lifecycleOutcome: "unsubmitted",
-        reason: "no_executor_for_stream",
-      });
-      return;
-    }
-
-    // Fail-closed trusted metadata double-check (`P0-A4`): NEVER hardcode `hasTrustedMetadata: true`!
-    if (input.requireTrustedMetadataForWave && !ev.hasTrustedMetadata) {
-      recordDispositionSafe({
-        streamName: ev.streamName,
-        connectionEpoch: ev.connectionEpoch,
-        seq: ev.snapshotSeq,
-        targetBlock: ev.targetBlock,
-        parentBlock: ev.parentBlock,
-        parentBlockHash: ev.headHash,
-        lifecycleOutcome: "unsubmitted",
-        reason: "untrusted_live_metadata",
-      });
-      return;
-    }
-
-    const head = input.victimRuntime.currentHead();
-    if (!head || head.number !== ev.parentBlock || head.hash.toLowerCase() !== ev.headHash.toLowerCase()) {
-      recordDispositionSafe({
-        streamName: ev.streamName,
-        connectionEpoch: ev.connectionEpoch,
-        seq: ev.snapshotSeq,
-        targetBlock: ev.targetBlock,
-        parentBlock: ev.parentBlock,
-        parentBlockHash: ev.headHash,
-        lifecycleOutcome: "stale_target_block",
-        reason: "stale_canonical_head",
-      });
-      return;
-    }
-
-    const nowAtStart = clock();
-    if (nowAtStart >= ev.frameDeadlineMs || nowAtStart >= ev.quoteExpiryMs) {
-      recordDispositionSafe({
-        streamName: ev.streamName,
-        connectionEpoch: ev.connectionEpoch,
-        seq: ev.snapshotSeq,
-        targetBlock: ev.targetBlock,
-        parentBlock: ev.parentBlock,
-        parentBlockHash: ev.headHash,
-        lifecycleOutcome: "deadline_exceeded",
-        reason: nowAtStart >= ev.quoteExpiryMs ? "quote_expired" : "frame_deadline_exceeded",
-      });
-      return;
-    }
-
-    const priorIncumbent = executor.getActiveStateStreamIncumbent(ev.targetBlock);
-    const feeRecipient = resolveFeeRecipientAddressFromSpec(ev.feeRecipient, ev.streamName);
     let wave1Winner: BackrunEvaluatedWave | null = null;
     let loggedCandidateLine = false;
     let submittedMarkRecorded = false;
+    let dispositionRecorded = false;
+    let fallbackOutcome: BackrunEvaluationReport["outcome"] =
+      ev.warmProfitableCandidates.length > 0 ? "net_profit_below_threshold" : "no_profitable_amount";
 
-    const submitSettledWave = async (
+    const serializeWinningWave = (w: BackrunEvaluatedWave, waveNum: 1 | 2) => ({
+      wave: waveNum,
+      replacementUuid: logicalReplacementUuid,
+      edgeIds: [...w.edgeIds],
+      amountInWeth: w.amountInWeth.toString(),
+      grossProfitWei: w.expectedGrossProfitWeth.toString(),
+      coinbaseBidWei: w.coinbaseBidWei.toString(),
+      gasUsed: w.gasUsed.toString(),
+      expectedNetProfitWei: w.expectedNetProfitWei.toString(),
+    });
+
+    try {
+      if (!executor) {
+        fallbackOutcome = "deadline_or_aborted";
+        dispositionRecorded = true;
+        recordDispositionSafe({
+          streamName: ev.streamName,
+          connectionEpoch: ev.connectionEpoch,
+          seq: ev.snapshotSeq,
+          targetBlock: ev.targetBlock,
+          parentBlock: ev.parentBlock,
+          parentBlockHash: ev.headHash,
+          lifecycleOutcome: "unsubmitted",
+          evalOutcome: fallbackOutcome,
+          evalMs: ev.evalMs,
+          receivedAtMs: ev.receivedAtMs,
+          callbackEmitToTsEnterMs,
+          reason: "no_executor_for_stream",
+        });
+        return;
+      }
+
+      // Fail-closed trusted metadata double-check (`P0-A4`): NEVER hardcode `hasTrustedMetadata: true`!
+      if (input.requireTrustedMetadataForWave && !ev.hasTrustedMetadata) {
+        fallbackOutcome = "deadline_or_aborted";
+        dispositionRecorded = true;
+        recordDispositionSafe({
+          streamName: ev.streamName,
+          connectionEpoch: ev.connectionEpoch,
+          seq: ev.snapshotSeq,
+          targetBlock: ev.targetBlock,
+          parentBlock: ev.parentBlock,
+          parentBlockHash: ev.headHash,
+          lifecycleOutcome: "unsubmitted",
+          evalOutcome: fallbackOutcome,
+          evalMs: ev.evalMs,
+          receivedAtMs: ev.receivedAtMs,
+          callbackEmitToTsEnterMs,
+          reason: "untrusted_live_metadata",
+        });
+        return;
+      }
+
+      const head = input.victimRuntime.currentHead();
+      if (!head || head.number !== ev.parentBlock || head.hash.toLowerCase() !== ev.headHash.toLowerCase()) {
+        fallbackOutcome = "deadline_or_aborted";
+        dispositionRecorded = true;
+        recordDispositionSafe({
+          streamName: ev.streamName,
+          connectionEpoch: ev.connectionEpoch,
+          seq: ev.snapshotSeq,
+          targetBlock: ev.targetBlock,
+          parentBlock: ev.parentBlock,
+          parentBlockHash: ev.headHash,
+          lifecycleOutcome: "stale_target_block",
+          evalOutcome: fallbackOutcome,
+          evalMs: ev.evalMs,
+          receivedAtMs: ev.receivedAtMs,
+          callbackEmitToTsEnterMs,
+          reason: "stale_canonical_head",
+        });
+        return;
+      }
+
+      const nowAtStart = clock();
+      if (nowAtStart >= ev.frameDeadlineMs || nowAtStart >= ev.quoteExpiryMs) {
+        fallbackOutcome = "deadline_or_aborted";
+        dispositionRecorded = true;
+        recordDispositionSafe({
+          streamName: ev.streamName,
+          connectionEpoch: ev.connectionEpoch,
+          seq: ev.snapshotSeq,
+          targetBlock: ev.targetBlock,
+          parentBlock: ev.parentBlock,
+          parentBlockHash: ev.headHash,
+          lifecycleOutcome: "deadline_exceeded",
+          evalOutcome: fallbackOutcome,
+          evalMs: ev.evalMs,
+          receivedAtMs: ev.receivedAtMs,
+          callbackEmitToTsEnterMs,
+          reason: nowAtStart >= ev.quoteExpiryMs ? "quote_expired" : "frame_deadline_exceeded",
+        });
+        return;
+      }
+
+      const priorIncumbent = executor.getActiveStateStreamIncumbent(ev.targetBlock);
+      const feeRecipient = resolveFeeRecipientAddressFromSpec(ev.feeRecipient, ev.streamName);
+
+      const submitSettledWave = async (
       winningWave: BackrunEvaluatedWave,
       allCandidates: readonly WarmProfitableCandidatePayload[],
       settledDeps: {
@@ -1513,6 +1616,15 @@ export function wireNativeStateStreamCallbacks(input: {
           accepted: false,
           droppedReason: preEnqueueErr,
         });
+        const isPreEnqueueDeadline =
+          preEnqueueErr === "quote_expired" ||
+          preEnqueueErr === "frame_deadline_exceeded" ||
+          preEnqueueErr === "slot_deadline_exceeded";
+        if (isPreEnqueueDeadline || preEnqueueErr === "quote_withdrawn" || preEnqueueErr === "venue_version_changed") {
+          fallbackOutcome = "deadline_or_aborted";
+        }
+        const firstDisp = !dispositionRecorded;
+        dispositionRecorded = true;
         recordDispositionSafe({
           streamName: ev.streamName,
           connectionEpoch: ev.connectionEpoch,
@@ -1520,14 +1632,13 @@ export function wireNativeStateStreamCallbacks(input: {
           targetBlock: ev.targetBlock,
           parentBlock: ev.parentBlock,
           parentBlockHash: ev.headHash,
-          lifecycleOutcome:
-            preEnqueueErr === "quote_expired" ||
-            preEnqueueErr === "frame_deadline_exceeded" ||
-            preEnqueueErr === "slot_deadline_exceeded"
-              ? "deadline_exceeded"
-              : preEnqueueErr === "quote_withdrawn" || preEnqueueErr === "venue_version_changed"
-                ? "withdrawn"
-                : "unsubmitted",
+          lifecycleOutcome: isPreEnqueueDeadline
+            ? "deadline_exceeded"
+            : preEnqueueErr === "quote_withdrawn" || preEnqueueErr === "venue_version_changed"
+              ? "withdrawn"
+              : "unsubmitted",
+          ...(firstDisp ? { evalOutcome: fallbackOutcome, evalMs: ev.evalMs, receivedAtMs: ev.receivedAtMs } : {}),
+          callbackEmitToTsEnterMs,
           reason: preEnqueueErr,
           wave: waveNum,
           firstWaveReadyAtMs: readyAtMs,
@@ -1651,6 +1762,7 @@ export function wireNativeStateStreamCallbacks(input: {
         // ALWAYS update Rust `active_submitted` for BOTH Wave 1 AND Wave 2 (`P0-10`, `P0-B7`)!
         // Rust `JournalActor` deduplicates `frame_submitted_mark` independently by `(stream, ep, seq, submissionId)`.
         input.nativeRuntime.recordSubmittedSnapshot(submittedReq);
+        dispositionRecorded = true;
         recordDispositionSafe({
           streamName: ev.streamName,
           connectionEpoch: ev.connectionEpoch,
@@ -1663,11 +1775,33 @@ export function wireNativeStateStreamCallbacks(input: {
           evalMs: ev.evalMs,
           receivedAtMs: ev.receivedAtMs,
           firstWaveReadyAtMs: readyAtMs,
+          callbackEmitToTsEnterMs,
+          winningWave: serializeWinningWave(waveWithDeterministicUuid, waveNum),
           wave: waveNum,
           revision,
           ...(submitRes.submissionId ? { submissionId: submitRes.submissionId } : {}),
         });
         return true;
+      }
+      if (!dispositionRecorded) {
+        dispositionRecorded = true;
+        recordDispositionSafe({
+          streamName: ev.streamName,
+          connectionEpoch: ev.connectionEpoch,
+          seq: ev.snapshotSeq,
+          targetBlock: ev.targetBlock,
+          parentBlock: ev.parentBlock,
+          parentBlockHash: ev.headHash,
+          lifecycleOutcome: "unsubmitted",
+          evalOutcome: "profitable_opportunity",
+          evalMs: ev.evalMs,
+          receivedAtMs: ev.receivedAtMs,
+          firstWaveReadyAtMs: readyAtMs,
+          callbackEmitToTsEnterMs,
+          winningWave: serializeWinningWave(waveWithDeterministicUuid, waveNum),
+          reason: submitRes.rejectedReason ?? "enqueue_rejected",
+          wave: waveNum,
+        });
       }
       return false;
     };
@@ -1693,7 +1827,6 @@ export function wireNativeStateStreamCallbacks(input: {
         nowMs: req.nowMs ?? clock(),
       });
 
-    try {
       // -----------------------------------------------------------------------
       // Wave 1: Immediate warm settlement & submission (0 wait for RFQ/cold!)
       // -----------------------------------------------------------------------
@@ -1791,10 +1924,13 @@ export function wireNativeStateStreamCallbacks(input: {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      fallbackOutcome = "deadline_or_aborted";
       input.log?.(
         `profit handoff error stream=${ev.streamName} seq=${ev.snapshotSeq}: ${msg}`,
       );
       // `P0-D1`: never drop `handleProfitOrRfqHandoff` exceptions silently!
+      const firstDisp = !dispositionRecorded;
+      dispositionRecorded = true;
       recordDispositionSafe({
         streamName: ev.streamName,
         connectionEpoch: ev.connectionEpoch,
@@ -1803,13 +1939,29 @@ export function wireNativeStateStreamCallbacks(input: {
         parentBlock: ev.parentBlock,
         parentBlockHash: ev.headHash,
         lifecycleOutcome: "eval_error",
+        ...(firstDisp ? { evalOutcome: fallbackOutcome, evalMs: ev.evalMs, receivedAtMs: ev.receivedAtMs } : {}),
+        callbackEmitToTsEnterMs,
         reason: msg.replace(/\s+/g, " ").trim().slice(0, 512) || "ts_handoff_error",
       });
     } finally {
+      if (!dispositionRecorded) {
+        dispositionRecorded = true;
+        recordDispositionSafe({
+          streamName: ev.streamName,
+          connectionEpoch: ev.connectionEpoch,
+          seq: ev.snapshotSeq,
+          targetBlock: ev.targetBlock,
+          parentBlock: ev.parentBlock,
+          parentBlockHash: ev.headHash,
+          lifecycleOutcome: fallbackOutcome,
+          evalOutcome: fallbackOutcome,
+          evalMs: ev.evalMs,
+          receivedAtMs: ev.receivedAtMs,
+          callbackEmitToTsEnterMs,
+        });
+      }
       if (!loggedCandidateLine && ev.overlayCandidatesCount > 0) {
         loggedCandidateLine = true;
-        const fallbackOutcome: BackrunEvaluationReport["outcome"] =
-          ev.warmProfitableCandidates.length > 0 ? "net_profit_below_threshold" : "no_profitable_amount";
         input.log?.(formatProfitHandoffLogLine(ev, undefined, undefined, fallbackOutcome));
       }
     }
@@ -2303,57 +2455,15 @@ export async function startBuilderStateStreamTrigger(input: {
     }),
   );
   // Resolve canonical 6-field journal run identity for seg-0 `policy` (`C08` `verifyIdentity`).
-  const journalIdentity: JournalRunIdentityWire | undefined = (() => {
-    let releaseJson: Record<string, unknown> | undefined;
-    let profileJson: Record<string, unknown> | undefined;
-    const relDir = env.SEARCHER_DELEGATED_RELEASE_DIR?.trim();
-    if (relDir) {
-      try {
-        releaseJson = JSON.parse(readFileSync(join(relDir, "release.json"), "utf8")) as Record<string, unknown>;
-      } catch { /* optional outside sealed release */ }
-      try {
-        profileJson = JSON.parse(readFileSync(join(relDir, "profile.json"), "utf8")) as Record<string, unknown>;
-      } catch { /* optional outside sealed release */ }
-    }
-    const ready24 = (releaseJson?.ready24 ?? undefined) as Record<string, unknown> | undefined;
-    const releaseCommit =
-      env.SEARCHER_RUNTIME_COMMIT?.trim() ||
-      env.SEARCHER_RELEASE_COMMIT?.trim() ||
-      (typeof releaseJson?.head === "string" ? releaseJson.head.trim() : "");
-    const l0PricingKernelId =
-      (typeof releaseJson?.continuationIdentity === "string" ? releaseJson.continuationIdentity.trim() : "") ||
-      env.SEARCHER_L0_PRICING_KERNEL_ID?.trim() ||
-      "";
-    const l1FamilyFingerprint =
-      (typeof releaseJson?.sourceBundleSha256 === "string" ? releaseJson.sourceBundleSha256.trim() : "") ||
-      env.SEARCHER_L1_FAMILY_FINGERPRINT?.trim() ||
-      "";
-    const runtimeInputEdgeSha256 =
-      env.SEARCHER_RUNTIME_INPUT_EDGE_SHA256?.trim().toLowerCase() ||
-      (typeof ready24?.inputSha256 === "string" ? ready24.inputSha256.trim().toLowerCase() : "");
-    const botvmAddress = executorAddress.toLowerCase();
-    const botvmCodeHash =
-      env.SEARCHER_BOTVM_CODE_HASH?.trim().toLowerCase() ||
-      (typeof profileJson?.executorCodeHash === "string" ? profileJson.executorCodeHash.trim().toLowerCase() : "");
-    if (
-      /^[a-f0-9]{7,64}$/i.test(releaseCommit) &&
-      l0PricingKernelId.length > 0 &&
-      l1FamilyFingerprint.length > 0 &&
-      /^(0x)?[0-9a-f]{64}$/i.test(runtimeInputEdgeSha256) &&
-      /^0x[0-9a-f]{40}$/i.test(botvmAddress) &&
-      /^(0x)?[0-9a-f]{64}$/i.test(botvmCodeHash)
-    ) {
-      return Object.freeze({
-        releaseCommit,
-        l0PricingKernelId,
-        l1FamilyFingerprint,
-        runtimeInputEdgeSha256,
-        botvmAddress,
-        botvmCodeHash,
-      });
-    }
-    return undefined;
-  })();
+  const journalIdentity = resolveJournalRunIdentityFromEnvAndDirs({
+    env,
+    executorAddress,
+    probeDirs: [
+      env.SEARCHER_DELEGATED_RELEASE_DIR?.trim(),
+      process.cwd(),
+      dirname(dirname(process.execPath)),
+    ],
+  });
 
   const runtimeConfig: StateStreamRuntimeConfigV15 = Object.freeze({
     runId,

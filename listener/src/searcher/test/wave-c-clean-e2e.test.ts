@@ -63,6 +63,7 @@ import {
   DEFAULT_STATE_STREAM_COARSE_GRID_WETH,
   drainObservedAddressesToOrderflowJournal,
   LIVE_STATE_STREAM_FRAMES_SCHEMA,
+  resolveJournalRunIdentityFromEnvAndDirs,
   wireNativeStateStreamCallbacks,
   type NativeStateStreamCallbackObservation,
 } from "../runtime/builder-state-stream-trigger.js";
@@ -4962,5 +4963,115 @@ test("R1-6 (P0-15 + P0-16) | Ordered shutdown persists late recordFrameDispositi
     );
   } finally {
     if (!stoppedStdout) rtStdout.stop();
+  }
+});
+
+test("R1-7 | journal run identity resolves from release dir & expired/stale profit handoff logs deadline_or_aborted", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "wave-c-r1-7-"));
+  try {
+    // Part A: resolveJournalRunIdentityFromEnvAndDirs probes release.json + profile.json when env vars are unset.
+    writeFileSync(
+      join(dir, "release.json"),
+      JSON.stringify({
+        head: "55bc36c27f6240caed0ca106cfded952e3398f45",
+        continuationIdentity: "8f34954d28ee247378cf225a7420c31b8d109a5d801cbe07c59811f8d1ae4562",
+        sourceBundleSha256: "c4a65759219bb04d1c5ea37a0a14be0198879c62bcdae8276e91b3f05dd4528e",
+        ready24: { inputSha256: "024496356be8a9ac757d3492cbbd60eade6af7d62d71940d3b1b9c1efd6778cf" },
+      }),
+    );
+    writeFileSync(
+      join(dir, "profile.json"),
+      JSON.stringify({
+        executorCodeHash: "0x1a62607778fe3c1c1af0a32626e39ed53d7141cc3cae1554f0fe6a835003c914",
+      }),
+    );
+    const id = resolveJournalRunIdentityFromEnvAndDirs({
+      env: {},
+      executorAddress: EXECUTOR,
+      probeDirs: [undefined, join(dir, "nonexistent"), dir],
+    });
+    assert.ok(id, "resolveJournalRunIdentityFromEnvAndDirs must resolve all 6 C08 identity fields from probeDirs");
+    assert.equal(id.releaseCommit, "55bc36c27f6240caed0ca106cfded952e3398f45");
+    assert.equal(id.l0PricingKernelId, "8f34954d28ee247378cf225a7420c31b8d109a5d801cbe07c59811f8d1ae4562");
+    assert.equal(id.l1FamilyFingerprint, "c4a65759219bb04d1c5ea37a0a14be0198879c62bcdae8276e91b3f05dd4528e");
+    assert.equal(id.runtimeInputEdgeSha256, "024496356be8a9ac757d3492cbbd60eade6af7d62d71940d3b1b9c1efd6778cf");
+    assert.equal(id.botvmAddress, EXECUTOR);
+    assert.equal(id.botvmCodeHash, "0x1a62607778fe3c1c1af0a32626e39ed53d7141cc3cae1554f0fe6a835003c914");
+
+    // Part B: expired & stale ProfitOrRfqHandoffEvent with overlayCandidatesCount > 0 MUST still log outcome=deadline_or_aborted
+    // and record matching evalOutcome + callbackEmitToTsEnterMs so live.log & frame_lifecycle match C08 (`abc-live.ts:134,142`).
+    let onProfitCb: ((ev: ProfitOrRfqHandoffEvent) => void) | undefined;
+    const dispositions: Record<string, unknown>[] = [];
+    const logs: string[] = [];
+    const nowMs = 1_798_000_005_000;
+    const headHash = `0x${"aa".repeat(32)}`;
+    const mockRuntime = {
+      setCallbacks: (cbs: { onProfitOrRfqHandoff?: (ev: ProfitOrRfqHandoffEvent) => void }) => {
+        onProfitCb = cbs.onProfitOrRfqHandoff;
+      },
+      recordFrameDisposition: (req: Record<string, unknown>) => {
+        dispositions.push(req);
+        return true;
+      },
+      pendingTsfnCallbacks: () => 0,
+    } as unknown as NativeStateStreamRuntimeHandle;
+    const wired = wireNativeStateStreamCallbacks({
+      nativeRuntime: mockRuntime,
+      victimRuntime: { currentHead: () => ({ number: 100, hash: headHash }) } as never,
+      builderExecutorsByStream: new Map([["titan-eu", { getActiveStateStreamIncumbent: () => undefined } as never]]),
+      requireTrustedMetadataForWave: false,
+      nowMs: () => nowMs,
+      log: (line) => logs.push(line),
+    });
+    assert.ok(onProfitCb, "wireNativeStateStreamCallbacks must register onProfitOrRfqHandoff");
+    const mkHandoff = (seq: number, overrides: Partial<ProfitOrRfqHandoffEvent>): ProfitOrRfqHandoffEvent => ({
+      streamName: "titan-eu",
+      connectionEpoch: 1,
+      snapshotSeq: seq,
+      targetBlock: 101,
+      parentBlock: 100,
+      headHash,
+      graphGeneration: 1,
+      logicalReplacementUuid: formatLogicalReplacementUuid("titan-eu", 101, 0),
+      feeRecipient: { kind: "default_coinbase" },
+      hasTrustedMetadata: true,
+      frameDeadlineMs: nowMs - 10,
+      quoteExpiryMs: nowMs - 5,
+      receivedAtMs: nowMs - 500,
+      evalStartedAtMs: nowMs - 499,
+      callbackEmittedAtMs: nowMs - 2,
+      evalMs: 38.5,
+      isHotFrame: true,
+      timingsMs: { round2: 10, enumerate: 15, round3a: 13.5, total: 38.5 },
+      ownerEthBalanceWei: "1000000000000000000",
+      nextBaseFeeWei: "1000000000",
+      stateDiffDigest: `0x${"bb".repeat(32)}`,
+      activeVenueCount: 2,
+      slotCount: 4,
+      probedEdgesCount: 3,
+      overlayCandidatesCount: 112,
+      warmProfitableCandidates: [],
+      rfqOrColdRoutes: [],
+      frameR2Quotes: [],
+      mergedStateDiff: {},
+      recordingFacts: { r2Quotes: [], enumCandidates: [], cycleExecutions: [] },
+      ...overrides,
+    });
+    onProfitCb(mkHandoff(1, {})); // expired quote/deadline
+    onProfitCb(mkHandoff(2, { parentBlock: 99, frameDeadlineMs: nowMs + 500, quoteExpiryMs: nowMs + 500 })); // stale canonical head
+    await wired.flushPendingCallbacks({ timeoutMs: 2_000 });
+
+    assert.equal(logs.length, 2, `expected 2 candidate log lines for expired+stale handoffs, got ${JSON.stringify(logs)}`);
+    for (const l of logs) {
+      assert.match(l, /\boutcome=deadline_or_aborted\b/);
+      assert.match(l, /\bcycles=112\b/);
+    }
+    assert.equal(dispositions.length, 2);
+    for (const d of dispositions) {
+      assert.equal(d.evalOutcome, "deadline_or_aborted");
+      assert.equal(d.callbackEmitToTsEnterMs, 2);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -240,6 +240,14 @@ pub struct ClearActiveSubmittedBundleRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub reason: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordedWinningWaveDisposition {
+    pub wave: u32, pub replacement_uuid: String, pub edge_ids: Vec<String>,
+    pub amount_in_weth: String, pub gross_profit_wei: String, pub coinbase_bid_wei: String,
+    pub gas_used: String, pub expected_net_profit_wei: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordFrameDispositionRequest {
@@ -256,6 +264,7 @@ pub struct RecordFrameDispositionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub submission_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub wave: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub disposition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub winning_wave: Option<RecordedWinningWaveDisposition>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub recording_facts: Option<RecordedEvaluationFacts>,
     #[serde(default)] pub dynamic_rfq_cycle_executions: Vec<RecordedCycleExecutionFact>,
 }
@@ -587,12 +596,19 @@ impl RuntimeCounters {
     }
 }
 
+struct PendingProfitLifecycle {
+    received_at_ms: u64, target_block: Option<u64>, parent_block: Option<u64>, parent_block_hash: Option<String>,
+    eval_outcome: String, eval_ms: f64, eval_started_at_ms: u64, is_hot_frame: bool,
+    used_frozen_closure: bool, r2_witness_funnel: [u32; 5], recording_facts: RecordedEvaluationFacts,
+}
+
 pub struct StateStreamRuntimeCore<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> {
     config: StateStreamRuntimeConfig, clock: Arc<C>, sink: Arc<S>, hot_engine: Arc<HotPipelineEngine>,
     flight_recorder: Option<Arc<FlightRecorderCore>>, head_state: ArcSwapOption<HeadSnapshot>,
     current_execution_epoch: AtomicU64,
     streams: RwLock<BTreeMap<String, Arc<RwLock<PerStreamSlot>>>>, committed_edge_maps: RwLock<Arc<HashMap<String, Vec<String>>>>,
     observed_addresses: Mutex<ObservedAddressAccumulator>, journal: Option<Arc<JournalActor>>,
+    pending_profit_lifecycles: Mutex<HashMap<(String, u64, u64), PendingProfitLifecycle>>,
     stdout_logger: Option<Arc<BoundedStdoutLogger>>, custom_tls_ca_pem: ArcSwapOption<String>,
     io_handle: Mutex<Option<RuntimeIoHandle>>, started: AtomicBool, stopped: AtomicBool, counters: RuntimeCounters,
 }
@@ -636,7 +652,7 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
             head_state: ArcSwapOption::empty(), current_execution_epoch: AtomicU64::new(0),
             streams: RwLock::new(streams_map), committed_edge_maps: RwLock::new(Arc::new(HashMap::new())),
             observed_addresses: Mutex::new(ObservedAddressAccumulator::default()),
-            journal, stdout_logger, custom_tls_ca_pem: ArcSwapOption::empty(),
+            journal, pending_profit_lifecycles: Mutex::new(HashMap::new()), stdout_logger, custom_tls_ca_pem: ArcSwapOption::empty(),
             io_handle: Mutex::new(None), started: AtomicBool::new(false), stopped: AtomicBool::new(false),
             counters: RuntimeCounters::default(),
         });
@@ -720,7 +736,18 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
 
     pub fn close_journal(&self) -> Option<JournalMetricsOut> {
         let now_ms = self.clock.now_unix_ms();
+        let leftover: Vec<((String, u64, u64), PendingProfitLifecycle)> = lock_ok(&self.pending_profit_lifecycles).drain().collect();
         if let Some(ref j) = self.journal {
+            for ((sn, ep, seq), p) in leftover {
+                let obj = CoreObj::new("frame_lifecycle").s("runId", &self.config.run_id).s("streamName", &sn).u("connectionEpoch", ep).u("seq", seq)
+                    .s("lifecycleOutcome", &p.eval_outcome).u("recordedAtMs", now_ms).u("receivedAtMs", p.received_at_ms)
+                    .ou("targetBlock", p.target_block).ou("parentBlock", p.parent_block).os("parentBlockHash", p.parent_block_hash.as_deref())
+                    .s("evalOutcome", &p.eval_outcome).of("evalMs", Some(p.eval_ms)).u("evalStartedAtMs", p.eval_started_at_ms).b("isHotFrame", p.is_hot_frame)
+                    .n("enumBreakdown", CoreObj::empty().b("usedFrozenClosure", p.used_frozen_closure).build())
+                    .n("r2WitnessFunnel", Self::funnel_node(p.r2_witness_funnel))
+                    .n("recordingFacts", journal_core::facts_to_node(&p.recording_facts)).build();
+                let _ = j.send_terminal_lifecycle_once(&sn, ep, seq, obj, now_ms);
+            }
             for (sn, ep, seq) in j.unclosed_frame_keys() {
                 let node = CoreObj::new("frame_lifecycle").s("runId", &self.config.run_id).s("streamName", &sn)
                     .u("connectionEpoch", ep).u("seq", seq).s("lifecycleOutcome", "runtime_stopped")
@@ -1249,19 +1276,17 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
 
     fn spawn_stream_drain_on_hot_pool(self: &Arc<Self>, stream_key: String, slot_arc: Arc<RwLock<PerStreamSlot>>) {
         let rt = Arc::clone(self);
-        shared_hot_pool().spawn(move || loop {
+        // Single-frame Rayon task (NO `loop {}`) prevents LIFO work-stealing stack pinning across streams.
+        shared_hot_pool().spawn(move || {
             if rt.stopped.load(Ordering::Acquire) {
-                let mut s = write_ok(&slot_arc);
-                s.in_flight_active = false; s.in_flight_cancel = None; s.in_flight_seq = None;
-                return;
+                let mut s = write_ok(&slot_arc); s.in_flight_active = false; s.in_flight_cancel = None; s.in_flight_seq = None; return;
             }
             let next_job = {
                 let mut s = write_ok(&slot_arc);
                 match s.latest_wins_pending.take() {
                     Some(job) => {
                         let cancel = Arc::new(AtomicBool::new(false));
-                        s.in_flight_cancel = Some(Arc::clone(&cancel));
-                        s.in_flight_seq = Some(job.snapshot.seq);
+                        s.in_flight_cancel = Some(Arc::clone(&cancel)); s.in_flight_seq = Some(job.snapshot.seq);
                         Some((job, cancel))
                     }
                     None => { s.in_flight_active = false; s.in_flight_cancel = None; s.in_flight_seq = None; None }
@@ -1283,6 +1308,11 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
                 }
                 _ => rt.write_discard_lifecycle(&job, "discarded", "stale_target_block_on_dequeue", None, now_ms),
             }
+            let respawn = {
+                let mut s = write_ok(&slot_arc); s.in_flight_cancel = None; s.in_flight_seq = None;
+                if !rt.stopped.load(Ordering::Acquire) && s.latest_wins_pending.is_some() { true } else { s.in_flight_active = false; false }
+            };
+            if respawn { rt.spawn_stream_drain_on_hot_pool(stream_key, slot_arc); }
         });
     }
 
@@ -1323,19 +1353,27 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
 
         self.counters.evaluated.fetch_add(1, Ordering::Relaxed);
         write_ok(slot_arc).counters.evaluated += 1;
-        self.write_terminal_lifecycle(
-            &job.snapshot, output.parent_block.or(job.parent_block),
-            output.parent_block_hash.as_deref().or(job.parent_block_hash.as_deref()),
-            &output.lifecycle_outcome, output.reason.as_deref(), Some(&output.eval_outcome),
-            Some(output.eval_ms), None, None, Some(&output.recording_facts), self.clock.now_unix_ms().max(now_ms),
-        );
-        let mut emitted_profit = false;
-        if let Some(ev) = output.profit_or_rfq_handoff.clone() {
-            if !self.config.require_trusted_metadata_for_wave || ev.has_trusted_metadata {
-                self.counters.profits.fetch_add(1, Ordering::Relaxed);
-                self.sink.on_profit_or_rfq_handoff(ev);
-                emitted_profit = true;
-            }
+        let handoff_opt = output.profit_or_rfq_handoff.clone().filter(|ev| !self.config.require_trusted_metadata_for_wave || ev.has_trusted_metadata);
+        let emitted_profit = handoff_opt.is_some();
+        let rec_now = self.clock.now_unix_ms().max(now_ms);
+        if emitted_profit && !job.is_replay && self.journal.is_some() {
+            let mut pend = lock_ok(&self.pending_profit_lifecycles);
+            if pend.len() >= 512 { pend.clear(); }
+            pend.insert((job.snapshot.stream_name.clone(), job.snapshot.connection_epoch, job.snapshot.seq), PendingProfitLifecycle {
+                received_at_ms: job.snapshot.received_at_ms.max(0.0) as u64, target_block: job.snapshot.target_block,
+                parent_block: output.parent_block.or(job.parent_block), parent_block_hash: output.parent_block_hash.clone().or_else(|| job.parent_block_hash.clone()),
+                eval_outcome: output.eval_outcome.clone(), eval_ms: output.eval_ms, eval_started_at_ms: output.eval_started_at_ms,
+                is_hot_frame: output.is_hot_frame, used_frozen_closure: output.used_frozen_closure,
+                r2_witness_funnel: output.r2_witness_funnel, recording_facts: output.recording_facts.clone(),
+            });
+        } else if output.lifecycle_outcome == "expired_pre_eval" && matches!(output.reason.as_deref(), Some("quote_expired_pre_eval" | "slot_deadline_exceeded_pre_eval")) {
+            self.write_terminal_lifecycle(&job.snapshot, output.parent_block.or(job.parent_block), output.parent_block_hash.as_deref().or(job.parent_block_hash.as_deref()), "deadline_exceeded", output.reason.as_deref(), None, None, None, None, None, rec_now);
+        } else {
+            self.write_eval_lifecycle(&job.snapshot, &output, job.parent_block, job.parent_block_hash.as_deref(), rec_now);
+        }
+        if let Some(ev) = handoff_opt {
+            self.counters.profits.fetch_add(1, Ordering::Relaxed);
+            self.sink.on_profit_or_rfq_handoff(ev);
         }
         if !emitted_profit && self.config.emit_live_candidate_logs {
             if let (Some(line), Some(logger)) = (output.live_candidate_log_line.as_ref(), self.stdout_logger.as_ref()) {
@@ -1410,7 +1448,8 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
     pub fn record_frame_disposition(&self, req: RecordFrameDispositionRequest) -> Result<bool, String> {
         let (now_ms, stream_key) = (self.clock.now_unix_ms(), normalize_stream_label(&req.stream_name));
         let Some(ref j) = self.journal else { return Ok(true); };
-        let mut facts_opt = req.recording_facts;
+        let pending = lock_ok(&self.pending_profit_lifecycles).remove(&(stream_key.clone(), req.connection_epoch, req.seq));
+        let mut facts_opt = req.recording_facts.or_else(|| pending.as_ref().map(|p| p.recording_facts.clone()));
         if !req.dynamic_rfq_cycle_executions.is_empty() {
             let mut base = facts_opt.unwrap_or(RecordedEvaluationFacts {
                 r2_quotes: Vec::new(), enum_table: None, enum_candidates: Vec::new(),
@@ -1422,15 +1461,30 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
         let mut obj = CoreObj::new("frame_lifecycle")
             .s("runId", &self.config.run_id).s("streamName", &stream_key).u("connectionEpoch", req.connection_epoch)
             .u("seq", req.seq).s("lifecycleOutcome", &req.lifecycle_outcome).u("recordedAtMs", now_ms)
-            .ou("targetBlock", req.target_block).ou("parentBlock", req.parent_block)
-            .os("parentBlockHash", req.parent_block_hash.as_deref()).os("reason", req.reason.as_deref())
-            .os("evalOutcome", req.eval_outcome.as_deref()).of("evalMs", req.eval_ms)
-            .ou("receivedAtMs", req.received_at_ms).ou("firstWaveReadyAtMs", req.first_wave_ready_at_ms)
-            .of("callbackEmitToTsEnterMs", req.callback_emit_to_ts_enter_ms)
+            .ou("targetBlock", req.target_block.or_else(|| pending.as_ref().and_then(|p| p.target_block)))
+            .ou("parentBlock", req.parent_block.or_else(|| pending.as_ref().and_then(|p| p.parent_block)))
+            .os("parentBlockHash", req.parent_block_hash.as_deref().or_else(|| pending.as_ref().and_then(|p| p.parent_block_hash.as_deref())))
+            .os("reason", req.reason.as_deref())
+            .os("evalOutcome", req.eval_outcome.as_deref().or_else(|| pending.as_ref().map(|p| p.eval_outcome.as_str())))
+            .of("evalMs", req.eval_ms.or_else(|| pending.as_ref().map(|p| p.eval_ms)))
+            .ou("receivedAtMs", req.received_at_ms.or_else(|| pending.as_ref().map(|p| p.received_at_ms)))
+            .ou("firstWaveReadyAtMs", req.first_wave_ready_at_ms).of("callbackEmitToTsEnterMs", req.callback_emit_to_ts_enter_ms)
             .os("submissionId", req.submission_id.as_deref()).ou("wave", req.wave.map(u64::from))
             .os("disposition", req.disposition.as_deref());
+        if let Some(ref p) = pending {
+            obj = obj.u("evalStartedAtMs", p.eval_started_at_ms).b("isHotFrame", p.is_hot_frame)
+                .n("enumBreakdown", CoreObj::empty().b("usedFrozenClosure", p.used_frozen_closure).build())
+                .n("r2WitnessFunnel", Self::funnel_node(p.r2_witness_funnel));
+        }
+        if let Some(ref w) = req.winning_wave {
+            obj = obj.n("winningWave", CoreObj::empty().u("wave", u64::from(w.wave)).s("replacementUuid", &w.replacement_uuid)
+                .n("edgeIds", CoreNode::Array(w.edge_ids.iter().cloned().map(CoreNode::Str).collect()))
+                .s("amountInWeth", &w.amount_in_weth).s("grossProfitWei", &w.gross_profit_wei)
+                .s("coinbaseBidWei", &w.coinbase_bid_wei).s("gasUsed", &w.gas_used).s("expectedNetProfitWei", &w.expected_net_profit_wei).build());
+        }
         if let Some(facts) = facts_opt { obj = obj.n("recordingFacts", journal_core::facts_to_node(&facts)); }
-        Ok(j.send_disposition_lifecycle(&stream_key, req.connection_epoch, req.seq, obj.build(), now_ms))
+        if pending.is_some() { Ok(j.send_terminal_lifecycle_once(&stream_key, req.connection_epoch, req.seq, obj.build(), now_ms)) }
+        else { Ok(j.send_disposition_lifecycle(&stream_key, req.connection_epoch, req.seq, obj.build(), now_ms)) }
     }
 
     pub fn clear_active_submitted_bundle(&self, req: ClearActiveSubmittedBundleRequest) -> bool {
@@ -1844,6 +1898,22 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
         self.write_terminal_lifecycle(&job.snapshot, pb, pbh.as_deref(), outcome, Some(reason), None, None, coalesced_by_seq, None, None, now_ms);
     }
 
+    fn funnel_node(f: [u32; 5]) -> CoreNode {
+        CoreObj::empty().u("cacheHits", u64::from(f[0])).u("witnessHits", u64::from(f[1])).u("dirtyProbes", u64::from(f[2])).u("cappedEdges", u64::from(f[3])).u("unwitnessedEdges", u64::from(f[4])).build()
+    }
+
+    fn write_eval_lifecycle(&self, snap: &StreamFrameSnapshot, out: &HotFrameEvalOutput, fallback_pb: Option<u64>, fallback_pbh: Option<&str>, recorded_at_ms: u64) {
+        let Some(ref j) = self.journal else { return; };
+        let obj = CoreObj::new("frame_lifecycle").s("runId", &self.config.run_id).s("streamName", &snap.stream_name).u("connectionEpoch", snap.connection_epoch).u("seq", snap.seq)
+            .s("lifecycleOutcome", &out.lifecycle_outcome).u("recordedAtMs", recorded_at_ms).u("receivedAtMs", snap.received_at_ms.max(0.0) as u64)
+            .ou("targetBlock", snap.target_block).ou("parentBlock", out.parent_block.or(fallback_pb)).os("parentBlockHash", out.parent_block_hash.as_deref().or(fallback_pbh))
+            .os("reason", out.reason.as_deref()).s("evalOutcome", &out.eval_outcome).of("evalMs", Some(out.eval_ms)).u("evalStartedAtMs", out.eval_started_at_ms).b("isHotFrame", out.is_hot_frame)
+            .n("enumBreakdown", CoreObj::empty().b("usedFrozenClosure", out.used_frozen_closure).build())
+            .n("r2WitnessFunnel", Self::funnel_node(out.r2_witness_funnel))
+            .n("recordingFacts", journal_core::facts_to_node(&out.recording_facts)).build();
+        let _ = j.send_terminal_lifecycle_once(&snap.stream_name, snap.connection_epoch, snap.seq, obj, recorded_at_ms);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn write_terminal_lifecycle(&self, snap: &StreamFrameSnapshot, pb: Option<u64>, pbh: Option<&str>, outcome: &str, reason: Option<&str>, eval_outcome: Option<&str>, eval_ms: Option<f64>, coalesced_by_seq: Option<u64>, preempted_by_seq: Option<u64>, facts: Option<&RecordedEvaluationFacts>, recorded_at_ms: u64) {
         let Some(ref j) = self.journal else { return; };
@@ -1967,17 +2037,13 @@ fn minimal_offline_replay_config() -> StateStreamRuntimeConfig {
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Serialize)] #[serde(rename_all = "camelCase")]
 struct WsFlightEventPayload { event: WsStreamFlightEventKind, stream_name: String, connection_epoch: u64, seq: u64, reason: String }
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Serialize)] #[serde(rename_all = "camelCase")]
 struct FlightPricedAddressesPayload {
     event: &'static str, stream_name: String, connection_epoch: u64, seq: u64, target_block: u64,
     received_at_ms: u64, priced_addresses: Vec<String>, state_diff_addresses: Vec<String>, withdrawn_addresses: Vec<String>,
 }
-
 fn format_overlay_out(ov: &PropAmmPublishedOverlay) -> FreshOverlayOut {
     let mut merged = BTreeMap::new();
     for (addr, acct) in &ov.merged_state_diff.accounts {
@@ -1985,39 +2051,29 @@ fn format_overlay_out(ov: &PropAmmPublishedOverlay) -> FreshOverlayOut {
         if !slots.is_empty() { merged.insert(format!("{addr:#x}"), slots); }
     }
     FreshOverlayOut {
-        stream_name: ov.stream_name.clone(), connection_epoch: ov.connection_epoch, snapshot_seq: ov.snapshot_seq,
-        head_number: ov.head_number, head_hash: format!("{:#x}", ov.head_hash), target_block: ov.target_block,
-        target_slot: ov.target_slot, graph_generation: ov.graph_generation, fee_recipient: ov.fee_recipient,
-        has_trusted_metadata: ov.has_trusted_metadata, state_diff_digest: format!("{:#x}", ov.state_diff_digest),
+        stream_name: ov.stream_name.clone(), connection_epoch: ov.connection_epoch, snapshot_seq: ov.snapshot_seq, head_number: ov.head_number, head_hash: format!("{:#x}", ov.head_hash),
+        target_block: ov.target_block, target_slot: ov.target_slot, graph_generation: ov.graph_generation, fee_recipient: ov.fee_recipient, has_trusted_metadata: ov.has_trusted_metadata,
+        state_diff_digest: format!("{:#x}", ov.state_diff_digest),
         quotes: ov.quotes.iter().map(|q| FreshOverlayQuoteOut { edge_id: q.edge_id.clone(), amount_in: q.amount_in.to_string(), amount_out: q.amount_out.to_string() }).collect(),
-        disabled_edge_ids: ov.disabled_edge_ids.iter().cloned().collect(),
-        published_at_ms: ov.published_at_ms, earliest_expires_at_ms: ov.earliest_expires_at_ms,
-        active_venue_count: ov.active_venue_count, merged_state_diff: merged,
-        venue_keys_by_edge_id: ov.venue_keys_by_edge_id.iter().map(|(k, v)| (k.clone(), v.iter().cloned().collect())).collect(),
+        disabled_edge_ids: ov.disabled_edge_ids.iter().cloned().collect(), published_at_ms: ov.published_at_ms, earliest_expires_at_ms: ov.earliest_expires_at_ms,
+        active_venue_count: ov.active_venue_count, merged_state_diff: merged, venue_keys_by_edge_id: ov.venue_keys_by_edge_id.iter().map(|(k, v)| (k.clone(), v.iter().cloned().collect())).collect(),
     }
 }
-
 fn parse_u256_flex(raw: &str) -> Option<U256> {
     let t = raw.trim();
-    if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        U256::from_str_radix(if h.is_empty() { "0" } else { h }, 16).ok()
-    } else { U256::from_str_radix(t, 10).ok() }
+    if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) { U256::from_str_radix(if h.is_empty() { "0" } else { h }, 16).ok() } else { U256::from_str_radix(t, 10).ok() }
 }
-
 fn parse_hex_bytes_opt(raw: &str) -> Option<Vec<u8>> {
     let h = raw.trim().strip_prefix("0x").or_else(|| raw.trim().strip_prefix("0X")).unwrap_or(raw.trim());
     if !h.len().is_multiple_of(2) { return None; }
     (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).ok()).collect()
 }
-
 fn build_parity_state_diff(merged: &BTreeMap<String, BTreeMap<String, String>>, overrides: &BTreeMap<String, ParityAccountOverride>) -> ExecCanonicalStateDiff {
     let mut accounts: BTreeMap<Address, StateDiffAccountOverride> = BTreeMap::new();
     for (a, slots) in merged {
         let Some(ab) = parse_address_bytes(a) else { continue; };
         let entry = accounts.entry(Address::from(ab)).or_default();
-        for (sk, sv) in slots {
-            if let (Some(kb), Some(vb)) = (parse_word_bytes(sk), parse_word_bytes(sv)) { entry.slots.insert(B256::from(kb), B256::from(vb)); }
-        }
+        for (sk, sv) in slots { if let (Some(kb), Some(vb)) = (parse_word_bytes(sk), parse_word_bytes(sv)) { entry.slots.insert(B256::from(kb), B256::from(vb)); } }
     }
     for (a, ov) in overrides {
         let Some(ab) = parse_address_bytes(a) else { continue; };
@@ -2076,8 +2132,7 @@ mod tests {
         format!("{{\"venues\":[{{\"maker\":\"{mk}\",\"quoteAddress\":\"{qa}\",\"blockNumber\":{bn},\"timestamp\":{ts},\"pricedAddresses\":[\"{qa}\"],\"stateOverride\":{{\"{oracle}\":{{\"stateDiff\":{{\"0x01\":\"{val}\"}}}}}}}}]}}")
     }
 
-    #[test]
-    #[allow(deprecated)]
+    #[test] #[allow(deprecated)]
     fn p0_a1_a2_self_signed_tls_wss_ping_pong_and_watchdog() {
         ensure_rustls_crypto_provider();
         let td = TempDir::new("tls-wss");
@@ -2090,25 +2145,19 @@ mod tests {
         let (Ok(ca_pem), Ok(srv_pem), Ok(key_pem)) = (read_text_file_bounded(&ca_c, 65_536), read_text_file_bounded(&s_c, 65_536), read_text_file_bounded(&s_k, 65_536)) else { return; };
         let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(srv_pem.as_bytes()).filter_map(Result::ok).collect();
         let Ok(pkey) = rustls::pki_types::PrivateKeyDer::from_pem_slice(key_pem.as_bytes()) else { return; };
-        let Ok(scfg) = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions().and_then(|b| b.with_no_client_auth().with_single_cert(certs, pkey)) else { return; };
-        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else { return; };
+        let Ok(scfg) = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().and_then(|b| b.with_no_client_auth().with_single_cert(certs, pkey)) else { return; };
+        let (Ok(listener), pong_ok, scfg) = (TcpListener::bind("127.0.0.1:0"), Arc::new(AtomicBool::new(false)), Arc::new(scfg)) else { return; };
         let Ok(addr) = listener.local_addr() else { return; };
-        let (pong_ok, scfg) = (Arc::new(AtomicBool::new(false)), Arc::new(scfg));
         let pong_srv = Arc::clone(&pong_ok);
         let srv = thread::spawn(move || {
             for idx in 0..2 {
                 if let Ok((tcp, _)) = listener.accept() {
-                    let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
-                    let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+                    let _ = tcp.set_read_timeout(Some(Duration::from_secs(5))); let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
                     if let Ok(conn) = rustls::ServerConnection::new(Arc::clone(&scfg)) {
                         if let Ok(mut ws) = tokio_tungstenite::tungstenite::accept(rustls::StreamOwned::new(conn, tcp)) {
-                            let ping = vec![0xde, 0xad, 0xbe, 0xef];
-                            let _ = ws.send(Message::Ping(ping.clone().into()));
-                            let _ = ws.flush();
+                            let ping = vec![0xde, 0xad, 0xbe, 0xef]; let _ = ws.send(Message::Ping(ping.clone().into())); let _ = ws.flush();
                             if let Ok(Message::Pong(resp)) = ws.read() { if resp.as_ref() == ping.as_slice() { pong_srv.store(true, Ordering::Release); } }
-                            thread::sleep(Duration::from_millis(if idx == 0 { 450 } else { 260 }));
-                            let _ = ws.close(None);
+                            thread::sleep(Duration::from_millis(if idx == 0 { 450 } else { 260 })); let _ = ws.close(None);
                         }
                     }
                 }
@@ -2116,114 +2165,73 @@ mod tests {
         });
         let ws_url = format!("wss://127.0.0.1:{}/ws?token=DO_NOT_LEAK_TOKEN", addr.port());
         assert_eq!(scrub_ws_url(&ws_url), format!("wss://127.0.0.1:{}", addr.port()));
-        let ep = StateStreamEndpointConfig {
-            stream_name: "bombora".into(), ws_url, ws_headers: BTreeMap::from([("Authorization".into(), "Bearer SECRET_HEADER_12345".into())]),
-            fee_recipient_spec: FeeRecipientSpec::DefaultCoinbase, venue_ttl_ms: 1_500, strict_wire_protocol: false,
-        };
+        let ep = StateStreamEndpointConfig { stream_name: "bombora".into(), ws_url, ws_headers: BTreeMap::from([("Authorization".into(), "Bearer SECRET_HEADER_12345".into())]), fee_recipient_spec: FeeRecipientSpec::DefaultCoinbase, venue_ttl_ms: 1_500, strict_wire_protocol: false };
         let cfg = make_cfg(&td.path, vec![ep.clone()], 180, true);
-        let Ok(revm) = RevmCoreInner::new_memory_only_inproc(2) else { return; };
-        let Ok(hot) = HotPipelineEngine::new(cfg.clone(), Arc::new(revm), None) else { return; };
+        let Ok(hot) = RevmCoreInner::new_memory_only_inproc(2).and_then(|r| HotPipelineEngine::new(cfg.clone(), Arc::new(r), None)) else { return; };
         let Ok(rt) = StateStreamRuntimeCore::new(cfg, Arc::new(SystemClock), Arc::new(CaptureSink::default()), Arc::new(hot), None) else { return; };
         assert!(rt.set_custom_tls_ca_pem(Some(ca_pem.clone())).is_ok() && rt.start());
         let dl = Instant::now() + Duration::from_secs(4);
-        while Instant::now() < dl {
-            if pong_ok.load(Ordering::Acquire) && rt.get_connection_flags().streams.get("bombora").is_some_and(|s| s.pong_sent_count >= 1 && s.watchdog_trips >= 1) { break; }
-            thread::sleep(Duration::from_millis(20));
-        }
-        let st = rt.get_connection_flags().streams.remove("bombora");
-        let _ = rt.stop();
+        while Instant::now() < dl && !(pong_ok.load(Ordering::Acquire) && rt.get_connection_flags().streams.get("bombora").is_some_and(|s| s.pong_sent_count >= 1 && s.watchdog_trips >= 1)) { thread::sleep(Duration::from_millis(20)); }
+        let st = rt.get_connection_flags().streams.remove("bombora"); let _ = rt.stop();
         assert!(pong_ok.load(Ordering::Acquire) && st.as_ref().is_some_and(|s| s.ping_received_count >= 1 && s.pong_sent_count >= 1 && s.watchdog_trips >= 1), "pong_ok={} st={st:?}", pong_ok.load(Ordering::Acquire));
         let cfg0 = make_cfg(&td.path, vec![ep], 0, false);
-        let Ok(revm0) = RevmCoreInner::new_memory_only_inproc(2) else { return; };
-        let Ok(hot0) = HotPipelineEngine::new(cfg0.clone(), Arc::new(revm0), None) else { return; };
+        let Ok(hot0) = RevmCoreInner::new_memory_only_inproc(2).and_then(|r| HotPipelineEngine::new(cfg0.clone(), Arc::new(r), None)) else { return; };
         let Ok(rt0) = StateStreamRuntimeCore::new(cfg0, Arc::new(SystemClock), Arc::new(CaptureSink::default()), Arc::new(hot0), None) else { return; };
         assert!(rt0.set_custom_tls_ca_pem(Some(ca_pem)).is_ok() && rt0.start());
         let dl0 = Instant::now() + Duration::from_secs(3);
         while Instant::now() < dl0 && !rt0.get_connection_flags().streams.get("bombora").is_some_and(|s| s.pong_sent_count >= 1) { thread::sleep(Duration::from_millis(15)); }
         thread::sleep(Duration::from_millis(180));
         assert!(rt0.get_connection_flags().streams.get("bombora").is_some_and(|s| s.pong_sent_count >= 1 && s.watchdog_trips == 0));
-        let _ = rt0.stop();
-        let _ = srv.join();
+        let _ = rt0.stop(); let _ = srv.join();
         let scrubbed_err = scrub_error_message("err wss://h.io/ws?token=DO_NOT_LEAK_TOKEN Bearer MY_SECRET", &["MY_SECRET".into()]);
         assert!(!scrubbed_err.contains("DO_NOT_LEAK_TOKEN") && !scrubbed_err.contains("MY_SECRET"));
     }
 
     #[test]
     fn p0_01_and_p0_02_cut_block_3role_drain_and_quote_versions() {
-        let td = TempDir::new("p0-01-02");
-        let cfg = make_cfg(&td.path, Vec::new(), 0, true);
-        let Ok(revm) = RevmCoreInner::new_memory_only_inproc(2) else { return; };
-        let Ok(hot) = HotPipelineEngine::new(cfg.clone(), Arc::new(revm), None) else { return; };
+        let td = TempDir::new("p0-01-02"); let cfg = make_cfg(&td.path, Vec::new(), 0, true);
+        let Ok(hot) = RevmCoreInner::new_memory_only_inproc(2).and_then(|r| HotPipelineEngine::new(cfg.clone(), Arc::new(r), None)) else { return; };
         let Ok(rt) = StateStreamRuntimeCore::new(cfg, Arc::new(VirtualClock::new(1_797_000_000_000)), Arc::new(CaptureSink::default()), Arc::new(hot), None) else { return; };
-        let hh99 = format!("0x{}", "aa".repeat(32));
-        assert!(rt.commit_block_state(make_commit(99, &hh99, 1), None).is_ok());
-
+        let hh99 = format!("0x{}", "aa".repeat(32)); assert!(rt.commit_block_state(make_commit(99, &hh99, 1), None).is_ok());
         let (pa, pb, orc) = ("0x00000003f1ec2379e79f58e12ec6c4f51ee92149", "0x77047af6cd8f7f84d96a020a2833d24916b75fde", "0xda7afeed021eafc1c1af9c362de477dad0396b81");
         let vka = format!("quote:{pa}");
         let f1 = format!("{{\"venues\":[{{\"maker\":\"A\",\"quoteAddress\":\"{pa}\",\"blockNumber\":100,\"timestamp\":1797000000000,\"pricedAddresses\":[\"{pa}\"],\"stateOverride\":{{\"{orc}\":{{\"stateDiff\":{{\"0x01\":\"0x10\"}}}}}}}},{{\"maker\":\"B\",\"quoteAddress\":\"{pb}\",\"blockNumber\":100,\"timestamp\":1797000000000,\"pricedAddresses\":[\"{pb}\"],\"stateOverride\":{{\"{pb}\":{{\"stateDiff\":{{\"0x02\":\"0x20\"}}}}}}}}]}}");
         assert!(rt.ingest_raw_frame_impl("bombora", &f1, 1_797_000_000_000, false, false).is_ok());
-        let req_a = QuoteDependencyCheckRequest {
-            stream_name: "bombora".into(), target_block: 100, head_hash: hh99, graph_generation: 1, connection_epoch: 1,
-            pinned_venue_versions: vec![(vka.clone(), 1)], shared_state_versions: vec![(orc.into(), 1)],
-            quote_expiry_ms: 1_797_000_001_500, frame_deadline_ms: 1_797_000_005_000, now_ms: Some(1_797_000_000_100),
-        };
+        let req_a = QuoteDependencyCheckRequest { stream_name: "bombora".into(), target_block: 100, head_hash: hh99, graph_generation: 1, connection_epoch: 1, pinned_venue_versions: vec![(vka.clone(), 1)], shared_state_versions: vec![(orc.into(), 1)], quote_expiry_ms: 1_797_000_001_500, frame_deadline_ms: 1_797_000_005_000, now_ms: Some(1_797_000_000_100) };
         assert!(rt.validate_quote_dependencies(&req_a).valid);
-        assert!(rt.ingest_raw_frame_impl("bombora", &make_venue_frame(100, 1_797_000_000_500, pa, "A", orc, "0x10"), 1_797_000_000_500, false, false).is_ok());
-        assert!(rt.validate_quote_dependencies(&req_a).valid);
-        assert!(rt.ingest_raw_frame_impl("bombora", &make_venue_frame(100, 1_797_000_000_600, pb, "B", pb, "0x99"), 1_797_000_000_600, false, false).is_ok());
-        assert!(rt.validate_quote_dependencies(&req_a).valid);
+        assert!(rt.ingest_raw_frame_impl("bombora", &make_venue_frame(100, 1_797_000_000_500, pa, "A", orc, "0x10"), 1_797_000_000_500, false, false).is_ok() && rt.validate_quote_dependencies(&req_a).valid);
+        assert!(rt.ingest_raw_frame_impl("bombora", &make_venue_frame(100, 1_797_000_000_600, pb, "B", pb, "0x99"), 1_797_000_000_600, false, false).is_ok() && rt.validate_quote_dependencies(&req_a).valid);
         let fa_mut = make_venue_frame(100, 1_797_000_000_700, pa, "A", orc, "0x11");
         assert!(rt.ingest_raw_frame_impl("bombora", &fa_mut, 1_797_000_000_700, false, false).is_ok());
         let rmut = rt.validate_quote_dependencies(&req_a);
         assert!(!rmut.valid && rmut.stale_venues.contains(&vka) && rmut.stale_shared_addresses.contains(&orc.to_string()));
         assert!(rt.ingest_raw_frame_impl("bombora", &format!("{{\"venues\":[{{\"maker\":null,\"quoteAddress\":\"{pa}\",\"blockNumber\":100}}]}}"), 1_797_000_000_800, false, false).is_ok());
         let req_v2 = QuoteDependencyCheckRequest { pinned_venue_versions: vec![(vka.clone(), 2)], shared_state_versions: Vec::new(), ..req_a.clone() };
-        assert!(!rt.validate_quote_dependencies(&req_v2).valid);
-        assert!(rt.ingest_raw_frame_impl("bombora", &fa_mut, 1_797_000_000_900, false, false).is_ok());
-        assert!(!rt.validate_quote_dependencies(&req_v2).valid);
+        assert!(!rt.validate_quote_dependencies(&req_v2).valid && rt.ingest_raw_frame_impl("bombora", &fa_mut, 1_797_000_000_900, false, false).is_ok() && !rt.validate_quote_dependencies(&req_v2).valid);
         assert!(rt.validate_quote_dependencies(&QuoteDependencyCheckRequest { pinned_venue_versions: vec![(vka, 3)], shared_state_versions: Vec::new(), now_ms: Some(1_797_000_000_950), ..req_a }).valid);
-
         let hh100 = format!("0x{}", "bb".repeat(32));
         let inv = rt.invalidate_execution_context(InvalidateExecutionContextRequest { new_head_number: 100, new_head_hash: hh100.clone(), new_head_timestamp_sec: 1_797_000_012, now_ms: 1_797_000_001_000, execution_epoch: 0 });
-        assert!(inv.observed_addresses.iter().any(|r| r.target_block == 100 && r.role == ObservedAddressRole::Priced && r.address == pa));
-        assert!(inv.observed_addresses.iter().any(|r| r.target_block == 100 && r.role == ObservedAddressRole::StateDiff && r.address == orc));
-        assert!(inv.observed_addresses.iter().any(|r| r.target_block == 100 && r.role == ObservedAddressRole::Withdrawn && r.address == pa));
+        assert!(inv.observed_addresses.iter().any(|r| r.target_block == 100 && r.role == ObservedAddressRole::Priced && r.address == pa) && inv.observed_addresses.iter().any(|r| r.target_block == 100 && r.role == ObservedAddressRole::StateDiff && r.address == orc) && inv.observed_addresses.iter().any(|r| r.target_block == 100 && r.role == ObservedAddressRole::Withdrawn && r.address == pa));
         let before = rt.runtime_stats().total_evaluated_frames;
-        assert!(rt.ingest_raw_frame_impl("bombora", &make_venue_frame(101, 1_797_000_001_050, pa, "A", orc, "0x55"), 1_797_000_001_050, true, false).is_ok_and(|o| o.held_future && !o.scheduled));
-        assert_eq!(rt.runtime_stats().total_evaluated_frames, before);
+        assert!(rt.ingest_raw_frame_impl("bombora", &make_venue_frame(101, 1_797_000_001_050, pa, "A", orc, "0x55"), 1_797_000_001_050, true, false).is_ok_and(|o| o.held_future && !o.scheduled) && rt.runtime_stats().total_evaluated_frames == before);
         assert!(rt.commit_block_state(make_commit(100, &hh100, 2), None).is_ok());
         let dl = Instant::now() + Duration::from_secs(2);
         while Instant::now() < dl && rt.runtime_stats().total_evaluated_frames <= before { thread::sleep(Duration::from_millis(5)); }
-        assert!(rt.runtime_stats().total_evaluated_frames > before);
-        let _ = rt.stop();
+        assert!(rt.runtime_stats().total_evaluated_frames > before); let _ = rt.stop();
     }
 
     #[test]
     fn p0_b8_periodic_ttl_revoke_sweep_and_dedup() {
-        let td = TempDir::new("p0-b8");
-        let cfg = make_cfg(&td.path, Vec::new(), 0, false);
-        let Ok(revm) = RevmCoreInner::new_memory_only_inproc(2) else { return; };
-        let Ok(hot) = HotPipelineEngine::new(cfg.clone(), Arc::new(revm), None) else { return; };
+        let td = TempDir::new("p0-b8"); let cfg = make_cfg(&td.path, Vec::new(), 0, false);
+        let Ok(hot) = RevmCoreInner::new_memory_only_inproc(2).and_then(|r| HotPipelineEngine::new(cfg.clone(), Arc::new(r), None)) else { return; };
         let sink = Arc::new(CaptureSink::default());
         let Ok(rt) = StateStreamRuntimeCore::new(cfg, Arc::new(VirtualClock::new(1_797_000_000_000)), Arc::clone(&sink), Arc::new(hot), None) else { return; };
         let qa = "0x1111111111111111111111111111111111111111";
-        assert!(rt.commit_block_state(make_commit(99, &format!("0x{}", "cc".repeat(32)), 1), None).is_ok());
-        assert!(rt.ingest_raw_frame_impl("bombora", &make_venue_frame(100, 1_797_000_000_000, qa, "M1", qa, "0x01"), 1_797_000_000_000, false, false).is_ok());
-        assert!(rt.record_submitted_snapshot(RecordSubmittedSnapshotRequest {
-            stream_name: "bombora".into(), connection_epoch: 1, seq: 1, target_block: 100, parent_block: 99,
-            parent_block_hash: format!("0x{}", "cc".repeat(32)), logical_replacement_uuid: format_logical_replacement_uuid("bombora", 100, 0),
-            cancel_gen: 0, revision: 0, quote_expiry_ms: 1_797_000_001_500, pinned_venue_keys: vec![format!("quote:{qa}")],
-            pinned_venue_versions: Vec::new(), shared_state_versions: Vec::new(), edge_ids: vec!["e1".into()], submission_id: Some("sub-1".into()), wave: Some(1),
-        }).is_ok());
-        assert_eq!(rt.sweep_expired_bundles_and_venues(1_797_000_001_000), 0);
-        assert_eq!(rt.sweep_expired_bundles_and_venues(1_797_000_001_500), 1);
-        assert_eq!(rt.sweep_expired_bundles_and_venues(1_797_000_002_000), 0);
-        let revs = lock_ok(&sink.revokes);
-        assert_eq!(revs.len(), 1);
-        assert_eq!(revs[0].logical_replacement_uuid, "state-stream:bombora:100");
-        assert_eq!(revs[0].cancel_gen, 0);
-        let next_cg = read_ok(&rt.streams).get("bombora").and_then(|s| read_ok(s).cancel_gen_by_block.get(&100).copied());
-        assert_eq!(next_cg, Some(1));
+        assert!(rt.commit_block_state(make_commit(99, &format!("0x{}", "cc".repeat(32)), 1), None).is_ok() && rt.ingest_raw_frame_impl("bombora", &make_venue_frame(100, 1_797_000_000_000, qa, "M1", qa, "0x01"), 1_797_000_000_000, false, false).is_ok());
+        assert!(rt.record_submitted_snapshot(RecordSubmittedSnapshotRequest { stream_name: "bombora".into(), connection_epoch: 1, seq: 1, target_block: 100, parent_block: 99, parent_block_hash: format!("0x{}", "cc".repeat(32)), logical_replacement_uuid: format_logical_replacement_uuid("bombora", 100, 0), cancel_gen: 0, revision: 0, quote_expiry_ms: 1_797_000_001_500, pinned_venue_keys: vec![format!("quote:{qa}")], pinned_venue_versions: Vec::new(), shared_state_versions: Vec::new(), edge_ids: vec!["e1".into()], submission_id: Some("sub-1".into()), wave: Some(1) }).is_ok());
+        assert_eq!((rt.sweep_expired_bundles_and_venues(1_797_000_001_000), rt.sweep_expired_bundles_and_venues(1_797_000_001_500), rt.sweep_expired_bundles_and_venues(1_797_000_002_000)), (0, 1, 0));
+        let revs = lock_ok(&sink.revokes); assert!(revs.len() == 1 && revs[0].logical_replacement_uuid == "state-stream:bombora:100" && revs[0].cancel_gen == 0);
+        assert_eq!(read_ok(&rt.streams).get("bombora").and_then(|s| read_ok(s).cancel_gen_by_block.get(&100).copied()), Some(1));
     }
 
     struct EnospcSink { inner: FileSegmentSink, writes: usize, fail_after: usize }
@@ -2265,22 +2273,15 @@ mod tests {
 
     #[test]
     fn abc_evidence_g7_close_marker_truth_table() {
-        let (root, _g) = abc_native_root("g7");
-        let ts = 1_797_000_000_000u64;
+        let (root, _g) = abc_native_root("g7"); let ts = 1_797_000_000_000u64;
         for (sub, mode) in [("g7-none", 0u8), ("g7-queue-full", 1), ("g7-enospc", 2)] {
-            let d = root.join(sub);
-            let _ = std::fs::create_dir_all(&d);
-            let mut cfg = JournalDiskWriterConfig::new(d.join("state-stream-frames.jsonl"), d);
-            cfg.run_id = Some(sub.into());
+            let d = root.join(sub); let _ = std::fs::create_dir_all(&d);
+            let mut cfg = JournalDiskWriterConfig::new(d.join("state-stream-frames.jsonl"), d); cfg.run_id = Some(sub.into());
             if mode == 1 { cfg.retention.ordinary_max_items = 2; }
             let wr = if mode == 2 { JournalDiskWriter::open_with_sink(cfg, Box::new(EnospcSink { inner: FileSegmentSink::new(), writes: 0, fail_after: 2 })) } else { JournalDiskWriter::open(cfg) };
             if let Ok(mut w) = wr {
                 let _ = w.enqueue_record(&abc_policy(sub), ts as i64);
-                for seq in 1..=(if mode == 1 { 4 } else { 1 }) {
-                    let (f, l) = abc_pair(sub, 1, seq, ts + seq);
-                    let _ = w.enqueue_record(&f, (ts + seq) as i64);
-                    if mode != 1 { let _ = w.enqueue_record(&l, (ts + seq + 1) as i64); }
-                }
+                for seq in 1..=(if mode == 1 { 4 } else { 1 }) { let (f, l) = abc_pair(sub, 1, seq, ts + seq); let _ = w.enqueue_record(&f, (ts + seq) as i64); if mode != 1 { let _ = w.enqueue_record(&l, (ts + seq + 1) as i64); } }
                 let m = w.close((ts + 20) as i64);
                 match mode { 0 => assert!(m.wrote_close_marker && !m.has_any_gap), 1 => assert!(m.wrote_close_marker && m.has_any_gap && m.dropped > 0), _ => assert!(!m.wrote_close_marker && m.last_write_failed) }
             }
@@ -2292,9 +2293,7 @@ mod tests {
     fn abc_evidence_b12_stress_writer_rotation_and_readback() {
         let ts = 1_797_000_000_000i64;
         if let (Ok(in_p), Ok(out_p)) = (std::env::var("ABC_STRESS_INPUT"), std::env::var("ABC_NATIVE_STRESS_FRAMES")) {
-            let out_path = PathBuf::from(&out_p);
-            let auth = out_path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-            let _ = std::fs::create_dir_all(&auth);
+            let out_path = PathBuf::from(&out_p); let auth = out_path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(".")); let _ = std::fs::create_dir_all(&auth);
             let mut cfg = JournalDiskWriterConfig::new(out_path.clone(), auth); cfg.max_segment_bytes = 32 * 1024 * 1024;
             let (Ok(mut w), Ok(f)) = (JournalDiskWriter::open(cfg), File::open(&in_p)) else { return; };
             let (mut reader, mut line, mut wrote_pol, mut n) = (BufReader::with_capacity(256 * 1024, f), String::new(), false, 0i64);
@@ -2308,14 +2307,12 @@ mod tests {
             let m = w.close(ts + n + 10); assert!(m.wrote_close_marker && !m.has_any_gap);
             println!("ABC_EVIDENCE b12 {{\"frames\":{},\"segments\":{}}}", m.recorded_frames, discover_journal_segments(&out_path).unwrap_or_default().len());
         } else {
-            let td = TempDir::new("b12-local");
-            let out_path = td.path.join("state-stream-frames.jsonl");
+            let td = TempDir::new("b12-local"); let out_path = td.path.join("state-stream-frames.jsonl");
             let mut cfg = JournalDiskWriterConfig::new(out_path.clone(), td.path.clone()); cfg.run_id = Some("b12-local".into()); cfg.max_segment_bytes = 2_048;
             if let Ok(mut w) = JournalDiskWriter::open(cfg) {
                 let _ = w.enqueue_record(&abc_policy("b12-local"), ts);
                 for seq in 1..=6u64 { let (f, l) = abc_pair("b12-local", 1, seq, ts as u64 + seq); let _ = w.enqueue_record(&f, ts + seq as i64); let _ = w.enqueue_record(&l, ts + seq as i64); w.flush(ts + seq as i64); }
-                let m = w.close(ts + 50); let segs = discover_journal_segments(&out_path).unwrap_or_default();
-                assert!(m.recorded_frames == 6 && segs.len() >= 2);
+                let m = w.close(ts + 50); let segs = discover_journal_segments(&out_path).unwrap_or_default(); assert!(m.recorded_frames == 6 && segs.len() >= 2);
                 println!("ABC_EVIDENCE b12 {{\"frames\":{},\"segments\":{}}}", m.recorded_frames, segs.len());
             }
         }
@@ -2464,34 +2461,22 @@ mod tests {
         assert_eq!(rt.record_frame_disposition(RecordFrameDispositionRequest {
             stream_name: "bombora".into(), connection_epoch: 1, seq: 2, lifecycle_outcome: "submitted".into(),
             target_block: Some(501), parent_block: Some(500), parent_block_hash: Some(h_b), reason: None,
-            eval_outcome: Some("profitable".into()), eval_ms: Some(1.0), received_at_ms: Some(ts + 20),
+            eval_outcome: Some("profitable_opportunity".into()), eval_ms: Some(1.0), received_at_ms: Some(ts + 20),
             first_wave_ready_at_ms: Some(ts + 25), callback_emit_to_ts_enter_ms: Some(0.5),
             submission_id: Some("w2".into()), wave: Some(2), disposition: Some("accepted".into()),
-            recording_facts: None, dynamic_rfq_cycle_executions: Vec::new(),
+            winning_wave: None, recording_facts: None, dynamic_rfq_cycle_executions: Vec::new(),
         }), Ok(true));
         let jm = rt.close_journal();
         assert!(jm.is_some_and(|m| m.closed && m.wrote_close_marker && !m.has_any_gap && m.recorded_submitted_marks >= 2));
-        // Verify stdout log prefix helper & seg-0 policy identity serialization.
-        assert_eq!(format_live_stdout_line("stream=bombora seq=1"), "[searcher/state-stream] stream=bombora seq=1");
-        assert_eq!(format_live_stdout_line("[searcher/state-stream] stream=bombora"), "[searcher/state-stream] stream=bombora");
+        assert_eq!((format_live_stdout_line("stream=bombora seq=1"), format_live_stdout_line("[searcher/state-stream] stream=bombora")), ("[searcher/state-stream] stream=bombora seq=1".into(), "[searcher/state-stream] stream=bombora".into()));
         let td_id = TempDir::new("ws-policy-id");
-        let mut cfg_id = make_cfg(&td_id.path, vec![StateStreamEndpointConfig {
-            stream_name: "bombora".into(), ws_url: "wss://us-rpc.bombora.build/ws?key=SECRET".into(), ws_headers: BTreeMap::new(),
-            fee_recipient_spec: FeeRecipientSpec::DefaultCoinbase, venue_ttl_ms: 1_500, strict_wire_protocol: true,
-        }], 0, true);
+        let mut cfg_id = make_cfg(&td_id.path, vec![StateStreamEndpointConfig { stream_name: "bombora".into(), ws_url: "wss://us-rpc.bombora.build/ws?key=SECRET".into(), ws_headers: BTreeMap::new(), fee_recipient_spec: FeeRecipientSpec::DefaultCoinbase, venue_ttl_ms: 1_500, strict_wire_protocol: true }], 0, true);
         cfg_id.enable_network = false;
-        cfg_id.journal_identity = Some(crate::state_stream_contracts::JournalRunIdentity {
-            release_commit: "d2aa7cd9".into(), l0_pricing_kernel_id: "750501d3d08380a32f8ca017b334f6c63f4e8b0762f660dbbf4ead46fcdcf8bc".into(),
-            l1_family_fingerprint: "l1-108fam".into(), runtime_input_edge_sha256: format!("0x{}", "11".repeat(32)),
-            botvm_address: "0xc02fc3e648d963f146f60bceb3c5a5488eb333e9".into(), botvm_code_hash: format!("0x{}", "22".repeat(32)),
-        });
+        cfg_id.journal_identity = Some(crate::state_stream_contracts::JournalRunIdentity { release_commit: "d2aa7cd9".into(), l0_pricing_kernel_id: "750501d3d08380a32f8ca017b334f6c63f4e8b0762f660dbbf4ead46fcdcf8bc".into(), l1_family_fingerprint: "l1-108fam".into(), runtime_input_edge_sha256: format!("0x{}", "11".repeat(32)), botvm_address: "0xc02fc3e648d963f146f60bceb3c5a5488eb333e9".into(), botvm_code_hash: format!("0x{}", "22".repeat(32)) });
         let hot_id = Arc::new(HotPipelineEngine::new(cfg_id.clone(), Arc::new(RevmCoreInner::new_memory_only_inproc(2).unwrap()), None).unwrap());
         let rt_id = StateStreamRuntimeCore::new(cfg_id, Arc::new(VirtualClock::new(ts)), Arc::new(NoopEventSink), hot_id, None).unwrap();
-        rt_id.record_initial_policies();
-        let _ = rt_id.stop();
+        rt_id.record_initial_policies(); let _ = rt_id.stop();
         let line0 = std::fs::read_to_string(td_id.path.join("state-stream-frames.jsonl")).unwrap();
-        for f in ["releaseCommit", "l0PricingKernelId", "l1FamilyFingerprint", "runtimeInputEdgeSha256", "botvmAddress", "botvmCodeHash"] {
-            assert!(line0.contains(f), "missing seg-0 identity field {f}");
-        }
+        for f in ["releaseCommit", "l0PricingKernelId", "l1FamilyFingerprint", "runtimeInputEdgeSha256", "botvmAddress", "botvmCodeHash"] { assert!(line0.contains(f), "missing {f}"); }
     }
 }
