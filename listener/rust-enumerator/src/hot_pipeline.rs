@@ -732,6 +732,11 @@ impl SingleLegSelfHealer {
         if g.block_epoch == expected_epoch { g.missing_probe_edges_this_block.insert(edge_id.to_string()); }
     }
 
+    pub fn clear_missing_probe_edges(&self, edge_ids: &[String]) {
+        let mut g = lock_unpoisoned(&self.state);
+        for eid in edge_ids { g.missing_probe_edges_this_block.remove(eid); }
+    }
+
     pub fn claim_probe_slot(&self, edge_id: &str, expected_epoch: u64) -> bool {
         let mut g = lock_unpoisoned(&self.state);
         if g.block_epoch != expected_epoch
@@ -1455,7 +1460,9 @@ impl HotPipelineEngine {
         }
         let standby_ids: Vec<String> = parsed.iter().filter(|(_, reg)| reg.is_standby).map(|(eid, _)| eid.clone()).collect();
         if !standby_ids.is_empty() { let mut sb = write_unpoisoned(&ctx.standby_edge_ids); for eid in standby_ids { sb.insert(eid); } }
+        let reg_ids: Vec<String> = parsed.iter().map(|(eid, _)| eid.clone()).collect();
         { let mut pm = write_unpoisoned(&ctx.r2_probes); for (eid, reg) in parsed { pm.insert(eid, reg); } }
+        self.self_healer.clear_missing_probe_edges(&reg_ids);
         n
     }
 
@@ -1465,10 +1472,10 @@ impl HotPipelineEngine {
         let parsed: Vec<(String, RegisteredR2Probe)> = probes.iter()
             .filter_map(|s| parse_registered_probe(s).ok().map(|r| (s.edge_id.clone(), r))).collect();
         if parsed.is_empty() { return 0; }
-        let mut single_leg = write_unpoisoned(&ctx.single_leg_probes);
-        let n = parsed.len();
-        for (eid, reg) in parsed { single_leg.insert(eid, reg); }
-        n
+        let reg_ids: Vec<String> = parsed.iter().map(|(eid, _)| eid.clone()).collect();
+        { let mut single_leg = write_unpoisoned(&ctx.single_leg_probes); for (eid, reg) in parsed { single_leg.insert(eid, reg); } }
+        self.self_healer.clear_missing_probe_edges(&reg_ids);
+        reg_ids.len()
     }
 
     pub fn lookup_compiled_template(&self, query: &TemplateLookupQuery) -> TemplateLookupResult {

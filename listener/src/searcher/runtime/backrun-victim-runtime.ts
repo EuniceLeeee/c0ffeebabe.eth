@@ -2018,7 +2018,11 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       return readBackrunHeader(rpc, blockHash);
     }
   };
-  const onPricing = (snapshot: BlockScanStateSnapshot, publishedHeader?: BlockScanObservedHeader): void => {
+  const onPricing = (
+    snapshot: BlockScanStateSnapshot,
+    publishedHeader?: BlockScanObservedHeader,
+    syncApply = false,
+  ): void => {
     if (!snapshot.effectiveMids?.complete || stopped) return;
     latestPublishedSnapshot = snapshot;
     const seq = ++pricingSeq;
@@ -2047,34 +2051,71 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       snapEpoch = executionEpoch;
     }
     const inlineHeader = resolveInlineHeader(targetHash, publishedHeader);
-    // Always apply the pricing publication immediately; never drop or delay a block's graph update.
-    applyPricingSnapshot(snapshot, snapEpoch);
-    if (snapEpoch <= 0) {
+    if (snapEpoch > 0) {
+      if (inlineHeader) head = inlineHeader;
+      else head = undefined;
+    }
+    if (
+      snapshot.sourceBlock !== graph.currentSourceBlock ||
+      targetHash !== graph.currentSourceBlockHash?.toLowerCase()
+    ) {
+      graph.invalidateClosureForPendingCutBlock();
+    }
+    const runApply = (): Promise<void> | void => {
+      if (stopped || seq !== pricingSeq || (snapEpoch > 0 && snapEpoch !== executionEpoch)) return;
+      applyPricingSnapshot(snapshot, snapEpoch);
+      if (snapEpoch <= 0) return;
+      if (inlineHeader) {
+        resolveHead(inlineHeader, 0, snapEpoch);
+        return;
+      }
+      head = undefined;
+      const waitStartedAt = performance.now();
+      return fetchBackrunHeaderWithRetry(snapshot.sourceBlock, snapshot.sourceBlockHash, seq)
+        .then((h) => {
+          if (stopped || seq !== pricingSeq || snapEpoch !== executionEpoch) return;
+          resolveHead(h, performance.now() - waitStartedAt, snapEpoch);
+        })
+        .catch((error) => {
+          if (stopped || seq !== pricingSeq || snapEpoch !== executionEpoch) return;
+          log(`header read failed after retry block=${snapshot.sourceBlock}: ${error instanceof Error ? error.message : String(error)}`);
+        });
+    };
+    if (syncApply) {
+      const maybeP = runApply();
+      if (maybeP) {
+        const p = maybeP.finally(() => {
+          if (pricingApplyInFlight === p) pricingApplyInFlight = undefined;
+        });
+        pricingApplyInFlight = p;
+      }
       return;
     }
-    if (inlineHeader) {
-      resolveHead(inlineHeader, 0, snapEpoch);
-      return;
-    }
-    head = undefined;
-    const waitStartedAt = performance.now();
-    const p = fetchBackrunHeaderWithRetry(snapshot.sourceBlock, snapshot.sourceBlockHash, seq)
-      .then((h) => {
-        if (stopped || seq !== pricingSeq || snapEpoch !== executionEpoch) return;
-        resolveHead(h, performance.now() - waitStartedAt, snapEpoch);
-      })
-      .catch((error) => {
-        if (stopped || seq !== pricingSeq || snapEpoch !== executionEpoch) return;
-        log(`header read failed after retry block=${snapshot.sourceBlock}: ${error instanceof Error ? error.message : String(error)}`);
-      })
-      .finally(() => {
-        if (pricingApplyInFlight === p) pricingApplyInFlight = undefined;
+    // Defer heavy `graph.applyPricing` projection off `publication-observer` onto `setImmediate`
+    // so `observerMax` stays well below the 20ms C08 budget while `P0-01` epoch guards stay intact.
+    const p: Promise<void> = new Promise<void>((resolve) => {
+      setImmediate(() => {
+        try {
+          const maybeP = runApply();
+          if (maybeP) {
+            maybeP.finally(resolve);
+            return;
+          }
+        } catch (error) {
+          log(`deferred pricing apply error block=${snapshot.sourceBlock}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        resolve();
       });
+    }).finally(() => {
+      if (pricingApplyInFlight === p) pricingApplyInFlight = undefined;
+    });
     pricingApplyInFlight = p;
   };
 
-  const unsubscribe = runtime.onPricingPublished(onPricing);
-  if (initial?.effectiveMids?.complete) onPricing(initial);
+  const unsubscribe = runtime.onPricingPublished((snapshot, publishedHeader) =>
+    onPricing(snapshot, publishedHeader, false),
+  );
+  if (initial?.effectiveMids?.complete) onPricing(initial, undefined, true);
 
   const root = runtime.strictRuntimeRoot();
   const wethLower = ADDR.WETH.toLowerCase();
@@ -3025,6 +3066,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       });
     },
     async evaluateStateOverride(input) {
+      if (pricingApplyInFlight) await pricingApplyInFlight.catch(() => {});
       const evalHead = input.head ?? head;
       if (!evalHead) throw new Error("backrun overlay has no published head yet");
       if (authorityRefreshInFlight && !fundingSession) await authorityRefreshInFlight;

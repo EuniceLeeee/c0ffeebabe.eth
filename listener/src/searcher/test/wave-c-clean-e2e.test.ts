@@ -5071,6 +5071,74 @@ test("R1-7 | journal run identity resolves from release dir & expired/stale prof
       assert.equal(d.evalOutcome, "deadline_or_aborted");
       assert.equal(d.callbackEmitToTsEnterMs, 2);
     }
+
+    // Part C: Real Rust NativeStateStreamRuntime — premature synchronous onWaveDisposition({ lifecycleOutcome: "submitted" })
+    // MUST NOT steal pending_profit_lifecycles before submitSettledWave records evalOutcome + firstWaveReadyAtMs + winningWave!
+    const journalPath = join(dir, "r1-7-merged-profit.jsonl");
+    const rt = createNativeStateStreamRuntime(
+      makeBaseRuntimeConfig(dir, {
+        journalBasePath: journalPath,
+        requireTrustedMetadataForWave: false,
+      }),
+    );
+    let closed = false;
+    try {
+      const baseTs = 1_797_000_000;
+      const baseNowMs = baseTs * 1_000;
+      const hNum = 900;
+      const hHash = `0x${"cc".repeat(32)}`;
+      rt.notifyStreamConnectivity("bombora", true, "ws_open", baseNowMs);
+      rt.commitBlockState(makeCommitBlockReq(hNum, hHash, 1, { headTimestampSec: baseTs }));
+      // Premature onWaveDisposition without evalOutcome/recordingFacts (simulating sync dry_run_logged before submitSettledWave)
+      rt.recordFrameDisposition({
+        streamName: "bombora",
+        connectionEpoch: 1,
+        seq: 77,
+        targetBlock: hNum + 1,
+        lifecycleOutcome: "submitted",
+        disposition: "dry_run_logged",
+      });
+      // Canonical terminal disposition with evalOutcome + firstWaveReadyAtMs + callbackEmitToTsEnterMs + winningWave
+      rt.recordFrameDisposition({
+        streamName: "bombora",
+        connectionEpoch: 1,
+        seq: 77,
+        targetBlock: hNum + 1,
+        parentBlock: hNum,
+        parentBlockHash: hHash,
+        lifecycleOutcome: "submitted",
+        evalOutcome: "profitable_opportunity",
+        evalMs: 12.5,
+        receivedAtMs: baseNowMs + 100,
+        firstWaveReadyAtMs: baseNowMs + 115,
+        callbackEmitToTsEnterMs: 0.75,
+        winningWave: {
+          wave: 1,
+          replacementUuid: formatLogicalReplacementUuid("bombora", hNum + 1, 0),
+          edgeIds: ["e1", "e2"],
+          amountInWeth: "100000000000000000",
+          grossProfitWei: "50000000000000",
+          coinbaseBidWei: "40000000000000",
+          gasUsed: "200000",
+          expectedNetProfitWei: "1000000000000",
+        },
+      } as never);
+      rt.stopIngestion();
+      rt.closeJournal();
+      closed = true;
+    } finally {
+      if (!closed) rt.stop();
+    }
+    const rows = listStateStreamFrameSegmentFiles(journalPath)
+      .flatMap((p) => readFileSync(p, "utf8").trim().split(/\r?\n/).filter(Boolean))
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const profRow = rows.find(
+      (r) => r.type === "frame_lifecycle" && r.seq === 77 && r.evalOutcome === "profitable_opportunity",
+    );
+    assert.ok(profRow, "merged profitable_opportunity frame_lifecycle row must exist");
+    assert.equal(profRow.firstWaveReadyAtMs, 1_797_000_000_115);
+    assert.equal(profRow.callbackEmitToTsEnterMs, 0.75);
+    assert.ok(profRow.winningWave && typeof profRow.winningWave === "object", "winningWave must land on canonical row");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

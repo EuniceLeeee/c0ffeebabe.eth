@@ -3341,6 +3341,10 @@ export class BackrunOverlayGraph {
     return true;
   }
 
+  invalidateClosureForPendingCutBlock(): void {
+    this.closureBuiltRevision = -1;
+  }
+
   /**
    * Non-blocking O(hubs) readiness check: returns true iff a built frozen closure matching the
    * active `(session, closureBaseRevision, overlayHubTokens, allowProtocolRepeats, maxHops)` is

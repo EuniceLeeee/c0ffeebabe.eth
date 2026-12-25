@@ -1448,7 +1448,17 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
     pub fn record_frame_disposition(&self, req: RecordFrameDispositionRequest) -> Result<bool, String> {
         let (now_ms, stream_key) = (self.clock.now_unix_ms(), normalize_stream_label(&req.stream_name));
         let Some(ref j) = self.journal else { return Ok(true); };
-        let pending = lock_ok(&self.pending_profit_lifecycles).remove(&(stream_key.clone(), req.connection_epoch, req.seq));
+        let key = (stream_key.clone(), req.connection_epoch, req.seq);
+        let pending = {
+            let mut pend = lock_ok(&self.pending_profit_lifecycles);
+            if req.eval_outcome.is_some() {
+                pend.remove(&key)
+            } else if req.recording_facts.is_none() && req.dynamic_rfq_cycle_executions.is_empty() && pend.contains_key(&key) {
+                return Ok(true);
+            } else {
+                None
+            }
+        };
         let mut facts_opt = req.recording_facts.or_else(|| pending.as_ref().map(|p| p.recording_facts.clone()));
         if !req.dynamic_rfq_cycle_executions.is_empty() {
             let mut base = facts_opt.unwrap_or(RecordedEvaluationFacts {
@@ -2458,16 +2468,21 @@ mod tests {
         // P0-15: stop_ingestion keeps journal OPEN for late disposition before close_journal!
         let s1 = rt.stop_ingestion();
         assert!(s1.stopped && s1.journal_metrics.as_ref().is_some_and(|m| !m.closed));
-        assert_eq!(rt.record_frame_disposition(RecordFrameDispositionRequest {
-            stream_name: "bombora".into(), connection_epoch: 1, seq: 2, lifecycle_outcome: "submitted".into(),
-            target_block: Some(501), parent_block: Some(500), parent_block_hash: Some(h_b), reason: None,
-            eval_outcome: Some("profitable_opportunity".into()), eval_ms: Some(1.0), received_at_ms: Some(ts + 20),
-            first_wave_ready_at_ms: Some(ts + 25), callback_emit_to_ts_enter_ms: Some(0.5),
-            submission_id: Some("w2".into()), wave: Some(2), disposition: Some("accepted".into()),
-            winning_wave: None, recording_facts: None, dynamic_rfq_cycle_executions: Vec::new(),
-        }), Ok(true));
+        // Premature onWaveDisposition (eval_outcome: None) MUST NOT steal pending_profit_lifecycles before submitSettledWave!
+        lock_ok(&rt.pending_profit_lifecycles).insert(("bombora".into(), 1, 99), PendingProfitLifecycle {
+            received_at_ms: ts + 20, target_block: Some(501), parent_block: Some(500), parent_block_hash: Some(h_b.clone()),
+            eval_outcome: "profitable_opportunity".into(), eval_ms: 1.5, eval_started_at_ms: ts + 21, is_hot_frame: true, used_frozen_closure: true,
+            r2_witness_funnel: [1, 1, 0, 0, 0], recording_facts: RecordedEvaluationFacts { r2_quotes: Vec::new(), enum_table: None, enum_candidates: Vec::new(), cycle_executions: Vec::new(), compilation: None, self_heal: None },
+        });
+        assert_eq!(rt.record_frame_disposition(RecordFrameDispositionRequest { stream_name: "bombora".into(), connection_epoch: 1, seq: 99, lifecycle_outcome: "submitted".into(), target_block: Some(501), parent_block: None, parent_block_hash: None, reason: None, eval_outcome: None, eval_ms: None, received_at_ms: None, first_wave_ready_at_ms: None, callback_emit_to_ts_enter_ms: None, submission_id: Some("w1".into()), wave: Some(1), disposition: Some("dry_run_logged".into()), winning_wave: None, recording_facts: None, dynamic_rfq_cycle_executions: Vec::new() }), Ok(true));
+        assert!(lock_ok(&rt.pending_profit_lifecycles).contains_key(&("bombora".into(), 1, 99)));
+        assert_eq!(rt.record_frame_disposition(RecordFrameDispositionRequest { stream_name: "bombora".into(), connection_epoch: 1, seq: 99, lifecycle_outcome: "submitted".into(), target_block: Some(501), parent_block: Some(500), parent_block_hash: Some(h_b.clone()), reason: None, eval_outcome: Some("profitable_opportunity".into()), eval_ms: Some(1.5), received_at_ms: Some(ts + 20), first_wave_ready_at_ms: Some(ts + 25), callback_emit_to_ts_enter_ms: Some(0.5), submission_id: Some("w1".into()), wave: Some(1), disposition: Some("accepted".into()), winning_wave: Some(RecordedWinningWaveDisposition { wave: 1, replacement_uuid: "u".into(), edge_ids: vec!["e1".into(), "e2".into()], amount_in_weth: "1".into(), gross_profit_wei: "2".into(), coinbase_bid_wei: "1".into(), gas_used: "1".into(), expected_net_profit_wei: "1".into() }), recording_facts: None, dynamic_rfq_cycle_executions: Vec::new() }), Ok(true));
+        assert_eq!(rt.record_frame_disposition(RecordFrameDispositionRequest { stream_name: "bombora".into(), connection_epoch: 1, seq: 2, lifecycle_outcome: "submitted".into(), target_block: Some(501), parent_block: Some(500), parent_block_hash: Some(h_b), reason: None, eval_outcome: Some("profitable_opportunity".into()), eval_ms: Some(1.0), received_at_ms: Some(ts + 20), first_wave_ready_at_ms: Some(ts + 25), callback_emit_to_ts_enter_ms: Some(0.5), submission_id: Some("w2".into()), wave: Some(2), disposition: Some("accepted".into()), winning_wave: None, recording_facts: None, dynamic_rfq_cycle_executions: Vec::new() }), Ok(true));
         let jm = rt.close_journal();
         assert!(jm.is_some_and(|m| m.closed && m.wrote_close_marker && !m.has_any_gap && m.recorded_submitted_marks >= 2));
+        let jtxt = std::fs::read_to_string(td.path.join("state-stream-frames.jsonl")).unwrap();
+        let row99 = jtxt.lines().find(|l| l.contains("\"seq\":99") && l.contains("\"recordingFacts\"")).expect("merged seq=99 row");
+        for f in ["\"firstWaveReadyAtMs\"", "\"callbackEmitToTsEnterMs\"", "\"winningWave\"", "\"isHotFrame\":true", "\"evalStartedAtMs\"", "\"usedFrozenClosure\":true"] { assert!(row99.contains(f), "missing {f} in {row99}"); }
         assert_eq!((format_live_stdout_line("stream=bombora seq=1"), format_live_stdout_line("[searcher/state-stream] stream=bombora")), ("[searcher/state-stream] stream=bombora seq=1".into(), "[searcher/state-stream] stream=bombora".into()));
         let td_id = TempDir::new("ws-policy-id");
         let mut cfg_id = make_cfg(&td_id.path, vec![StateStreamEndpointConfig { stream_name: "bombora".into(), ws_url: "wss://us-rpc.bombora.build/ws?key=SECRET".into(), ws_headers: BTreeMap::new(), fee_recipient_spec: FeeRecipientSpec::DefaultCoinbase, venue_ttl_ms: 1_500, strict_wire_protocol: true }], 0, true);
