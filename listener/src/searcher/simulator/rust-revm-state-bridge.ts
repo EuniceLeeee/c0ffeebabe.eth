@@ -2770,6 +2770,7 @@ export interface CommitBlockStateRequestWithGraphMeta extends CommitBlockStateRe
   readonly maxPrefixDrawdownBps?: number;
   readonly hopTokensPerStep?: number;
   readonly cleanBlocksToEvict?: number;
+  readonly isIncremental?: boolean;
 }
 
 export interface NativeCompiledCycleTemplateWire {

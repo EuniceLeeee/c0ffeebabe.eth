@@ -921,7 +921,7 @@ pub struct BlockGraphMetadata {
     #[serde(default)] pub allow_repeated_pools: Option<bool>, #[serde(default)] pub allow_repeated_tokens: Option<bool>,
     #[serde(default)] pub allow_protocol_repeats: Option<bool>, #[serde(default)] pub prefix_pruning_enabled: Option<bool>,
     #[serde(default)] pub max_prefix_drawdown_bps: Option<f64>, #[serde(default)] pub hop_tokens_per_step: Option<f64>,
-    #[serde(default)] pub clean_blocks_to_evict: Option<u32>,
+    #[serde(default)] pub clean_blocks_to_evict: Option<u32>, #[serde(default)] pub is_incremental: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1244,16 +1244,36 @@ impl HotPipelineEngine {
             let prev_ctx = self.active_ctx.load_full();
             validate_commit_guard(&g, prev_ctx.as_deref(), req.execution_epoch, req.head_number, head_hash, req.is_authority_refresh)?;
             let mut ret_guard = write_unpoisoned(&self.retained_static);
-            let is_inc = graph.edge_topology.is_empty() && graph.edge_slot_map.is_empty()
-                && req.prop_amm_priced_edges_by_address.is_empty() && req.prop_amm_state_diff_edges_by_address.is_empty()
+            let is_inc = (graph.is_incremental || (graph.edge_topology.is_empty() && graph.edge_slot_map.is_empty()
+                && req.prop_amm_priced_edges_by_address.is_empty() && req.prop_amm_state_diff_edges_by_address.is_empty()))
                 && ret_guard.is_some();
             let (topology, edge_slot_map, slot_to_edge_id, base_quotes, dynamic_rfq_edge_ids, public_quote_edge_ids, priced_edges_by_addr, state_diff_edges_by_addr) = if let Some(ref mut ret) = ret_guard.as_mut().filter(|_| is_inc) {
+                let mut add_topo: Vec<EdgeTopologyRecord> = Vec::new();
+                let mut add_slots: Vec<(String, u32)> = Vec::new();
                 {
-                    let (mut t, mut esm, mut ste) = (write_unpoisoned(&ret.topology), write_unpoisoned(&ret.edge_slot_map), write_unpoisoned(&ret.slot_to_edge_id));
-                    for (eid, reg) in &r2_probes {
-                        if t.get_edge(eid).is_none() { t.insert(probe_to_topology_record(eid, reg)); }
-                        if let Some(s) = reg.slot_index { esm.entry(eid.clone()).or_insert(s); ste.entry(s).or_insert_with(|| eid.clone()); }
+                    let t_rd = read_unpoisoned(&ret.topology);
+                    for m in &graph.edge_topology {
+                        if let Some(rec) = topo_entry_to_record(m) { add_topo.push(rec); }
+                        if let Some(s) = m.slot_index { add_slots.push((m.edge_id.clone(), s)); }
+                        if let (Some(ai), Some(ao)) = (m.base_amount_in_raw.as_deref().and_then(parse_u256_strict), m.base_amount_out_raw.as_deref().and_then(parse_u256_strict)) {
+                            if !ai.is_zero() && !ao.is_zero() { ret.base_quotes.insert(m.edge_id.clone(), (ai, ao)); }
+                        }
                     }
+                    for (eid, reg) in &r2_probes {
+                        if t_rd.get_edge(eid).is_none() { add_topo.push(probe_to_topology_record(eid, reg)); }
+                    }
+                }
+                {
+                    let esm_rd = read_unpoisoned(&ret.edge_slot_map);
+                    for (e, &s) in &graph.edge_slot_map { if esm_rd.get(e) != Some(&s) { add_slots.push((e.clone(), s)); } }
+                    for (eid, reg) in &r2_probes {
+                        if let Some(s) = reg.slot_index { if !esm_rd.contains_key(eid) { add_slots.push((eid.clone(), s)); } }
+                    }
+                }
+                if !add_topo.is_empty() { let mut t = write_unpoisoned(&ret.topology); for rec in add_topo { t.insert(rec); } }
+                if !add_slots.is_empty() {
+                    { let mut esm = write_unpoisoned(&ret.edge_slot_map); for (e, s) in &add_slots { esm.insert(e.clone(), *s); } }
+                    { let mut ste = write_unpoisoned(&ret.slot_to_edge_id); for (e, s) in add_slots { ste.insert(s, e); } }
                 }
                 for rq in &req.refreshed_quotes {
                     if let (Some(ai), Some(ao)) = (parse_u256_strict(&rq.amount_in_raw), parse_u256_strict(&rq.amount_out_raw)) {
@@ -1420,21 +1440,21 @@ impl HotPipelineEngine {
             if let Ok(reg) = parse_registered_probe(spec) { parsed.push((spec.edge_id.clone(), reg)); }
         }
         if parsed.is_empty() { return 0; }
-        let mut probe_map = write_unpoisoned(&ctx.r2_probes);
-        let mut standby = write_unpoisoned(&ctx.standby_edge_ids);
-        let mut topo = write_unpoisoned(&ctx.topology);
-        let mut slot_map = write_unpoisoned(&ctx.edge_slot_map);
-        let mut rev_map = write_unpoisoned(&ctx.slot_to_edge_id);
         let n = parsed.len();
-        for (eid, reg) in parsed {
-            if reg.is_standby { standby.insert(eid.clone()); }
-            if topo.get_edge(&eid).is_none() { topo.insert(probe_to_topology_record(&eid, &reg)); }
-            if let Some(slot) = reg.slot_index {
-                slot_map.insert(eid.clone(), slot);
-                rev_map.insert(slot, eid.clone());
-            }
-            probe_map.insert(eid, reg);
+        // Acquire each RwLock individually (ZERO nested write locks -> zero ABBA deadlock).
+        let missing_topo: Vec<EdgeTopologyRecord> = {
+            let t_rd = read_unpoisoned(&ctx.topology);
+            parsed.iter().filter(|(eid, _)| t_rd.get_edge(eid).is_none()).map(|(eid, reg)| probe_to_topology_record(eid, reg)).collect()
+        };
+        if !missing_topo.is_empty() { let mut topo = write_unpoisoned(&ctx.topology); for rec in missing_topo { topo.insert(rec); } }
+        let slot_updates: Vec<(String, u32)> = parsed.iter().filter_map(|(eid, reg)| reg.slot_index.map(|s| (eid.clone(), s))).collect();
+        if !slot_updates.is_empty() {
+            { let mut sm = write_unpoisoned(&ctx.edge_slot_map); for (eid, s) in &slot_updates { sm.insert(eid.clone(), *s); } }
+            { let mut rm = write_unpoisoned(&ctx.slot_to_edge_id); for (eid, s) in slot_updates { rm.insert(s, eid); } }
         }
+        let standby_ids: Vec<String> = parsed.iter().filter(|(_, reg)| reg.is_standby).map(|(eid, _)| eid.clone()).collect();
+        if !standby_ids.is_empty() { let mut sb = write_unpoisoned(&ctx.standby_edge_ids); for eid in standby_ids { sb.insert(eid); } }
+        { let mut pm = write_unpoisoned(&ctx.r2_probes); for (eid, reg) in parsed { pm.insert(eid, reg); } }
         n
     }
 
@@ -1650,7 +1670,11 @@ impl HotPipelineEngine {
         let mut r3a = self.run_r3a_stage(&input, &ctx, effective_fee_recipient, &r2, &en, &exec_state_diff, effective_deadline_ms, &cancel, clock, &mut acc);
         if r3a.aborted || cancel.load(Ordering::Acquire) || !self.is_context_current(&ctx) {
             self.counters.frames_preempted.fetch_add(1, Ordering::Relaxed);
-            return self.finalize_frame(&input, Some(&ctx), acc, true, "preempted", "aborted_during_r3a", Some("cancelled_or_deadline_during_r3a".into()), StallCode::DropR3aPreempted, false);
+            if cancel.load(Ordering::Acquire) || !self.is_context_current(&ctx) {
+                acc.overlay_candidates_count = 0; acc.enum_candidates.clear();
+                return self.finalize_frame(&input, Some(&ctx), acc, true, "preempted", "preempted", Some("cancelled_during_r3a".into()), StallCode::DropR3aPreempted, false);
+            }
+            return self.finalize_frame(&input, Some(&ctx), acc, true, "deadline_exceeded", "deadline_or_aborted", Some("deadline_during_r3a".into()), StallCode::AbortEvalDeadline, false);
         }
 
         if !r3a.cold_compile_routes.is_empty() || !acc.missing_probe_edge_ids.is_empty() || !acc.missing_static_self_heal_edge_ids.is_empty() {
@@ -1679,9 +1703,9 @@ impl HotPipelineEngine {
             return self.finalize_frame(&input, Some(&ctx), acc, true, out, out, None, StallCode::Ok, false);
         }
 
-        let stall = if r3a.best_gross_weth.is_zero() { StallCode::DropR3aNoProfitableAmount } else { StallCode::DropNetProfitBelowThreshold };
+        let (out, stall) = if r3a.best_gross_weth.is_zero() { ("no_profitable_amount", StallCode::DropR3aNoProfitableAmount) } else { ("net_profit_below_threshold", StallCode::DropNetProfitBelowThreshold) };
         let conv = frame_is_convergence_cache_eligible(&acc.exec_facts, en.table_complete, false, false);
-        self.finalize_frame(&input, Some(&ctx), acc, true, "no_profitable_opportunity", "no_profitable_opportunity", Some(stall.as_str().to_ascii_lowercase()), stall, conv)
+        self.finalize_frame(&input, Some(&ctx), acc, true, out, out, Some(stall.as_str().to_ascii_lowercase()), stall, conv)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1863,13 +1887,17 @@ impl HotPipelineEngine {
         // P0-06: Complete effective_disabled = (re-verify + suppressed_ever_priced_diff +
         // withdrawn/conflicting + capped + deferred + missing_probe + failed) - fresh_positive_quotes,
         // plus unquoted standby PropAMM-only edges (without poisoning unrelated normal on-chain AMMs!).
-        let mut disabled_edges = compute_effective_disabled_edges(
-            &read_unpoisoned(&ctx.topology), &mut raw_disabled, &fresh_quotes,
-            direct_ids.iter().chain(dep_ids.iter()).chain(ownership.suppressed_ever_priced_diff_edge_ids.iter())
-                .chain(plan.capped_edge_ids.iter()).chain(plan.deferred_cold_edge_ids.iter())
-                .chain(withdrawn_or_conflicting_edges.iter()),
-            &read_unpoisoned(&ctx.standby_edge_ids),
-        );
+        let mut disabled_edges = {
+            let standby_guard = read_unpoisoned(&ctx.standby_edge_ids);
+            let topo_guard = read_unpoisoned(&ctx.topology);
+            compute_effective_disabled_edges(
+                &topo_guard, &mut raw_disabled, &fresh_quotes,
+                direct_ids.iter().chain(dep_ids.iter()).chain(ownership.suppressed_ever_priced_diff_edge_ids.iter())
+                    .chain(plan.capped_edge_ids.iter()).chain(plan.deferred_cold_edge_ids.iter())
+                    .chain(withdrawn_or_conflicting_edges.iter()),
+                &standby_guard,
+            )
+        };
         disabled_edges.extend(self.self_healer.current_block_disabled_edges_for_epoch(ctx.self_heal_epoch));
 
         // P0-09: Publish Bucket B overlay ONLY under critical lock checking witness epoch,
@@ -1939,55 +1967,64 @@ impl HotPipelineEngine {
             return EnumStageResult::aborted(active_set, "preempted", "cancelled_before_enum".into(), StallCode::AbortPreemptedByNewerFrame);
         }
 
-        let topo_guard = read_unpoisoned(&ctx.topology);
-        let slot_guard = read_unpoisoned(&ctx.edge_slot_map);
-        let rev_slot_guard = read_unpoisoned(&ctx.slot_to_edge_id);
-        let passive_quotes: Vec<EdgeQuote> = self.self_healer.current_block_refreshed_quotes_for_epoch(ctx.self_heal_epoch)
-            .into_iter().map(|(e, (i, o))| EdgeQuote::new(e, i, o)).collect();
-        let pfilter = filter_passive_edges_against_active(&topo_guard, &active_set, &passive_quotes, &r2.disabled_edges);
-        let effective_disabled = pfilter.disabled_after_passive;
-        let extra_marks = match build_incident_base_quotes(ctx, &topo_guard, &r2.fresh_positive_quotes, &pfilter.admitted) {
-            Some(ref inc_base) => derive_bidirectional_extra_marks(
-                &topo_guard, &ctx.token_marks, &r2.fresh_positive_quotes, inc_base, &effective_disabled, &ctx.public_quote_edge_ids,
-            ),
-            None => BTreeMap::new(),
-        };
-
-        let mut enum_table = Vec::new();
-        let mut admitted = Vec::new();
-        let mut active_quote_map = HashMap::with_capacity(r2.fresh_positive_quotes.len());
-        let mut touched_instances = HashSet::new();
-        for (role, mask, list) in [(RecordedEnumTableRole::Active, 1u8, r2.fresh_positive_quotes.as_slice()), (RecordedEnumTableRole::Passive, 2u8, pfilter.admitted.as_slice())] {
-            for q in list {
-                if mask == 1 { active_quote_map.insert(q.edge_id.clone(), (q.amount_in, q.amount_out)); }
-                if let Some(rec) = topo_guard.get_edge(&q.edge_id) { touched_instances.insert(rec.instance_key.clone()); }
-                let slot_opt = slot_guard.get(&q.edge_id).copied();
-                let st = evaluate_overlay_edge_valuation(&topo_guard, q, slot_opt.is_some(), &effective_disabled, ctx.base_quotes.get(&q.edge_id).copied(), &ctx.token_marks, &extra_marks);
-                let (status, improved) = map_valuation_status(&st);
-                enum_table.push(RecordedEnumTableEdgeFact { edge_id: q.edge_id.clone(), role, status, improved });
-                if let (Some(slot_idx), EdgeValuationStatus::Admitted { val_num, val_den, val_float, quote_float, .. }) = (slot_opt, st) {
-                    admitted.push((slot_idx, mask, u256_to_biguint(q.amount_out), u256_to_biguint(q.amount_in), val_num, val_den, val_float, quote_float));
+        let (effective_disabled, extra_marks, admitted, disabled_slots, active_quote_map, touched_instances, has_passive) = {
+            let topo_guard = read_unpoisoned(&ctx.topology);
+            let slot_guard = read_unpoisoned(&ctx.edge_slot_map);
+            let passive_quotes: Vec<EdgeQuote> = self.self_healer.current_block_refreshed_quotes_for_epoch(ctx.self_heal_epoch)
+                .into_iter().map(|(e, (i, o))| EdgeQuote::new(e, i, o)).collect();
+            let pfilter = filter_passive_edges_against_active(&topo_guard, &active_set, &passive_quotes, &r2.disabled_edges);
+            let effective_disabled = pfilter.disabled_after_passive;
+            let extra_marks = match build_incident_base_quotes(ctx, &topo_guard, &r2.fresh_positive_quotes, &pfilter.admitted) {
+                Some(ref inc_base) => derive_bidirectional_extra_marks(
+                    &topo_guard, &ctx.token_marks, &r2.fresh_positive_quotes, inc_base, &effective_disabled, &ctx.public_quote_edge_ids,
+                ),
+                None => BTreeMap::new(),
+            };
+            let (mut enum_table, mut admitted, mut active_quote_map, mut touched_instances) = (Vec::new(), Vec::new(), HashMap::with_capacity(r2.fresh_positive_quotes.len()), HashSet::new());
+            for (role, mask, list) in [(RecordedEnumTableRole::Active, 1u8, r2.fresh_positive_quotes.as_slice()), (RecordedEnumTableRole::Passive, 2u8, pfilter.admitted.as_slice())] {
+                for q in list {
+                    if mask == 1 { active_quote_map.insert(q.edge_id.clone(), (q.amount_in, q.amount_out)); }
+                    if let Some(rec) = topo_guard.get_edge(&q.edge_id) { touched_instances.insert(rec.instance_key.clone()); }
+                    let slot_opt = slot_guard.get(&q.edge_id).copied();
+                    let st = evaluate_overlay_edge_valuation(&topo_guard, q, slot_opt.is_some(), &effective_disabled, ctx.base_quotes.get(&q.edge_id).copied(), &ctx.token_marks, &extra_marks);
+                    let (status, improved) = map_valuation_status(&st);
+                    enum_table.push(RecordedEnumTableEdgeFact { edge_id: q.edge_id.clone(), role, status, improved });
+                    if let (Some(slot_idx), EdgeValuationStatus::Admitted { val_num, val_den, val_float, quote_float, .. }) = (slot_opt, st) {
+                        admitted.push((slot_idx, mask, u256_to_biguint(q.amount_out), u256_to_biguint(q.amount_in), val_num, val_den, val_float, quote_float));
+                    }
                 }
             }
-        }
-        for (status, list) in [(RecordedEnumTableStatus::DroppedConflictActive, &pfilter.dropped_conflict_active), (RecordedEnumTableStatus::DroppedDisabled, &pfilter.dropped_disabled)] {
-            for eid in list { enum_table.push(RecordedEnumTableEdgeFact { edge_id: eid.clone(), role: RecordedEnumTableRole::Passive, status, improved: None }); }
-        }
-        acc.enum_table = Some(enum_table);
-
-        let (raw_cycles, enum_cancelled, table_complete) =
-            run_frozen_closure_enumeration(ctx, &slot_guard, &rev_slot_guard, &admitted, &effective_disabled, !pfilter.admitted.is_empty(), input.is_replay, effective_deadline_ms, cancel);
+            for (status, list) in [(RecordedEnumTableStatus::DroppedConflictActive, &pfilter.dropped_conflict_active), (RecordedEnumTableStatus::DroppedDisabled, &pfilter.dropped_disabled)] {
+                for eid in list { enum_table.push(RecordedEnumTableEdgeFact { edge_id: eid.clone(), role: RecordedEnumTableRole::Passive, status, improved: None }); }
+            }
+            acc.enum_table = Some(enum_table);
+            let admitted_set: HashSet<u32> = admitted.iter().map(|s| s.0).collect();
+            let disabled_slots: Vec<u32> = effective_disabled.iter().filter_map(|e| slot_guard.get(e).copied()).filter(|s| !admitted_set.contains(s)).collect();
+            (effective_disabled, extra_marks, admitted, disabled_slots, active_quote_map, touched_instances, !pfilter.admitted.is_empty())
+        };
+        // ZERO `ctx.*` RwLocks held across Rayon `HOT_POOL` enumeration (`P0` deadlock guard).
+        let (raw_slot_cycles, enum_cancelled, table_complete) =
+            run_frozen_closure_enumeration(ctx, &disabled_slots, &admitted, has_passive, input.is_replay, effective_deadline_ms, cancel);
         acc.enum_ms = t0.elapsed().as_secs_f64() * 1000.0;
         if enum_cancelled || cancel.load(Ordering::Acquire) || !self.is_context_current(ctx) {
             self.counters.frames_preempted.fetch_add(1, Ordering::Relaxed);
             return EnumStageResult::aborted(active_set, "preempted", "cancelled_during_enum".into(), StallCode::AbortPreemptedByNewerFrame);
         }
+        let raw_cycles: Vec<EnumeratedCycleCandidate> = {
+            let rev_slot_guard = read_unpoisoned(&ctx.slot_to_edge_id);
+            raw_slot_cycles.into_iter().filter_map(|(slots, spread_num, spread_den, spread_bps)| {
+                let mut eids = Vec::with_capacity(slots.len());
+                for sl in slots { eids.push(rev_slot_guard.get(&sl)?.clone()); }
+                Some(EnumeratedCycleCandidate { hops: eids.len(), edge_ids: eids, spread_num, spread_den, spread_bps })
+            }).collect()
+        };
 
         let ranked = bucket_and_rank_enumerated_cycles(raw_cycles, DEFAULT_ENUM_MAX_CANDIDATES);
         acc.overlay_candidates_count = ranked.len() as u32;
         acc.funnel.enumerated = acc.overlay_candidates_count;
 
         let inc_edges = lock_unpoisoned(&self.incumbents).get(&(normalize_key_lower(&snap.stream_name), ctx.target_block)).cloned();
+        let topo_guard = read_unpoisoned(&ctx.topology);
         let candidate_edges = ranked.iter().flat_map(|c| &c.edge_ids).chain(inc_edges.iter().flatten());
         let rejected_pools = self.rejected_instances(ctx, &topo_guard, candidate_edges, state_diff_digest);
         let seat_marks_owned;
@@ -2293,8 +2330,8 @@ impl HotPipelineEngine {
         let sh_epoch = ctx.self_heal_epoch;
         let mut claimed = Vec::new();
         {
-            let single_leg_guard = read_unpoisoned(&ctx.single_leg_probes);
             let probes_guard = read_unpoisoned(&ctx.r2_probes);
+            let single_leg_guard = read_unpoisoned(&ctx.single_leg_probes);
             for eid in candidate_edges {
                 let Some(spec) = single_leg_guard.get(&eid).or_else(|| probes_guard.get(&eid)) else {
                     self.self_healer.record_missing_probe_edge(&eid, sh_epoch);
@@ -2568,21 +2605,16 @@ fn build_incident_base_quotes(ctx: &ActiveBlockContext, topo: &EdgeTopologyIndex
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn run_frozen_closure_enumeration(
     ctx: &ActiveBlockContext,
-    edge_slot_map: &HashMap<String, u32>,
-    slot_to_edge_id: &HashMap<u32, String>,
+    disabled_slots: &[u32],
     admitted: &[(u32, u8, BigUint, BigUint, BigUint, BigUint, f64, f64)],
-    effective_disabled: &BTreeSet<String>,
     has_passive: bool,
     is_replay: bool,
     effective_deadline_ms: u64,
     cancel: &AtomicBool,
-) -> (Vec<EnumeratedCycleCandidate>, bool, bool) {
+) -> (Vec<(Vec<u32>, BigUint, BigUint, f64)>, bool, bool) {
     let mut raw_cycles = Vec::new();
     let Some(session_arc) = ctx.joint_session.as_ref() else { return (raw_cycles, false, true); };
     if admitted.is_empty() { return (raw_cycles, false, true); }
-    let admitted_set: HashSet<u32> = admitted.iter().map(|s| s.0).collect();
-    let disabled_slots: Vec<u32> = effective_disabled.iter()
-        .filter_map(|e| edge_slot_map.get(e).copied()).filter(|s| !admitted_set.contains(s)).collect();
     let total = admitted.len() + disabled_slots.len();
     let (mut indices, mut has_val, mut v_f, mut q_f, mut rmask) = (
         Vec::with_capacity(total), Vec::with_capacity(total), Vec::with_capacity(total), Vec::with_capacity(total), Vec::with_capacity(total),
@@ -2594,7 +2626,7 @@ fn run_frozen_closure_enumeration(
         indices.push(*sidx); has_val.push(1); v_f.push(*vf); q_f.push(*qf); rmask.push(*mask);
         for big in [num, den, vnum, vden] { words.extend_from_slice(&big.to_u32_digits()); offsets.push(words.len() as u32); }
     }
-    for sidx in disabled_slots {
+    for &sidx in disabled_slots {
         indices.push(sidx); has_val.push(0); v_f.push(0.0); q_f.push(0.0); rmask.push(0);
         let cur = words.len() as u32;
         offsets.extend_from_slice(&[cur, cur, cur, cur]);
@@ -2617,15 +2649,10 @@ fn run_frozen_closure_enumeration(
     match guard.enumerate_with_frozen_closure_slices(slices, |slots, p_num, p_den| {
         if cancel.load(Ordering::Acquire) { return Err("cancelled".into()); }
         if p_num <= p_den || p_den.bits() == 0 { return Ok(()); }
-        let mut eids = Vec::with_capacity(slots.len());
-        for &sl in slots {
-            let Some(eid) = slot_to_edge_id.get(&(sl as u32)) else { return Ok(()); };
-            eids.push(eid.clone());
-        }
         let spread_num = (p_num - p_den) * BigUint::from(10_000u32);
         let spread_bps = biguint_ratio_f64(&spread_num, p_den);
         if spread_bps.is_finite() && spread_bps > 0.0 {
-            raw_cycles.push(EnumeratedCycleCandidate { hops: eids.len(), edge_ids: eids, spread_num, spread_den: p_den.clone(), spread_bps });
+            raw_cycles.push((slots.iter().map(|&s| s as u32).collect(), spread_num, p_den.clone(), spread_bps));
         }
         Ok(())
     }) {
@@ -2820,6 +2847,19 @@ fn build_token_marks(weth: Address, ratios: &BTreeMap<String, (String, String)>)
     marks
 }
 
+fn topo_entry_to_record(m: &BlockEdgeTopologyEntry) -> Option<EdgeTopologyRecord> {
+    let (ti, to) = (parse_address_strict(&m.token_in)?, parse_address_strict(&m.token_out)?);
+    let mut res = m.resources.clone();
+    if !res.contains(&m.instance_key) { res.push(m.instance_key.clone()); }
+    let mut cres = m.conflict_resources.clone();
+    if !cres.contains(&m.instance_key) { cres.push(m.instance_key.clone()); }
+    Some(EdgeTopologyRecord {
+        edge_id: m.edge_id.clone(), instance_key: m.instance_key.clone(), token_in: ti, token_out: to,
+        resources: res, conflict_resources: cres, depth_score: m.depth_score,
+        leaves_standing_position: m.leaves_standing_position, conversion: m.conversion,
+    })
+}
+
 #[allow(clippy::type_complexity)]
 fn build_topology_and_quotes(
     refreshed_quotes: &[RefreshedBaseQuoteEntry],
@@ -2833,17 +2873,7 @@ fn build_topology_and_quotes(
     let mut dyn_rfq: HashSet<String> = graph.dynamic_rfq_edge_ids.iter().cloned().collect();
     for (e, &s) in &graph.edge_slot_map { edge_slot_map.insert(e.clone(), s); slot_to_edge.insert(s, e.clone()); }
     for m in &graph.edge_topology {
-        if let (Some(ti), Some(to)) = (parse_address_strict(&m.token_in), parse_address_strict(&m.token_out)) {
-            let mut res = m.resources.clone();
-            if !res.contains(&m.instance_key) { res.push(m.instance_key.clone()); }
-            let mut cres = m.conflict_resources.clone();
-            if !cres.contains(&m.instance_key) { cres.push(m.instance_key.clone()); }
-            topology.insert(EdgeTopologyRecord {
-                edge_id: m.edge_id.clone(), instance_key: m.instance_key.clone(), token_in: ti, token_out: to,
-                resources: res, conflict_resources: cres, depth_score: m.depth_score,
-                leaves_standing_position: m.leaves_standing_position, conversion: m.conversion,
-            });
-        }
+        if let Some(rec) = topo_entry_to_record(m) { topology.insert(rec); }
         if m.is_dynamic_rfq { dyn_rfq.insert(m.edge_id.clone()); }
         if let Some(s) = m.slot_index { edge_slot_map.insert(m.edge_id.clone(), s); slot_to_edge.insert(s, m.edge_id.clone()); }
         if let (Some(ai), Some(ao)) = (m.base_amount_in_raw.as_deref().and_then(parse_u256_strict), m.base_amount_out_raw.as_deref().and_then(parse_u256_strict)) {
@@ -3272,7 +3302,7 @@ mod tests {
             min_net_profit_wei: "1000000000000000".into(), authorized_run_dir: "/tmp".into(),
             max_probe_edges: 400, fine_top_k: 28, watchdog_timeout_ms: 0, emit_live_candidate_logs: true,
             reconnect_base_ms: 500, reconnect_max_ms: 5_000, handshake_timeout_ms: 5_000, ttl_sweep_interval_ms: 500,
-            protected_addresses: vec![EXEC_HEX.into(), OWNER_HEX.into()], journal_base_path: None, flight_recorder_dir: None,
+            protected_addresses: vec![EXEC_HEX.into(), OWNER_HEX.into()], journal_base_path: None, flight_recorder_dir: None, journal_identity: None,
         }
     }
 
@@ -3602,65 +3632,44 @@ mod tests {
 
         let cache = CycleTemplateCache::new(32);
         let mut entry = mk_template_entry(&["e1", "e2"], "botvm-v4", 7, false);
-        entry.profit_token = USDC_HEX.into();
-        entry.tail_conversion_edge_id = Some("tail-usdc-weth".into());
+        entry.profit_token = USDC_HEX.into(); entry.tail_conversion_edge_id = Some("tail-usdc-weth".into());
         entry.leg_versions = vec!["v1".into(), "v2".into(), "vt1".into()];
         assert!(cache.register_entry(&entry).unwrap());
-
         let mut legs = BTreeMap::from([("e1".into(), "v1".into()), ("e2".into(), "v2".into()), ("tail-usdc-weth".into(), "vt1".into())]);
         let route_e = vec!["e1".into(), "e2".into()];
         let do_lookup = |fs: Option<&str>, bi: Option<&str>, cap: Option<U256>, req: Option<U256>, dis: &BTreeSet<String>| {
             cache.lookup_for_route(&TemplateLookupFilter {
-                edge_ids: &route_e, execution_adapter: "botvm-v4", funding_source: fs, funding_id: None,
-                action_adapter_id: None, block_identity: bi, compiler_authority_epoch: 7,
-                active_leg_versions: &legs, disabled_edge_ids: dis, expected_max_amount_in: cap, requested_amount_in: req,
+                edge_ids: &route_e, execution_adapter: "botvm-v4", funding_source: fs, funding_id: None, action_adapter_id: None, block_identity: bi,
+                compiler_authority_epoch: 7, active_leg_versions: &legs, disabled_edge_ids: dis, expected_max_amount_in: cap, requested_amount_in: req,
             })
         };
         let empty_dis = BTreeSet::new();
         assert!(do_lookup(Some("flash"), Some("block-100"), Some(U256::from(100_000_000_000_000_000_000u128)), Some(U256::from(5u64)), &empty_dis).is_ok());
-        // Full 6D mismatches MUST miss (`B04`): fundingSource, blockIdentity, maxAmountIn!
         assert_eq!(do_lookup(Some("aave"), Some("block-100"), None, None, &empty_dis).unwrap_err(), "funding_source_mismatch");
         assert_eq!(do_lookup(Some("flash"), Some("block-999"), None, None, &empty_dis).unwrap_err(), "block_identity_mismatch");
         assert_eq!(do_lookup(Some("flash"), Some("block-100"), Some(U256::from(7u64)), None, &empty_dis).unwrap_err(), "max_amount_in_mismatch");
-        // Even with a second variant on the same route, exact-6D over-cap reports `amount_exceeds_template_cap`!
-        let mut alt = entry.clone();
-        alt.funding_source = "aave".into();
-        alt.max_amount_in = "7".into();
-        alt.max_flash_amount = "7".into();
+        let mut alt = entry.clone(); alt.funding_source = "aave".into(); alt.max_amount_in = "7".into(); alt.max_flash_amount = "7".into();
         assert!(cache.register_entry(&alt).unwrap());
         assert_eq!(do_lookup(Some("flash"), Some("block-100"), Some(U256::from(100_000_000_000_000_000_000u128)), Some(U256::from(100_000_000_000_000_000_001u128)), &empty_dis).unwrap_err(), "amount_exceeds_template_cap");
-        // Disabled tail conversion edge fails closed (`P0-D6`).
         let dis_tail = BTreeSet::from(["tail-usdc-weth".to_string()]);
         assert_eq!(do_lookup(Some("flash"), Some("block-100"), None, None, &dis_tail).unwrap_err(), "tail_conversion_edge_disabled");
-
-        // Block commit refreshes profit_to_weth ratio while keeping valid entry.
-        let mut marks = BTreeMap::new();
-        marks.insert(parse_address_strict(USDC_HEX).unwrap(), TokenMarkRate { num: BigUint::from(5u32), den: BigUint::from(10_000u32) });
+        let marks = BTreeMap::from([(parse_address_strict(USDC_HEX).unwrap(), TokenMarkRate { num: BigUint::from(5u32), den: BigUint::from(10_000u32) })]);
         assert_eq!(cache.on_commit_block("botvm-v4", 7, &legs, &marks, parse_address_strict(WETH_HEX).unwrap()), 0);
         let hit = do_lookup(Some("flash"), Some("block-100"), None, None, &empty_dis).unwrap();
-        assert_eq!(hit.profit_to_weth_num, Some(BigUint::from(5u32)));
-        assert_eq!(hit.profit_to_weth_den, Some(BigUint::from(10_000u32)));
-
-        // Engine-level lookup enforces all 6 dimensions + merge_account_overrides_into_diff & commit_stream_overlay.
+        assert_eq!((hit.profit_to_weth_num, hit.profit_to_weth_den), (Some(BigUint::from(5u32)), Some(BigUint::from(10_000u32))));
         let eng = mk_engine(false, None);
         assert_eq!(eng.register_compiled_templates(vec![entry]), 1);
         let q_ok = TemplateLookupQuery {
-            edge_ids: route_e.clone(), execution_adapter: Some("botvm-v4".into()), funding_source: Some("flash".into()),
-            funding_id: None, action_adapter_id: None, block_identity: Some("block-100".into()),
-            compiler_authority_epoch: Some(7), active_leg_versions: legs.clone(), disabled_edge_ids: Vec::new(),
+            edge_ids: route_e.clone(), execution_adapter: Some("botvm-v4".into()), funding_source: Some("flash".into()), funding_id: None, action_adapter_id: None,
+            block_identity: Some("block-100".into()), compiler_authority_epoch: Some(7), active_leg_versions: legs.clone(), disabled_edge_ids: Vec::new(),
             max_amount_in: Some("100000000000000000000".into()), requested_amount_in: Some("5".into()),
         };
         assert!(eng.lookup_compiled_template(&q_ok).hit);
-        let mut q_bad_fs = q_ok.clone(); q_bad_fs.funding_source = Some("morpho".into());
-        assert!(!eng.lookup_compiled_template(&q_bad_fs).hit);
-        let mut q_bad_blk = q_ok.clone(); q_bad_blk.block_identity = Some("block-101".into());
-        assert!(!eng.lookup_compiled_template(&q_bad_blk).hit);
-        let mut q_bad_cap = q_ok; q_bad_cap.max_amount_in = Some("7".into());
-        assert!(!eng.lookup_compiled_template(&q_bad_cap).hit);
+        let mut q_bad_fs = q_ok.clone(); q_bad_fs.funding_source = Some("morpho".into()); assert!(!eng.lookup_compiled_template(&q_bad_fs).hit);
+        let mut q_bad_blk = q_ok.clone(); q_bad_blk.block_identity = Some("block-101".into()); assert!(!eng.lookup_compiled_template(&q_bad_blk).hit);
+        let mut q_bad_cap = q_ok; q_bad_cap.max_amount_in = Some("7".into()); assert!(!eng.lookup_compiled_template(&q_bad_cap).hit);
         let merged_ov = merge_account_overrides_into_diff(&BTreeMap::new(), &BTreeMap::from([(POOL_A_HEX.into(), HotAccountOverridePatch { balance: Some("0x0".into()), nonce: Some(2), code: None, state_clear: true, state_diff: BTreeMap::new() })]));
         assert!(merged_ov.accounts.get(&parse_address_strict(POOL_A_HEX).unwrap()).is_some_and(|a| a.state_clear && a.nonce == Some(2)));
-
-        // Changing leg version OR compiler_authority_epoch invalidates cached entries (`P0-01`/`P0-03`).
         legs.insert("e2".into(), "v3".into());
         assert_eq!(cache.on_commit_block("botvm-v4", 7, &legs, &marks, parse_address_strict(WETH_HEX).unwrap()), 2);
         assert!(cache.is_empty());
@@ -3670,30 +3679,16 @@ mod tests {
     fn p0_c10_exec_fact_and_p0_d1_terminal_lifecycle_every_path() {
         let eng = mk_engine(false, None);
         eng.commit_block_state(mk_commit_req(100, HASH_100, 1), None).unwrap();
-        let now = 1_700_000_005_000u64;
-        let clock = VirtualClock::new(now);
-
-        let o_cancel = eng.process_frame(mk_frame_input(mk_snapshot("titan-eu", 1, 101, now, true), now), Arc::new(AtomicBool::new(true)), &clock);
-        assert_eq!(o_cancel.lifecycle_outcome, "preempted");
-
-        let o_stale = eng.process_frame(mk_frame_input(mk_snapshot("titan-eu", 2, 100, now, true), now), Arc::new(AtomicBool::new(false)), &clock);
-        assert_eq!(o_stale.lifecycle_outcome, "dropped_stale_target_block");
-
-        let mut s_zero = mk_snapshot("titan-eu", 3, 101, now, true);
-        s_zero.active_venue_count = 0;
-        let o_zero = eng.process_frame(mk_frame_input(s_zero, now), Arc::new(AtomicBool::new(false)), &clock);
-        assert_eq!(o_zero.lifecycle_outcome, "no_active_venues");
-
-        let mut s_exp = mk_snapshot("titan-eu", 4, 101, now - 10_000, true);
-        s_exp.earliest_expires_at_ms = (now - 1_000) as f64;
-        let o_exp = eng.process_frame(mk_frame_input(s_exp, now - 10_000), Arc::new(AtomicBool::new(false)), &clock);
-        assert_eq!(o_exp.lifecycle_outcome, "expired_pre_eval");
-
-        // Unexecuted R3a trial (`not_run` / `timed_out`) NEVER fabricates PositiveGross; P0-14: timed_out wins over not_run!
+        let (now, clock) = (1_700_000_005_000u64, VirtualClock::new(1_700_000_005_000));
+        assert_eq!(eng.process_frame(mk_frame_input(mk_snapshot("titan-eu", 1, 101, now, true), now), Arc::new(AtomicBool::new(true)), &clock).lifecycle_outcome, "preempted");
+        assert_eq!(eng.process_frame(mk_frame_input(mk_snapshot("titan-eu", 2, 100, now, true), now), Arc::new(AtomicBool::new(false)), &clock).lifecycle_outcome, "dropped_stale_target_block");
+        let mut s_zero = mk_snapshot("titan-eu", 3, 101, now, true); s_zero.active_venue_count = 0;
+        assert_eq!(eng.process_frame(mk_frame_input(s_zero, now), Arc::new(AtomicBool::new(false)), &clock).lifecycle_outcome, "no_active_venues");
+        let mut s_exp = mk_snapshot("titan-eu", 4, 101, now - 10_000, true); s_exp.earliest_expires_at_ms = (now - 1_000) as f64;
+        assert_eq!(eng.process_frame(mk_frame_input(s_exp, now - 10_000), Arc::new(AtomicBool::new(false)), &clock).lifecycle_outcome, "expired_pre_eval");
         let tr_nr = WireMdbxR3aTrialOutcome { amount: WireR3aAmount::U256(U256::from(100u64)), ok: false, timed_out: false, not_run: true, evm_error: None, exec: None };
         let tr_to = WireMdbxR3aTrialOutcome { amount: WireR3aAmount::U256(U256::from(100u64)), ok: false, timed_out: true, not_run: true, evm_error: None, exec: None };
-        assert_eq!(classify_r3a_trial_fact(&tr_nr, U256::from(100u64)), ExecFact::NotRun);
-        assert_eq!(classify_r3a_trial_fact(&tr_to, U256::from(100u64)), ExecFact::TimedOut);
+        assert_eq!((classify_r3a_trial_fact(&tr_nr, U256::from(100u64)), classify_r3a_trial_fact(&tr_to, U256::from(100u64))), (ExecFact::NotRun, ExecFact::TimedOut));
     }
 
     #[test]
@@ -3944,13 +3939,50 @@ mod tests {
         let mut r2 = mk_commit_req(101, HASH_101, 2);
         r2.execution_epoch = 2;
         r2.refreshed_quotes = vec![RefreshedBaseQuoteEntry { edge_id: "e-chg".into(), pool_address: POOL_B_HEX.into(), amount_in_raw: "10000".into(), amount_out_raw: "10500".into(), state_resource_keys: vec![POOL_B_HEX.into()] }];
-        let res2 = eng.commit_block_state_with_graph(r2, BlockGraphMetadata::default(), None).unwrap();
+        let mut g2 = BlockGraphMetadata { is_incremental: true, ..BlockGraphMetadata::default() };
+        g2.edge_slot_map.insert("e-new".into(), 2);
+        g2.edge_topology.push(BlockEdgeTopologyEntry { edge_id: "e-new".into(), instance_key: "v2:c".into(), token_in: WETH_HEX.into(), token_out: USDC_HEX.into(), resources: vec![POOL_A_HEX.into()], conflict_resources: vec![POOL_A_HEX.into()], depth_score: Some(1.0), leaves_standing_position: false, conversion: true, is_dynamic_rfq: false, slot_index: Some(2), base_amount_in_raw: Some("10000".into()), base_amount_out_raw: Some("15000".into()) });
+        let res2 = eng.commit_block_state_with_graph(r2, g2, None).unwrap();
         let ctx2 = eng.active_ctx.load_full().unwrap();
         assert_eq!(read_unpoisoned(&ctx2.edge_slot_map).get("e-stay").copied(), Some(0));
+        assert_eq!(read_unpoisoned(&ctx2.edge_slot_map).get("e-new").copied(), Some(2));
         assert_eq!(ctx2.base_quotes.get("e-stay").copied(), Some((U256::from(10_000u64), U256::from(20_000u64))));
         assert_eq!(ctx2.base_quotes.get("e-chg").copied(), Some((U256::from(10_000u64), U256::from(10_500u64))));
+        assert_eq!(ctx2.base_quotes.get("e-new").copied(), Some((U256::from(10_000u64), U256::from(15_000u64))));
         assert_eq!(ctx2.priced_edges_by_addr.get(&POOL_A_HEX.to_ascii_lowercase()).map(Vec::len), Some(2));
         assert_eq!(res2.prior_block_self_heal_summary.silent_drift_edges_flagged, 1);
         assert!(eng.active_combined_edge_map().is_some_and(|m| m.contains_key(&POOL_A_HEX.to_ascii_lowercase())));
+    }
+
+    #[test]
+    fn concurrent_r2_enum_and_probe_registration_never_deadlocks() {
+        let eng = Arc::new(mk_engine(false, None));
+        let mut r1 = mk_commit_req(100, HASH_100, 1); r1.execution_epoch = 1;
+        r1.prop_amm_priced_edges_by_address.insert(POOL_A_HEX.into(), vec!["e-conc-0".into()]);
+        r1.prop_amm_r2_probes.push(mk_probe_spec("e-conc-0", POOL_A_HEX, true));
+        eng.commit_block_state_with_graph(r1, BlockGraphMetadata::default(), None).unwrap();
+        let mut threads = Vec::new();
+        for t in 0..3usize {
+            let e = Arc::clone(&eng);
+            threads.push(std::thread::spawn(move || {
+                let clock = VirtualClock::new(1_700_000_005_000);
+                for i in 0..60u64 {
+                    let snap = mk_snapshot("bombora", i + (t as u64) * 100, 101, 1_700_000_005_000, true);
+                    let _ = e.process_frame(mk_frame_input(snap, 1_700_000_005_000), Arc::new(AtomicBool::new(false)), &clock);
+                }
+            }));
+        }
+        let e_reg = Arc::clone(&eng);
+        threads.push(std::thread::spawn(move || {
+            for i in 1..60u32 {
+                let mut sp = mk_probe_spec(&format!("e-conc-{i}"), POOL_B_HEX, true);
+                sp.is_standby = i % 2 == 0; sp.slot_index = Some(i);
+                let _ = e_reg.register_prop_amm_r2_probes(vec![sp.clone()]);
+                let _ = e_reg.register_base_single_leg_probes(vec![sp]);
+            }
+        }));
+        let t0 = Instant::now();
+        for h in threads { h.join().unwrap(); }
+        assert!(t0.elapsed() < Duration::from_secs(10), "deadlock or stall detected");
     }
 }

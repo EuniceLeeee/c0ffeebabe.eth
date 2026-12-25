@@ -1143,7 +1143,7 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         if (blockNum > 0 && blockNum !== lastLoggedEndpointPrewarmBlock) {
           lastLoggedEndpointPrewarmBlock = blockNum;
           const elapsedMs =
-            graph.lastEndpointPrewarmMs > 0
+            Number.isFinite(graph.lastEndpointPrewarmMs) && graph.lastEndpointPrewarmMs >= 0
               ? graph.lastEndpointPrewarmMs
               : performance.now() - prewarmStartedAt;
           log(`endpoint prewarm block=${blockNum} tokens=${warmed} ms=${elapsedMs.toFixed(2)}`);
@@ -1264,9 +1264,30 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
   };
   let cachedPassiveIndex: CachedPassiveIndex | undefined;
   let passiveIndexPrewarmPromise: Promise<void> | undefined;
+  let graphRebuildEpoch = 0;
   let lastCommittedRuntimeHandle: NativeStateStreamRuntimeHandle | null = null;
   let lastCommittedTopologyKey = "";
   const lastCommittedQuoteSigByEdge = new Map<string, string>();
+  const lastCommittedSlotByEdge = new Map<string, number>();
+  const pendingDeltaEdgeIds = new Set<string>();
+  let pendingNativeCommitPromise: Promise<void> | undefined;
+
+  let coldCompileScopeKey = "";
+  const inFlightProbeEdges = new Set<string>();
+  const doneProbeEdges = new Set<string>();
+  const inFlightStaticSelfHealEdges = new Set<string>();
+  const doneStaticSelfHealEdges = new Set<string>();
+  const inFlightColdRouteKeys = new Set<string>();
+  const doneColdRouteKeys = new Set<string>();
+  const resetColdCompileDedup = (nextScope = ""): void => {
+    coldCompileScopeKey = nextScope;
+    inFlightProbeEdges.clear();
+    doneProbeEdges.clear();
+    inFlightStaticSelfHealEdges.clear();
+    doneStaticSelfHealEdges.clear();
+    inFlightColdRouteKeys.clear();
+    doneColdRouteKeys.clear();
+  };
 
   const collectPassiveSetup = (): {
     readonly wethLowerLocal: string;
@@ -1552,12 +1573,11 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       maxProbes: Math.max(4_096, targetProbeEdgeIds.size),
     });
 
-    const slotEdgeIds = Object.keys(edgeSlotMap);
-    const topologyKey = `${slotEdgeIds.length}:${publicQuotesVersion}:${cachedPassive.allEdgeIds.size}`;
+    const topologyKey = `${graphRebuildEpoch}:${publicQuotesVersion}`;
     const isIncrementalCommit =
       lastCommittedRuntimeHandle === activeNative &&
       lastCommittedTopologyKey === topologyKey &&
-      slotEdgeIds.length > 0;
+      lastCommittedSlotByEdge.size > 0;
 
     // Gather non-WETH token -> WETH exact ratios + refreshed quotes (+ full topology on first/rebuilt commit).
     const tokenToWethRatios: Record<string, readonly [string, string]> = {};
@@ -1566,69 +1586,35 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     const dynamicRfqEdgeIds: string[] = [];
     const publicQuoteEdgeIds: string[] = [];
     const nextQuoteSigUpdates: Array<readonly [string, string]> = [];
+    const nextSlotUpdates: Array<readonly [string, number]> = [];
+    const deltaEdgeSlotMap: Record<string, number> = {};
 
-    if (isIncrementalCommit) {
-      for (const tok of cachedPassive.uniqueTokens) {
-        const ratio = compiler.resolveTokenToWethRatio(tok);
-        if (ratio && ratio.num > 0n && ratio.den > 0n) {
-          tokenToWethRatios[tok] = [ratio.num.toString(), ratio.den.toString()];
-        }
-      }
-      for (const eid of slotEdgeIds) {
-        const q = graph.getQuote(eid);
-        if (!q || q.amountIn <= 0n || q.amountOut <= 0n || q.historical) continue;
-        const sig = `${q.amountIn}:${q.amountOut}`;
-        if (lastCommittedQuoteSigByEdge.get(eid) === sig) continue;
-        const edge = graph.getEdge(eid);
-        if (!edge || !edge.conversion) continue;
-        nextQuoteSigUpdates.push([eid, sig]);
-        refreshedQuotes.push({
-          edgeId: eid,
-          poolAddress: edge.tokenEdge.target.toLowerCase(),
-          amountInRaw: q.amountIn.toString(),
-          amountOutRaw: q.amountOut.toString(),
-          stateResourceKeys: [
-            (edge.tokenEdge.stateResourceKey ?? edge.tokenEdge.target).toLowerCase(),
-            ...edge.resources,
-          ],
-        });
-      }
-    } else {
-      const seenTokens = new Set<string>([wethLowerLocal]);
-      for (const eid of slotEdgeIds) {
-        const slotIndex = edgeSlotMap[eid]!;
-        const edge = graph.getEdge(eid);
-        if (!edge || !edge.conversion) continue;
-        const conflictRes =
-          edge.conflictResources.length > 0 ? edge.conflictResources : [edge.instanceKey, ...edge.resources];
-        const poolAddr = edge.tokenEdge.target.toLowerCase();
-        const isPublicQuote = graph.getPublicQuote(eid) !== undefined;
-        const adapterLower =
-          typeof edge.tokenEdge.adapterId === "string" ? edge.tokenEdge.adapterId.toLowerCase() : "";
-        const actionLower =
-          typeof edge.tokenEdge.protocolAction === "string" ? edge.tokenEdge.protocolAction.toLowerCase() : "";
-        const kindLower =
-          typeof edge.tokenEdge.edgeKind === "string" ? edge.tokenEdge.edgeKind.toLowerCase() : "";
-        const isDynamicRfq =
-          isPublicQuote ||
-          kindLower === "rfq" ||
-          kindLower.includes("rfq") ||
-          actionLower === "rfq" ||
-          adapterLower.includes("rfq") ||
-          adapterLower.includes("signed");
-        if (isPublicQuote) publicQuoteEdgeIds.push(eid);
-        if (isDynamicRfq) dynamicRfqEdgeIds.push(eid);
-        for (const tok of [edge.tokenIn, edge.tokenOut]) {
-          if (!seenTokens.has(tok)) {
-            seenTokens.add(tok);
-            const ratio = compiler.resolveTokenToWethRatio(tok);
-            if (ratio && ratio.num > 0n && ratio.den > 0n) {
-              tokenToWethRatios[tok] = [ratio.num.toString(), ratio.den.toString()];
-            }
-          }
-        }
-        const q = graph.getQuote(eid);
-        edgeTopology.push({
+    const buildEdgeTopologyEntry = (
+      eid: string,
+      slotIndex: number,
+      edge: NonNullable<ReturnType<BackrunOverlayGraph["getEdge"]>>,
+      q: ReturnType<BackrunOverlayGraph["getQuote"]>,
+    ): { readonly entry: BlockEdgeTopologyEntryWire; readonly isPublicQuote: boolean; readonly isDynamicRfq: boolean } => {
+      const conflictRes =
+        edge.conflictResources.length > 0 ? edge.conflictResources : [edge.instanceKey, ...edge.resources];
+      const isPublicQuote = graph.getPublicQuote(eid) !== undefined;
+      const adapterLower =
+        typeof edge.tokenEdge.adapterId === "string" ? edge.tokenEdge.adapterId.toLowerCase() : "";
+      const actionLower =
+        typeof edge.tokenEdge.protocolAction === "string" ? edge.tokenEdge.protocolAction.toLowerCase() : "";
+      const kindLower =
+        typeof edge.tokenEdge.edgeKind === "string" ? edge.tokenEdge.edgeKind.toLowerCase() : "";
+      const isDynamicRfq =
+        isPublicQuote ||
+        kindLower === "rfq" ||
+        kindLower.includes("rfq") ||
+        actionLower === "rfq" ||
+        adapterLower.includes("rfq") ||
+        adapterLower.includes("signed");
+      return {
+        isPublicQuote,
+        isDynamicRfq,
+        entry: {
           edgeId: eid,
           instanceKey: edge.instanceKey.toLowerCase(),
           tokenIn: edge.tokenIn,
@@ -1645,7 +1631,75 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
           ...(q && q.amountIn > 0n && q.amountOut > 0n
             ? { baseAmountInRaw: q.amountIn.toString(), baseAmountOutRaw: q.amountOut.toString() }
             : {}),
+        },
+      };
+    };
+
+    if (isIncrementalCommit) {
+      for (const tok of cachedPassive.uniqueTokens) {
+        const ratio = compiler.resolveTokenToWethRatio(tok);
+        if (ratio && ratio.num > 0n && ratio.den > 0n) {
+          tokenToWethRatios[tok] = [ratio.num.toString(), ratio.den.toString()];
+        }
+      }
+      const deltaIter: Iterable<string> =
+        pendingDeltaEdgeIds.size > 0
+          ? pendingDeltaEdgeIds
+          : commitOpts?.isAuthorityRefresh
+            ? []
+            : Object.keys(edgeSlotMap);
+      for (const eid of deltaIter) {
+        const slotIndex = edgeSlotMap[eid];
+        if (slotIndex === undefined) continue;
+        const edge = graph.getEdge(eid);
+        if (!edge || !edge.conversion) continue;
+        const q = graph.getQuote(eid);
+        if (lastCommittedSlotByEdge.get(eid) !== slotIndex) {
+          deltaEdgeSlotMap[eid] = slotIndex;
+          nextSlotUpdates.push([eid, slotIndex]);
+          const built = buildEdgeTopologyEntry(eid, slotIndex, edge, q);
+          edgeTopology.push(built.entry);
+          if (built.isPublicQuote) publicQuoteEdgeIds.push(eid);
+          if (built.isDynamicRfq) dynamicRfqEdgeIds.push(eid);
+        }
+        if (!q || q.amountIn <= 0n || q.amountOut <= 0n || q.historical) continue;
+        const sig = `${q.amountIn}:${q.amountOut}`;
+        if (lastCommittedQuoteSigByEdge.get(eid) === sig) continue;
+        nextQuoteSigUpdates.push([eid, sig]);
+        refreshedQuotes.push({
+          edgeId: eid,
+          poolAddress: edge.tokenEdge.target.toLowerCase(),
+          amountInRaw: q.amountIn.toString(),
+          amountOutRaw: q.amountOut.toString(),
+          stateResourceKeys: [
+            (edge.tokenEdge.stateResourceKey ?? edge.tokenEdge.target).toLowerCase(),
+            ...edge.resources,
+          ],
         });
+      }
+    } else {
+      const slotEdgeIds = Object.keys(edgeSlotMap);
+      const seenTokens = new Set<string>([wethLowerLocal]);
+      for (const eid of slotEdgeIds) {
+        const slotIndex = edgeSlotMap[eid]!;
+        const edge = graph.getEdge(eid);
+        if (!edge || !edge.conversion) continue;
+        const poolAddr = edge.tokenEdge.target.toLowerCase();
+        for (const tok of [edge.tokenIn, edge.tokenOut]) {
+          if (!seenTokens.has(tok)) {
+            seenTokens.add(tok);
+            const ratio = compiler.resolveTokenToWethRatio(tok);
+            if (ratio && ratio.num > 0n && ratio.den > 0n) {
+              tokenToWethRatios[tok] = [ratio.num.toString(), ratio.den.toString()];
+            }
+          }
+        }
+        const q = graph.getQuote(eid);
+        const built = buildEdgeTopologyEntry(eid, slotIndex, edge, q);
+        if (built.isPublicQuote) publicQuoteEdgeIds.push(eid);
+        if (built.isDynamicRfq) dynamicRfqEdgeIds.push(eid);
+        edgeTopology.push(built.entry);
+        nextSlotUpdates.push([eid, slotIndex]);
         if (q && q.amountIn > 0n && q.amountOut > 0n) {
           nextQuoteSigUpdates.push([eid, `${q.amountIn}:${q.amountOut}`]);
           if (!q.historical) {
@@ -1703,8 +1757,9 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       ...(probeBuild.audit.failedReasons.length > 0
         ? { preCommitFailedProbes: probeBuild.audit.failedReasons }
         : {}),
-      edgeSlotMap: isIncrementalCommit ? {} : edgeSlotMap,
+      edgeSlotMap: isIncrementalCommit ? deltaEdgeSlotMap : edgeSlotMap,
       edgeTopology,
+      ...(isIncrementalCommit ? { isIncremental: true } : {}),
       ...(fundingTokenIds.length > 0 ? { fundingTokens: fundingTokenIds } : {}),
       ...(dynamicRfqEdgeIds.length > 0 ? { dynamicRfqEdgeIds } : {}),
       ...(publicQuoteEdgeIds.length > 0 ? { publicQuoteEdgeIds } : {}),
@@ -1728,12 +1783,17 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       const commitRes = activeNative.commitBlockState(req, graph.getNativeSession());
       if (!isIncrementalCommit) {
         lastCommittedQuoteSigByEdge.clear();
+        lastCommittedSlotByEdge.clear();
         lastCommittedRuntimeHandle = activeNative;
         lastCommittedTopologyKey = topologyKey;
+      }
+      for (const [eid, slot] of nextSlotUpdates) {
+        lastCommittedSlotByEdge.set(eid, slot);
       }
       for (const [eid, sig] of nextQuoteSigUpdates) {
         lastCommittedQuoteSigByEdge.set(eid, sig);
       }
+      pendingDeltaEdgeIds.clear();
       attachedStateStreamOpts?.onCommitBlockState?.(commitRes);
       return commitRes;
     } catch (err) {
@@ -1776,11 +1836,37 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       }
     }
     // `P0-01` Step 4: ONE atomic `commitBlockState` publishing complete block `H` context to Rust!
+    // For incremental steady-state blocks after initial attach, run on the immediate next tick
+    // (`setImmediate`) so synchronous `publication-observer` stays under the C08 `< 20ms` budget
+    // while `invalidateExecutionContext(H)` has already invalidated `H-1` synchronously (`P0-01`).
     if (attachedStateStreamRuntime && graph.ready && !stopped) {
-      commitBlockStateToNative(resolvedHead, {
-        executionEpoch: snapEpoch,
-        isAuthorityRefresh: false,
-      });
+      if (lastCommittedRuntimeHandle === attachedStateStreamRuntime && lastCommittedSlotByEdge.size > 0) {
+        const deferredHead = resolvedHead;
+        const deferredEpoch = snapEpoch;
+        const commitPromise = new Promise<void>((resolve) => {
+          setImmediate(() => {
+            try {
+              if (!stopped && attachedStateStreamRuntime && graph.ready && deferredEpoch === executionEpoch) {
+                commitBlockStateToNative(deferredHead, {
+                  executionEpoch: deferredEpoch,
+                  isAuthorityRefresh: false,
+                });
+              }
+            } finally {
+              if (pendingNativeCommitPromise === commitPromise) {
+                pendingNativeCommitPromise = undefined;
+              }
+              resolve();
+            }
+          });
+        });
+        pendingNativeCommitPromise = commitPromise;
+      } else {
+        commitBlockStateToNative(resolvedHead, {
+          executionEpoch: snapEpoch,
+          isAuthorityRefresh: false,
+        });
+      }
     }
     lastObservedHeader = resolvedHead;
     lastHeaderWaitMs = Math.max(0, Math.round(waitMs * 100) / 100);
@@ -1853,6 +1939,8 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     const result = graph.applyPricing(snapshot, { deferGenerationCommit: true });
     const projectionMs = performance.now() - started;
     if (result.mode === "initial" || result.mode === "rebuild") {
+      graphRebuildEpoch++;
+      pendingDeltaEdgeIds.clear();
       cachedPassiveIndex = undefined;
       tokenEdgeById = new Map(graph.tokenEdgeIndex());
       if (observedStateStreamHubTokens.size > 0) {
@@ -1867,6 +1955,10 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
         graph.ensureStandbySlots(allKnownPropAmmEdgeIds, { registerClosureHubs: false });
       }
       compiler.clearCaches();
+    } else if (result.mode === "delta") {
+      for (const eid of graph.lastDeltaEdgeIds) {
+        pendingDeltaEdgeIds.add(eid);
+      }
     }
     const source: CanonicalSource = {
       number: snapshot.sourceBlock,
@@ -2205,93 +2297,138 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       await authorityRefreshInFlight.catch(() => {});
     }
 
+    const scopeKey = `${event.headHash.toLowerCase()}:${compiler.getCompilerAuthorityEpoch()}`;
+    if (coldCompileScopeKey !== scopeKey) {
+      resetColdCompileDedup(scopeKey);
+    }
+
     let registeredCount = 0;
 
     // Off-hot-path registration of missing PropAMM R2 probes (e.g. newly observed standby/normal
     // pools) so the NEXT frame probes them natively inside Rust (`ARCH-03`, `P0-01`).
-    if (missingProbeIds.length > 0) {
-      for (const eid of missingProbeIds) {
-        if (dynamicObservedProbeEdgeIds.size < MAX_DYNAMIC_OBSERVED_PROBE_EDGES) {
-          dynamicObservedProbeEdgeIds.add(eid);
+    // Single-flight dedup prevents overlapping `prewarmActiveLegs` storms on block startup.
+    const pendingProbeIds = missingProbeIds.filter(
+      (eid) => !inFlightProbeEdges.has(eid) && !doneProbeEdges.has(eid),
+    );
+    if (pendingProbeIds.length > 0) {
+      for (const eid of pendingProbeIds) inFlightProbeEdges.add(eid);
+      try {
+        for (const eid of pendingProbeIds) {
+          if (dynamicObservedProbeEdgeIds.size < MAX_DYNAMIC_OBSERVED_PROBE_EDGES) {
+            dynamicObservedProbeEdgeIds.add(eid);
+          }
         }
-      }
-      graph.ensureStandbySlots(missingProbeIds, { registerClosureHubs: false });
-      await compiler
-        .prewarmActiveLegs(missingProbeIds, {
-          maxEdges: Math.max(512, missingProbeIds.length * 4),
-        })
-        .catch(() => 0);
-      const probeBuild = buildPropAmmR2ProbeSpecsWithAudit({
-        compiler,
-        graph,
-        edgeSlotMap: graph.getEdgeSlotMap(),
-        targetEdgeIds: missingProbeIds,
-        standbyEdgeIds: standbyOnlyEdgeIdSet,
-        ownerAddress,
-        diagnosticKeyHex: probeDiagnosticKey,
-        gasLimit: Number(STARTUP_BATCH_ITEM_GAS_CAP + 500_000n),
-        maxProbes: Math.max(4_096, missingProbeIds.length),
-      });
-      if (probeBuild.probes.length > 0) {
-        registeredCount += activeNative.registerPropAmmR2Probes(probeBuild.probes);
+        graph.ensureStandbySlots(pendingProbeIds, { registerClosureHubs: false });
+        await compiler
+          .prewarmActiveLegs(pendingProbeIds, {
+            maxEdges: Math.max(512, pendingProbeIds.length * 4),
+          })
+          .catch(() => 0);
+        const probeBuild = buildPropAmmR2ProbeSpecsWithAudit({
+          compiler,
+          graph,
+          edgeSlotMap: graph.getEdgeSlotMap(),
+          targetEdgeIds: pendingProbeIds,
+          standbyEdgeIds: standbyOnlyEdgeIdSet,
+          ownerAddress,
+          diagnosticKeyHex: probeDiagnosticKey,
+          gasLimit: Number(STARTUP_BATCH_ITEM_GAS_CAP + 500_000n),
+          maxProbes: Math.max(4_096, pendingProbeIds.length),
+        });
+        if (probeBuild.probes.length > 0) {
+          registeredCount += activeNative.registerPropAmmR2Probes(probeBuild.probes);
+        }
+        if (coldCompileScopeKey === scopeKey) {
+          for (const eid of pendingProbeIds) doneProbeEdges.add(eid);
+        }
+      } finally {
+        for (const eid of pendingProbeIds) inFlightProbeEdges.delete(eid);
       }
     }
 
     // Off-hot-path registration of missing static base single-leg self-heal probes (`P0-03C`)
     // so Rust can self-heal drifted static pools without burning its 1/block probe slot.
-    if (missingStaticSelfHealIds.length > 0) {
-      await compiler
-        .prewarmActiveLegs(missingStaticSelfHealIds, {
-          maxEdges: Math.max(512, missingStaticSelfHealIds.length * 4),
-        })
-        .catch(() => 0);
-      const staticProbeBuild = buildPropAmmR2ProbeSpecsWithAudit({
-        compiler,
-        graph,
-        edgeSlotMap: graph.getEdgeSlotMap(),
-        targetEdgeIds: missingStaticSelfHealIds,
-        standbyEdgeIds: standbyOnlyEdgeIdSet,
-        ownerAddress,
-        diagnosticKeyHex: probeDiagnosticKey,
-        gasLimit: Number(STARTUP_BATCH_ITEM_GAS_CAP + 500_000n),
-        maxProbes: Math.max(4_096, missingStaticSelfHealIds.length),
-      });
-      if (staticProbeBuild.probes.length > 0) {
-        registeredCount += activeNative.registerBaseSingleLegProbes(staticProbeBuild.probes);
+    const pendingStaticSelfHealIds = missingStaticSelfHealIds.filter(
+      (eid) => !inFlightStaticSelfHealEdges.has(eid) && !doneStaticSelfHealEdges.has(eid),
+    );
+    if (pendingStaticSelfHealIds.length > 0) {
+      for (const eid of pendingStaticSelfHealIds) inFlightStaticSelfHealEdges.add(eid);
+      try {
+        await compiler
+          .prewarmActiveLegs(pendingStaticSelfHealIds, {
+            maxEdges: Math.max(512, pendingStaticSelfHealIds.length * 4),
+          })
+          .catch(() => 0);
+        const staticProbeBuild = buildPropAmmR2ProbeSpecsWithAudit({
+          compiler,
+          graph,
+          edgeSlotMap: graph.getEdgeSlotMap(),
+          targetEdgeIds: pendingStaticSelfHealIds,
+          standbyEdgeIds: standbyOnlyEdgeIdSet,
+          ownerAddress,
+          diagnosticKeyHex: probeDiagnosticKey,
+          gasLimit: Number(STARTUP_BATCH_ITEM_GAS_CAP + 500_000n),
+          maxProbes: Math.max(4_096, pendingStaticSelfHealIds.length),
+        });
+        if (staticProbeBuild.probes.length > 0) {
+          registeredCount += activeNative.registerBaseSingleLegProbes(staticProbeBuild.probes);
+        }
+        if (coldCompileScopeKey === scopeKey) {
+          for (const eid of pendingStaticSelfHealIds) doneStaticSelfHealEdges.add(eid);
+        }
+      } finally {
+        for (const eid of pendingStaticSelfHealIds) inFlightStaticSelfHealEdges.delete(eid);
       }
     }
 
-    const staticRoutes = event.routes.filter((r) => !r.isDynamicRfq && r.edgeIds.length >= 2);
-    if (staticRoutes.length === 0) return registeredCount;
-
-    // Off-hot-path leg prewarm so compiled templates hit `CycleTemplateCache` on the NEXT frame (~10ms later).
-    const allEdges = new Set<string>();
-    for (const r of staticRoutes) {
-      for (const eid of r.edgeIds) allEdges.add(eid);
-    }
-    await compiler.prewarmActiveLegs(allEdges, { maxEdges: 128 }).catch(() => 0);
-
-    const authorityEpoch = compiler.getCompilerAuthorityEpoch();
-    const compiledEntries: NativeCompiledCycleTemplateEntry[] = [];
-    for (const route of staticRoutes) {
-      const compiled = compiler.compileCycleTemplateOnly({
-        edgeIds: route.edgeIds,
-        sourceBlock: Math.max(0, event.targetBlock - 1),
-        sourceBlockHash: event.headHash,
-      });
-      if (!compiled || compiled.dynamicSignedOrUnsupported || compiled.templateBytes.length === 0) {
+    const staticRoutesAll = event.routes.filter((r) => !r.isDynamicRfq && r.edgeIds.length >= 2);
+    const pendingRouteEntries: Array<{ readonly route: (typeof staticRoutesAll)[number]; readonly key: string }> = [];
+    const seenBatchKeys = new Set<string>();
+    for (const route of staticRoutesAll) {
+      const rkey = canonicalCycleRouteKey(route.edgeIds);
+      if (seenBatchKeys.has(rkey) || inFlightColdRouteKeys.has(rkey) || doneColdRouteKeys.has(rkey)) {
         continue;
       }
-      const entry = toNativeCompiledCycleTemplateEntry(compiled, {
-        compilerAuthorityEpoch: authorityEpoch,
-        routeKey: canonicalCycleRouteKey(compiled.rotatedEdgeIds),
-      });
-      if (entry.cacheable) {
-        compiledEntries.push(entry);
-      }
+      seenBatchKeys.add(rkey);
+      pendingRouteEntries.push({ route, key: rkey });
     }
-    if (compiledEntries.length > 0) {
-      registeredCount += activeNative.registerCompiledTemplates(compiledEntries);
+    if (pendingRouteEntries.length === 0) return registeredCount;
+
+    for (const { key } of pendingRouteEntries) inFlightColdRouteKeys.add(key);
+    try {
+      // Off-hot-path leg prewarm so compiled templates hit `CycleTemplateCache` on the NEXT frame (~10ms later).
+      const allEdges = new Set<string>();
+      for (const { route } of pendingRouteEntries) {
+        for (const eid of route.edgeIds) allEdges.add(eid);
+      }
+      await compiler.prewarmActiveLegs(allEdges, { maxEdges: 128 }).catch(() => 0);
+
+      const authorityEpoch = compiler.getCompilerAuthorityEpoch();
+      const compiledEntries: NativeCompiledCycleTemplateEntry[] = [];
+      for (const { route, key } of pendingRouteEntries) {
+        const compiled = compiler.compileCycleTemplateOnly({
+          edgeIds: route.edgeIds,
+          sourceBlock: Math.max(0, event.targetBlock - 1),
+          sourceBlockHash: event.headHash,
+        });
+        if (!compiled || compiled.dynamicSignedOrUnsupported || compiled.templateBytes.length === 0) {
+          if (coldCompileScopeKey === scopeKey) doneColdRouteKeys.add(key);
+          continue;
+        }
+        const entry = toNativeCompiledCycleTemplateEntry(compiled, {
+          compilerAuthorityEpoch: authorityEpoch,
+          routeKey: canonicalCycleRouteKey(compiled.rotatedEdgeIds),
+        });
+        if (entry.cacheable) {
+          compiledEntries.push(entry);
+        }
+        if (coldCompileScopeKey === scopeKey) doneColdRouteKeys.add(key);
+      }
+      if (compiledEntries.length > 0) {
+        registeredCount += activeNative.registerCompiledTemplates(compiledEntries);
+      }
+    } finally {
+      for (const { key } of pendingRouteEntries) inFlightColdRouteKeys.delete(key);
     }
     return registeredCount;
   };
@@ -2779,7 +2916,8 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
     },
     async settled() {
       for (;;) {
-        const pending = pricingApplyInFlight ?? authorityRefreshInFlight ?? prewarmInFlight;
+        const pending =
+          pricingApplyInFlight ?? authorityRefreshInFlight ?? prewarmInFlight ?? pendingNativeCommitPromise;
         if (!pending) return;
         await pending.catch(() => {});
       }
@@ -2792,6 +2930,9 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
       lastCommittedRuntimeHandle = null;
       lastCommittedTopologyKey = "";
       lastCommittedQuoteSigByEdge.clear();
+      lastCommittedSlotByEdge.clear();
+      pendingDeltaEdgeIds.clear();
+      resetColdCompileDedup("");
       // `P0-01` Step 2: wire read-only Rust `getForceRefreshEdgeIds()` directly into
       // `live-blockscan-runtime.ts` pre-pricing scan (cap 2,048, ZERO TS mutable mirror!).
       runtime.setDynamicForceRefreshEdgeIdsProvider?.(() => handle.getForceRefreshEdgeIds().edgeIds);
@@ -2810,6 +2951,9 @@ export async function createBackrunVictimRuntime(options: BackrunVictimRuntimeOp
           lastCommittedRuntimeHandle = null;
           lastCommittedTopologyKey = "";
           lastCommittedQuoteSigByEdge.clear();
+          lastCommittedSlotByEdge.clear();
+          pendingDeltaEdgeIds.clear();
+          resetColdCompileDedup("");
           runtime.setDynamicForceRefreshEdgeIdsProvider?.(undefined);
         }
       };

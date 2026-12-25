@@ -184,6 +184,15 @@ export interface StateStreamEndpointConfig {
   readonly strictWireProtocol: boolean;
 }
 
+export interface JournalRunIdentityWire {
+  readonly releaseCommit: string;
+  readonly l0PricingKernelId: string;
+  readonly l1FamilyFingerprint: string;
+  readonly runtimeInputEdgeSha256: string;
+  readonly botvmAddress: string;
+  readonly botvmCodeHash: string;
+}
+
 export interface StateStreamRuntimeConfigV15 {
   readonly runId: string;
   readonly chainId: number;
@@ -207,6 +216,7 @@ export interface StateStreamRuntimeConfigV15 {
   readonly protectedAddresses: readonly string[];
   readonly journalBasePath?: string;
   readonly flightRecorderDir?: string;
+  readonly journalIdentity?: JournalRunIdentityWire;
 }
 
 // ============================================================================

@@ -6033,6 +6033,9 @@ export async function assembleLiveBlockScanRuntime(input: AssembleLiveBlockScanR
         if (h === latestClaimSourceHash) return;
         latestClaimSourceHash = h;
         const p = (async () => {
+          // Yield past synchronous publication-observer window so claim evaluation never inflates obsMs.
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          if (blockScanRuntimeAbort.signal.aborted) return;
           // Reuse already-fetched full block logs from the block-activity pass (0 duplicate eth_getLogs RPCs).
           let logs = recentBlockLogsByHash.get(h);
           if (!logs) {

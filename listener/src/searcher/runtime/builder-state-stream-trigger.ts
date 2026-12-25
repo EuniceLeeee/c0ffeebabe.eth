@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ethers } from "ethers";
 import type { BuilderEvidenceSink } from "../../shared/builder-observations.js";
@@ -50,6 +51,7 @@ import {
   formatLogicalReplacementUuid,
   type ColdCompileEvent,
   type FeeRecipientSpecWire,
+  type JournalRunIdentityWire,
   type ObservedAddressRecord,
   type ProfitOrRfqHandoffEvent,
   type QuoteDependencyCheckRequest,
@@ -1036,8 +1038,8 @@ function unionCandidateDependencies(
 
 function formatProfitHandoffLogLine(
   ev: ProfitOrRfqHandoffEvent,
-  winningWave: BackrunEvaluatedWave,
-  firstWaveReadyAtMs: number,
+  winningWave: BackrunEvaluatedWave | undefined,
+  firstWaveReadyAtMs: number | undefined,
   evalOutcome: BackrunEvaluationReport["outcome"] = "profitable_opportunity",
 ): string {
   const rawFacts = ev.recordingFacts as Record<string, unknown> | undefined;
@@ -1053,12 +1055,12 @@ function formatProfitHandoffLogLine(
     else if (q?.source === "capped") r2Capped++;
   }
   const fakeReport: StateStreamSnapshotEvaluationReport = {
-    victimTxHash: winningWave.victimTxHash,
+    victimTxHash: winningWave?.victimTxHash ?? `${ev.streamName}:${ev.snapshotSeq}`,
     targetBlock: ev.targetBlock,
     outcome: evalOutcome,
     probedEdgesCount: ev.probedEdgesCount,
     overlayCandidatesCount: ev.overlayCandidatesCount,
-    winningWave,
+    ...(winningWave ? { winningWave } : {}),
     r2WitnessFunnel: {
       cacheHits: r2Cached,
       witnessHits: 0,
@@ -1077,10 +1079,10 @@ function formatProfitHandoffLogLine(
     diagnostics: {
       cyclesTested: ev.overlayCandidatesCount,
       trialsSimulated: 0,
-      bestGrossWeth: winningWave.expectedGrossProfitWeth,
-      bestGasUsed: winningWave.gasUsed,
-      ...(winningWave.loweredMode ? { loweredMode: winningWave.loweredMode } : {}),
-      ...(winningWave.loweredSavedGas !== undefined ? { loweredSavedGas: winningWave.loweredSavedGas } : {}),
+      bestGrossWeth: winningWave?.expectedGrossProfitWeth ?? 0n,
+      bestGasUsed: winningWave?.gasUsed ?? 0n,
+      ...(winningWave?.loweredMode ? { loweredMode: winningWave.loweredMode } : {}),
+      ...(winningWave?.loweredSavedGas !== undefined ? { loweredSavedGas: winningWave.loweredSavedGas } : {}),
     },
   } as StateStreamSnapshotEvaluationReport;
 
@@ -1096,7 +1098,7 @@ function formatProfitHandoffLogLine(
       receivedAtMs: ev.receivedAtMs,
       queuedAtMs: ev.receivedAtMs,
       evalStartedAtMs: ev.evalStartedAtMs,
-      firstWaveReadyAtMs,
+      ...(firstWaveReadyAtMs !== undefined ? { firstWaveReadyAtMs } : {}),
     },
   );
 }
@@ -1649,6 +1651,22 @@ export function wireNativeStateStreamCallbacks(input: {
         // ALWAYS update Rust `active_submitted` for BOTH Wave 1 AND Wave 2 (`P0-10`, `P0-B7`)!
         // Rust `JournalActor` deduplicates `frame_submitted_mark` independently by `(stream, ep, seq, submissionId)`.
         input.nativeRuntime.recordSubmittedSnapshot(submittedReq);
+        recordDispositionSafe({
+          streamName: ev.streamName,
+          connectionEpoch: ev.connectionEpoch,
+          seq: ev.snapshotSeq,
+          targetBlock: ev.targetBlock,
+          parentBlock: ev.parentBlock,
+          parentBlockHash: ev.headHash,
+          lifecycleOutcome: "submitted",
+          evalOutcome: "profitable_opportunity",
+          evalMs: ev.evalMs,
+          receivedAtMs: ev.receivedAtMs,
+          firstWaveReadyAtMs: readyAtMs,
+          wave: waveNum,
+          revision,
+          ...(submitRes.submissionId ? { submissionId: submitRes.submissionId } : {}),
+        });
         return true;
       }
       return false;
@@ -1787,6 +1805,13 @@ export function wireNativeStateStreamCallbacks(input: {
         lifecycleOutcome: "eval_error",
         reason: msg.replace(/\s+/g, " ").trim().slice(0, 512) || "ts_handoff_error",
       });
+    } finally {
+      if (!loggedCandidateLine && ev.overlayCandidatesCount > 0) {
+        loggedCandidateLine = true;
+        const fallbackOutcome: BackrunEvaluationReport["outcome"] =
+          ev.warmProfitableCandidates.length > 0 ? "net_profit_below_threshold" : "no_profitable_amount";
+        input.log?.(formatProfitHandoffLogLine(ev, undefined, undefined, fallbackOutcome));
+      }
     }
   };
 
@@ -2277,6 +2302,59 @@ export async function startBuilderStateStreamTrigger(input: {
       strictWireProtocol: true,
     }),
   );
+  // Resolve canonical 6-field journal run identity for seg-0 `policy` (`C08` `verifyIdentity`).
+  const journalIdentity: JournalRunIdentityWire | undefined = (() => {
+    let releaseJson: Record<string, unknown> | undefined;
+    let profileJson: Record<string, unknown> | undefined;
+    const relDir = env.SEARCHER_DELEGATED_RELEASE_DIR?.trim();
+    if (relDir) {
+      try {
+        releaseJson = JSON.parse(readFileSync(join(relDir, "release.json"), "utf8")) as Record<string, unknown>;
+      } catch { /* optional outside sealed release */ }
+      try {
+        profileJson = JSON.parse(readFileSync(join(relDir, "profile.json"), "utf8")) as Record<string, unknown>;
+      } catch { /* optional outside sealed release */ }
+    }
+    const ready24 = (releaseJson?.ready24 ?? undefined) as Record<string, unknown> | undefined;
+    const releaseCommit =
+      env.SEARCHER_RUNTIME_COMMIT?.trim() ||
+      env.SEARCHER_RELEASE_COMMIT?.trim() ||
+      (typeof releaseJson?.head === "string" ? releaseJson.head.trim() : "");
+    const l0PricingKernelId =
+      (typeof releaseJson?.continuationIdentity === "string" ? releaseJson.continuationIdentity.trim() : "") ||
+      env.SEARCHER_L0_PRICING_KERNEL_ID?.trim() ||
+      "";
+    const l1FamilyFingerprint =
+      (typeof releaseJson?.sourceBundleSha256 === "string" ? releaseJson.sourceBundleSha256.trim() : "") ||
+      env.SEARCHER_L1_FAMILY_FINGERPRINT?.trim() ||
+      "";
+    const runtimeInputEdgeSha256 =
+      env.SEARCHER_RUNTIME_INPUT_EDGE_SHA256?.trim().toLowerCase() ||
+      (typeof ready24?.inputSha256 === "string" ? ready24.inputSha256.trim().toLowerCase() : "");
+    const botvmAddress = executorAddress.toLowerCase();
+    const botvmCodeHash =
+      env.SEARCHER_BOTVM_CODE_HASH?.trim().toLowerCase() ||
+      (typeof profileJson?.executorCodeHash === "string" ? profileJson.executorCodeHash.trim().toLowerCase() : "");
+    if (
+      /^[a-f0-9]{7,64}$/i.test(releaseCommit) &&
+      l0PricingKernelId.length > 0 &&
+      l1FamilyFingerprint.length > 0 &&
+      /^(0x)?[0-9a-f]{64}$/i.test(runtimeInputEdgeSha256) &&
+      /^0x[0-9a-f]{40}$/i.test(botvmAddress) &&
+      /^(0x)?[0-9a-f]{64}$/i.test(botvmCodeHash)
+    ) {
+      return Object.freeze({
+        releaseCommit,
+        l0PricingKernelId,
+        l1FamilyFingerprint,
+        runtimeInputEdgeSha256,
+        botvmAddress,
+        botvmCodeHash,
+      });
+    }
+    return undefined;
+  })();
+
   const runtimeConfig: StateStreamRuntimeConfigV15 = Object.freeze({
     runId,
     chainId: Number.parseInt(env.SEARCHER_CHAIN_ID ?? "1", 10) || 1,
@@ -2302,6 +2380,7 @@ export async function startBuilderStateStreamTrigger(input: {
     ...(env.SEARCHER_FLIGHT_RECORDER_DIR?.trim()
       ? { flightRecorderDir: env.SEARCHER_FLIGHT_RECORDER_DIR.trim() }
       : {}),
+    ...(journalIdentity ? { journalIdentity } : {}),
   });
 
   const mdbxBridge = getConfiguredRustRevmStateBridge();

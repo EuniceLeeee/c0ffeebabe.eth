@@ -1339,7 +1339,7 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
         }
         if !emitted_profit && self.config.emit_live_candidate_logs {
             if let (Some(line), Some(logger)) = (output.live_candidate_log_line.as_ref(), self.stdout_logger.as_ref()) {
-                logger.try_log_line(line.clone());
+                logger.try_log_line(format_live_stdout_line(line));
             }
         }
         if let Some(compile_ev) = output.cold_compile.clone() {
@@ -1788,7 +1788,13 @@ impl<C: RuntimeClock + 'static, S: StateStreamEventSink + 'static> StateStreamRu
             let inner = CoreObj::empty().s("wsUrl", scrub_ws_url(&ep.ws_url)).u("venueTtlMs", ep.venue_ttl_ms).b("strictWireProtocol", ep.strict_wire_protocol)
                 .u("evalTimeoutMs", self.config.eval_timeout_ms).u("slotCutoffGraceMs", self.config.slot_cutoff_grace_ms)
                 .b("multiCyclePackingEnabled", self.config.multi_cycle_packing_enabled).b("requireTrustedMetadataForWave", self.config.require_trusted_metadata_for_wave).build();
-            let _ = j.send_record(CoreObj::new("policy").s("runId", &self.config.run_id).u("chainId", self.config.chain_id).s("streamName", normalize_stream_label(&ep.stream_name)).n("policy", inner).build(), now_ms);
+            let mut obj = CoreObj::new("policy").s("runId", &self.config.run_id).u("chainId", self.config.chain_id);
+            if let Some(ref id) = self.config.journal_identity {
+                obj = obj.s("releaseCommit", &id.release_commit).s("l0PricingKernelId", &id.l0_pricing_kernel_id)
+                    .s("l1FamilyFingerprint", &id.l1_family_fingerprint).s("runtimeInputEdgeSha256", &id.runtime_input_edge_sha256)
+                    .s("botvmAddress", &id.botvm_address).s("botvmCodeHash", &id.botvm_code_hash);
+            }
+            let _ = j.send_record(obj.s("streamName", normalize_stream_label(&ep.stream_name)).n("policy", inner).build(), now_ms);
         }
     }
 
@@ -1946,6 +1952,10 @@ pub fn replay_block_frames_bin(payload: &[u8]) -> Result<ReplayJournalResult, St
     StateStreamRuntimeCore::new(cfg, Arc::new(SystemClock), Arc::new(NoopEventSink), hot, None)?.replay_block_frames_bin_on_core(payload)
 }
 
+fn format_live_stdout_line(line: &str) -> String {
+    if line.starts_with("[searcher/state-stream]") { line.to_string() } else { format!("[searcher/state-stream] {line}") }
+}
+
 fn minimal_offline_replay_config() -> StateStreamRuntimeConfig {
     StateStreamRuntimeConfig {
         run_id: "offline-replay".into(), chain_id: 1, enable_network: false, streams: Vec::new(), multi_cycle_packing_enabled: true,
@@ -1953,7 +1963,7 @@ fn minimal_offline_replay_config() -> StateStreamRuntimeConfig {
         require_trusted_metadata_for_wave: false, slot_cutoff_grace_ms: 3_500, eval_timeout_ms: 280, min_net_profit_wei: "0".into(),
         authorized_run_dir: String::new(), max_probe_edges: 400, fine_top_k: 28, watchdog_timeout_ms: 0, emit_live_candidate_logs: false,
         reconnect_base_ms: 250, reconnect_max_ms: 5_000, handshake_timeout_ms: DEFAULT_HANDSHAKE_TIMEOUT_MS,
-        ttl_sweep_interval_ms: DEFAULT_TTL_SWEEP_INTERVAL_MS, protected_addresses: Vec::new(), journal_base_path: None, flight_recorder_dir: None,
+        ttl_sweep_interval_ms: DEFAULT_TTL_SWEEP_INTERVAL_MS, protected_addresses: Vec::new(), journal_base_path: None, flight_recorder_dir: None, journal_identity: None,
     }
 }
 
@@ -2461,5 +2471,27 @@ mod tests {
         }), Ok(true));
         let jm = rt.close_journal();
         assert!(jm.is_some_and(|m| m.closed && m.wrote_close_marker && !m.has_any_gap && m.recorded_submitted_marks >= 2));
+        // Verify stdout log prefix helper & seg-0 policy identity serialization.
+        assert_eq!(format_live_stdout_line("stream=bombora seq=1"), "[searcher/state-stream] stream=bombora seq=1");
+        assert_eq!(format_live_stdout_line("[searcher/state-stream] stream=bombora"), "[searcher/state-stream] stream=bombora");
+        let td_id = TempDir::new("ws-policy-id");
+        let mut cfg_id = make_cfg(&td_id.path, vec![StateStreamEndpointConfig {
+            stream_name: "bombora".into(), ws_url: "wss://us-rpc.bombora.build/ws?key=SECRET".into(), ws_headers: BTreeMap::new(),
+            fee_recipient_spec: FeeRecipientSpec::DefaultCoinbase, venue_ttl_ms: 1_500, strict_wire_protocol: true,
+        }], 0, true);
+        cfg_id.enable_network = false;
+        cfg_id.journal_identity = Some(crate::state_stream_contracts::JournalRunIdentity {
+            release_commit: "d2aa7cd9".into(), l0_pricing_kernel_id: "750501d3d08380a32f8ca017b334f6c63f4e8b0762f660dbbf4ead46fcdcf8bc".into(),
+            l1_family_fingerprint: "l1-108fam".into(), runtime_input_edge_sha256: format!("0x{}", "11".repeat(32)),
+            botvm_address: "0xc02fc3e648d963f146f60bceb3c5a5488eb333e9".into(), botvm_code_hash: format!("0x{}", "22".repeat(32)),
+        });
+        let hot_id = Arc::new(HotPipelineEngine::new(cfg_id.clone(), Arc::new(RevmCoreInner::new_memory_only_inproc(2).unwrap()), None).unwrap());
+        let rt_id = StateStreamRuntimeCore::new(cfg_id, Arc::new(VirtualClock::new(ts)), Arc::new(NoopEventSink), hot_id, None).unwrap();
+        rt_id.record_initial_policies();
+        let _ = rt_id.stop();
+        let line0 = std::fs::read_to_string(td_id.path.join("state-stream-frames.jsonl")).unwrap();
+        for f in ["releaseCommit", "l0PricingKernelId", "l1FamilyFingerprint", "runtimeInputEdgeSha256", "botvmAddress", "botvmCodeHash"] {
+            assert!(line0.contains(f), "missing seg-0 identity field {f}");
+        }
     }
 }

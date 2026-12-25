@@ -430,6 +430,17 @@ pub struct StateStreamEndpointConfig {
     pub strict_wire_protocol: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalRunIdentity {
+    pub release_commit: String,
+    pub l0_pricing_kernel_id: String,
+    pub l1_family_fingerprint: String,
+    pub runtime_input_edge_sha256: String,
+    pub botvm_address: String,
+    pub botvm_code_hash: String,
+}
+
 /// Frozen v1.5 runtime configuration — ALL critical economic, safety, and path-lock switches
 /// are REQUIRED non-`Option` fields (Phase 2 workers MUST NOT downgrade these to `Option`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -459,6 +470,8 @@ pub struct StateStreamRuntimeConfig {
     pub journal_base_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flight_recorder_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_identity: Option<JournalRunIdentity>,
 }
 
 // ============================================================================

@@ -576,6 +576,7 @@ export class BackrunOverlayGraph {
   private readonly sessionFactory?: () => NativeJointGraphSession;
   private nativeEndpointPrewarmDelegate?: NativeEndpointPrewarmDelegate;
   private lastEndpointPrewarmDurationMs = 0;
+  private lastDeltaChangedEdgeIds: ReadonlySet<string> = new Set();
 
   private session: NativeJointGraphSession | undefined;
   private stagingSession: NativeJointGraphSession | undefined;
@@ -725,6 +726,11 @@ export class BackrunOverlayGraph {
   /** Wall time in ms of the last endpoint-signal prewarm pass (excluding background closure build). */
   get lastEndpointPrewarmMs(): number {
     return this.lastEndpointPrewarmDurationMs;
+  }
+
+  /** Edge IDs updated or removed in the most recent incremental `applyPricing` delta pass. */
+  get lastDeltaEdgeIds(): ReadonlySet<string> {
+    return this.lastDeltaChangedEdgeIds;
   }
 
   /** Whether a Rust `prewarmEndpointSignals` method or explicit native delegate is wired. */
@@ -1794,6 +1800,7 @@ export class BackrunOverlayGraph {
     this.appliedPricing = undefined;
     let applied = 0, removed = 0;
     if (rebuild) {
+      this.lastDeltaChangedEdgeIds = new Set();
       const quotes = new Map<string, BackrunEdgeQuote>();
       for (const [id, q] of mids) if (q) quotes.set(id, project(id, q));
       this.rebuild(edges, quotes);
@@ -1824,6 +1831,7 @@ export class BackrunOverlayGraph {
           if (!mids.has(edgeId)) changes.push({ edgeId, quote: undefined });
         }
       }
+      this.lastDeltaChangedEdgeIds = new Set(changes.map((c) => c.edgeId));
       if (changes.length) ({ applied, removed } = this.applyChanges(changes));
     }
     this.sourceBlock = pricing.sourceBlock;
@@ -2536,6 +2544,7 @@ export class BackrunOverlayGraph {
     this.liquidityHubs = this.sortedTokensByDegree.slice(0, Math.max(8, hubLimit));
     const hubs = this.sortedTokensByDegree.slice(0, hubLimit);
     let warmed = 0;
+    this.lastEndpointPrewarmDurationMs = 0;
     this.prewarmInProgress = true;
     try {
       // Build the frozen base-graph closure table first (off-thread when async binding is present)
